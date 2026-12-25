@@ -699,3 +699,57 @@ fn hole_reference_frame_preserves_stop() {
     });
     assert!(matches!(result, Err(crate::DocError::Kernel(crate::kernel::KernelError::Stopped(_)))));
 }
+
+/// #34880: in a design saved before a referenced place was carried as a whole, the copies of a hole
+/// placed by references are worked out again once, where an in-place Move lies between the hole and
+/// its copier ([`copies_moved_reference`]), also where the copier copies a Pattern of that hole. The
+/// rest keep their saved results: no Move between them (one before the hole and one after the copier
+/// do not count), a Move that makes a copy, a hole without references.
+#[test]
+fn copies_of_a_moved_referenced_hole_are_worked_out_again() {
+    use serde_json::json;
+    let hole = |references: &serde_json::Value| {
+        let down = [0, 0, -1];
+        feature(json!({"type": "hole", "position": [5, 5, 10], "direction": down, "diameter": "2", "depth": "3", "references": references}))
+    };
+    let moved = |copy: bool| feature(json!({"type": "move", "bodies": ["Plate"], "translate": ["1", "0", "0"], "copy": copy}));
+    let copier = |of: u64| {
+        let circular = json!({"type": "circular", "origin": [0, 0, 0], "axis": [0, 0, 1], "count": "2", "angle": "360 deg"});
+        feature(json!({"type": "pattern", "features": [of], "pattern": circular}))
+    };
+    let edge = json!([{"edge": [0, 5, 10], "distance": "5"}]);
+    // whether there is a Move before the hole, between it and the copier (and whether that one makes
+    // a copy), and after the copier; whether the copier copies a Pattern of the hole; the answer
+    for (references, before, between, after, nested, again) in [
+        (&edge, false, Some(false), false, false, true),
+        (&edge, false, Some(false), false, true, true),
+        (&edge, true, None, true, false, false),
+        (&edge, false, Some(true), false, false, false),
+        (&json!([]), false, Some(false), false, false, false),
+    ] {
+        let mut doc = Document::new("copies of a referenced hole");
+        let plate = json!({"type": "box", "corner": [0, 0, 0], "length": "20", "width": "16", "height": "10"});
+        doc.add_feature(feature(plate), Some("Plate")).unwrap();
+        if before {
+            doc.add_feature(moved(false), None).unwrap();
+        }
+        let mut source = doc.add_feature(hole(references), Some("H")).unwrap();
+        if nested {
+            source = doc.add_feature(copier(source), None).unwrap();
+        }
+        if let Some(copy) = between {
+            doc.add_feature(moved(copy), None).unwrap();
+        }
+        let last = doc.add_feature(copier(source), Some("P")).unwrap();
+        if after {
+            doc.add_feature(moved(false), None).unwrap();
+        }
+        let f = doc.feature(last).unwrap();
+        let FeatureKind::Pattern { features, .. } = &f.kind else { panic!("not a pattern: {:?}", f.kind) };
+        assert_eq!(
+            copies_moved_reference(&doc, f, features),
+            again,
+            "{references}, before {before}, between {between:?}, after {after}, nested {nested}"
+        );
+    }
+}

@@ -6006,22 +6006,57 @@ pub struct Hardware {
 /// distance of the hole's centre from that edge's line, in the face's plane. With `circle`, the
 /// edge is a circle or an arc instead (#18047): the centre goes on the circle's centre, moved by
 /// the offset, and `distance` is not used. With `datum`, the reference is the design's origin or
-/// one of its axes instead of an edge (#33236), and `edge` holds the origin.
+/// one of its axes instead of an edge (#33236), and `edge` holds the origin. It is then saved
+/// without `edge` ([`SavedHoleReference`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(try_from = "SavedHoleReference", into = "SavedHoleReference")]
 pub struct HoleReference {
     pub edge: Position,
     #[walk(length = "Reference distance")]
     pub distance: Expr,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub circle: Option<CircleOffset>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub datum: Option<HoleDatum>,
     /// (#34880 review) Where the design's origin and axes lie for a `datum` reference, in its
     /// feature's component frame: set when the feature is moved into a component placed
     /// elsewhere, so the hole keeps its place in the world while its offset or distance stay as
     /// written (as a box's `turn` keeps a box's). `None`: the component's own origin and axes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub datum_frame: Option<crate::Mat>,
+}
+
+/// A [`HoleReference`] as a design saves it. One to the origin or an axis has no `edge`: a
+/// version from before them (0.70.0) then can't read the feature, says so and keeps it for the
+/// next save, where it would take the origin it found in `edge` for a picked edge, and measure
+/// from any edge that runs through it (#34880 review). Pinned by
+/// `an_older_version_never_reads_a_datum_reference_as_an_edge`.
+#[derive(Serialize, Deserialize)]
+struct SavedHoleReference {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    edge: Option<Position>,
+    distance: Expr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    circle: Option<CircleOffset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    datum: Option<HoleDatum>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    datum_frame: Option<crate::Mat>,
+}
+
+impl From<HoleReference> for SavedHoleReference {
+    fn from(r: HoleReference) -> Self {
+        Self { edge: r.datum.is_none().then_some(r.edge), distance: r.distance, circle: r.circle, datum: r.datum, datum_frame: r.datum_frame }
+    }
+}
+
+impl TryFrom<SavedHoleReference> for HoleReference {
+    type Error = &'static str;
+
+    fn try_from(r: SavedHoleReference) -> std::result::Result<Self, Self::Error> {
+        let edge = match r.datum {
+            Some(_) => Position(Vec3::ZERO),
+            None => r.edge.ok_or("missing field `edge`")?,
+        };
+        Ok(Self { edge, distance: r.distance, circle: r.circle, datum: r.datum, datum_frame: r.datum_frame })
+    }
 }
 
 /// The design's own datums a hole (or a cylinder's base) can be placed from instead of an edge

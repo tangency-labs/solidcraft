@@ -13234,6 +13234,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 }
             }
             if let Some((point, normal)) = *at {
+                // the saved base and axis are in the edited feature's component frame, the place
+                // in the world (#34880 review)
+                let frame = feature_frame(s, crate::hole_refs::component_of(s, d));
                 match *cmd {
                     "solid.box" | "solid.wedge" => {
                         p.insert("corner".into(), box_corner(s, fields, point, normal));
@@ -13243,16 +13246,16 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                         // place not picked again) is sent as written, so it goes on following its
                         // parameters (#34880 review). Not with references: those place a base
                         // given as numbers, so the point goes as numbers (#34880 review).
-                        let written = d.extra.get("base").filter(|b| crate::hole_refs::params(d).is_empty() && saved_base_is(s, b, point)).cloned();
+                        let written =
+                            d.extra.get("base").filter(|b| crate::hole_refs::params(d).is_empty() && saved_base_is(s, b, point, &frame)).cloned();
                         p.insert("base".into(), written.unwrap_or_else(|| pt(point)));
                         if let Some(n) = normal.filter(|_| *cmd != "solid.coil" || !d.extra.contains_key("axis")) {
                             // An axis of expressions (#18822) that still points along the face's
                             // normal is kept as written, so it goes on following its parameters.
-                            let written = d
-                                .extra
-                                .get("axis")
-                                .filter(|a| a.as_array().is_some_and(|c| c.iter().any(Value::is_string)))
-                                .filter(|a| axis_now(s, a).is_some_and(|now| now.dot(n) > 1.0 - 1e-9));
+                            let written =
+                                d.extra.get("axis").filter(|a| a.as_array().is_some_and(|c| c.iter().any(Value::is_string))).filter(|a| {
+                                    axis_now(s, a).is_some_and(|now| solidcraft_engine::doc::apply_vector(&frame, now).dot(n) > 1.0 - 1e-9)
+                                });
                             p.insert("axis".into(), written.cloned().unwrap_or_else(|| pt(n)));
                         }
                         // Reference edges (#6380) place the base by its distances from them.
@@ -15060,9 +15063,10 @@ pub(crate) fn op_index(o: &Operation) -> usize {
     }
 }
 
-/// Whether the saved base `b` (three expressions, as `pt_expr` writes them) holds a formula and
-/// evaluates to `point`.
-fn saved_base_is(s: &Session, b: &Value, point: Vec3) -> bool {
+/// Whether the saved base `b` (three expressions in `frame`, as `pt_expr` writes them) holds a
+/// formula and evaluates to `point` in the world. Pinned by
+/// `a_cylinder_of_formulas_in_a_moved_component_keeps_them_when_edited`.
+fn saved_base_is(s: &Session, b: &Value, point: Vec3, frame: &solidcraft_engine::doc::Mat) -> bool {
     let Some([x, y, z]) = b.as_array().and_then(|a| <&[Value; 3]>::try_from(a.as_slice()).ok()) else {
         return false;
     };
@@ -15078,7 +15082,8 @@ fn saved_base_is(s: &Session, b: &Value, point: Vec3) -> bool {
         return false;
     }
     let base: solidcraft_engine::doc::PointExpr = [x.into(), y.into(), z.into()];
-    solidcraft_engine::doc::hole_reference::base_point(&s.doc, &base).is_some_and(|q| crate::hole_refs::same_place(q, point))
+    solidcraft_engine::doc::hole_reference::base_point(&s.doc, &base)
+        .is_some_and(|q| crate::hole_refs::same_place(solidcraft_engine::doc::apply_point(frame, q), point))
 }
 
 /// The origin axis a unit direction runs along (either way), if any.
@@ -15105,34 +15110,32 @@ fn stand_on_face(
     references: &[solidcraft_engine::doc::HoleReference],
 ) {
     let s = &app.session;
-    let [x, y, z] = base.clone().map(|c| c.parse::<f64>().ok());
-    // A base of numbers is read as saved; one with a formula (a parameter, #34880 review) as the
-    // feature reads it, so its references come back into their rows as a numeric base's do.
-    let at = match (x, y, z) {
-        (Some(x), Some(y), Some(z)) => Some(Vec3::new(x, y, z)),
-        _ => solidcraft_engine::doc::hole_reference::base_point(&s.doc, base),
+    // A base with a formula (a parameter, #34880 review) is read as the feature reads it, so its
+    // references come back into their rows as a numeric base's do.
+    let Some(saved) = solidcraft_engine::doc::hole_reference::base_point(&s.doc, base).zip(axis_now(s, &pt_expr(axis))) else { return };
+    // The base and the axis are in the feature's component's frame: the face is looked for where
+    // that component shows them, so a body elsewhere with a face at the same numbers is not taken
+    // for the one it stands on, and the window places it there, as it reads every place (#34880
+    // review). Else, as before, on each body in its own frame (a body moved since). Pinned by
+    // `a_cylinder_in_a_moved_component_is_edited_on_its_own_face` and
+    // `a_cylinder_of_formulas_in_a_moved_component_keeps_them_when_edited`.
+    let frame = feature_frame(s, f.component);
+    let shown = (solidcraft_engine::doc::apply_point(&frame, saved.0), solidcraft_engine::doc::apply_vector(&frame, saved.1));
+    let (face, (base, now)) = match face_sel_shown(s, shown.0) {
+        Some(face) => (Some(face), shown),
+        None => (face_sel(s, saved.0), saved),
     };
-    // The base is in the feature's component's frame: its face is looked for where that component
-    // shows it, so a body elsewhere with a face at the same numbers is not taken for the one it
-    // stands on (#34880 review). Else, as before, on each body in its own frame (a body moved
-    // since). Pinned by `a_cylinder_in_a_moved_component_is_edited_on_its_own_face`.
-    let face_at = |p: Vec3| {
-        let shown = solidcraft_engine::doc::apply_point(&feature_frame(s, f.component), p);
-        face_sel_shown(s, shown).or_else(|| face_sel(s, p))
-    };
-    if let Some(Vec3 { x, y, z }) = at
-        && let Some(face @ Sel::Face { .. }) = face_at(Vec3::new(x, y, z))
+    if let Some(face @ Sel::Face { .. }) = face
         && let Sel::Face { body, index, .. } = &face
-        && let Some(now) = axis_now(s, &pt_expr(axis))
         && planar_face(s, body, *index)
             .is_some_and(|(_, n)| solidcraft_kernel::affine::distance_along([0.0; 3], [n.x, n.y, n.z], [now.x, now.y, now.z]) > 1.0 - 1e-9)
         && let Kind::Primitive { at, .. } = &mut d.kind
     {
-        *at = Some((Vec3::new(x, y, z), Some(now)));
+        *at = Some((base, Some(now)));
         if let Some(inp) = d.inputs.first_mut() {
             inp.items = vec![face];
         }
-        crate::hole_refs::restore(s, d, f.component, references, &f.edge_names, app.preferences.length_decimals);
+        crate::hole_refs::restore(s, d, f, references, app.preferences.length_decimals);
     }
 }
 
@@ -15145,47 +15148,42 @@ fn cylinder_references_now(s: &Session, id: u64) -> Option<Vec<Value>> {
     if references.is_empty() {
         return None;
     }
-    let [x, y, z] = base.clone().map(|c| c.parse::<f64>().ok());
+    // The base is read in the design's unit and, as the axis, taken from the feature's component
+    // into the world the lookups read (#34880 review).
+    let placed = feature_frame(s, f.component);
+    let at = solidcraft_engine::doc::hole_reference::base_point(&s.doc, base).map(|p| solidcraft_engine::doc::apply_point(&placed, p));
+    let dir = axis_now(s, &pt_expr(axis)).map(|a| solidcraft_engine::doc::apply_vector(&placed, -a));
+    let shown = crate::hole_refs::shown(s, f, None, references);
     // The design's origin and axes (#33236) are where they are: sent as saved, an edge beside
-    // them where its name finds it now (#34880 review). The base is read in the design's unit
-    // and, as the axis, taken from the feature's component into the world the lookup reads.
+    // them where its name finds it now (#34880 review).
     if references.iter().any(|r| r.datum.is_some()) {
-        let placed = (f.component != 0).then(|| feature_frame(s, f.component));
-        let world = |p: Vec3| placed.as_ref().map_or(p, |m| solidcraft_engine::doc::apply_point(m, p));
-        let turned = |v: Vec3| placed.as_ref().map_or(v, |m| solidcraft_engine::doc::apply_vector(m, v));
-        let now = match solidcraft_engine::doc::hole_reference::base_point(&s.doc, base) {
+        let now = match at {
             Some(at) => {
-                let dir = axis_now(s, &pt_expr(axis)).map(|a| turned(-a));
                 let frame = crate::hole_refs::datum_world(s, f.component, references);
-                crate::hole_refs::references_now(s, world(at), dir, references, &f.edge_names, frame.as_ref(), &f.participants)
+                let found = crate::hole_refs::references_now(s, at, dir, &shown, &f.edge_names, frame.as_ref(), &f.participants);
+                crate::hole_refs::as_saved(f, found, &shown, references)
             }
             None => references.clone(),
         };
         return Some(now.iter().map(crate::hole_refs::reference_param).collect());
     }
     let st = crate::open_meshing::session_world(s);
+    // on the bodies the feature measures them on, as evaluation does (#34880 review)
+    let scope = solidcraft_engine::doc::hole_reference::reference_scope(&st, f);
     // On a reference circle (#18047): the circle where it is now, with its saved offset.
     if let [r] = references.as_slice()
         && let Some(o) = &r.circle
     {
-        let found = match (x, y, z, axis_now(s, &pt_expr(axis))) {
-            (Some(x), Some(y), Some(z), Some(dir)) => {
-                let name = f.edge_names.first().map(String::as_str);
-                let scope = solidcraft_engine::doc::hole_reference::reference_scope(&st, f);
-                solidcraft_engine::doc::hole_reference::circle_frame_in(&st, Vec3::new(x, y, z), -dir, (r.edge.0, name), false, &scope).ok()
-            }
-            _ => None,
-        };
+        let name = f.edge_names.first().map(String::as_str);
+        let edge = shown.first().map_or(r.edge.0, |r| r.edge.0);
+        let found =
+            at.zip(dir).and_then(|(at, dir)| solidcraft_engine::doc::hole_reference::circle_frame_in(&st, at, dir, (edge, name), false, &scope).ok());
         let now = found.and_then(|c| Some(crate::selection::polyline_mid(st.body(&c.body)?.mesh().edges.get(c.edge?)?)));
         return Some(vec![json!({"circle": pt3(now.unwrap_or(r.edge.0)), "offset": [o.x.to_string(), o.y.to_string()]})]);
     }
-    let edges: Vec<(Vec3, Option<&str>)> = references.iter().enumerate().map(|(k, r)| (r.edge.0, f.edge_names.get(k).map(String::as_str))).collect();
-    let found = match (x, y, z, axis_now(s, &pt_expr(axis))) {
-        (Some(x), Some(y), Some(z), Some(dir)) => {
-            solidcraft_engine::doc::hole_reference::reference_frame(&st, Vec3::new(x, y, z), -dir, &edges, false).ok()
-        }
-        _ => None,
-    };
+    let lines = solidcraft_engine::doc::hole_reference::line_refs(&shown, &f.edge_names, None);
+    let found =
+        at.zip(dir).and_then(|(at, dir)| solidcraft_engine::doc::hole_reference::reference_frame_in(&st, at, dir, &lines, false, &scope).ok());
     let now = |k: usize| {
         let f = found.as_ref()?;
         let mesh = st.body(&f.body)?.mesh();
@@ -15995,7 +15993,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                         let exprs: Vec<&str> = exprs.iter().map(|e| e.as_str()).collect();
                         d.extra.insert("position_exprs".into(), json!({"at": exprs, "point": pt3(original)}));
                     }
-                    crate::hole_refs::restore(s, &mut d, f.component, references, &f.edge_names, app.preferences.length_decimals);
+                    crate::hole_refs::restore(s, &mut d, &f, references, app.preferences.length_decimals);
                 }
             }
             if let Some(to) = to {

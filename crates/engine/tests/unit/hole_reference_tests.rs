@@ -778,6 +778,165 @@ fn an_origin_cylinder_moved_off_its_base_keeps_its_pattern_markers() {
     }
 }
 
+/// #34880 review: a pattern by Total Length of a cylinder, a cone or a hole placed from the
+/// origin, an edge and an axis, or an edge alone, after a Move took the plate 30 mm up, 5 mm along
+/// that edge, or turned it a quarter about Y. The source is 4 mm wide along the pattern: three
+/// copies over 14 mm stand 5 mm apart. Before, a source was measured at its drawn place, where the
+/// moved plate has no face, and the pattern was refused; and a turned cylinder measured as drawn
+/// is 5 mm wide there and a turned hole 6 mm (its height and depth), which would set the copies 4.5
+/// or 4 mm apart. The copies of a boss on an edge alone, moved along that edge, stood 5 mm behind
+/// it on `main` too: it was taken where the edge is now at its drawn place along it.
+#[test]
+fn a_total_length_measures_a_referenced_source_where_a_move_took_it() {
+    type Placed = fn(Vec3) -> Vec3;
+    let sources = [
+        ("solid.cylinder", json!({"base": [25, 20, 10], "axis": [0, 0, 1], "radius": 2, "height": 5, "operation": "join", "name": "C"}), true),
+        (
+            "solid.cone",
+            json!({"base": [25, 20, 10], "axis": [0, 0, 1], "radius": 2, "top_radius": 1.5, "height": 5, "operation": "join", "name": "C"}),
+            true,
+        ),
+        ("solid.hole", json!({"position": [25, 20, 10], "diameter": 4, "depth": 6, "name": "C"}), false),
+    ];
+    let references = [
+        json!([{"origin": true, "offset": [25, 20]}]),
+        json!([{"edge": [50, 20, 10], "distance": 25}, {"axis": "x", "distance": 20}]),
+        json!([{"edge": [50, 20, 10], "distance": 25}]),
+    ];
+    // where a point of the drawn plate is after the Move, and the pattern's way over its face
+    let up: Placed = |p| p + Vec3::new(0.0, 0.0, 30.0);
+    let along_edge: Placed = |p| p + Vec3::new(0.0, 5.0, 0.0);
+    let turned: Placed = |p| Vec3::new(p.z, p.y, -p.x);
+    let moves = [
+        (json!({"bodies": ["Plate"], "translate": [0, 0, 30]}), up, Vec3::new(1.0, 0.0, 0.0)),
+        (json!({"bodies": ["Plate"], "translate": [0, 5, 0]}), along_edge, Vec3::new(1.0, 0.0, 0.0)),
+        (json!({"bodies": ["Plate"], "axis": [0, 1, 0], "angle": 90}), turned, Vec3::new(0.0, 0.0, -1.0)),
+    ];
+    for (command, source, adds) in &sources {
+        for refs in &references {
+            for (to, placed, along) in &moves {
+                let case = format!("{command} {refs} {to}");
+                let mut s = Session::default();
+                run(&mut s, "solid.box", json!({"length": 50, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+                let mut source = source.clone();
+                source["references"] = refs.clone();
+                run(&mut s, command, source);
+                run(&mut s, "solid.move", to.clone());
+                let pattern = json!({"features": ["C"], "dir1": [along.x, along.y, along.z], "count1": 3, "distance1": "count_total", "extent1": 14, "name": "P"});
+                let markers = s.pattern_markers("solid.pattern.rectangular", &pattern);
+                let made = s.execute("solid.pattern.rectangular", &pattern);
+                assert!(made.is_ok(), "{case}: {made:?}");
+                for f in &s.doc.features {
+                    assert!(
+                        s.model.result(f.id).is_some_and(|r| r.error.is_none()),
+                        "{case}: {}: {:?}",
+                        f.name,
+                        s.model.result(f.id).map(|r| &r.error)
+                    );
+                }
+                // 1 mm above the face for a boss, 1 mm below it for a hole
+                let first = placed(Vec3::new(25.0, 20.0, if *adds { 11.0 } else { 9.0 }));
+                for way in [0.0, 5.0, 10.0, 11.5] {
+                    assert_eq!(solid_at(&s, first + *along * way), *adds, "{case}: a copy reaches {way} mm along the pattern");
+                }
+                for way in [-2.5, 2.5, 7.5, 12.5] {
+                    assert_eq!(solid_at(&s, first + *along * way), !*adds, "{case}: no copy reaches {way} mm along the pattern");
+                }
+                // a boss's marker is at its middle, 2.5 mm above the face: the first copy's is 5 mm on
+                let middle = placed(Vec3::new(25.0, 20.0, 12.5)) + *along * 5.0;
+                match markers {
+                    Ok(m) => {
+                        assert!(!*adds || m.iter().any(|m| m.positions.iter().any(|p| (*p - middle).len() < 1e-6)), "{case}: no marker at {middle:?}")
+                    }
+                    Err(e) => panic!("{case}: markers: {e}"),
+                }
+            }
+        }
+    }
+}
+
+/// #34880 review: a cylinder, a cone or a hole at an offset from a circle keeps that offset on its
+/// body when a Move turns it, and so do its copies and their markers. A boss 8 mm in radius stands
+/// on a plate about (20, 15), its top at z = 15. The source stands on that top 4 mm from the centre
+/// along +x, and its copy 8 mm back across it, 4 mm from the centre on the other side, after the
+/// part was turned a quarter about Z or about Y. So by a spacing, by a Total Length and by a
+/// Mirror, and also for a circle whose saved name is lost, which is found by its point. Before, the
+/// offset was measured along the world's X again after the turn: a cylinder's copy stood beside the
+/// boss (on `main` too), and markers and lengths were taken there; a circle without its name was
+/// looked for where it was drawn, where the turned part has no edge.
+#[test]
+fn copies_keep_their_offset_from_a_circle_on_a_turned_body() {
+    type Placed = fn(Vec3) -> Vec3;
+    let sources = [
+        ("solid.cylinder", json!({"base": [24, 15, 15], "axis": [0, 0, 1], "radius": 1, "height": 3, "operation": "join", "name": "C"}), true),
+        (
+            "solid.cone",
+            json!({"base": [24, 15, 15], "axis": [0, 0, 1], "radius": 1, "top_radius": 0.5, "height": 3, "operation": "join", "name": "C"}),
+            true,
+        ),
+        ("solid.hole", json!({"position": [24, 15, 15], "diameter": 2, "depth": 3, "name": "C"}), false),
+    ];
+    // where a point of the drawn part is after the turn
+    let about_z: Placed = |p| Vec3::new(-p.y, p.x, p.z);
+    let about_y: Placed = |p| Vec3::new(p.z, p.y, -p.x);
+    for (command, source, adds) in &sources {
+        for (axis, placed) in [([0, 0, 1], about_z), ([0, 1, 0], about_y)] {
+            for (copier, named) in [("spacing", true), ("total length", true), ("mirror", true), ("spacing", false), ("total length", false)] {
+                let case = format!("{command} turned about {axis:?}, copied by {copier}, the circle named: {named}");
+                let mut s = Session::default();
+                run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Part"}));
+                run(&mut s, "solid.cylinder", json!({"base": [20, 15, 10], "axis": [0, 0, 1], "radius": 8, "height": 5, "operation": "join"}));
+                let mut source = source.clone();
+                source["references"] = json!([{"circle": [28, 15, 15], "offset": [4, 0]}]);
+                run(&mut s, command, source);
+                if !named {
+                    let id = s.doc.find_feature("C").unwrap().id;
+                    let f = s.doc_mut().feature_mut(id).unwrap();
+                    assert!(f.edge_names.iter().any(|n| !n.is_empty()), "{case}: the circle had a name");
+                    f.edge_names.clear();
+                    s.refresh();
+                }
+                run(&mut s, "solid.move", json!({"bodies": ["Part"], "axis": axis, "angle": 90}));
+                // the boss's centre and the way back across its top, as the turn took them
+                let (centre, back) = (placed(Vec3::new(20.0, 15.0, 15.0)), placed(Vec3::new(-1.0, 0.0, 0.0)));
+                let along = json!([back.x, back.y, back.z]);
+                let (copy, params) = match copier {
+                    "spacing" => ("solid.pattern.rectangular", json!({"features": ["C"], "dir1": along, "count1": 2, "spacing1": 8, "name": "P"})),
+                    // the source is 2 mm wide along the pattern
+                    "total length" => (
+                        "solid.pattern.rectangular",
+                        json!({"features": ["C"], "dir1": along, "count1": 2, "distance1": "count_total", "extent1": 10, "name": "P"}),
+                    ),
+                    _ => (
+                        "solid.mirror",
+                        json!({"features": ["C"], "plane": {"origin": [centre.x, centre.y, centre.z], "normal": along}, "name": "P"}),
+                    ),
+                };
+                if copier != "mirror" {
+                    let markers = s.pattern_markers(copy, &params).unwrap_or_else(|e| panic!("{case}: markers: {e}"));
+                    // a boss's marker is at its middle, 1.5 mm above the top
+                    let middle = placed(Vec3::new(16.0, 15.0, 16.5));
+                    assert!(
+                        !*adds || markers.iter().any(|m| m.positions.iter().any(|p| (*p - middle).len() < 1e-6)),
+                        "{case}: no marker at {middle:?}: {:?}",
+                        markers.iter().map(|m| m.positions).collect::<Vec<_>>()
+                    );
+                }
+                let made = s.execute(copy, &params);
+                assert!(made.is_ok(), "{case}: {made:?}");
+                for f in &s.doc.features {
+                    let r = s.model.result(f.id);
+                    assert!(r.is_some_and(|r| r.error.is_none()), "{case}: {}: {:?}", f.name, r.map(|r| &r.error));
+                }
+                // 1 mm above the top for a boss, 1 mm below it for a hole: the source and its copy
+                // 4 mm on either side of the centre, and nothing of either at the centre
+                let at = |x: f64| solid_at(&s, placed(Vec3::new(x, 15.0, if *adds { 16.0 } else { 14.0 })));
+                assert_eq!((at(24.0), at(16.0), at(20.0)), (*adds, *adds, !*adds), "{case}: the source, its copy and the centre between them");
+            }
+        }
+    }
+}
+
 /// #34880 review: a pattern's markers of a cylinder placed from an edge and an axis, after a Move
 /// took the plate 30 mm up and off the cylinder's drawn base. The cylinder 5 mm in from the
 /// plate's right edge and 2 mm from the X axis stands at (45, 2) and is carried to z = 40; a
@@ -1965,6 +2124,57 @@ fn resetting_the_direction_of_a_hole_naming_no_body_reads_the_face_of_the_body_i
     assert!(!inside(30.0) && !inside(28.0) && !inside(32.0) && inside(27.0) && inside(33.0), "the bore still goes down into B at (30, 20)");
 }
 
+/// #34880 review: `direction: null` on a hole started in the air reads the face where the hole's
+/// component shows it, as evaluation drills it. The plate (50 x 40 x 10) of part P is shown
+/// 100 mm along +x, or turned a quarter about X, and the root's hole (25, 20) on its top was
+/// started above it on a slant; or the plate is the root's and the hole belongs to a turned part.
+/// Reset, the hole drills square into the plate's top. The hole's position is in its component's
+/// frame, and was looked for on the bodies where they are modelled: "no face at the hole's
+/// position".
+#[test]
+fn resetting_the_direction_of_a_hole_from_the_air_reads_the_face_where_its_component_shows_it() {
+    let across = json!({"translate": [100, 0, 0]});
+    let quarter = json!({"axis": [1, 0, 0], "angle": "90 deg"});
+    let axis = |d: f64| json!([{"axis": "y", "distance": d}]);
+    let edge = |x: f64, y: f64, z: f64| json!([{"edge": [x, y, z], "distance": 25}]);
+    let cases = [
+        // (the part's place, the hole belongs to the part, start, slanted direction, references, square direction)
+        (&across, false, [110.0, 14.0, 40.0], [0.0, 0.2, -1.0], edge(100.0, 20.0, 10.0), Vec3::new(0.0, 0.0, -1.0)),
+        (&across, false, [110.0, 14.0, 40.0], [0.0, 0.2, -1.0], axis(125.0), Vec3::new(0.0, 0.0, -1.0)),
+        (&quarter, false, [20.0, -40.0, 14.0], [0.0, 1.0, 0.2], edge(0.0, -10.0, 20.0), Vec3::new(0.0, 1.0, 0.0)),
+        (&quarter, true, [20.0, 14.0, 40.0], [0.0, 0.2, -1.0], edge(0.0, 20.0, 10.0), Vec3::new(0.0, -1.0, 0.0)),
+    ];
+    for (moved, own, start, slant, references, square) in cases {
+        let case = format!("{moved}, own {own}, {references}");
+        let mut s = Session::default();
+        let plate = json!({"length": 50, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"});
+        if own {
+            run(&mut s, "solid.box", plate.clone());
+        }
+        run(&mut s, "component.create", json!({"name": "P", "grounded": false}));
+        if !own {
+            run(&mut s, "solid.box", plate);
+        }
+        let mut place = moved.clone();
+        place["occurrence"] = json!(s.doc.occurrences[0].id);
+        run(&mut s, "occurrence.move", place);
+        if !own {
+            run(&mut s, "component.activate", json!({"component": 0}));
+        }
+        run(
+            &mut s,
+            "solid.hole",
+            json!({"name": "H", "position": start, "direction": slant, "depth": 4, "diameter": 5, "participants": ["Plate"], "references": references}),
+        );
+        let reset = s.execute("timeline.edit", &json!({"feature": "H", "set": {"direction": null}}));
+        assert!(reset.is_ok(), "{case}: {reset:?}");
+        let FeatureKind::Hole { direction, .. } = &s.doc.find_feature("H").unwrap().kind else { panic!("a hole") };
+        let d = solidcraft_doc::literal_dir(direction).unwrap();
+        assert!((d - square).len() < 1e-9, "{case}: square into the top: {d:?}");
+        bore_at(&s, 25.0, 20.0, 10.0);
+    }
+}
+
 /// A hole's direction reset reads the position as the hole is built from it: in an inch design with `w` a quarter
 /// inch, `["1 - w", "3/8", "1/2"]` is (19.05, 9.525, 12.7) mm, on the top of a 2 x 1 x 0.5 in plate, so the hole
 /// drills down again and stays where it was. Read in millimetres it lies at (-5.35, 0.375, 0.5), off the plate, and
@@ -2306,6 +2516,47 @@ fn a_cylinder_whose_base_holds_a_formula_beside_edges_can_be_edited() {
             stands(&s, [20.0, 11.0], 3.0);
         }
     }
+}
+
+/// #34880 review: a reference to the origin or an axis is saved without an `edge`, so a version
+/// from before them can't take the origin's point for a picked edge: its reader, which needs the
+/// `edge` (`Before`, the 0.70.0 fields), refuses the reference, and with it the whole feature,
+/// which it keeps as it is in the file. Opened by 0.70.0 with the `edge` written, the hole was
+/// built from the edge that runs through the origin. Read here, with the point an earlier build of
+/// this change wrote or without it, the reference is the same; an edge still needs its point.
+#[test]
+fn an_older_version_never_reads_a_datum_reference_as_an_edge() {
+    #[derive(Debug, serde::Deserialize)]
+    struct Before {
+        edge: solidcraft_doc::Position,
+        distance: solidcraft_doc::Expr,
+    }
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 50, "width": 40, "height": 10, "corner": [0, 0, 0]}));
+    for references in [json!([{"origin": true, "offset": [25, 20]}]), json!([{"edge": [50, 20, 10], "distance": 25}, {"axis": "x", "distance": 20}])]
+    {
+        run(&mut s, "solid.hole", json!({"name": "H", "position": [10, 10, 10], "diameter": 5, "depth": 4, "references": references}));
+        let (_, stored) = hole(&s);
+        let saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        let written = saved["features"].as_array().unwrap().last().unwrap()["references"].clone();
+        let datum = written.as_array().unwrap().last().unwrap().clone();
+        assert!(datum.get("edge").is_none() && datum["datum"].is_string(), "{datum}");
+        let before = serde_json::from_value::<Before>(datum.clone()).unwrap_err().to_string();
+        assert!(before.contains("missing field `edge`"), "{before}");
+        // a picked edge beside it is saved, and read by an older version, with its point as before
+        if let [edge, _] = written.as_array().unwrap().as_slice() {
+            let edge: Before = serde_json::from_value(edge.clone()).unwrap();
+            assert!(edge.edge.0 == Vec3::new(50.0, 20.0, 10.0) && edge.distance.as_str() == "25", "{edge:?}");
+        }
+        let again: Vec<solidcraft_doc::HoleReference> = serde_json::from_value(written).unwrap();
+        assert_eq!(again, stored);
+        let mut pointed = datum;
+        pointed["edge"] = json!([0.0, 0.0, 0.0]);
+        assert_eq!(&serde_json::from_value::<solidcraft_doc::HoleReference>(pointed).unwrap(), stored.last().unwrap());
+        run(&mut s, "edit.undo", json!({}));
+    }
+    let bare = serde_json::from_value::<solidcraft_doc::HoleReference>(json!({"distance": "5"})).unwrap_err().to_string();
+    assert!(bare.contains("missing field `edge`"), "{bare}");
 }
 
 /// #34880 review: a hole started in the air over a plate whose component is moved, placed from

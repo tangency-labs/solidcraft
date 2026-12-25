@@ -2945,6 +2945,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         // `resetting_the_direction_of_a_hole_naming_no_body_reads_the_face_of_the_body_it_cuts`.
         let st = s.model.state_before(id);
         let scope = if nf.participants.iter().any(|b| b == "*") { Vec::new() } else { solidcraft_doc::hole_reference::reference_scope(&st, &nf) };
+        // A hole from the air keeps its position in its component's frame: the bodies where that
+        // component sees them (#34880 review).
+        let st = solidcraft_doc::hole_reference::reference_state(&s.doc, &st, &nf.kind, nf.component);
         let face = solidcraft_doc::hole_direction_at(&st, spot, &scope);
         let normal = solidcraft_doc::dir_expr(face.ok_or_else(|| bad(cmd, "no face at the hole's position, so it has no normal to drill along"))?);
         if let FeatureKind::Hole { direction, .. } = &mut nf.kind {

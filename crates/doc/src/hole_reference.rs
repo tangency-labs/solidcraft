@@ -238,7 +238,8 @@ fn offset_axes(down: Vec3) -> Result<[Vec3; 2]> {
     offset_axes_turned(down, None)
 }
 
-/// [`offset_axes`], with world X and Y turned by `carry` when given ([`origin_frame`]).
+/// [`offset_axes`], with world X and Y turned by `carry` when given ([`origin_frame`],
+/// [`CircleFrame::turned`]).
 fn offset_axes_turned(down: Vec3, carry: Option<&crate::Mat>) -> Result<[Vec3; 2]> {
     let turned = |v: Vec3| -> [f64; 3] { carry.map_or(v, |m| crate::apply_vector(m, v)).into() };
     // The kernel's frame about the drill: its `y` is the offset's X, and its `x` the offset's Y.
@@ -277,6 +278,19 @@ impl CircleFrame {
             return Err(DocError::Invalid("the circle offset's Y must be a length".into()));
         }
         Ok(solidcraft_kernel::affine::parallelogram_point(self.centre.into(), self.x.into(), self.y.into(), ox, oy).into())
+    }
+
+    /// The circle with its offset measured along world X and Y as `carry` turns them, for a drill
+    /// along `dir`, already turned: a feature resolved where the Moves after it carried its body has
+    /// its offset turned with that body, as the origin's is ([`origin_frame`]). Unchanged without
+    /// `carry`. Pinned by `copies_keep_their_offset_from_a_circle_on_a_turned_body`.
+    pub(crate) fn turned(self, dir: Vec3, carry: Option<&crate::Mat>) -> Result<Self> {
+        if carry.is_none() {
+            return Ok(self);
+        }
+        let down: Vec3 = solidcraft_kernel::affine::directed_unit(dir.into()).ok_or_else(|| DocError::Invalid("hole direction".into()))?.into();
+        let [x, y] = offset_axes_turned(down, carry)?;
+        Ok(Self { x, y, ..self })
     }
 
     /// The offset (X, Y) of `p` from the centre.
@@ -485,18 +499,21 @@ pub fn carry_datums(kind: &mut crate::FeatureKind, m: &crate::Mat) {
     if let FeatureKind::Hole { references, .. } | FeatureKind::Cylinder { references, .. } | FeatureKind::Cone { references, .. } = kind {
         for r in references.iter_mut().filter(|r| r.datum.is_some()) {
             r.datum_frame = Some(r.datum_frame.map_or(*m, |d| crate::mat_mul(m, &d)));
+            // its point is the origin, which the design does not save, not a pick the map moves
+            r.edge = crate::Position(Vec3::ZERO);
         }
     }
 }
 
-/// The model a hole's references are found in: for one placed from the air, whose position is in
-/// the frame of its component `component`, the bodies where that component sees them, as
-/// evaluation drills it. Every other feature's position is in the frame of the body it stands on:
-/// the model itself (#34880 review). Pinned by
-/// `a_hole_from_the_air_over_a_moved_component_is_placed_from_its_references`.
+/// The model a hole's position, and so its references and the face it starts on, are found in: for
+/// one placed from the air, whose position is in the frame of its component `component`, the
+/// bodies where that component sees them, as evaluation drills it. Every other feature's position
+/// is in the frame of the body it stands on: the model itself (#34880 review). Pinned by
+/// `a_hole_from_the_air_over_a_moved_component_is_placed_from_its_references` and
+/// `resetting_the_direction_of_a_hole_from_the_air_reads_the_face_where_its_component_shows_it`.
 pub fn reference_state<'a>(doc: &crate::Document, st: &'a ModelState, kind: &crate::FeatureKind, component: u64) -> std::borrow::Cow<'a, ModelState> {
     match kind {
-        crate::FeatureKind::Hole { position_in_component: true, references, .. } if !references.is_empty() => {
+        crate::FeatureKind::Hole { position_in_component: true, .. } => {
             crate::state_in_frame(doc, st, component).unwrap_or(std::borrow::Cow::Borrowed(st))
         }
         _ => std::borrow::Cow::Borrowed(st),
