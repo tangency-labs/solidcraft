@@ -1207,6 +1207,18 @@ fn project_says_which_picks_were_already_in_the_sketch() {
     assert_eq!(selected_projected_lengths(&h, sketch), [8.0], "the window's side that was there");
 }
 
+/// While the design rebuilds, Project waits and runs afterwards: nothing is said yet of what the
+/// sketch holds, or the new pick would be called already there (#39867).
+#[test]
+fn project_waiting_for_a_rebuild_is_not_called_already_there() {
+    let (mut h, _) = wall_with_a_window();
+    let mut params = json!({"refs": [{"edge": [20, 10, 5], "body": "Wall"}, {"edge": [65, 0, 5], "body": "Post"}]});
+    assert!(already_in_sketch(&h.app, "sketch.project", &mut params).is_some_and(|s| !s.all && s.picks == 1), "one of the two is there");
+    h.app.session.provisional = true;
+    assert!(already_in_sketch(&h.app, "sketch.project", &mut params).is_none());
+    h.app.session.provisional = false;
+}
+
 // ---------------------------------------------------------------------------
 // Project: chains and marquees of another sketch's curves (#14927)
 // ---------------------------------------------------------------------------

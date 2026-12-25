@@ -10895,7 +10895,8 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
 /// the command refuses them, and in the window "you already have this" is no failure (#39867).
 /// `params` get the window's reference policy first, as [`SolveApp::run`] gives them.
 pub(crate) fn already_in_sketch(app: &SolveApp, cmd: &str, params: &mut Value) -> Option<solidcraft_engine::cmd::AlreadyShown> {
-    if !matches!(cmd, "sketch.intersect" | "sketch.project") {
+    // While the design rebuilds the command waits and adds nothing yet: only it can say later.
+    if app.session.provisional || !matches!(cmd, "sketch.intersect" | "sketch.project") {
         return None;
     }
     crate::sketch_tools::projection_policy(app, cmd, params);

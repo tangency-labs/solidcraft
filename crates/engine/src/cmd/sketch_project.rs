@@ -1528,7 +1528,8 @@ pub struct AlreadyShown {
 /// Which of the `refs` that `cmd` (`sketch.project` or `sketch.intersect`) is about to take the
 /// sketch already shows, with nothing changed: the window points at those lines instead of
 /// showing the command's refusal (#39867). `None` when no line of the sketch shows any of them,
-/// and when a reference can't be read: the command then says why.
+/// when one that does is not on screen as a projected line ([`drawn_as_projected`]), and when a
+/// reference can't be read: the command then says why.
 pub fn already_shown(s: &Session, cmd: &str, p: &Value) -> Option<AlreadyShown> {
     let kind = match cmd {
         "sketch.project" => LinkKind::Project,
@@ -1556,6 +1557,9 @@ pub fn already_shown(s: &Session, cmd: &str, p: &Value) -> Option<AlreadyShown> 
             Added::Present(mut curves) => {
                 // One picked twice is shown by a curve only this scratch copy has.
                 curves.retain(|c| kept.curves.iter().any(|k| k.id == *c));
+                if !curves.iter().all(|c| drawn_as_projected(&sk, c)) {
+                    return None;
+                }
                 if !curves.is_empty() {
                     out.picks += 1;
                 }
@@ -1569,6 +1573,15 @@ pub fn already_shown(s: &Session, cmd: &str, p: &Value) -> Option<AlreadyShown> 
         }
     }
     (!out.curves.is_empty()).then_some(out)
+}
+
+/// Whether curve `id` of `sk` is drawn as a projected line, one the window can point at: not one
+/// of a hidden or lost link, not a line that Trim, Extend or Break replaced by its pieces, and not
+/// a text's outline. The sketch's own Projected Geometries option is left to the window.
+fn drawn_as_projected(sk: &Sketch, id: &str) -> bool {
+    let Some(i) = sk.curve_index(id) else { return false };
+    let link = sk.curves.get(i).and_then(|c| c.link.as_deref()).and_then(|l| sk.link(l));
+    link.is_some_and(|l| !l.hidden && !l.lost && l.kind != LinkKind::Text) && !sk.cut_source_of(i)
 }
 
 /// `what`, a reference refused as already in `sk`, with the links that show it there, so the
