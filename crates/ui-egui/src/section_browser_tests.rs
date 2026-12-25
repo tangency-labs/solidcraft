@@ -1515,7 +1515,13 @@ fn the_edges_and_corners_of_a_cut_are_clicked_and_measured() {
     h.step(&json!({"click": {"world": [22, 20, 8]}})).unwrap();
     assert!(matches!(h.app.session.selection[..], [Sel::CutEdge { .. }]), "{:?}", h.app.session.selection);
     wait(&mut h, "its length shows", |h| !h.app.quick_measure.lines(&h.app).is_empty());
-    assert_eq!(h.app.quick_measure.lines(&h.app), vec![("Length".to_string(), crate::prefs::show_mm(&h.app, 25.0, 1))]);
+    let length = |h: &Harness, mm: f64| h.app.quick_measure.lines(&h.app) == vec![("Length".to_string(), crate::prefs::show_mm(&h.app, mm, 1))];
+    assert!(length(&h, 25.0), "{:?}", h.app.quick_measure.lines(&h.app));
+    // Another plane that shortens it and leaves the picked place is measured too.
+    h.app.run("inspect.section", json!({"plane": "XY", "at": 20, "add": true})).unwrap();
+    wait(&mut h, "its length up to that plane", |h| length(h, 20.0));
+    h.app.run("inspect.section", json!({"remove": 2})).unwrap();
+    wait(&mut h, "its whole length again", |h| length(h, 25.0));
 
     // It is no edge of the body.
     h.app.start("solid.fillet");
@@ -1535,4 +1541,73 @@ fn the_edges_and_corners_of_a_cut_are_clicked_and_measured() {
     assert!(matches!(d.inputs[0].items[..], [Sel::CutEdge { .. }, Sel::CutVertex { .. }]), "{:?}", d.inputs[0].items);
     let crate::dialogs::Kind::Measure { result: Some(result), .. } = &d.kind else { panic!("a measurement: {:?}", d.kind) };
     assert!((result["distance_mm"].as_f64().unwrap_or(f64::NAN) - 16.0).abs() < 1e-6, "{result}");
+}
+
+/// What is measured of a cut face follows the section (#6620): another plane that takes a part of
+/// it off and leaves the picked place changes the readout, and the open Measure tool's result. Cut
+/// again at X = 10 the 22 x 25 mm face is 10 x 25 = 250 mm², 70 mm round.
+#[test]
+fn a_measured_cut_face_follows_the_sections_other_planes() {
+    let mut h = block_cut_through_its_hole();
+    let at_x = json!({"plane": "YZ", "at": 10, "add": true});
+    let rows = |h: &Harness, area: f64, round: f64| {
+        let size = |v: f64, power| crate::prefs::show_mm(&h.app, v, power);
+        vec![("Area".to_string(), size(area, 2)), ("Perimeter".to_string(), size(round, 1))]
+    };
+    h.step(&json!({"click": {"world": [5, 20, 5]}})).unwrap();
+    wait(&mut h, "the whole face's size", |h| h.app.quick_measure.lines(&h.app) == rows(h, 550.0, 94.0));
+    h.app.run("inspect.section", at_x.clone()).unwrap();
+    wait(&mut h, "the smaller face's size", |h| h.app.quick_measure.lines(&h.app) == rows(h, 250.0, 70.0));
+    assert_eq!(cut_faces(&h).len(), 1, "the pick stays");
+
+    h.app.session.selection.clear();
+    h.app.run("inspect.section", json!({"remove": 2})).unwrap();
+    h.frames(2);
+    h.app.start("inspect.measure");
+    h.frames(2);
+    h.step(&json!({"click": {"world": [5, 20, 5]}})).unwrap();
+    let measured = |h: &Harness, area: f64| {
+        let kind = h.app.dialog.as_ref().map(|d| &d.kind);
+        let Some(crate::dialogs::Kind::Measure { result: Some(r), .. }) = kind else { return false };
+        r["items"][0]["area_mm2"].as_f64().is_some_and(|a| (a - area).abs() < 1e-6)
+    };
+    wait(&mut h, "Measure has the whole face", |h| measured(h, 550.0));
+    h.app.run("inspect.section", at_x).unwrap();
+    wait(&mut h, "Measure has the smaller face", |h| measured(h, 250.0));
+}
+
+/// However many cut faces are picked, each stays found (#6620): looking for one never forgets
+/// another, so they all stay lit and the search comes to an end.
+#[test]
+fn many_picked_cut_faces_all_stay_lit() {
+    let mut h = harness();
+    let picks: Vec<_> = (0..30)
+        .map(|i| {
+            let (x, name) = (20 * i, format!("Block {i}"));
+            h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": name})).unwrap();
+            json!({"type": "cut_face", "body": name, "plane": 1, "point": [x + 5, 5, 5]})
+        })
+        .collect();
+    h.app.run("inspect.section", json!({"plane": "XZ", "at": 5})).unwrap();
+    h.app.run("select.set", json!({"items": picks})).unwrap();
+    let lit = |h: &Harness| h.app.session.selection.iter().filter(|s| crate::cut_face::lit(&h.app, s) != 0).count();
+    wait(&mut h, "all of them light up", |h| lit(h) == 30);
+    for _ in 0..5 {
+        h.frames(1);
+        assert_eq!(lit(&h), 30);
+    }
+}
+
+/// A cut face that a measurement has found is meshed off the window thread too, before it lights
+/// up: the view never draws one that would be meshed there and then (#6620).
+#[test]
+fn a_found_cut_face_lights_up_once_it_is_meshed() {
+    let mut h = block_cut_through_its_hole();
+    let sel = solidcraft_engine::Sel::CutFace { body: "Block".into(), plane: 1, point: cad_values::Vec3::new(5.0, 20.0, 5.0) };
+    let face = h.app.session.cut_face(&sel).expect("a cut face");
+    let meshed = || face.sheet_ready().is_some_and(|sheet| sheet.cached_mesh().is_some());
+    assert!(!meshed() && crate::cut_face::lit(&h.app, &sel) == 0, "found, and not drawn yet");
+    h.app.session.selection = vec![sel.clone()];
+    wait(&mut h, "it lights up", |h| crate::cut_face::lit(&h.app, &sel) != 0);
+    assert!(meshed());
 }

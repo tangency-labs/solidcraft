@@ -6025,6 +6025,31 @@ fn a_cut_face_ends_at_the_sections_other_planes() {
     }
 }
 
+/// A cut is drawn from the display mesh, so a click may land a little outside a curved border: how
+/// far is measured on the border's exact curve (#6620). A radius 500 cylinder cut at 45 degrees
+/// shows an ellipse of semi-axes 500 x sqrt(2) and 500. A point `d` outside it along the ellipse's
+/// own normal is `d` from it, all the way round.
+#[test]
+fn a_cut_face_is_picked_beside_its_curved_border_by_the_exact_distance() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 500, "height": 3000, "body_name": "Rod"}));
+    run(&mut s, "inspect.section", json!({"plane": {"origin": [0, 0, 1500], "normal": [1, 0, 1]}}));
+    // As the pick allows: half a per cent of the body's size.
+    let beside = s.world_state().unwrap().body("Rod").unwrap().body.size() * 0.005 + 1e-3;
+    let (a, b) = (500.0 * 2f64.sqrt(), 500.0);
+    let (along, across) = (Vec3::new(1.0, 0.0, -1.0) / 2f64.sqrt(), Vec3::Y);
+    let picked = |t: f64, d: f64| {
+        let out = (along * (b * t.cos()) + across * (a * t.sin())).normalized().unwrap();
+        let point = Vec3::new(0.0, 0.0, 1500.0) + along * (a * t.cos()) + across * (b * t.sin()) + out * d;
+        s.cut_face(&Sel::CutFace { body: "Rod".into(), plane: 1, point }).is_ok()
+    };
+    for i in 0..40 {
+        let t = 0.0123 + f64::from(i) * std::f64::consts::TAU / 40.0;
+        assert!(picked(t, beside - 0.002), "beside the border at {t}");
+        assert!(!picked(t, beside + 0.002), "too far from the border at {t}");
+    }
+}
+
 /// A picked cut face goes with its cut (#6620): hiding, moving or removing its plane, or cutting
 /// it away with another, drops it from the selection. Renaming its body keeps it, another plane
 /// that leaves it be too, and it is not kept in a named selection.

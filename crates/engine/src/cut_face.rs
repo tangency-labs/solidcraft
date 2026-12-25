@@ -1,14 +1,16 @@
 //! The cut faces a Section Analysis shows, as something to pick (#6620). A cut face is no face of
 //! its body: it is one connected region of the section's plane inside the body, found on the
-//! body's exact faces ([`solidcraft_kernel::plane_section_regions`]) and kept to what the
-//! section's other planes keep. [`Sel::CutFace`] names it by its body, the section's plane and the
-//! picked point; what it is measured and drawn as is a flat sheet of that region. Its edges
-//! ([`Sel::CutEdge`]) and corners ([`Sel::CutVertex`]) are that sheet's.
+//! body's exact faces and kept to what the section's other planes keep
+//! ([`solidcraft_kernel::plane_section_regions_within`]). [`Sel::CutFace`] names it by its body,
+//! the section's plane and the picked point; what it is measured and drawn as is a flat sheet of
+//! that region. An edge ([`Sel::CutEdge`]) and a corner ([`Sel::CutVertex`]) of one are named the
+//! same way, and are the sheet's own.
 //!
 //! Cutting a body can take a while, so the answer is kept (shared by the session's copies) and
 //! the window asks for it on another thread: [`Session::cut_face_ready`] never cuts,
 //! [`Session::cut_face_work`] is what the other thread runs.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use cad_values::{Plane, Vec2, Vec3};
@@ -16,7 +18,7 @@ use solidcraft_doc::{ModelBody, ModelState};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::{
     self as kernel, Body,
-    api::record::{Loop2, Region2},
+    api::record::{Loop2, Region2, Seg2},
 };
 
 use crate::{SectionPlane, SectionState, Sel, Session, section_cuts};
@@ -25,7 +27,7 @@ use crate::{SectionPlane, SectionState, Sel, Session, section_cuts};
 pub(crate) const SECTION_JOIN: f64 = 1e-6;
 /// How far off the section's plane a picked point may be (mm).
 const ON_PLANE: f64 = 0.01;
-/// How many bodies' cuts are kept.
+/// How many bodies' cuts are kept, besides those of the picked cut faces.
 const KEPT: usize = 24;
 
 /// One connected cut face: an exact region of the section's plane.
@@ -61,22 +63,20 @@ impl CutFace {
         inside(&self.region.outer) && !self.region.holes.iter().any(inside)
     }
 
-    /// How far `p` is from the face's border (mm).
-    fn border_distance(&self, p: Vec2) -> f64 {
+    /// How far `p` is from the face's border (mm), when that is no more than `reach`. The kernel
+    /// measures it on the border's own curves, and only on the pieces that may come so near.
+    fn border_within(&self, p: Vec2, reach: f64) -> Option<f64> {
         let segs = self.region.loops().flat_map(|lp| &lp.segs);
-        segs.map(|seg| {
-            kernel::affine::segment_distance(seg, p).or_else(|| {
-                // A free-form piece: near enough on its own points, for a pick beside it.
-                let points: Vec<[f64; 2]> = (0..=64)
-                    .map(|i| {
-                        let q = kernel::affine::segment_point(seg, f64::from(i) / 64.0);
-                        [q.x, q.y]
-                    })
-                    .collect();
-                kernel::points::polyline_2d_closest_point([p.x, p.y], &points).ok().flatten().map(|(d, _)| d)
-            })
-        })
-        .fold(f64::INFINITY, |least, d| least.min(d.unwrap_or(f64::INFINITY)))
+        let beside = segs.filter(|seg| kernel::curves::seg_ctrl_aabb_dist2(seg, p) <= reach * reach);
+        let far = beside.filter_map(|seg| kernel::affine::segment_distance(seg, p).or_else(|| self.curve_distance(seg, p)));
+        far.filter(|d| *d <= reach).min_by(f64::total_cmp)
+    }
+
+    /// How far `p` is from a free-form piece of the border (mm).
+    fn curve_distance(&self, seg: &Seg2, p: Vec2) -> Option<f64> {
+        let curve = kernel::curves::seg_curve(seg, &self.plane).ok()??;
+        let at = self.plane.to_world(p);
+        kernel::curves::closest_point(&curve, [at.x, at.y, at.z], SECTION_JOIN).ok()?.map(|found| found.distance)
     }
 
     /// The face's corners, in the world: where one piece of its border ends and the next begins.
@@ -133,52 +133,27 @@ impl Cut {
         let plane = Plane::from_normal(self.at.origin, self.at.normal)
             .filter(|p| p.origin.is_finite() && p.x.is_finite() && p.y.is_finite())
             .ok_or("the section's plane must be finite")?;
-        let regions = kernel::plane_section_regions(&self.body, &plane, SECTION_JOIN).map_err(|e| e.to_string())?;
-        let regions = kept_by(&plane, regions, &self.others, &self.body)?;
+        let others: Vec<(Vec3, Vec3)> = self.others.iter().map(|c| (c.origin, c.normal)).collect();
+        let regions = kernel::plane_section_regions_within(&self.body, &plane, &others, SECTION_JOIN).map_err(|e| e.to_string())?;
         Ok(regions.into_iter().map(|region| Arc::new(CutFace { plane, region, feature: self.feature, sheet: OnceLock::new() })).collect())
     }
-}
-
-/// The part of `regions`, flat regions of `body`'s size in `plane`, that every one of `others` keeps.
-fn kept_by(plane: &Plane, regions: Vec<Region2>, others: &[SectionPlane], body: &Body) -> Result<Vec<Region2>, String> {
-    // A square with room for the whole body, cut back along each plane's line in this one.
-    let bounds = body.exact_bounds().map_err(|e| e.to_string())?;
-    let (middle, reach) = (plane.to_local(bounds.center()), bounds.diagonal() + 1.0);
-    let corner = |x: f64, y: f64| Vec2::new(middle.x + x * reach, middle.y + y * reach);
-    let mut kept = Loop2::polygon(&[corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)]);
-    let mut whole = true;
-    for other in others {
-        let line = Plane::from_normal(other.origin, other.normal).and_then(|p| kernel::datum::planes_meet(plane, &p).ok());
-        if let Some((on, _)) = line {
-            let foot = plane.to_local(on);
-            kept = cad_geom::plate_layout::clip_half_plane(&kept, foot, plane.to_local(on + other.normal) - foot);
-            whole = false;
-        } else if !other.keeps(plane.origin, SECTION_JOIN) {
-            // A plane beside this one keeps all of it, or nothing.
-            return Ok(Vec::new());
-        }
-    }
-    if whole {
-        return Ok(regions);
-    }
-    if kept.segs.is_empty() {
-        return Ok(Vec::new());
-    }
-    let kept = Region2 { outer: kept, holes: Vec::new() };
-    let cut = kernel::planar_regions_boolean_with_history(&regions, &[kept], kernel::BoolOp::Intersect, SECTION_JOIN).map_err(|e| e.to_string())?;
-    Ok(cut.into_iter().map(|r| r.region).collect())
 }
 
 type Faces = Arc<OnceLock<Result<Vec<Arc<CutFace>>, String>>>;
 
 /// The cuts last asked for, newest last; the session's copies share them.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Cache(Arc<Mutex<Vec<(Cut, Faces)>>>);
+pub(crate) struct Cache {
+    cuts: Arc<Mutex<Vec<(Cut, Faces)>>>,
+    /// How many picks have their cuts here, besides the last [`KEPT`] asked for
+    /// ([`Session::keep_cut_faces`]).
+    picked: Arc<AtomicUsize>,
+}
 
 impl Cache {
     /// The place of `cut`'s answer, made (empty) when `make`.
     fn slot(&self, cut: &Cut, make: bool) -> Option<Faces> {
-        let mut kept = self.0.lock().ok()?;
+        let mut kept = self.cuts.lock().ok()?;
         if let Some(i) = kept.iter().position(|(c, _)| c.same(cut)) {
             let entry = kept.remove(i);
             let faces = entry.1.clone();
@@ -188,9 +163,9 @@ impl Cache {
         if !make {
             return None;
         }
-        if kept.len() >= KEPT {
-            kept.remove(0);
-        }
+        let room = KEPT.saturating_add(self.picked.load(Ordering::Relaxed));
+        let over = (kept.len() + 1).saturating_sub(room);
+        kept.drain(..over.min(kept.len()));
         let faces = Faces::default();
         kept.push((cut.clone(), faces.clone()));
         Some(faces)
@@ -255,11 +230,11 @@ impl CutFaceWork {
     fn pick(&self, faces: &[Arc<CutFace>]) -> Option<Arc<CutFace>> {
         let at = |f: &Arc<CutFace>| f.plane.to_local(self.point);
         let off = |f: &Arc<CutFace>| match self.part {
-            Part::Face | Part::Edge => f.border_distance(at(f)),
-            Part::Corner => f.corner_at(self.point).map_or(f64::INFINITY, |(_, d)| d),
+            Part::Face | Part::Edge => f.border_within(at(f), self.beside()),
+            Part::Corner => f.corner_at(self.point).map(|(_, d)| d).filter(|d| *d <= self.beside()),
         };
         let holding = faces.iter().find(|f| self.part == Part::Face && f.holds(at(f)));
-        let beside = || nearest(faces.iter().map(|f| (f, off(f)))).filter(|(_, d)| *d <= self.beside()).map(|(f, _)| f);
+        let beside = || nearest(faces.iter().filter_map(|f| Some((f, off(f)?)))).map(|(f, _)| f);
         holding.or_else(beside).cloned()
     }
 }
@@ -323,6 +298,13 @@ impl Session {
             Ok(work) => work.ready(),
             Err(e) => Some(Err(e)),
         }
+    }
+
+    /// Keep the cuts of `picks` picked cut faces at hand, besides the last ones asked for. The
+    /// window asks for every pick each frame, so without room for all of them each search would
+    /// push out the cut of another pick.
+    pub fn keep_cut_faces(&self, picks: usize) {
+        self.cut_faces.picked.store(picks, Ordering::Relaxed);
     }
 
     /// Whether two picks are of one cut face, as far as that is known without cutting. Edges and
