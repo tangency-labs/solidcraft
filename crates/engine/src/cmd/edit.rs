@@ -1772,6 +1772,57 @@ fn suppress(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, TimelineSuppressResult { changed, failing: Vec::new(), param_warnings: Vec::new() })
 }
 
+/// Refuse a number in `set` that a design file cannot hold (more than [`solidcraft_doc::format::MAX_REAL`]
+/// either way), naming the feature, the field and the number. A feature that is not built (behind
+/// the history marker, or suppressed) takes such a number without ever meeting it, and the design
+/// then saves but does not open again; a built one failed with a message that did not name the
+/// number (`expected a string`, or the kernel's own text).
+///
+/// A field the feature stores as an integer (an id, a counter, an index) is never limited, as the
+/// design file's own check leaves it: an integer in `set` where `before`, the feature as stored,
+/// has an integer. An integer given for a coordinate or a size is a float once stored, and is checked.
+/// A container nested deeper than a design file holds is refused rather than left unchecked.
+fn refuse_numbers_beyond_the_file(set: &Value, before: Option<&Value>, feature: &str, path: &mut Vec<Step>, cmd: &str) -> Result<()> {
+    const DEEPEST: usize = 32;
+    match set {
+        Value::Number(n) => {
+            let stored_as_integer = matches!(before, Some(Value::Number(m)) if m.is_u64() || m.is_i64());
+            if stored_as_integer && (n.is_u64() || n.is_i64()) {
+                return Ok(());
+            }
+            if let Some(x) = n.as_f64().filter(|x| !x.is_finite() || x.abs() > solidcraft_doc::format::MAX_REAL) {
+                return Err(bad(
+                    cmd,
+                    format!(
+                        "{feature}: `{}` is {x:e}, past what a design file holds ({:e} either way); a design with it would not open again",
+                        path_text(path),
+                        solidcraft_doc::format::MAX_REAL
+                    ),
+                ));
+            }
+        }
+        Value::Object(_) | Value::Array(_) if path.len() >= DEEPEST => {
+            return Err(bad(cmd, format!("{feature}: `{}` nests deeper than a design file holds", path_text(path))));
+        }
+        Value::Object(o) => {
+            for (k, v) in o {
+                path.push(Step::Key(k.clone()));
+                refuse_numbers_beyond_the_file(v, before.and_then(|b| b.get(k)), feature, path, cmd)?;
+                path.pop();
+            }
+        }
+        Value::Array(a) => {
+            for (i, v) in a.iter().enumerate() {
+                path.push(Step::Index(i));
+                refuse_numbers_beyond_the_file(v, before.and_then(|b| b.get(i)), feature, path, cmd)?;
+                path.pop();
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn merge(dst: &mut Value, src: &Value, depth: usize) {
     if depth > 16 {
         return;
@@ -2613,6 +2664,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let unbuilt_before = s.doc.marker.is_some_and(|m| s.doc.features.get(m..idx).is_some_and(|between| between.iter().any(|feat| !feat.suppressed)));
     let before = serde_json::to_value(&f).map_err(|e| EngineError::Other(e.to_string()))?;
     let set = expand_dotted(set, Some(&before), cmd, 0)?;
+    refuse_numbers_beyond_the_file(&set, Some(&before), &f.name, &mut Vec::new(), cmd)?;
     let (set, clear_direction) = take_cleared_hole_direction(set, &f.kind, cmd)?;
     refuse_hole_clearance_edit(&set, &f.kind, cmd)?;
     refuse_chamfer_both_second_sizes(&set, &before, &f.kind, cmd)?;
