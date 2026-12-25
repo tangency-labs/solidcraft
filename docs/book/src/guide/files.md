@@ -251,6 +251,11 @@ bodies as one 3MF object whose parts are those bodies. PrusaSlicer, OrcaSlicer, 
 Cura then load it as one object with a part per body, and each part can take its own filament. The
 design's own bodies, and a component with a single body, stay objects of their own.
 
+A part placed many times is written once in a 3MF: each other placement is an object of its own
+name that places the same mesh, so the file grows with the number of different parts. A placement
+in another colour, a mirrored body, an imported mesh, a body laid on its print face, and every body
+of a 3MF with face tags or a file sent with **Send to Slicer** keep a mesh of their own.
+
 **File → Send to Slicer** (also on the Insert tab's Files panel, and in the right-click menu of a
 body) is the short way: it saves the selected bodies as a 3MF in millimetres, without face tags,
 and sends it to a slicer. It always asks which one and pre-selects the slicer you used last time,
