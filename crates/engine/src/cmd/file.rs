@@ -496,7 +496,17 @@ pub(super) fn import_cache() -> Option<solidcraft_io::ImportCache> {
 /// kernel and the evaluation source are the same, even when the file kept no model cache. For the
 /// app and the CLI at start, after the kernel is chosen; `SOLIDCRAFT_NO_MODEL_CACHE` keeps none.
 pub fn use_step_import_store() {
-    let store = import_cache().filter(|_| solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_none()).and_then(|cache| cache.step_store());
+    let cache = import_cache().filter(|_| solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_none());
+    let store = cache.as_ref().and_then(solidcraft_io::ImportCache::step_store);
+    #[cfg(not(target_arch = "wasm32"))]
+    if store.is_some()
+        && let Some(cache) = cache
+    {
+        // Drop dead earlier-build entries in `imports/` without blocking startup (#35637).
+        let _ = std::thread::Builder::new().name("import-cache-prune".into()).spawn(move || {
+            let _ = cache.prune_stale();
+        });
+    }
     solidcraft_kernel::set_import_store(store);
 }
 
@@ -2852,7 +2862,7 @@ impl OpenedEvaluation {
         if has_model {
             return None;
         }
-        let cache = import_cache().filter(|_| solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_none())?.within(OPENED_DESIGNS);
+        let cache = import_cache().filter(|_| solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_none())?.within(OPENED_DESIGNS).keep_other_builds();
         let file = super::design_link::absolute(std::path::Path::new(path));
         let key = solidcraft_io::ImportCache::design_key(content?, &file.to_string_lossy());
         let (model, current) = match cache.read_design(&key) {
