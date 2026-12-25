@@ -245,6 +245,27 @@ pub struct NotInFile {
     /// Cable routes without a Cable body.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cable_routes: usize,
+    /// Datums, geometric tolerances and dimensions on the written bodies, when `pmi` is off.
+    /// `file.export_step` with `pmi: true` writes them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub annotations: usize,
+    /// Hidden bodies that `visible_only` left out.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub hidden_bodies: usize,
+    /// Why, for each count above that one of the export's options decided, by the count's name. A
+    /// count without a reason is of something a STEP export can't write yet.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub reasons: std::collections::BTreeMap<String, LossReason>,
+}
+
+/// Which way an export's option was set when it kept something out of the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LossReason {
+    /// The option that writes it is off.
+    OptionOff,
+    /// The option that leaves it out is on.
+    OptionOn,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -1258,10 +1279,14 @@ pub struct ExportResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pmi: Option<PmiWritten>,
     /// STEP: how many moving joints and cable routes between the written parts the file does not
-    /// hold. Left out when there are none. The features and sketches of a design are never in a
+    /// hold, and what the export's options left out. Left out when there is nothing. The features and sketches of a design are never in a
     /// STEP file, and other things it leaves out (named views, for example) are not counted yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_in_file: Option<NotInFile>,
+    /// STEP: how many bodies hidden in the design are in the file. The file doesn't say that they are
+    /// hidden, so its reader sees them. `visible_only` leaves them out. Left out when there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_in_file: Option<usize>,
     /// `file.export` with `model_threads`: how many thread features were modelled in the copy the
     /// file is written from, those on bodies `bodies` leaves out included (a thread does not always
     /// record its body).

@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.exported_hidden_in_file": "Hidden bodies are in the file and will be visible ({count}).",
+    "ui.not_in_file_hidden_bodies": "hidden bodies ({count})"
+  },
+  "ar": {
+    "ui.exported_hidden_in_file": "الأجسام المخفية موجودة في الملف وستكون ظاهرة ({count}).",
+    "ui.not_in_file_hidden_bodies": "الأجسام المخفية ({count})"
+  },
+  "de": {
+    "ui.exported_hidden_in_file": "Ausgeblendete Körper sind in der Datei und werden sichtbar sein ({count}).",
+    "ui.not_in_file_hidden_bodies": "ausgeblendete Körper ({count})"
+  },
+  "he": {
+    "ui.exported_hidden_in_file": "גופים מוסתרים נמצאים בקובץ ויהיו גלויים ({count}).",
+    "ui.not_in_file_hidden_bodies": "גופים מוסתרים ({count})"
+  },
+  "ja": {
+    "ui.exported_hidden_in_file": "非表示のボディもファイルに含まれ、表示されます ({count})。",
+    "ui.not_in_file_hidden_bodies": "非表示のボディ ({count})"
+  },
+  "ko": {
+    "ui.exported_hidden_in_file": "숨긴 바디가 파일에 포함되어 있으며 표시됩니다 ({count}).",
+    "ui.not_in_file_hidden_bodies": "숨긴 바디 ({count})"
+  },
+  "vi": {
+    "ui.exported_hidden_in_file": "Các khối đang ẩn có trong tệp và sẽ hiển thị ({count}).",
+    "ui.not_in_file_hidden_bodies": "khối đang ẩn ({count})"
+  },
+  "zh": {
+    "ui.exported_hidden_in_file": "隐藏的实体也在文件中，并将可见 ({count})。",
+    "ui.not_in_file_hidden_bodies": "隐藏的实体 ({count})"
+  }
+}

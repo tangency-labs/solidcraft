@@ -98,6 +98,13 @@ joints or cable routes between them, the status line says how many the file does
 reply of `file.export_step` and `file.export` counts them in `not_in_file`. A route with a Cable body
 is written as that body.
 
+The reply counts what the export's options decide in the same place, with the reason:
+`"not_in_file": {"annotations": 3, "reasons": {"annotations": "option_off"}}` says that three datums,
+tolerances or dimensions are missing because `pmi` is off, and `hidden_bodies` with `option_on` that
+`visible_only` left hidden bodies out. A count without a reason is of something a STEP export can't
+write yet. Without `visible_only`, hidden bodies are in the file and its reader sees them:
+`hidden_in_file` says how many, and so does the status line.
+
 When you insert a STEP assembly with `file.insert_step`, the file becomes a component in the
 design. Exporting the whole design adds a level above that component. To keep the same assembly
 depth across repeated imports and exports, call `file.export_step` with

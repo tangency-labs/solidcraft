@@ -679,6 +679,9 @@ fn export_replies_match_the_output_schema() {
         let reply_with_losses =
             json!({"path": at("o.step"), "bytes": 2048, "format": "Step", "not_in_file": {"moving_joints": 1, "cable_routes": 2}});
         assert!(conforms(schema, schema, &reply_with_losses), "{reply_with_losses} doesn't match {schema}");
+        let options = json!({"annotations": 3, "hidden_bodies": 1, "reasons": {"annotations": "option_off", "hidden_bodies": "option_on"}});
+        let reply_with_options = json!({"path": at("o.step"), "bytes": 2048, "format": "Step", "not_in_file": options, "hidden_in_file": 2});
+        assert!(conforms(schema, schema, &reply_with_options), "{reply_with_options} doesn't match {schema}");
         assert!(schema.to_string().contains("\"not_in_file\""), "the export reply declares not_in_file: {schema}");
     }
     let _ = std::fs::remove_dir_all(&dir);
