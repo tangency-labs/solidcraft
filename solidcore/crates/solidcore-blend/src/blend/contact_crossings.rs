@@ -50,6 +50,9 @@
 //! Deviations: none of upstream's; no recursion (the bisection and the Newton steps are
 //! bounded loops, [`BISECTIONS`] and [`NEWTON_STEPS`]).
 
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
 use crate::error::EntityRef;
 use crate::error::Result;
 use crate::geom::extent3d::Extent3d;
@@ -74,6 +77,9 @@ const STATIONS: u32 = 64;
 /// Halvings of a station interval holding a crossing.
 const BISECTIONS: u32 = 48;
 
+/// The most half a round's own turn can be (radians): [`crease_turn`] is at most a right angle.
+const HALF_OWN_MOST: f64 = core::f64::consts::FRAC_PI_4;
+
 /// Newton steps of one ball solve.
 const NEWTON_STEPS: u32 = 40;
 
@@ -91,6 +97,89 @@ struct Side {
     /// past: each edge, a face past it (the face across it, or one reached from that across
     /// seams) and its turn (radians, [`crease_turn`]).
     creases: Vec<(EdgeId, FaceId, f64)>,
+}
+
+/// Some of a face's edges, in its order, each with the face across it.
+type AcrossSeams = Rc<[(EdgeId, FaceId)]>;
+
+/// What lies across the edges of the faces the rounds roll on, each face's edges measured once:
+/// every round along a face asks the same of all its edges, so a flat face with `n` rounded
+/// edges takes `n` measures, not `n` squared. Holds for one body while it is not edited.
+#[derive(Default)]
+struct Neighbours {
+    /// For each face, in its edges' order, what a contact on it may roll on to
+    /// ([`Neighbours::rolls`]).
+    rolls: BTreeMap<FaceId, Rc<[Across]>>,
+    /// For each face and Join budget (degrees, as its bits), in its edges' order, the seams
+    /// tangent within the budget with the face across each.
+    seams: BTreeMap<(FaceId, u64), AcrossSeams>,
+}
+
+/// A face across an edge that a contact may roll on to.
+struct Across {
+    edge: EdgeId,
+    beyond: FaceId,
+    /// The crease's turn (radians), `None` where the two are tangent within
+    /// [`ROLL_TANGENCY_DEG`].
+    crease: Option<f64>,
+}
+
+impl Neighbours {
+    /// The faces across `face`'s edges tangent to it within [`ROLL_TANGENCY_DEG`], or across a
+    /// crease turning less than [`HALF_OWN_MOST`], the most half a round's own turn can be.
+    ///
+    /// # Errors
+    /// Those of the topology queries and the tangency tests.
+    fn rolls(&mut self, k: &Kernel, b: &mut Brep, face: FaceId) -> Result<Rc<[Across]>> {
+        if let Some(known) = self.rolls.get(&face) {
+            return Ok(Rc::clone(known));
+        }
+        let mut found = Vec::new();
+        for edge in crate::topology::face::p4::edges(b, face, None, false, None)? {
+            if let Some(beyond) = tangent_beyond(k, b, edge, face, ROLL_TANGENCY_DEG)? {
+                found.push(Across {
+                    edge,
+                    beyond,
+                    crease: None,
+                });
+            } else if let Some((beyond, turn)) = crease_beyond(k, b, edge, face)? {
+                found.push(Across {
+                    edge,
+                    beyond,
+                    crease: Some(turn),
+                });
+            }
+        }
+        let found: Rc<[Across]> = found.into();
+        self.rolls.insert(face, Rc::clone(&found));
+        Ok(found)
+    }
+
+    /// The edges of `face` tangent within `budget_deg`, each with the face across it.
+    ///
+    /// # Errors
+    /// Those of the topology queries and the tangency tests.
+    fn seams(
+        &mut self,
+        k: &Kernel,
+        b: &mut Brep,
+        face: FaceId,
+        budget_deg: f64,
+    ) -> Result<AcrossSeams> {
+        let key = (face, budget_deg.to_bits());
+        if let Some(known) = self.seams.get(&key) {
+            return Ok(Rc::clone(known));
+        }
+        let mut found = Vec::new();
+        for g in crate::topology::face::p4::edges(b, face, None, false, None)? {
+            if let Some(beyond) = tangent_beyond(k, b, g, face, budget_deg)? {
+                found.push((g, beyond));
+            }
+        }
+        let found: Rc<[(EdgeId, FaceId)]> = found.into();
+        self.seams.insert(key, Rc::clone(&found));
+        Ok(found)
+    }
 }
 
 impl Side {
@@ -192,7 +281,7 @@ pub fn contact_crossings(
     e: EdgeId,
     radius: f64,
 ) -> Result<Option<Vec<f64>>> {
-    let (crossings, _) = crossings_and_roll(k, b, e, radius)?;
+    let (crossings, _) = crossings_and_roll(k, b, e, radius, &mut Neighbours::default())?;
     Ok(crossings.map(|found| found.into_iter().map(|(t, _, _)| t).collect()))
 }
 
@@ -205,6 +294,7 @@ fn crossings_and_roll(
     b: &mut Brep,
     e: EdgeId,
     radius: f64,
+    neighbours: &mut Neighbours,
 ) -> Result<(Option<Vec<Crossing>>, Vec<RolledCrease>)> {
     if !(radius.is_finite() && radius > 0.0) {
         return Ok((None, Vec::new()));
@@ -220,8 +310,8 @@ fn crossings_and_roll(
         ROLL_TANGENCY_DEG,
     );
     let mut sides = [
-        side_of(k, b, e, f0, budget_deg)?,
-        side_of(k, b, e, f1, budget_deg)?,
+        side_of(k, b, e, f0, budget_deg, neighbours)?,
+        side_of(k, b, e, f1, budget_deg, neighbours)?,
     ];
     if sides
         .iter()
@@ -430,6 +520,7 @@ pub fn may_cross_seams(k: &Kernel, b: &mut Brep, edges: &[EdgeId], radii: &[f64]
     if edges.len() != radii.len() {
         return Ok(false);
     }
+    let mut neighbours = Neighbours::default();
     for (&e, &radius) in edges.iter().zip(radii) {
         if !(radius.is_finite() && radius > 0.0) {
             continue;
@@ -440,7 +531,10 @@ pub fn may_cross_seams(k: &Kernel, b: &mut Brep, edges: &[EdgeId], radii: &[f64]
             ROLL_TANGENCY_DEG,
         );
         for f in edge::faces(b, e, None)? {
-            if !side_of(k, b, e, f, budget_deg)?.seams.is_empty() {
+            if !side_of(k, b, e, f, budget_deg, &mut neighbours)?
+                .seams
+                .is_empty()
+            {
                 return Ok(true);
             }
         }
@@ -466,12 +560,14 @@ pub fn split_at_contact_crossings(
     }
     let mut found = Vec::new();
     let mut rolled_creases: Vec<(EdgeId, f64)> = Vec::new();
+    // the body is split only once every edge's crossings are found
+    let mut neighbours = Neighbours::default();
     for (&e, &r) in edges.iter().zip(radii) {
         // every edge of the pass is rolled over in its session, split or not: the creases any
         // of them rolls over
         // an edge whose crossings are not decided is not split, but the creases its solved
         // stations' contacts lie past are rolled over all the same
-        let (crossings, creases) = crossings_and_roll(k, b, e, r)?;
+        let (crossings, creases) = crossings_and_roll(k, b, e, r, &mut neighbours)?;
         let crossings = crossings.unwrap_or_default();
         let ts = crossings_off_junctions(b, e, edges, crossings)?;
         for (g, turn) in creases {
@@ -537,29 +633,36 @@ pub fn split_at_contact_crossings(
 /// tangent to it within [`ROLL_TANGENCY_DEG`] or across a crease turning less than half the
 /// round's own turn at `e` ([`crease_turn`], recorded as creases), and, from those, the faces
 /// across seams tangent within `budget_deg`, recorded as seams.
-fn side_of(k: &Kernel, b: &mut Brep, e: EdgeId, face: FaceId, budget_deg: f64) -> Result<Side> {
+fn side_of(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    face: FaceId,
+    budget_deg: f64,
+    neighbours: &mut Neighbours,
+) -> Result<Side> {
     let mut faces = vec![face];
     let mut steps = vec![0_u32];
     // a side's contact normal stays on its side of the plane halving the round's own turn
     // (where the ball touches both its faces its centre is on that plane): a face across a
     // crease turning half that or more holds no contact of this side
-    let half_own = crease_turn(k, b, e)?.map_or(0.0, |t| 0.5 * t);
+    let rolls = neighbours.rolls(k, b, face)?;
+    let half_own = if rolls.iter().any(|a| a.edge != e && a.crease.is_some()) {
+        crease_turn(k, b, e, None)?.map_or(0.0, |t| 0.5 * t)
+    } else {
+        0.0
+    };
     let mut creases = Vec::new();
-    for g in crate::topology::face::p4::edges(b, face, None, false, None)? {
-        if g == e {
+    for across in rolls.iter().filter(|a| a.edge != e) {
+        let beyond = across.beyond;
+        let reached = across.crease.is_none_or(|turn| turn < half_own);
+        if !reached || faces.contains(&beyond) {
             continue;
         }
-        if let Some(beyond) = tangent_beyond(k, b, g, face, ROLL_TANGENCY_DEG)? {
-            if !faces.contains(&beyond) {
-                faces.push(beyond);
-                steps.push(1);
-            }
-        } else if let Some((beyond, turn)) = crease_beyond(k, b, g, face)? {
-            if turn < half_own && !faces.contains(&beyond) {
-                faces.push(beyond);
-                steps.push(1);
-                creases.push((g, beyond, turn));
-            }
+        faces.push(beyond);
+        steps.push(1);
+        if let Some(turn) = across.crease {
+            creases.push((across.edge, beyond, turn));
         }
     }
     let mut seams = Vec::new();
@@ -567,13 +670,10 @@ fn side_of(k: &Kernel, b: &mut Brep, e: EdgeId, face: FaceId, budget_deg: f64) -
     while let Some(&f) = faces.get(at) {
         let next_step = steps.get(at).copied().unwrap_or(0).saturating_add(1);
         at += 1;
-        for g in crate::topology::face::p4::edges(b, f, None, false, None)? {
+        for &(g, beyond) in neighbours.seams(k, b, f, budget_deg)?.iter() {
             if g == e || seams.iter().any(|&(s, _)| s == g) {
                 continue;
             }
-            let Some(beyond) = tangent_beyond(k, b, g, f, budget_deg)? else {
-                continue;
-            };
             seams.push((g, [f, beyond]));
             if !faces.contains(&beyond) && faces.len() < 16 {
                 faces.push(beyond);
@@ -601,9 +701,9 @@ fn side_of(k: &Kernel, b: &mut Brep, e: EdgeId, face: FaceId, budget_deg: f64) -
 }
 
 /// The face across `g` from `face`, with the crease's turn ([`crease_turn`]), where the two
-/// faces turn by less than a right angle all along `g` as the roll-over's tangency test
-/// measures it: a roll-over within a tolerance below a right angle may take them as tangent.
-/// `None` at a right angle (a box's edge), and for an edge with no other face. Whether a
+/// faces turn by less than [`HALF_OWN_MOST`] all along `g` as the roll-over's tangency test
+/// measures it: a crease turning more is past half of any round's own turn ([`side_of`]).
+/// `None` for one turning more (a box's edge), and for an edge with no other face. Whether a
 /// contact of the ball lies on the face beyond is the ball's solve's to say ([`ball_at`]).
 fn crease_beyond(
     k: &Kernel,
@@ -611,12 +711,9 @@ fn crease_beyond(
     g: EdgeId,
     face: FaceId,
 ) -> Result<Option<(FaceId, f64)>> {
-    let Some(turn) = crease_turn(k, b, g)? else {
+    let Some(turn) = crease_turn(k, b, g, Some(HALF_OWN_MOST))? else {
         return Ok(None);
     };
-    if turn >= core::f64::consts::FRAC_PI_2 {
-        return Ok(None);
-    }
     Ok(edge::faces(b, g, None)?
         .into_iter()
         .find(|&f| f != face)
@@ -628,18 +725,23 @@ fn crease_beyond(
 /// tangency test reads (`test_manifold_tangent_rollover`, 0.34 of the way),
 /// each as that test measures it (`manifold_turn_at`): a roll-over whose tangency tolerance is
 /// at least this takes the faces as tangent there. `None` where the measure fails (an edge
-/// with no mate).
-fn crease_turn(k: &Kernel, b: &mut Brep, g: EdgeId) -> Result<Option<f64>> {
+/// with no mate), and, given `under`, where the turn is not under it: the first station that
+/// turns as much answers.
+fn crease_turn(k: &Kernel, b: &mut Brep, g: EdgeId, under: Option<f64>) -> Result<Option<f64>> {
     let ivl = edge::interval(b, g)?;
     let mut most = 0.0_f64;
     let params = (0..STATIONS)
         .map(|i| (f64::from(i) + 0.5) / f64::from(STATIONS))
         .chain(core::iter::once(0.34));
     for s in params {
+        k.work_counters.add_crease_turn_station();
         match crate::blend::fillet_solver::p1::manifold_turn_at(k, b, g, ivl.evaluate(s)) {
             Ok(turn) if turn.is_finite() => most = most.max(turn),
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             Ok(_) | Err(_) => return Ok(None),
+        }
+        if under.is_some_and(|under| most >= under) {
+            return Ok(None);
         }
     }
     Ok(Some(most))

@@ -16,6 +16,7 @@
 //! | `station_map` (private) | (none; SolidCraft's `station_map`) |
 //! | [`side_planes()`]    | (none) |
 //! | [`move_rail_station`] | (none; SolidCraft's `station_map` applied) |
+//! | [`span_normal`], [`folds_back`], [`Fold`] | (none) |
 //! | `warp` (private)     | (none; SolidCraft's `warp_station`/`refine`, PR #12188) |
 //! | [`certificate`]      | (none) |
 //!
@@ -106,9 +107,11 @@
 //! almost in line along the loft land on both. No recursion: the refinement is a loop.
 
 pub mod centerline;
+mod fold;
 pub mod side_planes;
 mod warp;
 
+pub use fold::{folds_back, span_normal, Fold};
 use side_planes::{directions, kept_map, side_planes, SidePlane};
 use warp::{refine_column, warp_station, WARP_SPANS};
 
