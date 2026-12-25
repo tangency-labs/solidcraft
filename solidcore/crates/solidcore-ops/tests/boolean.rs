@@ -11816,9 +11816,9 @@ fn a_cone_just_touching_a_flat_at_its_rims_start_cuts_every_corner() {
 /// them have one seam line, which is turned as one: a rim between two of them left with a vertex
 /// of each seam would be cut in two there. The upper cone widens downwards.
 ///
-/// By hand, the prism of height 2 x 3.039 is two of the prism of height 3.039 standing foot to
-/// foot at the cones' rims, so what is inside the blank and what is outside it are twice those,
-/// and the cut leaves a ring at each end.
+/// By hand, the plane halfway up cuts it into two halves of the height 3.039, each with one rim
+/// at its end, so what is inside the blank and what is outside it are twice those of one half.
+/// The corners reach out to 6.5, inside the cylinder of 6.825, so the cut leaves two rings.
 #[test]
 #[allow(clippy::disallowed_methods, clippy::panic)] // the angle's tangent; the failure names its case
 fn a_cone_at_each_end_just_touching_a_flat_at_its_rims_start_cuts_every_corner() {
