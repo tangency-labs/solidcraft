@@ -14729,7 +14729,14 @@ fn snap_ref(app: &SolveApp, item: &Sel, snap: &solidcraft_engine::snap::SnapPoin
         Sel::ExternalSketchCurve { sketch, id } => json!({"type": "sketch_curve", "sketch": sketch, "curve": id}),
         _ => return Err("this pick can't be used here".into()),
     };
-    Ok(json!({"type": "snap", "of": of, "kind": kind, "at": pt(snap.at)}))
+    let mut sent = json!({"type": "snap", "of": of, "kind": kind, "at": pt(snap.at)});
+    // The body says which face is meant where two bodies touch, as the halves of a split body do.
+    if kind == "face_centre"
+        && let Sel::Face { body, .. } = item
+    {
+        sent["body"] = json!(body);
+    }
+    Ok(sent)
 }
 
 /// The id of the point of sketch `sketch` at world point `at`.

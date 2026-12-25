@@ -2476,6 +2476,7 @@ fn offset_plane_through_a_faces_centre_follows_the_face() {
     d.inputs[1].items = vec![through];
     let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!(commands[0].1["through"]["kind"], "face_centre", "{commands:?}");
+    assert_eq!(commands[0].1["through"]["body"], "Block", "{commands:?}");
     h.step(&json!({ "key": "Enter" })).unwrap();
     assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
     h.app.run("parameters.change", json!({"name": "l", "expression": "17 mm"})).unwrap();
