@@ -647,6 +647,76 @@ fn a_hair_step_heals_where_the_tolerance_covers_a_real_gap() {
     assert!(after.edges.iter().all(|e| e.tolerance < TOLS.edge));
 }
 
+/// [`hair_step_box`] standing on `teeth` ridges: its bottom is a zigzag across x, two strips a
+/// ridge, so the front and the back get a corner at each fold and the body grows with `teeth`
+/// while the step, the two tops and the two sides beside it stay the same.
+fn hair_step_on_ridges(step: f64, teeth: usize, tols: Tols) -> Record {
+    let h = 10.0 + step;
+    let mut corners = vec![
+        [0.0, 0.0, 10.0],
+        [10.0, 0.0, 10.0],
+        [10.0, 5.0, 10.0],
+        [0.0, 5.0, 10.0],
+        [0.0, 5.0, h],
+        [10.0, 5.0, h],
+        [10.0, 10.0, h],
+        [0.0, 10.0, h],
+    ];
+    // the folds, front then back: at z = 0 between the ridges, at z = 1 in them
+    let folds = 2 * teeth + 1;
+    let (front, back) = (corners.len(), corners.len() + folds);
+    for y in [0.0, 10.0] {
+        for i in 0..folds {
+            let x = 10.0 * i as f64 / (folds - 1) as f64;
+            corners.push([x, y, if i % 2 == 0 { 0.0 } else { 1.0 }]);
+        }
+    }
+    let (fl, fr, bl, br) = (front, back - 1, back, back + folds - 1);
+    let mut cycles: Vec<Vec<usize>> = vec![
+        vec![0, 1, 2, 3],         // front half of the top
+        vec![3, 2, 5, 4],         // riser
+        vec![4, 5, 6, 7],         // back half of the top
+        vec![fr, br, 6, 5, 2, 1], // right
+        vec![fl, 0, 3, 4, 7, bl], // left
+    ];
+    // (each starts between two straight sides, so its plane is read from a square corner)
+    cycles.push([0].into_iter().chain(front..back).chain([1]).collect());
+    cycles.push([6].into_iter().chain((bl..=br).rev()).chain([7]).collect());
+    cycles.extend((0..folds - 1).map(|i| vec![front + i, back + i, back + i + 1, front + i + 1]));
+    let cycles: Vec<&[usize]> = cycles.iter().map(Vec::as_slice).collect();
+    polyhedron(&corners, &cycles, tols)
+}
+
+/// The heal of a hair step copies, to be able to put a refused edit back, the records its
+/// edits write and not the body (#36256): as many on a body with eight times the faces. The
+/// step heals the same way on both: its two end edges squeezed, the riser collapsed.
+#[test]
+fn the_records_a_heal_edit_copies_do_not_grow_with_the_body() {
+    use solidcore::heal::tolerance_defects::heal_short_edges_and_slivers;
+    use solidcore::topology::brep::p3::edit_brep;
+    let heal = |teeth: usize| {
+        let rec = hair_step_on_ridges(3e-4, teeth, TOLS);
+        let mut k = solidcore::Kernel::default();
+        let (mut b, _) = solidcore_convert::brep::to_kernel(&mut k, &rec, true).unwrap();
+        let faces = b.faces().len();
+        k.work_counters.reset();
+        let healed = edit_brep(&mut k, &mut b, |k, b, scope| {
+            heal_short_edges_and_slivers(k, b, scope.env)
+        })
+        .unwrap();
+        assert_eq!((healed.squeezed.len(), healed.collapsed.len()), (2, 1));
+        assert_eq!(b.faces().len(), faces - 1);
+        (faces, k.work_counters.heal_undo_records())
+    };
+    let (small, copied) = heal(8);
+    let (large, copied_large) = heal(64);
+    assert_eq!((small, large), (23, 135));
+    assert!(copied > 0);
+    assert_eq!(copied_large, copied);
+    // and the whole heal: one face fewer, the check passes
+    heals(&hair_step_on_ridges(3e-4, 8, TOLS), [22, 60, 40]);
+}
+
 /// The hair step ending in a 45° cap at the right face: four short edges squeezed (the cap's
 /// sides and the riser's ends), and two slivers collapsed (the cap, then the riser).
 #[test]
