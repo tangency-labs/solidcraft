@@ -288,6 +288,62 @@ fn a_covered_tube_s_bore_that_ends_just_below_the_floor_stays_open() {
     }
 }
 
+/// A bore that steps aside a little below the floor, and one that runs into a hole of radius `R`
+/// across it whose top is `top` below the floor: each goes on up through the blend as it leaves the
+/// floor. The first left a pit over the whole tube, as a slanted bore does. The second was filled
+/// above the floor, and closed there, with no message. The bore and the hole share a curved edge,
+/// whose highest places are nearer to the floor than its vertex may be.
+#[test]
+fn a_covered_tube_s_bore_that_steps_aside_or_meets_a_hole_across_it_stays_open() {
+    let disc = |radius: f64| PI * radius * radius;
+    // What a bore of 0.25 takes out below the floor above a hole of radius `r`, its top `top` below
+    // the floor, and that hole, 30 long: the hole's top falls away by r - sqrt(r^2 - x^2) at x aside.
+    let into_a_hole = |r: f64, top: f64| -> f64 {
+        let strips = 20_000_u32;
+        let over: f64 = (0..strips)
+            .map(|i| {
+                let x = 0.25 * (2.0 * (f64::from(i) + 0.5) / f64::from(strips) - 1.0);
+                (top + r - (r * r - x * x).sqrt()) * 2.0 * (0.0625 - x * x).sqrt() * 0.5 / f64::from(strips)
+            })
+            .sum();
+        over + disc(r) * 30.0
+    };
+    // the hole's radius and how far below the floor its top is; none for the bore that steps aside
+    for across in [None, Some((1.0, 0.1)), Some((1.0, 0.02)), Some((0.4, 0.05))] {
+        for round in [true, false] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [0, -30, 0], "length": 40, "width": 30, "height": 10, "body_name": "P"}));
+            run(&mut s, "solid.box", json!({"corner": [0, -10, 10], "length": 40, "width": 10, "height": 12, "operation": "join"}));
+            run(&mut s, "solid.cylinder", json!({"base": [10, -12, 9], "axis": "Z", "radius": 0.5, "height": 1.4, "operation": "join"}));
+            let (wide, under) = if let Some((r, top)) = across {
+                run(
+                    &mut s,
+                    "solid.cylinder",
+                    json!({"base": [10, -12, 10.0 - top - r], "axis": "Z", "radius": 0.25, "height": 30, "operation": "cut"}),
+                );
+                run(
+                    &mut s,
+                    "solid.cylinder",
+                    json!({"base": [10, -40, 10.0 - top - r], "axis": [0, 1, 0], "radius": r, "height": 60, "operation": "cut"}),
+                );
+                (0.25, into_a_hole(r, top))
+            } else {
+                run(&mut s, "solid.cylinder", json!({"base": [10, -12, 9.85], "axis": "Z", "radius": 0.35, "height": 30, "operation": "cut"}));
+                run(&mut s, "solid.cylinder", json!({"base": [10.15, -12, 7], "axis": "Z", "radius": 0.1, "height": 30, "operation": "cut"}));
+                (0.35, disc(0.35) * 0.15 + disc(0.1) * 2.85)
+            };
+            run(&mut s, "solid.box", json!({"corner": [24, -17, 6], "length": 3, "width": 2.5, "height": 40, "operation": "cut"}));
+            if round {
+                run(&mut s, "solid.fillet", json!({"edges": [[3, -10, 10]], "radius": 5}));
+            } else {
+                run(&mut s, "solid.chamfer", json!({"edges": [[3, -10, 10]], "distance": 5}));
+            }
+            let (made, want) = (volume(&mut s), covered_tube(40.0, round, wide, under));
+            assert!((made - want).abs() < 1e-5, "across {across:?}, round {round}: {made} against {want}");
+        }
+    }
+}
+
 /// `fillet-closed-space-under-a-tube-0.72.0.sc`, saved by SolidCraft 0.72.0 (`solidcraft-cli run
 /// --save`): the part of the test above with a bore that ends 0.2 below the floor and a round of 5,
 /// which left that 0.2 as a closed space and filled the bore above it. Opened, it is shown as saved.

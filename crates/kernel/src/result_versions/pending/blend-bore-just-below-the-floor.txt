@@ -1,1 +1,1 @@
-blend: a round or chamfer of a concave edge built with its floor carried on past a hole keeps the bore of a tube it covers open where the bore ends just below the floor, instead of leaving that end as a closed space in the part (#39830)
+blend: a round or chamfer of a concave edge built with its floor carried on past a hole keeps the bore of a tube it covers open where the bore ends, steps aside or meets another hole just below the floor, instead of filling it, opening the whole tube or leaving that end as a closed space in the part (#39830)
