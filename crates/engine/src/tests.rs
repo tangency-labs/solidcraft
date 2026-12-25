@@ -5956,6 +5956,22 @@ fn a_cut_face_is_picked_and_measured() {
     assert!(Arc::ptr_eq(&doc, &s.doc));
 }
 
+/// Finding a cut face that is cancelled, as with an agent's request, finds nothing out (#6620):
+/// the next one to ask, the window say, gets the face.
+#[test]
+fn a_cancelled_search_for_a_cut_face_is_no_answer() {
+    let mut s = holed_block();
+    run(&mut s, "inspect.section", json!({"plane": "XZ", "at": 20}));
+    let sel: Sel = serde_json::from_value(json!({"type": "cut_face", "body": "Block", "plane": 1, "point": [5, 20, 5]})).unwrap();
+    let stop = solidcraft_kernel::Stop::new();
+    stop.stop();
+    let mut copy = s.scratch();
+    copy.cut_as(&s);
+    assert!(stop.within(|| copy.cut_face(&sel)).is_err());
+    assert!(s.cut_face_ready(&sel).is_none(), "still to be found");
+    assert!(s.cut_face(&sel).is_ok());
+}
+
 /// Another plane of the section takes its side off a cut face, and a slice has two (#6620). The
 /// face at Y = 20 cut again at X = 10 is 10 x 25 = 250 mm², 70 mm round. The walls of a 10 mm
 /// slice about Y = 20 cut the hole 5 mm off its axis, where it is 2 x sqrt(64 - 25) wide.
