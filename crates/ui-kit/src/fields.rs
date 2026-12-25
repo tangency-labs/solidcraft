@@ -1581,26 +1581,29 @@ pub fn dropdown_with_keyboard_close(ui: &mut Ui, id: &str, selected: &mut usize,
     dropdown_indexed(ui, id, selected, options, true)
 }
 
-/// In a card that grows ([`super::Panel::grow_label`]), note how much wider the dropdown drawn at
-/// `trigger` must be to show the widest of `options` in full, `lead` being what it draws before
-/// the text. The largest of the card's dropdowns is published under
-/// [`super::Panel::choice_shortfall_key`]; a card whose host does not read it keeps its width.
-/// Tokens: the dropdown's.
-fn note_choice_width<'a>(ui: &Ui, trigger: &Response, options: impl Iterator<Item = &'a str>, lead: f32) {
-    // A pass that egui draws again hides what follows the request, but lays it out at its real
-    // width: the second pass needs the note as much as the next frame does (#32575).
-    if ui.is_sizing_pass() || !(ui.is_visible() || ui.ctx().will_discard()) {
+/// In a card that grows ([`super::Panel::grow_label`]), record the width this dropdown needs to
+/// show the widest of `options` in full, `lead` being what it draws before the text. Measuring
+/// from text metrics rather than the painted trigger avoids sub-pixel rounding feedback at
+/// fractional display scales. The enclosing card combines the widest dropdown with the label
+/// column under [`super::Panel::choice_width_key`]. Tokens: the dropdown's.
+fn note_choice_width<'a>(ui: &Ui, options: impl Iterator<Item = &'a str>, lead: f32) {
+    if !(ui.is_visible() || ui.is_sizing_pass() || ui.ctx().will_discard()) {
         return;
     }
-    let Some(&key) = ui.stack().iter().find_map(|node| node.tags().get_downcast::<egui::Id>(super::layout::GROW_LABEL)) else {
+    let Some(grow) = ui.stack().iter().find_map(|node| node.tags().get_downcast::<super::layout::GrowLabel>(super::layout::GROW_LABEL)).copied()
+    else {
         return;
     };
     let options: Vec<&str> = options.map(solidcraft_ui_text::tr_label).collect();
-    let shortfall = super::ContentWidth::dropdown(ui, &options) + lead - trigger.rect.width();
-    let key = super::Panel::choice_shortfall_key(key);
+    let needed = super::ContentWidth::dropdown(ui, &options) + lead;
+    let key = super::Panel::choice_needed_key(grow.key);
+    let pass = ui.ctx().cumulative_pass_nr();
     ui.ctx().data_mut(|d| {
-        let noted = d.get_temp::<f32>(key).map_or(shortfall, |other| other.max(shortfall));
-        d.insert_temp(key, noted);
+        let noted = match d.get_temp::<(u64, f32)>(key) {
+            Some((seen, other)) if seen == pass => other.max(needed),
+            _ => needed,
+        };
+        d.insert_temp(key, (pass, noted));
     });
 }
 
@@ -1620,7 +1623,7 @@ fn dropdown_indexed(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&str
             }
         }
     });
-    note_choice_width(ui, &trigger, options.iter().copied(), 0.0);
+    note_choice_width(ui, options.iter().copied(), 0.0);
     if *selected != before {
         trigger.mark_changed();
     }
@@ -1648,7 +1651,7 @@ pub fn dropdown_icons(ui: &mut Ui, id: &str, selected: &mut usize, options: &[(&
         }
     });
     let t = Tokens::get();
-    note_choice_width(ui, &trigger, options.iter().map(|(text, _)| *text), t.space_16 + t.space_6);
+    note_choice_width(ui, options.iter().map(|(text, _)| *text), t.space_16 + t.space_6);
     if *selected != before {
         trigger.mark_changed();
     }
