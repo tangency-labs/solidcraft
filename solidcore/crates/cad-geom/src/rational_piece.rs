@@ -430,6 +430,116 @@ pub fn halves(s: &Seg2) -> Option<(Seg2, Seg2)> {
     Some((balance(a)?, balance(b)?))
 }
 
+/// [`halves`] of a rational piece whose largest weight is over 4 times its least, or `None`: with
+/// weights nearer each other the piece runs along its curve evenly enough for what reads it by its
+/// parameter. Each half's weights lie nearer each other than the piece's, so halving again and
+/// again ends.
+pub fn uneven_halves(s: &Seg2) -> Option<(Seg2, Seg2)> {
+    let Seg2::Rational { n, ref w, .. } = *s else {
+        return None;
+    };
+    let (low, top) = w
+        .iter()
+        .take(degree(n) + 1)
+        .fold((f64::INFINITY, 0.0f64), |(low, top), k| {
+            (low.min(*k), top.max(*k))
+        });
+    if top > 4.0 * low { halves(s) } else { None }
+}
+
+/// Rational piece `s` as two where it ends within `gap` of its start: split where its parameter,
+/// [`balanced`], is ½ (`t = r / (1 + r)`, `r = (w₀ / wₙ)^(1/n)`), so end weights far apart do not
+/// leave nearly all of it in one part. The parts meet in one point, keep `s`'s own ends to the
+/// bit, and their weights are mixes of its weights, so within its least and largest. A profile's
+/// segment ends apart from where it starts, so a closed spline of one knot span is two (#34064).
+/// `None` for a piece whose ends lie further apart, or that is not rational.
+pub fn opened(s: &Seg2, gap: f64) -> Option<(Seg2, Seg2)> {
+    let Seg2::Rational { n, ref p, ref w } = *s else {
+        return None;
+    };
+    let k = degree(n);
+    let (first, last) = (*p.first()?, *p.get(k)?);
+    if first.dist(last) > gap {
+        return None;
+    }
+    let r = crate::det::powf(w.first()? / w.get(k)?, 1.0 / k as f64);
+    let (mut a, mut b) = split_at(n, p, w, r / (1.0 + r))?;
+    if let Seg2::Rational { p, .. } = &mut a {
+        *p.first_mut()? = first;
+    }
+    if let Seg2::Rational { p, .. } = &mut b {
+        *p.get_mut(k)? = last;
+    }
+    Some((a, b))
+}
+
+/// The length of rational piece `s` from its start to its parameter `t` (held to 0…1): that of
+/// its part before `t`, by [`crate::profile::Seg2Geom::length`], which settles wherever the
+/// weights crowd the curve in its parameter (#34064). `None` for a piece that is not rational or
+/// does not split.
+pub fn length_to(s: &Seg2, t: f64) -> Option<f64> {
+    let Seg2::Rational { n, ref p, ref w } = *s else {
+        return None;
+    };
+    if t >= 1.0 {
+        return Some(s.length());
+    }
+    Some(split_at(n, p, w, t.max(0.0))?.0.length())
+}
+
+/// The point a share `f` (0…1) of the way along rational piece `s` by length, and the unit
+/// direction of travel there. The part holding it is halved ([`uneven_halves`]) until its weights
+/// lie within a factor of 4 of each other, so nothing is crowded in its parameter; there the
+/// parameter whose [`length_to`] is what is left is found by Newton's steps, each kept between the
+/// parameters known to lie before and after it. `None` for a piece that is not rational or has no
+/// direction there.
+pub fn along(s: &Seg2, f: f64) -> Option<(Vec2, Vec2)> {
+    let Seg2::Rational { n, ref p, ref w } = *s else {
+        return None;
+    };
+    if f <= 0.0 {
+        return Some((s.start(), crate::sketch::seg_start_tangent(s)));
+    }
+    if f >= 1.0 {
+        return Some((s.end(), crate::sketch::seg_end_tangent(s)));
+    }
+    let mut left = f * s.length();
+    let mut piece = balanced(n, p, w);
+    for _ in 0..60 {
+        let Some((a, b)) = uneven_halves(&piece) else {
+            break;
+        };
+        let before = a.length();
+        piece = if left <= before {
+            a
+        } else {
+            left -= before;
+            b
+        };
+    }
+    let (mut lo, mut hi, mut t) = (0.0f64, 1.0f64, 0.5f64);
+    for _ in 0..60 {
+        let gap = length_to(&piece, t)? - left;
+        if gap < 0.0 {
+            lo = t;
+        } else {
+            hi = t;
+        }
+        let step = t - gap / piece.derivative(t).len();
+        let next = if step > lo && step < hi {
+            step
+        } else {
+            0.5 * (lo + hi)
+        };
+        let moved = (next - t).abs();
+        t = next;
+        if moved <= 1e-15 {
+            break;
+        }
+    }
+    Some((piece.point_at(t), piece.derivative(t).normalized()?))
+}
+
 /// The polynomial with Bernstein coefficients `c` (of degree `c.len() − 1`) at `t`, by de
 /// Casteljau's steps (each a convex mix, so the rounding stays that of the coefficients' size).
 pub fn bernstein_at(c: &[f64], t: f64) -> f64 {
@@ -1033,6 +1143,87 @@ mod tests {
                 assert!(got.dist(want) < 1e-9, "{u}: {got:?} {want:?}");
             }
         }
+    }
+
+    /// Controls (0, 0), (10, 0), (20, 0), (30, 30) with weights 1, r, r², r³ (r = 0.002) are the
+    /// cubic (30u, 30u³) at `u = r t / (1 − t + r t)` (see `profile`'s `crowded`), its length from
+    /// the start to u `30 ∫₀ᵘ √(1 + 9v⁴) dv` (Simpson's rule on 20 000 steps). The length to t and the
+    /// point a share of the way along are that curve's: the point at share f is (30u, 30u³) with
+    /// the length to u that share of the whole, going along (1, 3u²).
+    #[test]
+    fn a_crowded_piece_is_measured_along_its_curve() {
+        let s = crate::profile::tests::crowded();
+        let to = |u: f64| {
+            let g = |v: f64| 30.0 * (1.0 + 9.0 * v * v * v * v).sqrt();
+            let h = u / 20_000.0;
+            (0..20_000)
+                .map(|i| {
+                    let a = f64::from(i) * h;
+                    h / 6.0 * (g(a) + 4.0 * g(a + 0.5 * h) + g(a + h))
+                })
+                .sum::<f64>()
+        };
+        let r = 0.002;
+        for u in [0.1, 0.5, 0.9] {
+            let t = u / (r * (1.0 - u) + u);
+            let got = length_to(&s, t).unwrap();
+            assert!((got - to(u)).abs() < 1e-8, "{u}: {got} {}", to(u));
+        }
+        let whole = to(1.0);
+        for f in [0.0, 0.25, 0.5, 0.8, 1.0] {
+            let (at, way) = along(&s, f).unwrap();
+            let u = at.x / 30.0;
+            assert!((at.y - 30.0 * u * u * u).abs() < 1e-8, "{f}: {at:?}");
+            assert!((to(u) - f * whole).abs() < 1e-7, "{f}: {at:?}");
+            let want = Vec2::new(1.0, 3.0 * u * u).normalized().unwrap();
+            assert!(way.dist(want) < 1e-7, "{f}: {way:?} {want:?}");
+        }
+        assert!(
+            length_to(
+                &Seg2::Line {
+                    a: Vec2::ZERO,
+                    b: Vec2::X
+                },
+                0.5
+            )
+            .is_none()
+        );
+    }
+
+    /// A drop from (0, 0) back to it, controls (0, 0), (20, 20), (−20, 20), (0, 0), is two pieces
+    /// that meet in one point, start and end on the drop's own ends to the bit and run over
+    /// `[0, t]` and `[t, 1]` of it, `t = r / (1 + r)` with `r = (w₀ / w₃)^(1/3)`: ½ for weights 1, 2,
+    /// 2, 1, and 1000/1001 for 1, 2e-3, 2e-6, 1e-9, the same curve crowded into the end of its
+    /// parameter, whose parts meet at the same (0, 120/7). A piece whose ends lie apart stays whole.
+    #[test]
+    fn a_piece_that_ends_where_it_starts_is_two() {
+        let drop = |weights: [f64; 4], end: Vec2| {
+            let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
+            p[1] = Vec2::new(20.0, 20.0);
+            p[2] = Vec2::new(-20.0, 20.0);
+            p[3] = end;
+            w[..4].copy_from_slice(&weights);
+            Seg2::Rational { n: 3, p, w }
+        };
+        for (weights, t) in [
+            ([1.0, 2.0, 2.0, 1.0], 0.5),
+            ([1.0, 2e-3, 2e-6, 1e-9], 1000.0 / 1001.0),
+        ] {
+            let s = drop(weights, Vec2::ZERO);
+            let (a, b) = opened(&s, 1e-6).unwrap();
+            assert_eq!((a.start(), b.end()), (s.start(), s.end()));
+            assert_eq!(a.end(), b.start());
+            assert!(a.end().dist(Vec2::new(0.0, 120.0 / 7.0)) < 1e-9, "{a:?}");
+            for i in 0..=8 {
+                let u = f64::from(i) / 8.0;
+                assert!(a.point_at(u).dist(s.point_at(t * u)) < 1e-9, "{u}");
+                assert!(
+                    b.point_at(u).dist(s.point_at(t + (1.0 - t) * u)) < 1e-9,
+                    "{u}"
+                );
+            }
+        }
+        assert!(opened(&drop([1.0, 2.0, 2.0, 1.0], Vec2::new(1e-3, 0.0)), 1e-6).is_none());
     }
 
     /// The crossings of a ray from `q` toward +x with the piece, by dense sampling: 200 000

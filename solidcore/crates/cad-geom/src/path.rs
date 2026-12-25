@@ -291,8 +291,9 @@ impl PathSpan {
     }
 
     /// The segment's length: a line's and an arc's in closed form, a free-form span's by its
-    /// arc-length integral ([`SpaceBezier::length`]). `None` for a segment that does not
-    /// evaluate.
+    /// arc-length integral ([`SpaceBezier::length`]; a sketch's rational piece's by its own,
+    /// [`crate::profile::Seg2Geom::length`], as its weights may crowd it in its parameter,
+    /// #34064). `None` for a segment that does not evaluate.
     #[must_use]
     pub fn length(&self) -> Option<f64> {
         let l = match *self {
@@ -306,6 +307,10 @@ impl PathSpan {
             } => {
                 return PathSpan::of_sketch(&plane, &seg).length();
             }
+            PathSpan::Curve {
+                seg: seg @ Seg2::Rational { .. },
+                ..
+            } => seg.length(),
             PathSpan::Curve { .. } | PathSpan::Bezier(_) => self.space_bezier()?.length()?,
         };
         l.is_finite().then_some(l)
@@ -314,8 +319,8 @@ impl PathSpan {
     /// The point a fraction `f` (0…1) of the way along the segment by arc length, and the unit
     /// direction of travel there: a line's and an arc's in closed form (an arc's length grows
     /// with its angle), a free-form span's at the parameter where its arc-length integral reaches
-    /// that fraction ([`SpaceBezier::along`]). `None` for a segment that does not evaluate or has
-    /// no direction.
+    /// that fraction ([`SpaceBezier::along`], [`crate::rational_piece::along`]). `None` for a
+    /// segment that does not evaluate or has no direction.
     #[must_use]
     pub fn along(&self, f: f64) -> Option<(Vec3, Vec3)> {
         let f = f.clamp(0.0, 1.0);
@@ -335,6 +340,16 @@ impl PathSpan {
                 plane,
                 seg: seg @ (Seg2::Line { .. } | Seg2::Arc { .. }),
             } => PathSpan::of_sketch(&plane, &seg).along(f),
+            PathSpan::Curve {
+                plane,
+                seg: seg @ Seg2::Rational { .. },
+            } => {
+                let (at, way) = crate::rational_piece::along(&seg, f)?;
+                Some((
+                    plane_to_world(&plane, at),
+                    unit3(plane_dir_to_world(&plane, way))?,
+                ))
+            }
             PathSpan::Curve { .. } | PathSpan::Bezier(_) => self.space_bezier()?.along(f),
         }
     }
@@ -995,6 +1010,39 @@ mod tests {
                 (got.allowed - want.allowed).abs() < 1e-9,
                 "{got:?} for {want:?}"
             );
+        }
+    }
+
+    /// #34064: weights 1, 0.002, 4e-6, 8e-9 crowd the cubic of controls (0, 0), (10, 0), (20, 0),
+    /// (30, 30) into the end of its parameter and leave its curve as it is without them
+    /// (`profile`'s `crowded`). A path along it on a tilted plane has the plain cubic's length
+    /// (16 pieces of the parameter gave 38.26, less than the 42.43 between its ends) and the same
+    /// point and direction a share of the way along.
+    #[test]
+    fn a_crowded_rational_path_is_as_long_as_its_curve() {
+        let plane = plane_new(
+            Vec3::new(3.0, -4.0, 5.0),
+            Vec3::new(1.0, 2.0, 2.0),
+            Vec3::new(-2.0, 1.0, 0.5),
+        )
+        .unwrap();
+        let seg = crate::profile::tests::crowded();
+        let q = Vec2::new;
+        let plain = Seg2::Cubic {
+            p0: q(0.0, 0.0),
+            p1: q(10.0, 0.0),
+            p2: q(20.0, 0.0),
+            p3: q(30.0, 30.0),
+        };
+        let (path, plain) = (
+            PathSpan::Curve { plane, seg },
+            PathSpan::Curve { plane, seg: plain },
+        );
+        let (got, want) = (path.length().unwrap(), plain.length().unwrap());
+        assert!((got - want).abs() < 1e-8, "{got} {want}");
+        for f in [0.0, 0.3, 0.5, 0.9, 1.0] {
+            let ((p, d), (a, b)) = (path.along(f).unwrap(), plain.along(f).unwrap());
+            assert!(len3(p - a) < 1e-7 && len3(d - b) < 1e-7, "{f}: {p:?} {a:?}");
         }
     }
 

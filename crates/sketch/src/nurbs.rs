@@ -105,6 +105,14 @@ fn weight_scale(weights: &[f64]) -> f64 {
     if low > 1e-9 && top < 1e9 { top } else { (top / low).sqrt() }
 }
 
+/// Whether a profile takes this conic: its weight within 10⁻⁹…10⁹ and its apex within 10⁹ of the
+/// origin. A raised conic's middle weight is 0 for half an ellipse, whose end tangents are parallel
+/// and meet nowhere, and near 0 it puts the apex far off; the span's own points lie by the curve.
+fn held_by_a_profile(conic: &Seg2) -> bool {
+    let Seg2::Conic { apex, w, .. } = *conic else { return false };
+    w > 1e-9 && w < 1e9 && apex.x.abs() < 1e9 && apex.y.abs() < 1e9
+}
+
 /// The homogeneous span `span` (degree 3 to [`cad_values::MAX_BEZIER_DEGREE`]) as the rational
 /// piece of its degree: its control points and their homogeneous weights times `scale` (from
 /// [`weight_scale`]). A span's weights are convex combinations of the spline's, so they keep
@@ -277,7 +285,9 @@ impl Nurbs {
     /// rational spline, conics where a span is one, of degree two or raised from it (a conic's
     /// edge the kernel carries as a cubic, T-4688), lines at degree one (weights only move the
     /// parameter along a straight span), and rational Béziers of the spline's degree otherwise
-    /// (#34064). `None` for knots that do not fit the points.
+    /// (#34064): also for a raised conic whose middle weight a profile's conic cannot hold (0 for
+    /// half an ellipse), and as two for a span that ends where it starts, as a segment of a profile
+    /// ends apart from its start. `None` for knots that do not fit the points.
     pub fn segs(&self, p: &[Vec2], degree: u8) -> Option<Vec<Seg2>> {
         self.segs_as(p, degree, false)
     }
@@ -290,7 +300,7 @@ impl Nurbs {
         let rational = self.weights.windows(2).any(|w| w[0] != w[1]);
         let scale = weight_scale(&self.weights);
         let flat = |q: &HPoint| q.project().map(|v| Vec2::new(v.x, v.y));
-        spans
+        let pieces: Vec<Seg2> = spans
             .iter()
             .map(|span| {
                 if !rational {
@@ -318,9 +328,25 @@ impl Nurbs {
                 }
                 let [a, apex, b] = h.as_slice() else { return None };
                 let w = apex.w / (a.w * b.w).sqrt();
-                (w.is_finite() && w > 0.0).then_some(Seg2::Conic { a: flat(a)?, apex: flat(apex)?, b: flat(b)?, w })
+                let conic = || (w.is_finite() && w > 0.0).then_some(Seg2::Conic { a: flat(a)?, apex: flat(apex)?, b: flat(b)?, w });
+                if chords || span.len() == 3 {
+                    return conic();
+                }
+                conic().filter(held_by_a_profile).or_else(|| rational_piece(span, scale))
             })
-            .collect()
+            .collect::<Option<_>>()?;
+        if chords || !rational {
+            return Some(pieces);
+        }
+        Some(
+            pieces
+                .into_iter()
+                .flat_map(|piece| match cad_geom::rational_piece::opened(&piece, crate::profiles::MERGE_TOL) {
+                    Some((first, second)) => vec![first, second],
+                    None => vec![piece],
+                })
+                .collect(),
+        )
     }
 
     /// The spline over `p`, sampled evenly within each knot span.

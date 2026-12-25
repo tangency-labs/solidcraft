@@ -2722,9 +2722,9 @@ impl Sketch {
     /// Exact boundary segments of a free-form curve: ellipses as four conics, conics, fit
     /// splines and control splines up to `MAX_BEZIER_DEGREE` as Béziers (one a knot span for a
     /// spline with its own knots, conics for a rational one whose spans are conics, raised in
-    /// degree or not, or else a rational piece a span). None for other curves (and for splines
-    /// of a higher degree, or marked [`Curve::chords`] with a span that is no conic, which stay
-    /// polylines).
+    /// degree or not, or else a rational piece a span, two for one that ends where it starts).
+    /// None for other curves (and for splines of a higher degree, or marked [`Curve::chords`]
+    /// with a span that is no conic, which stay polylines).
     pub fn exact_segs(&self, ci: usize) -> Option<Vec<Seg2>> {
         let cu = self.curves.get(ci)?;
         let pt = |i: &usize| self.point(*i);

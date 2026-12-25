@@ -471,3 +471,58 @@ fn breaking_a_weighted_cubic_beside_a_conic_keeps_its_weight_ratio() {
         );
     }
 }
+
+/// The closed drop of [`a_closed_weighted_span_goes_through_a_sheet_and_cuts_one`]: a DXF SPLINE of
+/// degree 3 and one knot span, controls (0, 0), (20, 20), (−20, 20), (0, 0), weights 1, 2, 2, 1.
+fn insert_drop(s: &mut Session) {
+    let mut dxf = String::from("0\nSECTION\n2\nENTITIES\n0\nSPLINE\n70\n4\n71\n3\n72\n8\n73\n4\n");
+    for knot in [0, 0, 0, 0, 1, 1, 1, 1] {
+        dxf += &format!("40\n{knot}\n");
+    }
+    for weight in [1, 2, 2, 1] {
+        dxf += &format!("41\n{weight}\n");
+    }
+    for [x, y] in [[0, 0], [20, 20], [-20, 20], [0, 0]] {
+        dxf += &format!("10\n{x}\n20\n{y}\n30\n0\n");
+    }
+    dxf += "0\nENDSEC\n0\nEOF\n";
+    run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(s, "sketch.insert_dxf", json!({"text": dxf}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// #34064 (review): a weighted spline of one knot span that ends where it starts is two pieces of
+/// the profile, so it has two walls and builds where a loop of one segment is refused: extruded 2 mm
+/// and converted to sheet metal, and cut 2 mm deep into a 60 × 60 sheet. As 24 chords it built there
+/// too. A converted body takes the default rule's 2.5 mm, from z = 2 down, so the cut from z = 0 to 2
+/// is a pocket with a floor. Its area is `(4800/7)(3 − 4J)`, `J = (2/√21) ln((5 + √21)/2)`, derived at the sketch's
+/// `a_closed_weighted_span_is_two_pieces`.
+#[test]
+fn a_closed_weighted_span_goes_through_a_sheet_and_cuts_one() {
+    let r = 21f64.sqrt();
+    let area = 4800.0 / 7.0 * (3.0 - 8.0 / r * ((5.0 + r) / 2.0).det_ln());
+    let measured = |s: &Session| {
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        let body = &state.bodies[0].body;
+        (solidcraft_kernel::measure(body).unwrap().volume, body.face_count())
+    };
+
+    let mut s = crate::session();
+    insert_drop(&mut s);
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 2, "body_name": "Plate"}));
+    run(&mut s, "sheet.convert", json!({"body": "Plate", "face": [0, 8, 2]}));
+    let (volume, faces) = measured(&s);
+    assert!((volume - 2.5 * area).abs() < 1e-6 * area, "volume {volume}, closed form {}", 2.5 * area);
+    assert_eq!(faces, 4);
+
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [-30, -30, 0], "length": 60, "width": 60, "height": 2, "body_name": "Plate"}));
+    run(&mut s, "sheet.convert", json!({"body": "Plate", "face": [0, -15, 2]}));
+    insert_drop(&mut s);
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 2, "operation": "cut"}));
+    let (volume, faces) = measured(&s);
+    let want = 2.5 * 3600.0 - 2.0 * area;
+    assert!((volume - want).abs() < 1e-6 * want, "volume {volume}, closed form {want}");
+    assert_eq!(faces, 9);
+}

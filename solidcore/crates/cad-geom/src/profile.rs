@@ -1680,6 +1680,14 @@ fn blossom(h: &[Homogeneous], a: f64, b: f64, j: usize) -> Homogeneous {
 /// have needed under a thousand (the test `the_piece_integral_converges_across_the_weight_range`).
 const INTEGRAL_BUDGET: usize = 1 << 16;
 
+/// ∫ f over rational piece `seg` for any `f(piece, t)` that does not change when a piece's parameter
+/// is moved (a moment's `½ x² y′`, as a length's `|C′|`), settled wherever the piece's weights crowd
+/// the curve in its parameter: over parts, each in its own parameter, to `1e-13 · scale` (the
+/// integral's size) a part. `None` where it does not settle.
+pub fn piece_integral(seg: &Seg2, scale: f64, f: impl Fn(&Seg2, f64) -> f64) -> Option<f64> {
+    integrate_pieces(seg, scale, INTEGRAL_BUDGET, f)
+}
+
 /// ∫ f over rational piece `seg`, `f(piece, t)` an integrand that does not change when a piece's
 /// parameter is moved (a length's `|C′|`, an area term's `½ C × C′`), so it can be summed over
 /// parts of the curve, each in its own parameter. The parts are [`rational_piece::halves`]:

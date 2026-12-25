@@ -3379,6 +3379,69 @@ fn a_span_is_its_conic_only_where_each_of_its_points_is() {
     }
 }
 
+/// #34064 (review): half an ellipse is a conic whose middle weight is 0 (its end tangents are
+/// parallel and meet nowhere), so raised to a cubic it stays the rational cubic it is: controls
+/// (1, 0), (1, 2), (−1, 2), (−1, 0) with weights 1, 1/3, 1/3, 1 are the upper unit half circle. So
+/// does one whose middle weight, 10⁻¹⁰, is below what a profile's conic holds: apex (0, 10¹⁰),
+/// raised to inner weights (1 + 2·10⁻¹⁰)/3 and points (±1, 2)/(1 + 2·10⁻¹⁰), within 10⁻⁹ of that
+/// circle. A saved spline's stays chords. A quarter circle is still its conic.
+#[test]
+fn a_raised_half_circle_is_its_rational_cubic() {
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    for middle in [0.0, 1e-10] {
+        let (w, k) = ((1.0 + 2.0 * middle) / 3.0, 1.0 / (1.0 + 2.0 * middle));
+        let ctrl = [v(1.0, 0.0), v(k, 2.0 * k), v(-k, 2.0 * k), v(-1.0, 0.0)];
+        let half = Nurbs { knots: knots.clone(), weights: vec![1.0, w, w, 1.0] };
+        let pieces = half.segs(&ctrl, 3).unwrap();
+        let [piece @ Seg2::Rational { n: 3, .. }] = pieces[..] else { panic!("{pieces:?}") };
+        for i in 0..=16 {
+            let q = piece.point_at(f64::from(i) / 16.0);
+            assert!((q.len() - 1.0).abs() < 1e-9 && q.y > -1e-12, "{middle} {i}: {q:?}");
+        }
+    }
+    let half = Nurbs { knots: knots.clone(), weights: vec![1.0, 1.0 / 3.0, 1.0 / 3.0, 1.0] };
+    assert_eq!(half.segs_as(&[v(1.0, 0.0), v(1.0, 2.0), v(-1.0, 2.0), v(-1.0, 0.0)], 3, true), None);
+    let m = 2.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let quarter = Nurbs { knots, weights: vec![1.0, (1.0 + m) / 3.0, (1.0 + m) / 3.0, 1.0] };
+    let ctrl = [v(1.0, 0.0), v(1.0, m / (1.0 + m)), v(m / (1.0 + m), 1.0), v(0.0, 1.0)];
+    let pieces = quarter.segs(&ctrl, 3).unwrap();
+    assert!(matches!(pieces[..], [Seg2::Conic { .. }]), "{pieces:?}");
+}
+
+/// #34064 (review): a weighted spline of one span that ends where it starts is two rational
+/// pieces, as a segment of a profile ends apart from its start: controls (0, 0), (20, 20),
+/// (−20, 20), (0, 0) with weights 1, 2, 2, 1 split at t = ½, the point (0, 120/7), each half's point
+/// at t the spline's at (k + t) / 2. Its one region has the area `(4800/7)(3 − 4J)`, `J = (2/√21)
+/// ln((5 + √21)/2)`: `k = 1 + 3v`, `v = t(1 − t)`, `y = 120 v / k` and `x = (1 − 2t) y`, so
+/// `½ ∮ (x y′ − y x′) dt = ∫ y² dt = 1600 ∫ (1 − 1/k)² dt = 1600 (1 − 2J + 2(1 + J)/7)`.
+#[test]
+fn a_closed_weighted_span_is_two_pieces() {
+    let ctrl = [v(0.0, 0.0), v(20.0, 20.0), v(-20.0, 20.0), v(0.0, 0.0)];
+    let drop = Nurbs { knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], weights: vec![1.0, 2.0, 2.0, 1.0] };
+    let pieces = drop.segs(&ctrl, 3).unwrap();
+    let [a @ Seg2::Rational { n: 3, .. }, b @ Seg2::Rational { n: 3, .. }] = pieces[..] else { panic!("{pieces:?}") };
+    assert_eq!(a.end(), b.start());
+    assert!(a.end().dist(v(0.0, 120.0 / 7.0)) < 1e-12, "{a:?}");
+    for (k, piece) in pieces.iter().enumerate() {
+        for i in 0..=8 {
+            let t = f64::from(i) / 8.0;
+            let want = drop.point(&ctrl, 3, (k as f64 + t) / 2.0).unwrap();
+            assert!(piece.point_at(t).dist(want) < 1e-12, "{k} {t}");
+        }
+    }
+    let mut sk = Sketch::new();
+    let start = sk.add_point(ctrl[0], None).unwrap();
+    let inner: Vec<usize> = ctrl[1..3].iter().map(|p| sk.add_point(*p, None).unwrap()).collect();
+    let pts = vec![start, inner[0], inner[1], start];
+    sk.add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: Some(drop), handles: Vec::new() }, None).unwrap();
+    let profiles = find_profiles(&sk);
+    let [profile] = &profiles[..] else { panic!("{} profiles", profiles.len()) };
+    assert_eq!(profile.region.outer.segs.len(), 2);
+    let r = 21f64.sqrt();
+    let want = 4800.0 / 7.0 * (3.0 - 8.0 / r * ((5.0 + r) / 2.0).det_ln());
+    assert!((profile.region.area() - want).abs() < 1e-9 * want, "{} {want}", profile.region.area());
+}
+
 /// #34064 (review): a spline's record carries its weights as given where they lie within the
 /// kernel's 10⁻⁹…10⁹ (1, 2, 2, 1), and otherwise each over the largest times the scale making the
 /// least and largest reciprocal: for 10⁻³¹⁰, 2·10⁻³¹⁰, 2·10⁻³¹⁰, 10⁻³¹⁰ (subnormal, ratio 2, which
