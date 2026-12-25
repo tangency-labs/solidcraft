@@ -5454,6 +5454,75 @@ fn a_joined_pattern_of_overlapping_new_bodies_cuts_each_copy_by_its_own_named_cu
     assert!(rel(joined, want) < 1e-9, "joined: {joined} mm³, expected {want} mm³");
 }
 
+/// #37125: a whole bar copied with its patterned pockets, whose cut names the bar. Each copy of the
+/// inner pattern's pockets cuts the copy of the bar it belongs to: they cut the original bar again,
+/// where its pockets already were, so the copy kept the first pocket only. The same with a mirror,
+/// with a joined pattern, with a fillet in each pocket, with the row made by a pattern of a pattern,
+/// and for a copy of the copies.
+#[test]
+fn a_copied_part_keeps_every_pocket_of_a_nested_pattern_that_names_its_body() {
+    // Runs the bar and one pocket, then `copies`, and gives each body's volume and face count.
+    let bodies_after = |named: bool, copies: &[(&str, serde_json::Value)]| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 10, "name": "Base", "body_name": "A"}));
+        let mut pocket = json!({"length": 2, "width": 4, "height": 4, "corner": [4, 3, 6], "operation": "cut", "name": "Pocket"});
+        if named {
+            pocket["targets"] = json!(["A"]);
+        }
+        run(&mut s, "solid.box", pocket);
+        for (command, params) in copies {
+            let r = run(&mut s, command, params.clone());
+            assert!(r["error"].is_null(), "named {named}, {command}: {r}");
+            assert!(r["warning"].is_null(), "named {named}, {command}: {r}");
+        }
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let bodies = m["bodies"].as_array().cloned().unwrap_or_default();
+        bodies.iter().map(|b| (b["volume_mm3"].as_f64().unwrap_or(f64::NAN), b["faces"].as_u64().unwrap_or(0))).collect::<Vec<_>>()
+    };
+    let rect = "solid.pattern.rectangular";
+    let row = (rect, json!({"features": ["Pocket"], "dir1": [1, 0, 0], "count1": 4, "spacing1": 10, "name": "Row"}));
+    let part = json!(["Base", "Pocket", "Row"]);
+    let whole = (rect, json!({"features": part, "dir1": [0, 1, 0], "count1": 3, "spacing1": 30, "name": "Whole"}));
+    let mirror = ("solid.mirror", json!({"features": part, "plane": {"origin": [0, -10, 0], "normal": [0, 1, 0]}}));
+    // The same four pockets, 10 mm apart, made two at a time.
+    let pair = (rect, json!({"features": ["Pocket"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 20, "name": "Pair"}));
+    let pairs = (rect, json!({"features": ["Pocket", "Pair"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 10, "name": "Row"}));
+    let deep = (rect, json!({"features": ["Base", "Pocket", "Pair", "Row"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 30}));
+    let twice = (rect, json!({"features": ["Base", "Pocket", "Row", "Whole"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 30}));
+    let joined = (rect, json!({"features": part, "dir1": [0, 1, 0], "count1": 2, "spacing1": 10, "join": true}));
+
+    // A bar of 40 x 10 x 10 mm with four pockets of 2 x 4 x 4 mm: 6 faces, and 5 for each pocket.
+    let (volume, faces) = (4000.0 - 4.0 * 32.0, 6 + 4 * 5);
+    for named in [false, true] {
+        for (what, copies, count) in [
+            ("pattern", vec![row.clone(), whole.clone()], 3),
+            ("mirror", vec![row.clone(), mirror.clone()], 2),
+            ("pattern of a pattern", vec![pair.clone(), pairs.clone(), deep.clone()], 2),
+            ("copy of the copies", vec![row.clone(), whole.clone(), twice.clone()], 6),
+        ] {
+            let bodies = bodies_after(named, &copies);
+            assert_eq!(bodies.len(), count, "named {named}, {what}: {bodies:?}");
+            for (v, f) in &bodies {
+                assert!(rel(*v, volume) < 1e-9 && *f == faces, "named {named}, {what}: {bodies:?}, expected {volume} mm³ and {faces} faces");
+            }
+        }
+        // Two bars side by side, joined into one.
+        let bodies = bodies_after(named, &[row.clone(), joined.clone()]);
+        assert!(matches!(bodies.as_slice(), [(v, _)] if rel(*v, 2.0 * volume) < 1e-9), "named {named}, joined: {bodies:?}");
+        // Each pocket with a 0.5 mm fillet along a 2 mm floor edge, repeated with it: one more face
+        // each, and the fillet leaves the corner outside its quarter circle.
+        let round = ("solid.fillet", json!({"edges": [[5, 3, 6]], "radius": 0.5, "body": "A", "name": "Round"}));
+        let rounded_row = (rect, json!({"features": ["Pocket", "Round"], "dir1": [1, 0, 0], "count1": 4, "spacing1": 10, "name": "Row"}));
+        let rounded = (rect, json!({"features": ["Base", "Pocket", "Round", "Row"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 30}));
+        let want = volume + 4.0 * 2.0 * 0.25 * (1.0 - PI / 4.0);
+        let bodies = bodies_after(named, &[round, rounded_row, rounded]);
+        assert_eq!(bodies.len(), 2, "named {named}, rounded: {bodies:?}");
+        for (v, f) in &bodies {
+            assert!(rel(*v, want) < 1e-9 && *f == faces + 4, "named {named}, rounded: {bodies:?}, expected {want} mm³ and {} faces", faces + 4);
+        }
+    }
+}
+
 /// #30184: two slots that name the post, one above the other, in one joined pattern: both keep
 /// their original faces and all their copies.
 #[test]
