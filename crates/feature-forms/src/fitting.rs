@@ -98,6 +98,7 @@ impl Fit {
             sampled_deviation: self.sampled_deviation,
             subdivision_level: self.subdivision_level,
             shared_star_planes: self.shared_star_planes,
+            tied_star_seams: self.tied_star_seams,
         })
     }
 }
