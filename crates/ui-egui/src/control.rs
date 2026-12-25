@@ -568,6 +568,10 @@ fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
     let mut ahead_ms = 0.0;
     // An internal one: it takes no place of the checkpoints kept for a person or an agent.
     let checkpoint = if rollback { app.run("edit.checkpoint", json!({"internal": true})).ok().and_then(|v| v["checkpoint"].as_u64()) } else { None };
+    // Nor do internal ones its steps take push it out.
+    if let Some(id) = checkpoint {
+        app.session.hold_checkpoint(id);
+    }
     let mut failing_before = solidcraft_engine::batch_failing::Before::read(&app.session);
     let mut results = Vec::with_capacity(steps.len());
     // Whether the step before left the design for the next edit to evaluate.
@@ -3202,6 +3206,9 @@ pub(crate) fn batch_on(
     // Internal, as the window's (`batch_steps`).
     let checkpoint =
         if rollback { session.execute("edit.checkpoint", &json!({"internal": true})).ok().and_then(|v| v["checkpoint"].as_u64()) } else { None };
+    if let Some(id) = checkpoint {
+        session.hold_checkpoint(id);
+    }
     let failing_before = solidcraft_engine::batch_failing::Before::read(session);
     let mut results = Vec::with_capacity(steps.len());
     let coalesce = q.coalesce_parameters;
@@ -6384,14 +6391,17 @@ pub(crate) mod tests {
             }
             assert!(h.app.session.doc.features.is_empty());
 
-            let before = h.app.session.doc.clone();
-            let mut commands = vec![boxed(0)];
-            commands.extend((0..16).map(|_| json!({"command": "edit.checkpoint", "params": {}})));
-            commands.push(json!({"command": "solid.box", "params": {"length": 0, "width": 10, "height": 10}}));
-            let v = run(&mut h, json!({"commands": commands}), shown);
-            assert_eq!(v["failed"]["index"], 17, "shown {shown}: {v}");
-            assert_eq!(v["rolled_back"], true, "shown {shown}: {v}");
-            assert!(*before == *h.app.session.doc, "shown {shown}: the design is as it was before the batch");
+            // 16 checkpoint steps, ordinary or internal.
+            for params in [json!({}), json!({"internal": true})] {
+                let before = h.app.session.doc.clone();
+                let mut commands = vec![boxed(0)];
+                commands.extend((0..16).map(|_| json!({"command": "edit.checkpoint", "params": params})));
+                commands.push(json!({"command": "solid.box", "params": {"length": 0, "width": 10, "height": 10}}));
+                let v = run(&mut h, json!({"commands": commands}), shown);
+                assert_eq!(v["failed"]["index"], 17, "shown {shown}, {params}: {v}");
+                assert_eq!(v["rolled_back"], true, "shown {shown}, {params}: {v}");
+                assert!(*before == *h.app.session.doc, "shown {shown}, {params}: the design is as it was before the batch");
+            }
         }
     }
 

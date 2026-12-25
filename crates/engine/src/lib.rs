@@ -2303,6 +2303,8 @@ pub(crate) struct Checkpoint {
     redo_watch: Option<RedoWatch>,
     pub section: SectionState,
     pub internal: bool,
+    /// What a batch or a tool goes back to while it runs ([`Session::hold_checkpoint`]).
+    held: bool,
 }
 
 impl Checkpoint {
@@ -7174,13 +7176,29 @@ impl Session {
             redo_watch: self.redo_watch.clone(),
             section: self.section_state(),
             internal,
+            held: false,
         });
-        if self.checkpoints.iter().filter(|c| c.internal == internal).count() > MAX_CHECKPOINTS
-            && let Some(pos) = self.checkpoints.iter().position(|c| c.internal == internal)
+        self.keep_last_checkpoints(|c| !c.held && c.internal == internal);
+        id
+    }
+
+    /// Drop the oldest of the checkpoints of one `kind` when there are more than are kept.
+    fn keep_last_checkpoints(&mut self, kind: impl Fn(&Checkpoint) -> bool) {
+        if self.checkpoints.iter().filter(|c| kind(c)).count() > MAX_CHECKPOINTS
+            && let Some(pos) = self.checkpoints.iter().position(kind)
         {
             self.checkpoints.remove(pos);
         }
-        id
+    }
+
+    /// Checkpoint `id` is what a batch or a tool goes back to: none taken while it runs, internal
+    /// ones included, pushes it out (#40374). It drops it when it ends. One left behind goes once
+    /// [`MAX_CHECKPOINTS`] later ones were held.
+    pub fn hold_checkpoint(&mut self, id: u64) {
+        if let Some(c) = self.checkpoints.iter_mut().find(|c| c.id == id) {
+            c.held = true;
+            self.keep_last_checkpoints(|c| c.held);
+        }
     }
 
     /// Go back to checkpoint `id` as if nothing since had happened (the undo history too). It
@@ -8902,7 +8920,9 @@ impl Session {
         ahead.0.next_checkpoint = self.next_checkpoint;
         if rollback {
             // An internal one, as the batch's own: it pushes out none of those `commands` go back to.
-            ahead.1 = Some(ahead.0.internal_checkpoint());
+            let own = ahead.0.internal_checkpoint();
+            ahead.0.hold_checkpoint(own);
+            ahead.1 = Some(own);
         }
         for _ in 0..taken {
             ahead.0.checkpoint();

@@ -2359,14 +2359,37 @@ fn a_tool_s_own_checkpoint_takes_no_place_of_the_callers() {
     }
     assert!(rel(volume(&mut s), 1000.0) < 1e-9);
 
-    let mut steps = vec![block(20)];
-    steps.extend((0..16).map(|_| json!({"command": "edit.checkpoint", "params": {}})));
-    steps.push(json!({"command": "solid.extrude", "params": {"distance": "bogus +"}}));
-    let r = raw_tool(&mut s, "batch", json!({"commands": steps}));
-    let body: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(body["failed"]["index"], 17, "{body}");
-    assert_eq!(body["rolled_back"], true, "{body}");
-    assert!(rel(volume(&mut s), 1000.0) < 1e-9);
+    // 16 checkpoint steps, ordinary or internal.
+    for params in [json!({}), json!({"internal": true})] {
+        let mut steps = vec![block(20)];
+        steps.extend((0..16).map(|_| json!({"command": "edit.checkpoint", "params": params})));
+        steps.push(json!({"command": "solid.extrude", "params": {"distance": "bogus +"}}));
+        let r = raw_tool(&mut s, "batch", json!({"commands": steps}));
+        let body: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["failed"]["index"], 17, "{params}: {body}");
+        assert_eq!(body["rolled_back"], true, "{params}: {body}");
+        assert!(rel(volume(&mut s), 1000.0) < 1e-9, "{params}");
+    }
+}
+
+/// #40374: in an app a dry run's own checkpoint can't be held apart from internal ones its steps
+/// take: with 16 of those it takes an ordinary one, which they don't push out.
+#[test]
+fn a_dry_run_in_an_app_is_not_pushed_out_by_its_steps_internal_checkpoints() {
+    solidcraft_engine_app::install();
+    for (count, own) in [(15, json!({"internal": true})), (16, json!({}))] {
+        let mut app = Answers {
+            calls: Vec::new(),
+            answer: Box::new(|method, p| match (method, p["command"].as_str()) {
+                ("engine.execute", Some("edit.checkpoint")) => Ok(json!({"checkpoint": 7})),
+                ("engine.batch", _) => Ok(json!({"completed": 1, "results": [{}], "undone": 0})),
+                _ => Ok(json!({})),
+            }),
+        };
+        let steps: Vec<Value> = (0..count).map(|_| json!({"command": "edit.checkpoint", "params": {"internal": true}})).collect();
+        crate::tools::call_tool(&mut app, "batch", &json!({"dry_run": true, "commands": steps}));
+        assert_eq!(app.calls[0].1, json!({"command": "edit.checkpoint", "params": own}), "{count} steps");
+    }
 }
 
 /// #40374: an app from before internal checkpoints that checks parameters strictly refuses the key:

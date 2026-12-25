@@ -7495,6 +7495,31 @@ fn a_batch_evaluated_ahead_keeps_every_checkpoint_it_goes_back_to() {
     assert_eq!(taken.len(), kept.len() + 1);
 }
 
+/// #40374: a held checkpoint is pushed out by no ordinary or internal one taken after it, and takes
+/// no place of theirs. Held ones are bounded too: one left behind goes once 16 later ones were held.
+#[test]
+fn a_held_checkpoint_is_pushed_out_by_no_other() {
+    let mut s = Session::default();
+    let kept: Vec<u64> = (0..MAX_CHECKPOINTS).map(|_| s.checkpoint()).collect();
+    let held = s.internal_checkpoint();
+    s.hold_checkpoint(held);
+    let has = |s: &Session, id: u64| s.checkpoints.iter().any(|c| c.id == id);
+    assert!(kept.iter().all(|id| has(&s, *id)));
+    for _ in 0..2 * MAX_CHECKPOINTS {
+        s.internal_checkpoint();
+        s.checkpoint();
+    }
+    assert!(has(&s, held));
+    assert_eq!(s.checkpoints.len(), 2 * MAX_CHECKPOINTS + 1);
+    for i in 1..=MAX_CHECKPOINTS {
+        assert!(has(&s, held), "{i}");
+        let id = s.internal_checkpoint();
+        s.hold_checkpoint(id);
+    }
+    assert!(!has(&s, held));
+    assert_eq!(s.checkpoints.iter().filter(|c| c.held).count(), MAX_CHECKPOINTS);
+}
+
 /// Regression (#15865): forgetting a checkpoint dropped every later one too, so a batch that
 /// forgot its own rollback checkpoint took the checkpoint one of its steps had returned with it.
 #[test]
