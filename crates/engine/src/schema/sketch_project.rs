@@ -487,6 +487,13 @@ pub struct ProjectToSurfaceParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "SurfaceDirectionParam")]
     pub direction: Option<SurfaceDirectionParam>,
+    /// A curve that runs past the face's edge goes on along the face's surface continued (the
+    /// cylinder, cone, sphere, plane or spline surface the face lies on) until the curve ends,
+    /// instead of stopping at the edge. Default: false. Works with one target face and whole sketch
+    /// curves: refused with several faces, model edges, model faces or a profile cut by crossing
+    /// curves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub past_edge: Option<bool>,
 }
 
 type SurfaceSelections = (Option<Vec<SurfaceSource>>, Option<Vec<SurfaceTarget>>);
@@ -538,7 +545,13 @@ impl<'de> Deserialize<'de> for ProjectToSurfaceParams {
         let direction = p.get("direction").map(SurfaceDirectionParam::deserialize).transpose().map_err(D::Error::custom)?;
         let body =
             p.get("body").filter(|v| !v.is_null()).map(String::deserialize).transpose().map_err(|_| D::Error::custom("`body` must be text"))?;
-        Ok(Self { sources, curves, faces, face, body, direction })
+        let past_edge = p
+            .get("past_edge")
+            .filter(|v| !v.is_null())
+            .map(bool::deserialize)
+            .transpose()
+            .map_err(|_| D::Error::custom(whole("`past_edge` must be true or false")))?;
+        Ok(Self { sources, curves, faces, face, body, direction, past_edge })
     }
 }
 
@@ -932,6 +945,11 @@ pub struct ProjectToSurfaceResult {
     /// When curves were left out: how many, and which, in words.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+    /// With `past_edge`: the links whose curve still stops short of its end, where the face's
+    /// surface could not be continued further (past a cone's apex, round more of a turn, or a
+    /// spline surface that cannot be continued exactly).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cut_at_edge: Vec<String>,
     /// What the command added to the sketch, as every sketch command reports it (the engine adds
     /// it): `{points, curves, constraints, dimensions}`, and `wires` when there are any.
     #[serde(default, skip_serializing_if = "Option::is_none")]

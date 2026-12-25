@@ -18,9 +18,11 @@ enum Input {
 }
 
 impl Input {
-    fn on_face(&self, body: String, at: Vec3, direction: SurfaceDirection) -> LinkSource {
+    fn on_face(&self, body: String, at: Vec3, direction: SurfaceDirection, past_edge: bool) -> LinkSource {
         match self {
-            Self::Curve(sketch, curve) => LinkSource::OnSurface { sketch: *sketch, curve: curve.clone(), body, at, direction, whole: false },
+            Self::Curve(sketch, curve) => {
+                LinkSource::OnSurface { sketch: *sketch, curve: curve.clone(), body, at, direction, past_edge, whole: false }
+            }
             Self::Profile(sketch, boundary, sides) => {
                 LinkSource::ProfileOnSurface { sketch: *sketch, boundary: boundary.clone(), sides: sides.clone(), body, at, direction }
             }
@@ -157,6 +159,22 @@ fn individual_curves(s: &Session, p: &Value) -> Result<Vec<Input>> {
     Ok(out)
 }
 
+/// A curve goes on past the edge of one face, on that face's surface. On several faces the
+/// continuations could overlap on a neighbour, and only whole sketch curves are continued: a
+/// profile's trimmed spans and model edges are not.
+fn check_past_edge(sources: &[Input], targets: usize) -> Result<()> {
+    if targets > 1 {
+        return Err(bad(CMD, "`past_edge` works with one target face; choose one face or leave `past_edge` out"));
+    }
+    if sources.iter().any(|i| !matches!(i, Input::Curve(..))) {
+        return Err(bad(
+            CMD,
+            "`past_edge` works with whole sketch curves only, not with model edges, model faces or a profile cut by crossing curves",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn project_to_surface(s: &mut Session, p: &Value) -> Result<Value> {
     let (picks, faces) = ProjectToSurfaceParams::selections(p).map_err(|why| bad(CMD, why))?;
     let id = sketch_store::active(s).ok_or_else(|| EngineError::Other("no sketch is being edited".into()))?;
@@ -205,6 +223,11 @@ pub(super) fn project_to_surface(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::String(d)) if d.eq_ignore_ascii_case("curve") => SurfaceDirection::Curve,
         Some(_) => return Err(bad(CMD, "`direction` must be sketch or curve")),
     };
+    let past_edge = match p.get("past_edge") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(bad(CMD, "`past_edge` must be true or false")),
+    };
     let sources = match picks {
         Some(picks) => inputs(s, &state, picks, targets.len())?,
         None => individual_curves(s, p)?,
@@ -212,20 +235,29 @@ pub(super) fn project_to_surface(s: &mut Session, p: &Value) -> Result<Value> {
     if sources.len().saturating_mul(targets.len()) > MAX_PAIRS {
         return Err(bad(CMD, "select at most 500 combinations of source curves and target faces"));
     }
+    if past_edge {
+        check_past_edge(&sources, targets.len())?;
+    }
     let count = sources.len();
     let result = sketch_store::update(s, id, |s, doc, sk| {
         refresh(s, doc, id, sk);
-        let mut links = Vec::new();
+        let mut links: Vec<LinkMade> = Vec::new();
+        let mut cut_at_edge = Vec::new();
         let mut skipped = Vec::new();
         let mut first_error = None;
         for input in sources {
             let start = links.len();
             let mut miss = None;
             for (body, at) in &targets {
-                let src = input.on_face(body.clone(), *at, direction);
+                let src = input.on_face(body.clone(), *at, direction, past_edge);
                 check_link_source(s, id, &src, CMD)?;
                 match add_reported_link(s, doc, id, sk, CMD, LinkKind::Project, src) {
-                    Ok(link) => links.push(link),
+                    Ok((made, cut)) => {
+                        if cut {
+                            cut_at_edge.push(made.link.clone());
+                        }
+                        links.push(made);
+                    }
                     Err(e) if misses_the_face(&e) => {
                         miss.get_or_insert_with(|| e.to_string());
                         first_error.get_or_insert(e);
@@ -248,7 +280,7 @@ pub(super) fn project_to_surface(s: &mut Session, p: &Value) -> Result<Value> {
             let what = if targets.len() == 1 { "the face" } else { "all selected faces" };
             format!("{} of {count} curves miss {what} and were left out: {}", skipped.len(), names.join(", "))
         });
-        Ok(ProjectToSurfaceResult { links, skipped, warning, created: None, param_warnings: Vec::new() })
+        Ok(ProjectToSurfaceResult { links, skipped, warning, cut_at_edge, created: None, param_warnings: Vec::new() })
     })?;
     reply(CMD, result)
 }

@@ -362,6 +362,11 @@ Model edges and face boundaries always use the receiving sketch's normal. Each f
 trims its own piece. The tool lists sources that miss every face. If all miss, it keeps
 the sketch unchanged.
 
+A curve stops at the edge of the face. Turn on **Continue past the face's edge** to let it
+follow the face's surface beyond the edge until the curve ends. The option works with one target
+face and whole sketch curves. It is off for several faces, model edges, face boundaries and
+profiles cut by crossing curves. In a command it is `"past_edge": true`.
+
 To start a boss on a cylinder, project a closed profile along **Source sketch** onto
 one cylindrical face. Finish the receiving sketch, select it in the Browser, and start
 **Extrude**. The original profile and **From Object** face are filled in for you.

@@ -736,6 +736,10 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let surface_along = app.tool.as_ref().filter(|t| t.cmd == "sketch.project_to_surface").map(|_| crate::sketch_tools::surface_along_curves());
     let mut chosen_surface_along = None;
     let mut surface_action = None;
+    // Project to Surface's Past Edge (#34823): continue a curve that runs past the face's edge
+    // on the face's surface. A mode of the tool, kept for the next time it runs.
+    let surface_past_edge = crate::sketch_tools::surface_past_edge();
+    let mut surface_past_edge_clicked = false;
     let framing = app.preferences.frame_images_in_sketch;
     let mut frame_image = false;
     // The 3-Point Arc's tangent snap (#20719): a mode of that tool, so it is here and not in
@@ -901,6 +905,22 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                         }
                     });
                 });
+                // Off, with the reason under it, for picks the command would refuse with it.
+                let refused = crate::sketch_tools::surface_past_edge_refusal(app, tool);
+                surface_past_edge_clicked = ui
+                    .add_enabled_ui(refused.is_none(), |ui| {
+                        crate::ui_kit::checkbox_row_with_help(
+                            ui,
+                            "project_surface_past_edge",
+                            tr!(app, "ui.project_surface_past_edge"),
+                            surface_past_edge && refused.is_none(),
+                            tr!(app, "ui.project_surface_past_edge_tip"),
+                        )
+                    })
+                    .inner;
+                if let Some(reason) = refused {
+                    crate::ui_kit::caption(ui, "", reason);
+                }
             });
             section_alias("sketch_palette:feature_fold", "Feature Options");
             ui.add_space(t.space_6);
@@ -1175,6 +1195,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     if let Some((source, picking_targets, apply)) = surface_action {
         crate::sketch_tools::surface_options(app, source, picking_targets, apply);
+    }
+    if surface_past_edge_clicked {
+        crate::sketch_tools::set_surface_past_edge(!surface_past_edge);
     }
     if let Some(id) = start {
         app.start(id);

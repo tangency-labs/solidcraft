@@ -772,9 +772,10 @@ fn sketch_plane_with(
     st: &solidcraft_doc::ModelState,
 ) -> Result<Plane> {
     match doc.feature(id).map(|f| &f.kind) {
-        Some(FeatureKind::Sketch { plane, .. }) => {
+        Some(FeatureKind::Sketch { plane, sketch }) => {
             let component = doc.sketch_component(id);
-            Ok(doc.resolve_plane_in(vals, plane, 0, component, Some(st))?)
+            let plane = doc.resolve_plane_in(vals, plane, 0, component, Some(st))?;
+            Ok(solidcraft_doc::project::translated_sketch_plane(plane, sketch)?)
         }
         _ => match doc.annotations.plane(id) {
             // An annotation plane is evaluated after the timeline: `st` is the whole model.
@@ -1206,6 +1207,18 @@ pub(super) fn resolve_new_placed(
     src: &LinkSource,
     placement: &LinkPlacement,
 ) -> Result<NewLink> {
+    resolve_new_placed_fit(s, doc, id, kind, src, placement, true)
+}
+
+fn resolve_new_placed_fit(
+    s: &Session,
+    doc: &Document,
+    id: u64,
+    kind: LinkKind,
+    src: &LinkSource,
+    placement: &LinkPlacement,
+    scan_fit: bool,
+) -> Result<NewLink> {
     let vals =
         if sketch_plane_needs_params(doc, id) || link_source_needs_params(src) { doc.evaluation_values() } else { std::collections::BTreeMap::new() };
     let raw = s.model.state_before(id);
@@ -1213,7 +1226,7 @@ pub(super) fn resolve_new_placed(
     let framed = state_for_sketch_scoped(s, &shown, id, &raw, &[], true)?;
     let plane = sketch_plane_with(&shown, &vals, id, &framed)?;
     let placed = solidcraft_doc::project::Placed { raw: &raw, component: doc.sketch_component(id) };
-    let (r, relative) = solidcraft_doc::project::resolve_placed(doc, &vals, placed, &plane, kind, src, placement)?;
+    let (r, relative) = solidcraft_doc::project::resolve_placed_fit(doc, &vals, placed, &plane, kind, src, placement, scan_fit)?;
     // A mesh body's face is found again by its point, not a name (#13464), as on the ordinary path.
     let named = |body: &str| raw.body(body).filter(|body| !body.body.is_mesh());
     let face_name = match (&r.source, r.face_index) {
@@ -1270,23 +1283,45 @@ pub(super) fn add_link(
     src: LinkSource,
     placement: Option<LinkPlacement>,
 ) -> Result<String> {
+    add_link_noting_cut(s, doc, id, sk, kind, src, placement).map(|(link, _)| link)
+}
+
+/// [`add_link`], and whether a projection continued past its face's edge stopped short of the
+/// curve's end (`solidcraft_doc::project::Resolved::cut_at_edge`).
+fn add_link_noting_cut(
+    s: &Session,
+    doc: &Document,
+    id: u64,
+    sk: &mut Sketch,
+    kind: LinkKind,
+    src: LinkSource,
+    placement: Option<LinkPlacement>,
+) -> Result<(String, bool)> {
     match add_link_unless_present(s, doc, id, sk, kind, src, placement, false)? {
-        Added::Link(link) => Ok(link),
-        Added::Present(_) => Ok(String::new()),
+        Added::Link(link, cut) => Ok((link, cut)),
+        Added::Present(_) => Ok((String::new(), false)),
         Added::NoTrace(e) => Err(e),
     }
 }
 
 /// What [`add_link_unless_present`] did with one reference.
 enum Added {
-    /// A new link, by id.
-    Link(String),
+    /// A new link, by id, and whether its projection past a face's edge was cut short.
+    Link(String, bool),
     /// Nothing: everything the reference resolves to is in the sketch already, shown by these
     /// links (see [`Sketch::links_showing`]).
     Present(Vec<String>),
     /// Nothing: a plane parallel to the sketch plane (its own plane among them) has no line on
     /// it (#34442). The error is the one its resolve gives.
     NoTrace(EngineError),
+}
+
+/// Whether `sk` already carries an unmarked (pre-`scan_fit`) body or face intersect link: picking
+/// that mesh again resolves with `ChainFit::Scan`, whose curves differ from the older chord fit,
+/// so the duplicate check also tests the legacy fit (curve-by-curve equality still prevents false
+/// positives across different bodies or placements).
+fn has_legacy_mesh_intersect(sk: &Sketch) -> bool {
+    sk.links.iter().any(|l| l.kind == LinkKind::Intersect && !l.scan_fit && matches!(l.source, LinkSource::Body { .. } | LinkSource::Face { .. }))
 }
 
 /// [`add_link`]. With `skip_present`, nothing is added for a reference everything of which is
@@ -1309,8 +1344,18 @@ fn add_link_unless_present(
             LinkKind::Intersect => sk.link_geometry_or_points_present(&r.geom, &r.source, Some(placement.source.as_slice())),
             _ => sk.link_geometry_present(&r.geom),
         };
-        if skip_present && r.wires.is_empty() && present {
-            return Ok(Added::Present(sk.links_showing(&r.geom, kind)));
+        if skip_present && r.wires.is_empty() {
+            if present {
+                return Ok(Added::Present(sk.links_showing(&r.geom, kind)));
+            }
+            if kind == LinkKind::Intersect
+                && r.scan_fit
+                && has_legacy_mesh_intersect(sk)
+                && let Ok(old) = resolve_new_placed_fit(s, doc, id, kind, &src, &placement, false)
+                && sk.link_geometry_or_points_present(&old.resolved.geom, &old.resolved.source, Some(placement.source.as_slice()))
+            {
+                return Ok(Added::Present(sk.links_showing(&old.resolved.geom, kind)));
+            }
         }
         let link = sk.add_link_with_wires(kind, r.source, &r.geom, &r.wires)?;
         sk.set_link_curve_edges(&link, &r.geom, &r.edge_names);
@@ -1319,8 +1364,9 @@ fn add_link_unless_present(
             l.face_name = new.face_name;
             l.edge_name = new.edge_name;
             l.placement = Some(LinkPlacement { seen: Some(new.seen), ..placement });
+            l.scan_fit = r.scan_fit;
         }
-        return Ok(Added::Link(link));
+        return Ok(Added::Link(link, r.cut_at_edge));
     }
     let doc = placed_candidate(s, doc);
     let vals = if sketch_plane_needs_params(&doc, id) || link_source_needs_params(&src) {
@@ -1348,8 +1394,18 @@ fn add_link_unless_present(
         LinkKind::Intersect => sk.link_geometry_or_points_present(&r.geom, &r.source, None),
         _ => sk.link_geometry_present(&r.geom),
     };
-    if skip_present && r.wires.is_empty() && present {
-        return Ok(Added::Present(sk.links_showing(&r.geom, kind)));
+    if skip_present && r.wires.is_empty() {
+        if present {
+            return Ok(Added::Present(sk.links_showing(&r.geom, kind)));
+        }
+        if kind == LinkKind::Intersect
+            && r.scan_fit
+            && has_legacy_mesh_intersect(sk)
+            && let Ok(old) = solidcraft_doc::project::resolve_at_fit(&doc, &vals, &st, &plane, kind, &src, frame.as_ref(), false)
+            && sk.link_geometry_or_points_present(&old.geom, &old.source, None)
+        {
+            return Ok(Added::Present(sk.links_showing(&old.geom, kind)));
+        }
     }
     // A mesh body is one face whose name says nothing of the flat patch picked: the link keeps
     // the point instead (#13464), as an edge of a mesh body keeps no name.
@@ -1375,6 +1431,7 @@ fn add_link_unless_present(
         Some((author, frame)) => solidcraft_doc::project::capture_link_sketch_placements(&doc, author, &frame, &r.source)?,
         None => Vec::new(),
     };
+    let cut_at_edge = r.cut_at_edge;
     let read_planes = edge_name.as_ref().and_then(|_| solidcraft_doc::project::unturned_planes(&doc, Some(id)));
     let link = sk.add_link_with_wires(kind, r.source, &r.geom, &r.wires)?;
     // A face's curves keep the names of the edges they stand for, which find them again when
@@ -1388,9 +1445,10 @@ fn add_link_unless_present(
         l.edge_name = edge_name;
         l.vertex_name = vertex_name;
         l.sketch_placements = sketch_placements;
+        l.scan_fit = r.scan_fit;
         l.read_planes = read_planes;
     }
-    Ok(Added::Link(link))
+    Ok(Added::Link(link, cut_at_edge))
 }
 
 /// Make the curves of `link` construction geometry: references to draw against, left out of
@@ -1466,7 +1524,7 @@ fn run_links(s: &mut Session, p: &Value, cmd: &str, kind: LinkKind, projection_l
             // As the user names it: a construction plane by its name, not its id.
             let named = src.describe_with(&|f| doc.feature_label(f));
             match add_link_unless_present(s, doc, id, sk, kind, src, placement, matches!(kind, LinkKind::Project | LinkKind::Intersect)) {
-                Ok(Added::Link(l)) => {
+                Ok(Added::Link(l, _)) => {
                     let (curves, points) = link_parts(sk, &l);
                     if construction {
                         mark_construction(sk, &l);
@@ -1744,17 +1802,19 @@ pub(super) fn one_link(s: &mut Session, cmd: &str, kind: LinkKind, src: LinkSour
     check_link_source(s, id, &src, cmd)?;
     sketch_store::update(s, id, |s, doc, sk| {
         refresh(s, doc, id, sk);
-        add_reported_link(s, doc, id, sk, cmd, kind, src)
+        add_reported_link(s, doc, id, sk, cmd, kind, src).map(|(made, _)| made)
     })
 }
 
-/// Add a link to the pending edit without refreshing earlier picks in the same batch.
-fn add_reported_link(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, cmd: &str, kind: LinkKind, src: LinkSource) -> Result<LinkMade> {
+/// Add a link to the pending edit without refreshing earlier picks in the same batch. Also says
+/// whether a projection continued past its face's edge stopped short of the curve's end
+/// ([`add_link_noting_cut`]).
+fn add_reported_link(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, cmd: &str, kind: LinkKind, src: LinkSource) -> Result<(LinkMade, bool)> {
     let what = src.describe();
-    let l = add_link(s, doc, id, sk, kind, src, None).map_err(|e| bad(cmd, format!("{what}: {e}")))?;
+    let (l, cut) = add_link_noting_cut(s, doc, id, sk, kind, src, None).map_err(|e| bad(cmd, format!("{what}: {e}")))?;
     let (curves, points) = link_parts(sk, &l);
     let wires: Vec<String> = sk.link_wires(&l).iter().filter_map(|w| sk.wires.get(*w).map(|w| w.id.clone())).collect();
-    Ok(LinkMade { link: l, curves, points, wires })
+    Ok((LinkMade { link: l, curves, points, wires }, cut))
 }
 
 /// Change link `link` of the active sketch, a link that makes only 3D curves and whose source
