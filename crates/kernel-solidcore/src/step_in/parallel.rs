@@ -400,31 +400,21 @@ fn prepare_certified(ex: &Exchange, job: &Job) -> Prepared {
     };
     let body = solidcraft_profile::scope("import", "step.place", || placed(&part.body, &job.placement))
         .map_err(|e| Failure { read: false, msg: e.to_string() })?;
-    // Counted on the part (a placement meshes the same faces). A part not moved is the body
-    // itself: it keeps the display plan its check made, which its display then takes.
-    let (body, missing) = match job.check_mesh {
-        false => (body, 0),
-        true if job.placement == IDENTITY => {
-            let body = body.keeping_plans();
-            let span = solidcraft_profile::span("import", "step.mesh_check");
-            let _span = match &job.source {
-                Source::Item { item, .. } | Source::LegacyItem { item, .. } => span.arg("item", format_args!("#{item}")),
-                Source::Oriented(_) => span,
-            };
-            let missing = body.unmeshed_display_faces();
-            drop(_span);
-            (body, missing)
-        }
-        true => {
-            let span = solidcraft_profile::span("import", "step.mesh_check");
-            let _span = match &job.source {
-                Source::Item { item, .. } | Source::LegacyItem { item, .. } => span.arg("item", format_args!("#{item}")),
-                Source::Oriented(_) => span,
-            };
-            let missing = part.body.unmeshed_faces();
-            drop(_span);
-            (body, missing)
-        }
+    // The body is planned where its instance puts it, at display tolerance, and keeps the plan:
+    // its display, and that of every later instance showing it, takes that plan. Planned only
+    // for this check, a part away from the origin was planned again for its display.
+    let (body, missing) = if job.check_mesh {
+        let body = body.keeping_plans();
+        let span = solidcraft_profile::span("import", "step.mesh_check");
+        let _span = match &job.source {
+            Source::Item { item, .. } | Source::LegacyItem { item, .. } => span.arg("item", format_args!("#{item}")),
+            Source::Oriented(_) => span,
+        };
+        let missing = body.unmeshed_display_faces();
+        drop(_span);
+        (body, missing)
+    } else {
+        (body, 0)
     };
     Ok(Made { body, missing, part, read })
 }
