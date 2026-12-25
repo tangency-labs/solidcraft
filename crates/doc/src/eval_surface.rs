@@ -142,7 +142,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         append_warning(
                             warning,
                             format!(
-                                "most of the loop of this patch was drawn again in sketch `{}`: it uses the only 3D loop there now; if that is another one, edit the patch and pick its boundary again",
+                                "most of the loop of this patch was drawn again in sketch `{}`: it uses the only loop there that fits; if that is another one, edit the patch and pick its boundary again",
                                 ss.name
                             ),
                         );
