@@ -3397,14 +3397,13 @@ fn profiles_of(ss: &SolvedSketch, region: &Region2) -> Vec<usize> {
 /// centroid (in the sketch's own coordinates) to tell them apart.
 fn separate_pieces(ss: &SolvedSketch, pieces: &[Region2]) -> DocError {
     const NAMED: usize = 6;
-    let shown = crate::eval::show_mm;
     let choices: Vec<String> = pieces
         .iter()
         .take(NAMED)
         .map(|piece| {
             let s = frame::section(piece);
-            let [x, y] = s.centroid.map(shown);
-            format!("{:?} ({} mm² around ({x}, {y}))", profiles_of(ss, piece), shown(s.area))
+            let [x, y] = s.centroid.map(crate::eval::show_coordinate);
+            format!("{:?} ({} mm² around ({x}, {y}))", profiles_of(ss, piece), crate::eval::show_mm(s.area))
         })
         .collect();
     let more = match pieces.len() - choices.len() {
