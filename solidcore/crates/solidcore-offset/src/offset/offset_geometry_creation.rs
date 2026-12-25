@@ -7562,7 +7562,7 @@ impl OffsetGeometryCreation {
             // ends at the one of the two cuts its offset reaches first coming from its
             // other end. Of four edges with one unlike the rest (#10333), the edge across
             // the vertex from that one ends at the cut it reaches last, the others at the
-            // first. Where a face moves (solidcraft#39608), two concave edges across the vertex
+            // first. In a local operation (solidcraft#39608), two concave edges across the vertex
             // from each other end at the last, the two convex ones between them at the first.
             // With other mixes the nearest point stays.
             if found && face_solutions.len() == 2 {
@@ -8119,8 +8119,9 @@ impl OffsetGeometryCreation {
         // the two faces at one concave edge, intersected with that of the two at the other: each
         // concave edge runs on to its last cut, so both creases stay where they were, and each
         // convex one ends at its first. By the nearest cut the four edges could disagree, or
-        // agree on a solid where one face runs on past the crease beside it. Only where a face
-        // moves; an offset or a shell, and other mixes, keep the nearest.
+        // agree on a solid where one face runs on past the crease beside it. Only in a
+        // local operation (a face moved or drafted, and some outward shells); a whole offset, other
+        // shells and other mixes keep the nearest.
         let convex_count = kinds.iter().filter(|&&(convex, _)| convex).count();
         let last = if !sided {
             None
