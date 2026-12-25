@@ -335,6 +335,104 @@ fn a_boxs_six_faces_as_six_sheets_sew_closed() {
     assert!((sewn.body.volume(1e-6).unwrap() - 1.0).abs() < 1e-9);
 }
 
+fn box_sheets([x, y, z]: [f64; 3], [u, v, w]: [f64; 3]) -> Vec<Body> {
+    let panel = |start, end, direction, height| {
+        extrude(
+            &[Curve::Line { start, end }],
+            direction,
+            height,
+            0.,
+            DraftCorner::Curvature,
+            false,
+        )
+        .unwrap()
+    };
+    let up = [0., 0., 1.];
+    let back = [0., 1., 0.];
+    vec![
+        panel([x, y, z], [u, y, z], up, w - z),
+        panel([x, v, z], [u, v, z], up, w - z),
+        panel([x, y, z], [x, v, z], up, w - z),
+        panel([u, y, z], [u, v, z], up, w - z),
+        panel([x, y, z], [u, y, z], back, v - y),
+        panel([x, y, w], [u, y, w], back, v - y),
+    ]
+}
+
+fn check_touching_boxes(boxes: &[Vec<Body>], volumes: &[f64], total: f64) {
+    use solidcore_ops::check::CheckLevel;
+
+    let grouped: Vec<_> = boxes.iter().flatten().collect();
+    let reversed: Vec<_> = boxes.iter().rev().flatten().collect();
+    let mixed: Vec<_> = [4, 1, 3, 5, 0, 2]
+        .into_iter()
+        .flat_map(|i| boxes.iter().map(move |faces| faces.get(i).unwrap()))
+        .collect();
+    for (order, faces) in [
+        ("grouped", grouped),
+        ("reversed", reversed),
+        ("mixed", mixed),
+    ] {
+        let sewn = sew(&faces, 1e-6).unwrap();
+        assert!(sewn.closed && sewn.open_edges.is_empty(), "{order}");
+        let body = sewn.body;
+        let measured = body.volume(1e-9).unwrap();
+        assert!((measured - total).abs() < 1e-9, "{order}: {measured}");
+        assert_eq!(body.solid_count().unwrap(), boxes.len(), "{order}");
+        let check = body.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{order}: {}", check.text);
+
+        // Export must keep each box as a separate, outward material region.
+        let (record, _) = body.to_record().unwrap();
+        let mut parts = Vec::new();
+        for r in record.material_regions() {
+            let part = record.part(&[r]).unwrap();
+            let (solid, _) = Body::from_record(&part.brep, false).unwrap();
+            solid.check_solid().unwrap();
+            parts.push(solid.volume(1e-9).unwrap());
+        }
+        parts.sort_by(f64::total_cmp);
+        assert_eq!(parts.len(), volumes.len(), "{order}");
+        for (actual, expected) in parts.iter().zip(volumes) {
+            assert!((actual - expected).abs() < 1e-9, "{order}: {parts:?}");
+        }
+    }
+}
+
+#[test]
+fn touching_boxes_share_the_bottom_of_an_edge() {
+    all_fixes();
+    let a = box_sheets([0.; 3], [22., 22., 24.]);
+    let b = box_sheets([-25., -13., 0.], [0., 0., 14.]);
+    check_touching_boxes(&[a, b], &[4550., 11616.], 16166.);
+}
+
+#[test]
+fn touching_boxes_overlap_only_from_five_to_nine() {
+    all_fixes();
+    let a = box_sheets([0.; 3], [8., 14., 9.]);
+    let b = box_sheets([-13., -10., 5.], [0., 0., 29.]);
+    check_touching_boxes(&[a, b], &[1008., 3120.], 4128.);
+}
+
+#[test]
+fn touching_boxes_share_an_unsplit_edge() {
+    all_fixes();
+    let a = box_sheets([0.; 3], [8., 14., 9.]);
+    let b = box_sheets([-13., -10., 0.], [0., 0., 9.]);
+    check_touching_boxes(&[a, b], &[1008., 1170.], 2178.);
+}
+
+/// Two disjoint boxes touch the same edge of the tall box on separate stretches.
+#[test]
+fn three_touching_boxes_on_one_edge() {
+    all_fixes();
+    let a = box_sheets([0.; 3], [22., 22., 24.]);
+    let b = box_sheets([-25., -13., 0.], [0., 0., 14.]);
+    let c = box_sheets([-8., -14., 15.], [0., 0., 24.]);
+    check_touching_boxes(&[a, b, c], &[1008., 4550., 11616.], 17174.);
+}
+
 /// Entity tolerances describe uncertainty, not permission to close a wider gap.
 #[test]
 fn a_lifted_cube_lid_sews_only_within_the_requested_tolerance() {
@@ -434,7 +532,7 @@ fn a_tube_closed_by_a_union_of_caps_stitches_to_a_solid() {
     assert!((made.volume(1e-6).unwrap() - v).abs() < 1e-9);
 }
 
-/// Sheets sewn across a gap near the stitch tolerance (`surface.stitch` at 0.05 and
+/// Sheets sewn across a gap near the stitch tolerance (#17295: `surface.stitch` at 0.05 and
 /// 0.1), a body at the default tolerance of 1e-5 (a limit of 0.01): the seam edge carries about
 /// the gap, which is past 1000 times the body's tolerance, and the check refused it (`SmBrep`
 /// Test #59, "Edge tolerance relative to brep tolerance"). The sewn body's tolerance is raised
@@ -507,7 +605,7 @@ fn trimmed_square(x0: f64) -> Body {
     Body::from_kernel(brep)
 }
 
-/// A modelled unit square (tolerance 1e-5) and a trimmed one beside it (0.01) sew into
+/// #31023: a modelled unit square (tolerance 1e-5) and a trimmed one beside it (0.01) sew into
 /// the same body, with the same face, edge and vertex tolerances, whichever comes first, and it
 /// passes the check. With the trimmed sheet first the sewn body took its 0.01, which left the
 /// modelled square's items far under it, and the check refused them (`SmBrep` Tests #6, #60,

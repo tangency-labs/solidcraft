@@ -35,7 +35,8 @@
 //!   Past a bound the port returns [`SolidError::InvalidInput`].
 //! - `DoStitching`'s edge gluing skips a lamina pair that crosses another lamina edge on
 //!   the same curve round it, where each face there meets that curve once (`RadialGlue`;
-//!   not upstream). At a split shared by several sheets the manifold stitch
+//!   #2506, not upstream).
+//! - On an edge shared by several sheets the manifold stitch
 //!   takes the unambiguous joins first, then pairs the remaining edges consistently
 //!   with the sides already connected and the balance of the other stretches (`Fan`).
 //! - `DoStitching`'s region nesting sets the void flags by nesting
@@ -146,7 +147,7 @@ fn at<T: Copy>(list: &[T], i: usize) -> Result<T> {
         .ok_or_else(|| SolidError::invalid_input(OP, "index outside the list"))
 }
 
-/// A lamina edge pair the edge gluing is about to glue, seen round
+/// (not upstream, #2506) A lamina edge pair the edge gluing is about to glue, seen round
 /// the curve they share: more than two lamina edges lie on one curve where several faces
 /// end on a common line, such as the side faces of a sweep at a corner its profile passes
 /// twice. Upstream glues the first pair that matches in the vertex's edge order, so the
@@ -176,16 +177,19 @@ struct RadialGlue {
 }
 
 impl RadialGlue {
-    /// A choice can conflict across a split only where at least two of the
-    /// incident faces continue to another common vertex. A closed edge, or
-    /// one isolated junction, has no such stretch. In particular, edges whose
-    /// ends the vertex pass collapsed do not define a split line.
-    fn continues(b: &Brep, edge: EdgeId, faces: &[FaceId]) -> Result<bool> {
+    /// Four or more rims can close separate shells even on an unsplit
+    /// edge. Three rims allow just one join. Leave that choice to the
+    /// ordinary radial pass unless two faces continue to another common
+    /// vertex, where the joins have to agree across stretches.
+    fn needs_pairing(b: &Brep, edge: EdgeId, faces: &[FaceId]) -> Result<bool> {
         let (Some(a), Some(z)) = edge::start_end_vertices(b, edge)? else {
             return Ok(false);
         };
         if a == z {
             return Ok(false);
+        }
+        if faces.len() >= 4 {
+            return Ok(true);
         }
         for v in [a, z] {
             let mut seen = BTreeMap::new();
@@ -414,7 +418,7 @@ impl Fan {
                 }
             }
         }
-        if graph.len() < 3 || !RadialGlue::continues(b, first, &faces)? {
+        if graph.len() < 3 || !RadialGlue::needs_pairing(b, first, &faces)? {
             return Ok(None);
         }
         // Canonicalize the fan vertex to the lexicographically smaller endpoint so
@@ -481,7 +485,7 @@ struct Sheet {
 impl PendingFans {
     /// Follow the same radial links as `OrientTrimmedSurfaces` after the
     /// unambiguous joins. All the face uses reached together must flip together.
-    fn orientations(&self, k: &Kernel, b: &mut Brep) -> Result<BTreeMap<EdgeId, bool>> {
+    fn orientations(&mut self, k: &Kernel, b: &mut Brep) -> Result<BTreeMap<EdgeId, bool>> {
         let mut sides = BTreeMap::new();
         let mut sheets = BTreeMap::<_, Sheet>::new();
         for (i, fan) in self.fans.iter().enumerate() {
@@ -529,6 +533,24 @@ impl PendingFans {
             // Decide the sheets constraining the most stretches first.
             variables.sort_by_key(|s| core::cmp::Reverse(s.fans.len()));
             directions.extend(balance(k, &fans, &variables)?);
+        }
+        // Opposite traversals alone can sew one shell to the inside of a
+        // touching shell. In a complete fan try the two rims of the same
+        // sheet first. They already oppose each other across the ordinary
+        // seams, so closing them leaves the remaining balance unchanged.
+        // Keep geometric order between sheets and the scarce partners first
+        // in incomplete fans. The radial crossing test still applies.
+        for fan in &mut self.fans {
+            let n = fan.members.len();
+            if fan.members.iter().all(|m| m.partners.len() + 1 == n) {
+                let mut first = BTreeMap::new();
+                for (i, m) in fan.members.iter().enumerate() {
+                    let &(sheet, _) = sides.get(&m.side).ok_or_else(|| deref("missing sheet"))?;
+                    first.entry(sheet).or_insert(i);
+                }
+                fan.members
+                    .sort_by_key(|m| sides.get(&m.side).and_then(|(sheet, _)| first.get(sheet)));
+            }
         }
         Ok(directions)
     }
@@ -703,7 +725,7 @@ pub struct VertexList {
     pub min_unstitched_vert_gap: f64,
 }
 
-/// What the stitcher closed, as the entities it glued.
+/// What the stitcher closed, as the entities it glued (solidcore#2975).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ClosedGapKind {
     /// A vertex pair glued into the kept vertex.
@@ -736,7 +758,7 @@ pub enum ClosedGapKind {
     },
 }
 
-/// A closure's certified geometry bound and tolerance accounting.
+/// A closure's certified geometry bound and tolerance accounting (solidcore#2975).
 /// The bound includes floating-point rounding. For edges it bounds both directed
 /// Hausdorff distances via an endpoint-to-endpoint parameter correspondence; it
 /// need not be the tightest Hausdorff bound. Unsupported enclosures return an
@@ -776,7 +798,7 @@ pub struct SplitEdges {
 
 /// Not upstream: whether an edge of the body runs from `v`, or from a vertex standing on it,
 /// to `other` or a vertex standing on it, the edge as long as its own tolerance or longer; or two edges
-/// meeting at a vertex between the two, at least one of them that long.
+/// meeting at a vertex between the two, at least one of them that long (#32548).
 /// Between them is no farther from either than they are from each other. `gap` is the
 /// distance from `v` to `other`, and `near` the vertices the stitch found within its tolerance
 /// of `v` with their distances from it; a vertex stands on `v` (on `other`) within a quarter of
@@ -895,7 +917,7 @@ impl Stitch<'_> {
         let old_doing_boolean = k.context.doing_boolean();
         k.context.set_doing_boolean(true);
         let r = self.do_stitching_body(k, b, candidate_vertices, candidate_edges, &mut out);
-        // (not upstream: the joins' covers, on the final trims and faces, while
+        // (not upstream, #18166: the joins' covers, on the final trims and faces, while
         // editing is still enabled)
         let r = self.finish_joins(k, b, r);
         k.context.set_doing_boolean(old_doing_boolean);
@@ -1382,7 +1404,7 @@ impl Stitch<'_> {
                             continue;
                         }
 
-                        // (not upstream) capture the closure record's operands
+                        // (not upstream, #2975) capture the closure record's operands
                         // before nothing else deflects them, and read the surviving
                         // entity's tolerance after.
                         let kept = if choice.keep_first { v } else { cv };
@@ -1866,7 +1888,7 @@ impl Stitch<'_> {
                     for f in edge::faces(b, delete, None)? {
                         add_unique(modified_faces, f);
                     }
-                    // (not upstream) capture the closure's operands before the
+                    // (not upstream, #2975) capture the closure's operands before the
                     // glue, and the kept edge's tolerance after.
                     let edge_report = if self.report_gaps.is_some() {
                         Some((
@@ -2665,7 +2687,7 @@ fn find_and_set_infinite_region_with_identity(
 /// (`SmEdge::IsSeam`, which evaluates both uses' trims). A stitch, or the maker of a whole
 /// sphere or torus, that takes its infinite region from a known outside face use fires no
 /// such search, and its seams keep the trims it would have left: a Boolean takes an
-/// operand face's exact trims over whole, and a seam check
+/// operand face's exact trims over whole (tangency-labs/solidcore#488), and a seam check
 /// reads them. A trim that cannot be made stays missing, as the search's own failure
 /// leaves it.
 pub(crate) fn seam_trims(k: &mut Kernel, b: &mut Brep) -> Result<()> {
@@ -2858,7 +2880,7 @@ mod tests {
         assert_eq!(void_count(&build()), 2);
     }
 
-    /// The same twelve loose faces sewn by `SmBrep::StitchFaces`, the cavity's
+    /// (#21540) The same twelve loose faces sewn by `SmBrep::StitchFaces`, the cavity's
     /// faces turned either way and given before or after the cube's: both shells close
     /// (twelve edges glued on each cube), and the region inside the inner shell is a void,
     /// so every face lies between material and a void. The infinite region holds the outer
@@ -3049,7 +3071,7 @@ mod tests {
         }
     }
 
-    /// Four loose faces end on the z axis from the origin to (0, 0, 1): two half
+    /// (#2506) Four loose faces end on the z axis from the origin to (0, 0, 1): two half
     /// squares in y = 0, leaving it along +x and -x, and two half squares in x = 0
     /// bounded there by the bumps (0, ±8 t (1 - t) (t - 1/2)^2, t), leaving it along +y
     /// and -y. The bumps have the axis's end points and touch it at its mid point, but
@@ -3111,7 +3133,7 @@ mod tests {
         assert_eq!((edges.len(), lamina), (15, 14), "{r:?}");
     }
 
-    /// A strip 0.02 wide in y = 0, from x = 0 to 0.02, and two faces leaving its
+    /// (#2506) A strip 0.02 wide in y = 0, from x = 0 to 0.02, and two faces leaving its
     /// long sides almost in its plane, one 0.01 above it and one 0.01 below (the
     /// T-junction sliver of the difftest case `cov_tjunc11`). At a stitch tolerance of
     /// 0.1 the strip's two long sides are one curve, and gluing them collapses the strip.
@@ -3202,7 +3224,7 @@ mod tests {
         assert!(!crosses);
     }
 
-    /// Four half squares end on the z axis from the origin to (0, 0, 1) or near
+    /// (#2506) Four half squares end on the z axis from the origin to (0, 0, 1) or near
     /// it, leaving it along +x, +y, -x and -y; the one along -y ends on the line x = 0.05,
     /// and its edge there has tolerance 0.1. At a stitch tolerance of 0.01 the gluing
     /// would glue that edge to the edge along +x, since their own tolerance (the sum of
