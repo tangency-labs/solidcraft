@@ -8436,6 +8436,42 @@ fn a_dome_keeps_other_flat_faces_attachable_for_print_face_and_sketch() {
     run(&mut bx, "sketch.finish", json!({}));
 }
 
+/// #36079 review: domed filleted blocks and hexagons that `main` already shelled cleanly must
+/// stay valid with the same volume (15x15x10 F3 D4 W1 -> 736.751 mm^3, hexagon R15 H15 F2.5 D5
+/// W0.8 -> 1511.897 mm^3).
+#[test]
+fn shelled_filleted_domed_block_and_hexagon_stay_valid() {
+    // 1. Block 15 x 15 x 10, fillet 3 on every top edge, dome height 4, shell wall 1
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 15, "width": 15, "height": 10, "body_name": "Block"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 7.5, 10], [15, 7.5, 10], [7.5, 0, 10], [7.5, 15, 10]], "radius": 3}));
+    run(&mut s, "solid.dome", json!({"face": [7.5, 7.5, 10], "height": 4, "shape": "elliptical"}));
+    run(&mut s, "solid.shell", json!({"faces": [[7.5, 7.5, 0]], "thickness": 1}));
+    assert!(s.model.results.iter().all(|f| f.error.is_none()), "{:?}", s.model.results);
+    let vol_block = body_volume(&s, "Block");
+    assert!((vol_block - 736.751).abs() < 0.05, "block: {vol_block}");
+
+    // 2. Hexagon R=15, H=15, fillet 2.5 on every top edge, dome height 5, shell wall 0.8
+    let mut h = Session::default();
+    run(&mut h, "sketch.create", json!({"plane": "XY", "name": "Hex"}));
+    run(&mut h, "sketch.polygon.inscribed", json!({"center": [0, 0], "radius": 15, "sides": 6, "angle": 0}));
+    run(&mut h, "sketch.finish", json!({}));
+    run(&mut h, "solid.extrude", json!({"distance": 15, "body_name": "HexBody"}));
+    let hex_edges: Vec<[f64; 3]> = (0..6)
+        .map(|i| {
+            let a0 = f64::from(i) * std::f64::consts::PI / 3.0;
+            let a1 = f64::from(i + 1) * std::f64::consts::PI / 3.0;
+            [7.5 * (a0.cos() + a1.cos()), 7.5 * (a0.sin() + a1.sin()), 15.0]
+        })
+        .collect();
+    run(&mut h, "solid.fillet", json!({"edges": hex_edges, "radius": 2.5}));
+    run(&mut h, "solid.dome", json!({"face": [0, 0, 15], "height": 5, "shape": "elliptical"}));
+    run(&mut h, "solid.shell", json!({"faces": [[0, 0, 0]], "thickness": 0.8}));
+    assert!(h.model.results.iter().all(|f| f.error.is_none()), "{:?}", h.model.results);
+    let vol_hex = body_volume(&h, "HexBody");
+    assert!((vol_hex - 1511.897).abs() < 0.05, "hex: {vol_hex}");
+}
+
 /// A 3° draft on a pocket wall whose vertical corners carry 4 mm rounds drafts the wall with the
 /// rounds following, or refuses and says what to do; never a bare kernel status. With sharp
 /// corners it builds; with the rounds it is "SMLib failed (status 1001)" today

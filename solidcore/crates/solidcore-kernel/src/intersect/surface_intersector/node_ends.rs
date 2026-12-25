@@ -1041,7 +1041,7 @@ fn keeps_pairs(new: &End, ends: &[End], tol_3d: f64) -> bool {
 
 /// Whether the check passes `c` (on `surface` for a UV curve); a check that cannot run for any
 /// cause but cancellation does not verify it ([`verified`]), so it does not pass.
-fn passes(k: &Kernel, c: &Curve, surface: Option<&Surface>) -> Result<bool> {
+pub(super) fn passes(k: &Kernel, c: &Curve, surface: Option<&Surface>) -> Result<bool> {
     let CurveKind::BSpline(b) = c.kind() else {
         return Ok(true);
     };
@@ -1329,6 +1329,12 @@ fn span_from(
         return Ok(None);
     }
     let lone_pole = check_node_or_pole && !at_node;
+    // Keep the traced curves untouched at a lone pole end whenever all three curves already
+    // pass the check (#36079 review): only replace a crawl whose traced curves fail.
+    if lone_pole && passes(k, c3, None)? && passes(k, u1, Some(srf1))? && passes(k, u2, Some(srf2))?
+    {
+        return Ok(None);
+    }
     let (Some(n3), Some(n1), Some(n2)) = (
         with_end_span(p3, m, start, d3, end3, None, to.t, a3),
         with_end_span(q1, m, start, d1, e1, flat1, to.t, a1),

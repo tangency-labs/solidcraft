@@ -233,7 +233,16 @@ impl KnotLines {
     ///
     /// Those of the surface's knots (a B-spline surface without its NURB).
     pub fn of(surface: &Surface, uv_domain: &Extent2d) -> Result<Self> {
-        Self::of_with_kernel(None, surface, uv_domain)
+        Self::of_with_offset(surface, uv_domain, true)
+    }
+
+    /// [`KnotLines::of`], including `OffsetSurface` knot lines only when `include_offset` is true.
+    pub(crate) fn of_with_offset(
+        surface: &Surface,
+        uv_domain: &Extent2d,
+        include_offset: bool,
+    ) -> Result<Self> {
+        Self::of_with_kernel(None, surface, uv_domain, include_offset)
     }
 
     pub(crate) fn for_crossing(
@@ -241,14 +250,21 @@ impl KnotLines {
         surface: &Surface,
         uv_domain: &Extent2d,
     ) -> Result<Self> {
-        Self::of_with_kernel(Some(k), surface, uv_domain)
+        Self::of_with_kernel(Some(k), surface, uv_domain, false)
     }
 
-    fn of_with_kernel(k: Option<&Kernel>, surface: &Surface, uv_domain: &Extent2d) -> Result<Self> {
+    fn of_with_kernel(
+        k: Option<&Kernel>,
+        surface: &Surface,
+        uv_domain: &Extent2d,
+        include_offset: bool,
+    ) -> Result<Self> {
         match surface.kind() {
             SurfaceKind::BSpline(b) => Self::of_net(k, b, uv_domain),
             SurfaceKind::ProceduralBlend(p) => Self::of_net(k, p.net(), uv_domain),
-            SurfaceKind::OffsetSurface(o) => Self::of_offset(k, o, uv_domain, false, 0),
+            SurfaceKind::OffsetSurface(o) if include_offset => {
+                Self::of_offset(k, o, uv_domain, false, 0)
+            }
             _ => Ok(Self::none()),
         }
     }
@@ -264,6 +280,17 @@ impl KnotLines {
     ///
     /// As [`KnotLines::of`], and those of making a revolution's base NURB.
     pub fn of_trace(k: &Kernel, surface: &Surface, uv_domain: &Extent2d) -> Result<Self> {
+        Self::of_trace_with_offset(k, surface, uv_domain, true)
+    }
+
+    /// [`KnotLines::of_trace`], including `OffsetSurface` knot lines (and extension boundaries)
+    /// only when `include_offset` is true.
+    pub(crate) fn of_trace_with_offset(
+        k: &Kernel,
+        surface: &Surface,
+        uv_domain: &Extent2d,
+        include_offset: bool,
+    ) -> Result<Self> {
         match surface.kind() {
             SurfaceKind::SurfOfExtrusion(e) => Self::of_net(None, e.base(), uv_domain),
             SurfaceKind::SurfOfRevolution(r) => {
@@ -278,8 +305,11 @@ impl KnotLines {
                 }
                 Ok(lines)
             }
-            SurfaceKind::OffsetSurface(o) => Self::of_offset(Some(k), o, uv_domain, true, 0),
-            _ => Self::of(surface, uv_domain),
+            SurfaceKind::OffsetSurface(o) if include_offset => {
+                Self::of_offset(Some(k), o, uv_domain, true, 0)
+            }
+            SurfaceKind::OffsetSurface(_) => Ok(Self::none()),
+            _ => Self::of_with_offset(surface, uv_domain, include_offset),
         }
     }
 
@@ -309,11 +339,11 @@ impl KnotLines {
                 SurfaceKind::OffsetSurface(inner) => {
                     Self::of_offset(k, inner, uv_domain, false, depth + 1)?
                 }
-                _ => Self::of_with_kernel(k, base, uv_domain)?,
+                _ => Self::of_with_kernel(k, base, uv_domain, true)?,
             }
         };
         let ext_lines = offset.with_extended_base_surface(|ext| match ext {
-            Some(s) => Self::of_with_kernel(k, s, uv_domain).map(Some),
+            Some(s) => Self::of_with_kernel(k, s, uv_domain, true).map(Some),
             None => Ok(None),
         })?;
         let has_ext = ext_lines.is_some();

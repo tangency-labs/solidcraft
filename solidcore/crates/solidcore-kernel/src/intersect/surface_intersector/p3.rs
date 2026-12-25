@@ -3209,7 +3209,12 @@ impl SurfaceIntersector<'_> {
             .zip(leaving.iter_mut());
         for ((((s, domain), uv), (came, goes)), leaving) in per_surface {
             let along = last.uv_deriv(s);
-            let lines = KnotLines::of_trace(k, self.surface(s), domain)?;
+            let lines = KnotLines::of_trace_with_offset(
+                k,
+                self.surface(s),
+                domain,
+                self.offset_knot_lines,
+            )?;
             let Some(line) = lines.ahead_within_zero(*uv, along) else {
                 continue;
             };
@@ -3310,8 +3315,18 @@ impl SurfaceIntersector<'_> {
             }
         }
         let lines = [
-            KnotLines::of_trace(k, self.surface(SrfIndex::First), &self.uv_domains[0])?,
-            KnotLines::of_trace(k, self.surface(SrfIndex::Second), &self.uv_domains[1])?,
+            KnotLines::of_trace_with_offset(
+                k,
+                self.surface(SrfIndex::First),
+                &self.uv_domains[0],
+                self.offset_knot_lines,
+            )?,
+            KnotLines::of_trace_with_offset(
+                k,
+                self.surface(SrfIndex::Second),
+                &self.uv_domains[1],
+                self.offset_knot_lines,
+            )?,
         ];
         self.knot_lines = Some((self.uv_domains, lines.clone()));
         Ok(lines)

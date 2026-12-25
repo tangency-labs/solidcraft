@@ -2139,6 +2139,11 @@ impl Surface {
 
     /// [`Surface::drop_curve_base`] whose start point drop's trim test is `face_test`
     /// (`None`: the surface's own, as [`Surface::global_point_solve`]).
+    ///
+    /// For an [`SurfaceKind::OffsetSurface`], keeps `main`'s drop without offset knot lines
+    /// whenever every dropped UV curve already passes `assert_valid_on`, and retries with
+    /// offset knot lines only when a dropped curve fails the check or the default drop errors
+    /// (#36079 review).
     #[allow(clippy::too_many_arguments)]
     fn drop_curve_base_in<O: SolutionObject>(
         &self,
@@ -2149,9 +2154,127 @@ impl Surface {
         approx_tol_3d: f64,
         keep_all_drop_curves: bool,
         mut record: Option<DropFailRecord<'_, O>>,
-        face_test: Option<FaceTest<'_>>,
+        mut face_test: Option<FaceTest<'_>>,
+        mut context: Option<DropSolveContext<'_, O>>,
+        split_at_seams: bool,
+    ) -> Result<DropCurveOut> {
+        let first = self.drop_curve_base_with_offset_knots::<O>(
+            k,
+            uv_domain,
+            curve,
+            interval,
+            approx_tol_3d,
+            keep_all_drop_curves,
+            record.as_mut().map(|r| DropFailRecord {
+                fail: &mut *r.fail,
+                surface: r.surface,
+                curve: r.curve,
+            }),
+            &mut face_test,
+            context.as_mut().map(|c| DropSolveContext {
+                solver: &mut *c.solver,
+                handle: c.handle,
+            }),
+            split_at_seams,
+            false,
+        );
+        if !matches!(self.kind(), SurfaceKind::OffsetSurface(_)) {
+            return first;
+        }
+        let invalid_uv_count = |out: &DropCurveOut| -> Result<usize> {
+            let mut bad = 0_usize;
+            for c in &out.uv_curves {
+                let ok = match c.assert_valid_on(
+                    k,
+                    None,
+                    true,
+                    crate::geom::assert_array::ObjectKey(0),
+                    Some(self),
+                ) {
+                    Ok(valid) => valid,
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    Err(_) => false,
+                };
+                if !ok {
+                    bad += 1;
+                }
+            }
+            Ok(bad)
+        };
+        match first {
+            Err(e) if e.is_cancelled() => Err(e),
+            Ok(out) => {
+                let bad_first = invalid_uv_count(&out)?;
+                if bad_first == 0 {
+                    return Ok(out);
+                }
+                match self.drop_curve_base_with_offset_knots::<O>(
+                    k,
+                    uv_domain,
+                    curve,
+                    interval,
+                    approx_tol_3d,
+                    keep_all_drop_curves,
+                    None,
+                    &mut face_test,
+                    context.as_mut().map(|c| DropSolveContext {
+                        solver: &mut *c.solver,
+                        handle: c.handle,
+                    }),
+                    split_at_seams,
+                    true,
+                ) {
+                    Err(e) if e.is_cancelled() => Err(e),
+                    Ok(retry)
+                        if !retry.uv_curves.is_empty() && invalid_uv_count(&retry)? < bad_first =>
+                    {
+                        Ok(retry)
+                    }
+                    _ => Ok(out),
+                }
+            }
+            Err(first_err) => match self.drop_curve_base_with_offset_knots::<O>(
+                k,
+                uv_domain,
+                curve,
+                interval,
+                approx_tol_3d,
+                keep_all_drop_curves,
+                None,
+                &mut face_test,
+                context.as_mut().map(|c| DropSolveContext {
+                    solver: &mut *c.solver,
+                    handle: c.handle,
+                }),
+                split_at_seams,
+                true,
+            ) {
+                Err(e) if e.is_cancelled() => Err(e),
+                Ok(retry) if invalid_uv_count(&retry)? == 0 => {
+                    if let Some(r) = record.as_mut() {
+                        r.fail.un_init();
+                    }
+                    Ok(retry)
+                }
+                _ => Err(first_err),
+            },
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn drop_curve_base_with_offset_knots<O: SolutionObject>(
+        &self,
+        k: &Kernel,
+        uv_domain: &Extent2d,
+        curve: &Curve,
+        interval: &Extent1d,
+        approx_tol_3d: f64,
+        keep_all_drop_curves: bool,
+        mut record: Option<DropFailRecord<'_, O>>,
+        face_test: &mut Option<FaceTest<'_>>,
         context: Option<DropSolveContext<'_, O>>,
         split_at_seams: bool,
+        include_offset_knot_lines: bool,
     ) -> Result<DropCurveOut> {
         // `SmApproxTol3d sApproxTol3d`: the constructor maps SM_USE_DEFAULT to zone/2
         // and stores fabs (SmTol.cpp:109, SmTol.h:167-168), so upstream runs with |tol|.
@@ -2274,7 +2397,11 @@ impl Surface {
         // to reduce tolerances - define an offset surface
         let mut offset = DropOffset::new(1.0, singularities);
         // not upstream: the surface's C0 knot lines, which the spans below end on
-        offset.set_knot_lines(KnotLines::of(this, &s_uv_domain)?);
+        offset.set_knot_lines(KnotLines::of_with_offset(
+            this,
+            &s_uv_domain,
+            include_offset_knot_lines,
+        )?);
 
         // Characterize Surface seams and singularities
         let mut singular_direction = SurfParamType::Neither;
@@ -2380,7 +2507,15 @@ impl Surface {
                 &mut solutions,
             )?;
             solutions
-        } else if let Some(classify) = face_test {
+        } else if let Some(classify) = face_test.as_mut() {
+            let mut proxy;
+            let classify_arg: FaceTest<'_> = match classify.as_deref_mut() {
+                Some(f) => {
+                    proxy = |k: &Kernel, uv: Point2, tol: f64| f(k, uv, tol);
+                    Some(&mut proxy)
+                }
+                None => None,
+            };
             this.global_point_solve_face_tested(
                 k,
                 fs.surface,
@@ -2390,7 +2525,7 @@ impl Surface {
                 max2(approx_tol_3d / 100.0, EFF_ZERO),
                 None,
                 SolutionRequested::All,
-                classify,
+                classify_arg,
             )?
         } else {
             // the cache's point testing is off for the whole call (`sChange1`,
