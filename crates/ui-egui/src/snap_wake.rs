@@ -79,15 +79,11 @@ fn input_takes(app: &SolveApp) -> bool {
     d.active_input().is_some_and(|i| i.accept & crate::selection::SNAP_POINTS != 0) && !(joint && app.ui.pick_off.iter().any(|x| x == "vertices"))
 }
 
-/// Whether the active dialog input is a field for one point of the model (`SelInput::point`)
-/// whose command keeps the point picked. Cell Grid and Living Hinge save only where it is, so
-/// the middle of an edge is not offered there: it would not follow the edge.
+/// Whether the active dialog input is a field for one point of the model (`SelInput::point`).
+/// Where its command keeps the point, the middle of an edge follows the edge; Cell Grid and Living
+/// Hinge keep only the place, of the middle as of a corner or a circle's centre.
 fn keeps_point(app: &SolveApp) -> bool {
-    use crate::dialogs::Kind;
-    app.dialog.as_ref().is_some_and(|d| {
-        matches!(d.kind, Kind::OffsetPlane { .. } | Kind::AnglePlane { .. })
-            && d.active_input().is_some_and(|i| i.purpose == crate::selection::Purpose::Point)
-    })
+    app.dialog.as_ref().and_then(|d| d.active_input()).is_some_and(|i| i.purpose == crate::selection::Purpose::Point)
 }
 
 /// Whether a sketch tool that places points is active (2D or 3D).
@@ -140,8 +136,8 @@ fn same_item(a: &Sel, b: &Sel) -> bool {
 ///
 /// A sketch curve under the pointer wakes its points even where the input doesn't take the
 /// curve itself (Move's points), so it is looked for among all the hits (`hits`), not only the
-/// hover. So does an edge in a field that keeps one point of the model ([`keeps_point`]) and takes
-/// no edges: the hover never holds a straight one there, and its middle could not be picked
+/// hover. So does an edge in a field for one point of the model ([`keeps_point`]), which takes no
+/// edges: the hover never holds a straight one there, and its middle could not be picked
 /// (#39319).
 ///
 /// In a joint origin input snap points belong to a face (#11476): an edge, or a body vertex that

@@ -301,6 +301,21 @@ fn hovering_a_round_pick_draws_its_axis_or_centre() {
     assert!(!matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Revolve { .. })));
 }
 
+/// The point fields of the construction tools besides Offset Plane and Plane at Angle.
+const CONSTRUCTION_POINT_FIELDS: [(&str, &str); 11] = [
+    ("construct.plane.tangent", "At point"),
+    ("construct.point.vertex", "Point"),
+    ("construct.point.average", "Points"),
+    ("construct.axis.normal_to_face", "Point"),
+    ("construct.axis.two_points", "First point"),
+    ("construct.axis.two_points", "Second point"),
+    ("construct.plane.axis_point", "Point"),
+    ("construct.plane.square_to_line", "Point"),
+    ("construct.plane.three_points", "First point"),
+    ("construct.plane.three_points", "Second point"),
+    ("construct.plane.three_points", "Third point"),
+];
+
 /// A field for one point of the model (`SelInput::point`), in the window it belongs to.
 fn point_field(h: &mut Harness, cmd: &str, label: &str) -> usize {
     h.app.start(cmd);
@@ -333,10 +348,9 @@ fn point_pick(h: &mut Harness, over: Option<&Sel>, hit: &Hit) -> Option<Sel> {
 }
 
 /// #39319: a vertex, a sketch point, a construction point, the centre of a circle, the middle of
-/// an edge and the origin are each offered to every field for one point of the model. A plane
-/// keeps what was picked and goes through it. Cell Grid and Living Hinge keep the place alone, so
-/// they take only what they took before: neither the middle of an edge, and Living Hinge no
-/// sketch point and no construction point.
+/// an edge and the origin are each offered to every field for one point of the model. A
+/// construction keeps what was picked, and a plane goes through it. Cell Grid and Living Hinge keep
+/// the place alone, so Living Hinge takes no sketch point and no construction point.
 #[test]
 fn every_point_field_takes_every_kind_of_model_point() {
     let mut h = shaft();
@@ -392,9 +406,18 @@ fn every_point_field_takes_every_kind_of_model_point() {
             assert!((on - plane.origin).dot(plane.normal()).abs() < 1e-6, "{cmd}, {label}, {kind}: {plane:?} misses {on:?}");
         }
     }
-    for (cmd, refused) in
-        [("solid.cell_grid", &["edge middle"][..]), ("solid.living_hinge", &["sketch point", "construction point", "edge middle"][..])]
-    {
+    for (cmd, label) in CONSTRUCTION_POINT_FIELDS {
+        for (kind, over, hit, _, want) in &kinds {
+            point_field(&mut h, cmd, label);
+            let sel = point_pick(&mut h, *over, hit).unwrap_or_else(|| panic!("{cmd}, {label}: no {kind}"));
+            let kept = crate::dialogs::construct_ref(&h.app, &sel).unwrap();
+            // A tool that takes only picks keeps a round edge as the edge, which it reads as its centre.
+            let round = *kind == "circle centre" && cmd != "construct.plane.tangent";
+            assert!(if round { kept.get("edge").is_some() } else { keeps(&kept, want) }, "{cmd}, {label}, {kind}: {kept}");
+            h.app.dialog = None;
+        }
+    }
+    for (cmd, refused) in [("solid.cell_grid", &[][..]), ("solid.living_hinge", &["sketch point", "construction point"][..])] {
         for (kind, over, hit, at, _) in &kinds {
             point_field(&mut h, cmd, "Anchor");
             let sel = point_pick(&mut h, *over, hit);
@@ -431,14 +454,17 @@ fn a_point_field_leaves_a_sketch_point_on_another_copy() {
     let edge = crate::dialogs::edge_sel(&h.app.session, Vec3::new(2.0, 0.0, 10.0)).unwrap();
     let Sel::Edge { body, point, .. } = &edge else { panic!("{edge:?}") };
     let middle = Hit::Vertex { body: body.clone(), point: Vec3::new(5.0, point.y, 10.0) };
-    for (cmd, label) in [("construct.plane.offset", "Through point"), ("construct.plane.at_angle", "Pivot"), ("solid.cell_grid", "Anchor")] {
+    for (cmd, label) in [
+        ("construct.plane.offset", "Through point"),
+        ("construct.plane.at_angle", "Pivot"),
+        ("construct.plane.tangent", "At point"),
+        ("construct.point.vertex", "Point"),
+        ("solid.cell_grid", "Anchor"),
+    ] {
         let input = point_field(&mut h, cmd, label);
         assert_eq!(point_pick(&mut h, None, &other), None, "{cmd}, {label}: the point on the copy");
         assert_eq!(point_pick(&mut h, None, &own), Some(Sel::SketchPoint { id: format!("{sketch}:q") }), "{cmd}, {label}: the part's own point");
-        // Cell Grid keeps the place alone, so it is not offered the middle of an edge.
-        if cmd != "solid.cell_grid" {
-            assert!(point_pick(&mut h, Some(&edge), &middle).is_some(), "{cmd}, {label}: the middle of an edge");
-        }
+        assert!(point_pick(&mut h, Some(&edge), &middle).is_some(), "{cmd}, {label}: the middle of an edge");
         let mut d = h.app.dialog.take().unwrap();
         d.pick(&h.app.session, placed.clone());
         assert!(d.inputs[input].items.is_empty(), "{cmd}, {label}: {:?}", d.inputs[input].items);
@@ -449,6 +475,131 @@ fn a_point_field_leaves_a_sketch_point_on_another_copy() {
         assert!(!d.inputs.iter().any(|i| i.items.contains(&placed)), "{cmd}: {:?}", d.inputs);
         h.app.session.selection.clear();
     }
+}
+
+/// #39319: a click on the middle of a straight body edge fills every field for one point. The
+/// pointer only comes over the edge, as in the view. Cell Grid and Living Hinge send where it is.
+#[test]
+fn a_click_on_the_middle_of_an_edge_fills_a_point_field() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Box"})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "fit"}})).unwrap();
+    h.frames(40);
+    let fields = [("construct.plane.offset", "Through point"), ("construct.plane.at_angle", "Pivot")]
+        .into_iter()
+        .chain(CONSTRUCTION_POINT_FIELDS)
+        .chain([("solid.cell_grid", "Anchor"), ("solid.living_hinge", "Anchor")]);
+    let middle = Vec3::new(20.0, 0.0, 20.0);
+    for (cmd, label) in fields {
+        let input = point_field(&mut h, cmd, label);
+        h.step(&json!({"move": {"world": [10, 0, 20]}})).unwrap();
+        h.step(&json!({"click": {"world": [20, 0, 20]}})).unwrap();
+        let picked = h.app.dialog.take().unwrap().inputs[input].items.clone();
+        let [sel @ Sel::Vertex { body, point }] = picked.as_slice() else { panic!("{cmd}, {label}: {picked:?}") };
+        assert!(body == "Box" && point.dist(middle) < 1e-6, "{cmd}, {label}: {picked:?}");
+        if label == "Anchor" {
+            assert!(crate::dialogs_cell_grid::anchor_point(&h.app, sel).unwrap().dist(middle) < 1e-6, "{cmd}: {sel:?}");
+        } else {
+            let kept = crate::dialogs::construct_ref(&h.app, sel).unwrap();
+            assert_eq!((&kept["type"], &kept["kind"]), (&json!("snap"), &json!("middle")), "{cmd}, {label}: {kept}");
+        }
+    }
+}
+
+/// #39319: every construction tool follows the middle of the edge it was made from. The box gets
+/// longer, from 40 to 80 mm, so the middle of its top front edge moves from x = 20 to x = 40.
+#[test]
+fn a_construction_follows_the_middle_of_an_edge() {
+    use solidcraft_engine::doc::construct::ConstructGeom;
+    let vertex = |x: f64, y: f64, z: f64| Sel::Vertex { body: "Box".into(), point: Vec3::new(x, y, z) };
+    let axis = |name: &str| Sel::Axis { name: name.into(), feature: None };
+    const ANY: Option<f64> = None;
+    // The tool, its point field, the other picks by field, the coordinates of a point of what it
+    // builds (`ANY` where an axis or a plane leaves one open), and the squares of the coordinates
+    // of its direction or normal.
+    type Case<'a> = (&'a str, &'a str, Vec<(usize, Sel)>, [Option<f64>; 3], [f64; 3]);
+    let cases: [Case; 7] = [
+        ("construct.point.vertex", "Point", vec![], [Some(40.0), Some(0.0), Some(20.0)], [0.0; 3]),
+        // Halfway between (40, 0, 20) and the corner (0, 0, 0).
+        ("construct.point.average", "Points", vec![(0, vertex(0.0, 0.0, 0.0))], [Some(20.0), Some(0.0), Some(10.0)], [0.0; 3]),
+        // Straight up from the middle.
+        ("construct.axis.normal_to_face", "Point", vec![], [Some(40.0), Some(0.0), ANY], [0.0, 0.0, 1.0]),
+        // From (40, 0, 20) to (0, 30, 20): (-40, 30, 0), 50 long.
+        ("construct.axis.two_points", "First point", vec![(1, vertex(0.0, 30.0, 20.0))], [ANY, ANY, Some(20.0)], [0.64, 0.36, 0.0]),
+        // Holds Y and (40, 0, 20), so its normal runs along (-1, 0, 2).
+        ("construct.plane.axis_point", "Point", vec![(0, axis("Y"))], [ANY; 3], [0.2, 0.0, 0.8]),
+        ("construct.plane.square_to_line", "Point", vec![(0, axis("X"))], [Some(40.0), ANY, ANY], [1.0, 0.0, 0.0]),
+        // Holds the corners (0, 0, 0) and (0, 30, 0), so Y: the same plane as with that axis.
+        ("construct.plane.three_points", "First point", vec![(1, vertex(0.0, 0.0, 0.0)), (2, vertex(0.0, 30.0, 0.0))], [ANY; 3], [0.2, 0.0, 0.8]),
+    ];
+    for (cmd, label, others, place, squares) in cases {
+        let mut h = Harness::new();
+        h.app.run("parameters.add", json!({"name": "l", "expression": "40 mm"})).unwrap();
+        h.app.run("solid.box", json!({"length": "l", "width": 30, "height": 20, "body_name": "Box"})).unwrap();
+        h.frames(2);
+        let input = point_field(&mut h, cmd, label);
+        let edge = crate::dialogs::edge_sel(&h.app.session, Vec3::new(10.0, 0.0, 20.0)).unwrap();
+        let sel = point_pick(&mut h, Some(&edge), &Hit::Vertex { body: "Box".into(), point: Vec3::new(20.0, 0.0, 20.0) }).unwrap();
+        let top = crate::dialogs::face_sel(&h.app.session, Vec3::new(15.0, 12.0, 20.0)).unwrap();
+        let d = h.app.dialog.as_mut().unwrap();
+        for (i, other) in others {
+            d.inputs[i].items.push(other);
+        }
+        if cmd == "construct.axis.normal_to_face" {
+            d.inputs[0].items = vec![top];
+        }
+        d.active = input;
+        d.pick(&h.app.session, sel);
+        let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        h.app.dialog = None;
+        let (command, params) = commands.into_iter().next().unwrap();
+        let id = h.app.run(&command, params).unwrap()["feature"].as_u64().unwrap();
+        h.app.run("parameters.change", json!({"name": "l", "expression": "80 mm"})).unwrap();
+        let world = h.app.session.world_state().unwrap();
+        let (at, along) = match &world.construct.iter().find(|c| c.feature == id).unwrap().geom {
+            ConstructGeom::Point(p) => (*p, Vec3::ZERO),
+            ConstructGeom::Axis { origin, dir } => (*origin, *dir),
+            ConstructGeom::Plane(p) => (p.origin, p.normal()),
+        };
+        for (want, is) in place.into_iter().zip([at.x, at.y, at.z]) {
+            assert!(want.is_none_or(|want| (want - is).abs() < 1e-6), "{cmd}: at {at:?}");
+        }
+        for (want, is) in squares.into_iter().zip([along.x, along.y, along.z]) {
+            assert!((want - is * is).abs() < 1e-6, "{cmd}: along {along:?}");
+        }
+    }
+}
+
+/// #39319: a Tangent Plane at the middle of a straight edge touches there, and turns with that
+/// edge. A shaft of radius 10 has a flat at x = d. Its edges run up at (d, y) on the circle: at
+/// (6, 8), and at (8, 6) once the flat moves out, where the plane faces (0.6, 0.8) and (0.8, 0.6).
+#[test]
+fn a_tangent_plane_follows_the_middle_of_an_edge() {
+    let mut h = Harness::new();
+    h.app.run("parameters.add", json!({"name": "d", "expression": "6 mm"})).unwrap();
+    h.app.run("solid.cylinder", json!({"base": [0, 0, 0], "radius": 10, "height": 20, "body_name": "Shaft"})).unwrap();
+    let flat = json!({"corner": ["d", -20, -5], "length": 40, "width": 40, "height": 40, "operation": "cut", "targets": ["Shaft"]});
+    h.app.run("solid.box", flat).unwrap();
+    h.frames(2);
+    let at = point_field(&mut h, "construct.plane.tangent", "At point");
+    let edge = crate::dialogs::edge_sel(&h.app.session, Vec3::new(6.0, 8.0, 4.0)).unwrap();
+    let sel = point_pick(&mut h, Some(&edge), &Hit::Vertex { body: "Shaft".into(), point: Vec3::new(6.0, 8.0, 10.0) }).unwrap();
+    let wall = crate::dialogs::face_sel(&h.app.session, Vec3::new(-10.0, 0.0, 10.0)).unwrap();
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![wall];
+    d.active = at;
+    d.pick(&h.app.session, sel);
+    let (command, params) = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().into_iter().next().unwrap();
+    h.app.dialog = None;
+    assert_eq!((&params["point"]["type"], &params["point"]["kind"]), (&json!("snap"), &json!("middle")), "{params}");
+    let id = h.app.run(&command, params).unwrap()["feature"].as_u64().unwrap();
+    let check = |h: &Harness, x: f64, y: f64| {
+        let plane = solidcraft_engine::view::construction_planes(&h.app.session).into_iter().find(|p| p.0 == id).unwrap().2;
+        assert!(plane.normal().dist(Vec3::new(x, y, 0.0)) < 1e-6 && plane.origin.dist(Vec3::new(10.0 * x, 10.0 * y, 10.0)) < 1e-6, "{plane:?}");
+    };
+    check(&h, 0.6, 0.8);
+    h.app.run("parameters.change", json!({"name": "d", "expression": "8 mm"})).unwrap();
+    check(&h, 0.8, 0.6);
 }
 
 /// #39319: a Pivot picked in the middle of an edge stays the middle. The plane follows it, an

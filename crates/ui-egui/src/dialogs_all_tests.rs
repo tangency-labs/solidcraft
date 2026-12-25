@@ -5960,8 +5960,19 @@ fn fields_of_one_purpose_take_the_same_picks() {
     assert_eq!(
         points,
         [
+            "construct.axis.normal_to_face: Point",
+            "construct.axis.two_points: First point",
+            "construct.axis.two_points: Second point",
             "construct.plane.at_angle, axis direction only: Pivot",
+            "construct.plane.axis_point: Point",
             "construct.plane.offset: Through point",
+            "construct.plane.square_to_line: Point",
+            "construct.plane.tangent: At point",
+            "construct.plane.three_points: First point",
+            "construct.plane.three_points: Second point",
+            "construct.plane.three_points: Third point",
+            "construct.point.average: Points",
+            "construct.point.vertex: Point",
             "solid.cell_grid: Anchor",
             "solid.living_hinge: Anchor"
         ],
@@ -5969,6 +5980,8 @@ fn fields_of_one_purpose_take_the_same_picks() {
     );
 
     let differs = |input: &SelInput| match kinds(input.purpose) {
+        // Those of the construction tools take the points of a point cloud as well.
+        Some(_) if input.accept == selection::SCAN_POINT_PICKS => input.purpose != Purpose::Point,
         Some(accept) => input.accept != accept,
         None => input.label == "Axis" || [Purpose::Axis, Purpose::Point].into_iter().any(|p| kinds(p) == Some(input.accept)),
     };

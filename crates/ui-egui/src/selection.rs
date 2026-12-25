@@ -114,6 +114,9 @@ pub const FEATURES: Accept = 1024;
 /// Bodies (viewport or browser) and/or upstream timeline features whose live created bodies are
 /// resolved dynamically on rebuild.
 pub const BODY_OR_FEATURE: Accept = BODIES | FEATURES;
+/// What a point field of the construction tools takes: [`POINT_PICKS`], and the sampled points of
+/// a point cloud, which keep their place.
+pub const SCAN_POINT_PICKS: Accept = POINT_PICKS | CLOUD_POINTS;
 /// Points of the sketch being modified; unlike POINTS these never enable cross-sketch picking.
 pub const SKETCH_POINTS: Accept = 2048;
 /// The origin point, picked as a vertex of no body (in the viewport or the browser's Origin).
@@ -250,6 +253,12 @@ impl SelInput {
     /// Is this a field for an axis ([`SelInput::axis`])?
     pub fn is_axis(&self) -> bool {
         self.purpose == Purpose::Axis
+    }
+
+    /// A field for one point of the model or of a point cloud ([`SCAN_POINT_PICKS`]), otherwise as
+    /// [`SelInput::point`].
+    pub fn scan_point(label: &'static str) -> SelInput {
+        SelInput { accept: SCAN_POINT_PICKS, ..SelInput::point(label) }
     }
 
     /// This input drawn by the control that shows it (see [`SelInput::follows_control`]).
