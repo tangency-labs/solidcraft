@@ -13,7 +13,9 @@ fn show_stacked(ui: &mut egui::Ui, namespace: &str, wrapped: bool, rows: &[Reado
         let top = ui.cursor().top();
         if let Some(active) = selected {
             let picker = if name_alone { ui_kit::line_picker } else { ui_kit::list_picker };
-            if picker(ui, key, name, *active).clicked() {
+            let response = picker(ui, key, name, *active);
+            // The second click of a double-click marks a word; it does not choose again.
+            if response.clicked() && !response.double_clicked() && !response.triple_clicked() {
                 *chosen = Some(i);
             }
         } else if *copy {

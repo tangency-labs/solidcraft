@@ -569,6 +569,7 @@ pub fn list_picker(ui: &mut Ui, key: &str, text: &str, selected: bool) -> egui::
 
 /// A line of results that can be chosen: laid out as [`super::Text::Report`], so it stands among
 /// the lines that can only be read, with the selection fill behind it once chosen or pointed at.
+/// Its text can be marked and copied as theirs can: a drag marks it, a click chooses the line.
 /// The fill reaches into the card's margin and the gaps between lines, so nothing moves for it.
 /// Tokens: font_label, form_ink, space_3/6, radius_md, selected_bg, nav_hover, form_primary.
 pub fn line_picker(ui: &mut Ui, key: &str, text: &str, selected: bool) -> egui::Response {
@@ -577,7 +578,9 @@ pub fn line_picker(ui: &mut Ui, key: &str, text: &str, selected: bool) -> egui::
     let galley = ui.painter().layout(text.to_owned(), egui::FontId::proportional(t.font_label), t.form_ink, width);
     let (id, line) = ui.allocate_space(vec2(width, galley.size().y));
     let back = line.expand2(vec2(t.space_6, t.space_3));
-    let response = ui.interact(back, id, egui::Sense::click());
+    // As a label's text: on a touch screen a drag scrolls the panel.
+    let sense = if ui.input(egui::InputState::has_touch_screen) { egui::Sense::click() } else { egui::Sense::click_and_drag() };
+    let response = ui.interact(back, id, sense);
     if selected {
         // As a chosen table row: the fill with the accent bar at its start.
         ui.painter().add(super::CardSurface(t).selection(back, response.hovered()));
@@ -589,8 +592,8 @@ pub fn line_picker(ui: &mut Ui, key: &str, text: &str, selected: bool) -> egui::
     if response.has_focus() {
         ui.painter().add(super::CardSurface(t).focus(back, t.radius_md));
     }
-    ui.painter().galley(line.min, galley, t.form_ink);
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, text));
+    egui::text_selection::LabelSelectionState::label_text_selection(ui, &response, line.min, galley, t.form_ink, egui::Stroke::NONE);
     solidcraft_ui_registry::publish_target(&format!("dialog:list:{key}"), response.rect);
     response
 }
