@@ -263,7 +263,18 @@ fn an_unlinked_turn_and_slide_on_one_part_is_a_hint_until_a_motion_link_joins_th
     assert_eq!(r["levels"][0]["motion"]["motion_link_hints"], 1, "{r}");
 
     let (a, b) = (joint_id(&s, "Hinge"), joint_id(&s, "Rail"));
-    s.doc_mut().assembly.links.push(MotionLink { a, ia: 0, b, ib: 0, ratio: 1.0, offset: 0.0, coupling: None, lift: Vec::new(), carried_cam: false });
+    s.doc_mut().assembly.links.push(MotionLink {
+        a,
+        ia: 0,
+        b,
+        ib: 0,
+        ratio: 1.0,
+        offset: 0.0,
+        coupling: None,
+        lift: Vec::new(),
+        carried_cam: false,
+        offset_expr: None,
+    });
     let r = readiness(&mut s);
     assert_eq!(r["issues"], json!([]), "{r}");
 }

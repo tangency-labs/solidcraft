@@ -1,0 +1,23 @@
+{
+  "ar": {
+    "ui.weld.notice.stack_differs": "النقطة {spot} تمر عبر {sheets} ({count}T)، والنقطة {first_spot} عبر {first} ({first_count}T)."
+  },
+  "de": {
+    "ui.weld.notice.stack_differs": "Punkt {spot} geht durch {sheets} ({count}T), Punkt {first_spot} durch {first} ({first_count}T)."
+  },
+  "en": {
+    "ui.weld.notice.stack_differs": "Spot {spot} goes through {sheets} ({count}T), spot {first_spot} through {first} ({first_count}T)."
+  },
+  "he": {
+    "ui.weld.notice.stack_differs": "נקודה {spot} עוברת דרך {sheets} ({count}T), ונקודה {first_spot} דרך {first} ({first_count}T)."
+  },
+  "ja": {
+    "ui.weld.notice.stack_differs": "スポット{spot}は{sheets}（{count}T）を通りますが、スポット{first_spot}は{first}（{first_count}T）を通ります。"
+  },
+  "vi": {
+    "ui.weld.notice.stack_differs": "Điểm {spot} đi qua {sheets} ({count}T), điểm {first_spot} đi qua {first} ({first_count}T)."
+  },
+  "zh": {
+    "ui.weld.notice.stack_differs": "焊点{spot}穿过{sheets}（{count}T），焊点{first_spot}穿过{first}（{first_count}T）。"
+  }
+}

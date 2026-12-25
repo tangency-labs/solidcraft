@@ -272,6 +272,12 @@ fn angle_in_sweep(cone: &Cone, axis: Vec3, direction: Vec3, tol: f64) -> Result<
     let mut deg = sweep
         .contains_periodic_value(angle * 180.0 / PI, 360.0, 0.0)
         .periodic_value;
+    // A full turn contains every direction. Tolerant periodic containment can
+    // retain an angle just outside the interval; the exact comparison below
+    // must use its equivalent representative inside that full turn.
+    if end - start >= 360.0 && (deg < start || deg > end) {
+        deg = Extent1d::from_min_max(start, start + 360.0).periodic_wrap(deg);
+    }
     if are_same_to_tol(deg, start, tol) {
         deg = start;
     } else if are_same_to_tol(deg, end, tol) {
@@ -459,14 +465,23 @@ fn section_touching_a_rim(
         3,
     ));
     let pieces = plane.trim_curve_to_plane_domain(k, other_domain, &curve, tol)?;
+    // Not upstream (#33610): a point piece (the trim's touch, where the hyperbola grazes a
+    // side of the plane's domain from outside) is a touch, typed as the sphere's, the
+    // surface of revolution's and the extrusion's plane sections type theirs. Its interval
+    // is the point curve's own, not the hyperbola's, so the vertex check does not read it.
+    let mut kinds = Vec::new();
     for piece in &pieces {
-        if !resolves_its_vertex(piece.natural_interval(), u_range, a, b) {
+        kinds.push(if piece.is_degenerate(k, EFF_ZERO, None)? {
+            TsectCurveType::Touching
+        } else if resolves_its_vertex(piece.natural_interval(), u_range, a, b) {
+            TsectCurveType::Crossing
+        } else {
             return Ok(None);
-        }
+        });
     }
     let mut out = SurfaceIntersection::default();
-    for piece in pieces {
-        add(&mut out, piece, TsectCurveType::Crossing);
+    for (piece, kind) in pieces.into_iter().zip(kinds) {
+        add(&mut out, piece, kind);
     }
     Ok(Some(out))
 }
@@ -495,6 +510,91 @@ fn resolves_its_vertex(piece: Extent1d, u_range: Extent1d, a: f64, b: f64) -> bo
     let speed_sq = a * a * sh * sh + b * b * ch * ch;
     let radius = speed_sq * sqrt(speed_sq) / (a * b);
     radius.is_finite() && tol.is_finite() && radius > tol
+}
+
+/// What [`HeldGenerator::tangent_line`] reads a plane and a cone's wall from.
+struct HeldGenerator<'a> {
+    plane: &'a Plane,
+    other_domain: &'a Extent2d,
+    axis: Vec3,
+    normal: Vec3,
+    bottom: Point3,
+    top: Point3,
+    zone_tol: f64,
+    tol: f64,
+    ang_tol: f64,
+}
+
+impl HeldGenerator<'_> {
+    /// The tangent line along which the plane holds a whole generator of `cone`, trimmed to
+    /// the plane's domain, or `None`.
+    ///
+    /// A plane that holds a whole generator of the cone touches it along that generator: a
+    /// tangent line, in closed form as the parallel cylinder's. Only the generator under the
+    /// normal can lie in the plane: a plane holding a generator and the circle's tangent where
+    /// it meets the rim is the tangent plane there, whose normal leans from the axis toward
+    /// that generator.
+    ///
+    /// The plane holds the generator when both of its ends are on the plane; the plane's
+    /// distance is affine along the generator, so it is then on the plane between them too.
+    /// Within a face's zone tolerance that is a contact, as for the cylinder (WR-510). A bare
+    /// surface keeps the cylinder's upstream test. The plane may stand off the cone by up to
+    /// `tol`. Where it dips in by `e`, it does so by `e / c` within a cross-section, `c` being
+    /// the cosine of the plane's tilt from the axis. There it cuts a rim of radius at most `r`
+    /// in a chord whose ends lie `sqrt(2 r e / c)` from the generator. The two crossings are
+    /// one line only when that is within `tol`.
+    fn tangent_line(&self, cone: &Cone) -> Result<Option<SurfaceIntersection>> {
+        let Self {
+            plane,
+            other_domain,
+            axis,
+            normal,
+            bottom,
+            top,
+            zone_tol,
+            tol,
+            ang_tol,
+        } = *self;
+        let plane_origin = plane.position().origin();
+        let lean = normal - normal.dot(axis) * axis;
+        let tilt = lean.length();
+        if tilt <= EFF_ZERO {
+            return Ok(None);
+        }
+        let lean = lean.unitize_or_z();
+        let (bot_radius, top_radius) = (cone.bot_radius(), cone.top_radius());
+        let reach = bot_radius.max(top_radius);
+        for d in [lean, -lean] {
+            let start = bottom + bot_radius * d;
+            let end = top + top_radius * d;
+            // How far `p` lies past the plane, away from the axis: above 0 where the
+            // plane cuts into the cone at that end.
+            let side = d.dot(normal).signum();
+            let size = plane_origin
+                .max_dimension()
+                .max(bottom.max_dimension().max(top.max_dimension()) + reach);
+            let held = |p: Point3| {
+                let e = (p - plane_origin).dot(normal) * side;
+                (zone_tol > 0.0 && within_contact_tol(e.abs(), zone_tol, size))
+                    || (e <= 0.0 && -e <= tol)
+                    || (e > 0.0 && 2.0 * reach * e / tilt <= tol * tol)
+            };
+            if held(start) && held(end) && angle_in_sweep(cone, axis, d, ang_tol)? {
+                let mut out = SurfaceIntersection::default();
+                add_plane_line(
+                    &mut out,
+                    plane,
+                    other_domain,
+                    start,
+                    end,
+                    tol,
+                    TsectCurveType::Tangent,
+                )?;
+                return Ok(Some(out));
+            }
+        }
+        Ok(None)
+    }
 }
 
 fn add_plane_line(
@@ -819,58 +919,42 @@ impl Cone {
         } else {
             let cone_angle = (self.semi_angle_deg() * (PI / 180.0)).abs();
             let plane_angle = PI / 2.0 - angle.abs();
+            let zone_tol = zone_tols[0].unwrap_or(0.0).max(zone_tols[1].unwrap_or(0.0));
+            let held = HeldGenerator {
+                plane,
+                other_domain,
+                axis,
+                normal,
+                bottom,
+                top,
+                zone_tol,
+                tol,
+                ang_tol,
+            };
             if !self.is_cylinder() && plane_angle < cone_angle + ang_tol {
-                // A plane that holds a whole generator of the cone touches it along that
-                // generator: a tangent line, in closed form as the cylinder's above. Only the
-                // generator under the normal can lie in the plane: a plane holding a generator
-                // and the circle's tangent where it meets the rim is the tangent plane there,
-                // whose normal leans from the axis toward that generator. Every other
-                // plane steep enough to cut the cone is traced in general, as before.
-                //
-                // The plane holds the generator when both of its ends are on the plane. Within a
-                // face's zone tolerance that is a contact, as for the cylinder (WR-510). A bare
-                // surface keeps the cylinder's upstream test. The plane may stand off the cone
-                // by up to `tol`. Where it dips in by `e`, it does so by `e / c` within a
-                // cross-section, `c` being the cosine of the plane's tilt from the axis. There it
-                // cuts a rim of radius at most `r` in a chord whose ends lie `sqrt(2 r e / c)`
-                // from the generator. The two crossings are one line only when that is within
-                // `tol`.
-                let zone_tol = zone_tols[0].unwrap_or(0.0).max(zone_tols[1].unwrap_or(0.0));
-                let lean = normal - normal.dot(axis) * axis;
-                let tilt = lean.length();
-                if tilt > EFF_ZERO {
-                    let lean = lean.unitize_or_z();
-                    let reach = bot_radius.max(self.top_radius());
-                    for d in [lean, -lean] {
-                        let start = bottom + bot_radius * d;
-                        let end = top + self.top_radius() * d;
-                        // How far `p` lies past the plane, away from the axis: above 0 where the
-                        // plane cuts into the cone at that end.
-                        let side = d.dot(normal).signum();
-                        let size = plane_origin
-                            .max_dimension()
-                            .max(bottom.max_dimension().max(top.max_dimension()) + reach);
-                        let held = |p: Point3| {
-                            let e = (p - plane_origin).dot(normal) * side;
-                            (zone_tol > 0.0 && within_contact_tol(e.abs(), zone_tol, size))
-                                || (e <= 0.0 && -e <= tol)
-                                || (e > 0.0 && 2.0 * reach * e / tilt <= tol * tol)
-                        };
-                        if held(start) && held(end) && angle_in_sweep(self, axis, d, ang_tol)? {
-                            add_plane_line(
-                                &mut out,
-                                plane,
-                                other_domain,
-                                start,
-                                end,
-                                tol,
-                                TsectCurveType::Tangent,
-                            )?;
-                            return Ok((false, out));
-                        }
+                // Every other plane steep enough to cut the cone is traced in general, as
+                // before.
+                return Ok(match held.tangent_line(self)? {
+                    Some(found) => (false, found),
+                    None => (true, out),
+                });
+            }
+            // Not upstream (#31988): a plane a hair off a cylinder's axis direction, past the
+            // parallel test's angle above, that holds a generator of a face's wall within the
+            // zone tolerance touches the wall along it, as a parallel plane a hair off the
+            // wall does (WR-510). Its section is an ellipse whose major radius is the radius
+            // over the angle (1.5e7 mm at 5e-7 rad and radius 7.55): trimmed to the face, a
+            // hairpin round the generator, its tip's radius of curvature the radius squared
+            // over the major (4e-6 mm), across a sliver no deeper than the tolerance; the
+            // check refused it as a cusp. Bare surfaces keep upstream's ellipse.
+            // A generator the plane's patch leaves out gives no line: the ellipse's crossings
+            // inside the patch are still traced below.
+            if self.is_cylinder() && zone_tol > 0.0 {
+                if let Some(found) = held.tangent_line(self)? {
+                    if !found.curves_3d.is_empty() {
+                        return Ok((false, found));
                     }
                 }
-                return Ok((true, out));
             }
             let vec = axis.cross(axis.cross(normal)).unitize_or_z();
             let start1 = bottom - bot_radius * vec;
@@ -1182,7 +1266,8 @@ impl Cone {
                 // planar line (a record read with `planar_generator` off), for which the
                 // closed form answers `None`: each surface on its own, as upstream. The
                 // sweep and the face domains below still decide whether a line is kept.
-                let zero = EFF_ZERO * (1.0 + line_point.max_dimension());
+                let zero =
+                    EFF_ZERO * (1.0 + line_point.max_dimension()) + shifted_origin_rounding(k);
                 let invert = |cone: &Self, point: Point3| -> Result<Option<ConeStepInversion>> {
                     let built_on = if on_both {
                         cone.step_parameters_built_on(k, point, zero)?
@@ -1240,6 +1325,16 @@ impl Cone {
                 }
             }
         } else {
+            let faces = surfaces
+                .iter()
+                .all(|s| s.is_some_and(|s| s.owner_zone_tol_3d().is_some()));
+            if faces
+                && self.is_cylinder()
+                && other.is_cylinder()
+                && crossed_walls_in_contact(k, self, domain, other, other_domain, tol, out)?
+            {
+                return Ok(false);
+            }
             if !self.is_cylinder()
                 || !other.is_cylinder()
                 || (self.top_radius() - other.top_radius()).abs() > tol
@@ -1309,6 +1404,83 @@ impl Cone {
         }
         Ok(false)
     }
+}
+
+/// World-coordinate rounding allowance when a boolean shifted far-from-origin operands back
+/// near the origin (`TemporaryBrepTransform::shift_scale`):
+///
+/// Each cylinder carries world-scale quantization from rigid placement (`3` mul + `2` add +
+/// `1` translate = `6` flops per coordinate) and the boolean's origin shift (`1` sub per
+/// coordinate, `7` flops per coordinate; rounded to `8` including projection onto the common
+/// plane). Both the axis origin and the generator endpoint carry this error (`2` points per
+/// cylinder, Euclidean norm factor `sqrt(3) < 2`), and the tangent contact midpoint combines
+/// two cylinders (`0.5 * (e_1 + e_2) + e_r`, at most `2 * sqrt(3) * gamma(8) * S < gamma(32) * S`
+/// for `S = k.origin_shift_scale()`). Zero when no origin shift is active.
+fn shifted_origin_rounding(k: &Kernel) -> f64 {
+    crate::nurbs::math::gamma(32) * k.origin_shift_scale()
+}
+
+/// Not upstream (#31988): the walls of two cylinders whose axes are not parallel, both bounding
+/// faces, that overlap past touching from outside by no more than the contact tolerance
+/// (`within_contact_tol`, as parallel walls are read, WR-787) touch at one point: on the
+/// axes' common perpendicular, midway between the walls. A traced curve would instead be the
+/// small loop round that point inside which the walls lie within the overlap of each other (a
+/// hole crossing the start of a round, 2e-6 past its tangent wall, cut one 11 µm across),
+/// whose ends no edge beside it has.
+///
+/// Returns whether the contact was decided: `false` (and `out` untouched) where the walls
+/// are apart, overlap past the tolerance or one lies inside the other, or the point is
+/// outside either face, for the general intersection to decide.
+fn crossed_walls_in_contact(
+    k: &Kernel,
+    a: &Cone,
+    domain: &Extent2d,
+    b: &Cone,
+    other_domain: &Extent2d,
+    tol: f64,
+    out: &mut SurfaceIntersection,
+) -> Result<bool> {
+    let (oa, ua) = (a.rev().position().origin(), a.rev().position().z_axis());
+    let (ob, ub) = (b.rev().position().origin(), b.rev().position().z_axis());
+    let n = ua.cross(ub);
+    let nn = n.dot(n);
+    if nn <= EFF_ZERO {
+        return Ok(false);
+    }
+    let w = ob - oa;
+    let pa = oa + (w.cross(ub).dot(n) / nn) * ua;
+    let pb = ob + (w.cross(ua).dot(n) / nn) * ub;
+    let d = pa.distance(pb);
+    let (ra, rb) = (a.bot_radius(), b.bot_radius());
+    let overlap = ra + rb - d;
+    let size = pa.max_dimension().max(pb.max_dimension()) + ra.max(rb);
+    if overlap.is_nan()
+        || overlap <= 0.0
+        || d <= ra.max(rb)
+        || !within_contact_tol(overlap, contact_tol_3d(k), size)
+    {
+        return Ok(false);
+    }
+    let point = pa + (ra - 0.5 * overlap) / d * (pb - pa);
+    let zero = EFF_ZERO * (1.0 + point.max_dimension());
+    for (cone, face, radius) in [(a, domain, ra), (b, other_domain, rb)] {
+        let Some(inv) = intersection_inversion(cone, k, point, zero.max(overlap))? else {
+            return Ok(false);
+        };
+        if inv.location == LocationType::Exterior {
+            return Ok(false);
+        }
+        let uv = nurbs_uv_status_ignored(cone, k, inv.uv)?;
+        if !face.contains_point(uv, tol.max(tol / radius.max(EFF_ZERO))) {
+            return Ok(false);
+        }
+    }
+    add(
+        out,
+        Curve::from(BSplineCurve::create_degenerate_curve(3, point)?),
+        TsectCurveType::Touching,
+    );
+    Ok(true)
 }
 
 /// Not upstream: the walls of two cones with parallel axes, one of them not a cylinder, that
@@ -1454,7 +1626,7 @@ fn parallel_walls_in_contact(
     };
     // Both walls must hold the touch: its heights are the faces' own, so only where it lies
     // round each axis is left to decide, to the tolerance the heights were matched with.
-    let zero = EFF_ZERO * (1.0 + test_point.max_dimension());
+    let zero = EFF_ZERO * (1.0 + test_point.max_dimension()) + shifted_origin_rounding(k);
     let (Some(inv), Some(other_inv)) = (
         intersection_inversion(cone, k, test_point, zero)?,
         intersection_inversion(other, k, test_point, zero)?,
@@ -1823,6 +1995,37 @@ mod tests {
         );
         c.make_nurb(k).unwrap();
         c
+    }
+
+    #[test]
+    fn full_turn_sweep_keeps_generators_beside_the_seam() {
+        for end in [450.0, 449.0] {
+            let cone = Cone::new_cylinder_bounded(
+                Vec3::ZERO,
+                Vec3::X,
+                Vec3::Y,
+                4.0,
+                90.0,
+                end,
+                2.0,
+                false,
+                false,
+                false,
+            );
+            for gap in [5e-6, 1e-7, 1e-8] {
+                // The radial frame is (X, Y), with axis Z. On a radius-four
+                // circle, x = gap gives theta = 90 - asin(gap / 4) degrees.
+                // At gap = 5e-6 this is about 89.99992838 degrees: outside
+                // [90, 449], even modulo 360, but inside the full turn.
+                // The smaller gaps are also outside by more than 3.6e-8 degrees.
+                let direction = Vec3::new(gap, sqrt(16.0 - gap * gap), 0.0);
+                assert_eq!(
+                    angle_in_sweep(&cone, Vec3::Z, direction, 3.6e-8).unwrap(),
+                    end == 450.0,
+                    "gap={gap}, end={end}"
+                );
+            }
+        }
     }
 
     fn axial_domain(k: &Kernel, c: &Cone, min: f64, max: f64) -> Extent2d {
@@ -2321,6 +2524,94 @@ mod tests {
         assert!(wall_section(&k, &c, 4.0, PlaneOwner::NoFace, bare)
             .curves_3d
             .is_empty());
+    }
+
+    /// #31988: a plane leaning 1e-6 rad off the axis of the radius-3 cylinder along z, from 0
+    /// to 12, past the parallel test's angle (3.6e-8): x = 3 - dip + 1e-6 z, so it dips `dip`
+    /// into the wall at z = 0 and stands `1.2e-5 - dip` off it at z = 12. Its section is an
+    /// ellipse of major radius 3 / 1e-6. With the dip and the stand-off both within a face's
+    /// zone tolerance (1e-5) the plane holds the generator x = 3 and touches the wall along it:
+    /// one tangent line on x = 3, y = 0. Bare surfaces keep the ellipse, and so does a face's
+    /// wall the plane dips into by 3e-5, past the zone. A patch of the plane over y = 0.003 to
+    /// 0.007 leaves the generator out but holds the ellipse's crossings, from y = 0.006 at
+    /// z = 0: those are kept.
+    #[test]
+    fn a_plane_leaning_a_hair_off_a_cylinders_axis_touches_its_wall_within_the_zone() {
+        let k = Kernel::default();
+        let mut c = Cone::new_cylinder_bounded(
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            3.0,
+            0.0,
+            360.0,
+            12.0,
+            false,
+            false,
+            false,
+        );
+        c.make_nurb(&k).unwrap();
+        let normal = Vec3::new(1.0, 0.0, -1e-6).unitize_or_z();
+        let cut_in = |dip: f64, zone: Option<f64>, patch: Option<[f64; 2]>| {
+            let origin = Vec3::new(3.0 - dip, 0.0, 0.0);
+            let plane = Plane::from_normal(origin, normal);
+            let plane_domain = match patch {
+                None => Extent2d::from_bounds(-20.0, -20.0, 20.0, 20.0),
+                Some([y0, y1]) => {
+                    let (u_axis, v_axis) = (plane.position().x_axis(), plane.position().y_axis());
+                    let corners = [[y0, 0.0], [y0, 12.0], [y1, 0.0], [y1, 12.0]]
+                        .map(|[y, z]| Vec3::new(3.0, y, z) - origin)
+                        .map(|d| [d.dot(u_axis), d.dot(v_axis)]);
+                    let lo = |i: usize| corners.iter().map(|c| c[i]).fold(f64::INFINITY, f64::min);
+                    let hi = |i: usize| {
+                        corners
+                            .iter()
+                            .map(|c| c[i])
+                            .fold(f64::NEG_INFINITY, f64::max)
+                    };
+                    Extent2d::from_bounds(lo(0), lo(1), hi(0), hi(1))
+                }
+            };
+            let (more, out) = c
+                .intersect_with_plane_owned(
+                    &k,
+                    &axial_domain(&k, &c, 0.0, 12.0),
+                    &plane,
+                    PlaneOwner::NoFace,
+                    &plane_domain,
+                    None,
+                    [zone, zone],
+                )
+                .unwrap();
+            assert!(!more);
+            out
+        };
+        let cut = |dip: f64, zone: Option<f64>| cut_in(dip, zone, None);
+        let zone = Some(1e-5);
+        let out = cut(6e-6, zone);
+        assert_eq!(out.curve_types, vec![TsectCurveType::Tangent]);
+        let CurveKind::Line(line) = out.curves_3d[0].kind() else {
+            panic!("expected an analytic line");
+        };
+        let ivl = line.natural_interval();
+        for t in [ivl.min(), ivl.max()] {
+            let p = line.evaluate_point(t);
+            assert!((p.x - 3.0).abs() < 1e-5 && p.y.abs() < 1e-9, "{p:?}");
+        }
+        for (dip, zone) in [(6e-6, None), (3e-5, zone)] {
+            let out = cut(dip, zone);
+            assert!(
+                !out.curves_3d.is_empty() && !out.curve_types.contains(&TsectCurveType::Tangent),
+                "dip {dip} zone {zone:?}: {:?}",
+                out.curve_types
+            );
+        }
+        let out = cut_in(6e-6, zone, Some([0.003, 0.007]));
+        assert!(
+            !out.curves_3d.is_empty() && !out.curve_types.contains(&TsectCurveType::Tangent),
+            "patch off the generator: {:?}",
+            out.curve_types
+        );
     }
 
     /// The wall face of the radius-3 cylinder along z swept over `start`..`end` degrees.
@@ -2846,5 +3137,149 @@ mod tests {
             "more={more} curve_types={:?}",
             out.curve_types
         );
+    }
+
+    /// Two externally tangent cylinders shifted back to the origin from `1e5` keep their
+    /// tangent line across the `~5e-12` coordinate quantization rounding when the kernel
+    /// records the origin shift scale, while a genuine `1e-7` gap still produces no line.
+    #[test]
+    fn parallel_tangent_cylinders_keep_line_across_origin_shift_rounding() {
+        let k = Kernel::default();
+        let make_pin = |origin: Vec3| {
+            let mut c = Cone::new_cylinder_bounded(
+                origin,
+                Vec3::X,
+                Vec3::Y,
+                0.07,
+                0.0,
+                360.0,
+                0.3,
+                false,
+                false,
+                false,
+            );
+            c.make_nurb(&k).unwrap();
+            c
+        };
+        let a = make_pin(Vec3::new(0.0, -0.07, -0.14));
+        let b_roundoff = make_pin(Vec3::new(0.0, 0.07 + 5e-12, -0.14));
+        let b_apart = make_pin(Vec3::new(0.0, 0.07 + 1e-7, -0.14));
+        let da = a.rev().base().natural_uv_domain();
+        let db_r = b_roundoff.rev().base().natural_uv_domain();
+        let db_a = b_apart.rev().base().natural_uv_domain();
+
+        // Without an active origin shift scale, 5e-12 > 2 * EFF_ZERO drops the line.
+        let (more0, out0) = a
+            .intersect_with_cone(&k, &da, &b_roundoff, &db_r, Some(5e-6))
+            .unwrap();
+        assert!(!more0);
+        assert!(out0.curves_3d.is_empty());
+
+        // With origin_shift_scale = 1e5, the quantization rounding is covered, while 1e-7
+        // separation still produces no tangent line.
+        k.caches.origin_shift_scale.set(1e5);
+        let (more1, out1) = a
+            .intersect_with_cone(&k, &da, &b_roundoff, &db_r, Some(5e-6))
+            .unwrap();
+        assert!(!more1);
+        assert_eq!(out1.curves_3d.len(), 1);
+        assert_eq!(out1.curve_types, vec![TsectCurveType::Tangent]);
+
+        let (more2, out2) = a
+            .intersect_with_cone(&k, &da, &b_apart, &db_a, Some(5e-6))
+            .unwrap();
+        assert!(!more2);
+        assert!(out2.curves_3d.is_empty());
+        k.caches.origin_shift_scale.set(0.0);
+    }
+
+    /// #33610: the cone from radius 1 at z = 0 to radius 2 at z = 1 (axis z, apex at
+    /// z = -1, slope 1) and the plane x = 1, tangent to its narrow rim at (1, 0, 0), meet in
+    /// the hyperbola `(1, sinh u, cosh u - 1)` (`section_touching_a_rim`, `a = b = 1`). A
+    /// patch of the plane on the outer side of the hyperbola's tangent at `u = 1/2` (its
+    /// side along that tangent, the patch on the side away from the branch) meets the
+    /// section in that tangent point only: the trim's point piece, a touch. Its interval is
+    /// the point curve's `[0, 1]`, inside the hyperbola's `±acosh 2`, so the vertex check
+    /// passed it and it was typed a crossing. A patch the branch runs through keeps its arc
+    /// as a crossing.
+    #[test]
+    fn a_rim_section_grazing_a_side_of_the_plane_from_outside_is_a_touch() {
+        let k = Kernel::default();
+        let mut c = Cone::new_bounded(
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            1.0,
+            2.0,
+            0.0,
+            360.0,
+            1.0,
+            false,
+            false,
+            false,
+        );
+        c.make_nurb(&k).unwrap();
+        let wall = axial_domain(&k, &c, 0.0, 1.0);
+        let zone = Some(1e-5);
+        let (sh, ch) = (det::sinh(0.5), det::cosh(0.5));
+        let touch = Vec3::new(1.0, sh, ch - 1.0);
+        // the plane's u along the tangent there, its v away from the branch's outer side,
+        // so its normal is +x
+        let n = sqrt(ch * ch + sh * sh);
+        let along = Vec3::new(0.0, ch / n, sh / n);
+        let toward = Vec3::new(0.0, -sh / n, ch / n);
+        let section = |domain: Extent2d| {
+            let mut plane = Plane::new(
+                touch,
+                along,
+                toward,
+                crate::geom::vector2d::Vec2::new(1.0, 1.0),
+                &domain,
+            );
+            plane.make_nurb().unwrap();
+            let (more, out) = c
+                .intersect_with_plane_owned(
+                    &k,
+                    &wall,
+                    &plane,
+                    PlaneOwner::Face(zone),
+                    &domain,
+                    None,
+                    [None, zone],
+                )
+                .unwrap();
+            assert!(!more);
+            out
+        };
+
+        // the patch below the tangent: one touch at the tangent point
+        let out = section(Extent2d::from_bounds(-1.0, -1.0, 1.0, 0.0));
+        assert_eq!(out.curves_3d.len(), 1, "{:?}", out.curve_types);
+        assert_eq!(out.curve_types, [TsectCurveType::Touching]);
+        let point = &out.curves_3d[0];
+        assert!(point.is_degenerate(&k, EFF_ZERO, None).unwrap());
+        let ivl = point.natural_interval();
+        let p = point.evaluate_point(&k, ivl.mid()).unwrap();
+        // A graze is a double root: the trim's tolerance (`EFF_ZERO_SQRT`, no approximation
+        // tolerance given) holds the point within it of the side, and so along the side
+        // within `sqrt(2 R tol)` of the tangent point, `R = (sh^2 + ch^2)^(3/2)` the radius
+        // of curvature there. On the hyperbola: `x = 1`, `(1 + z)^2 - y^2 = 1`.
+        let tol = EFF_ZERO_SQRT;
+        let radius = n * n * n;
+        assert!((p - touch).dot(toward).abs() <= tol, "{p:?}");
+        assert!(p.distance(touch) <= sqrt(2.0 * radius * tol), "{p:?}");
+        assert!((p.x - 1.0).abs() < 1e-12, "{p:?}");
+        assert!(
+            ((1.0 + p.z) * (1.0 + p.z) - p.y * p.y - 1.0).abs() < 1e-9,
+            "{p:?}"
+        );
+
+        // the patch across the tangent: the hyperbola's arc through it, a crossing
+        let out = section(Extent2d::from_bounds(-1.0, -1.0, 1.0, 0.1));
+        assert!(!out.curves_3d.is_empty());
+        for (curve, kind) in out.curves_3d.iter().zip(&out.curve_types) {
+            assert!(!curve.is_degenerate(&k, EFF_ZERO, None).unwrap());
+            assert_eq!(*kind, TsectCurveType::Crossing);
+        }
     }
 }

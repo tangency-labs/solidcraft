@@ -132,6 +132,7 @@ impl ErrorKind {
             | Self::EndRollsIntoSmoothEnd
             | Self::EndAtSeamVertex
             | Self::OverflowKeepsNothing
+            | Self::SetbackTooShort
             | Self::OffsetFolds
             | Self::OffsetCollapses => own((!asked).then_some(Remedy::Resize { fit: None })),
             // refusals whose way out is a named change of the input
@@ -248,6 +249,7 @@ mod tests {
                 }),
             ),
             (K::CornerEdgesNotComputed, None),
+            (K::SetbackTooShort, RESIZE),
             (K::OffsetFolds, RESIZE),
             (K::OffsetWallsTouch, UNSUPPORTED),
             (K::OffsetLoopsCross, UNSUPPORTED),

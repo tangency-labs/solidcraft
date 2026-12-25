@@ -153,11 +153,34 @@ pub(crate) fn open_state(ctx: &egui::Context) -> (bool, bool) {
         .map_or((false, false), |p| (p.count > 0, p.accept))
 }
 
-/// Whether `editor`'s suggestions were drawn in the last frame.
+fn visible_popup(ctx: &egui::Context, editor: egui::Id) -> Option<Popup> {
+    ctx.data(|d| d.get_temp::<Popup>(popup_id()))
+        .filter(|p| p.editor == editor && p.count > 0 && !p.dismissed && p.frame.saturating_add(1) >= ctx.cumulative_frame_nr())
+}
+
+/// A popup lies outside the draft row. Its click still belongs to the editor,
+/// whether press and release arrive together or on separate frames.
+pub(crate) fn picking_suggestion(ctx: &egui::Context, editor: egui::Id) -> bool {
+    let pending = editor.with("completion_picked_by_press");
+    if ctx.data(|d| d.get_temp::<bool>(pending)).is_some() && ctx.input(|i| i.pointer.primary_released()) {
+        return true;
+    }
+    pressed_suggestion(ctx, editor).is_some()
+}
+
+fn pressed_suggestion(ctx: &egui::Context, editor: egui::Id) -> Option<usize> {
+    let pos = ctx.input(|i| i.pointer.primary_pressed().then(|| i.pointer.interact_pos()).flatten())?;
+    visible_popup(ctx, editor)?.rows.iter().position(|r| r.contains(pos))
+}
+
+/// Suppress the transient parser message only while browsing a prefix with children.
+pub(crate) fn navigating(ctx: &egui::Context, editor: egui::Id) -> bool {
+    visible_popup(ctx, editor).is_some_and(|p| p.word.ends_with('.'))
+}
+
 #[cfg(test)]
 pub(crate) fn showing(ctx: &egui::Context, editor: egui::Id) -> bool {
-    ctx.data(|d| d.get_temp::<Popup>(popup_id()))
-        .is_some_and(|p| p.editor == editor && p.count > 0 && !p.dismissed && p.frame.saturating_add(1) >= ctx.cumulative_frame_nr())
+    visible_popup(ctx, editor).is_some()
 }
 
 /// Whether the char at `at` is inside a text in quotes (`'…'` or `"…"`, a doubled quote within
@@ -202,9 +225,7 @@ fn complete_in(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String, quot
     // A press on a suggestion takes the focus from the editor before the list can see it
     // clicked, and the editor then gives up what was typed (#3257). The press picks the
     // suggestion under it, and the editor gets its focus back below.
-    let pressed_row = ctx
-        .input(|i| i.pointer.primary_pressed().then(|| i.pointer.interact_pos()).flatten())
-        .and_then(|at| ctx.data(|d| d.get_temp::<Popup>(popup_id())).filter(|p| p.editor == resp.id)?.rows.iter().position(|r| r.contains(at)));
+    let pressed_row = pressed_suggestion(&ctx, resp.id);
     // Its release is a click away from the editor, which gives up the focus again: take it back,
     // and don't let the list take that release as a click on another row.
     let picked_by_press = resp.id.with("completion_picked_by_press");
@@ -296,8 +317,8 @@ fn complete_in(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String, quot
         return false;
     }
     let mut pick = match pressed_row {
-        Some(row) => list.get(row).map(|s| s.text.clone()),
-        None if popup.accept && popup.armed => list.get(popup.selected).map(|s| s.text.clone()),
+        Some(row) => list.get(row).cloned(),
+        None if popup.accept && popup.armed => list.get(popup.selected).cloned(),
         None => None,
     };
     popup.accept = false;
@@ -307,6 +328,7 @@ fn complete_in(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String, quot
         .map(|suggestion| ui_kit::PopupOption {
             text: &suggestion.text,
             kind: match suggestion.kind.as_str() {
+                "group" => tr!("parameters.hierarchy.namespace_kind"),
                 "parameter" => solidcraft_ui_text::tr_label("Parameter"),
                 "function" => tr!("ui.function"),
                 "unit" => solidcraft_ui_text::tr_label("Unit"),
@@ -322,7 +344,15 @@ fn complete_in(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String, quot
         })
         .collect();
     let list_id = resp.id.with("completions");
-    if let Some(index) = ui_kit::popup_list(
+    let icons: Vec<_> = list
+        .iter()
+        .map(|s| match s.kind.as_str() {
+            "group" => "folder",
+            "parameter" => "params",
+            _ => "",
+        })
+        .collect();
+    if let Some(index) = ui_kit::popup_list_with_icons(
         &ctx,
         list_id,
         resp.rect,
@@ -337,23 +367,49 @@ fn complete_in(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String, quot
         } else {
             "↑ ↓ choose · Enter applies this value"
         }),
+        &icons,
     ) && pick.is_none()
         && !released_after_press
     {
-        pick = list.get(index).map(|suggestion| suggestion.text.clone());
+        pick = list.get(index).cloned();
     }
     popup.rows = ctx.data(|d| d.get_temp::<Vec<egui::Rect>>(list_id.with("rows"))).unwrap_or_default();
     ctx.data_mut(|d| d.insert_temp(popup_id(), popup));
-    let Some(pick) = pick else { return false };
+    let Some(crate::params_dialog::Suggestion { text: pick, kind, .. }) = pick else { return false };
     let chars: Vec<char> = text.chars().collect();
+    // A parameter takes the place of a plain value (`5 mm`) the caret is beside: joined to the
+    // number it would mean nothing (#36847). A leading `=` stays: sketch Text reads what follows
+    // it as an expression, and the name alone as words. The sketch dimension box does the same with a
+    // dimension clicked for its name.
+    let replaces_value = matches!(kind.as_str(), "parameter" | "group") && solidcraft_engine::doc::expr::is_literal(text);
+    let value_at = chars.iter().position(|c| !c.is_whitespace()).filter(|i| chars.get(*i) == Some(&'=')).map_or(0, |i| i + 1);
+    let (start, cursor) = if replaces_value { (value_at, chars.len()) } else { (start, cursor) };
     let before: String = chars.get(..start).map(|s| s.iter().collect()).unwrap_or_default();
-    let after: String = chars.get(cursor.min(chars.len())..).map(|s| s.iter().collect()).unwrap_or_default();
+    // Replace the rest of this same token too, including a stale path
+    // suffix. Never consume a decimal operand (such as `.5`), the next
+    // operator, unit or expression.
+    let mut end = cursor.min(chars.len());
+    if start < end && !pick.ends_with('(') {
+        while let Some(&c) = chars.get(end) {
+            if c.is_alphanumeric() || c == '_' {
+                end += 1;
+            } else if c == '.' {
+                if chars.get(end + 1).is_some_and(char::is_ascii_digit) {
+                    break;
+                }
+                end += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    let after: String = chars.get(end..).map(|s| s.iter().collect()).unwrap_or_default();
     *text = format!("{before}{pick}{after}");
     let mut state = state.unwrap_or_default();
     state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(start + pick.chars().count()))));
     state.store(&ctx, resp.id);
     resp.request_focus();
-    if pressed_row.is_some() {
+    if pressed_row.is_some() && !ctx.input(|i| i.pointer.primary_released()) {
         ctx.data_mut(|d| d.insert_temp(picked_by_press, true));
     }
     // Do not leave the accepted popup owning Enter on the next frame.
@@ -395,6 +451,8 @@ mod tests {
         id: egui::Id,
         accepted: bool,
         leaked: Vec<Key>,
+        /// A box of words, as sketch Text's: [`complete_text`].
+        words: bool,
     }
 
     impl Editor {
@@ -407,7 +465,7 @@ mod tests {
             params_dialog::publish(&mut app, &ctx);
             let id = egui::Id::unique("completion_test_editor");
             ctx.memory_mut(|m| m.request_focus(id));
-            let mut editor = Self { ctx, app, text: text.into(), id, accepted: false, leaked: Vec::new() };
+            let mut editor = Self { ctx, app, text: text.into(), id, accepted: false, leaked: Vec::new(), words: false };
             editor.frame(Vec::new());
             let mut state = egui::TextEdit::load_state(&editor.ctx, id).unwrap();
             state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(text.chars().count()))));
@@ -430,6 +488,7 @@ mod tests {
                     params_dialog::publish(&mut self.app, ui.ctx());
                     egui::CentralPanel::default().show(ui, |ui| {
                         let response = ui.add(egui::TextEdit::singleline(&mut self.text).id(self.id));
+                        let complete = if self.words { complete_text } else { complete };
                         self.accepted = complete(ui, &response, &mut self.text);
                         for key in [Key::ArrowUp, Key::ArrowDown, Key::Enter, Key::Tab, Key::Escape] {
                             if ui.input(|i| {
@@ -539,6 +598,92 @@ mod tests {
         assert!(e.leaked.is_empty());
         assert_eq!(e.cursor(), e.text.chars().count());
         assert!(e.ctx.memory(|m| m.has_focus(e.id)));
+    }
+
+    #[test]
+    fn picking_a_parameter_keeps_the_add_row_open_for_more_arithmetic() {
+        for separate_frames in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.run("parameters.group.create", json!({"name":"servo","namespace":true})).unwrap();
+            h.app.run("parameters.add", json!({"name":"servo.hole","expression":"4 mm"})).unwrap();
+            h.run(&json!([
+                {"start":"parameters.change"}, {"click":{"handle":"dialog:table:user:add"}},
+                {"text":"drill_fit"}, {"key":"Enter"}, {"text":"servo."}
+            ]))
+            .unwrap();
+            h.frames(4);
+            let pos = h.ctx.data(|d| d.get_temp::<Popup>(popup_id())).unwrap().rows[0].center();
+            h.app.synthetic.push(egui::Event::PointerMoved(pos));
+            h.frame();
+            for pressed in [true, false] {
+                h.app.synthetic.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                if separate_frames || !pressed {
+                    h.frame();
+                }
+            }
+            h.frames(3);
+            assert!(h.app.session.doc.param("drill_fit").is_none(), "completion must not commit the draft");
+            h.run(&json!([{"text":" + 0.2 mm"}, {"key":"Enter"}])).unwrap();
+            h.frames(3);
+            assert_eq!(h.app.session.doc.param("drill_fit").unwrap().expr, "servo.hole + 0.2 mm");
+        }
+    }
+
+    #[test]
+    fn namespaces_navigate_and_replace_only_the_token_at_the_caret() {
+        let mut e = Editor::new("width + serOld.width * 2");
+        let root = e.app.run("parameters.group.create", json!({"name":"servo","namespace":true})).unwrap();
+        e.app.run("parameters.group.create", json!({"name":"mounting","parent":root["group"]["id"]})).unwrap();
+        e.app.run("parameters.add", json!({"name":"servo.mounting.hole","expression":"2 mm"})).unwrap();
+        e.app.run("parameters.add", json!({"name":"servo.width","expression":"20 mm"})).unwrap();
+        let mut state = egui::TextEdit::load_state(&e.ctx, e.id).unwrap();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(11))));
+        state.store(&e.ctx, e.id);
+        e.frames(3);
+        assert_eq!(suggestions(&e.ctx, "ser")[0].text, "servo.");
+        e.key(Key::Tab);
+        assert_eq!(e.text, "width + servo. * 2");
+        e.frames(3);
+        assert!(navigating(&e.ctx, e.id));
+        assert_eq!(suggestions(&e.ctx, "servo.").iter().map(|s| s.text.as_str()).collect::<Vec<_>>(), ["servo.mounting.", "servo.width"]);
+        let at = e.ctx.data(|d| d.get_temp::<Popup>(popup_id())).unwrap().rows[0].center();
+        e.frame(vec![egui::Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            e.frame(vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]);
+        }
+        assert_eq!(e.text, "width + servo.mounting. * 2");
+        e.frames(3);
+        e.key(Key::Enter);
+        assert_eq!(e.text, "width + servo.mounting.hole * 2");
+        assert_eq!(e.cursor(), "width + servo.mounting.hole".len());
+        e.frames(2);
+        assert!(!navigating(&e.ctx, e.id));
+        assert!(e.ctx.memory(|m| m.has_focus(e.id)));
+        assert!(suggestions(&e.ctx, "servo..").is_empty());
+        assert!(suggestions(&e.ctx, "missing.").is_empty());
+    }
+
+    #[test]
+    fn completion_search_reaches_beyond_the_first_command_page() {
+        let mut e = Editor::new("zzz");
+        e.app.run("parameters.group.create", json!({"name":"servo","namespace":true})).unwrap();
+        let mut csv = "name,expression\n".to_string();
+        for i in 0..300 {
+            csv.push_str(&format!("part_{i},1 mm\n"));
+        }
+        csv.push_str("servo.zzz_width,20 mm\n");
+        e.app.run("parameters.import", json!({"text":csv})).unwrap();
+        e.frames(3);
+        assert_eq!(suggestions(&e.ctx, "zzz")[0].text, "servo.zzz_width");
+        assert!(suggestions(&e.ctx, "servo.")[0].detail.contains("20"));
+        e.key(Key::Escape);
+        assert!(e.popup().is_none());
     }
 
     /// #3257: a click on a suggestion inserts it, though the press takes the focus from the
@@ -819,6 +964,60 @@ mod tests {
         }
     }
 
+    /// #36847: a parameter picked while the box holds a plain value replaces that value, with the
+    /// caret before the number or after it, by key or by a press. A leading `=` stays, which makes
+    /// sketch Text an expression. A function there, and anything picked within an expression, still
+    /// goes in at the caret.
+    #[test]
+    fn a_picked_parameter_replaces_a_plain_value() {
+        let open = |text: &str, caret: usize, pick: &str| {
+            let mut e = Editor::new(text);
+            let mut state = egui::TextEdit::load_state(&e.ctx, e.id).unwrap();
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(caret))));
+            state.store(&e.ctx, e.id);
+            e.frames(2);
+            e.frame(vec![egui::Event::Key { key: Key::Space, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::CTRL }]);
+            let word = word_before(text, caret).1;
+            let row = suggestions_for(&e.ctx, &word, true).iter().position(|s| s.text == pick);
+            (e, row.unwrap_or_else(|| panic!("{pick} is offered in {text:?} at {caret}")))
+        };
+        for (text, caret, pick, want) in [
+            ("5 mm", 0, "width", "width"),
+            ("5 mm", 2, "width", "width"),
+            ("-2.5", 0, "width", "width"),
+            ("=5 mm", 3, "width", "=width"),
+            ("= 5 mm", 1, "width", "=width"),
+            ("5 mm + wi", 9, "width", "5 mm + width"),
+            ("5 wi", 4, "width", "5 width"),
+            ("5 m", 3, "min(", "5 min("),
+        ] {
+            let (mut e, row) = open(text, caret, pick);
+            for _ in 0..row {
+                e.key(Key::ArrowDown);
+            }
+            e.key(Key::Enter);
+            assert_eq!((e.text.as_str(), e.accepted), (want, true), "{text:?} at {caret}");
+            assert_eq!(e.cursor(), want.find(pick).unwrap() + pick.len(), "{text:?} at {caret}");
+        }
+        // Sketch Text's expression keeps its `=` too, and with it follows the parameter.
+        let (mut e, row) = open("=5 mm", 3, "width");
+        e.words = true;
+        for _ in 0..row {
+            e.key(Key::ArrowDown);
+        }
+        e.key(Key::Enter);
+        assert_eq!((e.text.as_str(), e.accepted), ("=width", true));
+
+        let (mut e, row) = open("5 mm", 2, "width");
+        e.frame(Vec::new());
+        let pos = e.ctx.data(|d| d.get_temp::<Popup>(popup_id())).unwrap().rows[row].center();
+        for pressed in [true, false] {
+            let button = egui::PointerButton::Primary;
+            e.frame(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE }]);
+        }
+        assert_eq!(e.text, "width");
+    }
+
     /// #9246: Down arrow in an empty box lists every named parameter, past the eight rows a
     /// typed word shows; the list scrolls to the chosen row and Enter inserts it. In a box that
     /// already holds text, Down stays the editor's.
@@ -890,5 +1089,52 @@ mod tests {
         assert!(e.leaked.contains(&Key::Tab));
         assert_eq!(e.text, "wi");
         assert!(!e.accepted);
+    }
+
+    #[test]
+    fn namespace_completion_keeps_the_argument_after_a_function() {
+        let mut e = Editor::new("sqwidth * 2");
+        let mut state = egui::TextEdit::load_state(&e.ctx, e.id).unwrap();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(2))));
+        state.store(&e.ctx, e.id);
+        e.frame(Vec::new());
+        e.key(Key::ArrowDown);
+        e.frame(Vec::new());
+        e.key(Key::Enter);
+        assert!(e.accepted);
+        assert_eq!(e.text, "sqrt(width * 2");
+    }
+
+    #[test]
+    fn completion_preserves_decimal_operand_after_parameter_name() {
+        let mut e = Editor::new("width.5");
+        let mut state = egui::TextEdit::load_state(&e.ctx, e.id).unwrap();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new("width".len()))));
+        state.store(&e.ctx, e.id);
+        e.frame(Vec::new());
+        e.key(Key::ArrowDown);
+        e.frame(Vec::new());
+        e.key(Key::ArrowDown);
+        e.frame(Vec::new());
+        e.key(Key::Enter);
+        assert!(e.accepted);
+        assert_eq!(e.text, "width_extra.5");
+
+        // Stale namespace suffix such as `.width` is still replaced cleanly.
+        let root = e.app.run("parameters.group.create", json!({"name": "servo", "namespace": true})).unwrap()["group"]["id"].as_u64().unwrap();
+        let _ = root;
+        e.app.run("parameters.add", json!({"name": "servo.width", "expression": "10 mm"})).unwrap();
+        e.app.run("parameters.add", json!({"name": "servo.height", "expression": "20 mm"})).unwrap();
+        params_dialog::publish(&mut e.app, &e.ctx);
+        e.text = "servo.width".into();
+        let mut state = egui::TextEdit::load_state(&e.ctx, e.id).unwrap();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new("servo.h".len().min("servo.".len())))));
+        state.store(&e.ctx, e.id);
+        e.frame(Vec::new());
+        e.key(Key::ArrowDown);
+        e.frame(Vec::new());
+        e.key(Key::Enter);
+        assert!(e.accepted);
+        assert_eq!(e.text, "servo.height");
     }
 }

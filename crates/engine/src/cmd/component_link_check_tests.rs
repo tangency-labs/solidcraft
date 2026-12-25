@@ -36,7 +36,13 @@ fn boxes(path: &Path, parts: &[Part]) {
 fn defined(path: &Path, plate: &str, material: &str, density: f64) {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": plate, "corner": [0, 0, 0]}));
-    s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial { name: material.into(), density, appearance: None, physical_card: None });
+    s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
+        name: material.into(),
+        density,
+        origin: None,
+        appearance: None,
+        physical_card: None,
+    });
     run(&mut s, "material.assign", json!({"bodies": [plate], "material": material}));
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Lid", "corner": [50, 0, 0]}));
     run(&mut s, "material.assign", json!({"bodies": ["Lid"], "material": "Aluminum"}));
