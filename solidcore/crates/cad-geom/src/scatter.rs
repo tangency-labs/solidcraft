@@ -15,9 +15,11 @@
 //! rational approximation).
 
 use crate::det::DetMath;
-use crate::process_spread::ProcessKind;
+use crate::process_spread::{GOLDEN, ProcessKind, mix};
 
-/// Deterministic 64-bit `SplitMix64` generator, bit-identical on every platform.
+/// One `SplitMix64` sequence, its numbers taken one after another, bit-identical on every platform.
+/// The step and the mixing are [`process_spread`](crate::process_spread)'s; only the order of the
+/// draws is its own.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SplitMix64 {
     state: u64,
@@ -32,11 +34,8 @@ impl SplitMix64 {
 
     /// The next 64 random bits.
     pub fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
+        self.state = self.state.wrapping_add(GOLDEN);
+        mix(self.state)
     }
 
     /// Uniform sample strictly inside `(0, 1)`, so its logarithm is always finite.
