@@ -4793,6 +4793,27 @@ fn distance_is_uniform_on_every_kind_and_side() {
             }
         }
     }
+    // where a trim grown past the side goes on on the surface itself, not flat: every side of a
+    // sphere, a cone's and a torus's round the axis, an offset's as its base's, no plane's
+    for s in [sphere(false), sphere(true)] {
+        assert!(BoxSide::ALL.iter().all(|&side| s.bends_on_past(side)));
+    }
+    let off = Surface::from(OffsetSurface::new(&kk, 0.5, torus(true), true, SS_UNKNOWN).unwrap());
+    for side in BoxSide::ALL {
+        for s in [&cone, &torus(false), &torus(true)] {
+            assert_eq!(
+                Some(s.bends_on_past(side)),
+                round_the_axis(s, side),
+                "{side:?}"
+            );
+        }
+        assert_eq!(
+            off.bends_on_past(side),
+            torus(true).bends_on_past(side),
+            "{side:?}"
+        );
+        assert!(!p.bends_on_past(side), "{side:?}");
+    }
     // a line revolved about z on a quarter turn: on the meridian plane y = 0 (a cylinder's
     // quarter), uniform along it continued Natural; off it, (2, t, t) for t in 0..1, its rows
     // (the line turned) not square to the parallels (R' = (0, 1, 1) against the circle's
