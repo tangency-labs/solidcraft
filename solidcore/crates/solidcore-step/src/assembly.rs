@@ -292,55 +292,61 @@ pub(crate) struct EdgeB {
 }
 
 impl EdgeB {
-    /// A full circle whose seam is just off the face's quarter grid can have a clipped
-    /// fifth span that the spline check sees as a pole. Put the seam on the grid before
-    /// making the pcurves. The circle, its winding and its sole vertex stay the same.
-    /// An arc (or a full circle of four spans) with an end a rounding off the grid gets that
-    /// end on it too: its form's interval would start or end a rounding inside a knot span,
-    /// and the kernel's structured bound on the gap of its pcurves, which takes the curve's
-    /// spans as they are, does not apply there, so each use's proof bisects (#17740: a
-    /// spline circle labelled on a face's frame 1e-16 rad off its quarter line, 0.3 to 0.5 s
-    /// for each use instead of under 1 ms).
-    fn circle_ends_on_grid(&self, vertices: &[Vertex]) -> Option<[f64; 2]> {
-        let BCurve::Circle { radius, .. } = &self.curve else { return None };
+    /// The interval of a circle's or an ellipse's edge with each end that lies a hair off its
+    /// frame's quarter lines put on the line, before the pcurves are made. The conic, its winding
+    /// and its vertices stay the same.
+    ///
+    /// The edge's form is the quarters of the frame's grid its interval needs, so an end a hair
+    /// past a quarter line adds a quarter of which the edge has only that hair: a pcurve cut to
+    /// the interval ends in a span whose control points are one point to the kernel's check, or
+    /// whose two knots are one knot to it. An offset of a quarter arc (a drafted extrusion's
+    /// corner) and a vertex written to a file's digits both end there. An end a hair before the
+    /// line starts or ends the interval inside a knot span, where the kernel's structured bound on
+    /// the gap of the pcurves, which takes the curve's spans as they are, does not apply: each
+    /// use's proof bisects (#17740: 0.3 to 0.5 s for each use instead of under 1 ms).
+    ///
+    /// An end is moved where the move is shorter than the check's pole tolerance (a longer piece
+    /// is a span of its own), within what the edge's tolerances leave for a fit, and the vertex
+    /// still holds the end. A whole turn's two ends move together or not at all.
+    fn conic_ends_on_grid(&self, vertices: &[Vertex]) -> Option<[f64; 2]> {
+        let radius = match &self.curve {
+            BCurve::Circle { radius, .. } => *radius,
+            BCurve::Ellipse { radii: [a, b], .. } => a.max(*b),
+            _ => return None,
+        };
         let Some((BCurve::RationalSpline { knots, .. }, _)) = &self.form else { return None };
         let [first, last] = self.vertices;
         let [lo, hi] = self.interval;
-        let rounding = 4.0 * f64::EPSILON * lo.abs().max(hi.abs()).max(TAU);
-        let quarter = |x: f64| (x / FRAC_PI_2).round() * FRAC_PI_2;
-        // Five quadratic spans have two knots per interior join and three at each end.
-        let (start, end) = if first == last && knots.len() == 14 {
-            if (hi - lo - TAU).abs() > rounding {
-                return None;
-            }
-            let start = quarter(lo);
-            (start, start + TAU)
-        } else {
-            let on = |x: f64| if (quarter(x) - x).abs() <= rounding { quarter(x) } else { x };
-            (on(lo), on(hi))
-        };
-        if start == lo && end == hi {
-            return None;
-        }
-        // Arc length bounds the end displacement and the clipped span's control distances.
-        // Round both the angular difference and the product outward before testing the budgets.
-        let angular_shift = (start - lo).abs().max((end - hi).abs()).next_up();
-        let displacement = (radius * angular_shift).next_up();
+        let curve = CurveEval::new(&self.curve).ok()?;
         let pole_tolerance = solidcore::geom::tol::ZONE_TOL_3D / 10.0;
         let fit_budget = self.pcurve_tolerance.min(self.tolerance) / CHECKED_GAP_FACTOR;
-        if !(displacement < pole_tolerance && displacement <= fit_budget) {
-            return None;
-        }
-
-        let curve = CurveEval::new(&self.curve).ok()?;
-        for (t, v) in [(start, first), (end, last)] {
-            let vertex = vertices.get(v as usize)?;
-            if !(curve.point(t)?.dist(Vec3::from(vertex.point)) <= vertex.tolerance / CHECKED_GAP_FACTOR) {
+        let quarter = |x: f64| (x / FRAC_PI_2).round() * FRAC_PI_2;
+        let holds = |from: f64, to: f64, v: u32| {
+            // The arc between the two, no longer than the largest radius times the angle, bounds
+            // the end's displacement and the piece's control distances. The angle and the product
+            // are rounded outward.
+            let moved = (radius * (to - from).abs().next_up()).next_up();
+            moved < pole_tolerance
+                && moved <= fit_budget
+                && curve
+                    .point(to)
+                    .zip(vertices.get(v as usize))
+                    .is_some_and(|(p, vertex)| p.dist(Vec3::from(vertex.point)) <= vertex.tolerance / CHECKED_GAP_FACTOR)
+        };
+        // Five quadratic spans have two knots per interior join and three at each end.
+        let (start, end) = if first == last && knots.len() == 14 {
+            let rounding = 4.0 * f64::EPSILON * lo.abs().max(hi.abs()).max(TAU);
+            let start = quarter(lo);
+            if (hi - lo - TAU).abs() > rounding || !holds(lo, start, first) || !holds(hi, start + TAU, last) {
                 return None;
             }
-        }
-
-        Some([start, end])
+            (start, start + TAU)
+        } else {
+            let on = |x: f64, v: u32| Some(quarter(x)).filter(|q| holds(x, *q, v)).unwrap_or(x);
+            (on(lo, first), on(hi, last))
+        };
+        // An arc shorter than the move, both its ends beside one line, stays as it is.
+        ((start != lo || end != hi) && start < end).then_some([start, end])
     }
 }
 
@@ -1541,7 +1547,7 @@ impl<'t> Assembly<'t> {
             let (label, interval, form) = crate::kernel::form::edge_on(&edge.curve, edge.interval, fr, tr, self.tol)
                 .ok_or_else(|| unsupported("an arc of more than one turn"))?;
             (edge.curve, edge.interval, edge.form) = (label, interval, form);
-            if let Some(interval) = edge.circle_ends_on_grid(&self.vertices)
+            if let Some(interval) = edge.conic_ends_on_grid(&self.vertices)
                 && let Some(form) = crate::kernel::form::curve(&edge.curve, interval)
             {
                 edge.interval = interval;

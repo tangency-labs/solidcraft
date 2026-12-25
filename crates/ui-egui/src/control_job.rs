@@ -226,6 +226,8 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.minimum_radius",
     // Every triangle of the shown bodies, projected.
     "inspect.silhouette",
+    // The exact section of every shown body, by default.
+    "inspect.section.measure",
 ];
 
 /// Exports and readings computing at once on copies; more wait held until one ends.
@@ -441,6 +443,7 @@ fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str)
             | "inspect.fastener_rationalize"
             | "inspect.minimum_radius"
             | "inspect.silhouette"
+            | "inspect.section.measure"
     ) {
         copy.pending_poses.clone_from(&session.pending_poses);
         copy.drag_preview.clone_from(&session.drag_preview);
@@ -2370,11 +2373,13 @@ impl SolveApp {
                         let chat_turn = job.req.chat_turn.as_ref();
                         let replies = crate::agent_chat::with_tool_request(self, chat_turn, |app| app.session.accept_commands(prepared));
                         // A read or a failed run leaves this design's document as it was, so the
-                        // Start page stays up. An edit that landed shows this design, as clicking
-                        // its tab does (`documents::switch`). The dialog only runs on the session
-                        // it was opened on, so the cover that closes is that design's.
+                        // Start page stays up. A dialog edit shows this design, as clicking
+                        // its tab does (`documents::switch`). A queued panel action preserves
+                        // the view chosen while it was waiting or computing.
                         if replies.is_ok() && !Arc::ptr_eq(&before, &self.session.doc) {
-                            self.home.open = false;
+                            if !crate::plugin_menu::is_panel_run(self, job.req.serial) {
+                                self.home.open = false;
+                            }
                         } else {
                             self.session.redo = redo;
                         }

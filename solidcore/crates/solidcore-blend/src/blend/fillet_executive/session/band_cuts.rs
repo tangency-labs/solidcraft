@@ -48,6 +48,7 @@ use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
 use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType};
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::intersect::surface_intersector::p1::{SrfIndex, TsectPnt};
+use crate::intersect::topology_solver::p2::face_box_holds_surface;
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{rad_to_deg, Point2, Point3, Vec3, EFF_ZERO};
@@ -134,6 +135,29 @@ struct CachedFace {
     surface: Surface,
     domain: Extent2d,
     bbox: Option<Extent3d>,
+}
+
+impl CachedFace {
+    /// Whether the segment between two points stays off this face by more than `clear`: outside
+    /// its box, or on one side of its plane. `false` where neither is proved.
+    fn is_clear_of(&self, segment: [Point3; 2], clear: f64) -> bool {
+        let [p, q] = segment;
+        // a spline's box is by its edges, which a bulge between them may leave
+        if face_box_holds_surface(&self.surface)
+            && self
+                .bbox
+                .as_ref()
+                .is_some_and(|bx| bx.are_disjoint(&Extent3d::from_points(p, q), clear))
+        {
+            return true;
+        }
+        let SurfaceKind::Plane(plane) = self.surface.kind() else {
+            return false;
+        };
+        let (at, normal, _) = plane.is_planar();
+        let (dp, dq) = ((p - at).dot(normal), (q - at).dot(normal));
+        (dp > clear && dq > clear) || (dp < -clear && dq < -clear)
+    }
 }
 
 /// Precomputed target-body topology, bounding boxes, and [`BrepQuery`] (with its kept
@@ -343,6 +367,71 @@ impl PlaneCrossings {
     }
 }
 
+/// The arc of a round's section from its first rail `a` to its second `b`, both from the ball's
+/// centre: its radius, the unit directions of its start and of a quarter turn on, and its angle.
+///
+/// # Errors
+/// That of a zero direction between the rails.
+fn section_arc(a: Vec3, b: Vec3) -> Result<(f64, Vec3, Vec3, f64)> {
+    let aa = a.dot(a);
+    let rho = aa.sqrt();
+    let e1 = a / rho;
+    let e2 = (b - a * (a.dot(b) / aa)).unitize()?;
+    Ok((rho, e1, e2, det::atan2(b.dot(e2), b.dot(e1))))
+}
+
+/// The middle of a convex blend's section, by the ball's `centre` and the `rails`: of the arc
+/// between the rails, or of a chamfer's `chord`. `None` where the rails are opposite or together.
+///
+/// # Errors
+/// That of a zero direction between the rails.
+fn section_middle(
+    centre: Point3,
+    [rail1, rail2]: [Point3; 2],
+    chord: bool,
+) -> Result<Option<Point3>> {
+    let a = rail1 - centre;
+    let b = rail2 - centre;
+    let (aa, ab, bb) = (a.dot(a), a.dot(b), b.dot(b));
+    if !(aa * bb - ab * ab > EFF_ZERO * aa * bb) {
+        return Ok(None);
+    }
+    if chord {
+        return Ok(Some((rail1 + rail2) * 0.5));
+    }
+    let (rho, e1, e2, phi) = section_arc(a, b)?;
+    Ok(Some(
+        centre + e1 * (rho * det::cos(0.5 * phi)) + e2 * (rho * det::sin(0.5 * phi)),
+    ))
+}
+
+/// Whether `middle` lies in the part's material, off its boundary or on it, by one ray: `false`
+/// where the ray finds a void or none is found, which leaves the boundary to be asked.
+///
+/// # Errors
+/// [`SolidError::Unported`](crate::error::SolidError::Unported) and a cancellation from the ray.
+fn middle_in_material(
+    k: &Kernel,
+    body: &mut Brep,
+    cache: &BandCutCache,
+    middle: Point3,
+    zone: f64,
+) -> Result<bool> {
+    k.work_counters.add_band_middle_classified();
+    match cache.query.point_3d_classify(k, body, middle, zone, false) {
+        Ok(fast) => {
+            if fast.point_class() == PointClassType::Region {
+                if let Some(EntityRef::Region(region)) = fast.object() {
+                    return Ok(body.region(region)?.is_void() == 0);
+                }
+            }
+            Ok(false)
+        }
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(_) => Ok(false),
+    }
+}
+
 /// `sm_KeepsMaterialBehind`: whether the part keeps material behind the section of a
 /// convex blend at a station, the region between the section and the ball's centre
 /// `centre` (the ball's sector between the rails for a round, the triangle of the centre
@@ -378,15 +467,8 @@ fn keeps_material_behind(
 
     // Compute only the section's midpoint first: classifying `middle` answers wherever the
     // blend stays inside the part, avoiding Line/Ellipse NURB construction on safe stations.
-    let (arc_params, middle) = if chord {
-        (None, (rail1 + rail2) * 0.5)
-    } else {
-        let rho = aa.sqrt();
-        let e1 = a / rho;
-        let e2 = (b - a * (ab / aa)).unitize()?;
-        let phi = det::atan2(b.dot(e2), b.dot(e1));
-        let middle = centre + e1 * (rho * det::cos(0.5 * phi)) + e2 * (rho * det::sin(0.5 * phi));
-        (Some((rho, e1, e2, phi)), middle)
+    let Some(middle) = section_middle(centre, rails, chord)? else {
+        return Ok(true);
     };
     let zone = brep_zone_tol_3d(k, body, SmallTopoType::default());
     // The middle in the part's material keeps material, and so does a middle on the part's
@@ -395,18 +477,8 @@ fn keeps_material_behind(
     // the boundary fires a ray for the region; that ray, fired alone, gives the same region.
     // So a region in the material answers as the full classification would, on or off the
     // boundary; any other answer (a void, a failed ray) is judged by the full classification.
-    match cache.query.point_3d_classify(k, body, middle, zone, false) {
-        Ok(fast) => {
-            if fast.point_class() == PointClassType::Region {
-                if let Some(EntityRef::Region(region)) = fast.object() {
-                    if body.region(region)?.is_void() == 0 {
-                        return Ok(true);
-                    }
-                }
-            }
-        }
-        Err(e) if e.is_unported_or_cancelled() => return Err(e),
-        Err(_) => {}
+    if middle_in_material(k, body, cache, middle, zone)? {
+        return Ok(true);
     }
     let class = cache.query.point_3d_classify(k, body, middle, zone, true)?;
     if class.point_class() != PointClassType::Region {
@@ -440,7 +512,11 @@ fn keeps_material_behind(
     }
     // Build the exact section curve only when both the middle classification and plane
     // crossings leave the station undecided and face intersections must run.
-    let section = if let Some((rho, e1, e2, phi)) = arc_params {
+    let section = if chord {
+        let line = Line::create_line_segment(3, rail1, rail2, None)?;
+        Curve::from(line)
+    } else {
+        let (rho, e1, e2, phi) = section_arc(a, b)?;
         let circle = Ellipse::new_circle(
             k,
             centre,
@@ -454,9 +530,6 @@ fn keeps_material_behind(
             },
         )?;
         Curve::from(circle)
-    } else {
-        let line = Line::create_line_segment(3, rail1, rail2, None)?;
-        Curve::from(line)
     };
     let interval = section.natural_interval();
     let ends = body.tolerance();
@@ -2336,6 +2409,63 @@ impl SymmetricSection {
         let pts = self.sym.transform_section(self.p_mid, p, self.pts_mid)?;
         self.domains.contains([pts[1], pts[2]]).then_some(pts)
     }
+
+    /// The run between the edge's points `from` and `to` where every section keeps material, by
+    /// one of them: along a straight edge between flat faces the sections are one section moved,
+    /// so their middles lie on one segment, and where that meets none of the part's faces all of
+    /// it lies where one end does. `None` where that is not proved: each section is judged alone.
+    ///
+    /// # Errors
+    /// As [`middle_in_material`].
+    fn kept_run(
+        &self,
+        k: &Kernel,
+        body: &mut Brep,
+        cache: &BandCutCache,
+        [from, to]: [Point3; 2],
+        chord: bool,
+    ) -> Result<Option<KeptRun>> {
+        if !matches!(self.sym, SectionSymmetry::Translational) || cache.unseen {
+            return Ok(None);
+        }
+        let mut middles = [Point3::default(); 2];
+        for (middle, p) in middles.iter_mut().zip([from, to]) {
+            let Some([centre, rail1, rail2]) = self.at(p) else {
+                return Ok(None);
+            };
+            let Some(at) = section_middle(centre, [rail1, rail2], chord)? else {
+                return Ok(None);
+            };
+            *middle = at;
+        }
+        let zone = brep_zone_tol_3d(k, body, SmallTopoType::default());
+        // off a face by this much, the middle is not on it by any tolerance the ray would ask
+        let clear = 2.0 * zone.max(body.tolerance());
+        if !cache
+            .faces
+            .iter()
+            .all(|face| face.is_clear_of(middles, clear))
+        {
+            return Ok(None);
+        }
+        let [middle, _] = middles;
+        Ok(middle_in_material(k, body, cache, middle, zone)?.then_some(KeptRun { from, to }))
+    }
+}
+
+/// A run of a straight edge whose sections all keep material ([`SymmetricSection::kept_run`]).
+struct KeptRun {
+    from: Point3,
+    to: Point3,
+}
+
+impl KeptRun {
+    /// Whether the edge's point `p` lies in the run.
+    fn holds(&self, p: Point3) -> bool {
+        let run = self.to - self.from;
+        let s = (p - self.from).dot(run);
+        s >= 0.0 && s <= run.dot(run)
+    }
 }
 
 pub(crate) fn band_cuts_the_part_cached(
@@ -2484,6 +2614,18 @@ pub(crate) fn band_sections(
     };
     let sym_sec = SymmetricSection::try_new(k, target, cache, solver, &curve, &ivl, own)?;
 
+    let station = |j: usize| ivl.evaluate((j as f64 + 0.5) / STEPS as f64);
+    let kept_run = match &sym_sec {
+        Some(section) => {
+            let ends = [
+                curve.evaluate_point(k, station(0))?,
+                curve.evaluate_point(k, station(STEPS - 1))?,
+            ];
+            section.kept_run(k, target, cache, ends, chord)?
+        }
+        None => None,
+    };
+
     // each section: its parameter, plane crossings and section found near, and whether it keeps
     // material behind it (0), takes all of the part between the rails (1), or is not judged (2)
     let mut ts: Vec<f64> = Vec::new();
@@ -2493,7 +2635,7 @@ pub(crate) fn band_sections(
     let mut reaches: Vec<f64> = Vec::new();
     let mut near: Option<TsectPnt> = None;
     for j in 0..STEPS {
-        let t = ivl.evaluate((j as f64 + 0.5) / STEPS as f64);
+        let t = station(j);
         ts.push(t);
         let pv = curve.evaluate(k, t, 1, true, false)?;
         let (Some(&point), Some(&tangent)) = (pv.first(), pv.get(1)) else {
@@ -2512,15 +2654,16 @@ pub(crate) fn band_sections(
         let normal = tangent.unitize()?;
         let mut crossings = PlaneCrossings::new(point, normal);
         if let Some([centre, rail1, rail2]) = sym_sec.as_ref().and_then(|s| s.at(point)) {
-            let keeps_mat = keeps_material_behind(
-                k,
-                target,
-                cache,
-                centre,
-                [rail1, rail2],
-                chord,
-                &mut crossings,
-            )?;
+            let keeps_mat = kept_run.as_ref().is_some_and(|run| run.holds(point))
+                || keeps_material_behind(
+                    k,
+                    target,
+                    cache,
+                    centre,
+                    [rail1, rail2],
+                    chord,
+                    &mut crossings,
+                )?;
             all_crossings.push(crossings);
             nears.push(None);
             states.push(u8::from(!keeps_mat));

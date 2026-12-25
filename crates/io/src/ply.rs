@@ -323,13 +323,17 @@ impl Wanted {
 pub(crate) type Vertex = ([f64; 3], Option<[u8; 3]>);
 
 /// A PLY file's vertices, rows `keep` says to keep, and their count in the file. Faces are read
-/// into `faces` (a fan of triangles per face) when given.
+/// into `faces` when given: a fan of triangles per face, and for each face of more than three
+/// corners where its fan starts and how many triangles it has.
 struct Read {
     vertices: u64,
     bad_faces: usize,
 }
 
-fn walk(bytes: &[u8], keep: &mut dyn FnMut(u64) -> bool, on_vertex: &mut dyn FnMut(Vertex), mut faces: Option<&mut Vec<[u32; 3]>>) -> Result<Read> {
+/// The triangles of a file's faces, and the fans among them of faces with more than three corners.
+type Faces<'a> = (&'a mut Vec<[u32; 3]>, &'a mut Vec<(usize, usize)>);
+
+fn walk(bytes: &[u8], keep: &mut dyn FnMut(u64) -> bool, on_vertex: &mut dyn FnMut(Vertex), mut faces: Option<Faces<'_>>) -> Result<Read> {
     let h = header(bytes)?;
     let vertex = h.elements.iter().find(|e| e.name == "vertex").ok_or_else(|| invalid("no `vertex` element"))?;
     let w = Wanted::of(vertex);
@@ -432,12 +436,15 @@ fn walk(bytes: &[u8], keep: &mut dyn FnMut(u64) -> bool, on_vertex: &mut dyn FnM
                     let rgb = w.rgb.map(|c| c.map(|(i, t)| t.channel(v(i))));
                     on_vertex(([v(x), v(y), v(z)], rgb));
                 }
-            } else if wanted_faces && let Some(tris) = faces.as_deref_mut() {
+            } else if wanted_faces && let Some((tris, fans)) = faces.as_mut() {
                 let n = out.vertices;
                 let idx: Option<Vec<u32>> =
                     face.iter().map(|v| (*v >= 0.0 && *v < n as f64 && v.fract() == 0.0).then(|| u32::try_from(*v as u64).ok()).flatten()).collect();
                 match idx {
                     Some(p) if p.len() >= 3 => {
+                        if p.len() > 3 {
+                            fans.push((tris.len(), p.len() - 2));
+                        }
                         for k in 1..p.len() - 1 {
                             tris.push([p[0], p[k], p[k + 1]]);
                         }
@@ -456,6 +463,21 @@ fn walk(bytes: &[u8], keep: &mut dyn FnMut(u64) -> bool, on_vertex: &mut dyn FnM
     Ok(out)
 }
 
+/// The faces among `fans` (where each starts in `triangles`, and how many triangles it has) that a
+/// fan does not fill, a concave one such as an L, split into triangles inside their outlines.
+fn split_concave_faces(positions: &[Vec3], triangles: &mut [[u32; 3]], fans: &[(usize, usize)]) {
+    for &(start, count) in fans {
+        let Some(fan) = triangles.get_mut(start..start + count) else { continue };
+        let Some(&[first, second, _]) = fan.first() else { continue };
+        let face: Vec<u32> = [first, second].into_iter().chain(fan.iter().map(|t| t[2])).collect();
+        let corners: Vec<Vec3> = face.iter().filter_map(|i| positions.get(*i as usize).copied()).collect();
+        let Some(split) = crate::polygon::beyond_a_fan(&corners) else { continue };
+        for (to, places) in fan.iter_mut().zip(split) {
+            *to = places.map(|i| face.get(i).copied().unwrap_or(first));
+        }
+    }
+}
+
 /// How many vertices and faces a PLY file says it has (from its header alone).
 pub fn ply_counts(bytes: &[u8]) -> Result<(u64, u64)> {
     let h = header(bytes)?;
@@ -463,7 +485,7 @@ pub fn ply_counts(bytes: &[u8]) -> Result<(u64, u64)> {
     Ok((count("vertex"), count("face")))
 }
 
-/// A PLY file's faces as a mesh named `name` (a fan of triangles per face; colours, normals and
+/// A PLY file's faces as a mesh named `name` (each face split into triangles; colours, normals and
 /// texture coordinates are not read), with what could not be read.
 pub fn read_ply_mesh(bytes: &[u8], name: &str) -> Result<(Vec<MeshObject>, Vec<String>)> {
     let (vertices, faces) = ply_counts(bytes)?;
@@ -475,6 +497,9 @@ pub fn read_ply_mesh(bytes: &[u8], name: &str) -> Result<(Vec<MeshObject>, Vec<S
     }
     let mut positions: Vec<Vec3> = Vec::new();
     let mut triangles: Vec<[u32; 3]> = Vec::new();
+    // Each face of more than three corners: where its fan starts, and its length. The faces may
+    // come before the vertices, so concave ones are split once all of both are read.
+    let mut fans: Vec<(usize, usize)> = Vec::new();
     let mut finite = true;
     let r = walk(
         bytes,
@@ -483,7 +508,7 @@ pub fn read_ply_mesh(bytes: &[u8], name: &str) -> Result<(Vec<MeshObject>, Vec<S
             finite &= x.is_finite() && y.is_finite() && z.is_finite();
             positions.push(Vec3::new(x, y, z));
         },
-        Some(&mut triangles),
+        Some((&mut triangles, &mut fans)),
     )?;
     if !finite {
         return Err(invalid("a vertex is not a finite number"));
@@ -491,6 +516,7 @@ pub fn read_ply_mesh(bytes: &[u8], name: &str) -> Result<(Vec<MeshObject>, Vec<S
     if triangles.is_empty() {
         return Err(invalid("no face could be read"));
     }
+    split_concave_faces(&positions, &mut triangles, &fans);
     let mut warnings = Vec::new();
     if r.bad_faces > 0 {
         warnings.push(format!("{} face(s) could not be read and were left out", r.bad_faces));
@@ -560,6 +586,22 @@ mod tests {
         assert_eq!(v[3], ([0.0, 1.0, 0.0], Some([128, 128, 128])));
         let (mesh, _) = read_ply_mesh(src.as_bytes(), "Quad").unwrap();
         assert_eq!(mesh[0].triangles, [[0, 1, 2], [0, 2, 3]]);
+        // The same corners with one pushed in, from a corner that does not see the one opposite:
+        // the quad is cut along its other diagonal. Its faces may come before its vertices.
+        let (vertex, face) =
+            ("element vertex 4\nproperty float x\nproperty float y\nproperty float z\n", "element face 1\nproperty list uchar uint vertex_index\n");
+        let (points, corners) = ("4 0 0\n1 1 0\n0 4 0\n0 0 0\n", "4 0 1 2 3\n");
+        for (elements, rows) in [(format!("{vertex}{face}"), format!("{points}{corners}")), (format!("{face}{vertex}"), format!("{corners}{points}"))]
+        {
+            let src = format!("ply\nformat ascii 1.0\n{elements}end_header\n{rows}");
+            let (mesh, _) = read_ply_mesh(src.as_bytes(), "Dart").unwrap();
+            let mut triangles = mesh[0].triangles.clone();
+            for t in &mut triangles {
+                t.sort_unstable();
+            }
+            triangles.sort_unstable();
+            assert_eq!(triangles, [[0, 1, 3], [1, 2, 3]]);
+        }
         // Only points (as the glim maps are written): no colours, no faces.
         let points =
             "ply\nformat ascii 1.0\nelement vertex 2\nproperty float32 x\nproperty float32 y\nproperty float32 z\nend_header\n1 2 3\n4 5 6\n";

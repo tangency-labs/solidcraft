@@ -1,0 +1,1 @@
+boolean: a face raised and joined round a hole whose rim lies a little off the hole's wall keeps one edge there, instead of being refused (#32857)

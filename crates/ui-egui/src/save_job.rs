@@ -596,6 +596,15 @@ fn offer_container<T>(app: &mut SolveApp, r: &Result<T, String>) {
 
 /// Take up a finished save (`wait`: wait for a running one).
 pub fn tick(app: &mut SolveApp, wait: bool) {
+    take_up_saves(app, wait);
+    // `wait` is the app closing: the Also save as files of this save, or of one taken up just
+    // before, are written too, or they would end with the process.
+    if wait {
+        crate::also_export::finish(app);
+    }
+}
+
+fn take_up_saves(app: &mut SolveApp, wait: bool) {
     tick_host(app);
     let Some(saving) = app.saving.take() else { return };
     let command = saving.command;

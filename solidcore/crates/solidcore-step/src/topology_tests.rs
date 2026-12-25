@@ -875,6 +875,139 @@ fn quarter_rod(curveless: &[&str], alone: bool) -> p21::Exchange {
     w.file_with_uncertainty(&[item], TOL_Q)
 }
 
+/// A slice of a rod about z, radius `r`, from the angle `a` to the angle `b`: its bottom on z = 0,
+/// its top on the plane z = `h` + `m` x (an ellipse meets the wall there where `m` is not 0), its
+/// two flat sides through the axis. Its volume is `h r² (b − a) / 2 + m r³ (sin b − sin a) / 3`.
+fn rod_slice(r: f64, h: f64, m: f64, [a, b]: [f64; 2]) -> p21::Exchange {
+    let mut w = W::default();
+    let ([ca, sa], [cb, sb]) = ([det::cos(a), det::sin(a)], [det::cos(b), det::sin(b)]);
+    let at = |x: f64, y: f64, top: bool| [x, y, if top { h + m * x } else { 0.0 }];
+    let pts = [
+        at(0.0, 0.0, false),
+        at(r * ca, r * sa, false),
+        at(r * cb, r * sb, false),
+        at(0.0, 0.0, true),
+        at(r * ca, r * sa, true),
+        at(r * cb, r * sb, true),
+    ];
+    let v: Vec<(u64, V)> = pts.iter().map(|&p| (w.vertex(p), p)).collect();
+    let (o0, a0, b0, o1, a1, b1) = (v[0], v[1], v[2], v[3], v[4], v[5]);
+    let k = w.circle([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r);
+    let low = w.add(format!("EDGE_CURVE('',#{},#{},#{k},.T.)", a0.0, b0.0));
+    let slope = det::hypot(1.0, m);
+    let k = if m == 0.0 {
+        w.circle([0.0, 0.0, h], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r)
+    } else {
+        let f = w.axis([0.0, 0.0, h], [-m, 0.0, 1.0], [1.0, 0.0, m]);
+        w.add(format!("ELLIPSE('',#{f},{},{})", real(r * slope), real(r)))
+    };
+    let high = w.add(format!("EDGE_CURVE('',#{},#{},#{k},.T.)", a1.0, b1.0));
+    let mut line = |p: (u64, V), q: (u64, V)| w.line_edge(p, q, true, 1.0);
+    let (oa0, ob0, oa1, ob1) = (line(o0, a0), line(o0, b0), line(o1, a1), line(o1, b1));
+    let (oo, aa, bb) = (line(o0, o1), line(a0, a1), line(b0, b1));
+    let f = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let wall = w.add(format!("CYLINDRICAL_SURFACE('',#{f},{})", real(r)));
+    let faces = [
+        (wall, [(low, true), (bb, true), (high, false), (aa, false)].to_vec()),
+        (w.plane([0.0; 3], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]), [(ob0, true), (low, false), (oa0, false)].to_vec()),
+        (w.plane([0.0, 0.0, h], [-m, 0.0, 1.0], [1.0, 0.0, m]), [(oa1, true), (high, true), (ob1, false)].to_vec()),
+        (w.plane([0.0; 3], [sa, -ca, 0.0], [ca, sa, 0.0]), [(oa0, true), (aa, true), (oa1, false), (oo, false)].to_vec()),
+        (w.plane([0.0; 3], [-sb, cb, 0.0], [cb, sb, 0.0]), [(oo, true), (ob1, true), (bb, false), (ob0, false)].to_vec()),
+    ];
+    let faces: Vec<u64> = faces
+        .into_iter()
+        .map(|(surface, uses)| {
+            let oes: Vec<u64> = uses.into_iter().map(|(e, o)| w.oe(e, o)).collect();
+            let bound = w.bound(&oes, true, true);
+            w.face(&[bound], surface, true)
+        })
+        .collect();
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('rod slice',#{shell})"));
+    w.file_with_uncertainty(&[solid], 2e-5)
+}
+
+/// An arc whose ends lie a rounding past the quarter lines of its frame (the corner arc of a
+/// drafted extrusion, whose offset is a little more than a quarter turn) had a NURBS form of
+/// three quarters and its interval ended a rounding inside the first and the last: a trim cut
+/// there had two control points on one point, or its end knot and the quarter's for one, and the
+/// kernel's check refused the body ("Bad Knot Count", "Bad Repeated CPts", "Bad CurveCusp").
+/// Such an end is on the quarter line.
+#[test]
+fn an_arc_ending_a_rounding_past_its_quarter_lines_reads_valid() {
+    use std::f64::consts::FRAC_PI_2;
+    let (r, h) = (23.71, 38.93);
+    let mut wrong = Vec::new();
+    for m in [0.0, 0.3137] {
+        for past in [0.0, 1e-15, 3e-13, 1.6e-12, 4e-12, 1e-10, 1e-8, 1e-6] {
+            for ends in [[-past, FRAC_PI_2 + past], [0.0, FRAC_PI_2 + past], [-past, PI], [past, FRAC_PI_2 - past]] {
+                let case = format!("slope {m}, {past:e} past, {ends:?}");
+                let read = read_solids_with(&rod_slice(r, h, m, ends), &FoldedTrims);
+                let [s] = read.solids.as_slice() else {
+                    wrong.push(format!("{case}: {:?}", read.failures));
+                    continue;
+                };
+                let (body, _) = solidcore_ops::Body::from_record(&s.brep, false).unwrap();
+                let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+                if !report.is_valid() {
+                    wrong.push(format!("{case}: {}", report.text));
+                }
+                let [a, b] = ends;
+                let volume = h * r * r * (b - a) / 2.0 + m * r * r * r * (det::sin(b) - det::sin(a)) / 3.0;
+                let measured = body.volume(1e-9).unwrap();
+                if (measured - volume).abs() > 1e-7 * volume {
+                    wrong.push(format!("{case}: volume {measured}, not {volume}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// A drafted extrusion of a rounded rectangle, written and read back: the arcs of its far end are
+/// offsets of quarter arcs, a few 1e-12 rad more than a quarter turn. The section at height `z`
+/// is the rectangle and its corners' radius less `z tan(draft)`, so its area is quadratic in `z`
+/// and Simpson's rule gives the volume exactly.
+#[test]
+fn a_drafted_rounded_rectangle_reads_back_valid() {
+    use solidcore_ops::sweep::{Curve as Side, DraftCorner, extrude};
+    use std::f64::consts::FRAC_PI_2;
+    let (w, d, r, height, draft) = (163.37, 137.93, 17.83, 71.83, 3.867 * PI / 180.0);
+    let (x, y) = (w / 2.0 - r, d / 2.0 - r);
+    let mut profile = Vec::new();
+    // Each corner's centre and start angle; the line before it starts at the corner before's end.
+    let corners = [([x, -y], 3.0), ([x, y], 0.0), ([-x, y], 1.0), ([-x, -y], 2.0)];
+    let on = |[cx, cy]: [f64; 2], quarter: f64| {
+        let [ux, uy] = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]][quarter as usize % 4];
+        [cx + r * ux, cy + r * uy, 0.0]
+    };
+    for (i, &(c, q)) in corners.iter().enumerate() {
+        let (before, p) = corners[(i + 3) % 4];
+        profile.push(Side::Line { start: on(before, p + 1.0), end: on(c, q) });
+        profile.push(Side::Arc {
+            center: [c[0], c[1], 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: r,
+            start: q * FRAC_PI_2,
+            end: (q + 1.0) * FRAC_PI_2,
+        });
+    }
+    let made = extrude(&profile, [0.0, 0.0, 1.0], height, draft, DraftCorner::Curvature, true).unwrap();
+    let text = crate::write::product::solidcore_bodies(&[("drafted", &made)], &Default::default()).unwrap();
+    let s = one_solid(&p21::parse(&text).unwrap());
+    let (body, _) = solidcore_ops::Body::from_record(&s.brep, false).unwrap();
+    let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let area = |z: f64| {
+        let off = z * det::tan(draft);
+        (w - 2.0 * off) * (d - 2.0 * off) - (4.0 - PI) * (r - off) * (r - off)
+    };
+    let volume = height / 6.0 * (area(0.0) + 4.0 * area(height / 2.0) + area(height));
+    let measured = body.volume(1e-9).unwrap();
+    assert!((measured - volume).abs() < 1e-7 * volume, "{measured}, not {volume}");
+}
+
 /// The edge of `b` between the points `p` and `q`, and the largest distance from its curve, at
 /// 65 points along it, to the curve `on` gives the distance to.
 fn edge_off(b: &Brep, p: V, q: V, on: impl Fn(V) -> f64) -> (f64, f64) {

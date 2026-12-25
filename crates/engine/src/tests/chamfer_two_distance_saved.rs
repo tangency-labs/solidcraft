@@ -214,6 +214,33 @@ fn chamfers_running_on_past_a_step_refused_by_0_69_0_build_when_opened() {
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
 }
 
+/// `variable-round-over-hole-refused-0.69.0.sc`, saved by the 0.69.0 release CLI (#29652): a
+/// 60 x 40 x 25 block with an upright hole 10 deep, its left top edge rounded 1.5 at the ends and
+/// 3 half way. The hole was made with radius 0.5, clear of the round, and then with radius 2,
+/// where the round runs over its rim 2 from the edge. 0.69.0 refused the round there.
+///
+/// The block with its hole holds 60 * 40 * 25 - 40 pi. The round takes 44.982999 off a whole
+/// block, of which 0.085826 lies in the hole: its balls' union, integrated in solidcore-ops'
+/// `a_variable_round_with_a_corner_in_its_law_runs_over_a_hole`. The design opens as saved, the
+/// note says that the block came out differently, and Undo shows it with its round.
+#[test]
+fn a_variable_round_over_a_hole_refused_by_0_69_0_builds_when_opened() {
+    let whole = 60_000.0 - 40.0 * PI;
+    let removed = 44.982_999 - 0.085_826;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/variable-round-over-hole-refused-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((volume(&mut opened) - whole).abs() < 1e-6, "shown as 0.69.0 saved it: {}", volume(&mut opened));
+    assert!(opened.model.results.iter().any(|r| r.error.is_some()), "0.69.0 refused the round");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Part came out differently"), "{said}");
+    assert!((volume(&mut opened) - whole).abs() < 1e-6, "kept as saved: {}", volume(&mut opened));
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    let took = whole - volume(&mut opened);
+    assert!((took - removed).abs() < 1e-4 * removed, "the round took {took}, not {removed}");
+}
+
 /// The design of `chamfered-hole-cones-0.67.1.sc`: a 40 x 40 x 10 plate with an upright hole of
 /// radius 5, its top rim chamfered 1 (a cone), then the edge between that cone and the hole's
 /// wall chamfered 0.3 (a second cone).

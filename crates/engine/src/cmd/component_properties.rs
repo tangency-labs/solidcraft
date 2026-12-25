@@ -494,8 +494,9 @@ pub(super) fn physical_override(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(bad(
                     cmd,
                     format!(
-                        "`mass` must be above 0 and at most {}, and `com` and `inertia` usable numbers, with the inertia's first three above 0",
-                        PhysicalOverride::MAX_MASS
+                        "`mass` must be above 0 and at most {}, and `com` and `inertia` usable numbers of at most {} either way, with the inertia's first three above 0",
+                        PhysicalOverride::MAX_MASS,
+                        solidcraft_doc::format::MAX_REAL
                     ),
                 ));
             }

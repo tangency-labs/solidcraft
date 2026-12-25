@@ -327,13 +327,30 @@ fn reexpress(s: &mut Session) {
 fn reexpress_studies(s: &mut Session) {
     let changed = reexpressed_studies(&s.doc);
     if !changed.is_empty() {
-        let doc = s.doc_mut();
-        for (si, ki, points) in changed {
-            if let Some(key) = doc.assembly.studies.get_mut(si).and_then(|m| m.keys.get_mut(ki)) {
-                key.points = points;
-            }
+        set_reexpressed_studies(s.doc_mut(), changed);
+    }
+}
+
+/// Store the key points [`reexpressed_studies`] worked out.
+fn set_reexpressed_studies(doc: &mut Document, changed: Vec<(usize, usize, Vec<(f64, f64)>)>) {
+    for (si, ki, points) in changed {
+        if let Some(key) = doc.assembly.studies.get_mut(si).and_then(|m| m.keys.get_mut(ki)) {
+            key.points = points;
         }
     }
+}
+
+/// [`reexpress`] and then [`recouple`], done to `doc` itself, a design no session holds: each
+/// stores what the session's would.
+fn reexpress_and_recouple(doc: &mut Document, st: &ModelState) {
+    let changed = reexpressed(doc, st);
+    set_reexpressed(doc, changed);
+    let changed = reexpressed_studies(doc);
+    set_reexpressed_studies(doc, changed);
+    let changed = recoupled(doc, st);
+    set_recoupled(doc, changed);
+    let offsets = relinked_offsets(doc);
+    set_relinked_offsets(doc, offsets);
 }
 
 fn reexpressed_studies(doc: &Document) -> Vec<(usize, usize, Vec<(f64, f64)>)> {
@@ -402,11 +419,15 @@ fn recouple(s: &mut Session) {
     }
     let offsets = relinked_offsets(&s.doc);
     if !offsets.is_empty() {
-        let doc = s.doc_mut();
-        for (i, o) in offsets {
-            if let Some(l) = doc.assembly.links.get_mut(i) {
-                l.offset = o;
-            }
+        set_relinked_offsets(s.doc_mut(), offsets);
+    }
+}
+
+/// Store the offsets [`relinked_offsets`] worked out.
+fn set_relinked_offsets(doc: &mut Document, offsets: Vec<(usize, f64)>) {
+    for (i, o) in offsets {
+        if let Some(l) = doc.assembly.links.get_mut(i) {
+            l.offset = o;
         }
     }
 }
@@ -3860,13 +3881,20 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
         Err(_) => joints::Reached::default(),
     };
     // (Not while an axis is turned as well: each joint would trade the point against the turn.)
+    let mut placed = None;
     if let Some(stop) = stopped_by_contact.as_ref().filter(|_| axis.is_none()) {
-        let (went, ran) = reach_on_past_a_contact(s, &asked, stop, &reached, bool_(p, "continuous") == Some(true), &frame);
+        let (went, ran, solved) = reach_on_past_a_contact(s, &asked, stop, &reached, bool_(p, "continuous") == Some(true), &frame);
         seeded.extend(went);
         stopped_by_budget = ran.or(stopped_by_budget);
+        placed = solved;
     }
-    // Loops closed again from there, and where it ended up.
-    let sol = resolve_uncaptured(s, response_analysis(p));
+    // Loops closed again from there, and where it ended up. Where the step past a contact solved
+    // the design for its placements and left it as it was, this solve is that one again: the same
+    // solve of the same design.
+    let sol = match placed.filter(|_| response_analysis(p) == joints::Analysis::Placement) {
+        Some(sol) => sol,
+        None => resolve_uncaptured(s, response_analysis(p)),
+    };
     // That solve placed every occurrence for this model: the refresh after the command keeps it.
     s.joints_placed();
     let mut pending = std::mem::take(&mut s.pending_joint_bases);
@@ -3951,7 +3979,8 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
 /// as the first reach was, and a move that leaves the point further away, or that cannot be checked
 /// for contact, is not taken; past a contact check's budget they go as far as it allows. `frame`: a
 /// frame of a drag, solved at a frame's effort; `checks`: what is left of the reach's `frame_checks`.
-/// Returns the joints that went on, and the budget that stopped them short, if one did.
+/// Returns the joints that went on, the budget that stopped them short, if one did, and the
+/// placement solve it starts with where that solve and all after it left the design as it was.
 fn reach_on_past_a_contact(
     s: &mut Session,
     asked: &joints::Reach,
@@ -3959,7 +3988,7 @@ fn reach_on_past_a_contact(
     reached: &joints::Reached,
     frame: bool,
     checks: &FrameChecks,
-) -> (Vec<u64>, Option<BudgetStop>) {
+) -> (Vec<u64>, Option<BudgetStop>, Option<joints::Solution>) {
     let miss = |s: &Session| {
         let placed = if asked.path.is_empty() { None } else { s.doc.path_placement(&asked.path).map(|(_, m)| m) };
         solidcraft_doc::apply_point(&placed.unwrap_or_else(|| joints::occurrence_world(&s.doc, asked.occurrence)), asked.point).dist(asked.to)
@@ -3967,8 +3996,8 @@ fn reach_on_past_a_contact(
     // Where every copy of the two is, with all that is inside it: a set may hold a subassembly, and a
     // joint inside it moves part of what touches.
     let touching: BTreeSet<u64> = s.doc.occurrences.iter().filter(|o| o.name == stop.a || o.name == stop.b).map(|o| o.id).collect();
-    let stands = |s: &Session| -> Vec<solidcraft_doc::Mat> {
-        s.doc.placements().into_iter().filter(|(_, path, _)| path.iter().any(|id| touching.contains(id))).map(|(_, _, at)| at).collect()
+    let stands = |doc: &Document| -> Vec<solidcraft_doc::Mat> {
+        doc.placements().into_iter().filter(|(_, path, _)| path.iter().any(|id| touching.contains(id))).map(|(_, _, at)| at).collect()
     };
     let reach = |s: &Session, joints: BTreeSet<u64>, frame: bool| {
         let r = joints::Reach {
@@ -3987,8 +4016,12 @@ fn reach_on_past_a_contact(
         };
         found.map(|found| found.values).unwrap_or_default()
     };
-    resolve_uncaptured(s, joints::Analysis::Placement);
-    let before = stands(s);
+    let (revision, design) = (s.doc_revision(), std::sync::Arc::as_ptr(&s.doc));
+    let placed = resolve_uncaptured(s, joints::Analysis::Placement);
+    // Where nothing has written to the design since, neither that solve nor what follows, the
+    // design is the one it solved: solved again, it gives that solve and writes nothing.
+    let unchanged = move |s: &Session| (s.doc_revision() == revision && std::ptr::eq(std::sync::Arc::as_ptr(&s.doc), design)).then_some(placed);
+    let before = stands(&s.doc);
     let (mut free, mut tried) = (BTreeSet::new(), BTreeSet::new());
     for joint in reached.values.keys().copied() {
         // (One that followed another's move, in a closed loop, moves what that one does.)
@@ -3997,10 +4030,7 @@ fn reach_on_past_a_contact(
         }
         let alone = reach(s, BTreeSet::from([joint]), true);
         tried.extend(alone.keys().copied());
-        let mut there = s.scratch();
-        set_values(&mut there, &alone);
-        resolve_uncaptured(&mut there, joints::Analysis::Placement);
-        let after = stands(&there);
+        let after = stands(&placed_with_values(s, &alone));
         let still = before.len() == after.len()
             && before.iter().flatten().flatten().zip(after.iter().flatten().flatten()).all(|(x, y)| (x - y).abs() <= 1e-9);
         if still && !alone.is_empty() {
@@ -4008,11 +4038,11 @@ fn reach_on_past_a_contact(
         }
     }
     if free.is_empty() {
-        return (Vec::new(), None);
+        return (Vec::new(), None, unchanged(s));
     }
     let want: Vec<(u64, Vec<f64>)> = reach(s, free, frame).into_iter().collect();
     if want.is_empty() {
-        return (Vec::new(), None);
+        return (Vec::new(), None, unchanged(s));
     }
     let (from, was) = (miss(s), s.doc.clone());
     let driven = super::motion::drive_with_contact_to_budget(s, &want, &BTreeSet::new(), checks);
@@ -4022,18 +4052,36 @@ fn reach_on_past_a_contact(
         // Back to the whole design as it was, which the drive before found clear.
         s.doc = was;
         s.doc_mut();
-        return (Vec::new(), None);
+        return (Vec::new(), None, None);
     }
-    (want.into_iter().map(|(joint, _)| joint).collect(), ran)
+    (want.into_iter().map(|(joint, _)| joint).collect(), ran, None)
 }
 
-/// Stores `values` in the joints they are of, unsolved.
-fn set_values(s: &mut Session, values: &BTreeMap<u64, Vec<f64>>) {
-    for j in &mut s.doc_mut().assembly.joints {
+/// The design of `s` with `values` stored in the joints they are of, unsolved, then placed by the
+/// solve [`resolve_uncaptured`] makes, worked out on one copy of the design alone. A copy of the
+/// session copied its design once to store the values and again to write the solve's placements,
+/// and only its design was read after: the expressions, couplings, solve and writes here are the
+/// same steps on the same design and model, and what the session's own do besides (its revision,
+/// the parts moved, shown views) moves no part.
+fn placed_with_values(s: &Session, values: &BTreeMap<u64, Vec<f64>>) -> Document {
+    let st = s.model.state();
+    let mut doc = (*s.doc).clone();
+    #[cfg(test)]
+    crate::tests::doc_copies::record();
+    for j in &mut doc.assembly.joints {
         if let Some(q) = values.get(&j.id) {
             j.values.clone_from(q);
         }
     }
+    reexpress_and_recouple(&mut doc, &st);
+    #[cfg(test)]
+    solve_counts::record(joints::Analysis::Placement);
+    let sol = joints::solve_holding_with_analysis(&doc, &st, &joints::Held::new(), joints::Analysis::Placement);
+    // As `apply_solution`, which writes nothing for a solve that places nothing.
+    if !sol.world.is_empty() || !sol.placed.is_empty() {
+        doc.apply_joint_solution(&sol);
+    }
+    doc
 }
 
 /// One of `joint.reach`'s `from`: a joint and the values it starts from (joint.list's units),

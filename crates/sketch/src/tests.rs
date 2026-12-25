@@ -1062,6 +1062,19 @@ fn removal_and_references() {
 }
 
 #[test]
+fn a_point_past_the_range_of_a_sketch_is_refused_with_the_range() {
+    let mut sk = Sketch::new();
+    let before = sk.points.len();
+    // A point a long way off, such as the centre of a nearly straight arc, names where it is and
+    // how far a sketch reaches, not just the numbers.
+    let e = sk.add_point(v(5.0, 2.5e9), None).unwrap_err().to_string();
+    assert!(e.contains("[5.0, 2500000000.0]") && e.contains("outside the range of a sketch (+-1000000000 mm)"), "{e}");
+    let e = sk.add_point(v(f64::NAN, 0.0), None).unwrap_err().to_string();
+    assert!(e.contains("finite"), "{e}");
+    assert_eq!(sk.points.len(), before);
+}
+
+#[test]
 fn hostile_values_rejected() {
     let mut sk = Sketch::new();
     assert!(sk.add_point(v(f64::NAN, 0.0), None).is_err());
@@ -2123,7 +2136,8 @@ fn turn_mirrored_lines(n: usize) -> std::time::Duration {
             *value = 60f64.to_radians();
         }
     }
-    let t = std::time::Instant::now();
+    // CPU time: other tests running beside this one stretch wall-clock time, not this.
+    let t = solidcraft_testkit::CpuClock::start();
     let rep = solve_after_value_edit(&mut sk, &old);
     let took = t.elapsed();
     assert!(rep.ok(), "{rep:?}");
@@ -2138,10 +2152,11 @@ fn turn_mirrored_lines(n: usize) -> std::time::Duration {
 }
 
 /// Turning many mirrored sources at once costs about the same per symmetry at any count: eight
-/// times the symmetries take well under 32 times as long.
+/// times the symmetries take well under 32 times as long. The best of ten: beside the whole suite's
+/// other tests the best of three was once 33 times, on a machine where it is 8 times.
 #[test]
 fn many_line_symmetries_solve_in_linear_time() {
-    let best = |n: usize| (0..3).map(|_| turn_mirrored_lines(n)).min().unwrap_or_default();
+    let best = |n: usize| (0..10).map(|_| turn_mirrored_lines(n)).min().unwrap_or_default();
     let small = best(40).max(std::time::Duration::from_millis(1));
     let large = best(320);
     eprintln!("line symmetries: 40 in {small:?}, 320 in {large:?}");
