@@ -175,7 +175,7 @@ mod tests {
             [-4.12517631682163, -14.787838752399995],
         ];
         let at = |i: usize| Vec2::new(corners[i % 6][0], corners[i % 6][1]);
-        let outer = Loop2 { segs: (0..6).map(|i| Seg2::Line { start: at(i), end: at(i + 1) }).collect() };
+        let outer = Loop2 { segs: (0..6).map(|i| Seg2::Line { a: at(i), b: at(i + 1) }).collect() };
         let plane = Plane { origin: v(0.0, 0.0, -9.370544855661388), ..Plane::XY };
         let prism = crate::extrude(&plane, &[Region2 { outer, holes: vec![] }], 0.0, 4.352245072170822).unwrap().remove(0);
         let [x, y, z] = [-9.134874684420163, -0.981397064132512, 9.419634131287669];
