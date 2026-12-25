@@ -1,0 +1,1 @@
+boolean: a bar's side face whose circle with a ball runs a hair outside the face's upright edge is cut where the arc meets that edge, so an Intersect of the bar with a ball a hair past its corners rounds the corners off, where it kept the whole bar or was refused (#40411)

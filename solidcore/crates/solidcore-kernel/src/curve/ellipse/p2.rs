@@ -2251,6 +2251,7 @@ impl Ellipse {
             if let ([touch], [t0, t1]) = (&mut line_params[..], &intersect(0.0)?[..]) {
                 // a touch where upstream crosses twice: at a curve's end on that stretch
                 *touch = self.touch_at_an_end(
+                    k,
                     interval,
                     line,
                     other_interval,
@@ -2481,11 +2482,20 @@ impl Ellipse {
     /// that starts on the line inside the stretch then touches it at its start, not a
     /// point further along it.
     ///
+    /// The touch is a point of both curves, so an end counts only where it lies on the
+    /// other curve too: an arc end within the line's own piece (to `near` along it), a line
+    /// end within `near` of the arc over `interval`. A face's circle can be cut where it
+    /// crosses the line, and the arc from that crossing then leaves the stretch at once:
+    /// its end is the one point the two share. The line's own end on the stretch (a corner
+    /// of the face) lies off that arc, and the arc's drop found no point of it there, so
+    /// the touch, and with it the arc's meeting with the line, was lost.
+    ///
     /// # Errors
     ///
-    /// The arc's evaluation.
+    /// The arc's evaluation; an unported path or a stop of the arc's point solve.
     fn touch_at_an_end(
         &self,
+        k: &Kernel,
         interval: &Extent1d,
         line: &Line,
         line_interval: &Extent1d,
@@ -2497,23 +2507,55 @@ impl Ellipse {
         let length_sq = vector.length_squared();
         let length = vector.length();
         let [lo, hi] = crossings;
+        let along = |p: Point3| (p - point).dot(vector) / length_sq;
+        // `s` lies within `near` of the parameters from `a` to `b`, along the line
+        let within = |s: f64, a: f64, b: f64| (a - s) * length <= near && (s - b) * length <= near;
+        let line_ends = [line_interval.min(), line_interval.max()].map(|t| line.evaluate_point(t));
+        let [l0, l1] = line_ends.map(along);
         let mut ends = Vec::with_capacity(4);
         for t in [interval.min(), interval.max()] {
             let p = self.base.evaluate_point(t)?;
-            let s = (p - point).dot(vector) / length_sq;
-            if p.distance(point + s * vector) <= near {
+            let s = along(p);
+            if p.distance(point + s * vector) <= near && within(s, min2(l0, l1), max2(l0, l1)) {
                 ends.push(s);
             }
         }
-        for t in [line_interval.min(), line_interval.max()] {
-            ends.push((line.evaluate_point(t) - point).dot(vector) / length_sq);
+        for (q, s) in line_ends.into_iter().zip([l0, l1]) {
+            if within(s, lo, hi) && self.passes_within(k, interval, q, near)? {
+                ends.push(s);
+            }
         }
-        let on_stretch = |s: f64| (lo - s) * length <= near && (s - hi) * length <= near;
         Ok(ends
             .into_iter()
-            .filter(|&s| on_stretch(s))
+            .filter(|&s| within(s, lo, hi))
             .min_by(|a, b| (a - midpoint).abs().total_cmp(&(b - midpoint).abs()))
             .unwrap_or(midpoint))
+    }
+
+    /// Whether this ellipse over `interval` passes within `tol` of `point`, by the point
+    /// solve [`Ellipse::intersect_with_line`] drops its candidates with. A solve that fails
+    /// otherwise than by an unported path or a stop proves nothing, and reads as yes: the
+    /// caller's own drop of the point then decides, as it did.
+    ///
+    /// # Errors
+    ///
+    /// An unported path or a stop of the point solve.
+    fn passes_within(
+        &self,
+        k: &Kernel,
+        interval: &Extent1d,
+        point: Point3,
+        tol: f64,
+    ) -> Result<bool> {
+        match ellipse_global_point_solve::<()>(k, self, interval, point, tol) {
+            Ok(found) => Ok(!found.is_empty()),
+            Err(
+                e @ (SolidError::Unported { .. }
+                | SolidError::Cancelled { .. }
+                | SolidError::OutOfFuel { .. }),
+            ) => Err(e),
+            Err(_) => Ok(true),
+        }
     }
 
     /// Whether the point at `t` on this ellipse lies within `tol` of the ellipse point
@@ -4380,6 +4422,57 @@ mod tests {
         };
         let p = a.base().evaluate_point(sol.start.parameters[0]).unwrap();
         assert!(p.distance(x) < 1e-6, "{p:?} vs {x:?}");
+    }
+
+    /// #40411: a circle of radius 10 cut at a crossing with a line in its plane δ = 5e-6
+    /// inside it (crossings at `±s`, `s = √(20δ − δ²)`, 0.01 either side of the chord's
+    /// midpoint), and a line that ends at that midpoint. The arc from the right crossing away
+    /// from the stretch (0° to the crossing) and the line from the midpoint to x = 20 both
+    /// have an end on the stretch, the line's at its middle; the only point the two share is
+    /// the arc's end, the crossing, so they touch there. At the line's end, 0.01 from the
+    /// arc, the touch was no point of the arc, and the two met nowhere. The same mirrored:
+    /// the arc from the left crossing to 180°, and the line from x = -20 to the midpoint.
+    #[test]
+    fn an_arc_cut_at_a_crossing_touches_a_line_that_ends_on_the_stretch_at_the_crossing() {
+        let k = kernel();
+        let (c, delta) = (Vec3::new(1.0, 2.0, 3.0), 5e-6_f64);
+        let s = (2.0 * 10.0 * delta - delta * delta).sqrt();
+        let off = det::asin(s / 10.0).to_degrees();
+        let at = |x: f64| c + Vec3::new(x, 10.0 - delta, 0.0);
+        for (arc, line, x) in [
+            (
+                circle(&k, 0.0, 90.0 - off, 10.0, false),
+                Line::from_points(at(0.0), at(20.0), 3),
+                at(s),
+            ),
+            (
+                circle(&k, 90.0 + off, 180.0, 10.0, false),
+                Line::from_points(at(-20.0), at(0.0), 3),
+                at(-s),
+            ),
+        ] {
+            let r = arc
+                .intersect_with_line::<i64>(
+                    &k,
+                    &arc.base().natural_interval(),
+                    &line,
+                    &line.natural_interval(),
+                    1e-5,
+                    1e-5,
+                    None,
+                    None,
+                )
+                .expect("arc");
+            let [sol] = r.solutions.as_slice() else {
+                panic!("{x:?}: one solution expected, {}", r.solutions.len());
+            };
+            let p = arc.base().evaluate_point(sol.start.parameters[0]).unwrap();
+            let q = line.evaluate_point(sol.start.parameters[1]);
+            assert!(
+                p.distance(x) < 1e-6 && q.distance(x) < 1e-6,
+                "{p:?} {q:?} vs {x:?}"
+            );
+        }
     }
 
     #[test]
