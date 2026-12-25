@@ -226,7 +226,13 @@ pub(super) fn describe_field(
                 _ => false,
             }
         }
-        (Kind::Text { directory: true, .. }, Input::Text(text)) if !cfg!(target_arch = "wasm32") && app.services.pick_folder.is_some() => {
+        (Kind::Text { directory, .. }, Input::Text(text))
+            if !cfg!(target_arch = "wasm32")
+                && ((*directory && app.services.pick_folder.is_some())
+                    || field
+                        .file_dialog
+                        .is_some_and(|save| if save { app.services.pick_save.is_some() } else { app.services.pick_file.is_some() })) =>
+        {
             let before = text.clone();
             let action_target = format!("plugin_dialog:browse:{}", field.key);
             show(

@@ -1363,7 +1363,7 @@ fn plugin_log_messages_accumulate_with_levels_and_appear_in_run_result() {
 fn file_scopes_require_separate_read_and_write_approvals() {
     let folder = solidcraft_io::vfs::temp_dir().join("sc-readonly-grant-18793");
     let approved = vec![FileGrant { name: "data".into(), folder: folder.clone(), read: true, write: false }];
-    let manifest = vec![craft_plugin::FilePermission { name: "data".into(), read: true, write: false }];
+    let manifest = vec![craft_plugin::FilePermission { optional: false, purpose: None, name: "data".into(), read: true, write: false }];
     assert_eq!(approved_file_folders(&approved, &manifest, false), vec![folder.clone()]);
     assert!(approved_file_folders(&approved, &manifest, true).is_empty());
 
@@ -2634,6 +2634,28 @@ mod native {
     }
 
     #[test]
+    fn optional_folder_listener_reports_failure_without_granting_a_folder() {
+        let fixture = panel_fixture();
+        let path = fixture.0.join("sample/plugin.json");
+        let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        manifest["capabilities"] = json!(["commands@0.2", "deferred-folders@0.1", "design@0.1", "ui@0.1"]);
+        manifest["runtime"]["permissions"]["files"] =
+            json!([{"name":"project","read":true,"optional":true,"purpose":"Reads the parts of the lesson"}]);
+        manifest["runtime"]["listeners"] = json!([{"entry":"make","on":["design.changed"]}]);
+        std::fs::write(path, manifest.to_string()).unwrap();
+        std::fs::write(fixture.0.join("sample/plugin.wasm"), file_component(false)).unwrap();
+        let mut session = Session::default();
+        fixture.install(&mut session, json!({}));
+        sync_panels(&mut session);
+        session.plugin_state.listener_open_plugins = Some(BTreeSet::from(["sample".into()]));
+        session.execute("solid.box", &json!({"length":1,"width":2,"height":3})).unwrap();
+        let token = session.design_token();
+        design_changed(&mut session, Some(token));
+        assert!(session.plugin_state.listener_failures.contains_key("sample"));
+        assert!(session.plugin_state.grants["sample"].folders.is_empty());
+    }
+
+    #[test]
     fn panel_event_shaped_entry_params_remain_ordinary_inputs() {
         let fixture = panel_fixture();
         let mut session = Session::default();
@@ -3243,6 +3265,23 @@ mod native {
         let long = Limits { fuel: u64::MAX, memory_mib: 256, deadline_ms: 600_000, stack_kib: None, ..Limits::default() };
         assert_eq!(workspace_hook_limits(&long, HostLimits::default()).deadline_ms, 1000);
         assert_eq!(workspace_hook_limits(&Limits { deadline_ms: 50, ..long }, HostLimits::default()).deadline_ms, 50);
+    }
+
+    #[test]
+    fn optional_folder_programmatic_and_background_runs_return_permission_errors() {
+        for background in [false, true] {
+            let f = Fixture::new("");
+            let mut m = manifest();
+            m["capabilities"] = json!(["commands@0.1", "deferred-folders@0.1"]);
+            m["runtime"]["permissions"] = json!({"files":[{"name":"project","read":true,"optional":true,"purpose":"Reads the parts of the lesson"}]});
+            std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+            std::fs::write(f.0.join("sample/plugin.wasm"), file_component(false)).unwrap();
+            let package = read_package(&f.path()).unwrap();
+            let mut session = Session::default();
+            let error = run_package(&mut session, package, "make", &json!({}), None, background).unwrap_err();
+            assert!(matches!(error.host_error(), Some(HostError::PermissionDenied { permission }) if permission == "files.read:project"), "{error}");
+            assert!(session.plugin_state.grants.is_empty());
+        }
     }
 
     #[test]
@@ -3890,6 +3929,7 @@ mod native {
             approval: approval.as_str().unwrap().into(),
             entry: "make".into(),
             folders: Vec::new(),
+            files: Vec::new(),
         });
         assert!(!prepared.is_current(&s), "changed folder consent invalidates the worker's execution context");
         s.plugin_state.user.dialog_folders = None;
@@ -6670,6 +6710,7 @@ mod importers {
             approval: package.approval,
             entry: "convert".into(),
             folders: vec![FileGrant { name: "library".into(), folder: folders::directory(&library).unwrap(), read: true, write: false }],
+            files: Vec::new(),
         });
         session.execute("file.import", &json!({"path":file,"options":options})).unwrap();
         assert_eq!(user_storage::load(&root.join("settings"), "smp").unwrap()["hinge"], json!(42));
@@ -6841,6 +6882,7 @@ mod importers {
             approval: package.approval,
             entry: "convert".into(),
             folders: vec![FileGrant { name: "library".into(), folder: library, read: true, write: false }],
+            files: Vec::new(),
         });
         assert!(import_file(&mut s, &importer, &file, &params).is_ok());
         assert!(s.plugin_state.user.dialog_folders.is_none() && s.plugin_state.grants.is_empty());
@@ -8502,6 +8544,62 @@ fn background(px: ScPixel) -> vec4<f32> { return sc.top; }
     }
 
     #[test]
+    fn installed_folder_approvals_can_be_replaced_and_removed_without_reinstalling() {
+        let (mut s, root) = session("edit-approvals");
+        let archive = requested_package(&root);
+        s.execute("plugin.install", &json!({"path":archive})).unwrap();
+        let path = root.join("plugins/sample");
+        let package = read_package(&path.to_string_lossy()).unwrap();
+        let params =
+            json!({"path":path,"approval":package.approval,"approve":{"folders":[{"name":"project","path":root,"read":true,"write":false}]}});
+        s.execute("plugin.approve", &params).unwrap();
+        let previous = s.plugin_state.grants["sample"].clone();
+        assert_eq!(previous.folders.len(), 1);
+        let mut stale = params.clone();
+        stale["approval"] = json!("stale");
+        assert!(s.execute("plugin.approve", &stale).is_err());
+        assert_eq!(s.plugin_state.grants["sample"], previous);
+        let mut invalid = params.clone();
+        invalid["approve"]["folders"][0]["name"] = json!("unrequested");
+        assert!(s.execute("plugin.approve", &invalid).is_err());
+        assert_eq!(s.plugin_state.grants["sample"], previous);
+        let mut cleared = params;
+        cleared["approve"] = json!({});
+        s.execute("plugin.approve", &cleared).unwrap();
+        assert!(s.plugin_state.grants["sample"].folders.is_empty());
+        assert_eq!(read_package(&path.to_string_lossy()).unwrap().approval, package.approval);
+    }
+
+    #[test]
+    fn approval_edits_refuse_a_changed_or_revoked_baseline() {
+        let (mut s, root) = session("approval-baseline");
+        s.plugin_state.stored = Some(Default::default());
+        let archive = requested_package(&root);
+        s.execute(
+            "plugin.install",
+            &json!({"path":archive,"approve":{"command_groups":["file"],"folders":[{"name":"project","path":root,"read":true}]}}),
+        )
+        .unwrap();
+        let path = root.join("plugins/sample");
+        let package = read_package(&path.to_string_lossy()).unwrap();
+        let before = s.plugin_state.grants["sample"].clone();
+        let mut params = json!({"path":path,"approval":package.approval,"expected":{"grants":before},
+            "approve":{"command_groups":["file"],"folders":[{"name":"project","path":root,"read":true}]}});
+        let mut narrowed = before.clone();
+        narrowed.command_groups.clear();
+        narrowed.folders.clear();
+        grant_store::write(&root.join("plugins"), "sample", &narrowed).unwrap();
+        assert!(s.execute("plugin.approve", &params).is_err());
+        assert_eq!(grant_store::read_all(&root.join("plugins"))["sample"], narrowed);
+        grant_store::delete(&root.join("plugins"), "sample").unwrap();
+        assert!(s.execute("plugin.approve", &params).is_err());
+        assert!(!grant_store::read_all(&root.join("plugins")).contains_key("sample"));
+        params["expected"]["grants"] = Value::Null;
+        s.execute("plugin.approve", &params).unwrap();
+        assert_eq!(s.plugin_state.grants["sample"].folders.len(), 1);
+    }
+
+    #[test]
     fn install_approvals_are_validated_before_writing_and_dry_run_never_stores_them() {
         let (mut s, root) = session("approval");
         let path = requested_package(&root);
@@ -9227,7 +9325,13 @@ fn annotated_folders_need_bound_ui_consent_or_a_current_read_approval() {
     let params = json!({"use_library":true,"library":library});
     assert!(folders::for_entry(&s, &package, "make", &params, None).is_err(), "a field value grants nothing");
     let grant = FileGrant { name: "library".into(), folder: library.clone(), read: true, write: false };
-    let consent = folders::DialogFolders { plugin: "sample".into(), approval: "reviewed".into(), entry: "make".into(), folders: vec![grant.clone()] };
+    let consent = folders::DialogFolders {
+        plugin: "sample".into(),
+        approval: "reviewed".into(),
+        entry: "make".into(),
+        folders: vec![grant.clone()],
+        files: vec![],
+    };
     let host = SolidCraftHost {
         messages: Vec::new(),
         usage: None,
@@ -9752,4 +9856,58 @@ fn a_plugin_screen_follows_its_body_through_a_rename() {
     let world = s.world_state().unwrap();
     let on = s.doc.plugin_screen(&world, "arcade").unwrap().unwrap();
     assert_eq!(on.body.name, "Case");
+}
+
+#[test]
+fn entry_file_answers_need_bound_consent_or_existing_caller_permission() {
+    let root = solidcraft_io::vfs::temp_dir().join(format!("sc-run-files-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("source.txt"), b"source").unwrap();
+    let root = std::fs::canonicalize(root).unwrap();
+    let manifest = parse_manifest(json!({"id":"sample","name":"Sample","version":"1","capabilities":["commands@0.2","file-dialogs@0.1"],
+        "runtime":{"module":"plugin.wasm","commands":[],"entries":[{"name":"make","input_schema":{"type":"object","properties":{"source":{"type":"object","x-solidcraft-file-dialog":"open"},"destination":{"type":"object","x-solidcraft-file-dialog":"save"}}}}]}}).to_string().as_bytes(), "sample").unwrap();
+    let package = Package { requested_limits: None, manifest, approval: "reviewed".into(), component: Vec::new() };
+    let session = Session::default();
+    let source = root.join("source.txt");
+    let target = root.join("new.txt");
+    let params = json!({"source":{"status":"selected","path":source},"destination":{"status":"selected","path":target}});
+    assert!(folders::for_run_files(&session, &package, "make", &params, None).is_err());
+    // Grants come back in field-name order.
+    let grants = vec![
+        FileGrant { name: "destination".into(), folder: target.clone(), read: false, write: true },
+        FileGrant { name: "source".into(), folder: source.clone(), read: true, write: false },
+    ];
+    let consent =
+        folders::DialogFolders { plugin: "sample".into(), approval: "reviewed".into(), entry: "make".into(), folders: vec![], files: grants.clone() };
+    assert_eq!(folders::for_run_files(&session, &package, "make", &params, Some(&consent)).unwrap(), grants);
+    assert!(!target.exists(), "consent never creates a save target");
+    let mut run = Session::default();
+    run.plugin_state.user.run_files.clone_from(&grants);
+    let host = SolidCraftHost {
+        messages: Vec::new(),
+        usage: None,
+        user_data: None,
+        session: run,
+        input_folders: Vec::new(),
+        transaction: None,
+        sketch_exits: Vec::new(),
+        view: None,
+        groups: BTreeSet::new(),
+        file_folders: Vec::new(),
+        file_read_folders: Vec::new(),
+        evaluation: None,
+        forms: Vec::new(),
+        form_source: None,
+    };
+    assert_eq!(host.granted_run_files(), grants);
+    assert!(host.authorize_file_path(&source, false).is_ok() && host.authorize_file_path(&target, true).is_ok());
+    assert!(host.authorize_file_path(&source, true).is_err() && host.authorize_file_path(&target, false).is_err(), "one direction each");
+    assert!(host.authorize_file_path(&root.join("other.txt"), false).is_err(), "no other file in the folder");
+    let wrong = folders::DialogFolders { approval: "stale".into(), ..consent.clone() };
+    assert!(folders::for_run_files(&session, &package, "make", &params, Some(&wrong)).is_err());
+    assert!(
+        folders::for_run_files(&session, &package, "make", &json!({"source":{"status":"cancelled"},"destination":{"status":"cancelled"}}), None)
+            .unwrap()
+            .is_empty()
+    );
 }

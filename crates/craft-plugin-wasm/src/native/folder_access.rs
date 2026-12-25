@@ -16,7 +16,7 @@ pub(super) fn open(host: &impl PluginHost, manifest: &Manifest) -> Result<BTreeM
         }
         let dir = Dir::open_ambient_dir(&grant.folder, cap_std::ambient_authority())
             .map_err(|e| HostError::PermissionDenied { permission: format!("folders:{}: {e}", grant.name) })?;
-        folders.insert(grant.name, Folder { dir, path: grant.folder, read: true, write: false });
+        folders.insert(grant.name, Folder { file: None, dir, path: grant.folder, read: true, write: false });
     }
     Ok(folders)
 }

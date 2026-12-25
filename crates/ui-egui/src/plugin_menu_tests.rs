@@ -214,8 +214,16 @@ fn deliver_form_reply(app: &mut SolveApp, value: Value) {
     request.reply.send(value).unwrap();
     let source_guard =
         solidcraft_engine::schema::plugin::FormGuard { document_id: app.session.document_id.clone(), revision: app.session.design_revision() };
-    app.plugin_menu.dialogs.last_mut().unwrap().running =
-        Some(Running { serial: request.serial, reply, ticket: request.ticket, received: None, source_guard: Some(source_guard) });
+    app.plugin_menu.dialogs.last_mut().unwrap().running = Some(Running {
+        request: json!({}),
+        retried: false,
+        consent: None,
+        serial: request.serial,
+        reply,
+        ticket: request.ticket,
+        received: None,
+        source_guard: Some(source_guard),
+    });
 }
 
 #[test]
@@ -2961,6 +2969,7 @@ pub(crate) fn listed(id: &str, entries: Vec<solidcraft_engine::plugin::Entry>) -
         disabled: false,
         approval: String::new(),
         groups: BTreeSet::new(),
+        folder_requests: Vec::new(),
         entries,
         ribbon_groups: Vec::new(),
         panel_entries: Default::default(),
@@ -7021,4 +7030,266 @@ fn a_plugin_dialog_at_rest_stops_redrawing_on_the_frame_clock() {
     assert!(busy.count() < 30, "the preview settles within 30 frames (0.5 s of frame time)");
     let rest = h.frames_at_rest(1.0, 0.016);
     assert!(rest <= 2, "{rest} frames drawn in a second at rest");
+}
+
+#[test]
+fn entry_file_dialogs_return_cancelled_and_grant_only_the_chosen_file() {
+    let mut h = crate::scenario::Harness::new();
+    let path = h.dir.join("chosen.txt");
+    std::fs::write(&path, b"chosen").unwrap();
+    let mut command = entry("load", "read", json!([]));
+    command.input_schema = json!({"type":"object","properties":{"source":{"type":"object","x-solidcraft-file-dialog":"open"}}});
+    h.app.plugin_menu.listed = vec![listed("files", vec![command])];
+    open_entry(&mut h.app, 0, 0);
+    let id = h.app.plugin_menu.dialog().unwrap().id;
+    apply_browsed_run_file(&mut h.app, id, "source", None);
+    assert_eq!(h.app.plugin_menu.dialog().unwrap().ready(&h.app).unwrap()["source"], json!({"status":"cancelled"}));
+    assert!(h.app.plugin_menu.dialog().unwrap().folder_consent().unwrap().files.is_empty());
+    apply_browsed_run_file(&mut h.app, id, "source", Some(path.to_string_lossy().into_owned()));
+    let consent = h.app.plugin_menu.dialog().unwrap().folder_consent().unwrap();
+    assert_eq!(consent.files.len(), 1);
+    assert_eq!(consent.files[0].folder, std::fs::canonicalize(path).unwrap());
+    assert!(consent.files[0].read && !consent.files[0].write);
+    assert!(h.app.session.plugin_state.grants.is_empty() && h.app.preferences.plugin_grants.is_empty());
+}
+
+#[test]
+fn remembered_options_omit_run_file_answers() {
+    let mut h = crate::scenario::Harness::new();
+    let mut command = entry("load", "read", json!([]));
+    command.input_schema =
+        json!({"type":"object","properties":{"source":{"type":"object","x-solidcraft-file-dialog":"open"},"size":{"type":"number"}}});
+    h.app.plugin_menu.listed = vec![listed("files", vec![command])];
+    remember_options(&mut h.app, "files", "load", &json!({"source":{"status":"selected","path":"/tmp/private.txt"},"size":2}), true);
+    assert_eq!(remembered(&h.app, "files", "load").unwrap(), &json!({"size":2}));
+}
+
+#[test]
+fn stored_file_answers_use_the_same_encoding_for_validation_and_submission() {
+    let mut h = Harness::new();
+    let mut command = entry("load", "read", json!([]));
+    command.input_schema = json!({"type":"object","properties":{"source":{"type":"object","x-solidcraft-file-dialog":"open"}}});
+    h.app.plugin_menu.listed = vec![listed("files", vec![command])];
+    open_entry(&mut h.app, 0, 0);
+    let fields = h.app.plugin_menu.dialogs.last_mut().unwrap().fields.as_mut().unwrap();
+    let (field, input) = fields.iter_mut().find(|(field, _)| field.key == "source").unwrap();
+    for answer in [json!({"status":"selected","path":"/tmp/input.txt"}), json!({"status":"cancelled"})] {
+        *input = stored_input(field, &answer).unwrap();
+        assert!(matches!(input, Input::Text(_)));
+        assert_eq!(input_value(field, input), Some(answer.clone()));
+        let schema = json!({"type":"object","properties":{"source":{"type":"object","x-solidcraft-file-dialog":"open"}}});
+        craft_plugin::check_input(&schema, &json!({"source":input_value(field, input).unwrap()})).unwrap();
+        assert_eq!(params(&[(field.clone(), input.clone())]).unwrap()["source"], answer);
+        assert!(!field.folder_chosen, "restoration must not grant access");
+    }
+}
+
+#[test]
+fn optional_folder_window_recovery_uses_picker_and_retries_once() {
+    let mut h = Harness::new();
+    let mut plugin = listed("sample", vec![entry("make", "read", json!([]))]);
+    plugin.folder_requests.push(craft_plugin::FilePermission {
+        name: "project".into(),
+        read: true,
+        write: false,
+        optional: true,
+        purpose: Some("Saves the parts of the lesson".into()),
+    });
+    h.app.plugin_menu.listed.push(plugin);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = calls.clone();
+    let path = h.dir.to_string_lossy().into_owned();
+    h.app.services.pick_folder = Some(Box::new(move |_| {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(std::future::ready(Some(path.clone())))
+    }));
+    let failure =
+        json!({"ok":false,"error":"missing folder","plugin_error":{"kind":"permission_denied","plugin":"sample","permission":"files.read:project"}});
+    assert!(defer_folder(&mut h.app, None, &failure, None, json!({"command":"sample.make","params":{}}), None));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "the window comes before the picker");
+    choose_asked_folder(&mut h);
+    crate::file_picker::tick(&mut h.app, &h.ctx);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let approval = h.app.control_held.pop_front().unwrap();
+    assert_eq!(approval.params["command"], "plugin.approve");
+    assert_eq!(approval.params["params"]["approve"]["folders"][0]["name"], "project");
+    approval.reply.send(json!({"ok":true})).unwrap();
+    poll_deferred_folders(&mut h.app);
+    assert!(h.app.plugin_menu.panel_runs.last().unwrap().retried);
+    let run = h.app.control_held.pop_front().unwrap();
+    run.reply.send(failure).unwrap();
+    poll(&mut h.app);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
+fn optional_folder_cancellation_keeps_missing_grant_error() {
+    let mut h = Harness::new();
+    let mut plugin = listed("sample", vec![]);
+    plugin.folder_requests.push(craft_plugin::FilePermission {
+        name: "project".into(),
+        read: true,
+        write: false,
+        optional: true,
+        purpose: Some("Saves the parts of the lesson".into()),
+    });
+    h.app.plugin_menu.listed.push(plugin);
+    h.app.services.pick_folder = Some(Box::new(|_| Box::pin(std::future::ready(None))));
+    let failure =
+        json!({"ok":false,"error":"missing folder","plugin_error":{"kind":"permission_denied","plugin":"sample","permission":"files.read:project"}});
+    assert!(defer_folder(&mut h.app, None, &failure, None, json!({}), None));
+    choose_asked_folder(&mut h);
+    crate::file_picker::tick(&mut h.app, &h.ctx);
+    assert!(h.app.plugin_menu.deferred.is_empty());
+    assert!(h.app.control_held.is_empty());
+    assert!(h.app.status.as_ref().is_some_and(|status| status.2));
+}
+
+#[test]
+fn deferred_folder_failure_removes_quiet_dialogs_and_preserves_visible_errors() {
+    for quiet in [false, true] {
+        for cancel in [false, true] {
+            let mut h = Harness::new();
+            let mut plugin = listed("sample", vec![entry("make", "read", json!([]))]);
+            plugin.folder_requests.push(craft_plugin::FilePermission {
+                name: "project".into(),
+                read: true,
+                write: false,
+                optional: true,
+                purpose: Some("Saves the parts of the lesson".into()),
+            });
+            h.app.plugin_menu.listed.push(plugin);
+            open_entry(&mut h.app, 0, 0);
+            let dialog = h.app.plugin_menu.dialogs.last_mut().unwrap();
+            dialog.quiet = quiet;
+            let id = dialog.id;
+            let path = h.dir.to_string_lossy().into_owned();
+            h.app.services.pick_folder = Some(Box::new(move |_| Box::pin(std::future::ready((!cancel).then(|| path.clone())))));
+            let failure = json!({"ok":false,"error":"missing folder","plugin_error":{
+                "kind":"permission_denied","plugin":"sample","permission":"files.read:project"
+            }});
+            assert!(defer_folder(&mut h.app, None, &failure, Some(id), json!({}), None));
+            choose_asked_folder(&mut h);
+            crate::file_picker::tick(&mut h.app, &h.ctx);
+            if !cancel {
+                let approval = h.app.control_held.pop_front().unwrap();
+                approval.reply.send(json!({"ok":false,"error":"missing folder"})).unwrap();
+                poll_deferred_folders(&mut h.app);
+            }
+            assert!(!h.app.plugin_menu.deferred_dialogs.contains(&id));
+            if quiet {
+                assert!(h.app.plugin_menu.dialogs.is_empty());
+                assert!(h.app.status.as_ref().is_some_and(|status| status.2));
+            } else {
+                assert_eq!(h.app.plugin_menu.dialogs[0].error.as_deref(), Some("missing folder"));
+            }
+        }
+    }
+}
+
+#[test]
+fn deferred_folder_approval_blocks_manual_dialog_runs() {
+    let mut h = Harness::new();
+    h.app.plugin_menu.listed.push(listed("sample", vec![entry("make", "read", json!([]))]));
+    open_entry(&mut h.app, 0, 0);
+    let id = h.app.plugin_menu.dialogs[0].id;
+    h.app.plugin_menu.deferred_dialogs.insert(id);
+    run_dialog(&mut h.app, id).unwrap();
+    assert!(h.app.plugin_menu.dialogs[0].running.is_none());
+    assert!(h.app.control_held.is_empty());
+}
+
+#[test]
+fn deferred_panel_retry_does_not_replace_newer_intent() {
+    let mut h = Harness::new();
+    let (send, reply) = std::sync::mpsc::channel();
+    h.app.plugin_menu.deferred.push(DeferredFolder {
+        generation: 0,
+        reply,
+        session: h.app.session.uid,
+        dialog: None,
+        request: json!({"command":"sample.set","params":{"value":1}}),
+        consent: None,
+    });
+    run_panel(&mut h.app, "sample.set".into(), json!({"value":2})).unwrap();
+    send.send(json!({"ok":true})).unwrap();
+    poll_deferred_folders(&mut h.app);
+    assert_eq!(h.app.plugin_menu.panel_runs.len(), 1);
+    assert!(!h.app.plugin_menu.panel_runs[0].retried);
+    assert_eq!(h.app.control_held.back().unwrap().params["params"]["value"], 2);
+}
+
+#[test]
+fn deferred_panel_retry_keeps_generation_of_failed_invocation() {
+    let mut h = Harness::new();
+    let mut plugin = listed("sample", vec![]);
+    plugin.folder_requests.push(craft_plugin::FilePermission {
+        name: "project".into(),
+        read: true,
+        write: false,
+        optional: true,
+        purpose: Some("Saves the parts of the lesson".into()),
+    });
+    h.app.plugin_menu.listed.push(plugin);
+    let path = h.dir.to_string_lossy().into_owned();
+    h.app.services.pick_folder = Some(Box::new(move |_| Box::pin(std::future::ready(Some(path.clone())))));
+    run_panel(&mut h.app, "sample.set".into(), json!({"value":1})).unwrap();
+    let old = h.app.control_held.pop_front().unwrap();
+    run_panel(&mut h.app, "sample.set".into(), json!({"value":2})).unwrap();
+    let newer = h.app.control_held.pop_front().unwrap();
+    old.reply
+        .send(json!({"ok":false,"error":"missing folder","plugin_error":{
+            "kind":"permission_denied","plugin":"sample","permission":"files.read:project"
+        }}))
+        .unwrap();
+    poll(&mut h.app);
+    choose_asked_folder(&mut h);
+    crate::file_picker::tick(&mut h.app, &h.ctx);
+    let approval = h.app.control_held.pop_front().unwrap();
+    approval.reply.send(json!({"ok":true})).unwrap();
+    poll_deferred_folders(&mut h.app);
+    assert!(h.app.control_held.is_empty());
+    assert_eq!(h.app.plugin_menu.panel_runs.len(), 1);
+    assert_eq!(h.app.plugin_menu.panel_runs[0].serial, newer.serial);
+    assert!(!h.app.plugin_menu.panel_runs[0].retried);
+}
+
+/// Answer the window that asks for an optional folder with its Choose button.
+fn choose_asked_folder(h: &mut Harness) {
+    let ask = h.app.plugin_menu.folder_ask.take().expect("the window asks first");
+    answer_folder_ask(&mut h.app, ask, true);
+}
+
+#[test]
+fn the_window_before_the_folder_picker_says_who_asks_what_for_and_that_the_choice_is_kept() {
+    let mut h = Harness::new();
+    let mut plugin = listed("sample", vec![]);
+    plugin.name = "Sample lessons".into();
+    plugin.folder_requests.push(craft_plugin::FilePermission {
+        name: "project".into(),
+        read: false,
+        write: true,
+        optional: true,
+        purpose: Some("Saves the parts of the lesson".into()),
+    });
+    h.app.plugin_menu.listed.push(plugin);
+    h.app.services.pick_folder = Some(Box::new(|_| panic!("no picker before the window is answered")));
+    let failure =
+        json!({"ok":false,"error":"missing folder","plugin_error":{"kind":"permission_denied","plugin":"sample","permission":"files.write:project"}});
+    assert!(defer_folder(&mut h.app, None, &failure, None, json!({}), None));
+    assert!(!defer_folder(&mut h.app, None, &failure, None, json!({}), None), "one window at a time");
+    let ctx = h.ctx.clone();
+    let mut texts = Vec::new();
+    for _ in 0..3 {
+        let output = form_frame(&ctx, |ui| show_folder_ask(&mut h.app, ui.ctx()));
+        texts = crate::test_support::text_shapes(&output).map(|t| t.galley.text().to_owned()).collect();
+    }
+    let kept = tr!("ui.plugin_folder_ask_kept", plugin = "Sample lessons");
+    for expected in ["Sample lessons", "project", "Saves the parts of the lesson", kept.as_str()] {
+        assert!(texts.iter().any(|text| text.contains(expected)), "{expected}: {texts:?}");
+    }
+    let ask = h.app.plugin_menu.folder_ask.take().unwrap();
+    answer_folder_ask(&mut h.app, ask, false);
+    assert!(h.app.control_held.is_empty() && h.app.plugin_menu.deferred.is_empty());
+    assert!(h.app.status.as_ref().is_some_and(|status| status.2), "Cancel leaves the missing-folder error");
 }
