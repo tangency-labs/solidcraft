@@ -9410,10 +9410,10 @@ fn a_skewed_corner_sheet_thickens_into_the_corner() {
 ///
 /// The floor's part ends at the wall's inner face, 3 from the seam, over a strip as long as the
 /// seam (the side edges are parallel): (3000 - 3 L) * 3 = 9000 - 9 L. The wall's part is
-/// 50 * 3 * L = 150 L. At the end x = 60, over the 3 x 3 square the two share there, the end
-/// walls stop short of the seam's end as in that test, by 1 per unit for the slope 1 (there
-/// 1 / 10): each half (area 4.5, its centroid 2 from the zero side) leaves out 1 * 2 * 4.5 = 9.
-/// The end x = 0 is flush. In all 9000 + 141 L - 18.
+/// 50 * 3 * L = 150 L. In the 3 x 3 square the two share, they meet in the mitre, as in that test:
+/// above it each end is flush with the seam's end, below it the end is the floor's, x = 0 or 60. For
+/// the slope 1 (there 1 / 10) that leaves out 1 * 2 * 4.5 = 9 at x = 60 (the half's area 4.5, its
+/// centroid 2 from the zero side) and adds as much at x = 0. In all 9000 + 141 L.
 #[test]
 fn a_corner_sheet_skewed_by_45_degrees_thickens_into_the_corner() {
     use crate::sweep::{extrude, Curve, DraftCorner};
@@ -9449,7 +9449,7 @@ fn a_corner_sheet_skewed_by_45_degrees_thickens_into_the_corner() {
         sheet.is_manifold_solid().unwrap(),
         "the result must be a closed solid"
     );
-    let want = 8_982.0 + 141.0 * 60.0 * det::sqrt(2.0);
+    let want = 9_000.0 + 141.0 * 60.0 * det::sqrt(2.0);
     let got = volume(&sheet);
     assert!(rel(got, want) < 1e-6, "{got} {want}");
 }
