@@ -1,9 +1,9 @@
 //! The Solid Sweep feature: everything a tool body passes through as it is carried along a path,
 //! slid, turned or screwed (its swept volume), built by the kernel and then made a new body,
 //! joined or cut by the feature's operation, as a pipe's tube is. The tool body is left as it
-//! is. The kernel builds the swept volume exactly or refuses by name; along a path it first
-//! certifies that the path neither bends tighter than the tool nor comes back within the
-//! tool's size of itself, so a looping path is refused, never built through itself.
+//! is. The kernel builds the swept volume exactly or refuses by name; a path that bends tighter
+//! than the tool or comes back within its size of itself is swept one line or arc at a time and
+//! the parts united, never built through itself.
 
 use super::*;
 use crate::SolidSweepMotion;

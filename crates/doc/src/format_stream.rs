@@ -3923,6 +3923,10 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         piece_face_names: bool,
         #[serde(default)]
+        old_cap_names: Vec<String>,
+        #[serde(default)]
+        require_sheet_faces: bool,
+        #[serde(default)]
         participants: Vec<String>,
         #[serde(default)]
         shell_piece_order: bool,
@@ -3964,6 +3968,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 plain_face_names: w.plain_face_names,
                 piece_face_names: w.piece_face_names,
                 sheet_by_order: false,
+                old_cap_names: w.old_cap_names,
+                require_sheet_faces: w.require_sheet_faces,
                 participants: w.participants,
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
@@ -4014,6 +4020,10 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         plain_face_names: bool,
         #[serde(default)]
         piece_face_names: bool,
+        #[serde(default)]
+        old_cap_names: Vec<String>,
+        #[serde(default)]
+        require_sheet_faces: bool,
         #[serde(default)]
         participants: Vec<String>,
         #[serde(default)]
@@ -4066,6 +4076,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 plain_face_names: w.plain_face_names,
                 piece_face_names: w.piece_face_names,
                 sheet_by_order: false,
+                old_cap_names: w.old_cap_names,
+                require_sheet_faces: w.require_sheet_faces,
                 participants: w.participants,
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
@@ -4124,6 +4136,10 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         piece_face_names: bool,
         #[serde(default)]
+        old_cap_names: Vec<String>,
+        #[serde(default)]
+        require_sheet_faces: bool,
+        #[serde(default)]
         participants: Vec<String>,
         #[serde(default)]
         shell_piece_order: bool,
@@ -4165,6 +4181,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 plain_face_names: w.plain_face_names,
                 piece_face_names: w.piece_face_names,
                 sheet_by_order: false,
+                old_cap_names: w.old_cap_names,
+                require_sheet_faces: w.require_sheet_faces,
                 participants: w.participants,
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
