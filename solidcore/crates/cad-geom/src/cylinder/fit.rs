@@ -31,6 +31,10 @@ pub struct CylinderFit {
     pub span: f64,
     /// Linearised radius standard deviation per unit of independent radial noise.
     /// Above one the fit amplifies noise, even if its residuals vanish.
+    /// It describes the circle that was found. On an arc about as deep as its noise,
+    /// or shallower, that can be a much smaller circle than the real one, and this
+    /// factor and `rms` then look better than the radius is. Compare the arc's depth
+    /// with `rms` before relying on the radius.
     pub radius_noise_factor: f64,
 }
 
