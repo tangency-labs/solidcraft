@@ -235,7 +235,7 @@ pub(super) fn with_motion(mut p: Value, m: &Mat) -> Value {
 }
 
 /// Free Move's Pivot and Reference: a field for a frame, which here also takes a body (it has a
-/// frame of its own) and a sketch point of another copy of a part.
+/// frame of its own) and a point of a 3D sketch curve.
 pub(crate) fn input(label: &'static str) -> SelInput {
     let frame = SelInput::frame(label);
     SelInput { accept: frame.accept | BODIES | EXTERNAL_POINTS, ..frame }.tip("move.frame_pick")
