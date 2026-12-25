@@ -19703,6 +19703,106 @@ fn a_rounded_inset_of_a_hole_near_a_corner_keeps_no_lump_past_the_corner() {
     }
 }
 
+/// solidcraft#40552: an eight-sided prism on an ellipse grown with its edges rounded is the prism's
+/// parallel body, by Steiner's formula with the outline's area `S` and length `L` and the height
+/// `h`: `A = 2 S + L h + d (2 pi h + 2 pi L / 2) + 4 pi d^2` and
+/// `V = S h + d (2 S + L h) + d^2 (pi h + pi L / 2) + 4 pi d^3 / 3`. The volume was right to 1e-12
+/// and the area 1.1e-7 to 1.4e-7 off: a corner's piece of ball has one side that is no line in
+/// its parameters, and its area was the one over the trim fitted to it. Each of the sixteen pieces
+/// is `d^2` times the outline's turn at its corner. The second and third are the issue's cases 770
+/// and 286, the first a simpler one like the second.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_prism_grown_with_rounded_edges_has_the_area_of_its_parallel_body() {
+    all_fixes();
+    for (a, b, at, h, d) in [
+        (
+            5.0_f64,
+            2.3_f64,
+            [0.5_f64, 1.3, 1.8, 2.5, 3.6, 4.2, 5.1, 5.8],
+            2.2_f64,
+            3.0_f64,
+        ),
+        (
+            5.0,
+            2.293_311_227_996_208,
+            [
+                0.495_076_803_445_605_06,
+                1.315_855_976_978_093_3,
+                1.818_490_930_727_041_6,
+                2.533_239_461_072_957_6,
+                3.615_559_765_155_656,
+                4.179_742_395_495_281,
+                5.051_249_334_488_914,
+                5.773_169_418_691_933,
+            ],
+            2.158_692_774_144_378_7,
+            3.063_716_141_472_084_6,
+        ),
+        (
+            2.0,
+            0.779_065_558_961_375,
+            [
+                0.021_623_704_147_679_14,
+                0.822_657_066_611_852_7,
+                2.102_202_907_850_022,
+                2.408_550_697_153_564,
+                3.473_949_168_232_912,
+                4.481_928_280_192_109,
+                5.254_961_290_356_985,
+                6.011_725_913_114_438,
+            ],
+            1.282_359_122_483_196_7,
+            0.781_871_102_061_300_3,
+        ),
+    ] {
+        let p = at.map(|t| [a * det::cos(t), b * det::sin(t)]);
+        let next = |i: usize| p[(i + 1) % 8];
+        let sides: Vec<_> = (0..8)
+            .map(|i| crate::sweep::Curve::Line {
+                start: [p[i][0], p[i][1], 0.0],
+                end: [next(i)[0], next(i)[1], 0.0],
+            })
+            .collect();
+        let up = [0.0, 0.0, 1.0];
+        let corners = crate::sweep::DraftCorner::default();
+        let x = crate::sweep::extrude(&sides, up, h, 0.0, corners, true).unwrap();
+        offset_solid(&x, d, true).unwrap();
+        let (mut s, mut l) = (0.0, 0.0);
+        let mut headings = [0.0; 8];
+        for (i, heading) in headings.iter_mut().enumerate() {
+            let ([x0, y0], [x1, y1]) = (p[i], next(i));
+            s += 0.5 * (x0 * y1 - x1 * y0);
+            l += det::sqrt((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0));
+            *heading = det::atan2(y1 - y0, x1 - x0);
+        }
+        let flat = 2.0 * s + l * h;
+        let area = flat + d * 2.0 * PI * (h + 0.5 * l) + 4.0 * PI * d * d;
+        let solid = s * h + d * flat + d * d * PI * (h + 0.5 * l) + 4.0 / 3.0 * PI * d * d * d;
+        let got = x.area(1e-8).unwrap();
+        assert!(rel(got, area) < 1e-9, "A {got} for {area}");
+        assert!(
+            rel(volume(&x), solid) < 1e-10,
+            "V {} for {solid}",
+            volume(&x)
+        );
+        // the corners' pieces, two at each corner of the outline
+        let mut turns: Vec<f64> = (0..8)
+            .map(|i| (headings[i] - headings[(i + 7) % 8]).rem_euclid(2.0 * PI))
+            .flat_map(|turn| [d * d * turn; 2])
+            .collect();
+        turns.sort_by(f64::total_cmp);
+        let o = order(&x);
+        let faces: Vec<f64> = (0..o.faces.len())
+            .map(|f| x.face_area(&o, f, 1e-8).unwrap())
+            .collect();
+        for want in turns {
+            let nearest = faces.iter().map(|f| rel(*f, want)).fold(1.0, f64::min);
+            assert!(nearest < 1e-8, "no corner of {want}: {nearest:e} off");
+        }
+    }
+}
+
 /// A torus grown past its hole is its tube's section outside the axis turned about the axis
 /// (tangency-labs/solidcore#3526): R 4, r 2 grown by 3 is the disk of radius t = 5 about the
 /// point 4 from the axis, cut at the axis (a segment of half-chord h = 3 lost), turned a whole

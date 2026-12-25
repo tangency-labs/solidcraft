@@ -3991,3 +3991,49 @@ fn a_sheet_round_with_three_faces_off_saved_by_0_71_0_is_said_and_refused_when_r
     let total: f64 = rebuilt.iter().sum();
     assert!(rel(total, 1200.0 + 76.0 * PI) < 1e-6, "{total}");
 }
+
+/// #40552: `round-beside-a-dimple-0.72.0.sc` is a strip 40 x 30 x 12 with a dimple of a ball of 2 in its
+/// end and a long top edge asked for a round of 200 with fit reduce. SolidCraft 0.71.0 saved it, and
+/// 0.72.0 opened it and saved it again: the design holds the round's 68.8 mm with the areas and centres of
+/// the faces near it as 0.72.0 measured them. The dimple's is 1.3e-5 mm² off its ball's zone,
+/// over the trim fitted to its rim, and is closed onto the rim now: ten times more than two
+/// measures of one face may differ. Its round is still found: given 2 in place of the 68.8, so that
+/// what this version would build does not matter, the strip is rounded 2.
+///
+/// Nothing was widened for that. A dimple 1e-6 mm larger, whose area differs by as little
+/// (2e-5 mm²), is another shape: the round is worked out anew.
+#[test]
+fn a_round_saved_by_0_72_0_beside_a_dimple_is_found_again() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/round-beside-a-dimple-0.72.0.sc");
+    let mut doc = solidcraft_io::read_design(&std::fs::read(path).unwrap()).unwrap();
+    for f in &mut doc.features {
+        if let solidcraft_doc::FeatureKind::Fillet { saved_radii, .. } = &mut f.kind {
+            assert_eq!(saved_radii.len(), 1, "what the file holds");
+            for edge in saved_radii.iter_mut().flat_map(|saved| &mut saved.edges) {
+                assert_eq!(edge.radius, 68.8);
+                edge.radius = 2.0;
+            }
+        }
+    }
+    let mut s = Session::new(doc);
+    assert_eq!(radii(&s, "Top round"), Some(vec![2.0]), "{}", warning(&s, "Top round"));
+    // the ball's cap, 1.3 high: pi h^2 (3 r - h) / 3
+    let cap = PI * 1.3 * 1.3 * (6.0 - 1.3) / 3.0;
+    let want = 14_400.0 - cap - (1.0 - PI / 4.0) * 4.0 * 40.0;
+    assert!((volume(&mut s) - want).abs() < 1e-6, "{} for {want}", volume(&mut s));
+    // the number that changed: a zone of the ball is 2 pi r h
+    let zone = 4.0 * PI * 1.3;
+    let (dimple, over_trims) = {
+        let state = s.model.state();
+        let body = &state.bodies[0].body;
+        (0..body.face_count())
+            .filter_map(|f| Some((body.face_centroid(f).unwrap()?.0, body.face_centroid_over_trims(f).unwrap()?.0)))
+            .find(|(area, _)| (area - zone).abs() < 1e-3)
+            .unwrap()
+    };
+    assert!((dimple - zone).abs() < 1e-8 && (over_trims - dimple).abs() > 5e-6, "{dimple}, {over_trims} over the trims, for {zone}");
+
+    run(&mut s, "timeline.edit", json!({"feature": "Dimple", "set": {"radius": "2.000001"}}));
+    let found = radii(&s, "Top round");
+    assert!(found.as_ref().is_none_or(|r| r.iter().all(|r| *r > 3.0)), "{found:?}");
+}
