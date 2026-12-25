@@ -1,5 +1,6 @@
 //! SolidCraft's one boundary to cadmpeg, the codec library that reads the CAD formats SolidCraft
-//! does not own (RFC 0021, `docs/rfcs/0021-cadmpeg-boundary.md`): FreeCAD, Rhino, OpenUSD and IGES.
+//! does not own (RFC 0021, `docs/rfcs/0021-cadmpeg-boundary.md`): FreeCAD, Rhino, OpenUSD, IGES and
+//! Creo (parts and assemblies; an assembly's parts are read from the files beside it, [`Siblings`]).
 //!
 //! [`import`] decodes a file with cadmpeg's registry, reads its neutral model's bodies into B-rep
 //! records (through `solidcore-cadir`) and maps its product structure, colours and hidden layers
@@ -23,6 +24,7 @@
 
 mod assembly;
 mod cadir;
+mod creo;
 mod decode;
 mod export_build;
 mod export_physics;
@@ -35,6 +37,7 @@ mod records;
 #[cfg(test)]
 mod tests;
 mod usd_meshes;
+mod usd_names;
 mod validation;
 
 #[doc(hidden)]
@@ -78,6 +81,40 @@ pub struct DesignHistory {
     /// How many B-rep faces the file's model holds. None: the file has no solid or surface to
     /// import, only sketches or other edges.
     pub faces: usize,
+    /// The shapes the file stores for the states of its design, read when asked for.
+    pub stored: StoredShapes,
+}
+
+/// The shapes a FreeCAD file stores for the states of its design (FreeCAD keeps the shape after
+/// each feature of a PartDesign body), read into B-rep records when asked for: a caller that asks
+/// for none reads none. It holds the decoded file.
+#[derive(Clone, Default)]
+pub struct StoredShapes(pub(crate) Option<std::sync::Arc<freecad_history::Decoded>>);
+
+impl std::fmt::Debug for StoredShapes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StoredShapes")
+    }
+}
+
+impl StoredShapes {
+    /// The shape the file stores for the state after feature `id`, as B-rep records in the
+    /// feature's own coordinates, to be placed as [`DesignHistory::placements`] places the
+    /// feature. `None` when the file stores no state there. A panic inside cadmpeg or the kernel
+    /// is `None` too. An error, the reason, when a body of the state was not read: the bodies
+    /// that were read are not the shape.
+    pub fn after(&self, id: &str) -> Option<Result<solidcraft_kernel::ImportRecords, String>> {
+        let file = self.0.as_deref()?;
+        solidcraft_kernel::guard("cadmpeg stored shape", || Ok(file.state_after(id))).ok().flatten()
+    }
+
+    /// Whether the file hides the shape of the object that feature `id` is: an object the user
+    /// hid in FreeCAD, which the file's solids come in without. `false` for a feature inside a
+    /// PartDesign body, which FreeCAD shows only through its body, and for one with no shape.
+    pub fn hidden(&self, id: &str) -> bool {
+        let Some(file) = self.0.as_deref() else { return false };
+        solidcraft_kernel::guard("cadmpeg stored shape", || Ok(file.hidden_after(id))).unwrap_or(false)
+    }
 }
 
 /// A component placement of a [`MeshScene`].
@@ -117,6 +154,8 @@ pub enum Format {
     Usd,
     /// An IGES file (`.igs`, `.iges`).
     Iges,
+    /// A Creo part or assembly (`.prt`, `.asm`, each also saved as `.prt.3`, `.asm.12`, ...).
+    Creo,
 }
 
 /// What [`formats`] says about one format.
@@ -133,7 +172,8 @@ const FREECAD: FormatInfo = FormatInfo { format: Format::FreeCad, name: "FreeCAD
 const RHINO: FormatInfo = FormatInfo { format: Format::Rhino, name: "Rhino", extensions: &["3dm"] };
 const USD: FormatInfo = FormatInfo { format: Format::Usd, name: "OpenUSD", extensions: &["usd", "usda", "usdc", "usdz"] };
 const IGES: FormatInfo = FormatInfo { format: Format::Iges, name: "IGES", extensions: &["igs", "iges"] };
-const FORMATS: &[FormatInfo] = &[FREECAD, RHINO, USD, IGES];
+const CREO: FormatInfo = FormatInfo { format: Format::Creo, name: "Creo", extensions: &["prt", "asm"] };
+const FORMATS: &[FormatInfo] = &[FREECAD, RHINO, USD, IGES, CREO];
 
 impl Format {
     /// The format's name and extensions.
@@ -143,6 +183,7 @@ impl Format {
             Format::Rhino => &RHINO,
             Format::Usd => &USD,
             Format::Iges => &IGES,
+            Format::Creo => &CREO,
         }
     }
 
@@ -153,12 +194,13 @@ impl Format {
             Format::Rhino => "rhino",
             Format::Usd => "usd",
             Format::Iges => "iges",
+            Format::Creo => "creo",
         }
     }
 
     /// The format a cadmpeg codec id reads: `None` for a codec this crate does not offer.
     fn of_codec(id: &str) -> Option<Format> {
-        [Format::FreeCad, Format::Rhino, Format::Usd, Format::Iges].into_iter().find(|f| f.codec() == id)
+        [Format::FreeCad, Format::Rhino, Format::Usd, Format::Iges, Format::Creo].into_iter().find(|f| f.codec() == id)
     }
 }
 
@@ -193,12 +235,37 @@ pub struct ImportOptions {
     pub history: bool,
     /// OpenUSD: also read the meshes and the prim tree as a mesh import ([`Imported::meshes`]).
     pub meshes: bool,
+    /// Creo: where an assembly's parts and subassemblies are read from. `None` (the default, and
+    /// a host with no files, such as the browser) leaves each out with a warning.
+    pub siblings: Option<Siblings>,
+}
+
+/// The files a Creo assembly places, each saved apart from it: called with a component's model
+/// name as the assembly stores it (`BRACKET`) and the extension its kind says (`prt` or `asm`;
+/// empty when the assembly does not say), it gives the file's name and bytes, or `None` when
+/// there is no such file. The name comes from the file being read, so it is untrusted: a caller
+/// matches it against the files it has, never joins it onto a path.
+#[derive(Clone)]
+pub struct Siblings(pub std::sync::Arc<dyn Fn(&str, &str) -> Option<(String, Vec<u8>)> + Send + Sync>);
+
+impl std::fmt::Debug for Siblings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Siblings")
+    }
 }
 
 impl ImportOptions {
     /// Options for a file called `name`, with the [`DEFAULT_MAX_BYTES`] limit.
     pub fn new(name: impl Into<String>) -> Self {
-        ImportOptions { name: name.into(), max_bytes: DEFAULT_MAX_BYTES, iges_system: utf8_iges_system, bodies: true, history: false, meshes: false }
+        ImportOptions {
+            name: name.into(),
+            max_bytes: DEFAULT_MAX_BYTES,
+            iges_system: utf8_iges_system,
+            bodies: true,
+            history: false,
+            meshes: false,
+            siblings: None,
+        }
     }
 }
 
@@ -281,6 +348,23 @@ pub fn import(bytes: &[u8], format: Format, options: &ImportOptions) -> Result<I
 }
 
 fn read(bytes: &[u8], format: Format, options: &ImportOptions) -> Result<Imported, ExchangeError> {
+    let chain = creo::Chain::default();
+    let (mut imported, sources) = read_nested(bytes, format, options, &chain)?;
+    if format == Format::Creo {
+        let name = std::path::Path::new(&options.name).file_name().map_or_else(|| options.name.clone(), |n| n.to_string_lossy().to_string());
+        creo::say_first(&mut imported, &name, &sources, &chain);
+    }
+    Ok(imported)
+}
+
+/// [`read`], for a file that `chain` (the Creo assemblies above it, outermost first) places, with
+/// the part each of its bodies is (Creo; empty for other formats).
+pub(crate) fn read_nested(
+    bytes: &[u8],
+    format: Format,
+    options: &ImportOptions,
+    chain: &creo::Chain,
+) -> Result<(Imported, Vec<creo::Source>), ExchangeError> {
     let path = std::path::Path::new(&options.name);
     let name = path.file_name().map_or_else(|| options.name.clone(), |s| s.to_string_lossy().to_string());
     if bytes.len() as u64 > options.max_bytes {
@@ -290,8 +374,16 @@ fn read(bytes: &[u8], format: Format, options: &ImportOptions) -> Result<Importe
             options.max_bytes
         )));
     }
-    let (records, warnings, refused, y_up) = if options.bodies {
-        read_bodies(bytes, format, options, &name)?
+    // A Creo assembly's parts are files of their own, read as it places them.
+    let externals = (format == Format::Creo).then(|| creo::Externals::new(&name, options, chain));
+    let (records, mut warnings, refused, y_up) = if options.bodies {
+        read_bodies(bytes, format, options, &name, externals.as_ref()).map_err(|e| match (e, &externals) {
+            (ExchangeError::NothingToImport(why), Some(externals)) => {
+                let more = externals.unsaid(&[&why]);
+                ExchangeError::NothingToImport(std::iter::once(why).chain(more).collect::<Vec<_>>().join("; "))
+            }
+            (e, _) => e,
+        })?
     } else {
         (solidcraft_kernel::ImportRecords::new(Vec::new(), Vec::new(), Vec::new(), String::new()), Vec::new(), Vec::new(), false)
     };
@@ -299,14 +391,26 @@ fn read(bytes: &[u8], format: Format, options: &ImportOptions) -> Result<Importe
     // the bodies do.
     let history = (options.history && format == Format::FreeCad).then(|| freecad_history::read(&name, bytes, options.max_bytes));
     let meshes = (options.meshes && format == Format::Usd).then(|| usd_meshes::read_usd_meshes(bytes, &options.name, options.max_bytes));
-    Ok(Imported { format, records, warnings, refused, y_up, history, meshes })
+    if let Some(externals) = &externals {
+        let said: Vec<&String> = records.warnings.iter().chain(&warnings).collect();
+        let more = externals.unsaid(&said);
+        warnings.extend(more);
+    }
+    let sources = externals.map(|e| e.take_sources(records.bodies.len())).unwrap_or_default();
+    Ok((Imported { format, records, warnings, refused, y_up, history, meshes }, sources))
 }
 
 type Bodies = (solidcraft_kernel::ImportRecords, Vec<String>, Vec<Refused>, bool);
 
 /// The bodies of `bytes`, a file called `name` of `format`: its records, warnings, refused bodies
-/// and whether it says Y is up.
-fn read_bodies(bytes: &[u8], format: Format, options: &ImportOptions, name: &str) -> Result<Bodies, ExchangeError> {
+/// and whether it says Y is up. A Creo assembly's parts are read through `externals`.
+fn read_bodies(
+    bytes: &[u8],
+    format: Format,
+    options: &ImportOptions,
+    name: &str,
+    externals: Option<&creo::Externals>,
+) -> Result<Bodies, ExchangeError> {
     let extensions = format.info().extensions;
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).filter(|e| extensions.contains(&e.as_str()));
     let ext = ext.or_else(|| extensions.first().map(|e| e.to_string())).unwrap_or_default();
@@ -314,12 +418,15 @@ fn read_bodies(bytes: &[u8], format: Format, options: &ImportOptions, name: &str
     // decides when they say nothing, and a `.usd` layer is binary unless it says otherwise.
     let ext = if ext == "usd" { String::from("usdc") } else { ext };
     let (_, decoded) = decode::decode(name, &ext, bytes, &[format.codec()], options.max_bytes)?;
-    let (ir, report, _) = decoded.into_parts();
+    let (mut ir, report, _) = decoded.into_parts();
+    if format == Format::Usd {
+        usd_names::show_display_names(&mut ir);
+    }
     let y_up = format == Format::Usd && decode::says_y_up(&ir);
     // A Rhino object's colour is often its layer's default (black), which is not how Rhino
-    // shades it; IGES's and OpenUSD's colours are how the part looks. Where OpenUSD gives a
+    // shades it; IGES's, OpenUSD's and Creo's colours are how the part looks. Where OpenUSD gives a
     // B-rep a mesh to show it with, a B-rep that cannot be read comes in as that mesh.
-    let (colours, shown) = (matches!(format, Format::Iges | Format::Usd), format == Format::Usd);
+    let (colours, shown) = (matches!(format, Format::Iges | Format::Usd | Format::Creo), format == Format::Usd);
     // The program that wrote the file, named as SolidCraft's own readers name it.
     let (records, warnings, refused) = records::records_of(
         name,
@@ -333,10 +440,17 @@ fn read_bodies(bytes: &[u8], format: Format, options: &ImportOptions, name: &str
             Format::FreeCad => "FreeCAD".into(),
             Format::Rhino => "Rhino".into(),
             Format::Usd => "OpenUSD".into(),
+            Format::Creo => "Creo".into(),
         },
         colours,
         shown,
+        externals,
     )?;
+    if let Some(externals) = externals
+        && let Some(faces) = creo::faces_in_file(report)
+    {
+        externals.set_faces(faces);
+    }
     Ok((records, warnings, refused, y_up))
 }
 
@@ -432,6 +546,12 @@ pub struct ExportOptions {
     pub physics: bool,
     /// OpenUSD: each body as its mesh alone, without its exact shape (B-rep).
     pub meshes_only: bool,
+    /// OpenUSD: the stage says Y is up, and one prim under its root turns the design, which has Z
+    /// up, to stand in it. Not with physics written: its world frames and gravity are Z-up.
+    pub y_up: bool,
+    /// OpenUSD: the colour (sRGB) of a material for each body with no look and no colour; `None`
+    /// writes such a body with no material.
+    pub default_colour: Option<[u8; 3]>,
 }
 
 /// Which bodies of a model [`export`] reads the mesh of.
@@ -607,7 +727,7 @@ pub struct Exported {
 }
 
 /// `model` as a file of `format`, called `options.name`. OpenUSD, Rhino and IGES are written;
-/// FreeCAD is refused ([`FREECAD_REFUSED`]).
+/// FreeCAD ([`FREECAD_REFUSED`]) and Creo are refused.
 pub fn export(model: &ExportModel, format: Format, options: &ExportOptions) -> Result<Exported, ExchangeError> {
     solidcraft_kernel::guard("cadmpeg export", || Ok(export_write::write(model, export_write::Target::of(format), options)))
         .unwrap_or_else(|e| Err(ExchangeError::Internal(e.to_string())))

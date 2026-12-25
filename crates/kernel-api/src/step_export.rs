@@ -5,12 +5,17 @@
 //! pattern size counts ([`RoundFeature`]). The kernel writes the entities; which
 //! annotation becomes which record is decided above it.
 
+pub use solidcore_record::step::protocol::Ap242Edition;
+
 /// A whole round hole or boss of a body, as a PMI size of several like features (`4X Ø6`) counts
 /// them: its faces (the body's face indices, ascending), its axis and its size.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RoundFeature {
     /// Its faces (record face indices), ascending.
     pub faces: Vec<usize>,
+    /// Its rims (record edge indices), ascending: the circles at its two ends, as many pieces as
+    /// they are split into. Seams and edges between two of its faces are not rims.
+    pub rims: Vec<usize>,
     /// The axis point at its lower level along `axis`.
     pub origin: [f64; 3],
     /// The unit axis.
@@ -65,6 +70,8 @@ pub struct StepHeader {
     pub organization: String,
     /// FILE_DESCRIPTION text; `SolidCraft model` when empty.
     pub description: String,
+    /// The AP242 edition a STEP file declares (IGES has none).
+    pub edition: Ap242Edition,
 }
 
 /// STEP text and the exact written identity of each input body's faces.
@@ -76,7 +83,7 @@ pub struct StepExport {
     /// A face used by no shell has id 0.
     pub face_ids: Vec<Vec<u64>>,
     /// `EDGE_CURVE` ids indexed by input body, then source record edge, 0 for an edge no written
-    /// face uses.
+    /// face uses and for a whole sphere's seam no PMI is on (its face is bounded by a pole instead).
     pub edge_ids: Vec<Vec<u64>>,
     /// `VERTEX_POINT` ids indexed by input body, then source record vertex, 0 for a vertex no
     /// written edge ends at.

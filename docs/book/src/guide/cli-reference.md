@@ -1,9 +1,19 @@
 # Command-line reference
 
 `solidcraft-cli` runs the same commands as the app, without a window. [Getting started](getting-started.md#cli)
-shows the basics; this page covers the options of `snapshot`, `run` and `eval`.
+shows the basics; this page covers the options of `snapshot`, `thumbnail`, `run` and `eval`.
 
 ## Pictures with `snapshot`
+
+If a timeline feature fails to rebuild, `snapshot` and `render` still draw the model that
+remains. For example, a plate may appear with sharp corners when its fillet fails.
+Both commands exit with **status 0** when they write the image and print the JSON reply.
+If stdout cannot accept the reply, they exit with status 1 even if the image was written.
+They warn on stderr with each failed feature's name and error, escaping control characters
+in those diagnostics. The JSON reply includes a
+`failed_features` array with each feature's `id`, `name` and `error` in timeline order.
+Scripts can check for this field to flag incomplete pictures. Both commands omit it
+when no feature failed.
 
 `snapshot` looks at the model from the iso view. `--view NAME` takes another standard view (`front`, `back`, `top`, `bottom`, `left`, `right`) or the name of a view saved in the design with `view.save`. A standard view's name comes first, in any letter case, so a view saved as `Top` is not reached by `--view Top` (`view.save` warns about such a name). `--camera JSON` takes any camera, as the MCP `screenshot` tool does (its conventions are in [the MCP page](mcp.md#camera-and-close-up-recipe)). A script that applies a view itself with `view.apply` sets the camera too. The ground grid lies on Z 0, so it cuts through a part that straddles it: `--no-grid` leaves it out of the picture, and `--no-axes` the origin's axes. `--transparent` saves the picture on a transparent background instead of the gradient. Where nothing is drawn the picture is fully transparent; the model is fully opaque, and its anti-aliased edges and see-through bodies are partly transparent. The picture is drawn twice to recover the alpha, so it takes about twice as long. The grid and the axes stay unless `--no-grid` and `--no-axes` leave them out. The picture is drawn on the GPU with the viewport's own pipelines, so it shows what the window would (a surface analysis such as `inspect.zebra` included); a machine without a GPU uses a software one (Mesa's lavapipe on Linux, WARP on Windows), and with neither (a Mac without usable Metal, a Linux box without Mesa's Vulkan) the CPU rasterizer draws it, without surface analysis colours, and the reply's `renderer` says `cpu` with a warning. `SOLIDCRAFT_GPU=auto|hardware|software|cpu` chooses (`hardware` and `software` fail rather than fall to the CPU), and `solidcraft-cli gpu` lists the adapters and the tier a snapshot would use.
 
@@ -50,6 +60,24 @@ body's opacity.
 
 Windows PowerShell 5.1 drops the double quotes inside an argument it passes to a program: write them as `\"` there.
 
+## The picture saved in a design with `thumbnail`
+
+Saving a `.sc` design keeps a small preview picture in the file. `thumbnail` writes that picture to a
+PNG file. It does not open or rebuild the design, so it is quick for a large one, and a script or a
+file browser can use it for a whole folder.
+
+```sh
+solidcraft-cli thumbnail part.sc --out part.png
+```
+
+The reply gives the picture's `path`, `width`, `height` and `bytes` as JSON. The picture shows the
+design as it was last saved, from the iso view, on a transparent background. A design saved by an
+older version can hold a smaller picture, which is written as it is. Some designs have no saved
+picture, such as a `.json` design or a very large one. The command then says so, exits with
+status 1 and writes nothing; `snapshot` draws a new picture. A saved picture that can't be read
+whole counts as none. `--out` must be a `.png` file, and a link there is refused, so a link to a
+design never has its design replaced.
+
 ## Errors and exit status
 
 A command that fails stops the script. A feature can also fail later, when a parameter change
@@ -93,6 +121,14 @@ default to `shaped`. A `--out` in another format, such as STEP, is written as be
 
 ```sh
 solidcraft-cli run --in part.sc --out part.3mf --flat-faces compact --curved-faces chord
+```
+
+`--purpose distribution` writes an OpenUSD `--out` for a viewer rather than a CAD program, as
+`file.export`'s `purpose` does: meshes only, with Y up. Use it for a `.usdz` to open in AR Quick Look
+on an iPhone or iPad. A `--out` in another format is written as before.
+
+```sh
+solidcraft-cli run --in part.sc --out part.usdz --purpose distribution
 ```
 
 ## Setting parameters for a run

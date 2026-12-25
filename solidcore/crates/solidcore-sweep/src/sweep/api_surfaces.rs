@@ -52,18 +52,23 @@
 use crate::curve::curve::Curve;
 use crate::error::sweep::SweepFailure;
 use crate::error::{EntityRef, Failure, Result, SolidError};
+use crate::geom::extent2d::Extent2d;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
 use crate::nurbs::b_spline_surface_n_lib::p2::SkinnedSurfaceOptions;
 use crate::nurbs::knots::MAX_DEGREE;
+use crate::nurbs::nurbs_srf::split_srf;
+use crate::nurbs::srf_basic::Direction;
 use crate::primitive::primitive_creation::model::PrimitiveModel;
 use crate::primitive::primitive_creation::p3::skin_sources::SkinTrace;
 pub use crate::primitive::primitive_creation::p3::skin_sources::{NotTraced, SkinSources};
 use crate::primitive::primitive_creation::p3::RepeatedSweepOptions;
+use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
 use crate::sweep::skin_ends::{SkinEnd, SkinStarts};
+use crate::sweep::skin_flat_walls::wall_flatness;
 use crate::topology::{Brep, FaceId};
 
 const OP_SKIN_PRIMITIVE: &str = "sweep::api_surfaces::create_skin_primitive";
@@ -231,6 +236,398 @@ pub fn create_skin_primitive_with_ends(
     )
 }
 
+/// Build a Loft skin and refuse one whose walls pass through each other where a straight wall
+/// between them reverses. General skin constructors retain their geometry and acceptance rules.
+///
+/// # Errors
+/// Those of [`create_skin_primitive_with_ends`], or `InvalidInput` when walls cross.
+pub fn create_loft_primitive(
+    k: &mut Kernel,
+    curves_in_each_profile: &[usize],
+    curves_3d: &[Option<&Curve>],
+    degree: usize,
+    cap_ends: bool,
+    ends: [SkinEnd; 2],
+    starts: SkinStarts,
+) -> Result<SkinPrimitive> {
+    let mut skin = spline_skin_primitive(
+        k,
+        curves_in_each_profile,
+        curves_3d,
+        degree,
+        cap_ends,
+        ends,
+        starts,
+        None,
+    )?;
+    // Every wall as the spline it was made, so that a flat one still has its profile rows.
+    let mut nets = Vec::new();
+    for &face in &skin.side_faces {
+        if let Some(surface) = crate::topology::face::p2::surface(&skin.brep, face)? {
+            if let SurfaceKind::BSpline(net) = surface.kind() {
+                nets.push(net.copy());
+            }
+        }
+    }
+    crate::sweep::skin_flat_walls::flat_walls_as_planes(k, &mut skin.brep, &skin.side_faces)?;
+    let near = skin.brep.tolerance();
+    // Flat walls too: a wall lying in one plane still reverses where its ends pass each other.
+    for net in &nets {
+        refuse_crossing_walls(k, net, &nets, near)?;
+    }
+    Ok(skin)
+}
+
+/// The stations between the first and the last section at which a straight wall is measured.
+const WALL_STATIONS: i32 = 32;
+
+/// The part of `p` square to the unit direction `d`.
+fn square_to(p: Vec3, d: Vec3) -> Vec3 {
+    p - d * p.dot(d)
+}
+
+/// The unit direction that every row of `rows` runs along as a straight line, each within `bound`
+/// of it, taken from the longest reach of any row. `None` when a row leaves it (a curved or a
+/// twisted wall) or no row is longer than `bound`.
+fn straight_along(rows: &[Vec<Vec3>], bound: f64) -> Option<Vec3> {
+    let (length, d) = rows
+        .iter()
+        .filter_map(|row| Some((*row.first()?, row)))
+        .flat_map(|(first, row)| {
+            row.iter()
+                .filter_map(move |p| (*p - first).length_and_unit())
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0))?;
+    let straight = rows.iter().all(|row| {
+        row.first().is_some_and(|first| {
+            row.iter()
+                .all(|p| square_to(*p - *first, d).length() <= bound)
+        })
+    });
+    (length > bound && straight).then_some(d)
+}
+
+/// The ranges between the knots of `s` along the profile.
+fn profile_spans(s: &BSplineSurface) -> Result<Vec<(f64, f64)>> {
+    let (knots, _) = s.knots(SurfParamType::V, None)?;
+    Ok(knots
+        .windows(2)
+        .filter_map(|pair| Some((*pair.first()?, *pair.get(1)?)))
+        .filter(|(v0, v1)| v0 < v1)
+        .collect())
+}
+
+/// The control points of the profile curve of `s` over the range `v` at `station` of
+/// [`WALL_STATIONS`], and their coordinates' error bound.
+fn station_row(s: &BSplineSurface, v: (f64, f64), station: i32) -> Option<(Vec<Vec3>, f64)> {
+    let domain = s.natural_uv_domain();
+    let (lo, hi) = (domain.min().x, domain.max().x);
+    let at = |i: i32| lo + (hi - lo) * f64::from(i) / f64::from(WALL_STATIONS);
+    let (rows, slack) = s.piece_points(&Extent2d::from_bounds(
+        at(station),
+        v.0,
+        at(station + 1),
+        v.1,
+    ))?;
+    Some((rows.into_iter().next()?, slack))
+}
+
+/// Which way the wall next to the straight wall `s` over `v` leaves it at `corner`, an end of
+/// that wall at `station`: the offset, square to the wall's direction `d`, of the first control
+/// point of the next wall's profile curve that is off the straight wall's line by more than twice
+/// the `bound` it is straight to. That point is the curve's leading
+/// term there, so the curve starts to that side also where it is tangent to the wall. `None`
+/// unless just one wall of `nets` ends within `near` of the corner and leaves the line.
+fn leaves_to(
+    nets: &[(&BSplineSurface, (f64, f64))],
+    s: &BSplineSurface,
+    v: (f64, f64),
+    station: i32,
+    (corner, slack): (&Vec3, f64),
+    (d, bound): (Vec3, f64),
+    near: f64,
+) -> Option<Vec3> {
+    let own = station_row(s, v, station)?.0;
+    let mut found = None;
+    for (net, span) in nets {
+        let Some((mut row, off)) = station_row(net, *span, station) else {
+            continue;
+        };
+        if row == own {
+            continue;
+        }
+        let ends_here = |p: Option<&Vec3>| p.is_some_and(|p| (*p - *corner).length() <= near);
+        match (ends_here(row.first()), ends_here(row.last())) {
+            (true, false) => {}
+            (false, true) => row.reverse(),
+            (false, false) => continue,
+            (true, true) => return None,
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some(row.iter().find_map(|p| {
+            let out = square_to(*p - *corner, d);
+            (out.length() > (4.0 * (slack + off)).max(2.0 * bound)).then_some(out)
+        })?);
+    }
+    found
+}
+
+/// Every wall of `nets`: each span along its profile.
+fn walls_of(nets: &[BSplineSurface]) -> Result<Vec<(&BSplineSurface, (f64, f64))>> {
+    let mut walls = Vec::new();
+    for net in nets {
+        walls.extend(profile_spans(net)?.into_iter().map(|span| (net, span)));
+    }
+    Ok(walls)
+}
+
+/// Whether every point of `row` lies within `bound` of the line through its ends.
+fn is_segment(row: &[Vec3], bound: f64) -> bool {
+    let Some((first, last)) = row.first().zip(row.last()) else {
+        return false;
+    };
+    match (*last - *first).length_and_unit() {
+        Some((_, d)) => row
+            .iter()
+            .all(|p| square_to(*p - *first, d).length() <= bound),
+        None => row.iter().all(|p| (*p - *first).length() <= bound),
+    }
+}
+
+/// The one wall of `walls`, other than that with the row `own`, that has an end within `near` of
+/// `corner` at `station`.
+fn wall_beside<'a>(
+    walls: &[(&'a BSplineSurface, (f64, f64))],
+    own: &[Vec3],
+    station: i32,
+    corner: Vec3,
+    near: f64,
+) -> Option<(&'a BSplineSurface, (f64, f64))> {
+    let mut beside = walls.iter().filter(|(net, span)| {
+        station_row(net, *span, station).is_some_and(|(row, _)| {
+            row.as_slice() != own
+                && [row.first(), row.last()]
+                    .into_iter()
+                    .flatten()
+                    .any(|p| (*p - corner).length() <= near)
+        })
+    });
+    let found = beside.next()?;
+    beside.next().is_none().then_some(*found)
+}
+
+/// Whether two segments cross: they come within `near` of each other at a point more than `near`
+/// from all four of their ends.
+fn segments_cross([p0, p1]: [Vec3; 2], [q0, q1]: [Vec3; 2], near: f64) -> bool {
+    let Some(((length_p, way_p), (length_q, way_q))) =
+        (p1 - p0).length_and_unit().zip((q1 - q0).length_and_unit())
+    else {
+        return false;
+    };
+    let gap = p0 - q0;
+    // The squared sine of their angle, from the cross product: `1 - cos²` rounds to 0 for segments
+    // nearly along each other.
+    let across = way_p.cross(way_q);
+    let apart = across.length_squared();
+    if apart <= 0.0 {
+        return false;
+    }
+    // How far along each segment the two lines are nearest.
+    let at_p = way_q.cross(gap).dot(across) / apart;
+    let at_q = way_p.cross(gap).dot(across) / apart;
+    let inside = |at: f64, length: f64| at > near && at < length - near;
+    inside(at_p, length_p)
+        && inside(at_q, length_q)
+        && (gap + way_p * at_p - way_q * at_q).length() <= near
+}
+
+/// Whether the walls on either side of the wall `s` over `v` pass through each other where it turns
+/// round. For a wall whose control `rows` are straight but do not all run one way, as when corners
+/// are turned or drawn to a few decimals.
+///
+/// Its width, taken along the longest control row, has both signs across the stations when it
+/// turns round. That alone proves nothing (a twisted wall may do it), so the crossing itself is
+/// looked for: at one station, the two walls beside it, both straight there, cross away from
+/// their ends ([`segments_cross`]). Those are two parts of the built outline with a point in
+/// common, so a loft whose walls stay apart is never refused. Curved walls beside it are not
+/// judged.
+fn crosses_where_it_turns_round(
+    s: &BSplineSurface,
+    v: (f64, f64),
+    rows: &[Vec<Vec3>],
+    nets: &[BSplineSurface],
+    (near, bound): (f64, f64),
+) -> Result<bool> {
+    if !rows.iter().all(|row| is_segment(row, bound)) {
+        return Ok(false);
+    }
+    let Some((_, d)) = rows
+        .iter()
+        .filter_map(|row| (*row.last()? - *row.first()?).length_and_unit())
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+    else {
+        return Ok(false);
+    };
+    // The longest the wall is at any station, and whether it points each way at some station.
+    let mut longest: Option<(f64, i32, Vec<Vec3>)> = None;
+    let (mut forward, mut back) = (false, false);
+    for station in 0..WALL_STATIONS {
+        let Some((row, _)) = station_row(s, v, station) else {
+            continue;
+        };
+        let Some(chord) = row.first().zip(row.last()).map(|(a, b)| *b - *a) else {
+            continue;
+        };
+        forward |= chord.dot(d) > near;
+        back |= chord.dot(d) < -near;
+        let length = chord.length();
+        if longest.as_ref().is_none_or(|(most, ..)| length > *most) {
+            longest = Some((length, station, row));
+        }
+    }
+    if !(forward && back) {
+        return Ok(false);
+    }
+    let Some((_, at, own)) = longest else {
+        return Ok(false);
+    };
+    let Some((first, last)) = own.first().zip(own.last()) else {
+        return Ok(false);
+    };
+    let walls = walls_of(nets)?;
+    let beside = |corner: &Vec3| wall_beside(&walls, &own, at, *corner, near);
+    let Some(((a, a_span), (b, b_span))) = beside(first).zip(beside(last)) else {
+        return Ok(false);
+    };
+    let segment = |net: &BSplineSurface, span: (f64, f64), station: i32| -> Option<[Vec3; 2]> {
+        let (row, _) = station_row(net, span, station)?;
+        let ends = [*row.first()?, *row.last()?];
+        is_segment(&row, bound).then_some(ends)
+    };
+    Ok((0..WALL_STATIONS).any(|station| {
+        segment(a, a_span, station)
+            .zip(segment(b, b_span, station))
+            .is_some_and(|(p, q)| segments_cross(p, q, near))
+    }))
+}
+
+/// The refusal of a loft whose walls pass through each other.
+fn walls_cross() -> SolidError {
+    SolidError::invalid_input(
+        OP_SKIN_PRIMITIVE,
+        "loft walls cross between sections: widen the narrow section or add an intermediate section to keep the walls apart",
+    )
+}
+
+/// Refuse the skin when two walls pass through each other where the straight wall between them,
+/// a span of `s`, reverses.
+///
+/// A span is straight, whichever way it points, when the controls of every row lie on lines of
+/// one direction ([`straight_along`]), within what a flat wall may stand off its plane
+/// ([`wall_flatness`]: sections turned or drawn to a few decimals do not put their corners
+/// exactly in line) or the evaluation's error bound if that is larger: its profile is then that
+/// line's direction at every station, also between rows, so it cannot turn but end for end. A
+/// twisted wall's rows point different ways and it is left alone. Opposite endpoint orders along
+/// that direction at two evaluated stations, each clear of the bound, prove by continuity that its ends meet between them; a
+/// control polygon that merely turns back proves nothing. Where they meet, the walls on either
+/// side of it leave one point. If both leave to the same side of the line, their order along it
+/// swaps there, so they pass through each other. If they leave to opposite sides, as at a step
+/// whose corner moves past the wall below it, the outline stays free of crossings and the skin is
+/// kept.
+///
+/// A span whose rows are straight but not all of one direction is judged by the crossing itself
+/// ([`crosses_where_it_turns_round`]).
+fn refuse_crossing_walls(
+    k: &Kernel,
+    s: &BSplineSurface,
+    nets: &[BSplineSurface],
+    near: f64,
+) -> Result<()> {
+    let domain = s.natural_uv_domain();
+    let (lo, hi) = (domain.min(), domain.max());
+    for (v0, v1) in profile_spans(s)? {
+        k.check_cancelled(OP_SKIN_PRIMITIVE)?;
+        // With weights constant along each profile row, blending rows cannot
+        // move a straight span sideways as its profile parameter changes.
+        let Some(net) = s.gw_nurb() else { continue };
+        let mut piece = net.clone();
+        if v0 > lo.y {
+            let Ok((_, right)) = split_srf(&piece, v0, Direction::V) else {
+                continue;
+            };
+            piece = right;
+        }
+        if v1 < hi.y {
+            let Ok((left, _)) = split_srf(&piece, v1, Direction::V) else {
+                continue;
+            };
+            piece = left;
+        }
+        if !piece.rows().all(|row| {
+            row.first()
+                .is_some_and(|first| row.iter().all(|p| p.w == first.w))
+        }) {
+            continue;
+        }
+        let box_uv = Extent2d::from_bounds(lo.x, v0, hi.x, v1);
+        let Some((rows, slack)) = s.piece_points(&box_uv) else {
+            continue;
+        };
+        let bound = (8.0 * slack).max(wall_flatness(near));
+        let Some(d) = straight_along(&rows, bound) else {
+            if crosses_where_it_turns_round(s, (v0, v1), &rows, nets, (near, bound))? {
+                return Err(walls_cross());
+            }
+            continue;
+        };
+        // Whether the walls beside this one leave it to the same side at `station`.
+        let same_side = |station: i32| -> Result<bool> {
+            let walls = walls_of(nets)?;
+            let Some((row, slack)) = station_row(s, (v0, v1), station) else {
+                return Ok(false);
+            };
+            let to = |corner: Option<&Vec3>| {
+                leaves_to(
+                    &walls,
+                    s,
+                    (v0, v1),
+                    station,
+                    (corner?, slack),
+                    (d, bound),
+                    near,
+                )
+            };
+            Ok(to(row.first())
+                .zip(to(row.last()))
+                .is_some_and(|(a, b)| a.dot(b) > 0.0))
+        };
+        // The last station with a clear width, and whether that width was positive.
+        let mut before: Option<(i32, bool)> = None;
+        for station in 0..WALL_STATIONS {
+            let Some((row, slack)) = station_row(s, (v0, v1), station) else {
+                continue;
+            };
+            let Some((first, last)) = row.first().zip(row.last()) else {
+                continue;
+            };
+            let width = (*last - *first).dot(d);
+            if width.abs() <= (4.0 * slack).max(bound) {
+                continue;
+            }
+            let forward = width > 0.0;
+            if let Some((earlier, was)) = before {
+                if was != forward && same_side(earlier)? && same_side(station)? {
+                    return Err(walls_cross());
+                }
+            }
+            before = Some((station, forward));
+        }
+    }
+    Ok(())
+}
+
 /// [`create_skin_primitive`], also returning which of `curves_3d` each side face was
 /// swept from (not upstream: tangency-labs/solidcore#3139). The skin is the one
 /// [`create_skin_primitive`] makes, bit for bit.
@@ -303,6 +700,32 @@ pub fn create_skin_primitive_with_sources_and_ends(
 
 /// `SmApiCreateSkinPrimitive`, tracing the side faces' curves into `trace` when given.
 fn skin_primitive(
+    k: &mut Kernel,
+    curves_in_each_profile: &[usize],
+    curves_3d: &[Option<&Curve>],
+    degree: usize,
+    cap_ends: bool,
+    ends: [SkinEnd; 2],
+    starts: SkinStarts,
+    trace: Option<&mut SkinTrace>,
+) -> Result<SkinPrimitive> {
+    let mut skin = spline_skin_primitive(
+        k,
+        curves_in_each_profile,
+        curves_3d,
+        degree,
+        cap_ends,
+        ends,
+        starts,
+        trace,
+    )?;
+    // Not upstream: the flat side walls are their planes (WR-782).
+    crate::sweep::skin_flat_walls::flat_walls_as_planes(k, &mut skin.brep, &skin.side_faces)?;
+    Ok(skin)
+}
+
+/// [`skin_primitive`] with every side wall still the B-spline it is made as.
+fn spline_skin_primitive(
     k: &mut Kernel,
     curves_in_each_profile: &[usize],
     curves_3d: &[Option<&Curve>],
@@ -386,9 +809,6 @@ fn skin_primitive(
             Ok((start, side, end))
         },
     )?;
-    // Not upstream: the flat side walls are their planes (WR-782).
-    let mut brep = brep;
-    crate::sweep::skin_flat_walls::flat_walls_as_planes(k, &mut brep, &side_faces)?;
     Ok(SkinPrimitive {
         brep,
         start_faces,
@@ -568,6 +988,7 @@ pub fn create_skin(k: &Kernel, profiles: &[BSplineCurve]) -> Result<BSplineSurfa
             deriv_surfs: Some([None, None]), // derivative surfaces
             degree: 3,
             section_params: None,
+            homogeneous_spacing: false,
         },
     )
 }
@@ -614,6 +1035,18 @@ mod tests {
             api_curves::create_circle(Point3::new(0.0, 0.0, z), 5.0 - z / 5.0).expect("c")
         });
         assert!(create_skin(k, &three).is_ok());
+    }
+
+    /// Two segments 1000 long that pass each other halfway, 5e-7 to either side at their ends: an
+    /// angle of 1e-9, whose cosine is 1 in double precision. Turned round to run apart from a
+    /// common corner, or side by side, they do not cross.
+    #[test]
+    fn segments_at_a_very_small_angle_cross_halfway() {
+        let line = |y0: f64, y1: f64| [Vec3::new(0.0, y0, 0.0), Vec3::new(1000.0, y1, 0.0)];
+        let along = line(0.0, 0.0);
+        assert!(segments_cross(along, line(5e-7, -5e-7), 1e-6));
+        assert!(!segments_cross(along, line(0.0, 1e-6), 1e-6));
+        assert!(!segments_cross(along, line(5e-7, 5e-7), 1e-6));
     }
 
     #[test]

@@ -455,8 +455,9 @@ impl Harness {
             || crate::timeline::naming_at_work()
             || !crate::drawing_jobs::idle(&self.app)
             || crate::drawing_workspace::drawing_settings::looking(&self.app)
-            // The Form's source curves: their "Updating preview…" line moves the panel's rows.
-            || crate::forms_prototype::source_curves_busy(&self.app)
+            // The Form's workers: an answer (the source curves' "Updating preview…" line, a tool's
+            // preview) moves the card's rows under a click.
+            || crate::forms_prototype::workers_busy(&self.app)
             // A step solving, unless the study plays on (a looping study never ends).
             || (crate::motion_study_job::solving(&self.app).is_some() && !crate::dialogs_motion::playing(&self.app))
     }
@@ -479,6 +480,21 @@ impl Harness {
             self.time = (self.time + draw + self.repaint_delay.as_secs_f64()).min(until);
         }
         drawn
+    }
+
+    /// Fills the undo history with small steps until it drops its oldest for each new one, and
+    /// returns its length then.
+    #[cfg(test)]
+    pub fn fill_undo_history(&mut self) -> usize {
+        for i in 0..1000 {
+            let len = self.app.session.undo.len();
+            self.app.run("parameters.add", json!({"name": format!("fill{i}"), "expression": "1 mm"})).unwrap();
+            if self.app.session.undo.len() == len {
+                self.settle();
+                return len;
+            }
+        }
+        panic!("the undo history has no limit");
     }
 
     /// `n` frames, each drawn once the dialog's preview worker has answered: what they show does
@@ -832,13 +848,11 @@ impl Harness {
                 self.call("ui.text", json!({ "text": t }))
             } else if let Some(at) = s.get("click") {
                 let [x, y] = self.reveal_dialog_handle(at)?;
-                // Hover first, as a hand does.
+                // Hover first, as a hand does. A line that came into a form meanwhile moved its buttons.
                 self.call("ui.move", json!({"x": x, "y": y}));
-                let [x, y] = if at.get("handle").and_then(Value::as_str).is_some_and(|name| name.starts_with("dialog:")) {
-                    self.reveal_dialog_handle(at).unwrap_or([x, y])
-                } else {
-                    [x, y]
-                };
+                let form = |name: &str| name.starts_with("dialog:") || name.starts_with("plugin_dialog:");
+                let [x, y] =
+                    if at.get("handle").and_then(Value::as_str).is_some_and(form) { self.reveal_dialog_handle(at).unwrap_or([x, y]) } else { [x, y] };
                 let mut p = json!({"x": x, "y": y, "double": flag("double"), "shift": flag("shift"), "ctrl": flag("ctrl"), "alt": flag("alt")});
                 if let Some(b) = s.get("button") {
                     p["button"] = b.clone();
