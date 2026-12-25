@@ -5062,6 +5062,24 @@ fn extend_dialog_shows_only_continuity_for_each_other() {
     choose_in(&mut h, "Continuity", "Tangent (G1)");
     let sent = extend_sent(&h);
     assert_eq!((&sent["up_to"], &sent["mode"]), (&json!("each_other"), &json!("tangent")), "{sent}");
+
+    // That choice is Continuity's own: Perpendicular, then Angle, are still there with Distance,
+    // and Tangent with Each Other after them.
+    for (option, mode) in
+        [("ui.extend_perpendicular", crate::dialogs_surface::EXTEND_PERPENDICULAR), ("ui.angle", crate::dialogs_surface::EXTEND_LAW)]
+    {
+        choose_in(&mut h, "Extent Type", "ui.distance");
+        choose_in(&mut h, "Type", option);
+        choose_in(&mut h, "Extent Type", "ui.extend_each_other");
+        assert_eq!(extend_sent(&h)["mode"], "tangent", "{option}: Continuity is as it was left");
+        choose_in(&mut h, "Continuity", "Curvature (G2)");
+        choose_in(&mut h, "Continuity", "Tangent (G1)");
+        choose_in(&mut h, "Extent Type", "ui.distance");
+        assert_eq!(extend_values(&h).2, mode, "{option}: the Type is as it was left");
+        assert_eq!(extend_sent(&h)["mode"], "law", "{option}");
+    }
+    choose_in(&mut h, "Type", "ui.extend_continue");
+    assert_eq!(extend_sent(&h)["mode"], "tangent", "Continue shows the Continuity chosen");
 }
 
 /// The 20 × 20 sheet on XY with, past its edge at x = 20: a surface body Wall across x = 30,

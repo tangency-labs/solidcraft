@@ -55,6 +55,8 @@ crate::dialog_descriptor::dialog_descriptors! {
         // side the face's normal points to, or the other side with `flip`. The angle is sent with
         // a law extension only: the command refuses it with any other mode. An extent that can't
         // take the mode chosen for another one sends natural ([`extend_sent_mode`]).
+        // `level`: the Continuity row's choice while `mode` holds a strip's Type (3 or 4), so that
+        // neither row changes the other's: Each Other shows and sends it, and Continue takes it back.
         // `extend_target`: up to a whole surface body, that body grows to meet the extension too
         // (Extend the target too, [`extend_options`]); sent with a whole body only (`commands`).
         Extend("surface.extend", "EXTEND", [("Edges", EDGES, true)],
@@ -64,12 +66,13 @@ crate::dialog_descriptor::dialog_descriptors! {
             each_other: bool = false => matches!(up_to, Some(ExtendTo::EachOther)),
             bounds: bool = false => matches!(up_to, Some(ExtendTo::Bounds)),
             mode: usize = 0 => extend_mode_index(*mode, angle.as_ref().map(ToString::to_string).as_deref()),
+            level: usize = 0 => 0,
             angle: String = EXTEND_ANGLE.into() => angle.as_ref().map_or_else(|| EXTEND_ANGLE.to_string(), ToString::to_string),
             flip: bool = false => angle.as_ref().is_some_and(|a| a.to_string().trim() == EXTEND_RIGHT_ANGLES[1]),
             extend_target: bool = false => *extend_target,
         } => {
             let mut p = if *to_object || *each_other || *bounds { json!({}) } else { json!({"distance": distance}) };
-            let mode = extend_sent_mode(*mode, *each_other, *bounds);
+            let mode = extend_sent_mode(*mode, *level, *each_other, *bounds);
             if let Some(word) = EXTEND_MODES.get(mode).filter(|_| mode > 0) {
                 p["mode"] = json!(word);
             }
@@ -571,10 +574,17 @@ pub(crate) fn extend_dropped_by_distance(v: &Value) -> bool {
 }
 
 /// The `mode` an extension sends, as the dialog's index: the one its rows show. Each Other only
-/// continues the faces and Back to Bounds is the surface itself, so a Type or Continuity chosen
-/// for another extent waits there, unsent, until that extent is chosen again.
-fn extend_sent_mode(mode: usize, each_other: bool, bounds: bool) -> usize {
-    if bounds || (each_other && mode >= EXTEND_LAW) { 0 } else { mode }
+/// continues the faces, as its Continuity row (`level` beside a strip's Type) says, and Back to
+/// Bounds is the surface itself, so a Type or Continuity chosen for another extent waits there,
+/// unsent, until that extent is chosen again.
+fn extend_sent_mode(mode: usize, level: usize, each_other: bool, bounds: bool) -> usize {
+    if bounds {
+        0
+    } else if each_other && mode >= EXTEND_LAW {
+        level
+    } else {
+        mode
+    }
 }
 
 /// Extend's Options, the last of its rows. Extend the target too shows with a whole surface body in
@@ -833,7 +843,7 @@ pub(crate) fn rows(
                 [Field::choice("th_op", "Operation", operation, &crate::dialogs_new_component::LABELS).reveals(&[crate::dialogs::targets::TARGETS])],
             );
         }
-        Surf::Extend { distance, to_object, each_other, bounds, mode, angle, flip, .. } => {
+        Surf::Extend { distance, to_object, each_other, bounds, mode, level, angle, flip, .. } => {
             let mut extent = if *bounds {
                 3
             } else if *each_other {
@@ -869,6 +879,10 @@ pub(crate) fn rows(
             if !*each_other {
                 render(host, [Field::choice("sx_type", "Type", &mut kind, &EXTEND_TYPES).with_help(tr!("ui.extend_type_tip"))]);
             }
+            // The Continuity chosen waits beside a strip's Type, and comes back with Continue.
+            if kind > 0 && *mode < EXTEND_LAW {
+                *level = *mode;
+            }
             if kind == 1 {
                 *mode = EXTEND_PERPENDICULAR;
                 render(host, [Field::toggle("sx_flip", "Flip", flip)]);
@@ -877,19 +891,17 @@ pub(crate) fn rows(
                 enter |= render(host, [Field::expr("angle", "Angle", angle, "")]);
             } else {
                 if *mode >= EXTEND_LAW && !*each_other {
-                    *mode = 0;
+                    *mode = *level;
                 }
-                // The shared continuity picker, with Natural (the surface itself) first. A strip's
-                // Type waiting for another extent shows as Natural, which Each Other sends.
-                let mut level = (*mode > 0 && *mode < EXTEND_LAW).then_some(*mode);
-                let shown = level;
+                // The shared continuity picker, with Natural (the surface itself) first. With a
+                // strip's Type waiting for another extent, Each Other's choice is kept beside it.
+                let chosen = if *mode >= EXTEND_LAW { level } else { mode };
+                let mut level = (*chosen > 0).then_some(*chosen);
                 // Natural's own hover line first, then a line per level.
                 let levels = extend_levels(level);
                 let help = format!("{}\n{}", tr!("ui.extend_natural_tip"), continuity_help(levels, None));
                 continuity::field_with_own("sx_cont", "Continuity", "ui.extend_natural", &mut level, levels, &help, |field| render(host, [field]));
-                if level != shown {
-                    *mode = level.unwrap_or(0);
-                }
+                *chosen = level.unwrap_or(0);
             }
         }
         Surf::Revolve { angle, symmetric, .. } => {
