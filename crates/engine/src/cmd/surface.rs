@@ -926,7 +926,10 @@ fn midsurface_input(s: &Session, p: &Value, cmd: &str) -> Result<MidsurfaceInput
     let min = min_given.as_ref().map_or(0.0, |(_, v)| *v);
     let min_aspect = match p.get("min_aspect") {
         None | Some(Value::Null) => 5.0,
-        Some(v) => v.as_f64().filter(|a| a.is_finite() && *a >= 0.0).ok_or_else(|| bad(cmd, "`min_aspect` must be a number, 0 or more"))?,
+        Some(v) => v
+            .as_f64()
+            .filter(|a| a.is_finite() && (0.0..1e9).contains(a))
+            .ok_or_else(|| bad(cmd, "`min_aspect` must be a number, 0 or more and below 1e9"))?,
     };
     let max = match &max_given {
         Some((_, v)) => *v,

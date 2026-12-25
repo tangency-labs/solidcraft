@@ -2567,6 +2567,7 @@ mod loft_ring;
 mod loft_round_rims_import_saved;
 mod loft_spacing;
 mod loose_hole_rim_join_refused_saved;
+mod lost_piece_beside_rounded_bore_saved;
 mod match_surface_gap_saved;
 mod midsurface_blend_pairs_saved;
 mod midsurface_stepped_wall_saved;
@@ -2581,6 +2582,7 @@ mod nudge_slivers;
 mod offset_after_curvature_corner_saved;
 mod offset_behind_bend_saved;
 mod offset_blunt_rounds_saved;
+mod offset_crease_at_a_corner_saved;
 mod offset_face_keeps_bends_saved;
 mod offset_face_ring_saved;
 mod offset_face_round_past_corner;
@@ -2592,6 +2594,7 @@ mod offset_part_turn_twice;
 mod offset_two_bosses_saved;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
+mod patch_crown_saved;
 mod patch_half_discs_saved;
 mod patch_plate_plug_saved;
 mod patch_round_holes;
@@ -2642,6 +2645,7 @@ mod steps_fixed_since_saved;
 mod stitch_mirrored_nose_saved;
 mod surface_offset_apart_saved;
 mod surface_offset_far_saved;
+mod surface_pick_near_edge_end_saved;
 mod sweep_into_itself;
 mod tab_slot_moved_saved;
 mod tangent_split_refused_saved;
@@ -5569,6 +5573,49 @@ fn section_planes_flip_on_their_own() {
     assert_eq!(s.section[0], first, "the first plane keeps its side");
     assert!((s.section[1].normal + Vec3::X).len() < 1e-12 && (s.section[1].origin.x - 22.0).abs() < 1e-12, "{:?}", s.section[1]);
     assert!(hidden(&s, [10.0, 5.0, 10.0]) && !hidden(&s, [30.0, 5.0, 10.0]));
+}
+
+/// An open Section Analysis dialog's cut is the one its command makes, worked out on the model as
+/// it is shown: while results are out of date (a sketch being dragged), the command brings the
+/// model up to date first, and each step of the plane's drag evaluated the whole design again.
+#[test]
+fn a_section_preview_cuts_the_model_as_shown_and_evaluates_nothing() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let sketch = s.active_sketch.unwrap();
+    let line = run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    run(&mut s, "inspect.section", json!({"plane": "YZ", "at": 10}));
+    let on_show = s.section_state();
+    let changes = [
+        json!({"plane": "XZ", "offset": -15}),
+        json!({"plane": "XY", "at": 5, "add": true, "flip": true}),
+        json!({"plane": "XZ", "offset": -8, "replace": 1, "slice": 2}),
+        json!({"plane": "XZ", "replace": 9}),
+    ];
+    let expected: Vec<_> = changes
+        .iter()
+        .map(|p| {
+            let mut copy = s.scratch();
+            copy.set_section_state(on_show.clone());
+            let _ = copy.execute("inspect.section", p);
+            copy.section_state()
+        })
+        .collect();
+    assert_eq!(expected[3], on_show, "a plane the section does not have changes nothing");
+
+    run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+    run(&mut s, "sketch.drag", json!({"entity": format!("{line}.end"), "from": [40, 0], "to": [45, 3], "live": true}));
+    assert!(s.model.is_stale(), "a drag leaves the features after its sketch for later");
+    let mut command = s.scratch();
+    command.execute("inspect.section", &changes[0]).unwrap();
+    assert!(command.evaluations > 0, "the command evaluates the design first");
+    for (p, expected) in changes.iter().zip(&expected) {
+        assert_eq!(&s.section_preview(on_show.clone(), p), expected, "{p}");
+        assert_eq!(s.section_tried(&on_show, p).0.evaluations, 0, "{p}: nothing is evaluated");
+    }
+    assert!(s.model.is_stale() && s.section_state() == on_show, "the design and its section are left as they were");
 }
 
 /// Every change to a section is one undo step, undone and redone like any other, and none

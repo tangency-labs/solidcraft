@@ -970,9 +970,6 @@ fn a_sheet_with_an_offset_section_draws_only_the_jog_beside_a_blind_pocket() {
 /// The cubic side of a 100 × 40 × 1 mm plate's round lies a little off its circular rims.
 #[test]
 fn a_thin_section_across_a_spline_round_fills_and_exports() {
-    use solidcraft_geom::Region2Geom;
-    use solidcraft_geom::paper::{Item, ObjectKind};
-
     let folder = Folder::new("drawing-thin-section-spline-round");
     let step = folder.path("plate.step");
     std::fs::write(&step, include_bytes!("../../../../tests/step-regressions/thin_plate_spline_round.step")).unwrap();
@@ -986,14 +983,26 @@ fn a_thin_section_across_a_spline_round_fills_and_exports() {
         "drawing.view.section",
         json!({"parent": std["top"], "line": {"kind": "full", "points": [[-10, 37], [110, 37]], "arrows": "left"}}),
     );
-    let reply = run(&mut s, "drawing.scene", json!({"sheet": "Sheet 1"}));
+    let (solid, pdf, dxf) = thin_section_exports(&mut s, &section, false);
+    assert_eq!(solid, 0);
+    run(&mut s, "drawing.view.edit", json!({"view": section["view"], "set": {"hatch_thin_faces": true}}));
+    let (strokes, hatched_pdf, hatched_dxf) = thin_section_exports(&mut s, &section, true);
+    assert_eq!((hatched_pdf, hatched_dxf), (pdf + strokes, dxf + strokes));
+}
+
+/// Compare the number of new strokes in both vector exports with the sheet's hatching.
+fn thin_section_exports(s: &mut Session, section: &Value, lines: bool) -> (usize, usize, usize) {
+    use solidcraft_geom::Region2Geom;
+    use solidcraft_geom::paper::{Item, ObjectKind};
+
+    let reply = run(s, "drawing.scene", json!({"sheet": "Sheet 1"}));
     let view = reply["views"].as_array().unwrap().iter().find(|v| v["view"] == section["view"]).unwrap();
     assert_eq!(view["status"], "drawn", "{view}");
-    assert_eq!(view["hatches"][0]["filled"], true, "{view}");
+    assert_eq!(view["hatches"][0]["filled"], !lines, "{view}");
 
     let sheet = s.drawing("test").unwrap().sheets[0].id;
     let id = ids::decode(section["view"].as_str().unwrap()).unwrap();
-    let scene = sheet_scene(&s, sheet);
+    let scene = sheet_scene(s, sheet);
     let group = scene.groups.iter().find(|g| g.object == id && g.kind == ObjectKind::View).unwrap();
     let fills: Vec<_> = group
         .items
@@ -1003,16 +1012,35 @@ fn a_thin_section_across_a_spline_round_fills_and_exports() {
             _ => None,
         })
         .collect();
-    assert_eq!(fills.len(), 1);
     // The cut is a 1 mm tall rectangle ending where y = 37 meets the r = 10 round centered at (90, 30).
     let expected_area = 90.0 + 51.0_f64.sqrt();
-    let area = fills[0].area();
-    assert!((area - expected_area).abs() < 1e-4, "filled area {area} mm², expected {expected_area} mm²");
+    let area = if lines {
+        use crate::drawing_view::{drawn_view, hatches, measured, shown, view_frame};
 
-    let pdf = exported(&mut s, json!({"sheet": "Sheet 1", "format": "pdf"}));
+        assert!(fills.is_empty());
+        assert!(view["hatches"][0]["strokes"].as_u64().is_some_and(|n| n > 0), "{view}");
+        // Strokes carry no area in the paper scene. Measure the projected section that supplied them.
+        let section = drawn_view(s, s.drawing("test").unwrap(), id).unwrap();
+        let source = shown(s);
+        let (set, extents) = measured(&source, &section).unwrap();
+        let frame = view_frame(&section, &extents.model, cad_values::Vec2::ZERO, "test").unwrap();
+        let hatch = hatches(&set, section.cut.as_ref().unwrap(), &frame, section.line_group.value);
+        assert_eq!(hatch.bodies.len(), 1);
+        assert_eq!(hatch.bodies[0].regions.len(), 1);
+        hatch.bodies[0].regions[0].area()
+    } else {
+        assert_eq!(fills.len(), 1);
+        fills[0].area()
+    };
+    assert!((area - expected_area).abs() < 1e-4, "section area {area} mm², expected {expected_area} mm²");
+
+    let pdf = exported(s, json!({"sheet": "Sheet 1", "format": "pdf"}));
     assert!(pdf.starts_with(b"%PDF-"));
-    let dxf = exported(&mut s, json!({"sheet": "Sheet 1", "format": "dxf"}));
-    solidcraft_io::read_dxf_file(std::str::from_utf8(&dxf).unwrap()).unwrap();
+    let dxf = exported(s, json!({"sheet": "Sheet 1", "format": "dxf"}));
+    let dxf = solidcraft_io::read_dxf_file(std::str::from_utf8(&dxf).unwrap()).unwrap();
+    let thin = dxf.entities().iter().filter(|entry| dxf.layer(entry.layer()).unwrap().name() == "THIN").count();
+    let pdf_strokes = pdf_pages(&pdf)[0].1.lines().filter(|line| *line == "S").count();
+    (view["hatches"][0]["strokes"].as_u64().unwrap() as usize, pdf_strokes, thin)
 }
 
 /// Intersect the rendered hatch strokes with two horizontal lines through a blind pocket.
