@@ -825,8 +825,8 @@ cover the colours. Click the analysis at the bottom of the view for the colour k
 range the colours run between; by default it reaches as far as the largest distance, the same both
 ways. **Limit** leaves out what is further away than the length typed under **Within**. What has
 nothing of the second body opposite it, past that length or past the edge of a surface body, is
-hatched grey and counts neither in the largest distance nor in the mean. The colours change nothing in the
-design and are no undo step; the × of the analysis turns them off.
+hatched grey and counts neither in the largest distance nor in the mean. The colours change nothing
+in the design and are no undo step; the × of the analysis turns them off.
 
 A command gets the same with `map`:
 
