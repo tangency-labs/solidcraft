@@ -169,8 +169,9 @@ fn reaching_a_limit_is_good() {
     for variable in &mut study.variables {
         variable.process = Process::Normal { mean_offset: 0.0, width: NormalWidth::StdDev(0.0) };
     }
-    assert!(30.0 - 29.6 != 0.4, "the case no longer tests rounding");
-    assert_eq!(simulate(&study, &Plan::new(1), NEVER).unwrap().assembly.good, 10_000);
+    let r = simulate(&study, &Plan::new(1), NEVER).unwrap();
+    assert_ne!(r.closing_dimensions[0].values.unwrap().seen.min, 0.4, "the case no longer tests rounding");
+    assert_eq!(r.assembly.good, 10_000);
 }
 
 /// Two bounded parts whose gap is -0.3 to 1.1 at worst never pass it, and come out over most of it.
