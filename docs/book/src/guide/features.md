@@ -515,6 +515,11 @@ takes **Constant radius** and **Exact** fit. Its **Setback** is how far along ea
 corner the patch starts, one distance for every corner (`setbacks`); left empty, it is 1.5 × the
 radius.
 
+Draft leans the faces you pick by an angle to the direction of pull, about the line where each one
+crosses the neutral plane. The angle is added to the wall's own slope: a wall that already leans 5°,
+drafted 2° more, ends at 7°. To end at a known slope, give the difference. With **Tangent** on, the
+angle is measured from the direction of pull instead.
+
 In **Modify → Draft**, turn on **Tangent** to fill an undercut under a round. Pick the curved
 face and a neutral plane that touches or cuts the part. Draft finds the reflect lines where
 the new walls meet the round at the requested slope. It extends those walls to the plane,

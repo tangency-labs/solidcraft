@@ -178,7 +178,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "sign?: bool (the app's own Save only: sign the save with GnuPG, appending a provenance record; container only; a script or agent is refused); ",
             "signing_key?: fingerprint or user id (default: GnuPG's default signing key) → signature: {method, fingerprint, user_id?} when signed; ",
             "also_export?: [stl|3mf|step] (once the design is written, also export it beside the design file with the same base name, part.sc → part.stl, part.3mf, part.step, as file.export with nothing selected and its default options; an existing file of that name is replaced, each written atomically; default: the design's own choice, its `also_export` property set in Design Properties or with document.metadata.set, none when it has none; [] writes none; an export that fails does not fail the save → also_exported: [{format, path, error?}]; a design with no bodies writes none); ",
-            "→ print_faces_left_out: the bodies the design shows, by their shown names, whose print faces the file was written without, because they are not kept (the app's Keep print faces preference, off by default; the design keeps them); empty otherwise",
+            "→ print_faces_left_out: the bodies the design shows, by their shown names, whose print faces the file was written without, because they are not kept (the app's Keep print faces preference, off by default; the design keeps them); empty otherwise; drawings_moved_in as file.save_as",
         )),
     CommandSpec::new("file.save_as", "Save As", crate::checked!("file.save_as", save_as)).any_part()
         .icon("save")
@@ -196,7 +196,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "preview?: bool (saved display meshes, default: false); ",
             "overwrite?: bool (as file.save, when `path` is the design's own file); ",
             "sign?: bool and signing_key? (as file.save, and likewise only from the app's own Save); ",
-            "also_export?: [stl|3mf|step] (as file.save: also export the design beside the new file, part.sc → part.stl, part.3mf, part.step; default: the design's own also_export property → also_exported) → print_faces_left_out as file.save",
+            "also_export?: [stl|3mf|step] (as file.save: also export the design beside the new file, part.sc → part.stl, part.3mf, part.step; default: the design's own also_export property → also_exported) → print_faces_left_out as file.save; drawings_moved_in: the drawings the design kept in drawing files (.scdwg), by name, when it is saved to another file: the new file holds them itself, and the drawing files are not changed and still draw the original",
         )),
     CommandSpec::new("file.package", "Package", crate::checked!("file.package", package)).any_part()
         .icon("save")
@@ -3712,7 +3712,8 @@ fn host_saving(s: &Session) -> bool {
 /// version the design replaces (its `.bak`). Worked out before anything is written, since the
 /// `.bak` can replace a link one of them is. `None` when a link can't be followed.
 pub(super) fn files_to_write(s: &Session, path: &str) -> Option<Vec<std::path::PathBuf>> {
-    let drawings = s.drawing_files.iter().filter(|(id, _)| s.doc.drawing(**id).is_some()).map(|(_, file)| file.as_str());
+    let writes = s.writes_drawing_files(path);
+    let drawings = s.drawing_files.iter().filter(|(id, _)| writes && s.doc.drawing(**id).is_some()).map(|(_, file)| file.as_str());
     let mut files = Vec::new();
     for given in drawings.chain([path]) {
         let given = std::path::Path::new(given);
@@ -3873,6 +3874,8 @@ fn write_bytes(
     let host_save = host_saving(s);
     // What a host writes later is not known here: every cached digest is forgotten.
     let to_write = if host_save { None } else { files_to_write(s, path) };
+    // Another file than the one the drawing files draw: they stay the original's.
+    let to_another_file = !s.drawing_files.is_empty() && !s.writes_drawing_files(path);
     // The drawings kept in files of their own go first: a drawing file that can't be written
     // stops the save, so the design's file never leaves out a drawing that is nowhere.
     if !host_save {
@@ -3891,6 +3894,12 @@ fn write_bytes(
         })?
     };
     super::component_link::forget_file_digests(measure_written(to_write).as_deref());
+    // The new file holds the drawings from now on.
+    let mut drawings_moved_in = Vec::new();
+    if to_another_file {
+        let files = std::mem::take(&mut s.drawing_files);
+        drawings_moved_in.extend(files.keys().filter_map(|id| s.doc.drawing(*id)).map(|drawing| drawing.name.clone()));
+    }
     s.path = Some(path.to_string());
     s.disk = disk;
     s.read_only = false;
@@ -3914,6 +3923,7 @@ fn write_bytes(
         warnings: cache_not_saved.as_ref().filter(|_| s.active_sketch.is_none()).map(|message| vec![message.clone()]),
         link_warning: None,
         cache_not_saved,
+        drawings_moved_in,
         // The file's copy left them out (`design_at`); the session keeps them (#11512).
         print_faces_left_out: if s.keep_print_faces { Vec::new() } else { super::print_face::bodies_with_print_faces(s) },
         not_kept: None,
@@ -4470,9 +4480,13 @@ impl Session {
         if !self.linked_bodies {
             super::component_link::leave_out_linked_bodies(&mut design, &self.doc, self.path.as_deref());
         }
-        // A drawing kept in a drawing file of its own is written there, not here. A browser's
-        // save writes the design alone, so the design keeps it there.
-        if !host_saving(self) && design.drawings.iter().any(|d| self.drawing_files.contains_key(&d.id)) {
+        // A drawing kept in a drawing file of its own is written there, not here, unless this is
+        // a copy saved to another file. A browser's save writes the design alone, so the design
+        // keeps it there.
+        if !host_saving(self)
+            && path.is_none_or(|path| self.writes_drawing_files(path))
+            && design.drawings.iter().any(|d| self.drawing_files.contains_key(&d.id))
+        {
             design.to_mut().drawings.retain(|d| !self.drawing_files.contains_key(&d.id));
         }
         // The kernel route it is saved on, when not all solidcore (`kernel_stamp`): what the
@@ -4521,6 +4535,10 @@ impl Session {
                 self.doc = done.doc.clone();
                 self.refresh();
             }
+        }
+        // Saved to another file: the drawing files stay the original's, as in the save itself.
+        if done.path.as_deref().is_some_and(|path| !self.writes_drawing_files(path)) {
+            self.drawing_files.clear();
         }
         self.path.clone_from(&done.path);
         self.disk = done.disk;
@@ -11334,17 +11352,15 @@ Shape { geometry Box { size 2 2 2 } }",
         drop(waiting);
         let mut before: Value = serde_json::from_str(&unsettled).unwrap();
         assert_eq!(before.as_object_mut().unwrap().remove("pieces_named_before"), Some(json!(true)));
-        if let Some(pending) = before["format_pending"].as_array_mut() {
-            pending.retain(|name| name != "join-piece-names-settled");
-            for (file, text) in [("this-build.json", unsettled), ("the-build-before.json", before.to_string())] {
-                let file = dir.path().join(file);
-                std::fs::write(&file, text).unwrap();
-                let mut s = Session::default();
-                let reply = s.execute("doc.open", &json!({"path": file})).unwrap();
-                assert_eq!(reply["warnings"].to_string().matches("check that Mv, made on one of them").count(), 1, "{reply}");
-                stored(&s);
-                assert!(!s.is_dirty() && s.undo.is_empty());
-            }
+        crate::format_test_util::saved_without(&mut before, "join-piece-names-settled");
+        for (file, text) in [("this-build.json", unsettled), ("the-build-before.json", before.to_string())] {
+            let file = dir.path().join(file);
+            std::fs::write(&file, text).unwrap();
+            let mut s = Session::default();
+            let reply = s.execute("doc.open", &json!({"path": file})).unwrap();
+            assert_eq!(reply["warnings"].to_string().matches("check that Mv, made on one of them").count(), 1, "{reply}");
+            stored(&s);
+            assert!(!s.is_dirty() && s.undo.is_empty());
         }
         let hub = on_the_hub(&opened);
         let again = dir.path().join("again.json");

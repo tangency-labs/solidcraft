@@ -45,6 +45,24 @@ impl SurfaceDirection {
     }
 }
 
+/// The side of its source curve a [`LinkSource::FaceOffset`] goes to, seen along the curve's
+/// direction with the normal of the face's surface pointing up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FaceOffsetSide {
+    Left,
+    Right,
+}
+
+/// The side a [`LinkSource::FaceOffset`] keeps, with the face point it was picked by. An older
+/// version that picks another point leaves this as it was, so it counts only while the link still
+/// has that point.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PickedSide {
+    pub side: FaceOffsetSide,
+    pub at: Vec3,
+}
+
 /// What a [`LinkSource::Helix`] is given besides where it starts and ends.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -194,6 +212,9 @@ pub enum LinkSource {
     /// lying on it. Fitted within `tolerance` mm (none: [`FACE_OFFSET_TOLERANCE`]). 3D curves.
     /// `flip`: from a `SketchCurve`, to the other side of it than `at` (an edge's offset always
     /// goes into the face).
+    /// `side`: from a `SketchCurve`, the side of it that `at` was on when it was picked. The
+    /// offset stays on that side when the curve moves past `at` (#37146). None, or kept for
+    /// another point than `at`: the side `at` is on now, as in a design saved before `side` was.
     FaceOffset {
         body: String,
         at: Vec3,
@@ -203,6 +224,8 @@ pub enum LinkSource {
         tolerance: Option<f64>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         flip: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        side: Option<PickedSide>,
     },
     /// The outline of a body spun about an axis (world line), laid into the sketch plane.
     Spun { body: String, origin: Vec3, dir: Vec3 },
