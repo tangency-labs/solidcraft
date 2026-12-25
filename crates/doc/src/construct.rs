@@ -2415,6 +2415,16 @@ impl GeoRef {
         }
     }
 
+    /// Take a vertex pick's edge names away where they find another corner than the picked one: the
+    /// placements of one component share their edge names, and the names find the first one's.
+    pub fn drop_names_of_another_corner(&mut self, st: &ModelState) {
+        let GeoRef::Vertex { at, edges } = self else { return };
+        let reach = bodies(st).map(|b| (b.body.size() * 1e-3).max(1e-3)).fold(1e-3, f64::max);
+        if edges.as_deref().and_then(|names| named_vertex(st, *at, names)).is_some_and(|v| v.dist(*at) > reach) {
+            *edges = None;
+        }
+    }
+
     /// [`Self::name_picks`] of a pick made on the body called `picked`: a face is named on that
     /// body, and keeps the body where several bodies have a face of the name (#31340, #33219). A
     /// body with no face at the point names none, so the face there is named as with no body given.

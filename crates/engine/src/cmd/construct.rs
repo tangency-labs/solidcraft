@@ -8,7 +8,7 @@
 
 use cad_values::Vec3;
 use serde_json::Value;
-use solidcraft_doc::construct::{AxisDef, DatumItem, GeoRef, PointDef, SnapAt};
+use solidcraft_doc::construct::{AxisDef, DatumItem, GeoRef, PointDef};
 use solidcraft_doc::{FeatureKind, PlaneRef};
 
 use super::CommandSpec;
@@ -383,30 +383,35 @@ fn geo_in(s: &Session, v: Option<&Value>, cmd: &str, what: &str, st: &solidcraft
         Err(GeoFormError::Saved(e)) => return Err(bad(cmd, format!("`{what}`: {e}"))),
         Err(GeoFormError::Unknown) => return Err(bad(cmd, format!("`{what}` must be {REF}"))),
     };
-    // A flat face's centre is picked where the model shows the face, so the face is named there.
-    // In the unplaced model a moved part's face is elsewhere: it would get no name, or that of
-    // another part's face lying at the pick. Points already in a moved component's own frame
-    // (`frames::mapped`) are named in `st`.
-    let shown;
-    let st = if matches!(g, GeoRef::Snap { kind: SnapAt::FaceCentre, .. })
-        && (cmd.starts_with("construct.") || cmd.starts_with("frame."))
-        && (!crate::frames::mapped() || solidcraft_doc::is_identity(&s.active_component_frame()))
-    {
-        shown = s.world_state()?;
-        &*shown
-    } else {
-        st
-    };
+    let new_corner = matches!(g, GeoRef::Vertex { edges: None, .. });
     // A face picked on a body is named on that body: the cut faces of a split body share a
     // name, and the body says which half was picked (#31340).
     g.name_picks_on(st, v.get("body").and_then(Value::as_str));
+    // The placements of a component share their edge names, and a corner's names find the first
+    // placement's: a corner of another one goes by its place. Names saved before stay: their corner may
+    // have moved since it was picked.
+    if new_corner && !s.doc.occurrences.is_empty() && solidcraft_doc::is_identity(&s.active_component_frame()) {
+        g.drop_names_of_another_corner(st);
+    }
     // Given no body, a face both halves of a split hold at the point is not guessed (#31340):
     // an offset or a midplane goes the way the half's face points. A tangent plane is the one
     // plane both halves' faces lie on, whichever is picked (#31138).
-    if cmd != "construct.plane.tangent"
-        && let [_, _, ..] = g.face_bodies(st).as_slice()
-    {
-        return Err(bad(cmd, format!("faces of several bodies meet at `{what}` ({}): name one with `body`", g.face_bodies(st).join(", "))));
+    let meeting = g.face_bodies(st);
+    if let [first, _, ..] = meeting.as_slice() {
+        let source = |body: &str| st.body(body).map(solidcraft_doc::ModelBody::definition_name);
+        if meeting.iter().all(|body| source(body) == source(first)) {
+            // Two placements of one component touch with the same face: the first, as a face with
+            // no name is found.
+            let face = match &mut g {
+                GeoRef::Snap { of, .. } => &mut **of,
+                picked => picked,
+            };
+            if let GeoRef::Face { body, .. } = face {
+                *body = Some(first.as_str().into());
+            }
+        } else if cmd != "construct.plane.tangent" {
+            return Err(bad(cmd, format!("faces of several bodies meet at `{what}` ({}): name one with `body`", meeting.join(", "))));
+        }
     }
     // A construction's picks are read where the design places the bodies (`frames::pending_pick_frame`).
     if cmd.starts_with("construct.")
@@ -469,13 +474,14 @@ pub(super) fn pick_ref(s: &Session, v: Option<&Value>, cmd: &str, what: &str) ->
     geo_in(s, v, cmd, what, &*pick_names(s)?)
 }
 
-/// The model a construction command names its picks in. Where the feature goes into a moved
-/// component's frame (`component::to_active_frame`), its picks are still in the world, so they
-/// are named in the world, where they lie, and keep that name as they move (#30211). Named in
-/// the unmoved model, a pick would take the name of whatever lies at its world position there:
-/// another body of the component, or a root body.
+/// The model a construction command names its picks in: the world, where they lie, whichever
+/// component is active. They keep that name where the feature then goes into a moved component's
+/// frame (`component::to_active_frame`, #30211). Named in the unmoved model, a pick would take the
+/// name of whatever lies at its world position there, another part's too, or get none on a moved
+/// part. Only picks already in a moved component's own frame (`frames::mapped`) are named in it.
 pub(super) fn pick_names(s: &Session) -> Result<std::sync::Arc<solidcraft_doc::ModelState>> {
-    if super::component::moves_into_active_frame(s) { s.world_state() } else { Ok(s.model.state()) }
+    let in_component = crate::frames::mapped() && !solidcraft_doc::is_identity(&s.active_component_frame());
+    if in_component { Ok(s.model.state()) } else { s.world_state() }
 }
 
 fn axis_face(s: &mut Session, p: &Value) -> Result<Value> {
