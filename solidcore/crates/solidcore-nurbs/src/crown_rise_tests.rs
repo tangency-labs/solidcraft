@@ -186,7 +186,7 @@ fn converging_normals_keep_the_crown_open() {
             arc[k] + Vec3::Y * l as f64
         })
         .unwrap();
-        for height in [-1.0, -1.5, -3.0, -0.5, 1.0] {
+        for height in [-3.0, -1.5, -1.0, -0.5, -0.25, 1.0] {
             let offsets = crown_offsets(points.cells(), factors, height, Some(Vec3::Z), |i, j| {
                 Some(arc[indices(i, j).0])
             })
@@ -195,17 +195,102 @@ fn converging_normals_keep_the_crown_open() {
                 for (l, &rise) in across.iter().enumerate() {
                     let (i, j) = indices(k, l);
                     let d = offsets.get(i, j).copied().flatten().unwrap();
-                    if height <= -1.0 {
-                        assert_eq!(d.x, 0.0);
-                        assert_eq!(d.y, 0.0);
-                        let broad = height.max(-2.0);
-                        let top = 1.0 - crate::powi(1.0 - rise, 3);
-                        assert_eq!(d.z, broad * top + (height - broad) * rise);
+                    if height < -0.5 {
+                        let safe = -0.5 * rise;
+                        let extra = (height + 0.5) * rise;
+                        let expected = *n * safe + Vec3::Z * extra;
+                        assert!(
+                            (d - expected).len() < 1e-12,
+                            "{height}: {d:?} vs {expected:?}"
+                        );
                     } else {
                         assert_eq!(d, *n * (height * rise));
                     }
                 }
             }
+            // Transverse separation stays strictly at least half the original span.
+            let moved = |k: usize| {
+                let (i, j) = indices(k, 3);
+                points.get(i, j).copied().unwrap() + offsets.get(i, j).copied().flatten().unwrap()
+            };
+            assert!(moved(1).x - moved(0).x >= 0.3 - 1e-12);
+            assert!(moved(2).x - moved(1).x >= 0.3 - 1e-12);
         }
+    }
+}
+
+#[test]
+fn crown_offsets_rejects_non_finite_inputs() {
+    let ok = [Vec3::ZERO];
+    let nan_pt = [Vec3::new(f64::NAN, 0.0, 0.0)];
+    let one = [1.0];
+    let nan_f = [f64::NAN];
+    assert_eq!(
+        crown_offsets(&nan_pt, [&one, &one], 1.0, None, |_, _| Some(Vec3::Z)),
+        Err(Refusal::Numerical)
+    );
+    assert_eq!(
+        crown_offsets(
+            &ok,
+            [&one, &one],
+            1.0,
+            Some(Vec3::new(0.0, f64::INFINITY, 1.0)),
+            |_, _| Some(Vec3::Z)
+        ),
+        Err(Refusal::Numerical)
+    );
+    assert_eq!(
+        crown_offsets(&ok, [&nan_f, &one], 1.0, None, |_, _| Some(Vec3::Z)),
+        Err(Refusal::Numerical)
+    );
+    assert_eq!(
+        crown_offsets(&ok, [&one, &one], f64::NAN, None, |_, _| Some(Vec3::Z)),
+        Err(Refusal::Numerical)
+    );
+}
+
+#[test]
+fn crown_offsets_are_continuous_and_monotone_across_switch_threshold() {
+    // Parabolic cap S(u,v) = (u - 0.5, v - 0.5, 2.5 - 6 (u - 0.5)^2) over [0, 1]^2
+    // with 16 uniform cubic spans and two held rows on each side.
+    let space = even(3, 16);
+    let rise = crown_rise(&space, 2, Reach::Over).unwrap();
+    let knots = space.knots();
+    let n = rise.len();
+    let avg = |i: usize| (knots[i + 1] + knots[i + 2] + knots[i + 3]) / 3.0;
+    let pts = Grid::from_fn([n, n], |i, j| {
+        let u = avg(i) - 0.5;
+        let v = avg(j) - 0.5;
+        Vec3::new(u, v, 2.5 - 6.0 * u * u)
+    })
+    .unwrap();
+    let normal = |i: usize, j: usize| {
+        if rise[i] == 0.0 || rise[j] == 0.0 {
+            return None;
+        }
+        let u = avg(i) - 0.5;
+        // Surface normal proportional to (12 u, 0, 1).
+        let raw = Vec3::new(12.0 * u, 0.0, 1.0);
+        Some(raw * (1.0 / raw.len()))
+    };
+    let mean_z = |h: f64| {
+        let off = crown_offsets(pts.cells(), [&rise, &rise], h, Some(Vec3::Z), normal).unwrap();
+        let sum: f64 = pts
+            .cells()
+            .iter()
+            .zip(off.cells())
+            .map(|(p, d)| p.z + d.map_or(0.0, |v| v.z))
+            .sum();
+        sum / (pts.cells().len() as f64)
+    };
+    // Sweep tightly across both squeeze = 0.5 and squeeze = 1.0 thresholds; mean z must
+    // decrease strictly and continuously with no upward jump.
+    let mut prev = mean_z(0.0);
+    for step in 1..=200 {
+        let h = -0.001 * (step as f64);
+        let z = mean_z(h);
+        assert!(z < prev, "non-monotone at h={h}: {z} >= {prev}");
+        assert!(prev - z < 1e-3, "discontinuous jump at h={h}: {}", prev - z);
+        prev = z;
     }
 }

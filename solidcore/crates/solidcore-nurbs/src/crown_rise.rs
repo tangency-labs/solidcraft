@@ -185,6 +185,12 @@ pub fn crown_rise(space: &Space, held: usize, reach: Reach) -> Result<Vec<f64>> 
     Ok(values)
 }
 
+/// Maximum fraction of any control step that local-normal travel may contract
+/// before excess crown depth continues parallel to the summit axis. Keeping
+/// local contraction at or below one half leaves every transverse span strictly
+/// positive while making the transition continuous and volume-monotone.
+const SAFE_SQUEEZE: f64 = 0.5;
+
 /// Displacements of a control net (u fastest) by a product of two crown rises.
 /// `normal` gives the unit normal at each movable control's knot averages.
 /// On a single patch `axis` is the unit normal at the summit. A quilt has no
@@ -192,14 +198,16 @@ pub fn crown_rise(space: &Space, held: usize, reach: Reach) -> Result<Vec<f64>> 
 ///
 /// In a bend the inward normals converge. For a control step e, the new
 /// step has component |e|² + e·(d₁ − d₀) along e, before division by |e|.
-/// When it runs out, the two sides can exchange places at the summit.
-/// Use one direction for the entire rise in that case. This leaves the
-/// projection perpendicular to the axis unchanged, even for rational nets
-/// (the weights are fixed), and leaves every held row at zero.
+/// Once local-normal travel would contract any step past [`SAFE_SQUEEZE`],
+/// clamp the local-normal share at that bound and add the remaining depth
+/// parallel to the summit axis. Because the excess is purely parallel to
+/// `axis`, the projection perpendicular to `axis` stops contracting (even for
+/// fixed-weight rational nets), held rows remain zero, and displacements vary
+/// continuously and monotonically with `height`.
 ///
 /// # Errors
 ///
-/// Mismatched net and rise dimensions or non-finite displacements.
+/// Mismatched net and rise dimensions or non-finite inputs/displacements.
 pub fn crown_offsets(
     points: &[Vec3],
     [u, v]: [&[f64]; 2],
@@ -210,6 +218,14 @@ pub fn crown_offsets(
     let count = [u.len(), v.len()];
     if points.is_empty() || u.len().checked_mul(v.len()) != Some(points.len()) {
         return Err(Refusal::CurveDefinition);
+    }
+    if !height.is_finite()
+        || axis.is_some_and(|a| !a.is_finite())
+        || points.iter().any(|p| !p.is_finite())
+        || u.iter().any(|x| !x.is_finite())
+        || v.iter().any(|x| !x.is_finite())
+    {
+        return Err(Refusal::Numerical);
     }
     let mut offsets = Grid::from_fn(count, |i, j| {
         let (a, b) = (u.get(i)?, v.get(j)?);
@@ -244,24 +260,13 @@ pub fn crown_offsets(
             }
         })
     });
-    if let Some(up) = axis.filter(|_| squeeze >= 1.0) {
-        // A parallel displacement loses the fullness supplied by the sides
-        // moving inwards. Give the summit a level shoulder. The cubic taking
-        // 0 to 0 and 1 to 1 with zero slope and bend at 1 is 1 − (1 − r)³.
-        // It is monotone and keeps the order of contact at the rim.
-        let shoulder = |r: f64| r * (3.0 - r * (3.0 - r));
-        // The normal travel that brings the controls together is height / squeeze.
-        // Beyond twice that travel their separation would grow again in reverse.
-        // Only broaden the part within that diameter. Further travel adds the
-        // original rise, so a deep crown does not drag its shoulders down with it.
-        let broad = height * (2.0 / squeeze).min(1.0);
-        let rise = v.iter().flat_map(|&b| {
-            u.iter()
-                .map(move |&a| broad * shoulder(a) * shoulder(b) + (height - broad) * a * b)
-        });
-        for (offset, h) in offsets.cells_mut().iter_mut().zip(rise) {
+    if let Some(up) = axis.filter(|_| squeeze > SAFE_SQUEEZE) {
+        let scale = SAFE_SQUEEZE / squeeze;
+        let extra = height * (1.0 - scale);
+        let factors = v.iter().flat_map(|&b| u.iter().map(move |&a| a * b));
+        for (offset, factor) in offsets.cells_mut().iter_mut().zip(factors) {
             if let Some(d) = offset {
-                *d = up * h;
+                *d = *d * scale + up * (extra * factor);
             }
         }
     }
