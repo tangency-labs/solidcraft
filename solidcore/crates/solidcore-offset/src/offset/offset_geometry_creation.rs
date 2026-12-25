@@ -1006,6 +1006,24 @@ pub trait OffsetExecutive<O> {
         let _ = edge;
         None
     }
+    /// Not upstream (solidcraft#38694): whether original face `face` is left out with the last
+    /// piece of a round (`offset_executive/round_end.rs`).
+    fn in_round_end(&self, face: O) -> bool {
+        let _ = face;
+        false
+    }
+    /// Not upstream (solidcraft#38694): the use across from `edgeuse`, on a face left out with the
+    /// last piece of a round, where a mated face has an edge there.
+    fn round_end_rail(&self, edgeuse: O) -> Option<O> {
+        let _ = edgeuse;
+        None
+    }
+    /// Not upstream (solidcraft#38694): for `edgeuse`, on the last piece of a round along it, the
+    /// use met on from each of its two vertices.
+    fn round_end_side(&self, edgeuse: O) -> Option<[(O, O); 2]> {
+        let _ = edgeuse;
+        None
+    }
     /// `GetOffsetEdgeuse`: the offset edge use related to `original`, only when exactly
     /// one is (`m_vEUToEU` is a many-to-many `SmRelation`; none or several give `None`).
     fn offset_edgeuse(&self, original: O) -> Option<O>;
@@ -8821,6 +8839,12 @@ impl OffsetGeometryCreation {
         {
             return Ok(true);
         }
+        if brep
+            .edgeuse_face(edgeuse)?
+            .is_some_and(|f| executive.in_round_end(f))
+        {
+            return Ok(executive.round_end_rail(edgeuse).is_some());
+        }
         if let Some(rails) = brep
             .edgeuse_face(edgeuse)?
             .and_then(|f| executive.strip_rails(f))
@@ -8882,6 +8906,20 @@ impl OffsetGeometryCreation {
             return Ok(None);
         };
         match brep.edgeuse_face(edgeuse)? {
+            Some(face) if executive.in_round_end(face) => {
+                if let Some(across) = executive.round_end_rail(edgeuse) {
+                    return Ok(Some(across));
+                }
+                let (Some([(v, over_v), (w, over_w)]), Some(from)) =
+                    (executive.round_end_side(edgeuse), from)
+                else {
+                    return Ok(None);
+                };
+                let from = brep.vertex_point(from)?;
+                let nearer =
+                    brep.vertex_point(v)?.distance(from) <= brep.vertex_point(w)?.distance(from);
+                return Ok(Some(if nearer { over_v } else { over_w }));
+            }
             Some(face) if executive.is_collapsed_face(face) => {}
             _ => return Ok(None),
         }
