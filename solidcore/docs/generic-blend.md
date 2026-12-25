@@ -1178,6 +1178,10 @@ certified. This replaces building a blend and subtracting the overflow afterward
 *Figure 7. Keep the blend: the round keeps its radius and is trimmed in place at its crease with the
 continued cliff face, so the rim moves down.*
 
+A variable round whose radius law has corners (§3.2) is built from its exact sides, with their
+crossing at a peak and the ball's zone at a dip, before it is trimmed: a crease may cross a corner.
+Test: `blend.rs` `a_variable_round_with_a_corner_in_its_law_runs_over_a_hole`.
+
 Where the round reaches over a boss that stands on the end face across the wall's edge, the boss's
 opening splits that edge in two and the rail ends in the gap: the strip of the boss's top laid bare
 is closed along the edge's line to the piece whose loop lies in the material (#36045). A round past

@@ -203,6 +203,48 @@ fn decimal_printing_rejects_lost_precision() {
 }
 
 #[test]
+fn a_decimal_zero_after_a_dash_reads_and_prints_as_zero() {
+    // The dash can be a separator or a sign: "-0" is the number 0, not a negative zero that prints
+    // as `N--0` and cannot be read back. Every check runs, so a failure lists all that are wrong.
+    let t = Template::parse("N-{n: decimal 0..9 digits 1}", &Declared::new()).unwrap();
+    let mut wrong = Vec::new();
+    for code in ["N-0", "N-0.0"] {
+        let read = t.match_code(code).unwrap().unwrap();
+        if !read["n"].as_f64().is_some_and(|n| n == 0.0 && n.is_sign_positive()) {
+            wrong.push(format!("{code} reads as {read:?}"));
+        }
+    }
+    for (given, code) in [(json!(0), "N-0"), (json!(-0.0), "N-0"), (json!(2.5), "N-2.5")] {
+        let printed = t.print(&params(json!({"n": given}))).map_err(|e| e.to_string());
+        if printed != Ok(code.to_string()) {
+            wrong.push(format!("{given} prints as {printed:?}, not {code}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_whole_number_past_every_range_is_out_of_range_not_fractional() {
+    let t = Template::parse("L{n: int 20..100}", &Declared::new()).unwrap();
+    let mut wrong = Vec::new();
+    for (given, words) in [
+        (json!(1e13), "is outside 20..100"),
+        (json!(1e300), "is outside 20..100"),
+        (json!(u64::MAX), "is outside 20..100"),
+        (json!(-1e13), "is outside 20..100"),
+        (json!(50.5), "must be a whole number"),
+        (json!("50"), "must be a whole number"),
+        (json!(null), "must be a whole number"),
+    ] {
+        let message = t.print(&params(json!({"n": given}))).unwrap_err().to_string();
+        if !message.contains(words) {
+            wrong.push(format!("{given}: `{message}` lacks `{words}`"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
 fn letter_map_alias_keeps_the_matched_token() {
     let t = Template::parse("{v: C=standard, D=standard}", &Declared::new()).unwrap();
     let p = t.match_code("d").unwrap().unwrap();
