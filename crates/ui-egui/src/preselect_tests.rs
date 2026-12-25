@@ -7168,7 +7168,7 @@ fn a_point_at_the_center_of_mass_takes_the_selected_bodies_and_reopens_with_them
     let mut h = crate::scenario::Harness::new();
     h.app.home.open = false;
     for (name, x) in [("A", 0), ("B", 80)] {
-        h.app.run("solid.box", json!({"origin": [x, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": name})).unwrap();
+        h.app.run("solid.box", json!({"corner": [x, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": name})).unwrap();
     }
     let body = |name: &str| Sel::Body { name: name.into() };
     let point = |h: &crate::scenario::Harness| {
