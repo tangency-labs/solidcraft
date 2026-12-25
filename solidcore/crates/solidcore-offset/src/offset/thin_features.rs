@@ -576,8 +576,9 @@ fn thin_on_a_planar_foot(k: &Kernel, b: &Brep, faces: &[FaceId], wall: f64) -> R
 /// ([`AXIS_PARALLEL`]), or a plane bounded only by such cylinders of `faces`, which therefore
 /// lies where they do. Across a direction square to `n` a cylinder reaches its radius either
 /// side of its axis, so this measures it exactly, where its control hull ([`within_width`])
-/// reaches past it. The directions tried are those square to the line between two of the axes:
-/// bosses in a row are narrowest there, no wider than the widest of them.
+/// reaches past it. The directions tried are those square to the line between two of the axes,
+/// [`MAX_DIRECTIONS`] at most: bosses in a row are narrowest there, no wider than the widest of
+/// them.
 fn upright_bosses_within(
     k: &Kernel,
     b: &Brep,
@@ -610,12 +611,18 @@ fn upright_bosses_within(
         }
     }
     let tolerance = b.tolerance();
+    let mut tried = 0;
     for (i, (_, one, _)) in bosses.iter().enumerate() {
         for (_, other, _) in bosses.iter().skip(i + 1) {
             let apart = *other - *one;
             let Some((_, across)) = n.cross(apart).length_and_unit() else {
                 continue;
             };
+            if tried == MAX_DIRECTIONS {
+                return Ok(false);
+            }
+            tried += 1;
+            k.check_cancelled("offset::thin_features::upright_bosses_within")?;
             let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
             for (_, origin, radius) in &bosses {
                 let at = across.dot(*origin - *one);
