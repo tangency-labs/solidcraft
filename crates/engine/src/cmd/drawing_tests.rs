@@ -5808,6 +5808,84 @@ fn a_save_as_taken_up_from_a_copy_forgets_the_drawing_file() {
     assert_eq!(solidcraft_io::read_design(&std::fs::read(&copy).unwrap()).unwrap().drawings[0].name, "Second");
 }
 
+/// Whether a save goes to the design's own file is worked out once: a link that changes before
+/// the window takes the save up doesn't give the copy the original's drawing file (#39388).
+#[cfg(unix)]
+#[test]
+fn a_link_changed_after_the_save_leaves_the_drawing_file_with_the_original() {
+    let folder = Folder::new("drawing-file-save-link");
+    let (part, file, other) = (folder.path("bracket.scprt"), folder.path("bracket.scdwg"), folder.path("variant.scprt"));
+    let mut s = design();
+    run(&mut s, "file.save_as", json!({"path": part}));
+    run(&mut s, "drawing.create", json!({"name": "First"}));
+    run(&mut s, "drawing.save_file", json!({"path": file}));
+    run(&mut s, "file.save", json!({}));
+    let mut copy = s.scratch();
+    copy.path.clone_from(&s.path);
+    copy.disk = s.disk;
+    run(&mut copy, "file.save_as", json!({"path": other}));
+    std::fs::remove_file(&other).unwrap();
+    std::os::unix::fs::symlink(&part, &other).unwrap();
+    assert!(s.saves_own_file(&other), "the new path leads to the original now");
+    s.adopt_save(&copy);
+    assert!(s.drawing_files.is_empty(), "the drawing file stays the original's");
+}
+
+/// Every part of a running save goes by the answer it started with, whatever the path says now:
+/// the drawing is in the design's file or in its drawing file, never in neither (#39388).
+#[test]
+fn a_running_save_keeps_to_its_first_answer_about_the_drawing_files() {
+    let folder = Folder::new("drawing-file-save-once");
+    let (part, file, other) = (folder.path("bracket.scprt"), folder.path("bracket.scdwg"), folder.path("variant.scprt"));
+    let mut s = design();
+    run(&mut s, "file.save_as", json!({"path": part}));
+    run(&mut s, "drawing.create", json!({"name": "First"}));
+    run(&mut s, "drawing.save_file", json!({"path": file}));
+    assert_eq!(s.own_file_save, None, "no save runs");
+    for own in [true, false] {
+        s.own_file_save = Some(own);
+        for path in [&part, &other] {
+            assert_eq!(s.design_saved(Some(path)).drawings.is_empty(), own, "{path}");
+            let written = crate::cmd::file::files_to_write(&s, path).unwrap();
+            assert_eq!(written.contains(&std::path::PathBuf::from(&file)), own, "{path}");
+        }
+    }
+    s.own_file_save = None;
+    refused(&mut s, "file.save_as", json!({"path": folder.path("missing/variant.scprt")}));
+    std::fs::create_dir(&other).unwrap();
+    refused(&mut s, "file.save_as", json!({"path": other}));
+    assert_eq!(s.own_file_save, None, "a failed save lets go of it");
+    s.own_file_save = Some(true);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let save = crate::cmd::file::OwnFileSave(&mut s);
+        assert_eq!(save.0.own_file_save, None, "a save that panics");
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(s.own_file_save, None, "so does one that panics");
+}
+
+/// A copy of the session has no path of its own: a Save As on it goes by the file of the design
+/// it copies, so the drawing file stays the original's (#39388).
+#[test]
+fn a_save_as_on_a_copy_without_a_path_leaves_the_drawing_file() {
+    let folder = Folder::new("drawing-file-save-pathless");
+    let (part, file, other) = (folder.path("bracket.scprt"), folder.path("bracket.scdwg"), folder.path("variant.scprt"));
+    let mut s = design();
+    run(&mut s, "file.save_as", json!({"path": part}));
+    run(&mut s, "drawing.create", json!({"name": "First"}));
+    run(&mut s, "drawing.save_file", json!({"path": file}));
+    run(&mut s, "file.save", json!({}));
+    let before = std::fs::read(&file).unwrap();
+    let mut copy = s.scratch();
+    assert_eq!(copy.path, None);
+    run(&mut copy, "drawing.set", json!({"name": "Second"}));
+    run(&mut copy, "file.save_as", json!({"path": other}));
+    s.adopt_save(&copy);
+    assert!(s.drawing_files.is_empty(), "the drawing file stays the original's");
+    assert!(std::fs::read(&file).unwrap() == before, "and is as it was");
+    assert_eq!(solidcraft_io::read_design(&std::fs::read(&other).unwrap()).unwrap().drawings[0].name, "Second");
+}
+
 /// The web app renames a stored drawing file: the design that keeps its drawing there saves to
 /// the new file from then on, not to the old name again.
 #[test]
