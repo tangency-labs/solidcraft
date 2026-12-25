@@ -8609,17 +8609,17 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // the one the point lies on.
     if near_points.len() > 1 && !wireframe {
         let in_view = |at: Vec3| -> Option<bool> {
-            let Some(on_screen) = proj.to_screen(at).filter(|_| kept(at)) else { return Some(false) };
+            let Some(on_screen) = proj.to_screen(at).filter(|_| crate::view_pick::section_keeps(&section, at)) else {
+                return Some(false);
+            };
             let (o, d) = proj.ray(on_screen);
             let depth = o.dist(at);
             // Nearer than where the ray starts: nothing is in front of it.
             if (o + d * depth).dist(at) > depth {
                 return Some(true);
             }
-            let cap = crate::view_pick::section_entry(&section, o, d).filter(|(t, _)| *t < depth - slack);
-            if let Some((t, _)) = cap
-                && crate::view_pick::body_cut_at(app, &st, &bounds, o, d, t, true, app.preview.effective_replaced(), &None).is_some()
-            {
+            let cut = crate::view_pick::body_cut_at(app, &st, &bounds, o, d, &section, true, app.preview.effective_replaced(), &None);
+            if cut.is_some_and(|cap| cap.t < depth - slack) {
                 return Some(false);
             }
             for (i, b) in st.bodies.iter().enumerate() {
@@ -8637,7 +8637,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                 if postpone_triangle_scan(feedback, m.triangle_count(), index.is_some()) {
                     return None;
                 }
-                if first_kept_mesh_face(&m, index.as_deref(), &place, (o, d), limit, walk_eps, |t, _| kept(o + d * t)).is_some() {
+                if first_kept_mesh_face(&m, index.as_deref(), &place, (o, d), limit, walk_eps, |t, _| kept(&b.name, o + d * t)).is_some() {
                     return Some(false);
                 }
             }
