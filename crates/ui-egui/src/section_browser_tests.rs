@@ -1576,6 +1576,53 @@ fn a_measured_cut_face_follows_the_sections_other_planes() {
     wait(&mut h, "Measure has the smaller face", |h| measured(h, 250.0));
 }
 
+/// While a preview shows a part somewhere else, its cut face is measured there (#6620), by the
+/// readout and by Measure, and back in its place after. A 60 x 40 x 25 mm block cut through its
+/// ⌀16 mm hole has a face of 22 x 25 mm; shown 12 mm further back the cut misses the hole and is
+/// 60 x 25 = 1500 mm², 170 mm round.
+#[test]
+fn a_cut_face_is_measured_where_a_preview_shows_its_part() {
+    let mut h = harness();
+    h.app.preferences.quick_measure = true;
+    h.app.run("component.create", json!({"name": "Slider"})).unwrap();
+    h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 25, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+    h.app.run("solid.cylinder", json!({"base": [30, 20, 0], "radius": 8, "height": 25, "operation": "cut", "targets": ["Block"]})).unwrap();
+    h.app.run("inspect.section", json!({"plane": "XZ", "at": 20, "flip": true})).unwrap();
+    h.app.cam = solidcraft_engine::view::home_camera(&h.app.session).unwrap();
+    h.frames(3);
+    let face = json!({"type": "cut_face", "body": "Block", "plane": 1, "point": [5, 20, 5]});
+    let show_at = |h: &mut Harness, y: f64| {
+        let part = &h.app.session.doc.occurrences[0];
+        let mut pose = part.transform;
+        pose[3][1] += y;
+        let moves = [(part.id, pose)].into();
+        h.app.session.drag_preview = Some(solidcraft_engine::DragPreview { design: h.app.session.doc.clone(), moves });
+    };
+    let reads = |h: &Harness, area: f64, round: f64| {
+        let size = |v: f64, power| crate::prefs::show_mm(&h.app, v, power);
+        h.app.quick_measure.lines(&h.app) == [("Area".to_string(), size(area, 2)), ("Perimeter".to_string(), size(round, 1))]
+    };
+    h.app.run("select.set", json!({"items": [face]})).unwrap();
+    wait(&mut h, "the face where the part is", |h| reads(h, 550.0, 94.0));
+    show_at(&mut h, 12.0);
+    wait(&mut h, "the face where the part shows", |h| reads(h, 1500.0, 170.0));
+    h.app.session.drag_preview = None;
+    wait(&mut h, "the face where the part is again", |h| reads(h, 550.0, 94.0));
+
+    h.app.session.selection.clear();
+    h.app.start("inspect.measure");
+    h.frames(2);
+    h.step(&json!({"click": {"world": [5, 20, 5]}})).unwrap();
+    let measured = |h: &Harness, area: f64| {
+        let kind = h.app.dialog.as_ref().map(|d| &d.kind);
+        let Some(crate::dialogs::Kind::Measure { result: Some(r), .. }) = kind else { return false };
+        r["items"][0]["area_mm2"].as_f64().is_some_and(|a| (a - area).abs() < 1e-6)
+    };
+    wait(&mut h, "Measure has the face where the part is", |h| measured(h, 550.0));
+    show_at(&mut h, 12.0);
+    wait(&mut h, "Measure has the face where the part shows", |h| measured(h, 1500.0));
+}
+
 /// However many cut faces are picked, each stays found (#6620): looking for one never forgets
 /// another, so they all stay lit and the search comes to an end.
 #[test]

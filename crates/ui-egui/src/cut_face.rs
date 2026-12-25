@@ -4,12 +4,14 @@
 //! window thread the first time the pointer rests on it. It is no face of its body, so tools that
 //! need one refuse it with a sentence of their own.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use cad_values::Vec3;
 use egui::{Color32, Pos2};
 use solidcraft_engine::cut_face::CutFace;
+use solidcraft_engine::doc::{Mat, joints::PlacedPose};
 use solidcraft_engine::geom::Mesh;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::{SectionPlane, Sel, Session};
@@ -138,11 +140,23 @@ fn unknown(s: &Session, sel: &Sel) -> bool {
     }
 }
 
-/// What cuts the cut faces, edges and corners among `items`: the section's planes, or nothing
-/// without such an item, which the section leaves as it is. A measurement of `items` holds while
-/// these stay the same.
-pub(crate) fn cut_by(s: &Session, items: &[Sel]) -> Vec<SectionPlane> {
-    if items.iter().any(|x| x.cut().is_some()) { s.section_cuts() } else { Vec::new() }
+/// Where a cut is made in the design: what the section cuts with, and where the parts show, which a
+/// preview or a drag moves.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CutBy {
+    planes: Vec<SectionPlane>,
+    moves: [BTreeMap<u64, Mat>; 2],
+    poses: Option<Vec<PlacedPose>>,
+}
+
+/// What cuts the cut faces, edges and corners among `items`, or nothing without such an item, which
+/// the section leaves as it is. A measurement of `items` holds while this stays the same.
+pub(crate) fn cut_by(s: &Session, items: &[Sel]) -> Option<CutBy> {
+    items.iter().any(|x| x.cut().is_some()).then(|| CutBy {
+        planes: s.section_cuts(),
+        moves: [s.pending_moves.clone(), s.drag_moves().clone()],
+        poses: s.pending_poses.clone(),
+    })
 }
 
 /// `sel`, or the pick of the same cut face already among `items`: two clicks on one cut face are
