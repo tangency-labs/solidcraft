@@ -27,7 +27,7 @@ use solidcraft_geom::Aabb3;
 
 use solidcraft_sketch::linalg;
 
-use crate::construct::{ConstructGeom, DatumRef};
+use crate::construct::{ConstructGeom, DatumRef, GeoRef};
 use crate::{DocError, Document, IDENTITY, Mat, ModelState, PlaneRef, Result, apply_point, apply_vector, mat_inverse, mat_mul};
 
 #[path = "joints_handles.rs"]
@@ -5022,9 +5022,9 @@ fn finite(vals: &Values) -> bool {
 /// - the parameters (the joints' expressions and the planes origins name are worked out from them);
 /// - the placements it read: the fixed occurrences' (the grounded, and the one each joined group
 ///   nothing fixed reaches is held by) as the design places them now; and every occurrence's,
-///   where an origin reads one (a datum plane or axis mapped into its part, an origin inside a
-///   subassembly) or a joint's origin could not be found (a rigid one then holds its parts as
-///   they stand);
+///   where an origin reads one ([`reads_placements`]: a datum plane or axis mapped into its part, a
+///   construction plane not evaluated, an origin inside a subassembly) or a joint's origin could
+///   not be found (a rigid one then holds its parts as they stand);
 /// - the joint values only through whether each step along the tree could be taken: a layout is
 ///   kept only where every value was finite and every step tried was taken, and served only for
 ///   finite values whose steps place as many occurrences as it did.
@@ -5123,7 +5123,7 @@ impl<'s> SharedLayout<'s> {
                 built.groups = Some(Arc::new(loop_groups(&built.tree, &built.closing, asm, &set_values(asm))));
             }
             let errors = sol.errors.get(before..).unwrap_or_default();
-            self.kept = Some(Box::new(KeptLayout::of(doc, held_contents, &built, errors, &sol.fixed)));
+            self.kept = Some(Box::new(KeptLayout::of(doc, st, held_contents, &built, errors, &sol.fixed)));
         }
         built
     }
@@ -5162,12 +5162,19 @@ struct KeptLayout {
 }
 
 impl KeptLayout {
-    fn of(doc: &Document, held_contents: &[Joint], built: &Built, errors: &[(u64, String, String)], fixed_ids: &[u64]) -> KeptLayout {
+    fn of(
+        doc: &Document,
+        st: &ModelState,
+        held_contents: &[Joint],
+        built: &Built,
+        errors: &[(u64, String, String)],
+        fixed_ids: &[u64],
+    ) -> KeptLayout {
         let asm = &doc.assembly;
         let joints: Vec<Joint> = asm.joints.iter().chain(held_contents).map(|j| Joint { values: Vec::new(), ..j.clone() }).collect();
         // A joint left out reads where its parts stand when it is rigid (and an error can come of
-        // a placement read); an origin on a datum or inside a subassembly reads placements too.
-        let reads = !errors.is_empty() || joints.iter().filter(|j| !j.suppressed).any(|j| reads_placements(&j.a) || reads_placements(&j.b));
+        // a placement read); an origin can read placements too ([`reads_placements`]).
+        let reads = !errors.is_empty() || joints.iter().filter(|j| !j.suppressed).any(|j| reads_placements(st, &j.a) || reads_placements(st, &j.b));
         KeptLayout {
             joints,
             links: asm.links.clone(),
@@ -5259,25 +5266,91 @@ fn same_but_values(now: &Joint, was: &Joint) -> bool {
         && now.dynamics == *dynamics
 }
 
-/// Whether resolving `o` reads where occurrences stand: on a datum plane or axis (found in the
-/// world and mapped into its part through the part's placement) or inside a subassembly (carried
-/// up through the occurrences inside it). Every other origin is found on its part's own geometry.
-fn reads_placements(o: &JointOrigin) -> bool {
-    fn snap(s: &Snap) -> bool {
+/// Whether resolving `o` against the model `st` reads where occurrences stand: on a datum plane or
+/// axis, however it is named (found in the world and mapped into its part through the part's
+/// placement), on a construction plane `st` has not evaluated (worked out from its definition,
+/// which can name such a datum) or inside a subassembly (carried up through the occurrences inside
+/// it). Every other origin is found on its part's own geometry. Every kind of reference is named, so
+/// one added must be decided on here.
+fn reads_placements(st: &ModelState, o: &JointOrigin) -> bool {
+    fn snap(st: &ModelState, s: &Snap) -> bool {
         match s {
-            Snap::Plane { plane, .. } => !matches!(plane.as_ref(), PlaneRef::Construction { .. }),
-            Snap::Axis { axis, .. } => matches!(axis.as_ref(), AxisRef::Target(AxisTarget::Datum { .. })),
-            Snap::BetweenFaces { snap: Some(inner), .. } => snap(inner),
-            Snap::BetweenFaces { snap: None, .. }
-            | Snap::Frame { .. }
-            | Snap::FaceCenter { .. }
-            | Snap::CircleCenter { .. }
-            | Snap::Edge { .. }
-            | Snap::Point { .. }
-            | Snap::SketchPoint { .. } => false,
+            Snap::Plane { plane: on, pick: _, x } => plane(st, on) || turn(x),
+            Snap::Axis { axis: along, pick: _, x } => axis(along) || turn(x),
+            Snap::BetweenFaces { a: _, b: _, snap: inner } => inner.as_deref().is_some_and(|inner| snap(st, inner)),
+            Snap::FaceCenter { pick: _, face: _, x }
+            | Snap::CircleCenter { pick: _, face: _, end: _, x }
+            | Snap::SketchPoint { sketch: _, point: _, x } => turn(x),
+            Snap::Frame { origin: _, z: _, x: _ }
+            | Snap::Edge { pick: _, edge: _, face: _, corner: _, axis: _ }
+            | Snap::Point { point: _, z: _, x: _ } => false,
         }
     }
-    !o.inside.is_empty() || snap(&o.snap)
+    // Every plane but a construction plane is found in the world and mapped into its part.
+    fn plane(st: &ModelState, p: &PlaneRef) -> bool {
+        match p {
+            PlaneRef::Construction { feature, placement: _ } => {
+                st.construct.iter().find(|c| c.feature == feature.0).is_none_or(|c| !matches!(c.geom, ConstructGeom::Plane(_)))
+            }
+            PlaneRef::Origin { .. }
+            | PlaneRef::Custom { .. }
+            | PlaneRef::Datum { .. }
+            | PlaneRef::Placed { .. }
+            | PlaneRef::Offset { .. }
+            | PlaneRef::ThroughPoint { .. }
+            | PlaneRef::AtAngle { .. }
+            | PlaneRef::Flipped { .. }
+            | PlaneRef::Midplane { .. }
+            | PlaneRef::TwoEdges { .. }
+            | PlaneRef::AxisPoint { .. }
+            | PlaneRef::ThreePoints { .. }
+            | PlaneRef::Tangent { .. }
+            | PlaneRef::AlongPath { .. }
+            | PlaneRef::Perpendicular { .. }
+            | PlaneRef::SquareToLine { .. }
+            | PlaneRef::Face { .. }
+            | PlaneRef::Sketch { .. } => true,
+        }
+    }
+    fn axis(a: &AxisRef) -> bool {
+        match a {
+            // A construction axis is read from the model alone, or not found.
+            AxisRef::Name(_) | AxisRef::Target(AxisTarget::Origin { .. } | AxisTarget::Construction { .. }) => false,
+            AxisRef::Target(AxisTarget::Datum { .. }) => true,
+            AxisRef::Target(AxisTarget::Geo { geo }) => match geo {
+                GeoRef::Datum { .. } => true,
+                GeoRef::Edge { .. } | GeoRef::Face { .. } | GeoRef::SketchCurve { .. } | GeoRef::World { .. } | GeoRef::Axis { .. } => false,
+                // Not taken as a line ([`crate::construct::line`]), which is an error: counted as read.
+                GeoRef::Point { .. }
+                | GeoRef::Origin
+                | GeoRef::Vertex { .. }
+                | GeoRef::PlacedEdge { .. }
+                | GeoRef::Plane { .. }
+                | GeoRef::ConstructPoint { .. }
+                | GeoRef::SketchPoint { .. }
+                | GeoRef::SketchPlane { .. }
+                | GeoRef::Snap { .. } => true,
+            },
+        }
+    }
+    // What turns an origin about its axis: a direction, or the part's own faces, construction or sketch.
+    fn turn(x: &Option<XRef>) -> bool {
+        match x {
+            None | Some(XRef::Dir(_) | XRef::Planar { .. } | XRef::Face { .. }) => false,
+            Some(XRef::Reference { reference, reverse: _ }) => match reference {
+                AlignmentRef::Edge { .. }
+                | AlignmentRef::Cylinder { .. }
+                | AlignmentRef::CircleCenter(_)
+                | AlignmentRef::Construction { .. }
+                | AlignmentRef::ConstructionPlane { .. }
+                | AlignmentRef::SketchLine { .. }
+                | AlignmentRef::OriginAxis { .. }
+                | AlignmentRef::OriginPlane { .. } => false,
+            },
+        }
+    }
+    let JointOrigin { occurrence: _, inside, snap: on } = o;
+    !inside.is_empty() || snap(st, on)
 }
 
 /// The joint graph laid out for a solve: the tree, where it places each occurrence for the
@@ -7910,6 +7983,59 @@ mod tests {
         let sol = solve_holding_on(&doc, &other, &Held::new(), Analysis::Placement, &mut layout);
         same_solve(&sol, &solve_holding_with_analysis(&doc, &other, &Held::new(), Analysis::Placement), "another model state");
         assert_eq!(layout.counts(), (2, 0), "another model state");
+    }
+
+    /// A joint whose origin on the base reads where another part stands (that part's own axis or
+    /// plane, named in any way an origin can name it) is laid out again once the joint of that part
+    /// moves it, and each solve is the one a fresh layout gives, to the last bit. An origin that
+    /// reads only the design's parameters or its model is served, wherever the parts stand.
+    #[test]
+    fn a_layout_is_laid_out_again_where_an_origin_reads_a_part_that_moved() {
+        let datum = |item| DatumRef { path: vec![1], item };
+        let geo = |geo| Snap::Axis { axis: Box::new(AxisRef::geo(geo)), pick: None, x: None };
+        let on_plane = |plane| Snap::Plane { plane: Box::new(plane), pick: None, x: None };
+        let datum_plane = || PlaneRef::Datum { datum: datum(DatumItem::XZ) };
+        // The construction plane every design below has, on the base: the part's own XZ plane.
+        let construction = 1;
+        let built = PlaneRef::Construction { feature: crate::FeatureId(construction), placement: None };
+        let mut evaluated = ModelState::default();
+        let geom = ConstructGeom::Plane(Plane::XZ);
+        evaluated.construct.push(crate::construct::Construct { feature: construction, name: "Plane".into(), geom, bodies: Vec::new() });
+        let cases = [
+            ("the part's axis", Snap::Axis { axis: Box::new(AxisRef::datum(datum(DatumItem::X))), pick: None, x: None }, false, true),
+            ("the part's axis as geometry", geo(GeoRef::Datum { datum: datum(DatumItem::X) }), false, true),
+            ("the part's plane", on_plane(datum_plane()), false, true),
+            ("a plane off the part's", on_plane(PlaneRef::Offset { base: Box::new(datum_plane()), distance: "2".into() }), false, true),
+            ("a construction plane not evaluated", on_plane(built.clone()), false, true),
+            ("a construction plane evaluated", on_plane(built), true, false),
+            ("a world axis", geo(GeoRef::World { axis: "X".into() }), false, false),
+            ("the base's own axis", Snap::Axis { axis: Box::new(AxisRef::origin("X")), pick: None, x: None }, false, false),
+        ];
+        for (what, snap, with_plane, reads) in cases {
+            let st = if with_plane { evaluated.clone() } else { ModelState::default() };
+            let mut doc = linkage(4);
+            // No loop: the crank and the coupler on it, and the rocker on the base alone.
+            doc.assembly.joints.remove(2);
+            let feature = doc.add_feature_in(FeatureKind::ConstructionPlane { plane: datum_plane() }, Some("Plane"), 4).unwrap();
+            assert_eq!(feature, construction, "{what}");
+            doc.assembly.joints[2].a.snap = snap;
+            let mut layout = SharedLayout::new(&st);
+            let mut placed = Vec::new();
+            for crank in [0.6, 0.9, 1.3] {
+                doc.assembly.joints[0].values = vec![crank];
+                // Twice: the first solve moves the crank, the second finds it moved.
+                for _ in 0..2 {
+                    let shared = solve_holding_on(&doc, &st, &Held::new(), Analysis::Placement, &mut layout);
+                    assert!(shared.errors.is_empty(), "{what}: {:?}", shared.errors);
+                    let fresh = solve_holding_with_analysis(&doc, &st, &Held::new(), Analysis::Placement);
+                    same_solve(&shared, &fresh, &format!("{what}, crank {crank}"));
+                    doc.apply_joint_solution(&shared);
+                }
+                placed.push(format!("{:?}", doc.occurrences[2].transform));
+            }
+            assert_eq!(placed[0] != placed[2], reads, "{what}: the rocker follows the crank");
+            assert_eq!(layout.counts(), if reads { (6, 0) } else { (1, 5) }, "{what}");
+        }
     }
 
     /// A layout carried from each step to the next on one model state serves the next step's
