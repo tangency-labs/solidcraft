@@ -958,6 +958,13 @@ pub enum ParameterUser {
     /// A part number built from an expression (its `part_number_expression`): a component's, or
     /// the design's own (component 0).
     PartNumber { component: u64, name: String },
+    /// A row of a saved tolerance study whose nominal value it is.
+    ToleranceStudy {
+        #[schemars(with = "u64")]
+        study: solidcraft_doc::ids::ObjectId,
+        name: String,
+        variable: String,
+    },
 }
 
 impl From<ParamUser> for ParameterUser {
@@ -974,6 +981,7 @@ impl From<ParamUser> for ParameterUser {
             ParamUser::Mirror { occurrence, name, input } => ParameterUser::Mirror { occurrence, name, input },
             ParamUser::Occurrence { occurrence, name, input } => ParameterUser::Occurrence { occurrence, name, input },
             ParamUser::PartNumber { component, name } => ParameterUser::PartNumber { component, name },
+            ParamUser::ToleranceStudy { study, name, variable } => ParameterUser::ToleranceStudy { study, name, variable },
         }
     }
 }

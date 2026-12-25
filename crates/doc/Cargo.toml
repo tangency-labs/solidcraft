@@ -41,6 +41,7 @@ solidcraft-geom = { workspace = true }
 solidcraft-feature-forms = { workspace = true }
 solidcraft-feature-sheet-metal = { workspace = true }
 solidcraft-feature-route = { workspace = true }
+solidcraft-feature-tolerance = { workspace = true }
 solidcraft-sketch = { workspace = true }
 cad-values = { workspace = true }
 cad-geom = { workspace = true }

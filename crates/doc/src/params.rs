@@ -2023,6 +2023,8 @@ pub enum ParamUser {
     Mirror { occurrence: u64, name: String, input: String },
     /// An occurrence moved by an expression (`input` names the axis, e.g. `translate y`).
     Occurrence { occurrence: u64, name: String, input: String },
+    /// A row of a saved tolerance study whose nominal value it is.
+    ToleranceStudy { study: crate::ids::ObjectId, name: String, variable: String },
 }
 
 impl ParamUser {
@@ -2043,6 +2045,7 @@ impl ParamUser {
             ParamUser::Canvas { name, input, .. } => format!("canvas {name} ({input})"),
             ParamUser::Mirror { name, input, .. } => format!("mirror plane of {name} ({input})"),
             ParamUser::Occurrence { name, input, .. } => format!("occurrence {name} ({input})"),
+            ParamUser::ToleranceStudy { name, variable, .. } => format!("tolerance study {name} ({variable})"),
         }
     }
 }
@@ -2558,6 +2561,11 @@ impl Document {
                 }
             });
         }
+        for t in &self.tolerance_studies {
+            for v in t.variables.iter().filter(|v| v.nominal.parameter() == Some(name)) {
+                out.push(ParamUser::ToleranceStudy { study: t.id, name: t.name.clone(), variable: v.name.clone() });
+            }
+        }
         out
     }
 
@@ -2947,6 +2955,14 @@ impl Document {
             });
             if let Some(err) = plane_err {
                 return Err(err);
+            }
+        }
+        for v in next.tolerance_studies.iter_mut().flat_map(|t| &mut t.variables) {
+            if let crate::tolerance_study::NominalSource::Parameter(key) = &mut v.nominal
+                && let Some(to) = lookup(key)
+            {
+                *key = to.to_owned();
+                n += 1;
             }
         }
         next.param_comments =
