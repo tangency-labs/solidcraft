@@ -958,8 +958,9 @@ impl PathScope {
             || self.design_roots.iter().filter(writable).any(|r| p.strip_prefix(r).is_ok_and(visible))
     }
 
-    /// Whether the resolved path `p` lies inside one of the folders.
-    fn contains(&self, p: &std::path::Path) -> bool {
+    /// Whether the resolved path `p` ([`destination`]) lies inside one of the folders, to read. It
+    /// touches no file and is not a refusal ([`refused_paths`]).
+    pub fn contains(&self, p: &std::path::Path) -> bool {
         let visible = |rel: &std::path::Path| !rel.components().any(|c| hidden(c.as_os_str()));
         let inside_design = || self.design_roots.iter().any(|r| p.strip_prefix(r).is_ok_and(visible));
         self.roots.iter().any(|r| p.strip_prefix(r).is_ok_and(|rel| !self.roots_skip_hidden || visible(rel))) || inside_design()

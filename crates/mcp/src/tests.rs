@@ -4299,6 +4299,15 @@ fn a_bridged_read_back_is_only_of_what_the_app_wrote() {
         assert_eq!(exports.load(std::sync::atomic::Ordering::SeqCst), 2, "both writers were tried: {reply}");
         let payload: Value = serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
         assert!(reply["isError"] == true && payload["bytes"].is_null(), "{reply}");
+
+        // Whether only a picture may be handed over is settled before the app writes: a path that
+        // leads into the server's own folder afterwards does not lift it.
+        let mine = tempfile::Builder::new().tempfile_in(crate::scratch_dir().unwrap()).unwrap();
+        let late = design.join("late.png");
+        let back = crate::tools::ReadBack::before_writing(&remote, &late.to_string_lossy());
+        std::os::unix::fs::symlink(mine.path(), &late).unwrap();
+        assert!(vfs::check(&late.to_string_lossy()).is_ok() && back.needed(), "the path leads into its own folder now");
+        assert!(!crate::tools::ReadBack::before_writing(&remote, &mine.path().to_string_lossy()).needed());
     });
 }
 

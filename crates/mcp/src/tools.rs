@@ -4968,13 +4968,14 @@ pub(crate) struct ReadBack(Option<std::path::PathBuf>);
 
 impl ReadBack {
     pub(crate) fn before_writing(b: &dyn Backend, path: &str) -> ReadBack {
-        let follows = !b.in_process() && vfs::current_scope().is_some_and(|s| s.follows_open_design());
-        ReadBack(follows.then(|| vfs::destination(path)).flatten())
+        let scope = vfs::current_scope().filter(|s| !b.in_process() && s.follows_open_design());
+        ReadBack(scope.and_then(|s| vfs::destination(path).filter(|file| !s.contains(file))))
     }
 
-    /// Whether `path` is read only because the app wrote it: this server's own folders don't hold it.
-    pub(crate) fn needed(&self, path: &str) -> bool {
-        self.0.is_some() && vfs::check(path).is_err()
+    /// Whether the file is read only because the app wrote it: this server's own folders did not
+    /// hold it before the app was asked. Never judged again, as the path may lead elsewhere since.
+    pub(crate) fn needed(&self) -> bool {
+        self.0.is_some()
     }
 
     pub(crate) fn run<T>(&self, read: impl FnOnce() -> T) -> T {
@@ -5099,7 +5100,7 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
         // outside this server's folders only a picture is handed over. In them the app may have
         // written another format, by the file's extension.
         .and_then(|picture| {
-            if picture.starts_with(b"\x89PNG") || !back.needed(&path) {
+            if picture.starts_with(b"\x89PNG") || !back.needed() {
                 Ok(picture)
             } else {
                 Err(format!("{path}: not a PNG picture (is the app on another machine?)"))
