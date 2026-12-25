@@ -2812,6 +2812,7 @@ mod tests {
                 tolerance: "0.05 mm".into(),
                 operation: Operation::NewBody,
                 targets: Vec::new(),
+                target_features: Vec::new(),
             };
             let id = document.add_feature(kind, None).unwrap();
             let reopened = Document::from_json(&document.to_json()).unwrap();
@@ -3021,6 +3022,7 @@ mod tests {
                     tolerance: "0.05 mm".into(),
                     operation: Operation::NewBody,
                     targets: Vec::new(),
+                    target_features: Vec::new(),
                 },
                 None,
             )
@@ -3088,6 +3090,7 @@ mod tests {
             tolerance: "0.05 mm".into(),
             operation: Operation::NewBody,
             targets: Vec::new(),
+            target_features: Vec::new(),
         }
     }
 
@@ -3379,6 +3382,7 @@ mod tests {
                     tolerance: "0.05 mm".into(),
                     operation: crate::Operation::NewBody,
                     targets: Vec::new(),
+                    target_features: Vec::new(),
                 },
                 None,
             )
@@ -3447,6 +3451,7 @@ mod tests {
                     tolerance: "0.05 mm".into(),
                     operation: crate::Operation::NewBody,
                     targets: Vec::new(),
+                    target_features: Vec::new(),
                 },
                 None,
             )
@@ -3526,6 +3531,7 @@ mod tests {
                     tolerance: "0.05 mm".into(),
                     operation: crate::Operation::NewBody,
                     targets: Vec::new(),
+                    target_features: Vec::new(),
                 },
                 None,
             )
@@ -3772,6 +3778,7 @@ mod tests {
                     tolerance: "0.05 mm".into(),
                     operation: crate::Operation::NewBody,
                     targets: Vec::new(),
+                    target_features: Vec::new(),
                 },
                 None,
             )

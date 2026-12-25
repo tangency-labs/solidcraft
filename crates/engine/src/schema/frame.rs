@@ -1556,9 +1556,15 @@ impl JsonSchema for SeamAngle {
 #[schemars(deny_unknown_fields)]
 pub struct CopeParams {
     pub member: String,
-    /// One to sixteen distinct straight round-tube mating members.
-    #[schemars(length(min = 1, max = 16))]
+    /// One to sixteen distinct straight round-tube mating members. May be omitted when
+    /// `tool_features` is given.
+    #[serde(default)]
+    #[schemars(length(max = 16))]
     pub tools: Vec<String>,
+    /// Upstream features whose live created bodies are resolved as mating members alongside
+    /// `tools`, tracked across rebuilds as their body counts change.
+    #[serde(default)]
+    pub tool_features: Option<super::types::FeatureRefList>,
     /// start or end of the original ordered path.
     pub end: CopeEnd,
     #[serde(flatten, deserialize_with = "feature_common")]

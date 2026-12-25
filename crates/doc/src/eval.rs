@@ -11116,10 +11116,17 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
             }
             read_mapped_sketch(&mut reads, sid.0);
         }
-        FeatureKind::FrameCope { member, tools, .. } => {
+        FeatureKind::FrameCope { member, tools, tool_features, .. } => {
             reads.placed_body(st, member);
             for tool in tools {
                 reads.placed_body(st, tool);
+            }
+            if let Some(st) = st {
+                for id in tool_features {
+                    for name in st.feature_body_names(id.0) {
+                        reads.placed_body(Some(st), name);
+                    }
+                }
             }
         }
         // Tab and slot refuses a plate with a body offset at evaluation, so each plate's offset
@@ -38066,18 +38073,26 @@ fn eval_feature_kind(
     refuse_ambiguous_targets(doc, st, f, &f.participants)?;
     match &f.kind {
         FeatureKind::NewerFileFeature { raw } => Err(DocError::Invalid(raw.why())),
-        FeatureKind::Form { definition, operation, targets, .. } => {
+        FeatureKind::Form { definition, operation, targets, target_features, .. } => {
             if definition.profile.is_some() {
                 return evaluate_form_surface(doc, vals, f, st);
             }
             let PreparedForm { tool, note, replacement } = form_tool(doc, vals, f, st)?;
             let tools = vec![tool];
-            let targets: Vec<_> = targets.iter().map(|t| t.0.clone()).collect();
+            let targets = if *operation == Operation::NewBody {
+                crate::plain(targets)
+            } else if targets.iter().any(|t| t.0 == "*") {
+                vec!["*".to_string()]
+            } else {
+                resolve_target_inputs(doc, st, f, targets, target_features, warning)?
+            };
             if *operation == Operation::NewBody {
                 return apply_traced(doc, st, f, tools, *operation, &targets);
             }
             if tools.iter().any(|t| t.body.is_surface()) {
-                *warning = note;
+                if let Some(note) = note {
+                    append_warning(warning, note);
+                }
                 return apply_traced(doc, st, f, tools, Operation::NewBody, &[]);
             }
             if matches!(operation, Operation::Join | Operation::Cut)
@@ -38146,7 +38161,7 @@ fn eval_feature_kind(
                 }
                 Err(error @ DocError::Kernel(kernel::KernelError::Internal(_))) => Err(error),
                 Err(error) => {
-                    *warning = Some(format!("Form kept separately: {error}"));
+                    append_warning(warning, format!("Form kept separately: {error}"));
                     apply_traced(doc, st, f, tools, Operation::NewBody, &[])
                 }
             }
@@ -40406,7 +40421,7 @@ fn eval_feature_kind(
         FeatureKind::FrameJointPlate { .. } => crate::joint_plate::evaluate(doc, vals, f, st),
         FeatureKind::FrameMember { .. } => frame_member::evaluate(doc, vals, f, st),
         FeatureKind::FrameTrim { .. } => frame_member::trim(doc, vals, f, st, warning),
-        FeatureKind::FrameCope { .. } => frame_member::cope(doc, f, st),
+        FeatureKind::FrameCope { .. } => frame_member::cope(doc, f, st, warning),
         FeatureKind::FramePlate { .. } => crate::frame_plate::evaluate(doc, vals, f, st),
         FeatureKind::BoundingSolid { bodies, body_features, margin, contents, margins } => {
             let m = val(vals, margin, Kind::Length)?;

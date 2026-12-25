@@ -1180,8 +1180,9 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                 && crate::body_transfer::valid_transfer_matrix(transform)
                 && bodies.iter().all(|b| body_owned_by(doc, components, before, &b.0, *from) && body_owned_by(doc, components, after, &b.0, *to))
         }
-        FeatureKind::FrameCope { member, tools, end: _ } => {
+        FeatureKind::FrameCope { member, tools, tool_features, end: _ } => {
             no_attachments(f)
+                && tool_features.is_empty()
                 && body_owned_by(doc, components, before, &member.0, f.component)
                 && !tools.is_empty()
                 && tools.iter().all(|t| body_owned_by(doc, components, before, &t.0, f.component))

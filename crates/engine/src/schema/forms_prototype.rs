@@ -561,6 +561,9 @@ pub struct Commit {
     pub component_name: Option<String>,
     #[serde(default)]
     pub targets: Vec<String>,
+    /// Upstream features whose live created bodies are targeted alongside `targets`.
+    #[serde(default)]
+    pub target_features: Option<super::types::FeatureRefList>,
     pub tolerance: Option<f64>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize, JsonSchema)]

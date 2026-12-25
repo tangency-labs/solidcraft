@@ -1556,6 +1556,9 @@ pub enum FeatureKind {
         operation: Operation,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         targets: Vec<BodyName>,
+        /// Target features whose live created bodies take part in join/cut/intersect.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        target_features: Vec<FeatureId>,
     },
     /// A recorded timeline ownership boundary. Geometry is converted from its
     /// current local frame into the destination component frame exactly once.
@@ -2958,6 +2961,9 @@ pub enum FeatureKind {
     FrameCope {
         member: BodyName,
         tools: Vec<BodyName>,
+        /// Upstream features whose live created bodies are dynamically resolved as mating members.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tool_features: Vec<FeatureId>,
         end: crate::frame_cope::End,
     },
     /// A separate mounting or end plate, centred on a persistently identified planar face.
@@ -7170,7 +7176,9 @@ impl FeatureKind {
     /// features (`body_features`, `tool_features` or `target_features`).
     pub fn has_feature_body_inputs(&self) -> bool {
         match self {
-            FeatureKind::Combine { tool_features, .. } | FeatureKind::BoundaryFill { tool_features, .. } => !tool_features.is_empty(),
+            FeatureKind::Combine { tool_features, .. }
+            | FeatureKind::BoundaryFill { tool_features, .. }
+            | FeatureKind::FrameCope { tool_features, .. } => !tool_features.is_empty(),
             FeatureKind::Split { tool_body_features, .. } => !tool_body_features.is_empty(),
             FeatureKind::Move { body_features, .. }
             | FeatureKind::Scale { body_features, .. }
@@ -7188,7 +7196,8 @@ impl FeatureKind {
             | FeatureKind::Emboss { target_features, .. }
             | FeatureKind::Coil { target_features, .. }
             | FeatureKind::CellGrid { target_features, .. }
-            | FeatureKind::LivingHinge { target_features, .. } => !target_features.is_empty(),
+            | FeatureKind::LivingHinge { target_features, .. }
+            | FeatureKind::Form { target_features, .. } => !target_features.is_empty(),
             _ => false,
         }
     }
@@ -7207,6 +7216,7 @@ impl FeatureKind {
             | FeatureKind::Coil { target_features, .. }
             | FeatureKind::CellGrid { target_features, .. }
             | FeatureKind::LivingHinge { target_features, .. }
+            | FeatureKind::Form { target_features, .. }
             | FeatureKind::Thicken { target_features, .. } => target_features,
             _ => &[],
         }
@@ -7216,7 +7226,9 @@ impl FeatureKind {
     /// (`body_features`, `tool_features`, `target_features`).
     pub fn feature_body_ids(&self) -> Vec<FeatureId> {
         match self {
-            FeatureKind::Combine { tool_features, .. } | FeatureKind::BoundaryFill { tool_features, .. } => tool_features.clone(),
+            FeatureKind::Combine { tool_features, .. }
+            | FeatureKind::BoundaryFill { tool_features, .. }
+            | FeatureKind::FrameCope { tool_features, .. } => tool_features.clone(),
             FeatureKind::Split { tool_body_features, .. } => tool_body_features.clone(),
             FeatureKind::Move { body_features, .. }
             | FeatureKind::Scale { body_features, .. }
@@ -7242,7 +7254,8 @@ impl FeatureKind {
             | FeatureKind::Emboss { target_features, .. }
             | FeatureKind::Coil { target_features, .. }
             | FeatureKind::CellGrid { target_features, .. }
-            | FeatureKind::LivingHinge { target_features, .. } => target_features.clone(),
+            | FeatureKind::LivingHinge { target_features, .. }
+            | FeatureKind::Form { target_features, .. } => target_features.clone(),
             _ => Vec::new(),
         }
     }

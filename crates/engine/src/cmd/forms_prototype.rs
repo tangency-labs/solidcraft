@@ -960,7 +960,9 @@ fn commit_in_author(s: &mut Session, p: &Value, ownership: &super::extrude_compo
         }
     }
     let previous = form.editing_feature.and_then(|id| s.doc.feature(id)).and_then(|f| match &f.kind {
-        crate::doc::FeatureKind::Form { tolerance, operation, targets, .. } => Some((tolerance.clone(), *operation, targets.clone())),
+        crate::doc::FeatureKind::Form { tolerance, operation, targets, target_features, .. } => {
+            Some((tolerance.clone(), *operation, targets.clone(), target_features.clone()))
+        }
         _ => None,
     });
     let mut operation = args
@@ -1006,15 +1008,18 @@ fn commit_in_author(s: &mut Session, p: &Value, ownership: &super::extrude_compo
         .map(|v| format!("{v} mm").into())
         .or_else(|| form.finish_options.tolerance.as_ref().map(|text| text.clone().into()))
         .unwrap_or_else(|| previous.as_ref().map_or_else(|| crate::forms_prototype::DEFAULT_FINISH_TOLERANCE.into(), |p| p.0.clone()));
+    let parsed_target_features = if p.get("target_features").is_none() {
+        None
+    } else {
+        Some(super::features::feature_body_refs(s, p, "target_features", "form.prototype.commit")?)
+    };
+    let (prev_targets, prev_target_features) = previous.map(|p| (p.2, p.3)).unwrap_or_default();
     let kind = crate::doc::FeatureKind::Form {
         definition: Box::new(definition),
         tolerance: fit_tolerance.clone(),
         operation,
-        targets: if p.get("targets").is_none() {
-            previous.map(|p| p.2).unwrap_or_default()
-        } else {
-            args.targets.into_iter().map(Into::into).collect()
-        },
+        targets: if p.get("targets").is_none() { prev_targets } else { args.targets.into_iter().map(Into::into).collect() },
+        target_features: parsed_target_features.unwrap_or(prev_target_features),
     };
     let recaptured = editing_feature
         .and_then(|id| s.doc.feature(id))
@@ -1057,6 +1062,7 @@ fn commit_in_author(s: &mut Session, p: &Value, ownership: &super::extrude_compo
             tolerance: fit_tolerance.clone(),
             operation: crate::doc::Operation::NewBody,
             targets: Vec::new(),
+            target_features: Vec::new(),
         };
         let child = super::features::add_feature(s, &json!({"name":part.name}), kind)?;
         made.push(child.get("feature").cloned().ok_or_else(|| EngineError::Other("new Form did not return its identity".into()))?);

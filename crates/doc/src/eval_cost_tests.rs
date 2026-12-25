@@ -7341,6 +7341,7 @@ fn form_face_names_use_the_author_frame_and_only_the_named_support_body() {
             tolerance: "0.01 mm".into(),
             operation: Operation::NewBody,
             targets: vec![],
+            target_features: vec![],
         };
         assert_eq!(face_point_names(&doc, &state, &kind, author).unwrap(), vec![expected]);
         state.bodies.retain(|body| body.name != "Support");

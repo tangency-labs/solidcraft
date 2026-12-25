@@ -478,6 +478,7 @@ mod tests {
                     tolerance: "0.05 mm".into(),
                     operation: doc::Operation::NewBody,
                     targets: vec![],
+                    target_features: vec![],
                 },
                 None,
             )
