@@ -178,13 +178,20 @@ fn length_shown_mm(mm: f64, units: &str, decimals: u8, format: LengthFormat, num
 fn limits_shown_mm(d: &Dimension, value: f64, units: &str, format: LengthFormat, number: &NumberFormat) -> Option<(f64, f64)> {
     // The tolerance's own numbers are always decimals, in the default style.
     let shown = |mm: f64, places: u8| length_shown_mm(mm, units, places, LengthFormat::Decimal, &NumberFormat::default());
-    let places = |numbers| tolerance_places(d.decimals, numbers, unit_scale(units).0);
+    let scale = unit_scale(units).0;
+    let places = |numbers| tolerance_places(d.decimals, numbers, scale);
+    // Every number shown has few decimals, so a sum of two has too: what the arithmetic adds past them goes,
+    // or a limit near zero would keep the rounding of the larger numbers it is worked out from.
+    let sum = |mm: f64| {
+        const PARTS: f64 = 1e9;
+        (mm * scale * PARTS).round() / PARTS / scale
+    };
     match d.tolerance.as_ref()? {
         DimensionTolerance::PlusMinus { plus, minus } => {
             let (nominal, places) = (length_shown_mm(value, units, d.decimals, format, number), places([*plus, *minus]));
             // One printed after a ± is the upper one.
             let minus = if is_symmetric(*plus, *minus) { plus } else { minus };
-            Some((nominal - shown(*minus, places), nominal + shown(*plus, places)))
+            Some((sum(nominal - shown(*minus, places)), sum(nominal + shown(*plus, places))))
         }
         DimensionTolerance::Limits { upper, lower } => {
             let places = places([*upper, *lower]);

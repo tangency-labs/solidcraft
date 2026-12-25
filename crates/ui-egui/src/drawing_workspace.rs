@@ -3980,7 +3980,7 @@ mod tests {
             (BuiltInBlock::Iso7200, tr!("ui.drawing_panel.iso_7200")),
             (BuiltInBlock::Standard, tr!("ui.drawing_panel.built_in")),
         ];
-        h.step(&json!({"click": {"handle": "drawing:sheets:settings"}})).unwrap();
+        toggle_sheet_settings(&mut h.app);
         h.frames(3);
         assert_eq!(block(&h, 0), Some(BuiltInBlock::Standard));
         // Round twice: each is offered whichever the sheet has.

@@ -2033,6 +2033,8 @@ fn a_second_units_limits_stay_inside_the_printed_ones() {
     let (drawing, added) = measured();
     let mut d = drawing.dimension(added[0]).unwrap().clone();
     let point = NumberFormat::default();
+    // The most steps to a limit that its own floating point surely tells apart.
+    const COUNTED: i128 = 1_000_000_000_000;
     let (mut compared, mut empty) = (0, 0);
     for case in 0..20_000 {
         // A number up to `most`, with up to `places` decimals, so that many land on a step.
@@ -2057,6 +2059,10 @@ fn a_second_units_limits_stay_inside_the_printed_ones() {
         } else {
             DimensionTolerance::PlusMinus { plus, minus }
         });
+        // No drawing holds a tolerance with nothing between its limits.
+        if d.tolerance.as_ref().unwrap().validate(false).is_err() {
+            continue;
+        }
         let units = ["mm", "in"][(case / 2) % 2];
         let format = if units == "in" && case % 11 == 0 { LengthFormat::FractionalInch { denominator: 64 } } else { LengthFormat::Decimal };
         let other = AlternateUnit { unit: ["in", "mm"][(case / 2) % 2].into(), decimals: (next() % 9) as u8, place: AlternatePlacement::Brackets };
@@ -2084,7 +2090,12 @@ fn a_second_units_limits_stay_inside_the_printed_ones() {
         let Some(limits) = second_limits(lower, upper, units, &other, &point) else {
             // Nothing prints only when no step is inside.
             let steps_up_to = |limit: i128| (limit * first).div_euclid(second * step);
-            assert!(steps_up_to(high) * second * step < low * first, "case {case}: {text} has a step at {} decimals", other.decimals);
+            let told = |limit: i128| (limit * first).abs() < second * step * COUNTED;
+            assert!(
+                steps_up_to(high) * second * step < low * first || !(told(low) && told(high)),
+                "case {case}: {text} has a step at {} decimals",
+                other.decimals
+            );
             empty += 1;
             continue;
         };
@@ -2093,7 +2104,9 @@ fn a_second_units_limits_stay_inside_the_printed_ones() {
         let (low, high, step) = (low * first, high * first, step * second);
         let said = || format!("case {case}: {text} {units} [{} {}]", limits.number.text, limits.unit);
         assert!(low <= lower && lower <= upper && upper <= high, "{} reaches outside", said());
-        assert!(lower - step < low && upper + step > high, "{} leaves out a step", said());
+        // The widest, but where the steps are more than a number here can tell apart: a step tighter there.
+        let told = lower.abs().max(upper.abs()) < step * COUNTED;
+        assert!((lower - step < low && upper + step > high) || !told, "{} leaves out a step", said());
         compared += 1;
     }
     assert!(compared > 10_000 && empty > 500, "{compared} compared, {empty} with nothing to show");

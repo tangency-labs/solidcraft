@@ -12,12 +12,13 @@ use crate::context_menu::Target;
 use crate::scenario::Harness;
 use crate::{Services, SolveApp};
 
-/// English text → the catalog ids that carry it.
+/// English text → the catalog ids that carry it, for what the screen shows: the words printed on paper
+/// (`drawing.paper.`) follow the drawing's language, and no label of the screen reads them (#22084).
 fn english_ids() -> BTreeMap<String, Vec<String>> {
     const EN: &str = include_str!(concat!(env!("OUT_DIR"), "/locales/en.json"));
     let messages: BTreeMap<String, String> = serde_json::from_str(EN).unwrap();
     let mut ids: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (id, text) in messages {
+    for (id, text) in messages.into_iter().filter(|(id, _)| !id.starts_with("drawing.paper.")) {
         ids.entry(text).or_default().push(id);
     }
     ids
@@ -71,8 +72,7 @@ fn design_names(app: &SolveApp) -> BTreeSet<String> {
 /// `names` are the design's own names, which are not UI text, except the default names the
 /// language translates (a new design's `Untitled`, `Sketch1`): those must show translated.
 /// A text the language gives another message is its own word, not English: Romanian's Aspect
-/// (Appearance) is also the English Aspect of the Render Frame stage. So is one it gives another message, set
-/// in capitals as the kit's headings are: German's Material, over a list, is MATERIAL.
+/// (Appearance) is also the English Aspect of the Render Frame stage.
 fn english_leaks(language: &str, texts: &BTreeSet<String>, english: &BTreeMap<String, Vec<String>>, names: &BTreeSet<String>) -> Vec<String> {
     let locale = solidcraft_ui_text::Locale::for_language(language);
     let own: BTreeSet<&str> = english
@@ -81,19 +81,10 @@ fn english_leaks(language: &str, texts: &BTreeSet<String>, english: &BTreeMap<St
         .filter(|(text, shown)| text != shown)
         .map(|(_, shown)| shown)
         .collect();
-    // Only words the language has: one it lacks reads in English, and is no word of its own in capitals either.
-    let headings: BTreeSet<String> = english
-        .values()
-        .flatten()
-        .filter(|id| locale.reading(id).is_some())
-        .map(|id| locale.text(id))
-        .filter(|shown| shown.chars().any(char::is_lowercase))
-        .map(str::to_uppercase)
-        .collect();
     texts
         .iter()
         .filter(|text| !names.contains(*text) || locale.given_name(text) != text.as_str())
-        .filter(|text| !own.contains(text.as_str()) && !headings.contains(*text))
+        .filter(|text| !own.contains(text.as_str()))
         .filter(|text| english.get(*text).is_some_and(|ids| ids.iter().all(|id| locale.text(id) != text.as_str())))
         .cloned()
         .collect()
@@ -206,10 +197,10 @@ fn the_sweep_reports_english_only_where_a_translation_exists() {
     assert_eq!(ro.text("cmd.appearance_assign"), "Aspect");
     assert_ne!(ro.text("render.frame_aspect"), "Aspect");
     assert!(english_leaks("ro", &["Aspect".to_string()].into(), &english, &BTreeSet::new()).is_empty());
-    // Russian lacks one of English's two Assembly messages, which reads in English there: that makes the English
-    // heading no word of Russian's, while German's own Material is one in capitals too.
-    let ru = solidcraft_ui_text::Locale::for_language("ru");
-    assert_eq!((ru.reading("home.kind_assembly"), ru.text("home.kind_assembly")), (None, "Assembly"));
+    // A heading over a list is its label in capitals: German's Material is MATERIAL there, and so is English's in
+    // Hindi, which has none of its own. A table on paper has a MATERIAL too, whose translations are paper's.
+    for language in ["de", "hi"] {
+        assert!(english_leaks(language, &["MATERIAL".to_string()].into(), &english, &BTreeSet::new()).is_empty(), "{language}");
+    }
     assert_eq!(english_leaks("ru", &["ASSEMBLY".to_string()].into(), &english, &BTreeSet::new()), ["ASSEMBLY"]);
-    assert!(english_leaks("de", &["MATERIAL".to_string()].into(), &english, &BTreeSet::new()).is_empty());
 }
