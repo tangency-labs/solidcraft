@@ -63,6 +63,9 @@ impl ClosingDimension {
 
     pub(super) fn evaluate(&self, variables: &[Variable], shared: &Shared<'_>) -> Result<ClosingResult, ClosingRefusal> {
         let closing = self.equation.closing(variables)?;
+        if self.requirement.is_some_and(|r| r.overflows(&closing)) {
+            return Err(ClosingRefusal::Overflow);
+        }
         let violations = self.requirement.map_or_else(Vec::new, |r| r.violations(&closing));
         let spread = ClosingSpread::of(&closing, self.requirement, variables, shared)?;
         Ok(ClosingResult { closing, violations, spread })

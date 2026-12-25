@@ -49,6 +49,8 @@ pub enum VariableRefusal {
     LimitsCrossed { lower: f64, upper: f64 },
     #[error("`process`: {0}")]
     Process(ProcessRefusal),
+    #[error("the sizes at the limits overflowed finite double precision")]
+    Overflow,
 }
 
 /// Why a closing dimension is refused. An equation kind of its own may add its reasons here.
