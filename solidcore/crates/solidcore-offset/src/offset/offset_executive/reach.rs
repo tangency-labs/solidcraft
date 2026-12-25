@@ -912,9 +912,18 @@ const BOTTOM_STEPS: usize = 80;
 /// The most a wall's direction turns over one step of [`runs_out_at`], as a cosine: 0.05 radians.
 const WALK_TURN: f64 = 0.998_75;
 
-/// The distance at which the edge `e` between the kept plane and the moved wall of `sides` runs
-/// out, where the wall moves farther; `None` where it does not, or it is not told. `net` is the
-/// wall's new surface.
+/// Where a moved wall's edge on a kept plane runs out ([`edge_runs_out`]).
+#[derive(Clone, Copy)]
+struct RunsOut {
+    /// The distance at which it does.
+    depth: f64,
+    /// Whether the wall can be moved by any distance below that.
+    reached: bool,
+}
+
+/// The distance at which the edge `e` between the kept `plane` and the moved `wall` runs out,
+/// where the wall moves farther; `None` where it does not, or it is not told. `net` is the wall's
+/// new surface.
 ///
 /// The edge follows the wall down (or up) from the plane: moved by `s`, the wall meets the plane
 /// where its point stood `s` from it along the wall's normal. Where the wall is level with the
@@ -928,6 +937,10 @@ const WALK_TURN: f64 = 0.998_75;
 /// Read off sections across the edge at [`SMOOTH_AT`] ([`runs_out_at`]), the least of them: a wall
 /// that does more between two of its steps, or only elsewhere along the edge, is not seen.
 ///
+/// The distance is no room to name ([`RunsOut::reached`]) at an edge that is neither closed nor
+/// straight, as a part turn's: its meeting with a wall that falls and rises again is proved for no
+/// move. Nor where the groove bends more tightly than it is deep: the moved wall folds first.
+///
 /// # Errors
 ///
 /// Those of the topology's queries, the drops and the evaluations.
@@ -938,7 +951,7 @@ fn edge_runs_out(
     (plane, wall): (Tangent, FaceId),
     net: &net::Net,
     sine: f64,
-) -> Result<Option<f64>> {
+) -> Result<Option<RunsOut>> {
     let tolerance = b.tolerance();
     let (Some(surface), Some(curve)) = (
         crate::topology::face::p2::surface(b, wall)?,
@@ -948,7 +961,7 @@ fn edge_runs_out(
     };
     let used = crate::topology::face::p2::uv_domain(b, wall)?;
     let interval = edge::interval(b, e)?;
-    let mut least: Option<f64> = None;
+    let mut least: Option<RunsOut> = None;
     for t in SMOOTH_AT {
         let found = curve.evaluate(k, interval.evaluate(t), 1, true, true)?;
         let (Some(&start), Some(tangent)) = (found.first(), found.get(1)) else {
@@ -958,11 +971,21 @@ fn edge_runs_out(
             return Ok(None);
         };
         let section = [start, along, moved - start, plane.normal];
-        if let Some(depth) = runs_out_at(k, surface, &used, section, sine, tolerance)? {
-            least = Some(least.map_or(depth, |l| l.min(depth)));
+        if let Some(found) = runs_out_at(k, surface, &used, section, sine, tolerance)? {
+            least = Some(least.map_or(found, |l| RunsOut {
+                depth: l.depth.min(found.depth),
+                reached: l.reached && found.reached,
+            }));
         }
     }
-    Ok(least)
+    let Some(least) = least else {
+        return Ok(None);
+    };
+    let proved = edge::is_closed(b, e)? || curve.is_linear(k, tolerance, false)?.linear;
+    Ok(Some(RunsOut {
+        reached: least.reached && proved,
+        ..least
+    }))
 }
 
 /// [`edge_runs_out`] in one section, `[start, along, step, up]`: from the edge's point `start`
@@ -981,7 +1004,7 @@ fn runs_out_at(
     [start, along, step, up]: [Vec3; 4],
     sine: f64,
     tolerance: f64,
-) -> Result<Option<f64>> {
+) -> Result<Option<RunsOut>> {
     use crate::surface::surface::p4::NoObject;
     use crate::surface::surface::p5::DropPointOptions;
     // the wall's point and normal at `uv`, its direction across the edge (the way `like` points)
@@ -1017,9 +1040,12 @@ fn runs_out_at(
         return Ok(None);
     }
     let mut uv = foot.result_uv;
-    let Some((_, _, across, rate)) = at(uv, None)? else {
+    let Some((_, normal, across, rate)) = at(uv, None)? else {
         return Ok(None);
     };
+    // the wall's normals turned to the side it moves to, and that side of the plane
+    let toward = if normal.dot(step) < 0.0 { -1.0 } else { 1.0 };
+    let side = step.dot(up).signum();
     // into the wall: the one side of the edge its parameters are on
     let probe = 1e-3 * distance;
     let (ahead, behind) = (
@@ -1056,6 +1082,8 @@ fn runs_out_at(
     let mut by = longest;
     // the farthest from the plane so far, and the points walked just before and after it
     let (mut deepest, mut before, mut after) = (0.0_f64, uv, None);
+    // the most the wall bends towards the side it moves to, over a length
+    let mut bend = 0.0_f64;
     for _ in 0..WALK_STEPS {
         let next = on(uv, rate, by);
         if !used.contains_point(next, 0.0) {
@@ -1068,8 +1096,10 @@ fn runs_out_at(
             by *= 0.5;
             continue;
         }
+        bend = bend.max((on_across - across).dot(normal) * toward / by);
         let far = below(point);
-        if after.is_none() && far >= distance * normal.dot(up).abs() {
+        // (past where the wall turns square to the plane the moved one leans back over it)
+        if after.is_none() && far >= distance * normal.dot(up) * toward * side {
             // the edge stops here
             return Ok(None);
         }
@@ -1101,7 +1131,10 @@ fn runs_out_at(
                 // between two steps
                 let level = at(between(bottom), Some(across))?
                     .is_some_and(|(_, normal, _, _)| normal.cross(up).length() <= sine);
-                return Ok((level && depth < distance).then_some(depth));
+                return Ok((level && depth < distance).then_some(RunsOut {
+                    depth,
+                    reached: bend * depth < 1.0,
+                }));
             }
         }
         (uv, across, rate) = (next, on_across, on_rate);
@@ -5877,8 +5910,9 @@ pub fn local_extension_reach_across(
                     }
                 }
                 (&Exact::Plane(plane), Exact::Net(n)) | (Exact::Net(n), &Exact::Plane(plane)) => {
-                    // (not upstream, a crest beside a flat end) a moved wall past the distance at
-                    // which its edge on the kept plane runs out: refused, naming that distance
+                    // (not upstream, #40062) a moved wall past the distance at which its edge on
+                    // the kept plane runs out: refused, naming that distance where it can be reached.
+                    // Where that cannot be read, the move goes on as it did.
                     let (flat, wall) = if matches!(own, Exact::Plane(_)) {
                         (own_face, other_face)
                     } else {
@@ -5886,18 +5920,21 @@ pub fn local_extension_reach_across(
                     };
                     if let (Some(side), Some(face)) = (flat, wall) {
                         if is_moved(wall) && !is_moved(flat) {
-                            if let Some(largest) =
-                                edge_runs_out(k, b, e, (plane, face), n, tangent_sine)?
-                            {
-                                return Err(Failure::new(
-                                    LOCAL_OP,
+                            let out = match edge_runs_out(k, b, e, (plane, face), n, tangent_sine) {
+                                Err(e) if e.is_cancelled() => return Err(e),
+                                out => out.unwrap_or(None),
+                            };
+                            if let Some(RunsOut { depth, reached }) = out {
+                                let why = if reached {
                                     OffsetFailure::PastSide {
                                         face,
                                         side,
-                                        largest,
-                                    },
-                                )
-                                .into_error());
+                                        largest: depth,
+                                    }
+                                } else {
+                                    OffsetFailure::FacesApart { face }
+                                };
+                                return Err(Failure::new(LOCAL_OP, why).into_error());
                             }
                         }
                     }

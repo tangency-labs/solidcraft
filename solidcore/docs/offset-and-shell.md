@@ -544,7 +544,8 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   (`OffsetFailure::FacesApart`). Moved farther than the groove is deep, the wall has no such edge
   left: at the groove's bottom, where the wall is level with the plane, the edge meets the one on
   the far side and both run out. Where the crest past the groove stands past the plane, the move is
-  refused naming that depth (`edge_runs_out`, `reach.rs`, `OffsetFailure::PastSide`).
+  refused naming that depth (`edge_runs_out`, `reach.rs`, `OffsetFailure::PastSide`), or without a
+  distance (`OffsetFailure::FacesApart`) where shorter moves are refused too, as on a part turn.
 - **Tangent edges** are not mitred: their faces' offsets are tangent too. `extend_trim_edges`
   carries each face's trim onto its offset, and `trim_extended_edge` ends it where a neighbour's
   offset cuts it. At a vertex where those cuts are tangential it ends at the vertex's image

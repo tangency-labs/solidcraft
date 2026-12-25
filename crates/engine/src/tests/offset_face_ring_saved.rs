@@ -417,6 +417,20 @@ fn a_wall_moved_past_the_groove_beside_a_crest_is_refused_with_the_room() {
     }
 }
 
+/// The groove's depth is not named where a shorter move is refused too: in a bore whose groove, 0.143
+/// deep, bends at a radius of 0.049, so the wall folds first, and on a part turn, where a wall with
+/// such a groove is not moved at all.
+#[test]
+fn a_wall_moved_past_a_groove_names_no_distance_that_would_fail() {
+    let tight = [[17.178, 0.0], [16.606, 1.368], [16.096, -7.45], [19.766, -10.0]];
+    let bore = turned(tight, 40.0);
+    let part = beside_a_flat_end("XZ", CRESTED, 0.0, "solid.revolve", json!({"sketch": "S", "axis": "Z", "angle": "200 deg"}));
+    for (mut s, at, d) in [(bore, [-18.201, 0.0, 8.174], -0.2), (part, [-2.825, 16.021, 3.228], 0.3)] {
+        let e = s.execute("solid.offset_face", &json!({"faces": [at], "distance": d})).unwrap_err().to_string();
+        assert!(e.contains("distance may work") && !e.contains("keep the distance below"), "{at:?} by {d}: {e}");
+    }
+}
+
 /// Moves beside such a groove that build: just short of its depth, the crest kept, and past it where
 /// the crest stays under the end's plane before the move, so the part still ends in that plane.
 /// 0.72.0 gives the same volumes.
