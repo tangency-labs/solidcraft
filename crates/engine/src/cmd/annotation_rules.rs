@@ -549,6 +549,8 @@ pub(super) struct End<'a> {
     /// The way from there into the design's frame, where the directions of faces and edges are read.
     placed: Mat,
     pub at: Vec3,
+    /// No edge there is found by its name, though it is on one: `at` is where that was picked.
+    by_pick: bool,
 }
 
 /// A distance on a plane as the exact model has it, its directions in the frame the plane's sketch is
@@ -589,21 +591,34 @@ fn width<'a>(
     ends.iter().all(|(_, faces)| !faces.is_empty()).then_some((along, ends))
 }
 
-/// The flat faces that plane dimension `constraint` measures between, also two that face the same way,
-/// whose distance is a step and no size ([`not_a_size`]). None for a dimension that isn't found or that
-/// doesn't run from one flat face square to it to another.
-pub(super) fn faces_between(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, constraint: &str) -> Vec<ModelFace> {
-    let kind = now.sketch.constraints.iter().find(|c| c.id == constraint).map(|c| &c.kind);
+/// The flat faces that plane dimension `constraint` measures between, those at each of its two ends,
+/// also when they face the same way and their distance is a step and no size ([`not_a_size`]). `None`
+/// for a dimension that doesn't run from one flat face square to it to another. A lost one has the
+/// faces at the end that is still found, and none at one that isn't.
+pub(super) fn faces_between(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, constraint: &str) -> Option<[Vec<ModelFace>; 2]> {
+    let (sketch, c) = now.dimension(plane, constraint)?;
+    let taken = ends_taken(sketch, &c.kind)?;
     // A circle's centre is on no face, though the circle was picked on one.
-    let Some(kind) = kind.filter(|kind| !now.is_lost(constraint) && !from_a_centre(&now.sketch, kind)) else { return Vec::new() };
-    let measured = shown_on(s, plane).and_then(|(shown, frame)| width(s, &shown, plane, &now.sketch, kind, &frame));
-    let Some((_, ends)) = measured else { return Vec::new() };
-    let mut out = Vec::new();
-    for (end, faces) in ends {
-        let face = |index| s.doc.face_reference(&s.model, &EdgePick::Index { body: end.body.to_owned(), index }, link_path(end.link)).ok();
-        out.extend(faces.into_iter().filter_map(face));
+    if from_a_centre(sketch, &c.kind) || taken.iter().any(|taken| picked(sketch, *taken).is_none()) {
+        return None;
     }
-    out
+    // A lost one runs as it did when its plane was saved: one of its ends may have moved since.
+    let lost = now.is_lost(constraint);
+    let ran = if lost { &plane.sketch } else { sketch };
+    let dir = way(ran, &ran.constraints.iter().find(|saved| saved.id == c.id)?.kind)?;
+    // What went from an outline that is found again without it can only be told by its name.
+    let gone = now.sketch.constraints.iter().all(|found| found.id != c.id);
+    let (shown, frame) = shown_on(s, plane)?;
+    let along = frame.dir_to_world(dir);
+    let ends = taken.map(|taken| {
+        let end = end(s, &shown, plane, sketch, &frame, dir, taken).filter(|end| now.finds(end.link) && !(gone && end.by_pick))?;
+        let face = |index| s.doc.face_reference(&s.model, &EdgePick::Index { body: end.body.to_owned(), index }, link_path(end.link)).ok();
+        Some(flat_faces_at(s, &end, along).into_iter().filter_map(face).collect::<Vec<_>>())
+    });
+    if ends.iter().any(|faces| faces.as_ref().map_or(!lost, Vec::is_empty)) {
+        return None;
+    }
+    Some(ends.map(Option::unwrap_or_default))
 }
 
 /// The way from the own place of `body` into the design's frame, on the placement `link` reads.
@@ -637,18 +652,8 @@ pub(super) fn span<'a>(
     kind: &ConstraintKind,
     frame: &Plane,
 ) -> Option<Span<'a>> {
-    let taken = match *kind {
-        ConstraintKind::Distance { p, q, .. } | ConstraintKind::DistanceX { p, q, .. } | ConstraintKind::DistanceY { p, q, .. } => {
-            [Taken::Point(p), Taken::Point(q)]
-        }
-        ConstraintKind::PointLineDistance { p, l, .. } => [Taken::Point(p), Taken::Line(l)],
-        ConstraintKind::Length { l, .. } => {
-            let (a, b) = sketch.curves.get(l)?.kind.ends()?;
-            [Taken::Point(a), Taken::Point(b)]
-        }
-        _ => return None,
-    };
-    let DimFrame::Linear { dir, .. } = solidcraft_sketch::dim_frame(sketch, kind)? else { return None };
+    let taken = ends_taken(sketch, kind)?;
+    let dir = way(sketch, kind)?;
     // A line drawn between two corners, a section or another sketch's curve is no edge of the model.
     let projected = |link: &str| {
         sketch.link(link).is_some_and(|l| l.kind != LinkKind::Intersect && matches!(l.source, LinkSource::Edge { .. } | LinkSource::Face { .. }))
@@ -663,6 +668,39 @@ pub(super) fn span<'a>(
     Some(Span { along: frame.dir_to_world(dir), through: frame.normal(), beside: frame.dir_to_world(dir.perp()), one_edge, ends: [a?, b?] })
 }
 
+/// What the two ends of the distance `kind` of `sketch` are measured to. `None` for another dimension.
+fn ends_taken(sketch: &Sketch, kind: &ConstraintKind) -> Option<[Taken; 2]> {
+    match *kind {
+        ConstraintKind::Distance { p, q, .. } | ConstraintKind::DistanceX { p, q, .. } | ConstraintKind::DistanceY { p, q, .. } => {
+            Some([Taken::Point(p), Taken::Point(q)])
+        }
+        ConstraintKind::PointLineDistance { p, l, .. } => Some([Taken::Point(p), Taken::Line(l)]),
+        ConstraintKind::Length { l, .. } => {
+            let (a, b) = sketch.curves.get(l)?.kind.ends()?;
+            Some([Taken::Point(a), Taken::Point(b)])
+        }
+        _ => None,
+    }
+}
+
+/// The way the distance `kind` runs in `sketch`.
+fn way(sketch: &Sketch, kind: &ConstraintKind) -> Option<Vec2> {
+    let DimFrame::Linear { dir, .. } = solidcraft_sketch::dim_frame(sketch, kind)? else { return None };
+    Some(dir)
+}
+
+/// The link that `taken` is projected by, the body it reads and where it was picked there. `None` for
+/// what isn't a face, an edge or a corner of the model, such as a line drawn on the plane.
+fn picked(sketch: &Sketch, taken: Taken) -> Option<(&Link, &str, Vec3)> {
+    let link = match taken {
+        Taken::Point(p) => sketch.points.get(p)?.link.as_deref()?,
+        Taken::Line(l) => sketch.curves.get(l)?.link.as_deref()?,
+    };
+    let link = sketch.links.iter().find(|l| l.id == link)?;
+    let (LinkSource::Edge { body, at } | LinkSource::Face { body, at } | LinkSource::Vertex { body, at }) = &link.source else { return None };
+    Some((link, body.as_str(), *at))
+}
+
 /// The point of the model that `taken`, one end of a distance along `dir` on `plane`, stands for, by
 /// the edges its link projects there. Where an edge was picked says nothing of that: a pick on an
 /// upright edge is halfway up it, and one on a face lies inside its outline.
@@ -673,12 +711,7 @@ pub(super) fn span<'a>(
 /// - A corner, an edge seen end on, and a square edge that isn't found by name, are where they were
 ///   picked.
 fn end<'a>(s: &Session, shown: &Document, plane: &AnnotationPlane, sketch: &'a Sketch, frame: &Plane, dir: Vec2, taken: Taken) -> Option<End<'a>> {
-    let link = match taken {
-        Taken::Point(p) => sketch.points.get(p)?.link.as_deref()?,
-        Taken::Line(l) => sketch.curves.get(l)?.link.as_deref()?,
-    };
-    let link = sketch.links.iter().find(|l| l.id == link)?;
-    let (LinkSource::Edge { body, at } | LinkSource::Face { body, at } | LinkSource::Vertex { body, at }) = &link.source else { return None };
+    let (link, body, at) = picked(sketch, taken)?;
     let seen = into_plane(s, shown, plane, link, body)?;
     let own = solidcraft_doc::mat_inverse(&seen)?;
     let square = |curve: &usize| super::sketch::line_pts(sketch, *curve).is_some_and(|(a, b)| parallel([a, b], [Vec2::default(), dir.perp()]));
@@ -686,6 +719,7 @@ fn end<'a>(s: &Session, shown: &Document, plane: &AnnotationPlane, sketch: &'a S
         Taken::Line(l) => (vec![l], Vec::new()),
         Taken::Point(p) => ending_at(sketch, link, p).partition(square),
     };
+    let mut by_pick = false;
     let at = match taken {
         Taken::Point(p) if across.is_empty() && !others.is_empty() => {
             let measured = sketch.point(p)?;
@@ -693,14 +727,17 @@ fn end<'a>(s: &Session, shown: &Document, plane: &AnnotationPlane, sketch: &'a S
             let here = |corner: &Vec3| frame.to_local(solidcraft_doc::apply_point(&seen, *corner)).dist(measured) <= reach;
             others.iter().filter_map(|curve| edge_points(s, sketch, link, body, *curve)?.ends).flatten().find(here)?
         }
-        _ => across.iter().find_map(|curve| edge_points(s, sketch, link, body, *curve)?.middle).unwrap_or_else(|| match link.placement {
-            // A pick on one of several placements keeps its point in the body's own place, any other in
-            // the frame of the plane's component.
-            Some(_) => *at,
-            None => solidcraft_doc::apply_point(&own, *at),
+        _ => across.iter().find_map(|curve| edge_points(s, sketch, link, body, *curve)?.middle).unwrap_or_else(|| {
+            by_pick = !across.is_empty();
+            match link.placement {
+                // A pick on one of several placements keeps its point in the body's own place, any other
+                // in the frame of the plane's component.
+                Some(_) => at,
+                None => solidcraft_doc::apply_point(&own, at),
+            }
         }),
     };
-    Some(End { link, body, own, placed: placed(s, link, body)?, at })
+    Some(End { link, body, own, placed: placed(s, link, body)?, at, by_pick })
 }
 
 /// The curves of `link` in `sketch` with an end at point `p`.

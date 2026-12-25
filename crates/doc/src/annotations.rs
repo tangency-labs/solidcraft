@@ -39,6 +39,7 @@ use crate::drawing::dimension::{check_edge, check_face, gone};
 use crate::drawing::gdt::{Attention, check_letters, next_letter};
 use crate::format::MAX_REAL;
 use crate::model_ref::{ModelEdge, ModelFace, Reference, Status};
+use crate::naming::strip_edge_piece;
 use crate::persistent_name::{EdgeName, FaceName, FeatureId};
 use crate::{DocError, Document, Model, PlaneRef, Result};
 
@@ -215,10 +216,20 @@ pub fn annotated_face(b: &crate::ModelBody, name: &str) -> Option<usize> {
 /// How the face, edge or corner called `name` stands on `model` when it isn't found: suppressed when
 /// a feature its name holds, or `maker` (the one that made its body), is suppressed or rolled back,
 /// failed when one failed, else lost, because `lost`. A suppressed one comes back with its feature,
-/// so there is nothing to pick again.
+/// so there is nothing to pick again. What a deleted feature made doesn't, and is lost whatever else is
+/// suppressed.
 pub fn missing(model: &Model, name: &str, maker: Option<u64>, lost: String) -> Status {
+    if is_deleted(model, name) {
+        return Status::lost(lost);
+    }
     let makers: Vec<FeatureId> = features_named(name).into_iter().chain(maker).map(FeatureId).collect();
     gone(model, &makers, lost)
+}
+
+/// Whether a feature that made the face, edge or corner called `name` is no longer in the timeline.
+/// Those that made the faces around a piece don't count: the piece is found without them.
+fn is_deleted(model: &Model, name: &str) -> bool {
+    features_named(&strip_edge_piece(name)).iter().any(|id| model.results.iter().all(|r| r.id != *id))
 }
 
 /// The features the face, edge or corner name `name` holds, each once in order: what made it, and
@@ -475,7 +486,13 @@ impl Document {
     /// leader ends on when it ends on one: an edge's middle (or `along` it), a face's picked point.
     pub fn resolve_model_controls(&self, model: &Model, plane: &AnnotationPlane, controls: &ModelControls) -> (Status, Option<Vec3>) {
         match controls {
-            ModelControls::Edge { edge, along } => self.edge_along(model, edge, *along),
+            ModelControls::Edge { edge, along } => match self.edge_along(model, edge, *along) {
+                // As a face is ([`missing`]).
+                (Status::Suppressed | Status::Failed(_), _) if is_deleted(model, &edge.name) => {
+                    (Status::lost(format!("edge `{}` no longer exists", edge.name)), None)
+                }
+                found => found,
+            },
             ModelControls::Face { face, at } => (self.annotated_face_status(model, face), Some(*at)),
             ModelControls::Dimension { constraint } => {
                 if plane.sketch.constraints.iter().any(|c| &c.id == constraint) {

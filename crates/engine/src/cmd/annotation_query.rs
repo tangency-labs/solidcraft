@@ -130,16 +130,17 @@ impl Row<'_> {
     }
 
     /// The features that made what it is on. A distance taken from two corners is on the flat faces
-    /// it runs between, not on every feature that has a face at a corner; while those faces can't be
-    /// told, as when a corner is gone, it is on each of them.
+    /// it runs between, not on every feature that has a face at a corner; while the faces at one end
+    /// can't be told, as when a corner is gone, it is on each of them.
     fn makers(&self, s: &Session) -> BTreeSet<u64> {
         let (plane, now) = (self.host.plane, &self.host.now);
-        let between = self.record.constraint().map(|c| faces_between(s, plane, now, c)).unwrap_or_default();
-        let mut makers: BTreeSet<u64> = between.iter().map(|face| made_by(s, &face.name).unwrap_or(face.origin_feature)).collect();
+        let between = self.record.constraint().and_then(|c| faces_between(s, plane, now, c)).unwrap_or_default();
+        let told = between.iter().all(|faces| !faces.is_empty());
+        let mut makers: BTreeSet<u64> = between.iter().flatten().map(|face| made_by(s, &face.name).unwrap_or(face.origin_feature)).collect();
         for (target, _) in self.targets(s) {
             if target.kind != "vertex" {
                 makers.extend(self.maker(s, &target));
-            } else if between.is_empty() {
+            } else if !told {
                 makers.extend(self.maker(s, &target));
                 makers.extend(features_named(&target.name));
             }
@@ -249,12 +250,12 @@ impl Asked {
     }
 
     /// Whether a dimension measures it: by one of the faces and edges it is taken from, or as the
-    /// distance between two flat faces.
+    /// distance between two flat faces, also while the other one is gone.
     fn is_measured(&self, s: &Session, host: &Host<'_>, c: &Constraint) -> bool {
         let saved_in = host.plane.component;
         host.now.measured(&c.id).iter().any(|(reference, _)| self.is(s, saved_in, reference, None))
             || (!self.parts.is_empty()
-                && faces_between(s, host.plane, &host.now, &c.id).iter().any(|face| {
+                && faces_between(s, host.plane, &host.now, &c.id).iter().flatten().flatten().any(|face| {
                     let found = s.doc.reference_shape(&s.model, Reference::Face(face));
                     found.is_some_and(|(part, _)| self.has(s, saved_in, &part, &face.path))
                 }))
@@ -314,8 +315,12 @@ fn query(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(plane) = request.plane.filter(|id| s.doc.annotations.plane(*id).is_none()) {
         return Err(bad(QUERY, format!("no annotation plane {plane}")));
     }
+    // Reading a plane finds its projections again. A tolerance brings in the datums it names from any
+    // plane, but only where a face or a step is asked about.
+    let every_plane = request.on.is_some() || request.feature.is_some();
     let hosts: Vec<Host<'_>> = (s.doc.annotations.planes.iter())
         .filter(|plane| request.component.is_none_or(|c| c == plane.component))
+        .filter(|plane| every_plane || request.plane.is_none_or(|id| id == plane.id))
         .map(|plane| Host { plane, now: plane_now(s, plane) })
         .collect();
     let mut rows: Vec<Row<'_>> = hosts.iter().flat_map(|host| host.records().map(move |record| Row { host, record, through: Vec::new() })).collect();

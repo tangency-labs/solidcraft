@@ -854,6 +854,12 @@ impl PlaneNow {
         self.lost.iter().any(|c| c == constraint)
     }
 
+    /// What `link` projects is found, so far as the link itself tells: one edge can be gone from the
+    /// outline of a face that is there.
+    pub(super) fn finds(&self, link: &solidcraft_sketch::Link) -> bool {
+        !self.links.contains_key(&link.id)
+    }
+
     /// Dimension `constraint` of `plane` and the sketch it reads in: as found now, or as saved when
     /// `sketch` no longer has it.
     pub fn dimension<'a>(
