@@ -5629,7 +5629,10 @@ fn blend_routes(
             }
             // (tangency-labs/solidcraft#38845) a convex round whose end passes over the wall of a
             // boss, or whose end there the kernel cannot build: the round on the part without the
-            // boss, cut off at the boss's wall ([`past_end_face::round_past_end_face`])
+            // boss, cut off at the boss's wall ([`past_end_face::round_past_end_face`]). A refusal
+            // that gives no reason is asked too: a rim whose last straight piece is a few
+            // hundredths long has no room for the round, and nothing says why. The kernel plans
+            // the wall, or leaves the refusal
             let past_end_face = in_turn == InTurn::No
                 && kind == Blend::Round
                 && corners == Corners::Filled
@@ -5637,10 +5640,12 @@ fn blend_routes(
                 && !any_swept(turn, edge_turns)
                 && matches!(
                     refused,
-                    Error::TooLarge {
-                        why: Some(RoomReason::EndPassesOverEndFace),
-                        ..
-                    } | Error::BlendFailed { .. }
+                    Error::NoRoom
+                        | Error::TooLarge {
+                            why: None | Some(RoomReason::EndPassesOverEndFace),
+                            ..
+                        }
+                        | Error::BlendFailed { .. }
                 );
             if past_end_face {
                 // given up, the refusal is answered with its own note, code and words
