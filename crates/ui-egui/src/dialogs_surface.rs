@@ -324,12 +324,13 @@ pub(crate) fn continuity_row(host: &mut impl ToolBody, label: &str, id: &str, va
 
 /// A loft's two continuity rows, its first section's and its last's (#20545), over what the
 /// active kernel builds for a loft's ends (`Construction::LoftEnds`). A saved level outside them
-/// stays shown and kept ([`continuity_row`]). `id` prefixes the rows' ids.
-pub(crate) fn loft_continuity_rows(host: &mut impl ToolBody, id: &str, continuity: &mut [Continuity; 2]) {
+/// stays shown and kept ([`continuity_row`]). `id` prefixes the rows' ids; `note` is the
+/// dialog's own line under the orders' hover lines ([`continuity_row_noted`]).
+pub(crate) fn loft_continuity_rows(host: &mut impl ToolBody, id: &str, continuity: &mut [Continuity; 2], note: Option<&str>) {
     let [first, last] = continuity;
     let offered = Construction::LoftEnds.offered();
-    continuity_row(host, "Start continuity", &format!("{id}_cont0"), first, &offered);
-    continuity_row(host, "End continuity", &format!("{id}_cont1"), last, &offered);
+    continuity_row_noted(host, "Start continuity", &format!("{id}_cont0"), first, &offered, note);
+    continuity_row_noted(host, "End continuity", &format!("{id}_cont1"), last, &offered, note);
 }
 
 /// [`continuity_row`] with a feature's own line under the orders' hover lines (what a patch does
@@ -630,7 +631,7 @@ fn inputs(k: &Surf) -> Vec<SelInput> {
         Surf::Extrude { .. } => vec![SelInput::new("Profiles or curves", PROFILES | CURVES, true)],
         Surf::Revolve { .. } => vec![SelInput::new("Profiles or curves", PROFILES | CURVES, true), SelInput::new("Axis", AXIS_PICKS, false)],
         Surf::Sweep(_) => {
-            let [rail, rail2] = crate::dialogs_sweep::rail_inputs();
+            let [rail, rail2] = crate::dialogs_sweep::rail_inputs(crate::dialogs_sweep::SWEEP_RAIL_TIP);
             vec![
                 SelInput::new("Profiles or curves", PROFILES | CURVES, true),
                 SelInput::new("Path", CURVES | EDGES, true).chains(),
@@ -640,8 +641,8 @@ fn inputs(k: &Surf) -> Vec<SelInput> {
             ]
         }
         Surf::Loft { .. } => {
-            let [rail, rail2] = crate::dialogs_sweep::rail_inputs();
-            vec![SelInput::new("Sections", PROFILES | CURVES | EDGES, true).chains(), rail, rail2]
+            let [rail, rail2] = crate::dialogs_sweep::rail_inputs(crate::dialogs_sweep::SURFACE_LOFT_RAIL_TIP);
+            vec![SelInput::new("Sections", PROFILES | CURVES | EDGES, true).chains().tip("ui.surface_loft_sections_tip"), rail, rail2]
         }
         // The align points are optional: one each end leaves towards, for edges whose faces do not
         // say which way that is (#24876).
@@ -992,7 +993,7 @@ pub(crate) fn rows(
             if !crate::dialogs_sweep::is_centerline(*rail_type) {
                 crate::dialogs_sweep::rail_fit_row(host, "sl", rail_fit);
             }
-            loft_continuity_rows(host, "sl", continuity);
+            loft_continuity_rows(host, "sl", continuity, Some(tr!("ui.surface_loft_continuity_tip")));
         }
         Surf::SplitFace { direction, keep_direction } => {
             if let Some(tool) = inputs.get_mut(SPLIT_TOOL) {
