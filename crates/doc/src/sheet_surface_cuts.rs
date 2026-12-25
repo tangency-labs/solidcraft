@@ -1421,27 +1421,57 @@ pub(crate) enum Beside {
     Outline,
 }
 
+/// How a cut's outline all but meets something: the surest cause of a body that fails last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Barely {
+    /// They touch, to the booleans' own rounding: such cuts mostly build.
+    Touches,
+    /// They overlap by less than about the reach.
+    Overlaps,
+    /// A strip thinner than the reach would stay between them.
+    LeavesStrip,
+}
+
 /// What the outline of `cut`, a cut through panel `panel` of `sk` whose material is `own` (both in
-/// the panel's chart), comes within `reach` of without going properly through it: a strip thinner
-/// than `reach` would stay between the two, or they overlap by less than about that. `clear`: the
-/// cut lies clear inside the material. `None` where it meets nothing so; curves no exact form is
-/// known for are not read.
-pub(crate) fn barely_meets(sk: &SurfaceSheet, panel: &str, own: &Region2, cut: &Region2, clear: bool, reach: f64) -> Option<Beside> {
-    let near = |l: &Loop2| l.segs.iter().any(|a| cut.outer.segs.iter().any(|b| near_each_other(a, b, reach).unwrap_or(false)));
-    for hole in own.holes.iter().filter(|h| near(h)) {
-        if !clear {
-            // A sliver's area over half its perimeter is about its width.
-            let filled = Region2 { outer: hole.ccw(), holes: Vec::new() };
-            let shared = planar_regions_boolean(&[filled], std::slice::from_ref(cut), BoolOp::Intersect, 1e-7).unwrap_or_default();
-            if 2.0 * area(&shared) > reach * perimeter(&shared) {
-                continue;
-            }
+/// the panel's chart), comes within `reach` of without going properly through it, and how: of
+/// several, the surest cause of a body that fails (see [`Barely`]). `None` where it meets nothing
+/// so; curves no exact form is known for are not read.
+pub(crate) fn barely_meets(sk: &SurfaceSheet, panel: &str, own: &Region2, cut: &Region2, reach: f64) -> Option<(Barely, Beside)> {
+    // Nearer than this (mm) the planar booleans take two curves as touching.
+    const TOUCH: f64 = 1e-7;
+    let around = loop_box(&cut.outer);
+    let within = |l: &Loop2, by: f64| l.segs.iter().any(|a| cut.outer.segs.iter().any(|b| near_each_other(a, b, by).unwrap_or(false)));
+    // By the boxes first: a perforated sheet has thousands of holes.
+    let near = |l: &Loop2| {
+        let b = loop_box(l);
+        let boxes =
+            b.min.x - around.max.x <= reach && around.min.x - b.max.x <= reach && b.min.y - around.max.y <= reach && around.min.y - b.max.y <= reach;
+        boxes && within(l, reach)
+    };
+    // Clear of the cut's outline, and not taken whole by it.
+    let beside = |l: &Loop2| !within(l, TOUCH) && !l.segs.first().is_some_and(|s| holds(&cut.outer, s.start()));
+    let met = own.holes.iter().filter(|h| near(h)).filter_map(|hole| {
+        if !within(hole, TOUCH) {
+            return beside(hole).then_some((Barely::LeavesStrip, hole));
         }
-        let made = |segs: &[(Seg2, String, Option<Seg2>)]| same_loop(hole, &Loop2 { segs: segs.iter().map(|(s, ..)| *s).collect() }, 1e-7);
-        let by = sk.holes.iter().find(|r| r.panel == panel && made(&r.segs)).map(|r| r.feature);
-        return Some(by.map_or(Beside::CutOut, Beside::Cut));
+        // A sliver's area over half its perimeter is about its width.
+        let filled = Region2 { outer: hole.ccw(), holes: Vec::new() };
+        let shared = planar_regions_boolean(&[filled], std::slice::from_ref(cut), BoolOp::Intersect, TOUCH).unwrap_or_default();
+        if 2.0 * area(&shared) > reach * perimeter(&shared) {
+            return None;
+        }
+        Some((if shared.is_empty() { Barely::Touches } else { Barely::Overlaps }, hole))
+    });
+    // The first of the surest.
+    let hole = met.min_by_key(|(how, _)| std::cmp::Reverse(*how));
+    if hole.is_none_or(|(how, _)| how < Barely::LeavesStrip) && near(&own.outer) && beside(&own.outer) {
+        return Some((Barely::LeavesStrip, Beside::Outline));
     }
-    (clear && near(&own.outer)).then_some(Beside::Outline)
+    hole.map(|(how, hole)| {
+        let made = |segs: &[(Seg2, String, Option<Seg2>)]| same_loop(hole, &Loop2 { segs: segs.iter().map(|(s, ..)| *s).collect() }, TOUCH);
+        let by = sk.holes.iter().find(|r| r.panel == panel && made(&r.segs)).map(|r| r.feature);
+        (how, by.map_or(Beside::CutOut, Beside::Cut))
+    })
 }
 
 /// What kind of curve `s` is, for a refusal.

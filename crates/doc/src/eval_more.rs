@@ -5,7 +5,7 @@ use super::*;
 use crate::EmbossFace;
 use crate::apply_point;
 use crate::sheet;
-use crate::sheet_surface_cuts::Beside;
+use crate::sheet_surface_cuts::{Barely, Beside};
 use cad_geom::det::DetMath;
 use cad_geom::extrude::WallSection;
 use cad_geom::plane_geom::FaceOntoPlane;
@@ -3526,14 +3526,14 @@ pub(super) fn surface_prism_cut(
         FeatureKind::Extrude { sketch, .. } => st.sketch(sketch.0),
         _ => None,
     };
-    let mut plans: Vec<(usize, crate::SurfaceSheet, Option<Beside>)> = Vec::new();
+    let mut plans: Vec<(usize, crate::SurfaceSheet, Option<(Barely, Beside)>)> = Vec::new();
     for (i, sk) in st.surface_sheets.iter().enumerate() {
         let Some(mb) = st.body(&sk.body) else { continue };
         if !takes_part(f, targets, mb) {
             continue;
         }
         let near_enough = working_tolerance(&mb.body);
-        let mut beside: Option<Beside> = None;
+        let mut beside: Option<(Barely, Beside)> = None;
         let body_box = exact_box(&mb.body);
         let reaching: Vec<_> = spans.iter().filter(|s| !boxes_apart(&s.4, &body_box)).collect();
         if reaching.is_empty() {
@@ -3607,10 +3607,12 @@ pub(super) fn surface_prism_cut(
                 if crate::sheet_surface_cuts::cuts_overlap(sk, p, &material, &outline, tol).unwrap_or(true) {
                     return Ok(Vec::new());
                 }
-                if beside.is_none()
+                if beside.is_none_or(|(had, _)| had < Barely::LeavesStrip)
                     && let (Some(own), Some(panel)) = (material.first(), sk.sheet.panels.get(p))
+                    && let Some(met) = crate::sheet_surface_cuts::barely_meets(sk, &panel.name, own, &outline, near_enough)
+                    && beside.is_none_or(|(had, _)| had < met.0)
                 {
-                    beside = crate::sheet_surface_cuts::barely_meets(sk, &panel.name, own, &outline, clear, near_enough);
+                    beside = Some(met);
                 }
                 if !clear {
                     // Through the panel's outline: the panel less the footprint, by the planar
@@ -3672,7 +3674,7 @@ pub(super) fn surface_prism_cut(
             sk.labels.extend(flat);
         }
         let name = sk.body.clone();
-        let was = beside.and_then(|at| Some((at, st.body(&name)?.body.clone())));
+        let was = beside.and_then(|(_, at)| Some((at, st.body(&name)?.body.clone())));
         st.surface_sheets.set(i, sk);
         rebuild_surface_sheet(st, i)?;
         if let Some((at, was)) = was
@@ -3691,13 +3693,21 @@ fn working_tolerance(body: &Body) -> f64 {
     (body.size() * 1e-6).max(1e-5)
 }
 
+/// The distance `reach` (mm) as a refusal names it: two digits, rounded up, so that a cut moved as
+/// far off as it says is far enough.
+fn reach_text(reach: f64) -> String {
+    let nearest = format!("{reach:.1e}");
+    if nearest.parse::<f64>().is_ok_and(|shown| shown < reach) { format!("{:.1e}", reach * 1.05) } else { nearest }
+}
+
 /// Refuses a cut of the sheet `name` (its body `was`, and `now` with the cut) that all but meets
 /// `beside` (see [`crate::sheet_surface_cuts::barely_meets`]) where the body then fails the
 /// kernel's check, saying what it meets (#39593). The check at the feature's end refuses the
 /// same body, but names only the test it failed. One that passes stays, and so does one whose
-/// body failed before the cut, which that check says. Nothing is checked where checks are off.
+/// body failed before the cut, which that check says. Where a feature's bodies are not checked at
+/// its end (each step checked by itself, or none) nothing is refused here either.
 fn barely_met_refused(doc: &Document, name: &str, beside: Beside, was: &Body, now: &Body) -> Result<()> {
-    if super::EVAL_VALIDATION.get() == kernel::Validation::Off {
+    if super::EVAL_VALIDATION.get() != kernel::Validation::EachFeature {
         return Ok(());
     }
     let fails = |b: &Body| kernel::failing_check(b).map(|c| c.failure().is_some());
@@ -3709,10 +3719,10 @@ fn barely_met_refused(doc: &Document, name: &str, beside: Beside, was: &Body, no
         Beside::CutOut => format!("another cut in `{name}`"),
         Beside::Outline => format!("the edge of `{name}`"),
     };
-    let reach = working_tolerance(was);
+    let reach = reach_text(working_tolerance(was));
     Err(DocError::Invalid(format!(
-        "the cut all but touches {other}: the two are nearer than the model's tolerance ({reach:.1e} mm), so it can't be built as drawn. \
-         Leave at least {reach:.1e} mm between them, or let them overlap by at least that much"
+        "the cut all but touches {other}: the two are nearer than the model's tolerance ({reach} mm), so it can't be built as drawn. \
+         Leave at least {reach} mm between them, or let them overlap by at least that much"
     )))
 }
 
@@ -4214,9 +4224,10 @@ pub(super) fn surface_corner_graze_refused(f: &Feature, st: &ModelState, targets
             // On the corner: within the model's linear resolution (a folded panel's corner lies
             // where its fold puts it, to a rounding far below that).
             if near > solidcraft_geom::LINEAR_TOL && near < reach {
+                let reach = reach_text(reach);
                 return Err(DocError::Invalid(format!(
-                    "the cut passes {near:.1e} mm from a corner of `{}` at ({:.4}, {:.4}, {:.4}): nearer than the model's tolerance ({reach:.1e} mm) \
-                     but not through it, so it can't be built as drawn. Draw the cut through the corner, or at least {reach:.1e} mm from it",
+                    "the cut passes {near:.1e} mm from a corner of `{}` at ({:.4}, {:.4}, {:.4}): nearer than the model's tolerance ({reach} mm) \
+                     but not through it, so it can't be built as drawn. Draw the cut through the corner, or at least {reach} mm from it",
                     sk.body, p.x, p.y, p.z
                 )));
             }
