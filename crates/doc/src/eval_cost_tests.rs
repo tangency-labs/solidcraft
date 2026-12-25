@@ -18612,7 +18612,7 @@ fn a_tapped_wall_reads_only_the_faces_on_its_axis() {
     let (mut before, mut after) = (0, 0);
     for &(c, r) in &holes {
         let (entry, inward) = (c + Vec3::Z * 10.0, -Vec3::Z);
-        let (walls, work) = measure(|| super::parallel_tapped_wall(&st, entry, inward, r, 10.0));
+        let (walls, work) = measure(|| super::parallel_tapped_wall(&st, entry, inward, r, 10.0, 0.0));
         let (old, read) = tapped_wall_before(&st, entry, inward, r, 10.0);
         assert_eq!(wall_bits(&walls), wall_bits(&old), "the hole at {c:?}");
         assert!(!walls.is_empty(), "the hole at {c:?} finds its wall");
@@ -18679,7 +18679,7 @@ fn a_tapped_wall_is_found_as_before() {
     }
     let mut found = 0;
     for (entry, inward, radius, reach) in asks {
-        let walls = super::parallel_tapped_wall(&st, entry, inward, radius, reach);
+        let walls = super::parallel_tapped_wall(&st, entry, inward, radius, reach, 0.0);
         let (old, _) = tapped_wall_before(&st, entry, inward, radius, reach);
         assert_eq!(walls.len(), old.len(), "at {entry:?} along {inward:?}, radius {radius}, reach {reach}");
         for ((lo, hi, p), (old_lo, old_hi, old_p)) in walls.iter().zip(&old) {
@@ -18715,7 +18715,7 @@ fn tapped_wall_extent_ignores_reference_triangles() {
     let mut st = (*model.state()).clone();
     let (centre, radius) = holes[0];
     let entry = centre + Vec3::Z * 10.0;
-    let expected = super::parallel_tapped_wall(&st, entry, -Vec3::Z, radius, 10.0);
+    let expected = super::parallel_tapped_wall(&st, entry, -Vec3::Z, radius, 10.0, 0.0);
     assert_eq!(expected.len(), 1);
     assert_eq!((expected[0].0, expected[0].1), (3.0, 10.0));
     for body in &mut st.bodies {
@@ -18732,8 +18732,31 @@ fn tapped_wall_extent_ignores_reference_triangles() {
         mesh.tri_face = mesh.tri_face.into_iter().zip(&keep).filter_map(|(f, keep)| keep.then_some(f)).collect();
         body.mesh = Arc::new(std::sync::OnceLock::from(Arc::new(mesh)));
     }
-    assert_eq!(wall_bits(&super::parallel_tapped_wall(&st, entry, -Vec3::Z, radius, 10.0)), wall_bits(&expected));
+    assert_eq!(wall_bits(&super::parallel_tapped_wall(&st, entry, -Vec3::Z, radius, 10.0, 0.0)), wall_bits(&expected));
     assert!(tapped_wall_before(&st, entry, -Vec3::Z, radius, 10.0).0.is_empty());
+}
+
+/// #40892: the pieces of a wall do not depend on the order of its faces: a face held by another,
+/// two that overlap without that, and two halves of one length are one piece from end to end.
+/// Faces that only meet, or lie apart, stay two, but for a gap shorter than the length to reach
+/// across.
+#[test]
+fn a_walls_pieces_do_not_depend_on_the_order_of_its_faces() {
+    for (a, b, across, want) in [
+        ((0.0, 6.0), (2.0, 6.0), 0.0, vec![(0.0, 6.0)]),
+        ((0.0, 4.0), (2.0, 6.0), 0.0, vec![(0.0, 6.0)]),
+        ((0.0, 6.0), (0.0, 6.0), 0.0, vec![(0.0, 6.0)]),
+        ((0.0, 4.0), (4.0, 6.0), 0.0, vec![(0.0, 4.0), (4.0, 6.0)]),
+        ((0.0, 2.0), (4.0, 6.0), 0.0, vec![(0.0, 2.0), (4.0, 6.0)]),
+        ((0.0, 4.0), (4.0, 6.0), 1.5, vec![(0.0, 6.0)]),
+        ((0.0, 3.0), (4.0, 6.0), 1.5, vec![(0.0, 6.0)]),
+        ((0.0, 2.0), (4.0, 6.0), 1.5, vec![(0.0, 2.0), (4.0, 6.0)]),
+    ] {
+        for faces in [vec![(a.0, a.1, 0), (b.0, b.1, 1)], vec![(b.0, b.1, 0), (a.0, a.1, 1)]] {
+            let pieces: Vec<(f64, f64)> = super::joined_walls(faces.clone(), 1e-6, across).into_iter().map(|(lo, hi, _)| (lo, hi)).collect();
+            assert_eq!(pieces, want, "{faces:?} across {across}");
+        }
+    }
 }
 
 /// #33535: a body's component is stamped when its feature is built, so results kept across a
