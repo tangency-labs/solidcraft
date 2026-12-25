@@ -37,8 +37,7 @@ impl FaceWidth {
     /// for a band round a cylinder. `None` where that is no length.
     #[must_use]
     pub fn length(&self, area: f64) -> Option<f64> {
-        let length = area / self.width;
-        length.is_finite().then_some(length)
+        solidcore::eval::query::strip_length(area, self.width)
     }
 }
 

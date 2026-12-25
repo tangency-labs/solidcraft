@@ -1,6 +1,6 @@
 //! Faces whose largest circle is known in closed form.
 
-use super::super::{Edge, Face, FaceWidth, Loop, Query, Record, Use};
+use super::super::{strip_length, Edge, Face, FaceWidth, Loop, Query, Record, Use};
 use crate::error::SolidError;
 use crate::eval::{Curve2, Frame, Surface};
 use crate::math::det;
@@ -118,6 +118,15 @@ fn a_long_strip_is_as_wide_as_its_short_side() {
     let square = polygon(&[[0., 0.], [1., 0.], [1., 1.], [0., 1.]]);
     let q = face(plane(), vec![square], None);
     assert_eq!(q.face_narrower_than(0, 0.05).unwrap(), None);
+}
+
+/// A strip of 1 mm² that is 0.01 wide is 100 long; without a width there is no length.
+#[test]
+fn a_strips_length_is_its_area_over_its_width() {
+    assert_near(strip_length(1.0, 0.01).unwrap(), 100.0);
+    for (area, width) in [(1.0, 0.0), (0.0, 0.0), (-1.0, 1.0), (f64::NAN, 1.0)] {
+        assert_eq!(strip_length(area, width), None);
+    }
 }
 
 /// Narrower than the limit is below it: a 0.9 mm square is not narrow at 0.9 and is at 1.

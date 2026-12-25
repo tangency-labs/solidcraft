@@ -82,6 +82,14 @@ pub struct FaceWidth {
     pub at: Vec3,
 }
 
+/// How long a strip `width` mm wide is with `area` mm² (mm): exact for a rectangle and for a band
+/// round a cylinder. `None` where that is no length.
+#[must_use]
+pub fn strip_length(area: f64, width: f64) -> Option<f64> {
+    let length = area / width;
+    (length.is_finite() && length >= 0.0).then_some(length)
+}
+
 impl Query {
     /// How wide face `f` is where it is narrower than `limit` mm (its [`FaceWidth`]), `None` where
     /// a circle that wide fits on it. See the module docs for what is proved and what is

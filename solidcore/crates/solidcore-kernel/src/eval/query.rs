@@ -39,7 +39,7 @@ use crate::prism::profile::{Loop2, Seg2, MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE};
 
 mod face_width;
 
-pub use face_width::FaceWidth;
+pub use face_width::{strip_length, FaceWidth};
 
 /// Most pieces an edge is cut into by [`Query::edge_points`].
 const MAX_EDGE_POINTS: usize = 4096;
