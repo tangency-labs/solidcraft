@@ -66,11 +66,7 @@ fn refused(why: StackRefusal) -> EngineError {
     bad(CMD, why.to_string())
 }
 
-fn resolve_contributor(
-    sources: &mut Sources<'_>,
-    idx: usize,
-    input: &StackContributorInput,
-) -> Result<ResolvedContributor> {
+fn resolve_contributor(sources: &mut Sources<'_>, idx: usize, input: &StackContributorInput) -> Result<ResolvedContributor> {
     let label = match &input.name {
         Some(n) if !n.trim().is_empty() => n.trim().to_string(),
         Some(_) => return Err(bad(CMD, format!("contributors[{idx}]: `name` must not be empty"))),

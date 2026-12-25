@@ -18,8 +18,8 @@ use super::CommandSpec;
 use super::tolerance_source::Sources;
 use crate::params::bad;
 use crate::schema::tolerance_study::{
-    StudyCause, StudyClosingInput, StudyClosingReport, StudyContribution, StudyEquationInput, StudyLinkedValue, StudyRequirement, StudyRequirementLimit,
-    StudyVariableInput, StudyVariableLimit, StudyViolation, ToleranceStudyParams, ToleranceStudyReply,
+    StudyCause, StudyClosingInput, StudyClosingReport, StudyContribution, StudyEquationInput, StudyLinkedValue, StudyRequirement,
+    StudyRequirementLimit, StudyVariableInput, StudyVariableLimit, StudyViolation, ToleranceStudyParams, ToleranceStudyReply,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};

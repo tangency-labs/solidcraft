@@ -6867,6 +6867,7 @@ dependencies = [
  "solidcraft-feature-route",
  "solidcraft-feature-shaft-spline",
  "solidcraft-feature-sheet-metal",
+ "solidcraft-feature-tolerance",
  "solidcraft-feature-weld",
  "solidcraft-format",
  "solidcraft-geom",

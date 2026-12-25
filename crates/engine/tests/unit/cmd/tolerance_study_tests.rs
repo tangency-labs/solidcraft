@@ -316,7 +316,11 @@ fn saving_a_study_refuses_what_it_could_not_evaluate() {
     }
     let id = &named["study"];
     for (command, p, why) in [
-        ("tolerance.study.edit", json!({"study": id, "variables": [{"name": "Housing", "nominal": 1}]}), "terms[1]: the study has no variable `Insert`"),
+        (
+            "tolerance.study.edit",
+            json!({"study": id, "variables": [{"name": "Housing", "nominal": 1}]}),
+            "terms[1]: the study has no variable `Insert`",
+        ),
         ("tolerance.study.edit", json!({"study": id, "name": "Tolerance Study 1"}), "there is already"),
         ("tolerance.study.inspect", json!({"study": "Gone"}), "no tolerance study `Gone`"),
         ("tolerance.study.remove", json!({"study": 999_999}), "no tolerance study `999999`"),
