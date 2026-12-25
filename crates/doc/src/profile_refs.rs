@@ -287,8 +287,9 @@ pub fn capture_patch_loops(ss: &SolvedSketch, indices: &[usize]) -> Vec<Loop3d> 
         let (sides, facing) = sides_of_3d_loop(ss, i);
         let nth = now.iter().enumerate().take(i).filter(|(k, other)| *other == curves && lies_on_sides(ss, *k, &sides, facing)).count();
         let exact = now.iter().enumerate().any(|(k, other)| k != i && within(other, curves));
+        let shared = now.iter().enumerate().any(|(k, other)| k != i && other == curves);
         let curves = curves.iter().map(|id| id.to_string()).collect();
-        Some(Loop3d { sketch: SketchId(ss.feature), index: i, curves, nth, exact, last: last.clone(), sides, facing })
+        Some(Loop3d { sketch: SketchId(ss.feature), index: i, curves, nth, exact, shared, last: last.clone(), sides, facing })
     });
     named.collect::<Option<Vec<_>>>().unwrap_or_default()
 }
@@ -362,8 +363,9 @@ pub fn patch_loops(ss: &SolvedSketch, indices: &[usize], saved: &[Loop3d]) -> Ve
         let same: Vec<usize> = now.iter().enumerate().filter(|(_, l)| **l == curves).map(|(i, _)| i).collect();
         match same.as_slice() {
             [] => {}
-            // The only one then and now: it, though an arc's centre may have crossed over.
-            [one] if !want.exact => return Some(*one),
+            // The only one then and now: it, though an arc's centre may have crossed over or the
+            // figure been stood up, where left and right can't be told.
+            [one] if !want.shared => return Some(*one),
             _ => return same.into_iter().filter(|&i| lies_on_sides(ss, i, &want.sides, want.facing)).nth(want.nth),
         }
         let near = if want.exact { (None, false) } else { only(&|l| within(l, &curves)) };
@@ -2326,6 +2328,29 @@ mod tests {
         assert_eq!((alone.len(), now.len()), (1, 3));
         assert!(now[1] < now[0], "the lens is listed first");
         assert_eq!(patch_loops(&is, &alone, &capture_patch_loops(&was, &alone)), [Some(now[0])]);
+    }
+
+    /// A square with a corner cut off by a line: the corner has some of the curves of the rest, but
+    /// neither has a twin, so each is found though the figure is stood up, where left and right
+    /// can't be told (#39730).
+    #[test]
+    fn a_patchs_loop_without_a_twin_is_found_stood_up() {
+        let cut_square = |up: Vec3| {
+            drawn_3d(up, |sketch, at| {
+                let sides = [[[-10., -10.], [10., -10.]], [[10., -10.], [10., 10.]], [[10., 10.], [-10., 10.]], [[-10., 10.], [-10., -10.]]];
+                for line in sides.into_iter().chain([[[-2., 12.], [12., -2.]]]) {
+                    sketch.add_drawn_wire_in(&line.map(|[u, v]| at(u, v)), solidcraft_sketch::WireSpace::Component).unwrap();
+                }
+            })
+        };
+        let (flat, upright) = (cut_square(FLAT), cut_square(Vec3::Z));
+        for curves in [3, 5] {
+            let (was, own) = (left_to_right(&flat, curves), left_to_right(&upright, curves));
+            assert_eq!((was.len(), own.len()), (1, 1), "{curves}");
+            let saved = capture_patch_loops(&flat, &was);
+            assert!(saved[0].exact && !saved[0].shared && saved[0].facing.is_some(), "{saved:?}");
+            assert_eq!(patch_loops(&upright, &was, &saved), [Some(own[0])], "{curves}");
+        }
     }
 
     /// The lobes of a figure eight lie left of one spline and right of the other: each is found on

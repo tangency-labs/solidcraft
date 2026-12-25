@@ -371,6 +371,10 @@ pub struct Loop3d {
     /// this one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exact: bool,
+    /// Another loop was bounded by exactly these curves when they were saved: a loop that alone has
+    /// them now may be that one, so it must lie on the same `sides` of them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
     /// The highest number a curve of the sketch had when these were saved, by the letters before
     /// it (`w` → 4 for `w1` to `w4`): a curve numbered higher was drawn after.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -414,9 +418,9 @@ impl ProfileSel {
 }
 
 /// The side of a sketch curve a region lies on: inside or outside a circle or arc (toward its
-/// centre or away from it) or, for a planar 3D loop, any closed curve, left or right of a line seen from its start to its end, or both
-/// sides, where the region's outline runs along the curve on one side and on the other (a ring
-/// a line cuts open).
+/// centre or away from it) or, for a planar 3D loop, any closed curve, left or right of a line
+/// seen from its start to its end, or both sides, where the region's outline runs along the curve
+/// on one side and on the other (a ring a line cuts open).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CurveSide {

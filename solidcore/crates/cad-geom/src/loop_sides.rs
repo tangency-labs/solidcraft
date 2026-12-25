@@ -174,7 +174,7 @@ mod tests {
         (0..=n)
             .map(|k| {
                 let a = up * std::f64::consts::TAU * k as f64 / n as f64;
-                let (s, c) = crate::det::DetMath::det_sin_cos(a);
+                let (s, c) = DetMath::det_sin_cos(a);
                 Vec3::new(x + 10.0 * c, 10.0 * s, 0.0)
             })
             .collect()
@@ -185,7 +185,7 @@ mod tests {
     #[test]
     fn a_lens_and_its_crescents_lie_on_their_own_sides() {
         use LoopSide::{Inside, Outside};
-        let half = crate::det::DetMath::det_atan2(8.0_f64, 6.0);
+        let half = DetMath::det_atan2(8.0_f64, 6.0);
         let turn = std::f64::consts::TAU;
         let arc = |x: f64, start: f64, sweep: f64| Seg2::Arc {
             center: Vec2::new(x, 0.0),
