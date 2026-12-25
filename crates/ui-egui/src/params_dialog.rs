@@ -3388,8 +3388,8 @@ mod tests {
         h.frames(3);
         paste(&mut h, "params:key:width", "−7 mm");
         assert_eq!(h.app.session.doc.param("width").unwrap().expr, "-7 mm");
-        paste(&mut h, "params:key:label", "A−B");
-        assert_eq!(h.app.session.doc.text_param("label").unwrap().text, "A−B");
+        paste(&mut h, "params:key:label", "STRIP−9");
+        assert_eq!(h.app.session.doc.text_param("label").unwrap().text, "STRIP−9");
     }
 
     #[test]
