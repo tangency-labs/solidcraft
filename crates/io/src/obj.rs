@@ -77,7 +77,7 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
     let mut named_by_o = false;
     let mut normals = Vec::<Vec3>::new();
     let mut smoothing = 0u32;
-    let mut lines = text.lines();
+    let mut lines = crate::text_lines(&text);
     while let Some(first) = lines.next() {
         let joined;
         let raw = if continues(first) {
@@ -480,5 +480,16 @@ mod tests {
             assert!(r.is_ok(), "{src:?}");
         }
         assert!(read_obj(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\nf 1 2 x", "x").unwrap().1.len() == 1);
+    }
+
+    #[test]
+    fn carriage_return_line_ends_read_like_line_feeds() {
+        let lf = "o Tri # note\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 \\\n2 3\n";
+        for text in [lf.to_string(), lf.replace('\n', "\r\n"), lf.replace('\n', "\r")] {
+            let (objects, warnings) = read_obj(text.as_bytes(), "x").unwrap_or_else(|e| panic!("{text:?}: {e}"));
+            assert!(warnings.is_empty(), "{text:?}: {warnings:?}");
+            assert_eq!(objects.len(), 1, "{text:?}");
+            assert_eq!((objects[0].positions.len(), objects[0].triangles.len()), (3, 1), "{text:?}");
+        }
     }
 }

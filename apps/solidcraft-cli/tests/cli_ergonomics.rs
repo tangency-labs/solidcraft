@@ -147,6 +147,38 @@ fn an_option_given_twice_is_refused_instead_of_using_the_first() {
     assert!(stderr.contains("mcp: --in may be given only once"), "{stderr}");
 }
 
+/// `check`, `recipe` and `icon` took the first file or value they understood and left the rest
+/// out: `check a.sc b.sc` checked `a.sc` alone and exited 0.
+#[test]
+fn check_recipe_and_icon_refuse_what_they_would_leave_out() {
+    let dir = Scratch::new("left-out");
+    let design = parametric_design(&dir);
+    let design = design.to_str().unwrap();
+    let recipe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/oracle/70-sm-flange-45/recipe.json");
+    let recipe = recipe.to_str().unwrap();
+    let png = dir.0.join("icon.png");
+    let png = png.to_str().unwrap();
+    let cases: [(&[&str], &str); 9] = [
+        (&["check", design, "other.sc"], "check takes one design, and `other.sc` is a second one"),
+        (&["check", "-q", design], "check doesn't take -q"),
+        (&["recipe", recipe, "other.json"], "recipe takes one recipe, and `other.json` is a second one"),
+        (&["recipe", recipe, "--out", png], "recipe doesn't take --out"),
+        (&["icon", "--out", png, "--sise", "32"], "icon doesn't take --sise"),
+        (&["icon", "--out", png, "32"], "icon doesn't take 32"),
+        (&["icon", "--out", png, "--size"], "icon: --size needs a value"),
+        (&["icon", "--out", png, "--size", "16", "--size", "32"], "icon: --size may be given only once"),
+        (&["icon", "--out"], "icon: --out needs a value"),
+    ];
+    for (args, expected) in cases {
+        let output = cli().args(args).current_dir(&dir.0).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}: {}", String::from_utf8_lossy(&output.stdout));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+        assert!(!Path::new(png).exists(), "{args:?}: wrote a file");
+    }
+}
+
 #[test]
 fn mcp_render_gpu_bridges_to_auto_discovered_running_app_with_note() {
     let dir = Scratch::new("mcp-render-gpu");

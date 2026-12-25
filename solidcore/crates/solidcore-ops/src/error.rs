@@ -91,6 +91,13 @@ pub enum Error {
         /// The second operand's vertex inside the result.
         at: [f64; 3],
     },
+    /// A difference or intersection of solids that lost a whole piece: the vertex `at` of an
+    /// operand, clear of the other and on the side the operation keeps, lies on a piece that the
+    /// result marks as void (tangency-labs/solidcraft#39048).
+    PieceLost {
+        /// The operand's vertex on the lost piece.
+        at: [f64; 3],
+    },
     /// The kernel reported success, but a solid input gave a result that is not a closed solid.
     NotSolid,
     /// A body that is not a closed solid facing out, and the test it fails (the kernel's
@@ -895,6 +902,7 @@ impl Error {
             Error::EmptyRefuted { .. } => "EmptyRefuted",
             Error::UnionLostMaterial { .. } => "UnionLostMaterial",
             Error::ToolMissed { .. } => "ToolMissed",
+            Error::PieceLost { .. } => "PieceLost",
             Error::NotSolid => "NotSolid",
             Error::NotSolidBecause(..) => "NotSolidBecause",
             // the same refusal as `NoRoom`, sized: its code stays the one a shell gave before
@@ -1027,6 +1035,7 @@ impl Error {
             Error::EmptyRefuted { .. }
             | Error::UnionLostMaterial { .. }
             | Error::ToolMissed { .. }
+            | Error::PieceLost { .. }
             | Error::ResultBoundsNoMaterial
             | Error::Internal(..)
             | Error::Invariant { defect: true, .. } => Some(Remedy::Report),
@@ -2177,6 +2186,10 @@ impl std::fmt::Display for Error {
             Error::ToolMissed { at: [x, y, z] } => write!(
                 f,
                 "the result is the first body unchanged, but the second body's vertex ({x}, {y}, {z}) lies inside it: an intersection was missed"
+            ),
+            Error::PieceLost { at: [x, y, z] } => write!(
+                f,
+                "the result lost a whole piece: the corner ({x}, {y}, {z}) belongs in it. Turn one of the bodies very slightly and try again"
             ),
             Error::NotSolid => write!(f, "the result is not a closed solid"),
             Error::NotSolidBecause(test) => {
@@ -3832,6 +3845,8 @@ mod remedy_tests {
             (Error::UnionLostMaterial { at: p }, REPORT),
             // an intersection was missed: the kernel's fault
             (Error::ToolMissed { at: p }, REPORT),
+            // a piece was marked as void: the kernel's fault
+            (Error::PieceLost { at: p }, REPORT),
             (Error::NotSolid, None),
             (Error::NotSolidBecause(SolidTest::NotManifold), None),
             // a blend's "larger than its faces allow" and a bead's "no leg builds" alike

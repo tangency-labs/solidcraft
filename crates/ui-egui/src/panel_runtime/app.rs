@@ -198,10 +198,11 @@ impl AppPanelRuntime {
             .map(|_| ())
     }
 
-    /// The design `document_id` closed: its panel content is released (#25366).
-    pub(crate) fn release_document(&mut self, document_id: &str) -> PanelResult<()> {
-        let document = DocumentId::new(document_id.to_string())?;
-        self.with_adapters(|runtime, _native, services| runtime.release_document(&document, services.local))
+    /// Only the designs `open` (by document id) are still open: the panel content of every other
+    /// one is released (#25366).
+    pub(crate) fn release_closed_documents(&mut self, open: &[String]) -> PanelResult<()> {
+        let open = open.iter().map(|id| DocumentId::new(id.clone())).collect::<PanelResult<std::collections::BTreeSet<_>>>()?;
+        self.with_adapters(|runtime, _native, services| runtime.release_closed_documents(&open, services.local))
     }
 
     pub fn last_error(&self) -> Option<&PanelError> {

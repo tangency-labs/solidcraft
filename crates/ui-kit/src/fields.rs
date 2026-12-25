@@ -665,6 +665,8 @@ pub fn note_field(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str, wid
         });
     let mut response = egui::ScrollArea::vertical()
         .id_salt(id.with("scroll"))
+        // The frame around the field is as wide as this area: no wider than the text (#39424).
+        .max_width(dimension(width))
         .max_height(dimension(max_height).max(t.control_height))
         .auto_shrink([false, true])
         .show(ui, |ui| {

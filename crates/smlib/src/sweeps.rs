@@ -213,6 +213,23 @@ impl Brep {
         core::sweep::project_curves(self.core(), face_point, pick_tolerance, curves, direction, tolerance)
     }
 
+    /// [`Brep::project_curves`] with each piece on the face continued past the face's edges on
+    /// the face's surface extended, untrimmed, until the curve ends or the projection turns
+    /// round the surface's outline: per piece, the face's curves, their continuation (`None`
+    /// where it cannot be made) and whether the continuation stops short of the curve's end at
+    /// the extension's limit. None on the face is [`Error::Empty`].
+    #[allow(clippy::type_complexity)]
+    pub fn project_curves_past_face(
+        &self,
+        face_point: [f64; 3],
+        pick_tolerance: f64,
+        curves: &[Curve],
+        direction: [f64; 3],
+        tolerance: f64,
+    ) -> Result<Vec<(Vec<(Curve, [f64; 2])>, Option<(Curve, [f64; 2])>, bool)>> {
+        core::sweep::project_curves_past_face(self.core(), face_point, pick_tolerance, curves, direction, tolerance)
+    }
+
     /// The section of the face nearest `face_point` by the plane through `plane_point` square to
     /// `plane_normal`, as the NURBS SMLib made with their intervals. None is [`Error::Empty`].
     pub fn face_section(

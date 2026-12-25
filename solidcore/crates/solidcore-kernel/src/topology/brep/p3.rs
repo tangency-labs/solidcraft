@@ -457,8 +457,8 @@ fn normalized_evaluate(
 pub(super) enum DeletionMarks<'a> {
     /// A table of marks: the deletion's working state, read for its own questions only.
     Indexed(&'a mut Marks),
-    /// The caller's notification records, which keep every mark after the call (upstream
-    /// keeps them in the objects).
+    /// The caller's notification records, which keep every mark a walk makes after the call
+    /// (upstream keeps them in the objects).
     Retained,
 }
 

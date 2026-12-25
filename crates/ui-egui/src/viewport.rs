@@ -4838,7 +4838,7 @@ fn body_scene(
                 // A mesh body set to show its triangle edges (`body.triangle_edges`) takes a slot of
                 // its own for them; no other body takes one.
                 let triangle_edge =
-                    if b.body.is_mesh() && s.doc.triangle_edge_bodies.contains(&b.name) { arena.triangle_edge(&b.name) } else { None };
+                    if b.body.is_mesh() && s.doc.triangle_edge_bodies.contains(b.definition_name()) { arena.triangle_edge(&b.name) } else { None };
                 let resolved = match appearance.bodies.get(&b.name) {
                     Some((key, resolved)) if *key == identity => resolved.clone(),
                     _ => {
@@ -5063,7 +5063,7 @@ fn body_scene(
         // A weld uses the selected viewport style. Filter only joins
         // between the patches of its face when shaded edges are enabled.
         let shaded_bead = shaded && (crate::dialogs_weld::is_preview(app, &b.name) || app.session.weld_of_body(&b.name).is_some());
-        let no_edges = !wire && s.doc.edgeless_bodies.contains(&b.name);
+        let no_edges = !wire && s.doc.edgeless_bodies.contains(b.definition_name());
         let instanced = if on_gpu || wire || no_edges || shaded_bead || thickness.is_some() || bead.is_some() {
             None
         } else if face_looks.is_empty() {
@@ -9093,7 +9093,10 @@ struct MoveRigid<'a> {
 /// `rotate_about` reference).
 fn move_feature_rigid<'a>(doc: &'a solidcraft_engine::doc::Document, kind: &'a solidcraft_engine::doc::FeatureKind) -> Option<MoveRigid<'a>> {
     use solidcraft_engine::doc::{FeatureKind, expr::Kind};
-    let FeatureKind::Move { bodies, body_features, translate, rotate_axis, rotate_about: None, origin, angle, copy: false, .. } = kind else {
+    let FeatureKind::Move {
+        bodies, body_features, translate, rotate_axis, rotate_about: None, origin, angle, copy: false, follows_bodies: None, ..
+    } = kind
+    else {
         return None;
     };
     let translate = Vec3::new(
@@ -17637,7 +17640,10 @@ pub(crate) fn refresh_layout(app: &mut SolveApp, ctx: &egui::Context) {
                 crate::viewport_layout::Layout::host_with_axis_at(rect, &usable, style, position, crate::view_confirm::size(app), navigation, axis)
             };
             let layout = if position == crate::prefs::NavigatorPosition::TopRight {
-                let beside = crate::shell::navigator_clears(app).into_iter().reduce(|a, b| if b.left() < a.left() { b } else { a });
+                let beside = crate::shell::navigator_clears(app)
+                    .into_iter()
+                    .chain(crate::shell::collapsed_in_corner(app, rect, axis_view_size(style)))
+                    .reduce(|a, b| if b.left() < a.left() { b } else { a });
                 layout.axis_left_of(beside)
             } else {
                 layout
@@ -23176,6 +23182,13 @@ mod tests {
         app.session.doc_mut().edgeless_bodies = names.iter().cloned().collect();
         let scene = build_scene(&app).merged();
         assert_eq!(scene.lines.len(), triangle_lines * crate::gpu::LINE_SIZE, "edge lines hidden: only the triangles");
+        // Set as the commands set it, by the part's own body, both draw on every placement.
+        let own: std::collections::BTreeSet<String> = world.bodies.iter().map(|b| b.definition_name().to_string()).collect();
+        assert_eq!(own.len(), 1, "two placements of one body");
+        app.session.doc_mut().edgeless_bodies = own.clone();
+        app.session.doc_mut().triangle_edge_bodies = own;
+        let scene = build_scene(&app).merged();
+        assert_eq!(scene.lines.len(), triangle_lines * crate::gpu::LINE_SIZE, "both placed boxes: edge lines hidden, triangles shown");
         app.session.doc_mut().edgeless_bodies.clear();
         app.session.doc_mut().triangle_edge_bodies.clear();
         let proj = projection(&app, Rect::from_min_size(Pos2::ZERO, vec2(800., 600.)));

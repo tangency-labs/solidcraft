@@ -84,7 +84,8 @@ pub enum UsdPurpose {
     /// For another CAD program: each body's exact shape beside its mesh (the default).
     #[default]
     Interchange,
-    /// For a viewer, a game engine or a store: meshes only, with the pictures shown on the model.
+    /// For a viewer (an iPhone's AR Quick Look among them), a game engine or a store: meshes only,
+    /// with the pictures shown on the model, and Y up (Z up when `physics` is written).
     Distribution,
 }
 
@@ -732,9 +733,10 @@ pub struct ExportParams {
     #[serde(default)]
     pub physics: Option<bool>,
     /// OpenUSD only: what the file is for. `interchange` (for another CAD program: each body's
-    /// exact shape beside its mesh) or `distribution` (for a viewer or a game engine: meshes only,
-    /// with the pictures shown on the model). `exact_brep` and `images` override it. Default:
-    /// interchange.
+    /// exact shape beside its mesh, Z up) or `distribution` (for a viewer, such as AR Quick Look on
+    /// an iPhone, or a game engine: meshes only, with the pictures shown on the model, a grey
+    /// material on each body with no colour, Y up unless `physics` is written). `exact_brep` and
+    /// `images` override what it holds. Default: interchange.
     #[serde(default)]
     pub purpose: Option<UsdPurpose>,
     /// OpenUSD only: write each body's exact shape (B-rep) beside its mesh. Default: from

@@ -2248,7 +2248,8 @@ pub struct WeldExportParams {
     pub weld_type: Option<Vec<String>>,
     /// Fill each weld's `status` and `status_reason` as weld.status gives them: each weld is found
     /// again on its parts as they are now and built on a copy of the design, which takes longer.
-    /// Left out: those columns stay empty and nothing is built.
+    /// Left out: those columns stay empty, and only a weld whose passes or intermittent lengths are
+    /// not at hand is built, to list them.
     #[serde(default)]
     pub with_status: bool,
     /// Only welds whose weld.status is one of these (built, no_longer_fits, lost, ambiguous,

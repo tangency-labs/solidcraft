@@ -36,6 +36,7 @@ pub struct AnalysisState {
 #[schemars(deny_unknown_fields)]
 pub struct ZebraParams {
     /// Stripe frequency across the view, including fractional values. Default 12; 1…200.
+    #[schemars(range(min = 1.0, max = 200.0))]
     pub stripes: Option<f64>,
     pub clear: Option<bool>,
 }

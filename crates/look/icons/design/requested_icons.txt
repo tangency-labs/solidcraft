@@ -449,6 +449,13 @@ undo	false
 unfold	false
 unisolate	false
 update	false
+view_back	false
+view_bottom	false
+view_front	false
+view_iso	false
+view_left	false
+view_right	false
+view_top	false
 warning	false
 web	false
 wedge	false

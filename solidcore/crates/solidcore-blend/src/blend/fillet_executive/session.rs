@@ -67,7 +67,8 @@ use crate::blend::fillet_corner::p3::{
     FilletCornerKind, Nx2AdjustContext, MIXED_CORNER_OF_FOUR_EDGES,
 };
 use crate::blend::fillet_geom::p1::{
-    CornerLookup, FilletBrep, FilletCornerId, FilletCornerType, FilletSolverId, FilletVertexType,
+    CornerLookup, EdgeMiddles, FilletBrep, FilletCornerId, FilletCornerType, FilletSolverId,
+    FilletVertexType,
 };
 use crate::blend::fillet_geom::p3::SplitCorners;
 use crate::blend::fillet_geom::p4::rail_crossing_nearest;
@@ -98,6 +99,7 @@ use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, VertexId};
 
 pub mod ball_regular;
 pub mod band_cuts;
+mod band_reach;
 mod blend_face_log;
 pub(crate) mod classification;
 mod cliff_overflow;
@@ -5447,6 +5449,7 @@ impl EdgeMapAccess<FilletObject> for SessionObjects<'_> {
         k: &mut Kernel,
         edge: FilletObject,
         candidates: &[FilletObject],
+        middles: &mut EdgeMiddles,
         multiple: bool,
     ) -> Result<()> {
         let FilletObject::Topology(FilletBody::Pseudo, EntityRef::Edge(edge)) = edge else {
@@ -5468,7 +5471,7 @@ impl EdgeMapAccess<FilletObject> for SessionObjects<'_> {
             .as_ref()
             .ok_or_else(|| invalid("intermediate body is not allocated"))?;
         self.pseudo
-            .find_fillet_brep_edge(k, edge, body, &candidates, multiple)
+            .find_fillet_brep_edge_with(k, edge, body, &candidates, middles, multiple)
     }
     fn mapping_split_rail(
         &mut self,
@@ -5476,6 +5479,7 @@ impl EdgeMapAccess<FilletObject> for SessionObjects<'_> {
         geom: FilletObject,
         rail: FilletObject,
         candidates: &[FilletObject],
+        middles: &mut EdgeMiddles,
     ) -> Result<()> {
         let FilletObject::Geometry(g) = geom else {
             return Err(invalid("mapping geometry is not retained"));
@@ -5504,9 +5508,9 @@ impl EdgeMapAccess<FilletObject> for SessionObjects<'_> {
             .intermediate
             .as_ref()
             .ok_or_else(|| invalid("intermediate body is not allocated"))?;
-        let Some(pieces) = self
-            .pseudo
-            .fillet_brep_pieces_along(k, rail, body, &candidates)?
+        let Some(pieces) =
+            self.pseudo
+                .fillet_brep_pieces_along(k, rail, body, &candidates, middles)?
         else {
             return Ok(());
         };
@@ -6576,48 +6580,53 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
                 }
             }
         }
-        let mut out = Vec::new();
-        for &a in solvers {
-            for &b in solvers {
-                let (FilletObject::Solver(ia), FilletObject::Solver(ib)) = (a, b) else {
+        // each blend's own part of its pairs, read once: a blend of many edges has far more pairs
+        let mut paired = Vec::new();
+        if solvers.len() > 1 {
+            for &object in solvers {
+                let FilletObject::Solver(id) = object else {
                     return Err(invalid("object is not a solver"));
                 };
-                if ia == ib {
-                    continue;
-                }
-                let (Some(ea0), Some(eb0)) = (
-                    self.solver(ia)?.base().edgeuse(0)?,
-                    self.solver(ib)?.base().edgeuse(0)?,
-                ) else {
-                    continue;
-                };
-                let edge =
-                    eu::edge(self.target, ea0)?.ok_or_else(|| edgeuse_without_edge(OP, ea0))?;
-                let other_edge =
-                    eu::edge(self.target, eb0)?.ok_or_else(|| edgeuse_without_edge(OP, eb0))?;
-                let (a0, a1) = crate::topology::edge::start_end_vertices(self.target, edge)?;
-                let (b0, b1) = crate::topology::edge::start_end_vertices(self.target, other_edge)?;
-                if edge == other_edge
-                    || [a0, a1]
-                        .iter()
-                        .flatten()
-                        .any(|v| [b0, b1].contains(&Some(*v)))
+                paired.extend(PairedBand::of(k, self.target, id, self.solver(id)?)?);
+            }
+        }
+        let mut open_ends = BTreeMap::new();
+        let mut out = Vec::new();
+        for a in &paired {
+            k.check_cancelled(OP)?;
+            for b in &paired {
+                let (ia, ib, edge) = (a.solver, b.solver, a.edge);
+                if ia == ib
+                    || edge == b.edge
+                    || a.ends.iter().flatten().any(|v| b.ends.contains(&Some(*v)))
                 {
                     continue;
                 }
-                for ka in 0..2 {
-                    for kb in 0..2 {
-                        let fa = match self.solver(ia)?.base().edgeuse(ka)? {
-                            Some(e) => eu::face(self.target, e)?,
-                            None => continue,
-                        };
-                        let fb = match self.solver(ib)?.base().edgeuse(kb)? {
-                            Some(e) => eu::face(self.target, e)?,
-                            None => continue,
-                        };
+                for (ka, fa) in a.faces.into_iter().enumerate() {
+                    for (kb, fb) in b.faces.into_iter().enumerate() {
                         let Some(face) = fa.filter(|f| Some(*f) == fb) else {
                             continue;
                         };
+                        let open = match open_ends.get(&face) {
+                            Some(open) => open,
+                            None => open_ends.entry(face).or_insert(ends_of_unblended_edges(
+                                self.target,
+                                face,
+                                &blended,
+                            )?),
+                        };
+                        let places = fit_size::MeetingPlaces {
+                            along: !a.apart_from(b),
+                            past_an_end: a
+                                .ends
+                                .iter()
+                                .chain(&b.ends)
+                                .flatten()
+                                .any(|v| open.contains(v)),
+                        };
+                        if !places.along && !places.past_an_end {
+                            continue;
+                        }
                         let planar = planar_bands::supports(
                             self.target,
                             self.solver(ia)?,
@@ -6680,9 +6689,9 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
                                 self.target,
                                 &mut this,
                                 &mut other,
-                                ka,
-                                kb,
+                                [ka, kb],
                                 &blended,
+                                places,
                             )?;
                             Ok(meet.map(|size| BandFit {
                                 size,
@@ -6730,6 +6739,83 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
         }
         Ok(out)
     }
+}
+
+/// What [`FilletSession::creation_bands_meet`] asks of one blend for each of its pairs.
+struct PairedBand {
+    solver: FilletSolverId,
+    edge: EdgeId,
+    /// The edge's end vertices.
+    ends: [Option<VertexId>; 2],
+    /// The face each rail lies on.
+    faces: [Option<FaceId>; 2],
+    /// How far its band reaches, where that is known in closed form.
+    reach: Option<band_reach::BandReach>,
+}
+
+impl PairedBand {
+    /// `None` without an edge use: such a blend is in no pair.
+    ///
+    /// # Errors
+    /// Those of the topology lookups; `SM_ERR_NULL_POINTER` for an edge use without its edge.
+    fn of(
+        k: &Kernel,
+        target: &Brep,
+        id: FilletSolverId,
+        solver: &SolverObject,
+    ) -> Result<Option<Self>> {
+        use crate::topology::edgeuse::p1 as eu;
+        let Some(edgeuse) = solver.base().edgeuse(0)? else {
+            return Ok(None);
+        };
+        let edge = eu::edge(target, edgeuse)?.ok_or_else(|| edgeuse_without_edge(OP, edgeuse))?;
+        let (start, end) = crate::topology::edge::start_end_vertices(target, edge)?;
+        let mut faces = [None; 2];
+        for (rail, face) in faces.iter_mut().enumerate() {
+            if let Some(edgeuse) = solver.base().edgeuse(rail)? {
+                *face = eu::face(target, edgeuse)?;
+            }
+        }
+        // a chamfer's bands may meet by their own construction (`planar_bands`), not a ball's
+        let reach = if solver.base().chamfer.is_none() {
+            band_reach::BandReach::of(k, target, solver)?
+        } else {
+            None
+        };
+        Ok(Some(Self {
+            solver: id,
+            edge,
+            ends: [start, end],
+            faces,
+            reach,
+        }))
+    }
+
+    /// Whether the two bands are proved not to meet abreast of their edges.
+    fn apart_from(&self, other: &Self) -> bool {
+        matches!((&self.reach, &other.reach), (Some(a), Some(b)) if a.apart_from(b))
+    }
+}
+
+/// The end vertices of the edges of `face` that are not `blended`: a rail runs on past an end of
+/// its edge only onto one of those.
+///
+/// # Errors
+/// Those of the topology lookups.
+fn ends_of_unblended_edges(
+    target: &Brep,
+    face: FaceId,
+    blended: &[EdgeId],
+) -> Result<BTreeSet<VertexId>> {
+    let blended: BTreeSet<EdgeId> = blended.iter().copied().collect();
+    let mut ends = BTreeSet::new();
+    for e in crate::topology::face::p4::edges(target, face, None, false, None)? {
+        if !blended.contains(&e) {
+            let (start, end) = crate::topology::edge::start_end_vertices(target, e)?;
+            ends.extend(start.into_iter().chain(end));
+        }
+    }
+    Ok(ends)
 }
 
 /// One solver's rails for the band check: per rail, the face it rolls on, its curve and its
@@ -7460,7 +7546,7 @@ impl FaceConstructionAccess<FilletObject> for SessionObjects<'_> {
                 .notify_serial()
                 .ok_or_else(|| invalid("intermediate body has no kernel identity"))?;
             let key_of = |entity| crate::topology::brep::p3::topology_ref(serial, entity);
-            crate::topology::brep::p3::seed_records(notification_records, body, &key_of);
+            crate::topology::brep::p3::seed_records_since(notification_records, body, &key_of);
             let store = SessionSolvers(solvers);
             crate::topology::brep::p3::with_lent_context(k, |k, context| {
                 let mut fillet = CornerFilletBrep {
