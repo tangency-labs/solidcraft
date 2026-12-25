@@ -359,9 +359,9 @@ fn a_curve_is_drawn_in_its_colours() {
     let (from, to) = grey.iter().fold((f64::MAX, f64::MIN), |(a, b), x| (a.min(*x), b.max(*x)));
     assert!((from - 20.01).abs() < 1e-3 && (to - 40.0).abs() < 1e-9, "past the end of the other: {from} to {to}");
     // Hidden with its sketch, and gone once the colours are turned off.
-    run(s, "view.visibility", json!({"sketch": "Tilted", "visible": false}));
+    run(s, "browser.visibility", json!({"items": ["Tilted"], "visible": false}));
     assert!(s.compared_curve(&colors).is_empty());
-    run(s, "view.visibility", json!({"sketch": "Tilted", "visible": true}));
+    run(s, "browser.visibility", json!({"items": ["Tilted"], "visible": true}));
     assert!(!s.compared_curve(&colors).is_empty());
     assert_eq!(run(s, "inspect.compare", json!({"clear": true})), json!({"map": null}));
     assert!(s.compared_curve(&colors).is_empty() && s.analysis.is_none());
