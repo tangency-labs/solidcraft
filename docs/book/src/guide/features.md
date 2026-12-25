@@ -85,7 +85,7 @@ above History. It is off by default. To turn it on, open Measure (**I**), tick
 on the navigation bar, press **S** and search for **Quick Measurement**, or use
 **Preferences › Graphics › In the view › Quick measurement**. All four controls change the same setting.
 
-Select an edge for its length, a circle for its diameter and radius, a face for its area and
+Select an edge for its length, a circle for its diameter (⌀) and radius (R), a face for its area and
 perimeter, or a point for its position. Select two items for their distance or angle. Click the
 readout to copy it. For a distance, the click also shows or hides the X, Y and Z offsets.
 
@@ -308,7 +308,8 @@ another curved face) and a sketch profile. **Deboss** cuts into the face (outwar
 complete cylinder or coaxial sleeve every profile wraps round the wall by arc length: straight edges
 along the axis and round the circumference keep exact radial walls, and curves, diagonals and text
 wrap too, their edges and walls fitted within the part's tolerance. Profiles may have holes and
-concave outlines, and must stay clear of seams and ends. A partial cylinder wall bounded by two arcs
+concave outlines. A raised profile may be as tall as the wall, ending on its end faces, but must not
+run past them; a sunk one may. A partial cylinder wall bounded by two arcs
 round its axis and two lines along it (a half tube, a rounded box corner, a revolved wall) wraps the
 same way; the profiles must stay inside the picked face, and raised material that runs into another
 part of the body, or sunk material that breaks through another face, is refused. On any other
@@ -391,12 +392,12 @@ opens it as a Simple hole of that diameter.
 
 With **Hole Type** Counterbore and Clearance, **Screw head** sizes the counterbore for a cap
 screw: a socket head (ISO 4762) or a button head (ISO 7380-1) of the bolt's size. It fills
-**Counterbore Ø** and **Counterbore depth** with the head's diameter and height plus 0.5 mm each
+**Counterbore ⌀** and **Counterbore depth** with the head's diameter and height plus 0.5 mm each
 side and below; change either to use your own. Scripts use `head: "ISO 4762"` with `clearance`
 on `solid.hole`.
 
 With **Hole Type** Countersink and Clearance, **Screw head** offers a countersunk socket head
-(ISO 10642). It fills **Countersink Ø** with the head's diameter plus 0.5 mm each side and
+(ISO 10642). It fills **Countersink ⌀** with the head's diameter plus 0.5 mm each side and
 **Countersink angle** with 90°, so the head sits 0.5 mm below the face; change either to use your
 own. Scripts use `head: "ISO 10642"` with `clearance` on `solid.hole`: the hole type then
 defaults to countersink.
@@ -410,8 +411,8 @@ copy, as they do to a picked point. A plane the hole runs along gives no end, so
 
 A hole that comes out of the part (**Extents** All or To Object, or a depth that ends on the far
 face) can also have a seat on the far side. **Far Side** is None, Counterbore or Countersink; the
-section picture shows the seat at the bottom of the hole, with its **Far counterbore Ø** and
-**Far counterbore depth**, or **Far countersink Ø** and **Far countersink angle**. The seat is cut
+section picture shows the seat at the bottom of the hole, with its **Far counterbore ⌀** and
+**Far counterbore depth**, or **Far countersink ⌀** and **Far countersink angle**. The seat is cut
 back into the part from the face where the hole comes out of the bodies it cuts for the last time:
 through two plates with a gap, it is on the second plate's far face. Each copy of a patterned hole
 has its seat on its own far face, and a copy that misses the part is only a miss. Scripts use
@@ -547,6 +548,11 @@ curvature-continuous (G2) patch, so reflections run through it without a kink). 
 takes **Constant radius** and **Exact** fit. Its **Setback** is how far along each edge from the
 corner the patch starts, one distance for every corner (`setbacks`); left empty, it is 1.5 × the
 radius.
+
+Draft leans the faces you pick by an angle to the direction of pull, about the line where each one
+crosses the neutral plane. The angle is added to the wall's own slope: a wall that already leans 5°,
+drafted 2° more, ends at 7°. To end at a known slope, give the difference. With **Tangent** on, the
+angle is measured from the direction of pull instead.
 
 In **Modify → Draft**, turn on **Tangent** to fill an undercut under a round. Pick the curved
 face and a neutral plane that touches or cuts the part. Draft finds the reflect lines where
