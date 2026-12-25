@@ -111,7 +111,7 @@ mod tests {
     }
 
     fn near(a: Aabb2, min: (f64, f64), max: (f64, f64)) {
-        let far = |p: Vec2, q: (f64, f64)| (p.x - q.0).hypot(p.y - q.1);
+        let far = |p: Vec2, q: (f64, f64)| crate::det::hypot(p.x - q.0, p.y - q.1);
         assert!(far(a.min, min) < 1e-9 && far(a.max, max) < 1e-9, "{a:?}");
     }
 
