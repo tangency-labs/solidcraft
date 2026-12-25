@@ -20316,6 +20316,15 @@ fn two_cross_holes_overlapping_by_twenty_nanometres_cut_at_large_scale() {
 /// corner moved out by e: that wall has the area 320 + 2e, the other 320, and they overlap in
 /// 16, less 2|e| for a corner moved in. What a coincident strip adds or drops is a triangle
 /// under 4 long and 1e-5 wide, 2e-5 h; an e past the tolerance is resolved well within that.
+///
+/// The last pair is 0.3 and 8 thick with its corners rounded apart. The thick wall's end stands
+/// 8.7e-6 to 1.008e-5 off the thin wall's side, past the coincidence tolerance at one corner,
+/// and the thin wall's end 3.3e-6 to 4.9e-6 off the thick one's side. By the shoelace formula
+/// the walls have the areas 17.8368679393 and 1011.4976314128, and they overlap in
+/// (-54.47686, 18.54797), (-61.43755, 14.60478) and the two points the thin wall's inner side
+/// crosses the thick wall's sides in,
+/// (-61.289684169, 14.343760568) and (-54.328992912, 18.286948350): 2.399948611788. The strips
+/// add or drop at most 8 x 1.01e-5 + 0.3 x 5e-6 = 8.3e-5.
 #[test]
 fn two_walls_meeting_at_a_rounded_corner() {
     use solidcore_record::Vec3;
@@ -20335,41 +20344,42 @@ fn two_walls_meeting_at_a_rounded_corner() {
         y: Vec3::new(-2.0 / 3.0, 2.0 / 3.0, 1.0 / 3.0),
     };
     let mut wrong = Vec::new();
-    let mut try_walls = |what: &str, walls: [(Outline, f64, f64); 2], common: f64, h: f64| {
-        for (order, [(a, area_a, out), (b, area_b, _)]) in
-            [("as drawn", walls), ("swapped", [walls[1], walls[0]])]
-        {
-            for (place, plane) in [("upright", &Plane::XY), ("tilted", &tilted)] {
-                for (op, area) in [
-                    (BooleanOp::Union, area_a + area_b - common),
-                    (BooleanOp::Subtract, area_a - common),
-                    (BooleanOp::Intersect, common),
-                ] {
-                    let want = area * h;
-                    // a corner out past the tolerance leaves a cut its sliver, a second solid
-                    let crumb = matches!(op, BooleanOp::Subtract) && out > 1e-5;
-                    let solids = 1 + usize::from(crumb);
-                    let label = format!("{what}, {h} high, {order}, {place}, {op:?}");
-                    match boolean(wall(&a, plane, h), wall(&b, plane, h), op) {
-                        Ok(Some(got)) => {
-                            let report = got.check(CheckLevel::All).unwrap();
-                            let (n, v) = (got.solid_count().unwrap(), volume(&got));
-                            if !report.is_valid()
-                                || n != solids
-                                || (v - want).abs() > 2e-5 * h + 1e-9 * want
-                            {
-                                wrong.push(format!(
-                                    "{label}: {n} solids of {v}, not {solids} of {want}: {}",
-                                    report.text
-                                ));
+    let mut try_walls =
+        |what: &str, walls: [(Outline, f64, f64); 2], common: f64, slack: f64, h: f64| {
+            for (order, [(a, area_a, out), (b, area_b, _)]) in
+                [("as drawn", walls), ("swapped", [walls[1], walls[0]])]
+            {
+                for (place, plane) in [("upright", &Plane::XY), ("tilted", &tilted)] {
+                    for (op, area) in [
+                        (BooleanOp::Union, area_a + area_b - common),
+                        (BooleanOp::Subtract, area_a - common),
+                        (BooleanOp::Intersect, common),
+                    ] {
+                        let want = area * h;
+                        // a corner out past the tolerance leaves a cut its sliver, a second solid
+                        let crumb = matches!(op, BooleanOp::Subtract) && out > 1e-5;
+                        let solids = 1 + usize::from(crumb);
+                        let label = format!("{what}, {h} high, {order}, {place}, {op:?}");
+                        match boolean(wall(&a, plane, h), wall(&b, plane, h), op) {
+                            Ok(Some(got)) => {
+                                let report = got.check(CheckLevel::All).unwrap();
+                                let (n, v) = (got.solid_count().unwrap(), volume(&got));
+                                if !report.is_valid()
+                                    || n != solids
+                                    || (v - want).abs() > slack * h + 1e-9 * want
+                                {
+                                    wrong.push(format!(
+                                        "{label}: {n} solids of {v}, not {solids} of {want}: {}",
+                                        report.text
+                                    ));
+                                }
                             }
+                            other => wrong.push(format!("{label}: {other:?}")),
                         }
-                        other => wrong.push(format!("{label}: {other:?}")),
                     }
                 }
             }
-        }
-    };
+        };
     let left = [
         [-80.0, -40.0001],
         [-77.1716, -42.8285],
@@ -20389,6 +20399,7 @@ fn two_walls_meeting_at_a_rounded_corner() {
             "the issue's walls",
             [(left, area, 0.0), (right, area, 0.0)],
             kite,
+            2e-5,
             h,
         );
     }
@@ -20400,11 +20411,31 @@ fn two_walls_meeting_at_a_rounded_corner() {
                 let along_y = |e: f64| [[0.0, 0.0], [4.0, -e], [4.0, 80.0], [0.0, 80.0]];
                 let moved = 320.0 + 2.0 * e;
                 let walls = [(along_x(e), moved, e), (along_y(0.0), 320.0, 0.0)];
-                try_walls(&format!("the first moved by {e}"), walls, common, h);
+                try_walls(&format!("the first moved by {e}"), walls, common, 2e-5, h);
                 let walls = [(along_x(0.0), 320.0, 0.0), (along_y(e), moved, e)];
-                try_walls(&format!("the second moved by {e}"), walls, common, h);
+                try_walls(&format!("the second moved by {e}"), walls, common, 2e-5, h);
             }
         }
+    }
+    let thin = [
+        [-106.20905, -10.75799],
+        [-106.06118, -11.01901],
+        [-54.32899, 18.28695],
+        [-54.47686, 18.54798],
+    ];
+    let thick = [
+        [-54.47686, 18.54797],
+        [-61.43755, 14.60478],
+        [0.88319, -95.4066],
+        [7.84388, -91.46341],
+    ];
+    for h in [10.0, 50.0, 100.0, 400.0] {
+        let walls = [
+            (thin, 17.836_867_939_3, 0.0),
+            (thick, 1_011.497_631_412_8, 0.0),
+        ];
+        let common = 2.399_948_611_788;
+        try_walls("the thin and the thick wall", walls, common, 8.3e-5, h);
     }
     assert!(
         wrong.is_empty(),
