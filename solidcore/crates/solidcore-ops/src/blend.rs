@@ -61,7 +61,7 @@ use solidcore::blend::blend_refusal::{
 use solidcore::blend::blend_setback::keep_curved_fills;
 use solidcore::blend::chain_seams::{
     seam_turns_for_open_round, seam_turns_off_chain, seams_back, sphere_seam_turns_off_chain,
-    sphere_seam_turns_off_corners, turn_seams, TurnedSeam,
+    sphere_seam_turns_off_corners, sphere_seam_turns_onto_pole_edges, turn_seams, TurnedSeam,
 };
 use solidcore::blend::chamfer_side::{
     faces_along, faces_along_steady, sides_kept_along_chains, sides_kept_along_chains_tied,
@@ -1617,10 +1617,45 @@ struct Made {
 ///
 /// Before all that (T-7759), a round whose chain has a corner on a sphere's seam (a box set
 /// into it on the seam's meridian) is built with the sphere turned about its axis so the seam
-/// leaves the corner ([`sphere_seam_turns_off_corners`], [`pass_turning_corner_seams`]): on the
+/// leaves the corner ([`sphere_seam_turns_off_corners`], [`pass_turning_sphere_seams_first`]): on the
 /// seam, the corner is built lopsided. That pass is kept only where its result is as sound as
 /// the body it was given; otherwise the pass runs as below on `b` as it was.
+///
+/// And before that (solidcraft#36945), a sphere whose seam is one more edge at a pole the chain
+/// reaches, or runs along an unrounded edge there, is turned so its seam runs along an edge of
+/// the chain there
+/// ([`sphere_seam_turns_onto_pole_edges`]), and the rest of this ladder runs on the turned body,
+/// kept on the same terms.
 fn pass(
+    k: &mut Kernel,
+    b: &mut Brep,
+    p: Pass<'_>,
+    stopped: &mut Stopped,
+) -> solidcore::Result<std::result::Result<Made, Refused>> {
+    let one_size_an_edge =
+        matches!(p.section, Section::Round(sizes) if sizes.len() == p.edges.len());
+    let poles = if one_size_an_edge && p.laws.is_empty() {
+        sphere_seam_turns_onto_pole_edges(k, b, p.edges)?
+    } else {
+        Vec::new()
+    };
+    if !poles.is_empty() {
+        let trim = p.trim;
+        let kept = kept_or_put_back(k, stopped, trim, |k, stopped| {
+            crate::attempts::run_nested("ops.pass.turning_pole_sphere_seams", || {
+                pass_turning_sphere_seams_first(k, b, p.clone(), stopped, poles, AfterTurn::Ladder)
+            })
+        })?;
+        if let Some(made) = kept {
+            return Ok(Ok(made));
+        }
+        // the turned pass refused or failed: the pass as below, on `b` as it was
+    }
+    pass_from_seam(k, b, p, stopped)
+}
+
+/// [`pass`] on `b` with no seam turned off a pole.
+fn pass_from_seam(
     k: &mut Kernel,
     b: &mut Brep,
     p: Pass<'_>,
@@ -1637,7 +1672,7 @@ fn pass(
         let trim = p.trim;
         let kept = kept_or_put_back(k, stopped, trim, |k, stopped| {
             crate::attempts::run_nested("ops.pass.turning_corner_sphere_seams", || {
-                pass_turning_corner_seams(k, b, p.clone(), stopped, corners)
+                pass_turning_sphere_seams_first(k, b, p.clone(), stopped, corners, AfterTurn::Once)
             })
         })?;
         if let Some(made) = kept {
@@ -1713,19 +1748,30 @@ fn pass(
     Ok(Err(Refused::Error(failed)))
 }
 
-/// (T-7759) The pass with the spheres `turns` turned about their own axes so their seams leave
-/// a chain's corner ([`sphere_seam_turns_off_corners`]): the turned seam crosses chain edges
+/// What runs on the body once [`pass_turning_sphere_seams_first`] has turned it.
+#[derive(Clone, Copy)]
+enum AfterTurn {
+    /// One session pass ([`pass_on`]).
+    Once,
+    /// The pass with its own seam turns ([`pass_from_seam`]).
+    Ladder,
+}
+
+/// (T-7759) The pass with the spheres `turns` turned about their own axes first, so their seams
+/// leave a chain's corner ([`sphere_seam_turns_off_corners`]) or a pole
+/// ([`sphere_seam_turns_onto_pole_edges`]): the turned seam may cross chain edges
 /// between their vertices and splits them ([`turn_seams`]); each piece split off joins the
 /// chain at its edge's size. Kept only where the result is as sound as the body it was given,
 /// as [`pass_turning_seams_sound`]; refused (`SM_ERR`) for a section without one round size an
 /// edge, which the caller does not turn.
 #[allow(deprecated)] // an unsound pass is the kernel's bare `SM_ERR`
-fn pass_turning_corner_seams(
+fn pass_turning_sphere_seams_first(
     k: &mut Kernel,
     b: &mut Brep,
     p: Pass<'_>,
     stopped: &mut Stopped,
     turns: Vec<(FaceId, TurnedSeam)>,
+    after: AfterTurn,
 ) -> solidcore::Result<std::result::Result<Made, Refused>> {
     use solidcore::topology::brep::validation;
     let Section::Round(sizes) = p.section else {
@@ -1774,7 +1820,11 @@ fn pass_turning_corner_seams(
                 section: Section::Round(&chain_sizes),
                 ..p
             };
-            let made = pass_on(k, b, q, stopped, &turned, Some(names))?;
+            let made = match after {
+                AfterTurn::Once => pass_on(k, b, q, stopped, &turned, Some(names))?,
+                // a refusal here is dropped by the caller, its names with it
+                AfterTurn::Ladder => pass_from_seam(k, b, q, stopped)?,
+            };
             if made.is_ok() && turned_corner_test() == TurnedCornerTest::Discarded {
                 return Ok(Err(Refused::Error(Error::Status(1001))));
             }
@@ -1820,7 +1870,7 @@ fn kept_or_put_back<T, R>(
     Ok(None)
 }
 
-/// How this crate's unit tests run [`pass_turning_corner_seams`]: as it is, discarded after it
+/// How this crate's unit tests run [`pass_turning_sphere_seams_first`]: as it is, discarded after it
 /// built (as an unsound result is), or not tried at all (the pass as before T-7759).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))] // set by the unit tests only
