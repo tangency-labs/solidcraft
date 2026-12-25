@@ -235,6 +235,22 @@ pub struct PmiWritten {
     pub not_written: Vec<String>,
 }
 
+/// The parts of a design a STEP file does not hold.
+#[derive(Debug, Default, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct NotInFile {
+    /// Joints that let their parts move. The parts are written where they stand; a rigid joint
+    /// says no more than that, so it is not counted.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub moving_joints: usize,
+    /// Cable routes without a Cable body.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cable_routes: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 /// Export bodies as an OBJ mesh file (`file.export_obj`), the colours of the bodies in a material
 /// library, `.mtl`, written next to it. The file is OBJ whatever the path's extension.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1241,6 +1257,11 @@ pub struct ExportResult {
     /// STEP with `pmi: true`: the semantic PMI written and what was not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pmi: Option<PmiWritten>,
+    /// STEP: how many moving joints and cable routes between the written parts the file does not
+    /// hold. Left out when there are none. The features and sketches of a design are never in a
+    /// STEP file, and other things it leaves out (named views, for example) are not counted yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_in_file: Option<NotInFile>,
     /// `file.export` with `model_threads`: how many thread features were modelled in the copy the
     /// file is written from, those on bodies `bodies` leaves out included (a thread does not always
     /// record its body).

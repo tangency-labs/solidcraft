@@ -1,0 +1,42 @@
+{
+  "en": {
+    "ui.exported_not_in_file": "Not in the file: {items}.",
+    "ui.not_in_file_joints": "moving joints ({count})",
+    "ui.not_in_file_routes": "cable routes ({count})"
+  },
+  "ar": {
+    "ui.exported_not_in_file": "غير موجود في الملف: {items}.",
+    "ui.not_in_file_joints": "المفاصل المتحركة ({count})",
+    "ui.not_in_file_routes": "مسارات الكابلات ({count})"
+  },
+  "de": {
+    "ui.exported_not_in_file": "Nicht in der Datei: {items}.",
+    "ui.not_in_file_joints": "bewegliche Gelenke ({count})",
+    "ui.not_in_file_routes": "Kabelrouten ({count})"
+  },
+  "he": {
+    "ui.exported_not_in_file": "לא נמצא בקובץ: {items}.",
+    "ui.not_in_file_joints": "מפרקים נעים ({count})",
+    "ui.not_in_file_routes": "מסלולי כבלים ({count})"
+  },
+  "ja": {
+    "ui.exported_not_in_file": "ファイルに含まれないもの: {items}。",
+    "ui.not_in_file_joints": "動くジョイント ({count})",
+    "ui.not_in_file_routes": "ケーブル経路 ({count})"
+  },
+  "ko": {
+    "ui.exported_not_in_file": "파일에 포함되지 않음: {items}.",
+    "ui.not_in_file_joints": "움직이는 관절 ({count})",
+    "ui.not_in_file_routes": "케이블 경로 ({count})"
+  },
+  "vi": {
+    "ui.exported_not_in_file": "Không có trong tệp: {items}.",
+    "ui.not_in_file_joints": "khớp nối chuyển động ({count})",
+    "ui.not_in_file_routes": "tuyến cáp ({count})"
+  },
+  "zh": {
+    "ui.exported_not_in_file": "文件中不包含：{items}。",
+    "ui.not_in_file_joints": "可动关节 ({count})",
+    "ui.not_in_file_routes": "线缆路径 ({count})"
+  }
+}

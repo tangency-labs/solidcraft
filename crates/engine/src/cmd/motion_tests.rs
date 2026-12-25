@@ -4376,6 +4376,43 @@ fn arm() -> Session {
     s
 }
 
+/// A STEP export says which joint and which cable route the file does not hold (#39234): those
+/// between parts it writes, and neither a suppressed or rigid joint nor a cable that is a body.
+#[test]
+fn a_step_export_counts_the_moving_joints_and_cable_routes_it_leaves_out() {
+    let dir = out_dir("step-not-in-file");
+    let path = dir.join("hinge.step").to_string_lossy().into_owned();
+    let mut s = arm();
+    let anchors = json!([{"occurrence": "A", "point": [0, 0, 10]}, {"occurrence": "B", "point": [0, 25, 7]}]);
+    run(&mut s, "route.create", json!({"name": "Cable", "od": 3, "anchors": anchors}));
+    let both = json!({"moving_joints": 1, "cable_routes": 1});
+    for (command, params) in [
+        ("file.export_step", json!({"path": path})),
+        ("file.export_step", json!({"path": path, "structure": "products"})),
+        ("file.export", json!({"path": path})),
+        ("file.export", json!({"path": path, "writer": "cadmpeg"})),
+    ] {
+        assert_eq!(run(&mut s, command, params.clone())["not_in_file"], both, "{command} {params}");
+    }
+    // One side of the hinge alone has neither; another format says nothing about them.
+    let pivot = s.occurrence_bodies(&[occ(&s, "A")], true).unwrap();
+    for command in ["file.export_step", "file.export"] {
+        let reply = run(&mut s, command, json!({"path": path, "bodies": pivot}));
+        assert!(reply.get("not_in_file").is_none(), "{command}: {reply}");
+    }
+    let mesh = run(&mut s, "file.export", json!({"path": dir.join("hinge.stl").to_string_lossy()}));
+    assert!(mesh.get("not_in_file").is_none(), "{mesh}");
+
+    // The cable as a body is in the file.
+    run(&mut s, "route.body", json!({"route": "Cable", "body_name": "Wire"}));
+    let reply = run(&mut s, "file.export_step", json!({"path": path}));
+    assert_eq!(reply["not_in_file"], json!({"moving_joints": 1}), "{reply}");
+    s.doc_mut().assembly.joints[0].suppressed = true;
+    let reply = run(&mut s, "file.export_step", json!({"path": path}));
+    assert!(reply.get("not_in_file").is_none(), "{reply}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn route_check_current_pose_measures_a_saved_cable_without_a_joint() {
     let mut s = Session::default();

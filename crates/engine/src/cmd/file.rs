@@ -5303,6 +5303,64 @@ fn write_export_reply(
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
+/// Adds to a STEP export's `reply` the parts of the design the file does not hold (#39234):
+/// `bodies` are the bodies written, every one when empty. Nothing is added when nothing is lost.
+fn say_not_in_step_file(s: &Session, bodies: &[String], reply: &mut Value) -> Result<()> {
+    let lost = not_in_step_file(s, bodies);
+    if lost != crate::schema::file::NotInFile::default() {
+        reply["not_in_file"] = serde_json::to_value(lost).map_err(|e| EngineError::Other(e.to_string()))?;
+    }
+    Ok(())
+}
+
+/// The moving joints and the cable routes between parts that are both written. A rigid joint is
+/// not counted, as the file places its parts where it holds them, nor a route whose cable is a
+/// body of the design. The joints inside linked designs are not looked at.
+fn not_in_step_file(s: &Session, bodies: &[String]) -> crate::schema::file::NotInFile {
+    let joints: Vec<_> = s.doc.assembly.joints.iter().filter(|j| !j.suppressed && j.kind != solidcraft_doc::joints::JointKind::Rigid).collect();
+    if joints.is_empty() && s.doc.cable_routes.is_empty() {
+        return crate::schema::file::NotInFile::default();
+    }
+    let chosen: std::collections::HashSet<&str> = bodies.iter().map(String::as_str).collect();
+    let state = s.model.state();
+    // Whether the file holds a body of the placement `path`; the empty path is the design itself.
+    let mut known = std::collections::HashMap::<Vec<u64>, bool>::new();
+    let mut written = |path: Vec<u64>| -> bool {
+        if let Some(&answer) = known.get(&path) {
+            return answer;
+        }
+        let answer = if path.is_empty() {
+            chosen.is_empty() || state.bodies.iter().any(|b| chosen.contains(b.name.as_str()) && s.doc.model_body_component(b) == 0)
+        } else {
+            // A placement that is not there now (its pattern is suppressed) has no bodies.
+            s.occurrence_bodies_shared(&path, true).is_ok_and(|names| names.iter().any(|name| chosen.is_empty() || chosen.contains(name.as_str())))
+        };
+        known.insert(path, answer);
+        answer
+    };
+    let mut lost = crate::schema::file::NotInFile::default();
+    for joint in joints {
+        let (a, b) = joint.side_paths(&s.doc);
+        if written(a) && written(b) {
+            lost.moving_joints += 1;
+        }
+    }
+    for route in &s.doc.cable_routes {
+        let has_body = s.doc.features.iter().any(|f| {
+            matches!(f.kind, solidcraft_doc::FeatureKind::CableBody { route: id, .. } if id == route.id)
+                && state.bodies.iter().any(|b| b.feature == f.id)
+        });
+        if !has_body
+            && let (Some(first), Some(last)) = (route.anchors.first(), route.anchors.last())
+            && written(first.occurrence.clone())
+            && written(last.occurrence.clone())
+        {
+            lost.cable_routes += 1;
+        }
+    }
+    lost
+}
+
 /// The folder `path` is written into, made when it is missing: an export to `out/new/part.step`
 /// makes `out/new` instead of failing with "No such file or directory" (#31724). It is
 /// authorized as a new destination ([`solidcraft_io::vfs::create_new_dir_all`]), so a folder
@@ -5791,15 +5849,20 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if writer == Some(crate::schema::file::ExportWriter::Cadmpeg) {
         mesh_parts(s, p, cmd, format)?;
-        return export_cadmpeg(
+        let bodies = export_bodies(s, cmd, p)?;
+        let mut reply = export_cadmpeg(
             s,
             cmd,
             path,
-            &export_bodies(s, cmd, p)?,
+            &bodies,
             mesh_quality(p, cmd)?,
             format,
             CadmpegChoices { omit_instance_suffix: !instance_suffix, ..CadmpegChoices::default() },
-        );
+        )?;
+        if format == Format::STEP {
+            say_not_in_step_file(s, &bodies, &mut reply)?;
+        }
+        return Ok(reply);
     }
     if format == Format::URDF {
         if !string_list(cmd, p, "bodies")?.is_empty() {
@@ -5840,7 +5903,11 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
             CadmpegChoices { physics, setup, images, meshes_only, omit_instance_suffix: !instance_suffix },
         );
     }
-    export_to_stamped(s, cmd, path, format, &bodies, &parts, quality, hierarchy(p, cmd, format)?, stamp, instance_suffix)
+    let mut reply = export_to_stamped(s, cmd, path, format, &bodies, &parts, quality, hierarchy(p, cmd, format)?, stamp, instance_suffix)?;
+    if format == Format::STEP {
+        say_not_in_step_file(s, &bodies, &mut reply)?;
+    }
+    Ok(reply)
 }
 
 /// `hierarchy` (GLB only, not read for the other formats): true, the default, writes each
@@ -5902,6 +5969,7 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(edition) = asked {
         reply["ap242_edition"] = json!(edition.number());
     }
+    say_not_in_step_file(s, &export_bodies(s, cmd, p)?, &mut reply)?;
     Ok(reply)
 }
 
