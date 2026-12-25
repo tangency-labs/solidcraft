@@ -408,6 +408,49 @@ fn every_point_field_takes_every_kind_of_model_point() {
     }
 }
 
+/// #39319: a field for one point leaves a sketch point on another copy of its part, by a hover, a
+/// click and a selection made before the command: it has no reference to that copy, so OK failed.
+/// The point where the part is edited stays a pick, and so does the middle of an edge.
+#[test]
+fn a_point_field_leaves_a_sketch_point_on_another_copy() {
+    let mut h = Harness::new();
+    h.app.run("component.create", json!({"name": "B", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    let plane = json!({"origin": [0.0, 0.0, 10.0], "x_dir": [1.0, 0.0, 0.0], "y_dir": [0.0, 1.0, 0.0]});
+    h.app.run("sketch.create", json!({"plane": plane, "name": "S"})).unwrap();
+    h.app.run("sketch.point", json!({"point": [5.0, 5.0], "id": "q"})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let first = h.app.session.doc.occurrences[0].id;
+    let copy = h.app.run("occurrence.copy", json!({"occurrence": first, "translate": [0, 40, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+    let sketch = h.app.session.doc.find_feature("S").unwrap().id;
+    h.frames(2);
+    let own = Hit::SketchPoint { sketch, id: "q".into(), at: cad_values::Vec2::new(5.0, 5.0) };
+    let other = Hit::PlacedSketchPoint { sketch, id: "q".into(), path: vec![copy], at: Vec3::new(5.0, 45.0, 10.0) };
+    let placed = Sel::PlacedSketchPoint { sketch, id: "q".into(), path: vec![copy] };
+    let edge = crate::dialogs::edge_sel(&h.app.session, Vec3::new(2.0, 0.0, 10.0)).unwrap();
+    let Sel::Edge { body, point, .. } = &edge else { panic!("{edge:?}") };
+    let middle = Hit::Vertex { body: body.clone(), point: Vec3::new(5.0, point.y, 10.0) };
+    for (cmd, label) in [("construct.plane.offset", "Through point"), ("construct.plane.at_angle", "Pivot"), ("solid.cell_grid", "Anchor")] {
+        let input = point_field(&mut h, cmd, label);
+        assert_eq!(point_pick(&mut h, None, &other), None, "{cmd}, {label}: the point on the copy");
+        assert_eq!(point_pick(&mut h, None, &own), Some(Sel::SketchPoint { id: format!("{sketch}:q") }), "{cmd}, {label}: the part's own point");
+        // Cell Grid keeps the place alone, so it is not offered the middle of an edge.
+        if cmd != "solid.cell_grid" {
+            assert!(point_pick(&mut h, Some(&edge), &middle).is_some(), "{cmd}, {label}: the middle of an edge");
+        }
+        let mut d = h.app.dialog.take().unwrap();
+        d.pick(&h.app.session, placed.clone());
+        assert!(d.inputs[input].items.is_empty(), "{cmd}, {label}: {:?}", d.inputs[input].items);
+        // Selected before the command starts, it goes into none of its fields.
+        h.app.session.selection = vec![placed.clone()];
+        point_field(&mut h, cmd, label);
+        let d = h.app.dialog.take().unwrap();
+        assert!(!d.inputs.iter().any(|i| i.items.contains(&placed)), "{cmd}: {:?}", d.inputs);
+        h.app.session.selection.clear();
+    }
+}
+
 /// #39319: a Pivot picked in the middle of an edge stays the middle. The plane follows it, an
 /// edit keeps the saved point until another is picked, and it goes with "Use axis direction only".
 #[test]
