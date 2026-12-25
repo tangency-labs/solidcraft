@@ -38,7 +38,8 @@
 //! compared too where a face points the other way: a cavity turned inside out lies where it did. Rounding that
 //! differs between builds and operating systems stays far inside the tolerances. A body can state a tolerance
 //! far looser than its edges need, though, and a face could then change by all of it unseen (#38810): where the
-//! edges are found to lie together and on their faces, the faces are compared once more, to [`SNUG`].
+//! edges are found to lie together and on their faces, the faces are compared once more, to [`SNUG`]. Where
+//! they are not, and a face is another surface, the volumes are compared.
 //!
 //! Where the face, edge or vertex counts differ, a solid may still be the same shape with its
 //! surface divided into other faces ([`divided_otherwise`]); it is then shown as rebuilt, unless
@@ -133,20 +134,28 @@ pub(crate) fn difference(saved: &ModelBody, rebuilt: Option<&ModelBody>) -> Opti
     }
     let changed = changed_face(a, b, tol).or_else(|| parted_edge(a, b, tol, &mut slides)).map(said).or_else(|| changed_size(a, b, tol));
     // A loose tolerance can hide a changed face. It is stated for the edges and corners, so where
-    // those lie together it is no reason for the faces between them to differ.
-    let snug = || changed_face(a, b, SNUG).map(said).or_else(|| changed_size(a, b, SNUG));
-    changed.or_else(|| if tol > SNUG && edges_meet(a, b) { snug() } else { None }).or_else(|| if slides { changed_volume(a, b) } else { None })
+    // those lie together it is no reason for the faces between them to differ. Where they don't, the
+    // volume tells.
+    let hidden = || {
+        if edges_meet(a, b) {
+            return changed_face(a, b, SNUG).map(said).or_else(|| changed_size(a, b, SNUG));
+        }
+        let replaced = other_surfaces(a, b, SNUG).iter().any(|faces| !faces.is_empty());
+        if replaced { changed_volume(a, b).ok().flatten() } else { None }
+    };
+    let moved = || changed_volume(a, b).unwrap_or_else(|_| Some("an edge between its faces moved".into()));
+    changed.or_else(|| if tol > SNUG { hidden() } else { None }).or_else(|| if slides { moved() } else { None })
 }
 
-/// The volume that differs between bodies `a` and `b`, one of whose edges only [`slid`], said in
-/// plain words: by more than [`BASE_TOL`] over the whole boundary, with a thousandth of a millionth
-/// for the rounding. A body that cannot be measured is said to differ, as before.
-fn changed_volume(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> Option<String> {
-    let (Ok(ma), Ok(mb)) = (solidcraft_kernel::measure_mass(a), solidcraft_kernel::measure_mass(b)) else {
-        return Some("an edge between its faces moved".into());
-    };
+/// The volume that differs between bodies `a` and `b`, one of whose edges only [`slid`] or whose
+/// tolerances hide where they part, said in plain words: by more than [`BASE_TOL`] over the whole
+/// boundary, with a thousandth of a millionth for the rounding. An error where a body cannot be
+/// measured.
+fn changed_volume(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> solidcraft_kernel::Result<Option<String>> {
+    let (ma, mb) = (solidcraft_kernel::measure_mass(a)?, solidcraft_kernel::measure_mass(b)?);
     let volume_tol = BASE_TOL * ma.area.max(mb.area) + 1e-9 * ma.volume.abs().max(mb.volume.abs());
-    ((ma.volume - mb.volume).abs() > volume_tol).then(|| format!("{CHANGED_VOLUME}{:.3} mm³ saved, {:.3} mm³ rebuilt", ma.volume, mb.volume))
+    let differs = (ma.volume - mb.volume).abs() > volume_tol;
+    Ok(differs.then(|| format!("{CHANGED_VOLUME}{:.3} mm³ saved, {:.3} mm³ rebuilt", ma.volume, mb.volume)))
 }
 
 /// Whether solids `a` and `b` are one shape whose surface is only divided into other faces.
@@ -292,8 +301,8 @@ fn other_surfaces(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol:
 /// that are not the same surface in both within it of those faces' surfaces, whatever tolerance
 /// the bodies state: a STEP file's edge can lie as far off its face as it states, and where such a
 /// face ends is then open to that much. A body where that is not so, or cannot be told, is left to
-/// its stated tolerance. `false` too where those faces are all planes, cylinders, cones, spheres
-/// and tori, which their edges hold in place.
+/// its stated tolerance and its volume. `false` too where those faces are all planes, cylinders,
+/// cones, spheres and tori, which their edges hold in place.
 fn edges_meet(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool {
     let [of_a, of_b] = other_surfaces(a, b, SNUG);
     if of_a.iter().all(|i| analytic(a, *i)) && of_b.iter().all(|i| analytic(b, *i)) {
@@ -3328,6 +3337,36 @@ mod tests {
             let why = difference(x, Some(y)).expect("a dome of another height");
             assert!(why.starts_with("its face through"), "{why}");
         }
+    }
+
+    /// A plate 0.05 mm thicker than it was, less than the 0.1 mm its corners state, is said by its
+    /// volume. The same plate is not, nor is one whose faces come back in another order.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_loose_tolerance_hides_no_changed_volume_and_makes_none_up() {
+        let block = |height: f64| {
+            let mut s = Session::default();
+            s.execute("solid.box", &json!({"body_name": "Plate", "length": 20, "width": 10, "height": height})).unwrap();
+            s
+        };
+        let plate_of = |s: &Session| s.model.state().body("Plate").unwrap().clone();
+        let loosened = |s: &Session| {
+            let mut plate = plate_of(s);
+            let mut record = plate.body.record().clone();
+            record.tolerance = 0.1;
+            record.edges.iter_mut().for_each(|e| e.tolerance = 0.1);
+            record.vertices.iter_mut().for_each(|v| v.tolerance = 0.1);
+            plate.body = solidcraft_kernel::Body::from_record(record).unwrap();
+            plate
+        };
+        let (saved, thicker) = (loosened(&block(5.0)), plate_of(&block(5.05)));
+        assert_eq!(super::body_tolerance(&saved.body), 0.1);
+        assert_eq!(difference(&saved, Some(&thicker)).as_deref(), Some("volume 1000.000 mm³ saved, 1010.000 mm³ rebuilt"));
+        assert_eq!(difference(&thicker, Some(&saved)).as_deref(), Some("volume 1010.000 mm³ saved, 1000.000 mm³ rebuilt"));
+        assert_eq!(difference(&saved, Some(&plate_of(&block(5.0)))), None);
+        let (holes, reordered) = (loosened(&plate(2, false)), plate_of(&plate(2, true)));
+        assert!(!super::other_surfaces(&holes.body, &reordered.body, super::SNUG)[0].is_empty(), "the faces in another order");
+        assert_eq!(difference(&holes, Some(&reordered)), None);
     }
 
     /// #39455: a STEP model of two boxes, 10 x 10 x 5 and 10 x 10 x 7, 3 apart. With the first one's

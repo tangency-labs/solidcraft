@@ -8909,8 +8909,10 @@ fn an_imported_part_combines_the_same_measured_or_not_and_as_saved_by_0_69_0() {
 /// #39099: Blend Surface, stitched, from one solid slot's rim to that of another above it, turned a
 /// quarter. `blend-ending-on-a-slot-0.71.0.sc` was saved by the 0.71.0 release CLI. The check
 /// refused the sewn body: two of its edges were left narrower than the next step made them. The
-/// design opens as it was saved, and the same blend builds in a new design. With "Certify geometry"
-/// off, as in a new design: with it on, 0.70.0 and 0.71.0 refuse the blend too.
+/// blend builds again, in the saved design and in a new one. Its boundary now lies nearer the
+/// slots' edges than the 0.0322 mm it was saved with, so the design keeps the saved body and says
+/// it came out differently. With "Certify geometry" off, as in a new design: with it on, 0.70.0 and
+/// 0.71.0 refuse the blend too.
 #[test]
 fn a_blend_that_ends_on_a_slot_builds_as_saved_by_0_71_0() {
     solidcraft_kernel::rigor::following_designs(blend_that_ends_on_a_slot);
@@ -8921,8 +8923,8 @@ fn blend_that_ends_on_a_slot() {
     let mut opened = crate::session();
     assert!(!opened.doc.certify_geometry);
     let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
-    assert!(!reply.to_string().contains("differently"), "{reply}");
-    let rebuilt = Session::new(solidcraft_doc::Document::from_json(&opened.doc.to_json()).unwrap());
+    assert!(reply.to_string().contains("differently"), "{reply}");
+    let rebuilt = Session::new(solidcraft_io::read_design(&std::fs::read(&path).unwrap()).unwrap());
     let mut new = crate::session();
     for (sketch, z, body, lines) in [
         ("SLow", 0.0, "Low", [[[-10.0, -10.0], [10.0, -10.0]], [[10.0, 10.0], [-10.0, 10.0]]]),
@@ -8949,12 +8951,12 @@ fn blend_that_ends_on_a_slot() {
         json!([[15.042234337, 1.7481778, 40], [-4.4452842, 31.852173339, 40], [-15.042234337, 1.7481778, 40], [-4.4452842, -31.852173339, 40]]);
     let blend = json!({"from": {"body": "Low", "edges": low}, "to": {"body": "High", "edges": high}, "continuity": ["g2", "g0"], "stitch": true});
     new.execute("surface.blend", &blend).unwrap();
-    for (what, s) in [("opened", &opened), ("rebuilt", &rebuilt), ("new", &new)] {
+    // The rebuilt blend's boundary lies within 0.0005 mm of the slots' edges.
+    for (what, s, volume) in [("opened", &opened, 58571.585), ("rebuilt", &rebuilt, 58572.522), ("new", &new, 58572.522)] {
         let bodies = s.model.state().bodies.clone();
         assert!(s.model.results.iter().all(|r| r.error.is_none()) && bodies.len() == 1 && bodies[0].is_closed(), "{what}");
         let made = solidcraft_kernel::measure(&bodies[0].body).unwrap().volume;
-        // The blend's boundary lies within 0.0005 mm of the slots' edges.
-        assert!((made - 58572.522).abs() < 1e-2, "{what}: {made} mm³");
+        assert!((made - volume).abs() < 1e-2, "{what}: {made} mm³");
     }
 }
 
