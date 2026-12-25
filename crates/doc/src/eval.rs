@@ -42489,13 +42489,18 @@ impl SketchCut {
 
 /// `input`, the body `mb`, cut by all of `cuts`, each of which must cut something.
 fn split_by_sketch_cuts(mb: &ModelBody, input: &Traced, cuts: &[SketchCut]) -> Result<Vec<Traced>> {
-    let (pieces, made) = cut_in_order(mb, input, &cuts.iter().collect::<Vec<_>>())?;
+    let (mut pieces, made) = cut_in_order(mb, input, &cuts.iter().collect::<Vec<_>>())?;
     for (k, cut) in cuts.iter().enumerate().filter(|(k, _)| made.get(*k) == Some(&false)) {
         // It had nothing left to cut where another runs along it (two lines in a row): it counts if
         // it cuts when it goes first.
         let first: Vec<&SketchCut> = std::iter::once(cut).chain(cuts.iter().enumerate().filter(|(i, _)| *i != k).map(|(_, c)| c)).collect();
-        if cut.parts(input, mb.is_surface())?.is_none() && cut_in_order(mb, input, &first)?.1.first() != Some(&true) {
+        let (others, made) = cut_in_order(mb, input, &first)?;
+        if made.first() != Some(&true) {
             return Err(DocError::Invalid(format!("the sketch curves do not all cut `{}` through, each in turn", mb.name)));
+        }
+        // More pieces that way: it was missed, not already made (circles that all touch in one point).
+        if others.len() > pieces.len() {
+            pieces = others;
         }
     }
     Ok(pieces)

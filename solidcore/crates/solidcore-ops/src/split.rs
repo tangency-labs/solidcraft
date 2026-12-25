@@ -23,6 +23,7 @@ use solidcore::geom::extent2d::Extent2d;
 use solidcore::geom::object::ObjectRef;
 use solidcore::geom::tol::approx_tol3d;
 use solidcore::kernel::Kernel;
+use solidcore::query::api_queries::brep_is_closed_touching_solids;
 use solidcore::query::brep::BrepFaceServices;
 use solidcore::query::face::p1::calculate_bounding_box;
 use solidcore::surface::from_parameters::from_parameters;
@@ -377,17 +378,17 @@ fn slice(k: &mut Kernel, body: &Body, sheet: Brep) -> solidcore::Result<Result<O
 }
 
 /// Both parts, `side` making each side's sheet (`true`: turned over, for the back). A body
-/// that is no manifold solid is [`Error::NotSolid`]; a side left empty is `None`, and with
-/// `whole` so is a part that is no manifold solid: a slice with a sheet that only nicks a
-/// region behaves as a difference, leaving the sheet's piece as a slit in the body and a
-/// lamina on the other side, which is no cut.
+/// that is no closed solid is [`Error::NotSolid`]; a side left empty is `None`, and so is a
+/// part that is no closed solid: a slice with a sheet that only nicks a region behaves as a
+/// difference, leaving the sheet's piece as a slit in the body and a lamina on the other side,
+/// which is no cut. A closed solid may touch itself along an edge, as a boolean's result may:
+/// a cut along a hole's side leaves one.
 fn both_sides(
     k: &mut Kernel,
     body: &Body,
-    whole: bool,
     mut side: impl FnMut(&mut Kernel, bool) -> solidcore::Result<Result<Brep>>,
 ) -> solidcore::Result<Result<Option<(Brep, Brep)>>> {
-    if !is_manifold_solid(&body.lock())? {
+    if !brep_is_closed_touching_solids(&body.lock())? {
         return Ok(Err(Error::NotSolid));
     }
     let mut parts = [None, None];
@@ -404,22 +405,22 @@ fn both_sides(
     let [Some(back), Some(front)] = parts else {
         return Ok(Ok(None));
     };
-    if whole && !(is_manifold_solid(&back)? && is_manifold_solid(&front)?) {
+    if !(brep_is_closed_touching_solids(&back)? && brep_is_closed_touching_solids(&front)?) {
         return Ok(Ok(None));
     }
     Ok(Ok(Some((back, front))))
 }
 
-/// The manifold solid `body` cut in two by `tool`: the part behind the surface (its normal
+/// The closed solid `body` cut in two by `tool`: the part behind the surface (its normal
 /// points away) and the part in front, each closed by the tool's piece inside the body and
 /// each possibly several solids. A tool that closes on itself (a sphere, a whole torus) cuts
 /// the body into the part inside it and the part outside. An open tool that misses leaves both
 /// parts the whole body; a closed tool that misses leaves nothing inside it, so it gives `None`.
 /// `None` when a side is left empty, or when the tool ends inside the body: it only nicks it,
-/// and a part that is no manifold solid is no cut. `body` is unchanged.
+/// and a part that is no closed solid is no cut. `body` is unchanged.
 ///
 /// # Errors
-/// [`Error::NotSolid`] for a body that is no manifold solid; the kernel's errors (a tool it
+/// [`Error::NotSolid`] for a body that is no closed solid; the kernel's errors (a tool it
 /// refuses is its status).
 pub fn split_body(body: &Body, tool: &Tool) -> Result<Option<(Body, Body)>> {
     let r = run_on("split_body", &[("brep", body)], |k| {
@@ -438,7 +439,7 @@ pub fn split_body(body: &Body, tool: &Tool) -> Result<Option<(Body, Body)>> {
             Ok(None) => {}
             Err(e) => return Ok(Err(e)),
         }
-        both_sides(k, body, true, |k, flip| {
+        both_sides(k, body, |k, flip| {
             let mut surface = t.surface.copy(k)?;
             if flip {
                 if let Err(e) = surface.swap_uv(k) {
@@ -459,14 +460,14 @@ type Parts = Option<(Brep, Brep)>;
 /// not take; the part behind the surface (inside it, its normal pointing out) is the body's
 /// intersection with that solid and the part in front their difference. `None` for a tool whose
 /// sheet is open; `Some(None)` where a side is left empty; [`Error::NotSolid`] for a body that
-/// is no manifold solid.
+/// is no closed solid.
 fn by_closed_tool(
     k: &mut Kernel,
     body: &Body,
     tool: &Made,
     tolerance: f64,
 ) -> solidcore::Result<Result<Option<Parts>>> {
-    if !is_manifold_solid(&body.lock())? {
+    if !brep_is_closed_touching_solids(&body.lock())? {
         return Ok(Err(Error::NotSolid));
     }
     let surface = tool.surface.copy(k)?;
@@ -494,7 +495,7 @@ fn by_closed_tool(
     Ok(Ok(Some(Some((back, front)))))
 }
 
-/// The manifold solid `body` cut in two by `sheet` as it is (its faces joined edge to edge; it
+/// The closed solid `body` cut in two by `sheet` as it is (its faces joined edge to edge; it
 /// must cross the body to cut it), as [`split_body`] cuts it: the sheet's surfaces turned to
 /// agree with record face `face`'s (an index into `sheet_order`), the part behind that normal
 /// and the part in front. `None` when the sheet does not divide the body. Both operands are
@@ -502,7 +503,7 @@ fn by_closed_tool(
 ///
 /// # Errors
 /// - [`Error::Argument`]: `sheet` no sheet, or `body` itself, or `face` past its list;
-/// - [`Error::NotSolid`]: a body that is no manifold solid;
+/// - [`Error::NotSolid`]: a body that is no closed solid;
 /// - the kernel's errors.
 pub fn split_body_by_sheet(
     body: &Body,
@@ -524,7 +525,7 @@ pub fn split_body_by_sheet(
                     return Ok(Err(Error::Argument));
                 }
             }
-            both_sides(k, body, true, |k, flip| {
+            both_sides(k, body, |k, flip| {
                 let (mut copy, map) = brep_copy_mapped(k, &sheet.lock())?;
                 let Some([picked]) = copies_of(&map, &[picked], EntityRef::Face, |e| match e {
                     EntityRef::Face(f) => Some(f),

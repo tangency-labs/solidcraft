@@ -7634,6 +7634,72 @@ fn split_body_by_sketch_curves_that_do_not_join() {
     assert!(got.len() == 3 && got.iter().zip([6000.0, 6000.0, 12000.0]).all(|(a, b)| rel(*a, b) < 1e-9), "{got:?}");
 }
 
+/// A piece that touches itself along a line is cut like any other, in every pick order (#28993): the
+/// line at x = 8 touches the hole, and the corner of a path touches the line at y = 10. The block is
+/// 40 × 30 × 20 from the origin, with a hole of radius 4 through (12, 15).
+#[test]
+fn split_body_by_sketch_curves_cuts_a_piece_that_touches_itself() {
+    let block = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 20, "base": [12, 15, 0], "operation": "cut"}));
+        let sk = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        for (id, a, b) in [
+            ("x8", [8, 5], [8, 25]),
+            ("x20", [20, 5], [20, 25]),
+            ("x30", [30, 5], [30, 25]),
+            ("y10", [5, 10], [35, 10]),
+            ("rung", [20, 20], [5, 20]),
+            ("vee a", [20, 30], [28, 10]),
+            ("vee b", [28, 10], [36, 30]),
+        ] {
+            run(&mut s, "sketch.line", json!({"points": [a, b], "ids": [id]}));
+        }
+        run(&mut s, "sketch.circle.center", json!({"center": [32, 8], "radius": 4, "id": "ring"}));
+        for (id, center, radius) in [("beside the hole", [20, 15], 4), ("small", [12, 10], 1), ("round it", [12, 6], 5)] {
+            run(&mut s, "sketch.circle.center", json!({"center": center, "radius": radius, "id": id}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        (s, sk)
+    };
+    let check = |s: &Session, want: &[f64], what: &str| {
+        let got = volumes_of(s, "Block");
+        assert!(got.len() == want.len() && got.iter().zip(want).all(|(a, b)| rel(*a, *b) < 1e-9), "{what}: {got:?} against {want:?}");
+    };
+    let round = std::f64::consts::PI * 16.0 * 20.0;
+    for (curves, want) in [
+        // A ring beside a line that touches the hole.
+        (vec!["x8", "ring"], vec![round, 4800.0, 19200.0 - 2.0 * round]),
+        // A line that stops on another, across the piece that touches itself.
+        (vec!["x8", "rung", "x20"], vec![1600.0, 2400.0, 3200.0, 4800.0 - round, 12000.0]),
+        // A path whose corner touches a line: the piece outside the corner is in two.
+        (vec!["y10", "vee a", "vee b"], vec![3200.0, 3200.0, 8000.0, 9600.0 - round]),
+        // A ring that touches the hole.
+        (vec!["beside the hole", "x30"], vec![round, 6000.0, 18000.0 - 2.0 * round]),
+        // Two rings, one inside the other, that touch the hole and each other in one point.
+        (vec!["x30", "small", "round it"], vec![round / 16.0, 1.5 * round, 6000.0, 18000.0 - 41.0 / 16.0 * round]),
+    ] {
+        for turn in 0..curves.len() {
+            let mut curves = curves.clone();
+            curves.rotate_left(turn);
+            for _ in 0..curves.len() - 1 {
+                let (mut s, sk) = block();
+                run(&mut s, "solid.split_body", json!({"body": "Block", "sketch": sk, "curves": curves}));
+                check(&s, &want, &format!("{curves:?}"));
+                curves.reverse();
+            }
+        }
+    }
+    // One Split Body after another does the same.
+    let (mut s, sk) = block();
+    run(&mut s, "solid.split_body", json!({"body": "Block", "sketch": sk, "line": "x8"}));
+    let holed = ["Block", "Block (1)"]
+        .into_iter()
+        .find(|name| solidcraft_kernel::measure(&s.world_state().unwrap().body(name).unwrap().body).unwrap().volume > 5000.0);
+    run(&mut s, "solid.split_body", json!({"body": holed.unwrap(), "sketch": sk, "line": "ring"}));
+    check(&s, &[round, 4800.0, 19200.0 - 2.0 * round], "two splits");
+}
+
 /// Lines that do not join cut a U-shaped solid whose sides they leave in two parts, and a grid of
 /// more pieces than a split makes is refused (#28993).
 #[test]
