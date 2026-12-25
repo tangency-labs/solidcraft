@@ -950,6 +950,12 @@ fn another_round(a: &str, b: &str) -> bool {
     (a_core != b_core && a_stem == b_stem && a_core != a_stem && b_core != b_stem) || twin_blends(a_core, b_core)
 }
 
+/// Whether `a` and `b` name one side of an extrusion, or a piece of it, by two of its sketch lines (#35622).
+fn another_line(a: &str, b: &str) -> bool {
+    let feature = |n| crate::persistent_name::split_feature(n).filter(|(_, role)| role.starts_with("side:")).map(|(feature, _)| feature);
+    feature(a).is_some() && feature(a) == feature(b) && instance_suffix(a).1 == instance_suffix(b).1
+}
+
 /// Whether piece name `name` is the piece named `current`, written with other round names: told
 /// apart by as many faces, each the same or another name of it, and numbered alike.
 fn written_otherwise(current: &str, name: &str) -> bool {
@@ -976,15 +982,16 @@ fn inner_face(outside: &Named, fid: u64) -> Named {
 const MAX_TWINS: usize = 8;
 
 /// The other names of the pieces among faces named `names`, told apart from `named`: a piece of a
-/// face two rounds were joined into, or one told apart by such a face, is also written with each of
-/// that face's names. `bounds` (the faces around each) take those names too, so a stored name that
+/// face two rounds were joined into or of a side made from several lines, or one told apart by such
+/// a face, is also written with each of that face's names. `bounds` (the faces around each) take those names too, so a stored name that
 /// lists fewer faces still finds its piece. A name that is a face's own, or that two pieces would
 /// share, is left out.
 fn twin_pieces(named: &[Named], names: &[String], bounds: &mut [BTreeSet<String>]) -> Vec<Vec<String>> {
     let stem = crate::naming::strip_piece;
     let mut twins: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for x in named {
-        for twin in x.synonyms.iter().filter(|twin| another_round(&x.name, twin) && stem(twin) != stem(&x.name)) {
+        let another = |twin: &str| another_round(&x.name, twin) || another_line(&x.name, twin);
+        for twin in x.synonyms.iter().filter(|twin| another(twin) && stem(twin) != stem(&x.name)) {
             twins.entry(stem(&x.name)).or_default().insert(stem(twin));
         }
     }

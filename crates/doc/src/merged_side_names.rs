@@ -160,7 +160,7 @@ fn side_now(doc: &Document, st: &ModelState, feature: u64, was: &SideLine, at: V
 
 /// `name`, a face or an edge of `b` picked at `p`, with a side made from several sketch lines
 /// named by the one of them `p` lies on. Where a change to the sketch later parts the side, the
-/// name is that of the piece picked. Unchanged where that is not one line for certain.
+/// name is that of the piece picked: of the line nearest to `p`. Unchanged where two are as near.
 pub(crate) fn named_by_line_at(b: &ModelBody, name: &str, p: Vec3) -> String {
     if !name.contains(":side:") || name.contains('~') {
         return name.into();
@@ -181,8 +181,11 @@ fn line_at(b: &ModelBody, name: &str, p: Vec3) -> Option<String> {
     let FaceName { base: Base::Made { feature, role: Role::Side { profile: None, .. } }, suffixes, .. } = FaceName::parse(name).ok()? else {
         return None;
     };
+    // A piece of a side split since keeps the faces that tell it apart. One told apart by a number has no other name.
+    let stem = crate::naming::strip_piece(name);
+    let piece = name.strip_prefix(stem).filter(|_| matches!(suffixes.as_slice(), [] | [Suffix::Piece(Qualifier { tie: None, .. })]))?;
     let names = crate::naming::names(b);
-    let face = names.faces.iter().position(|n| n == name).filter(|f| suffixes.is_empty() && names.verified(*f))?;
+    let face = names.faces.iter().position(|n| n == name).filter(|f| names.verified(*f))?;
     let synonyms = names.info.get(face).map(|i| &i.synonyms).filter(|s| !s.is_empty())?;
     let mut body = b;
     let made = loop {
@@ -199,11 +202,21 @@ fn line_at(b: &ModelBody, name: &str, p: Vec3) -> Option<String> {
     let ss = made.before.sketch(sketch.0).filter(|ss| !ss.guessed_side_names)?;
     let prefix = format!("F{}:side:", feature.0);
     let at = ss.plane.to_local(p);
-    let under = |n: &&str| {
+    let reach = crate::name_lookup::pick_reach(b);
+    let off = |n: &str| {
         let curve = n.strip_prefix(&prefix).and_then(|id| ss.sketch.curves.iter().position(|c| c.id == id));
         let segs = curve.map(|k| ss.sketch.segs(k));
-        matches!(segs.as_deref(), Some([line @ Seg2::Line { .. }]) if line.distance_to(at) <= crate::name_lookup::pick_reach(b))
+        if let Some([line @ Seg2::Line { .. }]) = segs.as_deref() { Some(line.distance_to(at)).filter(|off| *off <= reach) } else { None }
     };
-    let mut lines = std::iter::once(name).chain(synonyms.iter().map(String::as_str)).filter(under);
-    lines.next().filter(|_| lines.next().is_none()).map(Into::into)
+    let lines = std::iter::once(stem).chain(synonyms.iter().map(String::as_str));
+    let mut lines: Vec<(f64, &str)> = lines.filter_map(|n| Some((off(n)?, n))).collect();
+    lines.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let line = match lines.as_slice() {
+        [(_, line)] => *line,
+        // A pick on the joint of two lines is on neither for certain.
+        [(near, line), (next, _), ..] if next - near > on_tolerance(b) => *line,
+        _ => return None,
+    };
+    let now = format!("{line}{piece}");
+    (now == name || synonyms.contains(&now)).then_some(now)
 }

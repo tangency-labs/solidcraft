@@ -171,7 +171,10 @@ fn a_pick_on_a_wall_of_0_70_0_that_is_gone_is_not_made_on_the_side_its_line_ends
 /// picked on, unwarned: the right one 405672.042, as above, the left one 405702.
 #[test]
 fn a_new_pick_on_a_merged_side_stays_on_its_piece_once_the_side_parts() {
-    for (x, line, want) in [(12.0, "F3:side:l1", 405672.042), (-12.0, "F3:side:l3", 405702.0)] {
+    // The joint of l1 and l2 is at x = 20/3. A pick 0.1 mm beside it is on the nearer line.
+    let (right, left) = (405672.042, 405702.0);
+    let picks = [(12.0, "F3:side:l1", right), (-12.0, "F3:side:l3", left), (6.767, "F3:side:l1", right), (6.567, "F3:side:l2", left)];
+    for (x, line, want) in picks {
         let mut s = Session::default();
         pocket_with_a_merged_side(&mut s, x);
         let offset = s.doc.features.last().unwrap();
@@ -201,6 +204,50 @@ fn a_new_pick_on_a_merged_side_stays_on_its_piece_once_the_side_parts() {
         let (volume, warnings) = volume_and_warnings(&mut s);
         assert!((volume - want).abs() < 5e-3 && warnings.len() == sharp, "{picks}: {volume} against {want}, {warnings:?}");
         assert!(warnings.iter().all(|told| told.contains("is still sharp because tangent_chain: false")), "{picks}: {warnings:?}");
+    }
+}
+
+/// #35622: a 90 x 68 x 6 plate with its long side drawn as two lines that meet at x = 0, 3.8e-8 mm off straight. A slot
+/// from x = -22 to -18, 10 deep, splits that side, and then its right corner moves up by 3, which parts it at x = 0:
+/// `6 * (90 * 68 - 4 * 10 - 45 * 3 / 2)` = 36075. A pick left of the slot is on the second line only, and one between
+/// slot and joint too: Offset Face by 1 adds `6 * 23` there, and `6 * (18 + 3) / 2` here, as the sloped side meets the
+/// moved one at x = -15. A round of 1 takes `(1 - pi / 4) * 23`. Right of the joint the piece picked is a whole side
+/// now, which is not what was picked: the feature is lost, and not made on another piece unsaid.
+#[test]
+fn a_new_pick_on_a_merged_side_split_by_a_cut_stays_on_its_piece_once_the_side_parts() {
+    let round = (1.0 - PI / 4.0) * 23.0;
+    for (x, face, line, before, want) in [
+        (-35.0, true, "F2:side:l2#[", 36618.0, Some(36213.0)),
+        (-10.0, true, "F2:side:l2#[", 36858.0, Some(36138.0)),
+        (35.0, true, "F2:side:l1#[", 36858.0, None),
+        (-35.0, false, "F2:side:l2#[", 36480.0 - round, Some(36075.0 - round)),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        let outline = json!([[45, -44], [0, -44.000000038], [-45, -44], [-45, 24], [0, 24], [45, 24]]);
+        run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+        run(&mut s, "sketch.line", json!({"points": [[0, -44.000000038], [0, 24]]}));
+        run(&mut s, "solid.extrude", json!({"profiles": "all", "distance": 6}));
+        run(&mut s, "solid.box", json!({"length": 4, "width": 20, "height": 20, "corner": [-22, -54, -5], "operation": "cut"}));
+        if face {
+            run(&mut s, "solid.offset_face", json!({"faces": [[x, -44, 3]], "distance": 1}));
+        } else {
+            run(&mut s, "solid.fillet", json!({"edges": [[x, -44, 0]], "radius": 1, "tangent_chain": false}));
+        }
+        let made = s.doc.features.last().unwrap();
+        let names = if face { &made.face_names } else { &made.edge_names };
+        assert!(names.len() == 1 && names[0].contains(line), "picked at {x}: {names:?}");
+        let (volume, warnings) = volume_and_warnings(&mut s);
+        assert!((volume - before).abs() < 2e-3 && warnings.is_empty(), "picked at {x}: {volume} against {before}, {warnings:?}");
+        run(&mut s, "sketch.move_point", json!({"sketch": "S", "point": "l1.start", "to": [45, -41]}));
+        if let Some(want) = want {
+            let (volume, warnings) = volume_and_warnings(&mut s);
+            assert!((volume - want).abs() < 2e-3 && warnings.is_empty(), "picked at {x}: {volume} against {want}, {warnings:?}");
+        } else {
+            let error = s.model.results.last().unwrap().error.clone().unwrap_or_default();
+            let volume = run(&mut s, "inspect.measure", json!({}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+            assert!(error.contains("no longer exists as it was picked") && (volume - 36075.0).abs() < 2e-3, "{volume}, {error}");
+        }
     }
 }
 
