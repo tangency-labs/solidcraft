@@ -1039,6 +1039,26 @@ fn an_outward_shell_of_a_loft_from_a_rounded_rectangle_to_a_circle_builds() {
     }
 }
 
+/// The opening ends in an inside corner, on the step's flat: the wall on that flat runs right up
+/// to the opening. It ended 5 mm short of it, with no warning, where the open face was pushed out
+/// before the cut. In section (xz) the solid is 40 × 10 + 20 × 10 = 600 mm², 30 mm long.
+///
+/// - Outside, 2 mm: the outer shape is 44 × 14 + 22 × 10 = 836 mm² in section, 34 mm long.
+/// - Both sides, 2 mm: the outer shape is 42 × 12 + 21 × 10 = 714 mm², 32 mm long, and the hollow
+///   38 × 8 + 19 × 10 = 494 mm², 28 mm long.
+#[test]
+fn a_shell_grown_outward_keeps_the_wall_beside_an_opening_in_an_inside_corner() {
+    for (direction, want) in [("outside", 836.0 * 34.0 - 600.0 * 30.0), ("both", 714.0 * 32.0 - 494.0 * 28.0)] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10}));
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 10], "length": 20, "width": 30, "height": 10, "operation": "join"}));
+        run(&mut s, "solid.shell", json!({"faces": [[20, 15, 15]], "thickness": 2, "direction": direction}));
+        sound(&s);
+        let got = volume(&s);
+        assert!((got - want).abs() < 1e-6 * want, "{direction}: volume {got}, want {want}");
+    }
+}
+
 /// #35649: every outward and two-sided shell of the hard lofts the case generator makes that
 /// this PR builds and main refused ("how far its neighbours extend to meet it has no certified
 /// bound"), and every outward or two-sided shell of the same bodies main already built, each
