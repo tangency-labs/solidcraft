@@ -43493,8 +43493,8 @@ fn added_between(low: [f64; 2], high: [f64; 2], r: f64) -> f64 {
 /// face that closes the part changes slope exactly at the edge's end. One end face continued
 /// over the whole end can leave the other wall, and 17 of these 49 pairs of ends were refused:
 /// every one with the lower end "0.5, 1" or the upper end "0.5, -0.5", and some with "0, 0.5"
-/// below. Such a round now ends on both faces, each continued to the line they meet in, and has the
-/// volume worked out by hand. The other 32 build as before: what each adds is the measured value of
+/// below. As a caller's last try such a round ends on both faces, each continued to the line they
+/// meet in, and has the volume worked out by hand. The other 32 build as before: what each adds is the measured value of
 /// a build without the split, which is up to 0.0036 off the one by hand where an end lies on one
 /// face continued.
 #[test]
@@ -43583,8 +43583,28 @@ fn a_round_on_an_inside_edge_ends_where_its_end_face_changes_slope() {
             let before = volume(&b);
             let e = nearest_edge(&b, [20.0, 0.0, 30.0]);
             let label = format!("below {low:?}, above {high:?}");
-            blend(&b, Blend::Round, &[e], &[2.0], &[], Corners::Filled)
+            // refused, the refusal counted and the part untouched, unless it is asked for
+            let counted = solidcore_ops::inside_end_refusals();
+            let made = blend(&b, Blend::Round, &[e], &[2.0], &[], Corners::Filled);
+            assert_eq!(made.is_err(), before_split.is_nan(), "{label}: {made:?}");
+            if made.is_err() {
+                assert!(solidcore_ops::inside_end_refusals() > counted, "{label}");
+                assert!((volume(&b) - before).abs() < 1e-9, "{label}: touched");
+                let last_try = BlendOptions {
+                    inside_ends: solidcore_ops::InsideEnds::OnBothFaces,
+                    ..BlendOptions::default()
+                };
+                blend_with(
+                    &b,
+                    Blend::Round,
+                    &[e],
+                    &[2.0],
+                    &[],
+                    Corners::Filled,
+                    last_try,
+                )
                 .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            }
             assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{label}");
             let got = volume(&b) - before;
             let want = if before_split.is_nan() {

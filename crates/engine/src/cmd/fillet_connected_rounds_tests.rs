@@ -2657,3 +2657,55 @@ fn a_round_on_an_inside_edge_that_builds_on_one_end_face_stays_on_it() {
     let added = volume(&mut s) - before;
     assert!((added - 6.697_26).abs() < 1e-5, "{added}");
 }
+
+/// #39124: a round the app builds by carrying the wall on past its edge, which the kernel alone
+/// refuses, is made that way still. The wall beside it, moved out by 1.1, then comes to
+/// 141,055.5318 mm³ as in 0.72.0; beside a round with a split end it came out 1.03 lighter.
+#[test]
+fn a_wall_moved_beside_a_round_carried_on_past_it_keeps_its_volume() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY", "offset":0, "name":"Plan"}));
+    run(&mut s, "sketch.line", json!({"points":[[0,0],[23.471,0],[51.78,-13.257],[51.78,40],[0,40]], "closed":true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch":"Plan", "profiles":"all", "distance":1200, "direction":"symmetric", "operation":"new", "body_name":"Block"}),
+    );
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[0,0,0], "x_dir":[1,0,0], "y_dir":[0,0,1]}, "name":"Side"}));
+    run(
+        &mut s,
+        "sketch.line",
+        json!({"points":[[-200,-111.7355],[23.471,0],[200,-88.2645],[200,57.424_477_852],[23.471,57.424_477_852],[-200,-54.311_022_148]], "closed":true}),
+    );
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Side", "profiles":"all", "distance":900, "direction":"symmetric", "operation":"intersect"}));
+    let measured = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    run(&mut s, "solid.fillet", json!({"edges":[[23.471,0,28.712_238_926]], "radius":1.541}));
+    let rounded = measured(&mut s);
+    assert!((rounded - 139_498.237_414).abs() < 1e-4, "{rounded}");
+    run(&mut s, "solid.offset_face", json!({"faces":[[11.7355,0,28.712_238_926]], "distance":1.1}));
+    let moved = measured(&mut s);
+    assert!((moved - 141_055.531_849).abs() < 1e-4, "{moved}");
+}
+
+/// #39124: the edge of `a_round_on_an_inside_edge_builds_where_both_end_faces_change_slope` with a
+/// radius that may be reduced. 0.72.0 reduces it to 0.008 there, so a saved design holds that round:
+/// it is not built at the 2 asked, which would add 1.08 mm³.
+#[test]
+fn a_reduced_round_on_an_inside_edge_stays_reduced() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY", "offset":0, "name":"Plan"}));
+    run(&mut s, "sketch.line", json!({"points":[[0,0],[20,0],[40,-12],[40,30],[0,30]], "closed":true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Plan", "profiles":"all", "distance":140, "operation":"new", "body_name":"Block"}));
+    run(&mut s, "sketch.create", json!({"plane":"XZ", "offset":0, "name":"Side"}));
+    run(&mut s, "sketch.line", json!({"points":[[0,-70],[20,-50],[40,-40],[40,-73],[20,-90],[0,-90]], "closed":true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Side", "profiles":"all", "distance":200, "direction":"symmetric", "operation":"intersect"}));
+    let before = volume(&mut s);
+    run(&mut s, "solid.fillet", json!({"edges":[[20,0,65]], "radius":2, "fit":"reduce"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let added = volume(&mut s) - before;
+    assert!(added.abs() < 0.01, "{added}");
+}

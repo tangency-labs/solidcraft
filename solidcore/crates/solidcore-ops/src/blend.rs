@@ -461,6 +461,34 @@ pub struct BlendOptions {
     /// the edges one at a time, a face carried on) refuse too. `false` (the default): refused,
     /// as before, and counted ([`square_wall_refusals`]).
     pub square_wall_runs: bool,
+    /// (tangency-labs/solidcraft#39124) How a round on an inside edge ends where two faces meet at
+    /// the edge's end. For a caller's own last try, once every other answer it has to the refusal
+    /// refuses too. [`InsideEnds::OnOneFace`] (the default): refused where one face cannot close
+    /// the end, as before, and counted ([`inside_end_refusals`]).
+    pub inside_ends: InsideEnds,
+}
+
+/// How a round on an inside edge ends where two faces meet at the edge's end
+/// ([`BlendOptions::inside_ends`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InsideEnds {
+    /// On one of them, continued over the whole end.
+    #[default]
+    OnOneFace,
+    /// As [`InsideEnds::OnOneFace`], and where that is refused, split along the line the two faces
+    /// meet in, each part on its own face.
+    OnBothFaces,
+}
+
+/// [`inside_end_refusals`].
+static INSIDE_END_REFUSALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many times a blend asked without [`InsideEnds::OnBothFaces`] came to a refusal the option
+/// may answer, on any thread of this process since it started, as [`square_wall_refusals`]: a
+/// caller whose blend was refused while this did not change has its last try's answer already.
+#[must_use]
+pub fn inside_end_refusals() -> u64 {
+    INSIDE_END_REFUSALS.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// [`square_wall_refusals`].
@@ -3968,7 +3996,9 @@ fn blend_impl_tried(
             return made;
         }
         // (not upstream, #39124) last, so that a round built any other way stays as it is
-        or_split_between_end_faces(body, order, edges, made, || every_way(SplitEnds::InsideToo))
+        or_split_between_end_faces(body, order, edges, options.inside_ends, made, || {
+            every_way(SplitEnds::InsideToo)
+        })
     });
     // (not upstream) an equal chamfer refused by all of that: the half-space it takes
     let made = match made {
@@ -4512,7 +4542,8 @@ enum InTurn {
 /// second try, after the first left a body whose pointer check failed; every blend inside that
 /// try (its turns, its pieces) is asked it too. That try leaves an inside round's End on one
 /// face. Only a round refused every other way ([`blend_impl_tried`]) is asked for `InsideToo`,
-/// once more ([`or_split_between_end_faces`]).
+/// once more ([`or_split_between_end_faces`]), and only for a caller's last try
+/// ([`BlendOptions::inside_ends`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SplitEnds {
     No,
@@ -4692,11 +4723,14 @@ fn blend_impl_in(
 /// (not upstream, tangency-labs/solidcraft#39124) `made`, a round's blend; where it was refused at
 /// an end one face cannot close ([`end_refused_on_one_face`]) and an edge of it ends between two
 /// faces ([`ends_between_two_faces`]), what `split` makes, the blend with such an end split along
-/// the line the two faces meet in. Where that does not build, the first refusal stands.
+/// the line the two faces meet in. Where that does not build, the first refusal stands. Only as a
+/// caller's last try (`ends`, [`BlendOptions::inside_ends`]): without it the refusal is counted
+/// ([`inside_end_refusals`]) and stands.
 fn or_split_between_end_faces(
     body: &Body,
     order: Option<&crate::Order>,
     edges: &[usize],
+    ends: InsideEnds,
     made: Result<Blended>,
     split: impl FnOnce() -> Result<Blended>,
 ) -> Result<Blended> {
@@ -4705,6 +4739,10 @@ fn or_split_between_end_faces(
         made => return made,
     };
     if !ends_between_two_faces(body, order, edges)? {
+        return Err(refused);
+    }
+    if ends == InsideEnds::OnOneFace {
+        INSIDE_END_REFUSALS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         return Err(refused);
     }
     let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
