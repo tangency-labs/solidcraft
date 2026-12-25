@@ -5,6 +5,7 @@ use solidcraft_ui_intent::form::Quantity;
 
 pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
     let through_point = offset_through_point(d).is_some();
+    let saved_axis = super::solid_sweep_has_saved_axis(d);
     Some(match &mut d.kind {
         Kind::Dome { height, spherical, reverse } => vec![
             Field::positive("height", "Height", height, "").with_quantity(Quantity::Length),
@@ -24,6 +25,27 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
                 Field::expr("wall", "Wall", wall, "").with_quantity(Quantity::Length).enabled(tube),
                 Field::choice("pp_op", "Operation", operation, &crate::dialogs_new_component::LABELS).reveals(&[super::targets::TARGETS]),
             ]
+        }
+        Kind::SolidSweep { motion, axis, distance, angle, pitch, operation } => {
+            let m = *motion;
+            // Saved direction is offered only by an edited sweep that has one.
+            let axes = &super::WORLD_AXES_OR_SAVED[..if saved_axis { super::SAVED_AXIS + 1 } else { super::SAVED_AXIS }];
+            // Only the rows the motion uses, so the card has room for its message.
+            let mut fields = vec![Field::choice("ss_motion", "Motion", motion, &super::SOLID_SWEEP_MOTION_LABELS)];
+            if m != 0 {
+                fields.push(Field::choice("ss_axis", if m == 1 { "Direction" } else { "Axis" }, axis, axes));
+            }
+            if m == 1 {
+                fields.push(Field::expr("ss_distance", "Distance", distance, "").with_quantity(Quantity::Length));
+            }
+            if m >= 2 {
+                fields.push(Field::expr("ss_angle", "Angle", angle, "").with_quantity(Quantity::Angle));
+            }
+            if m == 3 {
+                fields.push(Field::expr("ss_pitch", "Pitch", pitch, "").with_quantity(Quantity::Length));
+            }
+            fields.push(Field::choice("ss_op", "Operation", operation, &crate::dialogs_new_component::LABELS).reveals(&[super::targets::TARGETS]));
+            fields
         }
         Kind::Scale { factor, per_axis, factor_x, factor_y, factor_z } => {
             let separate = *per_axis;

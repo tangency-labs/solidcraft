@@ -14,6 +14,11 @@ fn volume_of(s: &Session, name: &str) -> f64 {
     solidcraft_kernel::measure(&b.body).unwrap().volume
 }
 
+/// How far apart two points are along x, y or z, the most of the three.
+fn apart(a: cad_values::Vec3, b: cad_values::Vec3) -> f64 {
+    (a.x - b.x).abs().max((a.y - b.y).abs()).max((a.z - b.z).abs())
+}
+
 /// A 60 x 40 x 10 plate, `Plate`, its top face at z = 10.
 fn plate() -> Session {
     let mut s = crate::session();
@@ -292,6 +297,54 @@ fn a_solid_sweep_makes_a_new_component_and_keeps_what_it_cut() {
         json!({"tool": "Mill", "motion": "slide", "direction": [1, 0, 0], "distance": 30, "operation": "cut", "targets": ["Plate"], "keep_removed": true}),
     );
     assert_eq!(s.model.state().bodies.len(), bodies + 1, "the slot's material is kept as a body");
+}
+
+/// `timeline.redefine` takes a sweep's direction, axis and point in its component's coordinates,
+/// the ones `timeline.inspect` returns: in a component turned a quarter turn about Z and moved,
+/// what is read and sent back keeps the sweep to the letter and where it stands, whichever
+/// component is active.
+#[test]
+fn a_sweep_in_a_turned_component_keeps_its_axis_when_read_and_sent_back() {
+    for active in [None, Some(0)] {
+        let mut s = crate::session();
+        run(&mut s, "component.create", json!({"name": "Fixture", "grounded": false}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Fixture:1", "translate": [100, 20, 0], "axis": [0, 0, 1], "angle": "90 deg"}));
+        run(&mut s, "solid.sphere", json!({"center": [10, 5, 5], "radius": 2, "body_name": "Ball"}));
+        let slide = json!({"tool": "Ball", "motion": "slide", "direction": [-1, 0, 0], "distance": 30, "body_name": "Slid"});
+        let turn = json!({"tool": "Ball", "motion": "turn", "axis": [0, 0, 1], "origin": [50, 0, 0], "angle": "30 deg", "body_name": "Turned"});
+        let made: Vec<_> = [slide, turn].map(|p| (run(&mut s, "solid.solid_sweep", p.clone())["feature"].as_u64().unwrap(), p)).into();
+        if let Some(component) = active {
+            run(&mut s, "component.activate", json!({"component": component}));
+        }
+        let middle = |s: &Session, name: &str| {
+            let world = s.world_state().unwrap();
+            let b = world.bodies.iter().find(|b| b.name == name).unwrap_or_else(|| panic!("no body {name}"));
+            solidcraft_kernel::measure(&b.body).unwrap().centroid
+        };
+        let before = (middle(&s, "Slid"), middle(&s, "Turned"));
+        // A new sweep is given in the world: the ball's middle half way along is 15 back along x.
+        assert!((before.0.x + 5.0).abs() < 1e-6 && (before.0.y - 5.0).abs() < 1e-6, "{:?}", before.0);
+        for (id, mut params) in made {
+            let read = |s: &mut Session| run(s, "timeline.inspect", json!({"feature": id}))["definition"].clone();
+            let was = read(&mut s);
+            assert!(was["axis"].is_array() && was["origin"].is_array(), "{was}");
+            if params["motion"] == json!("slide") {
+                params["direction"] = was["axis"].clone();
+            } else {
+                params["axis"] = was["axis"].clone();
+                params["origin"] = was["origin"].clone();
+            }
+            run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.solid_sweep", "params": params}));
+            let now = read(&mut s);
+            assert_eq!(now["axis"], was["axis"], "{active:?}: {params}");
+            // A slide has no point on an axis.
+            if params["motion"] == json!("turn") {
+                assert_eq!(now["origin"], was["origin"], "{active:?}: {params}");
+            }
+        }
+        let after = (middle(&s, "Slid"), middle(&s, "Turned"));
+        assert!(apart(after.0, before.0) < 1e-6 && apart(after.1, before.1) < 1e-6, "{active:?}: {before:?} {after:?}");
+    }
 }
 
 /// A torus along a path of one line keeps what its hole passes over: 3 / 1 along 9, longer than it

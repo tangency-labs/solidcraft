@@ -32,6 +32,7 @@ fn offers(d: &Dialog) -> bool {
         | Kind::Sweep { .. }
         | Kind::Loft { .. }
         | Kind::Pipe { .. }
+        | Kind::SolidSweep { .. }
         | Kind::BoundaryFill { .. }
         | Kind::Surface(Surf::Thicken { .. }) => true,
         Kind::Primitive { cmd, .. } => primitive_offers(cmd),
@@ -49,6 +50,7 @@ fn chosen(d: &Dialog) -> bool {
                 | Kind::Loft { operation: NEW_COMPONENT, .. }
                 | Kind::Primitive { operation: NEW_COMPONENT, .. }
                 | Kind::Pipe { operation: NEW_COMPONENT, .. }
+                | Kind::SolidSweep { operation: NEW_COMPONENT, .. }
                 | Kind::BoundaryFill { operation: NEW_COMPONENT, .. }
                 | Kind::Surface(Surf::Thicken { operation: NEW_COMPONENT, .. })
         )
@@ -69,6 +71,7 @@ pub(crate) fn seed_edit(app: &SolveApp, d: &mut Dialog, feature: u64) {
     | Kind::Loft { operation, .. }
     | Kind::Primitive { operation, .. }
     | Kind::Pipe { operation, .. }
+    | Kind::SolidSweep { operation, .. }
     | Kind::BoundaryFill { operation, .. }
     | Kind::Surface(Surf::Thicken { operation, .. })) = &mut d.kind
     else {

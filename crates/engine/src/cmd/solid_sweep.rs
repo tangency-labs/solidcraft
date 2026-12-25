@@ -38,6 +38,7 @@ take part in a join, cut or intersect)",
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("solid.solid_sweep", "Solid Sweep", crate::checked!("solid.solid_sweep", solid_sweep))
     .begins_edit()
+    .at("SOLID", "CREATE")
     .icon("sweep")
     .contract(&SOLID_SWEEP_CONTRACT)
     .output(output_schema_for::<FeatureResult>)
