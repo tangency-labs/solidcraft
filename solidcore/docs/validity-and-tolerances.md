@@ -245,7 +245,10 @@ The gaps themselves are measured, not enclosed. `calc_max_edge_face_gap`
 (`topology/edgeuse/p1.rs`) takes the largest of 20 samples of the distance from C to the face's
 surface (`GapFunction::crv_srf`, `heal/gap.rs`); a vertex/face gap is the distance from the vertex to
 its projection on the surface (`topology/vertexuse.rs`, `calc_vertex_face_gap`). The pcurve does not
-enter the edge/face gap: the labelled "Edge/UVTrimCurve" and "UVTrimCurve/Vertex" tests of
+enter the measured edge/face gap; a check only takes it where that gap is over the tolerance on a
+B-spline face, since a drop stops within `1e-12 (1 + |P|)` of its foot, 1e-6 mm at 1 km from the
+origin: the face's points on the pcurve then bound the same 20 samples (`edge_face_gap_from_trim`,
+`assert_valid/brep.rs`). The labelled "Edge/UVTrimCurve" and "UVTrimCurve/Vertex" tests of
 upstream's tolerance list (tests 5 to 7) are not evaluated, and `EdgeFaceTrimCurveGap` has no caller.
 
 ## 6. Seams, poles and closed surfaces
