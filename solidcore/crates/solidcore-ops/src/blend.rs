@@ -80,7 +80,7 @@ use solidcore::blend::fillet_executive::session::{
 use solidcore::blend::fillet_executive::FilletLaw;
 use solidcore::blend::fillet_geom::p1::{FilletCornerType, FilletErrorType};
 pub use solidcore::blend::fillet_law::RoundSection;
-use solidcore::blend::fillet_law::{ProofWork, RunOn};
+use solidcore::blend::fillet_law::{PastFit, ProofWork, RunOn};
 use solidcore::blend::fillet_section::section::GN_THUMBWEIGHT_EQUAL_AREA;
 use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
@@ -12785,12 +12785,13 @@ pub fn fillet_variable_chain_from_section(
     radii: &[f64],
     section: RoundSection,
 ) -> Result<()> {
-    law_corners_or_as_before(body, || {
-        fillet_variable_chain_once(body, edges, start, degree, knots, radii, section)
+    fitted_or_straight_past(body, |past_fit| {
+        fillet_variable_chain_once(body, edges, start, degree, knots, radii, section, past_fit)
     })
 }
 
 /// [`fillet_variable_chain_from_section`]'s one attempt.
+#[allow(clippy::too_many_arguments)] // [`fillet_variable_chain_from_section`]'s
 fn fillet_variable_chain_once(
     body: &Body,
     edges: &[usize],
@@ -12799,6 +12800,7 @@ fn fillet_variable_chain_once(
     knots: &[f64],
     radii: &[f64],
     section: RoundSection,
+    past_fit: &PastFit,
 ) -> Result<()> {
     let contract = Contract::Closed;
     if !law_ok(degree, knots, radii) || edges.is_empty() {
@@ -12851,6 +12853,7 @@ fn fillet_variable_chain_once(
                             law.with_section(section)
                                 .with_run_on(run_on)
                                 .with_proof_work(work)
+                                .with_past_fit(past_fit)
                         })
                         .collect();
                     let expect = blend_expect(k, b, contract)?;
@@ -12965,11 +12968,41 @@ fn fillet_variable_impl(
     contract: Contract,
     section: RoundSection,
 ) -> Result<()> {
-    law_corners_or_as_before(body, || {
+    fitted_or_straight_past(body, |past_fit| {
         fillet_variable_once(
-            body, order, edge, start, degree, knots, radii, contract, section,
+            body, order, edge, start, degree, knots, radii, contract, section, past_fit,
         )
     })
+}
+
+/// COMPROMISE: `attempt` ([`law_corners_or_as_before`]) with the laws going on past their fit along
+/// the edge as its last piece's polynomial does, and where that failed and a law ran away there, to
+/// no radius at all ([`PastFit::ran_away`]), `attempt` again with them going on straight (a rim cut
+/// by a notch, solidcraft#38863). Straight only second: how far the radius runs out also sets how
+/// far the faces are run on, and some rounds build only as before (a disc with a side cut off). Both
+/// refused, the first refusal stands. A cancellation, a fuel limit or a body changed meanwhile ends
+/// it at once.
+fn fitted_or_straight_past<T>(body: &Body, attempt: impl Fn(&PastFit) -> Result<T>) -> Result<T> {
+    let stops = |e: &Error| {
+        matches!(
+            e,
+            Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+        )
+    };
+    let fitted = PastFit::default();
+    // the body as the attempt finds it ([`law_corners_or_as_before`])
+    let edits = body.edits_now();
+    let first = match law_corners_or_as_before(body, || attempt(&fitted)) {
+        Err(e) if !stops(&e) && fitted.ran_away() => e,
+        made => return made,
+    };
+    let straight = PastFit::straight();
+    match crate::body::expecting_unchanged(body, edits, || {
+        law_corners_or_as_before(body, || attempt(&straight))
+    }) {
+        Err(e) if !stops(&e) => Err(first),
+        made => made,
+    }
 }
 
 /// COMPROMISE: `attempt`, and where it failed after a round was split at a corner of its
@@ -13010,6 +13043,7 @@ fn fillet_variable_once(
     radii: &[f64],
     contract: Contract,
     section: RoundSection,
+    past_fit: &PastFit,
 ) -> Result<()> {
     if !law_ok(degree, knots, radii) {
         return Err(Error::Argument);
@@ -13062,7 +13096,8 @@ fn fillet_variable_once(
                     let law = FilletLaw::of_radii(degree, knots, radii, reversed)?
                         .with_section(section)
                         .with_run_on(run_on)
-                        .with_proof_work(work);
+                        .with_proof_work(work)
+                        .with_past_fit(past_fit);
                     // A seam splits the representation, not the requested round. Give every
                     // continuation its share of one law, rather than ending a variable round
                     // at the seam or repeating the whole law on each piece.
@@ -13127,7 +13162,8 @@ fn fillet_variable_once(
                                 let law = law
                                     .with_section(section)
                                     .with_run_on(run_on)
-                                    .with_proof_work(work);
+                                    .with_proof_work(work)
+                                    .with_past_fit(past_fit);
                                 if cornered {
                                     law.keeping_parameter()
                                 } else {
