@@ -398,16 +398,38 @@ fn shown_rims(app: &SolveApp) -> Vec<(Vec3, Vec3)> {
     }
 }
 
-/// How many woken points a dialog remembers (the oldest are forgotten first).
+/// How many woken points a dialog remembers besides the picked ones (the oldest are forgotten
+/// first).
 const REMEMBERED: usize = 256;
 
-/// Remember points woken by `item`, for [`snapped`].
+/// Remember points woken by `item`, for [`snapped`]. A point the dialog holds as a pick stays,
+/// however many others wake after it: the pick is only its place, and without the item that woke
+/// it an edge's middle would be sent as a vertex, which is the nearest corner.
 fn remember(app: &mut SolveApp, item: &Sel, points: &[SnapPoint]) {
     let seen = &mut app.viewport.snapped;
     seen.retain(|(_, p)| !points.iter().any(|q| q.at == p.at));
     seen.extend(points.iter().map(|p| (item.clone(), p.clone())));
-    let over = seen.len().saturating_sub(REMEMBERED);
-    seen.drain(..over);
+    if seen.len() <= REMEMBERED {
+        return;
+    }
+    let picks: Vec<Vec3> = app
+        .dialog
+        .iter()
+        .flat_map(|d| &d.inputs)
+        .flat_map(|i| &i.items)
+        .filter_map(|s| match s {
+            Sel::Vertex { point, .. } => Some(*point),
+            _ => None,
+        })
+        .collect();
+    // The picks don't count: a field that holds more of them than this still remembers the points
+    // just woken, which the next click can take.
+    let mut over = seen.iter().filter(|(_, p)| !picks.contains(&p.at)).count().saturating_sub(REMEMBERED);
+    seen.retain(|(_, p)| {
+        let forget = over > 0 && !picks.contains(&p.at);
+        over -= usize::from(forget);
+        !forget
+    });
 }
 
 /// The snap point picked at `at` while this dialog was open, and the item that woke it.
