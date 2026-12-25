@@ -625,7 +625,7 @@ fn curves(flat: View, n_edges: usize) -> Res<(Vec<(b::Curve, Option<b::Curve>, [
                 lines += 1;
                 // The C side maps a line's trims onto the line's STEP parameter, the record's.
                 // Its second point lies as far on as the edge needs to keep its direction: one
-                // direction from the first, and further only on a part several metres across.
+                // direction from the first, and further only where rounding would move the edge's end.
                 let n = cad_geom::forms::line_reach(o, d, r);
                 (
                     b::Curve::Line { start: o, end: [o[0] + d[0] * n, o[1] + d[1] * n, o[2] + d[2] * n] },

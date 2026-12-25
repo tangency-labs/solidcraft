@@ -261,7 +261,7 @@ mod native_tests {
                 let seam = record.edges.iter().find(|e| matches!(e.curve, b::Curve::Line { .. })).unwrap();
                 let b::Curve::Line { start, end } = seam.curve else { panic!("{:?}", seam.curve) };
                 let step = Vec3::from(end).dist(Vec3::from(start));
-                assert!((seam.interval[1] - seam.interval[0]).abs() * step - height < 1e-9 * height, "{step} {:?}", seam.interval);
+                assert!(((seam.interval[1] - seam.interval[0]).abs() * step - height).abs() < 1e-9 * height, "{step} {:?}", seam.interval);
                 if height < 100.0 {
                     assert!((step - 1.0).abs() < 1e-12, "{step}");
                 }
