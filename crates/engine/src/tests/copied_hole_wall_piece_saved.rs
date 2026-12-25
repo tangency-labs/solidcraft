@@ -416,6 +416,26 @@ fn a_pull_and_a_sketch_on_a_merged_side_stay_on_the_piece_picked() {
     }
 }
 
+/// #35622: the plate of two lines that meet at x = 10, 3.8e-8 mm off straight, mirrored at its left side and joined to
+/// its copy. Which line is under a point of the long side can't be told any more, and a change to the sketch can part
+/// the side there: an attached sketch is refused, and one with a fixed plane is not.
+#[test]
+fn a_sketch_on_a_merged_side_joined_to_its_mirrored_copy_is_refused_unless_fixed() {
+    let joint = -44.000000038;
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    let outline = json!([[45, -44], [10, joint], [-45, -44], [-45, 24], [10, 24], [45, 24]]);
+    run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+    run(&mut s, "sketch.line", json!({"points": [[10, joint], [10, 24]]}));
+    run(&mut s, "solid.extrude", json!({"profiles": "all", "distance": 6}));
+    run(&mut s, "solid.mirror", json!({"bodies": ["Body1"], "plane": {"origin": [-45, 0, 0], "normal": [1, 0, 0]}, "combine": true}));
+    for x in [30.0, -30.0, -120.0] {
+        let refused = s.execute("sketch.create", &json!({"plane": {"face": [x, -44, 3]}})).unwrap_err().to_string();
+        assert!(refused.contains("can't keep an attachment"), "picked at {x}: {refused}");
+    }
+    run(&mut s, "sketch.create", json!({"plane": {"face": [30, -44, 3], "fixed": true}}));
+}
+
 /// #35622: a 90 x 68 x 6 plate with its long side drawn as two lines that meet at x = 0, 3.8e-8 mm off straight. A slot
 /// from x = -22 to -18, 10 deep, splits that side, and then its right corner moves up by 3, which parts it at x = 0:
 /// `6 * (90 * 68 - 4 * 10 - 45 * 3 / 2)` = 36075. A pick left of the slot is on the second line only, and one between
