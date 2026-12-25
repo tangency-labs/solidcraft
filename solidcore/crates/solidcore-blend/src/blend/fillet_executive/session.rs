@@ -530,6 +530,18 @@ enum ChamferMeasure {
     AsBefore,
 }
 
+/// Whether a round that meets no other may roll over a smooth far edge where its ball touches
+/// the face beside it past that face's end (`tangent_rollover::sides_wholly_off`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PastWalls {
+    /// It may, and none has.
+    Allowed,
+    /// A side of a round has.
+    Taken,
+    /// It may not ([`FilletSession::withhold_rolls_past_walls`]).
+    Withheld,
+}
+
 /// Owned objects and the target borrowed by the executive.
 #[derive(Debug)]
 struct SessionObjects<'target> {
@@ -585,6 +597,8 @@ struct SessionObjects<'target> {
     /// Not upstream (#10876): note the blend corner's Roll-over corners the corners step
     /// refuses ([`FilletSession::set_roll_over_classify`]).
     roll_over_classify: bool,
+    /// Not upstream: see [`PastWalls`].
+    past_walls: PastWalls,
     /// Not upstream (#10876): the Roll-over corners noted.
     roll_overs: Vec<crate::blend::blend_corner::rollover::RollOver>,
     /// Not upstream (#10876): the session is the Roll-over's second pass
@@ -2413,6 +2427,7 @@ impl<'target> FilletSession<'target> {
                 turns: crate::blend::blend_corner::TurnChoice::Mitre,
                 edge_turns: Vec::new(),
                 roll_over_classify: false,
+                past_walls: PastWalls::Allowed,
                 roll_overs: Vec::new(),
                 roll_over_ends: Vec::new(),
                 rolled_ends_unbuilt: Vec::new(),
@@ -4232,6 +4247,23 @@ impl<'target> FilletSession<'target> {
     /// passes. Off by default. Set it before [`Self::create_corners`].
     pub fn set_roll_over_classify(&mut self, classify: bool) {
         self.objects.roll_over_classify = classify;
+    }
+
+    /// Not upstream (SolidCraft #37515): no round or chamfer rolls over a smooth far edge
+    /// where its ball touches the face beside it past that face's end. For the caller whose
+    /// blend failed after one did ([`Self::rolled_past_a_wall`]), to build it again without
+    /// and be refused as such a blend is, naming the size that fits. Set it before
+    /// [`Self::create_corners`], which rolls the rounds over.
+    pub fn withhold_rolls_past_walls(&mut self) {
+        self.objects.past_walls = PastWalls::Withheld;
+    }
+
+    /// Whether [`Self::create_corners`] rolled a side of a round or chamfer over a smooth far
+    /// edge only because its ball was read past the end of the face beside it
+    /// ([`Self::withhold_rolls_past_walls`]).
+    #[must_use]
+    pub fn rolled_past_a_wall(&self) -> bool {
+        self.objects.past_walls == PastWalls::Taken
     }
 
     /// Not upstream (#16404): the point of the first vertex where the corners step found a
