@@ -3441,6 +3441,18 @@ impl Kernel {
         (out, left_short.load(Ordering::Relaxed))
     }
 
+    /// Whether this kernel runs a refused round's second try ([`Self::with_trace_ends_closed`]).
+    #[must_use]
+    pub fn trace_ends_closed(&self) -> bool {
+        self.caches.trace_ends.closed
+    }
+
+    /// Notes for [`Self::with_trace_ends_closed`]'s caller that something was left as traced
+    /// which the second try does: there, a round's corner whose tolerance was not grown.
+    pub fn note_left_short(&self) {
+        self.caches.trace_ends.note_left_short();
+    }
+
     /// How this kernel's intersections read a contact that could be a touching line or a
     /// narrow coincident strip, and where they note what they read ([`ContactReadings`]).
     #[must_use]

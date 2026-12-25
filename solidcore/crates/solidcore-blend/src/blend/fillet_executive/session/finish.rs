@@ -783,6 +783,7 @@ impl FilletFinishAccess<FilletObject> for FinishAccess<'_, '_> {
         }
         let before = p1::edges(self.0.target, None)?;
         let vertices_before = std::mem::take(&mut self.0.vertices_before);
+        let past_a_foot = self.0.corners.iter().any(|c| !c.foot_ends.is_empty());
         // The cleanup's face and edge merges notify through the session's store, so the
         // survivors keep the attributes of the objects merged into them.
         let result = self.with_target_env(k, |k, target, env| {
@@ -813,8 +814,13 @@ impl FilletFinishAccess<FilletObject> for FinishAccess<'_, '_> {
                     joined.extend(crate::topology::edge::other_vertex(target, e, Some(v))?);
                 }
             }
+            // (#36057) but only at an end past a foot round, and where the round is refused
+            // without: grown, a corner moves the edges of the rounds and shells made after it
+            let grow = past_a_foot || k.trace_ends_closed();
             for v in joined {
-                crate::topology::vertex::cover_ends_and_faces(k, target, v)?;
+                if crate::topology::vertex::cover_ends_and_faces(k, target, v, grow)? && !grow {
+                    k.note_left_short();
+                }
             }
             Ok(())
         });
