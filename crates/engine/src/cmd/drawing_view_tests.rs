@@ -4764,6 +4764,45 @@ fn a_mesh_body_is_drawn_uncut_and_said_so() {
     let cut = section_of(&mut s, front, SectionKind::Full, &[[50.0, -10.0], [50.0, 70.0]], ArrowSide::Right);
     let (set, ..) = drawn_lines(&s, cut);
     assert_eq!((set.bodies.len(), set.uncut.as_deref()), (2, Some("1 mesh body is drawn uncut: a mesh has no faces to cut")));
+    let mesh = set.bodies.iter().find(|part| set.body(part).unwrap().body.is_mesh()).unwrap();
+    let drawing = s.drawing("test").unwrap();
+    let scene = crate::drawing_scene::build(&s, drawing, drawing.sheets[0].id).unwrap();
+    let view = scene.views.iter().find(|v| v.view == cut).unwrap();
+    let parts = view.uncut_bodies.as_deref().unwrap();
+    assert_eq!((parts.count, &parts.names), (1, &mesh.body));
+    let why = view.why.as_deref().unwrap();
+    assert!(why.contains("a mesh has no faces to cut") && why.contains(&mesh.body), "{why}");
+    assert!(scene.views.iter().filter(|v| v.view != cut).all(|v| v.uncut_bodies.is_none()));
+}
+
+/// A detail round the cut block leaves out the uncut mesh above it. A detail
+/// around the mesh corner keeps the warning, counting the two edges only once.
+#[test]
+fn a_section_detail_reports_only_the_uncut_parts_in_its_window() {
+    use solidcraft_doc::drawing::cutting_line::{ArrowSide, SectionKind};
+    use solidcraft_geom::PlaneGeom;
+    let mut s = block();
+    with_mesh_cube(&mut s, [60.0, 10.0, 30.0], "section-detail");
+    let (mut s, [front, ..]) = three_views_of(s);
+    let cut = section_of(&mut s, front, SectionKind::Full, &[[50.0, -10.0], [50.0, 70.0]], ArrowSide::Right);
+    let basis = s.drawing("test").unwrap().resolve_view(cut).unwrap().basis;
+    let mut detail = |corner: Vec3, x: f64| {
+        let centre = basis.to_local(corner);
+        let boundary = json!({"circle": {"centre": [centre.x, centre.y], "radius": 6.0}});
+        let params = json!({"parent": ids::encode(cut), "boundary": boundary, "place": {"at": [x, 100.0]}});
+        ids::decode(run(&mut s, "drawing.view.detail", params)["view"].as_str().unwrap()).unwrap()
+    };
+    let block = detail(Vec3::new(50.0, 0.0, 20.0), 260.0);
+    let mesh = detail(Vec3::new(60.0, 10.0, 30.0), 320.0);
+    let drawing = s.drawing("test").unwrap();
+    let scene = crate::drawing_scene::build(&s, drawing, drawing.sheets[0].id).unwrap();
+    let view = |id| scene.views.iter().find(|v| v.view == id).unwrap();
+    assert_eq!(view(block).status, crate::drawing_scene::Status::Drawn);
+    assert!(view(block).uncut_bodies.is_none() && !view(block).why.as_deref().unwrap_or_default().contains("uncut"));
+    let parent = view(cut).uncut_bodies.as_deref().unwrap();
+    assert_eq!(parent.count, 1);
+    assert_eq!(view(mesh).uncut_bodies.as_deref(), Some(parent));
+    assert!(view(mesh).why.as_deref().unwrap().contains("1 mesh body is drawn uncut"));
 }
 
 /// A line that keeps none of the parts gives the placeholder, and says why.

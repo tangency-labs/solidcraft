@@ -1265,6 +1265,7 @@ fn a_view_the_sheet_refuses_names_the_line() {
         items: vec![Some((0, Source::Edge { edge: 2, tangent: false })), Some((0, Source::Edge { edge: 5, tangent: false }))],
     };
     let drawn = Drawn {
+        uncut_bodies: None,
         hatches: Vec::new(),
         group: Some(Arc::new(Group { object: 7, kind: ObjectKind::View, items })),
         status: Status::Drawn,
@@ -3061,6 +3062,7 @@ fn a_view_past_the_sheets_records_leaves_out_only_itself() {
         let path = (0..n).map(|i| Seg2::Line { a: Vec2::new(i as f64 * 1e-3, 0.0), b: Vec2::new((i + 1) as f64 * 1e-3, 0.0) }).collect();
         let items = vec![Item::Stroke { path, closed: false, width_mm: 0.5, pattern: None }];
         Drawn {
+            uncut_bodies: None,
             hatches: Vec::new(),
             group: Some(Arc::new(Group { object: n as u64, kind: ObjectKind::View, items })),
             status: Status::Drawn,
@@ -3466,6 +3468,7 @@ fn a_views_box_is_what_it_draws() {
     let moved_to = [105.0, 107.0];
     for (items, min, max) in [(vec![], [70.0, 80.0], [130.0, 120.0]), (vec![fill], moved, moved_to), (vec![picture], moved, moved_to)] {
         let drawn = Drawn {
+            uncut_bodies: None,
             hatches: Vec::new(),
             group: Some(Arc::new(Group { object: 7, kind: ObjectKind::View, items })),
             status: Status::Drawn,
@@ -3721,6 +3724,7 @@ fn overfill(s: &mut Session, view: u64) -> Drawn {
     std::mem::replace(
         &mut entry.drawn,
         Drawn {
+            uncut_bodies: None,
             group: Some(Arc::new(group)),
             status: Status::Drawn,
             stats: None,
@@ -4096,6 +4100,7 @@ fn a_dimension_past_the_scenes_limits_is_left_out_and_says_why() {
     let record = sheet_of(&d, sheet).unwrap();
     let group = |items| Group { object: front, kind: ObjectKind::View, items };
     let view = Drawn {
+        uncut_bodies: None,
         hatches: Vec::new(),
         group: Some(Arc::new(group(Vec::new()))),
         status: Status::Drawn,
@@ -4152,6 +4157,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
     let frame = ViewFrame::new(Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap();
     let centre = |i: usize| Vec2::new(2.0 + 2.0 * (i % 39) as f64, 2.0 + 2.0 * (i / 39) as f64);
     let view = |id, items| Drawn {
+        uncut_bodies: None,
         group: Some(Arc::new(Group { object: id, kind: ObjectKind::View, items })),
         status: Status::Drawn,
         stats: None,
@@ -4277,6 +4283,7 @@ fn dimensions_share_one_font_table_and_one_left_out_adds_nothing() {
     };
     let frame = ViewFrame::new(cad_values::Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap();
     let view = Drawn {
+        uncut_bodies: None,
         hatches: Vec::new(),
         group: Some(Arc::new(Group { object: front, kind: ObjectKind::View, items: Vec::new() })),
         status: Status::Drawn,
@@ -6537,7 +6544,7 @@ fn centre_annotations_follow_accepted_jobs_and_ignore_cancelled_or_reordered_res
         let draw_front = |s: &mut Session| {
             let (d, views, state) = drawable(s).unwrap();
             let (_, view, _) = views.into_iter().find(|(id, ..)| *id == front).unwrap();
-            Job(Work::View(job_for(s, &d, front, view, state, Vec::new()))).run()
+            Job(Work::View(Box::new(job_for(s, &d, front, view, state, Vec::new())))).run()
         };
         let earlier = draw_front(&mut s);
         run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"scale": "1:4"}}));
@@ -8343,6 +8350,7 @@ fn a_views_sketch_holding_anything_but_strokes_is_refused_and_says_why() {
     let frame = ViewFrame::new(cad_values::Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap();
     let group = Some(Arc::new(Group { object: front, kind: ObjectKind::View, items: Vec::new() }));
     let view = Drawn {
+        uncut_bodies: None,
         group,
         status: Status::Drawn,
         stats: None,
@@ -8521,6 +8529,7 @@ fn sheet_sketch_assembly_budget_names_only_the_excluded_sketch_and_can_recover()
     let lines = record.border.as_ref().unwrap().layout(&record.sheet).unwrap().paper(sheet);
     let left = MAX_RECORDS - lines.iter().map(Group::records).sum::<usize>();
     let view = Drawn {
+        uncut_bodies: None,
         hatches: Vec::new(),
         group: Some(Arc::new(group(10, ObjectKind::View, left - 12))),
         status: Status::Drawn,
@@ -11838,6 +11847,7 @@ fn assemble_compacts_real_views_only_when_sheet_exceeds_record_limit() {
             (0..segs).map(|i| Seg2::Line { a: Vec2::new(i as f64 * 1e-3, 0.0), b: Vec2::new((i + 1) as f64 * 1e-3, 0.0) }).collect();
         let group = Group { object: id, kind: ObjectKind::View, items: vec![Item::Stroke { path, closed: false, width_mm: 0.5, pattern: None }] };
         Drawn {
+            uncut_bodies: None,
             group: Some(Arc::new(group)),
             status: Status::Drawn,
             stats: None,
@@ -11906,6 +11916,7 @@ fn a_flat_views_perforation_gives_way_to_the_sheets_other_views() {
     let d = s.drawing("test").unwrap().clone();
     let record = Sheet { title_block: None, ..(**d.sheets.iter().find(|x| x.id == sheet).unwrap()).clone() };
     let view = |id: u64, items: Vec<Item>, holes: Holes| Drawn {
+        uncut_bodies: None,
         group: Some(Arc::new(Group { object: id, kind: ObjectKind::View, items })),
         status: Status::Drawn,
         stats: None,

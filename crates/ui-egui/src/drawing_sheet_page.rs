@@ -1245,7 +1245,12 @@ fn view_states(
     let mut said = Vec::new();
     for state in views {
         let out_of_date = stale.contains(&state.view);
-        let words = words(&state.status, out_of_date);
+        let mut words = words(&state.status, out_of_date);
+        if let Status::Drawn = &state.status
+            && let Some(parts) = &state.uncut_bodies
+        {
+            words.push(tr!("ui.sheet_page.uncut_warning", count = &parts.count.to_string(), names = &parts.names));
+        }
         let colour = match &state.status {
             Status::Drawn => t.warning,
             Status::Placeholder(_) => t.text_dim,
@@ -1262,6 +1267,18 @@ fn view_states(
             continue;
         }
         let r = at.rect(&object.boundary_mm.unwrap_or(object.bounds_mm));
+        if matches!(state.status, Status::Drawn) && !out_of_date {
+            // The section is current. Keep the warning above its title, without D26's
+            // dashed Needs update outline. A cutting-line label has a boundary of its own.
+            if r.intersects(painter.clip_rect()) {
+                let mut visible = r.intersect(painter.clip_rect());
+                for label in objects.iter().filter(|o| o.kind == ObjectKind::ViewLabel && o.object == state.view && o.boundary_mm.is_none()) {
+                    visible.min.y = visible.min.y.min(at.rect(&label.bounds_mm).top() - t.space_4);
+                }
+                said.push((visible, words.join(" · "), colour, state.view));
+            }
+            continue;
+        }
         let stroke = Stroke::new(t.space_2 * 0.75, colour);
         let corners = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
         match &state.status {
@@ -1287,8 +1304,14 @@ fn view_states(
 /// A view's state in words on a chip above its box `r`, for every state alike.
 fn say(painter: &egui::Painter, r: Rect, text: String, colour: Color32, view: u64) {
     let t = Tokens::get();
-    let galley = painter.layout_no_wrap(text, egui::FontId::proportional(t.font_label), colour);
-    let at = r.left_top() + vec2(t.space_4, -(galley.size().y + t.space_8));
+    let clip = painter.clip_rect().shrink(t.space_4);
+    let galley = painter.layout(text, egui::FontId::proportional(t.font_label), colour, clip.width().max(32.0));
+    let mut at = r.left_top() + vec2(t.space_4, -(galley.size().y + t.space_8));
+    if r.intersects(painter.clip_rect()) {
+        // Even zoomed into the section, keep the names within the visible sheet area.
+        at.x = at.x.min(clip.right() - galley.size().x).max(clip.left());
+        at.y = at.y.max(clip.top());
+    }
     let chip = Rect::from_min_size(at, galley.size()).expand2(vec2(t.space_4, t.space_2));
     painter.rect_filled(chip, chip.height() / 2.0, t.panel);
     painter.galley(at, galley, colour);

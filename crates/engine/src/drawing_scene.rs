@@ -209,6 +209,8 @@ pub struct ViewState {
     /// configuration row fails to build, and the joints or motion study its position names that are
     /// gone ([`crate::drawing_view::state_reason`]).
     pub why: Option<String>,
+    /// Skipped cuts in the model lines actually shown. The sheet page translates this warning.
+    pub uncut_bodies: Option<Arc<crate::drawing_view::UncutBodies>>,
     /// Its label, when it draws one ([`Drawing::label_text`]).
     pub label: Option<LabelState>,
     /// A section view's hatching, per body it hatches ([`crate::drawing_view::hatches`]).
@@ -1560,6 +1562,8 @@ struct Drawn {
     owners: Option<Arc<Owners>>,
     /// What it says beside its lines ([`ViewState::why`]).
     why: Option<String>,
+    /// Keep the skipped cuts with their lines, including while a replacement is pending.
+    uncut_bodies: Option<Arc<crate::drawing_view::UncutBodies>>,
     /// A section view's hatching ([`ViewState::hatches`]).
     hatches: Vec<HatchState>,
     /// Paper chord tolerance (`mm`) used to draw this view's curves, when drawn from model lines.
@@ -1887,14 +1891,16 @@ fn draw(
     // A successful cut replaces this boundary with the shortened one below.
     let placement = crate::drawing_view::unbroken_placement(view, placing, Vec2::ZERO, CMD);
     let boundary = placement.as_ref().ok().map(|(placed, _)| placed.boundary);
-    // A section view also says which of its parts it draws uncut, and a view which overlays it leaves out.
-    let uncut = measured.as_ref().ok().and_then(|(set, ..)| set.uncut.clone());
     // An offset section also says when it closed a step of its line.
-    let uncut = match (measured.as_ref().ok().and_then(|(set, ..)| set.closed.clone()), uncut) {
-        (Some(closed), Some(uncut)) => Some(format!("{closed}; {uncut}")),
-        (closed, uncut) => closed.or(uncut),
+    let closed = measured.as_ref().ok().and_then(|(set, ..)| set.closed.clone());
+    let explain = |uncut: Option<String>| {
+        let uncut = match (closed.clone(), uncut) {
+            (Some(closed), Some(uncut)) => Some(format!("{closed}; {uncut}")),
+            (closed, uncut) => closed.or(uncut),
+        };
+        view_reason(s, view, failing, uncut, overlays.iter().map(|overlay| overlay.as_ref().err().copied()))
     };
-    let why = view_reason(s, view, failing, uncut, overlays.iter().map(|overlay| overlay.as_ref().err().copied()));
+    let failure_note = measured.as_ref().ok().and_then(|(set, ..)| set.uncut.clone());
     let none = |status| Drawn {
         group: None,
         status,
@@ -1904,7 +1910,8 @@ fn draw(
         unbroken: None,
         frame: None,
         owners: None,
-        why: why.clone(),
+        why: explain(failure_note.clone()),
+        uncut_bodies: None,
         hatches: Vec::new(),
         chord_mm: None,
         fonts: Vec::new(),
@@ -2023,6 +2030,16 @@ fn draw(
                 }
                 Err(why) => return none(Status::Failed(why)),
             };
+            // Count skipped placements by their surviving strokes, before adding the
+            // underlay's ownerless items. The parent still reports the whole section.
+            let kept = window
+                .filter(|_| set.uncut.is_some())
+                .map(|_| drew.iter().flatten().filter_map(|&at| lines.lines.get(at).map(|line| line.shown)).collect::<BTreeSet<_>>());
+            let (uncut, uncut_bodies) = set.uncut_summary(kept.as_ref());
+            let why = explain(match (uncut, &uncut_bodies) {
+                (Some(why), Some(parts)) => Some(format!("{why} ({})", parts.names)),
+                (why, _) => why,
+            });
             // Each stroke names what it draws of the part, which a section's cut body numbers afresh.
             let owner = |at: usize| lines.lines.get(at).and_then(|line| Some((line.shown, set.part_source(line.shown, line.source)?)));
             let items = std::iter::repeat_n(None, under.len()).chain(drew.into_iter().map(|at| at.and_then(owner))).collect();
@@ -2037,7 +2054,7 @@ fn draw(
                 let name = set.bodies.get(*at).map_or("a body", |b| b.body.as_str());
                 format!("{name}: {why}")
             });
-            let says = why.clone().into_iter().chain(refused).chain(doubted).reduce(|a, b| format!("{a}; {b}"));
+            let says = why.into_iter().chain(refused).chain(doubted).reduce(|a, b| format!("{a}; {b}"));
             let hatches = hatched
                 .bodies
                 .iter()
@@ -2073,6 +2090,7 @@ fn draw(
                 frame: Some(frame),
                 owners,
                 why: says,
+                uncut_bodies,
                 hatches,
                 chord_mm: Some(request.chord_mm),
                 fonts: Vec::new(),
@@ -2404,6 +2422,7 @@ fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
         frame: None,
         owners: None,
         why: None,
+        uncut_bodies: None,
         hatches: Vec::new(),
         chord_mm: None,
         fonts: Vec::new(),
@@ -2451,6 +2470,7 @@ fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
         frame: Some(frame),
         owners: None,
         why: None,
+        uncut_bodies: None,
         hatches: Vec::new(),
         chord_mm: Some(CHORD_MM),
         fonts,
@@ -3715,6 +3735,7 @@ fn assemble<D: Borrow<Drawn>>(
             status,
             stats: drawn.stats,
             why: drawn.why.clone(),
+            uncut_bodies: drawn.uncut_bodies.clone(),
             label: None,
             hatches: drawn.hatches.clone(),
             records,
@@ -5390,9 +5411,9 @@ type ShownFor = (Arc<ModelState>, std::result::Result<ShownSet, Unmeasured>);
 pub struct Job(Work);
 
 enum Work {
-    View(ViewJob),
-    Picture(PictureJob),
-    Image(images::ImageJob),
+    View(Box<ViewJob>),
+    Picture(Box<PictureJob>),
+    Image(Box<images::ImageJob>),
 }
 
 /// A job's work, for [`finish`].
@@ -5438,8 +5459,8 @@ struct ViewJob {
     /// Whether its view draws the design as it places its parts, whose shown set the cache keeps.
     placed: bool,
     /// The design as it places its parts, where its view's overlays' copies are made from (#13048),
-    /// when `copy` isn't it: a view in another position, with overlays. Boxed, so a job keeps one
-    /// session's size in [`Work`], beside a picture's.
+    /// when `copy` isn't it: a view in another position, with overlays. Boxed to avoid embedding
+    /// a second session in the view job.
     base: Option<Box<Session>>,
     /// The drawing open when the job was asked for: its records of the view's dimensions and notes.
     drawing: Arc<Drawing>,
@@ -5604,10 +5625,10 @@ pub fn begin(s: &mut Session) -> Option<Job> {
     match next(s, &d, &on, &state)? {
         Next::View(id, view) => {
             let near = neighbours(&d, id, &s.drawing_scenes.boxes(&on));
-            Some(Job(Work::View(job_for(s, &d, id, view.clone(), state, near))))
+            Some(Job(Work::View(Box::new(job_for(s, &d, id, view.clone(), state, near)))))
         }
-        Next::Images => images::job(s).map(|job| Job(Work::Image(job))),
-        Next::PictureSetup(waiting) => picture_job(s, waiting, &state).map(|job| Job(Work::Picture(job))),
+        Next::Images => images::job(s).map(|job| Job(Work::Image(Box::new(job)))),
+        Next::PictureSetup(waiting) => picture_job(s, waiting, &state).map(|job| Job(Work::Picture(Box::new(job)))),
         Next::Dimensions(_) | Next::Fills | Next::Sketches | Next::Bands => None,
     }
 }

@@ -1291,6 +1291,7 @@ mod tests {
             state: both.state.clone(),
             bodies: both.bodies[1..].to_vec(),
             uncut: None,
+            uncut_placements: Vec::new(),
             closed: None,
             cut: Default::default(),
             section_edges: Default::default(),

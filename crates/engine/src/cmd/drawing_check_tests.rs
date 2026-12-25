@@ -526,6 +526,7 @@ fn each_status_gives_its_kind() {
         assert!(finding.is_none_or(|f| !f.why.is_empty() && f.sheet == ids::encode(7) && f.object == dimension), "{status:?}");
     }
     let failed = ViewState {
+        uncut_bodies: None,
         view: 9,
         status: ViewStatus::Failed("too many lines".into()),
         stats: None,
