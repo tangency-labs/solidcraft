@@ -809,65 +809,9 @@ fn simplified(c: &SectionCurve, breaks: &[f64]) -> Result<SectionCurve> {
     Ok(out)
 }
 
-/// Where corresponding breaks occupy disjoint intervals, map their midranges
-/// onto each section's original breaks. A quadratic taking width h to width k
-/// has endpoint speeds summing to 2k/h. Carry the right speed to the next
-/// span for C1 and require both speeds positive throughout the chain.
-fn aligned_spans(chains: &[Chain], breaks: &[Vec<f64>]) -> Option<(Vec<Chain>, Vec<f64>)> {
-    let first = breaks.first()?;
-    if first.is_empty() || breaks.iter().any(|b| b.len() != first.len()) {
-        return None;
-    }
-    let mut common = Vec::new();
-    let mut previous = 0.0;
-    for i in 0..first.len() {
-        let (mut lo, mut hi) = (1.0_f64, 0.0_f64);
-        for b in breaks {
-            let u = *b.get(i)?;
-            lo = lo.min(u);
-            hi = hi.max(u);
-        }
-        if !(previous < lo && hi < 1.0) {
-            return None;
-        }
-        common.push(lo.midpoint(hi));
-        previous = hi;
-    }
-    let mut aligned = Vec::new();
-    for (c, b) in chains.iter().zip(breaks) {
-        let mut next = c.clone();
-        next.degree *= 2;
-        let (mut x, mut y, mut speed) = (0.0, 0.0, 1.0);
-        let ends = common
-            .iter()
-            .copied()
-            .zip(b.iter().copied())
-            .chain([(1.0, 1.0)]);
-        for ((span, width), (u, v)) in next.spans.iter_mut().zip(&mut next.widths).zip(ends) {
-            let slope = (v - y) / (u - x);
-            let a = speed / (2.0 * slope);
-            if !(0.0 < a && a < 1.0) {
-                return None;
-            }
-            *span = compose(span, [0.0, a, 1.0], [1.0; 3])?;
-            // The denominator of a polynomial section is identically one.
-            for h in span {
-                h[3] = 1.0;
-            }
-            *width = u - x;
-            (x, y, speed) = (u, v, 2.0 * slope - speed);
-        }
-        if least_gap(&next.spans) < MIN_CONTROL_GAP {
-            return None;
-        }
-        aligned.push(next);
-    }
-    Some((aligned, common))
-}
-
 /// The curves of one column of chains on one degree and one knot vector over `[0, 1]`, sharing
 /// a knot where the sections nearly agree (see the module notes).
-fn unify_column(chains: &[Chain], keep_end_speed: bool) -> Result<Vec<SectionCurve>> {
+fn unify_column(chains: &[Chain]) -> Result<Vec<SectionCurve>> {
     let p = chains.iter().map(|c| c.degree).max().unwrap_or(1);
     let mut chains: Vec<Chain> = chains.to_vec();
     for c in &mut chains {
@@ -959,31 +903,6 @@ fn unify_column(chains: &[Chain], keep_end_speed: bool) -> Result<Vec<SectionCur
     }
     for ((m, b), n) in moved.iter_mut().zip(&breaks).zip(&needed) {
         carry_unneeded(m, b, n);
-    }
-    // A union needs at least one control per distinct interior knot. Even
-    // at full multiplicity the composed basis needs only 2p per joint.
-    let mut p = p;
-    // Alignment fixes the start speed but changes the end speed per section.
-    // Keep the knot union where the next run depends on that speed.
-    if !keep_end_speed
-        && p == 3
-        && needed.iter().flatten().all(|&n| n)
-        && chains
-            .iter()
-            .flat_map(|c| &c.spans)
-            .flatten()
-            .all(|h| h[3] == 1.0)
-    {
-        let mut distinct: Vec<_> = moved.iter().flatten().copied().collect();
-        distinct.sort_by(f64::total_cmp);
-        distinct.dedup();
-        if distinct.len() + p > 2 * p * chains.first().map_or(0, |c| c.spans.len()) {
-            if let Some((aligned, common)) = aligned_spans(&chains, &breaks) {
-                chains = aligned;
-                moved.fill(common);
-                p *= 2;
-            }
-        }
     }
     let mut curves: Vec<SectionCurve> = Vec::new();
     for (c, b) in chains.iter().zip(&moved) {
@@ -1181,16 +1100,14 @@ pub fn loft_runs(
             runs.splice(i..=i, [a, b]);
         }
     }
-    let keep_end_speed = if tangent_joints && (aligned || !closed) {
+    if tangent_joints && (aligned || !closed) {
         let loops = if closed {
             loops
         } else {
             std::iter::once(0..most).collect()
         };
-        smooth_joints(&mut all, &loops, closed)
-    } else {
-        Vec::new()
-    };
+        smooth_joints(&mut all, &loops, closed);
+    }
     let mut out: Vec<Vec<SectionRun>> = sections.iter().map(|_| Vec::new()).collect();
     for k in 0..most {
         let column: Vec<Chain> = all.iter().filter_map(|s| s.get(k).cloned()).collect();
@@ -1198,7 +1115,7 @@ pub fn loft_runs(
             return Err(failed("a column of runs is missing a section"));
         }
         let curves: Vec<SectionCurve> = if column.iter().any(|c| c.joined) {
-            unify_column(&column, keep_end_speed.get(k).copied().unwrap_or(false))?
+            unify_column(&column)?
         } else {
             column
                 .iter()
@@ -1721,15 +1638,10 @@ fn weight_kinks(column: &[&Chain]) -> Vec<Vec<usize>> {
 /// section, whose new spans put control points closer than [`MIN_CONTROL_GAP`], or whose runs
 /// cannot take twice their degree (NLib's largest is [`MATCHED_MAX_DEGREE`]) is left as it is,
 /// creased as before: nothing is refused. A column with nothing to match is not touched.
-/// Returns which runs must retain their end speed through column unification.
-fn smooth_joints(
-    all: &mut [Vec<Chain>],
-    loops: &[std::ops::Range<usize>],
-    closed: bool,
-) -> Vec<bool> {
+fn smooth_joints(all: &mut [Vec<Chain>], loops: &[std::ops::Range<usize>], closed: bool) {
     let n = all.first().map_or(0, Vec::len);
     if all.len() < 2 || all.iter().any(|s| s.len() != n) {
-        return Vec::new();
+        return;
     }
     let mut kinds: Vec<((usize, usize), Joint)> = joints(loops, closed)
         .into_iter()
@@ -1745,7 +1657,7 @@ fn smooth_joints(
                 for (s, chains) in all.iter_mut().zip(new) {
                     *s = chains;
                 }
-                break;
+                return;
             }
             Err(run) => {
                 for (j, kind) in &mut kinds {
@@ -1759,13 +1671,6 @@ fn smooth_joints(
             }
         }
     }
-    let mut keep_end_speed = vec![false; n];
-    for ((left, _), kind) in kinds {
-        if let Some(keep) = keep_end_speed.get_mut(left) {
-            *keep = kind != Joint::Free;
-        }
-    }
-    keep_end_speed
 }
 
 /// The sections' chains with every run that `kinds` (matched joints) or `kinks` (weight joints
@@ -2000,7 +1905,7 @@ pub fn unify_curves(columns: &[Vec<SectionCurve>]) -> Result<Vec<Vec<SectionCurv
                 return Ok(normal);
             }
             let chains: Vec<Chain> = col.iter().map(chain_of).collect::<Result<_>>()?;
-            unify_column(&chains, false)
+            unify_column(&chains)
         })
         .collect()
 }
@@ -2074,10 +1979,10 @@ mod tests {
     }
 
     #[test]
-    fn varying_bows_share_spans_and_keep_every_fit_point() {
-        let sections: Vec<_> = (0..50)
+    fn varying_bows_keep_smooth_knots_and_their_chord_parameters() {
+        let sections: Vec<_> = (0..8)
             .map(|i| {
-                let t = f64::from(i) / 49.0;
+                let t = f64::from(i) / 7.0;
                 let pts: Vec<_> = (0..8)
                     .map(|j| {
                         let x = 2.0 * f64::from(j) / 7.0 - 1.0;
@@ -2092,14 +1997,17 @@ mod tests {
             .collect();
         let runs = loft_runs(&sections, false, true).unwrap();
         for (section, row) in sections.iter().zip(&runs) {
+            // A common basis must not introduce creases or move the section's
+            // fit parameters: the loft interpolates across rows at fixed u.
             let curve = &row[0].curve;
-            let breaks = interior(curve.degree, &curve.knots);
-            assert_eq!(breaks.len(), 6);
-            for (piece, (u, _)) in section.pieces.iter().zip(breaks) {
-                assert!(at(curve, u).distance(at(piece, 1.0)) < 1e-10);
+            let single = loft_runs(std::slice::from_ref(section), false, true).unwrap();
+            let original = &single[0][0].curve;
+            assert!(interior(curve.degree, &curve.knots)
+                .iter()
+                .all(|&(_, m)| m < curve.degree));
+            for &u in &original.knots {
+                assert!(at(curve, u).distance(at(original, u)) < 1e-10);
             }
-            assert!(at(curve, 0.0).distance(at(&section.pieces[0], 0.0)) < 1e-10);
-            assert!(at(curve, 1.0).distance(at(&section.pieces[6], 1.0)) < 1e-10);
         }
     }
 
