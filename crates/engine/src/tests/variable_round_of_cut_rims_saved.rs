@@ -111,6 +111,11 @@ fn a_variable_round_of_a_pocket_s_rim_cut_open_by_a_hole_builds() {
     assert!(said.is_empty(), "{said:?}");
     let (most, less) = (rounded(json!({"edges": edges, "radius": 0.5})).0, rounded(json!({"edges": edges, "radius": 0.75})).0);
     assert!(less < v && v < most, "{v} not between {less} and {most}");
+    // with one radius all along, the constant round: the piece left sharp would be 0.17 mm3 more
+    let (even, said) =
+        rounded(json!({"edges": edges, "radius": 0.5, "radius2": 0.5, "type": "variable", "start": [10, 10, 10], "tangent_chain": true}));
+    assert!(rel(even, most) < 1e-8, "{even} against {most}");
+    assert!(said.is_empty(), "{said:?}");
 }
 
 /// `fillet-variable-two-notches-0.69.0.sc`, saved by the 0.69.0 release CLI: a cylinder of radius 22,
