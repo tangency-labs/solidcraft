@@ -2513,6 +2513,18 @@ mod tests {
         let max_y = positions.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
         assert!((max_x - 101.0).abs() < 1e-5 && (max_y - 42.0).abs() < 1e-5, "{max_x}, {max_y}");
         assert!(form.pipe.as_ref().unwrap().follow_path);
+        // Finished without an edit, after its path changed since it was saved and then while it is open.
+        let end = |s: &Session| s.model.state().bodies.iter().find(|b| b.feature == feature).unwrap().body.exact_bounds().unwrap().max.y;
+        let before = end(&s);
+        s.execute("form.prototype.commit", &json!({})).unwrap();
+        assert!((end(&s) - before).abs() < 1e-6, "{} after {before}", end(&s));
+        s.execute("form.edit", &json!({"feature":feature})).unwrap();
+        let crate::doc::FeatureKind::Box { width, .. } = &mut s.doc_mut().feature_mut(base).unwrap().kind else { panic!("expected Box") };
+        *width = "30 mm".into();
+        s.refresh();
+        s.execute("form.prototype.commit", &json!({})).unwrap();
+        assert!(s.forms_prototype.is_none() && s.model.result(feature).unwrap().error.is_none());
+        assert!((end(&s) - before - 5.0).abs() < 0.05, "{} after {before}", end(&s));
     }
     #[test]
     fn pipe_path_preview_saved_recompute_sculpt_freeze_and_regeneration_are_undoable() {
@@ -2620,6 +2632,19 @@ mod tests {
         let form = s.forms_prototype.as_ref().unwrap();
         assert!(form.control_positions()[4].dist(Vec3::new(83.0, 22.0, 4.0)) < 1e-6);
         assert!(form.profile.as_ref().unwrap().boundary().iter().all(|&i| (form.control_positions()[i].z - 3.0).abs() < 1e-6));
+        // Finished without an edit, the source changed since the Form was saved: nothing changes, and
+        // the body has followed the source. The source changed while the Form is open: it follows.
+        let top = |s: &Session| s.model.state().body("Support").unwrap().body.exact_bounds().unwrap().max.z;
+        let (before, saved, steps) = (top(&s), s.doc.clone(), s.undo.len());
+        s.execute("form.prototype.commit", &json!({})).unwrap();
+        assert!(*s.doc == *saved && s.undo.len() == steps && top(&s) == before);
+        s.execute("form.edit", &json!({"feature":feature})).unwrap();
+        let crate::doc::FeatureKind::Box { height, .. } = &mut s.doc_mut().feature_mut(base).unwrap().kind else { panic!("expected Box") };
+        *height = "4 mm".into();
+        s.refresh();
+        s.execute("form.prototype.commit", &json!({})).unwrap();
+        assert!(s.forms_prototype.is_none() && s.model.result(feature).unwrap().error.is_none());
+        assert!((top(&s) - before - 1.0).abs() < 1e-6, "{} after {before}", top(&s));
     }
     fn retained_support_fixture(surface: bool) -> (Session, u64, usize) {
         let mut s = Session::default();
