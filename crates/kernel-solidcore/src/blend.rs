@@ -4872,8 +4872,7 @@ mod tests {
     }
 
     /// A rounded rectangle's prism (19.01 x 12.47, corners 0.5) leaning 2 degrees, cut square at
-    /// the heights 0 and 10; the edge of its long wall at the top chamfered by a distance and 30
-    /// degrees from the top. 0.8 is a little past the largest that fits: the proof of it ran 28 s
+    /// the heights 0 and 10, its rim at the top chamfered by a distance and 30 degrees. 0.8 is a little past the largest that fits: the proof of it ran 28 s
     /// on two cores before it failed, twice. It is refused by the sampling alone, for no more than
     /// the work the sampling takes; 0.7, which fits, is proved.
     #[test]
@@ -4899,8 +4898,11 @@ mod tests {
         let prism = crate::build::extrude(&plane, &[Region2 { outer, holes: vec![] }], 0.0, 120.0).unwrap().pop().unwrap();
         let slab = crate::box_solid(Vec3::new(-60.0, -60.0, 0.0), Vec3::new(60.0, 60.0, 10.0)).unwrap();
         let post = crate::boolean(&prism, &slab, crate::BoolOp::Intersect).unwrap().unwrap();
-        let edge = [Vec3::new(10.0 * sin / cos, y, 10.0)];
-        let chamfer = |d: f64| chamfer_sides_carrying_face(&post, &edge, d, ChamferSide::Angle(PI / 6.0), true);
+        // the middles of the walls and rounds, carried along the prism to the height 10
+        let k = r * (1.0 - 0.5_f64.sqrt());
+        let rim = [[x, 0.0], [0.0, y], [-x, 0.0], [0.0, -y], [x - k, y - k], [k - x, y - k], [k - x, k - y], [x - k, k - y]]
+            .map(|[a, b]| Vec3::new((a + 10.0 * sin) / cos, b, 10.0));
+        let chamfer = |d: f64| chamfer_sides_carrying_face(&post, &rim, d, ChamferSide::Angle(PI / 6.0), true);
         let (sampled, sampling) = fuel::counting(|| trying_sizes(|| chamfer(0.8)));
         let (refused, work) = fuel::counting(|| chamfer(0.8));
         assert!(matches!(sampled, Err(KernelError::TooLarge(_))), "{:?}", sampled.map(|_| ()));
