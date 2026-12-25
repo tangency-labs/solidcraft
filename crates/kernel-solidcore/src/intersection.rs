@@ -70,6 +70,39 @@ pub(crate) fn imprinted_edges(a: &Body, a_face: Option<&[usize]>, b: &Body, b_fa
     Ok(Some((body, indices)))
 }
 
+/// What [`imprinted_edges`] gives for one body cut by the other.
+pub(crate) type Imprinted = Result<Option<(Body, Vec<usize>)>>;
+
+/// [`imprinted_edges`] of `piece` by face `face` of `body`, and of that face by `piece`: two
+/// booleans that share nothing, made beside each other ([`beside`]).
+pub(crate) fn imprinted_both_ways(piece: &Body, body: &Body, face: usize) -> [Imprinted; 2] {
+    beside(|first| if first { imprinted_edges(piece, None, body, Some(&[face])) } else { imprinted_edges(body, Some(&[face]), piece, None) })
+}
+
+/// `of(true)` and `of(false)`, two pieces of kernel work that share nothing, made beside each
+/// other ([`crate::par::map_on_threads`]): each has the answer it has alone. The code of a refusal
+/// ([`crate::failure`]) comes with it; one is kept, so where both refuse it is the first's, which
+/// a caller that stops at a refusal gives. In turn where the kernel counts its work
+/// ([`solidcraft_smlib::stop::within_polls`]), so that the count stays the same.
+pub(crate) fn beside<R: Send>(of: impl Fn(bool) -> Result<R> + Sync) -> [Result<R>; 2] {
+    let coded = |first: bool| {
+        of(first).map_err(|e| {
+            let code = crate::failure::code_for(&e);
+            Box::new((e, code))
+        })
+    };
+    let [first, second] = if solidcraft_smlib::stop::token().is_some_and(|t| t.counts_polls()) {
+        [true, false].map(coded)
+    } else {
+        let mut made = crate::par::map_on_threads(&[true, false], 2, |&first| coded(first)).into_iter();
+        // (`None` where the item panicked: made again here, where the panic is this caller's)
+        [true, false].map(|first| made.next().flatten().unwrap_or_else(|| coded(first)))
+    };
+    let keep = |refusal: Box<(KernelError, Option<crate::ErrorCode>)>| crate::failure::remember(refusal.0, refusal.1);
+    let second = second.map_err(keep);
+    [first.map_err(keep), second]
+}
+
 /// Where `a` (or its faces `a_face`) meets `b` (or its faces `b_face`): every edge SMLib's imprint
 /// makes, with a polyline for drawing it at the requested `chord` tolerance. Empty where they
 /// do not meet.

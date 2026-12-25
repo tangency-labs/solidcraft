@@ -307,6 +307,7 @@ struct RegionKey {
     pick: Pick,
     lasso: bool,
     greedy: bool,
+    cage: bool,
 }
 impl RegionKey {
     fn current(app: &SolveApp) -> Option<Self> {
@@ -326,6 +327,7 @@ impl RegionKey {
             pick: app.forms_prototype.pick,
             lasso: app.ui.lasso_select,
             greedy: app.preferences.forms_greedy_selection,
+            cage: cage::on(app),
         })
     }
 }
@@ -611,7 +613,8 @@ fn finish_region(app: &mut SolveApp, proj: &Proj, drag: RegionDrag, result: Regi
                 return;
             }
         };
-        if !valid_region(app, &found) {
+        // The cage is picked from the Form itself, so it needs no fitted CAD to be checked against.
+        if !drag.key.cage && !valid_region(app, &found) {
             let error = tr!(app, "forms.prototype.region_invalid").to_owned();
             report_region_error(app, error);
             return;
@@ -761,6 +764,11 @@ fn release_region(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj, mut drag
     // Tiny clicks and overlong outlines never capture or classify geometry.
     if !drag.moved || drag.exceeded {
         finish_region(app, proj, drag, Ok(BTreeSet::new()));
+        return;
+    }
+    if drag.key.cage {
+        let found = cage::boxed(app, proj, &drag.shape);
+        finish_region(app, proj, drag, Ok(found));
         return;
     }
     #[cfg(not(target_arch = "wasm32"))]
