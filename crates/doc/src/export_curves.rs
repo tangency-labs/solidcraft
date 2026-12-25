@@ -176,6 +176,7 @@ fn through(points: &[Vec3]) -> Result<(Vec<WireCurve>, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath as _;
     use cad_geom::vec_geom::Vec3Geom as _;
     use solidcraft_sketch::{LinkKind, LinkSource, Sketch, find_profiles, solve};
 
@@ -194,7 +195,8 @@ mod tests {
         let v = Vec3::new;
         // An arch of radius 10 in steps of 10°, then straight down from its end.
         let step = std::f64::consts::PI / 18.0;
-        let mut arch: Vec<Vec3> = (0..=18).map(|i| v(10.0 * (step * f64::from(i)).cos(), 0.0, 10.0 * (step * f64::from(i)).sin())).collect();
+        let on_arch = |t: f64| v(10.0 * t.det_cos(), 0.0, 10.0 * t.det_sin());
+        let mut arch: Vec<Vec3> = (0..=18).map(|i| on_arch(step * f64::from(i))).collect();
         arch.push(v(0.0, 0.0, -10.0));
         let mut sketch = Sketch::new();
         let wires = [arch.clone(), vec![v(0.0, 0.0, 0.0), v(3.0, 4.0, 0.0)], vec![v(1.0, 1.0, 1.0)]];

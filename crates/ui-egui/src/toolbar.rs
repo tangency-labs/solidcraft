@@ -4784,8 +4784,14 @@ mod header_report_tests {
             *target.borrow_mut() = path.to_string_lossy().into_owned();
             run_file_row(&mut h.app, row);
             h.frames(3);
-            if tick {
-                h.step(&json!({"click":{"handle":"dialog:export:sketch_curves"}})).unwrap();
+            // In a small window the tick is further down the card, which scrolls.
+            for _ in 0..if tick { 12 } else { 0 } {
+                if h.step(&json!({"click":{"handle":"dialog:export:sketch_curves"}})).is_ok() {
+                    break;
+                }
+                let card = crate::scenario::rect_of("dialog:card").unwrap().center();
+                h.call("ui.scroll", json!({"x":card.x,"y":card.y,"delta":-30}));
+                h.frames(3);
             }
             if row.ends_with("_options") {
                 h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
@@ -4803,6 +4809,11 @@ mod header_report_tests {
             assert_eq!(export(&mut h, options, file, false), None);
             assert!(status(&h).contains("no bodies"), "{}", status(&h));
         }
+        // The IGES window says which format it is for, not only the name of the command.
+        run_file_row(&mut h.app, "export_iges_options");
+        h.frames(3);
+        assert!(h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == "Export IGES")));
+        h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
         for (width, height, lang, cadmpeg) in [(1280, 720, "en", false), (640, 480, "de", true)] {
             h.app.preferences.language = lang.into();
             h.app.preferences.cadmpeg_export = cadmpeg;

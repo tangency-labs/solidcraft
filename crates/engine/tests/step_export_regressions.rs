@@ -270,7 +270,7 @@ fn a_3d_sketch_exports_its_curves_as_one_named_set() {
     for asked in [json!(true), json!("Rim line"), json!(["Rim line"]), json!([id])] {
         for command in ["file.export", "file.export_step"] {
             let reply = s.execute(command, &json!({"path": path, "sketch_curves": asked})).unwrap();
-            assert_eq!(reply["warnings"], json!([]), "{asked}");
+            assert!(reply.get("warnings").is_none(), "{asked}: {reply}");
             let sets = StepFile::read(&path).sets();
             let [(name, curves)] = &sets[..] else { panic!("{sets:?}") };
             assert_eq!(name, "Rim line");
@@ -286,7 +286,7 @@ fn a_3d_sketch_exports_its_curves_as_one_named_set() {
 #[test]
 fn sketch_curves_are_where_the_component_is_placed() {
     let mut s = crate::session();
-    run(&mut s, json!([{"command":"component.create","params":{"name":"Rim"}}]));
+    run(&mut s, json!([{"command":"component.create","params":{"name":"Rim","grounded":false}}]));
     rim_line(&mut s, "Rim line");
     run(
         &mut s,
@@ -456,7 +456,7 @@ fn planar_sketch_curves_export_as_what_they_are() {
     );
     let path = export_path("outline.step");
     let reply = s.execute("file.export_step", &json!({"path": path, "sketch_curves": ["Outline"]})).unwrap();
-    assert_eq!(reply["warnings"], json!([]));
+    assert!(reply.get("warnings").is_none(), "{reply}");
     let sets = StepFile::read(&path).sets();
     let [(_, curves)] = &sets[..] else { panic!("{sets:?}") };
     let mut kinds: Vec<&str> = curves.iter().map(|c| c.kind.as_str()).collect();
@@ -558,7 +558,7 @@ impl IgesFile {
 #[test]
 fn an_iges_file_has_the_curves_of_a_3d_sketch_as_one_named_group() {
     let mut s = crate::session();
-    run(&mut s, json!([{"command":"component.create","params":{"name":"Rim"}}]));
+    run(&mut s, json!([{"command":"component.create","params":{"name":"Rim","grounded":false}}]));
     rim_line(&mut s, "Rim line");
     let path = export_path("rim.igs");
     let _ = std::fs::remove_file(&path);
@@ -566,7 +566,7 @@ fn an_iges_file_has_the_curves_of_a_3d_sketch_as_one_named_group() {
     assert!(refused.contains("no bodies") && !std::path::Path::new(&path).exists(), "{refused}");
     let mut check = |s: &mut Session, asked: Value, by: f64| {
         let reply = s.execute("file.export", &json!({"path": path, "sketch_curves": asked})).unwrap();
-        assert_eq!(reply["warnings"], json!([]));
+        assert!(reply.get("warnings").is_none(), "{reply}");
         let file = IgesFile::read(&path);
         assert_eq!([110, 100, 126, 402].map(|kind| file.count(kind)), [1; 4]);
         let sets = file.sets();
