@@ -1465,11 +1465,25 @@ pub(super) struct GapWork {
     budget: usize,
     solid_polls: usize,
     solid_remaining: usize,
+    /// Pairs of bodies (by index) whose solid search ran out: their triangles measure them for the
+    /// rest of the sweep, which searching again at every position would only make slower.
+    given_up: GivenUp,
 }
+
+/// Pairs of bodies, by their indices in a [`ContactGeometry`]. The geometries made from one
+/// ([`ContactGeometry::take_pairs`], [`ContactGeometry::only`]) keep its indices.
+type GivenUp = BTreeSet<(usize, usize)>;
 
 impl GapWork {
     pub(super) fn new(budget: usize) -> Self {
-        Self { spent: 0, accuracy: GapAccuracy::default(), budget, solid_polls: SOLID_GAP_POLLS, solid_remaining: SWEEP_SOLID_GAP_POLLS }
+        Self {
+            spent: 0,
+            accuracy: GapAccuracy::default(),
+            budget,
+            solid_polls: SOLID_GAP_POLLS,
+            solid_remaining: SWEEP_SOLID_GAP_POLLS,
+            given_up: GivenUp::new(),
+        }
     }
 }
 
@@ -1505,7 +1519,8 @@ impl ContactGeometry {
             let (Some(ba), Some(bb), Some(fa), Some(fb)) = (self.bodies.get(*a), self.bodies.get(*b), frames.get(*a), frames.get(*b)) else {
                 return Err(limit("invalid contact geometry pair"));
             };
-            let allowance = if work.spent < work.budget { work.solid_polls.min(work.solid_remaining) } else { 0 };
+            let searched = work.spent < work.budget && !work.given_up.contains(&(*a, *b));
+            let allowance = if searched { work.solid_polls.min(work.solid_remaining) } else { 0 };
             let mut remaining = allowance;
             let solid_gap = solidcraft_kernel::solid_gap_at((&ba.body, fa), (&bb.body, fb), precision, reach, &mut remaining)?;
             // Count at least one poll for setting up a pair that had an allowance.
@@ -1519,8 +1534,9 @@ impl ContactGeometry {
                 }
                 BodyGap::Apart => None,
                 BodyGap::WorkLimit => {
-                    #[cfg(test)]
                     if allowance > 0 {
+                        work.given_up.insert((*a, *b));
+                        #[cfg(test)]
                         counts::solid_run_out();
                     }
                     let (placed, tris, trees) = fallback.get_or_init(|| {
