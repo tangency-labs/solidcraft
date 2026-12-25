@@ -462,8 +462,8 @@ fn same(a: Point3, b: Point3, tol: f64) -> bool {
 /// edges. A planar end face (`end_surface`) continues as its plane; one that is not
 /// planar is cut by `end_surface` as given where the caller has `continued` it exactly as
 /// itself past the fillet (not the fork's: a cylinder, cone, sphere or torus end face,
-/// [`continued_surface`], or an earlier chamfer's face). That plane or surface sections each fillet face, its section
-/// nearest the end's vertex (`vertex_point`, the end rib) splits it
+/// [`continued_surface`], or an earlier chamfer's face). That plane or surface sections each
+/// fillet face, its section nearest the end's vertex (`vertex_point`, the end rib) splits it
 /// (`MergeCurvesOnSurface` with it as the intersection surface), and of the two pieces the
 /// one beyond the end is deleted: the piece kept holds the fillet's point nearest
 /// `edge_mid`, the middle of the filleted edge. A kept new piece becomes the geometry's face

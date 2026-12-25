@@ -126,9 +126,10 @@ fn chords_of(k: &Kernel, own: &Surface, tol: f64) -> Result<Option<Chords>> {
 ///
 /// The chords carry on by any `distance`. Along the edge the chamfer's definition is solved on,
 /// each way by `distance` or, where it does not go so far, by the longest distance it names. A
-/// way it does not go at all is left as it is: whether the surface then reaches across the blend
-/// is the cut's to find, which refuses a blend it does not part. `None` for a surface that is no
-/// such chamfer.
+/// way it does not go at all is left as it is. Where the surface then does not reach across the
+/// blend, the cut leaves the blend's face whole, as it does with any section that does not part
+/// it, and the crease trim ends it on the body's faces or refuses it. `None` for a surface that is
+/// no such chamfer.
 ///
 /// # Errors
 /// Those of reading the surface's net, of the continuation along the chords, and a cancellation.
