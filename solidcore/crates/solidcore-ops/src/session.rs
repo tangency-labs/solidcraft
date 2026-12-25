@@ -1528,15 +1528,17 @@ fn run_work(
         Ok(Err(e)) => {
             DETAIL.with(|d| d.replace(Some(e.to_string())));
             kernel_code = Some(e.failure_code(call));
-            (Err(status(e)), true)
+            // out of memory: what the kernel keeps between calls is freed with it
+            let keep = !e.is_out_of_memory();
+            (Err(status(e)), keep)
         }
         Err(p) => (
             Err(Error::Internal(format!("{call}: {}", message(p.as_ref())))),
             false,
         ),
     };
-    // the kernel a panic or a cancel may have left half-updated is dropped: another writes the
-    // report and goes back to the pool in its place
+    // the kernel a panic or a cancel may have left half-updated, or that ran out of memory, is
+    // dropped: another writes the report and goes back to the pool in its place
     if !fit {
         k = take();
     }

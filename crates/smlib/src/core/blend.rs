@@ -31,6 +31,9 @@ tangent, so that their contact lines cross before the corner (https://github.com
 /// its reason, a blend failed with the kernel's statement of why); a rejected input with solidcore's
 /// reason ([`Error::Rejected`]); the rest as solidcore's text.
 pub(super) fn status(e: SolidError) -> Error {
+    if e.is_out_of_memory() {
+        return Error::Rejected { operation: e.operation(), reason: solidcore::error::OUT_OF_MEMORY };
+    }
     if let Some(failed) = solidcore_ops::blend::failure(&e) {
         return Error::Refused(failed);
     }
