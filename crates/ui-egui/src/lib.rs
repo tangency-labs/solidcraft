@@ -3021,6 +3021,14 @@ impl SolveApp {
                     let on = v.get("on").and_then(Value::as_bool).unwrap_or(!self.preferences.dimensions_on_face_click);
                     self.preferences.dimensions_on_face_click = on;
                 }
+                // Add mode also applies in a sketch, where the bar hides the selection menu that
+                // shows it (#24826), so the status line says what a click does now.
+                "select.click_adds" => {
+                    let on = v.get("on").and_then(Value::as_bool).unwrap_or(!self.preferences.selection_click_adds);
+                    self.preferences.selection_click_adds = on;
+                    let text = if on { "prefs.selection_click_adds" } else { "select.click_adds_off" };
+                    self.set_status(self.tr_by_id(text), false);
+                }
                 "view.ribbon_tabs_only" => {
                     let on = v.get("on").and_then(Value::as_bool).unwrap_or(!self.preferences.ribbon_tabs_only);
                     self.preferences.ribbon_tabs_only = on;
@@ -3978,6 +3986,7 @@ impl SolveApp {
             "view.fit"
                 | "view.home"
                 | "select.dimensions_on_click"
+                | "select.click_adds"
                 | "view.tool.zoom"
                 | "view.pan_mode"
                 | "view.orbit_mode"

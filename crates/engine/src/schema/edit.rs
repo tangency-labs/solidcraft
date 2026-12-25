@@ -2007,6 +2007,29 @@ pub struct DimensionsOnClick {
     pub param_warnings: Vec<String>,
 }
 
+/// `select.click_adds`: Add mode, whether a plain click in the view adds to the selection, as
+/// Ctrl / Cmd + click does (#24826). A window setting: the design, its history and the selection
+/// are untouched.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ClickAddsParams {
+    /// True lets a plain click add, false lets it replace the selection; omitted switches between the two.
+    #[serde(default)]
+    pub on: Option<bool>,
+}
+
+/// What `select.click_adds` returns: the request echoed. The window applies it to its
+/// preference; the design is not changed and nothing is added to undo.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ClickAdds {
+    /// The requested state; absent when the call asked to switch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on: Option<bool>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// What `select.mode` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SelectModeResult {
@@ -2289,6 +2312,31 @@ mod tests {
         for bad in [json!({"mode": "edges"}), json!({"mode": 1}), json!({})] {
             assert!(!conforms(schema, schema, &bad), "{bad}");
         }
+    }
+
+    /// `select.click_adds` echoes the request, changes nothing in the design or the selection and
+    /// adds no undo step; anything but an `on` bool is refused (#24826).
+    #[test]
+    fn click_adds_echoes_the_request_without_editing_the_design() {
+        let schema = output_schema_for::<super::ClickAdds>();
+        let schema = schema.as_value();
+        let mut s = Session::default();
+        let before = s.doc.to_json();
+        for (params, reply) in [
+            (json!({}), json!({})),
+            (Value::Null, json!({})),
+            (json!({"on": true}), json!({"on": true})),
+            (json!({"on": false}), json!({"on": false})),
+        ] {
+            let r = s.execute("select.click_adds", &params).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(r, reply);
+            assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
+        }
+        for params in [json!({"on": 1}), json!({"on": "true"}), json!({"unexpected": true}), json!(true), json!([])] {
+            assert!(s.execute("select.click_adds", &params).is_err(), "{params}");
+        }
+        assert_eq!(s.doc.to_json(), before);
+        assert!(s.undo.is_empty() && s.selection.is_empty());
     }
 
     /// `select.dimensions_on_click` echoes the request, changes nothing in the design and adds

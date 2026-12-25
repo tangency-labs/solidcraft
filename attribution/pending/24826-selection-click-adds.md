@@ -1,0 +1,1 @@
+| assets/locales/pending/24826-selection-click-adds.json | SolidCraft contributors | Original label for the selection menu row Add mode (a plain click adds to the selection), and its translations | MIT OR Apache-2.0 |

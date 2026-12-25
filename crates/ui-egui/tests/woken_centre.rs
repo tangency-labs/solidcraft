@@ -80,6 +80,21 @@ fn the_centre_sleeps_when_the_user_clicks_empty_space() {
     assert_eq!(h.app.viewport.woken_centre, None, "the centre sleeps");
 }
 
+/// In Add mode a click on empty space keeps the selection, but the woken centre still sleeps
+/// (review of #29725): it belongs to the hover, not the selection. Before, Add mode's add skipped
+/// the clean-up and the centre stayed awake with its wider pick reach.
+#[test]
+fn in_add_mode_the_centre_still_sleeps_on_a_click_on_empty_space() {
+    let mut h = sketch();
+    h.app.preferences.selection_click_adds = true;
+    h.step(&json!({"move":{"world":[30,20,0]}})).unwrap();
+    h.frames(2);
+    assert!(h.app.viewport.woken_centre.is_some(), "the centre wakes");
+    h.step(&json!({"click":{"world":[26,20,0]}})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.viewport.woken_centre, None, "the centre sleeps in Add mode too");
+}
+
 /// Another curve hovered puts the centre back to sleep.
 #[test]
 fn another_curve_puts_the_centre_back_to_sleep() {
