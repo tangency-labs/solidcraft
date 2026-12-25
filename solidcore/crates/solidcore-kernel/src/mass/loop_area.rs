@@ -54,6 +54,7 @@ use crate::blend::fillet_section::station::knot;
 use crate::kernel::Kernel;
 use crate::nurbs::curve_enclosure::ders_basis_flat;
 use crate::{Result, SolidError};
+use solidcore_nurbs::basis::binomial;
 
 const OP: &str = "mass::loop_area";
 
@@ -115,15 +116,6 @@ fn inverse_factorial(n: usize) -> Ivl {
         f *= i as f64; // exact through 22!
     }
     Ivl::from(1.0) / Ivl::from(f)
-}
-
-/// `C(n, i)`, exact for the orders used here.
-fn binomial(n: usize, i: usize) -> f64 {
-    let mut c = 1.0_f64;
-    for j in 1..=i {
-        c = c * (n - j + 1) as f64 / j as f64;
-    }
-    c
 }
 
 /// `int x^i` over `[xl, xh]`, enclosed.

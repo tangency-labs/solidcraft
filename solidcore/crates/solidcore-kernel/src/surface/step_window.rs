@@ -44,6 +44,7 @@ use crate::nurbs::math::{CPoint, NOW};
 use crate::nurbs::nurbs_crv::create_bez_segments;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::surface_point_solve::p2::with_out_of_bounds_enabled;
+use solidcore_nurbs::basis::binomial;
 
 const OP: &str = "surface::step_window::face_window";
 
@@ -1118,10 +1119,6 @@ fn derivative(c: &[f64]) -> Vec<f64> {
             _ => 0.0,
         })
         .collect()
-}
-
-fn binomial(n: usize, r: usize) -> f64 {
-    (0..r).fold(1.0, |acc, i| acc * (n - i) as f64 / (i + 1) as f64)
 }
 
 /// The Bernstein coefficients of a product.

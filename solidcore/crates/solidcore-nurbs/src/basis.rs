@@ -243,4 +243,23 @@ mod tests {
             }
         }
     }
+
+    /// Every coefficient up to `n = 54` is the exact integer (Pascal's rule in `u64`), and it is
+    /// zero for `k > n`.
+    #[test]
+    fn binomial_is_pascals_triangle_and_zero_past_its_row() {
+        let mut row = vec![1_u64];
+        for n in 0..=54 {
+            for (k, &want) in row.iter().enumerate() {
+                assert_eq!(binomial(n, k).to_bits(), (want as f64).to_bits(), "C({n}, {k})");
+            }
+            assert_eq!(binomial(n, n + 1), 0.0);
+            assert_eq!(binomial(n, n + 7), 0.0);
+            let mut next = vec![1; n + 2];
+            for k in 1..=n {
+                next[k] = row[k - 1] + row[k];
+            }
+            row = next;
+        }
+    }
 }

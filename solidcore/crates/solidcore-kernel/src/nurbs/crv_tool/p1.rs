@@ -60,6 +60,7 @@ use crate::nurbs::geom::dist_cpt_cpt_homo;
 use crate::nurbs::knots::{KnotVector, Side, BEZIER_POLL_MASK, MAX_DEGREE};
 use crate::nurbs::math::CPoint;
 use crate::nurbs::srf_basic::{WEIGHT_MAX, WEIGHT_MIN};
+use solidcore_nurbs::basis::binomial;
 
 /// Upstream `cto`: relative parameter tolerance of the basis maxima searched by
 /// [`Curve::remove_knot`] (scaled by the parameter range).
@@ -1187,14 +1188,6 @@ pub(crate) struct ElevationPlan {
 enum PlanPoint {
     Copy(usize),
     Blossom { span: usize, args: usize },
-}
-
-/// `C(n, k)` as a float (exact for the degrees used).
-fn binomial(n: usize, k: usize) -> f64 {
-    if k > n {
-        return 0.0;
-    }
-    (0..k).fold(1.0, |acc, i| acc * ((n - i) as f64) / ((i + 1) as f64))
 }
 
 impl ElevationPlan {
