@@ -35,7 +35,8 @@
 //! far side: nothing of it is left behind, but the layer ends on it); or a part of the body
 //! joined to the far side of a face they lie wholly behind reaches the layer (a flat on a bolt's
 //! head alone, moved in past the top of the shaft: the shaft is not behind the flat, and
-//! stays), or something stands out of the walls in the layer (a rod on a side, [`stands_out`]).
+//! stays), or something stands out of the walls in the layer (a rod on a side, [`stands_out`]),
+//! or a round at the foot of what stands on one reaches into it ([`round_in_layer`]).
 //! Outward: a wall of another kind, or one askew to the plane, a round the faces run
 //! into tangentially (a blend on their edge), two walls that touch at a corner, sides that only
 //! touch at the new plane, though one closes there, or a side that closes there between two that
@@ -47,6 +48,7 @@
 use super::{moved_faces, normal_at, outward, same_surface, Moved};
 use crate::error::Result;
 use crate::geom::axis2_placement::Axis2Placement;
+use crate::geom::tol::ANG_TOL_DEG;
 use crate::kernel::Kernel;
 use crate::math::{det, Point3, Vec2, Vec3};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
@@ -275,6 +277,46 @@ fn goes_down(k: &Kernel, b: &mut Brep, m: &Moved<'_>, e: EdgeId, f: FaceId) -> R
     Ok(false)
 }
 
+/// Whether a round that the wall `g` runs into smoothly (at the foot of a leg on it) reaches into
+/// the layer: an edge there with a tangent face beyond, in a loop of `g` with none of the body's
+/// `own` faces on it. [`convex`] cannot tell which side of `g` such a round is on. The general
+/// move refuses a round its moved edge would cross (`round_at_crossing`, #38858).
+fn round_in_layer(
+    k: &Kernel,
+    b: &mut Brep,
+    m: &Moved<'_>,
+    depth: f64,
+    g: FaceId,
+    own: &[FaceId],
+) -> Result<bool> {
+    let reached = in_layer(k, b, m, depth, g)?;
+    for lu in face4::upward_loopuses(b, g, false, None)? {
+        let mut edges = Vec::new();
+        let mut apart = true;
+        for eu in eu1::loopuse_edgeuses(b, lu)? {
+            let Some(e) = eu1::edge(b, eu)? else {
+                continue;
+            };
+            let faces = edge::faces(b, e, None)?;
+            apart &= !faces
+                .iter()
+                .any(|f| *f != g && (own.contains(f) || m.picked.contains(f)));
+            edges.push(e);
+        }
+        if !apart {
+            continue;
+        }
+        for e in edges {
+            if reached.iter().any(|(r, _)| *r == e)
+                && edge::is_tangent_edge(k, b, e, ANG_TOL_DEG, false)?
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Whether something stands out of the body in the layer (a rod on a wall): it is not behind
 /// the moved faces, though it is one piece with what is. The body itself goes down from the
 /// moved faces over convex edges ([`goes_down`], `own`: a chamfer, the wall below it). What is joined to it at an edge that is not convex stands out
@@ -291,6 +333,11 @@ fn stands_out(k: &Kernel, b: &mut Brep, m: &Moved<'_>, depth: f64) -> Result<boo
             if !own.contains(&f) && goes_down(k, b, m, e, f)? {
                 own.push(f);
             }
+        }
+    }
+    for &g in &own {
+        if round_in_layer(k, b, m, depth, g, &own)? {
+            return Ok(true);
         }
     }
     let mut walls = own.clone();

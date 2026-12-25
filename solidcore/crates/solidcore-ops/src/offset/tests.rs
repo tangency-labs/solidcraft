@@ -23801,6 +23801,85 @@ fn a_flat_moved_in_leaves_a_rod_on_a_leaning_or_an_inner_wall() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A 20 mm cube with a rod along y on its side y = 20, 8 long (`leg`), or a hole 8 deep in that
+/// side: of radius 3 about z = 10, its edge on the side rounded 1.
+fn rounded_on_a_side(leg: bool) -> Body {
+    let (from, op) = if leg {
+        (16.0, crate::BooleanOp::Union)
+    } else {
+        (12.0, crate::BooleanOp::Subtract)
+    };
+    let pin = make_cylinder([10.0, -10.0, from], 3.0, 12.0).unwrap();
+    let turn = crate::affine::rotation([0.0; 3], [1.0, 0.0, 0.0], -PI / 2.0).unwrap();
+    pin.transform(&turn).unwrap();
+    let cube = make_box([0.0; 3], [20.0; 3]).unwrap();
+    let b = crate::boolean::boolean(cube, pin, op).unwrap().unwrap();
+    let edge = edge_at(&b, [10.0, 20.0, 13.0]);
+    blend(&b, Blend::Round, &[edge], &[1.0], &[], Corners::Filled).unwrap();
+    b
+}
+
+/// The volume below z = `h` of the leg or the hole of [`rounded_on_a_side`], its round with it.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn rounded_pin_below(h: f64) -> f64 {
+    let below = |r: f64| PI * r * r - disc_beyond(r, h - 10.0);
+    // (the round has the radius 4 - cos a at sin a along the axis)
+    let n = 20_000;
+    let step = PI / 2.0 / f64::from(n);
+    let round: f64 = (0..n)
+        .map(|i| (f64::from(i) + 0.5) * step)
+        .map(|a| below(4.0 - a.cos()) * a.cos() * step)
+        .sum();
+    7.0 * below(3.0) + round
+}
+
+/// The top of [`rounded_on_a_side`] moved `d`: it gives the volume `want`, where there is one, or
+/// is refused and leaves the body as it was. Whether it was built.
+fn top_beside_a_round_moved(leg: bool, d: f64, want: Option<f64>) -> bool {
+    let (record, _) = rounded_on_a_side(leg).to_record().unwrap();
+    let (b, _) = Body::from_record(&record, true).unwrap();
+    let before = volume(&b);
+    let got = face_at_z_moved_with(&b, 20.0, (10.0, 10.0), d, Contract::Closed);
+    if let Ok(v) = &got {
+        assert!(
+            want.is_some_and(|w| rel(*v, w) < 1e-9),
+            "moved {d}: {v}, expected {want:?} or a refusal"
+        );
+    } else {
+        assert!(rel(volume(&b), before) < 1e-12, "{d}: the body changed");
+    }
+    got.is_ok()
+}
+
+/// #33940: the top of a cube moved down past a leg on its side whose foot is rounded. Over the
+/// round the leg stays whole. Under the leg but across its round (z = 6.5) there is no such body;
+/// under both, the leg drawn there stands free, with no wall to round its foot on. Each is that
+/// body or refused.
+#[test]
+fn a_flat_moved_in_below_a_leg_with_a_rounded_foot_is_right_or_refused() {
+    all_fixes();
+    let whole = 6400.0 + rounded_pin_below(20.0);
+    assert!(top_beside_a_round_moved(true, -4.0, Some(whole)));
+    top_beside_a_round_moved(true, -13.5, None);
+    for d in [-15.0, -17.0] {
+        let drawn = 400.0 * (20.0 + d) + 72.0 * PI;
+        top_beside_a_round_moved(true, d, Some(drawn));
+    }
+}
+
+/// #33940: the top of a cube moved down past a hole in its side whose rim is rounded: to the
+/// hole's top, its middle, across the round below it, and past it all. Each is the body drawn that
+/// high, with what is left of the hole and its round, or refused.
+#[test]
+fn a_flat_moved_in_past_a_hole_with_a_rounded_rim_is_right_or_refused() {
+    all_fixes();
+    let drawn = |d: f64| 400.0 * (20.0 + d) - rounded_pin_below(20.0 + d);
+    assert!(top_beside_a_round_moved(false, -4.0, Some(drawn(-4.0))));
+    for d in [-7.0, -10.0, -13.5, -15.0] {
+        top_beside_a_round_moved(false, d, Some(drawn(d)));
+    }
+}
+
 /// #33940: a rod on a wall whose side is one face with a face of the body stands out of the wall
 /// all the same. A rod of radius 2 (its axis at z = 3.5, along y or against it) stands 2.5 out of
 /// an inner wall of an L, 10 high, and reaches 0.5 over the new top at z = 5. A groove from
