@@ -3585,6 +3585,165 @@ fn a_bore_recut_coaxially_at_its_own_radius_keeps_the_block() {
     );
 }
 
+// ---- holes overlapping by 2e-5 cut far from the origin (#34643) -----------------------
+
+/// tangency-labs/solidcraft#34643: cutting round holes that overlap by 2e-5 mm into their
+/// neighbours must produce a valid closed solid far from the origin just as it does at the
+/// origin, for both linear patterns (Repro 1) and circular patterns (Repro 2).
+#[test]
+fn holes_overlapping_by_2e_5_cut_cleanly_far_from_origin() {
+    let lens_area = |r: f64, d: f64| -> f64 {
+        2.0 * r * r * det::acos(d / (2.0 * r)) - 0.5 * d * (4.0 * r * r - d * d).sqrt()
+    };
+
+    let mut failed = Vec::new();
+    let make_cyl = |k: &mut Kernel, base: Point3, rad: f64, ht: f64, rot: f64| {
+        let mut c = api::create_cylinder(k, Point3::new(0.0, 0.0, 0.0), rad, ht).unwrap();
+        let (c_ang, s_ang) = (det::cos(rot), det::sin(rot));
+        let place = Axis2Placement::new(
+            base,
+            Vec3::new(c_ang, s_ang, 0.0),
+            Vec3::new(-s_ang, c_ang, 0.0),
+        );
+        solidcore::topology::brep::p5::transform(k, &mut c, &place, None, false).unwrap();
+        c
+    };
+
+    // Repro 1: 120 x 40 x 10 plate (along X and along Y), five Ø8 holes spaced 7.99998 apart
+    // (both unrotated seam and SolidCraft's rotated seam angle 0.6131 rad).
+    let r = 4.0;
+    let h = 10.0;
+    let spacing = 7.99998;
+    let want_lin = 120.0 * 40.0 * h - h * (5.0 * PI * r * r - 4.0 * lens_area(r, spacing));
+    for (label, corner) in [
+        ("origin", Point3::new(0.0, 0.0, 0.0)),
+        ("10k", Point3::new(10_000.0, -20_000.0, 5_000.0)),
+        ("100k", Point3::new(100_000.0, -200_000.0, 50_000.0)),
+    ] {
+        for (seam_label, rot) in [("seam0", 0.0), ("seam6131", 0.6131)] {
+            for (dir_label, bx, by, base0, step) in [
+                (
+                    "along_x",
+                    120.0,
+                    40.0,
+                    Vec3::new(44.00004, 20.0, 0.0),
+                    Vec3::new(spacing, 0.0, 0.0),
+                ),
+                (
+                    "along_y",
+                    40.0,
+                    120.0,
+                    Vec3::new(20.0, 44.00004, 0.0),
+                    Vec3::new(0.0, spacing, 0.0),
+                ),
+            ] {
+                let mut k = rig_kernel();
+                let mut body = Some(api::create_box(&mut k, corner, bx, by, h).unwrap());
+                for i in 0u32..5 {
+                    let pos = if i == 1 {
+                        corner + base0 + step
+                    } else {
+                        corner + base0 + f64::from(i) * step
+                    };
+                    let hole = make_cyl(&mut k, pos, r, h, rot);
+                    let cur = body.take().unwrap();
+                    match boolean_difference(&mut k, cur, hole) {
+                        Ok(next) => body = Some(next),
+                        Err(e) => {
+                            failed.push(format!("lin {label} {seam_label} {dir_label} h{i}: {e}"));
+                            break;
+                        }
+                    }
+                }
+                if let Some(mut out) = body {
+                    let check = check_brep(&mut k, &mut out, CheckLevel::Level2).unwrap();
+                    let manifold =
+                        solidcore::topology::brep::is_outward_touching_solids(&mut k, &mut out)
+                            .unwrap();
+                    let got = volume_of(&k, &mut out);
+                    let rel = (got - want_lin).abs() / want_lin;
+                    if !check.is_valid() {
+                        failed.push(format!(
+                            "lin {label} {seam_label} {dir_label}: Level2 invalid: {:?}",
+                            check.lines()
+                        ));
+                    } else if !manifold {
+                        failed.push(format!(
+                            "lin {label} {seam_label} {dir_label}: not a closed manifold solid"
+                        ));
+                    } else if rel.is_nan() || rel > 1e-5 {
+                        failed.push(format!(
+                            "lin {label} {seam_label} {dir_label}: vol={got} vs {want_lin} (rel={rel:.3e})"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // Repro 2: Ø0.8 x 0.1 disc, six Ø0.1 holes on a radius-0.09998 ring.
+    let rc = 0.05;
+    let hc = 0.1;
+    let ring = 0.09998;
+    let want_circ = hc * (PI * 0.4 * 0.4 - 6.0 * PI * rc * rc + 6.0 * lens_area(rc, ring));
+    for (label, center) in [
+        ("origin", Point3::new(0.0, 0.0, 0.0)),
+        ("1k", Point3::new(1_000.0, -2_000.0, 500.0)),
+        ("100k", Point3::new(100_000.0, -200_000.0, 50_000.0)),
+    ] {
+        for (seam_label, rot) in [("seam0", 0.0), ("seam6131", 0.6131)] {
+            let mut k = rig_kernel();
+            let mut body = Some(make_cyl(&mut k, center, 0.4, hc, rot));
+            for i in 0u32..6 {
+                let ang = f64::from(i) * PI / 3.0;
+                let p = Point3::new(
+                    center.x + ring * det::cos(ang),
+                    center.y + ring * det::sin(ang),
+                    center.z,
+                );
+                let hole = make_cyl(&mut k, p, rc, hc, rot);
+                let cur = body.take().unwrap();
+                match boolean_difference(&mut k, cur, hole) {
+                    Ok(next) => body = Some(next),
+                    Err(e) => {
+                        failed.push(format!("circ {label} {seam_label} hole {i}: {e}"));
+                        break;
+                    }
+                }
+            }
+            if let Some(mut body) = body {
+                let check = check_brep(&mut k, &mut body, CheckLevel::Level2).unwrap();
+                let manifold =
+                    solidcore::topology::brep::is_outward_touching_solids(&mut k, &mut body)
+                        .unwrap();
+                let got = volume_of(&k, &mut body);
+                let rel = (got - want_circ).abs() / want_circ;
+                if !check.is_valid() {
+                    failed.push(format!(
+                        "circ {label} {seam_label}: Level2 invalid: {:?}",
+                        check.lines()
+                    ));
+                } else if !manifold {
+                    failed.push(format!(
+                        "circ {label} {seam_label}: not a closed manifold solid"
+                    ));
+                } else if rel.is_nan() || rel > 1e-5 {
+                    failed.push(format!(
+                        "circ {label} {seam_label}: vol={got} vs {want_circ} (rel={rel:.3e})"
+                    ));
+                }
+            }
+        }
+    }
+
+    assert!(
+        failed.is_empty(),
+        "#34643 failures ({}):\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+}
+
 // ---- two parallel cylinders overlapping by 2e-5 across scales (#35263) ----------------
 
 /// tangency-labs/solidcraft#35263: two equal parallel cylinders along Z whose axes are
@@ -3681,4 +3840,69 @@ fn two_parallel_cylinders_overlapping_by_2e_5_join_and_intersect_across_scales()
         failed.len(),
         failed.join("\n")
     );
+}
+
+/// The prism over polygon `q` (counterclockwise) from `z.0` to `z.1`.
+fn prism_over(k: &mut Kernel, q: &[(f64, f64)], z: (f64, f64)) -> Brep {
+    let sides: Vec<Curve> = q
+        .iter()
+        .zip(q.iter().cycle().skip(1))
+        .map(|(a, b)| {
+            Curve::from(
+                solidcore::primitive::api_curves::create_line_segment(
+                    Point3::new(a.0, a.1, z.0),
+                    Point3::new(b.0, b.1, z.0),
+                )
+                .unwrap(),
+            )
+        })
+        .collect();
+    let refs: Vec<_> = sides.iter().map(Some).collect();
+    create_linear_sweep(k, &refs, Vec3::Z, z.1 - z.0, true).unwrap()
+}
+
+/// tangency-labs/solidcraft#31189: a wedge standing on a plate with one side on the plate's
+/// wall, `gap` lower, and the other `turn` degrees off it, running into the plate from the corner
+/// the two walls share. That other side crosses the plate's wall `gap / sin(turn)` from the
+/// corner. The plate's wall is one with the wedge's first side, and a wedge's two sides meet
+/// only at its corner, so the crossing is the corner; past the two tolerances' sum (2e-5) it
+/// was a second vertex, and the union was refused ("another entity is already related to the
+/// other one"). The first three crossings lie 2.2e-5, 3.1e-5 and 3.9e-5 off; the last two,
+/// 1.4e-5 and 1.9e-5, always united. The prisms touch in the plane z = 0 only, so the volume
+/// is the sum of theirs.
+#[test]
+fn a_wedge_whose_side_leaves_a_shared_corner_at_a_shallow_angle_joins_its_plate() {
+    for (turn, gap) in [
+        (9.0_f64, 3.5e-6),
+        (15.0, 8e-6),
+        (5.625, 3.8e-6),
+        (15.0, 3.5e-6),
+        (25.0, 8e-6),
+    ] {
+        let t = turn.to_radians();
+        let foot = (-4.0 * det::cos(t), -4.0 * det::sin(t));
+        let plate = [
+            foot,
+            (0.0, 0.0),
+            (3.5, 3.5),
+            (3.5, 14.0),
+            (-12.0, 14.0),
+            (-12.0, foot.1),
+        ];
+        let wedge = [(foot.0, foot.1 - gap), (0.0, -gap), (foot.0, -gap)];
+        let want = signed_area(&plate) * 5.0 + signed_area(&wedge) * 7.0;
+        let mut k = rig_kernel();
+        let a = prism_over(&mut k, &plate, (-5.0, 0.0));
+        let b = prism_over(&mut k, &wedge, (0.0, 7.0));
+        let mut u = boolean_union(&mut k, a, b)
+            .unwrap_or_else(|e| panic!("{turn} degrees, {gap} apart: {e}"));
+        let check = check_brep(&mut k, &mut u, CheckLevel::Level2).unwrap();
+        assert!(check.is_valid(), "{turn} degrees: {:?}", check.lines());
+        assert!(solidcore::topology::brep::p2::is_manifold_solid(&u).unwrap());
+        let got = volume_of(&k, &mut u);
+        assert!(
+            (got - want).abs() <= VOLUME_REL_TOL * want,
+            "{turn} degrees, {gap} apart: volume {got} vs {want}"
+        );
+    }
 }

@@ -157,3 +157,42 @@ fn a_0_69_0_design_importing_a_closed_surface_model_keeps_its_solid_and_cut() {
     assert!((m.area - 2400.0).abs() < 1e-2, "fresh surface area {} vs 2400", m.area);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `loose-step-part-0.69.0.sc`, saved by SolidCraft 0.69.0 (`file.insert_step`), and
+/// `loose-step-part-0.70.0.sc`, the same design opened and saved again by 0.70.0: a 9 x 7.2 x
+/// 3.6 mm box with a hole of radius 1.5 through it, two of its corners 0.7 mm off their edges.
+/// It comes in as surfaces, five of its seven faces: the two ends with the hole, the hole's wall
+/// and two sides. On the exact box those are 2 (9 x 7.2 - 2.25 pi) + 10.8 pi + 9 x 3.6 + 7.2 x 3.6
+/// = 207.71 mm²; the moved corners change that by less than 0.7 mm times the 4 x 7.2 mm of edges
+/// that end at them on those faces. 0.70.0 rebuilt the part with an edge tolerance over the 1 mm
+/// a body may have: it was drawn, but could not be measured and none of its faces picked.
+#[test]
+fn a_loose_step_part_saved_by_an_older_version_can_be_measured() {
+    use std::f64::consts::PI;
+    let exact = 2.0 * (9.0 * 7.2 - 2.25 * PI) + 10.8 * PI + 9.0 * 3.6 + 7.2 * 3.6;
+    solidcraft_kernel::rigor::following_designs(|| {
+        for file in ["loose-step-part-0.69.0.sc", "loose-step-part-0.70.0.sc"] {
+            solidcraft_kernel::forget_recent_step_imports();
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+            let mut s = crate::session();
+            s.execute("doc.open", &json!({"path": path})).unwrap();
+            let area = |s: &mut Session, when: &str| {
+                let m = s.execute("inspect.measure", &json!({})).unwrap();
+                let b = &m["bodies"][0];
+                assert_eq!(b["faces"].as_u64(), Some(5), "{file} {when}: {m}");
+                assert_eq!(b["closed"].as_bool(), Some(false), "{file} {when}: {m}");
+                let area = b["area_mm2"].as_f64().unwrap_or_else(|| panic!("{file} {when}: {m}"));
+                assert!((area - exact).abs() < 0.7 * 4.0 * 7.2, "{file} {when}: {area} vs {exact}");
+                area
+            };
+            let opened = area(&mut s, "as opened");
+            s.settle_recheck(true);
+            let rechecked = area(&mut s, "after the recheck");
+            assert!((rechecked - opened).abs() < 1e-9 * exact, "{file}: {rechecked} vs {opened}");
+            solidcraft_kernel::forget_recent_step_imports();
+            s.execute("timeline.compute_all", &json!({})).unwrap();
+            let rebuilt = area(&mut s, "rebuilt");
+            assert!((rebuilt - opened).abs() < 1e-9 * exact, "{file}: {rebuilt} vs {opened}");
+        }
+    });
+}
