@@ -3,9 +3,12 @@ use std::path::{Path, PathBuf};
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
-use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader, box_solid, step_export_products};
+use solidcraft_kernel::{
+    ExportBody, ExportProduct, StatedCheck, StatedChecks, StatedQuantity, StatedReason, StatedScope, StatedStatus, StatedValue, StepHeader,
+    box_solid, step_export_products,
+};
 
-use super::{InsertStepParams, StepInserted};
+use super::{FileChecks, InsertStepParams, StepInserted};
 use crate::Session;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
 use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
@@ -549,4 +552,126 @@ fn surface_bodies_are_listed_only_when_a_body_fell_back_to_surfaces() {
     assert_eq!(split["surface_bodies"].as_array().map(Vec::len), Some(1), "{split}");
     let solids = run(json!({"path": frame, "split_to_files": true, "split_folder": parts.to_string_lossy(), "overwrite": true}));
     assert!(solids.get("surface_bodies").is_none(), "{solids}");
+}
+
+/// The STEP file at `path` with a volume of `volume` mm³ stated for its product `name`; with
+/// `unit` false, without the unit.
+fn stating_volume(path: &str, name: &str, volume: f64, unit: bool, as_name: &str) -> String {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{e}"));
+    // From the product to its formation, its definition and its shape: each names the one before.
+    let id = |needle: &str, last: &str| -> String {
+        let found = |l: &&str| l.split_once('=').is_some_and(|(_, e)| e.trim_start().starts_with(needle) && e.contains(last));
+        let line = text.lines().find(found).unwrap_or_else(|| panic!("no {needle} with {last} in {text}"));
+        line.split('=').next().unwrap_or_default().trim().to_string()
+    };
+    let product = id("PRODUCT(", &format!("'{name}'"));
+    let formation = id("PRODUCT_DEFINITION_FORMATION(", &format!(",{product})"));
+    let definition = id("PRODUCT_DEFINITION(", &format!(",{formation},"));
+    let shape = id("PRODUCT_DEFINITION_SHAPE(", &format!(",{definition})"));
+    let unit = if unit { "#90004" } else { "$" };
+    let stated = format!(
+        "#90000=PROPERTY_DEFINITION('geometric validation property','',{shape});\n\
+         #90001=REPRESENTATION('',(#90002),#90007);\n\
+         #90002=MEASURE_REPRESENTATION_ITEM('volume measure',VOLUME_MEASURE({volume:?}),{unit});\n\
+         #90003=PROPERTY_DEFINITION_REPRESENTATION(#90000,#90001);\n\
+         #90004=DERIVED_UNIT((#90005));\n#90005=DERIVED_UNIT_ELEMENT(#90006,3.);\n\
+         #90006=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n#90007=REPRESENTATION_CONTEXT('','');\n"
+    );
+    let end = text.rfind("ENDSEC;").unwrap_or_else(|| panic!("{text}"));
+    let path = Path::new(path).with_file_name(as_name);
+    std::fs::write(&path, format!("{}{stated}{}", &text[..end], &text[end..])).unwrap_or_else(|e| panic!("{e}"));
+    path.to_string_lossy().to_string()
+}
+
+/// `checks` has a row for each value the file states, with what came of it: the post of the frame,
+/// 4 × 30 × 4 = 480 mm³, stated right, 2 % too large, and right but without its unit. The frame and
+/// its plate, for which the file states nothing, are counted. `doc.open` and `split_to_files` reply
+/// the same.
+#[test]
+fn checks_say_what_came_of_each_value_the_file_states() {
+    let dir = folder("checks");
+    let frame = frame_file(&dir);
+    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut run = |p: Value| {
+        let r = s.execute("file.insert_step", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        matches(&r);
+        r
+    };
+    let warned = |r: &Value| r["warnings"].as_array().unwrap().iter().filter(|w| w.as_str().unwrap().contains("the file states")).count();
+    let counts =
+        |r: &Value| ["matches", "differs", "not_checked", "not_stated"].map(|k| r["checks"][k].as_u64().unwrap_or_else(|| panic!("{k}: {r}")));
+
+    let none = run(json!({"path": frame}));
+    assert_eq!(counts(&none), [0, 0, 0, 3], "nothing stated is nothing checked: {none}");
+    assert_eq!(none["checks"]["rows"], json!([]));
+
+    let right_file = stating_volume(&frame, "Post", 480.0, true, "right.step");
+    let right = run(json!({"path": right_file}));
+    assert_eq!(counts(&right), [1, 0, 0, 2], "{right}");
+    assert_eq!(warned(&right), 0, "{right}");
+    let row = &right["checks"]["rows"][0];
+    assert_eq!((&row["scope"], &row["quantity"], &row["status"]), (&json!("part"), &json!("volume"), &json!("matches")), "{right}");
+    assert_eq!((&row["path"], &row["stated"]), (&json!(["Frame", "Post"]), &json!(480.0)), "{right}");
+    assert!((row["measured"].as_f64().unwrap() - 480.0).abs() < 1e-6 && (row["limit"].as_f64().unwrap() - 0.48).abs() < 1e-9, "{right}");
+    assert!(row.get("reason").is_none() && row.get("count").is_none() && row.get("name").is_none(), "{right}");
+
+    let large = run(json!({"path": stating_volume(&frame, "Post", 489.6, true, "large.step")}));
+    assert_eq!((counts(&large), warned(&large)), ([0, 1, 0, 2], 1), "{large}");
+    assert_eq!(large["checks"]["rows"][0]["status"], "differs");
+    assert!((large["checks"]["rows"][0]["deviation"].as_f64().unwrap() - 9.6).abs() < 1e-6, "{large}");
+
+    let bare_file = stating_volume(&frame, "Post", 480.0, false, "bare.step");
+    let bare = run(json!({"path": bare_file}));
+    assert_eq!((counts(&bare), warned(&bare)), ([0, 0, 1, 2], 1), "{bare}");
+    let expected = json!({"scope": "part", "path": ["Frame", "Post"], "quantity": "volume", "status": "not_checked", "reason": "unit_not_read"});
+    assert_eq!(bare["checks"]["rows"][0], expected);
+
+    let parts = dir.join("parts");
+    std::fs::create_dir_all(&parts).unwrap();
+    let split = run(json!({"path": bare_file, "split_to_files": true, "split_folder": parts.to_string_lossy(), "overwrite": true}));
+    assert_eq!(split["checks"], bare["checks"], "{split}");
+    // One body of the file is not the file, so nothing is checked.
+    let one = run(json!({"path": right_file, "body_index": 0}));
+    assert!(one.get("checks").is_none(), "{one}");
+
+    let mut fresh = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let opened = fresh.execute("doc.open", &json!({"path": right_file})).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(opened["checks"], right["checks"], "{opened}");
+}
+
+/// The list of rows has a limit, and what it leaves out is counted: first the values that match,
+/// as they need no attention, then the last of the others.
+#[test]
+fn a_long_list_of_checks_keeps_what_needs_attention() {
+    let row = |status, reason| StatedCheck {
+        scope: StatedScope::Part,
+        path: vec!["Pin".into()],
+        quantity: StatedQuantity::Volume,
+        name: String::new(),
+        stated: Some(StatedValue::Number(1.0)),
+        measured: None,
+        deviation: None,
+        limit: None,
+        status,
+        reason,
+        count: 1,
+    };
+    let of = |matching: usize, differing: usize, unchecked: usize| {
+        let rows = std::iter::repeat_n(row(StatedStatus::Matches, None), matching)
+            .chain(std::iter::repeat_n(row(StatedStatus::NotChecked, Some(StatedReason::MeshBody)), unchecked))
+            .chain(std::iter::repeat_n(row(StatedStatus::Differs, None), differing))
+            .collect();
+        let checks = FileChecks::new(&StatedChecks { rows, not_stated: 5 });
+        assert_eq!((checks.matches, checks.differs, checks.not_checked, checks.not_stated), (matching, differing, unchecked, 5));
+        let listed = |status| checks.rows.iter().filter(|r| r.status == status).count();
+        assert!(
+            checks
+                .rows
+                .is_sorted_by_key(|r| [StatedStatus::Differs, StatedStatus::NotChecked, StatedStatus::Matches].iter().position(|s| *s == r.status))
+        );
+        ([listed(StatedStatus::Matches), listed(StatedStatus::Differs), listed(StatedStatus::NotChecked)], checks.rows_left_out)
+    };
+    assert_eq!(of(190, 4, 6), ([190, 4, 6], None));
+    assert_eq!(of(191, 4, 6), ([0, 4, 6], Some(191)));
+    assert_eq!(of(10, 900, 300), ([0, 900, 100], Some(210)));
 }
