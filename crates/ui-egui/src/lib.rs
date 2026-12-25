@@ -445,7 +445,6 @@ pub mod save_job;
 mod scale_bar;
 pub mod scenario;
 pub(crate) mod scene_palette;
-pub(crate) mod section_sketch;
 pub mod select_other;
 pub mod selection;
 pub(crate) mod selection_mode;
@@ -478,6 +477,7 @@ mod sketch_drag_ui_tests;
 #[cfg(test)]
 mod sketch_edit_tests;
 mod sketch_families;
+pub(crate) mod sketch_from_section;
 mod sketch_group_canvas;
 mod sketch_group_tree;
 #[cfg(test)]

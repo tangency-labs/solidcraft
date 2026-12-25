@@ -9,7 +9,7 @@ use solidcraft_geom::prelude::*;
 use super::CommandSpec;
 use super::board_import::run;
 use crate::params::{bad, str_, string_list};
-use crate::schema::{TypedContract, output_schema_for, section_sketch as contract};
+use crate::schema::{TypedContract, output_schema_for, sketch_from_section as contract};
 use crate::{EngineError, Result, Session};
 
 const CMD: &str = "sketch.from_section";

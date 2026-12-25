@@ -1514,7 +1514,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
     if let Some(plane) = app.menu.section_plane.filter(|id| app.session.section.iter().any(|c| c.id == *id)) {
         v.push(act("ui.editSectionView", "Edit Section View", "section").with(json!({ "plane": plane })));
         v.push(act("ui.sectionViewOff", "Turn Off Section View", "section").with(json!({ "plane": plane })));
-        v.extend(app.menu.section_cut.and_then(|cut| crate::section_sketch::menu_item(app, cut)));
+        v.extend(app.menu.section_cut.and_then(|cut| crate::sketch_from_section::menu_item(app, cut)));
         v.push(Item::sep());
     }
     let sketch = app.menu.ink_sketch.or_else(|| sel_sketch(app));
