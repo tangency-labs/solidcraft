@@ -23,6 +23,7 @@ impl FeatureKind {
                 | FeatureKind::Cone { operation: Operation::NewBody, .. }
                 | FeatureKind::Wedge { operation: Operation::NewBody, .. }
                 | FeatureKind::Pipe { operation: Operation::NewBody, .. }
+                | FeatureKind::SolidSweep { operation: Operation::NewBody, .. }
                 | FeatureKind::BoundaryFill { operation: Operation::NewBody, .. }
                 | FeatureKind::Thicken { operation: Operation::NewBody, .. }
                 | FeatureKind::Coil { operation: Operation::NewBody, .. }

@@ -144,6 +144,10 @@ pub enum Construction {
     /// section (or along the walls drafted beside it). Not a bridge: a kernel may build bridges
     /// and not this skin, or the other way round.
     LoftEnds,
+    /// A T-spline Surface's side attached to a chain of another body's edges
+    /// (`surface.tspline.attach`): the side meets the chain (G0), and the faces beside it in tangent
+    /// plane (G1) or curvature (G2). A linear cage attaches at G0 only.
+    TsplineAttach,
 }
 
 impl Construction {
@@ -154,7 +158,9 @@ impl Construction {
             Construction::Match | Construction::BlendCurve | Construction::Fillet | Construction::FilletCorner | Construction::Extend => {
                 Continuity::G1
             }
-            Construction::Patch | Construction::Bridge | Construction::Network | Construction::LoftEnds => Continuity::G0,
+            Construction::Patch | Construction::Bridge | Construction::Network | Construction::LoftEnds | Construction::TsplineAttach => {
+                Continuity::G0
+            }
         }
     }
 
@@ -170,6 +176,7 @@ impl Construction {
             Construction::FilletCorner => "a fillet's corners",
             Construction::Extend => "a surface extension",
             Construction::LoftEnds => "a loft's ends",
+            Construction::TsplineAttach => "a T-spline side attached to edges",
         }
     }
 }
@@ -311,9 +318,11 @@ mod tests {
     }
 
     /// With no kernel active, an order is checked against the kernel we ship, by its name; a build
-    /// without one refuses every order and offers what a kernel that says nothing builds.
+    /// without one refuses every order and offers what a kernel that says nothing builds. It holds
+    /// the route's lock, so a test in `asked` that installs a kernel cannot make one active meanwhile.
     #[test]
     fn with_no_kernel_active_the_shipped_kernel_answers() {
+        let _routing = crate::asked::routing();
         let shipped = Some(Shipped { kernel: "shipped", levels: ContinuityLevels::new(Continuity::G0, Continuity::G2) });
         assert_eq!(Continuity::G2.built_by(Construction::Network, shipped), Ok(Continuity::G2));
         let e = Continuity::G3.built_by(Construction::Network, shipped).err().map(|e| e.0).unwrap_or_default();

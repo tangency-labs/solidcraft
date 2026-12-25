@@ -24,6 +24,13 @@ pub trait ToolBody {
         false
     }
 
+    /// Present a note that appears after the user acted, under the row it is about (#34433). A host
+    /// whose form scrolls brings it into view on the frame it appears, as a refusal does (#8454,
+    /// #10428): under the fold in a short window it would be cut off by the footer.
+    fn note<'a>(&mut self, fields: impl IntoIterator<Item = Field<'a>>) {
+        self.show(fields);
+    }
+
     /// Present a disclosure before generating its potentially expensive contents.
     fn expanded(&mut self, id: &str, label: &str, default_open: bool) -> bool {
         let mut expanded = true;

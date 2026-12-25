@@ -327,7 +327,7 @@ mod tests {
     #[test]
     fn native_rim_routes_preserve_intrinsic_basis_logical_identity_and_reverse_direction() {
         let body = kernel::cylinder(Vec3::ZERO, Vec3::Z, 4.0, 5.0).unwrap();
-        let (id, edge) = body.record().edges.iter().enumerate().find(|(_, edge)| matches!(edge.curve, Curve::Circle { .. })).unwrap();
+        let (id, edge) = body.try_record().unwrap().edges.iter().enumerate().find(|(_, edge)| matches!(edge.curve, Curve::Circle { .. })).unwrap();
         let [a, b] = edge.interval;
         let range = [a * 0.83 + b * 0.17, a * 0.23 + b * 0.77];
         let expected = solidcraft_kernel::record_curve(edge.parameters()).unwrap();
@@ -366,10 +366,10 @@ mod tests {
         )
         .unwrap();
         let body = kernel::nurbs_sheet(&surface).unwrap();
-        let face = body.record().faces.first().unwrap();
+        let face = body.try_record().unwrap().faces.first().unwrap();
         let Loop::Edges { edges } = face.loops.first().unwrap() else { panic!("native sheet has a boundary") };
         let use_ = &edges[0];
-        let native = &body.record().edges[use_.edge as usize];
+        let native = &body.try_record().unwrap().edges[use_.edge as usize];
         let parameter = native.interval[0] * 0.65 + native.interval[1] * 0.35;
         let uv = pcurve_eval(&use_.pcurve, parameter).unwrap();
         let edge_id = use_.edge;

@@ -100,10 +100,18 @@ pub fn faces_along(k: &Kernel, b: &mut Brep, e: EdgeId, dir: Vec3) -> Result<[(F
 /// [`SolidError::InvalidInput`] for an edge without a blend edge use or its mate (not between
 /// two faces), or a face whose normal vanishes there; the evaluators' errors.
 pub fn wedge_at_middle(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<f64> {
+    let t = b.edge(e)?.interval.evaluate(0.5);
+    wedge_at(k, b, e, t)
+}
+
+/// [`wedge_at_middle`] at parameter `t` of the edge.
+///
+/// # Errors
+/// As [`wedge_at_middle`].
+pub(crate) fn wedge_at(k: &Kernel, b: &mut Brep, e: EdgeId, t: f64) -> Result<f64> {
     let u0 =
         edge::blend_edgeuse(k, b, e)?.ok_or_else(|| invalid("the edge has no blend edge use"))?;
     let u1 = eu1::radial(b, u0)?.ok_or_else(|| invalid("the edge lies on one face only"))?;
-    let t = b.edge(e)?.interval.evaluate(0.5);
     let (_, n0) = outward(k, b, u0, t)?;
     let (_, n1) = outward(k, b, u1, t)?;
     Ok(det::acos(n0.dot(n1).clamp(-1.0, 1.0)))
@@ -118,6 +126,30 @@ pub const SIDES_CHAIN_TURN: f64 = crate::math::PI / 90.0;
 /// set its chain's side: far above the rounding of a unit normal, so that the face that leans
 /// more is the same on every copy of the body.
 pub const SIDES_LEAN_APART: f64 = 1e-9;
+
+/// [`faces_along`] for a direction that was carried from one frame to another, whose last digits
+/// are not the same in every frame: the leans along `dir` as a unit vector, and where they differ
+/// by no more than [`SIDES_LEAN_APART`] both the first face's. Rounding then never says which face
+/// leans more: a near tie takes the edge's first face, as an exact one does.
+///
+/// # Errors
+/// As [`faces_along`]; [`SolidError::InvalidInput`] for a direction with no length.
+pub fn faces_along_steady(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    dir: Vec3,
+) -> Result<[(FaceId, f64); 2]> {
+    // By its largest component first, so that no square overflows or vanishes.
+    let largest = dir.x.abs().max(dir.y.abs()).max(dir.z.abs());
+    if !(largest > 0.0 && largest.is_finite()) {
+        return Err(invalid("the direction is finite and has a length"));
+    }
+    let scaled = Vec3::new(dir.x / largest, dir.y / largest, dir.z / largest);
+    let [(f0, l0), (f1, l1)] = faces_along(k, b, e, scaled * (1.0 / scaled.length()))?;
+    let apart = (l1 - l0).abs() > SIDES_LEAN_APART;
+    Ok([(f0, l0), (f1, if apart { l1 } else { l0 })])
+}
 
 /// The face of each of `edges` a two-sided chamfer's first size is along, `leans` each edge's
 /// two faces with how far each leans along the chooser's direction ([`faces_along`]), kept on
@@ -558,6 +590,57 @@ pub fn widest_wedge_bound(k: &Kernel, b: &mut Brep, e: EdgeId, gap: f64) -> Resu
     })
 }
 
+/// How many even points of each piece of an edge [`widest_wedge_at_points`] reads, the piece's
+/// ends included.
+const WEDGE_POINTS: usize = 17;
+
+/// The widest wedge between the faces of edge `e` (radians, as [`widest_wedge_bound`] measures
+/// it) among `WEDGE_POINTS` even points of each piece of the edge between the knots of its trim
+/// curves, both ends of each piece included. Read at points, not enclosed: a wedge wider between
+/// two of them is not seen. For an edge [`widest_wedge_bound`] cannot bound, where a reading is
+/// better than none. A point where a face has no normal (a pole) is passed over.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for an edge without a blend edge use or its mate, or one that
+/// can be read at none of the points; a cancellation.
+pub fn widest_wedge_at_points(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<f64> {
+    let u0 =
+        edge::blend_edgeuse(k, b, e)?.ok_or_else(|| invalid("the edge has no blend edge use"))?;
+    let u1 = eu1::radial(b, u0)?.ok_or_else(|| invalid("the edge lies on one face only"))?;
+    let interval = b.edge(e)?.interval;
+    let (t0, t1) = (interval.evaluate(0.0), interval.evaluate(1.0));
+    let (t0, t1) = (t0.min(t1), t0.max(t1));
+    let mut breaks = vec![t0, t1];
+    for u in [u0, u1] {
+        let trim = eu1::uv_trim_curve(b, u)?.0.and_then(trim_b_spline);
+        if let Some(net) = trim.and_then(|c| c.nurb.as_ref()) {
+            breaks.extend(net.knots().iter().copied().filter(|&t| t0 < t && t < t1));
+        }
+    }
+    breaks.sort_by(f64::total_cmp);
+    breaks.dedup();
+    let mut widest: Option<f64> = None;
+    for piece in breaks.windows(2) {
+        let &[a, z] = piece else {
+            continue;
+        };
+        k.check_cancelled(OP)?;
+        for i in 0..WEDGE_POINTS {
+            let f = i as f64 / (WEDGE_POINTS - 1) as f64;
+            // the normals' angle is the supplement of the wedge
+            match wedge_at(k, b, e, (a + (z - a) * f).min(z)) {
+                Ok(normals) => {
+                    let w = crate::math::PI - normals;
+                    widest = Some(widest.map_or(w, |x| x.max(w)));
+                }
+                Err(e) if e.is_cancelled() => return Err(e),
+                Err(_) => {}
+            }
+        }
+    }
+    widest.ok_or_else(|| invalid("the edge's wedge can be read at none of its points"))
+}
+
 /// The parameter of edge `e` at which its faces' wedge is narrowest, to within `gap` of the
 /// least cosine of their outward normals along it where [`NARROWEST_PIECES`] allows: the
 /// station at which the least cosine was proved at a single parameter (the edge's middle and
@@ -577,6 +660,25 @@ pub fn narrowest_wedge_station(k: &Kernel, b: &mut Brep, e: EdgeId, gap: f64) ->
         (t0, t1),
         &[t_mid, t0, t1],
         -1.0,
+        gap,
+        NARROWEST_PIECES,
+    )?;
+    Ok(at)
+}
+
+/// The parameter of edge `e` at which its faces' wedge is widest: [`narrowest_wedge_station`]'s
+/// search for the largest cosine. A station, not [`widest_wedge_bound`]'s bound, so the wedge
+/// measured there is one the edge has.
+///
+/// # Errors
+/// As [`widest_wedge_bound`].
+pub fn widest_wedge_station(k: &Kernel, b: &mut Brep, e: EdgeId, gap: f64) -> Result<f64> {
+    let (sides, t0, t1, t_mid) = edge_sides(k, b, e)?;
+    let (_, at, _) = cosine_search(
+        &sides,
+        (t0, t1),
+        &[t_mid, t0, t1],
+        1.0,
         gap,
         NARROWEST_PIECES,
     )?;
@@ -689,6 +791,59 @@ mod tests {
         );
         assert_ne!(leans[0].0, leans[1].0);
         assert!(faces_along(&k, &mut b, e, Vec3::new(f64::NAN, 0.0, 0.0)).is_err());
+    }
+
+    /// The top front edge of a unit box again: its top leans z along a direction (0, -y, z), its
+    /// front y. At 45 degrees the two are alike, and a last digit either way leaves them so
+    /// (#38421); 44 and 46 degrees are no tie, and neither is a difference of 1e-8. A direction
+    /// of any length says the same, and one that is none is refused.
+    #[test]
+    fn a_direction_off_by_rounding_leaves_a_tie_a_tie() {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Vec3::new(0.0, 0.0, 0.0), 1.0, 1.0, 1.0).unwrap();
+        let p = Vec3::new(0.5, 0.0, 1.0);
+        let e = b
+            .edge_list()
+            .iter()
+            .copied()
+            .find(|&e| edge_closest_point(&k, &b, e, p).unwrap().closest.distance < 1e-12)
+            .unwrap();
+        let up = faces_along(&k, &mut b, e, Vec3::new(0.0, 0.0, 1.0)).unwrap();
+        let top = if up[0].1 > up[1].1 { up[0].0 } else { up[1].0 };
+        let half = 0.5_f64.sqrt();
+        for (y, z) in [
+            (half, half),
+            (half, half + 3e-16),
+            (half + 3e-16, half),
+            (half + 1e-11, half),
+            (3.0, 3.0),
+            (1e300, 1e300),
+            (1e-300, 1e-300),
+        ] {
+            let [(f0, l0), (f1, l1)] =
+                faces_along_steady(&k, &mut b, e, Vec3::new(0.0, -y, z)).unwrap();
+            assert_eq!([f0, f1], [up[0].0, up[1].0], "{y} {z}");
+            assert!(l0 == l1 && (l0 - half).abs() < 1e-9, "{y} {z}: {l0} {l1}");
+        }
+        let (s, c) = (
+            det::sin(crate::math::PI * 44.0 / 180.0),
+            det::cos(crate::math::PI * 44.0 / 180.0),
+        );
+        for (y, z, top_leans_more) in [(s, c, true), (c, s, false), (half - 1e-8, half, true)] {
+            let leans = faces_along_steady(&k, &mut b, e, Vec3::new(0.0, -y, z)).unwrap();
+            let more = if leans[1].1 > leans[0].1 {
+                leans[1].0
+            } else {
+                leans[0].0
+            };
+            assert_eq!(more == top, top_leans_more, "{y} {z}: {leans:?}");
+        }
+        for bad in [0.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                faces_along_steady(&k, &mut b, e, Vec3::new(0.0, 0.0, bad)).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     /// [`sides_kept_along_chains`] carries a side on only where an edge runs on into the next:
@@ -842,6 +997,30 @@ mod tests {
         let w = widest_wedge_bound(&k, &mut b, e, 1e-9).unwrap().wedge;
         let right = 0.5 * crate::math::PI;
         assert!(w >= right && w - right < 2e-9, "{w}");
+    }
+
+    /// Read at points, a box edge's widest wedge is its right angle, and so is a cylinder's
+    /// closed rim's: the supplement of the normals' angle, as the bound measures it.
+    #[test]
+    fn the_widest_wedge_read_at_points_is_a_square_edge_s_right_angle() {
+        let mut k = Kernel::default();
+        let right = 0.5 * crate::math::PI;
+        let (mut b, e) = box_top_front(&mut k);
+        let w = widest_wedge_at_points(&k, &mut b, e).unwrap();
+        assert!((w - right).abs() < 1e-12, "{w}");
+        let mut can = create_cylinder(&mut k, Vec3::new(0.0, 0.0, 0.0), 2.0, 5.0).unwrap();
+        let p = Vec3::new(2.0, 0.0, 5.0);
+        let rim = can
+            .edge_list()
+            .iter()
+            .copied()
+            .find(|&e| {
+                let near = |p| edge_closest_point(&k, &can, e, p).unwrap().closest.distance;
+                near(p) < 1e-9 && near(Vec3::new(-2.0, 0.0, 5.0)) < 1e-9
+            })
+            .unwrap();
+        let w = widest_wedge_at_points(&k, &mut can, rim).unwrap();
+        assert!((w - right).abs() < 1e-9, "{w}");
     }
 
     /// The box's top front edge.

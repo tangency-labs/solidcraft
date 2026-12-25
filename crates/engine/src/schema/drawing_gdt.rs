@@ -135,7 +135,10 @@ impl MaterialParam {
 
 /// What a frame controls, or what a datum feature is: `{edge}` a model edge of the view (a face seen
 /// edge-on shows as one), `{face, end}` a curved face by its outline with the leader's end on paper
-/// from the view's centre, or `{dimension}` a size dimension of the same view.
+/// from the view's centre, or `{dimension}` a size dimension of the same view. For a position or
+/// concentricity frame, a rim or the wall of a whole round hole or boss controls its axis: the
+/// record then shows `{"axis": {"edge": …}}` or `{"axis": {"face": {"face": …, "end": […]}}}`.
+/// `drawing.gdt.choices` with `pick: surface` doesn't know a pick is such a rim or wall.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ControlsParam {
@@ -158,6 +161,7 @@ pub struct DatumRefParam {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct FrameAddParams {
+    /// An existing view id (priority), saved Browser name, printed label text, or structural label in the open drawing; text is trimmed, case-sensitive, and must identify exactly one view across all forms.
     pub view: ViewIdParam,
     pub controls: ControlsParam,
     /// The frame's lower-left corner, in millimetres of paper from the view's centre.
@@ -217,6 +221,7 @@ pub struct FrameParams {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct DatumAddParams {
+    /// An existing view id (priority), saved Browser name, printed label text, or structural label in the open drawing; text is trimmed, case-sensitive, and must identify exactly one view across all forms.
     pub view: ViewIdParam,
     pub controls: ControlsParam,
     /// The middle of the box's lower side, in millimetres of paper from the view's centre.
@@ -309,7 +314,8 @@ pub struct FrameResult {
     /// `⌖ | ⌀0.1Ⓜ | A | B`, when its grammar stands.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    /// Its reference's status: ok, lost, ambiguous, suppressed or failed.
+    /// Its reference's status: ok, lost, ambiguous, suppressed or failed; unmeasurable for an
+    /// axis whose hole or boss is no longer whole.
     pub status: String,
     /// Why it needs attention, each in a sentence: its reference, a datum letter no datum feature
     /// has, or a grammar its standard or pick refuses.

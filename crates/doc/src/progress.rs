@@ -8,13 +8,17 @@
 use std::cell::RefCell;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
 };
+
+const RUNNING: u8 = 0;
+const CANCELLED: u8 = 1;
+const COMMITTING: u8 = 2;
 
 /// Shared between the worker evaluating a design and the window showing its progress.
 #[derive(Debug)]
 pub struct Progress {
-    cancelled: AtomicBool,
+    state: AtomicU8,
     done: AtomicUsize,
     total: AtomicUsize,
     /// The feature the evaluation waits at until cancelled ([`Progress::hold_at`]).
@@ -52,7 +56,7 @@ const PARTIAL_EVERY: std::time::Duration = std::time::Duration::from_millis(1500
 impl Default for Progress {
     fn default() -> Self {
         Progress {
-            cancelled: AtomicBool::new(false),
+            state: AtomicU8::new(RUNNING),
             done: AtomicUsize::new(0),
             total: AtomicUsize::new(0),
             hold: AtomicUsize::new(usize::MAX),
@@ -74,11 +78,21 @@ impl Progress {
     /// kernel's next check. Marked cancelled first: a feature its stopped kernel call fails is
     /// then never kept in the evaluation cache ([`Evaluation::cancelled`]).
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Relaxed);
-        self.stop.stop();
+        if self.state.compare_exchange(RUNNING, CANCELLED, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            self.stop.stop();
+        }
     }
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Relaxed)
+        self.state.load(Ordering::Relaxed) == CANCELLED
+    }
+    /// Whether an irreversible write has accepted the commit and must finish.
+    pub fn is_committing(&self) -> bool {
+        self.state.load(Ordering::Relaxed) == COMMITTING
+    }
+    /// Save All and linked drawings share one progress handle across files. The next file
+    /// can be cancelled once the previous one is complete. Never clear an accepted cancel.
+    pub fn next_save(&self) {
+        let _ = self.state.compare_exchange(COMMITTING, RUNNING, Ordering::Relaxed, Ordering::Relaxed);
     }
     /// Make the watched evaluation wait before feature `index` until it is cancelled: tests
     /// use it to act while a load is certainly still running, whatever the machine's speed.
@@ -153,6 +167,9 @@ struct KernelWatch(Arc<Progress>);
 impl solidcraft_kernel::watch::Watch for KernelWatch {
     fn cancelled(&self) -> bool {
         self.0.is_cancelled()
+    }
+    fn begin_commit(&self) -> bool {
+        matches!(self.0.state.compare_exchange(RUNNING, COMMITTING, Ordering::Relaxed, Ordering::Relaxed), Ok(_) | Err(COMMITTING))
     }
     fn progress(&self, stage: &'static str, done: usize, total: usize) {
         if let Ok(mut s) = self.0.work_stage.lock() {
@@ -266,6 +283,12 @@ impl Evaluation {
             let Some(cur) = c.as_ref() else { return false };
             if self.outer {
                 cur.progress.done.store(index, Ordering::Relaxed);
+                // Long work is inside one feature: the last one's count (a STEP conversion's
+                // "1 of 1") is over once the next begins, and would hide "Rebuilding feature N of M".
+                // A cancelled evaluation begins no other feature: where the last one stopped stays.
+                if !cur.progress.is_cancelled() {
+                    cur.progress.work_total.store(0, Ordering::Relaxed);
+                }
                 while index == cur.progress.hold.load(Ordering::Relaxed) && !cur.progress.is_cancelled() {
                     #[cfg(not(target_arch = "wasm32"))]
                     std::thread::sleep(std::time::Duration::from_millis(1));
@@ -333,6 +356,30 @@ impl Drop for Evaluation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solidcraft_kernel::watch::Watch;
+
+    #[test]
+    fn cancellation_and_commit_are_mutually_exclusive() {
+        let progress = Arc::new(Progress::default());
+        let watcher = KernelWatch(progress.clone());
+        progress.cancel();
+        assert!(!watcher.begin_commit());
+        assert!(progress.is_cancelled());
+        assert!(!progress.is_committing());
+
+        let progress = Arc::new(Progress::default());
+        let watcher = KernelWatch(progress.clone());
+        assert!(watcher.begin_commit());
+        progress.cancel();
+        assert!(progress.is_committing());
+        assert!(!progress.is_cancelled());
+        progress.next_save();
+        assert!(!progress.is_committing());
+        progress.cancel();
+        progress.next_save();
+        assert!(progress.is_cancelled());
+        assert!(!watcher.begin_commit());
+    }
 
     #[test]
     fn unwatched_evaluations_never_stop_and_watched_ones_report_and_stop() {
@@ -354,6 +401,37 @@ mod tests {
         });
         assert_eq!(p.features(), (5, 5));
         assert!(!begin(1).step(0), "the watch ends with its scope");
+    }
+
+    /// A cancelled evaluation begins no feature after the one stopped: its work, how far it got,
+    /// stays to be read (a cancelled import's read, part way through the file).
+    #[test]
+    fn a_cancelled_evaluation_keeps_where_its_last_feature_stopped() {
+        let p = Arc::new(Progress::default());
+        watch(p.clone(), || {
+            let e = begin(3);
+            let _ = e.step(0);
+            solidcraft_kernel::watch::Watch::progress(&KernelWatch(p.clone()), "reading", 40, 300);
+            p.cancel();
+            assert!(e.step(1), "cancelled: skip it");
+            assert_eq!(p.work(), Some(("reading", 40, 300)));
+        });
+    }
+
+    /// A feature's long work is its own: the next feature begun, its count is gone and the
+    /// timeline's shows (Update Links' card read "Converting solid 1 of 1" over a part's rebuild).
+    #[test]
+    fn the_next_feature_clears_the_last_ones_long_work() {
+        let p = Arc::new(Progress::default());
+        watch(p.clone(), || {
+            let e = begin(3);
+            let _ = e.step(0);
+            solidcraft_kernel::watch::Watch::progress(&KernelWatch(p.clone()), "converting", 0, 1);
+            assert_eq!(p.work(), Some(("converting", 0, 1)));
+            let _ = e.step(1);
+            assert_eq!(p.work(), None, "the conversion was the last feature's");
+            assert_eq!(p.features(), (1, 3));
+        });
     }
 
     /// Cancel reaches the kernel work of a watched evaluation, even under the token of the

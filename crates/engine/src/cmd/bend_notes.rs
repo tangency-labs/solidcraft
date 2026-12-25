@@ -6,6 +6,7 @@
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_doc::bend_notes::{BendNote, MAX_BEND_NOTES, offset_is_valid};
+use solidcraft_doc::ids::ObjectId;
 use solidcraft_doc::model_ref::Status;
 
 use super::CommandSpec;
@@ -44,7 +45,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<BendNotesList>)
         .noundo()
         .read_only()
-        .params("→ notes: [{id, component, body, face, status: ok|lost|ambiguous|suppressed|failed|unmeasurable, why?, text? (read from the bend now), anchor?: [x,y,z], at?, plane?, hidden}]"),
+        .params("→ notes: [{id, component, body, face, status: ok|lost|ambiguous|suppressed|failed|unmeasurable, why?, text? (read from the bend now, its radius in the design's length unit), anchor?: [x,y,z], at?, plane?, hidden}]"),
 ];
 
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
@@ -70,7 +71,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut ids = Vec::with_capacity(new.len());
     for face in new {
-        let id = s.doc_mut().allocate_id()?;
+        let id = s.doc_mut().new_object_id()?;
         s.doc_mut().bend_notes.push(BendNote { id, component: 0, face, plane: None, at: None, hidden: false });
         ids.push(id);
     }
@@ -78,6 +79,8 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn index(s: &Session, id: u64, cmd: &str) -> Result<usize> {
+    // A bend note's id arrives as a number, as it is saved (#1017).
+    let id = ObjectId::numbered(id);
     s.doc.bend_notes.iter().position(|n| n.id == id).ok_or_else(|| bad(cmd, format!("no bend note {id}")))
 }
 
@@ -97,7 +100,7 @@ fn place(s: &mut Session, p: &Value) -> Result<Value> {
     if s.doc.bend_notes[i].at != at {
         s.doc_mut().bend_notes[i].at = at;
     }
-    serde_json::to_value(BendNotePlaced { id: params.id, at: at.map(|v| [v.x, v.y, v.z]) }).map_err(|e| bad(CMD, e.to_string()))
+    serde_json::to_value(BendNotePlaced { id: s.doc.bend_notes[i].id, at: at.map(|v| [v.x, v.y, v.z]) }).map_err(|e| bad(CMD, e.to_string()))
 }
 
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {

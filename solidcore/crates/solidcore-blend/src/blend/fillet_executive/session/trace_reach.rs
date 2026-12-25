@@ -18,16 +18,21 @@
 //! (#21908); a station where the law's continuation gives no usable radius
 //! (`RoundRefusal::LawRadiusUnusable`, solidcore's, #2706) sets no reach.
 //! A failed `GetOrCreateUVTrimCurve` skips that surface's across test, as the fork
-//! does, but an `Unported` one propagates. There is no recursion and no unbounded
-//! loop (7 and 65 fixed samples).
+//! does, but an `Unported` one propagates. The reach along the edge (`along_edge_reach`)
+//! is not the fork's. There is no recursion and no unbounded loop (7 and 65 fixed samples,
+//! the 65 at most 33 times).
 
 use crate::blend::fillet_executive::session::SolverObject;
+use crate::blend::fillet_solver::p1::test_manifold_tangent_rollover;
+use crate::blend::fillet_solver::p5::{edge_bounds_material, is_concave_edge};
+use crate::blend::fillet_standard_solver::p1::VariableRadiusFs;
 use crate::blend::round_room::RoundRefusal;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::BlendFailure;
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
+use crate::geom::tol::ANG_TOL_RAD;
 use crate::geom::vector2d::Point2;
 use crate::kernel::Kernel;
 use crate::math::det;
@@ -114,6 +119,145 @@ fn straight_side(curve: &Curve, chord: f64) -> bool {
     }
 }
 
+/// Cosine threshold for an edge that carries another on smoothly past their vertex (~0.8 deg).
+const SEAM_COS: f64 = 1.0 - 1.0e-4;
+
+/// Smooth continuation of `cur_edge` past `far_v` across a seam vertex: an unvisited open
+/// edge incident on `far_v` between the same two faces whose tangent continues `cur_edge`
+/// smoothly. Returns `None` when none or more than one matches.
+fn seam_continuation(
+    k: &Kernel,
+    target: &Brep,
+    cur_edge: EdgeId,
+    far_v: VertexId,
+    visited: &[Option<EdgeId>],
+) -> Result<Option<EdgeId>> {
+    let cur_faces = edge::faces(target, cur_edge, None)?;
+    if cur_faces.len() != 2 {
+        return Ok(None);
+    }
+    let Some(t_back) = leaving_tangent(k, target, cur_edge, far_v)? else {
+        return Ok(None);
+    };
+    let mut found = None;
+    for cand in vertex::edges(target, far_v, None)? {
+        if cand == cur_edge || visited.contains(&Some(cand)) || edge::is_closed(target, cand)? {
+            continue;
+        }
+        let cand_faces = edge::faces(target, cand, None)?;
+        if cand_faces.len() != 2
+            || !cand_faces.iter().all(|f| cur_faces.contains(f))
+            || !cur_faces.iter().all(|f| cand_faces.contains(f))
+        {
+            continue;
+        }
+        let Some(t_next) = leaving_tangent(k, target, cand, far_v)? else {
+            continue;
+        };
+        if (-t_back).dot(t_next) >= SEAM_COS {
+            if found.is_some() {
+                return Ok(None);
+            }
+            found = Some(cand);
+        }
+    }
+    Ok(found)
+}
+
+/// How far backward along `-t_fil` from `v` a curved side edge (and any smooth seam
+/// continuations of it between the same two faces) reaches before its transverse distance
+/// from the blended edge's tangent line exceeds `d_rail` or turns back after its first peak.
+fn curved_side_back_reach(
+    k: &Kernel,
+    target: &Brep,
+    v: VertexId,
+    t_fil: Vec3,
+    side: EdgeId,
+    d_rail: f64,
+) -> Result<f64> {
+    const SAMPLES: u32 = 64;
+    const MAX_HOPS: usize = 8;
+    let v_pt = vertex::point(target, v)?;
+    let mut cur_edge = side;
+    let mut cur_v = v;
+    let mut visited = [None; MAX_HOPS];
+    let mut best_back = 0.0_f64;
+    let mut prev_perp = 0.0_f64;
+    let mut prev_back = 0.0_f64;
+    let mut peak_perp = 0.0_f64;
+
+    for hop in 0..MAX_HOPS {
+        if let Some(slot) = visited.get_mut(hop) {
+            *slot = Some(cur_edge);
+        }
+        let Some(side_curve) = edge::curve(target, cur_edge)? else {
+            break;
+        };
+        let (Some(a), Some(b)) = edge::start_end_vertices(target, cur_edge)? else {
+            break;
+        };
+        let (from_start, far_v) = if a == cur_v {
+            (true, b)
+        } else if b == cur_v {
+            (false, a)
+        } else {
+            break;
+        };
+        let ivl = edge::interval(target, cur_edge)?;
+        let mut stopped = false;
+        for i in 1..=SAMPLES {
+            k.check_cancelled(OP)?;
+            let u = f64::from(i) / f64::from(SAMPLES);
+            let t = if from_start {
+                ivl.evaluate(u)
+            } else {
+                ivl.evaluate(1.0 - u)
+            };
+            let p = side_curve.evaluate_point(k, t)?;
+            let delta = p - v_pt;
+            let back = delta.dot(-t_fil);
+            let perp = (delta + t_fil * back).length();
+            if !back.is_finite() || !perp.is_finite() {
+                stopped = true;
+                break;
+            }
+            if perp > d_rail {
+                let denom = perp - prev_perp;
+                let cross_back = if denom > 0.0 {
+                    prev_back + (d_rail - prev_perp) / denom * (back - prev_back)
+                } else {
+                    back
+                };
+                if cross_back > 0.0 && cross_back.is_finite() {
+                    best_back = smos_max(best_back, cross_back);
+                }
+                stopped = true;
+                break;
+            }
+            if perp >= peak_perp {
+                peak_perp = perp;
+                if back > 0.0 && back.is_finite() {
+                    best_back = smos_max(best_back, back);
+                }
+            } else if peak_perp > 0.0 {
+                stopped = true;
+                break;
+            }
+            prev_perp = perp;
+            prev_back = back;
+        }
+        if stopped {
+            break;
+        }
+        let Some(next) = seam_continuation(k, target, cur_edge, far_v, &visited)? else {
+            break;
+        };
+        cur_edge = next;
+        cur_v = far_v;
+    }
+    Ok(best_back)
+}
+
 /// How far past an end vertex a rail can project along `edge_id` when a straight
 /// side edge of one of `edge_id`'s faces leaves that vertex obliquely backward
 /// (past the end of `edge_id` at an obtuse interior corner). Returns `0.0` when
@@ -189,6 +333,187 @@ fn oblique_end_reach(
     })
 }
 
+/// How far past an end vertex a rail can project along a straight concave `edge_id` when a
+/// sharp curved side edge of one of its faces (e.g. a circular bore or barrel rim) bends
+/// backward past the end within `d_rail` of the blended edge's line. Returns `0.0` for
+/// convex, curved, or closed filleted edges, and skips smooth tangent side edges and sides that
+/// carry the blended edge on smoothly past the end (solidcraft#38100). `0.0` too where the
+/// kernel runs no round on to a rim ([`Kernel::with_rim_reach`]).
+fn curved_concave_end_reach(
+    k: &Kernel,
+    target: &mut Brep,
+    edge_id: EdgeId,
+    fil_curve: &Curve,
+    edge_faces: [Option<FaceId>; 2],
+    d_rail: f64,
+    radius: f64,
+) -> Result<f64> {
+    if !k.runs_on_to_rims() || edge::is_closed(target, edge_id)? {
+        return Ok(0.0);
+    }
+    let (Some(start_v), Some(end_v)) = edge::start_end_vertices(target, edge_id)? else {
+        return Ok(0.0);
+    };
+    if start_v == end_v {
+        return Ok(0.0);
+    }
+    let fil_chord = vertex::point(target, start_v)?.distance(vertex::point(target, end_v)?);
+    if !straight_side(fil_curve, fil_chord)
+        || !edge_bounds_material(target, edge_id)?
+        || !is_concave_edge(k, target, edge_id)?
+    {
+        return Ok(0.0);
+    }
+    let [face0, face1] = edge_faces;
+    let mut max_along = 0.0_f64;
+    for v in [start_v, end_v] {
+        let Some(t_fil) = leaving_tangent(k, target, edge_id, v)? else {
+            continue;
+        };
+        for side in vertex::edges(target, v, None)? {
+            k.check_cancelled(OP)?;
+            if side == edge_id || edge::is_closed(target, side)? {
+                continue;
+            }
+            let shares_face = edge::is_connected_to_face(target, side, face0)?
+                || edge::is_connected_to_face(target, side, face1)?;
+            if !shares_face {
+                continue;
+            }
+            let Some(side_curve) = edge::curve(target, side)? else {
+                continue;
+            };
+            let (Some(a), Some(b)) = edge::start_end_vertices(target, side)? else {
+                continue;
+            };
+            let chord = vertex::point(target, a)?.distance(vertex::point(target, b)?);
+            if straight_side(side_curve, chord) {
+                continue;
+            }
+            // A side that carries the blended edge on smoothly (the arc of a slot's foot after
+            // its straight edge) is no rim the round ends on: the round stops where it starts.
+            if leaving_tangent(k, target, side, v)?.is_some_and(|t| (-t_fil).dot(t) >= SEAM_COS) {
+                continue;
+            }
+            let sharp_side = match test_manifold_tangent_rollover(k, target, side, ANG_TOL_RAD) {
+                Ok((tangent, _)) => !tangent,
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => false,
+            };
+            if sharp_side {
+                let back = curved_side_back_reach(k, target, v, t_fil, side, d_rail)?;
+                if back > 0.0 {
+                    max_along = smos_max(max_along, back);
+                }
+            }
+        }
+    }
+    Ok(if max_along > 0.0 {
+        k.note_rim_reach();
+        2.0 * max_along + radius
+    } else {
+        0.0
+    })
+}
+
+/// The largest radius (by size) of the law of `vr` over `stretch` of the edge's parameter (65
+/// samples), and at least `radius`. A station past the law's ends where its continuation gives
+/// no usable radius (#2706) is left out: the trace does not run there.
+///
+/// # Errors
+///
+/// A failed law evaluation is its error, not its status number as a radius (#21908).
+fn largest_law_radius(vr: &mut VariableRadiusFs, stretch: &Extent1d, radius: f64) -> Result<f64> {
+    let law_ivl = vr.fillet_law_interval();
+    let mut largest = radius;
+    for i in 0..=64 {
+        let t = stretch.evaluate(f64::from(i) / 64.0);
+        // SmVariableRadiusFS::GetFilletRadius
+        let r = match vr.law.evaluate(t, &law_ivl, vr.law_orientation) {
+            Ok(values) => values.first().copied().unwrap_or(0.0),
+            Err(SolidError::RoundRefused {
+                refusal: RoundRefusal::LawRadiusUnusable { .. },
+                ..
+            }) => continue,
+            Err(e) => return Err(e),
+        };
+        largest = smos_max(largest, r.abs());
+    }
+    Ok(largest)
+}
+
+/// How far past the edge's ends the trace has to reach along the edge so that its rails meet the
+/// side edges that lean or bend back there ([`oblique_end_reach`], [`curved_concave_end_reach`]).
+///
+/// How far back a side comes depends on how far off the edge the rail runs, so on the radius.
+/// For a round of one radius that is `whole`. A variable round's law runs on past the ends, and
+/// over the whole run-on (2.5 edge lengths) a spline's radius can grow to hundreds of times what
+/// it is at the edge; a rail meets the side long before that, and a reach taken from it carries
+/// the trace into stations where no round is (tangency-labs/solidcraft#38190). So the radius is
+/// the law's largest over the edge and only as far past its ends as the sides come back at that
+/// radius: the stretch is grown from the edge alone until it holds the reach it asks for. A law
+/// with no such stretch keeps `whole`, the largest radius over the whole run-on.
+///
+/// `middle` is the radius the solver's offsets have, `half_tan` the tangent of half the faces'
+/// angle, `length` the distance between the edge's ends and `run_on` how far past them, in the
+/// edge's parameter, the trace can run at all.
+///
+/// # Errors
+///
+/// Those of the law's evaluation and of the two reaches.
+#[allow(clippy::too_many_arguments)] // the caller's state, read in place
+fn along_edge_reach(
+    k: &Kernel,
+    target: &mut Brep,
+    solver: &mut SolverObject,
+    edge_id: EdgeId,
+    curve: &Curve,
+    edge_faces: [Option<FaceId>; 2],
+    half_tan: f64,
+    middle: f64,
+    whole: f64,
+    length: f64,
+    run_on: f64,
+) -> Result<f64> {
+    // Each step grows the stretch by a quarter more than it lacks, so a law that has one is
+    // through in a few; one that is not by then takes the whole run-on's radius.
+    const STEPS: usize = 32;
+    const GROWTH: f64 = 1.25;
+    let mut reach_for = |radius: f64| -> Result<f64> {
+        let d_rail = radius / half_tan;
+        Ok(smos_max(
+            oblique_end_reach(k, target, edge_id, edge_faces, d_rail, radius)?,
+            curved_concave_end_reach(k, target, edge_id, curve, edge_faces, d_rail, radius)?,
+        ))
+    };
+    if let SolverObject::VariableRadius(vr) = solver {
+        let law_ivl = vr.fillet_law_interval();
+        let mut past = 0.0;
+        for _ in 0..STEPS {
+            k.check_cancelled(OP)?;
+            let stretch = Extent1d::from_min_max(law_ivl.min() - past, law_ivl.max() + past);
+            let radius = largest_law_radius(vr, &stretch, middle)?;
+            let grows_on = radius < whole;
+            if !grows_on {
+                break;
+            }
+            let reach = reach_for(radius)?;
+            // both reaches are twice what the side comes back, and the radius more; 0 for none
+            let back = 0.5 * (reach - radius);
+            let needed = back * law_ivl.length() / length;
+            if needed <= past {
+                return Ok(reach);
+            }
+            past = GROWTH * needed;
+            let traced = past < run_on;
+            if !traced {
+                break;
+            }
+        }
+    }
+    reach_for(whole)
+}
+
 /// `sm_ExtendTraceToItsRails(pFS)` (fork, WR-609/WR-610): sets the solver's trace reach
 /// ([`crate::blend::fillet_solver::p1::FilletSolver::set_trace_reach`]) when the default
 /// extension does not reach as far as its rails can lie from the filleted edge.
@@ -198,7 +523,8 @@ fn oblique_end_reach(
 /// least one degree): the base domains are made to reach twice that and `r` more, `r`
 /// the largest over the trace's whole length (a variable round's law as it runs past
 /// the edge's ends, 65 samples), in the parameter directions that run across the edge
-/// (not mostly along it, by the edge's UV direction at its middle scaled to 3D). A
+/// (not mostly along it, by the edge's UV direction at its middle scaled to 3D). Along
+/// the edge they reach as far as the side edges at its ends ask ([`along_edge_reach`]). A
 /// solver the default reach covers is left as it is. `target` holds the solver's edge
 /// uses; their UV trim curves are made when missing.
 ///
@@ -271,32 +597,19 @@ pub(crate) fn extend_trace_to_its_rails(
 
     // the largest radius over the trace's length: the edge, and for a variable round (its
     // law growing on) as far past the ends as SmVariableRadiusFS::LoadInitialValues lets it run
-    let mut radius = smos_max(
+    let middle = smos_max(
         offsets[0].offset_distance().abs(),
         offsets[1].offset_distance().abs(),
     );
+    let mut radius = middle;
+    let mut run_on = 0.0;
     let factor = base.extension_factor();
     let edgeuses = [base.edgeuse(0)?, base.edgeuse(1)?];
     if let SolverObject::VariableRadius(vr) = &mut *solver {
         let law_ivl = vr.fillet_law_interval();
-        let past = 5.0 * factor * law_ivl.length();
-        let traced = Extent1d::from_min_max(law_ivl.min() - past, law_ivl.max() + past);
-        for i in 0..=64 {
-            let t = traced.evaluate(f64::from(i) / 64.0);
-            // SmVariableRadiusFS::GetFilletRadius; a failed evaluation is its error, not
-            // its status number as a radius (#21908)
-            let r = match vr.law.evaluate(t, &law_ivl, vr.law_orientation) {
-                Ok(values) => values.first().copied().unwrap_or(0.0),
-                // a station past the law's ends where its continuation gives no usable
-                // radius (#2706): the trace does not run there, so it sets no reach
-                Err(SolidError::RoundRefused {
-                    refusal: RoundRefusal::LawRadiusUnusable { .. },
-                    ..
-                }) => continue,
-                Err(e) => return Err(e),
-            };
-            radius = smos_max(radius, r.abs());
-        }
+        run_on = 5.0 * factor * law_ivl.length();
+        let traced = Extent1d::from_min_max(law_ivl.min() - run_on, law_ivl.max() + run_on);
+        radius = largest_law_radius(vr, &traced, middle)?;
     }
     // `!( dRadius > 0.0 )`: a NaN radius returns too
     let positive = radius > 0.0;
@@ -315,13 +628,21 @@ pub(crate) fn extend_trace_to_its_rails(
             None => None,
         },
     ];
-    let along_reach = oblique_end_reach(
+    let length = curve
+        .evaluate_point(k, interval.min())?
+        .distance(curve.evaluate_point(k, interval.max())?);
+    let along_reach = along_edge_reach(
         k,
         target,
+        solver,
         edge_id,
+        &curve,
         edge_faces,
-        radius / det::tan(angle / 2.0),
+        det::tan(angle / 2.0),
+        middle,
         radius,
+        length,
+        run_on,
     )?;
 
     // Each base surface's parameter directions that run across or along the edge (by the
@@ -696,5 +1017,142 @@ mod tests {
         let collinear = sweep_poly(&mut k, &collinear_pts);
         let reach_collinear = eval_along_reach(&mut k, collinear, Point3::new(2.0, 0.0, 50.0), 1.0);
         assert_eq!(reach_collinear, 0.0);
+    }
+
+    /// tangency-labs/solidcraft#38190: a variable round's reach along the edge comes from the
+    /// law where its rail meets the side edges, not from the largest radius of the run-on.
+    ///
+    /// The edge is 40 long and both sides leave its ends 3 back for every 1 off it. A radius
+    /// of `r` at the far end growing by `g` a unit has its rail on the side `s` past that end,
+    /// `s = 3 (r + g s)`, so `s = 3 r / (1 - 3 g)`.
+    #[test]
+    fn a_variable_round_reaches_as_far_as_its_rails_meet_the_sides() {
+        use crate::sweep::api_brep::create_linear_sweep;
+
+        let mut k = Kernel::default();
+        k.fixes.fillet_trace_reaches_rails = true;
+        let pts = [
+            Point3::new(-30.0, 10.0, 0.0),
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(40.0, 0.0, 0.0),
+            Point3::new(70.0, 10.0, 0.0),
+        ];
+        let mut reach_of = |r0: f64, r1: f64| -> f64 {
+            let segs: Vec<Curve> = (0..pts.len())
+                .map(|i| {
+                    Curve::from(
+                        BSplineCurve::create_line_segment(3, pts[i], pts[(i + 1) % pts.len()])
+                            .unwrap(),
+                    )
+                })
+                .collect();
+            let refs: Vec<Option<&Curve>> = segs.iter().map(Some).collect();
+            let mut bar =
+                create_linear_sweep(&mut k, &refs, Vec3::new(0.0, 0.0, 1.0), 50.0, true).unwrap();
+            let e = bar
+                .edges()
+                .ids()
+                .find(|&e| {
+                    let ivl = edge::interval(&bar, e).unwrap();
+                    let c = edge::curve(&bar, e).unwrap().unwrap();
+                    let mid = c.evaluate_point(&k, ivl.evaluate(0.5)).unwrap();
+                    mid.distance(Point3::new(20.0, 0.0, 50.0)) < 1e-4
+                })
+                .unwrap();
+            let mut session = FilletSession::new(&mut k, &mut bar).unwrap();
+            session
+                .prepare_variable_radius_edges(
+                    &mut k,
+                    &[e],
+                    r0,
+                    FilletLaw::linear(r0, r1, None),
+                    1,
+                    1,
+                )
+                .unwrap();
+            let Some(&FilletObject::Solver(sid)) = session.executive().solvers.first() else {
+                panic!("no solver");
+            };
+            let objects = &mut session.objects;
+            let solver = objects.solvers[sid.0 as usize].as_mut().unwrap();
+            extend_trace_to_its_rails(&k, objects.target, solver).unwrap();
+            solver.base().trace_reach_along
+        };
+
+        // 1 to 3 grows 0.05 a unit: the rail meets the side 9 / 0.85 = 10.59 past the end, at
+        // the radius 3 / 0.85. The reach is twice 3 radii and one more, of that radius or a
+        // little over; the run-on's largest radius, 8 at 100 past the end, gives 56.
+        let meets = 7.0 * 3.0 / 0.85;
+        let got = reach_of(1.0, 3.0);
+        assert!(
+            got >= meets && got < 1.1 * meets,
+            "got {got}, meets {meets}"
+        );
+
+        // 1 to 15 grows 0.35 a unit, faster than the side comes back (3 * 0.35 > 1): the rail
+        // never meets it, and the run-on's largest radius, 15 + 0.35 * 100 = 50, stays.
+        let got = reach_of(1.0, 15.0);
+        assert!((got - 350.0).abs() < 1e-6, "got {got}, want 350");
+    }
+
+    #[test]
+    fn curved_side_end_reach_follows_bore_rim_and_seam_splits() {
+        use crate::boolean::api_brep::{boolean_difference, boolean_union};
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::primitive::api_primitives::create_cylinder;
+        use crate::topology::brep::p5::transform;
+
+        let mut k = Kernel::default();
+        k.fixes.fillet_trace_reaches_rails = true;
+
+        // Build a hollow barrel (R_in = 20, R_out = 25) with a flat web on x <= 0 and a slot
+        // cut on x >= 0, z in [40, 60]. Test both unrotated (seam at +X) and rotated seams
+        // (seam splits the bore rim inside the first quadrant).
+        for seam_angle in [0.0_f64, 0.45_f64] {
+            let mut barrel = create_cylinder(&mut k, Point3::ZERO, 25.0, 100.0).unwrap();
+            let mut bore =
+                create_cylinder(&mut k, Point3::new(0.0, 0.0, -5.0), 20.0, 110.0).unwrap();
+            if seam_angle != 0.0 {
+                let mut rot = Axis2Placement::default();
+                rot.rotate_about_axis(seam_angle, Vec3::Z);
+                transform(&mut k, &mut barrel, &rot, None, false).unwrap();
+                transform(&mut k, &mut bore, &rot, None, false).unwrap();
+            }
+            let web =
+                create_box(&mut k, Point3::new(-20.0, -25.0, 0.0), 20.0, 50.0, 100.0).unwrap();
+            let body = boolean_union(&mut k, barrel, web).unwrap();
+            let body = boolean_difference(&mut k, body, bore).unwrap();
+            let slot = create_box(&mut k, Point3::new(0.0, -35.0, 40.0), 35.0, 70.0, 20.0).unwrap();
+            let mut body = boolean_difference(&mut k, body, slot).unwrap();
+
+            let picked = body
+                .edges()
+                .ids()
+                .find(|&e| {
+                    let ivl = edge::interval(&body, e).unwrap();
+                    let c = edge::curve(&body, e).unwrap().unwrap();
+                    let mid = c.evaluate_point(&k, ivl.evaluate(0.5)).unwrap();
+                    mid.distance(Point3::new(0.0, 22.5, 40.0)) < 1e-3
+                })
+                .unwrap();
+            let mut session = FilletSession::new(&mut k, &mut body).unwrap();
+            session
+                .prepare_constant_radius_edges(&mut k, &[picked], 16.0, 1, 1, 1.0)
+                .unwrap();
+            let Some(&FilletObject::Solver(sid)) = session.executive().solvers.first() else {
+                panic!("no solver");
+            };
+            let objects = &mut session.objects;
+            let solver = objects.solvers[sid.0 as usize].as_mut().unwrap();
+            extend_trace_to_its_rails(&k, objects.target, solver).unwrap();
+            // At r = 16 on bore R_in = 20: backward excursion is 20 - sqrt(20^2 - 16^2) = 8.0,
+            // so `2 * 8.0 + 16.0 = 32.0`.
+            let want = 2.0 * (20.0 - (400.0_f64 - 256.0).sqrt()) + 16.0;
+            assert!(
+                (solver.base().trace_reach_along - want).abs() < 0.2,
+                "seam_angle={seam_angle}: got {}, want ~{want}",
+                solver.base().trace_reach_along
+            );
+        }
     }
 }
