@@ -42,11 +42,16 @@
 //!
 //! **How large.** Two walls that pass through each other cut a loop off the outline at that height,
 //! and the loop's width says how much of the part is wrong: four times its area over its
-//! length round, which of a narrow wedge is its height at the wide end. It is measured on the
-//! outline as sampled ([`loop_width`]): that they cross is proved, how far is not. Walls whose
+//! length round, which of a narrow wedge is its height at the wide end. Where the outline crosses
+//! itself more than once, as where one arm of it runs a little into another, the loop goes over from
+//! the one wall to the other at every crossing ([`loops`]): so it goes round the overlap, not round
+//! all that lies between the arms. It is measured on the outline as sampled ([`loop_width`]): that
+//! they cross is proved, how far is not. Walls whose
 //! widest loop is wider than [`SLIVER_SHARE`] of the skin's size spoil the part, and the loft is
 //! refused. A narrower one is a sliver: the loft is made, and the sliver noted for the caller to
 //! say ([`take_loft_sliver`]).
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::Result;
 use crate::geom::extent2d::Extent2d;
@@ -84,7 +89,8 @@ const MOST_PLACES: usize = 256;
 /// Measured on lofts 0.72.0 made with crossed walls, by what it could still do with them: up to
 /// this width, of 467 a cut through or beside the place or a hole down it failed in 17; past it, of
 /// 775, in 501. On lofts whose walls stay apart the same cuts failed in none of 295. All but three
-/// had a closed mesh.
+/// had a closed mesh. (Measured by the loop to one side of a crossing alone; by [`loops`] about one
+/// in eleven of the wider ones is a narrow overlap.)
 const SLIVER_SHARE: f64 = 2e-3;
 /// Into how many each piece of a narrow loop is cut to measure it, and the most pieces of a loop
 /// measured so. A loop past them, or [`CLEARLY_WIDER`] times the width that makes a sliver, is taken
@@ -465,6 +471,84 @@ fn width_of(points: &[Vec2]) -> f64 {
     }
 }
 
+/// A place on a closed outline of points: the chord it is on, numbered as its first point, and the
+/// share of the chord before it.
+type Place = (usize, f64);
+
+/// Where the chords of the closed outline through `points` cross each other, on each of the two.
+fn crossings(points: &[Vec2]) -> Vec<[Place; 2]> {
+    let next = points.iter().cycle().skip(1);
+    let low = |c: &[Vec2; 2]| c[0].x.min(c[1].x);
+    let mut chords: Vec<(usize, [Vec2; 2])> = points
+        .iter()
+        .zip(next)
+        .map(|(a, b)| [*a, *b])
+        .enumerate()
+        .collect();
+    chords.sort_by(|a, b| low(&a.1).total_cmp(&low(&b.1)));
+    let mut out = Vec::new();
+    for (k, (i, p)) in chords.iter().enumerate() {
+        let right = p[0].x.max(p[1].x);
+        for (j, q) in chords.iter().skip(k + 1) {
+            if low(q) > right {
+                break;
+            }
+            if chords_cross(*p, *q, 0.0) {
+                out.push([(*i, met(*p, *q)), (*j, met(*q, *p))]);
+            }
+        }
+    }
+    out
+}
+
+/// The two loops of the closed outline through `points` that meet at the crossing `from` of
+/// `crossings`, each its width and the chords it runs on: from there on along the one chord and
+/// along the other, going over to the other chord at every crossing met, till back. One of the two
+/// goes round what the crossing makes wrong.
+fn loops(points: &[Vec2], crossings: &[[Place; 2]], from: usize) -> Option<[(f64, Vec<usize>); 2]> {
+    // On each chord its crossings in order, each with its number and its place on the other chord.
+    let mut on: BTreeMap<usize, Vec<(f64, usize, Place)>> = BTreeMap::new();
+    for (x, &[a, b]) in crossings.iter().enumerate() {
+        on.entry(a.0).or_default().push((a.1, x, b));
+        on.entry(b.0).or_default().push((b.1, x, a));
+    }
+    for met in on.values_mut() {
+        met.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
+    let n = points.len();
+    let at = |(k, share): Place| -> Option<Vec2> {
+        let (a, b) = (*points.get(k)?, *points.get((k + 1) % n)?);
+        Some(a + (b - a) * share)
+    };
+    let round = |start: Place| -> (f64, Vec<usize>) {
+        let (mut k, mut share) = start;
+        let mut out: Vec<Vec2> = at(start).into_iter().collect();
+        let mut used = vec![k];
+        for _ in 0..4 * (n + crossings.len()) {
+            let ahead = on.get(&k).and_then(|met| met.iter().find(|m| m.0 > share));
+            match ahead {
+                Some(&(_, x, _)) if x == from => break,
+                Some(&(here, _, other)) => {
+                    out.extend(at((k, here)));
+                    (k, share) = other;
+                }
+                None => {
+                    (k, share) = ((k + 1) % n, -1.0);
+                    out.extend(points.get(k));
+                }
+            }
+            used.push(k);
+        }
+        (width_of(&out), used)
+    };
+    crossings.get(from).map(|[a, b]| [round(*a), round(*b)])
+}
+
+/// The narrower of the two [`loops`].
+fn narrower(points: &[Vec2], crossings: &[[Place; 2]], from: usize) -> Option<(f64, Vec<usize>)> {
+    loops(points, crossings, from).map(|[a, b]| if a.0 <= b.0 { a } else { b })
+}
+
 /// The width of the loop that the crossing of the pieces `i` and `j` (`i` before `j`) cuts off the
 /// outline at the height `c`, the narrower of the two sides of it. `starts` are the pieces' starts
 /// there, in order round the outline, and `at` where the two cross.
@@ -477,59 +561,63 @@ fn loop_width(
     (level, c): (&Level, f64),
     enough: f64,
 ) -> f64 {
-    let n = pieces.len();
-    // The pieces from the crossing on `from` round to it on `to`.
-    let side = |from: usize, to: usize| -> (f64, Vec<usize>) {
-        let count = (to + n - from) % n;
-        let on: Vec<usize> = (0..=count).map(|k| (from + k) % n).collect();
-        let mut points = vec![at];
-        points.extend(on.iter().skip(1).filter_map(|k| starts.get(*k)));
-        (width_of(&points), on)
+    let share = |k: usize| -> f64 {
+        let ends = starts.get(k).zip(starts.get((k + 1) % starts.len()));
+        ends.map_or(0.5, |(a, b)| {
+            let (along, d) = (*b - *a, at - *a);
+            let share = (d.x * along.x + d.y * along.y) / (along.x * along.x + along.y * along.y);
+            if share.is_finite() {
+                share.clamp(0.0, 1.0)
+            } else {
+                0.5
+            }
+        })
     };
-    let (one, other) = (side(i, j), side(j, i));
-    let (width, on) = if one.0 <= other.0 { one } else { other };
+    // The proved crossing at its own place, whether or not these chords cross there.
+    let mut found = crossings(starts);
+    found.retain(|[a, b]| (a.0.min(b.0), a.0.max(b.0)) != (i, j));
+    found.push([(i, share(i)), (j, share(j))]);
+    let Some((width, on)) = narrower(starts, &found, found.len() - 1) else {
+        return 0.0;
+    };
+    let on: BTreeSet<usize> = on.into_iter().collect();
     if width > CLEARLY_WIDER * enough || on.len() > MOST_LOOP_PIECES {
         return width;
     }
-    // The same loop on finer chords, each point at the height itself.
+    // The same outline with the loop's pieces on finer chords, each point at the height itself.
     let fine = |k: usize| -> Option<Vec<Vec2>> {
         let p = pieces.get(k)?;
         let wall = walls.get(p.wall)?;
-        (0..=LOOP_PARTS)
+        (0..LOOP_PARTS)
             .map(|q| {
                 let v = p.v.0 + (p.v.1 - p.v.0) * (q as f64 / LOOP_PARTS as f64);
                 Some(at_height(wall, v, level, c)?.1)
             })
             .collect()
     };
-    let Some(lines) = on.iter().map(|k| fine(*k)).collect::<Option<Vec<_>>>() else {
-        return width;
-    };
-    let (Some(first), Some(last)) = (lines.first(), lines.last()) else {
-        return width;
-    };
-    // Where the first piece and the last cross on these chords; between them the loop.
-    let chords = |l: &[Vec2]| -> Vec<[Vec2; 2]> {
-        l.iter()
-            .zip(l.iter().skip(1))
-            .map(|(a, b)| [*a, *b])
-            .collect()
-    };
-    let (from, to) = (chords(first), chords(last));
-    let crossing = from.iter().enumerate().find_map(|(a, p)| {
-        let b = to.iter().position(|q| chords_cross(*p, *q, 0.0))?;
-        Some((a, b, *p, *to.get(b)?))
-    });
-    let Some((a, b, p, q)) = crossing else {
-        return width;
-    };
-    let mut points = vec![p[0] + (p[1] - p[0]) * met(p, q)];
-    points.extend(first.iter().skip(a + 1));
-    for l in lines.iter().skip(1).take(lines.len().saturating_sub(2)) {
-        points.extend(l.iter().skip(1));
+    let (mut points, mut piece_of) = (Vec::new(), Vec::new());
+    for (k, start) in starts.iter().enumerate() {
+        if on.contains(&k) {
+            let Some(line) = fine(k) else {
+                return width;
+            };
+            points.extend(line);
+            piece_of.extend([k; LOOP_PARTS]);
+        } else {
+            points.push(*start);
+            piece_of.push(k);
+        }
     }
-    points.extend(last.iter().take(b + 1));
-    width_of(&points)
+    let found = crossings(&points);
+    let piece = |place: &Place| piece_of.get(place.0).copied();
+    found
+        .iter()
+        .position(|[a, b]| {
+            let two = (piece(a), piece(b));
+            two == (Some(i), Some(j)) || two == (Some(j), Some(i))
+        })
+        .and_then(|from| narrower(&points, &found, from))
+        .map_or(width, |(width, _)| width)
 }
 
 /// The walls in order round the outline: each wall's last line is the next one's first, within a few
@@ -812,5 +900,42 @@ mod tests {
         let wedge = points(&[[0.0, 0.0], [10.0, 0.0], [10.0, 0.1]]);
         assert!((width_of(&wedge) - 0.1).abs() < 1e-3);
         assert!(width_of(&[]) == 0.0);
+    }
+
+    /// A C 40 by 30 whose two lips, 3 thick and one 1 lower, run 0.05 into each other: the outline
+    /// crosses itself twice, and what it cuts off there is the overlap, 0.05 by 2, not the hollow of
+    /// the C. A corner pushed through one wall crosses once and cuts off a triangle, whose other
+    /// side is the rest of the outline.
+    #[test]
+    fn a_loop_goes_round_an_overlap_not_round_what_lies_between() {
+        let points =
+            |p: &[[f64; 2]]| -> Vec<Vec2> { p.iter().map(|[x, y]| Vec2::new(*x, *y)).collect() };
+        let c = points(&[
+            [0.0, 0.0],
+            [40.0, 0.0],
+            [40.0, 29.0],
+            [19.975, 29.0],
+            [19.975, 26.0],
+            [37.0, 26.0],
+            [37.0, 3.0],
+            [3.0, 3.0],
+            [3.0, 27.0],
+            [20.025, 27.0],
+            [20.025, 30.0],
+            [0.0, 30.0],
+        ]);
+        let found = crossings(&c);
+        assert_eq!(found.len(), 2);
+        for from in [0, 1] {
+            let (width, _) = narrower(&c, &found, from).unwrap();
+            assert!((width - 4.0 * 0.05 * 2.0 / 4.1).abs() < 1e-9, "{width}");
+        }
+        // From (0, 0) to (10, 0), up, back past the first wall's end and down through it: the
+        // crossing at (1, 0) cuts off the triangle (0, 0), (1, 0), (0, -1).
+        let pushed = points(&[[0.0, 0.0], [10.0, 0.0], [10.0, 9.0], [0.0, -1.0]]);
+        let found = crossings(&pushed);
+        assert_eq!(found.len(), 1);
+        let (width, _) = narrower(&pushed, &found, 0).unwrap();
+        assert!((width - 2.0 / (2.0 + 2f64.sqrt())).abs() < 1e-9, "{width}");
     }
 }

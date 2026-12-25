@@ -223,6 +223,34 @@ fn a_loft_whose_walls_cross_slightly_is_made_and_says_so() {
     assert!(made["warning"].is_null(), "{made}");
 }
 
+/// A C outline 40 by 30 whose two lips, 3 thick, point at each other across a gap of 4 mm in the
+/// first section and 0.4 mm in the two after it, 40 mm apart. The gap follows a parabola, lowest at
+/// three quarters of the way: -0.05 mm, so the lips run into each other by that on a body 94 mm
+/// across. It is made as in 0.72.0, 30,240 mm³, and its warning says so. With 0.6 mm the gap stays
+/// open and there is none.
+#[test]
+fn a_loft_whose_lips_run_slightly_into_each_other_is_made_and_says_so() {
+    let loft = |gap: f64| {
+        let mut s = crate::session();
+        for (z, g) in [(0, 4.0), (40, gap), (80, gap)] {
+            let (left, right) = (20.0 - g / 2.0, 20.0 + g / 2.0);
+            let c = json!({"points": [[0, 0], [40, 0], [40, 29], [right, 29], [right, 26], [37, 26], [37, 3], [3, 3], [3, 27], [left, 27], [left, 30], [0, 30]], "infer": false, "closed": true});
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z}));
+            run(&mut s, "sketch.line", c);
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        let made =
+            run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Sketch1"}, {"sketch": "Sketch2"}, {"sketch": "Sketch3"}], "operation": "new"}));
+        let volume = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        (made, volume)
+    };
+    let (made, volume) = loft(0.4);
+    assert!(made["warning"].as_str().unwrap_or_default().contains("walls cross each other slightly"), "{made}");
+    assert!((volume - 30_240.0).abs() < 0.01, "{volume}");
+    let (made, _) = loft(0.6);
+    assert!(made["warning"].is_null(), "{made}");
+}
+
 /// `loft-comb-circle-comb-0.72.0.sc` was saved by the SolidCraft 0.72.0 release CLI: the comb,
 /// circle and comb above, whose walls cross, 25,929.89 mm³. Opened now, the saved body is shown and
 /// kept and the user is told why it is no longer built.

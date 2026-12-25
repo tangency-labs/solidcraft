@@ -1786,7 +1786,7 @@ fn loft_sliver_note(sliver: &kernel::LoftSliver) -> String {
     let [x, y, z] = sliver.at.map(|v| show_mm((v * 100.0).round() / 100.0 + 0.0));
     let width = show_mm((sliver.width * 1000.0).ceil().max(1.0) / 1000.0);
     format!(
-        "the loft's walls cross each other slightly, by about {width} mm near ({x}, {y}, {z}): a simpler section between, such as a rectangle, keeps them apart"
+        "the loft's walls cross each other slightly, by about {width} mm near ({x}, {y}, {z}): a simpler section between, such as a rectangle, can keep them apart"
     )
 }
 
