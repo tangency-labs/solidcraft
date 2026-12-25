@@ -378,28 +378,28 @@ fn a_round_that_cannot_join_a_pins_piece_back_names_the_pin() {
         ("solid.box", json!({"corner": [0, -10, 12], "length": 40, "width": 10, "height": 14, "operation": "join", "targets": ["P"]})),
         (
             "solid.box",
-            json!({"corner": [-1, -31, 11.283], "length": 7.918331524955243, "width": 19.604995071312267, "height": 2.717, "operation": "cut", "targets": ["P"]}),
+            json!({"corner": [-1, -31, 11.283], "length": 7.918_331_524_955_243, "width": 19.604_995_071_312_267, "height": 2.717, "operation": "cut", "targets": ["P"]}),
         ),
     ];
     let post = [
         ("solid.box", json!({"corner": [0, -40, 0], "length": 40, "width": 40, "height": 12, "operation": "new", "body_name": "P"})),
         (
             "solid.cylinder",
-            json!({"base": [20, -20, 11], "radius": 2.408109729887883, "height": 12, "axis": [0, 0, 1], "operation": "join", "targets": ["P"]}),
+            json!({"base": [20, -20, 11], "radius": 2.408_109_729_887_883, "height": 12, "axis": [0, 0, 1], "operation": "join", "targets": ["P"]}),
         ),
     ];
     for (what, part, pin, round) in [
         (
             "beside a notch",
             &notched[..],
-            json!({"base": [20, -11.350200000000001, 10], "radius": 1.0348, "height": 2.21728, "axis": [0, 0, 1], "operation": "join", "targets": ["P"]}),
+            json!({"base": [20, -11.350_200_000_000_001, 10], "radius": 1.0348, "height": 2.217_28, "axis": [0, 0, 1], "operation": "join", "targets": ["P"]}),
             json!({"edges": [[38, -10, 12]], "radius": 2.39}),
         ),
         (
             "at a post",
             &post[..],
-            json!({"base": [24.951842756502863, -23.640593100951087, 10], "radius": 0.9243, "height": 2.00312, "axis": [0, 0, 1], "operation": "join", "targets": ["P"]}),
-            json!({"edges": [[22.408109729887883, -20, 12]], "radius": 4.44, "type": "curvature"}),
+            json!({"base": [24.951_842_756_502_863, -23.640_593_100_951_087, 10], "radius": 0.9243, "height": 2.003_12, "axis": [0, 0, 1], "operation": "join", "targets": ["P"]}),
+            json!({"edges": [[22.408_109_729_887_883, -20, 12]], "radius": 4.44, "type": "curvature"}),
         ),
     ] {
         let sharp = || {
