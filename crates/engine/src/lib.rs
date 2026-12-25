@@ -80,6 +80,7 @@ pub mod timing;
 pub mod title_block_text;
 #[cfg(feature = "usage-stats")]
 pub mod usage;
+pub mod version_compare;
 pub mod view;
 mod view_context;
 pub mod weld_beads;
@@ -1480,18 +1481,98 @@ pub struct ComputedCommands {
     /// The editor's own document, which the steps the editor session recorded start from, and the
     /// mark they were all taken after ([`Session::copied_at`]).
     editor_rollback: Option<(Arc<Document>, StepId)>,
+    /// How long the computed history was when [`Self::execute_step`] began the last step, which
+    /// the next ones with its id fold into.
+    step_undo: Option<usize>,
 }
 
 struct ComputedCommand {
     id: String,
     params: Value,
+    /// Each command run into this step, in order: its parameters and whether it changed anything.
+    /// One the next ones with its id were folded into ([`ComputedCommands::execute_step`]) holds
+    /// them all, and the recovery journal replays them all: a frame's parameters can say where to
+    /// go from where the one before left the design (`joint.reach`'s `at`).
+    runs: Vec<(Value, bool)>,
     before: Arc<Document>,
     after: Arc<Document>,
     changed: bool,
     reply: Value,
 }
 
+impl ComputedCommand {
+    /// Run `id` on `computed` and note what it changed.
+    fn run(computed: &mut Session, id: &str, params: &Value) -> Result<ComputedCommand> {
+        let before = computed.doc.clone();
+        let active_sketch = computed.active_sketch;
+        let sketching_view = computed.sketching_view;
+        let active_sheet_sketch = computed.active_sheet_sketch.clone();
+        let open_drawing = computed.open_drawing;
+        let pending_moves = computed.pending_moves.clone();
+        let form_replay_before = computed.form_replay_revision();
+        let pending_move_records = computed.pending_move_records.clone();
+        let pending_joint_bases = computed.pending_joint_bases.clone();
+        let reply = computed.execute(id, params)?;
+        let changed = !Arc::ptr_eq(&before, &computed.doc)
+            || active_sketch != computed.active_sketch
+            || sketching_view != computed.sketching_view
+            || active_sheet_sketch != computed.active_sheet_sketch
+            || open_drawing != computed.open_drawing
+            || pending_moves != computed.pending_moves
+            || computed.form_replay_revision() != form_replay_before
+            || pending_move_records != computed.pending_move_records
+            || pending_joint_bases != computed.pending_joint_bases
+            || id.starts_with("select.");
+        Ok(ComputedCommand {
+            id: id.to_string(),
+            params: params.clone(),
+            runs: vec![(params.clone(), changed)],
+            before,
+            after: computed.doc.clone(),
+            changed,
+            reply,
+        })
+    }
+}
+
 impl ComputedCommands {
+    /// Run one more command on the computed copy, after the ones it holds: a gesture's next frame
+    /// (a joint drag with contact sets on runs `joint.reach` on a copy at each pointer move). A
+    /// command with the same id as the last one run here is folded into it: one step from the
+    /// first one's start to this one's result, with this one's parameters and reply, and one undo
+    /// step, the first one's, so a long gesture keeps one copy of the design in its history rather
+    /// than one per frame; the recovery journal still gets every frame, as when each runs on the
+    /// design. The source is not touched.
+    pub fn execute_step(&mut self, id: &str, params: &Value) -> Result<Value> {
+        let undo = self.computed.undo.len();
+        let stop = self.computed.stop.clone();
+        let step = stop.within(|| ComputedCommand::run(&mut self.computed, id, params))?;
+        let reply = step.reply.clone();
+        match (self.steps.last_mut(), self.step_undo) {
+            (Some(last), Some(start)) if last.id == step.id => {
+                // The first of these steps left its undo step already: this one's goes.
+                if undo > start {
+                    self.computed.undo.truncate(undo);
+                }
+                last.params = step.params;
+                last.runs.extend(step.runs);
+                last.changed |= step.changed;
+                last.after = step.after;
+                last.reply = step.reply;
+            }
+            _ => {
+                self.step_undo = Some(undo);
+                self.steps.push(step);
+            }
+        }
+        Ok(reply)
+    }
+
+    /// The design as the computed commands leave it.
+    pub fn computed_doc(&self) -> &Arc<Document> {
+        &self.computed.doc
+    }
+
     /// Read-only Forms feedback from this exact, still-unaccepted transaction.
     /// Displaying it does not change the source design or its recovery journal.
     pub fn form_preview(&self) -> Option<&forms_prototype::Form> {
@@ -2439,7 +2520,7 @@ pub struct ContinuitySeam {
 /// The thickness of material behind each point of a body's display mesh, as a Thickness
 /// analysis measures it ([`Session::thickness_map`]): exact, from the body's faces, at the mesh's
 /// positions. View state only: the design is untouched.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ThicknessMap {
     /// The body measured.
     pub body: String,
@@ -6304,6 +6385,7 @@ impl Session {
         }
         // Before an open edit is finished for it: a refused sheet sketch leaves the model's open.
         cmd::refuse_outside_drawing(self, spec)?;
+        cmd::refuse_step_placement(self, spec, params)?;
         self.note_edit_entry(spec, params);
         let event = self.prepare_command_edit(spec, params)?;
         let prepared = self.take_prepared_edit_source(spec, params);
@@ -6611,6 +6693,11 @@ impl Session {
         let r = match r {
             Ok(r) => Ok(r),
             Err(EngineError::BadParams { cmd, msg }) if cmd.is_empty() => Err(EngineError::BadParams { cmd: spec.id.to_string(), msg }),
+            // A handler that returns serde's own text ("missing field `x`") gets the contract's
+            // words for the same mistake, which name the parameter and the value.
+            Err(EngineError::BadParams { cmd, msg }) if schema::is_raw_serde(&msg) => {
+                Err(EngineError::BadParams { cmd, msg: schema::reword_raw_serde(spec.contract, params, msg) })
+            }
             Err(e) => Err(e),
         };
         // What a link keeps for its linked design's own is that design's to change. A command
@@ -7858,34 +7945,22 @@ impl Session {
                 reply
             };
             let changed = !Arc::ptr_eq(&before, &computed.doc);
-            steps.push(ComputedCommand { id: "timeline.roll_to".into(), params, before, after: computed.doc.clone(), changed, reply });
+            steps.push(ComputedCommand {
+                id: "timeline.roll_to".into(),
+                runs: vec![(params.clone(), changed)],
+                params,
+                before,
+                after: computed.doc.clone(),
+                changed,
+                reply,
+            });
         }
         for (id, params) in commands {
-            let before = computed.doc.clone();
-            let active_sketch = computed.active_sketch;
-            let sketching_view = computed.sketching_view;
-            let active_sheet_sketch = computed.active_sheet_sketch.clone();
-            let open_drawing = computed.open_drawing;
-            let pending_moves = computed.pending_moves.clone();
-            let form_replay_before = computed.form_replay_revision();
-            let pending_move_records = computed.pending_move_records.clone();
-            let pending_joint_bases = computed.pending_joint_bases.clone();
-            let reply = computed.execute(id, params)?;
-            let changed = !Arc::ptr_eq(&before, &computed.doc)
-                || active_sketch != computed.active_sketch
-                || sketching_view != computed.sketching_view
-                || active_sheet_sketch != computed.active_sheet_sketch
-                || open_drawing != computed.open_drawing
-                || pending_moves != computed.pending_moves
-                || computed.form_replay_revision() != form_replay_before
-                || pending_move_records != computed.pending_move_records
-                || pending_joint_bases != computed.pending_joint_bases
-                || id.starts_with("select.");
-            steps.push(ComputedCommand { id: id.clone(), params: params.clone(), before, after: computed.doc.clone(), changed, reply });
+            steps.push(ComputedCommand::run(&mut computed, id, params)?);
         }
         // What the source was primed with stays out of the session that is adopted (#6901).
         computed.unprime();
-        Ok(ComputedCommands { source: self, computed, steps, editor_original, editor_rollback: None })
+        Ok(ComputedCommands { source: self, computed, steps, editor_original, editor_rollback: None, step_undo: None })
     }
 
     /// Adopt evaluated commands only if their document and authoring context are still current.
@@ -7923,7 +7998,13 @@ impl Session {
             before.visibility.clone_from(&self.visibility);
         }
         for step in &prepared.steps {
-            crash::accepted_command(self, &step.before, &step.after, &step.id, &step.params, step.changed);
+            // Every command folded into the step, in order, as a replay runs them: the first from
+            // the design the step began on, the others each from where the one before left it.
+            let mut before = &step.before;
+            for (params, changed) in &step.runs {
+                crash::accepted_command(self, before, &step.after, &step.id, params, *changed);
+                before = &step.after;
+            }
             // Computed off the window thread on a scratch copy, which counts nothing: each command
             // that changed the design is the person's operation here, with the time it took.
             #[cfg(feature = "usage-stats")]
@@ -8423,6 +8504,7 @@ impl Session {
             rebase_hidden(&mut before.visibility.disabled_occurrences, &live.disabled_occurrences, &start.disabled_occurrences);
             rebase_hidden(&mut before.visibility.hidden_folders, &live.hidden_folders, &start.hidden_folders);
             rebase_hidden(&mut before.visibility.hidden_joint_origins, &live.hidden_joint_origins, &start.hidden_joint_origins);
+            rebase_hidden(&mut before.visibility.hidden_routes, &live.hidden_routes, &start.hidden_routes);
         }
         // The rest of what is shown, in the copy's names, before the remap below takes this
         // session's hidden bodies into it.
@@ -9119,6 +9201,7 @@ fn merge_view(live: &mut Visibility, start: &Visibility, ran: Visibility) {
     live.hidden_sketches.extend(ran.hidden_sketches.iter().filter(|id| moved.contains(id)));
     live.shown_sketches.extend(ran.shown_sketches.iter().filter(|id| moved.contains(id)));
     merge_hidden(&mut live.hidden_joints, &start.hidden_joints, &ran.hidden_joints);
+    merge_hidden(&mut live.hidden_routes, &start.hidden_routes, &ran.hidden_routes);
     merge_hidden(&mut live.shown_component_origins, &start.shown_component_origins, &ran.shown_component_origins);
     merge_hidden(&mut live.hidden_profiles, &start.hidden_profiles, &ran.hidden_profiles);
     merge_hidden(&mut live.shown_dimensions, &start.shown_dimensions, &ran.shown_dimensions);
