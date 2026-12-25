@@ -1156,6 +1156,8 @@ pub struct SolveApp {
     pub dialog: Option<dialogs::Dialog>,
     /// The joint dialogs' picked and hovered snaps ([`dialogs_assembly::picked_snap`]).
     pub(crate) snaps: dialogs_assembly::SnapMemo,
+    /// Face matching in Joint, remembered only while this app instance is running.
+    pub(crate) joint_match_faces: bool,
     /// Each command dialog's options and values as last applied (this session only).
     pub(crate) remembered_commands: Vec<dialogs::RememberedCommand>,
     /// Radius of the last new Fillet applied this session, for the next new Fillet dialog.
@@ -1746,6 +1748,7 @@ impl SolveApp {
             ink_sketches: Default::default(),
             dialog: None,
             snaps: Default::default(),
+            joint_match_faces: false,
             remembered_commands: Vec::new(),
             last_fillet_radius: String::new(),
             flange_profile_sketch: None,

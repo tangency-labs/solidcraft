@@ -7580,19 +7580,44 @@ fn joint_tool_keeps_angle_unfocused_and_allows_visibility_shortcut_on_selected_b
 }
 
 #[test]
-fn planar_face_joint_dialog_controls_default_off() {
-    let mut app = two_boxes();
-    app.start("joint.create");
-    let mut d = app.dialog.take().unwrap();
-    let Kind::Assembly(Asm::Joint(f)) = &mut d.kind else { panic!("expected Joint") };
+fn planar_face_joint_dialog_remembers_choice_only_for_the_app_session() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    h.app.home.open = false;
+    h.app.start("joint.create");
+    h.frames(2);
+    let Kind::Assembly(Asm::Joint(f)) = &h.app.dialog.as_ref().unwrap().kind else { panic!("expected Joint") };
     assert!(!f.match_faces);
     assert!(!f.animate_placement);
-    f.match_faces = true;
-    f.animate_placement = true;
-    app.start("joint.create");
-    let Kind::Assembly(Asm::Joint(f)) = &app.dialog.as_ref().unwrap().kind else { panic!("expected Joint") };
-    assert!(!f.match_faces);
+    h.step(&json!({"click":{"handle":"dialog:checkbox:joint.match_faces"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:checkbox:joint.animate_placement"}})).unwrap();
+    h.frames(2);
+    let Kind::Assembly(Asm::Joint(f)) = &h.app.dialog.as_ref().unwrap().kind else { panic!("expected Joint") };
+    assert!(f.match_faces && f.animate_placement);
+    assert!(h.app.joint_match_faces);
+
+    // Canceling the joint leaves the chosen mode in effect for the next creation.
+    h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+    h.app.start("joint.create");
+    h.frames(2);
+    let Kind::Assembly(Asm::Joint(f)) = &h.app.dialog.as_ref().unwrap().kind else { panic!("expected Joint") };
+    assert!(f.match_faces);
     assert!(!f.animate_placement);
+
+    // Saved preferences do not carry the face-matching choice to a new app.
+    let mut fresh = two_boxes();
+    fresh.load_prefs(&h.app.prefs());
+    fresh.start("joint.create");
+    let Kind::Assembly(Asm::Joint(f)) = &fresh.dialog.as_ref().unwrap().kind else { panic!("expected Joint") };
+    assert!(!f.match_faces);
+
+    h.step(&json!({"click":{"handle":"dialog:checkbox:joint.match_faces"}})).unwrap();
+    h.frames(2);
+    assert!(!h.app.joint_match_faces);
+    h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+    h.app.start("joint.create");
+    let Kind::Assembly(Asm::Joint(f)) = &h.app.dialog.as_ref().unwrap().kind else { panic!("expected Joint") };
+    assert!(!f.match_faces);
 }
 
 /// The Joint dialog option changes only a pair of planar face picks. The first component moves,

@@ -633,6 +633,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         "component.create" => (Asm::NewComponent { name: String::new(), activate: true }, vec![SelInput::new("Bodies (optional)", BODIES, true)]),
         "joint.create" => {
             let mut form = JointForm::new(false, &app.session.doc);
+            form.match_faces = app.joint_match_faces;
             let moving_first = app.preferences.joint_moving_first;
             if moving_first {
                 form.primary_order = [1, 0];
@@ -2284,6 +2285,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                     Field::toggle("animate_placement", "joint.animate_placement", &mut f.animate_placement)
                         .with_help(tr!(app, "joint.animate_placement_help")),
                 ]);
+                app.joint_match_faces = f.match_faces;
             }
             let face_match = f.matched_face_kind(app, inputs);
             if let Some(kind) = face_match {
