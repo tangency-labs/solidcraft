@@ -1251,7 +1251,7 @@ mod tests {
             assert_eq!(left(&s), [first, alone], "{command}");
             s.execute("edit.undo", &json!({})).unwrap();
         }
-        // The same as a text is a name first, for the canvas and in a list.
+        // The same id as a text is a name first.
         s.execute("canvas.delete", &json!({"canvas": second.to_string()})).unwrap();
         assert_eq!(left(&s), [second, alone]);
         s.execute("selection.delete", &json!({"canvases": ["Alone", second.to_string()]})).unwrap();
