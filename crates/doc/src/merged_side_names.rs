@@ -295,10 +295,8 @@ fn line_at(st: &ModelState, b: &ModelBody, name: &str, p: Vec3) -> Option<String
         if let Some([Seg2::Line { a, b }]) = segs.as_deref() { Some((*a, *b)) } else { None }
     };
     // How far along the side `at` is past the line's ends: a side drafted or moved out of its plane since is off its lines.
-    let past = |(a, b): (Vec2, Vec2)| {
-        let along = (at - a).dot(b - a) / (b - a).len().max(1e-12);
-        (-along).max(along - (b - a).len()).max(0.)
-    };
+    let before = |a: Vec2, b: Vec2| -cad_geom::circle_points::along(a, b, at - a).unwrap_or(0.);
+    let past = |(a, b): (Vec2, Vec2)| before(a, b).max(before(b, a)).max(0.);
     let own = line(stem);
     let apart = |(a, b): (Vec2, Vec2)| own.map_or(0., |own| Seg2::Line { a: own.0, b: own.1 }.distance_to((a + b) * 0.5));
     let lines = std::iter::once(stem).chain(synonyms.iter().map(String::as_str));
