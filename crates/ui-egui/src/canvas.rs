@@ -1853,6 +1853,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         Kind::Extrude { direction: 0 | 1, taper, .. } if ui.ctx().data(|m| m.get_temp::<bool>(taper_box)) == Some(true) => Some(taper.clone()),
         _ => None,
     };
+    let keep_clear = matches!(d.kind, Kind::SketchModify(crate::sketch_modify_ui::Mod::Corner { .. }));
     let Some((label, kind, value)) = d.primary() else {
         draw_secondary_boxes(ui, d, secondary_boxes, BoxPlace { handle_obstacles: &handles, ..box_place(app, proj) });
         return;
@@ -1900,7 +1901,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
                 l: half + baseline,
                 signed,
                 clear_px: clear,
-                keep_clear: matches!(d.kind, Kind::SketchModify(crate::sketch_modify_ui::Mod::Corner { .. })),
+                keep_clear,
                 look: look1,
                 max: blend_cap,
                 head_on_value,
