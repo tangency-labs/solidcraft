@@ -338,8 +338,57 @@ mod smlib {
         matches!(e, KernelError::Stopped(_)) || crate::watch::cancelled() || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped())
     }
 
+    /// How thick a piece of a solid is on average at least, in millimetres, to be one somebody
+    /// made: ten times the tolerance the booleans work to. A leaf between two walls that all but
+    /// meet is thinner.
+    const LEAF: f64 = 1e-4;
+
+    /// `made`, what a boolean of `operands` gives, or its refusal where the boolean is done again a
+    /// way a first try never takes ([`solidcore_ops::session::done_again_another_way`]) and gives
+    /// what no boolean of solids does, though the full check accepts it: an open body, one without
+    /// a positive volume, or one with a piece thinner than [`LEAF`]. Refused, the feature goes on
+    /// as if there were no such way: Press Pull builds some of these pushes by another (#39740). A
+    /// first try's answer is left as it is.
+    fn sound(made: Result<Option<Body>>, operands: &[&Body]) -> Result<Option<Body>> {
+        let Ok(Some(body)) = &made else { return made };
+        if !solidcore_ops::session::done_again_another_way() || !operands.iter().all(|b| solid(b)) {
+            return made;
+        }
+        let leaf = |piece: &Body| crate::measure_mass(piece).map(|m| 2.0 * m.volume < LEAF * m.area);
+        let leaves = || -> Result<bool> {
+            for piece in body.lumps()? {
+                if leaf(&piece)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        let what = if !solid(body) || !body.has_positive_volume() {
+            "is not a closed solid"
+        } else if body.material_region_count() > 1 && leaves().unwrap_or(true) {
+            "has a piece with no thickness"
+        } else {
+            return made;
+        };
+        // (stopped work cannot be measured, and is no answer about the bodies)
+        if crate::watch::cancelled() || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) {
+            return made;
+        }
+        Err(KernelError::Failed(format!("SMLib boolean: operation: done again another way, the result {what}")))
+    }
+
+    /// Whether `body` is a B-rep solid: material inside, and no shell left open.
+    fn solid(body: &Body) -> bool {
+        !body.is_mesh() && body.material_region_count() > 0 && body.topology().open_face_shells().is_empty()
+    }
+
     /// [`boolean`] with the contacts read as this thread's calls read them.
     fn boolean_as_read(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
+        sound(boolean_as_given(a, b, op), &[a, b])
+    }
+
+    /// [`boolean_as_read`], its answer not looked at.
+    fn boolean_as_given(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         #[cfg(test)]
         TRIES.set(TRIES.get() + 1);
         a.require_brep("a boolean")?;
@@ -477,6 +526,12 @@ mod smlib {
 
     /// [`union_all`] with the contacts read as this thread's calls read them.
     fn union_all_as_read(bodies: &[&Body]) -> Result<Body> {
+        let made = sound(union_all_as_given(bodies).map(Some), bodies)?;
+        made.ok_or_else(|| KernelError::Internal("a union came out empty".into()))
+    }
+
+    /// [`union_all_as_read`], its answer not looked at.
+    fn union_all_as_given(bodies: &[&Body]) -> Result<Body> {
         if bodies.len() > solidcraft_smlib::MAX_UNION_BREPS {
             return Err(KernelError::Invalid(format!("a union takes at most {} bodies", solidcraft_smlib::MAX_UNION_BREPS)));
         }

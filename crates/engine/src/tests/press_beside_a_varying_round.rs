@@ -116,3 +116,51 @@ fn a_face_pushed_in_beside_a_round_saved_by_0_71_0_rebuilds_as_saved() {
     let (deeper, _) = measured(&mut s, "pushed in further");
     assert!(rel(saved - deeper, 0.017 * bottom()) < 1e-4, "{} against {}", saved - deeper, 0.017 * bottom());
 }
+
+/// A block of `size` whose upright edges are rounded from the bottom's radius to the top's, in turn
+/// from the origin round the bottom.
+fn rounded_block([a, b, h]: [f64; 3], radii: &[[f64; 2]]) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": a, "width": b, "height": h, "body_name": "P"}));
+    for ([x, y], [r0, r1]) in [[0.0, 0.0], [a, 0.0], [a, b], [0.0, b]].into_iter().zip(radii) {
+        let round = json!({"edges": [[x, y, h / 2.0]], "type": "variable", "start": [x, y, 0], "radius": r0, "radius2": r1, "tangent_chain": false});
+        run(&mut s, "solid.fillet", round);
+    }
+    s
+}
+
+/// Pushes that Press Pull builds the other way it has, once the combine is refused. A further try of
+/// the combine gave an open body for the first and one the design's check refuses for the second:
+/// neither is an answer, so the push goes on as before. The volumes are those there were before such
+/// tries; the slice taken off is the way times the bottom's area.
+#[test]
+fn a_push_that_no_try_of_the_combine_makes_is_still_made_the_other_way() {
+    let parts = [
+        ([47.849, 30.407, 52.067], [[5.695, 5.389], [2.107, 1.983], [4.235, 3.904], [4.386, 2.081]], 0.0137, 75038.03079),
+        ([36.731, 37.815, 38.306], [[2.384, 4.807], [1.607, 1.981], [1.247, 1.098], [3.622, 1.275]], 0.0121, 52988.6181),
+    ];
+    for (size, radii, d, volume) in parts {
+        let mut s = rounded_block(size, &radii);
+        let (whole, _) = measured(&mut s, "rounded");
+        let [a, b, _] = size;
+        run(&mut s, "solid.press_pull", json!({"face": [a / 2.0, b / 2.0, 0], "distance": -d}));
+        let (got, _) = measured(&mut s, "pushed in");
+        assert!(rel(got, volume) < 1e-8, "{size:?}: {got} against {volume}");
+        let bottom = a * b - (1.0 - std::f64::consts::FRAC_PI_4) * radii.iter().map(|[r, _]| r * r).sum::<f64>();
+        assert!(rel(whole - got, d * bottom) < 1e-3, "{size:?}: {} against {}", whole - got, d * bottom);
+    }
+}
+
+/// A push whose round leaves the slice's side by so little that a further try of the combine kept a
+/// leaf between them, 0.000001 mm³, as a second body: refused, or made in one piece.
+#[test]
+fn a_push_never_leaves_a_leaf_beside_the_round_by_a_further_try() {
+    let mut s = rounded_block([45.797, 34.318, 40.636], &[[5.041, 5.061]]);
+    let (whole, _) = measured(&mut s, "rounded");
+    if s.execute("solid.press_pull", &json!({"face": [13.7391, 12.0113, 40.636], "distance": -0.0358})).is_err() {
+        return;
+    }
+    let (got, _) = measured(&mut s, "pushed in");
+    let top = 45.797 * 34.318 - (1.0 - std::f64::consts::FRAC_PI_4) * 5.061 * 5.061;
+    assert!(rel(whole - got, 0.0358 * top) < 1e-3, "{} against {}", whole - got, 0.0358 * top);
+}

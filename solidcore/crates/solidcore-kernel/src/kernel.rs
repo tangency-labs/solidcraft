@@ -274,6 +274,12 @@ impl LateSteps {
         }
     }
 
+    /// Whether the steps are left out.
+    #[must_use]
+    pub const fn are_left_out(&self) -> bool {
+        self.left_out
+    }
+
     /// What to go by where a step gives `with` and there was `without`: `with`, noted where the two
     /// differ, or `without` where the steps are left out.
     #[must_use]

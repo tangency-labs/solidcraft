@@ -244,6 +244,20 @@ fn reading_as_given<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Whether this thread's operation is done again in one of the ways a first try never takes:
+/// without the crossing cylinders' lenses ([`settling_lenses`]), without the late steps
+/// ([`settling_late_steps`]), or with the curves in doubt dropped otherwise
+/// ([`solidcore::kernel::DoubtfulCurves`]). What it answers then may be valid and still not what
+/// the operation makes, so a caller can ask more of it than of a first answer.
+pub fn done_again_another_way() -> bool {
+    CONTACTS.with(|c| {
+        let c = c.borrow();
+        c.lenses().are_left_out()
+            || c.late_steps().are_left_out()
+            || c.doubtful_curves() != solidcore::kernel::DoubtfulCurves::default()
+    })
+}
+
 /// `attempt`, an operation whose booleans may fail because an intersection took a narrow strip
 /// where two surfaces coincide for a line along which they touch, or the other way round
 /// ([`solidcore::kernel::ContactReading`], tangency-labs/solidcraft#36480). Near the tolerance
