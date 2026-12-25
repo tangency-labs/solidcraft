@@ -1071,6 +1071,18 @@ pub(crate) fn normalize_joint_exprs(raw: &[Option<String>], dofs: usize) -> Vec<
     out
 }
 
+/// The component being worked in, and the placement path to it ([`Session::active_component`]).
+pub(crate) type ActiveComponent = (u64, Option<Vec<u64>>);
+
+/// A step that changed the component being worked in (making a component activates it): where it
+/// went from and to. Undo goes back to `from` and Redo on to `to`, so history leaves the user in
+/// the component the step was made in, not at the top of the design.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ActiveSwitch {
+    pub(crate) from: ActiveComponent,
+    pub(crate) to: ActiveComponent,
+}
+
 /// Which undo step a [`Snapshot`] is. Two steps can hold the same state (hiding a body, showing it
 /// and hiding it again), and a full history keeps its length, so neither the contents nor the place
 /// in the history tells one step from another.
@@ -1125,6 +1137,8 @@ pub struct Snapshot {
     pub numbers: Vec<(u64, solidcraft_doc::bom::View)>,
     /// The Section Analysis before a step that changed it (none: the step left it alone).
     pub section: Option<SectionState>,
+    /// The component the step switched to, when it did: see [`ActiveSwitch`].
+    pub(crate) active_switch: Option<ActiveSwitch>,
     /// The model's evaluation at this step, for the newest steps only
     /// ([`Session::trim_step_evaluations`]): taking the step offers it to the evaluation, so
     /// undoing an edit in the middle of a long timeline takes the results the features had
@@ -1157,6 +1171,7 @@ impl Snapshot {
             part: None,
             numbers: Vec::new(),
             section: None,
+            active_switch: None,
             evaluated: None,
         }
     }
@@ -1183,6 +1198,7 @@ impl Snapshot {
             part: None,
             numbers: Vec::new(),
             section: None,
+            active_switch: None,
             evaluated: None,
         }
     }
@@ -1210,6 +1226,7 @@ impl Snapshot {
             part: self.part,
             numbers: self.numbers.clone(),
             section: self.section.clone(),
+            active_switch: self.active_switch.clone(),
             evaluated: None,
         }
     }
@@ -2075,7 +2092,7 @@ pub struct Session {
     pub control_nets: Vec<NetPick>,
     /// The curvature combs `inspect.curvature_comb` shows, for the viewport to draw; `None` when
     /// the analysis is off. View state: not part of the design and not an undo step.
-    pub comb: Option<CombView>,
+    pub comb: Option<Arc<CombView>>,
     /// What a Thickness analysis measured, one map a body's display mesh, kept while that mesh
     /// lives ([`Session::thickness_map`]). View state: not part of the design and not an undo step.
     /// Shared with the worker that measures them in the desktop app ([`Session::start_thickness_job`]).
@@ -2366,6 +2383,12 @@ fn same_but_for_the_id_counter(a: &Document, b: &Document) -> bool {
 }
 
 impl Session {
+    /// Where the component being worked in went since `from`, as the undo step of what did it keeps it.
+    fn active_switch_since(&self, from: &ActiveComponent) -> Option<ActiveSwitch> {
+        let to = (self.active_component, self.active_occurrence_path.clone());
+        (to != *from).then(|| ActiveSwitch { from: from.clone(), to })
+    }
+
     /// The Section Analysis as an undo step keeps it.
     pub fn section_state(&self) -> SectionState {
         SectionState {
@@ -2537,9 +2560,9 @@ pub struct NetPick {
     pub polygon: bool,
 }
 
-/// What Curvature Comb Analysis shows: the picks, the options every comb is drawn with, and
-/// the teeth drawn, all at one scale so their lengths compare. View state only.
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+/// The picks and options for Curvature Comb Analysis. The sampled teeth belong to the
+/// world state they were computed from, even when this view is saved and restored.
+#[derive(Debug, serde::Serialize)]
 pub struct CombView {
     pub picks: Vec<CombPick>,
     /// Teeth per curve.
@@ -2548,10 +2571,55 @@ pub struct CombView {
     pub length: f64,
     /// A fixed comb length per unit curvature, in place of the automatic one.
     pub fixed_scale: Option<f64>,
+    #[serde(skip)]
+    sampled: std::sync::Mutex<Option<CombCache>>,
+}
+
+impl PartialEq for CombView {
+    fn eq(&self, other: &Self) -> bool {
+        self.picks == other.picks && self.density == other.density && self.length == other.length && self.fixed_scale == other.fixed_scale
+    }
+}
+
+#[derive(Debug)]
+struct CombCache {
+    world: Option<Weak<solidcraft_doc::ModelState>>,
+    // Face visibility can change while the placed model stays the same.
+    face_visibility: Vec<(String, bool)>,
+    reading: Arc<CombReading>,
+}
+
+/// The current curvature combs and any picks that could not be drawn.
+#[derive(Debug)]
+pub struct CombReading {
     /// The comb length per unit curvature the teeth are drawn at, shared by every comb.
     pub scale: f64,
     /// Each comb's teeth as (foot, tip), in world coordinates.
     pub teeth: Vec<Vec<[Vec3; 2]>>,
+    curves: Vec<(String, f64)>,
+    pub issues: Vec<CombIssue>,
+    notice: std::sync::atomic::AtomicBool,
+}
+
+/// A pick that could not be drawn and the reason, ready to format in the reader's language.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CombIssue {
+    message: &'static str,
+    pick: String,
+    reason: String,
+}
+
+/// A body by its definition name and occurrence path, and an edge or face on it.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct CombBodyPick {
+    body: String,
+    /// Empty for a root body.
+    path: Vec<u64>,
+    name: Option<String>,
+    /// Where it was picked, in the world, and the point of the edge or face there in the
+    /// body's own frame.
+    at: Vec3,
+    local_at: Option<Vec3>,
 }
 
 /// A curve Curvature Comb Analysis shows, as it was picked (found again whenever it is drawn).
@@ -2560,10 +2628,26 @@ pub struct CombView {
 pub enum CombPick {
     /// A sketch curve.
     Curve { sketch: u64, curve: String },
-    /// The body edge whose exact curve passes nearest `at`.
-    Edge { at: Vec3 },
-    /// The face at `at`, combed along `count` iso curves each way.
-    Face { at: Vec3, count: usize },
+    /// A body edge.
+    Edge { target: CombBodyPick },
+    /// A face, combed along `count` iso curves each way.
+    Face { target: CombBodyPick, count: usize },
+}
+
+impl CombPick {
+    fn body_target_mut(&mut self) -> Option<&mut CombBodyPick> {
+        match self {
+            Self::Edge { target } | Self::Face { target, .. } => Some(target),
+            Self::Curve { .. } => None,
+        }
+    }
+
+    fn body_target(&self) -> Option<&CombBodyPick> {
+        match self {
+            Self::Edge { target } | Self::Face { target, .. } => Some(target),
+            Self::Curve { .. } => None,
+        }
+    }
 }
 
 /// What a view shows of its design besides the camera: the section cut and the analyses. View
@@ -2580,7 +2664,7 @@ pub struct InspectState {
     pub continuity: Vec<ContinuitySeam>,
     pub isocurves: Vec<IsoPick>,
     pub control_nets: Vec<NetPick>,
-    pub comb: Option<CombView>,
+    pub comb: Option<Arc<CombView>>,
 }
 
 impl Session {
@@ -2613,12 +2697,7 @@ impl Session {
         self.continuity = if current { state.continuity } else { Vec::new() };
         self.isocurves = state.isocurves;
         self.control_nets = state.control_nets;
-        self.comb = state.comb.map(|mut comb| {
-            if !current {
-                comb.teeth.clear();
-            }
-            comb
-        });
+        self.comb = state.comb;
     }
 }
 
@@ -6409,7 +6488,7 @@ impl Session {
         }
         let scope = crash::Scope::enter();
         self.refreshed_doc = None;
-        let before_control_nets = outermost.then(|| self.control_nets.clone());
+        let before_inspection_picks = outermost.then(|| (self.control_nets.clone(), self.comb.clone()));
         let track_copy_appearances = outermost
             && live.is_none()
             && spec.effect == craft_plugin::Effect::Edit
@@ -6633,6 +6712,7 @@ impl Session {
                         // A new step ends what could be redone in its part; the other parts' redo
                         // steps still hold, as undo puts back only the part a step changed.
                         let part = before.part;
+                        before.active_switch = self.active_switch_since(&active_before);
                         self.undo.push(before);
                         self.trim_undo_history();
                         self.redo.retain(|step| step.part != part);
@@ -6825,10 +6905,11 @@ impl Session {
                         self.refresh();
                     }
                 }
-                if let Some(nets) = before_control_nets
+                if let Some((nets, comb)) = before_inspection_picks
                     && self.replacements == replacements
                 {
                     self.control_nets = nets;
+                    self.comb = comb;
                 }
                 Err(e)
             }
@@ -7089,10 +7170,10 @@ impl Session {
         self.prune_sheet_sketch_edit();
         // A sketch nobody edits now keeps no group open.
         cmd::close_unedited(self);
-        // `control_nets` is view state outside `Checkpoint`, so remap before `refresh()`.
+        // Inspection picks live outside `Checkpoint`, so remap them before refreshing the model.
         let before_state = self.model.state();
         let renames = before.doc.body_renames_to(&self.doc);
-        self.remap_control_nets(&before.doc, &before_state, &renames);
+        self.remap_inspection_bodies(&before.doc, &before_state, &renames);
         if self.render_only_change(&before) {
             self.refresh_render(&before.doc);
         } else if self.visibility_only_change(&before) {
@@ -8355,10 +8436,12 @@ impl Session {
         let ran = std::mem::replace(&mut computed.visibility.hidden_bodies, self.visibility.hidden_bodies.clone());
         let state = self.model.state();
         let selection = std::mem::take(&mut computed.selection);
-        // This session's nets follow the computation's renames.
+        // This session's inspection picks follow the computation's renames.
         computed.control_nets = std::mem::take(&mut self.control_nets);
+        computed.comb = self.comb.take();
         computed.remap_hidden_bodies_map(&self.doc, &state, &renames);
         self.control_nets = std::mem::take(&mut computed.control_nets);
+        self.comb = computed.comb.take();
         computed.selection = selection;
         let started =
             if same_names { start.hidden_bodies.clone() } else { computed.remapped_hidden(start.hidden_bodies.clone(), &self.doc, &state, &renames) };
