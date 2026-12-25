@@ -447,14 +447,7 @@ fn replace_edge_curve(
 /// among them: `None` for another kind, a base without its NURB, or a weight that is not
 /// positive (NaN included). Such a curve lies in their convex hull.
 fn hull_points(curve: &Curve) -> Option<(Vec<Point3>, f64)> {
-    let spline = match curve.kind() {
-        CurveKind::BSpline(c) => c,
-        CurveKind::Line(c) => c.base(),
-        CurveKind::Ellipse(c) => c.base(),
-        CurveKind::Parabola(c) => c.base(),
-        CurveKind::Hyperbola(c) => c.base(),
-        _ => return None,
-    };
+    let spline = curve.b_spline_base()?;
     let n = spline.number_control_points().ok()?;
     let mut points = Vec::new();
     let mut scale = 0.0_f64;

@@ -2586,7 +2586,7 @@ fn partial_coincidence<O: ClassObject>(
 
         // return a copy of the edge curve trimmed to the coincident range
         // `new SmBSplineCurve(*pBSC)`: a line or conic is sliced to its B-spline part
-        let bsc = as_b_spline(curve).ok_or(SolidError::invalid_input(
+        let bsc = curve.b_spline_base().ok_or(SolidError::invalid_input(
             OP_PARTIAL,
             "coincident edge curve is not a B-spline",
         ))?;
@@ -2607,28 +2607,6 @@ fn partial_coincidence<O: ClassObject>(
 }
 
 // ---- helpers -----------------------------------------------------------------------------
-
-/// `SM_CAST_PTR(SmBSplineCurve, ..)`: the B-spline (base) of the kinds derived from
-/// `SmBSplineCurve` (`SmLine`, `SmEllipse`/`SmCircle`, `SmHyperbola`, `SmParabola`), `None`
-/// for the others.
-const fn as_b_spline(c: &Curve) -> Option<&BSplineCurve> {
-    match c.kind() {
-        CurveKind::BSpline(b) => Some(b),
-        CurveKind::Line(l) => Some(l.base()),
-        CurveKind::Ellipse(e) => Some(e.base()),
-        CurveKind::Hyperbola(h) => Some(h.base()),
-        CurveKind::Parabola(p) => Some(p.base()),
-        CurveKind::Hermite(_)
-        | CurveKind::Conic(_)
-        | CurveKind::Projected(_)
-        | CurveKind::Iso(_)
-        | CurveKind::Offset(_)
-        | CurveKind::CrvInVolume(_)
-        | CurveKind::CrvOnSurf(_)
-        | CurveKind::TangentField(_)
-        | CurveKind::Composite(_) => None,
-    }
-}
 
 fn bad_boundary() -> SolidError {
     SolidError::invalid_input(OP_INDEX, "boundary index out of range")

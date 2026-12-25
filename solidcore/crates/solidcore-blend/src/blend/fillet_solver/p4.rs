@@ -94,7 +94,7 @@ use crate::blend::fillet_geom::p1::{
 use crate::blend::fillet_geom::p3::{NoCorners, SplitCorners};
 use crate::blend::fillet_intersector::{FilletIntersector, StepSolve as StepSolveFlags};
 use crate::blend::fillet_solver::p1::NoExtensionCorners;
-use crate::curve::curve::{Curve, CurveKind};
+use crate::curve::curve::Curve;
 use crate::error::blend::{BlendFailure, FilletSetUp, SolverFailure};
 use crate::error::{Failure, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
@@ -285,7 +285,7 @@ struct Cx<'a> {
 struct CalcState {
     // ---- C1: setup (:1499-1553) ------------------------------------------------------
     /// `pEdgeCurve`: the edge's curve (a kind derived from `SmBSplineCurve`, checked
-    /// with [`bspline_curve_cast`]); virtual calls go through [`Curve`].
+    /// with [`Curve::b_spline_base`]); virtual calls go through [`Curve`].
     edge_curve: Curve,
     /// `sIvl = pEdge->GetInterval()`.
     ivl: Extent1d,
@@ -611,28 +611,6 @@ fn offset_evaluate_normal(
         .evaluate_normal_extending(k, uv, Side::Left, Side::Left)
 }
 
-/// `SM_CAST_PTR(SmBSplineCurve, pCurve)`: the B-spline part of the kinds derived from
-/// `SmBSplineCurve` (`SmLine`, `SmEllipse`/`SmCircle`, `SmParabola`, `SmHyperbola`),
-/// `None` (upstream `NULL`) for the others.
-const fn bspline_curve_cast(curve: &Curve) -> Option<&BSplineCurve> {
-    match curve.kind() {
-        CurveKind::BSpline(b) => Some(b),
-        CurveKind::Line(l) => Some(l.base()),
-        CurveKind::Ellipse(e) => Some(e.base()),
-        CurveKind::Hyperbola(h) => Some(h.base()),
-        CurveKind::Parabola(p) => Some(p.base()),
-        CurveKind::Hermite(_)
-        | CurveKind::Projected(_)
-        | CurveKind::Iso(_)
-        | CurveKind::Offset(_)
-        | CurveKind::Conic(_)
-        | CurveKind::CrvInVolume(_)
-        | CurveKind::CrvOnSurf(_)
-        | CurveKind::TangentField(_)
-        | CurveKind::Composite(_) => None,
-    }
-}
-
 /// `SM_CAST_PTR(SmBSplineSurface, pSurface) != NULL`: the kinds derived from
 /// `SmBSplineSurface` (`SmPlane`, `SmSurfOfRevolution`, `SmSurfOfExtrusion`, and
 /// through `SmSurfOfRevolution` `SmCone`/`SmCylinder`, `SmSphere`, `SmTorus`).
@@ -774,7 +752,7 @@ fn c1_setup(ops: &mut dyn FilletSolverOps, cx: &mut Cx<'_>) -> Result<CalcState>
     // SM_CAST_PTR(SmBSplineCurve, pEdge->GetCurve()): NULL for a missing curve or a
     // kind not derived from SmBSplineCurve
     let edge_curve = match topo_edge::curve(cx.target, edge)? {
-        Some(c) if bspline_curve_cast(c).is_some() => c.clone(),
+        Some(c) if c.b_spline_base().is_some() => c.clone(),
         Some(c) => {
             return Err(fail(SolverFailure::EdgeCurveNotBSpline {
                 edge,
@@ -3923,7 +3901,7 @@ fn c5_undo_reversal(ops: &mut dyn FilletSolverOps, cx: &mut Cx<'_>) -> Result<()
                 .ok_or_else(|| invalid("reverse: geometry has no rail"))?;
             let b = cx.fillets.brep();
             let rail_curve = edge_unit::curve(b, rail)?.ok_or_else(rail_without_curve)?;
-            if bspline_curve_cast(rail_curve).is_none() {
+            if rail_curve.b_spline_base().is_none() {
                 return Err(fail(SolverFailure::RailNotBSpline {
                     fillet_geom: g,
                     side: kk,

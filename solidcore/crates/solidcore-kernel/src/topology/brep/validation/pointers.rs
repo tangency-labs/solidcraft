@@ -2850,13 +2850,8 @@ fn nurb_base<'c>(
 /// the NURB the repair would make (from `c`'s owner, which the copy does not keep).
 fn ends_turned_back(k: &Kernel, c: &Curve, surface: Option<&Surface>) -> Result<bool> {
     use crate::curve::curve::CurveKind;
-    let base = match c.kind() {
-        CurveKind::BSpline(base) => base,
-        CurveKind::Line(line) => line.base(),
-        CurveKind::Ellipse(ellipse) => ellipse.base(),
-        CurveKind::Hyperbola(h) => h.base(),
-        CurveKind::Parabola(p) => p.base(),
-        _ => return Ok(false),
+    let Some(base) = c.b_spline_base() else {
+        return Ok(false);
     };
     if let Some(nurb) = base.gw_nurb() {
         let surface = surface.filter(|_| base.dim == 2);
@@ -2949,17 +2944,11 @@ fn turned_ends(
 /// curve's memo, which a mutable access starts afresh). Without it, always `true`: every
 /// curve is taken mutably, as upstream does.
 fn reversed_needs_fix(k: &Kernel, c: &Curve, surface: Option<&Surface>) -> Result<bool> {
-    use crate::curve::curve::CurveKind;
     if !k.memoize_curve_caches {
         return Ok(true);
     }
-    let base = match c.kind() {
-        CurveKind::BSpline(base) => base,
-        CurveKind::Line(line) => line.base(),
-        CurveKind::Ellipse(ellipse) => ellipse.base(),
-        CurveKind::Hyperbola(h) => h.base(),
-        CurveKind::Parabola(p) => p.base(),
-        _ => return Ok(false),
+    let Some(base) = c.b_spline_base() else {
+        return Ok(false);
     };
     // without its NURB the fix makes it (or fails trying)
     let Some(nurb) = base.gw_nurb() else {

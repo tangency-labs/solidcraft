@@ -539,18 +539,6 @@ fn definition_section_in_plane(
         uv_curve2: Some(Curve::from(end_uv)),
     }))
 }
-/// The `SmBSplineCurve` of a curve that is one (`SM_CAST_PTR(SmBSplineCurve, ..)`).
-fn b_spline_part(c: &Curve) -> Option<&BSplineCurve> {
-    match c.kind() {
-        CurveKind::BSpline(c) => Some(c),
-        CurveKind::Line(c) => Some(&c.base),
-        CurveKind::Ellipse(c) => Some(c.base()),
-        CurveKind::Hyperbola(c) => Some(c.base()),
-        CurveKind::Parabola(c) => Some(c.base()),
-        _ => None,
-    }
-}
-
 fn continued_curved_seam(
     k: &Kernel,
     b: &Brep,
@@ -3067,7 +3055,8 @@ impl FilletBrep {
                 crate::nurbs::crv_adv::p1::CurveEnd::Start,
                 crate::nurbs::crv_adv::p1::CurveEnd::End,
             ] {
-                let base = b_spline_part(&extended)
+                let base = extended
+                    .b_spline_base()
                     .ok_or_else(|| broken_link(OP_SEAM, EXTENDED_NOT_B_SPLINE))?;
                 let longer = base
                     .create_extended_curve_by_distance(

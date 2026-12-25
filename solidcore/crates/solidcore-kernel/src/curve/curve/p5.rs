@@ -840,14 +840,7 @@ impl Curve {
 
         // Special case check: a B-Spline with only two points.
         if self.is_kind_of(BSPLINE_CURVE_TYPE) {
-            let has_nurb = match self.kind() {
-                CurveKind::BSpline(c) => c.gw_nurb().is_some(),
-                CurveKind::Line(c) => c.base().gw_nurb().is_some(),
-                CurveKind::Hyperbola(c) => c.base().gw_nurb().is_some(),
-                CurveKind::Ellipse(c) => c.base().gw_nurb().is_some(),
-                CurveKind::Parabola(c) => c.base().gw_nurb().is_some(),
-                _ => false,
-            };
+            let has_nurb = self.b_spline_base().is_some_and(|c| c.gw_nurb().is_some());
             // don't force building Nurb
             if has_nurb && self.number_control_points()? == 2 {
                 let mut pv = [Vec3::UNDEF; 2];

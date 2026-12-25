@@ -138,26 +138,6 @@ fn deg2rad(a: f64) -> f64 {
     a * (PI / 180.0)
 }
 
-/// `SM_CAST_PTR(SmBSplineCurve, curve)`: the B-spline (base) of the B-spline kinds.
-const fn bspline_curve_of(curve: &Curve) -> Option<&BSplineCurve> {
-    match curve.kind() {
-        CurveKind::BSpline(b) => Some(b),
-        CurveKind::Hyperbola(h) => Some(h.base()),
-        CurveKind::Ellipse(e) => Some(e.base()),
-        CurveKind::Parabola(p) => Some(p.base()),
-        CurveKind::Line(l) => Some(l.base()),
-        CurveKind::Hermite(_)
-        | CurveKind::Conic(_)
-        | CurveKind::Projected(_)
-        | CurveKind::Iso(_)
-        | CurveKind::Offset(_)
-        | CurveKind::CrvInVolume(_)
-        | CurveKind::CrvOnSurf(_)
-        | CurveKind::TangentField(_)
-        | CurveKind::Composite(_) => None,
-    }
-}
-
 /// A curve named by the solutions of a curve intersection (upstream's curve
 /// pointer): the solvers' duplicate tests read its natural interval.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -195,7 +175,7 @@ fn ends_off_curve(distance: f64, eps: f64) -> SolidError {
 /// samples, tolerance `eps`). Its callers check first that the edge has a curve
 /// (upstream's first test here).
 fn check_edge_curve_line(curve: &Curve, interval: &Extent1d, eps: f64) -> Result<bool> {
-    let Some(bsp) = bspline_curve_of(curve) else {
+    let Some(bsp) = curve.b_spline_base() else {
         return Err(SolidError::sweep(
             OP_LINE,
             SweepFailure::CurveWithoutBSplineForm { entity: None },
@@ -714,7 +694,7 @@ pub(crate) fn create_rot_srf(
             line_with_nurb = l.base_with_nurb()?;
             &*line_with_nurb
         }
-        _ => bspline_curve_of(curve).ok_or_else(|| {
+        _ => curve.b_spline_base().ok_or_else(|| {
             SolidError::sweep_with_status(
                 OP_ROT_SRF,
                 SweepFailure::CurveWithoutBSplineForm { entity: None },

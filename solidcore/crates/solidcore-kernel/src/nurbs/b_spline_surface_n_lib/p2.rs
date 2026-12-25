@@ -860,17 +860,8 @@ impl BSplineSurface {
             &[Option<O>],
         )>,
     ) -> Result<Vec<Self>> {
-        let refs: Vec<Option<&BSplineCurve>> = curves_3d
-            .iter()
-            .map(|c| match c.kind() {
-                CurveKind::BSpline(b) => Some(b),
-                CurveKind::Line(l) => Some(&l.base),
-                CurveKind::Ellipse(e) => Some(e.base()),
-                CurveKind::Hyperbola(h) => Some(h.base()),
-                CurveKind::Parabola(p) => Some(p.base()),
-                _ => None,
-            })
-            .collect();
+        let refs: Vec<Option<&BSplineCurve>> =
+            curves_3d.iter().map(|c| c.b_spline_base()).collect();
         Self::create_corner_blend_in(
             k,
             &refs,
@@ -3906,7 +3897,7 @@ fn coons_side_within(
     let (Some(Some(surface)), Some(curve)) = (sides.surfaces.get(i), sides.curves.get(i)) else {
         return Ok(false);
     };
-    let Some(bs) = crate::query::seam_bound::curve_b_spline(curve) else {
+    let Some(bs) = curve.b_spline_base() else {
         return Ok(false);
     };
     crate::query::seam_bound::seam_angle_within(
@@ -3937,7 +3928,7 @@ fn coons_side_lower_bounds(
         else {
             continue;
         };
-        let Some(bs) = crate::query::seam_bound::curve_b_spline(curve) else {
+        let Some(bs) = curve.b_spline_base() else {
             continue;
         };
         *slot = crate::query::seam_bound::seam_angle_lower_bound(

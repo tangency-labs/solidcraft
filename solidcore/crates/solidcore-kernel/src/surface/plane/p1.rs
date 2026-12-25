@@ -1814,7 +1814,7 @@ impl Plane {
         // arrive here for all nonLine 3d curves
         // when the curve is a BSpline Curve
         if curve.is_kind_of(BSplineCurve::TYPE) {
-            let Some(b_spline) = b_spline_part(curve) else {
+            let Some(b_spline) = curve.b_spline_base() else {
                 return surface_drop_curve(
                     k,
                     self,
@@ -2502,27 +2502,6 @@ fn evaluate_1st_derivatives(k: &Kernel, s: &Surface, uv: Point2) -> Result<(Poin
 /// `SmSurface::Evaluate2ndDerivatives(uv, TRUE, TRUE, ..)`.
 fn evaluate_2nd_derivatives(k: &Kernel, s: &Surface, uv: Point2) -> Result<SecondDerivatives> {
     surface_p1::evaluate_2nd_derivatives(k, s, uv, Side::Left, Side::Left)
-}
-
-/// The `SmBSplineCurve` part of a curve of a B-spline kind (upstream's slicing copy
-/// `SmBSplineCurve(crBSplineCurve)`).
-fn b_spline_part(curve: &Curve) -> Option<&BSplineCurve> {
-    match curve.kind() {
-        CurveKind::BSpline(b) => Some(b),
-        CurveKind::Line(l) => Some(l.base()),
-        CurveKind::Ellipse(e) => Some(e.base()),
-        CurveKind::Hyperbola(h) => Some(h.base()),
-        CurveKind::Parabola(p) => Some(p.base()),
-        CurveKind::Hermite(_)
-        | CurveKind::Conic(_)
-        | CurveKind::Projected(_)
-        | CurveKind::Iso(_)
-        | CurveKind::Offset(_)
-        | CurveKind::CrvInVolume(_)
-        | CurveKind::CrvOnSurf(_)
-        | CurveKind::TangentField(_)
-        | CurveKind::Composite(_) => None,
-    }
 }
 
 /// Transposes the `num_rows` x `len / num_rows` row-major array `a` in place.

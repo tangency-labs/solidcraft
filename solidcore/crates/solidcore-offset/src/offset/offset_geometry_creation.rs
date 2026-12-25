@@ -1888,14 +1888,10 @@ fn b_spline_of<O: ClassObject>(
 /// constructor copies only an existing one). A curve that is not an `SmBSplineCurve`
 /// cannot be behind such a pointer.
 fn b_spline_overload_copy(c: &Curve) -> Result<Curve> {
-    Ok(Curve::from(match c.kind() {
-        CurveKind::BSpline(b) => b.clone(),
-        CurveKind::Line(l) => l.base.clone(),
-        CurveKind::Ellipse(e) => e.base().clone(),
-        CurveKind::Hyperbola(h) => h.base().clone(),
-        CurveKind::Parabola(p) => p.base().clone(),
-        _ => return Err(dangling("UV trim curve is not a B-spline curve")),
-    }))
+    let base = c
+        .b_spline_base()
+        .ok_or_else(|| dangling("UV trim curve is not a B-spline curve"))?;
+    Ok(Curve::from(base.clone()))
 }
 
 /// Not upstream (#17514): `extended`, an extended UV curve of an edge use on `surface`,

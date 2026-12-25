@@ -8,6 +8,7 @@ use crate::boolean::api_brep::boolean_difference;
 use crate::curve::curve::Curve;
 use crate::geom::extent1d::Extent1d;
 use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
+use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::math::CPoint;
 use crate::primitive::api_curves::create_line_segment;
 use crate::primitive::api_primitives::create_box;

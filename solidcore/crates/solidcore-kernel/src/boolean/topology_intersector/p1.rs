@@ -191,7 +191,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// hold (the inputs plus the faces split off); a bound of the port.
 pub const MAX_FACE_LIST: usize = 1 << 16;
 
-use crate::curve::curve::p2::{Curve, CurveKind};
+use crate::curve::curve::p2::Curve;
 use crate::curve::curve::p8::CurveIntersectOptions;
 use crate::error::boolean::{
     BooleanFailure, BooleanStage, ClassificationStep, PlacedEntity, RelateSide,
@@ -2058,15 +2058,13 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         };
         // `new SmBSplineCurve(*pBSC)`: the copy is the curve's B-spline part (a line
         // or conic is sliced to a plain B-spline curve)
-        let copy: Curve = match geometry.curve(h).map(Curve::kind) {
-            Some(CurveKind::BSpline(c)) => Curve::from(c.clone()),
-            Some(CurveKind::Line(c)) => Curve::from(c.base.clone()),
-            Some(CurveKind::Ellipse(c)) => Curve::from(c.base().clone()),
-            Some(CurveKind::Hyperbola(c)) => Curve::from(c.base().clone()),
-            Some(CurveKind::Parabola(c)) => Curve::from(c.base().clone()),
-            Some(_) => return Ok(None),
-            None => return Err(dangling("curve handle cannot be resolved")),
+        let curve = geometry
+            .curve(h)
+            .ok_or(dangling("curve handle cannot be resolved"))?;
+        let Some(base) = curve.b_spline_base() else {
+            return Ok(None);
         };
+        let copy = Curve::from(base.clone());
         geometry
             .insert_curve(copy)
             .map(Some)
@@ -6593,6 +6591,7 @@ mod tests {
         assert_eq!(trim_owner_face(&candidates[1..2], on_b, eu), None);
     }
     use super::*;
+    use crate::curve::curve::p2::CurveKind;
 
     /// #15718: two merged vertices 3 apart that each grow to 1.6 fit beside each other's
     /// old tolerance (1.6 + 1e-6 < 3) but not beside each other's grown one (3.2 > 3):

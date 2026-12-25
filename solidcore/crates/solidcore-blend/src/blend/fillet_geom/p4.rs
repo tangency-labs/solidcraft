@@ -103,7 +103,7 @@
 //!   executive session).
 //! - **B-spline casts.** `SM_CAST_PTR(SmBSplineCurve, ..)` succeeds for every kind
 //!   derived from `SmBSplineCurve` upstream (`SmLine`, `SmEllipse`/`SmCircle`,
-//!   `SmHyperbola`, `SmParabola`): `as_b_spline` returns their B-spline base.
+//!   `SmHyperbola`, `SmParabola`): [`Curve::b_spline_base`] returns their B-spline base.
 //! - **Corner blend curves.** `CalcBlendingGeom` passes `pFE->GetCurve()` (an
 //!   `SmCurve*`, uncast and unchecked) to `CreateCornerBlend`; the Rust
 //!   `BSplineSurface::create_corner_blend` takes B-spline curves, so a fillet edge
@@ -123,7 +123,7 @@
 //!   are dropped.
 
 use crate::blend::fillet_solver::p1::{FilletSolver, FilletSurfaceGeneratorType};
-use crate::curve::curve::{Curve, CurveKind};
+use crate::curve::curve::Curve;
 use crate::error::blend::{BlendFailure, FilletSetUp, SolverFailure};
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER};
 use crate::geom::extent1d::Extent1d;
@@ -501,28 +501,6 @@ fn corner_intersection_failed(op: &'static str, error: Option<SolidError>) -> So
     }
 }
 
-/// A B-spline 3D or UV curve held as a [`Curve`] (`SM_CAST_PTR(SmBSplineCurve, ..)`):
-/// the B-spline (base) of the kinds derived from `SmBSplineCurve` (`SmLine`,
-/// `SmEllipse`/`SmCircle`, `SmHyperbola`, `SmParabola`), `None` for the others.
-const fn as_b_spline(c: &Curve) -> Option<&BSplineCurve> {
-    match c.kind() {
-        CurveKind::BSpline(b) => Some(b),
-        CurveKind::Line(l) => Some(l.base()),
-        CurveKind::Ellipse(e) => Some(e.base()),
-        CurveKind::Hyperbola(h) => Some(h.base()),
-        CurveKind::Parabola(p) => Some(p.base()),
-        CurveKind::Hermite(_)
-        | CurveKind::Conic(_)
-        | CurveKind::Projected(_)
-        | CurveKind::Iso(_)
-        | CurveKind::Offset(_)
-        | CurveKind::CrvInVolume(_)
-        | CurveKind::CrvOnSurf(_)
-        | CurveKind::TangentField(_)
-        | CurveKind::Composite(_) => None,
-    }
-}
-
 /// The B-spline net of a surface that is an `SmBSplineSurface` (a B-spline surface, a
 /// plane, a surface of revolution, a cone, a sphere or a torus):
 /// `SM_CAST_PTR(SmBSplineSurface, ..)`.
@@ -628,7 +606,7 @@ pub(super) fn srf_srf_intersection_with_context(
         },
         context,
     )?;
-    let part = |c: Option<Curve>| c.filter(|curve| as_b_spline(curve).is_some());
+    let part = |c: Option<Curve>| c.filter(|curve| curve.b_spline_base().is_some());
     Ok(SrfSrfCurves {
         curve_3d: part(r.curve_3d),
         uv_curve1: part(r.uv_curve1),
@@ -1316,8 +1294,8 @@ pub fn create_uv_curve_on_face(
                         // when Srf/Srf worked - don't need 2nd UVcurve
                         // (the out-params are `SmBSplineCurve *&`: the derived objects
                         // themselves, not copies of their B-spline bases)
-                        out.curve_3d = r.curve_3d.filter(|c| as_b_spline(c).is_some());
-                        out.uv_curve1 = r.uv_curve1.filter(|c| as_b_spline(c).is_some());
+                        out.curve_3d = r.curve_3d.filter(|c| c.b_spline_base().is_some());
+                        out.uv_curve1 = r.uv_curve1.filter(|c| c.b_spline_base().is_some());
                         return Ok(out);
                     }
                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
@@ -2717,8 +2695,9 @@ impl FilletBrep {
         let mut curves_3d = Vec::new();
         let mut uv_curves = Vec::with_capacity(lists1.uv_curves.len());
         for (c, uv) in loop_curves.iter().zip(&lists1.uv_curves) {
-            as_b_spline(c).ok_or_else(|| curve_without_net(OP_FACE, None, c))?;
-            // (`Copy` keeps each kind `as_b_spline` accepts, so the copy is a B-spline
+            c.b_spline_base()
+                .ok_or_else(|| curve_without_net(OP_FACE, None, c))?;
+            // (`Copy` keeps each kind `b_spline_base` accepts, so the copy is a B-spline
             // curve too)
             curves_3d.push(c.copy(k)?);
 
@@ -3111,7 +3090,8 @@ impl FilletBrep {
             .curve
             .clone()
             .ok_or_else(|| broken_link(OP_BLEND, BLEND_RAIL_NO_CURVE))?;
-        as_b_spline(&rail_curve)
+        rail_curve
+            .b_spline_base()
             .ok_or_else(|| curve_without_net(OP_BLEND, Some(rail), &rail_curve))?;
         let (_, mate) = self.prim_and_mate(rail, OP_BLEND)?;
         let uv_curve = eu1::uv_trim_curve(self.brep(), mate)?
@@ -3259,8 +3239,10 @@ impl FilletBrep {
                 .as_ref()
                 .ok_or_else(|| broken_link(OP_BLEND, BLEND_RAIL_NO_CURVE))?;
             let ruled = BSplineSurface::create_ruled_surface(
-                as_b_spline(c1).ok_or_else(|| curve_without_net(OP_BLEND, Some(rail1), c1))?,
-                as_b_spline(c2).ok_or_else(|| curve_without_net(OP_BLEND, Some(rail2), c2))?,
+                c1.b_spline_base()
+                    .ok_or_else(|| curve_without_net(OP_BLEND, Some(rail1), c1))?,
+                c2.b_spline_base()
+                    .ok_or_else(|| curve_without_net(OP_BLEND, Some(rail2), c2))?,
                 SurfParamType::V,
             )?;
             self.geom_mut(g)?
@@ -3361,7 +3343,7 @@ impl FilletBrep {
                     )
                 }
             };
-            ordered_uv.push(ps_curve.and_then(as_b_spline).cloned());
+            ordered_uv.push(ps_curve.and_then(Curve::b_spline_base).cloned());
             let c = self
                 .brep()
                 .edge(fe)?
@@ -3369,7 +3351,7 @@ impl FilletBrep {
                 .as_ref()
                 .ok_or_else(|| edge_without_curve(OP_BLEND, fe))?;
             ordered_3d.push(
-                as_b_spline(c)
+                c.b_spline_base()
                     .ok_or_else(|| curve_without_net(OP_BLEND, Some(fe), c))?
                     .clone(),
             );
@@ -3581,14 +3563,14 @@ mod tests {
             Point3::new(1.0, 2.0, 3.0),
             3,
         ));
-        assert!(as_b_spline(&line).is_some());
+        assert!(line.b_spline_base().is_some());
         let seg = BSplineCurve::create_line_segment(
             3,
             Point3::new(0.0, 0.0, 0.0),
             Point3::new(1.0, 0.0, 0.0),
         )
         .unwrap();
-        assert!(as_b_spline(&Curve::from(seg)).is_some());
+        assert!(Curve::from(seg).b_spline_base().is_some());
     }
 
     #[test]

@@ -1492,17 +1492,10 @@ fn keep_end_definition_of(
 ///
 /// `Unsupported` for a curve of another kind.
 pub(crate) fn nurbs_curve(c: &Curve) -> Result<&BSplineCurve> {
-    match c.kind() {
-        CurveKind::BSpline(b) => Ok(b),
-        CurveKind::Line(l) => Ok(l.base()),
-        CurveKind::Ellipse(e) => Ok(e.base()),
-        CurveKind::Hyperbola(h) => Ok(h.base()),
-        CurveKind::Parabola(p) => Ok(p.base()),
-        _ => Err(SolidError::Unsupported {
-            operation: OP_END_PATCH,
-            reason: "a corner's boundary curve has no NURBS form",
-        }),
-    }
+    c.b_spline_base().ok_or(SolidError::Unsupported {
+        operation: OP_END_PATCH,
+        reason: "a corner's boundary curve has no NURBS form",
+    })
 }
 const OP_MAKE_FACE: &str = "blend::fillet_corner::p1::make_face_brep";
 const OP_CONST_RAD: &str = "blend::fillet_corner::p1::make_constant_radius_fillet";

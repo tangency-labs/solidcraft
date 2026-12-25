@@ -43,9 +43,9 @@
 //! - No recursion.
 
 use super::{
-    bspline_part, bspline_part_with_nurb, curve_without_net, defect, edge_curve, edge_vertex,
-    editing_disabled, face_surface, glue_edges, have, null, own, own_edge_curve, refused,
-    set_vertex_point, stopped, OP, TANGENCY_TOL_DEG,
+    bspline_part_with_nurb, curve_without_net, defect, edge_curve, edge_vertex, editing_disabled,
+    face_surface, glue_edges, have, null, own, own_edge_curve, refused, set_vertex_point, stopped,
+    OP, TANGENCY_TOL_DEG,
 };
 use crate::blend::fillet_section::interval::{box3, Ivl};
 use crate::curve::curve::p8::CurveIntersectOptions;
@@ -1843,7 +1843,7 @@ impl RingFilletRemoval {
             self.not_exact = !undecided;
             return Err(no_sharp_curve(undecided));
         };
-        if bspline_part(&sharp).is_none() {
+        if sharp.b_spline_base().is_none() {
             return Err(curve_without_net(None, &sharp));
         }
 
@@ -1891,7 +1891,7 @@ impl RingFilletRemoval {
                 continue;
             };
             let side_curve = edge_curve(b, side)?.clone();
-            if bspline_part(&side_curve).is_none() {
+            if side_curve.b_spline_base().is_none() {
                 return Err(curve_without_net(Some(side), &side_curve));
             }
             let none = CurveIntersectOptions::<NoObject>::default();
@@ -1982,7 +1982,7 @@ impl RingFilletRemoval {
         if start_at > ivl.min() + snap && start_at < ivl.max() - snap {
             let mut before = sharp.clone();
             own(
-                bspline_part(&before).map(|_| ()),
+                before.b_spline_base().map(|_| ()),
                 "the sharp curve's B-spline form was checked when it was chosen",
             )?;
             let mut after_ivl = Extent1d::from_min_max(start_at, ivl.max());
@@ -2220,7 +2220,7 @@ impl RingFilletRemoval {
                 return Err(refused(R::SeamHasMoreThanTwoTrims));
             }
             let extended = if uv.natural_interval().contains_value(new_t, 0.0) {
-                if bspline_part(uv).is_none() {
+                if uv.b_spline_base().is_none() {
                     return Err(curve_without_net(Some(side), uv));
                 }
                 uv.clone()
