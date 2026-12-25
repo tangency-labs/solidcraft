@@ -1963,3 +1963,230 @@ fn an_offset_net_with_a_bound_above_the_face_tolerance_is_refused_by_name() {
         "{error}"
     );
 }
+
+#[test]
+fn union_mixes_up_names_of_a_unioned_second_operand() {
+    use solidcore::boolean::api_brep::boolean_union;
+    use solidcore::geom::attribute::{
+        ids, ApplicationValue, Attribute, AttributeHandlers, AttributeValue, AttributeView,
+        Behavior, Placement,
+    };
+    use solidcore::topology::brep::mirror::transform_matrix;
+    use solidcore::EntityRef;
+
+    const PYRAMID_WEDGE_JSON: &str = r#"{"version":5,"tolerance":0.00002,"regions":[{"shells":[0],"void":false},{"shells":[0],"void":false}],"shells":[{"kind":"faces","faces":[{"face":0,"forward":true},{"face":1,"forward":true},{"face":2,"forward":true},{"face":3,"forward":true}],"wires":[]}],"faces":[{"surface":{"kind":"plane","origin":[0.0,-150.00000000000003,259.8076211353316],"u_axis":[0.0,0.5000000000000001,-0.8660254037844387],"v_axis":[1.0,0.0,0.0]},"domain":[[0.0,300.0],[0.0,300.0]],"loops":[{"kind":"edges","edges":[{"edge":0,"forward":true,"pcurve":{"kind":"spline","knots":[0.0,0.0,1.0,1.0],"points":[[300.00000000000034,300.00000000000017],[1.1368683772161603e-13,1.1368683772161603e-13]]}},{"edge":1,"forward":true,"pcurve":{"kind":"spline","knots":[0.0,0.0,1.0,1.0],"points":[[0.0,0.0],[300.0,0.0]]}},{"edge":2,"forward":true,"pcurve":{"kind":"spline","knots":[0.0,0.0,1.0,1.0],"points":[[300.0,0.0],[300.0,300.0]]}}]}]},{"surface":{"kind":"plane","origin":[0.0,0.0,0.0],"u_axis":[0.0,0.49999999999999994,0.8660254037844387],"v_axis":[1.0,0.0,0.0]},"domain":[[0.0,300.0],[0.0,300.0]],"loops":[{"kind":"edges","edges":[{"edge":3,"forward":true,"pcurve":{"kind":"spline","knots":[0.0,0.0,1.0,1.0],"points":[[300.0000000000002,-1.1368683772161603e-13],[5.684341886080802e-14,299.99999999999994]]}},{"edge":2,"forward":false,"pcurve":{"kind":"spline","knots":[0.0,0.0,1.0,1.0],"points":[[0.0,0.0],[0.0,300.0]]}},{"edge":4,"forward":true,"pcurve":{"kind":"spline","knots":[0.0,0.0,1.0,1.0],"points":[[0.0,0.0],[300.0,0.0]]}}]}]},{"surface":{"kind":"plane","origin":[0.0,260.6684889983427,274.7497216870127],"u_axis":[0.0,-0.4999999999999999,-0.8660254037844387],"v_axis":[0.0,-0.8660254037844387,0.5]},"domain":[[0.0,436.5489663256573],[0.0,436.5489663256574]],"loops":[{"kind":"edges","edges":[{"edge":4,"forward":false,"pcurve":{"kind":"spline","knots":[0.0,0.0,1.0,1.0],"points":[[368.2744831628286,88.37067259516293],[68.27448316282873,88.37067259516293]]}},{"edge":1,"forward":false,"pcurve":{"kind":"spline","knots":[0.0,0.0,1.0,1.0],"points":[[218.27448316282863,348.1782937304945],[368.2744831628286,88.3706725951629]]}},{"edge":5,"forward":false,"pcurve":{"kind":"spline","knots":[0.0,0.0,1.0,1.0],"points":[[68.27448316282872,88.37067259516293],[218.27448316282863,348.1782937304945]]}}]}]},{"surface":{"kind":"plane","origin":[-168.90530382580778,-100.06313787692318,406.0839050824102],"u_axis":[0.6546536707079771,-0.4999999999999999,-0.566946709513841],"v_axis":[0.37796447300922714,0.8660254037844388,-0.3273268353539886]},"domain":[[68.47376607685786,487.1669431985464],[68.4737660768581,396.8089249743683]],"loops":[{"kind":"edges","edges":[{"edge":5,"forward":true,"pcurve":{"kind":"spline","knots":[0.0,0.0,1.0,1.0],"points":[[68.47376607685813,328.28138721218966],[218.4737660768581,68.47376607685804]]}},{"edge":0,"forward":false,"pcurve":{"kind":"spline","knots":[0.0,0.0,1.0,1.0],"points":[[487.1669431985464,396.8089249743683],[218.47376607685823,68.4737660768581]]}},{"edge":3,"forward":false,"pcurve":{"kind":"spline","knots":[0.0,0.0,1.0,1.0],"points":[[68.47376607685786,328.28138721218966],[487.16694319854605,396.8089249743681]]}}]}]}],"edges":[{"curve":{"kind":"line","start":[300.00000000000017,8.526512829121202e-14,-2.8421709430404007e-13],"end":[1.1368683772161603e-13,-150.00000000000003,259.8076211353315]},"interval":[0.0,1.0],"vertices":[0,1],"tolerance":0.00002,"uses":[{"face":0,"loop":0,"position":0,"upper":false},{"face":3,"loop":0,"position":1,"upper":true}]},{"curve":{"kind":"line","start":[0.0,-150.00000000000003,259.8076211353316],"end":[0.0,0.0,0.0]},"interval":[0.0,1.0],"vertices":[1,2],"tolerance":0.00002,"uses":[{"face":0,"loop":0,"position":1,"upper":false},{"face":2,"loop":0,"position":1,"upper":true}]},{"curve":{"kind":"line","start":[0.0,0.0,0.0],"end":[300.0,0.0,0.0]},"interval":[0.0,1.0],"vertices":[2,0],"tolerance":0.00002,"uses":[{"face":0,"loop":0,"position":2,"upper":false},{"face":1,"loop":0,"position":1,"upper":true}]},{"curve":{"kind":"line","start":[-1.1368683772161603e-13,150.00000000000009,259.80762113533183],"end":[299.99999999999994,2.842170943040401e-14,5.684341886080802e-14]},"interval":[0.0,1.0],"vertices":[3,0],"tolerance":0.00002,"uses":[{"face":1,"loop":0,"position":0,"upper":false},{"face":3,"loop":0,"position":2,"upper":true}]},{"curve":{"kind":"line","start":[0.0,0.0,0.0],"end":[0.0,149.99999999999997,259.8076211353316]},"interval":[0.0,1.0],"vertices":[2,3],"tolerance":0.00002,"uses":[{"face":1,"loop":0,"position":2,"upper":false},{"face":2,"loop":0,"position":0,"upper":true}]},{"curve":{"kind":"line","start":[0.0,149.99999999999997,259.8076211353316],"end":[0.0,-150.00000000000003,259.8076211353316]},"interval":[0.0,1.0],"vertices":[3,1],"tolerance":0.00002,"uses":[{"face":2,"loop":0,"position":2,"upper":true},{"face":3,"loop":0,"position":0,"upper":false}]}],"vertices":[{"point":[300.0,0.0,0.0],"tolerance":0.00002},{"point":[0.0,-150.00000000000003,259.8076211353316],"tolerance":0.00002},{"point":[0.0,0.0,0.0],"tolerance":0.00002},{"point":[0.0,149.99999999999997,259.8076211353316],"tolerance":0.00002}]}"#;
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct Names(std::collections::BTreeSet<u32>);
+    const NAMES: u64 = ids::USER_1 + 7;
+
+    fn join(view: &AttributeView<'_>, x: ObjectKey, names: &Names) -> Vec<Placement> {
+        match view.find_attribute(x, NAMES) {
+            Some((handle, a)) => {
+                let now = a
+                    .application_value::<Names>()
+                    .cloned()
+                    .unwrap_or_else(|| Names(std::collections::BTreeSet::new()));
+                let joined = Names(now.0.union(&names.0).copied().collect());
+                if joined == now {
+                    return Vec::new();
+                }
+                vec![Placement::Edit {
+                    handle,
+                    value: AttributeValue::Application(ApplicationValue::new(joined)),
+                }]
+            }
+            None => vec![Placement::Add {
+                on: x,
+                attribute: Attribute::application(NAMES, Behavior::Copy, names.clone()),
+            }],
+        }
+    }
+
+    impl AttributeHandlers for Names {
+        fn merge(
+            &self,
+            view: &AttributeView<'_>,
+            a: ObjectKey,
+            b: ObjectKey,
+            merged: ObjectKey,
+        ) -> solidcore::Result<Vec<Placement>> {
+            let mut all = self.0.clone();
+            for x in [a, b, merged] {
+                if let Some(n) = view
+                    .find_attribute(x, NAMES)
+                    .and_then(|(_, a)| a.application_value::<Names>().cloned())
+                {
+                    all.extend(n.0);
+                }
+            }
+            Ok(join(view, merged, &Names(all)))
+        }
+
+        fn coincident(
+            &self,
+            view: &AttributeView<'_>,
+            _from: ObjectKey,
+            to: ObjectKey,
+        ) -> solidcore::Result<Vec<Placement>> {
+            Ok(join(view, to, self))
+        }
+    }
+
+    let record: Record = serde_json::from_str(PYRAMID_WEDGE_JSON).unwrap();
+    let mut k = Kernel::new(&KernelOptions::default());
+    let copy = |k: &mut Kernel, i: u32| {
+        let (mut body, order) = to_kernel(k, &record, true).unwrap();
+        for (f, &face) in order.faces.iter().enumerate() {
+            body.add_attribute(
+                EntityRef::Face(face),
+                Attribute::application(NAMES, Behavior::Copy, Names([10 * i + f as u32].into())),
+            )
+            .unwrap();
+        }
+        let sqrt3_2 = 0.866_025_403_784_438_6_f64;
+        let sin_cos = [
+            (0.0, 1.0),
+            (sqrt3_2, 0.5),
+            (sqrt3_2, -0.5),
+            (0.0, -1.0),
+            (-sqrt3_2, -0.5),
+            (-sqrt3_2, 0.5),
+        ];
+        let (s, c) = sin_cos[i as usize];
+        let m = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, c, s, 0.0],
+            [0.0, -s, c, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        transform_matrix(k, &mut body, &m, false).unwrap();
+        body
+    };
+    let plane_key = |surface: &Surface| -> (i64, i64, i64, i64) {
+        let Surface::Plane {
+            origin,
+            u_axis,
+            v_axis,
+        } = surface
+        else {
+            panic!("expected planar face in union_mixes_up_names_of_a_unioned_second_operand");
+        };
+        let raw = [
+            u_axis[1] * v_axis[2] - u_axis[2] * v_axis[1],
+            u_axis[2] * v_axis[0] - u_axis[0] * v_axis[2],
+            u_axis[0] * v_axis[1] - u_axis[1] * v_axis[0],
+        ];
+        let sign = if raw[0].abs() > 1e-6 {
+            if raw[0] < 0.0 {
+                -1.0
+            } else {
+                1.0
+            }
+        } else if raw[1].abs() > 1e-6 {
+            if raw[1] < 0.0 {
+                -1.0
+            } else {
+                1.0
+            }
+        } else if raw[2] < 0.0 {
+            -1.0
+        } else {
+            1.0
+        };
+        let n = [raw[0] * sign, raw[1] * sign, raw[2] * sign];
+        let d = origin[0] * n[0] + origin[1] * n[1] + origin[2] * n[2];
+        (
+            (n[0] * 1e4).round() as i64,
+            (n[1] * 1e4).round() as i64,
+            (n[2] * 1e4).round() as i64,
+            (d * 1e4).round() as i64,
+        )
+    };
+    let names_by_plane = |k: &mut Kernel,
+                          mut body: Brep|
+     -> std::collections::BTreeMap<(i64, i64, i64, i64), Vec<u32>> {
+        let (rec, order) = to_record(k, &mut body).unwrap();
+        assert_eq!(rec.faces.len(), order.faces.len());
+        let mut got = std::collections::BTreeMap::new();
+        for (face_rec, &f) in rec.faces.iter().zip(order.faces.iter()) {
+            let pk = plane_key(&face_rec.surface);
+            let vals = body
+                .find_attribute(EntityRef::Face(f), NAMES)
+                .and_then(|a| a.application_value::<Names>().cloned())
+                .map(|n| n.0.into_iter().collect())
+                .unwrap_or_default();
+            assert!(got.insert(pk, vals).is_none(), "duplicate plane key {pk:?}");
+        }
+        got
+    };
+    let others = |k: &mut Kernel| {
+        (2..6).fold(copy(k, 1), |s, i| {
+            let c = copy(k, i);
+            boolean_union(k, s, c).unwrap()
+        })
+    };
+
+    let mut want = std::collections::BTreeMap::new();
+    let mut base_plane = None;
+    for i in 0..6 {
+        let mut c = copy(&mut k, i);
+        let (rec, _) = to_record(&mut k, &mut c).unwrap();
+        let bpk = plane_key(&rec.faces[2].surface);
+        if let Some(prev) = base_plane {
+            assert_eq!(prev, bpk, "all copies share the merged base plane");
+        } else {
+            base_plane = Some(bpk);
+            want.insert(bpk, vec![2, 12, 22, 32, 42, 52]);
+        }
+        let spk = plane_key(&rec.faces[3].surface);
+        assert!(want.insert(spk, vec![10 * i + 3]).is_none());
+    }
+    assert_eq!(want.len(), 7);
+
+    let (first, rest) = (copy(&mut k, 0), others(&mut k));
+    let r_left = boolean_union(&mut k, rest, first).unwrap();
+    assert_eq!(names_by_plane(&mut k, r_left), want, "union(others, first)");
+
+    let (first, rest) = (copy(&mut k, 0), others(&mut k));
+    for &f in rest.face_list() {
+        let owner = rest
+            .face(f)
+            .unwrap()
+            .surface
+            .as_ref()
+            .unwrap()
+            .owner()
+            .unwrap();
+        assert_ne!(
+            owner,
+            solidcore::boolean::merge::p4::notification_key(0, false, EntityRef::Face(f)),
+            "union result face {f:?} kept primary merge-namespace owner {owner:?}"
+        );
+        assert_ne!(
+            owner,
+            solidcore::boolean::merge::p4::notification_key(0, true, EntityRef::Face(f)),
+            "union result face {f:?} kept other merge-namespace owner {owner:?}"
+        );
+        assert_eq!(
+            rest.geometry_owner_key(EntityRef::Face(f)),
+            Some(owner),
+            "union result face {f:?} geometry_owner_key must stay in sync with surface owner"
+        );
+    }
+    let mut r_right = boolean_union(&mut k, first, rest).unwrap();
+    assert!(check_brep(&mut k, &mut r_right, CheckLevel::Level2)
+        .unwrap()
+        .is_valid());
+    assert_eq!(
+        names_by_plane(&mut k, r_right),
+        want,
+        "union(first, others)"
+    );
+
+    let seq = (1..6).fold(copy(&mut k, 0), |s, i| {
+        let c = copy(&mut k, i);
+        boolean_union(&mut k, s, c).unwrap()
+    });
+    assert_eq!(names_by_plane(&mut k, seq), want, "sequential fold");
+}
