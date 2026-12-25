@@ -37,6 +37,18 @@ mod order;
 mod pierce;
 pub use pierce::pierced_curve;
 
+/// Apply the paste offset after resolving the support plane, so picks and evaluation
+/// use the same sketch coordinates even when the support moves.
+pub fn translated_sketch_plane(mut plane: Plane, sketch: &Sketch) -> Result<Plane> {
+    if let Some(delta) = sketch.plane_translation {
+        plane.origin = cad_geom::affine::translated_point(plane.origin.into(), delta.into()).into();
+        if !plane.origin.is_finite() {
+            return Err(DocError::Invalid("invalid sketch plane translation".into()));
+        }
+    }
+    Ok(plane)
+}
+
 /// Sketch definitions read by one link, including the two sides of an intersection.
 pub fn source_sketches(source: &LinkSource) -> Result<std::collections::BTreeSet<u64>> {
     let mut sketches = std::collections::BTreeSet::new();
@@ -251,6 +263,9 @@ pub struct Resolved {
     pub edge_names: Vec<String>,
     /// Whether this resolution fitted a flat-shaded mesh section with [`ChainFit::Scan`].
     pub scan_fit: bool,
+    /// A projection onto a face continued past the face's edge stopped short of the curve's end
+    /// where the face's surface could not be continued further. Computed metadata only.
+    pub cut_at_edge: bool,
 }
 
 impl Default for Resolved {
@@ -267,6 +282,7 @@ impl Default for Resolved {
             vertex_index: None,
             edge_names: Vec::new(),
             scan_fit: false,
+            cut_at_edge: false,
         }
     }
 }
@@ -1057,6 +1073,7 @@ fn resolve_uncached(
     let mut edge_index = None;
     let mut vertex_index = None;
     let mut edge_names = Vec::new();
+    let mut cut_at_edge = false;
     let mut source = src.clone();
     let mut wires: Vec<Vec<Vec3>> = Vec::new();
     let mut exact: Vec<Vec<WireCurve>> = Vec::new();
@@ -1239,7 +1256,7 @@ fn resolve_uncached(
                 return Err(lost(&format!("sketch curve {curve}")));
             }
         }
-        LinkSource::OnSurface { sketch, curve, body, at, direction, whole } => {
+        LinkSource::OnSurface { sketch, curve, body, at, direction, past_edge, whole } => {
             let ss = st.sketch(*sketch).ok_or_else(|| lost(&format!("sketch {sketch}")))?;
             let ci = ss.sketch.curve_index(curve).ok_or_else(|| lost(&format!("sketch curve {curve}")))?;
             let pts: Vec<Vec3> = ss.sketch.polyline(ci).iter().map(|p| ss.plane.to_world(*p)).collect();
@@ -1250,7 +1267,15 @@ fn resolve_uncached(
                 return Err(lost("the face"));
             }
             let name = st.bodies.get(bi).map(|b| b.name.clone()).unwrap_or_else(|| body.clone());
-            source = LinkSource::OnSurface { sketch: *sketch, curve: curve.clone(), body: name, at: q, direction: *direction, whole: *whole };
+            source = LinkSource::OnSurface {
+                sketch: *sketch,
+                curve: curve.clone(),
+                body: name,
+                at: q,
+                direction: *direction,
+                past_edge: *past_edge,
+                whole: *whole,
+            };
             // Along the normal of the sketch holding the link, or of the curve's own sketch.
             let along = match direction {
                 SurfaceDirection::Sketch => plane.normal(),
@@ -1260,7 +1285,7 @@ fn resolve_uncached(
                 // A solid's face: SMLib's projection of the sketch curve itself.
                 Some(target) => {
                     let segs = ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci));
-                    (wires, exact) = projected_wires(target, f, q, ss, &segs, along, size, *whole)?;
+                    (wires, exact, cut_at_edge) = projected_wires(target, f, q, ss, &segs, along, size, *past_edge, *whole)?;
                 }
                 // A mesh body has only its triangles: the curve projected onto them.
                 None => {
@@ -1433,6 +1458,7 @@ fn resolve_uncached(
         vertex_index,
         edge_names,
         scan_fit: used_scan_fit,
+        cut_at_edge,
     })
 }
 
@@ -1640,7 +1666,15 @@ fn edge_section(body: &crate::ModelBody, e: usize, plane: &Plane) -> Result<Edge
 /// The sketch segments `segs` of `ss` projected along `normal`, a sketch normal (turned toward
 /// the face) onto the face of `target` at `at` (face `face` of its mesh): SMLib's projection, the side of the face the
 /// projection meets first ([`first_hits`]), the pieces that meet end to end joined into one wire
-/// each, every wire its points (for display) and its exact curves. `whole`: as [`first_hits`] reads it.
+/// each, every wire its points (for display) and its exact curves.
+///
+/// With `past_edge` (#34823), each curve that runs past the face's edge is continued on the face's
+/// surface beyond it until the curve ends (`crate::kernel::project_past_face`): the pieces on the
+/// face are judged as without it, and where all a continuation holds are
+/// kept, it stands for them. The last value says whether a continuation stopped short of its curve's end, where the
+/// surface could not be continued further (always false without `past_edge`).
+/// Where what stands in front hides all of it, the curve is projected as without `past_edge`,
+/// which keeps it whole. `whole`: as [`first_hits`] reads it.
 #[allow(clippy::too_many_arguments)]
 fn projected_wires(
     target: &crate::ModelBody,
@@ -1650,17 +1684,104 @@ fn projected_wires(
     segs: &[Seg2],
     normal: Vec3,
     size: f64,
+    past_edge: bool,
     whole: bool,
-) -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>)> {
+) -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>, bool)> {
     let from = segs.first().map(|s| ss.plane.to_world(s.start())).unwrap_or(at);
     let toward = if (at - from).dot(normal) < 0.0 { normal * -1.0 } else { normal };
-    let curves = crate::kernel::project_onto_face(&target.body, at, &ss.plane, segs, toward)?;
     // Each curve without the joints it runs through smoothly: the same curve on fewer control
     // points (the projection gives its rational pieces in Bézier form), the moves within rounding
     // of the body's size, as an intersection curve's pieces are.
     let tolerance = 1e-9 * size.max(1.0);
-    let curves = curves.into_iter().map(|(c, interval)| (crate::project3d::without_smooth_joints(&c, tolerance), interval)).collect();
-    joined_wires(first_hits(target, face, curves, toward, &ss.plane, whole)?, size * 1e-6)
+    let smooth =
+        |(c, interval): (solidcraft_kernel::api::record::brep::Curve, [f64; 2])| (crate::project3d::without_smooth_joints(&c, tolerance), interval);
+    let plain = || -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>)> {
+        let curves = crate::kernel::project_onto_face(&target.body, at, &ss.plane, segs, toward)?;
+        let curves = curves.into_iter().map(&smooth).collect();
+        joined_wires(first_hits(target, face, curves, toward, &ss.plane, whole)?, size * 1e-6)
+    };
+    if !past_edge {
+        let (wires, exact) = plain()?;
+        return Ok((wires, exact, false));
+    }
+    // A continuation that fails for any reason but a stop leaves the projection as it is without
+    // `past_edge`, cut at the face's edge, and says so.
+    match past_face_wires(target, face, at, ss, segs, toward, size, &smooth) {
+        Ok((wires, exact, cut)) if !wires.is_empty() => Ok((wires, exact, cut)),
+        // Every part is hidden at its middle: judged whole, as without `past_edge`. A closed ring
+        // round the face passes no edge; any other curve stops at the ones it meets.
+        Ok(_) => {
+            let (wires, exact) = plain()?;
+            let open = wires.iter().any(|w| matches!((w.first(), w.last()), (Some(a), Some(b)) if a.dist(*b) > size * 1e-6));
+            Ok((wires, exact, open))
+        }
+        Err(e @ DocError::Kernel(solidcraft_kernel::api::KernelError::Stopped(_))) => Err(e),
+        Err(_) => {
+            let (wires, exact) = plain()?;
+            Ok((wires, exact, true))
+        }
+    }
+}
+
+/// The past-edge arm of [`projected_wires`]: each piece on the face continued on its surface.
+#[allow(clippy::too_many_arguments)]
+fn past_face_wires(
+    target: &crate::ModelBody,
+    face: u32,
+    at: Vec3,
+    ss: &crate::eval::SolvedSketch,
+    segs: &[Seg2],
+    toward: Vec3,
+    size: f64,
+    smooth: &dyn Fn((solidcraft_kernel::api::record::brep::Curve, [f64; 2])) -> (solidcraft_kernel::api::record::brep::Curve, [f64; 2]),
+) -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>, bool)> {
+    #[cfg(test)]
+    if past_edge_tests::FAIL_PAST_FACE.get() {
+        return Err(DocError::Invalid("continuation failed (test)".into()));
+    }
+    let mut curves = Vec::new();
+    let mut cut = false;
+    // The pieces on the face come cut at the face's outline already, each part of a curve that
+    // turns behind it on its own, so each is judged as it is and what is kept compares with what
+    // was made.
+    for piece in crate::kernel::project_past_face(&target.body, at, &ss.plane, segs, toward)? {
+        let made = piece.on_face.len();
+        let mut kept = Vec::with_capacity(made);
+        for c in first_hits(target, face, piece.on_face.into_iter().map(smooth).collect(), toward, &ss.plane, true)? {
+            // The display mesh `first_hits` reads says nothing near the outline seen along the
+            // projection: the short piece of the far side next to it lies within the mesh's own
+            // tolerance of the near one. Those are told apart on the exact faces.
+            let hidden = match crate::kernel::projection_hidden(&target.body, face as usize, &ss.plane, &c, toward, 4.0 * target.display_tol()) {
+                Ok(hidden) => hidden,
+                Err(e @ solidcraft_kernel::api::KernelError::Stopped(_)) => return Err(e.into()),
+                Err(_) => false,
+            };
+            if !hidden {
+                kept.push(c);
+            }
+        }
+        if kept.is_empty() {
+            continue;
+        }
+        match piece.whole {
+            Some(whole) if kept.len() == made => {
+                curves.push(smooth(whole));
+                cut |= piece.cut;
+            }
+            // Something of the body hides a part of the curve from the projection: the parts seen
+            // stand as they are, since the continuation would bring the hidden one back.
+            Some(_) => {
+                curves.extend(kept);
+                cut = true;
+            }
+            None => {
+                curves.extend(kept);
+                cut |= piece.cut;
+            }
+        }
+    }
+    let (wires, exact) = joined_wires(curves, size * 1e-6)?;
+    Ok((wires, exact, cut))
 }
 
 /// Of the curves a parallel projection along `toward` made on a face of `target`, the ones the
@@ -3314,6 +3435,7 @@ pub fn resolve_face_indices(
         vertex_index: None,
         edge_names,
         scan_fit: kind == LinkKind::Intersect && shaded_flat(body),
+        cut_at_edge: false,
     };
     if let Some(lookup) = &lookup {
         cache_insert(lookup, resolved.clone());
@@ -4461,20 +4583,6 @@ pub(crate) fn nearest_edge(m: &Mesh, p: Vec3) -> Option<(usize, Vec3, f64)> {
     best
 }
 
-pub(crate) fn closest_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
-    let n = (b - a).cross(c - a);
-    let Some(nn) = n.normalized() else { return closest_on_segment(p, a, b) };
-    let q = p - nn * (p - a).dot(nn);
-    let inside = (b - a).cross(q - a).dot(n) >= 0.0 && (c - b).cross(q - b).dot(n) >= 0.0 && (a - c).cross(q - c).dot(n) >= 0.0;
-    if inside {
-        return q;
-    }
-    [closest_on_segment(p, a, b), closest_on_segment(p, b, c), closest_on_segment(p, c, a)]
-        .into_iter()
-        .min_by(|x, y| x.dist(p).total_cmp(&y.dist(p)))
-        .unwrap_or(a)
-}
-
 /// Faces considered when a click asks which hole opening it passed through.
 const HOLE_MAX_FACES: usize = 8_000;
 /// Edges of one body considered for that same question.
@@ -4825,7 +4933,7 @@ pub(crate) fn nearest_face(m: &Mesh, p: Vec3) -> Option<(u32, Vec3, f64)> {
     let mut best: Option<(u32, Vec3, f64)> = None;
     for (t, f) in m.triangles.iter().zip(&m.tri_face) {
         let Some([a, b, c]) = m.tri(t) else { continue };
-        let q = closest_on_triangle(p, a, b, c);
+        let q = cad_geom::simplify::closest_on_triangle(p, a, b, c);
         let d = q.dist(p);
         if best.is_none_or(|(_, _, bd)| d < bd) {
             best = Some((*f, q, d));
@@ -8743,5 +8851,90 @@ mod projection_cache_tests {
             pts[0].1
         );
         assert!((pts[1].1 - mid_pt).len() < 1e-6, "construction point at t=0.25 drifted: got={:?}, expected={mid_pt:?}", pts[1].1);
+    }
+}
+
+#[cfg(test)]
+mod past_edge_tests {
+    use super::*;
+
+    thread_local! {
+        pub(super) static FAIL_PAST_FACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Project to Surface past the face's edge (#34823) onto a box's flat wall: a line at x = 5
+    /// from z = 5 to z = 15, on the XZ plane, projected along the plane's normal onto the box's
+    /// wall at y = 10, whose top edge is z = 10. Continued, it goes on along the wall's plane to
+    /// z = 15. When the continuation fails for any reason but a stop, the projection is the one
+    /// made without `past_edge`, stopping at the wall's top edge, z = 10, and says it was cut.
+    #[test]
+    fn a_failed_continuation_falls_back_to_the_plain_projection() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                FAIL_PAST_FACE.set(false);
+            }
+        }
+        let mut doc = Document::new("project past the face's edge: fallback");
+        doc.add_feature(
+            crate::FeatureKind::Box {
+                corner: crate::point_expr(Vec3::new(0.0, 10.0, 0.0)),
+                length: "10".into(),
+                width: "10".into(),
+                height: "10".into(),
+                operation: crate::Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("Box"),
+        )
+        .unwrap();
+        let mut sketch = Sketch::new();
+        // On XZ the sketch's y runs along world -z: this line is x = 5, z 5..15, at y = 0.
+        let a = sketch.add_point(Vec2::new(5.0, -5.0), None).unwrap();
+        let b = sketch.add_point(Vec2::new(5.0, -15.0), None).unwrap();
+        let line = sketch.add_line_pts(a, b, None).unwrap();
+        let curve = sketch.curves[line].id.clone();
+        let src = doc.add_feature(crate::FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XZ".into() }, sketch }, Some("Src")).unwrap();
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let state = model.state();
+        let ends = state.sketch(src).unwrap().plane;
+        assert!((ends.to_world(Vec2::new(5.0, -15.0)) - Vec3::new(5.0, 0.0, 15.0)).len() < 1e-9, "{ends:?}");
+        let vals = BTreeMap::new();
+        let on_wall = |past_edge| LinkSource::OnSurface {
+            sketch: src,
+            curve: curve.clone(),
+            body: "Body1".into(),
+            at: Vec3::new(5.0, 10.0, 5.0),
+            direction: SurfaceDirection::Curve,
+            past_edge,
+            whole: false,
+        };
+        let z_span = |r: &Resolved| {
+            assert_eq!(r.wires.len(), 1, "{:?}", r.wires);
+            let w = &r.wires[0];
+            for p in w {
+                assert!((p.x - 5.0).abs() < 1e-3 && (p.y - 10.0).abs() < 1e-3, "{p:?}");
+            }
+            let mut z = [w.first().unwrap().z, w.last().unwrap().z];
+            z.sort_by(f64::total_cmp);
+            z
+        };
+        let tol = 1e-3;
+        let plain = resolve(&doc, &vals, &state, &Plane::XY, LinkKind::Project, &on_wall(false)).unwrap();
+        let [lo, hi] = z_span(&plain);
+        assert!((lo - 5.0).abs() < tol && (hi - 10.0).abs() < tol, "plain: {lo} {hi}");
+        assert!(!plain.cut_at_edge);
+        let past = resolve(&doc, &vals, &state, &Plane::XY, LinkKind::Project, &on_wall(true)).unwrap();
+        let [lo, hi] = z_span(&past);
+        assert!((lo - 5.0).abs() < tol && (hi - 15.0).abs() < tol, "past the edge: {lo} {hi}");
+        assert!(!past.cut_at_edge);
+        FAIL_PAST_FACE.set(true);
+        let _reset = Reset;
+        let fell_back = resolve(&doc, &vals, &state, &Plane::XY, LinkKind::Project, &on_wall(true)).unwrap();
+        let [lo, hi] = z_span(&fell_back);
+        assert!((lo - 5.0).abs() < tol && (hi - 10.0).abs() < tol, "fallen back: {lo} {hi}");
+        assert!(fell_back.cut_at_edge, "a fallen-back continuation is reported as cut at the edge");
     }
 }

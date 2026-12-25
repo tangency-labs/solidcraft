@@ -1242,6 +1242,9 @@ impl DialogComputation {
         }
         let cmds = apply_commands(app, d)?;
         let mut session = app.session.scratch();
+        // With Allow acceptance of failed features on, OK keeps a feature whose build fails, in its
+        // failed state (#34504). Only OK's copy: the preview, scripts and agents still refuse it.
+        session.set_keep_failed_features(app.preferences.accept_failed_features);
         // The window's operation check already evaluated this Join (#6901).
         if let Some(joined) = app.op_check.joined_for(&cmds, app.session.revision) {
             session.prime(&joined);
@@ -1297,13 +1300,17 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
         let offset = (id == crate::dialogs_offset_curve::COMMAND).then(|| crate::dialogs_offset_curve::status(&reply)).flatten();
         // The turns and pitch the helix made, which its end angle can round.
         let offset = offset.or_else(|| (id == crate::dialogs_helix::COMMAND).then(|| crate::dialogs_helix::status(&reply)).flatten());
+        // A feature kept in its failed state (Allow acceptance of failed features, #34504).
+        let failed = reply.get("error").and_then(Value::as_str).map(str::to_owned);
         // What an edit has to say of its feature: an older loft that follows its rails from now on.
         // (One after the history marker is not built: the status of a finished command says that.)
         let edited = (id == "timeline.redefine" && reply["rolled_back"] != json!(true))
             .then(|| crate::tools::result_note(&reply).map(str::to_string))
             .flatten();
         app.command_completed(&id, Ok(reply))?;
-        if let Some(why) = stop.or(offset).or(edited) {
+        if let Some(error) = failed {
+            app.set_localized_status(tr!("ui.kept_failed_feature", error = &crate::i18n::tr_diagnostic(&error)), true);
+        } else if let Some(why) = stop.or(offset).or(edited) {
             app.set_status(why, false);
         }
     }
@@ -2633,7 +2640,7 @@ impl Dialog {
         let circled = (0..count).any(|index| crate::hole_refs::hidden_input(self, index));
         let optional = |index: usize| {
             (index == 1 && matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. }))
-                || (index == 0 && matches!(self.kind, Kind::Align { .. }))
+                || ((index == 0 || index >= 3) && matches!(self.kind, Kind::Align { .. }))
                 || (index == 2 && matches!(self.kind, Kind::TangentPlane { .. }))
                 || matches!(self.inputs[index].label, "joint.side_1_snap" | "joint.side_2_snap")
                 || crate::dialogs_move::optional_pivot(&self.kind, index)
@@ -5713,6 +5720,31 @@ fn placement_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, app: &Solv
     if (m == 1) != opts.multiple {
         set_hole_placement(d, m == 1);
     }
+    if let Some(text) = hole_sketches_note(session, d) {
+        host.show([crate::tool_form::Field::content("hole_sketches_note", crate::tool_form::Content::Note(&text))]);
+    }
+}
+
+/// What a Multiple hole says while its points come from more than one sketch: each gets a Hole
+/// feature of its own, and one of them may be drilled from another side of the part (#36538).
+pub(crate) fn hole_sketches_note(s: &Session, d: &Dialog) -> Option<String> {
+    if !matches!(&d.kind, Kind::Hole { opts, .. } if opts.multiple) {
+        return None;
+    }
+    let mut sketches: Vec<u64> = Vec::new();
+    for item in sels(d, 0) {
+        if let Sel::SketchPoint { id } = item
+            && let Some(sketch) = id.split_once(':').and_then(|(sketch, _)| sketch.parse().ok())
+            && !sketches.contains(&sketch)
+        {
+            sketches.push(sketch);
+        }
+    }
+    if sketches.len() < 2 {
+        return None;
+    }
+    let names: Vec<&str> = sketches.iter().filter_map(|id| s.doc.feature(*id)).map(|f| f.name.as_str()).collect();
+    Some(tr!("hole.points_from_sketches", count = &sketches.len().to_string(), sketches = &names.join(", ")))
 }
 
 fn path_pattern_inputs() -> Vec<SelInput> {
@@ -5972,6 +6004,14 @@ pub(crate) fn align_components(app: &SolveApp, d: &Dialog) -> Result<Vec<Vec<u64
         _ => None,
     };
     let mut paths = occurrence_paths(s, sels(d, 0));
+    let matching = crate::dialogs_align::frames::enabled(d);
+    if matching
+        && paths.is_empty()
+        && let Some(path) = sels(d, 1).first().and_then(|pick| crate::dialogs_align::frames::owner(app, pick))
+        && !path.is_empty()
+    {
+        paths.push(path);
+    }
     if paths.is_empty() {
         let body = body_of(1).ok_or("select components first")?;
         // In Assemble mode the placement a drag on it moves, under the Drag choice: on
@@ -5982,6 +6022,12 @@ pub(crate) fn align_components(app: &SolveApp, d: &Dialog) -> Result<Vec<Vec<u64
             crate::occurrence_drag::placement_of(app, &body)
         };
         paths.push(path.ok_or_else(|| tr!("ui.align_faces_not_a_part").to_string())?);
+    }
+    if matching
+        && let Some(path) = sels(d, 2).first().and_then(|pick| crate::dialogs_align::frames::owner(app, pick))
+        && paths.iter().any(|m| path.starts_with(m))
+    {
+        return Err(tr!("ui.align_faces_same_part").into());
     }
     if let Some(target) = body_of(2)
         && paths.iter().any(|path| crate::occurrence_drag::moving_bodies(app, path, &[]).binary_search(&target).is_ok())
@@ -8647,7 +8693,14 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             // `apply_commands` go to `d.error`. OK stays enabled when the preview fails.
             !has_ok || (built.unwrap_or_else(|| apply_commands(app, &d).is_ok()))
         }
-        _ => !has_ok || !d.previews() || (built.unwrap_or_else(|| apply_commands(app, &d).is_ok()) && app.preview.error.is_none()),
+        // With Allow acceptance of failed features on, a preview that fails leaves OK enabled: OK
+        // keeps the feature in its failed state (#34504).
+        _ => {
+            !has_ok
+                || !d.previews()
+                || (built.unwrap_or_else(|| apply_commands(app, &d).is_ok())
+                    && (app.preview.error.is_none() || app.preferences.accept_failed_features))
+        }
     };
     let (ok_label, close_label) = action_labels(&d.kind);
     // A window with Apply ends its run with Done, not OK (#6940); windows without Apply keep OK.
@@ -9072,6 +9125,33 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             None => {}
         }
     }
+    complete_dialog(app, ctx, d, Completion { keep, cancel, applied, adopted, apply_again, then_start });
+}
+
+struct Completion {
+    keep: bool,
+    cancel: bool,
+    applied: bool,
+    adopted: bool,
+    apply_again: bool,
+    then_start: Option<&'static str>,
+}
+
+/// Receive feature transactions while Home or a clean view hides the dialog. Only for a frame
+/// that doesn't call [`show`]: polled twice in one frame, a ready result would skip the frame it
+/// waits before it is adopted.
+pub(crate) fn poll_apply(app: &mut SolveApp, ctx: &egui::Context) {
+    if app.applying.is_none() {
+        return;
+    }
+    let Some(d) = app.dialog.take() else { return };
+    ctx.request_repaint();
+    let apply_again = d.repeat_after_apply;
+    complete_dialog(app, ctx, d, Completion { keep: true, cancel: false, applied: false, adopted: false, apply_again, then_start: None });
+}
+
+fn complete_dialog(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog, completion: Completion) {
+    let Completion { keep, mut cancel, mut applied, mut adopted, apply_again, then_start } = completion;
     // Adopt the complete transaction. Never rerun a Boolean on the window thread.
     let finished = if cancel { None } else { app.applying.as_mut().and_then(Applying::finished) };
     // Preferences received after this frame's renderer setup take effect next frame.
@@ -11561,6 +11641,10 @@ fn exact_regions(d: &Dialog, cmds: &mut [(String, Value)]) {
 /// The commands the live preview runs: OK's, with a joint's motion while it animates, and a
 /// component Move/Copy moves by its placement drawn as its bodies moved.
 pub fn preview_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, String> {
+    if matches!(d.kind, Kind::Align { .. }) && crate::dialogs_align::frames::enabled(d) && d.awaiting_pick {
+        // Uncover the original part while its From direction (or a new target under the moved part) is being picked.
+        return Ok(Vec::new());
+    }
     if matches!(&d.kind, Kind::ScanAlign(f) if f.target_cloud.is_some()) {
         // Point clouds preview their rigid alignment directly via `dialogs_scan_align::preview_cloud_transform`.
         return Ok(Vec::new());
@@ -12256,7 +12340,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     sels(d, 0).iter().filter_map(|x| if let Sel::Occurrence { path } = x { path.last().map(u64::to_string) } else { None }).collect();
                 p["components"] = json!(ids);
             } else {
-                pattern_objects(s, sels(d, 0), false, &mut p);
+                pattern_objects(s, sels(d, 0), None, &mut p);
             }
             ("solid.mirror", p)
         }
@@ -12275,7 +12359,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             if !pattern_reference_params(app, d, &mut p, 0, count)? {
                 pattern_values(&s.doc, &mut p, "1", distance1, (count, spacing, extent, list));
             }
-            pattern_objects(s, sels(d, 0), edits_components(d, s), &mut p);
+            pattern_objects(s, sels(d, 0), edited_components_pattern(d, s), &mut p);
             let kept2 = d.extra.get("dir2").and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map(|a| Vec3::new(a[0], a[1], a[2]));
             let d2 = match sels(d, 2).first() {
                 Some(x) => Some(picked_axis(app, x).ok_or("the second direction must be an axis, a sketch line or a straight edge")?.1),
@@ -12302,7 +12386,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 None => return Err("select an axis".into()),
             };
             let mut p = json!({"axis": axis, "count": count, "angle": angle});
-            pattern_objects(s, sels(d, 0), edits_components(d, s), &mut p);
+            pattern_objects(s, sels(d, 0), edited_components_pattern(d, s), &mut p);
             ("solid.pattern.circular", p)
         }
         Kind::Loft { operation, rail_fit, rail_type, tip, continuity } => {
@@ -12732,7 +12816,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             } else {
                 put(&mut p, &[("start", start)]);
             }
-            pattern_objects(s, sels(d, 0), edits_components(d, s), &mut p);
+            pattern_objects(s, sels(d, 0), edited_components_pattern(d, s), &mut p);
             ("solid.pattern.path", p)
         }
         Kind::Pipe { wall, hollow, .. } => {
@@ -13471,6 +13555,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         let fillet = matches!(d.kind, Kind::Fillet { chamfer: false, .. });
         let coil_profile = cmd == "solid.coil" && m.contains_key("sketch");
         for (k, v) in &d.extra {
+            // The ordinary Align snap choices stay in the form while both sides are frames.
+            if matches!(k.as_str(), "from_snap" | "to_snap") && crate::dialogs_align::frames::enabled(d) {
+                continue;
+            }
             if cmd == "solid.pattern.rectangular" && !pattern_extra_applies(d, k) {
                 continue;
             }
@@ -13627,7 +13715,12 @@ fn set_thin(inputs: &mut [SelInput], thin: bool) {
 /// that made them.
 /// Whether the pattern being edited is already one of components.
 fn edits_components(d: &Dialog, s: &Session) -> bool {
-    d.editing.is_some_and(|(id, _)| s.doc.is_component_pattern(id))
+    edited_components_pattern(d, s).is_some()
+}
+
+/// The pattern of components the dialog edits, if it edits one.
+fn edited_components_pattern(d: &Dialog, s: &Session) -> Option<u64> {
+    d.editing.map(|(id, _)| id).filter(|id| s.doc.is_component_pattern(*id))
 }
 
 /// What a pattern or mirror copies: picked features are replayed; picked bodies are copied as
@@ -13636,11 +13729,22 @@ fn edits_components(d: &Dialog, s: &Session) -> bool {
 /// Placements picked for a new pattern that are each the first, root-level placement of their
 /// component make a pattern of components: a timeline feature that follows its count and spacing
 /// and can be previewed and edited (#22942). Any other picked placements are sent as they are
-/// (`occurrences`): the engine makes a pattern of root-level placements of different components
-/// that copies each from the one picked, and places any others once (a pattern being redefined
-/// into them is then refused). An edited pattern of components always sends its components (#21044).
-pub(crate) fn pattern_objects(s: &Session, objects: &[Sel], editing: bool, p: &mut Value) {
+/// (`occurrences`): the engine makes a pattern of root-level placements that copies each from the
+/// one picked, and places any others once (a pattern being redefined into them is then refused).
+/// An edited pattern of components (`edited`) sends its components (#21044), unless it copies
+/// from placements it names (its `seeds`: a later placement, or two of one part) or one picked is
+/// not its component's first at the root: then it sends the placements picked, when the engine
+/// makes a pattern of them (`placements_make_a_pattern`), so removing one of two placements of a
+/// part, or picking another of its placements, is what the edit does (#34928).
+pub(crate) fn pattern_objects(s: &Session, objects: &[Sel], edited: Option<u64>, p: &mut Value) {
     let placements = objects.iter().any(|x| matches!(x, Sel::Occurrence { .. }));
+    let sent_as_picked = match edited {
+        None => !placements_are_first_of_their_components(s, objects),
+        Some(id) => {
+            let seeded = matches!(s.doc.feature(id).map(|f| &f.kind), Some(FeatureKind::Pattern { seeds, .. }) if !seeds.is_empty());
+            (seeded || !placements_are_first_of_their_components(s, objects)) && placements_make_a_pattern(s, objects)
+        }
+    };
     let faces: Vec<(&str, Vec3)> =
         objects.iter().filter_map(|x| if let Sel::Face { body, point, .. } = x { Some((body.as_str(), *point)) } else { None }).collect();
     if let Some((body, _)) = faces.first() {
@@ -13649,7 +13753,7 @@ pub(crate) fn pattern_objects(s: &Session, objects: &[Sel], editing: bool, p: &m
         if faces.iter().all(|(other, _)| other == body) && s.model.state().body(body).is_some() {
             p["body"] = json!(body);
         }
-    } else if placements && !editing && !placements_are_first_of_their_components(s, objects) {
+    } else if placements && sent_as_picked {
         let paths: Vec<&Vec<u64>> = objects.iter().filter_map(|x| if let Sel::Occurrence { path } = x { Some(path) } else { None }).collect();
         p["occurrences"] = json!(paths);
     } else if objects.iter().any(|x| matches!(x, Sel::Feature { .. })) {
@@ -13705,6 +13809,12 @@ fn placements_are_kept_as_a_pattern(s: &Session, objects: &[Sel]) -> bool {
     if s.active_component != 0 && !solidcraft_engine::doc::is_identity(&s.active_component_frame()) {
         return false;
     }
+    placements_make_a_pattern(s, objects)
+}
+
+/// Whether the engine's `root_placements` takes the picked objects as the placements a pattern of
+/// components copies, whatever component is active: an edited pattern copies from those too.
+fn placements_make_a_pattern(s: &Session, objects: &[Sel]) -> bool {
     let paths: Option<Vec<Vec<u64>>> = objects.iter().map(|x| if let Sel::Occurrence { path } = x { Some(path.clone()) } else { None }).collect();
     paths.is_some_and(|paths| solidcraft_engine::cmd::root_placements(&s.doc, &paths).is_some())
 }
@@ -17246,7 +17356,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     })
                 })
                 .unwrap_or_else(|| feature_frame(s, f.component));
-            crate::dialogs_move::for_feature(&s.doc, &mut d, kind, &frame);
+            // Where a turn that follows its bodies goes now, as the step itself finds it.
+            let followed = solidcraft_engine::doc::followed_turn_point(&s.doc, &s.model.state_before(f.id), kind).ok().flatten();
+            crate::dialogs_move::for_feature(&s.doc, &mut d, kind, &frame, followed);
             d
         }
         FeatureKind::CapturePosition { moves, joints } => {
@@ -17341,6 +17453,8 @@ pub(crate) fn legacy_closed_sheet(app: &SolveApp, f: &solidcraft_engine::doc::Fe
     let extended = match &f.kind {
         FeatureKind::SurfaceRevolve { stays_surface: false, .. }
         | FeatureKind::SurfaceSweep { stays_surface: false, .. }
+        // Saved before a sweep along a body's edges followed the setting (#36288).
+        | FeatureKind::SurfaceSweep { path_body: Some(_), edge_path_stays: false, .. }
         | FeatureKind::SurfaceLoft { stays_surface: false, .. }
         | FeatureKind::SurfaceOffset { stays_surface: false, .. }
         | FeatureKind::SurfaceRuled { stays_surface: false, .. } => None,

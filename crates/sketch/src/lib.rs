@@ -121,6 +121,7 @@ pub use equation::EquationCurve;
 pub use equation::MAX_EQUATION_TEXT;
 pub use equation::VariableUnit;
 pub use fonts::DEFAULT_FONT_FAMILY;
+pub use fonts::DRAWING_SYMBOL_FONT;
 pub use fonts::FontData;
 pub use fonts::SavedFontNote;
 pub use fonts::check_family;
