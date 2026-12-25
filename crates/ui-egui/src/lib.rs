@@ -1575,9 +1575,13 @@ impl SolveApp {
     /// to start the app again, which may end this process at once. Only the mark of a recent design cut off
     /// by it is waited for, shortly: left behind, it would keep the design from being built at the next start.
     /// [`Self::finish_gpu_work`] or dropping the app then waits for the threads.
+    ///
+    /// `within` is how long it waits for the mark. A host that closes calls this first with no wait at all, before
+    /// anything a build needs is shut down: a design that finds no renderer then would be marked as having no
+    /// picture.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn stop_home_pictures(&self) {
-        home::stop_pictures_within(&self.home, std::time::Duration::from_millis(500));
+    pub fn stop_home_pictures(&self, within: std::time::Duration) {
+        home::stop_pictures_within(&self.home, within);
     }
 
     /// For a host that ends the process without dropping the app: waits for the GPU work
