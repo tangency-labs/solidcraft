@@ -37,6 +37,7 @@ mod records;
 #[cfg(test)]
 mod tests;
 mod usd_meshes;
+mod usd_names;
 mod validation;
 
 #[doc(hidden)]
@@ -313,11 +314,11 @@ pub fn import(bytes: &[u8], format: Format, options: &ImportOptions) -> Result<I
 }
 
 fn read(bytes: &[u8], format: Format, options: &ImportOptions) -> Result<Imported, ExchangeError> {
-    let (mut imported, sources) = read_nested(bytes, format, options, &creo::Chain::default())?;
+    let chain = creo::Chain::default();
+    let (mut imported, sources) = read_nested(bytes, format, options, &chain)?;
     if format == Format::Creo {
         let name = std::path::Path::new(&options.name).file_name().map_or_else(|| options.name.clone(), |n| n.to_string_lossy().to_string());
-        let own = creo::key(&name);
-        creo::say_first(&mut imported, &name, sources.iter().any(|(file, _)| *file != own));
+        creo::say_first(&mut imported, &name, &sources, &chain);
     }
     Ok(imported)
 }
@@ -383,7 +384,10 @@ fn read_bodies(
     // decides when they say nothing, and a `.usd` layer is binary unless it says otherwise.
     let ext = if ext == "usd" { String::from("usdc") } else { ext };
     let (_, decoded) = decode::decode(name, &ext, bytes, &[format.codec()], options.max_bytes)?;
-    let (ir, report, _) = decoded.into_parts();
+    let (mut ir, report, _) = decoded.into_parts();
+    if format == Format::Usd {
+        usd_names::show_display_names(&mut ir);
+    }
     let y_up = format == Format::Usd && decode::says_y_up(&ir);
     // A Rhino object's colour is often its layer's default (black), which is not how Rhino
     // shades it; IGES's, OpenUSD's and Creo's colours are how the part looks. Where OpenUSD gives a
@@ -408,6 +412,11 @@ fn read_bodies(
         shown,
         externals,
     )?;
+    if let Some(externals) = externals
+        && let Some(faces) = creo::faces_in_file(report)
+    {
+        externals.set_faces(faces);
+    }
     Ok((records, warnings, refused, y_up))
 }
 
@@ -503,6 +512,12 @@ pub struct ExportOptions {
     pub physics: bool,
     /// OpenUSD: each body as its mesh alone, without its exact shape (B-rep).
     pub meshes_only: bool,
+    /// OpenUSD: the stage says Y is up, and one prim under its root turns the design, which has Z
+    /// up, to stand in it. Not with physics written: its world frames and gravity are Z-up.
+    pub y_up: bool,
+    /// OpenUSD: the colour (sRGB) of a material for each body with no look and no colour; `None`
+    /// writes such a body with no material.
+    pub default_colour: Option<[u8; 3]>,
 }
 
 /// Which bodies of a model [`export`] reads the mesh of.

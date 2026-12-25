@@ -1332,6 +1332,53 @@ fn editing_a_translation_reopens_in_translate_and_keeps_its_parameter() {
     assert!((min_x - 25.0).abs() < 1e-6, "the move follows gap: {min_x}");
 }
 
+/// #32161: an edited move switched to Point to Point starts again from the body's original
+/// place, so its From point is picked where the body stood before the move. A new Move window
+/// switched the same way keeps the move made so far.
+#[test]
+fn an_edited_move_switched_to_point_to_point_starts_from_the_original_place() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20})).unwrap();
+    let id = h.app.run("solid.move", json!({"bodies": ["Body1"], "translate": ["30 mm", "0 mm", "0 mm"]})).unwrap()["feature"].as_u64().unwrap();
+    // A new window with a translation typed keeps it when it switches.
+    let mut fresh = move_dialog(TRANSLATE);
+    if let Kind::Move { x, .. } = &mut fresh.kind {
+        *x = "30 mm".into();
+    }
+    switch_type(&h.app, &mut fresh, POINT_TO_POINT);
+    assert!(chain(&fresh).is_some(), "a new window keeps the move made so far");
+    // The edited move drops it, for Point to Point and for Point to Position.
+    h.app.edit_feature(id);
+    h.settle();
+    let mut d = h.app.dialog.clone().unwrap();
+    assert!(d.editing.is_some());
+    let mut to_position = d.clone();
+    switch_type(&h.app, &mut to_position, POINT_TO_POSITION);
+    assert!(chain(&to_position).is_none(), "Point to Position starts from the original place too");
+    switch_type(&h.app, &mut d, POINT_TO_POINT);
+    assert!(chain(&d).is_none(), "the edited move starts again from the original place");
+    // A click on the body's corner where it stood before the move picks From there.
+    h.app.dialog = Some(d);
+    h.app.cam.distance = 200.0;
+    h.settle();
+    let corner = h.call("ui.at", json!({ "world": [20, 20, 20] }))["result"].clone();
+    h.step(&json!({ "click": corner })).unwrap();
+    let d = h.app.dialog.as_mut().unwrap();
+    let from = &d.inputs[1].items;
+    assert!(
+        matches!(from.as_slice(), [Sel::Vertex { point, .. }] if point.dist(Vec3::new(20.0, 20.0, 20.0)) < 1e-6),
+        "From is the corner of the body in its original place: {from:?}"
+    );
+    // The corner goes to (70, 20, 20): 50 mm from the original place, not 50 mm further than the old move.
+    d.inputs[2].items = vec![Sel::Vertex { body: String::new(), point: Vec3::new(70.0, 20.0, 20.0) }];
+    h.settle();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "OK closes the edit: {:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    let min_x = crate::open_meshing::session_world(&h.app.session).body("Body1").unwrap().mesh().bounds().min.x;
+    assert!((min_x - 50.0).abs() < 1e-6, "the body is moved 50 mm from where it was made: {min_x}");
+}
+
 /// Free Move without a turn switched to Translate keeps X, Y and Z as typed: a parameter in them
 /// still drives the move. They were folded into numbers, so the move stopped following it.
 #[test]
@@ -2647,7 +2694,7 @@ fn editing_a_move_keeps_its_parametric_origin() {
         let feature = s.doc.feature(result["feature"].as_u64().unwrap()).unwrap().kind.clone();
         let app = SolveApp::new(s, Services::default());
         let mut d = move_dialog(FREE);
-        for_feature(&app.session.doc, &mut d, &feature, &solidcraft_engine::doc::IDENTITY);
+        for_feature(&app.session.doc, &mut d, &feature, &solidcraft_engine::doc::IDENTITY, None);
         let p = params(&app, &d).unwrap();
         assert_eq!(p["origin"], json!(["pivot", "10 mm", "0"]));
         assert_eq!(p["angle"], "90 deg");
@@ -4539,6 +4586,48 @@ fn snapped_move_drags_follow_length_decimals_and_free_drag_keeps_precision() {
     assert_eq!(z.as_str(), crate::length_input::model(&app.session.doc, delta.z));
 }
 
+/// #35635: a Free Move of 45 deg about X and 45 deg about Y saves one turn whose angle is the
+/// composed one in full, not rounded to four decimals, so the body turns by exactly the turns
+/// entered. A whole angle that round-off leaves a hair off still saves as itself.
+#[test]
+fn a_turn_about_two_axes_is_saved_at_full_precision() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20})).unwrap();
+    h.app.run("select.set", json!({"items": [Sel::Body { name: "Body1".into() }]})).unwrap();
+    h.app.start("solid.move");
+    h.frames(2);
+    let mut d = h.app.dialog.clone().unwrap();
+    if let Kind::Move { mode, rx, ry, .. } = &mut d.kind {
+        *mode = FREE;
+        *rx = "45 deg".into();
+        *ry = "45 deg".into();
+    }
+    let a = [45_f64.to_radians(), 45_f64.to_radians(), 0.0];
+    let (_, want) = gizmo::axis_angle(&gizmo::turn_of(a, order(&d)));
+    let p = params(&h.app, &d).unwrap();
+    let saved = p["angle"].as_str().unwrap();
+    assert_ne!(saved, deg(want), "the angle is not cut to four decimals");
+    let got = ang(&h.app, saved).unwrap();
+    assert!((got - want).abs() < 1e-12, "saved {saved}, the turns make {} deg", want.to_degrees());
+    let m = transform(&h.app, &p).unwrap();
+    assert_turn(&m, &gizmo::turn_of(a, order(&d)));
+
+    // Made with a distance too, it reopens as a Free Move whose fields show the angles entered,
+    // and re-saving it unchanged saves the same angle.
+    if let Kind::Move { x, .. } = &mut d.kind {
+        *x = "10 mm".into();
+    }
+    let p = params(&h.app, &d).unwrap();
+    let saved = p["angle"].clone();
+    let id = h.app.run("solid.move", p).unwrap()["feature"].as_u64().unwrap();
+    let d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    assert!(matches!(&d.kind, Kind::Move { mode: FREE, rx, ry, rz, .. } if rx == "45 deg" && ry == "45 deg" && rz == "0 deg"), "{:?}", d.kind);
+    assert_eq!(params(&h.app, &d).unwrap()["angle"], saved, "re-saved unchanged");
+
+    assert_eq!(saved_deg(std::f64::consts::FRAC_PI_2 * (1.0 + 1e-15)), "90 deg");
+    assert_eq!(saved_deg(-std::f64::consts::FRAC_PI_2), "-90 deg");
+}
+
 /// A Rotate dialog on `bodies` about `axis`, through `pivot` (picked) or `typed` (X, Y, Z), by `angle`.
 fn rotate_dialog(h: &mut crate::scenario::Harness, bodies: Vec<Sel>, axis: Sel, pivot: Option<Sel>, typed: Option<[&str; 3]>, angle: &str) -> Dialog {
     h.app.start("solid.move");
@@ -4850,4 +4939,92 @@ fn rotate_pivot_takes_a_sketch_point_on_another_copy() {
     let d = h.app.dialog.as_ref().unwrap();
     let got = sel_point(&h.app, d, Some(&Sel::PlacedSketchPoint { sketch, id: "q".into(), path: vec![copy] })).expect("a point");
     near(got, Vec3::new(5.0, 45.0, 10.0));
+}
+
+/// #36706: a turn made with no point picked is about the bodies' centre, and follows them. The
+/// box at x 0..40 moved by 250 is at 250..290; turned half round its centre and moved -100, the
+/// copy is at 150..190. With the box at 280..320 it is at 180..220: the turn, opened again, shows
+/// the centre (280 + 40/2, 20/2, 10/2) = (300, 10, 5), and so the copy stays when confirmed.
+/// An X typed as 250 fixes the turn there: 2 * 250 - [280, 320] - 100 = 80..120, and with the box
+/// back at 250..290 it is 500 - [250, 290] - 100 = 110..150. A turn still following, 50 short of
+/// the centre 270, would give 440 - [250, 290] - 100 = 50..90.
+#[test]
+fn a_turn_about_the_bodies_centre_is_saved_as_following_them() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10})).unwrap();
+    let first = h.app.run("solid.move", json!({"bodies": ["Body1"], "translate": [250, 0, 0]})).unwrap()["feature"].as_u64().unwrap();
+    h.app.start("solid.move");
+    {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items = vec![Sel::Body { name: "Body1".into() }];
+        d.extra.insert("copy".into(), json!(true));
+        if let Kind::Move { x, rz, .. } = &mut d.kind {
+            (*x, *rz) = ("-100 mm".into(), "180 deg".into());
+        }
+    }
+    h.settle();
+    let d = h.app.dialog.clone().unwrap();
+    let made = commands(&h.app, &d).unwrap();
+    let [(id, p)] = made.as_slice() else { panic!("one command: {made:?}") };
+    assert_eq!(p["follow_bodies"], json!(true), "{p}");
+    let turn = h.app.run(id, p.clone()).unwrap()["feature"].as_u64().unwrap();
+    let copy_x = |h: &crate::scenario::Harness| {
+        let st = crate::open_meshing::session_world(&h.app.session);
+        let b = st.bodies.iter().find(|b| b.name != "Body1").expect("the copy").mesh().bounds();
+        (b.min.x, b.max.x)
+    };
+    let close = |got: (f64, f64), min: f64, max: f64| assert!((got.0 - min).abs() < 1e-6 && (got.1 - max).abs() < 1e-6, "{got:?}");
+    close(copy_x(&h), 150.0, 190.0);
+    h.app.run("timeline.edit", json!({"feature": first, "set": {"translate": ["280 mm", "0 mm", "0 mm"]}})).unwrap();
+    close(copy_x(&h), 180.0, 220.0);
+
+    let d = crate::dialogs::for_feature(&h.app, turn, None).unwrap();
+    for (key, want) in [("pivot_x", "300 mm"), ("pivot_y", "10 mm"), ("pivot_z", "5 mm")] {
+        assert_eq!(d.extra.get(key), Some(&json!(want)), "{key}");
+    }
+    let again = crate::dialogs::apply_commands(&h.app, &d).unwrap();
+    let [(id, redefine)] = again.as_slice() else { panic!("one command: {again:?}") };
+    assert_eq!(redefine["params"]["follow_bodies"], json!(true), "{redefine}");
+    h.app.run(id, redefine.clone()).unwrap();
+    close(copy_x(&h), 180.0, 220.0);
+
+    let mut d = crate::dialogs::for_feature(&h.app, turn, None).unwrap();
+    d.extra.insert("pivot_x".into(), json!("250 mm"));
+    let typed = crate::dialogs::apply_commands(&h.app, &d).unwrap();
+    let [(id, redefine)] = typed.as_slice() else { panic!("one command: {typed:?}") };
+    assert_eq!(redefine["params"].get("follow_bodies"), None, "{redefine}");
+    assert_eq!(redefine["params"]["origin"], json!(["250 mm", "10 mm", "5 mm"]), "{redefine}");
+    h.app.run(id, redefine.clone()).unwrap();
+    close(copy_x(&h), 80.0, 120.0);
+    h.app.run("timeline.edit", json!({"feature": first, "set": {"translate": ["250 mm", "0 mm", "0 mm"]}})).unwrap();
+    close(copy_x(&h), 110.0, 150.0);
+}
+
+/// A following turn through (250, 0, 0), off the centre (270, 10, 5) of the box at 250..290, shows
+/// that point. With all three fields cleared it turns about the centre and follows it: with the box
+/// at 280..320 the copy is at 600 - [280, 320] - 100 = 180..220. With the offset kept it would turn
+/// about x 280, at 140..180.
+#[test]
+fn clearing_a_following_turns_pivot_follows_the_centre() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10})).unwrap();
+    let first = h.app.run("solid.move", json!({"bodies": ["Body1"], "translate": [250, 0, 0]})).unwrap()["feature"].as_u64().unwrap();
+    let p = json!({"bodies": ["Body1"], "copy": true, "origin": ["250 mm", "0 mm", "0 mm"], "axis": [0, 0, 1], "angle": "180 deg",
+        "translate": ["-100 mm", "0 mm", "0 mm"], "follow_bodies": true});
+    let turn = h.app.run("solid.move", p).unwrap()["feature"].as_u64().unwrap();
+    let mut d = crate::dialogs::for_feature(&h.app, turn, None).unwrap();
+    for (key, want) in [("pivot_x", "250 mm"), ("pivot_y", "0 mm"), ("pivot_z", "0 mm")] {
+        assert_eq!(d.extra.get(key), Some(&json!(want)), "{key}");
+    }
+    for key in ["pivot_x", "pivot_y", "pivot_z"] {
+        d.extra.remove(key);
+    }
+    let cleared = crate::dialogs::apply_commands(&h.app, &d).unwrap();
+    let [(id, redefine)] = cleared.as_slice() else { panic!("one command: {cleared:?}") };
+    assert_eq!(redefine["params"]["follow_bodies"], json!(true), "{redefine}");
+    h.app.run(id, redefine.clone()).unwrap();
+    h.app.run("timeline.edit", json!({"feature": first, "set": {"translate": ["280 mm", "0 mm", "0 mm"]}})).unwrap();
+    let st = crate::open_meshing::session_world(&h.app.session);
+    let b = st.bodies.iter().find(|b| b.name != "Body1").expect("the copy").mesh().bounds();
+    assert!((b.min.x - 180.0).abs() < 1e-6 && (b.max.x - 220.0).abs() < 1e-6, "{b:?}");
 }

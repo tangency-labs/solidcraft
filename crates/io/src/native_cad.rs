@@ -712,6 +712,12 @@ pub struct CadmpegOptions {
     /// OpenUSD: each body as its mesh alone, without its exact shape (B-rep), for a file a
     /// viewer or a game engine shows rather than a CAD program edits.
     pub meshes_only: bool,
+    /// OpenUSD: the stage has Y up, the design turned to stand in it, as phone viewers and game
+    /// engines have it; Z up, as the design has it, when physics is written.
+    pub y_up: bool,
+    /// OpenUSD: the colour (sRGB) of a material for each body with no look and no colour, so a
+    /// viewer does not show it in a look of its own; `None` writes such a body with no material.
+    pub default_colour: Option<[u8; 3]>,
     /// STEP: omit the trailing `:1`, `:2`, ... occurrence index suffix on exported assembly
     /// occurrence names (#31153).
     pub omit_instance_suffix: bool,
@@ -727,12 +733,11 @@ impl CadmpegOptions {
         bodies.is_empty() && !doc.occurrences.is_empty() && doc.occurrences.iter().all(|o| solidcraft_doc::is_placement(&o.transform))
     }
 }
-pub(crate) use export::FREECAD_REFUSED;
 
 /// The bodies of `world` (the design's model placed in the world; all of them when `bodies` is
-/// empty) as a `format` file called `file`, written by cadmpeg: OpenUSD ([`crate::Format::Usd`],
-/// the extension picking the encoding), Rhino ([`crate::Format::Rhino`]), or STEP and IGES
-/// ([`crate::Format::Step`], [`crate::Format::Iges`]: SolidCraft's own writers are the default; this is
+/// empty) as a `format` file called `file`, written by cadmpeg: OpenUSD ([`crate::Format::USD`],
+/// the extension picking the encoding), Rhino ([`crate::Format::RHINO`]), or STEP and IGES
+/// ([`crate::Format::STEP`], [`crate::Format::IGES`]: SolidCraft's own writers are the default; this is
 /// the choice of writing them with cadmpeg); FreeCAD is refused,
 /// as cadmpeg cannot write a new FreeCAD file yet. With no bodies chosen, a design with components
 /// keeps them where the format holds them: `model`, the model before placing, holds each
@@ -769,7 +774,7 @@ pub fn usd_from_design(
     file: &str,
     quality: crate::MeshQuality,
 ) -> Result<(Vec<u8>, Vec<String>), String> {
-    cadmpeg_export(doc, model, world, bodies, options, file, quality, crate::Format::Usd)
+    cadmpeg_export(doc, model, world, bodies, options, file, quality, crate::Format::USD)
 }
 
 /// An OpenUSD file (`file` is its name) read for an import of its exact geometry, kept as records
