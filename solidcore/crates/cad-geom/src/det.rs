@@ -27,6 +27,8 @@
 
 mod atan2;
 
+pub(crate) use atan2::two_sum;
+
 /// The correctly rounded IEEE 754 square root, routed through the kernel's math API.
 #[inline]
 #[must_use]

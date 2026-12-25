@@ -71,6 +71,8 @@ impl TrialCounts {
     /// fixed beforehand: the lower one if every unsolved trial was good, the upper one if every one
     /// failed. Each end takes half of the doubt. Where no trial failed for certain the lower one is 0
     /// without any, and where all did or may have the upper one is 1, so the other end takes it all.
+    /// As that is chosen after counting, the range holds the true rate a little less often than
+    /// `confidence` says, and much less often at a low one.
     pub fn failure_limits(&self, confidence: f64) -> Result<FailureLimits, LimitRefused> {
         let trials = self.trials();
         let (least, most) = (self.failed(), self.failed() + self.unsolved);

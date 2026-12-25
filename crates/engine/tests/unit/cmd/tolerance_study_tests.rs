@@ -351,7 +351,7 @@ fn a_shared_effect_changes_the_spread_and_not_the_worst_case() {
         (on(json!([{"variable": "insrt", "factor": 1}])), "shared effect `Setup`, row 1: variable `insrt` is not defined in this study"),
         (on(json!([])), "shared effect `Setup`: `acts_on` must name at least 1 variable"),
         (on(json!(vec![json!({"variable": "insert", "factor": 1}); 257])), "shared effect `Setup`: `acts_on` accepts at most 256 rows"),
-        (json!(vec![json!({"name": "a", "std_dev": "0", "acts_on": []}); 257]), "`variables` and `shared_effects` accept at most 256 items together"),
+        (json!(vec![json!({"name": "a", "std_dev": "0", "acts_on": []}); 257]), "`shared_effects` accepts at most 256 items"),
     ] {
         p["definition"]["shared_effects"] = effects;
         let said = refusal(&p);

@@ -84,8 +84,11 @@ deviation is √(0.1² + 0.1333²) = 0.166667 mm, so 99.73 % of the gaps lie wit
 0.9 mm. The insert makes 64 % of the variance and the housing 36 %. About 8,198 of a million gaps are below
 0 and 159 above 1 mm.
 
-A `limits_only` variable moves the `mean` by its whole range, and the failure rate on each side is the one at
-the worse end. `all_normal: false` says that other shapes took part, so the failure rate is an estimate.
+A `limits_only` variable moves the `mean` by its whole range. Each number of `expected_outside` is then the
+most there can be on its own, so `outside_ppm` may be less than the two sides added up. `all_normal: false`
+says that the numbers are not exact: other shapes make them an estimate, `limits_only` variables an upper
+bound.
+
 The variables are taken as independent of each other unless `shared_effects` says otherwise.
 
 ## Parts that vary together
@@ -144,9 +147,12 @@ yield a range: of 100 attempts with 90 good, 5 outside, 3 not assembled and 2 un
 
 No failure among 10,000 attempts does not prove that none ever fails. `failed_ppm_at_least` and
 `failed_ppm_at_most` are the range of failure rates that the counts leave possible, with a `confidence` of
-0.95 by default. 81 failures in 10,000 mean 0.64 % to 1.01 %. With none, the rate can still be 299.5 in a
-million; the upper end then has the whole confidence (`one_sided`). The range covers chance only, not a
-wrong process. `min` and `max` are the values seen and no limits.
+0.95 by default and at least 0.8. 81 failures in 10,000 mean 0.64 % to 1.01 %. With none, the rate can still
+be 299.5 in a million. The upper end then has the whole confidence (`one_sided`); otherwise the two ends share
+the doubt. Because this is chosen after counting, the range holds the true rate a little less often than the
+confidence says: with a true rate of 300 in a million, 10,000 attempts and 0.95, in 93.8 % of runs.
+
+The range covers chance only, not a wrong process. `min` and `max` are the values seen and no limits.
 
 A cancelled run ends with an error and has no counts.
 

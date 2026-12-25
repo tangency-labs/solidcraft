@@ -50,7 +50,7 @@ pub use limits::{Limit, Limits, Range};
 pub use process::{BoundedShape, NormalWidth, Process, ProcessRefusal, Shape, Spread};
 pub use refusal::{ClosingRefusal, NameRefusal, StudyRefusal, VariableRefusal, effect, measure, row, shown};
 pub use requirement::{Cause, Check, Requirement, RequirementRefusal, Status, Violation};
-pub use shared_effect::{ActsOn, SharedEffect, SharedEffectRefusal};
+pub use shared_effect::{ActsOn, MAX_SHARED_EFFECTS, SharedEffect, SharedEffectRefusal};
 pub use spread::{ClosingSpread, EffectShare, FailureRates, RANGE_SIGMAS, VarianceShare};
 pub use variable::Variable;
 

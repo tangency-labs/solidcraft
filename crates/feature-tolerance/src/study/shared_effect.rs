@@ -14,7 +14,10 @@ use cad_geom::shared_spread::{own_spread, shared_part};
 use thiserror::Error;
 
 use super::refusal::name_refusal;
-use super::{Influence, MAX_VARIABLES, NameRefusal, Study, StudyRefusal, Variable};
+use super::{Influence, NameRefusal, Study, StudyRefusal, Variable};
+
+/// Most shared effects of one study.
+pub const MAX_SHARED_EFFECTS: usize = 256;
 
 /// One cause that moves several variables at once. It has no process of its own: it is normal, about
 /// a mean of 0.
@@ -81,9 +84,8 @@ impl<'a> Shared<'a> {
     /// The variables have been checked.
     pub fn of(study: &'a Study) -> Result<Self, StudyRefusal> {
         let effects = study.shared_effects.as_slice();
-        // Each is one more source beside the variables' own, and the maths takes so many sources.
-        if !effects.is_empty() && effects.len() + study.variables.len() > MAX_VARIABLES {
-            return Err(StudyRefusal::TooManySources);
+        if effects.len() > MAX_SHARED_EFFECTS {
+            return Err(StudyRefusal::TooManySharedEffects);
         }
         let mut names = BTreeMap::new();
         let mut parts: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
