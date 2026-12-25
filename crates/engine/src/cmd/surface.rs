@@ -14325,6 +14325,43 @@ mod tests {
             }
         }
 
+        /// A disc lofted to a hexagon above it, stitched together with a flat end in the hexagon:
+        /// Stitch takes them, with the round edge sewn. A sheet that only just lies within what
+        /// Stitch bridges leaves a gap as wide as the tolerance, which its check refuses. The loft
+        /// rounds the hexagon's corners, so the flat end may stay open there.
+        #[test]
+        fn a_disc_lofted_to_a_hexagon_stitches_with_a_flat_end_too() {
+            for flip in [false, true] {
+                let mut s = Session::default();
+                run(&mut s, "sketch.create", json!({"plane": HOME.plane(0.0), "name": "Round"}));
+                run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.patch", json!({"sketch": "Round", "body_name": "Disc"}));
+                let edge = json!({"body": "Disc", "edges": [[0, -10, 0]]});
+                run(&mut s, "sketch.create", json!({"plane": HOME.plane(20.0), "name": "Drawn"}));
+                // Drawn from the middle of a side on.
+                let corner = |a: f64| [10.0 * a.to_radians().det_cos(), 10.0 * a.to_radians().det_sin()];
+                let mut drawn = vec![[7.5, -7.5 / 3.0f64.sqrt()]];
+                drawn.extend([0.0, 60.0, 120.0, 180.0, 240.0, 300.0].map(corner));
+                let made = run(&mut s, "sketch.line", json!({"points": drawn, "closed": true}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.patch", json!({"sketch": "Drawn", "body_name": "Top"}));
+                let section = json!({"sketch": "Drawn", "curves": made["created"]["curves"]});
+                let ends = if flip { [&section, &edge] } else { [&edge, &section] };
+                loft(&mut s, ends, ["g0", "g0"]).unwrap_or_else(|e| panic!("{flip}: {e}"));
+                run(&mut s, "surface.stitch", json!({"bodies": ["Disc", "L", "Top"], "allow_open": true}));
+                let st = s.world_state().unwrap();
+                let body = &st.body("Disc").unwrap().body;
+                let q = solidcraft_kernel::query::Query::of(body);
+                for e in (0..body.record().edges.len()).filter(|e| q.edge_faces(*e).len() == 1) {
+                    let [t0, t1] = q.edge_interval(e).unwrap();
+                    let p = q.edge_at(e, t0 + 0.4 * (t1 - t0)).unwrap().0;
+                    assert!(p.z > 20.0 - 1e-3, "{flip}: open at {p:?}");
+                }
+                assert_eq!(body.shell_count(), 1, "{flip}: one sheet");
+            }
+        }
+
         /// A solid cylinder's rim at g1, to a smaller circle straight above it. The way there is up
         /// and inward, so the sheet runs on up the wall. It never swells past the wall and never
         /// comes below the rim, as one that went on out over the top face would.

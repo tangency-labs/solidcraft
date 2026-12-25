@@ -159,7 +159,9 @@ pub fn closed_loft(sections: &[ClosedLoftSection<'_, Body>], orders: [Continuity
     let follow = sections
         .iter()
         .filter_map(|section| match section {
-            ClosedLoftSection::Edges { body, .. } => Some(crate::surfaces::stitch_reach(body.size())),
+            // Well inside what Stitch bridges: a gap as wide as its tolerance is sewn, and then
+            // refused by the check of the result.
+            ClosedLoftSection::Edges { body, .. } => Some(0.1 * crate::surfaces::stitch_reach(body.size())),
             ClosedLoftSection::Curves { .. } => None,
         })
         .fold(f64::INFINITY, f64::min);
