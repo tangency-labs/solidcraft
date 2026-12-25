@@ -29,3 +29,29 @@ fn a_join_that_lost_a_cylinder_in_0_70_0_says_so_when_opened() {
         }
     }
 }
+
+/// #39345: `touching-solids-cut-open-0.71.0.sc`, saved by SolidCraft 0.71.0: four eight-sided wedges
+/// from a STEP file, 25.455962271836 mm³ in all, with whole faces on one another, and a cylinder of
+/// radius `T` cut through one of them, which takes 0.6474276280640786 mm³. 0.71.0 left the body
+/// open. Built again it is closed and lacks that much, and follows a thinner cylinder.
+#[test]
+fn a_cut_of_touching_solids_left_open_by_0_71_0_closes_when_built_again() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/touching-solids-cut-open-0.71.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["bodies"][0]["closed"], json!(false), "opened as saved: {m}");
+    let said = s.settle_recheck(true).join(" ");
+    let (whole, taken) = (25.455_962_271_836, 0.647_427_628_064_078_6);
+    for (share, thinner) in [(1.0, None), (0.64, Some("0.3310592 mm"))] {
+        if let Some(radius) = thinner {
+            run(&mut s, "parameters.change", json!({"name": "T", "expression": radius}));
+        }
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}, said: {said}", s.model.results);
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let bodies = m["bodies"].as_array().unwrap();
+        assert!(bodies.iter().all(|b| b["closed"] == json!(true)), "{m}, said: {said}");
+        let volume: f64 = bodies.iter().map(|b| b["volume_mm3"].as_f64().unwrap()).sum();
+        assert!(rel(volume, whole - share * taken) < 1e-7, "{volume} for {}, said: {said}", whole - share * taken);
+    }
+}
