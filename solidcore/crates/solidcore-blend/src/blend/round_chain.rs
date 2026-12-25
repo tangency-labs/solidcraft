@@ -91,7 +91,19 @@ pub fn round_radius(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<f64>> {
 
 /// The sine of the most an edge between two rounds of one radius may lean off their cross
 /// section and still join them into one chain: 2 degrees, the removal's tangency.
-const SECTION_SINE: f64 = 0.034_899_496_702_500_97;
+pub(crate) const SECTION_SINE: f64 = 0.034_899_496_702_500_97;
+
+/// The unit direction along the round on quadric `q` at `at`, the way its rails run: a cylinder's
+/// axis, a cone's ruling, a torus's circle about its axis. `None` for a sphere, which has none,
+/// for the other kinds, and at a point with no one way along (on a torus's axis, at an apex).
+pub(crate) fn along_round(q: &BlendQuadric, at: Point3) -> Option<Vec3> {
+    match q.kind {
+        QuadricKind::Cylinder => Some(q.dir),
+        QuadricKind::Cone => (at - q.point).unitize().ok(),
+        QuadricKind::Torus => q.dir.cross(at - q.point).unitize().ok(),
+        _ => None,
+    }
+}
 
 /// Whether an edge of face `f` of `b`, through `at` with unit tangent `t`, runs across the round
 /// `f` is (along its cross section, where a chain of rounds goes on into the next round) rather
@@ -115,13 +127,10 @@ fn crosses_round(k: &Kernel, b: &Brep, f: FaceId, at: Point3, t: Vec3) -> Result
     };
     Ok(match q.kind {
         QuadricKind::Sphere => true,
-        QuadricKind::Cylinder => t.dot(q.dir).abs() <= SECTION_SINE,
-        QuadricKind::Torus => match q.dir.cross(at - q.point).unitize() {
-            // along the tube is round the axis, on the circle through `at` about it
-            Ok(round) => t.dot(round).abs() <= SECTION_SINE,
-            // on the axis: no way round it, so no rail through it
-            Err(_) => true,
-        },
+        // (on a torus's axis there is no way along it, so no rail through it)
+        QuadricKind::Cylinder | QuadricKind::Torus => {
+            along_round(&q, at).is_none_or(|along| t.dot(along).abs() <= SECTION_SINE)
+        }
         _ => false,
     })
 }

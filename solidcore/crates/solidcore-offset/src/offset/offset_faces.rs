@@ -139,7 +139,9 @@ use crate::blend::fillet_removal::FilletRemoval;
 use crate::blend::fillet_section::station::as_b_spline;
 use crate::blend::fillet_solver::p1::FilletSolverType;
 use crate::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
-use crate::blend::identify_fillet::{identify_fillet, FilletIdentification, IdentifyFilletOptions};
+use crate::blend::identify_fillet::{
+    identify_fillet, trim_to_face, FilletIdentification, IdentifyFilletOptions,
+};
 use crate::blend::past_opening::same_implicit;
 use crate::boolean::api_brep::boolean_union;
 use crate::curve::curve::p1::GlobalPointSolveOptions;
@@ -667,11 +669,7 @@ fn trimmed_fillet(
         Some(s) if !matches!(s.kind(), SurfaceKind::Plane(_)) => [s.clone_for_evaluation()?],
         _ => return Ok(None),
     };
-    let naming = b.naming();
-    let recorded = b.geometry_owner_keys().clone();
-    let keys =
-        |e: EntityRef| crate::topology::owner_identity_of(naming, recorded.get(&e).copied(), e);
-    crate::topology::face::p1::shrink_geometry_exactly(k, b, f, &keys)?;
+    trim_to_face(k, b, f)?;
     let id = identify_fillet(k, b, f, options)?;
     if !id.is_fillet {
         return Ok(None);

@@ -1041,6 +1041,23 @@ pub fn identify_fillet(
     Ok(out)
 }
 
+/// Not upstream: `f`'s surface trimmed to `f`. [`identify_fillet`] looks for a round's rails at
+/// the ends of its surface, and a round's surface can run on past them (a cylinder joined to a
+/// corner is whole, a file's spline may be cut from a longer one): trimmed, it ends at them. The
+/// surface is the same one over less of its domain. The caller rolls `b` back.
+///
+/// # Errors
+///
+/// Those of the trim.
+pub fn trim_to_face(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<()> {
+    let naming = b.naming();
+    let recorded = b.geometry_owner_keys().clone();
+    let keys = |e: crate::EntityRef| {
+        crate::topology::owner_identity_of(naming, recorded.get(&e).copied(), e)
+    };
+    face::p1::shrink_geometry_exactly(k, b, f, &keys)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::float_cmp)]
