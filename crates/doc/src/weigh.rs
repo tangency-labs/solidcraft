@@ -53,6 +53,8 @@ pub fn weigh(doc: &Document, definitions: &ModelState, b: &ModelBody, measured: 
     if !doc.adds_mass(b.definition_name()) {
         return Err(NoWeight::LeftOut);
     }
+    #[cfg(test)]
+    crate::eval::cost_tests::count(|c| c.weighed += 1);
     // Volume and centre alone: the topology counts a full measure adds are not wanted here,
     // and on curved faces counting them can take as long as the integration (#24991).
     // A perforated sheet's holes are not in its B-rep: they are taken off what it measures.

@@ -52,6 +52,8 @@ pub(crate) struct Counts {
     /// Stored edge names looked up by [`crate::name_lookup::locate_projected_edge`].
     pub edge_lookups: usize,
     pub measures: usize,
+    /// Bodies weighed for a centre of mass ([`crate::weigh::weigh`]).
+    pub weighed: usize,
     pub body_searches: usize,
     /// Bodies walked to tell what a feature changed of them ([`crate::eval::placement_reuse`]'s proof).
     pub placement_body_walks: usize,
@@ -370,6 +372,7 @@ pub(crate) fn add(delta: Counts) {
         smooth_edges,
         edge_lookups,
         measures,
+        weighed,
         body_searches,
         placement_body_walks,
         feature_searches,
@@ -428,6 +431,7 @@ pub(crate) fn add(delta: Counts) {
         c.smooth_edges += smooth_edges;
         c.edge_lookups += edge_lookups;
         c.measures += measures;
+        c.weighed += weighed;
         c.body_searches += body_searches;
         c.placement_body_walks += placement_body_walks;
         c.feature_searches += feature_searches;
@@ -4104,6 +4108,49 @@ fn block(doc: &mut Document, name: &str, corner: Vec3, size: [f64; 3]) {
         )
         .unwrap();
     doc.feature_mut(id).unwrap().body_names = vec![name.into()];
+}
+
+/// #36623: only a step placed by the mass weighs bodies, the ones it names, and only when one of
+/// them, its density or whether it counts changes. A design without such a step weighs nothing.
+#[test]
+fn only_a_step_placed_by_the_mass_weighs_bodies_and_only_when_they_change() {
+    let mut doc = Document::new("weighed");
+    for (i, name) in ["A", "B", "C"].into_iter().enumerate() {
+        block(&mut doc, name, Vec3::new(80.0 * i as f64, 0.0, 0.0), [20.0; 3]);
+    }
+    let mut model = Model::new();
+    let evaluate = |model: &mut Model, doc: &Document| {
+        let ((), work) = measure(|| model.evaluate(doc));
+        (work.weighed, work.measures, model.last_recomputed)
+    };
+    assert_eq!(evaluate(&mut model, &doc), (0, 0, 3), "nothing is weighed or measured without the step");
+    doc.materials.insert("B".into(), "Steel".into());
+    assert_eq!(evaluate(&mut model, &doc), (0, 0, 0), "nor a feature built for a material");
+    let def = crate::construct::PointDef::MassCenter { bodies: vec!["A".into(), "B".into()] };
+    let id = doc.add_feature(FeatureKind::ConstructionPoint { def }, Some("Balance")).unwrap();
+    assert_eq!(evaluate(&mut model, &doc), (2, 0, 1), "its two bodies");
+    let at = |model: &Model| match model.state().construct.iter().find(|c| c.feature == id).unwrap().geom {
+        crate::construct::ConstructGeom::Point(p) => p,
+        ref other => panic!("{other:?}"),
+    };
+    let start = at(&model);
+    assert_eq!(evaluate(&mut model, &doc), (0, 0, 0));
+    doc.materials.insert("C".into(), "Steel".into());
+    doc.massless_bodies.insert("C".into());
+    assert_eq!(evaluate(&mut model, &doc), (0, 0, 0), "C is not one of them");
+    doc.materials.insert("B".into(), "Aluminum".into());
+    assert_eq!(evaluate(&mut model, &doc), (2, 0, 1), "a lighter B");
+    assert!(at(&model).x < start.x, "{:?} {start:?}", at(&model));
+    doc.massless_bodies.insert("B".into());
+    assert_eq!(evaluate(&mut model, &doc).2, 1, "B left out");
+    assert!(at(&model).dist(Vec3::new(10.0, 10.0, 10.0)) < 1e-9, "{:?}", at(&model));
+    doc.massless_bodies.remove("B");
+    doc.materials.insert("B".into(), "Steel".into());
+    evaluate(&mut model, &doc);
+    assert_eq!(at(&model), start, "the same digits again");
+    // A later feature leaves the step as it was built.
+    block(&mut doc, "D", Vec3::new(0.0, 80.0, 0.0), [20.0; 3]);
+    assert_eq!(evaluate(&mut model, &doc), (0, 0, 1), "only the new block");
 }
 
 /// A cylinder that cuts, standing on `base` along Z.

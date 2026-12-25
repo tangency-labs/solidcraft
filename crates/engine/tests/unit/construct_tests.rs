@@ -847,6 +847,235 @@ fn point_at_the_average_of_points_takes_any_number_in_any_order_and_follows_them
     assert_eq!(s.doc.features.len(), features);
 }
 
+/// Two 20 mm cubes, `A` around (10, 10, 10) and `B` around (90, 10, 10), `B` as long along X as
+/// the parameter `long`, and the point `Balance` at their center of mass (the values of #36623).
+fn balanced_cubes() -> Session {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "long", "expression": "20 mm"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"length": "long", "width": 20, "height": 20, "corner": [80, 0, 0], "body_name": "B"}));
+    run(&mut s, "material.create", json!({"name": "Light", "density_g_cm3": 2}));
+    run(&mut s, "material.create", json!({"name": "Dense", "density_g_cm3": 4}));
+    run(&mut s, "material.assign", json!({"bodies": ["A", "B"], "material": "Light"}));
+    run(&mut s, "construct.point.mass_center", json!({"bodies": ["A", "B"], "name": "Balance"}));
+    s
+}
+
+/// Where Center of Mass has `bodies` now.
+fn mass_center(s: &mut Session, bodies: Value) -> Vec3 {
+    let r = run(s, "inspect.center_of_mass", json!({"bodies": bodies}));
+    serde_json::from_value::<[f64; 3]>(r["center"].clone()).map(Vec3::from).unwrap()
+}
+
+/// The error and the warning of the step `name`.
+fn step_notes(s: &Session, name: &str) -> (Option<String>, Option<String>) {
+    let id = s.doc.find_feature(name).unwrap().id;
+    s.model.results.iter().find(|r| r.id == id).map(|r| (r.error.clone(), r.warning.clone())).unwrap_or_else(|| panic!("{name} was not evaluated"))
+}
+
+fn no_errors(s: &Session) {
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+fn exactly(a: Vec3, b: Vec3) -> bool {
+    a.dist(b) < 1e-9
+}
+
+/// #36623: the point is found again from the bodies as they are, by volume and density: with one
+/// material, with B twice as dense (190 / 3 along X), with B 40 mm long, and with B left out of
+/// the mass. Materials and Include in Mass are not in the bodies, so the step is keyed on them.
+#[test]
+fn a_point_at_the_center_of_mass_follows_size_material_and_include_in_mass() {
+    let mut s = balanced_cubes();
+    no_errors(&s);
+    let at = |x: f64| Vec3::new(x, 10.0, 10.0);
+    assert!(exactly(point(&s, "Balance"), at(50.0)), "{:?}", point(&s, "Balance"));
+    run(&mut s, "material.assign", json!({"bodies": ["B"], "material": "Dense"}));
+    assert!(exactly(point(&s, "Balance"), at(190.0 / 3.0)), "B twice as dense: {:?}", point(&s, "Balance"));
+    assert!(exactly(point(&s, "Balance"), mass_center(&mut s, json!(["A", "B"]))));
+    // The material itself changed, not which one B has.
+    run(&mut s, "material.edit", json!({"material": "Dense", "density_g_cm3": 6}));
+    assert!(exactly(point(&s, "Balance"), at(70.0)), "B three times as dense: {:?}", point(&s, "Balance"));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(exactly(point(&s, "Balance"), at(50.0)), "undone: {:?}", point(&s, "Balance"));
+    run(&mut s, "parameters.change", json!({"name": "long", "expression": "40 mm"}));
+    assert!(exactly(point(&s, "Balance"), at(70.0)), "B from 80 to 120: {:?}", point(&s, "Balance"));
+    run(&mut s, "body.mass", json!({"body": "B", "include": false}));
+    assert!(exactly(point(&s, "Balance"), at(10.0)), "B left out: {:?}", point(&s, "Balance"));
+    assert_eq!(step_notes(&s, "Balance"), (None, None));
+    run(&mut s, "body.mass", json!({"body": "B", "include": true}));
+    assert!(exactly(point(&s, "Balance"), at(70.0)), "B counted again: {:?}", point(&s, "Balance"));
+    // Reopened, it stands where it was, and follows on.
+    let bytes = crate::io::write_design_container(&s.doc).unwrap();
+    let mut reopened = crate::session_new(crate::io::read_design(&bytes).unwrap());
+    assert!(exactly(point(&reopened, "Balance"), at(70.0)), "{:?}", point(&reopened, "Balance"));
+    run(&mut reopened, "parameters.change", json!({"name": "long", "expression": "20 mm"}));
+    assert!(exactly(point(&reopened, "Balance"), at(50.0)), "{:?}", point(&reopened, "Balance"));
+}
+
+/// #36623: the point is ordinary construction geometry: a plane through it, the sketch on that
+/// plane and the boss made from it move with each change, in the reopened design too.
+#[test]
+fn a_sketch_on_the_center_of_mass_follows_it() {
+    let mut s = balanced_cubes();
+    run(&mut s, "construct.plane.square_to_line", json!({"line": {"axis": "X"}, "point": {"construct_point": "Balance"}, "name": "Cut"}));
+    run(&mut s, "sketch.create", json!({"plane": "Cut", "name": "Ring"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"point": "Balance"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let id = s.doc.find_feature("Ring").unwrap().id;
+    let projected = |s: &Session| {
+        let state = s.model.state();
+        let sketch = state.sketch(id).unwrap();
+        let on = sketch.sketch.points.iter().map(|p| sketch.plane.to_world(p.1.pos())).collect::<Vec<_>>();
+        assert!(on.iter().any(|p| near(*p, point(s, "Balance"))), "{on:?} {:?}", point(s, "Balance"));
+        sketch.plane.origin.x
+    };
+    assert!((projected(&s) - 50.0).abs() < 1e-6);
+    run(&mut s, "parameters.change", json!({"name": "long", "expression": "40 mm"}));
+    assert!((projected(&s) - 70.0).abs() < 1e-6);
+    let bytes = crate::io::write_design_container(&s.doc).unwrap();
+    let mut s = crate::session_new(crate::io::read_design(&bytes).unwrap());
+    assert!((projected(&s) - 70.0).abs() < 1e-6);
+    run(&mut s, "parameters.change", json!({"name": "long", "expression": "20 mm"}));
+    assert!((projected(&s) - 50.0).abs() < 1e-6);
+    no_errors(&s);
+}
+
+/// #36623: the point weighs the bodies as they are at its step. A cut after it, a Combine after
+/// it and a later Move of one of its bodies leave it; a Move of all of them takes it along, as it
+/// takes every construction built on the bodies it moves (#10127).
+#[test]
+fn later_features_leave_a_point_at_the_center_of_mass() {
+    let mut s = balanced_cubes();
+    let start = Vec3::new(50.0, 10.0, 10.0);
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 20, "body_name": "Tool", "corner": [100, 40, 0], "operation": "new"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Tool"], "translate": [-10, -40, 0]}));
+    run(&mut s, "solid.combine", json!({"target": "B", "tools": ["Tool"], "operation": "cut"}));
+    assert!(mass_center(&mut s, json!(["A", "B"])).x < 40.0, "the cut took half of B");
+    assert!(exactly(point(&s, "Balance"), start), "after the cut: {:?}", point(&s, "Balance"));
+    run(&mut s, "solid.move", json!({"bodies": ["B"], "translate": [0, 30, 0]}));
+    assert!(exactly(point(&s, "Balance"), start), "one body moved: {:?}", point(&s, "Balance"));
+    run(&mut s, "solid.move", json!({"bodies": ["A", "B"], "translate": [0, 0, 5]}));
+    assert!(exactly(point(&s, "Balance"), start + Vec3::new(0.0, 0.0, 5.0)), "both moved: {:?}", point(&s, "Balance"));
+    no_errors(&s);
+}
+
+/// #36623: with nothing left to weigh the step says why and there is no point, not one at the
+/// origin. With another body left, a body that is open or gone is told apart from one that is
+/// deliberately left out of the mass.
+#[test]
+fn a_point_at_the_center_of_mass_says_why_it_cannot_be_found() {
+    let gone = |s: &Session| construction_points(s).iter().all(|p| p.1 != "Balance");
+    // Left out of the mass.
+    let mut s = balanced_cubes();
+    run(&mut s, "body.mass", json!({"bodies": ["A", "B"], "include": false}));
+    let (error, _) = step_notes(&s, "Balance");
+    assert!(error.as_ref().is_some_and(|e| e.contains("Include in Mass is off for `A`; Include in Mass is off for `B`")), "{error:?}");
+    assert!(gone(&s));
+    run(&mut s, "body.mass", json!({"bodies": ["A"], "include": true}));
+    assert!(exactly(point(&s, "Balance"), Vec3::new(10.0, 10.0, 10.0)), "{:?}", point(&s, "Balance"));
+    // Opened before the step: the other body still counts, with a warning; alone it is refused.
+    for (bodies, x) in [(json!(["A", "B"]), Some(90.0)), (json!(["A"]), None)] {
+        let mut s = balanced_cubes();
+        run(&mut s, "timeline.redefine", json!({"feature": "Balance", "command": "construct.point.mass_center", "params": {"bodies": bodies}}));
+        run(&mut s, "timeline.rollback", json!({"position": 2}));
+        run(&mut s, "surface.unstitch", json!({"body": "A", "faces": [[10, 10, 20]]}));
+        run(&mut s, "timeline.rollback", json!({"position": "end"}));
+        let (error, warning) = step_notes(&s, "Balance");
+        match x {
+            Some(x) => {
+                assert!(exactly(point(&s, "Balance"), Vec3::new(x, 10.0, 10.0)), "{:?}", point(&s, "Balance"));
+                assert!(warning.as_ref().is_some_and(|w| w.contains("`A` is not weighed: it encloses no volume")), "{warning:?}");
+            }
+            None => {
+                assert!(error.as_ref().is_some_and(|e| e.contains("`A` is not weighed: it encloses no volume")), "{error:?}");
+                assert!(gone(&s));
+            }
+        }
+    }
+    // Deleted before the step: the point is not that of the other body alone.
+    let mut s = balanced_cubes();
+    run(&mut s, "timeline.rollback", json!({"position": 2}));
+    run(&mut s, "solid.remove", json!({"bodies": ["B"]}));
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+    let (error, _) = step_notes(&s, "Balance");
+    assert!(error.as_ref().is_some_and(|e| e.contains("`B` is not among the bodies at this step")), "{error:?}");
+    assert!(gone(&s));
+    // Choosing again mends it.
+    run(&mut s, "timeline.redefine", json!({"feature": "Balance", "command": "construct.point.mass_center", "params": {"bodies": ["A"]}}));
+    assert!(exactly(point(&s, "Balance"), Vec3::new(10.0, 10.0, 10.0)), "{:?}", point(&s, "Balance"));
+    no_errors(&s);
+}
+
+/// #36623: the bodies are followed through a rename and through a Combine put before the step,
+/// which joins one into the other: the point is that of the joined body, and the step says so.
+#[test]
+fn a_point_at_the_center_of_mass_follows_renamed_and_joined_bodies() {
+    use solidcraft_doc::construct::PointDef;
+    let mut s = balanced_cubes();
+    run(&mut s, "body.rename", json!({"body": "B", "name": "Weight"}));
+    let saved = |s: &Session| match &s.doc.find_feature("Balance").unwrap().kind {
+        solidcraft_doc::FeatureKind::ConstructionPoint { def: PointDef::MassCenter { bodies } } => bodies.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(saved(&s), ["A", "Weight"]);
+    run(&mut s, "parameters.change", json!({"name": "long", "expression": "40 mm"}));
+    assert!(exactly(point(&s, "Balance"), Vec3::new(70.0, 10.0, 10.0)), "{:?}", point(&s, "Balance"));
+    run(&mut s, "timeline.rollback", json!({"position": 2}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 20, "corner": [20, 0, 0], "body_name": "Bar", "operation": "new"}));
+    run(&mut s, "solid.combine", json!({"target": "A", "tools": ["Bar", "Weight"], "operation": "join"}));
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+    let (error, warning) = step_notes(&s, "Balance");
+    assert_eq!(error, None);
+    assert!(warning.as_ref().is_some_and(|w| w.contains("`Weight` is part of `A` now")), "{warning:?}");
+    assert!(exactly(point(&s, "Balance"), Vec3::new(60.0, 10.0, 10.0)), "0 to 120 in one body: {:?}", point(&s, "Balance"));
+}
+
+/// #36623: a point made in a component is found and saved in that component's frame, so it goes
+/// with each placement; one made in the root weighs the placements chosen where they stand.
+#[test]
+fn a_point_at_the_center_of_mass_works_in_a_moved_component_and_over_placements() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [100, 0, 0], "body_name": "Block"}));
+    run(&mut s, "construct.point.mass_center", json!({"bodies": ["Block"], "name": "Own"}));
+    assert!(exactly(point(&s, "Own"), Vec3::new(110.0, 10.0, 10.0)), "{:?}", point(&s, "Own"));
+    let own = s.model.state().construct.iter().find(|c| c.name == "Own").map(|c| c.geom.clone()).unwrap();
+    assert!(matches!(own, solidcraft_doc::construct::ConstructGeom::Point(p) if exactly(p, Vec3::new(10.0, 10.0, 10.0))), "{own:?}");
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [200, 0, 0]}));
+    let names: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(names, ["Block", "Block (Part:2)"]);
+    run(&mut s, "construct.point.mass_center", json!({"bodies": names, "name": "Both"}));
+    let both = mass_center(&mut s, json!(names));
+    assert!(exactly(point(&s, "Both"), both), "{:?} {both:?}", point(&s, "Both"));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:2", "translate": [0, 40, 0]}));
+    assert!(exactly(point(&s, "Both"), both + Vec3::new(0.0, 20.0, 0.0)), "one placement moved: {:?}", point(&s, "Both"));
+    // The body's own name and the component's are both in a placement's name.
+    run(&mut s, "body.rename", json!({"body": "Block", "name": "Slab"}));
+    assert_eq!(step_notes(&s, "Both"), (None, None));
+    assert!(exactly(point(&s, "Both"), both + Vec3::new(0.0, 20.0, 0.0)), "renamed: {:?}", point(&s, "Both"));
+    no_errors(&s);
+}
+
+/// #36623: what is no list of bodies is refused and leaves the design as it was.
+#[test]
+fn a_point_at_the_center_of_mass_needs_bodies() {
+    let mut s = balanced_cubes();
+    let before = (*s.doc).clone();
+    for params in [json!({}), json!({"bodies": []}), json!({"bodies": null}), json!({"bodies": [5]}), json!({"bodies": ["A", "Nope"]}), json!({"bodies": {"a": 1}})] {
+        let error = s.execute("construct.point.mass_center", &params).expect_err(&params.to_string()).to_string();
+        assert!(error.contains("bodies") || error.contains("no body `Nope`"), "{params}: {error}");
+        assert_eq!(*s.doc, before, "{params}");
+    }
+    run(&mut s, "surface.unstitch", json!({"body": "A", "faces": [[10, 10, 20]]}));
+    let error = s.execute("construct.point.mass_center", &json!({"bodies": ["A"]})).unwrap_err().to_string();
+    assert!(error.contains("`A` is not weighed: it encloses no volume"), "{error}");
+}
+
 #[test]
 fn point_through_three_planes() {
     let mut s = part();
