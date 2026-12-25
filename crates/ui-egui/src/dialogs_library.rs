@@ -151,6 +151,7 @@ pub(crate) fn local_looks(k: &Ap) -> Vec<crate::dialogs_appearance::Look> {
                 color: look.color,
                 opacity: look.opacity,
                 pbr: look.pbr,
+                emissive: None,
             }),
             _ => None,
         })
@@ -362,6 +363,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inputs: &[
                     k.color = look.color;
                     k.opacity = look.opacity;
                     k.pbr = look.pbr;
+                    k.emissive = None;
                     k.look = Some(look.name.clone());
                     k.preset_id = None;
                     k.remove_override = false;

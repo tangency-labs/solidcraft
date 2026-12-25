@@ -8688,7 +8688,7 @@ fn painted_with_faces_matches_per_body_appearance_resolution() {
     // Component A (owns body 1): named component look.
     doc.appearances
         .components
-        .insert(comp_a, Look { name: "Aluminum - Satin".into(), color: [180, 185, 190], opacity: 1.0, pbr: None, origin: None });
+        .insert(comp_a, Look { name: "Aluminum - Satin".into(), color: [180, 185, 190], opacity: 1.0, pbr: None, emissive: None, origin: None });
     // Body 2 (in comp_b): physical material fallback.
     doc.materials.insert(name2.clone(), "Copper".into());
 

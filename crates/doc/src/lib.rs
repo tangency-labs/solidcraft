@@ -47,6 +47,7 @@ pub mod drafting_profile;
 pub mod drawing;
 pub mod drawing_view;
 mod driven_own;
+pub mod emissive;
 pub mod end_cap;
 pub mod end_plate;
 pub mod end_plate_mating;

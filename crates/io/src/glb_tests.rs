@@ -109,7 +109,7 @@ fn face(doc: &mut Document, body: &str, look: Look) {
 }
 
 fn material() -> GlbMaterial {
-    GlbMaterial { name: "test".into(), color: [128; 3], metallic: 0.0, roughness: 0.5, ior: 1.5, alpha: 1.0, glass: None }
+    GlbMaterial { name: "test".into(), color: [128; 3], metallic: 0.0, roughness: 0.5, ior: 1.5, alpha: 1.0, glass: None, emissive: None }
 }
 
 fn triangle() -> GlbBody {
@@ -623,6 +623,41 @@ fn hostile_ior_is_not_written_as_extension() {
         assert!(doc["materials"][0].get("extensions").is_none(), "ior={ior}");
         assert!(doc.get("extensionsUsed").is_none(), "ior={ior}");
     }
+}
+
+/// A look's glow is the emissive factor: the linear colour, dimmed by a strength below 1. A strength
+/// above 1 keeps the full colour and goes in KHR_materials_emissive_strength. A face can glow alone.
+#[test]
+fn a_glow_is_written_as_the_emissive_factor_and_its_strength() {
+    let glowing = |strength: f64| {
+        let mut look = Look::custom([128, 0, 0], 1.0);
+        look.emissive = solidcraft_doc::emissive::Emissive::new([255, 128, 0], strength).unwrap();
+        look
+    };
+    for (strength, dimmed) in [(0.5, 0.5), (1.0, 1.0), (4.0, 1.0)] {
+        let (mut doc, model) = model(1);
+        doc.appearances.bodies.insert(model.state().bodies[0].name.clone(), glowing(strength));
+        let (doc, _) = parse(&export(&doc, &model));
+        let m = &doc["materials"][0];
+        // sRGB 128 is 0.2158605 in linear light
+        for (at, linear) in [1.0, 0.2158605, 0.0].into_iter().enumerate() {
+            near(m["emissiveFactor"][at].as_f64().unwrap(), linear * dimmed);
+        }
+        if strength > 1.0 {
+            assert_eq!(m["extensions"]["KHR_materials_emissive_strength"]["emissiveStrength"], 4.0);
+            assert_eq!(doc["extensionsUsed"], json!(["KHR_materials_emissive_strength"]));
+        } else {
+            assert!(m.get("extensions").is_none() && doc.get("extensionsUsed").is_none(), "{strength}: {m}");
+        }
+    }
+    let (mut doc, model) = model(1);
+    let body = model.state().bodies[0].name.clone();
+    doc.appearances.bodies.insert(body.clone(), Look::custom([128, 0, 0], 1.0));
+    face(&mut doc, &body, glowing(1.0));
+    let (doc, _) = parse(&export(&doc, &model));
+    let materials = doc["materials"].as_array().unwrap();
+    assert_eq!(materials.iter().filter(|m| m.get("emissiveFactor").is_some()).count(), 1, "{materials:?}");
+    assert_eq!(materials.len(), 2, "{materials:?}");
 }
 
 /// NaN metallic and roughness values are sanitized to finite zero factors.
