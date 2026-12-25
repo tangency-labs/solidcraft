@@ -1,9 +1,9 @@
 //! How a closing dimension spreads when its variables' processes are known.
 
-use cad_geom::correlation::Correlation;
 use cad_geom::process_spread::ProcessKind;
-use cad_geom::spread_sum::{Part, correlated_spread_sum, spread_sum};
+use cad_geom::spread_sum::{Part, spread_sum};
 
+use super::shared_effect::Shared;
 use super::{Closing, ClosingRefusal, Range, Requirement, Variable};
 
 /// The statistical range reaches this many standard deviations to each side of the mean: 99.73 % of
@@ -27,8 +27,11 @@ pub struct ClosingSpread {
     pub all_normal: bool,
     /// The variables without a process.
     pub limits_only: Vec<usize>,
-    /// What each variable with a process adds to the variance, in the equation's order.
+    /// What each variable with a process adds to the variance on its own, in the equation's order.
     pub shares: Vec<VarianceShare>,
+    /// What each shared effect that acts on one of the variables adds, in the study's order. With
+    /// `shares` they add up to 1.
+    pub effect_shares: Vec<EffectShare>,
     /// Without a requirement there is none.
     pub failures: Option<FailureRates>,
 }
@@ -38,9 +41,16 @@ pub struct ClosingSpread {
 pub struct VarianceShare {
     /// The variable's index in the study.
     pub variable: usize,
-    /// All shares add up to 1, or are 0 when nothing varies. From 0 to 1 for a variable that varies
-    /// on its own. What two add together is split evenly between them, so a shared effect can put
-    /// one below 0: it takes back variation the others bring.
+    /// 0 to 1. All shares add up to 1, or are 0 when nothing varies.
+    pub share: f64,
+}
+
+/// A shared effect's part of a closing dimension's variance.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EffectShare {
+    /// The effect's index in the study.
+    pub effect: usize,
+    /// 0 to 1; 0 when it cancels.
     pub share: f64,
 }
 
@@ -61,43 +71,39 @@ impl ClosingSpread {
         closing: &Closing,
         requirement: Option<Requirement>,
         variables: &[Variable],
-        correlation: Option<&Correlation>,
+        shared: &Shared<'_>,
     ) -> Result<Option<Self>, ClosingRefusal> {
-        // One part an influence, or with a correlation one a variable, of which some add nothing.
-        let count = if correlation.is_some() { variables.len() } else { closing.influences.len() };
-        let mut parts = vec![Part::Between { low: 0.0, high: 0.0 }; count];
+        let mut parts = Vec::with_capacity(closing.influences.len());
         let mut varying = Vec::new();
         let mut limits_only = Vec::new();
         let mut all_normal = true;
         for (at, influence) in closing.influences.iter().enumerate() {
-            let at = if correlation.is_some() { influence.variable } else { at };
-            let (Some(variable), Some(part)) = (variables.get(influence.variable), parts.get_mut(at)) else { continue };
+            let Some(variable) = variables.get(influence.variable) else { continue };
             // The variables were checked, so only a number past a double is left to go wrong.
             let Some(spread) = variable.spread().map_err(|_| ClosingRefusal::Overflow)? else {
                 limits_only.push(influence.variable);
-                *part = Part::Between { low: influence.to_min, high: influence.to_max };
+                parts.push(Part::Between { low: influence.to_min, high: influence.to_max });
                 continue;
             };
             let moved = |size: f64| influence.sensitivity * (size - variable.nominal);
             all_normal &= spread.kind == ProcessKind::Normal;
             varying.push((at, influence.variable));
-            *part = Part::Varying {
+            parts.push(Part::Varying {
                 shift: moved(spread.mean),
-                sigma: influence.sensitivity * spread.sigma,
+                sigma: influence.sensitivity * shared.own(influence.variable, spread.sigma),
                 ends: spread.ends.map(|ends| {
                     let (a, b) = (moved(ends.min), moved(ends.max));
                     (a.min(b), a.max(b))
                 }),
-            };
+            });
         }
         if varying.is_empty() {
             return Ok(None);
         }
-        let sum = match correlation {
-            Some(correlation) => correlated_spread_sum(closing.nominal, &parts, correlation, RANGE_SIGMAS),
-            None => spread_sum(closing.nominal, &parts, RANGE_SIGMAS),
-        }
-        .ok_or(ClosingRefusal::Overflow)?;
+        let effects = shared.parts(&closing.influences);
+        let first_effect = parts.len();
+        parts.extend(effects.iter().map(|&(_, sigma)| Part::Varying { shift: 0.0, sigma, ends: None }));
+        let sum = spread_sum(closing.nominal, &parts, RANGE_SIGMAS).ok_or(ClosingRefusal::Overflow)?;
         let failures = requirement.map(|requirement| {
             // Reaching a limit meets it, as in the worst case.
             let room = |limit: f64| closing.rounding + limit.abs() * f64::EPSILON;
@@ -105,13 +111,15 @@ impl ClosingSpread {
             let above = requirement.max.map_or(0.0, |max| sum.above(max + room(max)));
             FailureRates { below, above, outside: (below + above).min(1.0) }
         });
+        let share = |part: usize| sum.shares.get(part).copied().unwrap_or(0.0);
         Ok(Some(Self {
             mean: Range { min: sum.mean_min, max: sum.mean_max },
             sigma: sum.sigma,
             range: Range { min: sum.min, max: sum.max },
             all_normal,
             limits_only,
-            shares: varying.into_iter().map(|(at, variable)| VarianceShare { variable, share: sum.shares.get(at).copied().unwrap_or(0.0) }).collect(),
+            shares: varying.into_iter().map(|(at, variable)| VarianceShare { variable, share: share(at) }).collect(),
+            effect_shares: effects.iter().zip(first_effect..).map(|(&(effect, _), at)| EffectShare { effect, share: share(at) }).collect(),
             failures,
         }))
     }

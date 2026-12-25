@@ -48,7 +48,7 @@ fn tolerance_study_replies_with_its_schema() {
     for i in 0..2 {
         together["variables"][i]["process"] = json!({"kind": "normal"});
     }
-    together["shared_effects"] = json!([{"variables": ["Bore", "Pin"], "correlation": 0.5}]);
+    together["shared_effects"] = json!([{"name": "Setup", "sigma": 0.002, "acts_on": [{"variable": "Bore"}, {"variable": "Pin", "factor": -1}]}]);
     let r = session_at(ParamCheck::Strict).execute("tolerance.study.evaluate", &together).unwrap();
     assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
     let mut misspelt = request(&json!({"min": 0}));

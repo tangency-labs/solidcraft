@@ -15,8 +15,7 @@ pub struct ToleranceSimulationParams {
     pub variables: Vec<StudyVariableInput>,
     /// 1 to 64 dimensions to build in each attempt.
     pub closing_dimensions: Vec<StudyClosingInput>,
-    /// Up to 1024 groups of variables that are drawn together, no pair in two of them. Default: all
-    /// variables are independent.
+    /// What variables vary by together, each drawn once an attempt. Default: nothing.
     #[serde(default)]
     pub shared_effects: Vec<StudySharedEffectInput>,
     /// Attempts to build the assembly. Default: 10000. A very large study takes fewer than 1000000;

@@ -205,8 +205,8 @@ fn a_measured_process_is_used_as_given() {
     assert!(refusal(&p).contains("sigm"));
 }
 
-/// A - B of 0.02 and 0.01 (#36592): 0.022361 mm when independent, 0.017321 mm at 0.5. The worst case
-/// and `satisfied` stay.
+/// Seats of 0.02 and 0.01 with a shared 0.01 (#36592): the difference is 0.017321 mm wide instead of
+/// 0.022361. The effect has a row of its own, and the worst case and `satisfied` stay.
 #[test]
 fn a_shared_effect_changes_the_spread_and_not_the_worst_case() {
     let mut p = gap(0.06, 0.03, json!({"min": 0.35}));
@@ -214,24 +214,40 @@ fn a_shared_effect_changes_the_spread_and_not_the_worst_case() {
     p["variables"][1]["process"] = json!({"kind": "normal", "sigma": 0.01});
     let alone = run(&p);
     near(&alone["closing_dimensions"][0]["spread"]["sigma"], 5e-4_f64.sqrt());
-    p["shared_effects"] = json!([{"variables": ["Insert", " Housing "], "correlation": 0.5}]);
+    let clamping = |sigma: f64| json!([{"name": " Same clamping ", "sigma": sigma, "acts_on": [{"variable": "Housing"}, {"variable": " Insert ", "factor": 1}]}]);
+    p["shared_effects"] = clamping(0.01);
     let mut together = run(&p);
     let spread = &together["closing_dimensions"][0]["spread"];
     near(&spread["sigma"], 3e-4_f64.sqrt());
-    near(&spread["variance_shares"][0]["share"], 1.0);
-    near(&spread["variance_shares"][1]["share"], 0.0);
+    let shares = spread["variance_shares"].as_array().unwrap();
+    assert_eq!(shares.len(), 3);
+    assert_eq!(shares[2], json!({"shared_effect": "Same clamping", "share": 0.0}));
+    near(&shares[0]["share"], 1.0);
     together["closing_dimensions"][0]["spread"] = alone["closing_dimensions"][0]["spread"].clone();
     assert_eq!(together, alone);
 
+    // As a sum: 3e-4 of the housing's own and 4e-4 of the clamping make 7e-4.
+    p["closing_dimensions"][0]["equation"]["terms"][1]["coefficient"] = json!(1);
+    let sum = run(&p);
+    let spread = &sum["closing_dimensions"][0]["spread"];
+    near(&spread["sigma"], 7e-4_f64.sqrt());
+    near(&spread["variance_shares"][0]["share"], 3.0 / 7.0);
+    near(&spread["variance_shares"][2]["share"], 4.0 / 7.0);
+
+    let on = |acts_on: Value| json!([{"name": "Setup", "sigma": 0.001, "acts_on": acts_on}]);
     for (effects, why) in [
-        (json!([{"variables": ["Housing", "Insrt"], "correlation": 0.5}]), "shared_effects[0]: variables[1]: the study has no variable `Insrt`"),
-        (json!([{"variables": ["Housing", "Housing"], "correlation": 0.5}]), "shared_effects[0]: variables[1]: `Housing` is named twice"),
-        (json!([{"variables": ["Housing", "Insert"], "correlation": 2}]), "shared_effects[0]: `correlation` must be from -1 to 1"),
-        (json!(vec![json!({"variables": [], "correlation": 0}); 1025]), "`shared_effects` accepts at most 1024 items"),
+        (
+            clamping(0.011),
+            "shared_effects[0] (`Same clamping`): acts_on[1]: the shared part of `Insert` is larger than its whole spread, which includes it: give the effect a smaller `sigma` or `factor`",
+        ),
+        (on(json!([{"variable": "Insrt"}])), "shared_effects[0] (`Setup`): acts_on[0]: the study has no variable `Insrt`"),
+        (on(json!([])), "shared_effects[0] (`Setup`): `acts_on` must name at least 1 variable"),
+        (on(json!(vec![json!({"variable": "Insert"}); 257])), "shared_effects[0] (`Setup`): `acts_on` accepts at most 256 items"),
+        (json!(vec![json!({"name": "a", "sigma": 0, "acts_on": []}); 257]), "`variables` and `shared_effects` accept at most 256 items together"),
     ] {
         p["shared_effects"] = effects;
         assert_eq!(refusal(&p), why);
     }
-    p["shared_effects"] = json!([{"variables": ["Housing", "Insert"], "corelation": 0.5}]);
-    assert!(refusal(&p).contains("corelation"));
+    p["shared_effects"] = json!([{"name": "Setup", "sigm": 0.5, "acts_on": []}]);
+    assert!(refusal(&p).contains("sigm"));
 }

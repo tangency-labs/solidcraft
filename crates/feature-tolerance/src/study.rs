@@ -23,12 +23,14 @@
 //!   [`variable`] with its own type, held by one new field of [`Variable`] that [`Variable::new`]
 //!   leaves neutral. Callers build variables with `new`, so none of them breaks.
 //! - **A process kind:** a variant of [`Process`] with its [`Spread`].
-//! - **A shared effect** says which variables vary together. Only a [`ClosingSpread`] and a simulation
-//!   read it.
+//! - **A cause that variables share** is a [`SharedEffect`] of the study. Only a [`ClosingSpread`] and a
+//!   simulation read it.
 //! - **A saved record:** the saved type lives in the crate that saves it, with its conversion to a
 //!   [`Study`]. The types here have no serialised form, so they can change without a format change.
 
 use std::collections::BTreeMap;
+
+use shared_effect::Shared;
 
 mod closing;
 pub mod equation;
@@ -45,10 +47,10 @@ pub use closing::{Closing, ClosingDimension, ClosingResult, Influence};
 pub use equation::{Equation, EquationKind, Linear, Term, Unbuilt};
 pub use limits::{Limit, Limits, Range};
 pub use process::{NormalSpread, Process, ProcessRefusal, Shape, Spread};
-pub use refusal::{ClosingRefusal, StudyRefusal, VariableRefusal, row, shown};
+pub use refusal::{ClosingRefusal, NameRefusal, StudyRefusal, VariableRefusal, row, shown};
 pub use requirement::{Cause, Requirement, RequirementRefusal, Violation};
-pub use shared_effect::{MAX_SHARED_EFFECTS, SharedEffect, SharedEffectRefusal};
-pub use spread::{ClosingSpread, FailureRates, RANGE_SIGMAS, VarianceShare};
+pub use shared_effect::{ActsOn, SharedEffect, SharedEffectRefusal};
+pub use spread::{ClosingSpread, EffectShare, FailureRates, RANGE_SIGMAS, VarianceShare};
 pub use variable::Variable;
 
 /// Most variables of one study.
@@ -63,26 +65,20 @@ pub const MAX_NAME: usize = 200;
 pub struct Study {
     pub variables: Vec<Variable>,
     pub closing_dimensions: Vec<ClosingDimension>,
-    /// Which variables vary together. None: all are independent of each other.
+    /// What several variables vary by together. Without any, all are independent of each other.
     pub shared_effects: Vec<SharedEffect>,
 }
 
 /// Checks a study and evaluates every closing dimension, in the order given.
 pub fn evaluate(study: &Study) -> Result<Vec<ClosingResult>, StudyRefusal> {
     check(study)?;
-    let pairs = shared_effect::pairs(study)?;
-    let all: Vec<usize> = (0..study.variables.len()).collect();
-    let correlation = if pairs.is_empty() { None } else { Some(shared_effect::matrix(study, &pairs, &all)?) };
+    let shared = Shared::of(study)?;
     study
         .closing_dimensions
         .iter()
         .enumerate()
         .map(|(index, dimension)| {
-            dimension.evaluate(&study.variables, correlation.as_ref()).map_err(|why| StudyRefusal::Closing {
-                index,
-                name: dimension.name.clone(),
-                why,
-            })
+            dimension.evaluate(&study.variables, &shared).map_err(|why| StudyRefusal::Closing { index, name: dimension.name.clone(), why })
         })
         .collect()
 }

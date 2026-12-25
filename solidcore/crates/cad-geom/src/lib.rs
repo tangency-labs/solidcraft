@@ -13,7 +13,7 @@
 //!
 //! The statistics of parts that vary are here too, on plain numbers: normal probabilities
 //! ([`normal_tail`]), processes and their repeatable draws ([`process_spread`]), values that vary
-//! together ([`correlation`]) and what a count of failures proves ([`failure_limit`]).
+//! together ([`correlation`], [`shared_spread`]) and what a count of failures proves ([`failure_limit`]).
 #![forbid(unsafe_code)]
 
 pub mod aabb2;
@@ -102,6 +102,7 @@ pub mod rolling_circle;
 pub mod round_step;
 pub mod run;
 pub mod scatter;
+pub mod shared_spread;
 pub mod sheet_crossing;
 pub mod simple_region;
 pub mod simple_shape;

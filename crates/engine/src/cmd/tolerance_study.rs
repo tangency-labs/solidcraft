@@ -7,16 +7,15 @@
 //!
 //! A variable may also say how its production spreads (#36588). That adds a `spread` to the reply and
 //! changes nothing about the worst case or `satisfied`. Neither do `shared_effects` (#36592), which say
-//! which variables vary together.
+//! what variables vary by together.
 
 use std::collections::BTreeMap;
 
 use cad_geom::process_spread::ProcessKind;
 use serde_json::Value;
 use solidcraft_feature_tolerance::study::{
-    self, Cause, ClosingDimension, ClosingResult, ClosingSpread, Equation, Limit, Limits, Linear, MAX_CLOSING_DIMENSIONS, MAX_SHARED_EFFECTS,
-    MAX_VARIABLES, NormalSpread, Process, RANGE_SIGMAS, Requirement, Shape, SharedEffect, SharedEffectRefusal, Study, StudyRefusal, Term, Variable,
-    Violation, equation::MAX_TERMS,
+    self, ActsOn, Cause, ClosingDimension, ClosingResult, ClosingSpread, Equation, Limit, Limits, Linear, MAX_CLOSING_DIMENSIONS, MAX_VARIABLES,
+    NormalSpread, Process, RANGE_SIGMAS, Requirement, Shape, SharedEffect, Study, StudyRefusal, Term, Variable, Violation, equation::MAX_TERMS,
 };
 
 use super::CommandSpec;
@@ -51,8 +50,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(
 .contract(&CONTRACT)
 .output(output_schema_for::<ToleranceStudyReply>)
 .params(
-    "variables: [{name, nominal: mm, tolerance?: ±mm | plus?/minus?: mm with sign (default 0), process?: {kind: normal, mean?: mm, sigma?: mm | sigma_level?: number (default 3)} | {kind: bounded, shape?: uniform|triangular, min?: mm, max?: mm} | {kind: limits_only} (default)}] (1..=256), closing_dimensions: [{name, equation: {kind: linear, terms: [{variable: name, coefficient?: +1|-1|number (default 1)}]}, requirement?: {min?: mm, max?: mm}}] (1..=64), shared_effects?: [{variables: [name, name, ...], correlation: -1..=1}], for variables with a normal process that vary together; the worst case stays. Reaching a limit meets it. A variable in several terms is one dimension. Refusals name the row. \
-     → satisfied, closing_dimensions: [{name, nominal, min, max, requirement?, satisfied?, violations: [{limit: min|max, required, actual, by, nominal_outside, causes: [{variable, at: lower|upper, size, shift}]}], contributions: [{variable, sensitivity, to_min, to_max}], spread?: {mean_min, mean_max, sigma, range_sigmas, min, max, all_normal, limits_only, variance_shares: [{variable, share}], failures?: {below_ppm, above_ppm, outside_ppm}}}], processes: [{variable, kind, mean, sigma, min?, max?, from_limits}]",
+    "variables: [{name, nominal: mm, tolerance?: ±mm | plus?/minus?: mm with sign (default 0), process?: {kind: normal, mean?: mm, sigma?: mm | sigma_level?: number (default 3)} | {kind: bounded, shape?: uniform|triangular, min?: mm, max?: mm} | {kind: limits_only} (default)}] (1..=256), closing_dimensions: [{name, equation: {kind: linear, terms: [{variable: name, coefficient?: +1|-1|number (default 1)}]}, requirement?: {min?: mm, max?: mm}}] (1..=64), shared_effects?: [{name, sigma: mm, acts_on: [{variable: name, factor?: number (default 1)}]}], each part of the spread of the variables it acts on, which need a normal process. Reaching a limit meets it. A variable in several terms is one dimension. Refusals name the row. \
+     → satisfied, closing_dimensions: [{name, nominal, min, max, requirement?, satisfied?, violations: [{limit: min|max, required, actual, by, nominal_outside, causes: [{variable, at: lower|upper, size, shift}]}], contributions: [{variable, sensitivity, to_min, to_max}], spread?: {mean_min, mean_max, sigma, range_sigmas, min, max, all_normal, limits_only, variance_shares: [{variable | shared_effect, share}], failures?: {below_ppm, above_ppm, outside_ppm}}}], processes: [{variable, kind, mean, sigma, min?, max?, from_limits}]",
 )];
 
 pub(super) fn refused(why: StudyRefusal) -> EngineError {
@@ -173,8 +172,14 @@ fn violation(v: &Violation, variables: &[Variable]) -> StudyViolation {
     }
 }
 
-fn spread_report(spread: &ClosingSpread, variables: &[Variable]) -> StudySpreadReport {
-    let name = |index: usize| variables.get(index).map(|v| v.name.clone());
+fn spread_report(spread: &ClosingSpread, study: &Study) -> StudySpreadReport {
+    let name = |index: usize| study.variables.get(index).map(|v| v.name.clone());
+    let variables = spread.shares.iter().map(|s| StudyVarianceShare { variable: name(s.variable), shared_effect: None, share: s.share });
+    let effects = spread.effect_shares.iter().map(|s| StudyVarianceShare {
+        variable: None,
+        shared_effect: study.shared_effects.get(s.effect).map(|e| e.name.clone()),
+        share: s.share,
+    });
     StudySpreadReport {
         mean_min: spread.mean.min,
         mean_max: spread.mean.max,
@@ -184,12 +189,13 @@ fn spread_report(spread: &ClosingSpread, variables: &[Variable]) -> StudySpreadR
         max: spread.range.max,
         all_normal: spread.all_normal,
         limits_only: spread.limits_only.iter().filter_map(|&i| name(i)).collect(),
-        variance_shares: spread.shares.iter().filter_map(|s| Some(StudyVarianceShare { variable: name(s.variable)?, share: s.share })).collect(),
+        variance_shares: variables.chain(effects).collect(),
         failures: spread.failures.map(|f| StudyFailures { below_ppm: f.below * PPM, above_ppm: f.above * PPM, outside_ppm: f.outside * PPM }),
     }
 }
 
-fn report(dimension: &ClosingDimension, result: &ClosingResult, variables: &[Variable]) -> StudyClosingReport {
+fn report(dimension: &ClosingDimension, result: &ClosingResult, study: &Study) -> StudyClosingReport {
+    let variables = study.variables.as_slice();
     let ClosingResult { closing, violations, spread } = result;
     StudyClosingReport {
         name: dimension.name.clone(),
@@ -211,7 +217,7 @@ fn report(dimension: &ClosingDimension, result: &ClosingResult, variables: &[Var
                 })
             })
             .collect(),
-        spread: spread.as_ref().map(|s| spread_report(s, variables)),
+        spread: spread.as_ref().map(|s| spread_report(s, study)),
     }
 }
 
@@ -232,29 +238,28 @@ pub(super) fn read_study(variables: &[StudyVariableInput], closing_dimensions: &
     Ok(Study { variables, closing_dimensions, ..Study::default() })
 }
 
-/// The study's variables that vary together, looked up by name.
+/// The study's shared effects, their variables looked up by name.
 pub(super) fn read_shared_effects(inputs: &[StudySharedEffectInput], variables: &[Variable]) -> Result<Vec<SharedEffect>> {
-    if inputs.len() > MAX_SHARED_EFFECTS {
-        return Err(refused(StudyRefusal::TooManySharedEffects));
+    // Before the rows are looked up, as for the variables.
+    if inputs.len() > MAX_VARIABLES {
+        return Err(refused(StudyRefusal::TooManySources));
     }
     let by_name: BTreeMap<&str, usize> = variables.iter().enumerate().map(|(i, v)| (v.name.as_str(), i)).collect();
     let mut effects = Vec::with_capacity(inputs.len());
     for (index, input) in inputs.iter().enumerate() {
-        let mut found = std::collections::BTreeSet::new();
-        let mut members = Vec::new();
-        for (item, name) in input.variables.iter().enumerate() {
-            let name = name.trim();
-            let &variable = by_name.get(name).ok_or_else(|| {
-                bad(READER, format!("shared_effects[{index}]: variables[{item}]: the study has no variable `{}`", study::shown(name)))
-            })?;
-            // Refused here, so that no list grows longer than the study.
-            if !found.insert(variable) {
-                let why = SharedEffectRefusal::NamedTwice { item, name: name.to_string() };
-                return Err(refused(StudyRefusal::SharedEffect { index, why }));
-            }
-            members.push(variable);
+        let name = input.name.trim();
+        let row = study::row("shared_effects", index, name);
+        if input.acts_on.len() > MAX_VARIABLES {
+            return Err(bad(READER, format!("{row}: `acts_on` accepts at most {MAX_VARIABLES} items")));
         }
-        effects.push(SharedEffect { variables: members, correlation: input.correlation });
+        let mut acts_on = Vec::with_capacity(input.acts_on.len());
+        for (i, acts) in input.acts_on.iter().enumerate() {
+            let named = acts.variable.trim();
+            let &variable =
+                by_name.get(named).ok_or_else(|| bad(READER, format!("{row}: acts_on[{i}]: the study has no variable `{}`", study::shown(named))))?;
+            acts_on.push(ActsOn { variable, factor: acts.factor.unwrap_or(1.0) });
+        }
+        effects.push(SharedEffect { name: name.to_string(), sigma: input.sigma, acts_on });
     }
     Ok(effects)
 }
@@ -266,7 +271,7 @@ fn evaluate(_: &mut Session, p: &Value) -> Result<Value> {
     let results = study::evaluate(&study).map_err(refused)?;
     let reply = ToleranceStudyReply {
         satisfied: results.iter().all(|r| r.violations.is_empty()),
-        closing_dimensions: study.closing_dimensions.iter().zip(&results).map(|(d, r)| report(d, r, &study.variables)).collect(),
+        closing_dimensions: study.closing_dimensions.iter().zip(&results).map(|(d, r)| report(d, r, &study)).collect(),
         processes: study.variables.iter().filter_map(process_report).collect(),
         param_warnings: Vec::new(),
     };

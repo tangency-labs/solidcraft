@@ -67,28 +67,36 @@ independent of each other unless `shared_effects` says otherwise.
 
 ## Parts that vary together
 
-Two parts from one batch, or two bores machined in one setup, tend to be off to the same side.
-`shared_effects` lists groups of variables that vary together, with the `correlation` of every two of
-them: 1 always the same way, 0 independent, -1 always opposite ways.
+Two seats machined in one clamping tend to be off to the same side. A shared effect names such a cause,
+its standard deviation in mm and the variables it moves:
 
 ```json
-"shared_effects": [{"variables": ["A", "B"], "correlation": 0.5}]
+"shared_effects": [
+  {"name": "Same clamping", "sigma": 0.01, "acts_on": [{"variable": "Seat A"}, {"variable": "Seat B", "factor": 1}]}
+]
 ```
 
-For A - B with standard deviations of 0.02 and 0.01 mm, σ is 0.022361 mm when the two are independent
-and 0.017321 mm with this correlation: part of the variation cancels. In a sum it adds up instead. Two
-equal spreads with a correlation of 1 cancel completely in a difference and double in a sum.
+The effect is part of the spread given for each variable and not added to it, because a measured spread
+already contains it. For seat A with a σ of 0.02 mm and seat B with 0.01 mm:
 
+| σ of | independent | with the shared 0.01 mm |
+|---|---|---|
+| A - B | 0.0224 mm | 0.0173 mm, the shared part cancels |
+| A + B | 0.0224 mm | 0.0265 mm, the shared part counts twice |
+
+This is the same as a correlation of 0.5. Seats of equal spread that share all of it cancel completely in a
+difference and double in a sum.
+
+- `factor` (default 1) says how strongly the effect moves a variable. A negative one moves it the
+  opposite way.
+- In `variance_shares` the effect has a row of its own, named by `shared_effect`. A variable's row holds
+  what it varies by on its own. All rows are positive and add up to 1.
 - The worst case and `satisfied` stay as they are: each part may still be at its worst limit.
-- Each variable needs a `process` of kind `normal`. Other shapes are refused here, because they would
-  not keep their shape.
-- A pair may be in one group only. A pair in no group is independent.
-- Not every set of correlations can exist: three parts cannot all move against each other. Such a set
-  is refused.
-- `variance_shares` splits what two variables add together evenly between them. A share can then be
-  below 0: that variable takes back variation the others bring.
+- An effect larger than the spread of one of its variables is refused, also when only several effects
+  together are. Each variable needs a `process` of kind `normal`.
+- One dimension that appears twice in a chain is no shared effect: name the same variable in both terms.
 
-`tolerance.study.simulate` takes `shared_effects` too and draws these parts together.
+`tolerance.study.simulate` takes `shared_effects` too and draws each effect once an attempt.
 
 ## Simulating assemblies
 
