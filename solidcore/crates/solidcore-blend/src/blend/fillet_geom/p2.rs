@@ -1669,11 +1669,15 @@ pub(crate) fn corner_section_contact(
 /// faces hold elsewhere. `None` where `vertex` ends neither end of the solver's edge, or the
 /// section is not found.
 ///
-/// The section is solved with a closed face wrapped across its seam ([`SeamDomain::Wrapped`]).
-/// Where the side edge is a seam, the vertex lies on it, and the contact may lie just past it.
-/// Bounded at the seam, the solve found no section in the vertex's plane, let the plane move and
-/// answered with one the faces hold anywhere: on a bored ball the one at the bore's other rim, and
-/// the rail ended there (solidcraft#39297).
+/// Where no section is found in the vertex's plane, it is solved once more with a closed face
+/// wrapped across its seam ([`SeamDomain::Wrapped`]). Where the side edge is a seam, the vertex
+/// lies on it, and the contact may lie just past it. Bounded at the seam, the solve let the plane
+/// move and answered with one the faces hold anywhere: on a bored ball the one at the bore's other
+/// rim, and the rail ended there (solidcraft#39297). But the solve across the seam lets the plane
+/// move too, and can end at the other rim where the bounded one had found nothing. So a section in
+/// the vertex's plane is taken before any other, and of two off it the one nearer the vertex. One off
+/// it that only the solve across the seam found is taken only where it lies nearer the vertex than
+/// the side edge's far end ([`at_this_end`]). Otherwise the end is looked for as without a section.
 ///
 /// # Errors
 ///
@@ -1687,12 +1691,32 @@ fn corner_section_on_side_edge(
     side_edge: EdgeId,
     interval: &Extent1d,
 ) -> Result<Option<CornerGuess>> {
-    let saved = ops.solver().seam_domain;
-    ops.solver_mut().seam_domain = SeamDomain::Wrapped;
-    let contact = corner_section_contact(k, ops, target, vertex, rail_index);
-    // the solver's own flag back, whatever the solve did
-    ops.solver_mut().seam_domain = saved;
-    let Some(contact) = contact? else {
+    let bounded = corner_section_contact(k, ops, target, vertex, rail_index)?;
+    let Some(at) = vertex else {
+        return Ok(None);
+    };
+    let at = vertex::point(target, at)?;
+    let contact = if bounded.is_some_and(|c| c.in_plane) {
+        bounded
+    } else {
+        let saved = ops.solver().seam_domain;
+        ops.solver_mut().seam_domain = SeamDomain::Wrapped;
+        let wrapped = corner_section_contact(k, ops, target, vertex, rail_index);
+        // the solver's own flag back, whatever the solve did
+        ops.solver_mut().seam_domain = saved;
+        // (a failure of this second look leaves what the first found)
+        let wrapped = match wrapped {
+            Err(e) if e.is_cancelled() => return Err(e),
+            found => found.unwrap_or(None),
+        };
+        match (bounded, wrapped) {
+            (_, Some(c)) if c.in_plane => Some(c),
+            (Some(b), Some(c)) if c.point.distance(at) < b.point.distance(at) => Some(c),
+            (None, Some(c)) if at_this_end(k, target, side_edge, interval, c.point, at)? => Some(c),
+            (b, _) => b,
+        }
+    };
+    let Some(contact) = contact else {
         return Ok(None);
     };
     let Some(side_curve) = edge::curve(target, side_edge)? else {
@@ -1715,6 +1739,35 @@ fn corner_section_on_side_edge(
         t,
         in_plane: contact.in_plane,
     }))
+}
+
+/// Whether `p` lies nearer the corner `at` than the end of `side_edge`'s `interval` further from it.
+/// `false` for an edge without a curve.
+///
+/// # Errors
+///
+/// Those of the curve's evaluation.
+fn at_this_end(
+    k: &Kernel,
+    target: &Brep,
+    side_edge: EdgeId,
+    interval: &Extent1d,
+    p: Point3,
+    at: Point3,
+) -> Result<bool> {
+    let Some(curve) = edge::curve(target, side_edge)? else {
+        return Ok(false);
+    };
+    let [a, b] = [
+        curve.evaluate_point(k, interval.min())?,
+        curve.evaluate_point(k, interval.max())?,
+    ];
+    let far = if a.distance(at) > b.distance(at) {
+        a
+    } else {
+        b
+    };
+    Ok(p.distance(at) < p.distance(far))
 }
 
 // ---- sm_SrfSrfIntersection --------------------------------------------------------------

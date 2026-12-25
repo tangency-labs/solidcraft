@@ -3985,6 +3985,25 @@ fn a_chamfer_on_a_bored_ball_builds_beside_the_pole() {
     }
 }
 
+/// #39942 review: a chamfer on a smaller bored ball that `main` builds. The section across the seam lies
+/// at the bore's other rim there, and the chamfer was refused after minutes. Also a little under and over
+/// that size. The volumes are integrated as at [`a_chamfer_on_a_bored_ball_builds_beside_the_pole`].
+#[test]
+fn a_chamfer_on_a_small_bored_ball_ends_on_its_own_rim() {
+    for (size, want) in [(3.388016, 1811.224706), (3.4928, 1804.586986), (3.597584, 1797.755926)] {
+        let mut s = Session::default();
+        let (ball, x, bore) = (8.574256245453345_f64, 3.739809793783272_f64, 4.014762060125784_f64);
+        run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": ball, "operation": "new", "body_name": "P"}));
+        let tool =
+            json!({"base": [x, 0, -2.0 * ball], "radius": bore, "height": 4.0 * ball, "axis": [0, 0, 1], "operation": "cut", "targets": ["P"]});
+        run(&mut s, "solid.cylinder", tool);
+        let top = (ball * ball - x * x - bore * bore).sqrt();
+        run(&mut s, "solid.chamfer", json!({"body": "P", "edges": [[x, bore, top]], "distance": size}));
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 1e-4, "chamfer {size}: {got} against {want}");
+    }
+}
+
 /// #39297's cause on another part: a round along the edge between a cylinder and a leaning flat. The
 /// section at the edge's end touches the cylinder just past its seam, and the round was refused as
 /// larger than the faces allow. The volume is integrated apart from the kernel: at each height the

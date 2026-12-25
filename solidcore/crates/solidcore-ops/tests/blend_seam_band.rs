@@ -1431,13 +1431,30 @@ fn a_small_chamfer_on_a_steep_flat_has_one_size_wherever_the_seam_is() {
 /// give the same digits).
 #[test]
 fn a_chamfer_on_a_bored_ball_ends_on_its_own_rim() {
+    chamfers_on_a_bored_ball(
+        (34.638, 16.3529, 8.7103),
+        -90.0,
+        &[
+            (3.0, 159_615.2099),
+            (5.3, 159_042.2553),
+            (5.622_034_728_324_515, 158_934.1323),
+            (5.64, 158_927.8944),
+            (5.8, 158_871.3755),
+            (6.0, 158_798.2850),
+        ],
+    );
+}
+
+/// The chamfers `sizes`, each with its volume, round the whole upper rim of a bore along z through a
+/// ball about the origin: `(ball, x0, bore)` the ball's radius, the bore's axis's x and its radius,
+/// `seam` where the bore's seam is, in degrees from +x.
+fn chamfers_on_a_bored_ball((ball, x0, bore): (f64, f64, f64), seam: f64, sizes: &[(f64, f64)]) {
     all_fixes();
-    let (ball, x0, bore) = (34.638_f64, 16.3529, 8.7103);
     let whole = {
         let b = make_sphere([0.0; 3], ball).unwrap();
         let tool = seam_at(
             make_cylinder([0.0, 0.0, -2.0 * ball], bore, 4.0 * ball).unwrap(),
-            -90.0,
+            seam,
         );
         tool.transform(&translation([x0, 0.0, 0.0]).unwrap())
             .unwrap();
@@ -1452,14 +1469,7 @@ fn a_chamfer_on_a_bored_ball_ends_on_its_own_rim() {
             rim.push(e);
         }
     }
-    for (size, want) in [
-        (3.0, 159_615.2099),
-        (5.3, 159_042.2553),
-        (5.622_034_728_324_515, 158_934.1323),
-        (5.64, 158_927.8944),
-        (5.8, 158_871.3755),
-        (6.0, 158_798.2850),
-    ] {
+    for &(size, want) in sizes {
         let b = whole.copy().unwrap();
         let got = blended_counts(&b, Blend::Chamfer, size, &rim)
             .unwrap_or_else(|e| panic!("chamfer {size}: {e}"));
@@ -1467,6 +1477,31 @@ fn a_chamfer_on_a_bored_ball_ends_on_its_own_rim() {
             (got.0 - want).abs() < 0.01,
             "chamfer {size}: volume {} against {want}",
             got.0
+        );
+    }
+}
+
+/// solidcraft#39942 review: a chamfer the bounded solve had right. At the rim's vertex on the ball's
+/// seam it finds no section in the vertex's plane and none off it, and the end is found from the
+/// fractions of the side edge. The solve across the seam answers with a section at the bore's lower
+/// rim, 14.3 from the vertex and 3.0 from that rim's own: taken, it was refused after minutes. The volumes
+/// are integrated as at [`a_chamfer_on_a_bored_ball_ends_on_its_own_rim`]. The bore's seam at several
+/// places, as the vertex where this happens is there or on the ball's.
+#[test]
+fn a_chamfer_on_a_bored_ball_does_not_take_the_far_rims_section() {
+    for seam in [0.0, -90.0] {
+        chamfers_on_a_bored_ball(
+            (
+                8.574_256_245_453_345,
+                3.739_809_793_783_272,
+                4.014_762_060_125_784,
+            ),
+            seam,
+            &[
+                (3.388_016, 1811.224_706),
+                (3.4928, 1804.586_986),
+                (3.597_584, 1797.755_926),
+            ],
         );
     }
 }
