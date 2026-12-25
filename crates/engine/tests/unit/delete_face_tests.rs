@@ -170,6 +170,42 @@ fn the_floor_rounds_0_70_0_refused_beside_a_curved_wall_come_off_when_rebuilt() 
     is(&mut opened, want, "rebuilt");
 }
 
+/// #39963: three upright corners of a pocket, or of a boss, rounded, then a smaller round all the
+/// way round the pocket's floor or the boss's top. The three uprights come off together and the
+/// later round stays, mitred at the four sharp corners. At a height where a round of `r` stands `d`
+/// off the walls the section is `(60 - 2 d)(40 - 2 d)`, so the round fills, or takes off,
+/// `200 (1 - pi/4) r^2 - 4 (5/3 - pi/2) r^3`.
+#[test]
+fn three_corner_rounds_come_off_under_a_later_round_all_the_way_round() {
+    let pi = std::f64::consts::PI;
+    let r = 2.32;
+    let round = 200.0 * (1.0 - pi / 4.0) * r * r - 4.0 * (5.0 / 3.0 - pi / 2.0) * r * r * r;
+    for (boss, want) in [(false, 96_000.0 + round), (true, 96_000.0 - round)] {
+        // `uprights`: with the three corner rounds, or never made
+        let part = |uprights: bool| {
+            let mut s = crate::session();
+            let (base, tool, level) = if boss { (10, "join", 30) } else { (30, "cut", 10) };
+            run(&mut s, "solid.box", json!({"length": 80, "width": 60, "height": base, "body_name": "P"}));
+            run(&mut s, "solid.box", json!({"corner": [10, 10, 10], "length": 60, "width": 40, "height": 20, "operation": tool, "targets": ["P"]}));
+            if uprights {
+                run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[70, 10, 20], [10, 10, 20], [10, 50, 20]], "radius": 6.04}));
+            }
+            let along = [[40, 10, level], [40, 50, level], [10, 30, level], [70, 30, level]];
+            run(&mut s, "solid.fillet", json!({"body": "P", "edges": along, "radius": r}));
+            s
+        };
+        let count = faces(&part(false), "P");
+        let mut s = part(true);
+        // Halfway round each upright: 6.04 (1 - 1/sqrt 2) off both walls.
+        let h = 6.04 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+        let picks = [[70.0 - h, 10.0 + h, 20.0], [10.0 + h, 10.0 + h, 20.0], [10.0 + h, 50.0 - h, 20.0]];
+        run(&mut s, "face.delete", json!({"body": "P", "faces": picks}));
+        let v = volume(&mut s, "P");
+        assert!((v - want).abs() < 1e-7 * want, "boss {boss}: {v}, want {want}");
+        assert_eq!(faces(&s, "P"), count, "boss {boss}");
+    }
+}
+
 /// A face whose neighbours can't close the gap is refused, and the design is unchanged.
 #[test]
 fn a_box_face_cannot_be_deleted() {
