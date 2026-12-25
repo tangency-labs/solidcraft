@@ -9,6 +9,7 @@
 //! |----------------------------------------|-------------------------------------------|
 //! | [`OffsetFailure::BlendRailWithoutSupport`], [`OffsetFailure::FollowedBlendIncomplete`] | `SM_ERR_NULL_POINTER` (the face move's) |
 //! | [`OffsetFailure::Collapses`]           | `SM_ERR` (#2350, solidcore-native)        |
+//! | [`OffsetFailure::NarrowerThanWall`]    | `SM_ERR` (solidcore#3772, solidcore-native) |
 //! | [`OffsetFailure::Defect`]              | the site's (`SM_ERR`, or another through `with_status`) |
 //! | [`OffsetFailure::DistanceUnresolved`]  | `SM_ERR_INVALID_INPUT` (solidcore-native) |
 //! | [`OffsetFailure::DraftClosesWall`]     | `SM_ERR` (#20767, solidcore-native)       |
@@ -25,6 +26,7 @@
 //! | [`OffsetFailure::Inconsistent`]        | `SM_ERR_ASSERT_FAILURE`                   |
 //! | [`OffsetFailure::InvalidValue`]        | `SM_ERR_INVALID_INPUT`                    |
 //! | [`OffsetFailure::LoopGapEndsAmbiguous`] | `SM_ERR`                                 |
+//! | [`OffsetFailure::LoopGapOpen`]         | `SM_ERR` (#37063, solidcore-native)       |
 //! | [`OffsetFailure::LoopGapPassLimit`]    | `SM_ERR`                                  |
 //! | [`OffsetFailure::LoopGapUncertified`]  | `SM_ERR` (solidcore-native)               |
 //! | [`OffsetFailure::LoopsCross`]          | `SM_ERR_BAD_INTERSECTIONS` (WR-345)       |
@@ -135,6 +137,17 @@ pub enum OffsetFailure {
         /// A radius of curvature the face attains on the displaced side, or (WR-346, where
         /// no radius is proved) `|distance|`, an upper bound on its least radius.
         radius: f64,
+    },
+    /// Not upstream (solidcore#3772): a plane face of an inset (a ledge or a strip between
+    /// two walls) narrower than the wall, whose offset closes up before it is built (its
+    /// neighbours' offsets meet past it), where the faces beside it could not be mated
+    /// across it. The extended offset's [`Self::Collapses`] for a plane, which has no
+    /// radius of curvature to name.
+    NarrowerThanWall {
+        /// The plane face the wall closes up.
+        face: FaceId,
+        /// The offset distance asked for (signed, as the operation takes it).
+        distance: f64,
     },
     /// Where an offset edge's curve meets a neighbour's offset surface, the curve has no
     /// tangent or the surface no tangent plane: whether the curve passes through the surface
@@ -282,6 +295,9 @@ pub enum OffsetFailure {
     /// changes. Also used for a planar shell opening whose opposing edge-tube rails
     /// meet: each rail advances by the wall thickness, so its largest wall is half
     /// their original separation. The same cylinder may border both rails.
+    /// Also a shell's flat strip between an open face and an inset one that runs backwards
+    /// past the largest wall, where the next inset does not meet the open face either
+    /// (solidcraft#37821).
     /// `largest` is how far the faces could move before the band closes: the
     /// fraction of the move at which its two edges meet, times the move (#19904).
     FaceCloses {
@@ -459,6 +475,21 @@ pub enum OffsetFailure {
         /// The face, of the operation's input, whose offset left the gap, where it comes
         /// from one.
         face: Option<FaceId>,
+    },
+    /// An offset face has a gap in its loops that the straight segment across it does not
+    /// close, as measured: the segment's middle part lies `off` from the face's surface,
+    /// carried on past its edge, and no section of a face at the corner joins the gap's ends
+    /// either. The two faces of the input met at the corner and their offsets do not (#37063).
+    LoopGapOpen {
+        /// The face, of the operation's input, whose offset left the gap, where it comes
+        /// from one.
+        face: Option<FaceId>,
+        /// The face of the input across the edge that stops at the gap, likewise.
+        beside: Option<FaceId>,
+        /// How far the segment lies from the face's surface.
+        off: f64,
+        /// How far it may lie.
+        tolerance: f64,
     },
     /// Loops of the offset of `face` cross in a way the offset does not resolve.
     LoopsCross {
@@ -934,6 +965,17 @@ pub enum Unsoundness {
     /// The body is a manifold solid whose volume's enclosure still holds 0 after its
     /// budget: its sign is not proved.
     VolumeUndecided,
+    /// A face of the body has a parameter domain of no area (a point, or no width in u or
+    /// v): no record of the body is valid, its face's domain an empty interval
+    /// (`cad_values::brep::check_interval`). `surface` names the face's surface kind
+    /// ([`crate::topology::brep::validation::empty_parameters`], solidcraft#35746).
+    FaceWithoutArea {
+        /// The face's surface kind, in words ("cylinder", "plane", ...).
+        surface: &'static str,
+    },
+    /// An edge of the body has an empty parameter interval: no record of the body is valid
+    /// ([`crate::topology::brep::validation::empty_parameters`], solidcraft#35746).
+    EdgeWithoutInterval,
 }
 
 impl Unsoundness {
@@ -949,7 +991,9 @@ impl Unsoundness {
             | Self::VolumeNotPositive
             | Self::VolumeUndecided
             | Self::LoopOrientationUndecided
-            | Self::LoopGapNotClosable => None,
+            | Self::LoopGapNotClosable
+            | Self::FaceWithoutArea { .. }
+            | Self::EdgeWithoutInterval => None,
         }
     }
 }
@@ -982,6 +1026,9 @@ pub enum LoopCrossing {
     LeaveNoWay,
     /// They meet at a vertex of a loop.
     MeetAtLoopVertex,
+    /// A round tangent to the face runs on past the edge another face's move brings in: what
+    /// is left of it there would thin to nothing along its rail.
+    RoundPastEdge,
     /// They run along one another.
     RunAlong,
     /// The face shares an edge with another face.
@@ -1005,6 +1052,7 @@ impl OffsetFailure {
             Self::Folds { face, .. }
             | Self::NotCertified { face, .. }
             | Self::Collapses { face, .. }
+            | Self::NarrowerThanWall { face, .. }
             | Self::WallsMeetAcross { face, .. }
             | Self::SheetFaceVanishes { face, .. }
             | Self::SheetClosedBesideOpen { face }
@@ -1033,6 +1081,7 @@ impl OffsetFailure {
             | Self::BreakthroughWindingUnresolved { face }
             | Self::LoopsCross { face, .. }
             | Self::LoopGapUncertified { face }
+            | Self::LoopGapOpen { face, .. }
             | Self::LoopGapPassLimit { face, .. }
             | Self::LoopGapEndsAmbiguous { face, .. }
             | Self::SplitAtEdgeEnd { face, .. } => face.map(EntityRef::Face),
@@ -1210,6 +1259,7 @@ impl OffsetFailure {
             | Self::BreakthroughWindingUnresolved { .. }
             | Self::BrepNotGiven
             | Self::Collapses { .. }
+            | Self::NarrowerThanWall { .. }
             | Self::CrossingUndecided
             | Self::CurveKindUnsupported { .. }
             | Self::Defect { .. }
@@ -1249,6 +1299,7 @@ impl OffsetFailure {
             | Self::LoopGapEndsAmbiguous { .. }
             | Self::LoopGapPassLimit { .. }
             | Self::LoopGapUncertified { .. }
+            | Self::LoopGapOpen { .. }
             | Self::LoopsCross { .. }
             | Self::LooseTangentEdge { .. }
             | Self::ExtendedCurveOffDomain { .. }
@@ -1320,6 +1371,7 @@ impl OffsetFailure {
             | Self::BreakthroughWindingUnresolved { .. }
             | Self::BrepNotGiven
             | Self::Collapses { .. }
+            | Self::NarrowerThanWall { .. }
             | Self::CrossingUndecided
             | Self::CurveKindUnsupported { .. }
             | Self::DistanceUnresolved { .. }
@@ -1356,8 +1408,8 @@ impl OffsetFailure {
             | Self::GapEndWithoutEdge { .. }
             | Self::InvalidValue(_)
             | Self::LaminaEdgeOtherSide
-            | Self::LocalFaceNotListed
             | Self::LoopGapUncertified { .. }
+            | Self::LoopGapOpen { .. }
             | Self::LoopsCross { .. }
             | Self::LooseTangentEdge { .. }
             | Self::ExtendedCurveOffDomain { .. }
@@ -1407,6 +1459,7 @@ impl OffsetFailure {
             | Self::WallsTouch { .. } => false,
             Self::Defect { .. }
             | Self::Inconsistent(_)
+            | Self::LocalFaceNotListed
             | Self::LoopGapEndsAmbiguous { .. }
             | Self::LoopGapPassLimit { .. }
             | Self::SplitAtEdgeEnd { .. }
@@ -1445,6 +1498,7 @@ impl OffsetFailure {
             Self::BlendSectionNotFound { .. }
             | Self::BreakthroughWindingUnresolved { .. }
             | Self::Collapses { .. }
+            | Self::NarrowerThanWall { .. }
             | Self::CrossingUndecided
             | Self::Defect { .. }
             | Self::DraftClosesWall { .. }
@@ -1463,6 +1517,7 @@ impl OffsetFailure {
             | Self::LoopGapEndsAmbiguous { .. }
             | Self::LoopGapPassLimit { .. }
             | Self::LoopGapUncertified { .. }
+            | Self::LoopGapOpen { .. }
             | Self::LooseTangentEdge { .. }
             | Self::ExtendedCurveOffDomain { .. }
             | Self::MoveCollapses { .. }
@@ -1536,6 +1591,7 @@ impl OffsetFailure {
             | Self::GapEndWithoutEdge { .. }
             | Self::LaminaEdgeOtherSide
             | Self::LoopGapUncertified { .. }
+            | Self::LoopGapOpen { .. }
             | Self::LooseTangentEdge { .. }
             | Self::ExtendedCurveOffDomain { .. }
             | Self::OffsetBaseKindUnsupported { .. }
@@ -1562,8 +1618,10 @@ impl OffsetFailure {
             | Self::SheetNonManifold { .. }
             | Self::SheetClosedBesideOpen { .. }
             | Self::SheetNotJoined { .. }
-            | Self::VertexCurveNotArc => ErrorKind::Unsupported,
+            | Self::VertexCurveNotArc
+            | Self::NotCertified { .. } => ErrorKind::Unsupported,
             Self::Collapses { .. }
+            | Self::NarrowerThanWall { .. }
             | Self::ExtendedFaceCollapses { .. }
             | Self::MoveCollapses { .. }
             | Self::ShellLeavesNoCavity { .. }
@@ -1575,7 +1633,8 @@ impl OffsetFailure {
             | Self::LoopGapEndsAmbiguous { .. }
             | Self::LoopGapPassLimit { .. }
             | Self::SplitAtEdgeEnd { .. }
-            | Self::StageFailed => ErrorKind::StageFailed,
+            | Self::StageFailed
+            | Self::LocalFaceNotListed => ErrorKind::StageFailed,
             Self::BrepNotGiven
             | Self::DistanceUnresolved { .. }
             | Self::EdgeHasNoCurve { .. }
@@ -1595,7 +1654,6 @@ impl OffsetFailure {
             | Self::FaceuseNotGiven
             | Self::FollowedBlendIncomplete
             | Self::InvalidValue(_)
-            | Self::LocalFaceNotListed
             | Self::ShellFaceNotOfBody { .. }
             | Self::ShellHasNoRegion { .. }
             | Self::ShellWallUnresolved { .. }
@@ -1611,10 +1669,9 @@ impl OffsetFailure {
             | Self::GapCornerBlendNotMade { .. }
             | Self::Inconsistent(_)
             | Self::VertexArcsNotOneSphere => ErrorKind::Failed,
-            Self::Folds { .. }
-            | Self::NotCertified { .. }
-            | Self::TubeFolds { .. }
-            | Self::TubeNotCertified { .. } => ErrorKind::OffsetFolds,
+            Self::Folds { .. } | Self::TubeFolds { .. } | Self::TubeNotCertified { .. } => {
+                ErrorKind::OffsetFolds
+            }
             Self::LoopsCross { .. } => ErrorKind::OffsetLoopsCross,
             Self::Missing(_) => ErrorKind::Missing,
             Self::SectionOrderLost { .. } | Self::WallsTouch { .. } => ErrorKind::OffsetWallsTouch,
@@ -1672,6 +1729,10 @@ impl core::fmt::Display for LoopCrossing {
             LoopCrossing::LeaveNoWay => "the loops leave a crossing no way",
             LoopCrossing::MeetAtLoopVertex => "they meet at a loop vertex",
             LoopCrossing::RunAlong => "they run along one another",
+            LoopCrossing::RoundPastEdge => {
+                "a round beside the moved face would run on past its edge; remove the round, move \
+                 the face, then add the round again"
+            }
             LoopCrossing::SharesEdge => "the face shares an edge with another face",
             LoopCrossing::StretchUnclassified => {
                 "a stretch of a loop is neither inside nor outside another loop"
@@ -1722,6 +1783,12 @@ impl core::fmt::Display for Unsoundness {
                 "a gap in a loop of the body built cannot be closed within the tolerances its \
                  certificates allow",
             ),
+            Unsoundness::FaceWithoutArea { surface } => {
+                write!(f, "the body built has a face of no area on a {surface}")
+            }
+            Unsoundness::EdgeWithoutInterval => {
+                f.write_str("the body built has an edge with an empty parameter interval")
+            }
             Unsoundness::ToleranceBeyondBound {
                 entity,
                 tolerance,
@@ -1797,6 +1864,13 @@ impl core::fmt::Display for OffsetFailure {
                  curvature {radius} on that side, which the offset reaches (a round offset by \
                  its radius is a line, not a face; the faces beside it would have to meet \
                  across it, which the offset does not build)",
+                face.index()
+            ),
+            Self::NarrowerThanWall { face, distance } => write!(
+                f,
+                "the offset of face {} by {distance} closes up: the face is a plane narrower \
+                 than the wall, so its offset is empty, and the faces beside it could not be \
+                 mated across it",
                 face.index()
             ),
             Self::WallsMeetAcross {
@@ -1946,6 +2020,17 @@ impl core::fmt::Display for OffsetFailure {
                 f,
                 "{} leaves a gap in its loops, and the straight segment that would bridge \
                  it could not be established within tolerance: the gap stays open",
+                offset_of(face)
+            ),
+            Self::LoopGapOpen {
+                face,
+                off,
+                tolerance,
+                ..
+            } => write!(
+                f,
+                "{} leaves a gap in its loops, and the straight segment across it lies {off} \
+                 from the face's surface, past the tolerance {tolerance}: the gap stays open",
                 offset_of(face)
             ),
             Self::ExactCurveUncut => f.write_str(
@@ -2929,9 +3014,9 @@ mod tests {
             ),
             (
                 O::LocalFaceNotListed,
-                ErrorKind::InvalidInput,
+                ErrorKind::StageFailed,
                 false,
-                false,
+                true,
                 true,
             ),
             (
@@ -2945,6 +3030,18 @@ mod tests {
                 false,
                 true,
                 true,
+            ),
+            (
+                O::LoopGapOpen {
+                    face: None,
+                    beside: None,
+                    off: 2e-3,
+                    tolerance: 1e-3,
+                },
+                ErrorKind::Unsupported,
+                false,
+                false,
+                false,
             ),
             (
                 O::LoopGapPassLimit {
@@ -2996,11 +3093,21 @@ mod tests {
                 true,
             ),
             (
+                O::NarrowerThanWall {
+                    face,
+                    distance: -5.0,
+                },
+                ErrorKind::OffsetCollapses,
+                false,
+                false,
+                false,
+            ),
+            (
                 O::NotCertified {
                     face,
                     distance: 2.0,
                 },
-                ErrorKind::OffsetFolds,
+                ErrorKind::Unsupported,
                 false,
                 false,
                 false,
@@ -3360,6 +3467,7 @@ mod tests {
                 O::BreakthroughWindingUnresolved { .. } => "BreakthroughWindingUnresolved",
                 O::BrepNotGiven => "BrepNotGiven",
                 O::Collapses { .. } => "Collapses",
+                O::NarrowerThanWall { .. } => "NarrowerThanWall",
                 O::CrossingUndecided => "CrossingUndecided",
                 O::CurveKindUnsupported { .. } => "CurveKindUnsupported",
                 O::Defect { .. } => "Defect",
@@ -3400,6 +3508,7 @@ mod tests {
                 O::LaminaEdgeOtherSide => "LaminaEdgeOtherSide",
                 O::LocalFaceNotListed => "LocalFaceNotListed",
                 O::LoopGapEndsAmbiguous { .. } => "LoopGapEndsAmbiguous",
+                O::LoopGapOpen { .. } => "LoopGapOpen",
                 O::LoopGapPassLimit { .. } => "LoopGapPassLimit",
                 O::LoopGapUncertified { .. } => "LoopGapUncertified",
                 O::LoopsCross { .. } => "LoopsCross",
@@ -3735,14 +3844,17 @@ mod tests {
             ),
         ];
         for (cause, status, entity) in samples {
+            // the creator's face list is the executive's own (`build_local`): a defect
+            let defect = matches!(cause, OffsetFailure::LocalFaceNotListed);
             assert!(cause.replaces_upstream_status(), "{cause:?}");
-            assert!(!cause.is_phrase() && !cause.is_defect(), "{cause:?}");
+            assert!(!cause.is_phrase(), "{cause:?}");
+            assert_eq!(cause.is_defect(), defect, "{cause:?}");
             let e = SolidError::offset("offset::op", cause);
             assert_eq!(e.upstream_status(), Some(status), "{cause:?}");
             assert_eq!(super::super::upstream_status(&e), Some(status));
             assert_eq!(e.sm_status(), Some(status), "{cause:?}");
             assert_eq!(e.entity(), entity, "{cause:?}");
-            assert!(!e.is_defect(), "{cause:?}");
+            assert_eq!(e.is_defect(), defect, "{cause:?}");
         }
         // a solidcore-native refusal (#21743) replaced no status: it is not an upstream
         // status, but reports `SM_ERR` to the comparison and names its edge

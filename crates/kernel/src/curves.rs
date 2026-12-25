@@ -292,6 +292,17 @@ pub fn curve_at(curve: &Curve, t: f64, order: CurveOrder) -> Result<Option<Curve
     }
 }
 
+/// `curve`'s point and derivatives up to `order` at the parameter `t`; `None` where it has no
+/// such value there (see [`solidcraft_kernel_api::Curves::curve_derivatives`]).
+pub fn curve_derivatives(curve: &Curve, t: f64, order: usize, below: bool) -> Result<Option<Vec<solidcraft_kernel_api::record::Vec3>>, CurveRefused> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.curve_derivatives(curve, t, order, below),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
+    }
+}
+
 /// What a fit spline of cubic `pieces` certifies against the points `near` its fit points.
 pub fn fit_spline_bounds(pieces: &[[[f64; 3]; 4]], near: &[(usize, [f64; 3])]) -> Result<FitSplineBounds, CurveRefused> {
     match which(OpKind::Curves) {

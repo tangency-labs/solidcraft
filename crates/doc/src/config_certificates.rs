@@ -514,6 +514,22 @@ impl<'a> ExactSketchCurves<'a> {
 }
 
 impl ExactSketchCurves<'_> {
+    /// For each chain, for each of its segments, whether it is a span of the same spline of
+    /// `sketch` as the segment before it, the last coming before the first (the `one_curve` of
+    /// the kernel's sketch split tool). An ellipse's pieces are each their own: the one wall a
+    /// thickened cut would have along it refuses a fillet.
+    pub(crate) fn one_curve(&self, sketch: &solidcraft_sketch::Sketch, chains: &[Vec<Seg2>]) -> Vec<Vec<bool>> {
+        let spline = |id: &String| sketch.curves.iter().any(|c| c.id == *id && matches!(c.kind, solidcraft_sketch::CurveKind::Spline { .. }));
+        chains
+            .iter()
+            .map(|chain| {
+                let ids: Vec<Option<String>> = chain.iter().map(|s| self.find_free_form(s).filter(spline)).collect();
+                let before = ids.iter().cycle().skip(ids.len().saturating_sub(1));
+                ids.iter().zip(before).map(|(id, before)| id.is_some() && id == before).collect()
+            })
+            .collect()
+    }
+
     /// Whether there are any analytic sketch curves for [`Self::find_all_along`] to match.
     pub(crate) fn has_analytic_candidates(&self) -> bool {
         !self.segments.is_empty()
@@ -923,7 +939,8 @@ impl Document {
         // start share their role), the face by another name of its own (`F7:cap:low`), made by the
         // same feature. Only a name that finds this face, with its pieces, on one plane is taken.
         if let Some(info) = names.info.get(index) {
-            candidates.extend(info.synonyms.iter().map(String::as_str).filter(|name| crate::persistent_name::made_by(name) == Some(origin)));
+            let own = |name: &&str| crate::persistent_name::made_by(name) == Some(origin) && !name.contains(crate::eval::SHARED_CAP_ROLE);
+            candidates.extend(info.synonyms.iter().map(String::as_str).filter(own));
         }
         candidates.into_iter().find_map(|name| {
             let target = crate::config::ConfigFaceTarget {
@@ -1286,7 +1303,7 @@ mod tests {
         doc.appearances.faces.push(crate::appearance::FaceLook {
             body: "Block".into(),
             point: Vec3::new(5.0, 5.0, 10.0),
-            look: crate::appearance::Look { name: "Red".into(), color: [255, 0, 0], opacity: 1.0, pbr: None },
+            look: crate::appearance::Look { name: "Red".into(), color: [255, 0, 0], opacity: 1.0, pbr: None, origin: None },
             name: Some("F1:+z".into()),
             strict_name: false,
             certificate: Some(FaceCertificate::Box { axis: 2, high: true }),

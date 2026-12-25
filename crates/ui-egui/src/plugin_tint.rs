@@ -246,7 +246,7 @@ pub(crate) fn panels(ctx: &egui::Context, fills: &[egui::Color32], texture: &mut
     if !any {
         return;
     }
-    let image = egui::ColorImage { size: [width, height], source_size: egui::vec2(width as f32, height as f32), pixels };
+    let image = egui::ColorImage::new([width, height], pixels);
     match texture {
         Some(handle) => handle.set(image, egui::TextureOptions::LINEAR),
         None => *texture = Some(ctx.load_texture("sc_plugin_tint_panels", image, egui::TextureOptions::LINEAR)),

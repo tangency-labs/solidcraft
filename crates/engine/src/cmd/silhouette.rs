@@ -217,7 +217,7 @@ pub(crate) fn camera(p: &Value) -> Result<Camera> {
         Camera { target: Vec3::ZERO, yaw, pitch, distance: 200.0, fov: 0.0, ..Default::default() }
     };
     if !camera.is_valid() || !camera.fov.is_finite() || camera.fov < 0.0 {
-        return Err(bad(CMD, "the camera must be finite with a positive distance"));
+        return Err(bad(CMD, super::browser::camera_problem(&camera)));
     }
     Ok(camera)
 }

@@ -709,6 +709,11 @@ fn is_zero(v: &f64) -> bool {
 }
 
 impl View {
+    /// The saved name used by the Browser, when the view has one.
+    pub fn saved_name(&self) -> Option<&str> {
+        (!self.name.is_empty()).then_some(self.name.as_str())
+    }
+
     /// Its own break map at the resolved scale. Children keep their independent projections.
     pub fn break_map(&self, scale: Scale) -> Result<Option<BreakMap>> {
         let Some(breaks) = &self.breaks else { return Ok(None) };
@@ -1246,6 +1251,35 @@ impl Drawing {
         self.give_letter(id)?;
         let went = lined.iter().zip(before.into_iter().zip(centres(self))).filter(|(_, (b, a))| b != a).map(|(v, _)| *v);
         Ok(std::iter::once(id).chain(went).collect())
+    }
+
+    /// The view `object` sits on, which a move of the view takes it along with: a dimension's, a
+    /// balloon's, a centre mark's, line's or circle's, a GD&T frame's or datum feature's, a note's or
+    /// placed symbol's anchored to a view, and a view's sketch. None for a view and for what is placed
+    /// on the sheet.
+    pub fn view_under(&self, object: u64) -> Option<u64> {
+        self.dimension(object)
+            .map(|d| d.view)
+            .or_else(|| self.balloons.by_id(object).map(|b| b.view))
+            .or_else(|| self.centre_mark(object).map(|m| m.view))
+            .or_else(|| self.centre_line(object).map(|l| l.view))
+            .or_else(|| self.centre_circle(object).map(|c| c.view))
+            .or_else(|| self.feature_frame(object).map(|f| f.view))
+            .or_else(|| self.datum_feature(object).map(|f| f.view))
+            .or_else(|| self.notes.by_id(object).and_then(|n| n.anchor.view()))
+            .or_else(|| self.placed_symbols.by_id(object).and_then(|p| p.anchor.view()))
+            .or_else(|| self.sketches.iter().find(|sketch| sketch.id == object).and_then(|sketch| sketch.owner.view()))
+    }
+
+    /// Whether `object` is one a move never takes by itself, as `drawing.object.move` refuses it: a
+    /// centre mark, line or circle sits on what it marks, and a sketch or a fill moves by editing it.
+    /// One on a view still goes with its view ([`Self::view_under`]).
+    pub fn never_moved_alone(&self, object: u64) -> bool {
+        self.centre_mark(object).is_some()
+            || self.centre_line(object).is_some()
+            || self.centre_circle(object).is_some()
+            || self.sketches.iter().any(|sketch| sketch.id == object)
+            || self.fills.iter().any(|fill| fill.id == object)
     }
 
     /// View `id` placed apart at `to`, and the views lined up with it where they keep their places

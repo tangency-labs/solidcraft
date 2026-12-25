@@ -282,6 +282,39 @@ fn a_manifest_link_outside_the_package_is_refused() {
 }
 
 #[test]
+fn a_table_saved_by_a_spreadsheet_on_a_mac_reads_like_a_plain_one() {
+    let dir = nut_package(Some(MANIFEST.replace("row_from = [\"size\"]\n", "").as_str()));
+    std::fs::create_dir(dir.path().join("tables")).unwrap();
+    std::fs::write(
+        dir.path().join("generator.rhai"),
+        r#"
+        fn resolve(f) {
+            let t = table("sizes", f.size);
+            #{ configuration: t.row, parameters: #{ length: f.length.to_string() + " mm" } }
+        }
+        "#,
+    )
+    .unwrap();
+    // A byte-order mark before the header, and lines that end in a carriage return alone.
+    for text in ["\u{feff}key,row\r\nM6,M6\r\n", "key,row\rM4,M4\rM6,M6\r", "\u{feff}key,row\rM6,M6"] {
+        std::fs::write(dir.path().join("tables/sizes.csv"), text).unwrap();
+        let r = load(&dir).parse("TN-M6-60").unwrap_or_else(|e| panic!("{text:?}: {e:?}"));
+        assert_eq!(r.configuration.as_deref(), Some("M6"), "{text:?}");
+    }
+}
+
+#[test]
+fn hidden_files_beside_the_tables_are_not_read_as_tables() {
+    let dir = nut_package(None);
+    std::fs::create_dir(dir.path().join("tables")).unwrap();
+    std::fs::write(dir.path().join("tables/sizes.csv"), "key,row\nM6,M6\n").unwrap();
+    // The companion file macOS writes on a USB stick or network share, and an editor's lock file.
+    std::fs::write(dir.path().join("tables/._sizes.csv"), [0, 5, 0x16, 7, 0, 2, 0, 0, 0xff]).unwrap();
+    std::fs::write(dir.path().join("tables/.#sizes.csv"), "someone@host.1234").unwrap();
+    assert!(Package::load(dir.path()).is_ok(), "{:?}", Package::load(dir.path()).err());
+}
+
+#[test]
 fn table_directory_read_errors_are_not_treated_as_absent_tables() {
     let dir = nut_package(None);
     assert!(Package::load(dir.path()).is_ok());
@@ -378,4 +411,31 @@ fn a_raw_fallback_preserves_the_scripts_own_refusal_message() {
         assert_eq!(refusal.kind, RefusalKind::Invalid);
         assert_eq!(refusal.message, "Please check the catalog code.");
     }
+}
+
+#[test]
+fn library_generator_roots_are_sorted_and_use_the_newest_release() {
+    let base = tempfile::tempdir().unwrap();
+    let standalone = base.path().join("generators");
+    let libraries = base.path().join("parts-libraries");
+    for relative in ["z-package", "a-package"] {
+        let folder = standalone.join(relative);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("generator.toml"), "").unwrap();
+    }
+    for relative in ["z.library/1.0.0/pkg", "a.library/2.0.0/top/pkg", "a.library/10.0.0/top/pkg", "a.library/.11.partial/pkg"] {
+        let folder = libraries.join(relative);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("generator.toml"), "").unwrap();
+    }
+    let roots = super::installed::roots_in(Some(&standalone), Some(&libraries));
+    assert_eq!(
+        roots,
+        vec![
+            (standalone.join("a-package"), None),
+            (standalone.join("z-package"), None),
+            (libraries.join("a.library/10.0.0/top/pkg"), Some("a.library".into())),
+            (libraries.join("z.library/1.0.0/pkg"), Some("z.library".into())),
+        ]
+    );
 }
