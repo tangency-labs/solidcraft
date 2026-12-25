@@ -31,7 +31,7 @@ use solidcore::{Brep, Result as KernelResult};
 
 use super::{boolean_as_one, finished, result, BooleanOp};
 use crate::body::{Body, Contract, Expect};
-use crate::session::{read_body, run};
+use crate::session::{read_body, read_locked, run};
 use crate::{Error, Result};
 
 /// The faces of each solid of `b`, in the order of its faces. `None` where a face lies between
@@ -190,7 +190,14 @@ pub(super) fn few_at_a_time(
     op: BooleanOp,
     contract: Contract,
 ) -> Result<Option<Option<Body>>> {
-    let several = |body: &Body| body.solid_count().is_ok_and(|n| n > 1);
+    // every boolean asks this first, so it only counts the regions of material
+    let several = |body: &Body| {
+        !body.is_poisoned()
+            && read_locked(body, |b| {
+                let solids = b.regions().iter().filter(|(_, r)| r.is_void() == 0);
+                solids.take(2).count() > 1
+            })
+    };
     if !several(a) && !several(b) {
         return Ok(None);
     }
