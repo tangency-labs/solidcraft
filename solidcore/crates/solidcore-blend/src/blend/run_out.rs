@@ -4680,11 +4680,7 @@ struct PlannedBand {
 }
 
 /// Maximum axial interval and maximum radial distance of `bounds` relative to `(centre, axis)`.
-fn box_axial_radial(
-    bounds: &crate::geom::extent3d::Extent3d,
-    centre: Point3,
-    axis: Vec3,
-) -> (f64, f64, f64) {
+fn box_axial_radial(bounds: &Extent3d, centre: Point3, axis: Vec3) -> (f64, f64, f64) {
     let lo = bounds.min();
     let hi = bounds.max();
     let mut t_min = f64::INFINITY;
