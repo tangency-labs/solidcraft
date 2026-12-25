@@ -44,7 +44,7 @@ mod tests {
     fn a_share_leads_from_the_statistical_sum_to_the_worst_case() {
         for (share, want) in [(0.0, 0.5), (0.5, 0.6), (1.0, 0.7)] {
             let [a, b] = [0.3, 0.4].map(|t| split(t, share).unwrap());
-            let sum = a.mean + b.mean + a.spread.hypot(b.spread);
+            let sum = a.mean + b.mean + (a.spread * a.spread + b.spread * b.spread).sqrt();
             assert!((sum - want).abs() < 1e-15, "{share}: {sum}");
         }
         for share in [-0.1, 1.1, f64::NAN] {

@@ -1,7 +1,7 @@
 //! A repeatable simulation of a study: draws parts from their processes, builds every closing
 //! dimension from them and counts how the attempts end.
 //!
-//! A draw depends on the seed, the variable's [draw number](super::Variable::draw_column) and the attempt's
+//! A draw depends on the seed, the variable's [draw number](super::Variable::draw_number) and the attempt's
 //! number only. Splitting the attempts into other batches, reordering the variables or adding one
 //! changes no part that is drawn, so two cases can be compared on the same parts.
 
@@ -13,7 +13,7 @@ pub use cad_geom::trial_counts::{FailureLimits, RateRange, TrialCounts};
 use thiserror::Error;
 
 use super::shared_effect::Shared;
-use super::{Closing, EquationKind, Limit, Range, Requirement, Spread, Study, StudyRefusal, Unbuilt, row};
+use super::{Closing, EquationKind, Limit, Range, Requirement, Spread, Study, StudyRefusal, Unbuilt, effect, row};
 
 /// Attempts of a run that does not say.
 pub const DEFAULT_TRIALS: u64 = 10_000;
@@ -33,6 +33,12 @@ const MAX_STEPS: u64 = 2_000_000_000;
 const MAX_VALUES: u64 = 8_000_000;
 /// Steps one draw takes.
 const DRAW_STEPS: u64 = 20;
+
+/// The draw number made from an id or a name (FNV-1a), so that a variable's place never matters.
+#[must_use]
+pub fn draw_number(id: &str) -> u32 {
+    id.bytes().fold(0x811C_9DC5, |hash: u32, byte| (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193))
+}
 
 /// What to simulate.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -63,16 +69,16 @@ pub enum SimulationRefusal {
     TooMuchWork { most: u64 },
     #[error("`confidence` must be at least 0.5 and at most 0.999999")]
     Confidence,
-    #[error("{}: draws the same random values as variables[{first}]: give one of them another `draw_number`", row("variables", *.index, .name))]
+    #[error("{}: draws the same random values as row {}: give one of them another `draw_number`", row(*.index, .name), .first + 1)]
     SharedDraws { index: usize, name: String, first: usize },
-    #[error("{}: draws the same random values as {list}[{first}]: give it another `name`", row("shared_effects", *.index, .name))]
-    EffectDraws { index: usize, name: String, list: &'static str, first: usize },
+    #[error("{}: draws the same random values as {other}: give it another `name`", effect(*.index, .name))]
+    EffectDraws { index: usize, name: String, other: String },
     /// It has no result, however far it got.
     #[error("cancelled")]
     Cancelled,
-    #[error("{}: only its limits are known, so no parts can be drawn: give it another `process`", row("variables", *.index, .name))]
+    #[error("{}: only its limits are known, so no parts can be drawn: give it another `process`", row(*.index, .name))]
     NoProcess { index: usize, name: String },
-    #[error("{}: nobody knows how often its mean is where in its drift, so no parts can be drawn: leave the drift out and give a `mean_offset` to try", row("variables", *.index, .name))]
+    #[error("{}: nobody knows how often its mean is where in its drift, so no parts can be drawn: leave the drift out and give a `mean_offset` to try", row(*.index, .name))]
     Drifts { index: usize, name: String },
 }
 
@@ -187,7 +193,7 @@ fn drawn(study: &Study, closings: &[Closing]) -> Result<Vec<Drawn>, SimulationRe
         if spread.drift > 0.0 {
             return Err(SimulationRefusal::Drifts { index, name: name() });
         }
-        let column = variable.draw_column();
+        let column = variable.draw_number.unwrap_or_else(|| draw_number(&variable.name));
         if let Some(first) = columns.insert(column, index) {
             return Err(SimulationRefusal::SharedDraws { index, name: name(), first });
         }
@@ -207,17 +213,19 @@ struct Cause {
 /// The shared effects that act on a drawn variable.
 fn causes(study: &Study, drawn: &[Drawn]) -> Result<Vec<Cause>, SimulationRefusal> {
     let used: BTreeSet<usize> = drawn.iter().map(|d| d.variable).collect();
-    let mut columns: BTreeMap<u32, (&str, usize)> = drawn.iter().map(|d| (d.column, ("variables", d.variable))).collect();
+    // Who draws from each column, as messages name it.
+    let name = |index: usize| study.variables.get(index).map_or("", |v| v.name.as_str());
+    let mut columns: BTreeMap<u32, String> = drawn.iter().map(|d| (d.column, row(d.variable, name(d.variable)))).collect();
     let mut causes = Vec::new();
-    for (index, effect) in study.shared_effects.iter().enumerate() {
-        let acts = effect.acts_on.iter().filter(|a| used.contains(&a.variable));
-        let moves: Vec<_> = acts.map(|a| (a.variable, a.factor * effect.std_dev)).collect();
+    for (index, shared) in study.shared_effects.iter().enumerate() {
+        let acts = shared.acts_on.iter().filter(|a| used.contains(&a.variable));
+        let moves: Vec<_> = acts.map(|a| (a.variable, a.factor * shared.std_dev)).collect();
         if moves.is_empty() {
             continue;
         }
-        let column = effect.draw_column();
-        if let Some((list, first)) = columns.insert(column, ("shared_effects", index)) {
-            return Err(SimulationRefusal::EffectDraws { index, name: effect.name.clone(), list, first });
+        let column = shared.draw_number();
+        if let Some(other) = columns.insert(column, effect(index, &shared.name)) {
+            return Err(SimulationRefusal::EffectDraws { index, name: shared.name.clone(), other });
         }
         causes.push(Cause { column, moves });
     }

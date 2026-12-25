@@ -19,7 +19,7 @@ fn gap(drifts: [Drift; 2]) -> Study {
         variables: vec![made("Housing", 30.0, 0.3, housing), made("Insert", 29.6, 0.4, insert)],
         closing_dimensions: vec![ClosingDimension {
             name: "Gap".into(),
-            equation: Equation::Linear(Linear { terms }),
+            equation: Equation::Linear(Linear { terms, constant: 0.0 }),
             requirement: Some(Requirement { min: Some(0.0), max: Some(1.0) }),
         }],
         ..Study::default()
@@ -126,17 +126,17 @@ fn numbers_out_of_range_are_refused() {
         (Drift::Share(1.1), "`shift_share` must be from 0 to 1"),
         (Drift::Share(f64::NAN), "`shift_share` must be from 0 to 1"),
     ] {
-        assert_eq!(said(&gap([drift, Drift::None])), format!("variables[0] (`Housing`): `process`: {why}"));
+        assert_eq!(said(&gap([drift, Drift::None])), format!("row 1 `Housing`: `process`: {why}"));
     }
     let mut study = gap([Drift::None, Drift::Share(0.5)]);
     let known = "`shift_share` divides the limits between drift and spread, so it needs a process assumed from them: give `drift` in mm instead";
     for width in [NormalWidth::StdDev(0.1), NormalWidth::Cp(1.0)] {
         study.variables[1].process = Process::Normal { mean_offset: 0.0, width };
-        assert_eq!(said(&study), format!("variables[1] (`Insert`): `process`: {known}"));
+        assert_eq!(said(&study), format!("row 2 `Insert`: `process`: {known}"));
     }
     for process in [Process::LimitsOnly, Process::FromLimits { shape: Shape::Uniform, sigma_level: 3.0 }] {
         study.variables[1].process = process;
-        assert_eq!(said(&study), "variables[1] (`Insert`): `process`: a drifting mean needs a normal process");
+        assert_eq!(said(&study), "row 2 `Insert`: `process`: a drifting mean needs a normal process");
     }
     for factor in [0.9, 10.1, f64::NAN, f64::INFINITY] {
         let study = Study { planning_factor: Some(factor), ..gap([Drift::None; 2]) };

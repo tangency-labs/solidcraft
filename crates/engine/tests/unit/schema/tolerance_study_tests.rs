@@ -5,60 +5,92 @@ use super::{ToleranceStudyParams, ToleranceStudyReply};
 use crate::schema::tests::{assert_keys, conforms, session_at};
 use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
-fn request(requirement: &Value) -> Value {
-    json!({
-        "variables": [{"name": "Bore", "nominal": 10, "plus": 0.03, "minus": 0}, {"name": "Pin", "nominal": 10, "tolerance": 0.01}],
-        "closing_dimensions": [{
-            "name": "Play",
-            "equation": {"kind": "linear", "terms": [{"variable": "Bore"}, {"variable": "Pin", "coefficient": -1}]},
-            "requirement": requirement
+fn request(limits: &Value, requirement: &Value) -> Value {
+    json!({"definition": {
+        "name": "Pin in bore",
+        "variables": [
+            {"id": "bore", "name": "Bore", "nominal": {"expression": "10 mm"}, "limits": {"deviations": {"lower": "0 mm", "upper": "0.03 mm"}}},
+            {"id": "pin", "nominal": {"expression": "10 mm"}, "limits": limits}
+        ],
+        "measures": [{
+            "id": "play",
+            "equation": {"linear": [{"variable": "bore", "factor": 1}, {"variable": "pin", "factor": -1}], "constant": "0 mm"},
+            "requirement": requirement,
+            "reading": "diametral"
         }]
-    })
+    }})
 }
 
 #[test]
 fn schema_and_the_key_check_agree() {
-    assert_keys(
-        input_schema_for::<ToleranceStudyParams>(),
-        &["closing_dimensions", "default_process", "planning_factor", "shared_effects", "variables"],
-    );
+    assert_keys(input_schema_for::<ToleranceStudyParams>(), &["definition"]);
 }
 
 #[test]
 fn tolerance_study_replies_with_its_schema() {
-    let schema = output_schema_for::<ToleranceStudyReply>();
-    let schema = schema.as_value();
-    for requirement in [json!({"min": 0, "max": 0.03}), json!({"min": -1}), json!(null)] {
-        let r = session_at(ParamCheck::Warn).execute("tolerance.study.evaluate", &request(&requirement)).unwrap();
-        assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
-        assert!(r.get("param_warnings").is_none(), "{r}");
-        session_at(ParamCheck::Strict).execute("tolerance.study.evaluate", &request(&requirement)).unwrap();
+    let (input, output) = (input_schema_for::<ToleranceStudyParams>(), output_schema_for::<ToleranceStudyReply>());
+    let (input, output) = (input.as_value(), output.as_value());
+    for limits in [json!("exact"), json!({"sizes": {"lower": "9.98 mm", "upper": "10.01 mm"}})] {
+        for requirement in [json!({"lower": "0 mm", "upper": "0.03 mm", "target": "0.01 mm"}), json!({"lower": "-1 mm"}), json!(null)] {
+            let p = request(&limits, &requirement);
+            assert!(conforms(input, input, &p), "{p} doesn't match {input}");
+            let r = session_at(ParamCheck::Warn).execute("tolerance.study.evaluate", &p).unwrap();
+            assert!(conforms(output, output, &r), "{r} doesn't match {output}");
+            assert!(r.get("param_warnings").is_none(), "{r}");
+            session_at(ParamCheck::Strict).execute("tolerance.study.evaluate", &p).unwrap();
+        }
     }
-    // Every kind of process, and a spread with and without failure rates.
+}
+
+/// Every kind of process, and a prediction with and without expected failures.
+#[test]
+fn every_process_keeps_to_the_schemas() {
+    let (input, output) = (input_schema_for::<ToleranceStudyParams>(), output_schema_for::<ToleranceStudyReply>());
+    let (input, output) = (input.as_value(), output.as_value());
     for (requirement, process) in [
-        (json!({"min": 0}), json!({"kind": "normal", "std_dev": 0.003})),
-        (json!(null), json!({"kind": "bounded", "shape": "uniform", "lower": 9.99, "upper": 10.01})),
-        (json!({"max": 1}), json!({"kind": "limits_only"})),
+        (json!({"lower": "0 mm"}), json!({"normal": {"std_dev": "0.003 mm", "mean_offset": "1 um"}})),
+        (json!(null), json!({"bounded": {"shape": "uniform", "lower": "9.99 mm", "upper": "10.01 mm"}})),
+        (json!({"upper": "1 mm"}), json!("limits_only")),
+        (json!(null), json!({"from_limits": {"shape": "triangular"}})),
     ] {
-        let mut p = request(&requirement);
-        p["variables"][0]["process"] = process;
-        p["default_process"] = json!({"kind": "from_limits", "sigma_level": 4});
+        let mut p = request(&json!({"deviations": {"lower": "0", "upper": "0.01"}}), &requirement);
+        p["definition"]["variables"][0]["process"] = process;
+        p["definition"]["default_process"] = json!({"normal": {"cp": 1.33}});
+        assert!(conforms(input, input, &p), "{p} doesn't match {input}");
         let r = session_at(ParamCheck::Strict).execute("tolerance.study.evaluate", &p).unwrap();
-        assert!(r["closing_dimensions"][0]["spread"].is_object(), "{r}");
-        assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
+        assert!(r["measures"][0]["prediction"].is_object(), "{r}");
+        assert!(conforms(output, output, &r), "{r} doesn't match {output}");
     }
-    let mut together = request(&json!({"min": 0}));
-    together["shared_effects"] = json!([{"name": "Setup", "std_dev": 0.002, "acts_on": [{"variable": "Bore"}, {"variable": "Pin", "factor": -1}]}]);
-    together["variables"][0]["process"] = json!({"kind": "normal", "std_dev": 0.005, "drift": 0.001});
-    together["variables"][1]["process"] = json!({"kind": "from_limits", "shift_share": 0.25});
-    together["planning_factor"] = json!(1.5);
-    let r = session_at(ParamCheck::Strict).execute("tolerance.study.evaluate", &together).unwrap();
-    assert!(r["closing_dimensions"][0]["planning"].is_object(), "{r}");
-    assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
-    let mut misspelt = request(&json!({"min": 0}));
-    misspelt["unit"] = json!("mm");
-    let r = session_at(ParamCheck::Warn).execute("tolerance.study.evaluate", &misspelt).unwrap();
-    assert!(r["param_warnings"][0].as_str().unwrap().contains("unit"), "{r}");
-    assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
-    assert!(session_at(ParamCheck::Strict).execute("tolerance.study.evaluate", &misspelt).is_err());
+}
+
+#[test]
+fn shared_effects_drift_and_a_planning_factor_keep_to_the_schemas() {
+    let (input, output) = (input_schema_for::<ToleranceStudyParams>(), output_schema_for::<ToleranceStudyReply>());
+    let (input, output) = (input.as_value(), output.as_value());
+    let mut p = request(&json!({"deviations": {"lower": "0", "upper": "0.03"}}), &json!({"lower": "0 mm"}));
+    let acts_on = json!([{"variable": "bore", "factor": 1}, {"variable": "pin", "factor": -0.5}]);
+    p["definition"]["shared_effects"] = json!([{"name": "Setup", "std_dev": "0.002 mm", "acts_on": acts_on}]);
+    p["definition"]["variables"][0]["process"] = json!({"normal": {"std_dev": "0.005 mm", "drift": "1 um"}});
+    p["definition"]["variables"][1]["process"] = json!({"from_limits": {"shift_share": 0.25}});
+    p["definition"]["planning_factor"] = json!(1.5);
+    assert!(conforms(input, input, &p), "{p} doesn't match {input}");
+    let r = session_at(ParamCheck::Strict).execute("tolerance.study.evaluate", &p).unwrap();
+    assert_eq!(r["measures"][0]["prediction"]["variance_shares"][2]["shared_effect"], "Setup");
+    assert!(r["measures"][0]["planning"].is_object(), "{r}");
+    assert!(conforms(output, output, &r), "{r} doesn't match {output}");
+}
+
+/// `inspect.tolerance_stack` ignores a field it does not know unless keys are checked strictly. Here
+/// that would leave a limit unchecked, so it is refused in every mode, at every level.
+#[test]
+fn an_unknown_field_is_refused_in_every_mode() {
+    let base = request(&json!("exact"), &json!({"lower": "0 mm"}));
+    for level in ParamCheck::ALL {
+        for pointer in ["", "/definition", "/definition/variables/0", "/definition/measures/0", "/definition/measures/0/requirement"] {
+            let mut p = base.clone();
+            p.pointer_mut(pointer).unwrap()["max_clearance"] = json!("1 mm");
+            let e = session_at(level).execute("tolerance.study.evaluate", &p).unwrap_err().to_string();
+            assert!(e.contains("max_clearance"), "{pointer}: {e}");
+        }
+    }
 }

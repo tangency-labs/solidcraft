@@ -198,6 +198,7 @@ impl Variable {
     }
 }
 
+/// Halved first, so that large sizes don't overflow.
 fn middle(range: Range) -> f64 {
-    0.5 * (range.min + range.max)
+    0.5 * range.min + 0.5 * range.max
 }

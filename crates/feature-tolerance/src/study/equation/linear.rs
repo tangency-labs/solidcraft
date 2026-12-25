@@ -1,4 +1,4 @@
-//! A closing dimension that is a sum: `coefficient x variable`, added up.
+//! A closing dimension that is a sum: a fixed length and `coefficient x variable`, added up.
 
 use cad_geom::linear_range::{self, Input, linear_range};
 
@@ -17,11 +17,13 @@ pub struct Term {
     pub coefficient: f64,
 }
 
-/// The sum of its terms. A variable in several terms is one dimension of one part, so its
+/// `constant` plus the sum of the terms. A variable in several terms is one dimension of one part, so its
 /// coefficients add up before its limits apply.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Linear {
     pub terms: Vec<Term>,
+    /// A fixed length in mm that varies with nothing.
+    pub constant: f64,
 }
 
 impl EquationKind for Linear {
@@ -30,6 +32,9 @@ impl EquationKind for Linear {
             0 => return Err(ClosingRefusal::NoTerms),
             1..=MAX_TERMS => {}
             _ => return Err(ClosingRefusal::TooManyTerms),
+        }
+        if !self.constant.is_finite() {
+            return Err(ClosingRefusal::Constant);
         }
         for (term, t) in self.terms.iter().enumerate() {
             if t.variable >= variables.len() {
@@ -42,7 +47,7 @@ impl EquationKind for Linear {
         let inputs: Vec<Input> = variables.iter().map(|v| Input { nominal: v.nominal, lower: v.limits.lower, upper: v.limits.upper }).collect();
         let terms: Vec<linear_range::Term> =
             self.terms.iter().map(|t| linear_range::Term { input: t.variable, coefficient: t.coefficient }).collect();
-        let range = linear_range(&inputs, &terms).ok_or(ClosingRefusal::Overflow)?;
+        let range = linear_range(self.constant, &inputs, &terms).ok_or(ClosingRefusal::Overflow)?;
         Ok(Closing {
             nominal: range.nominal,
             range: Range { min: range.min, max: range.max },
@@ -63,7 +68,7 @@ impl EquationKind for Linear {
     /// A sum always has a value, so parts always go together: a gap below 0 is a requirement's to
     /// judge.
     fn value(&self, sizes: &[f64]) -> Result<f64, Unbuilt> {
-        let sum = self.terms.iter().try_fold(0.0, |sum, t| Some(sum + t.coefficient * sizes.get(t.variable)?));
+        let sum = self.terms.iter().try_fold(self.constant, |sum, t| Some(sum + t.coefficient * sizes.get(t.variable)?));
         sum.filter(|value| value.is_finite()).ok_or(Unbuilt::Unsolved)
     }
 

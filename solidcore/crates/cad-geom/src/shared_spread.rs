@@ -56,7 +56,7 @@ mod tests {
         assert_eq!(own[1], 0.0);
         let sum = |sign: f64| {
             let shared = shared_part(0.01, &[(1.0, 1.0), (sign, 1.0)]);
-            own[0].hypot(own[1]).hypot(shared)
+            (own[0] * own[0] + own[1] * own[1] + shared * shared).sqrt()
         };
         assert!((sum(-1.0) - 3e-4_f64.sqrt()).abs() < 1e-16);
         assert!((sum(1.0) - 7e-4_f64.sqrt()).abs() < 1e-16);
