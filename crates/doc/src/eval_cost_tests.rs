@@ -16537,6 +16537,121 @@ fn a_closed_cavity_warning_stays_when_a_larger_cut_takes_every_face_of_the_cavit
     assert!(warning.as_deref().is_some_and(|w| w.contains("leaves a closed cavity inside `")), "{warning:?}");
 }
 
+/// #39695: a Combine whose one tool takes every face of a cavity and whose other tool makes a second
+/// cavity warns of its own, but the first cavity is still closed inside the larger one, so its cut
+/// still says so.
+#[test]
+fn a_closed_cavity_warning_stays_when_a_later_cut_replaces_the_cavity_and_makes_another() {
+    let boxed = |corner: Vec3, size: &str, operation| FeatureKind::Box {
+        corner: point_expr(corner),
+        length: size.into(),
+        width: size.into(),
+        height: size.into(),
+        operation,
+        centred: false,
+        turn: None,
+    };
+    let mut doc = Document::new("grown cavity and another");
+    let block = doc.add_feature(boxed(Vec3::ZERO, "60", Operation::NewBody), Some("Block")).unwrap();
+    let small = doc.add_feature(boxed(Vec3::new(15.0, 25.0, 25.0), "10", Operation::Cut), Some("Small")).unwrap();
+    // 5 to 35 mm in x, round the small cavity, and 45 to 55 mm, apart from it.
+    let large = doc.add_feature(boxed(Vec3::new(5.0, 15.0, 15.0), "30", Operation::NewBody), Some("Large")).unwrap();
+    let other = doc.add_feature(boxed(Vec3::new(45.0, 25.0, 25.0), "10", Operation::NewBody), Some("Other")).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let name = |id: u64| model.state().bodies.iter().find(|b| b.feature == id).unwrap().name.clone();
+    let combine = FeatureKind::Combine {
+        target: name(block).into(),
+        tools: vec![name(large).into(), name(other).into()],
+        tool_features: Vec::new(),
+        operation: Operation::Cut,
+        keep_tools: false,
+        offset: None,
+        offset_edges: OffsetEdges::Sharp,
+        offset_faces: Vec::new(),
+        offset_radius: None,
+        placement: Vec::new(),
+    };
+    let combine = doc.add_feature(combine, Some("Both")).unwrap();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    let state = model.state();
+    assert_eq!((state.bodies.len(), state.bodies[0].body.shell_count()), (1, 3), "two closed cavities");
+    for id in [small, combine] {
+        let warning = model.result(id).unwrap().warning.clone();
+        assert!(warning.as_deref().is_some_and(|w| w.contains("leaves a closed cavity inside `")), "{warning:?}");
+    }
+}
+
+/// #39695: a larger cut that takes every face of one cavity and runs into a second one leaves one
+/// closed cavity with faces of the second: the first is still closed in it, so both cuts say so.
+#[test]
+fn a_closed_cavity_warning_stays_when_the_cavity_becomes_part_of_another() {
+    let boxed = |corner: Vec3, size: &str, operation| FeatureKind::Box {
+        corner: point_expr(corner),
+        length: size.into(),
+        width: size.into(),
+        height: size.into(),
+        operation,
+        centred: false,
+        turn: None,
+    };
+    let mut doc = Document::new("merged cavities");
+    doc.add_feature(boxed(Vec3::ZERO, "60", Operation::NewBody), Some("Block")).unwrap();
+    let first = doc.add_feature(boxed(Vec3::new(15.0, 25.0, 25.0), "10", Operation::Cut), Some("First")).unwrap();
+    let second = doc.add_feature(boxed(Vec3::new(35.0, 25.0, 25.0), "10", Operation::Cut), Some("Second")).unwrap();
+    // 10 to 38 mm in x: past the first (15 to 25), and into the second (35 to 45).
+    doc.add_feature(boxed(Vec3::new(10.0, 20.0, 20.0), "28", Operation::Cut), Some("Large")).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    assert_eq!(model.state().bodies[0].body.shell_count(), 2, "one closed cavity");
+    for id in [first, second] {
+        let warning = model.result(id).unwrap().warning.clone();
+        assert!(warning.as_deref().is_some_and(|w| w.contains("leaves a closed cavity inside `")), "{warning:?}");
+    }
+}
+
+/// #39695: a body with a closed cavity that a later Remove takes out of the design leaves no
+/// warning, in the session and opened again, also from a file that kept only the final state.
+#[test]
+fn a_closed_cavity_warning_ends_with_its_body_also_when_only_the_final_state_was_kept() {
+    let boxed = |corner: Vec3, size: &str, operation| FeatureKind::Box {
+        corner: point_expr(corner),
+        length: size.into(),
+        width: size.into(),
+        height: size.into(),
+        operation,
+        centred: false,
+        turn: None,
+    };
+    let mut doc = Document::new("removed cavity");
+    let block = doc.add_feature(boxed(Vec3::ZERO, "60", Operation::NewBody), Some("Block")).unwrap();
+    let cube = doc.add_feature(boxed(Vec3::new(20.0, 20.0, 20.0), "20", Operation::Cut), Some("Cube")).unwrap();
+    doc.add_feature(boxed(Vec3::new(100.0, 0.0, 0.0), "10", Operation::NewBody), Some("Apart")).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let warning = |m: &Model| m.result(cube).unwrap().warning.clone();
+    let sealed = warning(&model);
+    assert!(sealed.as_deref().is_some_and(|w| w.contains("leaves a closed cavity inside `")), "{sealed:?}");
+    let name = model.state().bodies.iter().find(|b| b.feature == block).unwrap().name.clone();
+    doc.add_feature(FeatureKind::Remove { bodies: vec![name.into()], body_features: Vec::new() }, Some("Remove")).unwrap();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    assert_eq!((model.state().bodies.len(), warning(&model)), (1, None), "in the session");
+
+    let saved = model.saved(&doc).unwrap();
+    let pieces: Vec<Vec<(usize, usize)>> = (0..saved.bodies.len()).map(|i| vec![(i, 1 << 20)]).collect();
+    let (thinned, _, _) = saved.thinned_without(&pieces, 0, &[]).unwrap();
+    assert_eq!(warning(&Model::adopt(&doc, &thinned).unwrap()), None, "opened again");
+    let mut last_only = Model::adopt_final_only(&doc, &thinned).unwrap();
+    assert!(last_only.has_unkept(), "the cut's own state is not there");
+    assert_eq!(warning(&last_only), None, "only the final state taken");
+    doc.marker = Some(3);
+    last_only.evaluate(&doc);
+    assert_eq!(warning(&last_only), sealed, "rolled back before the Remove");
+}
+
 /// Only the note on the body asked for goes; what stands before and after it stays as it was.
 #[test]
 fn a_settled_cavity_note_leaves_the_other_warnings() {
@@ -16547,6 +16662,7 @@ fn a_settled_cavity_note_leaves_the_other_warnings() {
     assert_eq!(super::without_cavity_note(&a, "A"), None);
     assert_eq!(super::without_cavity_note(&format!("first; {a}; {b}; last"), "A"), Some(format!("first; {b}; last")));
     assert_eq!(super::without_cavity_note(&format!("{a}; {b}"), "A"), Some(b.clone()));
+    assert_eq!(super::cavity_note_bodies(&format!("first; {a}; {b}; last")), ["A", "B"]);
     assert_eq!(super::without_cavity_note(&b, "A"), Some(b));
 }
 

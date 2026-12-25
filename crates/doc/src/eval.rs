@@ -16138,10 +16138,16 @@ fn copies_one(doc: &Document, f: &Feature, is: &dyn Fn(&Feature) -> bool, depth:
 
 /// The start and end of the note [`note_cut_cavity`] gives; what the cut took stands between them.
 const CAVITY_NOTE_START: &str = "the cut leaves a closed cavity inside `";
+const CAVITY_NOTE_BODY_END: &str = "` that opens on no face";
 const CAVITY_NOTE_END: &str = " (extend the tool through the face to open it)";
 
 fn cavity_note_start(body: &str) -> String {
-    format!("{CAVITY_NOTE_START}{body}` that opens on no face")
+    format!("{CAVITY_NOTE_START}{body}{CAVITY_NOTE_BODY_END}")
+}
+
+/// The bodies `warning` has a closed cavity note on.
+fn cavity_note_bodies(warning: &str) -> Vec<&str> {
+    warning.split(CAVITY_NOTE_START).skip(1).filter_map(|note| note.split_once(CAVITY_NOTE_BODY_END)).map(|(body, _)| body).collect()
 }
 
 /// `warning` without the closed cavity note on `body`.
@@ -16188,6 +16194,14 @@ fn voids_made(was: &ModelState, now: &ModelBody) -> Vec<std::collections::BTreeS
     made
 }
 
+/// The [`voids_made`] that are surely voids more: none when a void the body had is there no more by
+/// its names, as each one made may be that void with every face of it made anew.
+fn voids_added(was: &ModelState, now: &ModelBody) -> Vec<std::collections::BTreeSet<String>> {
+    let there = void_face_names(now);
+    let mut old = was.bodies.iter().filter(|b| b.name == now.name).flat_map(void_face_names);
+    if old.any(|o| there.iter().all(|void| void.is_disjoint(&o))) { Vec::new() } else { voids_made(was, now) }
+}
+
 impl Model {
     /// Leaves out of each cut's warning the closed cavities that are closed no more in the model as
     /// it is now, because a later feature opened, filled or removed them (#39695). A cavity is
@@ -16228,7 +16242,7 @@ impl Model {
             for &(_, was, r) in &cuts {
                 let Some(was) = was else { continue };
                 for now in r.state.bodies.iter().filter(|b| on(r, b)) {
-                    voids.extend(voids_made(was, now));
+                    voids.extend(voids_added(was, now));
                 }
             }
             voids
@@ -16247,17 +16261,24 @@ impl Model {
             }
             // A closed void that was not there after this cut and that no other cut tells of may be
             // this cavity with every face of it made anew (a larger cut round it, a feature that
-            // keeps no face names), so the cut goes on telling of it.
+            // keeps no face names), so the cut goes on telling of it. So may one that has only some
+            // of its faces from a known void: a larger cut round this cavity that ran into that one.
             let there: Vec<_> = state.bodies.iter().flat_map(void_face_names).collect();
-            closed.iter().all(|c| there.iter().chain(told.get_or_init(told_by_cuts)).any(|known| !known.is_disjoint(c)))
+            closed.iter().all(|c| there.iter().chain(told.get_or_init(told_by_cuts)).any(|known| known.is_superset(c)))
         };
         let mut settled: Vec<(usize, Option<String>)> = Vec::new();
         for &(i, was, r) in &cuts {
-            let state = if r.unkept { &last } else { &r.state };
             let mut left = r.warning.clone();
-            for now in state.bodies.iter().filter(|b| on(r, b)) {
-                if none_closed || was.is_some_and(|was| gone(was, state, now)) {
-                    left = left.and_then(|w| without_cavity_note(&w, &now.name));
+            if none_closed {
+                // (by the note's own words: the body may be gone, and the cut's state not kept)
+                for body in r.warning.as_deref().map(cavity_note_bodies).unwrap_or_default() {
+                    left = left.and_then(|w| without_cavity_note(&w, body));
+                }
+            } else if let Some(was) = was {
+                for now in r.state.bodies.iter().filter(|b| on(r, b)) {
+                    if gone(was, &r.state, now) {
+                        left = left.and_then(|w| without_cavity_note(&w, &now.name));
+                    }
                 }
             }
             if left != r.warning {
