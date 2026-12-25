@@ -31938,13 +31938,15 @@ fn blends_kept_apart(before: &kernel::Body, after: &kernel::Body, copies: &[Vec<
     after.blends_kept_apart_from(before, copies)
 }
 
-/// Whether the `others` copies of a blend that made `all` from `one` each took as much volume as
-/// the first copy, which made `one` from `before`. Copies that differ go one by one; `false` too
-/// where a body has no volume to compare.
+/// Whether the `others` copies of a blend that made `all` from `one` each took as much volume (of
+/// a sheet, which has none, as much area) as the first copy, which made `one` from `before`.
+/// Copies that differ go one by one; `false` too where a body cannot be measured.
 fn copies_take_as_much(before: &kernel::Body, one: &kernel::Body, all: &kernel::Body, others: usize) -> bool {
-    /// The relative accuracy the kernel measures a volume to.
+    /// The relative accuracy the kernel measures to.
     const MEASURED_TO: f64 = 1e-8;
-    let (Some(v0), Some(v1), Some(v)) = (before.volume_at(0.0), one.volume_at(0.0), all.volume_at(0.0)) else { return false };
+    let sheet = before.is_surface();
+    let size = |body: &kernel::Body| kernel::measure_mass(body).ok().map(|m| if sheet { m.area } else { m.volume });
+    let (Some(v0), Some(v1), Some(v)) = (size(before), size(one), size(all)) else { return false };
     ((v1 - v) - (v0 - v1) * others as f64).abs() <= MEASURED_TO * v0.abs()
 }
 
