@@ -590,6 +590,139 @@ fn overlapping_holes_at_a_cutout_open_into_it_in_any_order() {
     }
 }
 
+/// A chain of drills from a cutout's edge is one opening in every order, also when the drill that
+/// joins two of them comes last; a drill apart from them stays a hole of its own.
+#[test]
+fn a_chain_of_holes_at_a_cutout_is_one_opening_in_any_order() {
+    let rect = |x0: f64, y0: f64, x1: f64, y1: f64| Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]);
+    let drill = |x: f64, size: [f64; 2]| KicadDrill { center: [x, 5.0], size, angle: 0.0, plated: false };
+    let round = [1.0, 1.0];
+    // Across the cutout's edge at x = 12, the next one, the one after it, a tall slot across that
+    // one's far side (neither has a corner in the other), and one apart.
+    let chain = [drill(12.2, round), drill(11.4, round), drill(10.6, round), drill(10.0, [0.4, 3.0]), drill(5.0, round)];
+    let mut areas = Vec::new();
+    for order in [[0, 1, 2, 3, 4], [0, 2, 1, 3, 4], [4, 3, 2, 1, 0], [3, 2, 4, 0, 1], [2, 0, 3, 1, 4], [4, 2, 3, 0, 1]] {
+        let drills = order.map(|i| chain[i].clone());
+        let mut notes = Vec::new();
+        let regions = regions_from_loops_noted(vec![rect(0.0, 0.0, 30.0, 10.0), rect(12.0, 3.0, 18.0, 7.0)], Some(&drills), &mut notes);
+        assert!(notes.is_empty(), "{order:?}: {notes:?}");
+        let [board] = regions.as_slice() else { panic!("{order:?}: one board: {regions:?}") };
+        assert_eq!(board.holes.len(), 2, "{order:?}: the opening and the drill apart");
+        areas.push(board.holes.iter().map(|hole| hole.signed_area().abs()).sum::<f64>());
+    }
+    assert!(areas.iter().all(|area| (area - areas[0]).abs() < 1e-6), "{areas:?}");
+}
+
+/// A via or a pad whose drill overlaps a round cutout by 5 µm, less than the chords its edge is
+/// measured with stand off its arc, keeps its barrel out of the cutout.
+#[test]
+fn a_barrel_that_just_overlaps_a_round_cutout_stays_out_of_it() {
+    for step in 0..12 {
+        let angle = 0.02 + f64::from(step) * 0.02;
+        let (x, y) = (15.0 + 3.495 * angle.det_cos(), 5.0 + 3.495 * angle.det_sin());
+        let source = r#"(kicad_pcb (general (thickness 1.6))
+              (gr_rect (start 0 0) (end 30 10) (layer "Edge.Cuts"))
+              (gr_circle (center 15 5) (end 18 5) (layer "Edge.Cuts"))
+              {})"#;
+        let via = format!(r#"(via (at {x} {y}) (size 1.6) (drill 1) (layers "F.Cu" "B.Cu"))"#);
+        let pad = format!(
+            r#"(footprint "Connector:Pin" (layer "F.Cu") (at {x} {y})
+                (pad "1" thru_hole circle (at 0 0) (size 1.6 1.6) (drill 1) (layers "*.Cu" "*.Mask")))"#
+        );
+        for (name, item) in [("Copper vias", via), ("Copper pad barrels", pad)] {
+            let imported = import_copper(&source.replace("{}", &item), KicadHoles::All, KicadCopper::Mesh);
+            let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = &imported.feature.kind else { panic!("expected a mesh import") };
+            let nearest = meshes
+                .iter()
+                .filter(|mesh| mesh.name.starts_with(name))
+                .flat_map(|mesh| mesh.positions.as_chunks::<3>().0.iter())
+                .map(|p| (p[0] - 15.0).det_hypot(p[1] + 5.0))
+                .fold(f64::MAX, f64::min);
+            // A whole tube reaches in to 2.995; the cut one ends on the arc, drawn with chords.
+            assert!(nearest < 4.0 && nearest > 2.998, "{name} at {angle}: {nearest}");
+        }
+    }
+}
+
+/// An island its drills took away whole has no barrel standing where it was, whether one drill
+/// took it or two did together; the barrel on the board's side of the gap is kept.
+#[test]
+fn no_barrel_stands_where_an_island_was_removed() {
+    let rect = |x0: f64, y0: f64, x1: f64, y1: f64| Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]);
+    let drill = |x: f64, d: f64| KicadDrill { center: [x, 5.0], size: [d, d], angle: 0.0, plated: true };
+    let barrels = |island: &Loop2, drills: &[KicadDrill]| -> Vec<Region2> {
+        let loops = vec![rect(0.0, 0.0, 30.0, 10.0), rect(12.0, 1.0, 18.0, 9.0), island.clone()];
+        let cutter = BoardCutter::from_regions(regions_from_loops(loops, None), drills);
+        drills.iter().flat_map(|drill| cutter.barrel(drill, true).unwrap()).collect()
+    };
+    let small = rect(14.0, 4.8, 14.4, 5.2);
+    for x in [14.2, 14.4, 14.45] {
+        assert!(barrels(&small, &[drill(x, 1.0)]).is_empty(), "one drill at {x}");
+    }
+    let wide = rect(14.0, 4.8, 15.2, 5.2);
+    assert!(barrels(&wide, &[drill(14.2, 1.0), drill(15.0, 1.0)]).is_empty(), "two drills");
+    // Half of it is left: that drill's barrel lines the notch.
+    assert!(!barrels(&wide, &[drill(14.2, 1.0)]).is_empty());
+    // Over the gap onto the board, 2.4 mm away, only the board's part is left.
+    let reaching = barrels(&small, &[drill(14.2, 5.0)]);
+    assert!(!reaching.is_empty() && reaching.iter().all(|piece| piece.outer.polyline(1e-3).iter().all(|p| p.x < 12.0 + 1e-6)), "{reaching:?}");
+}
+
+/// A barrel centred in a cutout that cannot be cut to the board is reported, not dropped in
+/// silence as one that reaches no board is.
+#[test]
+fn a_refused_barrel_in_a_cutout_is_not_an_empty_one() {
+    let square = |a: f64| Loop2::polygon(&[Vec2::new(-a, -a), Vec2::new(a, -a), Vec2::new(a, a), Vec2::new(-a, a)]);
+    let drill = |x: f64| KicadDrill { center: [x, 0.0], size: [1.0, 1.0], angle: 0.0, plated: true };
+    let regions = regions_from_loops(vec![square(15.0), square(12.0), overlong_ring(Vec2::new(0.0, 0.0), 8.0)], None);
+    let cutter = BoardCutter::from_regions(regions, &[drill(8.2), drill(10.0)]);
+    assert!(cutter.barrel(&drill(8.2), true).is_none(), "refused");
+    assert!(cutter.barrel(&drill(10.0), true).is_some_and(|pieces| pieces.is_empty()), "in the air");
+}
+
+/// A ring of more segments than the kernel's boolean takes.
+fn overlong_ring(center: Vec2, radius: f64) -> Loop2 {
+    let n = 9000;
+    let points: Vec<Vec2> = (0..n)
+        .map(|i| {
+            let angle = std::f64::consts::TAU * f64::from(i) / f64::from(n);
+            Vec2::new(center.x + radius * angle.det_cos(), center.y + radius * angle.det_sin())
+        })
+        .collect();
+    Loop2::polygon(&points)
+}
+
+/// An earlier hole the kernel cannot join to the opening does not keep a drill from being cut.
+#[test]
+fn a_drill_opens_into_a_cutout_beside_a_hole_that_cannot_be_joined() {
+    let rect = |x0: f64, y0: f64, x1: f64, y1: f64| Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]);
+    let cutout = rect(12.0, 3.0, 18.0, 7.0).reversed();
+    let earlier = overlong_ring(Vec2::new(11.2, 5.0), 0.5).reversed();
+    let region = Region2 { outer: rect(0.0, 0.0, 30.0, 10.0), holes: vec![cutout.clone(), earlier] };
+    let center = Vec2::new(12.0, 5.0);
+    let cut = cut_at_cutouts(&region, &[loop_frame(&cutout)], &Loop2::circle_from(center, 0.5, 0.0), center, 0.52, false);
+    let CutoutCut::Cut { board, cutouts, pieces } = cut else { panic!("the drill's own cut stands") };
+    assert_eq!((board.holes.len(), cutouts, pieces.len()), (2, 1, 0));
+    // The cutout and the half of the drill beside it.
+    let opening = 24.0 + std::f64::consts::PI * 0.125;
+    assert!((board.holes[0].signed_area().abs() - opening).abs() < 1e-6, "{}", board.holes[0].signed_area());
+}
+
+/// A barrel 10 µm clear of an edge the kernel cannot cut at is whole, not left out.
+#[test]
+fn a_barrel_only_near_an_edge_that_cannot_be_cut_stays_whole() {
+    let edge = overlong_ring(Vec2::new(0.0, 0.0), 8.0);
+    let outlines = vec![edge.polyline(CURVE_TOLERANCE).iter().map(|p| [p.x, p.y]).collect::<Vec<_>>()];
+    let drill = |x: f64| KicadDrill { center: [x, 0.0], size: [1.0, 1.0], angle: 0.0, plated: true };
+    let cutter = BoardCutter::from_regions(regions_from_loops(vec![edge], None), &[drill(7.49)]);
+    assert!(cutter.barrel(&drill(7.49), true).is_none(), "the kernel refuses this edge");
+    let whole = cutter.barrel_at(&drill(7.49), &outlines).expect("a whole barrel");
+    assert_eq!(whole.len(), 1);
+    assert_eq!(whole[0].holes.len(), 1, "a tube");
+    // Across the edge it is still reported.
+    assert!(cutter.barrel_at(&drill(7.8), &outlines).is_none());
+}
+
 /// A drill that overlaps a round cutout by 5 µm, less than the chords its edge is measured with
 /// stand off its arc, still opens into it.
 #[test]
