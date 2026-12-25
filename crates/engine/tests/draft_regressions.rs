@@ -83,7 +83,8 @@ fn tapered_extrudes_saved_wrong_by_0_71_0_open_as_saved_and_say_so() {
 #[test]
 fn tapered_keyhole_plates_saved_wrong_open_as_saved_and_say_so() {
     let near = |got: f64, want: f64| (got - want).abs() < 1e-6 * want;
-    for (file, was, right) in [("taper-keyhole-0.72.0.sc", 5_254.554523, 5_286.6377), ("taper-keyhole-turned-0.71.0.sc", 3_148.431345, 3_400.4936)] {
+    for (file, was, right) in [("taper-keyhole-0.72.0.sc", 5_254.554523, 5_286.637_7), ("taper-keyhole-turned-0.71.0.sc", 3_148.431345, 3_400.493_6)]
+    {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
         let mut opened = crate::session();
         opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
