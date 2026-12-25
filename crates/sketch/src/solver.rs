@@ -3265,6 +3265,8 @@ pub fn keep_point_order(stored: &mut ConstraintKind, solved: &ConstraintKind) {
 /// values a step before still reaches them keeping every turn (the linkage family in
 /// `continuation_tests`). `None` when no try reaches the new values keeping every orientation,
 /// when nothing that can be stepped changed, or when the sketch is not solved for the old values.
+/// The steps are only the way there: each of them, the last too, reads the driven angles as
+/// `start` does ([`DrivenReadings`]), not as the step before it left them.
 fn solve_in_steps(start: &Sketch, old: &DrivingValues, analysis: Analysis, budget: &mut Budget) -> Option<(Sketch, SolveReport)> {
     let changed: Vec<(usize, f64, f64)> = start
         .constraints
@@ -3280,6 +3282,7 @@ fn solve_in_steps(start: &Sketch, old: &DrivingValues, analysis: Analysis, budge
     if changed.is_empty() || !changed.iter().all(steppable) || !solved_for(start, old) {
         return None;
     }
+    let readings = DrivenReadings::of(start);
     'tries: for steps in EDIT_STEPS {
         if budget.numeric_exhausted() {
             return None;
@@ -3297,6 +3300,7 @@ fn solve_in_steps(start: &Sketch, old: &DrivingValues, analysis: Analysis, budge
                     c.kind.set_value(if k == steps { new } else { was + (new - was) * t });
                 }
             }
+            readings.restore_angles(&mut at);
             let from: Vec<Option<f64>> = at.constraints.iter().map(|c| values.get(&c.id).copied()).collect();
             let step_analysis = if k == steps { analysis } else { Analysis::StatusOnly };
             let left_before = budget.numeric_left().unwrap_or(0);
