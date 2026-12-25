@@ -1490,3 +1490,33 @@ fn a_cut_face_is_measured_but_is_no_face_of_the_body() {
     h.app.start("solid.shell");
     assert_eq!(refused(&h), Some("cut_face.no_model_face"));
 }
+
+/// Once the pointer was on a cut face, its edges and corners are clicked as a body's are, and
+/// Measure gives the distance between two (#6620): the hole through the block is 16 mm wide.
+#[test]
+fn the_edges_and_corners_of_a_cut_are_clicked_and_measured() {
+    use solidcraft_engine::Sel;
+    let mut h = block_cut_through_its_hole();
+    let borders = |h: &Harness| h.app.cut_faces.offered();
+    for (n, x) in [(1, 11), (2, 49)] {
+        h.step(&json!({"hover": {"world": [x, 20, 12]}})).unwrap();
+        wait(&mut h, "the cut face offers its border", |h| borders(h) == n);
+    }
+    h.step(&json!({"click": {"world": [22, 20, 0]}})).unwrap();
+    assert!(matches!(h.app.session.selection[..], [Sel::CutVertex { point, .. }] if point.dist(cad_values::Vec3::new(22.0, 20.0, 0.0)) < 1e-6));
+    h.step(&json!({"click": {"world": [22, 20, 8]}})).unwrap();
+    assert!(matches!(h.app.session.selection[..], [Sel::CutEdge { .. }]), "{:?}", h.app.session.selection);
+    wait(&mut h, "its length shows", |h| !h.app.quick_measure.lines(&h.app).is_empty());
+    assert_eq!(h.app.quick_measure.lines(&h.app), vec![("Length".to_string(), crate::prefs::show_mm(&h.app, 25.0, 1))]);
+    h.app.session.selection.clear();
+
+    h.app.start("inspect.measure");
+    h.frames(2);
+    h.step(&json!({"click": {"world": [22, 20, 8]}})).unwrap();
+    h.step(&json!({"click": {"world": [38, 20, 0]}})).unwrap();
+    h.frames(2);
+    let d = h.app.dialog.as_ref().expect("Measure");
+    assert!(matches!(d.inputs[0].items[..], [Sel::CutEdge { .. }, Sel::CutVertex { .. }]), "{:?}", d.inputs[0].items);
+    let crate::dialogs::Kind::Measure { result: Some(result), .. } = &d.kind else { panic!("a measurement: {:?}", d.kind) };
+    assert!((result["distance_mm"].as_f64().unwrap_or(f64::NAN) - 16.0).abs() < 1e-6, "{result}");
+}

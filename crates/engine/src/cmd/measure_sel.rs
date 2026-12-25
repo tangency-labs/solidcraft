@@ -684,7 +684,7 @@ pub(crate) fn measured_shape(s: &Session, sel: &Sel) -> Option<(Shape, Vec<Vec3>
 /// (a planar face's normal, a straight edge's direction) and, for an edge, whether it is a line,
 /// a circle, an arc or another curve.
 pub(super) fn resolve(s: &Session, st: &std::sync::Arc<solidcraft_doc::ModelState>, sel: &Sel) -> Option<(Value, Option<Vec3>)> {
-    if matches!(sel, Sel::CutFace { .. }) {
+    if sel.cut().is_some() {
         let mut cuts = StandIns::new(st.clone());
         let face = cuts.stand_in(s, sel.clone()).ok()?;
         return resolve(s, &cuts.world(), &face);
@@ -1201,7 +1201,8 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
     }
     let st = s.world_state()?;
     let mut sels = Vec::new();
-    // A section's cut face is measured as the flat sheet it is.
+    // A section's cut face is measured as the flat sheet it is, and its edges and corners as
+    // that sheet's.
     let mut cuts = StandIns::new(st.clone());
     for value in list {
         let sel = match value.get("type").and_then(Value::as_str) {

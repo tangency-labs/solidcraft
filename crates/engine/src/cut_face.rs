@@ -2,7 +2,8 @@
 //! its body: it is one connected region of the section's plane inside the body, found on the
 //! body's exact faces ([`solidcraft_kernel::plane_section_regions`]) and kept to what the
 //! section's other planes keep. [`Sel::CutFace`] names it by its body, the section's plane and the
-//! picked point; what it is measured and drawn as is a flat sheet of that region.
+//! picked point; what it is measured and drawn as is a flat sheet of that region. Its edges
+//! ([`Sel::CutEdge`]) and corners ([`Sel::CutVertex`]) are that sheet's.
 //!
 //! Cutting a body can take a while, so the answer is kept (shared by the session's copies) and
 //! the window asks for it on another thread: [`Session::cut_face_ready`] never cuts,
@@ -77,6 +78,38 @@ impl CutFace {
         })
         .fold(f64::INFINITY, |least, d| least.min(d.unwrap_or(f64::INFINITY)))
     }
+
+    /// The face's corners, in the world: where one piece of its border ends and the next begins.
+    /// A border that is one circle has none.
+    pub fn corners(&self) -> impl Iterator<Item = Vec3> + '_ {
+        let cornered = self.region.loops().filter(|lp| kernel::affine::loop_circle(lp).is_none());
+        cornered.flat_map(|lp| &lp.segs).map(|seg| self.plane.to_world(kernel::affine::segment_point(seg, 0.0)))
+    }
+
+    /// The corner nearest `p`, and how far it is (mm).
+    fn corner_at(&self, p: Vec3) -> Option<(Vec3, f64)> {
+        nearest(self.corners().map(|c| (c, c.dist(p))))
+    }
+
+    /// The edge of the face's sheet nearest `p`, and how far it is (mm).
+    fn edge_at(&self, p: Vec3) -> Option<(usize, f64)> {
+        let sheet = &self.sheet().ok()?.body;
+        let off = |i: usize| kernel::point_closest(p, sheet, kernel::Members::Edges(&[i])).ok().flatten().map(|found| (i, found.distance));
+        nearest((0..sheet.edge_count()).filter_map(off))
+    }
+}
+
+/// The least far of `found`, each with how far it is.
+fn nearest<T>(found: impl Iterator<Item = (T, f64)>) -> Option<(T, f64)> {
+    found.min_by(|a, b| a.1.total_cmp(&b.1))
+}
+
+/// Which part of a cut face a pick names.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Part {
+    Face,
+    Edge,
+    Corner,
 }
 
 /// What a body's cut faces in one plane of the section are found from.
@@ -168,6 +201,7 @@ pub struct CutFaceWork {
     cut: Cut,
     body: String,
     point: Vec3,
+    part: Part,
     cache: Cache,
 }
 
@@ -200,18 +234,31 @@ impl CutFaceWork {
     }
 
     fn nothing_there(&self) -> String {
-        format!("the section doesn't cut `{}` at the picked point", self.body)
+        let Self { body, .. } = self;
+        match self.part {
+            Part::Face => format!("the section doesn't cut `{body}` at the picked point"),
+            Part::Edge => format!("no cut face of `{body}` has an edge at the picked point"),
+            Part::Corner => format!("no cut face of `{body}` has a corner at the picked point"),
+        }
     }
 
-    /// The face that holds the picked point, else the one whose border it is beside: a cut is
-    /// drawn from the display mesh, whose straight pieces run a little past a curved border.
+    /// How far beside a border a pick still means it (mm): a cut is drawn from the display mesh,
+    /// whose straight pieces run a little off a curved border.
+    fn beside(&self) -> f64 {
+        self.cut.body.size() * 0.005 + 1e-3
+    }
+
+    /// The face that holds the picked point, else the one whose border it is beside. For an edge
+    /// or a corner, the face it is on.
     fn pick(&self, faces: &[Arc<CutFace>]) -> Option<Arc<CutFace>> {
-        let beside = self.cut.body.size() * 0.005 + 1e-3;
         let at = |f: &Arc<CutFace>| f.plane.to_local(self.point);
-        faces.iter().find(|f| f.holds(at(f))).cloned().or_else(|| {
-            let near = faces.iter().map(|f| (f.border_distance(at(f)), f)).filter(|(d, _)| *d <= beside);
-            near.min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, f)| f.clone())
-        })
+        let off = |f: &Arc<CutFace>| match self.part {
+            Part::Face | Part::Edge => f.border_distance(at(f)),
+            Part::Corner => f.corner_at(self.point).map_or(f64::INFINITY, |(_, d)| d),
+        };
+        let holding = faces.iter().find(|f| self.part == Part::Face && f.holds(at(f)));
+        let beside = || nearest(faces.iter().map(|f| (f, off(f)))).filter(|(_, d)| *d <= self.beside()).map(|(f, _)| f);
+        holding.or_else(beside).cloned()
     }
 }
 
@@ -233,11 +280,17 @@ fn planes_at(cuts: &[SectionPlane], id: u64, point: Vec3) -> Result<(SectionPlan
 }
 
 impl Session {
-    /// The work of finding a picked cut face ([`Sel::CutFace`]). An error says why it can't be
-    /// one: no such plane on show, no such body, or a body with no exact inside.
+    /// The work of finding a picked cut face, or the one a picked edge or corner is of
+    /// ([`Sel::cut`]). An error says why it can't be one: no such plane on show, no such body, or
+    /// a body with no exact inside.
     pub fn cut_face_work(&self, sel: &Sel) -> Result<CutFaceWork, String> {
-        let Sel::CutFace { body, plane, point } = sel else { return Err("not a cut face".into()) };
-        let (at, others) = planes_at(&self.section_cuts(), *plane, *point)?;
+        let part = match sel {
+            Sel::CutEdge { .. } => Part::Edge,
+            Sel::CutVertex { .. } => Part::Corner,
+            _ => Part::Face,
+        };
+        let Some((body, plane, point)) = sel.cut() else { return Err("not a cut face".into()) };
+        let (at, others) = planes_at(&self.section_cuts(), plane, point)?;
         let state = self.world_state().map_err(|e| e.to_string())?;
         let b = state.body(body).ok_or_else(|| format!("no body `{body}`"))?;
         if b.body.is_mesh() {
@@ -247,7 +300,7 @@ impl Session {
             return Err(format!("`{body}` is an open body: its cut encloses no area"));
         }
         let cut = Cut { body: b.body.clone(), feature: b.feature, at, others };
-        Ok(CutFaceWork { cut, body: body.clone(), point: *point, cache: self.cut_faces.clone() })
+        Ok(CutFaceWork { cut, body: body.to_string(), point, part, cache: self.cut_faces.clone() })
     }
 
     /// A picked cut face, cutting its body when that isn't done yet.
@@ -264,9 +317,11 @@ impl Session {
         }
     }
 
-    /// Whether two picks are of one cut face, as far as that is known without cutting.
+    /// Whether two picks are of one cut face, as far as that is known without cutting. Edges and
+    /// corners are the same where they are picked at the same point.
     pub fn same_cut_face(&self, a: &Sel, b: &Sel) -> bool {
-        a == b || matches!((self.cut_face_ready(a), self.cut_face_ready(b)), (Some(Ok(a)), Some(Ok(b))) if Arc::ptr_eq(&a, &b))
+        let faces = matches!((a, b), (Sel::CutFace { .. }, Sel::CutFace { .. }));
+        a == b || faces && matches!((self.cut_face_ready(a), self.cut_face_ready(b)), (Some(Ok(a)), Some(Ok(b))) if Arc::ptr_eq(&a, &b))
     }
 
     /// Whether a cut face can be picked at `point` on plane `plane` of the section on show.
@@ -282,20 +337,17 @@ impl Session {
     /// Drop the picked cut faces whose plane moved, turned, was hidden or went since `before`,
     /// and those another plane hides now: a pick never points at another cut.
     pub(crate) fn drop_moved_cut_faces(&mut self, before: &SectionState) {
-        if !self.selection.iter().any(|x| matches!(x, Sel::CutFace { .. })) {
+        if !self.selection.iter().any(|x| x.cut().is_some()) {
             return;
         }
         let (old, new) = (section_cuts(&before.planes, &before.slices), self.section_cuts());
         let same = |id: u64| old.iter().filter(|c| c.id == id).eq(new.iter().filter(|c| c.id == id));
-        self.selection.retain(|x| match x {
-            Sel::CutFace { plane, point, .. } => same(*plane) && planes_at(&new, *plane, *point).is_ok(),
-            _ => true,
-        });
+        self.selection.retain(|x| x.cut().is_none_or(|(_, plane, point)| same(plane) && planes_at(&new, plane, point).is_ok()));
     }
 }
 
 /// Cut faces among measured items: each stands in the model as a sheet body of its own, picked by
-/// its one face, so it is measured as any flat face is.
+/// its one face, an edge or a vertex, so it is measured as any flat face, edge or vertex is.
 pub(crate) struct StandIns {
     state: Arc<ModelState>,
     faces: Vec<Arc<CutFace>>,
@@ -306,12 +358,15 @@ impl StandIns {
         StandIns { state, faces: Vec::new() }
     }
 
-    /// `sel`, or the face standing for the cut face it names.
+    /// `sel`, or the face, edge or vertex standing for the cut it names.
     pub(crate) fn stand_in(&mut self, s: &Session, sel: Sel) -> Result<Sel, String> {
-        let Sel::CutFace { point, .. } = &sel else { return Ok(sel) };
+        let Some((body, _, point)) = sel.cut() else { return Ok(sel) };
         let face = s.cut_face(&sel)?;
+        let nothing = |what: &str| format!("the cut face of `{body}` has no {what} there");
         // A name no body can have.
         let name = |i: usize| format!("\u{0}cut face {i}");
+        let edge = matches!(sel, Sel::CutEdge { .. }).then(|| face.edge_at(point).ok_or_else(|| nothing("edge"))).transpose()?;
+        let corner = matches!(sel, Sel::CutVertex { .. }).then(|| face.corner_at(point).ok_or_else(|| nothing("corner"))).transpose()?;
         let at = match self.faces.iter().position(|f| Arc::ptr_eq(f, &face)) {
             Some(at) => at,
             None => {
@@ -322,7 +377,12 @@ impl StandIns {
                 self.faces.len().saturating_sub(1)
             }
         };
-        Ok(Sel::Face { body: name(at), index: 0, point: *point })
+        let body = name(at);
+        Ok(match (edge, corner) {
+            (Some((index, _)), _) => Sel::Edge { body, index, point },
+            (_, Some((point, _))) => Sel::Vertex { body, point },
+            _ => Sel::Face { body, index: 0, point },
+        })
     }
 
     /// The model with the sheets in it.

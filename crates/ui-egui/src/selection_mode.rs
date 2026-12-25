@@ -106,6 +106,8 @@ pub(crate) fn allowed(app: &SolveApp, h: &Hit) -> bool {
         Hit::Face { .. } => mode.whole() || (mode == PickMode::Faces && !off("faces")),
         // A cut face stands for no body, part or feature: only the faces mode picks it.
         Hit::CutFace { .. } => mode == PickMode::Faces && !off("faces"),
+        Hit::CutEdge { .. } => mode == PickMode::Faces && !off("edges"),
+        Hit::CutVertex { .. } => mode == PickMode::Faces && !off("vertices"),
         // Sketch geometry is a sketch's curves, points and profiles only.
         Hit::Plane { .. } | Hit::Axis { .. } | Hit::ConstructionPoint { .. } => mode != PickMode::Sketch,
         Hit::PointCloudPoint { .. } => mode == PickMode::Faces && !off("vertices"),

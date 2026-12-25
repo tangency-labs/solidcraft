@@ -5893,6 +5893,46 @@ fn a_cut_face_is_picked_and_measured() {
     assert!(Arc::ptr_eq(&doc, &s.doc));
 }
 
+/// The edges and corners of a cut face are measured as a body's are (#6620). Cut at Z = 10 the
+/// block shows one face with a round hole, 16π round and 12 mm from the front edge; cut at Y = 20
+/// its two faces have edges 22 mm and 25 mm long, and their inner corners are 16 mm apart.
+#[test]
+fn the_edges_and_corners_of_a_cut_face_are_measured() {
+    use std::f64::consts::PI;
+    let mut s = holed_block();
+    let near = |v: &Value, want: f64| assert!((v.as_f64().unwrap_or(f64::NAN) - want).abs() < 1e-6, "{v} is not {want}");
+    let on = |kind: &str, point: [f64; 3]| serde_json::from_value::<Sel>(json!({"type": kind, "body": "Block", "plane": 1, "point": point})).unwrap();
+    run(&mut s, "inspect.section", json!({"plane": "XY", "at": 10}));
+    let rim = on("cut_edge", [38.0, 20.0, 10.0]);
+    let r = s.measure_items(std::slice::from_ref(&rim));
+    near(&r["radius"], 8.0);
+    near(&r["circumference"], 16.0 * PI);
+    near(&s.measure_items(&[rim.clone(), on("cut_edge", [20.0, 0.0, 10.0])])["distance_mm"], 12.0);
+    // A round border has no corner, and the middle of the face no edge.
+    for wrong in [on("cut_vertex", [38.0, 20.0, 10.0]), on("cut_edge", [10.0, 20.0, 10.0])] {
+        assert!(s.measure_items(std::slice::from_ref(&wrong)).get("error").is_some(), "{wrong:?}");
+    }
+
+    run(&mut s, "inspect.section", json!({"plane": "XZ", "at": 20}));
+    for (at, length) in [([11.0, 20.0, 0.0], 22.0), ([22.0, 20.0, 12.0], 25.0)] {
+        near(&s.measure_items(&[on("cut_edge", at)])["items"][0]["length_mm"], length);
+    }
+    let corners = [on("cut_vertex", [22.0, 20.0, 0.0]), on("cut_vertex", [38.0, 20.0, 0.0])];
+    near(&s.measure_items(&corners)["distance_mm"], 16.0);
+    let r = s.measure_items(&[on("cut_edge", [22.0, 20.0, 12.0]), on("cut_edge", [38.0, 20.0, 12.0])]);
+    near(&r["distance_mm"], 16.0);
+    // With a corner of the body itself.
+    near(&s.measure_items(&[corners[0].clone(), Sel::Vertex { body: "Block".into(), point: Vec3::new(22.0, 0.0, 0.0) }])["distance_mm"], 20.0);
+
+    // They are selected and let go as cut faces are, and are no edge of the body.
+    run(&mut s, "select.set", json!({"items": [on("cut_edge", [11.0, 20.0, 0.0]), corners[0]]}));
+    assert_eq!(s.selection.len(), 2);
+    let e = s.execute("edit.delete", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("belongs to the Section Analysis"), "{e}");
+    run(&mut s, "inspect.section", json!({"hide": 1}));
+    assert!(s.selection.is_empty(), "{:?}", s.selection);
+}
+
 /// Another plane of the section takes its side off a cut face, and a slice has two (#6620). The
 /// face at Y = 20 cut again at X = 10 is 10 x 25 = 250 mm², 70 mm round. The walls of a 10 mm
 /// slice about Y = 20 cut the hole 5 mm off its axis, where it is 2 x sqrt(64 - 25) wide.

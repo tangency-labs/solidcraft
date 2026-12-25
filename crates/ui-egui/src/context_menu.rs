@@ -3871,8 +3871,8 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
     app.menu.opened = Some((at, held));
     app.menu.picked = None;
     let before = app.session.selection.clone();
-    // A section's cut face has the section's own entries, and leaves the selection as it is.
-    let hover = app.viewport.hover.as_ref().filter(|h| !matches!(h, crate::viewport::Hit::CutFace { .. }));
+    // What a section cuts has the section's own entries, and leaves the selection as it is.
+    let hover = app.viewport.hover.as_ref().filter(|h| !h.is_cut());
     app.menu.over_geometry = hover.is_some();
     app.menu.note_at =
         match &app.viewport.hover {

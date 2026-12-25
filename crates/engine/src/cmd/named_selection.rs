@@ -118,7 +118,9 @@ fn selectable(s: &Session, item: &Value) -> std::result::Result<(), String> {
         // Only an object of the drawing open is one `select.set` takes.
         Sel::Drawing { drawing, object } if s.selectable_in_drawing(drawing, object) => Ok(()),
         Sel::Drawing { .. } => Err("an object of a drawing that is not open, or one that drawing does not have".to_string()),
-        Sel::CutFace { .. } => Err("a cut face goes with the section on show, which is not saved with the design".to_string()),
+        Sel::CutFace { .. } | Sel::CutEdge { .. } | Sel::CutVertex { .. } => {
+            Err("a cut face goes with the section on show, which is not saved with the design".to_string())
+        }
         other => match other.body_name() {
             Some(name) if s.world_state().map_err(|e| e.to_string())?.body(name).is_none() => Err(format!("no body `{name}`")),
             _ => Ok(()),
