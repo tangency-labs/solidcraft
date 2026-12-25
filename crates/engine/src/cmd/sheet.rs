@@ -2122,6 +2122,7 @@ fn pocket_json(p: &solidcraft_doc::sheet::SheetPocket, t: f64, summary: bool) ->
         out["outline_shape"] = json!(summary_outline_shape(&p.region.outer)?);
     } else {
         out["outline"] = json!(p.region.outer.polyline(1e-3).iter().map(pt).collect::<Vec<_>>());
+        out["outline_shape"] = json!(loop_shape(&p.region.outer));
         out["cutouts"] = json!(p.region.holes.iter().map(|h| h.polyline(1e-3).iter().map(pt).collect::<Vec<_>>()).collect::<Vec<_>>());
     }
     Ok(out)
