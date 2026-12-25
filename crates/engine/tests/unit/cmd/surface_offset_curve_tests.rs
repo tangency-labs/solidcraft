@@ -1349,7 +1349,7 @@ fn offset_curve_of_a_drawn_line_is_cut_at_its_face_when_told() {
     tangent_sheet(&mut s, &[arc()]);
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "L"}));
-    let line = run(&mut s, "sketch.line", json!({"points": [[15, 2], [15, 8]]}))["curves"][0].clone();
+    let line = run(&mut s, "sketch.line", json!({"points": [[15, -2], [15, -8]]}))["curves"][0].clone();
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "sketch.create3d", json!({"name": "D"}));
     let p = |distance: i32, flip: bool, across: bool| json!({"face": [18, 0, 5], "body": "W", "from": {"sketch": "L", "curve": line}, "distance": distance, "flip": flip, "across_smooth_edges": across});
