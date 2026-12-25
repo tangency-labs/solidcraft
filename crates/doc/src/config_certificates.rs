@@ -396,15 +396,16 @@ pub(crate) struct ExactSketchCurves<'a> {
     /// Each free-form curve's id (ellipses, conics, splines) and its exact segments.
     free_form: Vec<(&'a str, Vec<Seg2>)>,
     /// Whether a line merged into a segment that lies a hair off it is one of the segment's curves
-    /// (#35622): not in a sketch of an older design ([`SolvedSketch::guessed_side_names`]).
+    /// ([`with_merged_lines`](Self::with_merged_lines)).
     chords: bool,
 }
 
 impl<'a> ExactSketchCurves<'a> {
-    /// [`new`](Self::new), without the lines that lie a hair off a segment they are merged into:
-    /// for a place on a curve, as each of them holds only a part of the segment.
-    pub(crate) fn exactly(sketch: &'a SolvedSketch) -> Self {
-        Self { chords: false, ..Self::new(sketch) }
+    /// [`new`](Self::new), with the lines that lie a hair off a segment they are merged into, for
+    /// the sides of an extrusion (#35622): not in a sketch of an older design
+    /// ([`SolvedSketch::guessed_side_names`]).
+    pub(crate) fn with_merged_lines(sketch: &'a SolvedSketch) -> Self {
+        Self { chords: !sketch.guessed_side_names, ..Self::new(sketch) }
     }
 
     /// Prepare only bounded analytic curves, once per certification pass. Point lookup
@@ -412,9 +413,8 @@ impl<'a> ExactSketchCurves<'a> {
     pub(crate) fn new(sketch: &'a SolvedSketch) -> Self {
         let mut segments = Vec::new();
         let mut free_form = Vec::new();
-        let chords = !sketch.guessed_side_names;
         if sketch.sketch.curves.len() > 2000 {
-            return Self { segments, free_form, chords };
+            return Self { segments, free_form, chords: false };
         }
         for (index, curve) in sketch.sketch.curves.iter().enumerate() {
             if !curve.construction
@@ -444,7 +444,7 @@ impl<'a> ExactSketchCurves<'a> {
             };
             segments.push((curve.id.as_str(), curve.link.is_some(), originals));
         }
-        Self { segments, free_form, chords }
+        Self { segments, free_form, chords: false }
     }
 
     /// The one free-form sketch curve (an ellipse, conic or spline) a generated segment is a
@@ -552,8 +552,8 @@ impl ExactSketchCurves<'_> {
     /// curves (the outline of several adjacent profiles extruded together), is drawn on all of
     /// them: the set is exact and fixed by the sketch, so its face is named by it (the first its
     /// name, the others aliases) rather than not at all. A line merged into the segment that lies a
-    /// hair off it is one of them, but in an older design (#35622): the first line that lies on it
-    /// exactly is still the first, and where none does, the line at the segment's middle. Empty when
+    /// hair off it is one of them [where asked for](Self::with_merged_lines): the first line that lies
+    /// on it exactly is still the first, and where none does, the line at the segment's middle. Empty when
     /// it lies on none.
     pub(crate) fn find_all_along(&self, generated: &Seg2) -> Vec<String> {
         // The one line that lies on the segment exactly can hold a part of it only, merged with others.

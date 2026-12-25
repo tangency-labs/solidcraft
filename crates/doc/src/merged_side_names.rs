@@ -158,16 +158,16 @@ fn side_now(doc: &Document, st: &ModelState, feature: u64, was: &SideLine, at: V
     now.map(|(_, name)| name)
 }
 
-/// `name`, a face or an edge of `b` picked at `p`, with a side made from several sketch lines
-/// named by the one of them `p` lies on. Where a change to the sketch later parts the side, the
+/// `name`, a face or an edge of `b`, a body of `st`, picked at `p`, with a side made from several
+/// sketch lines named by the one of them `p` lies on. Where a change to the sketch later parts the side, the
 /// name is that of the piece picked: of the line nearest to `p`. On the joint of two lines it is
 /// the one nearer to the line that gives the side its name.
-pub(crate) fn named_by_line_at(b: &ModelBody, name: &str, p: Vec3) -> String {
+pub(crate) fn named_by_line_at(st: &ModelState, b: &ModelBody, name: &str, p: Vec3) -> String {
     if !name.contains(":side:") || name.contains('~') {
         return name.into();
     }
     let parts = split_top_level_bars(name);
-    let under: Vec<Option<String>> = parts.iter().map(|part| line_at(b, part, p)).collect();
+    let under: Vec<Option<String>> = parts.iter().map(|part| line_at(st, b, part, p)).collect();
     if under.iter().all(Option::is_none) {
         return name.into();
     }
@@ -177,7 +177,7 @@ pub(crate) fn named_by_line_at(b: &ModelBody, name: &str, p: Vec3) -> String {
 }
 
 /// Whether a feature of `kind` leaves a side of the body it changes where it was, apart from what
-/// it cuts from it, joins to it, rounds or moves out of its plane. Every other kind counts as one
+/// it cuts from it, joins to it, rounds, drafts or moves out of its plane. Every other kind counts as one
 /// that moves or resizes the whole body (Move, Align, Scale, a transfer to another component).
 fn leaves_sides_in_place(kind: &FeatureKind) -> bool {
     matches!(
@@ -215,9 +215,38 @@ fn leaves_sides_in_place(kind: &FeatureKind) -> bool {
     )
 }
 
-/// The name of side `name` of `b` after its line under `p`. `None` when the body was moved,
-/// resized or copied since the side was made: its sketch is not under it then.
-fn line_at(b: &ModelBody, name: &str, p: Vec3) -> Option<String> {
+/// The sketch of extrusion `feature` where it still lies under the sides of `b` made from it:
+/// `None` when the body was moved, resized or copied since, and for a thin extrusion.
+fn sketch_under(b: &ModelBody, feature: u64) -> Option<u64> {
+    let mut body = b;
+    loop {
+        if let Some((_, sketch)) = body.names.sketches_under().iter().find(|(made, _)| *made == feature) {
+            return Some(*sketch);
+        }
+        let origin = body.names.origin.as_ref().filter(|_| body.names.copy_source().is_none())?;
+        if origin.feature.id == feature {
+            return if let FeatureKind::Extrude { sketch, thin: None, .. } = &origin.feature.kind { Some(sketch.0) } else { None };
+        }
+        if !leaves_sides_in_place(&origin.feature.kind) {
+            return None;
+        }
+        body = origin.before.body(&body.name)?;
+    }
+}
+
+/// The extrusions with a side on `b` made from several sketch lines whose sketch still lies under
+/// it, each with that sketch: what names kept without the body's history (in the evaluation
+/// cache, in a saved design) need for [`named_by_line_at`].
+pub(crate) fn sketches_under(b: &ModelBody) -> Vec<(u64, u64)> {
+    let names = crate::naming::names(b);
+    let merged = names.faces.iter().zip(&names.info).filter(|(name, info)| !info.synonyms.is_empty() && name.contains(":side:"));
+    let made: std::collections::BTreeSet<u64> = merged.filter_map(|(name, _)| crate::persistent_name::made_by(name)).collect();
+    made.into_iter().filter_map(|feature| sketch_under(b, feature).map(|sketch| (feature, sketch))).collect()
+}
+
+/// The name of side `name` of `b`, a body of `st`, after its line under `p`. `None` when its
+/// sketch is not under it any more ([`sketch_under`]).
+fn line_at(st: &ModelState, b: &ModelBody, name: &str, p: Vec3) -> Option<String> {
     let FaceName { base: Base::Made { feature, role: Role::Side { profile: None, .. } }, suffixes, .. } = FaceName::parse(name).ok()? else {
         return None;
     };
@@ -227,32 +256,23 @@ fn line_at(b: &ModelBody, name: &str, p: Vec3) -> Option<String> {
     let names = crate::naming::names(b);
     let face = names.faces.iter().position(|n| n == name).filter(|f| names.verified(*f))?;
     let synonyms = names.info.get(face).map(|i| &i.synonyms).filter(|s| !s.is_empty())?;
-    let mut body = b;
-    let made = loop {
-        let origin = body.names.origin.as_ref().filter(|_| body.names.copy_source().is_none())?;
-        if origin.feature.id == feature.0 {
-            break origin;
-        }
-        if !leaves_sides_in_place(&origin.feature.kind) {
-            return None;
-        }
-        body = origin.before.body(&body.name)?;
-    };
-    let FeatureKind::Extrude { sketch, thin: None, .. } = &made.feature.kind else { return None };
-    let ss = made.before.sketch(sketch.0).filter(|ss| !ss.guessed_side_names)?;
+    let ss = st.sketch(sketch_under(b, feature.0)?).filter(|ss| !ss.guessed_side_names)?;
     let prefix = format!("F{}:side:", feature.0);
     let at = ss.plane.to_local(p);
-    let reach = crate::name_lookup::pick_reach(b);
     let line = |n: &str| {
         let curve = n.strip_prefix(&prefix).and_then(|id| ss.sketch.curves.iter().position(|c| c.id == id));
         let segs = curve.map(|k| ss.sketch.segs(k));
-        if let Some([line @ Seg2::Line { .. }]) = segs.as_deref() { Some(*line) } else { None }
+        if let Some([Seg2::Line { a, b }]) = segs.as_deref() { Some((*a, *b)) } else { None }
+    };
+    // How far along the side `at` is past the line's ends: a side drafted or moved out of its plane since is off its lines.
+    let past = |(a, b): (Vec2, Vec2)| {
+        let along = (at - a).dot(b - a) / (b - a).len().max(1e-12);
+        (-along).max(along - (b - a).len()).max(0.)
     };
     let own = line(stem);
-    let apart = |l: &Seg2| own.map_or(0., |own| own.distance_to(l.mid()));
+    let apart = |(a, b): (Vec2, Vec2)| own.map_or(0., |own| Seg2::Line { a: own.0, b: own.1 }.distance_to((a + b) * 0.5));
     let lines = std::iter::once(stem).chain(synonyms.iter().map(String::as_str));
-    let lines: Vec<(f64, f64, &str)> =
-        lines.filter_map(|n| line(n).map(|l| (l.distance_to(at), apart(&l), n))).filter(|(off, ..)| *off <= reach).collect();
+    let lines: Vec<(f64, f64, &str)> = lines.filter_map(|n| line(n).map(|l| (past(l), apart(l), n))).collect();
     let near = lines.iter().map(|(off, ..)| *off).fold(f64::INFINITY, f64::min) + on_tolerance(b);
     let (_, _, line) = lines.into_iter().filter(|(off, ..)| *off <= near).min_by(|(_, a, _), (_, b, _)| a.total_cmp(b))?;
     let now = format!("{line}{piece}");

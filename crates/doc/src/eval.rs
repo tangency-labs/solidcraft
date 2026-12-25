@@ -15518,7 +15518,7 @@ fn drafted_tool(
         None => draft_corner_for(ss, r, to - from, taper, notes)?,
     };
     let body = kernel::extrude_tapered_between(start_plane, r, from, to, 0.0, sign, taper, corner)?;
-    Ok(roles.tool(body, None))
+    Ok(roles.extruded(body, None))
 }
 
 /// How far short of the distance asked for (mm) a tapered tool may end without a word: past what
@@ -19215,10 +19215,15 @@ pub fn edge_names_for(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Ve
 /// [`edge_names_for`], with one name for an edge wherever it is picked: for lists that tell their
 /// edges apart by name.
 pub(crate) fn own_edge_names_for(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) -> Vec<String> {
-    edge_names_with(st, body, pts, |_, name, _| name.into())
+    edge_names_with(st, body, pts, |_, _, name, _| name.into())
 }
 
-fn edge_names_with(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3], at_point: fn(&ModelBody, &str, Vec3) -> String) -> Vec<String> {
+fn edge_names_with(
+    st: &ModelState,
+    body: &Option<crate::BodyName>,
+    pts: &[Vec3],
+    at_point: fn(&ModelState, &ModelBody, &str, Vec3) -> String,
+) -> Vec<String> {
     let Some(on) = picked_bodies(st, body, pts) else { return Vec::new() };
     let mut out = vec![String::new(); pts.len()];
     let mut done: Vec<usize> = Vec::new();
@@ -19240,7 +19245,7 @@ fn edge_names_with(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]
         };
         for (i, n) in idx.into_iter().zip(names) {
             if let (Some(slot), Some(p)) = (out.get_mut(i), pts.get(i)) {
-                *slot = at_point(b, &n, *p);
+                *slot = at_point(st, b, &n, *p);
             }
         }
     }
@@ -23762,7 +23767,7 @@ fn named_extrude(plane: &Plane, region: &Region2, start: f64, end: f64, roles: c
     };
     let bodies = kernel::extrude_whole_sides(&Plane::XY, std::slice::from_ref(region), start, end, &one_curve)?;
     if *plane == Plane::XY {
-        return Ok(bodies.into_iter().map(|body| roles.tool(body, None)).collect());
+        return Ok(bodies.into_iter().map(|body| roles.extruded(body, None)).collect());
     }
     let n = plane.normal();
     let m = [
@@ -23775,7 +23780,7 @@ fn named_extrude(plane: &Plane, region: &Region2, start: f64, end: f64, roles: c
         .into_iter()
         .map(|body| {
             let moved = kernel::transform_matrix(&body, m)?;
-            Ok(roles.tool(moved, Some(&body)))
+            Ok(roles.extruded(moved, Some(&body)))
         })
         .collect()
 }
@@ -41933,7 +41938,7 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
             face.is_some_and(|f| crate::naming::face_names(b).get(f) == Some(&*name))
         };
         if let Some(b) = st.bodies.iter().filter(|b| !b.body.is_mesh()).find(holds) {
-            *name = crate::merged_side_names::named_by_line_at(b, name, p);
+            *name = crate::merged_side_names::named_by_line_at(st, b, name, p);
         }
     }
     Ok(names)

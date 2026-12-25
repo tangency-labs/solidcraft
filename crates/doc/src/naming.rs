@@ -156,6 +156,9 @@ pub struct NameCell {
     saved_depth: Option<usize>,
     /// Whether the names came from a saved model, with nothing to work them out from again.
     saved: bool,
+    /// Of names kept without their origin: the extrusions whose sketch still lies under the body,
+    /// each with that sketch ([`crate::merged_side_names::sketches_under`]).
+    sketches_under: Vec<(u64, u64)>,
 }
 
 impl NameCell {
@@ -174,6 +177,7 @@ impl NameCell {
             copy_of: None,
             saved_depth: None,
             saved: false,
+            sketches_under: Vec::new(),
         }
     }
     /// Names already known, taken as they are.
@@ -196,6 +200,15 @@ impl NameCell {
         cell.saved_depth = depth;
         cell.saved = true;
         cell
+    }
+    /// The extrusions kept with the names, each with its sketch that still lies under the body.
+    pub(crate) fn sketches_under(&self) -> &[(u64, u64)] {
+        &self.sketches_under
+    }
+    /// The same names, with the extrusions a saved model kept with them.
+    pub(crate) fn over_sketches(mut self, sketches: Vec<(u64, u64)>) -> Self {
+        self.sketches_under = sketches;
+        self
     }
     /// How deep the chain of features that named the body is (`None`: not made by a feature).
     pub(crate) fn depth(&self) -> Option<usize> {
@@ -231,6 +244,7 @@ impl NameCell {
             let faces = names.faces.iter().map(|n| n.strip_prefix(&stem).map_or_else(|| n.clone(), |k| format!("{new}:face:{k}"))).collect();
             let mut cell = Self::saved(Arc::new(crate::history_names::Names::new(faces, names.info.clone())), self.saved_depth);
             cell.lineage = self.lineage.clone();
+            cell.sketches_under.clone_from(&self.sketches_under);
             return cell;
         }
         let mut cell = Self::traced(self.origin.clone(), self.lineage.clone());
@@ -251,6 +265,7 @@ impl NameCell {
             copy_of: None,
             saved_depth: None,
             saved: false,
+            sketches_under: Vec::new(),
         }
     }
 }
@@ -990,6 +1005,7 @@ pub(crate) fn try_detach_for_cache(b: &ModelBody) -> Option<NameCell> {
         copy_of: None,
         saved_depth: b.names.depth(),
         saved: true,
+        sketches_under: crate::merged_side_names::sketches_under(b),
     })
 }
 

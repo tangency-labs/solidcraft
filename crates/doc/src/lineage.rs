@@ -575,12 +575,16 @@ impl<'a> ProfileRoles<'a> {
     /// `side:<curve>` of the sketch curve each lies on exactly; a cap is its cap's role. Unknown
     /// (empty) where a segment lies on no single sketch curve, or the history is not a builder's.
     pub fn of(&self, history: &History) -> Option<Vec<Vec<String>>> {
+        self.on(self.sketch.map(crate::config::ExactSketchCurves::new), history)
+    }
+
+    /// [`of`](Self::of), a segment's curves found among `curves` of the sketch.
+    fn on(&self, curves: Option<crate::config::ExactSketchCurves<'_>>, history: &History) -> Option<Vec<Vec<String>>> {
         if history.operands != 0 {
             return None;
         }
         let segments: Vec<&cad_values::Seg2> =
             self.region.map(|r| std::iter::once(&r.outer).chain(&r.holes).flat_map(|l| &l.segs).collect()).unwrap_or_default();
-        let curves = self.sketch.map(crate::config::ExactSketchCurves::new);
         // Every curve the segment is drawn on (one, or several coincident or collinear ones).
         let curve = |segment: usize| -> Vec<String> {
             let (Some(curves), Some(segment)) = (curves.as_ref(), segments.get(segment)) else { return Vec::new() };
@@ -644,11 +648,22 @@ impl<'a> ProfileRoles<'a> {
     /// A tool built from the profile (and then moved, from `built`, when given), its faces named
     /// by their roles where its history gives them.
     pub fn tool(&self, body: Body, built: Option<&Body>) -> Traced {
+        self.tool_on(self.sketch.map(crate::config::ExactSketchCurves::new), body, built)
+    }
+
+    /// [`tool`](Self::tool) for an extrusion: where it is not thin, a side made from lines that meet
+    /// a hair off straight is named by them (#35622).
+    pub fn extruded(&self, body: Body, built: Option<&Body>) -> Traced {
+        let merged = self.sketch.filter(|_| self.thin.is_none()).map(crate::config::ExactSketchCurves::with_merged_lines);
+        self.tool_on(merged.or_else(|| self.sketch.map(crate::config::ExactSketchCurves::new)), body, built)
+    }
+
+    fn tool_on(&self, curves: Option<crate::config::ExactSketchCurves<'_>>, body: Body, built: Option<&Body>) -> Traced {
         let history = match built {
             Some(built) => built_history(&body, built),
             None => body.history().cloned(),
         };
-        Traced::made(body, history.and_then(|h| self.of(&h)))
+        Traced::made(body, history.and_then(|h| self.on(curves, &h)))
     }
 }
 
