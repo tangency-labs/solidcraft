@@ -1252,6 +1252,36 @@ pub fn model_axis_in(doc: Option<&Document>, st: &ModelState, g: &GeoRef, compon
     }
 }
 
+/// The line a measurement is taken about, now: [`model_axis_in`] at the top of the design, except
+/// that a plain edge pick is the edge the point lies on (within [`crate::name_lookup::pick_reach`],
+/// on its exact curve). A feature takes the edge nearest its pick; a measurement whose edge is
+/// gone says so, rather than give the value about a neighbour.
+pub fn measured_axis(doc: &Document, st: &ModelState, g: &GeoRef) -> Result<(Vec3, Vec3)> {
+    let GeoRef::Edge { at, name: None } = g else { return model_axis_in(Some(doc), st, g, 0) };
+    let (body, edge) = bodies(st)
+        .filter_map(|b| b.body.nearest_edge(*at, crate::name_lookup::pick_reach(b)).ok().flatten().map(|(edge, d)| (b, edge, d)))
+        .min_by(|a, b| a.2.total_cmp(&b.2))
+        .map(|(body, edge, _)| (body, edge))
+        .ok_or_else(|| bad(format!("no edge at {at}")))?;
+    oriented_axis(line_of_edge(body, edge)?)
+}
+
+/// The vertex a measurement is taken about, now: where the edges named `edges` meet, or without
+/// names the vertex `at` lies on (within [`crate::name_lookup::pick_reach`]). Never another one
+/// near it, which a feature's vertex falls back to: a measurement whose vertex is gone says so.
+pub fn measured_vertex(st: &ModelState, at: Vec3, edges: Option<&[String]>) -> Result<Vec3> {
+    if let Some(names) = edges {
+        return named_vertex(st, at, names).ok_or_else(|| DocError::reselect(names.join(", ")));
+    }
+    bodies(st)
+        .flat_map(|b| {
+            let reach = crate::name_lookup::pick_reach(b);
+            (0..b.body.topology().vertex_count()).filter_map(|v| b.body.vertex_point(v)).filter(move |p| p.dist(at) <= reach)
+        })
+        .min_by(|p, q| p.dist(at).total_cmp(&q.dist(at)))
+        .ok_or_else(|| bad(format!("no vertex at {at}")))
+}
+
 /// [`model_axis_in`] for a plane turned about `g`: a sketch line runs the way it is drawn, or the
 /// other way, as `along_line` says ([`PlaneRef::AtAngle`]).
 pub(crate) fn turning_axis_in(doc: &Document, st: &ModelState, g: &GeoRef, component: u64, along_line: Option<bool>) -> Result<(Vec3, Vec3)> {
