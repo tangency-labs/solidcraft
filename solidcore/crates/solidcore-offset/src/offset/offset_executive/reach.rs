@@ -6763,13 +6763,21 @@ fn corner(
                     };
                     if rail.is_some() {
                         rail
-                    } else if let Some(line) = tangent_ruling(p, x, q, at.tolerance) {
-                        certified(line_with_net(line, n)?)?
                     } else {
-                        Some(
-                            net::plane_quadric_and_net_meet(n, q, x.point, x.raw, p)?
-                                .ok_or_else(refuse)?,
-                        )
+                        let via_ruling = match tangent_ruling(p, x, q, at.tolerance) {
+                            Some(line) => match line_with_net(line, n)? {
+                                CornerMeeting::Within(reach) => Some(reach),
+                                CornerMeeting::Nowhere | CornerMeeting::Uncertified => None,
+                            },
+                            None => None,
+                        };
+                        match via_ruling {
+                            Some(reach) => Some(reach),
+                            None => Some(
+                                net::plane_quadric_and_net_meet(n, q, x.point, x.raw, p)?
+                                    .ok_or_else(refuse)?,
+                            ),
+                        }
                     }
                 }
                 (&[x], [], [m, n]) => {
@@ -6818,10 +6826,17 @@ fn corner(
                         }
                         None
                     } else {
-                        match CylinderRuling::of(p, a, c, at.tolerance) {
-                            Some(ruling) => certified(
-                                ruling.meet(p, at.tolerance, |line| line_with_net(line, n))?,
-                            )?,
+                        let via_ruling = match CylinderRuling::of(p, a, c, at.tolerance) {
+                            Some(ruling) => {
+                                match ruling.meet(p, at.tolerance, |line| line_with_net(line, n))? {
+                                    CornerMeeting::Within(reach) => Some(reach),
+                                    CornerMeeting::Nowhere | CornerMeeting::Uncertified => None,
+                                }
+                            }
+                            None => None,
+                        };
+                        match via_ruling {
+                            Some(reach) => Some(reach),
                             None => {
                                 Some(net::quadrics_and_net_meet(n, a, c, p)?.ok_or_else(refuse)?)
                             }
@@ -8430,6 +8445,51 @@ mod tests {
             };
             assert!((0.1..0.100_001).contains(&reach), "{reach}");
         }
+    }
+
+    #[test]
+    fn near_tangent_transverse_plane_cylinder_net_falls_back_to_direct_meet() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as Patch;
+
+        let k = Kernel::default();
+        // Exact Bezier patch for N(u, v) = (0.0001 + u^2, v, u) on u in [-0.1, 0.1], v in [0.9, 1.1].
+        let row = |x: f64, z: f64| vec![CPoint::new(x, 0.9, z, NOW), CPoint::new(x, 1.1, z, NOW)];
+        let patch = Patch::new(
+            vec![row(0.0101, -0.1), row(-0.0099, 0.0), row(0.0101, 0.1)],
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let surface = Surface::from(BSplineSurface::from_gw_nurb(&patch));
+        let tolerance = 1e-6;
+        let net = net::Net::of(&k, &surface, tolerance).unwrap().unwrap();
+        let cyl = Implicit::Cone {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            radius: 1.0,
+            tan_angle: 0.0,
+        };
+        let plane = Tangent {
+            point: Vec3::new(0.0, 0.999_999_5, 0.0),
+            normal: Vec3::Y,
+            raw: Vec3::Y,
+        };
+        let p = Vec3::new(0.001, 0.999_999_5, 0.03);
+        let line = tangent_ruling(p, plane, &cyl, tolerance).unwrap();
+        assert_eq!(
+            line_with_net(line, &net).unwrap(),
+            CornerMeeting::Uncertified
+        );
+        let direct = net::plane_quadric_and_net_meet(&net, &cyl, plane.point, plane.raw, p)
+            .unwrap()
+            .unwrap();
+        assert!(
+            direct < 1e-3,
+            "expected certified transverse crossing near p, got {direct}"
+        );
     }
 
     /// The corner of the planes z = 0 and x = 0.2 with the unit sphere about the origin,
