@@ -165,7 +165,7 @@ impl<'a> NumberedPieces<'a> {
 }
 
 /// The numbered pieces `f` refers to: in its picked faces and edges, the planes and construction
-/// references it holds and its sketch's links.
+/// references it holds, its sketch's links and the frames an Align goes from and to.
 pub fn numbered_pieces_of(f: &Feature) -> Vec<NumberedPieces<'_>> {
     let mut out = Vec::new();
     for name in f.face_names.iter().chain(&f.edge_names) {
@@ -180,6 +180,15 @@ pub fn numbered_pieces_of(f: &Feature) -> Vec<NumberedPieces<'_>> {
         for link in &sketch.links {
             for name in [&link.face_name, &link.edge_name, &link.vertex_name].into_iter().flatten() {
                 numbered_in(name, &mut out);
+            }
+        }
+    }
+    if let crate::FeatureKind::Align { from_frame, to_frame, .. } = &f.kind {
+        for frame in [from_frame, to_frame].into_iter().flatten() {
+            if let crate::AlignFrame::Origin { origin } = frame {
+                for name in origin.snap.face_names() {
+                    numbered_in(name, &mut out);
+                }
             }
         }
     }
@@ -258,6 +267,19 @@ mod tests {
         let id = doc.add_feature(crate::FeatureKind::ConstructionPlane { plane }, None).unwrap();
         let read: Vec<&str> = numbered_pieces_of(doc.feature(id).unwrap()).iter().map(|n| n.pieces).collect();
         assert_eq!(read, ["F2:top", "F4:end"]);
+    }
+
+    #[test]
+    fn a_face_under_the_frame_an_align_goes_to_is_read() {
+        let at = serde_json::to_value(Vec3::ZERO).unwrap();
+        let mut kind: crate::FeatureKind = serde_json::from_value(serde_json::json!({"type": "align", "bodies": [], "from": at, "to": at})).unwrap();
+        let crate::FeatureKind::Align { to_frame, .. } = &mut kind else { panic!("{kind:?}") };
+        let snap = crate::joints::Snap::FaceCenter { pick: Vec3::ZERO, face: Some("F2:top#2".into()), x: None };
+        *to_frame = Some(crate::AlignFrame::Origin { origin: Box::new(crate::joints::JointOrigin::new(0, snap)) });
+        let mut doc = crate::Document::new("Align");
+        let id = doc.add_feature(kind, None).unwrap();
+        let read: Vec<&str> = numbered_pieces_of(doc.feature(id).unwrap()).iter().map(|n| n.pieces).collect();
+        assert_eq!(read, ["F2:top"]);
     }
 
     /// Every feature reads back what it was saved with, a sketch too, which has a reader of its own.
