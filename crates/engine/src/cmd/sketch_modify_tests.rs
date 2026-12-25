@@ -2868,6 +2868,66 @@ fn a_pattern_copy_picked_without_its_original_is_not_reported_as_moved() {
     assert!(sk.point(a).unwrap().dist(Vec2::new(50.0, 60.0)) < 1e-7, "{:?}", sk.point(a));
 }
 
+/// A selection that holds a pattern copy without its original along with other curves moves the
+/// other curves as before, and the answer names the copies that stayed and the way out. Only when
+/// nothing in the selection moves is the call refused.
+#[test]
+fn a_pattern_copy_picked_with_other_curves_lets_them_move_and_says_it_stayed() {
+    let new = || {
+        let mut s = new_sketch();
+        let line = ids(&run(&mut s, "sketch.line", json!({"points": [[10, 0], [20, 5]]}))["curves"])[0].clone();
+        let copies = ids(&run(&mut s, "sketch.pattern.rectangular", json!({"entities": [line], "count": 3, "spacing": 40}))["curves"]);
+        let circle = ids(&run(&mut s, "sketch.circle.center", json!({"center": [60, 70], "radius": 4}))["curves"])[0].clone();
+        (s, line, copies, circle)
+    };
+    let center = |s: &Session, c: &str| {
+        let sk = sketch(s);
+        let i = sk.curve_index(c).unwrap();
+        (sk.center(i).unwrap(), sk.radius(i).unwrap())
+    };
+    let start = |s: &Session, c: &str| {
+        let sk = sketch(s);
+        sk.point(sk.curves[sk.curve_index(c).unwrap()].kind.ends().unwrap().0).unwrap()
+    };
+    let cases = [
+        ("sketch.move", json!({"translate": [0, 30]}), Vec2::new(60.0, 100.0), 4.0),
+        ("sketch.transform", json!({"angle": 90, "center": [0, 0]}), Vec2::new(-70.0, 60.0), 4.0),
+        ("sketch.scale", json!({"base": [0, 0], "factor": 2}), Vec2::new(120.0, 140.0), 8.0),
+    ];
+    for (command, mut params, at, radius) in cases {
+        let (mut s, _, copies, circle) = new();
+        params["entities"] = json!([copies[0], copies[1], circle]);
+        let r = run(&mut s, command, params);
+        let warning = r["warning"].as_str().unwrap_or_default();
+        for copy in &copies {
+            assert!(warning.contains(&format!("`{copy}`")), "{command}: {warning}");
+        }
+        assert!(warning.contains("are pattern copies and stayed"), "{command}: {warning}");
+        assert_eq!(ids(&r["curves"]), vec![circle.clone()], "{command}");
+        let (c, rr) = center(&s, &circle);
+        assert!(c.dist(at) < 1e-7 && close(rr, radius), "{command}: {c:?} {rr}");
+        assert!(start(&s, &copies[0]).dist(Vec2::new(50.0, 0.0)) < 1e-7, "{command}");
+    }
+    // A line drawn on from a copy, picked with it: the line's free end moves.
+    let (mut s, _, copies, _) = new();
+    let sk = sketch(&s);
+    let end = sk.points[sk.curves[sk.curve_index(&copies[0]).unwrap()].kind.ends().unwrap().1].id.clone();
+    let tail = ids(&run(&mut s, "sketch.line", json!({"points": [end, [70, 40]]}))["curves"])[0].clone();
+    let sk = sketch(&s);
+    assert_eq!(sk.points[sk.curves[sk.curve_index(&tail).unwrap()].kind.ends().unwrap().0].id, end, "the tail starts on the copy");
+    let r = run(&mut s, "sketch.move", json!({"entities": [copies[0], tail], "translate": [0, 30]}));
+    assert!(r["warning"].as_str().unwrap_or_default().contains("is a pattern copy and stayed"), "{r}");
+    let sk = sketch(&s);
+    let free = sk.point(sk.curves[sk.curve_index(&tail).unwrap()].kind.ends().unwrap().1).unwrap();
+    assert!(free.dist(Vec2::new(70.0, 70.0)) < 1e-7, "{free:?}");
+    // Nothing else picked moves (a circle turned about its own centre): still refused.
+    let (mut s, _, copies, circle) = new();
+    let before = sketch(&s);
+    let error = s.execute("sketch.transform", &json!({"entities": [copies[0], circle], "angle": 90, "center": [60, 70]})).unwrap_err().to_string();
+    assert!(error.contains(&format!("`{}` is a pattern copy", copies[0])), "{error}");
+    assert_eq!(sketch(&s), before);
+}
+
 /// With more than one original, the move of one does not stand for the copy of another: each
 /// picked copy is judged by itself. A turn about an original's point leaves that point's copy
 /// where it was and is still accepted, and so is a scale too small to move anything.
@@ -2879,8 +2939,14 @@ fn a_pattern_copy_is_judged_apart_from_the_other_copies_of_its_pattern() {
     let copies = ids(&run(&mut s, "sketch.pattern.rectangular", json!({"entities": [a, b], "count": 2, "spacing": 40}))["curves"]);
     let start = |sk: &Sketch, curve: &String| sk.curves[sk.curve_index(curve).unwrap()].kind.ends().unwrap().0;
     let before = sketch(&s);
-    let error = s.execute("sketch.move", &json!({"entities": [a, copies[1]], "translate": [0, 30]})).unwrap_err().to_string();
-    assert!(error.contains(&format!("`{}` is a pattern copy", copies[1])), "{error}");
+    let r = run(&mut s, "sketch.move", json!({"entities": [a, copies[1]], "translate": [0, 30]}));
+    let warning = r["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains(&format!("`{}` is a pattern copy", copies[1])) && warning.contains(&format!("(`{a}`, `{b}`)")), "{r}");
+    assert!(!ids(&r["curves"]).contains(&copies[1]), "{r}");
+    let sk = sketch(&s);
+    assert!(sk.point(start(&sk, &a)).unwrap().dist(Vec2::new(10.0, 30.0)) < 1e-7);
+    assert!(sk.point(start(&sk, &copies[1])).unwrap().dist(Vec2::new(50.0, 20.0)) < 1e-7);
+    run(&mut s, "edit.undo", json!({}));
     assert_eq!(sketch(&s), before);
     // Nothing to move: not a refusal.
     run(&mut s, "sketch.scale", json!({"entities": [copies[0]], "base": [0, 0], "factor": 1.000000000000001}));
