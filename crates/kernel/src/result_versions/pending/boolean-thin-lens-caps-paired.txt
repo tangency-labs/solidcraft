@@ -1,1 +1,0 @@
-boolean: two solids overlapping in a lens thinner than a face tolerance, whose caps lie on each other, unite and intersect where they were refused (#33442)

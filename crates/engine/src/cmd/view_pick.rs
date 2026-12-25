@@ -678,10 +678,10 @@ pub(crate) mod tests {
         let bytes = solidcraft_kernel::encode_native_body(&base).unwrap();
         let mut saved = solidcraft_kernel::api::record::native::decode(&bytes).unwrap();
         // Edge tolerances up to 1000 mm pass portable record validation, while solidcore-ops
-        // caps edge tolerance at 1.0 mm, leaving this body without a solidcore form.
+        // caps edge tolerance at 1.0 mm, leaving this body without a solidcore form. Built from the
+        // record itself: reading a stored body back lowers such a tolerance to 1.0 mm.
         saved.solid.edges[0].tolerance = 2.0;
-        let edited = solidcraft_kernel::api::record::native::encode(&saved).unwrap();
-        let body = solidcraft_kernel::decode_native_body(&edited).unwrap();
+        let body = solidcraft_kernel::Body::from_record(saved.solid).unwrap();
         let err = body.fire_ray(Vec3::new(5.0, 5.0, 45.0), Vec3::new(0.0, 0.0, -1.0)).unwrap_err().to_string();
         assert!(err.contains("edge tolerance over the kernel's limit"), "expected solidcore conversion refusal, got: {err}");
         body

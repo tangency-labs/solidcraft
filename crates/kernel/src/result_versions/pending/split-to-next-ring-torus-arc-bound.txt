@@ -1,1 +1,0 @@
-split: extrude To Next bounds ring-torus face normals over their UV arcs instead of a bounding ball

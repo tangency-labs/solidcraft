@@ -129,8 +129,18 @@ mod issue_2953_drafted_peg;
 mod measure;
 #[path = "../normal_drop.rs"]
 mod normal_drop;
+#[path = "../offset_bent_sheet.rs"]
+mod offset_bent_sheet;
+#[path = "../offset_crease_at_corner.rs"]
+mod offset_crease_at_corner;
 #[path = "../offset_history.rs"]
 mod offset_history;
+#[path = "../offset_keeps_rounds.rs"]
+mod offset_keeps_rounds;
+#[path = "../offset_over_features.rs"]
+mod offset_over_features;
+#[path = "../offset_split_round.rs"]
+mod offset_split_round;
 #[path = "../offset_split_step.rs"]
 mod offset_split_step;
 #[path = "../offset_surface.rs"]
@@ -169,10 +179,20 @@ mod round_on_noisy_cylinders;
 mod round_runs_out_past_its_side_edge;
 #[path = "../sheet_reverse.rs"]
 mod sheet_reverse;
+#[path = "../shell_circle_to_slot.rs"]
+mod shell_circle_to_slot;
+#[path = "../shell_leaning_loft.rs"]
+mod shell_leaning_loft;
+#[path = "../shell_leaning_rim.rs"]
+mod shell_leaning_rim;
 #[path = "../shell_narrow_faces.rs"]
 mod shell_narrow_faces;
 #[path = "../shell_rib_at_width.rs"]
 mod shell_rib_at_width;
+#[path = "../shell_slots_meet.rs"]
+mod shell_slots_meet;
+#[path = "../shell_touching_corners.rs"]
+mod shell_touching_corners;
 #[path = "../step_assembly_real.rs"]
 mod step_assembly_real;
 #[path = "../stitch.rs"]

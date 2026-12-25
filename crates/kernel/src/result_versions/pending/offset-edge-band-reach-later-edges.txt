@@ -1,1 +1,0 @@
-offset: a variable round band whose side has an edge with no control hull still takes its room limit from the other edges, and a rational radius law gets its own rounding bound (#35677)
