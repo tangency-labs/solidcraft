@@ -47,6 +47,7 @@ impl Cage {
         let mut last = f64::INFINITY;
         let exact = super::regular::patches(self)?;
         let rings = if stars == StarFit::SharedTangentPlane { self.star_rings()? } else { Vec::new() };
+        let tried = if stars == StarFit::SharedWhereItFits { self.star_rings()? } else { Vec::new() };
         let start = if rings.is_empty() { minimum_level } else { minimum_level.max(STAR_LEVEL) };
         let mut over_budget = None;
         for level in (start..=6).chain((minimum_level..start).rev()) {
@@ -55,7 +56,16 @@ impl Cage {
                 break;
             }
             let fitted = self.patch_grids(level).and_then(|grids| {
-                fit(&grids, &self.patch_grids(level + 1)?, level, Limit::SameParameters(tolerance), &mut last, Some(&exact), &rings)
+                let fine = self.patch_grids(level + 1)?;
+                let limit = Limit::SameParameters(tolerance);
+                // One that cannot be made is no refusal: the roots are then fitted on their own.
+                let mut worst = f64::INFINITY;
+                if !tried.is_empty()
+                    && let Ok(Some(shared)) = fit(&grids, &fine, level, limit, &mut worst, Some(&exact), &tried)
+                {
+                    return Ok(Some(shared));
+                }
+                fit(&grids, &fine, level, limit, &mut last, Some(&exact), &rings)
             });
             match fitted {
                 Ok(Some(fit)) => return Ok(fit),
@@ -164,6 +174,7 @@ pub(crate) fn fit(
                 patches,
                 sampled_deviation: worst,
                 subdivision_level: level,
+                shared_star_planes: !rings.is_empty(),
             }));
         }
         let previous = indices.len();
