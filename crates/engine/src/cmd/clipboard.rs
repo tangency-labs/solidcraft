@@ -253,9 +253,11 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         let m = solidcraft_doc::mat_mul(&shift, frame_change.get(&f.component).unwrap_or(&solidcraft_doc::IDENTITY));
         let moved = m.iter().enumerate().any(|(i, row)| row.iter().enumerate().any(|(j, v)| (v - if i == j { 1.0 } else { 0.0 }).abs() > 1e-12));
         // A Scale's point and directions go with the bodies it scales: with their copies, or
-        // nowhere when it is pasted without them.
+        // nowhere when it is pasted without them. So do a Point to Point Move's fixed points.
         let scaled = match &f.kind {
-            FeatureKind::Scale { bodies, body_features, .. } => s.model.state_before(f.id).scaled_body_maker(bodies, body_features),
+            FeatureKind::Scale { bodies, body_features, .. } | FeatureKind::Move { bodies, body_features, point_to_point: Some(_), .. } => {
+                s.model.state_before(f.id).scaled_body_maker(bodies, body_features)
+            }
             _ => None,
         };
         // A body made by an earlier copy is the one this copy acts on (#613).
@@ -350,6 +352,15 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // A construction pick on a sketch or a body this paste copied is on the copy.
         kind.remap_pasted_picks(&sketches, &bodies)?;
+        // A Point to Point Move's other picks were made in the world: one that is on a copy now goes
+        // as the copy went there.
+        if let (FeatureKind::Move { point_to_point: Some(points), .. }, FeatureKind::Move { point_to_point: Some(old), .. }) = (&mut kind, &f.kind) {
+            for (pick, old) in points.picks.iter_mut().zip(&old.picks) {
+                if *pick != *old && !matches!(pick.geo, GeoRef::Point { .. }) {
+                    pick.geo.map_points(&mut |at| *at = solidcraft_doc::apply_point(&world_shift, *at), &mut |_| {});
+                }
+            }
+        }
         // The bodies it makes, apart from the material a cut that keeps what it removes keeps: those
         // are named in its `kept_names`.
         let bodies_made = |kept: bool| -> Vec<String> {

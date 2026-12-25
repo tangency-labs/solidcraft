@@ -925,14 +925,7 @@ fn moving_a_point_to_point_move_or_its_body_keeps_the_block_in_place() {
         run(&mut s, "solid.box", json!({"length": 4, "width": 3, "height": 2, "body_name": "B", "name": "Block"}));
         let pair = json!([{"vertex": [0, 0, 0], "body": "B"}, {"point": [10, 0, 0]}]);
         let id = run(&mut s, "solid.move", json!({"bodies": ["B"], "point_to_point": pair}))["feature"].as_u64().unwrap();
-        let part = if turned {
-            turned_part(&mut s, [0, 0, 1], 90)
-        } else {
-            let part = run(&mut s, "component.create", json!({"name": "Part", "activate": false}))["component"].as_u64().unwrap();
-            let placed = s.doc.occurrence_of(part).map(|o| o.id).unwrap();
-            run(&mut s, "occurrence.move", json!({"occurrence": placed, "translate": [100, 0, 0], "capture": true, "move_grounded": true}));
-            part
-        };
+        let part = if turned { turned_part(&mut s, [0, 0, 1], 90) } else { slid_part(&mut s) };
         let (min, max) = ([10.0, 0.0, 0.0], [14.0, 3.0, 2.0]);
         assert_fills(&s, "B", min, max, 0.0, &format!("{what}, before"));
         let features: Vec<Value> = block.then(|| json!("Block")).into_iter().chain(shift.then(|| json!(id))).collect();
@@ -942,6 +935,42 @@ fn moving_a_point_to_point_move_or_its_body_keeps_the_block_in_place() {
         let mut s = Session { doc: solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into(), ..Session::default() };
         s.refresh();
         assert_fills(&s, "B", min, max, 0.0, &format!("{what}, reopened"));
+    }
+}
+
+/// A component moved 100 mm along X.
+fn slid_part(s: &mut Session) -> u64 {
+    let part = run(s, "component.create", json!({"name": "Part", "activate": false}))["component"].as_u64().unwrap();
+    let placed = s.doc.occurrence_of(part).map(|o| o.id).unwrap();
+    run(s, "occurrence.move", json!({"occurrence": placed, "translate": [100, 0, 0], "capture": true, "move_grounded": true}));
+    part
+}
+
+/// The 4 x 3 x 2 block is in the root, its corner moved from the origin to the fixed (10, 0, 0) by a
+/// Move in a part 100 mm along X, or also turned 90 degrees. Both pasted, the copy lies where the
+/// block is, x = 10 to 14, in the root and in the part, and 50 mm along Y where the paste moves it
+/// so. The fixed point went with the Move's part: in the root the copy was at x = 110.
+#[test]
+fn a_pasted_point_to_point_move_keeps_its_fixed_point_on_the_copied_block() {
+    for (turned, into_part, y) in [(false, false, 0.0), (false, false, 50.0), (false, true, 0.0), (true, false, 0.0), (true, true, 0.0)] {
+        let what = format!("turned {turned}, into the part {into_part}, {y} along Y");
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 4, "width": 3, "height": 2, "body_name": "B", "name": "Block"}));
+        let pair = json!([{"vertex": [0, 0, 0], "body": "B"}, {"point": [10, 0, 0]}]);
+        let id = run(&mut s, "solid.move", json!({"bodies": ["B"], "point_to_point": pair}))["feature"].as_u64().unwrap();
+        let part = if turned { turned_part(&mut s, [0, 0, 1], 90) } else { slid_part(&mut s) };
+        run(&mut s, "component.move_features", json!({"features": [id], "component": part}));
+        run(&mut s, "timeline.copy", json!({"features": ["Block", id]}));
+        let target = if into_part { part } else { 0 };
+        run(&mut s, "timeline.paste", json!({"component": target, "translate": [0.0, y, 0.0]}));
+        let check = |s: &Session, when: &str| {
+            assert_fills(s, "B", [10.0, 0.0, 0.0], [14.0, 3.0, 2.0], 0.0, &format!("{what}, {when}, the block"));
+            assert_fills(s, "B (2)", [10.0, y, 0.0], [14.0, y + 3.0, 2.0], 0.0, &format!("{what}, {when}, the copy"));
+        };
+        check(&s, "pasted");
+        let mut s = Session { doc: solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into(), ..Session::default() };
+        s.refresh();
+        check(&s, "reopened");
     }
 }
 
