@@ -103,7 +103,8 @@ impl RegionSides {
 
 /// `sm_IsCavityRegion` (fork): how the body's faces lie from those of finite region `region` of
 /// the merged offset `result`, which tells whether it is cavity ([`RegionSides::is_cavity`]).
-/// A face of the cavity is the offset of a face of `body`, `wall` from it, and the body's face lies behind it: from a point inside the face, `wall`
+/// A face of the cavity is the offset of a face of `body`, `wall` from it, and the
+/// body's face lies behind it: from a point inside the face, `wall`
 /// back along the normal of the face use that bounds the region (which points into it)
 /// reaches the body's boundary. A region the merge closes where two faces' offsets cross
 /// has no such face: its faces lie on the body's own faces, or with nothing `wall`

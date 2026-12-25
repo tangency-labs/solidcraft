@@ -3439,7 +3439,8 @@ impl OffsetExecutive {
     /// `result` that are cavity ([`super::cavity::RegionSides::is_cavity`]), the regions an
     /// inset keeps; `None` (every finite region kept) for an outset, an operation other than a
     /// solid offset, or when every finite region or none is cavity. Where the body is no
-    /// thicker than the wall, or an offset reaches past a corner of the body, two offsets cross and the merge closes a region between them that is no
+    /// thicker than the wall, or an offset reaches past a corner of the body, two
+    /// offsets cross and the merge closes a region between them that is no
     /// cavity: its faces have no body face the wall behind them, or have one ahead.
     ///
     /// In a shell only a choice between two or more finite regions can select anything: with
