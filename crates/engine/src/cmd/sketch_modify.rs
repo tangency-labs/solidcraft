@@ -5976,15 +5976,28 @@ struct OffsetOptions {
     distance2: Option<f64>,
 }
 
+/// The curves Offset was given, in pick order, and what the groups offset so far have taken of the
+/// sketch: the curves they offset, picked or not, and the strays they left alone.
+struct Picks {
+    all: Vec<usize>,
+    taken: std::collections::HashSet<usize>,
+}
+
+impl Picks {
+    /// The picks before anything is offset.
+    fn new(all: &[usize]) -> Self {
+        Self { all: all.to_vec(), taken: std::collections::HashSet::new() }
+    }
+}
+
 /// The curves a chain from `first` may walk: only `sel`, the picks still to offset, without Chain.
 /// With it, every eligible curve of the first one's kind (drawn or construction), or where picks of
-/// both kinds meet, the chains [`mixed_chain`] joins. `selection` is every pick, those offset
-/// already too.
+/// both kinds meet, the chains [`mixed_chain`] joins, and no curve an earlier group took.
 fn offset_pool(
     sk: &Sketch,
     first: usize,
     sel: &[usize],
-    selection: &[usize],
+    selection: &Picks,
     eligible: &std::collections::HashSet<String>,
     use_chain: bool,
 ) -> Vec<usize> {
@@ -5996,12 +6009,27 @@ fn offset_pool(
         |kind: bool| (0..sk.curves.len()).filter(move |i| sk.curves.get(*i).is_some_and(|c| eligible.contains(&c.id) && c.construction == kind));
     let own = || of_kind(construction).collect();
     let finite = |c: &usize| sk.curves.get(*c).is_some_and(|c| !c.infinite);
-    let other_picked = selection.iter().any(|c| finite(c) && sk.curves.get(*c).is_some_and(|c| c.construction != construction));
+    let other_picked = selection.all.iter().any(|c| finite(c) && sk.curves.get(*c).is_some_and(|c| c.construction != construction));
     if !other_picked || !finite(&first) {
         return own();
     }
     let pools = [false, true].map(|kind| of_kind(kind).filter(|c| finite(c)).collect::<Vec<_>>());
-    mixed_chain(sk, first, selection, &pools).unwrap_or_else(own)
+    // A curve is offset once: chains that would join along one an earlier group took stay apart,
+    // and a chain of one kind ends before it.
+    let is_taken = |c: &usize| selection.taken.contains(c);
+    if let Some(joined) = mixed_chain(sk, first, &selection.all, &pools).filter(|joined| !joined.iter().any(is_taken)) {
+        return joined;
+    }
+    let pool: Vec<usize> = own();
+    if selection.taken.is_empty() {
+        return pool;
+    }
+    let (order, _, _) = chain_with(sk, first, &pool, sel, true);
+    if !order.iter().any(|(c, _)| is_taken(c)) {
+        return pool;
+    }
+    let mut parts = order.split(|(c, _)| is_taken(c));
+    parts.find(|part| part.iter().any(|(c, _)| *c == first)).map_or_else(|| vec![first], |part| part.iter().map(|(c, _)| *c).collect())
 }
 
 /// The curves of the chain through `first` where picked drawn and construction curves meet (#5569),
@@ -6012,8 +6040,11 @@ fn offset_pool(
 /// join where one drawn curve and one construction curve end at a corner. Of several construction
 /// curves there, the one that is picked counts, so the radius drawn to an arc's end does not keep a
 /// picked line off it. Where two drawn curves meet, as at a corner of a rectangle its diagonal ends
-/// on, a construction curve would be a second way on and does not join. Nothing here depends on
-/// which curve was picked first.
+/// on, a construction curve would be a second way on and does not join. `selection` is every pick,
+/// those offset already too.
+///
+/// Where three or more curves of one kind meet, the pick the chain starts from can still decide
+/// which of them it goes on through, as it does without a construction curve ([`chain`]).
 fn mixed_chain(sk: &Sketch, first: usize, selection: &[usize], pools: &[Vec<usize>; 2]) -> Option<Vec<usize>> {
     let groups = coincident_points(sk);
     let joint = |p: usize| groups.get(p).copied().unwrap_or(p);
@@ -6109,7 +6140,7 @@ pub fn offset_leaves_out(sk: &Sketch, picks: &[String], id: &str, use_chain: boo
         return false;
     }
     pending.push(next);
-    let selection = pending.clone();
+    let mut selection = Picks::new(&pending);
     let eligible: std::collections::HashSet<String> = sk.curves.iter().map(|c| c.id.clone()).collect();
     // The groups the command offsets one after another; each takes at least its first pick. Once
     // a group takes `next`, or only `next` is left, no group leaves it out.
@@ -6119,7 +6150,8 @@ pub fn offset_leaves_out(sk: &Sketch, picks: &[String], id: &str, use_chain: boo
         if strays.contains(&next) {
             return true;
         }
-        pending.retain(|c| *c != first && !strays.contains(c) && !order.iter().any(|(o, _)| o == c));
+        selection.taken.extend(order.iter().map(|(c, _)| *c).chain(strays));
+        pending.retain(|c| *c != first && !selection.taken.contains(c));
     }
     false
 }
@@ -6160,21 +6192,23 @@ fn walk_dir_near(sk: &Sketch, curve: usize, forward: bool, at: Vec2) -> Option<(
 /// Whether `host` is walked forward in the chain Offset builds for it from `selection`.
 /// The walk is the one [`offset`] uses: groups in pick order, each dropped once it is taken,
 /// so a curve met in the middle does not change which way the chain runs.
-fn host_chain_forward(sk: &Sketch, host: usize, selection: &[usize], eligible: &std::collections::HashSet<String>, use_chain: bool) -> Option<bool> {
-    let mut pending = selection.to_vec();
+fn host_chain_forward(sk: &Sketch, host: usize, selection: &Picks, eligible: &std::collections::HashSet<String>, use_chain: bool) -> Option<bool> {
+    let mut pending = selection.all.clone();
+    let mut selection = Picks::new(&pending);
     let mut guard = 0usize;
     while let Some(&first) = pending.first() {
         guard += 1;
         if guard > 10_000 {
             return None;
         }
-        let pool = offset_pool(sk, first, &pending, selection, eligible, use_chain);
+        let pool = offset_pool(sk, first, &pending, &selection, eligible, use_chain);
         let (order, _, strays) = chain(sk, first, &pool, &pending);
         if let Some((_, forward)) = order.iter().find(|(curve, _)| *curve == host) {
             return Some(*forward);
         }
         let before = pending.len();
-        pending.retain(|curve| *curve != first && !strays.contains(curve) && !order.iter().any(|(index, _)| index == curve));
+        selection.taken.extend(order.iter().map(|(c, _)| *c).chain(strays));
+        pending.retain(|curve| *curve != first && !selection.taken.contains(curve));
         if pending.len() == before {
             return None;
         }
@@ -6190,7 +6224,7 @@ fn host_chain_forward(sk: &Sketch, host: usize, selection: &[usize], eligible: &
 fn tangent_matched_distance(
     sk: &Sketch,
     order: &[(usize, bool)],
-    selection: &[usize],
+    selection: &Picks,
     eligible: &std::collections::HashSet<String>,
     use_chain: bool,
     d0: f64,
@@ -6221,7 +6255,7 @@ fn tangent_matched_distance(
         let Some((start, end)) = sk.curves.get(spur).and_then(|curve| curve.kind.ends()) else { continue };
         for contact in [start, end] {
             for &(p, host) in &held {
-                if p != contact || host == spur || in_order(host) || !selection.contains(&host) {
+                if p != contact || host == spur || in_order(host) || !selection.all.contains(&host) {
                     continue;
                 }
                 if tangents.iter().any(|&(a, b)| (a == spur && b == host) || (a == host && b == spur)) {
@@ -6254,14 +6288,14 @@ fn tangent_matched_distance(
 /// Build every side of one connected source group. The pool is frozen before any output
 /// is created, so later groups cannot accidentally walk a newly created offset. The stray picks
 /// a closed chain leaves alone (see [`chain`]) come back with the sides.
-/// `selection` is every curve the command was given, in pick order. It stays put while groups
-/// are consumed, so a line offset after the curve it ends on still sees that curve.
+/// `selection` keeps every curve the command was given while groups are consumed, so a line offset
+/// after the curve it ends on still sees that curve.
 /// Where the chain that ends before a helper line (see [`chain`]) can't be offset, the one that goes
 /// on along it is tried.
 fn offset_group_or_along(
     sk: &mut Sketch,
     ids: &[String],
-    selection: &[usize],
+    selection: &Picks,
     eligible: &std::collections::HashSet<String>,
     options: OffsetOptions,
 ) -> Result<(Vec<Side>, Vec<String>)> {
@@ -6284,7 +6318,7 @@ fn offset_group_or_along(
 fn offset_group(
     sk: &mut Sketch,
     ids: &[String],
-    selection: &[usize],
+    selection: &Picks,
     eligible: &std::collections::HashSet<String>,
     options: OffsetOptions,
     helpers: bool,
@@ -6437,7 +6471,7 @@ fn offset_rung(
     sk: &mut Sketch,
     cmd: &str,
     ids: &[String],
-    selection: &[usize],
+    selection: &Picks,
     eligible: &std::collections::HashSet<String>,
     options: OffsetOptions,
     names: &[String],
@@ -6535,7 +6569,7 @@ fn offset_ladder(
     sk: &mut Sketch,
     cmd: &str,
     ids: &[String],
-    selection: &[usize],
+    selection: &Picks,
     eligible: &std::collections::HashSet<String>,
     options: OffsetOptions,
     instances: usize,
@@ -6664,8 +6698,9 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let made: Vec<String> = std::iter::once(param.clone()).chain(param2.clone()).collect();
         let first_offset = sk.offsets.len();
-        let selection: Vec<usize> =
+        let picks: Vec<usize> =
             ids.iter().map(|id| sk.curve_index(id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))).collect::<Result<_>>()?;
+        let mut selection = Picks::new(&picks);
         let mut pending = ids.clone();
         let mut sides = Vec::new();
         while !pending.is_empty() {
@@ -6673,6 +6708,7 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
             let (group, sources) = offset_ladder(sk, cmd, &pending, &selection, &eligible, options, instances, &made)?;
             let before = pending.len();
             pending.retain(|id| !sources.contains(id));
+            selection.taken.extend(sources.iter().filter_map(|id| sk.curve_index(id)));
             if pending.len() == before {
                 return Err(bad(cmd, "offset did not consume its source selection"));
             }

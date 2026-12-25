@@ -12,8 +12,8 @@ use solidcraft_kernel::api::{Vec3, curves::Curve as ExactCurve};
 use solidcraft_sketch::{ConstraintKind, Curve, CurveKind, LinkSource, Shape, Sketch};
 
 use super::{
-    CHAIN_MEETS, CLOSING_TRIES, END_CELL, ENDPOINT_JOIN, TOL, chain, coincident_points, copy_through, find_point, involved_points, offset_leaves_out,
-    offset_pool, union_points,
+    CHAIN_MEETS, CLOSING_TRIES, END_CELL, ENDPOINT_JOIN, Picks, TOL, chain, coincident_points, copy_through, find_point, involved_points,
+    offset_leaves_out, offset_pool, union_points,
 };
 use crate::{Result, Session};
 
@@ -212,7 +212,7 @@ fn offset_joins_an_arc_and_a_picked_construction_line() {
 }
 
 /// #5569: how many curves each chain has, and whether it closes, is the same whichever curve is
-/// picked first. Drawn lines and construction lines, each by its own points, meet at equal
+/// picked first, and no curve is offset twice. Drawn lines and construction lines, each by its own points, meet at equal
 /// coordinates.
 #[test]
 fn offset_of_drawn_and_construction_lines_does_not_depend_on_the_pick_order() {
@@ -227,6 +227,9 @@ fn offset_of_drawn_and_construction_lines_does_not_depend_on_the_pick_order() {
         let picks: Vec<String> = picks.iter().map(|p| p.to_string()).collect();
         run(&mut s, "sketch.offset", json!({"curves": picks, "distance": 0.5}));
         let sk = sketch(&s);
+        let sources: Vec<&String> = sk.offsets.iter().flat_map(|o| &o.sources).map(|(id, _)| id).collect();
+        let twice = sources.iter().find(|id| sources.iter().filter(|other| other == id).count() > 1);
+        assert_eq!(twice, None, "a curve is offset twice: {picks:?} {sources:?}");
         let mut chains: Vec<_> = sk.offsets.iter().map(|o| (o.sources.len(), o.closed)).collect();
         chains.sort_unstable();
         chains
@@ -265,6 +268,13 @@ fn offset_of_drawn_and_construction_lines_does_not_depend_on_the_pick_order() {
         ("the path alone", outline, path, &["far"], &[(2, false)]),
         ("a triangle of one drawn line and two others", one, &[up, back], &["a", "up"], &[(3, true)]),
         ("a line beside one that is not picked", one, &[up, radius], &["a", "up"], &[(2, false)]),
+        (
+            "a dashed line past a corner, on to a triangle",
+            &[("s1", [164.0, 127.9], [211.2, 15.4]), ("s2", [211.2, 15.4], [223.3, 2.1])],
+            &[("side", [223.3, 2.1], [164.0, 127.9]), ("spur", [211.2, 15.4], [225.4, 58.4]), ("between", [164.0, 127.9], [225.4, 58.4])],
+            &["side", "spur", "s2"],
+            &[(2, false), (3, true)],
+        ),
         ("two picked lines at one end", one, &[up, radius], &["a", "up", "radius"], &[one_open, (2, false)]),
         (
             "a line that meets a drawn one not picked",
@@ -279,6 +289,14 @@ fn offset_of_drawn_and_construction_lines_does_not_depend_on_the_pick_order() {
             assert_eq!(offset(drawn, dashed, &picks), *expected, "{what}: {picks:?}");
         }
     }
+    // Where three drawn lines meet, the order decides which of them chain, as without a dashed line:
+    // picked first, `b` has two ways on at that corner, and is offset alone. It is offset once.
+    let end = [37.799, 0.631];
+    let fan: Lines =
+        &[("a", [13.079, -0.227], end), ("b", [22.494, 11.512], end), ("c", [10.158, 13.103], end), ("d", [10.158, 13.103], [22.687, -0.586])];
+    let dashed: Lines = &[("dashed", [13.079, -0.227], [36.3, 12.304])];
+    assert_eq!(offset(fan, dashed, &["dashed", "b"]), [(3, false)]);
+    assert_eq!(offset(fan, dashed, &["b", "dashed"]), [one_open, one_open]);
 }
 
 /// A construction line does not chain with drawn curves at a corner where two of them meet, so one
@@ -12377,7 +12395,7 @@ fn offset_leaves_out_before(sk: &Sketch, picks: &[String], id: &str, use_chain: 
         return false;
     }
     pending.push(next);
-    let selection = pending.clone();
+    let selection = Picks::new(&pending);
     let eligible: HashSet<String> = sk.curves.iter().map(|c| c.id.clone()).collect();
     while let Some(&first) = pending.first().filter(|c| **c != next && pending.contains(&next)) {
         let pool = offset_pool(sk, first, &pending, &selection, &eligible, use_chain);
@@ -12466,7 +12484,7 @@ fn assert_parity_everywhere(sk: &Sketch, picks: &[Vec<usize>]) {
     for picked in picks {
         for start in picked.first().copied().into_iter().chain(0..sk.curves.len()) {
             for use_chain in [true, false] {
-                let pool = offset_pool(sk, start, picked, picked, &eligible, use_chain);
+                let pool = offset_pool(sk, start, picked, &Picks::new(picked), &eligible, use_chain);
                 assert_chain_parity(sk, start, &pool, picked);
             }
         }
@@ -12498,7 +12516,7 @@ fn chain_and_leaves_out_match_the_full_scan_on_random_sketches() {
             let picks: Vec<usize> = (0..1 + rng.below(8)).map(|_| rng.below(n)).collect();
             let start = picks[0];
             for use_chain in [true, false] {
-                let pool = offset_pool(&sk, start, &picks, &picks, &eligible, use_chain);
+                let pool = offset_pool(&sk, start, &picks, &Picks::new(&picks), &eligible, use_chain);
                 let got = chain(&sk, start, &pool, &picks);
                 assert_eq!(got, chain_before(&sk, start, &pool, &picks), "round {round}, picks {picks:?}, chain {use_chain}");
                 closed += usize::from(got.1);
