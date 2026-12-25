@@ -2883,7 +2883,21 @@ impl OffsetExecutive {
             // nothing (a draft's local operation, solidcraft#18374) has no opening to ask
             // about: the point alone says.
             let opens = !self.shell_faces().is_empty();
-            if opens && !self.under_an_opening(original, b, &stretches, chain)? {
+            // (not in the fork, solidcraft#40070) So can one that is not, where that point is
+            // farther than the wall from every wall of the body: no wall holds it. A slot's roof
+            // ends so where the corner of a taller slot, moved out by the wall, reaches past the
+            // slot's own moved side: the hollow goes on under that corner. Most shells close with
+            // it dropped too, so it is only kept when the shell is made again
+            // (`Kernel::inside_out_regions`).
+            let within_wall = opens
+                && !self.under_an_opening(original, b, &stretches, chain)?
+                && if kernel.inside_out_regions.kept() {
+                    !self.beyond_every_wall(kernel, original, b, f, &stretches, chain)?
+                } else {
+                    kernel.inside_out_regions.note();
+                    true
+                };
+            if within_wall {
                 // the region lies within a wall: the walls across it are carried on past it so
                 // the merge cuts them where they meet, unless they already pass through each
                 // other from its ends (solidcraft#31742): a strip past such walls meets nothing,
@@ -4658,45 +4672,9 @@ impl OffsetExecutive {
         chain: &[usize],
     ) -> Result<bool> {
         let wall = self.offset_distance();
-        let surface = present(face::surface(b, f)?, FACE_NO_SURFACE)?.clone_for_evaluation()?;
-        // a point of the region: the middle of its stretches' middles, on the surface
-        let mut mid = Point3::new(0.0, 0.0, 0.0);
-        for &ss in chain {
-            mid += at(stretches, ss)?.mid - Point3::new(0.0, 0.0, 0.0);
-        }
-        #[allow(clippy::cast_precision_loss)] // a loop's stretch count
-        let count = chain.len() as f64;
-        mid = Point3::new(0.0, 0.0, 0.0) + (mid - Point3::new(0.0, 0.0, 0.0)) * (1.0 / count);
-        let domain = surface.natural_uv_domain_with_nurb(kernel)?;
-        let solutions = live_owned_surface_global_point_solve(
-            kernel,
-            &surface,
-            b,
-            f,
-            &domain,
-            SolverOperation::Minimize,
-            mid,
-            wall,
-            SolutionRequested::Single,
-        )?;
-        let Some(first) = solutions.first() else {
+        let Some(q) = self.just_past_region(kernel, original, b, f, stretches, chain)? else {
             return Ok(false);
         };
-        let uv = Point2::new(first.param(0)?, first.param(1)?);
-        let p = surface.evaluate_point(kernel, uv)?;
-        let Ok(n) = surface
-            .evaluate_normal(kernel, uv, Side::Left, Side::Left)?
-            .unitize()
-        else {
-            return Ok(false);
-        };
-        let Some(sign) = self.outward_of_body(kernel, original, f, p, n, wall)? else {
-            return Ok(false);
-        };
-        // the face's cavity side is against the body's outward normal; the region's the
-        // other one
-        let step = 1.0e-3 * wall;
-        let q = p + n * (sign * step);
         let zone = brep_zone_tol_3d(kernel, original, SmallTopoType::NormalSize);
         let classified =
             BrepQuery::of_brep(original).point_3d_classify(kernel, original, q, zone, true)?;
@@ -4785,6 +4763,84 @@ impl OffsetExecutive {
             }
         }
         Ok(true)
+    }
+
+    /// The point just past the region of offset face `f` that the stretches `chain` wind round the
+    /// other way, on the side the cavity would lie on: a thousandth of the wall off the middle of
+    /// the region. `None` where the face, its normal or the body's outward side cannot be read.
+    fn just_past_region(
+        &self,
+        kernel: &Kernel,
+        original: &mut Brep,
+        b: &mut Brep,
+        f: FaceId,
+        stretches: &[LoopStretch],
+        chain: &[usize],
+    ) -> Result<Option<Point3>> {
+        let wall = self.offset_distance();
+        let surface = present(face::surface(b, f)?, FACE_NO_SURFACE)?.clone_for_evaluation()?;
+        // a point of the region: the middle of its stretches' middles, on the surface
+        let mut mid = Point3::new(0.0, 0.0, 0.0);
+        for &ss in chain {
+            mid += at(stretches, ss)?.mid - Point3::new(0.0, 0.0, 0.0);
+        }
+        #[allow(clippy::cast_precision_loss)] // a loop's stretch count
+        let count = chain.len() as f64;
+        mid = Point3::new(0.0, 0.0, 0.0) + (mid - Point3::new(0.0, 0.0, 0.0)) * (1.0 / count);
+        let domain = surface.natural_uv_domain_with_nurb(kernel)?;
+        let solutions = live_owned_surface_global_point_solve(
+            kernel,
+            &surface,
+            b,
+            f,
+            &domain,
+            SolverOperation::Minimize,
+            mid,
+            wall,
+            SolutionRequested::Single,
+        )?;
+        let Some(first) = solutions.first() else {
+            return Ok(None);
+        };
+        let uv = Point2::new(first.param(0)?, first.param(1)?);
+        let p = surface.evaluate_point(kernel, uv)?;
+        let Ok(n) = surface
+            .evaluate_normal(kernel, uv, Side::Left, Side::Left)?
+            .unitize()
+        else {
+            return Ok(None);
+        };
+        let Some(sign) = self.outward_of_body(kernel, original, f, p, n, wall)? else {
+            return Ok(None);
+        };
+        // the face's cavity side is against the body's outward normal; the region's the
+        // other one
+        let step = 1.0e-3 * wall;
+        Ok(Some(p + n * (sign * step)))
+    }
+
+    /// (not in the fork, solidcraft#40070) Whether the point just past such a region
+    /// ([`Self::just_past_region`]) is farther than the wall from every wall of the body, so that
+    /// no wall holds it ([`super::cavity::beyond_every_wall`]).
+    fn beyond_every_wall(
+        &self,
+        kernel: &mut Kernel,
+        original: &mut Brep,
+        b: &mut Brep,
+        f: FaceId,
+        stretches: &[LoopStretch],
+        chain: &[usize],
+    ) -> Result<bool> {
+        match self.just_past_region(kernel, original, b, f, stretches, chain)? {
+            Some(q) => super::cavity::beyond_every_wall(
+                kernel,
+                original,
+                self.shell_faces(),
+                self.offset_distance().abs(),
+                q,
+            ),
+            None => Ok(false),
+        }
     }
 }
 

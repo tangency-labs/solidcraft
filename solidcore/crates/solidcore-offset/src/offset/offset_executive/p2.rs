@@ -6071,6 +6071,11 @@ pub struct SimpleShell {
 /// thinner than asked
 /// ([`crate::offset::wall_room::wall_kept`]), which is what taking the short wall out is for.
 ///
+/// (not upstream, solidcraft#40070) An inward shell refused after a region of its inset turned
+/// inside out was dropped as lying within a wall is made again with those kept that no wall holds:
+/// they are faces of the hollow, and without them it does not close. That shell, too, is kept only
+/// where it lost no hollow and its wall is nowhere thinner than asked.
+///
 /// # Errors
 ///
 /// Those of [`api_shell_brep_full`]; a cancellation, or an unported step, of a seam's turn.
@@ -6080,10 +6085,30 @@ pub fn shell_brep_simple_reporting(
     options: ShellOptions,
     faces: &[FaceId],
 ) -> Result<SimpleShell> {
-    use crate::offset::wall_room;
     if options.offset.distance >= 0.0 {
         return shell_trying_splits(kernel, original, options, faces);
     }
+    kernel.inside_out_regions.keep(false);
+    let first = shell_trying_short_walls(kernel, original, options, faces);
+    let dropped = kernel.inside_out_regions.keep(false);
+    let refused = match first {
+        Err(e) if dropped && !e.is_cancelled() => e,
+        r => return r,
+    };
+    kernel.inside_out_regions.keep(true);
+    let again = shell_trying_short_walls(kernel, original, options, faces);
+    kernel.inside_out_regions.keep(false);
+    kept_where_whole(kernel, original, options, faces, again, refused)
+}
+
+/// [`shell_brep_simple_reporting`]'s inward shell, with the regions of its inset turned inside out
+/// taken as the kernel says: with its short walls taken out, then with them left to the merge.
+fn shell_trying_short_walls(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<SimpleShell> {
     kernel.short_walls.leave_alone(false);
     let first = shell_cutting_again(kernel, original, options, faces);
     let met = kernel.short_walls.leave_alone(false);
@@ -6094,6 +6119,21 @@ pub fn shell_brep_simple_reporting(
     kernel.short_walls.leave_alone(true);
     let again = shell_trying_splits(kernel, original, options, faces);
     kernel.short_walls.leave_alone(false);
+    kept_where_whole(kernel, original, options, faces, again, refused)
+}
+
+/// The inward shell made `again` after one was `refused`, where it lost no hollow behind an open
+/// face ([`crate::offset::wall_room::opening_lost`]) and its wall is nowhere thinner than asked
+/// ([`crate::offset::wall_room::wall_kept`]); the first refusal otherwise.
+fn kept_where_whole(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+    again: Result<SimpleShell>,
+    refused: SolidError,
+) -> Result<SimpleShell> {
+    use crate::offset::wall_room;
     let wall = -options.offset.distance;
     let kept = again.and_then(|made| {
         let shell = &made.shell;
