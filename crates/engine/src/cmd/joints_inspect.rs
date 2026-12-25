@@ -12,7 +12,7 @@ use std::cell::OnceCell;
 use std::collections::HashMap;
 
 use super::filter::{Row, RowFilter, contents_groups, omit};
-use super::{active_joint_values, joint_id, link_info, named_value_list, placed_assembly, reply, solved_joints};
+use super::{active_joint_values, joint_id, link_info, named_value_list, placed_assembly, reply, solution, solved_joints};
 use crate::schema::joints::{
     EdgeReference, FaceReference, InspectJointResult, InspectedJoint, JointLink, JointSide, LinkRole, MadeBy, Omitted, Reference, ReferenceRole,
     Referent, SketchPointReference, SweptFrom, WorldFrame,
@@ -41,7 +41,8 @@ pub(super) fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         v => vec![joint_id(s, v, cmd)?],
     };
     let st = s.model.state();
-    let sol = joints::solve(&s.doc, &st);
+    // The conflicts with their loops: no degree of freedom is in the reply.
+    let sol = solution(s, &joints::Held::new(), joints::Analysis::Conflicts);
     let vals = active_joint_values(&s.doc);
     let found = Lookup::of(&s.doc, &st);
     let mut joints_by_id = HashMap::new();
