@@ -3680,6 +3680,174 @@ fn a_remove_leaves_out_a_body_that_a_configuration_or_a_folder_suppresses() {
     }
 }
 
+/// Three 4 mm boxes `A`, `B` and `C` made by `MakeA`, `MakeB` and `MakeC`, or three flat 4 mm squares.
+fn three_bodies(sheets: bool) -> Session {
+    let mut s = Session::default();
+    for (body, x) in [("A", 0), ("B", 20), ("C", 40)] {
+        let name = format!("Make{body}");
+        if sheets {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": format!("Square{body}")}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 4, 4]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": format!("Square{body}"), "name": name, "body_name": body}));
+        } else {
+            let new = json!({"length": 4, "width": 4, "height": 4, "corner": [x, 0, 0], "operation": "new_body", "name": name, "body_name": body});
+            run(&mut s, "solid.box", new);
+        }
+    }
+    s
+}
+
+/// The bodies by name, each with the corners of its exact box in nanometres.
+fn places(s: &Session) -> std::collections::BTreeMap<String, [i64; 6]> {
+    let nm = |x: f64| (x * 1e6).round() as i64;
+    let place = |b: &ModelBody| {
+        let at = b.body.exact_bounds().unwrap();
+        [at.min.x, at.min.y, at.min.z, at.max.x, at.max.y, at.max.z].map(nm)
+    };
+    s.model.state().bodies.iter().map(|b| (b.name.clone(), place(b))).collect()
+}
+
+/// The error and the warning of the feature `X`.
+fn said_by_x(s: &Session) -> (Option<String>, Option<String>) {
+    let id = s.doc.features.iter().find(|f| f.name == "X").unwrap().id;
+    let r = s.model.result(id).unwrap();
+    (r.error.clone(), r.warning.clone())
+}
+
+const A_IS_LEFT_OUT: &str = "`A` is left out: the feature that makes it is suppressed";
+
+/// #40453: Move, a Move that copies, Scale, Align and Thicken of two bodies failed with "unknown
+/// body" when the feature that makes one of them was suppressed, and did not do the other either.
+/// They leave that body out now with the note of a Combine, and so does a Pattern of bodies, which
+/// said it could not be copied. The other body comes out as it does with both there, under its own
+/// name, and once the feature is back everything is as it was. Of a body that is deleted they still
+/// say it is unknown: what they made without it is not served again.
+#[test]
+fn features_of_several_bodies_leave_out_one_whose_feature_is_suppressed() {
+    let copies = json!(["ACopy", "BCopy"]);
+    for (command, sheets, params) in [
+        ("solid.move", false, json!({"translate": [0, 30, 0]})),
+        ("solid.move", false, json!({"translate": [0, 30, 0], "copy": true, "body_names": copies})),
+        ("solid.scale", false, json!({"factor": 2})),
+        ("solid.align", false, json!({"from": [0, 0, 0], "to": [0, 50, 0]})),
+        ("surface.thicken", true, json!({"thickness": 1, "body_names": copies})),
+        ("solid.pattern.rectangular", false, json!({"dir1": [0, 1, 0], "count1": 2, "spacing1": 30})),
+    ] {
+        for listed in [&["A", "B"][..], &["A"]] {
+            for row in [false, true] {
+                let what = format!("{command} {params} of {listed:?}, by a row {row}");
+                let mut s = three_bodies(sheets);
+                let before = places(&s);
+                let mut asked = params.clone();
+                asked["bodies"] = json!(listed);
+                asked["name"] = json!("X");
+                if asked.get("body_names").is_some() && listed.len() == 1 {
+                    asked["body_names"] = json!(["ACopy"]);
+                }
+                run(&mut s, command, asked);
+                // A feature after it, beside the other bodies.
+                run(
+                    &mut s,
+                    "solid.box",
+                    json!({"length": 1, "width": 1, "height": 1, "corner": [90, 0, 0], "operation": "new_body", "body_name": "Late"}),
+                );
+                let full = places(&s);
+                assert_eq!(said_by_x(&s), (None, None), "{what}");
+                let done: Vec<&String> = full.iter().filter(|(n, at)| *n != "Late" && before.get(*n) != Some(at)).map(|(n, _)| n).collect();
+                assert_eq!(done.len(), listed.len(), "{what}: {done:?}");
+                let names = |s: &Session| -> Vec<Vec<String>> { s.doc.features.iter().map(|f| f.body_names.clone()).collect() };
+                let stored = names(&s);
+                let mut rows = Vec::new();
+                if row {
+                    let table = run(&mut s, "config.configure", json!({"params": [], "features": ["MakeA"]}));
+                    let column = table["columns"][0].as_str().unwrap().to_string();
+                    run(&mut s, "config.row", json!({"name": "Bare", "values": {column: true}}));
+                    rows = vec![json!("Bare"), table["rows"][0]["name"].clone()];
+                }
+                let turn = |s: &mut Session, off: bool| {
+                    if row {
+                        run(s, "config.activate", json!({"row": rows[usize::from(!off)]}))
+                    } else {
+                        run(s, "timeline.suppress", json!({"feature": "MakeA", "suppressed": off}))
+                    }
+                };
+                // Everything but `A` and what is made of it, where it is with `A` there.
+                let mut left = full.clone();
+                left.retain(|name, _| !name.starts_with('A'));
+                // A pattern or a mirror with nothing left to copy is still an error.
+                let nothing = command == "solid.pattern.rectangular" && listed.len() == 1;
+                for _ in 0..2 {
+                    turn(&mut s, true);
+                    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+                    for s in [&s, &reopened] {
+                        assert_eq!(places(s), left, "{what}");
+                        let (error, warning) = said_by_x(s);
+                        if nothing {
+                            assert!(error.as_ref().is_some_and(|e| e.contains("unknown body `A`")), "{what}: {error:?}");
+                        } else {
+                            assert_eq!((error, warning.as_deref()), (None, Some(A_IS_LEFT_OUT)), "{what}");
+                        }
+                        assert_eq!(names(s), stored, "{what}: the stored names stay");
+                    }
+                    turn(&mut s, false);
+                    assert_eq!((places(&s), said_by_x(&s)), (full.clone(), (None, None)), "{what}, back");
+                }
+                if !row {
+                    turn(&mut s, true);
+                    run(&mut s, "timeline.delete", json!({"feature": "MakeA"}));
+                    let (error, _) = said_by_x(&s);
+                    assert!(error.as_ref().is_some_and(|e| e.contains("unknown body `A`")), "{what}, deleted: {error:?}");
+                }
+            }
+        }
+    }
+}
+
+/// #40453: where the place of the other bodies hangs on the one left out, or on geometry of another
+/// suppressed feature, the feature stays an error: a turn about an edge of it, a frame on it, the
+/// centre of all the bodies, a construction carried along with it alone. Placed by another body,
+/// they are done as with all of them there.
+#[test]
+fn a_feature_placed_by_a_body_that_is_left_out_is_an_error() {
+    let turn = |x: i32| json!({"bodies": ["A", "B"], "about": {"edge": [x, 0, 2]}, "axis": [0, 0, 1], "angle": "90 deg"});
+    for (command, params, known) in [
+        ("solid.move", turn(0), false),
+        ("solid.move", turn(44), true),
+        ("solid.align", json!({"bodies": ["A", "B"], "from_frame": {"face": [2, 2, 0]}, "to": [0, 0, 10]}), false),
+        ("solid.align", json!({"bodies": ["A", "B"], "from": [0, 0, 0], "to_frame": {"face": [42, 2, 4]}}), true),
+        ("solid.align", json!({"bodies": ["A", "B"], "from": [0, 2, 0], "to_plane": "XZ"}), true),
+        ("solid.scale", json!({"bodies": ["A", "B"], "factor": 2, "about": "centre"}), false),
+        ("solid.scale", json!({"bodies": ["A", "B"], "factor": 2, "about": {"vertex": [0, 0, 0]}}), false),
+        ("solid.scale", json!({"bodies": ["A", "B"], "factor": 2, "about": {"vertex": [44, 0, 0]}}), true),
+        ("solid.move", json!({"bodies": ["A"], "translate": [0, 30, 0], "carry": ["Pole"]}), false),
+        ("solid.move", json!({"bodies": ["A", "B"], "translate": [0, 30, 0], "carry": ["Pole"]}), true),
+    ] {
+        let what = format!("{command} {params}");
+        let mut s = three_bodies(false);
+        let before = places(&s);
+        run(&mut s, "construct.axis.two_points", json!({"a": {"point": [10, 10, 0]}, "b": {"point": [10, 10, 5]}, "name": "Pole"}));
+        let mut asked = params.clone();
+        asked["name"] = json!("X");
+        run(&mut s, command, asked);
+        assert_eq!(said_by_x(&s), (None, None), "{what}");
+        let mut full = places(&s);
+        assert_ne!(full["A"], before["A"], "{what}");
+        run(&mut s, "timeline.suppress", json!({"feature": "MakeA", "suppressed": true}));
+        let (error, warning) = said_by_x(&s);
+        full.remove("A");
+        if known {
+            assert_eq!((error, warning.as_deref()), (None, Some(A_IS_LEFT_OUT)), "{what}");
+            assert_eq!(places(&s), full, "{what}");
+        } else {
+            assert!(error.as_ref().is_some_and(|e| e.contains("the feature that makes it is suppressed")), "{what}: {error:?}");
+            assert_eq!(places(&s)["B"], before["B"], "{what}: nothing is moved");
+        }
+        run(&mut s, "timeline.suppress", json!({"feature": "MakeA", "suppressed": false}));
+        assert_eq!(said_by_x(&s), (None, None), "{what}, back");
+    }
+}
+
 /// A picked point that lies on no face is said to lie on no face, in a millimetre and an inch
 /// design. Before, it was refused as "not supported yet: replacing a face that is not planar",
 /// which blamed a face the pick never found. A point on a curved face still says that.

@@ -19575,12 +19575,13 @@ fn suppressed_body_maker<'a>(doc: &'a Document, f: &Feature, body_name: &str) ->
 /// while suppressed), the key changes so cached suppressed warnings are invalidated.
 /// A Mirror of bodies that leaves out a body whose maker is suppressed is keyed by those makers
 /// too: deleting one fails the Mirror with an unknown body, and must not serve the partial result.
-/// So is a Remove, for the same reason.
+/// So are a Pattern of bodies and what works on the bodies [`bodies_worked_on`] gives (Remove, Move,
+/// Scale, Align, Thicken), for the same reason.
 fn blend_suppressed_makers_digest(doc: &Document, f: &Feature) -> Option<u64> {
     if !doc.features.iter().take_while(|g| g.id != f.id).any(|g| g.suppressed) {
         return None;
     }
-    if let FeatureKind::Mirror { bodies, combine: false, .. } = &f.kind {
+    if let FeatureKind::Mirror { bodies, combine: false, .. } | FeatureKind::Pattern { bodies, .. } = &f.kind {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         "mirror-suppressed-makers".hash(&mut h);
         let mut any = false;
@@ -19592,11 +19593,15 @@ fn blend_suppressed_makers_digest(doc: &Document, f: &Feature) -> Option<u64> {
         }
         return any.then(|| h.finish());
     }
-    if let FeatureKind::Remove { bodies, .. } = &f.kind {
-        let makers: Vec<(usize, &str)> =
-            bodies.iter().enumerate().filter_map(|(k, n)| Some((k, suppressed_maker_of_removed(doc, f, &n.0)?))).collect();
+    if let FeatureKind::Remove { bodies, .. }
+    | FeatureKind::Move { bodies, .. }
+    | FeatureKind::Scale { bodies, .. }
+    | FeatureKind::Align { bodies, .. }
+    | FeatureKind::Thicken { bodies, .. } = &f.kind
+    {
+        let makers: Vec<(usize, &str)> = bodies.iter().enumerate().filter_map(|(k, n)| Some((k, suppressed_maker_of(doc, f, &n.0)?))).collect();
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        ("remove-suppressed-makers", &makers).hash(&mut h);
+        ("left-out-suppressed-makers", &makers).hash(&mut h);
         return (!makers.is_empty()).then(|| h.finish());
     }
     let (FeatureKind::Fillet { body, .. } | FeatureKind::Chamfer { body, .. }) = &f.kind else {
@@ -27636,31 +27641,51 @@ fn body_made_by_suppressed_feature(doc: &Document, f: &Feature, name: &str) -> b
     doc.features.iter().take_while(|g| g.id != f.id).any(|g| g.suppressed && g.body_names.iter().any(|n| n.trim() == name))
 }
 
-/// The name of the feature that made body `name` for Remove `f`, where that feature is suppressed.
-/// Of several features before `f` that make a body of that name, the last one counts: while that one
-/// is not suppressed, the body is missing for another reason (it failed, or the body was used up).
-fn suppressed_maker_of_removed<'a>(doc: &'a Document, f: &Feature, name: &str) -> Option<&'a str> {
+/// The name of the feature that made body `name`, which feature `f` works on, where that feature is
+/// suppressed. Of several features before `f` that make a body of that name, the last one counts:
+/// while that one is not suppressed, the body is missing for another reason (it failed, or the body
+/// was used up).
+fn suppressed_maker_of<'a>(doc: &'a Document, f: &Feature, name: &str) -> Option<&'a str> {
     let makes = |g: &&Feature| g.body_names.iter().any(|n| n.trim() == name.trim());
     let last = doc.features.iter().take_while(|g| g.id != f.id).filter(makes).last()?;
     last.suppressed.then_some(last.name.as_str())
 }
 
-/// The bodies that Remove `f` (`bodies`, and those the features `body_features` make) takes out of
-/// `st`. One whose feature is suppressed is left out, and `warning` says so, as a Combine leaves out
-/// a tool (#13474): there is nothing to remove, so where that goes for all of them none are left.
-/// Any other name that `st` has no body for is still listed, for the caller to refuse.
-fn removed_bodies(
+/// The bodies a feature works on, without those whose feature is suppressed ([`bodies_worked_on`]).
+struct WorkedOn {
+    bodies: Vec<crate::BodyName>,
+    /// The places of the bodies left out in the list the feature names.
+    left_out: Vec<usize>,
+    /// Every body is left out: there is nothing to do.
+    nothing: bool,
+}
+
+impl WorkedOn {
+    /// The place each of `bodies` has among them and those left out: what is stored for each body
+    /// (a copy's name, its frame) keeps to its own while another one is left out.
+    fn places(&self) -> Vec<usize> {
+        (0..).filter(|k| !self.left_out.contains(k)).take(self.bodies.len()).collect()
+    }
+}
+
+/// The bodies feature `f` works on in `st`: `bodies`, and those the features `body_features` make.
+/// One whose feature is suppressed is left out, and `warning` says so, as a Combine leaves out a
+/// tool (#13474): the feature does the others, and nothing where that goes for all of them. Any other
+/// name that `st` has no body for is still listed, for the caller to refuse.
+fn bodies_worked_on(
     doc: &Document,
     st: &ModelState,
     f: &Feature,
     bodies: &[crate::BodyName],
     body_features: &[FeatureId],
     warning: &mut Option<String>,
-) -> Result<Vec<crate::BodyName>> {
+) -> Result<WorkedOn> {
     let mut named = Vec::with_capacity(bodies.len());
-    for n in bodies {
-        if st.body(n).is_none() && suppressed_maker_of_removed(doc, f, n).is_some() {
-            append_warning(warning, format!("`{n}` is left out: the feature that makes it is suppressed"));
+    let mut left_out = Vec::new();
+    for (k, n) in bodies.iter().enumerate() {
+        if st.body(n).is_none() && suppressed_maker_of(doc, f, n).is_some() {
+            append_warning(warning, left_out_note(n));
+            left_out.push(k);
         } else {
             named.push(n.clone());
         }
@@ -27672,9 +27697,50 @@ fn removed_bodies(
         for g in suppressed {
             append_warning(warning, format!("`{}` is left out: the feature is suppressed", g.name));
         }
-        return Ok(named);
+        return Ok(WorkedOn { bodies: named, left_out, nothing: true });
     }
-    resolve_body_inputs(doc, st, f, &named, body_features, warning)
+    let bodies = resolve_body_inputs(doc, st, f, &named, body_features, warning)?;
+    Ok(WorkedOn { bodies, left_out, nothing: false })
+}
+
+/// What a feature says of a body it leaves out because the feature that makes it is suppressed.
+fn left_out_note(body: &str) -> String {
+    format!("`{body}` is left out: the feature that makes it is suppressed")
+}
+
+/// Refuses feature `f`, which leaves out some of its `bodies` (`left_out`, their places), where the
+/// geometry it is placed by (`reference`, an edge, a face, a frame on one) was picked on one of
+/// those, or on what another suppressed feature makes. Where that geometry would be isn't known: the
+/// place saved with the pick, or what else lies there now, would put the other bodies wrong with no
+/// error. A pick that names no feature can't be told apart from these, and is refused too.
+fn placed_by_what_is_there<T: serde::Serialize>(
+    doc: &Document,
+    f: &Feature,
+    reference: &Option<T>,
+    bodies: &[crate::BodyName],
+    left_out: &[usize],
+) -> Result<()> {
+    let Some(reference) = reference.as_ref().filter(|_| !left_out.is_empty()) else { return Ok(()) };
+    let text = serde_json::to_string(reference).map_err(|e| DocError::Invalid(e.to_string()))?;
+    let on_body = left_out.iter().filter_map(|k| bodies.get(*k)).any(|n| serde_json::to_string(&n.0).is_ok_and(|n| text.contains(&n)));
+    // The features named by its faces and edges (`F12:+z`).
+    let ids: Vec<u64> = text
+        .match_indices('F')
+        .filter(|(at, _)| !text.get(..*at).and_then(|t| t.chars().next_back()).is_some_and(char::is_alphanumeric))
+        .filter_map(|(at, _)| {
+            let rest = text.get(at + 1..)?;
+            let digits = rest.find(|c: char| !c.is_ascii_digit())?;
+            matches!(rest.as_bytes().get(digits), Some(b':' | b'.')).then(|| rest.get(..digits)?.parse().ok())?
+        })
+        .collect();
+    let gone = |id: &u64| doc.features.iter().take_while(|g| g.id != f.id).any(|g| g.suppressed && g.id == *id);
+    let picked = ["\"at\":", "\"pick\":"].iter().any(|key| text.contains(key));
+    if on_body || ids.iter().any(gone) || (picked && ids.is_empty()) {
+        return Err(DocError::Invalid(
+            "what the bodies are placed by was picked on a body that isn't there: the feature that makes it is suppressed".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// A Combine cut's tools grown by its clearance `offset` (#3774), at the picked faces only when
@@ -28282,11 +28348,17 @@ fn pattern_bodies(
     let count = bodies.len();
     let mut skipped = Vec::new();
     let mut left_out = Vec::new();
+    let mut suppressed = Vec::new();
     let mut first_error = None;
     let mut made_slots = Vec::new();
     for (s, (n, entry)) in bodies.iter().zip(prepared).enumerate() {
         let p = match entry {
             Ok(p) => p,
+            Err(PatternPrepError::Missing { error, suppressed: true }) => {
+                suppressed.push((n, error));
+                left_out.push(s);
+                continue;
+            }
             Err(PatternPrepError::Missing { error: e, .. } | PatternPrepError::WrongPlacement(e) | PatternPrepError::LeftOut(e)) => {
                 skipped.push(n.to_string());
                 left_out.push(s);
@@ -28359,14 +28431,18 @@ fn pattern_bodies(
     if !left_out.is_empty() {
         st.pattern_left_out.insert(f.id, left_out);
     }
-    match first_error {
-        Some(e) if skipped.len() == bodies.len() => Err(e),
-        Some(e) => {
-            append_warning(warning, pattern_skipped_note(&skipped, &e));
-            Ok(())
-        }
-        None => Ok(()),
+    if skipped.len() + suppressed.len() == bodies.len()
+        && let Some(e) = suppressed.first().map(|(_, e)| e.clone()).or_else(|| first_error.clone())
+    {
+        return Err(e);
     }
+    for (n, _) in suppressed {
+        append_warning(warning, left_out_note(n));
+    }
+    if let Some(e) = first_error {
+        append_warning(warning, pattern_skipped_note(&skipped, &e));
+    }
+    Ok(())
 }
 
 /// The warning of a body pattern that left out the bodies `skipped`, the first for `why`.
@@ -34518,7 +34594,7 @@ fn replay_planned(
             let before = inputs.before(sources, src)?;
             // The bodies it removed, named or by the features that made them (its own warnings
             // were given when it ran).
-            let bodies = removed_bodies(doc, before, src, bodies, body_features, &mut None)?;
+            let bodies = bodies_worked_on(doc, before, src, bodies, body_features, &mut None)?.bodies;
             let mut gone: Vec<usize> = Vec::new();
             for n in &bodies {
                 let seed = before.body(n).ok_or_else(|| DocError::Unknown(format!("body `{n}`, removed by {}", src.name)))?;
@@ -40262,7 +40338,7 @@ fn eval_feature_kind(
                         // everywhere else: the Combine builds from the tools that are there (#13474).
                         // Only a feature before the Combine can have made a tool.
                         _ if body_made_by_suppressed_feature(doc, f, &t.0) => {
-                            append_warning(warning, format!("`{t}` is left out: the feature that makes it is suppressed"));
+                            append_warning(warning, left_out_note(t));
                         }
                         _ => return Err(DocError::Unknown(format!("body `{t}`"))),
                     },
@@ -40335,7 +40411,10 @@ fn eval_feature_kind(
             eval_finger_joint(doc, vals, f, st, bodies, *count, clearance, *inverted, edge_offset.as_ref(), warning)
         }
         FeatureKind::Scale { bodies, body_features, origin, about, factor, factors, turn, keeps_thread_records } => {
-            let resolved_bodies = resolve_body_inputs(doc, st, f, bodies, body_features, warning)?;
+            let WorkedOn { bodies: resolved_bodies, left_out, nothing } = bodies_worked_on(doc, st, f, bodies, body_features, warning)?;
+            if nothing {
+                return Ok(());
+            }
             if !body_features.is_empty() && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty()) && resolved_bodies.len() > 1 {
                 check_same_body_frame(doc, st, &resolved_bodies, "scaled")?;
             }
@@ -40358,8 +40437,15 @@ fn eval_feature_kind(
             let along = turn.as_ref().filter(|_| k != [k[0]; 3]);
             let o = match about {
                 None => origin.0,
+                // The centre of all of them, which isn't known with one left out.
+                Some(ScaleAbout::Centre) if let Some(n) = left_out.first().and_then(|k| bodies.get(*k)) => {
+                    return Err(DocError::Unknown(format!(
+                        "body `{n}`: the bodies are scaled about their common centre, and the feature that makes it is suppressed"
+                    )));
+                }
                 Some(ScaleAbout::Centre) => bodies_centre(st, &resolved_bodies, along)?,
                 Some(ScaleAbout::Pick { at }) => {
+                    placed_by_what_is_there(doc, f, &Some(at), bodies, &left_out)?;
                     crate::construct::scale_point(&crate::construct::Ctx { doc, vals, st, depth: 0, component: f.component }, at)?
                 }
             };
@@ -40519,12 +40605,35 @@ fn eval_feature_kind(
             st.bodies.push(envelope);
             Ok(())
         }
-        FeatureKind::Move { bodies, body_features, copy, copy_frames, carry, leave, .. } => {
-            let resolved_bodies = resolve_body_inputs(doc, st, f, bodies, body_features, warning)?;
+        FeatureKind::Move { bodies, body_features, copy, copy_frames, carry, leave, rotate_about, .. } => {
+            let worked_on = bodies_worked_on(doc, st, f, bodies, body_features, warning)?;
+            let places = worked_on.places();
+            let WorkedOn { bodies: resolved_bodies, left_out, nothing } = worked_on;
+            // A carried construction goes with the bodies, in the frame of the first of them. Left
+            // where it is, what is built on it later would be in the wrong place with no error.
+            let first_frame_lost = left_out.first() == Some(&0) && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty());
+            if !*copy && !carry.is_empty() && (nothing || first_frame_lost) {
+                return Err(match bodies.first() {
+                    Some(n) => DocError::Unknown(format!(
+                        "body `{n}`: the constructions this move carries go with it, and the feature that makes it is suppressed"
+                    )),
+                    None => DocError::Invalid("no input bodies remain for the constructions this move carries to go with".into()),
+                });
+            }
+            // The names stored for the copies of the bodies left out stay theirs.
+            st.pattern_left_out.remove(&f.id);
+            if *copy && !left_out.is_empty() {
+                st.pattern_left_out.insert(f.id, left_out.clone());
+            }
+            if nothing {
+                st.moved.remove(&f.id);
+                return Ok(());
+            }
+            placed_by_what_is_there(doc, f, rotate_about, bodies, &left_out)?;
             if !body_features.is_empty() && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty()) && resolved_bodies.len() > 1 {
                 check_same_body_frame(doc, st, &resolved_bodies, "moved")?;
             }
-            let expected_frames = if body_features.is_empty() { resolved_bodies.len() } else { bodies.len() };
+            let expected_frames = bodies.len();
             if !copy_frames.is_empty()
                 && (!*copy || copy_frames.len() != expected_frames || copy_frames.iter().any(|m| !crate::valid_transfer_matrix(m)))
             {
@@ -40533,12 +40642,20 @@ fn eval_feature_kind(
             let resolved_frames: Vec<Option<Mat>> = if copy_frames.is_empty() {
                 Vec::new()
             } else if body_features.is_empty() {
-                copy_frames.iter().copied().map(Some).collect()
+                places.iter().map(|k| copy_frames.get(*k).copied()).collect()
             } else {
                 resolved_bodies.iter().map(|n| bodies.iter().position(|b| b == n).and_then(|j| copy_frames.get(j).copied())).collect()
             };
             // A turn picked on an edge follows the edge where it is now (#17974).
-            let (t, origin, axis, ang) = move_motion(doc, vals, st, f, warning)?;
+            let mut lost = None;
+            let (t, origin, axis, ang) = move_motion(doc, vals, st, f, &mut lost)?;
+            if let Some(why) = lost {
+                // The line saved with the pick is no place for the other bodies to turn about.
+                if !left_out.is_empty() {
+                    return Err(DocError::Invalid(why));
+                }
+                append_warning(warning, why);
+            }
             // With `copy` set, the source body is kept in place and the transform lands on a new
             // body pushed beside it instead of replacing it.
             let base_motion = crate::rigid(t, origin, axis, ang);
@@ -40607,7 +40724,7 @@ fn eval_feature_kind(
                     let (nb, motion) = res?;
                     if *copy {
                         let traced = moved_copy(&mb, nb, 1);
-                        let name = copy_body_name(st, f, output, &mb.name);
+                        let name = copy_body_name(st, f, places.get(output).copied().unwrap_or(output), &mb.name);
                         copy_sheet(st, &mb.name, &name, &motion);
                         let mut copy_mb = ModelBody::traced_new(name, traced, f.id);
                         copy_mb.repair_issue = mb.repair_issue.as_ref().map(|issue| retarget_repair_issue(issue, &mb.name, &copy_mb.name));

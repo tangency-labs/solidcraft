@@ -7675,13 +7675,16 @@ impl Feature {
     /// plate and `2·i + 1` for its face plate, and a skipped end or a missing face plate leaves
     /// its slots empty, so the later ends keep their names. A Joint Plate keeps fixed slots per
     /// joint for its plates and each member's packers (`joint_plate::evaluate`). A Mirror of bodies keeps slot `i` for
-    /// body `i`'s copy, and a body it leaves out (its feature suppressed) leaves its slot empty.
+    /// body `i`'s copy, and a body it leaves out (its feature suppressed) leaves its slot empty. So do
+    /// a Move that copies and a Thicken.
     pub fn body_name_slots_left_out(&self, count: usize, left_out: &[usize]) -> Vec<usize> {
         let skip: std::collections::HashSet<u64> = match &self.kind {
             FeatureKind::Import { skip, .. } => skip.iter().copied().collect(),
-            FeatureKind::FrameEndPlate { .. } | FeatureKind::FrameJointPlate { .. } | FeatureKind::Mirror { combine: false, .. } => {
-                left_out.iter().map(|s| *s as u64).collect()
-            }
+            FeatureKind::FrameEndPlate { .. }
+            | FeatureKind::FrameJointPlate { .. }
+            | FeatureKind::Mirror { combine: false, .. }
+            | FeatureKind::Move { copy: true, .. }
+            | FeatureKind::Thicken { .. } => left_out.iter().map(|s| *s as u64).collect(),
             _ => Default::default(),
         };
         (0..count.saturating_add(skip.len())).filter(|k| !skip.contains(&(*k as u64))).take(count).collect()
@@ -7713,7 +7716,7 @@ impl Feature {
         // An Endplate Connector keeps the names of trailing ends it skips for now; its redefine
         // drops removed ends' names.
         let keeps_all = matches!(self.kind, FeatureKind::Import { .. } | FeatureKind::FrameEndPlate { .. } | FeatureKind::FrameJointPlate { .. })
-            || (matches!(self.kind, FeatureKind::Mirror { .. }) && !left_out.is_empty());
+            || (matches!(self.kind, FeatureKind::Mirror { .. } | FeatureKind::Move { .. } | FeatureKind::Thicken { .. }) && !left_out.is_empty());
         let len = if keeps_all { len.max(self.body_names.len()) } else { len };
         self.body_names.resize(len, String::new());
         for (slot, name) in slots.iter().zip(made) {
