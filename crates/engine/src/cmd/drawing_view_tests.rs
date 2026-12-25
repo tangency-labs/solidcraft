@@ -6354,7 +6354,7 @@ fn a_detail_of_a_flat_view_draws_the_perforations_holes_in_its_region() {
     assert_eq!(holes.len(), 3, "{holes:?}");
     let full = std::f64::consts::TAU;
     let row = 7.5 + 5.0 * 3f64.sqrt();
-    for (x, y, sweep) in [(7.5, 7.5, full), (12.5, row, full), (17.5, 7.5, full - 2.0 * 0.6f64.acos())] {
+    for (x, y, sweep) in [(7.5, 7.5, full), (12.5, row, full), (17.5, 7.5, full - 2.0 * 0.6f64.det_acos())] {
         let at = Vec2::new(300.0, 150.0) + (Vec2::new(x, y) - Vec2::new(9.5, 10.5)) * 2.0;
         assert_eq!(holes.iter().filter(|(c, swept)| c.dist(at) < 1e-6 && (swept - sweep).abs() < 1e-6).count(), 1, "{x} {y}: {holes:?}");
     }
