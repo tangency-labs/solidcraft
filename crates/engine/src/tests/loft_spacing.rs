@@ -215,3 +215,28 @@ fn a_loft_angle_0_69_0_refused_between_circles_builds_when_opened() {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     assert!((volume(&mut s) - (8000.0 + 2249.316941337)).abs() < 1e-3, "rebuilt: {}", volume(&mut s));
 }
+
+/// #38677: `loft-through-its-axis-0.72.0.sc`, saved by SolidCraft 0.72.0: circles of radius 8, 3 and 4
+/// about the z axis at 0, 10 and 12, lofted with a g3 end. The wall that meets that end runs its radius
+/// through 0 between the last two circles, so it passes through its own axis; 0.72.0 built it without a
+/// word, with 9861.150196 mm3 (its own number: no solid has this shape).
+///
+/// The design opens as saved. The rebuild refuses the loft, which is said, and the body as saved is
+/// kept. Undo shows what is rebuilt: the loft with its reason, and no body.
+#[test]
+fn a_loft_through_its_own_axis_saved_by_0_72_0_opens_as_saved_and_says_why_it_no_longer_builds() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-through-its-axis-0.72.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let refused = |s: &Session| s.model.results.iter().filter_map(|r| r.error.as_deref()).any(|e| e.contains("through one point"));
+    let saved = 9861.150196360668;
+    run(&mut s, "doc.open", json!({"path": path}));
+    let shown = volume(&mut s);
+    assert!(rel(shown, saved) < 1e-9, "shown as saved: {shown}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("L came out differently") && said.contains("no longer built"), "{said}");
+    let kept = volume(&mut s);
+    assert!(rel(kept, saved) < 1e-9, "kept as saved: {kept}");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(refused(&s), "{:?}", s.model.results);
+    assert!(s.model.state().body("L").is_none(), "no body is rebuilt");
+}

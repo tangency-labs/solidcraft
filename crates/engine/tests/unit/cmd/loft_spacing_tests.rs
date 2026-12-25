@@ -623,3 +623,57 @@ fn old_spacing(design: &mut Value) {
         _ => {}
     }
 }
+
+/// #38677: three circles about one leaning axis (radius 7.751, 2.734 and 3.18, the last two 1.273
+/// apart) with a g3 end. The end sets the speed 13.755 over the last tenth of the way, and the one
+/// quartic wall that meets it runs its radius through 0 at t = 0.012 to -73 mm and back through 0
+/// at t = 0.82: the wall passes through its own axis twice, and no solid has it. The loft says so,
+/// where it was built and the cylinder cut along its axis was refused later. Between two circles of
+/// radius 7 and 2, 12 apart on the same axis, the wall is r = 2 + 5 (1 - t)⁴ and the solid holds
+/// 1060 π/9 mm³; a hole of radius 1 along the axis takes 12 π from it.
+#[test]
+fn a_loft_whose_wall_passes_through_its_axis_says_so_and_a_sound_one_is_drilled() {
+    use std::f64::consts::PI;
+    let mut s = crate::session();
+    let axis = [0.113_093_474_968_040_45, 0.960_536_520_351_449_2, -0.254_124_888_570_134_8];
+    let at = |z: f64| axis.map(|a| a * z);
+    let circle = |s: &mut Session, name: &str, origin: [f64; 3], x: [f64; 3], y: [f64; 3], r: f64| {
+        run(s, "sketch.create", json!({"plane": {"origin": origin, "x_dir": x, "y_dir": y}, "name": name}));
+        run(s, "sketch.circle.center", json!({"center": [0, 0], "radius": r}));
+        run(s, "sketch.finish", json!({}));
+    };
+    let (x, y) = (
+        [-0.978_194_963_494_023_9, 0.152_479_667_158_808_3, 0.141_012_639_497_545_06],
+        [0.174_196_668_494_488_64, 0.232_636_076_682_592_9, 0.956_836_441_880_822_3],
+    );
+    circle(&mut s, "S0", [0.0; 3], x, y, 7.751);
+    circle(
+        &mut s,
+        "S1",
+        [1.283_203_804_377_374_1, 10.898_631_574_515_683, -2.883_402_635_672_177_4],
+        [-0.027_420_105_984_509_252, -0.252_651_128_658_190_7, -0.967_168_829_613_289_9],
+        [-0.993_205_922_106_514_6, 0.116_348_615_199_634_27, -0.002_235_180_904_523_820_2],
+        2.734,
+    );
+    circle(
+        &mut s,
+        "S2",
+        [1.427_183_107_359_186_5, 12.121_490_618_575_114, -3.206_929_031_310_816_3],
+        [-0.711_493_654_679_054, 0.256_818_334_528_031_93, 0.654_080_363_871_054_7],
+        [0.693_532_007_387_616_3, 0.106_836_024_455_134_56, 0.712_460_117_204_833_7],
+        3.18,
+    );
+    let through = json!({"sections": [{"sketch": "S0"}, {"sketch": "S1"}, {"sketch": "S2"}], "continuity": ["g0", "g3"], "body_name": "L"});
+    let refused = s.execute("solid.loft", &through).expect_err("the wall passes through its axis").to_string();
+    assert!(refused.contains("through one point"), "{refused}");
+
+    circle(&mut s, "Wide", at(0.0), x, y, 7.0);
+    circle(&mut s, "Narrow", at(12.0), x, y, 2.0);
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Wide"}, {"sketch": "Narrow"}], "continuity": ["g0", "g3"], "body_name": "Sound"}));
+    let whole = 1060.0 * PI / 9.0;
+    let got = size(&mut s, "Sound");
+    assert!((got - whole).abs() < 1e-6 * whole, "{got} for {whole}");
+    run(&mut s, "solid.cylinder", json!({"base": at(-1.0), "axis": axis, "radius": 1.0, "height": 14.0, "operation": "cut"}));
+    let (got, left) = (size(&mut s, "Sound"), whole - 12.0 * PI);
+    assert!((got - left).abs() < 1e-6 * left, "{got} for {left}");
+}
