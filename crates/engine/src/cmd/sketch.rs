@@ -955,17 +955,26 @@ fn shrank_to_point(before: f64, after: f64) -> bool {
 /// The first line or circle that solving `before` into `after` shrank to a point: longer (or
 /// wider) than 1e-3 before and shorter than 1e-5 after. A length a dimension asks for is never
 /// that short. 1e-6 let a side squeezed to 1.2e-6 by one solve through, and the next solve
-/// took it the rest of the way. A line just above that length counts as well when the solve lost
-/// its direction ([`off_its_axis`]).
+/// took it the rest of the way. An arc is judged twice, by its radius and by its length, each
+/// against its own size before: an arc whose sweep closes up has both ends on one point, whatever
+/// its radius, and an arc that was a hair long still loses its radius to nothing. A line a
+/// little longer than 1e-5 after counts as well when the solve lost its direction
+/// ([`off_its_axis`]).
 fn shrunk(before: &Sketch, after: &Sketch) -> Option<String> {
-    let size = |sk: &Sketch, i: usize| match sk.curves.get(i).map(|c| &c.kind) {
-        Some(CurveKind::Line { .. }) => line_pts(sk, i).map(|(a, b)| a.dist(b)),
-        Some(CurveKind::Arc { .. } | CurveKind::Circle { .. }) => sk.radius(i),
-        _ => None,
+    let sizes = |sk: &Sketch, i: usize| -> [Option<f64>; 2] {
+        match sk.curves.get(i).map(|c| &c.kind) {
+            Some(CurveKind::Line { .. }) => [line_pts(sk, i).map(|(a, b)| a.dist(b)), None],
+            Some(CurveKind::Arc { .. }) => [sk.radius(i), arc_len(sk, i)],
+            Some(CurveKind::Circle { .. }) => [sk.radius(i), None],
+            _ => [None; 2],
+        }
     };
     (0..before.curves.len().min(after.curves.len()))
         .find(|&i| {
-            matches!((size(before, i), size(after, i)), (Some(b), Some(a)) if shrank_to_point(b, a) || (b > 1e-3 && a < 1e-3 && off_its_axis(after, i)))
+            let (b, a) = (sizes(before, i), sizes(after, i));
+            b.iter()
+                .zip(&a)
+                .any(|pair| matches!(pair, (Some(b), Some(a)) if shrank_to_point(*b, *a) || (*b > 1e-3 && *a < 1e-3 && off_its_axis(after, i))))
         })
         .and_then(|i| after.curves.get(i).map(|c| c.id.clone()))
 }
@@ -4162,7 +4171,8 @@ fn apply_in_order_with_size(
                 return Err(bad(cmd, "that would throw points of the sketch far away: its constraints have no solution near the sketch as it is"));
             }
             if let Some(curve) = shrunk(sk, &trial) {
-                return Err(bad(cmd, shrink_message(&trial, &curve)));
+                let why = collinear_refusal(sk, new, None);
+                return Err(bad(cmd, why.unwrap_or_else(|| shrink_message(&trial, &curve))));
             }
             *sk = trial;
             return Ok(());
@@ -4186,10 +4196,11 @@ fn apply_in_order_with_size(
         .collect();
     let conflicts = if conflicts.is_empty() { conflict_probe(sk, new) } else { conflicts };
     let conflicts = if conflicts.is_empty() { direction_conflicts(sk, new) } else { conflicts };
+    if let Some(why) = collinear_refusal(sk, new, Some(&conflicts)) {
+        return Err(bad(cmd, why));
+    }
     if !conflicts.is_empty() {
-        let names: Vec<String> =
-            conflicts.iter().map(|id| sk.constraints.iter().find(|c| &c.id == id).map_or_else(|| id.clone(), |c| named(sk, c))).collect();
-        return Err(bad(cmd, format!("that conflicts with the sketch: it conflicts with {}", names.join(", "))));
+        return Err(bad(cmd, format!("that conflicts with the sketch: it conflicts with {}", names_of(sk, &conflicts))));
     }
     if cmd == "sketch.constraint.tangent"
         && let ([Ent::Curve(a)], Ent::Curve(b)) = (first, second)
@@ -4198,6 +4209,81 @@ fn apply_in_order_with_size(
         return Err(bad(cmd, solidcraft_ui_text::format_with_shared_english("sketch.tangent_handles_needed", &[("spline", spline)])));
     }
     Err(bad(cmd, "that conflicts with the sketch: neither entity can move to satisfy it (they are fixed or fully constrained)"))
+}
+
+/// Constraints `ids` named for a refusal (see [`named`]), comma-separated.
+fn names_of(sk: &Sketch, ids: &[String]) -> String {
+    let names: Vec<String> = ids.iter().map(|id| sk.constraints.iter().find(|c| &c.id == id).map_or_else(|| id.clone(), |c| named(sk, c))).collect();
+    names.join(", ")
+}
+
+/// Why the just-added Collinear (one of `new`) is refused, in plain words before the constraints
+/// it conflicts with (#36002): "`l1` and `l2` cannot lie on one line while `l1` is horizontal,
+/// `l2` is vertical and they meet at a corner". Constraints that hold the two lines square to each
+/// other rule it out by themselves and are the ones named, else `conflicts` (probed for when not
+/// given). `None` for another kind of constraint, or when nothing can be named.
+fn collinear_refusal(sk: &Sketch, new: &[String], conflicts: Option<&[String]>) -> Option<String> {
+    let (a, b) = sk.constraints.iter().filter(|c| new.contains(&c.id)).find_map(|c| match c.kind {
+        ConstraintKind::Collinear { a, b } => Some((a, b)),
+        _ => None,
+    })?;
+    let held = |f: &dyn Fn(&ConstraintKind) -> bool| sk.constraints.iter().find(|c| !c.driven && f(&c.kind)).map(|c| c.id.clone());
+    let level = |x: usize| held(&|k| matches!(k, ConstraintKind::Horizontal { l } if *l == x));
+    let plumb = |x: usize| held(&|k| matches!(k, ConstraintKind::Vertical { l } if *l == x));
+    let square = held(&|k| matches!(k, ConstraintKind::Perpendicular { a: x, b: y } if (*x, *y) == (a, b) || (*x, *y) == (b, a)));
+    let ids = match (square, level(a).zip(plumb(b)).or_else(|| plumb(a).zip(level(b)))) {
+        (Some(id), _) => vec![id],
+        (None, Some((x, y))) => vec![x, y],
+        (None, None) => conflicts.map_or_else(|| conflict_probe(sk, new), <[String]>::to_vec),
+    };
+    if ids.is_empty() {
+        return None;
+    }
+    let (line_a, line_b) = (sk.curves.get(a)?, sk.curves.get(b)?);
+    let mut reasons: Vec<String> = Vec::new();
+    for c in ids.iter().filter_map(|id| sk.constraints.iter().find(|c| &c.id == id)) {
+        if let Some(reason) = in_plain_words(sk, &c.kind)
+            && !reasons.contains(&reason)
+        {
+            reasons.push(reason);
+        }
+    }
+    reasons.extend([line_a, line_b].into_iter().filter(|c| c.fixed && c.link.is_none()).map(|c| format!("`{}` is fixed", c.id)));
+    let ends = line_b.kind.point_ids();
+    if line_a.kind.point_ids().iter().any(|p| ends.contains(p)) {
+        reasons.push("they meet at a corner".into());
+    }
+    let why = match reasons.split_last() {
+        None => "the sketch holds them apart".to_string(),
+        Some((one, [])) => one.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+    };
+    Some(format!(
+        "that conflicts with the sketch: `{}` and `{}` cannot lie on one line while {why}; it conflicts with {}",
+        line_a.id,
+        line_b.id,
+        names_of(sk, &ids)
+    ))
+}
+
+/// What a constraint does to its entities, for a sentence: "`l1` is horizontal". `None` for the
+/// kinds with no short wording, which a refusal still names by type.
+fn in_plain_words(sk: &Sketch, kind: &ConstraintKind) -> Option<String> {
+    let point = |p: usize| sk.points.get(p).map(|p| format!("`{}`", p.id));
+    let curve = |c: usize| sk.curves.get(c).map(|c| format!("`{}`", c.id));
+    Some(match *kind {
+        ConstraintKind::Horizontal { l } => format!("{} is horizontal", curve(l)?),
+        ConstraintKind::Vertical { l } => format!("{} is vertical", curve(l)?),
+        ConstraintKind::Parallel { a, b } => format!("{} and {} are parallel", curve(a)?, curve(b)?),
+        ConstraintKind::Perpendicular { a, b } => format!("{} and {} are perpendicular", curve(a)?, curve(b)?),
+        ConstraintKind::Coincident { p, q } => format!("{} and {} are joined", point(p)?, point(q)?),
+        ConstraintKind::PointOnCurve { p, c } => format!("{} is held on {}", point(p)?, curve(c)?),
+        ConstraintKind::Fix { p } => format!("{} is fixed", point(p)?),
+        ConstraintKind::Angle { a, b, .. } => format!("the angle between {} and {} is dimensioned", curve(a)?, curve(b)?),
+        ConstraintKind::LineAngle { l, .. } => format!("the angle of {} is dimensioned", curve(l)?),
+        ConstraintKind::PointLineDistance { p, l, .. } => format!("the distance from {} to {} is dimensioned", point(p)?, curve(l)?),
+        _ => return None,
+    })
 }
 
 /// A two-point fit spline with both ends held cannot turn to meet a projected line.

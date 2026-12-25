@@ -100,10 +100,10 @@ pub use stub::hlr;
 pub use stub::import::{
     HealedBody, ImportChecks, ImportHeals, NativeRecordBody, NoTrims, StepReading, finish_kept_imports, forget_recent_step_imports,
     iges_native_system, iges_native_system_bytes, import_trims, record_note, records_digest, records_from_bodies, records_import,
-    records_import_shared, records_import_shared_with_workers, records_noted, records_text, set_iges_max_bytes, set_import_store, set_step_max_bytes,
-    step_check_memory, step_import, step_import_selection_shared, step_import_selection_shared_mode, step_import_shared,
-    step_import_shared_with_workers, step_import_shared_with_workers_mode, step_import_unchecked, step_read_pmi, step_with_memory_to_spare,
-    wait_for_kept_imports, with_import_store,
+    records_import_shared, records_import_shared_with_workers, records_noted, records_stating_their_gaps, records_text, set_iges_max_bytes,
+    set_import_store, set_step_max_bytes, step_check_memory, step_import, step_import_selection_shared, step_import_selection_shared_mode,
+    step_import_shared, step_import_shared_with_workers, step_import_shared_with_workers_mode, step_import_unchecked, step_read_pmi,
+    step_with_memory_to_spare, wait_for_kept_imports, with_import_store,
 };
 /// The stub build's analytic surfaces of a record's faces, as `solidcraft_kernel::offset`.
 #[cfg(not(feature = "solidcore"))]
@@ -127,7 +127,9 @@ pub use stub::process::{
 pub use stub::query;
 /// The stub build's checks of a feature's results, under the solidcore build's names.
 #[cfg(not(feature = "solidcore"))]
-pub use stub::validation::{KeptCheck, check_kept, detach_kept, failing_check, kept_check_intact, not_recordable, validating, validating_recorded};
+pub use stub::validation::{
+    KeptCheck, NotedFolds, check_kept, detach_kept, failing_check, kept_check_intact, not_recordable, noted_folds, validating, validating_recorded,
+};
 #[cfg(feature = "solidcore")]
 pub use unrouted::{
     behind_planes, boundary_join, boundary_patch, boundary_surface, crown_loop_sheet, draft_corners, extrude_sheet_tapered, extrude_to_next,
@@ -269,6 +271,8 @@ pub use solidcraft_kernel_api::op_values::{
     RepairOptions, RepairReport, Ruled, RuledCorners, RuledMode, RunArc, SeamHeal, SectionNearest, SewnGap, SpaceLoftPoint, SpaceLoftSection,
     Straight, StraightBy, SurfSpec, SurfaceKind, TANGENT_FOLLOWS_THE_SURFACE, Taper, ToleranceHeal, UntrimHoles, UntrimOuter,
 };
+/// Which side of a curve an offset on a face goes to.
+pub use solidcraft_kernel_api::op_values::{CurveSide, OffsetToward};
 /// The record's planar region boundaries and their history, as solidcore's adapter names them.
 pub use solidcraft_kernel_api::record::{BoundaryLoop, InputBoundary, RegionWithHistory};
 pub use solidcraft_kernel_api::validation::{Recorded, Validation};
@@ -473,7 +477,7 @@ mod surface_ops;
 #[cfg(feature = "solidcore")]
 pub use surface_ops::{
     as_surface, blend_between, copy_faces, extend, extend_surface, extend_surface_growing_target, extend_surface_noted, fill_closed_shells,
-    morph_surface, patch_edges, patch_edges_on_face, remove_faces, reverse_faces, stitch, stitch_at_requested_tolerance, unstitch,
+    morph_surface, patch_edges, patch_edges_on_face, remove_faces, reverse_faces, stitch, stitch_at_requested_tolerance, unstitch, unstitch_edges,
 };
 #[cfg(feature = "solidcore")]
 pub mod surfaces;
