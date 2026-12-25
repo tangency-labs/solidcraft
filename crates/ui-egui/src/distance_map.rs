@@ -173,7 +173,7 @@ pub(crate) fn describe(app: &SolveApp, setting: &StatusSetting, details: &mut De
     details.caption = Some(match (&measured, app.session.distances_failed()) {
         (None, Some(why)) => why,
         (None, None) => tr!("ui.compare_map_measuring").to_owned(),
-        (Some(_), _) => msg!("ui.compare_map_caption", body = name(app, body), to = name(app, to)).tr().to_string(),
+        (Some(_), _) => msg!("ui.compare_map_caption", body = &name(app, body), to = &name(app, to)).tr().to_string(),
     });
     if let Some([low, high]) = *range_mm {
         details.settings.push(field("high", "ui.compare_map_high", length(high)));
