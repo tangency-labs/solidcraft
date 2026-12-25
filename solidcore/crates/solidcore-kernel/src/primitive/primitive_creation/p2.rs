@@ -39,6 +39,7 @@ mod taper_walls;
 
 pub use super::p1::PrimitiveCreation;
 pub use access::PrimitiveCreationAccess;
+pub(crate) use skin::net_on_a_line;
 pub use skin::points_on_a_line;
 pub use taper_walls::{ClosingPart, CornerRefusal, TaperCornerRefusal, WallClosing};
 

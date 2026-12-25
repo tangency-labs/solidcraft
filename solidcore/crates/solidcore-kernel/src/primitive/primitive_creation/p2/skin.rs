@@ -22,7 +22,8 @@
 //! Not upstream (tangency-labs/solidcore#3676): a capped skin's walls that lie on one line
 //! (between two sections' segments on that line) are deleted before the stitch, which glues the
 //! caps' edges there (`drop_walls_on_a_line`); [`points_on_a_line`], its test, is public for
-//! the sheet loft's check of a strip with no area.
+//! the sheet loft's check of a strip with no area. A skin without caps never makes such a wall
+//! (tangency-labs/solidcraft#32998).
 
 use super::PrimitiveCreationAccess;
 use crate::curve::composite_curve::CompositeCurve;
@@ -522,6 +523,8 @@ fn skin_with_scratch(
         degree,
         ends,
         starts,
+        // (the caps are built on the end curves of every wall, one on a line included)
+        !cap_ends,
         side_faces,
         trace.as_deref_mut(),
     )?;
@@ -693,7 +696,7 @@ fn drop_walls_on_a_line(
 /// Whether every control point of a B-spline surface with positive weights lies within `d` of the
 /// line through its first point and the point farthest from it (of a net within `d` of one point,
 /// that point), each distance with its rounding ([`ROUNDING`]) added. Any other surface: no.
-fn net_on_a_line(surface: &Surface, d: f64) -> bool {
+pub(crate) fn net_on_a_line(surface: &Surface, d: f64) -> bool {
     let SurfaceKind::BSpline(spline) = surface.kind() else {
         return false;
     };
