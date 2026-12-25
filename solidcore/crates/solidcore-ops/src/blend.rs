@@ -9925,8 +9925,8 @@ impl CarriedFace {
     #[must_use]
     pub fn rolls_on_over(&self, lost: &[[f64; 3]]) -> bool {
         let v = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
-        let p = |[x, y, z]: [f64; 3]| Point3::new(x, y, z);
-        let lost: Vec<Point3> = lost.iter().copied().map(p).collect();
+        let p = |[x, y, z]: [f64; 3]| solidcore::Point3::new(x, y, z);
+        let lost: Vec<solidcore::Point3> = lost.iter().copied().map(p).collect();
         self.past_turn
             && solidcore::blend::carried_face::any_off_plane(
                 &lost,
