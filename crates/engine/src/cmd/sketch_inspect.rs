@@ -1283,6 +1283,17 @@ mod tests {
         let arc = drawn(&mut s, "sketch.arc.three_point", json!({"start": [5, 0], "through": [h, h], "end": [0, 5]}));
         let (_, turned, jump) = only_join(&s.execute("inspect.curvature_comb", &json!({"curves": [line, arc]})).unwrap());
         assert!(turned.abs() < 1e-6 && (jump - 0.2).abs() < 1e-9, "{turned} degrees, {jump} 1/mm");
+        // A body edge: a 3D line that runs on along the top front edge of a block, from its end.
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.box", &json!({"corner": [100, 0, 0], "length": 20, "width": 20, "height": 20})).unwrap();
+        s.execute("sketch.create3d", &json!({})).unwrap();
+        let line = drawn(&mut s, "sketch.line3d", json!({"points": [[120, 0, 20], [130, 0, 20]]}));
+        for command in ["inspect.curvature_comb", "inspect.minimum_radius"] {
+            let r = s.execute(command, &json!({"curves": [line], "edges": [[110, 0, 20]]})).unwrap();
+            let (curves, turned, jump) = only_join(&r);
+            assert_eq!(curves, json!([line, "edge@110,0,20"]));
+            assert!(turned.abs() < 1e-6 && jump == 0.0, "{turned} degrees, {jump} 1/mm");
+        }
     }
 
     /// A curvature-continuous 3D blend between a line and an arc of diameter 20 meets both with no
