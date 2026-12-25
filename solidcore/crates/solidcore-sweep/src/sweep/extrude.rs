@@ -158,6 +158,58 @@ pub fn extrude_matching(
     )
 }
 
+/// Whether a face of `b` with four sides or more lies within twice the B-rep's tolerance of a
+/// point: none of its edges is longer than that and no two of its vertices are farther apart.
+/// Points that near are matched as one when faces are stitched and when they are drawn, so such a
+/// face passes the check but has no triangles (a square cap 0.000014 across; #32256). A face of
+/// three sides is drawn as its one triangle.
+///
+/// # Errors
+///
+/// Those of the topology walks and of the edges' lengths.
+pub fn has_point_face(k: &mut Kernel, b: &crate::topology::Brep) -> Result<bool> {
+    let reach = 2.0 * b.tolerance();
+    for &f in b.face_list() {
+        if within_a_point(k, b, f, reach)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// [`has_point_face`] of face `f`, `reach` being twice the tolerance.
+fn within_a_point(
+    k: &Kernel,
+    b: &crate::topology::Brep,
+    f: crate::topology::FaceId,
+    reach: f64,
+) -> Result<bool> {
+    use crate::topology::face;
+    let edges = face::edges(b, f, None, false, None)?;
+    if edges.len() < 4 {
+        return Ok(false);
+    }
+    for &e in &edges {
+        let edge = b.edge(e)?;
+        let Some(curve) = edge.curve.as_ref() else {
+            return Ok(false);
+        };
+        if curve.approximate_length(k, &edge.interval, 5, false)?.0 > reach {
+            return Ok(false);
+        }
+    }
+    let vertices = face::p4::vertices(b, f, None, false, None)?;
+    for (i, &v) in vertices.iter().enumerate() {
+        let at = b.vertex(v)?.point;
+        for &w in vertices.iter().skip(i + 1) {
+            if at.distance(b.vertex(w)?.point) > reach {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -785,6 +837,11 @@ mod tests {
                     if !is_manifold_solid(&body).unwrap() || counts != (6, 12, 8) {
                         wrong.push(format!("{what}: not a closed box, {counts:?}"));
                         continue;
+                    }
+                    // (only the square caps 0.000011 across have their corners that near)
+                    let point = has_point_face(&mut k, &body).unwrap();
+                    if point != (top < 1.4e-5 && l == 0.0) {
+                        wrong.push(format!("{what}: a point face: {point}"));
                     }
                     let got = brep_volume_default(&k, &mut body, 1e-9).unwrap();
                     // (every point rounded where it stands, over a surface under six of the

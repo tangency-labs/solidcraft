@@ -1058,8 +1058,9 @@ fn extrude_matching(
 /// ([`EdgeMatching::Wide`]), the sides of such a cap are taken for one another: mostly the cap
 /// then closes to an edge or a point within the tolerance, and that solid is the result. Where
 /// it does not stand, it is built once more with the edges matched within the tolerance itself
-/// ([`EdgeMatching::Exact`]), which keeps the cap. Where that does not stand either, the first
-/// outcome is the result.
+/// ([`EdgeMatching::Exact`]), which keeps the cap. Where that does not stand either, or its cap
+/// is a point to everything that reads the solid later ([`has_point_face`]), the first outcome is
+/// the result.
 ///
 /// `stands` says whether an outcome is final: a solid valid in the form the caller keeps, or an
 /// error the other matching cannot mend (a refused corner, a cancellation).
@@ -1072,11 +1073,19 @@ pub fn narrowest_cap_kept<E>(
         return wide;
     }
     let exact = build(EdgeMatching::Exact);
-    if exact.is_ok() && stands(&exact) {
+    let whole = exact
+        .as_ref()
+        .is_ok_and(|body| has_point_face(body).is_ok_and(|found| !found));
+    if whole && stands(&exact) {
         exact
     } else {
         wide
     }
+}
+
+/// [`kextrude::has_point_face`] of `body`.
+fn has_point_face(body: &Body) -> Result<bool> {
+    read_body("point faces", body, kextrude::has_point_face)
 }
 
 /// A refused draft corner: [`Error::DraftCornerRefused`], always, with the corner's point when
