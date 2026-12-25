@@ -200,7 +200,7 @@ pub(crate) fn fillet_g2_removing(body: &Body, edges: &[Vec3], radius: f64) -> Re
             gone = dropped;
             b
         });
-    let b = or_carried_on(plain, body, edges, (radius, Rolls::Ball), |carried| crate::blend_smlib::fillet_g2(carried, edges, radius))?;
+    let b = or_carried_on(plain, body, edges, (radius, Rolls::Curvature), |carried| crate::blend_smlib::fillet_g2(carried, edges, radius))?;
     Ok((b, gone))
 }
 
@@ -743,6 +743,8 @@ fn concave_overflow(body: &Body, pick: Vec3, reach: f64, rolls: Rolls, blend: im
 pub(crate) enum Rolls {
     /// A round whose size is the radius of its ball.
     Ball,
+    /// A curvature-continuous round, with the contact lines of the ball of its radius.
+    Curvature,
     /// A round whose size is its chord: its contact lines lie nearer to the edge than those of a
     /// ball of that radius.
     Chord,
@@ -761,7 +763,7 @@ fn carried_faces(
     let mut found = solidcore_ops::carried_faces_ordered(&form.0, &form.1, edge, reach)?;
     for face in &mut found {
         match rolls {
-            Rolls::Ball => {}
+            Rolls::Ball | Rolls::Curvature => {}
             Rolls::Chord => face.past_turn = face.chord_past_turn(reach),
             Rolls::Nothing => face.past_turn = false,
         }
@@ -887,7 +889,7 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, rolls: Rolls, blend: im
         return Ok(None);
     }
     let rec = Faces::of(body)?;
-    let steps = CarryOn { body, faces: Some((&rec, e)) };
+    let steps = CarryOn { body, faces: Some((&rec, e)), rolls };
     let lost = std::cell::RefCell::new(None);
     let blend = |carried: &Body| {
         blend(carried).inspect_err(|e| {
@@ -942,7 +944,7 @@ fn carried_on_loop(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn(&Body
     let (ops, order) = &*form;
     let Ok(Some(plan)) = solidcore_ops::carried_loop_ordered(ops, order, &picked, reach) else { return Ok(None) };
     let rec = Faces::of(body)?;
-    let steps = CarryOn { body, faces: Some((&rec, first)) };
+    let steps = CarryOn { body, faces: Some((&rec, first)), rolls: Rolls::Nothing };
     match solidcore_ops::carry_on_loop(&steps, body, &plan, body.size(), blend) {
         Ok(Some(b)) => Ok(Some(b.without_history())),
         Ok(None) => Ok(None),
@@ -952,10 +954,11 @@ fn carried_on_loop(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn(&Body
 
 /// The operations [`solidcore_ops::carry_on`] and [`solidcore_ops::fill_past_rim`] run on
 /// `body`'s blend: this adapter's own, each recording its history. `faces`: `body`'s faces and
-/// the picked edge, for the steps that read them.
+/// the picked edge, for the steps that read them; `rolls`: what the blend is.
 struct CarryOn<'a> {
     body: &'a Body,
     faces: Option<(&'a Faces, usize)>,
+    rolls: Rolls,
 }
 
 impl solidcore_ops::CarryOnOps for CarryOn<'_> {
@@ -964,6 +967,11 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
 
     fn loses_a_feature(&self, refused: &KernelError) -> bool {
         crate::failure::code_for(refused).as_ref().is_some_and(crate::failure::round_loses_a_feature)
+    }
+
+    /// Only the round of a ball: one by chord or curvature-continuous is refused on every such part.
+    fn builds_past_turn(&self) -> bool {
+        self.rolls == Rolls::Ball
     }
 
     fn extrude(&self, plane: &solidcore_record::Plane, regions: &[solidcore_record::Region2], from: f64, to: f64) -> Result<Vec<Body>> {
@@ -1119,7 +1127,7 @@ fn filled_past_rim_steps(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn
     let (ops, order) = &*form;
     let plan = solidcore_ops::fill_past_rim_ordered(ops, order, &picked, reach);
     let Ok(Some(plan)) = plan else { return Ok(None) };
-    let steps = CarryOn { body, faces: None };
+    let steps = CarryOn { body, faces: None, rolls: Rolls::Nothing };
     solidcore_ops::fill_past_rim(&steps, body, &plan, blend)
         .map(|joined| joined.map(Body::without_history))
         .map_err(|f| filled_past_rim_failure(failed_step(f)))

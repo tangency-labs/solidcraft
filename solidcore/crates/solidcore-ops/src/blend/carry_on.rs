@@ -37,6 +37,9 @@ pub trait CarryOnOps {
     type Error;
     /// Whether `refused`, a blend's error, refuses it for a hole or pin the blend would remove.
     fn loses_a_feature(&self, refused: &Self::Error) -> bool;
+    /// Whether the blend is of a kind that builds where it rolls on over a round
+    /// ([`CarriedFace::past_turn`]), so that any refusal there is of this part, not of all such.
+    fn builds_past_turn(&self) -> bool;
     /// The solids `regions` in `plane` sweep from `from` to `to` along its normal.
     ///
     /// # Errors
@@ -363,7 +366,9 @@ fn lacks_blend_of<O: CarryOnOps>(
 /// but for what stands over the open bores of that face ([`lacks_blend_of`]). And where a face's
 /// blend would have rolled on over a round the other face runs into ([`CarriedFace::past_turn`])
 /// and is refused, the other face isn't tried: its blend would be cut off at that round's edge, a
-/// flat ledge between the two. Unless it is refused only for holes or pins it would remove
+/// flat ledge between the two. A blend of a kind that never builds there
+/// ([`CarryOnOps::builds_past_turn`]) keeps that ledge, unless the refusal is for a hole or pin. Nor
+/// does a refusal end the search that is only for holes or pins it would remove
 /// ([`CarryOnOps::loses_a_feature`]) that stand on the carried face itself
 /// ([`CarriedFace::rolls_on_over`]): the other face's blend keeps those
 /// (solidcraft#38739). `Ok(None)` where no face builds and none failed at a later step.
@@ -408,7 +413,8 @@ pub fn carry_on<O: CarryOnOps>(
             // a hole or pin on the carried face alone is in no way of the other face's round
             let on_carried =
                 ops.loses_a_feature(&refused) && !c.rolls_on_over(&super::band_features_lost());
-            rolls_on.set(rolls_on.get() || c.past_turn && !on_carried);
+            let stands = ops.builds_past_turn() || ops.loses_a_feature(&refused);
+            rolls_on.set(rolls_on.get() || c.past_turn && stands && !on_carried);
             None
         })?;
         let rolled_onto_other = ops
