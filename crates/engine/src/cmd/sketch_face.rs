@@ -325,12 +325,12 @@ fn capture_impl(
                     }
                     None => picked,
                 };
-                chosen = Some((body, index, path.clone(), picked));
+                chosen = Some((body, index, path.clone(), picked, local_point));
                 chosen_name = Some(world_name);
             }
         }
     }
-    let Some((body, index, path, plane)) = chosen else {
+    let Some((body, index, path, plane, local_point)) = chosen else {
         if let Some(message) = needs_fixed {
             return Err(bad(cmd, message));
         }
@@ -366,7 +366,7 @@ fn capture_impl(
     }
     let at = apply_point(&author_inverse, point);
     let name = solidcraft_doc::naming::face_names(body).get(index).cloned();
-    let anchor = match doc.capture_face_anchor(body, index, &plane, &path, s.active_component, &author_path) {
+    let anchor = match doc.capture_face_anchor_at((&state, local_point), body, index, &plane, &path, s.active_component, &author_path) {
         Ok(anchor) => Some(Box::new(anchor)),
         Err(solidcraft_doc::DocError::Invalid(message))
             if internal

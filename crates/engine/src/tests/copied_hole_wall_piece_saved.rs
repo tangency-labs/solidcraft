@@ -356,6 +356,66 @@ fn a_pick_on_a_merged_side_of_an_opened_joined_drafted_turned_or_mirrored_plate_
     }
 }
 
+/// #35622: Press Pull by 2 and a sketch on that side, picked right and left of the joint at x = 10 in a plate just drawn,
+/// in one saved and opened before the pick, and in one saved and opened after it. Once a corner moves up by 3, the pull
+/// adds `12` times the length of the piece picked, and the sketch, whose origin is the foot of the plate's on its face,
+/// lies on that piece: its 5 long pin has its middle 2.5 out from there.
+#[test]
+fn a_pull_and_a_sketch_on_a_merged_side_stay_on_the_piece_picked() {
+    let joint = -44.000000038;
+    let reopened = |s: &mut Session| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plate.sc");
+        run(s, "file.save", json!({"path": path}));
+        *s = Session::default();
+        run(s, "doc.open", json!({"path": path}));
+    };
+    for (saved, x, corner, ends) in ["never", "before", "after"].into_iter().flat_map(|saved| {
+        [(30.0, "l1.start", [-44.0, -41.0]), (-30.0, "l1.start", [-44.0, -41.0]), (30.0, "l2.end", [-41.0, -44.0]), (-30.0, "l2.end", [-41.0, -44.0])]
+            .map(|(x, corner, ends)| (saved, x, corner, ends))
+    }) {
+        let [left, right] = ends;
+        let moved = |pull: bool| {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            let outline = json!([[45, -44], [10, joint], [-45, -44], [-45, 24], [10, 24], [45, 24]]);
+            run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+            run(&mut s, "sketch.line", json!({"points": [[10, joint], [10, 24]]}));
+            run(&mut s, "solid.extrude", json!({"profiles": "all", "distance": 6}));
+            if saved == "before" {
+                reopened(&mut s);
+            }
+            if pull {
+                run(&mut s, "solid.press_pull", json!({"face": [x, -44, 3], "distance": 2}));
+            } else {
+                run(&mut s, "sketch.create", json!({"plane": {"face": [x, -44, 3]}, "name": "Pin"}));
+                run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 1}));
+                run(&mut s, "solid.extrude", json!({"sketch": "Pin", "profiles": "all", "distance": 5, "operation": "new"}));
+            }
+            if saved == "after" {
+                reopened(&mut s);
+            }
+            let to = if corner == "l1.start" { [45.0, right] } else { [-45.0, left] };
+            run(&mut s, "sketch.move_point", json!({"sketch": "S", "point": corner, "to": to}));
+            s
+        };
+        let when = format!("saved {saved}, picked at {x}, {corner} moved");
+        let (wide, up) = if x > 0.0 { (35.0_f64, right + 44.0) } else { (55.0, -44.0 - left) };
+        let length = (wide * wide + up * up).sqrt();
+        let plate = 6.0 * (90.0 * 68.0 - 3.0 * if corner == "l1.start" { 35.0 } else { 55.0 } / 2.0);
+        let (volume, warnings) = volume_and_warnings(&mut moved(true));
+        assert!((volume - plate - 12.0 * length).abs() < 2e-3 && warnings.is_empty(), "{when}: {volume}, {warnings:?}");
+        let mut s = moved(false);
+        let (_, warnings) = volume_and_warnings(&mut s);
+        let middle = run(&mut s, "inspect.measure", json!({}))["bodies"][1]["center_of_mass"].clone();
+        let out = [up / length, -wide / length];
+        let far = 10.0 * out[0] - 44.0 * out[1] + 2.5;
+        for (axis, along) in out.into_iter().enumerate() {
+            assert!((middle[axis].as_f64().unwrap() - far * along).abs() < 1e-5 && warnings.is_empty(), "{when}: {middle}, {warnings:?}");
+        }
+    }
+}
+
 /// #35622: a 90 x 68 x 6 plate with its long side drawn as two lines that meet at x = 0, 3.8e-8 mm off straight. A slot
 /// from x = -22 to -18, 10 deep, splits that side, and then its right corner moves up by 3, which parts it at x = 0:
 /// `6 * (90 * 68 - 4 * 10 - 45 * 3 / 2)` = 36075. A pick left of the slot is on the second line only, and one between

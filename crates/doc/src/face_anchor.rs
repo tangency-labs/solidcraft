@@ -1094,7 +1094,38 @@ impl Document {
         author: u64,
         author_path: &[u64],
     ) -> Result<FaceAnchor> {
-        let target = self.flat_face_target(body, index)?;
+        self.anchor_on(self.flat_face_target(body, index)?, body, index, picked, target_path, author, author_path)
+    }
+
+    /// [`capture_face_anchor`](Self::capture_face_anchor) of the face picked at a point, in the
+    /// body's own coordinates, of `body` in `state`: on a side made from several sketch lines it
+    /// follows the line under the point (#35622).
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_face_anchor_at(
+        &self,
+        (state, point): (&ModelState, Vec3),
+        body: &ModelBody,
+        index: usize,
+        picked: &Plane,
+        target_path: &[u64],
+        author: u64,
+        author_path: &[u64],
+    ) -> Result<FaceAnchor> {
+        let target = crate::merged_side_names::target_by_line_at(self, state, body, index, point)?;
+        self.anchor_on(target, body, index, picked, target_path, author, author_path)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn anchor_on(
+        &self,
+        target: ConfigFaceTarget,
+        body: &ModelBody,
+        index: usize,
+        picked: &Plane,
+        target_path: &[u64],
+        author: u64,
+        author_path: &[u64],
+    ) -> Result<FaceAnchor> {
         let source = self
             .anchor_face_plane(body, index, target.certificate.as_ref(), false)
             .ok_or_else(|| DocError::Invalid("this face has no exact planar source; choose a fixed plane instead".into()))?;

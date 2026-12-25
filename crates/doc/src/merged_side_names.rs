@@ -9,6 +9,7 @@
 use cad_values::{Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
+use crate::config::{ConfigFaceTarget, FaceCertificate};
 use crate::lineage::Operand;
 use crate::name_lookup::{on_tolerance, split_top_level_bars};
 use crate::persistent_name::{Base, EdgeName, FaceName, Qualifier, Role, Rounds, Suffix};
@@ -159,10 +160,32 @@ fn side_now(doc: &Document, st: &ModelState, feature: u64, was: &SideLine, at: V
     now.map(|(_, name)| name)
 }
 
+/// What an attachment to flat face `index` of `b`, a body of `st`, picked at `p` (in the body's own
+/// coordinates), is held by: [`Document::flat_face_target`], or on a side made from several sketch
+/// lines the name [`named_by_line_at`] gives it, where that is another line's. A shell's certificate
+/// knows a side by one line only, so that name is held as exact history.
+pub(crate) fn target_by_line_at(doc: &Document, st: &ModelState, b: &ModelBody, index: usize, p: Vec3) -> Result<ConfigFaceTarget> {
+    let target = doc.flat_face_target(b, index)?;
+    let names = crate::naming::face_names(b);
+    let Some(name) = names.get(index).filter(|name| name.contains(":side:")) else { return Ok(target) };
+    let own = crate::eval::state_in_frame(doc, st, doc.model_body_component(b))?;
+    let now = named_by_line_at(&own, b, name, p);
+    if now == *name {
+        return Ok(target);
+    }
+    let origin_feature = crate::persistent_name::made_by(&now).unwrap_or(target.origin_feature);
+    let by = |name: &str| ConfigFaceTarget { name: name.into(), origin_feature, certificate: Some(FaceCertificate::Lineage), ..target.clone() };
+    // The whole side by the line, else the piece of it picked.
+    [by(crate::naming::strip_piece(&now)), by(&now)]
+        .into_iter()
+        .find(|held| doc.configuration_face_indices(b, held).is_ok_and(|found| found.contains(&index)))
+        .ok_or_else(|| DocError::Invalid("the sketch line under this point does not tell its face apart from the others".into()))
+}
+
 /// `name`, a face or an edge of `b`, a body of `st`, picked at `p`, with a side made from several
-/// sketch lines named by the one of them `p` lies on. Where a change to the sketch later parts the side, the
-/// name is that of the piece picked: of the line nearest to `p`. On the joint of two lines it is
-/// the one nearer to the line that gives the side its name.
+/// sketch lines named by the one of them `p` lies on. Where a change to the sketch later parts the
+/// side, the name is that of the piece picked: of the line nearest to `p`. On the joint of two lines
+/// it is the one nearer to the line that gives the side its name.
 pub(crate) fn named_by_line_at(st: &ModelState, b: &ModelBody, name: &str, p: Vec3) -> String {
     if !name.contains(":side:") || name.contains('~') {
         return name.into();

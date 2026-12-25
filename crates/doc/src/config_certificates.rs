@@ -552,9 +552,9 @@ impl ExactSketchCurves<'_> {
     /// curves (the outline of several adjacent profiles extruded together), is drawn on all of
     /// them: the set is exact and fixed by the sketch, so its face is named by it (the first its
     /// name, the others aliases) rather than not at all. A line merged into the segment that lies a
-    /// hair off it is one of them [where asked for](Self::with_merged_lines): the first line that lies
-    /// on it exactly is still the first, and where none does, the line at the segment's middle. Empty when
-    /// it lies on none.
+    /// hair off it is one of them [where asked for](Self::with_merged_lines): the first line that
+    /// lies on it exactly is still the first, and where none does, the line at the segment's middle.
+    /// Empty when it lies on none.
     pub(crate) fn find_all_along(&self, generated: &Seg2) -> Vec<String> {
         // The one line that lies on the segment exactly can hold a part of it only, merged with others.
         let one = if self.chords { self.find(generated) } else { self.find_along(generated) };

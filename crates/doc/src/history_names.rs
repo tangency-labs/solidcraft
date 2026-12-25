@@ -983,9 +983,9 @@ const MAX_TWINS: usize = 8;
 
 /// The other names of the pieces among faces named `names`, told apart from `named`: a piece of a
 /// face two rounds were joined into or of a side made from several lines, or one told apart by such
-/// a face, is also written with each of that face's names. `bounds` (the faces around each) take those names too, so a stored name that
-/// lists fewer faces still finds its piece. A name that is a face's own, or that two pieces would
-/// share, is left out.
+/// a face, is also written with each of that face's names. `bounds` (the faces around each) take
+/// those names too, so a stored name that lists fewer faces still finds its piece. A name that is a
+/// face's own, or that two pieces would share, is left out.
 fn twin_pieces(named: &[Named], names: &[String], bounds: &mut [BTreeSet<String>]) -> Vec<Vec<String>> {
     let stem = crate::naming::strip_piece;
     let mut twins: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
