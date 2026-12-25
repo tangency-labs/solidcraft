@@ -70,6 +70,7 @@ use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{ignored, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
+use crate::geom::revolve_plane::bernstein_roots;
 use crate::geom::tol::ZONE_TOL_3D;
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{Point3, Vec3};
@@ -81,7 +82,6 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::crv_basic::Curve as NurbCurve;
 use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::nurbs::srf_basic::{WEIGHT_MAX, WEIGHT_MIN};
-use crate::query::tangent_edge::bernstein_roots;
 use crate::surface::cone::Cone;
 use crate::surface::surface::{Surface, SurfaceKind};
 
@@ -96,10 +96,8 @@ pub const MAX_HALVINGS: usize = 8;
 /// Samples per piece of the curve at which a crossing of a segment joint is looked for.
 const CROSSING_SAMPLES: usize = 32;
 
-/// The most halvings, one after another and in all, that isolate the crossings of a joint in a
-/// piece: two crossings `2^-20` of the piece apart are told apart.
-const ISOLATION_DEPTH: u32 = 20;
-const ISOLATION_WORK: usize = 256;
+/// Two crossings of a joint closer than this (as a fraction of their piece) are not told apart.
+const CROSSING_APART: f64 = 1e-6;
 
 /// Samples per piece at which the UV curve is checked against the curve.
 const CHECK_SAMPLES: usize = 8;
@@ -521,15 +519,15 @@ impl Section {
                 roots.extend(root);
             }
             // two crossings between two samples: the roots isolated by the coefficients' signs
-            let mut isolated = Vec::new();
-            let mut work = ISOLATION_WORK;
-            if !bernstein_roots(&across, 0.0, 1.0, ISOLATION_DEPTH, &mut work, &mut isolated) {
-                return None;
-            }
+            let mut isolated = bernstein_roots(&across);
             let inside = |s: &f64| *s > CROSSING_END && *s < 1.0 - CROSSING_END;
             roots.retain(inside);
             isolated.retain(inside);
             if isolated.len() != roots.len() {
+                let apart = |w: &[f64]| matches!(w, [p, q] if q - p >= CROSSING_APART);
+                if !isolated.windows(2).all(apart) {
+                    return None;
+                }
                 roots = isolated;
             }
             for s in roots {
