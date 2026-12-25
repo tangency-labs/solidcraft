@@ -1,0 +1,1 @@
+make: a split arc whose end lies a hair off a knot of its circle keeps its trims on its interval (solidcore#3798)

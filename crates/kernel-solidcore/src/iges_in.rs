@@ -1637,6 +1637,7 @@ fn translate(bytes: &[u8], decode: &dyn Fn(&[u8]) -> String) -> std::result::Res
         }
     }
     assembly.write(&mut t, &seqs, &solids, &mut styles, ctx)?;
+    note_free_wireframe(&mut t, &seqs);
     for (item, c) in styles {
         let rgb = t.o.add(format!("COLOUR_RGB('',{},{},{})", r(c[0] as f64), r(c[1] as f64), r(c[2] as f64)));
         let fasc = t.o.add(format!("FILL_AREA_STYLE_COLOUR('',#{rgb})"));
@@ -1658,6 +1659,51 @@ fn translate(bytes: &[u8], decode: &dyn Fn(&[u8]) -> String) -> std::result::Res
     }
     s.push_str("ENDSEC;\nEND-ISO-10303-21;\n");
     Ok((s, t.warnings))
+}
+
+/// Says what the file holds that this reader has no use for: curves, points and annotations that
+/// no other entity points at (a curve a face is trimmed by, or a note's leader, is used). The
+/// reader takes solids and surfaces only, so free wireframe geometry was left out without a word.
+/// An integer in any other entity's parameters that is this entity's number counts as a pointer
+/// to it, whatever the field: that can only hide an entity from the note, never add one.
+fn note_free_wireframe(t: &mut Tr, seqs: &[usize]) {
+    let mut used = std::collections::HashSet::new();
+    for (&seq, params) in &t.f.params {
+        for token in params.iter().skip(1) {
+            if let Some(id) = int(token).and_then(|x| usize::try_from(x.unsigned_abs()).ok()).filter(|id| *id != seq && t.f.des.contains_key(id)) {
+                used.insert(id);
+            }
+        }
+    }
+    // Curves, points and annotations: how many, and the first of all.
+    let (mut curves, mut points, mut notes) = (0usize, 0usize, 0usize);
+    let mut first = None;
+    for &seq in seqs {
+        let Some(de) = t.f.des.get(&seq) else { continue };
+        if used.contains(&seq) {
+            continue;
+        }
+        match de.typ {
+            // Copious data drawn on a view: centre lines, section hatching and witness lines.
+            106 if matches!(de.form, 20 | 21 | 31..=38 | 40) => notes += 1,
+            100 | 102 | 104 | 106 | 110 | 112 | 126 | 130 => curves += 1,
+            116 => points += 1,
+            202..=230 => notes += 1,
+            _ => continue,
+        }
+        first.get_or_insert(seq);
+    }
+    let Some(first) = first else { return };
+    let plural = |n: usize, one: &str, many: &str| (n > 0).then(|| format!("{n} {}", if n == 1 { one } else { many }));
+    let parts: Vec<String> =
+        [plural(curves, "free curve", "free curves"), plural(points, "free point", "free points"), plural(notes, "annotation", "annotations")]
+            .into_iter()
+            .flatten()
+            .collect();
+    // One line for the whole file, kept past the cap on warnings: a file with that many is the one
+    // whose missing geometry most needs saying.
+    let note = format!("{} not read: IGES import reads solids and surfaces (the first is {})", parts.join(", "), t.describe(first));
+    t.warnings.push(note);
 }
 
 /// Sew surfaces within their owning group, keeping different parts separate.

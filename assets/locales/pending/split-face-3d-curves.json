@@ -1,7 +1,7 @@
 {
   "ar": {
     "ui.split_face_curve_gone": "لم يعد منحنى مختار في رسمه: اختر أداة التقسيم مرة أخرى",
-    "ui.split_face_direction_needs_curves": "الاتجاه يخص منحنيات الرسم فقط: امسحه للتقسيم على مستوٍ أو وجه",
+    "ui.split_face_direction_needs_curves": "الاتجاه يخص منحنيات الرسم فقط: امسحه للتقسيم على مستوى أو وجه",
     "ui.split_face_direction_pick": "اختر للاتجاه محورًا أو خط رسم مستقيمًا أو حافة",
     "ui.split_face_direction_tip": "اختياري: الاتجاه الذي تُسحب فيه منحنيات الرسم لتقطع الأوجه. فارغ: عمودي الرسم للمنحنيات المستوية، وعمودي الأوجه عند كل منحنى ثلاثي الأبعاد",
     "ui.split_face_keep_direction": "الإبقاء على الاتجاه المحفوظ",
@@ -10,7 +10,7 @@
     "ui.split_face_one_tool": "اختر مستوى واحدًا أو وجهًا واحدًا أداةً للتقسيم، أو منحنيات من رسم واحد",
     "ui.split_face_remove_curve": "إزالة هذا المنحنى من أداة التقسيم",
     "ui.split_face_saved_direction": "الاتجاه المحفوظ",
-    "ui.split_face_tool_tip": "مستوٍ، أو وجه (يُمدّ سطحه)، أو منحنى من رسم مستوٍ (تقسم كل منحنياته)، أو منحنيات ثلاثية الأبعاد من رسم واحد (يقسم كل منحنى مختار)"
+    "ui.split_face_tool_tip": "مستوى، أو وجه (يُمدّ سطحه)، أو منحنى من رسم مستوٍ (تقسم كل منحنياته)، أو منحنيات ثلاثية الأبعاد من رسم واحد (يقسم كل منحنى مختار)"
   },
   "de": {
     "ui.split_face_curve_gone": "Eine gewählte Kurve ist nicht mehr in ihrer Skizze: Wählen Sie das Trennwerkzeug erneut",

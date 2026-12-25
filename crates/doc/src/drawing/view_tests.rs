@@ -630,6 +630,7 @@ fn the_views_rules_are_kept_on_reading() {
         excluded: Excluded::default(),
         line_group: None,
         terminator: None,
+        saved_zones: false,
         scale: None,
     }));
     let other_id = ids::encode(other);
@@ -1205,7 +1206,7 @@ fn a_section_view_resolves_saves_and_goes_with_its_parent() {
     let right_basis = d.resolve_view(right).unwrap().basis;
     let resolved = d.resolve_view(cut).unwrap();
     assert_eq!(resolved.basis, line.basis(&right_basis).unwrap());
-    assert_eq!(resolved.cut, Some(Cut { line: line.clone(), parent: right_basis }));
+    assert_eq!(resolved.cut, Some(Cut { line: line.clone(), parent: right_basis, hatch_thin_faces: false }));
     assert_eq!(resolved.scale, Setting { value: "1:2".parse().unwrap(), set_by: SetBy::Parent(front) });
     assert_eq!(resolved.visual_style, Setting { value: VisualStyle::VisibleHidden, set_by: SetBy::Parent(right) });
     let after = d.resolve_view(beyond).unwrap();
@@ -1231,6 +1232,27 @@ fn a_section_view_resolves_saves_and_goes_with_its_parent() {
     assert!(d.view(cut).unwrap().needs_letter());
     assert_eq!((letter(&d, top).as_deref(), letter(&d, cut).as_deref()), (Some("A"), Some("B")));
     d.validate().unwrap();
+}
+
+#[test]
+fn thin_section_hatches_round_trip_by_view_id_and_leave_with_the_section() {
+    let (mut d, mut ids, front) = front();
+    let section = add(&mut d, &mut ids, section(front), ViewPlace::At([320.0, 60.0]), ViewOverrides::default());
+    let old = file(&d);
+    assert!(old.get("thin_section_hatches").is_none());
+    assert_eq!(Drawing::from_value(old).unwrap().hatch_thin_faces(section), Some(false));
+    d.thin_section_hatches.insert(HatchedSection(section));
+    let text = d.to_json().unwrap();
+    assert_eq!(file(&d)["thin_section_hatches"], json!([ids::encode(section)]));
+    for read in [Drawing::from_json(&text).unwrap(), Drawing::from_value(file(&d)).unwrap()] {
+        assert!(read.resolve_view(section).unwrap().cut.unwrap().hatch_thin_faces);
+        assert_eq!(read.to_json().unwrap(), text);
+    }
+    let bad = refused(&d, |v| v["thin_section_hatches"] = json!([ids::encode(front)]));
+    assert!(bad.contains("only a section view"), "{bad}");
+    d.remove_objects(&d.with_contents(vec![section]));
+    d.validate().unwrap();
+    assert!(file(&d).get("thin_section_hatches").is_none());
 }
 
 /// A section's label is named by its cutting line (ISO 128-30, #26386): its letter reads twice about a
