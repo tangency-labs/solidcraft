@@ -3746,7 +3746,9 @@ mod tests {
             if run_kept {
                 r.note_shared_run_kept();
             }
-            ends.iter().for_each(|&dropped| r.note_loose_end(dropped));
+            for &dropped in ends {
+                r.note_loose_end(dropped);
+            }
             r.other_curves().collect::<Vec<_>>()
         };
         assert_eq!(offered(false, &[]), []);
