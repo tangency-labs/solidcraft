@@ -408,17 +408,6 @@ fn runs_along(b: &ModelBody, i: usize, dir: Vec3) -> bool {
             .is_some_and(|(_, along)| cad_geom::affine::directions_parallel(along.into(), dir.into(), cad_geom::affine::PARALLEL_ANGLE))
 }
 
-/// A curved pick (zero direction) must stay curved, and a straight one parallel.
-fn matches_edge_direction(b: &ModelBody, edge: usize, dir: Vec3, placed: bool) -> bool {
-    if dir.len() < 0.5 {
-        solidcraft_kernel::datum::edge_line(&b.body, edge).is_err()
-    } else if placed {
-        solidcraft_kernel::datum::edge_line(&b.body, edge).is_ok()
-    } else {
-        runs_along(b, edge, dir)
-    }
-}
-
 /// The edge a blend's stored edge name `name` meant when it gives a face by its number among the
 /// faces a feature made (`F11:face:40|F2:top`), no face has that number now, and the name finds no
 /// edge at all. Builds up to 0.63.0 numbered the faces of some pattern copies
@@ -461,7 +450,8 @@ pub(crate) fn renumbered_feature_edge(b: &ModelBody, m: &Mesh, name: &str, near:
     if !((is(p, x) && is(q, y)) || (is(p, y) && is(q, x))) {
         return None;
     }
-    if !matches_edge_direction(b, j, dir, false) {
+    let straight = solidcraft_kernel::datum::edge_line(&b.body, j).is_ok();
+    if straight == (dir.len() < 0.5) || !runs_along(b, j, dir) {
         return None;
     }
     // One edge alone: another within reach, or one that could not be measured, leaves a doubt. An
@@ -1898,25 +1888,23 @@ pub(crate) fn corner_convex(b: &ModelBody, edge: usize) -> Option<bool> {
 }
 
 /// STEP face numbers can be reused even for a different pair of faces that meet.
-/// A change in length can move the edge, but cannot turn an outside corner inside out.
-/// Rigid placements and non-uniform scaling rotate straight edge directions, so `placed`
-/// checks straightness and convexity without requiring the pre-transform direction.
+/// A surviving corner can lean or rotate. Only its turn and whether it is straight
+/// distinguish it from a different corner here.
 pub(crate) fn same_step_corner_with<'a>(
     query: &std::cell::OnceCell<solidcraft_kernel::query::Query<'a>>,
     b: &'a ModelBody,
     edge: usize,
     reference: &crate::EdgeRef,
-    placed: bool,
 ) -> bool {
     reference.step_convex.is_none_or(|convex| {
-        matches_edge_direction(b, edge, reference.dir, placed)
+        solidcraft_kernel::datum::edge_line(&b.body, edge).is_ok() == (reference.dir != Vec3::ZERO)
             && corner_convex_with(query.get_or_init(|| solidcraft_kernel::query::Query::of(&b.body)), b, edge) == Some(convex)
     })
 }
 
 /// Single-edge convenience wrapper around [`same_step_corner_with`].
-pub(crate) fn same_step_corner(b: &ModelBody, edge: usize, reference: &crate::EdgeRef, placed: bool) -> bool {
-    same_step_corner_with(&std::cell::OnceCell::new(), b, edge, reference, placed)
+pub(crate) fn same_step_corner(b: &ModelBody, edge: usize, reference: &crate::EdgeRef) -> bool {
+    same_step_corner_with(&std::cell::OnceCell::new(), b, edge, reference)
 }
 
 /// The edge that took the place of a stored edge name's edge once that edge is gone although
@@ -1997,7 +1985,7 @@ pub fn successor_edge(b: &ModelBody, name: &str, near: Vec3, reference: &crate::
     let (_, i) = best?;
     // An Import made every face of its body. Sharing that maker alone says nothing
     // about a replacement edge. Only follow a renumbered crease at the original pick.
-    if reference.step_convex.is_some() && (exact_edge_through(b, near) != Some(i) || !same_step_corner(b, i, reference, false)) {
+    if reference.step_convex.is_some() && (exact_edge_through(b, near) != Some(i) || !same_step_corner(b, i, reference)) {
         return None;
     }
     let point = solidcraft_kernel::edge_middle(&b.body, i).ok().flatten()?;
@@ -5012,16 +5000,16 @@ mod tests {
         let f = doc.feature_mut(id).unwrap();
         f.edge_names = vec![name.into()];
         let dir = solidcraft_kernel::datum::edge_line(&body.body, pieces[0].edge).unwrap().1;
-        f.edge_refs = vec![crate::EdgeRef { dir, min: Vec3::ZERO, max: pick, step_convex: None }];
+        f.edge_refs = vec![crate::EdgeRef { dir, min: Vec3::ZERO, max: pick, step_convex: None, step_original_dir: None }];
         let resolve =
             |doc: &crate::Document| crate::eval::blend_edges_on(doc, &body, doc.feature(id).unwrap(), &edges, &[0], false, true, true).unwrap();
         assert_eq!(resolve(&doc).points.len(), 2);
-        // The first piece still fits, but the second turns through a right angle.
+        // Both pieces still turn outward, even though the second runs at right angles.
         let reference = &mut doc.feature_mut(id).unwrap().edge_refs[0];
         reference.step_convex = Some(true);
-        assert!(same_step_corner(&body, pieces[0].edge, reference, false));
-        assert!(!same_step_corner(&body, pieces[1].edge, reference, false));
-        assert!(same_step_corner(&body, pieces[1].edge, reference, true));
+        assert!(pieces.iter().all(|hit| same_step_corner(&body, hit.edge, reference)));
+        assert_eq!(resolve(&doc).points.len(), 2);
+        doc.feature_mut(id).unwrap().edge_refs[0].step_convex = Some(false);
         assert_eq!(resolve(&doc).lost, [0]);
     }
 
@@ -5029,10 +5017,9 @@ mod tests {
     fn a_curved_step_pick_rejects_a_straight_edge_of_the_same_turn() {
         let body = open_chain();
         let edge = recover_split_edge(&body, "F1:top|F2:side", Vec3::new(10., 3., 4.)).unwrap()[0].edge;
-        let rim = crate::EdgeRef { dir: Vec3::ZERO, min: Vec3::ZERO, max: Vec3::new(10., 6., 4.), step_convex: Some(true) };
+        let rim = crate::EdgeRef { dir: Vec3::ZERO, min: Vec3::ZERO, max: Vec3::new(10., 6., 4.), step_convex: Some(true), step_original_dir: None };
         assert_eq!(corner_convex(&body, edge), Some(true));
-        assert!(!same_step_corner(&body, edge, &rim, false));
-        assert!(!same_step_corner(&body, edge, &rim, true));
+        assert!(!same_step_corner(&body, edge, &rim));
     }
 
     #[test]

@@ -19143,6 +19143,19 @@ pub struct EdgeRef {
     /// Whether this sharp edge on an imported face turned outward when picked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_convex: Option<bool>,
+    /// Original direction in the STEP file, kept only while the source edge runs
+    /// another way. Unlike `dir`, this excludes later features in this design.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_original_dir: Option<Vec3>,
+}
+
+fn step_blend_edge<'a>(state: &'a ModelState, body: &Option<crate::BodyName>, name: &str, point: Vec3) -> Option<(&'a ModelBody, usize)> {
+    let b = match body {
+        Some(n) => state.body(n),
+        None => state.bodies.get(named_body(state, name, point, &[])?),
+    }?;
+    let hit = crate::naming::locate_edge(b, name, point).ok()?;
+    Some((b, hit.edge))
 }
 
 impl Document {
@@ -19181,13 +19194,46 @@ impl Document {
                 let step_convex = edge
                     .filter(|_| on_import)
                     .and_then(|e| crate::name_lookup::corner_convex_with(query.get_or_init(|| kernel::query::Query::of(&b.body)), b, e));
-                EdgeRef { dir, min: bb.min, max: bb.max, step_convex }
+                EdgeRef { dir, min: bb.min, max: bb.max, step_convex, step_original_dir: None }
             })
             .collect()
     }
 
     fn step_import_ids(&self) -> std::collections::HashSet<u64> {
         self.features.iter().filter(|f| matches!(f.kind, FeatureKind::Import { .. }) && f.link_faces.is_empty()).map(|f| f.id).collect()
+    }
+
+    /// Compare the same face pair immediately after Import on both revisions.
+    /// A Draft or Move between Import and the blend can change the picked direction
+    /// independently. Restoring the original source direction clears the warning.
+    pub(crate) fn rebind_step_directions(&mut self, links: &[(u64, &ModelState, &ModelState)]) {
+        let steps: std::collections::HashSet<_> = self.links.values().filter(|link| link.step_names.is_some()).map(|link| link.feature).collect();
+        let sources: BTreeMap<_, _> = links.iter().filter(|l| steps.contains(&l.0)).map(|&(id, before, after)| (id, (before, after))).collect();
+        if sources.is_empty() {
+            return;
+        }
+        for f in &mut self.features {
+            let (edges, body) = match &f.kind {
+                FeatureKind::Fillet { edges, body, .. } | FeatureKind::Chamfer { edges, body, .. } => (edges, body),
+                _ => continue,
+            };
+            for ((r, name), p) in f.edge_refs.iter_mut().zip(&f.edge_names).zip(edges) {
+                if r.step_convex.is_none() || r.dir == Vec3::ZERO || !in_ref_box(r, p.0) {
+                    continue;
+                }
+                let Some(&(before, after)) = edge_maker_ids(name).iter().find_map(|id| sources.get(id)) else { continue };
+                let direction = |state: &ModelState| {
+                    let (b, edge) = step_blend_edge(state, body, name, p.0)?;
+                    kernel::datum::edge_line(&b.body, edge).ok().map(|(_, along)| along)
+                };
+                if let Some(original) = r.step_original_dir.or_else(|| direction(before))
+                    && let Some(now) = direction(after)
+                {
+                    let parallel = cad_geom::affine::directions_parallel(original.into(), now.into(), cad_geom::affine::PARALLEL_ANGLE);
+                    r.step_original_dir = (!parallel).then_some(original);
+                }
+            }
+        }
     }
 
     /// Backfill older picks before replacing a STEP source. A join can leave just one
@@ -19205,12 +19251,8 @@ impl Document {
                     continue;
                 }
                 let corner = |state: &ModelState| {
-                    let b = match body {
-                        Some(n) => state.body(n),
-                        None => state.bodies.get(named_body(state, name, p.0, &[])?),
-                    }?;
-                    let hit = crate::naming::locate_edge(b, name, p.0).ok()?;
-                    Some(crate::name_lookup::corner_convex(b, hit.edge))
+                    let (b, edge) = step_blend_edge(state, body, name, p.0)?;
+                    Some(crate::name_lookup::corner_convex(b, edge))
                 };
                 // Only fall back for a missing edge. A smooth join has no sharp turn to save.
                 let state = before.get_or_insert_with(|| model.state_before(f.id));
@@ -19268,7 +19310,7 @@ fn edge_refs_for(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3], 
                 let step_convex = e
                     .filter(|_| on_import(i))
                     .and_then(|edge| crate::name_lookup::corner_convex_with(query.get_or_init(|| kernel::query::Query::of(&b.body)), b, edge));
-                *slot = Some(EdgeRef { dir, min: bb.min, max: bb.max, step_convex });
+                *slot = Some(EdgeRef { dir, min: bb.min, max: bb.max, step_convex, step_original_dir: None });
             }
         }
     }
@@ -20018,14 +20060,14 @@ pub(crate) fn blend_edges_on(
         // not show the body unmoved where an earlier feature places it whole.
         let unmoved = moved_since == Some(false) && !placed;
         let dir = f.edge_refs.get(i).map_or(Vec3::ZERO, |r| r.dir);
-        let same_corner = |edge| f.edge_refs.get(i).is_none_or(|r| crate::name_lookup::same_step_corner_with(&query, mb, edge, r, placed));
+        let same_corner = |edge| f.edge_refs.get(i).is_none_or(|r| crate::name_lookup::same_step_corner_with(&query, mb, edge, r));
         let at_pick = |name: &str, found: Option<usize>| {
             let m = mb.mesh();
             crate::name_lookup::retied_edge(mb, &m, name, found, p)
                 .or_else(|| crate::name_lookup::renumbered_positional_edge(mb, &m, name, found, p, dir))
                 .filter(|&edge| same_corner(edge))
         };
-        let Some(hit) = named.and_then(|n| locate_blend_edge(mb, f, edges, i, n, p, placed, &query)) else {
+        let Some(hit) = named.and_then(|n| locate_blend_edge(mb, f, edges, i, n, p, &query)) else {
             // #21997, #25535: a saved whole edge can now exist as an open or closed chain of
             // pieces. Every piece is blended, as a pick made today stores one name per piece.
             let Some(pieces) =
@@ -20063,7 +20105,7 @@ pub(crate) fn blend_edges_on(
                     }
                 }
                 // Both faces are still there but no longer meet: the edge that took its place.
-                if let Some(hit) = replaced_blend_edge(mb, f, edges, idx, i, &replaced, &mut found_by_name, placed, &query) {
+                if let Some(hit) = replaced_blend_edge(mb, f, edges, idx, i, &replaced, &mut found_by_name, &query) {
                     replaced.push(hit.edge);
                     out.push((i, hit.point));
                     notes.push(format!("edge `{stored}` no longer exists; using the edge that took its place on one of its faces"));
@@ -20087,6 +20129,10 @@ pub(crate) fn blend_edges_on(
             }
             _ => hit,
         };
+        if f.edge_refs.get(i).is_some_and(|r| r.step_original_dir.is_some()) {
+            let edge = crate::name_lookup::quoted(stored);
+            notes.push(format!("`{edge}` The edge changed direction in the updated STEP file. Check the selected edge."));
+        }
         if let Some(note) = hit.note(stored) {
             notes.push(note);
         }
@@ -20178,7 +20224,6 @@ fn trusted_blend_names<'a>(f: &'a Feature, edges: &[crate::Position]) -> Vec<&'a
     edges.iter().enumerate().filter_map(|(i, p)| trusted_edge_name(f, i, p.0)).collect()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn locate_blend_edge<'a>(
     mb: &'a ModelBody,
     f: &Feature,
@@ -20186,13 +20231,12 @@ fn locate_blend_edge<'a>(
     i: usize,
     name: &str,
     p: Vec3,
-    placed: bool,
     query: &std::cell::OnceCell<kernel::query::Query<'a>>,
 ) -> Option<crate::naming::EdgeHit> {
     crate::name_lookup::locate_rounded_edge(mb, name, p)
         .or_else(|miss| crate::name_lookup::recover_complete_round_rim(mb, name, p, &trusted_blend_names(f, edges)).ok_or(miss))
         .ok()
-        .filter(|hit| f.edge_refs.get(i).is_none_or(|r| crate::name_lookup::same_step_corner_with(query, mb, hit.edge, r, placed)))
+        .filter(|hit| f.edge_refs.get(i).is_none_or(|r| crate::name_lookup::same_step_corner_with(query, mb, hit.edge, r)))
 }
 
 /// The edge each of blend `f`'s edges `idx` (picked at `edges`) finds on body `mb` by its stored
@@ -20202,13 +20246,12 @@ fn named_blend_edges<'a>(
     f: &Feature,
     edges: &[crate::Position],
     idx: &[usize],
-    placed: bool,
     query: &std::cell::OnceCell<kernel::query::Query<'a>>,
 ) -> Vec<Option<usize>> {
     idx.iter()
         .map(|&j| {
             let q = edges.get(j)?.0;
-            locate_blend_edge(mb, f, edges, j, trusted_edge_name(f, j, q)?, q, placed, query).map(|h| h.edge)
+            locate_blend_edge(mb, f, edges, j, trusted_edge_name(f, j, q)?, q, query).map(|h| h.edge)
         })
         .collect()
 }
@@ -20226,7 +20269,6 @@ fn replaced_blend_edge<'a>(
     i: usize,
     replaced: &[usize],
     named: &mut Option<Vec<Option<usize>>>,
-    placed: bool,
     query: &std::cell::OnceCell<kernel::query::Query<'a>>,
 ) -> Option<crate::naming::EdgeHit> {
     let p = edges.get(i)?.0;
@@ -20235,7 +20277,7 @@ fn replaced_blend_edge<'a>(
     // What the names find does not change while the lost ones take their places, so it is worked
     // out once per blend, not once per lost name. Edge `i` itself finds nothing, or this is not
     // called for it.
-    let found = named.get_or_insert_with(|| named_blend_edges(mb, f, edges, idx, placed, query));
+    let found = named.get_or_insert_with(|| named_blend_edges(mb, f, edges, idx, query));
     let mut taken: Vec<usize> = found.iter().flatten().copied().collect();
     taken.extend_from_slice(replaced);
     crate::naming::successor_edge(mb, name, p, reference, &taken)
@@ -20245,32 +20287,30 @@ fn replaced_blend_edge<'a>(
 /// does: the named edge, or, when the name finds nothing although both its faces are still
 /// there, the edge that took its place. An edit dialog shows that edge rather than whatever the
 /// stale pick now lies on (a corner where three edges meet, or another edge). `None`: not by name.
-pub fn blend_edge_by_name(doc: &Document, mb: &ModelBody, f: &Feature, edges: &[crate::Position], i: usize) -> Option<crate::naming::EdgeHit> {
+pub fn blend_edge_by_name(mb: &ModelBody, f: &Feature, edges: &[crate::Position], i: usize) -> Option<crate::naming::EdgeHit> {
     let p = edges.get(i)?.0;
     let name = trusted_edge_name(f, i, p)?;
-    let placed = bodies_placed_before(doc, f, mb);
     let query = std::cell::OnceCell::new();
-    if let Some(hit) = locate_blend_edge(mb, f, edges, i, name, p, placed, &query) {
+    if let Some(hit) = locate_blend_edge(mb, f, edges, i, name, p, &query) {
         return Some(hit);
     }
     // Lost names before this one take their replacements first, as evaluating the blend does.
     let all: Vec<usize> = (0..edges.len()).collect();
     let mut replaced = Vec::new();
-    let found = named_blend_edges(mb, f, edges, &all, placed, &query);
+    let found = named_blend_edges(mb, f, edges, &all, &query);
     let mut named = Some(found.clone());
     for j in 0..i {
         // A name that is trusted and finds nothing.
         let lost = edges.get(j).is_some_and(|q| trusted_edge_name(f, j, q.0).is_some()) && found.get(j).is_some_and(Option::is_none);
-        if lost && let Some(hit) = replaced_blend_edge(mb, f, edges, &all, j, &replaced, &mut named, placed, &query) {
+        if lost && let Some(hit) = replaced_blend_edge(mb, f, edges, &all, j, &replaced, &mut named, &query) {
             replaced.push(hit.edge);
         }
     }
-    replaced_blend_edge(mb, f, edges, &all, i, &replaced, &mut named, placed, &query)
+    replaced_blend_edge(mb, f, edges, &all, i, &replaced, &mut named, &query)
 }
 
-/// Whether an earlier step places or scales this body's definition or one of its source bodies whole.
-/// A half turn can preserve the saved box while moving the picked edge (#22230), and non-uniform
-/// scaling can turn a diagonal edge's direction without changing its faces or corner convexity.
+/// Whether an earlier step places this body's definition or one of its source bodies whole.
+/// A half turn can preserve the saved box while moving the picked edge (#22230).
 /// Follow recorded output names back to their participants, never unrelated timeline bodies.
 pub(crate) fn bodies_placed_before(doc: &Document, f: &Feature, mb: &ModelBody) -> bool {
     let Some(end) = doc.feature_index(f.id) else { return true };
@@ -20278,9 +20318,9 @@ pub(crate) fn bodies_placed_before(doc: &Document, f: &Feature, mb: &ModelBody) 
     for g in doc.features.iter().take(end).rev().filter(|g| !g.suppressed) {
         let output = g.body_names.iter().any(|n| names.contains(n));
         let (bodies, has_dynamic) = match &g.kind {
-            FeatureKind::Move { bodies, body_features, .. }
-            | FeatureKind::Align { bodies, body_features, .. }
-            | FeatureKind::Scale { bodies, body_features, .. } => (Some(bodies), !body_features.is_empty()),
+            FeatureKind::Move { bodies, body_features, .. } | FeatureKind::Align { bodies, body_features, .. } => {
+                (Some(bodies), !body_features.is_empty())
+            }
             FeatureKind::BodyTransfer { bodies, .. } | FeatureKind::Pattern { bodies, .. } | FeatureKind::Mirror { bodies, .. } => {
                 (Some(bodies), false)
             }
@@ -43760,7 +43800,7 @@ mod chain_tests {
             overflow: crate::FilletOverflow::NEW_CHAMFER,
         };
         let last = doc.add_feature(chamfer, None).unwrap();
-        let saved = EdgeRef { dir: Vec3::X, min: Vec3::ZERO, max: Vec3::new(40.0, 40.0, 10.0), step_convex: None };
+        let saved = EdgeRef { dir: Vec3::X, min: Vec3::ZERO, max: Vec3::new(40.0, 40.0, 10.0), step_convex: None, step_original_dir: None };
         doc.feature_mut(last).unwrap().edge_refs = vec![saved.clone(), saved];
         doc.change_param("w", "60", Some("mm"), None).unwrap();
         let mut m = Model::new();
@@ -45817,7 +45857,8 @@ mod blend_reference_hardening_tests {
         assert!(resolve_edges(&solid, &[Vec3::new(40.0, 15.0, 5.0)], &[], true, &mut warn, &mut Vec::new()).is_err());
 
         // An EdgeRef recorded on a disjoint body at x = 500..540 must not remap onto x = 0..40.
-        let disjoint = EdgeRef { dir: Vec3::Y, min: Vec3::new(500.0, 0.0, 0.0), max: Vec3::new(540.0, 30.0, 10.0), step_convex: None };
+        let disjoint =
+            EdgeRef { dir: Vec3::Y, min: Vec3::new(500.0, 0.0, 0.0), max: Vec3::new(540.0, 30.0, 10.0), step_convex: None, step_original_dir: None };
         assert!(resolve_edges(&solid, &[Vec3::new(540.0, 15.0, 10.0)], &[Some(&disjoint)], false, &mut warn, &mut Vec::new()).is_err());
         assert!(resolve_edges(&solid, &[Vec3::new(540.0, 15.0, 10.0)], &[Some(&disjoint)], true, &mut warn, &mut Vec::new()).is_err());
 

@@ -1879,11 +1879,129 @@ fn step_link_fillet_does_not_fill_the_new_step() {
     check_missing_step_edge("solid.fillet", [BOTTOM, END_WALL]);
 }
 
+fn blend_at(s: &mut Session, command: &str, point: [f64; 3]) -> u64 {
+    let mut params = json!({"edges": [point], "name": "Bl"});
+    params[if command == "solid.chamfer" { "distance" } else { "radius" }] = json!(1.5);
+    run(s, command, params)["feature"].as_u64().unwrap()
+}
+
+fn blend_volume(s: &Session) -> f64 {
+    solidcraft_kernel::measure(&s.world_state().unwrap().bodies[0].body).unwrap().volume
+}
+
+fn check_step_blend(s: &Session, id: u64, expected: f64, turned: bool) {
+    let result = s.model.result(id).unwrap();
+    assert!(result.error.is_none(), "{:?}", result.error);
+    let volume = blend_volume(s);
+    assert!((volume - expected).abs() < 1e-5, "{volume} vs {expected}");
+    assert!(solidcraft_doc::lost_blend_picks(&s.doc, &s.model.state_before(id), s.doc.feature(id).unwrap()).unwrap().is_empty());
+    if turned {
+        let warning = result.warning.as_deref().unwrap_or_default();
+        assert!(warning.contains("STEP") && warning.contains("direction") && warning.contains("Check"), "{warning:?}");
+    } else {
+        assert!(result.warning.is_none(), "{:?}", result.warning);
+    }
+}
+
 #[test]
 fn step_link_reused_face_numbers_do_not_identify_a_different_corner() {
-    // The same two numbers now meet at the concave foot, or along a vertical edge.
+    // A concave foot cannot be the picked outside corner.
     check_missing_step_edge("solid.chamfer", [Vec3::new(90.0, 20.0, 6.0), END_WALL]);
-    check_missing_step_edge("solid.fillet", [Vec3::new(90.0, 0.0, 3.0), Vec3::new(97.1, 20.0, 3.0)]);
+
+    // The two numbers can also meet at an upright outside corner. Follow it with a
+    // warning. The round removes a square less a quarter circle along the 6 mm ledge.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("block.step");
+    let (mut s, id) = blend_step_block(&path, "solid.fillet");
+    write_step_block(&path, 97.1, true, [Vec3::new(90.0, 0.0, 3.0), Vec3::new(97.1, 20.0, 3.0)]);
+    run(&mut s, "component.update_links", json!({}));
+    check_step_blend(&s, id, STEPPED_VOLUME - 6.0 * 2.2 * 2.2 * (1.0 - std::f64::consts::FRAC_PI_4), true);
+}
+
+fn blend_box() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 20, "body_name": "Part"}));
+    s
+}
+
+#[test]
+fn step_link_draft_edit_keeps_both_blends_without_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("part.step");
+    run(&mut blend_box(), "file.export_step", json!({"path": path}));
+    for command in ["solid.chamfer", "solid.fillet"] {
+        let draft = |s: &mut Session, angle: &str| {
+            run(s, "solid.draft", json!({"faces": [[60, 20, 10]], "angle": angle, "neutral": "XY", "name": "Dr"}));
+        };
+        let mut direct = blend_box();
+        draft(&mut direct, "5 deg");
+        // At mid-height the wall is at x = 60 - 10 tan(5°).
+        blend_at(&mut direct, command, [59.125113365, 0., 10.]);
+        let expected = blend_volume(&direct);
+        if command == "solid.chamfer" {
+            assert!((expected - 47277.5047).abs() < 0.00005, "{expected}");
+        }
+
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": path}));
+        draft(&mut s, "3 deg");
+        let id = blend_at(&mut s, command, [59.4759222, 0., 10.]);
+        run(&mut s, "timeline.edit", json!({"feature": "Dr", "set": {"angle": "5 deg"}}));
+        check_step_blend(&s, id, expected, false);
+    }
+}
+
+#[test]
+fn step_link_slanted_end_follows_both_blends() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("slant.step");
+    let slant = |end: f64| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, 0], [end, 40], [0, 40]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 20}));
+        write_step_with_first_faces(&path, &s, [Vec3::new(20., 20., 20.), Vec3::new((60. + end) / 2., 20., 10.)]);
+        s
+    };
+    for command in ["solid.chamfer", "solid.fillet"] {
+        slant(40.);
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": path}));
+        let id = blend_at(&mut s, command, [50., 20., 20.]);
+        let mut direct = slant(50.);
+        blend_at(&mut direct, command, [55., 20., 20.]);
+        run(&mut s, "component.update_links", json!({}));
+        check_step_blend(&s, id, blend_volume(&direct), true);
+    }
+}
+
+#[test]
+fn step_link_rotated_box_warns_and_keeps_both_blends() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("part.step");
+    for command in ["solid.chamfer", "solid.fillet"] {
+        for angle in ["10 deg", "90 deg"] {
+            let mut source = blend_box();
+            run(&mut source, "file.export_step", json!({"path": path}));
+            let mut s = Session::default();
+            run(&mut s, "file.insert_step", json!({"path": path}));
+            let id = blend_at(&mut s, command, [60., 20., 0.]);
+            let expected = blend_volume(&s);
+            run(&mut source, "solid.move", json!({"bodies": ["Part"], "axis": [0, 0, 1], "angle": angle}));
+            run(&mut source, "file.export_step", json!({"path": path}));
+            run(&mut s, "component.update_links", json!({}));
+            check_step_blend(&s, id, expected, true);
+
+            // A rebuild keeps the warning. Restoring the source clears it.
+            let mut rebuilt = solidcraft_doc::Model::new();
+            rebuilt.evaluate(&solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            assert_eq!(rebuilt.result(id).unwrap().warning, s.model.result(id).unwrap().warning);
+            run(&mut blend_box(), "file.export_step", json!({"path": path}));
+            run(&mut s, "component.update_links", json!({}));
+            check_step_blend(&s, id, expected, false);
+        }
+    }
 }
 
 #[test]
@@ -2021,6 +2139,11 @@ fn step_link_rotated_move_keeps_chamfer_on_step_and_linked_design() {
     assert!(result.warning.is_none(), "{:?}", result.warning);
     let after = solidcraft_kernel::measure(&s.world_state().unwrap().bodies[0].body).unwrap().volume;
     assert!((after - before).abs() < 1e-5, "{after} vs {before}");
+
+    // Changing the source length still leaves the local Move as the only rotation.
+    write_step_block(&step_path, 84.4, false, [BOTTOM, Vec3::new(84.4, 20.0, 15.0)]);
+    run(&mut s, "component.update_links", json!({}));
+    check_step_blend(&s, chamfer, after + 51.7 * 24.2, false);
 
     // Linked .sc designs carry stable hashed link_faces and must not be tagged with
     // step_convex; rotating them via solid.move keeps the chamfer cleanly too.
