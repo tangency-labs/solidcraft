@@ -3279,12 +3279,12 @@ fn flat_gone(
 /// that just reaches past a bend's edge loses next to nothing there, the bend having hardly turned.
 const LOST_IN_BENDS: f64 = 0.05;
 
-/// How many levels through a recess's depth [`lost_in_bends`] looks at.
-const LOST_LEVELS: u32 = 256;
+/// How many points [`lost_in_bends`] looks at along and across what of a recess lies on a bend.
+const LOST_GRID: u32 = 32;
 
-/// The share of a recess that folding may lose without a word: half a level of its depth, the most
-/// the count of levels can be out by at a point.
-const LOST_UNSAID: f64 = 0.5 / LOST_LEVELS as f64;
+/// The share of a recess that folding may lose without a word: what one point of the grid stands
+/// for, at most.
+const LOST_UNSAID: f64 = 1.0 / (LOST_GRID * LOST_GRID) as f64;
 
 /// What to warn of when Refold will lose a little of the recesses feature `name` made, `lost` as
 /// [`Read::lost`] has them. What is lost is given to two digits, being read on a grid.
@@ -3307,11 +3307,12 @@ fn lost_note(name: &str, lost: &[(f64, f64)]) -> Option<String> {
 /// The share of the unfolded sheet `sk`'s `recess`, lying across a bend's edge, that folding the
 /// sheet loses: it is cut square to its panel (see `SurfaceSheet::recessed`), and where the bend has
 /// turned away the cut runs past the metal. Read on a grid over what of the recess lies on each
-/// bend of the flat's `pieces` (as the development `dev` lays them out), at levels through its
-/// depth, by whether the point the cut takes there lies within the folded bend's thickness. None
+/// bend of the flat's `pieces` (as the development `dev` lays them out): at each point, by how much
+/// of the cut's straight way through its depth lies outside the folded bend's thickness. None
 /// is lost of a recess on no bend, nor said of one on bends alone, which is no panel's (#37942).
 fn lost_in_bends(sk: &SurfaceSheet, dev: &Development, pieces: &[(Piece, Region2)], recess: &Recess, tol: f64) -> std::result::Result<f64, String> {
-    const GRID: (u32, u32) = (32, 32);
+    // Halvings of the depth, to 1/4096 of it.
+    const HALVINGS: u32 = 12;
     let Some(at) = dev.placements.get(recess.panel).copied().flatten() else { return Ok(0.0) };
     let (flat, back) = (at.region(&recess.region), at.inverse());
     let mut on_bends: Vec<(usize, Region2)> = Vec::new();
@@ -3333,22 +3334,37 @@ fn lost_in_bends(sk: &SurfaceSheet, dev: &Development, pieces: &[(Piece, Region2
     let Some(frame) = fold.places.get(recess.panel).copied().flatten() else { return Ok(0.0) };
     let t = sk.sheet.thickness;
     let from = if recess.far { t - recess.depth } else { 0.0 };
-    let levels: Vec<f64> = (0..LOST_LEVELS).map(|k| from + recess.depth * (f64::from(k) + 0.5) / f64::from(LOST_LEVELS)).collect();
     let mut lost = 0.0;
     for (joint, g) in &on_bends {
         let Some(bend) = fold.bends.get(*joint).and_then(Option::as_ref) else { continue };
         let b = loop_box(&g.outer);
-        let (mut looked, mut missed) = (0_u32, 0_u32);
-        for q in cad_geom::sketch::points_over(b.min, b.max, GRID).into_iter().filter(|q| region_holds(g, *q)) {
+        let (mut looked, mut missed) = (0_u32, 0.0);
+        for q in cad_geom::sketch::points_over(b.min, b.max, (LOST_GRID, LOST_GRID)).into_iter().filter(|q| region_holds(g, *q)) {
             let c = back.point(q);
-            for level in &levels {
-                let metal = bend.unwrapped(frame.point(Vec3::new(c.x, c.y, *level))).is_some_and(|(_, depth, _)| (0.0..=t).contains(&depth));
-                looked += 1;
-                missed += u32::from(!metal);
-            }
+            // Whether the cut, `share` of the way through its depth, is in the bend's metal. The way
+            // crosses the bend's outer face once at most, and never the inner one: from the inner
+            // side it starts there and runs away from the axis, from the outer it ends short of it.
+            let metal = |share: f64| {
+                let p = frame.point(Vec3::new(c.x, c.y, from + recess.depth * share));
+                bend.unwrapped(p).is_some_and(|(_, depth, _)| (0.0..=t).contains(&depth))
+            };
+            looked += 1;
+            missed += match (metal(0.0), metal(1.0)) {
+                (true, true) => 0.0,
+                (false, false) => 1.0,
+                (starts_in, _) => {
+                    let (mut lo, mut hi) = (0.0, 1.0);
+                    for _ in 0..HALVINGS {
+                        let mid = (lo + hi) / 2.0;
+                        if metal(mid) == starts_in { lo = mid } else { hi = mid }
+                    }
+                    let crossing = (lo + hi) / 2.0;
+                    if starts_in { 1.0 - crossing } else { crossing }
+                }
+            };
         }
         if looked > 0 {
-            lost += g.area() * f64::from(missed) / f64::from(looked);
+            lost += g.area() * missed / f64::from(looked);
         }
     }
     Ok(lost / whole)

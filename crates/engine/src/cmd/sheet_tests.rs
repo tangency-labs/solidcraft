@@ -15920,7 +15920,7 @@ fn a_recess_refold_loses_a_little_of_says_how_much() {
     let said = |name: &str, lost: &str| {
         format!("the recess {name} made reaches into a bend: Refold will lose about {lost} of its 12 mm³, where the bend turns away")
     };
-    for (radius, x, lost) in [(4.0, 97.0, Some(("0.17", 0.167))), (10.0, 97.0, Some(("0.084", 0.083))), (4.0, 96.3, None), (4.0, 90.0, None)] {
+    for (radius, x, lost) in [(4.0, 97.0, Some(("0.17", 0.167))), (10.0, 97.0, Some(("0.083", 0.083))), (4.0, 96.3, None), (4.0, 90.0, None)] {
         let (mut s, folded) = unfolded_beside_a_bend(2.0, radius, 150.0);
         let out = run(&mut s, "solid.box", recess(x));
         assert_eq!(out["warning"].as_str(), lost.map(|(l, _)| said("Box1", l)).as_deref(), "R {radius}, x {x}");
@@ -15943,7 +15943,7 @@ fn a_recess_refold_loses_a_little_of_says_how_much() {
     let warning = |s: &mut Session| run(s, "timeline.inspect", json!({"feature": "Box1"}))["warning"].as_str().map(str::to_string);
     assert_eq!(warning(&mut s), Some(said("Box1", "0.17")));
     run(&mut s, "sheet.manage_rules", json!({"name": "r", "thickness": 2, "k_factor": 0.5, "bend_radius": 10, "active": true}));
-    assert_eq!(warning(&mut s), Some(said("Box1", "0.084")));
+    assert_eq!(warning(&mut s), Some(said("Box1", "0.083")));
 
     // Two recesses of one cut, 1 and 0.8 past the bend's start: 0.167 + 0.085 of their 24.
     let (mut s, _) = unfolded_beside_a_bend(2.0, 4.0, 150.0);
