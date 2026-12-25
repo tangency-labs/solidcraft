@@ -107,6 +107,10 @@ pub(crate) struct Saving {
     pub(crate) disk: Option<FileStamp>,
     #[serde(default)]
     pub(crate) read_only: bool,
+    /// The design was renamed since that file was read or written, so it no longer goes by the
+    /// file's name ([`Session::save_as_name`]).
+    #[serde(default)]
+    pub(crate) renamed: bool,
 }
 
 /// `<id>.json` as written.
@@ -237,6 +241,11 @@ fn is_stale_owned_lock(p: &Path) -> bool {
     owned && unlocked
 }
 
+/// Whether a running app still holds entry `id`: it writes its open design there.
+pub fn held(dir: &Path, id: &str) -> bool {
+    File::open(file(dir, id, "lock")).is_ok_and(|lock| !lock_is_available(lock))
+}
+
 /// Entries left by apps that are no longer running, newest first.
 pub fn orphans(dir: &Path) -> Vec<Entry> {
     let mut out: Vec<Entry> = fs::read_dir(dir)
@@ -254,7 +263,7 @@ pub fn orphans(dir: &Path) -> Vec<Entry> {
                 return None;
             }
             // Held by a running app: not an orphan.
-            if File::open(file(dir, &entry.id, "lock")).is_ok_and(|lock| !lock_is_available(lock)) {
+            if held(dir, &entry.id) {
                 return None;
             }
             Some(entry)
@@ -375,6 +384,22 @@ pub(crate) fn restore_draft(mut session: Session, draft: Option<&[u8]>) -> Resul
     }
     Ok(session)
 }
+
+/// Why the entry a design was recovered from stays though the design is in `s` now: a running app
+/// holds it ([`held`]), so it may have newer work in it that the app would not write again, or a
+/// checkpoint is open, and going back to it (a batch that fails) takes the design out of `s` again.
+pub fn still_needed(s: &Session, dir: &Path, id: &str) -> Option<&'static str> {
+    if held(dir, id) {
+        return Some(IN_USE);
+    }
+    (!s.checkpoints.is_empty()).then_some(CHECKPOINT_OPEN)
+}
+
+/// See [`still_needed`].
+pub const IN_USE: &str = "a running app still writes it";
+/// See [`still_needed`].
+pub const CHECKPOINT_OPEN: &str = "a checkpoint is open, and going back to it would take the design out again; \
+     doc.recovery_discard deletes the copy once the design is safe";
 
 /// Delete an entry. Only a real one: `<id>.json` must describe entry `id` and its design must
 /// be there, so a folder and id that merely name someone's `part.sc` delete nothing.
@@ -609,7 +634,7 @@ impl SavedSource {
 
 impl Saving {
     fn of(s: &Session) -> Saving {
-        Saving { disk: s.disk, read_only: s.read_only }
+        Saving { disk: s.disk, read_only: s.read_only, renamed: s.path.is_some() && s.renamed_since_saved() }
     }
 }
 
@@ -1017,6 +1042,74 @@ mod tests {
             assert_eq!(fs::read(&path).unwrap(), newer);
             fs::remove_dir_all(&d).unwrap();
         }
+    }
+
+    /// A recovered design goes by its file's name, as it did before the crash and as it does when
+    /// the file is opened, whatever name the file holds. One renamed since it was saved, or never
+    /// saved, goes by its own. It has unsaved changes either way, until it is saved.
+    #[test]
+    fn a_recovered_design_goes_by_its_files_name() {
+        let recover = |recovery: &Path, s: &Session| {
+            let mut a = Autosaver::new(recovery, Duration::ZERO).unwrap();
+            assert!(a.save(s).unwrap());
+            let id = a.id.clone();
+            drop(a);
+            let mut recovered = Session::default();
+            recovered.execute("doc.recover", &json!({"dir": recovery.to_string_lossy(), "id": id})).unwrap();
+            (recovered, id)
+        };
+        let d = dir("file-name");
+        fs::create_dir_all(&d).unwrap();
+        let recovery = d.join("recovery");
+        let (plate, copy) = (d.join("Plate.sc"), d.join("Plate-b.sc"));
+        let boxed = json!({"length": 10, "width": 10, "height": 10});
+        let mut s = Session::default();
+        s.execute("solid.box", &boxed).unwrap();
+        s.execute("file.save_as", &json!({"path": plate})).unwrap();
+        // Renamed outside the app: the file still holds the name `Plate`.
+        fs::rename(&plate, &copy).unwrap();
+        let mut s = Session::default();
+        s.execute("doc.open", &json!({"path": copy})).unwrap();
+        s.execute("parameters.add", &json!({"name": "unsaved", "expression": "1 mm"})).unwrap();
+        assert_eq!((s.doc.name.as_str(), s.save_as_name().as_str()), ("Plate", "Plate-b"));
+
+        let (mut recovered, id) = recover(&recovery, &s);
+        assert_eq!((recovered.doc.name.as_str(), recovered.save_as_name().as_str()), ("Plate", "Plate-b"));
+        assert!(recovered.is_dirty(), "recovered, not saved");
+        // Recovered, and recovered again after another crash.
+        let (again, _) = recover(&recovery, &recovered);
+        assert_eq!(again.save_as_name(), "Plate-b");
+        // A copy an earlier release wrote does not say whether the design was renamed.
+        let sidecar = file(&recovery, &id, "json");
+        let mut entry: serde_json::Value = serde_json::from_slice(&fs::read(&sidecar).unwrap()).unwrap();
+        assert_eq!(entry["saving"].as_object_mut().unwrap().remove("renamed"), Some(json!(false)));
+        fs::write(&sidecar, serde_json::to_vec(&entry).unwrap()).unwrap();
+        let mut old = Session::default();
+        old.execute("doc.recover", &json!({"dir": recovery.to_string_lossy(), "id": id})).unwrap();
+        assert_eq!(old.save_as_name(), "Plate-b");
+
+        // Emptied, it still differs from its file.
+        let mut emptied = recovered.scratch();
+        emptied.doc = Arc::new(Document::new(&recovered.doc.name));
+        assert!(emptied.is_dirty(), "a design left blank is still not what its file holds");
+        // Renamed after the recovery, then before the crash.
+        recovered.doc_mut().name = "Cover".into();
+        assert_eq!(recovered.save_as_name(), "Cover");
+        let (renamed, _) = recover(&recovery, &recovered);
+        assert_eq!((renamed.save_as_name().as_str(), renamed.is_dirty()), ("Cover", true));
+        // Saved, it is as any saved design: a name it had before is a new name now.
+        recovered.execute("file.save", &json!({})).unwrap();
+        assert_eq!((recovered.save_as_name().as_str(), recovered.is_dirty()), ("Plate-b", false));
+        recovered.doc_mut().name = "Plate".into();
+        assert_eq!((recovered.save_as_name().as_str(), recovered.is_dirty()), ("Plate", true));
+
+        // Never saved to a file.
+        let mut unsaved = Session::default();
+        unsaved.execute("file.new", &json!({"name": "Sketchy"})).unwrap();
+        unsaved.execute("solid.box", &boxed).unwrap();
+        let (unsaved, _) = recover(&recovery, &unsaved);
+        assert_eq!((unsaved.save_as_name().as_str(), unsaved.is_dirty()), ("Sketchy", true));
+        fs::remove_dir_all(&d).unwrap();
     }
 
     /// With the file as the crashed app left it, a recovered design saves without a question.
@@ -1528,10 +1621,20 @@ mod tests {
         s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
         assert!(a.save(&s).unwrap());
         let id = a.id.clone();
-        drop(a);
         let mut t = Session::default();
+        // The app that writes it still runs: its copy stays, and the reply says so.
         let r = t.execute("doc.recover", &json!({"dir": d.to_string_lossy(), "id": id, "discard": true})).unwrap();
-        assert_eq!(r["features"], 1, "{r}");
+        assert!(r["features"] == 1 && r["warnings"][0].as_str().is_some_and(|w| w.contains(IN_USE)), "{r}");
+        assert!(load(&d, &id).is_ok());
+        drop(a);
+        // A checkpoint can still take the design out again: the copy stays, and is there after it did.
+        let checkpoint = t.checkpoint();
+        let r = t.execute("doc.recover", &json!({"dir": d.to_string_lossy(), "id": id, "discard": true})).unwrap();
+        assert!(r["features"] == 1 && r["warnings"][0].as_str().is_some_and(|w| w.contains(CHECKPOINT_OPEN)), "{r}");
+        t.restore_checkpoint(checkpoint).unwrap();
+        assert!(load(&d, &id).is_ok() && orphans(&d).iter().any(|e| e.id == id));
+        let r = t.execute("doc.recover", &json!({"dir": d.to_string_lossy(), "id": id, "discard": true})).unwrap();
+        assert!(r["features"] == 1 && r.get("warnings").is_none(), "{r}");
         assert!(orphans(&d).is_empty() && !file(&d, &id, "json").exists() && !file(&d, &id, solidcraft_io::DESIGN_EXT).exists());
         let part = d.join("part.solidcraft");
         fs::write(&part, solidcraft_io::write_design(&Document::default()).unwrap()).unwrap();
