@@ -4201,3 +4201,73 @@ fn a_flat_end_drawn_in_pieces_is_one_face_where_the_sketch_plane_leans() {
         }
     }
 }
+
+/// A disc 30 in radius and 10 high at its rim, its top `dip` lower in the middle, turned by `angle`: its
+/// volume, or the refusal.
+fn dipped_disc(dip: f64, angle: f64) -> Result<f64, String> {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"name": "S", "plane": "XZ"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0], [30, 10], [0, 10.0 - dip]], "closed": true}));
+    let params = json!({"sketch": "S", "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "angle": format!("{angle} deg"), "name": "Disc"});
+    s.execute("solid.revolve", &params).map_err(|e| e.to_string())?;
+    Ok(volume(&mut s))
+}
+
+/// #40641: a whole turn of a profile whose top dips by 0.00001 to 0.0001 mm in the middle sweeps a cone
+/// nearly flat. Its angle, kept in radians and read back, could come out past its apex by a rounding,
+/// and the check refused the disc: with a dip of 0.000012 but not of 0.000011 or 0.000014. #40642: a
+/// part turn refused every such dip up to about 0.00005, taking the line as square to the axis. All
+/// are the cylinder less the cone of the dip.
+#[test]
+fn a_disc_that_dips_a_hair_in_the_middle_is_revolved() {
+    let mut wrong = Vec::new();
+    for dip in [1.1e-5, 1.2e-5, 1.3e-5, 1.4e-5, 1.6e-5, 1.9e-5, 2e-5, 3e-5, 5e-5, 6e-5, 1e-4, 0.1] {
+        for angle in [360.0, 359.0, 180.0, 90.0] {
+            let want = PI * 900.0 * (10.0 - dip / 3.0) * angle / 360.0;
+            match dipped_disc(dip, angle) {
+                Ok(v) if (v - want).abs() <= 1e-6 * angle / 360.0 => {}
+                got => wrong.push(format!("dip {dip:e}, {angle}°: {got:?} for {want}")),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// #40641: the same at the ends of the rod of #39425, whose sketch plane leans; 0.72.0 refuses the
+/// Revolve at each of these tilts.
+#[test]
+fn a_leaning_rods_flat_cone_ends_pass_the_check() {
+    for tilt in [4.216965034285822e-7, 6.19e-7, 9.5e-7] {
+        for command in ["solid.fillet", "solid.chamfer"] {
+            let want = tilted_rod_volume(tilt, command);
+            let got = blended_rod([25.0, 90.0], 0.0, [0.6, 0.8], tilt, command);
+            assert!(got.as_ref().is_ok_and(|v| (v - want).abs() < 1e-2), "{command}, tilt {tilt:e}: {got:?} for {want}");
+        }
+    }
+}
+
+/// #40642: that disc's top drawn as two lines in a row, turned by a quarter. Pieces that each rise by
+/// more than the tolerance sweep one cone, as steeper ones do in 0.72.0 (five faces: bottom, wall, top
+/// and the two cut faces); a short inner piece that rises by less sweeps a plane beside the cone, no
+/// more than the tolerance off it. All were refused.
+#[test]
+fn a_dipped_top_drawn_in_pieces_is_revolved_by_a_part_turn() {
+    for (at, dip, faces, within) in [
+        (15.0, 2.2e-5, Some(5), 1e-6),
+        (15.0, 3e-5, Some(5), 1e-6),
+        (15.0, 5e-5, Some(5), 1e-6),
+        (15.0, 8e-5, Some(5), 1e-6),
+        (5.0, 3e-5, None, 1e-2),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"name": "S", "plane": "XZ"}));
+        let points = json!([[0, 0], [30, 0], [30, 10], [at, 10.0 - dip * (30.0 - at) / 30.0], [0, 10.0 - dip]]);
+        run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+        run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "angle": "90 deg"}));
+        if let Some(faces) = faces {
+            assert_eq!(s.model.state().bodies[0].body.face_count(), faces, "broken at {at}, dip {dip:e}");
+        }
+        let (got, want) = (volume(&mut s), PI * 900.0 * (10.0 - dip / 3.0) / 4.0);
+        assert!((got - want).abs() <= within, "broken at {at}, dip {dip:e}: {got} for {want}");
+    }
+}

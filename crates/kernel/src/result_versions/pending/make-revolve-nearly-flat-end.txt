@@ -1,0 +1,1 @@
+make: a revolve whose flat end rises by a hair more than the tolerance is built where the check refused the nearly flat cone for its angle read back past its apex by a rounding (#40641), and, turned by less than a whole turn, where the end was taken as square to the axis (#40642)

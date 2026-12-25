@@ -1283,6 +1283,36 @@ impl Cone {
         self.base_radius + det::tan(deg2rad(self.semi_angle_deg)) * height
     }
 
+    /// Not upstream (solidcraft#40641): the semi-angle put back on the side of the apex the cone
+    /// was made on, where only its rounding took it past. [`Self::new_bounded`] chooses the angle of
+    /// a cone that ends on its apex so that the radius there is not below zero (#3689). Kept in
+    /// radians by a body's record and read back in degrees, the angle can come out the next double:
+    /// on a cone nearly flat (a disc 30 in radius whose middle lies 1.2e-5 lower) that moves the
+    /// radius at the apex by 3e-8, from 2.2e-8 to -1.1e-8, which the cone's own check refuses.
+    ///
+    /// Only a cone that check refuses is touched ([`Self::bot_radius`] or [`Self::top_radius`] below
+    /// `-EFF_ZERO`). Its angle is stepped towards zero, which widens the narrow end, until that end's
+    /// radius is not negative: at most 16 doubles, and no further from the apex than `new_bounded`
+    /// allows. A cone that runs past its apex by more keeps its angle, and stays refused.
+    pub(crate) fn step_angle_back_from_apex(&mut self) {
+        let narrow = |c: &Self| c.bot_radius().min(c.top_radius());
+        let given = self.semi_angle_deg;
+        if given == 0.0 || !given.is_finite() || narrow(self) >= -EFF_ZERO {
+            return;
+        }
+        for _ in 0..16 {
+            if narrow(self) >= 0.0 {
+                break;
+            }
+            // (the next double towards zero, of either sign)
+            self.semi_angle_deg = f64::from_bits(self.semi_angle_deg.to_bits() - 1);
+        }
+        let end = narrow(self);
+        if !(end >= 0.0 && end <= EFF_ZERO_SQRT * (1.0 + self.base_radius.abs())) {
+            self.semi_angle_deg = given;
+        }
+    }
+
     /// Not upstream: the tangent of the semi-angle, the radius's slope along the axis as
     /// [`Self::radius`] takes it (the stored angle's, not a difference of two radii).
     #[must_use]
