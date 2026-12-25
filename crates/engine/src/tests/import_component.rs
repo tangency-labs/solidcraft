@@ -858,7 +858,7 @@ fn a_step_xml_part_named_by_a_document_with_two_definitions_is_one_body() {
         .concat();
     let document =
         format!("<Document uid=\"d\"><Versions><DocumentVersion uid=\"dv\"><Views>{definitions}</Views></DocumentVersion></Versions></Document>");
-    let xml = step_xml("milli metre", &[("Part", "", &[])], &(files + &document));
+    let xml = step_xml("milli metre", &[("Part", "", &[])], &(files + document.as_str()));
     let conforms = "xsi:type=\"n0:AssemblyDefinition\"><DocumentAssignment uid=\"da\"><AssignedDocument uidRef=\"dv\"/></DocumentAssignment>";
     let path = written(&dir, "part.stpx", &xml.replace("xsi:type=\"n0:AssemblyDefinition\">", conforms));
     let import = || {
