@@ -1060,14 +1060,15 @@ pub fn offset_faces_with(
                 },
             };
             // (the general move leaves its B-rep unspecified where it fails: the retries below
-            // start from this copy of the body as it was)
-            let before = b.clone_standing_for_self()?;
+            // start from this copy of the body as it was, its rounds' definitions with it
+            // for the one that fills holes; the others read a copy without them, as they did)
+            let before = b.clone_standing_for_self_keeping_definitions()?;
             let mut exec = OffsetFacesExecutive::new();
             if let Err(e) = exec.offset_faces(k, b, &picked, distance) {
                 let cancelled = e.is_cancelled();
                 let refused =
                     faces_move_refused(&exec).unwrap_or_else(|| status(e, &in_order(order)));
-                *b = before;
+                *b = before.clone_standing_for_self()?;
                 // (not upstream) several complete cylinder walls whose rings reach each other
                 // (two holes grown until they merge): the general move leaves the walls that
                 // cross uncut and is refused; they move by their rings together instead
@@ -1097,7 +1098,7 @@ pub fn offset_faces_with(
                 let filled = if cancelled || rings || past_holes {
                     None
                 } else {
-                    match fill_narrow_holes(k, b, &picked, distance) {
+                    match fill_narrow_holes(k, &before, &picked, distance) {
                         Ok(found) => found,
                         Err(e) => return Ok(Err(status(e, &in_order(order)))),
                     }

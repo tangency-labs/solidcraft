@@ -255,6 +255,8 @@ fn filling_holes(
         return Ok(None);
     }
     let mut current = b.clone_standing_for_self_keeping_definitions()?;
+    // the walk steps off the edges on the faces, so it reads a private copy
+    let mut probe = current.clone_standing_for_self()?;
     let mut left = moved.to_vec();
     // a counterbore's floor is whole only once the bore in it is filled, so the hole round it is
     // one in a planar face only then: round again until none is left
@@ -266,8 +268,6 @@ fn filling_holes(
             if seen.contains(&f) {
                 continue;
             }
-            // the walk steps off the edges on the faces, so it reads a private copy
-            let mut probe = current.clone_standing_for_self()?;
             let Some(faces) = hole_from(k, &mut probe, f)? else {
                 continue;
             };
@@ -277,6 +277,7 @@ fn filling_holes(
             }
             if let Some(filled) = fill(k, &current, &faces)? {
                 current = filled;
+                probe = current.clone_standing_for_self()?;
                 left.retain(|f| !faces.contains(f));
             }
         }

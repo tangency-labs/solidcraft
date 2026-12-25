@@ -4218,6 +4218,65 @@ fn a_blind_hole_moved_with_its_plate_is_not_drilled_again_as_it_was() {
     }
 }
 
+/// The rounds of faces that do not move keep their definitions where a filled hole makes the move:
+/// the 40 x 30 x 10 plate with its uprights rounded 4 and its bottom edges rounded 2 has four exact
+/// circular rounds at its bottom corners. The fill started from a copy of the body without
+/// definitions, so the plate came back with the same shape and none of them.
+///
+/// Closed form, its top and a hole r 1.5 moved out by 2: the hole filled, and 2 mm more of the
+/// top's outline, the 40 x 30 rectangle less what the uprights' rounds take off its corners.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_filled_hole_leaves_the_other_rounds_their_definitions() {
+    use solidcore::surface::procedural_blend::{exact::ExactClass, BlendRef};
+    all_fixes();
+    let b = plate_less([make_cylinder([10.0, 10.0, 0.0], 1.5, 10.0).unwrap()]);
+    let uprights = [
+        [0.0, 0.0, 5.0],
+        [40.0, 0.0, 5.0],
+        [0.0, 30.0, 5.0],
+        [40.0, 30.0, 5.0],
+    ]
+    .map(|p| edge_at(&b, p));
+    blend(&b, Blend::Round, &uprights, &[4.0], &[], Corners::Filled).unwrap();
+    let bottom = [
+        [20.0, 0.0, 0.0],
+        [20.0, 30.0, 0.0],
+        [0.0, 15.0, 0.0],
+        [40.0, 15.0, 0.0],
+        [1.6, 0.8, 0.0],
+        [1.6, 29.2, 0.0],
+        [38.4, 0.8, 0.0],
+        [38.4, 29.2, 0.0],
+    ]
+    .map(|p| edge_at(&b, p));
+    blend(&b, Blend::Round, &bottom, &[2.0], &[], Corners::Filled).unwrap();
+    let defined = |b: &Body| {
+        let brep = b.lock();
+        let surfaces = brep.faces().iter().filter_map(|(_, f)| f.surface.as_ref());
+        surfaces
+            .filter(|s| {
+                matches!(s.procedural_blend(), Some(BlendRef::Exact { round, .. })
+                    if round.class() == ExactClass::Circle && (round.radius() - 2.0).abs() < 1e-9)
+            })
+            .count()
+    };
+    assert_eq!(defined(&b), 4, "before the move");
+    let hole = PI * 1.5 * 1.5 * 10.0;
+    let outline = 40.0 * 30.0 - (4.0 - PI) * 4.0 * 4.0;
+    let want = volume(&b) + hole + 2.0 * outline;
+    let o = order(&b);
+    let picked = [
+        face(&b, &o, |e| e.min.z > 9.0),
+        face(&b, &o, |e| e.min.x > 5.0 && e.max.x < 15.0),
+    ];
+    offset_faces(&b, &o, &picked, 2.0).unwrap();
+    let got = volume(&b);
+    assert!(rel(got, want) < 1e-9, "volume {got}, want {want}");
+    assert!(b.check(crate::CheckLevel::All).unwrap().is_valid());
+    assert_eq!(defined(&b), 4, "after the move");
+}
+
 /// Three pins r 0.5, 2 high, on the top of the 30 x 20 x 10 block, shelled closed with a wall
 /// of their radius (solidcore#3353, acid-8 stage 5's seven bosses): each pin's side collapses
 /// onto its axis, so all three come off together, what is left is shelled once (two shells in
