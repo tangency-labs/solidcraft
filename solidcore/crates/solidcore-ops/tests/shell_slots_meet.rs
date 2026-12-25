@@ -549,3 +549,125 @@ fn a_wall_cut_square_at_a_split_is_not_too_thin_there() {
         "{got:?}, not {want}"
     );
 }
+
+/// A slot's own floor or ceiling open (tangency-labs/solidcraft#38871): the hollow under the floor
+/// runs on under the slots' sides up to the floor's plane, right up to their feet. The first row
+/// has three turned slots on one floor, open, and a wall of 2 mm; the second the ceiling of one of
+/// two slots, the bottom open as well, and 1.55 mm. Both came out right and were then refused, the
+/// wall too thin at such a foot. What is left is the 30 x 24 x 20 block less its slots and less its
+/// hollow: the block moved in by the wall, less each slot moved out by it but at its open face.
+#[test]
+fn an_open_slot_floor_or_ceiling_leaves_no_thin_wall_at_the_foot_of_its_sides() {
+    /// A slot's outline, floor and height, and whether its floor and its ceiling are open.
+    type Slot = ([[f64; 2]; 4], f64, f64, bool, bool);
+    let three: &[Slot] = &[
+        (
+            [
+                [25.826_609_486, 2.697_316_318],
+                [34.945_573_291, 2.368_117_076],
+                [35.615_554_514, 20.926_891_682],
+                [26.496_590_709, 21.256_090_924],
+            ],
+            9.0,
+            3.0,
+            true,
+            false,
+        ),
+        (
+            [
+                [18.867_900_175, 12.692_284_429],
+                [36.574_001_873, 4.289_361_178],
+                [40.423_899_825, 12.401_619_571],
+                [22.717_798_127, 20.804_542_822],
+            ],
+            9.0,
+            3.0,
+            true,
+            false,
+        ),
+        (
+            [
+                [40.118_773_162, 5.370_528_509],
+                [28.935_564_872, 33.208_198_173],
+                [20.992_896_838, 30.017_395_491],
+                [32.176_105_128, 2.179_725_827],
+            ],
+            9.0,
+            2.0,
+            true,
+            false,
+        ),
+    ];
+    let two: &[Slot] = &[
+        (
+            [
+                [27.794_708_116, 4.529_667_359],
+                [32.509_303_56, 22.124_777_094],
+                [27.586_595_884, 23.443_812_641],
+                [22.872_000_44, 5.848_702_906],
+            ],
+            9.58,
+            2.58,
+            false,
+            true,
+        ),
+        (
+            [
+                [32.369_899_77, 17.433_380_93],
+                [21.622_894_93, 28.180_385_77],
+                [13.434_362_23, 19.991_853_07],
+                [24.181_367_07, 9.244_848_23],
+            ],
+            10.55,
+            3.03,
+            false,
+            false,
+        ),
+    ];
+    let bottom = [2.0, 2.0, 0.0];
+    let rows: [(&[Slot], f64, Vec<[f64; 3]>, f64); 2] = [
+        (
+            three,
+            2.0,
+            vec![[29.003_667_7, 16.982_446_7, 9.0]],
+            6413.856_609_7,
+        ),
+        (
+            two,
+            1.55,
+            vec![[25.653_577_1, 6.803_876_1, 12.16], bottom],
+            4662.931_197_4,
+        ),
+    ];
+    let less = |a: Body, b: Body| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+    for (slots, wall, open, by_hand) in rows {
+        let mut body = make_box([0.0; 3], [30.0, 24.0, 20.0]).unwrap();
+        // from the bottom of the block where that is open
+        let from = if open.contains(&bottom) { 0.0 } else { wall };
+        let size = [30.0 - 2.0 * wall, 24.0 - 2.0 * wall, 20.0 - wall - from];
+        let mut hollow = make_box([wall, wall, from], size).unwrap();
+        for &(ref slot, z, h, floor, ceiling) in slots {
+            body = less(body, prism(slot, z, h));
+            let below = if floor { 0.0 } else { wall };
+            let above = if ceiling { 0.0 } else { wall };
+            let moved = prism(&moved_in(slot, -wall), z - below, h + below + above);
+            hollow = less(hollow, moved);
+        }
+        let want = body.volume(1e-10).unwrap() - hollow.volume(1e-10).unwrap();
+        assert!((want - by_hand).abs() < 1e-4, "{want}, not {by_hand}");
+        let order = body.to_record().unwrap().1;
+        let faces: Vec<usize> = open
+            .iter()
+            .map(|at| {
+                body.face_at(&order, *at, 1e-3)
+                    .unwrap()
+                    .expect("a face there")
+            })
+            .collect();
+        let got = shell(&body, &order, &faces, -wall).map(|()| body.volume(1e-10).unwrap());
+        assert!(
+            got.as_ref().is_ok_and(|v| (v - want).abs() < 1e-7 * want),
+            "{got:?}, not {want}"
+        );
+    }
+}

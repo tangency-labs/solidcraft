@@ -644,10 +644,7 @@ fn sharp_corners(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result
                 let mut pairs = Vec::new();
                 for t in stations {
                     let (one, two) = (side_at(k, b, eu, t)?, side_at(k, b, other, t)?);
-                    pairs.extend(one.zip(two).filter(|(one, two)| {
-                        // each face runs on outside the other: an inside edge
-                        one.1.dot(two.2) < -EFF_ZERO_SQRT && two.1.dot(one.2) < -EFF_ZERO_SQRT
-                    }));
+                    pairs.extend(one.zip(two).filter(|(one, two)| runs_on_outside(one, two)));
                 }
                 if !pairs.is_empty() {
                     inside.push((e, is_plane && plane(b, g)?, pairs));
@@ -834,8 +831,8 @@ pub(crate) fn opening_lost(
 ///
 /// Tested from both sides at the ends, the middle and the quarters of the edges: of every face
 /// of `made` that is not on `b` (and at a point inside it) to the faces of `b`, and of those to
-/// the hollow's. Where the wall is cut square beside an open face ([`Walls`]) the hollow is as
-/// near to the edge it is cut at as it should be. `false` where one of them cannot be measured
+/// the hollow's. Where the wall is cut square beside an open face, or meets one at an inside edge
+/// ([`Walls`]), the hollow is as near to that edge as it should be. `false` where one of them cannot be measured
 /// ([`wall_measured`]).
 ///
 /// # Errors
@@ -859,11 +856,101 @@ pub(crate) fn wall_kept(
 /// open, the wall is cut square there: the cut and the hollow behind the open part begin right
 /// beside the kept part. So a point is not too near such a face where its nearest point on it lies
 /// on the open one.
+///
+/// Nor is it where a kept face meets an open one at an inside edge ([`inside_feet`]), as the side of
+/// a slot meets the slot's open floor: the hollow under the floor runs on under the side up to the
+/// floor's plane, and so right up to the foot of the side.
 struct Walls {
-    /// The faces that run smoothly into no open one.
+    /// The faces that meet no open one in either way.
     rest: FaceSet,
-    /// Each of the others, with the open faces it runs into.
-    flush: Vec<(FaceSet, FaceSet)>,
+    /// The others.
+    beside: Vec<BesideOpen>,
+}
+
+/// A kept face that runs smoothly into an open one, or meets one at an inside edge ([`Walls`]).
+struct BesideOpen {
+    /// The face.
+    own: FaceSet,
+    /// The open faces it runs smoothly into.
+    opens: FaceSet,
+    /// Its inside edges with open faces.
+    feet: Vec<EdgeId>,
+}
+
+impl BesideOpen {
+    /// Whether the point `at` of the face is where the hollow may come right up to it; `on` is
+    /// how near to a face or an edge a point lies on it.
+    fn open_at(
+        &self,
+        k: &Kernel,
+        live: &LiveBrepObjects<'_, '_>,
+        b: &Brep,
+        at: Point3,
+        on: f64,
+    ) -> Result<bool> {
+        if self.opens.nearest(k, live, at)?.0 <= on {
+            return Ok(true);
+        }
+        for &e in &self.feet {
+            if closest_point(k, b, e, at)?.is_some_and(|c| c.distance <= on) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// The edges of `b` where a face outside `open` meets one of `open` with more than half a turn of
+/// material between them, each with that kept face. An edge that is one along a part of its length
+/// only, or cannot be evaluated, is none.
+///
+/// # Errors
+/// Those of the topology, and of evaluating the faces at their edges but operation failures.
+fn inside_feet(k: &Kernel, b: &mut Brep, open: &[FaceId]) -> Result<Vec<(FaceId, EdgeId)>> {
+    let mut found = Vec::new();
+    for &f in open {
+        let Some(fu) = outer_faceuse(b, f)? else {
+            continue;
+        };
+        for lu in eu1::faceuse_loopuses(b, fu, false, None)? {
+            for eu in loopuse::edgeuses(b, lu, None, None)? {
+                let (Some(e), Some(other)) = (eu1::edge(b, eu)?, eu1::radial(b, eu)?) else {
+                    continue;
+                };
+                let Some(kept) = eu1::face(b, other)? else {
+                    continue;
+                };
+                if open.contains(&kept) || b.edge(e)?.curve.is_none() {
+                    continue;
+                }
+                let ivl = b.edge(e)?.interval;
+                let mut inside = true;
+                for part in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                    let t = ivl.evaluate(part);
+                    let sides =
+                        side_at(k, b, eu, t).and_then(|one| Ok(one.zip(side_at(k, b, other, t)?)));
+                    inside = match sides {
+                        Ok(sides) => sides.is_some_and(|(one, two)| runs_on_outside(&one, &two)),
+                        Err(e) if e.is_operation_failure() => false,
+                        Err(e) => return Err(e),
+                    };
+                    if !inside {
+                        break;
+                    }
+                }
+                if inside {
+                    found.push((kept, e));
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Whether each of two faces runs on outside the other at a point of the edge they share, that is
+/// whether it is an inside edge there.
+fn runs_on_outside(one: &SideAt, two: &SideAt) -> bool {
+    one.1.dot(two.2) < -EFF_ZERO_SQRT && two.1.dot(one.2) < -EFF_ZERO_SQRT
 }
 
 impl Walls {
@@ -875,40 +962,50 @@ impl Walls {
         for at in smooth_openings(k, &mut read, open, tangency)? {
             into.entry(at.wall).or_default().insert(at.open);
         }
+        let mut feet: BTreeMap<FaceId, Vec<EdgeId>> = BTreeMap::new();
+        for (kept, e) in inside_feet(k, &mut read, open)? {
+            feet.entry(kept).or_default().push(e);
+        }
         let mut walls = Self {
             rest: FaceSet::new(),
-            flush: Vec::new(),
+            beside: Vec::new(),
         };
         for f in brep_p1::faces(b, None)? {
             if open.contains(&f) {
                 continue;
             }
-            let Some(beside) = into.get(&f) else {
+            let (into, feet) = (into.remove(&f), feet.remove(&f));
+            if into.is_none() && feet.is_none() {
                 if !walls.rest.add(k, b, f)? {
                     return Ok(None);
                 }
                 continue;
-            };
+            }
             let (mut own, mut opens) = (FaceSet::new(), FaceSet::new());
             if !own.add(k, b, f)? {
                 return Ok(None);
             }
-            for &o in beside {
+            for o in into.unwrap_or_default() {
                 if !opens.add(k, b, o)? {
                     return Ok(None);
                 }
             }
-            walls.flush.push((own, opens));
+            walls.beside.push(BesideOpen {
+                own,
+                opens,
+                feet: feet.unwrap_or_default(),
+            });
         }
         Ok(Some(walls))
     }
 
     /// Whether the point `p` of a hollow is nearer than `room` to one of them; `on` is how near
-    /// to a face a point lies on it.
+    /// to a face a point lies on it. `b` is the body.
     fn too_near(
         &self,
         k: &Kernel,
         live: &LiveBrepObjects<'_, '_>,
+        b: &Brep,
         p: Point3,
         room: f64,
         on: f64,
@@ -916,11 +1013,11 @@ impl Walls {
         if !self.rest.faces.is_empty() && !self.rest.clear_of(k, live, p, room, usize::MAX)? {
             return Ok(true);
         }
-        for (own, opens) in &self.flush {
-            let (d, Some(at)) = own.nearest(k, live, p)? else {
+        for face in &self.beside {
+            let (d, Some(at)) = face.own.nearest(k, live, p)? else {
                 continue;
             };
-            if d < room && opens.nearest(k, live, at)?.0 > on {
+            if d < room && !face.open_at(k, live, b, at, on)? {
                 return Ok(true);
             }
         }
@@ -954,7 +1051,7 @@ pub(crate) fn first_too_near(
     let objects = LiveBrepObjects::new(&mut read, &identity, None)?;
     for &p in points {
         k.check_cancelled(OP)?;
-        if walls.too_near(k, &objects, p, room, on)? {
+        if walls.too_near(k, &objects, b, p, room, on)? {
             return Ok(Some(p));
         }
     }
@@ -1021,7 +1118,7 @@ pub(crate) fn wall_measured(
         let mut points = edge_points(k, made, f)?;
         points.push(inside);
         for p in points {
-            if walls.too_near(k, &objects, p, wall - on, on)? {
+            if walls.too_near(k, &objects, b, p, wall - on, on)? {
                 return Ok(Measured::Thin(p));
             }
         }
@@ -1042,10 +1139,11 @@ pub(crate) fn wall_measured(
             if hollow.clear_of(k, &result_objects, p, wall - on, usize::MAX)? {
                 continue;
             }
-            // (beside a square cut the hollow is as near as it should be)
-            let thin = walls.flush.is_empty()
+            // (beside a square cut, or at the foot of a wall that stands on an open face's inside
+            // edge, the hollow is as near as it should be)
+            let thin = walls.beside.is_empty()
                 || match hollow.nearest(k, &result_objects, p)?.1 {
-                    Some(at) => walls.too_near(k, &objects, at, wall - on, on)?,
+                    Some(at) => walls.too_near(k, &objects, b, at, wall - on, on)?,
                     None => true,
                 };
             if thin {
@@ -2559,5 +2657,53 @@ mod tests {
         let g = gap_of(1.0, 1.0);
         assert!(g > 0.0, "{g}");
         assert_eq!(gap_of(1.0, 2.0), 0.0);
+    }
+
+    /// A 20 x 20 x 10 block less a step from x = 10 on and z = 5 up, its floor open, shelled 2 mm:
+    /// the hollow under the floor runs up to the foot of the step's side, x = 10, and is as near to
+    /// it as it should be. A hollow that comes too near to that side anywhere above its foot is
+    /// still found: 1.5 mm from it all the way up, or for the lowest 0.5 mm only, and one cut 1 mm
+    /// too near to a side face under the step.
+    #[test]
+    fn a_hollow_under_an_open_floor_may_reach_the_foot_of_the_wall_beside_it() {
+        use crate::boolean::api_brep::{boolean_difference, boolean_union};
+        let mut k = Kernel::new();
+        let at = Point3::new;
+        let block = create_box(&mut k, Point3::ZERO, 20.0, 20.0, 10.0).unwrap();
+        let step = create_box(&mut k, at(10.0, -1.0, 5.0), 11.0, 22.0, 6.0).unwrap();
+        let mut b = boolean_difference(&mut k, block, step).unwrap();
+        b.refresh_cached_topology();
+        let floor: Vec<FaceId> = brep_p1::faces(&b, None)
+            .unwrap()
+            .into_iter()
+            .filter(|&f| {
+                let bx = face_bounding_box(&k, &b, f, false).unwrap();
+                (bx.min().z - 5.0).abs() < 1e-6 && (bx.max().z - 5.0).abs() < 1e-6
+            })
+            .collect();
+        assert_eq!(floor.len(), 1);
+        // the hollow under the floor, open at it, and the one behind the step's side up to z = 8
+        let mut measured = |more: Option<(Point3, [f64; 3])>| {
+            let low = create_box(&mut k, at(2.0, 2.0, 2.0), 16.0, 16.0, 3.0).unwrap();
+            let high = create_box(&mut k, at(2.0, 2.0, 2.0), 6.0, 16.0, 6.0).unwrap();
+            let mut hollow = boolean_union(&mut k, low, high).unwrap();
+            if let Some((from, [x, y, z])) = more {
+                let piece = create_box(&mut k, from, x, y, z).unwrap();
+                hollow = boolean_union(&mut k, hollow, piece).unwrap();
+            }
+            let body = b.clone_standing_for_self_keeping_definitions().unwrap();
+            let mut made = boolean_difference(&mut k, body, hollow).unwrap();
+            made.refresh_cached_topology();
+            wall_measured(&mut k, &b, &made, &floor, 2.0).unwrap()
+        };
+        assert_eq!(measured(None), Measured::Kept);
+        for more in [
+            (at(2.0, 2.0, 4.0), [6.5, 16.0, 4.0]),
+            (at(2.0, 2.0, 4.0), [7.0, 16.0, 1.5]),
+            (at(12.0, 1.0, 3.0), [3.0, 5.0, 1.0]),
+        ] {
+            let found = measured(Some(more));
+            assert!(matches!(found, Measured::Thin(_)), "{more:?}: {found:?}");
+        }
     }
 }
