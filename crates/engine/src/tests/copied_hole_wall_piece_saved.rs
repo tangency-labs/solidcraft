@@ -356,12 +356,11 @@ fn a_pick_on_a_merged_side_of_an_opened_joined_drafted_turned_or_mirrored_plate_
     }
 }
 
-/// #35622: Press Pull by 2 and a sketch on that side, picked right and left of the joint at x = 10 in a plate just drawn,
-/// in one saved and opened before the pick, and in one saved and opened after it. Once a corner moves up by 3, the pull
-/// adds `12` times the length of the piece picked, and the sketch, whose origin is the foot of the plate's on its face,
-/// lies on that piece: its 5 long pin has its middle 2.5 out from there.
+/// #35622: Press Pull by 2 on that side, picked right and left of the joint at x = 10 in a plate just drawn, in one saved
+/// and opened before the pick, and in one saved and opened after it. Once a corner moves up by 3, the pull adds `12`
+/// times the length of the piece picked.
 #[test]
-fn a_pull_and_a_sketch_on_a_merged_side_stay_on_the_piece_picked() {
+fn a_pull_on_a_merged_side_stays_on_the_piece_picked() {
     let joint = -44.000000038;
     let reopened = |s: &mut Session| {
         let dir = tempfile::tempdir().unwrap();
@@ -375,65 +374,103 @@ fn a_pull_and_a_sketch_on_a_merged_side_stay_on_the_piece_picked() {
             .map(|(x, corner, ends)| (saved, x, corner, ends))
     }) {
         let [left, right] = ends;
-        let moved = |pull: bool| {
-            let mut s = Session::default();
-            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
-            let outline = json!([[45, -44], [10, joint], [-45, -44], [-45, 24], [10, 24], [45, 24]]);
-            run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
-            run(&mut s, "sketch.line", json!({"points": [[10, joint], [10, 24]]}));
-            run(&mut s, "solid.extrude", json!({"profiles": "all", "distance": 6}));
-            if saved == "before" {
-                reopened(&mut s);
-            }
-            if pull {
-                run(&mut s, "solid.press_pull", json!({"face": [x, -44, 3], "distance": 2}));
-            } else {
-                run(&mut s, "sketch.create", json!({"plane": {"face": [x, -44, 3]}, "name": "Pin"}));
-                run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 1}));
-                run(&mut s, "solid.extrude", json!({"sketch": "Pin", "profiles": "all", "distance": 5, "operation": "new"}));
-            }
-            if saved == "after" {
-                reopened(&mut s);
-            }
-            let to = if corner == "l1.start" { [45.0, right] } else { [-45.0, left] };
-            run(&mut s, "sketch.move_point", json!({"sketch": "S", "point": corner, "to": to}));
-            s
-        };
-        let when = format!("saved {saved}, picked at {x}, {corner} moved");
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        let outline = json!([[45, -44], [10, joint], [-45, -44], [-45, 24], [10, 24], [45, 24]]);
+        run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+        run(&mut s, "sketch.line", json!({"points": [[10, joint], [10, 24]]}));
+        run(&mut s, "solid.extrude", json!({"profiles": "all", "distance": 6}));
+        if saved == "before" {
+            reopened(&mut s);
+        }
+        run(&mut s, "solid.press_pull", json!({"face": [x, -44, 3], "distance": 2}));
+        if saved == "after" {
+            reopened(&mut s);
+        }
+        let to = if corner == "l1.start" { [45.0, right] } else { [-45.0, left] };
+        run(&mut s, "sketch.move_point", json!({"sketch": "S", "point": corner, "to": to}));
         let (wide, up) = if x > 0.0 { (35.0_f64, right + 44.0) } else { (55.0, -44.0 - left) };
         let length = (wide * wide + up * up).sqrt();
         let plate = 6.0 * (90.0 * 68.0 - 3.0 * if corner == "l1.start" { 35.0 } else { 55.0 } / 2.0);
-        let (volume, warnings) = volume_and_warnings(&mut moved(true));
+        let (volume, warnings) = volume_and_warnings(&mut s);
+        let when = format!("saved {saved}, picked at {x}, {corner} moved");
         assert!((volume - plate - 12.0 * length).abs() < 2e-3 && warnings.is_empty(), "{when}: {volume}, {warnings:?}");
-        let mut s = moved(false);
-        let (_, warnings) = volume_and_warnings(&mut s);
-        let middle = run(&mut s, "inspect.measure", json!({}))["bodies"][1]["center_of_mass"].clone();
-        let out = [up / length, -wide / length];
-        let far = 10.0 * out[0] - 44.0 * out[1] + 2.5;
-        for (axis, along) in out.into_iter().enumerate() {
-            assert!((middle[axis].as_f64().unwrap() - far * along).abs() < 1e-5 && warnings.is_empty(), "{when}: {middle}, {warnings:?}");
-        }
     }
 }
 
-/// #35622: the plate of two lines that meet at x = 10, 3.8e-8 mm off straight, mirrored at its left side and joined to
-/// its copy. Which line is under a point of the long side can't be told any more, and a change to the sketch can part
-/// the side there: an attached sketch is refused, and one with a fixed plane is not.
+/// #35622: a 90 x 68 x 6 plate with its long side drawn as three lines that meet at x = 20 and x = -15, 3.8e-8 and
+/// 3e-8 mm off straight, and a slot 4 wide and 6 deep in it at x = 20. An extrusion of the face left of the slot by 4,
+/// picked on the middle line, stays on that line's piece (-15 to 18, `4 * 6 * 33` = 792) once the left corner moves up by
+/// 3, which parts the side at x = -15, and does not take in the piece right of the slot. A sheet of the face, picked on
+/// the left line, is `6 * 63` before the right corner moves up, which ends the straight side at x = 20, in the slot, and
+/// after it, when the side is one piece again.
 #[test]
-fn a_sketch_on_a_merged_side_joined_to_its_mirrored_copy_is_refused_unless_fixed() {
-    let joint = -44.000000038;
+fn a_face_beside_a_slot_in_a_side_merged_from_three_lines_stays_the_piece_picked() {
+    let plate = |s: &mut Session| {
+        let (right, left) = (-44.000000038, -43.99999997);
+        run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        let outline = json!([[45, -44], [20, right], [-15, left], [-45, -44], [-45, 24], [-15, 24], [20, 24], [45, 24]]);
+        run(s, "sketch.line", json!({"points": outline, "closed": true}));
+        run(s, "sketch.line", json!({"points": [[20, right], [20, 24]]}));
+        run(s, "sketch.line", json!({"points": [[-15, left], [-15, 24]]}));
+        run(s, "solid.extrude", json!({"profiles": "all", "distance": 6}));
+        run(s, "solid.box", json!({"length": 4, "width": 12, "height": 20, "corner": [18, -50, -5], "operation": "cut"}));
+    };
+    let second = |s: &mut Session, what: &str| {
+        assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", s.model.results);
+        run(s, "inspect.measure", json!({}))["bodies"][1][what].as_f64().unwrap()
+    };
     let mut s = Session::default();
-    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
-    let outline = json!([[45, -44], [10, joint], [-45, -44], [-45, 24], [10, 24], [45, 24]]);
-    run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
-    run(&mut s, "sketch.line", json!({"points": [[10, joint], [10, 24]]}));
-    run(&mut s, "solid.extrude", json!({"profiles": "all", "distance": 6}));
-    run(&mut s, "solid.mirror", json!({"bodies": ["Body1"], "plane": {"origin": [-45, 0, 0], "normal": [1, 0, 0]}, "combine": true}));
-    for x in [30.0, -30.0, -120.0] {
-        let refused = s.execute("sketch.create", &json!({"plane": {"face": [x, -44, 3]}})).unwrap_err().to_string();
-        assert!(refused.contains("can't keep an attachment"), "picked at {x}: {refused}");
+    plate(&mut s);
+    run(&mut s, "solid.extrude", json!({"face": [0, -44, 3], "distance": 4, "operation": "new"}));
+    assert!((second(&mut s, "volume_mm3") - 24.0 * 63.0).abs() < 1e-3);
+    run(&mut s, "sketch.move_point", json!({"sketch": "S", "point": "l3.end", "to": [-45, -41]}));
+    let volume = second(&mut s, "volume_mm3");
+    assert!((volume - 792.0).abs() < 1e-3, "{volume}");
+
+    let mut s = Session::default();
+    plate(&mut s);
+    run(&mut s, "surface.offset", json!({"faces": [[-30, -44, 3]], "distance": 0}));
+    assert!((second(&mut s, "area_mm2") - 6.0 * 63.0).abs() < 1e-3);
+    run(&mut s, "sketch.move_point", json!({"sketch": "S", "point": "l1.start", "to": [45, -41]}));
+    let area = second(&mut s, "area_mm2");
+    assert!((area - 6.0 * 63.0).abs() < 1e-3, "{area}");
+}
+
+/// #35622: the plate of two lines that meet at x = 10, 3.8e-8 mm off straight, also mirrored at its left side or at the
+/// YZ plane and joined to its copy. No line runs along its long side exactly, and a change to the sketch can part the
+/// side: an attached sketch and a print face are refused, as before, and a sketch with a fixed plane is not. A pull on the left line of the
+/// plate joined at YZ, where the copy's side runs on in it, is lost once the left corner moves, and not made on what is
+/// left of the side.
+#[test]
+fn a_sketch_on_a_merged_side_no_line_runs_exactly_along_is_refused_unless_fixed() {
+    let joint = -44.000000038;
+    let plate = |mirrored: Option<serde_json::Value>| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        let outline = json!([[45, -44], [10, joint], [-45, -44], [-45, 24], [10, 24], [45, 24]]);
+        run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+        run(&mut s, "sketch.line", json!({"points": [[10, joint], [10, 24]]}));
+        run(&mut s, "solid.extrude", json!({"profiles": "all", "distance": 6}));
+        if let Some(plane) = mirrored {
+            run(&mut s, "solid.mirror", json!({"bodies": ["Body1"], "plane": plane, "combine": true}));
+        }
+        s
+    };
+    for mirrored in [None, Some(json!({"origin": [-45, 0, 0], "normal": [1, 0, 0]})), Some(json!("YZ"))] {
+        let mut s = plate(mirrored.clone());
+        for x in [30.0, -30.0] {
+            let refused = s.execute("sketch.create", &json!({"plane": {"face": [x, -44, 3]}})).unwrap_err().to_string();
+            assert!(refused.contains("can't keep an attachment"), "{mirrored:?}, picked at {x}: {refused}");
+        }
+        let refused = s.execute("body.print_face", &json!({"body": "Body1", "point": [30, -44, 3]})).unwrap_err().to_string();
+        assert!(refused.contains("can't be the print face"), "{mirrored:?}: {refused}");
+        run(&mut s, "sketch.create", json!({"plane": {"face": [30, -44, 3], "fixed": true}}));
     }
-    run(&mut s, "sketch.create", json!({"plane": {"face": [30, -44, 3], "fixed": true}}));
+    let mut s = plate(Some(json!("YZ")));
+    run(&mut s, "solid.extrude", json!({"face": [-30, -44, 3], "distance": 4, "operation": "new"}));
+    run(&mut s, "sketch.move_point", json!({"sketch": "S", "point": "l2.end", "to": [-45, -41]}));
+    assert!(s.model.results.iter().any(|r| r.error.as_ref().is_some_and(|e| e.contains("no longer exists"))), "{:?}", s.model.results);
 }
 
 /// #35622: a 90 x 68 x 6 plate with its long side drawn as two lines that meet at x = 0, 3.8e-8 mm off straight. A slot
