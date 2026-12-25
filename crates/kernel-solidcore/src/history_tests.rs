@@ -423,3 +423,31 @@ fn collinear_profile_lines_taper_into_one_side_face() {
         );
     }
 }
+
+/// Loose sheets on their way into a sew are a shell each, and the export that numbers them for the
+/// history refused more than twice `MAX_SHELLS` (2,048) of them: the sew was right and its history
+/// gone, so a Form of 522 faces with one triangle (a sheet for each quarter of a face) could not
+/// finish (#38761). Here 47 x 47 unit squares in a plane, each its own sheet: every face of the one
+/// sewn sheet names the one square its middle is in.
+#[test]
+fn sewing_more_sheets_than_a_file_may_hold_shells_keeps_every_face_s_source() {
+    use solidcore_record::{Loop2, Plane, Region2, Vec2};
+    const SIDE: usize = 47;
+    const { assert!(SIDE * SIDE > 2 * solidcore_record::brep::MAX_SHELLS) };
+    let squares: Vec<Body> = (0..SIDE * SIDE)
+        .map(|k| {
+            let (x, y) = ((k % SIDE) as f64, (k / SIDE) as f64);
+            let corners = [Vec2::new(x, y), Vec2::new(x + 1.0, y), Vec2::new(x + 1.0, y + 1.0), Vec2::new(x, y + 1.0)];
+            crate::patch_region(&Plane::XY, &Region2 { outer: Loop2::polygon(&corners), holes: vec![] }).unwrap()
+        })
+        .collect();
+    let inputs: Vec<&Body> = squares.iter().collect();
+    let sewn = crate::stitch(&inputs, 1e-7).unwrap();
+    assert_eq!((sewn.shell_count(), sewn.face_count()), (1, SIDE * SIDE));
+    let h = sewn.history().expect("the sew keeps its history");
+    h.check(&sewn, &inputs).unwrap();
+    for (f, middle) in h.faces.iter().zip(centroids(&sewn)) {
+        let square = middle.y.floor() as usize * SIDE + middle.x.floor() as usize;
+        assert_eq!(f.origins, vec![face(square, 0)], "the face at {middle:?}");
+    }
+}

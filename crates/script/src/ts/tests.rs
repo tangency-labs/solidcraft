@@ -68,6 +68,26 @@ fn cad() -> (TsRuntime, Arc<AtomicU64>) {
     (rt(p), calls)
 }
 
+/// A number JSON cannot hold is refused at the call, also when it is boxed (`new Number(NaN)`, which
+/// JSON writes as null after the check has passed it by) and when the profile has a function named
+/// `isFinite` (which replaces the global the check once called, and so called itself).
+#[test]
+fn a_non_finite_number_is_refused_boxed_or_with_a_host_function_named_is_finite() {
+    let r = rt(TsProfile::new(limits())
+        .function("sink", |_, args| Ok(Json::Array(args.to_vec())))
+        .function("isFinite", |_, args| Ok(Json::Array(args.to_vec()))));
+    let refused = |src: &str| match error(&r, src) {
+        ScriptError::Runtime { message, .. } => message,
+        other => panic!("{src}: {other:?}"),
+    };
+    assert!(refused("sink({ a: new Number(NaN) })").contains("sink: `a` is NaN"));
+    assert!(refused("sink({ a: new Number(-Infinity) })").contains("sink: `a` is -Infinity"));
+    assert!(refused("sink({ a: NaN })").contains("sink: `a` is NaN"));
+    // Finite numbers, boxed or not, still go through as numbers, and the host's own `isFinite` is reached once.
+    assert_eq!(value(&r, "sink({ a: new Number(7), b: 1.5 })"), json!([{"a": 7, "b": 1.5}]));
+    assert_eq!(value(&r, "isFinite(5)"), json!([5]));
+}
+
 #[test]
 fn types_are_blanked_and_the_last_expression_is_the_value() {
     let r = plain();
