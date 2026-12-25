@@ -137,14 +137,26 @@ fn borders_of(body: &Body, q: &Query) -> Vec<Vec<usize>> {
     borders
 }
 
-/// From face `from` over the faces that are neither in `held` nor border `flat`: those faces, and
-/// the held ones they (or `from`) border.
-fn over_steps(borders: &[Vec<usize>], from: usize, flat: usize, held: &HashSet<usize>) -> (HashSet<usize>, HashSet<usize>) {
+/// The faces that close one of `walls` (each its two faces), bordering both: a rib's free end and
+/// its top. Such a face is never a level of the wall the rib stands on, nor a way over a step.
+fn rims_of(borders: &[Vec<usize>], walls: impl Iterator<Item = [usize; 2]>) -> HashSet<usize> {
+    let mut rims = HashSet::new();
+    for [a, b] in walls {
+        if let (Some(on_a), Some(on_b)) = (borders.get(a), borders.get(b)) {
+            rims.extend(on_a.iter().filter(|f| on_b.contains(f)).copied());
+        }
+    }
+    rims
+}
+
+/// From face `from` over the faces that are neither in `held` nor in `rims` nor border `flat`:
+/// those faces, and the held ones they (or `from`) border.
+fn over_steps(borders: &[Vec<usize>], from: usize, flat: usize, held: &HashSet<usize>, rims: &HashSet<usize>) -> (HashSet<usize>, HashSet<usize>) {
     let next = |f: usize| borders.get(f).map_or(&[][..], Vec::as_slice);
     let (mut between, mut reached) = (HashSet::new(), HashSet::new());
     let mut open = vec![from];
     while let Some(f) = open.pop() {
-        for g in next(f).iter().copied().filter(|g| *g != flat && *g != from) {
+        for g in next(f).iter().copied().filter(|g| *g != flat && *g != from && !rims.contains(g)) {
             if held.contains(&g) {
                 reached.insert(g);
             } else if !next(g).contains(&flat) && between.insert(g) {
@@ -228,10 +240,11 @@ fn steps_of(body: &Body, q: &Query, pairs: &[Pair], matching: f64) -> Result<Vec
     }
     let borders = borders_of(body, q);
     let held: HashSet<usize> = pairs.iter().flat_map(|p| p.faces).collect();
+    let rims = rims_of(&borders, pairs.iter().map(|p| p.faces));
     let mut out = Vec::new();
     for (flat, list) in shared {
         let walls: Vec<(usize, &Pair, usize)> = list.iter().filter_map(|i| pairs.get(*i).map(|p| (*i, p, across(p, flat)))).collect();
-        let reach: Vec<_> = walls.iter().map(|(_, _, other)| over_steps(&borders, *other, flat, &held)).collect();
+        let reach: Vec<_> = walls.iter().map(|(_, _, other)| over_steps(&borders, *other, flat, &held, &rims)).collect();
         for (a, ((i, p, pf), (from_p, to))) in walls.iter().zip(&reach).enumerate() {
             for ((j, r, rf), (from_r, _)) in walls.iter().zip(&reach).skip(a + 1) {
                 if !to.contains(rf) || (p.thickness - r.thickness).abs() <= matching {
@@ -362,6 +375,7 @@ pub fn with_their_steps(body: &Body, analysis: &Analysis, chosen: Vec<Pair>, exc
     let mut taken: Vec<bool> = analysis.pairs.iter().map(|p| chosen.iter().any(|c| c.faces == p.faces)).collect();
     let mut open: Vec<usize> = taken.iter().enumerate().filter(|(_, t)| **t).map(|(i, _)| i).collect();
     while let Some(i) = open.pop() {
+        let rims = rims_of(&borders, analysis.pairs.iter().zip(&taken).filter(|(_, t)| **t).map(|(p, _)| p.faces));
         let Some(p) = analysis.pairs.get(i).filter(|p| can_step(p)) else { continue };
         for flat in p.faces {
             let more: Vec<(usize, usize)> = on
@@ -372,6 +386,7 @@ pub fn with_their_steps(body: &Body, analysis: &Analysis, chosen: Vec<Pair>, exc
                 .filter_map(|j| analysis.pairs.get(*j).map(|r| (*j, r)))
                 .filter(|(_, r)| !r.faces.iter().any(|f| excluded.contains(f)))
                 .map(|(j, r)| (j, across(r, flat)))
+                .filter(|(_, other)| !rims.contains(other))
                 .collect();
             if more.is_empty() {
                 continue;
@@ -379,7 +394,7 @@ pub fn with_their_steps(body: &Body, analysis: &Analysis, chosen: Vec<Pair>, exc
             // The faces of the walls being built stop the way, and so do those looked for.
             let mut held: HashSet<usize> = analysis.pairs.iter().zip(&taken).filter(|(_, taken)| **taken).flat_map(|(p, _)| p.faces).collect();
             held.extend(more.iter().map(|(_, other)| *other));
-            let (_, reached) = over_steps(&borders, across(p, flat), flat, &held);
+            let (_, reached) = over_steps(&borders, across(p, flat), flat, &held, &rims);
             for (j, _) in more.iter().filter(|(_, other)| reached.contains(other)) {
                 if let Some(t) = taken.get_mut(*j) {
                     *t = true;

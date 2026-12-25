@@ -251,3 +251,19 @@ fn a_rib_on_the_flat_side_steps_with_the_floor() {
         assert!((made.area - area).abs() < 1e-5 && (made.z[0] - z).abs() < 1e-6, "{p}: {made:?}");
     }
 }
+
+/// Plates 8 and 3 thick side by side, 100 x 60 each and flat underneath, with a rib 60 x 3 x 5 on
+/// the thin one that ends inside it. The rib's top closes the rib, and is no thickness of the
+/// plate, though it lies 8 over the underside as the thick plate's top does. The plates cover as
+/// much, so the sheet is at z = 1.5: 200 x 60 = 12000, and the rib from there to its top, 60 x 6.5.
+#[test]
+fn a_ribs_top_is_no_level_of_the_plate_it_stands_on() {
+    let mut s = design(&[
+        block([0.0, 0.0, 0.0], [100.0, 60.0, 8.0], "new"),
+        block([100.0, 0.0, 0.0], [100.0, 60.0, 3.0], "join"),
+        block([120.0, 28.5, 3.0], [60.0, 3.0, 5.0], "join"),
+    ]);
+    let made = midsurface(&mut s, &json!({"steps": "one_level", "max_thickness": 12})).unwrap();
+    assert!((made.area - 12390.0).abs() < 1e-5, "{made:?}");
+    assert!((made.z[0] - 1.5).abs() < 1e-6 && (made.z[1] - 8.0).abs() < 1e-6, "{made:?}");
+}
