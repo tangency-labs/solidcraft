@@ -37,6 +37,6 @@
   "zh": {
     "ui.exported_not_in_file": "文件中不包含：{items}。",
     "ui.not_in_file_joints": "可动关节 ({count})",
-    "ui.not_in_file_routes": "线缆路径 ({count})"
+    "ui.not_in_file_routes": "线缆路线 ({count})"
   }
 }

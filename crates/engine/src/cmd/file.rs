@@ -265,7 +265,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_STEP_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::file::ExportResult>)
-        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components exports flat when a body is hidden, unless structure is products; refused with bodies, and when no body is visible); structure?: products (one product per placed body under one assembly, without instance_suffix: false) or component (use the sole top-level occurrence as the root, with no root bodies, translation, rotation, bodies selection or body hidden under visible_only); both omit face names, named selections and PMI; face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); named_selections?: bool (default false; true: use saved face-only selections as names and write a flat STEP file, refusing missing faces or conflicting names); for other named-face exports, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names); ap242_edition?: 1|3|4 (default 1: the edition of AP242 the file declares, for a receiver that asks for Edition 3 or 4; the model and PMI records are the same) → {path, bytes, format, ap242_edition?, warnings?, skipped?}: STEP, whatever the path's extension"),
+        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components exports flat when a body is hidden, unless structure is products; refused with bodies, and when no body is visible); structure?: products (one product per placed body under one assembly, without instance_suffix: false) or component (use the sole top-level occurrence as the root, with no root bodies, translation, rotation, bodies selection or body hidden under visible_only); both omit face names, named selections and PMI; face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); named_selections?: bool (default false; true: use saved face-only selections as names and write a flat STEP file, refusing missing faces or conflicting names); for other named-face exports, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names); ap242_edition?: 1|3|4 (default 1: the edition of AP242 the file declares, for a receiver that asks for Edition 3 or 4; the model and PMI records are the same) → {path, bytes, format, ap242_edition?, warnings?, skipped?, not_in_file?: {moving_joints?, cable_routes?} between the written parts}: STEP, whatever the path's extension"),
     CommandSpec::new("file.stl_to_step", "Convert STL to STEP", crate::checked!("file.stl_to_step", stl_to_step))
         .any_part()
         .icon("export")
@@ -5304,9 +5304,9 @@ fn write_export_reply(
 }
 
 /// Adds to a STEP export's `reply` the parts of the design the file does not hold (#39234):
-/// `bodies` are the bodies written, every one when empty. Nothing is added when nothing is lost.
+/// `bodies` are the bodies asked for, every one when empty. Nothing is added when nothing is lost.
 fn say_not_in_step_file(s: &Session, bodies: &[String], reply: &mut Value) -> Result<()> {
-    let lost = not_in_step_file(s, bodies);
+    let lost = not_in_step_file(s, bodies)?;
     if lost != crate::schema::file::NotInFile::default() {
         reply["not_in_file"] = serde_json::to_value(lost).map_err(|e| EngineError::Other(e.to_string()))?;
     }
@@ -5315,14 +5315,24 @@ fn say_not_in_step_file(s: &Session, bodies: &[String], reply: &mut Value) -> Re
 
 /// The moving joints and the cable routes between parts that are both written. A rigid joint is
 /// not counted, as the file places its parts where it holds them, nor a route whose cable is a
-/// body of the design. The joints inside linked designs are not looked at.
-fn not_in_step_file(s: &Session, bodies: &[String]) -> crate::schema::file::NotInFile {
+/// body of the design. A joint inside a component placed more than once is one joint, counted when
+/// any of the placements is written. The joints inside linked designs are not looked at.
+fn not_in_step_file(s: &Session, bodies: &[String]) -> Result<crate::schema::file::NotInFile> {
+    let mut lost = crate::schema::file::NotInFile::default();
     let joints: Vec<_> = s.doc.assembly.joints.iter().filter(|j| !j.suppressed && j.kind != solidcraft_doc::joints::JointKind::Rigid).collect();
     if joints.is_empty() && s.doc.cable_routes.is_empty() {
-        return crate::schema::file::NotInFile::default();
+        return Ok(lost);
     }
     let chosen: std::collections::HashSet<&str> = bodies.iter().map(String::as_str).collect();
-    let state = s.model.state();
+    let (world, state) = (s.world_state()?, s.model.state());
+    // The bodies in the file: a mesh body is not written to STEP.
+    let in_file: std::collections::HashSet<&str> = world
+        .bodies
+        .iter()
+        .filter(|b| !b.body.is_mesh() && (chosen.is_empty() || chosen.contains(b.name.as_str())))
+        .map(|b| b.name.as_str())
+        .collect();
+    let own: Vec<&str> = state.bodies.iter().filter(|b| s.doc.model_body_component(b) == 0).map(|b| b.name.as_str()).collect();
     // Whether the file holds a body of the placement `path`; the empty path is the design itself.
     let mut known = std::collections::HashMap::<Vec<u64>, bool>::new();
     let mut written = |path: Vec<u64>| -> bool {
@@ -5330,18 +5340,35 @@ fn not_in_step_file(s: &Session, bodies: &[String]) -> crate::schema::file::NotI
             return answer;
         }
         let answer = if path.is_empty() {
-            chosen.is_empty() || state.bodies.iter().any(|b| chosen.contains(b.name.as_str()) && s.doc.model_body_component(b) == 0)
+            own.iter().any(|name| in_file.contains(name))
         } else {
             // A placement that is not there now (its pattern is suppressed) has no bodies.
-            s.occurrence_bodies_shared(&path, true).is_ok_and(|names| names.iter().any(|name| chosen.is_empty() || chosen.contains(name.as_str())))
+            s.occurrence_bodies_shared(&path, true).is_ok_and(|names| names.iter().any(|name| in_file.contains(name.as_str())))
         };
         known.insert(path, answer);
         answer
     };
-    let mut lost = crate::schema::file::NotInFile::default();
+    // Whether the file holds both ends. An end on the design itself is a place, not a part, where
+    // the design has no body of its own: a hinge to the ground is lost with the part it holds.
+    let mut both = |a: Vec<u64>, b: Vec<u64>| -> bool {
+        let place = |end: &Vec<u64>| end.is_empty() && (chosen.is_empty() || own.is_empty());
+        let (place_a, place_b) = (place(&a), place(&b));
+        let (part_a, part_b) = (written(a), written(b));
+        (part_a || place_a) && (part_b || place_b) && (part_a || part_b || chosen.is_empty())
+    };
     for joint in joints {
         let (a, b) = joint.side_paths(&s.doc);
-        if written(a) && written(b) {
+        // The placements above both sides' occurrences lead to the component the joint is in, by
+        // its first placement: the joint is in each of the others too.
+        let above = |side: &solidcraft_doc::joints::JointOrigin| {
+            s.doc.occurrences.iter().find(|o| o.id == side.occurrence).map(|o| s.doc.first_path(o.parent)).unwrap_or_default()
+        };
+        let shared = above(&joint.a).iter().zip(&above(&joint.b)).take_while(|(x, y)| x == y).count();
+        let top = a.get(..shared).unwrap_or_default();
+        let owner = top.last().and_then(|id| s.doc.occurrences.iter().find(|o| o.id == *id)).map_or(0, |o| o.component);
+        let placements = s.doc.component_placement_paths(owner).unwrap_or_else(|| vec![top.to_vec()]);
+        let below = |placement: &[u64], side: &[u64]| -> Vec<u64> { placement.iter().chain(side.iter().skip(shared)).copied().collect() };
+        if placements.iter().any(|placement| both(below(placement, &a), below(placement, &b))) {
             lost.moving_joints += 1;
         }
     }
@@ -5352,13 +5379,12 @@ fn not_in_step_file(s: &Session, bodies: &[String]) -> crate::schema::file::NotI
         });
         if !has_body
             && let (Some(first), Some(last)) = (route.anchors.first(), route.anchors.last())
-            && written(first.occurrence.clone())
-            && written(last.occurrence.clone())
+            && both(first.occurrence.clone(), last.occurrence.clone())
         {
             lost.cable_routes += 1;
         }
     }
-    lost
+    Ok(lost)
 }
 
 /// The folder `path` is written into, made when it is missing: an export to `out/new/part.step`
