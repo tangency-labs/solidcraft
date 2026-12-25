@@ -2210,3 +2210,58 @@ fn sweep_validation_handles_vertical_edges_shared_x_concave_outer_and_invalid_ho
     let err = PreparedRegion::new(&bowtie, &mut Budget::default()).unwrap_err();
     assert_eq!(err, Invalid("boundary is not a simple loop"));
 }
+
+#[test]
+fn signed_zero_collinear_leftmost_vertex_and_mixed_zero_events_match_positive_zero() {
+    // Valid loop with a collinear `-0.0` vertex on the leftmost edge must match its `+0.0` twin.
+    let neg_zero_outer = Region2 {
+        outer: polygon(&[
+            (0.0, 0.0),
+            (10.0, 0.0),
+            (10.0, 10.0),
+            (0.0, 10.0),
+            (-0.0, 5.0),
+        ]),
+        holes: vec![],
+    };
+    let pos_zero_outer = Region2 {
+        outer: polygon(&[
+            (0.0, 0.0),
+            (10.0, 0.0),
+            (10.0, 10.0),
+            (0.0, 10.0),
+            (0.0, 5.0),
+        ]),
+        holes: vec![],
+    };
+    let (neg_line, _) = horizontal(&neg_zero_outer, 5.0);
+    let (pos_line, _) = horizontal(&pos_zero_outer, 5.0);
+    assert_eq!(neg_line.spans(), pos_line.spans());
+    assert_spans(&neg_line, &[(0.0, 10.0)]);
+
+    // Mixed-sign zero End (`-0.0`) and Start (`+0.0`) at a shared vertex must still detect touch.
+    for x_left in [-0.0, 0.0] {
+        let touching_tip = Region2 {
+            outer: rectangle(-20.0, -20.0, 20.0, 20.0),
+            holes: vec![
+                polygon(&[(-10.0, 0.0), (x_left, 5.0), (-10.0, 10.0)]),
+                polygon(&[(0.0, 5.0), (10.0, 0.0), (10.0, 10.0)]),
+            ],
+        };
+        let err = PreparedRegion::new(&touching_tip, &mut Budget::default()).unwrap_err();
+        assert_eq!(err, Invalid("region boundaries touch or intersect"));
+    }
+
+    // Mixed-sign zero Vertical (`-0.0`) and Start (`+0.0`) at x = 0 must still detect touch.
+    for x_vert in [-0.0, 0.0] {
+        let touching_vertical = Region2 {
+            outer: rectangle(-20.0, -20.0, 20.0, 20.0),
+            holes: vec![
+                polygon(&[(-10.0, 0.0), (x_vert, 0.0), (x_vert, 10.0), (-10.0, 10.0)]),
+                polygon(&[(0.0, 5.0), (10.0, 2.0), (10.0, 8.0)]),
+            ],
+        };
+        let err = PreparedRegion::new(&touching_vertical, &mut Budget::default()).unwrap_err();
+        assert_eq!(err, Invalid("region boundaries touch or intersect"));
+    }
+}

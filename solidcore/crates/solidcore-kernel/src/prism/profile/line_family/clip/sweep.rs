@@ -537,11 +537,13 @@ fn check_pair(a: SweepEdge, b: SweepEdge, budget: &mut Budget) -> Result<()> {
 }
 
 /// Lexicographic point comparison: smaller `x`, tie-break smaller `y`.
-fn lex_less(a: Vec2, b: Vec2) -> bool {
-    match a.x.total_cmp(&b.x) {
-        Ordering::Less => true,
-        Ordering::Greater => false,
-        Ordering::Equal => a.y.total_cmp(&b.y).is_lt(),
+/// Uses `partial_cmp` so `-0.0` and `+0.0` compare equal (matching geometric `==`)
+/// and `NaN` fails with `UNCERTAIN`.
+fn lex_less(a: Vec2, b: Vec2) -> Result<bool> {
+    match a.x.partial_cmp(&b.x).ok_or(UNCERTAIN)? {
+        Ordering::Less => Ok(true),
+        Ordering::Greater => Ok(false),
+        Ordering::Equal => Ok(a.y.partial_cmp(&b.y).ok_or(UNCERTAIN)?.is_lt()),
     }
 }
 
@@ -610,7 +612,7 @@ pub(super) fn validate_loops(loops: &[Vec<Vec2>], budget: &mut Budget) -> Result
             if orient(prev, curr, next)? == 0 && !in_box(curr, prev, next) {
                 return Err(Invalid("overlapping adjacent boundary edges"));
             }
-            if lex_less(curr, min_pt) {
+            if lex_less(curr, min_pt)? {
                 min_pt = curr;
                 min_idx = i;
             }
@@ -697,23 +699,35 @@ pub(super) fn validate_loops(loops: &[Vec<Vec2>], budget: &mut Budget) -> Result
     }
 
     // Sort events by (x, kind: Start < Vertical < End, y, edge_id).
+    // `partial_cmp` treats `-0.0` and `+0.0` as equal so sorting matches `ev.x != sweep_x`.
     merge_sort(&mut events, budget, |a, b| {
-        Ok(a.x
-            .total_cmp(&b.x)
-            .then_with(|| a.kind.cmp(&b.kind))
-            .then_with(|| a.y.total_cmp(&b.y))
-            .then_with(|| a.edge_id.cmp(&b.edge_id))
-            .is_lt())
+        let ord =
+            a.x.partial_cmp(&b.x)
+                .ok_or(UNCERTAIN)?
+                .then_with(|| a.kind.cmp(&b.kind));
+        let ord = if ord == Ordering::Equal {
+            a.y.partial_cmp(&b.y)
+                .ok_or(UNCERTAIN)?
+                .then_with(|| a.edge_id.cmp(&b.edge_id))
+        } else {
+            ord
+        };
+        Ok(ord.is_lt())
     })?;
 
     // Sort hole containment queries by (x, y, loop_idx).
     merge_sort(&mut hole_queries, budget, |a, b| {
-        Ok(a.point
-            .x
-            .total_cmp(&b.point.x)
-            .then_with(|| a.point.y.total_cmp(&b.point.y))
-            .then_with(|| a.loop_idx.cmp(&b.loop_idx))
-            .is_lt())
+        let ord = a.point.x.partial_cmp(&b.point.x).ok_or(UNCERTAIN)?;
+        let ord = if ord == Ordering::Equal {
+            a.point
+                .y
+                .partial_cmp(&b.point.y)
+                .ok_or(UNCERTAIN)?
+                .then_with(|| a.loop_idx.cmp(&b.loop_idx))
+        } else {
+            ord
+        };
+        Ok(ord.is_lt())
     })?;
 
     let mut tree = ActiveTree::new();
