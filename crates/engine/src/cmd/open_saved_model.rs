@@ -1597,7 +1597,8 @@ fn made_of_saved(
 /// The saved bodies that a step now joins or cuts with a piece of a body shown as rebuilt, using the piece
 /// up, where the step or the piece was not built when the design was saved: each with that step's name
 /// and that body. `linked` are the bodies shown as rebuilt because a link made them. Kept as saved, such
-/// a body would leave the design without the piece, so it is shown as rebuilt too.
+/// a body would leave the design without the piece, so it is shown as rebuilt too. A body shown as rebuilt
+/// that has its saved shape, only with other faces, lacks no piece.
 fn uses_up_shown_pieces(
     doc: &Document,
     built: &BTreeSet<u64>,
@@ -1610,6 +1611,7 @@ fn uses_up_shown_pieces(
         return users;
     }
     let whole_of = |name: &str| of_saved.get(name).map(|from| from.holder.clone()).or_else(|| saved.body(name).map(|body| body.name.clone()));
+    let reshaped = |name: &str| saved.body(name).is_none_or(|was| difference(was, rebuilt.body(name)).is_some());
     loop {
         let mut more = false;
         for step in doc.features.iter().filter(|step| !step.suppressed) {
@@ -1617,7 +1619,8 @@ fn uses_up_shown_pieces(
             let Some(user) = whole_of(&target.0).filter(|user| !linked.contains_key(user) && !users.contains_key(user)) else { continue };
             let is_new = |tool: &str| !built.contains(&step.id) || of_saved.get(tool).is_some_and(|from| from.refused.is_some());
             let gone = tools.iter().filter(|tool| saved.body(&tool.0).is_none() && rebuilt.body(&tool.0).is_none() && is_new(&tool.0));
-            let whole = gone.filter_map(|tool| whole_of(&tool.0)).find(|whole| linked.contains_key(whole) || users.contains_key(whole));
+            let whole =
+                gone.filter_map(|tool| whole_of(&tool.0)).find(|whole| (linked.contains_key(whole) || users.contains_key(whole)) && reshaped(whole));
             if let Some(whole) = whole {
                 users.insert(user, (step.name.clone(), whole));
                 more = true;
@@ -1959,8 +1962,6 @@ fn keep_named_bodies(
     }
     let all_used = all_used_up(&s.doc, refused.iter().map(|step| step.feature), saved_state, &rebuilt);
     let total = changes.len();
-    // Their names: one of the same shape can be among them, for a face of it that would be lost.
-    let changed: BTreeSet<String> = changes.iter().map(|(body, _, _)| body.name.clone()).collect();
     if total == 0 && used.is_empty() && rebuilt.bodies.iter().all(|body| saved_state.body(&body.name).is_some()) {
         return (warnings, BTreeMap::new());
     }
@@ -2041,8 +2042,9 @@ fn keep_named_bodies(
             renamed.entry(body.name.as_str()).or_default().push(extra.name.clone());
         }
     }
-    // The bodies with pieces that did not come out as they were saved.
-    let differs = |name: &str| changed.contains(name) || saved_state.body(name).is_none_or(|was| difference(was, rebuilt.body(name)).is_some());
+    // The bodies with pieces that did not come out as they were saved. One of the same shape with other
+    // faces, which can be in `changes`, has all its material, so what is left over is no part of it.
+    let differs = |name: &str| saved_state.body(name).is_none_or(|was| difference(was, rebuilt.body(name)).is_some());
     let in_pieces: BTreeSet<&str> = of_saved.values().map(|from| from.holder.as_str()).collect();
     let in_pieces: Vec<&str> = in_pieces.into_iter().filter(|name| differs(name)).collect();
     // Put them in the design as it opened; one whose saved shape does not come back keeps its
@@ -3235,6 +3237,70 @@ mod tests {
         assert_eq!(bases.len(), 1, "A is kept as saved: {said}");
         assert!(said.contains("B is left out: Combine1 had used it up"), "{said}");
         assert_eq!(volumes(&s), [("A".to_string(), 1125.0)]);
+    }
+
+    /// A linked body L that is shown as rebuilt only for its faces has all its material, so no piece is
+    /// kept for it beside the bodies that are kept as saved. L is a 50 x 10 x 10 block, cut through from
+    /// z = 4 at x = 10..20 and 30..40 and split at z = 5. The lower part keeps the name L. Saved, the two
+    /// cuts were 4 high and left a roof, so the upper part was one body, L (1): 50 x 10 x 5 less twice
+    /// 10 x 10 x 3, 1900 mm³. Rebuilt, they go through the top and it is three posts of 500 mm³, one of
+    /// them joined into the 50 x 5 x 3.5 bar A (875 mm³) behind them. The lower part is 2300 mm³ both times,
+    /// and its bottom is divided now. A step that fails has L compared by its faces too.
+    #[test]
+    fn a_linked_body_shown_for_its_faces_keeps_no_piece_of_a_kept_body() {
+        let mut s = Session::default();
+        for (id, params) in [
+            ("parameters.add", json!({"name": "h", "expression": "8 mm", "unit": "mm"})),
+            ("solid.box", json!({"body_name": "L", "corner": [0, 0, 0], "length": 50, "width": 10, "height": 10})),
+            ("solid.box", json!({"corner": [10, -1, 4], "length": 10, "width": 12, "height": "h", "operation": "cut"})),
+            ("solid.box", json!({"corner": [30, -1, 4], "length": 10, "width": 12, "height": "h", "operation": "cut"})),
+            ("solid.split_body", json!({"body": "L", "plane": {"origin": [0, 0, 5], "normal": [0, 0, 1]}, "keep_name_at": [5, 5, 2]})),
+            ("solid.box", json!({"body_name": "A", "corner": [0, 10, 5.5], "length": 50, "width": 5, "height": 3.5, "operation": "new_body"})),
+            ("solid.combine", json!({"target": "A", "tools": ["L (3)"], "operation": "join"})),
+            ("solid.split_face", json!({"faces": [[5, 5, 0]], "body": "L", "plane": {"origin": [25, 0, 0], "normal": [1, 0, 0]}})),
+        ] {
+            s.execute(id, &params).unwrap();
+        }
+        let mut doc = (*s.doc).clone();
+        let divides = doc.features.last().unwrap().id;
+        let link = solidcraft_doc::DesignLink { feature: doc.features[0].id, ..Default::default() };
+        doc.links.insert(1, link);
+        // The step that fails, then as now: there is no such body.
+        let missing = solidcraft_doc::BodyName("Missing".into());
+        doc.add_feature(solidcraft_doc::FeatureKind::Remove { bodies: vec![missing], body_features: Vec::new() }, None).unwrap();
+        s.set_doc(doc.clone());
+        s.refresh();
+        doc.change_param("h", "4 mm", None, None).unwrap();
+        doc.feature_mut(divides).unwrap().suppressed = true;
+        let then = Session::opened(doc, None);
+        let (model, saved) = (then.model.saved(&then.doc).unwrap(), then.model.state());
+
+        let volumes = |s: &Session| -> Vec<(String, f64)> {
+            let state = s.model.state();
+            let mut all: Vec<_> =
+                state.bodies.iter().map(|b| (b.name.clone(), solidcraft_kernel::measure(&b.body).unwrap().volume.round())).collect();
+            all.sort_by(|a, b| a.0.cmp(&b.0));
+            all
+        };
+        let named = |all: &[(&str, f64)]| -> Vec<(String, f64)> { all.iter().map(|(name, volume)| ((*name).to_string(), *volume)).collect() };
+        let as_saved = named(&[("A", 875.0), ("L", 2300.0), ("L (1)", 1900.0)]);
+        let as_rebuilt = named(&[("A", 1375.0), ("L", 2300.0), ("L (1)", 500.0), ("L (2)", 500.0)]);
+        assert_eq!(volumes(&then), as_saved);
+        assert_eq!(volumes(&s), as_rebuilt);
+        let rebuilt = s.model.state();
+        let faces = |state: &solidcraft_doc::ModelState| state.body("L").unwrap().body.face_count();
+        assert_eq!((faces(&saved), faces(&rebuilt)), (14, 15));
+        assert_eq!(difference(saved.body("L").unwrap(), rebuilt.body("L")), None);
+
+        let opened = s.doc.clone();
+        let (said, bases) = super::keep_bodies(&mut s, (&model, &opened), &saved, &model.built_features(), None);
+        let said = said.join(" ");
+        assert!(said.contains("so the linked component C1 still follows its file"), "{said}");
+        assert_eq!(bases.into_keys().collect::<Vec<_>>(), ["A", "L (1)"], "{said}");
+        assert_eq!(volumes(&s), as_saved, "{said}");
+        assert_eq!(faces(&s.model.state()), 15, "L is shown as rebuilt");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(volumes(&s), as_rebuilt);
     }
 
     /// A 10 mm three-sided prism, equal sides bowed out by `bow`, its top a crowned patch whose edges were picked from the
