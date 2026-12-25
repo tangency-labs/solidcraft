@@ -5,3 +5,22 @@
 [profile.default]
 slow-timeout = { period = "300s", terminate-after = 8 }
 fail-fast = false
+
+# The tests that take about a minute or more in CI start first. A slow test that starts last keeps
+# its whole machine waiting for it alone (the slowest takes 5 minutes, all the others beside it are
+# done in 4). This only orders them: a test missing here still runs, and a name that is gone does nothing.
+[[profile.default.overrides]]
+filter = '''
+test(/^issue_2343_curved_setback::(curved_setback_|unequal_rounds_|cone_frustum_named_)/)
+| test(/^swept_volume::(standing_rings_|a_standing_|a_ring_slid_)/)
+| test(/^blend_sphere_seam_corner::a_corner_on_the_spheres_pole_/)
+| test(/^controlled_sweep::opposite_axial_twists_/)
+| test(/^blend::issue_31044_/)
+| test(/^offset::tests::(a_wall_cut_by_holes_|chamfered_large_cylinder_|a_coiled_rounded_square_|a_holes_wall_crossing_|a_tray_shells_)/)
+| test(/^tspline_attach::tests::a_sheet_with_a_corner_/)
+| test(/^issue_(32272|32155)_/)
+| test(/^contact_between_bodies::cube_penetration_/)
+| test(/^issue_2867_uv_line_end_past_coordinate_bound::/)
+| test(/^primitives_solid::boxes_far_from_the_origin_/)
+'''
+priority = 100

@@ -2591,10 +2591,11 @@ jobs:
     steps: *solidcore-steps
 
   # SolidCore's tests, split so a merge group does not wait 35 minutes on one job: one build (a
-  # nextest archive of the workspace's tests, goldens profile), six shards that each run a sixth of
+  # nextest archive of the workspace's tests, goldens profile), three shards that each run a third of
   # the tests from it, and the doctests and the solids report (neither fits in an archive) in a job
-  # of their own. Every test the single job ran still runs once: `--partition count:i/6` cuts the
-  # archive's test list into six disjoint parts, and each shard prints its count in its summary.
+  # of their own. Every test the single job ran still runs once: `--partition count:i/3` cuts the
+  # archive's test list into three disjoint parts, and each shard prints its count in its summary.
+  # The slowest tests start first (solidcore/.config/nextest.toml): six shards were half idle, waiting for one slow test each.
   # `SolidCore checks (tests)` below is the one result the rest of the workflow reads.
   solidcore-tests-build:
     name: SolidCore tests (build)
@@ -2664,7 +2665,7 @@ jobs:
         run: python3 -I scripts/ci/warm_target.py seal --target solidcore/bin
 
   solidcore-tests-shard:
-    name: SolidCore tests (${{ matrix.shard }}/6)
+    name: SolidCore tests (${{ matrix.shard }}/3)
     needs: [changes, solidcore-tests-build]
     # Explicit, as for windows-startup: an implicit success() also reads the build's skipped gate copies.
     if: ${{ !cancelled() && needs.solidcore-tests-build.result == 'success' && needs.changes.outputs.solidcore == 'true' }}
@@ -2673,7 +2674,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2, 3]
     defaults:
       run:
         working-directory: solidcore
@@ -2718,12 +2719,12 @@ jobs:
         with:
           name: solidcore-nextest-archive
           path: solidcore
-      - name: One sixth of the workspace tests (goldens profile)
+      - name: One third of the workspace tests (goldens profile)
         env:
           SHARD: ${{ matrix.shard }}
         run: |
           cargo nextest run --archive-file tests.tar.zst --workspace-remap . --extract-to . --extract-overwrite \
-            --partition "count:$SHARD/6" --no-fail-fast
+            --partition "count:$SHARD/3" --no-fail-fast
 
   solidcore-tests-extras:
     name: SolidCore tests (doctests and solids report)
