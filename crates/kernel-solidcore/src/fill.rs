@@ -661,6 +661,16 @@ pub(crate) fn patch_loop(body: &Body, at: &[Vec3], crown: f64) -> Result<Body> {
     fill_chain(body, &record, &chain, crown, None)
 }
 
+/// The patch on the closed loop the edges `edges` of `body`'s record form, in any order, as
+/// [`patch_loop`] makes it on the same edges picked by points: the loop's plane when it is
+/// certainly planar, else the smooth surface through it. For a caller that has the edges and need
+/// not find them by a point, which near a vertex may be on another edge.
+pub(crate) fn patch_edge_loop(body: &Body, edges: &[usize]) -> Result<Body> {
+    let record = crate::native::brep_record(body)?;
+    let chain = closed_chain(&record, edges.to_vec())?;
+    fill_chain(body, &record, &chain, 0.0, None)
+}
+
 /// A one-face sheet — the flat patch of a loop of three or four sketch curves (Surface › Boundary,
 /// #34060) — raised to a dome over its loop ([`dome_loop`]): its highest point is `crown` times
 /// the loop's size (the diagonal [`patch_edges_crowned`]'s crown is measured by) from the loop's

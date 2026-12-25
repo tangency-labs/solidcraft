@@ -827,7 +827,7 @@ fn pair_up(r: &Brep, free: &[u32], gap: f64) -> Vec<Pair> {
 
 /// The edges `rest` of `r` in chains joined at shared vertices: each a loop around a hole (or an
 /// open run where the boundary does not close).
-fn loops_of(r: &Brep, rest: &[u32]) -> Vec<Vec<u32>> {
+pub(crate) fn loops_of(r: &Brep, rest: &[u32]) -> Vec<Vec<u32>> {
     let mut by_vertex: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
     for &e in rest {
         if let Some(edge) = r.edges.get(e as usize) {

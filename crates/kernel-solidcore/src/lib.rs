@@ -178,6 +178,9 @@ mod loft_rails_tests;
 #[cfg(test)]
 mod loft_region_tests;
 mod loft_shape;
+mod loft_space_solid;
+#[cfg(test)]
+mod loft_space_solid_tests;
 #[cfg(feature = "backend-loopback")]
 pub mod loopback;
 mod matchsurf;
@@ -538,6 +541,7 @@ pub use loft_shape::{
     LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, loft_arrow_angle, loft_end_arrows, loft_outline_lengths,
     loft_outline_place, loft_paired_points, loft_section_point, profile_curve_fraction, profile_curve_point,
 };
+pub use loft_space_solid::loft_space_solid;
 pub use matchsurf::match_surface;
 pub use matchsurf::seam_continuity;
 pub use measure::BodyMeasure;
