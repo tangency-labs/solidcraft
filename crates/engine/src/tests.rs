@@ -7481,6 +7481,30 @@ fn a_used_up_or_dropped_checkpoint_says_why() {
     run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": first + 1}));
 }
 
+/// #40380: a checkpoint a window tool holds takes no place of the 16, and neither ordinary nor
+/// internal ones taken while the tool is open push it out. Held ones are no more than 16 either.
+#[test]
+fn a_held_checkpoint_is_pushed_out_by_no_other() {
+    let mut s = Session::default();
+    let kept: Vec<u64> = (0..MAX_CHECKPOINTS).map(|_| s.checkpoint()).collect();
+    let held = s.internal_checkpoint();
+    s.hold_checkpoint(held);
+    let has = |s: &Session, id: u64| s.checkpoints.iter().any(|c| c.id == id);
+    assert!(kept.iter().all(|id| has(&s, *id)));
+    for _ in 0..2 * MAX_CHECKPOINTS {
+        s.internal_checkpoint();
+        s.checkpoint();
+    }
+    assert!(has(&s, held));
+    assert_eq!(s.checkpoints.len(), 2 * MAX_CHECKPOINTS + 1);
+    for _ in 0..MAX_CHECKPOINTS {
+        let id = s.internal_checkpoint();
+        s.hold_checkpoint(id);
+    }
+    assert!(!has(&s, held), "the oldest held one goes past 16");
+    assert_eq!(s.checkpoints.iter().filter(|c| c.held).count(), MAX_CHECKPOINTS);
+}
+
 /// Regression (#15865): forgetting a checkpoint dropped every later one too, so a batch that
 /// forgot its own rollback checkpoint took the checkpoint one of its steps had returned with it.
 #[test]

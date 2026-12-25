@@ -129,7 +129,7 @@ pub fn start(app: &mut SolveApp, proj: &Proj, a: Pos2, about_face: bool) -> bool
         return false;
     };
     let Some(grip) = crate::place_gizmo::ring_angle(proj, a, pivot, axis, 0.0) else { return false };
-    let checkpoint = app.session.execute("edit.checkpoint", &json!({})).ok().and_then(|r| r["checkpoint"].as_u64());
+    let checkpoint = crate::tool_checkpoint::take(&mut app.session);
     let document = app.session.document_id.clone();
     let ghost = Arc::new(crate::occurrence_drag::moving_bodies(app, &path, &group));
     app.viewport.occurrence_turn =

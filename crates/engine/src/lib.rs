@@ -2303,6 +2303,8 @@ pub(crate) struct Checkpoint {
     redo_watch: Option<RedoWatch>,
     pub section: SectionState,
     pub internal: bool,
+    /// A window tool goes back to it for as long as it is open ([`Session::hold_checkpoint`]).
+    held: bool,
 }
 
 impl Checkpoint {
@@ -7174,13 +7176,29 @@ impl Session {
             redo_watch: self.redo_watch.clone(),
             section: self.section_state(),
             internal,
+            held: false,
         });
-        if self.checkpoints.iter().filter(|c| c.internal == internal).count() > MAX_CHECKPOINTS
-            && let Some(pos) = self.checkpoints.iter().position(|c| c.internal == internal)
+        self.keep_last_checkpoints(|c| !c.held && c.internal == internal);
+        id
+    }
+
+    /// Drop the oldest of the checkpoints of one `kind` when there are more than are kept.
+    fn keep_last_checkpoints(&mut self, kind: impl Fn(&Checkpoint) -> bool) {
+        if self.checkpoints.iter().filter(|c| kind(c)).count() > MAX_CHECKPOINTS
+            && let Some(pos) = self.checkpoints.iter().position(kind)
         {
             self.checkpoints.remove(pos);
         }
-        id
+    }
+
+    /// Checkpoint `id` is a window tool's, which may stay open while an agent takes any number of
+    /// checkpoints, internal ones too: none of them pushes it out (#40380). The tool drops it when
+    /// it ends; only the last [`MAX_CHECKPOINTS`] held ones are kept.
+    pub fn hold_checkpoint(&mut self, id: u64) {
+        if let Some(c) = self.checkpoints.iter_mut().find(|c| c.id == id) {
+            c.held = true;
+            self.keep_last_checkpoints(|c| c.held);
+        }
     }
 
     /// Go back to checkpoint `id` as if nothing since had happened (the undo history too). It
