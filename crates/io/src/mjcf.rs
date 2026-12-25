@@ -197,27 +197,27 @@ fn encloses_nothing(stl: &[u8]) -> bool {
     const LEAST_VOLUME_M3: f64 = 1e-14;
     let number = |b: &[u8; 4]| f64::from(f32::from_le_bytes(*b));
     // A facet: its normal, three corners (32-bit numbers) and two bytes.
-    let corners = stl.get(84..).unwrap_or_default().as_chunks::<50>().0.iter().filter_map(|facet| {
-        let [_, a, b, c] = *facet.as_chunks::<12>().0 else { return None };
-        Some([a, b, c].map(|p| {
-            let [x, y, z] = *p.as_chunks::<4>().0 else { return Vec3::ZERO };
-            Vec3::new(number(&x), number(&y), number(&z))
-        }))
-    });
-    let (mut faces, mut area, mut centre, mut reach) = (Vec::new(), 0.0, Vec3::ZERO, 0.0f64);
-    for [a, b, c] in corners {
-        let normal = (b - a).cross(c - a) * 0.5;
-        let size = normal.len();
-        area += size;
-        centre += (a + b + c) * (size / 3.0);
-        reach = [a, b, c].iter().fold(reach, |r, p| r.max(p.len()));
-        faces.push((a, normal));
-    }
+    let corners: Vec<[Vec3; 3]> = stl
+        .get(84..)
+        .unwrap_or_default()
+        .as_chunks::<50>()
+        .0
+        .iter()
+        .filter_map(|facet| {
+            let [_, a, b, c] = *facet.as_chunks::<12>().0 else { return None };
+            Some([a, b, c].map(|p| {
+                let [x, y, z] = *p.as_chunks::<4>().0 else { return Vec3::ZERO };
+                Vec3::new(number(&x), number(&y), number(&z))
+            }))
+        })
+        .collect();
+    let triangles: Vec<[u32; 3]> = (0u32..).step_by(3).zip(&corners).map(|(i, _)| [i, i + 1, i + 2]).collect();
+    let Some((area, centre, _)) = cad_geom::mass::faceted_area_properties(corners.as_flattened(), &triangles, || false) else { return false };
     if area <= 0.0 {
         return true;
     }
-    let centre = centre * (1.0 / area);
-    let volume: f64 = faces.iter().map(|(a, normal)| (*a - centre).dot(*normal).abs() / 3.0).sum();
+    let volume: f64 = corners.iter().map(|&t| cad_geom::retained_triangle::area_and_signed_volume6(t, centre).1.abs() / 6.0).sum();
+    let reach = corners.iter().flatten().fold(0.0f64, |r, p| r.max(p.len()));
     volume <= LEAST_VOLUME_M3.max(reach * area * f64::from(f32::EPSILON))
 }
 
