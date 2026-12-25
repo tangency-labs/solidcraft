@@ -426,6 +426,122 @@ pub(super) fn carries_round(k: &Kernel, b: &mut Brep, moved: &[FaceId]) -> Resul
     Ok(true)
 }
 
+/// The edges where a local operation that gives the faces `moved` of `b` their new `surfaces`
+/// (every face's, kept or new) may not build the wall there to the meeting found on its net:
+///
+/// - beside a moved plane, unless the wall that stays is cut back along its own face
+///   ([`cut_back`]). Else it carries on past the edge, straight as its net does or not, or leans
+///   over the plane, which then meets it twice, once on each side of the lip. A net that is a torus
+///   is carried on round its tube ([`carried_on_by_margin`]) and not straight, so its edge is always
+///   one of these;
+/// - beside a flat face that stays, where the wall that moves leans over it ([`stands_past`]).
+///
+/// There only a meeting proved about a still root counts, as before #36371 ([`plane_net_piece`]),
+/// and a wall that is a torus is read as one where that proves nothing
+/// ([`exact_class_reading`]), its edges held to its circle ([`moved_edge_points`]).
+///
+/// # Errors
+///
+/// Those of the topology's queries; a cancellation.
+pub(super) fn walls_not_followed(
+    k: &Kernel,
+    b: &mut Brep,
+    moved: &[FaceId],
+    surfaces: &[(FaceId, &Surface)],
+) -> Result<BTreeSet<crate::topology::EdgeId>> {
+    let surface_of = |face: FaceId| surfaces.iter().find(|(f, _)| *f == face).map(|(_, s)| *s);
+    let mut found = BTreeSet::new();
+    for &face in moved {
+        let Some(new) = surface_of(face) else {
+            continue;
+        };
+        let plane = match AnalyticSupport::of(new).map(|s| s.implicit()) {
+            Some(Implicit::Plane { origin, normal }) => Some((origin, normal)),
+            Some(_) => continue,
+            None => None,
+        };
+        for e in crate::topology::face::p4::edges(b, face, None, false, None)? {
+            for beside in edge::faces(b, e, None)? {
+                if moved.contains(&beside) {
+                    continue;
+                }
+                let followed = match (plane, surface_of(beside)) {
+                    (Some(plane), Some(wall)) => cut_back(k, b, e, (beside, wall), plane),
+                    (Some(_), None) => Ok(false),
+                    (None, _) => match stands_past(k, b, e, [beside, face]) {
+                        Err(e) if !e.is_cancelled() => Ok(true),
+                        leans => leans.map(|leans| !leans),
+                    },
+                };
+                match followed {
+                    Ok(true) => {}
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    Ok(false) | Err(_) => {
+                        found.insert(e);
+                    }
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Whether the plane `(origin, normal)` cuts the face `wall`, held as a net that is no torus,
+/// back along itself from its edge `e`: `wall` leaves the edge towards one side of the plane at
+/// each of [`SMOOTH_AT`], the same one, and the whole edge lies on the other, to the body's
+/// tolerance. `false` for a wall held as anything else.
+///
+/// # Errors
+///
+/// Those of the topology's queries, of the binormals, of the edge's pieces and of the torus's
+/// recognition.
+fn cut_back(
+    k: &Kernel,
+    b: &mut Brep,
+    e: crate::topology::EdgeId,
+    (wall, net): (FaceId, &Surface),
+    (origin, normal): (Vec3, Vec3),
+) -> Result<bool> {
+    if AnalyticSupport::of(net).is_some() {
+        return Ok(false);
+    }
+    let normal = normal.unitize()?;
+    let tolerance = b.tolerance();
+    let mut beside = None;
+    for edgeuse in edge::edgeuses(b, e, None, None)? {
+        if eu::face(b, edgeuse)? == Some(wall) {
+            beside = Some(edgeuse);
+            break;
+        }
+    }
+    let Some(beside) = beside else {
+        return Ok(false);
+    };
+    let interval = edge::interval(b, e)?;
+    let options = eu3::BinormalOptions::default();
+    let (mut rises, mut falls) = (true, true);
+    for t in SMOOTH_AT {
+        // (on the curve and the surface alone: no trim is made for it)
+        let at = eu3::evaluate_binormal(k, b, beside, interval.evaluate(t), true, &options)?;
+        let into = at.binormal.dot(normal);
+        rises &= into > 0.0;
+        falls &= into < 0.0;
+    }
+    let side = match (rises, falls) {
+        (true, false) => 1.0,
+        (false, true) => -1.0,
+        _ => return Ok(false),
+    };
+    // how far the edge lies on the side the wall runs to
+    let past = edge_maximum(b, e, &|x| (x - origin).dot(normal) * side, tolerance)?;
+    if past.is_none_or(|past| past > tolerance) {
+        return Ok(false);
+    }
+    let torus = analytic_of(k, net, 0.0)?
+        .is_some_and(|found| found.exact && matches!(found.implicit, Implicit::Torus { .. }));
+    Ok(!torus)
+}
+
 /// Whether the torus of the second of `faces` stands past the flat first one at their edge `e`,
 /// as a lip round it: the plane is square to the torus's axis, the tube's top (or bottom) is
 /// farther from its centre than the plane by more than the body's tolerance, and the two faces
@@ -3437,11 +3553,14 @@ fn cylinder_section(
 /// The certified upper bound of the reach over a piece where a plane `(o, ν)` and a bare
 /// net meet in the edge's normal sections ([`local_extension_reach`]): the plane's trace
 /// `x0(s) + τ u(s)` there meets the net (or its extension) at a `τ` proved for every section
-/// of the piece ([`net::line_meets_piece`], which takes the root's motion along the edge out
-/// of the proof: a box about the still root is as wide as that motion, and on a doubly curved
-/// net certifies only pieces so short that an edge has more of them than [`MAX_INTERVALS`]),
-/// `√(|x0 − p|² + τ²)` from the edge point; the same at the middle is the value that steers
-/// the halving. `guess` carries Newton's last root from piece to piece.
+/// of the piece, `√(|x0 − p|² + τ²)` from the edge point; the same at the middle is the value
+/// that steers the halving. `guess` carries Newton's last root from piece to piece.
+///
+/// `followed`: proved by [`net::line_meets_piece`], which takes the root's motion along the edge
+/// out of the proof. A box about the still root ([`net::line_meets`]) is as wide as that motion,
+/// and on a doubly curved net certifies only pieces so short that an edge has more of them than
+/// [`MAX_INTERVALS`]. Not `followed` where the wall may not be built to the meeting found on its
+/// net ([`walls_not_followed`]).
 fn plane_net_piece(
     over: (Dv, Dv),
     mid: (Dv, Dv),
@@ -3449,6 +3568,7 @@ fn plane_net_piece(
     plane: Tangent,
     net: &net::Net,
     guess: &std::cell::Cell<Option<[f64; 3]>>,
+    followed: bool,
 ) -> PieceBound {
     let (Some(line), Some(mline)) = (
         plane_trace(over.0, over.1, plane.point, plane.raw),
@@ -3470,24 +3590,36 @@ fn plane_net_piece(
         let along = round_up(tau.mag() * net::length_bound(u));
         round_up(sqrt(round_up(foot2.hi.max(0.0) + round_up(along * along))))
     };
-    let derivs = |a: Dv| [a.x.d, a.y.d, a.z.d];
-    let deriv_numbers = |a: Dv| Vec3::new(a.x.d.mid(), a.y.d.mid(), a.z.d.mid());
     let u_over = centred(line.u, mline.u);
-    let piece = net::LinePiece {
-        x0_mid: values(mline.x0),
-        u_mid: values(mline.u),
-        x0_over: centred(line.x0, mline.x0),
-        dx0_over: derivs(line.x0),
-        u_over,
-        du_over: derivs(line.u),
-        mid_x0: numbers(mline.x0),
-        mid_u: numbers(mline.u),
-        mid_dx0: deriv_numbers(mline.x0),
-        mid_du: deriv_numbers(mline.u),
-        dt,
-    };
-    let Ok(Some((tau, tau_mid))) = net::line_meets_piece(net, &piece, guess) else {
-        return PieceBound::Unknown;
+    let x0_over = centred(line.x0, mline.x0);
+    let (tau, tau_mid) = if followed {
+        let derivs = |a: Dv| [a.x.d, a.y.d, a.z.d];
+        let deriv_numbers = |a: Dv| Vec3::new(a.x.d.mid(), a.y.d.mid(), a.z.d.mid());
+        let piece = net::LinePiece {
+            x0_mid: values(mline.x0),
+            u_mid: values(mline.u),
+            x0_over,
+            dx0_over: derivs(line.x0),
+            u_over,
+            du_over: derivs(line.u),
+            mid_x0: numbers(mline.x0),
+            mid_u: numbers(mline.u),
+            mid_dx0: deriv_numbers(mline.x0),
+            mid_du: deriv_numbers(mline.u),
+            dt,
+        };
+        let Ok(Some(met)) = net::line_meets_piece(net, &piece, guess) else {
+            return PieceBound::Unknown;
+        };
+        met
+    } else {
+        let at_middle = (numbers(mline.x0), numbers(mline.u));
+        let Ok(Some(tau)) = net::line_meets(net, (x0_over, u_over), at_middle, guess) else {
+            return PieceBound::Unknown;
+        };
+        let middle = (values(mline.x0), values(mline.u));
+        let tau_mid = net::line_meets(net, middle, at_middle, guess);
+        (tau, tau_mid.unwrap_or(None))
     };
     let upper = reach(mean_value(line.foot2, mline.foot2, dt), tau, u_over);
     // a meeting at the middle, from its own box: its distance only steers the halving (it
@@ -5124,6 +5256,7 @@ pub fn local_extension_reach(
         bounds,
         true,
         false,
+        &BTreeSet::new(),
     )
 }
 
@@ -5132,7 +5265,8 @@ pub fn local_extension_reach(
 /// band, the surface met is the band's other neighbour's, which the face's new surface meets
 /// directly once the band is gone (solidcraft#19904). `round`: whether the operation carries
 /// tori on round their tubes ([`carries_round`]). `tori`: whether a face held as a net that is a
-/// torus is read as that torus ([`exact_class_reading`]).
+/// torus is read as that torus ([`exact_class_reading`]). `not_followed`: the edges where a
+/// wall may not be built to the meeting found on its net ([`walls_not_followed`]).
 ///
 /// # Errors
 ///
@@ -5149,6 +5283,7 @@ pub fn local_extension_reach_across(
     bounds: &mut EdgeBounds,
     round: bool,
     tori: bool,
+    not_followed: &BTreeSet<crate::topology::EdgeId>,
 ) -> Result<Option<LocalReach>> {
     let tangent_sine = det::sin(tangency_tol_radians.abs().min(crate::math::PI / 2.0));
     let tolerance = b.tolerance();
@@ -5656,8 +5791,9 @@ pub fn local_extension_reach_across(
                 }
                 (&Exact::Plane(plane), Exact::Net(n)) | (Exact::Net(n), &Exact::Plane(plane)) => {
                     let guess = std::cell::Cell::new(None);
+                    let followed = n.is_closed() || !not_followed.contains(&e);
                     let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
-                        Ok(plane_net_piece(over, mid, dt, plane, n, &guess))
+                        Ok(plane_net_piece(over, mid, dt, plane, n, &guess, followed))
                     };
                     let pair =
                         EdgeQuantity::Meeting(own_face.min(other_face), own_face.max(other_face));
@@ -10932,7 +11068,7 @@ mod tests {
                 let guess = std::cell::Cell::new(None);
                 let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
                     pieces.set(pieces.get() + 1);
-                    Ok(plane_net_piece(over, mid, dt, end, &net, &guess))
+                    Ok(plane_net_piece(over, mid, dt, end, &net, &guess, true))
                 };
                 let whole = crate::geom::extent1d::Extent1d::from_raw(0.0, 1.0);
                 let found =

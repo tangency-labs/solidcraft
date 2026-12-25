@@ -2412,12 +2412,14 @@ fn intersect3(a: I3, b: I3) -> I3 {
 type LineRoot = ([f64; 3], [[f64; 3]; 3]);
 
 /// Newton root and inverse Jacobian for `G(a, b) − mx0 − τ mu = 0`, warm-started from
-/// `guess` (falling back to the grid when Newton fails or jumps to a far branch).
+/// `guess` (falling back to the grid when Newton fails, and with `near` when it leads nowhere or
+/// jumps to a far branch).
 fn solve_line_root(
     net: &Net,
     mx0: Vec3,
     mu: Vec3,
     guess: &Cell<Option<[f64; 3]>>,
+    near: bool,
 ) -> Result<Option<LineRoot>> {
     let at = |y: [f64; 3]| -> Result<Linearised<3>> {
         let [a, b, tau] = y;
@@ -2459,7 +2461,7 @@ fn solve_line_root(
     };
     let mut root = newton(start, &at, &inverse_of_columns3)?;
     // (a start carried from a distant piece that leads nowhere is no start to carry on either)
-    if let (Some(y), true) = (root, carried.is_some()) {
+    if let (Some(y), true) = (root, near && carried.is_some()) {
         if !meets(y)? {
             root = None;
         }
@@ -2474,7 +2476,7 @@ fn solve_line_root(
     // converge to a far crossing (on an open net, one of its extension). When `|tau|` jumps far
     // past the carried root's, also try Newton from the nearest point on the net and keep the
     // nearer crossing.
-    if let (Some([_, _, tau_g]), Some([_, _, tau_r])) = (carried, root) {
+    if let (Some([_, _, tau_g]), Some([_, _, tau_r])) = (carried.filter(|_| near), root) {
         if tau_r.abs() > tau_g.abs() * 2.0 + 1e-3 {
             let near_uv = if net.offset.is_some() {
                 net.foot(mx0, None)?.map(|[a, b]| (a, b))
@@ -2528,7 +2530,7 @@ pub(super) fn line_meets(
 ) -> Result<Option<Ivl>> {
     let (x0, u) = line;
     let (mx0, mu) = mid;
-    let Some((root, c)) = solve_line_root(net, mx0, mu, guess)? else {
+    let Some((root, c)) = solve_line_root(net, mx0, mu, guess, net.is_closed())? else {
         return Ok(None);
     };
     let value = |y: [Ivl; 3]| -> Result<Option<[Ivl; 3]>> {
@@ -2565,7 +2567,7 @@ pub(super) fn line_meets_piece(
     guess: &Cell<Option<[f64; 3]>>,
 ) -> Result<Option<(Ivl, Option<Ivl>)>> {
     let (mx0, mu) = (piece.mid_x0, piece.mid_u);
-    let Some((root, c)) = solve_line_root(net, mx0, mu, guess)? else {
+    let Some((root, c)) = solve_line_root(net, mx0, mu, guess, true)? else {
         return Ok(None);
     };
     let [a_m, b_m, tau_m] = root;

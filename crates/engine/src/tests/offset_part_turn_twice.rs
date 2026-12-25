@@ -141,3 +141,23 @@ fn a_second_move_never_cuts_a_small_lip_off() {
         }
     }
 }
+
+/// The same with the wall moved after the end: the end's plane meets the wall's circle, now 0.3 mm
+/// wider, on both sides of the lip. The lip stays, or the move is refused. The volume is half the turn
+/// times the integral of the radius squared round that circle from the bottom to the end, both on the
+/// inside of their lips; cut off at the far side of the upper one it would be 3394.925.
+#[test]
+fn a_leaning_wall_moved_after_the_end_keeps_its_lip() {
+    let turn = 219.17_f64;
+    let half = turn * std::f64::consts::PI / 360.0;
+    let at = |r: f64, z: f64| json!([r * cad_geom::det::cos(half), r * cad_geom::det::sin(half), z]);
+    let mut s = revolved([11.16, 15.879, 10.623, 7.681], turn);
+    run(&mut s, "solid.transform_face", json!({"face": at(3.0, 0.0), "translate": [0, 0, 0.5346]}));
+    match s.execute("solid.offset_face", &json!({"faces": [at(15.879, 3.8405)], "distance": 0.3})) {
+        Ok(_) => {
+            let volume = volume(&mut s);
+            assert!((volume - 3542.5896).abs() < 1e-2, "{volume}");
+        }
+        Err(e) => assert!(e.to_string().contains("one move in place of several"), "{e}"),
+    }
+}
