@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 mod airfoil;
+pub mod at_work;
 pub mod blend;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[allow(dead_code)]
@@ -193,6 +194,7 @@ pub use airfoil::read_airfoil;
 pub use dxf::DxfReadProfile;
 pub use dxf::DxfWriteOptions;
 pub use dxf::dxf_text_from_bytes;
+pub use dxf::dxf_unit_note;
 pub use dxf::read_dxf;
 pub use dxf::read_dxf_counting;
 pub use dxf::read_dxf_file;
