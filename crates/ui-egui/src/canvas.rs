@@ -12,12 +12,13 @@ use cad_values::{Vec2, Vec3};
 use egui::{Color32, Pos2, Stroke, vec2};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
+use solidcraft_engine::doc::tolerance::DIAMETER_SIGN;
 use solidcraft_engine::doc::{ObjectEnd, PatternDistance};
 use solidcraft_engine::geom::Mesh;
 use solidcraft_engine::geom::prelude::*;
 
 use crate::SolveApp;
-use crate::dialogs::{Dialog, Kind};
+use crate::dialogs::{Dialog, Kind, Shown};
 use crate::viewport::{Proj, projected_polygon};
 use solidcraft_theme::Tokens;
 
@@ -4085,21 +4086,24 @@ fn drag_label(ui: &mut egui::Ui, labels: &mut MeasureLabels, i: usize, rect: egu
 
 /// `rect` moved by a dragged label's `offset`, kept inside the view so it can be dragged back.
 fn moved_label(proj: &Proj, rect: egui::Rect, offset: egui::Vec2) -> egui::Rect {
-    if offset == egui::Vec2::ZERO {
-        return rect;
-    }
+    if offset == egui::Vec2::ZERO { rect } else { label_in_view(proj, rect.translate(offset)) }
+}
+
+/// The label `moved`, pushed back inside the view where it left it.
+fn label_in_view(proj: &Proj, moved: egui::Rect) -> egui::Rect {
     let bounds = proj.rect.shrink(4.0);
-    let moved = rect.translate(offset);
     let min = egui::pos2(
-        moved.left().clamp(bounds.left(), (bounds.right() - rect.width()).max(bounds.left())),
-        moved.top().clamp(bounds.top(), (bounds.bottom() - rect.height()).max(bounds.top())),
+        moved.left().clamp(bounds.left(), (bounds.right() - moved.width()).max(bounds.left())),
+        moved.top().clamp(bounds.top(), (bounds.bottom() - moved.height()).max(bounds.top())),
     );
-    egui::Rect::from_min_size(min, rect.size())
+    egui::Rect::from_min_size(min, moved.size())
 }
 
 /// The measured distance: a line between the ends of the shown measure (the centres for
-/// centre to centre, the closest or farthest points) with its length. Its labels can be dragged
-/// away from the part; a moved one keeps a leader to what it measures.
+/// centre to centre, the closest or farthest points) with its length. A single circle's chosen
+/// size is drawn the same way (#37719): its diameter across it, its radius from the centre to the
+/// rim, the label past the rim. The labels can be dragged away from the part; a moved one keeps a
+/// leader to what it measures.
 fn measure_line(
     app: &SolveApp,
     ui: &mut egui::Ui,
@@ -4115,7 +4119,8 @@ fn measure_line(
         measure_spacing(app, ui, painter, proj, sp, labels, dual);
         return;
     }
-    let Some((_, d, a, b)) = crate::dialogs::shown_distance(r, show) else { return };
+    let circle = crate::dialogs::shown_circle(r, show);
+    let Some((which, d, a, b)) = circle.or_else(|| crate::dialogs::shown_distance(r, show)) else { return };
     if !a.is_finite() || !b.is_finite() || !d.is_finite() {
         return;
     }
@@ -4127,21 +4132,40 @@ fn measure_line(
     for s in [sa, sb] {
         measure_end(painter, s);
     }
-    let mid = sa + (sb - sa) * 0.5;
+    let sign = match which {
+        Shown::Diameter => DIAMETER_SIGN,
+        Shown::Radius => "R",
+        Shown::Centre | Shown::Min | Shown::Max => "",
+    };
     let galley = painter.layout_no_wrap(
-        crate::prefs::show_measure(app, d, 1, dual),
+        format!("{sign}{}", crate::prefs::show_measure(app, d, 1, dual)),
         egui::FontId::proportional(solidcraft_theme::Tokens::get().font_label),
         t.text,
     );
-    let own = egui::Rect::from_min_size(mid + vec2(10.0, -14.0), galley.size() + vec2(10.0, 6.0));
-    let rect = moved_label(proj, own, labels.offset(0));
-    pick_numbers(painter, sa, sb, rect);
+    let size = galley.size() + vec2(10.0, 6.0);
+    let along = sb - sa;
+    // Where the label belongs, and its own place there: beside the middle of a distance, past the
+    // rim of a circle, which stays clear.
+    let (at, own) = if circle.is_some() {
+        let out = vec2(along.x.signum(), along.y.signum());
+        (sb, egui::Rect::from_center_size(sb + out * (size * 0.5 + vec2(6.0, 6.0)), size))
+    } else {
+        let mid = sa + along * 0.5;
+        (mid, egui::Rect::from_min_size(mid + vec2(10.0, -14.0), size))
+    };
+    let mut rect = moved_label(proj, own, labels.offset(0));
+    if circle.is_some() {
+        // Close up, the rim can be near the view's edge or past it.
+        rect = label_in_view(proj, rect);
+    } else {
+        pick_numbers(painter, sa, sb, rect);
+    }
     crate::scenario::publish_target("measure:label", rect);
-    if app.preferences.measure_axis_distances {
+    if circle.is_none() && app.preferences.measure_axis_distances {
         measure_components(app, ui, painter, proj, a, b, rect, labels, dual);
     }
     if rect != own {
-        painter.line_segment([mid, rect.clamp(mid)], Stroke::new(1.0, t.manipulator));
+        painter.line_segment([at, rect.clamp(at)], Stroke::new(1.0, t.manipulator));
     }
     painter.rect(rect, t.radius_sm.saturating_sub(1), t.overlay, t.control_border_stroke(t.border), egui::StrokeKind::Inside);
     painter.galley(rect.min + vec2(5.0, 3.0), galley, t.text);
