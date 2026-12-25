@@ -786,6 +786,29 @@ impl NurbsSurface {
         net.len() == self.ctrl.len() && crate::form_fill::net_doubles_back(&net, self.count[0])
     }
 
+    /// The sharpest curvature (one over the least radius) of the surface at the middles and near the
+    /// ends of its spans; where it has no normal it has none.
+    pub fn sharpest_curvature(&self) -> f64 {
+        use cad_geom::vec_geom::Vec3Geom as _;
+        let eval = nurbs_surface(self);
+        let domain = self.domain();
+        let at = |d: usize| -> Vec<f64> {
+            let [low, high] = domain[d];
+            let inside = |w: &&[f64]| w[0] < w[1] && w[0] >= low && w[1] <= high;
+            self.knots[d].windows(2).filter(inside).flat_map(|w| [0.05, 0.5, 0.95].map(|x| w[0] + x * (w[1] - w[0]))).collect()
+        };
+        let (us, vs) = (at(0), at(1));
+        let sharpest = |u: f64, v: f64| -> Option<f64> {
+            let jet = eval.jet(u, v)?;
+            let a = jet.du.normalized()?;
+            let b = jet.normal()?.cross(a);
+            let (aa, ab, bb) = (jet.curvature(a, a)?, jet.curvature(a, b)?, jet.curvature(b, b)?);
+            // The larger principal curvature: the mean one and the half difference about it.
+            Some(0.5 * (aa + bb).abs() + (0.25 * (aa - bb) * (aa - bb) + ab * ab).sqrt())
+        };
+        us.iter().flat_map(|u| vs.iter().map(move |v| (*u, *v))).filter_map(|(u, v)| sharpest(u, v)).fold(0.0, f64::max)
+    }
+
     /// The same surface on a net that doesn't double back, where halving its spans (exact knot
     /// insertion, at most [`GENTLER_ROUNDS`] times) gives one: a steep smooth bump on few control
     /// points turns the net at its top by nearly half a turn, and less on the finer nets, which
@@ -929,6 +952,26 @@ fn restrict_row(p: usize, knots: &[f64], ctrl: &[HPoint], range: [f64; 2]) -> Sp
 pub(crate) mod tests {
     use super::*;
     use cad_geom::vec_geom::Vec3Geom as _;
+
+    /// A quarter of a cylinder of radius 4 bends by 1/4 about its axis and not along it; the
+    /// paraboloid `z = x^2 + y^2 / 4` most at its lowest point, the middle of its one span: by 2.
+    #[test]
+    fn the_sharpest_curvature_is_the_larger_principal_one() {
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        let arc = [(4.0, 0.0), (4.0, 4.0), (0.0, 4.0)];
+        let points: Vec<Vec3> = [0.0, 7.0].iter().flat_map(|z| arc.map(|(x, y)| Vec3::new(x, y, *z))).collect();
+        let quarter = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let weights = [1.0, half, 1.0, 1.0, half, 1.0];
+        let cylinder = NurbsSurface::new([2, 1], [quarter.clone(), vec![0.0, 0.0, 1.0, 1.0]], &points, &weights).unwrap();
+        assert!((cylinder.sharpest_curvature() - 0.25).abs() < 1e-12, "{}", cylinder.sharpest_curvature());
+        // x and y from -1 to 1: the net's heights are 1, -1, 1 for a square.
+        let square = [1.0, -1.0, 1.0];
+        let points: Vec<Vec3> = (0..9)
+            .map(|i| Vec3::new((i % 3) as f64 - 1.0, (i / 3) as f64 - 1.0, square[i % 3] + 0.25 * square[i / 3]))
+            .collect();
+        let bowl = NurbsSurface::new([2, 2], [quarter.clone(), quarter], &points, &[1.0; 9]).unwrap();
+        assert!((bowl.sharpest_curvature() - 2.0).abs() < 1e-12, "{}", bowl.sharpest_curvature());
+    }
 
     /// A cubic net of 5 by 5 points a unit apart, its middle one raised by 60: the lines through
     /// it turn there by `180 - 2 atan(1 / 60)` = 178.1 degrees, though the surface is a height

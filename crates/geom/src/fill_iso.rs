@@ -157,6 +157,8 @@ const CURVATURE_KEPT: f64 = 1e-4;
 /// ([`knot_line_turn`]) to stand in for the plain one. Thicken takes a sharper joint for a crease:
 /// walls a hundredth of the hole's size thick were refused at 1.5e-4 and built at 4e-6.
 const JOINT_KEPT: f64 = 1e-5;
+/// How much more sharply than the plain fill it may bend where it bends most.
+const BEND_KEPT: f64 = 1.001;
 
 /// What the fairing of a fill is weighed by, and how exactly its points are solved for.
 #[derive(Clone, Copy, PartialEq)]
@@ -1687,7 +1689,7 @@ pub fn iso_fill(
     let rounding = std::cell::Cell::new(0.0);
     // The largest jump in curvature across the edge of the last fill made.
     let curvature = std::cell::Cell::new(0.0);
-    // How far the last fill made another way turns across its own knot lines.
+    // How far the last fill made, where rounding matters, turns across its own knot lines.
     let turn = std::cell::Cell::new(0.0);
     let mut attempt = |smooth: bool, align: bool, heavier: f64, weigh: Weigh| -> SplineResult<IsoFill> {
         only_folds.set(false);
@@ -1727,11 +1729,11 @@ pub fn iso_fill(
             let must = !folded && report.point_deviation <= spec.tol && along.angle.iter().all(|a| *a <= spec.angle_tol);
             let refine = refinable(&spans, wanted, shared, quilt.unknowns);
             if !wanted.iter().any(|w| *w) || (must && !refine) {
-                if weigh != Weigh::Sum {
-                    turn.set(knot_line_turn(&quilt, spec.angle_tol)?);
-                }
                 curvature.set(along.jumps.iter().filter_map(|j| j.get(2)).copied().fold(0.0, f64::max));
                 let quilt = crowned(quilt, &stations, spec.crown, size, spec.angle_tol)?;
+                if weigh != Weigh::Sum || rounding.get() > ROUNDED {
+                    turn.set(knot_line_turn(&quilt, spec.angle_tol)?);
+                }
                 let refine = refinable(&spans, [true; 2], shared, quilt.unknowns);
                 let report = if spec.crown == 0.0 {
                     report
@@ -1781,14 +1783,32 @@ pub fn iso_fill(
         }
         // On an edge with narrow spans the fairing's plain weight leaves the points of the others to
         // rounding, and the fill wrinkles without being refused (#38491).
+        // One made that way must be as good to Thicken as the plain one it stands in for: its joints
+        // as near tangent, and nowhere bent more sharply.
+        let sharpest = |fill: &IsoFill| fill.patches.iter().map(|p| p.surface.sharpest_curvature()).fold(0.0, f64::max);
+        let plain = first.as_ref().ok().map(|fill| (turn.get(), sharpest(fill)));
+        let mut spare: Option<(f64, IsoFill)> = None;
         for weigh in Weigh::others(order) {
-            if let Ok(made) = attempt(smooth, false, 1.0, *weigh)
-                && (refused || (curvature.get() <= CURVATURE_KEPT && turn.get() <= JOINT_KEPT))
-            {
-                return (Ok(made), false);
+            let Ok(made) = attempt(smooth, false, 1.0, *weigh) else { continue };
+            let turned = turn.get();
+            match plain {
+                Some((joint, bend)) => {
+                    if curvature.get() <= CURVATURE_KEPT && turned <= joint.max(JOINT_KEPT) && sharpest(&made) <= bend * BEND_KEPT {
+                        return (Ok(made), false);
+                    }
+                }
+                None if turned <= JOINT_KEPT => return (Ok(made), false),
+                None => {
+                    if spare.as_ref().is_none_or(|(least, _)| turned < *least) {
+                        spare = Some((turned, made));
+                    }
+                }
             }
         }
-        (first, folds_only)
+        match spare {
+            Some((_, made)) => (Ok(made), false),
+            None => (first, folds_only),
+        }
     };
     if spec.crown != 0.0
         && order > 0
