@@ -139,6 +139,7 @@ mod resize;
 mod rim_cone;
 mod room;
 mod round_into_wall;
+mod sized_cut;
 mod taken_whole;
 mod wall_carried_down;
 pub use band_features::BandFeatureKind;
@@ -12097,11 +12098,29 @@ fn chamfer_sides_impl(
     in_turn: InTurn,
 ) -> Result<()> {
     let equal = matches!(second, ChamferSecond::Distance(d) if d == distance);
-    match or_refused_at_the_wall(|| {
-        chamfer_sides_by_executives(
-            body, order, edges, along, distance, second, contract, in_turn,
-        )
-    }) {
+    let executives = || {
+        or_refused_at_the_wall(|| {
+            chamfer_sides_by_executives(
+                body, order, edges, along, distance, second, contract, in_turn,
+            )
+        })
+    };
+    // (not upstream) beside a round face, at the size asked wherever it fits
+    let sized = in_turn == InTurn::No && size_ok(distance);
+    let made = if sized {
+        let asked = sized_cut::Asked {
+            body,
+            order,
+            edges,
+            along,
+            size: side_size(distance, second),
+            contract,
+        };
+        sized_cut::at_the_size_asked(asked, executives)
+    } else {
+        executives()
+    };
+    match made {
         Err(refused) if equal && in_turn == InTurn::No => {
             let each = vec![distance; edges.len()];
             cut_where_refused(body, order, edges, &each, contract, None, true, refused).map(|_| ())
@@ -12271,6 +12290,14 @@ fn held_or_one_offset<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result
     }
 }
 
+/// The kernel's size of a chamfer of `distance` along its first face and `second`.
+fn side_size(distance: f64, second: ChamferSecond) -> ChamferSize {
+    match second {
+        ChamferSecond::Distance(d) => ChamferSize::Distances([distance, d]),
+        ChamferSecond::Angle(angle) => ChamferSize::DistanceAngle { distance, angle },
+    }
+}
+
 /// [`chamfer_sides_impl`]'s one attempt.
 #[allow(clippy::too_many_arguments)]
 fn chamfer_sides_once(
@@ -12336,10 +12363,7 @@ fn chamfer_sides_once(
         }
         Ok(None) | Err(_) => {}
     }
-    let size = match second {
-        ChamferSecond::Distance(d) => ChamferSize::Distances([distance, d]),
-        ChamferSecond::Angle(angle) => ChamferSize::DistanceAngle { distance, angle },
-    };
+    let size = side_size(distance, second);
     let sized = (distance, second, size);
     let run = |length| chamfer_sides_session(body, order, edges, along, sized, contract, length);
     let reaches = vec![size.right_wedge_reach(); edges.len()];
