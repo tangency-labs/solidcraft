@@ -1076,6 +1076,9 @@ fn polygon_through(points: &[Point2]) -> Loop2 {
     }
 }
 
+/// The line through two points.
+type Line = (Point2, Point2);
+
 /// The outer loop `sides` of a face (the points along each edge, without its end), as a polygon with
 /// what a hole bites out of a straight side put back: curved edges between two pieces of one line,
 /// within `tol`, are that line. A countersink that opens over the end of a wall is a hole in the wall
@@ -1084,13 +1087,13 @@ fn polygon_through(points: &[Point2]) -> Loop2 {
 fn without_bites(sides: &[Vec<Point2>], tol: f64) -> Loop2 {
     let starts = || sides.iter().filter_map(|s| s.first().copied());
     let ends = starts().skip(1).chain(starts().take(1));
-    let off = |(a, b): (Point2, Point2), p: Point2| {
+    let off = |(a, b): Line, p: Point2| {
         let (x, y) = (b.x - a.x, b.y - a.y);
         let long = crate::math::det::hypot(x, y);
         (((p.x - a.x) * y - (p.y - a.y) * x) / long).abs() <= tol
     };
     // each edge with the line of its ends where it is straight
-    let edges: Vec<(&Vec<Point2>, Option<(Point2, Point2)>)> = sides
+    let edges: Vec<(&Vec<Point2>, Option<Line>)> = sides
         .iter()
         .filter(|s| !s.is_empty())
         .zip(starts().zip(ends))
@@ -1099,8 +1102,8 @@ fn without_bites(sides: &[Vec<Point2>], tol: f64) -> Loop2 {
     let Some(first) = edges.iter().position(|(_, line)| line.is_some()) else {
         return polygon_through(&sides.concat());
     };
-    let along = |(a, b): (Point2, Point2)| (b.x - a.x, b.y - a.y);
-    let one_line = |a: (Point2, Point2), b: (Point2, Point2)| {
+    let along = |(a, b): Line| (b.x - a.x, b.y - a.y);
+    let one_line = |a: Line, b: Line| {
         let ((ax, ay), (bx, by)) = (along(a), along(b));
         let (long, short) = if ax * ax + ay * ay >= bx * bx + by * by {
             (a, b)
