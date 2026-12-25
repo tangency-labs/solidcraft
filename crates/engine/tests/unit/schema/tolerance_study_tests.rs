@@ -57,15 +57,23 @@ fn an_unknown_field_is_refused_in_every_mode() {
     }
 }
 
-/// A field that is missing is named with its place in every mode: with the check off, only the command
-/// itself can say it.
+/// What cannot be read is named with its place in every mode. A missing field is reworded for every
+/// command; a field or a kind of limits that is not known has only what this one says.
 #[test]
-fn a_missing_field_is_named_with_its_place_in_every_mode() {
-    let mut p = request(&json!("exact"), &json!({"lower": "0 mm"}));
-    p["definition"]["variables"][1].as_object_mut().unwrap().remove("limits");
-    for level in ParamCheck::ALL {
-        let e = session_at(level).execute("tolerance.study.evaluate", &p).unwrap_err().to_string();
-        assert_eq!(e, "invalid parameters for `tolerance.study.evaluate`: `definition.variables[1].limits` is required", "{level:?}");
+fn what_cannot_be_read_is_named_with_its_place_in_every_mode() {
+    let base = request(&json!("exact"), &json!({"lower": "0 mm"}));
+    let no_limits = json!({"id": "pin", "nominal": {"expression": "10 mm"}});
+    for (pointer, value, place) in [
+        ("/definition/variables/1", no_limits, "`definition.variables[1].limits` is required"),
+        ("/definition/variables/1/limits", json!({"tolerance": "0.1 mm"}), "`definition.variables[1].limits"),
+        ("/definition/measures/0/requirement", json!({"lower": "0 mm", "maximum": "1 mm"}), "`definition.measures[0].requirement"),
+    ] {
+        let mut p = base.clone();
+        *p.pointer_mut(pointer).unwrap() = value;
+        for level in ParamCheck::ALL {
+            let e = session_at(level).execute("tolerance.study.evaluate", &p).unwrap_err().to_string();
+            assert!(e.contains(place), "{level:?}, {pointer}: {e}");
+        }
     }
 }
 
