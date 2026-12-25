@@ -171,6 +171,9 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: third-party-licences
+          path: target/licences
+      - name: This release's licence list
+        run: cp target/licences/THIRD-PARTY-LICENSES.txt THIRD-PARTY-LICENSES.txt
       - name: Install packaging tools
         run: |
           sudo apt-get update
@@ -407,6 +410,9 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: third-party-licences
+          path: target/licences
+      - name: This release's licence list
+        run: cp target/licences/THIRD-PARTY-LICENSES.txt THIRD-PARTY-LICENSES.txt
       - id: size
         name: Size the VM to the runner
         # All but 2 CPUs and 4 GB for the VM; about 3 GB of VM memory per build job (4 jobs in
@@ -488,6 +494,9 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: third-party-licences
+          path: target/licences
+      - name: This release's licence list
+        run: cp target/licences/THIRD-PARTY-LICENSES.txt THIRD-PARTY-LICENSES.txt
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           targets: ${{ matrix.target }}
@@ -529,6 +538,9 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: third-party-licences
+          path: target/licences
+      - name: This release's licence list
+        run: cp target/licences/THIRD-PARTY-LICENSES.txt THIRD-PARTY-LICENSES.txt
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: matrix.arch != 'x86_64'
         with:
@@ -610,6 +622,9 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: third-party-licences
+          path: target/licences
+      - name: This release's licence list
+        run: cp target/licences/THIRD-PARTY-LICENSES.txt THIRD-PARTY-LICENSES.txt
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           targets: ${{ matrix.target }}
@@ -745,6 +760,9 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: third-party-licences
+          path: target/licences
+      - name: This release's licence list
+        run: cp target/licences/THIRD-PARTY-LICENSES.txt THIRD-PARTY-LICENSES.txt
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           targets: wasm32-unknown-unknown
