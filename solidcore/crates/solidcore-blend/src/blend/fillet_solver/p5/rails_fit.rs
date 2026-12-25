@@ -64,7 +64,7 @@ use crate::math::Point3;
 use crate::math::BIG_DOUBLE;
 use crate::topology::edgeuse::p2 as eu2;
 use crate::topology::face::p4 as face_p4;
-use crate::topology::{edge, edgeuse::p1 as eu, Brep, EdgeId, FaceId, VertexId};
+use crate::topology::{edge, edgeuse::p1 as eu, vertex, Brep, EdgeId, FaceId, VertexId};
 
 /// What [`FilletSolver::rails_fit_their_faces_judged_with_ops`] finds of a solver's rails
 /// (the fork's `RailsFitTheirFaces(rbFit, rbRollsOver, rbIntoMaterial)`).
@@ -615,6 +615,31 @@ fn run_on_edges(
     Ok(found)
 }
 
+/// [`side_run`] as far as only seams split it: the pieces of `side` from `from`, each with its far
+/// end, up to the first vertex where no seam ends. The corner at the filleted edge's end carries a
+/// rail on across a seam's vertex alone
+/// ([`crate::blend::blend_corner::end::side_edgeuse_across_seam_vertex`]). At any other vertex on
+/// the side (where a round that was taken off had ended, solidcraft#40020) it refuses the rail as
+/// past the side's end, so a rail across the piece beyond that vertex is not past the end.
+///
+/// # Errors
+/// Those of the topology lookups.
+fn side_across_seams(
+    target: &Brep,
+    side: EdgeId,
+    from: VertexId,
+) -> Result<Vec<(EdgeId, VertexId)>> {
+    let mut run = side_run(target, side, from)?;
+    for i in 0..run.len() {
+        let Some(&(_, far)) = run.get(i) else { break };
+        if vertex::seam_edge(target, far)?.is_none() {
+            run.truncate(i + 1);
+            break;
+        }
+    }
+    Ok(run)
+}
+
 /// The ends of the filleted edge (0 its start vertex, 1 its end vertex) whose side edge in
 /// `face`'s loop (the edge before or after the filleted edge there) the rail crosses at
 /// `at`, across it or through one of its vertices: none where `at` is on no side edge, both
@@ -622,8 +647,8 @@ fn run_on_edges(
 ///
 /// A side edge can be split where the face across it has its seam (a rib's top against a round
 /// boss, the boss's seam in that arc, solidcraft#36240). The edges it runs on into between the
-/// same two faces ([`side_run`]) are the one side: across any of them the rail leaves past the
-/// end as it does across the first.
+/// same two faces, each across the end of a seam ([`side_across_seams`]), are the one side:
+/// across any of them the rail leaves past the end as it does across the first.
 ///
 /// Where the End at an end found the rail's end past its side edge, on the edge across which the
 /// end face runs on (`run_on`, [`run_on_edges`]), that edge is the end's as its side edge is: the
@@ -671,7 +696,7 @@ fn side_edge_ends(
             else {
                 continue;
             };
-            let run = side_run(target, side, from)?;
+            let run = side_across_seams(target, side, from)?;
             let on_side = |v: VertexId| v == from || run.iter().any(|&(_, far)| far == v);
             let crosses = leave_edge.is_some_and(|e| run.iter().any(|&(r, _)| r == e))
                 || leave_vertex.is_some_and(on_side);
