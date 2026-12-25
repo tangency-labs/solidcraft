@@ -1656,11 +1656,11 @@ fn start(app: &mut SolveApp) {
     if insert {
         scratch.selection = app.session.selection.clone();
     }
-    // An agent's insert answers with the parts SMLib's check finds need repair, as its other
+    // An agent's insert or open answers with SMLib's check of the parts ended, as its other
     // requests answer with every feature checked (`control::agent_background_checks`); the
-    // window's own insert shows at the speed of the read.
-    if insert && request.reply.is_some() && !crate::control::agent_background_checks() {
-        scratch.set_answers_import_checks(true);
+    // window's own shows at the speed of the read.
+    if insert || request.kind == Kind::Open {
+        scratch.set_answers_import_checks(request.reply.is_some() && !crate::control::agent_background_checks());
     }
     // An open shows the design at the speed of the read, an agent's too: the window shows what the
     // check found when it ends (`timeline::tick_import_checks`).
