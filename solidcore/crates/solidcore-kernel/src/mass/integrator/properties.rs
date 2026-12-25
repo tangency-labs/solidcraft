@@ -1230,7 +1230,7 @@ fn trim_integrand(
         } else if iso.rough {
             let ab = (v0, v1);
             let (accuracy, scale) = (iso.accuracy, iso.scale);
-            kronrod_integrate_with(KRONROD5, k, ab, accuracy, scale, dy, &mut integrand)?;
+            kronrod_integrate_with(&[KRONROD5], k, ab, accuracy, scale, dy, &mut integrand)?;
         } else {
             kronrod15_integrate(k, v0, v1, iso.accuracy, iso.scale, dy, &mut integrand)?;
         }
@@ -1309,19 +1309,30 @@ const GAUSS2_WEIGHTS: [f64; 3] = [0.0, 1.0, 0.0];
 /// A Gauss-Kronrod rule as [`kronrod_integrate_with`] takes it: its nodes on `[0, 1]` (the
 /// first `0`, each other one used at `±x`), their Kronrod weights and their Gauss weights.
 type KronrodRule = (&'static [f64], &'static [f64], &'static [f64]);
+/// The 7-point rule ([`KRONROD_NODES`]).
+const KRONROD7: KronrodRule = (&KRONROD_NODES, &KRONROD_WEIGHTS, &GAUSS_WEIGHTS);
+/// The 15-point rule ([`KRONROD15_NODES`]).
+const KRONROD15: KronrodRule = (&KRONROD15_NODES, &KRONROD15_WEIGHTS, &GAUSS7_WEIGHTS);
+/// [`kronrod_integrate`]'s rules: the 7-point one, which one piece of most integrands meets
+/// the accuracy with, and the 15-point one where it does not. Round a sphere's quarter turn
+/// the 7-point rule's estimate, the error of its 3-point Gauss value, needs hundreds of
+/// pieces at a billionth; the 7-point Gauss value's is as small on one.
+const KRONROD7_THEN_15: [KronrodRule; 2] = [KRONROD7, KRONROD15];
 /// The deepest bisection of [`kronrod_integrate`]: a piece `2^-48` of the range.
 const KRONROD_MAX_DEPTH: u32 = 48;
 /// The most pieces [`kronrod_integrate`] evaluates over one range.
 const KRONROD_MAX_PIECES: u32 = 100_000;
 
 /// Not upstream (#14460): the integral of `integrand` (writing `dy` at `x`) from `a` to `b`
-/// into `y`, by adaptive 7-point Gauss-Kronrod quadrature. Each piece's error is taken as
-/// the difference of its Kronrod and embedded Gauss values, the error of the Gauss value:
-/// the Kronrod value returned is exact on polynomials of degree 10 where the Gauss value
-/// is on degree 5, so on a smooth integrand its own error is far below that estimate. A
+/// into `y`, by adaptive Gauss-Kronrod quadrature with 7 points a piece, or 15 where 7 fall
+/// short ([`KRONROD7_THEN_15`]). Each piece's error is taken as the difference of its Kronrod
+/// and embedded Gauss values, the error of the Gauss value: the 7-point Kronrod value is
+/// exact on polynomials of degree 10 where its Gauss value is on degree 5 (the 15-point ones
+/// on degrees 22 and 13), so on a smooth integrand its own error is far below that estimate. A
 /// piece is accepted when, per component, the estimate is within `accuracy` of the larger
 /// of the piece's value and the component's error `scale` (as upstream's Runge-Kutta steps
-/// are held to their values or that scale); otherwise it is halved.
+/// are held to their values or that scale); otherwise it is taken by the 15-point rule, and
+/// halved where that falls short too.
 /// The pieces are summed left to right. No node is an end of the range, so an integrand
 /// smooth inside `(a, b)` is never read on the far side of a knot at either end.
 /// Each rule is summed about the centre node's value `c`, as `2 c + sum w_i (f_i - c)`
@@ -1348,15 +1359,7 @@ fn kronrod_integrate<F>(
 where
     F: FnMut(f64, &mut [f64]) -> Result<()>,
 {
-    kronrod_integrate_with(
-        (&KRONROD_NODES, &KRONROD_WEIGHTS, &GAUSS_WEIGHTS),
-        k,
-        (a, b),
-        accuracy,
-        scale,
-        y,
-        integrand,
-    )
+    kronrod_integrate_with(&KRONROD7_THEN_15, k, (a, b), accuracy, scale, y, integrand)
 }
 
 /// [`kronrod_integrate`] by the 15-point rule ([`KRONROD15_NODES`]): on a smooth integrand
@@ -1378,20 +1381,12 @@ fn kronrod15_integrate<F>(
 where
     F: FnMut(f64, &mut [f64]) -> Result<()>,
 {
-    kronrod_integrate_with(
-        (&KRONROD15_NODES, &KRONROD15_WEIGHTS, &GAUSS7_WEIGHTS),
-        k,
-        (a, b),
-        accuracy,
-        scale,
-        y,
-        integrand,
-    )
+    kronrod_integrate_with(&[KRONROD15], k, (a, b), accuracy, scale, y, integrand)
 }
 
-/// [`kronrod_integrate`] by `rule`.
+/// [`kronrod_integrate`] by `rules`, as [`kronrod_parts_with`] takes them.
 fn kronrod_integrate_with<F>(
-    rule: KronrodRule,
+    rules: &[KronrodRule],
     k: &Kernel,
     ab: (f64, f64),
     accuracy: f64,
@@ -1403,7 +1398,7 @@ where
     F: FnMut(f64, &mut [f64]) -> Result<()>,
 {
     let n = y.len();
-    kronrod_parts_with(rule, k, ab, accuracy, scale, n, integrand, &mut |part| {
+    kronrod_parts_with(rules, k, ab, accuracy, scale, n, integrand, &mut |part| {
         for (total, part) in y.iter_mut().zip(part) {
             *total += *part;
         }
@@ -1413,8 +1408,12 @@ where
 /// Not upstream: [`kronrod_integrate_with`]'s accepted pieces' integrals (`n` values each),
 /// handed to `accept` one after another, in the order it adds them up: added up in that
 /// order, they are its integral to the bit.
+///
+/// The range is taken by the first of `rules`; a piece that a rule leaves short of the
+/// accuracy is taken again, whole, by the next rule, and halved only once the last rule has
+/// left it short, each half then by that last rule.
 fn kronrod_parts_with<F>(
-    (nodes, kronrod_weights, gauss_weights): KronrodRule,
+    rules: &[KronrodRule],
     k: &Kernel,
     (a, b): (f64, f64),
     accuracy: f64,
@@ -1431,11 +1430,14 @@ where
     let mut gauss = vec![0.0; n];
     let mut dy = vec![0.0; n];
     let mut centre = vec![0.0; n];
-    // the pieces still to integrate, the leftmost last (depth with each)
-    let mut stack = vec![(a, b, 0_u32)];
+    // the pieces still to integrate, the leftmost last (depth and rule with each)
+    let mut stack = vec![(a, b, 0_u32, 0_usize)];
     let mut pieces = 0_u32;
-    while let Some((lo, hi, depth)) = stack.pop() {
+    while let Some((lo, hi, depth, rule)) = stack.pop() {
         k.check_cancelled(OP)?;
+        let &(nodes, kronrod_weights, gauss_weights) = rules
+            .get(rule)
+            .ok_or_else(|| defect("an integration is given no rule"))?;
         pieces += 1;
         if pieces > KRONROD_MAX_PIECES {
             return Err(SolidError::mass(OP_STEP_CONTROL, MassFailure::StepControl));
@@ -1493,11 +1495,15 @@ where
             accept(&kronrod);
             continue;
         }
+        if rule + 1 < rules.len() {
+            stack.push((lo, hi, depth, rule + 1));
+            continue;
+        }
         if depth >= KRONROD_MAX_DEPTH || unsteppable(lo, mid) || unsteppable(mid, hi) {
             return Err(SolidError::mass(OP_STEP_CONTROL, MassFailure::StepControl));
         }
-        stack.push((mid, hi, depth + 1));
-        stack.push((lo, mid, depth + 1));
+        stack.push((mid, hi, depth + 1, rule));
+        stack.push((lo, mid, depth + 1, rule));
     }
     Ok(())
 }
@@ -1880,7 +1886,7 @@ fn integrate_piece(
                 gauss3_integrate(k, (a, b), out, &mut integrand)
             } else if iso.rough {
                 let (accuracy, scale) = (iso.accuracy, iso.scale);
-                kronrod_integrate_with(KRONROD5, k, (a, b), accuracy, scale, out, &mut integrand)
+                kronrod_integrate_with(&[KRONROD5], k, (a, b), accuracy, scale, out, &mut integrand)
             } else {
                 kronrod_integrate(k, a, b, iso.accuracy, iso.scale, out, &mut integrand)
             }
@@ -2560,7 +2566,7 @@ where
     F: FnMut(f64, &mut [f64]) -> Result<()>,
 {
     kronrod_parts_with(
-        (&KRONROD_NODES, &KRONROD_WEIGHTS, &GAUSS_WEIGHTS),
+        &KRONROD7_THEN_15,
         k,
         (a, b),
         accuracy,
@@ -6320,7 +6326,8 @@ mod tests {
                 d[0] = det::powf(x, f64::from(power));
                 Ok(())
             };
-            kronrod_integrate_with(KRONROD5, &k, (0.0, 2.0), accuracy, &[1.0], &mut y, f).unwrap();
+            kronrod_integrate_with(&[KRONROD5], &k, (0.0, 2.0), accuracy, &[1.0], &mut y, f)
+                .unwrap();
             (y[0], reads)
         };
         for (power, accuracy) in [(0, 1e-12), (3, 1e-12), (7, 1.0)] {
@@ -6338,7 +6345,7 @@ mod tests {
             Ok(())
         };
         let turn = (-0.5 * PI, 0.5 * PI);
-        kronrod_integrate_with(KRONROD5, &k, turn, ROUGH_ESTIMATE, &[0.0], &mut y, f).unwrap();
+        kronrod_integrate_with(&[KRONROD5], &k, turn, ROUGH_ESTIMATE, &[0.0], &mut y, f).unwrap();
         assert_eq!(reads, 5);
         assert!((y[0] - 2.0).abs() < 2e-4, "{}", y[0]);
     }
