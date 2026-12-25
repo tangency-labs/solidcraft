@@ -11,6 +11,7 @@
 //! | [`closure_traversal_from_both_sides`] | `ClosureTraversalFromBothSides` (fork tangency-labs/smlib@69c5198, WR-584) |
 //! | [`remove_shell`], [`faceuse_shell_replacement`] | `RemoveShell`, `FaceuseShellReplacement` |
 //! | [`shell_traversal`], `shell_connectivity` (private) | `ShellTraversal`, `sm_ShellConnectivity` |
+//! | `whole_shell_from` (crate) | not upstream: `FaceuseTraversal` ended when it has found all a shell holds |
 //! | `shell_traversal_to_vertices` (crate) | not upstream: `ShellTraversal` ended when the vertices it is asked about are marked |
 //! | [`is_inner_shell`] | `IsInnerShell`, `IsOdd` |
 //! | [`has_lamina_edge`] | `SmFace::HasLaminaEdge` (CO-PORTED, `topology.face_p3`; re-exported there) |
@@ -661,6 +662,56 @@ pub fn closure_traversal_from_both_sides(b: &Brep, start: FaceuseId) -> Result<b
             }
         }
     }
+}
+
+/// Not upstream (solidcraft#35333): the face uses [`faceuse_traversal`] reaches from `start`,
+/// where they are `count` face uses of `shell` and those are all it holds; `None` where the
+/// search ends short of them or meets a face use of another shell, and only the full walk can
+/// tell. It ends as soon as it has found them all, where the walk goes on to read every loop
+/// of each: in a plate with many holes one large face leads to every wall. In the order found,
+/// marking nothing; a missing link on an edge use it does not get to is not reported.
+///
+/// # Errors
+/// Those of [`faceuse_traversal`]'s links.
+pub(crate) fn whole_shell_from(
+    b: &Brep,
+    start: FaceuseId,
+    shell: ShellId,
+    count: usize,
+) -> Result<Option<Vec<FaceuseId>>> {
+    if b.faceuse(start)?.shell != Some(shell) {
+        return Ok(None);
+    }
+    let mut seen = vec![false; b.faceuses().slot_count()];
+    if let Some(slot) = seen.get_mut(start.index() as usize) {
+        *slot = true;
+    }
+    let mut found = vec![start];
+    let mut next = 0;
+    let mut foreign = false;
+    while found.len() < count && !foreign {
+        let Some(&fu) = found.get(next) else {
+            return Ok(None);
+        };
+        next += 1;
+        for &lu in &b.faceuse(fu)?.loopuses {
+            for_each_loopuse_edgeuse(b, lu, |edgeuse| {
+                let radial = link(eu::radial(b, edgeuse)?, NO_RADIAL)?;
+                let neighbor = link(eu::faceuse(b, radial)?, NO_RADIAL_FACEUSE)?;
+                if let Some(slot) = seen.get_mut(neighbor.index() as usize) {
+                    if !std::mem::replace(slot, true) {
+                        foreign |= b.faceuse(neighbor)?.shell != Some(shell);
+                        found.push(neighbor);
+                    }
+                }
+                Ok(found.len() < count && !foreign)
+            })?;
+            if found.len() >= count || foreign {
+                break;
+            }
+        }
+    }
+    Ok((!foreign && found.len() == count).then_some(found))
 }
 
 /// One side of [`closure_traversal_from_both_sides`]: the face uses it reached and has still
@@ -2309,6 +2360,50 @@ mod tests {
             None
         );
     }
+    /// On two boxes joined at a corner (12 faces), from each side of each face, the short search
+    /// finds the 12 face uses the full walk marks; told of a 13th, or with one of them in
+    /// another shell, it leaves the answer to the walk.
+    #[test]
+    fn the_short_search_finds_the_shell_the_full_walk_finds() {
+        use crate::boolean::api_brep::boolean;
+        use crate::geom::a_object::BooleanOperation;
+        use crate::geom::context::ALL_MARKS;
+        use crate::primitive::api_primitives::create_box;
+        let mut k = Kernel::default();
+        let one = create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let two = create_box(&mut k, Vec3::new(5.0, 5.0, 5.0), 10.0, 10.0, 10.0).unwrap();
+        let mut b = boolean(&mut k, one, two, BooleanOperation::Union)
+            .unwrap()
+            .result;
+        let starts: Vec<FaceuseId> = b.faceuses().iter().map(|(id, _)| id).collect();
+        assert_eq!(starts.len(), 24);
+        // the join removed face uses, so the ids left run past their number
+        assert!(b.faceuses().slot_count() > starts.len());
+        for &start in &starts {
+            let shell = b.faceuse(start).unwrap().shell.unwrap();
+            let mut walked = Vec::new();
+            let mut lock =
+                MarkLock::new(std::slice::from_mut(&mut k.context), 0, ALL_MARKS).unwrap();
+            lock.new_mark(std::slice::from_mut(&mut k.context)).unwrap();
+            let (mark, mut marks) = (lock.mark_type(), Marks::default());
+            faceuse_traversal(&k, &b, &mut marks, start, mark, Some(&mut walked)).unwrap();
+            lock.release(std::slice::from_mut(&mut k.context)).unwrap();
+            let mut found = whole_shell_from(&b, start, shell, 12).unwrap().unwrap();
+            assert_eq!(found.first(), Some(&start));
+            walked.sort_unstable();
+            found.sort_unstable();
+            assert_eq!(found, walked);
+            assert_eq!(whole_shell_from(&b, start, shell, 13).unwrap(), None);
+        }
+        let start = starts[0];
+        let shell = b.faceuse(start).unwrap().shell.unwrap();
+        let next = whole_shell_from(&b, start, shell, 12).unwrap().unwrap()[1];
+        let mate = b.faceuse(start).unwrap().mate.unwrap();
+        let other = b.faceuse(mate).unwrap().shell;
+        b.faceuse_mut(next).unwrap().shell = other;
+        assert_eq!(whole_shell_from(&b, start, shell, 11).unwrap(), None);
+    }
+
     use crate::geom::context::MarkType;
     use crate::topology::{Edgeuse, EdgeuseOwner, Vertexuse, VertexuseOwner};
 
