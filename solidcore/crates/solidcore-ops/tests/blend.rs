@@ -43544,6 +43544,103 @@ fn a_round_ends_on_a_step_at_the_vertex_its_tops_smooth_seam_starts_at() {
     }
 }
 
+/// A round that ends on a step at its top's smooth seam, blended again together with an earlier
+/// one that was given another [`Turn`]: refused, the part as it was. The way past the seam takes
+/// one turn for all the edges, and would close the earlier round's inside corner with it.
+#[test]
+fn a_round_ending_on_a_step_at_a_seam_keeps_an_earlier_rounds_turn() {
+    use solidcore_ops::{blend_with_turns, boolean::boolean, BooleanOp, EdgeTurn};
+
+    all_fixes();
+    let lines = |points: &[[f64; 3]]| -> Vec<Curve> {
+        let ends = points.windows(2);
+        ends.map(|p| Curve::Line {
+            start: p[0],
+            end: p[1],
+        })
+        .collect()
+    };
+    let up = |curves: &[Curve], dir: [f64; 3], far: f64| {
+        extrude(curves, dir, far, 0.0, DraftCorner::default(), true).unwrap()
+    };
+    // an inside corner at (-7.336, 9), a step at x = 0, and a top z = 7.361 that falls away
+    // from x = 0 on through 0.4 rad of an arc of radius 3 and a ramp
+    let (inner, top) = (-7.336, 7.361);
+    let outline = [
+        [-16.336, 9.0],
+        [inner, 9.0],
+        [inner, 0.0],
+        [0.0, 0.0],
+        [0.03, 0.1],
+        [14.547, 0.1],
+        [14.547, 18.0],
+        [-16.336, 18.0],
+        [-16.336, 9.0],
+    ];
+    let pad = up(
+        &lines(&outline.map(|[x, y]| [x, y, 0.0])),
+        [0.0, 0.0, 1.0],
+        10.0,
+    );
+    let (s, c) = (det::sin(0.4), det::cos(0.4));
+    let side = |x: f64, z: f64| [x, -1.0, z];
+    let foot = [3.0 * s, top - 3.0 + 3.0 * c];
+    let mut section = lines(&[
+        side(foot[0], foot[1]),
+        side(16.0, foot[1] - (16.0 - foot[0]) * s / c),
+        side(16.0, 12.0),
+        side(-17.0, 12.0),
+        side(-17.0, top),
+        side(0.0, top),
+    ]);
+    section.push(Curve::Arc {
+        center: side(0.0, top - 3.0),
+        axis: [0.0, 1.0, 0.0],
+        reference: [0.0, 0.0, 1.0],
+        radius: 3.0,
+        start: 0.0,
+        end: 0.4,
+    });
+    let above = up(&section, [0.0, 1.0, 0.0], 20.0);
+    let part = boolean(pad, above, BooleanOp::Subtract).unwrap().unwrap();
+    let before = volume(&part);
+    let edges = [
+        [inner, 4.5, top],
+        [-11.836, 9.0, top],
+        [inner, 0.0, top / 2.0],
+        [inner / 2.0, 0.0, top],
+    ]
+    .map(|p| nearest_edge(&part, p));
+    let options = BlendOptions {
+        turn: Turn::MitreFirst,
+        ..BlendOptions::default()
+    };
+    let turned = |turns: &[EdgeTurn]| {
+        let b = part.copy().unwrap();
+        let made = blend_with_turns(
+            &b,
+            Blend::Round,
+            &edges,
+            &[1.0; 4],
+            turns,
+            &[],
+            Corners::Filled,
+            options,
+        );
+        (made, b)
+    };
+    // one turn for all of them: built
+    let (made, b) = turned(&[]);
+    made.unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    // the first three from the earlier round, swept where they can be
+    let [earlier, later] =
+        [(Turn::Auto, 0), (Turn::MitreFirst, 1)].map(|(turn, group)| EdgeTurn { turn, group });
+    let (made, b) = turned(&[earlier, earlier, earlier, later]);
+    assert!(made.is_err(), "took {}", before - volume(&b));
+    assert!(rel(volume(&b), before) < 1e-12);
+}
+
 /// A concave round along a short straight edge between orthogonal planes whose ends meet
 /// concentric circular rims (`R_in = 20`, `R_out = 25`): for `r > sqrt(25^2 - 20^2) = 15`,
 /// the rail on the planar annulus lies strictly past the inner end of the blended edge
