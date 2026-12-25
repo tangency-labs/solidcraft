@@ -353,16 +353,17 @@ fn a_loop_round_a_ring_is_cut_along_its_top_only() {
 
 /// Four curves on the front of a cylinder of radius 40 and height 100, two rulings and two arcs
 /// about its axis, that close end to end, given in no order and one of them backwards: joined they
-/// cut one patch out of the side, 40 · 2 asin(24/40) · 60 mm², and leave the rest in one piece. Each
-/// on its own, run on past its ends, they cut the side into a grid (#37971).
+/// cut one patch out of the side, 40 · 2 asin(11.2/40) · 60 mm², and leave the rest in one piece. Each
+/// on its own, run on past its ends, they cut the side into a grid (#37971). The side's seam lies
+/// 35° round from +X, clear of the patch: a loop over it leaves the patch in two pieces.
 #[test]
 fn four_curves_that_close_end_to_end_cut_one_patch() {
     let b = cylinder(Vec3::ZERO, Vec3::Z, 40.0, 100.0).unwrap();
     let side = b.face_within(Vec3::new(40.0, 0.0, 50.0), 1e-6).unwrap().unwrap();
-    let turn = 2.0 * 0.6f64.det_asin();
-    let arc = |z: f64| vec![PathSeg::Arc { a: Vec3::new(32.0, -24.0, z), center: Vec3::new(0.0, 0.0, z), axis: Vec3::Z, angle: turn }];
-    let ruling = |y: f64| vec![PathSeg::Line { a: Vec3::new(32.0, y, 20.0), b: Vec3::new(32.0, y, 80.0) }];
-    let sides = vec![arc(20.0), arc(80.0), ruling(24.0), ruling(-24.0)];
+    let turn = 2.0 * 0.28f64.det_asin();
+    let arc = |z: f64| vec![PathSeg::Arc { a: Vec3::new(38.4, -11.2, z), center: Vec3::new(0.0, 0.0, z), axis: Vec3::Z, angle: turn }];
+    let ruling = |y: f64| vec![PathSeg::Line { a: Vec3::new(38.4, y, 20.0), b: Vec3::new(38.4, y, 80.0) }];
+    let sides = vec![arc(20.0), arc(80.0), ruling(11.2), ruling(-11.2)];
     let count = |tool: &SplitTool| match tool {
         SplitTool::Curves3d { wires } => wires.len(),
         _ => 0,
