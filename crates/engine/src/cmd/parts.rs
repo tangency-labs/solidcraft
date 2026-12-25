@@ -2604,20 +2604,31 @@ const BORE_MM: f64 = 0.005;
 /// thread goes into its hole instead, so a Ø4 hole takes the Ø4 dowel, and so does a tee nut's
 /// barrel: its hole is the barrel's, not its thread's. `None` for a family with no diameter to go
 /// in a hole with (a washer, a bearing), and for a hole no size fits.
-fn size_in_hole(family: &str, hole: f64, thread: Option<&thread_forms::ScrewThread>) -> Option<String> {
+fn size_in_hole(family: &str, hole: f64, screw: Option<(&thread_forms::ScrewThread, bool)>) -> Option<String> {
     let rows = family_sizes(family);
     let barrel = family == "tee_nut";
     let diameter = |row: &Value| row.get(if barrel { "barrel_diameter" } else { "d" }).and_then(Value::as_f64);
     let name = |row: &Value| row.get("size").and_then(Value::as_str).map(str::to_string);
-    let of_diameter = |major: f64| rows.iter().find(|row| diameter(row).is_some_and(|d| (d - major).abs() <= 1e-6)).and_then(name);
-    // The thread the hole's own feature names is what it is tapped with, whatever drill it came
-    // out at (a reamed or class-tuned bore is off the standard drill). It sizes a part with a
-    // thread of its own, of any standard: its sizes have a pitch.
-    let screw = !barrel && rows.iter().any(|row| row.get("pitch").is_some());
-    if let Some(thread) = thread.filter(|_| screw)
-        && let Some(size) = of_diameter(thread.major_diameter)
-    {
-        return Some(size);
+    let near = |a: Option<f64>, b: f64| a.is_some_and(|a| (a - b).abs() <= 1e-6);
+    let of_diameter = |t: &thread_forms::ScrewThread| rows.iter().find(|row| near(diameter(row), t.major_diameter)).and_then(name);
+    // The thread the hole's own feature taps is what it is tapped with, whatever drill it came out
+    // at (a reamed or class-tuned bore is off the standard drill): a part with a thread of its own
+    // takes the size of that thread, its pitch too (1/4-28 UNF, not 1/4-20 UNC), or none; one
+    // without takes the size of its diameter. The bolt a clearance hole was made for (#36051,
+    // `tapped` false) sizes a part with a thread of its own, of any standard, by its diameter.
+    match screw {
+        Some((thread, true)) if screws_into(family) => return of_thread(family, thread),
+        Some((thread, true)) => {
+            if let Some(size) = of_diameter(thread) {
+                return Some(size);
+            }
+        }
+        Some((thread, false)) if screws_into(family) => {
+            if let Some(size) = of_diameter(thread) {
+                return Some(size);
+            }
+        }
+        _ => {}
     }
     if !(hole.is_finite() && hole > 0.0) {
         return None;
@@ -2646,6 +2657,22 @@ fn size_in_hole(family: &str, hole: f64, thread: Option<&thread_forms::ScrewThre
         .and_then(name)
 }
 
+/// Whether `family`'s sizes are threads (they have a pitch), a tee nut's barrel aside: a tapped
+/// hole sizes them by its thread, diameter and pitch.
+fn screws_into(family: &str) -> bool {
+    family != "tee_nut" && family_sizes(family).iter().any(|row| row.get("pitch").is_some())
+}
+
+/// The size of `family` (one that [`screws_into`] a thread) with tapped hole `thread`'s diameter
+/// and pitch (#36051): 1/4-28 UNF, not 1/4-20 UNC. None where the family has no such thread.
+fn of_thread(family: &str, thread: &thread_forms::ScrewThread) -> Option<String> {
+    let near = |a: Option<f64>, b: f64| a.is_some_and(|a| (a - b).abs() <= 1e-6);
+    family_sizes(family)
+        .iter()
+        .find(|row| near(row.get("d").and_then(Value::as_f64), thread.major_diameter) && near(row.get("pitch").and_then(Value::as_f64), thread.pitch))
+        .and_then(|row| row.get("size").and_then(Value::as_str).map(str::to_string))
+}
+
 /// The screw the hole feature that made the picked wall was made for, when one did, and whether it
 /// taps the hole: the thread it taps (the size the wall was made for, whatever drill it came out
 /// at), or a clearance hole's bolt (#36051) while the hole is ISO 273's for it, whatever allowance
@@ -2653,45 +2680,88 @@ fn size_in_hole(family: &str, hole: f64, thread: Option<&thread_forms::ScrewThre
 /// name, which names the feature that made it, the way `inspect.holes` reads a hole's thread.
 fn picked_screw(s: &Session, body: &str, pick: &BorePick) -> Option<(thread_forms::ScrewThread, bool)> {
     let world = s.world_state().ok()?;
-    let (_, face) = picked_wall(world.body(body)?, pick, true)?;
-    face_screw(s, body, face)
+    let (wall, face) = picked_wall(world.body(body)?, pick, true)?;
+    face_screw(s, body, face, 2.0 * wall.radius)
 }
 
-/// [`picked_screw`] of face `face` of placed body `body`.
-fn face_screw(s: &Session, body: &str, face: usize) -> Option<(thread_forms::ScrewThread, bool)> {
+/// [`picked_screw`] of face `face` of placed body `body`, a wall `wall` mm across.
+fn face_screw(s: &Session, body: &str, face: usize, wall: f64) -> Option<(thread_forms::ScrewThread, bool)> {
     let st = s.model.state();
     let placed = s.placed_document();
     let placements = placed.body_frames_with_source(&st);
     let (_, source, _, _, _) = placements.iter().find(|(name, ..)| name == body)?;
     let source_body = st.body(source)?;
-    let name = solidcraft_doc::naming::face_names(source_body).get(face).filter(|n| !n.is_empty()).cloned()?;
-    let name = solidcraft_doc::persistent_name::FaceName::parse(&name).ok()?;
+    let raw = solidcraft_doc::naming::face_names(source_body).get(face).filter(|n| !n.is_empty()).cloned()?;
+    let name = solidcraft_doc::persistent_name::FaceName::parse(&raw).ok()?;
     let feature = s.doc.feature(name.made_by().or_else(|| name.feature())?.0)?;
     let vals = s.doc.param_values().0;
+    // Only while the wall is the one the feature cut there, as wide as it cut it: a bore face as
+    // its bore (or a modelled thread's wall), a counterbore's or countersink's as that recess, the
+    // allowance included. One resized later (a Scale) is sized by its wall, as any plain hole is.
+    let as_cut = |wall: f64| {
+        let Some(drilled) = s.doc.hole_drilled_with(feature, &vals) else { return false };
+        match hole_face_part(&raw, feature.id) {
+            Some(HoleFacePart::Recess { far }) => drilled.is_recess(wall, far),
+            _ => drilled.is_bore(wall),
+        }
+    };
     match &feature.kind {
         solidcraft_doc::FeatureKind::Hole { thread: Some(taps), .. } => {
+            as_cut(wall).then_some(())?;
             solidcraft_doc::read_thread(&s.doc.eval_thread_designation(taps, &vals)).ok().map(|t| (t, true))
         }
-        // Only while the hole is the table's for its bolt and fit: one drilled at a diameter of its
-        // own is sized by that diameter, as any plain hole is.
+        // Only while the hole is the table's for its bolt and fit, and the wall is as the feature
+        // cut it: one drilled at a diameter of its own, or resized later, is sized by its wall.
         solidcraft_doc::FeatureKind::Hole { thread: None, clearance: Some(_), .. } => {
+            as_cut(wall).then_some(())?;
             solidcraft_doc::read_thread(&s.doc.hole_table_bolt(feature, &vals)?).ok().map(|t| (t, false))
         }
         _ => None,
     }
 }
 
-/// The screw ([`face_screw`]) of the hole wall at `at`, found as `hole_wall_in` finds it: the
-/// face of a placed body that the wall's point lies on, with the wall's radius.
+/// The part of a hole's tool that cut a face: its bore, or its counterbore or countersink.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum HoleFacePart {
+    Bore,
+    Recess { far: bool },
+}
+
+/// The part of hole feature `id`'s tool a face of it is from, by its name (`F7:bore:…`,
+/// `F7:point:3:cbore:…`, `F7:far_csink:…@F9.2#1`), as drawings read it. None for a face not named
+/// by that feature's tool.
+fn hole_face_part(name: &str, id: u64) -> Option<HoleFacePart> {
+    let role = name.strip_prefix(format!("F{id}:").as_str())?;
+    let head = role.split_once('@').map_or(role, |(head, _)| head);
+    let part = ["point:", "point-digest:"]
+        .into_iter()
+        .find_map(|tag| head.strip_prefix(tag).and_then(|rest| rest.split_once(':')).map(|(_, part)| part))
+        .unwrap_or(head);
+    if part.starts_with("bore:") {
+        Some(HoleFacePart::Bore)
+    } else if part.starts_with("cbore:") || part.starts_with("csink:") {
+        Some(HoleFacePart::Recess { far: false })
+    } else if part.starts_with("far_cbore:") || part.starts_with("far_csink:") {
+        Some(HoleFacePart::Recess { far: true })
+    } else {
+        None
+    }
+}
+
+/// The screw ([`face_screw`]) at the hole wall `hole_wall_in` resolved for `at`: its face where it
+/// knows it, else the face of a placed body that the wall's point lies on, with the wall's radius.
 fn screw_at(s: &Session, wall: &HoleWall) -> Option<(thread_forms::ScrewThread, bool)> {
     let world = s.world_state().ok()?;
+    if let Some((body, face)) = wall.face {
+        return face_screw(s, &world.bodies.get(body)?.name, face, 2.0 * wall.radius);
+    }
     world.bodies.iter().filter(|b| !b.body.is_mesh()).find_map(|b| {
         let tol = b.display_tol().max(1e-3);
         let faces = b.body.faces_within(wall.at, tol).ok()?;
         faces.into_iter().find_map(|(face, _)| {
             let c = solidcraft_kernel::cylinder_between_rims(&b.body, face)?;
             ((c.radius - wall.radius).abs() <= tol).then_some(())?;
-            face_screw(s, &b.name, face)
+            face_screw(s, &b.name, face, 2.0 * wall.radius)
         })
     })
 }
@@ -2710,12 +2780,24 @@ fn first_hole_size(s: &Session, family: &str, p: &Value, cmd: &str) -> Result<St
         let at = hole_picks(p, cmd)?.first().copied().ok_or_else(none)?;
         let scene = hole_scene(s);
         let (wall, _) = hole_wall_in(scene.as_ref(), at)?.ok_or_else(|| bad(cmd, "the point at `at` is on no hole: give `size`"))?;
-        (2.0 * wall.radius, screw_at(s, &wall))
+        // By `at` a tapped hole sizes a part without a thread of its own by its diameter, as before.
+        (2.0 * wall.radius, screw_at(s, &wall).filter(|t| !t.1 || screws_into(family)))
     } else {
         return Err(none());
     };
-    size_in_hole(family, hole, thread.as_ref().map(|t| &t.0))
+    if let Some((thread, true)) = &thread
+        && screws_into(family)
+        && of_thread(family, thread).is_none()
+    {
+        return Err(untabled(cmd, family, thread));
+    }
+    size_in_hole(family, hole, thread.as_ref().map(|t| (&t.0, t.1)))
         .ok_or_else(|| bad(cmd, format!("no {family} size fits a {hole:.2} mm hole: give `size`")))
+}
+
+/// The refusal for a hole tapped with a thread no size of `family` has (#36051).
+fn untabled(cmd: &str, family: &str, thread: &thread_forms::ScrewThread) -> crate::EngineError {
+    bad(cmd, format!("the hole is tapped {}, which no {family} size has: give `size`", thread.designation))
 }
 
 /// `parts.hole_size`: the size the hole a pick names was made for, in one family — the rule
@@ -2735,7 +2817,7 @@ fn hole_size(s: &mut Session, p: &Value) -> Result<Value> {
     let screw = picked_screw(s, &pick.body, pick);
     let answer = PartsHoleSize {
         diameter: (hole.is_finite() && hole > 0.0).then_some(hole),
-        size: size_in_hole(&family, hole, screw.as_ref().map(|t| &t.0)),
+        size: size_in_hole(&family, hole, screw.as_ref().map(|t| (&t.0, t.1))),
         // The thread a hole is tapped with; a clearance hole's bolt is none.
         thread: screw.filter(|t| t.1).map(|t| t.0.designation),
         param_warnings: Vec::new(),
@@ -2829,7 +2911,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
                 None => {
                     let path = super::joints::placement_at(s, a).ok_or_else(|| bad(cmd, "no body at `at` (pick a hole's rim or wall)"))?;
                     let flat = outward_normal(s, &path, a);
-                    (HoleWall { at: a, seat: a, axis: None, ends: None, open: true, radius: 0.0 }, path, flat)
+                    (HoleWall { at: a, seat: a, axis: None, ends: None, open: true, radius: 0.0, face: None }, path, flat)
                 }
             };
             add_seat(&mut seats, i, host, wall, SeatOrigin::At(flat));
@@ -3296,6 +3378,9 @@ struct HoleWall {
     open: bool,
     /// The wall's radius (0 when the pick is not on a hole).
     radius: f64,
+    /// The placed body (its place among the world's bodies) and face the wall was found on, where
+    /// the search knows them.
+    face: Option<(usize, usize)>,
 }
 
 impl HoleWall {
@@ -3405,7 +3490,7 @@ fn resolve_insert_pick(
                 BorePickKind::Face => None,
             };
             let at = centre.unwrap_or(on);
-            let wall = HoleWall { at, seat: at, axis: None, ends: None, open: true, radius: 0.0 };
+            let wall = HoleWall { at, seat: at, axis: None, ends: None, open: true, radius: 0.0, face: None };
             // The rim of a hole that opens into a cross bore: its round face has one circular rim only, so
             // the part is joined to that rim by name and follows the hole (#34468).
             let named = matches!(pick.kind, BorePickKind::Edge)
@@ -3540,20 +3625,21 @@ fn hole_wall_in(scene: Option<&HoleScene>, a: Vec3) -> Result<Option<(HoleWall, 
     let bodies: Vec<_> = world
         .bodies
         .iter()
-        .filter(|b| {
+        .enumerate()
+        .filter(|(_, b)| {
             if b.body.is_mesh() {
                 return false;
             }
             let tol = b.display_tol().max(1e-3);
             b.body.exact_bounds().map_or(true, |bb| bb.inflated(reach + tol + 2.0 * b.body.tolerance()).contains(a))
         })
-        .map(|b| (b.body.keeping_meshes(), b.display_tol().max(1e-3), body_paths.get(&b.name).cloned().unwrap_or_default()))
+        .map(|(i, b)| (b.body.keeping_meshes(), b.display_tol().max(1e-3), body_paths.get(&b.name).cloned().unwrap_or_default(), i))
         .collect();
     // Check exact trimmed cylindrical faces within display tolerance at `a` first so picks on a
     // tessellated display mesh (slightly off the mathematical cylinder), tilted walls, thin
     // walls, and rims resolve cleanly, and genuinely equidistant distinct bores are refused.
     let mut direct_hits: Vec<(f64, HoleWall, Vec<u64>)> = Vec::new();
-    for (b, tol, path) in &bodies {
+    for (b, tol, path, index) in &bodies {
         let mut found_on_body = false;
         let mut needs_mesh_fallback = false;
         match b.faces_within(a, *tol) {
@@ -3568,7 +3654,8 @@ fn hole_wall_in(scene: Option<&HoleScene>, a: Vec3) -> Result<Option<(HoleWall, 
                             && along <= c.end + *tol
                             && let Some(q) = project(c)
                         {
-                            direct_hits.push((dist, wall_from_cylinder(b, c, q), path.clone()));
+                            let wall = HoleWall { face: Some((*index, face)), ..wall_from_cylinder(b, c, q) };
+                            direct_hits.push((dist, wall, path.clone()));
                             found_on_body = true;
                         }
                     } else if matches!(solidcraft_kernel::face_surface(b, face), Some(solidcraft_kernel::FaceSurface::Cylinder { .. })) {
@@ -3598,7 +3685,7 @@ fn hole_wall_in(scene: Option<&HoleScene>, a: Vec3) -> Result<Option<(HoleWall, 
         return nearest_hole(direct_hits);
     }
     for step in steps {
-        for (b, _, path) in &bodies {
+        for (b, _, path, _) in &bodies {
             for d in dirs {
                 let q = a + d * step;
                 if let Some(c) = solidcraft_doc::kernel::cylinder_face_at(b, q) {
@@ -3693,6 +3780,7 @@ fn wall_from_cylinder(body: &solidcraft_kernel::Body, c: solidcraft_kernel::Cyli
         ends: Some([c.axis_point + axis * c.start, c.axis_point + axis * c.end]),
         open: matches!(body.classify_point(rim_center), Ok(solidcraft_kernel::PointClass::Outside)),
         radius: c.radius,
+        face: None,
     }
 }
 
@@ -3819,7 +3907,7 @@ fn curved_mouth(body: &solidcraft_doc::ModelBody, pick: &BorePick) -> Option<(Ho
             .min_by(|a, b| (a.0 - along).abs().total_cmp(&(b.0 - along).abs()))?;
         let seat = origin + axis * end_at;
         let ends = Some([origin + axis * start, origin + axis * end]);
-        Some((HoleWall { at: seat, seat, axis: Some(axis), ends, open: true, radius }, outward))
+        Some((HoleWall { at: seat, seat, axis: Some(axis), ends, open: true, radius, face: None }, outward))
     })
 }
 
@@ -5318,27 +5406,257 @@ mod tests {
         }
     }
 
-    /// A screw of any standard takes the size of the thread its hole is tapped with, not the
-    /// largest that fits the drill: a GOST screw and bolt at an M8 hole (6.8 mm drill, which M6
-    /// goes through), an inch screw at a 1/4-20 UNC one, which no inch size goes through.
+    /// A picked hole's thread sizes the part, of any family, as before, and by `at` a part with a
+    /// thread: a GOST screw and bolt at an M8 hole (6.8 mm drill, which M6 goes through) are M8, and
+    /// so is a picked dowel pin; an inch screw
+    /// at a 1/4-20 UNC hole, which no inch size goes through, is 1/4-20 UNC, and at a 1/4-28 UNF
+    /// one 1/4-28 UNF, the size of the thread's pitch too, not the first of its diameter.
     #[test]
-    fn a_gost_or_inch_screw_takes_the_size_its_hole_is_tapped_for() {
+    fn a_picked_holes_thread_sizes_the_part() {
         let mut s = Session::default();
-        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 12, "body_name": "Plate"}));
-        for (x, thread) in [(15.0, "M8"), (45.0, "1/4-20 UNC")] {
+        run(&mut s, "solid.box", json!({"length": 90, "width": 40, "height": 12, "body_name": "Plate"}));
+        for (x, thread) in [(15.0, "M8"), (45.0, "1/4-20 UNC"), (75.0, "1/4-28 UNF")] {
             run(&mut s, "solid.hole", json!({"position": [x, 20, 12], "thread": thread}));
         }
         let holes = run(&mut s, "inspect.holes", json!({}))["holes"].clone();
-        let at = |x: f64| {
+        let pick = |s: &Session, x: f64| {
             let of = |h: &&Value| (h["center"][0].as_f64().unwrap() - x).abs() < 1e-6;
-            json!([x + holes.as_array().unwrap().iter().find(of).unwrap()["diameter"].as_f64().unwrap() / 2.0, 20.0, 6.0])
+            let r = holes.as_array().unwrap().iter().find(of).unwrap()["diameter"].as_f64().unwrap() / 2.0;
+            let st = s.model.state();
+            let b = &st.body("Plate").expect("the plate").body;
+            let face = (0..b.face_count())
+                .find(|&face| {
+                    matches!(solidcraft_kernel::cylinder_between_rims(b, face),
+                        Some(c) if c.internal && (c.radius - r).abs() < 1e-6 && (c.axis_point.x - x).abs() < 1e-6)
+                })
+                .expect("the tapped bore");
+            json!({"type": "face", "body": "Plate", "index": face, "point": [x + r, 20.0, 6.0]})
         };
-        for (family, x, size) in
-            [("socket_head_cap_screw_gost", 15.0, "M8"), ("hex_bolt_gost", 15.0, "M8"), ("hex_cap_screw_inch", 45.0, "1/4-20 UNC")]
-        {
-            let r = run(&mut s, "parts.insert", json!({"family": family, "at": at(x)}));
+        for (family, x, size) in [
+            ("socket_head_cap_screw_gost", 15.0, "M8"),
+            ("hex_bolt_gost", 15.0, "M8"),
+            ("dowel_pin", 15.0, "8"),
+            ("hex_cap_screw_inch", 45.0, "1/4-20 UNC"),
+            ("hex_cap_screw_inch", 75.0, "1/4-28 UNF"),
+        ] {
+            let picked = pick(&s, x);
+            let at = picked["point"].clone();
+            let r = run(&mut s, "parts.insert", json!({"family": family, "picks": [picked]}));
             assert_eq!(r["size"], size, "{family}: {r}");
             run(&mut s, "edit.undo", json!({}));
+            if family != "dowel_pin" {
+                let r = run(&mut s, "parts.insert", json!({"family": family, "at": at}));
+                assert_eq!(r["size"], size, "{family} by `at`: {r}");
+                run(&mut s, "edit.undo", json!({}));
+            }
+        }
+    }
+
+    /// #36051: by `at`, the bolt counts of the hole wall the point resolved to. Two bodies in the
+    /// same place, each with its own hole on one axis: A's blind M6 clearance hole with 0.2 mm
+    /// allowance (6.6 + 0.2 = 6.8 mm) and B's plain 6.8 mm through hole. A point on the wall low
+    /// in A's hole resolves to B's open wall, not A's blind one, so the screw is the one a plain
+    /// 6.8 mm hole takes (M8's drill), not A's M6.
+    #[test]
+    fn a_screw_at_a_point_takes_the_bolt_of_the_wall_it_resolved() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 12, "body_name": "A"}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 12, "body_name": "B", "operation": "new_body"}));
+        run(&mut s, "solid.hole", json!({"position": [20, 20, 12], "clearance": "M6", "allowance": "0.2 mm", "depth": 8, "targets": ["A"]}));
+        run(&mut s, "solid.hole", json!({"position": [20, 20, 12], "diameter": "6.8 mm", "targets": ["B"]}));
+        let r = run(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw", "at": [23.4, 20.0, 5.0]}));
+        assert_eq!(r["size"], "M8", "{r}");
+    }
+
+    /// #36051: a hole resized after it was drilled is sized by its wall, as a plain hole of that
+    /// size is (and as before), not by the bolt or thread its feature was made for: scaled by 2, an
+    /// M6 clearance hole (13.2 mm) takes M12, a tapped M6 one (10 mm) M8, by `at` and by `picks`.
+    #[test]
+    fn a_scaled_hole_takes_the_screw_its_wall_fits() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "Plate"}));
+        run(&mut s, "solid.hole", json!({"position": [10, 10, 10], "clearance": "M6"}));
+        run(&mut s, "solid.hole", json!({"position": [30, 10, 10], "thread": "M6"}));
+        run(&mut s, "solid.scale", json!({"bodies": ["Plate"], "factor": 2, "origin": [0, 0, 0]}));
+        for (x, r, size) in [(20.0, 6.6, "M12"), (60.0, 5.0, "M8")] {
+            let at = run(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw", "at": [x + r, 20.0, 10.0]}));
+            run(&mut s, "edit.undo", json!({}));
+            let face = {
+                let st = s.model.state();
+                let b = &st.body("Plate").expect("the plate").body;
+                (0..b.face_count())
+                    .find(|&face| {
+                        matches!(solidcraft_kernel::cylinder_between_rims(b, face),
+                            Some(c) if c.internal && (c.radius - r).abs() < 1e-6 && (c.axis_point.x - x).abs() < 1e-6)
+                    })
+                    .expect("the scaled bore")
+            };
+            let pick = json!({"type": "face", "body": "Plate", "index": face, "point": [x + r, 20.0, 10.0]});
+            let picked = run(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw", "picks": [pick]}));
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!((at["size"].as_str(), picked["size"].as_str()), (Some(size), Some(size)), "{at} {picked}");
+        }
+    }
+
+    /// #36051: a pick on any wall the hole's feature cut finds its screw: a modelled M6 thread with
+    /// class 6H, whose wall is its crest (5.035 mm), not its drill; the counterbore of an M6
+    /// clearance hole for ISO 4762 with 0.2 mm allowance (11.2 mm), by `at`; a tapped M6 hole's
+    /// 11 mm counterbore, by `picks`. Scaled by 2, the counterbores are no longer its walls.
+    #[test]
+    fn a_pick_on_any_wall_the_hole_cut_finds_its_screw() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 12, "body_name": "Plate"}));
+        run(&mut s, "solid.hole", json!({"position": [10, 10, 12], "thread": "M6", "modeled": true, "thread_class": "6H"}));
+        run(&mut s, "solid.hole", json!({"position": [30, 10, 12], "clearance": "M6", "head": "ISO 4762", "allowance": "0.2 mm"}));
+        run(&mut s, "solid.hole", json!({"position": [50, 10, 12], "thread": "M6", "diameter": "5 mm", "clearance": "M6", "head": "ISO 4762"}));
+        let face_of = |s: &Session, x: f64, r: f64| {
+            let st = s.model.state();
+            let b = &st.body("Plate").expect("the plate").body;
+            (0..b.face_count()).find(|&face| {
+                matches!(solidcraft_kernel::face_surface(b, face),
+                    Some(solidcraft_kernel::FaceSurface::Cylinder { origin, radius, .. }) if (origin.x - x).abs() < 1e-6 && (radius - r).abs() < 1e-3)
+            })
+        };
+        let insert = |s: &mut Session, by: Value| match s.execute("parts.insert", &by) {
+            Ok(r) => {
+                run(s, "edit.undo", json!({}));
+                r["size"].as_str().unwrap_or_default().to_string()
+            }
+            Err(e) => format!("refused: {e}"),
+        };
+        let modelled = face_of(&s, 10.0, 5.035 / 2.0).expect("the modelled thread's wall");
+        let pick = json!({"type": "face", "body": "Plate", "index": modelled, "point": [10.0 + 5.035 / 2.0, 10.0, 6.0]});
+        assert_eq!(insert(&mut s, json!({"family": "socket_head_cap_screw", "picks": [pick]})), "M6", "modelled, picked");
+        assert_eq!(insert(&mut s, json!({"family": "socket_head_cap_screw", "at": [10.0 + 5.035 / 2.0, 10.0, 6.0]})), "M6", "modelled, at");
+        assert_eq!(insert(&mut s, json!({"family": "socket_head_cap_screw", "at": [35.6, 10.0, 10.0]})), "M6", "the counterbore's wall, at");
+        let counterbore = face_of(&s, 50.0, 5.5).expect("the tapped hole's counterbore");
+        let pick = json!({"type": "face", "body": "Plate", "index": counterbore, "point": [55.5, 10.0, 10.0]});
+        assert_eq!(insert(&mut s, json!({"family": "socket_head_cap_screw", "picks": [pick]})), "M6", "the tapped hole's counterbore, picked");
+        run(&mut s, "solid.scale", json!({"bodies": ["Plate"], "factor": 2, "origin": [0, 0, 0]}));
+        let scaled = insert(&mut s, json!({"family": "socket_head_cap_screw", "at": [71.2, 20.0, 20.0]}));
+        assert!(scaled != "M6", "a scaled counterbore is no wall of the feature: {scaled}");
+        let counterbore = face_of(&s, 100.0, 11.0).expect("the scaled counterbore");
+        let pick = json!({"type": "face", "body": "Plate", "index": counterbore, "point": [111.0, 20.0, 20.0]});
+        let scaled = insert(&mut s, json!({"family": "socket_head_cap_screw", "picks": [pick]}));
+        assert!(scaled != "M6", "a scaled tapped counterbore is no wall of the feature: {scaled}");
+    }
+
+    /// #36051: a scaled hole's bore as wide as its recess was is still no wall of the feature: an M2
+    /// clearance hole for ISO 4762 (2.4 mm bore, 4.8 mm counterbore) scaled by 2 has a 4.8 mm bore,
+    /// which takes M4, as a plain 4.8 mm hole does; a tapped M6 hole with a 10 mm counterbore scaled
+    /// by 2 has a 10 mm bore, which takes M8. By `at` and by `picks`.
+    #[test]
+    fn a_scaled_bore_as_wide_as_the_recess_was_is_no_wall_of_the_feature() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 12, "body_name": "Plate"}));
+        run(&mut s, "solid.hole", json!({"position": [10, 10, 12], "clearance": "M2", "head": "ISO 4762"}));
+        run(
+            &mut s,
+            "solid.hole",
+            json!({"position": [30, 10, 12], "thread": "M6", "type": "counterbore", "cb_diameter": "10 mm", "cb_depth": "4 mm"}),
+        );
+        run(&mut s, "solid.scale", json!({"bodies": ["Plate"], "factor": 2, "origin": [0, 0, 0]}));
+        for (x, r, size) in [(20.0, 2.4, "M4"), (60.0, 5.0, "M8")] {
+            let face = {
+                let st = s.model.state();
+                let b = &st.body("Plate").expect("the plate").body;
+                (0..b.face_count())
+                    .find(|&face| {
+                        matches!(solidcraft_kernel::face_surface(b, face),
+                            Some(solidcraft_kernel::FaceSurface::Cylinder { origin, radius, .. }) if (origin.x - x).abs() < 1e-6 && (radius - r).abs() < 1e-4)
+                    })
+                    .expect("the scaled bore")
+            };
+            let point = json!([x + r, 20.0, 4.0]);
+            let at = run(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw", "at": point.clone()}));
+            run(&mut s, "edit.undo", json!({}));
+            let pick = json!({"type": "face", "body": "Plate", "index": face, "point": point});
+            let picked = run(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw", "picks": [pick]}));
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!((at["size"].as_str(), picked["size"].as_str()), (Some(size), Some(size)), "{at} {picked}");
+        }
+    }
+
+    /// #36051: an older design's modelled tapped hole (saved before its drill was set to the thread's
+    /// size, `drilled_then_sized`) has the wall its thread moves it to all the same: picked, an M6 6H
+    /// one takes M6, and an M8x1 one asks for a `size`.
+    #[test]
+    fn an_older_designs_modelled_thread_wall_finds_its_screw() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 12, "body_name": "Plate"}));
+        run(&mut s, "solid.hole", json!({"position": [10, 10, 12], "thread": "M6", "modeled": true, "thread_class": "6H"}));
+        run(&mut s, "solid.hole", json!({"position": [30, 10, 12], "thread": "M8x1", "modeled": true}));
+        let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        crate::format_test_util::saved_without(&mut saved, "hole-tapped-drilled-at-size");
+        let mut old = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+        assert!(old.doc.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Hole { drilled_then_sized: true, .. })));
+        // The narrowest cylinder on each hole's axis: the thread's wall.
+        let pick = |s: &Session, x: f64| {
+            let st = s.model.state();
+            let b = &st.body("Plate").expect("the plate").body;
+            let (face, r) = (0..b.face_count())
+                .filter_map(|face| match solidcraft_kernel::face_surface(b, face) {
+                    Some(solidcraft_kernel::FaceSurface::Cylinder { origin, radius, .. }) if (origin.x - x).abs() < 1e-6 => Some((face, radius)),
+                    _ => None,
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .expect("the thread's wall");
+            json!({"type": "face", "body": "Plate", "index": face, "point": [x + r, 10.0, 6.0]})
+        };
+        let p = pick(&old, 10.0);
+        let r = run(&mut old, "parts.insert", json!({"family": "socket_head_cap_screw", "picks": [p]}));
+        assert_eq!(r["size"], "M6", "{r}");
+        run(&mut old, "edit.undo", json!({}));
+        let p = pick(&old, 30.0);
+        let e = old.execute("parts.insert", &json!({"family": "socket_head_cap_screw", "picks": [p]})).expect_err("no M8x1 screw").to_string();
+        assert!(e.contains("M8x1") && e.contains("`size`"), "{e}");
+    }
+
+    /// #36051: a hole tapped with a thread a threaded family lacks (a fine M8x1) gets none of its
+    /// screws or nuts, by `picks` or `at`, but a request for a `size`; a 1/2-20 UNF hole gets a
+    /// 1/2-20 UNF screw or none, never 1/2-13 UNC. A part without a thread takes the size of the
+    /// thread's diameter, as before.
+    #[test]
+    fn a_hole_tapped_with_a_thread_the_family_lacks_asks_for_a_size() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 12, "body_name": "Plate"}));
+        run(&mut s, "solid.hole", json!({"position": [15, 20, 12], "thread": "M8x1"}));
+        run(&mut s, "solid.hole", json!({"position": [45, 20, 12], "thread": "1/2-20 UNF"}));
+        let holes = run(&mut s, "inspect.holes", json!({}))["holes"].clone();
+        let pick = |s: &Session, x: f64| {
+            let of = |h: &&Value| (h["center"][0].as_f64().unwrap() - x).abs() < 1e-6;
+            let r = holes.as_array().unwrap().iter().find(of).unwrap()["diameter"].as_f64().unwrap() / 2.0;
+            let st = s.model.state();
+            let b = &st.body("Plate").expect("the plate").body;
+            let face = (0..b.face_count())
+                .find(|&face| {
+                    matches!(solidcraft_kernel::cylinder_between_rims(b, face),
+                        Some(c) if c.internal && (c.radius - r).abs() < 1e-6 && (c.axis_point.x - x).abs() < 1e-6)
+                })
+                .expect("the tapped bore");
+            (json!({"type": "face", "body": "Plate", "index": face, "point": [x + r, 20.0, 6.0]}), json!([x + r, 20.0, 6.0]))
+        };
+        let (picked, at) = pick(&s, 15.0);
+        for family in ["socket_head_cap_screw", "hex_nut", "socket_head_cap_screw_gost"] {
+            for by in [json!({"family": family, "picks": [picked.clone()]}), json!({"family": family, "at": at.clone()})] {
+                let e = s.execute("parts.insert", &by).expect_err(family).to_string();
+                assert!(e.contains("M8x1") && e.contains("`size`"), "{family}: {e}");
+            }
+        }
+        let dowel = run(&mut s, "parts.insert", json!({"family": "dowel_pin", "picks": [picked]}));
+        assert_eq!(dowel["size"], "8", "{dowel}");
+        run(&mut s, "edit.undo", json!({}));
+        let (picked, at) = pick(&s, 45.0);
+        for family in ["hex_cap_screw_inch", "hex_nut_inch"] {
+            for by in [json!({"family": family, "picks": [picked.clone()]}), json!({"family": family, "at": at.clone()})] {
+                match s.execute("parts.insert", &by) {
+                    Ok(r) => {
+                        assert_eq!(r["size"], "1/2-20 UNF", "{family}: {r}");
+                        run(&mut s, "edit.undo", json!({}));
+                    }
+                    Err(e) => assert!(e.to_string().contains("`size`"), "{family}: {e}"),
+                }
+            }
         }
     }
 

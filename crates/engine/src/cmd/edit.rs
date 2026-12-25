@@ -2869,8 +2869,15 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             *saved_drill_for = None;
         }
     }
-    // A tapped hole is the thread's: a thread given to a clearance hole ends its record (#17948).
-    if let FeatureKind::Hole { thread: Some(_), clearance, .. } = &mut nf.kind {
+    // A tapped hole is the thread's: a thread given to a clearance hole ends its record (#17948). A
+    // tapped hole's record of the head that sized its recess (#36051) stays.
+    if let FeatureKind::Hole { thread: Some(_), clearance, .. } = &mut nf.kind
+        && !matches!(f.kind, FeatureKind::Hole { thread: Some(_), .. })
+    {
+        *clearance = None;
+    }
+    // Its thread taken away, it is a plain hole at its drill, as before: that record is none of it.
+    if let (FeatureKind::Hole { thread: Some(_), .. }, FeatureKind::Hole { thread: None, clearance, .. }) = (&f.kind, &mut nf.kind) {
         *clearance = None;
     }
     solidcraft_doc::normalise_box_turn(&mut nf.kind).map_err(|e| bad(cmd, e.to_string()))?;
@@ -6599,6 +6606,20 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         (far && was.head_diameter.is_none() && recess(&old, true) == recess(&old, false)).then(|| bolt.head_diameter.clone())
     };
     let (near, far) = (keep(false), keep(true));
+    // A tapped hole's record of the head that sized its recess stays while it comes back tapped,
+    // with no bolt and the recess at the text it had: the Hole window shows a tapped hole's recess
+    // as its numbers, and sends them back.
+    let tapped_record = match (&old.kind, &new.kind) {
+        (FeatureKind::Hole { thread: Some(_), clearance: Some(was), .. }, FeatureKind::Hole { thread: Some(_), clearance: None, .. })
+            if recess(&old, false) == recess(&new, false) && recess(&old, true) == recess(&new, true) =>
+        {
+            Some(was.clone())
+        }
+        _ => None,
+    };
+    if let (Some(was), FeatureKind::Hole { clearance, .. }) = (tapped_record, &mut new.kind) {
+        *clearance = Some(was);
+    }
     if let FeatureKind::Hole { clearance: Some(bolt), .. } = &mut new.kind {
         if let Some(record) = near {
             bolt.head_diameter = record;

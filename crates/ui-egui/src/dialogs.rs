@@ -892,6 +892,10 @@ pub struct HoleOpts {
     /// The head and bolt size the counterbore's diameter and depth were last filled for, so a
     /// new head or size fills them again and typed values stay otherwise.
     pub head_filled: Option<(usize, String)>,
+    /// Edit Hole's record of the near recess (#36051): the bolt size, head and recess diameter it
+    /// opened with, and whether the head sized that recess, which an OK with all three unchanged
+    /// keeps. None in a new hole, and for a hole whose record does not say.
+    pub recess_record: Option<(String, usize, String, bool)>,
     /// Custom nominal diameter and pitch being edited, separate from the saved designation.
     pub custom_thread: Option<Box<crate::dialogs_thread::HoleThreadDraft>>,
     /// The Custom series' rows of the tapped thread (its profile, diameter, pitch and a V's angle),
@@ -957,6 +961,7 @@ impl Default for HoleOpts {
             recess_drafts: Default::default(),
             head: 0,
             head_filled: None,
+            recess_record: None,
             custom_thread: None,
             custom_rows: None,
             refs: Default::default(),
@@ -13358,13 +13363,40 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                             if let Some(problem) = crate::dialogs_hole::head_problem(opts) {
                                 return Err(problem);
                             }
+                            let new_hole = d.editing.is_none();
                             let (d, h) = crate::dialogs_hole::head_counterbore_texts(opts).unwrap_or_default();
                             params["head"] = json!(standard);
-                            if cb_diameter.trim() != d {
-                                params["cb_diameter"] = json!(cb_diameter);
-                            }
-                            if cb_depth.trim() != h {
-                                params["cb_depth"] = json!(cb_depth);
+                            // A counterbore the head sized with a gap of its own (#36051: an edited
+                            // hole's record, a preset's) goes as that gap, so it stays the head's.
+                            // Sizes naming a parameter go as typed, so they follow it; for a new
+                            // hole (a preset's) a gap parameter goes as the gap.
+                            let head_sized = cb_diameter.trim() != d && crate::dialogs_hole::head_sized_record(opts, cb_diameter);
+                            let gap = head_sized.then(|| crate::dialogs_hole::head_gap_of(&app.session.doc, opts, 1, cb_diameter)).flatten();
+                            let formula = (head_sized && new_hole).then(|| crate::dialogs_hole::head_gap_formula(opts, 1, cb_diameter)).flatten();
+                            if let Some(inner) = formula {
+                                params["head_gap"] = json!(inner);
+                                if !crate::dialogs_hole::head_gap_depth(opts, cb_depth, &inner) {
+                                    params["cb_depth"] = json!(cb_depth);
+                                }
+                            } else if let Some(g) = gap {
+                                params["head_gap"] = json!(format!("{g} mm"));
+                                let depth = h
+                                    .trim_end_matches(" mm")
+                                    .parse::<f64>()
+                                    .ok()
+                                    .map(|h| ((h + g - solidcraft_engine::cmd::HEAD_GAP_MM) * 1e6).round() / 1e6);
+                                let typed = crate::length_input::eval(&app.session.doc, cb_depth, ValueKind::Length).ok();
+                                let plain = solidcraft_engine::doc::expr::references(cb_depth).is_empty();
+                                if !plain || !depth.zip(typed).is_some_and(|(want, typed)| (want - typed).abs() <= 1e-6) {
+                                    params["cb_depth"] = json!(cb_depth);
+                                }
+                            } else {
+                                if cb_diameter.trim() != d {
+                                    params["cb_diameter"] = json!(cb_diameter);
+                                }
+                                if cb_depth.trim() != h {
+                                    params["cb_depth"] = json!(cb_depth);
+                                }
                             }
                         } else {
                             params["cb_diameter"] = json!(cb_diameter);
@@ -13386,9 +13418,18 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                             if let Some(problem) = crate::dialogs_hole::head_problem_for(opts, 2) {
                                 return Err(problem);
                             }
+                            let new_hole = d.editing.is_none();
                             let (d, a) = crate::dialogs_hole::head_texts(opts, 2).unwrap_or_default();
                             params["head"] = json!(standard);
-                            if cs_diameter.trim() != d {
+                            // As a counterbore's head with a gap of its own (above).
+                            let head_sized = cs_diameter.trim() != d && crate::dialogs_hole::head_sized_record(opts, cs_diameter);
+                            let gap = head_sized.then(|| crate::dialogs_hole::head_gap_of(&app.session.doc, opts, 2, cs_diameter)).flatten();
+                            let formula = (head_sized && new_hole).then(|| crate::dialogs_hole::head_gap_formula(opts, 2, cs_diameter)).flatten();
+                            if let Some(inner) = formula {
+                                params["head_gap"] = json!(inner);
+                            } else if let Some(g) = gap {
+                                params["head_gap"] = json!(format!("{g} mm"));
+                            } else if cs_diameter.trim() != d {
                                 params["cs_diameter"] = json!(cs_diameter);
                             }
                             if cs_angle.trim() != a {
@@ -16209,6 +16250,14 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     }
                     HoleKind::Simple => {}
                 }
+                // Whether the head sized the near recess, as the hole's record says (#36051); an
+                // older design's hole without an allowance has no say, and the window guesses.
+                if let (Some(c), Some((_, text))) = (clearance, solidcraft_engine::doc::hole_recess_text(&f, false))
+                    && (c.head_diameter.is_some() || allowance.is_some())
+                {
+                    opts.recess_record =
+                        Some((opts.clearance_size.trim().to_string(), opts.head, text.to_string(), c.head_diameter.as_deref() == Some(text)));
+                }
             }
             d.kind = k;
             match points {
@@ -18834,6 +18883,30 @@ mod refused_ok_tests {
             }
         }
         assert_eq!(hole_walls(&mut h), want, "OK with nothing changed");
+    }
+
+    /// #36051: a counterbore sized to the M3 head with a `head_gap` given as a parameter (`gap`, 0.3
+    /// mm: 6.1 x 3.3 mm) still follows it after Edit Hole and OK with nothing changed: `gap` at
+    /// 0.5 mm makes it 6.5 x 3.5 mm, as before.
+    #[test]
+    fn edit_hole_ok_keeps_a_head_gap_parameter() {
+        let mut h = Harness::new();
+        h.app.run("parameters.add", json!({"name": "gap", "expression": "0.3 mm"})).unwrap();
+        h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 10})).unwrap();
+        h.app.run("solid.hole", json!({"position": [10, 10, 10], "clearance": "M3", "head": "ISO 4762", "head_gap": "gap", "name": "Gap"})).unwrap();
+        let feature = h.app.session.doc.find_feature("Gap").unwrap().id;
+        h.app.edit_feature(feature);
+        h.frames(2);
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        steps(&mut h, &[json!({"click": {"handle": "dialog:cancel"}})]);
+        for (cmd, p) in commands {
+            h.app.run(&cmd, p).unwrap();
+        }
+        h.app.run("parameters.change", json!({"name": "gap", "expression": "0.5 mm"})).unwrap();
+        let r = h.app.run("inspect.holes", json!({})).unwrap();
+        let cb = &r["holes"][0]["counterbore"];
+        let um = |v: &Value| v.as_f64().map(|x| (x * 1e3).round() / 1e3);
+        assert_eq!((um(&cb["diameter"]), um(&cb["depth"])), (Some(6.5), Some(3.5)), "{r}");
     }
 
     /// #36051: a hole that follows its bolt parameter (M4 now, made at M3) changed to Simple in Edit

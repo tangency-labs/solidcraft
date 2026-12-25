@@ -10392,9 +10392,43 @@ fn sizes_named_like_parameters_are_read_by_their_own_rule() {
         other => panic!("{other:?}"),
     };
     assert_eq!(thread(&s, "Pitch").as_deref(), Some("tapped"));
-    let saved = s.doc.to_json();
-    assert!(s.execute("solid.hole", &json!({"position": [80, 10, 10], "clearance": "M4x_nothing"})).is_err(), "no such parameter, and no M4");
-    assert_eq!(s.doc.to_json(), saved);
+}
+
+/// #36051: a bolt size that is no parameter's name is read as the clearance table always read it,
+/// with whatever follows its diameter (`M5x16mm` is M5: 5.5 mm, ISO 273 normal fit); one that is
+/// a parameter's name is the parameter. Each spelling drills what the table gives it.
+#[test]
+fn a_bolt_size_that_is_no_parameter_is_read_as_before() {
+    use solidcraft_doc::FeatureKind;
+    let spellings = [
+        ("M5x16mm", 5.5),
+        ("M5x16", 5.5),
+        ("m4", 4.5),
+        ("4", 4.5),
+        ("M4x0.7", 4.5),
+        ("M4x20", 4.5),
+        ("M6x1x20", 6.6),
+        ("M4x0.7-6H", 4.5),
+        ("M4 x 0.7", 4.5),
+        ("M4X0.7", 4.5),
+        (" M8 ", 9.0),
+        ("M4x_nothing", 4.5),
+        ("M3x0.5x12mm", 3.4),
+    ];
+    for (size, drilled) in spellings {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10}));
+        run(&mut s, "solid.hole", json!({"position": [10, 10, 10], "clearance": size}));
+        let d = measured_holes(&mut s).into_values().map(|h| h.0).collect::<Vec<_>>();
+        assert_eq!(d, [drilled], "{size}");
+        let FeatureKind::Hole { clearance: Some(c), .. } = &s.doc.features.last().unwrap().kind else { panic!("{size}: no record") };
+        assert!(c.table_diameter.is_none() && solidcraft_doc::hole_clearance::is_written_size(&c.size), "{size}: {c:?}");
+    }
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "M5x16mm", "expression": "M8", "unit": "text"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10}));
+    run(&mut s, "solid.hole", json!({"position": [10, 10, 10], "clearance": "M5x16mm"}));
+    assert_eq!(measured_holes(&mut s).into_values().map(|h| h.0).collect::<Vec<_>>(), [9.0], "the parameter's M8");
 }
 
 /// #36051: `inspect.holes` keeps a hole's standard beside its sizes: a clearance hole's bolt and
@@ -10421,6 +10455,95 @@ fn inspect_holes_names_the_bolt_and_the_allowance() {
     assert!(plain.get("clearance").is_none() && plain.get("allowance").is_none(), "{plain}");
     let own = at(70.0);
     assert!(own.get("clearance").is_none() && um(own["diameter"].as_f64().unwrap()) == 10.5, "{own}");
+}
+
+/// #36051: a tapped hole's counterbore sized to its screw's head grows by the allowance as a
+/// clearance hole's does: M6 tapped at 5 mm with ISO 4762's head (10 mm + 0.5 mm each side,
+/// 11 mm) and 0.2 mm allowance is 5.2 mm with an 11.2 mm counterbore. It stays tapped (its thread,
+/// no bolt, an M6 screw), and keeps growing after the Hole window sends it back as its numbers.
+#[test]
+fn a_tapped_holes_head_sized_recess_grows_by_its_allowance() {
+    use solidcraft_doc::FeatureKind;
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10}));
+    let made = json!({"position": [10, 10, 10], "thread": "M6", "diameter": "5 mm", "clearance": "M6", "head": "ISO 4762", "allowance": 0.2, "name": "Tapped"});
+    run(&mut s, "solid.hole", made);
+    assert_eq!(measured_holes(&mut s), std::collections::BTreeMap::from([(10, (5.2, Some(11.2)))]));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    let h = &r["holes"][0];
+    assert!(h["thread"].to_string().contains("M6") && h.get("clearance").is_none(), "{r}");
+    let screw = run(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw", "at": [12.6, 10.0, 3.0]}));
+    assert_eq!(screw["size"], "M6", "{screw}");
+    run(&mut s, "edit.undo", json!({}));
+    let (cb_diameter, cb_depth) = match &s.doc.find_feature("Tapped").unwrap().kind {
+        FeatureKind::Hole { hole: solidcraft_doc::HoleKind::Counterbore { cb_diameter, cb_depth, .. }, .. } => {
+            (cb_diameter.to_string(), cb_depth.to_string())
+        }
+        other => panic!("{other:?}"),
+    };
+    let sent = json!({"position": [10, 10, 10], "thread": "M6", "diameter": "5 mm", "type": "counterbore", "cb_diameter": cb_diameter, "cb_depth": cb_depth, "allowance": "0.2"});
+    run(&mut s, "timeline.redefine", json!({"feature": "Tapped", "command": "solid.hole", "params": sent}));
+    assert!(feature_problems(&s).is_empty(), "{:?}", feature_problems(&s));
+    assert_eq!(measured_holes(&mut s), std::collections::BTreeMap::from([(10, (5.2, Some(11.2)))]), "sent back");
+    run(&mut s, "timeline.edit", json!({"feature": "Tapped", "set": {"allowance": "0.3 mm"}}));
+    assert_eq!(measured_holes(&mut s), std::collections::BTreeMap::from([(10, (5.3, Some(11.3)))]), "edited");
+    // Its thread taken away, it is a plain hole, with no record of a bolt.
+    run(&mut s, "timeline.edit", json!({"feature": "Tapped", "set": {"thread": null}}));
+    assert!(matches!(&s.doc.find_feature("Tapped").unwrap().kind, FeatureKind::Hole { thread: None, clearance: None, .. }));
+}
+
+/// #36051: a parameter that a text parameter is built from drives the holes that name it, as bolt
+/// or as thread: `n` builds `screw` (`'M' + number(n / (1 mm), 0)`), which a clearance hole and a
+/// tapped hole name.
+#[test]
+fn a_parameter_a_size_is_built_from_drives_its_holes() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "n", "expression": "3 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "screw", "expression": "'M' + number(n / (1 mm), 0)", "unit": "text"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10}));
+    run(&mut s, "solid.hole", json!({"position": [10, 10, 10], "clearance": "screw", "name": "Bolted"}));
+    run(&mut s, "solid.hole", json!({"position": [30, 10, 10], "thread": "screw", "name": "Tapped"}));
+    let users = run(&mut s, "parameters.users", json!({"name": "n"}));
+    let drives = users["drives"].to_string();
+    assert!(drives.contains("Bolted") && drives.contains("Tapped"), "{users}");
+}
+
+/// #36051: `inspect.holes` names a hole's bolt and allowance only while its wall is as its feature
+/// drilled it: an M6 clearance hole with 0.2 mm allowance (6.8 mm) scaled by 2 later is 13.6 mm
+/// across and names neither; a tapped M6 hole (5 mm drill) scaled by 2 is 10 mm and no M6.
+#[test]
+fn inspect_holes_names_no_bolt_on_a_wall_resized_later() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [10, 10, 10], "clearance": "M6", "allowance": "0.2 mm"}));
+    run(&mut s, "solid.hole", json!({"position": [30, 10, 10], "thread": "M6"}));
+    let named = run(&mut s, "inspect.holes", json!({}));
+    let at =
+        |r: &Value, x: f64| r["holes"].as_array().unwrap().iter().find(|h| (h["center"][0].as_f64().unwrap() - x).abs() < 1e-6).cloned().unwrap();
+    assert_eq!(at(&named, 10.0)["clearance"], json!({"size": "M6", "fit": "normal"}), "{named}");
+    assert_eq!(at(&named, 30.0)["thread"]["designation"], "M6", "{named}");
+    run(&mut s, "solid.scale", json!({"bodies": ["Plate"], "factor": 2, "origin": [0, 0, 0]}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    let h = at(&r, 20.0);
+    assert!(um(h["diameter"].as_f64().unwrap()) == 13.6 && h.get("clearance").is_none() && h.get("allowance").is_none(), "{r}");
+    // The tapped one, 10 mm now, is no M6 hole.
+    let t = at(&r, 60.0);
+    assert!(um(t["diameter"].as_f64().unwrap()) == 10.0 && t["thread"]["designation"] != "M6", "{r}");
+}
+
+/// #36051: `inspect.holes` reads an allowance as the hole is drilled with it, a bare number in
+/// the design's unit: `gap + 0.01` with gap 0.1 mm in an inch design is 0.1 + 0.254 = 0.354 mm
+/// on a 4 mm hole, drilled 4.354.
+#[test]
+fn inspect_holes_reads_an_allowance_in_the_designs_unit() {
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "0.1 mm"}));
+    run(&mut s, "solid.box", json!({"length": "40 mm", "width": "20 mm", "height": "10 mm"}));
+    run(&mut s, "solid.hole", json!({"position": ["10 mm", "10 mm", "10 mm"], "diameter": "4 mm", "allowance": "gap + 0.01"}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    let h = &r["holes"][0];
+    assert_eq!((um(h["diameter"].as_f64().unwrap()), um(h["allowance"].as_f64().unwrap())), (4.354, 0.354), "{r}");
 }
 
 /// #36051: an allowance in an inch design is a length in inches like the hole's diameter: 0.125 in

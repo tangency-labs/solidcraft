@@ -3302,3 +3302,40 @@ fn a_head_sized_recess_pasted_from_another_design_still_grows() {
         assert_eq!(counterbores(&mut target), [want], "{units}: pasted");
     }
 }
+
+/// #36051: a hole whose bolt is a text parameter of its design (`screw`, M4: ISO 273 normal 4.5 mm)
+/// pasted into another design keeps the size it has there, written out: the target's own `screw`
+/// (M8, 9 mm) is none of its, and a target without one takes it too.
+#[test]
+fn a_hole_following_a_bolt_parameter_is_pasted_at_its_size() {
+    for target_screw in [Some("M8"), None] {
+        let mut source = Session::default();
+        run(&mut source, "parameters.add", json!({"name": "screw", "expression": "M4", "unit": "text"}));
+        let knob = component(&mut source, "Knob");
+        run(&mut source, "solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "KnobBox"}));
+        run(&mut source, "solid.hole", json!({"position": [10, 10, 10], "clearance": "screw", "name": "Bolted"}));
+        let occ = source.doc.occurrence_of(knob).unwrap().id;
+        let mut target = Session {
+            foreign_copy: Some(std::sync::Arc::new(crate::ForeignCopy::of(&source, Vec::new(), vec![vec![occ]]).unwrap())),
+            ..Session::default()
+        };
+        if let Some(size) = target_screw {
+            run(&mut target, "parameters.add", json!({"name": "screw", "expression": size, "unit": "text"}));
+        }
+        run(&mut target, "component.paste_from_design", json!({"translate": [0, 80, 0]}));
+        assert!(target.model.results.iter().all(|r| r.error.is_none()), "{target_screw:?}");
+        let r = run(&mut target, "inspect.holes", json!({}));
+        let d: Vec<f64> = r["holes"].as_array().unwrap().iter().map(|h| (h["diameter"].as_f64().unwrap() * 1e3).round() / 1e3).collect();
+        assert_eq!(d, [4.5], "{target_screw:?}: {r}");
+        let sizes: Vec<String> = target
+            .doc
+            .features
+            .iter()
+            .filter_map(|f| match &f.kind {
+                solidcraft_doc::FeatureKind::Hole { clearance: Some(c), .. } => Some(c.size.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sizes, ["M4"], "{target_screw:?}");
+    }
+}

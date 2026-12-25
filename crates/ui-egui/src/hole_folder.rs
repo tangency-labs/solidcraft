@@ -77,6 +77,7 @@ pub(crate) fn open(app: &mut SolveApp, id: ObjectId) -> Result<(), String> {
         opts.clearance_follows = None;
         opts.head = 0;
         opts.head_filled = None;
+        opts.recess_record = None;
     }
     d.editing = None;
     d.inputs.clear();

@@ -63,7 +63,7 @@ Put a hole in a solid body: a simple hole, a counterbore, a countersink or a tap
 - **Do** check the Tap drill diameter before clicking OK. Inch sizes show it in inches; metric and pipe sizes show millimetres. If your shop runs a different drill, such as 0.203 in for 1/4-20 in steel, set the Class (2B) and type it in: the drill must lie within the class's minor diameter limits. Hovering over the box shows the standard tap drill in millimetres and the accepted range, not the drill you typed.
 - **Don't** turn on Modeled just to show the hole is tapped. The callout already says it.
 - **Do** use Clearance instead of looking up a bolt hole size. Pick the bolt and the fit, and the table gives the drill.
-- **Do** use Edit Feature to give a clearance hole another bolt. It reopens as Clearance with its Size, Fit and Screw head, and a new Size sizes the hole and its counterbore again. A Clearance diameter you typed stays yours.
+- **Do** use Edit Feature to give a clearance hole another bolt. It reopens as Clearance with its Size, Fit and Screw head, and a new Size sizes the hole and its counterbore again. A Clearance diameter you typed stays yours while the Size stays; a new Size shows that size's table diameter instead.
 - **Do** turn off Full thread depth on blind tapped holes and set a Thread depth shorter than the drill Depth, so a standard tap doesn't bottom out.
 - **Do** type the unit with the number when the print is in another unit. In a millimetre design, typing 0.75 in enters 19.05 mm.
 - **Don't** expect every hole to work on sheet metal. Sheet metal holes must go straight into a flat panel (plain, counterbored, countersunk or tapped); drill points and countersinks across bends are refused there.

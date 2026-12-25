@@ -3116,6 +3116,13 @@ impl Document {
                 readers.entry(r).or_default().push(&d.name);
             }
         }
+        // A text parameter built from others (`'M' + number(n / (1 mm), 0)`) reads them too, and
+        // a thread or bolt size names it.
+        for t in self.text_params.iter().filter(|t| t.built) {
+            for r in crate::text_params::references(&t.text) {
+                readers.entry(r).or_default().push(&t.name);
+            }
+        }
         let propagate = |affected: &mut BTreeSet<String>, mut pending: Vec<String>| {
             while let Some(changed) = pending.pop() {
                 for reader in readers.get(&changed).into_iter().flatten() {

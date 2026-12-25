@@ -6786,13 +6786,18 @@ impl Document {
 
 /// The values features are evaluated with: the parameters, and the design's length unit.
 pub(crate) fn evaluation_values(doc: &Document) -> (BTreeMap<String, Value>, BTreeMap<String, String>) {
-    let (mut vals, perr) = doc.param_values();
+    let (vals, perr) = doc.param_values();
+    (evaluation_values_from(doc, vals), perr)
+}
+
+/// Parameter values `vals` with the design's length unit beside them, as features read bare numbers.
+fn evaluation_values_from(doc: &Document, mut vals: BTreeMap<String, Value>) -> BTreeMap<String, Value> {
     if let Some((Kind::Length, scale)) = expr::unit_info(doc.units.trim())
         && scale != 1.0
     {
         vals.insert(DESIGN_LEN.into(), Value::num(scale));
     }
-    (vals, perr)
+    vals
 }
 
 /// Parameter values and errors available to feature `feature_index` given the evaluated prefix
@@ -22243,6 +22248,24 @@ pub struct HoleDrilled {
     pub nominal: f64,
     /// The counterbore's or countersink's diameter at the face (mm), for a hole that has one.
     pub recess: Option<f64>,
+    /// The far seat's diameter (mm), for a hole that has one.
+    pub far_recess: Option<f64>,
+    /// The wall a modelled thread cuts in place of the drill (mm): its crest, by its class.
+    pub bore: Option<f64>,
+}
+
+impl HoleDrilled {
+    /// Whether a bore `wall` mm across is the hole's own as drilled (#36051): its drill, or the
+    /// wall a modelled thread cuts. One resized later (a Scale) is none.
+    pub fn is_bore(&self, wall: f64) -> bool {
+        [Some(self.diameter), self.bore].into_iter().flatten().any(|d| (d - wall).abs() <= 1e-4)
+    }
+
+    /// Whether a wall `wall` mm across is the hole's counterbore or countersink as cut (#36051),
+    /// its allowance included: the near one, or with `far` the far seat.
+    pub fn is_recess(&self, wall: f64, far: bool) -> bool {
+        (if far { self.far_recess } else { self.recess }).is_some_and(|d| (d - wall).abs() <= 1e-4)
+    }
 }
 
 impl Document {
@@ -22251,20 +22274,36 @@ impl Document {
     /// ([`hole_diameter`], [`hole_recess`]). `None` for a feature that is no hole or whose sizes
     /// don't evaluate.
     pub fn hole_drilled(&self, id: u64) -> Option<HoleDrilled> {
-        self.hole_drilled_with(self.feature(id)?, &self.param_values().0)
+        self.hole_drilled_with(self.feature(id)?, &self.evaluation_values())
     }
 
-    /// [`Document::hole_drilled`] of feature `f` with parameter values `vals` already read.
+    /// [`Document::hole_drilled`] of feature `f` with parameter values `vals` already read. A bare
+    /// number in its sizes is in the design's length unit, as the feature reads it, also with
+    /// [`Document::param_values`] given.
     pub fn hole_drilled_with(&self, f: &Feature, vals: &BTreeMap<String, Value>) -> Option<HoleDrilled> {
-        let FeatureKind::Hole { diameter, hole, .. } = &f.kind else { return None };
+        let FeatureKind::Hole { diameter, hole, far, .. } = &f.kind else { return None };
+        let with_unit;
+        let mm = !matches!(expr::unit_info(self.units.trim()), Some((Kind::Length, scale)) if scale != 1.0);
+        let vals = if mm || vals.contains_key(DESIGN_LEN) {
+            vals
+        } else {
+            with_unit = evaluation_values_from(self, vals.clone());
+            &with_unit
+        };
         let length = |e: &crate::Expr| val(vals, e, Kind::Length).ok().filter(|v| v.is_finite());
-        let d = length(&hole_diameter(self, vals, f, diameter).ok()?)?;
+        let drill = hole_diameter(self, vals, f, diameter).ok()?;
+        let d = length(&drill)?;
         let nominal = length(&hole_size(self, vals, f, diameter).ok()?)?;
         let recess = match hole_recess(vals, f, hole).ok()? {
             HoleKind::Counterbore { cb_diameter: w, .. } | HoleKind::Countersink { cs_diameter: w, .. } => Some(length(&w)?),
             HoleKind::Simple | HoleKind::Drilled { .. } => None,
         };
-        Some(HoleDrilled { diameter: d, nominal, recess })
+        let far_recess = match hole_far_seat(vals, f, far.as_ref()).ok()? {
+            Some(crate::HoleSeat::Counterbore { cb_diameter: w, .. } | crate::HoleSeat::Countersink { cs_diameter: w, .. }) => length(&w),
+            None => None,
+        };
+        let bore = modelled_crest(self, vals, f, &drill).map(|r| 2.0 * r);
+        Some(HoleDrilled { diameter: d, nominal, recess, far_recess, bore })
     }
 
     /// What a clearance hole's bolt `size` comes to now (#36051): a size written out as it stands,
@@ -22293,7 +22332,7 @@ impl Document {
     /// the table lacks.
     pub fn hole_nominal(&self, f: &Feature) -> Result<crate::Expr> {
         let FeatureKind::Hole { diameter, .. } = &f.kind else { return Err(DocError::Invalid("not a hole".into())) };
-        hole_size(self, &self.param_values().0, f, diameter)
+        hole_size(self, &self.evaluation_values(), f, diameter)
     }
 }
 
@@ -22309,7 +22348,18 @@ impl Document {
 /// thread (its hole keeps its drill), and a drill the thread does not fit or whose size the thread
 /// service does not give: the thread refuses those, as before.
 fn tapped_bore(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, diameter: &crate::Expr) -> Option<f64> {
-    let FeatureKind::Hole { thread: Some(source), modeled: true, face_as_drawn: false, drilled_then_sized: false, thread_class, .. } = &f.kind else {
+    if matches!(f.kind, FeatureKind::Hole { drilled_then_sized: true, .. }) {
+        return None;
+    }
+    modelled_crest(doc, vals, f, diameter)
+}
+
+/// The radius of the wall a hole's modelled thread leaves (#36051): [`tapped_bore`]'s, also for an
+/// older design's hole drilled at its drill (`drilled_then_sized`), whose thread then moves the
+/// wall to the same size. `None` for a cosmetic thread, one kept as drawn, a taper or pipe thread,
+/// and a drill the thread does not fit.
+fn modelled_crest(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, diameter: &crate::Expr) -> Option<f64> {
+    let FeatureKind::Hole { thread: Some(source), modeled: true, face_as_drawn: false, thread_class, .. } = &f.kind else {
         return None;
     };
     let thread = crate::tapped_thread(&doc.eval_thread_designation(source, vals)).ok()?;

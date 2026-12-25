@@ -775,8 +775,14 @@ fn one_hole(
     );
     let stages = if profile.described(dmin, counterbore.as_ref(), countersink.as_ref()) { Vec::new() } else { profile.stages() };
     let source = wall.and_then(|face| source_of(doc, b, face, sources));
-    let (clearance, allowance) = source.as_ref().map_or((None, None), |(_, _, standard)| standard.clone());
-    let (source_feature, thread) = match source.map(|(f, t, _)| (f, t)) {
+    // The standard is named only while the wall is the one its feature drilled, or a modelled
+    // thread's bare bore: one resized later (a Scale) is a plain hole of its size (#36051).
+    let as_drilled = source.as_ref().is_some_and(|(_, _, (_, _, drilled))| drilled.is_some_and(|h| h.is_bore(dmin)));
+    let (clearance, allowance) = match source.as_ref().map(|(_, _, standard)| standard.clone()) {
+        Some((bolt, allowance, _)) if as_drilled => (bolt, allowance),
+        _ => (None, None),
+    };
+    let (source_feature, thread) = match source.map(|(f, t, _)| (f, t.filter(|_| as_drilled))) {
         // A copy a body mirror made keeps the hole's face names, so it traces to the Hole
         // feature, but its thread turns the other way: the hand is the evaluated thread's, the
         // one of the feature's own size on the hole's axis (not a thread on a wider step of it).
@@ -978,8 +984,9 @@ struct Sources {
 }
 
 /// What a hole feature keeps of the standard it was made to (#36051): the bolt a clearance hole was
-/// made for, and the print allowance it is drilled with (mm).
-type Standard = (Option<HoleBolt>, Option<f64>);
+/// made for, the print allowance it is drilled with (mm), and its sizes as drilled, which its walls
+/// have while nothing later (a Scale) resized them.
+type Standard = (Option<HoleBolt>, Option<f64>, Option<solidcraft_doc::HoleDrilled>);
 
 /// The feature the narrowest bore's wall traces to by its face name, its thread when that is a
 /// hole feature that taps it, and the standard a hole feature keeps ([`Standard`]).
@@ -1011,10 +1018,11 @@ fn source_of(doc: &Document, b: &ModelBody, face: usize, sources: &mut Sources) 
             // A tapped hole is the thread's, and one drilled at a diameter of its own is its own:
             // their record of a bolt is none of their standard.
             let bolt = clearance.as_ref().zip(doc.hole_table_bolt(feature, values)).map(|(c, size)| HoleBolt { size, fit: c.fit.clone() });
-            let allowance = allowance.as_ref().and_then(|_| doc.hole_drilled_with(feature, values)).map(|h| round(h.diameter - h.nominal));
-            (bolt, allowance)
+            let drilled = doc.hole_drilled_with(feature, values);
+            let allowance = allowance.as_ref().and(drilled.as_ref()).map(|h| round(h.diameter - h.nominal));
+            (bolt, allowance, drilled)
         }
-        _ => (None, None),
+        _ => (None, None, None),
     };
     Some((SourceFeature { id, name: feature.name.clone() }, thread, standard))
 }

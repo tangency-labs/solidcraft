@@ -8487,7 +8487,7 @@ pub(super) fn brief(text: &str) -> String {
 }
 
 /// `head_gap`'s default: the room left each side of a cap screw's head and below it, in mm.
-const HEAD_GAP_MM: f64 = 0.5;
+pub const HEAD_GAP_MM: f64 = 0.5;
 
 /// The counterbore `head` makes for a cap screw of `size` (`M4`) with the default `head_gap`:
 /// its diameter and depth in mm, as the Hole dialog shows them before the command runs. `None`
@@ -8863,9 +8863,8 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     let bolt = match (given_bolt, follows) {
         (Some(_), Some(c)) => match s.doc.hole_bolt_size(c, &s.doc.param_values().0) {
             Ok(now) => Some(now).filter(|now| now != c),
-            // Shaped as a parameter's name (`M4x_nothing`), it is read as one, not as the size its
-            // start would be.
-            Err(e) if clearance_size_name(c).is_some() => return Err(bad(cmd, format!("clearance `{c}` is read as a parameter: {e}"))),
+            // No parameter's name nor an expression that comes to a size: the size as written, as
+            // before (`M5x16mm` is M5, as the table reads it).
             Err(_) => None,
         },
         _ => None,
@@ -9034,15 +9033,16 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     // What a clearance hole was sized from, kept so that an edit can size it again for another bolt
     // (#17948): a size and fit the table has (a diameter given with them is the hole's own), and
     // the head its recess was sized to.
-    // A tapped hole is the thread's, whatever it was drilled to: it has none. The head is kept even
-    // when the recess's sizes were all given, so Edit Hole shows the head they were typed over.
+    // A tapped hole is the thread's, whatever it was drilled to: it has none, but for a recess its
+    // screw's head sized, which grows by the allowance as a clearance hole's does. The head is kept
+    // even when the recess's sizes were all given, so Edit Hole shows the head they were typed over.
     // A bolt given as a text parameter is kept as given, with the diameter the table gave: the
     // hole follows it while its diameter is that text, and a diameter given is its own (#36051).
-    let clearance = bolt.filter(|_| tapped.is_none()).and_then(|size| {
+    let clearance = bolt.filter(|_| tapped.is_none() || head_diameter.is_some()).and_then(|size| {
         let fit = str_(p, "fit").unwrap_or("normal").to_ascii_lowercase();
         clearance_diameter(size, &fit)?;
-        let table_diameter = follows.filter(|_| expr(p, "diameter").is_none()).map(|_| diameter.as_str().to_string());
-        let size = match follows {
+        let table_diameter = follows.filter(|_| expr(p, "diameter").is_none() && tapped.is_none()).map(|_| diameter.as_str().to_string());
+        let size = match follows.filter(|_| tapped.is_none()) {
             Some(given) => given.to_string(),
             None => clearance_size_name(size)?,
         };
