@@ -2993,8 +2993,10 @@ fn match_speed_at_join(first: &Curve, next: &mut Curve) -> Result<()> {
     let ends_at = speed(first, first.natural_interval().max(), true)?;
     let starts_at = speed(next, span.min(), false)?;
     let length = span.length() * (starts_at / ends_at);
-    if length.is_finite() && length > crate::math::EFF_ZERO {
-        next.scale_knot_vector(span.min(), span.min() + length)?;
+    let end = span.min() + length;
+    // Far from zero a short length can round away: `end` is then the start itself.
+    if end.is_finite() && length > crate::math::EFF_ZERO && end > span.min() {
+        next.scale_knot_vector(span.min(), end)?;
     }
     Ok(())
 }
