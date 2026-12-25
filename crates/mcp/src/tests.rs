@@ -118,6 +118,20 @@ fn headless_catalogue_atomic_batch_failure_keeps_presets_and_layout_and_session_
     assert!(app_session().run_script(&json!({"commands":[{"command":"layout.get"}]})).is_err());
 }
 
+/// A headless server holds work while its design has changes not saved, and not before or after:
+/// quitting the app may ask it to stop only when it holds none (solidcraft_io::at_work).
+#[test]
+fn a_headless_server_holds_work_while_its_design_is_not_saved() {
+    use crate::Backend;
+    let dir = tempfile::tempdir_in(solidcraft_engine::io::vfs::temp_dir()).unwrap();
+    let mut h = Headless::new(solidcraft_engine_app::session());
+    assert!(!h.holds_work(), "a new design holds nothing");
+    h.call("engine.execute", json!({"command": "parameters.add", "params": {"name": "width", "expression": "12 mm"}})).unwrap();
+    assert!(h.holds_work(), "a change not saved");
+    h.call("engine.execute", json!({"command": "file.save", "params": {"path": dir.path().join("Plate.sc")}})).unwrap();
+    assert!(!h.holds_work(), "saved");
+}
+
 /// A headless server's own design, named in `document` by its file's path, is found whichever way
 /// the path is spelled for that file: with `.` in it, and on Windows with `/` for `\` or in other
 /// letter case, as the desktop app finds an open tab by path.
@@ -873,6 +887,29 @@ fn skill_reference_falls_back_to_skill_md_when_reference_md_is_absent() {
 }
 
 #[test]
+fn skill_reference_default_file_resolves_for_every_skill() {
+    let mut s = server();
+    let r = call(&mut s, 1, "tools/list", json!({}));
+    let t = r["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "skill_reference").expect("skill_reference tool");
+    // A client may fill in the schema's default `file` as well as leave it out; both must resolve.
+    let advertised = t["inputSchema"]["properties"]["file"].get("default").cloned();
+    let refused = raw_tool(&mut s, "skill_reference", json!({"skill": "unknown"}));
+    let text = refused["result"]["content"][0]["text"].as_str().unwrap();
+    let skills: Vec<&str> = text.split("Available skills: ").nth(1).expect("list of available skills").split(", ").collect();
+    assert!(skills.len() >= 6, "{skills:?}");
+    for skill in skills {
+        let mut args = json!({"skill": skill});
+        if let Some(file) = &advertised {
+            args["file"] = file.clone();
+        }
+        let r = raw_tool(&mut s, "skill_reference", args);
+        assert!(r.get("error").is_none(), "{skill}: {r}");
+        assert_ne!(r["result"]["isError"], json!(true), "{skill}: {r}");
+        assert!(!r["result"]["content"][0]["text"].as_str().unwrap_or("").is_empty(), "{skill}: {r}");
+    }
+}
+
+#[test]
 fn skill_reference_refuses_unknown_names_and_paths_with_available_choices() {
     let mut s = server();
     let skills = [
@@ -917,7 +954,8 @@ fn skill_reference_is_advertised_as_read_only() {
     assert_eq!(t["annotations"]["destructiveHint"], false);
     assert_eq!(t["annotations"]["openWorldHint"], false);
     assert_eq!(t["inputSchema"]["required"], json!(["skill"]));
-    assert_eq!(t["inputSchema"]["properties"]["file"]["default"], "reference.md");
+    // The default file differs per skill, so the schema names none: a client that fills in schema defaults would ask for a file some skills lack.
+    assert!(t["inputSchema"]["properties"]["file"].get("default").is_none(), "{}", t["inputSchema"]["properties"]["file"]);
     // The description names every skill the tool serves, so an agent that trusts it finds them all (#19633).
     let description = t["description"].as_str().unwrap();
     let refused = raw_tool(&mut s, "skill_reference", json!({"skill": "unknown"}));
@@ -8093,6 +8131,21 @@ fn completion_suggests_bodies_sketches_features_commands_skills_and_prompt_args(
     let scoped_files = complete(&mut s, json!({"type": "ref/resource", "uri": "solidcraft://skill/solidcraft-checking/{file}"}), "file", "ref");
     assert_eq!(scoped_files, ["reference/check-loop.md", "reference/porting.md"]);
 
+    // A client names the skill it has chosen in `context.arguments` (MCP 2025-06-18).
+    let files_of = |s: &mut Server, chosen: Value| {
+        let template = json!({"type": "ref/resource", "uri": "solidcraft://skill/{skill}/{file}"});
+        let params = json!({"ref": template, "argument": {"name": "file", "value": ""}, "context": {"arguments": chosen}});
+        call(s, 1, "completion/complete", params)["result"]["completion"]["values"].clone()
+    };
+    assert_eq!(files_of(&mut s, json!({"skill": "solidcraft-checking"})), json!(["SKILL.md", "reference/check-loop.md", "reference/porting.md"]));
+    assert_eq!(files_of(&mut s, json!({"skill": "no-such-skill"})), json!([]));
+    // A `/` in the value stays part of the skill's name.
+    assert_eq!(files_of(&mut s, json!({"skill": "solidcraft-checking/no-such"})), json!([]));
+    // Nothing usable chosen: every skill's files, as without `context`.
+    for chosen in [json!({"skill": 5}), json!({"skill": ""}), json!({"file": "SKILL.md"})] {
+        assert_eq!(files_of(&mut s, chosen.clone()), json!(all_files), "{chosen}");
+    }
+
     // ref/prompt argument completions
     let edit_targets = complete(&mut s, json!({"type": "ref/prompt", "name": "edit-design"}), "target", "Br");
     assert_eq!(edit_targets, ["Bracket"]);
@@ -8259,6 +8312,36 @@ fn batch_dry_run_refuses_disk_writing_and_external_steps_without_touching_disk_o
     let after = tool(&mut s, "inspect_design", json!({"measure": false, "sketches": false}));
     assert_eq!(after["undo"], before["undo"], "{after}");
     assert_eq!(after["params"], before["params"], "{after}");
+}
+
+#[test]
+fn batch_dry_run_refuses_commands_that_write_part_files() {
+    let mut s = server();
+    let dir = tempfile::tempdir_in(solidcraft_engine::io::vfs::temp_dir()).unwrap();
+    for (command, params) in [
+        ("component.create", json!({"name": "Plate"})),
+        ("solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new"})),
+        ("component.activate.parent", json!({})),
+        ("file.save_as", json!({"path": dir.path().join("Demo.sc").to_string_lossy()})),
+    ] {
+        tool(&mut s, "execute", json!({"command": command, "params": params}));
+    }
+    let explicit = dir.path().join("Saved.scprt");
+    for (command, params) in [
+        ("component.save_part", json!({"component": "Plate", "path": explicit.to_string_lossy()})),
+        ("component.save_part", json!({"component": "Plate"})),
+        ("component.split_all", json!({})),
+    ] {
+        let step = json!({"command": command, "params": params});
+        let r = raw_tool(&mut s, "batch", json!({"dry_run": true, "commands": [step]}));
+        for path in [&explicit, &dir.path().join("Plate.scprt")] {
+            assert!(!path.exists(), "dry_run wrote {} for {command}", path.display());
+        }
+        assert_eq!(r["result"]["isError"], true, "{command}: {r}");
+        let body: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let err = body["failed"]["error"].as_str().unwrap();
+        assert!(err.contains(command) && err.contains("dry_run"), "{command}: {err}");
+    }
 }
 
 #[test]
@@ -11902,6 +11985,76 @@ fn strict_mcp_suggestions_guide_common_agent_mistakes_without_fuzzing() {
     // Degree-valued FOV on screenshot is rejected with a radians hint.
     let e = err_text(&mut s, "screenshot", json!({"camera": {"target": [0, 0, 0], "yaw": 0.5, "pitch": 0.5, "distance": 50, "fov": 32}}));
     assert!(e.contains("`fov` is 32,") && e.contains("radians") && e.contains("0.56"), "{e}");
+}
+
+/// Set in the child that [`a_message_counts_as_at_work_until_its_reply_is_flushed`] starts.
+const AT_WORK_CHILD: &str = "SOLIDCRAFT_MCP_AT_WORK_CHILD";
+
+/// The child half of [`a_message_counts_as_at_work_until_its_reply_is_flushed`]: in a process of
+/// its own, since agreeing to stop is for good and every later message would wait for the end.
+#[test]
+fn at_work_until_flushed_child() {
+    use std::io::Write;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    if std::env::var_os(AT_WORK_CHILD).is_none() {
+        return;
+    }
+    /// stdout as a client that reads slowly: each flush waits until it is let through.
+    struct Slow {
+        flushing: mpsc::Sender<()>,
+        through: mpsc::Receiver<()>,
+    }
+    impl Write for Slow {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            let _ = self.flushing.send(());
+            self.through.recv().map_err(|_| std::io::Error::other("closed"))
+        }
+    }
+    let (flushing_tx, flushing) = mpsc::channel();
+    let (through, through_rx) = mpsc::channel();
+    let (stdin_r, mut stdin_w) = std::io::pipe().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut server = crate::Server::new(Box::new(Headless::default()));
+        server.serve_stdio(std::io::BufReader::new(stdin_r), Slow { flushing: flushing_tx, through: through_rx })
+    });
+    // Two requests at once: the second waits its turn behind the first.
+    for id in [1, 2] {
+        writeln!(stdin_w, "{}", json!({"jsonrpc": "2.0", "id": id, "method": "ping"})).unwrap();
+    }
+    stdin_w.flush().unwrap();
+    for reply in ["the first", "the second"] {
+        flushing.recv_timeout(Duration::from_secs(30)).expect("a reply reaches stdout");
+        assert!(solidcraft_mcp_server::requests_in_progress() > 0, "{reply} reply, made but not delivered, is at work");
+        assert!(!solidcraft_mcp_server::stop_when_idle(), "no stop while {reply} reply waits to be delivered");
+        through.send(()).unwrap();
+    }
+    // Both delivered: now the process is idle and agrees.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !solidcraft_mcp_server::stop_when_idle() {
+        assert!(Instant::now() < deadline, "idle once both replies are delivered");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(stdin_w);
+    drop(through);
+    let _ = server.join();
+}
+
+/// A message counts as at work from when it is read until its reply is written and flushed: a
+/// server never agrees to stop with a reply made but not delivered (a save done, its answer
+/// lost), nor between two requests it has read (solidcraft_io::at_work).
+#[test]
+fn a_message_counts_as_at_work_until_its_reply_is_flushed() {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tests::at_work_until_flushed_child", "--nocapture", "--test-threads=1"])
+        .env(AT_WORK_CHILD, "1")
+        .output()
+        .unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && text.contains("1 passed"), "{text}");
 }
 
 /// `docs/mcp.md` says which tools the server lists and documents each tool's parameters in one

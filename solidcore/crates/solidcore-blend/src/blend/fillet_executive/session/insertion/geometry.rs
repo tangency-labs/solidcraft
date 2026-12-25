@@ -21,7 +21,7 @@ use crate::intersect::point_class::ClassGeometry;
 use crate::math::Point3;
 use crate::surface::surface::Surface;
 use crate::surface::volume::Volume;
-use crate::topology::brep::p3::topology_ref;
+use crate::topology::brep::p3::{topology_entity, topology_ref};
 use crate::topology::proto_topology::p1::{ProtoGeometry, ProtoTopology};
 use crate::topology::{Brep, BrepId, FaceId};
 use crate::{EntityRef, Result, SolidError};
@@ -798,25 +798,29 @@ impl<'a> InsertionGeometry<'a> {
         ] {
             let body = self.body(role);
             let serial = body.notify_serial()?;
-            let canonical = body
-                .faces()
-                .ids()
-                .map(EntityRef::Face)
-                .chain(body.edges().ids().map(EntityRef::Edge))
-                .chain(body.vertices().ids().map(EntityRef::Vertex));
-            let mut matches = Vec::new();
-            for entity in canonical {
-                if topology_ref(serial, entity) == owner {
-                    matches.push(entity);
-                }
-            }
+            // the key names its entity, so the body's records are not searched for it
+            let mut matches: Vec<EntityRef> = topology_entity(serial, owner.key)
+                .filter(|&entity| {
+                    topology_ref(serial, entity) == owner
+                        && match entity {
+                            EntityRef::Face(id) => body.face(id).is_ok(),
+                            EntityRef::Edge(id) => body.edge(id).is_ok(),
+                            EntityRef::Vertex(id) => body.vertex(id).is_ok(),
+                            _ => false,
+                        }
+                })
+                .into_iter()
+                .collect();
             for (&entity, &producer) in body.geometry_owner_keys() {
+                if producer != owner || matches.contains(&entity) {
+                    continue;
+                }
                 let live = match entity {
                     EntityRef::Face(id) => body.face(id).is_ok(),
                     EntityRef::Edge(id) => body.edge(id).is_ok(),
                     _ => false,
                 };
-                if live && producer == owner && !matches.contains(&entity) {
+                if live {
                     matches.push(entity);
                 }
             }

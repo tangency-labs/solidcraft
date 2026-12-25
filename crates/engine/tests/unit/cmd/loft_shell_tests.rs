@@ -65,6 +65,15 @@ fn a_loft_from_an_octagon_to_a_circle_still_shells() {
     shells_to(&[(Polygon(8, 10.0), Circle(9.0), 25.0, 0.4, false, 677.2039), (Polygon(8, 10.0), Circle(8.6), 25.0, 0.36, false, 600.369)]);
 }
 
+/// 0.69.0 and 0.71.0 build this wall, with this volume. The quick try leaves a gap open at a corner
+/// between two sides, and the full try after it closes it (#38609, #39354).
+#[test]
+fn a_wall_whose_corner_only_the_full_try_closes_shells() {
+    solidcraft_kernel::rigor::following_designs(|| {
+        shells_to(&[(Polygon(6, 10.0), Circle(5.0), 8.0, 2.0, true, 678.6997)]);
+    });
+}
+
 /// Shells the loft from the first section to the second, `height` above it, to a wall inside it,
 /// open at the top and, where asked, at the bottom, and compares the volume.
 fn shells_to(cases: &[(Section, Section, f64, f64, bool, f64)]) {
@@ -81,6 +90,42 @@ fn shells_to(cases: &[(Section, Section, f64, f64, bool, f64)]) {
         let said = run(&mut s, "inspect.measure", json!({}));
         let got = said["bodies"][0]["volume_mm3"].as_f64().unwrap();
         assert!((got - want).abs() < 2e-4, "case {n}: {got} mm³, not {want}");
+    }
+}
+
+/// #38812: a 60 degree slice of a low cone, radius 100 at the bottom and 20 at the top, 5 high,
+/// shelled inside with no opening. The inside of the cone wall is extended to its tip to meet the
+/// slice's flat sides, and that tip came out a few 1e-12 mm wide or not by the wall's last digits:
+/// of these walls, 1.1, 1.24 and 1.98 mm built and the others were refused.
+///
+/// The hollow is, at each height, the part of a disc in the wedge that the two flat sides make,
+/// each moved in by the wall: two sectors, less the triangles to the wedge's own tip.
+#[test]
+fn a_slice_of_a_low_cone_shells_at_every_wall() {
+    let (low, high, height, half) = (100.0, 20.0, 5.0, std::f64::consts::PI / 6.0);
+    let slope: f64 = height / (low - high);
+    for t in [1.06, 1.1, 1.24, 1.25, 1.26, 1.44, 1.48, 1.64, 1.86, 1.98] {
+        let area = |z: f64| {
+            let r: f64 = low - (z + t * (1.0 + slope * slope).sqrt()) / slope;
+            let angle = half - (t / r).det_asin();
+            r * r * angle - t / half.det_sin() * r * angle.det_sin()
+        };
+        let steps = 2000;
+        let step = (height - 2.0 * t) / f64::from(steps);
+        let hollow: f64 =
+            (0..=steps).map(|i| area(t + f64::from(i) * step) * if i == 0 || i == steps { 1.0 } else { f64::from(2 + 2 * (i % 2)) }).sum::<f64>()
+                * step
+                / 3.0;
+        let want = half / 3.0 * height * (low * low + low * high + high * high) - hollow;
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [low, 0], [high, height], [0, height]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"sketch": "Sketch1", "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "angle": "60 deg"}));
+        run(&mut s, "solid.shell", json!({"faces": [], "thickness": t, "direction": "inside"}));
+        let said = run(&mut s, "inspect.measure", json!({}));
+        let got = said["bodies"][0]["volume_mm3"].as_f64().unwrap();
+        assert!((got - want).abs() < 1e-6 * want, "{t} mm: {got} mm³, not {want}");
     }
 }
 

@@ -11,6 +11,36 @@ fn face() -> LinkSource {
     LinkSource::Face { body: "Case".into(), at: Vec3::ZERO }
 }
 
+/// #38476: a projected line that comes back from its other end, where the outline also gains an edge
+/// and is laid out again, keeps the way it ran, as it does where the outline is only resized: what
+/// turns about it or was offset from it stays on its side.
+#[test]
+fn a_projected_line_laid_out_again_from_its_other_end_keeps_its_direction() {
+    let names = |n: usize| (0..n).map(|i| format!("e{i}")).collect::<Vec<_>>();
+    let mut sk = Sketch::new();
+    let link = sk.add_link(LinkKind::Project, face(), &square(10.0)).unwrap();
+    sk.set_link_curve_edges(&link, &square(10.0), &names(4));
+    let ids: Vec<String> = sk.link_curves(&link).iter().map(|c| sk.curves[*c].id.clone()).collect();
+    let ends = |sk: &Sketch, id: &str| match sk.curves[sk.curve_index(id).unwrap()].kind {
+        CurveKind::Line { a, b } => (sk.points[a].pos, sk.points[b].pos),
+        ref other => panic!("{other:?}"),
+    };
+    // Twice the size, a hole added, and the first edge given from its other end.
+    let mut fresh = square(20.0);
+    let LinkGeom::Line(a, b) = fresh[0] else { panic!() };
+    fresh[0] = LinkGeom::Line(b, a);
+    fresh.push(LinkGeom::Circle(Vec2::ZERO, 2.0));
+    let update = sk.update_link_named_detail(&link, &fresh, &names(5)).unwrap();
+    assert!(update.rebuilt, "another edge lays the outline out again");
+    assert_eq!(ends(&sk, &ids[0]), (a, b), "from -X to +X, as before");
+    assert_eq!(ends(&sk, &ids[1]), (b, Vec2::new(20.0, 20.0)));
+    assert!(solve(&mut sk).ok());
+    // The same outline again changes nothing.
+    let update = sk.update_link_named_detail(&link, &fresh, &names(5)).unwrap();
+    assert!(!update.rebuilt);
+    assert_eq!(ends(&sk, &ids[0]), (a, b));
+}
+
 #[test]
 fn named_projection_kind_changes_keep_ids_and_offset_direction_only_for_the_same_whole_edge() {
     for reverse in [false, true] {
@@ -420,6 +450,65 @@ fn a_hole_tangent_to_another_loop_projects_and_refreshes() {
     assert!(sk.link(&link).unwrap().lost);
 }
 
+/// A hole tangent to its face's edge where the model has a corner point (#38026): the edge's arc
+/// starts there, or the edge and the hole both end there. The link is current, for a round and a
+/// straight edge, with the hole a rounding error short of the touch or past it.
+#[test]
+fn a_hole_tangent_to_an_edge_at_a_corner_point_projects() {
+    let arc = |c: Vec2, a: Vec2, b: Vec2| LinkGeom::Arc { c, a, b };
+    let circle = |c: Vec2, r: f64, seam: Vec2| {
+        let far = c - (seam - c).normalized().unwrap() * r;
+        [arc(c, seam, far), arc(c, far, seam)]
+    };
+    let mut faces = Vec::new();
+    for turn in [0.0, 0.3, 2.0, 3.5] {
+        let d = Vec2::from_angle(turn);
+        for gap in [-5e-8, -1e-9, 0.0, 1e-9, 5e-8] {
+            let (o, hole) = (Vec2::new(3.0, -7.0), Vec2::new(3.0, -7.0) + d * (9.0 + gap));
+            let corner = o + d * 10.0;
+            // The hole is a whole circle, and the edge's first arc starts a hair past the touch.
+            let past = o + Vec2::from_angle(turn + 1e-10) * 10.0;
+            faces.push([circle(o, 10.0, past).to_vec(), vec![LinkGeom::Circle(hole, 1.0)]].concat());
+            // Both circles end at the corner.
+            faces.push([circle(o, 10.0, corner), circle(hole, 1.0, corner)].concat());
+            // A straight edge, split at the corner, that the hole ends at too.
+            let (side, foot) = (d.perp() * 20.0, corner - d * 30.0);
+            let p = [corner - side, corner, corner + side, foot + side, foot - side];
+            let plate = (0..5).map(|i| LinkGeom::Line(p[i], p[(i + 1) % 5])).collect::<Vec<_>>();
+            faces.push([plate, circle(hole, 1.0, corner).to_vec()].concat());
+        }
+    }
+    for (n, geom) in faces.iter().enumerate() {
+        let mut sk = Sketch::new();
+        let link = sk.add_link(LinkKind::Project, face(), geom).unwrap();
+        assert_eq!(sk.link_curves(&link).len(), geom.len(), "face {n}");
+        assert!(sk.update_link(&link, geom).is_ok(), "face {n}");
+        assert!(!sk.link(&link).unwrap().lost, "face {n}");
+    }
+}
+
+/// Loops that share a corner and also cross, or touch at another place, are still refused
+/// (#38026): only a tangency at the shared corner itself is a plain touch.
+#[test]
+fn loops_that_share_a_corner_and_meet_elsewhere_are_refused() {
+    let arc = |c: Vec2, a: Vec2, b: Vec2| LinkGeom::Arc { c, a, b };
+    let v = Vec2::new;
+    let edge =
+        [arc(Vec2::ZERO, v(10.0, 0.0), v(0.0, 10.0)), arc(Vec2::ZERO, v(0.0, 10.0), v(0.0, -10.0)), arc(Vec2::ZERO, v(0.0, -10.0), v(10.0, 0.0))];
+    // A circle through the corner (10, 0) that crosses the edge there and once more.
+    let crossing = [arc(v(10.0, 1.0), v(10.0, 0.0), v(10.0, 2.0)), arc(v(10.0, 1.0), v(10.0, 2.0), v(10.0, 0.0))];
+    // A hole from the corner to the far side of the edge, touching it at (-10, 0).
+    let touching =
+        [LinkGeom::Line(v(10.0, 0.0), v(-9.0, 1.0)), arc(v(-9.0, 0.0), v(-9.0, 1.0), v(-9.0, -1.0)), LinkGeom::Line(v(-9.0, -1.0), v(10.0, 0.0))];
+    for (name, hole) in [("crossing", &crossing[..]), ("touching elsewhere", &touching[..])] {
+        let geom = [&edge[..], hole].concat();
+        let mut sk = Sketch::new();
+        let link = sk.add_link(LinkKind::Project, face(), &geom).unwrap();
+        assert!(sk.update_link(&link, &geom).is_err(), "{name}");
+        assert!(sk.link(&link).unwrap().lost, "{name}");
+    }
+}
+
 /// A plate with a block and a pad joined on it: the pad's corner meets the block's corner
 /// (#20619). Both footprints are inner loops that share one vertex when `pad_x` is 30, and
 /// overlap the block's edge when it is 29.
@@ -744,6 +833,7 @@ fn edge_on_face_saved_as_a_line_pair_keeps_the_line_an_offset_follows() {
         frozen: false,
         hidden: false,
         omit_edges: Vec::new(),
+        scan_fit: false,
         read_planes: None,
     });
     let ids: Vec<String> = sk.link_curves(&link).iter().map(|c| sk.curves[*c].id.clone()).collect();
