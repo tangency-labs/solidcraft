@@ -1,0 +1,1 @@
+blend: a round whose contact line on a sphere runs into a wall standing on it builds, cut off by that wall carried on into the ball, where it was refused

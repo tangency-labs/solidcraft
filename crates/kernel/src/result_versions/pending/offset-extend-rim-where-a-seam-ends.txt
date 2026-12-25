@@ -1,0 +1,1 @@
+offset: Surface Extend picked where a tube's or cone's seam meets its rim moves the rim, where it could carry the seam on sideways and leave the rim, or be refused (#37398)

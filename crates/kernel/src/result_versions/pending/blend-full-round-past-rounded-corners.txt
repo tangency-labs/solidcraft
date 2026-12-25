@@ -1,0 +1,1 @@
+blend: a full round of a thin curved rim past rounded corners is built whole, also where a reduced radius was used (#36152)

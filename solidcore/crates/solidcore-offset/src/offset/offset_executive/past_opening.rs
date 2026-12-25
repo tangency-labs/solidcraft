@@ -63,6 +63,7 @@ use super::cancel::privately;
 use super::clip::{cutter_beyond, edge_hull, face_hull, projection};
 use super::consumed::{plane, Plane};
 use super::p2::{inset_surface, OffsetNotifications, ShellOptions};
+use super::step_gaps::LoopGaps;
 use super::{isolated, reach};
 use crate::boolean::api_brep::{boolean_difference, boolean_intersection, boolean_union};
 use crate::error::Result;
@@ -397,7 +398,7 @@ fn side_cavity(k: &mut Kernel, side: Side, options: ShellOptions) -> Result<Opti
         Err(_) => return Ok(None),
     }
     declined(as_it_came(k, |k| {
-        isolated::private_cavity(k, &mut part, options, &open, false)
+        isolated::private_cavity(k, &mut part, options, &open, false, LoopGaps::default())
     }))
 }
 

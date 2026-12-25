@@ -100,25 +100,44 @@ struct Reads {
     count: std::cell::Cell<usize>,
 }
 
-/// The text parameters indexed by name, for reading many texts at once: the words of every built
-/// text look up the names they read in the text list, and a scan of the list per name per text
-/// made a design with many text parameters take quadratic time to list (#29895). Built once per
-/// listing; of a repeated name the first wins, as [`Document::text_param`]'s scan finds it.
+/// The text parameters by name, for reading texts: the words of every built text look up the
+/// names they read in the text list, and a scan of the list per name per text made a design with
+/// many text parameters take quadratic time to list (#29895). A few names are found by a scan of
+/// the list; a reader that asks for more gets an index, built once. Indexing every text parameter
+/// to read one of them made each `parameters.add` cost more than the list it added to (#29895).
+/// Of a repeated name the first wins, as [`Document::text_param`]'s scan finds it.
 pub(crate) struct TextLookup<'a> {
-    by_name: BTreeMap<&'a str, &'a TextParam>,
+    params: &'a [TextParam],
+    scans: std::cell::Cell<usize>,
+    by_name: std::cell::OnceCell<BTreeMap<&'a str, &'a TextParam>>,
 }
+
+/// How many names [`TextLookup`] finds by a scan before it indexes the list: enough to read one
+/// text built from a few names, and a fixed number of scans for a listing of any length.
+pub(crate) const SCANNED_NAMES: usize = 8;
 
 impl<'a> TextLookup<'a> {
     pub(crate) fn new(params: &'a [TextParam]) -> Self {
-        let mut by_name = BTreeMap::new();
-        for p in params {
-            by_name.entry(p.name.as_str()).or_insert(p);
-        }
-        Self { by_name }
+        Self { params, scans: std::cell::Cell::new(0), by_name: std::cell::OnceCell::new() }
     }
 
     fn get(&self, name: &str) -> Option<&'a TextParam> {
-        self.by_name.get(name).copied()
+        if self.by_name.get().is_none() && self.scans.get() < SCANNED_NAMES {
+            self.scans.set(self.scans.get() + 1);
+            #[cfg(test)]
+            crate::params::param_rows_tests::count_text_scan();
+            return self.params.iter().find(|p| p.name == name);
+        }
+        let by_name = self.by_name.get_or_init(|| {
+            #[cfg(test)]
+            crate::params::param_rows_tests::count_texts_indexed(self.params.len());
+            let mut by_name = BTreeMap::new();
+            for p in self.params {
+                by_name.entry(p.name.as_str()).or_insert(p);
+            }
+            by_name
+        });
+        by_name.get(name).copied()
     }
 }
 

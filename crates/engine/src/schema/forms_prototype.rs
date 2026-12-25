@@ -611,6 +611,21 @@ pub struct Topology {
     pub fill_mode: FillMode,
     /// CAD fit tolerance in millimetres for refined Fill, Erase and Fill or cap removal.
     pub tolerance: Option<f64>,
+    /// Bridge: rows of faces across the gap, 1 to 64. Each row after the first adds a ring of
+    /// points between the two openings.
+    #[serde(default = "one")]
+    pub segments: usize,
+    /// Bridge: turns the pairing of the two openings' points by this many points, negative the
+    /// other way. 0 pairs the nearest points.
+    #[serde(default)]
+    pub offset: i64,
+    /// Bridge with several segments: how far the rings follow the direction of the faces at both
+    /// openings, from 0 (straight lines between the openings) to 1 (the default).
+    #[serde(default = "full_blend")]
+    pub blend: f64,
+}
+fn full_blend() -> f64 {
+    1.0
 }
 #[derive(Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]

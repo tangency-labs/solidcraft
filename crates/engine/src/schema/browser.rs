@@ -1204,6 +1204,9 @@ pub struct VisibilityState {
     pub hidden_origin: Vec<String>,
     /// Sketches hidden, by feature id.
     pub hidden_sketches: Vec<u64>,
+    /// Occurrence paths where a copy of an otherwise shown sketch is hidden, by feature id.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub hidden_sketch_copies: std::collections::BTreeMap<u64, std::collections::BTreeSet<Vec<u64>>>,
     /// Finished sketches shown although a feature uses them, by feature id.
     pub shown_sketches: Vec<u64>,
     /// Joints whose glyphs are hidden, by id. Present when there are any.
@@ -1284,6 +1287,7 @@ impl From<&solidcraft_doc::Visibility> for VisibilityState {
             hidden_occurrences: v.hidden_occurrences.clone(),
             hidden_origin: v.hidden_origin.clone(),
             hidden_sketches: v.hidden_sketches.clone(),
+            hidden_sketch_copies: v.hidden_sketch_copies.clone(),
             shown_sketches: v.shown_sketches.clone(),
             hidden_joints: v.hidden_joints.clone(),
             hidden_weld_symbols: v.hidden_weld_symbols.clone(),
