@@ -268,6 +268,12 @@ pub(super) struct Evaluated {
 pub(super) fn evaluated(s: &Session, definition: &StudyDefinition, pose: Pose) -> Result<Evaluated> {
     let (study, targets) = read(definition, &mut Sources::of_study(s, pose))?;
     let results = study::evaluate(&study).map_err(refused)?;
+    for (index, ((dimension, target), result)) in study.closing_dimensions.iter().zip(&targets).zip(&results).enumerate() {
+        if target.is_some_and(|target| !(result.closing.nominal - target).is_finite()) {
+            let why = study::ClosingRefusal::Overflow;
+            return Err(refused(StudyRefusal::Closing { index, name: dimension.name.clone(), why }));
+        }
+    }
     let variables = Variables { inputs: &definition.variables, checked: &study.variables };
     Ok(Evaluated {
         satisfied: results.iter().all(|r| r.violations.is_empty()),

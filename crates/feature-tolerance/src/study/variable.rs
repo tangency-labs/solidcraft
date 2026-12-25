@@ -40,6 +40,9 @@ impl Variable {
         if lower > upper {
             return Err(VariableRefusal::LimitsCrossed { lower, upper });
         }
+        if ![Limit::Lower, Limit::Upper].iter().all(|limit| self.at(*limit).is_finite()) {
+            return Err(VariableRefusal::Overflow);
+        }
         Ok(())
     }
 }

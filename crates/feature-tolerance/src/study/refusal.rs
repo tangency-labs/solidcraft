@@ -43,6 +43,8 @@ pub enum VariableRefusal {
     Limits,
     #[error("the lower limit ({lower}) must be <= the upper limit ({upper})")]
     LimitsCrossed { lower: f64, upper: f64 },
+    #[error("the sizes at the limits overflowed finite double precision")]
+    Overflow,
 }
 
 /// Why a closing dimension is refused. An equation kind of its own may add its reasons here.
