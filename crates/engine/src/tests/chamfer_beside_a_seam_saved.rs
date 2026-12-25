@@ -164,7 +164,7 @@ fn a_chamfer_0_72_0_cut_in_under_a_post_stops_at_the_post_when_built_again() {
         let got = bodies[0]["volume_mm3"].as_f64().unwrap();
         assert!((got - volume).abs() < 1e-5, "{when}: {got} against {volume}");
     };
-    holds(&mut s, "shown as saved", 2096.842_710_9, 7);
+    holds(&mut s, "shown as saved", 2_096.842_710_9, 7);
     let said = s.settle_recheck(true).join(" ");
     assert!(said.contains("came out differently"), "{said}");
     run(&mut s, "edit.undo", json!({}));
