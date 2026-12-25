@@ -556,6 +556,16 @@ fn metal(s: &Session) -> f64 {
 /// The plate, wall and lip of check 7: each bend takes 3 + 2 = 5 mm of the panels beside it, so they are 55, 20
 /// and 15 long, and a bend is a quarter of a ring from 3 to 5: (55 + 20 + 15) 200 + 2 π/4 (5² - 3²) 100 =
 /// 20,513.27 mm³.
+///
+/// And one part of each way to make or change a panel that the rig has no volume for:
+/// - A tab 20 x 10 on the plate's edge: (6000 + 200) 2 = 12,400 mm³.
+/// - A contour of 40 and 30 along the middle of the sheet, 50 wide. The bend takes 4 mm of each along the middle:
+///   (36 + 26) 2 x 50 + π/4 (5² - 3²) 50 = 6,828.32 mm³.
+/// - An L of 40 and 30 along its outside, a solid read as sheet metal: (35 + 25) 2 x 50 + π/4 (5² - 3²) 50 =
+///   6,628.32 mm³.
+/// - A jog across the plate. It bends the metal that is there, so each bend takes its length along the blank,
+///   π/2 (3 + 0.44 x 2) = 6.0947 mm, out of the 100: (100 - 2 x 6.0947) 2 x 60 + 2 π/4 (5² - 3²) 60 =
+///   12,045.24 mm³. That length comes from the K-factor, and no sheet has to be laid out for it.
 fn parts_that_need_no_flat() -> Vec<Part> {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/kernel-cases/sheet-metal");
     let read = |p: std::path::PathBuf| -> Option<Value> { serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok() };
@@ -594,7 +604,50 @@ fn parts_that_need_no_flat() -> Vec<Part> {
     more("a closed tube", closed_tube, metal, tube, 1e-3, false);
     more("an arc over a wall, their gap", || arc_over_a_wall(10.0, "inside"), gap, 1.0, 1e-4, true);
     more("a plate, a wall and a lip", plate_wall_and_lip, metal, lip, 1e-3, true);
+    let quarter = FRAC_PI_2 / 2.0 * (25.0 - 9.0);
+    more("a plate with a tab", plate_with_a_tab, metal, 12_400.0, 1e-3, true);
+    more("a contour", contour, metal, (36.0 + 26.0) * 100.0 + quarter * 50.0, 1e-3, true);
+    more("a solid read as sheet metal", solid_l, metal, (35.0 + 25.0) * 100.0 + quarter * 50.0, 1e-3, true);
+    let along_the_blank = FRAC_PI_2 * (3.0 + 0.44 * 2.0);
+    more("a jog", jog, metal, (100.0 - 2.0 * along_the_blank) * 120.0 + 2.0 * quarter * 60.0, 1e-3, true);
     all
+}
+
+fn plate_with_a_tab() -> Session {
+    let mut s = sheet_session(0.44);
+    base(&mut s, &[[0.0, 0.0], [100.0, 0.0], [100.0, 60.0], [0.0, 60.0]]);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Tab"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [40, 60], "p1": [60, 70]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.tab", json!({"sketch": "Tab"}));
+    s
+}
+
+fn contour() -> Session {
+    let mut s = sheet_session(0.44);
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Profile"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 30]], "ids": ["l1", "l2"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let along = json!({"type": "contour", "sketch": "Profile", "curves": ["l1", "l2"], "distance": 50, "orientation": "center"});
+    run(&mut s, "sheet.flange", along);
+    s
+}
+
+fn solid_l() -> Session {
+    let mut s = sheet_session(0.44);
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 50, "height": 2, "body_name": "L"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 2, "width": 50, "height": 30, "operation": "join"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[2, 25, 2]], "radius": 3, "body": "L"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 25, 0]], "radius": 5, "body": "L"}));
+    run(&mut s, "sheet.recognize", json!({"body": "L", "rule": "T2"}));
+    s
+}
+
+fn jog() -> Session {
+    let mut s = sheet_session(0.44);
+    base(&mut s, &[[0.0, 0.0], [100.0, 0.0], [100.0, 60.0], [0.0, 60.0]]);
+    run(&mut s, "sheet.jog", json!({"points": [[60, 0, 2], [60, 60, 2]], "offset": 20, "fixed": [10, 30, 2]}));
+    s
 }
 
 /// Check 8. Every part of [`parts_that_need_no_flat`], built twice, each time in a process of its own, so nothing
