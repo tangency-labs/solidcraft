@@ -654,7 +654,7 @@ pub fn notice_toast(app: &mut SolveApp, ui: &egui::Ui, free: egui::Rect) -> Opti
         return None;
     }
     app.record_viewport_module(ui.ctx(), "notices");
-    crate::notice_host::paint(app, ui, free, Some("usage_stats")).into_iter().next()
+    crate::notice_host::paint(app, ui, free, None, Some("usage_stats")).into_iter().next()
 }
 
 /// Whether the notice shows: at every start until the person chooses OK, or turns sharing off

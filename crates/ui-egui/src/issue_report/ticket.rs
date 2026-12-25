@@ -657,7 +657,7 @@ fn template(label: &str, failing: &payload::Failing) -> String {
 /// The 3D view's part of a window screenshot (`view` in points), or the whole of it.
 pub fn crop(image: &Arc<ColorImage>, view: Option<egui::Rect>, pixels_per_point: f32) -> Arc<ColorImage> {
     let Some(view) = view.filter(|r| r.is_positive()) else { return image.clone() };
-    let [w, h] = image.size;
+    let [w, h] = image.resolution();
     let px = |v: f32, max: usize| ((v * pixels_per_point).round().max(0.0) as usize).min(max);
     let (x0, y0, x1, y1) = (px(view.min.x, w), px(view.min.y, h), px(view.max.x, w), px(view.max.y, h));
     if x1 <= x0 + 8 || y1 <= y0 + 8 {
@@ -665,7 +665,7 @@ pub fn crop(image: &Arc<ColorImage>, view: Option<egui::Rect>, pixels_per_point:
     }
     let mut pixels = Vec::with_capacity((x1 - x0) * (y1 - y0));
     for y in y0..y1 {
-        pixels.extend_from_slice(image.pixels.get(y * w + x0..y * w + x1).unwrap_or_default());
+        pixels.extend_from_slice(image.pixels().get(y * w + x0..y * w + x1).unwrap_or_default());
     }
     if pixels.len() != (x1 - x0) * (y1 - y0) {
         return image.clone();

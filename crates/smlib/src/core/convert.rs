@@ -770,31 +770,40 @@ fn max_zone_tol(b: &Brep) -> Result<f64> {
 /// coarser fit (the record caps it at the body's), so a fit outside it would be a record whose
 /// face is not where it says.
 ///
-/// A certified net with a full-multiplicity interior knot ([`has_interior_c0_knot`]) is not
-/// written either: it is fitted instead. There the base is only `C0` in its parameter (a
+/// A certified net with a full-multiplicity interior knot ([`has_interior_c0_knot`]) not proved
+/// smooth is written only where that fit fails. There the base is only `C0` in its parameter (a
 /// revolution's circle at its quarter knots) though tangent continuous, and the net keeps the
 /// knot `C0`. Its certificate bounds the net's distance from the offset, not its normal, so the
 /// net can turn its normal at that knot. An offset of the written face (a thicken of an offset
 /// sheet: an emboss's slab) then meets a knot it cannot prove tangent continuous and refuses the
 /// face as creased, though the face is smooth. `zone` is the face's tolerance in the record,
-/// which that gate proves the net's joints within ([`net_is_tangent_continuous`]).
+/// which that gate proves the net's joints within ([`net_is_tangent_continuous`]). A net that is
+/// its base's circles turned (#28775: the offset of a surface of revolution, built as one) is
+/// written: its every such knot is one of the base's circles or a profile knot where the net holds
+/// the offset's one-sided derivatives, and across each its normal turns exactly as the base's does
+/// (a crease only where the base's face has one). The base's own face is written with those knots
+/// too. Where the fit does not reach `tol` (a base with double knots, or one extended past its
+/// smooth neighbours), the net is still within `tol`, and a face that a later offset may refuse is
+/// better than none.
 fn approximate_face_surface(k: &Kernel, surface: &Surface, tol: f64, zone: f64) -> Result<Surface> {
-    match solidcore_ops::offset::certified_offset_net(k, surface, tol) {
-        Ok(Some((net, bound)))
-            if bound <= tol
-                && (!has_interior_c0_knot(k, &net)?
-                    || (base_is_tangent_continuous(k, surface)? && net_is_tangent_continuous(k, surface, &net, zone)?)) =>
-        {
-            return Ok(net);
+    let unproved = match solidcore_ops::offset::certified_offset_net(k, surface, tol) {
+        Ok(Some((net, bound, circle_joints))) if bound <= tol => {
+            if circle_joints
+                || !has_interior_c0_knot(k, &net)?
+                || (base_is_tangent_continuous(k, surface)? && net_is_tangent_continuous(k, surface, &net, zone)?)
+            {
+                return Ok(net);
+            }
+            Some(net)
         }
         Err(e) if e.is_unported_or_cancelled() => return Err(sc("certified_offset_net")(e)),
-        Ok(_) | Err(_) => {}
-    }
-    surface
-        .approximate_surface(k, approx_tol3d(k, tol), 5, true)
-        .map_err(sc("SmSurface::ApproximateSurface"))?
-        .surface
-        .ok_or_else(|| bad("a face surface SMLib could not convert to a B-spline"))
+        Ok(_) | Err(_) => None,
+    };
+    let fitted = match (surface.approximate_surface(k, approx_tol3d(k, tol), 5, true), unproved) {
+        (Err(e), Some(net)) if !e.is_unported_or_cancelled() => return Ok(net),
+        (fitted, _) => fitted,
+    };
+    fitted.map_err(sc("SmSurface::ApproximateSurface"))?.surface.ok_or_else(|| bad("a face surface SMLib could not convert to a B-spline"))
 }
 
 /// Whether `surface` is an implicit offset whose base has no knot of multiplicity its degree
@@ -1263,7 +1272,7 @@ struct Shape {
 const MAX_TOPOLOGY: i64 = 999_000;
 /// `NL_MAXDEG + 1`.
 const MAX_ORDER: i64 = 18;
-const MAX_VALUE: f64 = 1.0e9;
+pub(crate) const MAX_VALUE: f64 = 1.0e9;
 const MAX_FLAT_LEN: i64 = 1 << 27;
 
 fn bits(v: &[i64]) -> bool {
@@ -2259,6 +2268,9 @@ fn cylinder_parameters(f: &In<'_>, j: usize) -> Result<(Axis2Placement, f64)> {
 /// Keep a written cylinder's axis and radius when the kernel proves them on its NURBS form.
 /// Fitting the circle again moves its centre and radius by rounding, which separates the
 /// cylinders of one thread into different axes and radius groups.
+/// It is also the reading of a cylinder [`analytic_of_nurbs`] does not find: that test's zero
+/// grows with the form's distance from the origin, and this proof's bound is only the rounding
+/// of the form's own points (#32254).
 fn cylinder_on_written_form(k: &Kernel, f: &In<'_>, j: usize, form: &BSplineSurface) -> Result<Option<Surface>> {
     let Ok((placement, radius)) = cylinder_parameters(f, j) else { return Ok(None) };
     let label = match Cone::create_canonical_cylinder_from_written_frame(k, &placement, radius) {
@@ -2269,6 +2281,61 @@ fn cylinder_on_written_form(k: &Kernel, f: &In<'_>, j: usize, form: &BSplineSurf
     match solidcore_ops::face_surface::analytic_on_written_form(k, form.copy(), &label) {
         Ok(kept) => Ok(kept),
         Err(e) if e.is_unported_or_cancelled() => Err(sc("AnalyticSupport::build")(e)),
+        Err(_) => Ok(None),
+    }
+}
+
+/// A cylinder SMLib's test ([`analytic_of_nurbs`]) found in a face's NURBS `form`, as the one the
+/// arrays wrote (surface `j`: its frame and radius) where the two part by more than the kernel's
+/// zero over the form's height (`Cone::is_cylinder_over`) and the kernel proves the written
+/// one on the form ([`cylinder_on_written_form`]); else `found`. The test works the cylinder back
+/// out of three points of each iso curve, so far from the origin it comes back tilted by the
+/// coordinates' rounding: a hole's cylinder 100 m out, written with the axis (0, -0, 1), came back
+/// with (-9.8e-16, -6.9e-16, 1), and a rim vertex 0.00002 from it then sat 1.9e-10 farther off it
+/// than written, past its tolerance, so the body's own check refused the hole (#29904's "Bad Gap",
+/// 2e-11 over). A cone, a sphere or a torus keeps the found surface wherever the form proves that
+/// ([`cone_on_its_form`], [`surface_of_arrays`]); here the found cylinder lies on the form too, and
+/// it is the rim's vertex, made for the written cylinder, that it misses.
+///
+/// The written one must also pass the kernel's own check of a surface (`passes_its_own_check`),
+/// which the body's check makes again. That check holds the knots of the sweep's circle to the
+/// form's within 1e-12, and the circle is measured from the form's points: on a radius of 1.5, 100 m
+/// out, their rounding moves its knots by 1e-11 and its spans no longer count as exact arcs, so they
+/// are not set to the form's, and a plain hole would be refused. Such a cylinder stays as found.
+///
+/// Where the written one is the answer, `found` comes second: [`brep_from_flat`] takes it back for a
+/// face that fails its seam tests on the written one and not on the found one (a half disc 0.00002
+/// from its axis at x = 25000, "Face crosses Seam", #32254).
+fn written_cylinder_unless_found_is_it(
+    k: &Kernel,
+    f: &In<'_>,
+    j: usize,
+    form: &BSplineSurface,
+    found: Surface,
+) -> Result<(Surface, Option<Surface>)> {
+    let Ok((placement, radius)) = cylinder_parameters(f, j) else { return Ok((found, None)) };
+    if matches!(found.kind(), SurfaceKind::Cone(c) if c.is_cylinder_over(&placement, radius, form)) {
+        return Ok((found, None));
+    }
+    let Some(written) = cylinder_on_written_form(k, f, j, form)? else { return Ok((found, None)) };
+    match solidcore_ops::face_surface::passes_its_own_check(k, &written) {
+        Ok(true) => Ok((written, Some(found))),
+        Err(e) if e.is_unported_or_cancelled() => Err(sc("SmSurface::AssertValid")(e)),
+        Ok(false) | Err(_) => Ok((found, None)),
+    }
+}
+
+/// [`cylinder_on_written_form`] for a cylinder [`analytic_of_nurbs`] does not find, offered only
+/// where it passes its own surface check. The form proves the axis and radius, but the cylinder
+/// measures its angles again on points rounded far from the origin and can fail that check (a
+/// thin wall at x = 100000); such a face keeps its NURBS form, which passes. The face on the
+/// cylinder can fail where the cylinder itself does not, so [`brep_from_flat`] takes it only for a
+/// face whose NURBS form fails its seam tests, and only where the face's edges lie on it.
+fn checked_cylinder_on_written_form(k: &Kernel, f: &In<'_>, j: usize, form: &BSplineSurface) -> Result<Option<Surface>> {
+    let Some(cylinder) = cylinder_on_written_form(k, f, j, form)? else { return Ok(None) };
+    match solidcore_ops::face_surface::passes_its_own_check(k, &cylinder) {
+        Ok(valid) => Ok(valid.then_some(cylinder)),
+        Err(e) if e.is_unported_or_cancelled() => Err(sc("SmSurface::AssertValid")(e)),
         Err(_) => Ok(None),
     }
 }
@@ -2436,7 +2503,12 @@ fn ieee_remainder(x: f64, y: f64) -> f64 {
 
 /// `FlatToBrepData`: the validated arrays as `SmBrepData`. Edges are `[face edges, wire edges]`,
 /// vertices `[point-shell vertices, vertices]`, edgeuses `[wire edgeuses, face edgeuses]`.
-fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
+/// A cylinder face with two readings is on its second where `second` names the face, and else on
+/// its first: its NURBS form, then the cylinder [`checked_cylinder_on_written_form`] gives; or the
+/// written cylinder, then the found one ([`written_cylinder_unless_found_is_it`]). The second value
+/// names the faces that have two.
+fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape, second: &[usize]) -> Result<(BrepData, Vec<usize>)> {
+    let mut offered = Vec::new();
     let xsect = get(f.r(TOLERANCE), 0)?;
     let zone = xsect / 2.0;
     let mut d = BrepData::new(UNSURE, DataSourceType::default());
@@ -2577,8 +2649,12 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
                 Some(cylinder) => Some(cylinder),
                 None => analytic_of_nurbs(k, &nurbs, ty, xsect)?,
             };
-            // a sphere, torus or cone the form does not prove, or a sphere or torus that was not
-            // found: the arrays' own, where the kernel proves the form on it
+            // a sphere, torus or cone the form does not prove, or a sphere, torus or cylinder that
+            // was not found: the arrays' own, where the kernel proves the form on it. The test's
+            // zero for a cylinder is 1e-10 (1 + the largest coordinates of two corners), 4e-5 at
+            // (100000, -200000, 50000), where a wall of radius 2e-5 (4e-5 across) reads as a point.
+            // As its NURBS form that wall failed the body's check at its seam (#32254). Other such
+            // faces pass as their NURBS form and fail as the cylinder, so the form comes first.
             let found = if ty == SURFACE_SPHERE_I || ty == SURFACE_TORUS_I {
                 let j = if ty == SURFACE_SPHERE_I { j_sphere } else { j_torus };
                 surface_of_arrays(k, f, ty, j, &nurbs, found.as_ref())?.or(found)
@@ -2587,6 +2663,21 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
                     Some((cone, false)) => Some(surface_of_arrays(k, f, ty, j_cone, &nurbs, None)?.unwrap_or(cone)),
                     found => found.map(|(cone, _)| cone),
                 }
+            } else if ty == SURFACE_CYLINDER_I {
+                // no first reading is the NURBS form
+                let (first, other) = match found {
+                    None => (None, checked_cylinder_on_written_form(k, f, j_cyl, &nurbs)?),
+                    // a cylinder the test found off its written one by rounding: the written one (#29904)
+                    Some(cylinder) if !f.0.preserve_thread_cylinders => {
+                        let (first, other) = written_cylinder_unless_found_is_it(k, f, j_cyl, &nurbs, cylinder)?;
+                        (Some(first), other)
+                    }
+                    found => (found, None),
+                };
+                if other.is_some() {
+                    offered.push(i);
+                }
+                if second.contains(&i) { other.or(first) } else { first }
             } else {
                 found
             };
@@ -2596,11 +2687,10 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
                 // a few ten-thousandths of a millimetre deep) is its NURBS form, exactly: the face
                 // keeps that, on the range and trims it already carries. So is a torus no reading
                 // gives: its tube shows too short an arc for SMLib's test to find it, and the
-                // arrays' own numbers are not proved on the form. So, unlike upstream, is a cylinder,
-                // or such a sphere, SMLib's test does not find in its form: the test scales its zero with
-                // the form's distance from the origin, so a wall a thousandth of a millimetre about
-                // its axis is found at the origin and not 100 m from it; the form is the face
-                // exactly, on the range and trims it carries.
+                // arrays' own numbers are not proved on the form. So, unlike upstream, is a sphere or
+                // cylinder neither SMLib's test nor the arrays' own numbers give on the form, or whose
+                // cylinder fails its own check or was not needed: the form is the face exactly, on the
+                // range and trims it carries.
                 None => Surface::from(nurbs),
             }
         } else if ty == SURFACE_SPHERE_I {
@@ -2809,7 +2899,7 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
         d.vertices.push(vd);
     }
     own_tolerances(&mut d, f, &eu_face, &loop_vertices, n_point)?;
-    Ok(d)
+    Ok((d, offered))
 }
 
 /// The B-rep's and each face's tolerance from the edges' and vertices' own, when the arrays carry
@@ -2874,7 +2964,66 @@ pub(crate) fn from_arrays_with_shell_order(a: &Arrays, shell_order_proven: bool)
 }
 
 fn brep_from_flat(k: &mut Kernel, f: &In<'_>, s: &Shape, shell_order_proven: bool) -> Result<(Brep, bool)> {
-    let mut data = flat_to_brep_data(k, f, s)?;
+    let (mut data, offered) = flat_to_brep_data(k, f, s, &[])?;
+    let mut b = brep_from_data(k, f, &mut data)?;
+    // The tests leave UV curves, caches, and raised tolerances on the B-rep they run on, so they
+    // run on a copy: where no face fails them, the B-rep returned is the one built from the first
+    // readings, untouched. With the tests run on that B-rep itself, the check refused very thin
+    // holes far from the origin that build without them (#32254).
+    let failing = if offered.is_empty() {
+        Vec::new()
+    } else {
+        let mut probe = b.clone_for_trial().map_err(sc("SmBrep::Copy"))?;
+        faces_failing_seam_tests(k, &mut probe, &offered)?
+    };
+    if !failing.is_empty() {
+        let (mut data, _) = flat_to_brep_data(k, f, s, &failing)?;
+        b = brep_from_data(k, f, &mut data)?;
+        let sound = faces_sound(k, &mut b, &failing)?;
+        if sound.len() < failing.len() {
+            let (mut data, _) = flat_to_brep_data(k, f, s, &sound)?;
+            b = brep_from_data(k, f, &mut data)?;
+        }
+    }
+    // Trusted data keeps its region shell lists verbatim (build_regions appends them in
+    // order). Other data can go through the healer before the order is checked.
+    let trusted = f.i(SOURCE).first() == Some(&1);
+    let proven = (trusted && shell_order_proven) || put_enclosing_shells_first(k, &mut b)?;
+    Ok((b, proven))
+}
+
+/// Which of the `faces` (by their place in the arrays, which is their id in the new B-rep) the
+/// face check's seam tests fail (`SmFace::Test` 29, 31 and 36). A face the healer removed is not
+/// one of them.
+fn faces_failing_seam_tests(k: &Kernel, b: &mut Brep, faces: &[usize]) -> Result<Vec<usize>> {
+    let mut failing = Vec::new();
+    for &i in faces {
+        let face = FaceId::from_index(u32::try_from(i).map_err(|_| bad("face index"))?);
+        if b.face(face).is_ok() && !solidcore_ops::face_surface::passes_its_seam_tests(k, b, face).map_err(sc("SmFace::HasSeamProblem"))? {
+            failing.push(i);
+        }
+    }
+    Ok(failing)
+}
+
+/// Which of the `faces`, now on their second reading, can stay on it: those that pass the seam
+/// tests and whose edges lie on the surface within their tolerances, as the body's check measures
+/// both. The others go back to the first.
+fn faces_sound(k: &Kernel, b: &mut Brep, faces: &[usize]) -> Result<Vec<usize>> {
+    let mut sound = Vec::new();
+    for &i in faces {
+        let face = FaceId::from_index(u32::try_from(i).map_err(|_| bad("face index"))?);
+        let stays = b.face(face).is_err()
+            || (solidcore_ops::face_surface::passes_its_seam_tests(k, b, face).map_err(sc("SmFace::HasSeamProblem"))?
+                && solidcore_ops::face_surface::its_edges_lie_on_it(k, b, face).map_err(sc("SmEdgeuse::CalcMaxEdgeFaceGap"))?);
+        if stays {
+            sound.push(i);
+        }
+    }
+    Ok(sound)
+}
+
+fn brep_from_data(k: &mut Kernel, f: &In<'_>, data: &mut BrepData) -> Result<Brep> {
     // no heal for B-reps SMLib wrote
     let trusted = f.i(SOURCE).first() == Some(&1);
     data.set_healer_version(if trusted { HEALER_VERSION } else { HEALER_VERSION - 2 });
@@ -2891,11 +3040,8 @@ fn brep_from_flat(k: &mut Kernel, f: &In<'_>, s: &Shape, shell_order_proven: boo
         always_heal: false,
         healer_enabled: true,
     };
-    make_topology_from_data(k, &mut b, &mut data, &mut env, options).map_err(sc("SmBrep::MakeTopologyFromData"))?;
-    // Trusted data keeps its region shell lists verbatim (build_regions appends them in
-    // order). Other data can go through the healer before the order is checked.
-    let proven = (trusted && shell_order_proven) || put_enclosing_shells_first(k, &mut b)?;
-    Ok((b, proven))
+    make_topology_from_data(k, &mut b, data, &mut env, options).map_err(sc("SmBrep::MakeTopologyFromData"))?;
+    Ok(b)
 }
 
 /// The most `SmShell::IsInnerShellOf` calls one conversion makes; a body that would need more

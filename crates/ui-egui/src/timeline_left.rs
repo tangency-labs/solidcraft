@@ -220,7 +220,7 @@ fn drag_x(items: &DragItems, pointer_x: f32) -> f32 {
 }
 
 fn select_only(app: &mut SolveApp, item: TimelineItem) {
-    app.tree.picked_joints.clear();
+    crate::browser::let_go_of_picks(app);
     match item {
         TimelineItem::Group(id) => {
             app.tree.picked_timeline_groups.clear();
@@ -238,7 +238,7 @@ fn select_only(app: &mut SolveApp, item: TimelineItem) {
 fn select_item(app: &mut SolveApp, ui: &egui::Ui, item: TimelineItem, order: &[TimelineItem]) {
     let modifiers = ui.input(|input| input.modifiers);
     if !modifiers.command && !modifiers.ctrl {
-        app.tree.picked_joints.clear();
+        crate::browser::let_go_of_picks(app);
     }
     if modifiers.shift
         && let Some(anchor) = app.tree.timeline_anchor.as_deref()
@@ -385,7 +385,8 @@ pub(crate) fn run_selection_item(app: &mut SolveApp, item: &crate::ui_kit::Item)
             }
         }
         "ui.history.removeFromFolder" => {
-            let _ = app.run("timeline.move_to_group", p.clone());
+            // Out of the middle of a folder, this rebuilds the features that move.
+            let _ = app.run_heavy("timeline.move_to_group", p.clone());
         }
         "ui.history.rollFolderBack" => {
             // The last feature the folders and the folders nested in them hold, which is the last
@@ -1240,8 +1241,10 @@ fn feature_row_body(
         name: &display_name,
         icon_accent: crate::workspace::feature_icon_accent(ty, icon),
         selected,
+        editing: crate::timeline::editing_feature(app) == Some(id),
+        recent: crate::timeline::last_edited(app, id),
         hovered: response.hovered() || rows.from_view.contains(&Some(id)) || rows.linked_hover == Some(id),
-        dim: rolled,
+        dim: rolled && crate::timeline::editing_feature(app) != Some(id),
         suppressed: *suppressed,
         error: error.is_some(),
         warning: warning.is_some(),
@@ -1267,7 +1270,8 @@ fn feature_row_body(
     crate::ui_kit::Container::show_tooltip(response.id, tooltip, |ui| {
         // The tooltip the bottom History shows, so the two stay identical (#14027); written only
         // while it shows.
-        let transfer = app.session.doc.feature(id).and_then(|f| crate::timeline::transfer_tip(&app.session.doc, &f.kind));
+        let doc = &app.session.doc;
+        let transfer = doc.feature(id).and_then(|f| crate::timeline::transfer_tip(doc, &f.kind)).or_else(|| crate::timeline::kept_tip(doc, id));
         crate::timeline::feature_tooltip(name, ty, app.session.model.result(id), rolled, sketch_state, transfer).show(ui);
         // Where the sketch is listed gets a row of its own, under the shared tooltip.
         if let Some(host) = listed_under.filter(|_| reference) {

@@ -44,7 +44,7 @@ use crate::blend::fillet_section::interval::{sin_cos_certified, Ivl};
 use crate::eval::geometry::Curve;
 
 /// A homogeneous control point, `[x w, y w, z w, w]`.
-type H = [Ivl; 4];
+pub(crate) type H = [Ivl; 4];
 
 /// The most halvings of one piece.
 pub const MAX_DEPTH: u32 = 24;
@@ -294,7 +294,7 @@ fn halve(cell: &Cell) -> (Cell, Cell) {
 
 /// The Bézier pieces of a B-spline of degree `p` on `knots` (clamped), homogeneous, each with
 /// its knot span [1, A5.6], in intervals.
-fn bezier_pieces(p: usize, knots: &[f64], pts: &[H]) -> Option<Vec<([f64; 2], Vec<H>)>> {
+pub(crate) fn bezier_pieces(p: usize, knots: &[f64], pts: &[H]) -> Option<Vec<([f64; 2], Vec<H>)>> {
     let kn = |i: usize| knots.get(i).copied();
     let m = knots.len().checked_sub(1)?;
     if p == 0 || knots.len() != pts.len() + p + 1 || pts.len() <= p {

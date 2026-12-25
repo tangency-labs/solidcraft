@@ -3,7 +3,7 @@
     "ui.joint_offset_axes_hint": "X and Y: where Component 1's origin sits from Component 2's, along world X and Y laid onto the joint's plane, with world Z instead of the axis the plane faces (the arrows show them). Z: along the joint's axis."
   },
   "de": {
-    "ui.joint_offset_axes_hint": "X und Y: wo der Ursprung von Komponente 1 vom Ursprung von Komponente 2 aus liegt, entlang Welt-X und -Y in der Ebene der Verbindung, mit Welt-Z anstelle der Achse, in die die Ebene zeigt (die Pfeile zeigen sie). Z: entlang der Achse der Verbindung."
+    "ui.joint_offset_axes_hint": "X und Y: wo der Ursprung von Komponente 1 vom Ursprung von Komponente 2 aus liegt, entlang Welt-X und -Y in der Ebene des Gelenks, mit Welt-Z anstelle der Achse, in die die Ebene zeigt (die Pfeile zeigen sie). Z: entlang der Gelenkachse."
   },
   "ar": {
     "ui.joint_offset_axes_hint": "X وY: موضع أصل المكوّن 1 بالنسبة إلى أصل المكوّن 2، على طول محوري X وY العالميين مُسقَطَين على مستوى الوصلة، مع محور Z العالمي بدلًا من المحور الذي يواجهه المستوى (تُظهرهما الأسهم). Z: على طول محور الوصلة."

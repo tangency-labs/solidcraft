@@ -112,8 +112,8 @@ fn swatches_keep_pixels_and_cached_textures_until_the_package_is_reloaded() {
     save([137, 61, 23, 128]);
     let images = read_swatches(&dir, &entries);
     let swatch = &images.swatches["oak.png"];
-    assert_eq!(swatch.image.size, [128, 64]);
-    assert_eq!(swatch.image.pixels[0], egui::Color32::from_rgba_unmultiplied(137, 61, 23, 128));
+    assert_eq!(swatch.image.resolution(), [128, 64]);
+    assert_eq!(swatch.image.pixels()[0], egui::Color32::from_rgba_unmultiplied(137, 61, 23, 128));
     let ctx = crate::fonts::test_context();
     let texture = swatch.texture(&ctx);
     assert_eq!(swatch.texture(&ctx).id, texture.id);
@@ -424,4 +424,104 @@ fn panel_button_package_icons_load_and_missing_or_refused_images_show_label_alon
 
     let _ = std::fs::remove_dir_all(root);
     let _ = std::fs::remove_dir_all(cap_dir);
+}
+
+/// An RGBA PNG of one colour.
+fn png(width: u32, height: u32) -> Vec<u8> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(width, height, image::Rgba([10, 20, 30, 255])).write_to(&mut out, image::ImageFormat::Png).unwrap();
+    out.into_inner()
+}
+
+/// A panel's picture comes from inside its package on every system: the path a plugin gives is
+/// refused by its text when Windows would read it as another folder or drive, whatever system
+/// this runs on, and a file too large to be one is not read.
+#[test]
+fn a_panel_picture_never_leaves_its_package() {
+    let root = package("picture", &[]);
+    let dir = root.join("package");
+    std::fs::create_dir_all(dir.join("pictures")).unwrap();
+    std::fs::write(dir.join("pictures/ok.png"), png(8, 4)).unwrap();
+    std::fs::write(root.join("secret.png"), png(8, 4)).unwrap();
+    assert_eq!(package_picture(&dir, "pictures/ok.png").unwrap().resolution(), [8, 4]);
+
+    let absolute = root.join("secret.png").to_string_lossy().into_owned();
+    // On Unix a backslash or a colon is an ordinary character of a name, so files with these very
+    // names are inside the package: refused all the same.
+    #[cfg(unix)]
+    for name in ["..\\secret.png", "C:\\secret.png", "C:secret.png", "pictures\\ok.png"] {
+        std::fs::write(dir.join(name), png(8, 4)).unwrap();
+    }
+    for outside in [
+        "../secret.png",
+        "pictures/../../secret.png",
+        "..\\secret.png",
+        "pictures\\..\\..\\secret.png",
+        "pictures\\ok.png",
+        "\\secret.png",
+        "\\\\host\\share\\secret.png",
+        "\\\\?\\C:\\secret.png",
+        "C:\\secret.png",
+        "C:/secret.png",
+        "C:secret.png",
+        "/secret.png",
+        absolute.as_str(),
+        "pictures//ok.png",
+        "./pictures/ok.png",
+        "",
+    ] {
+        let why = package_picture(&dir, outside).expect_err(outside);
+        assert!(why.contains("not a relative PNG") || why.contains("only .png"), "{outside:?} is refused by its text: {why}");
+    }
+
+    let limit = solidcraft_engine::plugin::swatches::IMAGE_MAX_BYTES;
+    let mut large = png(8, 4);
+    large.resize(limit + 1, 0);
+    std::fs::write(dir.join("large.png"), large).unwrap();
+    assert!(package_picture(&dir, "large.png").unwrap_err().contains("512 KiB"));
+    std::fs::write(dir.join("wide.png"), png(1025, 1)).unwrap();
+    assert!(package_picture(&dir, "wide.png").unwrap_err().contains("1024"));
+    std::fs::write(dir.join("text.png"), "not a picture").unwrap();
+    assert!(package_picture(&dir, "text.png").is_err());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.join("secret.png"), dir.join("link.png")).unwrap();
+        assert!(package_picture(&dir, "link.png").unwrap_err().contains("link"));
+        std::os::unix::fs::symlink(&root, dir.join("up")).unwrap();
+        assert!(package_picture(&dir, "up/secret.png").unwrap_err().contains("link"));
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The window's thread never waits for a picture: the first draw has none, and it is there once
+/// its thread is done. A replaced package (another approval) is read again, and no more than
+/// [`MAX_PANEL_PICTURES`] are kept.
+#[test]
+fn a_panel_picture_is_read_off_the_window_thread_and_again_after_an_update() {
+    let dir = package("picture-thread", &[]);
+    std::fs::write(dir.join("a.png"), png(8, 4)).unwrap();
+    let ctx = egui::Context::default();
+    let wait = |approval: &str| {
+        assert!(panel_picture(&ctx, &dir, approval, "a.png").is_none(), "not read while the window draws");
+        for _ in 0..1000 {
+            if let Some(texture) = panel_picture(&ctx, &dir, approval, "a.png") {
+                return texture.resolution();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the picture never came");
+    };
+    assert_eq!(wait("one"), [8, 4]);
+    std::fs::write(dir.join("a.png"), png(6, 6)).unwrap();
+    assert_eq!(panel_picture(&ctx, &dir, "one", "a.png").unwrap().resolution(), [8, 4]);
+    assert_eq!(wait("two"), [6, 6]);
+
+    for index in 0..MAX_PANEL_PICTURES * 2 {
+        assert!(panel_picture(&ctx, &dir, "two", &format!("none-{index}.png")).is_none());
+    }
+    let kept = ctx.data_mut(|data| {
+        data.get_temp_mut_or_default::<std::sync::Arc<std::sync::Mutex<PanelPictures>>>(egui::Id::unique("plugin-panel-pictures")).clone()
+    });
+    assert!(kept.lock().unwrap().0.len() <= MAX_PANEL_PICTURES);
+    let _ = std::fs::remove_dir_all(dir);
 }

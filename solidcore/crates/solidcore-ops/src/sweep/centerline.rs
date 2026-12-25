@@ -27,6 +27,10 @@ fn finite(v: &[f64; 3]) -> bool {
 /// is finite.
 fn path_of(centerline: &[Piece]) -> Result<Path> {
     let ok = |p: &Piece| match p {
+        Piece::Spline { points, knots, .. } => {
+            points.iter().all(|p| p.iter().all(|x| x.is_finite()))
+                && knots.iter().all(|x| x.is_finite())
+        }
         Piece::Line { a, b } => finite(a) && finite(b),
         Piece::Arc {
             centre,
@@ -48,20 +52,30 @@ fn path_of(centerline: &[Piece]) -> Result<Path> {
         return Err(Error::Argument);
     }
     Ok(Path {
-        pieces: centerline.iter().map(kernel_piece).collect(),
+        pieces: centerline
+            .iter()
+            .map(kernel_piece)
+            .collect::<solidcore::Result<_>>()
+            .map_err(status)?,
     })
 }
 
 /// The loft through `sections` that follows `centerline` (lines and arcs meeting tangent),
 /// each station between two sections carried by the centerline's rotation-minimizing frame
 /// and skinned cubic ([`solidcore::sweep::loft_rails::centerline`]); a solid when `cap`.
+/// `homogeneous_spacing` as [`super::LoftOptions::homogeneous_spacing`].
 ///
 /// # Errors
 /// [`Error::Argument`] for a curve list refused, a count out of range or a number not finite;
 /// the kernel's refusals in its words ([`Error::Refused`] for input it refuses,
 /// [`Error::Unsupported`] for a centerline with a corner or a helix piece and for sections
 /// whose curves do not pair), else by their status; [`Error::Empty`], [`Error::NotSolid`].
-pub fn loft_centerline(sections: &[RailSection], centerline: &[Piece], cap: bool) -> Result<Body> {
+pub fn loft_centerline(
+    sections: &[RailSection],
+    centerline: &[Piece],
+    cap: bool,
+    homogeneous_spacing: bool,
+) -> Result<Body> {
     if !(2..=MAX_SECTIONS).contains(&sections.len()) {
         return Err(Error::Argument);
     }
@@ -89,7 +103,7 @@ pub fn loft_centerline(sections: &[RailSection], centerline: &[Piece], cap: bool
                 curves: curves.iter().collect(),
             });
         }
-        match kernel_loft_centerline(k, &kernel_sections, &path, cap) {
+        match kernel_loft_centerline(k, &kernel_sections, &path, cap, homogeneous_spacing) {
             Ok(made) => finish_closed(
                 k,
                 made.skin.brep,
