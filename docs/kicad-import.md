@@ -58,7 +58,7 @@ The other layers are options:
 
 `doc.open` validates every option before reading the board, so a bad colour or board representation fails with a message and leaves the current design alone. The command's reply reports the feature, the component (`component`, `component_name`, `occurrence`), the body names (`board_solid` is `true` when the substrate came in as a solid) and the warnings the reader collected.
 
-With `stackup: "exact"`, a complete `(setup (stackup ...))` without sublayers sets the substrate top to the sum of dielectric and inner copper thicknesses. Inner foil bottom faces use the dimensions below them, stacked upward from B.Cu; outer foils retain their recorded thickness outside the substrate. An explicit `thickness` overrides the substrate span. Missing, unreadable, out-of-range or zero-sum stacks retain the usual placement with one warning explaining why. The option is off by default.
+With `stackup: "exact"`, a complete `(setup (stackup ...))` without sublayers sets the substrate top to the sum of dielectric and inner copper thicknesses. Inner foil bottom faces use the dimensions below them, stacked upward from B.Cu; outer foils retain their recorded thickness outside the substrate. An explicit `thickness` overrides the substrate span; an inner foil that would end above a thinner board moves down until it lies inside it. When the inner foils then do not fit inside the board one beside the next, all inner copper is left out with a warning. Missing, unreadable, out-of-range or zero-sum stacks retain the usual placement with one warning explaining why. The option is off by default.
 
 ## In the window
 

@@ -11,6 +11,7 @@ use solidcraft_doc::ProfileSel;
 use solidcraft_kernel::planar;
 use solidcraft_sketch::{
     ConstraintKind, Curve, CurveKind, END_TOL, OffsetEnd, Shape, Sketch, TwoCircles, Wire, WireSpace, intersections, intersections_within,
+    touches_by_corner,
 };
 
 use super::sketch::{add_c, coincident_points, dof_now, edit, ids_of, line_or_axis_ref, mark_construction, solve_current};
@@ -33,7 +34,7 @@ use crate::{Result, Session};
 #[path = "sketch_pattern.rs"]
 mod pattern;
 #[path = "sketch_spatial_move.rs"]
-mod spatial_move;
+pub(super) mod spatial_move;
 #[path = "sketch_support.rs"]
 pub(super) mod support;
 
@@ -194,7 +195,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .at("SKETCH", "PATTERN")
         .icon("sketch_circ_pattern")
         .enabled(in_sketch)
-        .params(concat!("entities: [ids], center: [x,y] or point ref, count: 2…500 (number or unitless expression, retained through edits), angle?: total deg, number or expression (default 360); alignment?: left|center|right (default right); reversed?: bool (default false). Quantity includes the original. Center balances copies around it; reversed flips the direction and extra side for even totals. Partial arcs span angle with angle/(count-1) spacing; full turns use angle/count. Adds associative pattern constraints; a coordinate center creates a constrainable point. Returns pattern and center ids. pattern?: existing pattern id to edit (omitted values retained; surviving instance ids retained)", sketch_target_doc!(), created_doc!())),
+        .params(concat!("entities: [ids], center: [x,y] or point ref, count: a whole number 1…500 (1 keeps the original alone, no copy) or a unitless expression that works out to a whole number 2…500 (retained through edits), angle?: total deg, number or expression (default 360); alignment?: left|center|right (default right); reversed?: bool (default false). Quantity includes the original. Center balances copies around it; reversed flips the direction and extra side for even totals. Partial arcs span angle with angle/(count-1) spacing; full turns use angle/count. Adds associative pattern constraints; a coordinate center creates a constrainable point. Returns pattern and center ids. pattern?: existing pattern id to edit (omitted values retained; surviving instance ids retained)", sketch_target_doc!(), created_doc!())),
     CommandSpec::new("sketch.pattern.rectangular", "Rectangular Pattern", crate::checked!("sketch.pattern.rectangular", pattern_rect))
         .contract(&RECTANGULAR_PATTERN_CONTRACT)
         .output(output_schema_for::<PatternResult>)
@@ -5776,7 +5777,14 @@ fn offset_side(sk: &mut Sketch, cmd: &str, order: &[(usize, bool)], sources: &[(
         if matches!(x, Piece::Free(_)) || matches!(y, Piece::Free(_)) {
             return Some((guess, guess, None));
         }
-        let meet = intersections(&piece_shape(x), &piece_shape(y)).into_iter().min_by(|a, b| a.dist(guess).total_cmp(&b.dist(guess)));
+        let mut found = intersections(&piece_shape(x), &piece_shape(y));
+        if found.is_empty() {
+            // At a smooth corner that is almost tangent the copies always meet, but rounding can hide
+            // it: a round there would turn all the way about the corner (#38542). The offset's
+            // refresh does the same.
+            found = touches_by_corner(&piece_shape(x), start_of(x), (e, s0), &piece_shape(y), end_of(y), TOL * 10.0);
+        }
+        let meet = found.into_iter().min_by(|a, b| a.dist(guess).total_cmp(&b.dist(guess)));
         Some(match (meet, touch(k, l)) {
             (Some(p), _) => (p, p, None),
             (None, Some(t)) => (e, s0, Some(t)),
@@ -7270,7 +7278,7 @@ fn drawn_copy_selection(s: &Session, p: &Value, ids: Vec<String>) -> Result<(Vec
             planar.push(entity);
             continue;
         };
-        if wire.link.is_some() || wire.fit.is_empty() {
+        if wire.link.is_some() || (wire.fit.is_empty() && wire.exact.is_empty()) {
             return Err(bad(cmd, "Copy supports drawn 3D curves; reference wires cannot be copied"));
         }
         if drawn.iter().any(|(w, _)| w.id == entity) {
@@ -7423,7 +7431,17 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
             // returned apart from the plane ids (which lift turns into drawn curves).
             let mut drawn_ids = Vec::new();
             for (wire, plane) in &drawn {
-                let fit: Vec<_> = wire.fit.iter().map(|&q| plane.to_world(f(plane.to_local(q))) + plane.normal() * (plane.height(q) + z)).collect();
+                let carry = |q: cad_values::Vec3| plane.to_world(f(plane.to_local(q))) + plane.normal() * (plane.height(q) + z);
+                if wire.fit.is_empty() {
+                    // An exact curve (a circle taken off the plane) is copied exact, with an id of its own.
+                    let mut copy = wire.clone();
+                    copy.id = sk.fresh("w")?;
+                    super::sketch_3d::carry_exact(&mut copy, cmd, carry)?;
+                    drawn_ids.push(copy.id.clone());
+                    sk.wires.push(copy);
+                    continue;
+                }
+                let fit: Vec<_> = wire.fit.iter().map(|&q| carry(q)).collect();
                 let id = match (wire.arc, wire.control) {
                     (Some(_), _) => sk.add_drawn_arc_in(&fit, wire.space)?,
                     (None, Some(control)) => sk.add_drawn_control_in(&fit, control.degree, wire.space)?,

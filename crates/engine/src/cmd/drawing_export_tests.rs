@@ -2092,8 +2092,8 @@ fn the_milestone_plate_runs_the_m2_checkpoint_by_commands_alone() {
     run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "documents": null}));
     let dimensions: Vec<Value> = made.into_iter().map(|(id, ..)| id).collect();
     let texts = |given: [Option<&str>; 3]| given.map(|t| t.map(str::to_string)).to_vec();
-    let plate = texts([Some("100.00"), Some("80.00"), Some("Ø10.00")]);
-    let wide = texts([Some("100.00"), Some("100.00"), Some("Ø10.00")]);
+    let plate = texts([Some("100.00"), Some("80.00"), Some("⌀10.00")]);
+    let wide = texts([Some("100.00"), Some("100.00"), Some("⌀10.00")]);
 
     // Made, then deferred and updated: the same files.
     assert_eq!(read_and_shown(&mut s, &dimensions), (plate.clone(), plate.clone()));
@@ -2134,7 +2134,7 @@ fn the_milestone_plate_runs_the_m2_checkpoint_by_commands_alone() {
     let steps = s.undo.len();
     let pick = json!({"dimension": dimensions[2], "slot": "edge", "pick": {"edge": [25, 20, 20]}});
     let repaired = run(&mut s, "drawing.dimension.repair", pick);
-    assert_eq!((&repaired["status"], &repaired["text"], s.undo.len()), (&json!("ok"), &json!("Ø10.00"), steps + 1), "{repaired}");
+    assert_eq!((&repaired["status"], &repaired["text"], s.undo.len()), (&json!("ok"), &json!("⌀10.00"), steps + 1), "{repaired}");
     let (fixed, waiting) = sheet_1_exported(&mut s);
     assert!(waiting == 0 && fixed != unrepaired, "the repaired dimension is drawn");
     assert_eq!(read_and_shown(&mut s, &dimensions), (wide.clone(), wide.clone()));

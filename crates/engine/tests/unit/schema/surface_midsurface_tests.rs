@@ -291,6 +291,91 @@ fn joints_of(reply: &Value, kind: &str) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+/// A 100 x 40 wall, 3 thick, stands on a 100 x 60 x 4 plate (its front at y = 31.5), with `change`
+/// made to it by a box: the area of the default mid-surface and the reply's warning.
+fn wall_on_a_plate(change: Value) -> (f64, String) {
+    wall_on_a_plate_with("solid.box", change)
+}
+
+/// [`wall_on_a_plate`] with `change` made by `command`.
+fn wall_on_a_plate_with(command: &str, change: Value) -> (f64, String) {
+    let mut s = design(&[
+        ("solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 60, "height": 4, "body_name": "Part"})),
+        ("solid.box", json!({"corner": [0, 28.5, 4], "length": 100, "width": 3, "height": 40, "operation": "join", "targets": ["Part"]})),
+        (command, change),
+    ]);
+    let reply = s.execute("surface.midsurface", &json!({"body": "Part", "body_name": "Mid"})).unwrap_or_else(|e| panic!("{e}"));
+    let warning = reply.get("warning").and_then(Value::as_str).unwrap_or_default().to_string();
+    let state = s.model.state();
+    let mid = state.body("Mid").unwrap_or_else(|| panic!("no midsurface: {reply}"));
+    (solidcraft_kernel::measure(&mid.body).unwrap_or_else(|e| panic!("{e}")).area, warning)
+}
+
+/// A 10 x 10 pad or shallow recess covers 100 of the wall's 4000 mm², a fortieth: the wall is
+/// built from its own two faces and the patch is left for a decision. The plate's sheet at z = 2
+/// is 100 x 60 = 6000 mm², and the wall's at y = 30 runs from z = 2 to 44: 100 x 42 = 4200.
+#[test]
+fn a_small_pad_or_recess_leaves_the_wall_built() {
+    let pad = |d: f64| json!({"corner": [45, 31.5, 20], "length": 10, "width": d, "height": 10, "operation": "join", "targets": ["Part"]});
+    let recess = json!({"corner": [45, 30.5, 20], "length": 10, "width": 1, "height": 10, "operation": "cut", "targets": ["Part"]});
+    for change in [pad(0.5), pad(1.0), pad(2.0), recess] {
+        let (area, warning) = wall_on_a_plate(change.clone());
+        assert!((area - 10_200.0).abs() < 1e-6, "{change}: {area}, {warning}");
+    }
+    // A round one of radius 5 covers 25 pi, 78.5 mm², a fiftieth.
+    for (y, height, operation) in [(31.0, 1.5, "join"), (31.0, 1.0, "join"), (30.5, 1.0, "cut")] {
+        let round = json!({"base": [50, y, 25], "axis": "Y", "radius": 5, "height": height, "operation": operation, "targets": ["Part"]});
+        let (area, warning) = wall_on_a_plate_with("solid.cylinder", round.clone());
+        assert!((area - 10_200.0).abs() < 1e-6, "{round}: {area}, {warning}");
+    }
+    // The pad whose pair is within the thickness limit is said to be left.
+    let (_, warning) = wall_on_a_plate(pad(1.0));
+    assert!(warning.contains("need a decision"), "{warning}");
+}
+
+/// A pad 80 x 25 covers half of the wall: the wall is as much 4 thick as 3, and which to build
+/// stays a decision. Only the plate's two halves beside the wall are built, 100 x 28.5 each.
+#[test]
+fn a_wall_half_covered_by_a_pad_is_left_for_a_decision() {
+    let (area, warning) =
+        wall_on_a_plate(json!({"corner": [10, 31.5, 12], "length": 80, "width": 1, "height": 25, "operation": "join", "targets": ["Part"]}));
+    assert!((area - 5_700.0).abs() < 1e-6, "{area}");
+    assert!(warning.contains("2 pairs need a decision"), "{warning}");
+}
+
+/// A bore of radius 0.33 runs along a whole wall 125.78 x 34.47, 2.43 thick, on a 125.78 x 67.71 x
+/// 3.86 plate: the wall is left for a decision, also where the bore breaks into a small recess. Only
+/// the plate's sheet beside the wall is built: 125.78 (67.71 - 2.43) = 8210.9184.
+#[test]
+fn a_bore_along_a_wall_is_seen_where_it_breaks_into_a_recess() {
+    let recess = (
+        "solid.box",
+        json!({"corner": [85.65, 31.64, 27.66], "length": 6.69, "width": 2.41, "height": 6.48, "operation": "cut", "targets": ["Part"]}),
+    );
+    let bore = (
+        "solid.cylinder",
+        json!({"base": [-1, 33.855, 33.25], "axis": "X", "radius": 0.33, "height": 127.78, "operation": "cut", "targets": ["Part"]}),
+    );
+    for changes in [vec![bore.clone()], vec![recess, bore]] {
+        let mut commands = vec![
+            ("solid.box", json!({"corner": [0, 0, 0], "length": 125.78, "width": 67.71, "height": 3.86, "body_name": "Part"})),
+            (
+                "solid.box",
+                json!({"corner": [0, 32.64, 3.86], "length": 125.78, "width": 2.43, "height": 34.47, "operation": "join", "targets": ["Part"]}),
+            ),
+        ];
+        commands.extend(changes);
+        let mut s = design(&commands);
+        let reply = s.execute("surface.midsurface", &json!({"body": "Part", "body_name": "Mid"})).unwrap_or_else(|e| panic!("{e}"));
+        let warning = reply.get("warning").and_then(Value::as_str).unwrap_or_default();
+        assert!(warning.contains("a decision"), "{warning}");
+        let state = s.model.state();
+        let mid = state.body("Mid").unwrap_or_else(|| panic!("no midsurface: {reply}"));
+        let area = solidcraft_kernel::measure(&mid.body).unwrap_or_else(|e| panic!("{e}")).area;
+        assert!((area - 8_210.918_4).abs() < 1e-6, "{area}, {warning}");
+    }
+}
+
 /// A tube of radii 8 and 10 standing on a plate 60 x 60 x 4, its bore on through the plate: the
 /// tube's sheet (radius 9) runs down to the plate's halfway plane z = 2, and the plate's sheet
 /// reaches in to radius 9. 3600 - 81 pi + 2 pi 9 (40 - 2) = 3600 + 603 pi.
@@ -1434,4 +1519,78 @@ fn a_plate_rounded_at_its_corners_and_then_along_its_top_edge_builds_by_default(
     assert!((limit - 6.0).abs() < 1e-9, "{a}");
     let built = s.execute("surface.midsurface", &json!({"body": "Plate", "body_name": "Mid"})).unwrap_or_else(|e| panic!("{e}"));
     assert!(s.model.state().body("Mid").is_some(), "{built}");
+}
+
+/// #38813: a 120 x 60 x 2 floor (y = -30 to 30) with a wall on it that is `t` thick in some lengths
+/// and `2 t` in others, flush on one side at y = 1.65. The thin lengths' other face then lies exactly
+/// on the thick ones' halfway plane, and the floor's sheet on that side stopped half a wall short of
+/// one thin length's. It ends on y = 1.65 + t/2 beside a thin length and 1.65 + t beside a thick one,
+/// at y = 30 opposite: with t = 3 and lengths of 36, 38.4 (thick) and 45.6, 120 x 26.85 less
+/// 38.4 x 1.5 = 3164.4 mm², where it was 3096. Turned round, the part is mirrored in y = 0.
+#[test]
+fn a_floor_beside_a_wall_twice_as_thick_in_places_reaches_every_halfway_plane() {
+    let issue: &[(f64, f64)] = &[(36.0, 1.0), (38.4, 2.0), (45.6, 1.0)];
+    let twice: &[(f64, f64)] = &[(20.0, 1.0), (25.0, 2.0), (30.0, 1.0), (15.0, 2.0), (30.0, 1.0)];
+    let thick_ends: &[(f64, f64)] = &[(40.0, 2.0), (30.0, 1.0), (50.0, 2.0)];
+    for (lengths, turned) in [(issue, false), (issue, true), (twice, false), (thick_ends, false)] {
+        let t = 3.0;
+        let mut commands = vec![("solid.box", json!({"corner": [0, -30, 0], "length": 120, "width": 60, "height": 2, "body_name": "P"}))];
+        let (mut x, mut expected) = (0.0, 0.0);
+        for (length, times) in lengths {
+            let y = if turned { -1.65 - t * times } else { 1.65 };
+            let height = if *times > 1.0 { 51 } else { 31 };
+            let wall = json!({"corner": [x, y, 2], "length": length, "width": t * times, "height": height, "operation": "join", "targets": ["P"]});
+            commands.push(("solid.box", wall));
+            x += length;
+            expected += length * (30.0 - 1.65 - t * times / 2.0);
+        }
+        let mut s = design(&commands);
+        let p = json!({"body": "P", "body_name": "Mid", "max_thickness": 7.5, "include_review_pairs": true, "stitch": false});
+        let reply = s.execute("surface.midsurface", &p).unwrap_or_else(|e| panic!("{e}"));
+        let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).filter(|n| n.starts_with("Mid")).collect();
+        let mut floors = Vec::new();
+        for name in &names {
+            let listed = s.execute("model.faces", &json!({"body": name})).unwrap_or_else(|e| panic!("{e}"));
+            for f in listed["faces"].as_array().unwrap_or_else(|| panic!("{listed}")) {
+                let at = |key: &str, axis: usize| f[key][axis].as_f64().unwrap_or_else(|| panic!("{listed}"));
+                if at("plane_normal", 2).abs() > 0.5 && (at("centroid", 1) > 0.0) != turned {
+                    floors.push(f["area"].as_f64().unwrap_or_else(|| panic!("{listed}")));
+                }
+            }
+        }
+        let [floor] = floors.as_slice() else { panic!("{lengths:?}, turned {turned}: {floors:?} of {names:?}, {reply}") };
+        assert!((floor - expected).abs() < 1e-6, "{lengths:?}, turned {turned}: {floor} against {expected}, {reply}");
+    }
+}
+
+/// A floor whose edge beside one length of a wall (12.2 long, from x = 57.2) still stops 1.4625 mm
+/// short says so, though its edge beside another length of the same thickness (from x = 13.3)
+/// reached the line both are meant for. The wall is flush at y = 6.53; the lengths' halfway planes
+/// give the floor 1963.4 mm² on the stepped side.
+#[test]
+fn a_floor_that_stops_short_beside_one_length_of_a_wall_says_so() {
+    let mut commands = vec![("solid.box", json!({"corner": [0, -30, 0], "length": 91.4, "width": 60, "height": 2, "body_name": "P"}))];
+    let (mut x, mut expected) = (0.0, 0.0);
+    for (length, t) in [(13.3, 5.85), (17.0, 2.925), (26.9, 5.85), (12.2, 2.925), (22.0, 1.95)] {
+        let wall = json!({"corner": [x, 6.53, 2], "length": length, "width": t, "height": 31, "operation": "join", "targets": ["P"]});
+        commands.push(("solid.box", wall));
+        x += length;
+        expected += length * (30.0 - 6.53 - t / 2.0);
+    }
+    let mut s = design(&commands);
+    let p = json!({"body": "P", "body_name": "Mid", "max_thickness": 7.5, "include_review_pairs": true, "stitch": false});
+    let reply = s.execute("surface.midsurface", &p).unwrap_or_else(|e| panic!("{e}"));
+    let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).filter(|n| n.starts_with("Mid")).collect();
+    let mut floor = 0.0_f64;
+    for name in &names {
+        let listed = s.execute("model.faces", &json!({"body": name})).unwrap_or_else(|e| panic!("{e}"));
+        for f in listed["faces"].as_array().unwrap_or_else(|| panic!("{listed}")) {
+            if f["plane_normal"][2].as_f64().is_some_and(|z| z.abs() > 0.5) && f["centroid"][1].as_f64().is_some_and(|y| y > 6.53) {
+                floor = f["area"].as_f64().unwrap_or_else(|| panic!("{listed}"));
+            }
+        }
+    }
+    // Once the floor reaches every halfway plane, it has nothing to say: then this test can go.
+    assert!(floor < expected - 1.0, "{floor} against {expected}, {reply}");
+    assert!(reply["warning"].as_str().is_some_and(|w| w.contains("was not made")), "{floor} against {expected}, {reply}");
 }
