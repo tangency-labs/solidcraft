@@ -384,22 +384,29 @@ fn at(c: &Curve, t: f64) -> [f64; 3] {
     [d[p][0] / d[p][3], d[p][1] / d[p][3], d[p][2] / d[p][3]]
 }
 
+/// `made` with each curve once: one right on a seam comes from either side of it.
+fn once(made: &[(Curve, [f64; 2])]) -> Vec<&(Curve, [f64; 2])> {
+    let mut out: Vec<&(Curve, [f64; 2])> = Vec::new();
+    for one in made {
+        let ends = |(c, [a, b]): &(Curve, [f64; 2])| [at(c, *a), at(c, *b)];
+        let these = ends(one);
+        let same = |other: &&(Curve, [f64; 2])| {
+            let those = ends(other);
+            (0..2).all(|i| (0..3).all(|x| (those[i][x] - these[i][x]).abs() < 1e-9))
+        };
+        if !out.iter().any(same) {
+            out.push(one);
+        }
+    }
+    out
+}
+
 /// The length of the curves on their intervals, by chords; each point is asserted to be on the
 /// upright wall of radius `r` round the z axis, within the ten tolerances (of 5e-5) the drop takes a
-/// point as on a curve for, and is given to `look`. A curve right on the seam comes once from either
-/// side of it, and counts once.
+/// point as on a curve for, and is given to `look`.
 fn length_on_wall(made: &[(Curve, [f64; 2])], r: f64, mut look: impl FnMut([f64; 3])) -> f64 {
     let mut sum = 0.0;
-    let mut ends: Vec<[[f64; 3]; 2]> = Vec::new();
-    for (c, [a, b]) in made {
-        let these = [at(c, *a), at(c, *b)];
-        if ends
-            .iter()
-            .any(|e| (0..2).all(|i| (0..3).all(|x| (e[i][x] - these[i][x]).abs() < 1e-9)))
-        {
-            continue;
-        }
-        ends.push(these);
+    for (c, [a, b]) in once(made) {
         let mut last: Option<[f64; 3]> = None;
         for i in 0..=2000 {
             let q = at(c, a + (b - a) * f64::from(i) / 2000.0);
@@ -553,7 +560,7 @@ fn a_line_through_the_middle_of_a_toruss_tube_drops_no_further_than_its_feet() {
                 }
             }
             let mut length = 0.0;
-            for (c, [a, b]) in &made {
+            for (c, [a, b]) in once(&made) {
                 let place = |i: i32| at(c, a + (b - a) * f64::from(i) / 4000.0);
                 for i in 1..=4000 {
                     let q = place(i);
