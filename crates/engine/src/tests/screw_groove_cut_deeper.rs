@@ -39,9 +39,16 @@ fn cuts_deeper(g: &Groove) {
     }
 }
 
-/// [`cuts_deeper`], or the refusal of the disc's cut.
+/// [`cuts_deeper`], or the refusal of the disc's cut. Run as the app runs a design, by its own
+/// "Certify Geometry", which is off: a test that does not ask for this always certifies.
 #[track_caller]
 fn cut_deeper(g: &Groove) -> Result<()> {
+    solidcraft_kernel::rigor::following_designs(|| cut_deeper_here(g))
+}
+
+/// [`cut_deeper`] with the rigor this thread has: certified where nothing asks otherwise.
+#[track_caller]
+fn cut_deeper_here(g: &Groove) -> Result<()> {
     let [inner, outer, half] = g.ring;
     let [mid, width, height] = g.groove;
     let [x, y] = g.dir;
@@ -180,6 +187,18 @@ fn a_disc_along_a_groove_s_roof_or_floor_cuts_it_deeper() {
     }
 }
 
+const ALONG_A_FLOOR: Groove = Groove {
+    angle: 120.0,
+    ring: [1.167145923287292, 6.178032224456716, 2.7583956519807833],
+    groove: [4.154, 0.7688663432731241, 0.23594391191160768],
+    pitch: 0.838,
+    turns: 0.929,
+    start: -0.478875046400764,
+    dir: [-0.9009106161833479, 0.43400467929290854],
+    wall: Wall::Floor,
+    over: 0.0,
+};
+
 /// Through a third of a turn, each on its own: these take the longest.
 #[test]
 fn a_disc_along_a_steep_groove_s_roof_through_a_third_of_a_turn_cuts_it_deeper() {
@@ -213,17 +232,16 @@ fn a_disc_along_a_wide_groove_s_roof_through_a_third_of_a_turn_cuts_it_deeper() 
 
 #[test]
 fn a_disc_along_a_groove_s_floor_through_a_third_of_a_turn_cuts_it_deeper() {
-    cuts_deeper(&Groove {
-        angle: 120.0,
-        ring: [1.167145923287292, 6.178032224456716, 2.7583956519807833],
-        groove: [4.154, 0.7688663432731241, 0.23594391191160768],
-        pitch: 0.838,
-        turns: 0.929,
-        start: -0.478875046400764,
-        dir: [-0.9009106161833479, 0.43400467929290854],
-        wall: Wall::Floor,
-        over: 0.0,
-    });
+    cuts_deeper(&ALONG_A_FLOOR);
+}
+
+/// The same with "Certify Geometry" on, where the curves the two bodies meet in do not close: cut
+/// right, or refused with a message, as before #39614 (0.72.0), but never a wrong body.
+#[test]
+fn a_disc_along_a_groove_s_floor_is_cut_right_or_refused_where_the_design_certifies() {
+    if let Err(e) = cut_deeper_here(&ALONG_A_FLOOR) {
+        assert!(e.to_string().contains("the intersection loop is left open"), "{e}");
+    }
 }
 
 #[test]
