@@ -344,27 +344,106 @@ pub(crate) fn offsets(wedge: f64, kappa: [f64; 2], size: ChamferSize) -> Result<
     Ok(offsets_at(&a, &b, fa, fb, det::sin_cos(wedge)))
 }
 
+/// Whether `distance` at `angle` lies on the edge-connected `Fits` branch starting at `0+`.
+/// At the edge the inward normals satisfy `det = cross(m_a, -m_b) = sin(wedge) > 0`; a point on
+/// the connected branch cannot cross a parallel-normals pole (`det == 0`) to `det <= 0`.
+fn on_edge_branch(
+    a: &Support,
+    b: &Support,
+    sin_cos: (f64, f64),
+    distance: f64,
+    angle: f64,
+) -> bool {
+    let Some(fa) = a.arc_at(distance) else {
+        return false;
+    };
+    let Some(fb) = ray_meets(b, a.point(fa), a.leaving(fa, angle)) else {
+        return false;
+    };
+    if !(fa.is_finite() && fb.is_finite() && fa > 0.0 && fb > 0.0) {
+        return false;
+    }
+    let det = cross(a.inward(fa), scale(b.inward(fb), -1.0));
+    if !(det.is_finite() && det > 1e-12) {
+        return false;
+    }
+    matches!(offsets_at(a, b, fa, fb, sin_cos), Section::Fits(_))
+}
+
 /// The open limit on the distance at a fixed angle, given a distance the exact section
-/// refused. Bisect the section alone, keeping the angle at the moving foot. A tangent
-/// ray, a missing foot and a fold can each end the branch that starts at the edge.
-/// Keep the failing end to identify the support in the way at the limit.
+/// refused. Bracket the edge-connected fitting branch starting at the edge before bisecting,
+/// keeping the angle at the moving foot. A tangent ray, a missing foot, parallel normals, or a
+/// setback fold can each end that branch before a later disconnected island. Keep the failing
+/// end to identify the support in the way at the limit.
 pub(crate) fn angle_limit(
     wedge: f64,
     kappa: [f64; 2],
     distance: f64,
     angle: f64,
 ) -> Result<(f64, Option<usize>)> {
+    const SCAN_STEPS: usize = 256;
+    if !(wedge.is_finite() && wedge > 0.0 && wedge < crate::math::PI) {
+        return Err(invalid("the wedge is between 0 and pi"));
+    }
     let size = |distance| ChamferSize::DistanceAngle { distance, angle };
-    let (mut lo, mut hi) = (0.0, distance);
-    // Allow for a request many orders of magnitude larger than the circles.
+    let [a, b] = supports(wedge, kappa);
+    let sin_cos = det::sin_cos(wedge);
+    let fits = |d: f64| on_edge_branch(&a, &b, sin_cos, d, angle);
+
+    // Cap the search at the curved support's geometric domain so the bracket does not depend on
+    // how far past the limit the caller asked.
+    let mut hi_cap = distance;
+    if a.kappa.abs() >= STRAIGHT {
+        let dom = (2.0 / a.kappa.abs()) * (1.0 + 1e-9);
+        if dom.is_finite() && dom < hi_cap && !fits(dom) {
+            hi_cap = dom;
+        }
+    } else if b.kappa.abs() >= STRAIGHT {
+        let sin_a = det::sin(angle);
+        if sin_a > 1e-12 {
+            let cb = scale(b.m, 1.0 / b.kappa);
+            let dir = [-det::cos(angle), sin_a];
+            let dom = ((cross(cb, dir) + 1.0 / b.kappa.abs()) / sin_a) * (1.0 + 1e-9);
+            if dom.is_finite() && dom > 0.0 && dom < hi_cap && !fits(dom) {
+                hi_cap = dom;
+            }
+        }
+    }
+
+    // Walk outward from the edge first so any gap before a second Fits island stops the scan.
+    let mut first_fail = hi_cap;
+    let mut probe = hi_cap * 1e-12;
+    if probe > 0.0 {
+        while probe < hi_cap {
+            if !fits(probe) {
+                first_fail = probe;
+                break;
+            }
+            probe *= 1.25;
+        }
+    }
+
+    let mut lo = 0.0;
+    let mut hi = first_fail;
+    for step in 1..=SCAN_STEPS {
+        let d = first_fail * (step as f64 / SCAN_STEPS as f64);
+        if fits(d) {
+            lo = d;
+        } else {
+            hi = d;
+            break;
+        }
+    }
+
     for _ in 0..100 {
         let mid = lo + 0.5 * (hi - lo);
         if mid == lo || mid == hi {
             break;
         }
-        match offsets(wedge, kappa, size(mid))? {
-            Section::Fits(_) => lo = mid,
-            Section::NoChamfer(_) => hi = mid,
+        if fits(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
         }
     }
     Ok((lo, blocked_by(wedge, kappa, size(hi))))
@@ -944,6 +1023,82 @@ mod tests {
         for size in [[1.0, 25.0], [1.0, 0.0], [f64::NAN, 1.0]] {
             let got = beside_a_cone(at, inward, down, &narrowing(), size);
             assert_eq!(got, None, "{size:?}");
+        }
+    }
+
+    #[test]
+    fn angle_limit_brackets_the_edge_connected_branch_on_curved_supports() {
+        // Mixed flat/curved section: accepts 0.49, rejects 0.6 (setback behind edge), and has a
+        // disconnected island around 0.8..1.0. Any oversized request must report the same ~0.5
+        // limit on the branch starting at the edge.
+        let pi = crate::math::PI;
+        let (lim_a, _) = angle_limit(pi / 6.0, [0.0, 1.0], 2.8, pi / 4.0).unwrap();
+        let (lim_b, _) = angle_limit(pi / 6.0, [0.0, 1.0], 3.6, pi / 4.0).unwrap();
+        assert!((lim_a - 0.5).abs() < 1e-6, "got {lim_a}");
+        assert!((lim_a - lim_b).abs() < 1e-12, "{lim_a} vs {lim_b}");
+        for k in 1..32 {
+            let d = lim_a * (f64::from(k) / 32.0);
+            assert!(
+                matches!(
+                    offsets(
+                        pi / 6.0,
+                        [0.0, 1.0],
+                        ChamferSize::DistanceAngle {
+                            distance: d,
+                            angle: pi / 4.0,
+                        }
+                    )
+                    .unwrap(),
+                    Section::Fits(_)
+                ),
+                "expected Fits at {d}"
+            );
+        }
+
+        // Right-angle section of R = 0.2 cylinders: the edge-connected branch ends near 0.0789,
+        // well below the disconnected island near 0.398. Subtracting 0.01 must still fit.
+        let (lim_c, _) = angle_limit(0.5 * pi, [5.0, 5.0], 0.796, pi / 6.0).unwrap();
+        assert!(lim_c > 0.07 && lim_c < 0.08, "got {lim_c}");
+        assert!(matches!(
+            offsets(
+                0.5 * pi,
+                [5.0, 5.0],
+                ChamferSize::DistanceAngle {
+                    distance: lim_c - 0.01,
+                    angle: pi / 6.0,
+                }
+            )
+            .unwrap(),
+            Section::Fits(_)
+        ));
+
+        // Flat/curved section where the normals cross parallel (det == 0) before the ray misses:
+        // the edge-connected branch must stop at that pole (~0.1318), not cross it.
+        let (lim_p, _) = angle_limit(
+            0.4418549329049143,
+            [0.0, 3.2384382967441034],
+            18.97,
+            1.5806108879846377,
+        )
+        .unwrap();
+        assert!(lim_p > 0.12 && lim_p < 0.135, "got {lim_p}");
+        for k in 1..32 {
+            let d = lim_p * (f64::from(k) / 32.0);
+            assert!(
+                matches!(
+                    offsets(
+                        0.4418549329049143,
+                        [0.0, 3.2384382967441034],
+                        ChamferSize::DistanceAngle {
+                            distance: d,
+                            angle: 1.5806108879846377,
+                        }
+                    )
+                    .unwrap(),
+                    Section::Fits(_)
+                ),
+                "expected Fits at {d}"
+            );
         }
     }
 }
