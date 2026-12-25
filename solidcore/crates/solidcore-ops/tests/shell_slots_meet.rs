@@ -424,6 +424,7 @@ fn a_block_with_a_slot_whose_corner_reaches_past_a_lower_slot_is_hollowed_with_a
 /// the shell is refused. A right one leaves 7728 to 7732, by whether the slots are moved out by the
 /// wall one by one or together, which differs where a corner of one lies in another; the lost pocket
 /// is about 100.
+#[allow(clippy::disallowed_methods)] // the slots' corners, not ops geometry
 #[test]
 fn a_block_whose_open_bottom_has_two_pockets_keeps_both_or_is_refused() {
     // half the length and the width, the angle, the middle, the floor and the height of each

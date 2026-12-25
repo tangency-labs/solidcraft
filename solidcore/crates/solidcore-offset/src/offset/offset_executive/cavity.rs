@@ -510,9 +510,10 @@ fn past_edge(
 /// once more. A wall whose normal cannot be read counts as one `p` is not deep behind, and where a
 /// nearest point cannot be solved, nothing is said against the shell.
 ///
-/// `strict` (solidcraft#40070) ends the first kind of place where the edge ends at a third wall, on
-/// a plane, that `p` lies a full wall behind: moved in, that wall cuts the corner off there. So a
-/// pocket past the end of a low slot is not taken for the corner between its end and its roof.
+/// `strict` (solidcraft#40070) ends the first kind of place where one of its two walls ends. If both
+/// that wall and the next one round the corner are planes, and `p` lies a full wall behind the next,
+/// then the wall's offset is cut off there and does not reach `p`. So a pocket beside a short slot is
+/// not taken for the corner between the slot's end and its far side or its roof.
 #[allow(clippy::too_many_arguments)]
 fn in_sharp_corner(
     kernel: &mut Kernel,
@@ -526,11 +527,12 @@ fn in_sharp_corner(
     strict: bool,
 ) -> Result<bool> {
     let clear = wall + margin;
-    // the points on both walls of a corner `p` may lie in, and the planes it is a wall behind
+    // of each corner `p` may lie in, its flat walls `p` is behind with their nearest points; and
+    // the planes `p` is a full wall behind
     let (mut corners, mut behind) = (Vec::new(), Vec::new());
     // the walls `p` is not a full wall behind, their nearest points, and whether `p` lies in
     // front of their plane
-    let mut shallow: Vec<(FaceId, Point3, bool)> = Vec::new();
+    let mut shallow: Vec<(FaceId, Point3, bool, bool)> = Vec::new();
     for &f in walls {
         kernel.check_cancelled(OP_SOLID)?;
         let Some((distance, foot)) = nearest(kernel, body, f, p)? else {
@@ -559,22 +561,29 @@ fn in_sharp_corner(
                 }
             }
         }
-        for &(g, other, before) in &shallow {
+        for &(g, other, before, level) in &shallow {
             if !pairs.contains(&(f, g)) || in_front && before {
                 continue;
             }
             for (on, point) in [(g, foot), (f, other)] {
                 if nearest(kernel, body, on, point)?.is_some_and(|(gap, _)| gap <= margin) {
-                    corners.push(point);
+                    let of = [
+                        (f, foot, in_front, flat.is_some()),
+                        (g, other, before, level),
+                    ];
+                    corners.push(of.into_iter().filter(|w| !w.2 && w.3).collect::<Vec<_>>());
+                    break;
                 }
             }
         }
-        shallow.push((f, foot, in_front));
+        shallow.push((f, foot, in_front, flat.is_some()));
     }
     for corner in corners {
         let mut ends = false;
-        for &third in &behind {
-            ends |= nearest(kernel, body, third, corner)?.is_some_and(|(gap, _)| gap <= margin);
+        for (f, foot, ..) in corner {
+            for &next in behind.iter().filter(|&&next| pairs.contains(&(f, next))) {
+                ends |= nearest(kernel, body, next, foot)?.is_some_and(|(gap, _)| gap <= margin);
+            }
         }
         if !ends {
             return Ok(true);
