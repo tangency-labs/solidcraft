@@ -3151,16 +3151,14 @@ fn ends_from_a_corner(mut part: MeshData, n: u32) -> MeshData {
     part
 }
 
-/// `rings` converted with Reconstruct at `tolerance`, either way up, is one valid solid: its volume, its
-/// faces by their kind, and whether it says that bands it reads could also be one round face, the only message it may
-/// have. Its flat ends are cut into triangles from the middle or `from_a_corner`.
+/// A solid a mesh was converted to: its volume, its faces by their kind, and what the conversion says of it.
 #[cfg(feature = "mesh-convert")]
-fn converted_part(
-    rings: &[(f64, f64)],
-    n: u32,
-    tolerance: Option<&str>,
-    from_a_corner: bool,
-) -> [(f64, std::collections::BTreeMap<String, usize>, bool); 2] {
+type Converted = (f64, std::collections::BTreeMap<String, usize>, Vec<String>);
+
+/// `rings` converted with Reconstruct at `tolerance`, either way up, is one valid solid. Its flat ends are cut into
+/// triangles from the middle or `from_a_corner`.
+#[cfg(feature = "mesh-convert")]
+fn converted_and_told(rings: &[(f64, f64)], n: u32, tolerance: Option<&str>, from_a_corner: bool) -> [Converted; 2] {
     [false, true].map(|upside_down| {
         let mut doc = Document::default();
         let part = turned_part(rings, n, upside_down);
@@ -3180,11 +3178,43 @@ fn converted_part(
             let measurement = solidcraft_kernel::measure(solid).unwrap();
             measurement.merged.face_types.iter().map(|(kind, &count)| (kind.to_string(), count)).collect()
         };
-        let notes: Vec<_> = s.model.results.iter().filter_map(|r| r.warning.clone()).collect();
-        let also_round = notes.iter().any(|n| n.contains("could also be one round face"));
-        assert_eq!(notes.len(), usize::from(also_round), "{rings:?}, upside down {upside_down}: {notes:?}");
-        (volume(&mut s), faces, also_round)
+        let notes = s.model.results.iter().filter_map(|r| r.warning.clone()).collect();
+        (volume(&mut s), faces, notes)
     })
+}
+
+/// [`converted_and_told`], and whether it says that bands it reads could also be one round face, the only message it
+/// may have.
+#[cfg(feature = "mesh-convert")]
+fn converted_part(
+    rings: &[(f64, f64)],
+    n: u32,
+    tolerance: Option<&str>,
+    from_a_corner: bool,
+) -> [(f64, std::collections::BTreeMap<String, usize>, bool); 2] {
+    converted_and_told(rings, n, tolerance, from_a_corner).map(|(volume, faces, notes)| {
+        let also_round = notes.iter().any(|n| n.contains("could also be one round face"));
+        assert_eq!(notes.len(), usize::from(also_round), "{rings:?}: {notes:?}");
+        (volume, faces, also_round)
+    })
+}
+
+/// Three cones, 96 round, their flat ends cut into triangles from one corner. The rims of the upper two are on one ring as
+/// exactly as on the cones, and as the two are 7.89 and 7.95 long, nothing in the mesh tells which it is: the ring's
+/// solid is 2.27 % over the cones' 30223 mm³. So the solid is the cones', or the conversion says that it may be them.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn two_equally_long_cones_are_right_or_the_conversion_says_so() {
+    let rings = [(0.0, 19.55), (7.52, 20.75), (15.35, 21.7), (22.75, 18.79)];
+    let exact = frusta(&rings);
+    assert!((exact - 30223.34).abs() < 0.01, "{exact}");
+    for tolerance in ["0.05 mm", "0.01 mm"] {
+        for (got, faces, notes) in converted_and_told(&rings, 96, Some(tolerance), true) {
+            let told = notes.iter().any(|n| n.contains("could also be two bands of cylinders or cones"));
+            assert!(told || (got / exact - 1.0).abs() < 0.01, "at {tolerance}: {got} against {exact}, {faces:?}, {notes:?}");
+            assert!((got / exact - 1.0).abs() < 0.03, "at {tolerance}: {got} against {exact}, {faces:?}");
+        }
+    }
 }
 
 /// #39152: a long, slightly sloping wall and one row of the round beside it have three circles, and any two circles
