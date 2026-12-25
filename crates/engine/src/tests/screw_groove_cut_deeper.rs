@@ -107,7 +107,8 @@ fn a_disc_along_a_groove_s_roof_never_leaves_it_uncut() {
 }
 
 /// Two whose cut misses the disc's whole wall, in 0.71.0 too: cut right, or refused with a message
-/// that names the place, but never handed back uncut.
+/// that names the place (the tool left in, or a piece kept on the wrong side), but never handed
+/// back uncut.
 #[test]
 fn a_disc_along_a_groove_s_roof_that_is_missed_is_refused() {
     for g in [
@@ -135,7 +136,8 @@ fn a_disc_along_a_groove_s_roof_that_is_missed_is_refused() {
         },
     ] {
         if let Err(e) = cut_deeper(&g) {
-            assert!(e.to_string().contains("inside the tool"), "{e}");
+            let e = e.to_string();
+            assert!(["inside the tool", "on the wrong side of the other"].iter().any(|why| e.contains(why)), "{e}");
         }
     }
 }
