@@ -14567,7 +14567,7 @@ fn a_seam_piece_joined_beside_an_overflowing_corner_rounds_the_asked_edges() {
     assert!((corner - 6_107.529_370).abs() < 1e-6, "{corner}");
     // y = 5 (1 - sin t) from the circle's y at z = 20 to 5: smooth in t
     let top = det::asin(1.0 - (21.0 - w) / 5.0);
-    let taken = simpson(0.0, top, |t| {
+    let taken = simpson(0.0, top, 4000, |t| {
         let y = 5.0 * (1.0 - det::sin(t));
         let from = 21.0 - (441.0 - (y - 21.0) * (y - 21.0)).max(0.0).sqrt();
         5.0 * (1.0 - det::cos(t)) * (20.0 - from) * 5.0 * det::cos(t)
@@ -37302,7 +37302,7 @@ fn an_edge_a_larger_overflowing_round_takes_off_whole_has_its_own_round_too() {
     for r in [2.0_f64, 2.9, 3.5, 4.0, 5.0] {
         // y = r (1 - sin t), c = r (1 - cos t); the front of the block is gone where c > 3
         let last = det::acos((1.0 - 3.0 / r).max(0.0));
-        let kept = simpson(0.0, last, |t| {
+        let kept = simpson(0.0, last, 4000, |t| {
             let c = r * (1.0 - det::cos(t));
             (3.0 - c) * (10.0 - c) * r * det::cos(t)
         }) + (10.0 - r) * 30.0;
@@ -37321,15 +37321,6 @@ fn an_edge_a_larger_overflowing_round_takes_off_whole_has_its_own_round_too() {
             assert!(rel(v, kept) < 1e-7, "r {r}: {v} vs {kept}");
         }
     }
-}
-
-/// The integral of `f` from `a` to `b`, by Simpson's rule on 4000 spans.
-fn simpson(a: f64, b: f64, f: impl Fn(f64) -> f64) -> f64 {
-    let h = (b - a) / 4000.0;
-    let inner: f64 = (1..4000)
-        .map(|i| if i % 2 == 1 { 4.0 } else { 2.0 } * f(a + f64::from(i) * h))
-        .sum();
-    (f(a) + inner + f(b)) * h / 3.0
 }
 
 /// tangency-labs/solidcraft#33725 (the truth catalogue's `pin-mitre-drops-a-round`): the cube
