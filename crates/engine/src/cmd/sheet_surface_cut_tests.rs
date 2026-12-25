@@ -581,6 +581,100 @@ fn a_hole_at_a_slant_is_cut_from_the_flat_as_its_shadow() {
     assert!((exact_volume(&s) - want).abs() < 1e-5 * hole * T, "{} vs {want}", exact_volume(&s));
 }
 
+/// What a hole of radius `r` along `axis` takes from a panel square to `normal`, in the sheet's
+/// thickness: the hull of its two ellipses, `r / cos` by `r`, `T tan` apart.
+fn slanted_hole(r: f64, axis: [f64; 3], normal: [f64; 3]) -> f64 {
+    let [a, n] = [axis, normal].map(|v| Vec3::new(v[0], v[1], v[2]));
+    let cos = (a.dot(n) / a.length()).abs();
+    (PI * r * r / cos + 2.0 * r * T * (1.0f64 - cos * cos).sqrt() / cos) * T
+}
+
+/// Holes of 1 to 1.5 mm at a slant through a flanged sheet (#39198). A wall's fold is followed
+/// from its corner on one face to its corner on the other; the hole's other fold starts as near
+/// as a step, square across the hole, and rounding decided whether it was taken for the end.
+#[test]
+fn small_holes_at_a_slant_through_a_flanged_sheet_are_cut_as_their_shadows() {
+    let (up, out) = ([0.0, 0.0, 1.0], [0.0, 1.0, 0.0]);
+    let slant = 0.75f64.sqrt();
+    for (width, height, base, r, axis, normal) in [
+        (100, 20, [60.0, 47.0, 8.0], 0.5, [0.874042, 0.360509, -0.3257051], out),
+        (100, 40, [60.0, 44.0, 4.0], 0.5, [-1.0, 0.0, -1.0], up),
+        (100, 40, [60.0, 39.4, 4.0], 0.5, [0.0, 0.4833378, -0.8754339], up),
+        (100, 20, [60.0, 46.0, 4.0], 0.5, [0.1637376, -0.4710216, -0.8667921], up),
+        (100, 20, [60.0, 43.81, 8.0], 0.5, [-0.7919089, -0.5213341, -0.3179482], up),
+        (100, 40, [60.0, 43.62, 3.49], 0.5, [0.0744783, 0.2015395, -0.9766447], up),
+        (120, 40, [60.0, 44.78, 10.0], 0.75, [slant, 0.0, -0.5], up),
+        (120, 40, [60.0, 44.21, 10.0], 0.64, [slant, 0.0, -0.5], up),
+    ] {
+        let mut s = session();
+        rule(&mut s, "Test", T, 0.5, 2.0, 2.0);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [width, 50]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+        run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[50, 50, T]], "angle": "90 deg", "height": height}));
+        let before = exact_volume(&s);
+        run(&mut s, "solid.cylinder", json!({"radius": r, "height": 60, "base": base, "axis": axis, "operation": "cut"}));
+        let (took, want) = (before - exact_volume(&s), slanted_hole(r, axis, normal));
+        assert!((took - want).abs() < 1e-3 * want, "r={r} {base:?} {axis:?}: {took} vs {want}");
+    }
+}
+
+/// `sheet-small-slanted-hole-0.71.0.sc` was saved by the released SolidCraft 0.71.0
+/// (`solidcraft-cli run --save`): a hole 0.31 mm wide, half a degree off square, in the web of a
+/// flanged 1 mm sheet. That release took 3.2 % too little for it, 0.075091 mm³; its shadow is
+/// 0.077631 (#39198). It opens as saved, the rebuild says that the plate came out differently,
+/// and Undo shows the hole at its size.
+#[test]
+fn a_small_slanted_hole_saved_by_0_71_0_says_it_came_out_differently() {
+    let (r, tilt, way) = (0.1546, 0.4708864573913729f64.to_radians(), 169.81465173369563f64.to_radians());
+    let axis = [tilt.det_sin() * way.det_cos(), tilt.det_sin() * way.det_sin(), tilt.det_cos()];
+    // Its hull through the 1 mm sheet.
+    let want = PI * r * r / tilt.det_cos() + 2.0 * r * tilt.det_tan();
+    let mut plain = session();
+    rule(&mut plain, "S", 1.0, 0.5, 2.0, 2.0);
+    run(&mut plain, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut plain, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 50]}));
+    run(&mut plain, "sketch.finish", json!({}));
+    run(&mut plain, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+    run(&mut plain, "sheet.flange", json!({"type": "edge", "edges": [[50, 50, 1]], "angle": "90 deg", "height": "20 mm"}));
+    let whole = exact_volume(&plain);
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-small-slanted-hole-0.71.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = whole - exact_volume(&opened);
+    assert!((saved - 0.075091).abs() < 1e-5, "opened as saved: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Plate came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    assert!((whole - exact_volume(&opened) - saved).abs() < 1e-6, "kept as saved: {}", whole - exact_volume(&opened));
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = whole - exact_volume(&opened);
+    assert!((rebuilt - want).abs() < 1e-3 * want, "rebuilt: {rebuilt} vs {want}");
+
+    let base = [57.0 - 4.0 * axis[0], 20.45 - 4.0 * axis[1], 0.5 - 4.0 * axis[2]];
+    run(&mut plain, "solid.cylinder", json!({"radius": r, "height": 8, "base": base, "axis": axis, "operation": "cut"}));
+    let cut = whole - exact_volume(&plain);
+    assert!((cut - want).abs() < 1e-3 * want, "cut now: {cut} vs {want}");
+}
+
+/// Holes from 0.2 to 1.5 mm wide at 20 to 70 degrees, whichever way they lean.
+#[test]
+fn small_holes_at_any_slant_through_a_plate_are_cut_as_their_shadows() {
+    for r in [0.1, 0.3, 0.75] {
+        for tilt in [20f64, 45.0, 70.0].map(f64::to_radians) {
+            for way in [0f64, 37.0, 90.0].map(f64::to_radians) {
+                let mut s = plate();
+                let axis = [tilt.det_sin() * way.det_cos(), tilt.det_sin() * way.det_sin(), tilt.det_cos()];
+                let base = [50.0 - 10.0 * axis[0], 30.0 - 10.0 * axis[1], 1.0 - 10.0 * axis[2]];
+                run(&mut s, "solid.cylinder", json!({"radius": r, "height": 20, "base": base, "axis": axis, "operation": "cut"}));
+                let (took, want) = (100.0 * 60.0 * T - exact_volume(&s), slanted_hole(r, axis, [0.0, 0.0, 1.0]));
+                assert!((took - want).abs() < 2e-3 * want, "r={r} tilt={tilt} way={way}: {took} vs {want}");
+            }
+        }
+    }
+}
+
 /// The same slanted hole in a plate 1500 long: the shadow reads the walls in steps of a hundredth
 /// of the body's size, at most 1 mm but never under ten times the sag its edges are read within,
 /// and past a metre that sag (a ten-thousandth of the size) puts the floor above the cap. The
@@ -2978,4 +3072,98 @@ fn cuts_reaching_sheet_edge_across_bend_succeed_and_refold() {
         run(&mut s, "sheet.refold", json!({}));
         assert!((exact_volume(&s) - v1).abs() < 1e-4 * v1, "after refold: {} vs {v1}", exact_volume(&s));
     }
+}
+
+/// A 100 x 60 plate of 1 mm sheet with a 30 high flange on y = 0, bent R 2 (K 0.44): the bend is
+/// the quarter ring between radius 2 and 3 about y = z = 3.
+fn thin_bend() -> Session {
+    bend_of(1.0, 0.44, 2.0)
+}
+
+/// [`thin_bend`]'s plate and flange, of sheet `t` thick, bent `radius` with K-factor `k`.
+fn bend_of(t: f64, k: f64, radius: f64) -> Session {
+    let mut s = session();
+    rule(&mut s, "Q", t, k, radius, 0.5);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, t]], "height": 30}));
+    s
+}
+
+/// #38758: two 6 mm holes straight down through a bend, 4.5 apart, took the whole bend without a
+/// message. The part keeps the bend: the second hole is refused, as 0.70.0 refused it, or cut
+/// right, at 8486.63 mm³ (integrated apart from the kernel). Boxes that really take the bend,
+/// both sides of a 10 mm stretch and then the stretch, still do: they leave 5700 - 90·3 - 10·2 mm³
+/// of the plate and 2700 - 90·3 - 10·2 of the flange.
+#[test]
+fn overlapping_holes_through_a_bend_never_take_the_whole_bend() {
+    let hole = |x: f64| json!({"radius": 3, "height": 43, "base": [x, 3, -10], "axis": "Z", "operation": "cut"});
+    let whole = 100.0 * 57.0 + 100.0 * 27.0 + 100.0 * PI / 4.0 * 5.0;
+    let mut s = thin_bend();
+    assert!((exact_volume(&s) - whole).abs() < 1e-6 * whole);
+    run(&mut s, "solid.cylinder", hole(40.0));
+    let one = exact_volume(&s);
+    match s.execute("solid.cylinder", &hole(44.5)) {
+        Ok(_) => assert!((exact_volume(&s) - 8486.63).abs() < 0.05, "{}", exact_volume(&s)),
+        Err(e) => {
+            assert!(e.to_string().contains("would take bend 1"), "{e}");
+            assert!((exact_volume(&s) - one).abs() < 1e-9 * one, "the part stays as it was");
+        }
+    }
+
+    let mut s = thin_bend();
+    for (x, length, to) in [(-5.0, 45.0, 6.0), (50.0, 55.0, 6.0), (38.0, 14.0, 5.0)] {
+        run(&mut s, "solid.box", json!({"corner": [x, -5, -5], "length": length, "width": to + 5.0, "height": to + 5.0, "operation": "cut"}));
+    }
+    assert!((exact_volume(&s) - 7820.0).abs() < 1e-6 * 7820.0, "{}", exact_volume(&s));
+}
+
+/// Small holes straight down through a bend, each with its outline a hair from a point where the
+/// bend is looked at for being lost (#38758): they are cut as before. The volumes are worked out
+/// apart from the kernel.
+#[test]
+fn a_small_hole_through_a_bend_takes_no_more_than_itself() {
+    for (t, k, radius, r, at, want) in
+        [(1.0, 0.44, 2.0, 0.2, [70.893751, 2.24054487], 8792.425), (3.0, 0.5, 10.0, 0.4, [64.45375, 3.0628779], 24558.625)]
+    {
+        let mut s = bend_of(t, k, radius);
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"radius": r, "height": radius + t + 40.0, "base": [at[0], at[1], -10], "axis": "Z", "operation": "cut"}),
+        );
+        assert!((exact_volume(&s) - want).abs() < 0.01, "{} vs {want}", exact_volume(&s));
+    }
+}
+
+/// #38758: two holes inside a bend of radius 10, whose outlines are right but which lost the whole
+/// bend as they were cut from the flat, in 0.70.0 too. Refused, or cut right, at 8319.935 mm³
+/// (integrated apart from the kernel). `sheet-cut-loses-a-bend-0.70.0.sc` is that part saved by the
+/// 0.70.0 release, in three pieces: it opens as saved, says that it came out differently, and Undo
+/// shows it with its bend.
+#[test]
+fn overlapping_holes_inside_a_wide_bend_never_take_the_whole_bend() {
+    let mut s = bend_of(1.0, 0.33, 10.0);
+    let hole = |x: f64, r: f64| json!({"radius": r, "height": 51, "base": [x, 3.441, -10], "axis": "Z", "operation": "cut"});
+    run(&mut s, "solid.cylinder", hole(30.0, 2.19));
+    let one = exact_volume(&s);
+    let rebuilt = match s.execute("solid.cylinder", &hole(34.945, 2.76)) {
+        Ok(_) => 8319.935,
+        Err(e) => {
+            assert!(e.to_string().contains("would take bend 1"), "{e}");
+            one
+        }
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-cut-loses-a-bend-0.70.0.sc");
+    let mut old = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut old, "doc.open", json!({"path": path}));
+    let saved = 6751.0534;
+    assert!((exact_volume(&old) - saved).abs() < 1e-3, "opened as saved: {}", exact_volume(&old));
+    let said = old.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    assert!((exact_volume(&old) - saved).abs() < 1e-3, "kept as saved: {}", exact_volume(&old));
+    run(&mut old, "edit.undo", json!({}));
+    assert!((exact_volume(&old) - rebuilt).abs() < 0.05, "rebuilt: {} against {rebuilt}", exact_volume(&old));
 }

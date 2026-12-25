@@ -47,6 +47,10 @@ const SEND_FORMATS: [(&str, &str); 4] = [("STL", "stl"), ("3MF", "3mf"), ("3MF w
 const EASYPRINT: &str = "easyprint";
 /// How closely the mesh follows curved faces (#4747): the label and `file.save_mesh`'s `quality`.
 const QUALITIES: [(&str, &str); 3] = [("Standard", "standard"), ("Fine", "fine"), ("Finest", "finest")];
+/// How each flat face is meshed: the label's message id and `file.save_mesh`'s `flat_faces`.
+/// Shaped is the command's default; compact meshes a flat face from its boundary alone, so a
+/// solid converted from a mesh saves with the triangles it came from, not ten times as many.
+const FLAT_FACES: [(&str, &str); 2] = [("ui.save_mesh.flat_faces_shaped", "shaped"), ("ui.save_mesh.flat_faces_compact", "compact")];
 /// Edge of a slicer's icon in the list.
 /// Most programs the user can keep in the list.
 const MAX_CUSTOM: usize = 24;
@@ -59,6 +63,8 @@ pub struct SaveMesh {
     open: bool,
     /// Index into [`QUALITIES`] (Save As Mesh; Send to Slicer has no quality row).
     pub(crate) quality: usize,
+    /// Index into [`FLAT_FACES`] (Save As Mesh; Send to Slicer has no such row).
+    pub(crate) flat_faces: usize,
     /// The chosen slicer: an installed one's id, or the path of one the user added.
     pub(crate) slicer: String,
     /// Send to Slicer: the format to send, as `file.send_to_slicer` names it. Empty until a slicer
@@ -278,6 +284,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         _ => String::new(),
     };
     let quality = QUALITIES.iter().position(|q| q.1 == p.save_mesh_quality).unwrap_or(0);
+    let flat_faces = FLAT_FACES.iter().position(|f| f.1 == p.save_mesh_flat_faces).unwrap_or(0);
     // The folder this design's file was last kept in, if it was (#18311).
     // Only a saved design remembers one: unsaved designs are not told apart by anything but a counter.
     let copy_folder = app.session.path.as_ref().and_then(|path| p.slicer_copy_folders.get(path)).cloned().unwrap_or_default();
@@ -285,6 +292,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     let kind = Kind::SaveMesh(SaveMesh {
         format,
         quality,
+        flat_faces,
         open,
         slicer,
         send_format: String::new(),
@@ -673,6 +681,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut SaveMesh, inpu
         // Greyed out and noted; a pick in a locked row changes nothing.
         let (format_locked, quality_locked) = (app.policy.locks("save_mesh_format"), app.policy.locks("save_mesh_quality"));
         let (mut format, mut quality) = (k.format, k.quality);
+        let flat_labels = FLAT_FACES.map(|f| f.0);
         host.show([
             Field::accessory(
                 "format_policy",
@@ -688,6 +697,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut SaveMesh, inpu
                     children: vec![Field::choice("sm_quality", "Quality", &mut quality, &QUALITIES.map(|q| q.0))],
                 },
             ),
+            Field::choice("sm_flat_faces", "ui.save_mesh.flat_faces", &mut k.flat_faces, &flat_labels).with_help(tr!("ui.save_mesh.flat_faces_tip")),
         ]);
         if !format_locked {
             k.format = format;
@@ -838,6 +848,10 @@ pub fn commands(k: &SaveMesh, inputs: &[SelInput]) -> Result<Vec<(String, Value)
     if let Some((_, quality)) = QUALITIES.get(k.quality).filter(|_| k.quality > 0 && !k.open) {
         p["quality"] = json!(quality);
     }
+    // Shaped is the command's own default too.
+    if let Some((_, flat)) = FLAT_FACES.get(k.flat_faces).filter(|_| k.flat_faces > 0 && !k.open) {
+        p["flat_faces"] = json!(flat);
+    }
     let names = crate::selection::items(inputs, 0).body_names();
     // A copy of the design file takes the whole design, so it needs no bodies.
     let design_copy = k.app.on && k.app.format == "sc";
@@ -975,6 +989,7 @@ pub fn run(app: &mut SolveApp, k: &SaveMesh, inputs: &[SelInput]) -> Result<(), 
     if !app.policy.locks("save_mesh_quality") {
         app.preferences.save_mesh_quality = QUALITIES.get(k.quality).map_or("standard", |q| q.1).into();
     }
+    app.preferences.save_mesh_flat_faces = FLAT_FACES.get(k.flat_faces).map_or("shaped", |f| f.1).into();
     // The file dialog answers later; the dialog closes meanwhile, as for every export.
     app.pick_save(&format!("{name}.{ext}"), &[ext], move |app, path| {
         if let Some(path) = path {
@@ -1338,6 +1353,37 @@ mod tests {
         params["path"] = json!(direct);
         h.app.session.execute("file.save_mesh", &params).unwrap();
         assert_eq!(bytes, std::fs::read(direct).unwrap());
+    }
+
+    /// Flat faces: Compact saves each flat face from its outline alone, so a 2 × 3 × 4 box is its 12
+    /// triangles; Shaped, the default, meshes the faces into more. A solid converted from a mesh is
+    /// all flat faces, and Shaped saved one of 93,924 triangles as 931,224. The choice is kept for
+    /// the next Save As Mesh, and sending to a slicer has no such row.
+    #[test]
+    fn compact_flat_faces_save_a_box_as_twelve_triangles_and_are_remembered() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length":2,"width":3,"height":4,"body_name":"Base"})).unwrap();
+        let Some((Kind::SaveMesh(mut k), inputs)) = start(&h.app, "file.save_mesh") else { panic!("Save As Mesh did not open") };
+        assert_eq!(k.flat_faces, 0, "Shaped is the default");
+        let facets = |h: &mut crate::scenario::Harness, k: &SaveMesh, name: &str| {
+            let (_, mut params) = commands(k, &inputs).unwrap().remove(0);
+            let out = h.dir.join(name);
+            params["path"] = json!(out);
+            h.app.session.execute("file.save_mesh", &params).unwrap();
+            let bytes = std::fs::read(out).unwrap();
+            (params.get("flat_faces").cloned(), u32::from_le_bytes(bytes[80..84].try_into().unwrap()))
+        };
+        let (asked, shaped) = facets(&mut h, &k, "shaped.stl");
+        assert_eq!(asked, None, "Shaped is the command's own default, so it is left out");
+        assert!(shaped > 12, "{shaped} triangles");
+        k.flat_faces = 1;
+        assert_eq!(facets(&mut h, &k, "compact.stl"), (Some(json!("compact")), 12));
+        let (_, sent) = commands(&SaveMesh { open: true, slicer: "prusa".into(), ..k.clone() }, &inputs).unwrap().remove(0);
+        assert_eq!(sent.get("flat_faces"), None, "sending has no flat faces row");
+        run(&mut h.app, &k, &inputs).unwrap();
+        assert_eq!(h.app.preferences.save_mesh_flat_faces, "compact");
+        let Some((Kind::SaveMesh(again), _)) = start(&h.app, "file.save_mesh") else { panic!("Save As Mesh did not open") };
+        assert_eq!(again.flat_faces, 1);
     }
 
     #[test]
@@ -1863,6 +1909,7 @@ mod tests {
         let k = SaveMesh {
             format: 1,
             quality: 0,
+            flat_faces: 0,
             open: true,
             slicer: "prusa".into(),
             send_format: "3mf".into(),
@@ -1912,6 +1959,7 @@ mod tests {
         SaveMesh {
             format: 1,
             quality: 0,
+            flat_faces: 0,
             open: true,
             slicer: slicer.into(),
             send_format: String::new(),
@@ -2008,6 +2056,7 @@ mod tests {
         let k = SaveMesh {
             format: 0,
             quality: 2,
+            flat_faces: 0,
             open: true,
             slicer: "prusa".into(),
             send_format: String::new(),
@@ -2043,6 +2092,7 @@ mod tests {
         let stl = SaveMesh {
             format: 0,
             quality: 0,
+            flat_faces: 0,
             open: false,
             slicer: String::new(),
             send_format: String::new(),
@@ -2227,6 +2277,7 @@ mod tests {
             &SaveMesh {
                 format: 0,
                 quality: 0,
+                flat_faces: 0,
                 open: false,
                 slicer: String::new(),
                 send_format: String::new(),
@@ -2318,6 +2369,7 @@ mod tests {
         SaveMesh {
             format: 0,
             quality: 0,
+            flat_faces: 0,
             open: true,
             slicer: slicer.into(),
             send_format: String::new(),

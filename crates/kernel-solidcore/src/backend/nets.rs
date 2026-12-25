@@ -10,7 +10,6 @@ use solidcore_ops::surface_cvs::{
     FieldLock as OpsLock, FieldLocks as OpsLocks, GapTrend as OpsTrend, KnotCheck as OpsKnots, KnotSkip as OpsSkip, KnotTimes as OpsKnot, Make,
     NetCheck as OpsCheck, NetRefusal, NetShape as OpsShape, OffsetField, RemovedKnot as OpsRemoved, convert_faces_unchecked, edit_faces_with,
     face_edit_net, face_net_check, face_surface_net, field_face as ops_field_face, field_of_moves, field_plus as ops_field_plus, offset_field,
-    vertices_in_order,
 };
 use solidcraft_kernel_api::nets::{
     BoxSide, Continuity, ConvertRefused, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceConverted, FaceEdit, FaceEdited, FaceField, FieldLock,
@@ -275,7 +274,6 @@ fn edit_body(body: &Body, edits: &[FaceEdit], l: &EditLimits) -> Result<(Body, N
     // face keeps its (u, v) and its side.
     let by_knots = asked.iter().all(|a| !matches!(a.make, Make::Refit { .. }));
     let result = if by_knots {
-        let record = vertices_in_order(record).map_err(|e| NetEditRefused::Failed(e.to_string()))?;
         in_place(body, record, history).map_err(failed)?
     } else {
         // Read back through SMLib, which uses every face of an open shell forward and so swaps u

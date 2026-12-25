@@ -1478,6 +1478,9 @@ fn splice_judged(
             }
         }
     }
+    // an edge turned over lists its ends the other way round, so its vertices can now be met
+    // out of the order the record holds them in
+    number_vertices(&mut out)?;
     // each rebuilt neighbour's box around its new loops, the kernel's
     let neighbours: Vec<usize> = refit
         .iter()
@@ -1505,49 +1508,51 @@ fn splice_judged(
     Ok((out, after, order))
 }
 
-/// `b` with its vertices listed in the canonical order (docs/native-brep.md: the edges' starts and
-/// ends in the edges' order, then the vertex loops', then the vertex shells'), everything else as
-/// it is. An edit takes a moved edge's direction from its face's sheet, so an edge can come out
-/// turned over ([`splice_judged`]) and its two vertices first met the other way round. A caller
-/// that keeps the edited record as the body's own puts them in order with this; one that reads
-/// the record through a kernel body gets them in order from its export.
-///
-/// # Errors
-/// [`Error::Argument`] for a vertex the record does not have, or one nothing uses.
-pub fn vertices_in_order(mut b: Brep) -> Result<Brep> {
-    let mut place: Vec<Option<u32>> = b.vertices.iter().map(|_| None).collect();
-    let mut listed = Vec::new();
-    let mut put = |v: &mut u32| -> Result<()> {
-        let old = usize::try_from(*v).map_err(|_| Error::Argument)?;
-        let at = place.get_mut(old).ok_or(Error::Argument)?;
-        *v = if let Some(new) = *at {
-            new
-        } else {
-            let new = u32::try_from(listed.len()).map_err(|_| Error::Argument)?;
-            listed.push(b.vertices.get(old).ok_or(Error::Argument)?.clone());
-            *at = Some(new);
-            new
+/// Numbers `b`'s vertices in the record's canonical order, the order they are first met in
+/// walking the edges (start, end), then the vertex loops, then the vertex shells, and points
+/// each of those at its vertex's new number. A record already in that order is left as it is.
+fn number_vertices(b: &mut Brep) -> Result<()> {
+    let Brep {
+        vertices,
+        edges,
+        faces,
+        shells,
+        ..
+    } = b;
+    let mut numbers: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut ordered = Vec::new();
+    let mut number = |v: &mut u32| -> Result<()> {
+        let next = u32::try_from(ordered.len()).map_err(|_| Error::Argument)?;
+        *v = match numbers.entry(*v) {
+            Entry::Occupied(known) => *known.get(),
+            Entry::Vacant(new) => {
+                let old = usize::try_from(*new.key()).map_err(|_| Error::Argument)?;
+                ordered.push(vertices.get(old).ok_or(Error::Argument)?.clone());
+                *new.insert(next)
+            }
         };
         Ok(())
     };
-    for v in b.edges.iter_mut().flat_map(|e| &mut e.vertices) {
-        put(v)?;
+    for e in edges {
+        for v in &mut e.vertices {
+            number(v)?;
+        }
     }
-    for l in b.faces.iter_mut().flat_map(|f| &mut f.loops) {
+    for l in faces.iter_mut().flat_map(|f| &mut f.loops) {
         if let Loop::Vertex { vertex } = l {
-            put(vertex)?;
+            number(vertex)?;
         }
     }
-    for s in &mut b.shells {
+    for s in shells {
         if let Shell::Vertex { vertex } = s {
-            put(vertex)?;
+            number(vertex)?;
         }
     }
-    if listed.len() != b.vertices.len() {
+    if ordered.len() != vertices.len() {
         return Err(Error::Argument);
     }
-    b.vertices = listed;
-    Ok(b)
+    *vertices = ordered;
+    Ok(())
 }
 
 /// Refuses `out` where `body` was a closed solid facing out and `out` is not one
@@ -2332,7 +2337,11 @@ mod tests {
             .unwrap()
             .to_record()
             .unwrap();
-        assert_eq!(vertices_in_order(record.clone()).unwrap(), record);
+        let in_order = |b: &Brep| {
+            let mut b = b.clone();
+            number_vertices(&mut b).map(|()| b)
+        };
+        assert_eq!(in_order(&record).unwrap(), record);
         let mut turned = record.clone();
         assert_eq!(turned.edges[0].vertices, [0, 1]);
         turned.edges[0].vertices.swap(0, 1);
@@ -2352,7 +2361,7 @@ mod tests {
             let at = |v: u32| b.vertices[v as usize].point;
             b.edges.iter().map(|e| e.vertices.map(at)).collect()
         };
-        let fixed = vertices_in_order(turned.clone()).unwrap();
+        let fixed = in_order(&turned).unwrap();
         assert_eq!(fixed.edges[0].vertices, [0, 1]);
         assert_eq!(ends(&fixed), ends(&turned));
         crate::record_check::validate_built(&fixed).unwrap();
@@ -2362,7 +2371,7 @@ mod tests {
         };
         let mut extra = record.clone();
         extra.vertices.push(loose);
-        assert!(matches!(vertices_in_order(extra), Err(Error::Argument)));
+        assert!(matches!(in_order(&extra), Err(Error::Argument)));
     }
 
     /// A spline sheet is not rebuilt: `editable` hands the record back borrowed (not converted),
