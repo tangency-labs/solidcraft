@@ -90,7 +90,8 @@ you click a line, circle or arc (or the second point or line), so D, click, type
 Enter. Turn on **Preferences › Design › Show arrow buttons in value fields** to use ↑ ↓
 on a plain number in an expression field. A step is 1, or 10 with Shift and 0.1 with Alt.
 In fields you can drag, ↑ ↓ still work with the option off and use the field’s own step.
-The mouse wheel has a separate setting.
+The mouse wheel has its own setting, **Change values with the mouse wheel**. Choose
+**Focused only** beside it to make the wheel work only over the active field.
 See [Parameters and expressions](parameters.md).
 
 In an Extrude that is being made, Shift+Enter applies it as a new body, whatever it would have joined

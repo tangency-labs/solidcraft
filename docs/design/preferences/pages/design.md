@@ -19,7 +19,7 @@ profile" tag. Source today: Design page (`prefs/design.rs`).
 | Angle decimals | Stepper (aria "Angle decimals") with the live sample "45.0 deg" | `Prefs.angle_decimals` | `1` | none | none | |
 | Parameter list rows | Stepper (aria "Rows") | `Prefs.parameter_list_rows` (5 to 200, `PARAMETER_LIST_ROWS`) | `50` | "The most parameters Down arrow lists in an empty expression box." | none | |
 | Show arrow buttons in value fields | Checkbox | `Prefs.step_values` | `false` | Add buttons and Up/Down to plain numbers in expression fields. Draggable fields retain Up/Down when off. | none | |
-| Change values with the mouse wheel | Checkbox | `Prefs.step_values_wheel` | follows `step_values` until set | Step the number under the pointer. | none | |
+| Change values with the mouse wheel | Checkbox and segmented choice | `Prefs.step_values_wheel`, `Prefs.wheel_focused_only` | follows `step_values` until set; `false` | Step the number under the pointer. With Focused only: only while its field has keyboard focus. | none | When enabled, choose On hover or Focused only, with or without the arrow buttons. |
 | Show values beside their handles | Checkbox | `Prefs.value_boxes_in_view` | `true` | "Extrude's Distance, Fillet's Radius... as a box in the view." | none | |
 
 ## Orientation

@@ -154,7 +154,8 @@ macro_rules! design_preferences {
             step_export_instance_suffix: bool = true, PAGE_DESIGN => check_id_help("ui.step_export_instance_suffix", "ui.step_export_instance_suffix_help");
             /// Add buttons and Up/Down stepping to plain numbers in expression fields.
             step_values: bool = false, PAGE_DESIGN => check_id("prefs.step_arrows");
-            /// Old settings have no separate wheel choice and follow step_values.
+            /// The wheel steps the number under the pointer. Old settings have no separate wheel
+            /// choice and follow step_values.
             step_values_wheel: Option<bool> = None, PAGE_DESIGN;
             /// Default modelling orientation: `z` (Z up) or `y` (Y up) (#3).
             up_axis: String = "z".into(), PAGE_DESIGN;
@@ -171,6 +172,8 @@ macro_rules! design_preferences {
             value_boxes_in_view: bool = true, PAGE_DESIGN => check_id("prefs.value_boxes_in_view");
             /// Convention for new Weld graphics; existing weld settings keep their convention.
             weld_symbol_standard: String = "iso2553_2019_a".into(), PAGE_DESIGN;
+            /// With wheel stepping on, require keyboard focus as well as hover.
+            wheel_focused_only: bool = false, PAGE_DESIGN;
         }
     };
 }
