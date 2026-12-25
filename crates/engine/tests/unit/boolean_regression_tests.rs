@@ -518,6 +518,32 @@ fn half_a_rod_joined_to_a_post_that_reaches_a_hair_over_its_end_builds() {
     assert!((v - want).abs() < 1e-6 * want, "{v} against {want}");
 }
 
+/// #40512: a ring and an upright cylinder that touches its outermost circle from inside, to within
+/// 0.000002 mm, cut, intersected and joined. 0.72.0 builds all three. The volumes are integrated apart
+/// from the kernel: at the distance r from the ring's axis the cylinder holds the arc
+/// 2 r acos((r² + c² - R²) / 2 r c), and there the ring is as high as the two share.
+#[test]
+fn a_cylinder_that_touches_a_rings_outermost_circle_combines_with_it() {
+    let small = ([11.124, 4.29], [12.1399981188905, -3.901, 3.274, 8.395], [74.16, 0.0]);
+    let large = ([9.056, 3.407], [3.5779993866982243, -4.224, 8.885, 7.098], [314.92, 133.64]);
+    for (([major, minor], [x, z, radius, height], [turn, round]), operation, want) in
+        [(small, "cut", 3794.656563), (small, "intersect", 246.496551), (large, "join", 3046.528777)]
+    {
+        let mut s = crate::session();
+        let steps = json!([
+            {"command": "solid.torus", "params": {"center": [0, 0, 0], "major": major, "minor": minor, "operation": "new", "body_name": "A"}},
+            {"command": "solid.cylinder", "params": {"base": [x, 0, z], "axis": [0, 0, 1], "radius": radius, "height": height, "operation": "new", "body_name": "B"}},
+            {"command": "solid.move", "params": {"bodies": ["B"], "axis": [0, 0, 1], "angle": turn, "origin": [x, 0, z]}},
+            {"command": "solid.move", "params": {"bodies": ["B"], "axis": [0, 0, 1], "angle": round, "origin": [0, 0, 0]}},
+            {"command": "solid.combine", "params": {"target": "A", "tools": ["B"], "operation": operation}}
+        ]);
+        s.run_script(&steps).unwrap();
+        let [only] = &s.model.state().bodies[..] else { panic!("one body") };
+        let v = volume(&s, &only.name);
+        assert!((v - want).abs() < 1e-5, "{operation}: {v} against {want}");
+    }
+}
+
 /// #38841: a ball round a ring that touches it from inside all round, but for the ball's centre,
 /// 0.01 to 0.1 mm off the ring's axis. On the far side a sliver of the ring, 1 to 6 mm high and as
 /// thin as the offset, stands out of the ball. Its crossing was missed: a cut and an intersect gave
