@@ -967,10 +967,12 @@ fn stops_before(
 }
 
 /// Whether the line where the inset of `n1` by `d` meets the plane `n2` of the open face `open`
-/// is on that face. `rail` is a point of the edge between `open` and the strip `p`. The line
-/// is on the face's side of that edge where `d` reaches the edge's distance from `n1`, and
-/// short of the face's other side where [`inside_sides`] says so. `false` where that cannot be
-/// told.
+/// is on that face, or on it carried on behind the strip `p`: `rail` is a point of the edge
+/// between the two, a reflex one, and where `d` is less than its distance from `n1` the line
+/// lies past it, inside the material, short of where the inset of `p` meets the plane. The
+/// opening then reaches in under the strip as it does at an inset at which the strip keeps a
+/// width. The line must be short of the face's other side ([`inside_sides`]). `false` where
+/// that cannot be told.
 fn meets_open_face(
     b: &Brep,
     p: FaceId,
@@ -980,16 +982,16 @@ fn meets_open_face(
     d: f64,
     unmoved: &[FaceId],
 ) -> Result<bool> {
-    let reached = d + n1.normal.dot(rail - n1.origin) >= -b.tolerance();
-    let Some(x) = meet_on_open(rail, n1, n2, d).filter(|_| reached) else {
+    let Some(x) = meet_on_open(rail, n1, n2, d) else {
         return Ok(false);
     };
     inside_sides(b, p, open, x, n1.normal.cross(n2.normal), d, unmoved)
 }
 
 /// Whether `x`, on the open face `open` carried past the strip `p`, lies farther than `d`
-/// inside each inset face beside `open` that runs along `along`. `false` where that cannot be
-/// told.
+/// inside each inset face beside `open` that runs along `along`. A wall that rises from the
+/// open face at a reflex edge moves away from the opening, so `x` need only be in front of it.
+/// `false` where that cannot be told.
 fn inside_sides(
     b: &Brep,
     p: FaceId,
@@ -1006,8 +1008,18 @@ fn inside_sides(
     let [lu] = b.faceuse(fu)?.loopuses.as_slice() else {
         return Ok(false);
     };
+    let uses = eu::loopuse_edgeuses(b, *lu)?;
+    let mut p_rail = None;
+    for &u in &uses {
+        if neighbour(b, open, u)?.is_some_and(|(_, g)| g == p) {
+            p_rail = Some(u);
+        }
+    }
+    let Some(p_rail) = p_rail else {
+        return Ok(false);
+    };
     let mut bounded = false;
-    for u in eu::loopuse_edgeuses(b, *lu)? {
+    for u in uses {
         let Some((_, g)) = neighbour(b, open, u)? else {
             return Ok(false);
         };
@@ -1021,7 +1033,17 @@ fn inside_sides(
         if side.normal.dot(along).abs() > gamma(64) {
             continue;
         }
-        if unmoved.contains(&g) || side.normal.dot(x - side.origin) >= -d - tolerance {
+        let ahead = side.normal.dot(x - side.origin);
+        let rises = match end_point(b, p_rail)? {
+            Some(at) => side.normal.dot(at - side.origin) > tolerance,
+            None => return Ok(false),
+        };
+        let clear = if rises {
+            ahead > tolerance
+        } else {
+            ahead < -d - tolerance
+        };
+        if unmoved.contains(&g) || !clear {
             return Ok(false);
         }
         bounded = true;
