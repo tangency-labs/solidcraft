@@ -5267,6 +5267,7 @@ mod tests {
         let ball =
             |name: &str, center: [f64; 3], r: f64| ("solid.sphere", json!({"center": center, "radius": r, "operation": "new", "body_name": name}));
         let pin = ("solid.cylinder", json!({"base": [15, 10, 5], "radius": 4, "height": 20, "operation": "new", "body_name": "B"}));
+        let thin_bore = ("solid.cylinder", json!({"base": [0, 0, -30], "radius": 0.05, "height": 60, "operation": "cut", "targets": ["A"]}));
         let sticks_out = block("B", [20.0, 5.0, 2.0], [30.0, 10.0, 6.0]);
         for (what, make, bodies, pair) in [
             ("one sticks out of the other", vec![block_a(), sticks_out.clone()], vec!["A", "B"], ["A", "B"]),
@@ -5275,18 +5276,20 @@ mod tests {
             ("two balls", vec![ball("A", [0.0; 3], 10.0), ball("B", [12.0, 0.0, 0.0], 10.0)], vec!["A", "B"], ["A", "B"]),
             ("one inside the other's material", vec![block_a(), block("B", [10.0, 5.0, 2.0], [10.0, 10.0, 6.0])], vec!["A", "B"], ["A", "B"]),
             ("a ball inside", vec![block_a(), ball("B", [15.0, 10.0, 5.0], 3.0)], vec!["A", "B"], ["A", "B"]),
+            ("a ball about a thin bore", vec![ball("A", [0.0; 3], 20.0), thin_bore, ball("B", [0.0; 3], 10.0)], vec!["A", "B"], ["A", "B"]),
             ("the same solid twice", vec![block_a(), block("B", [0.0; 3], [30.0, 20.0, 10.0])], vec!["A", "B"], ["A", "B"]),
             ("the first and last of three", vec![block_a(), block("C", [100.0, 0.0, 0.0], [10.0; 3]), sticks_out], vec!["A", "C", "B"], ["A", "B"]),
         ] {
             let mut s = Session::default();
-            let count = make.len();
             for (command, params) in make {
                 run(&mut s, command, params);
             }
+            let counts = |s: &Session| (s.doc.features.len(), s.world_state().unwrap().bodies.len());
+            let before = counts(&s);
             let e = s.execute("surface.stitch", &json!({"bodies": bodies})).expect_err(what).to_string();
             let named = format!("`{}` and `{}` are solids that overlap", pair[0], pair[1]);
             assert!(e.contains(&named) && e.contains("use Combine with Join"), "{what}: {e}");
-            assert_eq!((s.doc.features.len(), s.world_state().unwrap().bodies.len()), (count, count), "{what}: left as it was");
+            assert_eq!(counts(&s), before, "{what}: left as it was");
         }
     }
 

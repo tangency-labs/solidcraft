@@ -168,6 +168,63 @@ fn a_tube_coped_round_another_stands_off_by_its_gap() {
     }
 }
 
+/// A solid all but wholly in another that leaves out only a thin bore or a small void there shares
+/// the rest with it, though its centre and the points taken in it may lie in just that part. A ball
+/// of radius 10 less a bore of radius r through its centre is 4/3 π (100 - r²)^(3/2) mm³, a cube of
+/// 20 less that bore 8000 - 20 π r², the ball less a void of radius 0.4 in it 4/3 π (1000 - 0.064).
+#[test]
+fn a_shared_part_that_leaves_out_a_thin_bore_is_an_overlap() {
+    let pi = std::f64::consts::PI;
+    let origin = v(0.0, 0.0, 0.0);
+    let round = |r: f64| sphere(origin, r).unwrap();
+    let cube = |half: f64| box_solid(v(-half, -half, -half), v(half, half, half)).unwrap();
+    let less = |body: &Body, tool: &Body| crate::boolean(body, tool, crate::BoolOp::Cut).unwrap().unwrap();
+    let bored = |body: &Body, axis: Vec3, r: f64| less(body, &cylinder(axis * -50.0, axis, r, 100.0).unwrap());
+    let (x, y, z) = (v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0), v(0.0, 0.0, 1.0));
+    let ball_less = |r: f64| 4.0 / 3.0 * pi * (100.0 - r * r) * (100.0 - r * r).sqrt();
+    for (what, outer, inner, want) in [
+        ("a ball, bored along X", bored(&round(20.0), x, 0.05), round(10.0), ball_less(0.05)),
+        ("a ball, bored along Y", bored(&round(20.0), y, 0.05), round(10.0), ball_less(0.05)),
+        ("a ball, bored along Z", bored(&round(20.0), z, 0.05), round(10.0), ball_less(0.05)),
+        ("a ball, bored wider", bored(&round(20.0), z, 0.2), round(10.0), ball_less(0.2)),
+        ("a cube", bored(&cube(20.0), z, 0.05), cube(10.0), 8000.0 - 20.0 * pi * 0.0025),
+        ("a ball about a void", less(&cube(20.0), &round(0.4)), round(10.0), 4.0 / 3.0 * pi * (1000.0 - 0.064)),
+    ] {
+        let part = crate::boolean(&outer, &inner, crate::BoolOp::Intersect).unwrap().unwrap();
+        let part = crate::measure_mass(&part).unwrap();
+        assert!((part.volume - want).abs() < 1e-6, "{what}: {} for {want}", part.volume);
+        // All of the smaller solid can't be shared: its centre lies in the bore.
+        let all = crate::measure_mass(&inner).unwrap();
+        for (a, b) in [(&outer, &inner), (&inner, &outer)] {
+            assert_eq!(misread(&part, a, b), None, "{what}");
+            assert!(misread(&all, a, b).is_some(), "{what}: the whole of it");
+            assert_eq!(first_overlap(&[a, b]).unwrap(), Some([0, 1]), "{what}");
+        }
+    }
+}
+
+/// A misread boolean that hands back a pin seated in its bore (#21553), or a screw whose head sits
+/// free in a counterbore, is still refused when the part measures up to 0.05 % or 0.005 % short of
+/// the whole: the ball about its centre reaching the nearest face, 5 mm (524 mm³) for the pin and
+/// over 2 mm (33 mm³) for the screw, is not shared, while the claim leaves out 0.4 and 0.02 mm³.
+#[test]
+fn a_misread_part_a_little_short_of_the_whole_is_not_an_overlap() {
+    let rod = |z: f64, r: f64, h: f64| cylinder(v(0.0, 0.0, z), v(0.0, 0.0, 1.0), r, h).unwrap();
+    let less = |body: &Body, tool: &Body| crate::boolean(body, tool, crate::BoolOp::Cut).unwrap().unwrap();
+    let plate = box_solid(v(-20.0, -20.0, 0.0), v(20.0, 20.0, 16.0)).unwrap();
+    let screw = crate::boolean(&rod(2.0, 2.5, 8.0), &rod(10.0, 4.25, 5.0), crate::BoolOp::Union).unwrap().unwrap();
+    let tapped = less(&less(&plate, &rod(-1.0, 2.1, 18.0)), &rod(10.0, 6.0, 7.0));
+    for (what, body, seat, short) in [("a pin", rod(3.0, 5.0, 10.0), less(&plate, &rod(-1.0, 5.0, 18.0)), 5e-4), ("a screw", screw, tapped, 5e-5)] {
+        for share in [1.0, 1.0 - short] {
+            let mut part = crate::measure_mass(&body).unwrap();
+            part.volume *= share;
+            for (a, b) in [(&seat, &body), (&body, &seat)] {
+                assert!(misread(&part, a, b).is_some(), "{what}, {share} of it");
+            }
+        }
+    }
+}
+
 /// The first two solids sharing material are found by their positions in the list, whatever is
 /// between them. Solids that touch, stand apart, or are into each other by a hair (1e-6 of 40 mm)
 /// share none.

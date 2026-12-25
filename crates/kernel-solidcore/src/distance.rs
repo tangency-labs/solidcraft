@@ -1029,10 +1029,16 @@ pub const WHOLE_BODY_PROBE_FACES: usize = 64;
 /// For these input-body probes only `all_outside` refuses the overlap, because a single outside
 /// probe under a tiny protrusion (such as a stem or chamfer tip clearing a plate) does not
 /// contradict a genuine 99.99%+ overlap. When the overlap claims 99.99%+ of the smaller body, the
-/// measured overlap's own `centroid` is also checked: if it lies strictly inside the smaller body
-/// yet strictly outside the other body, the claimed whole-body overlap is refused. When no
-/// material point can be sampled (or `material_points` fails), the pair is reported as not checked
-/// rather than silently accepted.
+/// measured overlap's own `centroid` is also checked: it speaks against the claim if it lies
+/// strictly inside the smaller body yet strictly outside the other body.
+///
+/// Such points alone do not refuse an overlap that is short of the whole smaller body: they may
+/// lie in just the part it leaves out, such as a thin bore of the other body through a ball's
+/// centre. It is refused when the ball about one of them that the bodies surely do not share
+/// ([`unshared_about`]) is bigger than what the overlap leaves out.
+///
+/// When no material point can be sampled (or `material_points` fails), the pair is reported as not
+/// checked rather than silently accepted.
 pub fn whole_body_overlap_contradicted(volume: f64, centroid: Vec3, (va, vb): (f64, f64), a: &Body, b: &Body) -> Option<String> {
     let smaller_vol = va.abs().min(vb.abs());
     if !smaller_vol.is_finite() || smaller_vol <= 0.0 || volume < smaller_vol * (1.0 - 1e-3) {
@@ -1065,18 +1071,40 @@ pub fn whole_body_overlap_contradicted(volume: f64, centroid: Vec3, (va, vb): (f
         }
     };
     let all_outside = outer_classes.iter().all(|&c| c == PointClass::Outside);
-    let exact_whole_with_outside_centroid = !all_outside
-        && volume >= smaller_vol * (1.0 - 1e-4)
+    let centroid_outside = (all_outside || volume >= smaller_vol * (1.0 - 1e-4))
         && centroid.is_finite()
         && inner.classify_point(centroid).ok() == Some(PointClass::Inside)
         && outer.classify_point(centroid).ok() == Some(PointClass::Outside);
-    if all_outside || exact_whole_with_outside_centroid {
+    let mut outside = if all_outside { interior } else { Vec::new() };
+    if centroid_outside {
+        outside.push(centroid);
+    }
+    if outside.is_empty() {
+        return None;
+    }
+    // The volume the overlap leaves out of the smaller body: nothing, to the accuracy of the
+    // measured volumes, or enough to hold every ball that is surely not shared (twice as much for
+    // rounding: a closed ball-shaped void is just such a ball). A ball that can't be found refuses.
+    let left_out = (smaller_vol - volume).max(0.0);
+    if left_out <= 1e-9 * smaller_vol || outside.iter().any(|&p| unshared_about(p, inner, outer).is_none_or(|ball| ball > 2.0 * left_out)) {
         return Some(
             "not checked: the shared part equals the whole smaller body, yet its interior points classify outside the other body; the boolean misread this pair"
                 .into(),
         );
     }
     None
+}
+
+/// The volume of the largest ball about `p`, a point inside `inner` and outside `outer`, that
+/// reaches no face of either: all of it lies in `inner` and none in `outer`. `None` when a
+/// distance can't be found.
+fn unshared_about(p: Vec3, inner: &Body, outer: &Body) -> Option<f64> {
+    let mut radius = f64::INFINITY;
+    for body in [inner, outer] {
+        let faces: Vec<usize> = (0..body.face_count()).collect();
+        radius = radius.min(point_closest(p, body, Members::Faces(&faces)).ok()??.distance);
+    }
+    Some(4.0 / 3.0 * std::f64::consts::PI * radius.det_powi(3))
 }
 
 /// Bound the penetration of two placed solids. The box check distinguishes
