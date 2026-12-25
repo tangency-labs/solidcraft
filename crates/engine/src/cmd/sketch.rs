@@ -6114,7 +6114,7 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
                     }
                 }
             }
-            // A point or a parallel line and a centerline: with auto, the diameter (twice the distance); to a construction line or an origin or sketch axis, with auto, text_at across that line from the point or line gives the diameter too (#22916). A line and a circle or arc: the distance from the line to its edge (#1803), or to
+            // A line and a circle or arc: the distance from the line to its edge (#1803), or to
             // its far edge, the side that faces away from the line (#26202).
             ((None, Some(l)), Some((None, Some(c)))) | ((None, Some(c)), Some((None, Some(l)))) if is_line(l) && is_round(c) => {
                 let (a, b) = line_pts(sk, l).unwrap_or_default();
