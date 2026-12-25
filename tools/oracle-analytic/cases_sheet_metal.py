@@ -383,7 +383,10 @@ def c75():
     P.append(prism(Rect(0, t, zc, zc + leg1), 0, 80 - sb + ext, yz))     # flange 1, x 0..75.73
     P.append(prism(Sector((80 - sb, zc), R, R + t, -PI / 2, 0), sb, 40, xz))  # bend 2, y 5..40
     P.append(prism(Rect(80 - t, 80, zc, zc + leg2), sb - ext, 40, xz))   # flange 2, y 4.27..40
-    contacts = [(80 - sb) * t, (80 - sb) * t, (40 - sb) * t, (40 - sb) * t]
+    # The mitre runs only as far as flange 2 reaches: gap/sqrt2 above its top, flange 1 runs out to x 80.
+    ztop = 15 + gap / math.sqrt(2)
+    P.append(prism(Rect(0, t, ztop, zc + leg1), 80 - sb + ext, 80, yz))  # flange 1 past the mitre, x 75.73..80
+    contacts = [(80 - sb) * t, (80 - sb) * t, (40 - sb) * t, (40 - sb) * t, (zc + leg1 - ztop) * t]
     r, n = 3.0, 2
     dV = -n * PI * r * r * t
     dA = n * (2 * PI * r * t - 2 * PI * r * r)
@@ -393,8 +396,9 @@ def c75():
          "bend 2 (R 2.5..5 about x 75, z 5) y 5..40, both ending at the trimmed base corner (75, 5); the panels mitred by the "
          "rule's gap: each runs on past its bend by ext = (R+t) - (t + gap/sqrt2) = %.9f, so flange 1 y 0..2.5, z 5..30, "
          "x 0..%.9f and flange 2 x 77.5..80, z 5..15, y %.9f..40 (each t + gap/sqrt2 short of the other's outer face); "
-         "minus two d6 through holes at (25,20), (55,20) in the base. A = sum of prism areas - 2 x 4 joint areas "
-         "(75t, 75t, 35t, 35t) + hole walls - hole discs" % (ext, 80 - sb + ext, sb - ext))
+         "the mitre runs only as far as flange 2 reaches, so from gap/sqrt2 above its top, z %.9f, flange 1 runs out "
+         "to x 80; minus two d6 through holes at (25,20), (55,20) in the base. A = sum of prism areas - 2 x 5 joint "
+         "areas (75t, 75t, 35t, 35t, (30 - %.9f)t) + hole walls - hole discs" % (ext, 80 - sb + ext, sb - ext, ztop, ztop))
     return record(V, A, com, bb, m, faces=None,
                   note="the corner belongs to the two bends that meet there, whichever flange was made first: the panels are "
                        "mitred by the rule's gap as in one command (69). The open corner the flat model left, where the earlier "
