@@ -272,7 +272,7 @@ pub(super) fn encode_model_with_budget(model: &SavedModel, document: &[u8], file
             Some(format!("unpacked bodies are {} MB, over the {} MB unpacked room in the file", total >> 20, expanded_space.min(max_payload) >> 20));
     }
     // Fewer states. The bodies are encoded already: a state costs the slices it adds.
-    let size = |s: &usize| encoded.slices.get(*s).map_or(0, Vec::len);
+    let size = |s: &usize| encoded.slices.get(*s).map_or(0, |bytes| bytes.len());
     let pieces: Vec<Vec<(usize, usize)>> = encoded
         .bodies
         .iter()
@@ -373,7 +373,7 @@ fn partial_note(failures: &[String], left_out: usize) -> String {
 /// every placed copy shows.
 struct Encoded {
     /// Each stored body's encoding (kept apart: only what a cache keeps is copied into its payload).
-    slices: Vec<Vec<u8>>,
+    slices: Vec<std::sync::Arc<Vec<u8>>>,
     /// Each model body's slice, with the part (its index in `parts`) and the matrix of a placed copy.
     bodies: Vec<(usize, Option<(usize, [[f64; 4]; 4])>)>,
     /// Each placed part's slice.
@@ -605,18 +605,18 @@ impl Encoded {
         }
         // A body the last save encoded, unchanged since ([`LastEncoded`]), takes those bytes:
         // they were checked to decode to it then.
-        let kept: Vec<Option<std::sync::Arc<[u8]>>> = LastEncoded::bytes_for(&unique_bodies);
+        let kept: Vec<Option<EncodedBody>> = LastEncoded::bytes_for(&unique_bodies);
         #[cfg(test)]
         ENCODED_UNIQUE.with(|n| n.set(n.get() + kept.iter().filter(|k| k.is_none()).count()));
-        let work: Vec<(&solidcraft_kernel::Body, Option<std::sync::Arc<[u8]>>)> = unique_bodies.iter().copied().zip(kept).collect();
+        let work: Vec<(&solidcraft_kernel::Body, Option<EncodedBody>)> = unique_bodies.iter().copied().zip(kept).collect();
         // A body is kept only when it decodes to itself: one the codec gave back with other
         // topology (two loose vertices more on a pattern copy cut by an extrude) would open as
         // another body. Then no state that holds it is kept (a state lists all of its bodies, so
         // it cannot be kept without one), and opening the design evaluates those again; when
         // the final state holds it, nothing is kept ([`encode_model_with_budget`]).
         let encoded = solidcraft_kernel::map_on_threads(&work, 16, |(b, kept)| {
-            if let Some(bytes) = kept {
-                return Ok(bytes.to_vec());
+            if let Some(encoded) = kept {
+                return Ok(encoded.clone());
             }
             if b.is_mesh() {
                 let Some(bytes) = encode_mesh_body(b) else {
@@ -628,7 +628,7 @@ impl Encoded {
                 if !same_mesh(b, &back) {
                     return Err("mesh body differed on round-trip".into());
                 }
-                return Ok(bytes);
+                return Ok(EncodedBody::new(bytes));
             }
             let bytes = solidcraft_kernel::encode_native_body(b).map_err(|e| format!("native body encoding failed: {e}"))?;
             let back = solidcraft_kernel::decode_native_body(&bytes).map_err(|e| format!("native body decoding failed: {e}"))?;
@@ -639,9 +639,9 @@ impl Encoded {
                     "body differed on round-trip: decoded with {fb} faces, {eb} edges, {vb} vertices vs original {fa} faces, {ea} edges, {va} vertices"
                 ));
             }
-            Ok(bytes)
+            Ok(EncodedBody::new(bytes))
         });
-        LastEncoded::keep(&unique_bodies, &encoded);
+        LastEncoded::keep(&unique_bodies, &encoded, last_encoded_bytes());
         let mut slices = Vec::new();
         let mut by_digest = std::collections::HashMap::new();
         let mut unique_slices = Vec::with_capacity(encoded.len());
@@ -649,9 +649,9 @@ impl Encoded {
         let mut failures = Vec::new();
         for (u, res) in encoded.into_iter().enumerate() {
             let detail = match res {
-                Some(Ok(bytes)) => {
+                Some(Ok(EncodedBody { bytes, digest })) => {
                     let next = slices.len();
-                    let i = *by_digest.entry(Sha256::digest(&bytes)).or_insert(next);
+                    let i = *by_digest.entry(digest).or_insert(next);
                     if i == next {
                         slices.push(bytes);
                     }
@@ -969,14 +969,35 @@ pub(super) fn by_another_build(manifest: &Value) -> bool {
 
 /// The native bodies the last save encoded, by [`solidcraft_kernel::EncodedIdentity`] (#28222):
 /// the next save takes the bytes of a body unchanged since instead of encoding it and decoding it
-/// back again. Only the last save's bodies are kept, at most [`LAST_ENCODED_BYTES`] of them, and a
+/// back again. Only the last save's bodies are kept, at most [`last_encoded_bytes`] of them, and a
 /// save replaces them all, so a body no longer saved is let go at the next save.
 struct LastEncoded;
 
-/// The most bytes [`LastEncoded`] keeps.
-const LAST_ENCODED_BYTES: usize = 256 << 20;
+/// The most bytes [`LastEncoded`] keeps: a whole saved model, which is at most the design file
+/// limit in force. Someone who raised the limit for a large design saves it as fast again as a
+/// smaller one; the default limit keeps what it always did. A limit lowered since takes effect at
+/// the next save.
+fn last_encoded_bytes() -> usize {
+    max_design()
+}
 
-type LastEncodedMap = std::collections::HashMap<usize, Vec<(solidcraft_kernel::EncodedIdentity, std::sync::Arc<[u8]>)>>;
+/// A body as the cache stores it, and the SHA-256 of that: worked out once, on the thread that
+/// encoded it, and shared by the save and [`LastEncoded`].
+#[derive(Clone)]
+struct EncodedBody {
+    bytes: std::sync::Arc<Vec<u8>>,
+    digest: [u8; 32],
+}
+
+impl EncodedBody {
+    /// `bytes` without the room the encoder left behind them, which [`LastEncoded`] would keep too.
+    fn new(mut bytes: Vec<u8>) -> Self {
+        bytes.shrink_to_fit();
+        Self { digest: Sha256::digest(&bytes).into(), bytes: std::sync::Arc::new(bytes) }
+    }
+}
+
+type LastEncodedMap = std::collections::HashMap<usize, Vec<(solidcraft_kernel::EncodedIdentity, EncodedBody)>>;
 
 #[cfg(not(test))]
 static LAST_ENCODED: std::sync::Mutex<Option<LastEncodedMap>> = std::sync::Mutex::new(None);
@@ -998,11 +1019,11 @@ fn with_last_encoded<R>(f: impl FnOnce(&mut Option<LastEncodedMap>) -> R) -> Opt
 
 impl LastEncoded {
     /// For each body, the bytes the last save encoded it to, when it is unchanged since.
-    fn bytes_for(bodies: &[&solidcraft_kernel::Body]) -> Vec<Option<std::sync::Arc<[u8]>>> {
+    fn bytes_for(bodies: &[&solidcraft_kernel::Body]) -> Vec<Option<EncodedBody>> {
         with_last_encoded(|last| last.as_ref().map(|last| Self::find(last, bodies))).flatten().unwrap_or_else(|| vec![None; bodies.len()])
     }
 
-    fn find(last: &LastEncodedMap, bodies: &[&solidcraft_kernel::Body]) -> Vec<Option<std::sync::Arc<[u8]>>> {
+    fn find(last: &LastEncodedMap, bodies: &[&solidcraft_kernel::Body]) -> Vec<Option<EncodedBody>> {
         bodies
             .iter()
             .map(|b| {
@@ -1010,23 +1031,24 @@ impl LastEncoded {
                     return None;
                 }
                 let bucket = last.get(&b.solid_id())?;
-                bucket.iter().find(|(id, _)| id.matches(b)).map(|(_, bytes)| bytes.clone())
+                bucket.iter().find(|(id, _)| id.matches(b)).map(|(_, encoded)| encoded.clone())
             })
             .collect()
     }
 
-    /// Keep what this save encoded, for the next save, in place of what the last one did.
-    fn keep(bodies: &[&solidcraft_kernel::Body], encoded: &[Option<std::result::Result<Vec<u8>, String>>]) {
+    /// Keep what this save encoded, at most `limit` bytes of it, for the next save, in place of
+    /// what the last one did.
+    fn keep(bodies: &[&solidcraft_kernel::Body], encoded: &[Option<std::result::Result<EncodedBody, String>>], limit: usize) {
         let mut map = LastEncodedMap::new();
         let mut total = 0usize;
         for (b, res) in bodies.iter().zip(encoded) {
-            let Some(Ok(bytes)) = res else { continue };
-            if b.is_mesh() || total.saturating_add(bytes.len()) > LAST_ENCODED_BYTES {
+            let Some(Ok(encoded)) = res else { continue };
+            if b.is_mesh() || total.saturating_add(encoded.bytes.len()) > limit {
                 continue;
             }
-            total = total.saturating_add(bytes.len());
+            total = total.saturating_add(encoded.bytes.len());
             let id = solidcraft_kernel::encoded_identity(b);
-            map.entry(id.bucket()).or_default().push((id, std::sync::Arc::from(bytes.as_slice())));
+            map.entry(id.bucket()).or_default().push((id, encoded.clone()));
         }
         with_last_encoded(|last| *last = Some(map));
     }
@@ -1245,3 +1267,34 @@ pub(super) fn geometry_preview(document: &[u8], model: &SavedModel) -> Result<De
 }
 
 pub(super) const ENTRIES: [&str; 2] = [MANIFEST, PAYLOAD];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cad_values::Vec3;
+
+    /// The next save finds the bodies that fit the limit, each with the bytes and the digest it
+    /// was encoded to, and the limit is the one set for design files.
+    #[test]
+    fn the_last_encoded_bodies_are_kept_up_to_the_design_file_limit() {
+        let cube = |x: f64| solidcraft_kernel::box_solid(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 1.0, 1.0, 1.0)).unwrap();
+        let (a, b) = (cube(0.0), cube(5.0));
+        let bodies = [&a, &b];
+        let encode = |body| Some(Ok(EncodedBody::new(solidcraft_kernel::encode_native_body(body).unwrap())));
+        let encoded: Vec<Option<std::result::Result<EncodedBody, String>>> = vec![encode(&a), encode(&b)];
+        let sizes: Vec<usize> = encoded.iter().flatten().flatten().map(|e| e.bytes.len()).collect();
+        let found = |limit| {
+            LastEncoded::keep(&bodies, &encoded, limit);
+            LastEncoded::bytes_for(&bodies)
+        };
+        let both = found(sizes[0] + sizes[1]);
+        for (kept, was) in both.iter().zip(encoded.iter().flatten().flatten()) {
+            let kept = kept.as_ref().expect("a body within the limit is kept");
+            assert!(std::sync::Arc::ptr_eq(&kept.bytes, &was.bytes), "shared, not copied");
+            assert_eq!(kept.digest, was.digest);
+        }
+        let one: Vec<bool> = found(sizes[0] + sizes[1] - 1).iter().map(Option::is_some).collect();
+        assert_eq!(one, [true, false]);
+        assert_eq!(last_encoded_bytes(), max_design());
+    }
+}
