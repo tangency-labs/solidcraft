@@ -2594,7 +2594,8 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let idx = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "feature"))?;
     // In a run of edits a batch evaluates once (`Session::set_defer_edit_refreshes`), an edit whose
     // picks are read from the model evaluates the edits before it first (`flush_deferred_edits`);
-    // extrudes, frame members, captured positions and copies read it throughout, so they do.
+    // extrudes, frame members, captured positions and copies read it throughout, so they do, and so
+    // does an Emboss, whose result is checked (`refuse_emboss_apart`).
     let reads_model_throughout = matches!(
         f.kind,
         FeatureKind::Extrude { .. }
@@ -2603,6 +2604,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             | FeatureKind::Pattern { .. }
             | FeatureKind::Mirror { .. }
             | FeatureKind::Move { .. }
+            | FeatureKind::Emboss { .. }
     );
     let defer = s.defers_edit_refresh() && !reads_model_throughout;
     if reads_model_throughout {
@@ -3291,6 +3293,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(e) = s.model.result(id).and_then(|r| r.error.clone()) {
         return Err(EngineError::Other(e));
+    }
+    if matches!(f.kind, FeatureKind::Emboss { .. }) {
+        super::features_more::refuse_emboss_apart(s, id, Some(f))?;
     }
     if let Some(sources) = copy_sources {
         let _ = super::features::copy_keeps_appearance_for(s, id, &sources, Some(&previous_copy_sources), cmd);
@@ -5394,10 +5399,17 @@ fn keep_rails_leaning_for_the_same_loft(before: &Feature, after: &mut Feature) -
 /// A loft saved before its sections were spaced by points on them (`measured_spacing`, #33625)
 /// keeps the spacing it was made with, whatever a redefine changes, its sections and rails too, so
 /// an edit moves only what it changes. Making the loft again gives it the new spacing.
+/// The speeds its ends above g0 leave circles at (`measured_ends`, #38055) are kept the same way.
 pub(super) fn keep_loft_spacing(before: &FeatureKind, after: &mut FeatureKind) {
     match (before, after) {
-        (FeatureKind::Loft { measured_spacing: was, .. }, FeatureKind::Loft { measured_spacing, .. })
-        | (FeatureKind::SurfaceLoft { measured_spacing: was, .. }, FeatureKind::SurfaceLoft { measured_spacing, .. }) => *measured_spacing = *was,
+        (FeatureKind::Loft { measured_spacing: spacing, measured_ends: ends, .. }, FeatureKind::Loft { measured_spacing, measured_ends, .. })
+        | (
+            FeatureKind::SurfaceLoft { measured_spacing: spacing, measured_ends: ends, .. },
+            FeatureKind::SurfaceLoft { measured_spacing, measured_ends, .. },
+        ) => {
+            *measured_spacing = *spacing;
+            *measured_ends = *ends;
+        }
         _ => {}
     }
 }
@@ -6616,6 +6628,16 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         {
             *normal = *kept;
         }
+        // A cut by sketch curves keeps how it cuts a spline through an edit: one saved with an
+        // edge per span keeps them, and so what is built on them.
+        if let (FeatureKind::SplitFace { sketch: Some(_), whole_curves: was, .. }, FeatureKind::SplitFace { whole_curves, .. }) =
+            (&old.kind, &mut kind)
+        {
+            *whole_curves = *was;
+        }
+        if let (FeatureKind::SurfaceTrim { curves: Some(was), .. }, FeatureKind::SurfaceTrim { curves: Some(now), .. }) = (&old.kind, &mut kind) {
+            now.whole_curves = was.whole_curves;
+        }
         // A split by a sketch saved before a closed 3D curve cut only where it lies keeps its
         // whole sweep, and so the pieces built on, until an edit gives it a direction.
         if let (FeatureKind::SplitFace { swept_through: true, .. }, FeatureKind::SplitFace { sketch: Some(_), direction: None, swept_through, .. }) =
@@ -6695,7 +6717,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             built_alone = trial.model.last_recomputed;
             trial.doc_mut().marker = marker;
             if let Some(res) = trial.model.result(id) {
-                if let Some(e) = res.error.clone() {
+                if let Some(e) = res.error.clone()
+                    && !s.keep_failed_features
+                {
                     return Err(EngineError::of_feature(res, e));
                 }
                 blend_warning = res.warning.clone();
@@ -6703,8 +6727,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     trial.refresh();
+    // A session that keeps failed features (#34504) keeps the edit that makes this one fail.
     if let Some(res) = trial.model.result(id)
         && let Some(e) = res.error.clone()
+        && !s.keep_failed_features
     {
         // A blend's only build is this one: its failure is the constructor's, with its code.
         // Preserve `unretried` for any feature so a live preview can retry certified (#29568).
@@ -6807,7 +6833,8 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     s.model.keep(Some(shared));
     s.refresh();
     s.model.keep(kept);
-    if let Some(e) = s.model.result(id).and_then(|r| r.error.clone()) {
+    let failure = s.model.result(id).and_then(|r| r.error.clone());
+    if let Some(e) = failure.clone().filter(|_| !s.keep_failed_features) {
         return Err(EngineError::Other(e));
     }
     // A feature behind the history marker is not built, so the edit changes nothing in the model
@@ -6853,6 +6880,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         // The ends an Endplate Connector's constructor left out, and why.
         left_out: r.get("left_out").and_then(|l| serde_json::from_value(l.clone()).ok()).unwrap_or_default(),
         param_warnings: Vec::new(),
+        error: failure,
     };
     let mut result = reply(cmd, out)?;
     // Behind the marker the constructor's warning is already in the reply.
