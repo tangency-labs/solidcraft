@@ -1281,6 +1281,31 @@ fn a_chamfer_on_a_slanted_cut_through_a_row_never_moves_to_the_valley() {
     assert_eq!(error(&s, "Bevel"), None);
 }
 
+/// The teeth move under a cut that stays: 5 of them 9 mm apart, not 4 of them 10 mm apart. The picked
+/// tooth ends before the cut, and the valley beside it is nearer to the pick than its tip is: the
+/// chamfer asks for its edge again. It used to move to the valley, and the tip is no better.
+#[test]
+fn a_chamfer_on_a_cut_the_teeth_moved_off_asks_for_its_edge_again() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "count", "expression": "4", "unit": ""}));
+    run(&mut s, "parameters.add", json!({"name": "pitch", "expression": "10 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Tooth"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0], [10, 10], [5, 13], [0, 10]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Tooth", "distance": 5, "operation": "new"}));
+    let row = json!({"bodies": ["Body1"], "dir1": [1, 0, 0], "count1": "count", "spacing1": "pitch", "join": true, "name": "Row"});
+    run(&mut s, "solid.pattern.rectangular", row);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "CutSketch"}));
+    run(&mut s, "sketch.line", json!({"points": [[37.5, -5], [37.5, 20], [200, 20], [200, -5]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "CutSketch", "distance": 5, "operation": "cut", "name": "Cut"}));
+    run(&mut s, "solid.chamfer", json!({"body": "Body1", "edges": [[37.5, 11.5, 2.5]], "distance": 0.3, "name": "Bevel"}));
+    assert_eq!(error(&s, "Bevel"), None);
+    change(&mut s, "count", "5");
+    change(&mut s, "pitch", "9 mm");
+    assert!(reselect(&s, "Bevel").is_some(), "{:?}, {:?}", error(&s, "Bevel"), warning(&s, "Bevel"));
+}
+
 /// The faces `model.faces` lists for `body`: name, whether it is exact, and centroid.
 fn listed(s: &mut Session, body: &str) -> Vec<(String, bool, [f64; 3])> {
     let v = run(s, "model.faces", json!({"body": body}));

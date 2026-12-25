@@ -19883,13 +19883,11 @@ fn replaced_blend_edge(
     let mut taken: Vec<usize> = found.iter().flatten().copied().collect();
     taken.extend_from_slice(replaced);
     let patterned = |id| is_pattern(doc, id);
-    let cut_moved = match crate::name_lookup::edge_on_another_copy(mb, name, p, saved.is_some(), &taken, &patterned) {
-        Some(MovedCut::Chose(hit)) => return Some(hit),
-        Some(MovedCut::Taken) => return None,
-        Some(MovedCut::ChoseNone) => true,
-        None => false,
-    };
-    crate::naming::successor_edge(mb, name, p, saved?.dir, &taken, &patterned, cut_moved)
+    match crate::name_lookup::edge_on_another_copy(mb, name, p, saved.is_some(), &taken, &patterned) {
+        Some(MovedCut::Chose(hit)) => Some(hit),
+        Some(MovedCut::Taken) => None,
+        None => crate::naming::successor_edge(mb, name, p, saved?.dir, &taken, &patterned),
+    }
 }
 
 /// Where blend `f` finds its edge `i` on body `mb` by the edge's stored name, as evaluating it

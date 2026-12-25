@@ -1832,21 +1832,12 @@ fn renamed_edge(b: &ModelBody, faces: &Names, wanted: &str, near: Vec3) -> Optio
 /// zero), a name saved before format 14, a mesh body, a name one of whose faces no longer exists
 /// (that is [`renamed_edge`]'s), two faces that still meet somewhere (a split edge's pieces), or an
 /// edge another feature covered: never an edge against another feature's face, nor one between two
-/// copies of a pattern. Never a seam where a round meets a wall tangent (#775). The caller says the
-/// name moved.
+/// copies of a pattern. Where such an edge between two copies is nearer than any corner of the named
+/// face's own copy, the pick was no such corner's: `None`. Never a seam where a round meets a wall
+/// tangent (#775). The caller says the name moved.
 /// `patterned` tells the patterns from the other features that number copies: the corner between a
-/// face and its mirrored half is one part's own. `cut_moved`: the cut moved off the pick and meets
-/// other copies ([`MovedCut::ChoseNone`]). Then an edge between two copies that is nearer than any
-/// corner of the named face's own copy says that the pick was no such corner's: `None`.
-pub fn successor_edge(
-    b: &ModelBody,
-    name: &str,
-    near: Vec3,
-    dir: Vec3,
-    taken: &[usize],
-    patterned: &dyn Fn(u64) -> bool,
-    cut_moved: bool,
-) -> Option<EdgeHit> {
+/// face and its mirrored half is one part's own.
+pub fn successor_edge(b: &ModelBody, name: &str, near: Vec3, dir: Vec3, taken: &[usize], patterned: &dyn Fn(u64) -> bool) -> Option<EdgeHit> {
     // A curved edge's `dir` is zero, which is parallel to nothing, not even itself.
     let parallel = |a: Vec3, b: Vec3| cad_geom::affine::directions_parallel(a.into(), b.into(), 1e-3);
     if !parallel(dir, dir) || legacy_name(name).is_some() || b.body.is_mesh() || !near.is_finite() {
@@ -1901,7 +1892,7 @@ pub fn successor_edge(
     let mut best: Option<(f64, usize)> = None;
     for i in 0..topology.edge_count() {
         let Some([fa, fb]) = topology.edge_face_pair(i) else { continue };
-        if taken.contains(&i) || !named(fa, fb, cut_moved) || !crease(fa, fb) {
+        if taken.contains(&i) || !named(fa, fb, true) || !crease(fa, fb) {
             continue;
         }
         // A straight edge along `dir`, read from its exact curve.
@@ -1915,7 +1906,7 @@ pub fn successor_edge(
         }
     }
     let (_, i) = best?;
-    if cut_moved && !topology.edge_face_pair(i).is_some_and(|[fa, fb]| named(fa, fb, false)) {
+    if !topology.edge_face_pair(i).is_some_and(|[fa, fb]| named(fa, fb, false)) {
         return None;
     }
     let point = solidcraft_kernel::edge_middle(&b.body, i).ok().flatten()?;
@@ -1951,17 +1942,13 @@ struct CopiedEdge {
     copies: Arc<Vec<usize>>,
 }
 
-/// What a cut that has moved off a lost edge's pick, and meets other copies of the lost edge's face
-/// now, says of that edge ([`edge_on_another_copy`]).
+/// What a cut that has moved off a lost edge's pick, and chose another copy of the lost edge's face,
+/// says of that edge ([`edge_on_another_copy`]).
 pub(crate) enum MovedCut {
     /// The cut chose another copy: the edge is this one.
     Chose(EdgeHit),
     /// It chose another copy, whose edge another of the blend's references found: the reference is lost.
     Taken,
-    /// It chose no copy: the other copies may have met it all along. A wall that moves out leaves the
-    /// slot picked and still meets a deeper one; that slot's own corner takes the edge's place, as when
-    /// the slot is no pattern's copy ([`successor_edge`]).
-    ChoseNone,
 }
 
 /// The edge a cut through one copy of a pattern makes on another copy now (#39363). A toothed
@@ -1972,8 +1959,10 @@ pub(crate) enum MovedCut {
 /// copies (a mirror's two halves are not each other's copies here).
 ///
 /// `None`: no edge lies between another copy of the one face and the other face, the two named
-/// faces still meet, or the other face's surface has not moved off the pick; the name is lost in
-/// another way. A blend on the rim of one hole of a row is on that hole, and goes with it. So the
+/// faces still meet, the other face's surface has not moved off the pick, or it chose no copy: it may
+/// have met the others all along. A wall that moves out leaves the slot picked and still meets a deeper
+/// one; that slot's own corner takes the edge's place, as when the slot is no pattern's copy
+/// ([`successor_edge`]). A blend on the rim of one hole of a row is on that hole, and goes with it. So the
 /// edge is taken only when the cut chose the copy:
 /// - the cut's surface has moved off the pick `near` (the plate's top that a row of holes opens
 ///   onto stays where it was when one hole goes), and
@@ -2013,7 +2002,7 @@ pub(crate) fn edge_on_another_copy(
         },
         _ => None,
     };
-    let Some(edge) = edge else { return Some(MovedCut::ChoseNone) };
+    let edge = edge?;
     if taken.contains(&edge) {
         return Some(MovedCut::Taken);
     }
