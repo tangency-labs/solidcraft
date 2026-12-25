@@ -386,8 +386,14 @@ pub fn settling_crossings<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T
     }
     // (its failure's words and code are not the next answer's)
     let _ = (take_failure_detail(), take_failure_code());
-    let without = own.with_crossings(&AddedCrossings::left_out());
-    reading_contacts(without, &mut attempt)
+    without_crossings(attempt)
+}
+
+/// `attempt` without the plane's crossings that a curve's solve left out ([`AddedCrossings`]): the
+/// last reading [`settling_crossings`] tries, for what is only tried where that one was refused.
+pub(crate) fn without_crossings<T>(attempt: impl FnOnce() -> T) -> T {
+    let own = CONTACTS.with(|c| c.borrow().clone());
+    reading_contacts(own.with_crossings(&AddedCrossings::left_out()), attempt)
 }
 
 /// `attempt`, an operation on bodies with spherical faces, which may fail because of a rounding in
