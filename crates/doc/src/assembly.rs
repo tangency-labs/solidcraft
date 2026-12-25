@@ -1685,7 +1685,8 @@ impl Document {
     /// The placed bodies that `wanted` names, as [`Self::body_frames_with_source`] lists them: one
     /// by its own name at its component's first placement, a further placement's (`Block (Part:2)`)
     /// at that one, each at its placement's transform. They are read from the bodies the timeline
-    /// makes, not from a model of it: one that a later step uses up is found too.
+    /// makes, not from a model of it: one that a later step uses up is found too, and one that
+    /// `wanted` spells as it was named before ([`WorldNames::is_spelling`]).
     pub fn placed_bodies_named(&self, wanted: &std::collections::HashSet<&str>) -> Vec<(String, String, u64, Vec<u64>, Mat)> {
         if wanted.is_empty() || self.occurrences.is_empty() {
             return Vec::new();
@@ -1717,14 +1718,20 @@ impl Document {
         let mut names = WorldNames::new(self, &model);
         names.bodies.extend(owners.keys());
         names.reserved |= names.bodies.iter().any(|name| name.contains("@occ["));
+        let mut spelled: std::collections::BTreeMap<&str, Vec<_>> = std::collections::BTreeMap::new();
         for (component, path, m) in self.placements() {
             for own in made.get(&component).into_iter().flatten() {
                 let name = names.name(own, component, &path);
                 if name != *own && wanted.contains(name.as_str()) {
                     out.push((name, own.to_string(), component, path.clone(), m));
+                } else if let Some(name) = further.iter().copied().find(|name| names.is_spelling(name, own, &path)) {
+                    spelled.entry(name).or_default().push((name.to_string(), own.to_string(), component, path.clone(), m));
                 }
             }
         }
+        // Another spelling counts where the name is no body's now and can only be the one's.
+        let named: std::collections::HashSet<String> = out.iter().map(|(name, ..)| name.clone()).collect();
+        out.extend(spelled.into_iter().filter(|(name, found)| found.len() == 1 && !named.contains(*name)).flat_map(|(_, found)| found));
         out
     }
 
@@ -2449,6 +2456,17 @@ impl<'a> WorldNames<'a> {
     pub fn name(&self, source: &str, component: u64, path: &[u64]) -> String {
         placed_name(self, source, component, path)
     }
+
+    /// Whether `name` is the label or the key of the body `source` placed through `path`, of which
+    /// [`Self::name`] uses one or none. Which one can change with something else in the design:
+    /// the placement becomes its component's first, or another component gets a name with a slash.
+    /// A step that kept the name it was given still means the body there.
+    pub fn is_spelling(&self, name: &str, source: &str, path: &[u64]) -> bool {
+        name.strip_prefix(source).is_some_and(|rest| {
+            let names: Vec<&str> = path.iter().filter_map(|id| self.occurrence(*id)).map(|o| o.name.as_str()).collect();
+            !path.is_empty() && rest.strip_prefix(" (").and_then(|rest| rest.strip_suffix(')')) == Some(names.join("/").as_str())
+        }) || name.contains("@occ[") && name.trim_end_matches('#') == occurrence_key(source, path)
+    }
 }
 
 /// [`WorldNames`] that a cache can keep beside the design and model it was made from: the same
@@ -2603,11 +2621,16 @@ fn placed_name(l: &impl NameLookup, source: &str, component: u64, path: &[u64]) 
     if !ambiguous && !l.reserved() && !l.has_body(&candidate) {
         return candidate;
     }
-    let ids = path.iter().map(u64::to_string).collect::<Vec<_>>().join("/");
-    let encoded = serde_json::to_string(source).unwrap_or_else(|_| source.to_string());
-    let mut key = format!("{encoded}@occ[{ids}]");
+    let mut key = occurrence_key(source, path);
     while l.has_body(&key) {
         key.push('#');
     }
     key
+}
+
+/// The body `source` placed through `path`, named by the occurrences' ids.
+fn occurrence_key(source: &str, path: &[u64]) -> String {
+    let ids = path.iter().map(u64::to_string).collect::<Vec<_>>().join("/");
+    let encoded = serde_json::to_string(source).unwrap_or_else(|_| source.to_string());
+    format!("{encoded}@occ[{ids}]")
 }

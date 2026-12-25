@@ -1388,6 +1388,22 @@ fn a_point_at_the_center_of_mass_stays_at_its_placement_when_a_link_changes_what
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #36623: one component with a slash in its name has every placed body named by its key. The
+/// point keeps the name it was given and finds the body by it, before and after.
+#[test]
+fn a_point_at_the_center_of_mass_finds_its_body_beside_a_name_with_a_slash() {
+    let mut s = part_placed_twice();
+    weigh_near_and_far(&mut s, "Block", "Block (Part:2)");
+    run(&mut s, "component.create", json!({"name": "Nut 1/2", "parent": "root", "grounded": false}));
+    let world: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    assert!(!world.contains(&"Block (Part:2)".to_string()), "named by its key: {world:?}");
+    assert_weighed(&s, "beside a slash", &[("Near", &["Block"], Some(cube_at(0.0))), ("Far", &["Block (Part:2)"], Some(cube_at(1.0)))]);
+    run(&mut s, "component.rename", json!({"component": "Part", "name": "Arm"}));
+    run(&mut s, "component.delete", json!({"component": "Nut 1/2"}));
+    assert_weighed(&s, "without it", &[("Near", &["Block"], Some(cube_at(0.0))), ("Far", &["Block (Arm:2)"], Some(cube_at(1.0)))]);
+    no_errors(&s);
+}
+
 /// A rename changes the names a construction goes with its bodies by, in the model too: a Move
 /// right after it takes along what was built on the renamed body, the center of mass (#36623) and
 /// an axis through its cylinder alike.

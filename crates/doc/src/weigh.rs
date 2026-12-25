@@ -141,11 +141,16 @@ pub(crate) fn chosen(doc: &Document, st: &ModelState, f: &Feature, names: &[Body
     } else {
         Vec::new()
     };
+    let world = std::cell::LazyCell::new(|| crate::WorldNames::new(doc, st));
     let find = |name: &str| {
         if st.body(name).is_some() {
             return Some(Chosen { own: name.to_string(), seen: name.to_string(), joined: false });
         }
-        if let Some((seen, own, ..)) = placed.iter().find(|(world, ..)| world == name) {
+        let spelled = || {
+            let mut same = placed.iter().filter(|(_, own, _, path, _)| world.is_spelling(name, own, path));
+            same.next().filter(|_| same.next().is_none())
+        };
+        if let Some((seen, own, ..)) = placed.iter().find(|(world, ..)| world == name).or_else(spelled) {
             return Some(Chosen { own: own.clone(), seen: seen.clone(), joined: false });
         }
         if let Some(base) = joined_into(doc, st, f, name) {
@@ -155,7 +160,6 @@ pub(crate) fn chosen(doc: &Document, st: &ModelState, f: &Feature, names: &[Body
             return None;
         }
         // The name a joined body had at the placement where the body it is part of is now.
-        let world = crate::WorldNames::new(doc, st);
         let joined = joined_bodies(doc, st, f);
         placed.iter().find_map(|(seen, own, component, path, _)| {
             let here = |(lost, base): &(&str, &str)| base == own && world.name(lost, *component, path) == name;
