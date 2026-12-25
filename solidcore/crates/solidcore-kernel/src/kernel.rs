@@ -167,14 +167,31 @@ pub enum NodeEnds {
     Paired,
 }
 
-/// The [`ContactReading`] and [`NodeEnds`] an operation's intersections use, and what was in
-/// doubt: which readings [`ContactReading::Measured`] gave, and whether [`NodeEnds::Straight`]
-/// drew an end that [`NodeEnds::Paired`] leaves as traced. A clone notes into the same record, so
+/// Which ends of a cut crossing curve an intersection turns onto its branch where the curve was
+/// split at a point the two surfaces touch in, and how its UV curves follow (not upstream,
+/// tangency-labs/solidcraft#30928, #40041). Some joins of a torus and a cylinder that touches it
+/// need the one, and some shells whose offsets meet beside a loft's corner the other.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HookTurns {
+    /// An end whose curve moves by no more than the trace's tolerance; a UV curve whose end span
+    /// is not the 3D curve's gets its end leg from the turned 3D one.
+    #[default]
+    ByCurve,
+    /// An end whose control point moves by no more than that; every UV curve moves by the drop
+    /// of the 3D control point's move.
+    ByControlPoint,
+}
+
+/// The [`ContactReading`], [`NodeEnds`] and [`HookTurns`] an operation's intersections use, and
+/// what was in doubt: which readings [`ContactReading::Measured`] gave, whether
+/// [`NodeEnds::Straight`] drew an end that [`NodeEnds::Paired`] leaves as traced, and whether the
+/// two [`HookTurns`] differed. A clone notes into the same record, so
 /// what an operation's worker threads read is known to the caller that made it.
 #[derive(Clone, Debug, Default)]
 pub struct ContactReadings {
     reading: ContactReading,
     node_ends: NodeEnds,
+    hook_turns: HookTurns,
     given: Arc<AtomicU8>,
     /// Whether an edge is split only at a vertex strictly within the tolerance of it
     /// ([`Self::strict`]).
@@ -259,6 +276,7 @@ impl ContactReadings {
     const TOUCHING: u8 = 2;
     const EXACT: u8 = 4;
     const PAIR_TURNED: u8 = 8;
+    const HOOK_IN_DOUBT: u8 = 16;
 
     /// Readings by `reading`, with none given yet.
     #[must_use]
@@ -302,6 +320,31 @@ impl ContactReadings {
     #[must_use]
     pub const fn node_ends(&self) -> NodeEnds {
         self.node_ends
+    }
+
+    /// These readings with the ends of cut curves turned by `hook_turns`. They note into the same
+    /// record.
+    #[must_use]
+    pub fn turning(self, hook_turns: HookTurns) -> Self {
+        Self { hook_turns, ..self }
+    }
+
+    /// How the ends of cut curves are turned.
+    #[must_use]
+    pub const fn hook_turns(&self) -> HookTurns {
+        self.hook_turns
+    }
+
+    /// Notes that the two [`HookTurns`] turn an end differently.
+    pub(crate) fn note_hook_in_doubt(&self) {
+        self.given.fetch_or(Self::HOOK_IN_DOUBT, Ordering::Relaxed);
+    }
+
+    /// Whether the two [`HookTurns`] turned some end differently, so an operation that failed
+    /// with these may succeed with the other.
+    #[must_use]
+    pub fn hook_in_doubt(&self) -> bool {
+        self.given.load(Ordering::Relaxed) & Self::HOOK_IN_DOUBT != 0
     }
 
     /// Notes that an end was drawn straight that [`NodeEnds::Paired`] leaves as traced.
