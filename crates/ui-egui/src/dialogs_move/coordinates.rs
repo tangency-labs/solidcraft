@@ -73,16 +73,7 @@ pub(super) fn picked_frame(app: &SolveApp, d: &Dialog, pick: &Sel) -> Option<Mat
     let s = &app.session;
     // A reference on the moving part follows completed steps, including when
     // the Browser names its origin or a nested placement instead of a body.
-    let follows = |path: &[u64]| placements(d).iter().any(|m| path.starts_with(m));
-    let carried = chain(d).filter(|_| match pick {
-        Sel::Occurrence { path } => items(d, 0).contains(pick) || follows(path),
-        Sel::Body { name } => bodies_of(app, d).contains(name),
-        Sel::JointOrigin { .. }
-        | Sel::ConstructionPoint { feature: None, .. }
-        | Sel::Axis { feature: None, .. }
-        | Sel::Plane { feature: None, .. } => crate::pick_frame::owner(s, pick).is_some_and(|path| follows(&path)),
-        _ => on_moved(&bodies_of(app, d), pick),
-    });
+    let carried = chain(d).filter(|_| goes_along(app, d, pick));
     let shared = || crate::pick_frame::world(app, &input("Pivot"), pick);
     let frame = match pick {
         Sel::Body { .. } => object_frame(app, pick)?,
@@ -476,6 +467,23 @@ pub(super) fn handle_axis(app: &SolveApp, d: &Dialog, axis: usize) -> Option<usi
     }
     let direction = row(*handles(d, || motion(app, d).ok())?.get(axis)?);
     read(d, BASIS)?[..3].iter().position(|&v| affine::directions_parallel(direction.into(), row(v).into(), 1e-8))
+}
+
+/// The one angle (0 to 2, about X, Y and Z) a turn of a ring changes, if there is one. The pose
+/// turns about X, then Y, then Z ([`gizmo::ANGLE_ORDER`]), and each turn takes the axes of the
+/// ones before it along. So a ring changes the angle whose axis, as turned, lies along the ring's,
+/// and an oblique ring changes several. Where the X and Z axes meet, the fields keep Z Angle at 0.
+pub(super) fn ring_angle(app: &SolveApp, d: &Dialog, axis: usize) -> Option<usize> {
+    if !active(d) {
+        return Some(axis);
+    }
+    let direction = row(*handles(d, || motion(app, d).ok())?.get(axis)?);
+    let basis = read(d, BASIS)?;
+    let [_, ry, rz] = angles(app, d).ok()?;
+    let about = |axis: Vec3, by: f64| affine::rotation([0.; 3], axis.into(), by).ok();
+    let (about_y, about_z) = (about(Vec3::Y, ry)?, about(Vec3::Z, rz)?);
+    let axes = [apply_vector(&about_z, apply_vector(&about_y, Vec3::X)), apply_vector(&about_z, Vec3::Y), Vec3::Z];
+    axes.iter().position(|v| affine::directions_parallel(direction.into(), apply_vector(&basis, *v).into(), 1e-6))
 }
 
 /// A placement stores the three directions followed by the origin.
