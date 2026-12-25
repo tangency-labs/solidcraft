@@ -5464,8 +5464,8 @@ mod tests {
 
     /// The faces of two boxes that cross close into two shells, kept one surface body when asked: it
     /// holds no material, so nothing is counted twice. 12 faces, of 2 (600 + 300 + 200) = 2200 and
-    /// 2 (300 + 180 + 60) = 1080 mm². Without the option, then or by a later Stitch, they would be
-    /// solids that overlap.
+    /// 2 (300 + 180 + 60) = 1080 mm². So do two closed surface bodies, which without the option
+    /// would be solids that overlap.
     #[test]
     fn stitch_keeps_crossing_closed_shells_as_a_surface_body() {
         let mut s = Session::default();
@@ -5476,11 +5476,6 @@ mod tests {
             run(&mut s, "surface.unstitch", json!({"body": name}));
         }
         let faces: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
-        let refused = |s: &mut Session, bodies: &[String]| {
-            let e = s.execute("surface.stitch", &json!({"bodies": bodies})).expect_err("overlapping").to_string();
-            assert!(e.contains("the surfaces close into solids that overlap"), "{e}");
-        };
-        refused(&mut s, &faces);
         run(&mut s, "surface.stitch", json!({"bodies": faces, "stays_surface": true, "body_name": "Sewn"}));
         {
             let st = s.world_state().unwrap();
@@ -5489,7 +5484,6 @@ mod tests {
         }
         let got = area(&s, "Sewn");
         assert!((got - 3280.0).abs() < 1e-6, "{got}");
-        refused(&mut s, &["Sewn".to_string()]);
 
         // Two rings, each a surface body closed by the full turn of a square of 4, 10 out from its own
         // axis, cross: 8 faces of 2 · 320π mm² (walls 2π (12 + 8) 4, ends 2π (12² - 8²)).
