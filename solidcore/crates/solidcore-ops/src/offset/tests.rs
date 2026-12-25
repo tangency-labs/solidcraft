@@ -24250,6 +24250,52 @@ fn a_flat_moved_in_past_a_hole_with_a_rounded_rim_is_right_or_refused() {
     }
 }
 
+/// #33940: the top of a post of radius 4, 12 high, with two notches in its rim and the rim between
+/// them rounded 0.3 on one side, moved in by less than the round, by the round and by more. The
+/// round goes down with the top, so the post loses its section between the notches times the move.
+/// By 0.3 and more the layer's Booleans took the round along and left the rim sharp.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_flat_moved_in_carries_the_round_on_a_piece_of_its_edge() {
+    all_fixes();
+    let notched = |both: bool| {
+        let mut b = make_cylinder([0.0; 3], 4.0, 12.0).unwrap();
+        for (at, size) in [
+            ([3.0, -0.7, 5.0], [3.0, 1.4, 10.0]),
+            ([-0.7, 3.0, 5.0], [1.4, 3.0, 10.0]),
+        ] {
+            let notch = make_box(at, size).unwrap();
+            let cut = crate::boolean::boolean(b, notch, crate::BooleanOp::Subtract);
+            b = cut.unwrap().unwrap();
+        }
+        let q = 8.0_f64.sqrt();
+        let short = edge_at(&b, [q, q, 12.0]);
+        let mut edges = vec![short];
+        if both {
+            edges.push(edge_at(&b, [-q, -q, 12.0]));
+        }
+        let sizes = vec![0.3; edges.len()];
+        blend(&b, Blend::Round, &edges, &sizes, &[], Corners::Filled).unwrap();
+        b
+    };
+    // (a notch: the circle's part past x = 3 that lies within 0.7 of the axis)
+    let notch = 0.7 * (16.0_f64 - 0.49).sqrt() + 16.0 * (0.7_f64 / 4.0).asin() - 4.2;
+    let section = 16.0 * PI - 2.0 * notch;
+    let mut wrong = Vec::new();
+    for both in [false, true] {
+        let (record, _) = notched(both).to_record().unwrap();
+        for d in [-0.2, -0.3, -0.5, -2.0] {
+            let (b, _) = Body::from_record(&record, true).unwrap();
+            let want = volume(&b) + d * section;
+            let got = face_at_z_moved_with(&b, 12.0, (0.0, 0.0), d, Contract::Closed);
+            if !got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9) {
+                wrong.push(format!("both {both}, moved {d}: {got:?}, expected {want}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// #33940: a rod on a wall whose side is one face with a face of the body stands out of the wall
 /// all the same. A rod of radius 2 (its axis at z = 3.5, along y or against it) stands 2.5 out of
 /// an inner wall of an L, 10 high, and reaches 0.5 over the new top at z = 5. A groove from
