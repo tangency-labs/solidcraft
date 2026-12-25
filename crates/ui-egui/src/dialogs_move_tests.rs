@@ -224,7 +224,7 @@ fn browser_rows_of_components_and_joint_origins_are_points_of_a_move() {
 /// The moved component's own origin and a joint origin on it go with the move made before in the
 /// same window, as its origin point does. Arm's placement, turned a quarter more about X and
 /// moved by (0, 0, 7), has its origin where that turn about the world's X puts (50, 20, 10):
-/// (50, -10, 20), plus the move, (50, -10, 27).
+/// (50, -10, 20), plus the move, (50, -10, 27). A copy starts there too.
 #[test]
 fn a_moved_components_row_goes_with_the_move_made_so_far() {
     let (mut h, arm, _) = arm_and_foot();
@@ -242,7 +242,19 @@ fn a_moved_components_row_goes_with_the_move_made_so_far() {
         (Sel::JointOrigin { name: "Seat".into() }, Vec3::new(53.0, -14.0, 22.0)),
     ] {
         d.inputs[1].items = vec![pick];
-        near(sel_point(&h.app, &d, d.inputs[1].items.first()).expect("a point"), at);
+        for copy in [true, false] {
+            d.extra.insert("copy".into(), json!(copy));
+            near(sel_point(&h.app, &d, d.inputs[1].items.first()).expect("a point"), at);
+        }
+    }
+    // Two To points make a copy at each: Seat, at (53, 15, 14), goes to both.
+    let ends = [Vec3::new(0.0, 0.0, 30.0), Vec3::new(20.0, 0.0, 0.0)];
+    d.inputs[2].items = ends.iter().map(|at| Sel::Vertex { body: String::new(), point: *at }).collect();
+    let made = commands(&h.app, &d).unwrap();
+    let copies: Vec<_> = made.iter().filter(|(cmd, p)| cmd == "solid.move" && p["copy"] == json!(true)).collect();
+    assert_eq!(copies.len(), 2, "{made:?}");
+    for ((_, p), at) in copies.into_iter().zip(ends) {
+        near(apply_point(&transform(&h.app, p).unwrap(), Vec3::new(53.0, 15.0, 14.0)), at);
     }
     // Another component's row stays where it stands.
     d.inputs[0].items = vec![Sel::Occurrence { path: vec![h.app.session.doc.occurrences[1].id] }];

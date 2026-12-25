@@ -1204,6 +1204,12 @@ fn carried(d: &Dialog, moved: bool, p: Vec3) -> Vec3 {
     }
 }
 
+/// Whether the placement at `path` goes with the move made so far (`chain`): it is a picked
+/// component or in one. With Create Copy too, as a copy starts where that move leaves it.
+fn goes_with_move(d: &Dialog, path: &[u64]) -> bool {
+    placement_paths(items(d, 0), false, d.editing.is_some()).iter().any(|m| path.starts_with(m))
+}
+
 /// The value rows after the inputs; true when Enter was pressed in one.
 /// Constrained dimensions are shown disabled with a notice explaining why. With `handles`, the
 /// Joint Handles button sits right under that notice, where it is seen without scrolling; it is
@@ -1297,7 +1303,7 @@ fn sel_point(app: &SolveApp, d: &Dialog, s: Option<&Sel>) -> Option<Vec3> {
         // A component's origin is no construction feature: its key names the placement (#32392).
         // The origin of a component being moved goes with the move made so far.
         Sel::ConstructionPoint { name, feature: None } if app.session.origin_point(name).is_some() => {
-            let moved = solidcraft_engine::origins::datum(name).is_some_and(|o| placements(d).iter().any(|m| o.path.starts_with(m)));
+            let moved = solidcraft_engine::origins::datum(name).is_some_and(|o| goes_with_move(d, &o.path));
             app.session.origin_point(name).map(|p| carried(d, moved, p))
         }
         Sel::ConstructionPoint { name, feature } => solidcraft_engine::view::construction_points(&app.session)
@@ -1308,7 +1314,7 @@ fn sel_point(app: &SolveApp, d: &Dialog, s: Option<&Sel>) -> Option<Vec3> {
         Sel::Occurrence { .. } | Sel::JointOrigin { .. } => {
             let field = d.inputs.iter().skip(1).find(|i| i.items.contains(s))?;
             let [.., [x, y, z, _]] = crate::pick_frame::world(app, field, s)?;
-            let moved = crate::pick_frame::owner(&app.session, s).is_some_and(|path| placements(d).iter().any(|m| path.starts_with(m)));
+            let moved = crate::pick_frame::owner(&app.session, s).is_some_and(|path| goes_with_move(d, &path));
             Some(carried(d, moved, Vec3::new(x, y, z)))
         }
         _ => None,
