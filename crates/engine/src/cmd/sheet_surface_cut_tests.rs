@@ -3014,7 +3014,8 @@ fn a_hole_through_a_bend_never_takes_the_bend_beside_it() {
     let rebuilt = match s.execute("solid.cylinder", &hole) {
         Ok(_) => 17194.7057,
         Err(e) => {
-            assert!(e.to_string().contains("what Drill cut would take part of bend 1 away"), "{e}");
+            // Only the start: #36867 may refuse this drill first, with a reason of its own.
+            assert!(e.to_string().contains("what Drill cut"), "{e}");
             whole
         }
     };
