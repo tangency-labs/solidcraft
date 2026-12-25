@@ -533,6 +533,10 @@ pub struct Caches {
     /// every release up to 0.70.0 did, and not at the end of one of them where that raises
     /// nothing (`topology::face::p2::meet_at_an_end`). Set by [`Kernel::set_trims_meet_at_vertex`].
     pub(crate) trims_meet_at_vertex: bool,
+    /// Not upstream (tangency-labs/solidcraft#21194): whether a boolean works at a finer zone
+    /// where a cylinder is sunk a hair into a flat face. Set by
+    /// [`Kernel::set_sunk_cylinders_apart`].
+    pub(crate) sunk_cylinders_apart: bool,
     /// Not upstream (#23441): whether two faces on one cone, torus or surface of revolution
     /// with a planar generator cover each other past their own sweeps
     /// (`surface::surface::p3::sweep_turn_window`): a face of the same surface beyond the
@@ -606,6 +610,7 @@ impl Default for Caches {
             refit_raising_trims: Cell::new(false),
             refit_loose_trims: Cell::new(false),
             trims_meet_at_vertex: false,
+            sunk_cylinders_apart: false,
             cover_across_sweeps: Cell::new(false),
             cover_spline_by_analytic: Cell::new(false),
             close_trim_proofs_at_largest_gap: Cell::new(false),
@@ -630,6 +635,7 @@ impl Caches {
             refit_raising_trims: Cell::new(self.refit_raising_trims.get()),
             refit_loose_trims: Cell::new(self.refit_loose_trims.get()),
             trims_meet_at_vertex: self.trims_meet_at_vertex,
+            sunk_cylinders_apart: self.sunk_cylinders_apart,
             cover_across_sweeps: Cell::new(self.cover_across_sweeps.get()),
             cover_spline_by_analytic: Cell::new(self.cover_spline_by_analytic.get()),
             close_trim_proofs_at_largest_gap: Cell::new(
@@ -3273,6 +3279,7 @@ impl Kernel {
                 refit_loose_trims: Cell::new(k.caches.refit_loose_trims.get()),
                 // (and trims meet at a vertex as the caller's do)
                 trims_meet_at_vertex: k.caches.trims_meet_at_vertex,
+                sunk_cylinders_apart: k.caches.sunk_cylinders_apart,
                 close_trim_proofs_at_largest_gap: Cell::new(
                     k.caches.close_trim_proofs_at_largest_gap.get(),
                 ),
@@ -3617,6 +3624,21 @@ impl Kernel {
     #[must_use]
     pub fn trims_meet_at_vertex(&self) -> bool {
         self.caches.trims_meet_at_vertex
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#21194): with `apart`, a boolean whose operands meet
+    /// where a cylinder lies along a flat face, sunk into it by more than the coincidence
+    /// tolerance and no more than the sum of their zones, works at a finer zone that tells the
+    /// two apart (`boolean::operand_tolerances`). Off by default. A caller sets it for the second
+    /// try at a boolean refused without it, so every boolean that builds keeps its result.
+    pub fn set_sunk_cylinders_apart(&mut self, apart: bool) {
+        self.caches.sunk_cylinders_apart = apart;
+    }
+
+    /// Not upstream: what [`Self::set_sunk_cylinders_apart`] set.
+    #[must_use]
+    pub fn sunk_cylinders_apart(&self) -> bool {
+        self.caches.sunk_cylinders_apart
     }
 
     /// Runs `f` with each new UV trim's distance proof closing its pieces at the largest gap

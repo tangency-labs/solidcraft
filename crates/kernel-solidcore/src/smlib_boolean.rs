@@ -160,7 +160,9 @@ mod smlib {
     /// that reading ([`solidcore_ops::session::settling_contacts`], #36480), and where a body with
     /// a spherical face still fails, up to three times more with its sphere read another way
     /// ([`settled`]). A union of a body with a spherical face that holds less than one of its
-    /// pieces is tried again too, and refused where no try holds them ([`lost_a_piece`]).
+    /// pieces is tried again too, and refused where no try holds them ([`lost_a_piece`]). Last, a
+    /// refused boolean with a cylinder sunk a hair into a flat face is tried with the two told
+    /// apart ([`past_sunk_cylinders`]).
     pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         let guarded = op == BoolOp::Union && [a, b].into_iter().any(has_ball_face);
         let lost = |r: &Result<Option<Body>>| guarded && r.as_ref().is_ok_and(|made| made.as_ref().is_some_and(|m| lost_a_piece(m, &[a, b])));
@@ -191,7 +193,8 @@ mod smlib {
                 Err(_) => {}
             }
         }
-        let made = settled(&[a, b], contacts, |r| passes(r.as_ref().map(Option::as_ref), &[a, b]) && !lost(r));
+        let holds = |r: &Result<Option<Body>>| passes(r.as_ref().map(Option::as_ref), &[a, b]) && !lost(r);
+        let made = past_sunk_cylinders(&[a, b], || settled(&[a, b], contacts, holds), holds);
         if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, &[a, b])) }
     }
 
@@ -275,6 +278,29 @@ mod smlib {
     fn settled<T>(operands: &[&Body], attempt: impl FnMut() -> T, passes: impl Fn(&T) -> bool) -> T {
         let mut attempt = attempt;
         if operands.iter().any(|b| has_ball_face(b)) { solidcore_ops::session::settling_latitudes(attempt, passes) } else { attempt() }
+    }
+
+    /// `attempt`, a boolean of `operands` in every way it is tried, or where all of them are
+    /// refused and a cylinder of one operand is sunk a hair into a flat face of another, the same
+    /// at the finer tolerance that tells the two apart, where that `holds`
+    /// ([`solidcore_ops::session::telling_sunk_cylinders`], #21194). A boolean that builds at the
+    /// bodies' own tolerance keeps that result, though the groove is lost in it: a shell of the
+    /// body is refused, or comes apart, at a groove that shallow.
+    fn past_sunk_cylinders<T>(operands: &[&Body], attempt: impl Fn() -> Result<T>, holds: impl Fn(&Result<T>) -> bool) -> Result<T> {
+        let first = attempt();
+        match &first {
+            Err(e) if !stopped(e) && has_sunk_cylinder(operands) => {
+                solidcore_ops::session::settling_by(first, || solidcore_ops::session::telling_sunk_cylinders(&attempt), holds)
+            }
+            _ => first,
+        }
+    }
+
+    /// Whether a cylinder of one of `bodies` is sunk a hair into a flat face of another. `false`
+    /// where that cannot be told: the refusal it is asked for then stands.
+    fn has_sunk_cylinder(bodies: &[&Body]) -> bool {
+        let forms: Vec<_> = bodies.iter().filter_map(|b| b.smlib().ok()).collect();
+        forms.iter().enumerate().any(|(n, a)| forms.iter().skip(n + 1).any(|b| a.has_sunk_cylinder(b).unwrap_or(false)))
     }
 
     /// Whether the feature takes the answer of a boolean of `operands`: a body the full check
@@ -465,7 +491,8 @@ mod smlib {
             let whole = |r: &Result<Body>| bodies.first().is_none_or(|first| whole(r.as_ref().ok(), first));
             solidcore_ops::session::settling_splits(|| union_all_as_read(bodies), |r| stands(r.as_ref().map(Some)) && !lost(r), whole)
         };
-        let made = settled(bodies, contacts, |r| passes(r.as_ref().map(Some), bodies) && !lost(r));
+        let holds = |r: &Result<Body>| passes(r.as_ref().map(Some), bodies) && !lost(r);
+        let made = past_sunk_cylinders(bodies, || settled(bodies, contacts, holds), holds);
         if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, bodies)) }
     }
 

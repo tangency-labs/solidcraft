@@ -312,6 +312,12 @@ impl Brep {
         core::boolean::refuting_point(self.core(), other.core(), op, result.map(Brep::core), points)
     }
 
+    /// Whether a cylinder of one of `self` and `other` lies along a flat face of the other body,
+    /// sunk into it by a hair ([`solidcore_ops::boolean::has_sunk_cylinder`]).
+    pub fn has_sunk_cylinder(&self, other: &Brep) -> Result<bool> {
+        core::boolean::has_sunk_cylinder(self.core(), other.core())
+    }
+
     /// [`Brep::boolean_tagged`] of operands each either read (`Ok`) or handed over by the caller,
     /// who never reads it again (`Err`): a handed-over operand is tagged itself rather than a copy
     /// of it, so the boolean skips that copy, and its result is the one [`Brep::boolean_tagged`]

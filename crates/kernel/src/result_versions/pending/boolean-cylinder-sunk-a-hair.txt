@@ -1,0 +1,1 @@
+boolean: a join, cut or intersection refused because a cylinder lies along a flat face, sunk more than 0.00001 mm and up to 0.00002 mm into it, is tried again at a finer tolerance (#21194)
