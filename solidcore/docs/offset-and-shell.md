@@ -636,9 +636,10 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   (`corner_split` for four planes with their edges all convex, `curved_corner_split` where a face
   is curved, `step_gaps.rs`). Which two faces that edge joins, the offsets decide: each end is
   where three of them meet, and lies inside the fourth's, by the normals of the offsets' own
-  surfaces. In a shell's second try ("The rules for a touching wall" below) each end with a curved
-  face lies instead on the side of the fourth's that the corner's convex and concave edges ask for
-  (`side_of_other`). Two faces at a convex edge keep what is inside both,
+  surfaces. In a local operation (solidcraft#39953) and in a shell's second try ("The rules for a
+  touching wall" below) each end with a curved face lies instead on the side of the fourth's that
+  the corner's convex and concave edges ask for (`side_of_other`). Two faces at a convex edge keep
+  what is inside both,
   two at a concave one what is inside either, so with all edges convex both ends lie inside the
   fourth face's offset; with one concave, `(A or B) and C and D`, the end without `A` or `B` lies
   outside it and the other inside; all concave, or all but one, the other way round. With two of
@@ -682,9 +683,10 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   offset ends on an arc of that plane, `a_quarter_ring_with_a_rounded_open_end_shells`).
   It is straight where a proved bound puts the whole segment within the gap's tolerance of the
   face's extended surface and of the holding face's, one tolerance for both, so that the two
-  faces close the gap alike. The first try asks only the face itself, and takes the segment that
-  lies on it; the second ("The rules for a touching wall" below) asks both, and seeks the section
-  otherwise. Where the segment lies on the face and no section
+  faces close the gap alike. A local operation (solidcraft#39953) and a shell's second try ("The
+  rules for a touching wall" below) ask both, and seek the section otherwise; a shell's first try
+  asks only the face itself, and takes the segment that lies on it. Where the segment lies on the
+  face and no section
   through both ends is found it is taken as well, and the result is judged with it. A section in
   a segment's place is made to a quarter of the edges' tolerance, not of the gap's, ten times
   wider (to a fortieth where the two are equal, `LoopGaps::PastTolerance` below): its ends are corners of the face, which the merge matches with the other faces'. Lying

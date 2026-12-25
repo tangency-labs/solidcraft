@@ -77,3 +77,83 @@ fn a_wall_beside_a_rounded_corner_moves_and_the_fold_stays() {
     let got = volume(&mut s);
     assert!(rel(got, want) < 1e-8, "{got}, not {want}");
 }
+
+/// The issue's own part (#39953): a circular arc through `(-18.4900951482633, 0)`,
+/// `(-9.24504757413165, -3.177633843845285)` and `(0, 0)` meets a flat wall to
+/// `(27.775490053176753, -20.197528084244833)` in an inside corner at `(0, 0)` where the top folds
+/// along `x = 0` (`z = 22.71608021296253 + 0.5 |x|`), with back `y = 34.780514476719276`. Moving
+/// the flat wall inward by `-2.309 mm` moves the wall-wall edge to `(x_c, y_c)` on the extended
+/// circle (`x_c > 0`), and the top crease stays at `x = 0` rather than letting the left top slope
+/// run past it into the moved wedge.
+///
+/// By hand: circle centre `(-h, cy)` with `h = 9.24504757413165`, `s = 3.177633843845285`,
+/// `cy = (h^2 - s^2) / (2 s)`, `r = (h^2 + s^2) / (2 s)`, and moved flat wall
+/// `y = m x + y0` (`m = -20.197528084244833 / 27.775490053176753`,
+/// `y0 = 2.309 sqrt(1 + m^2)`) cross at `x_c = 1.7394396184427...`. Integrating
+/// `(back - front(x)) (z0 + 0.5 |x|)` over `[-2h, 0]`, `[0, x_c]`, and `[x_c, x_end]` gives
+/// `54005.597278 mm³` (before the fix: `54004.093498 mm³`, `1.503780 mm³` too little).
+#[test]
+fn a_flat_wall_beside_a_curved_wall_moves_and_the_fold_stays() {
+    let mut s = Session::default();
+    let h = 9.245_047_574_131_65_f64;
+    let sag = 3.177_633_843_845_285_f64;
+    let x_end = 27.775_490_053_176_753_f64;
+    let y_end = -20.197_528_084_244_833_f64;
+    let back = 34.780_514_476_719_276_f64;
+    let z0 = 22.716_080_212_962_53_f64;
+    let d = -2.309_f64;
+
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 0, "name": "Plan"}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [-2.0 * h, 0.0], "through": [-h, -sag], "end": [0.0, 0.0]}));
+    run(&mut s, "sketch.line", json!({"points": [[0.0, 0.0], [x_end, y_end]]}));
+    run(&mut s, "sketch.line", json!({"points": [[x_end, y_end], [x_end, back]]}));
+    run(&mut s, "sketch.line", json!({"points": [[x_end, back], [-2.0 * h, back]]}));
+    run(&mut s, "sketch.line", json!({"points": [[-2.0 * h, back], [-2.0 * h, 0.0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Plan", "profiles": "all", "distance": 1000, "direction": "symmetric", "operation": "new", "body_name": "Block"}),
+    );
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1.0, 0.0, 0], "y_dir": [0, 0, 1]}, "name": "Side"}));
+    run(&mut s, "sketch.line", json!({"points": [[-90, 0], [90, 0], [90, z0 + 45.0], [0, z0], [-90, z0 + 45.0]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Side", "profiles": "all", "distance": 700, "direction": "symmetric", "operation": "new", "body_name": "Cut"}),
+    );
+    run(&mut s, "solid.combine", json!({"target": "Block", "tools": ["Cut"], "operation": "intersect", "keep_tools": false}));
+    run(&mut s, "solid.offset_face", json!({"faces": [[13.887_745_026_588_377, -10.098_764_042_122_417, 14.829_976_363_128_36]], "distance": d}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+
+    let cy = (h * h - sag * sag) / (2.0 * sag);
+    let r = (h * h + sag * sag) / (2.0 * sag);
+    let slope = y_end / x_end;
+    let y0 = -d * (1.0 + slope * slope).sqrt();
+    let qa = 1.0 + slope * slope;
+    let qb = 2.0 * h + 2.0 * slope * (y0 - cy);
+    let qc = h * h + (y0 - cy) * (y0 - cy) - r * r;
+    let disc = (qb * qb - 4.0 * qa * qc).sqrt();
+    let x1 = (-qb - disc) / (2.0 * qa);
+    let x2 = (-qb + disc) / (2.0 * qa);
+    let xc = if x1.abs() <= x2.abs() { x1 } else { x2 };
+
+    let section = |x: f64, on_arc: bool| {
+        let front = if on_arc { cy - (r * r - (x + h) * (x + h)).sqrt() } else { slope * x + y0 };
+        (back - front) * (z0 + 0.5 * x.abs())
+    };
+    let simpson = |a: f64, b: f64, on_arc: bool| {
+        let n = 64_i32;
+        let step = (b - a) / f64::from(n);
+        let mut sum = section(a, on_arc) + section(b, on_arc);
+        for i in 1..n {
+            let x = a + step * f64::from(i);
+            sum += if i % 2 == 0 { 2.0 } else { 4.0 } * section(x, on_arc);
+        }
+        sum * step / 3.0
+    };
+    let want = simpson(-2.0 * h, 0.0, true) + simpson(0.0, xc, true) + simpson(xc, x_end, false);
+    let got = volume(&mut s);
+    assert!(rel(got, want) < 1e-8, "{got:.6}, not {want:.6}");
+}
