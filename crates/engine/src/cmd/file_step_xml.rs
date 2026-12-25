@@ -437,6 +437,10 @@ impl Build<'_> {
         let Self { path, name, options, structure, plan, contents, read, mut said } = self;
         let mut placed = import::add_components(s, &import::component_name(path, name), plan)?;
         let (mut features, mut surface_bodies) = (Vec::new(), Vec::new());
+        // Deleting an import that made its component deletes all there is in it: not for one that
+        // shares it with another file of the part, or with the parts of an assembly.
+        let assemblies: HashSet<Option<usize>> = plan.places.iter().map(|place| place.parent).collect();
+        let mut sharing = Vec::new();
         for (slot, keys) in &contents {
             let component = match slot {
                 None => placed.component,
@@ -468,7 +472,18 @@ impl Build<'_> {
                     placed.rigid_group = below.rigid_group;
                 }
                 features.push(id);
+                if keys.len() > 1 || assemblies.contains(slot) {
+                    sharing.push(id);
+                }
             }
+        }
+        for id in &sharing {
+            if let Some(f) = s.doc_mut().feature_mut(*id) {
+                f.made_component = None;
+            }
+        }
+        if !sharing.is_empty() {
+            s.refresh();
         }
         // What the import of each file says, once however many files or parts it is about.
         let mut by_warning: BTreeMap<&str, Vec<&str>> = BTreeMap::new();

@@ -967,6 +967,37 @@ fn a_step_xml_component_with_several_assembly_files_unlocks_at_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Deleting an import deletes the component it made, unless the STEP XML file put more in it: another
+/// file of the part, or the parts of an assembly with a file of its own. By hand: cubes of 1 to 4 mm,
+/// the pair of files moved by 100 and the part of one file by 200.
+#[test]
+fn deleting_a_step_xml_part_file_leaves_what_else_is_in_its_component() {
+    let dir = temp_dir("stpx-delete");
+    for (file, size) in [("own.stp", 1.0), ("left.stp", 2.0), ("right.stp", 3.0), ("lone.stp", 4.0)] {
+        box_file(&dir, file, [size; 3]);
+    }
+    let (defining, objects) = split_shapes(&[&["left.stp", "right.stp"]]);
+    let placed = [("Pair", "pair.1", cartesian(NO_TURN, "100 0 0")), ("Lone", "lone.1", cartesian(NO_TURN, "200 0 0"))];
+    let xml = step_xml("milli metre", &[("Top", "own.stp", &placed), ("Pair", "unused.stp", &[]), ("Lone", "lone.stp", &[])], &objects);
+    let path = written(&dir, "top.stpx", &xml.replace("<DefiningGeometry uidRef=\"m1\"/>", &defining));
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path}));
+    let added: Vec<u64> = r["features_added"].as_array().unwrap().iter().map(|id| id.as_u64().unwrap()).collect();
+    let [own, left, _, lone] = added[..] else { panic!("{r}") };
+    let cube = |x: f64, size: f64| [x, 0.0, 0.0, x + size, size, size];
+    let left_in = |s: &Session| (s.doc.components.iter().map(|c| c.name.clone()).collect::<Vec<_>>(), shown_boxes(s));
+    let expected = |names: &[&str], cubes: &[[f64; 6]]| (names.iter().map(|n| n.to_string()).collect::<Vec<_>>(), boxes(cubes));
+    assert_eq!(left_in(&s), expected(&["top", "Pair", "Lone"], &[cube(0.0, 1.0), cube(100.0, 2.0), cube(100.0, 3.0), cube(200.0, 4.0)]));
+
+    run(&mut s, "timeline.delete", json!({"feature": left}));
+    assert_eq!(left_in(&s), expected(&["top", "Pair", "Lone"], &[cube(0.0, 1.0), cube(100.0, 3.0), cube(200.0, 4.0)]));
+    run(&mut s, "timeline.delete", json!({"feature": lone}));
+    assert_eq!(left_in(&s), expected(&["top", "Pair"], &[cube(0.0, 1.0), cube(100.0, 3.0)]), "the only file of its part");
+    run(&mut s, "timeline.delete", json!({"feature": own}));
+    assert_eq!(left_in(&s), expected(&["top", "Pair"], &[cube(100.0, 3.0)]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A link in the folder that leads out of it is as good as `..`.
 #[cfg(unix)]
 #[test]
