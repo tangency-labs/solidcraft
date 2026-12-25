@@ -134,7 +134,7 @@ pub use cmd::sketch_join_target;
 pub use cmd::sketch_selection;
 pub use cmd::standard_view;
 pub use cmd::use_import_cache_dir;
-pub use cmd::{DistanceJob, MapAsked, ShownDistances};
+pub use cmd::{CompareMapAsked, CurvePick, CurveShade, DistanceJob, MapAsked, ShownCurves, ShownDistances};
 pub use cmd::{use_step_import_store, wait_for_kept_designs};
 pub use edit_start::EditStart;
 pub use edit_start::RefreshedSketchModel;

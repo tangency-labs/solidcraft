@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use super::check::whole;
 use super::compare::Comparison;
+use super::compare_curves::CurvesReply;
 
 /// Distances and ranges a map takes stay under this (mm): far past any real part.
 pub(crate) const MAX_MAP_MM: f64 = 1.0e6;
@@ -85,12 +86,12 @@ impl JsonSchema for CompareMap {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "Colour `a` in the view by its distance to `b`, measured at points of `a`'s exact faces: plus on the side `b`'s normals point to (outside a solid), minus on the other. View only: no change to the design and no undo step. true, or the settings below; the reply's `map` has the numbers. clear turns the colours off.",
+            "description": "Colour `a` in the view by its distance to `b`, measured at points of `a`'s exact faces: plus on the side `b`'s normals point to (outside a solid), minus on the other. View only: no change to the design and no undo step. true, or the settings below; the reply's `map` has the numbers. clear turns the colours off. Of two curves, `a` is coloured along its length, without a sign.",
             "anyOf": [
                 {"type": "boolean"},
                 {"type": "object", "properties": {
                     "range_mm": {
-                        "description": "The distances the colours run between, [low, high] in mm. Default: as far as the largest distance found, the same both ways, so that zero has the middle colour.",
+                        "description": "The distances the colours run between, [low, high] in mm. Default: as far as the largest distance found, the same both ways, so that zero has the middle colour; for curves from 0 to the largest.",
                         "anyOf": [{"type": "array", "items": {"type": "number", "exclusiveMinimum": -MAX_MAP_MM, "exclusiveMaximum": MAX_MAP_MM}, "minItems": 2, "maxItems": 2}, {"type": "null"}]
                     },
                     "within_mm": {
@@ -107,12 +108,14 @@ impl JsonSchema for CompareMap {
     }
 }
 
-/// What `inspect.compare` replies: the comparison, or with `map.only` or `clear` the map alone.
+/// What `inspect.compare` replies: the comparison, or with `map.only` or `clear` the map alone;
+/// for two curves, the distance between them.
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(untagged)]
 pub enum CompareReply {
     Comparison(Box<Comparison>),
     Map(Box<MapReply>),
+    Curves(Box<CurvesReply>),
 }
 
 /// The reply to `map.only` and to `clear`.

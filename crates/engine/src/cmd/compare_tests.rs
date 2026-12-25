@@ -225,6 +225,182 @@ fn a_map_leaves_the_design_and_the_reply_as_they_are() {
     assert!(s.analysis.is_some());
 }
 
+/// A 3D sketch `name` with one curve drawn by `command`; the reference to it.
+fn wire(s: &mut Session, name: &str, command: &str, p: Value) -> Value {
+    run(s, "sketch.create3d", json!({"name": name}));
+    let curve = run(s, command, p)["curves"][0].clone();
+    run(s, "sketch.finish", json!({}));
+    json!({"sketch": name, "curve": curve})
+}
+
+/// The reply for curve `a` against curve `b`, with the settings `map`.
+fn curves(s: &mut Session, a: &Value, b: &Value, map: Value) -> Value {
+    let r = run(s, "inspect.compare", json!({"a": a, "b": b, "map": map}));
+    assert_eq!(r.as_object().map(serde_json::Map::len), Some(1), "the curves alone: {r}");
+    r["curves"].clone()
+}
+
+/// The largest distance, the mean, the length compared and the length not compared.
+fn apart(m: &Value) -> [f64; 4] {
+    let m = &m["measured"];
+    [f(&m["largest"]["distance_mm"]), f(&m["mean_mm"]), f(&m["compared_length_mm"]), f(&m["not_compared_length_mm"])]
+}
+
+fn assert_apart(m: &Value, want: [f64; 4]) {
+    let got = apart(m);
+    assert!(got.iter().zip(want).all(|(got, want)| (got - want).abs() < 1e-6), "{got:?} is not {want:?}: {m}");
+}
+
+/// #40207, step 5: the distances of two curves worked out by hand. Two parallel lines 0.3 mm
+/// apart; a line that rises by 0.4 mm over 40 mm against a level one that reaches past it, whose
+/// distance is the height, 0.2 mm in the mean; two quarter circles round one centre with radii of
+/// 10 and 10.1 mm; and a line twice as long as the other, whose far half has nothing opposite it
+/// but for the tolerance past the end.
+#[test]
+fn two_curves_measure_the_distances_worked_out_by_hand() {
+    let mut s = Session::default();
+    let s = &mut s;
+    let line = |s: &mut Session, name: &str, from: [f64; 3], to: [f64; 3]| wire(s, name, "sketch.line3d", json!({"points": [from, to]}));
+    let level = line(s, "Level", [0.0, 0.0, 0.0], [40.0, 0.0, 0.0]);
+    let up = line(s, "Up", [0.0, 0.0, 0.3], [40.0, 0.0, 0.3]);
+    let m = curves(s, &up, &level, json!(true));
+    assert_apart(&m, [0.3, 0.3, 40.0, 0.0]);
+    assert!((f(&m["range_mm"][0])).abs() < 1e-12 && (f(&m["range_mm"][1]) - 0.3).abs() < 1e-6, "from none to the largest: {m}");
+
+    let long = line(s, "Long", [-10.0, 0.0, 0.0], [50.0, 0.0, 0.0]);
+    let tilted = line(s, "Tilted", [0.0, 0.0, 0.0], [40.0, 0.0, 0.4]);
+    let whole = 40.0_f64.hypot(0.4);
+    let m = curves(s, &tilted, &long, json!(true));
+    assert_apart(&m, [0.4, 0.2, whole, 0.0]);
+    let at: [f64; 3] = std::array::from_fn(|k| f(&m["measured"]["largest"]["at"][k]));
+    let closest: [f64; 3] = std::array::from_fn(|k| f(&m["measured"]["largest"]["closest"][k]));
+    assert!((at[0] - 40.0).abs() < 1e-6 && (closest[0] - 40.0).abs() < 1e-6 && closest[2].abs() < 1e-9, "{m}");
+    // Nothing further than 0.2 mm counts: the half that is lower.
+    assert_apart(&curves(s, &tilted, &long, json!({"within_mm": 0.2})), [0.2, 0.1, 0.5 * whole, 0.5 * whole]);
+
+    let arc = |s: &mut Session, name: &str, r: f64| {
+        let through = [r * 0.6, r * 0.8, 0.0];
+        wire(s, name, "sketch.arc3d", json!({"start": [r, 0, 0], "through": through, "end": [0, r, 0]}))
+    };
+    let (inner, outer) = (arc(s, "Inner", 10.0), arc(s, "Outer", 10.1));
+    let quarter = std::f64::consts::FRAC_PI_2;
+    assert_apart(&curves(s, &outer, &inner, json!(true)), [0.1, 0.1, 10.1 * quarter, 0.0]);
+    assert_apart(&curves(s, &inner, &outer, json!(true)), [0.1, 0.1, 10.0 * quarter, 0.0]);
+
+    let half = line(s, "Half", [0.0, 0.0, 0.0], [20.0, 0.0, 0.0]);
+    assert_apart(&curves(s, &up, &half, json!(true)), [0.3, 0.3, 20.01, 19.99]);
+    assert_apart(&curves(s, &half, &up, json!(true)), [0.3, 0.3, 20.0, 0.0]);
+    // Without `map` the same numbers, and nothing is shown.
+    run(s, "inspect.compare", json!({"clear": true}));
+    let r = run(s, "inspect.compare", json!({"a": up, "b": half}))["curves"].clone();
+    assert_apart(&r, [0.3, 0.3, 20.01, 19.99]);
+    assert!(r["range_mm"].is_null() && s.analysis.is_none(), "{r}");
+}
+
+/// Edges of bodies compare as sketch curves do, and with them: the top front edges of two boxes
+/// 0.3 mm apart, the same edge against a line, the rim of a cylinder, whole though its record may
+/// hold it in pieces, and the ellipse of a slanted cut. An edge that has moved with its body is
+/// still the one compared.
+#[test]
+fn edges_of_bodies_are_compared_as_curves() {
+    let mut s = Session::default();
+    let s = &mut s;
+    run(s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Low"}));
+    run(s, "solid.box", json!({"length": 40, "width": 30, "height": 10.3, "operation": "new", "body_name": "High"}));
+    let (low, high) = (json!({"edge": [20, 0, 10], "body": "Low"}), json!({"edge": [20, 0, 10.3]}));
+    let m = curves(s, &high, &low, json!(true));
+    assert_apart(&m, [0.3, 0.3, 40.0, 0.0]);
+    assert_eq!((&m["a"]["body"], &m["b"]["body"]), (&json!("High"), &json!("Low")), "{m}");
+    let line = wire(s, "Line", "sketch.line3d", json!({"points": [[0, 0, 11], [40, 0, 11]]}));
+    assert_apart(&curves(s, &low, &line, json!(true)), [1.0, 1.0, 40.0, 0.0]);
+
+    // The edge follows its body: 5 mm up, the point it was picked at lies on no edge any more.
+    curves(s, &high, &low, json!({"range_mm": [0, 10]}));
+    run(s, "solid.move", json!({"bodies": ["High"], "translate": [0, 0, 5]}));
+    let now = s.curves_compared().expect("both edges are there");
+    let now = serde_json::to_value(now).unwrap();
+    assert!((f(&now[0]["edge"][2]) - 15.3).abs() < 1e-9 && now[0]["body"] == "High", "{now}");
+    assert_apart(&curves(s, &now[0], &now[1], json!(true)), [5.3, 5.3, 40.0, 0.0]);
+    let shown = s.curves_kept().expect("measured");
+    assert_eq!(shown.measured.largest.as_ref().map(|l| l.at[2]), Some(15.3));
+
+    run(s, "solid.cylinder", json!({"center": [100, 0, 0], "diameter": 20, "height": 30, "operation": "new", "body_name": "Rod"}));
+    run(s, "solid.cylinder", json!({"center": [100, 0, 30], "diameter": 20.2, "height": 5, "operation": "new", "body_name": "Cap"}));
+    let round = std::f64::consts::TAU * 10.1;
+    assert_apart(
+        &curves(s, &json!({"edge": [110.1, 0, 30], "body": "Cap"}), &json!({"edge": [110, 0, 30], "body": "Rod"}), json!(true)),
+        [0.1, 0.1, round, 0.0],
+    );
+}
+
+/// The colours run along the curve from the range's low end to its high one, as the shader blends
+/// them on a face, and stop where nothing is opposite; the picture has them over the model. View
+/// state only, as for bodies.
+#[test]
+fn a_curve_is_drawn_in_its_colours() {
+    let mut s = Session::default();
+    let s = &mut s;
+    let tilted = wire(s, "Tilted", "sketch.line3d", json!({"points": [[0, 0, 0], [40, 0, 0.4]]}));
+    let half = wire(s, "Half", "sketch.line3d", json!({"points": [[-10, 0, 0], [20, 0, 0]]}));
+    let (doc, undo) = (s.doc.clone(), s.undo.len());
+    let colors = solidcraft_color::AnalysisColors::DEFAULT;
+    assert!(s.compared_curve(&colors).is_empty());
+    curves(s, &tilted, &half, json!({"range_mm": [0, 0.4]}));
+    let lines = s.compared_curve(&colors);
+    let (grey, coloured): (Vec<_>, Vec<_>) = lines.iter().partition(|l| l.color.is_none());
+    assert!(coloured.len() >= 30, "half the range's colours, not a few steps: {}", coloured.len());
+    for line in &coloured {
+        let middle = 0.5 * (line.points[0].x + line.points.last().unwrap().x) / 40.0;
+        let want = colors.ramp(middle as f32);
+        let got = line.color.unwrap();
+        assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.03), "{got:?} is not {want:?} at {middle}");
+    }
+    let grey: Vec<f64> = grey.iter().flat_map(|l| &l.points).map(|p| p.x).collect();
+    let (from, to) = grey.iter().fold((f64::MAX, f64::MIN), |(a, b), x| (a.min(*x), b.max(*x)));
+    assert!((from - 20.01).abs() < 1e-3 && (to - 40.0).abs() < 1e-9, "past the end of the other: {from} to {to}");
+    // Hidden with its sketch, and gone once the colours are turned off.
+    run(s, "view.visibility", json!({"sketch": "Tilted", "visible": false}));
+    assert!(s.compared_curve(&colors).is_empty());
+    run(s, "view.visibility", json!({"sketch": "Tilted", "visible": true}));
+    assert!(!s.compared_curve(&colors).is_empty());
+    assert_eq!(run(s, "inspect.compare", json!({"clear": true})), json!({"map": null}));
+    assert!(s.compared_curve(&colors).is_empty() && s.analysis.is_none());
+    assert!(std::sync::Arc::ptr_eq(&doc, &s.doc) && s.undo.len() == undo);
+}
+
+/// Two edges or sketch curves selected are what a map is of when it names nothing, two bodies go
+/// first; and what cannot be compared is refused with the reason.
+#[test]
+fn curves_are_picked_and_refused() {
+    let mut s = two_boxes();
+    let s = &mut s;
+    let line = wire(s, "Line", "sketch.line3d", json!({"points": [[0, 0, 11], [40, 0, 11]]}));
+    let edge = json!({"edge": [20, 0, 10], "body": "A"});
+    let (sketch, id) = (s.doc.find_feature("Line").expect("the sketch").id, line["curve"].as_str().expect("its id").to_string());
+    let st = s.world_state().unwrap();
+    let (_, index) = solidcraft_kernel::comb_edge_near(&st.body("A").unwrap().body, [20.0, 0.0, 10.0].into()).unwrap().unwrap();
+    s.selection = vec![crate::Sel::Edge { body: "A".into(), index, point: [20.0, 0.0, 10.0].into() }, crate::Sel::ExternalSketchCurve { sketch, id }];
+    let r = run(s, "inspect.compare", json!({"map": {"only": true}}));
+    assert_apart(&r["curves"], [1.0, 1.0, 40.0, 0.0]);
+    // Without `map` nothing changes: the design's only two bodies are compared.
+    assert_eq!(run(s, "inspect.compare", json!({}))["identical"], true);
+    s.selection = ["A", "A (2)"].map(|name| crate::Sel::Body { name: name.into() }).to_vec();
+    assert_eq!(run(s, "inspect.compare", json!({"map": {"only": true}}))["map"]["body"], "A");
+
+    let mut refused = |p: Value, why: &str| {
+        let e = s.execute("inspect.compare", &p).expect_err("refused").to_string();
+        assert!(e.contains(why), "{p}: {e}");
+    };
+    refused(json!({"a": "A", "b": line}), "not one of each");
+    refused(json!({"a": edge}), "give both `a` and `b`");
+    refused(json!({"a": edge, "b": edge}), "two different curves");
+    refused(json!({"a": edge, "b": line, "color": true}), "`color` colours the faces of bodies");
+    refused(json!({"a": edge, "b": {"edge": [20, 0, 200]}}), "`b`: no edge at 20, 0, 200");
+    refused(json!({"a": edge, "b": {"edge": [20, 0, 10], "body": "C"}}), "no body `C`");
+    refused(json!({"a": edge, "b": {"sketch": "Line", "curve": "nope"}}), "has no curve `nope`");
+    refused(json!({"a": edge, "b": {"sketch": "Nope", "curve": "w1"}}), "no sketch `Nope`");
+}
+
 #[test]
 fn a_pocket_is_material_only_the_plain_box_has() {
     // b has a 10 x 8 x 0.5 pocket in its top: 40 mm³ that only a has.

@@ -52,6 +52,10 @@ pub(crate) struct OverhangPlate {
     level: Option<f64>,
 }
 
+/// How wide the curve Compare Bodies colours is drawn, in pixels: over an edge's own line, so that
+/// its colours read.
+pub const COMPARED_CURVE_PX: f64 = 4.0;
+
 impl Session {
     /// The requested surface shading with the current geometry it needs.
     pub fn analysis_mode(&self) -> Option<AnalysisMode> {
@@ -1720,6 +1724,16 @@ fn build_scene(
     for line in s.isocurve_lines(solidcraft_doc::display_quality::current()).iter().flat_map(|lines| lines.iter()) {
         tracked_ok = false;
         sc.lines.push(SceneLine { points: line.points.clone(), color: p.isocurve, alpha: 1.0, width: 1.4, on_top: false, motion_slot: 0 });
+    }
+    // Compare Bodies on two curves: the first in the colours of its distance to the second, over
+    // whatever lies in front of it.
+    for line in s.compared_curve(&p.analysis) {
+        tracked_ok = false;
+        let color = line.color.map_or(p.body, |c| {
+            let [r, g, b] = c.map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8);
+            Rgb(r, g, b)
+        });
+        sc.lines.push(SceneLine { points: line.points, color, alpha: 1.0, width: COMPARED_CURVE_PX, on_top: true, motion_slot: 0 });
     }
     for ss in &st.sketches {
         let active = s.active_sketch == Some(ss.feature);

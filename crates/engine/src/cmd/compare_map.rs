@@ -2,7 +2,8 @@
 //! the largest on each side marked. The distances are the kernel's, from points of one body's
 //! exact faces to the other's exact faces, with their sides
 //! ([`solidcraft_kernel::Body::side_distances`]); nothing here reads a mesh. What the view draws
-//! them on is in [`shown`]. View state only: no geometry changes and no undo step.
+//! them on is in [`shown`], and two edges or sketch curves in place of the bodies in [`curves`].
+//! View state only: no geometry changes and no undo step.
 
 use std::collections::BTreeSet;
 
@@ -13,12 +14,15 @@ use solidcraft_kernel::api::SideDistance;
 use solidcraft_kernel::api::record::Vec3;
 
 use crate::params::bad;
+use crate::schema::compare_curves::{CurveDistances, CurvesReply};
 use crate::schema::compare_map::{DistanceMap, LargestDistance, MapReply, MapSettings, MeasuredMap, NotCompared};
 use crate::{EngineError, Result, Session, SurfaceAnalysis};
 
+mod curves;
 mod shown;
 
-pub use shown::{DistanceJob, DistanceView, ShownDistances};
+pub use curves::{CurvePick, CurveShade, ShownCurves};
+pub use shown::{Asked, DistanceJob, DistanceView, ShownDistances};
 
 pub(super) const COMMAND: &str = "inspect.compare";
 
@@ -28,16 +32,18 @@ const MAX_POINTS: usize = 20_000;
 /// A distance under this (mm) is on neither side: the rounding of a point on the surface.
 const ON_SURFACE: f64 = 1e-6;
 
-/// What a map measures: everything but the colours it is shown in.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct MapAsked {
-    /// The body coloured, by name.
-    pub a: String,
-    /// The body measured to.
-    pub b: String,
+/// What a map measures: everything but the colours it is shown in. Two bodies, by name, or two
+/// curves.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MapAsked<T = String> {
+    /// The body or curve coloured.
+    pub a: T,
+    /// The one measured to.
+    pub b: T,
     /// The farthest `b` counts as opposite (mm), if it has a limit.
     pub within: Option<f64>,
-    /// How far past a free edge of `b` a point still counts as opposite it (mm).
+    /// How far past a free edge of `b`, or an end of a curve, a point still counts as opposite it
+    /// (mm).
     pub tolerance: f64,
     /// How far apart the points are (mm).
     pub spacing: f64,
@@ -56,20 +62,25 @@ fn clears(p: &Value) -> Result<bool> {
     }
 }
 
-/// The reply of a call that looks for no regions: `clear` turns the map off, and `map.only` shows
-/// it alone. `None` for every other call.
+/// The reply of a call that looks for no regions: `clear` turns the map off, `map.only` shows it
+/// alone, and two curves have none. `None` for every other call.
 pub(super) fn alone(s: &mut Session, p: &Value) -> Result<Option<Value>> {
-    let map = if clears(p)? {
+    let reply = if clears(p)? {
         turn_off(s);
-        None
-    } else if settings(p)?.is_some_and(|m| m.only) {
-        let st = s.world_state()?;
-        let (a, b) = super::compare::pair(s, &st, p, COMMAND)?;
-        show(s, p, &a, &b)?
+        serde_json::to_value(MapReply { map: None, param_warnings: Vec::new() })
     } else {
-        return Ok(None);
+        let map = settings(p)?;
+        let st = s.world_state()?;
+        if let Some([a, b]) = curves::picked(s, &st, p, map.is_some())? {
+            serde_json::to_value(CurvesReply { curves: show_curves(s, p, map, a, b)?, param_warnings: Vec::new() })
+        } else if map.is_some_and(|m| m.only) {
+            let (a, b) = super::compare::pair(s, &st, p, COMMAND)?;
+            serde_json::to_value(MapReply { map: show(s, p, &a, &b)?, param_warnings: Vec::new() })
+        } else {
+            return Ok(None);
+        }
     };
-    serde_json::to_value(MapReply { map, param_warnings: Vec::new() }).map(Some).map_err(|e| bad(COMMAND, e.to_string()))
+    reply.map(Some).map_err(|e| bad(COMMAND, e.to_string()))
 }
 
 /// Show the map the parameters `p` ask for, of body `a` against `b`, and say what it shows; `None`
@@ -89,10 +100,51 @@ pub(super) fn show(s: &mut Session, p: &Value, a: &str, b: &str) -> Result<Optio
     }))
 }
 
-/// Turn the colours on for `a` against `b`, with nothing measured yet.
-fn turn_on(s: &mut Session, p: &Value, map: MapSettings, a: &str, b: &str) -> Result<()> {
+/// Measure curve `a` against curve `b`, and with `map` show the distances in the view. As for
+/// bodies, the map is not measured on the window's thread.
+fn show_curves(s: &mut Session, p: &Value, map: Option<MapSettings>, a: CurvePick, b: CurvePick) -> Result<CurveDistances> {
+    if p.get("color").is_some_and(|c| !matches!(c, Value::Null | Value::Bool(false))) {
+        return Err(bad(COMMAND, "`color` colours the faces of bodies: for two curves, `map` shows the distance in the view"));
+    }
+    let named = [&a, &b].map(CurvePick::named);
+    let shown = if let Some(map) = map {
+        turn_on_curves(s, p, map, a, b)?;
+        if crate::on_window_thread() { s.curves_kept() } else { Some(s.measure_curves()?) }
+    } else {
+        let asked = asked(p, None, a, b)?;
+        Some(std::sync::Arc::new(ShownCurves::measure(&*s.world_state()?, std::sync::Arc::new(asked))?))
+    };
+    let [a, b] = named;
+    Ok(CurveDistances {
+        a,
+        b,
+        range_mm: map.and_then(|_| s.distance_range()),
+        within_mm: map.and_then(|m| m.within_mm),
+        measuring: shown.is_none(),
+        measured: shown.map(|m| m.measured.clone()),
+    })
+}
+
+/// What to measure of `a` against `b`, with the settings in `p`.
+fn asked<T>(p: &Value, within: Option<f64>, a: T, b: T) -> Result<MapAsked<T>> {
     let tolerance = super::compare::number(COMMAND, p, "tolerance", 0.01, 0.001..=10.0)?;
     let spacing = super::compare::number(COMMAND, p, "spacing", 0.5, 0.01..=1000.0)?;
+    Ok(MapAsked { a, b, within, tolerance, spacing })
+}
+
+/// Turn the colours on for curve `a` against curve `b`, with nothing measured yet.
+fn turn_on_curves(s: &mut Session, p: &Value, map: MapSettings, a: CurvePick, b: CurvePick) -> Result<()> {
+    let asked = asked(p, map.within_mm, a, b)?;
+    let st = s.world_state()?;
+    asked.a.check(&st)?;
+    asked.b.check(&st)?;
+    colour(s, Asked::Curves(asked.into()), map);
+    Ok(())
+}
+
+/// Turn the colours on for body `a` against body `b`, with nothing measured yet.
+fn turn_on(s: &mut Session, p: &Value, map: MapSettings, a: &str, b: &str) -> Result<()> {
+    let asked = asked(p, map.within_mm, a.to_string(), b.to_string())?;
     let st = s.world_state()?;
     for name in [a, b] {
         let body = st.body(name).ok_or_else(|| bad(COMMAND, format!("no body `{name}`")))?;
@@ -100,13 +152,18 @@ fn turn_on(s: &mut Session, p: &Value, map: MapSettings, a: &str, b: &str) -> Re
             return Err(bad(COMMAND, format!("`map` measures between exact faces, and `{name}` is a mesh body, which has none")));
         }
     }
-    s.distances.ask(MapAsked { a: a.to_string(), b: b.to_string(), within: map.within_mm, tolerance, spacing });
+    colour(s, Asked::Bodies(asked.into()), map);
+    Ok(())
+}
+
+/// Colour the view by what `asked` measures.
+fn colour(s: &mut Session, asked: Asked, map: MapSettings) {
+    s.distances.ask(asked);
     let analysis = SurfaceAnalysis::Distance { range: map.range_mm };
     s.analysis = Some(analysis);
     s.analyses_off(Some(analysis.command()));
     s.status_analysis_changed(Some(crate::status_items::StatusId::SurfaceAnalysis));
     s.refresh_display();
-    Ok(())
 }
 
 /// Turn the colours off, if they are on: another analysis stays as it is.
@@ -128,19 +185,24 @@ impl Session {
         }
         let Ok(Some(map)) = settings(params) else { return };
         let Ok(st) = self.world_state() else { return };
-        if let Ok((a, b)) = super::compare::pair(self, &st, params, COMMAND) {
-            // Refused here is refused on the copy, with the reason.
-            let _ = turn_on(self, params, map, &a, &b);
-        }
+        // Refused here is refused on the copy, with the reason.
+        let _ = match curves::picked(self, &st, params, true) {
+            Ok(Some([a, b])) => turn_on_curves(self, params, map, a, b),
+            Ok(None) => super::compare::pair(self, &st, params, COMMAND).and_then(|(a, b)| turn_on(self, params, map, &a, &b)),
+            Err(e) => Err(e),
+        };
     }
 
     /// The distances the colours run between (mm): those asked for, else as far as the largest
-    /// distance measured, the same both ways. `None` while no map is on, or a fitted one is still
-    /// being measured.
+    /// distance measured, the same both ways for bodies and from zero for curves. `None` while no
+    /// map is on, or a fitted one is still being measured.
     #[must_use]
     pub fn distance_range(&self) -> Option<[f64; 2]> {
         let Some(SurfaceAnalysis::Distance { range }) = self.analysis else { return None };
-        range.or_else(|| self.distances_kept().map(|m| fitted(&m)))
+        range.or_else(|| self.distances_kept().map(|m| fitted(&m))).or_else(|| {
+            let m = self.curves_kept()?;
+            Some([0.0, m.measured.largest.as_ref().map_or(0.0, |l| l.distance_mm).max(m.asked.tolerance)])
+        })
     }
 }
 

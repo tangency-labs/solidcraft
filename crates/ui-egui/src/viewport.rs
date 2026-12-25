@@ -1590,6 +1590,11 @@ fn base_scene_key_with_names(
         (&asked.a, &asked.b, app.session.distances_generation()).hash(&mut h);
         app.session.distances_kept().map(|m| std::sync::Arc::as_ptr(&m) as usize).hash(&mut h);
     }
+    // Of two curves the first is drawn in the colours themselves, so its range draws it again.
+    if app.session.compared_curve_visible() {
+        app.session.curves_kept().map(|m| std::sync::Arc::as_ptr(&m) as usize).hash(&mut h);
+        app.session.distance_range().map(|range| range.map(f64::to_bits)).hash(&mut h);
+    }
     // So are the faces Isocurve Analysis shows (their curves follow the bodies, hashed above).
     for pick in &app.session.isocurves {
         pick.body.hash(&mut h);
@@ -4505,6 +4510,7 @@ fn build_scene_published(app: &SolveApp) -> (GpuScene, PublishedBlocks) {
     section_outlines(&mut sc, app, &st);
     continuity_seams(&mut sc, app);
     isocurves(&mut sc, app);
+    compared_curve(&mut sc, app);
     control_nets(&mut sc, app);
     crate::edit_in_place::draw_context(app, &mut sc);
     let mut block_of = std::collections::HashMap::with_capacity(sc.blocks.len() * 8);
@@ -4586,6 +4592,20 @@ fn isocurves(sc: &mut GpuScene, app: &SolveApp) {
                 if let (Some(a), Some(b)) = (w.first(), w.get(1)) {
                     sc.line(a.to_f32(), b.to_f32(), col, 1.4, false);
                 }
+            }
+        }
+    }
+}
+
+/// Compare Bodies on two curves: the first in the colours of its distance to the second, over
+/// whatever lies in front of it.
+fn compared_curve(sc: &mut GpuScene, app: &SolveApp) {
+    let t = Tokens::get();
+    for line in app.session.compared_curve(&t.analysis) {
+        let col = sc.color(c4(line.color.map_or(t.body, solidcraft_theme::srgb)));
+        for w in line.points.windows(2) {
+            if let [a, b] = w {
+                sc.line(a.to_f32(), b.to_f32(), col, solidcraft_engine::view::COMPARED_CURVE_PX as f32, true);
             }
         }
     }
