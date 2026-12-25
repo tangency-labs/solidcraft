@@ -786,7 +786,9 @@ pub(crate) fn uv_domain_from_uv_trim_curves_keeping(
 
             // convert 3d Extent to 2d
             let uv_crv_box = Extent2d::from_extent3d(&uv_box);
-            boxes.push(uv_crv_box);
+            if kept.is_some() {
+                boxes.push(uv_crv_box);
+            }
 
             // get union of Edgeuse UVTrimCurve BoundingBoxes
             face_domain = if ii == 0 && jj == 0 {
