@@ -4160,7 +4160,7 @@ fn make_other_faces(
                     .collect();
                 let mate = intersector.edge_mate(e);
                 let faces = match mate {
-                    Some(m) => edge::faces(primary, m, None)?,
+                    Some(m) => edge::faces(primary, m, None).unwrap_or_default(),
                     None => Vec::new(),
                 };
                 edges.push((e, mate, faces, ends));
