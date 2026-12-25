@@ -123,6 +123,49 @@ fn a_ruled_strip_with_moved_handles_on_an_offset_saved_by_0_70_0_rebuilds() {
     }
 }
 
+/// #40675: `ruled-strips-on-a-wave-0.72.0.sc` was saved by the 0.72.0 release CLI: the spline
+/// through (0, 2.99), (15.733, 3.45), (31.467, -1.16) and (47.2, 2.75) extruded 20.62 (`P`), and
+/// three `surface.ruled` strips 0.5 wide at 70 degrees off its top edge: `Plain`, which came out
+/// 71.502 mm² there, `Six` and `Eight`, with 6 and 8 handles (`far`) on the line from (0, 1, 24) to
+/// (47.2, 1, 24), the two numbers 0.72.0 takes for that edge.
+///
+/// Rebuilt, `Plain` is the strip asked for: 0.5 times the edge's 48.627, more or less
+/// 0.5² / 2 · cos 70° times the edge's turn from end to end, less than a right angle: within
+/// 0.07 of 24.314 mm². `Six` and `Eight` still find their handles and keep their area.
+#[test]
+fn ruled_strips_saved_by_0_72_0_are_as_wide_as_asked_and_keep_their_handles() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/ruled-strips-on-a-wave-0.72.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let r = run(&mut s, "timeline.compute_all", json!({}));
+    assert_eq!(r["errors"], json!(0), "{r}");
+    let r = run(&mut s, "inspect.measure", json!({}));
+    let area = |name: &str| {
+        let strip = r["bodies"].as_array().and_then(|b| b.iter().find(|b| b["name"] == name));
+        strip.and_then(|b| b["area_mm2"].as_f64()).unwrap_or_else(|| panic!("no {name}: {r}"))
+    };
+    assert!((area("Plain") - 0.5 * 48.627).abs() < 0.07, "{} mm²", area("Plain"));
+    for name in ["Six", "Eight"] {
+        assert!((area(name) - 160.962_689).abs() < 1e-4, "{name}: {} mm²", area(name));
+    }
+}
+
+/// #40675: a flat strip 7 wide inside a spline bent like a U with a narrow neck. Its rulings don't
+/// cross, but its far edge would cross itself at the neck. The strip keeps the smoother far edge it
+/// always had: one face whose boundary crosses nothing.
+#[test]
+fn a_ruled_strip_that_would_cross_itself_keeps_a_smoother_far_edge() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "K"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 30], [6, 15], [2, 2], [15, -8], [28, 2], [24, 15], [30, 30]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "K", "curves": ["s1"], "distance": 20, "body_name": "U"}));
+    run(&mut s, "surface.ruled", json!({"body": "U", "edges": [[15, -8, 20]], "distance": 7, "flip": true, "body_name": "Lip"}));
+    let st = s.world_state().unwrap();
+    let lip = &st.body("Lip").unwrap().body;
+    assert_eq!((lip.face_count(), lip.crossed_face_loops().unwrap()), (1, 0));
+}
+
 /// An inner point moved: the edited net is the old one with that point displaced and every other
 /// point (each side's row with it) where it was, one face as before, and undo takes it back.
 #[test]
