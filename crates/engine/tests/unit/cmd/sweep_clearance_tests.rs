@@ -661,6 +661,24 @@ fn the_range_of_a_gap_measured_on_triangles_holds_the_true_one() {
     assert_eq!((&p["exact"], &p["certain"], stretches(p).len()), (&json!(false), &json!(true), 0), "{p}");
 }
 
+/// A rail stands 0.9995 mm beside the sleeve (x up to 10), nearer than the bar is to the wall of
+/// the bore: 1 mm, though its triangles measure less than the rail's gap. The boxes of the sleeve
+/// and the bar meet, so that pair is the first measured; what it measured must not leave the
+/// nearer rail out.
+#[test]
+fn a_nearer_pair_is_not_left_out_for_a_gap_measured_on_triangles() {
+    let (mut s, bar, o) = bar_in_a_bore("bore-beside-a-rail");
+    run(&mut s, "component.create", json!({"name": "Rails"}));
+    run(&mut s, "solid.box", json!({"length": 2, "width": 20, "height": 10, "corner": [10.9995, -10, -2], "body_name": "Rail"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let r = run(&mut s, SWEEP, json!({"occurrence": o, "direction": [0, 0, 1], "from": 0, "to": 1, "step": 1, "gap_tolerance": 0.1}));
+    let measured = f(&pair(&r, "Sleeve", &bar)["min_clearance"]);
+    assert!(measured < 0.9995 - 1e-4, "the triangles measure less than the rail's gap: {r}");
+    let p = pair(&r, "Sleeve", "Rail");
+    assert!((f(&p["min_clearance"]) - 0.9995).abs() < 1e-6, "{p}");
+    assert_eq!((&p["certain"], p.get("exact")), (&json!(true), None), "{p}");
+}
+
 /// The bar is 1 mm from the wall of the bore all the way, the triangles measure up to 0.029 mm (the
 /// sleeve's display tolerance: its diagonal of 28.6 mm / 1000) less. Asked for 1 mm, they do not
 /// tell that it is not too close, and the reply says so; for 0.5 or 1.5 mm they do.

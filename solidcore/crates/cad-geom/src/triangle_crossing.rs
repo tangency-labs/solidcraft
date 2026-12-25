@@ -29,6 +29,14 @@ impl TriangleCrossing {
     pub fn behind(&self, depth: f64) -> Vec3 {
         self.middle + self.inward * depth
     }
+
+    /// The point beside the middle that lies behind the faces of both bodies there: deeper than
+    /// the triangles of either stand `off` them, and than what either is `known` to besides.
+    #[must_use]
+    pub fn behind_faces(&self, off: [f64; 2], known: [f64; 2]) -> Vec3 {
+        let ([off_a, off_b], [known_a, known_b]) = (off, known);
+        self.behind((off_a + known_a).max(off_b + known_b))
+    }
 }
 
 /// The stretch in which `a` and `b` cross. `None` where neither goes through the other, where they
@@ -98,6 +106,9 @@ mod tests {
                 c.behind(1.0).dist(Vec3::new(1.0, 2.0, -1.0)) < 1e-12,
                 "{c:?}"
             );
+            // The deeper of 0.25 + 0.125 and 0.5 + 0.25.
+            let p = c.behind_faces([0.25, 0.5], [0.125, 0.25]);
+            assert!(p.dist(Vec3::new(1.25, 2.0, -0.75)) < 1e-12, "{p:?}");
         }
         // Turned over, the floor has its other side behind it.
         let ceiling = [floor[0], floor[2], floor[1]];

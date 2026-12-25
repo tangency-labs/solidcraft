@@ -203,7 +203,7 @@ struct Gap {
     /// pair) first.
     near: Option<[Vec3; 2]>,
     /// The true distance may be this much more or less: how far the triangles stand off the faces
-    /// where it was measured on them.
+    /// where it was measured on them. Infinite where that is not known.
     off: f64,
     /// Measured on the exact faces and edges.
     exact: bool,
@@ -250,8 +250,6 @@ fn measure(t: &mut Session, pairs: &[(String, String)]) -> Result<HashMap<(Strin
         let c = v?.as_array()?;
         Some(Vec3::new(c.first()?.as_f64()?, c.get(1)?.as_f64()?, c.get(2)?.as_f64()?))
     };
-    // How far a body's triangles stand off its faces.
-    let chord = |name: &str| t.world_state().ok().and_then(|w| w.body(name).map(|b| b.display_tol())).unwrap_or(f64::INFINITY);
     for o in reply.get("overlaps").and_then(Value::as_array).into_iter().flatten() {
         seen.insert(key(&text(o, "a"), &text(o, "b")), Seen::Overlap);
     }
@@ -261,7 +259,8 @@ fn measure(t: &mut Session, pairs: &[(String, String)]) -> Result<HashMap<(Strin
             // The row's points are on `a` and on `b` as it names them; kept in the order of the key.
             let near = point(n.get("from")).zip(point(n.get("to"))).map(|(p, q)| if a <= b { [p, q] } else { [q, p] });
             let exact = n.get("exact").and_then(Value::as_bool) != Some(false);
-            let off = if exact { 0.0 } else { chord(&a) + chord(&b) };
+            // The reply does not say how far the display triangles stand off the faces.
+            let off = if exact { 0.0 } else { f64::INFINITY };
             seen.entry(key(&a, &b)).or_insert(Seen::Gap(Gap { distance, near, off, exact }));
         }
     }

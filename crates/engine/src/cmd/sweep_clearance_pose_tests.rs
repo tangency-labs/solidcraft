@@ -75,6 +75,33 @@ fn measurements_that_run_out_in_a_stretch_too_close_leave_it_open() {
     assert_eq!((&r["certain"], &r["pairs"][0]["too_close"]), (&json!(true), &json!([[12.0, 28.0]])), "with enough of them: {r}");
 }
 
+/// How far triangles asked for 0.01 mm stand off the faces is what the mesher reports: that, or
+/// the 0.04 mm it reached on a face or an edge it could not bring nearer. Where the report does
+/// not say how far, it is not known, and the body is not measured.
+#[test]
+fn triangles_stand_off_the_faces_by_what_the_mesher_reports() {
+    use solidcraft_kernel::api::mesh_export::{Cap, CappedEdge, EdgeCap, OverTolerance, RefusedFace};
+    let of = |report: solidcraft_kernel::PlanStats| between::stands_off(&report, 0.01);
+    let whole = solidcraft_kernel::PlanStats { planar: 6, ..Default::default() };
+    assert_eq!(of(whole.clone()), Some(0.01));
+    let face = |sag: f64, unmeasured: usize| OverTolerance { face: 1, sag, unmeasured, tol: 0.01, within: sag <= 0.01, caps: vec![Cap::Refine] };
+    let faces = |list: &[OverTolerance]| solidcraft_kernel::PlanStats { over_tolerance: list.to_vec(), ..whole.clone() };
+    assert_eq!(of(faces(&[face(0.04, 0), face(0.002, 0)])), Some(0.04));
+    assert_eq!(of(faces(&[face(0.002, 0)])), Some(0.01));
+    assert_eq!(of(faces(&[face(0.04, 0), face(0.002, 3)])), None, "three places have no point of the surface");
+    assert_eq!(of(faces(&[face(f64::NAN, 0)])), None);
+    // An edge's chords are measured in a few places: within the tolerance they are as any edge's,
+    // past it they may lie farther off in between.
+    let edge = |sag: f64| CappedEdge { edge: 2, cap: EdgeCap::Nodes, sag, excess: 4.0, tol: 0.01, within: sag <= 0.01 };
+    let edges = |sag: f64| solidcraft_kernel::PlanStats { edges_capped: vec![edge(sag)], ..whole.clone() };
+    assert_eq!(of(edges(0.004)), Some(0.01));
+    assert_eq!(of(edges(0.04)), None);
+    // A face left out, and one filled in off its surface.
+    let refused = || vec![RefusedFace { face: 3, reason: "its loops cross".into() }];
+    assert_eq!(of(solidcraft_kernel::PlanStats { unmeshed: refused(), ..whole.clone() }), None);
+    assert_eq!(of(solidcraft_kernel::PlanStats { lenient: refused(), ..whole.clone() }), None);
+}
+
 /// Stopped at any point, a sweep followed between its positions is refused whole and leaves the
 /// design as it was.
 #[test]

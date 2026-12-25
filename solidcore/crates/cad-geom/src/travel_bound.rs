@@ -47,6 +47,29 @@ pub fn gap_ceiling(start: f64, end: f64, travel: f64) -> f64 {
         .min(end + travel)
 }
 
+/// How far the points of one body go past another on the way from the position `from` to `to`, at
+/// most, where they go at most `rate` for each unit of it ([`slide_apart`]). The same either way.
+#[must_use]
+pub fn travel_between(rate: f64, from: f64, to: f64) -> f64 {
+    rate * (to - from).abs()
+}
+
+/// The most the gap of two shapes differs from the gap of the bodies they stand for, where the
+/// one is nowhere more than `a` off its body and the other nowhere more than `b`. Each end of the
+/// shortest way between the shapes has a point of its body that near, and the other way round, so
+/// either gap is at most the other and the two put together.
+#[must_use]
+pub fn gap_error(a: f64, b: f64) -> f64 {
+    a + b
+}
+
+/// The least and the most a gap can be that was measured as `gap` and is known to `error`
+/// ([`gap_error`]). The least is below 0 where the bodies may pass into each other by that much.
+#[must_use]
+pub fn gap_range(gap: f64, error: f64) -> [f64; 2] {
+    [gap - error, gap + error]
+}
+
 /// The most any point of the box `b` is moved apart by the two maps `m` and `n`: how far the one
 /// is from the other over that box. The difference of two affine maps is affine, and the length
 /// of an affine map's value is convex, so it is greatest at a corner. 0 for an empty box.
@@ -225,6 +248,32 @@ mod tests {
         // Two lower bounds further apart than the travel: the 1 is too low, 9 - 2 holds.
         assert_eq!(gap_floor(1.0, 9.0, 2.0), 7.0);
         assert_eq!(gap_ceiling(1.0, 9.0, 2.0), 3.0);
+    }
+
+    /// Half a unit's travel for each unit of the way, over the 6 from 1 to 7 or back: 3.
+    #[test]
+    fn a_way_is_as_long_back_as_forth() {
+        assert_eq!(travel_between(0.5, 1.0, 7.0), 3.0);
+        assert_eq!(travel_between(0.5, 7.0, 1.0), 3.0);
+        assert_eq!(travel_between(0.0, 1.0, 7.0), 0.0);
+    }
+
+    /// A bore of radius 5 and a round bar of radius 3 in it, 2 apart, measured on squares with
+    /// their corners on the circles: the bore's come nearer the axis by up to 5·(1 - √½) = 1.464
+    /// and the bar's by 3·(1 - √½) = 0.879. Turned the same way they are 5·√½ - 3·√½ = 1.414
+    /// apart (their sides), and with the bar's corner on the bore's side 5·√½ - 3 = 0.536. The true
+    /// 2 lies in the range of each. What is measured as nothing may be apart by all of the error.
+    #[test]
+    fn the_range_of_a_gap_measured_on_shapes_beside_the_bodies() {
+        let half = 0.5_f64.sqrt();
+        let error = gap_error(5.0 * (1.0 - half), 3.0 * (1.0 - half));
+        assert!((error - 8.0 * (1.0 - half)).abs() < 1e-12);
+        for measured in [2.0 * half, 5.0 * half - 3.0] {
+            let [least, most] = gap_range(measured, error);
+            assert!(least < 2.0 && 2.0 < most, "{measured}: {least} to {most}");
+        }
+        assert_eq!(gap_range(3.0, 0.5), [2.5, 3.5]);
+        assert_eq!(gap_range(0.0, 0.25), [-0.25, 0.25]);
     }
 
     /// Two moves are as far apart as at the worst corner: 3-4-5 for two shifts, and for a quarter
