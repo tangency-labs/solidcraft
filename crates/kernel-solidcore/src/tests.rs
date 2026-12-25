@@ -3555,6 +3555,36 @@ fn a_coil_a_hair_through_a_rods_wall_joins_to_it_and_one_outside_is_never_lost()
     }
 }
 
+/// Issue #21194: a cylinder cut 0.000014 to 0.000019 mm deep into the top of a block, which is
+/// then hollowed, open below or open at the top. The cut and the shell build, and hold what they
+/// hold by hand: the block, and the block less its inset by the wall of 0.8 on every closed side.
+/// The groove's own volume, two thirds of its depth times its width of 0.03 times the 65 it is
+/// long, is under 0.00003. With the groove kept in the cut, the first shell was refused, the
+/// second came apart in two bodies and the third left half of the top closed.
+#[test]
+fn a_block_cut_a_hair_deep_by_a_cylinder_is_hollowed_as_a_whole_block() {
+    // the block; the cylinder's base, radius and length; where the shell is open
+    for (block, base, radius, length, open) in [
+        ([65.7, 40.0, 25.2], [4.0, 10.7, 30.179985869886554], 4.98, 56.7, [32.85, 20.37, 0.0]),
+        ([61.7, 34.67, 10.4], [4.0, 20.1, 15.399980931116223], 5.0, 52.7, [0.6, 0.6, 10.4]),
+        ([65.25, 38.0, 27.0], [-4.0, 20.1, 29.699986714070604], 2.7, 73.25, [0.6, 0.6, 27.0]),
+    ] {
+        let at = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+        let holds = |body: &Body, want: f64, what: &str| {
+            crate::validation::check_kept(body).unwrap_or_else(|e| panic!("{block:?}, {what}: {e}"));
+            let m = measure(body).unwrap();
+            assert_eq!(m.shells, 1, "{block:?}, {what}");
+            assert!((m.volume - want).abs() < 1e-3, "{block:?}, {what}: {} not {want}", m.volume);
+        };
+        let [x, y, z] = block;
+        let cutter = cylinder(at(base), Vec3::X, radius, length).unwrap();
+        let cut = boolean(&box_solid(Vec3::ZERO, at(block)).unwrap(), &cutter, BoolOp::Cut).unwrap().unwrap();
+        holds(&cut, x * y * z, "the cut");
+        let hollow = shell(&cut, &[at(open)], 0.8).unwrap_or_else(|e| panic!("{block:?}: {e}"));
+        holds(&hollow, x * y * z - (x - 1.6) * (y - 1.6) * (z - 0.8), "the shell");
+    }
+}
+
 /// Issue #23809: a coil whose section has an edge on the axis (a 4 x 2 rectangle from the axis
 /// out, pitch 8, 3 turns) was refused with "SMLib failed (status 1001)". It builds, its walls
 /// meeting along the axis, with Pappus' volume `2 pi * 3 * 8 * 2 = 96 pi` (the geometry is
