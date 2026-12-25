@@ -8675,6 +8675,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // (no joint that moves, or no key yet), so no refusal with Create Issue comes up (#36349).
         // Enter never runs OK here ([`enter_applies`]).
         Kind::Motion(k) => crate::dialogs_motion::ready(app, k),
+        // OK waits for the click that places the text: the hint already asks for it, and it is
+        // no failure to report (#39530).
+        Kind::ModelGdt(k) => !k.placing(&d.inputs),
         Kind::StepExport { .. } => crate::toolbar::FileAction::Export("step").enabled(app),
         Kind::Split { trim: true, .. } => apply_commands(app, &d).is_ok() && app.preview.error.is_none(),
         // OK waits for values the engine takes; the drawing says why it does not.
@@ -9011,7 +9014,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let canvas_enter = enter_free
         && ctx
             .memory(|m| m.had_focus_last_frame(egui::Id::unique("sc_canvas_value")) || m.had_focus_last_frame(egui::Id::unique("sc_canvas_value2")));
-    let enter_applies = enter_applies(&d);
+    // Enter waits with the greyed OK for the place (#39530).
+    let enter_applies = enter_applies(&d) && !matches!(&d.kind, Kind::ModelGdt(k) if k.placing(&d.inputs));
     let report_active = app.issue_report.draft.is_some();
     let confirm = std::mem::take(&mut d.confirm);
     // A bare Enter in sketch Mirror goes on to the empty line field first (#24829).

@@ -2113,6 +2113,10 @@ fn pass_on(
         if in_looser_try() {
             s.set_tolerance_factor(LOOSER);
         }
+        // read as the corners are made
+        if wall_rolls() == WallRolls::Withheld {
+            s.withhold_rolls_past_walls();
+        }
         // read as the chamfers are prepared
         s.set_chamfers_as_before(CHAMFERS_AS_BEFORE.with(std::cell::Cell::get));
         // read as the corners are made
@@ -2171,6 +2175,9 @@ fn pass_on(
         let mut step = prepared
             .and_then(|()| s.create_corners(k, None))
             .map(|()| Ok(Vec::new()));
+        if s.rolled_past_a_wall() {
+            note_wall_roll();
+        }
         // a swept turn the corners step refused, with the kernel's reason
         let pass_has_swept =
             p.turn == Turn::Swept || p.edge_turns.iter().any(|(_, et)| et.has_swept());
@@ -4647,6 +4654,78 @@ fn with_seam_split<T>(state: SeamSplit, run: impl FnOnce() -> T) -> (T, SeamSpli
     (made, left)
 }
 
+/// Whether this thread's sessions may roll a round past the end of the wall beside it
+/// ([`FilletSession::withhold_rolls_past_walls`], [`or_refused_at_the_wall`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WallRolls {
+    /// Outside [`or_refused_at_the_wall`]: they may.
+    Outside,
+    /// The first try: they may; `true` once one has.
+    Watching(bool),
+    /// The second try: none may.
+    Withheld,
+}
+
+thread_local! {
+    static WALL_ROLLS: std::cell::Cell<WallRolls> =
+        const { std::cell::Cell::new(WallRolls::Outside) };
+}
+
+fn wall_rolls() -> WallRolls {
+    WALL_ROLLS
+        .try_with(std::cell::Cell::get)
+        .unwrap_or(WallRolls::Outside)
+}
+
+/// Notes that a session of this try rolled a round past the end of its wall.
+fn note_wall_roll() {
+    if wall_rolls() == WallRolls::Watching(false) {
+        let _ = WALL_ROLLS.try_with(|c| c.set(WallRolls::Watching(true)));
+    }
+}
+
+/// `run` with the state `state`, put back as it was afterwards; the state `run` left.
+fn with_wall_rolls<T>(state: WallRolls, run: impl FnOnce() -> T) -> (T, WallRolls) {
+    let was = WALL_ROLLS
+        .try_with(|c| c.replace(state))
+        .unwrap_or(WallRolls::Outside);
+    let made = run();
+    let left = WALL_ROLLS
+        .try_with(|c| c.replace(was))
+        .unwrap_or(WallRolls::Outside);
+    (made, left)
+}
+
+/// (SolidCraft #37515) `run`, a whole blend; where it fails after a round rolled past the end
+/// of its wall, `run` again with none doing so, and that result: a blend the roll cannot build
+/// is refused as it is without the roll, as too large with the size that fits where that is why.
+/// A later step than the roll's own proposal can fail (the corners' edges, the trim, the last
+/// check), and the refusal is only known by building without the roll, so the whole blend is run
+/// again: one blend more for such a failure, none otherwise. A blend inside a blend is part of
+/// its try.
+fn or_refused_at_the_wall<T>(run: impl Fn() -> Result<T>) -> Result<T> {
+    if wall_rolls() != WallRolls::Outside {
+        return run();
+    }
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    match with_wall_rolls(WallRolls::Watching(false), &run) {
+        (Err(e), WallRolls::Watching(true))
+            if !matches!(
+                e,
+                Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+            ) =>
+        {
+            crate::session::note_back(note);
+            crate::session::failure_back(failed);
+            with_wall_rolls(WallRolls::Withheld, || {
+                crate::attempts::run("ops.blend.without_wall_rolls", &run)
+            })
+            .0
+        }
+        (made, _) => made,
+    }
+}
+
 /// Which try at a blend this thread is in ([`or_at_a_looser_tolerance`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ToleranceTry {
@@ -4713,7 +4792,15 @@ fn apart_at_a_corner(e: &Error) -> bool {
 /// the rim of a thickened loft split along its sides, by 8.3e-5 mm where 7.4e-5 mm is allowed.
 /// Only a refused blend comes to it, its result passes the checks every blend's does, and where
 /// it does not build the first refusal stands. A blend inside a blend is part of its try.
+///
+/// A failure after a round rolled past the end of its wall is refused as without that roll, both
+/// tries included ([`or_refused_at_the_wall`]).
 fn or_at_a_looser_tolerance<T>(run: impl Fn() -> Result<T>) -> Result<T> {
+    or_refused_at_the_wall(|| tight_then_looser(&run))
+}
+
+/// The two tries of [`or_at_a_looser_tolerance`].
+fn tight_then_looser<T>(run: impl Fn() -> Result<T>) -> Result<T> {
     if tolerance_try() != ToleranceTry::Outside {
         return run();
     }
@@ -11719,9 +11806,11 @@ fn chamfer_sides_impl(
     in_turn: InTurn,
 ) -> Result<()> {
     let equal = matches!(second, ChamferSecond::Distance(d) if d == distance);
-    match chamfer_sides_by_executives(
-        body, order, edges, along, distance, second, contract, in_turn,
-    ) {
+    match or_refused_at_the_wall(|| {
+        chamfer_sides_by_executives(
+            body, order, edges, along, distance, second, contract, in_turn,
+        )
+    }) {
         Err(refused) if equal && in_turn == InTurn::No => {
             let each = vec![distance; edges.len()];
             cut_where_refused(body, order, edges, &each, contract, None, refused).map(|_| ())

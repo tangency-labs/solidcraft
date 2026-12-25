@@ -901,8 +901,9 @@ past the plane's new place (`offset_faces/holes.rs`). Only a plain hole (one cyl
 an axis along the plane's normal, one flat floor) and only after the move as it stands refuses;
 that failing too, the first refusal stands.
 
-**Drafts** (`offset/draft.rs`, `draft_surface`): a plane parallel to the pull turns about its
-line on the neutral plane until it makes the draft angle with the pull; a cone or cylinder about the
+**Drafts** (`offset/draft.rs`, `draft_surface`): a plane not square to the pull turns about its
+line on the neutral plane until its angle with the pull is its own lean plus the draft angle (a
+side parallel to the pull ends at the draft angle); a cone or cylinder about the
 pull moves each control point radially, keeping its parameters. The hinge, the lean and a cone's
 sense are proved in rounded interval arithmetic or refused (`DraftRefusal`). The result is a plane
 or cone with a `DraftDefinition` (bound 0, re-certified by `lies_on`), applied by the local

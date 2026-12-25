@@ -636,7 +636,7 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
     s.doc = snap.doc;
     if is_model_step {
         let before_model = s.model.state();
-        s.remap_control_nets(&old_s_doc, &before_model, &explicit_renames);
+        s.remap_inspection_bodies(&old_s_doc, &before_model, &explicit_renames);
     }
     s.active_sketch = snap.active_sketch;
     s.sketching_view = snap.sketching_view;
@@ -2614,7 +2614,7 @@ fn picks_past_marker(cmd: &str, name: &str, what: &str) -> EngineError {
 
 /// A copy of the design with the history marker just before the feature `id`, where it is further
 /// back: what `id` is made on can be read there. `None` where the design itself has it.
-pub(super) fn built_to(s: &Session, id: u64) -> Option<Session> {
+pub(crate) fn built_to(s: &Session, id: u64) -> Option<Session> {
     let at = s.doc.feature_index(id)?;
     if s.doc.marker.is_none_or(|marker| marker >= at) {
         return None;
