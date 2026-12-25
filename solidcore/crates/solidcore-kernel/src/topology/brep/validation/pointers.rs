@@ -28,7 +28,7 @@
 use super::spatial::SpatialIndex;
 use super::{invalid, required, Object, Reports};
 use crate::curve::curve::{Curve, CurveKind};
-use crate::error::{EntityRef, Result};
+use crate::error::{ignored, EntityRef, Result};
 use crate::geom::assert_array::{AssertArray, AssertReport, ReportSpec};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
@@ -1310,7 +1310,7 @@ fn vertex_neighbourhood_edges(k: &Kernel, b: &Brep, v: VertexId) -> Result<Verte
         let Some(curve) = data.curve.as_ref() else {
             continue;
         };
-        let bbox = exclusion_probe(crate::query::edge::calculate_bounding_box(
+        let bbox = ignored(crate::query::edge::calculate_bounding_box(
             k,
             b,
             e,
@@ -1347,16 +1347,6 @@ fn vertex_neighbourhood_edges(k: &Kernel, b: &Brep, v: VertexId) -> Result<Verte
         edges: local,
         anchors,
     })
-}
-
-/// An unsuccessful geometric query cannot prove clearance. Keep operational
-/// cancellation and unavailable implementation errors distinct from a finding.
-fn exclusion_probe<T>(result: Result<T>) -> Result<Option<T>> {
-    match result {
-        Ok(value) => Ok(Some(value)),
-        Err(error) if error.is_unported_or_cancelled() => Err(error),
-        Err(_) => Ok(None),
-    }
 }
 
 /// A geometric refusal remains a normal numbered pointer report. In particular,
@@ -1507,7 +1497,7 @@ fn surface_cell_hull(
                 }
             })
         }
-        _ => exclusion_probe(surface.certified_hull(k, cell))?.flatten(),
+        _ => ignored(surface.certified_hull(k, cell))?.flatten(),
     }
     .filter(|(rows, slack)| {
         let columns = rows.first().map_or(0, Vec::len);
@@ -1563,7 +1553,7 @@ fn surface_clears(
         box_distance(&bounds, point) >= radius
     };
     let Some(whole) =
-        exclusion_probe(surface.calculate_bounding_box(k, domain, [true, false, false], true))?
+        ignored(surface.calculate_bounding_box(k, domain, [true, false, false], true))?
             .and_then(|boxes| boxes.normal_box)
             .filter(Extent3d::is_defined)
     else {
@@ -1620,8 +1610,7 @@ pub(crate) fn curve_clears(
         }
         asked += 1;
         // only a box that bounds the curve proves anything: a sampled one counts as reaching
-        let Some(mut cell_box) = exclusion_probe(curve.certified_bounding_box(k, &cell))?.flatten()
-        else {
+        let Some(mut cell_box) = ignored(curve.certified_bounding_box(k, &cell))?.flatten() else {
             return Ok(false);
         };
         cell_box.expand_absolute(zone);
@@ -1738,20 +1727,15 @@ impl Obstacle<'_> {
                     }
                 } else {
                     (
-                        exclusion_probe(surface.calculate_bounding_box(
-                            k,
-                            c,
-                            [true, false, false],
-                            true,
-                        ))?
-                        .and_then(|boxes| boxes.normal_box),
+                        ignored(surface.calculate_bounding_box(k, c, [true, false, false], true))?
+                            .and_then(|boxes| boxes.normal_box),
                         None,
                         *zone,
                     )
                 }
             }
             (Self::Edge { curve, zone, .. }, Cell::Curve(c)) => (
-                exclusion_probe(curve.certified_bounding_box(k, c))?.flatten(),
+                ignored(curve.certified_bounding_box(k, c))?.flatten(),
                 None,
                 *zone,
             ),
@@ -1780,7 +1764,7 @@ fn plane_cell_corners(
         Point2::new(lo.x, hi.y),
         Point2::new(hi.x, hi.y),
     ] {
-        match exclusion_probe(surface.evaluate_point(k, uv))? {
+        match ignored(surface.evaluate_point(k, uv))? {
             Some(p) if p.x.is_finite() && p.y.is_finite() && p.z.is_finite() => corners.push(p),
             _ => return Ok(None),
         }
@@ -1841,14 +1825,10 @@ fn tube_clears_with(
             zone,
         } = obstacle
         {
-            if let Some(mut whole) = exclusion_probe(surface.calculate_bounding_box(
-                k,
-                domain,
-                [true, false, false],
-                true,
-            ))?
-            .and_then(|boxes| boxes.normal_box)
-            .filter(Extent3d::is_defined)
+            if let Some(mut whole) =
+                ignored(surface.calculate_bounding_box(k, domain, [true, false, false], true))?
+                    .and_then(|boxes| boxes.normal_box)
+                    .filter(Extent3d::is_defined)
             {
                 whole.expand_absolute(*zone);
                 if tube_whole.min_distance(&whole) >= radius {
@@ -1933,7 +1913,7 @@ fn uv_box_clears_trims(
                 return Ok(false);
             }
             asked += 1;
-            let Some(b3) = exclusion_probe(trim_curve.certified_bounding_box(k, &cell))?
+            let Some(b3) = ignored(trim_curve.certified_bounding_box(k, &cell))?
                 .flatten()
                 .filter(Extent3d::is_defined)
             else {
@@ -2069,13 +2049,13 @@ fn planar_trimmed_face_clears(
         };
         let mut prev_eu = last_eu;
         for &curr_eu in &eus {
-            let Some(prev_eval) = exclusion_probe(eu3::normalized_evaluate(
+            let Some(prev_eval) = ignored(eu3::normalized_evaluate(
                 k, b, prev_eu, 1.0, true, false, false,
             ))?
             else {
                 return Ok(false);
             };
-            let Some(curr_eval) = exclusion_probe(eu3::normalized_evaluate(
+            let Some(curr_eval) = ignored(eu3::normalized_evaluate(
                 k, b, curr_eu, 0.0, true, false, false,
             ))?
             else {
@@ -2160,7 +2140,7 @@ fn planar_trimmed_face_clears(
             return Ok(false);
         }
         asked += 1;
-        let Some(box_c) = exclusion_probe(curve.certified_bounding_box(k, &cell))?
+        let Some(box_c) = ignored(curve.certified_bounding_box(k, &cell))?
             .flatten()
             .filter(Extent3d::is_defined)
         else {
@@ -2190,7 +2170,7 @@ fn planar_trimmed_face_clears(
             );
             let mut pc = PointClassification::<EntityRef>::new(face_tol);
             let classified = k.with_held_trim_raise_ref(|k| {
-                exclusion_probe(crate::query::face::p2::point_classify(
+                ignored(crate::query::face::p2::point_classify(
                     k,
                     b,
                     f,
@@ -2277,7 +2257,7 @@ fn edge_tube_reaches_with(k: &Kernel, b: &mut Brep, e: EdgeId, trimmed: bool) ->
         let Some(surface) = face.surface.as_ref() else {
             return Ok(true);
         };
-        let Some(surface) = exclusion_probe(surface.clone_for_evaluation())? else {
+        let Some(surface) = ignored(surface.clone_for_evaluation())? else {
             return Ok(true);
         };
         let obstacle = Obstacle::Face {
@@ -2354,7 +2334,7 @@ fn face_contact(
         &mut services,
     );
     *caches = services.into_caches();
-    let Some(drop) = exclusion_probe(drop)?.filter(|drop| {
+    let Some(drop) = ignored(drop)?.filter(|drop| {
         drop.success
             && drop.gap.is_finite()
             && drop.result_uv.x.is_finite()
@@ -2376,7 +2356,7 @@ fn face_contact(
         return proven(k, b);
     }
     let mut classification = PointClassification::<EntityRef>::new(b.face(f)?.tolerance);
-    let classified = exclusion_probe(crate::query::face::p2::point_classify(
+    let classified = ignored(crate::query::face::p2::point_classify(
         k,
         b,
         f,
@@ -2475,7 +2455,7 @@ fn check_vertex_clearance(
             // The missing surface has already been reported by the pointer check.
             continue;
         }
-        let bbox = exclusion_probe(crate::query::face::p1::calculate_bounding_box(
+        let bbox = ignored(crate::query::face::p1::calculate_bounding_box(
             k, &mut *b, f, false,
         ))?
         .filter(Extent3d::is_defined);
@@ -2521,7 +2501,7 @@ fn check_vertex_clearance(
         let Some(surface) = b.face(f)?.surface.as_ref() else {
             continue;
         };
-        let surface = exclusion_probe(surface.clone_for_evaluation())?;
+        let surface = ignored(surface.clone_for_evaluation())?;
         for idx in active {
             k.check_cancelled("topology::brep::validation::vertex_exclusion")?;
             let (Some(&v), Some(&(point, radius))) = (vertices.get(idx), vertex_balls.get(idx))
@@ -2532,7 +2512,7 @@ fn check_vertex_clearance(
                 continue;
             }
             if let std::collections::btree_map::Entry::Vacant(entry) = neighbourhoods.entry(v) {
-                let Some(local) = exclusion_probe(vertex_neighbourhood_edges(k, b, v))? else {
+                let Some(local) = ignored(vertex_neighbourhood_edges(k, b, v))? else {
                     report_vertex_exclusion(b, r, v, EntityRef::Face(f), None)?;
                     excluded.insert(v);
                     continue;
@@ -2611,7 +2591,7 @@ fn check_vertex_clearance(
             continue;
         };
         // a box that bounds the edge's curve and its zone; none proves nothing here
-        let bbox = exclusion_probe(curve.certified_bounding_box(k, &data.interval))?
+        let bbox = ignored(curve.certified_bounding_box(k, &data.interval))?
             .flatten()
             .map(|mut bbox| {
                 bbox.expand_absolute(tol::zone_tol3d(k, data.tolerance));
@@ -2648,7 +2628,7 @@ fn check_vertex_clearance(
             if Some(v) == first || Some(v) == last || excluded.contains(&v) {
                 continue;
             }
-            let drop = exclusion_probe(curve.drop_point(
+            let drop = ignored(curve.drop_point(
                 k,
                 &data.interval,
                 point,
@@ -2664,7 +2644,7 @@ fn check_vertex_clearance(
             };
             if drop.distance <= radius {
                 if let std::collections::btree_map::Entry::Vacant(entry) = neighbourhoods.entry(v) {
-                    let Some(local) = exclusion_probe(vertex_neighbourhood_edges(k, b, v))? else {
+                    let Some(local) = ignored(vertex_neighbourhood_edges(k, b, v))? else {
                         report_vertex_exclusion(b, r, v, EntityRef::Edge(e), None)?;
                         excluded.insert(v);
                         continue;
@@ -3438,17 +3418,15 @@ mod issue_891_tests {
             "vertex exclusion test",
             "the geometric query cannot evaluate its curve",
         ));
-        assert_eq!(exclusion_probe(failed).unwrap(), None);
-        assert_eq!(exclusion_probe(Ok(7)).unwrap(), Some(7));
+        assert_eq!(ignored(failed).unwrap(), None);
+        assert_eq!(ignored(Ok(7)).unwrap(), Some(7));
         let cancelled: Result<()> = Err(crate::SolidError::cancelled("vertex exclusion test"));
-        assert!(exclusion_probe(cancelled).unwrap_err().is_cancelled());
+        assert!(ignored(cancelled).unwrap_err().is_cancelled());
         let unported: Result<()> = Err(crate::SolidError::unported(
             "vertex exclusion test",
             "topology.brep.validation",
         ));
-        assert!(exclusion_probe(unported)
-            .unwrap_err()
-            .is_unported_or_cancelled());
+        assert!(ignored(unported).unwrap_err().is_unported_or_cancelled());
     }
 
     #[test]

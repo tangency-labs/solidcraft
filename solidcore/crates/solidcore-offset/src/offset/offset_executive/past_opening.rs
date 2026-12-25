@@ -66,7 +66,7 @@ use super::p2::{inset_surface, OffsetNotifications, ShellOptions};
 use super::step_gaps::LoopGaps;
 use super::{isolated, reach};
 use crate::boolean::api_brep::{boolean_difference, boolean_intersection, boolean_union};
-use crate::error::Result;
+use crate::error::{ignored, Result};
 use crate::geom::extent3d::Extent3d;
 use crate::kernel::Kernel;
 use crate::math::Point3;
@@ -361,16 +361,6 @@ fn sides(k: &mut Kernel, b: &Brep, p: Plane) -> Result<Option<[Side; 2]>> {
     Ok(<[Side; 2]>::try_from(parts).ok())
 }
 
-/// `r` where it is made, `None` where its step is refused for a reason of its own: the
-/// construction declines then. A cancellation, or an unported step, stays an error.
-fn declined(r: Result<Brep>) -> Result<Option<Brep>> {
-    match r {
-        Ok(made) => Ok(Some(made)),
-        Err(e) if e.is_unported_or_cancelled() => Err(e),
-        Err(_) => Ok(None),
-    }
-}
-
 /// The private cavity of one side (module docs, "What is built"); `None` where it is
 /// refused. The seams of the side's cones, cylinders, spheres and surfaces of revolution are
 /// first turned clear of the features that break their rims, and its seam splits joined
@@ -397,7 +387,7 @@ fn side_cavity(k: &mut Kernel, side: Side, options: ShellOptions) -> Result<Opti
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
         Err(_) => return Ok(None),
     }
-    declined(as_it_came(k, |k| {
+    ignored(as_it_came(k, |k| {
         isolated::private_cavity(k, &mut part, options, &open, false, LoopGaps::default())
     }))
 }
@@ -443,7 +433,7 @@ pub(super) fn cavity(
         united = match united {
             None => Some(made),
             Some(first) => {
-                let Some(both) = declined(as_it_came(k, |k| {
+                let Some(both) = ignored(as_it_came(k, |k| {
                     privately(k, |k| boolean_union(k, first, made))
                 }))?
                 else {

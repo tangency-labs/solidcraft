@@ -59,7 +59,7 @@
 use crate::curve::curve::Curve;
 use crate::curve::iso_curve::IsoCurve;
 use crate::error::surface::SurfaceFailure;
-use crate::error::{Result, SolidError};
+use crate::error::{ignored, Result, SolidError};
 use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::pseudo_box::PseudoBox;
@@ -343,16 +343,6 @@ pub struct ToleranceTest {
 /// override otherwise).
 pub type ToleranceTester<'a, O> =
     dyn FnMut(&mut SurfaceCache<O>, &Kernel, NodeId) -> Result<ToleranceTest> + 'a;
-
-/// Turns an [`SolidError::Unported`] or any other error of an ignored status into
-/// "ignored": `Ok(None)` for ignored failures, the error for `Unported`.
-fn ignore<T>(r: Result<T>) -> Result<Option<T>> {
-    match r {
-        Ok(v) => Ok(Some(v)),
-        Err(e) if e.is_unported_or_cancelled() => Err(e),
-        Err(_) => Ok(None),
-    }
-}
 
 /// The chord height outputs of `sm_ComputeNetConstants` (U, V and diagonal).
 const CHORD_HEIGHTS: ConstantsRequest = ConstantsRequest {
@@ -1029,7 +1019,7 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
                     }
                 };
                 // If that fails, do what we can and continue.
-                let Some(patch) = ignore(patch)? else {
+                let Some(patch) = ignored(patch)? else {
                     continue;
                 };
                 let patch_domain = patch.natural_uv_domain();
@@ -1042,7 +1032,8 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
                     expand_by_zone_tol: true,
                     expand_tolerance: None,
                 };
-                if let Some(boxes) = ignore(patch.calculate_bounding_box(k, &patch_domain, &req))? {
+                if let Some(boxes) = ignored(patch.calculate_bounding_box(k, &patch_domain, &req))?
+                {
                     if let Some(b) = boxes.normal {
                         self.tree_mut()
                             .ok_or_else(|| invalid(OP_BLOCK, "cache has no tree"))?
