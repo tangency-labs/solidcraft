@@ -1089,11 +1089,12 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   (`without_splits_at_picks`). A vertex where another edge of the body ends keeps its splits, and
   with them the split's other end: it is a corner, and which corner depends on its edges. Not so
   where the vertex only joins its two picks: they run on into each other, and the other edges
-  there are smooth. The blend makes no corner there, so a split that runs from it goes with its
-  other end. Kept, it would cut the pick there in two,
-  and the piece can be shorter than the corner beside it takes (a rib's back in pieces over its
-  foot rounds: the plate's edge has a piece as long as the foot round is wide, and the ball of
-  that corner rests past it; solidcore-ops' `tests/blend.rs`,
+  there are smooth (`only_joins`). The blend makes no corner there, so a split that runs from it
+  goes with its other end. Whether the picks run on is read with the splits out: with one in,
+  they can lie on different pieces of the face they share. Kept, the split would cut the pick at
+  its other end in two, and the piece can be shorter than the corner beside it takes (a rib's
+  back in pieces over its foot rounds: the plate's edge has a piece as long as the foot round is
+  wide, and the ball of that corner rests past it; solidcore-ops' `tests/blend.rs`,
   `rounds_take_a_short_edge_whole_beside_a_split_of_the_rib_s_back`).
 - **Setback** [44, 43]. Each blend stops at a setback distance from the vertex. The hole has 2n
   sides: n profile curves (the blends' end sections) alternating with n spring curves on the faces.
