@@ -2524,9 +2524,8 @@ mod tests {
             cam.set_view(view);
             let mut sc = scene_with_guides(s, &cam, &s.section_drawn(), guides).unwrap();
             let outlines: Vec<(Vec<Vec3>, bool)> = sc.lines.iter().filter(|l| l.width == 1.6).map(|l| (l.points.clone(), l.on_top)).collect();
-            sc.transparent = true;
             sc.lines.clear();
-            let img = solidcraft_viewport::render(&sc, &cam, 600, 600);
+            let img = solidcraft_viewport::render_transparent(&sc, &cam, 600, 600);
             let px = 2.0 * cam.half_height() / 600.0;
             (img.rgba.chunks(4).map(|p| f64::from(p[3]) / 255.0).sum::<f64>() * px * px, outlines)
         };
