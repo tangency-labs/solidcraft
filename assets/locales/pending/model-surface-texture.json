@@ -1,0 +1,50 @@
+{
+  "en": {
+    "cmd.annotation.texture.add": "Add Model Surface Texture",
+    "cmd.annotation.texture.edit": "Edit Model Surface Texture",
+    "cmd.annotation.texture.delete": "Delete Model Surface Texture",
+    "cmd.annotation.texture.inspect": "Inspect Model Surface Texture"
+  },
+  "ar": {
+    "cmd.annotation.texture.add": "إضافة نسيج السطح إلى النموذج",
+    "cmd.annotation.texture.edit": "تعديل نسيج السطح في النموذج",
+    "cmd.annotation.texture.delete": "حذف نسيج السطح من النموذج",
+    "cmd.annotation.texture.inspect": "فحص نسيج السطح في النموذج"
+  },
+  "de": {
+    "cmd.annotation.texture.add": "Oberflächenbeschaffenheit am Modell hinzufügen",
+    "cmd.annotation.texture.edit": "Oberflächenbeschaffenheit am Modell bearbeiten",
+    "cmd.annotation.texture.delete": "Oberflächenbeschaffenheit am Modell löschen",
+    "cmd.annotation.texture.inspect": "Oberflächenbeschaffenheit am Modell prüfen"
+  },
+  "he": {
+    "cmd.annotation.texture.add": "הוספת מרקם משטח למודל",
+    "cmd.annotation.texture.edit": "עריכת מרקם משטח במודל",
+    "cmd.annotation.texture.delete": "מחיקת מרקם משטח מהמודל",
+    "cmd.annotation.texture.inspect": "בדיקת מרקם משטח במודל"
+  },
+  "ja": {
+    "cmd.annotation.texture.add": "モデルに表面性状を追加",
+    "cmd.annotation.texture.edit": "モデルの表面性状を編集",
+    "cmd.annotation.texture.delete": "モデルの表面性状を削除",
+    "cmd.annotation.texture.inspect": "モデルの表面性状を調べる"
+  },
+  "ko": {
+    "cmd.annotation.texture.add": "모델 표면 조직 추가",
+    "cmd.annotation.texture.edit": "모델 표면 조직 편집",
+    "cmd.annotation.texture.delete": "모델 표면 조직 삭제",
+    "cmd.annotation.texture.inspect": "모델 표면 조직 검사"
+  },
+  "vi": {
+    "cmd.annotation.texture.add": "Thêm kết cấu bề mặt vào mô hình",
+    "cmd.annotation.texture.edit": "Sửa kết cấu bề mặt trên mô hình",
+    "cmd.annotation.texture.delete": "Xóa kết cấu bề mặt khỏi mô hình",
+    "cmd.annotation.texture.inspect": "Kiểm tra kết cấu bề mặt trên mô hình"
+  },
+  "zh": {
+    "cmd.annotation.texture.add": "在模型上添加表面纹理",
+    "cmd.annotation.texture.edit": "编辑模型上的表面纹理",
+    "cmd.annotation.texture.delete": "删除模型上的表面纹理",
+    "cmd.annotation.texture.inspect": "检查模型上的表面纹理"
+  }
+}
