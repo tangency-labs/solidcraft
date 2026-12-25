@@ -1,0 +1,1 @@
+blend: faces of stacked spline extrusions with a short end leg merge into one, and a boolean of ball parts that is refused is tried again with the merged face reaching a pole (#35230)

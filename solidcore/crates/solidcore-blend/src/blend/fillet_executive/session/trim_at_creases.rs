@@ -70,6 +70,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::cliff_overflow::SOLVER_EDGE;
+use super::law_corners::RoundBody;
 use super::{invalid, FilletBody, FilletExecutive, FilletObject, FilletSession, SessionObjects};
 use crate::blend::fillet_cliff_overflow::{
     continued_surface, cut_fillet_at_open_end, section_edge, section_end, section_end_face,
@@ -2613,17 +2614,7 @@ impl SessionObjects<'_> {
         // session stitches and shrinks under its issued identities, including the
         // retained faces recorded by ManagedFace above. Restore those identities on
         // failure too, preserving the boundary construction's original error.
-        let rebound = (|| {
-            let serial = sheet
-                .notify_serial()
-                .ok_or_else(|| invalid("intermediate body has no kernel identity"))?;
-            let naming = sheet.naming();
-            p3::rebind_geometry_owners(
-                &mut sheet,
-                |e| crate::topology::scheme_owner_identity(naming, e),
-                |e| p3::topology_ref(serial, e),
-            )
-        })();
+        let rebound = own_sheet_geometry(&mut sheet);
         self.intermediate = Some(sheet);
         bounded.and(rebound)
     }
@@ -4740,6 +4731,24 @@ fn failing_blended_edge(
     Ok(best.map(|(_, edge_id, mid)| (edge_id, mid)))
 }
 
+/// The geometry of the intermediate body `sheet` that a standalone edit bound under the
+/// body's naming scheme, owned under the live session's issued identities again.
+///
+/// # Errors
+///
+/// A body without an issued identity; those of the rebinding.
+pub(super) fn own_sheet_geometry(sheet: &mut Brep) -> Result<()> {
+    let serial = sheet
+        .notify_serial()
+        .ok_or_else(|| invalid("intermediate body has no kernel identity"))?;
+    let naming = sheet.naming();
+    p3::rebind_geometry_owners(
+        sheet,
+        |e| crate::topology::scheme_owner_identity(naming, e),
+        |e| p3::topology_ref(serial, e),
+    )
+}
+
 /// [`FilletSession`]'s target edit through its notifications, on its objects alone (for
 /// the session's other steps, which hold other fields of the session meanwhile).
 pub(super) fn with_target_env_of<R>(
@@ -4747,7 +4756,18 @@ pub(super) fn with_target_env_of<R>(
     k: &mut Kernel,
     edit: impl FnOnce(&mut Kernel, &mut Brep, &mut NotifyEnv<'_>, BrepIdentity<'_>) -> Result<R>,
 ) -> Result<R> {
-    let serial = objects.target_serial;
+    with_body_env_of(objects, k, RoundBody::Target, edit)
+}
+
+/// [`with_target_env_of`] on the target or on the intermediate body: the session's records and
+/// attributes hold both, each under its own issued identities.
+pub(super) fn with_body_env_of<R>(
+    objects: &mut SessionObjects<'_>,
+    k: &mut Kernel,
+    on: RoundBody,
+    edit: impl FnOnce(&mut Kernel, &mut Brep, &mut NotifyEnv<'_>, BrepIdentity<'_>) -> Result<R>,
+) -> Result<R> {
+    let serial = objects.round_body_serial(on)?;
     let key_of = |entity| p3::topology_ref(serial, entity);
     let keys = |object| match object {
         CacheObject::Brep => key_of(EntityRef::Brep(BrepId::from_index(0))),
@@ -4758,31 +4778,26 @@ pub(super) fn with_target_env_of<R>(
     let identity = BrepIdentity {
         brep_id: BrepId::from_index(
             u32::try_from(serial)
-                .map_err(|_| invalid("target body identity exceeds query domain"))?,
+                .map_err(|_| invalid("edited body identity exceeds query domain"))?,
         ),
         keys: &keys,
         owner_of: &owner_of,
     };
-    let SessionObjects {
-        target,
-        notification_records,
-        attributes,
-        ..
-    } = objects;
-    if k.context.issued_brep_serial(target.notify_identity_slot()) != Some(serial) {
+    let (body, records, attributes) = objects.round_body_parts(on)?;
+    if k.context.issued_brep_serial(body.notify_identity_slot()) != Some(serial) {
         return Err(invalid(
-            "target body belongs to another notification context",
+            "edited body belongs to another notification context",
         ));
     }
     crate::geom::context::Context::with_notification_context(k, |k, context| {
-        p3::seed_records(notification_records, target, &key_of);
+        p3::seed_records(records, body, &key_of);
         let mut env = NotifyEnv {
-            records: notification_records,
+            records,
             attributes,
             context: Some(context),
             key_of: &key_of,
         };
-        edit(k, target, &mut env, identity)
+        edit(k, body, &mut env, identity)
     })?
 }
 
