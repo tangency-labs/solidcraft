@@ -9734,3 +9734,27 @@ fn lids_on_a_slotted_ring_with_a_round_hole_build_in_a_0_18_2_design() {
     let ring = slotted_circle(30.0) - slotted_circle(20.0) - 4.0 * std::f64::consts::PI;
     assert_volumes(lid_and_plug("slotted-ring-hole-outline-0.18.2.sc"), [4.0 * ring, 1600.0 * std::f64::consts::PI]);
 }
+
+/// #36301: `chain-offset-turned-0.72.0.sc` holds a 40 x 30 x 10 plate whose top outline is projected
+/// into a sketch without edge names, its lines held the other way round, and offset 25 mm outwards;
+/// `Rim`, 3 mm thick, is made from that. 0.72.0 saved it after the plate's hole was suppressed, when the
+/// offset came out inside the plate, 10 x 20, with no error. It opens as saved and says that `Rim` came
+/// out differently, and Undo shows it 90 x 80; so it does where only the sketch's result number tells
+/// that an older build saved it.
+#[test]
+fn a_chain_offset_saved_on_the_wrong_side_by_0_72_0_is_said_and_undo_shows_it_as_drawn() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chain-offset-turned-0.72.0.sc");
+    let dir = tempfile::tempdir().unwrap();
+    for file in [path.clone(), crate::tests::retagged_but(&path, dir.path(), Some("sketch"))] {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": file.to_string_lossy()}));
+        let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        let plate = 40.0 * 30.0 * 10.0;
+        let (saved, drawn) = (plate + 10.0 * 20.0 * 3.0, plate + 90.0 * 80.0 * 3.0);
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("Rim") && said.contains("came out differently"), "{}: {said:?}", file.display());
+        assert!((volume(&mut s) - saved).abs() < 1e-3, "kept as saved: {} for {saved}", volume(&mut s));
+        run(&mut s, "edit.undo", json!({}));
+        assert!((volume(&mut s) - drawn).abs() < 1e-3, "{} for {drawn}", volume(&mut s));
+    }
+}
