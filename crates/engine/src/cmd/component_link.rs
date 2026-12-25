@@ -3259,6 +3259,7 @@ fn evaluate_parsed_design(
         // A body kept as one is linked as the design had it: there is nothing to check here.
         to_check.retain(|note| !note.contains(super::KEPT_AS_ONE));
     }
+    to_check.extend(super::kept_body::settle_linked(&mut part, bytes));
     // What to check is said at each read, so an evaluation that says it is not kept.
     if fresh
         && to_check.is_empty()
@@ -10370,6 +10371,8 @@ mod tests {
     /// updated link's bodies is evaluated again for them (#23896).
     #[test]
     fn update_links_evaluates_only_the_changed_link_and_what_depends_on_it() {
+        // The siblings stay "unchanged", with no evaluation, only while their READS entries are there (#29786).
+        let _reads_guard = READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("solidcraft-link-dependents-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -12450,6 +12453,8 @@ mod tests {
 
     #[test]
     fn parallel_left_out_open_and_update_links_are_deterministic_and_deduplicate_shared_parts() {
+        // Leaf3 stays "unchanged", with no evaluation, only while its READS entry is there (#29786).
+        let _reads_guard = READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("solidcraft-par-links-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -14954,8 +14959,9 @@ mod tests {
 
     #[test]
     fn lru_cache_eviction_and_over_256_entry_hits_for_digests_and_reads() {
-        // The burst below fills and evicts the process-global READS cache: no other test may
-        // rely on its entries while it runs (#29786).
+        // The 320 entries below go into the process-global READS cache, which keeps them all: its
+        // eviction is checked on a local cache of the same size, never on the shared one, so the
+        // entries other tests running beside this one remembered stay (#29786, #37675).
         let _reads_guard = READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Verify exact O(1) LRU eviction and promotion on a small bounded cache.
         let mut small = LruCache::new(2);
@@ -14980,7 +14986,7 @@ mod tests {
         assert_eq!(one.peek(&1usize), None);
         assert_eq!(one.get(&2usize), Some(&30));
 
-        // Verify READS stays bounded at 2048 entries with O(1) LRU eviction while DIGESTS keeps >= 2048 entries.
+        // Verify READS is bounded at 2048 entries with O(1) LRU eviction while DIGESTS keeps >= 2048 entries.
         const { assert!(READS_SIZE == 2048 && DIGESTS_SIZE >= 2048) };
         let dir = std::env::temp_dir().join(format!("solidcraft-lru-over-256-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -14988,7 +14994,8 @@ mod tests {
         let read_count = READS_SIZE + 64;
         let entry_count = 320usize;
 
-        // Deterministic capacity-READS_SIZE O(1) LRU eviction and promotion check.
+        // Deterministic capacity-READS_SIZE O(1) LRU eviction and promotion check, on a cache of
+        // its own: overfilling the shared READS would evict what other tests remembered.
         let mut bounded = LruCache::new(READS_SIZE);
         for i in 0..read_count {
             bounded.insert(i, i);
@@ -15011,7 +15018,7 @@ mod tests {
         };
         let step_digest = import_source_digest("ISO-10303-21;\nEND-ISO-10303-21;", None);
         let empty_faces = digest::<[Vec<String>]>(&[]);
-        for i in 0..read_count {
+        for i in 0..entry_count {
             let p = dir.join(format!("read_{i}.sc"));
             remember_read_parts(
                 &p,
@@ -15029,13 +15036,13 @@ mod tests {
                 &[],
             );
         }
-        // Entry 0 (oldest of read_count > READS_SIZE) must be evicted; newest entry must hit READS.
+        // Entry 0 (oldest of 320 > 256) must still be remembered; newest entry must hit READS.
         let first_read = dir.join("read_0.sc");
-        let last_read = dir.join(format!("read_{}.sc", read_count - 1));
-        assert!(!read_was_remembered(&first_read, None, None, StepImportMode::default(), 1), "entry 0 must be evicted beyond READS_SIZE");
-        assert!(read_was_remembered(&last_read, None, None, StepImportMode::default(), read_count as u64));
+        let last_read = dir.join(format!("read_{}.sc", entry_count - 1));
+        assert!(read_was_remembered(&first_read, None, None, StepImportMode::default(), 1), "entry 0 must remain in READS beyond 256 entries");
+        assert!(read_was_remembered(&last_read, None, None, StepImportMode::default(), entry_count as u64));
         assert!(
-            unchanged_read(&last_read, None, None, StepImportMode::default(), read_count as u64, step_digest, empty_faces, &[]).is_some(),
+            unchanged_read(&last_read, None, None, StepImportMode::default(), entry_count as u64, step_digest, empty_faces, &[]).is_some(),
             "newest entry must hit READS"
         );
 

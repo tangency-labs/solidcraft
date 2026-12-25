@@ -357,6 +357,8 @@ pub(super) fn body_mass(s: &mut Session, p: &Value) -> Result<Value> {
     if bodies.is_empty() {
         return Err(bad(cmd, "`bodies` is empty"));
     }
+    // A body named as another placement of its part shows it is the part's own.
+    let bodies = s.own_body_names(bodies);
     // One set of the model's names: a Select All can send tens of thousands of bodies.
     let known: HashSet<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
     if let Some(name) = bodies.iter().find(|name| !known.contains(name.as_str())) {
@@ -430,6 +432,8 @@ pub(super) fn body_edge_lines(s: &mut Session, p: &Value) -> Result<Value> {
                 .collect::<Result<_>>()?
         }
     };
+    // A body named as another placement of its part shows it is the part's own.
+    let bodies = s.own_body_names(bodies);
     check_display_bodies(s, cmd, &bodies)?;
     let show = match p.get("show").filter(|v| !v.is_null()) {
         None => true,
@@ -467,6 +471,7 @@ pub(super) fn body_triangle_edges(s: &mut Session, p: &Value) -> Result<Value> {
     if bodies.is_empty() {
         return Err(bad(cmd, "`bodies` is empty"));
     }
+    let bodies = s.own_body_names(bodies);
     // One map of the model's bodies: a Select All can send tens of thousands of names.
     let state = s.model.state();
     let mesh: std::collections::HashMap<&str, bool> = state.bodies.iter().map(|b| (b.name.as_str(), b.body.is_mesh())).collect();

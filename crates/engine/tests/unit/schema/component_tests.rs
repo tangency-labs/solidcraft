@@ -26,12 +26,15 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<OccurrenceAlignParams>(),
         &[
+            "angle",
             "capture",
             "coaxial",
             "flip",
             "from",
             "from_face",
+            "from_frame",
             "from_plane",
+            "match_axes",
             "move_grounded",
             "occurrence",
             "occurrences",
@@ -39,6 +42,7 @@ fn schemas_and_the_key_check_agree() {
             "paths",
             "to",
             "to_face",
+            "to_frame",
             "to_plane",
         ],
     );

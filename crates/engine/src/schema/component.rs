@@ -322,6 +322,22 @@ pub struct OccurrenceAlignParams {
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "AlignPlaneParam")]
     pub to_plane: Option<AlignPlaneParam>,
+    /// Match a pair of joint origins in world coordinates with `match_axes`.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "super::joints::JointOriginArg")]
+    pub from_frame: Option<super::joints::JointOriginArg>,
+    /// Destination joint origin when matching frames.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "super::joints::JointOriginArg")]
+    pub to_frame: Option<super::joints::JointOriginArg>,
+    /// Local movements in source X/Y/Z order, translation then rotation.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "[bool;6]")]
+    pub match_axes: Option<[bool; 6]>,
+    /// Extra turn about the target frame's Z direction in degrees or as an expression.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "AngleExpr")]
+    pub angle: Option<AngleExpr>,
     /// Flip face/plane normal alignment so normals point the same way instead of meeting opposite.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
