@@ -1164,6 +1164,7 @@ crates/solidcore-kernel/src/sweep/rotational_sweep_geometry.rs	RotationalSweepGe
 crates/solidcore-kernel/src/sweep/rotational_sweep_geometry.rs	remove_first	Vec::remove	1	proven	remove(0)	each Vec checked nonempty before remove(0)
 crates/solidcore-kernel/src/sweep/rotational_sweep_geometry.rs	remove_first	Vec::remove	2	proven	remove(0)	each Vec checked nonempty before remove(0)
 crates/solidcore-kernel/src/sweep/rotational_sweep_geometry.rs	remove_first	Vec::remove	3	proven	remove(0)	each Vec checked nonempty before remove(0)
+crates/solidcore-sweep/src/sweep/past_face.rs	Seen::of	Ord::clamp	1	proven	clamp(SAMPLES, MOST_SAMPLES)	constant bounds SAMPLES (256) <= MOST_SAMPLES (4096)
 crates/solidcore-sweep/src/sweep/screw.rs	Screw::offset	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-sweep/src/sweep/screw.rs	Screw::offset	windows	2	proven	windows(2)	constant non-zero size
 crates/solidcore-sweep/src/sweep/screw.rs	Stations::weight	int-rem	1	proven	j % 2	constant non-zero divisor

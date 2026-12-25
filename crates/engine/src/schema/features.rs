@@ -2490,7 +2490,8 @@ pub struct DraftParams {
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "FaceRefs")]
     pub faces: Option<FaceRefs>,
-    /// The draft angle. Tangent draft takes 0° (the silhouette) up to but excluding 90°.
+    /// The draft angle. Added to the wall's own slope. Tangent draft measures it from the pull
+    /// direction instead, from 0° (the silhouette) up to but excluding 90°.
     pub angle: AngleExpr,
     /// The plane where tilted faces keep their size, or where a tangent draft ends.
     #[serde(default, deserialize_with = "neutral_plane")]

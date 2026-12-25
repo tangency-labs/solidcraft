@@ -7811,6 +7811,28 @@ fn a_two_sided_chamfer_refusal_names_the_size_that_is_wrong() {
     }
 }
 
+/// A corner setback whose `distance` is given but cannot be read (a number past 1e9, `true`, a
+/// list) was refused as needing a `distance`, as if it were missing. It says what is wrong with
+/// the one given, as every other length does. A setback with no distance still says it needs one.
+#[test]
+fn a_corner_setback_distance_that_is_given_is_not_called_missing() {
+    let cases = [
+        (json!({"vertex": [0, 0, 0], "distance": 1e10}), "a setback's `distance` must be a number between -1e9 and 1e9"),
+        (json!({"vertex": [0, 0, 0], "distance": true}), "a setback's `distance` must be a number or an expression"),
+        (json!({"vertex": [0, 0, 0], "distance": [1]}), "a setback's `distance` must be a number or an expression"),
+        (json!({"vertex": [0, 0, 0]}), "each setback needs `distance`: a length"),
+        (json!({"vertex": [0, 0, 0], "distance": null}), "each setback needs `distance`: a length"),
+    ];
+    for (setback, said) in cases {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
+        let params = json!({"edges": [[5, 0, 0], [0, 5, 0], [0, 0, 5]], "radius": 1, "setbacks": [setback]});
+        let err = s.execute("solid.fillet", &params).unwrap_err().to_string();
+        assert!(err.contains(said), "{setback}: {err}");
+        assert!((body_volume(&s, "Cube") - 1000.0).abs() < 1e-9, "{setback}: {}", body_volume(&s, "Cube"));
+    }
+}
+
 /// A fillet or chamfer size the kernel does not take because it is too big or too small (it takes
 /// 0.000001 mm up to 1000000 mm) is refused with that range. It was refused as "must be positive"
 /// (or "positive and finite"), which a size of 2000000 or 0.0000001 is. A size that is not
@@ -10311,6 +10333,58 @@ fn opening_the_oloid_patch_refused_by_0_69_0_builds_one_sheet() {
     let area = solidcraft_kernel::measure(&patch.body).unwrap().area;
     let expected = 2745.06;
     assert!((area - expected).abs() < 1e-3 * expected, "area {area} vs {expected}");
+}
+
+/// Blocks turned in the plane, and a bar across each from outside its near side to its far side, all
+/// corners typed with 4 decimals, so the bar's end stops within 0.0001 of the far side (#39048). The
+/// first is the report's, 10 x 6 x 5 with a 2 mm bar. In the second, 39 x 37 x 5 with a 15 mm bar,
+/// the 740 mm³ piece past the bar was left out of the cut without a word. Every result is the closed
+/// form, to the rounding of the corners, or refused as having lost a piece.
+#[test]
+fn a_bar_across_a_block_with_rounded_corners_loses_no_piece() {
+    let report = (
+        json!([[0.0, 0.0], [8.6603, 5.0], [5.6603, 10.1962], [-3.0, 5.1962]]),
+        json!([[3.9641, 1.134], [5.6962, 2.134], [2.1962, 8.1962], [0.4641, 7.1962]]),
+        [240.0, 60.0],
+    );
+    let wide = (
+        json!([[0.0, 0.0], [38.4075, 6.7723], [31.9825, 43.2102], [-6.425, 36.4379]]),
+        json!([[20.0435, 1.5033], [34.8156, 4.1081], [28.0433, 42.5156], [13.2712, 39.9109]]),
+        [4440.0, 2775.0],
+    );
+    for (block, bar, wants) in [report, wide] {
+        for (operation, want) in ["cut", "intersect"].into_iter().zip(wants) {
+            let mut s = Session::default();
+            for (name, z, points, height) in [("Block", 0, &block, 5), ("Bar", -1, &bar, 7)] {
+                run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": name}));
+                run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "solid.extrude", json!({"sketch": name, "distance": height, "operation": "new", "body_name": name}));
+            }
+            match s.execute("solid.combine", &json!({"target": "Block", "tools": ["Bar"], "operation": operation})) {
+                Ok(_) => {
+                    let got: f64 = measure(&mut s)["bodies"].as_array().unwrap().iter().map(|b| b["volume_mm3"].as_f64().unwrap()).sum();
+                    assert!((got - want).abs() < 0.05, "{operation}: {got}, want {want}");
+                }
+                Err(e) => assert!(e.to_string().contains("lost a whole piece"), "{operation}: {e}"),
+            }
+        }
+    }
+}
+
+/// `bar-across-a-block-lost-a-piece-1ec9d702dd.sc` holds the wide block's cut of the test above as main
+/// built it at that commit, 3700 mm³ and the piece past the bar gone. It opens as saved and says that
+/// the cut no longer builds.
+#[test]
+fn a_cut_saved_without_its_piece_opens_as_saved_and_says_so() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/bar-across-a-block-lost-a-piece-1ec9d702dd.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let volume = |s: &mut Session| -> f64 { measure(s)["bodies"].as_array().unwrap().iter().map(|b| b["volume_mm3"].as_f64().unwrap()).sum() };
+    assert!((volume(&mut s) - 3700.01).abs() < 0.01, "shown as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("no longer builds"), "{said}");
+    assert!((volume(&mut s) - 3700.01).abs() < 0.01, "kept as saved: {}", volume(&mut s));
 }
 
 /// The oloid's patch above, and the solid its four mirror images make, cut by planes through the

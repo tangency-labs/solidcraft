@@ -123,6 +123,44 @@ pub fn rotate_about(p: Vec3, center: Vec3, k: Vec3, angle: f64) -> Vec3 {
 }
 
 impl PathSpan {
+    /// The segment made longer along its own curve by `before` mm at its start and `after` mm at
+    /// its end: an arc turned further about its axis, a free-form span carried on past its
+    /// parameters ([`SpaceBezier::extended`]). `None` for a line (move its end instead), for an
+    /// arc of no radius or made longer than a whole turn, and where a span can't be carried on.
+    #[must_use]
+    pub fn lengthened(&self, before: f64, after: f64) -> Option<PathSpan> {
+        match *self {
+            PathSpan::Line { .. } => None,
+            PathSpan::Arc {
+                a,
+                center,
+                axis,
+                angle,
+            } => {
+                let k = unit3(axis)?;
+                let spoke = cross3(k, a - center);
+                let radius = len3(spoke);
+                // a negative angle runs the other way round the axis
+                let s = if angle < 0.0 { -1.0 } else { 1.0 };
+                let turned = angle + s * (before + after) / radius;
+                (radius > 0.0 && turned.abs() <= std::f64::consts::TAU).then(|| PathSpan::Arc {
+                    a: rotate_about(a, center, k, -s * before / radius),
+                    center,
+                    axis,
+                    angle: turned,
+                })
+            }
+            PathSpan::Curve {
+                plane,
+                seg: seg @ (Seg2::Line { .. } | Seg2::Arc { .. }),
+            } => PathSpan::of_sketch(&plane, &seg).lengthened(before, after),
+            PathSpan::Curve { .. } | PathSpan::Bezier(_) => self
+                .space_bezier()?
+                .extended(before, after)
+                .map(PathSpan::Bezier),
+        }
+    }
+
     /// Where the segment starts.
     #[must_use]
     pub fn start(&self) -> Vec3 {
