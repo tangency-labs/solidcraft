@@ -1,1 +1,0 @@
-boolean: a curve where two faces meet that ends on their sides, where the faces touch, ends on the side in the direction it arrives in, where it could stop just short of it or turn onto it with a kink (#38458)

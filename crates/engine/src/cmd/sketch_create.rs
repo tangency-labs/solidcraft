@@ -1413,9 +1413,16 @@ fn spline_reset_handles(s: &mut Session, p: &Value) -> Result<Value> {
 fn spline_reverse(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.spline.reverse";
     let id = str_(p, "curve").ok_or_else(|| bad(cmd, "`curve` must be a spline id"))?.to_string();
-    let ((), info) = edit(s, p, cmd, false, |sk, _| {
+    // A drawing's sheet sketch has no offset curves, and its edit may not change the design.
+    let design_sketch = if s.sheet_sketching() { None } else { Some(super::sketch_store::target(s, p, cmd)?) };
+    let ((), info) = edit(s, p, cmd, false, |sk, doc| {
         let c = sk.curve_index(&id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))?;
-        sk.reverse_spline(c).map_err(|e| bad(cmd, e.to_string()))
+        sk.reverse_spline(c).map_err(|e| bad(cmd, e.to_string()))?;
+        // An offset curve on a face keeps to a side along this spline: it stays where it is.
+        if let Some(sketch) = design_sketch {
+            solidcraft_doc::project::turn_offset_sides(doc, sketch, &id);
+        }
+        Ok(())
     })?;
     let reply = SplineReverseResult { curve: id, sketch: info, param_warnings: Vec::new() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
