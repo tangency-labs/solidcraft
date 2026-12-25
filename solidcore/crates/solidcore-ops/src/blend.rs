@@ -91,7 +91,7 @@ use solidcore::blend::pinched_wall::{
 use solidcore::blend::round_room::rounds_cross;
 use solidcore::blend::rounds_run_into::rounds_run_into;
 use solidcore::blend::seam_pieces::{
-    band_seams_asked, chain_off_short_seam_pieces, short_seam_piece_faces, swept_walls,
+    band_seams_asked, chain_off_short_seam_pieces, has_a_seam, short_seam_piece_faces, swept_walls,
     with_band_seams, with_seams_cleared, with_swept_walls, PieceLength,
 };
 use solidcore::blend::touching_faces::{plan as touching_plan, round_face, TouchingRound};
@@ -12224,8 +12224,8 @@ fn chamfer_sides_impl_in(
 ///
 /// Before that, `attempt` runs once more with the seams cleared ([`with_seams_cleared`]): a
 /// cylinder's seam is only its parameterisation, and one that splits the chain or lies under its
-/// end must not cost the chamfer its setback (solidcraft#38020). Where that is refused too, the
-/// rest goes as if it had not run.
+/// end must not cost the chamfer its setback (solidcraft#38020). Where that is refused too, or the
+/// body has no seam ([`has_a_seam`]), the rest goes as if it had not run.
 ///
 /// A chain with a straight edge that has its own offset (solidcraft#36730) keeps it in every try:
 /// one offset for the chain would make that edge another size all along, with no message
@@ -12260,12 +12260,15 @@ fn held_or_one_offset<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result
         Err(e) => e,
     };
     let one_offset_differs = open_chains_held_stationwise() != before;
-    match crate::body::expecting_unchanged(body, edits, || with_seams_cleared(&attempt)) {
-        Ok(built) => return Ok(built),
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
-            return Err(e);
+    // on a body without a seam that try is the first one again, and may take as long
+    if read_body("held_or_one_offset", body, |_, b| has_a_seam(b)).unwrap_or(true) {
+        match crate::body::expecting_unchanged(body, edits, || with_seams_cleared(&attempt)) {
+            Ok(built) => return Ok(built),
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                return Err(e);
+            }
+            Err(_) => {}
         }
-        Err(_) => {}
     }
     if !one_offset_differs {
         return Err(refused);
