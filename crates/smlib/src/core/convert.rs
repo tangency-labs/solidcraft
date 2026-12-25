@@ -3067,10 +3067,13 @@ thread_local! {
 /// the conversion, as does a body needing more than [`MAX_CONTAINMENT_TESTS`] containment tests.
 ///
 /// Each test casts a ray through every face of the body, which takes seconds on a part of a few
-/// thousand. In data SMLib wrote (`trusted`), where the first shell's box holds every other
-/// shell's strictly inside it ([`first_box_holds_the_others`]), no other shell can enclose the
-/// first, so no test could change the order: none is made, the order stays as it is, and the
-/// region is not proven (the boxes do not show that the first shell encloses the others).
+/// thousand. In data SMLib wrote (`trusted`), where every other shell's box leaves at least one
+/// corner point (vertex) of the first shell strictly outside it
+/// ([`each_other_box_leaves_out_a_first_corner`]), no other shell can enclose the first (a shell
+/// that encloses the first holds all of the first inside its box), so no test could change the
+/// order: none is made, the order stays as it is, and the region is not proven (the boxes do not
+/// show that the first shell encloses the others). Shells without vertices (such as a whole sphere
+/// or torus) have no corner point to rule the others out, so their containment tests still run.
 fn put_enclosing_shells_first(k: &mut Kernel, b: &mut Brep, trusted: bool) -> Result<bool> {
     use solidcore::query::face::p1::calculate_shell_bounding_box;
     let infinite = b.infinite_region();
@@ -3103,7 +3106,7 @@ fn put_enclosing_shells_first(k: &mut Kernel, b: &mut Brep, trusted: bool) -> Re
             }
         }
         // Every shell a candidate, so `boxes` in the region's own order.
-        if trusted && boxes.len() == shells.len() && first_box_holds_the_others(&boxes) {
+        if trusted && boxes.len() == shells.len() && each_other_box_leaves_out_a_first_corner(k, b, &shells, &boxes)? {
             proven = false;
             continue;
         }
@@ -3142,12 +3145,97 @@ fn put_enclosing_shells_first(k: &mut Kernel, b: &mut Brep, trusted: bool) -> Re
     Ok(proven)
 }
 
-/// Whether the first of these shells' boxes holds every other strictly inside it: no other shell
-/// can then enclose the first, so the first stays first whatever a test would say.
-fn first_box_holds_the_others(boxes: &[(Point3, Point3)]) -> bool {
-    let Some(((lo, hi), others)) = boxes.split_first() else { return false };
-    let inside = |lo: f64, hi: f64, a: f64, b: f64| lo < a && b < hi;
-    others.iter().all(|(a, b)| inside(lo.x, hi.x, a.x, b.x) && inside(lo.y, hi.y, a.y, b.y) && inside(lo.z, hi.z, a.z, b.z))
+/// All distinct vertices of `s`, each with its 3D point and vertex zone tolerance.
+fn shell_corner_points(b: &Brep, s: ShellId) -> Result<Vec<(Point3, f64)>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut corners = Vec::new();
+    for fu in b.shell(s).map_err(sc("GetShells"))?.get_faceuses().map_err(sc("GetFaceuses"))? {
+        let Some(f) = b.faceuse(fu).map_err(sc("GetFaceuses"))?.face else {
+            continue;
+        };
+        for v in solidcore::query::face::p2::face_vertices(b, f, false, None).map_err(sc("GetVertices"))? {
+            if seen.insert(v) {
+                let p = vertex::point(b, v).map_err(sc("SmVertex::GetPoint"))?;
+                let tol = vertex::tolerance(b, v).map_err(sc("SmVertex::GetTolerance"))?;
+                corners.push((p, tol));
+            }
+        }
+    }
+    Ok(corners)
+}
+
+/// Largest entity zone tolerance among the faces, edges and vertices of `s` (at least the
+/// B-rep's own tolerance), used to pad a tight box that holds no tolerance margin itself.
+fn shell_max_tolerance(b: &Brep, s: ShellId) -> Result<f64> {
+    let mut max = b.tolerance();
+    let mut take = |t: f64| {
+        if t.is_finite() && t >= 0.0 && t > max {
+            max = t;
+        }
+    };
+    for fu in b.shell(s).map_err(sc("GetShells"))?.get_faceuses().map_err(sc("GetFaceuses"))? {
+        let Some(f) = b.faceuse(fu).map_err(sc("GetFaceuses"))?.face else {
+            continue;
+        };
+        take(face_tolerance(b, f)?);
+        for e in solidcore::topology::topology_traverser::face_edges(b, f).map_err(sc("GetEdges"))? {
+            take(edge::tolerance(b, e).map_err(sc("SmEdge::GetTolerance"))?);
+        }
+        for v in solidcore::query::face::p2::face_vertices(b, f, false, None).map_err(sc("GetVertices"))? {
+            take(vertex::tolerance(b, v).map_err(sc("SmVertex::GetTolerance"))?);
+        }
+    }
+    Ok(max)
+}
+
+/// Whether `p` (with vertex tolerance `corner_tol`) lies strictly outside `[lo, hi]` beyond
+/// `box_tol` and coordinate-scaled numeric rounding: a corner on the box (or within tolerances
+/// of it) proves nothing.
+fn corner_outside_box(p: Point3, corner_tol: f64, lo: Point3, hi: Point3, box_tol: f64) -> bool {
+    let finite = |q: Point3| q.x.is_finite() && q.y.is_finite() && q.z.is_finite();
+    if !finite(p) || !finite(lo) || !finite(hi) {
+        return false;
+    }
+    let scale = [p, lo, hi].iter().fold(1.0_f64, |m, q| m.max(q.x.abs()).max(q.y.abs()).max(q.z.abs()));
+    let tol = corner_tol.max(0.0) + box_tol.max(0.0) + EFF_ZERO * scale;
+    if !tol.is_finite() {
+        return false;
+    }
+    p.x < lo.x - tol || p.x > hi.x + tol || p.y < lo.y - tol || p.y > hi.y + tol || p.z < lo.z - tol || p.z > hi.z + tol
+}
+
+/// Whether every other shell's box leaves at least one corner point (vertex) of the first shell
+/// strictly outside it: any shell that enclosed the first would hold all of the first inside its
+/// box, so such a corner proves the other shell cannot enclose the first.
+///
+/// Each other shell is checked against its cheap loose box first (which already includes entity
+/// tolerances); only when a shell's control-point box extends past every corner of the first does
+/// it fall back to that shell's tight box (padded by the shell's max tolerance). A first shell
+/// without vertices (such as a whole sphere or torus) has no corner to prove anything, so this
+/// returns `false`.
+fn each_other_box_leaves_out_a_first_corner(k: &mut Kernel, b: &Brep, shells: &[ShellId], boxes: &[(Point3, Point3)]) -> Result<bool> {
+    let Some((&first_shell, other_shells)) = shells.split_first() else { return Ok(false) };
+    let corners = shell_corner_points(b, first_shell)?;
+    if corners.is_empty() {
+        return Ok(false);
+    }
+    for (&other_shell, &(lo, hi)) in other_shells.iter().zip(&boxes[1..]) {
+        if corners.iter().any(|&(p, vt)| corner_outside_box(p, vt, lo, hi, 0.0)) {
+            continue;
+        }
+        match solidcore::query::face::p1::calculate_shell_bounding_box(k, b, other_shell, true) {
+            Ok(tight) => {
+                let other_tol = shell_max_tolerance(b, other_shell)?;
+                if corners.iter().any(|&(p, vt)| corner_outside_box(p, vt, tight.min(), tight.max(), other_tol)) {
+                    continue;
+                }
+                return Ok(false);
+            }
+            Err(e) if e.is_cancelled() => return Err(sc("SmShell::CalculateBoundingBox")(e)),
+            Err(_) => return Ok(false),
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -3178,5 +3266,51 @@ mod tests {
         let rat = bspline_curve_from_arrays(&arc, &[1.0, w, 1.0], &clamped, 2, 3).unwrap();
         let got: Vec<[f64; 4]> = rat.gw_nurb().unwrap().cpts().iter().map(|p| [p.x, p.y, p.z, p.w]).collect();
         assert_eq!(got, vec![[1.0, 0.0, 0.0, 1.0], [w, w, 0.0, w], [0.0, 1.0, 0.0, 1.0]]);
+    }
+
+    #[test]
+    fn corner_outside_box_requires_strict_margin_past_tolerances() {
+        let lo = Point3::new(-5.0, -5.0, -5.0);
+        let hi = Point3::new(5.0, 5.0, 5.0);
+        // On the box boundary or within tolerances + scaled rounding: proves nothing.
+        assert!(!corner_outside_box(Point3::new(5.0, 0.0, 0.0), 0.0, lo, hi, 0.0));
+        assert!(!corner_outside_box(Point3::new(5.0 + 1e-6, 0.0, 0.0), 1e-5, lo, hi, 0.0));
+        assert!(!corner_outside_box(Point3::new(5.0 + 1e-6, 0.0, 0.0), 0.0, lo, hi, 1e-5));
+        assert!(!corner_outside_box(Point3::new(5.0 + 1e-12, 0.0, 0.0), 0.0, lo, hi, 0.0));
+        assert!(!corner_outside_box(Point3::new(f64::NAN, 0.0, 0.0), 0.0, lo, hi, 0.0));
+        // Strictly outside beyond tolerances and scaled rounding: proves non-enclosure.
+        assert!(corner_outside_box(Point3::new(5.0 + 1e-4, 0.0, 0.0), 1e-5, lo, hi, 1e-5));
+        assert!(corner_outside_box(Point3::new(-5.0 - 1e-4, 0.0, 0.0), 1e-5, lo, hi, 1e-5));
+    }
+
+    #[test]
+    fn vertexless_first_shell_does_not_skip_containment_tests() {
+        let outer = super::super::make_sphere([0.0; 3], 20.0).unwrap();
+        let inner = super::super::make_box([-5.0; 3], [10.0; 3]).unwrap();
+        let hollow = super::super::boolean::boolean(&outer, &inner, crate::BooleanOp::Subtract).unwrap().unwrap();
+        with_own_body("vertexless", &hollow, |k, b| {
+            let inf = b.infinite_region();
+            let reg = bl::regions(b, None)?.into_iter().find(|&r| Some(r) != inf && b.region(r).is_ok_and(|x| x.shells.len() == 2)).unwrap();
+            let shells = b.region(reg)?.shells.clone();
+            // Clear loop uses on the sphere shell so it has zero corner points.
+            for fu in b.shell(shells[0])?.get_faceuses()? {
+                let f = b.faceuse(fu)?.face.unwrap();
+                let (fu1, fu2) = solidcore::topology::face::p2::faceuses(b, f)?;
+                for u in [fu1, fu2].into_iter().flatten() {
+                    b.faceuse_mut(u)?.loopuses.clear();
+                }
+            }
+            assert!(shell_corner_points(b, shells[0]).unwrap().is_empty());
+            let boxes: Vec<_> = shells
+                .iter()
+                .map(|&s| {
+                    let bx = solidcore::query::face::p1::calculate_shell_bounding_box(k, b, s, false).unwrap();
+                    (bx.min(), bx.max())
+                })
+                .collect();
+            assert!(!each_other_box_leaves_out_a_first_corner(k, b, &shells, &boxes).unwrap());
+            Ok(true)
+        })
+        .unwrap();
     }
 }
