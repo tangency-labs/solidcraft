@@ -166,10 +166,10 @@ impl Look {
         }
     }
 
-    /// The look at a half.
+    /// The look at a half: half the steps, rounded up, and no fewer than 8.
     fn halved(self) -> Self {
         Self {
-            spans: self.spans.div_ceil(2).max(8),
+            spans: ((self.spans >> 1) + (self.spans & 1)).max(8),
             halved: self.halved + 1,
             ..self
         }
