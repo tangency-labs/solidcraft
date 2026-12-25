@@ -13,6 +13,20 @@ use crate::params::bad;
 use crate::schema::file::{ModelThreads, ThreadsInFile};
 use crate::{Result, Session};
 
+/// What a warning says after the name of a thread written without the clearance asked for.
+const OWN_SIZE: &str = " is written at its own size, without the clearance: ";
+/// What a warning says after the name of a thread that is not modelled in the file.
+const STAYS_COSMETIC: &str = " stays a cosmetic thread in the file: ";
+/// How the warning that names the tapped holes starts when a clearance was asked for.
+const TAPPED_HOLES: &str = "a tapped hole takes no clearance, so its thread is written at its own size: ";
+
+/// The warnings of a reply that are about the threads modelled in its file, apart from the export's
+/// own, such as the line a mesh gets for each narrow face, of which a modelled thread has many.
+pub fn thread_warnings(reply: &Value) -> impl Iterator<Item = &str> {
+    let warnings = reply.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+    warnings.filter(|w| w.contains(OWN_SIZE) || w.contains(STAYS_COSMETIC) || w.starts_with(TAPPED_HOLES))
+}
+
 /// The session a file with modelled threads is written from, and what the reply says of them.
 pub(super) struct Modelled {
     /// A scratch copy of the design with the threads modelled, at the poses the design is shown at.
@@ -87,8 +101,8 @@ impl Chosen {
     fn step_down(&mut self, why: &str) {
         let name = &self.name;
         (self.shown, self.note) = match self.shown {
-            Shown::WithClearance => (Shown::OwnSize, Some(format!("{name} is written at its own size, without the clearance: {why}"))),
-            Shown::OwnSize | Shown::Cosmetic => (Shown::Cosmetic, Some(format!("{name} stays a cosmetic thread in the file: {why}"))),
+            Shown::WithClearance => (Shown::OwnSize, Some(format!("{name}{OWN_SIZE}{why}"))),
+            Shown::OwnSize | Shown::Cosmetic => (Shown::Cosmetic, Some(format!("{name}{STAYS_COSMETIC}{why}"))),
         };
     }
 
@@ -156,7 +170,7 @@ fn built_cosmetic(s: &Session) -> impl Iterator<Item = &Feature> {
 
 /// How many cosmetic threads and tapped holes `model_threads: all` would model in a file. A window
 /// asks about them only when there are some.
-pub fn cosmetic_threads(s: &Session) -> usize {
+pub fn cosmetic_thread_count(s: &Session) -> usize {
     built_cosmetic(s).count()
 }
 
@@ -249,7 +263,7 @@ fn notes(threads: &[Chosen], clearance: f64) -> Vec<String> {
     let own_size: Vec<&str> =
         threads.iter().filter(|t| clearance > 0.0 && !t.takes_clearance && t.shown != Shown::Cosmetic).map(|t| t.name.as_str()).collect();
     if !own_size.is_empty() {
-        notes.push(format!("a tapped hole takes no clearance, so its thread is written at its own size: {}", own_size.join(", ")));
+        notes.push(format!("{TAPPED_HOLES}{}", own_size.join(", ")));
     }
     notes
 }
@@ -299,10 +313,6 @@ mod tests {
     /// The triangles of a binary STL: its 80-byte header differs between any two files.
     fn triangles(bytes: &[u8]) -> Vec<u8> {
         bytes.get(80..).unwrap_or_default().to_vec()
-    }
-
-    fn warnings(reply: &Value) -> Vec<String> {
-        reply["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str().map(String::from)).collect()
     }
 
     /// Run `command` with `p`, the file in `dir`, and give its reply and the triangles of the STL
@@ -379,7 +389,7 @@ mod tests {
             assert!(got == wanted, "{command}: the file of a design with its threads modelled, {} against {} bytes", got.len(), wanted.len());
             assert_eq!((&reply["modelled_threads"], &plain_reply["modelled_threads"]), (&json!(3), &Value::Null), "{command}: {reply}");
             let own_size = "a tapped hole takes no clearance, so its thread is written at its own size: Tap1, Tap2";
-            assert_eq!(warnings(&reply).iter().filter(|w| *w == own_size).count(), 1, "{command}: {reply}");
+            assert_eq!(thread_warnings(&reply).collect::<Vec<_>>(), [own_size], "{command}: {reply}");
             let name = |r: &Value| r["path"].as_str().and_then(|p| Path::new(p).file_name()?.to_str().map(|n| n.replace(['1', '2', '3'], "")));
             assert_eq!(name(&reply), name(&plain_reply), "{command}: the file is named as without the choice");
             assert_eq!(serde_json::to_value(&*cosmetic.doc).unwrap(), before, "{command}: the design is not touched");
@@ -405,7 +415,7 @@ mod tests {
         EVALUATED.with(|n| n.set(0));
         let reply = run(&mut s, "file.export", json!({"path": path, "model_threads": "all"}));
         assert_eq!(EVALUATED.with(Cell::get), 6, "each hole is cut once: {reply}");
-        assert_eq!((&reply["modelled_threads"], warnings(&reply).len()), (&json!(6), 0), "{reply}");
+        assert_eq!((&reply["modelled_threads"], thread_warnings(&reply).count()), (&json!(6), 0), "{reply}");
         let got = triangles(&std::fs::read(&path).unwrap());
         run(&mut tapped_block(6, true), "file.export", json!({"path": path}));
         assert!(got == triangles(&std::fs::read(&path).unwrap()), "the file holds the six threads as a modelled design writes them");
@@ -413,8 +423,8 @@ mod tests {
 
     /// A thread that cannot take the clearance is written modelled at its own size, and the reply
     /// says which and why: a taper pipe thread, which seals along its taper, and an M2 thread whose
-    /// teeth are 0.22 mm deep, asked for 0.3 mm. The M6 stud beside them takes it: its thread is
-    /// 0.3 mm further in per side than at its own size.
+    /// teeth are 0.22 mm deep, asked for 0.3 mm. The M6 stud beside them takes it: its whole face,
+    /// thread and plain end, is 0.3 mm further in per side than at its own size.
     #[test]
     fn a_thread_the_clearance_does_not_fit_is_written_at_its_own_size() {
         let mut s = Session::default();
@@ -438,10 +448,11 @@ mod tests {
         for name in ["Pipe", "Pin"] {
             assert_eq!(volume(&mut made, name), volume(&mut own, name), "{name} is as at its own size");
         }
-        // Moving a profile of mean radius r in by c over a length L takes pi (2 r c - c^2) L, with
-        // r between the M6 thread's root (2.4 mm) and its crest (3 mm).
-        let (thinner, taken) = (volume(&mut own, "Stud") - volume(&mut made, "Stud"), |r: f64| std::f64::consts::PI * (2.0 * r * 0.3 - 0.09) * 10.0);
-        assert!((taken(2.4)..taken(3.0)).contains(&thinner), "the stud's thread is 0.3 mm in per side: {thinner} mm3 less");
+        // Moving a profile of mean radius r in by c over a length L takes pi (2 r c - c^2) L: the 6 mm
+        // without a thread are at r = 3 mm, the 10 mm of thread between its root (2.4 mm) and that.
+        let taken = |r: f64, length: f64| std::f64::consts::PI * (2.0 * r * 0.3 - 0.09) * length;
+        let thinner = volume(&mut own, "Stud") - volume(&mut made, "Stud") - taken(3.0, 6.0);
+        assert!((taken(2.4, 10.0)..taken(3.0, 10.0)).contains(&thinner), "the stud's thread is 0.3 mm in per side: {thinner} mm3 less");
     }
 
     /// A round on the threaded end's rim cannot be made once the groove runs through that rim.
@@ -463,7 +474,8 @@ mod tests {
         let path = tmp.path().join("studs.stl");
         let reply = run(&mut build(false), "file.export", json!({"path": path, "model_threads": "all"}));
         assert_eq!(reply["modelled_threads"], json!(3), "{reply}");
-        assert_eq!(warnings(&reply), ["Thread stays a cosmetic thread in the file: modelling it made Round fail"], "{reply}");
+        let kept = "Thread stays a cosmetic thread in the file: modelling it made Round fail";
+        assert_eq!(thread_warnings(&reply).collect::<Vec<_>>(), [kept], "{reply}");
         let got = triangles(&std::fs::read(&path).unwrap());
         run(&mut build(true), "file.export", json!({"path": path}));
         assert!(got == triangles(&std::fs::read(&path).unwrap()), "the design with every thread but that one modelled");

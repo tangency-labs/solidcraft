@@ -105,7 +105,7 @@ impl Default for ThreadsRow {
 impl ThreadsRow {
     /// Count the design's cosmetic threads and read the clearance typed in its units.
     fn read(&mut self, app: &SolveApp) {
-        self.cosmetic = solidcraft_engine::cosmetic_threads(&app.session);
+        self.cosmetic = solidcraft_engine::cosmetic_thread_count(&app.session);
         self.mm = crate::length_input::no_definition(&self.clearance, tr!("ui.thread_clearance")).and_then(|()| {
             crate::length_input::eval_or_zero(&app.session.doc, &self.clearance, solidcraft_engine::doc::expr::Kind::Length)
                 .map_err(|e| e.to_string())
@@ -120,7 +120,7 @@ impl ThreadsRow {
         }
         let mm = self.mm.clone().ok().filter(|mm| *mm >= 0.0).ok_or_else(|| match &self.mm {
             Err(why) => why.clone(),
-            Ok(_) => tr!("ui.save_mesh.threads_negative").into(),
+            Ok(_) => tr!("dialog.clearance_invalid").into(),
         })?;
         p["model_threads"] = json!("all");
         if mm > 0.0 {
@@ -1084,13 +1084,13 @@ fn save(app: &mut SolveApp, params: Value, path: &str) {
 
 /// What a reply says of the threads modeled in the file (#24613), for the end of the status line:
 /// how many, then a line for each that went in otherwise than asked for, which must not go unread.
-/// Empty when none were asked for. A body left out has its own words (`skipped`).
+/// Empty when none were asked for. A body left out has its own words (`skipped`), and what the
+/// export says of its mesh, face by face, is not for the status line.
 pub(crate) fn thread_lines(result: &Value) -> (String, bool) {
     let Some(count) = result.get("modelled_threads").and_then(Value::as_u64) else { return Default::default() };
-    let warnings = result.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
     let mut lines = format!("\n{}", tr!("ui.save_mesh.threads_written", count = &count.to_string()));
     let mut unread = false;
-    for warning in warnings.filter(|w| !w.contains(": skipped: ")) {
+    for warning in solidcraft_engine::thread_warnings(result) {
         unread = true;
         lines.push('\n');
         lines.push_str(warning);
@@ -2150,7 +2150,7 @@ mod tests {
             crate::dialogs_thread::tests::type_in(h, "ui.thread_clearance", text);
             asked(h).map(|p| p["thread_clearance"].as_f64())
         };
-        assert_eq!(clearance(&mut h, "-0.01"), Err("The clearance is 0 or more".into()));
+        assert_eq!(clearance(&mut h, "-0.01"), Err("the clearance must be a length of 0 or more".into()));
         assert!(clearance(&mut h, "wide").is_err());
         let typed = clearance(&mut h, "0.005").unwrap().unwrap();
         assert!((typed - 0.127).abs() < 1e-12, "0.005 in is {typed} mm");
@@ -2193,17 +2193,22 @@ mod tests {
     }
 
     /// A thread that went into the file otherwise than asked for is named in a warning that stays,
-    /// also when the file was kept in the user's folder; a body left out is named once.
+    /// also when the file was kept in the user's folder; a body left out is named once, and the
+    /// lines a mesh gets for its narrow faces, which every thread has, are not shown.
     #[test]
     fn the_status_names_the_threads_that_went_in_otherwise() {
         let mut h = crate::scenario::Harness::new();
-        let warnings = ["Bad: skipped: it has no faces", "Taper is written at its own size, without the clearance: it seals along its taper"];
+        let warnings = [
+            "Bad: skipped: it has no faces",
+            "Stud: face 2: smallest angle 3.16°, short of the 25° asked (stopped by: Narrow, Corner)",
+            "Taper is written at its own size, without the clearance: it seals along its taper",
+        ];
         for kept in [false, true] {
             let sent = json!({"path": "/kept/out.3mf", "slicer": "OrcaSlicer", "copy": kept, "skipped": ["Bad"], "modelled_threads": 4, "warnings": warnings});
             report(&mut h.app, &sent);
             let (status, _, sticky) = h.app.status.clone().unwrap();
             assert!(status.contains("Threads modeled in the file: 4\nTaper is written at its own size"), "{status}");
-            assert!(sticky && !status.contains("skipped: it has no faces"), "{status}");
+            assert!(sticky && !status.contains("skipped: it has no faces") && !status.contains("face 2"), "{status}");
         }
         report(&mut h.app, &json!({"path": "/tmp/out.3mf", "modelled_threads": 4}));
         assert!(h.app.status.as_ref().is_some_and(|s| !s.2 && s.0.ends_with("Threads modeled in the file: 4")), "{:?}", h.app.status);
