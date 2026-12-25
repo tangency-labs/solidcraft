@@ -35,6 +35,7 @@ pub(crate) fn pick(app: &mut SolveApp, section: Section) {
     crate::browser::let_go_of_picks(app);
     crate::browser::let_go_of_welds(app);
     crate::model_notes::select(app, None);
+    crate::sketch3d::pick(app, None);
     app.tree.clear_folder_pick();
     app.tree.picked_components.clear();
     app.tree.picked_timeline_groups.clear();
@@ -55,7 +56,8 @@ pub(crate) fn picked(app: &SolveApp) -> Option<&Section> {
         && t.picked_canvases.is_empty()
         && t.picked_joints.is_empty()
         && t.picked_links.is_empty()
-        && t.picked_timeline_groups.is_empty();
+        && t.picked_timeline_groups.is_empty()
+        && crate::sketch3d::selected(app).is_none();
     (*session == app.session.uid && alone && section.exists(app)).then_some(section)
 }
 
