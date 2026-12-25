@@ -2439,6 +2439,7 @@ mod turned_ball_parts_saved;
 
 mod arc_and_rim_chamfer_saved;
 mod ball_corner_delete_saved;
+mod balls_off_their_seam_saved;
 mod barrel_join;
 mod bent_rod_saved;
 mod bent_tube_loop_reversed_saved;
