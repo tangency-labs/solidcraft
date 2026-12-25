@@ -9,6 +9,7 @@ use solidcraft_kernel_api::history::History;
 use solidcraft_kernel_api::op_values::{
     Boundary, Frame, LoftEndFrame, LoftPoint, LoftShape, LoftShown, RadiusSpline, SpaceLoftPoint, SpaceLoftSection, Taper,
 };
+use solidcraft_kernel_api::picks::EdgeSought;
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{BoolOp, ChamferSide, Continuity, DomeShape, DraftCorner, FilletTurn, FirstFace, Mesh, RailFit, TrimKeep};
 
@@ -680,6 +681,14 @@ pub fn stitch_at_requested_tolerance(_bodies: &[&Body], _tol: f64) -> Result<Bod
     refused("stitch")
 }
 
+/// Surface bodies sewn into one that stays a surface where its shells close.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn stitch_as_surface(_bodies: &[&Body], _tol: f64, _requested: bool) -> Result<Body> {
+    refused("stitch")
+}
+
 /// A body's faces taken apart: each picked face its own surface body, and the faces left, if
 /// any, one surface body.
 ///
@@ -687,6 +696,14 @@ pub fn stitch_at_requested_tolerance(_bodies: &[&Body], _tol: f64) -> Result<Bod
 /// Always, in the stub build.
 pub fn unstitch(_body: &Body, _at: &[Vec3]) -> Result<(Vec<Body>, Option<Body>)> {
     refused("unstitch")
+}
+
+/// A body opened along the picked edges, as solidcore's `surface_ops::unstitch_edges`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn unstitch_edges(_body: &Body, _at: &[Vec3]) -> Result<(Vec<Body>, Option<Body>)> {
+    refused("unstitch edges")
 }
 
 /// The point halfway along the edge each of `picks` takes, as a blend takes it (`blend_edges`),
@@ -708,6 +725,16 @@ pub fn blend_edge_middles(_body: &Body, _picks: &[Vec3]) -> Result<Vec<Vec3>> {
 /// # Errors
 /// Always, in the stub build.
 pub fn blend_edges(_body: &Body, _picks: &[Vec3]) -> Result<Vec<usize>> {
+    refused("blend edges")
+}
+
+/// The edge a copied blend takes for each edge of `sought`, and the point to blend it at: the edge
+/// through the point sought, or the one nearest across it that runs the same way. `None` where
+/// there is no such edge.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn blend_edges_along(_body: &Body, _sought: &[EdgeSought]) -> Result<Vec<Option<(usize, Vec3)>>> {
     refused("blend edges")
 }
 
@@ -1275,6 +1302,15 @@ pub fn curves3d_tool(_body: &Body, _faces: &[usize], _wires: Vec<Vec<PathSeg>>, 
     refused("curves3d tool")
 }
 
+/// `tool` with each closed 3D curve that lies on the faces `faces` of `body` cutting them along
+/// itself only, not where its sweep meets them again; `None` where that changes no curve.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn curves3d_on_faces(_body: &Body, _faces: &[usize], _tool: &SplitTool<'static>) -> Result<Option<SplitTool<'static>>> {
+    refused("curves3d on faces")
+}
+
 /// `tool`, a prism run on past the surface of `face` of `target`, cut at that surface carried on
 /// past the face's edges (a plane without end, a cylinder, cone, sphere or torus along its
 /// surface), keeping the pieces that start at `start`: no on-face test, as the whole profile ends
@@ -1344,6 +1380,13 @@ pub fn cylinder_start_at(_b: &Body, _p: Vec3, _cyl: &crate::CylinderFace, _seam:
 #[must_use]
 pub fn sweep_face_count(_b: &Body) -> usize {
     0
+}
+
+/// The axes of the rounds Offset Face extended beside the faces it moved to make `b`: none known
+/// of a body another kernel holds.
+#[must_use]
+pub fn extended_rounds(_b: &Body) -> &[([f64; 3], [f64; 3])] {
+    &[]
 }
 
 /// What a terminal face is, under the solidcore build's name (#32651).
@@ -1457,6 +1500,14 @@ pub fn mutual_trim(_a: &Body, _b: &Body, _keep_a: TrimKeep, _keep_b: TrimKeep, _
 /// # Errors
 /// None: `None` in the stub build.
 pub fn split_body_not_continued(_body: &Body, _sheet: &Body, _face: usize) -> Result<Option<String>> {
+    Ok(None)
+}
+
+/// Where a plane crosses a place at which a body touches itself: never asked in the stub build.
+///
+/// # Errors
+/// None: `None` in the stub build.
+pub fn touch_on_plane(_body: &Body, _plane: &Plane) -> Result<Option<Vec3>> {
     Ok(None)
 }
 
@@ -1609,6 +1660,7 @@ pub fn loft_sheet_square_ends(
     _continuity: [Continuity; 2],
     _crown: [f64; 2],
     _homogeneous_spacing: bool,
+    _control_point_ends: bool,
 ) -> Result<Body> {
     refused("loft sheet square ends")
 }
@@ -1769,6 +1821,14 @@ pub fn untrim(
     _in_place: bool,
 ) -> Result<Body> {
     refused("untrim")
+}
+
+/// Face `face` trimmed back from its edges by `distance` along it, keeping the regions `keep` picks.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn inset_face(_body: &Body, _face: usize, _distance: f64, _keep: &[Vec3], _tolerance: f64) -> Result<Body> {
+    refused("inset surface")
 }
 
 /// An offset of an edge or curves along face `face`, `distance` toward `toward`.
