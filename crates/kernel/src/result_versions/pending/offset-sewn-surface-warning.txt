@@ -1,0 +1,1 @@
+offset: Offset Surface no longer reports faces as kept apart when stitching restores all their shared edges (#38604)
