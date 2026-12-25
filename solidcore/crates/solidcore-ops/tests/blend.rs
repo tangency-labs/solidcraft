@@ -34335,8 +34335,10 @@ fn assert_chamfered_foot(loft: &Body, made: &Body, d: f64, far: f64, name: &str)
 /// wedge w with the foot; h falls as u grows. One offset r = d tan(a / 2), a the narrowest
 /// wedge, gives the setback r / h(u), so its least is d h(most u) / h(least u).
 ///
-/// The square with corners 6 from its centre, moved 5, 20 up. Held, its chamfer does not close:
-/// it is built with one offset. From (10, 0) to (11, 0), u = -1, and no Q is farther than 11
+/// The square with corners 6 from its centre, moved 5, 20 up. Held, its chamfer is as wide as asked:
+/// the triangle of sides 1 and 1 at the wedge w, sin(w) / 2, its centroid (1 + cos w) / 3 inside
+/// the foot, is 28.83 along it, with the walls read as straight across the foot (they bend, which
+/// is 1% of it). With one offset, as a rim is built that does not close held: from (10, 0) to (11, 0), u = -1, and no Q is farther than 11
 /// from the axis, so -1 is the least u: h = 21.025 / 20 = 1.0512. From (-10, 0) to (-1, 0),
 /// u = 9: h = 12.932 / 20 = 0.6466, so the least setback is at most 0.6466 / 1.0512 = 0.616 d.
 /// The most u is on the sides at (-1, 0). At the angle 90 g degrees off (-10, 0), g from 0 to 1,
@@ -34351,13 +34353,19 @@ fn assert_chamfered_foot(loft: &Body, made: &Body, d: f64, far: f64, name: &str)
 /// setback is at least d h(4.86) / h(2.8) > 0.9 d: nothing is noted.
 #[test]
 fn a_loft_foot_chamfer_much_narrower_than_asked_is_noted() {
+    use solidcore::blend::fillet_executive::session::with_open_chains_one_offset;
     use solidcore_ops::blend::take_narrow_rim_chamfer;
 
     all_fixes();
     let _ = take_narrow_rim_chamfer();
     let square = [[6.0, 0.0], [0.0, 6.0], [-6.0, 0.0], [0.0, -6.0]];
     let (loft, foot) = loft_from_circle_aside(&square, 5.0);
-    let made = chamfered_copy(&loft, &foot, 1.0).unwrap();
+    let held = chamfered_copy(&loft, &foot, 1.0).unwrap();
+    assert_eq!(take_narrow_rim_chamfer(), None);
+    let removed = volume(&loft) - volume(&held);
+    assert!((removed - 28.83).abs() < 0.3, "{removed}");
+
+    let made = with_open_chains_one_offset(|| chamfered_copy(&loft, &foot, 1.0)).unwrap();
     assert!(made.check(CheckLevel::All).unwrap().is_valid());
     let Some([width, asked]) = take_narrow_rim_chamfer() else {
         panic!("nothing noted");
@@ -34400,6 +34408,39 @@ fn a_leaning_loft_foot_chamfer_held_at_the_size_asked_notes_nothing() {
     assert_eq!(take_narrow_rim_chamfer(), None);
     let removed = volume(&loft) - volume(&made);
     assert!(20.0 < removed && removed < 26.5, "{removed}");
+}
+
+/// #39098: the foot of [`a_leaning_loft_foot_chamfer_held_at_the_size_asked_notes_nothing`] is one
+/// closed chain, so its chamfer is the same whichever edge is given first and whichever way round
+/// they follow: 1 wide, with nothing noted. Starting at the last edge it was built with one offset,
+/// 0.339 wide where the walls lean least.
+///
+/// The volume is that test's sum along the foot: the triangle of sides 1 and 1 at the wedge w, of
+/// area sin(w) / 2, its centroid (1 + cos w) / 3 inside the foot, w = atan2(10, u). That is 26.44,
+/// with the walls read as straight across the foot: they bend, which is 1% of it.
+#[test]
+fn a_leaning_loft_foot_chamfer_is_the_same_from_every_edge_and_either_way_round() {
+    use solidcore_ops::blend::take_narrow_rim_chamfer;
+
+    all_fixes();
+    let square = [[5.0, -5.0], [5.0, 5.0], [-5.0, 5.0], [-5.0, -5.0]];
+    let (loft, foot) = loft_from_circle_at(&square, 6.0, 10.0);
+    let whole = volume(&loft);
+    let _ = take_narrow_rim_chamfer();
+    for start in 0..foot.len() {
+        for backwards in [false, true] {
+            let mut edges = foot.clone();
+            edges.rotate_left(start);
+            if backwards {
+                edges[1..].reverse();
+            }
+            let made = chamfered_copy(&loft, &edges, 1.0).unwrap();
+            assert_eq!(take_narrow_rim_chamfer(), None, "{edges:?}");
+            assert!(made.check(CheckLevel::All).unwrap().is_valid(), "{edges:?}");
+            let removed = whole - volume(&made);
+            assert!((removed - 26.44).abs() < 0.3, "{edges:?}: {removed}");
+        }
+    }
 }
 
 /// #38005: the one-offset retry is for rims whose walls meet in creases. A ball cut into a

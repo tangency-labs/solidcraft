@@ -300,3 +300,123 @@ fn a_chamfer_beside_a_notch_near_the_highest_point_has_its_size() {
     let removed = before - volume(&mut s);
     assert!((removed - 1.159_63).abs() < 0.001, "removed {removed}");
 }
+
+/// The loft of #39098: 10 high, from a circle of radius 10 to a 10 x 10 square with its middle at
+/// (6, 0).
+fn leaning_loft() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 0}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10}));
+    run(&mut s, "sketch.line", json!({"points": [[1, -5], [11, -5], [11, 5], [1, 5], [1, -5]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Sketch1"}, {"sketch": "Sketch2"}], "operation": "new", "body_name": "P"}));
+    s
+}
+
+/// #39098: a loft 10 high from a circle of radius 10 to a 10 x 10 square with its middle at (6, 0),
+/// and a chamfer of 1 round its whole foot, picked by any of its four edges. It is 1 wide on both
+/// faces all round, and nothing is said of its width; it was 0.33 wide where the walls lean least.
+/// Two of the foot's edges are stored so that their first use runs against them, and got the
+/// offsets of their far ends.
+///
+/// The triangle it takes has sides 1 and 1 at the angle `w = atan2(10, u)` between the wall and
+/// the flat, `u = 10 - Q . n` for the foot's normal `n` and the square's point `Q` the wall runs to.
+/// Its area `sin(w) / 2` along its centroid's way round, `(1 + cos w) / 3` inside the foot, is 26.44.
+/// The walls bend a little across the foot, which is 1% of it.
+#[test]
+fn a_chamfer_round_a_leaning_lofts_foot_is_as_wide_as_asked() {
+    for pick in [[9.210_609_940_028_85, 3.894_183_423_086_505, 0.0], [0.0, 10.0, 0.0], [-10.0, 0.0, 0.0], [0.0, -10.0, 0.0]] {
+        let mut s = leaning_loft();
+        let whole = volume(&mut s);
+        run(&mut s, "solid.chamfer", json!({"edges": [pick], "distance": 1, "tangent_chain": true}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{pick:?}: {:?}", s.model.results);
+        let removed = whole - volume(&mut s);
+        assert!((removed - 26.44).abs() < 0.3, "{pick:?}: {removed}");
+    }
+}
+
+/// #39098: the foot of [`leaning_loft`] with its four edges named one by one, in each of their 24
+/// orders. The same chamfer comes out every time: the 26.44 above. Named so that the edge at
+/// (0, 10) came before the one at (10, 0) and that one before the one at (0, -10), it took 10.48.
+#[test]
+fn a_leaning_lofts_foot_chamfer_is_the_same_whatever_order_its_edges_are_named_in() {
+    let picks = [[-10, 0, 0], [0, 10, 0], [10, 0, 0], [0, -10, 0]];
+    let mut s = leaning_loft();
+    let whole = volume(&mut s);
+    let mut wrong = Vec::new();
+    for order in 0..256 {
+        let order = [order / 64, order / 16 % 4, order / 4 % 4, order % 4];
+        if (0..4).any(|i| !order.contains(&i)) {
+            continue;
+        }
+        let edges = order.map(|i| picks[i]);
+        run(&mut s, "solid.chamfer", json!({"edges": edges, "distance": 1, "tangent_chain": false}));
+        let removed = whole - volume(&mut s);
+        let quiet = s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none());
+        if !quiet || (removed - 26.44).abs() > 0.3 {
+            wrong.push(format!("{edges:?}: {removed}"));
+        }
+        run(&mut s, "edit.undo", json!({}));
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// #39098: lofts from a circle to a square that stands beside it, so that the wall on the square's
+/// far side is nearly upright, and an equal chamfer round the whole foot. It takes what the sum of
+/// [`a_chamfer_round_a_leaning_lofts_foot_is_as_wide_as_asked`] gives, with `u = r - Q . n` over the
+/// loft's height, to 3% for the walls' bend across the foot:
+///
+/// - r 10.112, a square of 11.98 at (-3.51, 4.949), 8.094 high, 1.248 wide: 40.516 mm³;
+/// - r 9.599, a square of 7.318 at (5.759, 0), 22.039 high, 0.563 wide: 8.942 mm³.
+#[test]
+fn a_chamfer_round_a_loft_foot_under_an_upright_wall_is_as_wide_as_asked() {
+    let foot = json!([[10.112, 0, 0], [0, -10.112, 0], [0, 10.112, 0], [-10.112, 0, 0]]);
+    let one = json!([[9.183_850_103_987_245, -2.792_435_902_128_01, 0]]);
+    let cases = [
+        (10.112, 11.98, [-3.51, 4.949], 8.094, json!({"edges": foot, "distance": 1.248, "tangent_chain": false}), 40.516),
+        (9.599, 7.318, [5.759, 0.0], 22.039, json!({"edges": one, "distance": 0.563, "tangent_chain": true}), 8.942),
+    ];
+    for (radius, side, middle, height, chamfer, want) in cases {
+        let [x, y] = middle;
+        let h = side / 2.0;
+        let square = [[x - h, y - h], [x + h, y - h], [x + h, y + h], [x - h, y + h], [x - h, y - h]];
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 0}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": radius}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": height}));
+        run(&mut s, "sketch.line", json!({"points": square}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Sketch1"}, {"sketch": "Sketch2"}], "operation": "new", "body_name": "P"}));
+        let whole = volume(&mut s);
+        run(&mut s, "solid.chamfer", chamfer);
+        assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{radius}: {:?}", s.model.results);
+        let removed = whole - volume(&mut s);
+        assert!((removed - want).abs() < 0.03 * want, "{radius}: {removed}, not {want}");
+    }
+}
+
+/// #39098: `chamfer-round-a-loft-foot-0.72.0.sc`, saved by the 0.72.0 release CLI, is
+/// [`leaning_loft`] with a chamfer of 1 picked at (0, 10, 0), which 0.72.0 made 0.33 wide at its
+/// narrowest. It opens as saved, the note says that P came out differently, and Undo shows the
+/// chamfer as wide as asked, which takes the 26.44 of
+/// [`a_chamfer_round_a_leaning_lofts_foot_is_as_wide_as_asked`].
+#[test]
+fn a_chamfer_0_72_0_made_too_narrow_round_a_loft_foot_gets_its_width() {
+    let whole = volume(&mut leaning_loft());
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-round-a-loft-foot-0.72.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = volume(&mut s);
+    assert!((saved - 1_967.461_706).abs() < 1e-5, "shown as saved: {saved}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("P came out differently"), "{said}");
+    let kept = volume(&mut s);
+    assert!((kept - saved).abs() < 1e-9, "kept as saved: {kept}");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", s.model.results);
+    let removed = whole - volume(&mut s);
+    assert!((removed - 26.44).abs() < 0.3, "rebuilt: {removed}");
+}

@@ -12224,11 +12224,16 @@ fn chamfer_sides_impl_in(
 ///
 /// Before that, `attempt` runs once more with the seams cleared ([`with_seams_cleared`]): a
 /// cylinder's seam is only its parameterisation, and one that splits the chain or lies under its
-/// end must not cost the chamfer its setback (solidcraft#38020). Where that is refused too, the
-/// rest goes as if it had not run.
+/// end must not cost the chamfer its setback (solidcraft#38020). Then once with the corners solved
+/// from their own stations ([`with_corner_stations`], solidcraft#39098): the foot of a leaning loft
+/// closes that way whichever edge comes first. Where both are refused too, the rest goes as if they
+/// had not run.
+///
+/// [`with_corner_stations`]: solidcore::blend::fillet_executive::session::with_corner_stations
 fn held_or_one_offset<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result<T> {
     use solidcore::blend::fillet_executive::session::{
-        noting_narrow_rims, open_chains_held_stationwise, with_open_chains_one_offset,
+        noting_narrow_rims, open_chains_held_stationwise, with_corner_stations,
+        with_open_chains_one_offset,
     };
     let before = open_chains_held_stationwise();
     // the body as the attempt finds it: a failed attempt leaves it so, and the retry keeps a
@@ -12249,6 +12254,13 @@ fn held_or_one_offset<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result
         Err(e) => e,
     };
     match crate::body::expecting_unchanged(body, edits, || with_seams_cleared(&attempt)) {
+        Ok(built) => return Ok(built),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+            return Err(e);
+        }
+        Err(_) => {}
+    }
+    match crate::body::expecting_unchanged(body, edits, || with_corner_stations(&attempt)) {
         Ok(built) => return Ok(built),
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
             return Err(e);
