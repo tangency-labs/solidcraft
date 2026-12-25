@@ -962,7 +962,9 @@ pub(crate) fn shadow(
     }
     let loops = assemble(&r, pieces, around, sheet_outline)?;
     let regions = nest(loops)?;
-    // The holes the walls leave in both faces lie within the shadow.
+    // The holes the walls leave in both faces lie within the shadow, or, where a wall is one face
+    // with an older cut's, along an edge the sheet already had (#40692).
+    let mut before: Option<Vec<Region2>> = None;
     let near_rim = if has_boundary { (tol * 100.0).max(sag * 2.0) } else { tol * 100.0 };
     for edge in &edges {
         if let Kind::Rim { .. } = edge.kind {
@@ -970,7 +972,12 @@ pub(crate) fn shadow(
                 let at = slab.depth(p).ok_or_else(unread)?.at;
                 let at = Vec2::new(at.x, at.y + if slab.angular() { ((around - at.y) / TAU).round() * TAU } else { 0.0 });
                 let near = regions.iter().any(|g| region_holds(g, at) || outline_distance(g, at) <= near_rim);
-                if !near {
+                let mut on_an_old_edge = || {
+                    let old = before
+                        .get_or_insert_with(|| sheet_outline.and_then(|pieces| flat_outline(&r, pieces, &String::new).ok()).unwrap_or_default());
+                    old.iter().any(|g| outline_distance(g, at) <= near_rim)
+                };
+                if !near && !on_an_old_edge() {
                     return Err(format!("its walls on {name} overlap in the flat: not supported yet"));
                 }
             }
@@ -1078,7 +1085,8 @@ fn assemble(r: &Reader, pieces: Vec<Piece>, around: f64, sheet_outline: Option<&
     let mut open_chains: Vec<(Vec<Seg2>, Vec<Vec2>, Vec2)> = Vec::new();
 
     // Open paths starting at degree-1 endpoints (ending at another degree-1 endpoint).
-    if let Some(sheet_pieces) = sheet_outline {
+    if let Some(sheet_pieces) = sheet_outline.filter(|_| degree.contains(&1)) {
+        let outline = flat_outline(r, sheet_pieces, &broken)?;
         for start_node in 0..nodes.len() {
             if degree.get(start_node) != Some(&1) {
                 continue;
@@ -1089,6 +1097,9 @@ fn assemble(r: &Reader, pieces: Vec<Piece>, around: f64, sheet_outline: Option<&
             };
             let (cycle, _) = walk_chain(start_piece, start_node, &ends, &mut used, &broken)?;
             if let Some((mut segs, mut chain_juncs)) = cycle_to_segs(r, &pieces, &cycle, false, around, &broken)? {
+                // What of it runs along an edge the sheet already had is no part of this cut's
+                // outline (a wall in one plane with an older cut's is one face with it, #40692).
+                segs = cad_geom::loop_close::without_runs_along(segs, &outline, r.tol);
                 let probe = orient_open_chain(r, &pieces, &cycle, &mut segs, &broken)?;
                 chain_juncs.extend(segs.first().map(Seg2::start));
                 chain_juncs.extend(segs.last().map(Seg2::end));
@@ -1096,7 +1107,7 @@ fn assemble(r: &Reader, pieces: Vec<Piece>, around: f64, sheet_outline: Option<&
             }
         }
         if !open_chains.is_empty() {
-            let (mut boundary_loops, mut b_juncs) = close_open_chains(r, sheet_pieces, open_chains, &broken)?;
+            let (mut boundary_loops, mut b_juncs) = close_open_chains(r, &outline, open_chains, &broken)?;
             loops.append(&mut boundary_loops);
             junctions.append(&mut b_juncs);
         }
@@ -1309,28 +1320,37 @@ fn orient_open_chain(
             steps.push([from.at, to.at]);
         }
     }
+    // A step from a stretch taken off the chain lies in an older cut, and tells nothing of this one.
+    let beside = |[from, _]: &[Vec2; 2]| segs.iter().any(|s| s.point_at(s.closest_param(*from).clamp(0.0, 1.0)).dist(*from) <= h);
+    if steps.iter().any(beside) {
+        steps.retain(beside);
+    }
     orient_chain(segs, &steps, h).map_err(|_| broken())
 }
 
-/// Close open chains ending on the sheet's outer boundary along the outline of the flat: the
-/// union of `sheet_pieces`' regions, its loops walked by [`close_chains`]. Each chain comes with a
-/// point of the hole beside it, which the outline it closes must hold: else the chain was closed
-/// round the material, and the cut is refused.
-fn close_open_chains(
-    r: &Reader,
-    sheet_pieces: &[(Carrier<'_>, Region2)],
-    chains: Vec<(Vec<Seg2>, Vec<Vec2>, Vec2)>,
-    broken: &dyn Fn() -> String,
-) -> Result<(Vec<Loop2>, Vec<Vec2>), String> {
+/// The outline of the flat: the union of `sheet_pieces`' regions.
+fn flat_outline(r: &Reader, sheet_pieces: &[(Carrier<'_>, Region2)], broken: &dyn Fn() -> String) -> Result<Vec<Region2>, String> {
     let raw: Vec<Region2> = sheet_pieces.iter().map(|(_, reg)| reg.clone()).filter(|reg| !reg.outer.segs.is_empty()).collect();
     if raw.is_empty() {
         return Err(broken());
     }
-    let outline = if raw.len() == 1 { raw } else { planar_regions_boolean(&raw[..1], &raw[1..], BoolOp::Union, r.tol).map_err(|_| broken())? };
+    if raw.len() == 1 { Ok(raw) } else { planar_regions_boolean(&raw[..1], &raw[1..], BoolOp::Union, r.tol).map_err(|_| broken()) }
+}
+
+/// Close open chains ending on the sheet's outer boundary along the `outline` of the flat, its
+/// loops walked by [`close_chains`]. Each chain comes with a
+/// point of the hole beside it, which the outline it closes must hold: else the chain was closed
+/// round the material, and the cut is refused.
+fn close_open_chains(
+    r: &Reader,
+    outline: &[Region2],
+    chains: Vec<(Vec<Seg2>, Vec<Vec2>, Vec2)>,
+    broken: &dyn Fn() -> String,
+) -> Result<(Vec<Loop2>, Vec<Vec2>), String> {
     let max_snap = (r.tol * 100.0).max(r.sag * 2.0);
     let mut junctions: Vec<Vec2> = chains.iter().flat_map(|(_, juncs, _)| juncs.iter().copied()).collect();
     let open: Vec<OpenChain> = chains.into_iter().map(|(segs, _, probe)| OpenChain { segs, probe }).collect();
-    let closed = close_chains(&open, &outline, max_snap).map_err(|_| broken())?;
+    let closed = close_chains(&open, outline, max_snap).map_err(|_| broken())?;
     junctions.extend(closed.ends.iter().flatten().copied());
     Ok((closed.loops, junctions))
 }
