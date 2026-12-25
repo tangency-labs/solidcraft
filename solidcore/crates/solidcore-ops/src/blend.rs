@@ -12226,11 +12226,17 @@ fn chamfer_sides_impl_in(
 /// cylinder's seam is only its parameterisation, and one that splits the chain or lies under its
 /// end must not cost the chamfer its setback (solidcraft#38020). Where that is refused too, the
 /// rest goes as if it had not run.
+///
+/// A chain with a straight edge that has its own offset (solidcraft#36730) keeps it in every try:
+/// one offset for the chain would make that edge another size all along, with no message
+/// (solidcraft#40078). Where nothing else was held, the try with one offset is the first one again
+/// and is left out.
 fn held_or_one_offset<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result<T> {
     use solidcore::blend::fillet_executive::session::{
-        noting_narrow_rims, open_chains_held_stationwise, with_open_chains_one_offset,
+        chains_keeping_own_offsets, noting_narrow_rims, open_chains_held_stationwise,
+        with_open_chains_one_offset,
     };
-    let before = open_chains_held_stationwise();
+    let (before, own_before) = (open_chains_held_stationwise(), chains_keeping_own_offsets());
     // the body as the attempt finds it: a failed attempt leaves it so, and the retry keeps a
     // result only on the body still so (another call may change it between the two, and the
     // picks are indices into its lists)
@@ -12245,15 +12251,24 @@ fn held_or_one_offset<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
             return Err(e);
         }
-        Err(e) if open_chains_held_stationwise() == before => return Err(e),
+        Err(e)
+            if open_chains_held_stationwise() == before
+                && chains_keeping_own_offsets() == own_before =>
+        {
+            return Err(e);
+        }
         Err(e) => e,
     };
+    let one_offset_differs = open_chains_held_stationwise() != before;
     match crate::body::expecting_unchanged(body, edits, || with_seams_cleared(&attempt)) {
         Ok(built) => return Ok(built),
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
             return Err(e);
         }
         Err(_) => {}
+    }
+    if !one_offset_differs {
+        return Err(refused);
     }
     match refused {
         // a refusal as too large for its faces (the room checks of a chamfer held at every

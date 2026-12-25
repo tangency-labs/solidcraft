@@ -1026,6 +1026,27 @@ fn steady_beside_planes<C: PartialEq>(
     Ok(out)
 }
 
+/// Whether neither face of edge `id` bends in the section square to it, at its ends and its middle
+/// ([`section_bends`]).
+///
+/// # Errors
+///
+/// Those of the topology reads and the evaluations.
+fn flat_across(k: &Kernel, b: &mut crate::Brep, id: EdgeId) -> Result<bool> {
+    let u0 = edge::blend_edgeuse(k, b, id)?
+        .ok_or_else(|| defect(OP_ALONG, "the edge's blend edge use was found above"))?;
+    let u1 = eu1::radial(b, u0)?.ok_or_else(|| defect(OP_ALONG, RADIAL_OF_BLENDABLE))?;
+    let interval = b.edge(id)?.interval;
+    for at in [0.0, 0.5, 1.0] {
+        let flat = section_bends(k, b, u0, u1, interval.evaluate(at))?
+            .is_some_and(|bends| bends.iter().all(|x| x.abs() <= chamfer_section::STRAIGHT));
+        if !flat {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Whether an edge of `edges` off the chain `on_chain` (indices into `edges`) has a face one of
 /// the chain's edges has: another blend of the call shares a face with the chain.
 ///
@@ -1889,8 +1910,11 @@ impl FilletSession<'_> {
         // where a spline face is flat) holds its size with one offset, as an edge between planes
         // does. Where the chain's edges between planes ask for another offset, taking theirs
         // makes it another size (#36730): it keeps its own, and the chain's other edges are held
-        // station by station, as between two edges between planes that differ.
-        if !conic && !super::open_chains_one_offset() {
+        // station by station, as between two edges between planes that differ. So too where the
+        // blend is tried again with one offset for its open chains: refused with its own, the
+        // edge would be built the wrong size all along it, with no message (#40078).
+        let mut keeps_own = vec![false; edges.len()];
+        if !conic {
             let steady = steady_beside_planes(
                 k,
                 target,
@@ -1901,14 +1925,23 @@ impl FilletSession<'_> {
                 &wedges,
             )?;
             if !steady.is_empty() {
-                super::note_open_chain_stationwise();
+                super::note_chain_keeping_own_offsets();
             }
             for index in steady {
-                if let Some(slot) = between_planes.get_mut(index) {
-                    *slot = true;
-                }
-                if let Some(&id) = edges.get(index) {
+                let Some(&id) = edges.get(index) else {
+                    continue;
+                };
+                // beside a face that bends across the edge it is held station by station with
+                // the others: those read the wedge at the chamfer's feet, not at the edge, so an
+                // offset measured at the edge would not meet theirs
+                if flat_across(k, target, id)? {
+                    if let Some(slot) = between_planes.get_mut(index) {
+                        *slot = true;
+                    }
                     self.objects.own_offset_chamfers.push(id);
+                }
+                for (keeps, chain) in keeps_own.iter_mut().zip(&chains) {
+                    *keeps |= Some(chain) == chains.get(index);
                 }
             }
         }
@@ -1943,6 +1976,14 @@ impl FilletSession<'_> {
                     wedge = anchor;
                     conflicting_planes = false;
                 }
+            }
+            let keeps_own = keeps_own.get(index).copied().unwrap_or(false);
+            if keeps_own && !between_planes.get(index).copied().unwrap_or(false) {
+                conflicting_planes = true;
+                wedge = wedges
+                    .get(index)
+                    .copied()
+                    .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
             }
             let mut on_chain = Vec::new();
             let mut uniform = true;
@@ -2019,7 +2060,7 @@ impl FilletSession<'_> {
                     ChamferSize::DistanceAngle { .. } => {
                         !conic
                             && conflicting_planes
-                            && !super::open_chains_one_offset()
+                            && (keeps_own || !super::open_chains_one_offset())
                             && on_chain.iter().all(|&other| {
                                 wedges.get(other).copied().is_some_and(|w| {
                                     matches!(
@@ -2185,7 +2226,7 @@ impl FilletSession<'_> {
                 note_narrow_rim(k, target, edges, &on_chain, size, wedge)?;
             }
             let stationwise = varying_chain && equal_chamfer && !planes(&index);
-            if stationwise && matches!(size, ChamferSize::DistanceAngle { .. }) {
+            if stationwise && !keeps_own && matches!(size, ChamferSize::DistanceAngle { .. }) {
                 // refused, it is built as before
                 super::note_open_chain_stationwise();
             }
