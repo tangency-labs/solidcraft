@@ -1676,6 +1676,7 @@ surface.edit_face .moves<EditMoves>[].by<PointExpr3>.z LengthExpr
 surface.edit_face .moves<EditMoves>[].by<PointExpr3>[] LengthExpr
 surface.extend .distance LengthExpr
 surface.extend .edges[] Point3
+surface.extend .face Point3
 surface.extend .up_to.point Point3
 surface.extend .up_to<Plane>.origin PointExpr3
 surface.extend .up_to<Plane>.origin<PointExpr3>.x LengthExpr

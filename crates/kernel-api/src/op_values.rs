@@ -243,6 +243,18 @@ pub struct ExtendOptions<'a, B> {
     /// exclusive): 0 continues the surface tangent to it; positive turns the strip toward the
     /// side the face's normal points to, negative away. The other modes ignore it.
     pub angle: f64,
+    /// The law extension's reference face, by a point on it: the face beside the picked edges
+    /// the angle is measured from and the strip leaves, away from it. It matters for an edge
+    /// between two faces; `None` takes the face beside the most picked edges, as Surface › Ruled
+    /// does. The other modes refuse it.
+    pub face: Option<Vec3>,
+    /// How the law extension's strips meet at a sharp corner of a chain, as Surface › Ruled's do.
+    /// The other modes refuse round corners, and so does `direction`, whose strips meet at every
+    /// corner.
+    pub corners: RuledCorners,
+    /// The law extension's rulings along this fixed direction (its length is not read) instead of
+    /// at `angle` to the surface, which is then not read. The other modes refuse it.
+    pub direction: Option<Vec3>,
 }
 
 /// What is said of [`ExtendNote::TangentFollowsSurface`]: a tangent extension that could not run
@@ -279,6 +291,20 @@ pub enum ExtendNote {
     /// (flat strips off the picked edges would not meet), so the trim grew along the surface
     /// instead and the extension bends with it.
     TangentFollowsSurface,
+    /// A law extension off edges between two faces (a solid's edges, a sheet's seams): the result
+    /// is the strip alone, a new surface body whose faces are made from those edges, and the body
+    /// extended is left as it is (#35407).
+    StandsAlone,
+    /// Said beside [`ExtendNote::StandsAlone`]: no reference face was given ([`ExtendOptions::face`])
+    /// and the picked edges don't settle it, two faces lying beside equally many of them (one
+    /// picked edge's always do). The strip leaves the one, its angle measured from it; the other
+    /// would turn it another way. Not said along a fixed direction ([`ExtendOptions::direction`]),
+    /// which takes nothing from the face.
+    ReferenceFaceTaken {
+        /// A point on the face taken, clear of its edges, in the body's frame, and one on the
+        /// other face: what `face` takes to use it instead. `None` where the kernel finds none.
+        points: Option<(Vec3, Vec3)>,
+    },
 }
 
 // Copied as references are, whatever `B` is (a derive would ask `B: Copy`).

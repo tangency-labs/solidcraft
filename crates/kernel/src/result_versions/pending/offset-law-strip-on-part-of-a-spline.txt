@@ -1,0 +1,1 @@
+offset: an Angle extension off an edge that uses only part of its spline (an imported edge may) builds, instead of being refused as not sewn to the surface: its strip was as long as the whole spline (#35407)

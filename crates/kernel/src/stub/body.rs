@@ -2920,6 +2920,9 @@ mod tests {
             limit: crate::ExtendLimit::UpToBody(&body),
             neighbours: false,
             angle: 0.0,
+            face: None,
+            corners: crate::RuledCorners::Mitre,
+            direction: None,
         };
         assert!(crate::extend_surface_growing_target(&body, &[], &opts).is_err());
         assert!(crate::query::FaceSurface::of_body(&body, 0).is_err());

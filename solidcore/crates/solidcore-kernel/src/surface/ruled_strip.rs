@@ -9,6 +9,9 @@
 //! - Folding: where the far edge runs against the edge (or stands still), the rulings between
 //!   have crossed and the strip overlaps itself ([`folds`], [`strip_folds`] at
 //!   [`FOLD_SAMPLES`] parameters).
+//! - Turning back: along a fixed direction the far edge is the edge moved, and never runs
+//!   against it; there the strip overlaps itself where the edge passes along the direction and
+//!   runs back beside it ([`turns_back`], proved on its Bernstein coefficients).
 //! - Closeness: a free far edge is fitted to its rulings' ends; it strays when it passes more
 //!   than a tolerance ([`far_tolerance`]) from them at any of [`STRAY_SAMPLES`] parameters
 //!   ([`strays`]; sampled only, no whole-span bound: see its notes). The edge's spans are then
@@ -18,6 +21,7 @@
 //! Not upstream: no counterpart in SMLib. Deviations: none. No recursion.
 
 use crate::geom::vector3d::Vec3;
+use crate::prism::profile::{derivative, product};
 
 /// The largest law-extension angle (radians, either way): a right angle, where the strip stands
 /// along the surface's normal (a perpendicular extension). An angle past it within
@@ -35,6 +39,13 @@ pub const FAR_TOLERANCE: f64 = 1e-5;
 /// Parameters along a strip, ends included, where [`strip_folds`] compares its far edge with
 /// its edge.
 pub const FOLD_SAMPLES: usize = 64;
+
+/// The sine of the angle between an edge and the fixed direction its strip runs along, at or under
+/// which the edge runs along the direction ([`turns_back`]).
+pub const ALONG_SINE: f64 = 1e-9;
+
+/// Most times [`turns_back`] halves a span: past it a part is a rounding of the parameter.
+pub const TURN_HALVINGS: usize = 50;
 
 /// Parameters along a free strip, ends included, where [`strays`] measures its far edge against
 /// its rulings' ends.
@@ -82,6 +93,100 @@ pub fn strip_folds(mut at: impl FnMut(f64) -> Option<(Vec3, Vec3)>) -> Option<bo
         }
     }
     Some(false)
+}
+
+/// Whether a strip along the fixed direction `direction` turns back over itself: whether its
+/// edge, the positive-weight spline on `knots` with homogeneous control points `ctrl`, reverses
+/// as seen along the direction. `None` for an edge that is no such spline, or a direction of no
+/// length.
+///
+/// The edge reverses only where it runs along the direction, where its tangent's part square to
+/// the direction (its side) vanishes, or at a corner of its own that folds straight back
+/// ([`fold_back`]). The sides over a Bézier span are a Bernstein polynomial, so a span whose
+/// coefficients all lie on one side of a plane through the origin has no such point in it: that
+/// proves it, over the whole span. A span not proved is halved, and one still not proved when all
+/// its coefficients are within [`ALONG_SINE`] of none, or after [`TURN_HALVINGS`], is taken to
+/// run along the direction: what is not proved clear turns back.
+#[must_use]
+pub fn turns_back(knots: &[f64], ctrl: &[[f64; 4]], direction: Vec3) -> Option<bool> {
+    let d = direction * (1.0 / direction.length());
+    if !(d.x.is_finite() && d.y.is_finite() && d.z.is_finite()) {
+        return None;
+    }
+    let degree = knots.len().checked_sub(ctrl.len() + 1)?;
+    let mut last: Option<Vec3> = None;
+    for span in crate::curve::spline_projection::bezier_spans(degree, knots, ctrl).ok()? {
+        let (sides, none) = sides(&span, d)?;
+        let first = vec3(sides.first()?);
+        if last.is_some_and(|l| fold_back(l, first)) {
+            return Some(true);
+        }
+        last = sides.last().map(vec3);
+        let mut parts = vec![(sides, 0)];
+        while let Some((part, halvings)) = parts.pop() {
+            let mean = part
+                .iter()
+                .fold(Vec3::new(0.0, 0.0, 0.0), |m, s| m + vec3(s));
+            let clear = none * mean.length();
+            if part.iter().all(|s| vec3(s).dot(mean) > clear) {
+                continue;
+            }
+            if halvings >= TURN_HALVINGS || part.iter().all(|s| vec3(s).length() <= none) {
+                return Some(true);
+            }
+            let (a, b) = crate::eval::query::halves(&part);
+            parts.push((a, halvings + 1));
+            parts.push((b, halvings + 1));
+        }
+    }
+    Some(false)
+}
+
+/// The sides of the Bézier span `ctrl` (homogeneous) along the unit `d`: the Bernstein
+/// coefficients of its tangent (the numerator `P' w − P w'` of the derivative of `P / w`, a
+/// positive multiple of it) crossed with `d`, and the length at or under which one counts as
+/// none: [`ALONG_SINE`] of the longest tangent coefficient, and the products' rounding.
+fn sides(ctrl: &[[f64; 4]], d: Vec3) -> Option<(Vec<[f64; 3]>, f64)> {
+    // About the span's first point, so a span far out loses nothing to its place.
+    let &[x0, y0, z0, w0] = ctrl.first()?;
+    let origin = [x0 / w0, y0 / w0, z0 / w0];
+    let w: Vec<f64> = ctrl.iter().map(|h| h[3]).collect();
+    let dw = derivative(&w);
+    let mut rounding = 0.0;
+    let mut tangents = vec![[0.0; 3]; 2 * ctrl.len() - 2];
+    for (axis, at) in origin.iter().enumerate() {
+        let p: Option<Vec<f64>> = ctrl
+            .iter()
+            .map(|h| Some(h.get(axis)? - at * h[3]))
+            .collect();
+        let p = p?;
+        let ((up, e), (down, f)) = (product(&derivative(&p), &w)?, product(&p, &dw)?);
+        rounding += e + f;
+        for (t, (a, b)) in tangents.iter_mut().zip(up.iter().zip(&down)) {
+            *t.get_mut(axis)? = a - b;
+        }
+    }
+    let longest = tangents
+        .iter()
+        .fold(0.0_f64, |m, t| m.max(vec3(t).length()));
+    let across = |t: &[f64; 3]| {
+        let s = vec3(t).cross(d);
+        [s.x, s.y, s.z]
+    };
+    Some((
+        tangents.iter().map(across).collect(),
+        ALONG_SINE * longest + rounding,
+    ))
+}
+
+/// Whether two sides, before and after a corner of an edge, point against each other (within
+/// [`ALONG_SINE`]): the edge, seen along the direction, folds straight back there.
+fn fold_back(a: Vec3, b: Vec3) -> bool {
+    a.dot(b) < 0.0 && a.cross(b).length() <= ALONG_SINE * a.length() * b.length()
+}
+
+fn vec3(a: &[f64; 3]) -> Vec3 {
+    Vec3::new(a[0], a[1], a[2])
 }
 
 /// Whether a far edge strays more than `tol` from its rulings' ends at any of [`STRAY_SAMPLES`]
@@ -207,6 +312,94 @@ mod tests {
         assert_eq!(strip(11.6), Some(true));
         assert_eq!(strip(15.0), Some(true));
         assert_eq!(strip_folds(|_| None), None);
+    }
+
+    /// [`turns_back`] on one Bézier span with weights 1 through `points`.
+    fn span_turns_back(points: &[[f64; 3]], d: Vec3) -> Option<bool> {
+        let n = points.len();
+        let knots = [vec![0.0; n], vec![1.0; n]].concat();
+        let ctrl: Vec<[f64; 4]> = points.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect();
+        turns_back(&knots, &ctrl, d)
+    }
+
+    /// Edges seen along z. In a plane: x = 4t(1 − t), z = 10t reverses at t = 1/2; x = 4t − t²
+    /// (x' = 4 − 2t) does not. Not in a plane: the curve (12t − 20t², (12t − 20t²)²/10, 10t), on a
+    /// cylinder along z, reverses at t = 0.3; seen along y its tangent (12 − 40t, ·, 10) only
+    /// turns, by atan 1.2 + atan 2.8 = 120.6°. A straight edge along z runs along it all the way.
+    #[test]
+    fn a_strip_along_a_direction_turns_back_where_its_edge_runs_along_it() {
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let up = [[0.0, 0.0, 0.0], [2.0, 0.0, 5.0], [0.0, 0.0, 10.0]];
+        assert_eq!(span_turns_back(&up, z), Some(true));
+        assert_eq!(span_turns_back(&up, z * -3.0), Some(true));
+        let on = [[0.0, 0.0, 0.0], [2.0, 0.0, 5.0], [3.0, 0.0, 10.0]];
+        assert_eq!(span_turns_back(&on, z), Some(false));
+        let far = on.map(|p| [p[0] + 1e6, p[1] - 1e6, p[2] + 1e6]);
+        assert_eq!(span_turns_back(&far, z), Some(false));
+        // t is i/4, t² i(i − 1)/12, t³ 0, 0, 0, 1/4, 1 and t⁴ 0, 0, 0, 0, 1; y is
+        // 14.4t² − 48t³ + 40t⁴.
+        let round = [
+            [0.0, 0.0, 0.0],
+            [3.0, 0.0, 2.5],
+            [8.0 / 3.0, 2.4, 5.0],
+            [-1.0, -4.8, 7.5],
+            [-8.0, 6.4, 10.0],
+        ];
+        assert_eq!(span_turns_back(&round, z), Some(true));
+        assert_eq!(
+            span_turns_back(&round, Vec3::new(0.0, 1.0, 0.0)),
+            Some(false)
+        );
+        let along = [[1.0, 2.0, 0.0], [1.0, 2.0, 5.0]];
+        assert_eq!(span_turns_back(&along, z), Some(true));
+        assert_eq!(span_turns_back(&along, Vec3::new(0.0, 0.0, 0.0)), None);
+        assert_eq!(turns_back(&[0.0, 1.0], &[], z), None);
+    }
+
+    /// Two reversals 0.002 of the edge apart, closer than any sampling would tell: x' =
+    /// (t − a)(t − b) for a = 0.401, b = 0.403, so x = t³/3 − (a + b)t²/2 + abt, with z = 10t.
+    /// With x' = (t − a)² + 10⁻⁶ instead the edge passes z 10⁻⁷ rad off and never reverses.
+    #[test]
+    fn two_reversals_close_together_are_both_found() {
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let cubic = |t2: f64, t: f64| {
+            [
+                [0.0, 0.0, 0.0],
+                [t / 3.0, 0.0, 10.0 / 3.0],
+                [2.0 * t / 3.0 + t2 / 3.0, 0.0, 20.0 / 3.0],
+                [t + t2 + 1.0 / 3.0, 0.0, 10.0],
+            ]
+        };
+        let (a, b) = (0.401, 0.403);
+        assert_eq!(
+            span_turns_back(&cubic(-(a + b) / 2.0, a * b), z),
+            Some(true)
+        );
+        assert_eq!(span_turns_back(&cubic(-a, a * a + 1e-6), z), Some(false));
+    }
+
+    /// A weighted edge, the quarter circle from (1, 0) to (0, 1): its tangent runs along (−1, 1)
+    /// at 45° and never along (1, 1). An edge of two straight pieces reverses at its corner where
+    /// they lie over each other seen along z, and does not where the second leaves to the side.
+    #[test]
+    fn an_arc_and_a_corner_turn_back() {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let arc = [[1.0, 0.0, 0.0, 1.0], [w, w, 0.0, w], [0.0, 1.0, 0.0, 1.0]];
+        let knots = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        assert_eq!(
+            turns_back(&knots, &arc, Vec3::new(-1.0, 1.0, 0.0)),
+            Some(true)
+        );
+        assert_eq!(
+            turns_back(&knots, &arc, Vec3::new(1.0, 1.0, 0.0)),
+            Some(false)
+        );
+        let bent = |end: [f64; 4]| {
+            let ctrl = [[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 1.0, 1.0], end];
+            turns_back(&[0.0, 0.0, 1.0, 2.0, 2.0], &ctrl, Vec3::new(0.0, 0.0, 1.0))
+        };
+        assert_eq!(bent([0.0, 0.0, 2.0, 1.0]), Some(true));
+        assert_eq!(bent([1.0, 1.0, 2.0, 1.0]), Some(false));
     }
 
     /// A far edge 1e-4 off its rulings' ends in the middle only (f = 1/2): it strays past 5e-5,

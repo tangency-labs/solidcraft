@@ -4519,6 +4519,67 @@ fn extend_dialog_builds_a_law_extension_at_an_angle_and_reopens_it() {
     assert_eq!(crate::timeline::icon_of(&h.app.session.doc.features.last().unwrap().kind), "surface_extend");
 }
 
+/// Round corners and a fixed direction (#34043) have no row in the Extend window: OK on the
+/// unchanged window rebuilds the same feature with either. The Angle row is empty while a
+/// direction stands; an angle put in, 30° or 0°, takes its place. Continue drops the corners.
+#[test]
+fn the_extend_window_keeps_a_law_extensions_corners_and_direction() {
+    let mut h = law_sheet();
+    let ok = |h: &mut crate::scenario::Harness| {
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    };
+    let edit = |h: &mut crate::scenario::Harness| {
+        let name = h.app.session.doc.features.last().unwrap().name.clone();
+        h.step(&json!({"call":"ui.editFeature","params":{"feature": name}})).unwrap();
+        h.frames(4);
+    };
+    let law = |extra: serde_json::Value| {
+        let mut p = json!({"body":"Sheet","edges":[[10,5,0]],"distance":"5 mm","mode":"law"});
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        p
+    };
+    h.app.run("surface.extend", law(json!({"direction":[0.0,0.0,1.0]}))).unwrap();
+    h.frames(4);
+    let made = last_extend(&h);
+    assert_eq!(made["direction"], json!([0.0, 0.0, 1.0]));
+    edit(&mut h);
+    ok(&mut h);
+    assert_eq!(last_extend(&h), made);
+    for angle in ["30 deg", "0 deg"] {
+        edit(&mut h);
+        assert_eq!(extend_values(&h).3, "", "a direction stands instead");
+        type_extend(&mut h, "5 mm", angle);
+        ok(&mut h);
+        let saved = last_extend(&h);
+        assert_eq!(saved["angle"], angle);
+        assert!(saved.get("direction").is_none(), "{saved}");
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(last_extend(&h), made);
+    }
+    // The unchanged OK was a step of its own: undone, then the extension, so that the edge is the
+    // sheet's boundary again.
+    for _ in 0..2 {
+        h.app.run("edit.undo", json!({})).unwrap();
+    }
+    assert!((sheet_measure(&h).area - 100.0).abs() < 1e-9, "the square again: {}", sheet_measure(&h).area);
+
+    h.app.run("surface.extend", law(json!({"corners":"round","angle":"30 deg"}))).unwrap();
+    h.frames(4);
+    let made = last_extend(&h);
+    assert_eq!(made["corners"], "round");
+    edit(&mut h);
+    ok(&mut h);
+    assert_eq!(last_extend(&h), made);
+    edit(&mut h);
+    choose_in(&mut h, "Type", "ui.extend_continue");
+    ok(&mut h);
+    let saved = last_extend(&h);
+    assert!(saved.get("corners").is_none(), "{saved}");
+}
+
 /// Two faces extended at each other (#31078) show that limit in their Extend window: Extent
 /// Type Each Other, no Distance field, `up_to: "each_other"` sent with no distance, and OK on the
 /// unchanged window rebuilds the same feature. Choosing Distance shows its field and clears the

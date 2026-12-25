@@ -45,8 +45,8 @@ use solidcraft_kernel::midsurface::{
     plane_meets_cylinder, planes_angle, planes_meeting, round_directions, wall_steps,
 };
 use solidcraft_kernel::{
-    Body, BoolOp, ExtendLimit, ExtendMode, ExtendOptions, FaceSurface, KernelError, extend_surface, face_surface, offset_surface, patch_region,
-    planar_regions_boolean, smooth_picks, split_sheet_where_it_cuts, stitch,
+    Body, BoolOp, ExtendLimit, ExtendMode, ExtendOptions, FaceSurface, KernelError, RuledCorners, extend_surface, face_surface, offset_surface,
+    patch_region, planar_regions_boolean, smooth_picks, split_sheet_where_it_cuts, stitch,
 };
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -3417,7 +3417,15 @@ fn carry_ends(
             }
         }
         let points: Vec<Vec3> = at.into_iter().map(vec3).collect();
-        let opts = ExtendOptions { mode: ExtendMode::Natural, limit: ExtendLimit::Distance(distance), neighbours: true, angle: 0.0 };
+        let opts = ExtendOptions {
+            mode: ExtendMode::Natural,
+            limit: ExtendLimit::Distance(distance),
+            neighbours: true,
+            angle: 0.0,
+            face: None,
+            corners: RuledCorners::Mitre,
+            direction: None,
+        };
         match extend_surface(&made, &points, &opts) {
             Ok(longer) if flats.iter().all(|f| pairs.get(*f).is_some_and(|p| rim_on(&longer, &p.mid, tol))) => made = longer,
             Ok(_) => {

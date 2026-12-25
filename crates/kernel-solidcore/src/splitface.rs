@@ -988,9 +988,20 @@ impl ToolSide {
     fn against(tool: &SplitTool, near: &Body, against: Against) -> Result<ToolSide> {
         let mut groups = cutters(tool, &reach_of(near), against)?;
         match (groups.pop(), groups.is_empty()) {
-            (Some(g), true) => Ok(ToolSide(g.iter().map(Measured::new).collect::<Result<_>>()?)),
+            (Some(g), true) => ToolSide::measured(&g),
             _ => Err(invalid("one tool at a time")),
         }
+    }
+
+    /// The side field of each of `tool`'s fields (a sketch tool: one per curve), as
+    /// [`ToolSide::of`] reads the one of a tool that has one.
+    pub(crate) fn each(tool: &SplitTool, near: &Body) -> Result<Vec<ToolSide>> {
+        let groups = cutters(tool, &reach_of(near), Against::Faces { body: near, faces: &[], solid: false })?;
+        groups.iter().map(|g| ToolSide::measured(g)).collect()
+    }
+
+    fn measured(group: &[Patch]) -> Result<ToolSide> {
+        Ok(ToolSide(group.iter().map(Measured::new).collect::<Result<_>>()?))
     }
 
     /// The side of `p`: its sign says which, zero on the tool (NaN where it can't be told): the

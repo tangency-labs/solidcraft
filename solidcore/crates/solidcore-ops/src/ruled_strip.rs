@@ -35,6 +35,15 @@ pub fn strip_folds(mut at: impl FnMut(f64) -> Option<([f64; 3], [f64; 3])>) -> O
     kernel::strip_folds(|f| at(f).map(|(a, b)| (vec(a), vec(b))))
 }
 
+/// Whether a strip along `direction` turns back over itself: whether its edge, the spline on
+/// `knots` with homogeneous control points `ctrl`, reverses as seen along the direction
+/// ([`kernel::turns_back`]). `None` for an edge that is no positive-weight spline, or a direction
+/// of no length.
+#[must_use]
+pub fn turns_back(knots: &[f64], ctrl: &[[f64; 4]], direction: [f64; 3]) -> Option<bool> {
+    kernel::turns_back(knots, ctrl, vec(direction))
+}
+
 /// Whether a far edge strays more than `tol` from its rulings' ends, `at(f)` giving the far
 /// edge's point and the ruling's end at the parameter `f` from 0 to 1 ([`kernel::strays`]).
 /// `None` where `at` cannot evaluate one. Measured at sample parameters only, not bounded
@@ -431,6 +440,10 @@ mod tests {
         let x = [1.0, 0.0, 0.0];
         assert_eq!(strip_folds(|_| Some((x, [-1.0, 0.0, 0.0]))), Some(true));
         assert_eq!(strip_folds(|_| Some((x, x))), Some(false));
+        let line = [[0.0, 0.0, 0.0, 1.0], [2.0, 0.0, 0.0, 1.0]];
+        let knots = [0.0, 0.0, 1.0, 1.0];
+        assert_eq!(turns_back(&knots, &line, [0.0, 1.0, 0.0]), Some(false));
+        assert_eq!(turns_back(&knots, &line, x), Some(true));
         assert_eq!(
             strays(1e-3, |f| Some(([f, 0.0, 0.0], [f, 0.0, 0.0]))),
             Some(false)
