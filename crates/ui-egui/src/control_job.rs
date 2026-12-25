@@ -448,6 +448,10 @@ fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str)
         copy.pending_poses.clone_from(&session.pending_poses);
         copy.drag_preview.clone_from(&session.drag_preview);
     }
+    // It measures cut faces of the section on show.
+    if id == "inspect.measure" {
+        copy.cut_as(session);
+    }
     copy
 }
 
@@ -996,6 +1000,7 @@ fn evaluate_ahead_for(
     // request's own level.
     let reading = answers.clone().map(|answers| {
         let mut copy = session.scratch();
+        copy.cut_as(session);
         if let Ok(Some(level)) = crate::control::request_param_check(method, request) {
             copy.param_check = level;
         }
@@ -2187,6 +2192,7 @@ impl SolveApp {
         let Ok(scope) = crate::control::request_scope_for_control(&self.session, &req) else { return Some(req) };
         let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
         let mut copy = self.session.scratch();
+        copy.cut_as(&self.session);
         if let Some(level) = level {
             copy.param_check = level;
         }
@@ -3851,6 +3857,38 @@ mod tests {
         assert_ne!(placed(&s), at);
         for read in ["model.edges", "model.faces", "model.select", "inspect.machinability", "inspect.center_of_mass", "assembly.mass_properties"] {
             assert_eq!(placed(&copy_session_for_read(&s, read)), placed(&s), "{read}");
+        }
+    }
+
+    /// An agent's measure of a cut face runs on a copy, alone and in a dry run's batch, and the
+    /// copy cuts where the window does: a 40 x 30 x 20 mm box cut at Y 15 has one of 40 x 20 mm.
+    #[test]
+    fn a_cut_face_is_measured_on_a_copy() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+        h.app.run("inspect.section", json!({"plane": "XZ", "at": 15})).unwrap();
+        h.app.session.settle_feature_checks(true);
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        let face = json!({"type": "cut_face", "body": "Block", "plane": h.app.session.section[0].id, "point": [10, 15, 10]});
+        let measure = json!({"command": "inspect.measure", "params": {"items": [face]}});
+        let dry = json!({"commands": [measure], "rollback": true, "discard": true});
+        for (method, params) in [("engine.execute", measure.clone()), ("engine.batch", dry)] {
+            let (req, reply) = ControlRequest::new(method, params);
+            assert!(req.ticket.take());
+            assert!(h.app.offload_control_into(&h.ctx, req, JobTarget::App).is_none(), "{method}: answered on a copy");
+            if let Some(job) = h.app.control_answering.last_mut() {
+                let answer = job.done.recv().expect("the copy answers");
+                let (tx, done) = std::sync::mpsc::channel();
+                tx.send(answer).unwrap();
+                job.done = done;
+                h.app.poll_control_jobs(&h.ctx);
+            }
+            let got = reply.try_recv().expect("answered once the copy is done");
+            let result = if method == "engine.batch" { &got["result"]["results"][0] } else { &got["result"] };
+            let area = result["items"][0]["area_mm2"].as_f64().unwrap_or(f64::NAN);
+            assert!((area - 800.0).abs() < 1e-6, "{method}: {got}");
         }
     }
 

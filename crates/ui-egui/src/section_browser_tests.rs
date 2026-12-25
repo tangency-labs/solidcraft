@@ -1461,7 +1461,11 @@ fn a_cut_face_is_measured_but_is_no_face_of_the_body() {
     h.frames(2);
     h.step(&json!({"click": {"world": [5, 20, 5]}})).unwrap();
     h.step(&json!({"click": {"world": [55, 20, 5]}})).unwrap();
-    h.frames(2);
+    let measured = |h: &Harness| {
+        let kind = h.app.dialog.as_ref().map(|d| &d.kind);
+        matches!(kind, Some(crate::dialogs::Kind::Measure { result: Some(r), .. }) if r["distance_mm"].is_number())
+    };
+    wait(&mut h, "both cut faces are found, then measured", measured);
     let d = h.app.dialog.as_ref().expect("Measure");
     assert!(
         matches!(d.inputs[0].items[..], [solidcraft_engine::Sel::CutFace { .. }, solidcraft_engine::Sel::CutFace { .. }]),

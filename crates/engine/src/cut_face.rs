@@ -100,36 +100,38 @@ impl Cut {
         let plane = Plane::from_normal(self.at.origin, self.at.normal)
             .filter(|p| p.origin.is_finite() && p.x.is_finite() && p.y.is_finite())
             .ok_or("the section's plane must be finite")?;
-        let mut regions = kernel::plane_section_regions(&self.body, &plane, SECTION_JOIN).map_err(|e| e.to_string())?;
-        for other in &self.others {
-            if regions.is_empty() {
-                break;
-            }
-            regions = kept_by(&plane, regions, other, &self.body)?;
-        }
+        let regions = kernel::plane_section_regions(&self.body, &plane, SECTION_JOIN).map_err(|e| e.to_string())?;
+        let regions = kept_by(&plane, regions, &self.others, &self.body)?;
         Ok(regions.into_iter().map(|region| Arc::new(CutFace { plane, region, feature: self.feature, sheet: OnceLock::new() })).collect())
     }
 }
 
-/// The part of `regions`, flat regions of `body`'s size in `plane`, on the side `other` keeps.
-fn kept_by(plane: &Plane, regions: Vec<Region2>, other: &SectionPlane, body: &Body) -> Result<Vec<Region2>, String> {
-    let at = |v: Vec3| [v.x, v.y, v.z];
-    let line = Plane::from_normal(other.origin, other.normal).and_then(|p| kernel::datum::planes_meet(plane, &p).ok());
-    // A plane beside this one keeps all of it, or nothing.
-    let Some((origin, along)) = line else {
-        return Ok(if other.keeps(plane.origin, SECTION_JOIN) { regions } else { Vec::new() });
-    };
-    // The kept side as a rectangle reaching past the body, its first side on the planes' line.
+/// The part of `regions`, flat regions of `body`'s size in `plane`, that every one of `others` keeps.
+fn kept_by(plane: &Plane, regions: Vec<Region2>, others: &[SectionPlane], body: &Body) -> Result<Vec<Region2>, String> {
+    // A square with room for the whole body, cut back along each plane's line in this one.
     let bounds = body.exact_bounds().map_err(|e| e.to_string())?;
-    let middle = bounds.center();
-    let foot = origin + along * kernel::affine::distance_along(at(origin), at(along), at(middle));
-    let reach = 2.0 * bounds.diagonal() + 1.0;
-    let depth = reach + kernel::points::point_distance(at(foot), at(middle)).map_err(|e| e.to_string())?.value;
-    let (a, b) = (plane.to_local(foot - along * reach), plane.to_local(foot + along * reach));
-    let [x, y] = kernel::planar::left_normal_between([a.x, a.y], [b.x, b.y]).ok_or("the section's planes meet in no line")?;
-    let left = Vec2::new(x, y) * depth;
-    let (a, b, left) = if other.keeps(plane.to_world(a + left), 0.0) { (a, b, left) } else { (b, a, -left) };
-    let kept = Region2 { outer: Loop2::polygon(&[a, b, b + left, a + left]), holes: Vec::new() };
+    let (middle, reach) = (plane.to_local(bounds.center()), bounds.diagonal() + 1.0);
+    let corner = |x: f64, y: f64| Vec2::new(middle.x + x * reach, middle.y + y * reach);
+    let mut kept = Loop2::polygon(&[corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)]);
+    let mut whole = true;
+    for other in others {
+        let line = Plane::from_normal(other.origin, other.normal).and_then(|p| kernel::datum::planes_meet(plane, &p).ok());
+        if let Some((on, _)) = line {
+            let foot = plane.to_local(on);
+            kept = cad_geom::plate_layout::clip_half_plane(&kept, foot, plane.to_local(on + other.normal) - foot);
+            whole = false;
+        } else if !other.keeps(plane.origin, SECTION_JOIN) {
+            // A plane beside this one keeps all of it, or nothing.
+            return Ok(Vec::new());
+        }
+    }
+    if whole {
+        return Ok(regions);
+    }
+    if kept.segs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let kept = Region2 { outer: kept, holes: Vec::new() };
     let cut = kernel::planar_regions_boolean_with_history(&regions, &[kept], kernel::BoolOp::Intersect, SECTION_JOIN).map_err(|e| e.to_string())?;
     Ok(cut.into_iter().map(|r| r.region).collect())
 }
@@ -233,6 +235,12 @@ fn planes_at(cuts: &[SectionPlane], id: u64, point: Vec3) -> Result<(SectionPlan
 }
 
 impl Session {
+    /// Cut where `of` does. A copy ([`Session::scratch`]) has no section, and what is picked of a
+    /// cut is found by the section on show.
+    pub fn cut_as(&mut self, of: &Session) {
+        self.set_section_state(of.section_state());
+    }
+
     /// The work of finding a picked cut face ([`Sel::CutFace`]). An error says why it can't be
     /// one: no such plane on show, no such body, or a body with no exact inside.
     pub fn cut_face_work(&self, sel: &Sel) -> Result<CutFaceWork, String> {

@@ -144,6 +144,12 @@ pub(crate) fn poll(app: &mut SolveApp, ctx: &egui::Context) {
     ctx.request_repaint_after(std::time::Duration::from_millis(30));
 }
 
+/// Whether a cut face among `items` is still being looked for ([`poll`]): measured now, it would
+/// be cut on the window thread.
+pub(crate) fn awaited(app: &SolveApp, items: &[Sel]) -> bool {
+    app.cut_faces.gave_up.is_none() && items.iter().any(|x| app.session.cut_face_ready(x).is_none())
+}
+
 fn drop_gone(app: &mut SolveApp) {
     let mut why = None;
     let gone: Vec<Sel> = picked(app)

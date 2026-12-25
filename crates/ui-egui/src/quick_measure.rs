@@ -133,8 +133,7 @@ pub(crate) fn poll(app: &mut SolveApp, ctx: &egui::Context) {
 fn start(app: &SolveApp, selection: &[Sel]) -> Option<std::sync::mpsc::Receiver<Option<Value>>> {
     let mut session = app.session.scratch();
     // A cut face is measured where the section on show cuts.
-    session.section = app.session.section.clone();
-    session.section_slices = app.session.section_slices.clone();
+    session.cut_as(&app.session);
     let selection = selection.to_vec();
     let (tx, rx) = std::sync::mpsc::channel();
     let measure = move || {
