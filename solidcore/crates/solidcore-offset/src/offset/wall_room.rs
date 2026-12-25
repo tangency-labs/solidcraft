@@ -349,10 +349,13 @@ impl FaceSet {
         Ok(found)
     }
 
-    /// Whether faces of this set, walls of `b`, are nearer to `p` than `h`, and every one of them
-    /// only at an edge past which the hollow opens square, one of `rims` ([`square_rims`]), or
-    /// across empty space ([`across_a_gap`]): the ceiling of a slot lower than the wall is thick is
-    /// that near to the hollow under the slot's open floor.
+    /// Whether faces of this set, walls of `b`, are nearer to `p` than `h`, and none of them with a
+    /// wall between it and `p`. That is so of a face near only
+    /// - at an edge past which the hollow opens square, one of `rims` ([`square_rims`]);
+    /// - at a point it shares with such a face: the ceiling of a slot, at its edge with the side
+    ///   the hollow under the slot's open floor comes up beside; or
+    /// - across empty space ([`across_a_gap`]): that ceiling again, of a slot lower than the wall is
+    ///   thick, from right under the floor.
     #[allow(clippy::too_many_arguments)]
     fn thin_out(
         &self,
@@ -365,16 +368,47 @@ impl FaceSet {
         within: f64,
     ) -> Result<bool> {
         let near = self.nearer_than(k, live, p, h)?;
+        let (mut square, mut others) = (Vec::new(), Vec::new());
         for &(f, foot) in &near {
             let mut on_rim = false;
             for &(_, e) in rims.iter().filter(|rim| rim.0 == f) {
                 on_rim |= closest_point(k, b, e, foot)?.is_some_and(|c| c.distance <= within);
             }
-            if !on_rim && !across_a_gap(k, b, foot, p)? {
+            if on_rim {
+                square.push(f);
+            } else {
+                others.push(foot);
+            }
+        }
+        for foot in others {
+            if !self.on_one_of(k, live, &square, foot, within)? && !across_a_gap(k, b, foot, p)? {
                 return Ok(false);
             }
         }
         Ok(!near.is_empty())
+    }
+
+    /// Whether `p` is within `on` of one of the faces `of`. A face whose solve ends in an operation
+    /// failure is skipped, as in `nearest`.
+    fn on_one_of(
+        &self,
+        k: &Kernel,
+        live: &LiveBrepObjects<'_, '_>,
+        of: &[FaceId],
+        p: Point3,
+        on: f64,
+    ) -> Result<bool> {
+        for (&f, shape) in self.faces.iter().zip(&self.shapes) {
+            if !of.contains(&f) {
+                continue;
+            }
+            match face_closest_point_in_shape(k, shape, live, (ONE, f), p) {
+                Ok(c) if c.distance <= on => return Ok(true),
+                Err(e) if !e.is_operation_failure() => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -938,7 +972,7 @@ pub(crate) fn wall_kept(
 /// open, or turns outward from it, as the side of a slot from the slot's open floor, the hollow
 /// opens square to the open face along the edge they share, and so begins right beside it. A point
 /// is not too near a kept face where its nearest point on it lies on such an edge, nor where only
-/// empty space is between them ([`across_a_gap`]).
+/// empty space is between them ([`FaceSet::thin_out`]).
 struct Walls {
     /// The faces.
     faces: FaceSet,

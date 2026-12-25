@@ -557,8 +557,9 @@ fn a_wall_cut_square_at_a_split_is_not_too_thin_there() {
 /// wall too thin at such a foot. In the third the open ceiling is 1 mm over its slot's floor, less
 /// than the wall of 2 mm: only the slot is between that floor and the hollow. In the fourth three
 /// slots share an open floor, one of them lower than the 2.816 mm wall, and the hollow's edge at
-/// its foot is that near to the edge its ceiling shares with another slot's side. What is left is the 30 x 24 x 20 block less its slots and less its
-/// hollow: the block moved in by the wall, less each slot moved out by it but at its open face.
+/// its foot is that near to the edge its ceiling shares with the slot's own side. What is left is
+/// the 30 x 24 x 20 block less its slots and less its hollow: the block moved in by the wall, less
+/// each slot moved out by it but at its open face.
 #[test]
 fn an_open_slot_floor_or_ceiling_leaves_no_thin_wall_at_the_foot_of_its_sides() {
     /// A slot's outline, floor and height, and whether its floor and its ceiling are open.
