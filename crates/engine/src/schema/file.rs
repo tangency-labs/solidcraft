@@ -872,6 +872,10 @@ pub struct ExportParams {
     /// false, no curves; refused for the other formats.
     #[serde(default)]
     pub sketch_curves: Option<SketchCurvesParam>,
+    /// With `sketch_curves`: true writes the curves alone, without a body. Refused with a non-empty
+    /// `bodies` and with `visible_only`. Default: false, the bodies too.
+    #[serde(default)]
+    pub sketch_curves_only: Option<bool>,
     /// The cosmetic threads to write as modelled threads in the file only (#24613): `none`, `all`,
     /// or a list of thread and hole feature names. The design keeps them cosmetic; a thread that
     /// cannot be modelled stays cosmetic in the file, with a warning. Refused for design JSON,
@@ -1092,6 +1096,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             tendons: None,
             stamp: None,
             sketch_curves: None,
+            sketch_curves_only: None,
             model_threads: None,
         };
         // The handler reads `path` first and refuses anything but a name it can write to; the

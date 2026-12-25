@@ -361,6 +361,47 @@ fn sketch_curves_beside_a_solid_leave_the_solid_as_it_is() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// #40200: `sketch_curves_only` writes the sketches asked for and no body, in STEP and IGES and in a
+/// design with components, as a right-click on a sketch exports that one. It takes curves to write,
+/// and no choice of bodies beside them.
+#[test]
+fn one_sketch_exports_without_the_bodies_beside_it() {
+    let mut s = crate::session();
+    run(
+        &mut s,
+        json!([
+            {"command":"solid.box","params":{"length":40,"width":30,"height":5,"body_name":"Plate"}},
+            {"command":"component.create","params":{"name":"Rim"}}
+        ]),
+    );
+    rim_line(&mut s, "Rim line");
+    rim_line(&mut s, "Other line");
+    let path = export_path("one.step");
+    s.execute("file.export", &json!({"path": path, "sketch_curves": ["Rim line"], "sketch_curves_only": true})).unwrap();
+    let file = StepFile::read(&path);
+    let sets = file.sets();
+    let [(name, curves)] = &sets[..] else { panic!("{sets:?}") };
+    assert_eq!((name.as_str(), file.of_kind("MANIFOLD_SOLID_BREP").len()), ("Rim line", 0));
+    assert_rim_line(curves, 0.0);
+    let _ = std::fs::remove_file(&path);
+    let path = export_path("one.igs");
+    s.execute("file.export", &json!({"path": path, "sketch_curves": ["Rim line"], "sketch_curves_only": true})).unwrap();
+    let file = IgesFile::read(&path);
+    assert_eq!([110, 100, 126, 402, 186, 144].map(|kind| file.count(kind)), [1, 1, 1, 1, 0, 0]);
+    let _ = std::fs::remove_file(&path);
+    for (p, says) in [
+        (json!({"sketch_curves_only": true}), "needs `sketch_curves`"),
+        (json!({"sketch_curves": true, "sketch_curves_only": true, "bodies": ["Plate"]}), "leave out `bodies`"),
+        (json!({"sketch_curves": true, "sketch_curves_only": true, "visible_only": true}), "leave out `bodies`"),
+        (json!({"sketch_curves": true, "sketch_curves_only": "yes"}), "sketch_curves_only"),
+    ] {
+        let mut p = p;
+        p["path"] = json!(path);
+        let error = s.execute("file.export", &p).unwrap_err().to_string();
+        assert!(error.contains(says) && !std::path::Path::new(&path).exists(), "{p}: {error}");
+    }
+}
+
 /// #40200: construction curves and points are left out. A sketch with nothing else is a message
 /// and no file; one that does not exist, a feature that is no sketch and a format or a writer that
 /// holds no curves are refused by name.

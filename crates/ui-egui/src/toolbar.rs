@@ -1394,6 +1394,17 @@ pub(crate) fn export_iges(app: &mut SolveApp, sketch_curves: bool) {
     export_with(app, "igs", None, sketch_curves);
 }
 
+/// Export the curves of the sketch `id` alone, as STEP or IGES by the extension chosen.
+pub(crate) fn export_sketch(app: &mut SolveApp, id: u64) {
+    let name = app.session.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
+    app.pick_save(&format!("{name}.step"), &["step", "igs"], move |app, path| {
+        if let Some(path) = path {
+            let params = json!({"path": path, "sketch_curves": [id], "sketch_curves_only": true});
+            crate::file_load::export(app, &path, params, true);
+        }
+    });
+}
+
 /// Export to a file with extension `ext`, in `format` when the extension alone doesn't name it.
 fn export_as(app: &mut SolveApp, ext: &str, format: Option<&str>) {
     export_with(app, ext, format, false);

@@ -5,6 +5,9 @@ only a sketch as well, open **File > Export > CAD & 2D > STEP options** or **IGE
 **Sketch curves** and save. The curves of every visible sketch are then in the file. The checkbox
 starts off for each export, and the usual **STEP** and **IGES** commands write the bodies alone.
 
+To send one sketch without the bodies, right-click it in the **Browser** and choose
+**Export STEP or IGES…**. The file extension picks the format.
+
 In a script, pass `sketch_curves` to `file.export`, or to `file.export_step` for STEP:
 
 ```json
@@ -15,6 +18,7 @@ In a script, pass `sketch_curves` to `file.export`, or to `file.export_step` for
   bodies.
 - A name, an id or a list of them writes those sketches, also when they are hidden.
 - A design with no bodies exports with it.
+- `"sketch_curves_only": true` in `file.export` leaves the bodies out.
 - `false`, an empty list or no `sketch_curves` leaves the file as it is without curves.
 
 `writer: "cadmpeg"` and the other formats refuse it.
