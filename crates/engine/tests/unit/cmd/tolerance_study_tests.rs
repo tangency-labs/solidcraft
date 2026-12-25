@@ -1,8 +1,9 @@
 //! `tolerance.study.evaluate` (#36586): the reply against hand-derived values, and what it refuses.
 
 use serde_json::Value;
-use solidcraft_engine::Session;
 use solidcraft_derive::json;
+
+use crate::Session;
 
 fn run(p: &Value) -> Value {
     crate::session().execute("tolerance.study.evaluate", p).unwrap_or_else(|e| panic!("{p}: {e}"))
@@ -161,10 +162,10 @@ fn refused(s: &mut Session, command: &str, p: Value) -> String {
 
 /// `s`'s design as a file gives it back.
 fn reopened(s: &Session) -> Session {
-    let mut back = crate::session();
     let doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
     assert!(doc.newer_file.is_none() && doc.load_warnings.is_empty());
-    back.load(doc);
+    let mut back = Session::new(doc);
+    back.refresh();
     back
 }
 
