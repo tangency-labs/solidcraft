@@ -222,6 +222,59 @@ impl CurveEval {
         jet.is_finite().then_some(jet)
     }
 
+    /// The point and the derivatives up to `order` at `t` (element `k` the `k`-th), in the
+    /// curve's own parameter, exactly: a line's `end − start` then zeros; a conic's
+    /// `x rₓ cos⁽ᵏ⁾t + y r_y sin⁽ᵏ⁾t`, each derivative turning `(cos, sin)` into `(−sin, cos)`; a
+    /// spline's from its basis functions ([`EvalCurve::derivatives`], weights divided out); a
+    /// polyline's segment, straight (zeros past the first). A traced intersection gives its
+    /// first derivative only, so `None` past order 1. `None` too above
+    /// [`super::spline::MAX_PARTIAL_ORDER`] or where a value is not finite. Where `t` is a
+    /// spline's knot, `below` takes the span that ends there (the curve arriving at `t`, for a
+    /// piece of it that ends there), else the one that starts there.
+    #[must_use]
+    pub fn derivatives(&self, t: f64, order: usize, below: bool) -> Option<Vec<Vec3>> {
+        if !t.is_finite() || order > super::spline::MAX_PARTIAL_ORDER {
+            return None;
+        }
+        let padded = |head: [Vec3; 2]| -> Vec<Vec3> {
+            head.into_iter()
+                .chain(std::iter::repeat(Vec3::ZERO))
+                .take(order + 1)
+                .collect()
+        };
+        let d = match self {
+            CurveEval::Line { start, end } => padded([*start + (*end - *start) * t, *end - *start]),
+            CurveEval::Conic { axes: a, radii } => {
+                let (s, c) = det::sin_cos(t);
+                let mut out = Vec::new();
+                let mut wave = (c, s);
+                for k in 0..=order {
+                    let base = if k == 0 { a.o } else { Vec3::ZERO };
+                    out.push(base + a.x * (radii[0] * wave.0) + a.y * (radii[1] * wave.1));
+                    wave = (-wave.1, wave.0);
+                }
+                out
+            }
+            CurveEval::Polyline(_) => {
+                let (p, d) = self.leader(t)?;
+                padded([p, d])
+            }
+            CurveEval::Spline(c) => c.derivatives_from(t, order, below)?,
+            CurveEval::Intersection(x) => {
+                // The point alone is the traced point, which needs no tangent.
+                match order {
+                    0 => vec![self.point(t)?],
+                    1 => {
+                        let (p, d) = x.parameter_derivs(t)?;
+                        padded([p, d])
+                    }
+                    _ => return None,
+                }
+            }
+        };
+        (d.len() == order + 1 && d.iter().all(|x| x.is_finite())).then_some(d)
+    }
+
     fn leader(&self, t: f64) -> Option<(Vec3, Vec3)> {
         match self {
             CurveEval::Polyline(p) => {

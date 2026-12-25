@@ -179,6 +179,125 @@ fn an_open_record_marked_closed_is_still_open() {
     assert_eq!(imp.report.solids, 0);
 }
 
+/// The washer's record with a loose square beside it, in one body: a closed region and an open
+/// shell, as a reader leaves a solid whose other faces it could not read.
+fn washer_and_loose_square() -> ImportRecords {
+    use solidcore_record::brep::{Loop, Shell};
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/step-conformance");
+    let mut r = kept(&std::fs::read_to_string(dir.join("washer.step")).unwrap());
+    // Clear of the washer: 500 mm above where the sheet is written.
+    let far = ["0.,0.", "10.,0.", "10.,10.", "0.,10."].iter().fold(SQUARE_SHEET.to_string(), |text, at| {
+        text.replace(&format!("CARTESIAN_POINT('',({at},0.))"), &format!("CARTESIAN_POINT('',({at},500.))"))
+    });
+    let mut square = kept(&far).bodies.remove(0).brep.unwrap();
+    let all = r.bodies[0].brep.as_mut().unwrap();
+    let [s0, f0, e0, v0] = [all.shells.len(), all.faces.len(), all.edges.len(), all.vertices.len()].map(|n| u32::try_from(n).unwrap());
+    all.regions[0].shells.extend(square.regions[0].shells.iter().map(|s| s + s0));
+    for shell in &mut square.shells {
+        let Shell::Faces { faces, .. } = shell else { panic!("the square is a face") };
+        faces.iter_mut().for_each(|f| f.face += f0);
+    }
+    for l in square.faces.iter_mut().flat_map(|f| &mut f.loops) {
+        let Loop::Edges { edges } = l else { panic!("the square has edges") };
+        edges.iter_mut().for_each(|u| u.edge += e0);
+    }
+    for e in &mut square.edges {
+        e.vertices = e.vertices.map(|v| v + v0);
+        e.uses.iter_mut().for_each(|u| u.face += f0);
+    }
+    all.shells.append(&mut square.shells);
+    all.faces.append(&mut square.faces);
+    all.edges.append(&mut square.edges);
+    all.vertices.append(&mut square.vertices);
+    *all = all.canonical().unwrap().brep;
+    let faces = all.faces.len() as u64;
+    r.bodies[0].face_origin = (0..faces).collect();
+    r
+}
+
+/// A body with a closed region and an open shell beside it is no solid: it has no volume, so the
+/// import does not count it as one.
+#[test]
+fn a_solid_with_loose_faces_beside_it_is_open() {
+    let r = washer_and_loose_square();
+    let brep = r.bodies[0].brep.as_ref().unwrap();
+    assert!(!r.bodies[0].sheet && brep.regions.len() > 1, "its record alone looks like a solid");
+    assert!(r.bodies[0].is_open());
+    let imp = records_import(&r).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(imp.bodies[0].body.is_surface() && !imp.bodies[0].closed);
+    assert_eq!((imp.report.parts, imp.report.solids), (1, 0));
+    // The washer alone is a solid.
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/step-conformance");
+    let washer = kept(&std::fs::read_to_string(dir.join("washer.step")).unwrap());
+    let imp = records_import(&washer).unwrap();
+    assert!(!washer.bodies[0].is_open() && imp.bodies[0].closed);
+    assert_eq!(imp.report.solids, 1);
+}
+
+/// Every kind of solid is still counted as one: poles and seams (a sphere, a cone, a torus, a
+/// cylinder), a void, two lumps in one body, and a copy placed elsewhere.
+#[test]
+fn whole_solids_are_not_taken_for_open_bodies() {
+    use crate::BoolOp;
+    use solidcore_record::Vec3;
+    let cube = |at: f64, size: f64| crate::box_solid(Vec3::new(at, at, at), Vec3::new(at + size, at + size, at + size)).unwrap();
+    let cone = crate::revolve_about_axis(Vec3::ZERO, Vec3::Z, &[[0.0, 0.0], [5.0, 0.0], [0.0, 10.0]]).remove(0);
+    let shapes = [
+        ("sphere", crate::sphere(Vec3::ZERO, 5.0).unwrap()),
+        ("cone", cone),
+        ("torus", crate::torus(Vec3::ZERO, 10.0, 3.0).unwrap()),
+        ("cylinder", crate::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap()),
+        ("void", crate::boolean(&cube(0.0, 20.0), &cube(5.0, 5.0), BoolOp::Cut).unwrap().unwrap()),
+        ("round void", crate::boolean(&cube(-10.0, 20.0), &crate::sphere(Vec3::ZERO, 5.0).unwrap(), BoolOp::Cut).unwrap().unwrap()),
+        ("two lumps", crate::boolean(&cube(0.0, 5.0), &cube(20.0, 5.0), BoolOp::Union).unwrap().unwrap()),
+    ];
+    for (name, body) in &shapes {
+        let input = [super::NativeRecordBody { name: (*name).into(), body, issues: Vec::new() }];
+        let (shared, made) = super::records_from_bodies("Part", &input).unwrap();
+        let mut records = ImportRecords::clone(&shared);
+        let mut copy = RecordBody { brep: None, face_origin: Vec::new(), copy_of: Some(0), ..records.bodies[0].clone() };
+        copy.placement = Some([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 400.0, 0.0, 1.0]]);
+        records.bodies.push(copy);
+        records.tree[0].bodies = vec![0, 1];
+        let read = records_import(&records).unwrap();
+        let regions = records.bodies[0].brep.as_ref().unwrap().material_regions().len();
+        assert_eq!(regions, if *name == "two lumps" { 2 } else { 1 }, "{name}");
+        assert!(records.bodies.iter().all(|b| !b.is_open()), "{name}");
+        assert!(made.bodies[0].closed && read.bodies.len() == 2 && read.bodies.iter().all(|b| b.closed), "{name}: {:?}", read.warnings);
+        assert_eq!((made.report.solids, read.report.solids, read.report.parts), (1, 1, 1), "{name}: a part placed twice is one solid");
+        let volume = |b: &crate::Body| measure(b).unwrap().volume;
+        let v = volume(body);
+        assert!(read.bodies.iter().all(|b| (volume(&b.body) - v).abs() < 1e-6 * v), "{name}");
+    }
+}
+
+/// Why a body came in as surfaces is the same whether its records are made from bodies or read
+/// back, and a body beside it has no such reason.
+#[test]
+fn records_from_bodies_keep_why_a_body_came_in_as_surfaces() {
+    let open = records_import(&kept(SQUARE_SHEET)).unwrap().bodies.remove(0).body;
+    let solid = crate::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10.0, 20.0, 30.0)).unwrap();
+    let why = crate::ImportIssue {
+        kind: crate::IssueKind::ImportedAsSurfaces,
+        item: None,
+        part: "Open".into(),
+        paths: Vec::new(),
+        faces: 0,
+        times: 1,
+        detail: "Open: came in as surfaces".into(),
+    };
+    let inputs = [
+        super::NativeRecordBody { name: "Open".into(), body: &open, issues: vec![why] },
+        super::NativeRecordBody { name: "Box".into(), body: &solid, issues: Vec::new() },
+    ];
+    let (records, made) = super::records_from_bodies("Part", &inputs).unwrap();
+    let read = records_import(&records).unwrap();
+    let refused = |imp: &crate::StepImport| imp.bodies.iter().map(|b| b.refused.clone()).collect::<Vec<_>>();
+    assert_eq!(refused(&made), [Some("Open: came in as surfaces".to_string()), None]);
+    assert_eq!(refused(&read), refused(&made));
+}
+
 /// A copy of a record body is that body's part placed again: the same faces and volume where its
 /// own placement puts it, and the same file item and face sources, so the design knows both as one
 /// part, and the import's report counts it once. The copy carries no record of its own.
@@ -344,7 +463,7 @@ fn coarse_accuracy_import(record: &Brep, accuracy: f64, spline_top: Option<usize
             v_knots: vec![-0.016, -0.016, 1.0, 1.0],
             points: [(0.0, 0.0), (0.5, 0.008), (1.0, 0.0)].into_iter().map(|(x, bump)| vec![[x, -0.016 + bump, 1.0], [x, 1.0 + bump, 1.0]]).collect(),
         };
-        let (surface, _) = topology::surface(&surface).unwrap();
+        let (surface, _) = topology::surface(&surface, 0.0).unwrap();
         GeomWriter::new(&mut w).surface(&surface)
     });
     let empty = || Param::Str(String::new());

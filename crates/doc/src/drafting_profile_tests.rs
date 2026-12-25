@@ -43,17 +43,18 @@ fn the_built_ins_write_their_numbers_their_own_way() {
     assert_eq!(library[0], DraftingProfile::default());
     for p in &library {
         p.validate().unwrap();
-        assert_eq!(p.version, 1);
+        // ASME is at version 2 since it gives the border's zones.
+        assert_eq!(p.version, if p.id == "asme_y14_5" { 2 } else { 1 });
     }
     assert_eq!(profile("iso_129_1").number.marker, DecimalMarker::Comma);
     assert_eq!(dimension(&DraftingProfile::default(), 1), "40.00 ±0.05");
-    assert_eq!(dimension(&DraftingProfile::default(), 4), "4× Ø40.00 ±0.05");
+    assert_eq!(dimension(&DraftingProfile::default(), 4), "4× ⌀40.00 ±0.05");
     assert_eq!(dimension(&profile("iso_129_1"), 1), "40,00 ±0,05");
     for p in &library {
         assert_eq!((p.length_decimals, p.angle_decimals, p.tolerance_decimals), (2, 2, 2), "{}", p.id);
     }
     assert_eq!(dimension(&profile("asme_y14_5"), 1), "40 ±0.05");
-    assert_eq!(dimension(&profile("asme_y14_5"), 4), "4X Ø40 ±0.05");
+    assert_eq!(dimension(&profile("asme_y14_5"), 4), "4X ⌀40 ±0.05");
 }
 
 /// A length takes the length decimals and an angle the angle decimals; a number with no unit is
@@ -217,7 +218,7 @@ fn a_profiles_general_tolerance_is_checked_and_saved_with_it() {
     asme_fabrication.validate().unwrap();
     // A template's own general tolerance is no change to the built-in it copies; a changed version still is.
     assert_eq!(asme_fabrication.differs_from_library(), None);
-    assert_eq!(DraftingProfile { version: 0, ..asme_fabrication.clone() }.differs_from_library(), Some((0, 1)));
+    assert_eq!(DraftingProfile { version: 0, ..asme_fabrication.clone() }.differs_from_library(), Some((0, 2)));
     let bad = GeneralTolerance::ByRange { unit: "deg".into(), ranges: vec![RangeRow { up_to: None, deviation: 1.0 }], angle: None };
     refused(&DraftingProfile { general_tolerance: bad, ..DraftingProfile::default() }, "length unit");
     for p in [house, asme_fabrication] {

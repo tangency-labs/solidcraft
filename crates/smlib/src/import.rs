@@ -146,21 +146,20 @@ pub(crate) fn arrays_with_bare_uses(brep: &b::Brep, bare: &HashSet<(u32, u32, u3
 }
 
 /// Each runtime shell of a region, as the positions in its `shells` of the record shells it is
-/// made of. Each record shell is one, except on the empty side of solids that touch each other:
-/// SMLib keeps the space round them as one runtime shell, so the record shells `joined` pairs
+/// made of. Each record shell is one, except on the empty side of solids that touch each other
+/// and on the material side of cavities that do: SMLib keeps the space round the solids, or the
+/// material round the cavities, as one runtime shell, so the record shells `joined` pairs
 /// (see [`touching`]) are one there. In the order of each one's first record shell, so a bounded
 /// region's outer shell stays first.
-fn runtime_shells(shells: &[u32], material: bool, joined: &[(u32, u32)]) -> Vec<Vec<usize>> {
+fn runtime_shells(shells: &[u32], material: bool, joined: &[(u32, u32, bool)]) -> Vec<Vec<usize>> {
     let mut label: Vec<usize> = (0..shells.len()).collect();
-    if !material {
-        for &(s, t) in joined {
-            let (Some(p), Some(q)) = (shells.iter().position(|&x| x == s), shells.iter().position(|&x| x == t)) else { continue };
-            let (Some(&lp), Some(&lq)) = (label.get(p), label.get(q)) else { continue };
-            let (keep, gone) = (lp.min(lq), lp.max(lq));
-            for l in &mut label {
-                if *l == gone {
-                    *l = keep;
-                }
+    for &(s, t, _) in joined.iter().filter(|j| j.2 == material) {
+        let (Some(p), Some(q)) = (shells.iter().position(|&x| x == s), shells.iter().position(|&x| x == t)) else { continue };
+        let (Some(&lp), Some(&lq)) = (label.get(p), label.get(q)) else { continue };
+        let (keep, gone) = (lp.min(lq), lp.max(lq));
+        for l in &mut label {
+            if *l == gone {
+                *l = keep;
             }
         }
     }
@@ -198,8 +197,8 @@ fn is_round_shaft(body: &b::Brep) -> bool {
 
 /// The flat arrays; `analytic`: a plane on any axes goes as SMLib's plane (else, off unit
 /// orthogonal axes, as the bilinear patch it is). The uses in `bare` go without UV trims. The
-/// shells `joined` pairs are one runtime shell on their empty side ([`runtime_shells`]).
-fn laid_out(brep: &b::Brep, trusted: bool, analytic: bool, bare: &HashSet<(u32, u32, u32)>, joined: &[(u32, u32)]) -> R<Arrays> {
+/// shells `joined` pairs are one runtime shell on the side it says ([`runtime_shells`]).
+fn laid_out(brep: &b::Brep, trusted: bool, analytic: bool, bare: &HashSet<(u32, u32, u32)>, joined: &[(u32, u32, bool)]) -> R<Arrays> {
     let mut a = Arrays {
         backward: solidcore_ops::backward_sheet_faces(brep),
         preserve_thread_cylinders: brep.faces.iter().any(|face| matches!(face.surface, b::Surface::Sweep { .. })),
@@ -310,18 +309,18 @@ fn laid_out(brep: &b::Brep, trusted: bool, analytic: bool, bare: &HashSet<(u32, 
                 true
             }
             // SMLib's tube angle counts from the outer equator, the record's from its tube start.
-            // Wrap periodic surface angles by whole turns into [-2π, 2π] (safely inside SMLib's
-            // [-4π, 4π] limit) and clamp tiny floating-point overshoot past a full turn.
+            // Wrap periodic surface angles by whole turns only when an endpoint lies outside
+            // SMLib's `[-4π, 4π]` limit, and trim tiny floating-point overshoot only past `2π*(1+1e-9)`.
             (None, _) => match f.surface {
                 b::Surface::Torus { tube_start, .. } => {
                     let [u, v] = f.domain;
-                    let (u, _) = wrap_turn(u);
-                    let (v, _) = wrap_turn(v.map(|t| t + tube_start));
+                    let (u, _) = wrap_face_turn(u);
+                    let (v, _) = wrap_face_turn(v.map(|t| t + tube_start));
                     surface(&mut a, &f.surface, [u, v], analytic)?
                 }
                 b::Surface::Cylinder { .. } | b::Surface::Cone { .. } | b::Surface::Sphere { .. } => {
                     let [u, v] = f.domain;
-                    let (u, _) = wrap_turn(u);
+                    let (u, _) = wrap_face_turn(u);
                     surface(&mut a, &f.surface, [u, v], analytic)?
                 }
                 _ => surface(&mut a, &f.surface, f.domain, analytic)?,
@@ -687,42 +686,56 @@ fn plane(a: &mut Arrays, origin: [f64; 3], u: [f64; 3], v: [f64; 3], domain: [[f
 /// Larger spans are genuinely multi-turn and left intact so validation rejects them.
 const TURN_OVERSHOOT_TOL: f64 = 1e-6;
 
-/// Shift a periodic angle interval (radians) by an integer multiple of `2π` so it lies within
-/// `[-2π, 2π]`, clamping tiny floating-point overshoot past one turn (`<= 2π + 1e-6`).
-/// Intervals already within `[-2π, 2π]` with span `<= 2π` (or with non-finite endpoints) are
-/// returned unchanged with shift `0.0`.
-fn wrap_turn(interval: [f64; 2]) -> ([f64; 2], f64) {
+/// Tolerance flat-array validation accepts past `2π` on periodic surface spans (`2π * (1 + 1e-9)`).
+const FACE_SPAN_TOL_FACTOR: f64 = 1.0 + 1e-9;
+
+/// Tolerance flat-array validation accepts past `2π` on conic edge spans (`2π + 1e-9`).
+const ARC_SPAN_TOL: f64 = 1e-9;
+
+/// Shift a periodic angle interval (radians) by an integer multiple of `2π` into `[-2π, 2π]`
+/// when an endpoint falls outside `±limit`, and clamp floating-point overshoot (`<= 2π + 1e-6`)
+/// only past `refuse_span` so inputs validation already accepts keep their exact bits.
+fn wrap_periodic(interval: [f64; 2], limit: f64, refuse_span: f64) -> ([f64; 2], f64) {
     use std::f64::consts::TAU;
     let [lo, mut hi] = interval;
     if !(lo.is_finite() && hi.is_finite()) {
         return (interval, 0.0);
     }
-    if hi - lo > TAU && hi - lo <= TAU + TURN_OVERSHOOT_TOL {
+    if hi - lo > refuse_span && hi - lo <= TAU + TURN_OVERSHOOT_TOL {
         hi = lo + TAU;
     }
-    let shift = if hi > TAU {
+    let shift = if hi > limit {
         -TAU * ((hi - TAU) / TAU).ceil()
-    } else if lo < -TAU {
+    } else if lo < -limit {
         TAU * ((-TAU - lo) / TAU).ceil()
     } else {
         0.0
     };
     let (lo, mut hi) = if shift == 0.0 { (lo, hi) } else { (lo + shift, hi + shift) };
-    if hi - lo > TAU && hi - lo <= TAU + TURN_OVERSHOOT_TOL {
+    if hi - lo > refuse_span && hi - lo <= TAU + TURN_OVERSHOOT_TOL {
         hi = lo + TAU;
     }
     ([lo, hi], shift)
 }
 
-/// A circle's or ellipse's interval (radians) as SMLib takes it, within [-2π, 2π]: schema 4
-/// lets one run past a full turn (a quarter arc after the seam, [2π, 2.5π]), SMLib's circles
+/// Wrap a periodic surface angle interval (radians) by whole turns only when an endpoint lies
+/// outside SMLib's `[-4π, 4π]` limit, trimming overshoot only past `2π * (1 + 1e-9)`.
+fn wrap_face_turn(interval: [f64; 2]) -> ([f64; 2], f64) {
+    use std::f64::consts::TAU;
+    wrap_periodic(interval, 2.0 * TAU, TAU * FACE_SPAN_TOL_FACTOR)
+}
+
+/// A circle's or ellipse's interval (radians) as SMLib takes it, within `[-2π, 2π]`: schema 4
+/// lets one run past a full turn (a quarter arc after the seam, `[2π, 2.5π]`), SMLib's circles
 /// take angles up to one turn either way. The same arc a whole turn back, and that shift, by
-/// which the edge's pcurves move too (their parameter is the edge's).
+/// which the edge's pcurves move too (their parameter is the edge's); tiny floating-point
+/// overshoot past `2π + 1e-9` is trimmed so validation accepts it.
 fn turned(c: &b::Curve, interval: [f64; 2]) -> ([f64; 2], f64) {
+    use std::f64::consts::TAU;
     if !matches!(c, b::Curve::Circle { .. } | b::Curve::Ellipse { .. }) {
         return (interval, 0.0);
     }
-    wrap_turn(interval)
+    wrap_periodic(interval, TAU, TAU + ARC_SPAN_TOL)
 }
 
 /// A pcurve as the edgeuse's UV trim, its parameter moved by `shift` (the edge's, see
