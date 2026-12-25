@@ -6354,46 +6354,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// #28253: temporary run checkpoints are forgotten when each grouped run finishes so many
-    /// grouped runs in one batch never overflow the checkpoint limit or evict outer checkpoints.
-    #[test]
-    fn grouped_edit_runs_do_not_leak_or_evict_checkpoints_across_many_runs() {
-        let mut h = crate::scenario::Harness::new();
-        let v = batch(
-            &mut h,
-            json!({"commands": [
-                {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "body_name": "A"}},
-                {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "operation": "new_body", "body_name": "B"}},
-            ]}),
-        );
-        assert!(v["result"].get("failed").is_none(), "{v}");
-        let ids: Vec<u64> = h.app.session.doc.features.iter().map(|f| f.id).collect();
-        let [a, b] = ids[..] else { panic!("two boxes: {ids:?}") };
-
-        let outer_ckpt = h.app.run("edit.checkpoint", json!({})).expect("outer checkpoint")["checkpoint"].as_u64().unwrap();
-        let before = inspect(&mut h);
-
-        // 18 grouped edit runs (> MAX_CHECKPOINTS = 16) separated by `select.clear`, with the last run failing.
-        let mut commands = Vec::new();
-        for run in 0..18 {
-            let ha = (run + 11).to_string();
-            let hb = if run == 17 { "0".to_string() } else { (run + 12).to_string() };
-            commands.push(json!({"command": "timeline.edit", "params": {"feature": a, "set": {"height": ha}}}));
-            commands.push(json!({"command": "timeline.edit", "params": {"feature": b, "set": {"height": hb}}}));
-            commands.push(json!({"command": "select.clear", "params": {}}));
-        }
-        let fail_index = commands.len() - 2;
-        let v = batch(&mut h, json!({"commands": commands}));
-        assert_eq!(v["result"]["failed"]["index"], fail_index, "{v}");
-        assert_eq!(v["result"]["rolled_back"], true, "{v}");
-        let after = inspect(&mut h);
-        assert_eq!(after["bodies"], before["bodies"], "{after}");
-        assert_eq!(without_timings(&after["timeline"]), without_timings(&before["timeline"]));
-        // Outer checkpoint taken before the batch must still be intact (not evicted by run checkpoints).
-        let restored = h.app.run("edit.restore_checkpoint", json!({"checkpoint": outer_ckpt}));
-        assert!(restored.is_ok(), "outer checkpoint must not be evicted: {restored:?}");
-    }
-
     /// #40374: the checkpoint a batch goes back to takes none of the 16 places: the 16 taken before a
     /// batch are all there after it, and a batch that takes 16 of its own still goes back to its
     /// start. The same in the window and on a background tab's session, and the batch's own is gone
@@ -6433,6 +6393,46 @@ pub(crate) mod tests {
             assert_eq!(v["rolled_back"], true, "shown {shown}: {v}");
             assert!(*before == *h.app.session.doc, "shown {shown}: the design is as it was before the batch");
         }
+    }
+
+    /// #28253: temporary run checkpoints are forgotten when each grouped run finishes so many
+    /// grouped runs in one batch never overflow the checkpoint limit or evict outer checkpoints.
+    #[test]
+    fn grouped_edit_runs_do_not_leak_or_evict_checkpoints_across_many_runs() {
+        let mut h = crate::scenario::Harness::new();
+        let v = batch(
+            &mut h,
+            json!({"commands": [
+                {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "body_name": "A"}},
+                {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "operation": "new_body", "body_name": "B"}},
+            ]}),
+        );
+        assert!(v["result"].get("failed").is_none(), "{v}");
+        let ids: Vec<u64> = h.app.session.doc.features.iter().map(|f| f.id).collect();
+        let [a, b] = ids[..] else { panic!("two boxes: {ids:?}") };
+
+        let outer_ckpt = h.app.run("edit.checkpoint", json!({})).expect("outer checkpoint")["checkpoint"].as_u64().unwrap();
+        let before = inspect(&mut h);
+
+        // 18 grouped edit runs (> MAX_CHECKPOINTS = 16) separated by `select.clear`, with the last run failing.
+        let mut commands = Vec::new();
+        for run in 0..18 {
+            let ha = (run + 11).to_string();
+            let hb = if run == 17 { "0".to_string() } else { (run + 12).to_string() };
+            commands.push(json!({"command": "timeline.edit", "params": {"feature": a, "set": {"height": ha}}}));
+            commands.push(json!({"command": "timeline.edit", "params": {"feature": b, "set": {"height": hb}}}));
+            commands.push(json!({"command": "select.clear", "params": {}}));
+        }
+        let fail_index = commands.len() - 2;
+        let v = batch(&mut h, json!({"commands": commands}));
+        assert_eq!(v["result"]["failed"]["index"], fail_index, "{v}");
+        assert_eq!(v["result"]["rolled_back"], true, "{v}");
+        let after = inspect(&mut h);
+        assert_eq!(after["bodies"], before["bodies"], "{after}");
+        assert_eq!(without_timings(&after["timeline"]), without_timings(&before["timeline"]));
+        // Outer checkpoint taken before the batch must still be intact (not evicted by run checkpoints).
+        let restored = h.app.run("edit.restore_checkpoint", json!({"checkpoint": outer_ckpt}));
+        assert!(restored.is_ok(), "outer checkpoint must not be evicted: {restored:?}");
     }
 
     /// `SOLIDCRAFT_AGENT_BACKGROUND_CHECKS` is off unless set to a yes.
