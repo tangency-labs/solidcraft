@@ -655,7 +655,8 @@ impl FilletLaw {
             keeps_parameter: false,
             short_proof: self.short_proof,
             proof_work: self.proof_work.clone(),
-            divides_at_rounding: map.curvature_jumps || closed,
+            divides_at_rounding: self.divides_at_rounding || map.curvature_jumps || closed,
+            rounding_let_by: self.rounding_let_by.clone(),
         }))
     }
 }

@@ -1,7 +1,7 @@
 //! A fillet's radius law (`SmFilletLaw` and its kinds): constant, linear, B-spline, and the
 //! law of control radii (`radii`). The surface intersector names it.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::blend::fillet_section::section::GN_SHORT_PIECES;
@@ -108,6 +108,20 @@ impl ProofWork {
     }
 }
 
+/// Not upstream: whether a law let a jump of its slope by as rounding ([`slope_rounding`]), where
+/// the fork's limit would have divided the round. The laws of one fillet and their clones share
+/// it, so a refused fillet can tell whether that limit would build another round (#39682).
+#[derive(Debug, Clone, Default)]
+pub struct RoundingLetBy(Arc<AtomicBool>);
+
+impl RoundingLetBy {
+    /// Whether some law sharing this let such a jump by.
+    #[must_use]
+    pub fn any(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 /// A fillet law (`SmFilletLaw`, CO-PORTED from unit `blend.fillet_executive_p1`,
 /// whose [`FilletLaw::evaluate`](crate::blend::fillet_executive::p1) lives in that
 /// unit): the radius along the filleted edge and the extended edge curve it keeps.
@@ -135,9 +149,10 @@ pub struct FilletLaw {
     pub short_proof: bool,
     /// Not upstream: the work of the fillet's short proofs; `None`: each proof counts by itself.
     pub proof_work: Option<ProofWork>,
-    /// Not upstream: the law was fitted ([`Self::along_arc_length`]) along an edge whose round is
-    /// not built as one face yet: it keeps the fork's limit for a corner, without
+    /// Not upstream: the round is not built as one face, or was refused as one
+    /// ([`Self::dividing_at_rounding`]): the law keeps the fork's limit for a corner, without
     /// [`slope_rounding`], and rounding in its slope divides the round as it always did (#39682).
+    /// Fitted along its edge ([`Self::along_arc_length`]), a law takes it for these edges:
     ///
     /// - A spline edge whose curvature jumps at a knot inside it. The balls' centres change speed
     ///   there, so the round's surface has a joint, and as one face its sections can stop short
@@ -145,13 +160,15 @@ pub struct FilletLaw {
     /// - A closed edge, a cylinder's rim: where the law's slopes differ at its vertex one face
     ///   does not close on itself, and a shell of one that does is refused.
     pub divides_at_rounding: bool,
+    /// Not upstream: what tells the fillet that a jump was let by as rounding.
+    pub rounding_let_by: RoundingLetBy,
 }
 
 impl FilletLaw {
     /// A law of `kind` with the default edge map `[0, 1]`, no arc length and no
     /// extended edge curve (`SmFilletLaw::SmFilletLaw`).
     #[must_use]
-    pub const fn new(kind: FilletLawKind) -> Self {
+    pub fn new(kind: FilletLawKind) -> Self {
         Self {
             kind,
             edge_map: Extent1d::from_raw(0.0, 1.0),
@@ -163,7 +180,17 @@ impl FilletLaw {
             short_proof: false,
             proof_work: None,
             divides_at_rounding: false,
+            rounding_let_by: RoundingLetBy::default(),
         }
+    }
+
+    /// This law dividing its round at rounding where `divides` ([`Self::divides_at_rounding`]),
+    /// and telling `let_by` where it does not.
+    #[must_use]
+    pub fn dividing_at_rounding(mut self, divides: bool, let_by: &RoundingLetBy) -> Self {
+        self.divides_at_rounding = divides;
+        self.rounding_let_by = let_by.clone();
+        self
     }
 
     /// This law building the round `section` ([`RoundSection`]).
@@ -358,9 +385,14 @@ impl FilletLaw {
                 slope_rounding(degree, radius, d_left, law_t - before)
                     + slope_rounding(degree, radius, d_right, after - law_t)
             };
-            if (d_left - d_right).abs()
-                <= EFF_ZERO * (1.0 + d_left.abs() + d_right.abs()) + rounding
-            {
+            let (jump, limit) = (
+                (d_left - d_right).abs(),
+                EFF_ZERO * (1.0 + d_left.abs() + d_right.abs()),
+            );
+            if jump <= limit + rounding {
+                if jump > limit {
+                    self.rounding_let_by.0.store(true, Ordering::Relaxed);
+                }
                 continue;
             }
             corners.push(at);

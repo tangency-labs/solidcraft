@@ -80,7 +80,7 @@ use solidcore::blend::fillet_executive::session::{
 use solidcore::blend::fillet_executive::FilletLaw;
 use solidcore::blend::fillet_geom::p1::{FilletCornerType, FilletErrorType};
 pub use solidcore::blend::fillet_law::RoundSection;
-use solidcore::blend::fillet_law::{ProofWork, RunOn};
+use solidcore::blend::fillet_law::{ProofWork, RoundingLetBy, RunOn};
 use solidcore::blend::fillet_section::section::GN_THUMBWEIGHT_EQUAL_AREA;
 use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
@@ -12785,12 +12785,17 @@ pub fn fillet_variable_chain_from_section(
     radii: &[f64],
     section: RoundSection,
 ) -> Result<()> {
-    law_corners_or_as_before(body, || {
-        fillet_variable_chain_once(body, edges, start, degree, knots, radii, section)
+    divided_where_refused_as_one(body, |divides, let_by| {
+        law_corners_or_as_before(body, || {
+            fillet_variable_chain_once(
+                body, edges, start, degree, knots, radii, section, divides, let_by,
+            )
+        })
     })
 }
 
 /// [`fillet_variable_chain_from_section`]'s one attempt.
+#[allow(clippy::too_many_arguments)] // [`fillet_variable_chain_from_section`]'s and the limit
 fn fillet_variable_chain_once(
     body: &Body,
     edges: &[usize],
@@ -12799,6 +12804,8 @@ fn fillet_variable_chain_once(
     knots: &[f64],
     radii: &[f64],
     section: RoundSection,
+    divides: bool,
+    let_by: &RoundingLetBy,
 ) -> Result<()> {
     let contract = Contract::Closed;
     if !law_ok(degree, knots, radii) || edges.is_empty() {
@@ -12851,6 +12858,7 @@ fn fillet_variable_chain_once(
                             law.with_section(section)
                                 .with_run_on(run_on)
                                 .with_proof_work(work)
+                                .dividing_at_rounding(divides, let_by)
                         })
                         .collect();
                     let expect = blend_expect(k, b, contract)?;
@@ -12965,11 +12973,53 @@ fn fillet_variable_impl(
     contract: Contract,
     section: RoundSection,
 ) -> Result<()> {
-    law_corners_or_as_before(body, || {
-        fillet_variable_once(
-            body, order, edge, start, degree, knots, radii, contract, section,
-        )
+    divided_where_refused_as_one(body, |divides, let_by| {
+        law_corners_or_as_before(body, || {
+            fillet_variable_once(
+                body, order, edge, start, degree, knots, radii, contract, section, divides, let_by,
+            )
+        })
     })
+}
+
+/// COMPROMISE: `attempt` with its round in one face across every joint of the radius law that
+/// jumps by no more than rounding, and where that is refused, `attempt` again with the round
+/// divided at those joints ([`FilletLaw::divides_at_rounding`]), as before #39682. As one face
+/// some rounds are still refused that build in strips: a loft's whose surface's net doubles back
+/// on itself, a wall's tapering to a hundredth of its radius. The second attempt is made only
+/// where a joint was let by, since the round is the same without one. Where both are refused the
+/// first refusal is the answer. A cancellation, a fuel limit or a body changed meanwhile ends it
+/// at once.
+fn divided_where_refused_as_one<T>(
+    body: &Body,
+    attempt: impl Fn(bool, &RoundingLetBy) -> Result<T>,
+) -> Result<T> {
+    let let_by = RoundingLetBy::default();
+    // the body as the attempt finds it, as in [`law_corners_or_as_before`]
+    let edits = body.edits_now();
+    let first = match attempt(false, &let_by) {
+        Err(
+            e @ (Error::Cancelled
+            | Error::OutOfFuel { .. }
+            | Error::ChangedMeanwhile
+            | Error::Invariant { .. }
+            | Error::Internal(_)
+            | Error::Argument),
+        ) => return Err(e),
+        Err(e) if let_by.any() => e,
+        made => return made,
+    };
+    match crate::body::expecting_unchanged(body, edits, || attempt(true, &let_by)) {
+        Err(
+            e @ (Error::Cancelled
+            | Error::OutOfFuel { .. }
+            | Error::ChangedMeanwhile
+            | Error::Invariant { .. }
+            | Error::Internal(_)),
+        ) => Err(e),
+        Err(_) => Err(first),
+        made => made,
+    }
 }
 
 /// COMPROMISE: `attempt`, and where it failed after a round was split at a corner of its
@@ -13010,6 +13060,8 @@ fn fillet_variable_once(
     radii: &[f64],
     contract: Contract,
     section: RoundSection,
+    divides: bool,
+    let_by: &RoundingLetBy,
 ) -> Result<()> {
     if !law_ok(degree, knots, radii) {
         return Err(Error::Argument);
@@ -13062,7 +13114,8 @@ fn fillet_variable_once(
                     let law = FilletLaw::of_radii(degree, knots, radii, reversed)?
                         .with_section(section)
                         .with_run_on(run_on)
-                        .with_proof_work(work);
+                        .with_proof_work(work)
+                        .dividing_at_rounding(divides, let_by);
                     // A seam splits the representation, not the requested round. Give every
                     // continuation its share of one law, rather than ending a variable round
                     // at the seam or repeating the whole law on each piece.
@@ -13127,7 +13180,8 @@ fn fillet_variable_once(
                                 let law = law
                                     .with_section(section)
                                     .with_run_on(run_on)
-                                    .with_proof_work(work);
+                                    .with_proof_work(work)
+                                    .dividing_at_rounding(divides, let_by);
                                 if cornered {
                                     law.keeping_parameter()
                                 } else {

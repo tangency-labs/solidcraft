@@ -830,6 +830,19 @@ mod tests {
         assert!(rel(v, volume) < 1e-4, "curvature jumps: {v} vs {volume}");
     }
 
+    /// #39682: a smooth radius through two middle points 0.0001 mm apart on a 100 mm edge. The law
+    /// turns in the short piece between them by no more than rounding there allows, so its round is
+    /// first made in one face. That was refused; divided at the joints it builds, as before.
+    #[test]
+    fn a_smooth_round_refused_as_one_face_is_built_in_strips() {
+        let b = box_solid(Vec3::ZERO, Vec3::new(100.0, 40.0, 30.0)).unwrap();
+        let radii = [(0.0, 3.0), (0.5, 4.0), (0.500001, 4.000002), (1.0, 5.0499999)];
+        let f = fillet_variable_points(&b, Vec3::new(50.0, 0.0, 30.0), Vec3::new(0.0, 0.0, 30.0), &radii, true).unwrap();
+        let (v, want) = (fine_volume(&f), removed(&RadiusSpline::through(&radii, true), 100.0));
+        assert!(rel(120_000.0 - v, want) < 1e-3, "{} vs {want}", 120_000.0 - v);
+        assert!(f.validity().is_empty(), "{:?}", f.validity());
+    }
+
     /// The slab of [`a_smooth_variable_round_takes_the_whole_top_of_a_pointed_slab`] with the
     /// spline `side` (at each knot its point and its derivative), rounded, and the volume that
     /// leaves.
