@@ -48,7 +48,11 @@ curve the profile segment lies on exactly; nothing is sampled.
   numbered it keeps that direction (`piece_axes`, with the way three flat faces of the body pointed,
   so it turns with the body), and the numbers stay when a dimension makes another axis the longest.
   The axis is chosen anew where the body has no two flat faces that are not parallel, where the
-  numbers follow no single axis, and where all of those faces turned but not together.
+  numbers follow no single axis, and where all of those faces turned but not together. A shell's
+  inner wall over a piece of a face that an earlier feature split names that piece inside its
+  parentheses (`F3:inner(F2:top#[F4:side:l1])`), and is a piece of the wall over the whole face
+  (`F3:inner(F2:top)`), as a piece of the wall split after the shell
+  (`F3:inner(F2:top)#[F5:side:l1]`) is.
 - **Merged faces.** A face made of several (a join flush with the body) takes the name of the face
   they are all pieces of, else the target's; it answers to the others' names too (aliases).
 - **Pushed faces.** Press Pull of a flat face, or an Extrude from a face that joins or cuts the

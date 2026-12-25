@@ -1,1 +1,0 @@
-boolean: an intersection curve that runs along a side of a face and turns off it at a point where the two surfaces touch, from one of the two directions the surfaces meet in onto the other, is split there also where the trace ran past that side by its own error, instead of keeping a bend of about 1e-5 at that point (#36455)

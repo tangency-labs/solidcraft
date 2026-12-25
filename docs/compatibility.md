@@ -242,7 +242,7 @@ the number. Test:
 `a_round_saved_with_the_other_caps_number_finds_its_edge_at_its_pick`
 (`crates/engine/tests/unit/naming_history_tests.rs`).
 
-Which way tie numbers count (#38805): builds up to 0.71 chose the axis at every rebuild, the one the
+Which way tie numbers count (#38805): builds up to 0.72 chose the axis at every rebuild, the one the
 faces spread furthest along, so a changed dimension could swap `#2` and `#3`. The feature that
 numbered the faces now keeps the direction (`piece_axes` in the file) for each such name in a
 feature's picked faces and edges, planes, construction references and sketch links. A design saved
