@@ -168,69 +168,6 @@ fn distinct_corner_feet(k: &Kernel, body: &Brep, other: &Balls, zone: f64) -> Re
     Ok(smallest)
 }
 
-/// The plane of a planar face, with what [`parallel_separation`] reads of it.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct PlaneSupport {
-    origin: Point3,
-    /// How far `origin` is from the world's, which bounds the rounding of its coordinates.
-    size: f64,
-    normal: Point3,
-    tolerance: f64,
-}
-
-/// The planes of `body`'s planar faces.
-pub(super) fn plane_supports(body: &Brep) -> Result<Vec<PlaneSupport>> {
-    let mut supports = Vec::new();
-    for f in body.faces().ids() {
-        let face = body.face(f)?;
-        let Some(SurfaceKind::Plane(plane)) = face.surface.as_ref().map(Surface::kind) else {
-            continue;
-        };
-        let position = plane.position();
-        supports.push(PlaneSupport {
-            origin: position.origin(),
-            size: position.origin().length(),
-            normal: position.z_axis(),
-            tolerance: face.tolerance,
-        });
-    }
-    Ok(supports)
-}
-
-/// A lower bound on the distance between two parallel planes, when it is under `within` and
-/// past the reach at which their tolerances make them one place already.
-pub(super) fn parallel_separation(
-    k: &Kernel,
-    a: &PlaneSupport,
-    b: &PlaneSupport,
-    within: f64,
-) -> Option<f64> {
-    // Only exactly parallel stored normals: near-parallel planes can
-    // intersect, so their origin offset is not a separation bound.
-    if a.normal.cross(b.normal).length() != 0.0 {
-        return None;
-    }
-    let len = a.normal.length();
-    if !(len.is_finite() && len > 0.0) {
-        return None;
-    }
-    let delta = b.origin - a.origin;
-    let gap = delta.dot(a.normal).abs() / len;
-    // Three subtractions, three products, two additions and division;
-    // gamma(12) also covers normal length and the final subtraction.
-    let round = gamma(12) * (a.size + b.size) + UNDERFLOW_ROOT;
-    let separation = gap - round;
-    if separation >= within {
-        return None;
-    }
-    // An offset inside either face's declared coincidence reach is
-    // already one place, not a feature to resolve more finely. In
-    // particular, tightening to a fraction of such an offset would
-    // invalidate the absorbed vertex balls used at curved seams.
-    let coincidence = coincidence_reach_3d(k, a.tolerance, b.tolerance, a.size.max(b.size));
-    (separation > coincidence).then_some(separation)
-}
-
 /// Distinct parallel analytic supports introduce a feature even when neither
 /// operand has a short edge (a plane just inside a block is the simplest case).
 /// Use a lower bound on their separation, excluding supports already coincident
@@ -238,12 +175,43 @@ pub(super) fn parallel_separation(
 /// offsets at a curved seam into artificial sliver features.
 fn distinct_parallel_planes(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
     let mut smallest = f64::INFINITY;
-    let others = plane_supports(b)?;
-    for plane in plane_supports(a)? {
+    for fa in a.faces().ids() {
         k.check_cancelled("boolean::operand_tolerances::distinct_parallel_planes")?;
-        for other in &others {
-            if let Some(separation) = parallel_separation(k, &plane, other, smallest) {
-                smallest = separation;
+        let Some(SurfaceKind::Plane(pa)) = a.face(fa)?.surface.as_ref().map(Surface::kind) else {
+            continue;
+        };
+        let ap = pa.position();
+        let n = ap.z_axis();
+        let len = n.length();
+        if !(len.is_finite() && len > 0.0) {
+            continue;
+        }
+        for fb in b.faces().ids() {
+            let Some(SurfaceKind::Plane(pb)) = b.face(fb)?.surface.as_ref().map(Surface::kind)
+            else {
+                continue;
+            };
+            let bp = pb.position();
+            // Only exactly parallel stored normals: near-parallel planes can
+            // intersect, so their origin offset is not a separation bound.
+            if n.cross(bp.z_axis()).length() != 0.0 {
+                continue;
+            }
+            let delta = bp.origin() - ap.origin();
+            let gap = delta.dot(n).abs() / len;
+            // Three subtractions, three products, two additions and division;
+            // gamma(12) also covers normal length and the final subtraction.
+            let round = gamma(12) * (ap.origin().length() + bp.origin().length()) + UNDERFLOW_ROOT;
+            let separation = gap - round;
+            // An offset inside either face's declared coincidence reach is
+            // already one place, not a feature to resolve more finely. In
+            // particular, tightening to a fraction of such an offset would
+            // invalidate the absorbed vertex balls used at curved seams.
+            let size = ap.origin().length().max(bp.origin().length());
+            let coincidence =
+                coincidence_reach_3d(k, a.face(fa)?.tolerance, b.face(fb)?.tolerance, size);
+            if separation > coincidence {
+                smallest = smallest.min(separation);
             }
         }
     }

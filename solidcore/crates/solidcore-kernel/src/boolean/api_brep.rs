@@ -1863,7 +1863,7 @@ fn combine_disjoint_boxed_breps(
     };
     // (two B-reps are compared once either way)
     let mut gathered = match first_box.filter(|_| it.len() > 1) {
-        Some(held) => Some(Gathered::new(&target, &held)?),
+        Some(held) => Held::of(k, &target, &held)?.map(|held| Gathered::new(&target, held)),
         None => None,
     };
     for (mut source, source_box) in it {
@@ -1934,7 +1934,10 @@ fn matched_into_group(
         matched_tolerances(k, target, source)?;
         return Ok(None);
     };
-    let next = Held::of(source, &source_box)?;
+    let Some(next) = Held::of(k, source, &source_box)? else {
+        matched_tolerances(k, target, source)?;
+        return Ok(None);
+    };
     let stays = gathered.stays_as_it_is(k, target, source, &next)?;
     if !stays || cfg!(debug_assertions) {
         let before = (target.write_stamps(), source.write_stamps());
