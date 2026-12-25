@@ -1334,7 +1334,7 @@ fn body_and_edges(picks: &[Sel]) -> Result<(String, Vec<Value>), String> {
 /// may be picked beside them. Faces are taken out instead, never both.
 fn unstitch_edges(app: &SolveApp, picks: &[Sel]) -> Result<Value, String> {
     if picks.iter().any(|x| matches!(x, Sel::Face { .. })) {
-        return Err(app.tr("ui.unstitch_faces_or_edges").to_string());
+        return Err(tr!(app, "ui.unstitch_faces_or_edges").to_string());
     }
     let edges: Vec<Sel> = picks.iter().filter(|x| matches!(x, Sel::Edge { .. })).cloned().collect();
     let (body, points) = body_and_edges(&edges)?;

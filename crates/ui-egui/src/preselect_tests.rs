@@ -3815,7 +3815,7 @@ fn unstitch_dialog_opens_picked_edges_and_refuses_faces_with_them() {
     }
     let face = Sel::Face { body: "Tube".into(), index: 0, point: Vec3::new(10.0, 0.0, 10.0) };
     d.inputs[0].items = vec![edge(0.0, 0.0, "Tube"), face.clone()];
-    assert_eq!(apply_commands(&app, &d).unwrap_err(), app.tr("ui.unstitch_faces_or_edges"));
+    assert_eq!(apply_commands(&app, &d).unwrap_err(), tr!(app, "ui.unstitch_faces_or_edges"));
     for other in [edge(50.0, 0.0, "Box"), Sel::Body { name: "Box".into() }] {
         d.inputs[0].items = vec![edge(0.0, 0.0, "Tube"), other];
         assert_eq!(apply_commands(&app, &d).unwrap_err(), "pick edges of one body");
