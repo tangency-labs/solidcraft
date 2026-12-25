@@ -796,6 +796,13 @@ impl Rows {
         self.turns.iter().all(|turn| turn.max(self.step) <= AS_FAR * turn.min(self.step))
     }
 
+    /// On a sphere, the longer row turns just as far as the mesh's steps do round the axis: a ball meshed by one angle
+    /// both ways, whose other row a plane cuts short.
+    fn a_step_and_a_rest(&self) -> bool {
+        let long = self.turns[0];
+        !self.ring && long.max(self.step) <= UNEVEN_RING * long.min(self.step)
+    }
+
     /// They are not the arc through their three circles, but two bands, or a round and what it runs into (goes_on).
     fn off_round(&self, tol: f64) -> bool {
         self.uneven(tol) && !self.cut_short(tol)
@@ -871,14 +878,18 @@ pub fn leave_as_facets(g: &mut Group) {
 /// long bands, and now and then the three are on a sphere too, within the tolerance. They are taken for a round without
 /// a word where they turn as far as the mesh's steps round the axis do (Rows::as_the_steps), or where a face beside them
 /// runs on smoothly from it (runs_smoothly_into), as a shaft does from the round at its end. A sphere with a row up to
-/// its pole is left out, bands meeting there square to the axis only by chance, and so is a round that goes on.
+/// its pole is left out, bands meeting there square to the axis only by chance, and so are one whose longer row is a
+/// step of the mesh (Rows::a_step_and_a_rest) and a round that goes on.
 fn may_be_bands(gi: usize, mesh: &Mesh, groups: &[Group], owner: &[i64], round: &Surface) -> bool {
     let tris = &groups[gi].tris;
     let Some(at) = tris.first().map(|&t| mesh.centroids[t]) else { return false };
     rows_on_round(tris, mesh, round).is_some_and(|rows| {
         let told = rows.uneven(mesh.exact()) || implausible(round, at, mesh.diagonal);
         let to_pole = !rows.ring && rows.circles.iter().flatten().any(|&(_, r)| r <= mesh.exact());
-        !to_pole && !rows.goes_on && (told || !rows.as_the_steps() && !runs_smoothly_into(gi, mesh, groups, owner, round))
+        !to_pole
+            && !rows.goes_on
+            && !rows.a_step_and_a_rest()
+            && (told || !rows.as_the_steps() && !runs_smoothly_into(gi, mesh, groups, owner, round))
     })
 }
 
@@ -3568,7 +3579,7 @@ mod tests {
 
     /// Two rows of 25° on a ball, 24 round (15° a step), may as well be two equally long cones, so the ball is marked for
     /// the conversion to say. One in rows of 30°, 12 round, has nothing to say, nor has one whose second row ends at its
-    /// pole.
+    /// pole, nor one in a row of 15° and the 5.4° left of the next, 24 round.
     #[test]
     fn a_ball_that_may_be_two_bands_is_marked() {
         let told = |mesh: &Mesh, ball: Surface| {
@@ -3581,6 +3592,7 @@ mod tests {
         assert!(told(&rows_on(0.0, 14.71, 24, [10.0, 35.0, 60.0]), ball));
         assert!(!told(&rows_on(0.0, 14.71, 12, [0.0, 30.0, 60.0]), ball));
         assert!(!told(&rows_on(0.0, 14.71, 24, [40.0, 65.0, 90.0]), ball));
+        assert!(!told(&rows_on(0.0, 14.71, 24, [45.0, 60.0, 65.4]), ball));
     }
 
     /// A row between circles of radius 4.7586 and 3.3832, one on from there and the flat end past it, 64 round (128 facets
