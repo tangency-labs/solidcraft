@@ -1407,6 +1407,10 @@ fn live_corner_vert_geom(
                 target,
             ),
         FilletVertexType::FilletX2Fillets => {
+            use crate::blend::blend_corner::chamfer::{
+                cylindrical_chamfer_corner, CylindricalChamferCorner,
+            };
+
             let lookup = CornerLookup::table(corners);
             let context = SessionEdgeLookup {
                 solvers,
@@ -1414,9 +1418,9 @@ fn live_corner_vert_geom(
             };
             if let Some(id) = vertex.fillet_corner() {
                 let corner = lookup.corner(id)?;
-                if crate::blend::blend_corner::chamfer::is_mixed_cylindrical_chamfer_corner(
-                    k, target, corner,
-                )? {
+                if cylindrical_chamfer_corner(k, target, corner)?
+                    == Some(CylindricalChamferCorner::Mixed)
+                {
                     return pseudo.calc_curved_chamfer_mitre(k, fv, corner, &context, target);
                 }
             }
@@ -11961,8 +11965,8 @@ impl SessionObjects<'_> {
             },
         )
     }
-    fn uses_cylindrical_step_facet(&mut self, k: &Kernel, id: FilletCornerId) -> Result<bool> {
-        use crate::blend::blend_corner::chamfer::is_mixed_cylindrical_chamfer_corner;
+    fn uses_cylindrical_chamfer_facet(&mut self, k: &Kernel, id: FilletCornerId) -> Result<bool> {
+        use crate::blend::blend_corner::chamfer::cylindrical_chamfer_corner;
         use crate::blend::blend_corner::BlendChamferCorner;
 
         if self.chamfer_corner != Some(BlendChamferCorner::Facet) {
@@ -11972,7 +11976,7 @@ impl SessionObjects<'_> {
             .corners
             .get(id.0 as usize)
             .ok_or_else(|| invalid("corner is not live"))?;
-        is_mixed_cylindrical_chamfer_corner(k, self.target, corner)
+        Ok(cylindrical_chamfer_corner(k, self.target, corner)?.is_some())
     }
 
     fn make_convex_nxn_corner_topology(
@@ -11985,7 +11989,7 @@ impl SessionObjects<'_> {
         // WR-716: the chamfer event's Mitre is the bevel's topology (the crossings, the
         // centre M, the edges to it), its Facet and its corner patch the ring's (the
         // crossings and the sides between them), whatever the caller set
-        let stepped_facet = self.uses_cylindrical_step_facet(k, id)?;
+        let stepped_facet = self.uses_cylindrical_chamfer_facet(k, id)?;
         if let Some(corner) = self.corners.get_mut(id.0 as usize) {
             if let Some(event) = corner.chamfer_corner.as_ref() {
                 corner.bevel = event.definition.is_mitre();
@@ -12366,7 +12370,7 @@ impl CornerAdjustmentAccess<FilletObject> for SessionObjects<'_> {
         };
         // The facet's three rail crossings bound the patch when the faces are
         // made. Stretching a crossing into an interpolation edge opens the trim.
-        if self.uses_cylindrical_step_facet(k, id)? {
+        if self.uses_cylindrical_chamfer_facet(k, id)? {
             return Ok(());
         }
         let SessionObjects {
