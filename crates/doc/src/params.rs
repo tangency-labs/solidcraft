@@ -848,10 +848,10 @@ impl Document {
             *target = normalized.into();
         }
         let (vals, errors) = next.param_values();
-        for (name, error) in errors {
-            if changed.contains(&name) || !before_errors.contains_key(&name) {
-                return Err(DocError::Expr(format!("parameter `{name}`: {error}")));
-            }
+        if let Some(name) = next.param_to_blame(&errors, &before_errors, &changed)
+            && let Some(error) = errors.get(name)
+        {
+            return Err(DocError::Expr(format!("parameter `{name}`: {error}")));
         }
         // A text built from parameters must come to a text, read with this batch's numbers: an unknown
         // name or a circle is refused here as it is for one change (#26038).
@@ -863,6 +863,23 @@ impl Document {
         next.check_driven_timeline()?;
         *self = next;
         Ok(())
+    }
+
+    /// The parameter to name when the change of `changed` is refused: of the `errors` it leaves in
+    /// `changed` or adds to those there were `before`, first one of a changed parameter, and among
+    /// those first one whose own expression is wrong. A parameter that reads a wrong one has an
+    /// error too, and its name may sort first (#37610).
+    fn param_to_blame<'e>(
+        &self,
+        errors: &'e BTreeMap<String, String>,
+        before: &BTreeMap<String, String>,
+        changed: &BTreeSet<String>,
+    ) -> Option<&'e str> {
+        let mut refused = errors.keys().filter(|n| changed.contains(*n) || !before.contains_key(*n)).peekable();
+        refused.peek()?;
+        let exprs: BTreeMap<String, String> = self.param_defs().into_iter().map(|d| (d.name, d.expr)).collect();
+        let reads_a_wrong_one = |n: &String| exprs.get(n).is_some_and(|e| expr::references(e).iter().any(|r| r != n && errors.contains_key(r)));
+        refused.min_by_key(|n| (!changed.contains(*n), reads_a_wrong_one(n))).map(String::as_str)
     }
 
     /// The parameters table (user, sketch dimensions, driven dimensions, feature inputs).
@@ -1131,7 +1148,8 @@ impl Document {
                 })
                 .collect::<Result<_>>()?
         } else {
-            let mut records = split_csv(text.strip_prefix('\u{feff}').unwrap_or(text), '\n');
+            let text = crate::csv::line_feeds(text.strip_prefix('\u{feff}').unwrap_or(text));
+            let mut records = split_csv(&text, '\n');
             let header_line = records.next().unwrap_or_default();
             let separator = crate::csv::separator(header_line);
             let header = csv_fields(header_line, separator)?;
@@ -4054,6 +4072,42 @@ mod user_group_tests {
         updated.rename_param("servo.width", "servo.length").unwrap();
         model.results[0].warning = Some("Check servo.width.".into());
         assert!(!model.rename_param(&doc, &updated, "servo.width", "servo.length"));
+    }
+
+    /// #37610: a refused change of several parameters names the changed one whose expression is
+    /// wrong, not one that only reads it and sorts first.
+    #[test]
+    fn a_refused_change_of_several_names_the_wrong_one() {
+        let mut d = Document::new("d");
+        for (name, expr, unit) in [
+            ("len", "25", "mm"),
+            ("n", "2", ""),
+            ("area", "len * n", "mm"),
+            ("b", "1", "mm"),
+            ("quotient", "10 mm / n", "mm"),
+            ("c", "quotient * 2", "mm"),
+        ] {
+            d.set_param(name, expr, Some(unit), None).unwrap();
+        }
+        let before = d.clone();
+        let mut refused = |changes: &[(&str, &str)]| {
+            let changes: Vec<(String, String)> = changes.iter().map(|(n, e)| (n.to_string(), e.to_string())).collect();
+            let e = d.change_params_atomic(&changes).unwrap_err().to_string();
+            assert_eq!(d, before, "nothing changes");
+            e
+        };
+        // `area` reads `len` and is not changed.
+        let e = refused(&[("len", "len * n"), ("n", "3")]);
+        assert!(e.contains("parameter `len`: circular reference: len → len (a parameter can't use itself)"), "{e}");
+        // `b` is changed too, but only reads the wrong one.
+        let e = refused(&[("b", "len + 1 mm"), ("len", "nosuch")]);
+        assert!(e.contains("parameter `len`: unknown parameter `nosuch`"), "{e}");
+        // The changed one is right, and what it breaks is named: `quotient`, not `c` that reads it.
+        let e = refused(&[("n", "0")]);
+        assert!(e.contains("parameter `quotient`: "), "{e}");
+        // A loop of two changed ones names the loop.
+        let e = refused(&[("len", "b"), ("b", "len")]);
+        assert!(e.contains("parameter `b`: circular reference: ") && !e.contains("itself"), "{e}");
     }
 
     #[test]
