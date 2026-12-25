@@ -242,6 +242,160 @@ pub(super) fn cutter_beyond(k: &mut Kernel, source: &Brep, plane: Plane) -> Resu
     Ok(Some(cutter))
 }
 
+/// The bounds of points along three square directions from an origin, each with its rounding.
+#[derive(Clone, Copy)]
+struct Span {
+    lower: Vec3,
+    upper: Vec3,
+}
+
+impl Span {
+    const NONE: Self = Self {
+        lower: Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY),
+        upper: Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+    };
+
+    /// Takes `q` in, seen from `origin` along `axes`; `false` where it is not finite there.
+    fn take(&mut self, q: Point3, origin: Point3, axes: [Vec3; 3]) -> bool {
+        let [x, y, z] = axes.map(|axis| projection(q, origin, axis));
+        self.lower.x = self.lower.x.min(x.0);
+        self.lower.y = self.lower.y.min(y.0);
+        self.lower.z = self.lower.z.min(z.0);
+        self.upper.x = self.upper.x.max(x.1);
+        self.upper.y = self.upper.y.max(y.1);
+        self.upper.z = self.upper.z.max(z.1);
+        [x.0, x.1, y.0, y.1, z.0, z.1].iter().all(|v| v.is_finite())
+    }
+
+    /// Whether the two lie apart by more than `gap` along one of the directions.
+    fn apart(&self, other: &Self, gap: f64) -> bool {
+        let beyond = |a: f64, b: f64| a - b > gap;
+        beyond(self.lower.x, other.upper.x)
+            || beyond(other.lower.x, self.upper.x)
+            || beyond(self.lower.y, other.upper.y)
+            || beyond(other.lower.y, self.upper.y)
+            || beyond(self.lower.z, other.upper.z)
+            || beyond(other.lower.z, self.upper.z)
+    }
+}
+
+/// How far the box [`clip_apart`] cuts a protrusion off with runs past it, in walls: the first
+/// that is clear of the rest of the body.
+const APART: [f64; 3] = [0.5, 0.1, 0.02];
+
+/// Not upstream (solidcraft#39186): [`clip`] where other parts of the body stand beyond the
+/// shoulder too (a pad beside a rib): the protrusion `consumed` cut off by a box of its own, on
+/// the shoulder and a part of the wall `wall` past it all round. `None` where the box is not
+/// clear of the rest of the body. That is proved as [`clip`] proves its half space empty, against
+/// the box instead: each face of the rest is square to the shoulder and shares an edge with the
+/// protrusion (its supports, which run on into it), or its hull lies below the shoulder or beside
+/// the box; and each edge that is not the protrusion's lies so too, or is a seam between two
+/// supports that ends on it. So whatever of a support lies in the box is bounded there by the
+/// protrusion's own edges, and the box holds the protrusion alone.
+///
+/// # Errors
+///
+/// Those of the hulls, the box, its placement and the cut.
+pub(super) fn clip_apart(
+    k: &mut Kernel,
+    source: &Brep,
+    consumed: &BTreeSet<FaceId>,
+    shoulder: Plane,
+    wall: f64,
+) -> Result<Option<Brep>> {
+    let tolerance = source.tolerance();
+    let n = shoulder.normal.unitize()?;
+    // the box square to one of the protrusion's own walls, where it has one square to the shoulder
+    let mut along = None;
+    for &f in consumed {
+        if let Some(side) = super::consumed::plane(source, f)? {
+            if side.normal.dot(n).abs() <= gamma(64) {
+                along = along.or(Some(side.normal));
+            }
+        }
+    }
+    let Some(u) = along else {
+        return Ok(None);
+    };
+    let v = n.cross(u).unitize()?;
+    let axes = [u, v, n];
+    let origin = shoulder.origin;
+    let mut rib = Span::NONE;
+    for &f in consumed {
+        if !face_hull(k, source, f, &mut |q| rib.take(q, origin, axes))? {
+            return Ok(None);
+        }
+    }
+    // the rest: what is neither below the shoulder nor known to run on into the protrusion
+    let mut rest = Vec::new();
+    for f in bp1::faces(source, None)? {
+        k.check_cancelled(OP)?;
+        if consumed.contains(&f) {
+            continue;
+        }
+        let mut supports = false;
+        for e in face4::edges(source, f, None, false, None)? {
+            supports |= edge::faces(source, e, None)?
+                .iter()
+                .any(|g| consumed.contains(g));
+        }
+        let square =
+            super::consumed::plane(source, f)?.is_some_and(|p| p.normal.dot(n).abs() <= gamma(64));
+        if supports && square {
+            continue;
+        }
+        let mut span = Span::NONE;
+        if !face_hull(k, source, f, &mut |q| span.take(q, origin, axes))? {
+            return Ok(None);
+        }
+        rest.push(span);
+    }
+    for e in bp1::edges(source, None)? {
+        k.check_cancelled(OP)?;
+        let its_own = edge::faces(source, e, None)?
+            .iter()
+            .any(|f| consumed.contains(f));
+        if its_own || normal_seam(source, e, consumed, shoulder)? {
+            continue;
+        }
+        let mut span = Span::NONE;
+        if !edge_hull(k, source, e, &mut |q| span.take(q, origin, axes))? {
+            return Ok(None);
+        }
+        rest.push(span);
+    }
+    rest.retain(|span| span.upper.z > tolerance);
+    for part in APART {
+        let past = part * wall;
+        if past <= 4.0 * tolerance {
+            break;
+        }
+        let around = Span {
+            lower: Vec3::new(rib.lower.x - past, rib.lower.y - past, 0.0),
+            upper: rib.upper + Vec3::new(past, past, past),
+        };
+        if !rest.iter().all(|span| span.apart(&around, tolerance)) {
+            continue;
+        }
+        let size = around.upper - around.lower;
+        if ![size.x, size.y, size.z]
+            .iter()
+            .all(|x| x.is_finite() && *x > 0.0)
+        {
+            return Ok(None);
+        }
+        let low = Point3::new(around.lower.x, around.lower.y, 0.0);
+        let mut cutter = create_box(k, low, size.x, size.y, size.z)?;
+        let placement = Axis2Placement::from_stored(origin, u, v);
+        bp5::transform(k, &mut cutter, &placement, None, false)?;
+        let private = source.clone_standing_for_self()?;
+        return Ok(Some(super::cancel::privately(k, |k| {
+            boolean_difference(k, private, cutter)
+        })?));
+    }
+    Ok(None)
+}
+
 /// A certified source cut, or `None` when surviving geometry cannot be proved to
 /// stay below this shoulder. `consumed` is already proved to form thin protrusions.
 pub(super) fn clip(

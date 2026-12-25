@@ -332,3 +332,111 @@ fn two_short_walls_beside_each_other_are_hollowed() {
         );
     }
 }
+
+/// A pad beside a rib of the block's full height, at most two walls wide, on the same side
+/// (tangency-labs/solidcraft#39186): the rib has no hollow, the pad has one of its own. The pad
+/// stayed solid, without a word. The part is the block, the pad and the rib together; its hollow
+/// the block moved in by the wall, and the pad's moved in on its four sides and its top, from
+/// the block's hollow on out. The last two have the rib before the pad, and a rib each side.
+#[test]
+fn a_pad_beside_a_full_height_rib_is_hollowed() {
+    // the block, the pad's two corners, the ribs (from, to, out to), the wall
+    type Row = ([f64; 3], [[f64; 3]; 2], Vec<[f64; 3]>, f64);
+    let rows: [Row; 9] = [
+        (
+            [33.0, 28.0, 12.0],
+            [[33.0, 4.0, 4.0], [34.0, 9.0, 11.0]],
+            vec![[13.0, 14.0, 37.0]],
+            1.0,
+        ),
+        (
+            [31.0, 33.0, 22.0],
+            [[31.0, 7.0, 2.0], [34.0, 16.0, 21.0]],
+            vec![[19.0, 23.0, 35.0]],
+            2.0,
+        ),
+        (
+            [35.0, 32.0, 18.0],
+            [[35.0, 5.5, 3.0], [38.0, 10.0, 11.0]],
+            vec![[14.0, 16.0, 39.0]],
+            2.0,
+        ),
+        (
+            [36.0, 39.0, 12.0],
+            [[36.0, 3.0, 6.0], [37.0, 11.0, 11.0]],
+            vec![[18.0, 19.0, 40.0]],
+            2.0,
+        ),
+        (
+            [40.0, 42.0, 15.0],
+            [[40.0, 5.0, 1.0], [41.0, 17.0, 12.0]],
+            vec![[22.0, 26.0, 47.0]],
+            3.0,
+        ),
+        (
+            [28.3, 36.0, 14.3],
+            [[28.3, 5.0, 2.0], [33.0, 11.0, 14.0]],
+            vec![[17.0, 19.0, 32.0]],
+            2.5,
+        ),
+        (
+            [30.0, 34.0, 17.0],
+            [[30.0, 6.0, 1.0], [34.0, 12.0, 7.0]],
+            vec![[16.0, 18.0, 35.0]],
+            2.0,
+        ),
+        (
+            [33.0, 28.0, 12.0],
+            [[33.0, 14.0, 4.0], [36.0, 19.0, 11.0]],
+            vec![[4.0, 5.0, 37.0]],
+            1.0,
+        ),
+        (
+            [33.0, 28.0, 12.0],
+            [[33.0, 10.0, 4.0], [36.0, 15.0, 11.0]],
+            vec![[4.0, 5.0, 37.0], [20.0, 21.5, 38.0]],
+            1.0,
+        ),
+    ];
+    let mut failed = Vec::new();
+    for (block, [from, to], ribs, wall) in rows {
+        let [x, y, z] = block;
+        let join = |a: Body, b: Body| boolean(a, b, BooleanOp::Union).unwrap().unwrap();
+        let size = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+        let mut b = join(
+            make_box([0.0; 3], block).unwrap(),
+            make_box(from, size).unwrap(),
+        );
+        let mut part = x * y * z + size[0] * size[1] * size[2];
+        for [y0, y1, out] in ribs {
+            let rib = make_box([x, y0, 0.0], [out - x, y1 - y0, z]).unwrap();
+            b = join(b, rib);
+            part += (out - x) * (y1 - y0) * z;
+        }
+        let faces = b.counts().unwrap()[0];
+        // the pad's hollow, from the block's own (z runs in between its walls and the pad's)
+        let (low, high) = ((from[2] + wall).max(wall), (to[2] - wall).min(z - wall));
+        let across = (size[1] - 2.0 * wall) * (high - low);
+        let hollow = (x - 2.0 * wall) * (y - 2.0 * wall) * (z - 2.0 * wall) + across * size[0];
+        let order = b.to_record().unwrap().1;
+        match shell(&b, &order, &[], -wall) {
+            Err(e) => failed.push(format!("{block:?}: {e:?}")),
+            Ok(()) => {
+                let got = b.volume(1e-10).unwrap();
+                let made = b.counts().unwrap()[0];
+                // the hollow: the block's six faces and the pad's five
+                if (got - (part - hollow)).abs() > 1e-6 || made != faces + 11 {
+                    failed.push(format!(
+                        "{block:?}: {got}, want {}, {made} faces of {faces}",
+                        part - hollow
+                    ));
+                }
+                let report = b.check(CheckLevel::All).unwrap();
+                if !report.is_valid() {
+                    failed.push(format!("{block:?}: {}", report.text));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}

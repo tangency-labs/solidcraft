@@ -635,6 +635,34 @@ impl ShortWalls {
     }
 }
 
+/// Not upstream (tangency-labs/solidcraft#39186): whether an inset's source has a rib the wall
+/// fills cut off on its own where the plane the rib stands on has more of the body beyond it, and
+/// whether one was. Only a shell whose plain inset was refused asks for it.
+#[derive(Debug, Default)]
+pub struct RibsApart {
+    asked: Cell<bool>,
+    cut: Cell<bool>,
+}
+
+impl RibsApart {
+    /// Whether such ribs are cut off.
+    #[must_use]
+    pub fn asked(&self) -> bool {
+        self.asked.get()
+    }
+
+    /// Notes that one was cut off.
+    pub fn note(&self) {
+        self.cut.set(true);
+    }
+
+    /// Asks for it from here on, or not. Whether one was cut off since this was last called.
+    pub fn ask(&self, ask: bool) -> bool {
+        self.asked.set(ask);
+        self.cut.replace(false)
+    }
+}
+
 /// Counts of the work done by the steps of a boolean, a blend or a tight box whose cost once
 /// grew with the square of the body's size, so a test can check how that work grows: the same
 /// on every machine, where a ratio of times is not (the SolidCraft fork's `SmWorkCounters`,
@@ -3024,6 +3052,9 @@ pub struct Kernel {
     /// Not upstream (tangency-labs/solidcraft#37233): how a shell takes a short wall that closes
     /// up beside a corner of the void.
     pub short_walls: ShortWalls,
+    /// Whether an inset's source has the ribs the wall fills cut off on their own
+    /// (tangency-labs/solidcraft#39186).
+    pub ribs_apart: RibsApart,
     /// Not upstream (tangency-labs/solidcore#2489): while `Some`, each fillet session that
     /// finishes filleting appends the faces it made in its target, each with what made it
     /// ([`crate::blend::definition_check`]), for the check that every blend face is a
@@ -3240,6 +3271,7 @@ impl Kernel {
             // (building cache trees insets no face)
             inset_crossings: InsetCrossings::default(),
             short_walls: ShortWalls::default(),
+            ribs_apart: RibsApart::default(),
             // (building cache trees makes no blend faces)
             blend_face_log: None,
             // (building cache trees rolls no round)
@@ -3386,6 +3418,7 @@ impl Kernel {
             work_counters: WorkCounters::default(),
             inset_crossings: InsetCrossings::default(),
             short_walls: ShortWalls::default(),
+            ribs_apart: RibsApart::default(),
             blend_face_log: None,
             rolled_creases: Vec::new(),
             coons_tangency_log: RefCell::new(None),
