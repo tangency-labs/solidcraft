@@ -843,7 +843,7 @@ pub(super) fn beside_opening(
         let width = -r2 / s1;
         let rate = strip.normal.dot(n2.normal) / s2 + s1 / (1.0 + c1);
         if !(rate > 0.0 && width - d * rate < -tolerance)
-            || rails(k, b, f1, d, tan_tol_deg, unmoved, merge_results)?.is_some()
+            || rails(k, b, f1, d, tan_tol_deg, unmoved, merge_results, &[])?.is_some()
         {
             continue;
         }
