@@ -2088,6 +2088,35 @@ mod native {
             s.execute("plugin.install", &json!({"path":zip,"replace":true,"approve":approve})).unwrap()["folder"].as_str().unwrap().into()
         }
     }
+    /// A call that names an entry the plugin lacks is told which entries it has; it was told only
+    /// "unknown entry", naming neither the entry it gave nor the right ones.
+    #[test]
+    fn a_mistyped_entry_names_the_entries_the_plugin_has() {
+        let fixture = Fixture::new("call $box");
+        let mut s = Session::new(solidcraft_doc::Document::new("P"));
+        s.plugin_state.plugins_dir = Some(fixture.0.join("installed"));
+        let approval = s.execute("plugin.inspect", &json!({"path": fixture.path()})).unwrap()["approval"].clone();
+        let run = |s: &mut Session, entry: &str| {
+            s.execute("plugin.run", &json!({"path": fixture.path(), "approval": approval, "entry": entry, "params": {}}))
+        };
+        let message = run(&mut s, "mak").unwrap_err().to_string();
+        assert!(message.contains("Sample") && message.contains("no entry `mak`; the plugin has make"), "{message}");
+        // With a form guard the same refusal is still a bad parameter of `plugin.run`, as it was.
+        let (document_id, revision) = (s.document_id.clone(), s.design_revision());
+        let guarded = s.execute(
+            "plugin.run",
+            &json!({"path": fixture.path(), "approval": approval, "entry": "mak", "params": {},
+                "form_guard": {"document_id": document_id, "revision": revision}}),
+        );
+        assert!(
+            matches!(&guarded, Err(EngineError::BadParams { cmd, msg }) if cmd == "plugin.run" && msg.contains("no entry `mak`; the plugin has make")),
+            "{guarded:?}"
+        );
+        let message = run(&mut s, &"x".repeat(5000)).unwrap_err().to_string();
+        assert!(message.contains("no entry `xxxx") && message.len() < 400, "an entry name is cut: {}", message.len());
+        assert!(run(&mut s, "make").is_ok(), "the right name still runs");
+    }
+
     #[test]
     fn limit_messages_preserve_explicit_requests_and_omit_missing_requests() {
         let fixture = Fixture::new("(loop $forever br $forever)");
@@ -7599,6 +7628,41 @@ mod install_zip {
         let path = package.to_string_lossy();
         let message = crate::plugin::install::oversized(&path, limit as u64 + 1);
         assert_eq!(message, format!("{path} is too large for a plugin package: 81 MiB, where a package may be at most 80 MiB"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A package folder that can't be read is named in the error, with the file: the operating
+    /// system's words alone ("No such file or directory") named neither the plugin nor the file.
+    #[test]
+    fn a_package_that_cannot_be_read_is_named_in_the_error() {
+        let (mut s, root) = session("unreadable");
+        let missing = root.join("plugins/ghost").to_string_lossy().into_owned();
+        for (command, params) in
+            [("plugin.inspect", json!({"path": missing})), ("plugin.run", json!({"path": missing, "approval": "x", "entry": "make", "params": {}}))]
+        {
+            let message = s.execute(command, &params).unwrap_err().to_string();
+            assert!(message.contains("could not read") && message.contains("ghost") && message.contains("plugin.json"), "{command}: {message}");
+        }
+        let big = root.join("plugins/big");
+        std::fs::create_dir_all(&big).unwrap();
+        std::fs::write(big.join("plugin.json"), vec![b' '; MAX_MANIFEST_BYTES + 1]).unwrap();
+        let message = s.execute("plugin.inspect", &json!({"path": big.to_string_lossy()})).unwrap_err().to_string();
+        assert!(message.contains("big") && message.contains("plugin.json") && message.contains("too large"), "{message}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Removing a plugin that is not installed, or giving what is not a plugin id, names the id and
+    /// says what an id is; both said "invalid ..." with no id, or the operating system's words.
+    #[test]
+    fn removing_what_is_not_installed_names_the_id() {
+        let (mut s, root) = session("remove-unknown");
+        std::fs::create_dir_all(root.join("plugins")).unwrap();
+        let message = s.execute("plugin.remove", &json!({"id": "ghost"})).unwrap_err().to_string();
+        assert!(message.contains("no plugin `ghost` is installed"), "{message}");
+        let message = s.execute("plugin.remove", &json!({"id": "Sample"})).unwrap_err().to_string();
+        assert!(message.contains("`Sample` is not a plugin id") && message.contains("lowercase"), "{message}");
+        let message = s.execute("plugin.remove", &json!({"id": "x".repeat(5000) + "!"})).unwrap_err().to_string();
+        assert!(message.contains("is not a plugin id") && message.len() < 400, "an id is cut: {}", message.len());
         let _ = std::fs::remove_dir_all(root);
     }
 
