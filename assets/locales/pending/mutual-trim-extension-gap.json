@@ -1,0 +1,12 @@
+{
+  "en": {
+    "diagnostic.mutual_trim_open_gap": "there is an open gap between extended `{name}` and `{other}`",
+    "diagnostic.mutual_trim_side_stops_short": "the side of `{other}` at {point} stops {gap} mm short of extended `{name}`",
+    "diagnostic.mutual_trim_touches_point": "extended `{name}` touches `{other}` only at {point}, leaving an open gap"
+  },
+  "de": {
+    "diagnostic.mutual_trim_open_gap": "Zwischen dem verlängerten `{name}` und `{other}` bleibt eine offene Lücke",
+    "diagnostic.mutual_trim_side_stops_short": "Die Seite von `{other}` bei {point} endet {gap} mm vor dem verlängerten `{name}`",
+    "diagnostic.mutual_trim_touches_point": "Das verlängerte `{name}` berührt `{other}` nur bei {point} und lässt eine offene Lücke"
+  }
+}
