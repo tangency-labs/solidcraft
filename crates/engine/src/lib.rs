@@ -9443,6 +9443,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         faces_renumbered: _,
         pieces_named_before: _,
         pieces_never_asked: _,
+        tangents_estimated: _,
         joins_saved_as_one: _,
         weld_touches: _,
         body_name_log: _,

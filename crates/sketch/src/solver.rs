@@ -696,6 +696,38 @@ impl State<'_> {
             None => Vec::new(),
         }
     }
+    /// The gap at which free-form curve `f` comes nearest to touching the line or round `o`, read
+    /// from its exact shape. `None` when `o` is free-form too, or `f` has no exact shape.
+    fn exact_touch_gap(&self, f: usize, o: usize) -> Option<f64> {
+        let other = if self.is_line(o) {
+            let (a, b) = self.line(o);
+            Partner::Line(a, b)
+        } else if self.is_freeform(o) {
+            return None;
+        } else {
+            let (c, r) = self.round(o);
+            Partner::Round(c, r)
+        };
+        let segs = self.segs(f);
+        if !segs.is_empty() {
+            return turning_gap(segs.len(), &|i, t| segs.get(i).map(|seg| (seg.point_at(t), seg.derivative(t))), other);
+        }
+        // A general weighted spline has no exact pieces: its record, from knot to knot.
+        let CurveKind::Spline { pts, control, periodic, degree, nurbs: Some(nurbs), .. } = &self.sk.curves.get(f)?.kind else { return None };
+        let p = self.spline_points(pts, *periodic && !*control);
+        let record = self.memoized(f, |m| &mut m.records, spline_memo::record_size, || nurbs.rational_record(&p, *degree))?;
+        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { knots, .. } = &record else { return None };
+        let mut breaks: Vec<f64> = knots.iter().copied().filter(|u| (0.0..=1.0).contains(u)).collect();
+        breaks.dedup();
+        let at = |i: usize, t: f64| {
+            let (a, b) = (*breaks.get(i)?, *breaks.get(i + 1)?);
+            match solidcraft_kernel::curves::curve_at(&record, a + (b - a) * t, CurveOrder::Velocity).ok().flatten()? {
+                CurveAt::Velocity { point, first } => Some((Vec2::new(point.x, point.y), Vec2::new(first.x, first.y))),
+                _ => None,
+            }
+        };
+        turning_gap(breaks.len().saturating_sub(1), &at, other)
+    }
     /// Where a point at share `at` of curve `c`'s length lies, with trial values.
     fn along(&self, c: usize, at: f64) -> Vec2 {
         crate::curves::point_along(&self.segs(c), at).unwrap_or_default()
@@ -885,7 +917,6 @@ fn place_pierced_points(sk: &mut Sketch) {
     }
 }
 
-/// Distance from `p` to the infinite line through `a`, `b` (signed by side).
 /// What a tangent to a free-form curve has to bring to zero, from the signed gaps of the curve's
 /// samples to the other curve (`closed`: the samples run round): the extremum of the gap nearest
 /// zero, refined between the samples by the parabola through its neighbours. Curves that cross
@@ -928,6 +959,126 @@ fn touch_gap(gaps: &[f64], closed: bool) -> f64 {
     best.unwrap_or(0.0)
 }
 
+/// Steps per exact piece of a free-form curve between which [`turning_gap`] looks for a turn.
+const TURN_STEPS: usize = 24;
+
+/// The line or round a free-form curve is tangent to.
+#[derive(Clone, Copy)]
+enum Partner {
+    Line(Vec2, Vec2),
+    Round(Vec2, f64),
+}
+
+impl Partner {
+    /// The signed gap from `q` to it.
+    fn gap(self, q: Vec2) -> f64 {
+        match self {
+            Partner::Line(a, b) => line_dist(q, a, b),
+            Partner::Round(c, r) => q.dist(c) - r,
+        }
+    }
+    /// The gap's rate at `q` along `d`, up to a positive factor: zero where the curve running along
+    /// `d` runs alongside it.
+    fn rate(self, q: Vec2, d: Vec2) -> f64 {
+        match self {
+            Partner::Line(a, b) => (b - a).normalized().unwrap_or(Vec2::ZERO).cross(d),
+            Partner::Round(c, _) => (q - c).dot(d),
+        }
+    }
+}
+
+/// [`touch_gap`] on the exact curve: `at(i, t)` is the point and the derivative of its piece `i`
+/// of `pieces` at `t` in 0..=1. The gap turns where its rate changes sign between two steps; there
+/// the turn is narrowed down on the curve itself, so the gap is exact however sharply it changes
+/// beside a small circle, and up to an open curve's very ends (#39671). `None`: no exact curve.
+fn turning_gap(pieces: usize, at: &dyn Fn(usize, f64) -> Option<(Vec2, Vec2)>, other: Partner) -> Option<f64> {
+    let last = pieces.checked_sub(1)?;
+    let (start, end) = (at(0, 0.0)?.0, at(last, 1.0)?.0);
+    let closed = start.dist(end) < 1e-9;
+    let mut best: Option<f64> = None;
+    let mut take = |g: f64| {
+        if best.is_none_or(|b| g.abs() < b.abs()) {
+            best = Some(g);
+        }
+    };
+    let turns = |x: f64, y: f64| (x <= 0.0 && y >= 0.0) || (x >= 0.0 && y <= 0.0);
+    // Where the pieces meet at a corner, the gap turns at the corner itself.
+    let mut before = if closed { at(last, 1.0).map(|(q, d)| other.rate(q, d)) } else { None };
+    for i in 0..pieces {
+        let (q, d) = at(i, 0.0)?;
+        let mut from = (0.0, other.rate(q, d));
+        if before.is_some_and(|b| turns(b, from.1)) {
+            take(other.gap(q));
+        }
+        for k in 1..=TURN_STEPS {
+            let t = k as f64 / TURN_STEPS as f64;
+            let (q, d) = at(i, t)?;
+            let to = (t, other.rate(q, d));
+            if turns(from.1, to.1) {
+                take(other.gap(turn_between(&|t| at(i, t), other, from, to)?));
+            }
+            from = to;
+        }
+        before = Some(from.1);
+    }
+    // An open curve's ends count too, as in [`touch_gap`].
+    if !closed {
+        take(other.gap(start));
+        take(other.gap(end));
+    }
+    best
+}
+
+/// The point where the gap's rate is zero between the parameters `lo` and `hi`, each with its
+/// rate, of opposite signs: false position, the end that stays put given half its weight, never
+/// outside the two.
+fn turn_between(at: &dyn Fn(f64) -> Option<(Vec2, Vec2)>, other: Partner, mut lo: (f64, f64), mut hi: (f64, f64)) -> Option<Vec2> {
+    let mut t = if lo.1 == 0.0 { lo.0 } else { hi.0 };
+    let mut side = 0;
+    for _ in 0..60 {
+        if lo.1 == 0.0 || hi.1 == 0.0 {
+            break;
+        }
+        let next = (lo.0 + (hi.0 - lo.0) * lo.1 / (lo.1 - hi.1)).clamp(lo.0, hi.0);
+        let moved = (next - t).abs();
+        t = next;
+        let (q, d) = at(t)?;
+        let rate = other.rate(q, d);
+        if rate == 0.0 || moved < 1e-13 {
+            break;
+        }
+        if (rate > 0.0) == (lo.1 > 0.0) {
+            lo = (t, rate);
+            if side == 1 {
+                hi.1 *= 0.5;
+            }
+            side = 1;
+        } else {
+            hi = (t, rate);
+            if side == 2 {
+                lo.1 *= 0.5;
+            }
+            side = 2;
+        }
+    }
+    at(t).map(|(q, _)| q)
+}
+
+/// Whether a Tangent of `sk` between a free-form curve and a line, circle or arc is read from the
+/// gap between them, no point being held where they touch.
+pub fn tangent_read_from_gap(sk: &Sketch) -> bool {
+    let freeform = |c: usize| sk.curves.get(c).is_some_and(|c| c.kind.is_freeform());
+    let mut tangents =
+        sk.constraints.iter().filter(|c| !c.driven && matches!(c.kind, ConstraintKind::Tangent { a, b } if freeform(a) != freeform(b))).peekable();
+    if tangents.peek().is_none() {
+        return false;
+    }
+    let on_curve = points_on_curves(sk);
+    let mut index = None;
+    tangents.any(|c| touch_point(sk, &c.kind, &on_curve, &mut index).is_none())
+}
+
+/// Distance from `p` to the infinite line through `a`, `b` (signed by side).
 fn line_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
     let d = b - a;
     let l = d.len().max(1e-12);
@@ -1017,6 +1168,10 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
             if s.is_freeform(a) || s.is_freeform(b) {
                 // Without a shared end point: the curves touch (an extremum of the gap is zero).
                 let (f, o) = if s.is_freeform(a) { (a, b) } else { (b, a) };
+                if let Some(d) = s.exact_touch_gap(f, o) {
+                    out.push(if d.is_finite() { d } else { 0.0 });
+                    return;
+                }
                 let mut poly = s.poly(f);
                 // A closed curve's polyline ends where it starts: its samples run round.
                 let closed = poly.len() > 2 && poly.first().zip(poly.last()).is_some_and(|(p, q)| p.dist(*q) < 1e-9);

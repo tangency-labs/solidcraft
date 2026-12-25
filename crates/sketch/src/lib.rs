@@ -295,6 +295,7 @@ pub use solver::solve_after_link_move;
 pub use solver::solve_after_value_edit;
 pub use solver::solve_holding;
 pub use solver::solve_with;
+pub use solver::tangent_read_from_gap;
 pub use symmetry_seed::MirrorTarget;
 pub use symmetry_seed::axis_supports;
 pub use symmetry_seed::line_on_support;

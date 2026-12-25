@@ -8257,6 +8257,11 @@ pub struct Document {
     /// saved model too. Never saved; ignored by equality.
     #[serde(skip)]
     pub pieces_never_asked: bool,
+    /// The build that saved this design held a line or circle tangent to a free-form curve to an estimate of
+    /// the curve (#39671): such a sketch may be somewhere else than this build solves it, which the open says.
+    /// Never saved; ignored by equality.
+    #[serde(skip)]
+    pub tangents_estimated: bool,
     /// The joins that keep pieces which only touch in one body because an older build saved them so
     /// (#37253), by feature id: set with their [`Feature::touching`] as the design opens, and
     /// taken out when that is changed. One the user asked for one body is not among them. It changes no
@@ -9109,6 +9114,7 @@ impl Document {
             faces_renumbered: false,
             pieces_named_before: false,
             pieces_never_asked: false,
+            tangents_estimated: false,
             joins_saved_as_one: Default::default(),
             body_name_log: BodyNameLog::default(),
             newer_file: None,
@@ -9600,6 +9606,7 @@ impl Document {
             faces_renumbered: _,
             pieces_named_before: _,
             pieces_never_asked: _,
+            tangents_estimated: _,
             // Set with the joins' `touching`, which `features` compares.
             joins_saved_as_one: _,
             // which parts the built beads touch: read from the beads, never an edit

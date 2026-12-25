@@ -5705,6 +5705,14 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     {
         "press-in-hardware-length-in-design-unit-30852".hash(&mut h);
     }
+    // A line, circle or arc tangent to a free-form curve touched it only as nearly as samples of the
+    // curve tell, before #39671: a saved sketch with such a tangent is solved once more, so an older
+    // design shows its saved model first and says what came out differently.
+    if let FeatureKind::Sketch { sketch, .. } = &f.kind
+        && solidcraft_sketch::tangent_read_from_gap(sketch)
+    {
+        "tangent-to-exact-freeform-curve-39671".hash(&mut h);
+    }
     // Reference-edge distances, reference-circle offsets (Hole, Cylinder, Cone) and `Hole.at`
     // coordinates written as non-literal expressions (`3/8`, `1 - w`) read bare numbers in the
     // design's unit, where they read millimetres before #34482: in a design in other units, a

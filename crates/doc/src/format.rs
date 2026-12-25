@@ -692,6 +692,7 @@ pub fn read(s: &str) -> Result<Document> {
         stream::validate_raw_streaming(s)?;
         let mut d = typed(s)?;
         mark_piece_names(&mut d, header.version, header.applied.as_deref());
+        d.tangents_estimated = DESIGN.predates_change(header.version, header.applied.as_deref(), TANGENTS_EXACT);
         if DESIGN.predates_change(header.version, header.applied.as_deref(), CAPS_NAMED_BY_END) {
             crate::old_cap_names::mark(&mut d);
         }
@@ -707,6 +708,7 @@ pub fn read(s: &str) -> Result<Document> {
     let (version, applied) = DESIGN.take_version(&mut v)?;
     let mut d = decode(v, version, applied.as_deref(), raw_drawings)?;
     mark_piece_names(&mut d, version, applied.as_deref());
+    d.tangents_estimated = DESIGN.predates_change(version, applied.as_deref(), TANGENTS_EXACT);
     if DESIGN.predates_change(version, applied.as_deref(), CAPS_NAMED_BY_END) {
         crate::old_cap_names::mark(&mut d);
     }
@@ -1027,6 +1029,10 @@ fn mark_piece_names(d: &mut Document, version: u32, applied: Option<&[String]>) 
         d.pieces_never_asked = !before(PIECES_STORED);
     }
 }
+
+/// The change since which a line or circle tangent to a free-form curve touches the exact curve: see
+/// [`Document::tangents_estimated`].
+const TANGENTS_EXACT: &str = "tangent-to-exact-freeform-curve";
 
 /// The change since which a two-sided extrude's caps are named by the end they close: see
 /// [`crate::old_cap_names`].
