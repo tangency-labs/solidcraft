@@ -31,6 +31,8 @@ use crate::query::api_queries::{face_get_boundary_loops, face_internal_point};
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
+use crate::surface::surface::SurfaceKind;
+use crate::topology::brep::p1::faces as faces_of;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p2::outer_faceuse;
 use crate::topology::face::p4 as face_p4;
@@ -574,6 +576,279 @@ pub struct Raised {
     pub open: Vec<Region2>,
     /// The outlines of `open`, each [`OPEN_WIDER`] wider where that holds it whole.
     pub open_wider: Vec<Region2>,
+    /// The holes that run at an angle to the face, on the face itself or in a foot. The rims of
+    /// those with a [`Slanted::bore`] are among `rims`.
+    pub slanted: Vec<Slanted>,
+}
+
+/// A hole that runs at an angle to a carried face ([`Raised::slanted`]): a blend that covers its
+/// mouth is open along the hole's own way, not straight over the mouth.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Slanted {
+    /// Its mouth on the face, or the foot it runs through, in the frame of the face's slab. A blend
+    /// that adds nothing over this leaves the hole as it is.
+    pub mouth: Region2,
+    /// The hole carried on along its own way; `None` where its walls do not all run one way (a
+    /// countersink, a wall of no plain form).
+    pub bore: Option<Bore>,
+}
+
+/// A hole's outline square to the way it runs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bore {
+    /// A point of the face, in the hole's mouth: the origin of the outline's frame.
+    pub origin: Point3,
+    /// The frame's first unit direction.
+    pub x: Vec3,
+    /// The frame's second unit direction: `x` × `y` runs along the hole, out of the face.
+    pub y: Vec3,
+    /// The outline.
+    pub outline: Region2,
+    /// The outline, [`OPEN_WIDER`] wider where that holds it whole.
+    pub wider: Region2,
+    /// The cosine between the hole's way and the face's normal.
+    pub steep: f64,
+    /// How far the hole's mouth reaches from `origin` at most.
+    pub width: f64,
+}
+
+/// Where a hole of cosine `steep` and mouth `width` ([`Bore`]) starts and ends along its way to
+/// pass through everything within `room` of the face's plane, on both sides of it.
+#[must_use]
+pub fn bore_span(steep: f64, width: f64, room: f64) -> [f64; 2] {
+    let far = (room + width) / steep;
+    [-far, far]
+}
+
+/// The least cosine between a hole's way and the face's normal it is carried on at (84 degrees):
+/// a flatter one runs along under the face rather than into it.
+const LEAST_STEEP: f64 = 0.1;
+
+/// The point and the unit direction of the axis, and the radius, of a face that is a cylinder.
+fn cylinder(b: &Brep, face: FaceId) -> Result<Option<(Point3, Vec3, f64)>> {
+    let Some(surface) = b.face(face)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    let SurfaceKind::Cone(cone) = surface.kind() else {
+        return Ok(None);
+    };
+    if !cone.is_cylinder() {
+        return Ok(None);
+    }
+    let place = cone.rev().position();
+    let radius = cone.radius(0.0);
+    let axis = place.z_axis();
+    let len = axis.length();
+    Ok(
+        (len > 0.0 && len.is_finite() && radius > 0.0 && radius.is_finite())
+            .then(|| (place.origin(), axis * (1.0 / len), radius)),
+    )
+}
+
+/// The unit directions of a frame square to the way `d` of a hole in the face of `c`.
+fn across_way(c: &CarriedFace, d: Vec3) -> Option<(Vec3, Vec3)> {
+    let near = if c.along.dot(d).abs() <= c.across.dot(d).abs() {
+        c.along
+    } else {
+        c.across
+    };
+    let x = near - d * near.dot(d);
+    let len = x.length();
+    (len > 0.5).then(|| {
+        let x = x * (1.0 / len);
+        (x, d.cross(x))
+    })
+}
+
+/// How far aside, over the way it runs, a hole may move and still run square to the face.
+fn is_square(d: Vec3, up: Vec3) -> bool {
+    d.cross(up).length() <= SQUARE
+}
+
+/// A [`Bore`] along `d` of the outline `segs` in the frame (`origin`, `x`, `y`), its mouth reaching
+/// `width` from `origin`. `None` where the outline does not close or runs too flat.
+fn bore_along(
+    [origin, d, x, y]: [Vec3; 4],
+    up: Vec3,
+    segs: Vec<Seg2>,
+    width: f64,
+) -> Result<Option<Bore>> {
+    let steep = d.dot(up);
+    let outline = Loop2 { segs };
+    if steep < LEAST_STEEP || !width.is_finite() || !outline.is_closed(MIN_SECTION_TOL) {
+        return Ok(None);
+    }
+    let outer = match outline.signed_area()?.sign() {
+        Some(true) => outline,
+        Some(false) => outline.reversed(),
+        None => return Ok(None),
+    };
+    let region = |outer: Loop2| Region2 {
+        outer,
+        holes: Vec::new(),
+    };
+    Ok(Some(Bore {
+        origin,
+        x,
+        y,
+        wider: region(widened(&outer)),
+        outline: region(outer),
+        steep,
+        width,
+    }))
+}
+
+/// The way out of the face of `c` that every wall of the hole of rim `rim` runs along, and the
+/// hole's outline square to it: the walls are the faces across the rim from `faces`, planes and
+/// cylinders. `None` where they do not all run one way.
+fn hole_way(
+    k: &Kernel,
+    b: &Brep,
+    c: &CarriedFace,
+    faces: &[FaceId],
+    rim: &[(EdgeId, OrientType)],
+) -> Result<Option<(Vec3, Option<Bore>)>> {
+    let up = c.along.cross(c.across);
+    let tol = b.tolerance();
+    let mut round = Vec::new();
+    let mut flat: Vec<Vec3> = Vec::new();
+    for &(e, _) in rim {
+        let beyond = edge::faces(b, e, None)?;
+        let mut walls = beyond.into_iter().filter(|f| !faces.contains(f));
+        let (Some(wall), None) = (walls.next(), walls.next()) else {
+            return Ok(None);
+        };
+        let axis = cylinder(b, wall)?;
+        if axis.is_none() {
+            let Some(n) = plane_normal(k, b, wall, tol)? else {
+                return Ok(None);
+            };
+            flat.push(n);
+        }
+        round.push(axis);
+    }
+    let way = round.iter().flatten().map(|&(_, axis, _)| axis).next();
+    let way = way.or_else(|| {
+        let first = flat.first()?;
+        let crossed = flat.iter().map(|n| first.cross(*n));
+        let way = crossed.max_by(|a, b| a.length().total_cmp(&b.length()))?;
+        (way.length() > 1e-3).then(|| way * (1.0 / way.length()))
+    });
+    let Some(way) = way else {
+        return Ok(None);
+    };
+    let d = if way.dot(up) < 0.0 { -way } else { way };
+    let along = |axis: Vec3| axis.cross(d).length() <= SQUARE;
+    if !(flat.iter().all(|n| n.dot(d).abs() <= SQUARE)
+        && round.iter().flatten().all(|&(_, axis, _)| along(axis)))
+    {
+        return Ok(None);
+    }
+    let Some((x, y)) = across_way(c, d).filter(|_| !is_square(d, up)) else {
+        return Ok(Some((d, None)));
+    };
+    let mut origin = None;
+    let mut width = 0.0_f64;
+    let mut segs = Vec::new();
+    for (&(e, sense), axis) in rim.iter().zip(&round) {
+        let Some(curve) = b.edge(e)?.curve.as_ref() else {
+            return Ok(Some((d, None)));
+        };
+        let span = edge::interval(b, e)?;
+        let mut points = Vec::with_capacity(FOOT_SAMPLES + 1);
+        for i in 0..=FOOT_SAMPLES {
+            #[allow(clippy::cast_precision_loss)]
+            let t = i as f64 / FOOT_SAMPLES as f64;
+            let t = if sense == OrientType::Same {
+                t
+            } else {
+                1.0 - t
+            };
+            let p = curve.evaluate_point(k, span.evaluate(t))?;
+            let q = p - *origin.get_or_insert(p);
+            width = width.max(q.length());
+            points.push(Point2::new(q.dot(x), q.dot(y)));
+        }
+        let (Some(&from), Some(&to), Some(&at)) = (points.first(), points.last(), origin.as_ref())
+        else {
+            return Ok(Some((d, None)));
+        };
+        segs.push(match *axis {
+            None => Seg2::Line { a: from, b: to },
+            Some((on, _, radius)) => {
+                let on = on - at;
+                let center = Point2::new(on.dot(x), on.dot(y));
+                Seg2::Arc {
+                    center,
+                    radius,
+                    start: crate::math::det::atan2(from.y - center.y, from.x - center.x),
+                    sweep: turned_about(center, &points),
+                }
+            }
+        });
+    }
+    let Some(origin) = origin else {
+        return Ok(Some((d, None)));
+    };
+    Ok(Some((d, bore_along([origin, d, x, y], up, segs, width)?)))
+}
+
+/// How far `points` turn about `center`, one after another.
+fn turned_about(center: Point2, points: &[Point2]) -> f64 {
+    let next = points.iter().skip(1);
+    points
+        .iter()
+        .zip(next)
+        .map(|(p, q)| {
+            let (px, py) = (p.x - center.x, p.y - center.y);
+            let (qx, qy) = (q.x - center.x, q.y - center.y);
+            crate::math::det::atan2(px * qy - py * qx, px * qx + py * qy)
+        })
+        .sum()
+}
+
+/// The round bore through what stands on the face of `c` that `hole`, its section `depth` below the
+/// face, is cut by: the cylinder of the body that every point of the section lies on, and the way
+/// out of the face it runs. `None` where no cylinder holds them.
+fn round_bore(
+    b: &Brep,
+    c: &CarriedFace,
+    hole: &Loop2,
+    depth: f64,
+    tol: f64,
+) -> Result<Option<(Vec3, Option<Bore>)>> {
+    let up = c.along.cross(c.across);
+    let points: Vec<Vec3> = hole
+        .segs
+        .iter()
+        .flat_map(|s| [s.point_at(0.0), s.point_at(0.5)])
+        .map(|p| c.origin - up * depth + c.along * p.x + c.across * p.y)
+        .collect();
+    for face in faces_of(b, None)? {
+        let Some((on, axis, radius)) = cylinder(b, face)? else {
+            continue;
+        };
+        let off = |p: &Vec3| ((*p - on).cross(axis).length() - radius).abs();
+        if points.is_empty() || !points.iter().all(|p| off(p) <= 10.0 * tol) {
+            continue;
+        }
+        let d = if axis.dot(up) < 0.0 { -axis } else { axis };
+        let steep = d.dot(up);
+        let Some((x, y)) = across_way(c, d).filter(|_| !is_square(d, up) && steep >= LEAST_STEEP)
+        else {
+            return Ok(Some((d, None)));
+        };
+        let origin = on + d * ((c.origin - on).dot(up) / steep);
+        let circle = Seg2::Arc {
+            center: Point2::new(0.0, 0.0),
+            radius,
+            start: 0.0,
+            sweep: std::f64::consts::TAU,
+        };
+        let bore = bore_along([origin, d, x, y], up, vec![circle], radius / steep)?;
+        return Ok(Some((d, bore)));
+    }
+    Ok(None)
 }
 
 /// How far below the face, as a share of the round's reach, a bore must run to count as one of the
@@ -680,9 +955,9 @@ pub fn run_on_in_plane(k: &Kernel, b: &mut Brep, c: &CarriedFace) -> Result<Vec<
 /// that covers a pin fills the space above it too: the material kept over the face's outline is
 /// kept over the pin's foot as well. Not over a bore that runs down through the pin past the face
 /// ([`BORE_BELOW`]): that is a hole in the face as any other, and stays open. One that ends higher
-/// is a pocket in the pin, covered where the round covers its mouth. Nothing where a hole in the face
-/// runs at an angle to it ([`BORE_ASIDE`]): the opening straight over it would leave out some of
-/// the round. And the bores that open on the face itself, those at an angle left out.
+/// is a pocket in the pin, covered where the round covers its mouth. And the bores that open on the
+/// face itself. A hole that runs at an angle to the face, on it or in a foot, is listed apart
+/// ([`Raised::slanted`]): the opening straight over it would leave out some of the round.
 ///
 /// # Errors
 /// Those of [`face_get_boundary_loops`], [`is_concave_edge`] and [`plane_section_regions`].
@@ -718,8 +993,20 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
             if rises {
                 feet.push(foot_outline(k, b, c, &rim)?);
                 out.rims.extend(rim.into_iter().map(|(e, _)| e));
-            } else {
-                mouths.push(foot_outline(k, b, c, &rim)?);
+                continue;
+            }
+            let mouth = foot_outline(k, b, c, &rim)?;
+            match hole_way(k, b, c, &faces, &rim)? {
+                Some((d, bore)) if !is_square(d, up) => {
+                    if bore.is_some() {
+                        out.rims.extend(rim.into_iter().map(|(e, _)| e));
+                    }
+                    out.slanted.push(Slanted {
+                        mouth: outer_region(mouth)?,
+                        bore,
+                    });
+                }
+                _ => mouths.push(mouth),
             }
         }
     }
@@ -743,8 +1030,8 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
     let depth = c.reach * BORE_BELOW;
     let (deep, half) = (holes_at(depth)?, holes_at(0.5 * depth)?);
     // most of its corners: one may lie within a sampled outline's own error of the foot
-    let in_a_foot = |hole: &Loop2| {
-        feet.iter().any(|foot| {
+    let foot_of = |hole: &Loop2| {
+        feet.iter().find(|foot| {
             let held = hole
                 .segs
                 .iter()
@@ -753,29 +1040,38 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
             2 * held > hole.segs.len()
         })
     };
-    // A hole at an angle to the face, in a foot or beside it, moves aside on its way down. The
-    // opening straight over it is not the hole's, so nothing here is taken as standing on the face.
+    // A hole at an angle to the face, in a foot or beside it, moves aside on its way down.
     let still = |a: &Loop2, b: &Loop2| {
         let (a, b) = (middle(a), middle(b));
         crate::math::det::hypot(a.x - b.x, a.y - b.y) <= BORE_ASIDE * depth
     };
     let square = |hole: &Loop2| half.iter().any(|o| still(hole, o));
-    if !feet.is_empty() && !deep.iter().all(square) {
-        return Ok(Raised {
-            faces,
-            ..Raised::default()
-        });
-    }
     for hole in deep {
-        if in_a_foot(&hole) {
-            out.bores.push(Region2 {
-                outer: hole.reversed(),
-                holes: Vec::new(),
-            });
+        if let Some(foot) = foot_of(&hole) {
+            let way = round_bore(b, c, &hole, depth, tol)?;
+            let is_slanted = match way {
+                Some((d, _)) => !is_square(d, up),
+                None => !square(&hole),
+            };
+            if is_slanted {
+                // (it comes out of what stands there somewhere else than it goes in)
+                out.slanted.push(Slanted {
+                    mouth: outer_region(foot.clone())?,
+                    bore: way.and_then(|(_, bore)| bore),
+                });
+            } else {
+                out.bores.push(Region2 {
+                    outer: hole.reversed(),
+                    holes: Vec::new(),
+                });
+            }
             continue;
         }
         let at = middle(&hole);
-        if square(&hole) && mouths.iter().any(|m| m.holds(at) == Some(true)) {
+        if !mouths.iter().any(|m| m.holds(at) == Some(true)) {
+            continue;
+        }
+        if square(&hole) {
             let outer = hole.reversed();
             out.open_wider.push(Region2 {
                 outer: widened(&outer),
@@ -785,20 +1081,30 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
                 outer,
                 holes: Vec::new(),
             });
+        } else {
+            out.slanted.push(Slanted {
+                mouth: outer_region(hole)?,
+                bore: None,
+            });
         }
     }
     for foot in feet {
-        let outer = if foot.signed_area()?.sign() == Some(false) {
-            foot.reversed()
-        } else {
-            foot
-        };
-        out.feet.push(Region2 {
-            outer,
-            holes: Vec::new(),
-        });
+        out.feet.push(outer_region(foot)?);
     }
     Ok(out)
+}
+
+/// The region within `outline`, whichever way that runs.
+fn outer_region(outline: Loop2) -> Result<Region2> {
+    let outer = if outline.signed_area()?.sign() == Some(false) {
+        outline.reversed()
+    } else {
+        outline
+    };
+    Ok(Region2 {
+        outer,
+        holes: Vec::new(),
+    })
 }
 
 /// The least tolerance a section's pieces are joined within.
