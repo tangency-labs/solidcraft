@@ -344,24 +344,54 @@ fn a_covered_tube_s_bore_that_steps_aside_or_meets_a_hole_across_it_stays_open()
     }
 }
 
-/// `fillet-closed-space-under-a-tube-0.72.0.sc`, saved by SolidCraft 0.72.0 (`solidcraft-cli run
-/// --save`): the part of the test above with a bore that ends 0.2 below the floor and a round of 5,
-/// which left that 0.2 as a closed space and filled the bore above it. Opened, it is shown as saved.
-/// The rebuild says it came out differently and keeps the saved one. Undo shows the rebuild: the
-/// bore open up through the round.
+/// The 16 chamfers of #39830: 4 and 5, over a tube 0.1 and 0.4 high whose bore ends from 0 to 3 below
+/// the floor. By hand: the step with its whole chamfer, `d^2 / 2` in section, less the hole 3 wide and
+/// 2.5 deep that crosses its far side (the chamfer stands up to 0.5 over it), and less the bore, up to
+/// the chamfer `d - 2` over the floor at its axis. The volumes in the comments are the same parts with
+/// the chamfer made first, as measured by the project. A bore that ended on the floor was filled, and
+/// one up to 0.2 below left a closed space there.
+#[test]
+fn a_chamfer_over_a_tube_keeps_its_bore_open_however_little_reaches_the_floor() {
+    let below = [0.0, 0.002, 0.02, 0.1, 0.2, 0.5, 1.0, 3.0];
+    // from 17089.23230 down to 17088.64325, and from 17269.03595 down to 17268.44690
+    for (d, tube, whole) in [(4.0, 0.1, 17_089.625), (5.0, 0.4, 17_269.625)] {
+        let step = 40.0 * (300.0 + 120.0 + d * d / 2.0) - 3.0 * 2.5 * 4.0 - 3.0 * 0.5 * 0.5 / 2.0;
+        assert!((step - whole).abs() < 1e-9, "{step}");
+        for below in below {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [0, -30, 0], "length": 40, "width": 30, "height": 10, "body_name": "P"}));
+            run(&mut s, "solid.box", json!({"corner": [0, -10, 10], "length": 40, "width": 10, "height": 12, "operation": "join"}));
+            run(&mut s, "solid.cylinder", json!({"base": [10, -12, 9], "axis": "Z", "radius": 0.5, "height": 1.0 + tube, "operation": "join"}));
+            run(&mut s, "solid.cylinder", json!({"base": [10, -12, 10.0 - below], "axis": "Z", "radius": 0.25, "height": 30, "operation": "cut"}));
+            run(&mut s, "solid.box", json!({"corner": [24, -12.0 - d, 6], "length": 3, "width": 2.5, "height": 40, "operation": "cut"}));
+            run(&mut s, "solid.chamfer", json!({"edges": [[3, -10, 10]], "distance": d}));
+            let (made, want) = (volume(&mut s), step - PI * 0.0625 * (below + d - 2.0));
+            assert!((made - want).abs() < 1e-5, "chamfer {d}, {below} below the floor: {made} against {want}");
+        }
+    }
+}
+
+/// `fillet-closed-space-under-a-tube-0.72.0.sc` and `chamfer-closed-space-under-a-tube-0.72.0.sc`, saved
+/// by SolidCraft 0.72.0 (`solidcraft-cli run --save`): the part of the tests above with a bore that ends
+/// 0.2 below the floor and a round or a chamfer of 5, which left that 0.2 as a closed space and filled
+/// the bore above it. Opened, each is shown as saved. The rebuild says it came out differently and
+/// keeps the saved one. Undo shows the rebuild: the bore open up through the round or chamfer.
 #[test]
 fn a_closed_space_0_72_0_left_under_a_tube_says_so_when_opened() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-closed-space-under-a-tube-0.72.0.sc");
-    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-    run(&mut s, "doc.open", json!({"path": path}));
-    let under = PI * 0.0625 * 0.2;
-    let (saved, closed) = (volume(&mut s), covered_tube(40.0, true, 0.0, under));
-    assert!((saved - closed).abs() < 1e-5, "as saved: {saved} against {closed}");
-    let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently"), "{said}");
-    assert!((volume(&mut s) - saved).abs() < 1e-9, "kept as saved");
-    run(&mut s, "edit.undo", json!({}));
-    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>());
-    let (rebuilt, open) = (volume(&mut s), covered_tube(40.0, true, 0.25, under));
-    assert!((rebuilt - open).abs() < 1e-5, "rebuilt: {rebuilt} against {open}");
+    for (file, round) in [("fillet-closed-space-under-a-tube-0.72.0.sc", true), ("chamfer-closed-space-under-a-tube-0.72.0.sc", false)] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        let under = PI * 0.0625 * 0.2;
+        let (saved, closed) = (volume(&mut s), covered_tube(40.0, round, 0.0, under));
+        assert!((saved - closed).abs() < 1e-5, "{file} as saved: {saved} against {closed}");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently"), "{file}: {said}");
+        assert!((volume(&mut s) - saved).abs() < 1e-9, "{file}: kept as saved");
+        run(&mut s, "edit.undo", json!({}));
+        let failed: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(failed.is_empty(), "{file}: {failed:?}");
+        let (rebuilt, open) = (volume(&mut s), covered_tube(40.0, round, 0.25, under));
+        assert!((rebuilt - open).abs() < 1e-5, "{file} rebuilt: {rebuilt} against {open}");
+    }
 }

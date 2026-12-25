@@ -526,7 +526,9 @@ fn fillet_carrying(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -
                 }
                 or_refused(e, || {
                     attempts::run_opt("app.fillet.concave_overflow_round", || {
-                        concave_overflow_round(body, *pick, radius, Beside::Read, |carried| crate::blend_smlib::fillet(carried, &[*pick], radius, turn))
+                        concave_overflow_round(body, *pick, radius, Beside::Read, |carried| {
+                            crate::blend_smlib::fillet(carried, &[*pick], radius, turn)
+                        })
                     })
                 })
                 .map(|b| (b, Vec::new()))
@@ -977,8 +979,11 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
 
     fn face_sheet(&self, c: &solidcore_ops::CarriedFace) -> Result<(Body, solidcore_ops::Raised)> {
         let (rec, picked) = self.faces.ok_or_else(|| KernelError::Invalid("no faces to take a sheet of".into()))?;
+        // Nothing else keeps a tube's hole open that ends on the floor or just below it under a chamfer.
+        // A round's finished body is read for it (`keeps_features`), which decides where the round ends too.
+        let chamfer = self.beside.is_none();
         let raised = match self.body.ops_body() {
-            Some(form) => solidcore_ops::raised_ordered(&form.0, &form.1, c, picked),
+            Some(form) => solidcore_ops::raised_ordered(&form.0, &form.1, c, picked, chamfer),
             None => Ok(solidcore_ops::Raised::default()),
         };
         let raised = match raised {
