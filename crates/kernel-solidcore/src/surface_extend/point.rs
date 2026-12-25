@@ -21,7 +21,7 @@ use solidcore_ops::eval_surface::{ExactSurface, Form, Ruling};
 use solidcore_ops::ruled_strip::ruling_angle;
 use solidcore_record::{Plane, Vec3, brep};
 
-use super::{ExtendLimit, ExtendMode, ExtendNote, ExtendOptions, extend_surface_noted, in_outer_loop, picked_edges, record_edge};
+use super::{ExtendLimit, ExtendMode, ExtendNote, ExtendOptions, extend_surface_noted, in_outer_loop, off_seams, picked_edges, record_edge};
 use crate::body::{Body, ops_failure};
 use crate::{KernelError, Result, SplitTool};
 
@@ -36,7 +36,7 @@ struct Leaving {
     surface: ExactSurface,
 }
 
-/// `body`'s boundary edges picked by `at` extended up to `point` (`mode`, `neighbours`, and for a
+/// `body`'s boundary edges picked by `at` extended up to `point` (`mode`, `neighbours`, and for an
 /// Angle strip its `angle` in radians, as [`ExtendOptions`] give them): up to the plane through
 /// `point` square to the direction the extension leaves the edge nearest `point` in (see the
 /// module notes), with what the caller may want to say about the extension.
@@ -98,6 +98,8 @@ fn up_to_point_plane(body: &Body, at: &[Vec3], point: Vec3, mode: ExtendMode, an
         return Err(KernelError::Invalid("pick the edges to extend".into()));
     }
     let r = crate::native::brep_record(body)?;
+    // A pick where a seam meets the rim is the rim's, as the extension itself reads it.
+    let at = &off_seams(&r, body.size(), at)?;
     let tol = (body.size() * 1e-9).max(1e-12);
     // Each picked edge's point nearest the target: how far, and its parameter.
     let mut near: Vec<(f64, usize, usize, f64)> = Vec::new();
@@ -297,6 +299,19 @@ mod tests {
         assert!((measure(&out).unwrap().bbox.min.x + 5.0).abs() < 1e-6);
         let off = (25.0 + y * y).sqrt() - 10.0;
         assert!(matches!(notes.as_slice(), [ExtendNote::PassesPointBy { distance }] if (distance - off).abs() < 1e-6), "{notes:?} vs {off}");
+    }
+
+    /// A tube of radius 5 about z, 10 high, its seam at x = 5: a pick where the seam meets the top
+    /// rim, (5, 0, 10), extends the rim up to a point as it does up to a plane. Up to (0, 5, 15), on
+    /// the tube continued, it is 15 high, 2π · 5 · 15, and passes through the point.
+    #[test]
+    fn a_pick_where_a_seam_meets_the_rim_goes_up_to_a_point() {
+        let circle = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 5.0, start: 0.0, sweep: 2.0 * PI }];
+        let tube = crate::extrude_sheet(&Plane::XY, &[circle], 0.0, 10.0).unwrap();
+        let p = Vec3::new(0.0, 5.0, 15.0);
+        let (out, notes) = extend_up_to_point(&tube, &[Vec3::new(5.0, 0.0, 10.0)], p, ExtendMode::Natural, true, 0.0).unwrap();
+        assert!(rel(area(&out), 150.0 * PI) < 1e-6, "{}", area(&out));
+        assert!(notes.is_empty(), "{notes:?}");
     }
 
     /// A sheet the point's distance can't be read from is refused, not given back unchecked: asked
