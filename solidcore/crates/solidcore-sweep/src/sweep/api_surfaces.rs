@@ -730,7 +730,7 @@ fn outline_scales(s: &BSplineSurface, near: f64) -> Option<(Vec<f64>, f64)> {
         }
         if rational {
             let own = row.first()?.w;
-            let reach = offsets.iter().map(Vec3::length).fold(0.0, f64::max);
+            let reach = offsets.iter().map(|o| o.length()).fold(0.0, f64::max);
             let one_ratio = row
                 .iter()
                 .zip(first)
