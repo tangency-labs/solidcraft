@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use cad_geom::det::DetMath;
-use cad_values::Vec2;
+use cad_values::{Vec2, Vec3};
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_doc::frame::Anchor;
@@ -7588,6 +7588,25 @@ fn rotate_member_touches_one_line() {
     let face = face_pick(&s, "Post", [60.0, 0.0, 150.0], [1.0, 0.0, 0.0]);
     run(&mut s, "frame.rotate_member", json!({"face": face, "angle": "0 deg", "line_1": line_of("below")}));
     assert!(same_box(post_box(&mut s), ([20.0, -70.0, 0.0], [60.0, -30.0, 300.0])));
+}
+
+/// The axes of a part that was moved and not captured yet are where they are shown, for Parallel To and for the lines.
+#[test]
+fn rotate_member_takes_a_moved_parts_axes_where_they_are_shown() {
+    let mut s = post_with_lines(square_tube());
+    let part = run(&mut s, "component.create", json!({"name": "Jig", "grounded": false}))["component"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let o = s.doc.occurrence_of(part).unwrap().id;
+    let turn = 30f64.to_radians();
+    s.pending_moves.insert(o, crate::doc::rigid(Vec3::X * 60.0, Vec3::ZERO, Vec3::Z, turn));
+    let face = face_pick(&s, "Post", [20.0, 0.0, 150.0], [1.0, 0.0, 0.0]);
+    let (x, y) = (format!("o:{o}/origin/X"), format!("o:{o}/origin/Y"));
+    run(&mut s, "frame.rotate_member", json!({"face": face, "parallel_to": x, "line_1": y}));
+    // Against both axes the post's centre is (-20, 20) in the part, 60 along X and turned 30 degrees.
+    let (c, n) = (turn.det_cos(), turn.det_sin());
+    let (at, half) = ([60.0 - 20.0 * c - 20.0 * n, 20.0 * c - 20.0 * n], 20.0 * (c + n));
+    let want = ([at[0] - half, at[1] - half, 0.0], [at[0] + half, at[1] + half, 300.0]);
+    assert!(same_box(post_box(&mut s), want), "{:?} {want:?}", post_box(&mut s));
 }
 
 /// The Frame Member's own turn of the member adds to the step's angle, and the lines are touched as it then stands.

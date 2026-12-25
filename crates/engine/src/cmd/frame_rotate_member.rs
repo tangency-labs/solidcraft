@@ -87,15 +87,16 @@ pub fn member_touching(s: &Session, step: Option<u64>, member: &end_cap::Member,
     let cmd = "frame.rotate_member";
     let line_err = || bad(cmd, "Select a straight edge, a sketch line or an axis");
     let (vals, world) = (s.doc.evaluation_values(), s.world_state()?);
-    // The lines are picked in the world, the member is laid out in its component's frame.
+    // The lines are picked in the world as it is shown, the member is laid out in its component's frame.
+    let placed = s.placed_document();
     let component = s.doc.feature(member.feature.0).map_or(0, |f| f.component);
-    let shown = if component == s.active_component { s.active_component_frame() } else { s.placed_document().component_transform(component) };
+    let shown = if component == s.active_component { s.active_component_frame() } else { placed.component_transform(component) };
     let home = solidcraft_doc::mat_inverse(&shown).ok_or_else(|| bad(cmd, "the member's placement is degenerate"))?;
     let lines = lines
         .iter()
         .map(|line| {
             let geo = super::construct::geo(s, Some(line), cmd, "line_1").map_err(|_| line_err())?;
-            let (p, d) = solidcraft_doc::construct::straight_line(&s.doc, &vals, &world, &geo).map_err(|_| line_err())?;
+            let (p, d) = solidcraft_doc::construct::straight_line(&placed, &vals, &world, &geo).map_err(|_| line_err())?;
             Ok((solidcraft_doc::apply_point(&home, p), solidcraft_doc::apply_vector(&home, d)))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -115,7 +116,7 @@ fn parallel_angle(s: &Session, plane: &PlaneRef, member: &end_cap::Member, targe
     let geo = super::construct::geo(s, Some(target), cmd, "parallel_to").map_err(|_| line_err())?;
     let vals = s.doc.evaluation_values();
     let state = s.world_state()?;
-    let line = solidcraft_doc::construct::straight_direction(&s.doc, &vals, &state, &geo).map_err(|_| line_err())?;
+    let line = solidcraft_doc::construct::straight_direction(&s.placed_document(), &vals, &state, &geo).map_err(|_| line_err())?;
     let axis = end_cap::member_axis(&s.doc, &s.model.state(), member).map_err(|_| bad(cmd, "Select a face of a frame member"))?;
     let PlaneRef::Face { plane: picked, .. } = plane else { return Err(bad(cmd, "Select a face of a frame member")) };
     let normal = picked.normal();
