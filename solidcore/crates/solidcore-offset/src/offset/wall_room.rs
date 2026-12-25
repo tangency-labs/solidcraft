@@ -41,6 +41,8 @@ use crate::query::distance_bound::{
 use crate::query::edge::closest_point;
 use crate::query::face::p1::linear_face_surface_box;
 use crate::surface::implicit::AnalyticSupport;
+use crate::surface::surface::p4::NoObject;
+use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::is_outward_solid;
 use crate::topology::brep::p1 as brep_p1;
@@ -348,7 +350,9 @@ impl FaceSet {
     }
 
     /// Whether faces of this set, walls of `b`, are nearer to `p` than `h`, and every one of them
-    /// only at an edge past which the hollow opens square, one of `rims` ([`square_rims`]).
+    /// only at an edge past which the hollow opens square, one of `rims` ([`square_rims`]), or
+    /// across empty space ([`in_front`]): the ceiling of a slot lower than the wall is thick is
+    /// that near to the hollow under the slot's open floor.
     #[allow(clippy::too_many_arguments)]
     fn thin_out(
         &self,
@@ -366,13 +370,49 @@ impl FaceSet {
             for &(_, e) in rims.iter().filter(|rim| rim.0 == f) {
                 on_rim |= closest_point(k, b, e, foot)?.is_some_and(|c| c.distance <= within);
             }
-            if !on_rim {
+            if !on_rim && !in_front(k, b, f, foot, p)? {
                 return Ok(false);
             }
         }
         Ok(!near.is_empty())
     }
 }
+
+/// Whether `p`, a point of the solid `b` whose nearest point on face `f` is `foot`, is on the empty
+/// side of the face there. The straight way from `p` to the face then leaves the solid before it
+/// gets there, through another face that is nearer: the wall ends at that one, not at `f`. Where the
+/// way also runs into the solid at `foot`, an inside edge, the face beside `f` is as near as `f` and
+/// has `p` on its inner side. `false` where the face has no normal there.
+///
+/// # Errors
+/// Those of the topology and of evaluating the face but operation failures.
+fn in_front(k: &Kernel, b: &Brep, f: FaceId, foot: Point3, p: Point3) -> Result<bool> {
+    let (Some(on), Some(surface)) = (outer_faceuse(b, f)?, b.face(f)?.surface.as_ref()) else {
+        return Ok(false);
+    };
+    let outward = match b.faceuse(on)?.orientation {
+        OrientType::Same => 1.0,
+        OrientType::Opposite => -1.0,
+        OrientType::Unknown => return Ok(false),
+    };
+    let Some(domain) = native_failure(surface.natural_uv_domain_with_nurb(k))? else {
+        return Ok(false);
+    };
+    let dropped = surface.drop_point::<NoObject>(k, foot, &domain, &DropPointOptions::default());
+    let Some(at) = native_failure(dropped)?.filter(|at| at.success) else {
+        return Ok(false);
+    };
+    let normal = surface.evaluate_normal(k, at.result_uv, Side::Left, Side::Left);
+    let Some(normal) = native_failure(normal)? else {
+        return Ok(false);
+    };
+    let way = p - foot;
+    Ok(outward * way.dot(normal) > IN_FRONT * way.length() * normal.length())
+}
+
+/// The sine of the angle a point has to stand over a face at least to be [`in_front`] of it, about
+/// 0.6 degrees: nearer to the face's own plane it is not told from one behind it.
+const IN_FRONT: f64 = 0.01;
 
 /// The distance from `p` to the box `(lo, hi)`: 0 inside it.
 fn box_distance((lo, hi): &(Point3, Point3), p: Point3) -> f64 {
@@ -910,7 +950,8 @@ pub(crate) fn wall_kept(
 /// Where a kept face runs smoothly into an open one, as at the split of a side of which one part is
 /// open, or turns outward from it, as the side of a slot from the slot's open floor, the hollow
 /// opens square to the open face along the edge they share, and so begins right beside it. A point
-/// is not too near a kept face where its nearest point on it lies on such an edge.
+/// is not too near a kept face where its nearest point on it lies on such an edge, nor where only
+/// empty space is between them ([`in_front`]).
 struct Walls {
     /// The faces.
     faces: FaceSet,
@@ -2764,6 +2805,48 @@ mod tests {
         ] {
             let found = measured(Some(more));
             assert!(matches!(found, Measured::Thin(_)), "{more:?}: {found:?}");
+        }
+    }
+
+    /// A block 20 mm high with a slot 1 mm high in its side, its floor (z = 8) open, shelled 2 mm:
+    /// the hollow under the slot reaches the floor, 1 mm from the slot's ceiling with only the slot
+    /// between them, and that is no thin wall. Over the slot the wall is measured to the same
+    /// ceiling: one of 2 mm is kept, one of 1.5 mm is too thin.
+    #[test]
+    fn a_slots_ceiling_is_no_wall_of_the_hollow_under_its_open_floor() {
+        use crate::boolean::api_brep::{boolean_difference, boolean_union};
+        let mut k = Kernel::default();
+        let at = Point3::new;
+        let block = create_box(&mut k, Point3::ZERO, 20.0, 20.0, 20.0).unwrap();
+        let slot = create_box(&mut k, at(10.0, -1.0, 8.0), 11.0, 22.0, 1.0).unwrap();
+        let mut b = boolean_difference(&mut k, block, slot).unwrap();
+        b.refresh_cached_topology();
+        let floor: Vec<FaceId> = brep_p1::faces(&b, None)
+            .unwrap()
+            .into_iter()
+            .filter(|&f| {
+                let bx = face_bounding_box(&k, &b, f, true).unwrap();
+                (bx.min().z - 8.0).abs() < 1e-6 && (bx.max().z - 8.0).abs() < 1e-6
+            })
+            .collect();
+        assert_eq!(floor.len(), 1);
+        for (over, kept) in [(11.0, true), (10.5, false)] {
+            // the hollow under the floor, the one behind the slot, and the one over it
+            let low = create_box(&mut k, at(2.0, 2.0, 2.0), 16.0, 16.0, 6.0).unwrap();
+            let behind = create_box(&mut k, at(2.0, 2.0, 2.0), 6.0, 16.0, 16.0).unwrap();
+            let high = create_box(&mut k, at(2.0, 2.0, over), 16.0, 16.0, 18.0 - over).unwrap();
+            let hollow = boolean_union(&mut k, low, behind).unwrap();
+            let hollow = boolean_union(&mut k, hollow, high).unwrap();
+            let body = b.clone_standing_for_self_keeping_definitions().unwrap();
+            let mut made = boolean_difference(&mut k, body, hollow).unwrap();
+            made.refresh_cached_topology();
+            let found = wall_measured(&mut k, &b, &made, &floor, 2.0).unwrap();
+            assert_eq!(found == Measured::Kept, kept, "{over}: {found:?}");
+            assert_eq!(
+                matches!(found, Measured::Thin(_)),
+                !kept,
+                "{over}: {found:?}"
+            );
         }
     }
 }
