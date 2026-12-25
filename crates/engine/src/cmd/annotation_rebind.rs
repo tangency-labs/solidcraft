@@ -602,7 +602,7 @@ impl<'a> End<'a> {
 
     /// The way on the plane `dir`, or through it for `None`, in the own place of body `b` placed through
     /// `path`.
-    fn into_body(&self, b: &solidcraft_doc::ModelBody, dir: Option<Vec2>, path: &[u64]) -> Option<Vec3> {
+    fn way_in_body(&self, b: &solidcraft_doc::ModelBody, dir: Option<Vec2>, path: &[u64]) -> Option<Vec3> {
         let along = dir.map_or_else(|| self.frame.normal(), |dir| self.frame.dir_to_world(dir));
         let world = solidcraft_doc::apply_vector(&owner_frame(self.s, &self.shown, self.plane.component), along);
         let own = solidcraft_doc::mat_inverse(&self.shown.body_frame_at(b, path).ok()?)?;
@@ -612,7 +612,7 @@ impl<'a> End<'a> {
     /// Whether face `index` of `b` is flat and square to the way the dimension runs.
     fn is_across(&self, b: &solidcraft_doc::ModelBody, index: usize, path: &[u64]) -> bool {
         let Some((normal, dir)) = b.body.planar_face(index).map(|plane| plane.normal()).zip(self.dir) else { return false };
-        self.into_body(b, Some(dir), path).is_some_and(|way| directions_parallel(normal.into(), way.into(), PARALLEL_ANGLE))
+        self.way_in_body(b, Some(dir), path).is_some_and(|way| directions_parallel(normal.into(), way.into(), PARALLEL_ANGLE))
     }
 
     /// The dimension with this end on `edge`, projected into a copy of the plane's sketch.
@@ -735,7 +735,7 @@ impl<'a> End<'a> {
         let owner = self.owner.unwrap_or(self.plane.component);
         let mut faces: Vec<(CandidateReason, String, usize)> = Vec::new();
         for b in state.bodies.iter().filter(|b| !b.body.is_mesh() && s.doc.model_body_component(b) == owner) {
-            let axis = self.into_body(b, None, &self.was.path);
+            let axis = self.way_in_body(b, None, &self.was.path);
             for (index, name) in solidcraft_doc::naming::face_names(b).iter().enumerate() {
                 let fits = match self.round {
                     true => match solidcraft_kernel::face_surface(&b.body, index) {
