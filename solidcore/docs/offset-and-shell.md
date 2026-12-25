@@ -1213,7 +1213,11 @@ the hollow made from that copy is taken from the input. The tool is a wedge, so 
 between three planes, or two and a hole beyond the convex corner, with square plane ends, and N1 must
 reach N2 on N2's own face. This is a retry: only for a shell that is refused, or whose hollow is
 measured nearer than the wall to the body's walls (points beside the corner of N1' and N2', and the
-edges' ends, middles and quarters), and kept only where the same measurements find nothing. A shell
+edges' ends, middles and quarters), and kept only where the same measurements find nothing. The
+hollow may come right up to an edge a wall shares with an open face where the two run smoothly
+together, and where they meet at an inside edge, as a slot's side meets the slot's open floor: it
+runs on under the side up to the floor's plane
+(`an_open_slot_floor_or_ceiling_leaves_no_thin_wall_at_the_foot_of_its_sides`). A shell
 measured too thin that the retry does not mend is refused (`OffsetFailure::ShellWallThinner`)
 (`a_wall_short_over_a_part_of_its_height_keeps_the_wall_beside_it`,
 `solidcore-ops/tests/shell_slots_meet.rs`).
