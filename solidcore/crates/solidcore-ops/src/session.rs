@@ -49,7 +49,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
-    AddedCrossings, CancelToken, ContactReading, ContactReadings, Dip, Grazes, Kernel,
+    AddedCrossings, CancelToken, ContactReading, ContactReadings, Dip, Grazes, HookTurns, Kernel,
     KernelOptions, NodeEnds, UpstreamFixes,
 };
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
@@ -321,19 +321,49 @@ fn settled<T>(
     settling(first, others, attempt, stands)
 }
 
-/// Runs `attempt`, and once more where its answer does not stand (`stands`) and an intersection
-/// drew the end of a curve straight at a point where two surfaces touch, though that turned it
-/// away from the curve it runs on into there: then with such ends as traced
-/// ([`solidcore::kernel::NodeEnds`], tangency-labs/solidcraft#36869). Which answer is returned,
-/// and what `stands` is to be, are as for [`settling_contacts`].
+/// Runs `attempt`, and again where its answer does not stand (`stands`) and an intersection drew
+/// the end of a curve in a way in doubt at a point where two surfaces touch. The first round
+/// ([`settled_node_ends`]) turns such ends as the releases up to 0.72.0 do
+/// ([`HookTurns::ByControlPoint`], tangency-labs/solidcraft#40041), so what they build comes out
+/// the same. Where it has no answer that stands and the other way to turn an end differs, a
+/// second round turns them that way ([`HookTurns::ByCurve`]), and its answer is returned, a
+/// refusal too: a caller may act on what it was refused for, as [`HookTurns::ByCurve`] is what
+/// every other operation uses. Which answer a round gives, and what `stands` is to be, are as for
+/// [`settling_contacts`].
 pub fn settling_node_ends<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
     let crossings = CONTACTS.with(|c| c.borrow().crossings().clone());
-    let readings = ContactReadings::default().with_crossings(&crossings);
-    let first = reading_contacts(readings.clone(), &mut attempt);
-    let paired = readings
-        .turned_a_pair()
-        .then(|| ContactReadings::drawing(NodeEnds::Paired).with_crossings(&crossings));
-    settling(first, paired.into_iter().collect(), attempt, stands).0
+    let mut round = |turns| settled_node_ends(turns, &crossings, &mut attempt, &stands);
+    let (first, stood, in_doubt) = round(HookTurns::ByControlPoint);
+    if !in_doubt || stood.unwrap_or_else(|| stands(&first)) {
+        return first;
+    }
+    // (its failure's words and code are not the next answer's)
+    let _ = (take_failure_detail(), take_failure_code());
+    round(HookTurns::ByCurve).0
+}
+
+/// One round of [`settling_node_ends`]: `attempt` with the ends of cut curves turned by `turns`,
+/// and once more where its answer does not stand and an end drawn straight was turned away from
+/// the curve it runs on into there, then with such ends as traced ([`NodeEnds::Paired`],
+/// tangency-labs/solidcraft#36869). The answer, whether it stands where that was asked, and
+/// whether the other [`HookTurns`] turned an end differently in either.
+fn settled_node_ends<T>(
+    turns: HookTurns,
+    crossings: &AddedCrossings,
+    attempt: &mut impl FnMut() -> T,
+    stands: &impl Fn(&T) -> bool,
+) -> (T, Option<bool>, bool) {
+    let by = |ends| {
+        ContactReadings::drawing(ends)
+            .turning(turns)
+            .with_crossings(crossings)
+    };
+    let (straight, paired) = (by(NodeEnds::Straight), by(NodeEnds::Paired));
+    let first = reading_contacts(straight.clone(), &mut *attempt);
+    let others = straight.turned_a_pair().then(|| paired.clone());
+    let (answer, stood) = settling(first, others.into_iter().collect(), attempt, stands);
+    let in_doubt = straight.hook_in_doubt() || paired.hook_in_doubt();
+    (answer, stood, in_doubt)
 }
 
 /// `first`, or where it does not stand the first answer of `attempt` by the readings `others`
@@ -462,6 +492,25 @@ pub fn settling_latitudes<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T)
     first
 }
 
+/// `first`, an operation's answer, or where it does not stand (`stands`) the answer of `second`,
+/// the same operation made another way, where that one does. Where neither stands it is `first`,
+/// with its failure's words and code for [`take_failure_detail`] and [`take_failure_code`].
+///
+/// `stands` is to be `true` for stopped work, which is then passed on and not tried again.
+pub fn settling_by<T>(first: T, second: impl FnOnce() -> T, stands: impl Fn(&T) -> bool) -> T {
+    if stands(&first) {
+        return first;
+    }
+    let (words, code) = (take_failure_detail(), take_failure_code());
+    let second = second();
+    if stands(&second) {
+        return second;
+    }
+    DETAIL.with(|d| d.replace(words));
+    CODE.with(|c| c.set(code));
+    first
+}
+
 /// How this thread's booleans read the spheres of their operands ([`settling_latitudes`]).
 pub(crate) fn ball_reading() -> BallReading {
     BALLS.with(Cell::get)
@@ -487,26 +536,34 @@ pub(crate) fn holding_grazes<R>(grazes: Grazes, f: impl FnOnce() -> R) -> R {
 
 /// `attempt`, an operation whose booleans may fail because an edge that grazes a face crosses it
 /// twice a few thousandths of a millimetre apart ([`Grazes`], tangency-labs/solidcraft#37299).
-/// Where the first answer does not stand (`stands`) and two such crossings were kept apart that
-/// one vertex could hold, the operation runs once more with a vertex for both. The second answer
-/// is returned only where it stands and `holds`, what the caller knows of the answer without the
-/// operation, and else the first, with its failure's words and code for
-/// [`take_failure_detail`] and [`take_failure_code`].
+/// Where two such crossings were kept apart that one vertex could hold, and the first answer does
+/// not stand (`stands`) or is `disproved`, the operation runs once more with a vertex for both. The
+/// second answer is returned only where it stands and `holds`; else the first is, with its
+/// failure's words and code for [`take_failure_detail`] and [`take_failure_code`], or the refusal
+/// `disproved` gave of it: an answer proved wrong is never returned.
 ///
-/// `stands` is asked of an answer only where two crossings were kept apart so. It is to be `true`
-/// for stopped work, which is then passed on and not tried again.
+/// `disproved` and `holds` are what the caller knows of an answer without the operation. They
+/// differ where nothing can be told: the first answer is then kept, the second is not.
+/// `stands` and `disproved` are asked of an answer only where two crossings were kept apart so.
+/// `stands` is to be `true` for stopped work, which is then passed on and not tried again.
 pub fn settling_grazes<T>(
     mut attempt: impl FnMut() -> T,
     stands: impl Fn(&T) -> bool,
+    disproved: impl Fn(&T) -> Option<T>,
     holds: impl Fn(&T) -> bool,
 ) -> T {
     if grazes().are_shared() {
         return attempt();
     }
-    let apart = Grazes::default();
-    let first = holding_grazes(apart.clone(), &mut attempt);
-    if !apart.kept_apart() || stands(&first) {
+    let (mut first, apart) = noting_grazes(&mut attempt);
+    if !apart {
         return first;
+    }
+    if stands(&first) {
+        match disproved(&first) {
+            Some(refusal) => first = refusal,
+            None => return first,
+        }
     }
     let (words, code) = (take_failure_detail(), take_failure_code());
     let second = holding_grazes(Grazes::shared(), &mut attempt);
@@ -516,6 +573,19 @@ pub fn settling_grazes<T>(
     DETAIL.with(|d| d.replace(words));
     CODE.with(|c| c.set(code));
     first
+}
+
+/// What `attempt` gives, and whether an edge's two crossings of a face were kept apart in it that
+/// one vertex could hold ([`Grazes`]): its answer may then be wrong however well it checks
+/// ([`settling_grazes`]).
+pub fn noting_grazes<T>(attempt: impl FnOnce() -> T) -> (T, bool) {
+    let grazes = if grazes().are_shared() {
+        Grazes::shared()
+    } else {
+        Grazes::default()
+    };
+    let made = holding_grazes(grazes.clone(), attempt);
+    (made, grazes.kept_apart())
 }
 
 /// [`settling_contacts`] for an operation whose booleans may also fail, or come apart, because an

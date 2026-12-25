@@ -7,9 +7,9 @@
 //! (`crate::native::smlib_shared_operand_ordered`); where that fails, the operation is done again
 //! with the operands as the record keeps them, as before.
 
+pub(crate) use smlib::{boolean as smlib_boolean, cut_in_turn, stopped, union_all as smlib_union_all};
 #[cfg(test)]
-pub(crate) use smlib::tries;
-pub(crate) use smlib::{boolean as smlib_boolean, stopped, union_all as smlib_union_all};
+pub(crate) use smlib::{refuse_ahead, tries};
 
 mod smlib {
     use solidcraft_smlib::{BooleanOp, CheckLevel};
@@ -27,12 +27,118 @@ mod smlib {
     thread_local! {
         /// For tests: how often this thread ran a boolean of two bodies, further tries counted.
         static TRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// For tests: the answer the next cuts run ahead are to find refused.
+        static REFUSE_AHEAD: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// For tests: the next [`cut_in_turn`] on this thread finds its answer `n` refused.
+    #[cfg(test)]
+    pub(crate) fn refuse_ahead(n: usize) {
+        REFUSE_AHEAD.set(Some(n));
     }
 
     /// For tests: the count of [`TRIES`].
     #[cfg(test)]
     pub(crate) fn tries() -> usize {
         TRIES.get()
+    }
+
+    /// A cut whose answer is still to be judged ([`cut_in_turn`]): its operands and what it made.
+    struct Unjudged {
+        operands: [Body; 2],
+        made: Body,
+    }
+
+    thread_local! {
+        /// Where this thread's cuts leave the judging of their answers, while [`cut_in_turn`]
+        /// runs ahead; `None` otherwise.
+        static AHEAD: std::cell::RefCell<Option<Vec<Unjudged>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// The most cuts made before their answers are judged: what is thrown away at most where the
+    /// first of them is refused.
+    const RUN_AHEAD: usize = 32;
+
+    /// How many answers are judged at once.
+    const JUDGED_AT_ONCE: usize = 16;
+
+    /// `f`, with the cuts of parts with a ball face in it left unjudged, and those cuts.
+    fn running_ahead<R>(f: impl FnOnce() -> R) -> (R, Vec<Unjudged>) {
+        struct Restore(Option<Vec<Unjudged>>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                AHEAD.with(|a| a.replace(self.0.take()));
+            }
+        }
+        let _restore = Restore(AHEAD.with(|a| a.replace(Some(Vec::new()))));
+        let r = f();
+        (r, AHEAD.with(|a| a.borrow_mut().as_mut().map(std::mem::take)).unwrap_or_default())
+    }
+
+    /// `body` cut by `tools` one after the other, each cut made by `cut` (a [`boolean`], however
+    /// it is reached): what each left, up to the first that left nothing.
+    ///
+    /// The answers are those of the cuts made one by one. A cut of a part with a ball face is
+    /// judged as it is made, to be tried a second way where the feature would refuse it
+    /// ([`settled`]), and that check takes the time of the whole part, not of the cut (#38693).
+    /// So up to [`RUN_AHEAD`] cuts are made first and then judged beside each other. From the
+    /// first that is refused on, the cuts are made again one by one.
+    pub(crate) fn cut_in_turn(body: &Body, tools: &[&Body], cut: &dyn Fn(&Body, &Body) -> Result<Option<Body>>) -> Result<Vec<Option<Body>>> {
+        let mut ahead = tools.len() > 2
+            && crate::validation::step() == Step::Defer
+            && !solidcraft_smlib::stop::token().is_some_and(|t| t.counts_polls())
+            && std::iter::once(&body).chain(tools).any(|b| has_ball_face(b));
+        let mut left: Vec<Option<Body>> = Vec::new();
+        while let Some(tool) = tools.get(left.len()) {
+            let from = match left.last() {
+                Some(Some(last)) => last.clone(),
+                Some(None) => break,
+                None => body.clone(),
+            };
+            if !ahead {
+                left.push(cut(&from, tool)?);
+                continue;
+            }
+            // each with how many cuts were unjudged before it
+            let mut made: Vec<(usize, Option<Body>)> = Vec::new();
+            let (ran, unjudged) = running_ahead(|| -> Result<()> {
+                let mut from = from;
+                for tool in tools.iter().skip(left.len()).take(RUN_AHEAD) {
+                    let before = AHEAD.with(|a| a.borrow().as_ref().map_or(0, Vec::len));
+                    let next = cut(&from, tool)?;
+                    made.push((before, next.clone()));
+                    let Some(next) = next else { break };
+                    from = next;
+                }
+                Ok(())
+            });
+            let stands = crate::par::map_on_threads(&unjudged, JUDGED_AT_ONCE, |u| {
+                let [a, b] = &u.operands;
+                passes(Ok(Some(&u.made)), &[a, b])
+            });
+            let refused = stands.iter().position(|s| *s != Some(true));
+            #[cfg(test)]
+            let refused = refused.or(REFUSE_AHEAD.take());
+            match refused {
+                // the cuts made on a refused one are not the ones to keep, nor is their error
+                Some(refused) => {
+                    ahead = false;
+                    // (a cut's own answer is noted after `before` others: it is kept where that
+                    // answer and all before it stand)
+                    let kept = made
+                        .iter()
+                        .zip(made.iter().skip(1).map(|(n, _)| *n).chain([unjudged.len()]))
+                        .take_while(|(_, noted)| *noted <= refused)
+                        .count();
+                    left.extend(made.into_iter().take(kept).map(|(_, m)| m));
+                }
+                None => {
+                    ran?;
+                    left.extend(made.into_iter().map(|(_, m)| m));
+                }
+            }
+        }
+        Ok(left)
     }
 
     fn failed(what: &str, e: impl crate::Cause) -> KernelError {
@@ -54,10 +160,11 @@ mod smlib {
     /// that reading ([`solidcore_ops::session::settling_contacts`], #36480), and where a body with
     /// a spherical face still fails, up to three times more with its sphere read another way
     /// ([`settled`]). A union of a body with a spherical face that holds less than one of its
-    /// pieces is tried again too, and refused where no try holds them ([`lost_a_piece`]). Where all
-    /// that fails and an edge that grazes a face crossed it twice close together, all of it is tried
-    /// again with one vertex for both ([`solidcore_ops::session::settling_grazes`], #37299), and
-    /// that answer is held against points of the two bodies ([`agrees`]).
+    /// pieces is tried again too, and refused where no try holds them ([`lost_a_piece`]). Where an
+    /// edge that grazes a face crossed it twice close together, the answer is held against points of
+    /// the two bodies ([`disproved`]): where all that fails or a point proves it wrong, all of it is
+    /// tried again with one vertex for both ([`solidcore_ops::session::settling_grazes`], #37299),
+    /// and that answer is to pass the same ([`agrees`]).
     pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         let guarded = op == BoolOp::Union && [a, b].into_iter().any(has_ball_face);
         let lost = |r: &Result<Option<Body>>| guarded && r.as_ref().is_ok_and(|made| made.as_ref().is_some_and(|m| lost_a_piece(m, &[a, b])));
@@ -69,10 +176,32 @@ mod smlib {
                 |r, dips| refuted(a, b, op, r.as_ref().ok()?.as_ref(), dips).map(Err),
             )
         };
+        if op == BoolOp::Cut && [a, b].into_iter().any(has_ball_face) && AHEAD.with(|h| h.borrow().is_some()) {
+            // judged later, beside the cuts after it ([`cut_in_turn`]); a cut that fails is tried
+            // the second way now, and so is one that may be wrong however it is judged, for two
+            // crossings kept apart
+            let (made, apart) = solidcore_ops::session::noting_grazes(contacts);
+            match &made {
+                Ok(_) if apart => {}
+                Ok(Some(body)) => {
+                    let unjudged = Unjudged { operands: [a.clone(), b.clone()], made: body.clone() };
+                    AHEAD.with(|h| {
+                        if let Some(h) = h.borrow_mut().as_mut() {
+                            h.push(unjudged);
+                        }
+                    });
+                    return made;
+                }
+                Ok(None) => return made,
+                Err(e) if stopped(e) => return made,
+                Err(_) => {}
+            }
+        }
         let taken = |r: &Result<Option<Body>>| passes(r.as_ref().map(Option::as_ref), &[a, b]) && !lost(r);
         let made = solidcore_ops::session::settling_grazes(
             || settled(&[a, b], contacts, taken),
             taken,
+            |r| disproved(a, b, op, r.as_ref().map(Option::as_ref)).map(Err),
             |r| agrees(a, b, op, r.as_ref().map(Option::as_ref)),
         );
         if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, &[a, b])) }
@@ -142,7 +271,7 @@ mod smlib {
         }
     }
 
-    /// How many points of each operand's faces [`agrees`] takes, at most.
+    /// How many points of each operand's faces [`held_against`] takes, at most.
     const HELD_AGAINST: usize = 512;
 
     /// Which of `points` lie within `reach` of a face of `body`.
@@ -157,29 +286,39 @@ mod smlib {
     /// it holds are up to 0.01 mm apart.
     const MOVED: f64 = 0.02;
 
-    /// Whether `made`, `a` op `b` done with one vertex for two crossings, is right at points spread
-    /// over the faces of `a` and `b` ([`refuted`]): held so, two edges can close a wrong piece that
-    /// passes the check. A point within [`MOVED`] of both bodies' faces says nothing: the result's own
-    /// wall can run past it on either side there. `false` where the points cannot be had, `true` for
-    /// stopped work.
-    fn agrees(a: &Body, b: &Body, op: BoolOp, made: std::result::Result<Option<&Body>, &KernelError>) -> bool {
-        let made = match made {
-            Ok(made) => made,
-            Err(e) => return stopped(e),
-        };
-        let points = || -> Result<Vec<[f64; 3]>> {
-            let mut points = Vec::new();
-            for body in [a, b] {
-                // (a spacing this small is coarsened to give the most points allowed)
-                points.extend(body.area_samples(1e-3, HELD_AGAINST)?.points.into_iter().map(|p| p.point));
-            }
-            let (by_a, by_b) = (within(a, &points, MOVED)?, within(b, &points, MOVED)?);
-            Ok(points.into_iter().zip(by_a.into_iter().zip(by_b)).filter(|(_, (a, b))| !(*a && *b)).map(|(p, _)| p).collect())
-        };
-        match points() {
-            Ok(points) => refuted(a, b, op, made, &points).is_none_or(|e| stopped(&e)),
-            Err(e) => stopped(&e),
+    /// The refusal of `made`, `a` op `b` where an edge crossed a face twice close together, if a
+    /// point of those spread over the faces of `a` and `b` proves it wrong ([`refuted`]): with a
+    /// vertex for each crossing or with one for both, edges there can close a wrong piece that passes
+    /// the check. A point within [`MOVED`] of both bodies' faces says nothing: the result's own wall
+    /// can run past it on either side there.
+    ///
+    /// # Errors
+    /// Where the points cannot be had, or the work was stopped.
+    fn held_against(a: &Body, b: &Body, op: BoolOp, made: Option<&Body>) -> Result<Option<KernelError>> {
+        let mut points: Vec<[f64; 3]> = Vec::new();
+        for body in [a, b] {
+            // (a spacing this small is coarsened to give the most points allowed)
+            points.extend(body.area_samples(1e-3, HELD_AGAINST)?.points.into_iter().map(|p| p.point));
         }
+        let (by_a, by_b) = (within(a, &points, MOVED)?, within(b, &points, MOVED)?);
+        let points: Vec<_> = points.into_iter().zip(by_a.into_iter().zip(by_b)).filter(|(_, (a, b))| !(*a && *b)).map(|(p, _)| p).collect();
+        Ok(refuted(a, b, op, made, &points))
+    }
+
+    /// Whether `made` is an answer no point proves wrong ([`held_against`]). `false` where that
+    /// cannot be told, `true` for stopped work.
+    fn agrees(a: &Body, b: &Body, op: BoolOp, made: std::result::Result<Option<&Body>, &KernelError>) -> bool {
+        match made.map(|made| held_against(a, b, op, made)) {
+            Ok(Ok(wrong)) => wrong.is_none_or(|e| stopped(&e)),
+            Ok(Err(e)) => stopped(&e),
+            Err(e) => stopped(e),
+        }
+    }
+
+    /// The refusal of `made` where a point proves it wrong ([`held_against`]), or the stop where the
+    /// work was stopped. `None` where none does, or where that cannot be told.
+    fn disproved(a: &Body, b: &Body, op: BoolOp, made: std::result::Result<Option<&Body>, &KernelError>) -> Option<KernelError> {
+        held_against(a, b, op, made.ok()?).unwrap_or_else(|e| stopped(&e).then_some(e))
     }
 
     /// `op` as SMLib names it.
@@ -392,7 +531,12 @@ mod smlib {
         let attempt = || settled(bodies, contacts, taken);
         // (only the union of two can be held against points of its pieces)
         let made = match bodies {
-            [a, b] => solidcore_ops::session::settling_grazes(attempt, taken, |r| agrees(a, b, BoolOp::Union, r.as_ref().map(Some))),
+            [a, b] => solidcore_ops::session::settling_grazes(
+                attempt,
+                taken,
+                |r| disproved(a, b, BoolOp::Union, r.as_ref().map(Some)).map(Err),
+                |r| agrees(a, b, BoolOp::Union, r.as_ref().map(Some)),
+            ),
             _ => attempt(),
         };
         if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, bodies)) }
