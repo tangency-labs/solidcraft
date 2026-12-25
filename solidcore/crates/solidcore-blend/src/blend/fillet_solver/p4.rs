@@ -2470,17 +2470,41 @@ fn c3_make_intersector<'s>(
     Ok(fi)
 }
 
-/// The vertices a tip's rails run to.
-fn rail_far_ends(
+/// The vertices the edges at a tip run to: its rails' alone, or (`rails_only` false) every edge's.
+fn far_ends(
     fillets: &FilletBrep,
     tip: crate::topology::VertexId,
+    rails_only: bool,
 ) -> Result<Vec<crate::topology::VertexId>> {
+    use crate::blend::fillet_geom::p1::FilletEdgeType;
+
     let mut ends = Vec::new();
     for e in crate::topology::vertex::edges(fillets.brep(), tip, None)? {
+        if rails_only && fillets.fillet_edge(e)?.fillet_edge_type() != FilletEdgeType::Rail {
+            continue;
+        }
         let (a, b) = crate::topology::vertex::edge_vertex_pair(fillets.brep(), e)?;
         ends.extend([a, b].into_iter().flatten().filter(|v| *v != tip));
     }
     Ok(ends)
+}
+
+/// Whether another blend's rail runs to one of the vertices this tip's rails run to.
+fn another_blend_at_the_far_end(
+    fillets: &FilletBrep,
+    tip: crate::topology::VertexId,
+) -> Result<bool> {
+    let own = fillets.vertex_fillet_geoms(tip)?;
+    for v in far_ends(fillets, tip, true)? {
+        if fillets
+            .vertex_fillet_geoms(v)?
+            .iter()
+            .any(|g| !own.contains(g))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Another blend's on-vertex tip shares a rail end with this one.
@@ -2490,16 +2514,28 @@ fn rail_far_ends(
 /// on-vertex at its own original vertex. Two loft creases also each end on-vertex, but
 /// their rails are their own, and each trace still starts at its own tip. Decided on the
 /// rails' vertices, not on distances.
+///
+/// Only rails count (tangency-labs/solidcraft#40878): the corner at a blend's other end can have
+/// an on-vertex point too, which the corner's own edges join to the same rail ends (a loft's
+/// crease that stands on a plate).
+///
+/// COMPROMISE: where another blend meets this one at its other end (the loft's foot, chamfered
+/// in the same call), every edge counts, as before. Chamfers of one call that share a face get
+/// one offset each (T-7073), which makes the foot's too narrow where its faces turn: the two
+/// together stay refused on a plate rather than come out so.
 fn another_on_vertex_tip_shares_a_rail_end(
     fillets: &FilletBrep,
     vertex: crate::topology::VertexId,
 ) -> Result<bool> {
-    let ends = rail_far_ends(fillets, vertex)?;
+    let rails_only = !another_blend_at_the_far_end(fillets, vertex)?;
+    let ends = far_ends(fillets, vertex, rails_only)?;
     for (id, other) in fillets.fillet_vertices() {
         if id != vertex
             && other.fillet_vertex_type()
                 == crate::blend::fillet_geom::p1::FilletVertexType::OnVertex
-            && rail_far_ends(fillets, id)?.iter().any(|v| ends.contains(v))
+            && far_ends(fillets, id, rails_only)?
+                .iter()
+                .any(|v| ends.contains(v))
         {
             return Ok(true);
         }
