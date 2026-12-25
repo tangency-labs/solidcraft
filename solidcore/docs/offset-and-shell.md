@@ -669,6 +669,17 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   regions kept, a pocket of the cavity was lost, and the offset is refused. The margin is ten
   times the largest tolerance at stake (the offsets' approximation tolerance, and the body's and
   the offset's tolerances). A lost pocket that no point reaches still passes.
+- **A region turned inside out** by the same rebuild is the cavity's face, seen from its other
+  side, or lies within a wall. In a shell with a face open it is kept as cavity when it lies under
+  the opening and the other offsets leave the point just past it to the cavity (`floor_is_cavity`).
+  Any other region is dropped, and the walls across it are carried on until they meet. An inward
+  shell refused after that is made once more (`Kernel::inside_out_regions`), with a region also kept
+  where that point is farther than the wall from every wall of the body
+  (`cavity::beyond_every_wall`). Such a one is a slot's roof beside the corner of a taller slot:
+  moved out by the wall, the corner reaches past the lower slot's own moved side, and the hollow
+  goes on under it (solidcraft#40070,
+  `a_block_with_a_slot_whose_corner_reaches_past_a_lower_slot_is_hollowed_with_a_face_open`,
+  `solidcore-ops/tests/shell_slots_meet.rs`).
 - **The loop gaps** (`offset_executive/step_gaps.rs`, `close_loop_gaps`): where an input vertex's
   faces' offsets do not meet in one point, a face's loop has a gap between its two edges at the
   vertex. Where the gap's end lies on the other edge, that edge is trimmed to it and the vertex

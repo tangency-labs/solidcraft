@@ -332,3 +332,118 @@ fn two_short_walls_beside_each_other_are_hollowed() {
         );
     }
 }
+
+/// solidcraft#40070: a 35.4 x 25.7 x 20.4 block with two turned slots that cross, both from 4.3 up,
+/// one to 9.7 and one to 12, shelled with the bottom open, the top open, and closed.
+///
+/// The taller slot's corner lies 0.164 inside the lower slot's side. Moved out by a wall of more
+/// than 0.45 it reaches past that side's own move, and the lower slot's moved roof ends in a small
+/// triangle there with the hollow under it. Closed, the block was hollowed; with a face open the
+/// triangle was dropped, and the block stayed solid without a word (17377.833 at a wall of 1).
+///
+/// By hand: the hollow is the inset block less each slot moved out by the wall, from its floor to
+/// its roof, the two counted once where they overlap; under the lower slot's moved roof the corner
+/// past its side (`tri`) is hollow. The outlines are convex, so the areas are those of polygons cut
+/// by half planes. An open face takes the wall's slab under it as well.
+#[test]
+fn a_block_with_a_slot_whose_corner_reaches_past_a_lower_slot_is_hollowed_with_a_face_open() {
+    let block = [[0.0, 0.0], [35.4, 0.0], [35.4, 25.7], [0.0, 25.7]];
+    let low = [
+        [29.722_246_677_424_778, 3.732_222_771_948_507_5],
+        [38.988_718_497_918_27, 9.082_222_771_948_505],
+        [30.088_718_497_918_276, 24.497_474_959_311_51],
+        [20.822_246_677_424_783, 19.147_474_959_311_516],
+    ];
+    let tall = [
+        [32.631_354_250_918_58, 5.600_609_494_795_618],
+        [38.681_354_250_918_574, 16.079_516_880_587_327],
+        [31.493_343_399_507_733, 20.229_516_880_587_326],
+        [25.443_343_399_507_736, 9.750_609_494_795_617],
+    ];
+    let (height, floor, low_top, tall_top) = (20.4, 4.3, 9.7, 12.0);
+    // the part of `corners` in every one of the outlines `by`
+    let within = |corners: &[[f64; 2]], by: &[&[[f64; 2]]]| {
+        let mut kept = corners.to_vec();
+        for outline in by {
+            for i in 0..outline.len() {
+                kept = left_of(&kept, outline[i], outline[(i + 1) % outline.len()]);
+            }
+        }
+        area(&kept)
+    };
+    let filled = |outline: &[[f64; 2]], low: &[[f64; 2]], tall: &[[f64; 2]], d: f64| {
+        let both = within(outline, &[low, tall]);
+        (within(outline, &[low]) - both) * (low_top - floor + 2.0 * d)
+            + within(outline, &[tall]) * (tall_top - floor + 2.0 * d)
+    };
+    let body = area(&block) * height - filled(&block, &low, &tall, 0.0);
+    for wall in [0.3, 0.6, 1.0, 1.5] {
+        let inside = moved_in(&block, wall);
+        let (wide, taller) = (moved_in(&low, -wall), moved_in(&tall, -wall));
+        // the taller slot's corner past the lower one's first side
+        let past = left_of(&taller, wide[1], wide[0]);
+        let tri = within(&past, &[&inside]);
+        let closed = area(&inside) * (height - 2.0 * wall) - filled(&inside, &wide, &taller, wall)
+            + tri * (low_top - floor + 2.0 * wall);
+        for (name, at) in [
+            ("bottom", Some(0.0)),
+            ("top", Some(height)),
+            ("closed", None),
+        ] {
+            // (closed, a wall of 1.5 is refused: an edge of its inset closes to nothing)
+            if at.is_none() && wall > 1.0 {
+                continue;
+            }
+            let mut b = prism(&block, 0.0, height);
+            for (slot, top) in [(&low, low_top), (&tall, tall_top)] {
+                let tool = prism(slot, floor, top - floor);
+                b = boolean(b, tool, BooleanOp::Subtract).unwrap().unwrap();
+            }
+            assert!((b.volume(1e-10).unwrap() - body).abs() < 1e-7);
+            let order = b.to_record().unwrap().1;
+            let open: Vec<usize> = at
+                .map(|z| b.face_at(&order, [1.0, 1.0, z], 1e-3).unwrap().expect(name))
+                .into_iter()
+                .collect();
+            shell(&b, &order, &open, -wall).unwrap_or_else(|e| panic!("{name}, {wall}: {e}"));
+            let slab = area(&inside) * wall * f64::from(u8::from(at.is_some()));
+            let (got, want) = (b.volume(1e-10).unwrap(), body - closed - slab);
+            assert!(
+                (got - want).abs() < 1e-6,
+                "{name}, {wall}: {got} for {want}"
+            );
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{name}, {wall}: {}", report.text);
+        }
+    }
+}
+
+/// The part of the convex outline `corners` to the left of the line from `a` to `b`.
+fn left_of(corners: &[[f64; 2]], a: [f64; 2], b: [f64; 2]) -> Vec<[f64; 2]> {
+    let side = |p: [f64; 2]| (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+    let mut kept = Vec::new();
+    for (i, &p) in corners.iter().enumerate() {
+        let q = corners[(i + 1) % corners.len()];
+        let (at_p, at_q) = (side(p), side(q));
+        if at_p >= 0.0 {
+            kept.push(p);
+        }
+        if (at_p > 0.0 && at_q < 0.0) || (at_p < 0.0 && at_q > 0.0) {
+            let t = at_p / (at_p - at_q);
+            kept.push([p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])]);
+        }
+    }
+    kept
+}
+
+/// The area inside the outline `corners`.
+fn area(corners: &[[f64; 2]]) -> f64 {
+    let n = corners.len();
+    let twice: f64 = (0..n)
+        .map(|i| {
+            let (a, b) = (corners[i], corners[(i + 1) % n]);
+            a[0] * b[1] - a[1] * b[0]
+        })
+        .sum();
+    twice.abs() / 2.0
+}
