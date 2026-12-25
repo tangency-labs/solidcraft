@@ -731,6 +731,53 @@ fn area_samples_of_a_read_body_are_those_of_the_made_one() {
     assert!((wall - 48.0 * PI).abs() < 1e-9, "{wall}");
 }
 
+/// `surface_distances` to a cone from radius 6 at z = 0 to 2 at z = 4: in the half plane through a
+/// point and the axis, the distance to the nearest of the section's three sides, near it, inside
+/// it, off its rims and 100 away, all round the axis.
+#[test]
+#[allow(clippy::disallowed_methods)] // the points' closed form, not ops geometry
+fn surface_distances_to_a_cone_are_those_to_its_section() {
+    all_fixes();
+    let b = solidcore_ops::make_cone([0.0; 3], 6.0, 2.0, 4.0).unwrap();
+    let (_, order) = b.to_record().unwrap();
+    let side = |p: [f64; 2], a: [f64; 2], b: [f64; 2]| {
+        let (d, q) = ([b[0] - a[0], b[1] - a[1]], [p[0] - a[0], p[1] - a[1]]);
+        let t = ((q[0] * d[0] + q[1] * d[1]) / (d[0] * d[0] + d[1] * d[1])).clamp(0.0, 1.0);
+        (q[0] - t * d[0]).hypot(q[1] - t * d[1])
+    };
+    let mut points = Vec::new();
+    let mut want = Vec::new();
+    for (r, z) in [
+        (5.0, 3.0),
+        (4.5, 1.0),
+        (3.0, 2.0),
+        (1.0, 3.5),
+        (7.0, -1.0),
+        (3.0, 5.0),
+        (100.0, 2.0),
+        (4.0, 60.0),
+    ] {
+        for i in 0..16 {
+            let (s, c) = ((f64::from(i) + 0.5) * PI / 8.0).sin_cos();
+            points.push([r * c, r * s, z]);
+            let at = [r, z];
+            want.push(
+                side(at, [0.0, 0.0], [6.0, 0.0])
+                    .min(side(at, [6.0, 0.0], [2.0, 4.0]))
+                    .min(side(at, [2.0, 4.0], [0.0, 4.0])),
+            );
+        }
+    }
+    let got = b.surface_distances(&order, &points, 0.0).unwrap();
+    for ((p, n), want) in points.iter().zip(&got).zip(&want) {
+        let (d, _) = n.unwrap();
+        assert!(
+            (d - want).abs() < 1e-8 * want.max(1.0),
+            "{p:?}: {d}, not {want}"
+        );
+    }
+}
+
 /// `material_at_points` along a line at mid height through a cylinder of radius 6 from z = 0 to 4,
 /// in steps of 0.25: inside where |x| < 6, untold on the wall. The same with each point's own
 /// distance to the surface given as clear of faces, where most take their neighbour's side. That

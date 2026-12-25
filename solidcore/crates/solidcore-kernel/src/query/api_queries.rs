@@ -2067,6 +2067,78 @@ struct NearFace {
     /// Boxes that hold its edges, piece by piece, for a face on a plane that is no rectangle
     /// ([`edge_pieces`]).
     edges: Option<Vec<Extent3d>>,
+    /// The ring round an axis it lies in, for a rectangle of a cylinder or a cone.
+    band: Option<Band>,
+}
+
+impl NearFace {
+    /// A distance no point a solve on the face can answer is nearer to `point` than: to its box,
+    /// or to its band, whose section holds it where the box's corners stand clear of a round face.
+    fn at_least(&self, point: Point3) -> f64 {
+        let to_box = self
+            .held
+            .as_ref()
+            .map_or(0.0, |x| Extent3d::from_point(point).min_distance(x));
+        to_box.max(self.band.as_ref().map_or(0.0, |b| b.at_least(point)))
+    }
+}
+
+/// The ring a piece of a cylinder or a cone sweeps round its axis: the segment `ends` of
+/// (radius, height) turned about it, and `tolerance` for what lies off the surface.
+struct Band {
+    origin: Point3,
+    axis: Vec3,
+    ends: [cad_values::Vec2; 2],
+    tolerance: f64,
+}
+
+impl Band {
+    /// The band of `rectangle` of `surface`; `None` for another surface, and for a rectangle that
+    /// reaches over a cone's apex.
+    fn of(
+        k: &Kernel,
+        surface: &Surface,
+        rectangle: &Extent2d,
+        tolerance: f64,
+    ) -> Result<Option<Self>> {
+        use crate::surface::implicit::{AnalyticSupport, Implicit};
+        let support = AnalyticSupport::of(surface).map(|s| s.implicit());
+        let Some(Implicit::Cone {
+            origin,
+            axis,
+            radius,
+            tan_angle,
+        }) = support
+        else {
+            return Ok(None);
+        };
+        let (lo, hi) = (rectangle.min(), rectangle.max());
+        let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+        for uv in [lo, hi, Point2::new(lo.x, hi.y), Point2::new(hi.x, lo.y)] {
+            let height = (surface.evaluate_point(k, uv)? - origin).dot(axis);
+            low = low.min(height);
+            high = high.max(height);
+        }
+        let end = |height: f64| cad_values::Vec2::new(radius + tan_angle * height, height);
+        let ends = [end(low), end(high)];
+        Ok(ends.iter().all(|e| e.x >= 0.0).then_some(Self {
+            origin,
+            axis,
+            ends,
+            tolerance,
+        }))
+    }
+
+    /// The distance from `point` to the ring, less the tolerance: in the half plane through
+    /// `point` and the axis, to the segment.
+    fn at_least(&self, point: Point3) -> f64 {
+        let off = point - self.origin;
+        let height = off.dot(self.axis);
+        let radius = (off - self.axis * height).length();
+        let at = cad_values::Vec2::new(radius, height);
+        let [a, b] = self.ends;
+        (cad_geom::polyline::point_segment_distance(at, a, b) - self.tolerance).max(0.0)
+    }
 }
 
 /// Where the points of [`nearest_face_distances`] have got to.
@@ -2233,8 +2305,7 @@ type Nearest = Option<(f64, usize, Foot)>;
 /// The distance from each of `points` to the nearest of `faces` as it is trimmed, at most `slack`
 /// more than the least distance [`face_closest_point_in_shape`] measures to any of them. `None`
 /// for a point whose nearest face is not known: no face answers, or one that gives no answer (its
-/// shape or the solve fails) has a box nearer than the least distance found, so it may be the
-/// nearest. With each distance comes the point's side of the B-rep, where its nearest face tells
+/// shape or the solve fails) may be nearer than the least distance found. With each distance comes the point's side of the B-rep, where its nearest face tells
 /// it and `slack` is at most the zone tolerance. A cancellation fails the whole call.
 ///
 /// Not upstream. For many points, given so that neighbours follow each other (a face's samples):
@@ -2244,6 +2315,8 @@ type Nearest = Option<(f64, usize, Foot)>;
 /// nearer than the least distance found so far by more than `slack`, nearest box first. The box
 /// holds everything a solve on the face can answer: the whole face ([`whole_face_box`]) grown by
 /// the widest tolerance of its edges and vertices, whose curves and points the solve reads too.
+/// So does the ring a rectangle of a cylinder or a cone sweeps round its axis, which is nearer to
+/// the face than the box's corners.
 /// So the faces left out hold nothing nearer by more than `slack`, and a point on a face takes no
 /// solve over a whole face at all. [`faces_closest_distances_within`] solves on every face within
 /// its reach.
@@ -2288,7 +2361,8 @@ pub fn nearest_face_distances(
             (Some(loose), Some(held)) => held.is_contained_by(loose, past),
             _ => false,
         };
-        let held = match (held, probe(widest_tolerance(brep, face))?) {
+        let widest = probe(widest_tolerance(brep, face))?;
+        let held = match (held, widest) {
             (Some(mut held), Some(tol)) => {
                 held.expand_absolute(tol);
                 Some(held)
@@ -2296,6 +2370,15 @@ pub fn nearest_face_distances(
             _ => None,
         };
         let rectangle = trim.filter(|t| t.rectangular).map(|t| t.uv_domain);
+        let surface = probe(crate::topology::face::p2::surface(brep, face))?.flatten();
+        let band = match (surface, &rectangle, widest) {
+            (Some(surface), Some(rectangle), Some(tol)) => {
+                // (the solve reads a point within the zone tolerance of the face as on it)
+                let tol = tol.max(crate::geom::tol::ZONE_TOL_3D);
+                probe(Band::of(k, surface, rectangle, tol))?.flatten()
+            }
+            _ => None,
+        };
         near.push(NearFace {
             face,
             shape: probe(made)?,
@@ -2307,6 +2390,7 @@ pub fn nearest_face_distances(
                 Some(_) => None,
                 None => probe(edge_pieces(k, brep, face))?.flatten(),
             },
+            band,
         });
     }
     let query = qbrep::BrepQuery::of_brep(brep);
@@ -2357,15 +2441,11 @@ pub fn nearest_face_distances(
                 best = Some((d, last, Foot::Face(uv)));
             }
         }
-        let at_box = Extent3d::from_point(p);
-        let to_box = |at: usize| {
-            let held = near.get(at).and_then(|n| n.held.as_ref());
-            held.map_or(0.0, |x| at_box.min_distance(x))
-        };
+        let to_face = |at: usize| near.get(at).map_or(0.0, |n| n.at_least(p));
         let least = |best: Nearest| best.map_or(f64::INFINITY, |(d, _, _)| d);
-        // The least distance to the box of a face that gave no answer.
+        // The least a face that gave no answer can be from the point.
         let mut unanswered = f64::INFINITY;
-        // (nothing is nearer than 0: a point on the first face looks at no box)
+        // (nothing is nearer than 0: a point on the first face looks at no other)
         if least(best) > slack {
             let mut ask = |at: usize, gap: f64, best: &mut Nearest| -> Result<()> {
                 let known = Some(least(*best)).filter(|d| d.is_finite());
@@ -2376,13 +2456,13 @@ pub fn nearest_face_distances(
                 }
                 Ok(())
             };
-            let gap = to_box(last);
+            let gap = to_face(last);
             if gap < least(best) - slack {
                 ask(last, gap, &mut best)?;
             }
             let mut rest: Vec<(f64, usize)> = (0..near.len())
                 .filter(|at| *at != last)
-                .map(|at| (to_box(at), at))
+                .map(|at| (to_face(at), at))
                 .filter(|(gap, _)| *gap < least(best) - slack)
                 .collect();
             rest.sort_by(|a, b| a.0.total_cmp(&b.0));
