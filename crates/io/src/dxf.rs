@@ -109,6 +109,26 @@ pub(crate) fn units_scale(p: &[(i32, String)]) -> f64 {
     i.and_then(|i| p.get(i + 1)).and_then(|(_, v)| v.parse::<i32>().ok()).and_then(insunits_mm).unwrap_or(1.0)
 }
 
+/// The note for a drawing whose header gives `$INSUNITS` as a code the DXF reference does not list
+/// (or as no number): [`read_dxf`] reads those lengths as millimetres, and this says so. A missing
+/// `$INSUNITS` and every listed code, 0 (unitless) included, have no note.
+pub fn dxf_unit_note(text: &str) -> Option<String> {
+    let parsed = ParsedDxf::read(text).ok()?;
+    let p = &parsed.pairs;
+    let i = p.iter().position(|(c, v)| *c == 9 && v == "$INSUNITS")?;
+    // The value is group code 70; a header variable cut short has the next pair here instead, and
+    // that pair's text is no unit.
+    let (code, value) = p.get(i + 1)?;
+    if *code != 70 {
+        return None;
+    }
+    if value.parse::<i32>().ok().and_then(insunits_mm).is_some() {
+        return None;
+    }
+    let shown: String = value.chars().filter(|c| !c.is_control()).take(20).collect();
+    Some(format!("$INSUNITS {shown} is not a unit the DXF reference lists, so lengths are read as 1 mm per unit"))
+}
+
 #[derive(Default)]
 struct Ent {
     kind: String,
@@ -2356,6 +2376,31 @@ mod tests {
         }
         let duplicate = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n1\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n";
         assert!(read_dxf_file(duplicate).unwrap_err().to_string().contains("duplicate"));
+    }
+
+    #[test]
+    fn a_unit_code_the_reference_does_not_list_is_noted_and_read_as_before() {
+        let line = "0\nLINE\n10\n0\n20\n0\n11\n2\n21\n0\n";
+        let file = |header: &str| format!("0\nSECTION\n2\nHEADER\n{header}0\nENDSEC\n0\nSECTION\n2\nENTITIES\n{line}0\nENDSEC\n0\nEOF\n");
+        let units = |code: &str| file(&format!("9\n$INSUNITS\n70\n{code}\n"));
+        // What the import reads for a code it does not list is what it always read: millimetres.
+        let plain = read_dxf(&file("")).unwrap();
+        for code in ["25", "-1", "1.0", "nan", "32768", "x"] {
+            assert_eq!(read_dxf(&units(code)).unwrap(), plain, "{code}");
+            let note = format!("$INSUNITS {code} is not a unit the DXF reference lists, so lengths are read as 1 mm per unit");
+            assert_eq!(dxf_unit_note(&units(code)), Some(note), "{code}");
+        }
+        // Listed codes, and a header with no unit, say nothing; inches are still 25.4 mm.
+        for code in ["0", "1", "4", "6", "24"] {
+            assert_eq!(dxf_unit_note(&units(code)), None, "{code}");
+        }
+        assert_eq!(dxf_unit_note(&file("")), None);
+        assert_eq!(read_dxf(&units("1")).unwrap(), vec![Geom2::Line(Vec2::ZERO, Vec2::new(50.8, 0.0))]);
+        // A long value is shown short; text that is no DXF has no note.
+        let long = dxf_unit_note(&units(&"7".repeat(60))).unwrap();
+        assert!(long.len() < 120, "{long}");
+        assert_eq!(dxf_unit_note("not a drawing"), None);
+        assert_eq!(dxf_unit_note(""), None);
     }
 
     #[test]
