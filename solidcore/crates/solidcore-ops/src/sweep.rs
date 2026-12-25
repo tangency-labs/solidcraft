@@ -5180,6 +5180,59 @@ mod tests {
         }
     }
 
+    /// solidcraft#33592: a turned ring whose bore is a spline of degree 11, past the degree the
+    /// side test's spans take, shells closed at 0.3 drawn on either side of the axis. The bore
+    /// is the Bezier with the controls `x_i = 2 + 0.3 sin(1.3 i)`, `z_i = -3 + 6 i / 11` (`x`
+    /// from 1.95 to 2.30, curvature under 1, so its offset by 0.3 has no fold), the outer wall
+    /// at radius 5, the ends at z = -3 and 3; drawn on the side of -x, the profile is the same
+    /// mirrored. Its side is read from its control points; the shell was refused. The volume is
+    /// that of the ring, `pi` times the integral over z of `5^2 - b(z)^2`, less the cavity's,
+    /// the same with the radius 4.7, the ends at -2.7 and 2.7 and the bore moved 0.3 along its
+    /// normal, each by Simpson's rule: 393.350296916 - 283.306736326. The cavity's bore is a
+    /// net within the body's tolerance of the exact offset, so the volume is right to that
+    /// tolerance times its area (under 100).
+    #[test]
+    fn a_ring_with_a_bore_of_degree_eleven_shells_closed_on_either_side_of_the_axis() {
+        let line = |start: [f64; 3], end: [f64; 3]| Curve::Line { start, end };
+        for side in [1.0, -1.0] {
+            let points = (0..12)
+                .map(|i| {
+                    let i = f64::from(i);
+                    [
+                        side * (2.0 + 0.3 * (1.3 * i).sin()),
+                        0.0,
+                        -3.0 + 6.0 * i / 11.0,
+                        1.0,
+                    ]
+                })
+                .collect::<Vec<_>>();
+            let (low, high) = (points[0], points[11]);
+            let profile = [
+                Curve::Nurbs {
+                    degree: 11,
+                    points,
+                    knots: [[0.0; 12], [1.0; 12]].concat(),
+                },
+                line([high[0], 0.0, 3.0], [side * 5.0, 0.0, 3.0]),
+                line([side * 5.0, 0.0, 3.0], [side * 5.0, 0.0, -3.0]),
+                line([side * 5.0, 0.0, -3.0], [low[0], 0.0, -3.0]),
+            ];
+            let ring = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap();
+            let order = ring.to_record().unwrap().1;
+            crate::offset::shell(&ring, &order, &[], -0.3)
+                .unwrap_or_else(|e| panic!("side {side}: {e}"));
+            let report = ring.check(crate::CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "side {side}: {report}");
+            let made = ring.volume(1.0e-6).unwrap();
+            let allowed = 100.0 * ring.lock().tolerance();
+            let want = 393.350_296_916 - 283.306_736_326;
+            assert!(
+                (made - want).abs() <= allowed,
+                "side {side}: {made}, not {want}"
+            );
+        }
+    }
+
     /// solidcraft#33592: a band revolved from a spline beside the axis thickens along its own
     /// normals. The volume is that of `S + s N`, `s` from 0 to the thickness: `2 pi` times the
     /// integral over the profile and `s` of `(r + s n_r) l (1 - s k)`, with `r` the distance from
