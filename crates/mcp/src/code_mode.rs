@@ -393,28 +393,38 @@ fn is_pure_read(id: &str) -> bool {
     solidcraft_engine::find_command(id).is_some_and(|spec| !spec.undoable && spec.effect == solidcraft_engine::plugin::Effect::Read)
 }
 
-/// `run_script {source, dry_run?, rollback?, deltas?, report?, allow_invalid?}`.
+/// Whether a step's row says something to look at: it left the design invalid, its delta has a
+/// problem or a warning or could not be measured, or its expectation did not hold.
+fn needs_a_look(row: &Value) -> bool {
+    let delta = &row["delta"];
+    delta["valid"] == false || ["problems", "warnings", "unavailable"].iter().any(|k| !delta[*k].is_null()) || row["expectation"]["ok"] == false
+}
+
+/// `run_script {source, dry_run?, rollback?, steps?, deltas?, report?, allow_invalid?}`.
 pub(crate) fn run_script(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx: &CallContext) -> Value {
     let Some(source) = a.get("source").and_then(Value::as_str) else {
         return text_result(&json!("run_script: `source` is required: the TypeScript, as text"), true, opts);
     };
-    let read = || -> Result<(bool, bool, bool, bool, bool), String> {
+    let read = || -> Result<(bool, bool, bool, bool, bool, bool), String> {
         Ok((
             flag(a, "dry_run", false)?,
             flag(a, "rollback", true)?,
+            flag(a, "steps", true)?,
             flag(a, "deltas", true)?,
             flag(a, "report", false)?,
             flag(a, "allow_invalid", false)?,
         ))
     };
-    let (dry_run, rollback, deltas, report, allow_invalid) = match read() {
+    let (dry_run, rollback, list_steps, deltas, report, allow_invalid) = match read() {
         Ok(f) => f,
         Err(e) => return text_result(&json!(e), true, opts),
     };
-    if let Some(k) = a.keys().find(|k| !["source", "dry_run", "rollback", "deltas", "report", "allow_invalid", "document"].contains(&k.as_str())) {
+    if let Some(k) =
+        a.keys().find(|k| !["source", "dry_run", "rollback", "steps", "deltas", "report", "allow_invalid", "document"].contains(&k.as_str()))
+    {
         let k: String = k.chars().take(64).collect();
         return text_result(
-            &json!(format!("run_script: unknown argument `{k}`; it takes source, dry_run, rollback, deltas, report, allow_invalid")),
+            &json!(format!("run_script: unknown argument `{k}`; it takes source, dry_run, rollback, steps, deltas, report, allow_invalid")),
             true,
             opts,
         );
@@ -428,6 +438,10 @@ pub(crate) fn run_script(b: &mut dyn Backend, a: &Map<String, Value>, opts: Opti
     let commands = steps.ran.len().saturating_sub(steps.reads);
     let rollback_steps = steps.ran.iter().filter(|id| !is_pure_read(id)).count();
     let needs_rollback = rollback_steps > 0 || steps.attempted_write;
+    if !list_steps {
+        // The steps were checked all the same; `commands` counts them.
+        steps.rows.retain(needs_a_look);
+    }
     let mut reply = json!({"ok": result.is_ok(), "steps": steps.rows, "commands": commands, "reads": steps.reads});
     match &result {
         Ok(outcome) => {
@@ -474,5 +488,5 @@ commands, its own maths, loops and checks, in one call. Commands are functions t
 height: 8})`; a failure throws (`e.error.message`). Checked steps: `solid.extrude({...}, {expect: {bodies: 1, volume_mm3: 48000}})`, \
 `expect({...})` anywhere, `check(ok, \"what\")`. The run stops at the first wrong step (uncaught error, failed expectation, a step \
 that leaves a feature failing), names its line in `error` and `failed_step`, and rolls the design back. The reply lists each step's \
-line and delta, `value` (last expression) and `output` (console.log). `dry_run: true` measures, then puts the design back. Guide and \
+line and delta (`steps: false`: only steps with a problem or warning), `value` (last expression) and `output` (console.log). `dry_run: true` measures, then puts the design back. Guide and \
 examples: skill_reference {skill: \"solidcraft-modeling\", file: \"code-mode.md\"}; typed signatures: engine.script_types.";
