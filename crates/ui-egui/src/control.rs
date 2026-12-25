@@ -347,6 +347,7 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
             | "browser.collapse_all"
             | "select.mode"
             | "select.dimensions_on_click"
+            | "select.click_adds"
     ) && !fit_id.starts_with("settings.");
     // History changes and session swaps can return to the first-body fitting window.
     let history_may_fit = app.session.undo.len() <= 2

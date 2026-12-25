@@ -435,6 +435,29 @@ mod tests {
         }
     }
 
+    /// #29725 review: an open sketch hides the selection menu while Add mode still decides what a
+    /// click there does, so the command (command search, or a key) switches it and says so; the
+    /// sketch, its picks and the undo steps stay as they were.
+    #[test]
+    fn add_mode_switches_during_a_sketch() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "en".into();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, 0], [30, 0], [30, 20]]})).unwrap();
+        h.frames(2);
+        assert!(crate::scenario::rect_of("nav:slot:selection_mode").is_none(), "a sketch hides the selection menu");
+        let before = (h.app.session.active_sketch, h.app.session.undo.len(), h.app.session.doc.to_json());
+        for on in [true, false] {
+            h.call("ui.start", json!({"command": "select.click_adds"}));
+            h.frames(2);
+            assert_eq!(h.app.preferences.selection_click_adds, on);
+            let status = h.app.status.as_ref().map(|(text, _, error)| (text.clone(), *error));
+            let text = if on { "A plain click adds to the selection (Esc clears it)" } else { "A plain click replaces the selection" };
+            assert_eq!(status, Some((text.to_owned(), false)));
+            assert_eq!((h.app.session.active_sketch, h.app.session.undo.len(), h.app.session.doc.to_json()), before, "{on}");
+        }
+    }
+
     #[test]
     fn default_slots_and_canvas_availability_preserve_navigation() {
         crate::navigation_slots::install();

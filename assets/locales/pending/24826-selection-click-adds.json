@@ -1,26 +1,42 @@
 {
   "en": {
-    "prefs.selection_click_adds": "A plain click adds to the selection (Esc clears it)"
+    "cmd.select_click_adds": "Click Adds to Selection",
+    "prefs.selection_click_adds": "A plain click adds to the selection (Esc clears it)",
+    "select.click_adds_off": "A plain click replaces the selection"
   },
   "ar": {
-    "prefs.selection_click_adds": "النقرة العادية تضيف إلى التحديد (Esc يمسحه)"
+    "cmd.select_click_adds": "النقر يضيف إلى التحديد",
+    "prefs.selection_click_adds": "النقرة العادية تضيف إلى التحديد (Esc يمسحه)",
+    "select.click_adds_off": "النقرة العادية تستبدل التحديد"
   },
   "de": {
-    "prefs.selection_click_adds": "Ein einfacher Klick fügt zur Auswahl hinzu (Esc leert sie)"
+    "cmd.select_click_adds": "Klick fügt zur Auswahl hinzu",
+    "prefs.selection_click_adds": "Ein einfacher Klick fügt zur Auswahl hinzu (Esc leert sie)",
+    "select.click_adds_off": "Ein einfacher Klick ersetzt die Auswahl"
   },
   "he": {
-    "prefs.selection_click_adds": "לחיצה רגילה מוסיפה לבחירה (Esc מנקה אותה)"
+    "cmd.select_click_adds": "לחיצה מוסיפה לבחירה",
+    "prefs.selection_click_adds": "לחיצה רגילה מוסיפה לבחירה (Esc מנקה אותה)",
+    "select.click_adds_off": "לחיצה רגילה מחליפה את הבחירה"
   },
   "ja": {
-    "prefs.selection_click_adds": "通常のクリックで選択に追加 (Esc で解除)"
+    "cmd.select_click_adds": "クリックで選択に追加",
+    "prefs.selection_click_adds": "通常のクリックで選択に追加 (Esc で解除)",
+    "select.click_adds_off": "通常のクリックで選択を置き換え"
   },
   "ko": {
-    "prefs.selection_click_adds": "일반 클릭으로 선택에 추가 (Esc로 해제)"
+    "cmd.select_click_adds": "클릭으로 선택에 추가",
+    "prefs.selection_click_adds": "일반 클릭으로 선택에 추가 (Esc로 해제)",
+    "select.click_adds_off": "일반 클릭으로 선택을 바꿈"
   },
   "vi": {
-    "prefs.selection_click_adds": "Nhấp thường sẽ thêm vào vùng chọn (Esc để xóa)"
+    "cmd.select_click_adds": "Nhấp để thêm vào vùng chọn",
+    "prefs.selection_click_adds": "Nhấp thường sẽ thêm vào vùng chọn (Esc để xóa)",
+    "select.click_adds_off": "Nhấp thường sẽ thay thế vùng chọn"
   },
   "zh": {
-    "prefs.selection_click_adds": "普通单击添加到选择集（Esc 清除）"
+    "cmd.select_click_adds": "单击添加到选择集",
+    "prefs.selection_click_adds": "普通单击添加到选择集（Esc 清除）",
+    "select.click_adds_off": "普通单击替换选择集"
   }
 }

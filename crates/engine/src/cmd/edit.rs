@@ -24,7 +24,7 @@ use crate::schema::edit::{
     TimelineReordered, TimelineReorderedMany, TimelineRollToParams, TimelineRollbackParams, TimelineStepParams, TimelineSuppressParams,
     TimelineSuppressResult, TimelineUngroupParams, TimelineUngrouped,
 };
-use crate::schema::edit::{DimensionsOnClick, DimensionsOnClickParams};
+use crate::schema::edit::{ClickAdds, ClickAddsParams, DimensionsOnClick, DimensionsOnClickParams};
 use crate::schema::select::{
     EdgeConvexity, EdgeLoopParams, EdgeLoopResult, ParallelEdgesParams, PartialPick, SameLookParams, SelectAllParams, SelectClearParams,
     SelectClearResult, SelectFilterParams, SelectFilterResult, SelectInvertParams, SelectItem, SelectMode, SelectSetParams, SelectSetResult,
@@ -359,6 +359,16 @@ pub static COMMANDS: &[CommandSpec] = &[
          the face's whole body, the feature that made it, the innermost placement or the top-level component holding it, or \
          sketch geometry only. A window setting: the design is untouched",
     ),
+    CommandSpec::new("select.click_adds", "Click Adds to Selection", crate::checked!("select.click_adds", click_adds))
+        .icon("select")
+        .noundo()
+        .doc_only()
+        .contract(&CLICK_ADDS_CONTRACT)
+        .output(output_schema_for::<ClickAdds>)
+        .params(
+            "on?: bool (omitted: switch) → on?; Add mode: a plain click in the view adds to the selection, or takes off what is \
+             already in it (window setting, off by default)",
+        ),
     CommandSpec::new("select.dimensions_on_click", "Show Dimensions on Click", crate::checked!("select.dimensions_on_click", dimensions_on_click))
         .icon("select")
         .noundo()
@@ -412,6 +422,7 @@ const REORDER_MANY_CONTRACT: TypedContract<TimelineReorderManyParams> = TypedCon
 const REDEFINE_CONTRACT: TypedContract<TimelineRedefineParams> = TypedContract::new();
 const SELECT_MODE_CONTRACT: TypedContract<SelectModeParams> = TypedContract::new();
 const DIMENSIONS_ON_CLICK_CONTRACT: TypedContract<DimensionsOnClickParams> = TypedContract::new();
+const CLICK_ADDS_CONTRACT: TypedContract<ClickAddsParams> = TypedContract::new();
 const PLAY_CONTRACT: crate::schema::TypedContract<crate::schema::edit::TimelinePlayParams> = crate::schema::TypedContract::new();
 
 fn play(_s: &mut Session, p: &Value) -> Result<Value> {
@@ -3933,13 +3944,25 @@ fn select_mode(_s: &mut Session, p: &Value) -> Result<Value> {
 /// preference; the session and the design are not changed.
 fn dimensions_on_click(_s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "select.dimensions_on_click";
+    let request: DimensionsOnClickParams = window_setting(CMD, p)?;
+    reply(CMD, DimensionsOnClick { on: request.on, param_warnings: Vec::new() })
+}
+
+/// `select.click_adds`: check the request and echo it, as [`dimensions_on_click`] does.
+fn click_adds(_s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "select.click_adds";
+    let request: ClickAddsParams = window_setting(CMD, p)?;
+    reply(CMD, ClickAdds { on: request.on, param_warnings: Vec::new() })
+}
+
+/// The parameters of a command that only sets a preference of the window: an object, or nothing.
+fn window_setting<P: serde::de::DeserializeOwned>(cmd: &str, p: &Value) -> Result<P> {
     let p = match p {
         Value::Null => json!({}),
         Value::Object(_) => p.clone(),
-        _ => return Err(bad(CMD, "parameters must be an object")),
+        _ => return Err(bad(cmd, "parameters must be an object")),
     };
-    let request: DimensionsOnClickParams = serde_json::from_value(p).map_err(|e| bad(CMD, e.to_string()))?;
-    reply(CMD, DimensionsOnClick { on: request.on, param_warnings: Vec::new() })
+    serde_json::from_value(p).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// `select.mode`'s `mode`, with the handler's message for anything else.
