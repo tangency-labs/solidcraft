@@ -211,7 +211,7 @@ use crate::blend::fillet_corner::p3::FilletCorner;
 use crate::blend::fillet_custom_solver::ConstantRadiusAssistedFs;
 use crate::blend::fillet_solver::edge_section::edge_section;
 use crate::blend::fillet_solver::p1::{
-    FilletSolver, FilletSolverOps, FilletSolverType, FilletSurfaceGeneratorType,
+    FilletSolver, FilletSolverOps, FilletSolverType, FilletSurfaceGeneratorType, SeamDomain,
 };
 use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::p3::PointSolveOptions;
@@ -1531,33 +1531,23 @@ fn side_edge_guesses(
 
 /// The side edge parameters the search for a rail's end tries, in order. `defaults` are the
 /// radius-based guess and then the fixed fractions of the side edge; `corner_guess` is where the
-/// corner's section touches the side edge ([`corner_section_on_side_edge`]).
-///
-/// The section in the vertex's own plane ([`CornerContact::in_plane`]) is this round's at the
-/// corner, so its guess is tried first, and at the corner's own side edge (`at_corner`) it takes
-/// the radius-based guess's place. On a side edge further along a chain every default stays after
-/// it, so the radius-based guess, which looked for the end there before the corner's section did,
-/// is still tried.
-///
-/// A section the solve found off that plane can lie anywhere the two faces hold one: 11 mm along
-/// the edge from a chamfer of 0.15 (#37468), or at the far rim of a bored ball (#39297). There
-/// the side edge, a seam, ran from rim to rim, so the search from that guess found the far rim's
-/// blend and the rail ended on it. Such a guess is tried last, after the defaults, which start
-/// beside the corner and move away from it.
+/// corner's section touches the side edge ([`corner_section_on_side_edge`]), tried first. At the
+/// corner's own side edge (`at_corner`) it takes the radius-based guess's place, where it is the
+/// section in the vertex's own plane ([`CornerContact::in_plane`]). On a side edge further along a
+/// chain every default stays after it, so the radius-based guess, which looked for the end there
+/// before the corner's section did, is still tried; so does it after a section the solve found off
+/// that plane, which can lie anywhere along the edge (#37468: 11 mm from a chamfer of 0.15, and
+/// from no other guess was the end found).
 fn rail_end_guesses(
     corner_guess: Option<CornerGuess>,
     at_corner: bool,
     defaults: &[f64],
 ) -> impl Iterator<Item = f64> + '_ {
-    let (first, last) = match corner_guess {
-        Some(guess) if guess.in_plane => (Some(guess.t), None),
-        off_plane => (None, off_plane.map(|guess| guess.t)),
-    };
-    let skip = usize::from(at_corner && first.is_some());
-    first
+    let skip = usize::from(at_corner && corner_guess.is_some_and(|guess| guess.in_plane));
+    corner_guess
+        .map(|guess| guess.t)
         .into_iter()
         .chain(defaults.iter().skip(skip).copied())
-        .chain(last)
 }
 
 /// The rail's point of `tsect`, the section where geometry `g`'s rail `rail_index` ends, on the
@@ -1679,6 +1669,12 @@ pub(crate) fn corner_section_contact(
 /// faces hold elsewhere. `None` where `vertex` ends neither end of the solver's edge, or the
 /// section is not found.
 ///
+/// The section is solved with a closed face wrapped across its seam ([`SeamDomain::Wrapped`]).
+/// Where the side edge is a seam, the vertex lies on it, and the contact may lie just past it.
+/// Bounded at the seam, the solve found no section in the vertex's plane, let the plane move and
+/// answered with one the faces hold anywhere: on a bored ball the one at the bore's other rim, and
+/// the rail ended there (solidcraft#39297).
+///
 /// # Errors
 ///
 /// Those of the topology queries, the section, the evaluation and the drop.
@@ -1691,7 +1687,12 @@ fn corner_section_on_side_edge(
     side_edge: EdgeId,
     interval: &Extent1d,
 ) -> Result<Option<CornerGuess>> {
-    let Some(contact) = corner_section_contact(k, ops, target, vertex, rail_index)? else {
+    let saved = ops.solver().seam_domain;
+    ops.solver_mut().seam_domain = SeamDomain::Wrapped;
+    let contact = corner_section_contact(k, ops, target, vertex, rail_index);
+    // the solver's own flag back, whatever the solve did
+    ops.solver_mut().seam_domain = saved;
+    let Some(contact) = contact? else {
         return Ok(None);
     };
     let Some(side_curve) = edge::curve(target, side_edge)? else {
@@ -4749,8 +4750,6 @@ impl FilletBrep {
                 // its guess goes in front of the default ones, which all stay: the radius-based
                 // guess, which looked for the end there before, is still tried next. At the corner's
                 // own side edge it takes the radius-based guess's place.
-                // Where the vertex's own plane holds no section, the guess is another station's and is
-                // tried last (`rail_end_guesses`).
                 let corner_guess = corner_section_on_side_edge(
                     k,
                     solvers.solver_ops_mut(si)?,
@@ -7712,13 +7711,9 @@ mod tests {
         assert_eq!(at_corner.len(), 9);
         assert_eq!(at_corner[0], 0.7);
         assert_eq!(at_corner[1..], defaults[1..]);
-        // a section found off the vertex's own plane can lie anywhere: it comes after every default
-        for near in [false, true] {
-            let off_plane: Vec<f64> = rail_end_guesses(corner(false), near, &defaults).collect();
-            assert_eq!(off_plane.len(), 10);
-            assert_eq!(off_plane[..9], defaults);
-            assert_eq!(off_plane[9], 0.7);
-        }
+        // a section found off the vertex's own plane can lie anywhere: the radius-based guess stays
+        let off_plane: Vec<f64> = rail_end_guesses(corner(false), true, &defaults).collect();
+        assert_eq!(off_plane, chain);
         // without a corner guess the defaults are tried as they are, on either edge
         for edge in [false, true] {
             let none: Vec<f64> = rail_end_guesses(None, edge, &defaults).collect();

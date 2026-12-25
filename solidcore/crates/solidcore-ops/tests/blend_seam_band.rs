@@ -1470,13 +1470,13 @@ fn a_round_ending_beside_a_seam_sliver_equals_its_twin() {
     }
 }
 
-/// solidcraft#39297: a chamfer round the upper rim of an off-centre bore through a ball, the bore's
-/// seam ending on the rim at -90 degrees. The section at that vertex touches the bore's wall just
-/// past the seam, outside the wall's own parameter range, so the solve found none in the vertex's
-/// plane and moved off to one at the lower rim. The rail's end was looked for from there, along
-/// the bore's seam, which runs from rim to rim: it was found at the lower rim, the trace followed
-/// that rim to the end of the faces in ever smaller steps, and the chamfer was refused after
-/// minutes as not certified.
+/// solidcraft#39297: a chamfer round the upper rim of an off-centre bore through a ball. At the
+/// rim's vertex where the bore's seam ends, the section touches the bore's wall just past the seam,
+/// outside the wall's own parameter range. Bounded there, the solve found none in the vertex's plane
+/// and moved off to one at the lower rim. The rail's end was looked for from there, along the
+/// bore's seam, which runs from rim to rim: it was found at the lower rim, the trace followed that
+/// rim to the end of the faces in ever smaller steps, and the chamfer was refused after minutes as
+/// not certified. The section is now solved across the seam.
 ///
 /// The volumes are integrated apart from the kernel. At each angle about the bore the ball of
 /// radius `r` that touches the bore's wall and the ball's skin from inside has `r = d tan(a / 2)`,
