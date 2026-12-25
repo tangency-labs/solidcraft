@@ -140,9 +140,11 @@ impl Draft {
 
     /// Whether the picks are one outline of part of a cylinder (a fillet's quarter round), which
     /// has no size alone: past its ends it waits for a second line to measure to (#27328). Beside
-    /// it, where it shows its own length (#23177), a preview shows instead.
+    /// it, where it shows its own length (#23177), a preview shows instead. So is a lone ellipse a
+    /// tilted circle makes, picked for its centre (#33120).
     fn waits_for_second(&self) -> bool {
-        !self.overall && self.preview.is_none() && matches!(self.picks.as_slice(), [one] if one.is_part_of_cylinder())
+        let waits = |one: &Picked| one.is_part_of_cylinder() || matches!(one.shape, Shape::Ellipse(_));
+        !self.overall && self.preview.is_none() && matches!(self.picks.as_slice(), [one] if waits(one))
     }
 
     /// Asks for the body's overall size (or the edge's own length) when [`Draft::offers_overall`].
@@ -195,6 +197,39 @@ fn measured_round(app: &SolveApp, view: u64, picked: &Picked) -> Option<Shape> {
     let params = json!({"view": ids::encode(view), "kind": {"radial": {"edge": picked.edge()}}});
     app.session.scratch().execute(COMMAND, &params).ok()?;
     stroke_centre(&picked.stroke).map(Shape::Round)
+}
+
+/// A circle the view shows as an ellipse (a tilted circle's edge, #33120) is picked all the same
+/// where the engine finds its centre: it pairs with a line or a circle by that centre, though it has
+/// no radius in this view to measure alone ([`Shape::Ellipse`]). Its centre on paper only tells which
+/// way a dimension between two centres runs, and is exact only for a closed stroke (the middle of
+/// its bounds); an arc of the ellipse, drawn where hidden lines cut it, has no centre that three of
+/// its points give, so none is read and such a pair measures aligned.
+fn centre_round(app: &SolveApp, picked: &Picked) -> Option<Shape> {
+    if !picked.has_centre(app) {
+        return None;
+    }
+    let (first, last) = (picked.stroke.first()?.point_at(0.0), picked.stroke.last()?.point_at(1.0));
+    if first.dist(last) > 1e-6 {
+        return Some(Shape::Ellipse(None));
+    }
+    let points = picked.stroke.iter().flat_map(|seg| (0..=24).map(|i| seg.point_at(f64::from(i) / 24.0)));
+    let (lo, hi) = points.fold((first, first), |(lo, hi), p| (Vec2::new(lo.x.min(p.x), lo.y.min(p.y)), Vec2::new(hi.x.max(p.x), hi.y.max(p.y))));
+    Some(Shape::Ellipse(Some((lo + hi) * 0.5)))
+}
+
+/// Whether a shape has a centre to pair by ([`Picked::has_centre`] asks the engine).
+fn is_round(shape: Shape) -> bool {
+    matches!(shape, Shape::Round(_) | Shape::Ellipse(_))
+}
+
+/// Its centre on paper, where the shape reads one.
+fn paper_centre(shape: Shape) -> Option<Vec2> {
+    match shape {
+        Shape::Round(centre) => Some(centre),
+        Shape::Ellipse(centre) => centre,
+        _ => None,
+    }
 }
 
 /// The centre on paper of the circle through a stroke's start, a point in its middle and its end,
@@ -274,7 +309,7 @@ pub(crate) fn kind_for(app: &SolveApp, view: u64, picks: &[Picked], at: Vec2) ->
         [one] => match one.on_view() {
             Shape::Straight([a, b]) => json!({"length": {"edge": one.edge(), "direction": axis_name(linear_axis(a, b, at))}}),
             Shape::Round(_) => json!({"radial": {"edge": one.edge()}}),
-            Shape::Other => return None,
+            Shape::Ellipse(_) | Shape::Other => return None,
         },
         [first, second] => match (first.on_view(), second.on_view()) {
             (Shape::Straight(a), Shape::Straight(b)) => match smaller_angle(a, b) {
@@ -288,14 +323,18 @@ pub(crate) fn kind_for(app: &SolveApp, view: u64, picks: &[Picked], at: Vec2) ->
                     json!({"linear": {"a": first.end(app, view)?, "b": second.end(app, view)?, "direction": across(dir)}})
                 }
             },
-            (Shape::Straight([p, q]), Shape::Round(_)) if second.has_centre(app) => {
+            (Shape::Straight([p, q]), Shape::Round(_) | Shape::Ellipse(_)) if second.has_centre(app) => {
                 json!({"linear": {"a": second.centre(), "b": first.end(app, view)?, "direction": across((q - p).normalized()?)}})
             }
-            (Shape::Round(_), Shape::Straight([p, q])) if first.has_centre(app) => {
+            (Shape::Round(_) | Shape::Ellipse(_), Shape::Straight([p, q])) if first.has_centre(app) => {
                 json!({"linear": {"a": first.centre(), "b": second.end(app, view)?, "direction": across((q - p).normalized()?)}})
             }
-            (Shape::Round(c), Shape::Round(d)) if first.has_centre(app) && second.has_centre(app) => {
-                json!({"linear": {"a": first.centre(), "b": second.centre(), "direction": axis_name(linear_axis(c, d, at))}})
+            (a, b) if is_round(a) && is_round(b) && first.has_centre(app) && second.has_centre(app) => {
+                let direction = match (paper_centre(a), paper_centre(b)) {
+                    (Some(c), Some(d)) => axis_name(linear_axis(c, d, at)),
+                    _ => "aligned",
+                };
+                json!({"linear": {"a": first.centre(), "b": second.centre(), "direction": direction}})
             }
             _ => return None,
         },
@@ -653,11 +692,13 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
             None
         };
         // A curve that is neither a line nor a circle on paper (a tilted circle, a spline) is
-        // picked as round when the engine measures its radius all the same ([`measured_round`]);
-        // otherwise the tool says it can't be dimensioned rather than pick it.
+        // picked as round when the engine measures its radius all the same ([`measured_round`]),
+        // or as an ellipse when the engine finds its centre ([`centre_round`]); otherwise the tool
+        // says it can't be dimensioned rather than pick it.
         let hit = match hit {
             Some((view, picked)) if picked.shape == Shape::Other && !picked.is_outline() => match measured_round(app, view, &picked) {
                 Some(shape) => Some((view, Picked { shape, ..picked })),
+                None if let Some(shape) = centre_round(app, &picked) => Some((view, Picked { shape, ..picked })),
                 None => {
                     app.set_status(tr!("ui.drawing_dimension_tool.curve"), true);
                     None
