@@ -6458,7 +6458,7 @@ mod tests {
                 let n = 20_000;
                 let speed = |s: &Seg2, i: i32| {
                     let d = s.derivative((f64::from(i) + 0.5) / f64::from(n));
-                    ((d.x * sin).powi(2) + d.y * d.y).sqrt() / f64::from(n)
+                    (d.x * d.x * sin * sin + d.y * d.y).sqrt() / f64::from(n)
                 };
                 length * segs.iter().map(|s| (0..n).map(|i| speed(s, i)).sum::<f64>()).sum::<f64>()
             };
