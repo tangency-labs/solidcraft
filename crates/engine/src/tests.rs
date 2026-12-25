@@ -2528,6 +2528,7 @@ mod draft_hair_hole_saved;
 mod drafted_off_xy_saved;
 mod ellipse_rim_chamfer_saved;
 mod elliptic_shell_far_out_saved;
+mod extend_curved_inside_corner_saved;
 mod extended_split_thicken_saved;
 mod fillet_cone_run_out_saved;
 mod fillet_ends_on_round_saved;

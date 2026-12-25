@@ -69,7 +69,8 @@
 //!
 //! Refused rather than built: edges between two faces, edges of holes, and a trimmed edge whose
 //! trim cannot grow, with solidcore's reason (an edge next to it carried along its tangent never
-//! meets the moved edge; the moved edge folds over itself, the distance past its radius of
+//! meets the moved edge, which also runs on past its ends, ends square to itself at a rounded
+//! corner or on a neighbour at an inside one; the moved edge folds over itself, the distance past its radius of
 //! curvature across the surface; the surface cannot be continued where the moved edge runs).
 //!
 //! A fourth mode, law, builds the extension from the picked edges themselves, not from the
@@ -92,7 +93,7 @@ use solidcore_record::brep::{self};
 use solidcraft_smlib::trim::{Continuation, Measure};
 
 use crate::body::Body;
-use crate::history::{Change, FaceOrigin, FaceProv};
+use crate::history::{Change, EdgeOrigin, FaceOrigin, FaceProv};
 use crate::native::{body_from_smlib_ordered, smlib_body_ordered, smlib_operand_ordered};
 use crate::surface_trim::TrimKeep;
 use crate::surfaces::{Parts, nearest_record_edge};
@@ -531,7 +532,8 @@ fn continued(
     let mut shells = Vec::new();
     // Each grown face may add edges of its own (a neighbour kept and a piece carried on beside
     // it); every edge the body had stays one edge, each side two faces shared shared again.
-    let mut added = 0usize;
+    // A neighbour the moved edge ran along to its other end is one fewer.
+    let mut edges_now = body.edge_count();
     let mut grew = Vec::new();
     for (faces, kept) in groups.iter().zip(rests) {
         let mut pieces = Vec::new();
@@ -549,7 +551,7 @@ fn continued(
                 })?,
                 None => one_face(&alone, &points, distance, mode, Measure::AtMiddle)?,
             };
-            added = added.saturating_add(longer.edge_count().saturating_sub(alone.edge_count()));
+            edges_now = (edges_now + longer.edge_count()).saturating_sub(alone.edge_count());
             pieces.push((longer.record().clone(), vec![record::from_face(0, f, Change::Modified)]));
             // The face's own edges it grew past, picked on it alone as `one_face` picked them. The
             // sewing below moves no face, so `longer` is the face as the result keeps it. Where
@@ -579,7 +581,7 @@ fn continued(
         let out = crate::surfaces::sheet_of(joined, false, &[body])?;
         // Each side running on free past a corner adds the one edge past that corner, besides
         // those a grown face adds of its own.
-        if (out.face_count(), out.edge_count()) != (body.face_count(), body.edge_count() + added + free.len()) {
+        if (out.face_count(), out.edge_count()) != (body.face_count(), edges_now + free.len()) {
             return Err(parted().into());
         }
         return Ok((out, grow.into_keys().collect(), free.iter().map(|(f, _, _)| *f).collect(), Vec::new(), grew));
@@ -598,7 +600,7 @@ fn continued(
             }
             crate::surfaces::sheet_of(joined, false, &[body])?
         };
-        if (out.face_count(), out.edge_count()) != (body.face_count(), body.edge_count() + added) {
+        if (out.face_count(), out.edge_count()) != (body.face_count(), edges_now) {
             return Err(parted().into());
         }
         return Ok((out, grow.into_keys().collect(), BTreeSet::new(), Vec::new(), grew));
@@ -1235,9 +1237,8 @@ fn runs_back_through_nothing(
     {
         return Ok(None);
     }
-    let edges: Vec<usize> = picked.iter().map(|(e, _)| *e).collect::<BTreeSet<_>>().into_iter().collect();
     let crosses = || -> Result<bool> {
-        for piece in extension_pieces(body, out, &edges)? {
+        for piece in extension_pieces(body, out, &old_borders(body, out, picked)?)? {
             if crosses_the_face(&piece, body)? {
                 return Ok(true);
             }
@@ -1245,6 +1246,27 @@ fn runs_back_through_nothing(
         Ok(false)
     };
     crossing_verdict(crosses(), halts)
+}
+
+/// The edges of one-face `body` between its face and what `out`, the face extended past its edges
+/// `picked`, adds to it: those edges, and beside one the side next to it where the extension has
+/// covered the corner between them (an inside corner, that side cut back: the corner is no longer
+/// on `out`'s outline).
+fn old_borders(body: &Body, out: &Body, picked: &[(usize, usize)]) -> Result<Vec<usize>> {
+    let r = body.record();
+    let outline: Vec<usize> = (0..out.edge_count()).collect();
+    let mut borders: BTreeSet<usize> = picked.iter().map(|(e, _)| *e).collect();
+    for &(e, f) in picked {
+        for (side, at) in next_to(r, f, e)? {
+            let v = r.vertices.get(at as usize).ok_or_else(|| failed("crossing", format!("no vertex {at}")))?;
+            let p = Vec3::new(v.point[0], v.point[1], v.point[2]);
+            let near = crate::distance::point_closest(p, out, crate::distance::Members::Edges(&outline))?;
+            if near.is_some_and(|d| d.distance > on_tolerance(out, body)) {
+                borders.insert(side);
+            }
+        }
+    }
+    Ok(borders.into_iter().collect())
 }
 
 /// Each face of a body of several that a distance extension grew ([`Grew`]), tested against
@@ -1347,7 +1369,7 @@ fn crosses_the_face(piece: &Body, body: &Body) -> Result<bool> {
             .edges
             .iter()
             .enumerate()
-            .filter(|(_, prov)| !prov.origins.iter().any(|o| matches!(o, crate::history::EdgeOrigin::Edge { .. })))
+            .filter(|(_, prov)| !prov.origins.iter().any(|o| matches!(o, EdgeOrigin::Edge { .. })))
             .map(|(i, _)| i)
             .collect();
         curve_points(&split, made.clone(), &mut points)?;
@@ -1580,8 +1602,9 @@ fn one_face(body: &Body, at: &[Vec3], distance: f64, mode: ExtendMode, measure: 
     let (sb, ob) = smlib_operand_ordered(body)?;
     let mut sheet = sb.tagged(0).map_err(|e| failed("tag", e))?;
     let mut notes = Vec::new();
-    for p in at {
-        let (next, note) = sheet.extend_sheet_measured([p.x, p.y, p.z], reach, distance, how, measure).map_err(|e| match e {
+    for (i, p) in at.iter().enumerate() {
+        let on = if i == 0 { *p } else { still_there(body, &sheet, ob.as_ref(), at.get(..i).unwrap_or_default(), *p)? };
+        let (next, note) = sheet.extend_sheet_measured([on.x, on.y, on.z], reach, distance, how, measure).map_err(|e| match e {
             // too far for the surface: the kernel's reason and the longest that works, kept
             // whole for a search for a length, worded where it is said ([`Refusal::error`])
             solidcraft_smlib::Error::ExtendTooFar { largest, why } => Refusal::TooFar { at: Some(*p), distance, why, largest },
@@ -1604,6 +1627,31 @@ fn one_face(body: &Body, at: &[Vec3], distance: f64, mode: ExtendMode, measure: 
         _ => None,
     };
     Ok((out.with_checked_history(history, &crate::record::counts(&[body])), notes))
+}
+
+/// Where to pick, on `now`, the edge of one-face `body` that `p` picks: `now` is `body`, its edges
+/// numbered as `order` says and tagged with that, with the edges picked ahead of it (at `ahead`)
+/// extended, which can cut an edge back at an inside corner. The middle of the edge of `now` that
+/// comes from it by its tag, however short, as by now the edge nearest `p` can be the one that cut
+/// it back, also where the picked edge still runs by `p`. `p` itself where the edge is one of those
+/// ahead (picked twice), or where the edges cannot be told apart by their tags. Refused where no
+/// edge comes from it.
+fn still_there(body: &Body, now: &solidcraft_smlib::Brep, order: Option<&solidcraft_smlib::history::Order>, ahead: &[Vec3], p: Vec3) -> Result<Vec3> {
+    let record = crate::native::brep_record(body)?;
+    // What cannot be picked here is left to the extension to say.
+    let (Ok(ahead), Ok(picked)) = (picked_edges(&record, body.size(), ahead), picked_edges(&record, body.size(), &[p])) else { return Ok(p) };
+    let Some((edge, _)) = picked.first().filter(|e| !ahead.contains(e)) else { return Ok(p) };
+    let raw = now.history().map_err(|e| failed("history", e))?;
+    let (now, now_order) = body_from_smlib_ordered(now)?;
+    let (Some(order), Some(now_order)) = (order, now_order) else { return Ok(p) };
+    let Ok(history) = raw.history(std::slice::from_ref(order), &now_order) else { return Ok(p) };
+    let from = EdgeOrigin::Edge { operand: 0, edge: *edge };
+    let left = history.edges.iter().position(|e| e.origins.contains(&from)).ok_or_else(|| {
+        KernelError::Invalid(format!(
+            "the edge at {p} is gone once the edges picked before it are extended: they run along it to its other end (leave it out, or extend it first)"
+        ))
+    })?;
+    edge_middle(now.record(), left)
 }
 
 /// solidcore-ops' note on the extension of the edge picked at `at`, as the adapter says it.
@@ -1731,7 +1779,9 @@ fn too_far(at: Option<Vec3>, distance: f64, why: ExtendRefusal, largest: Option<
             return KernelError::Invalid("not supported yet: extending this edge: the grown trim runs past the surface's continuation".into());
         }
         ExtendRefusal::CrossesOutline => {
-            return KernelError::Invalid("not supported yet: extending this edge: the grown trim crosses the face's own outline".into());
+            return KernelError::Invalid(
+                "not supported yet: extending this edge that far: the grown trim crosses the face's own outline (a shorter distance may not)".into(),
+            );
         }
         why => reason(why),
     };
@@ -1745,6 +1795,7 @@ fn reason(why: ExtendRefusal) -> &'static str {
         ExtendRefusal::LeavesSurface => "the moved edge's offset leaves the surface",
         ExtendRefusal::PastContinuation => "the grown trim runs past the surface's continuation",
         ExtendRefusal::CrossesOutline => "the grown trim crosses the face's own outline",
+        ExtendRefusal::NeverMeets => "a neighbouring side carried on along its tangent passes beside the moved edge",
         ExtendRefusal::PastPole => "it would run past a pole of its surface",
         ExtendRefusal::PastApex => "it would run past the apex of its cone",
         ExtendRefusal::OverATurn => "it would wrap round its surface past a full turn",
@@ -3099,6 +3150,22 @@ mod tests {
     use cad_geom::det::DetMath;
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, SQRT_2};
+
+    /// Both rims of a tube of radius 5 and height 10 extended by 2 at once, picked away from its seam:
+    /// each rim is a closed edge, still there once the other is extended. 14 high, 2π·5 round.
+    #[test]
+    fn both_rims_of_a_tube_extend_at_once() {
+        let circle = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 5.0, start: 0.0, sweep: 2.0 * PI }];
+        let tube = crate::extrude_sheet(&Plane::XY, &[circle], 0.0, 10.0).unwrap();
+        for at in [[10.0, 0.0], [0.0, 10.0]] {
+            let at = at.map(|z| Vec3::new(-5.0, 0.0, z));
+            for mode in [ExtendMode::Natural, ExtendMode::Tangent, ExtendMode::Curvature] {
+                let out =
+                    extend_surface(&tube, &at, &ExtendOptions { mode, limit: ExtendLimit::Distance(2.0), neighbours: true, angle: 0.0 }).unwrap();
+                assert!(rel(area(&out), 140.0 * PI) < 1e-7, "{mode:?}: {}", area(&out));
+            }
+        }
+    }
 
     /// The neighbouring piece's conversion for the join keeps its errors, as
     /// [`a_kernel_defect_joining_the_edges_is_internal`] keeps the join's: a kernel defect

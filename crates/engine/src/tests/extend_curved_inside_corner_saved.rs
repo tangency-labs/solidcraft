@@ -1,0 +1,37 @@
+use super::*;
+
+/// The area of body `name` as the design shows it.
+fn area(s: &mut Session, name: &str) -> f64 {
+    let m = run(s, "inspect.measure", json!({"bodies": [name]}));
+    m["bodies"][0]["area_mm2"].as_f64().unwrap()
+}
+
+/// `surface-extend-curved-inside-corner-0.69.2.sc`, saved by SolidCraft 0.69.2 (`solidcraft-cli run
+/// --save --allow-errors`): two sheets of the cylinder of radius 20 over x −10…10, so 40 asin(1/2)
+/// long a width. `Sharp`, z 10…30, has its lower side, between square corners, extended 2, which
+/// 0.69.2 built: 22 high. `Step` is cut with a step up from z = `Low` to 16 over half its width and
+/// has the step's side extended 2 down; with `Low` = 10 that side is at an inside corner, and
+/// 0.69.2 refused it (#37051). Opened, both show as saved; the rebuild leaves `Sharp` alone, extends
+/// the step to z = 14, says `Step` came out differently and keeps the saved one, and Undo shows it.
+#[test]
+fn a_step_0_69_2_could_not_extend_is_built_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-extend-curved-inside-corner-0.69.2.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let width = 40.0 * std::f64::consts::FRAC_PI_6;
+    let (sharp, saved, built) = (22.0 * width, 17.0 * width, 18.0 * width);
+    let grow = s.doc.find_feature("Grow step").unwrap().id;
+    let error = |s: &Session| s.model.results.iter().find(|r| r.id == grow).and_then(|r| r.error.clone());
+    assert!(error(&s).is_some_and(|e| e.contains("never meets the moved edge")), "{:?}", error(&s));
+    assert!(rel(area(&mut s, "Sharp"), sharp) < 1e-6);
+    assert!(rel(area(&mut s, "Step"), saved) < 1e-6);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(s.model.recomputed > 0, "the saved extensions are another build's: evaluated again");
+    assert!(said.contains("Step came out differently") && !said.contains("Sharp"), "{said}");
+    assert_eq!(error(&s), None);
+    assert!(rel(area(&mut s, "Step"), saved) < 1e-6, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(rel(area(&mut s, "Step"), built) < 1e-6, "{} vs {built}", area(&mut s, "Step"));
+    assert!(rel(area(&mut s, "Sharp"), sharp) < 1e-6);
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}
