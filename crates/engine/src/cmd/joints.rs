@@ -4780,20 +4780,21 @@ pub(super) fn shift_joints_of(s: &mut Session, occurrence: u64, world: Vec3, cmd
     if !live.iter().any(|j| anchored.contains(&j.a.occurrence) || anchored.contains(&j.b.occurrence))
         && let Some(first) = live.first()
     {
-        // Which of the two the solve held: the side itself, or the outermost held one above it.
-        let held = joints::solve(&s.doc, &s.model.state()).fixed;
-        let mut seed = node(&first.a);
-        if !held.contains(&first.a.occurrence) {
-            let above = |id: u64| s.doc.occurrences.iter().find(|o| o.id == id).and_then(|o| s.doc.occurrence_of(o.parent)).map(|o| o.id);
-            let mut seen = BTreeSet::from([first.a.occurrence]);
-            let mut at = above(first.a.occurrence);
-            while let Some(id) = at.filter(|id| seen.insert(*id)) {
-                if held.contains(&id) {
-                    seed = id;
+        // The one the solve held among the parts the joints join to that side: the side itself or
+        // the part it sits in. `fixed` has the grounded parts no joint reaches too.
+        let mut group = BTreeSet::from([first.a.occurrence]);
+        let mut open = vec![first.a.occurrence];
+        while let Some(at) = open.pop() {
+            for j in &live {
+                let (a, b) = (j.a.occurrence, j.b.occurrence);
+                let next = if a == at { b } else { a };
+                if (a == at || b == at) && group.insert(next) {
+                    open.push(next);
                 }
-                at = above(id);
             }
         }
+        let held = joints::solve(&s.doc, &s.model.state()).fixed.into_iter().find(|id| group.contains(id));
+        let seed = held.filter(|&id| id != first.a.occurrence).unwrap_or_else(|| node(&first.a));
         if seed == occurrence {
             return Ok(Vec::new());
         }
