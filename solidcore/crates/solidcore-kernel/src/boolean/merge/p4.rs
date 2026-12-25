@@ -4853,8 +4853,8 @@ fn editing_stages(
     // faces' classes, a copied face found on the wrong side is checked as with a closed loop.
     // A sector that the clear edges overruled (`overruled`) is such an edge: the loop stays open
     // and a failure keeps its name (`open_loop_failure`).
-    // The faces copied after one that was put elsewhere may then fit in no region (#40067), so an
-    // operation that fails is done again with the loop left open (`LateSteps`).
+    // The faces copied after one that was put elsewhere may then fit in no region (#40067), so a
+    // combine is done with the loop left open first (`LateSteps`).
     if settled
         && open_loop.is_none()
         && state.overruled.is_none()

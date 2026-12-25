@@ -124,8 +124,8 @@ void-space partition faces in void. That check is skipped while an intersection 
 unless the classification settled and no common edge that reads clearly speaks against a face's
 class: a box side a hair inside a bore's wall touches it in a line that ends inside the side, which
 counts as an open loop but parts nothing (#37598). A face put elsewhere beside such a loop can leave
-the faces copied after it without a region they fit in, so where the result is then refused the
-operation runs once more with the loop left open (`LateSteps`, below). A union and an intersection
+the faces copied after it without a region they fit in, so a combine is done with the loop left open
+first (`LateSteps`, below). A union and an intersection
 leave that failure to
 the radial-sector recovery in `solidcore-ops`; there, `boolean` and each pair of `union_all` not
 proved apart unite with that lookup from the start (`boolean_union_constrained`). The lookup only
@@ -141,12 +141,12 @@ a whole turn; the second use then goes in the other part, or the solid leaks out
 That rule, and the one that reads a curve at a domain's end against that end
 (`SurfaceIntersector::is_gap_open`, #35332), each let some booleans build and make others fail, and
 so does the check for a face's side beside an open loop (above) once it puts a face elsewhere. Where
-one of the three gave something else than there was without it (`LateSteps`, `kernel.rs`) and the boolean
-is then refused, the app does it once more without them. It does the same with the lens two cylinders
-crossing by a hair cut out of each other (`CylinderLenses`) and with a curve in doubt beside a contact
-(`DoubtfulCurves`): each choice that came into the boolean is made otherwise by itself. Where none of
-those results stands, the answer is the one with every shared run kept out if a curve was in doubt so,
-and the first otherwise, a refusal too (`settling_choices`, `session.rs` in `solidcore-ops`).
+one of the three makes a difference (`LateSteps`, `kernel.rs`), the app's combine is first done without
+them. It does the same with a curve in doubt beside a contact (`DoubtfulCurves`): it drops first what was
+dropped before there was a choice. Where that result does not stand, the combine is done again with every
+choice made, and then with each that came into it made otherwise by itself, the lens two cylinders
+crossing by a hair cut out of each other (`CylinderLenses`) too. Where none stands, the answer is the
+first, a refusal too (`settling_choices`, `session.rs` in `solidcore-ops`).
 
 Between steps 2 and 3, `mark_common` (`merge/p4.rs`) closes intersection loops that end at a common
 vertex used by one common edge (`close_intersection_loop`) and, with more than one such vertex,

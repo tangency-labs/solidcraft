@@ -49,8 +49,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
-    AddedCrossings, CancelToken, ContactReading, ContactReadings, Dip, DoubtfulCurves, HookTurns,
-    Kernel, KernelOptions, NodeEnds, UpstreamFixes,
+    AddedCrossings, CancelToken, ContactReading, ContactReadings, Dip, HookTurns, Kernel,
+    KernelOptions, NodeEnds, UpstreamFixes,
 };
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
@@ -238,11 +238,11 @@ fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
 }
 
 /// Whether this thread's operation is done in a way it was not before there was a choice
-/// ([`settling_choices`], [`ContactReadings::chose_otherwise`]). What it answers then may be valid and
+/// ([`settling_choices`], [`ContactReadings::choose_otherwise`]). What it answers then may be valid and
 /// still not what the operation makes, so a caller can ask more of it than of the answer there was
 /// before.
 pub fn done_again_another_way() -> bool {
-    CONTACTS.with(|c| c.borrow().chose_otherwise())
+    CONTACTS.with(|c| c.borrow().choose_otherwise())
 }
 
 /// `attempt`, an operation whose booleans may fail because an intersection took a narrow strip
@@ -342,13 +342,13 @@ fn settled<T>(
 /// ([`solidcore::kernel::DoubtfulCurves`], tangency-labs/solidcraft#39489). Each lets some booleans
 /// build and makes others fail that built before it.
 ///
-/// Where one of them came into it and the answer does not stand (`stands`), the operation is done again
-/// with each that did chosen otherwise, one at a time ([`ContactReadings::other_choices`]), and the
-/// first answer that stands is returned. Where none does, it is the one with every shared run kept out
-/// ([`DoubtfulCurves::SharedRuns`]) if a curve was in doubt so, and the first otherwise, a refusal too,
-/// with its own failure's words and code for [`take_failure_detail`] and [`take_failure_code`]: it is
-/// the answer there was before curves were chosen, which a caller may act on, and one that is right may
-/// not stand, where a bound of a face in it can't be proved.
+/// It is done first as before there was a choice ([`ContactReadings::choosing_as_before`]), so what built
+/// then builds the same, in the same time. Where that answer does not stand (`stands`) and a choice
+/// makes a difference in it, it is done again with every choice made, and then with each that came into
+/// it made otherwise, one at a time ([`ContactReadings::other_choices`]). The first answer that stands
+/// is returned. Where none does, it is the first of all, a refusal too, with its own failure's words and
+/// code for [`take_failure_detail`] and [`take_failure_code`]: a caller may act on it, and one that is
+/// right may not stand, where a bound of a face in it can't be proved.
 ///
 /// `attempt` is to settle all else in it, how contacts are read for one ([`settling_contacts`]).
 /// `stands` is asked only where a choice came into it. It is to be `true` for stopped work, which is
@@ -365,19 +365,23 @@ pub fn settling_choices<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -
         CODE.with(|c| c.set(code));
         answer
     };
-    let first = ContactReadings::default();
-    let mut kept = choosing(&first);
-    let others = first.other_choices();
-    if others.is_empty() || stands(&kept.0) {
+    let before = ContactReadings::choosing_as_before();
+    let kept = choosing(&before);
+    if (!before.chose_apart() && before.other_choices().is_empty()) || stands(&kept.0) {
         return put_back(kept);
     }
-    for other in others {
-        let made = choosing(&other);
+    let mut last = before;
+    if last.chose_apart() {
+        last = ContactReadings::default();
+        let made = choosing(&last);
         if stands(&made.0) {
             return put_back(made);
         }
-        if other.doubtful_curves() == DoubtfulCurves::SharedRuns {
-            kept = made;
+    }
+    for other in last.other_choices() {
+        let made = choosing(&other);
+        if stands(&made.0) {
+            return put_back(made);
         }
     }
     put_back(kept)
