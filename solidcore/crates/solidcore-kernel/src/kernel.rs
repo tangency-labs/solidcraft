@@ -467,6 +467,11 @@ pub struct Caches {
     /// each refit of a loose edge's trim at the edge's own tolerance raised it again. Elsewhere
     /// a trim is fitted once, as before. A [`Cell`] as [`Self::refit_raising_trims`].
     pub(crate) refit_loose_trims: Cell<bool>,
+    /// Not upstream (tangency-labs/solidcraft#38397): whether two UV trims that miss each other at
+    /// a vertex always meet at the vertex's UV point, their edges' tolerances raised for it, as
+    /// every release up to 0.70.0 did, and not at the end of one of them where that raises
+    /// nothing (`topology::face::p2::meet_at_an_end`). Set by [`Kernel::set_trims_meet_at_vertex`].
+    pub(crate) trims_meet_at_vertex: bool,
     /// Not upstream (#23441): whether two faces on one cone, torus or surface of revolution
     /// with a planar generator cover each other past their own sweeps
     /// (`surface::surface::p3::sweep_turn_window`): a face of the same surface beyond the
@@ -527,6 +532,7 @@ impl Default for Caches {
             origin_shift_scale: Cell::new(0.0),
             refit_raising_trims: Cell::new(false),
             refit_loose_trims: Cell::new(false),
+            trims_meet_at_vertex: false,
             cover_across_sweeps: Cell::new(false),
             cover_spline_by_analytic: Cell::new(false),
             close_trim_proofs_at_largest_gap: Cell::new(false),
@@ -548,6 +554,7 @@ impl Caches {
             origin_shift_scale: Cell::new(self.origin_shift_scale.get()),
             refit_raising_trims: Cell::new(self.refit_raising_trims.get()),
             refit_loose_trims: Cell::new(self.refit_loose_trims.get()),
+            trims_meet_at_vertex: self.trims_meet_at_vertex,
             cover_across_sweeps: Cell::new(self.cover_across_sweeps.get()),
             cover_spline_by_analytic: Cell::new(self.cover_spline_by_analytic.get()),
             close_trim_proofs_at_largest_gap: Cell::new(
@@ -3118,6 +3125,8 @@ impl Kernel {
                 prove_lazy_trim_raise: k.caches.prove_lazy_trim_raise,
                 // (a boolean's workers build trims as the boolean does)
                 refit_loose_trims: Cell::new(k.caches.refit_loose_trims.get()),
+                // (and trims meet at a vertex as the caller's do)
+                trims_meet_at_vertex: k.caches.trims_meet_at_vertex,
                 close_trim_proofs_at_largest_gap: Cell::new(
                     k.caches.close_trim_proofs_at_largest_gap.get(),
                 ),
@@ -3397,6 +3406,20 @@ impl Kernel {
     /// Reads such contacts by `readings` from now on ([`Kernel::contact_readings`]).
     pub fn set_contact_readings(&mut self, readings: ContactReadings) {
         self.caches.contacts = readings;
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#38397): with `always`, two UV trims that miss each
+    /// other at a vertex meet at the vertex's UV point even where that raises an edge's tolerance
+    /// and the end of one of them would not. Off by default. A caller sets it for a whole
+    /// operation: a blend's try at a looser tolerance, which builds as it always has.
+    pub fn set_trims_meet_at_vertex(&mut self, always: bool) {
+        self.caches.trims_meet_at_vertex = always;
+    }
+
+    /// Not upstream: what [`Self::set_trims_meet_at_vertex`] set.
+    #[must_use]
+    pub fn trims_meet_at_vertex(&self) -> bool {
+        self.caches.trims_meet_at_vertex
     }
 
     /// Runs `f` with each new UV trim's distance proof closing its pieces at the largest gap

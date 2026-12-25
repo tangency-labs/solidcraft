@@ -552,64 +552,42 @@ impl Cone {
         outward: bool,
         draft: &Draft,
     ) -> Result<std::result::Result<Cone, DraftRefusal>> {
+        self.drafted_about_plane_in_span(k, outward, draft, None)
+    }
+
+    /// [`Self::drafted_about_plane`] over the face's axial parameter span `axial_span`: when
+    /// the full NURBS net would close under the draft, and `axial_span` is `Some([lo, hi])`,
+    /// only the part of the net covering `[lo, hi]` (with [`WALL_MARGIN`] of its span at each
+    /// end, capped so neither the source nor the drafted radius drops below half of its value
+    /// at that end) is kept and drafted; a cone that closes within `[lo, hi]` is still refused
+    /// with [`DraftRefusal::ConeCloses`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::drafted_about_plane`], plus those of evaluating or splitting the net when
+    /// trimming to `axial_span`.
+    pub fn drafted_about_plane_in_span(
+        &self,
+        k: &Kernel,
+        outward: bool,
+        draft: &Draft,
+        axial_span: Option<[f64; 2]>,
+    ) -> Result<std::result::Result<Cone, DraftRefusal>> {
         let d = match cone_draft(self, outward, draft)? {
             Ok(d) => d,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let pull = d.along;
-        if self.is_cylinder() {
-            return match cone_edit(self.lean_cylinder(k, d.turned * d.sense, d.v0))? {
-                Ok(cone) => Ok(Ok(self.drafted_on_source_axis(
-                    k,
-                    cone.rev.base().copy(),
-                    d,
-                )?)),
-                Err(refusal) => Ok(Err(refusal)),
-            };
+        if !net_closes_under_draft(self, &d)? {
+            return draft_cone_on_net(self, self, k, &d);
         }
-        let mut cone = self.clone();
-        let net = cone.base_mut();
-        let (nu, nv) = (
-            net.number_control_points(SurfParamType::U),
-            net.number_control_points(SurfParamType::V),
-        );
-        for i in 0..nu {
-            for j in 0..nv {
-                let (p, w) = match cone_edit(net.control_point(
-                    ControlPointForm::EuclideanRational,
-                    i,
-                    j,
-                ))? {
-                    Ok(pw) => pw,
-                    Err(refusal) => return Ok(Err(refusal)),
-                };
-                let h = (p - d.centre).dot(pull);
-                let (was, now) = (self.radius(d.v0 + h * d.sense), d.r0 + h * d.turned);
-                if !(was > 0.0 && now > 0.0) {
-                    return Ok(Err(DraftRefusal::ConeCloses));
-                }
-                let foot = d.centre + pull * h;
-                let moved = foot + (p - foot) * (now / was);
-                if let Err(refusal) = cone_edit(net.set_control_point(
-                    ControlPointForm::EuclideanRational,
-                    i,
-                    j,
-                    moved,
-                    w,
-                ))? {
-                    return Ok(Err(refusal));
-                }
-            }
-        }
-        // `CopyAndAddAnalytics`: the cone's analytic data from its edited NURB.
-        if let Err(refusal) = cone_edit(cone.rebuild_step_from_nurb_parameters(k))? {
-            return Ok(Err(refusal));
-        }
-        Ok(Ok(self.drafted_on_source_axis(
-            k,
-            cone.rev.base().copy(),
-            d,
-        )?))
+        let Some(span) = axial_span else {
+            return Ok(Err(DraftRefusal::ConeCloses));
+        };
+        let trimmed = match trim_cone_to_axial_span(self, &d, span)? {
+            Ok(c) => c,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        draft_cone_on_net(self, &trimmed, k, &d)
     }
 
     /// A radial edit keeps its source axis. End-circle recognition supplies the
@@ -638,6 +616,198 @@ impl Cone {
             )),
         }
     }
+}
+
+/// Whether any control point of `cone`'s NURBS net closes (non-positive or non-finite radius)
+/// under `d`.
+fn net_closes_under_draft(cone: &Cone, d: &ConeDraft) -> Result<bool> {
+    let net = cone.rev.base();
+    let (nu, nv) = (
+        net.number_control_points(SurfParamType::U),
+        net.number_control_points(SurfParamType::V),
+    );
+    if cone.is_cylinder() {
+        let canonical = cone.canonical();
+        let origin = canonical.origin.origin();
+        let axis = canonical.origin.x_axis().cross(canonical.origin.y_axis());
+        let len = axis.length();
+        if !len.is_finite() || len <= 0.0 {
+            return Ok(true);
+        }
+        let axis = axis * (1.0 / len);
+        let slope = d.turned * d.sense;
+        for i in 0..nu {
+            for j in 0..nv {
+                let (p, _) = net.control_point(ControlPointForm::EuclideanRational, i, j)?;
+                let height = (p - origin).dot(axis);
+                let radius = canonical.radius + slope * (height - d.v0);
+                if !radius.is_finite()
+                    || radius.partial_cmp(&EFF_ZERO) != Some(core::cmp::Ordering::Greater)
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        return Ok(false);
+    }
+    for i in 0..nu {
+        for j in 0..nv {
+            let (p, _) = net.control_point(ControlPointForm::EuclideanRational, i, j)?;
+            let h = (p - d.centre).dot(d.along);
+            let was = cone.radius(d.v0 + h * d.sense);
+            let now = d.r0 + h * d.turned;
+            if !was.is_finite() || was <= 0.0 || !now.is_finite() || now <= 0.0 {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Trims `cone`'s NURBS net along its axial parameter to cover `[face_lo, face_hi]` plus
+/// [`WALL_MARGIN`] of its span at each end, capped so neither the source nor the drafted
+/// radius drops below half of its value at that end. Returns `Ok(Err(DraftRefusal::ConeCloses))`
+/// when the cone closes within `[face_lo, face_hi]`.
+fn trim_cone_to_axial_span(
+    cone: &Cone,
+    d: &ConeDraft,
+    [face_lo, face_hi]: [f64; 2],
+) -> Result<std::result::Result<Cone, DraftRefusal>> {
+    if !face_lo.is_finite() || !face_hi.is_finite() || face_lo >= face_hi {
+        return Ok(Err(DraftRefusal::ConeCloses));
+    }
+    let axial_dir = if cone.rev.swap_uv() {
+        SurfParamType::U
+    } else {
+        SurfParamType::V
+    };
+    let nat = cone.rev.base().natural_uv_domain();
+    let (nat_lo, nat_hi, other_mid) = if axial_dir == SurfParamType::U {
+        (nat.u_min(), nat.u_max(), 0.5 * (nat.v_min() + nat.v_max()))
+    } else {
+        (nat.v_min(), nat.v_max(), 0.5 * (nat.u_min() + nat.u_max()))
+    };
+    let lo = face_lo.max(nat_lo);
+    let hi = face_hi.min(nat_hi);
+    if !lo.is_finite() || !hi.is_finite() || lo >= hi {
+        return Ok(Err(DraftRefusal::ConeCloses));
+    }
+    let uv = |t: f64| {
+        if axial_dir == SurfParamType::U {
+            crate::math::Point2::new(t, other_mid)
+        } else {
+            crate::math::Point2::new(other_mid, t)
+        }
+    };
+    let p_lo = cone.rev.base().evaluate_point(uv(lo))?;
+    let p_hi = cone.rev.base().evaluate_point(uv(hi))?;
+    let h_lo = (p_lo - d.centre).dot(d.along);
+    let h_hi = (p_hi - d.centre).dot(d.along);
+    let r_lo = d.r0 + h_lo * d.turned;
+    let r_hi = d.r0 + h_hi * d.turned;
+    let (was_lo, was_hi) = if cone.is_cylinder() {
+        let r = cone.canonical().radius;
+        (r, r)
+    } else {
+        (
+            cone.radius(d.v0 + h_lo * d.sense),
+            cone.radius(d.v0 + h_hi * d.sense),
+        )
+    };
+    let positive = |r: f64| r.is_finite() && r > EFF_ZERO;
+    if !positive(r_lo) || !positive(r_hi) || !positive(was_lo) || !positive(was_hi) {
+        return Ok(Err(DraftRefusal::ConeCloses));
+    }
+    let span = hi - lo;
+    let margin = WALL_MARGIN * span;
+    let mut ext_lo = (lo - margin).max(nat_lo);
+    let mut ext_hi = (hi + margin).min(nat_hi);
+    let cap_ends = |a: f64, b: f64, ext_lo: &mut f64, ext_hi: &mut f64| {
+        if b > a {
+            *ext_lo = ext_lo.max(lo - 0.5 * a * span / (b - a));
+        } else if a > b {
+            *ext_hi = ext_hi.min(hi + 0.5 * b * span / (a - b));
+        }
+    };
+    cap_ends(r_lo, r_hi, &mut ext_lo, &mut ext_hi);
+    if !cone.is_cylinder() {
+        cap_ends(was_lo, was_hi, &mut ext_lo, &mut ext_hi);
+    }
+    if !ext_lo.is_finite() || !ext_hi.is_finite() || ext_lo >= ext_hi {
+        return Ok(Err(DraftRefusal::ConeCloses));
+    }
+    let mut trimmed = cone.rev.base().copy();
+    let tol_lo = EFF_ZERO * 100.0 * (1.0 + ext_lo.abs());
+    if ext_lo > nat_lo + tol_lo {
+        trimmed = trimmed.split_at(ext_lo, axial_dir)?.1;
+    }
+    let tol_hi = EFF_ZERO * 100.0 * (1.0 + ext_hi.abs());
+    if ext_hi < nat_hi - tol_hi {
+        trimmed = trimmed.split_at(ext_hi, axial_dir)?.0;
+    }
+    let mut out = cone.clone();
+    *out.base_mut() = trimmed;
+    Ok(Ok(out))
+}
+
+/// Drafts `net_cone`'s NURBS net using `source`'s axis and radius law `d`.
+fn draft_cone_on_net(
+    source: &Cone,
+    net_cone: &Cone,
+    k: &Kernel,
+    d: &ConeDraft,
+) -> Result<std::result::Result<Cone, DraftRefusal>> {
+    let pull = d.along;
+    if net_cone.is_cylinder() {
+        return match cone_edit(net_cone.lean_cylinder(k, d.turned * d.sense, d.v0))? {
+            Ok(cone) => Ok(Ok(source.drafted_on_source_axis(
+                k,
+                cone.rev.base().copy(),
+                *d,
+            )?)),
+            Err(refusal) => Ok(Err(refusal)),
+        };
+    }
+    let mut cone = net_cone.clone();
+    let net = cone.base_mut();
+    let (nu, nv) = (
+        net.number_control_points(SurfParamType::U),
+        net.number_control_points(SurfParamType::V),
+    );
+    for i in 0..nu {
+        for j in 0..nv {
+            let (p, w) =
+                match cone_edit(net.control_point(ControlPointForm::EuclideanRational, i, j))? {
+                    Ok(pw) => pw,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
+            let h = (p - d.centre).dot(pull);
+            let (was, now) = (source.radius(d.v0 + h * d.sense), d.r0 + h * d.turned);
+            if !was.is_finite() || was <= 0.0 || !now.is_finite() || now <= 0.0 {
+                return Ok(Err(DraftRefusal::ConeCloses));
+            }
+            let foot = d.centre + pull * h;
+            let moved = foot + (p - foot) * (now / was);
+            if let Err(refusal) = cone_edit(net.set_control_point(
+                ControlPointForm::EuclideanRational,
+                i,
+                j,
+                moved,
+                w,
+            ))? {
+                return Ok(Err(refusal));
+            }
+        }
+    }
+    // `CopyAndAddAnalytics`: the cone's analytic data from its edited NURB.
+    if let Err(refusal) = cone_edit(cone.rebuild_step_from_nurb_parameters(k))? {
+        return Ok(Err(refusal));
+    }
+    Ok(Ok(source.drafted_on_source_axis(
+        k,
+        cone.rev.base().copy(),
+        *d,
+    )?))
 }
 
 /// How far past the face's own span along the pull a drafted extrusion's wall is built, as a
@@ -1081,5 +1251,130 @@ impl DraftDefinition {
             .transform_at_depth(k, rotate_n_move, scale, depth + 1)?;
         self.draft = draft;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geom::extent2d::Extent2d;
+
+    /// A cylinder `z = -20..40`, `R = 2` (as a long cutting tool) drafted by `1.64°` about
+    /// `z = -30` with `pull = -Z` closes at `z = -30 + 2 / tan(1.64°) ≈ 39.85`, which is
+    /// inside the net `[−20, 40]` but outside the face's span `[−10, 30]`. With `axial_span =
+    /// None` it is refused with `ConeCloses`; with `Some([10.0, 50.0])` (since the cylinder's
+    /// local parameter starts at `0` at `z = -20`) it succeeds, keeps `[10.0, 50.0]` inside
+    /// its NURBS domain, and passes `DraftDefinition::recertify`. Past `atan(2/60) ≈ 1.909°`
+    /// (`1.95°`), it still closes within the face's span and is refused.
+    #[test]
+    fn a_long_cylinder_drafted_past_its_unused_end_uses_the_face_span() {
+        let k = Kernel::default();
+        let cyl = Cone::create_canonical_cylinder(
+            &k,
+            &Axis2Placement::new(Point3::new(0.0, 0.0, -20.0), Vec3::X, Vec3::Y),
+            2.0,
+        )
+        .unwrap();
+        let mut cyl = cyl;
+        cyl.adjust_step_uv_domain(&k, &Extent2d::from_bounds(0.0, 0.0, 360.0, 60.0))
+            .unwrap();
+        let draft_at = |deg: f64| {
+            Draft::new(
+                Point3::new(0.0, 0.0, -30.0),
+                Vec3::Z,
+                -Vec3::Z,
+                deg.to_radians(),
+            )
+            .unwrap()
+        };
+        let d164 = draft_at(1.64);
+        assert_eq!(
+            cyl.drafted_about_plane_in_span(&k, false, &d164, None)
+                .unwrap()
+                .unwrap_err(),
+            DraftRefusal::ConeCloses
+        );
+        let drafted = cyl
+            .drafted_about_plane_in_span(&k, false, &d164, Some([10.0, 50.0]))
+            .unwrap()
+            .unwrap();
+        let dom = drafted.rev.base().natural_uv_domain();
+        let v_ivl = if drafted.rev.swap_uv() {
+            dom.u_interval()
+        } else {
+            dom.v_interval()
+        };
+        assert!(v_ivl.min() < 10.0 && v_ivl.max() > 50.0, "{v_ivl:?}");
+        let surf = Surface::from(drafted);
+        let def = DraftDefinition::create(&k, &Surface::from(cyl.clone()), false, d164).unwrap();
+        def.recertify(&k, &surf).unwrap();
+
+        let d195 = draft_at(1.95);
+        assert_eq!(
+            cyl.drafted_about_plane_in_span(&k, false, &d195, Some([10.0, 50.0]))
+                .unwrap()
+                .unwrap_err(),
+            DraftRefusal::ConeCloses
+        );
+    }
+
+    /// A non-cylinder cone whose unused tail closes under the draft builds when trimmed to the
+    /// face's span and still refuses when it closes inside the face's span.
+    #[test]
+    fn a_long_cone_drafted_past_its_unused_end_uses_the_face_span() {
+        let k = Kernel::default();
+        let cone = Cone::create_canonical_with_semi_angle(
+            &k,
+            &Axis2Placement::new(Point3::new(0.0, 0.0, -20.0), Vec3::X, Vec3::Y),
+            2.0,
+            1.0,
+            Some(60.0),
+            false,
+            false,
+        )
+        .unwrap();
+        // At z = -30, r0 = 2.0 - 10 * tan(1°). Drafted inward by 2.6° (total slope tan(-1.6°)),
+        // it closes past z = 30 (outside face [−10, 30] / params [10, 50]) but before z = 40.
+        let draft_at = |deg: f64| {
+            Draft::new(
+                Point3::new(0.0, 0.0, -30.0),
+                Vec3::Z,
+                -Vec3::Z,
+                deg.to_radians(),
+            )
+            .unwrap()
+        };
+        let dom = cone.rev.base().natural_uv_domain();
+        let v = if cone.rev.swap_uv() {
+            dom.u_interval()
+        } else {
+            dom.v_interval()
+        };
+        let face_span = [
+            v.min() + (10.0 / 60.0) * v.length(),
+            v.min() + (50.0 / 60.0) * v.length(),
+        ];
+        let d26 = draft_at(2.6);
+        assert_eq!(
+            cone.drafted_about_plane_in_span(&k, false, &d26, None)
+                .unwrap()
+                .unwrap_err(),
+            DraftRefusal::ConeCloses
+        );
+        let drafted = cone
+            .drafted_about_plane_in_span(&k, false, &d26, Some(face_span))
+            .unwrap()
+            .unwrap();
+        let surf = Surface::from(drafted);
+        let def = DraftDefinition::create(&k, &Surface::from(cone.clone()), false, d26).unwrap();
+        def.recertify(&k, &surf).unwrap();
+
+        let d40 = draft_at(4.0);
+        assert_eq!(
+            cone.drafted_about_plane_in_span(&k, false, &d40, Some(face_span))
+                .unwrap()
+                .unwrap_err(),
+            DraftRefusal::ConeCloses
+        );
     }
 }

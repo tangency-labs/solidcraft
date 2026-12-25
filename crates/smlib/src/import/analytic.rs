@@ -5,9 +5,10 @@
 //! sphere or torus is one of those exactly: a line square to the axis, a line along it, a line in a plane through it, a
 //! circle centred on it, a circle in a plane through it. A rational spline that is a circular arc
 //! swept straight along its axis (truck's extruded circles) is a cylinder. Each such face becomes
-//! that analytic surface with the face's range on it, checked point by point over the face's
-//! domain; where the analytic surface's natural normal is the other way round, the face is turned
-//! over (its loops reversed, its uses in the shells flipped), which leaves the solid as it was.
+//! that analytic surface with the face's range on it, checked point by point over the part of
+//! the record it was found on (a revolution's domain, an extruded circle's trims); where the
+//! analytic surface's natural normal is the other way round, the face is turned over (its loops
+//! reversed, its uses in the shells flipped), which leaves the solid as it was.
 //!
 //! A revolution of any other profile, or one placed by a matrix that is not a rigid motion,
 //! stays a revolution, which the import sends as its exact rational B-spline; any other spline
@@ -42,12 +43,14 @@ pub(super) fn analytic(brep: &b::Brep) -> R<Cow<'_, b::Brep>> {
     let mut out: Option<b::Brep> = None;
     let mut turned = Vec::new();
     for (i, f) in brep.faces.iter().enumerate() {
+        // The analytic surface, its range, and the box of the record's parameters it was found
+        // over, which `agree` checks it on.
         let found = match &f.surface {
             // One that is none of the analytic kinds goes as its exact rational B-spline
             // (`super::revolution`).
             b::Surface::PlacedRevolution { profile, origin, axis, matrix, forward } => {
                 match Revolution::new(profile, *origin, *axis, matrix, *forward).and_then(|r| r.analytic(f.domain)) {
-                    Ok(found) => Some(found),
+                    Ok((surface, range)) => Some((surface, range, f.domain)),
                     Err(Unsupported::NotYet(_)) => None,
                     Err(e) => return Err(e),
                 }
@@ -55,15 +58,17 @@ pub(super) fn analytic(brep: &b::Brep) -> R<Cow<'_, b::Brep>> {
             b::Surface::RationalSpline { u_knots, v_knots, homogeneous } => {
                 // A face with a vertex loop has no trim box (`trimmed` gives none) and stays the
                 // spline it is, as any spline that is not a cylinder does.
-                let found = trimmed(brep, f)?.and_then(|trims| extruded_circle(u_knots, v_knots, homogeneous, trims, 1e-9 * size.max(1.0)));
+                let found = trimmed(brep, f)?.and_then(|trims| {
+                    extruded_circle(u_knots, v_knots, homogeneous, trims, 1e-9 * size.max(1.0)).map(|(surface, range)| (surface, range, trims))
+                });
                 // A face's trims run at most one turn round a cylinder (SMLib refuses more): one
                 // that winds further (a thread's flank) stays the spline it is, which holds any
                 // number of turns.
-                found.filter(|(_, range)| range[0][1] - range[0][0] <= TAU * (1.0 + 1e-9))
+                found.filter(|(_, range, _)| range[0][1] - range[0][0] <= TAU * (1.0 + 1e-9))
             }
             _ => None,
         };
-        let Some((mut surface, mut range)) = found else { continue };
+        let Some((mut surface, mut range, checked)) = found else { continue };
         // The angle about the axis starts at 0: the frame turns to the face's first angle (SMLib
         // refuses an analytic range past 360°). A torus's tube angle can't turn so: it is moved by
         // whole turns to lie within one turn either way ([`first_turn`]).
@@ -74,7 +79,11 @@ pub(super) fn analytic(brep: &b::Brep) -> R<Cow<'_, b::Brep>> {
         if matches!(surface, b::Surface::Torus { .. }) {
             range[1] = first_turn(range[1]);
         }
-        let flip = agree(i, (&f.surface, f.domain), (&surface, range), tol)?;
+        // An extruded circle is checked over its trims' box, where it was found and the range
+        // it takes, not over the whole domain: the spline may run on past the face off the
+        // circle (an arc extended by a straight run-off, then split along the old edge), and
+        // that part is no part of the face. SMLib gets the cylinder over the range alone.
+        let flip = agree(i, (&f.surface, checked), (&surface, range), tol)?;
         let face = out.get_or_insert_with(|| brep.clone()).faces.get_mut(i).ok_or(Unsupported::Invalid("face"))?;
         face.surface = surface;
         // A face with a NURBS form keeps its domain: it is the form's (its trims are on the form),
@@ -584,7 +593,8 @@ fn analytic_uv(s: &b::Surface, p: Vec3, near: [f64; 2]) -> Option<[f64; 2]> {
     })
 }
 
-/// Checks the analytic surface against the record's over the face's domain, 5 × 5 points within
+/// Checks the analytic surface against the record's over `domain` (the face's domain for a
+/// revolution, its trims' box for an extruded circle), 5 × 5 points within
 /// `tol`, and says whether their natural normals are opposite (the face must be turned over),
 /// read at the domain's middle.
 fn agree(face: usize, (record, domain): (&b::Surface, [[f64; 2]; 2]), (analytic, range): (&b::Surface, [[f64; 2]; 2]), tol: f64) -> R<bool> {
