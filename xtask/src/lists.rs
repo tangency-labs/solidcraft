@@ -5,6 +5,8 @@
 //!
 //! - The message catalogs (`assets/locales/*.json` and the shared `crates/ui-text/locales/*.json`):
 //!   one message per line, sorted by id, no duplicate ids, as `serde_json` pretty-prints them.
+//! - The same catalogs and `assets/locales/pending/*.json`: no typed stand-in (`...`, `+/-`,
+//!   `mm2`, a hyphen as a minus) where a message shows a sign (`…`, `±`, `mm²`, `−`); checked only.
 //! - `tests/KNOWN_FAILING_TESTS`: one test a line with its cause, sorted, each test once
 //!   (checked only; `cargo xtask known-failing` reads it).
 //! - `tests/QUARANTINED_TESTS`: flaky tests, `<test> <issue> <date added> [why]`, sorted, an issue
@@ -15,6 +17,7 @@
 //!   (checked only, so comments stay with their entries).
 //! - Growing Rust lists: no written array lengths on more than ten lines of entries.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
@@ -53,6 +56,7 @@ pub fn run(root: &Path, fix: bool) -> Result<(), String> {
             stale.join(", ")
         ));
     }
+    check_signs(root, &files)?;
     check_arrays(root)?;
     let hostile_params = "crates/engine/src/tests.rs";
     let source = std::fs::read_to_string(root.join(hostile_params)).map_err(|e| format!("{hostile_params}: {e}"))?;
@@ -66,7 +70,7 @@ pub fn run(root: &Path, fix: bool) -> Result<(), String> {
     crate::known_failing::check_list(root)?;
     crate::kernel_cases::check_cases_list(root)?;
     println!(
-        "lists: growing arrays checked; message catalogs, hostile parameter keys, the known-failing and quarantined tests and the kernel rig cases sorted (no new rig case); pending locale and attribution files fold cleanly"
+        "lists: growing arrays and the signs in messages checked; message catalogs, hostile parameter keys, the known-failing and quarantined tests and the kernel rig cases sorted (no new rig case); pending locale and attribution files fold cleanly"
     );
     Ok(())
 }
@@ -120,6 +124,107 @@ pub fn canonical(text: &str) -> Result<String, String> {
         return Err(format!("message `{id}` is not a string"));
     }
     Ok(serde_json::to_string_pretty(&Value::Object(map)).map_err(|e| e.to_string())? + "\n")
+}
+
+/// Messages that keep a stand-in, as (locale, id), each with its reason. The list only shrinks: an
+/// entry whose message has no stand-in left fails the check.
+const KEPT_STAND_INS: &[(&str, &str)] = &[
+    ("en", "cmd.ui.appBarCustomize"), // The label in crates/engine/src/cmd/edit.rs finds its translations by this text: change both together.
+    ("en", "ui.trace_region_item"),   // The same for the label in crates/ui-egui/src/browser.rs.
+];
+
+/// The typed stand-ins in a message, each with the sign to write. Text in backticks is code and
+/// passes, and so does a hyphen that joins: a thread (`1/4-20`), a standard (`ISO 7380-1`), a
+/// range (`0-255`), a word and its number (`ל-256`).
+fn stand_ins(text: &str) -> Vec<(&'static str, &'static str)> {
+    // Every second piece is code; the backtick kept in its place still parts what stood around it.
+    let shown: Vec<char> = text.split('`').step_by(2).collect::<Vec<_>>().join("`").chars().collect();
+    let digit = |c: Option<&char>| c.is_some_and(char::is_ascii_digit);
+    let mut found = Vec::new();
+    for i in 0..shown.len() {
+        let (before, rest) = shown.split_at(i);
+        let mut note = |typed, sign| {
+            if !found.contains(&(typed, sign)) {
+                found.push((typed, sign));
+            }
+        };
+        if rest.starts_with(&['.', '.', '.']) {
+            note("...", "…");
+        }
+        if rest.starts_with(&['+', '/', '-']) {
+            note("+/-", "±");
+        }
+        // A unit of its own (`5 mm2`, `g/cm3`), not the end or the start of a longer name.
+        if !before.last().is_some_and(|c| c.is_alphabetic()) && !rest.get(3).is_some_and(|c| c.is_alphanumeric()) {
+            match rest {
+                ['m', 'm', '2', ..] => note("mm2", "mm²"),
+                ['m', 'm', '3', ..] => note("mm3", "mm³"),
+                ['c', 'm', '2', ..] => note("cm2", "cm²"),
+                ['c', 'm', '3', ..] => note("cm3", "cm³"),
+                _ => {}
+            }
+        }
+        if rest.first() == Some(&'-') && digit(rest.get(1)) {
+            match before {
+                [.., mantissa, 'e' | 'E'] if mantissa.is_ascii_digit() => note("a hyphen in an exponent", "10⁻⁶"),
+                // A sign follows nothing, a space, an opening bracket, a comma, an operator or a
+                // text direction mark.
+                [] => note("a hyphen as a minus", "−"),
+                [.., c] if c.is_whitespace() || "([（,;+*/=<>≤≥±×·~–\u{200e}\u{200f}".contains(*c) => note("a hyphen as a minus", "−"),
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+/// Fails on a message with a typed stand-in, in the sorted catalogs `files` and the pending ones.
+fn check_signs(root: &Path, files: &[PathBuf]) -> Result<(), String> {
+    type Messages = BTreeMap<String, String>;
+    let dir = root.join(crate::pending::LOCALES_PENDING);
+    let entries = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut pending: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
+    pending.sort();
+    let sources: Vec<(&PathBuf, bool)> = files.iter().map(|p| (p, false)).chain(pending.iter().map(|p| (p, true))).collect();
+    let found = crate::parallel::map(&sources, |(path, pending)| {
+        let name = path.strip_prefix(root).unwrap_or(path).display().to_string();
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{name}: {e}"))?;
+        let catalogs: BTreeMap<String, Messages> = if *pending {
+            serde_json::from_str(&text).map_err(|e| format!("{name}: {e}"))?
+        } else {
+            let locale = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            BTreeMap::from([(locale, serde_json::from_str(&text).map_err(|e| format!("{name}: {e}"))?)])
+        };
+        let mut found = Vec::new();
+        for (locale, messages) in catalogs {
+            for (id, message) in messages {
+                for (typed, sign) in stand_ins(&message) {
+                    found.push((locale.clone(), id.clone(), format!("{name}: `{id}` ({locale}) has {typed}, write {sign}")));
+                }
+            }
+        }
+        Ok::<_, String>(found)
+    })?;
+    let mut problems = Vec::new();
+    let mut kept = Vec::new();
+    for found in found {
+        for (locale, id, problem) in found? {
+            match KEPT_STAND_INS.iter().find(|(l, i)| *l == locale && *i == id) {
+                Some(entry) => kept.push(entry),
+                None => problems.push(problem),
+            }
+        }
+    }
+    for entry @ (locale, id) in KEPT_STAND_INS {
+        if !kept.contains(&entry) {
+            problems.push(format!("`{id}` ({locale}) has no typed stand-in any more: remove it from KEPT_STAND_INS in xtask/src/lists.rs"));
+        }
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("messages show the sign itself, not what is typed for it (code goes in backticks):\n{}", problems.join("\n")))
+    }
 }
 
 /// Fixed tables whose dimensions describe a standard or an algorithm, rather than a library.
@@ -320,7 +425,7 @@ fn check_arrays(root: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{array_violations, canonical, check_hostile_param_keys};
+    use super::{array_violations, canonical, check_hostile_param_keys, stand_ins};
 
     #[test]
     fn hostile_params_never_panic_keys_are_sorted_and_unique() {
@@ -365,5 +470,47 @@ mod tests {
         assert_eq!(canonical(text).unwrap(), "{\n  \"a\": \"A\",\n  \"b\": \"B2\"\n}\n");
         assert!(canonical("[]").is_err());
         assert!(canonical("{\"a\": 1}").is_err());
+    }
+
+    #[test]
+    fn messages_with_a_typed_stand_in_for_a_sign_are_found() {
+        for (text, typed, sign) in [
+            ("Import...", "...", "…"),
+            ("Reading the file... {percent}%", "...", "…"),
+            ("Các trục có dấu (+/-)", "+/-", "±"),
+            ("Area: {area} mm2", "mm2", "mm²"),
+            ("{volume}mm3.", "mm3", "mm³"),
+            ("under 1000 g/cm3。", "cm3", "cm³"),
+            ("-5 mm", "a hyphen as a minus", "−"),
+            ("from -256 to 256", "a hyphen as a minus", "−"),
+            ("(-12.5, 0)", "a hyphen as a minus", "−"),
+            ("(0,-12.5)", "a hyphen as a minus", "−"),
+            ("בין \u{200e}-90°\u{200e} ל-90°", "a hyphen as a minus", "−"),
+            ("the sine is ≤ 1e-6", "a hyphen in an exponent", "10⁻⁶"),
+        ] {
+            assert_eq!(stand_ins(text), [(typed, sign)], "{text}");
+        }
+        assert_eq!(stand_ins("-5 to -1 mm2..."), [("a hyphen as a minus", "−"), ("mm2", "mm²"), ("...", "…")], "each once");
+    }
+
+    #[test]
+    fn signs_threads_standards_ranges_names_and_code_pass() {
+        for text in [
+            "Import…",
+            "from −256 to 256, ±0.1 mm, 5 mm², 7.85 g/cm³, ≤ 10⁻⁶",
+            "M5, M5x0.5, 1/4-20 UNC",
+            "Button head cap screw (ISO 7380-1), Pipe G (ISO 228-1), ASME Y14.5-2018",
+            "color values in 0-255 gamma space",
+            "a 3-2-1 datum",
+            "מספר שלם בין −256 ל-256",
+            "{design}-{body}",
+            "{low} - {high} mm, Kreis - 3 Punkte",
+            "Ctrl + - zooms out",
+            "the plane between Welt-X und -Y",
+            "part.mm2x, comm2",
+            "Write `tag:...`, `-5 mm` or `1e-6`; `M5`-20",
+        ] {
+            assert!(stand_ins(text).is_empty(), "{text}: {:?}", stand_ins(text));
+        }
     }
 }
