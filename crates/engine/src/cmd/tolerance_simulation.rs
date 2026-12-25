@@ -5,13 +5,14 @@
 //! it; the run is [`solidcraft_feature_tolerance::study::simulation`]'s.
 
 use serde_json::Value;
-use solidcraft_feature_tolerance::study::simulation::{ClosingTrials, Plan, Simulation, SimulationRefusal, TrialCounts, Verdict, simulate};
+use solidcraft_feature_tolerance::study::Study;
+use solidcraft_feature_tolerance::study::simulation::{GENERATOR, Plan, Simulation, SimulationRefusal, TrialCounts, Values, simulate};
 
 use super::CommandSpec;
-use super::tolerance_study::{PPM, process_report, read_shared_effects, read_study, refused};
+use super::tolerance_study::{PPM, process_reports, read_shared_effects, read_study, refused};
 use crate::params::bad;
 use crate::schema::tolerance_simulation::{
-    SimulationClosingReport, SimulationCounts, SimulationValues, SimulationVerdict, ToleranceSimulationParams, ToleranceSimulationReply,
+    SimulationClosingReport, SimulationCounts, SimulationValues, ToleranceSimulationParams, ToleranceSimulationReply,
 };
 use crate::schema::tolerance_study::StudyRequirement;
 use crate::schema::{TypedContract, output_schema_for};
@@ -35,8 +36,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(
 .contract(&CONTRACT)
 .output(output_schema_for::<ToleranceSimulationReply>)
 .params(
-    "variables, closing_dimensions, shared_effects?: as tolerance.study.evaluate takes them; each variable used needs a process of kind normal or bounded. trials?: 1..=1000000 (default 10000), seed?: integer (default 42), confidence?: 0.5..=0.999999, one-sided (default 0.95), max_failure_ppm?: accepted failures in a million, asks for a verdict. The same seed gives the same counts. \
-     → trials, seed, confidence, max_failure_ppm?, verdict?: pass|fail|undecided, assembly: counts, closing_dimensions: [{name, requirement?, counts, below, above, values?: {mean, sigma, min, max}}], processes; counts: {good, outside, not_assembled, unsolved, good_percent_min, good_percent_max, failed_ppm_min, failed_ppm_max, failed_ppm_at_least, failed_ppm_at_most}",
+    "variables, closing_dimensions, default_process?, shared_effects?: as tolerance.study.evaluate takes them; a variable the dimensions use cannot be limits_only. trials?: 1..=500000 (default 10000), seed?: integer (default 42), confidence?: 0.5..=0.999999 (default 0.95). The same seed gives the same counts, in any order of the variables. Cancelled: no result. \
+     → trials, completed, seed, generator, confidence, assembly: counts, closing_dimensions: [{name, requirement?, counts, below, above, values?: {mean, std_dev, min, max, p01, p05, p50, p95, p99}}], processes; counts: {good, outside, not_assembled, unsolved, good_percent_min, good_percent_max, good_percent_of_solved?, failed_ppm_min, failed_ppm_max, failed_ppm_at_least, failed_ppm_at_most, one_sided}",
 )];
 
 /// `None` only without a single attempt or for a confidence without limits, which are both refused
@@ -51,62 +52,44 @@ fn counts(counts: &TrialCounts, confidence: f64) -> Option<SimulationCounts> {
         unsolved: counts.unsolved,
         good_percent_min: good.min * 100.0,
         good_percent_max: good.max * 100.0,
+        good_percent_of_solved: counts.good_share_of_solved().map(|share| share * 100.0),
         failed_ppm_min: failed.min * PPM,
         failed_ppm_max: failed.max * PPM,
-        failed_ppm_at_least: limits.min * PPM,
-        failed_ppm_at_most: limits.max * PPM,
+        failed_ppm_at_least: limits.rate.min * PPM,
+        failed_ppm_at_most: limits.rate.max * PPM,
+        one_sided: limits.one_sided,
     })
 }
 
-fn values(trials: &ClosingTrials) -> Option<SimulationValues> {
-    let ((mean, sigma), (min, max)) = (trials.values.mean_and_sigma()?, trials.values.ends()?);
-    Some(SimulationValues { mean, sigma, min, max })
-}
-
-fn verdict(verdict: Verdict) -> Option<SimulationVerdict> {
-    match verdict {
-        Verdict::Pass => Some(SimulationVerdict::Pass),
-        Verdict::Fail => Some(SimulationVerdict::Fail),
-        Verdict::Undecided => Some(SimulationVerdict::Undecided),
-        // Answered with an error, never with a reply.
-        Verdict::Cancelled => None,
-    }
+fn values(values: &Values) -> SimulationValues {
+    let Values { mean, sigma, seen, quantiles: [p01, p05, p50, p95, p99] } = *values;
+    SimulationValues { mean, std_dev: sigma, min: seen.min, max: seen.max, p01, p05, p50, p95, p99 }
 }
 
 fn run(_: &mut Session, p: &Value) -> Result<Value> {
     let params: ToleranceSimulationParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, format!("invalid parameters: {e}")))?;
-    let mut study = read_study(&params.variables, &params.closing_dimensions)?;
+    let mut study = read_study(&params.variables, &params.closing_dimensions, params.default_process.as_ref())?;
     study.shared_effects = read_shared_effects(&params.shared_effects, &study.variables)?;
     let mut plan = Plan::new(params.seed.unwrap_or(DEFAULT_SEED));
     plan.trials = params.trials.unwrap_or(plan.trials);
     plan.confidence = params.confidence.unwrap_or(plan.confidence);
-    plan.max_failure_rate = params.max_failure_ppm.map(|ppm| ppm / PPM);
 
     let result = simulate(&study, &plan, &solidcraft_doc::progress::cancelled).map_err(|why| match why {
         SimulationRefusal::Study(why) => refused(why),
-        SimulationRefusal::Target => bad(CMD, "`max_failure_ppm` must be above 0 and below 1000000"),
-        SimulationRefusal::NothingToJudge => bad(CMD, "`max_failure_ppm` needs a closing dimension with a `requirement`"),
+        SimulationRefusal::Cancelled => EngineError::Cancelled(CMD.to_string()),
         why => bad(CMD, why.to_string()),
     })?;
-    if result.cancelled {
-        return Err(EngineError::Cancelled(CMD.to_string()));
-    }
     let reply = reply(&study, &plan, &params, &result).ok_or_else(|| EngineError::Internal(CMD.to_string(), "a run without counts".to_string()))?;
     serde_json::to_value(reply).map_err(|e| EngineError::Internal(CMD.to_string(), e.to_string()))
 }
 
-fn reply(
-    study: &solidcraft_feature_tolerance::study::Study,
-    plan: &Plan,
-    params: &ToleranceSimulationParams,
-    result: &Simulation,
-) -> Option<ToleranceSimulationReply> {
+fn reply(study: &Study, plan: &Plan, params: &ToleranceSimulationParams, result: &Simulation) -> Option<ToleranceSimulationReply> {
     Some(ToleranceSimulationReply {
-        trials: result.assembly.trials(),
+        trials: plan.trials,
+        completed: result.assembly.trials(),
         seed: plan.seed,
+        generator: GENERATOR.to_string(),
         confidence: plan.confidence,
-        max_failure_ppm: params.max_failure_ppm,
-        verdict: result.verdict.and_then(verdict),
         assembly: counts(&result.assembly, plan.confidence)?,
         closing_dimensions: study
             .closing_dimensions
@@ -119,11 +102,11 @@ fn reply(
                     counts: counts(&trials.counts, plan.confidence)?,
                     below: trials.below,
                     above: trials.above,
-                    values: values(trials),
+                    values: trials.values.as_ref().map(values),
                 })
             })
             .collect::<Option<Vec<_>>>()?,
-        processes: study.variables.iter().filter_map(process_report).collect(),
+        processes: process_reports(&study.variables, &params.variables, params.default_process.as_ref()),
         param_warnings: Vec::new(),
     })
 }

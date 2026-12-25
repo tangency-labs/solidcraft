@@ -108,49 +108,87 @@ fn a_refusal_names_the_row() {
     assert_eq!(said(&Study::default()), "`variables` must contain at least 1 variable");
 }
 
-fn normal() -> Process {
-    Process::Normal { mean: None, spread: NormalSpread::default() }
-}
-
 fn near(got: f64, want: f64) {
     assert!((got - want).abs() < 1e-9, "{got} is not {want}");
 }
 
+fn cp(mean_offset: f64, cp: f64) -> Process {
+    Process::Normal { mean_offset, width: NormalWidth::Cp(cp) }
+}
+
 /// The tracker's example (#36588): ±0.3 and ±0.4 at three sigma are 0.1 and 0.1333, together
-/// 0.166667, so 0.4 ±0.5. Shares 0.01 and 0.017778 of 0.027778. The worst case stays as it was.
+/// 0.166667, so 0.4 ±0.5. Shares 0.01 and 0.017778 of 0.027778. A Cp of 1 says the same as the
+/// default, and no process changes the worst case.
 #[test]
 fn normal_processes_add_their_variances() {
-    let mut variables = housing_and_insert(0.3, 0.4);
     let requirement = Some(Requirement { min: Some(0.0), max: Some(1.0) });
-    let plain = only(&study(variables.clone(), &[1.0, -1.0], requirement));
-    assert_eq!(plain.spread, None);
-    variables.iter_mut().for_each(|v| v.process = normal());
-    let r = only(&study(variables, &[1.0, -1.0], requirement));
-    assert_eq!((r.closing, r.violations), (plain.closing, plain.violations));
-    let spread = r.spread.unwrap();
-    near(spread.sigma, 1.0 / 6.0);
-    near(spread.range.min, -0.1);
-    near(spread.range.max, 0.9);
-    assert_eq!(spread.shares.iter().map(|s| s.variable).collect::<Vec<_>>(), [0, 1]);
-    near(spread.shares[0].share, 0.36);
-    near(spread.shares[1].share, 0.64);
-    assert!(spread.all_normal && spread.limits_only.is_empty());
-    let failures = spread.failures.unwrap();
-    // 2.4 and 3.6 standard deviations away.
-    assert_eq!((failures.below * 1e6).round(), 8198.0);
-    assert_eq!((failures.above * 1e6).round(), 159.0);
-    near(failures.outside, failures.below + failures.above);
+    let with = |process: Process| {
+        let mut variables = housing_and_insert(0.3, 0.4);
+        variables.iter_mut().for_each(|v| v.process = process);
+        only(&study(variables, &[1.0, -1.0], requirement))
+    };
+    let known = with(Process::LimitsOnly);
+    assert_eq!(known.spread, None);
+    for r in [with(Process::default()), with(cp(0.0, 1.0))] {
+        assert_eq!((&r.closing, &r.violations), (&known.closing, &known.violations));
+        let spread = r.spread.unwrap();
+        near(spread.sigma, 1.0 / 6.0);
+        near(spread.range.min, -0.1);
+        near(spread.range.max, 0.9);
+        assert_eq!(spread.shares.iter().map(|s| s.variable).collect::<Vec<_>>(), [0, 1]);
+        near(spread.shares[0].share, 0.36);
+        near(spread.shares[1].share, 0.64);
+        assert!(spread.all_normal && spread.limits_only.is_empty());
+        let failures = spread.failures.unwrap();
+        // 2.4 and 3.6 standard deviations away.
+        assert_eq!((failures.below * 1e6).round(), 8198.0);
+        assert_eq!((failures.above * 1e6).round(), 159.0);
+        near(failures.outside, failures.below + failures.above);
+    }
+}
+
+/// The issue's numbers: [9.7, 10.3] at Cp 1 gives 0.1; uniform [-1, 1] has variance 1/3 and the
+/// triangle 1/6. A normal process states what falls outside its limits: 1,350 ppm on each side at
+/// Cp 1, and 0.1 off centre two and four sigma.
+#[test]
+fn a_process_in_numbers() {
+    let made = |process| {
+        let mut variable = Variable::new("Pin", 10.0, Limits::symmetric(0.3));
+        variable.process = process;
+        variable.spread().unwrap().unwrap()
+    };
+    let centred = made(cp(0.0, 1.0));
+    near(centred.sigma, 0.1);
+    let (below, above) = centred.outside_limits.unwrap();
+    assert_eq!(((below * 1e6).round(), (above * 1e6).round()), (1350.0, 1350.0));
+    let off = made(cp(0.1, 1.0));
+    near(off.mean, 10.1);
+    let (below, above) = off.outside_limits.unwrap();
+    assert_eq!(((below * 1e6).round(), (above * 1e6).round()), (32.0, 22750.0));
+    assert!(!off.from_limits && made(Process::default()).from_limits);
+    for (shape, variance) in [(BoundedShape::Uniform, 1.0 / 3.0), (BoundedShape::Triangular, 1.0 / 6.0)] {
+        let r = made(Process::Bounded { shape, lower: -1.0, upper: 1.0 });
+        near(r.sigma * r.sigma, variance);
+        near(r.mean, 0.0);
+        assert_eq!(r.outside_limits, None);
+    }
+    near(made(Process::FromLimits { shape: Shape::Uniform, sigma_level: 3.0 }).sigma, 0.3 / 3.0_f64.sqrt());
+    // A point on its limit keeps it: 10 + 0.3 rounds.
+    let point = made(Process::Normal { mean_offset: 0.3, width: NormalWidth::StdDev(0.0) });
+    assert_eq!(point.outside_limits, Some((0.0, 0.0)));
 }
 
 /// A process off centre and wider than its limits is used as measured; its limits stay the limits.
+/// A variable known only by its limits counts in full, as in the worst case.
 #[test]
 fn a_process_is_not_its_limits() {
     let mut variables = housing_and_insert(0.3, 0.4);
-    variables[0].process = Process::Normal { mean: Some(30.5), spread: NormalSpread::Sigma(0.2) };
+    variables[0].process = Process::Normal { mean_offset: 0.5, width: NormalWidth::StdDev(0.2) };
+    variables[1].process = Process::LimitsOnly;
     let r = only(&study(variables, &[1.0, -1.0], None));
     near(r.closing.range.max, 1.1);
     let spread = r.spread.unwrap();
-    // The insert has only limits: 30.5 - 29.6 = 0.9, moved by 0.4 to either side.
+    // 30.5 - 29.6 = 0.9, moved by 0.4 to either side.
     near(spread.mean.min, 0.5);
     near(spread.mean.max, 1.3);
     near(spread.sigma, 0.2);
@@ -164,8 +202,8 @@ fn a_process_is_not_its_limits() {
 #[test]
 fn a_bounded_process_never_leaves_its_ends() {
     let mut variables = housing_and_insert(0.3, 0.0);
-    variables[0].process = Process::Bounded { shape: Shape::Uniform, min: Some(29.9), max: Some(30.2) };
-    variables[1].process = Process::Bounded { shape: Shape::Triangular, min: None, max: None };
+    variables[0].process = Process::Bounded { shape: BoundedShape::Uniform, lower: 29.9, upper: 30.2 };
+    variables[1].process = Process::FromLimits { shape: Shape::Triangular, sigma_level: 3.0 };
     let at_ends = Some(Requirement { min: Some(0.3), max: Some(0.6) });
     let spread = only(&study(variables, &[1.0, -1.0], at_ends)).spread.unwrap();
     near(spread.mean.min, 0.45);
@@ -178,22 +216,26 @@ fn a_bounded_process_never_leaves_its_ends() {
 
 #[test]
 fn a_refused_process_names_its_row() {
-    let said = |process| {
-        let mut variables = housing_and_insert(0.3, 0.4);
+    let said_at = |tolerance, process| {
+        let mut variables = housing_and_insert(0.3, tolerance);
         variables[1].process = process;
         let text = evaluate(&study(variables, &[1.0, -1.0], None)).unwrap_err().to_string();
         text.strip_prefix("variables[1] (`Insert`): `process`: ").unwrap().to_string()
     };
-    let with = |mean, spread| said(Process::Normal { mean, spread });
-    assert_eq!(with(Some(f64::NAN), NormalSpread::default()), "`mean` must be finite");
-    for sigma in [-0.1, f64::NAN, f64::INFINITY] {
-        assert_eq!(with(None, NormalSpread::Sigma(sigma)), "`sigma` must be finite and >= 0");
+    let said = |process| said_at(0.4, process);
+    assert_eq!(said(cp(f64::NAN, 1.0)), "`mean_offset` must be finite");
+    for std_dev in [-0.1, f64::NAN, f64::INFINITY] {
+        assert_eq!(said(Process::Normal { mean_offset: 0.0, width: NormalWidth::StdDev(std_dev) }), "`std_dev` must be finite and >= 0");
     }
-    for level in [0.0, -1.0, 12.1, f64::NAN] {
-        assert_eq!(with(None, NormalSpread::Level(level)), "`sigma_level` must be above 0 and at most 12");
+    for value in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert_eq!(said(cp(0.0, value)), "`cp` must be finite and > 0");
     }
-    let bounded = |min, max| said(Process::Bounded { shape: Shape::Uniform, min, max });
-    assert_eq!(bounded(Some(2.0), Some(1.0)), "`min` (2) must be <= `max` (1)");
-    assert_eq!(bounded(Some(f64::NEG_INFINITY), None), "`min` and `max` must be finite");
-    assert_eq!(bounded(Some(-1.7e308), Some(1.7e308)), "the values overflowed finite double precision");
+    assert_eq!(said_at(0.0, cp(0.0, 1.0)), "`cp` needs a lower and an upper limit that differ: give `std_dev` instead");
+    for sigma_level in [0.0, -1.0, 12.1, f64::NAN] {
+        assert_eq!(said(Process::FromLimits { shape: Shape::Normal, sigma_level }), "`sigma_level` must be above 0 and at most 12");
+    }
+    let bounded = |lower, upper| said(Process::Bounded { shape: BoundedShape::Uniform, lower, upper });
+    assert_eq!(bounded(2.0, 1.0), "`lower` (2) must be <= `upper` (1)");
+    assert_eq!(bounded(f64::NEG_INFINITY, 1.0), "`lower` and `upper` must be finite");
+    assert_eq!(bounded(-1.7e308, 1.7e308), "the values overflowed finite double precision");
 }

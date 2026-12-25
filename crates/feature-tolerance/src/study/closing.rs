@@ -49,7 +49,7 @@ pub struct ClosingResult {
     /// The limits of the requirement that the worst case passes: none, one or both, the lower one
     /// first. Always empty without a requirement.
     pub violations: Vec<Violation>,
-    /// How it spreads in production, when at least one of its variables has a known process.
+    /// How it spreads in production, unless only the limits of all its variables are known.
     pub spread: Option<ClosingSpread>,
     /// The range to plan with, when the study has a planning factor and this dimension a spread.
     pub planning: Option<Planning>,

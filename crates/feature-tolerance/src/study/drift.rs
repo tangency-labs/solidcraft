@@ -13,7 +13,7 @@ pub enum Drift {
     /// At most this many mm. The spread around the mean stays as stated.
     Limit(f64),
     /// This share, 0 to 1, of half the width of the drawing's limits. Only the rest of that width is
-    /// left to the spread, so it needs a spread that is taken from the limits.
+    /// left to the spread, so it needs a process assumed from the limits.
     Share(f64),
 }
 

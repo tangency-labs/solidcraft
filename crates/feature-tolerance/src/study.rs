@@ -7,8 +7,9 @@
 //! case, checks both limits of its requirement and names the variables behind each violated one.
 //!
 //! How a dimension comes out of production is a [`Process`], kept apart from its limits: limits say
-//! what a drawing allows, a process what is made. Where processes are known, a result also has a
-//! [`ClosingSpread`], and [`simulation`] can draw parts and count how assemblies end. The worst case and the requirement check never read a process.
+//! what a drawing allows, a process what is made. A result has a [`ClosingSpread`] unless only limits
+//! are known, and [`simulation`] draws parts and counts how assemblies end. The worst case and the
+//! requirement check never read a process.
 //!
 //! Every length is in mm. Variables are named by their index here; names are for messages.
 //!
@@ -50,7 +51,7 @@ pub use drift::Drift;
 pub use equation::{Equation, EquationKind, Linear, Term, Unbuilt};
 pub use limits::{Limit, Limits, Range};
 pub use planning::{MAX_PLANNING_FACTOR, Planning};
-pub use process::{NormalSpread, Process, ProcessRefusal, Shape, Spread};
+pub use process::{BoundedShape, NormalWidth, Process, ProcessRefusal, Shape, Spread};
 pub use refusal::{ClosingRefusal, NameRefusal, StudyRefusal, VariableRefusal, row, shown};
 pub use requirement::{Cause, Requirement, RequirementRefusal, Violation};
 pub use shared_effect::{ActsOn, SharedEffect, SharedEffectRefusal};

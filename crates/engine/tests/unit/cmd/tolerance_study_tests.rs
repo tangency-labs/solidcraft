@@ -147,60 +147,74 @@ fn a_refused_study_names_the_row_and_the_reason() {
     assert!(e.contains("maximum"), "{e}");
 }
 
-/// The tracker's example of #36588: sigma 0.166667 mm, -0.1 to 0.9 mm, shares of 36 % and 64 %. The
-/// worst case and `satisfied` are the same with and without processes.
+/// The tracker's example of #36588: 0.166667 mm, -0.1 to 0.9 mm, shares of 36 % and 64 %. That is
+/// today's assumption, which the reply names, and Cp 1 says the same. No process changes the worst
+/// case or `satisfied`.
 #[test]
 fn normal_processes_give_the_gap_a_spread() {
     let mut p = gap(0.3, 0.4, json!({"min": 0, "max": 1}));
-    let plain = run(&p);
-    assert_eq!(plain["processes"], json!([]));
-    assert!(plain["closing_dimensions"][0].get("spread").is_none(), "{plain:#}");
-    p["variables"][0]["process"] = json!({"kind": "normal"});
-    p["variables"][1]["process"] = json!({"kind": "normal", "sigma_level": 3});
-    let r = run(&p);
-    let d = &r["closing_dimensions"][0];
-    for key in ["satisfied", "min", "max", "violations"] {
-        assert_eq!(d[key], plain["closing_dimensions"][0][key], "{key}");
+    let assumed = run(&p);
+    assert_eq!((&assumed["processes"][1]["source"], &assumed["processes"][1]["from_limits"]), (&json!("default"), &json!(true)));
+    p["default_process"] = json!({"kind": "normal", "cp": 1});
+    p["variables"][1]["process"] = json!({"kind": "normal", "std_dev": 0.4 / 3.0});
+    let given = run(&p);
+    assert_eq!((&given["processes"][0]["source"], &given["processes"][1]["source"]), (&json!("study"), &json!("variable")));
+    assert_eq!(given["processes"][0]["from_limits"], false);
+    // Three sigma on each side.
+    assert_eq!(given["processes"][0]["outside_limits"]["above_ppm"].as_f64().unwrap().round(), 1350.0);
+    for r in [&assumed, &given] {
+        let spread = &r["closing_dimensions"][0]["spread"];
+        near(&spread["std_dev"], 1.0 / 6.0);
+        near(&spread["min"], -0.1);
+        near(&spread["max"], 0.9);
+        near(&spread["variance_shares"][0]["share"], 0.36);
+        near(&spread["variance_shares"][1]["share"], 0.64);
+        assert_eq!(spread["failures"]["below_ppm"].as_f64().unwrap().round(), 8198.0);
+        assert_eq!(spread["failures"]["above_ppm"].as_f64().unwrap().round(), 159.0);
     }
-    let spread = &d["spread"];
-    near(&spread["sigma"], 1.0 / 6.0);
-    near(&spread["min"], -0.1);
-    near(&spread["max"], 0.9);
-    near(&spread["variance_shares"][0]["share"], 0.36);
-    near(&spread["variance_shares"][1]["share"], 0.64);
-    assert_eq!(spread["failures"]["below_ppm"].as_f64().unwrap().round(), 8198.0);
-    assert_eq!(spread["failures"]["above_ppm"].as_f64().unwrap().round(), 159.0);
-    assert_eq!(r["processes"][1]["from_limits"], true);
+    p["default_process"] = json!({"kind": "limits_only"});
+    p["variables"][1].as_object_mut().unwrap().remove("process");
+    let bare = run(&p);
+    assert!(bare["closing_dimensions"][0].get("spread").is_none(), "{bare:#}");
+    assert_eq!(bare["processes"][0], json!({"variable": "Housing", "source": "study", "from_limits": false}));
+    for key in ["satisfied", "min", "max", "violations"] {
+        assert_eq!(bare["closing_dimensions"][0][key], assumed["closing_dimensions"][0][key], "{key}");
+        assert_eq!(bare["closing_dimensions"][0][key], given["closing_dimensions"][0][key], "{key}");
+    }
 }
 
 #[test]
-fn a_measured_process_is_used_as_given() {
+fn a_known_process_is_used_as_given() {
     let mut p = gap(0.3, 0.4, json!({"min": 0}));
-    p["variables"][0]["process"] = json!({"kind": "normal", "mean": 30.1, "sigma": 0.02});
-    p["variables"][1]["process"] = json!({"kind": "bounded", "shape": "triangular", "min": 29.5, "max": 29.8});
+    p["variables"][0]["process"] = json!({"kind": "normal", "mean_offset": 0.1, "std_dev": 0.02});
+    p["variables"][1]["process"] = json!({"kind": "bounded", "shape": "triangular", "lower": 29.5, "upper": 29.8});
     let r = run(&p);
-    assert_eq!(r["processes"][0], json!({"variable": "Housing", "kind": "normal", "mean": 30.1, "sigma": 0.02, "from_limits": false}));
-    let insert = &r["processes"][1];
-    assert_eq!((&insert["kind"], &insert["min"], &insert["from_limits"]), (&json!("triangular"), &json!(29.5), &json!(false)));
+    let (housing, insert) = (&r["processes"][0], &r["processes"][1]);
+    near(&housing["mean"], 30.1);
+    assert_eq!(housing["std_dev"], 0.02);
+    assert_eq!((&insert["distribution"], &insert["lower"], &insert["upper"]), (&json!("triangular"), &json!(29.5), &json!(29.8)));
+    assert!(insert.get("outside_limits").is_none(), "{insert}");
     // 30.1 - 29.65; the triangle's half width over sqrt 6.
     let spread = &r["closing_dimensions"][0]["spread"];
     near(&spread["mean_min"], 0.45);
-    near(&spread["sigma"], (0.02_f64.powi(2) + 0.15_f64.powi(2) / 6.0).sqrt());
+    near(&spread["std_dev"], (0.02_f64.powi(2) + 0.15_f64.powi(2) / 6.0).sqrt());
     assert_eq!(spread["all_normal"], false);
 
     p["variables"][1]["process"] = json!({"kind": "limits_only"});
-    let r = run(&p);
-    assert_eq!(r["processes"].as_array().unwrap().len(), 1);
-    assert_eq!(r["closing_dimensions"][0]["spread"]["limits_only"], json!(["Insert"]));
+    assert_eq!(run(&p)["closing_dimensions"][0]["spread"]["limits_only"], json!(["Insert"]));
 
     for (process, why) in [
-        (json!({"kind": "normal", "sigma": 0.1, "sigma_level": 3}), "give `sigma` or `sigma_level`, not both"),
-        (json!({"kind": "normal", "sigma": -0.1}), "`sigma` must be finite and >= 0"),
-        (json!({"kind": "bounded", "min": 2, "max": 1}), "`min` (2) must be <= `max` (1)"),
+        (json!({"kind": "normal", "std_dev": 0.1, "cp": 1}), "give either `std_dev` or `cp`"),
+        (json!({"kind": "normal"}), "give either `std_dev` or `cp`"),
+        (json!({"kind": "normal", "std_dev": -0.1}), "`std_dev` must be finite and >= 0"),
+        (json!({"kind": "bounded", "lower": 2, "upper": 1}), "`lower` (2) must be <= `upper` (1)"),
+        (json!({"kind": "from_limits", "shape": "uniform", "sigma_level": 3}), "`sigma_level` is for the shape `normal`"),
     ] {
         p["variables"][1]["process"] = process;
         assert_eq!(refusal(&p), format!("variables[1] (`Insert`): `process`: {why}"));
     }
+    p["variables"][1] = json!({"name": "Insert", "nominal": 29.6, "process": {"kind": "normal", "cp": 1}});
+    assert!(refusal(&p).ends_with("`cp` needs a lower and an upper limit that differ: give `std_dev` instead"));
     p["variables"][1]["process"] = json!({"kind": "normal", "sigm": 0.1});
     assert!(refusal(&p).contains("sigm"));
 }
@@ -210,15 +224,15 @@ fn a_measured_process_is_used_as_given() {
 #[test]
 fn a_shared_effect_changes_the_spread_and_not_the_worst_case() {
     let mut p = gap(0.06, 0.03, json!({"min": 0.35}));
-    p["variables"][0]["process"] = json!({"kind": "normal", "sigma": 0.02});
-    p["variables"][1]["process"] = json!({"kind": "normal", "sigma": 0.01});
+    p["variables"][0]["process"] = json!({"kind": "normal", "std_dev": 0.02});
+    p["variables"][1]["process"] = json!({"kind": "normal", "std_dev": 0.01});
     let alone = run(&p);
-    near(&alone["closing_dimensions"][0]["spread"]["sigma"], 5e-4_f64.sqrt());
-    let clamping = |sigma: f64| json!([{"name": " Same clamping ", "sigma": sigma, "acts_on": [{"variable": "Housing"}, {"variable": " Insert ", "factor": 1}]}]);
+    near(&alone["closing_dimensions"][0]["spread"]["std_dev"], 5e-4_f64.sqrt());
+    let clamping = |sigma: f64| json!([{"name": " Same clamping ", "std_dev": sigma, "acts_on": [{"variable": "Housing"}, {"variable": " Insert ", "factor": 1}]}]);
     p["shared_effects"] = clamping(0.01);
     let mut together = run(&p);
     let spread = &together["closing_dimensions"][0]["spread"];
-    near(&spread["sigma"], 3e-4_f64.sqrt());
+    near(&spread["std_dev"], 3e-4_f64.sqrt());
     let shares = spread["variance_shares"].as_array().unwrap();
     assert_eq!(shares.len(), 3);
     assert_eq!(shares[2], json!({"shared_effect": "Same clamping", "share": 0.0}));
@@ -230,33 +244,33 @@ fn a_shared_effect_changes_the_spread_and_not_the_worst_case() {
     p["closing_dimensions"][0]["equation"]["terms"][1]["coefficient"] = json!(1);
     let sum = run(&p);
     let spread = &sum["closing_dimensions"][0]["spread"];
-    near(&spread["sigma"], 7e-4_f64.sqrt());
+    near(&spread["std_dev"], 7e-4_f64.sqrt());
     near(&spread["variance_shares"][0]["share"], 3.0 / 7.0);
     near(&spread["variance_shares"][2]["share"], 4.0 / 7.0);
 
-    let on = |acts_on: Value| json!([{"name": "Setup", "sigma": 0.001, "acts_on": acts_on}]);
+    let on = |acts_on: Value| json!([{"name": "Setup", "std_dev": 0.001, "acts_on": acts_on}]);
     for (effects, why) in [
         (
             clamping(0.011),
-            "shared_effects[0] (`Same clamping`): acts_on[1]: the shared part of `Insert` is larger than its whole spread, which includes it: give the effect a smaller `sigma` or `factor`",
+            "shared_effects[0] (`Same clamping`): acts_on[1]: the shared part of `Insert` is larger than its whole spread, which includes it: give the effect a smaller `std_dev` or `factor`",
         ),
         (on(json!([{"variable": "Insrt"}])), "shared_effects[0] (`Setup`): acts_on[0]: the study has no variable `Insrt`"),
         (on(json!([])), "shared_effects[0] (`Setup`): `acts_on` must name at least 1 variable"),
         (on(json!(vec![json!({"variable": "Insert"}); 257])), "shared_effects[0] (`Setup`): `acts_on` accepts at most 256 items"),
-        (json!(vec![json!({"name": "a", "sigma": 0, "acts_on": []}); 257]), "`variables` and `shared_effects` accept at most 256 items together"),
+        (json!(vec![json!({"name": "a", "std_dev": 0, "acts_on": []}); 257]), "`variables` and `shared_effects` accept at most 256 items together"),
     ] {
         p["shared_effects"] = effects;
         assert_eq!(refusal(&p), why);
     }
-    p["shared_effects"] = json!([{"name": "Setup", "sigm": 0.5, "acts_on": []}]);
-    assert!(refusal(&p).contains("sigm"));
+    p["shared_effects"] = json!([{"name": "Setup", "stddev": 0.5, "acts_on": []}]);
+    assert!(refusal(&p).contains("stddev"));
 }
 
-/// The gap of #36588 with both parts normal, and `more` in the insert's process.
+/// The gap of #36588 with both parts normal by their limits, and `more` in the insert's process.
 fn drifting(more: &[(&str, f64)]) -> Value {
     let mut p = gap(0.3, 0.4, json!({"min": 0, "max": 1}));
     for i in 0..2 {
-        p["variables"][i]["process"] = json!({"kind": "normal"});
+        p["variables"][i]["process"] = json!({"kind": "from_limits"});
     }
     for (key, value) in more {
         p["variables"][1]["process"][*key] = json!(value);
@@ -289,13 +303,15 @@ fn a_drift_widens_the_range_in_full() {
         (&[("shift_share", 1.5)][..], "`shift_share` must be from 0 to 1"),
         (&[("drift", -0.1)], "`drift` must be finite and >= 0"),
         (&[("drift", 0.1), ("shift_share", 0.5)], "give `drift` or `shift_share`, not both"),
-        (
-            &[("sigma", 0.1), ("shift_share", 0.5)],
-            "`shift_share` divides the limits between drift and spread and cannot go with a measured `sigma`: give `drift` in mm instead",
-        ),
     ] {
         assert_eq!(refusal(&drifting(more)), format!("variables[1] (`Insert`): `process`: {why}"));
     }
+    // Known production has a drift in mm and no share of the limits.
+    let mut known = drifting(&[]);
+    known["variables"][1]["process"] = json!({"kind": "normal", "cp": 1, "drift": 0.1});
+    near(&run(&known)["closing_dimensions"][0]["spread"]["max"], 1.0);
+    known["variables"][1]["process"] = json!({"kind": "normal", "cp": 1, "shift_share": 0.5});
+    assert!(refusal(&known).contains("shift_share"));
 }
 
 /// 0.5 mm widened by 1.5 is 0.75 mm, wider than the worst case. Nothing else in the reply changes.
@@ -317,6 +333,7 @@ fn a_planning_factor_adds_an_allowance_and_changes_no_failure_rate() {
         assert_eq!(refusal(&p), "`planning_factor` must be from 1 to 10");
     }
     let mut unknown = gap(0.3, 0.4, json!({"min": 0}));
+    unknown["default_process"] = json!({"kind": "limits_only"});
     unknown["planning_factor"] = json!(1.5);
     assert!(run(&unknown)["closing_dimensions"][0].get("planning").is_none(), "nothing says how the parts spread");
 }

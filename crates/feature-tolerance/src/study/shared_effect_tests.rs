@@ -1,14 +1,16 @@
-use super::super::{ClosingDimension, ClosingResult, EffectShare, Equation, Limits, Linear, NormalSpread, Requirement, Shape, Term, evaluate};
+use super::super::{
+    ClosingDimension, ClosingResult, EffectShare, Equation, Limits, Linear, NormalWidth, Process, Requirement, Shape, Term, evaluate,
+};
 use super::*;
 
 fn seat(name: &str, sigma: f64) -> Variable {
     let mut variable = Variable::new(name, 10.0, Limits::symmetric(0.1));
-    variable.process = Process::Normal { mean: None, spread: NormalSpread::Sigma(sigma) };
+    variable.process = Process::Normal { mean_offset: 0.0, width: NormalWidth::StdDev(sigma) };
     variable
 }
 
 fn effect(name: &str, sigma: f64, acts_on: &[(usize, f64)]) -> SharedEffect {
-    SharedEffect { name: name.into(), sigma, acts_on: acts_on.iter().map(|&(variable, factor)| ActsOn { variable, factor }).collect() }
+    SharedEffect { name: name.into(), std_dev: sigma, acts_on: acts_on.iter().map(|&(variable, factor)| ActsOn { variable, factor }).collect() }
 }
 
 /// Seat A of 0.02 mm and `sign` times seat B of `b`, with C of 0.01 mm in no equation.
@@ -99,7 +101,7 @@ fn the_worst_case_reads_no_shared_effect() {
 #[test]
 fn a_refused_effect_names_its_row() {
     let said = |study: &Study| evaluate(study).unwrap_err().to_string();
-    let large = "is larger than its whole spread, which includes it: give the effect a smaller `sigma` or `factor`";
+    let large = "is larger than its whole spread, which includes it: give the effect a smaller `std_dev` or `factor`";
     for (effects, why) in [
         (vec![clamping(0.011)], format!("shared_effects[0] (`Same clamping`): acts_on[1]: the shared part of `B` {large}")),
         // 0.008 and 0.007 make 0.01063 of B's 0.01, though each alone fits.
@@ -109,8 +111,8 @@ fn a_refused_effect_names_its_row() {
         ),
         (vec![clamping(0.01), clamping(0.0)], "shared_effects[1] (`Same clamping`): shared_effects[0] has the same name".into()),
         (vec![effect(" ", 0.01, &[(0, 1.0)])], "shared_effects[0]: `name` must not be empty".into()),
-        (vec![clamping(-0.01)], "shared_effects[0] (`Same clamping`): `sigma` must be finite and >= 0".into()),
-        (vec![clamping(f64::NAN)], "shared_effects[0] (`Same clamping`): `sigma` must be finite and >= 0".into()),
+        (vec![clamping(-0.01)], "shared_effects[0] (`Same clamping`): `std_dev` must be finite and >= 0".into()),
+        (vec![clamping(f64::NAN)], "shared_effects[0] (`Same clamping`): `std_dev` must be finite and >= 0".into()),
         (vec![effect("E", 0.01, &[])], "shared_effects[0] (`E`): `acts_on` must name at least 1 variable".into()),
         (vec![effect("E", 0.01, &[(9, 1.0)])], "shared_effects[0] (`E`): acts_on[0]: the study has no such variable".into()),
         (vec![effect("E", 0.01, &[(0, 1.0), (0, 1.0)])], "shared_effects[0] (`E`): acts_on[1]: `A` is named twice".into()),
@@ -120,8 +122,8 @@ fn a_refused_effect_names_its_row() {
         assert_eq!(said(&seats(0.01, -1.0, effects)), why);
     }
     let mut study = seats(0.01, -1.0, vec![clamping(0.005)]);
-    for process in [Process::LimitsOnly, Process::Bounded { shape: Shape::Uniform, min: None, max: None }] {
+    for process in [Process::LimitsOnly, Process::FromLimits { shape: Shape::Uniform, sigma_level: 3.0 }] {
         study.variables[1].process = process;
-        assert_eq!(said(&study), "shared_effects[0] (`Same clamping`): acts_on[1]: `B` needs a `process` of kind `normal`");
+        assert_eq!(said(&study), "shared_effects[0] (`Same clamping`): acts_on[1]: `B` needs a normal `process`");
     }
 }

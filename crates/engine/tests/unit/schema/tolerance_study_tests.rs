@@ -18,7 +18,10 @@ fn request(requirement: &Value) -> Value {
 
 #[test]
 fn schema_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<ToleranceStudyParams>(), &["closing_dimensions", "planning_factor", "shared_effects", "variables"]);
+    assert_keys(
+        input_schema_for::<ToleranceStudyParams>(),
+        &["closing_dimensions", "default_process", "planning_factor", "shared_effects", "variables"],
+    );
 }
 
 #[test]
@@ -33,24 +36,21 @@ fn tolerance_study_replies_with_its_schema() {
     }
     // Every kind of process, and a spread with and without failure rates.
     for (requirement, process) in [
-        (json!({"min": 0}), json!({"kind": "normal", "sigma": 0.003})),
-        (json!(null), json!({"kind": "bounded", "shape": "uniform", "min": 9.99})),
+        (json!({"min": 0}), json!({"kind": "normal", "std_dev": 0.003})),
+        (json!(null), json!({"kind": "bounded", "shape": "uniform", "lower": 9.99, "upper": 10.01})),
         (json!({"max": 1}), json!({"kind": "limits_only"})),
     ] {
         let mut p = request(&requirement);
         p["variables"][0]["process"] = process;
-        p["variables"][1]["process"] = json!({"kind": "normal"});
+        p["default_process"] = json!({"kind": "from_limits", "sigma_level": 4});
         let r = session_at(ParamCheck::Strict).execute("tolerance.study.evaluate", &p).unwrap();
         assert!(r["closing_dimensions"][0]["spread"].is_object(), "{r}");
         assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
     }
     let mut together = request(&json!({"min": 0}));
-    for i in 0..2 {
-        together["variables"][i]["process"] = json!({"kind": "normal"});
-    }
-    together["shared_effects"] = json!([{"name": "Setup", "sigma": 0.002, "acts_on": [{"variable": "Bore"}, {"variable": "Pin", "factor": -1}]}]);
-    together["variables"][0]["process"]["drift"] = json!(0.001);
-    together["variables"][1]["process"]["shift_share"] = json!(0.25);
+    together["shared_effects"] = json!([{"name": "Setup", "std_dev": 0.002, "acts_on": [{"variable": "Bore"}, {"variable": "Pin", "factor": -1}]}]);
+    together["variables"][0]["process"] = json!({"kind": "normal", "std_dev": 0.005, "drift": 0.001});
+    together["variables"][1]["process"] = json!({"kind": "from_limits", "shift_share": 0.25});
     together["planning_factor"] = json!(1.5);
     let r = session_at(ParamCheck::Strict).execute("tolerance.study.evaluate", &together).unwrap();
     assert!(r["closing_dimensions"][0]["planning"].is_object(), "{r}");

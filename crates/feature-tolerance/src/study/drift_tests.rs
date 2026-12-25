@@ -1,7 +1,7 @@
 //! Drift, shift shares and the planning factor (#36609), on half widths of 0.3 and 0.4 mm at three sigma.
 
 use super::super::{
-    ActsOn, ClosingDimension, ClosingResult, Equation, Limits, Linear, NormalSpread, Process, Requirement, SharedEffect, Study, Term, Variable,
+    ActsOn, ClosingDimension, ClosingResult, Equation, Limits, Linear, NormalWidth, Process, Requirement, Shape, SharedEffect, Study, Term, Variable,
     evaluate,
 };
 use super::Drift;
@@ -10,7 +10,6 @@ use super::Drift;
 fn gap(drifts: [Drift; 2]) -> Study {
     let made = |name: &str, nominal: f64, tolerance: f64, drift: Drift| {
         let mut variable = Variable::new(name, nominal, Limits::symmetric(tolerance));
-        variable.process = Process::Normal { mean: None, spread: NormalSpread::default() };
         variable.drift = drift;
         variable
     };
@@ -71,10 +70,10 @@ fn a_shift_share_leads_from_the_statistical_range_to_the_worst_case() {
 fn a_shared_effect_does_not_cancel_a_drift() {
     let mut study = gap([Drift::Limit(0.1), Drift::Limit(0.2)]);
     for variable in &mut study.variables {
-        variable.process = Process::Normal { mean: Some(variable.nominal), spread: NormalSpread::Sigma(0.02) };
+        variable.process = Process::Normal { mean_offset: 0.0, width: NormalWidth::StdDev(0.02) };
     }
     let acts_on = [0, 1].map(|variable| ActsOn { variable, factor: 1.0 }).to_vec();
-    study.shared_effects = vec![SharedEffect { name: "Setup".into(), sigma: 0.02, acts_on }];
+    study.shared_effects = vec![SharedEffect { name: "Setup".into(), std_dev: 0.02, acts_on }];
     let spread = result(&study).spread.unwrap();
     assert_eq!((spread.sigma, spread.effective_count), (0.0, None));
     close(spread.range.min, 0.1);
@@ -130,13 +129,27 @@ fn numbers_out_of_range_are_refused() {
         assert_eq!(said(&gap([drift, Drift::None])), format!("variables[0] (`Housing`): `process`: {why}"));
     }
     let mut study = gap([Drift::None, Drift::Share(0.5)]);
-    study.variables[1].process = Process::Normal { mean: None, spread: NormalSpread::Sigma(0.1) };
-    let measured = "`shift_share` divides the limits between drift and spread and cannot go with a measured `sigma`: give `drift` in mm instead";
-    assert_eq!(said(&study), format!("variables[1] (`Insert`): `process`: {measured}"));
-    study.variables[1].process = Process::LimitsOnly;
-    assert_eq!(said(&study), "variables[1] (`Insert`): `process`: a drifting mean needs a process of kind `normal`");
+    let known = "`shift_share` divides the limits between drift and spread, so it needs a process assumed from them: give `drift` in mm instead";
+    for width in [NormalWidth::StdDev(0.1), NormalWidth::Cp(1.0)] {
+        study.variables[1].process = Process::Normal { mean_offset: 0.0, width };
+        assert_eq!(said(&study), format!("variables[1] (`Insert`): `process`: {known}"));
+    }
+    for process in [Process::LimitsOnly, Process::FromLimits { shape: Shape::Uniform, sigma_level: 3.0 }] {
+        study.variables[1].process = process;
+        assert_eq!(said(&study), "variables[1] (`Insert`): `process`: a drifting mean needs a normal process");
+    }
     for factor in [0.9, 10.1, f64::NAN, f64::INFINITY] {
         let study = Study { planning_factor: Some(factor), ..gap([Drift::None; 2]) };
         assert_eq!(said(&study), "`planning_factor` must be from 1 to 10");
+    }
+}
+
+/// ±0.3 at three sigma: 1350 in a million parts pass each limit. A mean that moves by 0.1 is two
+/// sigma from the nearer one: 22750.
+#[test]
+fn parts_outside_their_limits_are_counted_at_the_worse_end() {
+    for (drift, share) in [(Drift::None, 0.001_349_898_032), (Drift::Limit(0.1), 0.022_750_131_948)] {
+        let (below, above) = gap([drift, Drift::None]).variables[0].spread().unwrap().unwrap().outside_limits.unwrap();
+        assert!((below - share).abs() < 1e-9 && (above - share).abs() < 1e-9, "{drift:?}: {below}, {above}");
     }
 }
