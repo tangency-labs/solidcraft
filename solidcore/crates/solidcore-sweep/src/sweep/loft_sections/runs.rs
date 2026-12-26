@@ -1953,6 +1953,64 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn varying_breaks_keep_the_speed_ratio_to_a_tangent_line() {
+        let sections: Vec<_> = (0..10)
+            .map(|i| {
+                let z = f64::from(i);
+                let b = 0.49 + 0.02 * z / 9.0;
+                // x = 3u on both spans. The line matches the final derivative (3, 0, 0).
+                let joint = [3.0 * b, 0.0, z];
+                let end = [3.0, 1.0, z];
+                RunSection {
+                    pieces: vec![
+                        cubic([[0.0, 1.0, z], [b, 0.0, z], [2.0 * b, 0.0, z], joint]),
+                        cubic([joint, [1.0 + 2.0 * b, 0.0, z], [2.0 + b, 1.0, z], end]),
+                        line(end, [6.0, 1.0, z]),
+                    ],
+                    joins: vec![false, true, false],
+                }
+            })
+            .collect();
+        let runs = loft_runs(&sections, false, true).unwrap();
+        assert!(runs.iter().all(|row| row.len() == 2));
+        let disagreement = joint_disagreement(&runs, &one_loop(0, 2), false);
+        assert!(disagreement < 1e-10, "joint disagreement: {disagreement}");
+    }
+
+    #[test]
+    fn varying_bows_keep_smooth_knots_and_their_chord_parameters() {
+        let sections: Vec<_> = (0..8)
+            .map(|i| {
+                let t = f64::from(i) / 7.0;
+                let pts: Vec<_> = (0..8)
+                    .map(|j| {
+                        let x = 2.0 * f64::from(j) / 7.0 - 1.0;
+                        [20.0 * x, (2.0 + t) * (1.0 - x * x), 120.0 * t]
+                    })
+                    .collect();
+                RunSection {
+                    pieces: fit(&pts),
+                    joins: vec![true; 7],
+                }
+            })
+            .collect();
+        let runs = loft_runs(&sections, false, true).unwrap();
+        for (section, row) in sections.iter().zip(&runs) {
+            // A common basis must not introduce creases or move the section's
+            // fit parameters: the loft interpolates across rows at fixed u.
+            let curve = &row[0].curve;
+            let single = loft_runs(std::slice::from_ref(section), false, true).unwrap();
+            let original = &single[0][0].curve;
+            assert!(interior(curve.degree, &curve.knots)
+                .iter()
+                .all(|&(_, m)| m < curve.degree));
+            for &u in &original.knots {
+                assert!(at(curve, u).distance(at(original, u)) < 1e-10);
+            }
+        }
+    }
+
     /// A fit point spline's spans join into one curve that passes through the same points, C2:
     /// every joint knot is simple, on chord-length knots.
     #[test]

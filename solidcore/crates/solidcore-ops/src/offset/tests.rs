@@ -16583,6 +16583,83 @@ fn a_lying_holes_inset_dipping_through_the_open_bottom_never_leaves_the_plate_so
     }
 }
 
+/// solidcraft#38155: a 60 x 44 x 20 plate with a hole of radius 2.72 along x (axis y = 0.79,
+/// z = 4.3294) and an upright hole of radius 3.35 about (2.15, 0.18), shelled 1.68 inward open at
+/// the bottom. The upright hole is the wider one, so the lying hole cuts two windows in its wall,
+/// one at each side. Grown by the wall the lying hole has radius 4.4 and reaches 0.0706 below
+/// the bottom, so both windows' insets cross the foot of the upright hole's inset, at
+/// y = 0.79 -+ sqrt(4.4^2 - 4.3294^2) = 0.005 and 1.575.
+///
+/// `turned_cylinder`'s seam, at 35.1 degrees, runs through the window at +x, which spans -39.0 to
+/// 83.7 degrees: that window is part of the seam's loop, which crosses itself. Only the crossings
+/// of the other window were cut, and the plate came back solid without a message. The seam at
+/// 270 degrees runs between the windows. The part must come out hollow or be refused.
+///
+/// By sections across y, with the plate's box moved in by g and the holes grown by g: the lying
+/// hole's height at y is h + min(h, 4.3294), h = sqrt(r^2 - (y - 0.79)^2), as the box ends at
+/// z = 0; its length is the box's less the upright hole's chord 2 sqrt(R^2 - (y - 0.18)^2). It
+/// lies wholly between the upright hole's sides (-1.93..3.51 in -3.17..3.53, and grown
+/// -3.61..5.19 in -4.85..5.21). The rest is the box less the upright hole. That gives the plate
+/// 50 837.84 and the shell 13 027.69.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and the seam's turn, not ops geometry
+fn a_plate_whose_lying_hole_dips_through_the_open_bottom_beside_a_wider_hole_is_not_left_solid() {
+    all_fixes();
+    let (wall, height) = (1.68, 4.3294_f64);
+    let left = |g: f64| {
+        let (r, upright, top) = (2.72 + g, 3.35 + g, 20.0 - g);
+        let (long, wide) = (60.0 - 2.0 * g, 44.0 - 2.0 * g);
+        let section = |y: f64| {
+            let h = (r * r - (y - 0.79) * (y - 0.79)).max(0.0).sqrt();
+            let chord = 2.0 * (upright * upright - (y - 0.18) * (y - 0.18)).sqrt();
+            (h + h.min(height)) * (long - chord)
+        };
+        let dip = (r * r - height * height).max(0.0).sqrt();
+        let lying = integral(0.79 - r, 0.79 - dip, section)
+            + integral(0.79 - dip, 0.79 + dip, section)
+            + integral(0.79 + dip, 0.79 + r, section);
+        (long * wide - PI * upright * upright) * top - lying
+    };
+    let want = left(0.0) - left(wall);
+    assert!((left(0.0) - 50_837.84).abs() < 0.006, "{}", left(0.0));
+    assert!((want - 13_027.69).abs() < 0.006, "{want}");
+
+    for seam in [0.6131_f64, 1.5 * PI] {
+        let plate = make_box([-30.0, -22.0, 0.0], [60.0, 44.0, 20.0]).unwrap();
+        let lying = make_cylinder([0.0; 3], 2.72, 62.0).unwrap();
+        lying
+            .transform(&[
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [-31.0, 0.79, height, 1.0],
+            ])
+            .unwrap();
+        let upright = make_cylinder([0.0; 3], 3.35, 40.0).unwrap();
+        let (s, k) = det::sin_cos(seam);
+        upright
+            .transform(&[
+                [k, s, 0.0, 0.0],
+                [-s, k, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [2.15, 0.18, -1.0, 1.0],
+            ])
+            .unwrap();
+        let b = [lying, upright].into_iter().fold(plate, |b, hole| {
+            crate::boolean::boolean(b, hole, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap()
+        });
+        assert!(rel(volume(&b), left(0.0)) < 1e-7, "seam {seam}: the plate");
+        let bottom = face(&b, &order(&b), |x| x.max.z.abs() < 1e-6);
+        if shell(&b, &order(&b), &[bottom], -wall).is_ok() {
+            let v = volume(&b);
+            assert!(rel(v, want) < 1e-7, "seam {seam}: {v} {want}");
+            assert!(b.is_manifold_solid().unwrap(), "seam {seam}");
+        }
+    }
+}
+
 /// A piece of a section in the plane: a disc (its centre and radius) or a rectangle (its low
 /// and high corners).
 #[derive(Clone, Copy, Debug)]

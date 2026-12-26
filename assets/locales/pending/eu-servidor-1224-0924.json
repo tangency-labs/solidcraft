@@ -1,0 +1,25 @@
+{
+  "eu": {
+    "cmd.design_notes.clear": "Ezabatu gordetako oharrak",
+    "cmd.design_notes.list": "Zerrendatu gordetako oharrak",
+    "cmd.design_notes.record": "Gorde oharrak",
+    "forms.bridge.blend": "Nahasketa",
+    "forms.bridge.blend_range": "Nahasketak 0tik 1era bitarteko zenbakia izan behar du.",
+    "forms.bridge.help": "Segmentuak zirrikituan zeharreko aurpegi-errenkadak dira. 1eko nahasketak bi irekieretako aurpegiei jarraitzen die; 0koak zuzen doa. Bihurriak parekatzea puntu osotan biratzen du.",
+    "forms.bridge.segments_range": "Segmentuek 1etik 64ra bitarteko zenbaki osoa izan behar dute.",
+    "forms.bridge.twist_range": "Bihurriak -256tik 256ra bitarteko zenbaki osoa izan behar du.",
+    "ui.agent_chat_delete_notes": "Ezabatu gordetako oharrak ({count})",
+    "ui.agent_chat_notes_deleted": "Gordetako oharrak ezabatu dira. Gorde diseinua haien fitxategitik kentzeko.",
+    "ui.agent_chat_save_notes": "Gorde oharrak",
+    "ui.agent_chat_save_notes_tip": "Gorde ohar bat diseinuan Laguntzaileak aldatzen duen bakoitzean: ordua, zure eskaera eta aldatu dituen eragiketak eta parametroak. Oharrak diseinu-fitxategian gordetzen dira eta partekatzean harekin joaten dira.",
+    "ui.draft_tangent_tip": "Bete azpisartuneak plano neutroraino pareta tangenteekin. Tira planoarekiko perpendikularki, zilindro batean zehar, eraztun baten ardatzean zehar edo esfera baten edozein norabidetan. Erabili 0° silueta lortzeko edo 90° baino beheragoko konizitatea.",
+    "ui.drawing_auto_mark.hide_line": "Ezkutatu erdiko lerroa",
+    "ui.drawing_auto_mark.hide_mark": "Ezkutatu zentro-marka",
+    "ui.drawing_auto_mark.show_hidden": "Erakutsi ezkutatutako zentro-markak",
+    "ui.drawing_dimension_tool.round_end": "Ertz biribilaren muturra",
+    "ui.drawing_dimension_tool.round_end.centre": "Zentroa",
+    "ui.drawing_dimension_tool.round_end.far": "Alde urruna",
+    "ui.drawing_dimension_tool.round_end.near": "Alde hurbila",
+    "ui.drawing_dimension_tool.side_missing": "Arkua ez da alde horretara iristen."
+  }
+}

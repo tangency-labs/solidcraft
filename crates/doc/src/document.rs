@@ -187,6 +187,10 @@ pub enum PlaneRef {
         /// sketch stays where it was saved.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         old_frame: bool,
+        /// Of the two planes that halve the angles between planes that meet, the one that halves
+        /// the larger angle, square to the usual one (#36621).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        other_bisector: bool,
     },
     /// Through two straight edges (lines) that lie in one plane.
     TwoEdges { a: Box<GeoRef>, b: Box<GeoRef> },
@@ -682,6 +686,25 @@ pub enum FilletTrim {
 impl FilletTrim {
     pub fn is_default(&self) -> bool {
         *self == FilletTrim::Both
+    }
+}
+
+/// Which surface a two-sided Surface Chamfer's first distance is along (#32436).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChamferReference {
+    /// At each seam, the one facing up most.
+    #[default]
+    Upward,
+    /// The first, `a`, at every seam.
+    First,
+    /// The second, `b`, at every seam.
+    Second,
+}
+
+impl ChamferReference {
+    pub fn is_default(&self) -> bool {
+        *self == ChamferReference::Upward
     }
 }
 
@@ -2846,13 +2869,21 @@ pub enum FeatureKind {
         #[serde(default)]
         direction: crate::end_cap::Direction,
     },
-    /// Turns one frame member about its own line: the step's `angle` is added to the member's own
+    /// Turns one frame member about its own line, and may move it square to that line: the step's `angle` is added to the member's own
     /// `angle` for that line, about the centre of the profile (`eval_frame::member_turns`, the
     /// latest active step winning); the member is rebuilt turned.
     FrameMemberTurn {
         member: crate::end_cap::Member,
         #[walk(angle = "Angle")]
         angle: Expr,
+        /// How far the member stands from where the Frame Member laid it, along its profile's x and y as they lie
+        /// before this turn, so another angle turns it about where it stands. None: not moved.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Move Across")]
+        move_across: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Move Up")]
+        move_up: Option<Expr>,
     },
     /// Structural members (#4003): one body per selected line, arc or pair of points,
     /// or one continuous tangent sketch path. Ordinary straight members retain corner processing.
@@ -4209,6 +4240,10 @@ pub enum FeatureKind {
         /// are. Designs saved before keep a wall per span, so their stored face names resolve.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         whole_curves: bool,
+        /// Leave construction curves out of the walls. New features save it. Designs saved before
+        /// have none, and still build a wall from a construction curve that was picked by name.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        omit_construction: bool,
     },
     /// A body taken apart: each face at `faces` (every face when empty) its own surface body,
     /// the faces left one surface body under the body's name. A solid comes apart into surfaces.
@@ -4286,6 +4321,10 @@ pub enum FeatureKind {
         /// stored face names resolve.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         whole_curves: bool,
+        /// Leave construction curves out of the walls. New features save it. Designs saved before
+        /// have none, and still turn a construction curve that was picked by name.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        omit_construction: bool,
     },
     /// A surface body swept along a chain of sketch curves from open curve chains and the
     /// boundaries of profiles: walls only, no caps.
@@ -4337,6 +4376,11 @@ pub enum FeatureKind {
         /// span, so their stored face names resolve.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         whole_curves: bool,
+        /// Leave construction curves out of the profile. The path and the guide rails are
+        /// followed either way. New features save it. Designs saved before have none, and still
+        /// sweep a construction curve that was picked as a profile curve.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        omit_construction: bool,
         /// `stays_surface` is followed along a body's edges (`path_body`) too (#36288). Sweeps
         /// saved before it say `stays_surface` there and made a solid of a result that closes
         /// all the same: without this they still do, so what is built on them keeps its result.
@@ -4417,6 +4461,11 @@ pub enum FeatureKind {
         /// anew has it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         measured_spacing: bool,
+        /// Leave construction curves out of every planar section. A body's edges and a 3D wire
+        /// are not construction. New features save it. Designs saved before have none, and still
+        /// loft a construction curve that was picked in a section.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        omit_construction: bool,
         /// An end above g0 between two circles leaves at speeds measured between points on them
         /// (#38055), as in every loft made since, so about one axis the loft is round. Off in a
         /// loft saved before: its speeds are its control points', which crease it at the quarters,
@@ -4628,6 +4677,10 @@ pub enum FeatureKind {
         /// The stations every boundary carries.
         #[serde(default = "boundary_samples")]
         samples: usize,
+        /// Leave construction curves out: one cannot be a side of the patch. New features save
+        /// it. Designs saved before have none, and still build a side from a construction curve.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        omit_construction: bool,
     },
     /// One surface through a curve network (`surface.boundary` with `u` and `v`, issue #763): the
     /// curves `u` run one way (two or more: the surface lofts through them) and `v` cross them the
@@ -4641,6 +4694,11 @@ pub enum FeatureKind {
         v: Vec<NetworkCurve>,
         #[serde(default)]
         operation: Operation,
+        /// Leave construction curves out: one cannot be a side of the patch, on its own or mixed
+        /// with ordinary curves. New features save it. Designs saved before have none, and still
+        /// build a side from a construction curve.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        omit_construction: bool,
     },
     /// One face of a surface body rebuilt against another body (`surface.match`): the rebuilt
     /// boundary nearest the chain of `edges` on `target` takes that chain's place and repeats the
@@ -4838,9 +4896,9 @@ pub enum FeatureKind {
     /// A chamfer between two surface bodies (#769): as [`FeatureKind::SurfaceFillet`], the two
     /// surfaces cut each other where they meet and the seam between them is bevelled `distance`
     /// back along each surface, or `distance` along the first and `distance2` along the second,
-    /// or `distance` along the first at `angle` to it. `flip` swaps which surface is the first (by
-    /// default the one facing up most: along the design's +Z when the chamfer was made, `up`).
-    /// `trim` says what is left of the two surfaces.
+    /// or `distance` along the first at `angle` to it. `reference` says which surface is the first
+    /// (by default the one facing up most: along the design's +Z when the chamfer was made, `up`),
+    /// and `flip` takes the other. `trim` says what is left of the two surfaces.
     SurfaceChamfer {
         #[walk(picks_faces)]
         a: FaceAt,
@@ -4854,6 +4912,8 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(angle = "Angle")]
         angle: Option<Expr>,
+        #[serde(default, skip_serializing_if = "ChamferReference::is_default")]
+        reference: ChamferReference,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         flip: bool,
         #[serde(default, skip_serializing_if = "FilletTrim::is_default")]
@@ -4863,10 +4923,11 @@ pub enum FeatureKind {
         /// As [`FeatureKind::SurfaceFillet`]'s.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         picks_on_bodies: bool,
-        /// With `distance2` or `angle`, the design's +Z when the chamfer was made (#38421), in the
-        /// frame the two surfaces are cut in, that of [`crate::ModelState::seam_frame_body`], which
-        /// it turns with ([`FeatureKind::turn_chamfer_up`]). Unset, that frame's own +Z: where its
-        /// part was not tilted, and in designs saved before it, which chose by it.
+        /// With `distance2` or `angle` and `reference` upward ([`FeatureKind::chamfers_by_up`]),
+        /// the design's +Z when the chamfer was made (#38421), in the frame the two surfaces are cut
+        /// in, that of [`crate::ModelState::seam_frame_body`], which it turns with
+        /// ([`FeatureKind::turn_chamfer_up`]). Unset, that frame's own +Z: where its part was not
+        /// tilted, and in designs saved before it, which chose by it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         up: Option<[f64; 3]>,
     },
@@ -7448,6 +7509,11 @@ pub fn part_scope_participants(component: u64) -> Vec<String> {
     vec![format!("{PART_SCOPE}{component}")]
 }
 
+/// Nothing to save in [`Feature::link_faces`].
+fn no_link_faces(faces: &std::sync::Arc<Vec<Vec<String>>>) -> bool {
+    faces.is_empty()
+}
+
 /// A picked sheet of a Midsurface by its walls ([`Feature::sheet_walls`]): the pick, as the name in
 /// `face_names` and its point, and the names of the two walls the sheet lies halfway between. A
 /// pick with another name or point is another pick, and this says nothing of it.
@@ -7589,7 +7655,9 @@ pub struct Feature {
     /// before #12114 read them, instead of by source and copy number. Set on the Patterns of
     /// several bodies in designs saved before then, whose stored names mean that order. The
     /// session stores such a Pattern's names again as its copies have them and clears it
-    /// (`Session::pin_body_names`), so later count changes keep each name with its source.
+    /// (`Session::pin_body_names`), so later count changes keep each name with its source. Set too
+    /// on a Pattern of features with a Combine and a skipped copy saved before #31067, whose names
+    /// were stored without the skipped copies' places.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pattern_names_in_order: bool,
     /// This Pattern with Join stores the names of its pieces by the places of the copies they are,
@@ -7609,8 +7677,10 @@ pub struct Feature {
     /// The Import feature of a linked design (Insert Design): the names that design gave the
     /// faces of its bodies (by body, then face, in the file's order; empty where not known), so
     /// its faces are named after them and references follow them through Update Links (#3330).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub link_faces: Vec<Vec<String>>,
+    /// Shared by every copy of the design (undo states, previews): a linked design has a name for
+    /// each of its faces, and an edit elsewhere copied and compared them all (#37069).
+    #[serde(default, skip_serializing_if = "no_link_faces")]
+    pub link_faces: std::sync::Arc<Vec<Vec<String>>>,
     /// Cosmetic threads carried with a linked Import, by the file's body index. Their
     /// coordinates are in the imported geometry's frame; evaluation assigns local identities.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -7885,16 +7955,19 @@ impl Feature {
             _ => return None,
         };
         if let Some(layout) = self.fits_layout(made.len(), layout) {
+            // A pattern of features whose names were read in order has none stored by slot yet.
+            let by_slot = !(self.pattern_names_in_order && sources == 0);
             // Feature patterns that make separate bodies have one ordered sequence of output slots.
             let sources = sources.max(1);
             let copies = layout.copies_per_source;
             // A single source has one sequence of names. Keep its temporarily absent tail,
             // as ordinary name pinning does when the quantity is reduced.
-            let per = if sources == 1 { copies.max(self.body_names.len()) } else { copies };
+            let per = if sources == 1 && by_slot { copies.max(self.body_names.len()) } else { copies };
             let mut names: Vec<_> = (0..sources)
                 .flat_map(|source| {
                     (0..per).map(move |copy| {
                         crate::eval::pattern_name_slot(self.body_names.len(), sources, copies, source, copy, self.pattern_names_in_order)
+                            .filter(|_| by_slot)
                             .and_then(|slot| self.body_names.get(slot))
                             .cloned()
                             .unwrap_or_default()
@@ -10905,7 +10978,7 @@ impl Document {
             pattern_names_in_order: false,
             pattern_names_by_place: false,
             made_component: None,
-            link_faces: Vec::new(),
+            link_faces: Default::default(),
             link_threads: Vec::new(),
             touching: Touching::Separate,
             keep_removed: false,
@@ -11264,6 +11337,12 @@ impl Document {
         if self.features.iter().any(|f| f.param_names.iter().any(|n| n == name)) {
             return Err(DocError::Invalid(format!("`{name}` is a feature's parameter")));
         }
+        // A new parameter that reads nothing has a value of its own: it is tried by itself, without
+        // copying the design or evaluating its other parameters, so adding one costs no more the
+        // more there are.
+        if expr::references(expr_s).is_empty() && expr::point_members(expr_s).is_empty() && !self.params.iter().any(|p| p.name == name) {
+            return self.push_constant_param(name, expr_s, unit, comment, namespace);
+        }
         let mut next = self.clone();
         let inferred = match unit {
             Some(u) => u.trim().to_string(),
@@ -11299,6 +11378,24 @@ impl Document {
         }
         next.check_driven_timeline()?;
         *self = next;
+        Ok(())
+    }
+
+    /// [`Document::set_param`] for a new parameter whose expression reads nothing: the same checks
+    /// and errors, in the same order.
+    fn push_constant_param(&mut self, name: &str, expr_s: &str, unit: Option<&str>, comment: Option<&str>, namespace: Option<u64>) -> Result<()> {
+        if self.params.len() >= MAX_PARAMS {
+            return Err(DocError::Invalid("too many parameters".into()));
+        }
+        let unit = match unit {
+            Some(u) => u.trim().to_string(),
+            None => Self::infer_unit_in(&Default::default(), expr_s, &self.units),
+        };
+        let param = Param { name: name.into(), expr: expr_s.trim().into(), unit, comment: comment.unwrap_or_default().into(), model: false };
+        self.check_constant_param(&param)?;
+        self.check_driven_timeline()?;
+        self.user_parameter_groups.bind(name, namespace);
+        self.params.push(param);
         Ok(())
     }
 
