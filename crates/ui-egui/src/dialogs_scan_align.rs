@@ -500,6 +500,54 @@ end_header
     }
 
     #[test]
+    fn scan_align_picks_and_toggles_origins_on_the_previewed_cloud() {
+        let mut h = Harness::new();
+        let (cloud_id, tmp_dir) = insert_tilted_cloud(&mut h);
+        let cloud = h.app.session.doc.point_clouds[0].clone();
+        let source = |index| cloud.world_point(index).unwrap();
+        let selected = |index| Sel::PointCloudPoint { cloud: cloud_id, index, point: source(index) };
+        let click = |h: &mut Harness, p: Vec3| h.step(&json!({"click": {"world": [p.x, p.y, p.z]}})).unwrap();
+        h.app.cam.target = Vec3::new(18.0, 25.0, 0.0);
+        h.app.cam.yaw = 0.0;
+        h.app.cam.pitch = std::f64::consts::FRAC_PI_2;
+        h.app.cam.distance = 100.0;
+
+        h.app.start("scan.align");
+        {
+            let d = h.app.dialog.as_mut().unwrap();
+            d.inputs[0].items = (0..4).map(selected).collect();
+            d.inputs[1].items = vec![selected(0), selected(1)];
+            d.active = 2;
+        }
+        h.frames(2);
+        click(&mut h, source(0));
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[2].items, [selected(0)]);
+
+        let mut preview = cloud.clone();
+        preview.transform = preview_cloud_transform(&h.app, cloud_id).unwrap();
+        let shown = preview.world_point(3).unwrap();
+        let old = source(3);
+        let ray = |p: Vec3| json!({"origin": [p.x, p.y, 100.0], "dir": [0, 0, -1]});
+        let picked = h.call("engine.execute", json!({"command": "view.pick", "params": {"rays": [ray(old), ray(shown)], "cloud_radius": 0.1}}));
+        assert_eq!(picked["result"]["hits"][0]["point_index"], 3, "{picked}");
+        assert_eq!(picked["result"]["hits"][0]["point"], json!([old.x, old.y, old.z]));
+        assert!(picked["result"]["hits"][1].is_null(), "a script should not pick the previewed placement: {picked}");
+
+        click(&mut h, old);
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[2].items, [selected(0)]);
+        click(&mut h, shown);
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[2].items, [selected(0), selected(3)]);
+        preview.transform = preview_cloud_transform(&h.app, cloud_id).unwrap();
+        let midpoint = (preview.world_point(0).unwrap() + preview.world_point(3).unwrap()) * 0.5;
+        assert!(midpoint.dist(Vec3::ZERO) < 1e-3, "the preview should align the source midpoint: {midpoint:?}");
+
+        click(&mut h, preview.world_point(3).unwrap());
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[2].items, [selected(0)]);
+        assert_eq!(h.app.session.doc.point_clouds[0].transform, cloud.transform);
+        let _ = std::fs::remove_dir_all(tmp_dir);
+    }
+
+    #[test]
     fn scan_align_dialog_previews_without_mutating_cancels_cleanly_and_applies_in_one_undo_step() {
         let mut h = Harness::new();
         let (cloud_id, tmp_dir) = insert_tilted_cloud(&mut h);

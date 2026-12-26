@@ -83,7 +83,7 @@ impl Form {
             Arc::make_mut(attached).finish_operation = Some(self.finish_options.operation.clone());
         }
         // A boolean staged before switching to Surface must not cut the support.
-        self.update_finish_options(crate::schema::forms_prototype::FinishOptions { operation: Some("new".into()), tolerance: None });
+        self.update_finish_options(crate::schema::forms_prototype::FinishOptions { operation: Some("new".into()), tolerance: None, result: None });
         Ok(())
     }
     pub fn consumed_features(&self) -> impl Iterator<Item = u64> + '_ {
@@ -96,6 +96,11 @@ impl Form {
     /// otherwise `definition` brings its own: none for a new Form, the current ones when the whole
     /// Form or its support moves.
     pub(super) fn adopt_definition(&mut self, mut definition: crate::doc::forms::Definition, checkpoint: bool, check: bool) -> Result<()> {
+        // Edit Face reads the face's net back from the cage by point number: a step that keeps
+        // the points (a whole-cage move or scale) keeps the session; one that changes them can't.
+        if self.edit_face.is_some() && definition.cage.points.len() != self.cage.points.len() {
+            return Err(error("Edit Face keeps the face's control net: move its points (drag, Smooth, Freeze), or Cancel"));
+        }
         let levels = definition.cage.preview_level(self.levels).map_err(error)?;
         definition.frozen = self.frozen_for(&definition, check)?;
         let mut candidate = Self::from_definition(definition, levels, self.editing_feature)?;
@@ -116,6 +121,8 @@ impl Form {
         candidate.finish_options = self.finish_options.clone();
         candidate.finish_revision = self.finish_revision;
         candidate.tool_original = self.tool_original.clone();
+        candidate.edit_face = self.edit_face.clone();
+        candidate.driven = self.driven.clone();
         candidate.revision = self.revision.wrapping_add(1);
         *self = candidate;
         Ok(())
@@ -147,8 +154,10 @@ impl Form {
             if let Some(pipe) = &mut definition.pipe {
                 pipe.follow_path = false;
             }
-            definition.symmetry = None;
             if !separate {
+                // The two parts in one Form have their seam points in the same places, which no
+                // partner search by position can tell apart.
+                definition.symmetry = None;
                 // Both parts are compact, so their union keeps a's numbers and puts b's after them.
                 let offset = a.points.len();
                 let in_b = in_b.into_iter().map(|(old, new)| (old, new + offset)).collect();
@@ -160,9 +169,12 @@ impl Form {
                 return Ok(None);
             }
             let [first, second] = self.split_frozen([(&a, None, &in_a), (&b, None, &in_b)])?;
-            let other = crate::doc::forms::Definition { cage: b, frozen: second, ..definition.clone() };
+            // Both parts keep the symmetry, or it is off in both: one message is then true of all.
+            let (in_first, in_second) = self.symmetry_found_in(&a).zip(self.symmetry_found_in(&b)).unzip();
+            let other = crate::doc::forms::Definition { cage: b, frozen: second, symmetry: in_second, ..definition.clone() };
             definition.cage = a;
             definition.frozen = first;
+            definition.symmetry = in_first;
             [definition, other]
         };
         let id = self.next_part;
@@ -189,8 +201,18 @@ impl Form {
         if let Some(pipe) = &mut definition.pipe {
             pipe.follow_path = false;
         }
+        definition.symmetry = self.symmetry_found_in(&cage);
         definition.cage = cage;
-        definition.symmetry = None;
         self.adopt_definition(definition, true, true)
+    }
+    /// The Form's symmetry in a cage that Weld or Unweld made of it: the partners found again by
+    /// position, as after every base topology tool. `None` turns symmetry off, which the command's
+    /// reply says: the cage does not have it, or it was off already.
+    fn symmetry_found_in(&self, cage: &Cage) -> Option<solidcraft_feature_forms::symmetry::Symmetry> {
+        let found = self.symmetry.as_ref()?.rederive(cage).ok()?;
+        // The points have their partners; the faces and creases have to match as well. Nothing
+        // later checks that for a mirror, whose saved record is read by its partners alone.
+        found.validate_reflection(cage).ok()?;
+        Some(found)
     }
 }

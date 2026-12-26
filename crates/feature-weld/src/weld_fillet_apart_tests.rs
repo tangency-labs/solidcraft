@@ -6,6 +6,7 @@
 //! round on top in one piece, its corners wrapped (T264); beads along joints over a thick and a
 //! thin part, each gap refused by its own limit and all grown by one silent band.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::SQRT_2;
 
 use solidcraft_geom::prelude::*;
@@ -37,7 +38,7 @@ fn joint(p: &[Body; 2], reach: f64) -> FoundJoint {
 }
 
 fn flat() -> FillOptions {
-    FillOptions { face: Contour::Flat, second_face: None, depth: None }
+    FillOptions { run_out: None, face: Contour::Flat, second_face: None, depth: None }
 }
 
 fn iso() -> WeldSettings {
@@ -140,6 +141,106 @@ fn a_leg_off_its_face_is_refused() {
     // a plate 4 mm high: the leg up it (6) runs off its face
     let p = parts(0.0, 4.0);
     assert!(matches!(weld(&p, &joint(&p, DEFAULT_REACH_MM), &iso()), Err(FilletRefusal::LegPastFace { part: 1, .. })));
+}
+
+#[test]
+fn a_leg_past_its_face_s_oblique_end_is_trimmed_along_it() {
+    // a plate turned 30° stands across the 60 mm base and past it, so the joint meets the base's
+    // sides obliquely and at one end the leg on the base (6) runs 3 mm past its side (Test_Frame:
+    // a mitred tube on a rounded tube's flat): that end is cut along the side, a wedge of
+    // tan 30° × legs² / 2 × the section's reach from the plate (legs / 3) less
+    let turn = affine::rotation([0.0; 3], [0.0, 0.0, 1.0], 30f64.to_radians()).unwrap();
+    let plate = transform_matrix(&cuboid([-4.0, -60.0, 0.0], [4.0, 60.0, 40.0]), turn).unwrap();
+    let p = [cuboid([-30.0, -30.0, -5.0], [30.0, 30.0, 0.0]), plate];
+    let j = joint(&p, DEFAULT_REACH_MM);
+    let length = 60.0 / 30f64.to_radians().det_cos();
+    assert!((Vec3::from(j.path[0]).dist(Vec3::from(j.path[1])) - length).abs() < 1e-6, "{:?}", j.path);
+    let w = weld(&p, &j, &iso()).unwrap();
+    let v = validity(&w.body);
+    assert!(v.record.is_ok() && matches!(v.smlib, Some(SmlibCheck::Valid)), "{v:?}");
+    let want = 18.0 * length - 30f64.to_radians().det_tan() * 18.0 * 2.0;
+    let got = w.body.volume_at(1e-9).unwrap();
+    assert!((got - want).abs() <= 1e-6 * want, "volume {got} against {want}");
+}
+
+#[test]
+fn a_plate_ending_in_an_acute_edge_at_the_joint_s_end_builds() {
+    // the plate's +y end cut upright at 75° to its welded side (a brace mitred in plan,
+    // Test_Frame): at that end the plate is a 75° wedge, the weld its whole 40 mm
+    let turn = affine::rotation([4.0, 20.0, 0.0], [0.0, 0.0, 1.0], 15f64.to_radians()).unwrap();
+    let beyond = transform_matrix(&cuboid([-46.0, 20.0, -10.0], [54.0, 70.0, 60.0]), turn).unwrap();
+    let plate = boolean(&cuboid([-4.0, -20.0, 0.0], [4.0, 30.0, 40.0]), &beyond, BoolOp::Cut).unwrap().unwrap();
+    let p = [cuboid([-30.0, -30.0, -5.0], [30.0, 30.0, 0.0]), plate];
+    let w = weld(&p, &joint(&p, DEFAULT_REACH_MM), &iso()).unwrap();
+    check(&w, 6.0, "acute end");
+}
+
+#[test]
+fn a_leg_off_its_face_on_a_joint_shorter_than_the_check_s_end_stand_off_is_refused() {
+    // a plate 0.3 mm long and 4 mm high (Test_Frame's 0.36 mm slivers): the leg up it (6) runs off
+    let p = [cuboid([-30.0, -30.0, -5.0], [30.0, 30.0, 0.0]), cuboid([-4.0, -0.15, 0.0], [4.0, 0.15, 4.0])];
+    let j = find_joints([&p[0], &p[1]], DEFAULT_REACH_MM)
+        .unwrap()
+        .into_iter()
+        .find(|j| j.kind == JointKind::InsideCorner && p[1].face_plane_normal(j.faces[1].face).unwrap().unwrap().value[0] > 0.5)
+        .unwrap();
+    assert!(matches!(weld(&p, &j, &iso()), Err(FilletRefusal::LegPastFace { part: 1, .. })));
+}
+
+#[test]
+fn a_face_too_narrow_to_keep_the_leg_anywhere_is_still_refused() {
+    // the turned plate on a base only 3 mm wide: a trim would leave no stretch with the whole leg
+    let turn = affine::rotation([0.0; 3], [0.0, 0.0, 1.0], 30f64.to_radians()).unwrap();
+    let plate = transform_matrix(&cuboid([-4.0, -60.0, 0.0], [4.0, 60.0, 40.0]), turn).unwrap();
+    let p = [cuboid([-30.0, -1.5, -5.0], [30.0, 1.5, 0.0]), plate];
+    let j = find_joints([&p[0], &p[1]], DEFAULT_REACH_MM)
+        .unwrap()
+        .into_iter()
+        .find(|j| j.kind == JointKind::InsideCorner && p[1].face_plane_normal(j.faces[1].face).unwrap().unwrap().value[0] > 0.5)
+        .unwrap();
+    assert!(matches!(weld(&p, &j, &iso()), Err(FilletRefusal::LegPastFace { part: 0, .. })));
+}
+
+#[test]
+fn a_leg_past_its_rising_face_s_leaning_end_is_trimmed_along_it() {
+    // a plate leaning 30° along the joint, its foot cut flat on the base: its side face ends in
+    // leaning edges, so at one end the leg up it (6) runs 3.46 mm past its end (Test_Frame: a
+    // leaning brace's flat side) and that end is cut along the edge, the same wedge less
+    let turn = affine::rotation([0.0; 3], [1.0, 0.0, 0.0], 30f64.to_radians()).unwrap();
+    let leaning = transform_matrix(&cuboid([-4.0, -20.0, -20.0], [4.0, 20.0, 60.0]), turn).unwrap();
+    let web = boolean(&leaning, &cuboid([-60.0, -60.0, -40.0], [60.0, 60.0, 0.0]), BoolOp::Cut).unwrap().unwrap();
+    let p = [cuboid([-30.0, -30.0, -5.0], [30.0, 30.0, 0.0]), web];
+    let j = joint(&p, DEFAULT_REACH_MM);
+    let length = 40.0 / 30f64.to_radians().det_cos();
+    assert!((Vec3::from(j.path[0]).dist(Vec3::from(j.path[1])) - length).abs() < 1e-6, "{:?}", j.path);
+    let w = weld(&p, &j, &iso()).unwrap();
+    let v = validity(&w.body);
+    assert!(v.record.is_ok() && matches!(v.smlib, Some(SmlibCheck::Valid)), "{v:?}");
+    let want = 18.0 * length - 30f64.to_radians().det_tan() * 18.0 * 2.0;
+    let got = w.body.volume_at(1e-9).unwrap();
+    assert!((got - want).abs() <= 1e-6 * want, "volume {got} against {want}");
+}
+
+#[test]
+fn an_obtuse_corner_at_a_leaning_plate_s_flat_cut_foot_builds() {
+    // the plate leans 34° and its foot is cut flat on the base (a mitred tube end): on its far
+    // side the corner opens to 124° and the plate's material at the root is a 56° wedge (Test_Frame)
+    let lean = 34f64.to_radians();
+    let turn = affine::rotation([0.0; 3], [0.0, 1.0, 0.0], lean).unwrap();
+    let leaning = transform_matrix(&cuboid([-4.0, -20.0, -20.0], [4.0, 20.0, 60.0]), turn).unwrap();
+    let web = boolean(&leaning, &cuboid([-60.0, -30.0, -40.0], [60.0, 30.0, 0.0]), BoolOp::Cut).unwrap().unwrap();
+    let p = [cuboid([-30.0, -30.0, -5.0], [30.0, 30.0, 0.0]), web];
+    let j = find_joints([&p[0], &p[1]], DEFAULT_REACH_MM)
+        .unwrap()
+        .into_iter()
+        .find(|j| {
+            let rising = j.faces.iter().find(|f| f.part == 1);
+            rising.is_some_and(|f| p[1].face_plane_normal(f.face).unwrap().unwrap().value[0] < -0.5) && j.kind == JointKind::InsideCorner
+        })
+        .unwrap();
+    let w = weld(&p, &j, &iso()).unwrap_or_else(|e| panic!("{e}"));
+    let (got, want) = (w.body.volume_at(1e-9).unwrap(), 6.0 * 6.0 / 2.0 * (90f64.to_radians() + lean).det_sin() * 40.0);
+    assert!((got - want).abs() <= 1e-6 * want, "volume {got} against {want}");
 }
 
 #[test]

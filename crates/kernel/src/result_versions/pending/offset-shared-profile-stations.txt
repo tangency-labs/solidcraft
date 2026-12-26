@@ -1,1 +1,0 @@
-offset: the offset of a round between two tubes of one height profile solves its stations on equal profile parameters (solidcore#3742)

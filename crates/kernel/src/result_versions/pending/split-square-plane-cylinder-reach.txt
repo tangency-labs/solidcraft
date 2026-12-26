@@ -1,1 +1,0 @@
-split: the reach across itself of an intersection curve of a plane square to a cylinder (a drilled hole) comes from the closed-form crossing angle, with no pieces; it moves within the pieces' FINE slack, so classifications of such curves may move at rounding

@@ -24,10 +24,10 @@ pub(crate) struct Card<'a> {
     pub(crate) actions: ToolActions<'a>,
 }
 
-/// A placing tool's card (D08): its fields, then Finish, which like Cancel puts the tool away. A tool
-/// that makes one thing from several picks also has Apply (`apply`: whether it can be pressed),
-/// which makes it and keeps the tool in hand. The answer: Apply, or Cancel when Finish, Escape or the
-/// close button was pressed, else none.
+/// A placing tool's card (D08): its fields, then Finish, which keeps what the tool made and puts it
+/// away. A tool that makes one thing from several picks also has Apply (`apply`: whether it can be
+/// pressed), which makes it and keeps the tool in hand. The answer: Apply, Ok for Finish, Cancel for
+/// Escape or the close button, else none.
 pub(crate) fn placing(
     app: &mut SolveApp,
     ctx: &egui::Context,
@@ -57,7 +57,10 @@ pub(crate) fn hint(
 }
 
 /// Draws `card` this frame, with `body` filling its fields. The answer: the button pressed (OK,
-/// Apply or Cancel), or none while the card stays open.
+/// Apply or Cancel), or none while the card stays open. A placing card (no OK, D08) answers Ok for
+/// its Finish, which keeps the tool's work, and Cancel only for Escape and its close button, which
+/// drop what is not made yet. A click on a placing card's own space, not on one of its controls,
+/// says on the status line that the card covers the sheet there: the tool never sees it.
 pub(crate) fn show(
     app: &mut SolveApp,
     ctx: &egui::Context,
@@ -78,12 +81,15 @@ pub(crate) fn show(
     let panel = ui_kit::Panel::new(card.title, egui::Id::unique(card.key), anchor, drag_bounds, side, frame);
     let spec = solidcraft_engine::find_command(card.command);
     let header = ToolHeader { icon: spec.as_ref().map_or("", |s| s.icon), title: card.title };
+    // A placing tool's card has Finish in place of OK and Cancel (D08).
+    let placing = card.actions.accept.is_none();
     let host = ToolHost::new(panel, header, card.actions, card.key, moved, docked);
     // An Esc the sheet already used this frame (the first Esc, which drops a tool's picks) is not
     // Cancel as well, though the card's buttons read every Esc as Cancel.
     let esc = ctx.input(|input| input.key_pressed(egui::Key::Escape));
     let esc_used = esc && app.esc_handled;
     let mut answer = None;
+    let mut finished = false;
     let mut painted = false;
     let response = host.panel.window(ctx).show(ctx, |ui| {
         painted = ui.is_visible() && !ui.is_sizing_pass();
@@ -91,8 +97,21 @@ pub(crate) fn show(
             desktop_fields(ui, |fields| body(app, fields));
             ui_kit::ComputeStatus { text: None, busy: false, applying: false }
         });
+        // The footer's cancelling button is a placing card's Finish; the close button is not.
+        finished = placing && !closed && action == ui_kit::Action::Cancel;
         answer = if closed { Some(ui_kit::Action::Cancel) } else { Some(action).filter(|action| *action != ui_kit::Action::None) };
     });
+    // A click on a placing card that none of its controls took (its own space, its title band, the
+    // space round its fields) was meant for the sheet the card covers: say so rather than drop it
+    // unseen. Nothing is clicked there, or the card's own space is.
+    let on_card = response.as_ref().is_some_and(|shown| {
+        let at = ctx.input(|input| input.pointer.interact_pos().filter(|_| input.pointer.primary_clicked()));
+        at.is_some_and(|at| shown.response.rect.contains(at))
+            && ctx.viewport(|viewport| viewport.interact_widgets.clicked.is_none_or(|id| id == shown.response.id))
+    });
+    if placing && on_card {
+        app.set_status(tr!("ui.drawing_tool_card.covers_sheet").to_owned(), true);
+    }
     // The card covers the sheet under it, as a model tool's card covers the view.
     app.viewport.dialog_rect = response.filter(|_| painted).map(|r| r.response.rect);
     if let Some(rect) = app.viewport.dialog_rect {
@@ -104,7 +123,11 @@ pub(crate) fn show(
     }
     if esc {
         app.esc_handled = true;
-        answer = Some(ui_kit::Action::Cancel);
+        return Some(ui_kit::Action::Cancel);
+    }
+    // Finish keeps what the tool made, and what its picks make: not a Cancel.
+    if finished {
+        return Some(ui_kit::Action::Ok);
     }
     answer
 }

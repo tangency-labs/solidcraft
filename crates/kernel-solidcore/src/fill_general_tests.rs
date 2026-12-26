@@ -7,7 +7,7 @@ use cad_geom::det::DetMath;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::brep::{self as b};
-use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
+use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
 use super::{PATCH_ANGLE_TOL_DEG, PatchReport, PatchSpec, face_tolerance, patch_edges_report};
@@ -321,21 +321,14 @@ fn a_hexagonal_rim_fills_through_a_point_and_g1_to_walls_meeting_at_angles_holds
     eprintln!("hexagon through a point: the point is {off:e} off the surface; sealed {:.2} against {:.2} plain", sealed(&lifted), sealed(&plain));
     assert!(off <= face_tolerance(&open) && sealed(&lifted) > sealed(&plain));
     // G1 to the walls: at a corner no surface is tangent to both walls (its tangent plane there
-    // holds both rim edges), so G1 is asked only away from the corners. On walls standing square
-    // to the patch the corner is pinched too sharply for the finest grid to hold the rim within
-    // the fill's tolerance, and the fill says so.
-    match patch_edges_report(&open, &rim, &spec(Continuity::G1)) {
-        Ok((fill, r)) => {
-            report("hexagon g1", &r);
-            check_face("hexagon g1", &open, &fill);
-            assert!(r.normal_deviation_deg <= PATCH_ANGLE_TOL_DEG);
-            assert!(sealed(&fill) > sealed(&plain));
-        }
-        Err(e) => {
-            eprintln!("hexagon g1: {e}");
-            assert!(e.to_string().contains("not supported yet"), "{e}");
-        }
-    }
+    // holds both rim edges), so G1 is asked only away from the corners, and at its full weight
+    // wherever it is held. Faded with the orders above it just past each corner, the fill missed
+    // the walls there and was refused (#27981).
+    let (fill, r) = patch_edges_report(&open, &rim, &spec(Continuity::G1)).unwrap();
+    report("hexagon g1", &r);
+    check_face("hexagon g1", &open, &fill);
+    assert!(r.normal_deviation_deg <= PATCH_ANGLE_TOL_DEG);
+    assert!(sealed(&fill) > sealed(&plain));
 }
 
 #[test]
@@ -375,6 +368,59 @@ fn per_edge_continuity_and_hostile_specs() {
     let b = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
     let top = [Vec3::new(5.0, 0.0, 10.0), Vec3::new(10.0, 5.0, 10.0), Vec3::new(5.0, 10.0, 10.0), Vec3::new(0.0, 5.0, 10.0)];
     assert!(patch_edges_report(&b, &top, &PatchSpec { continuity: Continuity::G1, ..PatchSpec::default() }).is_err());
+}
+
+/// A loop across two surfaces keeps each edge's own continuity (#36444). Two half-cylinder walls
+/// of radius 10 and height 10 stand on y > 0 and y < 0, and their top edges close the circle at
+/// z = 10. A cylinder's normal is radial, so the patch's normal is radial along an edge asked G1
+/// and need not be along one asked G0. The walls mirror each other in the plane y = 0: G1 on both
+/// edges makes the patch G1 on the whole loop makes, and G1 on one edge alone makes the mirror
+/// image of G1 on the other alone, whichever wall is named first.
+#[test]
+fn a_loop_across_two_surfaces_keeps_each_edges_own_continuity() {
+    use std::f64::consts::PI;
+    let wall = |start: f64| {
+        let arc = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start, sweep: PI };
+        crate::extrude_sheet(&Plane::XY, &[vec![arc]], 0.0, 10.0).unwrap()
+    };
+    let (back, front) = (wall(0.0), wall(PI));
+    let rim = [Vec3::new(0.0, 10.0, 10.0), Vec3::new(0.0, -10.0, 10.0)];
+    let own = |g: [Continuity; 2]| PatchSpec { edges: rim.iter().copied().zip(g).collect(), ..PatchSpec::default() };
+    let patch = |bodies: [&Body; 2], spec: &PatchSpec| super::patch_edges_across(&bodies, &rim, spec).unwrap();
+    // The largest angle (degrees) between the patch's normal and the wall's along the edge on the
+    // side `y` of the axis, clear of the edge's ends.
+    let off_the_wall = |lid: &Body, y: f64| {
+        let faces = Faces::of(lid);
+        let angle = |k: i32| {
+            let a = PI * f64::from(k) / 8.0;
+            let p = Vec3::new(10.0 * a.det_cos(), y * 10.0 * a.det_sin(), 10.0);
+            let (f, [u, v], _) = faces.nearest(p);
+            let (_, su, sv) = faces.faces[f].0.derivs(u, v).unwrap();
+            su.cross(sv).normalized().unwrap().cross(radial(p)).len().min(1.0).det_asin().to_degrees()
+        };
+        (1..8).map(angle).fold(0.0f64, f64::max)
+    };
+    let area = |lid: &Body| measure(lid).unwrap().area;
+    let near = |a: f64, b: f64| (a - b).abs() <= 1e-6 * a.max(b);
+    let (g0, g1) = (Continuity::G0, Continuity::G1);
+
+    let whole = area(&patch([&back, &front], &spec(g1)));
+    for bodies in [[&back, &front], [&front, &back]] {
+        let both = patch(bodies, &own([g1, g1]));
+        assert!(near(area(&both), whole), "g1 on each edge: {}, on the whole loop: {whole}", area(&both));
+        for y in [1.0, -1.0] {
+            let off = off_the_wall(&both, y);
+            assert!(off <= PATCH_ANGLE_TOL_DEG, "g1 on each edge, side {y}: {off}° off the wall");
+        }
+        let (on_back, on_front) = (patch(bodies, &own([g1, g0])), patch(bodies, &own([g0, g1])));
+        for (lid, y) in [(&on_back, 1.0), (&on_front, -1.0)] {
+            let (held, free) = (off_the_wall(lid, y), off_the_wall(lid, -y));
+            eprintln!("g1 on side {y} alone: {held}° off the wall there, {free}° on the other side, area {}", area(lid));
+            assert!(held <= PATCH_ANGLE_TOL_DEG, "g1 on side {y} alone: {held}° off the wall there");
+            assert!(free > 1.0, "g1 on side {y} alone: {free}° off the wall on the other side");
+        }
+        assert!(near(area(&on_back), area(&on_front)), "mirror images: {} and {}", area(&on_back), area(&on_front));
+    }
 }
 
 /// The seams between `fill` and the faces of `open` beside its edges, in the middle of each
@@ -592,5 +638,54 @@ mod linkage {
         // At the pole the latitude's parameterisation has no tangent plane.
         assert!(surface_jet(&crate::record_geometry::SurfaceRef(&s), [0.0, std::f64::consts::FRAC_PI_2], n, w, 2).is_none());
         assert!(surface_jet(&crate::record_geometry::SurfaceRef(&s), [f64::NAN, 0.0], n, w, 2).is_none());
+    }
+}
+
+/// A prism on `outer`, `height` high, its top cut by a cylinder of radius `r` along x whose axis
+/// is at height `axis`: the faces at `keep` (the walls and the bottom, the saddle-shaped top
+/// taken away), and the cut solid's volume.
+fn saddle_cut(outer: Loop2, height: f64, r: f64, axis: f64, keep: &[Vec3]) -> (Body, f64) {
+    let prism = extrude(&Plane::XY, &[Region2 { outer, holes: vec![] }], 0.0, height).unwrap().pop().unwrap();
+    let tool = cylinder(Vec3::new(-60.0, 0.0, axis), Vec3::X, r, 120.0).unwrap();
+    let solid = boolean(&prism, &tool, BoolOp::Cut).unwrap().unwrap();
+    (copy_faces(&solid, keep).unwrap(), measure(&solid).unwrap().volume)
+}
+
+/// A hole of fewer than three corners is the ring whatever its count of edges, each the rim of
+/// a saddle cut on a prism's top: a whole circle (one edge), patched G1 to the walls, and three
+/// tangent arcs meeting in one corner (a half circle and two arcs twice its radius), patched
+/// G0 and G1. Each patch seals the part: the G0 one to about the cut solid's volume. Before, the
+/// loop of three was refused for its count, and the circle (cut in four at quarters of its
+/// parameter, beside its own knots) for its equations; the circle's patch then did not sew, the
+/// stitch splitting the rim a rounding off its knot; and G1 on the three arcs missed the walls
+/// by 0.69° just past the corner, where G1 was asked at a fraction of its weight (#27981).
+#[test]
+fn a_saddle_hole_of_fewer_than_three_corners_is_patched_on_any_count_of_edges() {
+    use std::f64::consts::{FRAC_PI_3, PI};
+    let three = Loop2 {
+        segs: vec![
+            Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: PI },
+            Seg2::Arc { center: Vec2::new(10.0, 0.0), radius: 20.0, start: PI, sweep: FRAC_PI_3 },
+            Seg2::Arc { center: Vec2::new(-10.0, 0.0), radius: 20.0, start: -FRAC_PI_3, sweep: FRAC_PI_3 },
+        ],
+    };
+    let side = 10.0 - 20.0 * (PI / 6.0).det_cos();
+    let walls = [Vec3::ZERO, Vec3::new(0.0, 10.0, 5.0), Vec3::new(-side, -10.0, 5.0), Vec3::new(side, -10.0, 5.0)];
+    let cases = [
+        ("a circle", Continuity::G1, saddle_cut(Loop2::circle(Vec2::ZERO, 10.0), 20.0, 30.0, 45.0, &[Vec3::ZERO, Vec3::new(10.0, 0.0, 5.0)])),
+        ("three arcs", Continuity::G0, saddle_cut(three.clone(), 30.0, 40.0, 62.0, &walls)),
+        ("three arcs", Continuity::G1, saddle_cut(three, 30.0, 40.0, 62.0, &walls)),
+    ];
+    for (name, g, (open, cut)) in cases {
+        let rim = free_edge_points(&open);
+        let (fill, r) = patch_edges_report(&open, &rim, &spec(g)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        report(name, &r);
+        check_face(name, &open, &fill);
+        assert!(r.normal_deviation_deg <= PATCH_ANGLE_TOL_DEG, "{name}");
+        let volume = measure(&stitch(&[&open, &fill], 0.0).unwrap()).unwrap().volume;
+        eprintln!("{name}: sealed {volume:.2} mm³, the cut solid {cut:.2}");
+        // G0 spans the rim about as the saddle did; G1 carries the walls up into a dome over it.
+        let held = if g == Continuity::G0 { (volume - cut).abs() <= 0.02 * cut } else { volume > cut };
+        assert!(held, "{name}: {volume} against {cut}");
     }
 }

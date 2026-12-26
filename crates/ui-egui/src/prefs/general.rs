@@ -77,6 +77,9 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     tr!(app, "Reopen the designs that were open when SolidCraft was last closed"),
                     &mut app.preferences.reopen_designs,
                 )
+                .backing_on_hover_text(tr!(app, "prefs.reopen_designs_tip"))
+                // Locked by a policy the checkbox is disabled: the help shows then too.
+                .backing_on_disabled_hover_text(tr!(app, "prefs.reopen_designs_tip"))
             });
             crate::scenario::publish_target("prefs:reopen_designs", reopen.rect);
             // Only the web app keeps designs in the browser (#10220).
@@ -117,6 +120,16 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 }
             });
         });
+        // A collapsed section must draw the target once for the reveal to scroll to it.
+        if let Some(reveal) = ui_kit::settings_search::current_reveal(ui.ctx())
+            && reveal.page == PAGE_GENERAL
+            && reveal.until.is_nan()
+            && [tr!(app, "prefs.max_file_size"), tr!(app, "prefs.max_file_size_step"), tr!(app, "prefs.max_file_size_design")]
+                .contains(&reveal.label.as_str())
+        {
+            let id = ui.make_persistent_id("files");
+            ui.ctx().data_mut(|data| data.insert_persisted(id, true));
+        }
         ui_kit::settings_section(ui, "files", tr!(app, "FILES"), |ui| {
             file_size_rows(app, ui, labels);
             ui.horizontal(|ui| {
@@ -245,11 +258,13 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     crate::crash_ui::open(app);
                 }
             });
+            let accept_failed = setting::accept_failed_features(app, ui);
+            crate::scenario::publish_target("prefs:accept_failed_features", accept_failed.rect);
         });
     });
 }
 
-/// Preferences › General › Largest file to open (#4086): the STEP/import and design file limits,
+/// Preferences › General › File size limits (#4086): the STEP/import and design file limits,
 /// in MB. The browser keeps its limits, so there it is a note instead.
 fn file_size_rows(app: &mut SolveApp, ui: &mut egui::Ui, labels: f32) {
     use solidcraft_engine::io::limits;
