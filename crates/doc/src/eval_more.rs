@@ -701,7 +701,11 @@ fn contour_profile(ss: &SolvedSketch, ids: &[String]) -> Result<(Vec<Seg2>, Vec<
         let Some((start, end)) = ends(pieces.as_slice()) else { continue };
         let back = match segs.last().map(Seg2::end) {
             Some(at) => end.dist(at) < start.dist(at),
-            None => curves.get(k + 1).and_then(|(_, next)| ends(next.as_slice())).is_some_and(|(s, e)| start.dist(s) < 1e-6 || start.dist(e) < 1e-6),
+            // The first runs toward the end nearer the next curve, however far apart the chain let them lie.
+            None => curves.get(k + 1).and_then(|(_, next)| ends(next.as_slice())).is_some_and(|(s, e)| {
+                let from = |p: Vec2| s.dist(p).min(e.dist(p));
+                from(start) < from(end)
+            }),
         };
         let n = pieces.len();
         let key = |i: usize| ((*id).clone(), if n == 1 { (*id).clone() } else { format!("{id}.{}", i + 1) });
@@ -2650,8 +2654,8 @@ pub(super) fn sheet_eval(
             let ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?.clone();
             // The profile as the sketch draws it, exactly, end to end, and the sketch curve each
             // of its pieces was drawn on with the piece's key, the curves put in chain order first
-            // (main's #15364).
-            let (segs, drawn) = contour_profile(&ss, &ss.chain_order(curves)?)?;
+            // (main's #15364), one order however they were picked: the metal's side follows it.
+            let (segs, drawn) = contour_profile(&ss, &ss.chain_as_drawn(curves)?)?;
             let w = val(vals, distance, Kind::Length)?;
             if !(w > 0.0) {
                 return Err(DocError::Invalid("the contour flange distance must be positive".into()));
