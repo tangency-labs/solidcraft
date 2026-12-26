@@ -123,8 +123,8 @@ impl TextureShadow {
                 let Some((whole, options)) = self.textures.get_mut(&id) else { return };
                 *options = delta.options;
                 let whole = Arc::make_mut(whole);
-                let [width, height] = whole.size;
-                let [patch_width, patch_height] = image.size;
+                let [width, height] = whole.resolution();
+                let [patch_width, patch_height] = image.resolution();
                 for row in 0..patch_height {
                     let to_y = y + row;
                     if to_y >= height || x >= width {
@@ -133,7 +133,7 @@ impl TextureShadow {
                     let count = patch_width.min(width - x);
                     let from = row * patch_width;
                     let to = to_y * width + x;
-                    if let (Some(src), Some(dst)) = (image.pixels.get(from..from + count), whole.pixels.get_mut(to..to + count)) {
+                    if let (Some(src), Some(dst)) = (image.pixels().get(from..from + count), whole.pixels_mut().get_mut(to..to + count)) {
                         dst.copy_from_slice(src);
                     }
                 }
@@ -245,7 +245,7 @@ mod tests {
         assert_eq!(*id, font);
         assert!(delta.is_whole());
         let ImageData::Color(got) = &delta.image;
-        let white: Vec<usize> = got.pixels.iter().enumerate().filter(|(_, p)| **p == Color32::WHITE).map(|(i, _)| i).collect();
+        let white: Vec<usize> = got.pixels().iter().enumerate().filter(|(_, p)| **p == Color32::WHITE).map(|(i, _)| i).collect();
         // (3, 1) and (3, 2) in a 4-wide image.
         assert_eq!(white, vec![7, 11]);
     }

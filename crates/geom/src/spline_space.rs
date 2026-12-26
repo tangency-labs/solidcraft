@@ -209,6 +209,13 @@ pub fn embed<T: Linear>(from: &Space, ctrl: &[T], to: &Space) -> SplineResult<Ve
     solidcore_nurbs::spline_space::embed(&from.0, &raw(ctrl), &to.0).map(|v| v.into_iter().map(value).collect()).map_err(failure)
 }
 
+/// The matrix of [`embed`] from `from` to `to`: for each control value in `to`, the control
+/// values of `from` it combines and their coefficients (solidcore's
+/// `spline_space::embedding`).
+pub fn embedding(from: &Space, to: &Space) -> SplineResult<Vec<Vec<(usize, f64)>>> {
+    solidcore_nurbs::spline_space::embedding(&from.0, &to.0).map_err(failure)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -18,7 +18,8 @@
 //! - `length = label`, `angle = label`, `unitless = label`: an expression input (an `Expr`, an
 //!   optional one, a list or an array of them, or `(f64, Expr)` pairs). The label is any
 //!   expression: a `&'static str`, an array of them (one per element), or a closure
-//!   `|i: usize, n: usize| -> &'static str`; it may read the other fields;
+//!   `|i: usize, n: usize| -> &'static str`; it may read the other fields. With `when = cond`, the field
+//!   supplies inputs only when `cond` holds;
 //! - `pinned`: a face pick that stays where it is when the feature moves;
 //!   `pick_if = cond`: a face pick when `cond` holds, else a position;
 //! - `placement`: a primitive's placement point, or an optional one (its X, Y and Z expressions
@@ -76,6 +77,7 @@ struct Roles {
     geo: Option<Geo>,
     /// The kind (`Length`, `Angle`, `Unitless`) and the label.
     expr: Option<(&'static str, Expr)>,
+    expr_when: Option<Expr>,
     after: Option<Ident>,
     /// The positions inside this (nested) value pick faces here.
     picks_faces: bool,
@@ -113,8 +115,10 @@ fn roles(field: &syn::Field) -> syn::Result<Roles> {
         })?;
         if let Some(sketch) = sketch {
             r.geo = Some(Geo::Profiles { sketch, when });
+        } else if r.expr.is_some() {
+            r.expr_when = when;
         } else if when.is_some() {
-            return Err(syn::Error::new_spanned(attr, "`when` goes with `profiles_of`"));
+            return Err(syn::Error::new_spanned(attr, "`when` goes with `profiles_of` or an expression"));
         }
     }
     Ok(r)
@@ -156,8 +160,14 @@ fn walk_field(b: &Ident, r: &Roles, which: Which, mutable: bool) -> Tokens {
             match (&r.expr, &r.geo) {
                 (Some((kind, _)), _) => {
                     let kind = Ident::new(kind, Span::call_site());
-                    quote! {
+                    let visit = quote! {
                         #w::ExprField::#each(#b, &mut |i, n, e| f((#w::Label::at(&#label, i, n), e, #w::Kind::#kind, #w::ExprRole::Input)));
+                    };
+                    if r.expr_when.is_some() {
+                        let wh = pre(b, "when");
+                        quote! { if #wh { #visit } }
+                    } else {
+                        visit
                     }
                 }
                 (None, Some(Geo::Placement)) => quote! {
@@ -204,7 +214,11 @@ fn pre_values(b: &Ident, r: &Roles, which: Which) -> Tokens {
     match (which, &r.expr, &r.geo) {
         (Which::Exprs, Some((_, label)), _) => {
             let l = pre(b, "label");
-            quote! { let #l = #label; }
+            let guard = r.expr_when.as_ref().map(|cond| {
+                let wh = pre(b, "when");
+                quote! { let #wh: bool = #cond; }
+            });
+            quote! { #guard let #l = #label; }
         }
         (Which::Geometry, _, Some(Geo::PickIf(cond))) => {
             let p = pre(b, "pick");
@@ -259,10 +273,32 @@ fn arm(fields: &Fields, which: Which, mutable: bool) -> syn::Result<(Tokens, Tok
     Ok((pattern, body))
 }
 
+/// The type a walk hands out: `ExprItem`, or `ExprItemMut` for the `&mut` walk.
+fn format_item(item: &str, mutable: bool) -> Ident {
+    if mutable { format_ident!("{}Mut", item) } else { format_ident!("{}", item) }
+}
+
+/// `body`, the walk over one variant's bound `fields`, as a function of its own and the call to it.
+fn own_function(fields: &Fields, body: &Tokens, mutable: bool, item: &Ident) -> Tokens {
+    if body.is_empty() {
+        return quote!();
+    }
+    let names: Vec<Ident> = fields.iter().enumerate().map(|(i, field)| field.ident.clone().unwrap_or_else(|| format_ident!("_{}", i))).collect();
+    let types = fields.iter().map(|field| &field.ty);
+    let r = if mutable { quote!(&'a mut) } else { quote!(&'a) };
+    quote! {
+        #[allow(unused_variables, unused_mut, clippy::needless_borrow, clippy::too_many_arguments, clippy::ptr_arg, clippy::borrowed_box)]
+        fn __walk_variant<'a>(#(#names: #r #types,)* f: &mut dyn FnMut(crate::walk::#item<'a>)) { #body }
+        __walk_variant(#(#names,)* f);
+    }
+}
+
 fn expand(input: &DeriveInput) -> syn::Result<Tokens> {
     let name = &input.ident;
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     let w = quote!(crate::walk);
+    // A function inside a method can't name the type's own parameters.
+    let generic = !input.generics.params.is_empty();
     let mut methods = Tokens::new();
     for (which, method, item) in
         [(Which::Exprs, "walk_exprs", "ExprItem"), (Which::Refs, "walk_refs", "RefItem"), (Which::Geometry, "walk_geometry", "GeoItem")]
@@ -278,17 +314,18 @@ fn expand(input: &DeriveInput) -> syn::Result<Tokens> {
                     for v in &e.variants {
                         let ident = &v.ident;
                         let (pattern, body) = arm(&v.fields, which, mutable)?;
+                        // Each variant's walk is a function of its own: in one function for all of
+                        // `FeatureKind`'s variants, the compiler works through every field's borrow
+                        // together with every other variant's code.
+                        let body = if generic { body } else { own_function(&v.fields, &body, mutable, &format_item(item, mutable)) };
                         arms.extend(quote! { Self::#ident #pattern => { #body } });
                     }
                     quote! { match self { #arms } }
                 }
                 Data::Union(u) => return Err(syn::Error::new_spanned(u.union_token, "unions are not walked")),
             };
-            let (method, item, r) = if mutable {
-                (format_ident!("{}_mut", method), format_ident!("{}Mut", item), quote!(&'a mut))
-            } else {
-                (format_ident!("{}", method), format_ident!("{}", item), quote!(&'a))
-            };
+            let item = format_item(item, mutable);
+            let (method, r) = if mutable { (format_ident!("{}_mut", method), quote!(&'a mut)) } else { (format_ident!("{}", method), quote!(&'a)) };
             methods.extend(quote! {
                 #[allow(unused_variables, unused_mut, clippy::needless_borrow)]
                 fn #method<'a>(#r self, f: &mut dyn FnMut(#w::#item<'a>)) { #body }
