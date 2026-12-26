@@ -685,6 +685,25 @@ impl FilletTrim {
     }
 }
 
+/// Which surface a two-sided Surface Chamfer's first distance is along (#32436).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChamferReference {
+    /// At each seam, the one facing up most.
+    #[default]
+    Upward,
+    /// The first, `a`, at every seam.
+    First,
+    /// The second, `b`, at every seam.
+    Second,
+}
+
+impl ChamferReference {
+    pub fn is_default(&self) -> bool {
+        *self == ChamferReference::Upward
+    }
+}
+
 /// The cross-section of a Surface Fillet's round (#32435), as Fillet's `type` names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -4838,9 +4857,9 @@ pub enum FeatureKind {
     /// A chamfer between two surface bodies (#769): as [`FeatureKind::SurfaceFillet`], the two
     /// surfaces cut each other where they meet and the seam between them is bevelled `distance`
     /// back along each surface, or `distance` along the first and `distance2` along the second,
-    /// or `distance` along the first at `angle` to it. `flip` swaps which surface is the first (by
-    /// default the one facing up most: along the design's +Z when the chamfer was made, `up`).
-    /// `trim` says what is left of the two surfaces.
+    /// or `distance` along the first at `angle` to it. `reference` says which surface is the first
+    /// (by default the one facing up most: along the design's +Z when the chamfer was made, `up`),
+    /// and `flip` takes the other. `trim` says what is left of the two surfaces.
     SurfaceChamfer {
         #[walk(picks_faces)]
         a: FaceAt,
@@ -4854,6 +4873,8 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(angle = "Angle")]
         angle: Option<Expr>,
+        #[serde(default, skip_serializing_if = "ChamferReference::is_default")]
+        reference: ChamferReference,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         flip: bool,
         #[serde(default, skip_serializing_if = "FilletTrim::is_default")]
@@ -4863,10 +4884,11 @@ pub enum FeatureKind {
         /// As [`FeatureKind::SurfaceFillet`]'s.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         picks_on_bodies: bool,
-        /// With `distance2` or `angle`, the design's +Z when the chamfer was made (#38421), in the
-        /// frame the two surfaces are cut in, that of [`crate::ModelState::seam_frame_body`], which
-        /// it turns with ([`FeatureKind::turn_chamfer_up`]). Unset, that frame's own +Z: where its
-        /// part was not tilted, and in designs saved before it, which chose by it.
+        /// With `distance2` or `angle` and `reference` upward ([`FeatureKind::chamfers_by_up`]),
+        /// the design's +Z when the chamfer was made (#38421), in the frame the two surfaces are cut
+        /// in, that of [`crate::ModelState::seam_frame_body`], which it turns with
+        /// ([`FeatureKind::turn_chamfer_up`]). Unset, that frame's own +Z: where its part was not
+        /// tilted, and in designs saved before it, which chose by it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         up: Option<[f64; 3]>,
     },

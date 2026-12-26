@@ -2860,15 +2860,12 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // A Surface Chamfer keeps the up it was made with (#38421). One given its second size, or
     // another surface, by this edit takes the design's now, as `surface.chamfer` does, and so does
-    // one whose saved up is no direction.
-    if let (
-        FeatureKind::SurfaceChamfer { a: old_a, b: old_b, distance2: old_second, angle: old_angle, up: was, .. },
-        FeatureKind::SurfaceChamfer { a, b, distance2, angle, up, .. },
-    ) = (&f.kind, &mut nf.kind)
-    {
-        *up = if distance2.is_none() && angle.is_none() {
+    // one whose saved up is no direction, and one that chose by its first or second surface.
+    let [chose_by_up, by_up] = [&f.kind, &nf.kind].map(FeatureKind::chamfers_by_up);
+    if let (FeatureKind::SurfaceChamfer { a: old_a, b: old_b, up: was, .. }, FeatureKind::SurfaceChamfer { a, b, up, .. }) = (&f.kind, &mut nf.kind) {
+        *up = if !by_up {
             None
-        } else if (old_second.is_some() || old_angle.is_some()) && a == old_a && b == old_b && was.is_none_or(solidcraft_doc::is_direction) {
+        } else if chose_by_up && a == old_a && b == old_b && was.is_none_or(solidcraft_doc::is_direction) {
             *was
         } else {
             s.flush_deferred_edits();

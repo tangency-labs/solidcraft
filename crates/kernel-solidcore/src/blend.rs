@@ -1888,8 +1888,8 @@ use solidcraft_kernel_api::FirstFace;
 /// Where an edge's two faces face up alike, its first face is the one SMLib gives it on `body`
 /// itself with the other edges, the other with `flip`, decided once on `body` and kept through
 /// every turn the edges are built in, each turn on the body the one before it made, whose faces
-/// may be listed in another order ([`first_directions`]). Along a direction `first` gives, every
-/// edge's face is decided so.
+/// may be listed in another order ([`first_directions`]). Along a direction `first` gives, or by
+/// the surface it names, every edge's face is decided so.
 pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: impl Into<FirstFace>) -> Result<Body> {
     let first = first.into();
     let _span = solidcraft_profile::span("kernel", "chamfer_sides");
@@ -1910,8 +1910,12 @@ pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, fi
     if edges.is_empty() || edges.len() > MAX_BLEND_EDGES {
         return Err(KernelError::Invalid(format!("select 1…{MAX_BLEND_EDGES} edges")));
     }
-    match (first_directions(body, edges, first, first.along.is_some()), first.along) {
+    match (first_directions(body, edges, first, first.along.is_some() || first.sewn_from.is_some()), first.along) {
         (Some(firsts), _) => crate::blend_smlib::chamfer_sides_each_along(body, edges, d1, side, &firsts),
+        // Never by up instead: that could be the other surface.
+        (None, _) if first.sewn_from.is_some() => {
+            Err(KernelError::Invalid("which surface the chamfer's first distance is along cannot be told at an edge of the seam".into()))
+        }
         (None, None) => crate::blend_smlib::chamfer_sides(body, edges, d1, side, first.flip),
         (None, Some(_)) => crate::blend_smlib::chamfer_sides_along(body, edges, d1, side, looking(first)),
     }
@@ -1929,10 +1933,26 @@ fn looking(first: FirstFace) -> Vec3 {
 /// `first` gives, faces that lean alike but for rounding are a tie
 /// ([`solidcore_ops::chamfer_first_faces_steady_ordered`]), which the surfaces set
 /// ([`ties_by_surface`]); along up, only what is compared equal is taken by the faces' order, as
-/// every chamfer without a direction of its own was built. `None` where the kernel cannot tell.
+/// every chamfer without a direction of its own was built. By the surface `first` names, the face
+/// sewn from it (the other with `flip`), and no tie. `None` where the kernel, or the stitch's
+/// history, cannot tell.
 fn first_faces(body: &Body, ops: &solidcore_ops::Body, order: &solidcore_ops::Order, once: &[usize], first: FirstFace) -> Option<Vec<(usize, bool)>> {
     let d = looking(first);
     let facing = [d.x, d.y, d.z];
+    if let Some(surface) = first.sewn_from {
+        let takes = |face: usize| sewn_from(body, face).map(|(operand, _)| (operand == surface) != first.flip);
+        return once
+            .iter()
+            .map(|&e| {
+                let [(f, _), (g, _)] = solidcore_ops::edge_faces_along_ordered(ops, order, e, facing).ok()?;
+                match (takes(f)?, takes(g)?) {
+                    (true, false) => Some((f, false)),
+                    (false, true) => Some((g, false)),
+                    _ => None,
+                }
+            })
+            .collect();
+    }
     match first.along {
         Some(_) => ties_by_surface(body, ops, order, once, solidcore_ops::chamfer_first_faces_steady_ordered(ops, order, once, facing).ok()?),
         None => solidcore_ops::chamfer_first_faces_ordered(ops, order, once, facing).ok(),
@@ -2275,8 +2295,8 @@ fn second_face_first(l0: f64, l1: f64) -> Option<bool> {
 /// ([`second_face_first`]). Where they lean exactly alike the first of them in the body's order
 /// takes it, as SMLib gives it on `body` itself, and with `flip` the second: `flip` swaps the
 /// two distances there too. Along a direction `first` gives, faces that lean alike but for
-/// rounding are taken by their surfaces ([`ties_by_surface`]). The face is
-/// [`first_directions`]'s, as for edges filled past the rim.
+/// rounding are taken by their surfaces ([`ties_by_surface`]); by a surface `first` names, no lean
+/// is read. The face is [`first_directions`]'s, as for edges filled past the rim.
 ///
 /// `None` where the edge, its faces or the choice cannot be told (a mesh body, an edge not
 /// between two faces, leans that rounding decides), and where its normal does not single the
@@ -2291,7 +2311,7 @@ fn first_face_normal(body: &Body, pick: Vec3, first: impl Into<FirstFace>) -> Op
     if f0 == f1 {
         return None;
     }
-    if first.along.is_none() {
+    if first.along.is_none() && first.sewn_from.is_none() {
         second_face_first(l0, l1)?;
     }
     // the same rule as the edges filled past the rim
@@ -4143,7 +4163,7 @@ mod tests {
         let body = crate::build::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
         let edge = [Vec3::new(10.0, 5.0, 10.0)];
         let on_top = |along: Option<Vec3>, flip: bool| {
-            let first = FirstFace { along, flip };
+            let first = FirstFace { along, flip, ..FirstFace::default() };
             let out = chamfer_sides_carrying_face(&body, &edge, 2.0, ChamferSide::Distance(1.0), first).unwrap_or_else(|e| panic!("{first:?}: {e}"));
             let ends = |x: f64, z: f64| has_vertex(&out, Vec3::new(x, 0.0, 10.0), 1e-9) && has_vertex(&out, Vec3::new(10.0, 0.0, z), 1e-9);
             assert!(ends(8.0, 9.0) != ends(9.0, 8.0), "{first:?}");
@@ -5314,7 +5334,7 @@ mod tests {
         // search's steps of 0.001 below 1
         let half = std::f64::consts::FRAC_1_SQRT_2;
         let bound = 2.06 * half / (1.0 + 0.8 * half);
-        let slanted = FirstFace { along: Some(Vec3::new(-half, 0.0, half)), flip: false };
+        let slanted = FirstFace { along: Some(Vec3::new(-half, 0.0, half)), flip: false, sewn_from: None };
         let search = chamfer_sides_max_why(&body, &rim, 1.0, ChamferSide::Distance(0.8), slanted).unwrap();
         let (scale, made) = search.found.unwrap();
         assert!((0.95 * bound - 0.88384).abs() < 1e-5 && (scale - 0.883).abs() < 1e-9, "{scale}");
