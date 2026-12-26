@@ -42648,16 +42648,21 @@ fn a_second_diagonals_round_after_the_first_shrinks_to_the_crossing_of_two_cross
     assert!(at_5 < at_3 && at_3 < bare, "{bare} {at_3} {at_5}");
 }
 
-/// Two cylinders of radius `size` whose axes cross at the origin `degrees` apart in the plane
-/// y = 0, joined, and the pieces of the ellipse in the narrower angle between them (in the plane
-/// halfway between the axes), which the two seams, `seams` degrees round each axis from the
-/// crossing plane, cut up. The joined faces turn tangent at (0, +-size, 0).
-fn slanted_pipes(size: f64, degrees: f64, seams: [f64; 2]) -> (Body, Vec<usize>) {
+/// Two cylinders of radius `bar_radius` whose axes cross at the origin `degrees` apart in the
+/// plane y = 0, joined, and the pieces of the ellipse in the narrower angle between them (in the
+/// plane halfway between the axes), which the two seams, `seams` degrees round each axis from the
+/// crossing plane, cut up. The joined faces turn tangent at y = +-`bar_radius` on the y axis.
+fn slanted_pipes(bar_radius: f64, degrees: f64, seams: [f64; 2]) -> (Body, Vec<usize>) {
     use solidcore::topology::edge;
     use solidcore_ops::{boolean::boolean, BooleanOp};
 
     let pipe = |lean: f64, seam: f64, start: f64, length: f64| {
-        let body = make_cylinder([0.0, 0.0, start * size], size, length * size).unwrap();
+        let body = make_cylinder(
+            [0.0, 0.0, start * bar_radius],
+            bar_radius,
+            length * bar_radius,
+        )
+        .unwrap();
         let (sin, cos) = (det::sin(lean), det::cos(lean));
         let (s, c) = (det::sin(seam.to_radians()), det::cos(seam.to_radians()));
         // turned about its own axis, then leaned from z towards x (images of x, y and z)
@@ -42687,7 +42692,7 @@ fn slanted_pipes(size: f64, degrees: f64, seams: [f64; 2]) -> (Body, Vec<usize>)
             let interval = edge::interval(&brep, e).unwrap();
             [0.25, 0.5, 0.75].into_iter().all(|t| {
                 let p = curve.evaluate_point(&k, interval.evaluate(t)).unwrap();
-                (p.z - slope * p.x).abs() < 1e-6 * size
+                (p.z - slope * p.x).abs() < 1e-6 * bar_radius
             })
         })
         .map(|(i, _)| i)
@@ -42710,7 +42715,7 @@ fn slanted_pipes(size: f64, degrees: f64, seams: [f64; 2]) -> (Body, Vec<usize>)
 fn rounds_between_equal_pipes_that_cross_at_a_slant_build_wherever_the_seams_lie() {
     all_fixes();
     let app = [35.13, 35.13];
-    for (size, radius, degrees, seams, added) in [
+    for (bar_radius, radius, degrees, seams, added) in [
         (10.0, 1.0, 28.0, app, 55.750_259_177),
         (10.0, 1.0, 30.0, app, 50.862_332_003),
         (10.0, 1.0, 32.0, app, 46.562_881_996),
@@ -42725,8 +42730,8 @@ fn rounds_between_equal_pipes_that_cross_at_a_slant_build_wherever_the_seams_lie
         (10.0, 1.0, 30.0, [35.13, 200.0], 50.862_332_003),
         (10.0, 1.0, 30.0, [35.13, 305.0], 50.862_332_003),
     ] {
-        let row = format!("{size} {radius} {degrees} {seams:?}");
-        let (body, creases) = slanted_pipes(size, degrees, seams);
+        let row = format!("{bar_radius} {radius} {degrees} {seams:?}");
+        let (body, creases) = slanted_pipes(bar_radius, degrees, seams);
         let before = volume(&body);
         let made = blend(
             &body,

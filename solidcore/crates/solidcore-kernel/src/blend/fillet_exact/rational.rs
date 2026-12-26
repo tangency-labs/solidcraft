@@ -1259,8 +1259,8 @@ pub fn nodal_quartic(
 /// `1 + n0.n1` of the ball's arc, which all but vanishes where the arc nears half a turn. Such a
 /// round is built again with the segments whose nets turn back halved too
 /// ([`segment_net_turns_back`]), which brings the control points to the same surface. A round
-/// whose net passes is built once, and one still refused after the halving stays as it was
-/// first built.
+/// whose net passes is built once, as is one with no such segment, and one still refused after
+/// the halving stays as it was first built.
 ///
 /// # Errors
 ///
@@ -1274,12 +1274,13 @@ pub fn rational_spine_parts(
     arc: bool,
     tol: f64,
 ) -> Result<FilletGeomParts> {
-    let parts = spine_parts_cut(k, blend, segs.clone(), arc, tol, false)?;
-    if !fails_net_fold_test(k, &parts.surface)? {
+    let (parts, turns_back) = spine_parts_cut(k, blend, segs.clone(), arc, tol, false)?;
+    // with no segment left to halve the second build would repeat the first
+    if !turns_back || !fails_net_fold_test(k, &parts.surface)? {
         return Ok(parts);
     }
     match spine_parts_cut(k, blend, segs, arc, tol, true) {
-        Ok(cut) if !fails_net_fold_test(k, &cut.surface)? => Ok(cut),
+        Ok((cut, _)) if !fails_net_fold_test(k, &cut.surface)? => Ok(cut),
         Err(e) if e.is_unported_or_cancelled() => Err(e),
         _ => Ok(parts),
     }
@@ -1316,6 +1317,7 @@ fn segment_net_turns_back(rows: &[VPoly], weights: &[Poly]) -> bool {
 
 /// [`rational_spine_parts`] with the segments halved until every weight is positive and, where
 /// `unfold`, also while a segment's net turns back on itself, at most [`MAX_HALVINGS`] times.
+/// Also whether a segment that could be halved once more turned back.
 ///
 /// # Errors
 ///
@@ -1327,7 +1329,7 @@ fn spine_parts_cut(
     arc: bool,
     tol: f64,
     unfold: bool,
-) -> Result<FilletGeomParts> {
+) -> Result<(FilletGeomParts, bool)> {
     let r = blend.radius;
     let [o0, o1] = blend.offsets;
     // each segment reparametrised (its weights times c^i) so that its end weights agree,
@@ -1384,6 +1386,7 @@ fn spine_parts_cut(
     let mut rows_x: Vec<Vec<VPoly>> = Vec::new();
     let mut rows_w: Vec<Vec<Poly>> = Vec::new();
     let mut done: Vec<Segment> = Vec::new();
+    let mut turned_back = false;
     for sg in &segs {
         let mut todo: VecDeque<(Segment, u32)> = VecDeque::new();
         todo.push_back((sg.clone(), 0));
@@ -1408,9 +1411,10 @@ fn spine_parts_cut(
                     all_positive = false;
                 }
             }
-            let folds =
-                unfold && all_positive && depth < MAX_HALVINGS && segment_net_turns_back(&sx, &swr);
-            if !all_positive || folds {
+            let turns_back =
+                all_positive && depth < MAX_HALVINGS && segment_net_turns_back(&sx, &swr);
+            turned_back |= turns_back;
+            if !all_positive || (unfold && turns_back) {
                 if depth >= MAX_HALVINGS {
                     let least = swr.iter().flatten().chain(ss.w.iter()).fold(
                         f64::INFINITY,
@@ -1639,12 +1643,13 @@ fn spine_parts_cut(
             trim: None,
         })?
     };
-    Ok(FilletGeomParts {
+    let parts = FilletGeomParts {
         surface: round,
         rails,
         rail_intervals: rail_ivls,
         center_line: Some(Curve::from(spine)),
-    })
+    };
+    Ok((parts, turned_back))
 }
 
 /// Balances the weights of a round's `nseg` Bézier segments of degree `deg` in u (`nv`
