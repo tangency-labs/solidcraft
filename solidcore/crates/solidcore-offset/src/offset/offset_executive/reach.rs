@@ -74,7 +74,7 @@ mod quadric;
 pub(in crate::offset) use opening::{opening_crossing, smooth_openings, Held};
 
 const OP: &str = "offset::offset_executive::reach::extension_reach";
-const LOCAL_OP: &str = "offset::offset_executive::reach::local_extension_reach";
+pub(super) const LOCAL_OP: &str = "offset::offset_executive::reach::local_extension_reach";
 
 /// The number of intervals each edge is sampled at for its sector angle.
 const EDGE_SAMPLES: u32 = 8;
