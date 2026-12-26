@@ -164,6 +164,9 @@ struct Places {
     turned: BTreeSet<u64>,
     /// Those with one face, whose place says all.
     single: BTreeSet<u64>,
+    /// Those that make a face longer. solidcore made it anew and counted it as theirs; here it stays
+    /// the face it was, with its name.
+    longer: BTreeSet<u64>,
 }
 
 impl Places {
@@ -175,6 +178,7 @@ impl Places {
             otherwise: ids(|k| matches!(k, K::Coil { .. } | K::Thread { .. } | K::Wedge { .. } | K::Dome { .. } | K::Thicken { .. })),
             turned: ids(|k| matches!(k, K::Coil { .. } | K::Thread { .. })),
             single: ids(|k| matches!(k, K::Patch { .. })),
+            longer: ids(|k| matches!(k, K::SurfaceExtend { .. })),
         }
     }
 
@@ -849,7 +853,8 @@ fn sibling_at_point(states: &States<'_>, r: &Follow<'_>, now: &Now) -> Option<St
 
 /// Whether the edge or face called `now`, that the point of `r` is on, may be what the last of the
 /// features `wanted` made: no later one made it, and that one did, or it was not there before (a
-/// dome's faces are pieces of the wall it stands on here, and its own on solidcore).
+/// dome's faces are pieces of the wall it stands on here, and its own on solidcore). Or that one made
+/// it longer, and the point was on it before.
 fn made_there(states: &States<'_>, r: &Follow<'_>, places: &Places, (now, at, edge): (&str, Vec3, bool), wanted: &BTreeSet<u64>) -> bool {
     let Some(of) = makers_of(now) else { return false };
     let place = |f: &u64| places.order.get(f).copied();
@@ -863,9 +868,9 @@ fn made_there(states: &States<'_>, r: &Follow<'_>, places: &Places, (now, at, ed
     let before = || {
         let st = (states.before)(*last)?;
         let bodies: Vec<&ModelBody> = st.bodies.iter().filter(|b| (r.owner)(b) && !b.body.is_mesh()).collect();
-        names_at(&bodies, r, at, edge, false).map(|on| on.is_empty())
+        names_at(&bodies, r, at, edge, false)
     };
-    of.contains(last) || before() == Some(true)
+    of.contains(last) || before().is_some_and(|on| on.is_empty() || (!edge && places.longer.contains(last) && on.len() == 1 && on.contains(now)))
 }
 
 /// What `name`, which no numbering has, comes to, when each of `like` answers to it: its name today

@@ -20,9 +20,12 @@ use crate::{Document, FeatureKind, FilletFit, FilletStyle};
 
 /// The least radius a saved size is taken at (mm).
 const LEAST: f64 = 1e-6;
-/// How far apart two lengths (mm), or two cosines, of one shape may be: over what two builds'
-/// rounding differs by, far under an edit.
-const SAME: f64 = 1e-6;
+/// How far apart two lengths (mm) of one shape may be: half of the 1e-5 mm the kernels resolve, as
+/// near as two of them put one curve they each fitted (an edge where a round meets a slanted wall
+/// came out 2.6e-6 mm from where 0.69.0 had it).
+const SAME: f64 = 5e-6;
+/// And two cosines.
+const SAME_TURN: f64 = 1e-6;
 /// And how far apart relative to their size: a face's area is held to this part of itself.
 const SAME_PART: f64 = 1e-8;
 /// How far an edge may be from its saved place and still be there (mm).
@@ -89,6 +92,23 @@ pub struct NearFace {
     pub rim: (usize, f64, f64),
     /// The mean square of how far those are along the two normals (mm²).
     pub spread: [f64; 2],
+    /// Its boundary, measured along it. Kernels end its edges at seams of their own, so it is told
+    /// by this and not by `rim` and `spread`, but for a face saved without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outline: Option<Outline>,
+}
+
+/// The boundary of a face near a rounded edge, wherever its edges end.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Outline {
+    /// How many faces are beside it.
+    pub beside: usize,
+    /// How long it is (mm).
+    pub length: f64,
+    /// How far it is from the rounded edge's middle, and along the normals of the two faces beside
+    /// that edge: each the root of the mean square over its length (mm).
+    pub away: f64,
+    pub along: [f64; 2],
 }
 
 fn near(a: f64, b: f64) -> bool {
@@ -105,26 +125,35 @@ impl NearFace {
     /// other way round.
     fn same(&self, other: &Self, ends_swapped: bool, faces_swapped: bool) -> bool {
         let ([m0, a0, b0], [m1, a1, b1]) = (self.centre, other.centre);
-        self.rim.0 == other.rim.0
+        let bounds = match (&self.outline, &other.outline) {
+            (Some(a), Some(b)) => {
+                a.beside == b.beside && near(a.length, b.length) && near(a.away, b.away) && near_pair(a.along, b.along, faces_swapped)
+            }
+            _ => {
+                self.rim.0 == other.rim.0
+                    && near(self.rim.1, other.rim.1)
+                    && near(self.rim.2, other.rim.2)
+                    && near_pair(self.spread, other.spread, faces_swapped)
+            }
+        };
+        bounds
             && near(self.away, other.away)
             && near(self.area, other.area)
             && near(m0, m1)
             && near_pair([a0, b0], [a1, b1], ends_swapped)
             && near_pair(self.along, other.along, faces_swapped)
-            && near(self.rim.1, other.rim.1)
-            && near(self.rim.2, other.rim.2)
-            && near_pair(self.spread, other.spread, faces_swapped)
     }
 
     fn numbers(&self) -> impl Iterator<Item = f64> + '_ {
-        [self.away, self.area, self.rim.1, self.rim.2].into_iter().chain(self.centre).chain(self.along).chain(self.spread)
+        let outline = self.outline.iter().flat_map(|o| [o.length, o.away, o.along[0], o.along[1]]);
+        [self.away, self.area, self.rim.1, self.rim.2].into_iter().chain(self.centre).chain(self.along).chain(self.spread).chain(outline)
     }
 }
 
 impl RoundedShape {
     fn same(&self, other: &Self) -> bool {
         self.faces.len() == other.faces.len()
-            && near(self.turn, other.turn)
+            && (self.turn - other.turn).abs() <= SAME_TURN
             && [(false, false), (false, true), (true, false), (true, true)].into_iter().any(|(ends_swapped, faces_swapped)| {
                 let mut free: Vec<&NearFace> = other.faces.iter().collect();
                 near_pair(self.ends, other.ends, ends_swapped)
@@ -250,17 +279,45 @@ struct FaceFacts {
     centre: Vec3,
     /// The middles of the edges around it.
     rim: Vec<Vec3>,
+    /// How many faces are beside it.
+    beside: usize,
+    /// Points along its boundary, each with the length it stands for (mm).
+    outline: Vec<(Vec3, f64)>,
 }
+
+/// The points and weights of Gauss's rule of five points over 0 to 1.
+const GAUSS: [(f64, f64); 5] = [
+    (0.046_910_077_030_668_0, 0.118_463_442_528_094_54),
+    (0.230_765_344_947_158_45, 0.239_314_335_249_683_23),
+    (0.5, 0.284_444_444_444_444_44),
+    (0.769_234_655_052_841_5, 0.239_314_335_249_683_23),
+    (0.953_089_922_969_332, 0.118_463_442_528_094_54),
+];
+/// How many stretches of an edge that rule is taken over.
+const STRETCHES: u32 = 16;
 
 fn face_facts(body: &Body, face: usize) -> kernel::Result<Option<FaceFacts>> {
     let Some((area, centre)) = body.face_centroid(face)? else { return Ok(None) };
-    let mut rim = Vec::new();
+    let query = kernel::query::Query::of(body);
+    let (mut rim, mut beside, mut outline) = (Vec::new(), BTreeSet::new(), Vec::new());
     for (e, _) in body.topology().face_edge_loops(face).into_iter().flatten().flatten() {
         let Ok(e) = usize::try_from(e) else { return Ok(None) };
         let Some(middle) = halfway(body, e)? else { return Ok(None) };
         rim.push(middle);
+        let sides = query.edge_faces(e);
+        // A seam bounds nothing: another kernel has it elsewhere, or not at all.
+        if sides.len() > 1 && sides.iter().all(|f| *f == face) {
+            continue;
+        }
+        beside.extend(sides.into_iter().filter(|f| *f != face));
+        let Some([t0, t1]) = query.edge_interval(e) else { return Ok(None) };
+        let step = (t1 - t0) / f64::from(STRETCHES);
+        for (k, (t, weight)) in (0..STRETCHES).flat_map(|k| GAUSS.map(|g| (k, g))) {
+            let Some((p, along)) = query.edge_at(e, t0 + step * (f64::from(k) + t)) else { return Ok(None) };
+            outline.push((p, along.len() * step * weight));
+        }
     }
-    Ok(Some(FaceFacts { area, centre, rim }))
+    Ok(Some(FaceFacts { area, centre, rim, beside: beside.len(), outline }))
 }
 
 /// The face with these `facts`, `away` from an edge with this middle and these ends (`from`),
@@ -277,6 +334,14 @@ fn near_face(facts: &FaceFacts, away: f64, from: [Vec3; 3], normals: [Vec3; 2]) 
     }
     #[allow(clippy::cast_precision_loss)]
     let count = facts.rim.len().max(1) as f64;
+    let length: f64 = facts.outline.iter().map(|(_, of)| of).sum();
+    // (a whole ball or ring has no boundary)
+    let over = if length > 0.0 { length } else { 1.0 };
+    let mean = |what: &dyn Fn(Vec3) -> f64| {
+        let sum: f64 = facts.outline.iter().map(|(p, of)| what(*p) * what(*p) * of).sum();
+        (sum / over).sqrt()
+    };
+    let outline = Outline { beside: facts.beside, length, away: mean(&|p| at.dist(p)), along: [mean(&|p| along(p)[0]), mean(&|p| along(p)[1])] };
     NearFace {
         away,
         area: facts.area,
@@ -284,6 +349,7 @@ fn near_face(facts: &FaceFacts, away: f64, from: [Vec3; 3], normals: [Vec3; 2]) 
         along: along(facts.centre),
         rim: (facts.rim.len(), sum / count, (squares / count).sqrt()),
         spread: spread.map(|s| s / count),
+        outline: Some(outline),
     }
 }
 
@@ -516,8 +582,15 @@ mod tests {
     use serde_json::json;
 
     fn shape(width: f64) -> RoundedShape {
-        let face =
-            |area: f64, along: [f64; 2]| NearFace { away: 0.0, area, centre: [area / 2.0, 6.0, 7.0], along, rim: (4, 1.0, 2.0), spread: [3.0, 0.0] };
+        let face = |area: f64, along: [f64; 2]| NearFace {
+            away: 0.0,
+            area,
+            centre: [area / 2.0, 6.0, 7.0],
+            along,
+            rim: (4, 1.0, 2.0),
+            spread: [3.0, 0.0],
+            outline: None,
+        };
         RoundedShape { ends: [5.0, 5.0], turn: 0.0, faces: vec![face(width, [0.0, -2.0]), face(20.0, [-3.0, 0.0])] }
     }
 
@@ -615,6 +688,39 @@ mod tests {
         let mut more = one.clone();
         more.faces.push(more.faces[0].clone());
         assert!(!one.same(&more) && !more.same(&one));
+    }
+
+    /// Where a boundary's edges end is each kernel's own, so two boundaries measured along them are
+    /// compared by that; a face saved without that measure is compared by its edges, as it was.
+    #[test]
+    fn a_boundary_is_the_same_wherever_its_edges_end() {
+        let outline = |length: f64| Outline { beside: 3, length, away: 4.0, along: [1.0, 2.0] };
+        let with = |edges: usize, outline: Option<Outline>| {
+            let mut told = shape(3.0);
+            told.faces[0].rim.0 = edges;
+            told.faces[0].outline = outline;
+            told
+        };
+        assert!(with(4, Some(outline(9.0))).same(&with(5, Some(outline(9.0)))), "a seam ends an edge");
+        assert!(!with(4, Some(outline(9.0))).same(&with(4, Some(outline(9.00002)))), "another boundary");
+        assert!(with(4, None).same(&with(4, Some(outline(9.0)))) && !with(4, None).same(&with(5, Some(outline(9.0)))), "saved without");
+    }
+
+    /// The boundary of a 20 x 30 x 10 block's top, from the middle of its edge at y = 0: 100 mm long, the
+    /// mean square of its distance (20 of 0 to 10 along x, twice 30 at 10 with 0 to 30 along y, 20 at 30
+    /// with 0 to 10) is (2000/3 + 2 (3000 + 9000) + 18000 + 2000/3) / 100, and along the two normals 0
+    /// and (2 x 9000 + 18000) / 100.
+    #[test]
+    fn a_boundary_is_measured_along_its_edges() {
+        let block = kernel::box_solid(Vec3::new(-10.0, 0.0, 0.0), Vec3::new(10.0, 30.0, 10.0)).unwrap();
+        let shapes = rounded_shapes(&block, &[Vec3::new(0.0, 0.0, 10.0)], 1.0).unwrap().unwrap();
+        let top = shapes[0].1.faces.iter().find(|f| (f.area - 600.0).abs() < 1e-9).unwrap();
+        let found = top.outline.unwrap();
+        assert_eq!(found.beside, 4);
+        let mean: f64 = (2.0 * 2000.0 / 3.0 + 2.0 * (3000.0 + 9000.0) + 18_000.0) / 100.0;
+        assert!((found.length - 100.0).abs() < 1e-9 && (found.away - mean.sqrt()).abs() < 1e-9, "{found:?}");
+        let along = found.along[0].max(found.along[1]);
+        assert!((along - 360.0_f64.sqrt()).abs() < 1e-9 && found.along[0].min(found.along[1]) < 1e-9, "{found:?}");
     }
 
     /// How far a round reaches: its radius on a right or a blunt edge, further on a sharp one.

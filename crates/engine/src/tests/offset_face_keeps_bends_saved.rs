@@ -47,6 +47,24 @@ fn end_moved(d: f64) -> Session {
     s
 }
 
+/// The end of a bent sheet, picked on its flat, is three walls: the flat's, the bend's and the
+/// flange's. Moved in, all three are at the new place and keep their names, so a later pick finds
+/// them. The sheet is built again from its outline then, whose moved line is no line of the sketch.
+#[test]
+fn the_walls_of_a_bent_sheets_end_moved_in_keep_their_names() {
+    let walls = |s: &mut Session, x: f64| {
+        let faces = run(s, "model.select", json!({"kind": "face", "type": "plane"}));
+        let at_end = faces["matches"].as_array().unwrap().iter().filter(|f| (f["point"][0].as_f64().unwrap() - x).abs() < 1e-6);
+        let mut names: Vec<_> = at_end.map(|f| (f["name"].as_str().unwrap().to_owned(), f["name_exact"].as_bool().unwrap())).collect();
+        names.sort();
+        names
+    };
+    let named = ["F2:side:l2", "F3:bend.end0:F2:side:l1", "F3:end0:F2:side:l1"].map(|n| (n.to_owned(), true));
+    for d in [-1.0, -0.1] {
+        assert_eq!(walls(&mut end_moved(d), 80.0 + d), named, "moved {d}");
+    }
+}
+
 /// What a round of `radius` takes off all edges of the end of a sheet `thickness` thick with the
 /// section `area`: (1 - pi / 4) r2 along each edge. The section is a strip, bent or not `area /
 /// thickness` long along its middle, so its outline is twice that and twice the thickness.

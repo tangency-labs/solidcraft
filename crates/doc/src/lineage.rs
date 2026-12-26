@@ -141,6 +141,52 @@ impl Lineage {
         })
     }
 
+    /// The faces of `body`, a sheet's body built again from what a feature did to it, that the sheet
+    /// has no part for, told from the body `moved` the feature itself made of `was`: a wall of a
+    /// panel's outline that Offset Face moved lies on no line of the panel's sketch any more, and is
+    /// still the face that was moved. One the feature joined from several (the end of a sheet, one
+    /// face over its bends there and one for each panel and bend here) is the one of them whose
+    /// neighbours it has.
+    pub(crate) fn follow_moved(&mut self, body: &Body, was: &crate::ModelBody, moved: &crate::ModelBody) {
+        /// How far the two builds of one wall may lie apart (mm): the resolution of the bodies.
+        const APART: f64 = 1e-5;
+        let Made::Traced(made) = &moved.made else { return };
+        let place = |operands: &[Arc<Operand>]| operands.iter().position(|o| matches!(o.as_ref(), Operand::Body(name) if *name == was.name));
+        let (Some(to), Some(from)) = (place(&self.operands), place(&made.operands)) else { return };
+        let of = |faces: &[FaceProv], face: usize, at: usize| -> Vec<usize> {
+            let origins = faces.get(face).map(|f| f.origins.as_slice()).unwrap_or_default();
+            origins.iter().filter_map(|o| if let FaceOrigin::Face { operand, face } = *o { (operand == at).then_some(face) } else { None }).collect()
+        };
+        let mut found: Vec<(usize, usize)> = Vec::new();
+        for (i, _) in self.history.faces.iter().enumerate().filter(|(_, f)| f.origins.is_empty()) {
+            let Ok(inside) = body.point_inside_face(i) else { continue };
+            let holds = |face: &usize| matches!(moved.body.point_lies_on_face(*face, inside, APART), Ok(Some(_)));
+            let mut on = (0..moved.body.face_count()).filter(holds);
+            let (Some(face), None) = (on.next(), on.next()) else { continue };
+            let sources = of(&made.history.faces, face, from);
+            let source = if let [one] = sources[..] {
+                one
+            } else {
+                let beside: Vec<usize> =
+                    solidcraft_kernel::face_neighbours(body, i).into_iter().flat_map(|n| of(&self.history.faces, n, to)).collect();
+                let shared = |source: usize| solidcraft_kernel::face_neighbours(&was.body, source).iter().filter(|n| beside.contains(n)).count();
+                let counts: Vec<(usize, usize)> = sources.iter().map(|&s| (shared(s), s)).collect();
+                let most = counts.iter().map(|c| c.0).max().unwrap_or(0);
+                let mut best = counts.iter().filter(|c| most > 0 && c.0 == most);
+                let (Some(&(_, one)), None) = (best.next(), best.next()) else { continue };
+                one
+            };
+            found.push((i, source));
+        }
+        for &(i, source) in &found {
+            let whole = found.iter().filter(|(_, s)| *s == source).count() == 1;
+            if let Some(face) = self.history.faces.get_mut(i) {
+                let origins = vec![FaceOrigin::Face { operand: to, face: source }];
+                *face = FaceProv { origins, change: if whole { Change::Modified } else { Change::Split } };
+            }
+        }
+    }
+
     /// `body` as it is: every face and edge its own, named as `operand` names them.
     pub(crate) fn of(body: &Body, operand: Operand) -> Lineage {
         Lineage { history: History::identity(body), operands: vec![Arc::new(operand)], cap_pieces: Vec::new(), pieces: None }

@@ -65,6 +65,11 @@ const CHANGED_VOLUME: &str = "it encloses a different volume";
 const MAX_SPREAD: usize = 4;
 /// The app's floor on the comparison's local tolerances (mm): no probe's reach is under it.
 const BASE_TOL: f64 = 1e-6;
+/// How far apart (mm) the faces of two bodies may lie, however loose the tolerance one of them
+/// states: what Compare Bodies takes as agreeing unless told otherwise.
+const SNUG: f64 = 0.01;
+/// How near each other their edges must lie for that (mm): well under [`SNUG`].
+const EDGES_MEET: f64 = SNUG / 10.0;
 
 /// How a body's rebuild differs from it as saved.
 #[derive(Debug, Clone, PartialEq)]
@@ -104,20 +109,30 @@ fn work(name: &str, a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) ->
 /// How the rebuilt body `rebuilt` differs from `saved`, in plain words; `None` when it is the
 /// same solid (see the module notes).
 pub(crate) fn difference(saved: &ModelBody, rebuilt: Option<&ModelBody>) -> Option<Differs> {
-    use solidcraft_kernel::same_solid::{SolidMatch, same_solid};
+    use solidcraft_kernel::same_solid::{Finding, SolidMatch, same_solid};
     let Some(rebuilt) = rebuilt else { return Some(Differs::Changed("it is no longer built".into())) };
     let (a, b) = (&saved.body, &rebuilt.body);
     if a.is_mesh() || b.is_mesh() {
         return mesh_difference(saved, rebuilt);
     }
-    match same_solid(a, b, BASE_TOL, work(&saved.name, a, b)) {
+    let found = match same_solid(a, b, BASE_TOL, work(&saved.name, a, b)) {
+        // A body that states so loose a tolerance does not say its faces are known any better, and
+        // two builds fit such a face a little apart: they are held to [`SNUG`], as main does (#38810).
+        differs @ SolidMatch::Differs(Finding::FaceOff { .. }) if body_tolerance(a).max(body_tolerance(b)) > SNUG => {
+            match same_solid(a, b, SNUG, work(&saved.name, a, b)) {
+                SolidMatch::Same(measured) if measured.widest_edge <= EDGES_MEET => SolidMatch::Same(measured),
+                _ => differs,
+            }
+        }
+        found => found,
+    };
+    match found {
         // The comparison takes no notice of the side a sheet faces: that is asked for itself.
         SolidMatch::Same(_) => super::open_saved_facing::facing_difference(saved, rebuilt)
             .map(Differs::Changed)
             .or_else(|| super::open_saved_facing::facing_unavailable(saved, rebuilt).map(Differs::Unverified))
             .or_else(|| inconsistent(saved, rebuilt).map(Differs::Unverified)),
         SolidMatch::Differs(found) => {
-            use solidcraft_kernel::same_solid::Finding;
             // A flat side drawn with a spline came back following a narrow bump in it (#36318).
             let curved = matches!(found, Finding::FaceOff { .. }) && bulged(a, b);
             let what = if curved { FOLLOWS_ITS_CURVE.to_string() } else { words(&found) };
@@ -128,26 +143,34 @@ pub(crate) fn difference(saved: &ModelBody, rebuilt: Option<&ModelBody>) -> Opti
 }
 
 /// Whether a spline face of `b` runs along one of `a`'s flat faces, all round its edges, and leaves
-/// its plane in between ([`FlatSide::left_by`]). A face whose net is not read cannot tell. Asked
+/// its plane in between ([`FlatSide::left_by`]), where that flat face was: not over a hole in it. A face whose net is not read cannot tell. Asked
 /// only of two bodies already known to differ, to say how.
 fn bulged(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool {
     use solidcraft_kernel::{FaceSurface, FaceSurfaceKind, face_surface_kind, nets};
     let near = body_tolerance(a).max(body_tolerance(b)) + BASE_TOL;
-    let flat: Vec<FlatSide> = (0..a.face_count())
+    let flat: Vec<(usize, FlatSide)> = (0..a.face_count())
         .filter_map(|f| match face_surface_kind(a, f) {
             FaceSurfaceKind::Analytic(FaceSurface::Plane { normal, point }) => {
                 let (n, p) = (normal.vec(), point);
-                Some(FlatSide { normal: [n.x, n.y, n.z], point: [p.x, p.y, p.z] })
+                Some((f, FlatSide { normal: [n.x, n.y, n.z], point: [p.x, p.y, p.z] }))
             }
             _ => None,
         })
         .collect();
     let edges = face_edges(b);
-    let query = solidcraft_kernel::query::Query::of(b);
+    let (saved, query) = (solidcraft_kernel::query::Query::of(a), solidcraft_kernel::query::Query::of(b));
+    // Whether flat face `i` of `a` was under face `f` of `b`: a plate with a hole has the edges of a dome
+    // over the hole in its plane too, but was never that dome.
+    let under = |i: usize, was: &FlatSide, f: usize| {
+        let Ok(inside) = b.point_inside_face(f) else { return false };
+        let n = solidcraft_values::Vec3::from(was.normal);
+        let foot = inside - n * (inside - solidcraft_values::Vec3::from(was.point)).dot(n);
+        saved.face_contains(i, foot, near)
+    };
     (0..b.face_count()).any(|f| {
         let Ok(net) = nets::face_net(b, f, nets::MAX_NET_POINTS) else { return false };
         let rim: Vec<[f64; 3]> = edges.get(f).into_iter().flatten().flat_map(|e| edge_points(b, *e)).collect();
-        let Some(was) = flat.iter().find(|was| !rim.is_empty() && was.holds(&rim, near)) else { return false };
+        let Some((_, was)) = flat.iter().find(|(i, was)| !rim.is_empty() && was.holds(&rim, near) && under(*i, was, f)) else { return false };
         let along = [0, 1].map(|k| Along { knots: &net.knots[k], domain: net.domain[k], degree: net.degree[k] });
         was.left_by(
             along,

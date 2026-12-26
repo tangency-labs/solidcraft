@@ -16736,11 +16736,17 @@ fn absorb_sheet_cuts(
         }
         // Its faces named from what the sheet says each was made for, and what it said of the body
         // the feature found (see `lineage::sheet_lineage`).
-        let lineage = match (before.body(&sk.body), before.surface_sheets.iter().find(|s| s.body == sk.body)) {
+        let mut lineage = match (before.body(&sk.body), before.surface_sheets.iter().find(|s| s.body == sk.body)) {
             (Some(mb), Some(old)) => crate::lineage::sheet_lineage(Some(crate::lineage::SheetBefore::found(mb, &old.parts)), &sk, &built),
             _ => None,
         };
         if let Some(b) = after.bodies.iter_mut().find(|b| b.name == sk.body) {
+            // A face moved off the line it was drawn along has no part in the sheet: the move knows it.
+            if matches!(f.kind, FeatureKind::OffsetFace { .. })
+                && let (Some(lineage), Some(was)) = (&mut lineage, before.body(&sk.body))
+            {
+                lineage.follow_moved(&built, was, b);
+            }
             more::replace_traced_sheet_body(b, built, lineage, &sk.frames);
         }
         after.surface_sheets.set(i, sk);

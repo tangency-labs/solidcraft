@@ -1765,6 +1765,38 @@ fn a_wedges_and_a_domes_faces_saved_by_their_places_are_the_ones_under_their_poi
     assert_eq!((of_dome, before), (4, 5));
 }
 
+/// A quarter of a cylinder of radius 10, made longer by 5 along its tangent: solidcore made its wall
+/// anew and counted it as Extend's (`F3:face:0`), here it is the wall it was, `F2:side:a1`. A face
+/// saved by that count is the wall under its point. A block's side that the same count names, which
+/// no Extend made longer, is still asked for again.
+#[test]
+fn an_extended_sheets_face_saved_by_its_place_is_the_wall_under_its_point() {
+    let sheet = [
+        json!({"type": "sketch", "plane": {"type": "origin", "name": "XY"}, "sketch": {"counters": {"a": 1}, "constraints": [],
+            "points": [{"id": "origin", "fixed": true, "pos": [0.0, 0.0]}, {"id": "a1.center", "fixed": false, "pos": [0.0, 0.0]},
+                {"id": "a1.start", "fixed": false, "pos": [10.0, 0.0]}, {"id": "a1.end", "fixed": false, "pos": [0.0, 10.0]}],
+            "curves": [{"id": "a1", "type": "arc", "construction": false, "c": 1, "a": 2, "b": 3}]}}),
+        json!({"type": "surface_extrude", "sketch": 1, "curves": ["a1"], "whole_curves": true, "body_names": ["QC"],
+            "extent": {"convention": "total_distance", "direction": "positive", "distance": "20"}}),
+        json!({"type": "surface_extend", "body": "QC", "distance": "5", "edges": [[0.0, 10.0, 10.0]], "mode": "tangent",
+            "picks_on_bodies": true, "stays_surface": true}),
+    ];
+    let picked = |features: &[Value], name: &str, at: [f64; 3]| {
+        let mut doc = design(features.to_vec());
+        doc.add_feature(kind(json!({"type": "split_face", "faces": [at], "plane": {"type": "origin", "name": "YZ"}})), None).unwrap();
+        let mut file = saved(&doc, By::Release);
+        file["features"][features.len()]["face_names"] = json!([name]);
+        open(&file).features.last().unwrap().face_names[0].clone()
+    };
+    let half = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+    assert_eq!(picked(&sheet, "F3:face:0", [half, half, 10.0]), "F2:side:a1");
+    let off = picked(&sheet, "F3:face:0", [0.0, 0.0, 10.0]);
+    assert!(off.starts_with(LEGACY_MARK), "a point on no face: {off}");
+    let block = |x: f64| json!({"type": "box", "corner": [x, 0.0, 0.0], "length": "20", "width": "20", "height": "8", "operation": "new_body"});
+    let other = picked(&[block(0.0), block(50.0)], "F2:face:0", [20.0, 10.0, 4.0]);
+    assert!(other.starts_with(LEGACY_MARK), "another feature's face: {other}");
+}
+
 /// 0.69.0 made some rounds along an arc in two faces, both named after the first edge of the chain:
 /// `F2:blend(F1:side:l1|F1:top)#[F1:side:a1]#2`. Here each round is one face, named after its own
 /// edge. An extrude that ends on such a piece takes the one face under the saved point. A point on
