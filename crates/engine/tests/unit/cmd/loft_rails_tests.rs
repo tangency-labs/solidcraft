@@ -601,6 +601,13 @@ fn a_surface_loft_follows_a_rail_with_a_body_edge_section() {
     run(&mut s, "surface.loft", params.clone());
     let area = measure(&s, "Sheet").area;
     assert!((area - 300.0).abs() < 1e-4, "{area}");
+    // kept from the box's edge, z = 10, to the middle section, z = 25
+    params["keep_between"] = json!([0, 1]);
+    params["body_name"] = json!("Lower");
+    run(&mut s, "surface.loft", params.clone());
+    let area = measure(&s, "Lower").area;
+    assert!((area - 150.0).abs() < 1e-4, "{area}");
+    params["keep_between"] = Value::Null;
     params["continuity"] = json!(["g1", "g0"]);
     params["body_name"] = json!("TangentSheet");
     let error = s.execute("surface.loft", &params).unwrap_err();
@@ -623,19 +630,20 @@ fn a_surface_loft_follows_a_rail_with_g1_or_g2_at_a_sheet_edge() {
     run(&mut s, "sketch.line", json!({"points": [[10, -10], [10, -40]], "ids": ["rail"]}));
     run(&mut s, "sketch.finish", json!({}));
     for (order, name) in [("g1", "TangentSheet"), ("g2", "CurvatureSheet")] {
-        run(
-            &mut s,
-            "surface.loft",
-            json!({
-                "sections": [{"body": "Support", "edges": [[5, 0, 10]]}, {"sketch": "Middle", "curves": ["section"]}, {"body": "FarSupport", "edges": [[5, 0, 40]]}],
-                "rails": [{"sketch": "Guide", "curves": ["rail"]}],
-                "continuity": [order, order],
-                "crown": [-0.5, 0.0],
-                "body_name": name
-            }),
-        );
+        let mut params = json!({
+            "sections": [{"body": "Support", "edges": [[5, 0, 10]]}, {"sketch": "Middle", "curves": ["section"]}, {"body": "FarSupport", "edges": [[5, 0, 40]]}],
+            "rails": [{"sketch": "Guide", "curves": ["rail"]}],
+            "continuity": [order, order],
+            "crown": [-0.5, 0.0],
+            "body_name": name
+        });
+        run(&mut s, "surface.loft", params.clone());
         let area = measure(&s, name).area;
         assert!((area - 300.0).abs() < 1e-4, "{order}: {area}");
+        // it is fitted through its sections, so none of them is a line of its face to stop at
+        params["keep_between"] = json!([0, 1]);
+        let error = s.execute("surface.loft", &params).unwrap_err().to_string();
+        assert!(error.contains("cannot stop at an inner section"), "{order}: {error}");
     }
 }
 

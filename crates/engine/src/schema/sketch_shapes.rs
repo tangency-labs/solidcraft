@@ -682,6 +682,20 @@ pub struct DrawResult {
     pub param_warnings: Vec<String>,
 }
 
+/// What a centre-point arc returns: also where it really ends.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CenterArcResult {
+    #[serde(flatten)]
+    pub drawn: DrawResult,
+    /// Where the arc was drawn to, [x, y] in mm: on the ray from `center` through the `end` given,
+    /// at the radius. Left out when `end` is a point of the sketch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<[f64; 2]>,
+    /// Says so when the arc doesn't end at the `end` given.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
 /// What a straight slot returns, including its construction centre and middle point.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SlotResult {

@@ -142,7 +142,7 @@ pub use profile_refs::profile_fallback_notes;
 pub use profile_refs::profile_selection_indices;
 pub use profile_refs::profile_selection_indices_lenient;
 pub use profile_refs::{capture_patch_loops, patch_loop_mostly_new, patch_loops};
-pub use profile_refs::{capture_profile_selection, picked_sides};
+pub use profile_refs::{capture_profile_selection, picked_holes, picked_sides};
 pub use profile_refs::{default_profile_selection, material_profiles};
 pub use saved_radii::SavedRadii;
 pub mod plastic;
@@ -298,6 +298,8 @@ pub use eval::align_motion;
 pub use eval::blend_edge_by_name;
 pub use eval::blend_target;
 pub use eval::bodies_centre;
+pub use eval::body_frame_in;
+pub use eval::boundary_notice;
 pub use eval::cell_grid::MAX_CUT_CELLS;
 pub use eval::cell_grid::SLOW_CUT_CELLS;
 pub use eval::cell_grid::cell_profile;
@@ -335,6 +337,7 @@ pub use eval::map_wire;
 pub use eval::mesh_content_digest;
 pub use eval::missing_copied_bodies;
 pub use eval::object_height;
+pub use eval::offset_face_names_one_piece;
 pub use eval::on_a_face_exactly;
 pub use eval::pattern_instance_markers;
 pub use eval::pattern_matrices;
@@ -372,6 +375,7 @@ pub use eval::through_all_kept_distance;
 pub use eval::through_all_side;
 pub use eval::to_end_is_flat;
 pub use eval::to_object_body;
+pub use eval::turned_profile_frame;
 pub use eval::with_placed_copies;
 pub use eval::world_body_paths;
 pub use eval::world_state;
@@ -478,6 +482,8 @@ pub struct RefusedFaces {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum RefusedHead {
+    /// Both sides refused faces at different angles (degrees). Positive groups come first.
+    Parting { positive_groups: usize, positive: f64, negative: f64 },
     /// Draft faces by `degrees`.
     Draft { degrees: f64 },
     /// Draft the walls by `degrees` with Enlarge (Parting Draft).
