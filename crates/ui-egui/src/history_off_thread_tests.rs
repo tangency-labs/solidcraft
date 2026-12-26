@@ -1655,6 +1655,7 @@ fn a_checkpoint_restored_by_an_agent_is_computed_ahead() {
             *h.app.session.model.cache.lock().unwrap() = Default::default();
             let doc = h.app.session.doc.clone();
             let recomputed = h.app.session.model.recomputed;
+            let evaluations = h.app.session.eval_count();
             let (method, params) = request(checkpoint);
             let reply = ask(&tx, method, params);
             let mut r = if ahead {
@@ -1673,7 +1674,11 @@ fn a_checkpoint_restored_by_an_agent_is_computed_ahead() {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 let r = answered.expect("answered");
-                assert_eq!(h.app.session.model.recomputed, recomputed, "batch {batch}: nothing computed again on the window thread");
+                if batch {
+                    assert_eq!(h.app.session.model.recomputed, recomputed, "batch {batch}: nothing computed again on the window thread");
+                } else {
+                    assert_eq!(h.app.session.eval_count(), evaluations, "batch {batch}: nothing evaluated on the window thread");
+                }
                 r
             } else {
                 reply_to(&mut h, &reply)
