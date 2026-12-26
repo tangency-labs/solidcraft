@@ -6529,7 +6529,7 @@ fn fingerprint_sketch(sk: &mut solidcraft_sketch::Sketch) {
             *color = None;
         }
         // Hashed only where it changes the result ([`crate::projected_ids::told_by`]).
-        link.made_from = None;
+        link.drop_noted_source();
     }
     sk.view.no_plane_chosen = false;
 }
@@ -6769,14 +6769,25 @@ fn feature_json(f: &Feature, steps: &ImportDigests) -> String {
     serde_json::to_string(f).unwrap_or_default()
 }
 
-/// Store in `stored` the solution `solved` holds for it: the positions, the circle and ellipse
-/// radii, the arcs' end order and orientation (a signed sweep can swap them) and the
-/// constraints' values. Nothing else: what evaluation derives for its own copy (an offset's
+/// Store in `stored` the solution `solved` holds for it: the positions, with what the projected
+/// splines among them were made from and the way those run, the circle and ellipse radii, the arcs'
+/// end order and orientation (a signed sweep can swap them) and the constraints' values. Nothing else: what evaluation derives for its own copy (an offset's
 /// upgraded topology, refreshed links) stays out of the stored sketch. A `solved` that does not
 /// match `stored` entity for entity is not adopted.
 fn adopt_solution(stored: &mut solidcraft_sketch::Sketch, solved: &solidcraft_sketch::Sketch) -> bool {
     // Drawn 3D wires are adopted independently, even when planar entities cannot be paired.
     adopt_wires(stored, solved);
+    // A projection that was turned when its source was read has its points in the other order.
+    let turned = solved.links_turned_since(stored);
+    if !turned.is_empty() {
+        let mut updated = stored.clone();
+        let all = turned.iter().all(|link| crate::project::turn_stored_copy(&mut updated, link));
+        if !all || !solved.links_turned_since(&updated).is_empty() || !adopt_solution(&mut updated, solved) {
+            return false;
+        }
+        *stored = updated;
+        return true;
+    }
     if stored.patterns != solved.patterns {
         // Rebuild authored copies without storing topology derived from links or offsets.
         let mut updated = stored.clone();
@@ -6816,9 +6827,7 @@ fn adopt_solution(stored: &mut solidcraft_sketch::Sketch, solved: &solidcraft_sk
     if let Some(next) = staged {
         *stored = next;
     }
-    for (p, q) in stored.points.iter_mut().zip(&solved.points) {
-        p.pos = q.pos;
-    }
+    stored.take_positions(solved);
     for (c, d) in stored.curves.iter_mut().zip(&solved.curves) {
         match (&mut c.kind, &d.kind) {
             (CurveKind::Circle { r, .. }, CurveKind::Circle { r: s, .. }) | (CurveKind::Ellipse { r, .. }, CurveKind::Ellipse { r: s, .. }) => {
@@ -12805,6 +12814,7 @@ impl Model {
                         || stored.wires.iter().zip(&s.sketch.wires).any(|(a, b)| a.link.is_none() && a.id == b.id && a.fit != b.fit)
                         || s.sketch.texts_follow_other_values(stored)
                         || s.sketch.points.iter().zip(&stored.points).any(|(p, q)| p.link.is_some() && p.id == q.id && p.pos != q.pos)
+                        || !s.sketch.links_turned_since(stored).is_empty()
                 })
         })
     }

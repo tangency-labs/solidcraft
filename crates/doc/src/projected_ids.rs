@@ -102,7 +102,7 @@ pub(crate) fn followed_curve(source: &LinkSource) -> Option<(u64, &str)> {
 /// evaluation: a link's record where that isn't what the stored sketches say anyway, and nothing for
 /// one that is out of step without a record, which the shape tells.
 pub(crate) fn told_by<'a>(doc: &Document, sketch: &'a Sketch) -> Vec<(&'a str, Option<String>)> {
-    let telling = |l: &'a Link| match &l.made_from {
+    let telling = |l: &'a Link| match l.noted_source() {
         Some(made) => {
             let stored = stored_source(doc, &l.source).map(|(points, _)| points);
             (stored.as_ref() != Some(&made.source) || sketch.made_from(&l.id).is_none()).then(|| Some(format!("{made:?}")))

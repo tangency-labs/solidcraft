@@ -525,9 +525,10 @@ pub struct Link {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_planes: Option<String>,
     /// For a copy of a spline of another sketch: the points of the spline it was made from, which tell
-    /// whether that was reversed since. Read it with [`Sketch::made_from`].
+    /// whether that was reversed since. Read it with [`Sketch::made_from`]; only
+    /// [`Sketch::set_made_from`] writes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub made_from: Option<MadeFrom>,
+    made_from: Option<MadeFrom>,
 }
 
 /// Most members one link may leave out.
@@ -598,6 +599,17 @@ impl Link {
             read_planes: None,
             made_from: None,
         }
+    }
+
+    /// What the link says its copy was made from, also where the copy is no longer that one
+    /// ([`Sketch::made_from`]).
+    pub fn noted_source(&self) -> Option<&MadeFrom> {
+        self.made_from.as_ref()
+    }
+
+    /// Take out what the copy was made from, where the text of a sketch stands for its geometry.
+    pub fn drop_noted_source(&mut self) {
+        self.made_from = None;
     }
 }
 

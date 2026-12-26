@@ -49,6 +49,11 @@ pub struct MadeFrom {
 }
 
 impl SourcePoints {
+    /// The points in the order the spline runs through them once it is reversed.
+    pub fn reversed(&self) -> SourcePoints {
+        SourcePoints { points: self.points.iter().rev().cloned().collect(), ..self.clone() }
+    }
+
     /// Whether the spline with the points `now` runs the other way than when it had these. `None`
     /// where they don't tell.
     pub fn turned_to(&self, now: &SourcePoints) -> Option<bool> {
@@ -252,12 +257,59 @@ impl Sketch {
         there.then_some(made)
     }
 
-    /// The copy that link `id` holds is of a spline with the points `source` ([`MadeFrom`]).
+    /// The copy that link `id` holds is of a spline with the points `source` ([`MadeFrom`]). The only
+    /// place that writes the record: with the ends of the copy as they are now, so whoever has moved
+    /// the copy ends here. Those are an update of the link, [`Sketch::turn_link_curves`],
+    /// [`Sketch::move_link_points`] and [`Sketch::take_positions`].
     pub fn set_made_from(&mut self, id: &str, source: Option<SourcePoints>) {
         let ends = self.link_ends(id);
         if let Some(link) = self.links.iter_mut().find(|l| l.id == id) {
             link.made_from = source.map(|source| MadeFrom { source, ends });
         }
+    }
+
+    /// Move the points of link `id`, each to `to` of where it is. It is still a copy of the same points.
+    pub fn move_link_points(&mut self, id: &str, to: impl Fn(Vec2) -> Vec2) {
+        let made = self.made_from(id).map(|made| made.source.clone());
+        for i in self.link_points(id) {
+            if let Some(p) = self.points.get_mut(i) {
+                p.pos = to(p.pos);
+            }
+        }
+        self.set_made_from(id, made);
+    }
+
+    /// Take the positions of the points from `solved`, a solution of this sketch with the same points,
+    /// and with those of a link's copy what it was made from.
+    pub fn take_positions(&mut self, solved: &Sketch) {
+        let made: Vec<(String, SourcePoints)> = self
+            .links
+            .iter()
+            .filter(|l| l.made_from.is_some() || solved.link(&l.id).is_some_and(|l| l.made_from.is_some()))
+            // The 3D curves of a link aren't taken, so one that has only those keeps what it says.
+            .filter(|l| self.link_ends(&l.id).is_some())
+            .filter_map(|l| Some((l.id.clone(), solved.made_from(&l.id).or_else(|| self.made_from(&l.id))?.source.clone())))
+            .collect();
+        for (p, q) in self.points.iter_mut().zip(&solved.points) {
+            p.pos = q.pos;
+        }
+        for (id, source) in made {
+            self.set_made_from(&id, Some(source));
+        }
+    }
+
+    /// The links whose curves or 3D curves run the other way than in `before`, the same sketch before
+    /// they were read again.
+    pub fn links_turned_since(&self, before: &Sketch) -> BTreeSet<String> {
+        let copies: Vec<String> = self.links.iter().filter(|l| l.made_from.is_some() && !l.frozen).map(|l| l.id.clone()).collect();
+        if copies.is_empty() {
+            return BTreeSet::new();
+        }
+        let link = |id: &String| match self.curve_index(id) {
+            Some(ci) => self.curves.get(ci)?.link.clone(),
+            None => self.wires.get(self.wire_index(id)?)?.link.clone(),
+        };
+        self.turned_since(before, &copies).iter().filter_map(link).collect()
     }
 
     /// Link `id` holds a copy of its source as that is now: keep what it was made from.
@@ -353,7 +405,7 @@ impl Sketch {
         if along != self.link_points(id) {
             return false;
         }
-        let made = self.made_from(id).map(|made| made.source.clone());
+        let made = self.made_from(id).map(|made| made.source.reversed());
         let there: Vec<usize> =
             if closed { along.iter().take(1).chain(along.iter().skip(1).rev()).copied().collect() } else { along.iter().rev().copied().collect() };
         let places: BTreeMap<usize, usize> = along.iter().copied().zip(there).collect();
@@ -390,13 +442,7 @@ impl Sketch {
         if let Some(link) = self.links.iter_mut().find(|l| l.id == id) {
             link.curve_edges.reverse();
         }
-        self.set_made_from(
-            id,
-            made.map(|mut source| {
-                source.points.reverse();
-                source
-            }),
-        );
+        self.set_made_from(id, made);
         self.follow_turned_curves(&turned, &curves.into_iter().collect());
         true
     }

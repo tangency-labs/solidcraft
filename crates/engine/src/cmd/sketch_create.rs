@@ -1496,8 +1496,10 @@ fn spline_reverse(s: &mut Session, p: &Value) -> Result<Value> {
     let ((), info) = edit(s, p, cmd, false, |sk, doc| {
         let c = sk.curve_index(&id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))?;
         sk.reverse_spline(c).map_err(|e| bad(cmd, e.to_string()))?;
-        // What other sketches take from this spline stays where it is.
+        // What other sketches take from this spline stays where it is. They are held against the spline
+        // as it runs now, so the design has it first.
         if let Some(sketch) = design_sketch {
+            super::sketch_store::write(doc, sketch, sk.clone())?;
             solidcraft_doc::project::turn_followers(doc, sketch, &id);
         }
         Ok(())
