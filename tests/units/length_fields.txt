@@ -1393,6 +1393,7 @@ solid.fillet .edges<EdgeRefs>[]<EdgeRef>.point Point3
 solid.fillet .faces<FaceRefs>[]<FaceRef> Point3
 solid.fillet .faces<FaceRefs>[]<FaceRef>.point Point3
 solid.fillet .mid[] LengthExpr
+solid.fillet .mid[]<FilletPositionParam>.distance LengthExpr
 solid.fillet .radii[] LengthExpr
 solid.fillet .radius LengthExpr
 solid.fillet .radius2 LengthExpr
@@ -1694,7 +1695,11 @@ surface.fair .faces[] Point3
 surface.fair .tolerance LengthExpr
 surface.fillet .a<FilletFace>.point Point3
 surface.fillet .b<FilletFace>.point Point3
+surface.fillet .mid[] LengthExpr
+surface.fillet .mid[]<FilletPositionParam>.distance LengthExpr
 surface.fillet .radius LengthExpr
+surface.fillet .radius2 LengthExpr
+surface.fillet .start Point3
 surface.inset .distance LengthExpr
 surface.inset .keep Point3
 surface.inset .keep[] Point3

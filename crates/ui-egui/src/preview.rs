@@ -186,6 +186,8 @@ pub struct Built {
     pub applied: Option<(f64, f64)>,
     /// The radius spline of each edge a fillet tapered (`fit: taper`), with a point on the edge.
     pub tapered: Vec<(Vec3, solidcraft_engine::kernel::Taper)>,
+    /// Positions occupied on the exact seam that was trimmed and sewn in the worker.
+    pub surface_fillet_positions: Vec<f64>,
     /// The faces a previewed Delete Face deletes beyond its pick: `scene` marks them on the body
     /// as it was, and the dialog says so.
     pub grown: Option<solidcraft_engine::doc::GrownFaces>,
@@ -472,6 +474,8 @@ pub struct PreviewState {
     pub report: Option<serde_json::Value>,
     /// The radius splines the previewed fillet tapered its edges with.
     pub tapered: Vec<(Vec3, solidcraft_engine::kernel::Taper)>,
+    /// Positions occupied on the exact seam that was trimmed and sewn in the worker.
+    pub surface_fillet_positions: Vec<f64>,
     /// The faces the previewed Delete Face deletes beyond its pick (see [`Built::grown`]).
     pub grown: Option<solidcraft_engine::doc::GrownFaces>,
     /// Whether the previewed Mirror's copy meets its body (see [`Built::mirror_meets`]).
@@ -535,6 +539,10 @@ pub struct PreviewState {
 }
 
 impl PreviewState {
+    fn seam_positions_for(&self, key: u64) -> &[f64] {
+        if self.shown_key == Some(key) && self.error.is_none() { &self.surface_fillet_positions } else { &[] }
+    }
+
     /// Tests: wait until the running preview worker has answered, and leave its result for the
     /// next frame's poll, as a frame drawn once the worker is done would find it. Whether a
     /// result then shows is decided by that poll, as in the app. False when nothing runs.
@@ -745,6 +753,7 @@ impl PreviewState {
         self.placed = None;
         self.report = None;
         self.tapered.clear();
+        self.surface_fillet_positions.clear();
         self.grown = None;
         self.mirror_meets = None;
         self.mirror_decided = None;
@@ -887,6 +896,7 @@ impl PreviewState {
                 self.placed = b.placed;
                 self.report = b.report;
                 self.tapered = b.tapered;
+                self.surface_fillet_positions = b.surface_fillet_positions;
                 self.grown = b.grown;
                 self.mirror_meets = b.mirror_meets;
                 self.points = b.points;
@@ -943,6 +953,7 @@ impl PreviewState {
                 self.placed = None;
                 self.report = None;
                 self.tapered.clear();
+                self.surface_fillet_positions.clear();
                 self.grown = None;
                 self.mirror_meets = None;
                 self.mirror_decided = None;
@@ -1545,6 +1556,19 @@ fn hole_review_model_view(app: &SolveApp) -> bool {
         && !crate::drawing_workspace::active(app)
 }
 
+/// The previous sheet can still be on screen while the edited seam is building.
+/// Only offer its measured positions to the dialog that produced it.
+pub(crate) fn surface_fillet_positions<'a>(app: &'a SolveApp, d: &crate::dialogs::Dialog) -> &'a [f64] {
+    let preview = &app.preview;
+    if d.preview_enabled
+        && !preview.surface_fillet_positions.is_empty()
+        && let Ok(commands) = crate::dialogs::preview_commands(app, d)
+    {
+        return preview.seam_positions_for(job_key(&commands, app.session.revision, colors(app)));
+    }
+    &[]
+}
+
 /// Whether the current proposal has a preview for these exact inputs, rather than a
 /// previously computed cut that is still drawn while a new one is being calculated.
 pub(crate) fn hole_review_state(app: &SolveApp, commands: &[(String, Value)]) -> Result<bool, String> {
@@ -1917,6 +1941,7 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
     let result = |id: u64| p.model.result(id).map(|r| &r.state);
     let features = || p.replies.iter().filter_map(|r| r.get("feature").and_then(Value::as_u64));
     b.applied = features().find_map(|id| result(id)?.fitted_range(id));
+    b.surface_fillet_positions = features().find_map(|id| result(id)?.surface_fillet_positions(id)).unwrap_or_default().to_vec();
     // What the features warn of while they build: the sheet metal hardware dialog says so.
     let warnings: Vec<&str> = p.replies.iter().filter_map(|r| r.get("warning").and_then(Value::as_str)).filter(|w| !w.is_empty()).collect();
     b.warning = (!warnings.is_empty()).then(|| warnings.join(" "));
@@ -2231,6 +2256,7 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
+        surface_fillet_positions: Vec::new(),
         grown: None,
         stopped: None,
         mirror_meets: None,
@@ -2335,6 +2361,7 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
+        surface_fillet_positions: Vec::new(),
         grown: None,
         stopped: None,
         mirror_meets: None,
@@ -2856,6 +2883,7 @@ fn build_scene(
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
+        surface_fillet_positions: Vec::new(),
         grown: None,
         stopped: None,
         mirror_meets: None,
@@ -3603,6 +3631,7 @@ mod tests {
             bounds: Aabb3::EMPTY,
             applied: None,
             tapered: Vec::new(),
+            surface_fillet_positions: Vec::new(),
             grown: None,
             stopped: None,
             mirror_meets: None,
@@ -4874,6 +4903,15 @@ mod tests {
     fn many_faces_are_classified_quickly() {
         let (small, big) = (classify_sheet(30), classify_sheet(60));
         assert!(small > 0 && big <= 8 * small, "900 faces measured {small} triangles, 3 600 measured {big}");
+    }
+
+    #[test]
+    fn surface_fillet_positions_wait_for_the_edited_seam() {
+        let key = |distance: u32, revision| job_key(&[("surface.fillet".into(), json!({"mid":[[{"distance":distance},2]]}))], revision, colors());
+        let preview = PreviewState { shown_key: Some(key(10, 1)), surface_fillet_positions: vec![0.25], ..Default::default() };
+        assert_eq!(preview.seam_positions_for(key(10, 1)), &[0.25]);
+        assert!(preview.seam_positions_for(key(25, 1)).is_empty());
+        assert!(preview.seam_positions_for(key(10, 2)).is_empty());
     }
 
     /// A fillet preview stands in for the body: the round, which cuts the edge away, is drawn

@@ -7046,6 +7046,46 @@ fn edit_surface_change_made_from_the_root_on_a_moved_part_keeps_its_points() {
     }
 }
 
+/// Edit Feature of a variable Surface Fillet in a part moved 100 along x: its start is kept in the
+/// part, at the far end of the seam (x 40 there, 140 as shown). OK on the unchanged form leaves it
+/// and the round: radius 2 at that end, 4 at the other.
+#[test]
+fn edit_variable_surface_fillet_in_a_moved_part_keeps_its_start() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    for (name, plane, p1) in [("Floor", "XY", [40, 40]), ("Wall", "XZ", [40, 30])] {
+        h.app.run("sketch.create", json!({"plane": plane, "name": name})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": p1})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("surface.patch", json!({"sketch": name, "body_name": name})).unwrap();
+    }
+    let params = json!({"a": {"body": "Floor", "point": [20, 20, 0]}, "b": {"body": "Wall", "point": [20, 0, -15]},
+        "type": "variable", "radius": 2, "radius2": 4, "start": [40, 0, 0]});
+    let id = h.app.run("surface.fillet", params).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": occ(&h.app, "Part"), "space": "world", "translate": [100, 0, 0]})).unwrap();
+    let check = |app: &SolveApp, when: &str| {
+        use solidcraft_engine::doc::{FeatureKind, SurfaceFilletType};
+        let FeatureKind::SurfaceFillet { section: SurfaceFilletType::Variable { start: Some(start), .. }, .. } =
+            &app.session.doc.feature(id).unwrap().kind
+        else {
+            panic!("{when}: no start")
+        };
+        assert!((start.0 - Vec3::new(40.0, 0.0, 0.0)).len() < 1e-9, "{when}: start {:?}", start.0);
+        let state = app.session.world_state().unwrap();
+        for corner in [Vec3::new(140.0, 2.0, 0.0), Vec3::new(100.0, 4.0, 0.0)] {
+            let points = state.bodies.iter().flat_map(|b| (0..b.body.vertex_count()).filter_map(|i| b.body.vertex_point(i)));
+            let miss = points.map(|p| (p - corner).len()).fold(f64::INFINITY, f64::min);
+            assert!(miss < 1e-5, "{when}: the round's edge misses {corner:?} by {miss}");
+        }
+    };
+    check(&h.app, "made");
+    h.app.edit_feature(id);
+    let d = h.app.dialog.take().expect("no dialog");
+    crate::dialogs::run_dialog(&mut h.app, &d).unwrap();
+    check(&h.app, "after an unchanged OK");
+}
+
 /// Edit Feature of a Surface Fillet made with the root active on a wall in a moved part (8 along
 /// y) and saved by 0.70.0, whose points are in the root's frame (#37978): the form opens with both
 /// surfaces, and OK on it unchanged puts the round where they meet, with the points now kept on

@@ -493,8 +493,8 @@ For example, on a 40 × 30 × 10 mm box at the origin, the top and front faces s
 ```
 
 If a straight chamfer separates the two flat faces, the same picks replace that bevel
-with a round. Use **Constant radius** and **Exact radius**. For example, on a fresh box
-of the same size, bevel the top front edge first and then round between the same faces.
+with a round. Use **Constant radius**, **Tangent (G1)** and **Exact radius**. For example,
+on a fresh box of the same size, bevel the top front edge first and then round between the same faces.
 
 ```json
 [
@@ -509,10 +509,34 @@ faces. Suppressing it restores the bevel. Fillet refuses other gaps, including
 an imported bevel with no Chamfer feature. You cannot pattern or mirror this
 fillet as a feature.
 
-**Continuity** in the Fillet dialog controls how the round meets the adjacent faces.
-**Tangent (G1)**, the default, uses a circular section. **Curvature (G2)** matches both
-the tangent plane and the curvature of each face along the join. Where the round meets
-a plane, its curvature goes to zero.
+In **Fillet** and **Surface Fillet**, choose **Type** to set the size and **Continuity**
+to control how the round meets each face. Switching the continuity keeps the dimensions
+you entered. Both tools offer a constant radius, a chord length or a variable
+radius. A solid fillet can also use two distances.
+
+- **Tangent (G1)** is the default. The round shares a tangent plane with each face.
+- **Curvature (G2)** also matches the curvature of each face along the join. Where
+  the round meets a plane, its curvature goes to zero.
+- **Curvature change (G3)** also matches the rate at which curvature changes across the join.
+- **Smooth curvature change (G4)** also matches how that rate changes.
+
+For example, set **Chord length** to 4 mm and choose **Curvature change (G3)** to
+keep the same width while smoothing the transition of a reflection across the join.
+The order applies at the two faces, independently of how the radius varies along an
+edge. A sharp turn, a corner patch or a change of slope in the radius law can still
+interrupt a reflection. Smooth sections require exact sizing. If the construction
+fails, try a smaller size or choose a lower order. G3 and G4 are not built yet where
+only two of the edges at a corner are rounded: round the third edge too, or choose G2.
+
+In scripts, both `solid.fillet` and `surface.fillet` accept `continuity` values
+`g1`, `g2`, `g3` and `g4`. For example, the chord option above uses
+`"type": "chord", "radius": 4, "continuity": "g3"`. Older commands using
+`"type": "curvature"` still give a constant-radius G2 fillet.
+
+Keep the native design when moving between versions. An older script exporter
+can omit an unfamiliar continuity setting even if the native file preserves it.
+Regenerate the script from the original design in a version that supports its
+fillet settings.
 
 You can use **Curvature (G2)** on straight edges and on curved edges. For example,
 round the edge between two spline faces of a loft, or the closed rim of an extruded
@@ -535,6 +559,58 @@ Scripts and MCP use the same command, for example on a 20 mm box:
 {"command": "solid.fillet", "params": {"edges": [[20, 0, 10]], "radius": 2, "type": "curvature"}}
 ```
 `type: "g2"` is an alias. Existing fillets still default to circular, constant-radius G1 blends.
+
+To vary the radius along an edge, pick the edge and choose **Variable radius** in **Fillet**.
+Set **Radius** at the start and **End Radius** at the other end. Use **Swap Ends** to change
+which end is the start. Click **Add Mid Radius** for each intermediate radius and choose
+**Position by** in its row.
+
+- **Fraction** follows the edge as it changes length. On a 20 mm straight edge, 0.25
+  places the radius 5 mm from the start. On a 40 mm edge it moves to 10 mm.
+- **Distance** measures along the edge from the start. Enter a length such as `5 mm`
+  or a length parameter.
+- **Point** follows an earlier construction point. SolidCraft uses the nearest point
+  on the edge, so the construction point can lie off the edge.
+
+With **Tangent Chain** on, distances follow the entire open chain from one end,
+including the lengths of any arcs. **Point** looks for the nearest place across all
+the edges. **Swap Ends** measures from the other end, even if you selected a middle
+edge. A radius can sit at a join. Each position must be distinct and between the two
+outer ends. On a closed loop the fillet uses just the selected edge.
+
+For example, after a 90 mm straight edge and a quarter circle of radius 10 mm,
+a distance of 120 mm places the radius about 14.29 mm along the next edge.
+Turn off **Tangent Chain** to measure each selected edge separately.
+
+In **Surface Fillet**, pick a face on each side and choose **Variable radius**.
+The end nearest your first pick takes **Start radius**. Use **Swap Ends** to
+reverse the direction. Each **Mid Radius** uses the entire open tangent seam
+where the two faces meet, including any bends and all the faces it crosses.
+The radius changes smoothly between stations for G1 through G4.
+Sharp corners, closed loops and separate seams have no single open tangent
+path. Choose a constant size for those cases.
+
+For example, on a seam from x = 0 to x = 40 mm, this command places a 3 mm
+radius 10 mm from the start, a 2 mm radius halfway along, and a 1.5 mm
+radius at the projection of the construction point named Guide.
+
+```json
+{"command":"surface.fillet","params":{"a":{"body":"Floor","point":[5,8,0]},"b":{"body":"Wall","point":[5,0,8]},"type":"variable","continuity":"g4","radius":2,"radius2":1,"start":[0,0,0],"mid":[[{"distance":"10 mm"},3],[0.5,2],[{"construct_point":"Guide"},1.5]]}}
+```
+
+In **Fillet**, **Smooth radius change** controls interpolation between positions. **Continuity**
+controls how the fillet meets the adjacent faces. You can choose G3 or G4 with
+either interpolation and mix fractions, distances and points on the same chain.
+
+For a 10 × 20 × 30 mm box, this command rounds the top edge at x = 10 mm.
+The radius grows from 2 mm to 4 mm at a distance of 10 mm, then returns to 2 mm.
+
+```json
+{"command": "solid.fillet", "params": {"edges": [[10, 10, 30]], "type": "variable", "start": [10, 0, 30], "radius": 2, "radius2": 2, "mid": [[{"distance": "10 mm"}, 4]]}}
+```
+
+You can replace `{"distance": "10 mm"}` with `0.5` for halfway or
+`{"construct_point": "Guide"}` for a construction point named Guide.
 
 **Two distances** gives each adjacent face its own setback on straight edges between
 planes and circular rims between a cylinder and its cap. The conic is tangent to both
@@ -934,7 +1010,7 @@ still be added through `set`. The fields of the common features:
 |---|---|
 | Extrude | `extent`: {`distance`, `direction`: positive\|negative\|symmetric, `distance2`, `start_offset`, `through_all`, `taper`, `taper2`, `to`, `to_offset`, `from`}; `operation`: new_body\|join\|cut\|intersect; `targets`; `profiles`; `sketch`; `thin`: {`curves`, `thickness`, `side`: center\|inside\|outside\|two_sides, `thickness2`} |
 | Revolve | `angle`, `angle2`, `symmetric`, `axis`, `to`, `operation`, `targets`, `profiles`, `sketch` |
-| Fillet | `radius`, `edges` (a point on each edge), `body`, `style`, `edge_radii` (one radius per edge) |
+| Fillet | `radius`, `edges` (a point on each edge), `body`, `style`, `continuity`, `edge_radii` (one radius per edge) |
 | Chamfer | `distance`, `distance2` or `angle`, `flip`, `edges`, `body`, `corner` (mitre\|chamfer) |
 | Box | `length`, `width`, `height`, `corner`, `operation` |
 | Cylinder | `radius`, `height`, `base`, `axis`, `operation`, `references` (an `edge` point and a `distance` each, as a hole's) |

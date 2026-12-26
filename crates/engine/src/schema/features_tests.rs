@@ -16,6 +16,33 @@ use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, confo
 use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 #[test]
+fn surface_fillet_continuity_schema_includes_g2_alias() {
+    use crate::schema::surface_fillet::SurfaceFilletTypeParam;
+    let schema = schemars::schema_for!(SurfaceFilletTypeParam);
+    assert_eq!(schema.get("enum"), Some(&json!(["constant", "chord", "curvature", "variable", "g2"])));
+    assert_eq!(serde_json::from_value::<SurfaceFilletTypeParam>(json!("G2")).unwrap(), SurfaceFilletTypeParam::Curvature);
+}
+
+#[test]
+fn surface_variable_fillet_schema_accepts_measured_positions() {
+    let schema = input_schema_for::<crate::schema::surface_fillet::SurfaceFilletParams>();
+    let schema = schema.as_value();
+    let mut p = json!({
+        "a":{"body":"A","point":[0,5,0]}, "b":{"body":"B","point":[0,0,5]},
+        "type":"variable","radius":1,"radius2":2,"continuity":"g4","start":[0,0,0],"swap_ends":true,
+        "mid":[[0.2,1],[{"distance":"offset"},"2 mm"],[{"construct_point":"Guide"},3]]
+    });
+    for valid in [true, false] {
+        if !valid {
+            p["mid"] = json!([[{"distance":3,"construct_point":"Guide"},2]]);
+        }
+        let issues = crate::schema::issues("surface.fillet", &p);
+        assert_eq!(issues.is_empty(), valid, "{p}: {issues:?}");
+        assert_eq!(conforms(schema, schema, &p), valid, "{p}");
+    }
+}
+
+#[test]
 fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<MoveParams>(),
@@ -288,6 +315,7 @@ fn schemas_and_the_key_check_agree() {
             "body",
             "body_name",
             "body_names",
+            "continuity",
             "corner",
             "distance",
             "distance2",
@@ -1158,6 +1186,26 @@ fn replies_match_the_output_schema() {
     let mut bad = ok.clone();
     bad.as_object_mut().map(|o| o.remove("name"));
     assert!(!conforms(schema, schema, &bad), "{bad}");
+}
+
+#[test]
+fn variable_fillet_schema_accepts_mixed_positions_and_rejects_malformed_pairs() {
+    let schema = input_schema_for::<FilletParams>();
+    let schema = schema.as_value();
+    for (mid, takes) in [
+        (json!([[0.2, 1], [{"distance": "w / 2"}, "2 mm"], [{"construct_point": "Mark"}, 3]]), true),
+        (json!([[{"distance": 1.5}, 2], [{"construct_point": "7"}, 4]]), true),
+        (json!([[{"distance": 2, "construct_point": "Mark"}, 1]]), false),
+        (json!([[{"construct_point": false}, 1]]), false),
+        (json!([[{"distance": true}, 2]]), false),
+        (json!([[0.25, 2, 3]]), false),
+        (json!(null), false),
+    ] {
+        let p = json!({"edges": [[20, 0, 10]], "type": "variable", "radius": 1, "radius2": 2, "start": [0, 0, 10], "mid": mid});
+        let issues = crate::schema::issues("solid.fillet", &p);
+        assert_eq!(issues.is_empty(), takes, "{p}: {issues:?}");
+        assert_eq!(conforms(schema, schema, &p), takes, "{p}");
+    }
 }
 
 /// `solid.fillet` replies with `FilletResult` in each of its forms, its contract taking each: a

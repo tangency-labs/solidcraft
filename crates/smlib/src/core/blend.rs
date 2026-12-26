@@ -514,6 +514,8 @@ fn blend_call(
     let kind = match kind {
         Blend::Round => solidcore_ops::Blend::Round,
         Blend::Curvature => solidcore_ops::Blend::Curvature,
+        Blend::SmoothRadius(g) => solidcore_ops::Blend::SmoothRadius(g),
+        Blend::SmoothChord(g) => solidcore_ops::Blend::SmoothChord(g),
         Blend::Chord => solidcore_ops::Blend::Chord,
         Blend::Chamfer => solidcore_ops::Blend::Chamfer,
     };
@@ -655,14 +657,21 @@ pub(crate) fn chamfer_end(
 }
 
 /// A tangent conic round between two setback rails.
-pub(crate) fn fillet_two_distances(body: &Body, points: &[[f64; 3]], tolerance: f64, distances: [f64; 2], flip: bool) -> Result<Body> {
+pub(crate) fn fillet_two_distances(
+    body: &Body,
+    points: &[[f64; 3]],
+    tolerance: f64,
+    distances: [f64; 2],
+    flip: bool,
+    order: Option<crate::SmoothOrder>,
+) -> Result<Body> {
     if !points_ok(points, false) || !tolerance_ok(tolerance) || !distances.into_iter().all(size_ok) {
         return Err(Error::Argument);
     }
     const CALL: &str = "smlib_fillet_two_distances";
     let copy = copy(CALL, body)?;
     let picked = picked_edges(CALL, &copy, points, tolerance)?;
-    ops(CALL, &copy, || solidcore_ops::blend::fillet_two_distances(&copy, &picked.entities, distances, flip))?;
+    ops(CALL, &copy, || solidcore_ops::blend::fillet_two_distances_with_order(&copy, &picked.entities, distances, flip, order))?;
     Ok(copy)
 }
 
@@ -773,7 +782,7 @@ pub(crate) fn fillet_variable_chain(
     knots: &[f64],
     radii: &[f64],
 ) -> Result<Body> {
-    fillet_variable_chain_with(body, Edges::Nearest { points, tolerance }, start, degree, knots, radii)
+    fillet_variable_chain_with(body, Edges::Nearest { points, tolerance }, start, degree, knots, radii, None)
 }
 
 /// [`fillet_variable_chain`] taking SMLib edge indices directly instead of picking by 3D points.
@@ -785,10 +794,33 @@ pub(crate) fn fillet_variable_chain_edges(
     knots: &[f64],
     radii: &[f64],
 ) -> Result<Body> {
-    fillet_variable_chain_with(body, Edges::Native(edges), start, degree, knots, radii)
+    fillet_variable_chain_with(body, Edges::Native(edges), start, degree, knots, radii, None)
 }
 
-fn fillet_variable_chain_with(body: &Body, edges: Edges<'_>, start: [f64; 3], degree: usize, knots: &[f64], radii: &[f64]) -> Result<Body> {
+pub(crate) fn fillet_smooth_law(
+    body: &Body,
+    indices: Option<&[usize]>,
+    points: &[[f64; 3]],
+    tolerance: f64,
+    start: [f64; 3],
+    degree: usize,
+    knots: &[f64],
+    radii: &[f64],
+    order: crate::LawSection,
+) -> Result<Body> {
+    let edges = indices.map_or(Edges::Nearest { points, tolerance }, Edges::Native);
+    fillet_variable_chain_with(body, edges, start, degree, knots, radii, Some(order))
+}
+
+fn fillet_variable_chain_with(
+    body: &Body,
+    edges: Edges<'_>,
+    start: [f64; 3],
+    degree: usize,
+    knots: &[f64],
+    radii: &[f64],
+    order: Option<crate::LawSection>,
+) -> Result<Body> {
     if !edges.is_ok() || !start.iter().all(|x| x.is_finite()) || !law_ok(degree, knots, radii) {
         return Err(Error::Argument);
     }
@@ -798,7 +830,19 @@ fn fillet_variable_chain_with(body: &Body, edges: Edges<'_>, start: [f64; 3], de
     const CALL: &str = "smlib_fillet_variable_chain";
     let w = copy(CALL, body)?;
     let picked = resolve_edges(CALL, &w, edges)?;
-    ops(CALL, &w, || solidcore_ops::fillet_variable_chain_from(&w, &picked.entities, start, degree, knots, radii))?;
+    ops(CALL, &w, || match order {
+        Some(crate::LawSection::Smooth(g)) => solidcore_ops::blend::fillet_variable_smooth(&w, &picked.entities, start, degree, knots, radii, g),
+        Some(crate::LawSection::SquareToEdge) => solidcore_ops::fillet_variable_chain_from_section(
+            &w,
+            &picked.entities,
+            start,
+            degree,
+            knots,
+            radii,
+            solidcore_ops::RoundSection::SquareToEdge,
+        ),
+        None => solidcore_ops::fillet_variable_chain_from(&w, &picked.entities, start, degree, knots, radii),
+    })?;
     Ok(w)
 }
 

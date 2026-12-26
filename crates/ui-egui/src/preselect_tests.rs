@@ -2670,6 +2670,29 @@ fn variable_fillet_round_trip() {
 }
 
 #[test]
+fn variable_fillet_mixed_positions_round_trip_in_design_units() {
+    let mut app = boxed();
+    let point = app.run("construct.point.vertex", json!({"point":{"point":[20,0,20]},"name":"Guide"})).unwrap()["feature"].to_string();
+    let e = edge(&app, Vec3::new(20.0, 0.0, 20.0));
+    let mut d = start(&mut app, vec![e], "solid.fillet");
+    d.inputs[0].items.truncate(1);
+    d.extra.insert("type".into(), json!("variable"));
+    d.extra.insert("radius2".into(), json!("2 mm"));
+    d.extra.insert("continuity".into(), json!("g4"));
+    app.session.doc_mut().units = "in".into();
+    d.extra.insert("mid".into(), json!([[0.35, "2 mm"], [{"distance":"0.25"}, "1.5 mm"], [{"construct_point":point}, "2.5 mm"]]));
+    let expected = json!([[0.35, "2 mm"], [{"distance":"0.25 in"}, "1.5 mm"], [{"construct_point":point}, "2.5 mm"]]);
+    assert_eq!(apply_commands(&app, &d).unwrap()[0].1["mid"], expected);
+    let id = apply(&mut app, &d);
+    let reopened = crate::dialogs::for_feature(&app, id, None).unwrap();
+    assert_eq!(reopened.extra["mid"], expected);
+    assert_eq!(reopened.extra["continuity"], "g4");
+    let edit = apply_commands(&app, &reopened).unwrap();
+    assert_eq!(edit[0].1["params"]["mid"], expected);
+    assert_eq!(edit[0].1["params"]["continuity"], "g4");
+}
+
+#[test]
 fn variable_fillet_mid_radii_round_trip() {
     let mut app = boxed();
     let e0 = edge(&app, Vec3::new(40.0, 15.0, 20.0));
@@ -2865,6 +2888,41 @@ fn a_face_only_fillet_in_a_moved_part_keeps_its_swapped_start_when_edited() {
     assert_eq!(again, sent, "OK sends the start the fillet was made with");
     assert!(saved_fillet_start(&h, id).dist(saved) < 1e-9, "the saved start moved: {saved:?}");
     assert!((after - before).abs() < 1e-6 * before, "volume {before} became {after}");
+}
+
+/// A Variable fillet along an open tangent chain starts at one of the chain's outer ends, and Swap
+/// Ends at the other. One saved with its start at a corner inside the chain keeps that start when
+/// it is edited, so its body stays the same; swapped, it goes to the outer end farther from it.
+#[test]
+fn a_tangent_chain_fillet_starts_at_an_outer_end_and_keeps_a_saved_inner_start() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    // The top edge runs 35 mm along the front, round a 5 mm corner, then 25 mm along the right side.
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    h.app.run("solid.fillet", json!({"edges": [[40, 0, 10]], "radius": "5 mm"})).unwrap();
+    let edge = crate::dialogs::edge_sel(&h.app.session, Vec3::new(20.0, 0.0, 20.0)).expect("the front top edge");
+    let (left, back, inner) = (json!([0.0, 0.0, 20.0]), json!([40.0, 30.0, 20.0]), json!([35.0, 0.0, 20.0]));
+    let sent = |h: &crate::scenario::Harness, d: &Dialog, swap: bool| {
+        let mut d = d.clone();
+        d.extra.insert("swap_ends".into(), json!(swap));
+        let commands = apply_commands(&h.app, &d).unwrap();
+        commands.iter().find_map(|(_, p)| p.pointer("/params/start").or_else(|| p.get("start")).cloned()).unwrap_or_default()
+    };
+    let near = |a: &serde_json::Value, b: &serde_json::Value| (0..3).all(|i| (a[i].as_f64().unwrap() - b[i].as_f64().unwrap()).abs() < 1e-6);
+    let mut d = start(&mut h.app, vec![edge], "solid.fillet");
+    d.extra.insert("type".into(), json!("variable"));
+    d.extra.insert("radius2".into(), json!("2 mm"));
+    let ends = [sent(&h, &d, false), sent(&h, &d, true)];
+    assert!(ends.iter().any(|e| near(e, &left)) && ends.iter().any(|e| near(e, &back)), "{ends:?}");
+    h.app.dialog = None;
+    let made = h.app.run("solid.fillet", json!({"edges": [[20, 0, 20]], "radius": "1 mm", "radius2": "2 mm", "type": "variable", "start": inner}));
+    let id = made.unwrap()["feature"].as_u64().unwrap();
+    h.app.edit_feature(id);
+    h.frames(3);
+    let e = h.app.dialog.clone().expect("the Fillet window opens for editing");
+    assert_eq!(e.extra["swap_ends"], json!(false));
+    assert!(near(&sent(&h, &e, false), &inner), "the saved start is sent back: {}", sent(&h, &e, false));
+    assert!(near(&sent(&h, &e, true), &left), "swapped, the end farther from it: {}", sent(&h, &e, true));
 }
 
 /// #34073 review: an edited variable fillet whose start was the edge's last point, until an
@@ -3886,6 +3944,54 @@ fn surface_fillet_and_chamfer_sizes_are_lengths_in_the_design_unit() {
     assert_eq!(crate::length_input::fields(&app.session.doc, &mut k).len(), 2);
 }
 
+#[test]
+fn surface_variable_fillet_keeps_mixed_positions_and_only_sends_active_fields() {
+    use crate::dialogs_surface::Surf;
+    use solidcraft_engine::kernel::Continuity;
+    let mut app = app_with(json!([
+        {"command":"sketch.create","params":{"plane":"XY","name":"Floor"}},
+        {"command":"sketch.rectangle.two_point","params":{"p0":[-10,-10],"p1":[10,10]}},
+        {"command":"sketch.finish","params":{}},
+        {"command":"surface.patch","params":{"sketch":"Floor","body_name":"A"}},
+        {"command":"sketch.create","params":{"plane":"XZ","name":"Wall"}},
+        {"command":"sketch.rectangle.two_point","params":{"p0":[-10,-10],"p1":[10,10]}},
+        {"command":"sketch.finish","params":{}},
+        {"command":"surface.patch","params":{"sketch":"Wall","body_name":"B"}}
+    ]));
+    let point = app.run("construct.point.vertex", json!({"point":{"point":[-4,0,1]},"name":"Guide"})).unwrap()["feature"].to_string();
+    let picks = vec![
+        Sel::Face { body: "A".into(), index: 0, point: Vec3::new(-4., 6., 0.) },
+        Sel::Face { body: "B".into(), index: 0, point: Vec3::new(4., 0., 6.) },
+    ];
+    let mut d = start(&mut app, picks, "surface.fillet");
+    app.session.doc_mut().units = "in".into();
+    let Kind::Surface(Surf::Fillet { ftype, order, trim, .. }) = &mut d.kind else { panic!() };
+    (*ftype, *order, *trim) = (2, Continuity::G4, 2);
+    d.extra.insert("radius2".into(), json!("1.5 mm"));
+    d.extra.insert("swap_ends".into(), json!(true));
+    d.extra.insert("start".into(), json!([-10.0, 0.0, 0.0]));
+    d.extra.insert("mid".into(), json!([[{"construct_point":""},"2 mm"]]));
+    assert!(apply_commands(&app, &d).is_err());
+    d.extra.insert("mid".into(), json!([[0.5,"2 mm"],[{"distance":"0.2"},"1.7 mm"],[{"construct_point":point},"2.2 mm"]]));
+    let mid = json!([[0.5,"2 mm"],[{"distance":"0.2 in"},"1.7 mm"],[{"construct_point":point},"2.2 mm"]]);
+    let params = &apply_commands(&app, &d).unwrap()[0].1;
+    assert_eq!(params["mid"], mid);
+    let id = apply(&mut app, &d);
+    let mut edit = crate::dialogs::for_feature(&app, id, None).unwrap();
+    let sent = &apply_commands(&app, &edit).unwrap()[0].1["params"];
+    for field in ["type", "continuity", "radius2", "mid", "start", "swap_ends"] {
+        assert_eq!(sent[field], params[field], "{field}");
+    }
+    let Kind::Surface(Surf::Fillet { ftype, .. }) = &mut edit.kind else { panic!() };
+    *ftype = 1;
+    let chord = &apply_commands(&app, &edit).unwrap()[0].1["params"];
+    assert_eq!(chord["type"], "chord");
+    assert_eq!(chord["continuity"], "g4");
+    for field in ["radius2", "mid", "start", "swap_ends", "smooth"] {
+        assert!(chord.get(field).is_none(), "{field}");
+    }
+}
+
 /// Surface Fillet and Surface Chamfer open a dialog that picks a face on each side (#24974): the
 /// ribbon sent them without `a` and `b`, so they always failed. Two selected faces fill the two
 /// picks, each sent as its body and point, and an edit brings both back.
@@ -3925,6 +4031,7 @@ fn surface_fillet_and_chamfer_dialogs_pick_a_face_on_each_side() {
         (k.clone(), crate::dialogs_surface::commands(&app, &k, &inputs, &extra).unwrap().remove(0))
     };
     let fillet = FeatureKind::SurfaceFillet {
+        continuity: None,
         a: a.clone(),
         b: b.clone(),
         radius: "3 mm".into(),
@@ -3940,6 +4047,23 @@ fn surface_fillet_and_chamfer_dialogs_pick_a_face_on_each_side() {
         p,
         json!({"a":{"body":"A", "point":[5.0,5.0,10.0]}, "b":{"body":"B", "point":[20.0,5.0,5.0]}, "radius":"3 mm", "trim":"first", "extend":true})
     );
+    for order in [solidcraft_engine::kernel::Continuity::G3, solidcraft_engine::kernel::Continuity::G4] {
+        let chord = FeatureKind::SurfaceFillet {
+            a: a.clone(),
+            b: b.clone(),
+            radius: "4 mm".into(),
+            trim: FilletTrim::First,
+            extend: true,
+            section: solidcraft_engine::doc::SurfaceFilletType::Chord,
+            continuity: Some(order),
+            picks_on_bodies: true,
+        };
+        let (k, (_, p)) = edit(&chord);
+        assert!(matches!(k,Surf::Fillet {ftype:1,order:g,..} if g==order));
+        assert_eq!(p["type"], "chord");
+        assert_eq!(p["radius"], "4 mm");
+        assert_eq!(p["continuity"], order.as_str());
+    }
     let mut chamfer = FeatureKind::SurfaceChamfer {
         a,
         b,

@@ -37,6 +37,7 @@ pub mod fillet_intersector;
 pub mod fillet_outline;
 pub use solidcore_kernel::blend::fillet_law;
 pub use solidcore_kernel::blend::fillet_overflow;
+pub mod fillet_path;
 pub mod fillet_removal;
 pub use solidcore_kernel::blend::fillet_section;
 pub mod fillet_solver;

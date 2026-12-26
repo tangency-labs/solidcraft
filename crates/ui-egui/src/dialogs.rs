@@ -10024,7 +10024,7 @@ pub(crate) struct ModeDrafts {
     /// Coil: the height of the measure not shown (centre line or overall).
     coil_height_other: Option<String>,
     pub(crate) surface_directions: [Option<usize>; 2],
-    fillet_stations: Vec<crate::tool_form::draft_id::DraftId>,
+    fillet_stations: Vec<dense::FilletStation>,
 }
 
 impl ModeDrafts {
@@ -10398,25 +10398,6 @@ pub(crate) fn spline_radii(extra: &mut serde_json::Map<String, Value>, radius: &
     }
     extra.insert("knots".into(), json!([0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0]));
     vec![radius.to_string(); 4]
-}
-
-/// A variable fillet's middle radii as (position, radius expression).
-fn mid_points(extra: &serde_json::Map<String, Value>) -> Vec<(f64, String)> {
-    extra
-        .get("mid")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|m| {
-            let t = m.get(0)?.as_f64()?;
-            let r = match m.get(1)? {
-                Value::String(x) => x.clone(),
-                Value::Number(n) => n.to_string(),
-                _ => return None,
-            };
-            Some((t, r))
-        })
-        .collect()
 }
 
 pub(crate) const CHAMFER_TYPES: [&str; 3] = ["Equal Distance", "Two Distances", "Distance and Angle"];
@@ -10869,6 +10850,13 @@ const KEPT_MARGINS: &str = "kept_margins";
 /// An edited fillet's own radius per edge, as `for_feature` keeps it in the dialog.
 const KEPT_EDGE_RADII: &str = "kept_edge_radii";
 
+fn retains_edge_radii(extra: &serde_json::Map<String, Value>, radius: &str, chain: bool) -> bool {
+    !extra.get("tangent_chain").and_then(Value::as_bool).unwrap_or(chain)
+        && !extra.contains_key("fit")
+        && !extra.contains_key("corner")
+        && extra.get(KEPT_EDGE_RADII).and_then(|k| k.get("radius")).and_then(Value::as_str) == Some(radius)
+}
+
 /// An edited Variable or Spline fillet's saved start when it is at neither end of the first edge
 /// (the command takes a point near any end), as `for_feature` keeps it in the dialog: where the
 /// body is shown, with the picks it belongs to (#34073).
@@ -10886,23 +10874,28 @@ fn kept_start_picks(picks: &[Sel]) -> Value {
 
 /// An edited fillet's saved start, while the picks are the ones it was saved with; `None` once
 /// they are changed (the start is then an end of the first edge, as for a new fillet) (#34073).
-fn kept_start(d: &Dialog) -> Option<Vec3> {
-    let kept = d.extra.get(KEPT_START)?;
-    if kept.get("picks")? != &kept_start_picks(&d.picked_edges) {
+fn kept_start(extra: &serde_json::Map<String, Value>, picks: &[Sel]) -> Option<Vec3> {
+    let kept = extra.get(KEPT_START)?;
+    if kept.get("picks")? != &kept_start_picks(picks) {
         return None;
     }
     let p = kept.get("start")?.as_array()?;
     Some(Vec3::new(p.first()?.as_f64()?, p.get(1)?.as_f64()?, p.get(2)?.as_f64()?))
 }
 
-/// Where a Variable or Spline fillet starts, from the first edge's ends `(first, last)` and Swap
+/// Where a Variable or Spline fillet starts, from the ends `(first, last)` of the first edge (or of
+/// its open tangent chain) and Swap
 /// Ends: the first end, or the last swapped. An edited fillet's kept start goes back unchanged,
 /// and swapped it is the end farther from it, so Swap Ends turns the round about even when an
 /// earlier edit moved the edge's ends away from the start (#34073). The command and the spline
 /// handles both ask here, so they agree.
 pub(crate) fn fillet_start(d: &Dialog, ends: Option<(Vec3, Vec3)>) -> Option<Vec3> {
-    let swap = d.extra.get("swap_ends").and_then(Value::as_bool).unwrap_or(false);
-    match (kept_start(d), ends) {
+    start_at_end(kept_start(&d.extra, &d.picked_edges), d.extra.get("swap_ends").and_then(Value::as_bool).unwrap_or(false), ends)
+}
+
+/// The rule of [`fillet_start`], from the kept start and Swap Ends themselves.
+fn start_at_end(kept: Option<Vec3>, swap: bool, ends: Option<(Vec3, Vec3)>) -> Option<Vec3> {
+    match (kept, ends) {
         (Some(kept), Some((a, b))) if swap => Some(if kept.dist(a) > kept.dist(b) { a } else { b }),
         (Some(kept), _) => Some(kept),
         (None, Some((a, b))) => Some(if swap { b } else { a }),
@@ -10910,14 +10903,15 @@ pub(crate) fn fillet_start(d: &Dialog, ends: Option<(Vec3, Vec3)>) -> Option<Vec
     }
 }
 
-/// The ends of the edge a Variable or Spline fillet starts on: the first picked edge, or with
-/// faces alone the first edge the first face rounds (#34073).
-fn first_edge_ends(st: &solidcraft_engine::doc::ModelState, picks: &[Sel]) -> Option<(Vec3, Vec3)> {
+/// The ends of the edge a Variable or Spline fillet starts on: the first picked edge (`along`: the
+/// outer ends of its open tangent chain), or with faces alone the first edge the first face rounds
+/// (#34073).
+fn first_edge_ends(st: &solidcraft_engine::doc::ModelState, picks: &[Sel], along: bool) -> Option<(Vec3, Vec3)> {
     let ends_of = |body: &str, index: usize| st.body(body).and_then(|b| b.mesh().edges.get(index).and_then(|e| Some((*e.first()?, *e.last()?))));
     picks
         .iter()
         .find_map(|x| match x {
-            Sel::Edge { body, index, .. } => ends_of(body, *index),
+            Sel::Edge { body, index, point } => st.body(body)?.blend_ends(*index, *point, along).map(|[a, b]| (a, b)),
             _ => None,
         })
         .or_else(|| {
@@ -10932,12 +10926,11 @@ fn first_edge_ends(st: &solidcraft_engine::doc::ModelState, picks: &[Sel]) -> Op
 /// picked one the window's radius. `None` once the Radius field is changed (one radius for all),
 /// with another type or smooth corners, or with Tangent Chain.
 fn kept_edge_radii(d: &Dialog, radius: &str, lone_edges: bool, edges: &Value) -> Option<Value> {
-    let kept = d.extra.get(KEPT_EDGE_RADII)?;
     let constant = d.extra.get("type").and_then(Value::as_str).is_none_or(|t| t == "constant");
-    let chain = !lone_edges && d.extra.get("tangent_chain").and_then(Value::as_bool).unwrap_or(true);
-    if !constant || chain || d.extra.contains_key("fit") || d.extra.contains_key("corner") || kept.get("radius")?.as_str() != Some(radius) {
+    if !constant || !retains_edge_radii(&d.extra, radius, !lone_edges) {
         return None;
     }
+    let kept = d.extra.get(KEPT_EDGE_RADII)?;
     let point = |v: &Value| Some(Vec3::new(v.get(0)?.as_f64()?, v.get(1)?.as_f64()?, v.get(2)?.as_f64()?));
     let kept = kept.get("edges")?.as_array()?;
     let radii = edges.as_array()?.iter().map(|e| {
@@ -11565,6 +11558,32 @@ fn pattern_to_world(s: &Session, f: &mut solidcraft_engine::doc::Feature) {
 /// reads as its words, never as the id (#35651).
 pub(crate) fn report_title(d: &Dialog) -> String {
     solidcraft_ui_text::Locale::for_language("en").label(title_of(d)).to_string()
+}
+
+pub(crate) fn missing_fillet_point(extra: &Map<String, Value>) -> bool {
+    extra
+        .get("mid")
+        .and_then(Value::as_array)
+        .is_some_and(|rows| rows.iter().any(|row| row.get(0).and_then(|p| p.get("construct_point")).and_then(Value::as_str) == Some("")))
+}
+
+/// The dialog selects a construction point by its stable feature ID.
+pub(crate) fn restore_variable_radii(
+    extra: &mut Map<String, Value>,
+    radius2: &solidcraft_engine::doc::Expr,
+    mid: &[solidcraft_engine::doc::FilletMid],
+) {
+    extra.insert("radius2".into(), json!(radius2));
+    let stations = mid.iter().map(|station| {
+        use solidcraft_engine::doc::FilletPosition;
+        let position = match &station.0 {
+            FilletPosition::Fraction(t) => json!(t),
+            FilletPosition::Distance { distance } => json!({"distance": distance}),
+            FilletPosition::Point { construct_point } => json!({"construct_point": construct_point.0.to_string()}),
+        };
+        json!([position, station.1])
+    });
+    extra.insert("mid".into(), Value::Array(stations.collect()));
 }
 
 fn ink_scale_factor(app: &SolveApp, factor: &str) -> Result<f64, &'static str> {
@@ -12379,22 +12398,21 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 if lone_edges || between {
                     p["tangent_chain"] = json!(false);
                 }
+                // The command receives `mid` through the active fillet options below. A point
+                // selector awaiting a choice has no reference to send yet.
+                if style == Some("variable") && missing_fillet_point(&d.extra) {
+                    return Err(tr!("ui.fillet_select_point").to_owned());
+                }
                 if matches!(style, Some("variable" | "spline")) {
                     if between {
                         return Err(tr!("ui.fillet_between_faces_variable").to_string());
                     }
-                    // The start radius goes at one end of the first edge (Swap Ends: the other).
-                    // With faces alone picked, the first edge the first face rounds; an edited one's
-                    // saved start elsewhere stays until the picks change (#34073).
-                    if let Some(start) = fillet_start(d, first_edge_ends(&st, sels(d, 0))) {
+                    // The start radius goes at one end of the first edge, or of its open tangent chain
+                    // (Swap Ends: the other). With faces alone picked, the first edge the first face
+                    // rounds; an edited one's saved start elsewhere stays until the picks change (#34073).
+                    let along = d.extra.get("tangent_chain").and_then(Value::as_bool).unwrap_or(*chain);
+                    if let Some(start) = fillet_start(d, first_edge_ends(&st, sels(d, 0), along)) {
                         p["start"] = pt(start);
-                    }
-                    let mids = mid_points(&d.extra);
-                    if style == Some("variable") && !mids.is_empty() {
-                        p["mid"] = json!(mids.iter().map(|(t, r)| json!([t, r])).collect::<Vec<_>>());
-                        if d.extra.get("smooth").and_then(Value::as_bool).unwrap_or(false) {
-                            p["smooth"] = json!(true);
-                        }
                     }
                 }
                 // A smooth patch's setback, typed once, goes to each of the dialog's corners; not
@@ -15905,7 +15923,10 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 }
             }
             // Non-constant fillets restore their section and sizing controls.
-            if let FeatureKind::Fillet { style, .. } = &f.kind {
+            if let FeatureKind::Fillet { style, continuity, .. } = &f.kind {
+                if let Some(g) = continuity {
+                    d.extra.insert("continuity".into(), json!(g));
+                }
                 match style {
                     FilletStyle::Constant => {}
                     FilletStyle::AcrossChamfer => {
@@ -15932,8 +15953,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                         match style {
                             FilletStyle::Variable { radius2, mid, smooth, .. } => {
                                 d.extra.insert("type".into(), json!("variable"));
-                                d.extra.insert("radius2".into(), json!(radius2));
-                                d.extra.insert("mid".into(), json!(mid.iter().map(|(t, r)| json!([t, r])).collect::<Vec<_>>()));
+                                restore_variable_radii(&mut d.extra, radius2, mid);
                                 d.extra.insert("smooth".into(), json!(smooth));
                             }
                             FilletStyle::Spline { knots, radii, .. } => {
@@ -16030,14 +16050,15 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             // placed first (a moved part). A start at neither end (a command's, near a corner) is
             // kept and sent back unchanged until the picks change; with Swap Ends on, the edge's end
             // farther from it goes instead (`fillet_start`, #34073).
-            if let FeatureKind::Fillet { style: FilletStyle::Variable { start, .. } | FilletStyle::Spline { start, .. }, .. } = &f.kind {
+            if let FeatureKind::Fillet { style: FilletStyle::Variable { start, .. } | FilletStyle::Spline { start, .. }, tangent_chain, .. } = &f.kind
+            {
                 let frames = stored_frames(s);
                 let shown_on = d.picked_edges.iter().find_map(|e| match e {
                     Sel::Edge { body, .. } | Sel::Face { body, .. } => Some(body.clone()),
                     _ => None,
                 });
                 let shown = shown_on.as_deref().map_or(start.0, |b| stored_on(&frames, b, start.0));
-                let ends = first_edge_ends(&crate::open_meshing::session_world(s), sels(&d, 0));
+                let ends = first_edge_ends(&crate::open_meshing::session_world(s), sels(&d, 0), *tangent_chain);
                 let swapped = ends.is_some_and(|(_, last)| last.dist(shown) < 1e-6);
                 d.extra.insert("swap_ends".into(), json!(swapped));
                 if !swapped && ends.is_none_or(|(first, _)| first.dist(shown) >= 1e-6) {

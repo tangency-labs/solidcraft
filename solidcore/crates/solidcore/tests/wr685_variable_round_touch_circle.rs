@@ -548,12 +548,9 @@ const SKIN_DEPTH: f64 = 2.2e-8;
 /// (asserted to 5e-10), so this holds with room.
 const CLOSED_FORM_SPREAD: f64 = 1.5e-9;
 
-/// A variable round with a curvature-continuous section (`SmApiVariableRadiusFillet` with
-/// cross section 2, continuity 2): its parameters take `SetFilletParameters`' default
-/// thumbweight, which with the G^n section is the fork's `SM_GN_DEFAULT_THUMBWEIGHT`, not
-/// upstream's 1.0 (which the G^n section refuses as invalid input). The fork's d01d7b0
-/// build accepts the parameters (`SetFilletParameters` 1000) and fails the fillet (1001,
-/// its G^n section is built for constant radii only).
+/// The default G2 section matches the area of a circular section at every
+/// station. The fork only accepted the parameters. The variable section now
+/// builds, so check the retained law and the volume independently.
 #[test]
 fn a_variable_blend_curve_round_takes_the_gn_default_thumbweight() {
     let mut k = kernel(true);
@@ -565,13 +562,30 @@ fn a_variable_blend_curve_round_takes_the_gn_default_thumbweight() {
         Point3::new(20.0, 30.0, 20.0),
     );
     let (r0, r1) = if reversed { (5.0, 1.0) } else { (1.0, 5.0) };
-    let mut session = FilletSession::new(&mut k, &mut b).unwrap();
-    session
-        .prepare_variable_radius_edges(&mut k, &[e], r0, FilletLaw::linear(r0, r1, None), 2, 2)
-        .expect("the parameters are accepted");
-    let done = session.do_fillet(&mut k);
-    eprintln!("{done:?}: {}", session.error_info().comment);
-    assert!(done.is_err());
+    {
+        let mut session = FilletSession::new(&mut k, &mut b).unwrap();
+        session
+            .prepare_variable_radius_edges(&mut k, &[e], r0, FilletLaw::linear(r0, r1, None), 2, 2)
+            .expect("the parameters are accepted");
+        session.do_fillet(&mut k).unwrap();
+    }
+    assert!(solidcore::topology::brep::is_outward_solid(&mut k, &mut b).unwrap());
+    let mut sections = 0;
+    for &f in b.face_list() {
+        let surface = face::surface(&b, f).unwrap().unwrap();
+        if let solidcore::surface::surface::SurfaceKind::ProceduralBlend(section) = surface.kind() {
+            assert_eq!(section.order(), 2);
+            assert!(section.law().is_some() && !section.is_uncertified());
+            section.recertify(&k).unwrap();
+            sections += 1;
+        }
+    }
+    assert_eq!(sections, 1);
+    // Each section removes (1 - pi/4) r². For r = 1 + x/5 on [0,20],
+    // the integral of r² is 20 (1² + 1 · 5 + 5²) / 3.
+    let cut = 12000.0 - volume(&k, &mut b);
+    let expected = (1.0 - std::f64::consts::FRAC_PI_4) * 20.0 * 31.0 / 3.0;
+    assert!((cut - expected).abs() < 1e-5, "{cut} vs {expected}");
 }
 
 /// The cliff overflows' volumes in closed form (the box less the corner between the planes

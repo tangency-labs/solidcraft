@@ -9,6 +9,29 @@ use solidcraft_derive::json;
 use crate::Session;
 
 #[test]
+fn fillet_continuity_script_requires_all_feature_fields() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10}));
+    run(&mut s, "solid.fillet", json!({"edges":[[5,0,10]], "radius":1,"continuity":"g3"}));
+    let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    file["format_pending"] = json!(["future-section"]);
+    file["future_metadata"] = json!(true);
+    file["features"][0]["component"] = json!(0);
+    file["features"][0]["centred"] = json!(false);
+    file["features"][1]["tangent_chain"] = json!(true);
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&file.to_string()).unwrap());
+    assert!(script(&mut s).to_string().contains("g3"));
+    // A real field of a box is still unknown on a fillet, even when false.
+    file["features"][1]["centred"] = json!(false);
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&file.to_string()).unwrap());
+    let e = s.execute("timeline.export_script", &json!({})).unwrap_err();
+    assert!(e.to_string().contains("feature fields"), "{e}");
+    let round = s.doc.features[1].id;
+    run(&mut s, "timeline.delete", json!({"feature":round}));
+    assert!(!script(&mut s).to_string().contains("g3"));
+}
+
+#[test]
 fn secondary_alignment_script_replays_persistent_axis_and_planar_references() {
     let mut s = Session::default();
     for (name, x) in [("A", 0), ("B", 30)] {

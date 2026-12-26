@@ -1157,6 +1157,21 @@ pub fn failing_check(body: &Body) -> Result<Checked> {
     Ok(ran(failure))
 }
 
+/// A variable blend must pass a full check, with the same waiver as the
+/// blend step for warning-only results inherited from its unchanged edges.
+pub(crate) fn variable_blend_failure(made: &Body, input: &Body) -> Result<Option<CheckFailure>> {
+    let Some(failure) = failing_check(made)?.gate()? else { return Ok(None) };
+    if !fails_beyond_warnings(&failure)
+        && let Some(report) = known_check(made)
+    {
+        let checks = [input.smlib()?.try_clone().and_then(|b| b.check_owned(CheckLevel::All))];
+        if accepts_inherited(Some(made), &report.text, &checks, &[input]) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(failure))
+}
+
 /// What is known of a body's record, made once and shared by the body's clones
 /// ([`Body::known`]): SMLib's whole check of it ([`failing_check`]) and the heals tried on it that
 /// kept nothing (`crate::tolerance_heal`). The check is a function of the record, and each heal of
@@ -2404,6 +2419,28 @@ mod tests {
             }
         }
         Body::from_record(rec).unwrap()
+    }
+
+    #[test]
+    fn variable_fillets_preserve_warnings_only_on_untouched_edges() {
+        use solidcore_record::Vec3;
+        let part = box_with_a_slow_edge();
+        let slow = part.record().edges.iter().find(|e| matches!(e.curve, solidcore_record::brep::Curve::Spline { .. })).unwrap();
+        let p = part.record().vertices[slow.vertices[0] as usize].point;
+        let start = Vec3::new(0., 10. - p[1], 10. - p[2]);
+        let edge = [start + Vec3::new(5., 0., 0.)];
+        let spline = crate::RadiusSpline::of_points(&[(0., 1.), (1., 2.)], false).unwrap();
+        for order in [crate::Continuity::G1, crate::Continuity::G4] {
+            let made = match order {
+                crate::Continuity::G1 => crate::fillet_variable_spline_chain(&part, &edge, start, &spline),
+                _ => crate::fillet_smooth_law(&part, &edge, start, &spline, order),
+            }
+            .unwrap();
+            let kept = failing_check(&made).unwrap().into_failure().unwrap();
+            assert!(kept.tests.iter().any(|t| t.name.contains("SpeedPt")));
+            let good = crate::box_solid(Vec3::new(0., 0., 0.), Vec3::new(10., 10., 10.)).unwrap();
+            assert!(variable_blend_failure(&made, &good).unwrap().is_some());
+        }
     }
 
     /// solidcore#3653: a part that comes in failing only SMLib's warning-level curve tests can be

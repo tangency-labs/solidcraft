@@ -10,7 +10,8 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use super::check::whole;
-use super::types::{AngleExpr, FeatureCommon, LengthExpr, Point3, feature_common};
+use super::features::FilletPositionParam;
+use super::types::{AngleExpr, FeatureCommon, LengthExpr, Point3, feature_common, present};
 
 /// One of the two faces to round between: a surface body (of any number of faces) or a solid
 /// body, and a point on the face. At most one of the two may be a solid.
@@ -58,13 +59,31 @@ fn body<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SurfaceFilletParams {
+    /// How the section meets both faces, independent of how its size is specified.
+    #[serde(default)]
+    pub continuity: Option<super::types::FilletContinuityParam>,
     /// One of the two faces. Its body keeps the result with `trim` both or first (when it is a
     /// surface; with a solid here, the surface `b` keeps it).
     pub a: FilletFace,
     /// The other of the two faces.
     pub b: FilletFace,
-    /// The radius of the rolling ball, a length (> 0).
+    /// The radius, or start radius for a variable fillet, a positive length.
     pub radius: LengthExpr,
+    /// Required for `variable`. The positive length at the other end of the seam.
+    #[serde(default)]
+    pub radius2: Option<LengthExpr>,
+    /// For `variable`, a point near the start end. Defaults to the first face pick.
+    #[serde(default)]
+    pub start: Option<Point3>,
+    /// For `variable`, reverse the start and end before measuring positions.
+    #[serde(default)]
+    pub swap_ends: Option<bool>,
+    /// Intermediate [position, radius] pairs on one open tangent seam. A fraction runs from
+    /// 0 to 1, a distance follows the entire seam, and a construction point projects to its
+    /// nearest member. Up to 32 distinct interior positions with smooth interpolation.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<(FilletPositionParam, LengthExpr)>", length(max = 32))]
+    pub mid: Option<Vec<(FilletPositionParam, LengthExpr)>>,
     /// What is left of the two surfaces. `both` (the default): each is cut back to the round and
     /// sewn to it, one body under `a`'s name (`b`'s body is gone). `first`: only `a` is cut back
     /// and sewn to the round; `b` is left as it was. `none`: neither changes, and the round alone
@@ -87,7 +106,7 @@ pub struct SurfaceFilletParams {
     /// circular arc of `radius`. `chord`: a circular arc whose chord, the width across the round
     /// between where it meets the two surfaces, is `radius`. `curvature` (also `g2`): a
     /// curvature-continuous (G2) round, meeting the surfaces where a circular one of `radius`
-    /// would and matching their curvature there.
+    /// would and matching their curvature there. `variable` changes the radius from `radius` to `radius2`.
     #[serde(default, rename = "type")]
     pub kind: Option<SurfaceFilletTypeParam>,
     #[serde(flatten, deserialize_with = "feature_common")]
@@ -97,10 +116,18 @@ pub struct SurfaceFilletParams {
 /// Surface Fillet's cross-section, as the handler spells it (any case; `g2` is `curvature`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "lowercase")]
+#[schemars(transform = surface_fillet_alias)]
 pub enum SurfaceFilletTypeParam {
     Constant,
     Chord,
     Curvature,
+    Variable,
+}
+
+fn surface_fillet_alias(schema: &mut schemars::Schema) {
+    if let Some(values) = schema.get_mut("enum").and_then(Value::as_array_mut) {
+        values.push(Value::from("g2"));
+    }
 }
 
 impl<'de> Deserialize<'de> for SurfaceFilletTypeParam {
@@ -109,10 +136,11 @@ impl<'de> Deserialize<'de> for SurfaceFilletTypeParam {
             Value::String(s) => match s.to_ascii_lowercase().as_str() {
                 "constant" => Ok(SurfaceFilletTypeParam::Constant),
                 "chord" => Ok(SurfaceFilletTypeParam::Chord),
+                "variable" => Ok(SurfaceFilletTypeParam::Variable),
                 "curvature" | "g2" => Ok(SurfaceFilletTypeParam::Curvature),
-                _ => Err(D::Error::custom(whole("`type` must be constant, chord or curvature"))),
+                _ => Err(D::Error::custom(whole("`type` must be constant, chord, curvature or variable"))),
             },
-            _ => Err(D::Error::custom(whole("`type` must be constant, chord or curvature"))),
+            _ => Err(D::Error::custom(whole("`type` must be constant, chord, curvature or variable"))),
         }
     }
 }

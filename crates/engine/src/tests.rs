@@ -9275,6 +9275,145 @@ fn chord_and_variable_fillets() {
     );
 }
 
+#[test]
+fn measured_smooth_chain_follows_distance_and_guide_after_reopening() {
+    use solidcraft_doc::{FeatureKind, FilletMid, FilletPosition, FilletStyle};
+
+    for (order, smooth) in [("g3", false), ("g4", true)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":100,"width":60,"height":30}));
+        run(&mut s, "solid.fillet", json!({"edges":[[100,0,15]],"radius":"10 mm"}));
+        run(&mut s, "parameters.add", json!({"name":"station","expression":"40 mm"}));
+        run(&mut s, "construct.point.vertex", json!({"point":{"point":[100,35,30]},"name":"Guide"}));
+        // The guide lies beyond both the picked line and the R10 bend.
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({
+                "edges":[[45,0,30]],"radius":"2 mm","type":"variable","radius2":"2 mm",
+                "start":[0,0,30],"tangent_chain":true,"continuity":order,"smooth":smooth,
+                "mid":[[{"distance":"station"},3],[{"construct_point":"Guide"},1.5]],"name":"Round"
+            }),
+        );
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let check = |s: &Session, x: f64, y: f64| {
+            let f = s.doc.find_feature("Round").unwrap();
+            let FeatureKind::Fillet { style: FilletStyle::Variable { mid, .. }, continuity: Some(g), tangent_chain: true, .. } = &f.kind else {
+                panic!()
+            };
+            assert_eq!(g.as_str(), order);
+            let [FilletMid(distance, _), FilletMid(guide, _)] = mid.as_slice() else { panic!() };
+            assert_eq!(*distance, FilletPosition::Distance { distance: "station".into() });
+            assert_eq!(*guide, FilletPosition::Point { construct_point: s.doc.find_feature("Guide").unwrap().id.into() });
+            let r = s.model.result(f.id).unwrap();
+            assert!(r.error.is_none() && r.warning.is_none(), "{order}: {:?} {:?}", r.error, r.warning);
+            let body = &s.model.state().bodies[0].body;
+            if !smooth {
+                // A slope change leaves a vertex on the top contact at each measured position.
+                for target in [cad_values::Vec3::new(x, 3., 30.), cad_values::Vec3::new(98.5, y, 30.)] {
+                    assert!((0..body.vertex_count()).filter_map(|i| body.vertex_point(i)).any(|p| (p - target).len() < 1e-7), "{target:?}");
+                }
+            }
+            body.clone()
+        };
+        let original = check(&s, 40., 35.);
+        run(&mut s, "parameters.change", json!({"name":"station","expression":"45 mm"}));
+        let moved = check(&s, 45., 35.);
+        assert!(!moved.same_shape(&original));
+        run(&mut s, "timeline.redefine", json!({"feature":"Guide","command":"construct.point.vertex","params":{"point":{"point":[100,40,30]}}}));
+        assert!(!check(&s, 45., 40.).same_shape(&moved));
+    }
+}
+
+/// The distance stays an expression and the guide stays a feature reference
+/// through editing and reopening. The blend rig checks the resulting cuts.
+#[test]
+fn variable_fillet_follows_a_distance_or_a_construction_point_after_reopening() {
+    use solidcraft_doc::{FeatureKind, FilletMid, FilletPosition, FilletStyle};
+
+    let check = |s: &Session, expected: &FilletPosition| {
+        let f = s.doc.find_feature("Round").unwrap();
+        let FeatureKind::Fillet { style: FilletStyle::Variable { mid, .. }, .. } = &f.kind else { panic!() };
+        let [FilletMid(position, radius)] = mid.as_slice() else { panic!() };
+        assert_eq!(position, expected);
+        assert_eq!(radius.as_str(), "4");
+        assert!(s.model.results.iter().all(|result| result.error.is_none()));
+    };
+    let round = |position: Value| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30, "body_name": "B"}));
+        run(&mut s, "parameters.add", json!({"name": "station", "expression": "5 mm"}));
+        run(&mut s, "construct.point.vertex", json!({"point": {"point": [10, 5, 30]}, "name": "Mark"}));
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges": [[10, 10, 30]], "type": "variable", "radius": 2, "radius2": 2, "start": [10, 0, 30], "mid": [[position, 4]], "name": "Round"}),
+        );
+        Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap())
+    };
+    let mut by_distance = round(json!({"distance": "station"}));
+    let mut by_point = round(json!({"construct_point": "Mark"}));
+    let distance = FilletPosition::Distance { distance: "station".into() };
+    let point = FilletPosition::Point { construct_point: by_point.doc.find_feature("Mark").unwrap().id.into() };
+    check(&by_distance, &distance);
+    check(&by_point, &point);
+    run(&mut by_distance, "parameters.change", json!({"name": "station", "expression": "1 cm"}));
+    run(
+        &mut by_point,
+        "timeline.redefine",
+        json!({"feature": "Mark", "command": "construct.point.vertex", "params": {"point": {"point": [10, 10, 30]}}}),
+    );
+    for (s, position) in [(&by_distance, &distance), (&by_point, &point)] {
+        check(s, position);
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        check(&reopened, position);
+    }
+}
+
+#[test]
+fn variable_fillet_rejects_bad_or_coincident_positions_without_changing_the_design() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30, "name": "Block"}));
+    let before = s.doc.to_json();
+    for mid in [
+        json!([[0.5, 3], [0.5, 4]]),
+        json!([[0.5, 3], [0.5000000001, 4]]),
+        json!([[0.0000000001, 3]]),
+        json!([[0.9999999999, 3]]),
+        json!([[0.5, 3], [{"distance": "10 mm"}, 4]]),
+        json!([[{"distance": 0}, 3]]),
+        json!([[{"distance": 21}, 3]]),
+        json!([[{"distance": "2 deg"}, 3]]),
+        json!([[{"construct_point": "Missing"}, 3]]),
+        json!([[{"construct_point": "Block"}, 3]]),
+        json!([[{"distance": 10, "construct_point": "Missing"}, 3]]),
+        json!([[0.5, 3, 4]]),
+        json!(vec![[0.5, 3.0]; 101]),
+    ] {
+        let p = json!({"edges": [[10, 10, 30]], "type": "variable", "radius": 2, "radius2": 2, "start": [10, 0, 30], "mid": mid});
+        assert!(s.execute("solid.fillet", &p).is_err(), "{p}");
+        assert_eq!(s.doc.to_json(), before);
+    }
+}
+
+/// A radius entered twice at one fraction is one entry: the fillet 2 → 4 → 2 mm of
+/// `chord_and_variable_fillets`, with the removed volume derived there.
+#[test]
+fn variable_fillet_takes_a_doubled_position_once() {
+    use solidcraft_doc::{FeatureKind, FilletStyle};
+
+    for mid in [json!([[0.5, 4], [0.5, 4]]), json!([[0.5, 4], [0.5000000001, 4]])] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30, "body_name": "B"}));
+        let p = json!({"edges": [[10, 10, 30]], "type": "variable", "radius": 2, "radius2": 2, "start": [10, 0, 30], "mid": mid, "name": "Round"});
+        run(&mut s, "solid.fillet", p);
+        let FeatureKind::Fillet { style: FilletStyle::Variable { mid, .. }, .. } = &s.doc.find_feature("Round").unwrap().kind else { panic!() };
+        assert_eq!(mid.len(), 1, "{mid:?}");
+        let removed = 6000.0 - volume(&mut s);
+        assert!(rel(removed, 39.541034) < 1e-4, "{removed}");
+    }
+}
+
 /// Both distance expressions and the side swap survive a design round trip.
 #[test]
 fn two_distance_fillet_reopens_and_rebuilds() {

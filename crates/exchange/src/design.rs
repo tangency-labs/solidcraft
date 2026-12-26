@@ -82,6 +82,16 @@ impl Design {
 
     /// The model at `doc` and the features that failed; refused when one does, unless `allowed`.
     fn evaluate_allowing(&self, doc: &Document, allowed: bool) -> Result<(Arc<ModelState>, Vec<FeatureFailure>)> {
+        // Edits can suppress an unread feature before the first evaluation.
+        // Check every evaluation, including those needed by later edits.
+        if doc.newer_file.as_ref().is_some_and(|file| {
+            let active = doc.features.iter().take(doc.marker.unwrap_or(doc.features.len())).filter(|f| !f.suppressed);
+            file.has_unread_fields_in("features", active.map(|f| f.id))
+        }) {
+            return Err(Error::NotSupported(
+                "this version could not read all active feature fields. Update SolidCraft before taking a snapshot".into(),
+            ));
+        }
         let mut model = self.model.lock().unwrap_or_else(|e| e.into_inner());
         model.evaluate(doc);
         let failed: Vec<FeatureFailure> = model

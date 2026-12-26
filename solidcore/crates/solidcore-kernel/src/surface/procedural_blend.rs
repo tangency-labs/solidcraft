@@ -770,8 +770,8 @@ impl ProceduralBlend {
     /// # Errors
     ///
     /// [`SolidError::InvalidInput`] (`SM_ERR_INVALID_INPUT`, named) for an order out of
-    /// 0 to 4, inconsistent chamfer sizes or reference offsets, n >= 2 with a law or
-    /// an invalid thumbweight, sides other than +-1, a constant round's offsets or
+    /// 0 to 4, inconsistent chamfer sizes or reference offsets, an invalid thumbweight
+    /// or a radius law without a fixed weight, sides other than +-1, a constant round's offsets or
     /// the bound not finite and positive, a circle's offsets that differ, and supports
     /// nested deeper than [`BLEND_MAX_DEPTH`]; those of copying a support.
     pub fn create(
@@ -802,10 +802,10 @@ impl ProceduralBlend {
                 "a chord is a chamfer of two offsets its sizes give, and only a chord is",
             ));
         }
-        if order >= 2 && (input.law.is_some() || !thumbweight_is_valid(order, input.thumbweight)) {
+        if order >= 2 && !thumbweight_is_valid(order, input.thumbweight) {
             return Err(SolidError::invalid_input(
                 OP_CREATE,
-                "a G^n section needs a ball of one radius and a thumbweight below 1 or the equal area rule",
+                "a G^n section needs a thumbweight below 1 or the equal area rule",
             ));
         }
         for side in input.sides {

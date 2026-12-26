@@ -708,19 +708,31 @@ impl ChamferReference {
     }
 }
 
-/// The cross-section of a Surface Fillet's round (#32435), as Fillet's `type` names it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// Surface Fillet's sizing method and legacy section. An explicit continuity selects the
+/// section independently of these sizes.
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize, solidcraft_derive::Walk)]
 #[serde(rename_all = "snake_case")]
 pub enum SurfaceFilletType {
-    /// A circular arc of the radius.
+    /// The contacts of a circular arc of the given radius.
     #[default]
     Constant,
-    /// A circular arc whose chord (the width across the round, between where it meets the two
-    /// surfaces) is the radius value.
+    /// The radius value specifies the chord between contacts with the two surfaces.
     Chord,
     /// Curvature-continuous (G2) with both surfaces, meeting them where a circular round of the
     /// radius would.
     Curvature,
+    /// One law over the entire open tangent seam. Without a start hint the
+    /// first face pick selects the nearer end. Swap reverses that choice.
+    Variable {
+        #[walk(length = "End radius")]
+        radius2: Expr,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start: Option<Position>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        swap_ends: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        mid: Vec<FilletMid>,
+    },
 }
 
 impl SurfaceFilletType {
@@ -731,7 +743,7 @@ impl SurfaceFilletType {
     /// What the feature's `radius` is in this type (the label of its parameter).
     pub fn radius_label(&self) -> &'static str {
         match self {
-            SurfaceFilletType::Constant | SurfaceFilletType::Curvature => "Radius",
+            SurfaceFilletType::Constant | SurfaceFilletType::Curvature | SurfaceFilletType::Variable { .. } => "Radius",
             SurfaceFilletType::Chord => "Chord length",
         }
     }
@@ -1561,7 +1573,7 @@ pub const UNSTITCH_FACES_OR_EDGES: &str = "Unstitch takes faces to take out or e
 // A Shaft Spline keeps every number of its teeth as an expression (28 of them), so it is larger than the
 // other variants. Boxing them would cost an allocation each, and a design holds one value per feature.
 #[allow(clippy::large_enum_variant)]
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk, solidcraft_derive::OmissibleFields)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FeatureKind {
     /// A feature a newer SolidCraft saved that this build can't read ([`crate::newer_file`]): it
@@ -1672,6 +1684,9 @@ pub enum FeatureKind {
         /// radius varying along each edge.
         #[serde(default, skip_serializing_if = "FilletStyle::is_constant")]
         style: FilletStyle,
+        /// The section's contact order. Without a choice the legacy curvature type is G2 and the other types are G1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        continuity: Option<Continuity>,
         /// What to do when the radius is too large for the geometry around the edges.
         #[serde(default, skip_serializing_if = "FilletFit::is_exact")]
         fit: FilletFit,
@@ -4890,9 +4905,12 @@ pub enum FeatureKind {
         trim: FilletTrim,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         extend: bool,
-        /// The round's cross-section: circular (the default), by chord, or curvature-continuous.
+        /// The sizing method and legacy curvature-continuous section.
         #[serde(default, skip_serializing_if = "SurfaceFilletType::is_default")]
         section: SurfaceFilletType,
+        /// The section's contact order. Without a choice the legacy curvature type is G2 and the other types are G1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        continuity: Option<Continuity>,
         /// Where `a` and `b` keep their points (#37978): set, each in the frame of the body it lies
         /// on; unset, as designs saved before it keep them, in the frame of the feature's component,
         /// and both are read in the first surface's frame, as those designs were built.
@@ -5491,6 +5509,26 @@ pub enum ExtendTo {
     EachOther,
 }
 
+/// Where a variable fillet passes through a radius. A bare number is the original
+/// fraction from the start end, so older designs need no translation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum FilletPosition {
+    Fraction(f64),
+    Distance {
+        #[walk(length = "Distance from start")]
+        distance: Expr,
+    },
+    Point {
+        construct_point: FeatureId,
+    },
+}
+
+/// A position and its radius, saved as a pair. The feature walk visits both the
+/// position's input (a distance or point reference) and the radius.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct FilletMid(pub FilletPosition, #[walk(length = "Mid radius")] pub Expr);
+
 /// How a fillet's size is given.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -5516,7 +5554,7 @@ pub enum FilletStyle {
     /// `radius` sets the equivalent circular setback.
     Curvature,
     /// `radius` at the end of each edge nearest `start`, `radius2` at the other; `mid` radii at
-    /// positions between (0 to 1 from the start end); straight between them, or `smooth`.
+    /// fractions, distances from the start, or projected construction points; straight between them, or `smooth`.
     /// With the fillet's `tangent_chain`, "each edge" is each picked edge's tangent chain when
     /// it has two ends: the radius runs along the whole chain in one round.
     Variable {
@@ -5524,8 +5562,7 @@ pub enum FilletStyle {
         radius2: Expr,
         start: Position,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        #[walk(length = "Mid radius")]
-        mid: Vec<(f64, Expr)>,
+        mid: Vec<FilletMid>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         smooth: bool,
     },
@@ -7537,7 +7574,7 @@ pub struct SheetWalls {
     pub unsure: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::OmissibleFields)]
 pub struct Feature {
     pub id: u64,
     pub name: String,
@@ -7733,8 +7770,29 @@ pub struct Feature {
     /// of the first of them (`frame_source`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_frame: Option<crate::Mat>,
-    #[serde(flatten)]
+    #[serde(flatten, deserialize_with = "read_feature_kind")]
     pub kind: FeatureKind,
+}
+
+/// Native designs and timeline edits both read a whole feature. Wait until
+/// its sizing method is known before dropping an explicit tangent default.
+fn read_feature_kind<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<FeatureKind, D::Error> {
+    let mut kind = FeatureKind::deserialize(d)?;
+    let (continuity, curvature) = match &mut kind {
+        FeatureKind::Fillet { style: FilletStyle::FullRound, continuity: Some(_), .. } => {
+            return Err(serde::de::Error::custom("a full round is always tangent. Omit `continuity`"));
+        }
+        FeatureKind::Fillet { style, continuity, .. } => (continuity, matches!(style, FilletStyle::Curvature)),
+        FeatureKind::SurfaceFillet { section, continuity, .. } => (continuity, matches!(section, SurfaceFilletType::Curvature)),
+        _ => return Ok(kind),
+    };
+    if *continuity == Some(Continuity::G1) {
+        if curvature {
+            return Err(serde::de::Error::custom("type curvature needs at least G2 continuity"));
+        }
+        *continuity = None;
+    }
+    Ok(kind)
 }
 
 /// Record `name` as the request in `slot` of `requests`; an empty name clears it.

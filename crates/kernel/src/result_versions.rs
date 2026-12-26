@@ -303,6 +303,22 @@ mod tests {
         assert_eq!(tag(take_used()), vec![("sketch", version(Family::Sketch))]);
     }
 
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn smooth_fillets_mark_the_blend_family() {
+        use solidcraft_kernel_api::record::Vec3;
+        let b = crate::box_solid(Vec3::new(0., 0., 0.), Vec3::new(10., 10., 10.)).unwrap();
+        let edges = [Vec3::new(5., 0., 10.)];
+        let law = crate::RadiusSpline::of_points(&[(0., 1.), (1., 2.)], false).unwrap();
+        let _ = take_used();
+        crate::fillet_smooth(&b, &edges, &[1.], false, crate::Continuity::G3).unwrap();
+        assert!(take_used().has(Family::Blend));
+        crate::fillet_smooth_distances(&b, &edges, [1., 2.], false, crate::Continuity::G4).unwrap();
+        assert!(take_used().has(Family::Blend));
+        crate::fillet_smooth_law(&b, &edges, Vec3::new(0., 0., 10.), &law, crate::Continuity::G2).unwrap();
+        assert!(take_used().has(Family::Blend));
+    }
+
     /// A surface extension is numbered with the offset family: a change to what it makes adds an
     /// `offset-` file to `result_versions/pending/`.
     #[cfg(feature = "solidcore")]

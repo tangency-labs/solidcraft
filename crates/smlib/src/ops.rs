@@ -31,6 +31,21 @@ impl BooleanOp {
     }
 }
 
+/// Cross-section of a variable fillet with a specified contact order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LawSection {
+    /// A tangent circular section perpendicular to the seam at each station.
+    SquareToEdge,
+    /// Sections matching the two faces through the requested order.
+    Smooth(crate::SmoothOrder),
+}
+
+impl From<crate::SmoothOrder> for LawSection {
+    fn from(order: crate::SmoothOrder) -> Self {
+        Self::Smooth(order)
+    }
+}
+
 /// What [`Brep::blend`] makes of each selected edge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Blend {
@@ -39,6 +54,10 @@ pub enum Blend {
     /// A curvature-continuous (G2) cross-section between the contact lines of the round of
     /// that radius.
     Curvature,
+    /// The round's contact lines with the specified continuity at both supports.
+    SmoothRadius(crate::SmoothOrder),
+    /// A fixed chord with the specified continuity at both supports.
+    SmoothChord(crate::SmoothOrder),
     /// A circular cross-section of constant width from contact line to contact line: the size
     /// is that width.
     Chord,
@@ -51,7 +70,12 @@ impl Blend {
     pub fn word(self) -> &'static str {
         match self {
             Blend::Round => "round",
-            Blend::Curvature => "curvature",
+            Blend::Curvature | Blend::SmoothRadius(crate::SmoothOrder::G2) => "curvature",
+            Blend::SmoothRadius(crate::SmoothOrder::G3) => "radius_g3",
+            Blend::SmoothRadius(crate::SmoothOrder::G4) => "radius_g4",
+            Blend::SmoothChord(crate::SmoothOrder::G2) => "chord_g2",
+            Blend::SmoothChord(crate::SmoothOrder::G3) => "chord_g3",
+            Blend::SmoothChord(crate::SmoothOrder::G4) => "chord_g4",
             Blend::Chord => "chord",
             Blend::Chamfer => "chamfer",
         }
@@ -870,12 +894,56 @@ impl Brep {
         r
     }
 
+    /// Round a picked edge or an open chain with a smooth section along the radius law.
+    pub fn fillet_smooth_law(
+        &self,
+        indices: Option<&[usize]>,
+        points: &[[f64; 3]],
+        tolerance: f64,
+        start: [f64; 3],
+        degree: usize,
+        knots: &[f64],
+        radii: &[f64],
+        section: impl Into<LawSection>,
+    ) -> Result<Brep> {
+        let section = section.into();
+        let order = match section {
+            LawSection::SquareToEdge => 1,
+            LawSection::Smooth(g) => g as u32,
+        };
+        let r = core::blend::fillet_smooth_law(self.core(), indices, points, tolerance, start, degree, knots, radii, section).map(Brep::made_core);
+        trace::made("fillet_smooth_law", &[self], &r, || {
+            let edges = indices.map_or_else(|| trace::picks(self, PickKind::Edge, points, tolerance), traced_edge_indices);
+            json!({"edges": edges, "start": start, "degree": degree, "knots": knots, "radii": radii, "order": order})
+        });
+        r
+    }
+
+    /// Use the given face setbacks for the contacts of a smooth section.
+    pub fn fillet_smooth_distances(
+        &self,
+        edges: &[[f64; 3]],
+        tolerance: f64,
+        distances: [f64; 2],
+        flip: bool,
+        order: crate::SmoothOrder,
+    ) -> Result<Brep> {
+        let r = core::blend::fillet_two_distances(self.core(), edges, tolerance, distances, flip, Some(order)).map(Brep::made_core);
+        trace::made(
+            "fillet_smooth_distances",
+            &[self],
+            &r,
+            || json!({"edges": trace::picks(self, PickKind::Edge, edges, tolerance), "distances": distances, "flip": flip, "order": order as u32}),
+        );
+        r
+    }
+
     /// Round the nearest edges with a tangent conic between two face setbacks.
     pub fn fillet_two_distances(&self, edges: &[[f64; 3]], tolerance: f64, distances: [f64; 2], flip: bool) -> Result<Brep> {
         if edges.is_empty() || edges.len() > MAX_POINTS {
             return Err(Error::Argument);
         }
-        let r = core::blend::fillet_two_distances(self.core(), edges, tolerance, distances, flip).map(Brep::made_core);
+        let r = core::blend::fillet_two_distances(self.core(), edges, tolerance, distances, flip, None).map(Brep::made_core);
         trace::made(
             "fillet_two_distances",
             &[self],

@@ -984,6 +984,27 @@ fn inserting_variable_fillet_control_preserves_parameters_at_existing_positions(
 }
 
 #[test]
+fn reordering_variable_fillet_positions_keeps_distance_and_radius_names() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30}));
+    run(&mut s, "construct.point.vertex", json!({"point": {"point": [10, 15, 30]}, "name": "Mark"}));
+    let mark = s.doc.find_feature("Mark").unwrap().id.to_string();
+    let mut params = json!({
+        "edges": [[10, 10, 30]], "radius": 2, "radius2": 2, "type": "variable", "start": [10, 0, 30],
+        "mid": [[{"distance": "5 mm"}, 3], [{"construct_point": "Mark"}, 4]], "name": "Round"
+    });
+    run(&mut s, "solid.fillet", params.clone());
+    let names = s.doc.find_feature("Round").unwrap().param_names.clone();
+    assert_eq!(names.len(), 5);
+    params["mid"] = json!([[{"construct_point": mark}, 4], [0.1, 2.5], [{"distance": "5 mm"}, 3]]);
+    run(&mut s, "timeline.redefine", json!({"feature": "Round", "command": "solid.fillet", "params": params}));
+    let edited = &s.doc.find_feature("Round").unwrap().param_names;
+    assert_eq!(edited[2], names[4]);
+    assert!(!names.contains(&edited[3]));
+    assert_eq!(edited[4..], names[2..4]);
+}
+
+#[test]
 fn timeline_folders_are_command_backed_saved_undoable_and_follow_feature_ids() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "Base"}));

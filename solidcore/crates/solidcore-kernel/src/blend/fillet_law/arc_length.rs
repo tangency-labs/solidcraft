@@ -520,6 +520,27 @@ impl FilletLaw {
                 ends[0].max(ends[1]).min(1.0 + run_on),
             )
         };
+        // A smooth radius station can still have different second derivatives
+        // on its two sides. A single quintic fitted across it can exhaust the
+        // halving budget and leave the law on the curve's native parameter.
+        // Split at the inverse images of the law's knots, including the run-on.
+        let mut stations = Vec::new();
+        if let (true, FilletLawKind::BSpline { law_curve, .. }) = (self.split_stations, &self.kind)
+        {
+            let (knots, _) = law_curve.knots(None)?;
+            let domain = law_curve.natural_interval();
+            for knot in knots {
+                if knot <= domain.min() || knot >= domain.max() {
+                    continue;
+                }
+                let u = t_of((knot - self.edge_map.min()) / self.edge_map.length());
+                let share = share_of(map.inverse(u));
+                if (lo..=hi).contains(&share) {
+                    cuts.push(share);
+                    stations.push((share, knot, law_curve));
+                }
+            }
+        }
         cuts.extend([lo, 0.0, 1.0, hi]);
         cuts.retain(|x| x.is_finite() && (lo..=hi).contains(x));
         cuts.sort_by(f64::total_cmp);
@@ -531,7 +552,23 @@ impl FilletLaw {
             let t_side = if reverse { !from_left } else { from_left };
             let [u, du, ddu] = map.values_side(t, t_side);
             // (the law's flag, as the curve's, picks the span above a knot when set)
-            let [r, ru, ruu] = law.evaluate_side(u, interval, reverse, !from_left)?;
+            // Evaluate at the original knot exactly. Rounding through the
+            // inverse map and back can put both evaluations on the same side.
+            let station = stations
+                .binary_search_by(|(s, _, _)| s.total_cmp(&share))
+                .ok()
+                .and_then(|i| stations.get(i));
+            let [r, ru, ruu] = if let Some(&(_, knot, law_curve)) = station {
+                super::law_values(
+                    law_curve,
+                    knot,
+                    length / self.edge_map.length(),
+                    reverse,
+                    !from_left,
+                )?
+            } else {
+                law.evaluate_side(u, interval, reverse, !from_left)?
+            };
             let (rt, rtt) = (ru * du, ruu * du * du + ru * ddu);
             let slopes = Slopes {
                 ds: rt * sign * length,
@@ -596,6 +633,7 @@ impl FilletLaw {
             edge_arc_length: self.edge_arc_length,
             extended: self.extended.clone(),
             section: self.section,
+            split_stations: self.split_stations,
             run_on: self.run_on,
             keeps_parameter: false,
             short_proof: self.short_proof,
@@ -927,6 +965,57 @@ mod tests {
                 assert!(
                     (dr - fd).abs() < 1e-6 * (1.0 + fd.abs()),
                     "{reverse} {t}: {dr} {fd}"
+                );
+            }
+        }
+    }
+
+    // A C1 radius law of two quadratic pieces, with a maximum at 0.2 radians
+    // along a quarter circle. Its second derivatives differ at the station.
+    #[test]
+    fn a_smooth_radius_station_runs_with_the_angle_in_both_directions() {
+        use crate::curve::arc::ArcDefinition;
+        use crate::curve::ellipse::Ellipse;
+        use std::f64::consts::FRAC_PI_2;
+
+        let k = Kernel::default();
+        let arc = ArcDefinition {
+            centre: Point3::new(0.0, 0.0, 0.0),
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            reference: Vec3::new(1.0, 0.0, 0.0),
+            radius: 10.0,
+            start: 0.0,
+            end: FRAC_PI_2,
+        };
+        let curve = Curve::from(Ellipse::arc(&k, &arc).unwrap());
+        let ivl = curve.natural_interval();
+        let peak = 0.2 / FRAC_PI_2;
+        let law = FilletLaw::of_radii(
+            2,
+            &[0.0, 0.0, 0.0, peak, 1.0, 1.0, 1.0],
+            &[1.0, 3.5, 3.5, 1.5],
+            false,
+        )
+        .unwrap();
+        for reverse in [false, true] {
+            let mut along = law
+                .along_arc_length(&k, &curve, &ivl, reverse, 0.5)
+                .unwrap()
+                .unwrap();
+            for i in 0..=100 {
+                let t = ivl.evaluate(f64::from(i) / 100.0);
+                let p = curve.evaluate_point(&k, t).unwrap();
+                let angle = crate::math::det::atan2(p.y, p.x) / FRAC_PI_2;
+                let u = if reverse { 1.0 - angle } else { angle };
+                let expected = if u < peak {
+                    3.5 - 2.5 * crate::math::det::powi(1.0 - u / peak, 2)
+                } else {
+                    3.5 - 2.0 * crate::math::det::powi((u - peak) / (1.0 - peak), 2)
+                };
+                let [r, _, _] = along.evaluate(t, &ivl, reverse).unwrap();
+                assert!(
+                    (r - expected).abs() < 1e-10,
+                    "{reverse} {t}: {r} vs {expected}"
                 );
             }
         }
