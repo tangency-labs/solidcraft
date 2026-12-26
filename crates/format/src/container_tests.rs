@@ -47,6 +47,25 @@ fn budgets_are_kept_when_writing() {
     assert!(!writer.room(1, 0, 1 << 20), "no room for an entry past the limit");
 }
 
+/// A part that holds more bytes packed once more counts as those bytes on both sides: the writer
+/// leaves the other parts only the room the reader has for them.
+#[test]
+fn a_part_packed_once_more_counts_unpacked() {
+    let limit = (LIMITS.max_expanded)();
+    let mut writer = Writer::new(LIMITS);
+    writer.part("bodies.big", &[0; 1000], false).unwrap();
+    writer.count_unpacked(1000, 500);
+    assert_eq!(writer.expanded_space(1), limit - 1000, "never less than it is stored");
+    writer.count_unpacked(1000, limit - 24);
+    assert_eq!(writer.expanded_space(1), 24);
+    writer.part("rest.json", &[0; 24], false).unwrap();
+    let bytes = writer.finish().unwrap();
+    let reader = Reader::new(Cursor::new(bytes), LIMITS).unwrap();
+    assert!(reader.has_room_unpacked(1000, limit - 24));
+    assert!(!reader.has_room_unpacked(1000, limit - 23));
+    assert!(!reader.has_room_unpacked(1000, usize::MAX));
+}
+
 /// A name that is not UTF-8 is read as code page 437. Looking up such names, or names the
 /// container lacks, takes no longer for the other parts it holds: with a search through all of
 /// them for each, this took minutes.

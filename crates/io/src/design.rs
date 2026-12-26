@@ -323,6 +323,13 @@ impl PackageWriter {
             Ok(self.0.part(name, bytes, true)?)
         }
     }
+    /// [`Self::model_part`] for the packed bodies ([`repeats::pack`]), counted as long as they are
+    /// unpacked, so the parts after them leave the reader room to unpack them.
+    fn model_bodies(&mut self, name: &str, packed: &[u8]) -> Result<()> {
+        self.model_part(name, packed)?;
+        self.0.count_unpacked(packed.len(), repeats::unpacked_length(packed).unwrap_or(packed.len()));
+        Ok(())
+    }
     fn finish(self) -> Result<Vec<u8>> {
         Ok(self.0.finish()?)
     }
@@ -694,7 +701,7 @@ fn write_container(
         // Deflated whatever the policy: the encoded bodies shrink about fourfold to tenfold, faster
         // than the extra bytes would be written and read.
         writer.model_part(manifest_entry, &manifest)?;
-        writer.model_part(payload_entry, &data)?;
+        writer.model_bodies(payload_entry, &data)?;
     }
     if let Some((manifest, data)) = preview.and_then(|p| encode_preview(p, &metadata).ok())
         && writer.room(2, manifest.len().saturating_add(data.len()), budget)
@@ -5780,6 +5787,36 @@ mod tests {
             assert!(read_design_geometry(&bytes).is_none(), "{wrong}");
             assert_eq!(crate::read_design(&bytes).unwrap().to_json(), doc.to_json());
         }
+    }
+
+    /// The bodies of a cache count against the expanded budget of the whole file as large as they
+    /// are unpacked, as the writer counts them: the ZIP directory only knows them packed.
+    #[test]
+    fn a_model_cache_counts_unpacked_against_the_whole_files_budget() {
+        let doc = document();
+        let bytes = write_design_container_with_cache(&doc, DesignCompression::Fast, None, Some(&native_geometry())).unwrap();
+        let mut entries = parts(&bytes);
+        let mut manifest: Value = serde_json::from_slice(&entries["cache/model.json"]).unwrap();
+        let bodies = vec![7; 100_000];
+        let packed = repeats::pack(&bodies);
+        let more = (bodies.len() - packed.len()) as u64;
+        assert!(more > 0);
+        manifest["unpacked"] = json!(bodies.len());
+        manifest["payload"] = json!(digest(&packed));
+        entries.insert("cache/model.json".into(), serde_json::to_vec(&manifest).unwrap());
+        entries.insert("cache/bodies.bin".into(), packed);
+        let bytes = package(&entries);
+        let mut reader = PackageReader::new(Cursor::new(&bytes)).unwrap();
+        assert_eq!(reader.expanded, entries.values().map(|part| part.len() as u64).sum::<u64>());
+        let (payload, unpacked) = (&manifest["payload"], &manifest["unpacked"]);
+        reader.expanded = max_expanded() as u64 - more;
+        assert_eq!(native_cache::read_bodies(&mut reader, payload, unpacked).unwrap(), bodies);
+        reader.expanded += 1;
+        assert!(native_cache::read_bodies(&mut reader, payload, unpacked).is_err());
+        let mut writer = PackageWriter::new();
+        let before = writer.expanded_space(1);
+        writer.model_bodies("cache/bodies.bin", &entries["cache/bodies.bin"]).unwrap();
+        assert_eq!(before - writer.expanded_space(1), bodies.len(), "a preview gets the room that is left");
     }
 
     #[test]

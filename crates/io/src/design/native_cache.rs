@@ -1178,7 +1178,7 @@ pub(super) fn read_manifest<R: Read + Seek>(reader: &mut PackageReader<R>, docum
 /// The bytes of a cache's bodies, from `reader`'s payload: `payload` and `unpacked` are the
 /// manifest's fields, the digest of the entry and how long the bodies are unpacked. Without the
 /// latter they are not packed ([`UNPACKED_FORMAT`]).
-fn read_bodies<R: Read + Seek>(reader: &mut PackageReader<R>, payload: &Value, unpacked: &Value) -> Result<Vec<u8>> {
+pub(super) fn read_bodies<R: Read + Seek>(reader: &mut PackageReader<R>, payload: &Value, unpacked: &Value) -> Result<Vec<u8>> {
     let data = reader.limited_part(PAYLOAD, max_design())?;
     if payload.as_str() != Some(digest(&data).as_str()) {
         return Err(invalid("model cache payload key"));
@@ -1186,7 +1186,8 @@ fn read_bodies<R: Read + Seek>(reader: &mut PackageReader<R>, payload: &Value, u
     if unpacked.is_null() {
         return Ok(data);
     }
-    let length = unpacked.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|n| *n <= max_design());
+    // The ZIP directory counts the bodies as they are packed: count them unpacked before that.
+    let length = unpacked.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|n| *n <= max_design() && reader.has_room_unpacked(data.len(), *n));
     length.and_then(|length| repeats::unpack(&data, length)).ok_or_else(|| invalid("packed model cache bodies"))
 }
 

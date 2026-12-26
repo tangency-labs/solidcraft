@@ -127,8 +127,25 @@ pub(super) fn unpack(packed: &[u8], length: usize) -> Option<Vec<u8>> {
             left -= step;
         }
     }
+    // Checked before it is appended, so the data never grows past what was reserved.
+    if plain.len() != length.checked_sub(data.len())? {
+        return None;
+    }
     data.extend_from_slice(plain);
-    (data.len() == length).then_some(data)
+    Some(data)
+}
+
+/// How long the data [`pack`] made `packed` of is, without unpacking it; `None` where `packed` is no
+/// packed form.
+pub(super) fn unpacked_length(packed: &[u8]) -> Option<usize> {
+    let (head, rest) = packed.split_first_chunk::<8>()?;
+    let (mut copies, plain) = rest.split_at_checked(usize::try_from(u64::from_le_bytes(*head)).ok()?)?;
+    let mut length = plain.len();
+    while !copies.is_empty() {
+        let (_, count, _) = (take(&mut copies)?, take(&mut copies)?, take(&mut copies)?);
+        length = length.checked_add(count)?;
+    }
+    Some(length)
 }
 
 /// How many bytes are the same from `a` and from `b` on, `a < b`.
@@ -187,6 +204,7 @@ mod tests {
     fn round(data: &[u8]) -> usize {
         let packed = pack(data);
         assert_eq!(unpack(&packed, data.len()).as_deref(), Some(data));
+        assert_eq!(unpacked_length(&packed), Some(data.len()));
         packed.len()
     }
 
@@ -249,6 +267,9 @@ mod tests {
         assert!(unpack(&with(&[1, 4, 0], b"x"), 5).is_none());
         assert!(unpack(&with(&[1, 0, 1], b"x"), 1).is_none());
         assert!(unpack(&with(&[0xff; 32], b"x"), 5).is_none());
+        // A copy that fills the length, with bytes left over after it.
+        assert!(unpack(&with(&[1, 3, 1], b"xy"), 4).is_none());
+        assert_eq!(unpack(&with(&[1, 3, 1], b"x"), 4).as_deref(), Some(&b"xxxx"[..]));
         // A copy that runs on into what it writes.
         assert_eq!(unpack(&with(&[2, 5, 2], b"xyz"), 8).as_deref(), Some(&b"xyxyxyxz"[..]));
     }
