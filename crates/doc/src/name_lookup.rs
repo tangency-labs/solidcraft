@@ -1119,17 +1119,8 @@ pub(crate) fn recover_split_edge(b: &ModelBody, name: &str, near: Vec3) -> Optio
     if strip_edge_number(name).len() != name.len() {
         return None;
     }
-    let faces = naming::names(b);
     let topology = b.body.topology();
-    // The B-rep's edges between the name's faces, each face answering exactly (see [`exactly`]).
-    let read = WantedEdge::read(name);
-    let mut cands: Vec<usize> = Vec::new();
-    for i in 0..topology.edge_count() {
-        let Some([p, q]) = topology.edge_face_pair(i) else { continue };
-        if read.matches(&faces, p as usize, q as usize).is_some_and(exactly) {
-            cands.push(i);
-        }
-    }
+    let cands = edges_between(b, name);
     let reach = pick_reach(b);
     let on_curve = |i: usize| solidcraft_kernel::edge_distance(&b.body, i, near).ok().flatten().is_some_and(|d| d <= reach);
     // Exact face names identify the complete chain even when a parameter edit moves it
@@ -1193,6 +1184,39 @@ pub(crate) fn recover_split_edge(b: &ModelBody, name: &str, near: Vec3) -> Optio
         hits.push(EdgeHit { edge: i, point, verified: false, on_point });
     }
     Some(hits)
+}
+
+/// The B-rep edges that lie between the faces an edge name gives, each face answering exactly: the
+/// edge itself, or the pieces it is in now, joined or not. None for a mesh, a numbered name (it
+/// already names one of several edges) or a name no edge answers.
+pub(crate) fn edges_between(b: &ModelBody, name: &str) -> Vec<usize> {
+    if b.body.is_mesh() || strip_edge_number(name).len() != name.len() {
+        return Vec::new();
+    }
+    let faces = naming::names(b);
+    let topology = b.body.topology();
+    let read = WantedEdge::read(name);
+    (0..topology.edge_count())
+        .filter(|&i| topology.edge_face_pair(i).is_some_and(|[p, q]| read.matches(&faces, p as usize, q as usize).is_some_and(exactly)))
+        .collect()
+}
+
+/// As [`edges_between`], where a face the name gives may also be one that face was merged into
+/// (see [`crate::history_names::merged_from`]).
+pub(crate) fn edges_between_merged(b: &ModelBody, name: &str) -> Vec<usize> {
+    if b.body.is_mesh() || strip_edge_number(name).len() != name.len() {
+        return Vec::new();
+    }
+    let parts = split_top_level_bars(name);
+    let [x, y] = parts.as_slice() else { return Vec::new() };
+    let faces = naming::names(b);
+    let answers = |f: u32, n: &str| {
+        crate::history_names::matches(&faces, f as usize, n).is_some_and(exactly) || crate::history_names::merged_from(&faces, f as usize, n)
+    };
+    let topology = b.body.topology();
+    (0..topology.edge_count())
+        .filter(|&i| topology.edge_face_pair(i).is_some_and(|[p, q]| (answers(p, x) && answers(q, y)) || (answers(q, x) && answers(p, y))))
+        .collect()
 }
 
 /// Where a stored vertex name was found.
