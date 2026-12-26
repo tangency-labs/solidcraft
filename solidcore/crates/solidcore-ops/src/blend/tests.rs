@@ -572,7 +572,7 @@ fn an_edge_left_on_a_crease_is_seen_and_a_rounded_one_is_not() {
 
 /// A refused blend's second try ([`or_with_trace_ends_closed`], #38700) that starts at all: the
 /// first is refused with a trace left short.
-fn left_short_then<T>(refusal: Error, second: impl Fn() -> Result<T>) -> (Result<T>, usize) {
+fn left_short_then<T>(refusal: &Error, second: impl Fn() -> Result<T>) -> (Result<T>, usize) {
     let tries = std::cell::Cell::new(0);
     let made = or_with_trace_ends_closed(|| {
         tries.set(tries.get() + 1);
@@ -592,9 +592,9 @@ fn a_second_try_comes_only_after_a_refusal_it_can_cure() {
         Error::NotSolid,
         Error::NotSolidBecause(crate::SolidTest::Invalid),
     ] {
-        assert!(matches!(left_short_then(refusal, || Ok(7)), (Ok(7), 2)));
+        assert!(matches!(left_short_then(&refusal, || Ok(7)), (Ok(7), 2)));
     }
-    let (made, tries) = left_short_then(Error::NoRoom, || Ok(7));
+    let (made, tries) = left_short_then(&Error::NoRoom, || Ok(7));
     assert!(matches!(made, Err(Error::NoRoom)) && tries == 1);
 }
 
@@ -609,14 +609,14 @@ fn a_second_try_ends_with_its_work_or_a_cancellation() {
         }
         Err::<(), _>(Error::Cancelled)
     };
-    let (made, _) = left_short_then(Error::NotSolid, until_stopped);
+    let (made, _) = left_short_then(&Error::NotSolid, until_stopped);
     assert!(matches!(made, Err(Error::NotSolid)), "{made:?}");
     assert_eq!(checks.get(), CLOSED_TRY_POLLS);
 
     checks.set(0);
     let caller = crate::cancel::CancelToken::new();
     let (made, _) = crate::cancel::within(&caller, || {
-        left_short_then(Error::NotSolid, || {
+        left_short_then(&Error::NotSolid, || {
             caller.cancel();
             until_stopped()
         })
@@ -640,7 +640,7 @@ fn a_second_try_starts_no_other_retry() {
             })
         })
     };
-    let (made, tries) = left_short_then(Error::NotSolid, blend);
+    let (made, tries) = left_short_then(&Error::NotSolid, blend);
     assert!(matches!(made, Err(Error::NotSolid)) && tries == 2);
     assert_eq!(runs.get(), 2, "at the tolerance and at the looser one");
 }
