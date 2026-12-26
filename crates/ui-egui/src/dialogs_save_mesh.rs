@@ -232,8 +232,14 @@ impl SlicerMenu {
         // when it is exactly one: with several, nothing says which was meant, and another is not
         // picked in its place (the choice then starts from the first, as when nothing was remembered).
         // Every found install counts, the one listed as the user's own included.
+        // A slicer remembered by its desktop entry's id from before SolidCraft knew it
+        // (`desktop-snapmakerorca`) is that slicer now, on the same terms.
         let base = key.split('#').next().unwrap_or(key);
-        let mut same = self.detected.iter().filter(|s| s.base_id() == base);
+        let known_as = |s: &slicers::Slicer| {
+            let t = s.target();
+            s.base_id() == base || (!t.id.is_empty() && slicers::desktop_id(t.name) == key)
+        };
+        let mut same = self.detected.iter().filter(|s| known_as(s));
         match (same.next(), same.next()) {
             (Some(only), None) => {
                 let twin = self.custom.iter().find(|(_, c)| c.command == only.command);
@@ -561,7 +567,11 @@ fn preselect_format(k: &mut SaveMesh, entries: &[Entry], remembered: &BTreeMap<S
         return;
     }
     let target = entries.iter().find(|e| e.key == k.slicer).map(|e| e.slicer.target());
-    let last = remembered.get(&k.slicer).map(String::as_str);
+    // Else the one remembered under its desktop entry's id from before SolidCraft knew it.
+    let last = remembered
+        .get(&k.slicer)
+        .or_else(|| target.filter(|t| !t.id.is_empty()).and_then(|t| remembered.get(&slicers::desktop_id(t.name))))
+        .map(String::as_str);
     k.send_format = first_format(last, target.map_or("3mf", |t| t.default_format), &offered_formats(target));
 }
 
@@ -1883,7 +1893,17 @@ mod tests {
         // And after an upgrade, the id is the same and is found.
         assert_eq!(menu(vec![prusa("prusa#appimage-1f")]).key_for("prusa#appimage-1f").as_deref(), Some("prusa#appimage-1f"));
         // A different slicer is never picked for it.
-        assert_eq!(menu(vec![orca]).key_for("prusa#x"), None);
+        assert_eq!(menu(vec![orca.clone()]).key_for("prusa#x"), None);
+        // Remembered by its desktop entry's id before SolidCraft knew it: that slicer now.
+        let snapmaker = slicers::Slicer {
+            id: "snapmaker".into(),
+            name: "Snapmaker Orca".into(),
+            command: vec!["snapmaker-orca".into()],
+            icon: None,
+            prusa_major: None,
+        };
+        assert_eq!(menu(vec![orca.clone(), snapmaker]).key_for("desktop-snapmakerorca").as_deref(), Some("snapmaker"));
+        assert_eq!(menu(vec![orca]).key_for("desktop-snapmakerorca"), None);
     }
 
     /// A program added by hand beside found installs that detection labelled (Linux and Windows
@@ -2378,6 +2398,7 @@ mod tests {
     /// no longer takes is not used, and EasyPrint keeps 3MF.
     #[test]
     fn preselect_format_takes_the_format_each_slicer_was_last_sent() {
+        let snapmaker_entries = entries(&["snapmaker"]);
         let entries = entries(&["orca", "bambu", "cura"]);
         let remembered: BTreeMap<String, String> =
             [("orca", "step"), ("cura", "step"), (EASYPRINT, "stl")].map(|(a, b)| (a.to_string(), b.to_string())).into();
@@ -2393,6 +2414,11 @@ mod tests {
         k.slicer = EASYPRINT.into();
         preselect_format(&mut k, &entries, &remembered);
         assert_eq!(k.send_format, "3mf");
+        // Sent to while it was a desktop entry SolidCraft did not know: that format still.
+        let remembered: BTreeMap<String, String> = [("desktop-snapmakerorca".to_string(), "stl".to_string())].into();
+        let mut k = sending("snapmaker");
+        preselect_format(&mut k, &snapmaker_entries, &remembered);
+        assert_eq!(k.send_format, "stl");
     }
 
     /// An organization's MeshExportFormat is the format sent to each slicer that takes it, over the
@@ -2416,7 +2442,7 @@ mod tests {
             let e = entries(&[id]);
             offered_formats(e.first().map(|e| e.slicer.target())).into_iter().map(|f| f.1).collect::<Vec<_>>()
         };
-        for id in ["orca", "bambu", "prusa", "superslicer", "qidi"] {
+        for id in ["orca", "bambu", "prusa", "superslicer", "qidi", "snapmaker"] {
             assert_eq!(names(id), ["stl", "3mf", "3mf-tagged", "step"], "{id}");
         }
         assert_eq!(names("cura"), ["stl", "3mf", "3mf-tagged"]);
