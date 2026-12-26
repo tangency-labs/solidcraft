@@ -121,7 +121,11 @@ impl BodyEdges {
             let Some(level) = read.matches(&self.faces, *fa, *fb) else { continue };
             keep_best(&mut best, level, i);
         }
-        let (level, cands) = best?;
+        let Some((level, cands)) = best else {
+            // A numbered name needs the reference's point, which there is none of here.
+            let unnumbered = wanted.len() == name.len();
+            return unnumbered.then(|| edge_by_former_faces(&self.faces, &self.mesh.edge_faces, wanted)).flatten().map(EdgeMatch::Edge);
+        };
         let one = match cands.as_slice() {
             [i] if level >= Match::Piece => Some(*i),
             _ => None,
@@ -191,6 +195,12 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
         if let Some(hit) = recover_numbered_sphere_edge(b, &faces, wanted, near) {
             return hit;
         }
+        if let Some(i) = edge_by_former_faces(&faces, lookup.faces(), wanted) {
+            let on = on_edge(i)?;
+            if on || !numbered {
+                return exact(i, on);
+            }
+        }
         if loose {
             return resuffixed_edge(b, lookup.faces(), &faces, wanted, near, !numbered)
                 .map(resuffixed)
@@ -217,6 +227,33 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
             .or_else(|| numbered.then(|| retied_piece(b, &faces, &edges.names, &cands, wanted, near)).flatten().map(|i| Ok(at_pick(i))))
             .unwrap_or_else(|| Err(format!("edge `{name}` is no longer one edge"))),
     }
+}
+
+/// The one edge builds before named `wanted` (without its number), where a face it separates had
+/// a name another face has now ([`crate::history_names::Names`] keeps it for edge names only):
+/// the two names together still say which edge it was, when exactly one edge's faces had them.
+/// Asked only where no edge's faces answer to the name today.
+fn edge_by_former_faces(faces: &Names, edge_faces: &[Vec<u32>], wanted: &str) -> Option<usize> {
+    if faces.info.iter().all(|i| i.edge_former.is_none()) {
+        return None;
+    }
+    // A face's name as builds before gave it.
+    let then = |f: u32| {
+        let f = f as usize;
+        let info = faces.info.get(f)?;
+        info.edge_former.as_deref().or(info.former.as_deref()).or_else(|| faces.faces.get(f).map(String::as_str))
+    };
+    let lost = |f: u32| faces.info.get(f as usize).is_some_and(|i| i.edge_former.is_some());
+    let mut hits = edge_faces.iter().enumerate().filter(|(_, fs)| {
+        let [a, b] = fs.as_slice() else { return false };
+        let (true, Some(x), Some(y)) = (lost(*a) || lost(*b), then(*a), then(*b)) else { return false };
+        wanted.match_indices('|').any(|(k, _)| {
+            let (Some(p), Some(q)) = (wanted.get(..k), wanted.get(k + 1..)) else { return false };
+            (p, q) == (x, y) || (p, q) == (y, x)
+        })
+    });
+    let (i, _) = hits.next()?;
+    hits.next().is_none().then_some(i)
 }
 
 /// The piece a numbered edge name (`~k`) meant when its number finds no edge, but several edges
@@ -3817,7 +3854,11 @@ fn split_face_pieces(st: &ModelState, name: &str) -> Option<(usize, Vec<usize>)>
 /// then follows the face to whatever pieces an edit leaves (`whole_split_face_points`), where a
 /// pattern whose count changes leaves some pieces gone and renames others (#29170). A face whose
 /// pieces lie on several bodies, or that the list picks only some pieces of, keeps its piece names.
+/// So does every face of a list that [`names_one_piece`].
 pub(crate) fn name_whole_split_faces(st: &ModelState, names: &mut [String]) {
+    if names_one_piece(st, names) {
+        return;
+    }
     let picked: std::collections::BTreeSet<&str> = names.iter().map(String::as_str).collect();
     let stems: std::collections::BTreeSet<String> =
         picked.iter().map(|n| split_face_own_name(n)).filter(|stem| !stem.is_empty() && !picked.contains(stem.as_str())).collect();
@@ -3836,6 +3877,19 @@ pub(crate) fn name_whole_split_faces(st: &ModelState, names: &mut [String]) {
             name.clone_from(stem);
         }
     }
+}
+
+/// Whether `names`, the names of a face list, hold a split face's own name for one of its pieces
+/// and leave another piece out. A piece keeps that name when nothing round it tells it apart (the
+/// face inside a ring groove of one round surface), and it then must not stand for every piece.
+pub(crate) fn names_one_piece(st: &ModelState, names: &[String]) -> bool {
+    names.iter().any(|name| {
+        let Some((bi, pieces)) = split_face_pieces(st, name) else { return false };
+        let Some(b) = st.bodies.get(bi) else { return false };
+        let own = naming::face_names(b);
+        let pieces: Vec<&String> = pieces.iter().filter_map(|&f| own.get(f)).collect();
+        pieces.contains(&name) && pieces.iter().any(|piece| !names.contains(piece))
+    })
 }
 
 /// The name of the face a piece name `n` is a piece of, with the pattern instances after it kept
@@ -4139,11 +4193,26 @@ fn locate_in<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)> + Clone, n
 /// Whether face `index` of a body is exactly the face a stored name names (see [`exactly`]). A
 /// name saved before format 14 names no face.
 pub fn face_has_name(b: &ModelBody, index: usize, name: &str) -> bool {
+    face_answers_to(b, index, name, crate::history_names::matches_read)
+}
+
+/// Whether a colour saved on the face named `name` is face `index`'s: as [`face_has_name`], but a
+/// numbered piece is that piece alone (see [`crate::history_names::matches_look`]).
+pub fn face_has_look(b: &ModelBody, index: usize, name: &str) -> bool {
+    face_answers_to(b, index, name, crate::history_names::matches_look)
+}
+
+/// How a saved name is compared with a face: [`crate::history_names::matches_read`] for a pick,
+/// [`crate::history_names::matches_look`] for a colour.
+type Compare = fn(&Names, usize, &str, Option<&crate::persistent_name::FaceName>) -> Option<Match>;
+
+fn face_answers_to(b: &ModelBody, index: usize, name: &str, compare: Compare) -> bool {
     if legacy_name(name).is_some() {
         return false;
     }
     let names = naming::names(b);
-    match crate::history_names::matches(&names, index, name) {
+    let wanted = crate::persistent_name::FaceName::parse(name).ok();
+    match compare(&names, index, name, wanted.as_ref()) {
         Some(level) if exactly(level) => true,
         Some(Match::Stem) => unique_resuffixed_on_body(&names, name) == Some(index),
         _ => false,
@@ -4172,10 +4241,13 @@ pub(crate) fn body_has_face_named(b: &ModelBody, name: &str) -> bool {
 }
 
 /// Whether a stored face name `name` targets only the specific split/fold piece(s) in `named`
-/// (not every piece sharing the face stem): either `name` itself carries a piece role
-/// (`names_split_piece`), or `name` is a legacy linked-piece synonym on a face whose current name
-/// carries a piece role (for assemblies saved before linked split/fold piece roles kept their
-/// prefix).
+/// (not every piece sharing the face stem):
+/// - `name` itself carries a split/fold piece role (`names_split_piece`),
+/// - `name` carries a numbered piece suffix (`#k`, e.g. `F2:side:c1#2`) that matched specific
+///   piece(s) in `named` (so painting one piece of a split face does not flood across shared edges
+///   onto unassigned sibling pieces, #34786), or
+/// - `name` is a legacy synonym or `former` name of a face whose current name carries a split/fold
+///   piece role.
 pub fn is_split_piece_match(b: &ModelBody, name: &str, named: &[usize]) -> bool {
     if crate::history_names::names_split_piece(name) {
         return true;
@@ -4186,6 +4258,9 @@ pub fn is_split_piece_match(b: &ModelBody, name: &str, named: &[usize]) -> bool 
     let (core, _) = crate::history_names::instance_suffix(name);
     if crate::piece_names::piece_parts(core).is_none() {
         return false;
+    }
+    if crate::piece_names::has_tie_number(core) {
+        return true;
     }
     let names = naming::names(b);
     is_split_piece_match_in(&names, name, named)
@@ -4202,9 +4277,12 @@ fn is_split_piece_match_in(names: &Names, name: &str, named: &[usize]) -> bool {
     if crate::piece_names::piece_parts(core).is_none() {
         return false;
     }
+    if crate::piece_names::has_tie_number(core) {
+        return true;
+    }
     named.iter().all(|&i| {
         names.faces.get(i).is_some_and(|live| crate::history_names::names_split_piece(live))
-            && names.info.get(i).is_some_and(|info| info.synonyms.iter().any(|s| s == name))
+            && names.info.get(i).is_some_and(|info| info.synonyms.iter().any(|s| s == name) || info.former.as_deref() == Some(name))
     })
 }
 
@@ -4392,6 +4470,16 @@ impl<'a> FaceNameLookup<'a> {
     /// Every face index in `0..max_faces` for which [`face_has_name`] returns `true`, in
     /// ascending order.
     pub(crate) fn matching_faces(&self, raw_name: &str, max_faces: usize) -> Vec<usize> {
+        self.faces_by(raw_name, max_faces, crate::history_names::matches_read)
+    }
+
+    /// Every face index in `0..max_faces` for which [`face_has_look`] returns `true`, in
+    /// ascending order.
+    pub(crate) fn look_faces(&self, raw_name: &str, max_faces: usize) -> Vec<usize> {
+        self.faces_by(raw_name, max_faces, crate::history_names::matches_look)
+    }
+
+    fn faces_by(&self, raw_name: &str, max_faces: usize, compare: Compare) -> Vec<usize> {
         if legacy_name(raw_name).is_some() {
             return Vec::new();
         }
@@ -4442,7 +4530,7 @@ impl<'a> FaceNameLookup<'a> {
         let mut exact = Vec::new();
         let mut stems = Vec::new();
         for face in candidates {
-            match crate::history_names::matches_read(self.names, face, raw_name, wanted.as_ref()) {
+            match compare(self.names, face, raw_name, wanted.as_ref()) {
                 Some(level) if exactly(level) => exact.push(face),
                 Some(Match::Stem) => stems.push(face),
                 _ => {}
@@ -5585,5 +5673,374 @@ mod tests {
                 assert!(q.dist(want) <= margin / 4.0, "turn {k}/16: {q:?} is {} from {want:?}", q.dist(want));
             }
         }
+    }
+
+    /// #34786 keeps a colour on the numbered piece it was given to. A feature's pick is not a
+    /// colour: it also has its saved point, so once an upstream edit takes its number away it is
+    /// found as before.
+    ///
+    /// - A saved `Fillet` on the rim of `F2:side:c1#4` (4 pieces) still builds with 2 pieces left,
+    ///   on the rim at its saved point. (The number alone fits both pieces, which meet end to end,
+    ///   so the other one is rounded with it as one split edge. That is older than #34786 and not
+    ///   checked here.) One that names the piece by its neighbours (`F2:side:c1#[...]`) rounds that
+    ///   piece alone.
+    /// - A saved `Sketch` on `F2:top#4` stays on its plane with a warning while the face is still
+    ///   there, and refuses once the face moved too: two pieces are left to choose from.
+    /// - Where one piece is left (`F2:top#1`), a pick of `F2:top#2` finds it. A colour does not.
+    #[test]
+    fn a_bare_numbered_piece_pick_is_found_by_its_point_and_a_colour_by_its_number() {
+        use crate::history_names::FaceInfo;
+        use crate::{Document, FacePick, Model, PlaneRef, Position, ProfileSel, SketchId};
+        use solidcraft_kernel::{Members, point_closest};
+
+        let make_split_sketch = |extra_line: bool| {
+            let mut sk = solidcraft_sketch::Sketch::new();
+            let p_left = sk.add_point(cad_values::Vec2::new(-6.0, 0.0), None).unwrap();
+            let p_right = sk.add_point(cad_values::Vec2::new(6.0, 0.0), None).unwrap();
+            sk.add_line_pts(p_left, p_right, None).unwrap();
+            if extra_line {
+                let p_mid = sk.add_point(cad_values::Vec2::new(0.0, 0.0), None).unwrap();
+                let p_top = sk.add_point(cad_values::Vec2::new(0.0, 6.0), None).unwrap();
+                sk.add_line_pts(p_mid, p_top, None).unwrap();
+            }
+            sk
+        };
+
+        // 1. Cylinder (r = 4, h = 20) split by a 2-line sketch into 3 pieces (`former` = #1..#3);
+        //    removing the second line reduces it to 2 pieces (`#1`, `#2`) so `#3` disappears.
+        let mut doc = Document::default();
+        let mut sk = solidcraft_sketch::Sketch::new();
+        sk.add_circle(cad_values::Vec2::ZERO, 4.0, None, None).unwrap();
+        let sk_id = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+        let extent20 = serde_json::from_value(serde_json::json!({"distance": "20"})).unwrap();
+        let ext_id = doc
+            .add_feature(
+                FeatureKind::Extrude {
+                    thin: None,
+                    sketch: SketchId(sk_id),
+                    profiles: ProfileSel::All,
+                    extent: extent20,
+                    operation: Operation::NewBody,
+                    targets: Vec::new(),
+                    target_features: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        let split_sk_id = doc
+            .add_feature(
+                FeatureKind::Sketch {
+                    plane: PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: crate::Expr::new("20") },
+                    sketch: make_split_sketch(true),
+                },
+                None,
+            )
+            .unwrap();
+        let split_id = doc
+            .add_feature(
+                FeatureKind::SplitFace {
+                    faces: vec![FacePick(Vec3::new(4.0, 0.0, 10.0))],
+                    body: Some("Body1".into()),
+                    face_bodies: Vec::new(),
+                    plane: PlaneRef::Origin { name: "XY".into() },
+                    tool: None,
+                    sketch: Some(SketchId(split_sk_id)),
+                    loops: true,
+                    wires: Vec::new(),
+                    direction: None,
+                    drawn_polylines: false,
+                    whole_curves: false,
+                    swept_through: false,
+                },
+                None,
+            )
+            .unwrap();
+
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.result(split_id).and_then(|r| r.error.as_ref()).is_none(), "split: {:?}", model.result(split_id));
+        let b3 = &model.state().bodies[0];
+        let names3 = crate::naming::names(b3);
+        let picked_top_face = b3.body.face_at_point(Vec3::new(0.0, 0.0, 20.0)).unwrap().unwrap();
+        let picked_top_name = names3.faces[picked_top_face].clone();
+        let side_prefix = format!("F{ext_id}:side:");
+
+        // Find the 3rd split cylinder piece (`#3` bare former name) so editing `split_sk_id` to
+        // 1 line genuinely eliminates `#3` while leaving 2 sibling pieces (`#1`, `#2`).
+        let mut side_pieces: Vec<(usize, String, String)> = names3
+            .faces
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.starts_with(&side_prefix))
+            .filter_map(|(i, n)| Some((i, n.clone(), names3.info.get(i)?.former.clone()?)))
+            .collect();
+        assert_eq!(side_pieces.len(), 4, "expected 4 split cylinder pieces, got {side_pieces:?}");
+        side_pieces.sort_by(|a, b| a.2.cmp(&b.2));
+        let (last_face, last_live_name, last_bare_name) = side_pieces.pop().unwrap();
+        assert!(last_bare_name.ends_with("#4"), "expected #4 bare former name: {last_bare_name}");
+        assert!(!last_bare_name.contains("#["), "expected bare numbered name without qualifier: {last_bare_name}");
+
+        let last_centre = crate::naming::face_centres(b3).unwrap()[last_face];
+        let radial = Vec3::new(last_centre.x, last_centre.y, 0.0);
+        let dir = radial * (1.0 / radial.len());
+        let top_rim_pick = Vec3::new(4.0 * dir.x, 4.0 * dir.y, 20.0);
+        let opposite_rim_pick = Vec3::new(-4.0 * dir.x, -4.0 * dir.y, 20.0);
+
+        // 1a. Saved Fillet using the bare numbered piece name (`F2:side:c1#3|F2:top`):
+        //     builds while the piece exists, and once the upstream edit leaves only 2 pieces
+        //     (`#1`, `#2`) it still rounds the rim at its saved point.
+        let bare_edge_name = format!("{last_bare_name}|{picked_top_name}");
+        let mut bare_doc = doc.clone();
+        let bare_fillet = bare_doc
+            .add_feature(
+                FeatureKind::Fillet {
+                    faces: Vec::new(),
+                    edges: vec![Position(top_rim_pick)],
+                    radius: "0.5".into(),
+                    body: None,
+                    style: Default::default(),
+                    fit: Default::default(),
+                    corner: Default::default(),
+                    setbacks: Vec::new(),
+                    turn: Default::default(),
+                    tangent_chain: false,
+                    edge_radii: Vec::new(),
+                    saved_radii: Vec::new(),
+                    overflow: crate::FilletOverflow::RollPast,
+                },
+                None,
+            )
+            .unwrap();
+        bare_doc.feature_mut(bare_fillet).unwrap().edge_names = vec![bare_edge_name.clone()];
+        let mut bare_model = Model::new();
+        bare_model.evaluate(&bare_doc);
+        assert!(
+            bare_model.result(bare_fillet).and_then(|r| r.error.as_ref()).is_none(),
+            "bare numbered fillet must succeed while `{last_bare_name}` exists: {:?}",
+            bare_model.result(bare_fillet)
+        );
+        // Upstream edit: remove the second split line so the cylinder has only 2 pieces (#1, #2).
+        if let FeatureKind::Sketch { sketch, .. } = &mut bare_doc.feature_mut(split_sk_id).unwrap().kind {
+            *sketch = make_split_sketch(false);
+        }
+        bare_model.evaluate(&bare_doc);
+        assert!(
+            bare_model.result(bare_fillet).and_then(|r| r.error.as_ref()).is_none(),
+            "bare numbered fillet `{bare_edge_name}` must build at its saved point: {:?}",
+            bare_model.result(bare_fillet)
+        );
+        let rounded = &bare_model.state().bodies[0];
+        let all: Vec<usize> = (0..rounded.body.topology().face_count()).collect();
+        let to_body = |p: Vec3| point_closest(p, &rounded.body, Members::Faces(&all)).unwrap().unwrap().distance;
+        assert!(to_body(top_rim_pick) > 0.1, "the picked rim is rounded: {}", to_body(top_rim_pick));
+
+        // 1b. Saved Fillet using the neighbour-qualified live name (`F2:side:c1#[...]|F2:top`):
+        //     after the same upstream edit, `resuffixed_edge` recovers the intended rim at
+        //     `top_rim_pick` (rounding ONLY that side, never the opposite sibling), and refuses
+        //     when `near` is off all surviving rims.
+        let qualified_edge_name = format!("{last_live_name}|{picked_top_name}");
+        let qual_fillet = doc
+            .add_feature(
+                FeatureKind::Fillet {
+                    faces: Vec::new(),
+                    edges: vec![Position(top_rim_pick)],
+                    radius: "0.5".into(),
+                    body: None,
+                    style: Default::default(),
+                    fit: Default::default(),
+                    corner: Default::default(),
+                    setbacks: Vec::new(),
+                    turn: Default::default(),
+                    tangent_chain: false,
+                    edge_radii: Vec::new(),
+                    saved_radii: Vec::new(),
+                    overflow: crate::FilletOverflow::RollPast,
+                },
+                None,
+            )
+            .unwrap();
+        doc.feature_mut(qual_fillet).unwrap().edge_names = vec![qualified_edge_name.clone()];
+        model.evaluate(&doc);
+        assert!(model.result(qual_fillet).and_then(|r| r.error.as_ref()).is_none(), "initial qualified fillet: {:?}", model.result(qual_fillet));
+        if let FeatureKind::Sketch { sketch, .. } = &mut doc.feature_mut(split_sk_id).unwrap().kind {
+            *sketch = make_split_sketch(false);
+        }
+        model.evaluate(&doc);
+        assert!(
+            model.result(qual_fillet).and_then(|r| r.error.as_ref()).is_none(),
+            "qualified fillet must recover the intended edge at its saved point: {:?}",
+            model.result(qual_fillet)
+        );
+        let after_renumber = &model.state().bodies[0];
+        let all_faces: Vec<usize> = (0..after_renumber.body.topology().face_count()).collect();
+        let dist_intended = point_closest(top_rim_pick, &after_renumber.body, Members::Faces(&all_faces)).unwrap().unwrap().distance;
+        let dist_opposite = point_closest(opposite_rim_pick, &after_renumber.body, Members::Faces(&all_faces)).unwrap().unwrap().distance;
+        assert!(dist_intended > 0.1, "intended rim must be filleted (dist={dist_intended})");
+        assert!(dist_opposite < 1e-4, "opposite sibling rim must stay sharp (dist={dist_opposite})");
+
+        let mut doc_two_pieces = doc.clone();
+        doc_two_pieces.delete_feature(qual_fillet).unwrap();
+        let mut m_split = Model::new();
+        m_split.evaluate(&doc_two_pieces);
+        let b2 = &m_split.state().bodies[0];
+        let b2_side_count = crate::naming::names(b2).faces.iter().filter(|n| n.starts_with(&side_prefix)).count();
+        assert_eq!(b2_side_count, 2, "expected 2 surviving cylinder pieces after upstream edit");
+        let pieces = recover_split_edge(b2, &bare_edge_name, top_rim_pick).expect("the pieces left of the rim");
+        assert_eq!(pieces.iter().filter(|hit| hit.on_point).count(), 1, "one of them is at the saved point: {pieces:?}");
+        let hit = locate_edge(b2, &qualified_edge_name, top_rim_pick).expect("qualified edge recovers intended edge at saved point");
+        assert!(hit.on_point, "recovered qualified edge must lie on the saved point");
+        assert!(
+            locate_edge(b2, &qualified_edge_name, Vec3::new(0.0, 0.0, 50.0)).is_err(),
+            "qualified edge away from saved point must refuse, not silently jump to a sibling edge"
+        );
+
+        // 2. Saved Sketch feature on a bare numbered planar piece (`PlaneRef::Face` with
+        //    `name: Some("F2:top#4")`, `anchor: None`): split a cylinder's planar top face with a
+        //    2-line sketch into 4 quarters (all 4 share the same neighbour `F2:side:c1`, so their
+        //    bare `former` names are `F2:top#1`..`#4`), verify the sketch resolves while `#4`
+        //    exists, then remove the second split line so only 2 halves remain (`#4` is gone).
+        //    The sketch must refuse rather than silently moving onto a surviving sibling piece.
+        let mut sdoc = Document::default();
+        let mut disc = solidcraft_sketch::Sketch::new();
+        disc.add_circle(cad_values::Vec2::ZERO, 5.0, None, None).unwrap();
+        let r_sk = sdoc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: disc }, None).unwrap();
+        let extent10 = serde_json::from_value(serde_json::json!({"distance": "10"})).unwrap();
+        let r_ext = sdoc
+            .add_feature(
+                FeatureKind::Extrude {
+                    thin: None,
+                    sketch: SketchId(r_sk),
+                    profiles: ProfileSel::All,
+                    extent: extent10,
+                    operation: Operation::NewBody,
+                    targets: Vec::new(),
+                    target_features: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        let top_split_sk = sdoc
+            .add_feature(
+                FeatureKind::Sketch {
+                    plane: PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: crate::Expr::new("10") },
+                    sketch: make_split_sketch(true),
+                },
+                None,
+            )
+            .unwrap();
+        let top_split = sdoc
+            .add_feature(
+                FeatureKind::SplitFace {
+                    faces: vec![FacePick(Vec3::new(0.0, 0.0, 10.0))],
+                    body: Some("Body1".into()),
+                    face_bodies: Vec::new(),
+                    plane: PlaneRef::Origin { name: "XY".into() },
+                    tool: None,
+                    sketch: Some(SketchId(top_split_sk)),
+                    loops: true,
+                    wires: Vec::new(),
+                    direction: None,
+                    drawn_polylines: false,
+                    whole_curves: false,
+                    swept_through: false,
+                },
+                None,
+            )
+            .unwrap();
+        let mut smodel = Model::new();
+        smodel.evaluate(&sdoc);
+        assert!(smodel.result(top_split).and_then(|r| r.error.as_ref()).is_none(), "top_split: {:?}", smodel.result(top_split));
+        let box_body = &smodel.state().bodies[0];
+        let box_names = crate::naming::names(box_body);
+        let top_prefix = format!("F{r_ext}:top");
+        let mut top_pieces: Vec<(usize, String)> = box_names
+            .faces
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.starts_with(&top_prefix))
+            .filter_map(|(i, _)| Some((i, box_names.info.get(i)?.former.clone()?)))
+            .collect();
+        assert_eq!(top_pieces.len(), 4, "expected 4 split top pieces, got {top_pieces:?}");
+        top_pieces.sort_by(|a, b| a.1.cmp(&b.1));
+        let (q_face, bare_top_name) = top_pieces.pop().unwrap();
+        assert!(bare_top_name.ends_with("#4"), "expected #4 bare top former name: {bare_top_name}");
+        let q_pt = crate::naming::face_centres(box_body).unwrap()[q_face];
+        let q_plane = cad_values::Plane::new(q_pt, Vec3::X, Vec3::Y).unwrap();
+        let on_piece_sk = sdoc
+            .add_feature(
+                FeatureKind::Sketch {
+                    plane: PlaneRef::Face { plane: q_plane, at: q_pt, name: Some(bare_top_name.clone()), anchor: None, centred: false },
+                    sketch: solidcraft_sketch::Sketch::new(),
+                },
+                None,
+            )
+            .unwrap();
+        smodel.evaluate(&sdoc);
+        let sk_before = smodel.result(on_piece_sk).unwrap();
+        assert!(sk_before.error.is_none(), "sketch on bare numbered planar piece `{bare_top_name}` must succeed while it exists: {sk_before:?}");
+        assert!(sk_before.warning.is_none(), "exact match while `{bare_top_name}` exists should have no warning: {:?}", sk_before.warning);
+        // Upstream edit 1: remove the second split line so only 2 top pieces remain (`#4` is gone)
+        // at the same z = 10 plane. `locate_face` refuses to match sibling `#1`/`#2`, so
+        // `face_plane` falls back to the saved plane with its explicit warning.
+        if let FeatureKind::Sketch { sketch, .. } = &mut sdoc.feature_mut(top_split_sk).unwrap().kind {
+            *sketch = make_split_sketch(false);
+        }
+        smodel.evaluate(&sdoc);
+        let sk_same_plane = smodel.result(on_piece_sk).unwrap();
+        assert!(sk_same_plane.error.is_none(), "coplanar fallback should keep sketch on exact saved plane: {sk_same_plane:?}");
+        assert!(
+            sk_same_plane.warning.as_deref().is_some_and(|w| w.contains("has a new name") && w.contains("stays on the same plane")),
+            "expected same-plane fallback warning proving `{bare_top_name}` did not match a sibling: {:?}",
+            sk_same_plane.warning
+        );
+        // Upstream edit 2: move the top face (height 10 -> 12) while `#4` is gone. Without a
+        // same-plane witness, the sketch must refuse rather than attaching to a sibling piece.
+        if let FeatureKind::Extrude { extent, .. } = &mut sdoc.feature_mut(r_ext).unwrap().kind {
+            *extent = serde_json::from_value(serde_json::json!({"distance": "12"})).unwrap();
+        }
+        if let FeatureKind::Sketch { plane: PlaneRef::Offset { distance, .. }, .. } = &mut sdoc.feature_mut(top_split_sk).unwrap().kind {
+            *distance = crate::Expr::new("12");
+        }
+        smodel.evaluate(&sdoc);
+        let sk_err = smodel.result(on_piece_sk).and_then(|r| r.error.as_deref());
+        assert!(
+            sk_err.is_some(),
+            "sketch on missing moved bare numbered planar piece `{bare_top_name}` must refuse rather than silently attaching to a sibling piece"
+        );
+
+        // 3. One piece left (`F2:top#1`): a pick of `F2:top#2` finds it, on a face or an edge. A
+        //    colour given to `#2` is not drawn on it.
+        let solid = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 6., 4.)).unwrap();
+        let mut body = ModelBody::new("Block".into(), solid, 1);
+        let faces = body.body.faces(0.01).unwrap();
+        let mut names = Names::default();
+        names.info.resize(faces.len(), FaceInfo::default());
+        let nf = Arc::make_mut(&mut names.faces);
+        nf.resize(faces.len(), String::new());
+        let mut top_face = 0usize;
+        for f in &faces {
+            let n = f.plane_normal.unwrap();
+            if n.z > 0.9 {
+                nf[f.index] = "F2:top#1".to_string();
+                names.info[f.index] = FaceInfo { verified: true, ..FaceInfo::default() };
+                top_face = f.index;
+            } else if n.x > 0.9 {
+                nf[f.index] = "F2:side:l1".to_string();
+                names.info[f.index] = FaceInfo { verified: true, ..FaceInfo::default() };
+            }
+        }
+        body.names = NameCell::saved(Arc::new(names), None);
+        let hit_exact = locate_in(std::iter::once((0, &body)), "F2:top#1", Some(Vec3::new(5., 3., 4.))).expect("exact #1 match");
+        assert_eq!(hit_exact.face, top_face);
+        let hit = locate_in(std::iter::once((0, &body)), "F2:top#2", Some(Vec3::new(5., 3., 4.))).expect("the one piece left");
+        assert_eq!(hit.face, top_face);
+        assert!(locate_edge(&body, "F2:side:l1|F2:top#1", Vec3::new(10., 3., 4.)).is_ok(), "exact #1 edge match");
+        assert!(locate_edge(&body, "F2:side:l1|F2:top#2", Vec3::new(10., 3., 4.)).is_ok(), "the edge of the one piece left");
+        assert!(face_has_name(&body, top_face, "F2:top#2") && !face_has_look(&body, top_face, "F2:top#2"));
+        assert!(face_has_look(&body, top_face, "F2:top#1") && face_has_look(&body, top_face, "F2:top"));
+        let names = naming::names(&body);
+        let lookup = FaceNameLookup::new(&names);
+        assert_eq!(lookup.matching_faces("F2:top#2", names.faces.len()), [top_face]);
+        assert!(lookup.look_faces("F2:top#2", names.faces.len()).is_empty());
     }
 }
