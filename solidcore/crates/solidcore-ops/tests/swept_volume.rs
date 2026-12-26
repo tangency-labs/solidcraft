@@ -3715,6 +3715,43 @@ fn a_prism_a_hair_off_the_axis_is_turned() {
     assert!(wrong.is_empty(), "{wrong:?}");
 }
 
+/// A six-sided prism turned by 30 degrees about an axis that leans 1.5 degrees from its sides
+/// (solidcraft issue 40583). The walls its faces sweep lie along the prism's own, and some of their
+/// edges run beside another within 5.2e-6 for all their length: those are not split where they end
+/// (tangency-labs/solidcraft#40935), which left strips that no union joined.
+///
+/// The volume is summed ring by ring about the axis: at each radius and height, the arcs inside
+/// the prism's half spaces, each 30 degrees longer and joined where they meet. That sum, over 6000
+/// radii by 1500 heights, is within 2e-6 of the volumes here.
+#[test]
+fn a_prism_turned_about_a_leaning_axis_joins_walls_that_run_together() {
+    all_fixes();
+    let section = [
+        [20.1937, 3.3859, 0.0],
+        [18.1937, 6.850_001_615, 0.0],
+        [14.1937, 6.850_001_615, 0.0],
+        [12.1937, 3.3859, 0.0],
+        [14.1937, -0.078_201_615, 0.0],
+        [18.1937, -0.078_201_615, 0.0],
+    ];
+    let mut wrong = Vec::new();
+    for (height, expected) in [(6.0, 660.131), (7.0, 770.215), (9.3, 1023.82)] {
+        let up = [0.0, 0.0, 1.0];
+        let sides = polygon(&section);
+        let tool = extrude(&sides, up, height, 0.0, DraftCorner::Curvature, true).unwrap();
+        let motion = Motion::Turn {
+            point: [0.0; 3],
+            axis: [-0.025_891_317_378_547_867, 0.0, 0.999_664_763_650_496_6],
+            angle: degrees(30.0),
+        };
+        let made = swept_volume(&tool, &motion).map(|b| (b.volume(1e-9).unwrap(), b.check_solid()));
+        if !matches!(&made, Ok((v, Ok(()))) if (v - expected).abs() < 5e-3) {
+            wrong.push(format!("{height}: {made:?}, expected {expected}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// The parts of the same cylinder's turn, apart ([`swept_parts`]): each a solid no larger than the
 /// sweep, and every point the cylinder passes through is in one of them.
 #[test]

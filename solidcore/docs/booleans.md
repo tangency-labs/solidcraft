@@ -784,7 +784,10 @@ arc on either side of the line, and all three pass the two points where the hole
 line. The closed curve has to be split at both, or the arcs have no vertex on the bore's face and are
 left out (tangency-labs/solidcraft#40935). Where the two proto edges already share one of the points
 nothing intersected them, so an end of one within the tolerance of the other is looked for
-(`split_where_the_other_ends`, `proto_topology/p3.rs`). Where they share none, the curves touch
+(`split_where_the_other_ends`, `proto_topology/p3.rs`). An edge that never goes more than four times
+the tolerance from the other runs along it instead, and is not split: the walls of a prism turned
+about a leaning axis have such edges, and splitting them left strips that no union joined
+(`leaves_the_other`; `a_prism_turned_about_a_leaning_axis_joins_walls_that_run_together`). Where they share none, the curves touch
 there, and the solver answers a point, or a short overlap, up to the root of the tolerance off the
 end; the split is made at the end instead (`touch_at_an_end`, `touching_stretch_at_an_end`). The
 split's point is classified on the curve's own face where the body's nearest object there is an edge

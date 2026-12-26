@@ -1988,6 +1988,10 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// curve, off the curve's ends by what a split needs (`proto_edge_split_point`). A proto
     /// vertex that is the end of both is no such end.
     ///
+    /// An edge that runs along the other all the way to that end ([`Self::leaves_the_other`]) is
+    /// no such edge: the two bound a strip no wider than what their points are known to, and a
+    /// split would leave it as a face of its own.
+    ///
     /// # Errors
     ///
     /// Those of the closest point (unported or cancelled only: a curve without one is not
@@ -2002,12 +2006,73 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     ) -> Result<bool> {
         let [box1, box2] = boxes;
         for (whole, bbox, ending) in [(pe1, box1, pe2), (pe2, box2, pe1)] {
-            for (pv, t) in self.ends_inside(k, &*geometry, whole, ending, bbox)? {
+            let ends = self.ends_inside(k, &*geometry, whole, ending, bbox)?;
+            if ends.is_empty() || !self.leaves_the_other(k, &*geometry, whole, ending)? {
+                continue;
+            }
+            for (pv, t) in ends {
                 let (split_pv, _) = self.proto_edge_split(k, geometry, whole, t)?;
                 if split_pv.is_some() {
                     self.combine_and_delete_pvs(Some(pv), split_pv)?;
                     return Ok(true);
                 }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#40935): whether proto edge `ending` goes more than
+    /// four times the tolerance away from the curve of `whole` between its ends: the gap that
+    /// [`Self::touch_at_an_end`] tells two curves that touch from two that cross by.
+    ///
+    /// The faces of a prism turned about an axis that leans a little sweep walls that lie along
+    /// the prism's own: an edge 0.08 long ran 5.2e-6 beside another, at a tolerance of 5e-6.
+    ///
+    /// # Errors
+    ///
+    /// Those of the closest point (unported or cancelled only: a point without one shows no
+    /// gap).
+    fn leaves_the_other(
+        &self,
+        k: &Kernel,
+        geometry: &impl ProtoBrep<O>,
+        whole: ProtoEdgeId,
+        ending: ProtoEdgeId,
+    ) -> Result<bool> {
+        let tol = self.raw_tolerance();
+        let (w, e) = (
+            self.proto_edge(whole)
+                .ok_or(dangling("proto edge is deleted"))?,
+            self.proto_edge(ending)
+                .ok_or(dangling("proto edge is deleted"))?,
+        );
+        let (interval, along) = (w.xsect_interval(), e.xsect_interval());
+        let Some(&first) = w.edge_definitions().first() else {
+            return Ok(false);
+        };
+        let crv = self
+            .edge_def(first)
+            .ok_or(dangling("edge definition is deleted"))?
+            .xsect_curve_3d();
+        for part in [0.5, 0.25, 0.75] {
+            let t = along.min() + part * (along.max() - along.min());
+            let at = match self.proto_edge_evaluate(k, geometry, ending, t, true, false) {
+                Ok((Some(at), _)) => at,
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                _ => continue,
+            };
+            match curve_of(geometry, crv)?.drop_point(
+                k,
+                &interval,
+                at,
+                None,
+                tol,
+                None,
+                SolverOperation::Minimize,
+            ) {
+                Ok(d) if d.distance > 4.0 * tol => return Ok(true),
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                _ => {}
             }
         }
         Ok(false)
