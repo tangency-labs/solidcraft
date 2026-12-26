@@ -25506,3 +25506,72 @@ fn a_balls_hollow_stays_unless_a_face_moves_over_it() {
         assert_eq!(b.counts().unwrap()[0], faces, "{what}");
     }
 }
+
+/// Two bars of radius 13 and length 80 from one point, the second leaning by `deg`, with the
+/// record faces of their two far ends: the part of each that is on the bar's own side alone.
+fn merging_bars(deg: f64) -> (Body, Order, [usize; 2], [[f64; 3]; 2]) {
+    let (s, c) = det::sin_cos(deg.to_radians());
+    let bar = make_cylinder([0.0; 3], 13.0, 80.0).unwrap();
+    let leaning = bar.copy().unwrap();
+    leaning
+        .transform(&[
+            [c, 0.0, -s, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [s, 0.0, c, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+    let b = crate::boolean::boolean(bar, leaning, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let order = order(&b);
+    // the rim points of the two ends that lie farthest inside the other bar
+    let inside = [
+        [12.9, 0.0, 80.0],
+        [80.0 * s - 12.9 * c, 0.0, 80.0 * c + 12.9 * s],
+    ];
+    let ends = [
+        [-5.0, 0.0, 80.0],
+        [80.0 * s + 5.0 * c, 0.0, 80.0 * c - 5.0 * s],
+    ]
+    .map(|p| b.face_at(&order, p, 1e-6).unwrap().unwrap());
+    (b, order, ends, inside)
+}
+
+/// The rest of the opened ends of two bars that merge narrowly: the small face of each end over
+/// the bars' overlap. An end's rim rises over the other end's plane by `13 sin a - 80 (1 - cos a)`
+/// and a wall `t` takes `t cos a` off a level face's height there, so no lid can be made from the
+/// wall where the two are equal on. Bars that lean past `2 atan(13 / 80)` have whole ends.
+#[test]
+fn the_rest_of_two_merging_bars_ends_is_found_with_the_wall_that_closes_none() {
+    all_fixes();
+    for deg in [8.0, 12.7, 15.0, 18.0] {
+        let (b, order, ends, inside) = merging_bars(deg);
+        let (s, c) = det::sin_cos(f64::to_radians(deg));
+        let wall = (13.0 * s - 80.0 * (1.0 - c)) / c;
+        let mut small = inside.map(|p| b.face_at(&order, p, 1e-6).unwrap().unwrap());
+        small.sort_unstable();
+        let rest = |open: &[usize], wall: f64| {
+            let (mut faces, no_lid) = b.rest_of_flat_ends(&order, open, wall).unwrap();
+            faces.sort_unstable();
+            (faces, no_lid)
+        };
+        assert_eq!(rest(&ends, wall - 1e-4), (small.to_vec(), false), "{deg}");
+        assert_eq!(rest(&ends, wall + 1e-4), (small.to_vec(), true), "{deg}");
+        // opened whole, nothing is left; opened at one end, the other end's parts stay closed
+        // and hold up the lid
+        let whole = [ends, [small[0], small[1]]].concat();
+        assert_eq!(rest(&whole, 2.0), (vec![], false), "{deg}");
+        let (faces, no_lid) = rest(&ends[..1], 2.0);
+        assert!(
+            faces.len() == 1 && small.contains(&faces[0]) && !no_lid,
+            "{deg}: {faces:?}"
+        );
+    }
+    let (b, order, ends, _) = merging_bars(20.0);
+    assert_eq!(
+        b.rest_of_flat_ends(&order, &ends, 2.0).unwrap(),
+        (vec![], false)
+    );
+    assert!(b.rest_of_flat_ends(&order, &[99], 2.0).is_err());
+}

@@ -1850,6 +1850,76 @@ mod smlib {
         }
     }
 
+    /// Two bars of radius `r` and length `h` from one point, the second leaning by `deg`, and a
+    /// pick on the outer part of each far end.
+    fn merging_bars(deg: f64, r: f64, h: f64) -> (Body, [Vec3; 2]) {
+        let (s, c) = deg.to_radians().det_sin_cos();
+        let axis = Vec3::new(s, 0.0, c);
+        let bar = |axis: Vec3| cylinder(Vec3::ZERO, axis, r, h).unwrap();
+        let body = boolean(&bar(Vec3::Z), &bar(axis), BoolOp::Union).unwrap().unwrap();
+        (body, [Vec3::new(-5.0 / 13.0 * r, 0.0, h), axis * h + Vec3::new(c, 0.0, -s) * (5.0 / 13.0 * r)])
+    }
+
+    /// The points a refusal names, in the form `solid.shell` takes them.
+    fn points_named(said: &str) -> Vec<Vec3> {
+        said.split('[')
+            .skip(1)
+            .map(|rest| {
+                let xyz: Vec<f64> = rest[..rest.find(']').unwrap()].split(", ").map(|v| v.parse().unwrap()).collect();
+                Vec3::new(xyz[0], xyz[1], xyz[2])
+            })
+            .collect()
+    }
+
+    /// #40915: two bars that merge so narrowly that each passes through the other's far end, so
+    /// each end is two flat faces that meet at corners only. A shell opened at the two large faces
+    /// is refused with a point on each small one, and builds with those points added: the body less
+    /// the bars of the inner radius from the wall up.
+    #[test]
+    fn a_shell_open_at_part_of_a_flat_end_names_the_rest_of_it_which_builds() {
+        use crate::rigor::{Rigor, with_rigor};
+        for deg in [12.0, 12.7, 15.0] {
+            let (body, open) = merging_bars(deg, 13.0, 80.0);
+            for wall in [0.5, 1.0, 2.0] {
+                let shell = |open: &[Vec3]| with_rigor(Rigor::Fast, || offset_backend::shell(&body, open, wall));
+                let e = shell(&open).unwrap_err();
+                assert!(matches!(e, crate::KernelError::Invalid(_)), "{e}");
+                let e = e.to_string();
+                assert!(
+                    e.contains(&format!("at corners only, and the kernel cannot close the end there with a wall of {wall} mm; open them")),
+                    "{e}"
+                );
+                let named = points_named(&e);
+                assert_eq!(named.len(), 2, "{e}");
+                let made = shell(&[&open[..], &named].concat()).unwrap();
+                assert!(made.validity().is_empty(), "{deg} {wall}: {:?}", made.validity());
+                let (s, c) = deg.to_radians().det_sin_cos();
+                let bore = |axis: Vec3| cylinder(axis * wall, axis, 13.0 - wall, 80.0 - wall).unwrap();
+                let inside = boolean(&bore(Vec3::Z), &bore(Vec3::new(s, 0.0, c)), BoolOp::Union).unwrap().unwrap();
+                let volume = |b: &Body| crate::measure_mass(b).unwrap().volume;
+                let (is, want) = (volume(&made), volume(&body) - volume(&inside));
+                assert!((is - want).abs() < 1e-7 * volume(&body), "{deg} {wall}: {is} for {want}");
+            }
+        }
+    }
+
+    /// The same bars where the evaluation would run a refused shell again certified (#40915): from
+    /// the wall that can close no small face on, the fast answer is final. A thinner wall is left to
+    /// the certified run, since a proof may close it: 0.05 mm at 18 degrees builds there.
+    #[test]
+    fn a_fast_shell_names_the_rest_of_a_flat_end_at_once_only_where_no_wall_could_close_it() {
+        use crate::rigor::{CertifiedRetry, Rigor, with_rigor};
+        let (body, open) = merging_bars(12.7, 13.0, 80.0);
+        for (wall, last) in [(0.9, false), (0.95, true), (2.0, true)] {
+            let retry = CertifiedRetry::follows(true);
+            let e = with_rigor(Rigor::Fast, || offset_backend::shell(&body, &open, wall)).unwrap_err();
+            assert_eq!(!retry.worded_by_rigor() && points_named(&e.to_string()).len() == 2, last, "{wall}: {e}");
+        }
+        let (body, open) = merging_bars(18.0, 13.0, 80.0);
+        let made = offset_backend::shell(&body, &open, 0.05).unwrap();
+        assert!(made.validity().is_empty(), "{:?}", made.validity());
+    }
+
     /// A tube of outer radius 1 shelled open at the top by 2 mm cannot fit; whatever wall the
     /// refusal offers builds when used (#20781).
     #[test]

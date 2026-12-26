@@ -1255,6 +1255,16 @@ With faces left open, only a feature clear of the opening comes off (`clear_of`)
 is open and it stands on no open face, so it is still filled by the wall of its own sides and the
 face it stands on is kept. A feature on an open face leaves the refusal as it was.
 
+**The parts of an opened flat end** (`offset/flat_ends.rs`, `Body::rest_of_flat_ends`). Two bars
+from one point that still overlap at their far ends each pass through the other's flat end, so each
+end is two flat faces on one plane that meet at two corners only. Opened at the large faces alone,
+the shell would keep the small ones, and the narrow strips between them, as a lid that touches the
+other walls at corners only. The query gives the faces that lie on the plane of an opened face,
+face the same way and touch it at corners only. It also says when no lid can be made: every closed
+face joined to them across edges stands on an opened face, flat or ruled, and rises over it by no
+more than the wall takes off the height of a level face there. Under such a face the wall holds
+nothing. The query changes no shell; a caller uses it to say which faces to open as well.
+
 **The rules for a touching wall** (`Kernel::with_touching_wall_rules`, solidcore#3776). Three of
 the rules of §5.2 are for a curved wall that touches its neighbours at a corner of four faces: an
 edge run straight on through its faces' contact, the corner opened by its convex and concave

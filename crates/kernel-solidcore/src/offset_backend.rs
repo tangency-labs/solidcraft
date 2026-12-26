@@ -385,6 +385,9 @@ pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
     shell_with_walls(b, open, thickness).map(|(made, _)| made)
 }
 
+/// A shell's refusal, with the kernel's own where the shell itself was refused.
+type ShellRefusal = Box<(KernelError, Option<SmError>)>;
+
 /// [`crate::shell`] through SMLib, with each place where a feature it left solid leaves the wall
 /// thicker than asked.
 pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Result<(Body, Vec<solidcraft_kernel_api::ThickWall>)> {
@@ -400,19 +403,18 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     // wall the refusal names does build. The kernel's shell gives its result by the topology test
     // alone (the plain call's contract), so this check is the one the result gets.
     // A refusal comes with the kernel's own, where the shell itself was refused.
-    let once = |t: f64, rules: ShellRules| {
+    let once_open_at = |opened: &[usize], t: f64, rules: ShellRules| {
         crate::validation::validating(crate::Validation::EachStep, || {
             let (result, walls) =
-                tagged.shell_faces_with_walls(&opened, -t, rules).map_err(|e| Box::new((refused("shell", Some(t), e.clone()), Some(e))))?;
+                tagged.shell_faces_with_walls(opened, -t, rules).map_err(|e| Box::new((refused("shell", Some(t), e.clone()), Some(e))))?;
             finish_run("shell", b, &sb, order.clone(), result).map(|made| (made, walls)).map_err(|e| Box::new((e, None)))
         })
         .0
     };
+    let once = |t: f64, rules: ShellRules| once_open_at(&opened, t, rules);
     // A refused wall whose intersections could be drawn otherwise where two faces touch is tried
     // with that drawing (#36869); the refusal shown is the first.
-    let stands = |done: &std::result::Result<_, Box<(KernelError, Option<SmError>)>>| {
-        done.as_ref().err().is_none_or(|refusal| crate::smlib_boolean::stopped(&refusal.0))
-    };
+    let stands = |done: &std::result::Result<_, ShellRefusal>| done.as_ref().err().is_none_or(|refusal| crate::smlib_boolean::stopped(&refusal.0));
     let by = |t: f64, rules: ShellRules| solidcore_ops::session::settling_node_ends(|| once(t, rules), stands);
     // A shell the kernel still refuses is tried last by the rules for a curved wall that touches
     // its neighbours at a corner (solidcore#3776): after every way that builds it without them, so
@@ -420,8 +422,7 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     // which may build the shell without them; it says so, or the evaluation could keep its refusal
     // as final. That holds with no certified run behind it too: a preview would show, and offer to
     // later picks, a body OK does not make.
-    let attempt = |t: f64| {
-        let first = by(t, ShellRules::Usual);
+    let or_touching_walls = |t: f64, first: std::result::Result<_, ShellRefusal>| {
         let refused = matches!(&first, Err(refusal) if refusal.1.as_ref().is_some_and(rules_may_cure));
         if !refused || stands(&first) || !tagged.curved_wall_at_four_face_corner().unwrap_or(false) {
             return first;
@@ -436,11 +437,45 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
             Box::new((crate::failure::remember(error, code), failure))
         })
     };
-    let ((r, h), walls) = match attempt(thickness) {
+    let attempt = |t: f64| or_touching_walls(t, by(t, ShellRules::Usual));
+    let first = by(thickness, ShellRules::Usual);
+    // Asked of a refused shell only: where the opened faces are parts of flat ends whose other
+    // parts stay closed (two bars that merge so narrowly that each passes through the other's
+    // end), those parts are tried opened as well (#40915).
+    let rest = match &first {
+        Err(refusal) if !stands(&first) && refusal.1.as_ref().is_some_and(room_was_left) => {
+            tagged.rest_of_flat_ends(&opened, thickness).unwrap_or_default()
+        }
+        _ => (Vec::new(), false),
+    };
+    let whole_ends = || {
+        let (at, mut picks) = (points_on_faces(b, &sb, order.as_ref(), &rest.0)?, open.to_vec());
+        picks.extend(&at);
+        let opened = picked_faces("shell", b, &sb, order.as_ref(), &picks, true).ok()?.smlib;
+        let all = rest.0.iter().all(|f| opened.contains(f));
+        (all && once_open_at(&opened, thickness, ShellRules::Usual).is_ok()).then(|| flat_ends_refusal(thickness, &at))
+    };
+    // No wall this thick can close those parts, however its bounds are proved: the answer is final
+    // at once, with no certified run and no thinner wall tried after it.
+    if let (true, Err(refusal)) = (rest.1, &first)
+        && let Some(error) = whole_ends()
+    {
+        return Err(crate::failure::remember(error, crate::failure::code_for(&refusal.0)));
+    }
+    let ((r, h), walls) = match or_touching_walls(thickness, first) {
         Ok(done) => done,
         Err(refusal) => {
             let (first, failure) = *refusal;
             let code = crate::failure::code_for(&first);
+            // A thinner wall can close them where a proof decides, so a certified run goes first.
+            if !rest.0.is_empty() && !rest.1 && !crate::rigor::certified_retry_follows() {
+                if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
+                    crate::rigor::worded_by_rigor();
+                }
+                if let Some(error) = whole_ends() {
+                    return Err(crate::failure::remember(error, code));
+                }
+            }
             let failure = failure.map(|f| naming_the_body_s_face(f, order.as_ref()));
             // A fast run's refusal that the evaluation drops for a certified run of the same
             // shell needs no hint: each wall tried is a whole shell, and the certified run's
@@ -504,7 +539,51 @@ pub(crate) fn fold_bound(e: &SmError, thickness: f64) -> Option<f64> {
 /// want of room inside, found before any offset is made, and not for two faces measured apart at a
 /// corner ([`gap_left_open`]), which a fast run refuses at once and finally (#37063).
 fn rules_may_cure(e: &SmError) -> bool {
-    !matches!(e, SmError::Argument | SmError::NoRoom | SmError::WallLeavesNoRoom { .. }) && gap_left_open(e).is_none()
+    room_was_left(e) && gap_left_open(e).is_none()
+}
+
+/// A refusal of the shell's offset itself: not of its arguments or for want of room inside.
+fn room_was_left(e: &SmError) -> bool {
+    !matches!(e, SmError::Argument | SmError::NoRoom | SmError::WallLeavesNoRoom { .. })
+}
+
+/// The most faces a refusal names to open as well ([`flat_ends_refusal`]).
+const MOST_FACES_NAMED: usize = 12;
+
+/// A point on each of `faces` (SMLib's order), in as few decimals as still pick that face: what a
+/// refusal prints, and what is tried before it is printed. `None` for no face, for more than
+/// [`MOST_FACES_NAMED`], or where a face has no such point.
+fn points_on_faces(b: &Body, sb: &Brep, order: Option<&Order>, faces: &[usize]) -> Option<Vec<Vec3>> {
+    if faces.is_empty() || faces.len() > MOST_FACES_NAMED {
+        return None;
+    }
+    let inside = sb.face_points().ok()?;
+    let printed = |face: &usize| {
+        let &[x, y, z] = inside.get(*face)?;
+        [1e3, 1e6, 1e9].into_iter().find_map(|k: f64| {
+            let c = |v: f64| (v * k).round() / k + 0.0;
+            let p = Vec3::new(c(x), c(y), c(z));
+            let picked = picked_faces("shell", b, sb, order, &[p], false).ok()?;
+            (picked.smlib == [*face]).then_some(p)
+        })
+    };
+    faces.iter().map(printed).collect()
+}
+
+/// The refusal of a shell of `thickness` that builds once the faces at `at` are opened as well:
+/// parts of flat ends it opens that meet the opened parts at corners only (#40915). The points
+/// are in the form `solid.shell` takes them.
+fn flat_ends_refusal(thickness: f64, at: &[Vec3]) -> KernelError {
+    let points: Vec<String> = at.iter().map(|p| format!("[{}, {}, {}]", p.x, p.y, p.z)).collect();
+    let (face, them) = match points.len() {
+        1 => ("another face lies on the same plane as an opened face and touches it", "it as well, at"),
+        _ => ("other faces lie on the same planes as the opened faces and touch them", "them as well, at"),
+    };
+    KernelError::Invalid(format!(
+        "shell: {face} at corners only, and the kernel cannot close the end there with a wall of {} mm; open {them} {}, and the shell builds",
+        crate::blend::trimmed_mm(thickness),
+        points.join(" and "),
+    ))
 }
 
 /// A refusal a thinner wall can cure: a fold, or a result that is not a solid.
