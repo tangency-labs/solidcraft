@@ -319,6 +319,8 @@ pub struct IsoSpec<'a> {
     pub corner_turn: f64,
     /// Points the fill passes through.
     pub points: &'a [Vec3],
+    /// Whether only the fairing's plain weight is used ([`IsoFill::weighed`]).
+    pub plain: bool,
 }
 
 /// What a side of a patch is, running the patch's loop counter-clockwise in (u, v) from `uv[0]`
@@ -355,9 +357,9 @@ pub struct IsoFill {
     /// spokes end ([`SpokeEnd::Inner`]).
     pub inner: Vec<Vec3>,
     pub achieved: Achieved,
-    /// The fill by the fairing's plain weight, where one weighed or solved another way stands in for
-    /// it: for a caller that finds this one does not join the faces beside the loop.
-    pub plain: Option<Box<IsoFill>>,
+    /// Whether the fairing's plain weight did not make it: a caller that finds it does not join the
+    /// faces beside the loop asks again with [`IsoSpec::plain`].
+    pub weighed: bool,
 }
 
 /// Where a spoke ends.
@@ -1912,7 +1914,7 @@ pub fn iso_fill(
     let mut weighed = || {
         let first = attempt(false, 1.0, Weigh::Sum);
         let folds_only = only_folds.get();
-        if first.is_ok() && rounding.get() <= ROUNDED {
+        if spec.plain || (first.is_ok() && rounding.get() <= ROUNDED) {
             return (first, folds_only);
         }
         // On an edge with narrow spans the fairing's plain weight leaves the points of the others to
@@ -1933,7 +1935,7 @@ pub fn iso_fill(
             let better =
                 other.filter(|made| curvature.get() <= CURVATURE_KEPT && turn.get() <= joint.max(JOINT_KEPT) && sharpest(made) <= bend * BEND_KEPT);
             let made = match better {
-                Some(made) => Ok(IsoFill { plain: first.ok().map(Box::new), ..made }),
+                Some(made) => Ok(IsoFill { weighed: true, ..made }),
                 None => first,
             };
             return (made, folds_only);
@@ -1944,7 +1946,7 @@ pub fn iso_fill(
                 continue;
             }
             if let Ok(made) = attempt(false, 1.0, *weigh) {
-                return (Ok(made), false);
+                return (Ok(IsoFill { weighed: true, ..made }), false);
             }
         }
         (first, folds_only)
@@ -2054,7 +2056,7 @@ fn finished(quilt: Quilt, achieved: Achieved) -> SplineResult<IsoFill> {
     }
     let spokes = quilt.spokes.iter().map(|seam| boundary_row(&quilt, seam.a)).collect::<SplineResult<_>>()?;
     let inner = quilt.inner.iter().map(|&(p, i, j)| quilt.patches.get(p).map(|x| x.at(i, j)).unwrap_or(Vec3::ZERO)).collect();
-    Ok(IsoFill { patches, spokes, ends: quilt.spokes.iter().map(|s| s.ends).collect(), inner, achieved, plain: None })
+    Ok(IsoFill { patches, spokes, ends: quilt.spokes.iter().map(|s| s.ends).collect(), inner, achieved, weighed: false })
 }
 
 /// The boundary row of side `s` of patch `p` as a curve in the side's running direction. (Run
