@@ -7,10 +7,16 @@
 //! (`mass::enclosure::volume_sign`, one call per decision): a box less a cylinder through it
 //! makes 1 decision. No operand and no result holds a blend, so no blend definition is
 //! evaluated or solved.
+//!
+//! A fillet whose trace goes round (tangency-labs/solidcraft#41317) is counted by its passes.
 #![cfg(feature = "profile")]
 #![allow(clippy::unwrap_used)]
 
+mod common;
+
+use solidcore::blend::fillet_executive::session::FilletSession;
 use solidcore::profile::Counter;
+use solidcore_ops::blend::{blend, tangent_chain, Blend, Corners};
 use solidcore_ops::boolean::boolean_with;
 use solidcore_ops::session::{self, CallProfile};
 use solidcore_ops::{make_box, make_cylinder, Body, BooleanOp, CheckLevel, Contract};
@@ -109,4 +115,64 @@ fn a_nested_profiled_returns_its_calls_and_the_outer_one_gets_them_too() {
     assert_eq!(inner.len(), 1);
     assert_eq!(outer.len(), 2);
     assert_eq!(outer[0], inner[0]);
+}
+
+/// tangency-labs/solidcraft#41317: a post of radius 5.094 on a disc of radius 13.427, touching the
+/// disc's edge from inside. The disc's edge is rounded by 1.5, then the post's foot, whose trace
+/// cannot get past the touch: from its third pass on, every pass leaves the curve the one before it
+/// left. Such a trace ran on until the eleventh pass found the limit of ten; it ends after the
+/// first that repeats. One session on the foot alone, not the blend,
+/// whose further tries take most of a minute.
+#[test]
+fn a_foots_trace_that_repeats_itself_stops_at_the_first_repeat() {
+    common::all_fixes();
+    let (radius, high, r) = (13.427, 12.168, 1.5);
+    let body = boolean_with(
+        make_cylinder([0.0; 3], radius, high).unwrap(),
+        // (a micron outside the disc, as drawn in the app)
+        make_cylinder([0.0, 8.333_001, high - 1.0], 5.094, 7.566).unwrap(),
+        BooleanOp::Union,
+        Contract::Proved,
+    )
+    .unwrap()
+    .unwrap();
+    // the edges that run on smoothly from those through `points`, within SolidCraft's 2 degrees
+    let chain = |points: &[[f64; 3]]| {
+        let picks: Vec<usize> = points.iter().map(|&p| common::edge_at(&body, p)).collect();
+        tangent_chain(&body, None, &picks, &[], 2_f64.to_radians())
+            .unwrap()
+            .members
+    };
+    // two opposite points of the disc's edge, which the seam and the post divide (5-12-13)
+    let (x, y) = (radius * 5.0 / 13.0, radius * 12.0 / 13.0);
+    let rims = chain(&[[-x, -y, high], [x, -y, high]]);
+    let sizes = vec![r; rims.len()];
+    blend(&body, Blend::Round, &rims, &sizes, &[], Corners::Filled).unwrap();
+    let foot = chain(&[[0.0, 8.333_001 - 5.094, high]]);
+
+    let (mut k, mut brep) = common::kernel_copy(&body);
+    let foot: Vec<solidcore::EdgeId> = foot
+        .iter()
+        .map(|&i| *brep.edge_list().get(i).unwrap())
+        .collect();
+    let mut session = FilletSession::new(&mut k, &mut brep).unwrap();
+    session
+        .prepare_constant_radius_edges(&mut k, &foot, r, 1, 1, 1.0)
+        .unwrap();
+    drop(k.take_profile());
+    assert!(session.do_fillet(&mut k).is_err(), "it builds now");
+    let profile = k.take_profile();
+    let traces: Vec<_> = profile
+        .scopes
+        .iter()
+        .filter(|s| s.name == "blend::solver::trace")
+        .map(|s| (s.calls, *s.counters.get(at(Counter::TracePasses)).unwrap()))
+        .collect();
+    let calls: u64 = traces.iter().map(|t| t.0).sum();
+    let passes: u64 = traces.iter().map(|t| t.1).sum();
+    // four passes, the fourth the third again, and the one that finds the limit
+    assert!(
+        passes > calls && passes <= 5 * calls,
+        "{passes} passes in {calls} traces"
+    );
 }
