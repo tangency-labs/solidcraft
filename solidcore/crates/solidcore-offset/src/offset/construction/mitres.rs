@@ -70,7 +70,7 @@ use self::edges::{
     trim_curve_between_points, StepWallSurface,
 };
 use self::sheets::{build_offset_sheets, PreparedSheet, SheetPlan};
-use self::vertices::solve_vertex_mitre;
+use self::vertices::{corner_has_a_point, solve_vertex_mitre};
 
 pub use self::verify::{ClosednessDefect, ClosednessReport};
 
@@ -566,7 +566,10 @@ struct PendingSharedEdge {
     expected_quarter: Point3,
     expected_tangent_line: Option<(Point3, Vec3)>,
     edge_tol: f64,
+    /// Empty for a sharp mitre until every corner is known to have a point (step 6).
     candidates: Vec<(Curve, Extent1d)>,
+    /// How long the original edge is between its ends, at least 1.
+    span: f64,
 }
 
 /// Pending step wall connecting two rails (`sheet_a` and `sheet_b`) along an original edge.
@@ -925,7 +928,7 @@ pub fn build_raw_offset_surface(
 ) -> Result<RawOffsetSurface> {
     let raw = assemble_raw_offset_surface(k, brep, spec, options)?;
 
-    // 10. Self-certify before returning: never return an unclosed or uncertified `Σ`.
+    // 11. Self-certify before returning: never return an unclosed or uncertified `Σ`.
     let report = raw.verify_closed(k)?;
     if !report.is_closed() {
         return Err(failed(OffsetFailure::Defect {
@@ -936,7 +939,7 @@ pub fn build_raw_offset_surface(
     Ok(raw)
 }
 
-/// Steps 1 to 9 of [`build_raw_offset_surface`]: `Σ` as built, not yet certified closed. A
+/// Steps 1 to 10 of [`build_raw_offset_surface`]: `Σ` as built, not yet certified closed. A
 /// caller that reads the [`RawOffsetSurface::verify_closed`] report itself (the joined sheet
 /// offset, #32027, which says where `Σ` is open) takes it from here; every other caller takes
 /// [`build_raw_offset_surface`].
@@ -1362,22 +1365,15 @@ pub(crate) fn assemble_raw_offset_surface(
                 | MitreKind::CornerStep
                 | MitreKind::ApexCap => None,
             };
+            let span = brep
+                .vertex(vs)?
+                .point
+                .distance(brep.vertex(ve)?.point)
+                .max(1.0);
             let (candidates, edge_tol) = match kind {
                 MitreKind::Sharp | MitreKind::AcrossSpine => {
-                    let p0 = brep.vertex(vs)?.point;
-                    let p1 = brep.vertex(ve)?.point;
-                    let span = p0.distance(p1).max(1.0);
-                    let cands = sharp_mitre_curves(
-                        k,
-                        &sheet_a,
-                        &sheet_b,
-                        expected_mid,
-                        span,
-                        tol,
-                        options,
-                    )?;
                     let etol = sheet_a.tolerance.max(sheet_b.tolerance).max(tol);
-                    (cands, etol)
+                    (Vec::new(), etol)
                 }
                 MitreKind::TangentSame
                 | MitreKind::Seam
@@ -1472,11 +1468,39 @@ pub(crate) fn assemble_raw_offset_surface(
                 expected_tangent_line,
                 edge_tol,
                 candidates,
+                span,
             });
         }
     }
 
-    // 6. Solve every vertex corner (rank-1/rank-2, k = 3, and k >= 4 vertex mitre graphs).
+    // 6. The sharp mitres' curves, the slow part on curved faces: traced only once no corner is
+    //    refused by its faces' planes alone, which would throw them all away.
+    for (ckey, sids) in &vertex_sheets {
+        // (a corner of two sheets may still be a lamina corner, which has its own solve)
+        if sids.len() < 3 {
+            continue;
+        }
+        let sheets: Vec<&PreparedSheet> = sids
+            .iter()
+            .filter_map(|sid| plan.sheets.get(sid.0))
+            .collect();
+        corner_has_a_point(k, brep.vertex(ckey.vertex)?.point, &sheets, tol)?;
+    }
+    for se in &mut shared_edges {
+        if !matches!(se.kind, MitreKind::Sharp | MitreKind::AcrossSpine) {
+            continue;
+        }
+        k.check_cancelled(OP)?;
+        let (Some(sheet_a), Some(sheet_b)) =
+            (plan.sheets.get(se.sheet_a.0), plan.sheets.get(se.sheet_b.0))
+        else {
+            continue;
+        };
+        se.candidates =
+            sharp_mitre_curves(k, sheet_a, sheet_b, se.expected_mid, se.span, tol, options)?;
+    }
+
+    // 7. Solve every vertex corner (rank-1/rank-2, k = 3, and k >= 4 vertex mitre graphs).
     let mut corner_shared_edges: BTreeMap<CornerKey, Vec<usize>> = BTreeMap::new();
     for (idx, se) in shared_edges.iter().enumerate() {
         corner_shared_edges
@@ -1655,7 +1679,7 @@ pub(crate) fn assemble_raw_offset_surface(
         corner_vertex_ids.get(&ckey)?.get(idx).copied()
     };
 
-    // 7. Finalize trimmed MitreEdges for shared edges and step walls.
+    // 8. Finalize trimmed MitreEdges for shared edges and step walls.
     let mut final_edges: BTreeMap<MitreEdgeId, MitreEdge> = BTreeMap::new();
     for ee in extra_edges {
         final_edges.insert(ee.id, ee);
@@ -2125,7 +2149,7 @@ pub(crate) fn assemble_raw_offset_surface(
         }
     }
 
-    // 8. Assemble dense edge vector (strictly indexed 0..N by MitreEdgeId).
+    // 9. Assemble dense edge vector (strictly indexed 0..N by MitreEdgeId).
     let mut out_edges: Vec<MitreEdge> = Vec::new();
     for idx in 0..next_edge_idx {
         if let Some(e) = final_edges.remove(&MitreEdgeId(idx)) {
@@ -2133,7 +2157,7 @@ pub(crate) fn assemble_raw_offset_surface(
         }
     }
 
-    // 9. Assemble trimmed loops for every surviving offset sheet, splicing in any `VertexGraph`
+    // 10. Assemble trimmed loops for every surviving offset sheet, splicing in any `VertexGraph`
     //    or unbalanced `StepWall` ruling edges wherever consecutive loop edges differ at vertices.
     let mut out_sheets: Vec<TrimmedSheet> = Vec::new();
     for sheet in &plan.sheets {
