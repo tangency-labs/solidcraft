@@ -976,7 +976,7 @@ pub const DEFAULT_STEP_MB: u64 = solidcraft_engine::io::limits::FileLimits::DEFA
 /// The default largest design file, in MB (`solidcraft_io::MAX_DESIGN_BYTES`).
 pub const DEFAULT_DESIGN_MB: u64 = solidcraft_engine::io::limits::FileLimits::DEFAULT.design / solidcraft_engine::io::limits::MB;
 
-/// The file size limits the preferences ask for (Preferences › General › Largest file to open),
+/// The file size limits the preferences ask for (Preferences › General › File size limits),
 /// brought into range.
 pub fn file_limits(p: &Prefs) -> solidcraft_engine::io::limits::FileLimits {
     solidcraft_engine::io::limits::FileLimits::from_mb(p.max_step_file_mb, p.max_design_file_mb).clamped()
@@ -1437,6 +1437,24 @@ pub fn open_at(app: &mut SolveApp, page: usize) {
         app.prefs_window.plugin_limit_inputs = None;
     }
     app.prefs_window.shell.open_at(page, PAGES.len());
+}
+
+/// The CLI diagnostic stays in Messages. An actionable refusal in the app can point
+/// straight at the import field instead of showing the command-line instructions.
+pub(crate) fn import_limit_notice(app: &SolveApp) -> Option<String> {
+    use solidcraft_engine::io::limits::{ImportLimit, import_limit_detail};
+    let (text, _, true) = app.status.as_ref()? else { return None };
+    match import_limit_detail(text)? {
+        ImportLimit::File(detail) => Some(detail.to_owned()),
+        ImportLimit::Memory => Some(tr!(app, "prefs.import_memory_limit").to_string()),
+    }
+}
+
+pub(crate) fn open_import_limit(app: &mut SolveApp) {
+    let label = tr!(app, "prefs.max_file_size_step").to_string();
+    open_at(app, PAGE_GENERAL);
+    prefs_window::open_result(app, PAGE_GENERAL, &label, "prefs");
+    app.status = None;
 }
 
 /// Preferences › Layout with its Save as popover open, as the tile's click opens it.
@@ -11901,7 +11919,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Preferences › General › Largest file to open (#4086): the defaults are the limits there always
+    /// Preferences › General › File size limits (#4086): the defaults are the limits there always
     /// were; `ui.prefs` raises both, up to 16 GB and never below the defaults; a saved value out of
     /// range reads back in range, and General's Restore Defaults puts them back.
     #[test]
@@ -12031,18 +12049,18 @@ mod tests {
                 assert!((timeline.width() - 260.0_f32.min(body.right() - autosave_control.left())).abs() < 0.5);
                 assert!(body.contains_rect(timeline));
                 super::reveal_preference(&mut h, "prefs:max_step_file_mb");
-                super::reveal_preference(&mut h, "dialog:row:Largest file to open");
+                super::reveal_preference(&mut h, "dialog:row:File size limits");
                 let field = crate::scenario::rect_of("prefs:max_step_file_mb").unwrap();
                 let design = crate::scenario::rect_of("prefs:max_design_file_mb").unwrap();
                 assert!(
                     (field.width() - 72.0).abs() < 0.5 && (design.width() - 72.0).abs() < 0.5,
                     "{theme}: both compound file editors retain their width"
                 );
-                let step_group = crate::scenario::rect_of("dialog:row:Largest file to open: STEP and import").unwrap();
-                let design_group = crate::scenario::rect_of("dialog:row:Largest file to open: Design").unwrap();
+                let step_group = crate::scenario::rect_of("dialog:row:File size limits: STEP and import").unwrap();
+                let design_group = crate::scenario::rect_of("dialog:row:File size limits: Design").unwrap();
                 let step_caption = painted(&h, "STEP and import");
                 let design_caption = painted(&h, "Design");
-                let largest = painted(&h, "Largest file to open");
+                let largest = painted(&h, "File size limits");
                 assert!((step_caption.left() - field.left()).abs() < 0.75 && (design_caption.left() - design.left()).abs() < 0.75);
                 assert!((largest.left() - body.left()).abs() < 0.75);
                 assert!((largest.top() - step_caption.top() - 6.0).abs() <= 1.0, "the left label stays in its top-aligned 28 px cell");
@@ -12058,7 +12076,7 @@ mod tests {
                     assert!(design_group.top() > step_group.bottom(), "{theme}: the pair wraps at narrow widths");
                     assert!((design_group.left() - step_group.left()).abs() < 0.5);
                 }
-                let group = crate::scenario::rect_of("dialog:row:Largest file to open").unwrap();
+                let group = crate::scenario::rect_of("dialog:row:File size limits").unwrap();
                 assert!(group.contains_rect(field) && group.contains_rect(design));
                 assert!(crate::scenario::rect_of("prefs:page_body").unwrap().contains_rect(group));
                 h.step(&json!({"click":[field.center().x, field.center().y], "double":true})).unwrap();
@@ -17188,6 +17206,42 @@ mod settings_search_tests {
     }
 
     #[test]
+    fn import_limit_search_finds_the_editable_field_by_size_and_the_old_name() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.language = "en".into();
+        crate::prefs::open_at(&mut h.app, crate::prefs::PAGE_GENERAL);
+        for query in ["size", "file", "limit", "import", "step", "file size", "largest file to open", "fcstd"] {
+            h.app.prefs_window.shell.filter = query.into();
+            h.frames(4);
+            let (_, _, hits) = nav(&h.ctx);
+            assert!(hits.iter().any(|hit| hit.label == "File size limits: STEP and import"), "{query}");
+            assert!(crate::scenario::rect_of("prefs:max_step_file_mb").is_some(), "{query}");
+        }
+    }
+
+    #[test]
+    fn import_limit_search_keeps_the_former_german_heading_and_field_names() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.language = "de".into();
+        crate::prefs::open_at(&mut h.app, crate::prefs::PAGE_GENERAL);
+        for (query, step, design) in [
+            ("größte", true, true),
+            ("Größte zu öffnende Datei", true, true),
+            ("Maximale Dateigröße zum Öffnen", true, true),
+            ("Größte zu öffnende Datei: STEP und Import", true, false),
+            ("Größte zu öffnende Datei: Entwurf", false, true),
+        ] {
+            h.app.prefs_window.shell.filter = query.into();
+            h.frames(4);
+            let (_, _, hits) = nav(&h.ctx);
+            assert_eq!(hits.iter().any(|hit| hit.label == "Dateigrößenlimits: STEP und Import"), step, "{query}");
+            assert_eq!(hits.iter().any(|hit| hit.label == "Dateigrößenlimits: Entwurf"), design, "{query}");
+        }
+    }
+
+    #[test]
     fn general_redesigned_controls_remain_searchable_without_duplicate_settings() {
         use egui::accesskit::Role;
         let mut h = crate::scenario::Harness::new();
@@ -17197,8 +17251,8 @@ mod settings_search_tests {
         for (query, label) in [
             ("reopen the designs", "Reopen the designs that were open last time"),
             ("autosave every", "Autosave every"),
-            ("largest file to open: step", "Largest file to open: STEP and import"),
-            ("largest file to open: design", "Largest file to open: Design"),
+            ("largest file to open: step", "File size limits: STEP and import"),
+            ("largest file to open: design", "File size limits: Design"),
             ("allow network locations", "Allow network locations in designs"),
             ("slicer that is already running", "Open files in a slicer that is already running"),
             ("print face highlight", "Print face highlight"),
@@ -17217,10 +17271,10 @@ mod settings_search_tests {
             assert_eq!(matching[0].page, crate::prefs::PAGE_GENERAL);
             let control = match label {
                 "Autosave every" => Some(("prefs:autosave_minutes", Role::SpinButton, "Minutes", h.app.autosave_minutes)),
-                "Largest file to open: STEP and import" => {
+                "File size limits: STEP and import" => {
                     Some(("prefs:max_step_file_mb", Role::SpinButton, label, h.app.preferences.max_step_file_mb as f64))
                 }
-                "Largest file to open: Design" => {
+                "File size limits: Design" => {
                     Some(("prefs:max_design_file_mb", Role::SpinButton, label, h.app.preferences.max_design_file_mb as f64))
                 }
                 "Print face highlight" => {

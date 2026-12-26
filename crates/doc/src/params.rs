@@ -318,7 +318,11 @@ impl Document {
         // A sketch's dimension that would depend on itself through a driven dimension of the same
         // sketch (#11138). Checked here, before a change is kept, and not on every evaluation of
         // the parameters: it solves the sketches that do this.
-        if let Some((_, err)) = self.own_driven_problem(&crate::driven_own::reference_map(self)) {
+        // Only a sketch with driven dimensions can: without one, the references of every parameter
+        // are not gathered.
+        if self.features.iter().any(|f| matches!(&f.kind, FeatureKind::Sketch { sketch, .. } if !sketch.driven_dimensions().is_empty()))
+            && let Some((_, err)) = self.own_driven_problem(&crate::driven_own::reference_map(self))
+        {
             return Err(DocError::Expr(err));
         }
         Ok(())
@@ -2026,6 +2030,8 @@ pub enum ParamUser {
     Mirror { occurrence: u64, name: String, input: String },
     /// An occurrence moved by an expression (`input` names the axis, e.g. `translate y`).
     Occurrence { occurrence: u64, name: String, input: String },
+    /// A weld sized by an expression (`field` says which of its settings, e.g. `size.a`).
+    Weld { weld: u64, name: String, field: String },
 }
 
 impl ParamUser {
@@ -2046,6 +2052,7 @@ impl ParamUser {
             ParamUser::Canvas { name, input, .. } => format!("canvas {name} ({input})"),
             ParamUser::Mirror { name, input, .. } => format!("mirror plane of {name} ({input})"),
             ParamUser::Occurrence { name, input, .. } => format!("occurrence {name} ({input})"),
+            ParamUser::Weld { name, field, .. } => format!("weld {name} ({field})"),
         }
     }
 }
@@ -2269,6 +2276,28 @@ impl Document {
             vals.retain(|name, _| !self.reads_driven_out_of_order(name, &index));
         }
         vals
+    }
+
+    /// The error [`Document::param_values`] gives `p`, a stored parameter whose expression reads
+    /// nothing, worked out from it alone.
+    pub(crate) fn check_constant_param(&self, p: &crate::Param) -> Result<()> {
+        let def = ParamDef { name: p.name.clone(), expr: p.expr.clone(), unit: p.unit.clone() };
+        match expr::eval_def(&def, &|n| Err(DocError::Expr(format!("unknown parameter `{n}`"))), doc_len(&self.units)) {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                let msg = e.to_string();
+                Err(DocError::Expr(msg.strip_prefix("expression: ").unwrap_or(&msg).to_string()))
+            }
+        }
+    }
+
+    /// The values of [`Document::param_values_with`] for a reader of `name` alone: only `name` is
+    /// sure to be among them. Without driven dimensions only what it reads is evaluated.
+    pub fn param_values_for(&self, name: &str, live_driven: Option<&BTreeMap<String, Value>>) -> BTreeMap<String, Value> {
+        if self.has_driven_params() || live_driven.is_some_and(|live| !live.is_empty()) {
+            return self.param_values_with(live_driven).0;
+        }
+        self.param_values_of(&[name])
     }
 
     /// Evaluate all parameters: values (mm, rad, g, unit-less…) and errors by name. Errors name
@@ -2566,6 +2595,11 @@ impl Document {
                     out.push(ParamUser::Mirror { occurrence: m.occurrence, name, input: label.into() });
                 }
             });
+        }
+        for w in &self.welds {
+            for (field, _) in w.settings.expressions.iter().filter(|(_, e)| uses(e)) {
+                out.push(ParamUser::Weld { weld: w.id, name: w.name(), field: field.clone() });
+            }
         }
         out
     }
@@ -2948,6 +2982,23 @@ impl Document {
             if r != *e {
                 *e = r;
                 n += 1;
+            }
+        }
+        // Welds sized by expressions (#24180 W35).
+        for w in &mut next.welds {
+            for (field, e) in &mut w.settings.expressions {
+                let r = numeric(e);
+                if r != *e && r.len() > crate::weld::MAX_EXPRESSION_LEN {
+                    return Err(DocError::Invalid(format!(
+                        "renaming `{old}` to `{new}` makes weld W{}'s {field} longer than {} bytes",
+                        w.number,
+                        crate::weld::MAX_EXPRESSION_LEN
+                    )));
+                }
+                if r != *e {
+                    *e = r;
+                    n += 1;
+                }
             }
         }
         // Canvas planes, and the planes mirrored occurrences are placed across.

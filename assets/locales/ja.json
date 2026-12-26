@@ -2445,7 +2445,7 @@
   "dialog.no_shown_body_show_one": "変更できる表示中のボディがありません。ボディを表示してください",
   "dialog.pattern_sketch_not_object": "ボディかフィーチャーを選んでください。スケッチはどちらでもありません。曲線はスケッチ内のパターンかミラーで繰り返すか、先に押し出してください。",
   "dialog.preview_alignment_on_hover": "ホバー時に位置合わせをプレビュー",
-  "dialog.primitive_point_tip": "X、Y、Z を埋める点: ここをクリックしてから、モデルの頂点、エッジ、面、スケッチの点、または原点をクリック。",
+  "dialog.primitive_point_tip": "X、Y、Z を埋める点: ここをクリックしてから、モデルの頂点、エッジ、面、スケッチの点や線、または原点をクリック。",
   "dialog.reference_edge_tip": "下の距離を測る基準となる、選んだ面の直線エッジ: ここをクリックしてからエッジをクリック。",
   "dialog.right_click_pick": "先に {input} を選択",
   "dialog.secondary_alignment_origins_required": "補助位置合わせには、面、円、平面、軸の原点を選択してください。",

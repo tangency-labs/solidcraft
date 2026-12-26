@@ -337,6 +337,9 @@ pub struct MenuState {
     pub(crate) radial_editor: bool,
     pub(crate) radial_editor_sketch: bool,
     pub target: Target,
+    /// The design the menu opened on ([`solidcraft_engine::Session::uid`]): its target's ids and
+    /// names mean other things in another one (see [`close_if_another_design`]).
+    session: u64,
     /// The radial ring is shown (viewport menus).
     pub radial: bool,
     /// The viewport menu shows as the pen wheel (a pen's right-click).
@@ -1525,7 +1528,11 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(act("ui.sectionViewOff", "Turn Off Section View", "section").with(json!({ "plane": plane })));
         v.push(Item::sep());
     }
-    let sketch = app.menu.ink_sketch.or_else(|| sel_sketch(app));
+    let curve_owner = sel.iter().find_map(|s| match s {
+        Sel::SketchCurve { sketch: Some(id), .. } | Sel::ExternalSketchCurve { sketch: id, .. } => Some(*id),
+        _ => None,
+    });
+    let sketch = app.menu.ink_sketch.or_else(|| sel_sketch(app)).or(curve_owner);
     if (app.session.active_sketch.is_some() || sketch.is_none()) && crate::brush_3d::has_stroke_selection(app) {
         let direct = sel.iter().all(|s| matches!(s, Sel::ExternalSketchCurve { .. }));
         if direct {
@@ -1579,13 +1586,26 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(cmd(app, "select.invert", "Invert Selection"));
         v.push(Item::sep());
     }
+    // Leave the camera to app.start so menu picks use Ctrl+8's visible-area centring.
+    let normal_to = || cmd(app, "view.normal_to", "Normal to Selection");
+    let look_at = |enabled| act("ui.lookAt", "Look At", "lookat").on(enabled);
     if let Some(sketch) = sketch.filter(|_| !solid) {
-        v.extend(sketch_items(app, sketch, true));
+        let mut items = sketch_items(app, sketch, true);
+        // Keep Look At for the entire sketch alongside the zoom-preserving curve action. The curve
+        // can be of another sketch than the menu's, where a pick of that one came first.
+        if curve_owner.is_some()
+            && let Some(index) = items.iter().position(|i| i.id == "ui.lookAt")
+        {
+            items.insert(index + 1, normal_to());
+        }
+        v.extend(items);
     } else if has(|s| matches!(s, Sel::Face { .. })) {
         let face = sel.iter().find_map(|s| if let Sel::Face { body, .. } = s { Some(body.clone()) } else { None }).unwrap_or_default();
         let (feature, sketch) = feature_and_sketch(app, picked_face_feature(app));
+        let normal = normal_to();
+        let can_look_at = normal.enabled;
         if app.preferences.navigation.nav == "solidworks" {
-            v.push(cmd(app, "view.normal_to", "Normal to Selection").with(json!({"camera": app.cam})));
+            v.push(normal);
             v.push(Item::sep());
         }
         let planar = |s: &&Sel| matches!(s, Sel::Face { body, index, .. } if crate::dialogs::planar_face(&app.session, body, *index).is_some());
@@ -1635,7 +1655,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(crate::timeline::naming_profile_sketch(app, profile, sketch));
         let values = sketch.is_some() || feature.is_some_and(|f| !crate::feature_dims::inputs(app, f).is_empty());
         v.push(act("ui.editDimensions", "Edit Dimensions", "dimension").with(json!({ "sketch": sketch, "feature": feature })).on(values));
-        v.push(act("ui.lookAt", "Look At", "lookat").on(sel.iter().any(|s| planar(&s))));
+        v.push(look_at(can_look_at));
         let marked = matches!(sel, [Sel::Face { body, index, .. }] if crate::print_face_ui::is_print_face(app, body, *index));
         v.push(cmd(app, "body.print_face", if marked { "Clear Print Face" } else { "Print Face" }).on(one_flat));
         // The face right-clicked (else the last planar one selected) starts a section on its
@@ -1685,6 +1705,8 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.retain(|i| i.enabled || i.is_sep() || i.id == "ui.repeat");
     } else if has(|s| matches!(s, Sel::Edge { .. })) {
         let body = sel.iter().find_map(|s| if let Sel::Edge { body, .. } = s { Some(body.clone()) } else { None }).unwrap_or_default();
+        let normal = normal_to();
+        v.push(if app.preferences.navigation.nav == "solidworks" { normal } else { look_at(normal.enabled) });
         v.push(cmd(app, "solid.fillet", "Fillet"));
         v.push(cmd(app, "solid.chamfer", "Chamfer"));
         v.push(Item::sep());
@@ -4126,10 +4148,19 @@ fn open_target(app: &mut SolveApp, at: Pos2, target: Target) {
     app.menu.radial = target == Target::Viewport && app.preferences.navigation.radial_context_menu && !crate::mouse_gesture::active(app);
     app.menu.wheel = None;
     app.menu.target = target;
+    app.menu.session = app.session.uid;
     app.menu.opener = None;
     app.menu.shown = false;
     app.menu.window = None;
     app.viewport.context_menu = Some(at);
+}
+
+/// Close a menu opened on another design than the one shown: a program or a second launch changed
+/// designs under it, and its rows would act on the same ids there.
+fn close_if_another_design(app: &mut SolveApp) {
+    if app.viewport.context_menu.is_some() && app.menu.session != app.session.uid {
+        close(app);
+    }
 }
 
 /// Open a menu a row of a popped-out panel asked for, in that panel's own OS window (#19364).
@@ -4143,6 +4174,7 @@ pub(crate) fn open_in_window(app: &mut SolveApp, window: egui::ViewportId, at: P
 /// Draw the open menu in a popped-out panel's OS window when one of its rows opened it (#19364).
 /// True when it is that window's menu.
 pub(crate) fn show_in_window(app: &mut SolveApp, ctx: &egui::Context) -> bool {
+    close_if_another_design(app);
     if app.viewport.context_menu.is_none() {
         return false;
     }
@@ -4337,7 +4369,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
 
 /// The open menu as JSON (for `ui.menu`).
 pub fn describe(app: &SolveApp) -> Value {
-    let Some(at) = app.viewport.context_menu else {
+    let Some(at) = app.viewport.context_menu.filter(|_| app.menu.session == app.session.uid) else {
         return json!({ "open": false, "pending": app.menu.pending.is_some() });
     };
     let mut radial = if radial_active(app) { radial_items(app) } else { Vec::new() };
@@ -4460,6 +4492,7 @@ pub fn entries(app: &SolveApp, target: &Target) -> Vec<Item> {
 
 /// Pick an item of the open menu by id or label (for `ui.menuPick`).
 pub fn pick(app: &mut SolveApp, key: &str) -> Result<Value, String> {
+    close_if_another_design(app);
     let Some(at) = app.viewport.context_menu else { return Err("no menu is open".into()) };
     let target = app.menu.target.clone();
     let mut all = if radial_active(app) { radial_items(app) } else { Vec::new() };
@@ -4521,6 +4554,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     show_rename(app, ctx);
     crate::design_properties::show_object(app, ctx);
     crate::quick_menu::watch(app, ctx);
+    close_if_another_design(app);
     if app.viewport.context_menu.is_none() {
         return;
     }
@@ -5111,6 +5145,38 @@ mod tests {
         h.app.session.selection = vec![Sel::SketchConstraint { id: dim(&h, &p2).id }];
         let menu = items(&h.app, &Target::Viewport);
         assert!(!menu.iter().any(|i| i.id == "sketch.toggle_diameter"), "two ordinary lines have no diameter");
+    }
+
+    /// A menu's rows act by ids and names that every design reuses. One still open when a program
+    /// shows another design closes, so its Delete cannot take that design's feature.
+    #[test]
+    fn a_menu_closes_when_another_design_is_shown() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        crate::documents::new_design(&mut h.app);
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        h.frames(2);
+        let id = h.app.session.doc.features[0].id;
+        let at = egui::pos2(400.0, 300.0);
+        open_for(&mut h.app, at, Target::Feature { id });
+        h.frames(2);
+        assert_eq!(describe(&h.app)["open"], true);
+
+        assert_eq!(h.call("engine.execute", json!({"command": "view.next_tab"}))["ok"], true);
+        // A pick before the next frame is refused too.
+        let picked = h.call("ui.menuPick", json!({"item": "ui.delete"}));
+        h.frames(2);
+        assert_eq!(h.app.session.doc.features.len(), 1, "the other design keeps its box: {picked}");
+        assert!(h.app.viewport.context_menu.is_none());
+
+        // The same when the design is replaced in its tab.
+        let id = h.app.session.doc.features[0].id;
+        open_for(&mut h.app, at, Target::Feature { id });
+        h.frames(2);
+        assert_eq!(h.call("engine.execute", json!({"command": "file.new"}))["ok"], true);
+        h.frames(2);
+        assert!(h.app.viewport.context_menu.is_none());
     }
 
     #[test]
