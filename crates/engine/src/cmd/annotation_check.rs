@@ -5,17 +5,23 @@
 //! `bend_note.list` gives it. Beside those, three rules of its own: a frame, datum feature or
 //! surface texture names a face or edge of a body of another component than its plane's, a frame or
 //! datum feature on a plane dimension needs that dimension to measure a feature of size, and two
-//! surface textures ask different things of one parameter on one face. Nothing is refused or changed.
+//! surface textures ask different things of one parameter on one face. Whether a frame's type,
+//! datums and zone fit what it is on is [`super::annotation_rules`]', which `annotation.choices`
+//! asks too. Nothing is refused or changed.
+
+use std::collections::BTreeMap;
 
 use serde_json::Value;
 use solidcraft_doc::annotations::{AnnotationPlane, ModelControls};
 use solidcraft_doc::drawing::dimension::Status;
 use solidcraft_doc::drawing::gdt::Attention;
+use solidcraft_sketch::ConstraintKind;
 
 use super::CommandSpec;
-use super::annotation::{PlaneNow, plane_now, reference_status};
+use super::annotation::{PlaneNow, plane_now, reference_status, standard_of};
+use super::annotation_rules::{Asked, End, RULES, datums_of, element, fix, judge, named, shown_on, span};
 use super::annotation_texture::conflicts;
-use crate::schema::annotation::{CheckCount, CheckFinding, CheckKind, CheckParams, CheckResult, CheckedRecord};
+use crate::schema::annotation::{CheckCount, CheckFinding, CheckKind, CheckParams, CheckResult, CheckedRecord, UncheckedResult};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
@@ -28,7 +34,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CHECK, "Check Annotatio
     .read_only()
     .contract(&CONTRACT)
     .output(output_schema_for::<CheckResult>)
-    .params("component?: id (default: every component) → {findings: [{kind, object: {kind: plane|frame|datum|dimension|texture|bend_note, id}, plane?, component, why, fix}], counts: [{kind, count}]}: what makes the model annotations wrong, in plane order (on each plane: the plane, its dimensions, datums, frames, surface textures), then the bend notes. kind is one of a closed list: lost, ambiguous, suppressed, failed, unmeasurable (a plane, frame, datum, plane dimension, surface texture or bend note whose reference isn't found as one thing, depends on a suppressed or failed feature, or can't be worked out yet; a plane's dimensions, frames, datums and surface textures are not listed again for their plane's status), missing_datum (a frame naming a datum letter no datum feature of its component has), invalid_frame (a frame whose grammar its component's standard or its pick refuses), duplicate_datum (a datum feature whose letters another of its component has too), other_component (a frame, datum feature or surface texture on a face or edge of a body of another component than its plane's), not_a_size (a frame or datum feature on a plane dimension that measures no feature of size: one end at the centre of a circle or arc, a pattern's spacing, a length along an arc, or two faces that face the same way), conflicting_texture (a surface texture that gives a parameter another value or acceptance rule than an earlier one on the same face, or a lower limit above the other's upper one; µin are compared with µm by their exact ratio). fix says what fixes it and with which command. Lost records are kept, never deleted. Read-only: the same design always gives the same answer.")];
+    .params("component?: id (default: every component) → {findings: [{kind, object: {kind: plane|frame|datum|dimension|texture|bend_note, id}, plane?, component, why, fix}], counts: [{kind, count}], unchecked?: [{rule, object, plane, component, why}]}: what makes the model annotations wrong, in plane order (on each plane: the plane, its dimensions, datums, frames, surface textures), then the bend notes. kind is one of a closed list: lost, ambiguous, suppressed, failed, unmeasurable (a plane, frame, datum, plane dimension, surface texture or bend note whose reference isn't found as one thing, depends on a suppressed or failed feature, or can't be worked out yet; a plane's dimensions, frames, datums and surface textures are not listed again for their plane's status), missing_datum (a frame naming a datum letter no datum feature of its component has), invalid_frame (a frame whose grammar its component's standard or its pick refuses), duplicate_datum (a datum feature whose letters another of its component has too), other_component (a frame, datum feature or surface texture on a face or edge of a body of another component than its plane's), not_a_size (a frame or datum feature on a plane dimension that measures no feature of size: one end at the centre of a circle or arc, a pattern's spacing, a length along an arc, or two faces that face the same way), conflicting_texture (a surface texture that gives a parameter another value or acceptance rule than an earlier one on the same face, or a lower limit above the other's upper one; µin are compared with µm by their exact ratio), shape_mismatch (a form tolerance on a shape it is not the form of, such as flatness on a hole's wall), self_datum (a frame naming its own feature as a datum), angle_mismatch (parallelism or perpendicularity whose first datum with a direction isn't at 0° or 90° to its feature), no_datum_axis (a runout with no datum that gives an axis), zone_shape (a diameter zone on the distance between two flat faces). The last five are read off the exact model and are the rules annotation.choices {plane, controls} answers by; unchecked lists each frame they couldn't judge (a free-form face, a datum not found) and why. fix says what fixes it and with which command. Lost records are kept, never deleted. Read-only: the same design always gives the same answer.")];
 
 fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let request: CheckParams = crate::schema::read(CHECK, p)?;
@@ -37,6 +43,9 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let gdt = annotations.findings(&s.doc.units);
     let conflicts = conflicts(s);
     let mut findings = Vec::new();
+    let mut unchecked = Vec::new();
+    // Each component's datum features on the model, read once.
+    let mut datums = BTreeMap::new();
     for plane in annotations.planes.iter().filter(|p| wanted(p.component)) {
         let on = |kind: CheckKind, record: &str, id: Value, why: String, fix: String| CheckFinding {
             kind,
@@ -86,6 +95,29 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
                 )),
                 _ => None,
             }));
+            // Whether it fits what it is on is asked of a frame that is found and that its standard
+            // can write.
+            if found.iter().all(|(kind, ..)| matches!(kind, CheckKind::MissingDatum | CheckKind::OtherComponent)) {
+                let known = datums.entry(plane.component).or_insert_with(|| datums_of(s, plane.component));
+                let asked = Asked {
+                    characteristic: frame.characteristic,
+                    zone: frame.zone.shape,
+                    on: &element(s, plane, &now, &frame.controls),
+                    datums: &named(known, frame.datums.iter().map(|d| d.identifier.as_str())),
+                    named: true,
+                };
+                let verdict = judge(RULES, standard_of(s, plane.component), &asked);
+                if found.is_empty() {
+                    unchecked.extend(verdict.unchecked.into_iter().map(|(rule, why)| UncheckedResult {
+                        rule,
+                        object: CheckedRecord { kind: "frame".into(), id: frame.id.into() },
+                        plane: plane.id,
+                        component: plane.component,
+                        why,
+                    }));
+                }
+                found.extend(verdict.mismatches.into_iter().map(|(kind, why)| (kind, why, fix(kind))));
+            }
             findings.extend(found.into_iter().map(|(kind, why, fix)| on(kind, "frame", frame.id.into(), why, fix)));
         }
         for texture in &plane.textures {
@@ -119,7 +151,7 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
         .map(|&kind| CheckCount { kind, count: findings.iter().filter(|f| f.kind == kind).count() })
         .filter(|count| count.count > 0)
         .collect();
-    serde_json::to_value(CheckResult { findings, counts }).map_err(EngineError::from)
+    serde_json::to_value(CheckResult { findings, counts, unchecked }).map_err(EngineError::from)
 }
 
 /// The finding a status makes, and why, when it is not ok. `what` names what the record depends on.
@@ -166,7 +198,7 @@ fn reference_findings(
     record: &str,
 ) -> Vec<(CheckKind, String, String)> {
     let mut out = Vec::new();
-    if let Some((kind, why)) = kind_of(reference_status(s, plane, controls), "its reference") {
+    if let Some((kind, why)) = kind_of(reference_status(s, plane, || now, controls), "its reference") {
         out.push((kind, why, status_fix(kind, record)));
     } else if let ModelControls::Dimension { constraint } = controls
         && let Some(why) = not_a_size(s, plane, now, constraint)
@@ -179,26 +211,30 @@ fn reference_findings(
             ),
         ));
     }
-    let body = match controls {
-        ModelControls::Face { face, .. } if face.path.is_empty() => Some((&face.body, face.origin_feature)),
-        ModelControls::Edge { edge, .. } if edge.path.is_empty() => Some((&edge.body, edge.origin_feature)),
-        _ => None,
-    };
-    if let Some((body, feature)) = body {
-        let owner = s.doc.body_component(body, feature);
-        if owner != plane.component {
-            let pick = if record == "texture" { "a face" } else { "a face or edge" };
-            out.push((
-                CheckKind::OtherComponent,
-                format!("body `{body}` belongs to component {owner}, and its plane to component {}", plane.component),
-                format!(
-                    "pick {pick} of component {} with annotation.{record}.edit {{{record}, set: {{controls}}}}, or add it again on a plane of component {owner}",
-                    plane.component
-                ),
-            ));
-        }
+    if let Some((body, owner)) = other_component(s, plane, controls) {
+        let pick = if record == "texture" { "a face" } else { "a face or edge" };
+        out.push((
+            CheckKind::OtherComponent,
+            format!("body `{body}` belongs to component {owner}, and its plane to component {}", plane.component),
+            format!(
+                "pick {pick} of component {} with annotation.{record}.edit {{{record}, set: {{controls}}}}, or add it again on a plane of component {owner}",
+                plane.component
+            ),
+        ));
     }
     out
+}
+
+/// The body whose face or edge `controls` names, and its component, when that is another than
+/// `plane`'s.
+pub(super) fn other_component<'a>(s: &Session, plane: &AnnotationPlane, controls: &'a ModelControls) -> Option<(&'a str, u64)> {
+    let (body, feature) = match controls {
+        ModelControls::Face { face, .. } if face.path.is_empty() => (&face.body, face.origin_feature),
+        ModelControls::Edge { edge, .. } if edge.path.is_empty() => (&edge.body, edge.origin_feature),
+        _ => return None,
+    };
+    let owner = s.doc.body_component(body, feature);
+    (owner != plane.component).then_some((body.as_str(), owner))
 }
 
 /// Why plane dimension `constraint` measures no feature of size, when that can be told: one end at
@@ -207,9 +243,8 @@ fn reference_findings(
 /// so is a distance between two faces that face each other, inside or outside the material. A
 /// distance that doesn't run between two model edges, faces or corners tells nothing, and nothing
 /// is listed.
-fn not_a_size(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, constraint: &str) -> Option<String> {
-    use solidcraft_geom::{PlaneGeom, Vec2Geom};
-    use solidcraft_sketch::{ConstraintKind, CurveKind, DimFrame, LinkSource};
+pub(super) fn not_a_size(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, constraint: &str) -> Option<String> {
+    use solidcraft_sketch::CurveKind;
     let sketch = &now.sketch;
     let c = sketch.constraints.iter().find(|c| c.id == constraint)?;
     let centre = |p: &usize| {
@@ -218,51 +253,42 @@ fn not_a_size(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, constraint: 
         )
     };
     let (points, _) = c.kind.indices();
-    // Each end of a distance, by the sketch point or curve it measures to.
-    let ends: [Option<&str>; 2] = match c.kind {
+    match c.kind {
         ConstraintKind::Radius { .. } | ConstraintKind::Diameter { .. } | ConstraintKind::LinearDiameter { .. } => return None,
         ConstraintKind::PatternSpacing { .. } => return Some("it measures a pattern's spacing, a location and not a size".into()),
         ConstraintKind::ArcLength { .. } => return Some("it measures a length along an arc, not a size".into()),
         _ if points.iter().any(centre) => {
             return Some("one of its ends is the centre of a circle or arc: it locates that centre, and a location is not a size".into());
         }
-        ConstraintKind::Distance { p, q, .. } | ConstraintKind::DistanceX { p, q, .. } | ConstraintKind::DistanceY { p, q, .. } => {
-            [sketch.points.get(p).and_then(|x| x.link.as_deref()), sketch.points.get(q).and_then(|x| x.link.as_deref())]
-        }
-        ConstraintKind::PointLineDistance { p, l, .. } => {
-            [sketch.points.get(p).and_then(|x| x.link.as_deref()), sketch.curves.get(l).and_then(|x| x.link.as_deref())]
-        }
-        _ => return None,
-    };
-    let [Some(a), Some(b)] = ends else { return None };
-    if a == b {
+        _ => {}
+    }
+    let st = s.model.state();
+    let (shown, frame) = shown_on(s, plane)?;
+    let span = span(s, &shown, plane, sketch, &c.kind, &frame)?;
+    if span.one_edge {
         return None;
     }
-    let DimFrame::Linear { dir, .. } = solidcraft_sketch::dim_frame(sketch, &c.kind)? else { return None };
-    let st = s.model.state();
-    let frame = s.doc.annotation_plane_frame(&s.doc.evaluation_values(), &st, plane).ok()?;
-    let (along, across, side) = (frame.dir_to_world(dir), frame.normal(), frame.dir_to_world(dir.perp()));
     // A step a thousandth of the size, within reason: past the end along the dimension, and a
     // step either way across and beside it, for an end on an edge or a corner.
     let step = c.kind.value().map_or(1e-3, |v| (v.abs() * 1e-3).clamp(1e-4, 0.05));
-    // Which way along the dimension the material lies from the model point link `id` projects:
-    // Some(true) ahead only, Some(false) behind only, None when that can't be told.
-    let material_ahead = |id: &str| {
-        let link = sketch.links.iter().find(|l| l.id == id)?;
-        let (LinkSource::Edge { body, at } | LinkSource::Face { body, at } | LinkSource::Vertex { body, at }) = &link.source else { return None };
-        let b = st.body(body)?;
+    // Which way along the dimension the material lies from the model point `end` is, looked at in the
+    // body's own place: Some(true) ahead only, Some(false) behind only, None when that can't be told.
+    let material_ahead = |end: &End<'_>| {
+        let b = st.body(end.body)?;
+        let [along, across, side] = [span.along, span.through, span.beside].map(|way| solidcraft_doc::apply_vector(&end.own, way));
         // A probe the kernel can't classify leaves the end untold.
         let inside = |p| b.body.classify_point(p).ok().map(|class| class == solidcraft_kernel::PointClass::Inside);
         let (mut ahead, mut behind) = (false, false);
         for depth in [-step, 0.0, step] {
             for beside in [-step, 0.0, step] {
-                let near = *at + across * depth + side * beside;
+                let near = end.at + across * depth + side * beside;
                 ahead |= inside(near + along * step)?;
                 behind |= inside(near - along * step)?;
             }
         }
         (ahead != behind).then_some(ahead)
     };
+    let [a, b] = &span.ends;
     (material_ahead(a)? == material_ahead(b)?)
         .then(|| "its two ends are on faces that face the same way, as a step's are: it measures a location, not a size".into())
 }

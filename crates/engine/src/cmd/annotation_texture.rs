@@ -5,6 +5,7 @@
 //! and `annotation.check`, and the texture is never moved to another face. Values stay in the unit
 //! they were given in, whatever unit the design has.
 
+use std::cell::LazyCell;
 use std::collections::BTreeMap;
 
 use serde_json::Value;
@@ -12,7 +13,7 @@ use solidcraft_doc::annotations::{Annotations, ModelControls, ModelTexture};
 use solidcraft_geom::surface_texture::{AcceptanceRule, AmplitudeUnit, Indication, Specification, ToleranceType};
 
 use super::CommandSpec;
-use super::annotation::{attention, json, plane_of, read_controls, references};
+use super::annotation::{attention, json, plane_now, plane_of, read_controls, references};
 use crate::params::bad;
 use crate::schema::annotation::{ChangeResult, ItemResult};
 use crate::schema::annotation_texture::{TextureAddParams, TextureEditParams, TextureParams};
@@ -46,7 +47,7 @@ pub static COMMANDS: &[CommandSpec] = &[
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let request: TextureAddParams = crate::schema::read(ADD, p)?;
     let plane = plane_of(s, request.plane, ADD)?;
-    let controls = read_controls(s, &plane, &request.controls.0, ADD)?;
+    let controls = read_controls(s, &s.doc, &plane, &request.controls.0, ADD)?;
     let id = s.doc.next_item_id()?;
     let texture = ModelTexture { id, controls, at: request.at, indication: request.indication.0 };
     let mut probe = s.doc.annotations.clone();
@@ -69,7 +70,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         s.doc.annotations.texture(id).map(|(p, t)| (p.clone(), t.clone())).ok_or_else(|| bad(EDIT, format!("no surface texture {id}")))?;
     let mut new = old.clone();
     if let Some(controls) = &request.set.controls {
-        new.controls = read_controls(s, &plane, &controls.0, EDIT)?;
+        new.controls = read_controls(s, &s.doc, &plane, &controls.0, EDIT)?;
     }
     if let Some(at) = request.set.at {
         new.at = at;
@@ -111,7 +112,8 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn texture_reply(s: &Session, annotations: &Annotations, id: u64) -> Result<ItemResult> {
     let (plane, texture) = annotations.texture(id).ok_or_else(|| bad(INSPECT, format!("no surface texture {id}")))?;
-    let (status, attention) = attention(s, annotations, plane, &texture.controls, id);
+    let now = LazyCell::new(|| plane_now(s, plane));
+    let (status, attention) = attention(s, annotations, plane, || &now, &texture.controls, id);
     Ok(ItemResult {
         kind: "texture".into(),
         id: id.into(),

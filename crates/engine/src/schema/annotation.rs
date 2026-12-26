@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::drawing_dimension::{EdgeParam, FaceParam};
-use super::drawing_gdt::{CharacteristicParam, ChoiceResult, DatumRefParam, MaterialParam, StandardParam};
+use super::drawing_gdt::{CharacteristicParam, DatumRefParam, MaterialParam, StandardParam};
 
 /// What an annotation plane lies on: `{plane: "XY"}` (an origin plane, XY, XZ or YZ, or a
 /// construction plane by name), `{view: "front"}` (a fixed plane square to a standard view:
@@ -256,27 +256,82 @@ pub enum ModelPickKind {
     Size,
 }
 
-/// What `annotation.choices` takes.
+/// What `annotation.choices` takes: `pick` for what a kind of pick allows, or `plane` and
+/// `controls` for what fits the picked face, edge or dimension itself.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct ChoicesParams {
+    /// With `plane`, the plane's component.
     #[serde(default)]
     pub component: u64,
-    pub pick: ModelPickKind,
+    /// Needed without `controls`, which say it themselves.
+    #[serde(default)]
+    pub pick: Option<ModelPickKind>,
     pub characteristic: CharacteristicParam,
+    /// The annotation plane the frame would go on.
+    #[serde(default)]
+    pub plane: Option<u64>,
+    /// What the frame would control, as `annotation.frame.add` takes it.
+    #[serde(default)]
+    pub controls: Option<ModelControlsParam>,
+    /// The datums the frame would name, in its order (default: whichever of the component's fits).
+    #[serde(default)]
+    pub datums: Vec<DatumRefParam>,
 }
 
-/// What `annotation.choices` returns: `drawing.gdt.choices`' reply for a component.
+/// What `annotation.choices` returns: `drawing.gdt.choices`' reply for a component, and with
+/// `controls` what the pick is and which rule each unfitting choice breaks.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ChoicesResult {
     pub standard: String,
-    pub characteristics: Vec<ChoiceResult>,
-    pub options: Vec<ChoiceResult>,
+    /// With `controls`: what the pick is on the exact model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shape: Option<ShapeWord>,
+    pub characteristics: Vec<ModelChoiceResult>,
+    pub options: Vec<ModelChoiceResult>,
     pub needs_datum: bool,
     pub letters: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_letter: Option<String>,
+}
+
+/// One choice: open, or why not.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ModelChoiceResult {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why_not: Option<String>,
+    /// With `controls`: the rule it doesn't fit the pick by, as `annotation.check` names it. A
+    /// `why_not` without a rule is the grammar's: a frame like that is refused. One with a rule is
+    /// still accepted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule: Option<CheckKind>,
+    /// With `controls`: why it can't be told whether it fits. It stays open.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unchecked: Option<String>,
+}
+
+/// What a picked face, edge or dimension is on the exact model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ShapeWord {
+    FlatFace,
+    CylinderFace,
+    ConeFace,
+    SphereFace,
+    TorusFace,
+    /// A face held as a spline surface that isn't flat.
+    FreeformFace,
+    StraightEdge,
+    /// A circle or an arc.
+    RoundEdge,
+    /// A diameter or radius dimension.
+    Diameter,
+    /// A dimension between two flat faces.
+    Width,
+    /// The model doesn't say.
+    Unknown,
 }
 
 /// A frame, a datum or a surface texture, as add, inspect and the list give it.
@@ -423,10 +478,21 @@ pub enum CheckKind {
     /// A surface texture that gives a parameter another value, or another acceptance rule, than an
     /// earlier one on the same face.
     ConflictingTexture,
+    /// A form tolerance on a shape it is not the form of, such as flatness on a hole's wall.
+    ShapeMismatch,
+    /// A frame that names its own feature as a datum.
+    SelfDatum,
+    /// Parallelism or perpendicularity whose first datum with a direction isn't at 0° or 90° to its
+    /// feature.
+    AngleMismatch,
+    /// A runout with no datum that gives an axis.
+    NoDatumAxis,
+    /// A diameter zone on a feature with no axis.
+    ZoneShape,
 }
 
 impl CheckKind {
-    pub const ALL: &[CheckKind] = &[
+    pub const ALL: &'static [CheckKind] = &[
         CheckKind::Lost,
         CheckKind::Ambiguous,
         CheckKind::Suppressed,
@@ -438,6 +504,11 @@ impl CheckKind {
         CheckKind::OtherComponent,
         CheckKind::NotASize,
         CheckKind::ConflictingTexture,
+        CheckKind::ShapeMismatch,
+        CheckKind::SelfDatum,
+        CheckKind::AngleMismatch,
+        CheckKind::NoDatumAxis,
+        CheckKind::ZoneShape,
     ];
 }
 
@@ -472,9 +543,24 @@ pub struct CheckCount {
     pub count: usize,
 }
 
+/// A frame a rule of what fits what couldn't judge: not wrong, and not known to be right.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct UncheckedResult {
+    /// The rule, by the kind its finding would have.
+    pub rule: CheckKind,
+    pub object: CheckedRecord,
+    pub plane: u64,
+    pub component: u64,
+    /// What couldn't be told.
+    pub why: String,
+}
+
 /// What `annotation.check` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct CheckResult {
     pub findings: Vec<CheckFinding>,
     pub counts: Vec<CheckCount>,
+    /// What the rules couldn't judge (left out when there is none).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unchecked: Vec<UncheckedResult>,
 }
