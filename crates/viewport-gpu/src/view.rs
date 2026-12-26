@@ -378,6 +378,17 @@ pub fn lifted_width(width: f32, normals: [[f32; 3]; 2]) -> u32 {
     0x8000_0000 | (w << 24) | (b << 12) | a
 }
 
+/// The width word of a cosmetic thread's stroke ([`GpuScene::hatch_line`]): the top bits 011 (no line
+/// is 2^65 pixels wide, so no plain width has them), then in 14 bits each the diameter of the thread
+/// and how far apart its strokes are, in millimetres. Each is an `f32` from 2^-14 up to 2^18 cut to
+/// its last 5 exponent bits and its first 9 fraction bits (`hatch_mm` in the shader).
+fn hatch_width(apart: f32, diameter: f32) -> u32 {
+    let bits = |mm: f32| ((mm.clamp(HATCH_MM[0], HATCH_MM[1]).to_bits() >> 14) - (HATCH_MM[0].to_bits() >> 14)) & 0x3fff;
+    0x6000_0000 | (bits(diameter) << 14) | bits(apart)
+}
+/// The least and the greatest length a [`hatch_width`] holds: 2^-14 mm, and just under 2^18 mm.
+const HATCH_MM: [f32; 2] = [1.0 / 16384.0, 262_143.0];
+
 /// A unit normal in octahedral form, 6 bits a component (12 bits); a zero or non-finite
 /// normal is 0, which reads back as "unknown".
 fn octahedral6(n: [f32; 3]) -> u32 {
@@ -1570,6 +1581,12 @@ impl GpuScene {
     pub fn lifted_line_word(&mut self, a: [f32; 3], b: [f32; 3], c: PaletteIndex, word: u32) {
         self.lines.extend_from_slice(&line_record(a, b, c, word));
     }
+    /// A stroke of a cosmetic thread, whose neighbours are `apart` millimetres away on a wall of this
+    /// `diameter`. The shader fades it where either is small on the screen (`hatch_fade`), so the
+    /// scene stays as it is while the view zooms.
+    pub fn hatch_line(&mut self, a: [f32; 3], b: [f32; 3], c: PaletteIndex, [apart, diameter]: [f32; 2]) {
+        self.lines.extend_from_slice(&line_record(a, b, c, hatch_width(apart, diameter)));
+    }
     pub fn line(&mut self, a: [f32; 3], b: [f32; 3], c: PaletteIndex, width: f32, on_top: bool) {
         let out = if on_top { &mut self.overlay } else { &mut self.lines };
         out.extend_from_slice(&line_record(a, b, c, width.to_bits()));
@@ -1588,7 +1605,7 @@ impl GpuScene {
 }
 
 /// One line's [`LINE_SIZE`] bytes: its ends, its palette index and its width word (an `f32`'s
-/// bits, or [`lifted_width`]'s).
+/// bits, [`lifted_width`]'s or [`hatch_width`]'s).
 fn line_record(a: [f32; 3], b: [f32; 3], c: PaletteIndex, width: u32) -> [u8; LINE_SIZE] {
     let mut out = [0u8; LINE_SIZE];
     let words = a.into_iter().chain(b).map(f32::to_bits).chain([c.0, width]);
@@ -8740,6 +8757,33 @@ mod glass_tests {
         assert_eq!(cut(&[(3, 6)], &[(0, 3), (6, 9)]), r(&[(3, 6)]));
         assert_eq!(cut(&[(0, 30)], &[(0, 30)]), r(&[]));
         assert_eq!(cut(&[(0, 12), (15, 24)], &[]), r(&[(0, 12), (15, 24)]));
+    }
+
+    /// A thread stroke's width word holds its two lengths to a 512th, reads back in the shader's way,
+    /// and is told from every other line's; lengths past what it holds are the nearest it does.
+    #[test]
+    fn a_thread_strokes_width_word_holds_its_sizes() {
+        let is_hatch = |word: u32| word & 0xe000_0000 == 0x6000_0000;
+        let read = |bits: u32| f32::from_bits(((bits & 16383) + 57856) << 14);
+        for apart in [0.000_1f32, 0.2, 0.5, 1.75, 3.5, 100.0] {
+            for diameter in [0.3f32, 3.0, 12.0, 47.9, 200_000.0] {
+                let word = hatch_width(apart, diameter);
+                assert!(is_hatch(word) && word & 0x1000_0000 == 0, "{word:x}");
+                let near = |got: f32, want: f32| got <= want && got > want * (1.0 - 1.0 / 512.0);
+                assert!(near(read(word), apart) && near(read(word >> 14), diameter), "{apart} {diameter}: {word:x}");
+            }
+        }
+        for odd in [f32::NAN, -1.0, 0.0, f32::INFINITY, f32::MAX] {
+            let got = read(hatch_width(odd, odd));
+            assert!(is_hatch(hatch_width(odd, odd)) && (HATCH_MM[0]..=HATCH_MM[1]).contains(&got), "{odd}: {got}");
+        }
+        for width in [0.0f32, 0.85, EDGE_WIDTH, 2.0, 6.0, 64.0, 10_000.0, -1.0] {
+            assert!(!is_hatch(width.to_bits()), "{width}");
+            assert!(!is_hatch(lifted_width(width, [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0]])), "{width}");
+        }
+        let mut sc = GpuScene::default();
+        sc.hatch_line([1.0; 3], [2.0; 3], PaletteIndex(7), [0.5, 3.0]);
+        assert_eq!(sc.lines, line_record([1.0; 3], [2.0; 3], PaletteIndex(7), hatch_width(0.5, 3.0)));
     }
 
     /// A line is written as one record: its ends, its palette index and its width word, each
