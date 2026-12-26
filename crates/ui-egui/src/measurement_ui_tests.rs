@@ -541,6 +541,41 @@ fn measure_lists_a_faces_perimeter_after_its_area() {
     assert!(plain[1].starts_with("Perimeter  "), "{plain:?}");
 }
 
+/// #37691: a flat face's second moments of area are folded away at first; opened, they show with the
+/// centroid and the axes. A round face has none.
+#[test]
+fn measure_folds_a_flat_faces_second_moments_of_area() {
+    const HEADER: &str = "dialog:section:Second moments of area";
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.length_decimals = 2;
+    h.app.run("solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Plate"})).unwrap();
+    h.app.run("solid.hole", json!({"position": [10, 5, 5], "diameter": 4})).unwrap();
+    let face = |h: &Harness, x: f64, y: f64, z: f64| {
+        let point = cad_values::Vec3::new(x, y, z);
+        let st = crate::open_meshing::session_world(&h.app.session);
+        let index = solidcraft_engine::doc::appearance::face_index_at(st.body("Plate").unwrap(), point).unwrap();
+        Sel::Face { body: "Plate".into(), index, point }
+    };
+    h.app.session.selection = vec![face(&h, 3.0, 3.0, 5.0)];
+    h.app.start("inspect.measure");
+    h.call("ui.view", json!({"view":"fit"}));
+    h.frames(3);
+    assert!(!painted_text(&mut h).iter().any(|s| s.contains("mm⁴")), "folded at first");
+    h.step(&json!({"click": {"handle": HEADER}})).unwrap();
+    h.frames(3);
+    let text = painted_text(&mut h);
+    for want in ["1654.10 mm⁴", "6654.10 mm⁴", "Centroid  10.00 mm, 5.00 mm, 5.00 mm", "X axis  1.0000, 0.0000, 0.0000"] {
+        assert!(text.iter().any(|s| s == want), "{want}: {text:?}");
+    }
+    let wall = face(&h, 12.0, 5.0, 2.5);
+    let mut d = h.app.dialog.take().unwrap();
+    d.inputs[0].items = vec![wall];
+    h.app.dialog = Some(d);
+    h.frames(3);
+    assert!(crate::scenario::rect_of(HEADER).is_none(), "a hole's wall isn't flat");
+}
+
 /// Snap points (#5912): hovering each hole's rim wakes its centre, and clicking the
 /// centres measures centre to centre: 30 mm between Ø6 and Ø8 holes at x = 15 and x = 45.
 #[test]
@@ -1024,4 +1059,58 @@ fn spacing_evidence(h: &mut Harness, name: &str) {
             image.save(std::path::Path::new(&dir).join(name)).unwrap();
         }
     }
+}
+
+/// Measure's "Area inside several edges" option (#37717): off, a third pick starts over; on, the
+/// edges round an opening add up to the area inside and the perimeter. It and the spacing option
+/// turn each other off.
+#[test]
+fn measure_area_option_gives_the_area_inside_an_opening() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.length_decimals = 2;
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length":40,"width":24,"height":5,"corner":[-20,-12,0],"body_name":"Plate"})).unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":6,"height":5,"corner":[-5,-3,0],"operation":"cut"})).unwrap();
+    h.app.start("inspect.measure");
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    let pick = |h: &mut Harness, [x, y]: [f64; 2]| {
+        let point = cad_values::Vec3::new(x, y, 5.0);
+        let index = {
+            let st = crate::open_meshing::session_world(&h.app.session);
+            let mesh = st.body("Plate").unwrap().mesh();
+            mesh.edges.iter().position(|e| e.windows(2).any(|w| point.dist_to_segment(w[0], w[1]) < 1e-6)).unwrap()
+        };
+        let mut d = h.app.dialog.take().unwrap();
+        d.pick(&h.app.session, Sel::Edge { body: "Plate".into(), index, point });
+        h.app.dialog = Some(d);
+    };
+    let sides = [[-5.0, 0.0], [5.0, 0.0], [0.0, 3.0], [0.0, -3.0]];
+    for side in &sides[..3] {
+        pick(&mut h, *side);
+    }
+    assert_eq!(measure_picks(&h), 1, "off, a third pick starts over from itself");
+
+    h.step(&json!({"click":{"handle":"measure:spacing"}})).unwrap();
+    h.step(&json!({"click":{"handle":"measure:enclosed"}})).unwrap();
+    h.frames(3);
+    assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Measure { spacing: false, enclosed: true, .. }));
+    for side in [sides[0], sides[1]] {
+        pick(&mut h, side);
+    }
+    h.frames(2);
+    let text = painted_text(&mut h);
+    assert!(text.iter().any(|s| s.contains("one closed loop")), "three sides: {text:?}");
+    pick(&mut h, sides[3]);
+    h.frames(2);
+    let text = painted_text(&mut h);
+    for want in ["Enclosed area", "60.00 mm²", "Perimeter", "32.00 mm"] {
+        assert!(text.iter().any(|s| s == want), "{want}: {text:?}");
+    }
+    let place = |of: &str| text.iter().position(|s| s.starts_with(of)).unwrap();
+    assert!(place("Enclosed area") < place("Item 1"), "the area comes before the edges' lengths: {text:?}");
+    h.step(&json!({"click":{"handle":"measure:spacing"}})).unwrap();
+    h.frames(3);
+    assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Measure { spacing: true, enclosed: false, .. }));
 }

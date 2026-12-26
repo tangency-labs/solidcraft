@@ -72,8 +72,8 @@ pub fn spot_settings(point: [f64; 3], diameter: f64) -> WeldSettings {
 /// problem anywhere means no points.
 pub fn read_points(bytes: &[u8]) -> Result<Vec<PointRow>, Vec<RowError>> {
     let text = std::str::from_utf8(bytes).map_err(|e| vec![whole(format!("the file is not UTF-8 text (first bad byte at {})", e.valid_up_to()))])?;
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut records = records(text).map_err(|e| vec![e])?.into_iter();
+    let text = crate::csv::line_feeds(text.strip_prefix('\u{feff}').unwrap_or(text));
+    let mut records = records(&text).map_err(|e| vec![e])?.into_iter();
     let Some((_, header)) = records.next() else { return Err(vec![whole("the file is empty: it needs a header row")]) };
     let columns = columns(&header).map_err(|e| vec![e])?;
     let rows: Vec<(usize, Vec<String>)> = records.collect();

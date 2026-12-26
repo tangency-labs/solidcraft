@@ -43,7 +43,9 @@ use std::collections::{HashMap, HashSet};
 
 use solidcore_record::Vec3;
 use solidcore_record::brep as b;
+use solidcore_record::brep::blend::BlendDefinition;
 
+use crate::core::MAX_VALUE;
 use crate::flat::{self, *};
 use crate::history::{Order, Piece};
 use crate::import::Arrays;
@@ -204,7 +206,7 @@ impl Brep {
     fn with_definitions(&self, record: &mut b::Brep, order: &Order) -> Res<()> {
         let definitions = crate::core::definition::definitions(self.core()).map_err(ExportError::Smlib)?;
         for (i, definition) in definitions.into_iter().enumerate() {
-            let Some(definition) = definition else { continue };
+            let Some(mut definition) = definition else { continue };
             let at = if order.faces.is_empty() { i } else { *order.faces.get(i).ok_or_else(|| invalid("a face the order does not place"))? };
             let face = record.faces.get_mut(at).ok_or_else(|| invalid("a face the record does not have"))?;
             let net = face.nurbs.as_ref().unwrap_or(&face.surface);
@@ -212,6 +214,10 @@ impl Brep {
                 continue;
             }
             let net = face.nurbs.take().unwrap_or_else(|| face.surface.clone());
+            if let BlendDefinition::Offset(offset) = &mut definition {
+                offset.bound = crate::core::call::ops("offset bound", || solidcore_ops::blend_definition::offset_bound_as_read(offset, &net))
+                    .map_err(ExportError::Smlib)?;
+            }
             face.surface = b::Surface::Blend { definition: Box::new(definition) };
             face.nurbs = Some(net);
         }
@@ -344,6 +350,15 @@ fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 /// A frame from an origin, z axis and x axis (y = z × x).
 fn frame(origin: [f64; 3], axis: [f64; 3], x: [f64; 3]) -> b::Frame {
     b::Frame { origin, x_axis: x, y_axis: cross(axis, x) }
+}
+
+/// The frame of conic `i`: its own Y axis from `y` where the arrays carry one, so that a body's
+/// circles are the same after it is written and read, else [`frame`]'s.
+fn conic_frame(origin: [f64; 3], axis: [f64; 3], x: [f64; 3], y: &[f64], i: usize) -> Res<b::Frame> {
+    if y.is_empty() {
+        return Ok(frame(origin, axis, x));
+    }
+    Ok(b::Frame { origin, x_axis: x, y_axis: v3(y, i, "conic")? })
 }
 
 // ---- Geometry ---------------------------------------------------------------------------
@@ -566,6 +581,20 @@ fn straight_piece(n: &Nurbs, r: [f64; 2], ends: [[f64; 3]; 2]) -> Option<(b::Cur
     Some((b::Curve::Line { start, end }, [on(r[0]), on(r[1])], [scale, -lo * scale]))
 }
 
+/// An edge on an ellipse whose centre or radii pass the size the flat arrays take back
+/// ([`MAX_VALUE`]), as its own arc between its vertices: a plane almost along a cylinder's axis
+/// (leaning less than about 3·10⁻⁷ on a radius of 300 mm) cuts such an ellipse, and as an ellipse
+/// the edge made the body one that could not be imported again. The arc runs from SMLib's start
+/// to its end on [0, 1], whether or not the arrays give the ellipse its NURBS form (SMLib's own
+/// always do). None for any other ellipse, and for an arc that is not a short one.
+fn far_piece(f: &b::Frame, radii: [f64; 2], flat: View, e: usize) -> Res<Option<b::Curve>> {
+    if !radii.iter().chain(&f.origin).any(|x| x.abs() > MAX_VALUE) {
+        return Ok(None);
+    }
+    let arc = cad_geom::forms::conic_piece(&[f.origin, f.x_axis, f.y_axis], radii, edge_ends(flat, e)?);
+    Ok(arc.map(|arc| b::Curve::RationalSpline { knots: arc.knots, homogeneous: arc.homogeneous }))
+}
+
 /// How a UV trim's parameter (SMLib's edge parameter, as the arrays carry it) becomes the edge
 /// record's: t ↦ scale · t + offset, scale > 0. None where the record's parameter is not an
 /// affine image of SMLib's (a circle or ellipse, whose angle is not its NURBS parameter).
@@ -609,14 +638,24 @@ fn curves(flat: View, n_edges: usize) -> Res<(Vec<(b::Curve, Option<b::Curve>, [
                 let (o, d) = (v3(flat.f(EDGE_LINE_ORIGIN), lines, "line")?, v3(flat.f(EDGE_LINE_DIRECTION), lines, "line")?);
                 lines += 1;
                 // The C side maps a line's trims onto the line's STEP parameter, the record's.
-                (b::Curve::Line { start: o, end: [o[0] + d[0], o[1] + d[1], o[2] + d[2]] }, None, r, Some([1.0, 0.0]))
+                // Its second point lies as far on as the edge needs to keep its direction: one
+                // direction from the first, and further only where rounding would move the edge's end.
+                let n = cad_geom::forms::line_reach(o, d, r);
+                (
+                    b::Curve::Line { start: o, end: [o[0] + d[0] * n, o[1] + d[1] * n, o[2] + d[2] * n] },
+                    None,
+                    [r[0] / n, r[1] / n],
+                    Some([1.0 / n, 0.0]),
+                )
             }
             CURVE_CIRCLE => {
-                let f = frame(
+                let f = conic_frame(
                     v3(flat.f(EDGE_CIRCLE_CENTER), circles, "circle")?,
                     v3(flat.f(EDGE_CIRCLE_AXIS), circles, "circle")?,
                     v3(flat.f(EDGE_CIRCLE_REF_DIRECTION), circles, "circle")?,
-                );
+                    flat.f(EDGE_CIRCLE_Y_AXIS),
+                    circles,
+                )?;
                 let radius = at(flat.f(EDGE_CIRCLE_RADIUS), circles, "circle")?;
                 circles += 1;
                 // A circle with its NURBS form is parameterised on it: its range and the trims
@@ -629,19 +668,22 @@ fn curves(flat: View, n_edges: usize) -> Res<(Vec<(b::Curve, Option<b::Curve>, [
                 }
             }
             CURVE_ELLIPSE => {
-                let f = frame(
+                let f = conic_frame(
                     v3(flat.f(EDGE_ELLIPSE_CENTER), ellipses, "ellipse")?,
                     v3(flat.f(EDGE_ELLIPSE_AXIS), ellipses, "ellipse")?,
                     v3(flat.f(EDGE_ELLIPSE_REF_DIRECTION), ellipses, "ellipse")?,
-                );
+                    flat.f(EDGE_ELLIPSE_Y_AXIS),
+                    ellipses,
+                )?;
                 let radii = [at(flat.f(EDGE_ELLIPSE_X_RADIUS), ellipses, "ellipse")?, at(flat.f(EDGE_ELLIPSE_Y_RADIUS), ellipses, "ellipse")?];
                 ellipses += 1;
-                // Like a circle: on its NURBS form, the trims on it carry over as they are.
-                if forms.get(e) == Some(&1) {
-                    let form = next_nurbs()?.record();
-                    (b::Curve::Ellipse { frame: along(f, &form, r)?, radii }, Some(form), r, Some([1.0, 0.0]))
-                } else {
-                    (b::Curve::Ellipse { frame: f, radii }, None, r, None)
+                let form = (forms.get(e) == Some(&1)).then(&mut next_nurbs).transpose()?.map(|n| n.record());
+                match (far_piece(&f, radii, flat, e)?, form) {
+                    // its own arc stands for the ellipse and the form
+                    (Some(piece), _) => (piece, None, [0.0, 1.0], None),
+                    // Like a circle: on its NURBS form, the trims on it carry over as they are.
+                    (None, Some(form)) => (b::Curve::Ellipse { frame: along(f, &form, r)?, radii }, Some(form), r, Some([1.0, 0.0])),
+                    (None, None) => (b::Curve::Ellipse { frame: f, radii }, None, r, None),
                 }
             }
             CURVE_NURBS => {
