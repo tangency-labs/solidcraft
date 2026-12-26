@@ -41,7 +41,6 @@ mod tool_definitions;
 pub(crate) use auto::Auto;
 pub(crate) use dense::angle_step;
 pub(crate) use dense::name_row;
-#[cfg(test)]
 pub(crate) use dense::primitive_label;
 pub(crate) use dense::{AXIS_OFFSETS, axis_offsets};
 pub(crate) use targets::AutoTargets;
@@ -9075,7 +9074,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                         apply_again = false;
                     }
                     crate::ui_kit::Action::Cancel => {
-                        if (!app.esc_handled && escape_routed_here) || !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        let by_key = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+                        let ours = !app.esc_handled && escape_routed_here;
+                        // A size arrow being pulled goes back to where it was pressed first; its
+                        // value box has the keyboard meanwhile (#41195).
+                        if by_key && ours && app.applying.is_none() && crate::dialog_drag_undo::cancel_pull(&mut d) {
+                            app.esc_handled = true;
+                        } else if ours || !by_key {
                             cancel = true;
                         }
                     }
@@ -9245,7 +9250,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // Places the user just accumulated are cancelled first; the dialog closes on the next Esc.
         // While an apply computes, Escape belongs to that operation: this branch must not swallow
         // the press that ends it (#14205).
-        let cleared = app.applying.is_none() && d.cancel_pending_places();
+        // A size arrow being pulled goes back to where it was pressed, likewise (#41195).
+        let cleared = app.applying.is_none() && (d.cancel_pending_places() || crate::dialog_drag_undo::cancel_pull(&mut d));
         if !cleared {
             cancel = true;
         }
@@ -13920,20 +13926,27 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
     Ok(vec![(cmd.to_string(), params)])
 }
 
+/// How much of a box's size along `axis` lies behind the point it is placed at on a face with
+/// this normal: none (or all) along the normal, half across it.
+pub(crate) fn box_behind(normal: Option<Vec3>, axis: Vec3) -> f64 {
+    match normal.map(|n| n.dot(axis)).filter(|d| d.abs() > 1.0 - 1e-9) {
+        Some(d) if d > 0.0 => 0.0,
+        Some(_) => 1.0,
+        None => 0.5,
+    }
+}
+
 /// The corner of a box placed at `p`: standing on a face whose normal is along an axis (centred
 /// on `p` across the face), otherwise centred on `p`. Sizes that are expressions stay
 /// expressions, so the box keeps standing on the face when they change.
 fn box_corner(s: &Session, fields: &[(&'static str, String)], p: Vec3, normal: Option<Vec3>) -> Value {
     let size =
         |k: &str| fields.iter().find(|f| f.0 == k).map(|f| crate::length_input::expression(&s.doc, &f.1, ValueKind::Length)).unwrap_or_default();
-    let along = |axis: Vec3| normal.map(|n| n.dot(axis)).filter(|d| d.abs() > 1.0 - 1e-9);
     let coord = |c: f64, size: String, axis: Vec3| {
-        // How much of the size lies behind `p`: none (or all) along the face normal, half across it.
-        let back = match along(axis) {
-            Some(d) if d > 0.0 => return json!(c),
-            Some(_) => 1.0,
-            None => 0.5,
-        };
+        let back = box_behind(normal, axis);
+        if back == 0.0 {
+            return json!(c);
+        }
         // A plain length ("20 mm", "2 in"; a bare number has the design's unit by now) gives a
         // plain number (mm).
         // A size typed as `l = 20` is placed by its value: `l` exists only once the box does.
@@ -14356,10 +14369,8 @@ fn coil_end_face(s: &Session, sel: &Sel) -> Option<(Vec3, Vec3, Option<f64>)> {
         .flatten()
 }
 
-/// A circular edge, a cylinder face or a round end face picked as a Coil's axis sets its Diameter
-/// field to the circle's, which can be typed over afterwards.
-fn coil_diameter_from_pick(s: &Session, kind: &mut Kind, sel: &Sel) {
-    let Kind::Primitive { cmd: "solid.coil", fields, .. } = kind else { return };
+/// The diameter of a circular edge, a cylinder face or a round end face picked as a Coil's axis.
+pub(crate) fn coil_picked_diameter(s: &Session, sel: &Sel) -> Option<f64> {
     let diameter = match sel {
         Sel::Edge { body, index, .. } => edge_circle(s, body, *index).map(|(_, _, r)| 2.0 * r),
         Sel::Face { body, index, .. } => coil_end_face(s, sel).and_then(|(_, _, d)| d).or_else(|| {
@@ -14375,7 +14386,14 @@ fn coil_diameter_from_pick(s: &Session, kind: &mut Kind, sel: &Sel) {
         }),
         _ => None,
     };
-    if let Some(d) = diameter.filter(|d| d.is_finite() && *d > 0.0)
+    diameter.filter(|d| d.is_finite() && *d > 0.0)
+}
+
+/// A pick with a diameter ([`coil_picked_diameter`]) sets the Coil's Diameter field to it, which can
+/// be typed over afterwards.
+fn coil_diameter_from_pick(s: &Session, kind: &mut Kind, sel: &Sel) {
+    let Kind::Primitive { cmd: "solid.coil", fields, .. } = kind else { return };
+    if let Some(d) = coil_picked_diameter(s, sel)
         && let Some(field) = fields.iter_mut().find(|(key, _)| *key == "diameter")
     {
         field.1 = crate::length_input::model(&s.doc, d);

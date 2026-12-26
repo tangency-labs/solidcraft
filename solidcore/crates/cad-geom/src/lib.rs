@@ -111,6 +111,7 @@ pub mod sheet_walls;
 pub mod simple_region;
 pub mod simple_shape;
 pub mod simplify;
+pub mod size_walls;
 pub mod sketch;
 pub mod space_section;
 pub mod split_curve;

@@ -12,8 +12,8 @@ Make a ring with a round section: an O-ring, a round handle, or, with Cut, a rou
 | Choice in the dialog | Meaning | Example or reason to choose it |
 | --- | --- | --- |
 | Point | A vertex, edge, face or point for the center. Leave it empty to use X, Y and Z. | The center of a boss's end face. |
-| Major radius | From the center of the ring to the middle of its section. It starts at 20 mm. | 0.5625 in for an O-ring 1.000 in ID × 0.125 in CS. |
-| Minor radius | The radius of the round section. It starts at 5 mm. Keep it smaller than Major radius. | 0.0625 in for a 0.125 in cross-section. |
+| Major radius | From the center of the ring to the middle of its section. It starts at 20 mm. Type it, or pull the arrow on the ring's outside in the model. | 0.5625 in for an O-ring 1.000 in ID × 0.125 in CS. |
+| Minor radius | The radius of the round section. It starts at 5 mm. Keep it smaller than Major radius. Type it, or pull the arrow on top of the ring in the model. | 0.0625 in for a 0.125 in cross-section. |
 | Placement, X, Y, Z | Placement is always Center. X, Y and Z set the center when no point is picked. | 0, 0, 0. |
 | Operation | It starts at New Body. New Body makes a separate body. Join adds it to a body it touches. Cut takes it out. Intersect keeps only the material inside both. | New Body for an O-ring. Cut for a round-bottom groove. |
 

@@ -36,6 +36,8 @@ use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
 use crate::viewport::Hit;
 
+pub(crate) mod sizes;
+
 pub(super) static SPEC: Spec = Spec {
     name: "primitive",
     serves: |app, d| {
@@ -201,6 +203,16 @@ fn coil_reference_frame(app: &SolveApp, value: &Value) -> Option<(Vec3, Vec3)> {
     }
 }
 
+/// The line a Coil's picked axis or the reference in its parameters has now; none for a direction
+/// that is typed, and for an axis that is not found.
+fn coil_axis(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
+    d.inputs
+        .get(1)
+        .and_then(|input| input.items.first())
+        .and_then(|sel| crate::dialogs::coil_axis_preview(app, sel))
+        .or_else(|| d.extra.get("axis").and_then(|axis| coil_reference_frame(app, axis)))
+}
+
 fn frame(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
     let Kind::Primitive { cmd, at, .. } = &d.kind else { return None };
     let axis = || {
@@ -211,13 +223,7 @@ fn frame(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
             .unwrap_or(Vec3::Z)
     };
     if *cmd == "solid.coil" {
-        let picked = d
-            .inputs
-            .get(1)
-            .and_then(|input| input.items.first())
-            .and_then(|sel| crate::dialogs::coil_axis_preview(app, sel))
-            .or_else(|| d.extra.get("axis").and_then(|axis| coil_reference_frame(app, axis)));
-        let (origin, direction) = picked.unwrap_or_else(|| {
+        let (origin, direction) = coil_axis(app, d).unwrap_or_else(|| {
             let origin = d
                 .extra
                 .get("axis")

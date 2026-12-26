@@ -1855,7 +1855,7 @@ pub(crate) fn primitive_label(key: &str) -> &str {
     match key {
         "length" => "ui.length",
         "width" => "ui.width",
-        "height" => "ui.height",
+        "height" | "coil_height" => "ui.height",
         "top_x_min" => "ui.wedge_top_x_min",
         "top_x_max" => "ui.wedge_top_x_max",
         "top_z_min" => "ui.wedge_top_z_min",

@@ -11,7 +11,7 @@ Make a box from a length, width and height: a block of stock, a plate, a fixture
 | Choice in the dialog | Meaning | Example or reason to choose it |
 | --- | --- | --- |
 | Point | A vertex, edge, face or point to place the box at. Leave it empty to use X, Y and Z. | A corner of another block, to stack a box on it. |
-| Length, Width, Height | The size of the box along X, Y and Z. Each starts at 20 mm. | 3 in × 2 in × 0.75 in for a plate. |
+| Length, Width, Height | The size of the box along X, Y and Z. Each starts at 20 mm. Type it, or pull the arrow on that side of the box in the model. | 3 in × 2 in × 0.75 in for a plate. |
 | Placement | It starts at Corner. Corner: the point is the box's low corner, and the box runs in +X, +Y and +Z from it. Center: the point is the middle of the box. | Corner at the origin so the part's dimensions start from 0, 0, 0, like a work offset on a corner. Center for a part dimensioned from its middle. |
 | X, Y, Z | Where the point is, when none is picked. | 0, 0, 0. |
 | Operation | It starts at New Body. New Body makes a separate body. Join adds it to a body it touches. Cut takes it out. Intersect keeps only the material inside both. | New Body for a fresh block. Cut for a square pocket or step. |
