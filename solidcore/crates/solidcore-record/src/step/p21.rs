@@ -444,7 +444,26 @@ impl From<Error> for String {
     }
 }
 
-impl Lexer<'_> {
+impl<'a> Lexer<'a> {
+    fn new(s: &'a [u8], limits: &Limits) -> Self {
+        Lexer {
+            s,
+            i: 0,
+            params: 0,
+            max_params: limits.params,
+            records: 0,
+            max_records: limits.records,
+            counted: Cell::new((0, 0)),
+            limit_hit: false,
+        }
+    }
+    /// The `ISO-10303-21;` an exchange structure starts with.
+    fn start(&mut self) -> Result<(), Error> {
+        if self.keyword()? != "ISO-10303-21" {
+            return Err(Error::NotStep);
+        }
+        self.expect(b';')
+    }
     fn line(&self) -> usize {
         let (at, before) = self.counted.get();
         let (from, before) = if self.i >= at { (at, before) } else { (0, 0) };
@@ -1001,6 +1020,14 @@ pub trait Progress {
     fn progress(&self, stage: &'static str, done: usize, total: usize);
 }
 
+/// Whether `bytes` start as an exchange structure does, by the rules [`parse`] reads with: with
+/// `ISO-10303-21;`, in any case, after a byte order mark, white space and comments if there are
+/// any, which may stand before its semicolon too. What follows is not looked at.
+pub fn is_exchange(bytes: &[u8]) -> bool {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    Lexer::new(bytes, &LIMITS).start().is_ok()
+}
+
 /// Parse an exchange structure.
 pub fn parse(text: &str) -> Result<Exchange, Error> {
     parse_with(text, None)
@@ -1142,21 +1169,8 @@ fn read_exchange(
     let limits = limits.for_text(source_bytes);
     // Some writers start the file with a UTF-8 byte order mark.
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut lx = Lexer {
-        s: text.as_bytes(),
-        i: 0,
-        params: 0,
-        max_params: limits.params,
-        records: 0,
-        max_records: limits.records,
-        counted: Cell::new((0, 0)),
-        limit_hit: false,
-    };
-    let magic = lx.keyword()?;
-    if magic != "ISO-10303-21" {
-        return Err(Error::NotStep);
-    }
-    lx.expect(b';')?;
+    let mut lx = Lexer::new(text.as_bytes(), &limits);
+    lx.start()?;
     let mut ex = Exchange {
         source_bytes,
         ..Exchange::default()
@@ -1428,6 +1442,45 @@ ENDSEC;END-ISO-10303-21;",
         for id in [2, 3, 4, 5, 6, 7, 8, 999] {
             assert_eq!(ex.common_face_name(&[1, id]), None, "face #{id}");
         }
+    }
+
+    /// What is taken for a STEP file is what the parser reads as one, whatever stands round the
+    /// first keyword.
+    #[test]
+    fn an_exchange_structure_is_known_by_the_start_the_parser_reads() {
+        let rest = "\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n";
+        for start in [
+            "ISO-10303-21;",
+            "\u{feff}ISO-10303-21;",
+            " \r\n\tISO-10303-21;",
+            "ISO-10303-21 ;",
+            "ISO-10303-21\n/* a note */ ;",
+            "/* a note */ISO-10303-21;",
+            "\u{feff}/* ENDSEC; */\n/* ü */ISO-10303-21;",
+            "iso-10303-21;",
+        ] {
+            let text = format!("{start}{rest}");
+            assert!(
+                is_exchange(text.as_bytes()) && parse(&text).is_ok(),
+                "{start:?}"
+            );
+        }
+        for start in [
+            "",
+            "ISO-10303-21",
+            "ISO-10303-28;",
+            "ISO-10303-21X;",
+            "/* never closed ISO-10303-21;",
+            "x ISO-10303-21;",
+            "ISO-10303-21 HEADER;",
+        ] {
+            let text = format!("{start}{rest}");
+            assert!(
+                !is_exchange(text.as_bytes()) && parse(&text).is_err(),
+                "{start:?}"
+            );
+        }
+        assert!(!is_exchange(&[0xff, 0x00, 0x80, 0x1b]));
     }
 
     #[test]

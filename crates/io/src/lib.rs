@@ -841,10 +841,11 @@ pub(crate) fn step_text_import_feature(bytes: &[u8], file: &str, names: StepName
     restated_import_feature(step_text(bytes), Vec::new(), bytes, file, names, body_index)
 }
 
-/// Whether `bytes` are a STEP file by their first characters, as the reader takes them: after a
-/// byte order mark and white space, if there are any.
+/// Whether `bytes` are a STEP file by their first characters, by the rules the reader reads with:
+/// a byte order mark, white space and comments may stand before its first keyword, and the last two
+/// after it.
 pub fn is_step(bytes: &[u8]) -> bool {
-    bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes).trim_ascii_start().starts_with(b"ISO-10303-21;")
+    solidcraft_kernel::api::record::step::p21::is_exchange(bytes)
 }
 
 /// A STEP file read to check the file itself (`file.check_step`): afresh, never an earlier read
