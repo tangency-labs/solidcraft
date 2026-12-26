@@ -2795,9 +2795,12 @@ fn build_scene(
             // boundary moved) the two triangulations cross by up to their chord error, far past the
             // ghost's depth bias, so the ghost showed through the new face in slivers.
             let own = if motion || gone || combine.is_some() { None } else { now.get(b.name.as_str()).and_then(|a| SurfaceIndex::new(&a.mesh())) };
+            // Most faces of a changed body are meshed as they were: their triangles are found by
+            // their corners, and only the others are measured against the surface.
+            let as_it_was: std::collections::HashSet<_> = own.iter().flat_map(|k| &k.tris).map(|t| corner_key(*t)).collect();
             for t in &m.triangles {
                 let Some(corners) = m.tri(t) else { continue };
-                if own.iter().chain(&result).any(|k| on_surface(k, corners)) {
+                if as_it_was.contains(&corner_key(corners)) || own.iter().chain(&result).any(|k| on_surface(k, corners)) {
                     continue;
                 }
                 for k in t {
@@ -2945,6 +2948,13 @@ impl Frames<'_> {
         let into = mat_mul(&mat_inverse(&t_doc)?, &s_doc);
         Some(mat_mul(&t_shown, &mat_mul(&into, &mat_mul(&m, &mat_inverse(&s_shown)?))))
     }
+}
+
+/// A triangle by the bits of its corners, whichever comes first.
+fn corner_key(corners: [Vec3; 3]) -> [[u64; 3]; 3] {
+    let mut key = corners.map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]);
+    key.sort_unstable();
+    key
 }
 
 /// Does the triangle lie on the surface `index` holds: its corners, the middles of its sides
