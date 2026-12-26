@@ -13404,13 +13404,35 @@ fn held_or_one_offset<T>(
     round_the_rim: impl Fn() -> Result<Option<T>>,
 ) -> Result<T> {
     use solidcore::blend::fillet_executive::session::{
-        noting_narrow_rims, open_chains_held_stationwise, with_open_chains_one_offset,
+        chains_by_own_sections, noting_narrow_rims, open_chains_held_stationwise,
+        with_open_chains_one_offset, without_own_sections,
     };
-    let before = open_chains_held_stationwise();
     // the body as the attempt finds it: a failed attempt leaves it so, and the retry keeps a
     // result only on the body still so (another call may change it between the two, and the
     // picks are indices into its lists)
     let edits = body.edits_now();
+    // A chain whose edges each keep their own section's offsets, refused, is built as before
+    // (solidcraft#41158): what built then is not refused.
+    let attempt = || {
+        let own = chains_by_own_sections();
+        let note = crate::session::note();
+        let code = crate::session::code_now();
+        match attempt() {
+            Err(e)
+                if chains_by_own_sections() != own
+                    && !matches!(
+                        e,
+                        Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+                    ) =>
+            {
+                crate::session::note_back(note);
+                crate::session::code_back(code);
+                crate::body::expecting_unchanged(body, edits, || without_own_sections(&attempt))
+            }
+            made => made,
+        }
+    };
+    let before = open_chains_held_stationwise();
     let again = || {
         noting_narrow_rims(|| {
             crate::body::expecting_unchanged(body, edits, || with_open_chains_one_offset(&attempt))

@@ -3791,3 +3791,128 @@ fn a_plate_s_corner_past_its_thickness_or_with_a_facet_is_not_cut_as_a_mitre() {
         );
     }
 }
+
+/// A bar 16 wide with sides 8 high along x, from -20 to its turned ends, whose top is an arc that
+/// meets the sides at `corner` degrees (hollow below 90), with a round of `radius` on the turned
+/// end's top edge. The end is turned so that it meets the side at the same angle. With `both`, the
+/// other end is turned and rounded as well. And the arc's radius, negative where it is hollow.
+fn bar_turned_by_its_top_s_angle(corner: f64, radius: f64, both: bool) -> (Body, f64) {
+    use solidcore_ops::BooleanOp;
+    let line = |start, end| Curve::Line { start, end };
+    let slope = (corner - 90.0).to_radians();
+    let r = 8.0 / det::sin(slope);
+    let centre = 8.0 - r * det::cos(slope);
+    let top = |x: f64| [x, 0.0, centre + r];
+    let at = |y: f64, z: f64| [-40.0, y, z];
+    let middle = if r > 0.0 { 0.5 } else { -0.5 } * std::f64::consts::PI;
+    let sides = [[-8.0, 8.0], [-8.0, 0.0], [8.0, 0.0], [8.0, 8.0]].map(|[y, z]| at(y, z));
+    let mut profile = vec![Curve::Arc {
+        center: at(0.0, centre),
+        axis: [1.0, 0.0, 0.0],
+        reference: [0.0, 1.0, 0.0],
+        radius: r.abs(),
+        start: middle - slope.abs(),
+        end: middle + slope.abs(),
+    }];
+    for i in 0..3 {
+        // on from the arc's end: at y = -8 for an arched top, at y = 8 for a hollow one
+        let [a, b] = if r > 0.0 { [i, i + 1] } else { [3 - i, 2 - i] };
+        profile.push(line(sides[a], sides[b]));
+    }
+    let along = [1.0, 0.0, 0.0];
+    let bar = extrude(&profile, along, 80.0, 0.0, DraftCorner::Curvature, true).unwrap();
+    // what is past an end through (`x`, 0), on the side `away`
+    let past = |b: Body, x: f64, away: f64| {
+        let shift = 30.0 * det::sin(slope) / det::cos(slope) * away;
+        let feet = [
+            [x - shift, -30.0, -5.0],
+            [x + 90.0 * away, -30.0, -5.0],
+            [x + 90.0 * away, 30.0, -5.0],
+            [x + shift, 30.0, -5.0],
+        ];
+        let outline: Vec<Curve> = (0..4).map(|i| line(feet[i], feet[(i + 1) % 4])).collect();
+        let up = [0.0, 0.0, 1.0];
+        let cut = extrude(&outline, up, 40.0, 0.0, DraftCorner::Curvature, true).unwrap();
+        solidcore_ops::boolean::boolean(b, cut, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let mut b = past(bar, 0.0, 1.0);
+    if both {
+        b = past(b, -36.0, -1.0);
+    }
+    for x in [0.0, -36.0].into_iter().take(if both { 2 } else { 1 }) {
+        let e = edge_at(&b, top(x));
+        blend(&b, Blend::Round, &[e], &[radius], &[], Corners::Filled).unwrap();
+    }
+    (b, r)
+}
+
+/// SolidCraft #41158: a chamfer whose straight edge lies beside an arched top and runs on into a
+/// round at an end turned by the angle between top and side. The faces then meet at one angle all
+/// along the chain, and the whole chain took the straight section's offsets: the straight edge came
+/// out up to 11.6 % too large. By the mm it takes the triangle of its chords `top` and `side`, which
+/// meet at `90 + f - d` degrees (`f` the arc's slope at the edge, `sin d = top / 2 r`), and the piece
+/// between chord and arc, as it does with no round; the end's upright edge takes the plain
+/// triangle.
+#[test]
+fn a_chamfer_beside_an_arched_top_has_its_size_where_the_rounded_end_has_the_same_angle() {
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let within = |b: &Body, corner: [f64; 3], size: [f64; 3]| {
+        let slab = make_box(corner, size).unwrap();
+        solidcore_ops::boolean::boolean(b.copy().unwrap(), slab, BooleanOp::Intersect)
+            .unwrap()
+            .unwrap()
+            .volume(1e-12)
+            .unwrap()
+    };
+    for (corner, top, side, radius, top_first, both) in [
+        // the issue's six
+        (100.39_f64, 1.0_f64, 0.1_f64, 1.0, true, false),
+        (106.7, 1.5, 0.6, 1.5, true, false),
+        (102.9, 1.0, 0.2, 1.0, true, false),
+        (97.0, 1.0, 0.1, 1.0, true, false),
+        (99.8, 1.5, 0.6, 1.0, true, false),
+        (104.2, 1.0, 0.5, 1.0, true, false),
+        // given from the side, a round at both ends, a hollow top
+        (104.2, 1.0, 0.5, 1.0, false, false),
+        (100.39, 1.0, 0.1, 1.0, true, true),
+        (70.9, 0.71, 0.66, 1.4, true, false),
+    ] {
+        let what = format!("{top} x {side} at {corner}, round {radius}, both ends: {both}");
+        let (before, r) = bar_turned_by_its_top_s_angle(corner, radius, both);
+        let after = before.copy().unwrap();
+        let picked = edge_at(&after, [-16.0, -8.0, 8.0]);
+        let chain = solidcore_ops::tangent_chain(&after, None, &[picked], &[], 0.17).unwrap();
+        assert_eq!(chain.members.len(), if both { 5 } else { 3 }, "{what}");
+        let (first, second, facing) = if top_first {
+            (top, side, [0.0, 0.0, 1.0])
+        } else {
+            (side, top, [0.0, -1.0, 0.0])
+        };
+        let second = ChamferSecond::Distance(second);
+        chamfer_sides_facing(&after, &chain.members, first, second, facing)
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert!(after.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+
+        let slope = (corner - 90.0).to_radians();
+        let d = det::asin(top / 2.0 / r);
+        let wants = [
+            top * side / 2.0 * det::cos(slope - d) + r * r / 2.0 * (2.0 * d - det::sin(2.0 * d)),
+            top * side / 2.0 * det::cos(slope),
+        ];
+        // 5 mm of the straight edge, 3 mm of the upright one below the round
+        let slabs = [
+            ([-20.0, -9.0, 0.0], [5.0, 18.0, 20.0], 5.0),
+            ([-12.0, -9.0, 1.0], [30.0, 5.0, 3.0], 3.0),
+        ];
+        for (want, (at, size, length)) in wants.into_iter().zip(slabs) {
+            let taken = (within(&before, at, size) - within(&after, at, size)) / length;
+            assert!(
+                (taken / want - 1.0).abs() < 1e-6,
+                "{what}: {taken} by the mm, not {want}"
+            );
+        }
+    }
+}
