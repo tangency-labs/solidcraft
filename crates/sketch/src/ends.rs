@@ -9,7 +9,7 @@
 //! An end is tied when it is shared with another curve's end, joined to one by coincident
 //! constraints, or held on a curve (point on curve, midpoint).
 
-use cad_values::{Seg2, Vec2};
+use cad_values::{Region2, Seg2, Vec2};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::prelude::*;
 
@@ -53,6 +53,31 @@ impl EndReport {
     pub fn is_empty(&self) -> bool {
         self.open.is_empty() && self.untied.is_empty()
     }
+}
+
+/// The arcs round `regions` whose two end points are not as far from the centre as each other, with
+/// the difference: such an arc is on the circle through its start, and its other end point, where
+/// the next curve starts, lies off it (#33175). An arc on the same circle that bounds none of the
+/// regions, or is not a profile curve, is left out. A sketch that solved has none, as the solver holds
+/// the two radii equal within [`crate::CONSISTENT`].
+pub fn arc_ends_off(sk: &Sketch, regions: &[Region2]) -> Vec<(usize, f64)> {
+    let segs = || regions.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes)).flat_map(|l| &l.segs);
+    sk.curves
+        .iter()
+        .enumerate()
+        .filter_map(|(ci, curve)| {
+            let CurveKind::Arc { c, a, b } = curve.kind else { return None };
+            let own = sk.line_or_arc_seg(ci).filter(|_| profile_curve(sk, ci))?;
+            let (c, a, b) = (sk.point(c)?, sk.point(a)?, sk.point(b)?);
+            let (radius, gap) = (c.dist(a), (c.dist(a) - c.dist(b)).abs());
+            // A piece of a region may be only a part of the arc: its middle lies on the arc.
+            let drawn = |s: &Seg2| {
+                matches!(s, Seg2::Arc { center, radius: r, .. } if center.dist(c) <= 1e-9 && (r - radius).abs() <= 1e-9)
+                    && own.distance_to(s.point_at(0.5)) <= END_TOL
+            };
+            (gap > crate::CONSISTENT && segs().any(drawn)).then_some((ci, gap))
+        })
+        .collect()
 }
 
 /// Curves profiles are made of (the ones `find_profiles` reads).

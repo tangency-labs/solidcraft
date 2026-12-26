@@ -2,7 +2,7 @@ use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec2, Vec3};
 use solidcraft_geom::Vec3Geom;
 use solidcraft_kernel::measure;
-use solidcraft_sketch::{ConstraintKind, Sketch};
+use solidcraft_sketch::{ConstraintKind, CurveKind, Sketch};
 
 use crate::ids::ObjectId;
 use crate::*;
@@ -1037,6 +1037,52 @@ fn parametric_plate_reevaluates() {
     m.evaluate(&doc);
     assert_eq!(m.last_recomputed, 1);
     assert!(rel(measure(&m.state().bodies[0].body).unwrap().volume, 50.0 * 30.0 * 10.0) < 1e-9);
+}
+
+/// #33175: a half disc of radius 20 over a corner at (0, -10), its points fixed with the arc's end
+/// off the circle its start gives it, so the solve can't mend it. The outline has a gap there, and
+/// the extrude says at which arc and how wide after the kernel's own words, in the design's unit.
+/// With the end on the circle the extrude builds: half of 400π and the triangle's 200, 10 high.
+#[test]
+fn an_extrude_of_an_arc_that_ends_off_its_circle_names_the_arc() {
+    let build = |off: f64, units: &str| {
+        let mut doc = Document::new("half disc");
+        doc.units = units.into();
+        let mut sk = Sketch::new();
+        let [c, a, b, corner] = [(0.0, 0.0), (20.0, 0.0), (off - 20.0, 0.0), (0.0, -10.0)].map(|(x, y)| {
+            let p = sk.add_point(Vec2::new(x, y), None).unwrap();
+            sk.points[p].fixed = true;
+            p
+        });
+        let arc = sk.add_curve(CurveKind::Arc { c, a, b }, None).unwrap();
+        let id = sk.curves[arc].id.clone();
+        sk.add_line_pts(b, corner, None).unwrap();
+        sk.add_line_pts(corner, a, None).unwrap();
+        let sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+        let extrude = FeatureKind::Extrude {
+            thin: None,
+            sketch: SketchId(sketch),
+            profiles: ProfileSel::All,
+            extent: serde_json::from_value(serde_json::json!({"distance": "10 mm"})).unwrap(),
+            operation: Operation::NewBody,
+            targets: vec![],
+            target_features: vec![],
+        };
+        let extrude = doc.add_feature(extrude, None).unwrap();
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        (m, extrude, id)
+    };
+    for (off, units, shown) in [(0.005, "mm", "0.005 mm"), (0.03, "mm", "0.03 mm"), (0.0254, "in", "0.001 in")] {
+        let (m, extrude, id) = build(off, units);
+        let error = m.result(extrude).unwrap().error.clone().unwrap();
+        assert!(error.contains(&format!("arc {id} ends {shown} off its own circle")), "{off}: {error}");
+        assert!(error.contains("SMLib extrude"), "the kernel's own words stay ({off}): {error}");
+    }
+    let (m, _, _) = build(0.0, "mm");
+    no_errors(&m);
+    let volume = measure(&m.state().bodies[0].body).unwrap().volume;
+    assert!(rel(volume, (200.0 * std::f64::consts::PI + 200.0) * 10.0) < 1e-9, "{volume}");
 }
 
 /// #40159. The overlapping arc starts just below the tangent. In 0.72.0 a pick at the origin
