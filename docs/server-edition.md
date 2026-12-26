@@ -148,7 +148,7 @@ solidcraft-cli serve --dir FOLDER|DESIGN.sc [--listen ADDR:PORT] [--web DIR] [--
 | `--max-sessions N` | 4 | MCP sessions at once. Each has its own design in memory. A session that was ended while it worked on a call counts until that call is done. |
 | `--session-idle MINUTES` | 30 | An MCP session with no request for this long ends, and its unsaved design with it. |
 | `--max-upload SIZE` | 256MB | The largest file the HTTP API takes in one request. |
-| `--allow-origin ORIGIN` | none | Another origin allowed to call the API from a browser (see the threat model). Behind a reverse proxy that rewrites `Host`, give each public origin here, such as `--allow-origin https://cad.example.com`; a proxy that passes `Host` on needs none. |
+| `--allow-origin ORIGIN` | none | Another origin the server takes requests from (see the threat model). It is for a proxy, not for a page on another site: the server sends no CORS headers, so a browser won't let such a page call it. Behind a reverse proxy that rewrites `Host`, give each public origin here, such as `--allow-origin https://cad.example.com`; a proxy that passes `Host` on needs none. |
 | `--allow-plugins` | off | Let MCP sessions list, install and run plugins (see "MCP over HTTP"). |
 | `--param-check`, `--compact`, `--all-tools` | as `mcp` | The same as for `solidcraft-cli mcp` (docs/mcp.md). |
 
