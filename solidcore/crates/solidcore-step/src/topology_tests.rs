@@ -1405,8 +1405,15 @@ fn seamed_ball(c: V, z: V, x: V, radius: f64, split: bool) -> Solid {
 
 /// The file `record` is written as, each edge `keep` picks written whatever it is.
 fn written_keeping(record: &Brep, keep: impl Fn(usize) -> bool) -> crate::write::product::Exported {
-    let body =
-        crate::write::product::ExportBody { name: "ball".into(), record, color: None, faces: Vec::new(), layer: String::new(), material: None };
+    let body = crate::write::product::ExportBody {
+        name: "ball".into(),
+        record,
+        color: None,
+        faces: Vec::new(),
+        layer: String::new(),
+        material: None,
+        hidden: false,
+    };
     crate::write::product::bodies_keeping_edges(vec![body], &crate::write::product::Header::default(), |_, _| String::new(), |_, e| keep(e)).unwrap()
 }
 
@@ -2913,6 +2920,7 @@ fn a_cylinder_face_that_winds_is_written_as_its_cylinder() {
             faces: Vec::new(),
             layer: String::new(),
             material: None,
+            hidden: false,
         };
         let text = crate::write::product::bodies(vec![body], &crate::write::product::Header::default()).unwrap();
         let again = one_solid(&p21::parse(&text).unwrap());
@@ -12411,6 +12419,7 @@ fn shelled_revolve_with_sphere_cut_step_round_trip_pcurves_stay_within_edge_tole
         faces: Vec::new(),
         layer: String::new(),
         material: None,
+        hidden: false,
     };
     let text = crate::write::product::bodies(vec![body], &crate::write::product::Header::default()).unwrap();
     let ex = p21::parse(&text).unwrap();
@@ -13328,6 +13337,7 @@ fn a_small_cylinder_far_from_the_origin_reads_back_from_step_valid() {
             faces: Vec::new(),
             layer: String::new(),
             material: None,
+            hidden: false,
         };
         let text = crate::write::product::bodies(vec![body], &crate::write::product::Header::default()).unwrap();
         let s = one_solid(&p21::parse(&text).unwrap());

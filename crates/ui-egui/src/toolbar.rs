@@ -1443,6 +1443,11 @@ pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value, visible_o
     if visible_only {
         line.push_str(tr!(language, "ui.exported_visible_only"));
     }
+    // Hidden bodies are in a STEP file all the same, which someone may not want to send.
+    if let Some(hidden) = result.get("hidden_in_file").and_then(Value::as_u64) {
+        line.push_str(" · ");
+        line.push_str(&tr!(language, "ui.exported_hidden", count = &hidden.to_string()));
+    }
     // What of the GD&T the file holds, and each item it leaves out in Messages.
     if let Some(pmi) = result.get("pmi") {
         let count = |key: &str| pmi.get(key).and_then(Value::as_u64).unwrap_or(0).to_string();
@@ -5004,6 +5009,7 @@ mod header_report_tests {
         assert_eq!(export(&mut h, "file.export_step", "all.step"), 2, "unticked: every body, as before");
         let line = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
         assert!(!line.contains("visible bodies only"), "{line}");
+        assert!(line.ends_with("hidden bodies in the file: 1"), "the status line says a hidden body went out: {line}");
 
         run_file_row(&mut h.app, EXPORT_VISIBLE_ONLY);
         assert!(h.app.preferences.export_visible_only && tick(&h.app).checked == Some(true), "ticked, and kept");

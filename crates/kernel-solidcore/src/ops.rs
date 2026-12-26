@@ -619,8 +619,14 @@ fn transformed_by(body: &Body, m: [[f64; 4]; 4]) -> Result<Body> {
             (placed, sources, paint)
         }
     };
-    let placed =
-        placed.with_color(body.color()).with_paint(paint).with_face_sources(sources).with_split_lines(splits).inherit_regularization_protection(body);
+    let placed = placed
+        .with_color(body.color())
+        .with_paint(paint)
+        .with_material(body.material().cloned())
+        .with_hidden(body.hidden())
+        .with_face_sources(sources)
+        .with_split_lines(splits)
+        .inherit_regularization_protection(body);
     Ok(crate::blend_corner::moved_rounds(body, placed, m))
 }
 

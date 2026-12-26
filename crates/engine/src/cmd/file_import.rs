@@ -7,7 +7,7 @@
 //! together by one rigid group (`RigidGroup`), so the import moves as one; `component.unlock`
 //! releases them.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 use solidcraft_doc::joints::{JointKind, RigidGroup};
@@ -265,14 +265,17 @@ fn collect_bodies(node: &StepNode, out: &mut Vec<u64>, depth: usize) {
 }
 
 /// What makes two placements the same part: the product's name, the file items its bodies come
-/// from and, below it, the same parts placed the same way under the same names (the component's
-/// occurrences carry those names). A placement's own name is not part of it: the same part placed
-/// as `R1` and `R2` is one component.
+/// from, their colours (parts that share a body can each have it in a colour of their own) and,
+/// below it, the same parts placed the same way under the same names (the component's occurrences
+/// carry those names). A placement's own name is not part of it: the same part placed as `R1` and
+/// `R2` is one component.
 fn node_key(imp: &StepImport, node: &StepNode, depth: usize) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     node.name.hash(&mut h);
     for b in &node.bodies {
-        imp.bodies.get(*b).map(|b| b.source_item).hash(&mut h);
+        let part =
+            |b: &solidcraft_kernel::ImportedBody| (b.source_item, b.color.map(|c| c.map(f32::to_bits)), b.body.paint().map(|p| p.opacity.to_bits()));
+        imp.bodies.get(*b).map(part).hash(&mut h);
     }
     if depth < 64 {
         for c in &node.children {
@@ -818,15 +821,13 @@ pub(crate) fn add_into_component(
             built_names = actual;
         }
     }
-    // The file's invisible bodies start hidden; they are still in the model, so Show brings
-    // them back like any other body.
-    hidden_names.retain(|name| s.model.state().bodies.iter().any(|b| &b.name == name));
+    // The file's invisible bodies start hidden, wherever their component is placed; they are still
+    // in the model, so Show brings them back like any other body.
+    let mut hidden_names = placed_names(s, &hidden_names);
     if !hidden_names.is_empty() {
-        for name in hidden_names {
-            if !s.visibility.hidden_bodies.contains(&name) {
-                s.visibility.hidden_bodies.push(name);
-            }
-        }
+        let already: HashSet<&str> = s.visibility.hidden_bodies.iter().map(String::as_str).collect();
+        hidden_names.retain(|name| !already.contains(name.as_str()));
+        s.visibility.hidden_bodies.append(&mut hidden_names);
         s.refresh_display();
     }
     let layered: Vec<(&str, &str)> = built_names.iter().zip(layers).filter_map(|(name, layer)| Some((name.as_deref()?, layer.as_deref()?))).collect();
@@ -836,6 +837,28 @@ pub(crate) fn add_into_component(
     assign_materials(s, id, &stated);
     let name = s.doc.components.iter().find(|c| c.id == top).map(|c| c.name.clone()).unwrap_or_default();
     Ok((id, Placed { component: top, occurrence: top_occ, name, components: comps.len(), slot_components: comps, rigid_group }))
+}
+
+/// The names the world has the model's bodies `names` under, one for each placement of a body's
+/// component. A name the model has no body of gives none.
+fn placed_names(s: &Session, names: &[String]) -> Vec<String> {
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let wanted: HashSet<&str> = names.iter().map(String::as_str).collect();
+    let state = s.model.state();
+    let mut owned: HashMap<u64, Vec<&str>> = HashMap::new();
+    for (b, component) in state.bodies.iter().zip(s.doc.model_body_components(&state)) {
+        if wanted.contains(b.name.as_str()) {
+            owned.entry(component).or_default().push(&b.name);
+        }
+    }
+    let world = solidcraft_doc::WorldNames::new(&s.doc, &state);
+    let mut out = Vec::new();
+    for (component, path, _) in s.doc.placements() {
+        out.extend(owned.get(&component).into_iter().flatten().map(|name| world.name(name, component, &path)));
+    }
+    out
 }
 
 /// Give each of the feature's bodies named in `stated` the physical material its file states

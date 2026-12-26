@@ -53,7 +53,11 @@ impl Body {
         for reg in record.regions.iter_mut().skip(1) {
             reg.void = true;
         }
-        Ok(Body::from_record(record)?.with_color(self.color()).with_paint(self.paint().cloned()).with_material(self.material().cloned()))
+        Ok(Body::from_record(record)?
+            .with_color(self.color())
+            .with_paint(self.paint().cloned())
+            .with_material(self.material().cloned())
+            .with_hidden(self.hidden()))
     }
 
     /// The number of open boundary edges, read from exact topology. A face's periodic seam

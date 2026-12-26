@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.exported_hidden": "hidden bodies in the file: {count}"
+  },
+  "ar": {
+    "ui.exported_hidden": "الأجسام المخفية في الملف: {count}"
+  },
+  "de": {
+    "ui.exported_hidden": "ausgeblendete Körper in der Datei: {count}"
+  },
+  "he": {
+    "ui.exported_hidden": "גופים מוסתרים בקובץ: {count}"
+  },
+  "ja": {
+    "ui.exported_hidden": "ファイル内の非表示ボディ: {count}"
+  },
+  "ko": {
+    "ui.exported_hidden": "파일에 포함된 숨긴 바디: {count}"
+  },
+  "vi": {
+    "ui.exported_hidden": "khối bị ẩn trong tệp: {count}"
+  },
+  "zh": {
+    "ui.exported_hidden": "文件中的隐藏实体：{count}"
+  }
+}

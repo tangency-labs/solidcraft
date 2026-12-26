@@ -5408,14 +5408,70 @@ fn stamp_step(s: &Session, cmd: &str, bytes: Vec<u8>) -> Result<(Vec<u8>, Option
 fn export_step_assembly(s: &Session, cmd: &str, path: &str, stamp: bool, root: StepAssemblyRoot, options: StepAssemblyOptions) -> Result<Value> {
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     let proof_notes = prove_for_export(s, &[])?;
-    let painted = solidcraft_profile::scope("export", "painted", || s.doc.painted(&s.model.state()));
+    let mut painted = solidcraft_profile::scope("export", "painted", || s.doc.painted(&s.model.state()));
+    let (hidden, partly_hidden) = hide_component_bodies(s, &mut painted);
     let (bytes, mut warnings) =
         solidcraft_profile::scope("export", "write", || solidcraft_io::step_assembly_from(&s.doc, &painted, &name, root, options))?;
+    warnings.extend(partly_hidden);
     if s.moved_uncaptured() {
         warnings.push("a moved component is written where it was before the move: component.capture_position keeps the move".into());
     }
     let (bytes, stamped) = if stamp { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
-    write_export_reply(path, Format::STEP, &bytes, warnings, proof_notes, stamped)
+    write_export_reply(path, Format::STEP, &bytes, warnings, proof_notes, stamped).map(|reply| with_hidden(reply, hidden))
+}
+
+/// Marks each of the placed `bodies` of `state` (every one when empty) that the view hides, so a
+/// STEP file has it hidden (#40822), and says how many. `visible_only` leaves them out instead
+/// ([`export_bodies`]).
+fn hide_bodies(s: &Session, state: &mut solidcraft_doc::ModelState, bodies: &[String]) -> usize {
+    let written = |b: &solidcraft_doc::ModelBody| !b.body.is_mesh() && (bodies.is_empty() || bodies.contains(&b.name));
+    let mut hidden = 0;
+    for b in state.bodies.iter_mut().filter(|b| written(b) && !s.body_visible(&b.name)) {
+        b.body = b.body.clone().with_hidden(true);
+        hidden += 1;
+    }
+    hidden
+}
+
+/// [`hide_bodies`] for a STEP assembly of the model `state`, which has a component's body once for
+/// all the component's placements: it is hidden there, and counted, when the view hides it in each
+/// of them. A body hidden in some of them only is written shown and named in the warnings returned.
+fn hide_component_bodies(s: &Session, state: &mut solidcraft_doc::ModelState) -> (usize, Vec<String>) {
+    let (mut hidden, mut warnings) = (0, Vec::new());
+    if s.shows_every_body() {
+        return (hidden, warnings);
+    }
+    let mut paths: std::collections::HashMap<u64, Vec<Vec<u64>>> = std::collections::HashMap::new();
+    for (component, path, _) in s.doc.placements() {
+        paths.entry(component).or_default().push(path);
+    }
+    let owners = s.doc.model_body_components(state);
+    let names = solidcraft_doc::WorldNames::new(&s.doc, state);
+    let hidden_in = |b: &solidcraft_doc::ModelBody, component: u64| {
+        let paths = paths.get(&component).map(Vec::as_slice).unwrap_or_default();
+        (paths.iter().filter(|path| !s.body_visible(&names.name(&b.name, component, path))).count(), paths.len())
+    };
+    let counts: Vec<(usize, usize)> = state.bodies.iter().zip(owners).map(|(b, component)| hidden_in(b, component)).collect();
+    for (b, (unseen, placed)) in state.bodies.iter_mut().zip(counts).filter(|(b, (unseen, _))| *unseen > 0 && !b.body.is_mesh()) {
+        if unseen == placed {
+            b.body = b.body.clone().with_hidden(true);
+            hidden += 1;
+        } else {
+            let name = &b.name;
+            warnings.push(format!(
+                "{name}: hidden in {unseen} of the {placed} placements of its component: written shown, as the file gives a component's body one visibility"
+            ));
+        }
+    }
+    (hidden, warnings)
+}
+
+/// `reply` with how many bodies the STEP file has hidden, as `hidden_in_file`; left out when it has none.
+fn with_hidden(mut reply: Value, hidden: usize) -> Value {
+    if hidden > 0 {
+        reply["hidden_in_file"] = json!(hidden);
+    }
+    reply
 }
 
 /// The STEP of `bodies`, chosen in a design with components: they keep the components they are
@@ -5479,6 +5535,7 @@ fn export_to_stamped(
     // What meshing the bodies reported (STL and 3MF): each face the mesh path left short of the
     // smallest angle or the chord tolerance, as the reply's warnings.
     let mut warnings = Vec::new();
+    let mut hidden = 0;
     // With Certify Geometry on, the blends are proved before the file is written ([`prove_for_export`]);
     // off, the bodies are written as built.
     let proof_notes = if format == Format::STEP { prove_for_export(s, bodies)? } else { Vec::new() };
@@ -5494,7 +5551,10 @@ fn export_to_stamped(
         // file the design's properties where the format has a place for them.
         let bytes;
         let world = solidcraft_profile::scope("export", "world_state", || s.world_state())?;
-        let painted = solidcraft_profile::scope("export", "painted", || s.doc.painted(&world));
+        let mut painted = solidcraft_profile::scope("export", "painted", || s.doc.painted(&world));
+        if format == Format::STEP {
+            hidden = hide_bodies(s, &mut painted, bodies);
+        }
         let thumbnail = export_thumbnail(s, format, bodies);
         (bytes, warnings) = solidcraft_profile::scope("export", "write", || {
             solidcraft_io::export_with_parts_noted(&painted, bodies, parts, format, &name, &s.doc.metadata, quality, thumbnail.as_deref())
@@ -5502,7 +5562,7 @@ fn export_to_stamped(
         bytes
     };
     let (bytes, stamped) = if stamp && format == Format::STEP { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
-    write_export_reply(path, format, &bytes, warnings, proof_notes, stamped)
+    write_export_reply(path, format, &bytes, warnings, proof_notes, stamped).map(|reply| with_hidden(reply, hidden))
 }
 
 /// Writes the file and replies; `proof_notes` are the blends an exact export could not prove
@@ -6277,7 +6337,8 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
         }
         let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
         let proof_notes = prove_for_export(s, &bodies)?;
-        let state = s.doc.painted(&*s.world_state()?);
+        let mut state = s.doc.painted(&*s.world_state()?);
+        let hidden = hide_bodies(s, &mut state, &bodies);
         // The planes as the model is now (RFC 0025: worked out when read), so each dimension
         // writes what it measures on the geometry exported; one whose geometry is gone is listed.
         let mut now = s.doc.annotations.clone();
@@ -6307,7 +6368,7 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
             not_written: report.not_written,
         })
         .map_err(|e| EngineError::Other(e.to_string()))?;
-        return Ok(reply);
+        return Ok(with_hidden(reply, hidden));
     }
     // Nothing here needs a flat file: a design with components exports as a STEP assembly.
     if !products && names.is_empty() && !persistent && !s.doc.occurrences.is_empty() {
@@ -6320,7 +6381,8 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
     // Named faces are written in a flat file. A design with components otherwise exports as an
     // assembly, so with several bodies the caller says which placed bodies the flat file holds;
     // a design of one body, built or imported, is the same file either way.
-    let state = s.doc.painted(&*s.world_state()?);
+    let mut state = s.doc.painted(&*s.world_state()?);
+    let hidden = hide_bodies(s, &mut state, &bodies);
     // Opting into saved face names explicitly requests a flat file of all placed bodies.
     if !products && !selections && bodies.is_empty() && !s.doc.occurrences.is_empty() && state.bodies.len() > 1 {
         const LISTED: usize = 8;
@@ -6343,7 +6405,7 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
         solidcraft_io::export_named_step(&state, &bodies, &names, persistent, &name, &s.doc.metadata, edition)?
     };
     let (bytes, stamped) = if stamp { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
-    write_export_reply(path, Format::STEP, &bytes, warnings, proof_notes, stamped)
+    write_export_reply(path, Format::STEP, &bytes, warnings, proof_notes, stamped).map(|reply| with_hidden(reply, hidden))
 }
 
 fn export_stl(s: &mut Session, p: &Value) -> Result<Value> {
