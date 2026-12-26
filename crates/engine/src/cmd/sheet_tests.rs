@@ -17565,6 +17565,198 @@ fn a_saved_scale_of_a_perforated_sheet_opens_with_its_holes_scaled() {
     assert!(rel(got, want) < 1e-9, "opened: {got}, not {want}");
 }
 
+#[test]
+fn edge_flange_feature_mirror_from_the_report_names_the_consumed_edge() {
+    let mut s = Session::default();
+    base(&mut s, 70.0, 45.0);
+    run(&mut s, "sheet.flange", json!({"type":"edge","edges":[{"point":[0,22,0.5]}],"height":30,"name":"EdgeFlange1"}));
+    let before = volume(&mut s);
+    // YZ fixes every point on x=0: this is the original, already consumed edge,
+    // not an opposite free edge. Replaying a second bend there cannot attach a flange.
+    let why = s.execute("solid.mirror", &json!({"features":["EdgeFlange1"],"plane":"YZ"})).unwrap_err().to_string();
+    assert!(why.contains("free sheet edge") && why.contains("change the mirror plane"), "{why}");
+    assert_eq!(volume(&mut s), before);
+}
+
+#[test]
+fn edge_flange_feature_copies_match_two_independent_flanges() {
+    let panel = || {
+        let mut s = Session::default();
+        base(&mut s, 70.0, 45.0);
+        s
+    };
+    let flange = |s: &mut Session, x: f64| {
+        run(s, "sheet.flange", json!({"type":"edge","edges":[{"point":[x,22,0.5]}],"height":30,"name":"EdgeFlange1"}));
+    };
+    let mut reference = panel();
+    let base_volume = volume(&mut reference);
+    flange(&mut reference, 0.0);
+    let one_volume = volume(&mut reference);
+    run(&mut reference, "sheet.flange", json!({"type":"edge","edges":[{"point":[70,22,0.5]}],"height":30}));
+    // The opposite bends are disjoint and congruent. Each removes and adds exactly
+    // the same material, so V(two) = V(base) + 2 * (V(one) - V(base)).
+    let expected = 2.0 * one_volume - base_volume;
+    assert!(rel(volume(&mut reference), expected) < 1e-9);
+    let faces = reference.model.state().bodies[0].body.face_count();
+    for (command, params) in [
+        ("solid.mirror", json!({"features":["EdgeFlange1"],"plane":{"origin":[35,0,0],"normal":[1,0,0]}})),
+        ("solid.pattern.rectangular", json!({"features":["EdgeFlange1"],"dir1":[1,0,0],"count1":2,"spacing1":70})),
+    ] {
+        let mut s = panel();
+        flange(&mut s, 0.0);
+        run(&mut s, command, params);
+        assert!(rel(volume(&mut s), expected) < 1e-9, "{command}");
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        let body = &state.bodies[0].body;
+        assert_eq!(body.open_edge_count().unwrap(), 0, "{command}");
+        assert_eq!(body.face_count(), faces, "{command}");
+    }
+}
+
+/// A copy of a flange can be left out by its member, as a hole's can (#31935): the pattern then
+/// adds nothing, so the panel keeps the volume its one flange gave it.
+#[test]
+fn edge_flange_feature_pattern_can_leave_a_copy_out() {
+    let mut s = Session::default();
+    base(&mut s, 70.0, 45.0);
+    run(&mut s, "sheet.flange", json!({"type":"edge","edges":[{"point":[0,22,0.5]}],"height":30,"name":"EdgeFlange1"}));
+    let one_volume = volume(&mut s);
+    let params = json!({"features":["EdgeFlange1"],"dir1":[1,0,0],"count1":2,"spacing1":70,"skip_members":[[2,"EdgeFlange1",0]]});
+    run(&mut s, "solid.pattern.rectangular", params);
+    assert!(rel(volume(&mut s), one_volume) < 1e-9);
+    assert_eq!(s.model.state().bodies[0].body.open_edge_count().unwrap(), 0);
+}
+
+#[test]
+fn edge_flange_feature_profile_moves_with_each_copy() {
+    for (command, params) in [
+        ("solid.mirror", json!({"features":["Lip"],"plane":{"origin":[50,0,0],"normal":[1,0,0]}})),
+        ("solid.pattern.rectangular", json!({"features":["Lip"],"dir1":[1,0,0],"count1":2,"spacing1":100})),
+    ] {
+        let mut s = Session::default();
+        base(&mut s, 100.0, 60.0);
+        let base_volume = volume(&mut s);
+        run(&mut s, "sheet.flange", json!({"edges":[[0,30,2.5]],"height":20,"profile_sketch":true,"name":"Lip"}));
+        let one_volume = volume(&mut s);
+        let sketches = s.model.state().sketches.clone();
+        run(&mut s, command, params);
+        // Disjoint congruent flanges contribute identical signed volume increments.
+        assert!(rel(volume(&mut s), 2.0 * one_volume - base_volume) < 1e-9, "{command}");
+        let state = s.model.state();
+        assert_eq!(state.bodies[0].body.open_edge_count().unwrap(), 0);
+        for (before, after) in sketches.iter().zip(&state.sketches) {
+            assert_eq!(before.plane, after.plane);
+        }
+    }
+}
+
+/// A panel 70 x 45 with a flange 30 high on its edge x = 0, its start and end 10 and 4 in from the
+/// edge's: the copy at x = 70 is its mirror image in x = 35, so the two together balance about that
+/// plane, and the pair's middle in y is the one flange's. Were the copy to start 10 in from where
+/// its own edge starts (the other end), its middle would lie 6 further along y.
+#[test]
+fn edge_flange_feature_copies_keep_each_setback_at_its_own_end() {
+    let middle = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({}));
+        let c = m["bodies"][0]["center_of_mass"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
+        (m["total"]["volume_mm3"].as_f64().unwrap(), c)
+    };
+    for (command, params) in [
+        ("solid.mirror", json!({"features":["EdgeFlange1"],"plane":{"origin":[35,0,0],"normal":[1,0,0]}})),
+        ("solid.pattern.rectangular", json!({"features":["EdgeFlange1"],"dir1":[1,0,0],"count1":2,"spacing1":70})),
+    ] {
+        let mut s = Session::default();
+        base(&mut s, 70.0, 45.0);
+        let (v0, c0) = middle(&mut s);
+        run(&mut s, "sheet.flange", json!({"edges":[[0,22,0.5]],"height":30,"start_setback":"10 mm","end_setback":"4 mm","name":"EdgeFlange1"}));
+        let (v1, c1) = middle(&mut s);
+        run(&mut s, command, params);
+        let (v2, c2) = middle(&mut s);
+        // Both flanges change the panel alike, so the moments add: V2 y2 - V0 y0 = 2 (V1 y1 - V0 y0).
+        assert!(rel(v2, 2.0 * v1 - v0) < 1e-9, "{command}: {v2}");
+        assert!((v2 * c2[1] - (2.0 * v1 * c1[1] - v0 * c0[1])).abs() < 1e-6 * v2, "{command}: {c2:?} after {c1:?}");
+        assert!((c1[1] - c0[1]).abs() > 0.1, "{command}: the setbacks are uneven: {c1:?}");
+        assert!((c2[0] - 35.0).abs() < 1e-6, "{command}: {c2:?}");
+    }
+}
+
+/// A segment's place along the edge is copied with it: the edge x = 0 bent 20 high over a quarter
+/// of it and 40 high over the rest, copied onto x = 70, has its moments as the source's.
+#[test]
+fn edge_flange_feature_copies_keep_each_segment_at_its_own_end() {
+    let moment = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({}));
+        let v = m["total"]["volume_mm3"].as_f64().unwrap();
+        (v, v * m["bodies"][0]["center_of_mass"][1].as_f64().unwrap())
+    };
+    let mut s = Session::default();
+    base(&mut s, 70.0, 45.0);
+    let (v0, m0) = moment(&mut s);
+    let segments = json!([{"from":0,"to":0.25,"height":"20 mm"},{"from":0.25,"to":1,"height":"40 mm"}]);
+    run(&mut s, "sheet.flange", json!({"type":"edge","edges":[{"point":[0,22,0.5],"segments":segments}],"height":30,"name":"Split"}));
+    let (v1, m1) = moment(&mut s);
+    run(&mut s, "solid.mirror", json!({"features":["Split"],"plane":{"origin":[35,0,0],"normal":[1,0,0]}}));
+    let (v2, m2) = moment(&mut s);
+    assert!(rel(v2, 2.0 * v1 - v0) < 1e-9, "{v2}");
+    assert!((m2 - (2.0 * m1 - m0)).abs() < 1e-6 * v2, "{m2}, not {}", 2.0 * m1 - m0);
+}
+
+/// A flange's corner choice is copied to the corner the copy makes. A 100 x 60 panel flanged up its
+/// front and its left edge in two features, the left one covering the front at the corner they
+/// close: copied onto the right edge, it covers the front there too. The two corners lie apart and
+/// are alike, so the copy's choice adds the metal the source's did: V(both, covering) - V(both,
+/// butt) = 2 (V(left, covering) - V(left, butt)).
+#[test]
+fn edge_flange_feature_copies_make_its_corner_choices_at_their_own_corners() {
+    let flanged = |copy: Option<(&str, Value)>, covering: bool| {
+        let mut s = Session::default();
+        base(&mut s, 100.0, 60.0);
+        let front = run(&mut s, "sheet.flange", json!({"edges":[[50,0,2.5]],"height":20,"name":"Front"}))["feature"].as_u64().unwrap();
+        let left = run(&mut s, "sheet.flange", json!({"edges":[[0,30,2.5]],"height":20,"name":"Left"}))["feature"].as_u64().unwrap();
+        if covering {
+            let name = |feature: u64| {
+                let state = s.model.state();
+                let sheet = state.surface_sheets.first().unwrap();
+                sheet.bend_source_edge(sheet.feature_bends(feature)[0], &state.bodies[0]).unwrap().to_string()
+            };
+            let corner = json!({"covering": name(left), "covered": name(front), "kind": "full_overlap"});
+            run(&mut s, "timeline.edit", json!({"feature":"Left","set":{"corners":[corner]}}));
+        }
+        if let Some((command, params)) = copy {
+            run(&mut s, command, params);
+        }
+        assert_eq!(s.model.state().bodies[0].body.open_edge_count().unwrap(), 0);
+        volume(&mut s)
+    };
+    let one = flanged(None, true) - flanged(None, false);
+    assert!(one.abs() > 1.0, "the choice changes the metal: {one}");
+    for (command, params) in [
+        ("solid.mirror", json!({"features":["Left"],"plane":{"origin":[50,0,0],"normal":[1,0,0]}})),
+        ("solid.pattern.rectangular", json!({"features":["Left"],"dir1":[1,0,0],"count1":2,"spacing1":100})),
+    ] {
+        let two = flanged(Some((command, params.clone())), true) - flanged(Some((command, params)), false);
+        assert!((two - 2.0 * one).abs() < 1e-6, "{command}: {two}, not twice {one}");
+    }
+}
+
+/// The copy follows its source: the flange made 40 high after it was mirrored makes both 40 high, as
+/// two flanges drawn so.
+#[test]
+fn edge_flange_feature_copies_follow_an_edit_of_their_source() {
+    let mut s = Session::default();
+    base(&mut s, 70.0, 45.0);
+    run(&mut s, "sheet.flange", json!({"edges":[[0,22,0.5]],"height":30,"name":"EdgeFlange1"}));
+    run(&mut s, "solid.mirror", json!({"features":["EdgeFlange1"],"plane":{"origin":[35,0,0],"normal":[1,0,0]}}));
+    run(&mut s, "timeline.edit", json!({"feature":"EdgeFlange1","set":{"height":"40 mm"}}));
+    let mut drawn = Session::default();
+    base(&mut drawn, 70.0, 45.0);
+    run(&mut drawn, "sheet.flange", json!({"edges":[[0,22,0.5]],"height":40}));
+    run(&mut drawn, "sheet.flange", json!({"edges":[[70,22,0.5]],"height":40}));
+    let (got, want) = (volume(&mut s), volume(&mut drawn));
+    assert!(rel(got, want) < 1e-9, "{got}, not {want}");
+}
+
 /// tangency-labs/solidcore#3751: a 90 degree inside return on the top edge of an 80 mm outside
 /// upstand builds and unfolds when the base sheet's outline is skewed by 0.1 mm over 600 mm.
 #[test]

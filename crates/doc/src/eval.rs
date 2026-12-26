@@ -35563,6 +35563,18 @@ fn replay_planned(
             more::replay_sheet_fold(doc, vals, f, src, own, &transforms, st, sources)?;
             continue;
         }
+        // An Edge Flange is built again on the copy of its edges, with its own height, angle, bend
+        // radius, position, reliefs, profile and corner choices (#31935).
+        if matches!(src.kind, FeatureKind::SheetFlange { .. }) {
+            if let Some(batch) = pending.take() {
+                flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
+            }
+            let source = more::flange_source(doc, inputs.before(sources, src)?, src)?;
+            for placement in mats.iter().filter(|p| p.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single)))) {
+                more::replay_sheet_flange(doc, vals, f, src, &source, own, &placement.transform, st, warning)?;
+            }
+            continue;
+        }
         // A component pattern places assembly occurrences rather than solid geometry.
         if doc.validate_component_pattern(src.id)? {
             return Err(DocError::Invalid(format!(
