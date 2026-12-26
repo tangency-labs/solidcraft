@@ -67,12 +67,7 @@ fn joined_over(k: &mut Kernel, b: &mut Brep, plan: &StripUnderRound) -> solidcor
             continue;
         }
         let at = vertex::point(b, v)?;
-        if plan
-            .splits
-            .iter()
-            .flatten()
-            .any(|&p| (p - at).length() <= plan.tol)
-        {
+        if plan.ends_a_split(at) {
             splits.push(v);
         }
     }

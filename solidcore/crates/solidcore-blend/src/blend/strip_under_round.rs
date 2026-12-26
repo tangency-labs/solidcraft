@@ -95,6 +95,15 @@ pub struct StripUnderRound {
 }
 
 impl StripUnderRound {
+    /// Whether one of [`Self::splits`] ends at `p`.
+    #[must_use]
+    pub fn ends_a_split(&self, p: Point3) -> bool {
+        self.splits
+            .iter()
+            .flatten()
+            .any(|&end| (end - p).length() <= self.tol)
+    }
+
     /// Whether `after` is the volume of a body of volume `before` with the wedge joined on or
     /// cut off, to within the rounding of the measures.
     #[must_use]
