@@ -183,22 +183,67 @@ enum Note {
     Exact = 1 << 2,
     /// An end was drawn straight that [`NodeEnds::Paired`] leaves as traced.
     PairTurned = 1 << 3,
+    /// A run two curves share was kept (#40519).
+    SharedRunKept = 1 << 4,
+    /// A loose end of a curve was dropped (#40519).
+    LooseEndDropped = 1 << 5,
+    /// A loose end of a curve was kept (#40519).
+    LooseEndKept = 1 << 6,
     /// An edge was split at a vertex exactly the tolerance off it
     /// ([`ContactReadings::strict`]).
     SplitAtTolerance = 1 << 7,
     /// The two [`HookTurns`] turned an end differently.
     HookInDoubt = 1 << 8,
+    /// Two walls cross at an angle a hair into each other (#36870).
+    Crossed = 1 << 9,
+    /// A short line leaving an edge was taken as running along it (#39060).
+    ShortLine = 1 << 10,
+    /// Two curves pass a near miss on either side (#39609).
+    PassedBeside = 1 << 11,
+    /// A near miss with a thin gap was taken as a touch (#39609).
+    ThinTouched = 1 << 12,
+    /// An edge was copied onto a face farther off it than the tolerance (#38386).
+    CopiedOff = 1 << 13,
+    /// An edge's offset was taken from another crossing (#37882).
+    CrossingChanged = 1 << 14,
+    /// Two crossings one vertex may stand for were each given one (#37966).
+    Apart = 1 << 15,
+    /// Two corners of a curve were made one (#38325).
+    CornersMerged = 1 << 16,
+    /// A vertex that splits an edge beside a seam was put on it (#39218).
+    PutOnSeam = 1 << 17,
+    /// A curve had a thin dip through a plane (#39024).
+    ThinDip = 1 << 18,
+    /// A step onto a near crossing of two branches was refused (#40934).
+    KeptApart = 1 << 19,
+    /// A step onto a near crossing of two branches was taken (#40934).
+    SteppedThrough = 1 << 20,
 }
 
 impl Note {
     /// Every note, for the check below: a new one is listed here too.
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 21] = [
         Self::Coincident,
         Self::Touching,
         Self::Exact,
         Self::PairTurned,
+        Self::SharedRunKept,
+        Self::LooseEndDropped,
+        Self::LooseEndKept,
         Self::SplitAtTolerance,
         Self::HookInDoubt,
+        Self::Crossed,
+        Self::ShortLine,
+        Self::PassedBeside,
+        Self::ThinTouched,
+        Self::CopiedOff,
+        Self::CrossingChanged,
+        Self::Apart,
+        Self::CornersMerged,
+        Self::PutOnSeam,
+        Self::ThinDip,
+        Self::KeptApart,
+        Self::SteppedThrough,
     ];
 }
 
