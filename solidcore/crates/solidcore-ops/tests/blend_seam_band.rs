@@ -1213,6 +1213,151 @@ fn a_blend_across_the_other_cylinders_seam_equals_its_twin() {
     }
 }
 
+/// Where the app puts a cylinder's seam, in degrees.
+const APP_SEAM: f64 = 35.1293;
+
+/// The part of solidcraft#39945: a rod r `rod` along Z, z 0 to 40, with a hole r `hole` along X
+/// through its axis at z = 20, both seams at [`APP_SEAM`] (the rod's from +X toward +Y, the
+/// hole's from +Y toward +Z), as the app's Cylinder and Hole make them.
+fn cross_drilled_rod(rod: f64, hole: f64) -> Body {
+    let stock = seam_at(make_cylinder([0.0; 3], rod, 40.0).unwrap(), APP_SEAM);
+    let long = 2.0 * rod + 10.0;
+    let tool = seam_at(make_cylinder([0.0; 3], hole, long).unwrap(), APP_SEAM);
+    // X to Y, Y to Z, Z to X
+    let lay = rotation([0.0; 3], [1.0; 3], 120f64.to_radians()).unwrap();
+    let to = translation([-0.5 * long, 0.0, 20.0]).unwrap();
+    tool.transform(&then(&lay, &to).unwrap()).unwrap();
+    boolean(stock, tool, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// The point of that hole's rim on the `side` (1 or -1) of X, `at` degrees round the hole from
+/// +Y toward +Z.
+fn cross_rim(rod: f64, hole: f64, side: f64, at: f64) -> [f64; 3] {
+    let (sin, cos) = at.to_radians().sin_cos();
+    let y = hole * cos;
+    [side * (rod * rod - y * y).sqrt(), y, 20.0 + hole * sin]
+}
+
+/// The middles, in degrees round the hole, of the three pieces the two seams cut its +X rim
+/// into: the rod's seam meets the rim twice, at the same y above and below, the hole's once.
+fn cross_rim_pieces(rod: f64, hole: f64) -> [f64; 3] {
+    let up = (rod * APP_SEAM.to_radians().sin() / hole)
+        .acos()
+        .to_degrees();
+    let mut ends = [APP_SEAM, up, 360.0 - up];
+    ends.sort_by(f64::total_cmp);
+    let [a, b, c] = ends;
+    [(a + b) / 2.0, (b + c) / 2.0, (c + a + 360.0) / 2.0]
+}
+
+/// solidcraft#39945: where a hole is about 0.7 times as wide as the rod it crosses, the rod's
+/// seam and the hole's end close together on its +X rim. The seams were to be moved off the
+/// short piece between them, but the second was read with an edge the first's move had joined
+/// away, which failed, so neither was moved and the blend of 0.6 was refused; at 14.1 it came
+/// out in three faces. Now the rod's seam leaves the rim and the rim is one edge, whichever
+/// order its pieces are given in.
+///
+/// What a blend takes off is integrated apart from the kernel, by the divergence theorem over
+/// the three patches round it: a ball that touches the rod's wall and the hole's has its centre
+/// p inside the one radius and p outside the other, which gives both feet at every angle round
+/// the hole. The fillet's p is 0.6 and its section the ball's arc; the chamfer's p is where
+/// the tangents at the feet meet 0.6 from each, and its section the straight line. The rod with
+/// the hole is pi R^2 L less the integral of 4 sqrt(R^2 - y^2) sqrt(r^2 - y^2) dy.
+#[test]
+fn a_cross_hole_s_rim_that_both_seams_cut_close_together_blends_as_one_edge() {
+    all_fixes();
+    let every = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    let two = [[0, 1, 2], [2, 1, 0]];
+    let mut failed = Vec::new();
+    // the rod's and the hole's radius, what is left before the blend, what the chamfer and the
+    // fillet take off
+    for (rod, hole, bare, chamfer, fillet) in [
+        (10.0, 6.65, 9_951.346_573, 7.118_901, 10.132_007),
+        (10.0, 6.675, 9_932.979_757, 7.140_966, 10.231_384),
+        (10.0, 6.8, 9_840.443_043, 7.250_610, 10.747_213),
+        (10.0, 7.0, 9_690.020_873, 7.423_630, 11.645_204),
+        (10.0, 7.025, 9_671.020_030, 7.445_043, 11.764_425),
+        (10.0, 7.05, 9_651.976_227, 7.466_409, 11.885_320),
+        (15.0, 10.5, 18_566.653_507, 11.122_100, 16.313_639),
+    ] {
+        let middles = cross_rim_pieces(rod, hole);
+        let orders: &[[usize; 3]] = if hole == 7.0 { &every } else { &two };
+        for (kind, off) in [(Blend::Chamfer, chamfer), (Blend::Round, fillet)] {
+            let want: f64 = bare - off;
+            for order in orders {
+                let part = cross_drilled_rod(rod, hole);
+                assert!(rel(volume(&part), bare) < 1e-7, "{rod}, {hole}: the part");
+                let picks = order.map(|i: usize| {
+                    edge_within(&part, cross_rim(rod, hole, 1.0, middles[i]), 1e-4)
+                });
+                assert!(
+                    picks[0] != picks[1] && picks[1] != picks[2] && picks[0] != picks[2],
+                    "{rod}, {hole}: the rim is three edges: {picks:?}"
+                );
+                // at 6.65 the piece between the seams is longer than the blend reaches from the
+                // hole's, so only the one seam is moved: more than one face
+                let one = hole > 6.66;
+                match blended_counts(&part, kind, 0.6, &picks) {
+                    Ok((got, counts)) if rel(got, want) < 1e-7 && (!one || counts[0] == 5) => {}
+                    got => failed.push(format!(
+                        "{rod}, {hole}, {kind:?}, order {order:?}: {got:?}, not {want}"
+                    )),
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// Both rims of solidcraft#39945's hole of 14 in the rod of 20: one after the other, either
+/// first, and both in one round. The rod's seam, moved off the one rim, crosses the other in
+/// the middle where that is not asked with it, so the later blend runs across it, or the seam
+/// crosses the blend already there. Each rim takes off what it does alone.
+#[test]
+fn both_rims_of_a_cross_hole_blend_where_the_seams_end_close_together() {
+    all_fixes();
+    let (rod, hole, bare) = (10.0, 7.0, 9_690.020_873);
+    // every piece the rim on `side` may be in: the seams' ends cut it at 35, 90 and 270 degrees
+    // at most once the +X rim is done
+    let rim = |b: &Body, side: f64| {
+        let mut picks: Vec<usize> = cross_rim_pieces(rod, hole)
+            .into_iter()
+            .chain([0.0, 60.0, 180.0])
+            .map(|at| edge_within(b, cross_rim(rod, hole, side, at), 1e-4))
+            .collect();
+        picks.sort_unstable();
+        picks.dedup();
+        picks
+    };
+    let mut failed = Vec::new();
+    for (kind, off) in [(Blend::Chamfer, 7.423_630), (Blend::Round, 11.645_204)] {
+        let want: f64 = bare - 2.0 * off;
+        for sides in [[1.0, -1.0], [-1.0, 1.0]] {
+            let part = cross_drilled_rod(rod, hole);
+            let got = blended_counts(&part, kind, 0.6, &rim(&part, sides[0]))
+                .and_then(|_| blended_counts(&part, kind, 0.6, &rim(&part, sides[1])));
+            if !matches!(&got, Ok((v, _)) if rel(*v, want) < 1e-7) {
+                failed.push(format!("{kind:?}, {sides:?}: {got:?}, not {want}"));
+            }
+        }
+    }
+    let part = cross_drilled_rod(rod, hole);
+    let picks = [rim(&part, 1.0), rim(&part, -1.0)].concat();
+    let want: f64 = bare - 2.0 * 11.645_204;
+    let got = blended_counts(&part, Blend::Round, 0.6, &picks);
+    if !matches!(&got, Ok((v, _)) if rel(*v, want) < 1e-7) {
+        failed.push(format!("both at once: {got:?}, not {want}"));
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
 /// The station where the faces' wedge is narrowest along a curve whose wedge varies: with the
 /// Z seam at 90 the top curve's middle is at (0, -10, 11.18), where the faces open to 131.8
 /// degrees, and the station is where they meet square, at (+-10, 0, 15) (#25530).

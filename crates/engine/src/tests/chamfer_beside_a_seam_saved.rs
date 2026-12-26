@@ -143,3 +143,32 @@ fn a_chamfer_0_69_0_made_too_narrow_past_a_seam_gets_its_size() {
     let got = hole_drilled() - volume(&mut s);
     assert!((got - TAKEN_1_444).abs() < 2e-3, "rebuilt: took {got}");
 }
+
+/// #39945: `cross-hole-rim-in-three-0.72.0.sc`, saved by SolidCraft 0.72.0: a rod of 20 with a hole
+/// of 14.1 across it, a chamfer of 0.6 on the rim that the rod's seam and the hole's cut 0.02 apart,
+/// and a round of 0.1 on the chamfer's edge on the rod, picked near the hole's side. 0.72.0 left both
+/// seams on the rim, so the chamfer and the round are three faces each, beside the part's four.
+/// Rebuilt, each is one face and the shape is the same: 9644.485771 is also what 0.72.0 makes of
+/// the part with the rod turned 90 degrees first, where the rod's seam misses the rim.
+///
+/// The design opens as saved, the note says that Body1 came out differently for its faces, and Undo
+/// shows it rebuilt, the round still on the edge it was picked on.
+#[test]
+fn a_cross_hole_s_rim_chamfered_in_three_by_0_72_0_is_one_face_rebuilt() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/cross-hole-rim-in-three-0.72.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let shows = |s: &mut Session, when: &str, faces: u64| {
+        let m = run(s, "inspect.measure", json!({}));
+        assert!(m["body_count"] == 1 && m["bodies"][0]["faces"] == faces, "{when}: {m}");
+        let got = m["bodies"][0]["volume_mm3"].as_f64().unwrap();
+        assert!((got - 9_644.485_771).abs() < 1e-4, "{when}: {got}");
+    };
+    shows(&mut s, "shown as saved", 10);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Body1 came out differently") && said.contains("10 faces saved, 6 rebuilt"), "{said}");
+    shows(&mut s, "kept as saved", 10);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    shows(&mut s, "rebuilt", 6);
+}

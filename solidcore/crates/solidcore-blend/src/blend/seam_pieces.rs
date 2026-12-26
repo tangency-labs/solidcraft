@@ -169,6 +169,23 @@
 //! leaves the vertex joining the pieces alone, and [`turn_seam`] joins them: one edge, one blend
 //! face. Taken whatever the pieces' length, asked at one size and along one side as above.
 //!
+//! **Short pieces beside the seams of two faces.** Two faces' seams that end close together on the
+//! chain (the rim of a hole of 14 across a rod of 20: the rod's seam and the hole's 0.05 apart on
+//! it) cut one short piece between them, and both are to move. The first turn joins pieces, so
+//! the next face is read with the chain's edges as they are then ([`on_b_now`]), not with one
+//! that is gone (solidcraft#39945). The faces the chain leaves a gap on go first
+//! ([`leaves_gap`]; the rod): their seams leave the chain and split no edge of it, whichever
+//! goes first, and what the chain covers on each stays the same. A cone, torus or ball the chain
+//! goes all the way round (the hole) keeps its seam's end on the chain wherever the seam goes. It
+//! is judged again on the chain those turns left, and turned only where its seam still cuts off a
+//! short piece: the rim is one edge then, with the hole's seam at its one vertex. So the order of
+//! the faces does not matter. No two seams are put in one place: one that leaves the chain ends
+//! nowhere on it, and one that cannot goes midway between the vertices its face has by then.
+//! Where two faces that the chain goes all the way round both still need a turn, the second is
+//! refused as before and the body is blended with every seam where it was (a cube holed along
+//! each axis, every edge rounded: each hole's wall ends at three-hole corners all round, and a
+//! seam has no place off the chain).
+//!
 //! Deviations: not a port. No recursion.
 //!
 //! [`Curve::proved_length_at_most`]: crate::curve::curve::Curve::proved_length_at_most
@@ -192,9 +209,9 @@ use crate::math::{det, Point3, Vec3, BIG_DOUBLE};
 use crate::query::api_queries::{edge_plane_crossings, PlaneCrossing};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::seam_turn::{
-    angle_about, cone_seam_in_vertex_gap, join_across_seam, join_split_ends, seam_split,
-    sphere_seam_split, swept_ruling_split, turn_seam, turned_by, wrapping_cone_seam_split,
-    SeamSplit,
+    angle_about, cone_seam_in_vertex_gap, edge_arcs, join_across_seam, join_split_ends, seam_split,
+    sphere_seam_split, swept_ruling_split, turn_seam, turned_by, widest_gap,
+    wrapping_cone_seam_split, SeamSplit,
 };
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
@@ -268,19 +285,7 @@ pub fn chain_off_short_seam_pieces(
     // each chain edge's faces, middle, and original trimmed curve, for the edge(s) that take its place
     let mut marks = Vec::new();
     for &e in edges {
-        let mut on = edge::faces(b, e, None)?;
-        on.sort();
-        let geom = edge::curve(b, e)?.map(|c| (c.clone(), b.edge(e).map(|ed| ed.interval)));
-        let curve = match geom {
-            Some((c, Ok(ivl))) => Some((c, ivl)),
-            Some((_, Err(err))) => return Err(err),
-            None => None,
-        };
-        marks.push(EdgeMark {
-            faces: on,
-            mid: middle(k, b, e)?,
-            curve,
-        });
+        marks.push(edge_mark(k, b, e)?);
     }
     let mut moved = false;
     // each face a join took out, and the face it is part of now
@@ -327,12 +332,71 @@ pub fn chain_off_short_seam_pieces(
     };
     // and the pieces past a touching seam the session runs the chain on into: the blend covers
     // them too, so the gap is the one they leave with it
+    let mut chain = edges.to_vec();
     for n in run_on {
         if b.edge(n).is_ok() && !live.contains(&n) {
             live.push(n);
+            chain.push(n);
+            marks.push(edge_mark(k, b, n)?);
         }
     }
+    // of several faces, those the chain leaves a gap on first, each read with the chain as the
+    // turns before left it (module docs, "Short pieces beside the seams of two faces")
+    let mut gapped = Vec::new();
+    let mut others = Vec::new();
+    let several = faces.len() > 1;
     for f in faces {
+        if several && leaves_gap(k, b, joined_into(&joined, f), &live)? {
+            gapped.push(f);
+        } else {
+            others.push(f);
+        }
+    }
+    let mut changed = false;
+    for f in gapped {
+        let f = joined_into(&joined, f);
+        let Some(turned) = turned_about_axis(k, b, f, &live)? else {
+            continue;
+        };
+        turn_seam(k, b, f, turned)?;
+        moved = true;
+        let now: Vec<EdgeId> = on_b_now(k, b, &chain, &marks, &joined)?
+            .into_iter()
+            .map(|(_, e)| e)
+            .collect();
+        changed |= now != live;
+        live = now;
+    }
+    // the picked edges' marks, without those of the pieces run on into
+    let picked = marks.get(..edges.len()).unwrap_or(&marks);
+    if changed && !others.is_empty() {
+        let mut on: Vec<EdgeId> = Vec::new();
+        let mut sizes: Vec<f64> = Vec::new();
+        let mut sides: Vec<FaceId> = Vec::new();
+        for (i, e) in on_b_now(k, b, edges, picked, &joined)? {
+            on.push(e);
+            sizes.extend(reach.get(if reach.len() == 1 { 0 } else { i }).copied());
+            sides.extend(along.get(i).map(|&f| joined_into(&joined, f)));
+        }
+        let still = pieces(k, b, &on, &sizes, &sides, length)?.faces;
+        let mut left = Vec::new();
+        for f in others {
+            let f = joined_into(&joined, f);
+            // a closed B-spline's seam has left the chain after such a turn since #33432, and
+            // still does
+            let again = b.face(f)?.surface.as_ref().is_some_and(|s| {
+                matches!(
+                    s.kind(),
+                    SurfaceKind::Cone(_) | SurfaceKind::Torus(_) | SurfaceKind::Sphere(_)
+                )
+            });
+            if !again || still.contains(&f) {
+                left.push(f);
+            }
+        }
+        others = left;
+    }
+    for f in others {
         let f = joined_into(&joined, f);
         let Some(surface) = b.face(f)?.surface.clone() else {
             continue;
@@ -419,7 +483,25 @@ pub fn chain_off_short_seam_pieces(
     if !moved {
         return Ok(None);
     }
-    Ok(Some(on_b_now(k, b, edges, &marks, &joined)?))
+    Ok(Some(on_b_now(k, b, edges, picked, &joined)?))
+}
+
+/// Edge `e` of `b` as [`on_b_now`] finds what takes its place later.
+///
+/// # Errors
+/// Those of the topology walks and the curve evaluation.
+fn edge_mark(k: &Kernel, b: &Brep, e: EdgeId) -> Result<EdgeMark> {
+    let mut faces = edge::faces(b, e, None)?;
+    faces.sort();
+    let curve = match edge::curve(b, e)? {
+        Some(c) => Some((c.clone(), b.edge(e)?.interval)),
+        None => None,
+    };
+    Ok(EdgeMark {
+        faces,
+        mid: middle(k, b, e)?,
+        curve,
+    })
 }
 
 /// Split point `v` of `b` ([`across_split_point`]), between two edges of the two faces `on`,
@@ -2281,6 +2363,37 @@ fn leaving(k: &Kernel, b: &Brep, e: EdgeId, v: VertexId) -> Result<Option<Vec3>>
     let d = *d;
     let d = if from_start { d } else { -d };
     Ok(d.unitize().ok())
+}
+
+/// Whether the edges `edges` on face `f`, a cone, cylinder or torus, leave a gap round its axis,
+/// one its seam can lie in off all of them ([`turned_about_axis`]; closed edges left out as
+/// there). Read from their enclosing arcs ([`edge_arcs`]), and wider than the kernel's angular
+/// tolerance on either side: two arcs that meet at a vertex have their angles there rounded
+/// apart. No for any other surface, for no such edge, and where an edge's arcs cannot be read.
+///
+/// # Errors
+/// Those of the topology walks and the edges' trimmed B-splines.
+fn leaves_gap(k: &Kernel, b: &Brep, f: FaceId, edges: &[EdgeId]) -> Result<bool> {
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(false);
+    };
+    let position = match surface.kind() {
+        SurfaceKind::Cone(cone) => *cone.rev().position(),
+        SurfaceKind::Torus(torus) => *torus.base().position(),
+        _ => return Ok(false),
+    };
+    let mut arcs = Vec::new();
+    for &e in edges {
+        if !edge::faces(b, e, None)?.contains(&f) || edge::is_closed(b, e)? {
+            continue;
+        }
+        let Some(of_edge) = edge_arcs(k, b, &position, e)? else {
+            return Ok(false);
+        };
+        arcs.extend(of_edge);
+    }
+    let least = 2.0 * k.tolerances.ang_tol_deg.to_radians();
+    Ok(widest_gap(&mut arcs).is_some_and(|(_, width)| width > least))
 }
 
 /// The surface of face `f`, a ball, turned about its axis so that its seam meets the chain
