@@ -1,0 +1,1 @@
+blend: a mirrored or patterned round or chamfer takes the edge nearest its position again, a turned one too, as in 0.72.0 (#40579, takes out #37372)

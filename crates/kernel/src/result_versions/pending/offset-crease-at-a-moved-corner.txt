@@ -1,0 +1,1 @@
+offset: where an end face changes slope at an inside corner, a wall moved or drafted beside it keeps the crease where it was at both ends (#39608)

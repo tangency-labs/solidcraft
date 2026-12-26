@@ -45,7 +45,13 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
     match control {
         Control::Actions { buttons } => {
             ui.horizontal_wrapped(|ui| {
-                for (target, label, enabled, clicked) in buttons {
+                for (index, (target, label, enabled, clicked)) in buttons.into_iter().enumerate() {
+                    // The button is drawn in a scope of its own, which takes what is left of the
+                    // row and cuts the label to it: start the next row here when it doesn't fit
+                    // (#37664).
+                    if index > 0 && ui_kit::ContentWidth::button(ui, label) > ui.available_size_before_wrap().x {
+                        ui.end_row();
+                    }
                     let response = ui_kit::button(ui, label, ui_kit::Button::Enabled(enabled));
                     crate::scenario::publish_target(target, response.rect);
                     *clicked = response.clicked();
@@ -206,9 +212,19 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
             }
             return enter;
         }
-        Control::Search { id, label, current, filter, options, custom, pending, chosen } => {
+        Control::Search { id, label, current, filter, options, custom, pending, font_preview, chosen } => {
             let options: Vec<_> = options.into_iter().map(|(value, label, handle)| ui_kit::SearchOption { value, label, handle }).collect();
-            *chosen = ui_kit::row(ui, label, |ui| ui_kit::searchable_dropdown(ui, id, current, filter, &options, custom, pending));
+            *chosen = ui_kit::row(ui, label, |ui| match font_preview {
+                Some(kind) => {
+                    let builtin = match kind {
+                        solidcraft_ui_intent::form::FontPreview::Sketch => crate::font_preview::BuiltinFont::Sketch,
+                        solidcraft_ui_intent::form::FontPreview::Weld => crate::font_preview::BuiltinFont::Weld,
+                    };
+                    let mut preview = crate::font_preview::FontDropdownPreview::new(ui.ctx(), builtin);
+                    ui_kit::searchable_dropdown_with_painter(ui, id, current, filter, &options, custom, pending, &mut preview)
+                }
+                None => ui_kit::searchable_dropdown(ui, id, current, filter, &options, custom, pending),
+            });
         }
         Control::Emphasis { label, bold, italic, bold_enabled, names: [bold_name, italic_name, no_bold] } => {
             let names = ui_kit::EmphasisLabels { bold: bold_name, italic: italic_name, no_bold };

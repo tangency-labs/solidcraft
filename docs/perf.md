@@ -84,6 +84,36 @@ threads against 3:36 at 8, and the measurements at 8 and 16 threads are identica
 Every file imports the same bodies and triangles, and the measurements of the saved designs are
 identical, each read by the build that saved it.
 
+## STEP import: the repair refuses a thin face wider than its tolerance on one point (2026-12-23)
+
+A body's tolerance repair tries to collapse every face bounded by two edges, such as the sliver
+between an arc and its chord (`plan_two_edge_face_collapse`). It may do so only where the two edges
+lie within the tolerance of each other. The certified bound that decides this
+(`heal::stitch::bounds::curves`) also finds how far apart two edges are when they do not, over up to
+4,096 cells for the pair and again for each piece of it. No caller reads that distance: they only
+ask whether it is within the tolerance. So a body with many such faces paid for each of them,
+sound or not, however few of its edges needed the repair (#36322).
+
+Now `proved_apart` asks first whether one point of an edge lies farther than the tolerance from
+every point of the other. Its distances are certified lower bounds, so where it says yes the bound
+could only have been over the tolerance, and the face is refused as before. Where it does not, the
+bound decides as it did.
+
+Imports of a bar with a closed hollow (the shape of #36322, made again from its description), whose
+outer shell has one sliver per arc and nothing to repair, and whose hollow has 24 loose edges.
+Medians of three alternating runs of the whole import with its check and repair, on Linux, a
+shared 4-core machine, `ci` build:
+
+| Arcs of the outer shell | Before | After |
+|---:|---:|---:|
+| 45 | 8.5 s (8.3-12.2) | 1.5 s (1.4-1.9) |
+| 180 | 26.6 s (25.1-33.7) | 2.6 s (2.3-3.4) |
+| 360 | 48.0 s (42.0-57.0) | 5.8 s (5.1-6.2) |
+
+The healed records, exported STEP text, volumes, areas and import remarks are identical before and
+after, for these and for the 91 STEP files in the repository. What is left of the repair is the
+certification of each loose edge and vertex it tightens.
+
 ## STEP import: the trim-curve check stops halving at rounding (2026-12-15)
 
 After the change below, the Sherpa Mini extruder STEP still spent 3 minutes in one solid's

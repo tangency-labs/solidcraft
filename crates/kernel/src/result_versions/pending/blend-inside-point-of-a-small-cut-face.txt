@@ -1,0 +1,1 @@
+blend: a point inside a small face that keeps the parameter range of the larger face it was cut from is found by lines spread over its own trim curves, where none was found before (#36950)

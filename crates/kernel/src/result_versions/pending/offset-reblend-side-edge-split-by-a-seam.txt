@@ -1,0 +1,1 @@
+offset: Move and Offset Faces reblend a round whose side edge a seam splits in two (#36240)

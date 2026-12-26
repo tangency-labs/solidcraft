@@ -196,6 +196,20 @@ impl<'a> Query<'a> {
         self.inner.face_point(f, uv).map(record_vec3)
     }
 
+    /// The foot of `p` on face `f`'s surface sought from `near`, and how far `p` lies from it
+    /// (the kernel's projection, however far `p` lies); `None` where it does not settle.
+    #[must_use]
+    pub fn face_foot(&self, f: usize, p: Vec3, near: [f64; 2]) -> Option<([f64; 2], f64)> {
+        self.inner.face_foot(f, vec3(p), near)
+    }
+
+    /// Whether face `f` holds its parameters `uv` (the kernel's exact even–odd rule on its
+    /// pcurves); `None` where the rule does not answer (`uv` within rounding of a loop).
+    #[must_use]
+    pub fn face_holds_uv(&self, f: usize, uv: [f64; 2]) -> Option<bool> {
+        self.inner.face_holds_uv(f, uv)
+    }
+
     /// Whether `p` lies on face `f`: within `accept` mm of its surface, and inside its loops or
     /// within `accept` mm of one of them.
     #[must_use]

@@ -364,7 +364,7 @@ fn table(ui: &mut egui::Ui, d: &mut BomPanel, rows: &[Value]) {
         ui_kit::Column::new(tr!("bom.column.revision"), 0.0),
         ui_kit::Column::new(tr!("bom.column.definition"), 0.0),
         ui_kit::Column::new("Material", 0.0),
-        ui_kit::Column::new("Finish", 0.0),
+        ui_kit::Column::new(tr!("ui.design_properties.finish"), 0.0),
     ];
     let keys = COLUMN_KEYS.to_vec();
     // Every column stays reachable: a narrow panel scrolls the table sideways.

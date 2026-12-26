@@ -1,0 +1,1 @@
+offset: Delete Face of a round whose side edge is an arc of an ellipse too short to reach the new corner (a sloping wall across the next round) runs that arc on along its own ellipse, where it was refused (#38553)

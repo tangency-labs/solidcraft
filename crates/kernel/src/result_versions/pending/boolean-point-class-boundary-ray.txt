@@ -1,0 +1,1 @@
+boolean: a point whose ray only passes by a face within tolerance is no longer classified by that face, so it is not read as inside (#36483)

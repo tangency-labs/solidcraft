@@ -159,6 +159,8 @@ use crate::math::{max2, max3, min2, Point3, BIG_DOUBLE, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::gamma;
 use crate::surface::surface::p2::TsectCurveType;
+use crate::surface::surface::p4::NoObject;
+use crate::surface::surface::p5::DropPointOptions;
 use crate::topology::brep::validation::spatial::SpatialIndex;
 use crate::topology::proto_topology::p3::Mates;
 use crate::topology::proto_topology::{
@@ -174,7 +176,7 @@ use super::curved_strip::drop_strip_crossings;
 use super::duplicate_edge_run::{
     drop_duplicate_edge_runs, drop_grazing_edge_spurs, merge_runs_read_on_neighbour_edges,
 };
-use super::edge_along_face::merge_runs_beside_edges;
+use super::edge_along_face::{drop_runs_beside_shared_edges, merge_runs_beside_edges};
 use super::p1::{
     add_unique, brep_make_edge_in_face, can_imprint, cc_insert_topology_intersections, contains,
     eval_curve_point, face_face_intersect_curves, find_common_elements, ignore_soft,
@@ -1450,6 +1452,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         ti: O,
     ) -> Result<Vec<O>> {
         crate::profile::profile_scope!(k, "boolean::intersect_insert_relate");
+        self.dropped_definition = None;
         // Capture Distance (see upstream's [B669] note)
         let mut capture_distance = 0.01;
 
@@ -1525,6 +1528,9 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         // definition without a final vertex, or a MakeEdgeInFace that finds no vertex
         // sector before its first edit) leaves the Breps consistent, and upstream goes on;
         // so does a failing GlueCoincidentBrepVertices (UB-242 addendum, glue failure).
+        // Not upstream (#35699): the first edge definition left out that way is kept, so a
+        // merge that fails later names it as the cause (`take_dropped_definition`).
+        let mut dropped = None;
         let outcome = self
             .imprint_intersections_reporting_edits(k, brep)
             .and_then(|o| {
@@ -1533,9 +1539,11 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                 } else {
                     // If that didn't work, inform the public (SE_MSG: the status is
                     // overwritten below).
+                    dropped = o.dropped;
                     Ok(o.deleted)
                 }
             });
+        self.dropped_definition = dropped;
         match outcome {
             Ok(d) => deleted.extend(d),
             Err(e) => {
@@ -1982,6 +1990,10 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         // the error of its own construction takes the curves that face cuts beside it
         // (module docs of `edge_along_face`).
         merge_runs_beside_edges(k, brep, &mut intersections)?;
+
+        // Not upstream (tangency-labs/solidcraft#36677): where the operands share an edge, the
+        // curve of two faces at it that weaves beside it is that edge (same module docs).
+        drop_runs_beside_shared_edges(k, brep, &mut intersections)?;
 
         // Not upstream (tangency-labs/solidcraft#29265): a run along an edge that the
         // classification splits where it enters a neighbour edge's zone is one run along
@@ -3526,7 +3538,8 @@ fn teardown_reads_freed<O: ClassObject>(mgr: &ProtoTopologyManager<O>) -> bool {
 
 /// Not upstream: splits each line edge of `edge_brep` at the drop of every vertex of
 /// `vertex_brep` that lies within the intersection tolerance of the edge (the sum of the two
-/// zone tolerances, the kernel's identity radius) off the edge's ends, and returns the pairs
+/// zone tolerances, the kernel's identity radius; at most it, to the drop's rounding, where a
+/// face of the edge reaches the vertex) off the edge's ends, and returns the pairs
 /// (the vertex, the vertex made on the edge). A point's distance to a line, and its drop,
 /// are closed forms exact to rounding, so the decision "this vertex is on that edge" is made
 /// once, before any intersection curve is classified, and every curve through the vertex
@@ -3669,9 +3682,29 @@ fn split_edges_at_vertices<O: ClassObject + SolutionObject + Ord>(
                 // A vertex on the line to its rounding is its own drop: every curve through it
                 // meets the edge at the vertex itself, so there is no second point to decide.
                 let exact = dropped.distance <= rounding;
+                // Within the tolerance to the drop's rounding, as the steps that relate edges take
+                // a point on an edge (`close_intersection_loop`, `edges_coincide`: at most their
+                // tolerance) and as the end test above gives the ends theirs. Taken strictly, a
+                // vertex exactly the tolerance off the edge, whose drop rounds a hair past it,
+                // left the edge unsplit while those steps still took the vertex's curves onto it:
+                // a pocket 0.00002 short of a block's side, every tolerance 0.00002, left the
+                // block's top edge whole under the rim's use on [0.375, 0.625] of it (#27209).
+                // Only where a face of the edge reaches the vertex, though: strictly within the
+                // tolerance of one of the edge's own faces, as the pocket's rim vertex lies on
+                // the block's top. A cone base's vertex exactly the tolerance off a coaxial
+                // cylinder lies on neither of the cylinder seam's faces; split there, the base's
+                // circle was tied to the cylinder, and the ring between them, the tolerance wide,
+                // lost its volume (#33513, `a_ring_a_tolerance_wide_keeps_its_volume`). There the
+                // strict test stays, as it does when the caller asks for it because the body with
+                // the edge split was refused (`ContactReadings::strict`).
+                let strictly = dropped.distance + rounding < tol;
+                let within = strictly
+                    || (!k.contact_readings().is_strict()
+                        && dropped.distance - rounding <= tol
+                        && on_a_face_of(k, &*brep, e, point, tol, rounding)?);
                 if dropped.success
                     && !exact
-                    && dropped.distance + rounding < tol
+                    && within
                     && ivl.min() < dropped.parameter
                     && dropped.parameter < ivl.max()
                 {
@@ -3696,12 +3729,15 @@ fn split_edges_at_vertices<O: ClassObject + SolutionObject + Ord>(
                     if on_end {
                         break 'lines;
                     }
-                    found = Some((ii, e, dropped.parameter));
+                    found = Some((ii, e, dropped.parameter, strictly));
                     break 'lines;
                 }
             }
         }
-        if let Some((ii, e, t)) = found {
+        if let Some((ii, e, t, strictly)) = found {
+            if !strictly {
+                k.contact_readings().note_split_at_tolerance();
+            }
             let (a, z, nv) = brep.make_vertex_split_edge(k, edge_brep, e, t)?;
             if let Some((subs, _)) = pieces.get_mut(ii) {
                 subs.retain(|&x| x != e);
@@ -3712,6 +3748,44 @@ fn split_edges_at_vertices<O: ClassObject + SolutionObject + Ord>(
         }
     }
     Ok(pairs)
+}
+
+/// Not upstream (#33513): whether `point` lies strictly within `tol` of the surface of a face
+/// of edge `e`'s uses, the gap counted with `rounding`: a face of the edge reaches it. A drop
+/// that fails says no for that face.
+///
+/// # Errors
+///
+/// Cancellation.
+fn on_a_face_of<O: ClassObject + SolutionObject + Ord>(
+    k: &Kernel,
+    brep: &impl IntersectorBrepP2<O>,
+    e: O,
+    point: Point3,
+    tol: f64,
+    rounding: f64,
+) -> Result<bool> {
+    for f in brep.edge_use_faces(e)?.into_iter().flatten() {
+        let Some(Some(h)) = brep.face_surface(f) else {
+            continue;
+        };
+        let Some(surface) = brep.surface(h) else {
+            continue;
+        };
+        let gap = (|| -> Result<_> {
+            let surface = surface.clone_for_evaluation()?;
+            let domain = surface.natural_uv_domain_with_nurb(k)?;
+            let dropped =
+                surface.drop_point::<NoObject>(k, point, &domain, &DropPointOptions::default())?;
+            Ok(dropped.success.then_some(dropped.gap))
+        })();
+        match gap {
+            Ok(Some(gap)) if gap + rounding < tol => return Ok(true),
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(_) | Err(_) => {}
+        }
+    }
+    Ok(false)
 }
 
 /// Not upstream (#15718): the pairs (an edge of `this`, an edge of `other`) of line edges

@@ -149,6 +149,52 @@ pub(crate) fn quad(boundary: &[[f64; 2]]) -> Option<Quad> {
     Some(Quad { sides, bbox })
 }
 
+/// A face straight along direction `1 − d` (an extruded side, the spline along `d`) as its
+/// columns: each node of one side along `d` joined straight to the node at the same parameter on
+/// the other, so no triangle reaches past one segment of the edges. Returns the interior
+/// parameters (none unless the sides across have nodes of their own) and the triangles, `None`
+/// where the boundary is no such box or its two sides along `d` differ.
+pub(crate) fn columns(boundary: &[[f64; 2]], d: usize) -> Option<(Vec<[f64; 2]>, Vec<[u32; 3]>)> {
+    let q = quad(boundary)?;
+    let along = aligned_lines(boundary, &q, d)?;
+    if let Some(t) = strip(boundary, &q, d) {
+        return Some((Vec::new(), t));
+    }
+    let e = 1 - d;
+    let across = aligned_lines(boundary, &q, e).unwrap_or_default();
+    let (along, across) = (interior(along, *q.bbox.get(d)?), interior(across, *q.bbox.get(e)?));
+    let (us, vs) = if d == 0 { (along, across) } else { (across, along) };
+    structured(boundary, &q, &us, &vs)
+}
+
+/// What the two sides of a parameter box running along `d` lack of each other's nodes, so that
+/// with them put in both carry the same ([`columns`]): for each such node the segment of the other
+/// side it falls in, as its two boundary nodes, and the fraction along it from the first. None
+/// where the sides agree, to the rounding [`aligned_lines`] allows, or the boundary is no box.
+pub(crate) fn unmatched(boundary: &[[f64; 2]], d: usize) -> Vec<(usize, usize, f64)> {
+    let mut out = Vec::new();
+    let Some(q) = quad(boundary) else { return out };
+    let Some(eps) = tie(&q, d) else { return out };
+    let [vmin, umax, vmax, umin] = &q.sides;
+    let (a, b) = if d == 0 { (vmin, vmax) } else { (umax, umin) };
+    let at = |i: &u32| boundary.get(*i as usize).and_then(|p| p.get(d)).copied();
+    for (own, other) in [(a, b), (b, a)] {
+        let mut k = 0;
+        for x in other.iter().filter_map(at) {
+            // The last node of the side at or before `x`: both sides run up along `d`.
+            while own.get(k + 1).and_then(at).is_some_and(|y| y <= x + eps) {
+                k += 1;
+            }
+            let (Some(i), Some(j)) = (own.get(k), own.get(k + 1)) else { continue };
+            let (Some(from), Some(to)) = (at(i), at(j)) else { continue };
+            if x - from > eps {
+                out.push((*i as usize, *j as usize, (x - from) / (to - from)));
+            }
+        }
+    }
+    out
+}
+
 /// Lines along direction `d` taken from the boundary, when the two sides running along `d`
 /// carry the same parameters (as opposite iso-lines of one surface sampled alike do): the grid
 /// then meets both sides node for node. Interior values only.
@@ -363,6 +409,25 @@ mod tests {
         let Some(tris) = strip(&t, &q, 1) else { panic!("a strip") };
         assert!((area(&t, &tris) - 1.0).abs() < 1e-12);
         assert!(strip(&b, &q, 0).is_none() || strip(&t, &q, 0).is_none());
+    }
+
+    /// #38082: two sides along the box with other nodes name what each lacks of the other, and
+    /// with those put in they agree and the face is its columns.
+    #[test]
+    fn two_sides_with_other_nodes_take_each_others() {
+        // The bottom at 0, 0.25, 0.5 and 1, the top at 0, 0.5, 0.75 and 1.
+        let b = [[0.0, 0.0], [0.25, 0.0], [0.5, 0.0], [1.0, 0.0], [1.0, 1.0], [0.75, 1.0], [0.5, 1.0], [0.0, 1.0]];
+        assert!(columns(&b, 0).is_none(), "the sides differ");
+        // The top's 0.75 is half way from the bottom's 0.5 to 1; its 0.25 half way from the top's 0 to 0.5.
+        assert_eq!(unmatched(&b, 0), [(2, 3, 0.5), (7, 6, 0.5)]);
+        let turned: Vec<[f64; 2]> = b.iter().map(|p| [1.0 - p[1], p[0]]).collect();
+        assert_eq!(unmatched(&turned, 1), [(2, 3, 0.5), (7, 6, 0.5)], "the sides along v");
+        let both = [[0.0, 0.0], [0.25, 0.0], [0.5, 0.0], [0.75, 0.0], [1.0, 0.0], [1.0, 1.0], [0.75, 1.0], [0.5, 1.0], [0.25, 1.0], [0.0, 1.0]];
+        assert!(unmatched(&both, 0).is_empty());
+        let Some((inner, tris)) = columns(&both, 0) else { panic!("columns") };
+        assert!(inner.is_empty());
+        assert_eq!(tris.len(), 8, "two to each of the four columns");
+        assert!((area(&both, &tris) - 1.0).abs() < 1e-12);
     }
 
     /// A strip whose two long sides carry the same parameters (a cylinder wall along its axis)

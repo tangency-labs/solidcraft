@@ -1,5 +1,6 @@
 //! Delete Face: a fillet, a hole and a chamfer taken off, healed from the neighbouring planes.
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 
@@ -77,6 +78,132 @@ fn delete_a_hole_through_the_selection() {
     assert!(v < 15000.0 - 100.0, "{v}");
     run(&mut s, "selection.delete", json!({"items": [{"type": "face", "body": "Plate", "index": 0, "point": [29, 15, 5]}]}));
     assert!((volume(&mut s, "Plate") - 15000.0).abs() < 1e-3 * 15000.0, "{}", volume(&mut s, "Plate"));
+}
+
+/// #38594: a block 92 x 20 x 56 with a pocket 16 deep, three of its walls flat and the fourth a
+/// cylinder, and a round of 2 all the way round its floor. The four faces of the round come off
+/// together: the pocket is 80 x 30 and the segment under an arc of chord 80 and rise 6. They were
+/// refused because one wall is curved.
+#[test]
+fn the_floor_rounds_of_a_pocket_with_one_curved_wall_come_off() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 92, "width": 20, "height": 56, "corner": [-6, 0, -6], "body_name": "B"}));
+    // On XZ a sketch's second coordinate runs down: (x, -z).
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "P", "offset": 4}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [0, -30], "end": [80, -30], "through": [40, -36]}));
+    run(&mut s, "sketch.line", json!({"points": [[80, -30], [80, 0], [0, 0], [0, -30]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "P", "distance": 16, "operation": "cut", "targets": ["B"]}));
+    let radius: f64 = (40.0 * 40.0 + 6.0 * 6.0) / 12.0;
+    let segment = radius * radius * (40.0 / radius).det_asin() - 40.0 * (radius - 6.0);
+    let sharp = 92.0 * 20.0 * 56.0 - 16.0 * (80.0 * 30.0 + segment);
+    let (cut, count) = (volume(&mut s, "B"), faces(&s, "B"));
+    assert!((cut - sharp).abs() < 1e-7 * sharp, "{cut}, want {sharp}");
+    run(&mut s, "solid.fillet", json!({"edges": [[40, 4, 0], [40, 4, 36], [80, 4, 15], [0, 4, 15]], "radius": 2, "body": "B"}));
+    // Halfway round each: 2 (1 - 1/sqrt 2) off the wall and off the floor.
+    let h = 2.0 - 2f64.sqrt();
+    let picks = [[40.0, 4.0 + h, h], [40.0, 4.0 + h, 36.0 - h], [80.0 - h, 4.0 + h, 15.0], [h, 4.0 + h, 15.0]];
+    run(&mut s, "face.delete", json!({"faces": picks, "body": "B"}));
+    let v = volume(&mut s, "B");
+    assert!((v - sharp).abs() < 1e-7 * sharp, "{v}, want {sharp}");
+    assert_eq!(faces(&s, "B"), count);
+}
+
+/// #38594: a wall 40 x 6 on a plate whose top is a cylinder about the y direction, chord 80 and
+/// rise 6.4, with a round of 2 all the way round its foot. The four faces come off together: the
+/// plate, 80 x 40 and 7.6 high at its sides, and the wall above it up to z = 30.
+#[test]
+fn the_foot_rounds_of_a_wall_on_a_curved_plate_come_off() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "P"}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [0, -7.6], "end": [80, -7.6], "through": [40, -14]}));
+    run(&mut s, "sketch.line", json!({"points": [[80, -7.6], [80, 0], [0, 0], [0, -7.6]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "P", "distance": 40, "operation": "new", "body_name": "B"}));
+    run(&mut s, "solid.box", json!({"corner": [20, 17, 2], "length": 40, "width": 6, "height": 28, "operation": "join", "targets": ["B"]}));
+    let radius: f64 = (40.0 * 40.0 + 6.4 * 6.4) / 12.8;
+    // Under the arc, from the middle to x either side: the circle's half chord strip.
+    let under = |x: f64| x * (radius * radius - x * x).sqrt() + radius * radius * (x / radius).det_asin();
+    let plate = 40.0 * (80.0 * (14.0 - radius) + under(40.0));
+    let sharp = plate + 6.0 * (40.0 * (30.0 - 14.0 + radius) - under(20.0));
+    let (joined, count) = (volume(&mut s, "B"), faces(&s, "B"));
+    assert!((joined - sharp).abs() < 1e-7 * sharp, "{joined}, want {sharp}");
+    // The top at x, over the cylinder's axis (40, 14 - radius).
+    let top = |x: f64, r: f64| 14.0 - radius + (r * r - (x - 40.0) * (x - 40.0)).sqrt();
+    let foot = top(20.0, radius);
+    let edges = [[20.0, 20.0, foot], [60.0, 20.0, foot], [40.0, 17.0, 14.0], [40.0, 23.0, 14.0]];
+    run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 2, "body": "B"}));
+    // Along the sides, halfway round. At the ends the round is a cylinder whose axis is 2 off the
+    // wall and radius + 2 off the plate's: the point of it at 45 degrees to the wall.
+    let (d, h) = (2f64.sqrt(), 2.0 - 2f64.sqrt());
+    let end = top(62.0, radius + 2.0) - d;
+    let picks = [[40.0, 17.0 - h, 14.0 + h], [40.0, 23.0 + h, 14.0 + h], [62.0 - d, 20.0, end], [18.0 + d, 20.0, end]];
+    run(&mut s, "face.delete", json!({"faces": picks, "body": "B"}));
+    let v = volume(&mut s, "B");
+    assert!((v - sharp).abs() < 1e-7 * sharp, "{v}, want {sharp}");
+    assert_eq!(faces(&s, "B"), count);
+}
+
+/// #38594: `delete-face-ring-curved-wall-refused-0.70.0.sc`, saved by the SolidCraft 0.70.0 release,
+/// is a block 92 x 20 x 56 with a pocket 16 deep, 80 x 30 when the round of 2 along its floor was
+/// taken off. Its far wall was then made a cylinder, from 23.999 at both sides to 29.999 in the
+/// middle, and 0.70.0 refused to take the round off and saved the part with it. Opened now, the
+/// rebuild says that the part came out differently and keeps it, and Undo shows it without the round.
+#[test]
+fn the_floor_rounds_0_70_0_refused_beside_a_curved_wall_come_off_when_rebuilt() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/delete-face-ring-curved-wall-refused-0.70.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let radius: f64 = (40.0 * 40.0 + 6.0 * 6.0) / 12.0;
+    let segment = radius * radius * (40.0 / radius).det_asin() - 40.0 * (radius - 6.0);
+    let (saved, want) = (67_354.989_061_770, 92.0 * 20.0 * 56.0 - 16.0 * (80.0 * 23.999 + segment));
+    let is = |s: &mut Session, want: f64, when: &str| {
+        let v = volume(s, "B");
+        assert!((v - want).abs() < 1e-7 * want, "{when}: {v}, want {want}");
+    };
+    is(&mut opened, saved, "shown as saved");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("B came out differently"), "{said}");
+    is(&mut opened, saved, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    is(&mut opened, want, "rebuilt");
+}
+
+/// #39963: three upright corners of a pocket, or of a boss, rounded, then a smaller round all the
+/// way round the pocket's floor or the boss's top. The three uprights come off together and the
+/// later round stays, mitred at the four sharp corners. At a height where a round of `r` stands `d`
+/// off the walls the section is `(60 - 2 d)(40 - 2 d)`, so the round fills, or takes off,
+/// `200 (1 - pi/4) r^2 - 4 (5/3 - pi/2) r^3`.
+#[test]
+fn three_corner_rounds_come_off_under_a_later_round_all_the_way_round() {
+    let pi = std::f64::consts::PI;
+    let r = 2.32;
+    let round = 200.0 * (1.0 - pi / 4.0) * r * r - 4.0 * (5.0 / 3.0 - pi / 2.0) * r * r * r;
+    for (boss, want) in [(false, 96_000.0 + round), (true, 96_000.0 - round)] {
+        // `uprights`: with the three corner rounds, or never made
+        let part = |uprights: bool| {
+            let mut s = crate::session();
+            let (base, tool, level) = if boss { (10, "join", 30) } else { (30, "cut", 10) };
+            run(&mut s, "solid.box", json!({"length": 80, "width": 60, "height": base, "body_name": "P"}));
+            run(&mut s, "solid.box", json!({"corner": [10, 10, 10], "length": 60, "width": 40, "height": 20, "operation": tool, "targets": ["P"]}));
+            if uprights {
+                run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[70, 10, 20], [10, 10, 20], [10, 50, 20]], "radius": 6.04}));
+            }
+            let along = [[40, 10, level], [40, 50, level], [10, 30, level], [70, 30, level]];
+            run(&mut s, "solid.fillet", json!({"body": "P", "edges": along, "radius": r}));
+            s
+        };
+        let count = faces(&part(false), "P");
+        let mut s = part(true);
+        // Halfway round each upright: 6.04 (1 - 1/sqrt 2) off both walls.
+        let h = 6.04 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+        let picks = [[70.0 - h, 10.0 + h, 20.0], [10.0 + h, 10.0 + h, 20.0], [10.0 + h, 50.0 - h, 20.0]];
+        run(&mut s, "face.delete", json!({"body": "P", "faces": picks}));
+        let v = volume(&mut s, "P");
+        assert!((v - want).abs() < 1e-7 * want, "boss {boss}: {v}, want {want}");
+        assert_eq!(faces(&s, "P"), count, "boss {boss}");
+    }
 }
 
 /// A face whose neighbours can't close the gap is refused, and the design is unchanged.
@@ -368,4 +495,151 @@ fn a_pick_that_heals_alone_adds_no_faces() {
     assert!(r.get("warning").is_none_or(Value::is_null), "{r}");
     let id = r["feature"].as_u64().unwrap();
     assert!(s.model.result(id).is_some_and(|r| r.state.grown_faces(id).is_none()));
+}
+
+/// A hex bolt head: a hexagon of circumradius 10 extruded 8, cut to a cone that is as wide as
+/// the hexagon's inner circle (radius 10 · √3 / 2) at the top, which leaves six cone faces at the
+/// corners and a round top touching all six sides. With the six faces' pick points.
+fn chamfered_hex_head() -> (Session, Value) {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.polygon.inscribed", json!({"center": [0, 0], "radius": 10, "sides": 6}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 8, "operation": "new"}));
+    let cone = json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 22, "top_radius": 8.660254037844387, "height": 8,
+        "operation": "intersect", "targets": ["Body1"]});
+    run(&mut s, "solid.cone", cone);
+    let picks = json!([
+        [8.313844, 4.8, 7.436423],
+        [0, 9.6, 7.436423],
+        [-8.313844, 4.8, 7.436423],
+        [-8.313844, -4.8, 7.436423],
+        [0, -9.6, 7.436423],
+        [8.313844, -4.8, 7.436423]
+    ]);
+    (s, picks)
+}
+
+/// The sharp hexagonal prism: six triangles of side 10 (area √3 / 4 · 10²), 8 high.
+#[allow(clippy::disallowed_methods, reason = "a test's expected value")]
+fn hex_prism_volume() -> f64 {
+    8.0 * 6.0 * (3.0_f64.sqrt() / 4.0) * 100.0
+}
+
+/// #37558: the six cones together hold every edge of the round top, which was refused. They come
+/// off together as one by one: the sharp prism, its two ends and six sides.
+#[test]
+fn a_hex_heads_chamfer_faces_come_off_together() {
+    let (mut s, picks) = chamfered_hex_head();
+    run(&mut s, "face.delete", json!({"body": "Body1", "faces": picks}));
+    assert!((volume(&mut s, "Body1") - hex_prism_volume()).abs() < 1e-3, "{}", volume(&mut s, "Body1"));
+    assert_eq!(faces(&s, "Body1"), 8);
+}
+
+/// The same head on a 40 × 40 × 4 plate (6400 mm³): the prism's six sides and top, and the
+/// plate's six faces.
+#[test]
+fn a_hex_heads_chamfer_faces_come_off_together_on_a_plate() {
+    let (mut s, picks) = chamfered_hex_head();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 4, "center": [0, 0, -2], "body_name": "Plate"}));
+    run(&mut s, "solid.combine", json!({"target": "Body1", "tools": ["Plate"], "operation": "join"}));
+    run(&mut s, "face.delete", json!({"body": "Body1", "faces": picks}));
+    assert!((volume(&mut s, "Body1") - hex_prism_volume() - 6400.0).abs() < 1e-3, "{}", volume(&mut s, "Body1"));
+    assert_eq!(faces(&s, "Body1"), 13);
+}
+
+/// With the top picked too, nothing is left across the sides to close them: still refused.
+#[test]
+fn a_hex_heads_chamfer_and_top_together_stay_refused() {
+    let (mut s, mut picks) = chamfered_hex_head();
+    picks.as_array_mut().into_iter().for_each(|p| p.push(json!([0, 0, 8])));
+    let n = s.doc.features.len();
+    let e = s.execute("face.delete", &json!({"body": "Body1", "faces": picks})).unwrap_err().to_string();
+    assert!(e.contains("Delete Face"), "{e}");
+    assert_eq!(s.doc.features.len(), n);
+}
+
+/// A 100 x 80 x 10 plate under z = 0 and on it a block 30 deep and 20 high, 60 long at its foot
+/// and `top` long at its top, its two ends sloping alike, with the block's whole foot rounded 5.
+fn block_with_a_rounded_foot(top: f64) -> Session {
+    let mut s = crate::session();
+    let half = top / 2.0;
+    run(&mut s, "solid.box", json!({"corner": [-50, -40, -10], "length": 100, "width": 80, "height": 10, "body_name": "P"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 15, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Side"}));
+    run(&mut s, "sketch.line", json!({"points": [[-30, 0], [30, 0], [half, 20], [-half, 20], [-30, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Side", "distance": 30, "operation": "join", "targets": ["P"]}));
+    run(&mut s, "solid.fillet", json!({"edges": [[30, 0, 0], [-30, 0, 0], [0, -15, 0], [0, 15, 0]], "radius": 5}));
+    s
+}
+
+/// The faces of the body "P" that are cylinders of radius 5.
+fn rounds_of_5(s: &mut Session) -> usize {
+    let listed = run(s, "model.faces", json!({"body": "P"}));
+    let round = |f: &&Value| f["surface_type"] == "cylinder" && f["cylinder"]["radius"].as_f64().is_some_and(|r| (r - 5.0).abs() < 1e-9);
+    listed["faces"].as_array().into_iter().flatten().filter(round).count()
+}
+
+/// #38553: one of the rounds along the foot of a block with two sloping ends, the one under an
+/// end, was refused ("status 1001"), while the same part read from STEP healed. The slope cuts
+/// the round of the wall beside it in an arc of an ellipse, which has to run on down to the plate.
+///
+/// The ends rise 20 over 15, so they are the planes `0.8 |x| + 0.6 z = 24`. The rounds, by the
+/// height z, with `c = sqrt(10z - z^2)`: along the 60 long walls the round reaches `5 - c` from
+/// the wall, up to z = 5. Under an end its axis is at |x| = 32.5, z = 5, it reaches |x| = 32.5 - c,
+/// and it touches the slope at z = 2. Where two rounds meet, the part has what is in both.
+///
+/// - No end round left: the sharp part, 80000 + (60 + 30) / 2 * 20 * 30 = 107000, and along each
+///   wall the round between the slopes, the integral of `2 (30 - 0.75z)(5 - c)` over z from 0 to
+///   5. The two walls together: 2687.5 - 656.25 pi.
+/// - Each end round adds the integral of `(2.5 + 0.75z - c)(40 - 2c)` over z from 0 to 2:
+///   1925/3 - 656.25 atan(4/3), or 33.1292.
+#[test]
+fn one_round_under_a_sloping_end_of_a_block_comes_off() {
+    let walls = 107_000.0 + 2_687.5 - 656.25 * std::f64::consts::PI;
+    let end = 1_925.0 / 3.0 - 656.25 * cad_geom::det::atan(4.0 / 3.0);
+    // The middle of an end round: from its axis, half way between square to the slope and down.
+    let (x, z) = (32.5 - 5.0_f64.sqrt(), 5.0 - 2.0 * 5.0_f64.sqrt());
+    let near = |s: &mut Session, want: f64, what: &str| {
+        let v = volume(s, "P");
+        assert!((v - want).abs() < 1e-8 * want, "{what}: {v} vs {want}");
+    };
+    for side in [1.0, -1.0] {
+        let mut s = block_with_a_rounded_foot(30.0);
+        near(&mut s, walls + 2.0 * end, "all four rounds");
+        assert_eq!((faces(&s, "P"), rounds_of_5(&mut s)), (15, 4), "side {side}");
+        run(&mut s, "face.delete", json!({"faces": [[side * x, 0, z]], "body": "P"}));
+        near(&mut s, walls + end, "one end round off");
+        assert_eq!((faces(&s, "P"), rounds_of_5(&mut s)), (14, 3), "side {side}: the other rounds stay");
+        let measured = run(&mut s, "inspect.measure", json!({"bodies": ["P"]}));
+        assert_eq!(measured["bodies"][0]["closed"], json!(true), "{measured}");
+        // the other end's round then comes off too
+        run(&mut s, "face.delete", json!({"faces": [[-side * x, 0, z]], "body": "P"}));
+        near(&mut s, walls, "both end rounds off");
+        assert_eq!((faces(&s, "P"), rounds_of_5(&mut s)), (13, 2), "side {side}");
+    }
+}
+
+/// Beside #38553, as before it: all four rounds of the sloping block come off together, and one
+/// round of a block with upright ends comes off alone. With `c = sqrt(10z - z^2)` a round
+/// reaches `5 - c` from its wall at the height z, so the block with three rounds left is
+/// the integral of `(60 + 5 - c)(30 + 2 (5 - c))` over z from 0 to 5 and its rest above:
+/// 80000 + 36000 + 150 (25 - 25 pi / 4) + 2 (625 / 3 - 62.5 pi).
+#[test]
+fn all_rounds_of_a_sloping_block_and_one_of_an_upright_block_come_off() {
+    let (x, z) = (32.5 - 5.0_f64.sqrt(), 5.0 - 2.0 * 5.0_f64.sqrt());
+    let h = 5.0 - 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let mut s = block_with_a_rounded_foot(30.0);
+    run(&mut s, "face.delete", json!({"faces": [[x, 0, z], [-x, 0, z], [0, 15.0 + h, h], [0, -15.0 - h, h]], "body": "P"}));
+    let v = volume(&mut s, "P");
+    assert!((v - 107_000.0).abs() < 1e-3, "all four off: {v}");
+    assert_eq!((faces(&s, "P"), rounds_of_5(&mut s)), (11, 0));
+
+    let mut s = block_with_a_rounded_foot(60.0);
+    run(&mut s, "face.delete", json!({"faces": [[30.0 + h, 0, h]], "body": "P"}));
+    let pi = std::f64::consts::PI;
+    let want = 116_000.0 + 150.0 * (25.0 - 6.25 * pi) + 2.0 * (625.0 / 3.0 - 62.5 * pi);
+    let v = volume(&mut s, "P");
+    assert!((v - want).abs() < 1e-3, "upright: {v} vs {want}");
+    assert_eq!((faces(&s, "P"), rounds_of_5(&mut s)), (14, 3));
 }

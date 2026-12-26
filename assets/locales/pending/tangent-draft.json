@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.draft_tangent_tip": "Fill undercuts to the neutral plane with tangent walls. Pull perpendicular to the plane, across a cylinder, along a ring’s axis or in any direction on a sphere. Use 0° for the silhouette or a taper below 90°."
+  },
+  "ar": {
+    "ui.draft_tangent_tip": "املأ التجاويف السفلية حتى المستوى المحايد بجدران مماسية. اسحب عموديًا على المستوى، عرضيًا للأسطوانة أو على طول محور الحلقة أو في أي اتجاه للكرة. استخدم 0° للمحيط الظاهر أو زاوية ميل أقل من 90°."
+  },
+  "de": {
+    "ui.draft_tangent_tip": "Hinterschneidungen mit tangentialen Wänden bis zur neutralen Ebene auffüllen. Senkrecht zur Ebene entformen, quer zum Zylinder, entlang der Ringachse oder bei einer Kugel in beliebiger Richtung. Für die Silhouette 0° wählen, sonst eine Schräge unter 90°."
+  },
+  "he": {
+    "ui.draft_tangent_tip": "מילוי חתכים תחתיים בדפנות משיקות עד למישור הניטרלי. כיוון השליפה ניצב למישור, לרוחב הגליל, לאורך ציר הטבעת או בכל כיוון בכדור. לקו המתאר יש לבחור 0° ולשיפוע זווית קטנה מ־90°."
+  },
+  "ja": {
+    "ui.draft_tangent_tip": "接線方向の壁で中立面までアンダーカットを埋めます。抜き方向は中立面に垂直で、円筒では軸に垂直、リングでは軸に平行、球では任意です。シルエットには 0°、勾配には 90° 未満の角度を指定します。"
+  },
+  "ko": {
+    "ui.draft_tangent_tip": "접선 방향의 벽으로 중립면까지 언더컷을 채웁니다. 뽑는 방향은 중립면에 수직이며 원통에서는 축에 수직, 링에서는 축과 평행하고 구에서는 어느 방향이든 가능합니다. 윤곽선은 0°, 구배는 90° 미만으로 지정하세요."
+  },
+  "vi": {
+    "ui.draft_tangent_tip": "Lấp phần lẹm đến mặt phẳng trung hòa bằng các thành tiếp tuyến. Rút vuông góc với mặt phẳng, ngang qua hình trụ, dọc trục vòng hoặc theo hướng bất kỳ trên hình cầu. Dùng 0° cho đường bao hoặc góc nghiêng dưới 90°."
+  },
+  "zh": {
+    "ui.draft_tangent_tip": "以相切的侧壁将倒扣填充至中性面。拔模方向须垂直于中性面，并垂直于圆柱轴线或沿圆环轴线，球体则可选任意方向。使用 0° 得到轮廓线，或指定小于 90° 的拔模角。"
+  }
+}

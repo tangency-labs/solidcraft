@@ -821,7 +821,7 @@ fn own_thickness(app: &SolveApp, name: &str) -> Option<f64> {
 fn measure_text(app: &SolveApp, name: &str, face: Option<Vec3>, skip: &[Vec3]) -> Result<String, String> {
     let state = crate::open_meshing::session_world(&app.session);
     let mb = state.body(name).ok_or_else(|| format!("no body `{name}`"))?;
-    let m = solidcraft_engine::doc::measure_sheet_body(mb, face, skip, &solidcraft_engine::doc::IDENTITY).map_err(|e| e.to_string())?;
+    let m = solidcraft_engine::doc::measure_sheet_to_recognize(mb, face, skip, &solidcraft_engine::doc::IDENTITY).map_err(|e| e.to_string())?;
     let radii: Vec<String> = m.radii.iter().map(|r| format!("R {r:.3}")).collect();
     let bends = if radii.is_empty() { "-".to_string() } else { radii.join(", ") };
     Ok(tr!("sheet.recognize_measured", thickness = &format!("{:.3}", m.thickness), bends = &bends))

@@ -1,0 +1,1 @@
+offset: an intersection curve no longer jumps to another branch that nearly crosses it (#37154)

@@ -1,0 +1,1 @@
+blend: a refused blend is tried again without stops at C0 knot lines, and an end that runs along the round's rail is that rail (#37198)

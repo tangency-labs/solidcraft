@@ -1,0 +1,1 @@
+sketch: a saved boundary split at a line and arc touch keeps all the regions its original walk covered (#40159)

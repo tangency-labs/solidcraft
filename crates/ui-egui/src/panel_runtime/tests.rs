@@ -7664,7 +7664,8 @@ fn sequential_application_routes_refresh_after_file_new_and_same_document_model_
         assert_eq!(app.session.doc.name, "Same name");
         assert_eq!(app.panel_runtime().unwrap().environment().document.as_ref().unwrap().0, app.session.document_id);
         assert_eq!(probe.state(&a).unwrap().draft, "same instance, outgoing owner");
-        assert_eq!(probe.state(&a).unwrap().cancels, 0);
+        // No tab holds the replaced design, so its panel content is let go, once.
+        assert_eq!(probe.state(&a).unwrap().cancels, 1);
         let success = context_control(
             &mut app,
             method,
@@ -15849,6 +15850,7 @@ fn production_assistant_actions_use_the_existing_confirmation_and_close_retains_
         context: Default::default(),
         files: Vec::new(),
         quotes: Vec::new(),
+        request: None,
     });
     let pending = h.app.agent_chat.pending.clone();
     let state = h.app.agent_chat.state();
@@ -17709,6 +17711,102 @@ fn a_float_a_resize_leaves_over_the_navigators_place_moves_below_it_but_one_let_
     }
 }
 
+/// Collapsing a panel that covers the navigator's place leaves its header at the top it had open:
+/// as a column with a height the user gave it, and as a float. One open below the navigator stays below.
+#[test]
+fn a_collapsed_panel_keeps_the_top_it_had_open_beside_the_axis_navigator() {
+    for direction in [Direction::Ltr, Direction::Rtl] {
+        let (mut service, open, keep) = keep_clear_fixture(direction, Zone::Right);
+        let (under, policy) = (if direction == Direction::Ltr { "moving" } else { "other" }, open.geometry_policy.clone());
+        let top = |service: &LayoutService| {
+            let host = allocate_fixture(service, Size { width: 1400.0, height: 900.0 }, direction, &policy);
+            host.sections.iter().find(|card| card.instance == id(under)).unwrap().outer.origin.y
+        };
+        let below = bottom(keep) + open.metrics.gap;
+        assert_eq!(top(&service), below, "{direction:?}");
+        apply_fixture(&mut service, vec![Mutation::Collapse { section: section(under), collapsed: true }]);
+        assert_eq!(top(&service), below, "{direction:?}: collapsed, it stays below the navigator");
+
+        apply_fixture(
+            &mut service,
+            vec![
+                Mutation::Collapse { section: section(under), collapsed: false },
+                Mutation::SetSize { section: section(under), size: Size { width: 280.0, height: 880.0 } },
+            ],
+        );
+        assert_eq!(top(&service), open.capacity.origin.y, "{direction:?}: sized taller than the room below, it covers the navigator");
+        apply_fixture(&mut service, vec![Mutation::Collapse { section: section(under), collapsed: true }]);
+        assert_eq!(top(&service), open.capacity.origin.y, "{direction:?}: collapsed, its header stays at the top");
+    }
+
+    let keep = LogicalRect { origin: Point { x: 1280.0, y: 30.0 }, size: Size { width: 120.0, height: 120.0 } };
+    // On the navigator, and beside it with the overlap that moves a float below.
+    for (origin, covers) in [(Point { x: 1120.0, y: 34.0 }, true), (Point { x: 1040.0, y: 34.0 }, false)] {
+        let mut service = fixture_service(false).unwrap();
+        apply_fixture(
+            &mut service,
+            vec![Mutation::Open {
+                kind: PanelKind::new("fixture.log").unwrap(),
+                instance: id("floater"),
+                destination: Some(Destination::NewSection {
+                    section: section("floater"),
+                    index: 0,
+                    location: SectionLocation::Floating { origin },
+                    size: Size { width: 280.0, height: 240.0 },
+                }),
+            }],
+        );
+        let mut policy = fixture_metric_policy(&service);
+        policy.keep_clear = Some(keep);
+        policy.navigator = Some(keep);
+        let card = |service: &LayoutService| {
+            let host = allocate_fixture(service, Size { width: 1400.0, height: 900.0 }, Direction::Ltr, &policy);
+            host.sections.iter().find(|card| card.instance == id("floater")).unwrap().outer
+        };
+        let open = card(&service);
+        assert_eq!(open.origin.y == origin.y, covers, "{open:?}");
+        apply_fixture(&mut service, vec![Mutation::Collapse { section: section("floater"), collapsed: true }]);
+        assert_eq!(card(&service).origin, open.origin, "covers {covers}: the header does not move");
+    }
+}
+
+/// Collapsing the Assistant in the top right corner leaves its header there and the navigator on
+/// its left, where both are while it is open.
+#[test]
+fn collapsing_the_assistant_in_the_corner_moves_neither_its_header_nor_the_axis_navigator() {
+    for scale in [1.0, 1.5] {
+        let mut h = production_content_harness(false, true);
+        h.app.preferences.ui_scale = scale;
+        h.frames(4);
+        let assistant = h.app.panel_runtime().unwrap().layout().layout().containing(&id("assistant")).unwrap().id.clone();
+        let cap = h.app.universal_panel_frame().unwrap().layout.capacity;
+        let width = app_card(&h, "assistant").outer.size.width;
+        let size = Size { width, height: cap.size.height };
+        let destination = Destination::NewSection {
+            section: section("assistant-corner"),
+            index: 0,
+            location: SectionLocation::Floating { origin: Point { x: right(cap) - width, y: cap.origin.y } },
+            size,
+        };
+        h.app.dispatch_panel_layout(transaction(vec![Mutation::Move { instance: id("assistant"), destination }])).unwrap();
+        settle_panels(&mut h);
+        h.frames(30);
+        let (open, beside) = (egui_rect(app_card(&h, "assistant").outer), app_axis(&h));
+        assert!((open.top() - cap.origin.y).abs() < 1.0, "{scale}: {open:?} is at the top of {cap:?} (it was {assistant:?})");
+        assert!(beside.is_positive() && beside.right() <= open.left(), "{scale}: the navigator {beside:?} is left of {open:?}");
+
+        let collapse = Mutation::Collapse { section: section("assistant-corner"), collapsed: true };
+        h.app.dispatch_panel_layout(transaction(vec![collapse])).unwrap();
+        settle_panels(&mut h);
+        h.frames(30);
+        let shut = egui_rect(app_card(&h, "assistant").outer);
+        assert!(app_card(&h, "assistant").collapsed && shut.height() < open.height(), "{scale}: {shut:?}");
+        assert_eq!(shut.min, open.min, "{scale}: the header stays where it was");
+        let navigator = app_axis(&h);
+        assert!((navigator.min - beside.min).length() < 1.0, "{scale}: the navigator stays left of it: {navigator:?}, was {beside:?}");
+    }
+}
+
 /// A `controls` panel (docs/design/plugin-ui.md) draws a tree of the kit's own controls and sends
 /// presses and changes by node id to the entries the tree names, with the values from its data.
 #[test]
@@ -18012,6 +18110,31 @@ fn designs_opened_one_after_another_keep_their_panels() {
         // The controllers kept stay as many as after the first design closed.
         let count = app.panel_runtime().unwrap().controller_count();
         assert_eq!(*retained.get_or_insert(count), count, "opening {opening}");
+    }
+}
+
+/// As above for a design that takes the place of the one in its tab (File > New over the control
+/// channel): nothing closes a tab, and the replaced design still gives its owner back. A design
+/// open in another tab keeps its panel content.
+#[test]
+fn designs_replaced_in_their_tab_keep_their_panels() {
+    let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    super::production::enable_production(&mut app).unwrap();
+    app.panel_runtime.as_mut().unwrap().reconcile(&app.session).unwrap();
+    let one_design = app.panel_runtime().unwrap().controller_count();
+    crate::documents::new_tab(&mut app);
+    app.panel_runtime.as_mut().unwrap().reconcile(&app.session).unwrap();
+    let two_designs = app.panel_runtime().unwrap().controller_count();
+    assert!(two_designs > one_design, "the design in the other tab keeps its content: {one_design}, {two_designs}");
+    for opening in 0..40 {
+        let before = app.session.document_id.clone();
+        app.run("file.new", serde_json::json!({})).unwrap();
+        assert_ne!(app.session.document_id, before, "opening {opening}");
+        assert_eq!(app.docs.count(), 2, "opening {opening}");
+        let listed = app.run("panel.list", serde_json::json!({}));
+        assert!(listed.is_ok(), "opening {opening}: {listed:?}");
+        app.panel_runtime.as_mut().unwrap().reconcile(&app.session).unwrap();
+        assert_eq!(app.panel_runtime().unwrap().controller_count(), two_designs, "opening {opening}");
     }
 }
 

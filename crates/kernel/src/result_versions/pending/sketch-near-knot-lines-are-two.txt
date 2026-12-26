@@ -1,0 +1,1 @@
+sketch: a spline face with two C0 knot lines nearer each other than the parameter zero is trimmed along its curve, where the trim could be millimetres off between two such pairs (#38296)

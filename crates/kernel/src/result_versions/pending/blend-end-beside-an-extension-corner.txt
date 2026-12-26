@@ -1,0 +1,1 @@
+blend: a round whose end lies beside a corner of a wall's extended surface leaves through the side it really crosses, where it was refused (#38101)

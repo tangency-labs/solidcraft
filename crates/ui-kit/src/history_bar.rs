@@ -67,6 +67,10 @@ pub struct Step<'a> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StepState {
     pub selected: bool,
+    /// Open for editing in its window: drawn stronger than a selected step.
+    pub editing: bool,
+    /// The last one open for editing, closed now: a finer accent edge.
+    pub recent: bool,
     /// Lit as though hovered (it made what is under the pointer elsewhere).
     pub highlighted: bool,
     /// After the marker: drawn faded.
@@ -478,6 +482,8 @@ impl Strip<'_, '_> {
             name: step.label,
             icon_accent: step.icon_accent,
             selected: step.state.selected,
+            editing: step.state.editing,
+            recent: step.state.recent,
             hovered: resp.hovered() || step.state.highlighted,
             dim: step.state.rolled_back,
             suppressed: step.state.suppressed,

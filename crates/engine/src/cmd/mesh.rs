@@ -203,7 +203,7 @@ fn length(s: &Session, p: &Value, k: &str, cmd: &str) -> Result<Option<f64>> {
             Some(_) => Err(bad(cmd, format!("`{k}` must be a length: a number or an expression such as \"2 mm\""))),
         };
     };
-    let v = s.doc.eval(&e, Kind::Length).map_err(|err| bad(cmd, format!("{k}: {err}")))?;
+    let v = crate::cmd::features::typed_value(&s.doc, &e, Kind::Length).map_err(|err| bad(cmd, format!("{k}: {err}")))?;
     if v.is_finite() { Ok(Some(v)) } else { Err(bad(cmd, format!("`{k}` must be a finite length"))) }
 }
 
@@ -479,7 +479,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     let active_occurrence_path = s.active_occurrence_path.take();
     let repair = bool_(p, "repair").unwrap_or(false);
     let keep_mesh = !bool_(p, "replace_source").unwrap_or(true);
-    let result = add_feature(s, p, FeatureKind::MeshConvert { body: body.into(), tolerance, method, repair, keep_mesh });
+    let result = add_feature(s, p, FeatureKind::MeshConvert { body: body.into(), tolerance, method, repair, keep_mesh, parts_apart: false });
     s.active_component = active_component;
     s.active_occurrence_path = active_occurrence_path;
     result

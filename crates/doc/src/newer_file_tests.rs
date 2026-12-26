@@ -211,12 +211,18 @@ fn a_feature_this_version_reads_wrongly_is_kept_whole() {
 #[test]
 fn what_truly_cant_be_read_says_why() {
     for (text, says) in [
-        ("not json", "HDR resource admission"),
+        ("not json", "not a SolidCraft design: expected"),
+        ("", "not a SolidCraft design: EOF while parsing"),
+        ("{\"format\":\"solidcraft/70\",\"name\":\"cut sho", "not a SolidCraft design: EOF while parsing"),
+        // Cut short after a value the typed budget read already refuses (`null` and `3` are no render):
+        // still a text that ends early, not a refusal of the resource budgets.
+        ("{\"render\":null", "not a SolidCraft design: EOF while parsing"),
+        ("{\"render\":3", "not a SolidCraft design: EOF while parsing"),
         ("{\"format\":\"solidcraft/0\",\"name\":\"x\"}", "format 0"),
         ("{\"format\":\"someone-else/9\"}", "not a SolidCraft design (format `someone-else/9`)"),
     ] {
         let why = Document::from_json(text).unwrap_err().to_string();
-        assert!(why.contains(says), "{text}: {why}");
+        assert!(why.contains(says) && !why.contains("admission"), "{text}: {why}");
     }
     // Two features of one id are damage whatever build saved them.
     let mut file = saved(&design());

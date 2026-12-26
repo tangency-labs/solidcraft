@@ -2299,6 +2299,122 @@ fn relink_of_one_placement_moves_its_joints_to_the_same_faces() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A saved 40 x 40 x 10 plate with the holes `holes` (`solid.hole` parameters) in its top.
+fn drilled_plate(path: &Path, holes: &[Value]) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+    for hole in holes {
+        run(&mut s, "solid.hole", hole.clone());
+    }
+    run(&mut s, "file.save", json!({"path": path}));
+}
+
+/// A rigid joint on the circle centred at `centre` (plate coordinates) of the second placement of
+/// `from`, then only that placement relinked to `to`: the joint's side on it before and after, the
+/// session, and the relink's reply.
+fn relink_under_a_circle_joint(from: &Path, to: &Path, centre: [f64; 3]) -> (solidcraft_doc::joints::JointOrigin, Session, Value) {
+    let mut s = Session::default();
+    let inserted = run(&mut s, "component.insert_design", json!({"path": from}));
+    let first = inserted["occurrence"].as_u64().unwrap();
+    let second = run(&mut s, "occurrence.copy", json!({"occurrence": first, "translate": [60, 0, 0]}))["occurrence"].as_u64().unwrap();
+    let circle = [centre[0] + 60.0, centre[1], centre[2]];
+    run(
+        &mut s,
+        "joint.create",
+        json!({"name": "Seat", "type": "rigid", "a": {"point": [0, 0, 0], "occurrence": first}, "b": {"circle": circle, "occurrence": second}}),
+    );
+    let was = s.doc.assembly.joints[0].b.clone();
+    let result = run(&mut s, "component.relink", json!({"component": inserted["component"], "occurrence": second, "path": to}));
+    (was, s, result)
+}
+
+/// The names of the round face a circle joint is on and of the face across its rim, each as its
+/// place among the faces of the body that has it (`None`: no face has the name).
+fn circle_faces(s: &Session, o: &solidcraft_doc::joints::JointOrigin) -> Vec<Option<usize>> {
+    let component = s.doc.occurrences.iter().find(|x| x.id == o.occurrence).unwrap().component;
+    let state = s.model.state();
+    let body = state.bodies.iter().find(|b| b.component == component).unwrap();
+    let names = solidcraft_doc::naming::face_names(body);
+    o.snap.face_names().iter().map(|n| names.iter().position(|own| own == *n)).collect()
+}
+
+/// #39269: a joint on the edge of a hole stays on that hole when only its placement is relinked
+/// to a copy of the file: at each rim of a plain and of a countersunk hole, and at each of two
+/// equal holes.
+#[test]
+fn relink_of_one_placement_keeps_a_joint_on_the_edge_of_its_hole() {
+    let dir = folder("placement-hole-edge");
+    let plain = |x: f64| json!({"position": [x, 20, 10], "diameter": 8});
+    // The 90 degree cone from 14 mm to the 8 mm bore is 3 mm deep: the inner rim is at z = 7.
+    let sunk = |x: f64| json!({"position": [x, 20, 10], "diameter": 8, "type": "countersink", "cs_diameter": 14, "cs_angle": 90});
+    let cases: [(&str, Vec<Value>, Vec<[f64; 3]>); 4] = [
+        ("plain", vec![plain(20.0)], vec![[20.0, 20.0, 10.0], [20.0, 20.0, 0.0]]),
+        ("sunk", vec![sunk(20.0)], vec![[20.0, 20.0, 10.0], [20.0, 20.0, 7.0], [20.0, 20.0, 0.0]]),
+        ("two-plain", vec![plain(12.0), plain(28.0)], vec![[12.0, 20.0, 10.0], [28.0, 20.0, 10.0]]),
+        ("two-sunk", vec![sunk(12.0), sunk(28.0)], vec![[12.0, 20.0, 10.0], [28.0, 20.0, 10.0], [12.0, 20.0, 7.0], [28.0, 20.0, 7.0]]),
+    ];
+    let mut wrong = Vec::new();
+    for (case, holes, centres) in cases {
+        let (from, to) = (dir.join(format!("{case}-1.sc")), dir.join(format!("{case}-2.sc")));
+        drilled_plate(&from, &holes);
+        std::fs::copy(&from, &to).unwrap();
+        for centre in centres {
+            let (was, s, result) = relink_under_a_circle_joint(&from, &to, centre);
+            assert_eq!(result["geometry_changed"], false, "{case} {centre:?}");
+            let now = &s.doc.assembly.joints[0].b;
+            if result["joint_errors"] != json!([]) {
+                wrong.push(format!("{case} {centre:?}: {}", result["joint_errors"]));
+                continue;
+            }
+            assert_eq!(result["moved_occurrences"], json!([]), "{case} {centre:?}");
+            // The first placement still shows the old file's bodies, under the old names.
+            let old_side = solidcraft_doc::joints::JointOrigin { occurrence: s.doc.assembly.joints[0].a.occurrence, ..was };
+            let (a, b) = (circle_faces(&s, &old_side), circle_faces(&s, now));
+            if a != b || b.contains(&None) {
+                wrong.push(format!("{case} {centre:?}: on faces {b:?}, was on {a:?}"));
+            }
+            let place = |o: &solidcraft_doc::joints::JointOrigin| {
+                format!("{:?}", solidcraft_doc::joints::resolve_origin(&s.doc, &s.model.state(), o).unwrap())
+            };
+            if place(&old_side) != place(now) {
+                wrong.push(format!("{case} {centre:?}: at {}, was at {}", place(now), place(&old_side)));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// #39269: a joint on a hole the new file does not have is reported as lost, and is not moved to
+/// another hole, however near: at the top, and at a rim inside the plate, where the wall of the
+/// next hole can be the nearest face.
+#[test]
+fn relink_of_one_placement_loses_a_joint_whose_hole_is_gone() {
+    let dir = folder("placement-hole-gone");
+    let sunk = |x: f64| json!({"position": [x, 20, 10], "diameter": 3, "type": "countersink", "cs_diameter": 4, "cs_angle": 90});
+    let blind = |x: f64| json!({"position": [x, 20, 10], "diameter": 3, "depth": 5});
+    let from = dir.join("from.sc");
+    drilled_plate(&from, &[sunk(20.0)]);
+    let from_blind = dir.join("from-blind.sc");
+    drilled_plate(&from_blind, &[blind(20.0)]);
+    let cases: [(&str, Vec<Value>); 4] =
+        [("none", vec![]), ("far", vec![sunk(32.0)]), ("near", vec![sunk(24.5)]), ("near-other-side", vec![sunk(15.5)])];
+    let mut wrong = Vec::new();
+    for (case, holes) in cases {
+        let to = dir.join(format!("{case}.sc"));
+        drilled_plate(&to, &holes);
+        for (from, z) in [(&from, 10.0), (&from, 9.5), (&from, 0.0), (&from_blind, 10.0), (&from_blind, 5.0)] {
+            let (_, s, result) = relink_under_a_circle_joint(from, &to, [20.0, 20.0, z]);
+            let lost = result["joint_errors"].as_array().unwrap().iter().any(|e| e["name"] == "Seat");
+            if !lost {
+                wrong.push(format!("{case} z={z}: {:?}", s.doc.assembly.joints[0].b.snap));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A saved design of boxes, one per name, side by side.
 fn named_parts(path: &Path, names: &[&str]) {
     let mut s = Session::default();
@@ -5536,9 +5652,97 @@ fn relink_names_a_motion_link_whose_gear_circle_was_found_again() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A body the linked design renamed is another body to the link, and what was set on it here
-/// goes with the old one. Update Links, Relink and opening a design saved without link bodies say
-/// so, naming the body and what was lost, and say nothing about a body nothing was set on.
+/// The steps of #36544: a linked design's body is renamed (and made longer, `edited`), and the
+/// features of this design that use the body follow it through Update Links, as do its material
+/// and its eye, also when the design gained a body since. A name the body was given here stays,
+/// and undo brings the old name back.
+#[test]
+fn update_links_keeps_features_on_a_body_its_design_renamed() {
+    for (edited, local) in [(false, None), (true, None), (false, Some("Mine")), (false, Some("part (left)"))] {
+        let dir = folder(&format!("renamed-body-{edited}-{}", local.map_or(0, str::len)));
+        let file = dir.join("part.sc");
+        let mut source = Session::default();
+        run(&mut source, "solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, 0, 0]}));
+        run(&mut source, "file.save", json!({"path": file}));
+
+        let mut s = Session::default();
+        run(&mut s, "component.insert_design", json!({"path": file}));
+        run(&mut s, "component.move_bodies", json!({"bodies": ["part"], "component": "root"}));
+        if let Some(name) = local {
+            run(&mut s, "body.rename", json!({"body": "part", "name": name}));
+        }
+        let was = local.unwrap_or("part");
+        run(&mut s, "solid.move", json!({"bodies": [was], "translate": [0, 0, 30]}));
+        run(&mut s, "material.assign", json!({"bodies": [was], "material": "Brass"}));
+        run(&mut s, "browser.visibility", json!({"items": [was], "visible": false}));
+
+        let made = source.model.state().bodies[0].name.clone();
+        run(&mut source, "body.rename", json!({"body": made, "name": "rail profile"}));
+        if edited {
+            let id = source.doc.features[0].id;
+            run(&mut source, "timeline.edit", json!({"feature": id, "set": {"length": 50}}));
+            run(&mut source, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [100, 0, 0], "body_name": "Extra"}));
+        }
+        run(&mut source, "file.save", json!({}));
+        let updated = run(&mut s, "component.update_links", json!({}));
+
+        let case = format!("edited {edited}, local {local:?}");
+        assert_eq!(updated["warnings"], json!([]), "{case}");
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "{case}: {errors:?}");
+        let now = local.unwrap_or("rail profile");
+        let state = s.model.state();
+        let names = if edited { vec![now, "Extra"] } else { vec![now] };
+        assert_eq!(state.bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), names, "{case}");
+        let at = solidcraft_kernel::measure(&state.bodies[0].body).unwrap();
+        assert!((at.centroid.z - 35.0).abs() < 1e-6, "{case}: the body is still moved up, z {}", at.centroid.z);
+        assert!((at.centroid.x - if edited { 25.0 } else { 20.0 }).abs() < 1e-6, "{case}: x {}", at.centroid.x);
+        assert_eq!(s.doc.materials.get(now).map(String::as_str), Some("Brass"), "{case}");
+        assert_eq!(s.visibility.hidden_bodies, [now], "{case}");
+
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.model.state().bodies[0].name, was, "{case}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{case}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// A body the linked design renamed doesn't take the name that a body the design lost had here:
+/// a feature that moved the lost body fails, and doesn't move the renamed one instead.
+#[test]
+fn update_links_gives_no_renamed_body_the_name_of_a_lost_one() {
+    let dir = folder("renamed-to-lost");
+    let file = dir.join("part.sc");
+    let mut source = Session::default();
+    for (x, name) in [(0, "P"), (100, "Q")] {
+        run(&mut source, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": name}));
+    }
+    run(&mut source, "file.save", json!({"path": file}));
+
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": file}));
+    run(&mut s, "body.rename", json!({"body": "P", "name": "Keep"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Keep"], "translate": [0, 0, 30]}));
+
+    let lost = source.doc.features[0].id;
+    run(&mut source, "timeline.delete", json!({"feature": lost}));
+    run(&mut source, "body.rename", json!({"body": "Q", "name": "Keep"}));
+    run(&mut source, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [200, 0, 0], "body_name": "R"}));
+    run(&mut source, "file.save", json!({}));
+    run(&mut s, "component.update_links", json!({}));
+
+    let state = s.model.state();
+    assert_eq!(state.bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Keep (2)", "R"]);
+    let at = solidcraft_kernel::measure(&state.bodies[0].body).unwrap();
+    assert!((at.centroid.z - 5.0).abs() < 1e-6, "the renamed body stays where its design has it, z {}", at.centroid.z);
+    assert_eq!(s.model.results.iter().filter(|r| r.error.is_some()).count(), 1, "only the move of the lost body fails");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A body the design at another path calls otherwise is another body to the link, as is a renamed
+/// one to a design saved without link bodies, and what was set on it here goes with the old one.
+/// Relink and opening the design say so, naming the body and what was lost, and say nothing about
+/// a body nothing was set on. Update Links follows the renamed body, so nothing is lost.
 #[test]
 fn update_and_relink_say_which_overrides_a_renamed_linked_body_took_with_it() {
     for how in ["update", "relink", "open"] {
@@ -5570,6 +5774,13 @@ fn update_and_relink_say_which_overrides_a_renamed_linked_body_took_with_it() {
         };
         let warnings: Vec<&str> = reply["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
         let lost: Vec<&&str> = warnings.iter().filter(|w| w.contains("set on it here")).collect();
+        if how == "update" {
+            assert_eq!(warnings, [""; 0], "{how}");
+            assert_eq!(s.doc.materials.get("Stud").map(String::as_str), Some("Brass"), "{how}");
+            assert!(s.doc.appearances.bodies.contains_key("Stud"), "{how}");
+            let _ = std::fs::remove_dir_all(dir);
+            continue;
+        }
         assert_eq!(lost.len(), 1, "{how}: {warnings:?}");
         assert!(
             lost[0].contains("no body called `Pin` now") && lost[0].contains("material and appearance set on it here were removed"),
@@ -5580,9 +5791,9 @@ fn update_and_relink_say_which_overrides_a_renamed_linked_body_took_with_it() {
 }
 
 /// A linked custom material whose definition was edited here is a local override though its name
-/// is the one the link brought; one left alone is not.
+/// is the one the link brought; one left alone is not. The design has another body in its place.
 #[test]
-fn update_links_says_an_edited_custom_material_went_with_a_renamed_linked_body() {
+fn update_links_says_an_edited_custom_material_went_with_a_replaced_linked_body() {
     for edited in [true, false] {
         let dir = folder(&format!("lost-custom-{edited}"));
         let file = dir.join("src.sc");
@@ -5592,7 +5803,9 @@ fn update_links_says_an_edited_custom_material_went_with_a_renamed_linked_body()
         if edited {
             s.doc_mut().user_materials.iter_mut().find(|m| m.name == "Alloy").unwrap().density = 4.0;
         }
-        run(&mut source, "body.rename", json!({"body": "Cube", "name": "Block"}));
+        let cube = source.doc.features[0].id;
+        run(&mut source, "timeline.delete", json!({"feature": cube}));
+        run(&mut source, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
         run(&mut source, "file.save", json!({}));
         let warnings = run(&mut s, "component.update_links", json!({}))["warnings"].to_string();
         assert_eq!(warnings.contains("the material set on it here was removed"), edited, "edited {edited}: {warnings}");

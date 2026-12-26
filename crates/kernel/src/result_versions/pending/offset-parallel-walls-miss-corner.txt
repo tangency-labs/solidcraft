@@ -1,1 +1,0 @@
-offset: a face offset or move, or a draft, past a vertex where two parallel walls stop just short of each other builds when their stored axes differ by a rounding, where it was refused with no certified bound (#29697)

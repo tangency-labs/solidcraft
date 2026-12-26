@@ -1374,8 +1374,8 @@ fn a_box_typed_name_equals_value_defines_the_parameter_driving_the_dimension() {
 
 /// #8899: after a centre-point circle is placed, another circle started on the same centre must
 /// keep its Diameter field after the button is released. A press places the centre for
-/// drag-to-draw (#1630); releasing on that same centre (a click, or a drag that ends there)
-/// must not clear the Diameter box (#2448 / #8899).
+/// drag-to-draw (#1630); letting go on that same centre or a short drift off it (a click, or a
+/// short drag) must not clear the Diameter box (#2448 / #8899).
 #[test]
 fn a_second_circle_on_the_same_centre_keeps_its_diameter_box_after_release() {
     for (label, drive) in [("short-drag", "short"), ("zero-move", "zero"), ("click", "click")] {
@@ -1391,7 +1391,9 @@ fn a_second_circle_on_the_same_centre_keeps_its_diameter_box_after_release() {
         let (x, y) = (p[0].as_f64().unwrap(), p[1].as_f64().unwrap());
         match drive {
             "short" => {
-                h.call("ui.drag", json!({"x0": x - 12.0, "y0": y, "x1": x, "y1": y, "steps": 4}));
+                // Pressed on the centre and let go 12 points off it: the press places the point
+                // (#35751), so the press is on the centre.
+                h.call("ui.drag", json!({"x0": x, "y0": y, "x1": x + 12.0, "y1": y, "steps": 4}));
             }
             "zero" => {
                 h.call("ui.drag", json!({"x0": x, "y0": y, "x1": x, "y1": y, "steps": 1, "hold": 5}));
@@ -1404,6 +1406,7 @@ fn a_second_circle_on_the_same_centre_keeps_its_diameter_box_after_release() {
 
         let tool = h.app.tool.as_ref().unwrap_or_else(|| panic!("{label}: tool ended; status={:?}", h.app.status));
         assert_eq!(tool.pts.len(), 1, "{label}: pts={:?} status={:?}", tool.pts, h.app.status);
+        assert!(tool.pts[0].0.len() < 1e-9, "{label}: the centre is the existing one: {:?}", tool.pts);
         assert_eq!(
             tool.dims.iter().map(|d| d.label).collect::<Vec<_>>(),
             ["Diameter"],

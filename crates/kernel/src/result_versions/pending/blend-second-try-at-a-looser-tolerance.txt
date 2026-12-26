@@ -1,1 +1,0 @@
-blend: a chamfer or round refused because its pieces miss each other at a corner by little more than the tolerance is built again at 4 times that tolerance, so rims of thickened, split lofts build (#36577)

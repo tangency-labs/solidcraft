@@ -1,0 +1,1 @@
+offset: a wall's offset that ends on the step wall from an open face's tangent edge is bridged by its arc in the step wall's plane, so a ring with a round on its open end's straight edge shells where it was refused (#35746); a shell that would leave a face of no area is refused by name instead of failing as an export

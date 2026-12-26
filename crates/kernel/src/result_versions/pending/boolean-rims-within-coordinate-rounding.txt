@@ -1,1 +1,0 @@
-boolean: two round rims on one centre whose gap is within the rounding of their coordinates meet as one contact, as before 0.68, and no finer tolerance is tried (#36208)

@@ -85,6 +85,7 @@ pub fn measure_mass(b: &Body) -> Result<MassMeasure> {
             notes: Vec::new(),
         });
     }
+    let mut form = None;
     let (volume, area, centroid) = {
         // Held while integrating so callers on other threads wait for this measurement instead of
         // duplicating SMLib work on clones of the same body.
@@ -92,7 +93,9 @@ pub fn measure_mass(b: &Body) -> Result<MassMeasure> {
         if let Some(cached) = slot.values {
             cached
         } else {
-            *slot = integrate(b)?;
+            let (kept, read) = integrate(b)?;
+            form = Some(read);
+            *slot = kept;
             slot.values.ok_or_else(|| crate::KernelError::Failed("SMLib mass properties gave no values".into()))?
         }
     };
@@ -102,20 +105,23 @@ pub fn measure_mass(b: &Body) -> Result<MassMeasure> {
     {
         *vslot = Some((0, volume));
     }
-    Ok(MassMeasure { volume, area, centroid, bbox: b.exact_bounds()?, measured_by: "smlib", notes: Vec::new() })
+    Ok(MassMeasure { volume, area, centroid, bbox: b.exact_bounds_on(form.as_deref())?, measured_by: "smlib", notes: Vec::new() })
 }
 
 /// SMLib's integration of `b`: its `(volume, area, centroid)`, and its inertia about the centroid
 /// for [`measure_inertia`] when the volume is positive and the tensor finite. The caller holds
 /// `b.mass`'s lock while this runs and stores the result there, so another thread asking for
-/// either waits for this one instead of integrating again.
-fn integrate(b: &Body) -> Result<crate::body::MassKept> {
-    let m =
-        crate::guard("SMLib mass properties", || b.smlib()?.mass_properties(ACCURACY).map_err(|e| crate::smlib_error("SMLib mass properties", e)))?;
+/// either waits for this one instead of integrating again. With it the form it read, for the box.
+fn integrate(b: &Body) -> Result<(crate::body::MassKept, std::sync::Arc<solidcraft_smlib::Brep>)> {
+    let (m, form) = crate::guard("SMLib mass properties", || {
+        let form = b.measured_form()?;
+        let m = form.mass_properties(ACCURACY).map_err(|e| crate::smlib_error("SMLib mass properties", e))?;
+        Ok((m, form))
+    })?;
     let tensor = m.inertia_tensor();
     let inertia = (m.volume > 0.0 && tensor.iter().flatten().all(|x| x.is_finite())).then_some(tensor);
     let [x, y, z] = m.centroid;
-    Ok(crate::body::MassKept { values: Some((m.volume, m.area, Vec3::new(x, y, z))), inertia })
+    Ok((crate::body::MassKept { values: Some((m.volume, m.area, Vec3::new(x, y, z))), inertia }, form))
 }
 
 /// The inertia tensor of `b` about its centre of mass at unit density (mm⁵; world axes, row by
@@ -138,7 +144,7 @@ pub fn measure_inertia(b: &Body) -> Result<Option<[[f64; 3]; 3]>> {
         return Ok(slot.inertia);
     }
     // Not integrated yet, or its values seeded from a saved cache that keeps no inertia.
-    *slot = integrate(b)?;
+    *slot = integrate(b)?.0;
     slot.inertia
         .map(Some)
         .ok_or_else(|| crate::KernelError::Failed("the body has no inertia: it has no material, or its integration is not finite".into()))
@@ -248,18 +254,19 @@ pub fn levels_along_direction(b: &Body, at: Vec3, dir: Vec3) -> Result<[f64; 2]>
 /// How far `b`'s exact box reaches along `plane`'s normal from it, `[low, high]`: never less than the body's own
 /// reach ([`levels_along`]), and only the box's corners to read.
 pub fn box_levels(b: &Body, plane: &solidcore_record::Plane) -> Result<[f64; 2]> {
+    Ok(corner_levels(b, plane)?.iter().fold([f64::INFINITY, f64::NEG_INFINITY], |[low, high], &level| [low.min(level), high.max(level)]))
+}
+
+/// The heights of the eight corners of `b`'s exact box over `plane`, along its normal.
+pub(crate) fn corner_levels(b: &Body, plane: &solidcore_record::Plane) -> Result<[f64; 8]> {
     let bb = b.exact_bounds()?;
-    let mut span = [f64::INFINITY, f64::NEG_INFINITY];
-    for k in 0..8 {
-        let c = Vec3::new(
+    Ok(std::array::from_fn(|k| {
+        plane.height(Vec3::new(
             if k & 1 == 0 { bb.min.x } else { bb.max.x },
             if k & 2 == 0 { bb.min.y } else { bb.max.y },
             if k & 4 == 0 { bb.min.z } else { bb.max.z },
-        );
-        let level = plane.height(c);
-        span = [span[0].min(level), span[1].max(level)];
-    }
-    Ok(span)
+        ))
+    }))
 }
 
 /// Whether some of `b` lies more than `tol` past `plane` (along its normal), when its box or its vertices tell:

@@ -1,0 +1,1 @@
+offset: Offset Face, Transform Face: in a body of separate pieces or with a hollow, a flat face moved past the end of a wall at a chamfer, a round or another face that leans ends on that face; the space past it was filled (#39890)

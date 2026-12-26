@@ -1,0 +1,1 @@
+blend: a distance-and-angle chamfer on a tangent chain whose flat walls meet at different angles holds both on every wall; it was sized for another edge of the chain, or refused (#37076)

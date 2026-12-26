@@ -1,0 +1,1 @@
+offset: a shell's cavity no longer keeps a vertex its merge made only to split one of its edges, so a ring with a 3 mm or 2 mm round on its open end's edge shells with a 0.5 mm wall where it was refused (#35926)

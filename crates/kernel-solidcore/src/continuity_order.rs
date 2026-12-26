@@ -20,7 +20,7 @@ pub fn solidcore_levels(by: Construction) -> ContinuityLevels {
     let (lowest, highest) = match by {
         Construction::Patch => (Continuity::G0, Continuity::G4),
         Construction::Bridge | Construction::LoftEnds => (Continuity::G0, Continuity::G3),
-        Construction::Network => (Continuity::G0, Continuity::G2),
+        Construction::Network | Construction::TsplineAttach => (Continuity::G0, Continuity::G2),
         Construction::Match => (Continuity::G1, Continuity::G3),
         Construction::BlendCurve => (Continuity::G1, Continuity::G4),
         Construction::Fillet | Construction::FilletCorner | Construction::Extend => (Continuity::G1, Continuity::G2),
@@ -85,5 +85,7 @@ mod tests {
         assert_eq!(solidcore_levels(Construction::LoftEnds), solidcore_levels(Construction::Bridge));
         let e = built_by(Continuity::G4, Construction::LoftEnds).unwrap_err().to_string();
         assert!(e.contains("a loft's ends") && e.contains("g0, g1, g2 or g3"), "{e}");
+        // A T-spline side attached to edges: touching, tangent or curvature, no higher.
+        assert_eq!(solidcore_levels(Construction::TsplineAttach).offered(), [Continuity::G0, Continuity::G1, Continuity::G2]);
     }
 }

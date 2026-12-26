@@ -19,7 +19,7 @@ pub use pmi::{
 pub type ExportBody<'a> = solidcraft_kernel_api::step_export::ExportBody<'a, Body>;
 /// A part or assembly: its own bodies and placed child products.
 pub type ExportProduct<'a> = solidcraft_kernel_api::step_export::ExportProduct<'a, Body>;
-pub use solidcraft_kernel_api::step_export::{StepExport, StepHeader};
+pub use solidcraft_kernel_api::step_export::{Ap242Edition, StepExport, StepHeader};
 
 /// The header solidcore-step writes: SolidCraft as the program and system that wrote the file.
 fn product_header(h: &StepHeader) -> product::Header {
@@ -33,6 +33,7 @@ fn product_header(h: &StepHeader) -> product::Header {
         description: if h.description.is_empty() { "SolidCraft model".into() } else { h.description.clone() },
         preprocessor_version: product::PREPROCESSOR.into(),
         originating_system: "SolidCraft".into(),
+        edition: h.edition,
     }
 }
 

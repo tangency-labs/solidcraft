@@ -1,0 +1,1 @@
+make: refuse a loft whose sides cross where a flat wall turns round, also when its corners are turned and rounded

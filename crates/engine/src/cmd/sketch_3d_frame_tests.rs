@@ -1138,6 +1138,27 @@ fn a_3d_line_placed_by_expressions_follows_the_parameters() {
 }
 
 #[test]
+fn a_3d_arc_is_dimensioned_by_its_diameter_and_its_length() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d":true}));
+    // Half a turn of radius 10, off the sketch plane.
+    let arc = json!({"start": [-10, 0, 5], "through": [0, 0, 15], "end": [10, 0, 5]});
+    let arc = run(&mut s, "sketch.arc3d", arc)["curves"][0].as_str().unwrap().to_string();
+    let d = run(&mut s, "sketch.dimension", json!({"entities": [arc], "type": "diameter", "value": 30}));
+    assert_eq!(d["type"], "diameter", "{d}");
+    assert!((d["measured"].as_f64().unwrap() - 30.0).abs() < 1e-6, "{d}");
+    let l = run(&mut s, "sketch.dimension", json!({"entities": [arc], "type": "arc_length", "value": 40}));
+    assert_eq!(l["type"], "arc_length", "{l}");
+    assert!((l["measured"].as_f64().unwrap() - 40.0).abs() < 1e-6, "{l}");
+    // An arc whose diameter is over the limit now takes one within it.
+    let wide = json!({"start": [-6e5, 0, 0], "through": [0, 6e5, 0], "end": [6e5, 0, 0]});
+    let wide = run(&mut s, "sketch.arc3d", wide)["curves"][0].as_str().unwrap().to_string();
+    let d = run(&mut s, "sketch.dimension", json!({"entities": [wide], "type": "diameter", "value": 1e6}));
+    assert!((d["measured"].as_f64().unwrap() - 1e6).abs() < 1e-3, "{d}");
+}
+
+#[test]
 fn dimensions_3d_drive_measure_and_follow_their_parameters() {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane":"XY"}));
@@ -1723,16 +1744,117 @@ fn moving_a_line_and_a_lone_point_off_the_plane_keeps_the_other_lines() {
     assert!(fits.iter().any(|q| q.dist(Vec3::new(25.0, 5.0, 5.0)) < 1e-9), "{fits:?}");
 }
 
-/// What can't leave the plane says so and changes nothing: `z` on a circle is refused, the
+/// What can't leave the plane says so and changes nothing: `z` on an ellipse is refused, the
 /// doc is the same afterwards.
 #[test]
-fn move_z_refuses_a_circle_and_changes_nothing() {
+fn move_z_refuses_an_ellipse_and_changes_nothing() {
     let (mut s, _) = plane_3d_sketch();
-    run(&mut s, "sketch.circle.center", json!({"center":[0,0],"diameter":10,"id":"c1"}));
+    let e = run(&mut s, "sketch.ellipse", json!({"center":[0,0],"major":[10,0],"minor_radius":5}))["curves"][0].as_str().unwrap().to_string();
     let before = s.doc.to_json();
-    let e = s.execute("sketch.move", &json!({"entities":["c1"],"translate":[1,0],"z":2})).unwrap_err().to_string();
-    assert!(e.contains("is a circle"), "{e}");
+    let err = s.execute("sketch.move", &json!({"entities":[e],"translate":[1,0],"z":2})).unwrap_err().to_string();
+    assert!(err.contains("is an ellipse"), "{err}");
     assert_eq!(s.doc.to_json(), before, "a refused lift changes nothing");
+}
+
+/// The exact circle `id` of `sketch`: its centre, its in-plane axes and its radius.
+fn exact_circle(s: &Session, sketch: u64, id: &str) -> (Vec3, Vec3, Vec3, f64) {
+    use solidcraft_kernel::api::record::brep::{Curve, Frame};
+    let sk = s.doc.sketch(sketch).unwrap();
+    let w = &sk.wires[sk.wire_index(id).unwrap_or_else(|| panic!("no 3D curve `{id}`: {:?}", sk.wires))];
+    assert!(w.fit.is_empty() && w.arc.is_none(), "one exact circle, not drawn arcs or a spline: {w:?}");
+    let [piece] = w.exact.as_slice() else { panic!("one exact piece: {:?}", w.exact) };
+    let Curve::Circle { frame: Frame { origin, x_axis, y_axis }, radius } = &piece.curve else { panic!("a circle: {:?}", piece.curve) };
+    let v = |a: &[f64; 3]| Vec3::new(a[0], a[1], a[2]);
+    (v(origin), v(x_axis), v(y_axis), *radius)
+}
+
+/// #35496: `z` takes a whole circle off the plane, with the in-plane turn and move before it, as
+/// one exact circle that keeps its id: its centre where the move put it, its radius, its plane
+/// parallel to the sketch's. It is a closed 3D profile, and saving and opening keeps it so.
+#[test]
+fn move_z_takes_a_circle_off_the_plane_as_one_exact_circle() {
+    let (mut s, sketch) = plane_3d_sketch();
+    run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":50}));
+    let r = run(&mut s, "sketch.move", json!({"entities":["c1"],"angle":-10,"z":10,"translate":[-26,0],"copy":false}));
+    assert_eq!(r["curves"], json!(["c1"]), "{r}");
+    let check = |s: &mut Session| {
+        let sk = s.doc.sketch(sketch).unwrap();
+        assert!(sk.curves.is_empty(), "the plane circle went");
+        assert_eq!(sk.points.len(), 1, "only the origin is left: the circle's centre went");
+        let (centre, x, y, radius) = exact_circle(s, sketch, "c1");
+        // Turned -10 degrees about the origin (its centre stays there), moved by (-26, 0) and 10 up.
+        near(centre, Vec3::new(-26.0, 0.0, 10.0));
+        assert!((radius - 50.0).abs() < 1e-9, "{radius}");
+        // Its plane is the sketch's (XY) raised: both axes have no Z.
+        assert!(x.z.abs() < 1e-12 && y.z.abs() < 1e-12, "{x:?} {y:?}");
+        let info = run(s, "sketch.inspect", json!({"sketch": sketch}));
+        let profiles = info["profiles_3d"].as_array().unwrap();
+        assert_eq!(profiles.len(), 1, "{info}");
+        assert_eq!(profiles[0]["curves"], json!(["c1"]));
+        let area = profiles[0]["area_mm2"].as_f64().unwrap();
+        assert!((area - std::f64::consts::PI * 2500.0).abs() < 1.0, "{area}");
+        let normal = &profiles[0]["plane"]["normal"];
+        assert!((normal[2].as_f64().unwrap().abs() - 1.0).abs() < 1e-9, "{normal}");
+    };
+    check(&mut s);
+    let saved = s.doc.to_json();
+    let mut reopened = Session { doc: solidcraft_doc::format::read(&saved).unwrap().into(), ..Default::default() };
+    reopened.refresh();
+    check(&mut reopened);
+}
+
+/// #35496: a circle off the plane, by `z` or by world Move (`spatial`), takes the ordinary Move
+/// and Copy (`translate`, `angle`, `z`) and stays one exact circle. A drawn point pick on it and
+/// a linked 3D curve are still refused.
+#[test]
+fn an_exact_circle_off_the_plane_takes_ordinary_move_and_copy() {
+    for spatial in [false, true] {
+        let (mut s, sketch) = plane_3d_sketch();
+        run(&mut s, "sketch.circle.center", json!({"center":[10,0],"radius":5}));
+        let lift = if spatial { json!({"entities":["c1"],"spatial":{"translate":[0,0,10]}}) } else { json!({"entities":["c1"],"z":10}) };
+        run(&mut s, "sketch.move", lift);
+        let circle_at = |s: &Session, id: &str, centre: Vec3| {
+            let (c, x, y, radius) = exact_circle(s, sketch, id);
+            near(c, centre);
+            assert!((radius - 5.0).abs() < 1e-9, "{spatial}: {radius}");
+            assert!(x.z.abs() < 1e-12 && y.z.abs() < 1e-12, "{spatial}: the plane stays parallel: {x:?} {y:?}");
+        };
+        let closed = |s: &mut Session| {
+            let info = run(s, "sketch.inspect", json!({"sketch": sketch}));
+            info["profiles_3d"].as_array().unwrap().len()
+        };
+        circle_at(&s, "c1", Vec3::new(10.0, 0.0, 10.0));
+        run(&mut s, "sketch.move", json!({"entities":["c1"],"translate":[1,0]}));
+        circle_at(&s, "c1", Vec3::new(11.0, 0.0, 10.0));
+        assert_eq!(s.doc.sketch(sketch).unwrap().wires.len(), 1);
+        assert_eq!(closed(&mut s), 1, "{spatial}");
+        run(&mut s, "sketch.move", json!({"entities":["c1"],"angle":90}));
+        circle_at(&s, "c1", Vec3::new(0.0, 11.0, 10.0));
+        run(&mut s, "sketch.move", json!({"entities":["c1"],"z":5}));
+        circle_at(&s, "c1", Vec3::new(0.0, 11.0, 15.0));
+        assert_eq!(closed(&mut s), 1, "{spatial}");
+        run(&mut s, "sketch.move", json!({"entities":["c1"],"translate":[0,20],"copy":true}));
+        circle_at(&s, "c1", Vec3::new(0.0, 11.0, 15.0));
+        let sk = s.doc.sketch(sketch).unwrap().clone();
+        assert_eq!(sk.wires.len(), 2, "{spatial}: {:?}", sk.wires);
+        let copy = sk.wires[1].id.clone();
+        assert_ne!(copy, "c1");
+        circle_at(&s, &copy, Vec3::new(0.0, 31.0, 15.0));
+        sk.validate_wires().unwrap();
+        assert_eq!(closed(&mut s), 2, "{spatial}");
+        // A drawn point of an exact circle has no meaning; a linked 3D curve stays put.
+        let e = s.execute("sketch.move", &json!({"entities":["c1@0"],"translate":[1,0]})).unwrap_err().to_string();
+        assert!(e.contains("exact curve"), "{e}");
+        let mut linked = sk.wires[0].clone();
+        linked.id = "ref".into();
+        linked.link = Some("e1".into());
+        s.doc_mut().sketch_mut(sketch).unwrap().wires.push(linked);
+        let before = s.doc.to_json();
+        for copy in [false, true] {
+            assert!(s.execute("sketch.move", &json!({"entities":["ref"],"translate":[1,0],"copy":copy})).is_err(), "{spatial} {copy}");
+            assert_eq!(s.doc.to_json(), before);
+        }
+    }
 }
 
 /// `z` lifts an arc too (#24977): it becomes an exact drawn 3D arc through its start, middle
@@ -3026,6 +3148,7 @@ fn blend_curve3d_joins_two_drawn_ends_with_the_tangent_cubic() {
     assert_eq!(blend.control.map(|c| c.degree), Some(3), "kept as a cubic control point spline");
     assert_eq!(blend.pts, solidcraft_sketch::control_polyline(&blend.fit, 3));
     assert_eq!(blend.space, WireSpace::Component);
+    assert_eq!(blend.blend, None, "with no continuity named it keeps its shape, as before");
     // Joined to both ends: the blend follows an end that moves.
     assert_eq!(r["constraints"].as_array().map(Vec::len), Some(2), "{r}");
     run(&mut s, "sketch.move3d", json!({"wire": a, "index": 1, "by": [0, 0, 2]}));
@@ -3036,6 +3159,76 @@ fn blend_curve3d_joins_two_drawn_ends_with_the_tangent_cubic() {
     assert_eq!(restored.sketch(sketch).unwrap().wires, s.doc.sketch(sketch).unwrap().wires);
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc.to_json(), before);
+}
+
+/// #34066, the issue's example: the line (0, 0, 0)–(10, 0, 0) and the arc from A = (20, 5, 5)
+/// through (25, 10, 8) to (30, 15, 5), whose radius is R = 59/6 about C = (25, 10, −11/6) (its
+/// middle point is 3 above the chord's midpoint, a chord of half-length √50: R = (50 + 9)/6).
+/// With `continuity: g2` the blend is a quintic (six control points) whose curvature vector is
+/// zero where it leaves the line and (C − A)/R² where it meets the arc, 1/R long. It follows the
+/// arc when its middle point moves, keeps meeting it with the new arc's curvature, and its
+/// inner control points cannot be moved.
+#[test]
+fn blend_curve3d_g2_meets_the_curvature_of_the_issues_line_and_arc_and_follows_them() {
+    let (mut s, sketch) = sketch_3d();
+    let line = run(&mut s, "sketch.line3d", json!({"points":[[0,0,0],[10,0,0]]}))["curves"][0].as_str().unwrap().to_string();
+    let arc = run(&mut s, "sketch.arc3d", json!({"start":[20,5,5],"through":[25,10,8],"end":[30,15,5]}))["curves"][0].as_str().unwrap().to_string();
+    let r = run(&mut s, BLEND, json!({"a": format!("{line}.end"), "b": format!("{arc}.start"), "continuity": "g2"}));
+    let id = r["curves"][0].as_str().unwrap().to_string();
+    let jet = |s: &Session, wire: &str, t: f64| {
+        let c = stored_wire(s, sketch, wire).control_curve().unwrap();
+        match solidcraft_kernel::curves::curve_at(&c.curve, t, solidcraft_kernel::curves::CurveOrder::Jet).unwrap().unwrap() {
+            solidcraft_kernel::curves::CurveAt::Jet { tangent, curvature, .. } => (tangent, curvature),
+            other => panic!("{other:?}"),
+        }
+    };
+    let blend = stored_wire(&s, sketch, &id);
+    assert_eq!((blend.fit.len(), blend.control.map(|c| c.degree)), (6, Some(5)));
+    let rad = 59.0 / 6.0;
+    let (start, end) = (jet(&s, &id, 0.0), jet(&s, &id, 1.0));
+    near(start.0, Vec3::new(1.0, 0.0, 0.0));
+    near(start.1, Vec3::ZERO);
+    near(end.1, (Vec3::new(25.0, 10.0, -11.0 / 6.0) - Vec3::new(20.0, 5.0, 5.0)) * (1.0 / (rad * rad)));
+    assert!((end.1.len() - 1.0 / rad).abs() < 1e-9, "{end:?}");
+    // The arc bends: its middle point moves up, and the blend meets the new arc's curvature.
+    run(&mut s, "sketch.move3d", json!({"wire": arc, "index": 1, "to": [25, 10, 10]}));
+    let sk = s.doc.sketch(sketch).unwrap();
+    let new_arc = &sk.wires[sk.wire_index(&arc).unwrap()];
+    let (piece, t, _) = new_arc.end_piece(solidcraft_sketch::WireEnd::Start).unwrap();
+    let Some(solidcraft_kernel::curves::CurveAt::Jet { curvature, .. }) =
+        solidcraft_kernel::curves::curve_at(&piece, t, solidcraft_kernel::curves::CurveOrder::Jet).unwrap()
+    else {
+        panic!("no jet");
+    };
+    // Now the middle point is 5 above the chord: R = (50 + 25)/10 = 7.5.
+    assert!((curvature.len() - 1.0 / 7.5).abs() < 1e-9, "{curvature:?}");
+    near(jet(&s, &id, 1.0).1, curvature);
+    near(jet(&s, &id, 0.0).1, Vec3::ZERO);
+    // Its inner control points are the curves' to set.
+    let e = s.execute("sketch.move3d", &json!({"wire": id, "index": 2, "by": [0, 0, 1]})).unwrap_err().to_string();
+    assert!(e.contains("follows its curves"), "{e}");
+    let e = s.execute("sketch.move", &json!({"entities": [format!("{id}@2")], "spatial": {"translate": [0, 0, 1]}})).unwrap_err().to_string();
+    assert!(e.contains("follows its curves"), "{e}");
+    // A point index past any curve's is refused as no such point, never overflowing.
+    let huge = format!("{id}@18446744073709551615");
+    for params in [json!({"entities": [&huge], "translate": [1, 0]}), json!({"entities": [&huge], "spatial": {"translate": [0, 0, 1]}})] {
+        let e = s.execute("sketch.move", &params).unwrap_err();
+        assert!(!matches!(e, crate::EngineError::Internal(..)), "{e}");
+    }
+    // It is saved knowing what it follows.
+    let restored = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
+    assert_eq!(restored.sketch(sketch).unwrap().wires, s.doc.sketch(sketch).unwrap().wires);
+    assert!(stored_wire(&s, sketch, &id).blend.is_some());
+    // A driven dimension to an inner control point only measures; turned driving, it takes the
+    // blend over as one added driving does: it removes a freedom, so it is placed, and the blend
+    // keeps its shape from then on.
+    let k = run(&mut s, "sketch.dimension", json!({"entities": [format!("{id}.2"), format!("{arc}.end")], "driven": true}))["constraint"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(stored_wire(&s, sketch, &id).blend.is_some());
+    run(&mut s, "sketch.toggle_driven", json!({"constraint": k, "driven": false}));
+    assert_eq!(stored_wire(&s, sketch, &id).blend, None);
 }
 
 /// A box 40 × 20 × h (h = 10) with its top front edge, from (0, 0, h) to (40, 0, h), included in

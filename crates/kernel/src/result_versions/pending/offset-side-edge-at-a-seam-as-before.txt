@@ -1,0 +1,1 @@
+offset: Move and Offset Faces reblend a round beside a seam as in 0.72.0 again (takes out #36311)

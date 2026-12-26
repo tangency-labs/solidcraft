@@ -582,6 +582,8 @@ fn device_lost_report(reason: &str, recovered: bool) -> Option<String> {
 /// The startup steps that are the graphics coming up (egui-wgpu's and the app's): a run that died
 /// in one died in the graphics driver, as far as anyone can tell.
 pub const GRAPHICS_STEPS: &[&str] = &[
+    // The app's own step around eframe making the window, its surface, adapter and device.
+    "window",
     "graphics instance",
     "window surface",
     "adapter request",
@@ -855,7 +857,9 @@ fn graphics_device_lost(message: &str, location: &str, thread: Option<&str>) -> 
     // thread that releases a lost device (#27752): that thread survives it and goes on releasing
     // (`window-gpu`'s `survive_lost_poll`). The same panic anywhere else ends the app and is a
     // crash to report.
-    let released = thread == Some(LOST_DEVICE_THREAD)
+    // The startup anti-aliasing check survives the same panic on the thread that builds the
+    // viewport pipelines (#35617).
+    let released = matches!(thread, Some(LOST_DEVICE_THREAD | PIPELINES_THREAD))
         && location.contains("wgpu_core.rs")
         && message.starts_with("Error in Device::poll:")
         && message.lines().map(str::trim).rfind(|l| !l.is_empty()) == Some("Parent device is lost");
@@ -871,6 +875,9 @@ fn graphics_device_lost(message: &str, location: &str, thread: Option<&str>) -> 
 
 /// The name of `window-gpu`'s thread that releases a lost device (`Painter::reset_device`).
 const LOST_DEVICE_THREAD: &str = "lost device";
+
+/// The name of `viewport-gpu`'s thread that builds the pipelines and runs the startup check.
+const PIPELINES_THREAD: &str = "viewport pipelines";
 
 /// Marks a command running on this thread; panics inside it wait for [`command_done`].
 pub(crate) struct Scope(bool);

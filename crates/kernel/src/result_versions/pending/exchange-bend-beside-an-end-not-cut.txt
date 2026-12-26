@@ -1,0 +1,1 @@
+exchange: an imported curve that turns sharply just inside its end is no longer cut there (#39440)

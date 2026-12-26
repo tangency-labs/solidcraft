@@ -1,0 +1,1 @@
+exchange: a STEP cone face on the nappe past its surface's apex is read there instead of left out, so its solid closes (#35860)

@@ -2577,7 +2577,7 @@ impl FilletBrep {
         guess_edge_parameter: f64,
         tsect: &mut TsectPnt,
     ) -> Result<Option<f64>> {
-        let rollover = self.rollover_guesses(g)?;
+        let rollover = self.rollover_guesses_for_rail(g, rail_index, tsect)?;
         let geometry = self.geom_mut(g)?;
         // NER( pFS )
         if geometry.fillet_solver().is_none() {
@@ -2665,6 +2665,36 @@ impl FilletBrep {
         Ok(out)
     }
 
+    /// Overrides `rollover_guesses(g)` on `rail_index` with `tsect`'s other-surface UV when
+    /// `tsect` already carries a valid intersection point. A tangent-rollover rail bounded by a
+    /// rollover seam vertex at one end and an open-end corner vertex at the other has
+    /// `RailXEdgeuse` at both ends; using the solved vertex's own `tsect` keeps the guess on the
+    /// end being solved regardless of rail orientation (`first` vs `last`).
+    fn rollover_guesses_for_rail(
+        &self,
+        g: FilletGeomId,
+        rail_index: usize,
+        tsect: &TsectPnt,
+    ) -> Result<RolloverGuesses> {
+        let mut rollover = self.rollover_guesses(g)?;
+        if rollover.tangent_rollover
+            && !matches!(
+                tsect.point_type,
+                IntersectionPointType::Undefined | IntersectionPointType::Unknown
+            )
+        {
+            if let Some(slot @ Some(_)) = rollover.rails.get_mut(rail_index) {
+                let other = if rail_index == 0 {
+                    SrfIndex::Second
+                } else {
+                    SrfIndex::First
+                };
+                *slot = Some(Some(tsect.uv_pos(other)));
+            }
+        }
+        Ok(rollover)
+    }
+
     /// Intersect with access to the actual geometry's mutable offset objects.
     ///
     /// # Errors
@@ -2681,7 +2711,7 @@ impl FilletBrep {
         guess: f64,
         tsect: &mut TsectPnt,
     ) -> Result<Option<f64>> {
-        let rollover = self.rollover_guesses(g)?;
+        let rollover = self.rollover_guesses_for_rail(g, rail_index, tsect)?;
         let geometry = self.geom_mut(g)?;
         if geometry.fillet_solver().is_none() {
             return Err(broken_link(OP_RAIL_EU, GEOM_NO_SOLVER));

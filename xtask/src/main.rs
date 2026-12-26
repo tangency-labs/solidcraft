@@ -40,6 +40,7 @@ mod params;
 mod pending;
 mod plugin_examples;
 mod python;
+mod raw_files;
 mod render_assets;
 mod rustfmt;
 mod shared;
@@ -244,6 +245,11 @@ commands:
                   xtask/maths-names.txt (each name with the solidcore item it copies) that
                   xtask/maths-copies.txt does not list, on a listed copy that is gone, and on a name
                   whose solidcore home defines no such item. --print writes today's copies
+  raw-files [--print]
+                  check that engine code reaches the disk through solidcraft_io::vfs: fails on a
+                  non-test file of crates/engine/src that calls std::fs directly and
+                  xtask/raw-files.txt does not list, and on a listed one that no longer does.
+                  --print lists today's calls
   ui-text-ids [--add-imports] [--base REF]
                   check that new code reads interface text with tr!(id), not a string key
                   (tr(id), app.tr(id) with a literal): fails on a file with more string-key calls than at
@@ -289,7 +295,7 @@ commands:
   ci [--all] [--base REF] [--status-file PATH]
                   the check before a push: runs what the change needs. Always fmt --check,
                   assets, icons, licences --check, lists, skills, layers, shared, ui-containers, ui-modules,
-                  mesh-decisions, app-geometry, maths-copies, ui-text-ids, clippy -D warnings, then the tests with the wasm
+                  mesh-decisions, app-geometry, maths-copies, raw-files, ui-text-ids, clippy -D warnings, then the tests with the wasm
                   check alongside, then web-offline-test when Chrome is installed; and, when the
                   branch (against the merge-base with REF, default origin/main) changes their
                   paths, i18n --check, kernel-cases --coverage, plugin-examples, the
@@ -343,6 +349,7 @@ fn main() -> ExitCode {
         Some("kernel-stub") => kernel_stub::run(&root()),
         Some("app-geometry") => app_geometry::run(&root(), &rest),
         Some("maths-copies") => maths_copies::run(&root(), &rest),
+        Some("raw-files") => raw_files::run(&root(), &rest),
         Some("ui-text-ids") => ui_text_ids::run(&root(), &rest),
         Some("fmt") => match rest[..] {
             [] => rustfmt::run(&root(), false),

@@ -43,7 +43,7 @@ fn a_torus_0_70_0_swept_short_along_a_line_is_whole_when_opened() {
 ///
 /// Swept in halves the slide builds. At each height the ring covers the stadium of its outer disc
 /// less the lens its hole keeps, which over the height is 66.4156 (the integral is worked out in
-/// solidcore-ops' `a_standing_ring_moved_a_little_is_whole`). The design opens as saved, the note
+/// solidcore-ops' `standing_rings_moved`). The design opens as saved, the note
 /// says the body came out differently and keeps the saved one, and Undo shows the right one.
 #[test]
 fn a_ring_0_70_0_slid_a_little_and_saved_short_is_whole_when_opened() {

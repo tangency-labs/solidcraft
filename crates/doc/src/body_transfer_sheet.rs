@@ -3,6 +3,20 @@ use solidcraft_geom::prelude::*;
 
 use crate::{DocError, Mat, ModelState, Result, apply_point, apply_vector};
 
+/// The sheet is stored in the body's own coordinates. Move its charts and
+/// face attachments with a rigid edit so a subsequent split clips them at
+/// the same position as the solid. The caller handles threads separately.
+pub(crate) fn move_surface_sheet(sheets: &mut crate::SurfaceSheets, body: &mut crate::ModelBody, transform: &Mat) -> Result<()> {
+    let Some((i, sheet)) = sheets.iter().enumerate().find(|(_, sheet)| sheet.body == body.name) else { return Ok(()) };
+    let mut sheet = sheet.copied(&body.name, transform).ok_or_else(|| DocError::Invalid("invalid sheet placement".into()))?;
+    for frame in sheet.frames.iter_mut().flatten() {
+        *frame = crate::eval::placed_plane(transform, frame)?;
+    }
+    body.sketch_frames = Some(std::sync::Arc::new(sheet.frames.clone()));
+    sheets.set(i, sheet);
+    Ok(())
+}
+
 pub(crate) fn remap_sheet_metadata(st: &mut ModelState, names: &[String], transform: &Mat) -> Result<()> {
     let sheets = st.surface_sheets.len();
     if names.len() > 1000 || sheets.saturating_add(st.threads.len()) > 100_000 || !transform.iter().flatten().all(|v| v.is_finite()) {

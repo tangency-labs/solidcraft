@@ -1,1 +1,0 @@
-offset: Move and Offset Faces' put-back blends meet, not overlap, while their bands fall short of each other by no more than the edges' tolerance, and polygon faces taken whole exactly at their limit are noted (exact fit)

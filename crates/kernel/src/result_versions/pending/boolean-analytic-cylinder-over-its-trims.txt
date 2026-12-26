@@ -1,0 +1,1 @@
+boolean: a spline face read as the cylinder its trims lie on is checked against it over its trims, not over the whole spline, which may run on past the face off the circle (a quarter cylinder run off flat, split along the old edge), so such a body is taken where it was refused (#35351)
