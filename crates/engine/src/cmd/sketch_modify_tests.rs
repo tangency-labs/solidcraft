@@ -13818,3 +13818,52 @@ fn deleting_part_of_a_pattern_names_the_pattern_it_releases() {
     let reply = run(&mut s, "selection.delete", json!({"items": items}));
     assert!(s.active_sketch.is_none() && reply.get("released_patterns").is_none(), "{reply}");
 }
+
+#[test]
+fn fit_point_spline_connect_merges_shared_endpoints_and_closes_profile() {
+    let strict_sketch = || {
+        let mut s = Session { param_check: crate::schema::ParamCheck::Strict, ..Session::default() };
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        s
+    };
+
+    // 1. Opt-in connect: true merges shared off-origin endpoints (origin p0 + 4 spline points = 5),
+    //    shares endpoint indices, and closes 1 profile.
+    let mut s = strict_sketch();
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[10, 0], [20, 8], [30, 0]], "connect": true}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[30, 0], [20, -8], [10, 0]], "connect": true}));
+    let sk = sketch(&s);
+    assert_eq!(sk.points.len(), 5, "shared endpoints must merge: {:?}", sk.points);
+    let c0_pts = sk.curves[0].kind.point_ids();
+    let c1_pts = sk.curves[1].kind.point_ids();
+    assert_eq!(c0_pts[0], *c1_pts.last().unwrap(), "start/end must share point index");
+    assert_eq!(*c0_pts.last().unwrap(), c1_pts[0], "end/start must share point index");
+    assert_eq!(solidcraft_sketch::find_profiles(&sk).len(), 1, "merged splines must close a profile");
+
+    // 2. Default (omitted connect) and connect: false leave endpoints unconnected (7 points, disjoint indices).
+    for params in [
+        (json!({"points": [[10, 0], [20, 8], [30, 0]]}), json!({"points": [[30, 0], [20, -8], [10, 0]]})),
+        (json!({"points": [[10, 0], [20, 8], [30, 0]], "connect": false}), json!({"points": [[30, 0], [20, -8], [10, 0]], "connect": false})),
+    ] {
+        let mut s = strict_sketch();
+        run(&mut s, "sketch.spline.fit_point", params.0);
+        run(&mut s, "sketch.spline.fit_point", params.1);
+        let sk = sketch(&s);
+        assert_eq!(sk.points.len(), 7, "unconnected splines must keep separate endpoints: {:?}", sk.points);
+        let c0_pts = sk.curves[0].kind.point_ids();
+        let c1_pts = sk.curves[1].kind.point_ids();
+        assert!(c0_pts.iter().all(|p| !c1_pts.contains(p)), "unconnected splines must not share point indices");
+    }
+
+    // 3. Origin-touching two-spline loop: protected p0 gets Coincident constraints while [20, 0]
+    //    merges (6 sketch points total) and the loop still closes a profile.
+    let mut s = strict_sketch();
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 8], [20, 0]], "connect": true}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[20, 0], [10, -8], [0, 0]], "connect": true}));
+    let sk = sketch(&s);
+    assert_eq!(sk.points.len(), 6, "protected origin p0 stays separate while [20, 0] merges: {:?}", sk.points);
+    assert_eq!(solidcraft_sketch::find_profiles(&sk).len(), 1, "origin-touching loop must close a profile");
+
+    // 4. Non-boolean connect is refused under ParamCheck::Strict.
+    assert!(s.execute("sketch.spline.fit_point", &json!({"points": [[0, 0], [5, 5]], "connect": "yes"})).is_err());
+}
