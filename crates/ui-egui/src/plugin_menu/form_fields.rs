@@ -201,6 +201,7 @@ pub(super) fn describe_field(
                         placeholder: tr!(app, "ui.plugin_dialog_choose"),
                         options: names().zip(targets.iter().map(String::as_str)).collect(),
                         pending: families.is_none().then(|| tr!(app, "sketch_text.loading_fonts")),
+                        font_preview: Some(solidcraft_ui_intent::form::FontPreview::Sketch),
                     },
                 ),
             );
