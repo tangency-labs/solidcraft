@@ -242,6 +242,14 @@ pub fn fillet_setback(_body: &Body, _edges: &[Vec3], _radius: f64, _setbacks: &[
     refused("fillet setback")
 }
 
+/// A loft through closed loops (`sections`, in order), each segment a curve of its own.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft(_sections: &[(Plane, Loop2)]) -> Result<Body> {
+    refused("loft")
+}
+
 /// A loft through regions with matching hole counts: hole walls are built alongside the outline
 /// and share the end caps.
 ///

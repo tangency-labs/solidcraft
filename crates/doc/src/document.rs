@@ -2834,6 +2834,31 @@ pub enum FeatureKind {
         gauge: Expr,
         #[walk(length = "End Clearance")]
         end_clearance: Expr,
+        /// What goes through the holes; a plate saved before fixings holds bolts.
+        #[serde(default, skip_serializing_if = "crate::joint_plate::Fixing::is_bolt")]
+        fixing: crate::joint_plate::Fixing,
+        /// A setscrew's thread ("M12") without a rule set; with one, the thread is its bolt.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<String>,
+        /// How deep a wood screw's pilot goes into the timber from each plated side.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Pilot Depth")]
+        pilot_depth: Option<Expr>,
+        /// A wood screw's pilot diameter without a rule set.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Pilot Diameter")]
+        pilot_diameter: Option<Expr>,
+        /// The rule set the plate follows; none checks geometry only.
+        /// Boxed: the snapshot is large and would bloat every `FeatureKind`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rules: Option<Box<crate::joint_rules::Use>>,
+        /// The welds and edges; a plate saved before welds has square edges and no chamfers.
+        #[serde(default, skip_serializing_if = "crate::joint_plate::Weld::is_default")]
+        weld: crate::joint_plate::Weld,
+        /// The chamfer round the holes' outer edges; 0: none.
+        #[serde(default = "crate::joint_plate::no_chamfer", skip_serializing_if = "crate::joint_plate::is_no_chamfer")]
+        #[walk(length = "Hole Chamfer")]
+        hole_chamfer: Expr,
     },
     /// Plates closing open ends of frame members (#4003), one body per end, each the outside of
     /// the member's profile, optionally set in from its edge.
@@ -10461,6 +10486,16 @@ impl Document {
             .and_then(|m| self.material_name(m))
             .filter(|m| self.material_density(m).is_some())
             .unwrap_or_else(|| DEFAULT_MATERIAL.into())
+    }
+
+    /// Whether body `body`'s material is wood (#21885): the built-in "Oak", the library's only
+    /// wood, or a material of this design whose physical card's family is wood.
+    pub fn is_wood(&self, body: &str) -> bool {
+        let m = self.body_material(body);
+        if MATERIALS.iter().any(|(n, ..)| *n == m) {
+            return m == "Oak";
+        }
+        self.user_material(&m).and_then(|u| u.physical_card.as_ref()).is_some_and(|c| c.card().family == crate::physical_material::Family::Wood)
     }
 
     /// Whether a body adds its mass, centre of mass and inertia wherever mass is worked out:

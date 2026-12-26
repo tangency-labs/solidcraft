@@ -1393,6 +1393,44 @@ fn paint_lost_sources(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     }
 }
 
+/// The joint plates' weld runs (#21885) to draw: each run's points, and whether it is dashed (under
+/// the plate), for the plates `visible` says are shown.
+pub(crate) fn weld_strokes(welds: &[solidcraft_engine::doc::joint_plate::JointWeld], visible: impl Fn(&str) -> bool) -> Vec<(&[Vec3], bool)> {
+    welds.iter().filter(|w| w.points.len() >= 2 && visible(&w.plate)).map(|w| (w.points.as_slice(), w.hidden)).collect()
+}
+
+/// A weld run's projected points as drawn: dashed, cut to `clip` (a near or zoomed end projects
+/// millions of points off screen, each dash a shape), or solid.
+pub(crate) fn weld_shapes(line: Vec<Pos2>, dashed: bool, clip: Rect, stroke: Stroke) -> Vec<Shape> {
+    if dashed { crate::ui_kit::dashed_line(&line, clip, stroke, 4.0, 3.0) } else { vec![Shape::line(line, stroke)] }
+}
+
+/// The shown plates' weld runs, in the annotation colour of dimensions: solid along the plate's
+/// edges, dashed under it. A plate the preview stands in for shows none (its runs are where it was).
+fn paint_joint_welds(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
+    let st = crate::open_meshing::shown_world(app);
+    if st.joint_welds.is_empty() {
+        return;
+    }
+    let stroke = Stroke::new(2.0, Tokens::get().dimension);
+    let replaced = app.preview.effective_replaced();
+    let visible = |b: &str| app.body_visible(b) && !replaced.iter().any(|r| r == b);
+    for (points, dashed) in weld_strokes(&st.joint_welds, visible) {
+        // A point behind the camera breaks the line.
+        let mut line = Vec::new();
+        for p in points.iter().map(|p| proj.to_screen(*p)).chain([None]) {
+            if let Some(p) = p {
+                line.push(p);
+                continue;
+            }
+            if line.len() >= 2 {
+                painter.extend(weld_shapes(std::mem::take(&mut line), dashed, painter.clip_rect(), stroke));
+            }
+            line.clear();
+        }
+    }
+}
+
 /// The radius of the ring [`paint_lost_sources`] draws, in points.
 pub(crate) const LOST_SOURCE_RING: f32 = 7.0;
 
@@ -15590,6 +15628,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     crate::joint_handles::show(app, ui, &painter, &proj);
     paint_lost_sources(app, &painter, &proj);
+    paint_joint_welds(app, &painter, &proj);
     overlays(app, &painter, &proj);
     crate::browser::dims_overlay(app, &painter, &proj);
     paint_device_pivot(app, &painter, &proj);

@@ -19,11 +19,18 @@ pub(crate) fn move_surface_sheet(sheets: &mut crate::SurfaceSheets, body: &mut c
 
 pub(crate) fn remap_sheet_metadata(st: &mut ModelState, names: &[String], transform: &Mat) -> Result<()> {
     let sheets = st.surface_sheets.len();
-    if names.len() > 1000 || sheets.saturating_add(st.threads.len()) > 100_000 || !transform.iter().flatten().all(|v| v.is_finite()) {
+    let runs = st.joint_welds.len();
+    if names.len() > 1000
+        || sheets.saturating_add(st.threads.len()).saturating_add(runs) > 100_000
+        || !transform.iter().flatten().all(|v| v.is_finite())
+    {
         return Err(DocError::Invalid("body transfer metadata exceeds its finite processing budget".into()));
     }
     let names: std::collections::BTreeSet<&str> = names.iter().map(String::as_str).collect();
-    if !st.surface_sheets.iter().any(|s| names.contains(s.body.as_str())) && !st.threads.iter().any(|t| names.contains(t.body.as_str())) {
+    if !st.surface_sheets.iter().any(|s| names.contains(s.body.as_str()))
+        && !st.threads.iter().any(|t| names.contains(t.body.as_str()))
+        && !st.joint_welds.iter().any(|w| names.contains(w.plate.as_str()))
+    {
         return Ok(());
     }
     if !crate::valid_transfer_matrix(transform) {
@@ -80,6 +87,14 @@ pub(crate) fn remap_sheet_metadata(st: &mut ModelState, names: &[String], transf
             t.axis_point = point;
             t.axis = axis;
         }
+    }
+    // A joint plate's weld runs move with its body, as its threads do.
+    for w in st.joint_welds.iter_mut().filter(|w| names.contains(w.plate.as_str())) {
+        let points: Vec<_> = w.points.iter().map(|p| apply_point(transform, *p)).collect();
+        if !points.iter().all(|p| p.is_finite()) {
+            return Err(DocError::Invalid("invalid transferred weld run placement".into()));
+        }
+        w.points = points;
     }
     Ok(())
 }

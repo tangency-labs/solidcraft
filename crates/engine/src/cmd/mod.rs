@@ -207,8 +207,6 @@ pub(crate) use features::axis_dir_form;
 pub(crate) use features::axis_expr_form;
 pub(crate) use features::axis_line_object;
 pub(crate) use features::axis_param;
-pub use features::clearance_diameter;
-pub use features::clearance_sizes;
 pub(crate) use features::copy_pairs_for;
 pub(crate) use features::copy_sources_of;
 pub(crate) use features::edge_ref_form;
@@ -324,6 +322,8 @@ pub use sketch_modify::extend_preview;
 pub use sketch_modify::offset_leaves_out;
 pub use sketch_modify::trim_hover;
 pub use sketch_modify::trim_piece;
+pub use solidcraft_doc::iso273::clearance_diameter;
+pub use solidcraft_doc::iso273::clearance_sizes;
 pub use view_dxf::sketch::exportable as view_dxf_exportable;
 #[doc(hidden)]
 pub use view_navigation::camera_form;
