@@ -189,6 +189,25 @@ fn a_planning_factor_enters_no_probability() {
     assert_eq!(result(&unknown).planning, None);
 }
 
+/// 10 times 0 ±1e307 with a sigma of 4e306 is planned with ±1.2e308 against a worst case of ±1e308:
+/// both are wider than a double gets.
+#[test]
+fn a_planned_range_too_wide_for_a_double_is_still_compared() {
+    let mut x = Variable::new("x", 0.0, Limits::symmetric(1e307));
+    x.process = Process::Normal { mean_offset: 0.0, width: NormalWidth::StdDev(4e306) };
+    let equation = Equation::Linear(Linear { terms: vec![Term { variable: 0, coefficient: 10.0 }], constant: 0.0 });
+    let study = Study {
+        variables: vec![x],
+        closing_dimensions: vec![ClosingDimension { name: "Gap".into(), equation, requirement: None }],
+        planning_factor: Some(1.0),
+        ..Study::default()
+    };
+    let r = result(&study);
+    let planning = r.planning.unwrap();
+    assert!(planning.range.max > 1.19e308 && r.closing.range.max < 1.01e308, "{planning:?}");
+    assert!(planning.wider_than_worst_case);
+}
+
 /// 36 % and 64 %: `1 / (0.36^2 + 0.64^2)`.
 #[test]
 fn an_effective_count_shows_how_few_variables_matter() {

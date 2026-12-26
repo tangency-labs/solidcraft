@@ -29,9 +29,10 @@ impl Planning {
     pub(super) fn of(closing: &Closing, spread: &ClosingSpread, factor: f64) -> Result<Self, ClosingRefusal> {
         let allowance = planning_allowance(spread.sigma, RANGE_SIGMAS, factor).ok_or(ClosingRefusal::Overflow)?;
         let range = Range { min: spread.mean.min - allowance, max: spread.mean.max + allowance };
-        let width = |range: Range| range.max - range.min;
+        // Halved first: the width of a range whose ends are finite can pass a double.
+        let half_width = |range: Range| 0.5 * range.max - 0.5 * range.min;
         // Both ends of both ranges are rounded.
-        let wider_than_worst_case = width(range) - width(closing.range) > 4.0 * closing.rounding;
+        let wider_than_worst_case = half_width(range) - half_width(closing.range) > 2.0 * closing.rounding;
         if range.min.is_finite() && range.max.is_finite() {
             Ok(Self { factor, allowance, range, wider_than_worst_case })
         } else {
