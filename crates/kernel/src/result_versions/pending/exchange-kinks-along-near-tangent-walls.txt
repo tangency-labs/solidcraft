@@ -1,0 +1,1 @@
+exchange: an imported part's edge that kinks where its two faces all but run together is smoothed by the repair on import and by Repair Part (#41102)

@@ -1426,9 +1426,17 @@ fn an_operation_with_a_kink_is_done_again_with_the_kinks_smoothed() {
     // One inside another: the inner one's kink is the outer one's too, and what the outer one does
     // smoothed is not tried twice inside.
     let mut inner = Vec::new();
-    let answer = settling_kinks(
-        || settling_kinks(|| inner.push((kinks(), note_kink()).0), |()| true),
+    settling_kinks(
+        || {
+            settling_kinks(
+                || {
+                    inner.push(kinks());
+                    note_kink();
+                },
+                |()| true,
+            );
+        },
         |()| false,
     );
-    assert_eq!((answer, inner), ((), vec![looked, smoothed]));
+    assert_eq!(inner, vec![looked, smoothed]);
 }
