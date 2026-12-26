@@ -2755,6 +2755,7 @@ mod chamfer_round_rim_saved;
 mod chamfer_seam_slid_saved;
 mod chamfer_slanted_rim_width_saved;
 mod chamfer_two_distance_saved;
+mod chamfered_slot_seam_saved;
 mod chord_g2_band_features;
 mod coil_touches_rod_saved;
 mod combine_pattern_saved;

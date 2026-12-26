@@ -654,6 +654,7 @@ impl Body {
     pub(crate) fn take_from(&self, other: &Body) {
         let (brep, proof) = other.take_held();
         let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        expected_change_kept(self);
         held.brep = brep;
         held.outward = proof.outward;
         held.primitive = proof.primitive;
@@ -2134,6 +2135,47 @@ mod tests {
             with_body("second", &body, |_, _| Ok(()))
         });
         assert_eq!(r, Ok(()));
+    }
+
+    /// A question about a body ([`crate::session::ask_body`]) leaves its count of changes, its
+    /// write stamps and an expectation of it as they were; a round or chamfer that is refused
+    /// leaves the count too. A body another call changed meanwhile is answered
+    /// [`Error::ChangedMeanwhile`].
+    #[test]
+    fn a_question_and_a_refused_blend_leave_the_count_of_changes() {
+        use crate::session::ask_body;
+        use crate::{blend, Blend, Corners};
+        let mut k = Kernel::default();
+        let body = Body::from_kernel(
+            primitives::create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap(),
+        );
+        let (now, stamps) = (body.edits_now(), body.lock().write_stamps());
+        let faces = ask_body("asked", &body, |_, b| Ok(b.face_list().len()));
+        assert_eq!((faces, body.edits_now()), (Ok(6), now));
+        assert_eq!(
+            body.lock().write_stamps(),
+            stamps,
+            "a check of it still holds"
+        );
+        for kind in [Blend::Round, Blend::Chamfer] {
+            let r = blend(&body, kind, &[0], &[50.0], &[], Corners::Filled);
+            assert!(r.is_err(), "{kind:?}: {r:?}");
+            assert_eq!(body.edits_now(), now, "{kind:?}: refused");
+        }
+        // the question does not use the expectation up: the edit after it is still held to it
+        let r: Result<()> = expecting_unchanged(&body, now.wrapping_add(1), || {
+            let asked = ask_body("asked", &body, |_, _| Ok(()));
+            assert_eq!(asked, Err(Error::ChangedMeanwhile));
+            with_body("the retry", &body, |_, _| Ok(()))
+        });
+        assert_eq!((r, body.edits_now()), (Err(Error::ChangedMeanwhile), now));
+        // as expected: asked, then built
+        let r = expecting_unchanged(&body, now, || {
+            ask_body("asked", &body, |_, _| Ok(()))?;
+            blend(&body, Blend::Round, &[0], &[1.0], &[], Corners::Filled)
+        });
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(body.lock().face_list().len(), 7);
     }
 
     /// The faces of `b` without their UV trims.

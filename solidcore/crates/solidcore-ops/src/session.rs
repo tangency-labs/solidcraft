@@ -1880,6 +1880,31 @@ pub fn with_body<T: Answer>(
     body: &Body,
     f: impl FnOnce(&mut Kernel, &mut Brep) -> solidcore::Result<T>,
 ) -> Result<T> {
+    with_body_keeping(call, body, true, f)
+}
+
+/// [`with_body`] for a question about `body` whose kernel calls take `&mut Brep`: whatever `f`
+/// answers, the body is put back as it was and counts as not changed, so a blend refused after
+/// the question leaves the count a retry expects ([`crate::body::expecting_unchanged`]). A body
+/// another call changed since that count is still answered [`Error::ChangedMeanwhile`].
+///
+/// # Errors
+/// As [`with_body`].
+pub(crate) fn ask_body<T: Answer>(
+    call: &'static str,
+    body: &Body,
+    f: impl FnOnce(&mut Kernel, &mut Brep) -> solidcore::Result<T>,
+) -> Result<T> {
+    with_body_keeping(call, body, false, f)
+}
+
+/// [`with_body`], or with `keep` not set [`ask_body`].
+fn with_body_keeping<T: Answer>(
+    call: &'static str,
+    body: &Body,
+    keep: bool,
+    f: impl FnOnce(&mut Kernel, &mut Brep) -> solidcore::Result<T>,
+) -> Result<T> {
     if body.is_poisoned() {
         return Err(unfinished(call));
     }
@@ -1895,6 +1920,11 @@ pub fn with_body<T: Answer>(
         let log_before = k.blend_face_log.clone();
         let mut committed = false;
         let r = catch_unwind(AssertUnwindSafe(|| {
+            if !keep {
+                // asked of a copy: the body itself keeps its write stamps, by which a blend told
+                // that its input passed its caller's check knows it is that body still
+                return b.with_rollback_untouched(|br| f(k, br), |_| false);
+            }
             b.with_rollback(
                 |br| f(k, br),
                 |result| {

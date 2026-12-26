@@ -92,8 +92,8 @@ use solidcore::blend::pinched_wall::{
 use solidcore::blend::round_room::rounds_cross;
 use solidcore::blend::rounds_run_into::rounds_run_into;
 use solidcore::blend::seam_pieces::{
-    band_seams_asked, chain_off_short_seam_pieces, short_seam_piece_faces, swept_walls,
-    with_band_seams, with_seams_cleared, with_swept_walls, PieceLength,
+    band_seams_asked, chain_off_short_seam_pieces, seam_turns, short_seam_piece_faces, swept_walls,
+    with_band_seams, with_seam_turns, with_seams_cleared, with_swept_walls, PieceLength, SeamTurns,
 };
 use solidcore::blend::touching_faces::{plan as touching_plan, round_face, TouchingRound};
 use solidcore::error::blend::BlendFailure;
@@ -122,7 +122,7 @@ use crate::body::{
     finish, finish_under, judged_between_calls, Body, Contract, Expect, FinishJudge, Proof,
 };
 use crate::error::{reads_alike, status};
-use crate::session::{answer, measure_body, read_body, with_body};
+use crate::session::{answer, ask_body, measure_body, read_body, with_body};
 use crate::tangent::Chain;
 use crate::{Error, FitKind, Result, RoomReason, Unblendable};
 
@@ -4820,6 +4820,54 @@ fn or_with_swept_walls<T>(
     }
 }
 
+/// What `build` makes of a blend of `body`, and where it is refused with a seam moved off the
+/// chain that only the rules of solidcraft#35655 move ([`SeamTurns`]), what it makes with those
+/// seams left where they are. Two rounds at a corner of a slot may cross a face's seam between
+/// them, and be built there, where the one round over the joined pieces finds no corner. A seam
+/// is only the surface's parameterisation: both are asked for the same blend of the same shape,
+/// and each result passes the same checks. Refused both times: the first refusal, or of two size
+/// refusals the one whose largest fit is larger. A refusal without such a seam is not built
+/// again.
+fn or_with_seams_left<T>(body: &Body, build: impl Fn() -> Result<T>) -> Result<T> {
+    if seam_turns() != SeamTurns::Moved {
+        return build();
+    }
+    let edits = body.edits_now();
+    let refused = match with_seam_turns(SeamTurns::Watched(false), &build) {
+        (Err(e), SeamTurns::Watched(true))
+            if !matches!(
+                e,
+                Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+            ) =>
+        {
+            e
+        }
+        (made, _) => return made,
+    };
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    let again = || {
+        crate::attempts::run("ops.blend.seams_left", || {
+            with_seam_turns(SeamTurns::Left, &build).0
+        })
+    };
+    match crate::body::expecting_unchanged(body, edits, again) {
+        Ok(made) => Ok(made),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Err(e) => match (&refused, &e) {
+            (Error::TooLarge { size: moved, .. }, Error::TooLarge { size: left, .. })
+                if left > moved =>
+            {
+                Err(e)
+            }
+            _ => {
+                crate::session::note_back(note);
+                crate::session::failure_back(failed);
+                Err(refused)
+            }
+        },
+    }
+}
+
 /// Whether an edge at an end of one of `edges` splits a wall whose two faces each have their own
 /// part of the turn ([`swept_ruling_split`]). `false` where the question cannot be asked: asked
 /// only of a blend that has been refused, it decides whether that is built once more, and the
@@ -5462,8 +5510,9 @@ fn tight_then_looser<T>(run: impl Fn() -> Result<T>) -> Result<T> {
 /// route of [`blend_routes`] runs first as it does without the split; only where they all
 /// refuse and a session saw a round whose contact may cross a seam does the blend run again
 /// with the split as the last thing tried. Where that does not build either, the first
-/// refusal stands, and the whole of it may be tried once more at a looser tolerance
-/// ([`or_at_a_looser_tolerance`]).
+/// refusal stands. All of it once more with a seam left where it is, where the blend is refused
+/// with that seam moved ([`or_with_seams_left`]), and the whole of that may be tried once more
+/// at a looser tolerance ([`or_at_a_looser_tolerance`]).
 ///
 /// All of that runs with a cylinder's seam that lies inside the blend's band left where it is, as
 /// every release has built it. Where it is refused and there was such a seam, all of it runs once
@@ -5489,7 +5538,7 @@ fn blend_impl_in(
         )
     };
     if band_seams_asked() {
-        return or_split_at_crossings(run);
+        return or_split_at_crossings(body, run);
     }
     let stops = |e: &Error| {
         matches!(
@@ -5497,9 +5546,9 @@ fn blend_impl_in(
             Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
         )
     };
-    match with_band_seams(false, || or_split_at_crossings(run)) {
+    match with_band_seams(false, || or_split_at_crossings(body, run)) {
         (Err(refused), true) if !stops(&refused) => {
-            match with_band_seams(true, || or_split_at_crossings(run)).0 {
+            match with_band_seams(true, || or_split_at_crossings(body, run)).0 {
                 Err(e) if !stops(&e) => Err(larger_fit(refused, e)),
                 made => made,
             }
@@ -5509,30 +5558,35 @@ fn blend_impl_in(
 }
 
 /// What `run` ([`blend_routes`]) makes, and where it is refused and a session saw a round whose
-/// contact may cross a seam, what it makes with the split ([`blend_impl_in`]); the whole of it
-/// perhaps once more at a looser tolerance ([`or_at_a_looser_tolerance`]).
-fn or_split_at_crossings(run: impl Fn() -> Result<Blended>) -> Result<Blended> {
+/// contact may cross a seam, what it makes with the split ([`blend_impl_in`]); all of it perhaps
+/// once more with a seam left where it is ([`or_with_seams_left`]), and the whole of that at a
+/// looser tolerance ([`or_at_a_looser_tolerance`]).
+fn or_split_at_crossings(body: &Body, run: impl Fn() -> Result<Blended>) -> Result<Blended> {
     or_at_a_looser_tolerance(|| {
         if seam_split() != SeamSplit::Off {
             return run();
         }
-        match with_seam_split(SeamSplit::Watching(false), &run) {
-            (Err(refused), SeamSplit::Watching(true))
-                if !matches!(
-                    refused,
-                    Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
-                ) =>
-            {
-                match with_seam_split(SeamSplit::Armed, &run).0 {
-                    Ok(made) => Ok(made),
-                    Err(
-                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
-                    ) => Err(e),
-                    Err(_) => Err(refused),
+        or_with_seams_left(body, || {
+            match with_seam_split(SeamSplit::Watching(false), &run) {
+                (Err(refused), SeamSplit::Watching(true))
+                    if !matches!(
+                        refused,
+                        Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+                    ) =>
+                {
+                    match with_seam_split(SeamSplit::Armed, &run).0 {
+                        Ok(made) => Ok(made),
+                        Err(
+                            e @ (Error::Cancelled
+                            | Error::OutOfFuel { .. }
+                            | Error::ChangedMeanwhile),
+                        ) => Err(e),
+                        Err(_) => Err(refused),
+                    }
                 }
+                (made, _) => made,
             }
-            (made, _) => made,
-        }
+        })
     })
 }
 
@@ -6976,7 +7030,7 @@ fn crossing_in_turns(
     // (#19967) a chamfer's tangent chain is one turn: an edge of it alone cannot end its
     // chamfer where the chain runs on
     let chain_of = if kind == Blend::Chamfer {
-        with_body("blend_in_turns", body, |k, b| {
+        ask_body("blend_in_turns", body, |k, b| {
             let native = b.edge_list().to_vec();
             let at: Option<Vec<EdgeId>> = places.iter().map(|&p| native.get(p).copied()).collect();
             let Some(at) = at else {
@@ -7750,7 +7804,7 @@ fn native_places(
     order: Option<&crate::Order>,
     edges: &[usize],
 ) -> Result<Option<Vec<usize>>> {
-    with_body("blend_in_turns", body, |_, b| {
+    ask_body("blend_in_turns", body, |_, b| {
         let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
         let native = b.edge_list();
         let places: Option<Vec<usize>> = edges
@@ -7915,7 +7969,7 @@ fn sides_turned_over_in_turns(
     };
     // each edge's first face, as the one-step chamfer takes it ([`first_faces`]), by its place
     // in the body's native face list (a copy keeps it)
-    let faces = with_body("chamfer_sides_turns", body, |k, b| {
+    let faces = ask_body("chamfer_sides_turns", body, |k, b| {
         let native = b.edge_list().to_vec();
         let picked: Option<Vec<EdgeId>> = places.iter().map(|&p| native.get(p).copied()).collect();
         let Some(picked) = picked else {
@@ -8525,7 +8579,7 @@ fn full_round_in_turns(
     if each.iter().any(|&r| r != radius) {
         return Ok(None);
     }
-    let shorts = with_body("full_round_in_turns", body, |k, b| {
+    let shorts = ask_body("full_round_in_turns", body, |k, b| {
         let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
         let Ok(picked) = each_once(&edge_order, edges) else {
             return Ok(Ok::<_, Error>(None));
@@ -13089,9 +13143,11 @@ fn chamfer_sides_impl_in(
     in_turn: InTurn,
 ) -> Result<()> {
     let once = || {
-        chamfer_sides_once(
-            body, order, edges, along, distance, second, contract, in_turn,
-        )
+        or_with_seams_left(body, || {
+            chamfer_sides_once(
+                body, order, edges, along, distance, second, contract, in_turn,
+            )
+        })
     };
     match in_turn {
         InTurn::No => held_or_one_offset(body, once, || {

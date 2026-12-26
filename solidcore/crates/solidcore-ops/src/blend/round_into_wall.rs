@@ -78,7 +78,7 @@ use super::{
     blend_expect, blend_impl_in, done, edge_point, Blend, BlendOptions, Corners, InTurn, SplitEnds,
 };
 use crate::body::Expect;
-use crate::session::with_body;
+use crate::session::{ask_body, with_body};
 use crate::sweep::Curve;
 use crate::{Body, BooleanOp, Error, Result, RoomReason};
 
@@ -757,7 +757,7 @@ pub(super) fn separate_square_runs(
     edges: &[usize],
     size: f64,
 ) -> Result<Option<Vec<usize>>> {
-    with_body("separate_square_runs", body, |k, b| {
+    ask_body("separate_square_runs", body, |k, b| {
         let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
         let mut picked = Vec::with_capacity(edges.len());
         for &i in edges {

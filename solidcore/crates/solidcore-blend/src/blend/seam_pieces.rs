@@ -337,21 +337,28 @@ pub fn chain_off_short_seam_pieces(
         let Some(surface) = b.face(f)?.surface.clone() else {
             continue;
         };
+        // a turn before may have joined pieces of the chain on this face, its old seam's
+        // pieces now one edge: the gap is read from the chain's edges still on `b` (a bored
+        // ball's rim, split by the bore's seam and the ball's: once the bore's seam is turned
+        // its two pieces are one edge, and the ball's face was read with the gone piece, "edge
+        // not found"; a turned cup's outer and inner wall, solidcraft#35655)
+        let present: Vec<EdgeId> = live
+            .iter()
+            .copied()
+            .filter(|&e| b.edge(e).is_ok())
+            .collect();
         let turned = if matches!(surface.kind(), SurfaceKind::Cone(_) | SurfaceKind::Torus(_)) {
-            turned_about_axis(k, b, f, &live)?
+            // where such seams are left, the gone piece is read too: the turn fails, and with it
+            // all of them, and the caller blends the body as it is
+            let read = if present.len() == live.len() || turns_seam() {
+                &present
+            } else {
+                &live
+            };
+            turned_about_axis(k, b, f, read)?
         } else if matches!(surface.kind(), SurfaceKind::Sphere(_)) {
-            ball_turned_mid_chain(k, b, f, &live)?
+            ball_turned_mid_chain(k, b, f, &present)?
         } else {
-            // a turn before may have joined pieces of the chain on this face, its old seam's
-            // pieces now one edge: the gap is read from the chain's edges still on `b` (a bored
-            // ball's rim, split by the bore's seam and the ball's: once the bore's seam is
-            // turned its two pieces are one edge, and the ball's face was read with the gone
-            // piece, "edge not found")
-            let present: Vec<EdgeId> = live
-                .iter()
-                .copied()
-                .filter(|&e| b.edge(e).is_ok())
-                .collect();
             spline_seam_in_gap(k, b, f, &present)?
         };
         let Some(turned) = turned else {
@@ -875,6 +882,7 @@ fn pieces(
                             &seam_faces,
                             reach,
                         )?)
+                    || within_seam_end_reach(k, b, [e, n], at, edges, reach)?
             };
             if !short {
                 continue;
@@ -1786,7 +1794,7 @@ fn wrapping_split(k: &Kernel, b: &mut Brep, x: EdgeId) -> Result<Option<SeamSpli
     let mut boundary = crate::topology::face::p4::edges(b, f, None, false, None)?;
     boundary.extend(crate::topology::face::p4::edges(b, g, None, false, None)?);
     boundary.retain(|&e| e != x);
-    if let Some((_, middle)) = analytic_seam_in_gap(k, b, f, &boundary, b.tolerance())? {
+    if let Some((_, middle, _)) = analytic_seam_in_gap(k, b, f, &boundary, b.tolerance())? {
         let SurfaceKind::Cone(cone) = split.was.kind() else {
             return Ok(None);
         };
@@ -1851,6 +1859,59 @@ pub fn with_swept_walls<T>(f: impl FnOnce() -> T) -> T {
     }
     let _restore = Restore(SWEPT_WALLS.with(|c| c.replace(true)));
     f()
+}
+
+/// What is done with the seams that only the rules of solidcraft#35655 move off a chain, per
+/// thread: one whose own edge runs acutely beside a piece of the chain at its vertex
+/// ([`within_seam_end_reach`]), and a cone's or a torus's where a turn before joined pieces of
+/// the chain on it ([`chain_off_short_seam_pieces`]; without that rule the turn fails there).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeamTurns {
+    /// They are moved.
+    Moved,
+    /// As [`SeamTurns::Moved`]; `true` once one was.
+    Watched(bool),
+    /// They stay where they are.
+    Left,
+}
+
+std::thread_local! {
+    /// This thread's [`SeamTurns`] ([`with_seam_turns`]).
+    static SEAM_TURNS: std::cell::Cell<SeamTurns> =
+        const { std::cell::Cell::new(SeamTurns::Moved) };
+}
+
+/// This thread's [`SeamTurns`].
+#[must_use]
+pub fn seam_turns() -> SeamTurns {
+    SEAM_TURNS.with(std::cell::Cell::get)
+}
+
+/// Whether a seam that only the rules of [`SeamTurns`] move is moved, noting it where they are
+/// watched.
+fn turns_seam() -> bool {
+    match seam_turns() {
+        SeamTurns::Left => return false,
+        SeamTurns::Watched(_) => SEAM_TURNS.with(|c| c.set(SeamTurns::Watched(true))),
+        SeamTurns::Moved => {}
+    }
+    true
+}
+
+/// `f` with this thread's [`SeamTurns`] `how`, put back as it was afterwards, and what `f`
+/// left it.
+pub fn with_seam_turns<T>(how: SeamTurns, f: impl FnOnce() -> T) -> (T, SeamTurns) {
+    struct Restore(SeamTurns);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            SEAM_TURNS.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(SEAM_TURNS.with(|c| c.replace(how)));
+    let made = f();
+    let left = seam_turns();
+    (made, left)
 }
 
 std::thread_local! {
@@ -2201,6 +2262,36 @@ fn within_corner_reach(
     no_longer_than(k, b, piece, reach * factor)
 }
 
+/// Whether one of the two `pieces` of the chain `edges` at the seam's vertex `at` is proved no
+/// longer than the blend reaches along it from there: [`within_corner_reach`] with the factor of
+/// the seam's own edge running acutely beside the piece (a revolved face's generator meeting the
+/// chain where it crosses the seam), counted as a side edge at the far end is
+/// (solidcraft#35655). Asked last, of a chain no other rule finds short there, so that
+/// [`with_seam_turns`] learns of the seams this rule alone moves. Under
+/// [`SeamTurns::Left`], `false`.
+///
+/// # Errors
+/// Those of [`within_corner_reach`].
+fn within_seam_end_reach(
+    k: &Kernel,
+    b: &Brep,
+    pieces: [EdgeId; 2],
+    at: VertexId,
+    edges: &[EdgeId],
+    reach: f64,
+) -> Result<bool> {
+    if seam_turns() == SeamTurns::Left {
+        return Ok(false);
+    }
+    for piece in pieces {
+        let factor = corner_reach_factor(k, b, piece, at, edges, k.tolerances.ang_tol_deg)?;
+        if no_longer_than(k, b, piece, reach * factor)? {
+            return Ok(turns_seam());
+        }
+    }
+    Ok(false)
+}
+
 /// How far, in sizes, a blend reaches along edge `e` of the chain `edges` from its end `v`: the
 /// most, at least 1, over each other edge X at `v` that shares a face with `e`:
 /// - for another edge X of the chain (a corner of the chain), cot(a / 2), where a is the angle at
@@ -2342,7 +2433,9 @@ fn ball_turned_mid_chain(
 /// The surface of face `f`, a cone or a torus, turned about its axis so that its seam
 /// is in the middle of the widest gap the chain's arcs on `f` leave about the axis
 /// ([`analytic_seam_in_gap`], the arcs as its boundary, each there and back; closed edges left
-/// out). `None` where the chain has no arc on `f` that is not closed, or its arcs leave no gap.
+/// out). `None` where the chain has no arc on `f` that is not closed, or its arcs leave no gap,
+/// or the gap they leave is no wider than twice the kernel's angle tolerance (no seam in it is
+/// off the arcs): the seam stays where it is.
 fn turned_about_axis(k: &Kernel, b: &Brep, f: FaceId, edges: &[EdgeId]) -> Result<Option<Surface>> {
     let mut arcs = Vec::new();
     for &e in edges {
@@ -2353,7 +2446,13 @@ fn turned_about_axis(k: &Kernel, b: &Brep, f: FaceId, edges: &[EdgeId]) -> Resul
     if arcs.is_empty() {
         return Ok(None);
     }
-    if let Some((turned, _)) = analytic_seam_in_gap(k, b, f, &arcs, b.tolerance())? {
+    if let Some((turned, _, width)) = analytic_seam_in_gap(k, b, f, &arcs, b.tolerance())? {
+        // arcs that go all the way round and meet end to end leave a gap of no width at a
+        // vertex they meet at (the rounding of their windows): a seam turned into it would
+        // run through that vertex, within the angle tolerance of the arcs on both sides
+        if width <= 2.0 * k.tolerances.ang_tol_deg {
+            return Ok(None);
+        }
         return Ok(Some(turned));
     }
     let Some(surface) = b.face(f)?.surface.clone() else {
