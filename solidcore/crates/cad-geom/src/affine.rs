@@ -233,6 +233,50 @@ pub fn direction_cosine(a: [f64; 3], b: [f64; 3]) -> Option<f64> {
     vector::direction_cosine(a, b, 1e-9)
 }
 
+/// The unit meridian generator of a cone with `axis` and `half_angle` on the side `way` (when
+/// `way` is square to `axis` within `square_tol`), together with the unit normal to the plane of
+/// that meridian and the axis (`meridian × axis`). `None` when the cone angle is outside
+/// `(1e-9, π/2 - 1e-9)`, either vector is zero/non-finite, or `way` is not square to `axis`.
+#[must_use]
+pub fn cone_meridian(
+    axis: [f64; 3],
+    half_angle: f64,
+    way: [f64; 3],
+    square_tol: f64,
+) -> Option<([f64; 3], [f64; 3])> {
+    if !(half_angle.is_finite()
+        && half_angle > 1e-9
+        && half_angle < std::f64::consts::FRAC_PI_2 - 1e-9
+        && square_tol.is_finite()
+        && square_tol >= 0.0)
+    {
+        return None;
+    }
+    let axis = directed_unit(axis)?;
+    let way = directed_unit(way)?;
+    if vector::dot(axis, way).abs() > square_tol {
+        return None;
+    }
+    let (sin, cos) = crate::det::sin_cos(half_angle);
+    let meridian = vector::add(vector::scaled(axis, cos), vector::scaled(way, sin));
+    let normal = directed_unit(vector::cross(meridian, axis))?;
+    Some((meridian, normal))
+}
+
+/// An upper bound on the distance from `origin` to every point in the axis-aligned box `[min, max]`:
+/// distance from `origin` to the box centre plus half the box diagonal. `None` if non-finite or
+/// non-positive.
+#[must_use]
+pub fn bounds_reach(origin: [f64; 3], min: [f64; 3], max: [f64; 3]) -> Option<f64> {
+    if !(finite3(origin) && finite3(min) && finite3(max)) {
+        return None;
+    }
+    let size = vector::sub(max, min);
+    let center = vector::add(min, vector::scaled(size, 0.5));
+    let reach = vector::length(vector::sub(origin, center)) + vector::length(size) * 0.5;
+    (reach.is_finite() && reach > 0.0).then_some(reach)
+}
+
 /// Lines within this angle (radians) of each other, either way along, are one direction: a
 /// hundredth of a degree. An app comparing edges that run parallel passes it to
 /// [`directions_parallel`].
@@ -725,6 +769,84 @@ fn turn_axes([w, x, y, z]: [f64; 4]) -> [[f64; 3]; 3] {
     ]
 }
 
+/// The squared length of the allowed part of a unit turn at or below which [`match_frames`]
+/// refuses. Below 1e-6 in length, what is left of the turn is noise of the picked faces.
+const MIN_ALLOWED_TURN_SQ: f64 = 1.0e-12;
+
+/// A rigid placement between two right-handed frames, limited to selected
+/// translations and turns in the initial source axes. The first three entries
+/// enable travel, the last three enable components of the rotation axis.
+/// With `same_z` false the frames meet face to face, keeping X aligned.
+/// `angle` adds a turn about the original target Z before applying the limits.
+///
+/// # Errors
+/// Invalid frames, non-finite motion, or a half turn whose axis is entirely
+/// locked, or so nearly that at most 1e-6 of the unit turn is left. In that
+/// case no closest allowed turn stands out from the noise of the frames.
+pub fn match_frames(
+    from: &Matrix,
+    to: &Matrix,
+    same_z: bool,
+    angle: f64,
+    enabled: [bool; 6],
+) -> Result<Matrix, Refused> {
+    let [x, y, z, p] = rows(from);
+    let [u, v, w, q] = rows(to);
+    if !crate::frame::proper_axes([x, y, z], 1e-10)
+        || !crate::frame::proper_axes([u, v, w], 1e-10)
+        || !angle.is_finite()
+        || !enabled.contains(&true)
+    {
+        return Err(Refused);
+    }
+    let [tx, ty, tz, rx, ry, rz] = enabled;
+    let offset = vector::sub(q, p);
+    let mut travel = [0.0; 3];
+    for (basis, keep) in [(x, tx), (y, ty), (z, tz)] {
+        if keep {
+            travel = vector::add(travel, vector::scaled(basis, vector::dot(offset, basis)));
+        }
+    }
+    if !(rx || ry || rz) {
+        return translation(travel);
+    }
+
+    // Work in the source basis with its pivot at zero. Conjugate the allowed
+    // turn back to world coordinates only once, after all restrictions.
+    let origin = [0.0; 3];
+    let basis = about(origin, x, y, z);
+    let back = about(
+        origin,
+        [x[0], y[0], z[0]],
+        [x[1], y[1], z[1]],
+        [x[2], y[2], z[2]],
+    );
+    let side = if same_z { 1.0 } else { -1.0 };
+    let target = about(origin, u, vector::scaled(v, side), vector::scaled(w, side));
+    let extra = rotation(origin, w, angle).map_err(|_| Refused)?;
+    let target = concat(&target, &extra);
+    let turn = if rx && ry && rz {
+        concat(&back, &target)
+    } else {
+        // Among unit quaternions with locked coordinates zero, the normalised
+        // projection maximises |dot| with the requested turn (Cauchy-Schwarz).
+        // This minimises angular error without choosing an Euler order.
+        let mut allowed = turn_of(&concat(&target, &back));
+        for (c, keep) in allowed.iter_mut().skip(1).zip([rx, ry, rz]) {
+            if !keep {
+                *c = 0.0;
+            }
+        }
+        if quat_dot(allowed, allowed) <= MIN_ALLOWED_TURN_SQ {
+            return Err(Refused);
+        }
+        let [a, b, c] = turn_axes(quat_unit(allowed));
+        concat(&concat(&back, &about(origin, a, b, c)), &basis)
+    };
+    let [a, b, c, _] = rows(&turn);
+    then(&about(p, a, b, c), &translation(travel)?)
+}
+
 /// The part of the way from the rigid map `from` to the rigid map `to` that an eased move shows
 /// at `t` (0 to 1 of its time), eased out (`1 - (1 - t)^3`): the turn by the shortest arc, and
 /// `centre` (the moved bodies' middle) along a straight line. At `t >= 1`, `to` itself; before 0,
@@ -822,6 +944,72 @@ mod eased_pose_tests {
     }
 
     #[test]
+    fn frame_match_projects_about_the_source_not_the_world_origin() {
+        let source = translation_of([9., -3., 2.]);
+        let mut target = quarter_turn_about_z();
+        target[3] = [70., 15., -3., 1.];
+        let turn = match_frames(
+            &source,
+            &target,
+            true,
+            0.,
+            [false, false, false, false, false, true],
+        )
+        .unwrap();
+        let image = apply_point(&turn, [10., -3., 2.]);
+        assert!(vector::length_squared(vector::sub(image, [9., -2., 2.])) < 1e-22);
+
+        // A face-to-face match needs a half turn about X. Only Z is available.
+        assert!(
+            match_frames(
+                &source,
+                &source,
+                false,
+                0.,
+                [false, false, false, false, false, true]
+            )
+            .is_err()
+        );
+        assert!(match_frames(&source, &source, true, f64::NAN, [true; 6]).is_err());
+        let aligned = match_frames(
+            &source,
+            &target,
+            false,
+            -std::f64::consts::FRAC_PI_2,
+            [true; 6],
+        )
+        .unwrap();
+        let image = apply_point(&aligned, [10., -2., 3.]);
+        assert!(vector::length_squared(vector::sub(image, [71., 14., -4.])) < 1e-22);
+    }
+
+    #[test]
+    fn frame_match_refuses_a_turn_left_over_from_a_tiny_lean() {
+        let source = translation_of([9., -3., 2.]);
+        let only_z = [false, false, false, false, false, true];
+        for (lean_x, lean_y) in [(1e-9, 1e-9), (1e-9, 0.), (0., 1e-9)] {
+            let z = vector::unit([lean_x, lean_y, 1.]).unwrap();
+            let x = vector::unit(vector::cross([0., 1., 0.], z)).unwrap();
+            let mut target = about([0.; 3], x, vector::cross(z, x), z);
+            target[3] = [70., 15., -3., 1.];
+
+            // Face to face needs a half turn about X; Z gets only what the lean leaves over.
+            assert!(
+                match_frames(&source, &target, false, 0., only_z).is_err(),
+                "{lean_x} {lean_y}"
+            );
+            // The same way round, the lean is just a tiny turn and the part stays in place.
+            let kept = match_frames(&source, &target, true, 0., only_z).unwrap();
+            let point = [10., -2., 3.];
+            let image = apply_point(&kept, point);
+            assert!(
+                vector::length_squared(vector::sub(image, point)) < 1e-16,
+                "{lean_x} {lean_y}: {image:?}"
+            );
+        }
+    }
+
+    #[test]
     fn the_ends_are_the_two_poses() {
         let to = quarter_turn_about_z();
         assert_eq!(eased_pose(&IDENTITY, &to, [1.0, 2.0, 3.0], 1.0), to);
@@ -887,5 +1075,39 @@ mod turned_about_axis_tests {
             turned_about_axis(&place, &turned, on, dir, 20.0, 1e-9),
             "{turned:?}"
         );
+    }
+
+    #[test]
+    fn cone_meridian_and_bounds_reach() {
+        let (meridian, normal) = cone_meridian(
+            [0.0, 0.0, -1.0],
+            std::f64::consts::FRAC_PI_4,
+            [1.0, 0.0, 0.0],
+            1e-9,
+        )
+        .unwrap();
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        assert!(
+            (meridian[0] - s).abs() < 1e-12
+                && meridian[1].abs() < 1e-12
+                && (meridian[2] + s).abs() < 1e-12
+        );
+        assert!(
+            normal[0].abs() < 1e-12
+                && (normal[1].abs() - 1.0).abs() < 1e-12
+                && normal[2].abs() < 1e-12
+        );
+        assert!(
+            cone_meridian(
+                [0.0, 0.0, 1.0],
+                std::f64::consts::FRAC_PI_4,
+                [0.0, 0.0, 1.0],
+                1e-9
+            )
+            .is_none()
+        );
+        assert!(cone_meridian([0.0, 0.0, 1.0], 0.0, [1.0, 0.0, 0.0], 1e-9).is_none());
+        let reach = bounds_reach([0.0; 3], [0.0; 3], [3.0, 4.0, 0.0]).unwrap();
+        assert!((reach - 5.0).abs() < 1e-12);
     }
 }
