@@ -1,11 +1,12 @@
-//! Offset Face on a plate's side where a boss's foot round runs over the plate's rounded corner
-//! beside that side (#39443).
+//! Offset Face on a plate's side where a boss's foot round (#39443) or foot chamfer (#41009) runs
+//! over the plate's rounded corner beside that side.
 
 use super::*;
 use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
-/// A boss of radius `b` and height `h` at (`x`, `y`) with a foot round of radius `f`.
+/// A boss of radius `b` and height `h` at (`x`, `y`) with a foot round of radius `f`, or a foot
+/// `chamfer` of that size.
 #[derive(Clone, Copy)]
 struct Boss {
     b: f64,
@@ -13,6 +14,7 @@ struct Boss {
     f: f64,
     x: f64,
     y: f64,
+    chamfer: bool,
 }
 
 /// The plate from `-l / 2` in x, `w` wide about y 0 and `t` thick, its corners rounded `c`, with
@@ -34,14 +36,19 @@ impl Plate<'_> {
         for o in self.bosses {
             let boss = json!({"base": [o.x, o.y, self.t - 1.0], "radius": o.b, "height": o.h + 1.0, "operation": "join", "targets": ["P"]});
             run(&mut s, "solid.cylinder", boss);
-            run(&mut s, "solid.fillet", json!({"body": "P", "radius": o.f, "edges": [[o.x - o.b, o.y, self.t]]}));
+            let foot = json!([[o.x - o.b, o.y, self.t]]);
+            if o.chamfer {
+                run(&mut s, "solid.chamfer", json!({"body": "P", "distance": o.f, "edges": foot}));
+            } else {
+                run(&mut s, "solid.fillet", json!({"body": "P", "radius": o.f, "edges": foot}));
+            }
         }
         s
     }
 
     /// The volume with the +x side moved out by `d`: the plate, the bosses and their foot rounds.
-    /// A foot round is `f (1 - cos a)` high at `b + f (1 - sin a)` from the boss's axis, over the
-    /// part of the circle there that lies on the plate. The circle of radius `r` about the axis,
+    /// A foot round is `f (1 - cos a)` high at `b + f (1 - sin a)` from the boss's axis, a chamfer
+    /// `f (1 - u)` at `b + f u`, over the part of the circle there that lies on the plate. The circle of radius `r` about the axis,
     /// `s` from the corner's, leaves the corner's circle where the cosine of its angle from the
     /// line through both is `(c^2 - s^2 - r^2) / (2 s r)`.
     fn volume(&self, d: f64) -> f64 {
@@ -54,10 +61,15 @@ impl Plate<'_> {
             let step = PI / 2.0 / f64::from(n);
             for i in 0..n {
                 let a = (f64::from(i) + 0.5) * step;
-                let r = o.b + o.f * (1.0 - a.det_sin());
+                let u = a / (PI / 2.0);
+                let (r, high, wide) = if o.chamfer {
+                    (o.b + o.f * u, o.f * (1.0 - u), o.f / f64::from(n))
+                } else {
+                    (o.b + o.f * (1.0 - a.det_sin()), o.f * (1.0 - a.det_cos()), o.f * a.det_cos() * step)
+                };
                 let cos = (self.c * self.c - s * s - r * r) / (2.0 * s * r);
                 let off = if cos < 1.0 { cos.max(-1.0).det_acos() } else { 0.0 };
-                v += o.f * (1.0 - a.det_cos()) * r * 2.0 * (PI - off) * o.f * a.det_cos() * step;
+                v += high * r * 2.0 * (PI - off) * wide;
             }
         }
         v
@@ -89,11 +101,11 @@ fn names(s: &mut Session) -> Vec<String> {
 /// without the corner: 5739.517 for the 5716.155 it is by -0.578.
 #[test]
 fn a_side_moves_beside_a_foot_round_that_runs_over_its_corner() {
-    let boss = Boss { b: 5.77, h: 11.63, f: 1.208, x: 20.453, y: 19.777 };
+    let boss = Boss { b: 5.77, h: 11.63, f: 1.208, x: 20.453, y: 19.777, chamfer: false };
     let plate = Plate { l: 55.4, w: 53.7, t: 6.74, c: 8.01, bosses: &[boss] };
     plate.moves(0.263);
     plate.moves(1.5);
-    let boss = Boss { b: 4.53, h: 8.0, f: 0.508, x: 9.099, y: 12.545 };
+    let boss = Boss { b: 4.53, h: 8.0, f: 0.508, x: 9.099, y: 12.545, chamfer: false };
     let plate = Plate { l: 35.0, w: 36.44, t: 4.54, c: 11.28, bosses: &[boss] };
     plate.moves(-0.578);
     plate.moves(0.4);
@@ -102,11 +114,44 @@ fn a_side_moves_beside_a_foot_round_that_runs_over_its_corner() {
 /// A boss at each end of the side: the two corners come off one after the other.
 #[test]
 fn a_side_moves_between_two_foot_rounds_that_run_over_its_corners() {
-    let boss = Boss { b: 3.443, h: 8.0, f: 1.374, x: 19.862, y: 18.193 };
+    let boss = Boss { b: 3.443, h: 8.0, f: 1.374, x: 19.862, y: 18.193, chamfer: false };
     let bosses = [boss, Boss { y: -18.193, ..boss }];
     let plate = Plate { l: 52.47, w: 48.49, t: 7.67, c: 9.92, bosses: &bosses };
     plate.moves(-1.248);
     plate.moves(0.8);
+}
+
+/// #41009: a foot chamfer that runs over the corner is cut by the corner's wall. With the side moved
+/// it hung over the corner whole: 12684.014 for the first plate's 12681.516, 9942.057 for the
+/// second's 9932.133 and 6259.935 for the third's 6259.427.
+#[test]
+fn a_side_moves_beside_a_foot_chamfer_that_runs_over_its_corner() {
+    for (l, w, t, c, b, f, d, x, y) in [
+        (46.52, 38.41, 6.88, 10.63, 6.754, 0.957, -0.412, 14.915, 11.247),
+        (38.83, 52.52, 4.95, 10.52, 3.797, 0.407, -0.218, 14.559, 18.839),
+        (38.07, 33.13, 4.73, 9.86, 4.982, 1.255, 0.245, 11.873, 10.018),
+    ] {
+        let boss = Boss { b, h: 8.0, f, x, y, chamfer: true };
+        Plate { l, w, t, c, bosses: &[boss] }.moves(d);
+    }
+}
+
+/// #41009: a foot round that runs over the moved side itself, and two feet of which the rounds meet
+/// the same side, can't be moved yet. The corners stayed behind with nothing said, 21946.779 for
+/// 21886.396 in the first and 11284.415 for 11269.100 in the second. Refused, the part as it was.
+#[test]
+fn a_side_that_would_leave_its_corner_behind_is_refused() {
+    let round = |b, f, x, y| Boss { b, h: 8.0, f, x, y, chamfer: false };
+    let one = [round(7.822, 1.318, 13.404, 20.071)];
+    let two = [round(7.449, 0.453, 16.21, 5.714), round(7.449, 0.453, 16.21, -5.714)];
+    for (l, w, t, c, d, bosses) in [(44.86, 59.35, 8.08, 9.67, -1.11, &one[..]), (49.14, 30.59, 6.29, 11.99, -0.111, &two[..])] {
+        let plate = Plate { l, w, t, c, bosses };
+        let mut s = plate.made();
+        let before = volume(&mut s);
+        let moved = s.execute("solid.offset_face", &json!({"body": "P", "faces": [[l / 2.0, 0, t / 2.0]], "distance": d}));
+        assert!(moved.is_err(), "{moved:?}: {}", volume(&mut s));
+        assert!(rel(volume(&mut s), before) < 1e-9);
+    }
 }
 
 /// The issue's first plate made at its moved size: the foot round runs over the corner by 0.09 and
@@ -115,7 +160,7 @@ fn a_side_moves_between_two_foot_rounds_that_run_over_its_corners() {
 #[test]
 fn a_foot_round_builds_that_only_just_runs_over_a_corner() {
     for d in [0.15, 0.28] {
-        let boss = Boss { b: 5.77, h: 11.63, f: 1.208, x: 20.453 - d / 2.0, y: 19.777 };
+        let boss = Boss { b: 5.77, h: 11.63, f: 1.208, x: 20.453 - d / 2.0, y: 19.777, chamfer: false };
         let plate = Plate { l: 55.4 + d, w: 53.7, t: 6.74, c: 8.01, bosses: &[boss] };
         let got = volume(&mut plate.made());
         assert!(rel(got, plate.volume(0.0)) < 1e-7, "{d}: {got}, want {}", plate.volume(0.0));
@@ -185,7 +230,7 @@ fn a_side_moved_wrong_by_0_73_0_opens_as_saved_and_is_right_when_rebuilt() {
     run(&mut s, "edit.undo", json!({}));
 
     let (l, w, t, c) = (42.6601, 39.4378, 4.4753, 11.3934);
-    let boss = Boss { b: 5.409, h: 7.7191, f: 1.5729, x: 34.0127 - l / 2.0, y: 32.5423 - w / 2.0 };
+    let boss = Boss { b: 5.409, h: 7.7191, f: 1.5729, x: 34.0127 - l / 2.0, y: 32.5423 - w / 2.0, chamfer: false };
     let bosses = [boss, Boss { y: -boss.y, ..boss }];
     // Only the corners on the moved side are rounded, and a hole goes through.
     let want = Plate { l, w, t, c, bosses: &bosses }.volume(-0.3353) + (2.0 - PI / 2.0) * c * c * t - PI * 2.9718 * 2.9718 * t;
@@ -194,4 +239,30 @@ fn a_side_moved_wrong_by_0_73_0_opens_as_saved_and_is_right_when_rebuilt() {
     assert!((same - peg).abs() < 1e-9, "{same}");
     assert!(at.iter().flatten().zip(there.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-9), "{there:?}, saved {at:?}");
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}
+
+/// #41009: two designs saved by 0.72.1 with the wrong body open as saved. The rebuild says what
+/// changed, and Undo shows it: the first with its side moved right, the second, which is refused
+/// now, with the side where it was.
+#[test]
+fn moves_saved_wrong_by_0_72_1_open_as_saved_and_say_what_changed() {
+    let foot = |b, f, x, y, chamfer| Boss { b, h: 8.0, f, x, y, chamfer };
+    let one = [foot(6.754, 0.957, 14.915, 11.247, true)];
+    let two = [foot(7.449, 0.453, 16.21, 5.714, false), foot(7.449, 0.453, 16.21, -5.714, false)];
+    let moved = Plate { l: 46.52, w: 38.41, t: 6.88, c: 10.63, bosses: &one }.volume(-0.412);
+    let unmoved = volume(&mut Plate { l: 49.14, w: 30.59, t: 6.29, c: 11.99, bosses: &two }.made());
+    for (file, saved, says, rebuilt) in [
+        ("plate-side-by-a-foot-chamfer-0.72.1.sc", 12_684.013_768, "came out differently", moved),
+        ("plate-side-by-two-feet-refused-0.72.1.sc", 11_284.415_251, "can't be rebuilt in this version", unmoved),
+    ] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        assert!((volume(&mut s) - saved).abs() < 1e-5, "{file}: {}", volume(&mut s));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains(says) && said.contains("Undo"), "{file}: {said}");
+        assert!((volume(&mut s) - saved).abs() < 1e-5, "{file}, kept as saved: {}", volume(&mut s));
+        run(&mut s, "edit.undo", json!({}));
+        assert!(rel(volume(&mut s), rebuilt) < 1e-7, "{file}: {} for {rebuilt}", volume(&mut s));
+    }
 }
