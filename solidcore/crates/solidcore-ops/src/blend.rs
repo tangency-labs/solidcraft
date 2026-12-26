@@ -4137,7 +4137,8 @@ fn joining_wall_bosses(
             ..options
         })
     };
-    if kind != Blend::Round || options.wall_boss != WallBoss::JoinedOrLoose {
+    if kind != Blend::Round || options.wall_boss != WallBoss::JoinedOrLoose || options.paired_riser
+    {
         return run(options);
     }
     match boss_on_a_taken_wall_in(body, order, edges, sizes) {

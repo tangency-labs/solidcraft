@@ -3114,7 +3114,7 @@ fn a_boss_cut_loose_that_the_inside_round_runs_into_is_refused() {
         .execute("solid.fillet", &json!({"body": "P", "edges": [[0.31, 11.6613, 12.9441], [0.31, 11.6613, 10]], "radius": 3.3236}))
         .expect_err("the boss and the inside round share material")
         .to_string();
-    assert!(refused.contains("would remove the boss inside its band"), "{refused}");
+    assert!(refused.contains("would cut the boss at ("), "{refused}");
     assert!((volume(&mut s) - before).abs() < 1e-9, "the part stays as it was");
 }
 

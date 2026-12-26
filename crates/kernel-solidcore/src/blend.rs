@@ -373,7 +373,7 @@ pub(crate) fn fillet_turning(body: &Body, edges: &[Vec3], radius: f64, turn: Fil
 /// Several edges with a boss on a wall that a round takes whole ([`takes_a_wall_with_a_boss`]):
 /// all of that with the boss joined to the round, and where it is refused, with the boss left loose.
 /// A boss left loose that runs into the round at the wall's foot ([`runs_into_a_loose_piece`]) is
-/// refused: that material would be there twice.
+/// refused as too large: that material would be there twice.
 pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
     let _span = solidcraft_profile::span("kernel", "fillet");
     body.require_brep("fillet")?;
@@ -386,7 +386,9 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
             Err(_) if !cancelled() => {
                 let (made, gone) = with(solidcore_ops::WallBoss::Loose)?;
                 match runs_into_a_loose_piece(body, &made)? {
-                    Some(at) => Err(feature_lost((solidcore_ops::BandFeatureKind::Boss, at))),
+                    Some([x, y, z]) => Err(too_large(&format!(
+                        "the rounds would cut the boss at ({x:.3}, {y:.3}, {z:.3}) loose and then run into it: round it smaller, or make the boss after the round"
+                    ))),
                     None => Ok((made, gone)),
                 }
             }
