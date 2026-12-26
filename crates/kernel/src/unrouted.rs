@@ -34,6 +34,12 @@ pub fn loft_blend(sections: &[Vec<Frame>], orders: [Continuity; 2], crown: [f64;
     solidcraft_kernel_solidcore::loft_blend(sections, orders, crown, samples)
 }
 
+/// [`solidcraft_kernel_solidcore::loft_blend_strips`], marking the Loft operation's family used.
+pub fn loft_blend_strips(strips: &[Vec<Vec<Frame>>], orders: [Continuity; 2], crown: [f64; 2], samples: usize) -> Result<Body> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::loft_blend_strips(strips, orders, crown, samples)
+}
+
 /// [`solidcraft_kernel_solidcore::loft_regions_shaped`], marking the Loft operation's family used.
 #[allow(clippy::too_many_arguments)]
 pub fn loft_regions_shaped(sections: &[(Plane, Region2)], joins: &[bool], shape: &LoftShape) -> Result<Body> {

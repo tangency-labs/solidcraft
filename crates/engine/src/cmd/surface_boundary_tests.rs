@@ -1311,3 +1311,57 @@ fn edits_in_a_moved_part_read_the_picks_where_they_are_shown() {
         }
     }
 }
+
+/// #41717: a loft held past G0 on an edge chain that several faces bound. A wall 20 high stands on
+/// a line of 30, a quarter circle of radius 10 tangent to it and a line of 30. A second section lies
+/// 30 below it, the same chain moved out by 5. The loft is one strip for each face, tangent to it
+/// across the edge they share, and stitches to the wall: 6 faces, each of 4 edges, 2 seams in the
+/// wall, 2 in the loft and 3 between them leave 24 - 7 = 17 edges. With the section straight below
+/// the wall the loft carries on in the wall's own planes and cylinder: 30 x (60 + 5 pi) mm². The
+/// lower arc is drawn in chords within 0.01 mm of it, so the loft may lie 0.01 mm off: over 30 mm
+/// of height that is 0.3 mm² at each of the two free sides. A chord of angle t stands off by
+/// 10 t²/8, so t < 0.09, and is short by t²/24 of its arc: 0.0053 mm over the quarter, at most
+/// 0.16 mm². Together 0.76 mm².
+#[test]
+fn a_loft_leaves_an_edge_chain_over_several_faces_smoothly() {
+    let out = std::f64::consts::FRAC_1_SQRT_2 * 10.0;
+    let mut picks = vec![[-5.0, 0.0, 0.0], [10.0 + out, 10.0 - out, 0.0], [20.0, 25.0, 0.0]];
+    let chain = |s: &mut Session, name: &str, z: f64, d: f64| {
+        run(s, "sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": name}));
+        run(s, "sketch.line", json!({"points": [[-20.0, -d], [10.0, -d]]}));
+        run(s, "sketch.arc.center_point", json!({"center": [10, 10], "start": [10.0, -d], "end": [20.0 + d, 10.0]}));
+        run(s, "sketch.line", json!({"points": [[20.0 + d, 10.0], [20.0 + d, 40.0]]}));
+        run(s, "sketch.finish", json!({}));
+    };
+    for (g, d) in [("g1", 0.0), ("g1", 5.0), ("g2", 0.0)] {
+        // The chain is one whichever end it is picked from.
+        picks.reverse();
+        let mut s = Session::default();
+        chain(&mut s, "Top", 0.0, 0.0);
+        run(&mut s, "surface.extrude", json!({"sketch": "Top", "curves": ["l1", "a1", "l2"], "distance": 20, "body_name": "Wall"}));
+        chain(&mut s, "Bottom", -30.0, d);
+        let wall = json!({"body": "Wall", "edges": picks.clone()});
+        let bottom = json!({"sketch": "Bottom", "curves": ["l1", "a1", "l2"]});
+        run(&mut s, "surface.loft", json!({"sections": [wall, bottom], "continuity": [g, "g0"], "body_name": "Loft"}));
+        let faces = run(&mut s, "model.faces", json!({"body": "Loft"}));
+        let faces = faces["faces"].as_array().cloned().unwrap_or_default();
+        assert_eq!(faces.len(), 3, "{g} {d}: one strip for each face: {faces:?}");
+        if d == 0.0 {
+            let area: f64 = faces.iter().filter_map(|f| f["area"].as_f64()).sum();
+            let want = 30.0 * (60.0 + 5.0 * std::f64::consts::PI);
+            assert!((area - want).abs() < 0.76, "{g}: {area}, not {want}");
+        }
+        run(&mut s, "surface.stitch", json!({"bodies": ["Wall", "Loft"], "allow_open": true}));
+        let sewn = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(sewn["body_count"], 1, "{sewn}");
+        let kernel = &sewn["bodies"][0]["kernel"];
+        assert_eq!((&kernel["faces"], &kernel["edges"]), (&json!(6), &json!(17)), "{g} {d}: {sewn}");
+        let seams = run(&mut s, "inspect.continuity", json!({"body": "Wall", "edges": picks.clone()}));
+        let seams = seams["bodies"][0]["edges"].as_array().cloned().unwrap_or_default();
+        assert_eq!(seams.len(), 3, "{seams:?}");
+        for e in &seams {
+            let angle = e["normal_angle_deg"]["value"].as_f64().unwrap_or(f64::NAN);
+            assert!(angle < 0.1, "{g} {d}: normals {angle}° apart across the wall's edge: {e}");
+        }
+    }
+}

@@ -857,3 +857,162 @@ fn outward_frames_read_material_span_at_interior_knot_on_trimmed_face() {
         corner.bend_change
     );
 }
+
+/// A chain that no one face bounds, read part by part: on a box
+/// of 20 by 10 by 5, its top front edge (20), the vertical edge at its end (5) and the bottom
+/// edge of the side beside that (10). The first two bound the front, the third does not, so the
+/// chain breaks at 25 of its 35 mm. Each part's frames leave in its own face's plane, and the
+/// two parts share the station they meet at.
+#[test]
+fn a_chain_over_several_faces_is_read_between_its_breaks() {
+    use solidcore::sweep::section_blend::{
+        face_breaks, section_frames_in_parts, section_positions_in_parts,
+    };
+    let mut k = Kernel::default();
+    let b = create_box(&mut k, Point3::ZERO, 20.0, 10.0, 5.0).unwrap();
+    let chain = [[10.0, 0.0, 5.0], [20.0, 0.0, 2.5], [20.0, 5.0, 0.0]].map(|p| pick(&k, &b, p));
+    assert!(face_breaks(&k, &b, &chain[..2]).unwrap().is_empty());
+    let breaks = face_breaks(&k, &b, &chain).unwrap();
+    assert_eq!(breaks.len(), 1);
+    assert!((breaks[0] - 25.0 / 35.0).abs() < 1e-12, "{breaks:?}");
+    let leave = Vec3::new(1.0, 2.0, -3.0);
+    assert!(section_frames(&k, &b, &chain, leave, &opts(5)).is_err());
+
+    let parts = [[0.0, breaks[0]], [breaks[0], 1.0]];
+    let frames = section_frames_in_parts(&k, &b, &chain, leave, &opts(6), &parts).unwrap();
+    let [front, rest] = &frames[..] else {
+        panic!("two parts: {frames:?}")
+    };
+    // the front is the plane y = 0; its stations stand 5 mm apart, the last on the vertical edge's end
+    let in_front = Vec3::new(1.0, 0.0, -3.0).unitize().unwrap();
+    for (i, f) in front.iter().enumerate() {
+        let s = 5.0 * i as f64;
+        let at = if s <= 20.0 {
+            Point3::new(s, 0.0, 5.0)
+        } else {
+            Point3::new(20.0, 0.0, 25.0 - s)
+        };
+        assert!(
+            near(f.p, at, 1e-9) && near(f.leave, in_front, 1e-12),
+            "{f:?}"
+        );
+    }
+    // the third edge bounds the side x = 20 and the bottom z = 0: the side's plane keeps
+    // sqrt(13) of `leave`, the bottom's sqrt(5)
+    let in_side = Vec3::new(0.0, 2.0, -3.0).unitize().unwrap();
+    for (i, f) in rest.iter().enumerate() {
+        assert!(
+            near(f.p, Point3::new(20.0, 2.0 * i as f64, 0.0), 1e-9)
+                && near(f.leave, in_side, 1e-12),
+            "{f:?}"
+        );
+    }
+    assert_eq!(front[5].p, rest[0].p);
+    let held = section_positions_in_parts(&k, &b, &chain, leave, 6, &parts).unwrap();
+    assert!(held
+        .iter()
+        .flatten()
+        .zip(frames.iter().flatten())
+        .all(|(h, f)| h.p == f.p));
+
+    // The vertical edge alone also bounds the side, which keeps all of this direction, and the
+    // front 1 / sqrt(10) of it: a part on that edge still runs in the front, as its whole run does.
+    let sideways = Vec3::new(0.0, 3.0, -1.0);
+    let parts = [[0.0, 22.0 / 35.0], [22.0 / 35.0, breaks[0]]];
+    let one_run = section_frames_in_parts(&k, &b, &chain, sideways, &opts(5), &parts).unwrap();
+    let down = Vec3::new(0.0, 0.0, -1.0);
+    assert!(
+        one_run.iter().flatten().all(|f| near(f.leave, down, 1e-12)),
+        "{one_run:?}"
+    );
+
+    for part in [
+        [0.5, 0.5],
+        [0.7, 0.2],
+        [-0.1, 0.5],
+        [0.5, 1.1],
+        [f64::NAN, 1.0],
+    ] {
+        assert!(
+            section_frames_in_parts(&k, &b, &chain, leave, &opts(5), &[part]).is_err(),
+            "{part:?}"
+        );
+    }
+}
+
+/// Two strips of a blend take one frame where they meet, and strips that leave there in
+/// different directions are refused: by 0.001 rad, over the 0.01 degree given, at an end held
+/// past G0, and not at one held by position.
+#[test]
+fn strips_share_the_frame_they_meet_at() {
+    use solidcore::sweep::section_blend::{share_corners, EndOrder, SectionFrame};
+    let frame = |x: f64, z: f64, tilt: f64| SectionFrame {
+        p: Point3::new(x, 0.0, z),
+        leave: Vec3::new(0.0, det::sin(tilt), -det::cos(tilt)),
+        bend: Vec3::ZERO,
+        bend_change: Vec3::ZERO,
+    };
+    let strip = |x: f64, tilt: f64| {
+        vec![
+            vec![frame(x, 0.0, tilt), frame(x + 1.0, 0.0, tilt)],
+            vec![frame(x, -5.0, 0.0), frame(x + 1.0, -5.0, 0.0)],
+        ]
+    };
+    let angle = 0.01;
+    let g1 = [EndOrder::G1, EndOrder::G0];
+    let mut close = [strip(0.0, 0.0), strip(1.0, 1e-9)];
+    share_corners(&mut close, g1, angle).unwrap();
+    assert_eq!(close[1][0][0], close[0][0][1]);
+    assert_ne!(close[1][0][1].leave, close[0][0][1].leave);
+    assert!(share_corners(&mut [strip(0.0, 0.0), strip(1.0, 1e-3)], g1, angle).is_err());
+    assert!(share_corners(
+        &mut [strip(0.0, 0.0), strip(1.0, 1e-3)],
+        [EndOrder::G0; 2],
+        angle
+    )
+    .is_ok());
+    assert!(share_corners(&mut [strip(0.0, 0.0), strip(1.5, 0.0)], g1, angle).is_err());
+}
+
+/// Each section of a blend is cut at the ends' breaks, in its own direction. A wall broken at a
+/// third against one of three equal faces picked from its other end: two thirds from there is a
+/// third from here, up to rounding, so there are two cuts and not three. With as many breaks at
+/// both ends the section midway takes the mean of each pair.
+#[test]
+fn strips_are_cut_where_either_end_changes_face() {
+    use solidcore::sweep::section_blend::strip_parts;
+    let close = |got: &[[f64; 2]], want: &[[f64; 2]]| {
+        got.len() == want.len()
+            && got
+                .iter()
+                .flatten()
+                .zip(want.iter().flatten())
+                .all(|(g, w)| (g - w).abs() < 1e-12)
+    };
+    let third = 1.0 / 3.0;
+    let parts = strip_parts(
+        [&[10.0 / 30.0], &[10.0 / 30.0, 20.0 / 30.0]],
+        &[false, true],
+    );
+    assert!(
+        close(
+            &parts[0],
+            &[[0.0, third], [third, 2.0 * third], [2.0 * third, 1.0]]
+        ),
+        "{parts:?}"
+    );
+    assert!(
+        close(
+            &parts[1],
+            &[[2.0 * third, 1.0], [third, 2.0 * third], [0.0, third]]
+        ),
+        "{parts:?}"
+    );
+    let parts = strip_parts([&[0.2], &[0.6]], &[false; 3]);
+    assert!(close(&parts[1], &[[0.0, 0.4], [0.4, 1.0]]), "{parts:?}");
+    let parts = strip_parts([&[0.5], &[]], &[false; 2]);
+    assert!(
+        parts.iter().all(|p| close(p, &[[0.0, 0.5], [0.5, 1.0]])),
+        "{parts:?}"
+    );
+}

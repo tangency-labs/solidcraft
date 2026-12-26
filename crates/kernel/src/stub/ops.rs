@@ -2155,6 +2155,14 @@ pub fn loft_blend(_sections: &[Vec<Frame>], _orders: [Continuity; 2], _crown: [f
     refused("loft blend")
 }
 
+/// `loft_blend` in strips side by side along the sections, sewn into one surface.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_blend_strips(_strips: &[Vec<Vec<Frame>>], _orders: [Continuity; 2], _crown: [f64; 2], _samples: usize) -> Result<Body> {
+    refused("loft blend strips")
+}
+
 /// `sweep_with` with each run of lines that carry on one another in a straight line one wall,
 /// and each run of free-form segments that `one_curve` says are pieces of one curve (the spans of
 /// one spline or ellipse) swept as that curve into one wall, as `extrude_whole_sides` makes an
@@ -2392,6 +2400,35 @@ pub mod loft_blend {
     /// # Errors
     /// Always, in the stub build.
     pub fn section_positions(_body: &Body, _edges: &[Vec3], _leave: Vec3, _stations: usize) -> Result<Vec<Frame>> {
+        refused("loft blend section positions")
+    }
+
+    /// The shares of an edge chain's length at which it passes from one face to the next.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn face_breaks(_body: &Body, _edges: &[Vec3]) -> Result<Vec<f64>> {
+        refused("loft blend face breaks")
+    }
+
+    /// Where to cut the sections of a loft into strips: nowhere, in the stub build.
+    pub fn strip_parts(_breaks: [&[f64]; 2], turned: &[bool]) -> Vec<Vec<[f64; 2]>> {
+        turned.iter().map(|_| vec![[0.0, 1.0]]).collect()
+    }
+
+    /// [`section_frames`] on each of the parts of the chain.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn section_frames_in_parts(_body: &Body, _edges: &[Vec3], _leave: Vec3, _stations: usize, _parts: &[[f64; 2]]) -> Result<Vec<Vec<Frame>>> {
+        refused("loft blend section frames")
+    }
+
+    /// [`section_positions`] on each of the parts of the chain.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn section_positions_in_parts(_body: &Body, _edges: &[Vec3], _leave: Vec3, _stations: usize, _parts: &[[f64; 2]]) -> Result<Vec<Vec<Frame>>> {
         refused("loft blend section positions")
     }
 }
