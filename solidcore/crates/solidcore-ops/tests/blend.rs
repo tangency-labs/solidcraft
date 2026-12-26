@@ -34844,6 +34844,79 @@ fn an_open_curved_loft_edge_chamfer_samples_uncertified_and_notes_one_offset() {
         has_uncertified,
         "with certifying off, the station-held chamfer should be sampled and marked uncertified"
     );
+    // Measure both contact lines of the sampled chamfer against interior stations along the
+    // original edge and compare them with the certified build to verify sampling holds the same
+    // station-wise setbacks.
+    let stations: Vec<[f64; 3]> = session::with_body("orig stations", &loft, |k0, before| {
+        let orig_id = before.edge_list()[edge];
+        let orig_curve = edge::evaluation_curve(before, orig_id)?.unwrap();
+        let orig_ivl = before.edge(orig_id)?.interval;
+        let mut pts = Vec::new();
+        for i in 1..20 {
+            let p = orig_curve.evaluate_point(k0, orig_ivl.evaluate(f64::from(i) / 20.0))?;
+            pts.push([p.x, p.y, p.z]);
+        }
+        Ok(pts)
+    })
+    .unwrap();
+    let mid = Vec3::new(
+        stations[stations.len() / 2][0],
+        stations[stations.len() / 2][1],
+        stations[stations.len() / 2][2],
+    );
+    let contact_distances = |body: &Body| -> Vec<Vec<f64>> {
+        let order = body.own_order();
+        let long_edges: Vec<usize> = (0..order.edges.len())
+            .filter(|&ei| body.edge_length(&order, ei, 1e-6).unwrap_or(0.0) > 8.0)
+            .collect();
+        let mut per_edge = Vec::new();
+        for &ei in &long_edges {
+            let ds: Vec<f64> = session::with_body("measure contact", body, |k1, b| {
+                let id = b.edge_list()[ei];
+                if edge_closest_point(k1, b, id, mid)?.closest.distance >= 3.0 {
+                    return Ok(Vec::new());
+                }
+                let mut out = Vec::with_capacity(stations.len());
+                for &[x, y, z] in &stations {
+                    out.push(
+                        edge_closest_point(k1, b, id, Vec3::new(x, y, z))?
+                            .closest
+                            .distance,
+                    );
+                }
+                Ok(out)
+            })
+            .unwrap();
+            if !ds.is_empty() {
+                per_edge.push(ds);
+            }
+        }
+        assert_eq!(
+            per_edge.len(),
+            2,
+            "expected two contact lines for the chamfer"
+        );
+        per_edge.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        per_edge
+    };
+    let held_ds = contact_distances(&held);
+    let proved = session::certifying(true, || chamfered_copy(&loft, &[edge], 1.0)).unwrap();
+    let proved_ds = contact_distances(&proved);
+    for (h_rail, p_rail) in held_ds.iter().zip(&proved_ds) {
+        for (&h, &p) in h_rail.iter().zip(p_rail) {
+            assert!(
+                (h - p).abs() < 1e-3,
+                "sampled setback {h:.6} differs from proved {p:.6}"
+            );
+            // The 60-degree twist over height 10 tilts the hyperbolic-paraboloid face normals
+            // across the 1 mm setback, so the Euclidean chord to the original edge runs ~3-12%
+            // above 1.0 mm while still staying tightly around the requested 1.0 mm.
+            assert!(
+                (0.95..=1.15).contains(&h),
+                "sampled contact distance {h:.4} is not near the requested 1.0 mm setback"
+            );
+        }
+    }
 
     // Forced onto one offset, the setback drifts by more than 10% along the edge and is noted.
     let _ = take_narrow_rim_chamfer();
