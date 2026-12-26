@@ -2109,6 +2109,8 @@ impl SolveApp {
         self.mesh_pictures = gpu::mesh_picture::MeshPictures::new(rs, egui_wgpu::RendererOptions::default());
         let (installed, stats, tess_ready) = solidcraft_viewport_egui::adopt(rs, built.built);
         self.viewport.gpu = Some(installed);
+        // wgpu rewrites each depth as `2z - w` there.
+        self.viewport.rounded_depth = rs.adapter.get_info().backend == egui_wgpu::wgpu::Backend::Gl;
         self.viewport.gpu_preparing = false;
         self.viewport.tess_ready = tess_ready;
         self.viewport.draw_stats = Some(stats);
@@ -2872,6 +2874,7 @@ impl SolveApp {
                 // A drawing inserted with curves kept as drawn that the curve check refuses says so,
                 // as other imports' warnings do (#16190).
                 "sketch.insert_svg" | "sketch.insert_dxf" => {
+                    timeline::keep_warnings(self, v);
                     if let Some(w) = v.get("warnings").and_then(Value::as_array).filter(|w| !w.is_empty()) {
                         use i18n::LocaleNames as _;
                         let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
@@ -2898,6 +2901,13 @@ impl SolveApp {
                 "component.break_link" => {
                     for w in v.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
                         self.set_status(w.to_string(), false);
+                    }
+                }
+                // What a paste left out (a body transfer) or left attached outside the copy: the
+                // features are pasted, so nothing else would say it.
+                "timeline.paste" => {
+                    for n in v.get("notices").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                        self.set_status(n.to_string(), false);
                     }
                 }
                 "mesh.reduce" => {
@@ -5727,6 +5737,7 @@ impl SolveApp {
         let mut said = left_out.is_some();
         // The import's warnings, as the desktop's open says them (`file_load`), before the
         // notices that follow it there too.
+        timeline::keep_warnings(self, &r);
         if let Some(summary) = timeline::import_warning_status(self, &r) {
             said = true;
             self.set_status(summary, false);
@@ -5868,6 +5879,7 @@ impl SolveApp {
         let r = self.run(cmd, params)?;
         self.fit_view();
         stand_up::offer(self, path, &before, Some(&r));
+        timeline::keep_warnings(self, &r);
         let warning = timeline::import_warning_status(self, &r);
         let said = warning.is_some();
         if let Some(summary) = warning {

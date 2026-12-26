@@ -2574,6 +2574,7 @@ mod loft_connector_after_a_gap_saved;
 mod loft_ring;
 mod loft_round_rims_import_saved;
 mod loft_spacing;
+mod loft_spiral_shell_saved;
 mod loose_hole_rim_join_refused_saved;
 mod lost_piece_beside_rounded_bore_saved;
 mod match_surface_gap_saved;
@@ -2624,6 +2625,7 @@ mod round_over_two_holes_saved;
 mod round_under_taller_wall_saved;
 mod rounded_boxes_join;
 mod rounded_loft_face;
+mod rounds_at_chamfer_size_saved;
 mod rounds_in_turns_left_sharp_saved;
 mod seam_end_closed_saved;
 mod seam_point_follows_height_saved;
@@ -5295,6 +5297,66 @@ fn measure_items() {
 /// centre in order along the row, the span and whether the spacing is even. A 400 × 40 × 5 panel
 /// with 3 mm holes at x = 22.5, 111.25, 200 and 377.5 on y = 20: three at a pitch of 88.75 and
 /// one 177.5 further, where a hole is left out.
+/// #37691: a flat face gives its second moments of area about its centroid from its exact boundary,
+/// holes left out; an edge along the face picked with it sets the X axis.
+#[test]
+fn measure_items_gives_a_flat_faces_second_moments_of_area() {
+    use std::f64::consts::PI;
+    let floats = |v: &Value| -> Vec<f64> { v.as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect() };
+    let near = |v: &Value, want: &[f64], what: &str| {
+        let got = floats(v);
+        assert!(got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6), "{what}: {got:?}, not {want:?}");
+    };
+    let moments = |r: &Value| json!([r["area_moments"]["ixx_mm4"], r["area_moments"]["iyy_mm4"], r["area_moments"]["ixy_mm4"]]);
+    // The issue's plate, at two heights and far from the origin: 20 x 10 with a hole of 4 in the middle.
+    let hole = PI * 16.0 / 4.0;
+    let want = [20.0 * 1000.0 / 12.0 - PI * 16.0 / 4.0, 10.0 * 8000.0 / 12.0 - PI * 16.0 / 4.0, 0.0];
+    for (height, at) in [(5.0, 0.0), (9.0, 0.0), (5.0, 3000.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": height, "corner": [at, 0, 0]}));
+        run(&mut s, "solid.hole", json!({"position": [at + 10.0, 5, height], "diameter": 4}));
+        let top = json!({"type": "face", "body": "Body1", "point": [at + 3.0, 3, height]});
+        let r = run(&mut s, "inspect.measure", json!({"items": [top]}));
+        assert!((r["items"][0]["area_mm2"].as_f64().unwrap() - (200.0 - hole)).abs() < 1e-6, "{r}");
+        near(&moments(&r), &want, "the plate");
+        near(&r["area_moments"]["centroid"], &[at + 10.0, 5.0, height], "its centroid");
+        near(&r["area_moments"]["x_axis"], &[1.0, 0.0, 0.0], "its X axis");
+        near(&r["area_moments"]["y_axis"], &[0.0, 1.0, 0.0], "its Y axis");
+        // A short edge turns the axes, whichever is picked first; a square one is not along the face.
+        let short = json!({"type": "edge", "body": "Body1", "point": [at, 5, height]});
+        for items in [json!([top, short]), json!([short, top])] {
+            let r = run(&mut s, "inspect.measure", json!({ "items": items }));
+            near(&moments(&r), &[want[1], want[0], 0.0], "about the short edge");
+            assert!(floats(&r["area_moments"]["x_axis"])[1].abs() > 1.0 - 1e-9, "{r}");
+            assert!(r["distance_mm"].as_f64().unwrap().abs() < 1e-9, "the distance stays: {r}");
+        }
+        let upright = json!({"type": "edge", "body": "Body1", "point": [at, 0, height / 2.0]});
+        assert!(run(&mut s, "inspect.measure", json!({"items": [top, upright]})).get("area_moments").is_none());
+        // The hole's wall is round.
+        let wall = json!({"type": "face", "body": "Body1", "point": [at + 12.0, 5, height / 2.0]});
+        assert!(run(&mut s, "inspect.measure", json!({"items": [wall]})).get("area_moments").is_none());
+    }
+    // An L of two rectangles, 30 x 10 and 10 x 20 above its left end, seen from above and from below:
+    // about its centroid (11, 11), worked out from the two. From below the product changes sign.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0], [30, 10], [10, 10], [10, 30], [0, 30], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 4}));
+    let parts = [(300.0, 15.0, 5.0, 30.0 * 1000.0 / 12.0, 10.0 * 27000.0 / 12.0), (200.0, 5.0, 20.0, 10.0 * 8000.0 / 12.0, 20.0 * 1000.0 / 12.0)];
+    let area: f64 = parts.iter().map(|p| p.0).sum();
+    let (cx, cy) = (parts.iter().map(|p| p.0 * p.1).sum::<f64>() / area, parts.iter().map(|p| p.0 * p.2).sum::<f64>() / area);
+    let ixx: f64 = parts.iter().map(|p| p.3 + p.0 * (p.2 - cy) * (p.2 - cy)).sum();
+    let iyy: f64 = parts.iter().map(|p| p.4 + p.0 * (p.1 - cx) * (p.1 - cx)).sum();
+    let ixy: f64 = parts.iter().map(|p| p.0 * (p.1 - cx) * (p.2 - cy)).sum();
+    for (z, sign) in [(4.0, 1.0), (0.0, -1.0)] {
+        let r = run(&mut s, "inspect.measure", json!({"items": [{"type": "face", "body": "Body1", "point": [5, 5, z]}]}));
+        near(&moments(&r), &[ixx, iyy, sign * ixy], "the L");
+        near(&r["area_moments"]["centroid"], &[cx, cy, z], "the L's centroid");
+        near(&r["area_moments"]["y_axis"], &[0.0, sign, 0.0], "the L's Y axis");
+    }
+}
+
 #[test]
 fn measure_items_reports_row_spacing_of_holes() {
     let mut s = Session::default();
