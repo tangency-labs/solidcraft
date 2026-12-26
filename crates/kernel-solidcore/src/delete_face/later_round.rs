@@ -132,7 +132,7 @@ pub(super) fn heal_through_later_round(body: &Body, rec: &Brep, del: &BTreeSet<u
             .flat_map(|&by| across(rec, by))
             .any(|(_, f)| !del.contains(&f) && !off(f) && !matches!(surf_of(rec, f), Some(Surf::Plane { .. })));
         if !left_on
-            && let Some(Through::Healed(healed)) = heal_with_rounds_off(body, rec, del, &every)?
+            && let Some(Through::Healed(healed)) = alone(|| heal_with_rounds_off(body, rec, del, &every))?
             && !ends_flat(&healed)
         {
             return Ok(Some(Through::Healed(healed)));
@@ -815,17 +815,41 @@ fn passes(body: &Body, stopped: impl Fn() -> bool) -> Result<bool> {
 }
 
 thread_local! {
+    /// Whether [`heal_through_later_round`] is running on this thread ([`Inside`]).
     static INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether none may run inside what runs now ([`alone`]).
+    static ALONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// While held, [`heal_through_later_round`] is running on this thread.
+/// While held, [`heal_through_later_round`] is running on this thread. One that meets another inside
+/// itself is turned away, and the next one after that is let in: rounds that come off one after the
+/// other ([`heal_round_by_round`]) need it where a later round ends in two of them (#38572).
 struct Inside;
 
 impl Inside {
     fn enter() -> Option<Inside> {
-        // (made only where it is given: one dropped here would end the hold of the one there is)
-        (!INSIDE.with(|i| i.replace(true))).then(|| Inside)
+        if ALONE.with(std::cell::Cell::get) {
+            return None;
+        }
+        if INSIDE.with(|i| i.replace(true)) {
+            INSIDE.with(|i| i.set(false));
+            return None;
+        }
+        Some(Inside)
     }
+}
+
+/// Runs `f` with no [`heal_through_later_round`] inside it: with every later round off at once none is
+/// left to go through, and one that is found all the same would be cut off flat (#40019).
+fn alone<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ALONE.with(|a| a.set(self.0));
+        }
+    }
+    let _restore = Restore(ALONE.with(|a| a.replace(true)));
+    f()
 }
 
 impl Drop for Inside {
