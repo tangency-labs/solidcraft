@@ -3,7 +3,7 @@ use cad_values::Vec2;
 use serde_json::json;
 use solidcraft_engine::{
     doc::{
-        drawing::note::{Note, WRAP_MM},
+        drawing::note::{LeaderShape, Note, WRAP_MM},
         ids,
     },
     geom::cell::{HAlign, MAX_TEXT_BYTES, Part},
@@ -26,6 +26,24 @@ const ALIGNS: [(HAlign, &str, &str, &str); 3] = [
     (HAlign::Right, "right", "ui.drawing_note.align_right", "drawing:note:align:right"),
 ];
 
+/// The choices of the leader control, in the order it lists them, with the word the commands take for each.
+const SHAPES: [(LeaderShape, &str, &str, &str); 2] = [
+    (LeaderShape::Straight, "straight", "ui.drawing_note.leader_straight", "drawing:note:leader:straight"),
+    (LeaderShape::Curve, "curve", "ui.drawing_note.leader_curve", "drawing:note:leader:curve"),
+];
+
+/// The numbers of `note`'s leaders, as `drawing.note.edit` takes them.
+fn leaders(note: &Note) -> impl Iterator<Item = usize> {
+    (0..=note.branches.len()).filter(|leader| note.has_leader(*leader))
+}
+
+/// The shape all of `note`'s leaders have: None when they differ, or it has none.
+fn leader_shape(note: &Note) -> Option<LeaderShape> {
+    let mut shapes = leaders(note).map(|leader| note.run(leader).shape);
+    let first = shapes.next()?;
+    shapes.all(|shape| shape == first).then_some(first)
+}
+
 /// The word `drawing.note.add` and `.edit` take for `align`.
 fn word(align: HAlign) -> &'static str {
     ALIGNS.iter().find(|(one, ..)| *one == align).map_or("centre", |(_, word, ..)| word)
@@ -43,6 +61,9 @@ pub(super) struct Draft {
     legacy: bool,
     /// The note being edited has linked fields: its text isn't edited here, its alignment is.
     fields: bool,
+    /// How the leaders of the note being edited run (#37703). None while they differ: they stay as they are
+    /// unless the choice is touched, which makes them all run so.
+    leader: Option<LeaderShape>,
     /// The width its lines wrap to, in millimetres, as typed: empty for lines as long as the text (#25829).
     wrap: String,
     /// Last record displayed, so only locally edited fields are written when the card closes.
@@ -96,6 +117,9 @@ impl Draft {
             self.align = note.align;
         }
         self.legacy = note.align.is_none();
+        if last.is_none_or(|last| self.leader == leader_shape(last)) {
+            self.leader = leader_shape(note);
+        }
         if last.is_none_or(|last| last.content != note.content) {
             let text = plain_text(note);
             self.fields = text.is_none();
@@ -153,6 +177,19 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Option<u64
                 ui_kit::text(ui, tr!("ui.drawing_note.wrap_range"), ui_kit::Text::Error("drawing_note_wrap_range"));
             }
             valid &= wrap.is_ok();
+            if draft.saved.as_deref().is_some_and(|note| leaders(note).next().is_some()) {
+                let labels = SHAPES.map(|(_, _, key, _)| solidcraft_ui_text::tr_by_id(key));
+                let targets = SHAPES.map(|(.., target)| target);
+                let shown = draft.leader.and_then(|shown| SHAPES.iter().position(|(shape, ..)| *shape == shown)).unwrap_or(SHAPES.len());
+                let mut index = shown;
+                ui_kit::row(ui, tr!("ui.drawing_note.leader"), |ui| {
+                    ui_kit::segmented(ui, &mut index, &labels, ui_kit::Segments { targets: &targets, ..Default::default() })
+                });
+                if index != shown {
+                    draft.leader = SHAPES.get(index).map(|(shape, ..)| *shape);
+                }
+                ui_kit::text(ui, tr!("ui.drawing_note.bend_hint"), ui_kit::Text::Note("drawing_note_bend_hint"));
+            }
             if selected.is_none() {
                 ui_kit::text(ui, tr!("ui.drawing_note.place"), ui_kit::Text::Note("drawing_note_place"));
             }
@@ -183,6 +220,13 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Option<u64
             && width != saved.wrap_mm
         {
             set["wrap_mm"] = json!(width);
+        }
+        if let Some((shape, word, ..)) = SHAPES.iter().find(|(shape, ..)| draft.leader == Some(*shape)) {
+            let run: Vec<_> =
+                leaders(saved).filter(|leader| saved.run(*leader).shape != *shape).map(|leader| json!({"leader": leader, "shape": word})).collect();
+            if !run.is_empty() {
+                set["leaders"] = json!(run);
+            }
         }
         let params = json!({"note": ids::encode(id), "set": set});
         match app.run("drawing.note.edit", params) {

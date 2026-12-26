@@ -1,0 +1,82 @@
+{
+  "en": {
+    "ui.drawing_note.add_bend": "Add Bend",
+    "ui.drawing_note.bend_hint": "Drag a handle on the leader to bend it. Right-click a bend to remove it.",
+    "ui.drawing_note.bends_full": "A leader has at most {most} bends.",
+    "ui.drawing_note.curved_leader": "Curved Leader",
+    "ui.drawing_note.leader": "Leader",
+    "ui.drawing_note.leader_curve": "Curve",
+    "ui.drawing_note.leader_straight": "Straight",
+    "ui.drawing_note.remove_bend": "Remove Bend"
+  },
+  "ar": {
+    "ui.drawing_note.add_bend": "إضافة انحناء",
+    "ui.drawing_note.bend_hint": "اسحب مقبضًا على خط الإشارة لثنيه. انقر بزر الماوس الأيمن على انحناء لإزالته.",
+    "ui.drawing_note.bends_full": "لخط الإشارة {most} انحناءات على الأكثر.",
+    "ui.drawing_note.curved_leader": "خط إشارة منحنٍ",
+    "ui.drawing_note.leader": "خط الإشارة",
+    "ui.drawing_note.leader_curve": "منحنٍ",
+    "ui.drawing_note.leader_straight": "مستقيم",
+    "ui.drawing_note.remove_bend": "إزالة الانحناء"
+  },
+  "de": {
+    "ui.drawing_note.add_bend": "Knick hinzufügen",
+    "ui.drawing_note.bend_hint": "Ziehen Sie einen Griff an der Bezugslinie, um sie zu knicken. Ein Knick lässt sich per Rechtsklick entfernen.",
+    "ui.drawing_note.bends_full": "Eine Bezugslinie hat höchstens {most} Knicke.",
+    "ui.drawing_note.curved_leader": "Bezugslinie als Kurve",
+    "ui.drawing_note.leader": "Bezugslinie",
+    "ui.drawing_note.leader_curve": "Kurve",
+    "ui.drawing_note.leader_straight": "Gerade",
+    "ui.drawing_note.remove_bend": "Knick entfernen"
+  },
+  "he": {
+    "ui.drawing_note.add_bend": "הוספת כיפוף",
+    "ui.drawing_note.bend_hint": "גררו ידית על קו ההצבעה כדי לכופף אותו. לחצו לחיצה ימנית על כיפוף כדי להסיר אותו.",
+    "ui.drawing_note.bends_full": "לקו הצבעה יש לכל היותר {most} כיפופים.",
+    "ui.drawing_note.curved_leader": "קו הצבעה מעוקל",
+    "ui.drawing_note.leader": "קו הצבעה",
+    "ui.drawing_note.leader_curve": "עקומה",
+    "ui.drawing_note.leader_straight": "ישר",
+    "ui.drawing_note.remove_bend": "הסרת כיפוף"
+  },
+  "ja": {
+    "ui.drawing_note.add_bend": "折れ点を追加",
+    "ui.drawing_note.bend_hint": "引出線のハンドルをドラッグすると折り曲げられます。折れ点を右クリックすると削除できます。",
+    "ui.drawing_note.bends_full": "引出線の折れ点は最大 {most} 個です。",
+    "ui.drawing_note.curved_leader": "曲線の引出線",
+    "ui.drawing_note.leader": "引出線",
+    "ui.drawing_note.leader_curve": "曲線",
+    "ui.drawing_note.leader_straight": "直線",
+    "ui.drawing_note.remove_bend": "折れ点を削除"
+  },
+  "ko": {
+    "ui.drawing_note.add_bend": "꺾임점 추가",
+    "ui.drawing_note.bend_hint": "지시선의 핸들을 끌어 꺾습니다. 꺾임점을 마우스 오른쪽 버튼으로 클릭하면 제거할 수 있습니다.",
+    "ui.drawing_note.bends_full": "지시선의 꺾임점은 최대 {most}개입니다.",
+    "ui.drawing_note.curved_leader": "곡선 지시선",
+    "ui.drawing_note.leader": "지시선",
+    "ui.drawing_note.leader_curve": "곡선",
+    "ui.drawing_note.leader_straight": "직선",
+    "ui.drawing_note.remove_bend": "꺾임점 제거"
+  },
+  "vi": {
+    "ui.drawing_note.add_bend": "Thêm điểm gấp",
+    "ui.drawing_note.bend_hint": "Kéo một tay nắm trên đường dẫn để gấp nó. Nhấp chuột phải vào một điểm gấp để xóa.",
+    "ui.drawing_note.bends_full": "Một đường dẫn có tối đa {most} điểm gấp.",
+    "ui.drawing_note.curved_leader": "Đường dẫn cong",
+    "ui.drawing_note.leader": "Đường dẫn",
+    "ui.drawing_note.leader_curve": "Cong",
+    "ui.drawing_note.leader_straight": "Thẳng",
+    "ui.drawing_note.remove_bend": "Xóa điểm gấp"
+  },
+  "zh": {
+    "ui.drawing_note.add_bend": "添加折点",
+    "ui.drawing_note.bend_hint": "拖动引线上的控制柄可弯折引线。右键单击折点可将其删除。",
+    "ui.drawing_note.bends_full": "一条引线最多有 {most} 个折点。",
+    "ui.drawing_note.curved_leader": "曲线引线",
+    "ui.drawing_note.leader": "引线",
+    "ui.drawing_note.leader_curve": "曲线",
+    "ui.drawing_note.leader_straight": "直线",
+    "ui.drawing_note.remove_bend": "删除折点"
+  }
+}

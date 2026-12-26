@@ -34,6 +34,7 @@ pub(crate) mod auto_marks;
 
 mod centre_ends;
 mod detail_region;
+pub(crate) mod note_bends;
 pub(crate) mod text_snap;
 mod view_tools;
 
@@ -325,6 +326,8 @@ pub struct Page {
     /// The parts list under the pointer on the last frame. A table is not one of the selection's
     /// objects, so a right-click's menu finds it here ([`parts_list_under`]).
     parts_list: Option<u64>,
+    /// The leader of the note selected under the pointer, for its menu ([`note_leader_under`]).
+    note_leader: Option<note_bends::Under>,
     /// The sheet the last frame drew and where its paper was on screen: a right-click's menu finds
     /// the model line under the pointer with it ([`line_under`]).
     drawn_at: Option<(u64, OnScreen)>,
@@ -353,6 +356,7 @@ impl Default for Page {
             auto_marks: Default::default(),
             hover: None,
             parts_list: None,
+            note_leader: None,
             drawn_at: None,
             shown: None,
             line_width: LineWidthDisplay::Paper,
@@ -512,6 +516,11 @@ pub(crate) fn hovered(app: &SolveApp) -> Option<solidcraft_engine::Sel> {
 /// The parts list under the pointer on the last frame: a right-click's menu offers Renumber for it.
 pub(crate) fn parts_list_under(app: &SolveApp) -> Option<u64> {
     app.drawing_workspace.page.parts_list
+}
+
+/// The leader of the note selected that the last frame found under the pointer.
+pub(crate) fn note_leader_under(app: &SolveApp) -> Option<note_bends::Under> {
+    app.drawing_workspace.page.note_leader.clone()
 }
 
 /// The model line under screen point `at` on the sheet the last frame drew, within the band the
@@ -819,7 +828,8 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     let before_navigation = OnScreen::of(&page.cam, canvas);
     // As in the model, a primary drag the navigation does not take is a box selection.
     let mut box_free = true;
-    if !owns_tools || !view_tools::owns_drag(app, &response, before_navigation, &drawing, &view.objects, &view.stale, &view.balloons, &view.centres) {
+    let placed = (&view.balloons[..], &view.centres[..], &view.notes[..]);
+    if !owns_tools || !view_tools::owns_drag(app, &response, before_navigation, &drawing, &view.objects, &view.stale, placed) {
         with_sheet_camera(app, |app| {
             let input = crate::navigation::handle(app, ui, canvas, &response, crate::navigation::NavCanvas::DrawingSheet);
             box_free = input.primary_nav.is_none() && input.mode.is_none();
@@ -1010,6 +1020,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         stale: &view.stale,
         balloons: &view.balloons,
         centres: &view.centres,
+        notes: &view.notes,
         free: free_area(app, canvas),
     }
     .show(app, ui, placing);
@@ -1018,7 +1029,14 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     }
     let selected_balloon = view_tools::sole_selected_balloon(app, &drawing);
     let hovered_balloon_tip = hover_screen.filter(|_| !placing).and_then(|p| view_tools::balloon_tip_at(&view.balloons, selected_balloon, p, at));
-    let hit = hover.filter(|_| !placing).and_then(|p| drawing_scene::hit(&view.objects, p, HOVER_BAND / at.scale)).or(annotation);
+    // A grip of the selected note's leader is the note's, over whatever it lies on.
+    let bends = note_bends::Notes { drawing: &drawing, notes: &view.notes, stale: &view.stale };
+    let over = hover_screen.filter(|_| owns_tools && !placing);
+    let hit = over
+        .and_then(|p| bends.hit(app, at, p))
+        .or_else(|| hover.filter(|_| !placing).and_then(|p| drawing_scene::hit(&view.objects, p, HOVER_BAND / at.scale)))
+        .or(annotation);
+    app.drawing_workspace.page.note_leader = over.and_then(|p| note_bends::under(app, &bends, at, p));
     // An automatic centre mark or line lights under the pointer inside its view, not over what sits on it.
     let hovered_mark = hover
         .filter(|_| owns_tools && !placing && hovered_balloon_tip.is_none() && hit.is_none_or(|hit| hit.kind == ObjectKind::View))
@@ -1094,7 +1112,8 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         lit.push(balloon_id);
     }
     lit.extend(hit.filter(|hit| drawing.has_object(hit.object) || view_tools::placed(hit.kind)).map(|hit| hit.object));
-    lit.retain(|object| !live.contains(object));
+    let bending = view_tools::bending(app);
+    lit.retain(|object| !live.contains(object) && Some(*object) != bending);
     if !lit.is_empty()
         && let Some(marks) = &app.drawing_workspace.page.marks
     {
