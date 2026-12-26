@@ -27,7 +27,7 @@ const CONTRACT: TypedContract<CheckStepParams> = TypedContract::new();
 const MAX_SHOWN: usize = 300;
 /// What each result says of the read itself.
 const SECOND_PROGRAM: &str =
-    "SolidCraft read the file itself, so an error that a file's writer and this reader share needs a second program to be found.";
+    "Only SolidCraft read the file: an error its reader shares with the program that wrote the file shows only in a second program.";
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CHECK, "Check STEP File", crate::checked!("file.check_step", check))
     .any_part()
@@ -243,7 +243,8 @@ impl Measure {
         };
         if let Some(largest) = &largest_deviation {
             let by = largest.percent.map_or_else(|| "from a stated 0".to_owned(), percent);
-            let part = if largest.path.is_empty() { String::new() } else { format!(" ({})", shown(&largest.path.join(" / "))) };
+            let part =
+                if largest.path.is_empty() || largest.deviation == 0.0 { String::new() } else { format!(" ({})", shown(&largest.path.join(" / "))) };
             text.push_str(&format!(" The largest deviation is {by}{part}."));
         }
         if not_whole {
@@ -274,7 +275,7 @@ fn not_yet(stated: Option<&StatedChecks>) -> [StepCheckRow; 4] {
         row(StepCheckRowId::Records, "whether every record is valid for the edition"),
         assemblies,
         row(StepCheckRowId::Tolerances, "the file's dimensions and tolerances"),
-        row(StepCheckRowId::Design, "whether the file is the open design"),
+        row(StepCheckRowId::Design, "how the file compares with the open design"),
     ]
 }
 

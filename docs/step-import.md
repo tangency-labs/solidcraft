@@ -29,6 +29,46 @@ Run `solidcraft-cli eval faces.json` to report the selected body's measurements.
 }
 ```
 
+## Check a STEP file
+
+`file.check_step {path}` reads a STEP file again and reports what in it can be checked again. It
+adds nothing to the design and never answers from an earlier read of the file. Run it on a file
+you were sent, or on an export before you pass it on:
+
+```json
+{"commands": [{"command": "file.check_step", "params": {"path": "frame.step"}}]}
+```
+
+The reply has one row for each check, always all of them. Each says what was compared in `text`
+and what came of it in `status`:
+
+| Row | Passes when |
+|---|---|
+| `readable` | the file reads and every body in it comes in whole |
+| `edition` | the application protocol it declares is known, and for AP242 the edition too |
+| `volume`, `surface_area`, `centre` | the file states the value for every part and each matches |
+| `records`, `assemblies`, `tolerances`, `design` | never: they are `not_checked_yet` |
+
+The rows for volume, surface area and centre compare each part with the values the file states for
+it ([Imports are components](#imports-are-components) says how `checks` compares them). Their
+`values` give the number of parts, how many of them have a value, how many values match, differ or
+were not checked, the limit in percent and the largest deviation with its part.
+
+`result` sums the rows up:
+
+| `result` | Meaning |
+|---|---|
+| `can_be_checked_again` | every row that is checked passed |
+| `incomplete` | nothing is wrong, but something could not be checked, such as a part without values |
+| `no_check_values` | the file states no volume, area or centre for its parts, so there was nothing to compare |
+| `failed` | the file or a part of it did not read whole, or a value differs |
+
+A damaged STEP file gets a report with `failed`. A file that is no STEP file is refused. SolidCraft
+writes no such values into its own exports yet, so a plain export is `no_check_values`. The check
+uses SolidCraft's own reader, so an error that the program which wrote the file and this reader
+share needs a second program to be found, and matching values do not prove that a shape is the
+same.
+
 ## Imports are components
 
 Every import (STEP, IGES, 3MF, STL, OBJ; inserted, dropped, opened as a new design, or run as `file.insert_step`, `file.insert_mesh` or `doc.open` from a script, the CLI or MCP) becomes a **new component named after the file** (`bracket.step` → component `bracket`), placed in the active component at the file's origin. The Import feature belongs to it, so the file's bodies never land loose next to your own. Opening a file as a design makes the component too, so the browser shows the file's name. The command's reply reports it: `component` (id), `component_name` and `occurrence`. With the top level (or any component above the part) active, an extrude, revolve or press-pull from a sketch on a part's face cuts or joins that part's body in its own component, wherever the part is placed, and every placement of the part shows the change. It is refused, with the reason, for a part linked to another design and for a face on a further placement of a part placed more than once (activate that placement to change it there).
