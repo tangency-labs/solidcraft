@@ -8,8 +8,8 @@
     "sheet.personal_rules.number_without_unit": "اكتب الوحدة بعد كل رقم في الطول، مثل max(Thickness, 1 mm): تُستخدم القاعدة الشخصية في تصاميم بأي وحدة."
   },
   "de": {
-    "sheet.library.number_without_unit": "Hier wird eine Zahl ohne Einheit addiert, sodass sich das Maß mit der Einheit des Entwurfs ändert: {values}. Schreiben Sie die Einheit hinter die Zahl, etwa Thickness + 0.02 in.",
-    "sheet.personal_rules.number_without_unit": "Schreiben Sie in einer Länge die Einheit hinter jede Zahl, etwa max(Thickness, 1 mm): Eine persönliche Regel wird in Entwürfen mit beliebiger Einheit verwendet."
+    "sheet.library.number_without_unit": "Hier wird eine Zahl ohne Einheit addiert, sodass sich das Maß mit der Einheit des Entwurfs ändert: {values}. Schreib die Einheit hinter die Zahl, etwa Thickness + 0.02 in.",
+    "sheet.personal_rules.number_without_unit": "Schreib in einer Länge die Einheit hinter jede Zahl, etwa max(Thickness, 1 mm): Eine persönliche Regel wird in Entwürfen mit beliebiger Einheit verwendet."
   },
   "he": {
     "sheet.library.number_without_unit": "ערכים אלה מוסיפים מספר ללא יחידה, ולכן המידה משתנה עם יחידת התכן: {values}. יש לכתוב את היחידה אחרי המספר, למשל Thickness + 0.02 in.",

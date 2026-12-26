@@ -17,7 +17,7 @@
   },
   "de": {
     "ui.fillet_continuity_curvature_note": "Krümmungsstetig: ein Querschnitt ohne Knick in den Spiegelungen, wo er auf die angrenzenden Flächen trifft (G2).",
-    "ui.fillet_types_tip": "Konstanter Radius: ein Radius entlang der ganzen Kante.\nSehnenlänge: die Breite der Rundung bleibt gleich, in welchem Winkel die Flächen auch aufeinandertreffen.\nVariabler Radius: ein Radius an jedem Ende und weitere entlang der Kante, wenn Sie sie hinzufügen.\nSpline: der Radius entlang der Kante folgt Steuerradien, die Sie festlegen.\nZwei Abstände gibt jeder angrenzenden Fläche ihren eigenen Abstand."
+    "ui.fillet_types_tip": "Konstanter Radius: ein Radius entlang der ganzen Kante.\nSehnenlänge: die Breite der Rundung bleibt gleich, in welchem Winkel die Flächen auch aufeinandertreffen.\nVariabler Radius: ein Radius an jedem Ende und weitere entlang der Kante, wenn du sie hinzufügst.\nSpline: der Radius entlang der Kante folgt Steuerradien, die du festlegst.\nZwei Abstände gibt jeder angrenzenden Fläche ihren eigenen Abstand."
   },
   "es": {
     "ui.fillet_continuity_curvature_note": "Curvatura continua: una sección sin quiebre en los reflejos donde se une a las caras adyacentes (G2).",

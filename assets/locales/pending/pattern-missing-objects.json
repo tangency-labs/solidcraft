@@ -15,7 +15,7 @@
   },
   "de": {
     "ui.drop_missing_objects": "Fehlende Objekte verwerfen und anwenden",
-    "ui.missing_objects": "Objekte, die nicht mehr existieren: {count}. Sie stehen rot oben unter Objekte. Entfernen Sie sie dort, oder verwerfen Sie alle und wenden Sie an.",
+    "ui.missing_objects": "Objekte, die nicht mehr existieren: {count}. Sie stehen rot oben unter Objekte. Entferne sie dort, oder verwirf alle und wende an.",
     "ui.object_gone": "existiert nicht mehr",
     "ui.object_skipped": "in {pattern} übersprungen",
     "ui.object_suppressed": "Merkmal ist unterdrückt"

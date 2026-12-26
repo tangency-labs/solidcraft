@@ -13,9 +13,9 @@
   },
   "de": {
     "cmd.sketch_blend_curve3d": "3D-Übergangskurve",
-    "help.sketch.blend_curve3d": "Verbindet bei eingeschalteter 3D-Skizze ein Ende einer 3D-Kurve mit einem Ende einer anderen durch eine glatte Kurve, die an beide tangential anschließt. Damit überbrücken Sie eine Lücke zwischen Kurven oder einbezogenen Modellkanten, die die Skizzenebene verlassen.",
+    "help.sketch.blend_curve3d": "Verbindet bei eingeschalteter 3D-Skizze ein Ende einer 3D-Kurve mit einem Ende einer anderen durch eine glatte Kurve, die an beide tangential anschließt. Damit überbrückst du eine Lücke zwischen Kurven oder einbezogenen Modellkanten, die die Skizzenebene verlassen.",
     "sketch.hint.blend_curve3d": "3D-Übergangskurve: ein Ende einer 3D-Kurve anklicken, dann ein Ende einer anderen; Rechtsklick oder Esc, um neu zu beginnen",
-    "sketch.blend_curve3d.no_end": "Klicken Sie nahe an ein Ende einer 3D-Kurve oder einer einbezogenen Modellkante."
+    "sketch.blend_curve3d.no_end": "Klicke nahe an ein Ende einer 3D-Kurve oder einer einbezogenen Modellkante."
   },
   "he": {
     "cmd.sketch_blend_curve3d": "עקומת מעבר תלת־ממדית",

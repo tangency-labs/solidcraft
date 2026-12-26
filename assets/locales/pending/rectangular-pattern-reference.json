@@ -24,8 +24,8 @@
     "ui.pattern_offset_from_2": "Abstand zur Referenz",
     "ui.pattern_reference_1": "Referenz",
     "ui.pattern_reference_2": "Referenz",
-    "ui.pattern_reference_direction_2": "Wählen Sie Richtung 2 für die zweite Referenz.",
-    "ui.pattern_reference_tip": "Wählen Sie eine gerade Kante senkrecht zu dieser Richtung, eine ebene Fläche oder eine Ebene.",
+    "ui.pattern_reference_direction_2": "Wähle Richtung 2 für die zweite Referenz.",
+    "ui.pattern_reference_tip": "Wähle eine gerade Kante senkrecht zu dieser Richtung, eine ebene Fläche oder eine Ebene.",
     "ui.pattern_saved_reference": "Gespeicherte Referenz",
     "ui.pattern_up_to_reference": "Bis zur Referenz"
   },

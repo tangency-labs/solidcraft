@@ -25,7 +25,7 @@
     "prefs.touch_twist_snap_45": "45°",
     "prefs.touch_twist_snap_90": "90°",
     "prefs.touch_twist_snap_off": "Aus",
-    "prefs.touch_twist_snap_tip": "Die Ansicht folgt Ihren Fingern und rastet beim Anheben im nächsten Schritt ein. Bei Aus und in 3D bleibt die Drehung frei.",
+    "prefs.touch_twist_snap_tip": "Die Ansicht folgt deinen Fingern und rastet beim Anheben im nächsten Schritt ein. Bei Aus und in 3D bleibt die Drehung frei.",
     "prefs.touch_twist_turns": "Drehen mit zwei Fingern dreht die Ansicht",
     "prefs.touch_twist_turns_tip": "Mit zwei Fingern drehen, wenn Touchscreen-Navigation oder Stiftmodus aktiv ist. Das Drehungsraster legt den Schritt in flachen Ansichten fest."
   },

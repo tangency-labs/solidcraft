@@ -12,7 +12,7 @@
   "de": {
     "cmd.form.edit_face": "In Freiform umwandeln",
     "forms.edit_face.pick_face": "Eine Fläche eines Körpers wählen, dann In Freiform umwandeln.",
-    "help.form.edit_face": "Wandelt die gewählte Fläche eines Körpers in ein bearbeitbares Spline-Netz um und öffnet es im Formmodus. Damit formen Sie eine ebene, zylindrische oder Verrundungsfläche durch Ziehen ihrer Punkte um."
+    "help.form.edit_face": "Wandelt die gewählte Fläche eines Körpers in ein bearbeitbares Spline-Netz um und öffnet es im Formmodus. Damit formst du eine ebene, zylindrische oder Verrundungsfläche durch Ziehen ihrer Punkte um."
   },
   "he": {
     "cmd.form.edit_face": "המרה לצורה חופשית",

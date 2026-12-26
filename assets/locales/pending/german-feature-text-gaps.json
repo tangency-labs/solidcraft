@@ -2,11 +2,11 @@
   "de": {
     "cmd.model.select": "Flächen oder Kanten finden",
     "cmd.select_dimensions_on_click": "Bemaßungen beim Klicken einblenden",
-    "file.picker_recovery_failed": "Die Wiederherstellungskopie konnte nicht gespeichert werden. Ihr Entwurf ist weiterhin geöffnet.",
-    "file.picker_recovery_saved": "Eine Wiederherstellungskopie wurde in {path} gespeichert. Ihr Entwurf ist weiterhin geöffnet.",
-    "parameters.export.only_dimensions_many": "Keine Benutzerparameter zum Exportieren vorhanden. Dieser Entwurf enthält {count} Bemaßungsparameter (Merkmal oder Skizze), die vom Export nicht geschrieben werden; fügen Sie Benutzerparameter im Parameterfenster hinzu, um sie zu exportieren.",
-    "parameters.export.only_dimensions_one": "Keine Benutzerparameter zum Exportieren vorhanden. Dieser Entwurf enthält 1 Bemaßungsparameter (Merkmal oder Skizze), der vom Export nicht geschrieben wird; fügen Sie Benutzerparameter im Parameterfenster hinzu, um sie zu exportieren.",
+    "file.picker_recovery_failed": "Die Wiederherstellungskopie konnte nicht gespeichert werden. Dein Entwurf ist weiterhin geöffnet.",
+    "file.picker_recovery_saved": "Eine Wiederherstellungskopie wurde in {path} gespeichert. Dein Entwurf ist weiterhin geöffnet.",
+    "parameters.export.only_dimensions_many": "Keine Benutzerparameter zum Exportieren vorhanden. Dieser Entwurf enthält {count} Bemaßungsparameter (Merkmal oder Skizze), die vom Export nicht geschrieben werden; füge Benutzerparameter im Parameterfenster hinzu, um sie zu exportieren.",
+    "parameters.export.only_dimensions_one": "Keine Benutzerparameter zum Exportieren vorhanden. Dieser Entwurf enthält 1 Bemaßungsparameter (Merkmal oder Skizze), der vom Export nicht geschrieben wird; füge Benutzerparameter im Parameterfenster hinzu, um sie zu exportieren.",
     "select.dimensions_on_click": "Bemaßungen beim Klicken einblenden",
-    "ui.split_face_missing_target": "Eine gespeicherte Fläche konnte nicht wiederhergestellt werden. Heben Sie die Flächenauswahl auf und wählen Sie die Flächen zum Teilen erneut aus."
+    "ui.split_face_missing_target": "Eine gespeicherte Fläche konnte nicht wiederhergestellt werden. Hebe die Flächenauswahl auf und wähle die Flächen zum Teilen erneut aus."
   }
 }

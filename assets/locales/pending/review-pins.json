@@ -141,7 +141,7 @@
   },
   "de": {
     "cmd.view_review": "Prüfung",
-    "help.view.review": "Zeigt oder verbirgt die Prüfliste und die Prüfnadeln auf dem Modell. Damit markieren Sie mit Notiz und Bildern, was sich ändern soll, und arbeiten die Markierungen ab, die ein Agent oder eine Kollegin neben dem Entwurf hinterlassen hat.",
+    "help.view.review": "Zeigt oder verbirgt die Prüfliste und die Prüfnadeln auf dem Modell. Damit markierst du mit Notiz und Bildern, was sich ändern soll, und arbeitest die Markierungen ab, die ein Agent oder eine Kollegin neben dem Entwurf hinterlassen hat.",
     "review.add": "Hinzufügen",
     "review.ago_days": "vor {n} T",
     "review.ago_hours": "vor {n} h",
@@ -154,7 +154,7 @@
     "review.delete_ask": "Diese Markierung und ihre Bilder löschen?",
     "review.done_by": "Erledigt von {by}: {reason}",
     "review.edit_feature": "{name} bearbeiten",
-    "review.empty": "Hier gibt es keine Markierungen. Drücken Sie „Hier markieren“ oder M, um eine Notiz an das Modell zu heften.",
+    "review.empty": "Hier gibt es keine Markierungen. Drücke „Hier markieren“ oder M, um eine Notiz an das Modell zu heften.",
     "review.filter_all": "Alle {count}",
     "review.filter_done": "Erledigt {count}",
     "review.filter_open": "Offen {count}",
@@ -166,7 +166,7 @@
     "review.hint": "Neueste zuerst · die Nadeln folgen dem Filter",
     "review.in_browser": "in diesem Browser gespeichert",
     "review.mark": "Hier markieren",
-    "review.mark_tip": "Eine Notiz an das Modell heften: klicken Sie, wohin sie gehört. M heftet sie an das, worauf der Zeiger steht.",
+    "review.mark_tip": "Eine Notiz an das Modell heften: klicke, wohin sie gehört. M heftet sie an das, worauf der Zeiger steht.",
     "review.marked": "Markiert von {by} · {ago}",
     "review.moved_line": "Worauf sie steht, hat sich seit dem Markieren bewegt",
     "review.new": "Neu",
@@ -184,7 +184,7 @@
     "review.one_reply": "1 Antwort",
     "review.pictures": "{count} Bilder",
     "review.pictures_label": "Bilder (PNG oder JPEG)",
-    "review.placing": "Klicken Sie, wohin die Markierung gehört; Esc beendet.",
+    "review.placing": "Klicke, wohin die Markierung gehört; Esc beendet.",
     "review.reject": "Ablehnen…",
     "review.reject_go": "Ablehnen",
     "review.reject_hint": "Warum wird es nicht gemacht?",
@@ -207,7 +207,7 @@
     "review.status_open": "Offen",
     "review.status_rejected": "Abgelehnt",
     "review.title": "Prüfung",
-    "review.unsaved": "Speichern Sie den Entwurf zuerst: seine Markierungen liegen in einer Datei daneben."
+    "review.unsaved": "Speichere den Entwurf zuerst: seine Markierungen liegen in einer Datei daneben."
   },
   "he": {
     "cmd.view_review": "סקירה",

@@ -18,7 +18,7 @@
     "forms.edit_face.kept_help": "Ein Abstand, der einen Parameter nennt, bleibt erhalten: Die Fläche folgt, wenn sich der Parameter ändert.",
     "forms.edit_face.kept_move": "{points}: {offsets}",
     "forms.edit_face.kept_moves": "Verschiebungen, die Parametern folgen",
-    "forms.edit_face.needs_unit": "Schreiben Sie hinter jede Zahl eine Einheit, zum Beispiel 1 mm."
+    "forms.edit_face.needs_unit": "Schreib hinter jede Zahl eine Einheit, zum Beispiel 1 mm."
   },
   "he": {
     "cmd.form.edit_face.move": "הזזת נקודות לפי ביטוי",

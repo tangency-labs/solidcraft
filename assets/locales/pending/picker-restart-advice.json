@@ -12,10 +12,10 @@
     "file.picker_save_first": "احفظ تغييراتك أولًا من «ملف > حفظ»، فهو لا يحتاج إلى مربع حوار للتصميم الذي له ملف."
   },
   "de": {
-    "file.picker_keep_open": "Beenden Sie noch nicht: Ein Entwurf ohne Datei kann nur über den Dialog gespeichert werden, und es konnte keine Kopie davon aufbewahrt werden.",
-    "file.picker_kept_copy": "SolidCraft hat eine Kopie jedes Entwurfs aufbewahrt, den es ohne den Dialog nicht speichern kann: Wenn beim Beenden gefragt wird, können Sie für diese „Nicht speichern“ wählen; beim nächsten Öffnen bietet SolidCraft an, sie wiederherzustellen.",
-    "file.picker_restart": "Beenden Sie SolidCraft, öffnen Sie es erneut und versuchen Sie es dann noch einmal.",
-    "file.picker_save_first": "Speichern Sie zuerst Ihre Änderungen mit Datei > Speichern; für einen Entwurf, der schon eine Datei hat, ist dafür kein Dialog nötig."
+    "file.picker_keep_open": "Beende SolidCraft noch nicht: Ein Entwurf ohne Datei kann nur über den Dialog gespeichert werden, und es konnte keine Kopie davon aufbewahrt werden.",
+    "file.picker_kept_copy": "SolidCraft hat eine Kopie jedes Entwurfs aufbewahrt, den es ohne den Dialog nicht speichern kann: Wenn beim Beenden gefragt wird, kannst du für diese „Nicht speichern“ wählen; beim nächsten Öffnen bietet SolidCraft an, sie wiederherzustellen.",
+    "file.picker_restart": "Beende SolidCraft, öffne es erneut und versuche es dann noch einmal.",
+    "file.picker_save_first": "Speichere zuerst deine Änderungen mit Datei > Speichern; für einen Entwurf, der schon eine Datei hat, ist dafür kein Dialog nötig."
   },
   "he": {
     "file.picker_keep_open": "אין לצאת עדיין: עיצוב ללא קובץ אפשר לשמור רק דרך תיבת הדו-שיח, ולא ניתן היה לשמור עותק שלו.",

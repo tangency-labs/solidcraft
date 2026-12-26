@@ -13,8 +13,8 @@
   },
   "de": {
     "diagnostic.sheet_recognize_fold_on_bend": "Blech kann nicht erkannt werden: Ein Saum oder eine Falte folgt einer Biegung an Fläche `{face}` bei {point}. Diese Torusfläche ist in zwei Richtungen gekrümmt und kann nicht abgewickelt werden. Der Volumenkörper bleibt unverändert.",
-    "diagnostic.sheet_recognize_skip_all": "Dasselbe gilt für: {faces}. Um sie auszulassen, wählen Sie alle diese Flächen unter „Ausgelassene Flächen“ aus.",
-    "diagnostic.sheet_recognize_skip_one": "Um sie auszulassen, wählen Sie diese Fläche unter „Ausgelassene Flächen“ aus.",
+    "diagnostic.sheet_recognize_skip_all": "Dasselbe gilt für: {faces}. Um sie auszulassen, wähle alle diese Flächen unter „Ausgelassene Flächen“ aus.",
+    "diagnostic.sheet_recognize_skip_one": "Um sie auszulassen, wähle diese Fläche unter „Ausgelassene Flächen“ aus.",
     "diagnostic.sheet_recognize_unaccounted_face": "Blech kann nicht erkannt werden: Fläche `{face}` bei {point} gehört zu keinem Blechabschnitt, keiner Biegung, keiner Rolle und keiner Blechkante. Der Volumenkörper bleibt unverändert."
   },
   "he": {

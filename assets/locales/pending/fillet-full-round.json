@@ -9,7 +9,7 @@
   },
   "de": {
     "ui.fillet_full_round": "Vollverrundung",
-    "ui.fillet_full_round_tip": "Wählen Sie drei ebene Flächen desselben Volumenkörpers. Beginnen Sie mit einer Seitenfläche, dann wählen Sie die Stirnfläche und die parallele Seitenfläche. Die Seitenflächen bestimmen den Radius."
+    "ui.fillet_full_round_tip": "Wähle drei ebene Flächen desselben Volumenkörpers. Beginne mit einer Seitenfläche, dann wähle die Stirnfläche und die parallele Seitenfläche. Die Seitenflächen bestimmen den Radius."
   },
   "he": {
     "ui.fillet_full_round": "עיגול מלא",

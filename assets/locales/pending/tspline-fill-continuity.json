@@ -13,7 +13,7 @@
   },
   "de": {
     "ui.tspline.all_sides_continuity": "Stetigkeit aller Seiten",
-    "ui.tspline.points_refitted": "Von Ihnen verschobene Punkte, die jetzt den Kanten folgen: {count}"
+    "ui.tspline.points_refitted": "Von dir verschobene Punkte, die jetzt den Kanten folgen: {count}"
   },
   "ko": {
     "ui.tspline.all_sides_continuity": "모든 변의 연속성",

@@ -45,7 +45,7 @@
     "update.running_windows": "{count} SolidCraft-Fenster",
     "update.running_windows_one": "1 SolidCraft-Fenster",
     "update.update_when_closed": "Aktualisieren, wenn sie geschlossen sind",
-    "update.others_running_close_yourself": "Aus dieser Installation läuft noch: {what}. Solange sie laufen, kann das Update SolidCraft nicht ersetzen. Schließen Sie diese SolidCraft-Fenster selbst, damit jedes nach ungespeicherten Konstruktionen fragen kann; „Aktualisieren, wenn sie geschlossen sind“ beendet die MCP-Server und wartet bis zu einer Minute auf die Fenster."
+    "update.others_running_close_yourself": "Aus dieser Installation läuft noch: {what}. Solange sie laufen, kann das Update SolidCraft nicht ersetzen. Schließe diese SolidCraft-Fenster selbst, damit jedes nach ungespeicherten Konstruktionen fragen kann; „Aktualisieren, wenn sie geschlossen sind“ beendet die MCP-Server und wartet bis zu einer Minute auf die Fenster."
   },
   "he": {
     "update.close_others_and_update": "לסגור ולעדכן",

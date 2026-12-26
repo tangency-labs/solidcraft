@@ -26,16 +26,16 @@
     "ui.split_body.trim.result": "النتيجة"
   },
   "de": {
-    "ui.split_body.trim.body_required": "Wählen Sie den zu trimmenden Körper aus.",
+    "ui.split_body.trim.body_required": "Wähle den zu trimmenden Körper aus.",
     "ui.split_body.trim.fixed_plane": "Feste Ebene {number}",
     "ui.split_body.trim.keep_all": "Alle Teile behalten",
     "ui.split_body.trim.keep_one": "Einen Teil behalten",
     "ui.split_body.trim.pick_piece": "Teil auswählen",
     "ui.split_body.trim.piece": "Zu behaltender Teil",
-    "ui.split_body.trim.piece_help": "Klicken Sie auf einen Teil in der Vorschau oder wählen Sie ihn hier aus. Die übrigen Teile werden entfernt.",
-    "ui.split_body.trim.piece_required": "Wählen Sie den Teil aus, den Sie behalten möchten.",
+    "ui.split_body.trim.piece_help": "Klicke auf einen Teil in der Vorschau oder wähle ihn hier aus. Die übrigen Teile werden entfernt.",
+    "ui.split_body.trim.piece_required": "Wähle den Teil aus, den du behalten möchtest.",
     "ui.split_body.trim.planes": "Trimmebenen",
-    "ui.split_body.trim.planes_required": "Wählen Sie eine oder mehrere Trimmebenen aus.",
+    "ui.split_body.trim.planes_required": "Wähle eine oder mehrere Trimmebenen aus.",
     "ui.split_body.trim.result": "Ergebnis"
   },
   "es": {

@@ -13,13 +13,13 @@
   "de": {
     "FINISH FORM": "FORM FERTIGSTELLEN",
     "SYMMETRY": "SYMMETRIE",
-    "help.form.prototype.commit": "Verlässt den Formmodus und passt den Käfig als CAD an: Ein geschlossener Käfig wird zum Volumenkörper, ein offener zur Fläche. Bearbeiten Sie das Form-Feature später, um seine Gestalt zu ändern.",
+    "help.form.prototype.commit": "Verlässt den Formmodus und passt den Käfig als CAD an: Ein geschlossener Käfig wird zum Volumenkörper, ein offener zur Fläche. Bearbeite das Form-Feature später, um seine Gestalt zu ändern.",
     "help.form.prototype.close": "Verlässt den Formmodus, ohne die Form zu behalten. Die Konstruktion bleibt, wie sie vor dem Öffnen war.",
-    "help.form.prototype.insert_edge": "Fügt dort, wo Sie klicken, einen Kantenring quer über den Käfig ein. Verwenden Sie es, um Details hinzuzufügen, wo die Form mehr Kontrolle braucht.",
-    "help.form.prototype.insert_points": "Fügt dort, wo Sie klicken, Punkte auf den Kanten des Käfigs ein. Verwenden Sie es, um neue Kontrollpunkte genau zu setzen.",
-    "help.form.prototype.weld": "Verbindet die gewählten Randkanten, sodass zwei offene Teile des Käfigs eins werden. Verwenden Sie es, um eine Lücke zwischen Formteilen zu schließen.",
-    "help.form.prototype.unweld": "Trennt den Käfig entlang der gewählten Kanten und lässt offene Ränder zurück. Verwenden Sie es, um ein Teil abzutrennen oder ein Loch zu öffnen.",
-    "help.form.prototype.make_symmetric": "Spiegelt eine Seite des Käfigs an einer Ebene auf die andere. Verwenden Sie es, um eine Form symmetrisch zu machen, nachdem Sie eine Hälfte bearbeitet haben."
+    "help.form.prototype.insert_edge": "Fügt dort, wo du klickst, einen Kantenring quer über den Käfig ein. Verwende es, um Details hinzuzufügen, wo die Form mehr Kontrolle braucht.",
+    "help.form.prototype.insert_points": "Fügt dort, wo du klickst, Punkte auf den Kanten des Käfigs ein. Verwende es, um neue Kontrollpunkte genau zu setzen.",
+    "help.form.prototype.weld": "Verbindet die gewählten Randkanten, sodass zwei offene Teile des Käfigs eins werden. Verwende es, um eine Lücke zwischen Formteilen zu schließen.",
+    "help.form.prototype.unweld": "Trennt den Käfig entlang der gewählten Kanten und lässt offene Ränder zurück. Verwende es, um ein Teil abzutrennen oder ein Loch zu öffnen.",
+    "help.form.prototype.make_symmetric": "Spiegelt eine Seite des Käfigs an einer Ebene auf die andere. Verwende es, um eine Form symmetrisch zu machen, nachdem du eine Hälfte bearbeitet hast."
   },
   "ko": {
     "FINISH FORM": "자유형 형상 완료",

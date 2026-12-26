@@ -4,8 +4,8 @@
     "sketch.error.break_needs_two_places": "A closed curve breaks between two places where another curve crosses it or a point is on it. Add what is missing, then use Break."
   },
   "de": {
-    "sketch.error.break_needs_a_place": "Keine andere Kurve kreuzt diese Kurve, und es liegt kein Punkt darauf. Zeichnen Sie eine Kurve darüber oder setzen Sie einen Punkt darauf, und trennen Sie sie dann auf.",
-    "sketch.error.break_needs_two_places": "Eine geschlossene Kurve wird zwischen zwei Stellen aufgetrennt, an denen eine andere Kurve sie kreuzt oder ein Punkt auf ihr liegt. Ergänzen Sie, was fehlt, und trennen Sie sie dann auf."
+    "sketch.error.break_needs_a_place": "Keine andere Kurve kreuzt diese Kurve, und es liegt kein Punkt darauf. Zeichne eine Kurve darüber oder setze einen Punkt darauf, und trenne sie dann auf.",
+    "sketch.error.break_needs_two_places": "Eine geschlossene Kurve wird zwischen zwei Stellen aufgetrennt, an denen eine andere Kurve sie kreuzt oder ein Punkt auf ihr liegt. Ergänze, was fehlt, und trenne sie dann auf."
   },
   "ko": {
     "sketch.error.break_needs_a_place": "이 곡선과 교차하는 곡선도, 곡선 위의 점도 없습니다. 곡선을 가로지르는 곡선을 그리거나 곡선 위에 점을 놓은 다음 끊기를 사용하세요.",

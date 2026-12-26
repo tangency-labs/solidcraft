@@ -16,7 +16,7 @@
     "ui.save_part_file_done": "Als Teiledatei gespeichert und verknüpft.",
     "ui.split_part_files": "In Teiledateien aufteilen",
     "ui.split_part_files_done": "Jede Komponente liegt jetzt in einer eigenen Teiledatei und ist hier verknüpft.",
-    "ui.split_part_files_save_first": "Speichern Sie die Konstruktion zuerst: Die Teiledateien kommen daneben.",
+    "ui.split_part_files_save_first": "Speichere die Konstruktion zuerst: Die Teiledateien kommen daneben.",
     "ui.split_part_files_none": "Keine Komponente auf oberster Ebene kann in eine Teiledatei."
   },
   "ar": {

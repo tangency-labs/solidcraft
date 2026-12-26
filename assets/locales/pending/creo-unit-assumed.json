@@ -10,8 +10,8 @@
     "import_report.unit_assumed_positions": "Length unit not recognised in {files}: the positions of the parts it places were taken as millimetres."
   },
   "de": {
-    "import_report.unit_assumed": "Die Längeneinheit der Datei wurde nicht erkannt, daher wurden ihre Maße als Millimeter gelesen. Wurde sie in Zoll gezeichnet, skalieren Sie sie mit 25,4.",
-    "import_report.unit_assumed_parts": "Längeneinheit nicht erkannt in {files}: Die Maße wurden als Millimeter gelesen. Wurde ein Teil in Zoll gezeichnet, skalieren Sie nur dieses Teil mit 25,4.",
+    "import_report.unit_assumed": "Die Längeneinheit der Datei wurde nicht erkannt, daher wurden ihre Maße als Millimeter gelesen. Wurde sie in Zoll gezeichnet, skaliere sie mit 25,4.",
+    "import_report.unit_assumed_parts": "Längeneinheit nicht erkannt in {files}: Die Maße wurden als Millimeter gelesen. Wurde ein Teil in Zoll gezeichnet, skaliere nur dieses Teil mit 25,4.",
     "import_report.unit_assumed_positions": "Längeneinheit nicht erkannt in {files}: Die Positionen der darin platzierten Teile wurden als Millimeter gelesen."
   },
   "ar": {

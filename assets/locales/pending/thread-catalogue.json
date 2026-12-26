@@ -50,7 +50,7 @@
   "de": {
     "hole.class_band": "Klasse {class}: Bohrung {low} bis {high} mm",
     "hole.class_band_inch": "Klasse {class}: Bohrung {low} bis {high} mm ({low_in} bis {high_in} in)",
-    "hole.drill_range_minor": "Keine Bohrertabelle enthält diese Größe: Ihr Bohrer ist der Kerndurchmesser des Innengewindes, {drill} mm (am kleinen Ende eines kegeligen Gewindes). Ein Bohrer von {low} bis {high} mm wird angenommen.",
+    "hole.drill_range_minor": "Keine Bohrertabelle enthält diese Größe: Der passende Bohrer ist der Kerndurchmesser des Innengewindes, {drill} mm (am kleinen Ende eines kegeligen Gewindes). Ein Bohrer von {low} bis {high} mm wird angenommen.",
     "hole.no_drill": "Die Norm gibt für diese Größe keinen Bohrer an",
     "thread.class": "Klasse",
     "thread.cosmetic_only": "Die runde Form eines Rundgewindes wird nie in das Modell geschnitten: Es kann nur kosmetisch sein.",

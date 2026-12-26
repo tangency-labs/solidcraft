@@ -91,11 +91,11 @@
     "ui.drawing_centre_line_tool.holes": "{count} Löcher",
     "ui.drawing_centre_line_tool.line": "2 Bohrungen: je ein Mittelpunktkreuz und eine Mittellinie dazwischen.",
     "ui.drawing_centre_line_tool.none": "Noch keine Bohrungen gewählt.",
-    "ui.drawing_centre_line_tool.not_round": "Wählen Sie einen Kreis oder Bogen.",
-    "ui.drawing_centre_line_tool.one": "1 Bohrung: Wählen Sie eine weitere für eine Mittellinie.",
-    "ui.drawing_centre_line_tool.one_view": "Wählen Sie Bohrungen in einer Ansicht: Diese Bohrung liegt in einer anderen Ansicht.",
+    "ui.drawing_centre_line_tool.not_round": "Wähle einen Kreis oder Bogen.",
+    "ui.drawing_centre_line_tool.one": "1 Bohrung: Wähle eine weitere für eine Mittellinie.",
+    "ui.drawing_centre_line_tool.one_view": "Wähle Bohrungen in einer Ansicht: Diese Bohrung liegt in einer anderen Ansicht.",
     "ui.drawing_centre_line_tool.overshoot": "Überstand",
-    "ui.drawing_centre_line_tool.pick": "Klicken Sie Bohrungen in einer Zeichnungsansicht an. 2 Bohrungen ergeben je ein Mittelpunktkreuz und eine Mittellinie dazwischen, 3 oder mehr einen Lochkreis.",
+    "ui.drawing_centre_line_tool.pick": "Klicke Bohrungen in einer Zeichnungsansicht an. 2 Bohrungen ergeben je ein Mittelpunktkreuz und eine Mittellinie dazwischen, 3 oder mehr einen Lochkreis.",
     "ui.drawing_panel.center_line": "Mittellinie"
   },
   "ko": {

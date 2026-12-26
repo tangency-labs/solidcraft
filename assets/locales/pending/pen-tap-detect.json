@@ -22,12 +22,12 @@
     "ui.pen_tap_label_1_eraser": "Stift mit 1 Seitentaste und Radierer",
     "ui.pen_tap_label_2": "Stift mit 2 Seitentasten",
     "ui.pen_tap_label_2_eraser": "Stift mit 2 Seitentasten und Radierer",
-    "ui.pen_tap_matched": "Ihr Stift wurde anhand seiner Eingabeberichte erkannt.",
-    "ui.pen_tap_page_fallback": "Dieser Browser hat den Stiftfilter abgelehnt. Versuchen Sie es erneut, um Digitalisiergeräte anzuzeigen.",
-    "ui.pen_tap_refused": "Der Browser oder das Betriebssystem blockiert Stiftberichte. Wählen Sie unten einen Stift.",
-    "ui.pen_tap_restored": "Ihr Stift wurde aus den Geräteberechtigungen dieses Browsers wiederhergestellt.",
-    "ui.pen_tap_unmatched": "Das Tippen hat keinen eindeutigen Stift erkannt. Wählen Sie unten einen Stift oder versuchen Sie es erneut.",
-    "ui.pen_tap_wait": "Tippen Sie mit dem Stift auf den Bildschirm. Heben Sie die Spitze zum Abschluss an."
+    "ui.pen_tap_matched": "Dein Stift wurde anhand seiner Eingabeberichte erkannt.",
+    "ui.pen_tap_page_fallback": "Dieser Browser hat den Stiftfilter abgelehnt. Versuche es erneut, um Digitalisiergeräte anzuzeigen.",
+    "ui.pen_tap_refused": "Der Browser oder das Betriebssystem blockiert Stiftberichte. Wähle unten einen Stift.",
+    "ui.pen_tap_restored": "Dein Stift wurde aus den Geräteberechtigungen dieses Browsers wiederhergestellt.",
+    "ui.pen_tap_unmatched": "Das Tippen hat keinen eindeutigen Stift erkannt. Wähle unten einen Stift oder versuche es erneut.",
+    "ui.pen_tap_wait": "Tippe mit dem Stift auf den Bildschirm. Hebe die Spitze zum Abschluss an."
   },
   "ja": {
     "ui.pen_tap_find": "タップしてペンを探す",

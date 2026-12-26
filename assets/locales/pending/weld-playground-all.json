@@ -82,7 +82,7 @@
     "ui.weld.passes_layout": "Raupen pro Lage",
     "ui.weld.passes_layout.hint": "Wurzel zuerst, z. B. 1, 2, 3",
     "ui.weld.passes_layout.invalid": "Raupen pro Lage: ganze Zahlen größer null, z. B. 1, 2, 3",
-    "ui.weld.path.one_sketch": "Eine frei liegende Schweißnaht verläuft entlang der Kurven einer einzigen Skizze: Wählen Sie alle Kurven in derselben Skizze.",
+    "ui.weld.path.one_sketch": "Eine frei liegende Schweißnaht verläuft entlang der Kurven einer einzigen Skizze: Wähle alle Kurven in derselben Skizze.",
     "ui.weld.builds_as.fusion": "Wird als Schmelzschweißnaht erzeugt (Schweißkappe und Schmelzzone)",
     "ui.weld.builds_as.fusion_seam": "Wird als Schmelzschweißnaht erzeugt; über einem Steg als Durchschweißnaht",
     "ui.weld.builds_as.none": "Dieses Verfahren erzeugt noch keine Schweißraupe",

@@ -1,7 +1,7 @@
 {
   "en": { "diagnostic.bom_missing_suppressions": "Suppressed parts were not recorded for the linked design `{design}`. This list may count them. Run Update Links to read the design again." },
   "ar": { "diagnostic.bom_missing_suppressions": "لم تُسجّل الأجزاء المعطّلة في التصميم المرتبط «{design}». قد يشملها العدد في هذه القائمة. اختر «تحديث الروابط» لإعادة قراءة التصميم." },
-  "de": { "diagnostic.bom_missing_suppressions": "Für die verknüpfte Konstruktion „{design}“ wurde nicht gespeichert, welche Teile unterdrückt sind. Diese Liste zählt sie möglicherweise mit. Wählen Sie „Verknüpfungen aktualisieren“, um die Konstruktion erneut einzulesen." },
+  "de": { "diagnostic.bom_missing_suppressions": "Für die verknüpfte Konstruktion „{design}“ wurde nicht gespeichert, welche Teile unterdrückt sind. Diese Liste zählt sie möglicherweise mit. Wähle „Verknüpfungen aktualisieren“, um die Konstruktion erneut einzulesen." },
   "fr": { "diagnostic.bom_missing_suppressions": "Les pièces désactivées de la conception liée « {design} » n’ont pas été enregistrées. Cette liste peut les compter. Choisissez « Mettre à jour les liens » pour relire la conception." },
   "he": { "diagnostic.bom_missing_suppressions": "החלקים המושבתים בתכנון המקושר „{design}” לא נרשמו וייתכן שהם נספרים ברשימה. יש לבחור ב„עדכון קישורים” כדי לקרוא את התכנון מחדש." },
   "ja": { "diagnostic.bom_missing_suppressions": "リンク先の設計「{design}」で抑制された部品の情報が記録されていないため、この一覧に含まれる場合があります。「リンクを更新」で設計を読み直してください。" },

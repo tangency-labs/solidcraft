@@ -22,9 +22,9 @@
   },
   "de": {
     "ui.pen_detect": "Meinen Stift erkennen",
-    "ui.pen_detect_cancelled": "Kein Gerät ausgewählt. Sie können Tasten weiterhin durch Drücken erkennen lassen.",
-    "ui.pen_detect_found": "Funktionen aus dem Digitalisierer-Deskriptor gelesen. Diese können für mehrere Stifte gelten; die letzte Stiftprobe zeigt weiterhin nur die Meldungen Ihres Stifts.",
-    "ui.pen_detect_unavailable": "Der Browser konnte keinen Stift-Deskriptor lesen. Drücken Sie jede Stifttaste beim Schweben über der Ansicht oder beim Berühren.",
+    "ui.pen_detect_cancelled": "Kein Gerät ausgewählt. Du kannst Tasten weiterhin durch Drücken erkennen lassen.",
+    "ui.pen_detect_found": "Funktionen aus dem Digitalisierer-Deskriptor gelesen. Diese können für mehrere Stifte gelten; die letzte Stiftprobe zeigt weiterhin nur die Meldungen deines Stifts.",
+    "ui.pen_detect_unavailable": "Der Browser konnte keinen Stift-Deskriptor lesen. Drücke jede Stifttaste beim Schweben über der Ansicht oder beim Berühren.",
     "ui.pen_detected": "Erkannt",
     "ui.pen_discovery_hint": "Tasten erscheinen, sobald der Stift sie meldet, auch beim Schweben. Browser können über Zeigerereignisse keine ungedrückten Tasten auflisten. Manche Radierertasten melden sich nur bei Berührung.",
     "ui.pen_proximity": "Näherungsmeldung"

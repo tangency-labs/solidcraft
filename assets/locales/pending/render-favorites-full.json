@@ -9,7 +9,7 @@
     "render.library_favorites_full": "تحتفظ مكتبة العرض بما لا يزيد على {limit} من العناصر المفضلة. أزل واحدًا أولًا."
   },
   "de": {
-    "render.library_favorites_full": "Die Renderbibliothek behält höchstens {limit} Favoriten. Entfernen Sie zuerst einen."
+    "render.library_favorites_full": "Die Renderbibliothek behält höchstens {limit} Favoriten. Entferne zuerst einen."
   },
   "he": {
     "render.library_favorites_full": "ספריית הרינדור שומרת לכל היותר {limit} מועדפים. יש להסיר אחד תחילה."

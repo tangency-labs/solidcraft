@@ -12,7 +12,7 @@
   "de": {
     "ui.fillet_drop_missing_edges": "Fehlende Kanten verwerfen und anwenden",
     "ui.fillet_missing_edge": "Fehlende Kante bei ({point})",
-    "ui.fillet_missing_edges": "Gespeicherte Kanten, die nicht mehr existieren: {count}. Sie stehen rot oben unter Kanten. Entfernen Sie sie dort, oder verwerfen Sie alle und wenden Sie an."
+    "ui.fillet_missing_edges": "Gespeicherte Kanten, die nicht mehr existieren: {count}. Sie stehen rot oben unter Kanten. Entferne sie dort, oder verwirf alle und wende an."
   },
   "he": {
     "ui.fillet_drop_missing_edges": "להשמיט את המקצועות החסרים ולהחיל",

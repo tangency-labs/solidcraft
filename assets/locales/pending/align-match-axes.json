@@ -14,16 +14,16 @@
   },
   "de": {
     "align.axes_tip": "U, V und W sind die rote, grüne und blaue Achse des Ausgangssystems. Ein Quadrat sperrt die Verschiebung, ein Ring die Drehung.",
-    "align.enable_axis": "Lassen Sie mindestens eine Verschiebung oder Drehung zu.",
-    "align.frame_pick": "Wählen Sie eine Fläche, Kante, einen Punkt, eine Ebene, Achse oder Komponente.",
+    "align.enable_axis": "Lass mindestens eine Verschiebung oder Drehung zu.",
+    "align.frame_pick": "Wähle eine Fläche, Kante, einen Punkt, eine Ebene, Achse oder Komponente.",
     "align.from_u": "Von U",
     "align.match": "Koordinatensysteme ausrichten",
-    "align.match_tip": "Ursprünge und Richtungen ausrichten. Umkehren macht die Normalen parallel. Mit 180° kehren Sie U um.",
-    "align.same_part": "Wählen Sie die U-Richtung auf derselben Komponente wie das Koordinatensystem.",
+    "align.match_tip": "Ursprünge und Richtungen ausrichten. Umkehren macht die Normalen parallel. Mit 180° kehrst du U um.",
+    "align.same_part": "Wähle die U-Richtung auf derselben Komponente wie das Koordinatensystem.",
     "align.to_u": "Bis U",
     "align.travel": "Verschieben entlang",
     "align.turn": "Drehen um",
-    "align.u_tip": "Optional. Wählen Sie eine quer zur Flächennormalen, Kreisachse, Ebenennormalen oder Achse verlaufende Kante oder Achse für U."
+    "align.u_tip": "Optional. Wähle eine quer zur Flächennormalen, Kreisachse, Ebenennormalen oder Achse verlaufende Kante oder Achse für U."
   },
   "en": {
     "align.axes_tip": "U, V and W are the red, green and blue axes of the starting frame. A square locks travel and a ring locks rotation.",

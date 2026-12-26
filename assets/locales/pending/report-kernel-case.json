@@ -19,9 +19,9 @@
     "report.kernel_case": "Geometrie der fehlgeschlagenen Operation beifügen (Kernel-Fall)",
     "report.kernel_case_building": "Kernel-Fall wird erstellt…",
     "report.kernel_case_cancel": "Abbrechen",
-    "report.kernel_case_elsewhere": "Wechseln Sie zurück zu {name}, um seinen Kernel-Fall beizufügen.",
+    "report.kernel_case_elsewhere": "Wechsle zurück zu {name}, um seinen Kernel-Fall beizufügen.",
     "report.kernel_case_none": "Dieser Fehler liegt nicht am Geometriekernel (oder die Operation gelingt jetzt), daher gibt es keinen Kernel-Fall zum Beifügen.",
-    "report.kernel_case_note": "Nur die Formen, die die fehlgeschlagene Operation verwendet hat, nicht Ihr ganzes Design. Wir bewahren sie privat als Testfall auf, zusammen mit Ihrem Modell, wenn Sie es beifügen, damit wir sicherstellen können, dass das nie wieder kaputtgeht. Nur das SolidCraft-Team sieht sie, und Sie können jederzeit verlangen, dass wir sie löschen."
+    "report.kernel_case_note": "Nur die Formen, die die fehlgeschlagene Operation verwendet hat, nicht dein ganzes Design. Wir bewahren sie privat als Testfall auf, zusammen mit deinem Modell, wenn du es beifügst, damit wir sicherstellen können, dass das nie wieder kaputtgeht. Nur das SolidCraft-Team sieht sie, und du kannst jederzeit verlangen, dass wir sie löschen."
   },
   "he": {
     "report.kernel_case": "לכלול את הגאומטריה של הפעולה שנכשלה (מקרה ליבה)",

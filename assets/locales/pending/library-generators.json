@@ -18,6 +18,6 @@
     "ui.generator.parts_library": "从零件库安装包含零件生成器的库，或将生成器包添加到 {folder}。"
   },
   "de": {
-    "ui.generator.parts_library": "Installieren Sie eine Bibliothek mit Bauteilgeneratoren aus der Teilebibliothek, oder fügen Sie Generatorpakete zu {folder} hinzu."
+    "ui.generator.parts_library": "Installiere eine Bibliothek mit Bauteilgeneratoren aus der Teilebibliothek, oder füge Generatorpakete zu {folder} hinzu."
   }
 }

@@ -11,7 +11,7 @@
   },
   "de": {
     "parameters.hierarchy.child": "Neue Untergruppe",
-    "parameters.hierarchy.choose_group": "Die Gruppe des Entwurfs wurde entfernt. Wählen Sie „Parameter hinzufügen“ in einer anderen Gruppe.",
+    "parameters.hierarchy.choose_group": "Die Gruppe des Entwurfs wurde entfernt. Wähle „Parameter hinzufügen“ in einer anderen Gruppe.",
     "parameters.hierarchy.finish_draft": "Den aktuellen Parameterentwurf zuerst abschließen oder verwerfen.",
     "parameters.hierarchy.move": "Gruppe verschieben nach",
     "parameters.hierarchy.namespace": "Gruppenname in Ausdrücken verwenden",

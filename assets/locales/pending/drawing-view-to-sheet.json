@@ -8,7 +8,7 @@
   },
   "de": {
     "ui.drawing_view_to_sheet.here": "Die Ansicht ist auf diesem Blatt.",
-    "ui.drawing_view_to_sheet.select_view": "Wählen Sie zuerst eine Ansicht auf dem Blatt.",
+    "ui.drawing_view_to_sheet.select_view": "Wähle zuerst eine Ansicht auf dem Blatt.",
     "ui.drawing_view_to_sheet.moved": "Nach {sheet} verschoben.",
     "ui.drawing_view_to_sheet.copied": "Nach {sheet} kopiert.",
     "ui.drawing_view_to_sheet.outside": "Ansichten außerhalb des Zeichenbereichs von {sheet}: {count}."

@@ -12,10 +12,10 @@
     "ui.reach_finish_edit": "أنه التعديل الحالي أو ألغِه قبل سحب قطعة."
   },
   "de": {
-    "ui.joints_none_move": "Noch kann sich kein Gelenk bewegen. Fügen Sie zuerst mit „Gelenk“ eines hinzu.",
-    "ui.reach_by_dragging": "Ziehen Sie das Teil in der Ansicht an die gewünschte Stelle. Seine Gelenke folgen innerhalb ihrer Grenzen.",
-    "ui.reach_enable_drag": "Wählen Sie in der Navigationsleiste unter „Ziehen“ eine andere Option als „Nichts“, um Teile zu bewegen.",
-    "ui.reach_finish_edit": "Beenden Sie die Bearbeitung oder brechen Sie sie ab, bevor Sie ein Teil ziehen."
+    "ui.joints_none_move": "Noch kann sich kein Gelenk bewegen. Füge zuerst mit „Gelenk“ eines hinzu.",
+    "ui.reach_by_dragging": "Ziehe das Teil in der Ansicht an die gewünschte Stelle. Seine Gelenke folgen innerhalb ihrer Grenzen.",
+    "ui.reach_enable_drag": "Wähle in der Navigationsleiste unter „Ziehen“ eine andere Option als „Nichts“, um Teile zu bewegen.",
+    "ui.reach_finish_edit": "Beende die Bearbeitung oder brich sie ab, bevor du ein Teil ziehst."
   },
   "he": {
     "ui.joints_none_move": "אין עדיין מפרק שיכול לנוע. הוסיפו אחד תחילה באמצעות מפרק.",

@@ -22,9 +22,9 @@
     "cmd.design_notes.list": "Gespeicherte Notizen auflisten",
     "cmd.design_notes.record": "Notizen speichern",
     "ui.agent_chat_delete_notes": "Gespeicherte Notizen löschen ({count})",
-    "ui.agent_chat_notes_deleted": "Gespeicherte Notizen gelöscht. Speichern Sie den Entwurf, um sie auch aus der Datei zu entfernen.",
+    "ui.agent_chat_notes_deleted": "Gespeicherte Notizen gelöscht. Speichere den Entwurf, um sie auch aus der Datei zu entfernen.",
     "ui.agent_chat_save_notes": "Notizen speichern",
-    "ui.agent_chat_save_notes_tip": "Bei jeder Änderung durch den Assistenten eine Notiz im Entwurf speichern: die Uhrzeit, Ihre Anfrage und die geänderten Merkmale und Parameter. Die Notizen stehen in der Entwurfsdatei und werden mit ihr weitergegeben."
+    "ui.agent_chat_save_notes_tip": "Bei jeder Änderung durch den Assistenten eine Notiz im Entwurf speichern: die Uhrzeit, deine Anfrage und die geänderten Merkmale und Parameter. Die Notizen stehen in der Entwurfsdatei und werden mit ihr weitergegeben."
   },
   "he": {
     "cmd.design_notes.clear": "מחיקת ההערות השמורות",

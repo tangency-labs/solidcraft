@@ -18,6 +18,6 @@
     "forms.prototype.create_primitive_locked": "新的基本形状会替换您的编辑。请撤销这些编辑，或取消造型，以从其他基本形状开始。"
   },
   "de": {
-    "forms.prototype.create_primitive_locked": "Ein neuer Grundkörper würde Ihre Änderungen ersetzen. Machen Sie sie rückgängig oder brechen Sie die Form ab, um mit einem anderen Grundkörper zu beginnen."
+    "forms.prototype.create_primitive_locked": "Ein neuer Grundkörper würde deine Änderungen ersetzen. Mache sie rückgängig oder brich die Form ab, um mit einem anderen Grundkörper zu beginnen."
   }
 }

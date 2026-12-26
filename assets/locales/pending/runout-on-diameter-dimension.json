@@ -9,7 +9,7 @@
     "ui.drawing_gdt.why_runout_needs_surface": "Házení předepisuje plochu: vyberte její plochu, hranu nebo na výkresu kótu jejího průměru."
   },
   "de": {
-    "ui.drawing_gdt.why_runout_needs_surface": "Lauf toleriert eine Fläche: Wählen Sie die Fläche, ihre Kante oder, in einer Zeichnung, ihr Durchmessermaß."
+    "ui.drawing_gdt.why_runout_needs_surface": "Lauf toleriert eine Fläche: Wähle die Fläche, ihre Kante oder, in einer Zeichnung, ihr Durchmessermaß."
   },
   "en": {
     "ui.drawing_gdt.why_runout_needs_surface": "Runout controls a surface: pick its face, its edge or, on a drawing, its diameter dimension."

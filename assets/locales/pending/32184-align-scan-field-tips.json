@@ -14,7 +14,7 @@
     "scan_align.primary_plane_tip": "Die ebene Bezugsfläche des Scans, die auf der XY-Ebene des Zielsystems landet; ihre Normale wird Z. Eine Ebene oder ebene Fläche wählen oder mindestens 3 Punkte, die nicht auf einer Linie liegen (durch mehr Punkte wird eine Ebene eingepasst).",
     "scan_align.direction_tip": "Die Richtung am Scan, die zur X-Achse des Zielsystems wird, nachdem sie in die Primärebene projiziert wurde. Eine Achse oder gerade Kante wählen oder 2 Punkte (vom ersten zum zweiten).",
     "scan_align.origin_tip": "Der Punkt des Scans, der auf dem Ursprung des Zielsystems landet. Einen Punkt wählen oder mehrere, um ihre durchschnittliche Position zu verwenden; gleichmäßig um eine Bohrung oder einen Ring verteilte Punkte ergeben deren Mitte. Er wird zuerst auf die Primärebene projiziert.",
-    "scan_align.target_tip": "Was ausgerichtet wird: eine Punktwolke der Konstruktion oder Netzteile, die Sie auswählen.",
+    "scan_align.target_tip": "Was ausgerichtet wird: eine Punktwolke der Konstruktion oder Netzteile, die du auswählst.",
     "scan_align.target_frame_tip": "Wohin der Scan kommt: das System, auf das Primärebene, Richtung und Ursprung gelegt werden. Weltursprung ist die XY-Ebene der Konstruktion im Ursprung; XZ, YZ oder eine Konstruktionsebene legt die Primärebene auf diese Ebene.",
     "scan_align.flip_normal_tip": "Die Normale der Primärebene umkehren, wenn der Scan sonst kopfüber landet.",
     "scan_align.flip_direction_tip": "Die Richtung umkehren, wenn der Scan sonst entlang X rückwärts zeigt."

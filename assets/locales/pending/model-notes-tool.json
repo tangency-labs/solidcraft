@@ -30,19 +30,19 @@
     "ui.note_type_hint": "اكتب الملاحظة في المربع عند بطاقتها. Enter ينهيها، وShift+Enter يبدأ سطرًا جديدًا."
   },
   "de": {
-    "help.note.add": "Heftet eine Notiz an einen Punkt des Modells, gezeichnet als Hinweisfeld, das immer zu Ihnen zeigt. Damit hinterlassen Sie Erinnerungen und Prüfkommentare genau dort, wo sie gelten.",
+    "help.note.add": "Heftet eine Notiz an einen Punkt des Modells, gezeichnet als Hinweisfeld, das immer zu dir zeigt. Damit hinterlässt du Erinnerungen und Prüfkommentare genau dort, wo sie gelten.",
     "ui.addNoteHere": "Notiz hier hinzufügen",
     "ui.deleteNote": "Löschen",
     "ui.editNote": "Notiz bearbeiten",
     "ui.hideNote": "Ausblenden",
-    "ui.note_pick_first": "Klicken Sie zuerst auf das Modell, wo die Notiz hin soll.",
-    "ui.note_pick_hint": "Klicken Sie auf eine Fläche, eine Kante oder einen Eckpunkt, wo die Notiz hin soll.",
+    "ui.note_pick_first": "Klicke zuerst auf das Modell, wo die Notiz hin soll.",
+    "ui.note_pick_hint": "Klicke auf eine Fläche, eine Kante oder einen Eckpunkt, wo die Notiz hin soll.",
     "ui.note_point": "Punkt",
     "ui.note_point_tip": "Wo die Notiz angeheftet ist: ein Punkt auf einer Fläche, einer Kante oder ein Eckpunkt.",
     "ui.note_text_hint": "Notiz eingeben",
     "ui.note_title": "NOTIZ",
-    "ui.note_type_first": "Geben Sie zuerst den Text der Notiz ein.",
-    "ui.note_type_hint": "Geben Sie die Notiz im Feld an ihrem Hinweis ein. Enter schließt sie ab, Umschalt+Enter beginnt eine neue Zeile."
+    "ui.note_type_first": "Gib zuerst den Text der Notiz ein.",
+    "ui.note_type_hint": "Gib die Notiz im Feld an ihrem Hinweis ein. Enter schließt sie ab, Umschalt+Enter beginnt eine neue Zeile."
   },
   "he": {
     "help.note.add": "מצמיד הערה לנקודה במודל, המוצגת כתווית הפונה אליך תמיד. השתמשו בה כדי להשאיר תזכורות והערות סקירה בדיוק במקום שבו הן חלות.",

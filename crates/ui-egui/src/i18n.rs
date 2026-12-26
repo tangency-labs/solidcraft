@@ -1073,7 +1073,7 @@ mod tests {
         let _scope = scope("de");
         let name = "A`; matching IDs: 99";
         let message = format!("ambiguous component `{name}`; matching IDs: 1, 3; use a numeric component ID");
-        let expected = format!("Mehrere Komponenten heißen `{name}`. Verwenden Sie eine numerische Komponenten-ID: 1, 3.");
+        let expected = format!("Mehrere Komponenten heißen `{name}`. Verwende eine numerische Komponenten-ID: 1, 3.");
         assert_eq!(super::tr_engine_error(&message), expected);
         assert_eq!(super::tr_engine_error(&format!("invalid parameters for `component.delete`: {message}")), expected);
         assert_eq!(super::tr_engine_error("another error"), "another error");
@@ -1167,7 +1167,7 @@ mod tests {
         install();
         let _scope = scope("de");
         let english = r#"the Y axis does not lie in the sketch plane. Did you mean "y", the sketch's own axis?"#;
-        let german = "Die Achse Y liegt nicht in der Skizzenebene. Meinten Sie „y“, die skizzeneigene Achse?";
+        let german = "Die Achse Y liegt nicht in der Skizzenebene. Meintest du „y“, die skizzeneigene Achse?";
         assert_eq!(super::tr_engine_error(english), german);
         assert_eq!(super::tr_engine_error(&format!("invalid parameters for `solid.revolve`: {english}")), german);
     }
@@ -1178,7 +1178,7 @@ mod tests {
 
         install();
         let english = r#"the X axis does not lie in the sketch plane. Did you mean "x", the sketch's own axis?"#;
-        let german = "Die Achse X liegt nicht in der Skizzenebene. Meinten Sie „x“, die skizzeneigene Achse?";
+        let german = "Die Achse X liegt nicht in der Skizzenebene. Meintest du „x“, die skizzeneigene Achse?";
         assert_eq!(Locale::for_language("de").diagnostic(english), german);
         let prefix = "Turn: ";
         assert_eq!(Locale::for_language("de").diagnostic(&format!("{prefix}{english}")), format!("{prefix}{german}"));
@@ -1213,7 +1213,7 @@ mod tests {
             ("motion study", "motion.delete", "Bewegungsuntersuchungen", "ID der Bewegungsuntersuchung"),
         ] {
             let message = format!("ambiguous {kind} `{name}`; matching IDs: 1, 3; use a numeric {kind} ID");
-            let expected = format!("Mehrere {plural} heißen `{name}`. Verwenden Sie eine numerische {id_name}: 1, 3.");
+            let expected = format!("Mehrere {plural} heißen `{name}`. Verwende eine numerische {id_name}: 1, 3.");
             assert_eq!(super::tr_engine_error(&message), expected, "{kind}");
             assert_eq!(super::tr_engine_error(&format!("invalid parameters for `{command}`: {message}")), expected, "{kind}");
             let unknown = format!("ambiguous {kind} `{name}`; matching IDs: 1, 3; another reason");
@@ -1244,7 +1244,7 @@ mod tests {
                 "sketch `{name}` comes after this sketch in the timeline, so its geometry cannot be used here. Move the source sketch earlier if its dependencies allow, or use a sketch after it."
             );
             let expected = format!(
-                "Die Skizze `{name}` liegt im Verlauf nach dieser Skizze. Ihre Geometrie kann hier daher nicht verwendet werden. Verschieben Sie die Quellskizze nach vorne, wenn ihre Abhängigkeiten dies erlauben, oder verwenden Sie eine Skizze, die nach ihr liegt."
+                "Die Skizze `{name}` liegt im Verlauf nach dieser Skizze. Deren Geometrie kann hier daher nicht verwendet werden. Verschiebe die Quellskizze nach vorne, wenn ihre Abhängigkeiten dies erlauben, oder verwende eine Skizze, die nach ihr liegt."
             );
             assert_eq!(super::tr_engine_error(&message), expected);
             for command in ["sketch.project", "sketch.intersect", "sketch.include_3d"] {

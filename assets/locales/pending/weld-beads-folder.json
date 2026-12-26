@@ -46,6 +46,6 @@
     "ui.welds": "Schweißnähte",
     "ui.weld.pick.edge": "{body} · Kante {index}",
     "ui.weld.pick.face": "{body} · Fläche {index}",
-    "ui.weld.pick_in_view": "Klicken Sie in der Ansicht auf Flächen, Kanten oder Eckpunkte; sie erscheinen hier in der Reihenfolge des Anklickens."
+    "ui.weld.pick_in_view": "Klicke in der Ansicht auf Flächen, Kanten oder Eckpunkte; sie erscheinen hier in der Reihenfolge des Anklickens."
   }
 }

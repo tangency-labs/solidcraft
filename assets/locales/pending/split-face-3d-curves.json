@@ -13,14 +13,14 @@
     "ui.split_face_tool_tip": "مستوى، أو وجه (يُمدّ سطحه)، أو منحنى من رسم مستوٍ (تقسم كل منحنياته)، أو منحنيات ثلاثية الأبعاد من رسم واحد (يقسم كل منحنى مختار)"
   },
   "de": {
-    "ui.split_face_curve_gone": "Eine gewählte Kurve ist nicht mehr in ihrer Skizze: Wählen Sie das Trennwerkzeug erneut",
-    "ui.split_face_direction_needs_curves": "Eine Richtung gilt nur für Skizzenkurven: Leeren Sie sie, um an einer Ebene oder Fläche zu trennen",
-    "ui.split_face_direction_pick": "Wählen Sie als Richtung eine Achse, eine gerade Skizzenlinie oder eine Kante",
+    "ui.split_face_curve_gone": "Eine gewählte Kurve ist nicht mehr in ihrer Skizze: Wähle das Trennwerkzeug erneut",
+    "ui.split_face_direction_needs_curves": "Eine Richtung gilt nur für Skizzenkurven: Leere sie, um an einer Ebene oder Fläche zu trennen",
+    "ui.split_face_direction_pick": "Wähle als Richtung eine Achse, eine gerade Skizzenlinie oder eine Kante",
     "ui.split_face_direction_tip": "Optional: die Richtung, in der die Skizzenkurven gezogen werden, um die Flächen zu schneiden. Leer: die Normale der Skizze bei ebenen Kurven, die Normale der Flächen an jeder 3D-Kurve",
     "ui.split_face_keep_direction": "Gespeicherte Richtung beibehalten",
     "ui.split_face_keep_direction_tip": "Aktiviert: Die gespeicherte Richtung gilt, solange keine Richtung gewählt ist. Eine gewählte Richtung gilt stattdessen, ob aktiviert oder nicht, und lässt dieses Häkchen unverändert",
-    "ui.split_face_mixed_curves": "Wählen Sie als Trennwerkzeug entweder 3D-Kurven oder eine Kurve einer ebenen Skizze, nicht beides",
-    "ui.split_face_one_tool": "Wählen Sie eine Ebene oder eine Fläche als Trennwerkzeug, oder Kurven einer Skizze",
+    "ui.split_face_mixed_curves": "Wähle als Trennwerkzeug entweder 3D-Kurven oder eine Kurve einer ebenen Skizze, nicht beides",
+    "ui.split_face_one_tool": "Wähle eine Ebene oder eine Fläche als Trennwerkzeug, oder Kurven einer Skizze",
     "ui.split_face_remove_curve": "Diese Kurve aus dem Trennwerkzeug entfernen",
     "ui.split_face_saved_direction": "Gespeicherte Richtung",
     "ui.split_face_tool_tip": "Eine Ebene, eine Fläche (ihre Oberfläche verlängert), eine Kurve einer ebenen Skizze (alle ihre Kurven trennen) oder 3D-Kurven einer Skizze (jede gewählte trennt)"

@@ -39,7 +39,7 @@
     "ui.pen_button_as_reported": "Wie vom System gemeldet",
     "ui.pen_button_orbit": "Drehen, solange gedrückt",
     "ui.pen_button_right_click": "Rechtsklick",
-    "ui.pen_buttons_hint": "Drücken Sie eine Taste an Ihrem Stift, um sie hier zu finden, und wählen Sie dann, was sie tut."
+    "ui.pen_buttons_hint": "Drücke eine Taste an deinem Stift, um sie hier zu finden, und wähle dann, was sie tut."
   },
   "ko": {
     "ui.pen_button_as_reported": "시스템이 보고하는 대로",

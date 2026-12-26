@@ -6,7 +6,7 @@
     "ui.drop_finish_svg_placement": "أكمل وضع {placing} قبل أن تُفلت ملفات أخرى."
   },
   "de": {
-    "ui.drop_finish_svg_placement": "Schließen Sie zuerst die Platzierung von {placing} ab, bevor Sie weitere Dateien ablegen."
+    "ui.drop_finish_svg_placement": "Schließe zuerst die Platzierung von {placing} ab, bevor du weitere Dateien ablegst."
   },
   "he": {
     "ui.drop_finish_svg_placement": "יש לסיים למקם את {placing} לפני שמשחררים קבצים נוספים."

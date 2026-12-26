@@ -17,7 +17,7 @@
     "ui.drawing_export.lines_kinds": "Nach Linienart",
     "ui.sheet_page.colour.white_one_ink": "Weiß, einfarbig",
     "ui.sheet_page.lines.centre": "Farbe der Mittellinien",
-    "ui.sheet_page.lines.help": "Gilt für das weiße und das dunkle Blatt und für exportierte und gedruckte Dateien. Ein Design kann eigene Farben festlegen; Ihre haben Vorrang. Zurücksetzen stellt die Farbe des Designs wieder her.",
+    "ui.sheet_page.lines.help": "Gilt für das weiße und das dunkle Blatt und für exportierte und gedruckte Dateien. Ein Design kann eigene Farben festlegen; deine haben Vorrang. Zurücksetzen stellt die Farbe des Designs wieder her.",
     "ui.sheet_page.lines.hidden": "Farbe verdeckter Kanten",
     "ui.sheet_page.lines.line": "Farbe der Maßlinien",
     "ui.sheet_page.lines.reset": "Auf Standard zurücksetzen",

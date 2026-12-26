@@ -11,7 +11,7 @@
     "ui.insert_pcb.filter_fabrication": "Gerber-Fertigungsdateien",
     "ui.insert_pcb.filter_kicad": "KiCad-Platine",
     "ui.insert_pcb.web_project": "Leiterplatte einfügen nimmt im Browser die Platine selbst (.kicad_pcb): eine Projektdatei steht für die Platine daneben, die der Browser nicht lesen kann",
-    "ui.insert_pcb.design_gone": "Die Platine wurde für ein Design angefordert, das nicht mehr angezeigt wird: fügen Sie sie erneut ein"
+    "ui.insert_pcb.design_gone": "Die Platine wurde für ein Design angefordert, das nicht mehr angezeigt wird: füge sie erneut ein"
   },
   "ar": {
     "ui.insert_pcb.filter_any": "كل ملفات PCB المدعومة",

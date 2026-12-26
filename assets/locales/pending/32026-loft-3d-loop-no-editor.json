@@ -6,7 +6,7 @@
     "ui.loft_3d_loop_no_editor": "تشكيل انتقالي: لا يمكن لمربع حوار التشكيل الانتقالي تعديل مقطع على حلقة مسطحة في رسم ثلاثي الأبعاد بعد. عدّل التشكيل الانتقالي باستخدام الأمر timeline.redefine."
   },
   "de": {
-    "ui.loft_3d_loop_no_editor": "Erhebung: Der Erhebungsdialog kann einen Querschnitt auf einer ebenen Schleife einer 3D-Skizze noch nicht bearbeiten. Bearbeiten Sie die Erhebung mit dem Befehl timeline.redefine."
+    "ui.loft_3d_loop_no_editor": "Erhebung: Der Erhebungsdialog kann einen Querschnitt auf einer ebenen Schleife einer 3D-Skizze noch nicht bearbeiten. Bearbeite die Erhebung mit dem Befehl timeline.redefine."
   },
   "he": {
     "ui.loft_3d_loop_no_editor": "לופט: חלון הלופט עדיין לא יכול לערוך חתך על לולאה שטוחה של סקיצת תלת־ממד. ערכו את הלופט באמצעות הפקודה timeline.redefine."

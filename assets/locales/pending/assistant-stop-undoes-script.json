@@ -8,7 +8,7 @@
   "de": {
     "ui.agent_chat_stopped_undone_one": "Gestoppt, 1 Schritt rückgängig gemacht",
     "ui.agent_chat_stopped_undone": "Gestoppt, {n} Schritte rückgängig gemacht",
-    "ui.agent_chat_stopped_kept_changed": "Gestoppt. Sie haben die Konstruktion inzwischen geändert, daher bleiben die bereits ausgeführten Schritte erhalten.",
+    "ui.agent_chat_stopped_kept_changed": "Gestoppt. Du hast die Konstruktion inzwischen geändert, daher bleiben die bereits ausgeführten Schritte erhalten.",
     "ui.agent_chat_stopped_kept": "Gestoppt. Die bereits ausgeführten Schritte konnten nicht rückgängig gemacht werden und bleiben in der Konstruktion."
   },
   "es": {

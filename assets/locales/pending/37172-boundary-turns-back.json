@@ -9,7 +9,7 @@
   },
   "de": {
     "diagnostic.boundary_side_eased": "Begrenzungsfläche: Die Tangente über {side} ist auf die Stärke {strength} verkürzt, weil die Fläche dort bei voller Länge auf sich selbst zurücklaufen würde",
-    "diagnostic.boundary_side_turns_back": "Begrenzungsfläche: Die Fläche läuft nahe {side} auf sich selbst zurück, deshalb lehnt „Vernähen“ sie ab: Versuchen Sie dort eine andere Tangentenstärke oder Stetigkeit"
+    "diagnostic.boundary_side_turns_back": "Begrenzungsfläche: Die Fläche läuft nahe {side} auf sich selbst zurück, deshalb lehnt „Vernähen“ sie ab: Versuche dort eine andere Tangentenstärke oder Stetigkeit"
   },
   "he": {
     "diagnostic.boundary_side_eased": "משטח גבולות: המשיק לרוחב {side} קוצר לעוצמה {strength}, כי באורך מלא המשטח היה מתקפל על עצמו שם",

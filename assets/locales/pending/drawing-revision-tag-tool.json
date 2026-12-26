@@ -9,8 +9,8 @@
   },
   "de": {
     "ui.drawing_panel.revision_tag": "Revisionszeichen",
-    "ui.drawing_revision_tag.place": "Klicken Sie auf das Blatt, um ein Zeichen für Revision {revision} zu setzen.",
-    "ui.drawing_revision_tag.no_revision": "Diese Zeichnung hat noch keine Revision. Fügen Sie zuerst eine hinzu: {search}, dann {command}.",
+    "ui.drawing_revision_tag.place": "Klicke auf das Blatt, um ein Zeichen für Revision {revision} zu setzen.",
+    "ui.drawing_revision_tag.no_revision": "Diese Zeichnung hat noch keine Revision. Füge zuerst eine hinzu: {search}, dann {command}.",
     "ui.drawing_revision_tag.shows": "Zeigt Revision {revision}",
     "ui.drawing_revision_tag.text_hint": "Leer lassen, um die Revision anzuzeigen.",
     "ui.drawing_revision_tag.lost": "Seine Revisionszeile wurde gelöscht. Es zeigt weiter {revision}."

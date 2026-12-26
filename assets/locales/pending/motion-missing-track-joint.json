@@ -3,7 +3,7 @@
     "motion.missing_track_joint": "المفصل غير متاح. اختر مفصلًا آخر."
   },
   "de": {
-    "motion.missing_track_joint": "Gelenk nicht verfügbar. Wählen Sie ein anderes Gelenk."
+    "motion.missing_track_joint": "Gelenk nicht verfügbar. Wähle ein anderes Gelenk."
   },
   "en": {
     "motion.missing_track_joint": "Joint unavailable. Select another joint."

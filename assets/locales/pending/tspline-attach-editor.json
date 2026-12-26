@@ -25,7 +25,7 @@
     "ui.tspline.continuity": "Stetigkeit",
     "ui.tspline.detach_side": "Seite lösen",
     "ui.tspline.flip_automatic": "Automatisch",
-    "ui.tspline.pick_edges": "Wählen Sie die Kanten, an die diese Seite angebunden wird, und drücken Sie dann die Eingabetaste. Esc geht zurück."
+    "ui.tspline.pick_edges": "Wähle die Kanten, an die diese Seite angebunden wird, und drücke dann die Eingabetaste. Esc geht zurück."
   },
   "ko": {
     "ui.tspline.attach_side": "변 연결",

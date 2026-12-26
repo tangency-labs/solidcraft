@@ -19,9 +19,9 @@
   },
   "de": {
     "ui.tspline.curves_touch_only": "Neben einer Kurve liegt keine Fläche: Tangential und Krümmung brauchen die Kanten eines Körpers.",
-    "ui.tspline.later_sketch": "{sketch} liegt im Verlauf nach {feature}, daher können seine Kurven nicht angebunden werden. Tipp: Verschieben Sie {feature} im Verlauf hinter {sketch} und binden Sie dann an seine Kurven an.",
-    "ui.tspline.not_before_sketch": "{sketch} ist im Verlauf vor {feature} nicht im Modell, daher können seine Kurven nicht angebunden werden. Tipp: Verschieben Sie {feature} hinter {sketch} und binden Sie dann an seine Kurven an.",
-    "ui.tspline.pick_edges_or_curves": "Wählen Sie die Kanten oder Kurven, an die diese Seite angebunden wird, und drücken Sie dann die Eingabetaste. Esc geht zurück."
+    "ui.tspline.later_sketch": "{sketch} liegt im Verlauf nach {feature}, daher können seine Kurven nicht angebunden werden. Tipp: Verschiebe {feature} im Verlauf hinter {sketch} und binde dann an seine Kurven an.",
+    "ui.tspline.not_before_sketch": "{sketch} ist im Verlauf vor {feature} nicht im Modell, daher können seine Kurven nicht angebunden werden. Tipp: Verschiebe {feature} hinter {sketch} und binde dann an seine Kurven an.",
+    "ui.tspline.pick_edges_or_curves": "Wähle die Kanten oder Kurven, an die diese Seite angebunden wird, und drücke dann die Eingabetaste. Esc geht zurück."
   },
   "ko": {
     "ui.tspline.curves_touch_only": "곡선 옆에는 면이 없습니다. 접선과 곡률에는 바디의 모서리가 필요합니다.",

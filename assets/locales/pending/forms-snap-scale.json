@@ -18,7 +18,7 @@
     "forms.scale_snap.enabled": "Skalierung einrasten",
     "forms.scale_snap.help": "Skaliert in ganzen Vielfachen des Skalierungsschritts ab 1, entlang jeder skalierten Achse oder gleichmäßig mit dem mittleren Griff. Der Schritt bleibt bis zum Loslassen fest. Strg/Cmd setzt das Einrasten aus; Alt ebenfalls, wenn die vorhandene Manipulator-Einstellung dies erlaubt.",
     "forms.scale_snap.increment": "Skalierungsschritt",
-    "forms.scale_snap.invalid": "Geben Sie einen endlichen Skalierungsschritt zwischen 0,001 und 100 ein."
+    "forms.scale_snap.invalid": "Gib einen endlichen Skalierungsschritt zwischen 0,001 und 100 ein."
   },
   "he": {
     "forms.scale_snap.enabled": "הצמדת קנה מידה",

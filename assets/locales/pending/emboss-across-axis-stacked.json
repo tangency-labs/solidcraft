@@ -6,7 +6,7 @@
     "diagnostic.emboss_across_axis": "مستوى المخطط هذا متعامد مع محور الأسطوانة، لذا ستقع كل المقاطع على ارتفاع واحد؛ ارسمها على مستوى موازٍ للمحور"
   },
   "de": {
-    "diagnostic.emboss_across_axis": "Diese Skizzierebene steht senkrecht zur Zylinderachse, sodass alle Profile auf derselben Höhe landen würden; zeichnen Sie sie auf einer Ebene entlang der Achse"
+    "diagnostic.emboss_across_axis": "Diese Skizzierebene steht senkrecht zur Zylinderachse, sodass alle Profile auf derselben Höhe landen würden; zeichne sie auf einer Ebene entlang der Achse"
   },
   "he": {
     "diagnostic.emboss_across_axis": "מישור הסקיצה הזה ניצב לציר הגליל, ולכן כל הפרופילים ינחתו באותו גובה; יש לשרטט אותם על מישור לאורך הציר"

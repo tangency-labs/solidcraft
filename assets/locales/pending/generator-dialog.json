@@ -23,16 +23,16 @@
   },
   "de": {
     "Ordering Code": "Bestellcode",
-    "help.generator.insert": "Erzeugt ein Teil aus dem Bestellcode eines Herstellers, mit einem installierten Generatorpaket. Geben Sie den Code ein, prüfen Sie, was SolidCraft daraus gelesen hat, und fügen Sie das Teil als eigene Komponente ein. Nutzen Sie es, statt Maße nachzuschlagen und das Teil selbst zu modellieren.",
+    "help.generator.insert": "Erzeugt ein Teil aus dem Bestellcode eines Herstellers, mit einem installierten Generatorpaket. Gib den Code ein, prüfe, was SolidCraft daraus gelesen hat, und füge das Teil als eigene Komponente ein. Nutze es, statt Maße nachzuschlagen und das Teil selbst zu modellieren.",
     "ui.generator.code": "Bestellcode",
     "ui.generator.code_hint": "zum Beispiel TN20-M4",
     "ui.generator.configuration": "Konfiguration",
     "ui.generator.generator": "Generator",
     "ui.generator.makes": "Erzeugt",
-    "ui.generator.none": "Es sind keine Generatoren installiert. Legen Sie einen Generatorordner (mit einer generator.toml) in {folder} ab und öffnen Sie dies erneut.",
+    "ui.generator.none": "Es sind keine Generatoren installiert. Lege einen Generatorordner (mit einer generator.toml) in {folder} ab und öffne dies erneut.",
     "ui.generator.not_modelled": "Noch nicht modelliert:",
     "ui.generator.parameters": "Parameter",
-    "ui.generator.pick": "Wählen Sie zuerst einen Generator.",
+    "ui.generator.pick": "Wähle zuerst einen Generator.",
     "ui.generator.refused": "Nicht akzeptiert:",
     "ui.generator.source": "Quelle",
     "ui.generator.status.needs_review": "Prüfung nötig",
@@ -40,7 +40,7 @@
     "ui.generator.status.verified": "Geprüft",
     "ui.generator.template": "Vorlage",
     "ui.generator.title": "AUS BESTELLCODE EINFÜGEN",
-    "ui.generator.type_a_code": "Geben Sie einen Bestellcode ein, um zu sehen, was daraus entsteht.",
+    "ui.generator.type_a_code": "Gib einen Bestellcode ein, um zu sehen, was daraus entsteht.",
     "ui.generator.written_as": "Geschrieben als"
   },
   "ja": {

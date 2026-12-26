@@ -32,7 +32,7 @@
     "ui.tspline.weight_clamped": "Die Gewichte können hier nicht weiter: Die Fläche neben ihrem Rand oder einem Sternpunkt hält sie.",
     "ui.tspline.weight_hint": "Nach außen ziehen zieht die Fläche zu diesem Punkt, nach innen lockert sie. Sie rastet bei 1 ein. Doppelklick setzt sie auf 1 zurück.",
     "ui.tspline.weight_limit": "Gewichte reichen von 1/8 bis 8.",
-    "ui.tspline.weight_locked": "Dieser Punkt folgt der angebundenen Seite, daher ist sein Gewicht fest. Lösen Sie die Seite, um es zu ändern.",
+    "ui.tspline.weight_locked": "Dieser Punkt folgt der angebundenen Seite, daher ist sein Gewicht fest. Löse die Seite, um es zu ändern.",
     "ui.tspline.weight_value": "Gewicht {weight}"
   },
   "ko": {

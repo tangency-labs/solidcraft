@@ -9,7 +9,7 @@
   },
   "de": {
     "ui.split_body.tool_body_itself": "Der zu teilende Körper kann nicht sein eigenes Teilungswerkzeug sein.",
-    "ui.split_body.tool_body_no_face": "Keine Fläche von {body} gefunden. Wählen Sie eine seiner Flächen als Teilungswerkzeug."
+    "ui.split_body.tool_body_no_face": "Keine Fläche von {body} gefunden. Wähle eine seiner Flächen als Teilungswerkzeug."
   },
   "he": {
     "ui.split_body.tool_body_itself": "הגוף לפיצול לא יכול להיות כלי הפיצול של עצמו.",

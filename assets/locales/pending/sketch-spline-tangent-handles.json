@@ -3,7 +3,7 @@
     "sketch.tangent_handles_needed": "لثني المنحنى الشريحي `{spline}` ذي النقطتين، حدّده واسحب أحد مقابض المماس، أو نفّذ الأمر `sketch.spline.handles`. ثم طبّق «مماس» مرة أخرى."
   },
   "de": {
-    "sketch.tangent_handles_needed": "Um den Spline `{spline}` mit zwei Fitpunkten zu biegen, wählen Sie ihn aus und ziehen Sie an einem Tangentengriff oder führen Sie `sketch.spline.handles` aus. Wenden Sie danach „Tangential“ erneut an."
+    "sketch.tangent_handles_needed": "Um den Spline `{spline}` mit zwei Fitpunkten zu biegen, wähle ihn aus und ziehe an einem Tangentengriff oder führe `sketch.spline.handles` aus. Wende danach „Tangential“ erneut an."
   },
   "he": {
     "sketch.tangent_handles_needed": "כדי לכופף את הספליין `{spline}` בעל שתי נקודות ההתאמה, יש לבחור אותו ולגרור ידית משיק, או להפעיל את הפקודה `sketch.spline.handles`. לאחר מכן יש להחיל שוב את „משיק”."

@@ -34,7 +34,7 @@
     "browser.trace_start_failed": "تعذّر بدء تتبع الصورة: {error}"
   },
   "de": {
-    "browser.trace_computation_failed": "Das Nachzeichnen wurde nicht abgeschlossen. Versuchen Sie es erneut.",
+    "browser.trace_computation_failed": "Das Nachzeichnen wurde nicht abgeschlossen. Versuche es erneut.",
     "browser.trace_computing": "Bild wird nachgezeichnet…",
     "browser.trace_load_fluid": "Flüssig",
     "browser.trace_load_heavy": "Aufwendige Berechnung",

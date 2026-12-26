@@ -34,7 +34,7 @@
     "ui.drawing_break.vertical": "رأسي"
   },
   "de": {
-    "help.drawing.view.break": "Wählen Sie zwei parallele Bruchlinien über eine Ansicht, um sie zu verkürzen. Wählen Sie ein weiteres Paar für eine weitere Unterbrechung. Stellen Sie Winkel, Verkürzungsrichtung und Papierabstand in den Optionen ein. „Fertigstellen“ beendet das Werkzeug.",
+    "help.drawing.view.break": "Wähle zwei parallele Bruchlinien über eine Ansicht, um sie zu verkürzen. Wähle ein weiteres Paar für eine weitere Unterbrechung. Stelle Winkel, Verkürzungsrichtung und Papierabstand in den Optionen ein. „Fertigstellen“ beendet das Werkzeug.",
     "ui.drawing_break.angle": "Winkel der Bruchlinien für alle Unterbrechungen",
     "ui.drawing_break.axis": "Verkürzungsrichtung",
     "ui.drawing_break.clear": "Alle Unterbrechungen entfernen",
@@ -42,12 +42,12 @@
     "ui.drawing_break.custom": "Benutzerdefiniert",
     "ui.drawing_break.gap": "Abstand auf dem Papier",
     "ui.drawing_break.horizontal": "Horizontal",
-    "ui.drawing_break.pick_visible": "Wählen Sie einen verbleibenden Teil der ausgewählten Ansicht.",
+    "ui.drawing_break.pick_visible": "Wähle einen verbleibenden Teil der ausgewählten Ansicht.",
     "ui.drawing_break.redraw": "Alle Unterbrechungen neu zeichnen",
     "ui.drawing_break.redraw_note": "Ein anderer Winkel oder eine andere Richtung erfordert, die vorhandenen Unterbrechungen zu entfernen und neu zu zeichnen.",
-    "ui.drawing_break.step_first": "Wählen Sie die erste Bruchlinie in dieser oder einer anderen Ansicht.",
-    "ui.drawing_break.step_second": "Wählen Sie die zweite Bruchlinie.",
-    "ui.drawing_break.step_view": "Wählen Sie die erste Bruchlinie innerhalb einer Ansicht.",
+    "ui.drawing_break.step_first": "Wähle die erste Bruchlinie in dieser oder einer anderen Ansicht.",
+    "ui.drawing_break.step_second": "Wähle die zweite Bruchlinie.",
+    "ui.drawing_break.step_view": "Wähle die erste Bruchlinie innerhalb einer Ansicht.",
     "ui.drawing_break.vertical": "Vertikal"
   },
   "he": {

@@ -11,8 +11,8 @@
   },
   "de": {
     "cmd.solid_vertex_chamfer": "Eckenfase",
-    "help.solid.vertex_chamfer": "Schneidet die Ecke, an der drei gerade Kanten zusammenlaufen, mit einer ebenen Fläche ab, im eingestellten Abstand entlang jeder Kante. Damit nehmen Sie einem Block oder einer Platte eine scharfe Außenecke. Die Ecken werden als Punkte gespeichert: Verschiebt eine Maßänderung eine Ecke, bearbeiten Sie das Merkmal und wählen die Ecke erneut aus.",
-    "ui.vertex_chamfer_needs_vertices": "Wählen Sie einen oder mehrere Eckpunkte aus und klicken Sie dann auf „Eckenfase“."
+    "help.solid.vertex_chamfer": "Schneidet die Ecke, an der drei gerade Kanten zusammenlaufen, mit einer ebenen Fläche ab, im eingestellten Abstand entlang jeder Kante. Damit nimmst du einem Block oder einer Platte eine scharfe Außenecke. Die Ecken werden als Punkte gespeichert: Verschiebt eine Maßänderung eine Ecke, bearbeite das Merkmal und wähle die Ecke erneut aus.",
+    "ui.vertex_chamfer_needs_vertices": "Wähle einen oder mehrere Eckpunkte aus und klicke dann auf „Eckenfase“."
   },
   "he": {
     "cmd.solid_vertex_chamfer": "שיפוע קודקוד",

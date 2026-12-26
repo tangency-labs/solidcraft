@@ -12,8 +12,8 @@
     "ui.tspline.not_before_body": "在时间线中 {feature} 之前的模型里没有 {body}，因此无法连接到它的边。提示：将 {feature} 移到创建 {body} 的特征之后，然后再选择它的边。"
   },
   "de": {
-    "ui.tspline.later_body": "{body} entsteht im Verlauf nach {feature} (durch {maker}), daher können seine Kanten nicht angebunden werden. Tipp: Verschieben Sie {feature} im Verlauf hinter {maker} und wählen Sie dann seine Kanten.",
-    "ui.tspline.not_before_body": "{body} ist im Verlauf vor {feature} nicht im Modell, daher können seine Kanten nicht angebunden werden. Tipp: Verschieben Sie {feature} hinter das Merkmal, das {body} erzeugt, und wählen Sie dann seine Kanten."
+    "ui.tspline.later_body": "{body} entsteht im Verlauf nach {feature} (durch {maker}), daher können seine Kanten nicht angebunden werden. Tipp: Verschiebe {feature} im Verlauf hinter {maker} und wähle dann seine Kanten.",
+    "ui.tspline.not_before_body": "{body} ist im Verlauf vor {feature} nicht im Modell, daher können seine Kanten nicht angebunden werden. Tipp: Verschiebe {feature} hinter das Merkmal, das {body} erzeugt, und wähle dann seine Kanten."
   },
   "ko": {
     "ui.tspline.later_body": "{body}은(는) 타임라인에서 {feature} 뒤에 ({maker}에 의해) 만들어지므로 그 모서리에 연결할 수 없습니다. 팁: 타임라인에서 {feature}을(를) {maker} 뒤로 이동한 다음 모서리를 선택하세요.",

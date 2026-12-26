@@ -6,7 +6,7 @@
     "motion.no_moving_joint": "لا يحتوي هذا التصميم على مفصل يمكنه التحرك. أنشئ مفصلًا أولًا."
   },
   "de": {
-    "motion.no_moving_joint": "Dieses Design hat kein Gelenk, das sich bewegen kann. Erstellen Sie zuerst ein Gelenk."
+    "motion.no_moving_joint": "Dieses Design hat kein Gelenk, das sich bewegen kann. Erstelle zuerst ein Gelenk."
   },
   "he": {
     "motion.no_moving_joint": "בתכן הזה אין מפרק שיכול לזוז. צרו מפרק קודם."

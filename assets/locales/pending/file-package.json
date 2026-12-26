@@ -23,7 +23,7 @@
   },
   "de": {
     "cmd.file.package": "Paketieren",
-    "package.bodies_help": "Nur Körper, ohne Verlauf: Wählen Sie für jeden Körper exakte B-rep oder ein Netz. Verknüpfte Konstruktionen werden aufgenommen und ihre Verknüpfungen getrennt.",
+    "package.bodies_help": "Nur Körper, ohne Verlauf: Wähle für jeden Körper exakte B-rep oder ein Netz. Verknüpfte Konstruktionen werden aufgenommen und ihre Verknüpfungen getrennt.",
     "package.brep": "B-rep",
     "package.button": "Paketieren…",
     "package.done": "Paketiert: {path}",

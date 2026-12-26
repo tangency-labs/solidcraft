@@ -37,7 +37,7 @@
   },
   "de": {
     "cmd.view_timeline": "Verlauf",
-    "help.view.timeline": "Zeigt den Verlauf mit den Konstruktionselementen des Modells an oder blendet ihn aus. Damit holen Sie den Verlauf zurück, nachdem Sie ihn über sein eigenes Menü geschlossen haben.",
+    "help.view.timeline": "Zeigt den Verlauf mit den Konstruktionselementen des Modells an oder blendet ihn aus. Damit holst du den Verlauf zurück, nachdem du ihn über sein eigenes Menü geschlossen hast.",
     "prefs.layout_page.timeline": "Verlauf",
     "prefs.layout_page.timeline_note": "Zeigt den Verlauf mit den Konstruktionselementen des Modells an."
   },

@@ -6,8 +6,8 @@
   },
   "de": {
     "refused_faces.freeform_less": "Freiformflächen mit zu wenig Formschräge",
-    "refused_faces.freeform_less_advice": "„Formschräge an Trennebene“ kann Freiformflächen nicht neigen. Lassen Sie sie ohne Formschräge, wenn sie sich aus der Form ziehen lässt; sonst bauen Sie die Formschräge in {feature} ein.",
-    "refused_faces.freeform_less_advice_many": "„Formschräge an Trennebene“ kann Freiformflächen nicht neigen. Lassen Sie sie ohne Formschräge, wenn sie sich aus der Form ziehen lässt; sonst bauen Sie die Formschräge in die Features ein, die sie erzeugt haben."
+    "refused_faces.freeform_less_advice": "„Formschräge an Trennebene“ kann Freiformflächen nicht neigen. Lass sie ohne Formschräge, wenn sie sich aus der Form ziehen lässt; sonst baue die Formschräge in {feature} ein.",
+    "refused_faces.freeform_less_advice_many": "„Formschräge an Trennebene“ kann Freiformflächen nicht neigen. Lass sie ohne Formschräge, wenn sie sich aus der Form ziehen lässt; sonst baue die Formschräge in die Features ein, die sie erzeugt haben."
   },
   "ja": {
     "refused_faces.freeform_less": "抜き勾配が足りない自由曲面",

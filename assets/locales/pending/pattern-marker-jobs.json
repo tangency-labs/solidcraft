@@ -17,7 +17,7 @@
     "ui.pattern_skip_computing": "Mustermarkierungen werden berechnet…",
     "ui.pattern_skip_failed": "Die Mustermarkierungen konnten nicht berechnet werden. {error}",
     "ui.pattern_skip_restore_instance": "Instanz {number} wiederherstellen",
-    "ui.pattern_skip_restore_whole_note": "Stellen Sie die ganze Instanz wieder her, wenn einige Quellelemente nicht einzeln ausgewählt werden können.",
+    "ui.pattern_skip_restore_whole_note": "Stelle die ganze Instanz wieder her, wenn einige Quellelemente nicht einzeln ausgewählt werden können.",
     "ui.pattern_skip_unavailable": "Einige Quellelemente können nicht einzeln ausgewählt werden."
   },
   "he": {

@@ -12,7 +12,7 @@
     "forms.prototype.add_face": "إضافة وجه"
   },
   "de": {
-    "forms.add_face.help": "Klicken Sie 3 oder 4 Punkte der Form der Reihe nach um die neue Fläche. Ein erneuter Klick auf einen gewählten Punkt nimmt ihn heraus; die Rücktaste nimmt den letzten zurück. Die Fläche läuft wie die Flächen daneben, und bei aktiver Symmetrie kommen ihre Kopien hinzu.",
+    "forms.add_face.help": "Klicke 3 oder 4 Punkte der Form der Reihe nach um die neue Fläche. Ein erneuter Klick auf einen gewählten Punkt nimmt ihn heraus; die Rücktaste nimmt den letzten zurück. Die Fläche läuft wie die Flächen daneben, und bei aktiver Symmetrie kommen ihre Kopien hinzu.",
     "forms.add_face.picked": "Gewählte Punkte: {count}",
     "forms.add_face.take_back": "Letzten Punkt zurücknehmen",
     "forms.prototype.add_face": "Fläche hinzufügen"

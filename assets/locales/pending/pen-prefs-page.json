@@ -168,7 +168,7 @@
     "ui.pen_side_button": "侧键"
   },
   "de": {
-    "prefs.pen.reports": "Was Ihr Stift meldet",
+    "prefs.pen.reports": "Was dein Stift meldet",
     "prefs.pen.reports_hint": "So, wie die App es liest. Tasten sind Bits: 1 Spitze, 2 Schafttaste, 4 zweite Schafttaste, 32 Radierer.",
     "prefs.pen.touch": "Touch",
     "prefs.structure.pen": "Stift & Touch",
@@ -176,10 +176,10 @@
     "ui.pen": "Stift",
     "ui.pen_barrel_button": "Schafttaste",
     "ui.pen_eraser": "Radierer (Ende oder Taste)",
-    "ui.pen_eraser_hint": "Eine Taste, die die Spitze zum Radierer macht, erscheint, sobald Sie mit gedrückter Taste den Bildschirm berühren.",
+    "ui.pen_eraser_hint": "Eine Taste, die die Spitze zum Radierer macht, erscheint, sobald du mit gedrückter Taste den Bildschirm berührst.",
     "ui.pen_hover": "Schweben",
     "ui.pen_in_use": "In Verwendung",
-    "ui.pen_none": "Berühren Sie die Ansicht mit einem Stift, um zu sehen, was er kann.",
+    "ui.pen_none": "Berühre die Ansicht mit einem Stift, um zu sehen, was er kann.",
     "ui.pen_not_read_here": "Dieser Build liest noch keine Stifte. Die Web-App tut es.",
     "ui.pen_report_away": "Außer Reichweite",
     "ui.pen_report_contact": "Kontakt",

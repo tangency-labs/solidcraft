@@ -27,12 +27,12 @@
     "ui.drawing_section.full": "Voll",
     "ui.drawing_section.half": "Halb",
     "ui.drawing_section.kind": "Art",
-    "ui.drawing_section.pick_view": "Beginnen Sie die Schnittlinie auf oder neben einer Ansicht",
-    "ui.drawing_section.step_end": "Klicken Sie, wo sie endet. Umschalt hält sie waagerecht oder senkrecht.",
-    "ui.drawing_section.step_half_end": "Klicken Sie, wo sie endet. Die Linie knickt von der Blickrichtung des Schnitts weg ab.",
-    "ui.drawing_section.step_side": "Klicken Sie auf die Seite der Linie, auf die der Schnitt kommt.",
-    "ui.drawing_section.step_start": "Klicken Sie auf oder neben eine Ansicht, um den Schnitt zu beginnen. Umschalt-Klick auf eine Gerade übernimmt beide Endpunkte.",
-    "ui.drawing_section.step_turn": "Klicken Sie, wo die Schnittlinie abknickt. Shift hält sie waagerecht oder senkrecht.",
+    "ui.drawing_section.pick_view": "Beginne die Schnittlinie auf oder neben einer Ansicht",
+    "ui.drawing_section.step_end": "Klicke, wo sie endet. Umschalt hält sie waagerecht oder senkrecht.",
+    "ui.drawing_section.step_half_end": "Klicke, wo sie endet. Die Linie knickt von der Blickrichtung des Schnitts weg ab.",
+    "ui.drawing_section.step_side": "Klicke auf die Seite der Linie, auf die der Schnitt kommt.",
+    "ui.drawing_section.step_start": "Klicke auf oder neben eine Ansicht, um den Schnitt zu beginnen. Umschalt-Klick auf eine Gerade übernimmt beide Endpunkte.",
+    "ui.drawing_section.step_turn": "Klicke, wo die Schnittlinie abknickt. Shift hält sie waagerecht oder senkrecht.",
     "ui.drawing_section.title": "Schnittansicht"
   },
   "he": {

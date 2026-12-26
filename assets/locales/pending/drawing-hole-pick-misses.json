@@ -36,10 +36,10 @@
     "ui.drawing_tool_card.covers_sheet": "该单击落在工具卡片上。请拖动卡片标题，以便操作其下方的图纸。"
   },
   "de": {
-    "ui.drawing_hole_pick.no_hole": "Hier ist keine Bohrungskante. Klicken Sie auf die Kante einer Bohrung in einer Zeichnungsansicht.",
-    "ui.drawing_hole_pick.no_lines": "Diese Ansicht hat noch keine wählbaren Linien. Warten Sie, bis sie gezeichnet ist, oder wählen Sie in einer anderen Ansicht.",
-    "ui.drawing_hole_pick.shaded": "Diese Ansicht ist schattiert ohne Kanten und hat daher keine wählbaren Bohrungskanten. Geben Sie ihr einen Stil, der die Kanten zeigt.",
-    "ui.drawing_tool_card.covers_sheet": "Dieser Klick lag auf der Karte des Werkzeugs. Ziehen Sie die Karte an ihrem Titel beiseite, um das Blatt darunter zu erreichen."
+    "ui.drawing_hole_pick.no_hole": "Hier ist keine Bohrungskante. Klicke auf die Kante einer Bohrung in einer Zeichnungsansicht.",
+    "ui.drawing_hole_pick.no_lines": "Diese Ansicht hat noch keine wählbaren Linien. Warte, bis sie gezeichnet ist, oder wähle in einer anderen Ansicht.",
+    "ui.drawing_hole_pick.shaded": "Diese Ansicht ist schattiert ohne Kanten und hat daher keine wählbaren Bohrungskanten. Gib ihr einen Stil, der die Kanten zeigt.",
+    "ui.drawing_tool_card.covers_sheet": "Dieser Klick lag auf der Karte des Werkzeugs. Ziehe die Karte an ihrem Titel beiseite, um das Blatt darunter zu erreichen."
   },
   "ko": {
     "ui.drawing_hole_pick.no_hole": "여기에는 구멍 모서리가 없습니다. 도면 뷰에서 구멍의 모서리를 클릭하세요.",

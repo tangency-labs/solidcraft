@@ -75,7 +75,7 @@
     "diagnostic.save_cache_reason.not_up_to_date": "das Modell entspricht nicht mehr dem aktuellen Entwurf",
     "diagnostic.save_cache_reason.sketch_being_edited": "eine Skizze wird bearbeitet",
     "diagnostic.save_limit_on_disk": "Gespeichert, aber der Entwurf ist {size} MB groß und überschreitet das Dateigrößenlimit von {limit} MB.{guidance}",
-    "diagnostic.save_limit_raise_desktop": "Erhöhen Sie das Limit unter „Einstellungen > Allgemein > Dateigrößenlimits“ oder starten Sie SolidCraft mit --max-file-size (zum Beispiel --max-file-size 2GB).",
+    "diagnostic.save_limit_raise_desktop": "Erhöhe das Limit unter „Einstellungen > Allgemein > Dateigrößenlimits“ oder starte SolidCraft mit --max-file-size (zum Beispiel --max-file-size 2GB).",
     "diagnostic.save_limit_unpacked": "Entwurf gespeichert. Zum erneuten Öffnen ist ein höheres Dateigrößenlimit für die entpackten Inhalte erforderlich.{guidance}",
     "diagnostic.save_limit_web_desktop": "Die Web-App kann keine größeren Dateien öffnen; die Desktop-App kann das Limit erhöhen.",
     "diagnostic.save_limit_web_tab": "Die Web-App kann keine größeren Dateien öffnen: Ein Browser-Tab kann sie nicht aufnehmen."

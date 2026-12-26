@@ -3,7 +3,7 @@
     "timeline.redefine_missing_transfer_body": "سيؤدي تعديل `{feature}` إلى إزالة الجسم `{body}` الذي تحتاج إليه عملية نقل الجسم `{transfer}`. عطّل عملية النقل أو احذفها أولًا، أو أبقِ الجسم عند التعديل."
   },
   "de": {
-    "timeline.redefine_missing_transfer_body": "Beim Bearbeiten von `{feature}` würde der Körper `{body}` entfernt, den die Körperübertragung `{transfer}` benötigt. Unterdrücken oder löschen Sie zuerst die Übertragung oder behalten Sie den Körper beim Bearbeiten bei."
+    "timeline.redefine_missing_transfer_body": "Beim Bearbeiten von `{feature}` würde der Körper `{body}` entfernt, den die Körperübertragung `{transfer}` benötigt. Unterdrücke oder lösche zuerst die Übertragung oder behalte den Körper beim Bearbeiten bei."
   },
   "he": {
     "timeline.redefine_missing_transfer_body": "עריכת `{feature}` תסיר את הגוף `{body}` שנדרש לפעולת העברת הגוף `{transfer}`. יש להשבית או למחוק תחילה את פעולת ההעברה, או להשאיר את הגוף בעת העריכה."

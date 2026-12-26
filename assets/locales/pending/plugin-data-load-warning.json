@@ -3,7 +3,7 @@
     "plugin_data.not_loaded": "لم يتم تحميل {count} من ملفات الإضافات (الأول: {file}: {reason}). استخدم «حفظ باسم» للاحتفاظ بتغييراتك؛ لن يتم استبدال الملف الأصلي."
   },
   "de": {
-    "plugin_data.not_loaded": "{count} Plug-in-Dateien wurden nicht geladen (erste: {file}: {reason}). Behalten Sie Ihre Änderungen mit „Speichern unter“; die Originaldatei wird nicht überschrieben."
+    "plugin_data.not_loaded": "{count} Plug-in-Dateien wurden nicht geladen (erste: {file}: {reason}). Behalte deine Änderungen mit „Speichern unter“; die Originaldatei wird nicht überschrieben."
   },
   "en": {
     "plugin_data.not_loaded": "{count} plugin files were not loaded (first: {file}: {reason}). Use Save As to keep your changes; the original file won't be overwritten."

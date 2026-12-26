@@ -11,7 +11,7 @@
   },
   "de": {
     "prefs.accept_failed_features": "Fehlgeschlagene Features übernehmen erlauben",
-    "prefs.accept_failed_features_tip": "OK in einem Feature-Fenster behält das Feature, auch wenn es sich nicht aufbauen lässt. Es bleibt mit seinem Fehler in der Zeitleiste, und das Design wird damit gespeichert, sodass Sie es melden oder später beheben können.",
+    "prefs.accept_failed_features_tip": "OK in einem Feature-Fenster behält das Feature, auch wenn es sich nicht aufbauen lässt. Es bleibt mit seinem Fehler in der Zeitleiste, und das Design wird damit gespeichert, sodass du es melden oder später beheben kannst.",
     "ui.kept_failed_feature": "Feature behalten, obwohl es fehlschlägt: {error}"
   },
   "he": {

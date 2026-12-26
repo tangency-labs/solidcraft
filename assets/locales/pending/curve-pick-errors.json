@@ -25,7 +25,7 @@
   },
   "de": {
     "diagnostic.curve_pick_missing": "kein Profil von {sketch} wird mehr genau durch die Kurven {curves} begrenzt (eine Kurve wurde gelöscht, oder eine andere Kurve schneidet jetzt den Bereich)",
-    "diagnostic.curve_pick_ambiguous": "{count} Profile von {sketch} werden genau durch die Kurven {curves} begrenzt; fügen Sie eine Kurve hinzu, um sie zu unterscheiden, oder wählen Sie nach Index oder Punkt"
+    "diagnostic.curve_pick_ambiguous": "{count} Profile von {sketch} werden genau durch die Kurven {curves} begrenzt; füge eine Kurve hinzu, um sie zu unterscheiden, oder wähle nach Index oder Punkt"
   },
   "ko": {
     "diagnostic.curve_pick_missing": "{sketch}에 {curves} 곡선으로 정확히 둘러싸인 프로필이 없습니다(곡선이 삭제되었거나 다른 곡선이 해당 영역을 가르기 때문입니다)",

@@ -11,7 +11,7 @@
     "step_export.edition_1": "Edition 1 (2014)",
     "step_export.edition_3": "Edition 3 (2022)",
     "step_export.edition_4": "Edition 4 (2025)",
-    "step_export.edition_help": "Die Edition der STEP-Norm AP242, die in der Datei steht. Wählen Sie 3 oder 4, wenn der Empfänger sie verlangt. SolidCraft schreibt dann dasselbe Modell und dieselben PMI."
+    "step_export.edition_help": "Die Edition der STEP-Norm AP242, die in der Datei steht. Wähle 3 oder 4, wenn der Empfänger sie verlangt. SolidCraft schreibt dann dasselbe Modell und dieselben PMI."
   },
   "ar": {
     "step_export.edition": "إصدار AP242",

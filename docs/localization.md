@@ -185,6 +185,17 @@ names stay unchanged.
 
 The Hindi catalog (`hi`, shown as हिन्दी) uses स्केच (Sketch), बॉडी (Body), कॉम्पोनेंट (Component), फ़ीचर (timeline Feature), कंस्ट्रेंट (Constraint), डायमेंशन (Dimension), एक्सट्रूड (Extrude), रिवॉल्व (Revolve), फ़िलेट (Fillet), शैम्फ़र (Chamfer), पैटर्न (Pattern), शेल (Shell) and जॉइंट (Joint); a design is a डिज़ाइन and the Browser panel is ब्राउज़र. The desktop host installs a system Devanagari font (`Nirmala UI` or `Mangal` on Windows, `Kohinoor Devanagari` or `Devanagari Sangam MN` on macOS, `Noto Sans Devanagari` or `Lohit Devanagari` on Linux, or `NotoSansDevanagari-Regular.ttf` in `CRAFT_FONTS_DIR`), placed first among script fallbacks for `hi` so `egui`'s `harfrust` shaper shapes conjuncts and matras in one run while IBM Plex Sans keeps Latin letters, digits and CAD symbols. The web build does not bundle a Devanagari font yet, so browsers stay on English for `hi` and `hi-IN` until one is added (`NO_WEB_FONT` in `crates/ui-text/src/lib.rs`). Command IDs, shortcuts, file formats, units and user-provided names stay unchanged.
 
+The German catalog (`de`, shown as Deutsch) addresses the user informally with "du", never with
+"Sie". Inside a sentence the forms are lower case (du, dein, dich, dir); they take a capital only at
+the start of a sentence. Instructions use the du imperative ("Wähle eine Fläche", "Gib einen Namen
+ein", "Klicke auf Anwenden"), and a verb-first condition keeps its subject ("Änderst du einen Wert,
+werden …"). Buttons, menu entries and short hints keep the infinitive ("Speichern", "Öffnen…",
+"Ziehen, um die Auflage zu verschieben"). "Sie" and "Ihr" remain only where they mean "they", "it" or
+"their", and a sentence that would start with such a "Ihr" or "Ihre" names its subject instead
+("Die Position der Flächen ist …"), because at the start of a sentence it reads like the formal
+address. Typography: „…“ quotes, an en dash with spaces ( – ) and the ellipsis character (…).
+Command IDs, shortcuts, file formats, units and user-provided names stay unchanged.
+
 One immutable `Locale` type handles all translations. Table widgets without an app reference
 use a render scope that restores the previous locale when it exits, including nested renders.
 Standalone translated panels enter the same scope. Measure rendered text to size custom

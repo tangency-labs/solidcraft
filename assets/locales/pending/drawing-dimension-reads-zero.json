@@ -12,10 +12,10 @@
     "diagnostic.drawing_dimension_reads_zero_end_on": "البُعد سيقرأ 0: إحدى النقطتين خلف الأخرى في هذا المنظر. اختر نقطتين متباعدتين في هذا المنظر، أو قِس في منظر آخر"
   },
   "de": {
-    "diagnostic.drawing_dimension_reads_zero_horizontal": "Eine horizontale Bemaßung würde hier 0 anzeigen: Die Punkte liegen in dieser Ansicht übereinander. Verwenden Sie stattdessen eine vertikale oder ausgerichtete Bemaßung",
-    "diagnostic.drawing_dimension_reads_zero_vertical": "Eine vertikale Bemaßung würde hier 0 anzeigen: Die Punkte liegen in dieser Ansicht nebeneinander. Verwenden Sie stattdessen eine horizontale oder ausgerichtete Bemaßung",
-    "diagnostic.drawing_dimension_reads_zero_along": "Eine Bemaßung entlang dieser Richtung würde 0 anzeigen: Die Punkte liegen in dieser Ansicht auf einer Linie senkrecht dazu. Verwenden Sie stattdessen eine ausgerichtete Bemaßung",
-    "diagnostic.drawing_dimension_reads_zero_end_on": "Die Bemaßung würde 0 anzeigen: Ein Punkt liegt in dieser Ansicht hinter dem anderen. Wählen Sie Punkte, die in dieser Ansicht auseinanderliegen, oder bemaßen Sie in einer anderen Ansicht"
+    "diagnostic.drawing_dimension_reads_zero_horizontal": "Eine horizontale Bemaßung würde hier 0 anzeigen: Die Punkte liegen in dieser Ansicht übereinander. Verwende stattdessen eine vertikale oder ausgerichtete Bemaßung",
+    "diagnostic.drawing_dimension_reads_zero_vertical": "Eine vertikale Bemaßung würde hier 0 anzeigen: Die Punkte liegen in dieser Ansicht nebeneinander. Verwende stattdessen eine horizontale oder ausgerichtete Bemaßung",
+    "diagnostic.drawing_dimension_reads_zero_along": "Eine Bemaßung entlang dieser Richtung würde 0 anzeigen: Die Punkte liegen in dieser Ansicht auf einer Linie senkrecht dazu. Verwende stattdessen eine ausgerichtete Bemaßung",
+    "diagnostic.drawing_dimension_reads_zero_end_on": "Die Bemaßung würde 0 anzeigen: Ein Punkt liegt in dieser Ansicht hinter dem anderen. Wähle Punkte, die in dieser Ansicht auseinanderliegen, oder bemaße in einer anderen Ansicht"
   },
   "es": {
     "diagnostic.drawing_dimension_reads_zero_horizontal": "una cota horizontal aquí mediría 0: los puntos están uno encima del otro en esta vista. Usa una cota vertical o alineada en su lugar",

@@ -12,7 +12,7 @@
     "ui.parting_draft.same_angle": "الزاوية نفسها"
   },
   "de": {
-    "ui.parting_draft.enlarge_angles_tip": "Fügt Material hinzu. Multiplizieren Sie für jede Seite die Höhe mit dem Tangens des zugehörigen Winkels. Beide Seiten wachsen an der Trennlinie um den größeren Wert.",
+    "ui.parting_draft.enlarge_angles_tip": "Fügt Material hinzu. Multipliziere für jede Seite die Höhe mit dem Tangens des zugehörigen Winkels. Beide Seiten wachsen an der Trennlinie um den größeren Wert.",
     "ui.parting_draft.other_side": "Andere Seite",
     "ui.parting_draft.other_side_tip": "Der erste Winkel gilt auf der Seite, in die die Ebenennormale zeigt. Für die andere Seite einen Winkel über 0° und unter 45° eingeben. Leer lassen, um den ersten Winkel für beide Seiten zu verwenden.",
     "ui.parting_draft.same_angle": "Gleicher Winkel"

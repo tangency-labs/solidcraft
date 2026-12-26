@@ -3,7 +3,7 @@
     "ui.equation_copied_units": "This curve was copied from another design: its numbers without a unit are still in {unit}."
   },
   "de": {
-    "ui.equation_copied_units": "Diese Kurve wurde aus einer anderen Konstruktion kopiert: Ihre Zahlen ohne Einheit gelten weiterhin in {unit}."
+    "ui.equation_copied_units": "Diese Kurve wurde aus einer anderen Konstruktion kopiert: Die Zahlen ohne Einheit gelten weiterhin in {unit}."
   },
   "ar": {
     "ui.equation_copied_units": "نُسخ هذا المنحنى من تصميم آخر: أرقامه التي بلا وحدة ما زالت بوحدة {unit}."

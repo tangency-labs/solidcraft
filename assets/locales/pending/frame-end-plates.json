@@ -238,7 +238,7 @@
     "error.end_plate_dim_positive": "Dieses Maß muss größer als 0 sein",
     "error.end_plate_dim_negative": "Dieses Maß darf nicht negativ sein",
     "error.end_plate_dim_large": "Dieses Maß ist zu groß",
-    "error.end_plate_dim_expression": "Dieses Maß wird von einem Ausdruck bestimmt: Bearbeiten Sie es in den Eigenschaften",
+    "error.end_plate_dim_expression": "Dieses Maß wird von einem Ausdruck bestimmt: Bearbeite es in den Eigenschaften",
     "ui.end_plate.edit_plate": "Platte bearbeiten…",
     "ui.end_plate.close_edit_plate": "Platte bearbeiten schließen…",
     "ui.end_plate.edit_plate_title": "PLATTE BEARBEITEN",
