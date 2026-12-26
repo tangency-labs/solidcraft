@@ -185,6 +185,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 crate::view_gizmo::pick_style(app, style);
             }
         }
+        "ui.navigatorPosition" => {
+            if let Some(position) = p.get("position").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+                app.preferences.navigator_position = position;
+            }
+        }
         "ui.navPreset" => {
             // Picked here, a preset sets what Preferences › Navigation sets for it.
             if let Some(preset) = crate::prefs::NAV_PRESETS.iter().find(|preset| p.get("preset").and_then(Value::as_str) == Some(preset.id)) {
@@ -241,7 +246,9 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             }
         }
         "ui.groupContentsVisible" => {
-            if let (Some(group), Some(scope)) = (id_of(p, "group"), p.get("scope").and_then(Value::as_str)) {
+            if let (Some(group), Some(scope)) =
+                (p.get("group").and_then(solidcraft_engine::doc::ids::ObjectId::from_json), p.get("scope").and_then(Value::as_str))
+            {
                 crate::browser::toggle_group_contents(app, group, scope);
             }
         }
@@ -255,6 +262,7 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 crate::browser::toggle_sketches_folder(app, component, scope);
             }
         }
+        "ui.canvasesFolderVisible" => crate::browser::toggle_canvases_folder(app),
         "ui.originAll" => {
             app.set_origin_shown(true);
             let _ = app.run("browser.visibility", json!({ "items": ["O", "X", "Y", "Z", "XY", "XZ", "YZ"], "visible": true }));

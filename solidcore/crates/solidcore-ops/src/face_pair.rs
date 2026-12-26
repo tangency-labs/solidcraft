@@ -51,17 +51,23 @@ fn plane(p: &OutwardPlane) -> Plane {
     }
 }
 
-/// Whether `a` and `b` face each other across material, and if so across how much. `None` is an
-/// answer, not a failure: the planes are not opposite within the kernel's angular tolerance, or
-/// bound air, or are no farther apart than its zone tolerance.
+/// Whether `a` and `b` face each other across material, and if so across how much. `reach` is
+/// how far each face's points lie from its own plane's point (`a`'s, then `b`'s): the planes are
+/// opposite when the lean between them moves the far end of that reach by no more than the
+/// kernel's zone tolerance. `None` is an answer, not a failure: the planes are not opposite
+/// within that, or bound air, or are no farther apart than its zone tolerance.
 ///
 /// # Errors
-/// The kernel's refusal of a point or normal that is not finite, or a normal of zero length
-/// ([`crate::Error::Status`]).
-pub fn facing_planes(a: &OutwardPlane, b: &OutwardPlane) -> Result<Option<FacingPlanes>> {
+/// The kernel's refusal of a point or normal that is not finite, a normal of zero length, or a
+/// reach that is negative or no number ([`crate::Error::Status`]).
+pub fn facing_planes(
+    a: &OutwardPlane,
+    b: &OutwardPlane,
+    reach: [f64; 2],
+) -> Result<Option<FacingPlanes>> {
     run("face_pair::facing_planes", |k| {
         Ok(
-            kernel_facing_planes(k, &plane(a), &plane(b))?.map(|f| FacingPlanes {
+            kernel_facing_planes(k, &plane(a), &plane(b), reach)?.map(|f| FacingPlanes {
                 thickness: f.thickness,
                 mid_point: [f.mid_point.x, f.mid_point.y, f.mid_point.z],
                 toward_first: [f.toward_first.x, f.toward_first.y, f.toward_first.z],
@@ -70,8 +76,68 @@ pub fn facing_planes(a: &OutwardPlane, b: &OutwardPlane) -> Result<Option<Facing
     })
 }
 
-/// Two planes whose outward normals point apart, tilted past the kernel's angular tolerance: a
-/// drafted wall's two sides, and the plane halfway between them (their bisector).
+/// Two points on the side edges of a prismatic end, and the radius tangent
+/// to the two opposite walls. The end may slope across the wall spacing.
+pub struct FullRoundSection {
+    /// Edge midpoints in wall order.
+    pub points: [[f64; 3]; 2],
+    /// Half the wall spacing.
+    pub radius: f64,
+}
+
+impl crate::Body {
+    /// Check the two selected walls, their straight edges on the end, and the
+    /// caps at either end of the edges. Each wall gives its face, edge index
+    /// and edge direction. Indices are in `order`. A non-prismatic section
+    /// or walls that do not face each other give no result.
+    ///
+    /// # Errors
+    /// Invalid indices or a kernel failure querying the faces or edges.
+    pub fn full_round_section(
+        &self,
+        order: &crate::Order,
+        walls: [(usize, usize, [f64; 3]); 2],
+        caps: [usize; 2],
+    ) -> Result<Option<FullRoundSection>> {
+        let wall = |(face, edge, direction)| -> Result<Option<OutwardPlane>> {
+            let Some(normal) = self.face_plane_normal(order, face)? else {
+                return Ok(None);
+            };
+            let point = self.edge_middle(order, edge)?;
+            for cap in caps {
+                if self
+                    .face_square_level(order, cap, direction, point)?
+                    .is_none()
+                {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(OutwardPlane {
+                point,
+                outward: normal.value,
+            }))
+        };
+        let [first, second] = walls;
+        let (Some(a), Some(b)) = (wall(first)?, wall(second)?) else {
+            return Ok(None);
+        };
+        let (lo, hi) = self.bounds()?;
+        run("face_pair::full_round_section", |k| {
+            let radius = solidcore::surface::face_pair::full_round_radius(
+                k,
+                [&plane(&a), &plane(&b)],
+                [vec(lo), vec(hi)],
+            )?;
+            Ok(radius.map(|radius| FullRoundSection {
+                points: [a.point, b.point],
+                radius,
+            }))
+        })
+    }
+}
+
+/// Two planes whose outward normals point apart, leaning apart past the kernel's zone tolerance
+/// over the faces' reach: a drafted wall's two sides, and the plane halfway between them (their bisector).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DraftedPlanes {
     /// The angle between the two planes, in degrees: more than the kernel's angular tolerance,
@@ -88,18 +154,22 @@ pub struct DraftedPlanes {
 
 impl Answer for OutwardPlane {}
 
-/// The bisector of the drafted planes `a` and `b`. `None` is an answer, not a failure: the
-/// planes are parallel within the kernel's angular tolerance ([`facing_planes`] pairs them), or
-/// their normals do not point apart. Whether material lies between them is read from
+/// The bisector of the drafted planes `a` and `b`, judged over the faces' `reach` as
+/// [`facing_planes`] judges it. `None` is an answer, not a failure: the planes are parallel
+/// within that ([`facing_planes`] pairs them), or their normals do not point apart. Whether material lies between them is read from
 /// [`drafted_thickness`] where the faces overlap.
 ///
 /// # Errors
 /// The kernel's refusal ([`crate::Error::Status`]) of a point or normal that is not finite, or a
-/// normal of zero length.
-pub fn drafted_planes(a: &OutwardPlane, b: &OutwardPlane) -> Result<Option<DraftedPlanes>> {
+/// normal of zero length, or a reach that is negative or no number.
+pub fn drafted_planes(
+    a: &OutwardPlane,
+    b: &OutwardPlane,
+    reach: [f64; 2],
+) -> Result<Option<DraftedPlanes>> {
     run("face_pair::drafted_planes", |k| {
         Ok(
-            kernel_drafted_planes(k, &plane(a), &plane(b))?.map(|d| DraftedPlanes {
+            kernel_drafted_planes(k, &plane(a), &plane(b), reach)?.map(|d| DraftedPlanes {
                 draft_degrees: d.draft_degrees,
                 bisector: OutwardPlane {
                     point: [d.bisector.point.x, d.bisector.point.y, d.bisector.point.z],
@@ -397,7 +467,7 @@ mod tests {
     fn a_plates_faces_pair_through_ops() {
         let top = at([0.0, 0.0, 2.0], [0.0, 0.0, 1.0]);
         let bottom = at([5.0, -3.0, 0.0], [0.0, 0.0, -1.0]);
-        let pair = facing_planes(&top, &bottom).unwrap().unwrap();
+        let pair = facing_planes(&top, &bottom, [10.0; 2]).unwrap().unwrap();
         assert!((pair.thickness - 2.0).abs() < 1e-12, "{pair:?}");
         assert!((pair.mid_point[2] - 1.0).abs() < 1e-12, "{pair:?}");
         assert!((pair.toward_first[2] - 1.0).abs() < 1e-12, "{pair:?}");
@@ -407,9 +477,11 @@ mod tests {
     fn air_between_is_no_pair_and_nonsense_is_refused() {
         let low = at([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
         let high = at([0.0, 0.0, 2.0], [0.0, 0.0, -1.0]);
-        assert_eq!(facing_planes(&low, &high).unwrap(), None);
-        assert!(facing_planes(&low, &at([f64::NAN, 0.0, 0.0], [0.0, 0.0, -1.0])).is_err());
-        assert!(facing_planes(&low, &at([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])).is_err());
+        assert_eq!(facing_planes(&low, &high, [10.0; 2]).unwrap(), None);
+        assert!(
+            facing_planes(&low, &at([f64::NAN, 0.0, 0.0], [0.0, 0.0, -1.0]), [10.0; 2]).is_err()
+        );
+        assert!(facing_planes(&low, &at([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]), [10.0; 2]).is_err());
     }
 
     #[test]
@@ -420,7 +492,7 @@ mod tests {
         let (s4, c4) = (0.069_756_473_744_125_3, 0.997_564_050_259_824_2);
         let top = at([0.0, 0.0, 2.0], [-s4, 0.0, c4]);
         let bottom = at([0.0, 0.0, 0.0], [0.0, 0.0, -1.0]);
-        let d = drafted_planes(&top, &bottom).unwrap().unwrap();
+        let d = drafted_planes(&top, &bottom, [10.0; 2]).unwrap().unwrap();
         assert!((d.draft_degrees - 4.0).abs() < 1e-9, "{d:?}");
         // At the origin the bisector's normal chord meets the bottom at 0 and the top a little
         // above 2: positive, about 2.
@@ -435,7 +507,7 @@ mod tests {
         );
         // Parallel: no draft, and no thickness to read.
         let flat_top = at([0.0, 0.0, 2.0], [0.0, 0.0, 1.0]);
-        assert_eq!(drafted_planes(&flat_top, &bottom).unwrap(), None);
+        assert_eq!(drafted_planes(&flat_top, &bottom, [10.0; 2]).unwrap(), None);
         assert!(drafted_thickness(&flat_top, &bottom, &[[0.0, 0.0, 1.0]]).is_err());
         let moved = inset(&at([0.0, 0.0, 2.0], [0.0, 0.0, 4.0]), 0.5).unwrap();
         assert_eq!(moved, at([0.0, 0.0, 1.5], [0.0, 0.0, 1.0]));

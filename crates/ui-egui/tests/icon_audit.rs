@@ -753,7 +753,8 @@ fn history_part() -> BTreeMap<String, bool> {
     collect(&mut history, "history transport menu", &mut requested);
     escape(&mut history);
     let features = history.app.session.doc.features.iter().take(2).map(|f| f.id).collect::<Vec<_>>();
-    let group = history.app.run("timeline.group", json!({"features":features,"name":"Audit history folder"})).unwrap()["group"].as_u64().unwrap();
+    let reply = history.app.run("timeline.group", json!({"features":features,"name":"Audit history folder"})).unwrap();
+    let group = solidcraft_engine::doc::ids::ObjectId::from_json(&reply["group"]).unwrap();
     history.frames(3);
     context_rows(&mut history, "timeline-folder:", &mut requested);
     history.app.tree.picked_timeline_groups.clear();
@@ -969,6 +970,7 @@ fn scenarios_part() -> BTreeMap<String, bool> {
         ("sketch palette", include_str!("scenarios/sketch_palette_linetype_icons.json")),
         ("sketch Select Other", include_str!("scenarios/select_other_coincident_lines.json")),
         ("canvas calibration", include_str!("scenarios/s19_canvas_calibrate.json")),
+        ("T-spline cage menu", include_str!("scenarios/surface_tspline_split_from_menu.json")),
     ] {
         let mut scenario = harness();
         scenario.run(&serde_json::from_str(source).unwrap()).unwrap_or_else(|e| panic!("{name}: {e}"));

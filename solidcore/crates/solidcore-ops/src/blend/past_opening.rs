@@ -15,12 +15,13 @@
 
 use solidcore::blend::fill_past_rim::Piece;
 use solidcore::blend::past_opening::{edges_through, join_run_on, plan, PastOpening, Support};
+use solidcore::blend::round_into_wall::{end_points, is_an_end};
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
 use solidcore::{EntityRef, Vec3};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
 
 use super::{
-    blend_expect, blend_impl_in, done, edge_point, Blend, BlendOptions, Corners, InTurn,
+    blend_expect, blend_impl_in, done, edge_point, Blend, BlendOptions, Corners, InTurn, SplitEnds,
     TURN_OVER_ANGLE,
 };
 use crate::measure::PointClass;
@@ -164,7 +165,8 @@ fn within(column: &Body, s: Support) -> Result<Option<Body>> {
 /// `order`), refused as overflowing its end on an opening's wall, built as the module says.
 /// `body` takes the result; the faces the round made, by index in its face list. `None`,
 /// `body` untouched, where the kernel plans no such end, a boolean gives nothing, the edges are
-/// not found again on the filled part, or the round there is refused.
+/// not found again on the filled part, one of them runs on past the openings there into an edge
+/// that was not picked, or the round there is refused.
 ///
 /// # Errors
 /// The round's cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`]
@@ -175,6 +177,7 @@ pub(super) fn round_past_opening(
     edges: &[usize],
     each: &[f64],
     options: BlendOptions,
+    split: SplitEnds,
 ) -> Result<Option<Vec<usize>>> {
     let Some(&radius) = each.first() else {
         return Ok(None);
@@ -211,9 +214,10 @@ pub(super) fn round_past_opening(
             }
         }
         let expect = blend_expect(k, b, options.contract)?.judged_by(options.judge);
-        Ok(Ok::<_, Error>(Some((plans, mids, expect))))
+        let ends = end_points(b, &picked)?;
+        Ok(Ok::<_, Error>(Some((plans, mids, ends, expect))))
     })??;
-    let Some((plans, mids, expect)) = planned else {
+    let Some((plans, mids, ends, expect)) = planned else {
         return Ok(None);
     };
     // the part filled within each column with its round's two faces' material, and the
@@ -223,20 +227,24 @@ pub(super) fn round_past_opening(
     let mut tools = Vec::with_capacity(plans.len());
     for p in &plans {
         let col = column(p)?;
-        // the end lies on the opening's wall: a step past it is in the opening
+        // the end lies on the opening's wall: a step past it is in the opening; (T-7369) an end
+        // the plan reads as an opening's that is none (a closed corner of the part, the step
+        // past it in the part) is left to the round as it is
         if snapshot.classify_point(a3(p.beyond))? != PointClass::Outside
             || col.classify_point(a3(p.beyond))? != PointClass::Inside
         {
-            return Ok(None);
+            continue;
         }
-        for s in p.supports {
+        'support: for s in p.supports {
+            // (T-7369) a face whose material the column does not reach (the wall a pocket's
+            // rim only touches) fills nothing
             let Some(mut fill) = within(&col, s)? else {
-                return Ok(None);
+                continue;
             };
             // below the part's top over the opening
             for &lid in &p.lids {
                 let Some(under) = within(&fill, lid)? else {
-                    return Ok(None);
+                    continue 'support;
                 };
                 fill = under;
             }
@@ -252,6 +260,9 @@ pub(super) fn round_past_opening(
         };
         columns.push(col);
         tools.push(tool);
+    }
+    if columns.is_empty() {
+        return Ok(None);
     }
     // the part's curves the fill cut at the columns' sides, joined again
     let points = with_body("round_past_opening", &filled, |_, b| {
@@ -284,6 +295,7 @@ pub(super) fn round_past_opening(
     let found = with_body("round_past_opening", &filled, |k, b| {
         let native = b.edge_list().to_vec();
         let mut at = Vec::new();
+        let mut on = Vec::new();
         for m in &mids {
             let through = edges_through(k, b, Vec3::new(m[0], m[1], m[2]), tolerance)?;
             if through.is_empty() {
@@ -293,15 +305,31 @@ pub(super) fn round_past_opening(
                 if let Some(i) = native.iter().position(|&n| n == e) {
                     if !at.contains(&i) {
                         at.push(i);
+                        on.push(e);
                     }
                 }
             }
         }
-        Ok(Ok(Some(at)))
+        Ok(Ok(Some((at, end_points(b, &on)?))))
     })??;
-    let Some(mapped) = found else {
+    let Some((mapped, run_to)) = found else {
         return Ok(None);
     };
+    // (#38092) an opening across an edge parts it in two, and the fill joins them again: a piece
+    // that was not picked stays sharp, so where a picked edge now runs on past the opening into
+    // one, the round is not built here
+    for q in run_to {
+        if is_an_end(q, &ends, tolerance) {
+            continue;
+        }
+        let mut within = false;
+        for col in &columns {
+            within = within || col.classify_point(a3(q))? != PointClass::Outside;
+        }
+        if !within {
+            return Ok(None);
+        }
+    }
     let chain = crate::blend::tangent_chain(&filled, None, &mapped, &[], TURN_OVER_ANGLE)?;
     let mut at = mapped.clone();
     for &i in &chain.members {
@@ -346,6 +374,7 @@ pub(super) fn round_past_opening(
         Corners::Filled,
         inner,
         InTurn::Yes,
+        split,
     ) {
         Ok(made) => made.made,
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
@@ -370,6 +399,24 @@ pub(super) fn round_past_opening(
             return Ok(None);
         };
         out = cut;
+    }
+    // (T-7369) where the opening's rim touches the chain, its wall and the round both run
+    // tangent to the round's other face at the touch, and the curve they meet in turns sharply
+    // there: the edge is split at that turn, exactly ([`crate::heal::heal_curve_cusps`], which
+    // keeps the body where it passes the check or nothing is better). The heal only ever helps:
+    // where it fails, the unhealed body goes on to the same finish check as before it was added
+    // (a stop still stops)
+    let note = crate::session::note();
+    let healed = out
+        .to_record()
+        .and_then(|(_, cut_order)| crate::heal::heal_curve_cusps(&out, &cut_order));
+    match healed {
+        Ok((Some(healed), _)) => out = healed.body,
+        Ok((None, _)) => {}
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+            return Err(e)
+        }
+        Err(_) => crate::session::note_back(note),
     }
     let made = with_body("round_past_opening", &out, |k, b| {
         if let Err(e) = done(k, b, expect, options.contract)? {
@@ -402,4 +449,66 @@ pub(super) fn round_past_opening(
         return Err(Error::ChangedMeanwhile);
     }
     Ok(Some(made))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::boolean::boolean;
+    use solidcore::blend::past_opening::runs_on_through;
+
+    /// The foot of an upright 10 x 10 x 5 block standing on a 20 x 20 x 2 plate, two of its
+    /// edges picked as an L. At their common vertex V = (5, 5, 2) three faces meet, the plate's
+    /// top and the block's two walls, but there is no opening: the chain turns there from one
+    /// wall to the other. Only a vertex where the chain runs on between the same two faces, the
+    /// third face an opening's wall (T-7369), is planned like an end: V is not, and no plan ends
+    /// there.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // the test's own point matching, not ops geometry
+    fn an_l_turn_of_a_wall_foot_is_not_planned_as_an_opening() {
+        crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
+            .unwrap();
+        let plate = crate::make_box([0.0; 3], [20.0, 20.0, 2.0]).unwrap();
+        let upright = crate::make_box([5.0, 5.0, 2.0], [10.0, 10.0, 5.0]).unwrap();
+        let body = boolean(plate, upright, BooleanOp::Union).unwrap().unwrap();
+        let ends = with_body("an_l_turn", &body, |k, b| {
+            let near = |p: Vec3, q: [f64; 3]| p.distance(Vec3::new(q[0], q[1], q[2])) < 1e-9;
+            let (v, x, y) = ([5.0, 5.0, 2.0], [15.0, 5.0, 2.0], [5.0, 15.0, 2.0]);
+            let mut chain = Vec::new();
+            let mut turn = None;
+            for e in b.edge_list().to_vec() {
+                let (Some(s), Some(t)) = (
+                    solidcore::topology::edge::start_vertex(b, e)?,
+                    solidcore::topology::edge::end_vertex(b, e)?,
+                ) else {
+                    continue;
+                };
+                let (p, q) = (b.vertex(s)?.point, b.vertex(t)?.point);
+                let along = |a: [f64; 3], c: [f64; 3]| {
+                    (near(p, a) && near(q, c)) || (near(p, c) && near(q, a))
+                };
+                if along(v, x) || along(v, y) {
+                    chain.push(e);
+                    turn = Some(if near(p, v) { s } else { t });
+                }
+            }
+            assert_eq!(chain.len(), 2);
+            let turn = turn.unwrap();
+            assert_eq!(solidcore::topology::vertex::faces(b, turn)?.len(), 3);
+            assert!(
+                !runs_on_through(b, turn, &chain)?,
+                "the L's turn read as a run-on"
+            );
+            let plans = plan(k, b, &chain, 1.0)?.unwrap_or_default();
+            Ok(vec![plans
+                .iter()
+                .map(|p| [p.end.x, p.end.y, p.end.z])
+                .collect::<Vec<[f64; 3]>>()])
+        })
+        .unwrap();
+        for end in &ends[0] {
+            let at_v = Vec3::new(end[0], end[1], end[2]).distance(Vec3::new(5.0, 5.0, 2.0)) < 1e-6;
+            assert!(!at_v, "a plan ends at the L's turn: {ends:?}");
+        }
+    }
 }

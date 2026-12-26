@@ -354,6 +354,57 @@ fn a_full_circle_keeps_its_axis_and_radius_in_the_adapter() {
     assert!(cad_geom::det::hypot(x, y) < 1e-12 && (radius - 5.0).abs() < 1e-12, "the NURBS form still has radius 5");
 }
 
+/// #32254: half a disc of radius 15 turned a full turn about an axis 0.00002 from its straight
+/// side, at (100000, -200000, 50000). SMLib's test for a cylinder reads anything up to 4e-5
+/// across as a point there, so the wall round the axis came back from its own record as a
+/// B-spline, which the check refused at its seam. It comes back as the cylinder written, to
+/// the last bit, and the body read passes the whole check.
+#[test]
+fn a_narrow_far_cylinder_comes_back_as_the_cylinder_written() {
+    let ([x, y, z], gap, r) = ([100000.0, -200000.0, 50000.0], 0.00002, 15.0);
+    let profile = [
+        crate::sweeps::Curve::Arc {
+            center: [x + gap, y, z + r],
+            axis: [0.0, -1.0, 0.0],
+            reference: [0.0, 0.0, -1.0],
+            radius: r,
+            start: 0.0,
+            end: std::f64::consts::PI,
+        },
+        crate::sweeps::Curve::Line { start: [x + gap, y, z + 2.0 * r], end: [x + gap, y, z] },
+    ];
+    let made = crate::Brep::revolve(&profile, [x, y, z], [0.0, 0.0, 1.0], std::f64::consts::TAU, true).unwrap();
+    let (written, _) = made.to_native_ordered().unwrap();
+    let read = crate::Brep::from_record(&written, true).unwrap();
+    let report = read.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report:?}");
+    let (again, _) = read.to_native_ordered().unwrap();
+    let cylinder = |body: &Record| {
+        body.faces.iter().find_map(|face| match &face.surface {
+            Surface::Cylinder { frame, radius } => Some((frame.origin, *radius)),
+            _ => None,
+        })
+    };
+    let wall = cylinder(&written).expect("the wall round the axis is written as a cylinder");
+    // Its radius is the gap to the rounding of x + gap (half a unit in the last place, 7.3e-12).
+    assert!((wall.1 - gap).abs() <= 7.3e-12, "{}", wall.1);
+    assert_eq!(cylinder(&again), Some(wall));
+}
+
+/// #32254: a hole of radius 0.0001 through a box at (5000, 30000), read back from its record,
+/// passes the whole check. The reader tries its seam tests on a copy, so that the B-rep it returns
+/// is untouched where no face fails them.
+#[test]
+fn a_very_thin_far_hole_reads_back_as_a_checked_solid() {
+    let block = crate::Brep::make_box([4997.0, 29997.0, 0.0], [6.0, 6.0, 6.8]).unwrap();
+    let tool = crate::Brep::make_cylinder([5000.0, 30000.0, -1.0], 0.0001, 8.8).unwrap();
+    let holed = block.boolean(&tool, crate::BooleanOp::Subtract).unwrap().expect("the box keeps its material");
+    let (written, _) = holed.to_native_ordered().unwrap();
+    let read = crate::Brep::from_record(&written, true).unwrap();
+    let report = read.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report:?}");
+}
+
 /// A 6 mm wide patch of an extruded circle of radius 3000 whose trims straddle the knot where
 /// the profile's seam lies (u = 4 of a half circle in two quarter spans): the cylinder takes the
 /// patch's own range, 0.002 rad round and 7 high, on the circle exactly. Fitted on the patch's
@@ -451,6 +502,67 @@ fn a_flat_strip_of_an_ellipse_stays_the_spline_it_is() {
     assert!(matches!(made.faces[0].surface, Surface::RationalSpline { .. }), "{:?}", made.faces[0].surface);
 }
 
+/// A quarter cylinder (radius 10, 20 tall along z) run off 5 mm flat past its edge at (0, 10),
+/// as Surface Extend's Tangent mode builds it: one spline, the arc's span (knots 0 to 5π) then a
+/// straight one (to 5π + 5.55), the face trimmed to `trims` in u. Split along the old edge, the
+/// arc's piece keeps the whole spline with trims over the arc alone (#35351).
+fn quarter_cylinder_run_off(trims: [f64; 2]) -> Record {
+    let (arc_end, end) = (5.0 * std::f64::consts::PI, 21.261566940646873);
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let row = [([10.0, 0.0], 1.0), ([10.0, 10.0], w), ([0.0, 10.0], 1.0), ([-2.5, 10.0], 1.0), ([-5.0, 10.0], 1.0)];
+    let homogeneous = row.iter().map(|&([x, y], wt)| vec![[x * wt, y * wt, 0.0, wt], [x * wt, y * wt, 20.0 * wt, wt]]).collect();
+    let surface =
+        Surface::RationalSpline { u_knots: vec![0.0, 0.0, 0.0, arc_end, arc_end, end, end, end], v_knots: vec![0.0, 0.0, 20.0, 20.0], homogeneous };
+    let [u0, u1] = trims;
+    let corners = [[u0, 0.0], [u1, 0.0], [u1, 20.0], [u0, 20.0]];
+    let edges: Vec<OrientedEdge> = (0..4)
+        .map(|k| OrientedEdge {
+            edge: k as u32,
+            forward: true,
+            pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![corners[k], corners[(k + 1) % 4]] },
+        })
+        .collect();
+    let line = Curve::Line { start: [0.0; 3], end: [1.0, 0.0, 0.0] };
+    Record {
+        version: b::VERSION,
+        tolerance: 1e-6,
+        regions: Vec::new(),
+        shells: Vec::new(),
+        faces: vec![Face { surface, nurbs: None, domain: [[0.0, end], [0.0, 20.0]], loops: vec![Loop::Edges { edges }] }],
+        edges: (0..4)
+            .map(|_| Edge { nurbs: None, curve: line.clone(), interval: [0.0, 1.0], vertices: [0, 0], tolerance: 1e-6, uses: Vec::new() })
+            .collect(),
+        vertices: Vec::new(),
+    }
+}
+
+/// The arc's piece of a quarter cylinder run off flat ([`quarter_cylinder_run_off`]) is the
+/// quarter cylinder its trims lie on: radius 10 about the z axis, a quarter turn round and 20
+/// tall. It was read as that cylinder over its trims but checked against the spline over its
+/// whole domain, which runs on into the flat run-off, 5 mm off the circle at its far end, and
+/// the import refused it ("a surface its analytic form does not match"), so no SMLib operation
+/// took the sheet. The run-off's piece, and the whole face, are no cylinder: they stay the
+/// spline they are.
+#[test]
+fn an_arcs_piece_of_a_spline_run_on_flat_past_it_is_its_cylinder() {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let (arc_end, end) = (5.0 * PI, 21.261566940646873);
+    let record = quarter_cylinder_run_off([0.0, arc_end]);
+    let made = analytic::analytic(&record).expect("the arc's piece is taken");
+    let f = &made.faces[0];
+    let Surface::Cylinder { frame, radius } = &f.surface else { panic!("{:?}", f.surface) };
+    assert!((radius - 10.0).abs() <= 1e-9, "radius {radius}");
+    let z = cross(frame.x_axis, frame.y_axis);
+    assert!(z[0].abs() <= 1e-12 && z[1].abs() <= 1e-12 && frame.origin[0].abs() <= 1e-9 && frame.origin[1].abs() <= 1e-9, "{frame:?}");
+    let [[a0, a1], [v0, v1]] = f.domain;
+    assert!(a0 == 0.0 && (a1 - FRAC_PI_2).abs() <= 1e-9 && v0.abs() <= 1e-9 && (v1 - 20.0).abs() <= 1e-9, "{:?}", f.domain);
+    for trims in [[arc_end, end], [0.0, end]] {
+        let record = quarter_cylinder_run_off(trims);
+        let made = analytic::analytic(&record).expect("no cylinder, no refusal");
+        assert_eq!(made.faces[0].surface, record.faces[0].surface, "{trims:?}");
+    }
+}
+
 /// A 100 degree arc of a circle of radius 7 with its weights scaled along it (1, λ cos 50°, λ²:
 /// the same curve at another speed) is still that circle's: the weights' ratio is cos 50°.
 #[test]
@@ -466,6 +578,50 @@ fn an_extruded_arc_is_its_cylinder_however_its_weights_are_scaled() {
     let Surface::Cylinder { frame, radius } = &made.faces[0].surface else { panic!("{:?}", made.faces[0].surface) };
     assert!((radius - r).abs() <= 1e-12, "radius {radius}");
     assert!(frame.origin[0].abs() <= 1e-12 && frame.origin[2].abs() <= 1e-12, "centre {:?}", frame.origin);
+}
+
+/// Elevate the homogeneous quadratic quarter circle to degree three:
+/// Q0=P0, Q1=(P0+2P1)/3, Q2=(2P1+P2)/3, Q3=P2.
+/// End weights are one and the two inner weights are equal.
+fn cubic_extruded_arc(non_circular: bool) -> Record {
+    let r = 7.0;
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let quadratic = [[r, 0.0, 0.0, 1.0], [r * w, 0.0, r * w, w], [0.0, 0.0, r, 1.0]];
+    let mut row = [
+        quadratic[0],
+        std::array::from_fn(|k| (quadratic[0][k] + 2.0 * quadratic[1][k]) / 3.0),
+        std::array::from_fn(|k| (2.0 * quadratic[1][k] + quadratic[2][k]) / 3.0),
+        quadratic[2],
+    ];
+    if non_circular {
+        // Preserve symmetric weights and end points, but move the inner Cartesian
+        // poles radially by changing their weights alone. This is no circular arc.
+        row[1][3] *= 1.01;
+        row[2][3] *= 1.01;
+    }
+    let mut record = extruded_arc([([r, 0.0], 1.0), ([r, r], w), ([0.0, r], 1.0)], 3.0);
+    record.faces[0].surface = Surface::RationalSpline {
+        u_knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        v_knots: vec![0.0, 0.0, 3.0, 3.0],
+        homogeneous: row.into_iter().map(|p @ [x, y, z, w]| vec![p, [x, y + 3.0 * w, z, w]]).collect(),
+    };
+    record
+}
+
+#[test]
+fn a_non_circular_symmetric_rational_cubic_extrusion_stays_a_spline() {
+    let record = cubic_extruded_arc(true);
+    let made = analytic::analytic(&record).expect("a non-circular cubic must not refuse the B-rep");
+    assert!(matches!(made.faces[0].surface, Surface::RationalSpline { .. }));
+    assert_eq!(made.faces[0].surface, record.faces[0].surface);
+}
+
+#[test]
+fn a_degree_elevated_circular_cubic_extrusion_is_its_cylinder() {
+    let record = cubic_extruded_arc(false);
+    let made = analytic::analytic(&record).unwrap();
+    let Surface::Cylinder { radius, .. } = made.faces[0].surface else { panic!("expected a cylinder") };
+    assert!((radius - 7.0).abs() <= 1e-12, "radius {radius}");
 }
 
 /// A spline face with a vertex loop stays the spline it is, even on an exact circular arc: an

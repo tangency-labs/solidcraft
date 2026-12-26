@@ -2,6 +2,7 @@
 //! [`crate::SolidError::BlendRefused`]), and the queries the refusals rest on: the tangent
 //! chain of edges ([`tangent_chain`], [`chains_among`]), the edge a blended edge runs on into
 //! ([`continuation`]), a round too small to change the part or to build ([`round_too_small`]),
+//! an end where a chord round flattens out ([`chord_round_at_tangent_end`]),
 //! a variable round of a closed edge whose law ends at another radius ([`law_ends_apart`])
 //! or has a corner where the edge closes ([`law_corner_where_it_closes`])
 //! and a chamfer's or weld bead's setback below the body's resolution
@@ -12,18 +13,28 @@
 //! `EndAtSmoothVertex`), and an edge has a blend where it has a blend edge use
 //! ([`edge::blend_edgeuse_or_why`]). No recursion.
 
+use std::collections::{HashMap, HashSet};
+
 use crate::blend::blend_corner::end::continuing_edges;
 use crate::blend::fillet_executive::p1::{is_radius_supported, SUPPORTED_TOLERANCES};
 use crate::blend::fillet_standard_solver::p1::{FilletLaw, FilletLawKind};
 use crate::error::blend::BlendFailure;
 use crate::math::det;
-use crate::math::{rad_to_deg, EFF_ZERO, EFF_ZERO_SQRT, PI};
+use crate::math::{rad_to_deg, Point3, Vec3, EFF_ZERO, EFF_ZERO_SQRT, PI};
+use crate::nurbs::b_spline_curve_n_lib::TrimMode;
+use crate::surface::implicit::Implicit;
+use crate::surface::recognise::analytic_of;
+use crate::surface::surface::p4::NoObject;
+use crate::surface::surface::p5::DropPointOptions;
+use crate::surface::surface::Surface;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
-use crate::topology::{edge, vertex, Brep, EdgeId, EdgeuseId, VertexId};
+use crate::topology::{edge, face, vertex, Brep, EdgeId, EdgeuseId, FaceId, VertexId};
 use crate::{EntityRef, Kernel, Result, SolidError};
 
-pub use crate::error::blend::{BlendRefusal, SetbackTooLongWhy, SetbackTooShortWhy};
+pub use crate::error::blend::{
+    BlendRefusal, SetbackTooLongWhy, SetbackTooShortWhy, SetbackUncertifiedWhy,
+};
 pub use crate::topology::edge::NotBlendable;
 
 const OP: &str = "blend::blend_refusal";
@@ -82,6 +93,69 @@ fn runs_on_into(
     Ok(out)
 }
 
+struct ChainDsu {
+    parent: Vec<usize>,
+    size: Vec<usize>,
+    label: Vec<usize>,
+}
+
+impl ChainDsu {
+    fn new(len: usize) -> Self {
+        Self {
+            parent: (0..len).collect(),
+            size: vec![1; len],
+            label: (0..len).collect(),
+        }
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        while let Some(&p) = self.parent.get(x) {
+            if p == x {
+                break;
+            }
+            let gp = self.parent.get(p).copied().unwrap_or(p);
+            if let Some(slot) = self.parent.get_mut(x) {
+                *slot = gp;
+            }
+            x = gp;
+        }
+        x
+    }
+
+    fn union_keep_first(&mut self, i: usize, j: usize) {
+        let ri = self.find(i);
+        let rj = self.find(j);
+        if ri == rj {
+            return;
+        }
+        let Some(&keep) = self.label.get(ri) else {
+            return;
+        };
+        let si = self.size.get(ri).copied().unwrap_or(1);
+        let sj = self.size.get(rj).copied().unwrap_or(1);
+        let (big, small) = if si >= sj { (ri, rj) } else { (rj, ri) };
+        if let Some(p) = self.parent.get_mut(small) {
+            *p = big;
+        }
+        if let Some(s) = self.size.get_mut(big) {
+            *s = si + sj;
+        }
+        if let Some(l) = self.label.get_mut(big) {
+            *l = keep;
+        }
+    }
+
+    fn finish(mut self) -> Vec<usize> {
+        let n = self.parent.len();
+        (0..n)
+            .map(|i| {
+                let r = self.find(i);
+                self.label.get(r).copied().unwrap_or(i)
+            })
+            .collect()
+    }
+}
+
 /// Which tangent chain among `edges` each of them is on: one number per edge, the same for
 /// two edges exactly when a run of edges of `edges` joins them, each running on into the next
 /// at a vertex as in [`tangent_chain`] (an edge not in `edges` joins nothing). A closed
@@ -95,34 +169,42 @@ pub fn chains_among(
     edges: &[EdgeId],
     tangency: f64,
 ) -> Result<Vec<usize>> {
-    let mut chains: Vec<usize> = (0..edges.len()).collect();
-    let mut ends = Vec::new();
-    for &e in edges {
-        ends.push([edge::start_vertex(b, e)?, edge::end_vertex(b, e)?]);
+    let mut dsu = ChainDsu::new(edges.len());
+    let mut ends: Vec<[Option<VertexId>; 2]> = Vec::new();
+    let mut vertex_counts: HashMap<VertexId, usize> = HashMap::new();
+    let mut edge_index: HashMap<EdgeId, usize> = HashMap::with_capacity(edges.len());
+    for (i, &e) in edges.iter().enumerate() {
+        edge_index.entry(e).or_insert(i);
+        let pair = [edge::start_vertex(b, e)?, edge::end_vertex(b, e)?];
+        if let Some(v) = pair[0] {
+            *vertex_counts.entry(v).or_insert(0) += 1;
+        }
+        if let Some(v) = pair[1] {
+            if pair[1] != pair[0] {
+                *vertex_counts.entry(v).or_insert(0) += 1;
+            }
+        }
+        ends.push(pair);
     }
     for (i, &e) in edges.iter().enumerate() {
         // only an edge sharing a vertex with another of them can run on into it
-        let meets = |(j, other): (usize, &[Option<VertexId>; 2])| {
-            let mine = ends.get(i).into_iter().flatten().flatten();
-            j != i && mine.into_iter().any(|v| other.contains(&Some(*v)))
-        };
-        if !ends.iter().enumerate().any(meets) {
+        let shares = ends
+            .get(i)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|v| vertex_counts.get(v).copied().unwrap_or(0) > 1);
+        if !shares {
             continue;
         }
         for (_, f) in runs_on_into(k, b, e, tangency, false)? {
-            let Some(j) = edges.iter().position(|&x| x == f) else {
+            let Some(&j) = edge_index.get(&f) else {
                 continue;
             };
-            if let (Some(&keep), Some(&gone)) = (chains.get(i), chains.get(j)) {
-                for c in &mut chains {
-                    if *c == gone {
-                        *c = keep;
-                    }
-                }
-            }
+            dsu.union_keep_first(i, j);
         }
     }
-    Ok(chains)
+    Ok(dsu.finish())
 }
 
 /// The tangent chain of `edges`: `edges` (each once, in order), then every edge with a
@@ -151,9 +233,10 @@ pub fn tangent_chain(
         ));
     }
     let mut chain: Vec<EdgeId> = Vec::new();
+    let mut seen: HashSet<EdgeId> = HashSet::with_capacity(edges.len());
     for &e in edges {
         b.edge(e)?;
-        if !chain.contains(&e) {
+        if seen.insert(e) {
             chain.push(e);
         }
     }
@@ -161,7 +244,8 @@ pub fn tangent_chain(
     while let Some(&e) = chain.get(next) {
         next += 1;
         for (_, f) in runs_on_into(k, b, e, tangency, false)? {
-            if !chain.contains(&f) && edge::blend_edgeuse(k, b, f)?.is_some() {
+            if !seen.contains(&f) && edge::blend_edgeuse(k, b, f)?.is_some() {
+                seen.insert(f);
                 chain.push(f);
             }
         }
@@ -180,9 +264,10 @@ pub fn continuation(
     edges: &[EdgeId],
     tangency: f64,
 ) -> Result<Option<(EdgeId, VertexId, EdgeId)>> {
+    let in_edges: HashSet<EdgeId> = edges.iter().copied().collect();
     for &e in edges {
         for (v, f) in runs_on_into(k, b, e, tangency, true)? {
-            if !edges.contains(&f) && edge::blend_edgeuse(k, b, f)?.is_some() {
+            if !in_edges.contains(&f) && edge::blend_edgeuse(k, b, f)?.is_some() {
                 return Ok(Some((e, v, f)));
             }
         }
@@ -232,14 +317,246 @@ pub fn chain_continuation(
             "a tangency angle between 0 and a right angle",
         ));
     }
+    let in_edges: HashSet<EdgeId> = edges.iter().copied().collect();
     for &e in edges {
         for (v, f) in runs_on_into(k, b, e, tangency, false)? {
-            if !edges.contains(&f) && edge::blend_edgeuse(k, b, f)?.is_some() {
+            if !in_edges.contains(&f) && edge::blend_edgeuse(k, b, f)?.is_some() {
                 return Ok(Some((e, v, f)));
             }
         }
     }
     Ok(None)
+}
+
+/// Trimmed rational B-spline control polygon of `e` over its edge interval, returned only when
+/// every weight is strictly positive so the convex-hull property certifies that every point of
+/// `e` lies in `conv(pts)`.
+fn edge_control_polygon(k: &Kernel, b: &Brep, e: EdgeId, tol: f64) -> Result<Option<Vec<Point3>>> {
+    let Some(mut curve) = edge::curve(b, e)?.cloned() else {
+        return Ok(None);
+    };
+    let ivl = edge::interval(b, e)?;
+    let nat = curve.natural_interval();
+    if ivl.min() > nat.min() + EFF_ZERO || ivl.max() < nat.max() - EFF_ZERO {
+        let mut trim_ivl = ivl;
+        curve.trim_with_zone_tol(k, &mut trim_ivl, TrimMode::Silent, tol)?;
+    }
+    let Some(bs) = curve.bspline_part(k)? else {
+        return Ok(None);
+    };
+    let (pts, weights) = bs.control_polygon()?;
+    if pts.is_empty() || !weights.iter().all(|&w| w > 0.0 && w.is_finite()) {
+        return Ok(None);
+    }
+    Ok(Some(pts))
+}
+
+/// Whether the convex hull of `pts` (and therefore every point of a positive-weight rational
+/// B-spline curve with control polygon `pts`) is certified to lie within distance `r` of
+/// `wall_surface` (with model tolerance `tol`), without fixed-count sampling (#33398).
+///
+/// - For a plane, signed distance is affine so `max_i |n · (P_i - o)|` is exact on `conv(pts)`.
+/// - For a cylinder, cone, or sphere, signed outer distance `g(p)` is convex so `max_i g(P_i)`
+///   bounds `sup_{p ∈ conv(pts)} g(p)` from above, and `g(c) - ρ · sec(α)` bounds it from below
+///   where `B(c, ρ)` encloses `pts`.
+/// - For a torus or general surface, the enclosing ball `B(c, ρ)` certifies `dist(p, S) <= d(c, S) + ρ`.
+fn hull_within_wall_band(
+    k: &Kernel,
+    pts: &[Point3],
+    wall_surface: &Surface,
+    r: f64,
+    tol: f64,
+) -> Result<bool> {
+    let Some(&first) = pts.first() else {
+        return Ok(false);
+    };
+    let (mut lo, mut hi) = (first, first);
+    for &p in pts {
+        lo = Vec3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+        hi = Vec3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+    }
+    let centre = (lo + hi) * 0.5;
+    let rho = pts
+        .iter()
+        .map(|&p| centre.distance(p))
+        .fold(0.0_f64, f64::max);
+    if let Some(rec) = analytic_of(k, wall_surface, tol)? {
+        let limit = r + if rec.exact { tol } else { 2.0 * tol };
+        return Ok(match rec.implicit {
+            Implicit::Plane { origin, normal } => {
+                pts.iter().all(|&p| (p - origin).dot(normal).abs() <= limit)
+            }
+            Implicit::Cone {
+                origin,
+                axis,
+                radius,
+                tan_angle,
+            } => {
+                let inv_sec = (1.0 + tan_angle * tan_angle).sqrt();
+                let signed_outer = |p: Point3| -> f64 {
+                    let v = p - origin;
+                    let h = v.dot(axis);
+                    let perp = (v - axis * h).length();
+                    perp - (radius + tan_angle * h)
+                };
+                let max_outer = pts
+                    .iter()
+                    .map(|&p| signed_outer(p))
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let min_outer_lb = signed_outer(centre) - rho * inv_sec;
+                max_outer <= limit * inv_sec && min_outer_lb >= -limit * inv_sec
+            }
+            Implicit::Sphere {
+                centre: s_centre,
+                radius,
+            } => {
+                let max_outer = pts
+                    .iter()
+                    .map(|&p| p.distance(s_centre) - radius)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let min_outer_lb = centre.distance(s_centre) - radius - rho;
+                max_outer <= limit && min_outer_lb >= -limit
+            }
+            Implicit::Torus { .. } => rec.implicit.distance(centre) + rho <= limit,
+        });
+    }
+    let natural = wall_surface.natural_uv_domain_with_nurb(k)?;
+    let dropped =
+        wall_surface.drop_point::<NoObject>(k, centre, &natural, &DropPointOptions::default())?;
+    if !dropped.success {
+        return Ok(false);
+    }
+    let foot = wall_surface.evaluate_point(k, dropped.result_uv)?;
+    Ok(centre.distance(foot) + rho <= r + tol)
+}
+
+/// Unique face of `e` other than `shared` (returning `None` if `e` does not have exactly two
+/// distinct incident faces including `shared`).
+fn other_face_of_edge(b: &Brep, e: EdgeId, shared: FaceId) -> Result<Option<FaceId>> {
+    let faces = edge::faces(b, e, None)?;
+    if faces.len() != 2 || !faces.contains(&shared) {
+        return Ok(None);
+    }
+    Ok(faces.into_iter().find(|&f| f != shared))
+}
+
+/// Unpicked edges that tangentially bridge two distinct picked edges of `edges` at matching
+/// radii `radii`, where both picked edges' blends run out past their vertices into the bridge
+/// (`run_on_leaves_the_part`) and the entire bridge curve (certified via its positive-weight
+/// rational B-spline control polygon) lies within both arriving rounds' wall bands so the two
+/// rounds geometrically swallow it (#33398).
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for a tangency not finite or not in `(0, pi / 2)` or mismatched
+/// `edges`/`radii` lengths; those of [`edge::blend_edgeuse`], [`runs_on_into`], face/curve
+/// queries, and surface recognition.
+pub fn swallowed_tangent_bridges(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    radii: &[f64],
+    tangency: f64,
+) -> Result<Vec<(EdgeId, f64)>> {
+    struct Arrival {
+        vertex: VertexId,
+        edge: EdgeId,
+        radius: f64,
+    }
+    if !(tangency > 0.0 && tangency < 0.5 * PI) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a tangency angle between 0 and a right angle",
+        ));
+    }
+    if edges.len() != radii.len() {
+        return Err(SolidError::invalid_input(
+            OP,
+            "one radius for each picked edge",
+        ));
+    }
+    let tol = b.tolerance();
+    let mut arrivals: Vec<(EdgeId, Vec<Arrival>)> = Vec::new();
+    for (&e, &r) in edges.iter().zip(radii.iter()) {
+        if !(r > 0.0 && r.is_finite()) {
+            continue;
+        }
+        let all = runs_on_into(k, b, e, tangency, false)?;
+        if all.is_empty() {
+            continue;
+        }
+        let capped = runs_on_into(k, b, e, tangency, true)?;
+        for (v, cand) in all {
+            if edges.contains(&cand) || capped.iter().any(|&(cv, cf)| cv == v && cf == cand) {
+                continue;
+            }
+            if edge::blend_edgeuse(k, b, cand)?.is_none() {
+                continue;
+            }
+            if let Some((_, list)) = arrivals.iter_mut().find(|(id, _)| *id == cand) {
+                if !list.iter().any(|a| a.vertex == v && a.edge == e) {
+                    list.push(Arrival {
+                        vertex: v,
+                        edge: e,
+                        radius: r,
+                    });
+                }
+            } else {
+                arrivals.push((
+                    cand,
+                    vec![Arrival {
+                        vertex: v,
+                        edge: e,
+                        radius: r,
+                    }],
+                ));
+            }
+        }
+    }
+    let mut bridges = Vec::new();
+    for (cand, list) in arrivals {
+        let (Some(sv), Some(ev)) = (edge::start_vertex(b, cand)?, edge::end_vertex(b, cand)?)
+        else {
+            continue;
+        };
+        if sv == ev {
+            continue;
+        }
+        let a0 = list.iter().find(|a| a.vertex == sv);
+        let a1 = list.iter().find(|a| a.vertex == ev);
+        let (Some(a0), Some(a1)) = (a0, a1) else {
+            continue;
+        };
+        if a0.edge == a1.edge || (a0.radius - a1.radius).abs() > tol {
+            continue;
+        }
+        let f_cand = edge::faces(b, cand, None)?;
+        let f_e0 = edge::faces(b, a0.edge, None)?;
+        let f_e1 = edge::faces(b, a1.edge, None)?;
+        let Some(&f_common) = f_cand.iter().find(|f| f_e0.contains(f) && f_e1.contains(f)) else {
+            continue;
+        };
+        let (Some(f_wall_0), Some(f_wall_1)) = (
+            other_face_of_edge(b, a0.edge, f_common)?,
+            other_face_of_edge(b, a1.edge, f_common)?,
+        ) else {
+            continue;
+        };
+        let (Some(s_wall_0), Some(s_wall_1)) = (
+            face::p2::surface(b, f_wall_0)?.cloned(),
+            face::p2::surface(b, f_wall_1)?.cloned(),
+        ) else {
+            continue;
+        };
+        let Some(pts) = edge_control_polygon(k, b, cand, tol)? else {
+            continue;
+        };
+        if hull_within_wall_band(k, &pts, &s_wall_0, a0.radius, tol)?
+            && hull_within_wall_band(k, &pts, &s_wall_1, a1.radius, tol)?
+        {
+            bridges.push((cand, a0.radius));
+        }
+    }
+    Ok(bridges)
 }
 
 /// [`BlendRefusal::RoundTooSmall`] for a circular round of `radius` on `e`, or `None` where
@@ -313,6 +630,45 @@ pub fn round_too_small(
     }))
 }
 
+/// The first end of `edges` where the edge's two faces turn tangent (within
+/// [`edge::blend_edgeuse`]'s tangency angle), or `None` (#37786). A chord round keeps its width
+/// w, so where the faces' normals turn by a its ball's radius is w / (2 sin(a / 2)): towards
+/// such an end the round flattens out and the radius grows without bound. The round can still
+/// be a sound shape there, but the trace follows the ball's centre, to a radius of ten widths
+/// ([`crate::blend::fillet_standard_solver::p1::ConstantDistanceFs`]), and does not reach it.
+/// Edges without a blend edge use are passed over.
+///
+/// # Errors
+/// Those of [`edge::blend_edgeuse`], the binormal evaluations and the edge's curve.
+pub fn chord_round_at_tangent_end(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+) -> Result<Option<Point3>> {
+    let tangent = PI / 180.0 * (90.0 - edge::CREASE_ANGLE);
+    let options = BinormalOptions::default();
+    for &e in edges {
+        let Some(eu) = edge::blend_edgeuse(k, b, e)? else {
+            continue;
+        };
+        let Some(other) = eu1::radial(b, eu)? else {
+            continue;
+        };
+        let interval = b.edge(e)?.interval;
+        for t in [interval.min(), interval.max()] {
+            let n0 = evaluate_binormal(k, b, eu, t, false, &options)?.face_normal;
+            let n1 = evaluate_binormal(k, b, other, t, false, &options)?.face_normal;
+            if n0.angle_between(n1)? > tangent {
+                continue;
+            }
+            if let Some(curve) = edge::evaluation_curve(b, e)? {
+                return Ok(Some(curve.evaluate_point(k, t)?));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// [`BlendRefusal::LawEndsApart`] for a variable round of `e` by `law`, or `None` where `e` is
 /// not closed or the law's two end balls are not shown apart by the body's intersection
 /// tolerance.
@@ -378,8 +734,10 @@ pub fn law_ends_apart(
 /// cause, in place of a failure with no reason of its own).
 ///
 /// The slopes are taken along the edge's length: the law's derivative at the edge map's two
-/// ends (from inside it), times the map's scale, over the edge curve's speed at each end (a
-/// closed curve's speed may differ at its two ends). They differ as
+/// ends (from inside it), times the map's scale, times the edge's interval over its arc
+/// length, as the round reads the law along the edge's arc length (T-5031). A law with corners
+/// inside the edge, which the round reads in the edge's parameter, and an edge whose length
+/// cannot be measured take the law's slope over the edge curve's speed at each end. They differ as
 /// [`FilletLaw::corner_parameters`] tells a corner inside the edge: by more than `EFF_ZERO`
 /// of one plus their sizes, the same test, so a law smooth where the edge closes (a law
 /// rising and falling back with zero slope at both ends) never has this corner, and one that
@@ -408,6 +766,17 @@ pub fn law_corner_where_it_closes(
         return Ok(None); // the law's own evaluation refuses it
     }
     let scale = map.length() / interval.length();
+    // a law with corners inside the edge runs in the edge's parameter
+    // (`FilletLaw::along_arc_length`)
+    let length = if law.corner_parameters(&interval, false)?.is_empty() {
+        match curve.length(k, &interval, 1.0e-9 * (1.0 + interval.length())) {
+            Ok(l) => Some(l).filter(|l| *l > 0.0 && l.is_finite()),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
     // the law's slope along the edge's length at edge parameter `t`, law parameter `at`,
     // from inside the edge
     let slope = |t: f64, at: f64, from_left: bool| -> Result<f64> {
@@ -416,7 +785,13 @@ pub fn law_corner_where_it_closes(
         let (Some(law_d), Some(edge_d)) = (law_d.get(1), edge_d.get(1)) else {
             return Ok(f64::NAN);
         };
-        Ok(law_d.x * scale / edge_d.length())
+        // (T-5031) the law runs along the edge's arc length: its slope along the length is
+        // the same multiple of its own slope at both ends (`length` the edge's arc length);
+        // an edge with no length or no speed takes its speed at the end, as before
+        Ok(match length {
+            Some(l) => law_d.x * scale * interval.length() / l,
+            None => law_d.x * scale / edge_d.length(),
+        })
     };
     let start_slope = slope(interval.min(), map.min(), false)?;
     let end_slope = slope(interval.max(), map.max(), true)?;
@@ -460,5 +835,113 @@ pub fn setback_below_resolution(
             BlendFailure::SizeBelowResolution { size, tolerance },
             EntityRef::Edge(id),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::surface::plane::Plane;
+
+    #[test]
+    fn hull_within_wall_band_rejects_interior_excursion_even_when_ends_and_mid_fit() {
+        let k = Kernel::new(&crate::kernel::KernelOptions::default());
+        // Plane y = 0, round radius r = 5.0.
+        let plane = Surface::from(Plane::from_normal(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        ));
+        // Control points whose endpoints and midpoint stay at y <= 1, while one interior control
+        // point leaves the r = 5 band (y = 8 > 5): must be rejected.
+        let excursion = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 8.0, 0.0),
+            Point3::new(2.0, 0.5, 0.0),
+            Point3::new(3.0, 0.0, 0.0),
+        ];
+        assert!(!hull_within_wall_band(&k, &excursion, &plane, 5.0, 1e-5).unwrap());
+
+        // Control polygon entirely within y <= 3.3 <= 5.0: accepted.
+        let contained = [
+            Point3::new(0.0, 3.3, 0.0),
+            Point3::new(2.0, 0.0, 0.0),
+            Point3::new(5.5, 0.0, 0.0),
+        ];
+        assert!(hull_within_wall_band(&k, &contained, &plane, 5.0, 1e-5).unwrap());
+        // Same polygon at r = 2.0 (< 3.3): rejected.
+        assert!(!hull_within_wall_band(&k, &contained, &plane, 2.0, 1e-5).unwrap());
+    }
+
+    fn quick_find_reference(len: usize, merges: &[(usize, usize)]) -> Vec<usize> {
+        let mut chains: Vec<usize> = (0..len).collect();
+        for &(i, j) in merges {
+            if let (Some(&keep), Some(&gone)) = (chains.get(i), chains.get(j)) {
+                for c in &mut chains {
+                    if *c == gone {
+                        *c = keep;
+                    }
+                }
+            }
+        }
+        chains
+    }
+
+    #[test]
+    fn chain_dsu_matches_quick_find_bit_for_bit() {
+        let small_cases: &[(usize, &[(usize, usize)])] = &[
+            (0, &[]),
+            (1, &[]),
+            (6, &[(0, 1), (1, 2), (3, 4), (4, 5), (2, 3)]),
+            (8, &[(7, 6), (5, 4), (6, 4), (0, 2), (2, 4), (1, 1), (4, 0)]),
+            (
+                10,
+                &[(0, 5), (2, 7), (5, 2), (9, 8), (8, 7), (1, 3), (3, 1)],
+            ),
+        ];
+        for &(len, merges) in small_cases {
+            let expected = quick_find_reference(len, merges);
+            let mut dsu = ChainDsu::new(len);
+            for &(i, j) in merges {
+                dsu.union_keep_first(i, j);
+            }
+            assert_eq!(dsu.finish(), expected, "len={len}, merges={merges:?}");
+        }
+
+        // Large chain parity check (n = 2000) alternating merge directions.
+        let n = 2000_usize;
+        let merges: Vec<(usize, usize)> = (0..n.saturating_sub(1))
+            .map(|i| if i % 3 == 0 { (i + 1, i) } else { (i, i + 1) })
+            .collect();
+        let expected = quick_find_reference(n, &merges);
+        let mut dsu = ChainDsu::new(n);
+        for &(i, j) in &merges {
+            dsu.union_keep_first(i, j);
+        }
+        assert_eq!(dsu.finish(), expected, "parity mismatch at n={n}");
+    }
+
+    #[test]
+    fn chains_among_and_tangent_chain_preserve_behavior_on_box() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0)
+                .unwrap();
+        let edges = crate::topology::brep::p1::edges(&b, None).unwrap();
+        let tangency = 0.25;
+        let chains = chains_among(&k, &mut b, &edges, tangency).unwrap();
+        assert_eq!(chains.len(), edges.len());
+        // Sharp box edges do not run on tangentially into one another.
+        assert_eq!(chains, (0..edges.len()).collect::<Vec<_>>());
+        // Duplicate edge in slice preserves distinct indices and completes cleanly.
+        let dup = vec![edges[0], edges[0], edges[1]];
+        assert_eq!(chains_among(&k, &mut b, &dup, tangency).unwrap().len(), 3);
+        // Deduplicating tangent_chain seed preserves order.
+        let tc = tangent_chain(&k, &mut b, &[edges[0], edges[0], edges[1]], tangency).unwrap();
+        assert_eq!(tc, vec![edges[0], edges[1]]);
+        assert_eq!(continuation(&k, &mut b, &edges, tangency).unwrap(), None);
+        assert_eq!(
+            chain_continuation(&k, &mut b, &edges, tangency).unwrap(),
+            None
+        );
     }
 }

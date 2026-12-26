@@ -5,6 +5,24 @@ use crate::schema::tests::{assert_keys, conforms, drawing_session};
 use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 #[test]
+fn profile_settings_accept_ids_or_complete_validated_copies() {
+    let profile = solidcraft_doc::drafting_profile::DraftingProfile::library().into_iter().find(|p| p.id == "asme_y14_5").unwrap();
+    let profile = serde_json::to_value(profile).unwrap();
+    assert_eq!(profile["trailing_zeros_outside_mm"], true);
+    let union = input_schema_for::<ProfileParam>();
+    let branches = union.as_value()["oneOf"].as_array().unwrap();
+    assert_eq!(branches.len(), 2);
+    assert_eq!(branches[1]["properties"]["general_tolerance"]["oneOf"][0]["const"], "none");
+    for value in [json!({"profile":"iso_decimal_point"}), json!({"profile":profile})] {
+        assert_eq!(branches.iter().filter(|branch| conforms(union.as_value(), branch, &value["profile"])).count(), 1);
+        assert!(serde_json::from_value::<DrawingSetParams>(value).is_ok());
+    }
+    for value in [json!({"profile":null}), json!({"profile":"missing"}), json!({"profile":{}})] {
+        assert!(serde_json::from_value::<DrawingSetParams>(value).is_err());
+    }
+}
+
+#[test]
 fn schemas_and_the_key_check_agree() {
     let create = [
         "first_sheet_name",
@@ -32,6 +50,7 @@ fn schemas_and_the_key_check_agree() {
         "length_format",
         "line_group",
         "name",
+        "profile",
         "projection",
         "revision_numbering",
         "tangent_edges",

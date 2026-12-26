@@ -1,5 +1,6 @@
 //! Configuration graph remapping for independent component copies.
 use super::{Column, ConfigTable};
+use crate::ids::ObjectId;
 use crate::{DocError, Document, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -62,7 +63,7 @@ impl ConfigTable {
             let mapped = match column {
                 Column::Param(name) => maps.parameters.get(name).cloned().map(Column::Param),
                 Column::Suppress(id) => maps.features.get(id).copied().map(Column::Suppress),
-                Column::SuppressJoint(_) => None,
+                Column::SuppressJoint(_) | Column::SuppressOccurrence(_) | Column::SuppressWeld(_) => None,
                 Column::Material(name) => maps.bodies.get(name).cloned().map(Column::Material),
                 Column::Appearance(name) => maps.bodies.get(name).cloned().map(Column::Appearance),
                 Column::ComponentAppearance(id) => maps.components.get(id).copied().map(Column::ComponentAppearance),
@@ -135,7 +136,7 @@ impl Document {
     /// as activation applies them. The copies get their ids only once the assembly is copied, so this
     /// comes after [`ConfigTable::clone_targets`].
     pub fn clone_joint_configs(&mut self, joints: &BTreeMap<u64, u64>) -> Result<()> {
-        let folders: BTreeMap<u64, BTreeSet<u64>> = self
+        let folders: BTreeMap<ObjectId, BTreeSet<u64>> = self
             .configs
             .columns
             .iter()
@@ -149,7 +150,7 @@ impl Document {
 }
 
 impl ConfigTable {
-    fn clone_joint_columns(&mut self, joints: &BTreeMap<u64, u64>, folders: &BTreeMap<u64, BTreeSet<u64>>) -> Result<()> {
+    fn clone_joint_columns(&mut self, joints: &BTreeMap<u64, u64>, folders: &BTreeMap<ObjectId, BTreeSet<u64>>) -> Result<()> {
         if self.rows.iter().any(|row| row.cells.len() != self.columns.len()) {
             return Err(DocError::Invalid("cannot clone an incomplete configuration table".into()));
         }

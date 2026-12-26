@@ -81,7 +81,7 @@ fn a_round_edge_shows_its_diameter_radius_and_circumference() {
     };
     h.app.session.selection = vec![edge(&h, on_rim)];
     let rows = readout(&mut h);
-    assert_eq!(rows.first(), Some(&row("Ø", crate::prefs::show_mm(&h.app, 10.0, 1))), "{rows:?}");
+    assert_eq!(rows.first(), Some(&row("⌀", crate::prefs::show_mm(&h.app, 10.0, 1))), "{rows:?}");
     assert_eq!(rows.get(1), Some(&row("R", crate::prefs::show_mm(&h.app, 5.0, 1))), "{rows:?}");
     assert!(rows.iter().any(|(l, _)| l == "Circumference"), "{rows:?}");
 }
@@ -214,7 +214,7 @@ fn a_circle_picked_as_the_pieces_of_its_rim_is_one_edge() {
     };
     h.app.session.selection = rim.clone();
     let rows = readout(&mut h);
-    assert_eq!(rows.first(), Some(&row("Ø", crate::prefs::show_mm(&h.app, 10.0, 1))), "{rows:?}");
+    assert_eq!(rows.first(), Some(&row("⌀", crate::prefs::show_mm(&h.app, 10.0, 1))), "{rows:?}");
     assert!(rows.iter().any(|(l, _)| l == "Circumference"), "{rows:?}");
     assert!(!rows.iter().any(|(l, _)| l.contains("edges")), "one edge, not a total: {rows:?}");
     // With the bottom circle as well: two edges, each circumference once.
@@ -225,7 +225,41 @@ fn a_circle_picked_as_the_pieces_of_its_rim_is_one_edge() {
     assert_eq!(readout(&mut h), vec![row("2 edges", crate::prefs::show_mm(&h.app, total, 1))]);
 }
 
-/// Off by default: nothing shows until Preferences › Interface turns it on.
+#[test]
+fn quick_measurement_controls_share_one_saved_setting() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 10, "width": 20, "height": 30})).unwrap();
+    let design = h.app.session.doc.to_json();
+    let undo = h.app.session.undo.len();
+    h.frames(3);
+    h.step(&json!({"start":"inspect.measure"})).unwrap();
+    h.step(&json!({"click":{"handle":"measure:quick_measure"}})).unwrap();
+    assert!(h.app.preferences.quick_measure);
+    assert!(h.app.dialog.is_some());
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.app.session.selection = vec![edge(&h, Vec3::new(5.0, 0.0, 0.0))];
+    assert_eq!(readout(&mut h), vec![row("Length", crate::prefs::show_mm(&h.app, 10.0, 1))]);
+    let mut restored = crate::SolveApp::new(Default::default(), Default::default());
+    restored.load_prefs(&h.app.prefs());
+    assert!(restored.preferences.quick_measure);
+
+    h.step(&json!({"click":{"handle":"nav:view"}})).unwrap();
+    h.step(&json!({"click":{"handle":"view:quick_measure"}})).unwrap();
+    assert!(!h.app.preferences.quick_measure);
+    h.step(&json!({"click":{"handle":"nav:view"}})).unwrap();
+    h.frames(3);
+    assert!(crate::scenario::rect_of("measure:quick").is_none());
+    h.call("ui.palette", json!({"text":"quickmeasure"}));
+    h.frames(2);
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(h.app.preferences.quick_measure);
+    assert!(h.app.dialog.is_none());
+    assert_eq!(h.app.session.doc.to_json(), design);
+    assert_eq!(h.app.session.undo.len(), undo);
+}
+
+/// The readout stays hidden until the user enables Quick measurement.
 #[test]
 fn quick_measurement_is_off_until_turned_on() {
     assert!(!crate::prefs::Prefs::default().quick_measure);

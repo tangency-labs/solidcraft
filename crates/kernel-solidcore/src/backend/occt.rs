@@ -336,7 +336,14 @@ impl Modelling for Occt {
         self.chamfer(body, edges, distance)
     }
 
-    fn chamfer_sides_carrying_face(&self, _body: &Shape, _edges: &[Vec3], _d1: f64, _side: ChamferSide, _flip: bool) -> Result<Shape, BackendError> {
+    fn chamfer_sides_carrying_face(
+        &self,
+        _body: &Shape,
+        _edges: &[Vec3],
+        _d1: f64,
+        _side: ChamferSide,
+        _first: impl Into<solidcraft_kernel_api::FirstFace>,
+    ) -> Result<Shape, BackendError> {
         unsupported("a chamfer")
     }
 
@@ -449,6 +456,10 @@ impl Modelling for Occt {
 
     fn swept_volume(&self, _body: &Shape, _motion: &solidcraft_kernel_api::sweep::SolidMotion) -> Result<Shape, BackendError> {
         unsupported("a swept volume")
+    }
+
+    fn swept_volume_along(&self, _body: &Shape, _path: &[PathSpan]) -> Result<Shape, BackendError> {
+        unsupported("a swept volume along a path")
     }
 
     fn loft(&self, sections: &[(Plane, Loop2)], rails: &[Vec<Vec3>], _fit: RailFit) -> Result<Shape, BackendError> {

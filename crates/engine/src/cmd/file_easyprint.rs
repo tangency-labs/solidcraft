@@ -13,7 +13,7 @@ use crate::{Result, Session};
 /// The bodies to send as the bytes of a mesh file.
 pub(super) struct Exported {
     pub bytes: Vec<u8>,
-    /// `stl` or `3mf`.
+    /// `stl`, `3mf`, `step` or `sc` (a design copy).
     pub ext: &'static str,
     /// A 3MF was asked for and couldn't be written, so this is an STL.
     pub fell_back: bool,
@@ -26,7 +26,8 @@ pub(super) struct Exported {
 }
 
 /// Export the bodies (the selected ones when none are named), each laid on its print face (a STEP
-/// file too: the bodies are turned before they are written). A 3MF that can't be written is
+/// file too: the bodies are turned before they are written, those of one placed component
+/// together, as in a 3MF). A 3MF that can't be written is
 /// written as an STL, and `fell_back` says so.
 pub(super) fn export_bodies(s: &Session, cmd: &str, named: &[String], format: Format) -> Result<Exported> {
     let mut bodies = named.to_vec();
@@ -40,12 +41,13 @@ pub(super) fn export_bodies(s: &Session, cmd: &str, named: &[String], format: Fo
     // placed component are one object: they stay where they are to each other (#27495). It is one
     // mesh with each body a shell of its own, not an object with components, which SuperSlicer
     // splits into its parts and drops onto the bed one by one (#28199).
-    let parts = if matches!(format, Format::ThreeMf | Format::ThreeMfTagged) { sent_component_parts(s, &bodies) } else { Vec::new() };
+    // A STEP has no such objects, but the component's bodies are laid together there too.
+    let parts = if format.takes("objects") || format == Format::STEP { sent_component_parts(s, &bodies) } else { Vec::new() };
     let mut doc = s.doc.painted(&*s.world_state()?);
     let mut laid = super::print_face::lay_on_print_faces(s, &mut doc, &bodies, &parts);
     // What meshing the bodies reported goes with the print-face warnings. Only a 3MF has parts.
-    let write = |format| {
-        let parts = if matches!(format, Format::ThreeMf | Format::ThreeMfTagged) { parts.as_slice() } else { &[] };
+    let write = |format: Format| {
+        let parts = if format.takes("objects") { parts.as_slice() } else { &[] };
         solidcraft_io::export_with_parts_as_noted(
             &doc,
             &bodies,
@@ -60,10 +62,10 @@ pub(super) fn export_bodies(s: &Session, cmd: &str, named: &[String], format: Fo
     };
     let mut fell_back = false;
     let ((bytes, notes), ext) = match (format, write(format)) {
-        (_, Ok(b)) => (b, extension(format)),
-        (Format::ThreeMf, Err(_)) => {
+        (_, Ok(b)) => (b, format.extension()),
+        (f, Err(_)) if f == Format::THREE_MF => {
             fell_back = true;
-            (write(Format::StlBinary)?, "stl")
+            (write(Format::STL_BINARY)?, "stl")
         }
         (_, Err(e)) => return Err(e.into()),
     };
@@ -84,20 +86,11 @@ fn sent_component_parts(s: &Session, bodies: &[String]) -> Vec<(String, Vec<Stri
         .collect()
 }
 
-/// The file extension a sent file gets.
-fn extension(format: Format) -> &'static str {
-    match format {
-        Format::StlBinary | Format::StlAscii => "stl",
-        Format::Step => "step",
-        _ => "3mf",
-    }
-}
-
 pub(super) fn open_in_easyprint(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.open_in_easyprint";
     let format = match str_(p, "format").map(str::to_ascii_lowercase).as_deref() {
-        None | Some("3mf") => Format::ThreeMf,
-        Some("stl") => Format::StlBinary,
+        None | Some("3mf") => Format::THREE_MF,
+        Some("stl") => Format::STL_BINARY,
         Some(other) => return Err(bad(cmd, format!("unknown mesh format `{other}` (3mf, stl)"))),
     };
     let upload = s.easyprint_upload.clone().ok_or_else(|| bad(cmd, "not supported yet: this app has no way to reach EasyPrint"))?;

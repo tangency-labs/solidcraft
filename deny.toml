@@ -1,8 +1,16 @@
 # Licences remain covered by `cargo xtask licences --check`.
+# The dependency policy this file enforces is in docs/dependencies.md.
+
+# Every feature of every crate, so a crate behind a feature flag is checked too.
+[graph]
+all-features = true
+
 [advisories]
 # The nightly command downgrades only this diagnostic with --warn unmaintained.
 unmaintained = "all"
-yanked = "warn"
+# Unsound notices for every crate in the graph, not only our direct dependencies.
+unsound = "all"
+yanked = "deny"
 ignore = [
   # rsa and crypto-bigint are used only to verify OpenPGP signatures with public keys. The
   # advisories concern private-key operations (Marvin timing on decryption, constant-time
@@ -14,6 +22,9 @@ ignore = [
   # compiler; every SolidCraft build uses the stable rustc in rust-toolchain.toml, so it runs the
   # serial or AVX2 backend, which the advisory says are fine. The fix is only in 5.1.0, which pgp
   # 0.21 cannot take yet: drop this line when pgp moves to curve25519-dalek 5.1.
+  # pgp 0.23.0 (published 2026-12-19) moves to rsa 0.10, crypto-bigint 0.7.11 and
+  # curve25519-dalek 5.1, which clears all three ignores. Under the 14-day rule it can come in
+  # on 2027-01-02; remove these three lines in that PR.
   { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend of curve25519-dalek 4.x needs a nightly compiler; we build with stable only" },
 ]
 
@@ -22,7 +33,40 @@ multiple-versions = "warn"
 wildcards = "warn"
 allow-wildcard-paths = true
 
+# Build scripts run arbitrary code on every developer machine and CI runner. Only the crates below
+# may have one; a new crate with a build script fails this check until someone has read its
+# build.rs and added it here (docs/dependencies.md). occt-capi, solidcore-kernel and winit are our
+# own in-tree crates (vendor/occt-capi, solidcore/ and vendor/winit).
+[bans.build]
+allow-build-scripts = [
+  "ahash", "android-activity", "anyhow", "ash", "async-io", "cap-primitives", "cap-std",
+  "cpp_demangle", "cranelift-assembler-x64", "cranelift-codegen", "cranelift-isle", "crc24",
+  "crc32fast", "crossbeam-deque", "crossbeam-epoch", "crossbeam-utils", "crunchy",
+  "curve25519-dalek", "encoding_rs", "generic-array", "getrandom", "glutin", "glutin-winit",
+  "glutin_egl_sys", "glutin_glx_sys", "glutin_wgl_sys", "hidapi", "httparse",
+  "iana-time-zone-haiku", "icu_locale_fallback_data", "icu_normalizer_data", "icu_properties_data",
+  "icu_segmenter_data", "io-extras", "io-lifetimes", "jni", "jni-macros", "jni-sys", "khronos-egl",
+  "khronos_api", "libc", "libdbus-sys", "libm", "memoffset", "muda", "naga", "nix", "ntapi",
+  "num-bigint-dig", "num-traits", "objc-sys", "objc2", "object", "occt-capi", "orbclient",
+  "parking_lot_core", "portable-atomic", "portable-atomic-util", "proc-macro2", "quote", "radium",
+  "rayon-core", "ref-cast", "rfd", "ring", "rquickjs-sys", "rustix", "rustls", "rustversion",
+  "serde", "serde_core", "serde_json", "signal-hook", "slotmap", "smartstring",
+  "smithay-client-toolkit", "solidcore-kernel", "target-lexicon", "thiserror", "tiny-keccak",
+  "typeid", "unicode-general-category", "vswhom-sys", "wasm-bindgen", "wasm-bindgen-shared",
+  "wasmtime", "wasmtime-internal-cache", "wasmtime-internal-component-macro",
+  "wasmtime-internal-core", "wasmtime-internal-cranelift", "wasmtime-internal-fiber",
+  "wasmtime-internal-jit-debug", "wasmtime-internal-unwinder", "wayland-backend", "wayland-client",
+  "wayland-sys", "wgpu", "wgpu-core", "wgpu-hal", "winapi", "winapi-i686-pc-windows-gnu",
+  "winapi-x86_64-pc-windows-gnu", "winch-codegen", "windows_aarch64_gnullvm",
+  "windows_aarch64_msvc", "windows_i686_gnu", "windows_i686_gnullvm", "windows_i686_msvc",
+  "windows_x86_64_gnu", "windows_x86_64_gnullvm", "windows_x86_64_msvc", "winit", "wit-bindgen",
+  "x11-dl", "zerocopy", "zmij", "zmij_ecma", "zstd-safe", "zstd-sys",
+]
+
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# Remove with the temporary wgpu and Naga pins for gfx-rs/wgpu#10985.
+allow-git = ["https://github.com/gfx-rs/wgpu"]
+required-git-spec = "rev"

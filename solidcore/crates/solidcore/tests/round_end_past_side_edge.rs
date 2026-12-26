@@ -170,9 +170,10 @@ fn a_round_past_its_side_edge_end_is_cut_by_the_end_face() {
 /// P = (22,0,10), the plane x + z = 32, oblique to the edge. A round of radius r has its rail
 /// on F at z = 12 - r, which meets G's plane at x = 20 + r: past P once r > 2 (at r = 3,
 /// (23,0,9), where the plane square to the edge at the vertex, x = 20, holds (20,0,9), short
-/// of P along the side). The end is cut by G's plane and the start by the left face's plane
-/// x + z = 12, parallel to it 20 apart along x, so the round takes off its straight section
-/// over 20 as on the unsheared block: `r^2 (1 - pi/4) 20`.
+/// of P along the side). For r <= 2 the end stays inside G and takes off `r^2 (1 - pi/4) 20`;
+/// for r > 2 the blend caps at the cross-section plane x = 22 through the concave edge at P
+/// instead of extending G's plane under the lower step z = 10, preserving the undercut sliver
+/// `int_0^{r-2} (r - 2 - u) (r - sqrt(r^2 - u^2)) du` over x in [22, 32 - z], z in [12 - r, 10].
 const SHEARED: [[f64; 2]; 6] = [
     [12.0, 0.0],
     [52.0, 0.0],
@@ -182,12 +183,22 @@ const SHEARED: [[f64; 2]; 6] = [
     [0.0, 12.0],
 ];
 
+fn sheared_oblique_cap_sliver(r: f64, riser_h: f64) -> f64 {
+    if r <= riser_h {
+        return 0.0;
+    }
+    let h = r - riser_h;
+    let s = (r * r - h * h).sqrt();
+    0.5 * r * h * h - h * (0.5 * h * s + 0.5 * r * r * det::asin(h / r))
+        + (r * r * r - s * s * s) / 3.0
+}
+
 #[test]
 fn a_round_past_an_oblique_end_face_is_cut_by_its_plane() {
     // the sheared block's volume: the step's 40 x 10 parallelogram and the 20 x 2 one above
     let block = (40.0 * 10.0 + 20.0 * 2.0) * DEPTH;
     for r in [1.5, 3.0] {
-        let want = block - straight(r);
+        let want = block - straight(r) + sheared_oblique_cap_sliver(r, 2.0);
         match round_top_front_of(&SHEARED, r) {
             Outcome::Built(v) => assert!(
                 (v - want).abs() < 1e-6 * block,

@@ -4,10 +4,29 @@ Copies of third-party crates that SolidCraft builds with local fixes, wired in w
 `[patch.crates-io]` in the workspace `Cargo.toml`. They keep their own licence; changed lines
 are marked `SolidCraft:` in the source.
 
-## egui 0.37.0 (MIT OR Apache-2.0, Emil Ernerfeldt and contributors)
+## gerber_parser 0.5.0 and gerber-types 0.7.0 (MIT OR Apache-2.0, Nemo Andrea, Dominic Clifton, Danilo Bargen)
 
-`vendor/egui` is egui's whole repository at tag 0.37.0 (commit `841a328ba2`, https://github.com/emilk/egui),
-added with `git subtree add --squash`, so SolidCraft can carry its own changes to egui, eframe and
+`vendor/gerber_parser` and `vendor/gerber-types` are the two crates as published on crates.io
+(https://github.com/MakerPnP/gerber-parser, https://github.com/MakerPnP/gerber-types), the Gerber
+reader behind PCB import (`crates/io/src/gerber.rs`). `crates/io` depends on them by path, so they
+are ours to fix; changed lines are marked `SolidCraft:`. Both licence texts are in each folder.
+
+Changes from the published crates:
+- No lazy-regex: the patterns are `std::sync::LazyLock<regex::Regex>` (`src/parser.rs`), and
+  `every_pattern_compiles` builds each one; crates/io's tests call it.
+- No strum or strum_macros: gerber-types writes out the names the derives gave
+  (`variant_names!`, `src/names.rs`), and its `VariantArray` and `VariantNames` traits stand in for
+  strum's in the parser's `build_enum_map!` (`src/macros.rs`).
+- Line endings are LF throughout (some upstream files had CRLF), and a `rustfmt.toml` in each
+  crate keeps upstream's formatting (rustfmt's defaults) rather than the workspace's.
+- Left out: the examples, the playground binary, and the tests that read upstream's reference
+  files, which the published crate does not include. `tests/component_tests.rs` runs with
+  `cargo test --manifest-path vendor/gerber_parser/Cargo.toml`.
+
+## egui 0.38.1 (MIT OR Apache-2.0, Emil Ernerfeldt and contributors)
+
+`vendor/egui` is egui's whole repository at tag 0.38.1 (commit `4c9460b644`, https://github.com/emilk/egui),
+first added at 0.37.0 with `git subtree add --squash`, so SolidCraft can carry its own changes to egui, eframe and
 egui-wgpu. Nothing of it is reorganised: SolidCraft's changes, listed below and marked `SolidCraft:`
 in the source, and the images left out (below) are the only difference from upstream, so a
 `git subtree pull` of a newer egui meets nothing but them. It keeps its own licences (both texts are
@@ -41,6 +60,11 @@ git commit -m "vendor/egui: leave out the images upstream keeps in Git LFS"
 git grep -l 'git-lfs.github.com/spec' -- vendor/egui   # prints nothing
 ```
 
+The pull request that first added the tree (#17102) was squash-merged, so `git subtree pull` finds no
+import commit to start from and walks the whole history. 0.38.1 came in without it: SolidCraft's
+changes, as one commit on egui's 0.37.0 tag, were rebased onto 0.38.1 in a clone of egui, and that
+tree (`git archive`) replaced `vendor/egui`, with the LFS images left out as above.
+
 `GIT_LFS_SKIP_SMUDGE=1` keeps Git LFS, where it is installed, from fetching the images while the
 pull checks them out.
 
@@ -50,9 +74,10 @@ its squash commit, and a squash merge rewrites it away. SolidCraft's changes can
 of egui the same way, with `git subtree split --prefix=vendor/egui` or `git subtree push
 --prefix=vendor/egui <egui fork> <branch>`.
 
-The shared viewport crate `solidcraft-viewport-egui` draws through egui-wgpu and relies on the
-fixes below (above all, the drawable acquired before paint callbacks are prepared: without it the
-cached offscreen picture is never drawn). Another workspace that uses that crate patches the egui
+The shared viewport crate `solidcraft-viewport-egui` draws through egui-wgpu and relies on a painter
+that acquires the drawable before paint callbacks are prepared: without it the cached offscreen
+picture is never drawn. `crates/window-gpu` is that painter and its window runner, on stock
+egui-wgpu; eframe's native runner is stock and doesn't. Another workspace that uses that crate patches the egui
 crates to this tree the same way, with
 `[patch.crates-io] egui-wgpu = { path = ".../vendor/egui/crates/egui-wgpu" }` and the same for the others.
 
@@ -69,34 +94,16 @@ SolidCraft changes to egui and eframe:
   see the writer queue. Tests:
   `a_nested_read_does_not_wait_on_a_waiting_writer` (egui) and
   `the_window_never_locks_its_context_inside_its_own_lock_while_a_check_runs` (`crates/ui-egui`).
-- `crates/egui/src/data/input/raw_input.rs`, `crates/egui/src/input_state/mod.rs`,
-  `crates/eframe/src/epi.rs`, `crates/eframe/src/native/{winit,wgpu,glow}_integration.rs`:
-  backport of emilk/egui#8768 (open upstream, against egui's `main`). `RawInput::repaint_on_pointer_move`
-  (default true) lets pointer motion alone ask for no further frame, and
-  `App::repaint_on_window_event` / `App::repaint_on_device_event` let a native app answer
-  `Some(false)` to process a winit event without painting. The motion is still delivered with
-  the next frame. Tests: `pointer_motion_repaints_unless_asked_not_to` (egui) and
-  `the_app_can_override_the_repaint_an_event_asks_for` (eframe). SolidCraft only: the two hooks
-  are asked about the root viewport's events alone, since the event does not name its window;
-  another window's events keep eframe's answer.
+- `crates/egui/src/data/input/raw_input.rs`, `crates/egui/src/input_state/mod.rs`:
+  backport of the egui half of emilk/egui#8768 (open upstream, against egui's `main`).
+  `RawInput::repaint_on_pointer_move` (default true) lets pointer motion alone ask for no further
+  frame. The motion is still delivered with the next frame. Test:
+  `pointer_motion_repaints_unless_asked_not_to` (egui). The hooks that process a winit event
+  without painting are our own runner's (`crates/window-gpu`, `App::repaint_on_window_event`).
 - `crates/egui/src/context.rs`, `crates/egui/src/lib.rs`: `Context::widget_hits_at(pos)`, the
   hit test the next pass would start with, run between passes against the last pass's widgets
   (`begin_pass` and it share `prev_pass_hits`); `WidgetHits` is exported for it. Test:
   `widget_hits_at_matches_the_next_pass`.
-- `crates/eframe/src/native/file_storage.rs`, `crates/eframe/src/lib.rs`: `save_to_disk` writes
-  the settings (`app.ron`) to a temporary file beside them, syncs it and renames it over them, so
-  the file always holds one whole save. Two windows saving at once each truncated and wrote the
-  same file, and a shorter save left the tail of a longer one behind it (#4164). A rename the
-  system refuses is tried again for up to 150 ms (Windows refuses while another process has the
-  file open). `lib.rs` re-exports `save_to_disk`, hidden, for SolidCraft's tests
-  (`settings_saved_at_once_from_two_windows_stay_whole` in `apps/solidcraft/src/startup.rs`).
-- `crates/eframe/src/epi.rs`, `crates/eframe/src/native/run.rs`,
-  `crates/eframe/src/native/winit_integration.rs`: `NativeOptions::event_loop_ready` hands the app
-  the event loop's proxy before the loop starts (dropped when the options are cloned, like the other
-  native hooks), and `UserEvent::RunLogicNow { viewport_id }` runs that viewport's logic-only pass at
-  once. The control channel (#743) serves a request with it without waiting for the compositor's
-  next frame: on Wayland a window that gets no frames (off-screen, on another workspace) otherwise
-  stalled each request for up to a second. Normal redraws still paint.
 - `crates/egui/src/viewport.rs`, `crates/egui-winit/src/lib.rs`, `winit/src/platform/macos.rs`,
   `winit/src/platform_impl/macos/window_delegate.rs`: `ViewportCommand::TitlebarButtonsHidden(bool)`
   hides or shows the traffic lights of an open macOS window (winit's `with_titlebar_buttons_hidden`
@@ -116,12 +123,11 @@ SolidCraft changes to egui and eframe:
   under the pointer by that handle, and a window's title bar is laid out by its viewport: with
   the handle each window, the main one and every pop-out, publishes its own bar for one window
   procedure to answer from (`crates/ui-kit/src/window_chrome/caption.rs`, #13996).
-- `crates/egui/src/viewport.rs`, `crates/egui-winit/src/lib.rs`,
-  `crates/eframe/src/native/wgpu_integration.rs`: `ViewportBuilder::native_owner` /
+- `crates/egui/src/viewport.rs`, `crates/egui-winit/src/lib.rs`: `ViewportBuilder::native_owner` /
   `with_native_owner(ViewportId)` names the viewport whose native window owns this one, and
   egui-winit's `create_window_with_owner` creates the window with that live owner (winit's
-  `WindowAttributes::with_owned_by`, below). eframe's wgpu runner keeps an owned viewport pending
-  until its owner's window exists, and a changed owner recreates the window. SolidCraft's pop-out
+  `WindowAttributes::with_owned_by`, below). Our window runner (`crates/window-gpu`)
+  opens an owner's window before those it owns, and a changed owner recreates the window. SolidCraft's pop-out
   panels and views name the main window, so on Windows they stay above it and minimise with it
   (#20963, `crates/ui-kit/src/window_chrome.rs`). egui has no way to name an owner window.
 
@@ -139,32 +145,14 @@ SolidCraft changes to egui and eframe:
   `TextEdit`'s hint, prefix and suffix atoms share its lifted baseline and centred labels in
   other atom containers read centred too. Only `Align::Center` rows are touched; top- and
   bottom-aligned edits are unchanged. Tests: `crates/egui/tests/text_edit_centering.rs`.
-- `crates/egui/src/containers/scene.rs`: `Scene::new`'s zoom range starts at `<f32>::EPSILON`, the
-  primitive's constant. The file's `use core::f32` made the bare `f32::EPSILON` the deprecated
-  module constant, a `deprecated` warning wherever egui is built from this folder.
 
 The SolidCraft 3D view uses `repaint_on_pointer_move` to skip frames for pointer motion that
 changes nothing it draws (`viewport::follow_pointer_without_frame` in `crates/ui-egui`). The
 motion queued over those frames is joined by the app, in its raw input hook
 (`window_chrome::collapse_pointer_motion` in `crates/ui-kit`), not by egui-winit.
 
-SolidCraft changes to egui-wgpu (paths relative to `crates/egui-wgpu`; these lived in a
-separate copy at `vendor/egui-wgpu` before egui was vendored as a whole):
-- `src/lib.rs`, `src/winit.rs`: a window larger than the device's largest texture gets a surface
-  clamped to it (`clamp_surface_extent`, aspect ratio kept) and egui is drawn at the matching
-  smaller scale, instead of a `Surface::configure` validation panic (#869). The resize path and
-  an unsupported surface no longer unwrap.
-- `src/winit.rs`: acquire a drawable before preparing paint callbacks, so a skipped
-  surface frame cannot discard initialization commands for cached viewport meshes.
-- `src/renderer.rs`, `src/winit.rs`: `FrameCompositor`, an optional owner of a whole frame
-  (`Renderer::frame_compositor`, unset unless the blur behind panels is on, #8876), which
-  eframe's painter hands the frame to (`crates/ui-kit/src/blur_native.rs`). Our own runner's
-  painter (`crates/window-gpu`) has the same hook without a patch; this one goes when the app
-  runs there by default.
-- `src/renderer.rs`: `Callback::downcast_ref` (and `CallbackTrait: Any`). A rounded card clips the
-  view's tile and product-highlight pictures by wrapping their callbacks in one that delegates to
-  them (`crates/viewport-egui/src/rounded.rs`), and tests count the kinds of paint callbacks a
-  frame emitted (`crates/ui-egui/src/gpu.rs`). egui-wgpu keeps a callback's contents private.
+SolidCraft changes nothing in egui-wgpu, and in eframe only the mouse buttons above. The desktop
+window runner and its painter are our own crate, `crates/window-gpu`.
 
 ## winit 0.30.13 (Apache-2.0, © The winit contributors, https://github.com/rust-windowing/winit)
 
@@ -303,6 +291,40 @@ SolidCraft changes:
   any other screen the pointer jumped far away between the press and its release, so egui saw no
   click and the application bar's tabs, their close buttons and its other buttons did nothing
   there. Test: `a_mouse_moved_event_this_process_posted_reports_where_the_pointer_is`.
+- `src/platform_impl/macos/view.rs`, `mod.rs`, `src/platform/macos.rs`
+  (`EditActions`, `set_edit_actions`, `EditAction`, `take_chosen_edit_actions`,
+  `validate_edit_menus`): the window's view answers the Edit menu's standard actions (`undo:`,
+  `redo:`, `cut:`, `copy:`, `paste:`, `selectAll:`). The key event that chose the item goes on as
+  `keyDown:`, so the application gets the key as `KeyboardInput`, as with no such item; an item
+  chosen with the mouse is kept as an `EditAction` for the application to take, and the window
+  redraws. No key press is made up. So an application can
+  have the standard Edit menu items, which a native panel's text field needs for those keys
+  (without them a save panel's name field beeps at Cmd+C, Cmd+V and Cmd+A). Chromium's views
+  (`BridgedContentView`) answer them in their own window too. Its `validateMenuItem:` greys
+  each item as the application last said (`set_edit_actions`; Paste can follow whether the
+  pasteboard holds text), but a key press that chose an item always gets through. muda turns
+  AppKit's validation off in every menu, so `validate_edit_menus` turns it back on in the menus
+  that hold the standard Copy or Paste.
+- `src/platform_impl/macos/window_delegate.rs` (`set_visible`): a window created hidden with
+  `with_active(false)` takes no focus when it is first shown, as on Windows. winit focused it, and
+  the main window's focus loss cancelled the drag that takes a panel out of it.
+
+- `src/platform_impl/windows/dpi.rs` (`hwnd_dpi`), `src/platform_impl/windows/event_loop.rs`
+  (`WM_DISPLAYCHANGE`, `WM_SIZE`, `sync_scale_factor`): `hwnd_dpi` checks `GetDpiForWindow` and
+  `GetDpiForMonitor` before acquiring a GDI DC, releases any DC with `ReleaseDC`, and falls back to
+  `BASE_DPI` instead of panicking when `GetDC` returns null. `event_loop.rs` reconciles the cached
+  `window_state.scale_factor` against live `hwnd_dpi` on `WM_DISPLAYCHANGE` and non-minimized
+  `WM_SIZE`, emitting `ScaleFactorChanged` when it changed without forcing a `SetWindowPos` resize
+  unless the callback explicitly requests a new non-zero size through `inner_size_writer`.
+  Tests: `reconciled_scale_factor_detects_valid_changes_only`,
+  `hwnd_dpi_null_window_falls_back_to_base_dpi_without_panicking`, and
+  `explicit_inner_size_request_applies_only_non_zero_changes`.
+- `src/platform_impl/windows/event_loop.rs` (`WM_NCCALCSIZE`, `maximized_nccalcsize_monitor`): when
+  a maximized undecorated window's `MonitorFromRect(&params.rgrc[0], MONITOR_DEFAULTTONULL)`
+  returns null (for example during transient monitor disconnects or off-screen restores), fall back
+  to `MonitorFromRect(&params.rgrc[0], MONITOR_DEFAULTTONEAREST)` instead of skipping the work-area
+  clamp and leaving the `WS_THICKFRAME` overhang in the client area. Test:
+  `maximized_nccalcsize_monitor_falls_back_when_rect_misses_all_monitors`.
 
 ## occt-capi (MIT OR Apache-2.0; Open CASCADE itself LGPL-2.1-only WITH OCCT-exception-1.0)
 
