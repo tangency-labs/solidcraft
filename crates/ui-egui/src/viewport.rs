@@ -3059,6 +3059,13 @@ fn cached_appearance(
     resolved
 }
 
+/// Whether the model draws any face of `b` with a look of its own, from [`cached_appearance`].
+fn has_face_looks(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody) -> bool {
+    let preview_doc = crate::dialogs_motion::preview_doc(app);
+    let doc = preview_doc.as_ref().unwrap_or(&app.session.doc);
+    !cached_appearance(app, doc, b).face_looks.is_empty()
+}
+
 fn resolve_appearance(app: &SolveApp, doc: &solidcraft_engine::doc::Document, b: &solidcraft_engine::doc::ModelBody) -> ResolvedAppearance {
     #[cfg(test)]
     app.viewport.appearance_resolves.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -11427,8 +11434,12 @@ fn highlight_opaque(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, activ
     }
     let preview_doc = crate::dialogs_motion::preview_doc(app);
     let doc = preview_doc.as_deref().unwrap_or(&app.session.doc);
+    // From the cache: a hover asks this every frame, and face appearances are slow to find (#39557).
     // Identification colours use the body's opacity, even on a face with a transparent finish.
-    let faces_opaque = app.ui.visual_style == 2 || Colouring::of(app).components || doc.face_colors(b).iter().all(|(_, l)| l.opacity >= 0.999);
+    let preview = preview_doc.as_ref().unwrap_or(&app.session.doc);
+    let faces_opaque = app.ui.visual_style == 2
+        || Colouring::of(app).components
+        || cached_appearance(app, preview, b).face_looks.values().all(|l| l.opacity >= 0.999);
     !body_faded(app, b, active_bodies)
         && !app.session.body_disabled(&b.name)
         && doc.model_body_opacity(b) * app.display_opacity(&b.name) >= 0.999
@@ -11452,10 +11463,7 @@ impl HighlightInstances {
         // A live preview stands in for the body; a body with face appearances of its own is built
         // on the CPU, never as an instance. A faded or see-through placement is lit like an opaque
         // one: the highlight colour is the placement's own here, not the model's.
-        if app.preview.effective_replaced().contains(&b.name)
-            || app.session.surface_types
-            || !cached_appearance(app, &app.session.doc, b).face_looks.is_empty()
-        {
+        if app.preview.effective_replaced().contains(&b.name) || app.session.surface_types || has_face_looks(app, b) {
             return false;
         }
         let Some((mesh, m)) = shared_mesh(app, b) else { return false };
@@ -11644,7 +11652,7 @@ fn hovered_in_model(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, lit: 
         && !crate::render_workspace::active(app)
         && !app.preview.effective_replaced().contains(&b.name)
         && !app.session.surface_types
-        && cached_appearance(app, &app.session.doc, b).face_looks.is_empty()
+        && !has_face_looks(app, b)
         && app.viewport.instanced_at.lock().is_ok_and(|m| m.contains_key(&b.name))
 }
 
@@ -21699,6 +21707,28 @@ mod tests {
         let shown = from_cpu.chunks(4).filter(|p| p[..3] != from_cpu[..3]).count();
         assert!(shown > 2000, "the bodies are in view ({shown} px)");
         assert!(differ * 100 < shown, "{differ} of {shown} px differ between the plan and CPU pictures");
+    }
+
+    /// #39557: what a hover asks about a body's face looks is answered from the resolved
+    /// appearance, not by finding every face appearance again each time.
+    #[test]
+    fn hovering_resolves_a_bodys_face_looks_once() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", serde_json::json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"})).unwrap();
+        h.app.run("appearance.assign", serde_json::json!({"faces": [[5, 5, 10]], "body": "Box", "color": "#ff0000"})).unwrap();
+        h.frames(2);
+        let b = app_body(&h.app, "Box");
+        h.app.viewport.appearance.lock().unwrap().bodies.clear();
+        let resolves = || h.app.viewport.appearance_resolves.load(std::sync::atomic::Ordering::Relaxed);
+        let before = resolves();
+        for _ in 0..3 {
+            assert!(highlight_opaque(&h.app, &b, &None));
+        }
+        assert_eq!(resolves(), before + 1, "highlight_opaque reads the resolved looks");
+        for _ in 0..3 {
+            assert!(has_face_looks(&h.app, &b));
+        }
+        assert_eq!(resolves(), before + 1);
     }
 
     /// A hovered face with an appearance of its own (a machined metal bore in a painted body) is
