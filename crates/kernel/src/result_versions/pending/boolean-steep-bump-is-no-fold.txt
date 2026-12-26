@@ -1,1 +1,0 @@
-boolean: a surface that lies over a plane without folding is not refused as a net that doubles back, however steep its bump (#36482)
