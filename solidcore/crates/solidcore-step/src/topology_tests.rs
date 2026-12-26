@@ -4558,7 +4558,11 @@ fn a_closed_circle_beside_a_quarter_line_keeps_one_edge_and_checks_cleanly() {
 /// turned `turn` rad about z from the x axis, where the arcs start, so the arcs' start vertices
 /// lie `turn` before (or with `turn` negative, after) the frame's quarter line.
 fn seam_sector(turn: f64) -> p21::Exchange {
-    let (r, h, sweep) = (10.0, 2.0, 5.0 * PI / 3.0);
+    sector(10.0, 2.0, 5.0 * PI / 3.0, turn)
+}
+
+/// [`seam_sector`] of radius `r`, `h` thick, `sweep` rad wide.
+fn sector(r: f64, h: f64, sweep: f64, turn: f64) -> p21::Exchange {
     let end = [r * det::cos(sweep), r * det::sin(sweep)];
     let mut w = W::default();
     let p = [[0.0, 0.0, 0.0], [0.0, 0.0, h], [r, 0.0, 0.0], [r, 0.0, h], [end[0], end[1], 0.0], [end[0], end[1], h]];
@@ -10145,6 +10149,127 @@ fn a_strip_between_two_circles_narrower_than_the_stated_tolerance_is_read_finer(
         assert!((volume - exact).abs() < 1e-6 * exact, "{r2} {flip}: {volume} vs {exact}");
         assert!(s.notes.iter().any(|n| n.ends_with(note)), "{r2} {flip}: {:?}", s.notes);
     }
+}
+
+/// A bar 4 mm wide whose top breaks into a slope over a round: the profile (0, 0), (4, 0), (4, e),
+/// q, (2, 1), (0, 1), its arc from q to (2, 1) of radius `r` about (2, 1 - r), `width` across, the
+/// slope tangent to it at q. It runs 5 mm along z from the plane z = `slant` x to the plane
+/// z = 5 + `slant` x, so the round's ends are cut on a slant. The round's cylinder is written on a frame turned
+/// `turn` rad about its axis from the x axis, in a file stating `uncertainty`. With the solid, its
+/// volume by hand: the cut moves each line along z and keeps its length, so it is the profile's
+/// area (its polygon's and the segment between the arc and its chord) times 5.
+fn bar_with_a_slanted_round(width: f64, r: f64, slant: f64, turn: f64, uncertainty: f64) -> (p21::Exchange, f64) {
+    let (sine, long) = (width / (2.0 * r), 5.0);
+    let sweep = 2.0 * det::asin(sine);
+    let q = [2.0 + r * det::sin(sweep), 1.0 - r + r * det::cos(sweep)];
+    let e = q[1] - (4.0 - q[0]) * det::tan(sweep);
+    let profile = [[0.0, 0.0], [4.0, 0.0], [4.0, e], q, [2.0, 1.0], [0.0, 1.0]];
+    let next = |i: usize| (i + 1) % profile.len();
+    let polygon: f64 = (0..6).map(|i| 0.5 * (profile[i][0] * profile[next(i)][1] - profile[next(i)][0] * profile[i][1])).sum();
+    let volume = (polygon + 0.5 * r * r * (sweep - det::sin(sweep))) * long;
+
+    let at = |i: usize, z: f64| [profile[i][0], profile[i][1], slant * profile[i][0] + z];
+    let mut w = W::default();
+    let vertices = [0.0, long].map(|z| (0..6).map(|i| w.vertex(at(i, z))).collect::<Vec<_>>());
+    let ends = [0, 1].map(|t| {
+        let z = long * t as f64;
+        (0..6)
+            .map(|i| {
+                let (a, b) = (vertices[t][i], vertices[t][next(i)]);
+                if i != 3 {
+                    return w.line_edge((a, at(i, z)), (b, at(next(i), z)), true, 1.0);
+                }
+                let frame = w.axis([2.0, 1.0 - r, 2.0 * slant + z], [-slant, 0.0, 1.0], [1.0, 0.0, slant]);
+                let ellipse = w.add(format!("ELLIPSE('',#{frame},{},{})", real(r * (1.0 + slant * slant).sqrt()), real(r)));
+                w.add(format!("EDGE_CURVE('',#{a},#{b},#{ellipse},.T.)"))
+            })
+            .collect::<Vec<_>>()
+    });
+    let along: Vec<u64> = (0..6).map(|i| w.line_edge((vertices[0][i], at(i, 0.0)), (vertices[1][i], at(i, long)), true, 1.0)).collect();
+    let face = |w: &mut W, uses: &[(u64, bool)], surface: u64| {
+        let oes: Vec<u64> = uses.iter().map(|&(e, o)| w.oe(e, o)).collect();
+        let bound = w.bound(&oes, true, true);
+        w.face(&[bound], surface, true)
+    };
+    let mut faces = Vec::new();
+    for i in 0..6 {
+        let (p, n) = (profile[i], profile[next(i)]);
+        let surface = if i == 3 {
+            let axis = w.axis([2.0, 1.0 - r, 0.0], [0.0, 0.0, 1.0], [det::cos(turn), det::sin(turn), 0.0]);
+            w.add(format!("CYLINDRICAL_SURFACE('',#{axis},{})", real(r)))
+        } else {
+            w.plane([p[0], p[1], 0.0], [n[1] - p[1], p[0] - n[0], 0.0], [0.0, 0.0, 1.0])
+        };
+        faces.push(face(&mut w, &[(ends[0][i], true), (along[next(i)], true), (ends[1][i], false), (along[i], false)], surface));
+    }
+    let bottom = w.plane([0.0; 3], [slant, 0.0, -1.0], [1.0, 0.0, slant]);
+    faces.push(face(&mut w, &ends[0].iter().rev().map(|&e| (e, false)).collect::<Vec<_>>(), bottom));
+    let top = w.plane([0.0, 0.0, long], [-slant, 0.0, 1.0], [1.0, 0.0, slant]);
+    faces.push(face(&mut w, &ends[1].iter().map(|&e| (e, true)).collect::<Vec<_>>(), top));
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('bar',#{shell})"));
+    (w.file_with_uncertainty(&[solid], uncertainty), volume)
+}
+
+/// #40245: a round 0.01047 mm wide whose ends, cut on a slant, are 0.0844 mm long, in a file stating
+/// 0.0334 mm. The round starts 2 degrees before its frame's quarter line and ends on it, both within
+/// the stated tolerance of it: its form was the quarter past the line, where the round has no
+/// area, and the bar came in as open surfaces. On a frame turned away from the line it came in
+/// closed, but at the stated tolerance its two sides are one edge to the kernel's check. It is a
+/// strip narrower than twice the stated tolerance, so it is read at a quarter of its width,
+/// 0.01047 / 4 = 2.618e-3 mm: one closed solid of 8 faces that checks cleanly, of the volume worked
+/// out by hand. So is every other bar here, of rounds of 0.005 to 0.2 mm on both sides of what the
+/// file states: with the quarter line at the round's end, a fifth of its width in from its start
+/// (there it lost that fifth, and the check found its edges off it) and far from it. One twice as
+/// wide as what the file states is read as stated, without a word.
+#[test]
+fn a_narrow_round_cut_off_on_a_slant_is_kept_at_a_coarse_stated_tolerance() {
+    let degree = PI / 180.0;
+    for (width, r) in [(0.005, 0.3), (0.0105, 0.3), (0.05, 0.3), (0.2, 1.0)] {
+        // The round runs over this angle up to the y axis.
+        let sweep = 2.0 * det::asin(0.5 * width / r);
+        for slant in [0.5, 8.0] {
+            for turn in [0.0, 0.5 * PI - 0.8 * sweep, 37.0 * degree] {
+                for uncertainty in [0.0334, 0.1] {
+                    let what = format!("{width} wide, slant {slant}, turned {turn}, stating {uncertainty}");
+                    let (file, volume) = bar_with_a_slanted_round(width, r, slant, turn, uncertainty);
+                    let s = one_solid_with(&file, &KernelTrims);
+                    assert!(!s.sheet, "{what}: {:?}", s.notes);
+                    assert_eq!(counts(&s.brep), [2, 1, 8, 18, 12], "{what}: {:?}", s.notes);
+                    let (measured, check) = volume_and_check(&s);
+                    assert!((measured - volume).abs() < 1e-7 * volume, "{what}: {measured}, {volume} expected");
+                    assert!(check.is_valid(), "{what}: {check}");
+                    assert_eq!(s.notes.is_empty(), width >= 2.0 * uncertainty, "{what}: {:?}", s.notes);
+                }
+            }
+        }
+    }
+    // The issue's own bar: a slope of 2 degrees, the round's chord 0.6 sin(1 degree).
+    let (file, volume) = bar_with_a_slanted_round(0.6 * det::sin(degree), 0.3, 8.0, 0.0, 0.0334);
+    assert!((volume - 19.652618).abs() < 5e-7, "{volume}");
+    let s = one_solid_with(&file, &KernelTrims);
+    assert!((volume_of(&s) - volume).abs() < 1e-7 * volume, "{:?}", s.notes);
+    assert!(s.notes.iter().any(|n| n.ends_with("faces as narrow as 1.047e-2 mm: read at 2.618e-3 mm")), "{:?}", s.notes);
+}
+
+/// Two rulings close together are a strip only where the face lies between them. The round side
+/// of a disc 1 mm thick with a wedge of 0.001 rad cut out of it goes the long way round between
+/// two rulings 0.01 mm apart (10 mm from the axis): the rim between them runs 20 mm away from
+/// both. The two radii of its flat faces, carried on past the axis, pass near its middle, but it
+/// is not between its own ends along them. The narrow round's sides are a strip, as wide as its
+/// chord whatever the slant of its ends.
+#[test]
+fn two_rulings_are_a_strip_only_where_the_edge_between_them_runs_across_it() {
+    for slant in [0.5, 8.0] {
+        let s = one_solid_with(&bar_with_a_slanted_round(0.0105, 0.3, slant, 0.0, 1e-3).0, &KernelTrims);
+        let strip = narrowest_ruled_strip(&s.brep);
+        assert!((strip - 0.0105).abs() < 1e-12, "{slant}: {strip}");
+        assert!(shortest_edge(&s.brep) > 0.0105 * 1.1, "{slant}");
+    }
+    let s = one_solid(&sector(10.0, 1.0, 2.0 * PI - 1e-3, 0.0));
+    let strip = narrowest_ruled_strip(&s.brep);
+    assert!(strip >= 1.0, "{strip}");
+    assert!(s.notes.is_empty(), "{:?}", s.notes);
 }
 
 /// A plate `t` thick whose outline is two circles of radius `r` whose centres lie `d` apart,

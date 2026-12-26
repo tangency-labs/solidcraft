@@ -158,15 +158,23 @@ pub fn angle(s: f64) -> f64 {
     q * FRAC_PI_2 + quarter_psi(s - q)
 }
 
+/// The most of its own width an interval may lose, or gain, at an end put on a quarter's end
+/// ([`quarters`]): a face at least ten reaches wide has the whole reach.
+const SNAPPED_SHARE: f64 = 0.1;
+
 /// The quarters an angle interval needs: the first one and how many. An end within `reach` (an
 /// angle) of a quarter's end is on it: a face whose boundary lies within its tolerance of a
-/// quarter's end needs no part of the quarter past it. `None` for an interval that is not finite,
-/// not increasing or more than one turn.
+/// quarter's end needs no part of the quarter past it. That is an allowance for how the boundary
+/// was made, not for the face itself: an end is on the line only where that moves it by at most
+/// [`SNAPPED_SHARE`] of the interval, so a face as narrow as its tolerance keeps the quarters it
+/// lies in (with both its ends on one line none of it would be left). `None` for an interval that
+/// is not finite, not increasing or more than one turn.
 #[must_use]
 pub fn quarters([a0, a1]: [f64; 2], reach: f64) -> Option<(f64, usize)> {
     if !(a0.is_finite() && a1.is_finite() && a1 > a0 && a1 - a0 <= TAU * (1.0 + 1e-9)) {
         return None;
     }
+    let reach = reach.min(SNAPPED_SHARE * (a1 - a0));
     let (a0, a1) = (on_quarter_line(a0, reach), on_quarter_line(a1, reach));
     let q0 = quarter_of(a0);
     let q1 = (a1 / FRAC_PI_2 - SLACK).ceil();
@@ -922,6 +930,42 @@ pub fn circle_tube_on_grid(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A face narrower than its reach keeps the quarters it lies in (#40245). A round of radius
+    /// 0.3 mm at 0.0334 mm reaches 6.4 degrees: from 88 to 90 degrees both its ends are within that
+    /// of the line at 90, and it lies in the first quarter, not in the one past the line; from 89 to
+    /// 91 it lies in both; from 90 to 92 in the second. An end a tenth of the width or less over the
+    /// line is on it, as a boundary's rounding or gap leaves it, one a fifth of it over is not. An
+    /// interval ten reaches wide (64 degrees) loses what lies past the line within its reach.
+    #[test]
+    fn a_face_narrower_than_its_reach_keeps_its_own_quarters() {
+        let reach = 0.0334 / 0.3;
+        for (from, to, first, count) in [
+            (88.0, 90.0, 0.0, 1),
+            (89.0, 91.0, 0.0, 2),
+            (90.0, 92.0, 1.0, 1),
+            (86.0, 88.0, 0.0, 1),
+            (92.0, 94.0, 1.0, 1),
+            (88.0, 90.1, 0.0, 1),
+            (89.9, 92.0, 1.0, 1),
+            (88.4, 90.4, 0.0, 2),
+            (-2.0, 0.0, -1.0, 1),
+            (85.0, 100.0, 0.0, 2),
+            (85.0, 160.0, 1.0, 1),
+            (20.0, 95.0, 0.0, 1),
+            (20.0, 97.0, 0.0, 2),
+        ] {
+            let a: [f64; 2] = [from, to].map(f64::to_radians);
+            assert_eq!(quarters(a, reach), Some((first, count)), "{from} to {to}");
+        }
+        // The round's face keeps its width on its form.
+        let a: [f64; 2] = [88.0, 90.0].map(f64::to_radians);
+        let (_, [s0, s1]) = face_quarters(a, reach).expect("a form");
+        assert!(
+            (s0 - param(a[0])).abs() < 1e-12 && (s1 - 1.0).abs() < 1e-12,
+            "{s0} {s1}"
+        );
+    }
 
     /// A cylinder face short of a turn whose boundary needs the four quarters of one turn has a form
     /// that closes on itself, its seam on the quarter line the face starts or ends on. Radius 10 at a

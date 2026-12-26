@@ -1,0 +1,1 @@
+exchange: STEP import keeps a round narrower than the accuracy the file states, its two sides straight and joined at an end by one edge, also where its ends are cut on a slant: the solid is read at a finer tolerance, where the round was left out or the solid came in as surfaces (#40245)
