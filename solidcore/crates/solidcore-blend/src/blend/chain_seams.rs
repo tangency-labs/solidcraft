@@ -506,8 +506,8 @@ fn chain_seam_turns(
         let Some(tol) = window_tolerance(b, &on)? else {
             continue;
         };
-        let Some((turned, _)) = seam_in_gap(k, b, f, &on, tol, stored_arc)?
-            .filter(|&(_, by)| by.min(360.0 - by) > k.tolerances.ang_tol_deg)
+        let Some((turned, _, _)) = seam_in_gap(k, b, f, &on, tol, stored_arc)?
+            .filter(|&(_, by, _)| by.min(360.0 - by) > k.tolerances.ang_tol_deg)
         else {
             continue;
         };
@@ -630,8 +630,8 @@ fn cylinder_placed(s: &Surface) -> Option<(Axis2Placement, u64)> {
 /// closed about its axis) turned about its axis so that its seam lies in the middle of the
 /// widest gap that the edges `arcs` on it leave ([`seam_into_widest_gap`], each arc there and
 /// back a closed boundary whose window is the arc's own, its points within `tol` of the
-/// surface), with the turn in degrees, in `[0, 360)` from the input's seam. `None` where they
-/// leave no gap, or `f` has no surface.
+/// surface), with the turn in degrees, in `[0, 360)` from the input's seam, and the gap's width
+/// in degrees. `None` where they leave no gap, or `f` has no surface.
 ///
 /// # Errors
 /// Those of reading the arcs and of [`seam_into_widest_gap`].
@@ -641,7 +641,7 @@ pub fn analytic_seam_in_gap(
     f: FaceId,
     arcs: &[EdgeId],
     tol: f64,
-) -> Result<Option<(Surface, f64)>> {
+) -> Result<Option<(Surface, f64, f64)>> {
     seam_in_gap(k, b, f, arcs, tol, step_arc)
 }
 
@@ -656,7 +656,7 @@ fn seam_in_gap(
     arcs: &[EdgeId],
     tol: f64,
     read: ArcReader,
-) -> Result<Option<(Surface, f64)>> {
+) -> Result<Option<(Surface, f64, f64)>> {
     let Some(surface) = b.face(f)?.surface.as_ref() else {
         return Ok(None);
     };
@@ -678,7 +678,8 @@ fn seam_in_gap(
         })
         .collect();
     let placed = seam_into_widest_gap(k, surface, &loops, &[], None, tol)?;
-    Ok(placed.u.angle.map(|by| (placed.surface, by)))
+    let width = placed.u.gap.map_or(0.0, |gap| gap.length());
+    Ok(placed.u.angle.map(|by| (placed.surface, by, width)))
 }
 
 /// The surface of face `f` (a closed B-spline or extrusion) with its seam on the u isoline in

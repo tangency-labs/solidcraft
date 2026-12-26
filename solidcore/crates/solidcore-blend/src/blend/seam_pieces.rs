@@ -1786,7 +1786,7 @@ fn wrapping_split(k: &Kernel, b: &mut Brep, x: EdgeId) -> Result<Option<SeamSpli
     let mut boundary = crate::topology::face::p4::edges(b, f, None, false, None)?;
     boundary.extend(crate::topology::face::p4::edges(b, g, None, false, None)?);
     boundary.retain(|&e| e != x);
-    if let Some((_, middle)) = analytic_seam_in_gap(k, b, f, &boundary, b.tolerance())? {
+    if let Some((_, middle, _)) = analytic_seam_in_gap(k, b, f, &boundary, b.tolerance())? {
         let SurfaceKind::Cone(cone) = split.was.kind() else {
             return Ok(None);
         };
@@ -2342,7 +2342,14 @@ fn ball_turned_mid_chain(
 /// The surface of face `f`, a cone or a torus, turned about its axis so that its seam
 /// is in the middle of the widest gap the chain's arcs on `f` leave about the axis
 /// ([`analytic_seam_in_gap`], the arcs as its boundary, each there and back; closed edges left
-/// out). `None` where the chain has no arc on `f` that is not closed, or its arcs leave no gap.
+/// out). `None` where the chain has no arc on `f` that is not closed.
+///
+/// Arcs that go all the way round leave no gap. On a cone the seam is then put in the widest gap
+/// between the vertices on it ([`cone_seam_in_vertex_gap`]), where it crosses an arc well away
+/// from the arc's ends; on a torus it stays (`None`). A gap no wider than twice the kernel's angle
+/// tolerance, the least [`cone_seam_in_vertex_gap`] takes, is none: arcs that meet end to end can
+/// leave one of 1e-12 degrees by the rounding of their windows, and a seam turned into it would
+/// run through the vertex they meet at.
 fn turned_about_axis(k: &Kernel, b: &Brep, f: FaceId, edges: &[EdgeId]) -> Result<Option<Surface>> {
     let mut arcs = Vec::new();
     for &e in edges {
@@ -2353,8 +2360,10 @@ fn turned_about_axis(k: &Kernel, b: &Brep, f: FaceId, edges: &[EdgeId]) -> Resul
     if arcs.is_empty() {
         return Ok(None);
     }
-    if let Some((turned, _)) = analytic_seam_in_gap(k, b, f, &arcs, b.tolerance())? {
-        return Ok(Some(turned));
+    if let Some((turned, _, width)) = analytic_seam_in_gap(k, b, f, &arcs, b.tolerance())? {
+        if width > 2.0 * k.tolerances.ang_tol_deg {
+            return Ok(Some(turned));
+        }
     }
     let Some(surface) = b.face(f)?.surface.clone() else {
         return Ok(None);
