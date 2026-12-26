@@ -663,6 +663,116 @@ pub fn runs_square_to(path: &[PathSpan], normal: Vec3, samples: usize, tol: f64)
         })
 }
 
+/// The corner of a closed path a profile stands on, by how many of the path's spans end there, and
+/// which of the two spans meeting there the profile is drawn across ([`profile_corner`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProfileCorner {
+    /// Across the span that arrives there, the last of so many.
+    Arriving(usize),
+    /// Across the span that leaves, the one after so many.
+    Leaving(usize),
+}
+
+/// The corner of the closed `path` that a profile in `plane`, its middle at `centre`, stands on,
+/// where one of the two spans meeting there is plainly the one it is drawn across: the other lies
+/// in the profile's plane (carried along it, the profile sweeps nothing), or the span that leaves
+/// is square to the plane (to a thousandth of a radian) and the one that arrives is not. The
+/// answer does not depend on the span the path is given from (#38472).
+/// The corner is the one nearest `centre`; whether the profile reaches it is for the caller to
+/// check, who has its outline.
+///
+/// `None` for an open path; where the path crosses the plane between its joints nearer the
+/// profile; where neither holds, as for a profile square to the arriving span alone; and for a
+/// profile at the path's own start across its first span, which is where the path starts already.
+/// Spans are read at `samples + 1` stations, and where they turn back towards the plane between two;
+/// `tol` is how far off the plane counts as on it.
+#[must_use]
+pub fn profile_corner(
+    path: &[PathSpan],
+    plane: &Plane,
+    centre: Vec3,
+    samples: usize,
+    tol: f64,
+) -> Option<ProfileCorner> {
+    let n = unit3(plane_normal(plane))?;
+    let (first, last) = (path.first()?, path.last()?);
+    if len3(last.end() - first.start()) > tol {
+        return None;
+    }
+    let height = |p: Vec3| crate::vector::dot(n.into(), (p - plane.origin).into());
+    let away = |p: Vec3| len3(p - centre);
+    // Of the joints on the plane the one nearest the profile, with the spans before and after it.
+    let before = path.iter().cycle().skip(path.len() - 1);
+    let (k, (arriving, leaving)) = before
+        .zip(path)
+        .enumerate()
+        .filter(|(_, (_, s))| height(s.start()).abs() <= tol)
+        .min_by(|(_, (_, a)), (_, (_, b))| away(a.start()).total_cmp(&away(b.start())))?;
+    let at = leaving.start();
+    let samples = samples.max(1);
+    let stations = |s: &PathSpan| -> Option<Vec<(Vec3, f64)>> {
+        // The point, its height, and how fast the height grows there.
+        let read = |f: f64| {
+            s.along(f)
+                .map(|(p, t)| (p, height(p), crate::vector::dot(n.into(), t.into())))
+        };
+        let mut out: Vec<(Vec3, f64)> = Vec::with_capacity(samples + 1);
+        let mut last: Option<(f64, f64)> = None;
+        for i in 0..=samples {
+            let f = i as f64 / samples as f64;
+            let (p, h, rate) = read(f)?;
+            // The span turns back between the two stations, and may cross the plane twice there.
+            if let Some((mut lo, before)) = last.filter(|(_, before)| before * rate < 0.0) {
+                let mut hi = f;
+                for _ in 0..50 {
+                    let mid = 0.5 * (lo + hi);
+                    if read(mid)?.2 * before > 0.0 {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                let (p, h, _) = read(lo)?;
+                out.push((p, h));
+            }
+            last = Some((f, rate));
+            out.push((p, h));
+        }
+        Some(out)
+    };
+    let in_plane = |s: &[(Vec3, f64)]| s.iter().all(|(_, h)| h.abs() <= tol);
+    let (_, t_in) = arriving.tangents()?;
+    let (t_out, _) = leaving.tangents()?;
+    let square = |t: Vec3| len3(cross3(n, t)) <= 1e-3;
+    let crosses = |t: Vec3| crate::vector::dot(n.into(), t.into()).abs() > 1e-3;
+    let corner = match (
+        in_plane(&stations(arriving)?),
+        in_plane(&stations(leaving)?),
+    ) {
+        (false, true) if crosses(t_in) => {
+            ProfileCorner::Arriving(if k == 0 { path.len() } else { k })
+        }
+        (true, false) if k > 0 && crosses(t_out) => ProfileCorner::Leaving(k),
+        (false, false) if k > 0 && square(t_out) && !square(t_in) => ProfileCorner::Leaving(k),
+        _ => return None,
+    };
+    // A crossing between two stations; one this close to the corner is the corner's own.
+    let nearer = |w: &[(Vec3, f64)]| match w {
+        [(p, h), (q, g)] if h * g <= 0.0 && h != g => {
+            let x = *p + (*q - *p) * (h / (h - g));
+            len3(x - at) > 1e3 * tol && away(x) < away(at)
+        }
+        _ => false,
+    };
+    for s in path {
+        let s = stations(s)?;
+        if !in_plane(&s) && s.windows(2).any(nearer) {
+            return None;
+        }
+    }
+    Some(corner)
+}
+
 /// Where a path bends more tightly than a section swept along it allows ([`folding_bend`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FoldingBend {
@@ -995,6 +1105,86 @@ mod tests {
             1e-6
         ));
         assert!(!runs_square_to(&[], z, 16, 1e-6));
+    }
+
+    /// #38472: a rhombus of sides 50 (its turns' cosines 0.6 and -0.6), given from each corner, and
+    /// a profile at its corner (50, 0). In the plane of the side that leaves, it is drawn across
+    /// the one that arrives; square to the side that leaves, across that one; square to the side
+    /// that arrives, across neither for certain. The start is no corner of its own.
+    #[test]
+    fn a_profile_stands_on_the_same_corner_whichever_span_a_closed_path_starts_with() {
+        let v = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+        let corners = [v(0.0, 0.0), v(50.0, 0.0), v(80.0, 40.0), v(30.0, 40.0)];
+        let from = |k: usize| -> Vec<PathSpan> {
+            (0..4)
+                .map(|i| PathSpan::Line {
+                    a: corners[(k + i) % 4],
+                    b: corners[(k + i + 1) % 4],
+                })
+                .collect()
+        };
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let stands = |path: &[PathSpan], x: Vec3, off: f64| {
+            let plane = plane_new(corners[1], x, up).unwrap();
+            profile_corner(path, &plane, corners[1] + x * off, 32, 1e-6)
+        };
+        for k in 0..4 {
+            // how many sides end at (50, 0)
+            let ends = (5 - k) % 4;
+            let path = from(k);
+            let along = stands(&path, v(0.6, 0.8), -2.5);
+            let whole = if ends == 0 { 4 } else { ends };
+            assert_eq!(along, Some(ProfileCorner::Arriving(whole)), "from {k}");
+            let square = stands(&path, v(-0.8, 0.6), 2.0);
+            let want = (ends > 0).then_some(ProfileCorner::Leaving(ends));
+            assert_eq!(square, want, "from {k}");
+            assert_eq!(stands(&path, v(0.0, 1.0), 2.0), None, "from {k}");
+            // open: the same sides less the last
+            assert_eq!(stands(&path[..3], v(0.6, 0.8), -2.5), None, "from {k}");
+        }
+        // Nearer the middle of the side y = 40, which the plane x = 50 crosses there.
+        let outline = [
+            v(50.0, 0.0),
+            v(80.0, 0.0),
+            v(80.0, 40.0),
+            v(20.0, 40.0),
+            v(20.0, 20.0),
+        ];
+        let path: Vec<PathSpan> = (0..5)
+            .map(|i| PathSpan::Line {
+                a: outline[(i + 1) % 5],
+                b: outline[(i + 2) % 5],
+            })
+            .collect();
+        let near = |y: f64| stands(&path, v(0.0, 1.0), y);
+        assert_eq!(near(2.0), Some(ProfileCorner::Leaving(4)));
+        assert_eq!(near(38.0), None);
+        // An arc of radius 1 whose lowest point, over (1, 0), is `lift` above the plane y = 0 and
+        // between two stations. Below it, the arc crosses the plane at 1 +- sqrt(2e-4), nearer the
+        // profile than the corner at the origin.
+        let dips = |lift: f64| {
+            let (a, b, c) = (v(0.0, 0.0), v(10.0, 0.0), v(2.0, 1.0 + lift));
+            let arc = PathSpan::Arc {
+                a: c,
+                center: v(1.0, 1.0 + lift),
+                axis: up,
+                angle: std::f64::consts::TAU - 0.2,
+            };
+            let line = |a: Vec3, b: Vec3| PathSpan::Line { a, b };
+            let (f, e) = (v(5.0, 5.0), v(0.0, -10.0));
+            let path = [
+                line(a, b),
+                line(b, c),
+                arc,
+                line(arc.end(), f),
+                line(f, e),
+                line(e, a),
+            ];
+            let plane = plane_new(a, v(1.0, 0.0), up).unwrap();
+            profile_corner(&path, &plane, v(1.0, 0.0), 32, 1e-6)
+        };
+        assert_eq!(dips(1e-4), Some(ProfileCorner::Arriving(6)));
+        assert_eq!(dips(-1e-4), None);
     }
 
     /// An arc of negative angle runs the other way round its axis, and its tangents say so:

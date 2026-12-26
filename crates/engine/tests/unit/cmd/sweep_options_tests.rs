@@ -292,6 +292,39 @@ fn a_sweep_round_a_closed_path_starts_where_the_profile_is() {
     }
 }
 
+/// #38472: a sketch path that closes with sharp corners gives the same body from every first curve
+/// for a profile standing on a corner. A rhombus of sides 50 whose corners turn by angles with
+/// cosines 0.6 and -0.6, so the tangents of half the turns, 1/2 and 2, add up to S = 5 over the
+/// four corners. At its corner (50, 0), 3 high:
+/// - 5 wide in the plane of the side p1 that leaves, outside: 5 x 0.8 = 4 from p0, the side it is
+///   drawn across, so V = 3 (200 x 4 + 5 x 4^2) = 2640;
+/// - 4 wide square to p1, inside: V = 3 (200 x 4 - 5 x 4^2) = 2160. Taken as if drawn across p0 it
+///   was 4 x 0.6 = 2.4 wide, 3 (480 - 28.8) = 1353.6.
+#[test]
+fn a_sweep_round_a_closed_path_from_a_corner_is_one_body_from_any_first_curve() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    let corners = [[0, 0], [50, 0], [80, 40], [30, 40]];
+    for i in 0..4 {
+        run(&mut s, "sketch.line", json!({"points": [corners[i], corners[(i + 1) % 4]], "infer": false, "ids": [format!("p{i}")]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    for (name, x_dir, from, to) in [("Beside", [0.6, 0.8, 0.0], -5, 0), ("Square", [-0.8, 0.6, 0.0], 0, 4)] {
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [50, 0, 0], "x_dir": x_dir, "y_dir": [0, 0, 1]}, "name": name}));
+        run(&mut s, "sketch.line", json!({"points": [[from, 0], [to, 0], [to, 3], [from, 3]], "closed": true, "infer": false}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    for k in 0..4 {
+        let path: Vec<String> = (0..4).map(|i| format!("p{}", (k + i) % 4)).collect();
+        for (sketch, want) in [("Beside", 2640.0), ("Square", 2160.0)] {
+            let body = format!("{sketch}{k}");
+            run(&mut s, "solid.sweep", json!({"sketch": sketch, "path_sketch": "Path", "path": path, "operation": "new", "body_name": body}));
+            let volume = measure(&s, &body).volume;
+            assert!((volume - want).abs() < want * 1e-6, "{sketch} from p{k}: {volume} vs {want}");
+        }
+    }
+}
+
 /// #2216: a sweep whose path is a closed loop of a body's edges is followed from the profile,
 /// like a closed sketch path: the tube stays on the loop, within the profile's half width of
 /// it, instead of standing off it by the distance between the profile and the vertex the
