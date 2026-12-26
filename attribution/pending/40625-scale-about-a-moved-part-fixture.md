@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/scale-about-a-moved-part-0.72.0.sc` | SolidCraft | made for the test, not from anyone's model: two boxes in two parts and a Scale, saved with SolidCraft 0.72.0 | MIT OR Apache-2.0 |

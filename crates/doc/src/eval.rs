@@ -5840,7 +5840,7 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     // face's centre are its centroid when the face has no hole. No kernel family numbers them:
     // saved ones rebuild once.
     let reads_face_centroid = match &f.kind {
-        FeatureKind::Scale { about: Some(ScaleAbout::Pick { at }), .. } => matches!(at, crate::construct::GeoRef::Face { .. }),
+        FeatureKind::Scale { about: Some(ScaleAbout::Pick { at, .. }), .. } => matches!(at, crate::construct::GeoRef::Face { .. }),
         FeatureKind::FramePlate { .. } => true,
         FeatureKind::SurfaceMatch { faces, .. } => faces.is_empty(),
         FeatureKind::Align { from_frame, to_frame, .. } => {
@@ -10958,6 +10958,37 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         reads.placed_body(st, &anchor.target.body);
         reads.paths.push(anchor.path.clone());
         reads.paths.push(anchor.author_path.clone());
+    }
+    // A Scale of its bodies as one where their parts are placed reads where each is from the first:
+    // its fixed point is in the first one's part. The centre of parts placed apart is that of a box
+    // along the design's axes, so there it reads where each of them is in the design. A point of a
+    // part is taken into the first one's too: it reads where both are placed.
+    if let FeatureKind::Scale { bodies, body_features, about, .. } = &f.kind
+        && f.kind.scales_as_placed()
+    {
+        let of_features: Vec<&str> = st.into_iter().flat_map(|st| body_features.iter().flat_map(move |id| st.feature_body_names(id.0))).collect();
+        match about {
+            Some(ScaleAbout::Pick { at, .. }) if !matches!(at, crate::construct::GeoRef::Point { .. }) => {
+                match crate::construct::stands_on(doc, st, f.component, at) {
+                    Some(crate::construct::StandsOn::Component(id)) => {
+                        reads.components.insert(id);
+                    }
+                    Some(crate::construct::StandsOn::Body(body)) => reads.placed_body(st, &body.name),
+                    None => reads.all = true,
+                }
+            }
+            _ => {
+                let mut names = bodies.iter().map(|n| n.0.as_str()).chain(of_features.iter().copied());
+                let apart = matches!(about, Some(ScaleAbout::Centre)) && st.is_some_and(|st| !stand_together(doc, st, names.clone()));
+                let first = names.next().and_then(|name| st.and_then(|st| st.body(name))).map(|b| body_world(doc, b));
+                frame = if apart { Some(crate::IDENTITY) } else { first };
+            }
+        }
+        // One body alone about a point of its own reads nothing outside its part.
+        if frame.is_none() || bodies.len() + of_features.len() > 1 {
+            bodies.iter().map(|n| n.0.as_str()).chain(of_features).for_each(|body| reads.placed_body(st, body));
+        }
+        reads.all |= st.is_none() && !body_features.is_empty();
     }
     if let FeatureKind::Pattern { pattern: PatternKind::Rectangular { reference1, reference2, .. }, .. } = &f.kind {
         for end in reference1.iter().chain(reference2) {
@@ -27799,23 +27830,55 @@ fn copy_sheet(st: &mut ModelState, from: &str, to: &str, m: &crate::Mat) {
     st.surface_sheets.push(sheet);
 }
 
+/// What a Scale does to one of its bodies, in the coordinates of that body.
+#[derive(Clone, Copy)]
+struct BodyScale {
+    about: Vec3,
+    /// The rotation that gives the directions the factors act along; `None` for X, Y and Z.
+    turn: Option<crate::Mat>,
+    matrix: crate::Mat,
+}
+
+impl BodyScale {
+    fn new(about: Vec3, k: [f64; 3], turn: Option<crate::Mat>) -> Self {
+        Self { about, turn, matrix: kernel::affine::scaling_along(about.into(), k, turn.as_ref()) }
+    }
+
+    /// This scale by `k`, given in the frame `from`, as the frame `to` has it: the same one where
+    /// the two are placed.
+    fn in_part(self, from: &crate::Mat, to: &crate::Mat, k: [f64; 3]) -> Result<Self> {
+        if from == to {
+            return Ok(self);
+        }
+        let between = crate::construct::frame_between(from, to)?;
+        let mut turned = between;
+        turned[3] = crate::IDENTITY[3];
+        // The same factor every way has no directions to turn.
+        let turn = match k == [k[0]; 3] || turned == crate::IDENTITY {
+            true => self.turn,
+            false => Some(crate::mat_mul(&turned, &self.turn.unwrap_or(crate::IDENTITY))),
+        };
+        Ok(Self::new(crate::apply_point(&between, self.about), k, turn))
+    }
+}
+
 /// A perforated sheet's holes are not in its body, so scaling the body does not scale them: each
 /// sheet among `bodies` keeps the scale for them (see [`crate::SurfaceSheet::scaled`]).
-fn scale_sheet_holes(st: &mut ModelState, bodies: &[crate::BodyName], m: &crate::Mat) {
-    if crate::is_identity(m) {
+fn scale_sheet_holes(st: &mut ModelState, bodies: &[crate::BodyName], scales: &[BodyScale]) {
+    if scales.iter().all(|s| crate::is_identity(&s.matrix)) {
         return;
     }
     for i in 0..st.surface_sheets.len() {
         // A body named twice is scaled twice, and so are its holes.
-        let listed = |sk: &crate::SurfaceSheet| match sk.perforations.is_empty() {
-            true => 0,
-            false => bodies.iter().filter(|n| sk.body == **n).count(),
+        let of = |sk: &crate::SurfaceSheet| match sk.perforations.is_empty() {
+            true => Vec::new(),
+            false => bodies.iter().zip(scales).filter(|(n, _)| sk.body == ***n).map(|(_, s)| s.matrix).collect(),
         };
-        let times = st.surface_sheets.get(i).map_or(0, listed);
-        if times > 0
+        let times = st.surface_sheets.get(i).map_or_else(Vec::new, of);
+        if !times.is_empty()
             && let Some(sk) = st.surface_sheets.get_mut(i)
         {
-            for _ in 0..times {
+            for m in &times {
                 sk.scaled = Some(crate::mat_mul(m, &sk.scaled.unwrap_or(crate::IDENTITY)));
             }
         }
@@ -27850,28 +27913,21 @@ fn scale_keeps_thread(t: &ThreadInfo, origin: Vec3, eff: [f64; 3], square: Optio
 /// longer match the recorded standard diameter, pitch, or axis), cosmetic and modelled alike: a
 /// scaled groove is no longer that standard thread either (#27481). Drop them and warn once per
 /// scaled body that carried threads.
-fn drop_scaled_threads(
-    st: &mut ModelState,
-    bodies: &[crate::BodyName],
-    origin: Vec3,
-    k: [f64; 3],
-    turn: Option<&crate::Mat>,
-    warning: &mut Option<String>,
-) {
+fn drop_scaled_threads(st: &mut ModelState, bodies: &[crate::BodyName], scales: &[BodyScale], k: [f64; 3], warning: &mut Option<String>) {
     if (st.threads.is_empty() && st.modelled_threads.is_empty()) || bodies.is_empty() || k == [1.0, 1.0, 1.0] {
         return;
     }
     let mut unique: Vec<&str> = Vec::new();
-    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    for name in bodies {
+    // How often each body is scaled, about which point, and along which directions.
+    let mut counts: std::collections::HashMap<&str, (usize, Vec3, Option<crate::Mat>)> = std::collections::HashMap::new();
+    for (name, scale) in bodies.iter().zip(scales) {
         let name: &str = name.as_ref();
-        let entry = counts.entry(name).or_insert(0);
-        if *entry == 0 {
+        let entry = counts.entry(name).or_insert_with(|| (0, scale.about, scale.turn.as_ref().and_then(crate::mat_inverse)));
+        if entry.0 == 0 {
             unique.push(name);
         }
-        *entry += 1;
+        entry.0 += 1;
     }
-    let square = turn.and_then(crate::mat_inverse);
     let eff_of = |count: usize| -> [f64; 3] {
         if count <= 1 {
             return k;
@@ -27882,10 +27938,10 @@ fn drop_scaled_threads(
     };
     let mut dropped_by_body: std::collections::HashMap<&str, Vec<String>> = std::collections::HashMap::new();
     st.threads.retain(|t| {
-        let Some((&key, &count)) = counts.get_key_value(t.body.as_str()) else {
+        let Some((&key, (count, about, square))) = counts.get_key_value(t.body.as_str()) else {
             return true;
         };
-        if scale_keeps_thread(t, origin, eff_of(count), square.as_ref()) {
+        if scale_keeps_thread(t, *about, eff_of(*count), square.as_ref()) {
             return true;
         }
         dropped_by_body.entry(key).or_default().push(t.designation.clone());
@@ -27893,10 +27949,10 @@ fn drop_scaled_threads(
     });
     for made in st.modelled_threads.values_mut() {
         made.retain(|t| {
-            let Some((&key, &count)) = counts.get_key_value(t.body.as_str()) else {
+            let Some((&key, (count, about, square))) = counts.get_key_value(t.body.as_str()) else {
                 return true;
             };
-            if scale_keeps_thread(t, origin, eff_of(count), square.as_ref()) {
+            if scale_keeps_thread(t, *about, eff_of(*count), square.as_ref()) {
                 return true;
             }
             dropped_by_body.entry(key).or_default().push(t.designation.clone());
@@ -38468,8 +38524,50 @@ fn converted_body(record: solidcraft_kernel::api::record::brep::Brep) -> Result<
 }
 
 /// The centre of the exact bounding box of the bodies a Scale or a Move turns about, as the
-/// features before it leave them.
+/// features before it leave them, each in the coordinates of its own part.
 pub fn bodies_centre(st: &ModelState, bodies: &[crate::BodyName], turn: Option<&crate::Mat>) -> Result<Vec3> {
+    centre_seen(st, bodies, turn, |_| Ok(None))
+}
+
+/// [`bodies_centre`], with the bodies standing where their parts are placed: the centre of the box
+/// round them, in `frame`, the first one's. Factors that differ count from directions of `frame`
+/// (`turn`, else its axes), and the box is along those. A factor that is the same every way
+/// (`even`) has none, so the box round bodies of parts placed apart is along the design's axes:
+/// its centre is the same whichever of them is first.
+fn placed_bodies_centre(
+    doc: &Document,
+    st: &ModelState,
+    bodies: &[crate::BodyName],
+    frame: &crate::Mat,
+    turn: Option<&crate::Mat>,
+    even: bool,
+) -> Result<Vec3> {
+    let together = |along: &crate::Mat| {
+        centre_seen(st, bodies, turn, |b| {
+            let from = body_world(doc, b);
+            if from == *along { Ok(None) } else { crate::construct::frame_between(&from, along).map(Some) }
+        })
+    };
+    if !even || stand_together(doc, st, bodies.iter().map(|n| n.0.as_str())) {
+        return together(frame);
+    }
+    Ok(crate::apply_point(&crate::construct::frame_between(&crate::IDENTITY, frame)?, together(&crate::IDENTITY)?))
+}
+
+/// Whether the bodies `names` of `st` all have one frame where their parts are placed, as those of
+/// one part do.
+fn stand_together<'a>(doc: &Document, st: &ModelState, names: impl Iterator<Item = &'a str>) -> bool {
+    let mut frames = names.filter_map(|n| st.body(n)).map(|b| body_world(doc, b));
+    frames.next().is_none_or(|first| frames.all(|frame| frame == first))
+}
+
+/// The centre of the box round `bodies`, each moved by what `there` says of it.
+fn centre_seen(
+    st: &ModelState,
+    bodies: &[crate::BodyName],
+    turn: Option<&crate::Mat>,
+    there: impl Fn(&ModelBody) -> Result<Option<crate::Mat>>,
+) -> Result<Vec3> {
     let square = match turn {
         Some(t) => Some(crate::mat_inverse(t).ok_or_else(|| DocError::Invalid("the scale's `turn` is not a rotation".into()))?),
         None => None,
@@ -38477,8 +38575,12 @@ pub fn bodies_centre(st: &ModelState, bodies: &[crate::BodyName], turn: Option<&
     let mut bb: Option<(Vec3, Vec3)> = None;
     for n in bodies {
         let b = st.bodies.iter().find(|b| &b.name == n).ok_or_else(|| DocError::Unknown(format!("body `{n}`")))?;
-        let x = match &square {
-            Some(m) => kernel::transform_matrix(&b.body, *m)?.exact_bounds()?,
+        let seen = match (there(b)?, square) {
+            (Some(there), Some(square)) => Some(crate::mat_mul(&square, &there)),
+            (there, square) => there.or(square),
+        };
+        let x = match seen {
+            Some(m) => kernel::transform_matrix(&b.body, m)?.exact_bounds()?,
             None => b.body.exact_bounds()?,
         };
         bb = Some(match bb {
@@ -41206,7 +41308,7 @@ fn eval_feature_kind(
         FeatureKind::FingerJoint { bodies, count, clearance, inverted, edge_offset } => {
             eval_finger_joint(doc, vals, f, st, bodies, *count, clearance, *inverted, edge_offset.as_ref(), warning)
         }
-        FeatureKind::Scale { bodies, body_features, origin, about, factor, factors, turn, keeps_thread_records } => {
+        FeatureKind::Scale { bodies, body_features, origin, about, placed: _, factor, factors, turn, keeps_thread_records } => {
             let resolved_bodies = resolve_body_inputs(doc, st, f, bodies, body_features, warning)?;
             if !body_features.is_empty() && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty()) && resolved_bodies.len() > 1 {
                 check_same_body_frame(doc, st, &resolved_bodies, "scaled")?;
@@ -41228,29 +41330,45 @@ fn eval_feature_kind(
             // The turned directions count only when the factors differ: three that are the same
             // are a uniform scale, about the same centre.
             let along = turn.as_ref().filter(|_| k != [k[0]; 3]);
+            // The frame of the first body, for bodies scaled as one where their parts are placed:
+            // the point and the directions are read there, as the command reads its vectors.
+            let first = f.kind.scales_as_placed().then(|| resolved_bodies.first().and_then(|n| st.body(n)).map(|b| body_world(doc, b))).flatten();
             let o = match about {
                 None => origin.0,
-                Some(ScaleAbout::Centre) => bodies_centre(st, &resolved_bodies, along)?,
-                Some(ScaleAbout::Pick { at }) => {
-                    crate::construct::scale_point(&crate::construct::Ctx { doc, vals, st, depth: 0, component: f.component }, at)?
+                Some(ScaleAbout::Centre) => match &first {
+                    Some(frame) => placed_bodies_centre(doc, st, &resolved_bodies, frame, along, k == [k[0]; 3])?,
+                    None => bodies_centre(st, &resolved_bodies, along)?,
+                },
+                Some(ScaleAbout::Pick { at, .. }) => {
+                    let ctx = crate::construct::Ctx { doc, vals, st, depth: 0, component: f.component };
+                    match &first {
+                        Some(frame) => crate::construct::placed_scale_point(&ctx, at, frame)?,
+                        None => crate::construct::scale_point(&ctx, at)?,
+                    }
                 }
             };
             if !o.is_finite() {
                 return Err(DocError::Invalid("the point to scale about is not finite".into()));
             }
-            // Column-major: scale about the point, along the turned axes when the factors differ.
-            let m = kernel::affine::scaling_along(o.into(), k, along);
+            let shared = BodyScale::new(o, k, along.copied());
+            let mut scales = Vec::with_capacity(resolved_bodies.len());
             let mut indices = Vec::with_capacity(resolved_bodies.len());
             let mut prep_err: Option<DocError> = None;
             let mut seen = std::collections::HashSet::with_capacity(resolved_bodies.len());
             let mut unique_targets = true;
             for n in &resolved_bodies {
-                match st.bodies.iter().position(|b| &b.name == n) {
-                    Some(i) => {
+                match st.bodies.iter().enumerate().find(|(_, b)| &b.name == n) {
+                    Some((i, body)) => {
                         if !seen.insert(i) {
                             unique_targets = false;
                         }
-                        indices.push(i);
+                        // The bodies are scaled as one where they stand, each in its own part's frame.
+                        let scale = match &first {
+                            Some(first) => shared.in_part(first, &body_world(doc, body), k)?,
+                            None => shared,
+                        };
+                        indices.push((i, scale.matrix));
+                        scales.push(scale);
                     }
                     None => {
                         prep_err = Some(DocError::Unknown(format!("body `{n}`")));
@@ -41259,21 +41377,21 @@ fn eval_feature_kind(
                 }
             }
             if unique_targets && indices.len() > 1 {
-                let scaled: Vec<Result<Traced>> = kernel::map_on_threads(&indices, 16, |&i| {
+                let scaled: Vec<Result<Traced>> = kernel::map_on_threads(&indices, 16, |&(i, m)| {
                     let Some(mb) = st.bodies.get(i) else { return Err(DocError::Invalid("body".into())) };
                     Ok(Traced::step(kernel::transform_matrix(&mb.body, m)?, &[&mb.traced()]))
                 })
                 .into_iter()
                 .map(|r| r.unwrap_or_else(|| Err(DocError::Invalid("scale worker failed".into()))))
                 .collect();
-                for (i, nb) in indices.into_iter().zip(scaled) {
+                for ((i, _), nb) in indices.into_iter().zip(scaled) {
                     let nb = nb?;
                     if let Some(mb) = st.bodies.get_mut(i) {
                         *mb = mb.remade(nb);
                     }
                 }
             } else {
-                for i in indices {
+                for (i, m) in indices {
                     if let Some(mb) = st.bodies.get_mut(i) {
                         let nb = Traced::step(kernel::transform_matrix(&mb.body, m)?, &[&mb.traced()]);
                         *mb = mb.remade(nb);
@@ -41284,9 +41402,9 @@ fn eval_feature_kind(
                 return Err(e);
             }
             if !*keeps_thread_records {
-                drop_scaled_threads(st, &resolved_bodies, o, k, along, warning);
+                drop_scaled_threads(st, &resolved_bodies, &scales, k, warning);
             }
-            scale_sheet_holes(st, &resolved_bodies, &m);
+            scale_sheet_holes(st, &resolved_bodies, &scales);
             Ok(())
         }
         FeatureKind::OffsetFace { faces, distance, body } => {
@@ -42606,7 +42724,7 @@ fn tab_slot_stopped(e: &DocError) -> bool {
         || crate::progress::cancelled()
 }
 
-fn body_world(doc: &Document, mb: &ModelBody) -> Mat {
+pub(crate) fn body_world(doc: &Document, mb: &ModelBody) -> Mat {
     let m = doc.component_transform(doc.model_body_component(mb));
     doc.model_body_offset(mb).map(|offset| crate::mat_mul(&m, offset)).unwrap_or(m)
 }

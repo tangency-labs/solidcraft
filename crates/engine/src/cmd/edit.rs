@@ -3273,6 +3273,13 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         keep_from_curved_level_on_the_same_face(s, &f, &mut nf);
     }
     keep_scale_thread_records(&f, &mut nf);
+    if !sets_path(set, "about.placed") && !sets_path(set, "placed") && !keep_scale_reading(&f, &mut nf) {
+        let before = s.model.state_before(id);
+        if !sets_path(set, "origin") {
+            super::features::scale_about_the_origin(&s.doc, &before, &mut nf.kind);
+        }
+        super::features::scale_as_placed(&s.doc, &before, &mut nf.kind);
+    }
     keep_connectors_nearest_for_the_same_points(&f.kind, &mut nf.kind);
     let on_its_rails = !sets_path(set, "rails_leaning") && keep_rails_leaning_for_the_same_loft(&f, &mut nf);
     if !sets_path(set, "extent.pick_clamped") {
@@ -5474,6 +5481,29 @@ fn keep_scale_thread_records(before: &Feature, after: &mut Feature) {
     }
 }
 
+/// A Scale keeps how it reads its point and its bodies through an edit or a redefine that keeps both:
+/// one saved before it scaled its bodies as one where their parts are placed does as it did. Whether
+/// it kept them; with another point or other bodies it is as a new one (`scale_as_placed`).
+fn keep_scale_reading(before: &Feature, after: &mut Feature) -> bool {
+    use solidcraft_doc::ScaleAbout::{Centre, Pick};
+    let FeatureKind::Scale { bodies: had, body_features: had_of, origin: stood, about: was, placed: read, .. } = &before.kind else {
+        return false;
+    };
+    let FeatureKind::Scale { bodies, body_features, origin, about, placed, .. } = &mut after.kind else { return false };
+    let same_point = match (was, &*about) {
+        (None, None) => stood == origin,
+        (Some(Centre), Some(Centre)) => true,
+        (Some(Pick { at: was, .. }), Some(Pick { at, .. })) => was == at,
+        _ => false,
+    };
+    if !same_point || had != bodies || had_of != body_features {
+        return false;
+    }
+    about.clone_from(was);
+    *placed = *read;
+    true
+}
+
 /// An old design's To, From and To2 picks keep their older reading (`pick_clamped`: moved clear of the
 /// face's edges) through an edit or a redefine that keeps every one of them as it was; a pick made again
 /// is a new pick, kept exactly where it was made, as a new extrude's is.
@@ -6347,6 +6377,19 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             parameters.entry("names").or_insert_with(|| json!(kept));
         }
     }
+    // A Scale saved about the origin of its bodies' parts, as one was that named no point, stays
+    // about it through an edit that names none either and keeps the bodies. Given others, it is as
+    // a new one of them.
+    if let FeatureKind::Scale { bodies, body_features, origin, about: None, .. } = &old.kind
+        && cid == "solid.scale"
+        && origin.0 == cad_values::Vec3::ZERO
+        && crate::params::string_list(cid, &params, "bodies").is_ok_and(|names| names.iter().eq(bodies.iter().map(|b| &b.0)))
+        && super::features::feature_body_refs(s, &params, "body_features", cid).is_ok_and(|ids| ids == *body_features)
+        && let Some(parameters) = params.as_object_mut()
+        && ["origin", "about"].iter().all(|k| parameters.get(*k).is_none_or(Value::is_null))
+    {
+        parameters.insert("origin".into(), json!([0.0, 0.0, 0.0]));
+    }
     // A fold keeps the side that stays, decided when it was made, through an edit that names
     // neither a side nor a fixed point: the side is never decided again.
     if let FeatureKind::SheetFold { stays: Some(side), .. } = &old.kind
@@ -6754,6 +6797,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     keep_from_level_on_the_same_face(s, &old, &mut new);
     keep_from_curved_level_on_the_same_face(s, &old, &mut new);
     keep_scale_thread_records(&old, &mut new);
+    keep_scale_reading(&old, &mut new);
     keep_connectors_nearest_for_the_same_points(&old.kind, &mut new.kind);
     let on_its_rails = keep_rails_leaning_for_the_same_loft(&old, &mut new);
     keep_loft_spacing(&old.kind, &mut new.kind);

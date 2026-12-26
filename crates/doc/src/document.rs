@@ -1177,10 +1177,21 @@ impl ThinSide {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ScaleAbout {
     /// The centre of the bodies' exact bounding box, as the features before the Scale leave them.
+    /// Round bodies of parts placed apart, scaled as one by the same factor every way, the box is
+    /// along the design's axes.
     Centre,
-    /// A picked vertex, sketch point, construction point, circular edge or face (a flat face's
-    /// middle, a hole's or shaft's round end), found by its reference.
-    Pick { at: GeoRef },
+    /// A picked vertex, sketch point, construction point, middle of an edge, circular edge or face
+    /// (a flat face's middle, a hole's or shaft's round end), found by its reference.
+    Pick {
+        at: GeoRef,
+        /// The point of `at` stands where its own part is placed, and is taken from there into the
+        /// bodies' part (#39319, #40625). A Scale saved without it reads the point's coordinates as
+        /// the bodies' own, which is another place when the two parts are placed apart. With it,
+        /// bodies of several parts are scaled as one where they stand; without it, each by the same
+        /// numbers in its own part.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        placed: bool,
+    },
 }
 
 /// Revolve axis.
@@ -2620,6 +2631,12 @@ pub enum FeatureKind {
         /// What it scales about, found again on each evaluation: the bodies' centre or a pick.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         about: Option<ScaleAbout>,
+        /// The bodies are scaled as one where their parts are placed (#40872): `origin` is in the
+        /// first body's part, and the bodies' centre is that of them all as they stand. A Scale
+        /// saved without it scales each body by the same numbers in its own part, which takes bodies of
+        /// parts placed apart to other places. A pick has its own ([`ScaleAbout::Pick`]'s `placed`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        placed: bool,
         #[walk(unitless = "Scale factor")]
         factor: Expr,
         /// Per-axis factors instead of `factor`.
@@ -6667,6 +6684,15 @@ mod opt_point_expr {
 }
 
 impl FeatureKind {
+    /// Whether this is a Scale whose bodies are scaled as one where their parts are placed, about
+    /// its point where the part of that is (`placed`, its own or its pick's).
+    pub fn scales_as_placed(&self) -> bool {
+        match self {
+            FeatureKind::Scale { about: Some(ScaleAbout::Pick { placed, .. }), .. } | FeatureKind::Scale { placed, .. } => *placed,
+            _ => false,
+        }
+    }
+
     /// A plastic part feature: a boss, lip, snap fit or rest (its result depends on the plastic
     /// rules).
     pub fn is_plastic(&self) -> bool {

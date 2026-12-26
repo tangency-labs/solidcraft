@@ -223,7 +223,8 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
             &[("position", Pick), ("references", Picks), ("direction", PrimitiveAxis), ("body", Body), ("targets", Body), ("participants", Body)]
         }
         // The point a scale grows about, in the frame of the bodies it scales, as a move's pivot; a
-        // vertex, face or edge it grows about, in the frame of the body picked, where it is looked for.
+        // vertex, face or edge it grows about, in the frame of the body picked, where it is looked for
+        // (the Scale takes it from there into its bodies' frame when it is made).
         "solid.scale" => &[("origin", Moved), ("about", Picks), ("bodies", Body)],
         "solid.offset_face" | "solid.shell" | "face.delete" => &[("faces", Picks), ("body", Body)],
         // A pattern of faces. Its directions and axes stay in the world for `to_active_frame`
@@ -656,9 +657,19 @@ struct Mapper<'a> {
     /// For a face-profile extrude or revolve: the bodies whose pending moves its capture clears,
     /// whose Object points stay where shown. `None` for every other command.
     face_captured_bodies: Option<std::collections::BTreeSet<String>>,
+    /// The parameter whose value is mapped now ([`Pick::key`]).
+    key: &'static str,
 }
 
 impl Mapper<'_> {
+    /// `body` when the pick `v` is on that body, not nearer another one.
+    fn if_under<'b>(&self, v: &Value, body: Option<&'b str>) -> Option<&'b str> {
+        let (body, p) = (body?, crate::params::vec3(v)?);
+        let mut under = Vec::new();
+        frame_at(self.s, self.world, &self.f, p, None, Some(&mut under))?;
+        under.iter().any(|name| name == body).then_some(body)
+    }
+
     /// A picked world point as the command is to see it: in the frame of the body under it (the
     /// body named, when one is; the active component's frame when none is there), or in the
     /// sketch's frame for `Here`. `None` when `v` is not a point or stays as it is.
@@ -685,7 +696,7 @@ impl Mapper<'_> {
         // picked and the bodies whose faces meet there, so a face of that body is found and a
         // body that only shares its place in the model does not make the pick ambiguous (#419).
         if !self.here {
-            remember(out.as_ref().and_then(vec3).unwrap_or(p), p, under.map(|(_, names)| names).unwrap_or_default(), m);
+            remember(self.key, out.as_ref().and_then(vec3).unwrap_or(p), p, under.map(|(_, names)| names).unwrap_or_default(), m);
         }
         out
     }
@@ -1384,6 +1395,8 @@ fn refuse(reason: impl Into<String>) {
 
 /// A pick of the running command.
 struct Pick {
+    /// The parameter it was given for.
+    key: &'static str,
     /// The point the command sees.
     local: Vec3,
     /// Where it was picked.
@@ -1401,14 +1414,14 @@ pub(crate) const MAX_PICKS: usize = 4096;
 /// How many bodies may meet at one pick (an ambiguous pick names them).
 const MAX_PICK_BODIES: usize = 64;
 
-/// Remember where a pick was made and the bodies whose faces meet there, against the point the
-/// command sees.
-fn remember(local: Vec3, world: Vec3, names: Vec<String>, frame: Mat) {
+/// Remember where a pick for the parameter `key` was made and the bodies whose faces meet there,
+/// against the point the command sees.
+fn remember(key: &'static str, local: Vec3, world: Vec3, names: Vec<String>, frame: Mat) {
     let bodies: Vec<String> = names.into_iter().take(MAX_PICK_BODIES).collect();
     PICKS.with(|picks| {
         let mut picks = picks.borrow_mut();
         if picks.len() < MAX_PICKS {
-            picks.push(Pick { local, world, bodies, frame });
+            picks.push(Pick { key, local, world, bodies, frame });
         }
     });
 }
@@ -1429,6 +1442,17 @@ pub(crate) fn picked_nth(point: Vec3, nth: usize) -> Option<Vec<String>> {
 /// face: other world points that go with the pick (a hole's To Object point) go into it too.
 pub(crate) fn picked_frame(point: Vec3) -> Option<Mat> {
     PICKS.with(|picks| picks.borrow().iter().find(|p| p.local == point && !p.bodies.is_empty()).map(|p| p.frame))
+}
+
+/// The bodies whose faces meet at the running command's pick for its parameter `key` seen at
+/// `point`, and the frame it was taken into, when it was picked on a face. Picks for two
+/// parameters, on parts placed apart, can be the same point in their own frames.
+pub(crate) fn picked_for(key: &str, point: Vec3) -> Option<(Vec<String>, Mat)> {
+    PICKS.with(|picks| {
+        let picks = picks.borrow();
+        let pick = picks.iter().find(|p| p.key == key && p.local == point)?;
+        (!pick.bodies.is_empty()).then(|| (pick.bodies.clone(), pick.frame))
+    })
 }
 
 /// Where the running command's `nth` pick seen at `point` was picked (counting from 0: two picks
@@ -2401,8 +2425,17 @@ fn map_local_with_input(
     } else {
         None
     };
-    let mut m =
-        Mapper { s, world, f: command_frames, first, changed: id == TRANSFORM_FACE, here: false, design, face_captured_bodies: face_captures };
+    let mut m = Mapper {
+        s,
+        world,
+        f: command_frames,
+        first,
+        changed: id == TRANSFORM_FACE,
+        here: false,
+        design,
+        face_captured_bodies: face_captures,
+        key: "",
+    };
     let body = obj.get("body").or_else(|| obj.get("face_body")).and_then(Value::as_str).map(str::to_string);
     // Parting Draft with no `body` drafts the only body there is, so its plane goes into that
     // body's frame too.
@@ -2554,14 +2587,17 @@ fn map_local_with_input(
             if is_pick != pass {
                 continue;
             }
+            m.key = k;
             let new = match kind {
                 Pick if free_hole_position && *k == "position" => {
                     let local = m.make(v);
                     if let Some(p) = crate::params::vec3(v) {
-                        remember(local.as_ref().and_then(vec3).unwrap_or(p), p, Vec::new(), m.f.active);
+                        remember(k, local.as_ref().and_then(vec3).unwrap_or(p), p, Vec::new(), m.f.active);
                     }
                     local
                 }
+                // The target face can be on another body than the faces that `body` names (#40625).
+                Pick if id == "solid.replace_face" && *k == "target_face" => m.pick(v, m.if_under(v, body.as_deref())),
                 Pick => m.pick(v, body.as_deref()),
                 Picks
                     if let Some(bodies) = split_face_bodies
@@ -2571,6 +2607,12 @@ fn map_local_with_input(
                     Some(Value::Array(
                         faces.iter().zip(bodies).map(|(face, name)| m.picks(face, name.as_str()).unwrap_or_else(|| face.clone())).collect(),
                     ))
+                }
+                // A point to scale about given by its place alone is no pick on a part: it stays
+                // where it is, in the frame of the bodies, as `origin` does.
+                Picks if id == "solid.scale" && v.get("point").is_some() => {
+                    let frame = m.first.unwrap_or(m.f.active);
+                    m.limit_point(v, Some(frame), None)
                 }
                 Picks => m.picks(v, body.as_deref()),
                 ToolPicks => m.picks(v, obj.get("tool").and_then(|t| t.get("body")).and_then(Value::as_str)),

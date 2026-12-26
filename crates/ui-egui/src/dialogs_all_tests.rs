@@ -1684,6 +1684,47 @@ fn scale_about_a_base_point_or_the_bodies_centre() {
     assert!((b.min.z - 0.0).abs() < 1e-6 && (b.max.z - 20.0).abs() < 1e-6, "the bottom end stays: {b:?}");
 }
 
+/// #40872: a plate at the origin and a post whose part was moved by 100 mm along X are scaled as
+/// one, and the preview shows what OK makes. About their common centre, x = 85, the post at 160 to
+/// 170 goes to 235 to 255; about the design's origin it goes to 320 to 340. Opened again and
+/// applied, both stay where they are.
+#[test]
+fn the_preview_of_a_scale_of_two_parts_is_what_ok_makes() {
+    let origin = Sel::Vertex { body: String::new(), point: Vec3::ZERO };
+    for (base, plate, post) in [(None, [-85.0, -5.0], [235.0, 255.0]), (Some(origin), [0.0, 80.0], [320.0, 340.0])] {
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name": "Post part", "grounded": false})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 20, "corner": [60, 0, 0], "body_name": "Post"})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("occurrence.move", json!({"occurrence": "Post part:1", "translate": [100, 0, 0], "capture": true})).unwrap();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10, "operation": "new", "body_name": "Plate"})).unwrap();
+        let check = |state: &solidcraft_engine::doc::ModelState, what: &str| {
+            for (body, x) in [("Plate", plate), ("Post", post)] {
+                let b = state.body(body).unwrap().mesh().bounds();
+                assert!((b.min.x - x[0]).abs() < 1e-6 && (b.max.x - x[1]).abs() < 1e-6, "{what}, {base:?}, {body}: {b:?}, not {x:?}");
+            }
+        };
+        let mut d = Dialog::for_command(&h.app, "solid.scale").unwrap();
+        d.inputs[0].items = ["Plate", "Post"].map(|name| Sel::Body { name: name.into() }).to_vec();
+        d.inputs[1].items = base.iter().cloned().collect();
+        let Kind::Scale { factor, .. } = &mut d.kind else { panic!("not the Scale dialog") };
+        *factor = "2".into();
+        let commands = apply_commands(&h.app, &d).unwrap();
+        let preview = h.app.session.preview_world(&preview_commands(&h.app, &d).unwrap()).unwrap();
+        check(&preview.after, "the preview");
+        for (command, params) in commands {
+            h.app.run(&command, params).unwrap();
+        }
+        check(&h.app.session.world_state().unwrap(), "made");
+        let id = h.app.session.doc.features.last().unwrap().id;
+        let d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+        for (command, params) in apply_commands(&h.app, &d).unwrap() {
+            h.app.run(&command, params).unwrap();
+        }
+        check(&h.app.session.world_state().unwrap(), "opened again and applied");
+    }
+}
+
 /// What a Scale grows its bodies about follows the features before it: the bodies' centre and a
 /// picked vertex are found again when an earlier parameter changes, not kept as old coordinates.
 #[test]
@@ -1714,6 +1755,112 @@ fn scale_about_follows_the_features_before_it() {
     // The far corner moved to (30,10,10) and stays put there.
     let b = bounds(&scaled(true));
     assert!(near(b.min, Vec3::new(-10.0, -10.0, -10.0)) && near(b.max, Vec3::new(30.0, 10.0, 10.0)), "{b:?}");
+}
+
+/// Scale's Base point takes a click on a construction point, on the middle of a straight edge and
+/// on a round edge (#39319), and the Scale is about that point again when an earlier parameter
+/// changes. The box is 40 x 30 x 20 from the origin, and 80 long once `l` is 80.
+#[test]
+fn scale_takes_and_follows_a_construction_point_an_edge_middle_and_a_round_edge() {
+    let near = |a: Vec3, b: Vec3| (a - b).len() < 1e-6;
+    // The click, the type its reference is saved with, and the box doubled about the point at first
+    // and once it has moved.
+    let cases = [
+        // The construction point at the far corner (l, 30, 20).
+        (json!([40, 30, 20]), "construct_point", [[-40, -30, -20], [40, 30, 20]], [[-80, -30, -20], [80, 30, 20]]),
+        // The middle (l / 2, 0, 20) of the top front edge.
+        (json!([20, 0, 20]), "snap", [[-20, 0, -20], [60, 60, 20]], [[-40, 0, -20], [120, 60, 20]]),
+        // The rim of the hole at (l - 10, 15), 5 in radius, on the top face: its centre. The near
+        // side of the rim is under the factor's box in the view.
+        (json!([30, 20, 20]), "edge", [[-30, -15, -20], [50, 45, 20]], [[-70, -15, -20], [90, 45, 20]]),
+    ];
+    for (click, saved, before, after) in cases {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("parameters.add", json!({"name": "l", "expression": "40 mm"})).unwrap();
+        h.app.run("solid.box", json!({"length": "l", "width": 30, "height": 20, "body_name": "Box"})).unwrap();
+        let hole = json!({"base": ["l - 10 mm", 15, 0], "radius": 5, "height": 20, "operation": "cut", "targets": ["Box"]});
+        h.app.run("solid.cylinder", hole).unwrap();
+        h.app.run("construct.point.vertex", json!({"point": {"vertex": [40, 30, 20]}, "name": "Pin"})).unwrap();
+        h.settle();
+        h.app.start("solid.scale");
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items = vec![Sel::Body { name: "Box".into() }];
+        d.active = 1;
+        let Kind::Scale { factor, .. } = &mut d.kind else { panic!("not the Scale dialog") };
+        *factor = "2".into();
+        if saved == "snap" {
+            // The pointer goes along the edge, which shows its middle, and then onto it.
+            h.step(&json!({"move": {"world": [10, 0, 20]}})).unwrap();
+        }
+        h.step(&json!({"click": {"world": click}})).unwrap();
+        let d = h.app.dialog.take().unwrap();
+        assert_eq!(d.inputs[1].items.len(), 1, "{saved}: {:?}", d.inputs[1].items);
+        if saved == "edge" {
+            let label = selection_label(&h.app.session, h.app.preferences.origin_plane_names, &d, &d.inputs[1], &d.inputs[1].items[0]);
+            assert_eq!(label, "Box · circle centre");
+        }
+        for (command, params) in apply_commands(&h.app, &d).unwrap() {
+            h.app.run(&command, params).unwrap();
+        }
+        let scale = h.app.session.doc.features.last().unwrap();
+        let id = scale.id;
+        assert_eq!(serde_json::to_value(&scale.kind).unwrap()["about"]["at"]["type"], saved, "clicked {click}");
+        let spans = |h: &Harness, want: [[i32; 3]; 2], when: &str| {
+            let b = h.app.session.model.state().bodies[0].mesh().bounds();
+            let [low, high] = want.map(|[x, y, z]| Vec3::new(x.into(), y.into(), z.into()));
+            assert!(near(b.min, low) && near(b.max, high), "{saved}, {when}: {b:?}, want {want:?}");
+        };
+        spans(&h, before, "picked");
+        h.app.run("parameters.change", json!({"name": "l", "expression": "80 mm"})).unwrap();
+        spans(&h, after, "after the change");
+        // Opened again from the timeline, the Scale keeps its point.
+        let d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+        for (command, params) in apply_commands(&h.app, &d).unwrap() {
+            h.app.run(&command, params).unwrap();
+        }
+        spans(&h, after, "edited");
+        h.app.run("parameters.change", json!({"name": "l", "expression": "40 mm"})).unwrap();
+        spans(&h, before, "changed back");
+    }
+}
+
+/// A face stays a pick of its own in Scale's Base point: with the pointer on it none of its points
+/// wakes, so a click on its middle or beside it takes the face. And a sketch point on another copy
+/// of its part, which has no reference to follow, is not taken.
+#[test]
+fn scale_keeps_taking_a_face_and_leaves_a_sketch_point_on_another_copy() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Box"})).unwrap();
+    h.settle();
+    h.app.start("solid.scale");
+    h.app.dialog.as_mut().unwrap().active = 1;
+    for at in [json!([12, 9, 20]), json!([20, 15, 20])] {
+        h.app.dialog.as_mut().unwrap().inputs[1].items.clear();
+        h.step(&json!({"move": {"world": [14, 10, 20]}})).unwrap();
+        assert!(h.app.viewport.woken.points.is_empty(), "a face wakes no point: {:?}", h.app.viewport.woken.points);
+        h.step(&json!({"click": {"world": at}})).unwrap();
+        let picked = &h.app.dialog.as_ref().unwrap().inputs[1].items;
+        assert!(matches!(picked.as_slice(), [Sel::Face { body, .. }] if body == "Box"), "{at}: {picked:?}");
+    }
+    let base = |h: &Harness| h.app.dialog.as_ref().unwrap().inputs[1].clone();
+    let copy = Sel::PlacedSketchPoint { path: vec![2], sketch: 1, id: "mark".into() };
+    assert!(base(&h).rejects(&copy), "no reference to {copy:?}");
+}
+
+/// Only Scale's Base point takes the points of a point field together with faces: the rule for it
+/// (`SelInput::is_scale_base`) goes by the kinds a field takes.
+#[test]
+fn only_scales_base_point_takes_points_and_faces_alike() {
+    let h = fixture();
+    let mut found = Vec::new();
+    for spec in solidcraft_engine::command_specs() {
+        let Some(d) = Dialog::for_command(&h.app, spec.id) else { continue };
+        found.extend(d.inputs.iter().filter(|i| i.is_scale_base()).map(|i| format!("{}: {}", spec.id, i.label)));
+    }
+    assert_eq!(found, ["solid.scale: Base point"]);
+    assert_eq!(selection::SCALE_BASE_PICKS & selection::POINT_PICKS, selection::POINT_PICKS, "every point a point field takes");
 }
 form_case!(offset_faces, "solid.offset_face", ["Distance"]);
 form_case!(section, "inspect.section", ["Distance"]);
@@ -6233,11 +6380,13 @@ fn every_selection_field_label_is_translated() {
 fn fields_of_one_purpose_take_the_same_picks() {
     use crate::selection::Purpose;
     /// The fields that differ, as `command: label`. This list only gets shorter: build a new field
-    /// with its purpose's constructor (`SelInput::axis`) instead of adding it here.
-    const EXCEPTIONS: [&str; 1] = ["construct.plane.axis_point: Axis"];
+    /// with its purpose's constructor (`SelInput::axis`, `SelInput::point`) instead of adding it
+    /// here. Living Hinge's Anchor takes fewer kinds until its command keeps the point picked.
+    const EXCEPTIONS: [&str; 2] = ["construct.plane.axis_point: Axis", "solid.living_hinge: Anchor"];
     let kinds = |purpose| match purpose {
         Purpose::Other => None,
         Purpose::Axis => Some(selection::AXIS_PICKS),
+        Purpose::Point => Some(selection::POINT_PICKS),
     };
     let h = fixture();
     let mut fields: Vec<(String, SelInput)> = Vec::new();
@@ -6259,10 +6408,25 @@ fn fields_of_one_purpose_take_the_same_picks() {
     let mut pattern = Dialog::for_command(&h.app, "solid.pattern.rectangular").unwrap();
     switch_pattern_type(&mut pattern, &h.app.session, 0, 1);
     fields.extend(pattern.inputs.into_iter().map(|input| (format!("solid.pattern.rectangular, Circular: {}", input.label), input)));
+    let mut angle = Dialog::for_command(&h.app, "construct.plane.at_angle").unwrap();
+    show_angle_pivot(&mut angle, true);
+    fields.extend(angle.inputs.into_iter().map(|input| (format!("construct.plane.at_angle, axis direction only: {}", input.label), input)));
+    let mut points: Vec<&str> = fields.iter().filter(|(_, input)| input.purpose == Purpose::Point).map(|(field, _)| field.as_str()).collect();
+    points.sort_unstable();
+    assert_eq!(
+        points,
+        [
+            "construct.plane.at_angle, axis direction only: Pivot",
+            "construct.plane.offset: Through point",
+            "solid.cell_grid: Anchor",
+            "solid.living_hinge: Anchor"
+        ],
+        "the fields for one point of the model"
+    );
 
     let differs = |input: &SelInput| match kinds(input.purpose) {
         Some(accept) => input.accept != accept,
-        None => input.label == "Axis" || kinds(Purpose::Axis) == Some(input.accept),
+        None => input.label == "Axis" || [Purpose::Axis, Purpose::Point].into_iter().any(|p| kinds(p) == Some(input.accept)),
     };
     let found: std::collections::BTreeSet<&str> = fields.iter().filter(|(_, input)| differs(input)).map(|(field, _)| field.as_str()).collect();
     assert_eq!(found.into_iter().collect::<Vec<_>>(), EXCEPTIONS, "fields that differ from their purpose, or are built without its constructor");

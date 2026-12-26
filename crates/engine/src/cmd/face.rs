@@ -221,6 +221,20 @@ pub(super) fn faces_body(s: &Session, p: &Value, refs: &[Value], points: &[Vec3]
     FacesBody { body: found, tie: None }
 }
 
+/// The frame of the part whose `faces` a command works on, as the model shows it: the first face's,
+/// from the placement it was picked on, or from the body with the face when it is given by name.
+/// `None` when the command did not pick it on a placed model.
+pub(super) fn faces_frame(s: &Session, p: &Value, refs: &[Value], points: &[Vec3]) -> Option<solidcraft_doc::Mat> {
+    let Some(name) = refs.first()?.as_str() else { return crate::frames::picked_for("faces", *points.first()?).map(|(_, frame)| frame) };
+    let st = s.model.state();
+    let hit = solidcraft_doc::naming::locate_one(&st, str_(p, "body"), name).ok()?;
+    let body = &st.bodies.get(hit.body)?.name;
+    let frames = s.body_frames();
+    // By the name the model shows it by first: a further placement has the same own name, and can come
+    // before it (one in the root, before the first inside another part).
+    frames.iter().find(|(world, ..)| world == body).or_else(|| frames.iter().find(|(_, own, _)| own == body)).map(|(.., frame)| *frame)
+}
+
 /// The bodies whose exact boundary holds `p`, in model order. A pick of the running command
 /// that was resolved against the placed model names its bodies, as for [`face_at_in`] (#419).
 /// A body's exact box, grown by a micrometre, skips bodies away from the point before the
@@ -397,8 +411,12 @@ fn face_at_in(s: &Session, p: Vec3, only: Option<&str>) -> std::result::Result<O
 /// [`face_at_in`] alone finds the first one's body for both. `None` when the command did not
 /// pick it on a placed model, or bodies meet there (the face lookup then says so).
 pub(super) fn body_under_pick(s: &Session, p: Vec3, nth: usize) -> Option<String> {
-    let names = crate::frames::picked_nth(p, nth)?;
-    let [name] = names.as_slice() else { return None };
+    only_model_body(s, &crate::frames::picked_nth(p, nth)?)
+}
+
+/// The one body of `names`, those a pick met, by the name the model gives it. `None` for several.
+pub(super) fn only_model_body(s: &Session, names: &[String]) -> Option<String> {
+    let [name] = names else { return None };
     s.model.state().bodies.iter().find(|b| b.definition_name() == name.as_str()).map(|b| b.name.clone())
 }
 
