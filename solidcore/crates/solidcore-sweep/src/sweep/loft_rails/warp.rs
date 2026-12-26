@@ -10,6 +10,7 @@
 //! [`refine`] gives each curve spans first (at least [`WARP_SPANS`]), the curve's points and
 //! parameters unchanged.
 
+use super::side_planes::{plane_through, FLAT};
 use super::{invalid, wire_point, Plain};
 use crate::error::Result;
 use crate::math::det;
@@ -28,11 +29,27 @@ fn at_wires(plains: &[Plain], gs: &[f64]) -> Result<Vec<Point3>> {
     gs.iter().map(|g| wire_point(&curves, *g)).collect()
 }
 
-/// `station` moved so that its points guided by three or more rails (`pairs`: each guided
-/// point, at wire parameter `gs`, with its rail's point) land on the rails. `normal` is the
-/// station's plane's unit normal and `size` the loft's size (module docs). `leaning` counts each
-/// guided point's part along the normal twice, as it was before that was mended, for a caller
-/// that keeps an older loft's shape.
+/// The two axes of the fit and the Gram matrix of the guided points projected onto them.
+struct Projection {
+    normal: Vec3,
+    e1: Vec3,
+    e2: Vec3,
+    ss: f64,
+    st: f64,
+    tt: f64,
+}
+
+impl Projection {
+    fn spans_plane(&self) -> bool {
+        self.ss * self.tt - self.st * self.st > 1e-10 * det::powi(self.ss + self.tt, 2).max(1e-300)
+    }
+}
+
+/// Move the points of `station` at wire parameters `gs` onto their rails (`pairs`).
+/// `normal` is the unit normal of the crossing plane, interpolated from the section
+/// normals. For 3D sections or sections sharing a plane it follows the loft direction.
+/// `size` is the loft's size. Older lofts (`leaning`) count each guided point's part
+/// along the normal twice.
 pub(super) fn warp_station(
     station: &[Plain],
     gs: &[f64],
@@ -46,28 +63,72 @@ pub(super) fn warp_station(
         .iter()
         .fold((Vec3::ZERO, Vec3::ZERO), |(a, q), (p, t)| (a + *p, q + *t));
     let (a_mid, q_mid) = (a_sum * (1.0 / n), q_sum * (1.0 / n));
-    // Two directions across the station's plane.
-    let seed = if normal.x.abs() < 0.9 {
-        Vec3::X
-    } else {
-        Vec3::Y
+    let project = |normal: Vec3| -> Result<Projection> {
+        let seed = if normal.x.abs() < 0.9 {
+            Vec3::X
+        } else {
+            Vec3::Y
+        };
+        let e1 = (seed - normal * seed.dot(normal))
+            .unitize()
+            .map_err(|_| invalid("a station's plane"))?;
+        let e2 = normal.cross(e1);
+        let (mut ss, mut st, mut tt) = (0.0, 0.0, 0.0);
+        for (p, _) in pairs {
+            let d = *p - a_mid;
+            let (s, t) = (d.dot(e1), d.dot(e2));
+            ss += s * s;
+            st += s * t;
+            tt += t * t;
+        }
+        Ok(Projection {
+            normal,
+            e1,
+            e2,
+            ss,
+            st,
+            tt,
+        })
     };
-    let e1 = (seed - normal * seed.dot(normal))
-        .unitize()
-        .map_err(|_| invalid("a station's plane"))?;
-    let e2 = normal.cross(e1);
+    // A crossing plane nearly square to a planar station projects its guided points
+    // almost onto a line. Fit in the station's own plane. Preserve an older loft's
+    // projection only where the guided points actually span it.
+    let saved = if leaning {
+        Some(project(normal)?)
+    } else {
+        None
+    };
+    let projection = if let Some(saved) = saved.filter(Projection::spans_plane) {
+        saved
+    } else {
+        let hull: Vec<_> = station
+            .iter()
+            .flat_map(|c| c.points.iter().copied())
+            .collect();
+        let axis = plane_through(&hull, FLAT * size).map_or(normal, |plane| plane.normal);
+        project(axis)?
+    };
+    if !projection.spans_plane() {
+        return Err(invalid(
+            "the guide rails meet the loft along one line: three or more rails have to surround it",
+        ));
+    }
+    let Projection {
+        normal,
+        e1,
+        e2,
+        ss,
+        st,
+        tt,
+    } = projection;
     // Least squares for the images U, V of e1, e2: q - q_mid - normal (d . normal) ~ s U + t V.
     // `affine` keeps each point's part along the normal, so the fit leaves it out: fitted too, it
     // was counted twice where the guided points lean across the normal (a 3D section's normal is
     // the loft's direction there), and a station beside a section was leant off it.
-    let (mut ss, mut st, mut tt) = (0.0, 0.0, 0.0);
     let (mut bs, mut bt) = (Vec3::ZERO, Vec3::ZERO);
     for (p, q) in pairs {
         let d = *p - a_mid;
         let (s, t) = (d.dot(e1), d.dot(e2));
-        ss += s * s;
-        st += s * t;
-        tt += t * t;
         let across = if leaning {
             *q - q_mid
         } else {
@@ -77,11 +138,6 @@ pub(super) fn warp_station(
         bt += across * t;
     }
     let det = ss * tt - st * st;
-    if det <= 1e-10 * det::powi(ss + tt, 2).max(1e-300) {
-        return Err(invalid(
-            "the guide rails meet the loft along one line: three or more rails have to surround it",
-        ));
-    }
     let u = (bs * tt - bt * st) * (1.0 / det);
     let v = (bt * ss - bs * st) * (1.0 / det);
     let affine = |x: Point3| {
@@ -503,6 +559,24 @@ mod tests {
             for (got, from) in warped[0].points.iter().zip(&station[0].points) {
                 assert!(got.distance(*from + step) < 1e-12, "{got:?} from {from:?}");
             }
+        }
+    }
+
+    /// When the loft travels in the circle's plane, the rails still span both
+    /// axes of the circle. Their affine stretch acts on every control point.
+    #[test]
+    fn a_station_travelling_in_its_plane_keeps_both_axes_for_the_warp() {
+        let station = refine_column(&[circle()], WARP_SPANS).unwrap();
+        let gs = [0.0, 0.25, 0.5];
+        let stretch = |p: Point3| Point3::new(p.x, 2.0 * p.y, p.z);
+        let pairs: Vec<_> = at_wires(&station, &gs)
+            .unwrap()
+            .into_iter()
+            .map(|p| (p, stretch(p)))
+            .collect();
+        let warped = warp_station(&station, &gs, &pairs, Vec3::Y, 20.0, false).unwrap();
+        for (got, from) in warped[0].points.iter().zip(&station[0].points) {
+            assert!(got.distance(stretch(*from)) < 1e-12);
         }
     }
 

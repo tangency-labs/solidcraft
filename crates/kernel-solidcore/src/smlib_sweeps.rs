@@ -3288,13 +3288,16 @@ mod imp {
         centerline: &[solidcore_ops::sweep::controlled::Piece],
         homogeneous_spacing: bool,
     ) -> Result<Body> {
-        let planar = skin_sections(&matched(sections)?)?
-            .into_iter()
-            .map(|s| {
-                let (origin, normal) = s.plane.ok_or_else(|| KernelError::Invalid("a loft section without a plane".into()))?;
-                Ok(solidcore_ops::sweep::railed::RailSection { origin, normal, curves: s.curves })
+        // A centerline uses the actual sketch planes even when two sections share one.
+        let planar = crate::loft_rails::unified(&matched(sections)?)?
+            .iter()
+            .zip(sections)
+            .map(|(s, (plane, _))| solidcore_ops::sweep::railed::RailSection {
+                origin: plane.origin.into(),
+                normal: plane.normal().into(),
+                curves: s.curves.iter().map(skin_nurbs).collect(),
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Vec<_>>();
         let skin = solidcore_ops::sweep::centerline::loft_centerline(&planar, centerline, true, homogeneous_spacing)
             .map_err(|e| KernelError::Invalid(e.to_string()))?;
         let (record, _) = skin.to_record().map_err(|e| KernelError::Invalid(e.to_string()))?;

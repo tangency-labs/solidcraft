@@ -369,7 +369,7 @@ fn railed_ending(sections: &[Section], closed: bool, rails: &[Vec<Vec3>], fit: R
     } else {
         ctrl.iter().map(|s| s.iter().filter_map(|c| c.first().copied()).collect()).collect()
     };
-    let sections = &section_planes(sections, &ctrl, tol);
+    let sections = &section_planes(sections, &ctrl, tol, tol);
     // The sections' parameters along the loft: in proportion to the mean distance between their
     // vertices.
     let mut along = vec![0.0];
@@ -464,6 +464,8 @@ fn railed_ending(sections: &[Section], closed: bool, rails: &[Vec<Vec3>], fit: R
         out_along.push(v0);
         let ends: Vec<(&Anchor, &Anchor)> =
             rails.iter().map(|r| r.anchors.get(i).zip(r.anchors.get(i + 1)).ok_or_else(|| fail("rail"))).collect::<Result<_>>()?;
+        let span = sections.get(i).zip(sections.get(i + 1)).ok_or_else(|| fail("sections"))?;
+        let along_loft = span.0.plane.is_none() && span.1.plane.is_none();
         let start: Vec<(usize, f64)> = ends.iter().map(|(a0, _)| a0.at).collect();
         // The plain loft's station `f` of the way through the span, each guided point of it with
         // its rail's point and its wire parameter, and the station's plane's normal, walking each
@@ -478,9 +480,16 @@ fn railed_ending(sections: &[Section], closed: bool, rails: &[Vec<Vec3>], fit: R
                 let g = interpolate_g(a0.g, a1.g, f, n, closed);
                 gs.push(g);
                 let anchor = wire_point(&station, g)?;
-                // Where the rail crosses the station's plane through the point it guides, nudged so
-                // that at each section it is the section's own point.
-                let Some((hit, at)) = crate::sweep_path::rail_crossing(&r.pts, anchor, normal, *cursor, tol) else {
+                // Intersect the nudged rail with the station plane. The tolerance admitting the
+                // rail at a section must not snap interior crossings to that same endpoint:
+                // even a whole station spacing can be smaller than the admission tolerance.
+                let nudge = a0.nudge * (1.0 - f) + a1.nudge * f;
+                let crossing = if along_loft {
+                    solidcore_ops::sweep::railed::rail_chord_normal(a0.on.into(), a1.on.into(), n0.into(), n1.into()).map_or(normal, Vec3::from)
+                } else {
+                    normal
+                };
+                let Some((hit, at)) = crate::sweep_path::rail_crossing(&r.pts, anchor - nudge, crossing, *cursor, 0.0) else {
                     return Err(KernelError::Invalid(format!(
                         "a guide rail turns back between sections {} and {}: it has to run on from one section to the next",
                         i + 1,
@@ -488,7 +497,7 @@ fn railed_ending(sections: &[Section], closed: bool, rails: &[Vec<Vec3>], fit: R
                     )));
                 };
                 *cursor = at;
-                pairs.push((anchor, hit + a0.nudge * (1.0 - f) + a1.nudge * f));
+                pairs.push((anchor, hit + nudge));
             }
             Ok(Guided { station, pairs, gs, normal })
         };
@@ -530,10 +539,9 @@ fn railed_ending(sections: &[Section], closed: bool, rails: &[Vec<Vec3>], fit: R
                     })
                     .collect()
             };
-            let ends = sections.get(i).zip(sections.get(i + 1)).ok_or_else(|| fail("sections"))?;
             // An open sheet keeps its stations as they come: turned about the planes' normal, the
             // skin through them swings past a section (#38029).
-            out.extend(if closed { unfolded(ends, (n0, n1), tol, turned)? } else { turned(None)? });
+            out.extend(if closed { unfolded(span, (n0, n1), tol, turned)? } else { turned(None)? });
         }
         out_along.extend(stations.iter().map(|(v, _)| *v));
     }
@@ -838,7 +846,7 @@ pub(crate) fn rail_points(sections: &[(Plane, &[Seg2])], rails: &[Vec<Vec3>]) ->
     }
     // The tolerance and the planes the railed loft meets its sections with.
     let tol = (bounds.diagonal() * 1e-4).max(1e-6);
-    let planed = section_planes(&secs, &ctrl, tol);
+    let planed = section_planes(&secs, &ctrl, tol, tol);
     rails
         .iter()
         .map(|r| {
@@ -1042,8 +1050,7 @@ fn wire_point(section: &[CurveN<4>], g: f64) -> Result<Vec3> {
     section.get(k).and_then(|c| point_at(c, g - k as f64)).ok_or_else(|| KernelError::Failed("loft rails: section".into()))
 }
 
-/// Resolve straight-line planar sections' planes to face along the loft (leaving curved planar
-/// sections and 3D sections without planes untouched).
+/// Resolve the planes used to locate guide rails on the sections and between them.
 pub(crate) fn resolve_planes(sections: &[Section]) -> Vec<Section> {
     let ctrl: Vec<Vec<Vec<Vec3>>> = sections.iter().map(|s| s.curves.iter().map(|c| points(c).0).collect()).collect();
     let mut bounds = solidcraft_geom::Aabb3::EMPTY;
@@ -1052,8 +1059,12 @@ pub(crate) fn resolve_planes(sections: &[Section]) -> Vec<Section> {
             bounds.add(*p);
         }
     }
-    let tol = (bounds.diagonal() * 1e-4).max(1e-6);
-    section_planes(sections, &ctrl, tol)
+    let size = bounds.diagonal();
+    let tol = (size * 1e-4).max(1e-6);
+    // With three or more rails the section normal also sets the warp's projection.
+    // Keep distinct planes even inside the rail tolerance. Use the skin's flatness
+    // threshold (side_planes::FLAT) to recognise a shared plane.
+    section_planes(sections, &ctrl, tol, size * 1e-9)
 }
 
 /// The sections with the planes the rails meet them in; `ctrl` holds each section's control
@@ -1061,7 +1072,12 @@ pub(crate) fn resolve_planes(sections: &[Section]) -> Vec<Section> {
 /// the plane of the sketch it was drawn in says nothing about the loft. It takes the plane
 /// through its line that faces most nearly as the nearest curved section does, or along the loft
 /// when every section is straight. A curved section's curves fix its plane (#4056).
-fn section_planes(sections: &[Section], ctrl: &[Vec<Vec<Vec3>>], tol: f64) -> Vec<Section> {
+///
+/// A plane shared with the next or previous section cannot locate a crossing: an entire
+/// rail can lie in it. As for 3D sketches, meet the section curves themselves and take
+/// station normals from the loft's direction. Test the control hulls in both planes so
+/// a shared edge or a line in a neighbouring sketch does not discard a transverse plane.
+fn section_planes(sections: &[Section], ctrl: &[Vec<Vec<Vec3>>], tol: f64, shared_tol: f64) -> Vec<Section> {
     let lines: Vec<Option<Vec3>> = ctrl.iter().map(|s| line_of(&s.iter().flatten().copied().collect::<Vec<_>>(), tol)).collect();
     let middles: Vec<Option<Vec3>> = sections.iter().map(|s| centroid(&s.curves)).collect();
     let curved = |j: usize| lines.get(j).is_some_and(Option::is_none);
@@ -1084,7 +1100,20 @@ fn section_planes(sections: &[Section], ctrl: &[Vec<Vec<Vec3>>], tol: f64) -> Ve
             .find(|n| n.len() > 1e-6)
             .and_then(|n| Plane::new(mid, d, n.cross(d)))
     };
-    sections.iter().enumerate().map(|(i, s)| Section { plane: s.plane.map(|p| plane(i).unwrap_or(p)), ..s.clone() }).collect()
+    let planes: Vec<_> = sections.iter().enumerate().map(|(i, s)| s.plane.map(|p| plane(i).unwrap_or(p))).collect();
+    let contains = |i: usize, j: usize| {
+        planes.get(i).copied().flatten().zip(ctrl.get(j)).is_some_and(|(p, curves)| curves.iter().flatten().all(|q| p.height(*q).abs() <= shared_tol))
+    };
+    let shared = |i, j| contains(i, j) && contains(j, i);
+    sections
+        .iter()
+        .zip(planes.iter())
+        .enumerate()
+        .map(|(i, (s, &plane))| {
+            let shared_plane = shared(i, i + 1) || i.checked_sub(1).is_some_and(|j| shared(i, j));
+            Section { plane: plane.filter(|_| !shared_plane), ..s.clone() }
+        })
+        .collect()
 }
 
 /// The direction of the line every point of `pts` lies on (within `tol`), if there is one.

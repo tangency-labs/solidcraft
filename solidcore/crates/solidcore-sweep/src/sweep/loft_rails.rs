@@ -31,7 +31,8 @@
 //! A station at `v`, `f` of the way across its span, takes the plain loft there, the guided
 //! point at the wire parameter `f` of the way between the span's two, and the rail's crossing
 //! of the plane through that point square to the section planes' normals turned `f` of the
-//! way, nudged so that at each section it is the section's own point. The station's map
+//! way, nudged so that at each section it is the section's own point. Where the loft
+//! direction cannot distinguish a rail's ends, see [`rail_chord_normal`]. The station's map
 //! ([`station_map`]) puts the guided points on those points: with one rail it turns about the
 //! loft's direction and sizes about the station's middle (its curves' centroid by length),
 //! shifted along the loft as far as the rail leads or lags; with two it moves with the first,
@@ -869,7 +870,8 @@ pub fn refine_for_rails(
 /// A station's curves moved so that its points guided by three or more rails land on them, as
 /// [`loft_rails`] warps its stations (module docs): `pairs` holds each guided point, at wire
 /// parameter `gs` (the curve's index plus the fraction of its parameter range), with its rail's
-/// point; `normal` is the station's plane's normal and `size` the loft's size. The curves keep
+/// point. `normal` interpolates the section normals, using the loft direction at sections
+/// without a distinct plane. `size` is the loft's size. The curves keep
 /// their degree, knots and weights; give them spans first ([`refine_for_rails`]). `leaning` is
 /// [`RailLoftOptions::leaning_warp`].
 ///
@@ -1280,6 +1282,18 @@ struct Anchor {
     hit: Point3,
 }
 
+/// The crossing normal for a rail whose chord is perpendicular to both end
+/// directions of a span without distinct section planes. For example, the
+/// centroids of concentric semicircles travel perpendicular to the end rails, so each
+/// such rail lies wholly in its crossing plane. Measure progress along its chord
+/// instead. Otherwise keep the usual interpolated normal.
+#[must_use]
+pub fn rail_chord_normal(from: Point3, to: Point3, n0: Vec3, n1: Vec3) -> Option<Vec3> {
+    let chord = (to - from).unitize().ok()?;
+    (chord.dot(n0).abs() <= side_planes::ANGLE && chord.dot(n1).abs() <= side_planes::ANGLE)
+        .then_some(chord)
+}
+
 /// Rejects two guide rails whose physical on-section anchor points (`hit + nudge`) coincide
 /// on any section.
 fn check_distinct_anchors(anchors: &[Vec<Anchor>], size: f64) -> Result<()> {
@@ -1649,6 +1663,11 @@ impl<'a> Loft<'a> {
         let mut gs = Vec::new();
         let mut hits = Vec::new();
         let reach = k.tolerances.zone_tol_3d.max(self.tolerance);
+        let along_loft = self
+            .sources
+            .get(i)
+            .zip(self.sources.get(i + 1))
+            .is_some_and(|(a, b)| a.plane.is_none() && b.plane.is_none());
         for (rail, anchors) in self.rails.iter().zip(&self.anchors) {
             let (Some(a0), Some(a1)) = (anchors.get(i), anchors.get(i + 1)) else {
                 return Err(invalid("a rail's anchors"));
@@ -1656,7 +1675,11 @@ impl<'a> Loft<'a> {
             let g = interpolate_g(a0.g, a1.g, f, n, self.opts.closed);
             let anchor = wire_point(&station, g)?;
             gs.push(g);
-            let (t, hit) = rail_crossing_in(k, rail, anchor, normal, (a0.t, a1.t), reach)?;
+            let crossing = match rail_chord_normal(a0.hit + a0.nudge, a1.hit + a1.nudge, n0, n1) {
+                Some(chord) if along_loft => chord,
+                _ => normal,
+            };
+            let (t, hit) = rail_crossing_in(k, rail, anchor, crossing, (a0.t, a1.t), reach)?;
             let target = hit + a0.nudge * (1.0 - f) + a1.nudge * f;
             pairs.push((anchor, target));
             hits.push((t, hit));
