@@ -52,8 +52,12 @@ pub fn component_import_issues<'a>(doc: &Document, model: &'a Model) -> BTreeMap
     for result in &model.results {
         let Some(report) = result.import_report.as_deref() else { continue };
         let Some(feature) = doc.feature(result.id) else { continue };
-        let single_root = report.single_root || one_root_built(doc, feature);
-        for issue in report.issues.iter().filter(|i| lost_kind(i.kind)) {
+        let mut lost = report.issues.iter().filter(|i| lost_kind(i.kind)).peekable();
+        if lost.peek().is_none() {
+            continue;
+        }
+        let single_root = report.single_root || one_root_built(doc, feature, &result.state.bodies);
+        for issue in lost {
             for at in holders(doc, feature.component, issue, single_root) {
                 out.entry(at).or_default().push(issue);
             }
@@ -64,13 +68,49 @@ pub fn component_import_issues<'a>(doc: &Document, model: &'a Model) -> BTreeMap
 
 /// Did the import `feature` build one root product of its file's several, as its own component? The
 /// others then built nothing: templates of parts placed elsewhere, or parts that all failed. One
-/// left because the design deleted the others has a component below the import's own.
-fn one_root_built(doc: &Document, feature: &Feature) -> bool {
+/// left because the design deleted the others has a component below the import's own. The bodies it
+/// built, of `bodies`, say which it is, for a part below the root can have its name: each sits as
+/// many components below the import's own as its product is deep in the file, and one fewer when the
+/// root is the import's own component. Most of them decide, as the design can move some.
+fn one_root_built(doc: &Document, feature: &Feature, bodies: &[ModelBody]) -> bool {
     let FeatureKind::Import { components, skip, .. } = &feature.kind else { return false };
     let mut built = components.iter().filter(|root| root.builds_any(skip));
     let (Some(root), None) = (built.next(), built.next()) else { return false };
-    let top = feature.component;
-    !doc.components.iter().any(|c| c.parent == top && c.id != top && c.name == root.name.trim())
+    let mut depths = BTreeMap::new();
+    product_depths(root, 1, &mut depths);
+    let parents: BTreeMap<u64, u64> = doc.components.iter().map(|c| (c.id, c.parent)).collect();
+    let made: Vec<&ModelBody> = bodies.iter().filter(|b| b.feature == feature.id).collect();
+    let (mut as_top, mut below_top) = (0usize, 0usize);
+    for (slot, body) in feature.body_name_slots(made.len()).iter().zip(&made) {
+        let component = doc.model_body_component_with(body, |_| Some(feature.component));
+        match depths.get(slot).zip(levels_below(&parents, feature.component, component)) {
+            Some((depth, levels)) if levels < *depth => as_top += 1,
+            Some(_) => below_top += 1,
+            None => {}
+        }
+    }
+    as_top >= below_top
+}
+
+/// How deep each body's product is in the file, by body index; `node` is `depth` deep (a root 1).
+fn product_depths(node: &kernel::StepNode, depth: usize, out: &mut BTreeMap<usize, usize>) {
+    out.extend(node.bodies.iter().map(|b| (*b, depth)));
+    for child in &node.children {
+        product_depths(child, depth + 1, out);
+    }
+}
+
+/// How many components below `top` is `component` (`None`: it is not in `top`)? `parents` holds
+/// each component's parent.
+fn levels_below(parents: &BTreeMap<u64, u64>, top: u64, component: u64) -> Option<usize> {
+    let mut at = component;
+    for levels in 0..=parents.len() {
+        if at == top {
+            return Some(levels);
+        }
+        at = *parents.get(&at)?;
+    }
+    None
 }
 
 /// A note about a part that came in as a body (what was read is there, with this flaw).

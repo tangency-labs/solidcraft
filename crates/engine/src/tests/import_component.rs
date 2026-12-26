@@ -1089,6 +1089,35 @@ fn a_saved_step_template_stays_when_the_design_deleted_another_root() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The note of a part that was not imported is at the component that holds it, also where a part
+/// has the name of the file's one placed root, which is then the import's own component, and
+/// where the root is a component below it because another root was imported and deleted.
+#[test]
+fn a_lost_solids_note_finds_its_part_below_one_named_as_the_root() {
+    let dir = temp_dir("template-note");
+    for spare in [false, true] {
+        let path = templated_file(&dir, &[0, 30, 60]);
+        add_product(&path, 9040, "Bracket", true);
+        if spare {
+            add_product(&path, 9060, "spare", false);
+        }
+        let text = std::fs::read_to_string(&path).unwrap().replace("'machine'", "'Housing'").replace("'row'", "'Housing'");
+        let path = dir.join("Housing.step").to_string_lossy().to_string();
+        std::fs::write(&path, text).unwrap();
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": path}));
+        if spare {
+            run(&mut s, "component.delete", json!({"component": "spare"}));
+        }
+        let named = |name: &str| s.doc.components.iter().filter(|c| c.name == name).count();
+        assert_eq!((named("Housing"), named("Bracket")), (2 + usize::from(spare), 1), "spare {spare}: {:?}", s.doc.components);
+        let notes = solidcraft_doc::import_defects::component_import_issues(&s.doc, &s.model);
+        let at: Vec<&str> = notes.keys().map(|c| s.doc.components.iter().find(|x| x.id == *c).unwrap().name.as_str()).collect();
+        assert_eq!(at, ["Bracket"], "spare {spare}: {notes:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A file inserted again, flattened, after the bodies of its earlier nested import were removed:
 /// bodies whose names still carry `body_components` / `body_offsets` entries from the earlier
 /// import take fresh names (`Base (2)`, `Pin (2)`), so all 6 go in the new import's own component
