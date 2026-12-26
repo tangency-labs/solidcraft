@@ -1,0 +1,1 @@
+split: the crossing curves of a surface intersection that turn off beside one point on a side of a surface's domain (a turned face's seam), where the two surfaces are parallel and no further apart than the intersection's tolerance, all end at that point, each on one span from a station clear of it; a short second trace of one of them that stops beside it is dropped (#7039)

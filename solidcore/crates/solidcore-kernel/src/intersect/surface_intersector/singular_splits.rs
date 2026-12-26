@@ -176,7 +176,7 @@ fn piece_deviation(parent: &Curve, piece: &Curve, deviation: f64, moved: f64) ->
 /// comes closest to the singular point, not the point itself. Every branch through a
 /// branch point solves to the same contact, so all of them are split at one point.
 #[allow(clippy::too_many_arguments)] // the two surfaces, their UV curves and the solver
-fn singular_point(
+pub(super) fn singular_point(
     k: &Kernel,
     tracer: &mut TangentTracer<'_>,
     srf1: &Surface,
@@ -371,7 +371,11 @@ fn null_lines(ca: f64, cb: f64, cc: f64) -> Option<[(f64, f64); 2]> {
 /// parameters. With `Q = A c² + 2 B c s + C s²` on an orthonormal basis `(a, b)` of the
 /// tangent plane, the lines are the real roots of that quadratic, which exist apart when
 /// `B² > A C`; each is taken in the numerically stable form.
-fn branch_lines(k: &Kernel, tracer: &TangentTracer<'_>, x: &[f64; 4]) -> Result<Option<[Vec3; 2]>> {
+pub(super) fn branch_lines(
+    k: &Kernel,
+    tracer: &TangentTracer<'_>,
+    x: &[f64; 4],
+) -> Result<Option<[Vec3; 2]>> {
     let [u1, v1, u2, v2] = *x;
     let (Some(e1), Some(e2)) = (tracer.eval(k, 0, u1, v1)?, tracer.eval(k, 1, u2, v2)?) else {
         return Ok(None);

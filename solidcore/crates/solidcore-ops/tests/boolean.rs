@@ -21852,6 +21852,293 @@ fn two_cross_holes_overlapping_by_twenty_nanometres_cut_at_large_scale() {
     }
 }
 
+/// The upper half of a turned disc's outline, rim to axis, as `(r, z)`: the control points of a
+/// cubic on the knots 0, 0, 0, 0, 1, 2, 3, 4, 4, 4, 4. Its rim is at r = 25, z = 0, where it
+/// runs straight up.
+const TURNED_OUTLINE: [[f64; 2]; 7] = [
+    [25.0, 0.0],
+    [25.0, 0.7315926907569628],
+    [24.5, 1.7],
+    [22.9, 2.4],
+    [15.9, 2.7],
+    [7.16210471532924, 3.0],
+    [0.0, 3.0],
+];
+const TURNED_KNOTS: [f64; 11] = [0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0, 4.0, 4.0];
+
+/// The disc of `outline` (one like [`TURNED_OUTLINE`]) and its mirror image in z = 0, turned about
+/// Z from the meridian in the unit direction `seam`.
+fn turned_disc(outline: &[[f64; 2]; 7], seam: [f64; 2]) -> Body {
+    let half = |side: f64| {
+        let mut points: Vec<[f64; 4]> = outline
+            .iter()
+            .map(|&[r, z]| [r * seam[0], r * seam[1], side * z, 1.0])
+            .collect();
+        if side < 0.0 {
+            points.reverse();
+        }
+        Curve::Nurbs {
+            degree: 3,
+            points,
+            knots: TURNED_KNOTS.to_vec(),
+        }
+    };
+    let height = outline[6][1];
+    let axis = Curve::Line {
+        start: [0.0, 0.0, height],
+        end: [0.0, 0.0, -height],
+    };
+    revolve(
+        &[half(1.0), axis, half(-1.0)],
+        [0.0; 3],
+        [0.0, 0.0, 1.0],
+        TAU,
+        true,
+    )
+    .unwrap()
+}
+
+/// The volume the [`turned_disc`] of `outline` shares with an upright cylinder of radius `rho`
+/// whose axis is `c` from the disc's: at each height the lens two circles share (closed form), summed over the
+/// outline's own steps in z (200,000 a side, the outline evaluated by de Boor's rule).
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn turned_disc_in_cylinder(outline: &[[f64; 2]; 7], c: f64, rho: f64) -> f64 {
+    let at = |t: f64| {
+        let i = [1.0, 2.0, 3.0].iter().filter(|&&k| t >= k).count() + 3;
+        let mut d: Vec<[f64; 2]> = outline[i - 3..=i].to_vec();
+        for r in 1..=3 {
+            for j in (r..=3).rev() {
+                let lo = TURNED_KNOTS[j + i - 3];
+                let a = (t - lo) / (TURNED_KNOTS[j + 1 + i - r] - lo);
+                d[j] = [0, 1].map(|m| (1.0 - a) * d[j - 1][m] + a * d[j][m]);
+            }
+        }
+        d[3]
+    };
+    let lens = |r: f64| {
+        if c >= r + rho {
+            return 0.0;
+        }
+        if c <= (r - rho).abs() {
+            return PI * r.min(rho).powi(2);
+        }
+        let a = ((c * c + r * r - rho * rho) / (2.0 * c * r)).acos();
+        let b = ((c * c + rho * rho - r * r) / (2.0 * c * rho)).acos();
+        r * r * (a - (2.0 * a).sin() / 2.0) + rho * rho * (b - (2.0 * b).sin() / 2.0)
+    };
+    let n = 200_000;
+    let h = 4.0 / f64::from(n);
+    let half: f64 = (0..n)
+        .map(|i| {
+            let t = f64::from(i) * h;
+            lens(at(t + h / 2.0)[0]) * (at(t + h)[1] - at(t)[1])
+        })
+        .sum();
+    2.0 * half
+}
+
+/// #7039: a turned disc and an upright cylinder that passes the disc's rim from inside by `d`.
+/// The two surfaces' crossing curves run into the rim at x = +-sqrt(d / 0.01846), either side of
+/// the point (0, -25, 0) where the surfaces are parallel, and turn off square to their branches
+/// just before it. With `d` = 9.4e-11 mm (the part in the issue), 1e-8 and 1e-7, far under the
+/// intersection's tolerance, the corner was one vertex and the edges' ends were cusps beside it:
+/// the check refused the result. Both curves now end at the point. Every body passes the full
+/// check, has its corner there (from `d` = 1e-6 on also two where the circles cross) and
+/// the volume [`turned_disc_in_cylinder`] gives, to 1e-8 of it (the sum itself is within 1e-11).
+/// The issue's `d` also joins, and cuts the disc out of the cylinder.
+#[test]
+#[allow(clippy::disallowed_methods)] // test operands and closed-form corners
+fn a_turned_disc_and_a_cylinder_a_hair_past_its_rim_meet_in_one_corner() {
+    all_fixes();
+    let pin_volume = PI * 169.0 * 6.0;
+    let disc_volume = turned_disc_in_cylinder(&TURNED_OUTLINE, 0.0, 26.0);
+    let mut wrong = Vec::new();
+    let mut case = |d: f64, op: BooleanOp, want: f64| {
+        let name = format!("d {d:e} {op:?}");
+        let pin = solidcore_ops::make_cylinder([0.0, -12.0 - d, -3.0], 13.0, 6.0).unwrap();
+        let body = match boolean(pin, turned_disc(&TURNED_OUTLINE, [0.0, -1.0]), op) {
+            Ok(Some(body)) => body,
+            Ok(None) => return wrong.push(format!("{name}: nothing left")),
+            Err(e) => return wrong.push(format!("{name}: {e}")),
+        };
+        let report = body.check(CheckLevel::All).unwrap();
+        if !report.is_valid() {
+            wrong.push(format!("{name}: {report}"));
+        }
+        let got = body.volume(1e-12).unwrap();
+        if (got - want).abs() > 1e-8 * want {
+            wrong.push(format!("{name}: volume {got} vs {want}"));
+        }
+        // the corners: the point of contact, or where the rim's circle and the pin's cross,
+        // with the rim's own vertex (on the disc's seam) between them
+        let c = 12.0 + d;
+        let y = (169.0 - 625.0 - c * c) / (2.0 * c);
+        let x = (625.0 - y * y).max(0.0).sqrt();
+        let (corners, within) = if d < 1e-6 {
+            (vec![[0.0, -25.0, 0.0]], 5e-6)
+        } else {
+            (vec![[-x, y, 0.0], [x, y, 0.0], [0.0, -25.0, 0.0]], 1e-4)
+        };
+        let dist =
+            |p: [f64; 3], q: [f64; 3]| (0..3).map(|i| (p[i] - q[i]).powi(2)).sum::<f64>().sqrt();
+        let (_, brep) = common::kernel_copy(&body);
+        let near: Vec<[f64; 3]> = brep
+            .vertices()
+            .ids()
+            .map(|v| brep.vertex(v).unwrap().point)
+            .map(|p| [p.x, p.y, p.z])
+            .filter(|&p| dist(p, [0.0, -25.0, 0.0]) < 0.5)
+            .collect();
+        let met = |&q: &[f64; 3]| near.iter().any(|&p| dist(p, q) <= within);
+        if near.len() != corners.len() || !corners.iter().all(met) {
+            wrong.push(format!("{name}: corners {near:?} vs {corners:?}"));
+        }
+    };
+    for d in [0.0, 1e-11, 9.3781e-11, 1e-8, 1e-7, 1e-6, 1e-5, 1e-3] {
+        let common = turned_disc_in_cylinder(&TURNED_OUTLINE, 12.0 + d, 13.0);
+        case(d, BooleanOp::Intersect, common);
+    }
+    let d = 9.3781e-11;
+    let common = turned_disc_in_cylinder(&TURNED_OUTLINE, 12.0 + d, 13.0);
+    case(d, BooleanOp::Union, pin_volume + disc_volume - common);
+    case(d, BooleanOp::Subtract, pin_volume - common);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// #7039: four more discs and cylinders that pass their rims by `d`, all as high as the disc.
+/// One half of each disc ended its crossing curves on the point where the surfaces are parallel
+/// and the other did not, so the halves had no corner in common and the operation was refused:
+/// the crossing curve of one half came traced twice from one end (the first disc), or its last
+/// step before the point was too long to be replaced by one span (the next two). On the last
+/// disc a second trace of a branch stopped beside the disc's seam, on the other side of it, and
+/// was left as an edge with a loose end. Common, both differences and union pass the full check
+/// and have the volumes [`turned_disc_in_cylinder`] and pi rho^2 h give, to 1e-8 of them; and by
+/// their own volumes, what is common and what is left of either body make up that body.
+#[test]
+#[allow(clippy::disallowed_methods)] // test operands
+fn both_halves_of_a_turned_disc_meet_a_cylinder_in_one_corner() {
+    all_fixes();
+    let discs = [
+        (
+            [
+                [31.39, 0.0],
+                [31.39, 1.167],
+                [31.057, 2.018],
+                [25.112, 3.92],
+                [18.834, 4.41],
+                [9.417, 4.9],
+                [0.0, 4.9],
+            ],
+            [0.0, -1.0],
+            12.46,
+            18.930000185208787,
+        ),
+        (
+            [
+                [24.52, 0.0],
+                [24.52, 1.147],
+                [24.054, 2.837],
+                [19.616, 4.0],
+                [14.712, 4.5],
+                [7.356, 5.0],
+                [0.0, 5.0],
+            ],
+            [1.0, 0.0],
+            17.46,
+            7.060000011757789,
+        ),
+        (
+            [
+                [23.34, 0.0],
+                [23.34, 0.586],
+                [22.647, 1.686],
+                [21.222, 2.728],
+                [14.004, 3.069],
+                [7.002, 3.41],
+                [0.0, 3.41],
+            ],
+            [0.0, -1.0],
+            10.24,
+            13.100000027779107,
+        ),
+        (
+            [
+                [25.86, 0.0],
+                [25.86, 1.471],
+                [25.606, 2.568],
+                [20.688, 3.992],
+                [15.516, 4.491],
+                [7.758, 4.99],
+                [0.0, 4.99],
+            ],
+            [-1.0, 0.0],
+            7.83,
+            18.030000055748445,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (outline, seam, rho, c) in &discs {
+        let (rim, height) = (outline[0][0], outline[6][1]);
+        let pin_volume = PI * rho * rho * 2.0 * height;
+        let disc_volume = turned_disc_in_cylinder(outline, 0.0, rim + 1.0);
+        let common = turned_disc_in_cylinder(outline, *c, *rho);
+        let mut built = |name: &str, op: BooleanOp, disc_first: bool, want: f64| {
+            let name = format!("rim {rim} {name}");
+            let foot = [c * seam[0], c * seam[1], -height];
+            let pin = solidcore_ops::make_cylinder(foot, *rho, 2.0 * height).unwrap();
+            let disc = turned_disc(outline, *seam);
+            let (a, b) = if disc_first { (disc, pin) } else { (pin, disc) };
+            let body = match boolean(a, b, op) {
+                Ok(Some(body)) => body,
+                Ok(None) => {
+                    wrong.push(format!("{name}: nothing left"));
+                    return f64::NAN;
+                }
+                Err(e) => {
+                    wrong.push(format!("{name}: {e}"));
+                    return f64::NAN;
+                }
+            };
+            let report = body.check(CheckLevel::All).unwrap();
+            if !report.is_valid() {
+                wrong.push(format!("{name}: {report}"));
+            }
+            let got = body.volume(1e-12).unwrap();
+            if (got - want).abs() > 1e-8 * want {
+                wrong.push(format!("{name}: volume {got} vs {want}"));
+            }
+            got
+        };
+        let shared = built("common", BooleanOp::Intersect, false, common);
+        let pin_left = built(
+            "pin - disc",
+            BooleanOp::Subtract,
+            false,
+            pin_volume - common,
+        );
+        let disc_left = built(
+            "disc - pin",
+            BooleanOp::Subtract,
+            true,
+            disc_volume - common,
+        );
+        let whole = pin_volume + disc_volume - common;
+        let joined = built("union", BooleanOp::Union, false, whole);
+        for (name, parts, sum) in [
+            ("pin", shared + pin_left, pin_volume),
+            ("disc", shared + disc_left, disc_volume),
+            ("union", shared + pin_left + disc_left, joined),
+        ] {
+            if parts.is_finite() && sum.is_finite() && (parts - sum).abs() > 1e-8 * sum {
+                wrong.push(format!(
+                    "rim {rim}: the parts of the {name} make {parts}, not {sum}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// #38047: a plate whose spline side touches a bar's flat and crosses it a little further on.
 ///
 /// The side is one cubic from (0, 0.2220571) to (24.7672821, -0.1738611), 7.116226 high, under
