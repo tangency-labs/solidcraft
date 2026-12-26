@@ -36,6 +36,7 @@ pub(crate) mod section;
 pub(crate) mod table_window;
 mod templates;
 mod view_bodies;
+pub(crate) mod weld;
 
 use panels::Tool;
 
@@ -51,6 +52,7 @@ pub struct State {
     note: Option<note::Draft>,
     revision_tag: Option<revision_tag::Draft>,
     gdt: Option<gdt::Draft>,
+    weld: Option<weld::Draft>,
     view_edit: Option<panels::ViewEdit>,
     /// The Drawing Browser's body rows (#30220): for each view whose Bodies row was open, the session, what the rows
     /// were read from and the bodies `drawing.view.inspect` listed (none when the view couldn't be read). Read again
@@ -148,6 +150,7 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
         app.drawing_workspace.note = None;
         app.drawing_workspace.revision_tag = None;
         app.drawing_workspace.gdt = None;
+        app.drawing_workspace.weld = None;
         app.drawing_workspace.view_edit = None;
         app.drawing_workspace.detail = None;
         app.drawing_workspace.section = None;
@@ -414,6 +417,16 @@ pub(crate) fn placing_note(app: &SolveApp) -> bool {
 }
 
 /// Whether a GD&T tool or editor is open: it takes the sheet's clicks while it picks or places.
+/// Whether an open manual weld tool takes the sheet's clicks (pick or place).
+pub(crate) fn weld_takes_clicks(app: &SolveApp) -> bool {
+    matches!(app.drawing_workspace.options, Some(Tool::ManualWeld(_))) && weld::takes_clicks(app)
+}
+
+/// Whether the manual weld tool or its editor is open.
+pub(crate) fn weld_open(app: &SolveApp) -> bool {
+    matches!(app.drawing_workspace.options, Some(Tool::ManualWeld(_)))
+}
+
 pub(crate) fn gdt_takes_clicks(app: &SolveApp) -> bool {
     matches!(app.drawing_workspace.options, Some(Tool::Gdt(_) | Tool::Datum(_))) && gdt::takes_clicks(app)
 }
@@ -574,6 +587,8 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
     app.drawing_workspace.placement = None;
     app.drawing_workspace.note = None;
     app.drawing_workspace.revision_tag = None;
+    app.drawing_workspace.gdt = None;
+    app.drawing_workspace.weld = None;
     app.drawing_workspace.view_edit = None;
     app.drawing_workspace.detail = None;
     app.drawing_workspace.section = None;
@@ -785,6 +800,10 @@ pub fn start_from(app: &mut SolveApp, id: &str, opener: Option<Rect>) -> bool {
             gdt::start(app, gdt::Kind::Frame, None);
             app.drawing_workspace.options = Tool::for_command(id);
         }
+        "drawing.manual_weld.add" => {
+            weld::start(app, None);
+            app.drawing_workspace.options = Tool::for_command(id);
+        }
         "drawing.datum" => {
             gdt::start(app, gdt::Kind::Datum, None);
             app.drawing_workspace.options = Tool::for_command(id);
@@ -980,6 +999,8 @@ pub(crate) fn page_for(drawing: &solidcraft_engine::doc::drawing::Drawing, objec
         Some("feature_frame")
     } else if drawing.datum_feature(object).is_some() {
         Some("datum_feature")
+    } else if drawing.weld_annotation(object).is_some() {
+        Some("weld_annotation")
     } else {
         None
     }
@@ -995,6 +1016,7 @@ pub(super) fn edit_object(app: &mut SolveApp, kind: &str, object: u64) {
         "revision_tag" => ("drawing.revision.tag.edit", "tag"),
         "feature_frame" => ("drawing.gdt.frame.edit", "frame"),
         "datum_feature" => ("drawing.gdt.datum.edit", "datum"),
+        "weld_annotation" => ("drawing.manual_weld.edit", "weld"),
         _ => return,
     };
     let Ok(drawing) = app.session.drawing(command) else { return };
@@ -1019,6 +1041,7 @@ pub(super) fn edit_object(app: &mut SolveApp, kind: &str, object: u64) {
         "parts_list" => Tool::PartsList(Some(object)),
         "feature_frame" => Tool::Gdt(Some(object)),
         "datum_feature" => Tool::Datum(Some(object)),
+        "weld_annotation" => Tool::ManualWeld(Some(object)),
         // A revision table's editor is the table window, in place of whatever the right panel showed.
         "revision_table" => {
             close_panel(app);
@@ -1030,6 +1053,7 @@ pub(super) fn edit_object(app: &mut SolveApp, kind: &str, object: u64) {
     match tool {
         Tool::Gdt(_) => gdt::start(app, gdt::Kind::Frame, Some(object)),
         Tool::Datum(_) => gdt::start(app, gdt::Kind::Datum, Some(object)),
+        Tool::ManualWeld(_) => weld::start(app, Some(object)),
         _ => {}
     }
     app.drawing_workspace.options = Some(tool);
@@ -1899,6 +1923,8 @@ fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
         note::editor(app, ui, selected);
     } else if let Some(Tool::Gdt(_) | Tool::Datum(_)) = app.drawing_workspace.options {
         gdt::panel(app, ui);
+    } else if let Some(Tool::ManualWeld(_)) = app.drawing_workspace.options {
+        weld::panel(app, ui);
     } else if let Some(Tool::Edit(view)) = app.drawing_workspace.options {
         if panels::view_editor(app, ui, view) {
             close_panel(app);

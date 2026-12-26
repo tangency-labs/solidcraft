@@ -35,6 +35,8 @@ pub(super) enum Tool {
     Gdt(Option<u64>),
     /// A datum feature: the tool, or the editor of a placed one.
     Datum(Option<u64>),
+    /// A manual weld symbol: the tool, or the editor of a placed one.
+    ManualWeld(Option<u64>),
     PartsList(Option<u64>),
     Balloon(Option<u64>),
     RevisionTag(Option<u64>),
@@ -67,6 +69,7 @@ impl Tool {
             | Self::Note(object)
             | Self::Gdt(object)
             | Self::Datum(object)
+            | Self::ManualWeld(object)
             | Self::PartsList(object)
             | Self::Balloon(object)
             | Self::RevisionTag(object)
@@ -84,6 +87,7 @@ impl Tool {
             "drawing.note" => Some(Self::Note(None)),
             "drawing.gdt" => Some(Self::Gdt(None)),
             "drawing.datum" => Some(Self::Datum(None)),
+            "drawing.manual_weld.add" => Some(Self::ManualWeld(None)),
             "drawing.parts_list" => Some(Self::PartsList(None)),
             "drawing.balloon" => Some(Self::Balloon(None)),
             "drawing.revision.tag.add.planned" => Some(Self::RevisionTag(None)),
@@ -107,6 +111,7 @@ impl Tool {
             Self::Note(_) => tr!("ui.drawing_panel.note"),
             Self::Gdt(_) => tr!("ui.drawing_gdt.frame_title"),
             Self::Datum(_) => tr!("ui.drawing_gdt.datum_title"),
+            Self::ManualWeld(_) => tr!("ui.drawing_manual_weld.title"),
             Self::PartsList(_) => tr!("ui.drawing_panel.parts_list"),
             Self::Balloon(_) => tr!("ui.drawing_panel.balloon"),
             Self::RevisionTag(_) => tr!("ui.drawing_panel.revision_tag"),
@@ -190,6 +195,7 @@ pub(super) fn tool_body(app: &SolveApp, ui: &mut egui::Ui, tool: Tool) {
         Tool::Note(_)
         | Tool::Gdt(_)
         | Tool::Datum(_)
+        | Tool::ManualWeld(_)
         | Tool::Balloon(_)
         | Tool::RevisionTag(_)
         | Tool::CentreMark
