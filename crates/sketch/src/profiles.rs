@@ -68,6 +68,9 @@ pub struct Profile {
     /// profile ([`profile_by_curves`], #20503).
     #[serde(skip)]
     outer_alternates: Vec<Vec<String>>,
+    /// The walk this profile was part of before joining a line and arc at a touch.
+    #[serde(skip)]
+    split_from: Option<Arc<SplitBoundary>>,
     /// Curve ids of each hole loop.
     pub hole_curves: Vec<Vec<String>>,
     pub area: f64,
@@ -234,7 +237,7 @@ const MAX_JOIN_TRIES: usize = 100;
 ///
 /// So the touches are joined together where that loses nothing. Where it does, they are halved
 /// until those that lose a region are found, and only these stay apart.
-fn settled_overlaps(n: usize, edges: &[Edge], tol: f64, course: &impl Fn(usize) -> Option<Seg2>) -> Vec<Option<usize>> {
+fn settled_overlaps(n: usize, edges: &[Edge], tol: f64, course: &impl Fn(usize) -> Option<Seg2>) -> (Vec<Option<usize>>, Vec<Vec<usize>>) {
     let joined = without_overlaps(edges, tol, |_, _| true);
     let is_line = |e: &Edge| matches!(e.seg, Seg2::Line { .. });
     let touching: Vec<&Edge> = edges
@@ -244,7 +247,7 @@ fn settled_overlaps(n: usize, edges: &[Edge], tol: f64, course: &impl Fn(usize) 
         .map(|(e, _)| e)
         .collect();
     if touching.is_empty() {
-        return joined;
+        return (joined, Vec::new());
     }
     // Pieces that meet at a node belong to one touch.
     let mut touch: Vec<usize> = (0..n).collect();
@@ -305,7 +308,66 @@ fn settled_overlaps(n: usize, edges: &[Edge], tol: f64, course: &impl Fn(usize) 
             groups.extend([rest.to_vec(), first.to_vec()]);
         }
     }
-    twins
+    // Before a touch was joined, one walk could run around several of today's regions.
+    // Keep just the walks that lost a piece at such a join.
+    let changed =
+        apart.into_iter().map(|(walk, ..)| walk).filter(|walk| walk.iter().any(|h| twins.get(h / 2).is_some_and(Option::is_some))).collect();
+    (twins, changed)
+}
+
+#[derive(Debug)]
+struct SplitBoundary {
+    curves: Vec<String>,
+    kept: Vec<bool>,
+    pieces: usize,
+}
+
+impl SplitBoundary {
+    fn matches(&self, ids: &[String]) -> bool {
+        // Older designs kept the entire walk. Later ones (including 0.72.0) left
+        // out its zero-area lobes, just as the profile search does today.
+        self.curves == ids || self.curves.iter().zip(&self.kept).filter_map(|(id, &keep)| keep.then_some(id)).eq(ids)
+    }
+}
+
+/// Record a split only when the new walks partition the old walk's surviving half-edges
+/// exactly. The direction matters: the region across an edge does not belong to the pick.
+fn record_splits(
+    before: &[Vec<usize>],
+    edges: &[Edge],
+    twins: &[Option<usize>],
+    ends: &CurveEndIndex<'_>,
+    traced: &[(usize, Vec<usize>, bool)],
+    loops: &mut [IslandLoop],
+) {
+    if before.is_empty() {
+        return;
+    }
+    let owner: std::collections::HashMap<usize, usize> = before.iter().enumerate().flat_map(|(i, walk)| walk.iter().map(move |&h| (h, i))).collect();
+    let mut pieces = vec![Vec::new(); before.len()];
+    for (index, hs, _) in traced {
+        if let Some(first) = hs.first().and_then(|h| owner.get(h))
+            && hs.iter().all(|h| owner.get(h) == Some(first))
+            && let Some(group) = pieces.get_mut(*first)
+        {
+            group.push((*index, hs.len()));
+        }
+    }
+    for (walk, group) in before.iter().zip(pieces) {
+        let surviving = walk.iter().filter(|&&h| twins.get(h / 2).is_some_and(Option::is_none)).count();
+        if group.len() < 2 || group.iter().map(|(_, n)| n).sum::<usize>() != surviving {
+            continue;
+        }
+        let (segs, nodes): (Vec<_>, Vec<_>) = walk.iter().filter_map(|&h| half_edge(edges, h)).map(|(seg, from, to)| (seg, (from, to))).unzip();
+        let kept = without_lobes_of_no_area(&segs, &nodes, |q| ends.contains(q));
+        let curves = walk.iter().filter_map(|h| edges.get(h / 2).map(|e| e.id.clone())).collect();
+        let boundary = Arc::new(SplitBoundary { curves, kept, pieces: group.len() });
+        for (index, _) in group {
+            if let Some(piece) = loops.get_mut(index) {
+                piece.split_from = Some(Arc::clone(&boundary));
+            }
+        }
+    }
 }
 
 /// Half-edge `h`: `2e` runs edge `e` forward (u→v), `2e + 1` backward. Its piece run that way, and
@@ -1843,6 +1905,7 @@ struct IslandLoop {
     ids: Vec<String>,
     /// For each piece of `ids`, the other curves lying on it ([`without_overlaps`]).
     alternates: Vec<Vec<String>>,
+    split_from: Option<Arc<SplitBoundary>>,
     /// Connected component within the island (loops of one component never nest).
     comp: usize,
     complete: Option<Vec<String>>,
@@ -1858,7 +1921,7 @@ impl IslandLoop {
         let poly = lp.polyline(CONTAINS_TOL);
         let bounds = poly.bounds();
         let area = lp.signed_area().abs();
-        IslandLoop { lp, poly, ids, alternates: Vec::new(), comp, complete, key, bounds, area }
+        IslandLoop { lp, poly, ids, alternates: Vec::new(), split_from: None, comp, complete, key, bounds, area }
     }
 
     fn with_alternates(mut self, alternates: Vec<Vec<String>>) -> IslandLoop {
@@ -1868,7 +1931,8 @@ impl IslandLoop {
 
     /// Rough size, for bounding the cache.
     fn weight(&self) -> usize {
-        self.lp.segs.len() + self.poly.len() + self.ids.len() + self.alternates.iter().map(Vec::len).sum::<usize>() + 1
+        let shared = self.split_from.as_ref().map_or(0, |split| split.curves.len().div_ceil(split.pieces));
+        self.lp.segs.len() + self.poly.len() + self.ids.len() + self.alternates.iter().map(Vec::len).sum::<usize>() + shared + 1
     }
 }
 
@@ -2980,7 +3044,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
         courses.get(h).and_then(|c| *c.get_or_init(|| course_of(h)))
     };
     // One edge where pieces overlap, then prune dangling edges.
-    let twins = settled_overlaps(n, &edges, tol, &course);
+    let (twins, before) = settled_overlaps(n, &edges, tol, &course);
     let mut alive: Vec<bool> = twins.iter().map(Option::is_none).collect();
     // The curves of the pieces left out on each kept piece (a side drawn on a projected edge).
     let mut also: Vec<Vec<String>> = vec![Vec::new(); edges.len()];
@@ -3096,6 +3160,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                 loops.push(IslandLoop::new(lp, ids, c, complete, (1, curve, start)).with_alternates(alts));
             }
         }
+        record_splits(&before, &edges, &twins, &curve_end_index, &traced, &mut loops);
         // A thin loop made only of the other sides of lobes another loop left out is that lobe
         // seen from outside: no region of its own, so "all" doesn't build it alone (#22630).
         let gone: HashSet<usize> =
@@ -3483,6 +3548,7 @@ fn assemble(sk: &Sketch, islands: &[Arc<Island>]) -> Vec<Profile> {
                 region,
                 outer_curves: (*ids).clone(),
                 outer_alternates: all.get(i).map(|(_, l)| l.alternates.clone()).unwrap_or_default(),
+                split_from: all.get(i).and_then(|(_, l)| l.split_from.clone()),
                 hole_curves,
                 area,
                 centroid,
@@ -3579,6 +3645,27 @@ fn without_repeated_loops<'a>(kids: &[usize], loop_of: impl Fn(usize) -> Option<
         }
     }
     kids.iter().copied().filter(|k| !dropped.contains(k)).collect()
+}
+
+/// The pieces of a saved profile split at a touch (#40159). Only the complete original
+/// walk, including order and repeats, identifies a split. A current walk takes precedence.
+pub fn split_profile_by_curves(profiles: &[Profile], ids: &[String]) -> Option<Vec<usize>> {
+    let mut pieces = Vec::new();
+    let mut found = None;
+    for (index, profile) in profiles.iter().enumerate() {
+        if profile.outer_curves == ids {
+            return None;
+        }
+        let Some(boundary) = &profile.split_from else { continue };
+        if boundary.matches(ids) {
+            if found.is_some_and(|other| !Arc::ptr_eq(other, boundary)) {
+                return None;
+            }
+            found = Some(boundary);
+            pieces.push(index);
+        }
+    }
+    (pieces.len() == found?.pieces).then_some(pieces)
 }
 
 /// Why no single profile is bounded by a list of curves.
@@ -5287,6 +5374,7 @@ mod tests {
                     region,
                     outer_curves: (*ids).clone(),
                     outer_alternates: all[i].1.alternates.clone(),
+                    split_from: all[i].1.split_from.clone(),
                     hole_curves,
                     area,
                     centroid,
