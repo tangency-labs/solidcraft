@@ -69,7 +69,7 @@ use crate::surface::surface::p2::TsectCurveType;
 use crate::surface::surface::Surface;
 
 use super::super::surface_drop_lib::boundary_moves::MoveBound;
-use super::near_touch::{passing, Passing, NEAR_CONTACT_GAP};
+use super::near_touch::{Places, NEAR_CONTACT_GAP};
 use super::tangent_curves::node_reach;
 use super::tangent_tracer::{SolveMode, TangentTracer, TcPt, CONTACT_GAP};
 
@@ -185,7 +185,7 @@ fn singular_point(
     uv1: &Curve,
     uv2: &Curve,
     t: f64,
-    (domains, tol, reach): ([Extent2d; 2], f64, f64),
+    (domains, tol, reach, places): ([Extent2d; 2], f64, f64, &Places),
 ) -> Result<Option<TcPt>> {
     let a = uv1.evaluate_point(k, t)?;
     let b = uv2.evaluate_point(k, t)?;
@@ -203,14 +203,19 @@ fn singular_point(
         tracer.contact_gap = CONTACT_GAP;
         node
     };
-    let mut node = solve(CONTACT_GAP)?;
+    // (solidcraft#38717: not where the traces went round, the gap at the limit by rounding)
+    let mut node = solve(CONTACT_GAP)?.filter(|node| {
+        places
+            .decided(node.p, tol)
+            .is_none_or(|place| place.is_node())
+    });
     if node.is_none() {
         // Not the fork's (solidcraft#38717): a near touch the branches turn back at too sharply
         // to be told from one
         if let Some(near) = solve(NEAR_CONTACT_GAP)? {
             let [u1, v1, u2, v2] = near.x;
             let uvs = [Point2::new(u1, v1), Point2::new(u2, v2)];
-            if passing(k, [srf1, srf2], domains, tol, uvs)? == Passing::Touch {
+            if places.at(k, [srf1, srf2], domains, tol, uvs)?.is_node() {
                 node = Some(near);
             }
         }
@@ -1130,6 +1135,7 @@ pub(crate) fn split_curves_at_singular_points(
     tol_3d: f64,
     uv_domains: [Extent2d; 2],
     size: f64,
+    places: &Places,
     curves_3d: &mut Vec<Curve>,
     uv1_curves: &mut Vec<Curve>,
     uv2_curves: &mut Vec<Curve>,
@@ -1236,7 +1242,7 @@ pub(crate) fn split_curves_at_singular_points(
                 && p.distance(start) > 10.0 * tol_3d
                 && p.distance(end) > 10.0 * tol_3d
             {
-                let within = (uv_domains, tol_3d, reach);
+                let within = (uv_domains, tol_3d, reach, places);
                 let Some(node) =
                     singular_point(k, &mut tracer, srf1, srf2, uv1, uv2, t_star, within)?
                 else {
@@ -1490,6 +1496,7 @@ pub(crate) fn end_curves_at_singular_points(
     tol_3d: f64,
     uv_domains: [Extent2d; 2],
     size: f64,
+    places: &Places,
     curves_3d: &mut [Curve],
     uv1_curves: &mut [Curve],
     uv2_curves: &mut [Curve],
@@ -1552,7 +1559,7 @@ pub(crate) fn end_curves_at_singular_points(
             if !(inside(a, enlarged[0]) && inside(b, enlarged[1])) {
                 continue;
             }
-            let within = (uv_domains, tol_3d, reach);
+            let within = (uv_domains, tol_3d, reach, places);
             let Some(node) = singular_point(k, &mut tracer, srf1, srf2, uv1, uv2, t, within)?
             else {
                 continue;
@@ -1830,6 +1837,7 @@ mod tests {
             1e-12,
             [Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0); 2],
             1.0,
+            &Places::default(),
             &mut curves_3d,
             &mut uv1_curves,
             &mut uv2_curves,
@@ -1891,6 +1899,7 @@ mod tests {
             1e-12,
             [Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0); 2],
             1.0,
+            &Places::default(),
             &mut curves_3d,
             &mut uv1_curves,
             &mut uv2_curves,
@@ -2041,6 +2050,7 @@ mod tests {
             5e-6,
             [dom; 2],
             100.0,
+            &Places::default(),
             &mut curves_3d,
             &mut uv1_curves,
             &mut uv2_curves,
@@ -2139,6 +2149,7 @@ mod tests {
             5e-6,
             [dom; 2],
             100.0,
+            &Places::default(),
             &mut curves_3d,
             &mut uv1_curves,
             &mut uv2_curves,
@@ -2433,6 +2444,7 @@ mod tests {
                 Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
             ],
             1.0,
+            &Places::default(),
             &mut curves_3d,
             &mut uv1_curves,
             &mut uv2_curves,
@@ -2553,6 +2565,7 @@ mod tests {
             1e-12,
             [Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0); 2],
             1.0,
+            &Places::default(),
             &mut curves_3d,
             &mut uv1_curves,
             &mut uv2_curves,
@@ -2891,6 +2904,7 @@ mod tests {
             5e-6,
             [dom; 2],
             4.0,
+            &Places::default(),
             &mut curves_3d,
             &mut uv1_curves,
             &mut uv2_curves,

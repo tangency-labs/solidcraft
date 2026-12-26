@@ -112,7 +112,7 @@ use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::surface_cache::PatchBoundaryBoundingPlanes;
 
 use super::folded_corner::{folded_corner, FoldedCorner};
-use super::near_touch::{passing, Passing, NEAR_CONTACT_GAP};
+use super::near_touch::{Passing, Place, NEAR_CONTACT_GAP};
 use super::p1::{flush_crv, IntersectionPointType, SrfIndex, SurfaceIntersector, TsectPnt};
 use super::p4::IntersectorVirtuals;
 use super::sphere_span;
@@ -842,7 +842,7 @@ impl SurfaceIntersector<'_> {
                     // also sought the way touches are found
                     if let Some([a, b, c, d]) = found {
                         let uvs = [Point2::new(a, b), Point2::new(c, d)];
-                        if self.passing_at(k, uvs)? == Passing::Apart {
+                        if self.place_at(k, uvs)?.passing == Passing::Apart {
                             found = None;
                         }
                     }
@@ -905,7 +905,7 @@ impl SurfaceIntersector<'_> {
             let to = self.surface(SrfIndex::First).evaluate_point(k, uvs[0])? - prev.crv_pos();
             let along = prev.crv_deriv();
             if gap <= NEAR_CONTACT_GAP * self.this_approx_tol_3d
-                && self.passing_at(k, uvs)? == Passing::Touch
+                && self.place_at(k, uvs)?.passing == Passing::Touch
                 && to.length() <= 2.0 * step
                 && to.dot(along) > 0.5 * to.length() * along.length()
             {
@@ -947,7 +947,7 @@ impl SurfaceIntersector<'_> {
             let Some((uvs, _)) = self.parallel_near(k, &near, from)? else {
                 continue;
             };
-            if self.passing_at(k, uvs)? == Passing::Apart {
+            if self.place_at(k, uvs)?.passing == Passing::Apart {
                 let contact = self.surface(SrfIndex::First).evaluate_point(k, uvs[0])?;
                 return Ok(step > 0.5 * contact.distance(prev.crv_pos()));
             }
@@ -955,13 +955,14 @@ impl SurfaceIntersector<'_> {
         Ok(false)
     }
 
-    /// [`passing`] of the surfaces at their parallel point `uvs`.
-    pub(super) fn passing_at(&self, k: &Kernel, uvs: [Point2; 2]) -> Result<Passing> {
+    /// What is decided of the surfaces' parallel point `uvs`.
+    pub(super) fn place_at(&self, k: &Kernel, uvs: [Point2; 2]) -> Result<Place> {
         let s = [
             self.surface(SrfIndex::First),
             self.surface(SrfIndex::Second),
         ];
-        passing(k, s, self.uv_domains, self.this_approx_tol_3d, uvs)
+        self.places
+            .at(k, s, self.uv_domains, self.this_approx_tol_3d, uvs)
     }
 
     /// The parallel point of the surfaces in `near`, sought from the UV points of `from`, and

@@ -772,6 +772,8 @@ pub struct SurfaceIntersector<'s> {
     pub(crate) advanced: bool,
     /// Cached interior `C0` knot lines for both surfaces and the domains they were built for.
     pub(crate) knot_lines: Option<([Extent2d; 2], [KnotLines; 2])>,
+    /// Not upstream (solidcraft#38717): what was decided where the surfaces touch or nearly do.
+    pub(super) places: super::near_touch::Places,
 }
 
 fn bad_id() -> SolidError {
@@ -993,6 +995,7 @@ impl<'s> SurfaceIntersector<'s> {
             deferred_touching: Vec::new(),
             advanced: false,
             knot_lines: None,
+            places: super::near_touch::Places::default(),
         })
     }
 

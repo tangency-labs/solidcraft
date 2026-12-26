@@ -452,6 +452,10 @@ pub enum IntersectFailure {
     /// not inside the surface's parameter domain, so the convex-hull property cannot prove
     /// the curve stays on the surface; the curve is refused rather than snapped (#17016).
     UvPolygonNotInDomain,
+    /// Beside a place where the surfaces nearly touch, the crossing curves found do not run
+    /// once along each of the four ways out of it: a branch is found twice or not at all, and
+    /// the faces cut along them would be classified wrongly (solidcraft#38717). Class `failed`.
+    WaysOutNotRunOnce,
 }
 
 impl IntersectFailure {
@@ -520,7 +524,8 @@ impl IntersectFailure {
             | Self::UnalignedDiscontinuities
             | Self::UnsupportedObjectKind
             | Self::UvCurveAgainstVolume
-            | Self::UvPolygonNotInDomain => SM_ERR,
+            | Self::UvPolygonNotInDomain
+            | Self::WaysOutNotRunOnce => SM_ERR,
             Self::CacheItemNotOnBoundary
             | Self::CurveCacheNotBuilt
             | Self::CurveHandleUnresolved
@@ -637,6 +642,7 @@ impl IntersectFailure {
             | Self::ThroughPointNotEvaluated
             | Self::TouchesUnpaired { .. }
             | Self::UvPolygonNotInDomain
+            | Self::WaysOutNotRunOnce
             | Self::SurfaceCacheNotBuilt => ErrorKind::Failed,
             Self::DegenerateDomain
             | Self::DegenerateTangent
@@ -898,6 +904,10 @@ impl core::fmt::Display for IntersectFailure {
             Self::UvPolygonNotInDomain => f.write_str(
                 "the traced UV control polygon is not proved inside the surface domain",
             ),
+            Self::WaysOutNotRunOnce => f.write_str(
+                "the crossing curves found do not run once along each way out of a place where \
+                 the surfaces nearly touch",
+            ),
         }
     }
 }
@@ -1065,6 +1075,7 @@ pub(super) mod tests {
                 ErrorKind::Failed,
             ),
             (IntersectFailure::UvPolygonNotInDomain, ErrorKind::Failed),
+            (IntersectFailure::WaysOutNotRunOnce, ErrorKind::Failed),
         ]);
     }
 
@@ -1443,6 +1454,7 @@ pub(super) mod tests {
             ),
             (F::SeamTouchOffSeam, SM_ERR, K::Failed),
             (F::SectionNotClosed, SM_ERR, K::Failed),
+            (F::WaysOutNotRunOnce, SM_ERR, K::Failed),
             (F::NoSectorEdgeuse, SM_ERR_NULL_POINTER, K::StageFailed),
             (F::SqueezeStalled, SM_ERR, K::Failed),
             (F::RepairDidNotSettle { restarts: 4 }, SM_ERR, K::Failed),

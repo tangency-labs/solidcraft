@@ -144,14 +144,12 @@ use crate::surface::surface_cache::{SolveModes, SurfaceCache};
 use crate::topology::ObjectHandle;
 use std::sync::Arc;
 
-use super::near_touch::Passing;
 use super::p1::{
     compute_curve_type, is_point_on_tsect_curve, IntersectionPointType, SrfIndex,
     SurfaceIntersector, TsectId, TsectPnt, MAX_USER_DOUBLES,
 };
 use super::p2::{LawPointOptions, TsectCurves};
 use super::tangent_curves::remove_curve;
-use super::tangent_tracer::CONTACT_GAP;
 
 const OP_FBSP: &str =
     "intersect::surface_intersector::p3::SurfaceIntersector::find_boundary_start_points";
@@ -2696,13 +2694,8 @@ impl SurfaceIntersector<'_> {
         // round on its own branch in shorter ones. (solidcraft#38717: not at a near touch the
         // branches turn back at too sharply to be followed round, which is a node.)
         if next_tsp.point_type == IntersectionPointType::Singularity {
-            let gap = next_tsp
-                .srf_pos(s0)
-                .distance(next_tsp.srf_pos(SrfIndex::Second));
             let uvs = [next_tsp.uv_pos(s0), next_tsp.uv_pos(SrfIndex::Second)];
-            if gap > CONTACT_GAP * self.this_approx_tol_3d
-                && self.passing_at(k, uvs)? != Passing::Touch
-            {
+            if !self.place_at(k, uvs)?.is_node() {
                 next_tsp.point_type = IntersectionPointType::Crossing;
                 *self.point_mut(next)? = next_tsp;
                 return Ok(res);

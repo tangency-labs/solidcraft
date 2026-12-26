@@ -21366,7 +21366,7 @@ fn assert_cut_and_common(
 fn a_bar_nearly_touching_a_cylinder_from_inside_keeps_both_ends() {
     all_fixes();
     let big = 5.0_f64;
-    let common = |r: f64, c: f64| {
+    let shared = |big: f64, r: f64, c: f64| {
         let end = if c + r <= big {
             PI / 2.0
         } else {
@@ -21378,6 +21378,7 @@ fn a_bar_nearly_touching_a_cylinder_from_inside_keeps_both_ends() {
             4.0 * r * r * cos * cos * (big * big - y * y).max(0.0).sqrt()
         })
     };
+    let common = |r: f64, c: f64| shared(big, r, c);
     let r = 0.7782924226797319;
     for gap in [-3e-6, -1e-6, -2e-7, 0.0, 1e-7, 8e-7, 1.31e-6, 3e-6, 1e-5] {
         let c = big + gap - r;
@@ -21408,6 +21409,30 @@ fn a_bar_nearly_touching_a_cylinder_from_inside_keeps_both_ends() {
         common(r, bar[1] - y),
         "one trace on the touch",
     );
+
+    // A gap of 5e-7, a tenth of the tolerance: the most a touch may have. By rounding, one trace
+    // found a touch there and the next none, and what the first bar shares with its cylinder was
+    // given as the two of them, whole (1268.4 mm³ for 3.275).
+    for (bar, r, length, [x, y], big, height) in [
+        ([-17.5, 4.5000005, 7.5], 0.5, 15.0, [-10.0, 0.0], 5.0, 16.0),
+        (
+            [-28.0, 9.9999995, 16.0],
+            2.0,
+            36.0,
+            [-10.0, 0.0],
+            12.0,
+            30.0,
+        ),
+        ([-48.5, 7.1999995, 4.5], 0.8, 32.0, [-32.5, 0.0], 8.0, 10.0),
+    ] {
+        assert_cut_and_common(
+            || app_cylinder(bar, [1.0, 0.0, 0.0], r, length),
+            || app_cylinder([x, y, 0.0], [0.0, 0.0, 1.0], big, height),
+            PI * r * r * length,
+            shared(big, r, bar[1] - y),
+            &format!("bar at the limit of a touch, radius {r}"),
+        );
+    }
 }
 
 /// tangency-labs/solidcraft#38717: a cylinder of radius r about a line `d` from the middle of a
@@ -21506,6 +21531,16 @@ fn a_cylinder_nearly_touching_a_ball_from_inside_shares_less_than_itself() {
             &format!("gap {gap:e}"),
         );
     }
+
+    // the gap at the limit of a touch, as for the bar (58025.8 for 57551.3)
+    let (ball, r, height) = (25.0_f64, 24.4999995, 37.5);
+    assert_cut_and_common(
+        || make_sphere([0.0; 3], ball).unwrap(),
+        || app_cylinder([0.4, -0.3, -15.0], [0.0, 0.0, 1.0], r, height),
+        4.0 / 3.0 * PI * ball * ball * ball,
+        shared_by_ball_and_cylinder(ball, 0.5, r, [-15.0, -15.0 + height]),
+        "ball at the limit of a touch",
+    );
 }
 
 /// The area of the convex `polygon` within `|x| <= x` and `|z| <= z`.

@@ -1099,6 +1099,11 @@ impl<'t, O: SolutionObject + Copy + PartialEq + 't> AdvSurfaceIntersector<'_, 't
             deviations: core::mem::take(&mut out.deviations),
         };
         self.find_interior_curves(k, &mut interior)?;
+        // not upstream (solidcraft#38717)
+        if !self.base.doing_self_intersection {
+            self.base
+                .check_ways_out(k, &interior.curves_3d, &interior.curve_types)?;
+        }
 
         // not upstream (WR-75; the fork's FindTangentCurves): trace the
         // tangential curves the marcher above cannot follow. Not in a self intersection
@@ -1198,6 +1203,7 @@ impl<'t, O: SolutionObject + Copy + PartialEq + 't> AdvSurfaceIntersector<'_, 't
                 self.base.this_approx_tol_3d,
                 self.base.uv_domains,
                 crate::math::min2(root1.size().length(), root2.size().length()),
+                &self.base.places,
                 &mut curves_3d,
                 &mut surface1_uv_curves,
                 &mut surface2_uv_curves,
@@ -1211,6 +1217,7 @@ impl<'t, O: SolutionObject + Copy + PartialEq + 't> AdvSurfaceIntersector<'_, 't
                 self.base.this_approx_tol_3d,
                 self.base.uv_domains,
                 crate::math::min2(root1.size().length(), root2.size().length()),
+                &self.base.places,
                 &mut curves_3d,
                 &mut surface1_uv_curves,
                 &mut surface2_uv_curves,

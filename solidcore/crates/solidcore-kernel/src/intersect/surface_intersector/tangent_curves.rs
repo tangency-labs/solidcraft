@@ -349,6 +349,15 @@ pub(crate) fn find_tangent_curves(
         else {
             continue;
         };
+        // not upstream (solidcraft#38717): nor where the traces went round, its gap at the limit
+        // of a contact's by rounding: the branches do not meet there
+        if si
+            .places
+            .decided(p.p, tol)
+            .is_some_and(|place| !place.is_node())
+        {
+            continue;
+        }
         if new_curves
             .iter()
             .any(|c| tc_near_poly(p.p, &c.pts, near_tol))

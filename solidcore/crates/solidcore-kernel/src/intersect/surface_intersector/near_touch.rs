@@ -1,23 +1,34 @@
 //! Not upstream (solidcraft#38717): how two surfaces pass each other where they are parallel
 //! and touch, or miss touching by a hair.
 
+use std::cell::RefCell;
+
 use super::p1::{SrfIndex, SurfaceIntersector, TsectId};
 use super::singular_splits::{branch_lines, form_difference};
 use super::tangent_tracer::{TangentTracer, CONTACT_GAP};
 use crate::curve::curve::p6::DropPointCaches;
 use crate::curve::curve::Curve;
-use crate::error::{ignored, Result};
+use crate::error::intersect::IntersectFailure;
+use crate::error::{ignored, Result, SolidError};
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::vector3d::sqrt;
 use crate::kernel::Kernel;
 use crate::math::{det, max2, min2, Point2, Point3, Vec3, PI};
 use crate::nurbs::knots::Side;
+use crate::surface::surface::p2::TsectCurveType;
 use crate::surface::surface::Surface;
 
+const OP_WAYS: &str = "intersect::surface_intersector::check_ways_out";
+
 /// The widest gap a trace could take for a touch, as a multiple of the tolerance: its points
-/// lie halfway across, and each is then within the tolerance of both surfaces.
-pub(super) const NEAR_CONTACT_GAP: f64 = 2.0;
+/// lie halfway across, and each is then within the tolerance of both surfaces. (A hair over 2:
+/// a drawn gap is often a round number, and one on the limit is better followed.)
+pub(super) const NEAR_CONTACT_GAP: f64 = 2.001;
+
+/// How near one of the limits of [`passing`], over the limit, a gap may be found on either side of
+/// it: over what rounding does to a gap (a part in 10⁹ at the least of them).
+const ON_LIMIT: f64 = 1.0e-6;
 
 /// The radius (mm) under which a branch turning back at a near touch is no edge: the most an
 /// edge of unit speed may need of `AssertValid`'s radius test (14), whose tolerance is the
@@ -36,6 +47,10 @@ const FURTHEST_BESIDE: f64 = 100.0;
 /// here. Under it (a third of a degree between them) the faces they bound are so thin that the
 /// operation tells them apart no better however they are traced, and the trace is left alone.
 const NARROWEST_CROSSING: f64 = 3.0e-3;
+
+/// How far from a touch, over the surfaces' radius of curvature, its branches are still taken
+/// for the two lines through it.
+const FURTHEST_WAY: f64 = 0.1;
 
 /// The angle (radians) under which the two lines at a touch are one curve of contact's.
 const ONE_LINE: f64 = 1.0e-4;
@@ -56,6 +71,80 @@ pub(super) enum Passing {
     Clear,
 }
 
+/// What was decided about one place where the surfaces are parallel.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Place {
+    at: Point3,
+    uvs: [Point2; 2],
+    /// The gap is no wider than a touch's ([`CONTACT_GAP`]).
+    touch: bool,
+    /// The gap is on one of the limits ([`ON_LIMIT`]).
+    on_limit: bool,
+    pub(super) passing: Passing,
+}
+
+impl Place {
+    /// Whether the branches meet there, at a touch or at a near touch taken for one.
+    pub(super) fn is_node(&self) -> bool {
+        self.touch || self.passing == Passing::Touch
+    }
+}
+
+/// The places of one intersection where the surfaces are parallel and near, a gap on a limit
+/// decided once.
+///
+/// A gap at one of the limits is found on either side of it, by rounding, from one step to the
+/// next. A trace that crossed at the place as at a touch and another that went round it then ran
+/// along the same branch, and the result was both bodies, whole (a bar 5e-7 past a cylinder's
+/// side, a tenth of the tolerance).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Places(RefCell<Vec<Place>>);
+
+impl Places {
+    /// The place within `tol` of `at` whose gap is on a limit, as it was decided.
+    pub(super) fn decided(&self, at: Point3, tol: f64) -> Option<Place> {
+        let places = self.0.borrow();
+        let mut on_limit = places.iter().filter(|p| p.on_limit);
+        on_limit.find(|p| p.at.distance(at) <= tol).copied()
+    }
+
+    /// The place at the surfaces' parallel point `uvs`.
+    ///
+    /// # Errors
+    ///
+    /// Those of the evaluations.
+    pub(super) fn at(
+        &self,
+        k: &Kernel,
+        s: [&Surface; 2],
+        domains: [Extent2d; 2],
+        tol: f64,
+        uvs: [Point2; 2],
+    ) -> Result<Place> {
+        let at = s[0].evaluate_point(k, uvs[0])?;
+        let gap = at.distance(s[1].evaluate_point(k, uvs[1])?);
+        let on_limit = [CONTACT_GAP, 1.0, NEAR_CONTACT_GAP]
+            .iter()
+            .any(|limit| (gap - limit * tol).abs() <= ON_LIMIT * limit * tol);
+        if let Some(place) = self.decided(at, tol).filter(|_| on_limit) {
+            return Ok(place);
+        }
+        let place = Place {
+            at,
+            uvs,
+            touch: gap <= CONTACT_GAP * tol,
+            on_limit,
+            passing: passing(k, s, domains, tol, uvs)?,
+        };
+        let mut places = self.0.borrow_mut();
+        let known = |p: &Place| p.at.distance(at) <= tol && p.on_limit == on_limit;
+        if gap <= 1.1 * NEAR_CONTACT_GAP * tol && !places.iter().any(known) {
+            places.push(place);
+        }
+        Ok(place)
+    }
+}
+
 /// Where the two branches of the intersection turn back beside a near touch.
 #[derive(Clone, Copy, Debug)]
 struct Turn {
@@ -66,6 +155,10 @@ struct Turn {
     narrow: f64,
     /// The unit direction from the near touch to one of the turns, the other's opposite.
     axis: Vec3,
+    /// How fast the surfaces part across a branch, over the distance from the near touch: `√(p q)`.
+    steep: f64,
+    /// The larger of `p` and `q`, the most the surfaces curve apart.
+    bend: f64,
 }
 
 /// The [`Turn`] of the branches beside the surfaces' parallel point `uvs`, to second order:
@@ -103,6 +196,8 @@ fn turn_at(
         away,
         narrow: along / across,
         axis,
+        steep: sqrt(p * q),
+        bend: max2(p, q),
     }))
 }
 
@@ -111,7 +206,7 @@ fn turn_at(
 /// # Errors
 ///
 /// Those of the evaluations.
-pub(super) fn passing(
+fn passing(
     k: &Kernel,
     s: [&Surface; 2],
     domains: [Extent2d; 2],
@@ -179,7 +274,7 @@ impl SurfaceIntersector<'_> {
             self.surface(SrfIndex::Second),
         ];
         let tol = self.this_approx_tol_3d;
-        let passing = passing(k, s, self.uv_domains, tol, uvs)?;
+        let passing = self.places.at(k, s, self.uv_domains, tol, uvs)?.passing;
         if passing == Passing::Clear {
             return Ok(false);
         }
@@ -245,7 +340,7 @@ impl SurfaceIntersector<'_> {
             self.surface(SrfIndex::Second),
         ];
         let tol = self.this_approx_tol_3d;
-        let passing = passing(k, s, self.uv_domains, tol, uvs)?;
+        let passing = self.places.at(k, s, self.uv_domains, tol, uvs)?.passing;
         if passing == Passing::Clear {
             return Ok(false);
         }
@@ -280,6 +375,124 @@ impl SurfaceIntersector<'_> {
             (m, l)
         };
         Ok(c.length() > max2(4.0 * away, 10.0 * tol) && off(c, on) > 2.0 * off(c, other))
+    }
+
+    /// Refuses crossing curves `curves` that do not run once along each of the four ways out of a
+    /// near touch met on the traces. (At a touch, a node of the curves, one may be found twice:
+    /// from both sides of a seam through it, the same.)
+    ///
+    /// One branch run along twice, and the other left out, closes loops all the same: the
+    /// operation then keeps the wrong faces, and can give both bodies whole for what they share.
+    ///
+    /// # Errors
+    ///
+    /// [`IntersectFailure::WaysOutNotRunOnce`] for such curves; those of the evaluations.
+    pub(in crate::intersect) fn check_ways_out(
+        &self,
+        k: &Kernel,
+        curves: &[Curve],
+        types: &[TsectCurveType],
+    ) -> Result<()> {
+        let places = self.places.0.borrow();
+        for place in places.iter() {
+            if let Some([one, other]) = self.ways_out(k, place, curves, types)? {
+                let both = |wrong: fn(usize) -> bool| {
+                    let mut ways = one.iter().zip(&other);
+                    ways.any(|(a, b)| a.zip(*b).is_some_and(|(a, b)| wrong(a) && wrong(b)))
+                };
+                if both(|n| n == 0) || both(|n| n > 1) {
+                    return Err(SolidError::intersect(
+                        OP_WAYS,
+                        IntersectFailure::WaysOutNotRunOnce,
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// How many of the crossing curves run along each of the four ways out of `place`, at two
+    /// distances from it (a way on which one curve ends and the next begins at the one has a
+    /// single curve at the other); `None` for a way that leaves the domains there. `None` for a
+    /// place no two branches leave, or one the bodies are too small beside for the branches to be
+    /// told apart by the tolerance.
+    #[allow(clippy::type_complexity)] // four counts at two distances
+    fn ways_out(
+        &self,
+        k: &Kernel,
+        place: &Place,
+        curves: &[Curve],
+        types: &[TsectCurveType],
+    ) -> Result<Option<[[Option<usize>; 4]; 2]>> {
+        if place.touch || place.passing == Passing::Clear {
+            return Ok(None);
+        }
+        let s = [
+            self.surface(SrfIndex::First),
+            self.surface(SrfIndex::Second),
+        ];
+        let tol = self.this_approx_tol_3d;
+        let tracer = TangentTracer::new(s, self.uv_domains, tol, 1.0);
+        let Some(turn) = turn_at(k, &tracer, s, place.uvs)? else {
+            return Ok(None);
+        };
+        let x = [
+            place.uvs[0].x,
+            place.uvs[0].y,
+            place.uvs[1].x,
+            place.uvs[1].y,
+        ];
+        let Some([a, b]) = branch_lines(k, &tracer, &x)? else {
+            return Ok(None);
+        };
+        let apart = min2((a - b).length(), (a + b).length());
+        // a curve within the tolerance of both surfaces lies within a sixteenth of the way
+        // between the branches of its own
+        let near = max2(4.0 * turn.away, sqrt(16.0 * tol / (turn.steep * apart)));
+        let furthest = 1.5 * near * turn.bend;
+        if furthest.is_nan() || furthest >= FURTHEST_WAY {
+            return Ok(None);
+        }
+        let mut counts = [[None; 4]; 2];
+        for (row, out) in counts.iter_mut().zip([near, 1.5 * near]) {
+            let reach = 0.25 * out * apart;
+            for (count, way) in row.iter_mut().zip([a, -a, b, -b]) {
+                let mut inside = true;
+                for side in [-2.0 * reach, 2.0 * reach] {
+                    inside &= self.is_inside(k, &tracer, &x, way * out + turn.axis * side)?;
+                }
+                let Some(at) = self.along(k, &tracer, &x, way * out)?.filter(|_| inside) else {
+                    continue;
+                };
+                let mut run = 0;
+                for (curve, kind) in curves.iter().zip(types) {
+                    let crossing =
+                        matches!(kind, TsectCurveType::Crossing | TsectCurveType::NearTangent);
+                    if crossing && near_a_curve(k, at, core::slice::from_ref(curve), reach)? {
+                        run += 1;
+                    }
+                }
+                *count = Some(run);
+            }
+        }
+        Ok(Some(counts))
+    }
+
+    /// Whether `by` from the surfaces' parallel point `x` is within both domains.
+    fn is_inside(
+        &self,
+        k: &Kernel,
+        tracer: &TangentTracer<'_>,
+        x: &[f64; 4],
+        by: Vec3,
+    ) -> Result<bool> {
+        let Some([du1, dv1, du2, dv2]) = tracer.drop_dir(k, x, by)? else {
+            return Ok(false);
+        };
+        let [u1, v1, u2, v2] = *x;
+        let [one, two] = &self.uv_domains;
+        Ok(one.contains_point(Point2::new(u1 + du1, v1 + dv1), 0.0)
+            && two.contains_point(Point2::new(u2 + du2, v2 + dv2), 0.0))
     }
 
     /// The direction of travel, within a right angle of `came`, of the branch through the
