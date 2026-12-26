@@ -15030,6 +15030,23 @@ fn a_wall_between_two_of_the_files_seams_a_hair_apart_gets_a_seam_that_passes_th
     }
 }
 
+/// #35873: a wall between two that have their seams, read last. The seam of the wall above has cut the circle between them
+/// into two arcs, and this one's moves the vertex they share onto its line: the arcs end there too, on the same circle. Left
+/// where they were, their ends lay 0.4 to 1 millionth of a mm off it. A ball of radius 5 from its middle to height 3,
+/// 66 pi, and on it the rounded discs of radius 6 (edge 2) and 6 (edge 3), 2 and 3 high.
+#[test]
+fn arcs_end_where_the_seam_of_the_wall_read_last_moves_their_vertex() {
+    use std::f64::consts::PI;
+    let volume = PI * (66.0 + 32.0 + 8.0 * PI + 16.0 / 3.0 + 27.0 + 13.5 * PI + 18.0);
+    let walls = ["SPHERICAL_SURFACE('',#101,5.)", "TOROIDAL_SURFACE('',#121,4.,2.)", "TOROIDAL_SURFACE('',#121,3.,3.)"];
+    for order in [[0, 2, 1], [2, 0, 1]] {
+        for (start, off) in [(0.3, 6.7e-8), (1.1, -1.0e-7), (-2.5, 1.6e-7)] {
+            let rims = [(0.0, 5.0, start), (3.0, 4.0, start - 0.0446), (5.0, 6.0, start + off), (8.0, 3.0, start - 0.022)];
+            assert_passes_the_check(&turned_without_seams_in_order(&rims, &walls, &order), volume, &format!("{order:?}, {start}, {off}"));
+        }
+    }
+}
+
 /// #35873: circles that start further apart than the file's tolerance, but nearer than an edge can be short: a seam from
 /// one start cut a piece of 2 to 9 millionths of a mm off the other circle. They start at one angle instead, which leaves
 /// them the same circles. The shaft and rounded edge of the tests above.

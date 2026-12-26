@@ -4070,13 +4070,17 @@ impl Assembly<'_> {
         Ok(farthest)
     }
 
-    /// Vertex `v` moved to `on`. A whole circle that starts there starts at `on` instead ([`Self::start_circle_at`]). The
+    /// Vertex `v` moved to `on`. A whole circle that starts there starts at `on` instead ([`Self::start_circle_at`]),
+    /// and an arc that ends there ends beside it ([`Self::end_arc_at`]). The
     /// other edges ending at it keep their ends where they were: its tolerance covers each end's distance from where the
     /// vertex now is, as [`Self::new_edge`] covers a new one's.
     fn move_vertex(&mut self, v: u32, on: Vec3) -> R<()> {
         for e in 0..index(self.edges.len())? {
-            if self.edges.get(e as usize).is_some_and(|x| x.vertices == [v, v]) {
+            let Some(ends) = self.edges.get(e as usize).map(|x| x.vertices) else { continue };
+            if ends == [v, v] {
                 self.start_circle_at(e, on);
+            } else if ends.contains(&v) {
+                self.end_arc_at(e, v, on);
             }
         }
         let farthest = self.farthest_end(v, on)?;
@@ -4096,8 +4100,13 @@ impl Assembly<'_> {
 
     /// Edge `e` is a whole circle that no face's own pcurve follows, so it may start at any of its points.
     fn may_start_elsewhere(&self, e: u32) -> bool {
-        let whole = |x: &EdgeB| matches!(x.curve, BCurve::Circle { .. }) && (x.interval[1] - x.interval[0] - TAU).abs() <= 1e-9 && x.form.is_none();
-        self.edges.get(e as usize).is_some_and(whole)
+        let whole = |x: &EdgeB| (x.interval[1] - x.interval[0] - TAU).abs() <= 1e-9;
+        self.edges.get(e as usize).is_some_and(whole) && self.is_free_circle(e)
+    }
+
+    /// Edge `e` is a circle or an arc that no face's own pcurve follows, so its ends may be moved along it.
+    fn is_free_circle(&self, e: u32) -> bool {
+        self.edges.get(e as usize).is_some_and(|x| matches!(x.curve, BCurve::Circle { .. }) && x.form.is_none())
             && !self.faces.iter().filter_map(|f| f.given.as_ref()).any(|g| g.loops.iter().flatten().any(|u| u.0 == e))
     }
 
@@ -4114,6 +4123,27 @@ impl Assembly<'_> {
         // a turn that starts at its end starts at its start
         let start = if lo + by >= TAU { lo + by - TAU } else { lo + by };
         edge.interval = [start, start + (hi - lo)];
+    }
+
+    /// Edge `e`, an arc of a circle, ends beside `p` where it ended at vertex `v`, which goes there: the arc is still one of
+    /// that circle. Left where it was, its end would lie off the vertex by the move. The two arcs a wall's seam cuts a whole
+    /// circle into both end at its start, which the seam of the wall on the other side may move.
+    fn end_arc_at(&mut self, e: u32, v: u32, p: Vec3) {
+        if !self.is_free_circle(e) {
+            return;
+        }
+        let shortest = self.tol;
+        let Some(edge) = self.edges.get_mut(e as usize) else { return };
+        let BCurve::Circle { frame, radius } = &edge.curve else { return };
+        let out = p - Vec3::from(frame.origin);
+        let angle = det::atan2(out.dot(Vec3::from(frame.y_axis)), out.dot(Vec3::from(frame.x_axis)));
+        let to = |t: f64, at: u32| if at == v { t + wrap(angle - t) } else { t };
+        let ([lo, hi], [a, b]) = (edge.interval, edge.vertices);
+        let [lo, hi] = [to(lo, a), to(hi, b)];
+        // no arc is left too short to be an edge, or longer than its circle
+        if (hi - lo) * radius > shortest && hi - lo <= TAU {
+            edge.interval = [lo, hi];
+        }
     }
 
     /// The start vertices of the closed edges at the two ends of face `fi`, a whole wall round a cylinder, cone, sphere,
