@@ -1146,6 +1146,7 @@ mod weld_tests {
 
 // The helpers other modules' tests use: one file, also built by tests/integration.rs.
 #[path = "test_helpers.rs"]
+mod held_body_names;
 mod helpers;
 pub(crate) use helpers::*;
 
