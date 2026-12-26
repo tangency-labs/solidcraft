@@ -282,12 +282,44 @@ pub fn bounds_reach(origin: [f64; 3], min: [f64; 3], max: [f64; 3]) -> Option<f6
 /// [`directions_parallel`].
 pub const PARALLEL_ANGLE: f64 = 0.01 * std::f64::consts::PI / 180.0;
 
+/// How far (mm) a point may lie from a body of size `size` (mm) and still be on it: a billionth of
+/// that size, but at least a millionth of a millimetre. An app that asks what is at a point it has
+/// from the body itself, such as a corner or an edge's end, takes this as the distance to accept.
+#[must_use]
+pub fn on_body_tolerance(size: f64) -> f64 {
+    (size * 1e-9).max(1e-6)
+}
+
 /// Whether the directions `a` and `b` run parallel, either way along, within `angle` radians: the
 /// cosine of the angle between them ([`direction_cosine`]) against the cosine of `angle`. A
 /// direction of no length, or one with numbers that are not finite, is parallel to nothing.
 #[must_use]
 pub fn directions_parallel(a: [f64; 3], b: [f64; 3], angle: f64) -> bool {
     direction_cosine(a, b).is_some_and(|c| c.abs() >= crate::det::cos(angle))
+}
+
+/// The angle in degrees, from 0 to 90, between two lines along `a` and `b`, whichever way along each
+/// is given, and so between two planes by their normals: the arctangent of the sine over the
+/// cosine, exact for tiny angles. `None` for a direction of no length or with numbers that are not
+/// finite.
+#[must_use]
+pub fn lines_angle_deg(a: [f64; 3], b: [f64; 3]) -> Option<f64> {
+    let (sine, cosine) = lines_sine_cosine(a, b)?;
+    Some(crate::det::atan2(sine, cosine).to_degrees())
+}
+
+/// The angle in degrees, from 0 to 90, between a line along `line` and a plane with normal `normal`:
+/// 0 for a line in the plane, 90 for one square to it. As [`lines_angle_deg`] otherwise.
+#[must_use]
+pub fn line_plane_angle_deg(line: [f64; 3], normal: [f64; 3]) -> Option<f64> {
+    let (sine, cosine) = lines_sine_cosine(line, normal)?;
+    Some(crate::det::atan2(cosine, sine).to_degrees())
+}
+
+/// The sine and the cosine of the angle from 0 to 90 degrees between lines along `a` and `b`.
+fn lines_sine_cosine(a: [f64; 3], b: [f64; 3]) -> Option<(f64, f64)> {
+    let (a, b) = (directed_unit(a)?, directed_unit(b)?);
+    Some((vector::length(vector::cross(a, b)), vector::dot(a, b).abs()))
 }
 
 /// The map with axes' images `x`, `y`, `z` that keeps `fixed` where it is.
@@ -585,6 +617,54 @@ pub fn similarity_preimage(c: f64, s: f64, shift: Vec2, p: Vec2) -> Vec2 {
 mod tests {
     use super::*;
 
+    /// (1, 0, 0) and (cos 30°, sin 30°, 0) are 30° apart, also with either turned round or longer. A
+    /// line along the one is 60° from the plane whose normal is the other. A millionth of a degree
+    /// from the X axis reads a millionth of a degree, where an arc cosine would lose it.
+    #[test]
+    fn lines_and_planes_are_at_an_angle_of_0_to_90_degrees_whichever_way_they_are_given() {
+        let near =
+            |angle: Option<f64>, wanted: f64| angle.is_some_and(|a| (a - wanted).abs() < 1e-12);
+        let at = |deg: f64| {
+            [
+                crate::det::cos(deg.to_radians()),
+                crate::det::sin(deg.to_radians()),
+                0.0,
+            ]
+        };
+        for b in [at(30.0), at(210.0), at(30.0).map(|v| v * 1e3)] {
+            assert!(near(lines_angle_deg([1.0, 0.0, 0.0], b), 30.0), "{b:?}");
+            assert!(
+                near(line_plane_angle_deg([-1.0, 0.0, 0.0], b), 60.0),
+                "{b:?}"
+            );
+        }
+        assert!(near(
+            lines_angle_deg([1.0, 0.0, 0.0], [0.0, 0.0, -2.0]),
+            90.0
+        ));
+        assert!(near(
+            line_plane_angle_deg([1.0, 0.0, 0.0], [0.0, 0.0, -2.0]),
+            0.0
+        ));
+        let tiny = lines_angle_deg([1.0, 0.0, 0.0], at(1e-6)).unwrap();
+        assert!((tiny - 1e-6).abs() < 1e-15, "{tiny}");
+        assert_eq!(lines_angle_deg([0.0; 3], [1.0, 0.0, 0.0]), None);
+        assert_eq!(
+            line_plane_angle_deg([1.0, 0.0, 0.0], [f64::NAN, 0.0, 0.0]),
+            None
+        );
+    }
+
+    /// A billionth of 1000 mm is the least distance, a millionth of a millimetre: up to that size it
+    /// stays there, also for a body with no size to tell, and above it grows with the body.
+    #[test]
+    fn a_point_is_on_a_body_within_a_billionth_of_its_size() {
+        for size in [0.0, 90.0, 1e3, f64::NAN] {
+            assert!((on_body_tolerance(size) - 1e-6).abs() < 1e-18, "{size}");
+        }
+        assert!((on_body_tolerance(5e3) - 5e-6).abs() < 1e-18);
+    }
+
     /// A quarter turn about Z sends X to Y, so the factor 2 of X acts along Y: (1, 3, 5) about
     /// (1, 1, 0) goes to (1, 1 + 2·2, 5). Turned by a, the direction u = (cos a, sin a, 0) is
     /// doubled and the one square to it stays.
@@ -612,6 +692,271 @@ mod tests {
             [1.0 - s, 1.0 + c, 4.0]
         ));
         assert!((linear_determinant(&m) - 2.0).abs() < 1e-12);
+    }
+
+    // The angle matches may miss by in these tests: 0.001 mm over 100 mm.
+    const LEAN: f64 = 1e-5;
+
+    /// Imported faces are square or parallel only to the digits their file has. That noise turns
+    /// no part and refuses no match (review of #37748).
+    #[test]
+    fn rigid_matches_take_a_noisy_direction_for_the_one_it_is_meant_as() {
+        use crate::rigid_match::{Reference::*, fit};
+        let (origin, z) = ([0.; 3], [0., 0., 1.]);
+        let near = |p: Matrix, from, to| {
+            let off = vector::length(vector::sub(apply_point(&p, from), to));
+            assert!(off < 1e-4, "{off}");
+        };
+        let axis = (Line(origin, z), Line([30., 0., 0.], z));
+        for lean in [0., 5e-10, 2e-9, 1e-8, 1e-7, 1e-6] {
+            let (a, b) = ([lean, 0., 1.], [0., lean, 1.]);
+            for (from, to) in [(a, z), (z, b), (a, b)] {
+                let seat = (Plane(origin, from), Plane([30., 0., 6.], to));
+                let p = fit(&[axis, seat], 1e-7, LEAN).expect("a hair off square still seats");
+                assert_eq!((p.slides, p.turns), (0, 1), "{lean}");
+                near(p.matrix, [10., 0., 0.], [40., 0., 6.]);
+                // Two bores with such axes still fix the turn between them, and leave the slide.
+                let second = (Line([17., 0., 5.], from), Line([30., 17., 5.], to));
+                let p = fit(&[axis, second], 1e-7, LEAN).expect("two bores fit");
+                assert_eq!((p.slides, p.turns), (1, 0), "{lean}");
+                near(p.matrix, [17., 0., 0.], [30., 17., 0.]);
+            }
+        }
+        // A lean that is no noise is still a conflict, and a clear one still sets the turn.
+        let seat = |from, to| [axis, (Plane(origin, from), Plane([30., 0., 6.], to))];
+        assert!(fit(&seat([1e-4, 0., 1.], z), 1e-7, LEAN).is_none());
+        let p = fit(&seat([0.1, 0., 1.], [0., 0.1, 1.]), 1e-7, LEAN).unwrap();
+        assert_eq!(p.turns, 0);
+        near(p.matrix, [10., 0., 0.], [30., 10., 6.]);
+    }
+
+    /// Unit directions a tiny angle `t` apart have a cross product of length `t`, which is too
+    /// short for `rotation` to take as an axis (review of #37748). The turn by `t` that carries
+    /// (t, 0, 1) to Z runs from Z towards -X, so X rises by `t`: the point 1000 along it ends
+    /// 1000 t above the seat. The turn back lowers it by as much. Onto -Z it is the turn by
+    /// pi - t about +Y, which takes X to -X and lowers it by `t`.
+    #[test]
+    fn rigid_matches_turn_by_a_lean_far_below_the_shortest_axis() {
+        use crate::rigid_match::{Reference::Plane, fit};
+        let (origin, up, down) = ([0.; 3], [0., 0., 1.], [0., 0., -1.]);
+        for t in [1e-14, 1e-13, 9e-13] {
+            let lean = [t, 0., 1.];
+            for (from, to, x, rise) in [
+                (lean, up, 1000., 1000. * t),
+                (up, lean, 1000., -1000. * t),
+                (lean, down, -1000., -1000. * t),
+            ] {
+                let seat = (Plane(origin, from), Plane([0., 0., 6.], to));
+                let p = fit(&[seat], 1e-7, LEAN).expect("a tiny lean still seats");
+                assert_eq!((p.slides, p.turns), (2, 1), "{from:?} to {to:?}");
+                let end = apply_point(&p.matrix, [1000., 0., 0.]);
+                assert!((end[0] - x).abs() < 1e-9 && end[1].abs() < 1e-9, "{end:?}");
+                assert!((end[2] - 6. - rise).abs() < 2e-12, "{end:?}, not {rise} up");
+            }
+        }
+    }
+
+    #[test]
+    fn rigid_matches_retain_axis_roll_and_height_and_refuse_incompatible_pairs() {
+        use crate::rigid_match::{Reference::*, fit};
+        let (x, y, z) = ([1., 0., 0.], [0., 1., 0.], [0., 0., 1.]);
+        let origin = [0.; 3];
+        let axis = (Line(origin, z), Line([30., 0., 6.], z));
+        let flat = (Plane(x, x), Plane([30., 1., 0.], y));
+        let seat = (Plane(origin, z), Plane([0., 0., 6.], z));
+        let p = fit(&[axis], 1e-7, LEAN).unwrap();
+        assert_eq!((p.slides, p.turns), (1, 1));
+        assert_eq!(apply_point(&p.matrix, origin), [30., 0., 0.]);
+        let p = fit(&[axis, flat, seat], 1e-7, LEAN).unwrap();
+        assert_eq!((p.slides, p.turns), (0, 0));
+        assert_eq!(apply_point(&p.matrix, x), [30., 1., 6.]);
+        let wrong = (Point(origin), Point([40., 0., 6.]));
+        assert!(fit(&[axis, flat, seat, wrong], 1e-7, LEAN).is_none());
+        assert!(fit(&[seat, axis, flat, seat], 1e-7, LEAN).is_some());
+        assert!(fit(&[axis, (seat.0, seat.1.reversed())], 1e-7, LEAN).is_none());
+        assert!(fit(&[(Point(origin), Line(x, z))], 1e-7, LEAN).is_none());
+        assert!(fit(&[(Point(origin), Point([f64::NAN; 3]))], 1e-7, LEAN).is_none());
+        assert!(fit(&[(Line(x, origin), Line(y, z))], 1e-7, LEAN).is_none());
+    }
+
+    #[test]
+    fn rigid_matches_use_the_long_baseline_in_every_pick_order() {
+        use crate::rigid_match::{Reference::Point, fit};
+        let turn = rotation([0.; 3], [0., 0., 1.], 0.2).unwrap();
+        let m = then(&turn, &translation_of([30.; 3])).unwrap();
+        let points = [[0.; 3], [5e-7, 0., 0.], [0., 200., 0.]];
+        let [a, b, c] = points.map(|p| (Point(p), Point(apply_point(&m, p))));
+        for order in [
+            [a, b, c],
+            [a, c, b],
+            [b, a, c],
+            [b, c, a],
+            [c, a, b],
+            [c, b, a],
+        ] {
+            let pose = fit(&order, 1e-7, LEAN).expect("all orders of the same three points fit");
+            assert_eq!(pose.turns, 0);
+            for p in points {
+                assert!(
+                    vector::length(vector::sub(
+                        apply_point(&pose.matrix, p),
+                        apply_point(&m, p)
+                    )) <= 1e-7
+                );
+            }
+        }
+    }
+
+    /// Normals a hair apart are one direction (review of #37748). Planes 1e-10 rad and 1e-6 mm
+    /// apart do meet, 1e-6 / 1e-10 = 10 000 mm away, but the part does not slide there: the second
+    /// pair fits where the first one put the part and takes no slide, or it is a conflict.
+    #[test]
+    fn rigid_matches_distinguish_tilted_planes_from_parallel_planes() {
+        use crate::rigid_match::{Reference::Plane, fit};
+        let (o, z) = ([0.; 3], [0., 0., 1.]);
+        let base = (Plane(o, z), Plane(o, z));
+        // The part's face through `from` onto the face through `to`, both with the normal (t, 0, 1).
+        let fitted = |t: f64, from, to| {
+            let n = [t, 0., 1.];
+            fit(&[base, (Plane(from, n), Plane(to, n))], 1e-7, LEAN)
+        };
+        for t in [0., 1e-10, 1e-8, 1e-6] {
+            // Picks 50 mm apart along X are 50 t apart square to the planes. A lean of t explains
+            // up to 2 t (50 + 50) = 200 t: over the distance of the pick from the first one, and
+            // over the distance from it to its target.
+            let p = fitted(t, [50., 0., 0.], o).expect("the pair fits where the part is");
+            assert_eq!((p.slides, p.turns), (2, 1), "{t}");
+            assert_eq!(apply_point(&p.matrix, o), o, "{t}");
+            // A real gap stays a conflict: 1e-6 mm at one place, and 0.001 mm between picks 100 mm
+            // apart, where the lean explains 2 t (100 + 100) = 400 t, at most 0.0004 mm.
+            assert!(fitted(t, o, [0., 0., 1e-6]).is_none(), "{t}");
+            assert!(fitted(t, o, [100., 0., 1e-3]).is_none(), "{t}");
+        }
+        // 0.01 rad is no noise. The target plane 0.01 x + z = 1 meets z = 0 at x = 100, so the
+        // part slides 100 mm along X and keeps the slide along Y alone. Two directions fix the turn.
+        let p = fitted(0.01, o, [0., 0., 1.]).expect("sliding along X satisfies both planes");
+        assert_eq!((p.slides, p.turns), (1, 0));
+        let end = apply_point(&p.matrix, o);
+        assert!(
+            vector::length(vector::sub(end, [100., 0., 0.])) < 1e-9,
+            "{end:?}"
+        );
+    }
+
+    /// A third direction that follows from two earlier ones but for noise fixes no slide either
+    /// (review of #37748). All three do meet, with 1e-10 rad and 1e-6 mm as far as 10 000 mm away.
+    /// The part stays: the third pair fits there, or it is a conflict.
+    #[test]
+    fn rigid_matches_do_not_slide_by_the_noise_in_a_third_direction() {
+        use crate::rigid_match::{Reference::*, fit};
+        let (o, x, z) = ([0.; 3], [1., 0., 0.], [0., 0., 1.]);
+        let flat = |n| (Plane(o, n), Plane(o, n));
+        let half = 0.75_f64.sqrt();
+        for t in [0., 1e-10, 1e-8, 1e-6] {
+            // The two first pairs, the third at a point, how far apart its picks are along the
+            // direction that stays free, and a gap.
+            let cases = [
+                // A second side, and an axis along the edge of the seat and the side.
+                (
+                    [flat(z), flat(x)],
+                    Plane(o, [1., t, 0.]),
+                    [0., 50., 0.],
+                    [1e-6, 0., 0.],
+                ),
+                (
+                    [flat(z), flat(x)],
+                    Line(o, [t, 1., 0.]),
+                    [0., 50., 0.],
+                    [1e-6, 0., 0.],
+                ),
+                // Three sides of a hexagon: the third normal is the second less the first.
+                (
+                    [flat(x), flat([0.5, half, 0.])],
+                    Plane(o, [-0.5, half, t]),
+                    [0., 0., 50.],
+                    [-1e-6, 0., 0.],
+                ),
+                // An axis in a seat (matched twice) whose normal is 0.01 rad off one of the two
+                // normals square to the axis. Only 0.01 of that one is left, with t of noise in it.
+                (
+                    [flat([0., 1., 0.01]), flat([0., 1., 0.01])],
+                    Line(o, [1., t, 0.]),
+                    [50., 0., 0.],
+                    [0., 1e-6, 0.],
+                ),
+            ];
+            for (i, ([a, b], third, apart, gap)) in cases.into_iter().enumerate() {
+                let at = |p| match third {
+                    Point(_) => Point(p),
+                    Line(_, d) => Line(p, d),
+                    Plane(_, n) => Plane(p, n),
+                };
+                // The picks stand 50 t off, and the lean of t explains up to 2 t (50 + 50).
+                let p = fit(&[a, b, (at(apart), third)], 1e-7, LEAN).expect("it fits in place");
+                assert_eq!((p.slides, p.turns), (1, 0), "{i}, {t}");
+                let end = apply_point(&p.matrix, o);
+                assert!(vector::length(end) < 1e-9, "{i}, {t}: {end:?}");
+                // At one place the lean explains nothing.
+                assert!(
+                    fit(&[a, b, (third, at(gap))], 1e-7, LEAN).is_none(),
+                    "{i}, {t}"
+                );
+            }
+            // An axis, then a seat square to it but for t. The seat keeps its own normal: with the
+            // axis's direction in its place, picks 50 mm apart would leave the part 50 t off.
+            let bore = (Line(o, [t, 0., 1.]), Line(o, [t, 0., 1.]));
+            let seat = (Plane([50., 0., 0.], z), Plane(o, z));
+            let p = fit(&[bore, seat], 1e-7, LEAN).expect("the axis and the seat fit");
+            assert_eq!((p.slides, p.turns), (0, 1), "{t}");
+            let end = apply_point(&p.matrix, o);
+            assert!(vector::length(end) < 1e-9, "{t}: {end:?}");
+        }
+        // 0.01 rad is no noise. The plane x + 0.01 y = 1 meets x = 0 at y = 100.
+        let tilted = (Plane(o, [1., 0.01, 0.]), Plane(x, [1., 0.01, 0.]));
+        let p = fit(&[flat(z), flat(x), tilted], 1e-7, LEAN).expect("the three planes meet");
+        assert_eq!((p.slides, p.turns), (0, 0));
+        let end = apply_point(&p.matrix, o);
+        assert!(
+            vector::length(vector::sub(end, [0., 100., 0.])) < 1e-9,
+            "{end:?}"
+        );
+    }
+
+    #[test]
+    fn rigid_matches_infer_roll_from_distinct_points_and_parallel_lines() {
+        use crate::rigid_match::{Reference::*, fit};
+        let (x, y, z) = ([1., 0., 0.], [0., 1., 0.], [0., 0., 1.]);
+        let origin = [0.; 3];
+        for pairs in [
+            vec![
+                (Point(origin), Point(origin)),
+                (Point(x), Point(y)),
+                (Point(z), Point(z)),
+            ],
+            vec![(Point(x), Point(y)), (Line(origin, z), Line(origin, z))],
+            vec![(Line(origin, z), Line(origin, z)), (Line(x, z), Line(y, z))],
+        ] {
+            let p = fit(&pairs, 1e-7, LEAN).unwrap();
+            assert_eq!(p.turns, 0);
+            assert_eq!(apply_point(&p.matrix, x), y);
+            assert_eq!(apply_point(&p.matrix, z), z);
+        }
+        let p = fit(
+            &[(Point(origin), Point(x)), (Point(x), Point(origin))],
+            1e-7,
+            LEAN,
+        )
+        .unwrap();
+        assert_eq!((p.slides, p.turns), (0, 1));
+        assert!(vector::length(apply_point(&p.matrix, x)) < 1e-12);
+        assert!(
+            fit(
+                &[(Point(origin), Point(x)), (Point(x), Point(x))],
+                1e-7,
+                LEAN
+            )
+            .is_none()
+        );
     }
 
     #[test]

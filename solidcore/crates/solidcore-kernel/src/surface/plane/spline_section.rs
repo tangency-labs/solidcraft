@@ -705,8 +705,7 @@ impl Wall {
         dips_between(
             k,
             &self.generator,
-            &self.heights,
-            plane,
+            (&self.heights, plane),
             &ends,
             self.along,
             self.tolerance,
@@ -769,8 +768,7 @@ const DIP_READINGS: u32 = 16;
 fn dips_between(
     k: &Kernel,
     generator: &Curve,
-    heights: &HeightProfile,
-    plane: &Plane,
+    (heights, plane): (&HeightProfile, &Plane),
     ends: &[f64],
     along: Point3,
     tolerance: f64,
@@ -1111,11 +1109,12 @@ mod tests {
             false,
         ));
         let along = Point3::new(0.0, 7.0, 0.0);
+        // the line is 2 over this plane, so halfway to it is at -1
+        let under = Plane::from_normal(Point3::new(0.0, 0.0, -2.0), Vec3::Z);
         let dips = dips_between(
             &Kernel::default(),
             &line,
-            &profile,
-            &Plane::from_normal(Point3::new(0.0, 0.0, 0.0), Vec3::Z),
+            (&profile, &under),
             &[0.0, 0.5, 1.0],
             along,
             1e-6,
@@ -1125,6 +1124,7 @@ mod tests {
         for (dip, at) in dips.iter().zip([0.5 - far / 6.0, 0.5 + far / 6.0]) {
             assert!((dip.at[0] - at).abs() <= 1.0 / 64.0, "{dip:?} against {at}");
             assert_eq!(dip.at[1], 7.0);
+            assert_eq!(dip.middle, [dip.at[0], 7.0, -1.0]);
             assert!((dip.tolerances * 1e-6 - far / 36.0).abs() < 2e-3, "{dip:?}");
         }
         assert_eq!(dips.len(), 2);
