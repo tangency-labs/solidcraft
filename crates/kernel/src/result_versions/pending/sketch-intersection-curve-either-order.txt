@@ -1,0 +1,1 @@
+sketch: Intersection Curve covers the same lines whichever side is picked first: the parts where the first side ends inside a face of the second, which were refused or left out, are curves after the others; a line both sides have an edge on is still left out (#37151)
