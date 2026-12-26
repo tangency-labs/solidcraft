@@ -1,0 +1,1 @@
+sketch: a linked offset curve between opposite edges follows the picked side instead of keeping its last geometry (#38846)
