@@ -1,0 +1,1 @@
+blend: a chamfer of several edges in one step, some of them beside a round face, has the size asked on each where that fits, or is refused (#41202)

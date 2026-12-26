@@ -9,10 +9,11 @@
 
 use solidcore::blend::run_out::{beside_a_round_face, plan_sized_chamfer_cut, SizedChamferCut};
 use solidcore::surface::procedural_blend::chamfer::ChamferSize;
+use solidcore::topology::edge;
 
 use super::{
-    blend_expect, blend_pieces, done, first_faces, run_out_mark, without_run_out_marks, Along,
-    Prism,
+    blend_expect, blend_pieces, done, each_once, first_faces, run_out_mark, without_run_out_marks,
+    Along, Prism,
 };
 use crate::body::{Body, Contract, Expect};
 use crate::boolean::boolean;
@@ -35,21 +36,31 @@ pub(super) struct Asked<'a> {
     pub(super) contract: Contract,
 }
 
-/// A copy of the body, how often the body had been opened to change when it was taken, and the cut
+/// A copy of the body, how often the body had been opened to change when it was taken, and the cuts
 /// planned on it.
 struct Planned {
     snapshot: Body,
     seen: u64,
-    cut: SizedChamferCut,
+    /// By edge asked: a cut for each that is this construction's.
+    cuts: Vec<SizedChamferCut>,
+    /// Whether every edge asked has one and no two meet at a vertex, so that the cuts are the whole
+    /// chamfer.
+    whole: bool,
     expect: Expect,
 }
 
+/// Why a chamfer of several edges is refused that would come out at another size.
+const NOT_TOGETHER: &str = "the chamfers of these edges do not come out at the size asked when they are made together: make them smaller, or chamfer the edges one at a time";
+
 /// The chamfer `asked` as `executives` build it on the body they are given, or cut at its size:
 /// before them where they have no offsets for it, and after them where they refuse it or their
-/// chamfer lies elsewhere.
+/// chamfer lies elsewhere. The chamfers of several edges are cut one after the other, where nothing
+/// one takes is another's; where they are not, a chamfer of theirs that lies elsewhere is refused
+/// (solidcraft#41202).
 ///
 /// # Errors
-/// Those of `executives`; a cancel, a spent budget or a change of the body meanwhile as it comes.
+/// Those of `executives`; [`Error::Unsupported`] for chamfers that lie elsewhere; a cancel, a spent
+/// budget or a change of the body meanwhile as it comes.
 pub(super) fn at_the_size_asked(
     asked: Asked<'_>,
     executives: impl Fn(&Body, Option<&crate::Order>) -> Result<()>,
@@ -57,25 +68,39 @@ pub(super) fn at_the_size_asked(
     let Some(planned) = or_none(planned(asked))? else {
         return executives(asked.body, asked.order);
     };
-    let seen = planned.seen;
-    if !planned.cut.held {
-        return match cut_to_size(planned, asked.contract)? {
-            Some(out) => install(asked.body, &out, seen),
-            None => executives(asked.body, asked.order),
-        };
+    let (seen, together) = (planned.seen, asked.edges.len() > 1);
+    let held = planned.cuts.iter().all(|cut| cut.held);
+    if !held {
+        if let Some(out) = cut_to_size(&planned, asked.contract)? {
+            return install(asked.body, &out, seen);
+        }
+        if !together {
+            return executives(asked.body, asked.order);
+        }
     }
-    // on a copy, so that one result is installed, once, on the body the cut was planned on
+    // on a copy, so that one result is installed, once, on the body the cuts were planned on
     let (made, order, now) = copied(asked)?;
     if now != seen {
         return Err(Error::ChangedMeanwhile);
     }
+    let cut = || {
+        if held {
+            cut_to_size(&planned, asked.contract)
+        } else {
+            Ok(None)
+        }
+    };
     match executives(&made, order.as_ref()) {
         Ok(()) => {
             // the executives' chamfer stands wherever it cannot be read again
             let (noted, code) = (note(), code_now());
-            let read = elsewhere(&made, &planned.cut).map(|other| other.then_some(()));
+            let read = elsewhere(&made, &planned.cuts).map(|other| other.then_some(()));
             let out = if or_none(read)?.is_some() {
-                cut_to_size(planned, asked.contract)?
+                let out = cut()?;
+                if together && out.is_none() {
+                    return Err(Error::Unsupported(NOT_TOGETHER));
+                }
+                out
             } else {
                 note_back(noted);
                 code_back(code);
@@ -89,7 +114,7 @@ pub(super) fn at_the_size_asked(
             | Error::ChangedMeanwhile
             | Error::Argument),
         ) => Err(e),
-        Err(refused) => match cut_to_size(planned, asked.contract)? {
+        Err(refused) => match cut()? {
             Some(out) => install(asked.body, &out, seen),
             None => Err(refused),
         },
@@ -117,21 +142,22 @@ fn copied(asked: Asked<'_>) -> Result<(Body, Option<crate::Order>, u64)> {
     }
 }
 
-/// The cut of the chamfer `asked`, planned on a copy of the body; `None` where it is not that
-/// construction's ([`plan_sized_chamfer_cut`]).
+/// The cuts of the chamfer `asked`, planned on a copy of the body; `None` where none of its edges is
+/// that construction's ([`plan_sized_chamfer_cut`]).
 fn planned(asked: Asked<'_>) -> Result<Option<Planned>> {
-    let &[edge] = asked.edges else {
-        return Ok(None);
-    };
     // a cheap read first, so a chamfer between flat faces costs no copy
     let candidate = read_body("chamfer_at_size", asked.body, |_, b| {
         let list = asked
             .order
             .map_or_else(|| b.edge_list(), |o| o.edges.as_slice());
-        match list.get(edge) {
-            Some(&e) if b.edge_list().contains(&e) => beside_a_round_face(b, e),
-            _ => Ok(false),
+        for &edge in asked.edges {
+            if let Some(&e) = list.get(edge) {
+                if b.edge_list().contains(&e) && beside_a_round_face(b, e)? {
+                    return Ok(true);
+                }
+            }
         }
+        Ok(false)
     })?;
     if !candidate {
         return Ok(None);
@@ -141,48 +167,77 @@ fn planned(asked: Asked<'_>) -> Result<Option<Planned>> {
         let list = order
             .as_ref()
             .map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
-        let Some(&e) = list.get(edge) else {
+        // (edges the executives refuse as input are theirs to refuse)
+        let Ok(edges) = each_once(&list, asked.edges) else {
             return Ok(Ok(None));
         };
-        let Some(faces) = first_faces(k, b, order.as_ref(), &[e], asked.along)? else {
+        let Some(faces) = first_faces(k, b, order.as_ref(), &edges, asked.along)? else {
             return Ok(Ok(None));
         };
-        let &[first] = faces.as_slice() else {
+        let mut cuts = Vec::new();
+        let mut ends = Vec::new();
+        for (&e, &first) in edges.iter().zip(&faces) {
+            cuts.extend(plan_sized_chamfer_cut(k, b, e, first, asked.size)?);
+            ends.extend(edge::start_vertex(b, e)?);
+            ends.extend(edge::end_vertex(b, e)?);
+        }
+        if cuts.is_empty() {
             return Ok(Ok(None));
-        };
-        let Some(cut) = plan_sized_chamfer_cut(k, b, e, first, asked.size)? else {
-            return Ok(Ok(None));
-        };
+        }
+        let apart = ends
+            .iter()
+            .enumerate()
+            .all(|(i, v)| !ends.iter().skip(i + 1).any(|other| other == v));
+        let whole = cuts.len() == edges.len() && apart;
         let expect = blend_expect(k, b, asked.contract)?;
-        Ok(Ok::<_, Error>(Some((cut, expect))))
+        Ok(Ok::<_, Error>(Some((cuts, whole, expect))))
     })??;
-    Ok(laid_out.map(|(cut, expect)| Planned {
+    Ok(laid_out.map(|(cuts, whole, expect)| Planned {
         snapshot,
         seen,
-        cut,
+        cuts,
+        whole,
         expect,
     }))
 }
 
-/// Whether the chamfer on `made` is not the one asked: none of the points across that one's face
-/// is on the body.
-fn elsewhere(made: &Body, cut: &SizedChamferCut) -> Result<bool> {
-    for p in cut.on_chamfer {
-        if made.classify_point([p.x, p.y, p.z])? == PointClass::OnBoundary {
-            return Ok(false);
+/// Whether a chamfer on `made` is not the one asked, by its cut: none of the points of that one's
+/// face, all along its edge, is on the body.
+fn elsewhere(made: &Body, cuts: &[SizedChamferCut]) -> Result<bool> {
+    'each: for cut in cuts {
+        for p in cut.on_chamfer() {
+            if made.classify_point([p.x, p.y, p.z])? == PointClass::OnBoundary {
+                continue 'each;
+            }
         }
+        return Ok(true);
     }
-    Ok(true)
+    Ok(false)
 }
 
-/// [`cut_from`]'s result on the body `planned` was planned on; `None` where the cut is not made.
+/// The body `planned` was planned on with each of its cuts made ([`cut_from`]); `None` where they are
+/// not the whole chamfer, or one is not made.
 ///
 /// # Errors
 /// A cancel and a spent budget.
-fn cut_to_size(planned: Planned, contract: Contract) -> Result<Option<Body>> {
+fn cut_to_size(planned: &Planned, contract: Contract) -> Result<Option<Body>> {
+    if !planned.whole {
+        return Ok(None);
+    }
     let (noted, code) = (note(), code_now());
     let made = solidcore::attempts::run_opt("ops.chamfer_sides.cut_to_size", || {
-        cut_from(planned.snapshot, &planned.cut, planned.expect, contract)
+        let mut part = planned.snapshot.copy()?;
+        for cut in &planned.cuts {
+            // (a piece that another chamfer has cut into is bounded by it too, and not taken)
+            let Some(out) = cut_from(part, cut)? else {
+                return Ok(None);
+            };
+            part = out;
+        }
+        with_body("chamfer_at_size", &part, |k, b| {
+            done(k, b, planned.expect, contract)
+        })??;
+        Ok(Some(part))
     });
     let out = or_none(made)?;
     if out.is_none() {
@@ -209,13 +264,8 @@ fn install(body: &Body, made: &Body, seen: u64) -> Result<()> {
 /// than one part; and where an end of the chamfer is not on the part (a wall too short for it).
 ///
 /// # Errors
-/// The kernel's errors from the prism, the booleans and the pieces; the contract's refusals.
-fn cut_from(
-    part: Body,
-    cut: &SizedChamferCut,
-    expect: Expect,
-    contract: Contract,
-) -> Result<Option<Body>> {
+/// The kernel's errors from the prism, the booleans and the pieces.
+fn cut_from(part: Body, cut: &SizedChamferCut) -> Result<Option<Body>> {
     let solids = part.solid_count()?;
     let run = &cut.run;
     for p in run.backs {
@@ -252,13 +302,7 @@ fn cut_from(
     if out.solid_count()? != solids {
         return Ok(None);
     }
-    with_body("chamfer_at_size", &out, |k, b| {
-        if let Err(e) = done(k, b, expect, contract)? {
-            return Ok(Err(e));
-        }
-        without_run_out_marks(b)?;
-        Ok(Ok(()))
-    })??;
+    with_body("chamfer_at_size", &out, |_, b| without_run_out_marks(b))?;
     Ok(Some(out))
 }
 
@@ -301,7 +345,7 @@ mod tests {
         let plan = planned(asked)
             .unwrap()
             .expect("a chamfer beside a round face");
-        assert!(plan.cut.held, "the executives are asked first");
+        assert!(plan.cuts[0].held, "the executives are asked first");
         let before = part.edits_now();
         // (executives that build nothing: their chamfer is read as elsewhere, and the cut made)
         let made = at_the_size_asked(asked, |_, _| {
@@ -314,6 +358,34 @@ mod tests {
             Ok(()),
             "with no edit it is cut"
         );
+    }
+
+    /// Chamfers that meet at a corner are not cut one after the other: where the executives' lie
+    /// elsewhere the chamfer is refused, and the body left alone. Each of two edges that meet
+    /// nowhere is cut at its size.
+    #[test]
+    fn chamfers_that_meet_and_come_out_at_another_size_are_refused() {
+        let (part, edge) = shaft();
+        let pick = |at: [f64; 3]| crate::pick::edges(&part, &[at], 1e-6).unwrap().unwrap()[0];
+        let (across, far) = (pick([0.0, 0.0, 0.0]), pick([-1.953_047_618_5, 0.0, 2.5]));
+        let (meeting, clear) = ([edge, across], [edge, far]);
+        let asked = |edges| Asked {
+            body: &part,
+            order: None,
+            edges,
+            along: Along::Facing([0.0, 1.0, 0.0]),
+            size: side_size(0.359, ChamferSecond::Distance(0.4)),
+            contract: Contract::Closed,
+        };
+        let before = part.edits_now();
+        assert_eq!(
+            at_the_size_asked(asked(&meeting), |_, _| Ok(())),
+            Err(Error::Unsupported(super::NOT_TOGETHER))
+        );
+        assert_eq!(part.edits_now(), before, "left alone");
+        let volume = part.volume(1e-9).unwrap();
+        assert_eq!(at_the_size_asked(asked(&clear), |_, _| Ok(())), Ok(()));
+        assert!(part.volume(1e-9).unwrap() < volume - 0.5);
     }
 
     /// An angle outside 0 to 180 degrees is refused before anything is cut. 8.281822894658362

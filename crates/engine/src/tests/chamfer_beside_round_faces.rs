@@ -43,6 +43,56 @@ fn a_chamfer_beside_a_flat_on_a_shaft_is_built_at_the_size_asked() {
     }
 }
 
+/// #41202: both edges of a flat in one chamfer, which came out up to ten times too large with no
+/// message. Each is the chamfer of one edge
+/// ([`a_chamfer_beside_a_flat_on_a_shaft_is_built_at_the_size_asked`]), and the two are clear of
+/// each other. The first distance is on the flat, or on the shaft with the edges picked the other way
+/// round.
+#[test]
+fn both_edges_of_a_flat_in_one_chamfer_are_built_at_the_size_asked() {
+    for (r, c, first, second) in [(2.97f64, 1.83f64, 0.41f64, 1.77f64), (9.35, 3.28, 0.639, 7.601), (15.09, -3.18, 0.629, 9.404)] {
+        let x = (r * r - c * c).sqrt();
+        let one = |flat: f64, round: f64| {
+            let between = (c / r).det_acos() - (round / (2.0 * r)).det_asin();
+            flat * round * between.det_sin() / 2.0 + sliver(r, round)
+        };
+        for (sides, want) in [([x, -x], one(first, second)), ([-x, x], one(second, first))] {
+            let mut s = Session::default();
+            run(&mut s, "solid.cylinder", json!({"base": [0, c, 0], "axis": [0, 0, 1], "radius": r, "height": 10, "operation": "new"}));
+            run(&mut s, "solid.box", json!({"corner": [-25, 0, -1], "length": 50, "width": 25, "height": 12, "operation": "cut"}));
+            let before = volume(&mut s);
+            let edges = sides.map(|x| [x, 0.0, 5.0]);
+            run(&mut s, "solid.chamfer", json!({"edges": edges, "distance": first, "distance2": second}));
+            let cut = before - volume(&mut s);
+            assert!((cut - 20.0 * want).abs() < 1e-4, "{r}, {c}, {sides:?}: {cut} against {}", 20.0 * want);
+        }
+    }
+}
+
+/// #41202: the four edges of two flats across a shaft from each other, in one chamfer.
+#[test]
+fn the_edges_of_two_flats_in_one_chamfer_are_built_at_the_size_asked() {
+    let (r, first, second) = (4.85f64, 0.19f64, 1.661f64);
+    let flats = [3.95f64, -1.2f64];
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": r, "height": 10, "operation": "new"}));
+    run(&mut s, "solid.box", json!({"corner": [-25, flats[0], -1], "length": 50, "width": 25, "height": 12, "operation": "cut"}));
+    run(&mut s, "solid.box", json!({"corner": [-25, flats[1] - 25.0, -1], "length": 50, "width": 25, "height": 12, "operation": "cut"}));
+    let before = volume(&mut s);
+    let x = flats.map(|y| (r * r - y * y).sqrt());
+    let edges = [[x[0], flats[0], 5.0], [-x[0], flats[0], 5.0], [-x[1], flats[1], 5.0], [x[1], flats[1], 5.0]];
+    run(&mut s, "solid.chamfer", json!({"edges": edges, "distance": first, "distance2": second}));
+    let cut = before - volume(&mut s);
+    let want: f64 = flats
+        .iter()
+        .map(|y| {
+            let between = (-y.abs() / r).det_acos() - (second / (2.0 * r)).det_asin();
+            20.0 * (first * second * between.det_sin() / 2.0 + sliver(r, second))
+        })
+        .sum();
+    assert!((cut - want).abs() < 1e-4, "{cut} against {want}");
+}
+
 /// A step after such a chamfer finds it again when the part is built anew: a round of 0.2 on the
 /// chamfer's edge on the flat, with the shaft made longer and the chamfer wider after it. The round
 /// takes off, over the whole length, what lies between its arc and the corner of the two flats.
@@ -210,4 +260,71 @@ fn a_chamfer_that_ends_at_a_cross_hole_is_built_past_where_the_hole_breaks_out()
     let upright =
         |low: bool| (0..body.vertex_count()).filter_map(|v| body.vertex_point(v)).any(|v| (v.x - x).det_hypot(v.y - y) < 1e-4 && (v.z < 3.6) == low);
     assert!(!upright(true) && upright(false), "the edge under the hole is gone, the one over it stays");
+}
+
+/// #41202: a side edge and an end edge of a flat in one chamfer on a shaft so short that the end's
+/// chamfer reaches past the middle of the side edge. The side's chamfer is there on the rest of the
+/// edge, so it is no chamfer of another size: the part is what the two chamfers leave, each made alone.
+#[test]
+fn a_chamfer_of_a_short_flat_whose_ends_reach_past_its_middle_is_built() {
+    let (side, end) = (json!([-1.9053870997778897, 3.16, 0.585]), json!([0, 3.16, 1.17]));
+    let part = |s: &mut Session, name: &str, edges: Value| {
+        run(
+            s,
+            "solid.cylinder",
+            json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 3.69, "height": 1.17, "operation": "new", "body_name": name}),
+        );
+        let flat = json!({"corner": [-25, 3.16, -1], "length": 50, "width": 25, "height": 3.17, "operation": "cut", "targets": [name]});
+        run(s, "solid.box", flat);
+        run(s, "solid.chamfer", json!({"edges": edges, "distance": 0.61, "distance2": 1.046}));
+    };
+    let mut both = Session::default();
+    part(&mut both, "A", json!([side, end]));
+    let mut alone = Session::default();
+    part(&mut alone, "A", json!([side]));
+    run(&mut alone, "solid.move", json!({"bodies": ["A"], "translate": [100, 0, 0]}));
+    part(&mut alone, "B", json!([end]));
+    run(&mut alone, "solid.move", json!({"bodies": ["A"], "translate": [-100, 0, 0]}));
+    run(&mut alone, "solid.combine", json!({"target": "A", "tools": ["B"], "operation": "intersect"}));
+    let (got, want) = (volume(&mut both), volume(&mut alone));
+    assert!((got - want).abs() < 1e-6 && (want - 46.984695).abs() < 1e-5, "{got} against {want}");
+}
+
+/// #41202: `chamfer-both-edges-of-a-flat-0.73.0.sc`, saved by SolidCraft 0.73.0: a shaft of radius 5.25 and length
+/// 6.254 with a flat 3.177 beyond its middle, both edges of the flat chamfered 0.685 by 3.391 in one step. 0.73.0 took
+/// off 292.3 mm³, by hand it is 21.8. The design opens as saved, the note says that it came out differently, and Undo
+/// shows the chamfers at the size asked.
+#[test]
+fn both_chamfers_of_a_flat_saved_too_large_by_0_73_0_open_as_saved_and_say_so() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-both-edges-of-a-flat-0.73.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("P came out differently"), "{said}");
+    assert!((volume(&mut s) - 173.531833).abs() < 1e-4, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    let (r, c, h, first, second) = (5.25f64, -3.177f64, 6.254f64, 0.685f64, 3.391f64);
+    let part = h * (r * r * (c / r).det_acos() - c * (r * r - c * c).sqrt());
+    let between = (c / r).det_acos() - (second / (2.0 * r)).det_asin();
+    let cut = 2.0 * h * (first * second * between.det_sin() / 2.0 + sliver(r, second));
+    let got = volume(&mut s);
+    assert!((got - (part - cut)).abs() < 1e-4, "{got} against {}", part - cut);
+}
+
+/// #41202: `chamfer-flat-edges-and-end-0.73.0.sc`, saved by SolidCraft 0.73.0: both edges of a flat and the edge at its
+/// end in one chamfer, which took off 213 mm³ of a shaft of 343 mm³. Such a chamfer is refused now. The design opens as
+/// saved, the note says that the chamfer can't be rebuilt, and Undo shows the shaft without it.
+#[test]
+fn chamfers_saved_too_large_by_0_73_0_that_are_refused_now_open_as_saved_and_say_so() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-flat-edges-and-end-0.73.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Ch can't be rebuilt") && said.contains("do not come out at the size asked"), "{said}");
+    assert!((volume(&mut s) - 129.58883).abs() < 1e-4, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    let (r, c, h) = (5.523f64, -0.988f64, 5.831f64);
+    let part = h * (r * r * (c / r).det_acos() - c * (r * r - c * c).sqrt());
+    let got = volume(&mut s);
+    assert!((got - part).abs() < 1e-4, "{got} against {part}");
 }
