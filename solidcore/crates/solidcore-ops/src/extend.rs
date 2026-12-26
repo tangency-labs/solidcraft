@@ -62,7 +62,10 @@ use solidcore::surface::reach::curves_on_sides;
 use solidcore::surface::side::BoxSide;
 use solidcore::surface::surface::Surface;
 use solidcore::topology::brep::p1 as brep_p1;
-use solidcore::topology::brep::sheet::{merged_faces, one_surface, sheet_of, sheet_on, Pieces};
+use solidcore::topology::brep::p3 as brep_p3;
+use solidcore::topology::brep::sheet::{
+    merged_faces, one_surface, preserve_side_splits, sheet_of, sheet_on, Pieces,
+};
 use solidcore::topology::brep::side_extend::extended_side;
 use solidcore::topology::brep::trim_extend::corner::corner_distances;
 use solidcore::topology::brep::trim_extend::curved::{
@@ -449,6 +452,35 @@ pub fn extend_sheet_measured(
     how: Continuation,
     measure: Measure,
 ) -> Result<(Body, Option<ExtendNote>)> {
+    extend_sheet_with_splits(sheet, order, edge, distance, how, measure, false)
+}
+
+/// [`extend_sheet_measured`] preserving interior split vertices along ungrown sides of a
+/// whole-box face (`preserve_side_splits`), for a caller growing one face taken from a
+/// multi-face sheet whose edge count or neighbour sewing relies on those splits (#34349).
+///
+/// # Errors
+/// Those of [`extend_sheet_measured`].
+pub fn extend_sheet_keeping_splits(
+    sheet: &Body,
+    order: &Order,
+    edge: usize,
+    distance: f64,
+    how: Continuation,
+    measure: Measure,
+) -> Result<(Body, Option<ExtendNote>)> {
+    extend_sheet_with_splits(sheet, order, edge, distance, how, measure, true)
+}
+
+fn extend_sheet_with_splits(
+    sheet: &Body,
+    order: &Order,
+    edge: usize,
+    distance: f64,
+    how: Continuation,
+    measure: Measure,
+    keep_side_splits: bool,
+) -> Result<(Body, Option<ExtendNote>)> {
     if !(distance.is_finite() && distance > 0.0) {
         return Err(Error::Argument);
     }
@@ -464,7 +496,9 @@ pub fn extend_sheet_measured(
         let faces = brep_p1::faces(b, None)?;
         match faces.as_slice() {
             [] => return Ok(Err(Error::Unsupported("a sheet with no faces"))),
-            [f] => return one_face(k, b, *f, picked, how, distance, measure),
+            [f] => {
+                return one_face(k, b, *f, picked, how, distance, measure, keep_side_splits);
+            }
             _ => {}
         }
         if let Some(pieces) = one_surface(k, b)? {
@@ -489,6 +523,7 @@ fn plain(b: Brep) -> (Brep, Option<ExtendNote>) {
 }
 
 /// [`extend_sheet`] on a sheet of one face `f`, the distance met where `measure` says.
+#[allow(clippy::too_many_arguments)]
 fn one_face(
     k: &mut Kernel,
     b: &Brep,
@@ -497,6 +532,7 @@ fn one_face(
     how: Continuity,
     distance: f64,
     measure: Measure,
+    keep_side_splits: bool,
 ) -> solidcore::Result<Result<(Brep, Option<ExtendNote>)>> {
     let Some(surf) = face_p2::surface(b, f)?.cloned() else {
         return Ok(Err(Error::Unsupported("a face with no surface")));
@@ -521,9 +557,32 @@ fn one_face(
             Err(e) => return Ok(Err(e)),
         };
         if measure == Measure::AtMiddle || surf.distance_is_uniform(k, grow, how)? {
-            return Ok(surface_grown(k, b, f, &surf, &dom, grow, how, distance)?.map(plain));
+            return Ok(surface_grown(
+                k,
+                b,
+                f,
+                &surf,
+                &dom,
+                grow,
+                picked,
+                how,
+                distance,
+                keep_side_splits,
+            )?
+            .map(plain));
         }
-        return all_along(k, b, f, &surf, &dom, grow, picked, how, distance);
+        return all_along(
+            k,
+            b,
+            f,
+            &surf,
+            &dom,
+            grow,
+            picked,
+            how,
+            distance,
+            keep_side_splits,
+        );
     }
     // a face on a surface that goes on past its trims (a plane) grows the surface as any face
     // does when it is the surface's whole box (the plane widened); otherwise, or where that is
@@ -532,9 +591,18 @@ fn one_face(
     if let Ok(grow) = whole_box_side(k, b, f, &surf, &dom, holed, picked)? {
         // a distance below the side's resolution is the answer whatever the route: there is no
         // extension that short (the trim's route would only refuse it otherwise)
-        if let r @ (Ok(_) | Err(Error::NoEffect)) =
-            surface_grown(k, b, f, &surf, &dom, grow, how, distance)?
-        {
+        if let r @ (Ok(_) | Err(Error::NoEffect)) = surface_grown(
+            k,
+            b,
+            f,
+            &surf,
+            &dom,
+            grow,
+            picked,
+            how,
+            distance,
+            keep_side_splits,
+        )? {
             return Ok(r.map(plain));
         }
     }
@@ -564,6 +632,7 @@ fn all_along(
     picked: EdgeId,
     how: Continuity,
     distance: f64,
+    keep_side_splits: bool,
 ) -> solidcore::Result<Result<(Brep, Option<ExtendNote>)>> {
     // The offset route is tried first and the box route kept where it does not build: a case
     // that built on main (measured at the middle) must still build. Which route builds is not
@@ -582,7 +651,19 @@ fn all_along(
         _ => None,
     };
     let note = Some(ExtendNote::MiddleOnly { uniform_up_to, why });
-    Ok(surface_grown(k, b, f, surf, dom, grow, how, distance)?.map(|r| (r, note)))
+    Ok(surface_grown(
+        k,
+        b,
+        f,
+        surf,
+        dom,
+        grow,
+        picked,
+        how,
+        distance,
+        keep_side_splits,
+    )?
+    .map(|r| (r, note)))
 }
 
 /// [`one_face`] on a plane face by its trim ([`extend_trim`]): the edge, on its outer loop,
@@ -701,8 +782,10 @@ fn surface_grown(
     surf: &Surface,
     dom: &Extent2d,
     grow: BoxSide,
+    picked: EdgeId,
     how: Continuity,
     distance: f64,
+    keep_side_splits: bool,
 ) -> solidcore::Result<Result<Brep>> {
     let edges = face_p4::edges(b, f, None, false, None)?;
     let on = near(b);
@@ -726,6 +809,16 @@ fn surface_grown(
         on,
     };
     carry_sides(k, &was, &mut r, (&grown_eval, &grown_dom, &made), mapped)?;
+    let (mut r, nf) = if keep_side_splits {
+        let grown_to = BoxSide::ALL
+            .into_iter()
+            .zip(mapped)
+            .find_map(|(from, to)| (from == grow).then_some(to))
+            .unwrap_or(grow);
+        apply_side_splits_or_keep(k, b, f, picked, r, nf, grown_to)?
+    } else {
+        (r, nf)
+    };
     // the new face faces the way the old one did
     if let (Some(was), Some(now)) = (upward(b, f)?, upward(&r, nf)?) {
         if was != now {
@@ -733,6 +826,47 @@ fn surface_grown(
         }
     }
     finish(k, r, Expect::FACES)
+}
+
+/// Best-effort side-split preservation on a copy of `r`: runs `preserve_side_splits` and copies
+/// edge attributes on a copied sheet, returning the split copy only when every step succeeds.
+/// Propagates cancellation and fuel exhaustion; on any other error (or when no splits apply)
+/// keeps `main`'s unsplit `(r, nf)` so nothing that extended on `main` can newly fail (#34349).
+fn apply_side_splits_or_keep(
+    k: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
+    picked: EdgeId,
+    r: Brep,
+    nf: FaceId,
+    grown_to: BoxSide,
+) -> solidcore::Result<(Brep, FaceId)> {
+    let attempt: solidcore::Result<Option<(Brep, FaceId)>> = (|| {
+        let (mut trial, map) = brep_p3::brep_copy_mapped(k, &r)?;
+        let Some(trial_nf) = brep_p1::faces(&trial, None)?.into_iter().find(|&cf| {
+            map.get_at(Some(EntityRef::Face(cf))).ok().flatten() == Some(EntityRef::Face(nf))
+        }) else {
+            return Ok(None);
+        };
+        let splits = preserve_side_splits(k, b, f, picked, &mut trial, trial_nf, grown_to)?;
+        if splits.is_empty() {
+            return Ok(None);
+        }
+        for (new_edge, old_edge) in splits {
+            copy_attributes(
+                b,
+                EntityRef::Edge(old_edge),
+                &mut trial,
+                EntityRef::Edge(new_edge),
+            )?;
+        }
+        Ok(Some((trial, trial_nf)))
+    })();
+    match attempt {
+        Ok(Some(split)) => Ok(split),
+        Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => Err(e),
+        Ok(None) | Err(_) => Ok((r, nf)),
+    }
 }
 
 /// [`extend_sheet`] on a sheet whose faces are the pieces of one surface (`pieces`).
@@ -835,7 +969,16 @@ fn merged_extended(
         Some(&(_, Some(now))) => now,
     };
     // a plane: one route whatever the measure
-    one_face(k, &merged.brep, *f, edge, how, distance, Measure::AllAlong)
+    one_face(
+        k,
+        &merged.brep,
+        *f,
+        edge,
+        how,
+        distance,
+        Measure::AllAlong,
+        false,
+    )
 }
 
 /// [`extend_sheet`] on any other sheet of `faces`: one side across a curved face and the plane
@@ -1504,5 +1647,103 @@ mod tests {
                 .err(),
             Some(Error::Argument)
         );
+    }
+
+    /// When `preserve_side_splits` encounters a non-cancel error (here a picked edge id that does
+    /// not exist in `orig`), `apply_side_splits_or_keep` keeps `main`'s unsplit 3-edge sheet
+    /// instead of failing the extend (#34349), while succeeding with the split 4-edge sheet when
+    /// valid.
+    #[test]
+    fn apply_side_splits_falls_back_to_unsplit_sheet_on_error() {
+        use solidcore::geom::axis2_placement::Axis2Placement;
+        use solidcore::math::{Point3, Vec3};
+        use solidcore::surface::cone::Cone;
+        use solidcore::topology::brep::p3::with_kernel_callbacks;
+        use solidcore::topology::brep::p9::make_vertex_split_edge;
+
+        let mut k = Kernel::default();
+        let pl = Axis2Placement::new(Point3::new(0.0, 0.0, 0.0), Vec3::X, Vec3::Y);
+        let cyl = Cone::create_canonical(&k, &pl, 5.0, 5.0, 10.0, false, false).unwrap();
+        let (mut orig, orig_f) = sheet_on(&mut k, Surface::from(cyl), 1e-6).unwrap();
+        assert_eq!(orig.edge_list().len(), 3);
+
+        // Split the top rim at (-5, 0, 10) so `orig` has 4 edges.
+        let top_edge = orig
+            .edge_list()
+            .iter()
+            .copied()
+            .find(|&e| {
+                solidcore::query::edge::closest_point(&k, &orig, e, Point3::new(0.0, 5.0, 10.0))
+                    .ok()
+                    .flatten()
+                    .is_some_and(|c| c.distance < 1e-4)
+            })
+            .unwrap();
+        let bot_edge = orig
+            .edge_list()
+            .iter()
+            .copied()
+            .find(|&e| {
+                solidcore::query::edge::closest_point(&k, &orig, e, Point3::new(0.0, 5.0, 0.0))
+                    .ok()
+                    .flatten()
+                    .is_some_and(|c| c.distance < 1e-4)
+            })
+            .unwrap();
+        let hit = solidcore::query::edge::closest_point(
+            &k,
+            &orig,
+            top_edge,
+            Point3::new(-5.0, 0.0, 10.0),
+        )
+        .unwrap()
+        .unwrap();
+        orig.set_editing_enabled(true);
+        let split = with_kernel_callbacks(&mut k, &mut orig, |k, b, env| {
+            make_vertex_split_edge(k, b, top_edge, hit.parameter, env, &|e, _| {
+                solidcore::topology::loopuse::notify_ref(EntityRef::Edge(e))
+            })
+        })
+        .unwrap();
+        assert!(split.split);
+        orig.set_editing_enabled(false);
+        orig.refresh_cached_topology();
+        assert_eq!(orig.edge_list().len(), 4);
+
+        let pl_ext = Axis2Placement::new(Point3::new(0.0, 0.0, -1.0), Vec3::X, Vec3::Y);
+        let cyl_ext = Cone::create_canonical(&k, &pl_ext, 5.0, 5.0, 11.0, false, false).unwrap();
+        let (grown, grown_f) = sheet_on(&mut k, Surface::from(cyl_ext), 1e-6).unwrap();
+        assert_eq!(grown.edge_list().len(), 3);
+
+        // Build a 12-edge box to obtain an EdgeId guaranteed to be missing from `orig` (4 edges).
+        let box_body = crate::body::make_box([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
+        let missing_edge = *box_body.lock().edge_list().last().unwrap();
+        assert!(orig.edge(missing_edge).is_err());
+
+        // Forced error in `preserve_side_splits` falls back cleanly to `main`'s 3-edge sheet.
+        let (kept, _) = apply_side_splits_or_keep(
+            &mut k,
+            &orig,
+            orig_f,
+            missing_edge,
+            grown,
+            grown_f,
+            BoxSide::VMin,
+        )
+        .unwrap();
+        assert_eq!(kept.edge_list().len(), 3);
+
+        // With the valid picked edge, the split 4-edge sheet is returned.
+        let (split, _) = apply_side_splits_or_keep(
+            &mut k,
+            &orig,
+            orig_f,
+            bot_edge,
+            kept,
+            grown_f,
+            BoxSide::VMin,
+        )
+        .unwrap();
+        assert_eq!(split.edge_list().len(), 4);
     }
 }
