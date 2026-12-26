@@ -1018,7 +1018,7 @@ fn whole(x: &Body) -> Body {
 }
 
 /// How near a surface ends on the other: a millionth of its size.
-fn touch_of(x: &Body) -> f64 {
+pub(crate) fn touch_of(x: &Body) -> f64 {
     x.size() * 1e-6 + 1e-9
 }
 
@@ -1104,7 +1104,7 @@ struct Boundary {
 }
 
 fn boundary(x: &Body) -> Result<Boundary> {
-    let record = crate::native::brep_record(x)?;
+    let record = crate::native::shared_brep_record(x)?;
     let mut b = Boundary { edges: Vec::new(), ids: Vec::new(), ends: Vec::new(), joins: Vec::new(), seams: Vec::new(), seam_faces: Vec::new() };
     for (k, e) in record.edges.iter().enumerate() {
         if e.uses.is_empty() {
