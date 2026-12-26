@@ -301,6 +301,13 @@ pub struct OffsetExecutive {
     /// (`covered_recess`), found before any face is offset and rebuilt once every edge is
     /// mated.
     pub(super) covered_recesses: Vec<super::covered_recess::CoveredRecess>,
+    /// Not upstream (solidcraft#29693): the recesses a local operation's move leaves behind
+    /// (`left_recess`), found before any face is offset and rebuilt once every edge is mated.
+    pub(super) left_recesses: Vec<super::left_recess::LeftRecess>,
+    /// Not upstream (solidcraft#29693): whether such a recess is looked for, and whether one was
+    /// found ([`Self::closed_a_recess`]).
+    pub(super) close_recesses: bool,
+    pub(super) closed_a_recess: bool,
     /// Not upstream: the faces of a local operation that move to surfaces of their own
     /// (the others keep theirs), for their neighbours' reach
     /// ([`super::reach::local_extension_reach`]).
@@ -363,10 +370,16 @@ pub struct OffsetExecutive {
     /// the merged inset is checked for edges left unjoined (`merge::leaves_doubled_edge`).
     pub(super) rebuilt_with_seam: bool,
     /// Not upstream (solidcraft#37404): `resolve_crossing_loops` cut the outer loop of a face
-    /// with inner loops where it crosses itself. Such a body was refused or lost its hollow
+    /// with inner loops where it crosses itself, or all its loops where one of them does
+    /// (solidcraft#34146). Such a body was refused or lost its hollow
     /// before, so the merged inset is checked for lost pockets under its openings too
     /// (`cavity::points_under_openings`).
     pub(super) outer_loop_cut: bool,
+    /// Not upstream (solidcraft#38155): `resolve_crossing_loops` rebuilt a face of several loops
+    /// beside its uncut seam. Only crossings of two loops are cut there, so a loop of it that
+    /// crosses itself stays as it is, and the cavity is tried for a lost pocket
+    /// (`cavity::solid_where_hollow`).
+    pub(super) rebuilt_beside_seam: bool,
     /// Genuine endpoints beyond a periodic chart seam, resolved before gap closure.
     pub(super) periodic_boundary_ends: Vec<super::periodic_boundary::BoundaryEnd>,
     /// Not in the fork (solidcore#3329): each wall carried on past a region of a face its
@@ -430,6 +443,121 @@ pub struct OffsetExecutive {
     crossing_witness_steps: usize,
 }
 
+/// Not upstream (#38786): the side wall of a flat face's spline edge, exact: the edge moved
+/// straight along the face's normal. `None`, and the wall is ruled between the two edges, where
+/// - the edge is no spline with a joint inside it (a knot of multiplicity its degree, where one
+///   span's piece ends and the next begins), or a rational one (an arc's);
+/// - its face is not flat;
+/// - the offset edge is not the edge moved (it is cut shorter, or carried on where the face
+///   beside it bends away);
+/// - the two run at one pace: the ruled wall is straight then, and its knots are those of both.
+///   A round beside a joint can need them.
+///
+/// Ruled between edges of two paces, the wall can turn at a joint that the edge passes smoothly,
+/// and a chamfer or round along it is refused there.
+fn wall_square_to_a_flat_face(
+    k: &Kernel,
+    original_brep: &Brep,
+    original: EdgeuseId,
+    offset_brep: &Brep,
+    offset: EdgeuseId,
+    within: f64,
+) -> Result<Option<Surface>> {
+    use crate::geom::axis2_placement::Axis2Placement;
+    use crate::nurbs::b_spline_surface::p1::BSplineSurface;
+    use crate::offset::construction::mitres::edges::closest_param_on_curve;
+    let Some(face) = eu::face(original_brep, original)? else {
+        return Ok(None);
+    };
+    let Some(SurfaceKind::Plane(plane)) = face::surface(original_brep, face)?.map(Surface::kind)
+    else {
+        return Ok(None);
+    };
+    let (Some(from), Some(to)) = (
+        eu::edge(original_brep, original)?,
+        eu::edge(offset_brep, offset)?,
+    ) else {
+        return Ok(None);
+    };
+    let Some(mut rail) = edge::create_trimmed_nurbs_curve(k, original_brep, from)? else {
+        return Ok(None);
+    };
+    if !matches!(rail.kind(), CurveKind::BSpline(_)) || rail.is_rational()? {
+        return Ok(None);
+    }
+    let degree = rail.degree()?;
+    let span = rail.natural_interval();
+    let (knots, multiplicities) = rail.knots(k, None)?;
+    let jointed = knots
+        .iter()
+        .zip(&multiplicities)
+        .any(|(&t, &m)| m >= degree && t > span.min() && t < span.max());
+    if degree < 2 || !jointed {
+        return Ok(None);
+    }
+    let Some(moved) = edge::curve(offset_brep, to)? else {
+        return Ok(None);
+    };
+    let run = edge::interval(offset_brep, to)?;
+    let normal = plane.position().z_axis().unitize()?;
+    let starts = [
+        rail.evaluate_point(k, span.min())?,
+        rail.evaluate_point(k, span.max())?,
+    ];
+    let ends = [
+        moved.evaluate_point(k, run.min())?,
+        moved.evaluate_point(k, run.max())?,
+    ];
+    let [s0, s1] = starts;
+    let [e0, e1] = ends;
+    let along = normal * (e0 - s0).dot(normal);
+    let tol = edge::tolerance(original_brep, from)?
+        .max(edge::tolerance(offset_brep, to)?)
+        .max(within);
+    // the ruled wall pairs the two curves' starts, and so does this one
+    if e0.distance(s0 + along) > tol || e1.distance(s1 + along) > tol {
+        return Ok(None);
+    }
+    let mut shift = Axis2Placement::IDENTITY;
+    shift.translate(along);
+    let mut top = rail.clone();
+    top.transform(k, &shift, None)?;
+    // between the ends: the middle of every span of either lies on the other
+    let (own, _) = moved.knots(k, Some(&run))?;
+    let mut one_pace = true;
+    for (curve, over, at, on) in [
+        (&top, span, &knots, (moved, run)),
+        (moved, run, &own, (&top, span)),
+    ] {
+        for pair in at.windows(2) {
+            let [a, b] = pair else { continue };
+            let t = 0.5 * (a + b);
+            if t <= over.min() || t >= over.max() {
+                continue;
+            }
+            k.check_cancelled(OP)?;
+            let p = curve.evaluate_point(k, t)?;
+            if one_pace {
+                let beside =
+                    on.0.evaluate_point(k, on.1.evaluate((t - over.min()) / over.length()))?;
+                one_pace = p.distance(beside) <= EFF_ZERO * (1.0 + p.max_dimension());
+            }
+            if closest_param_on_curve(k, on.0, on.1, p, tol)?.2 > tol {
+                return Ok(None);
+            }
+        }
+    }
+    if one_pace {
+        return Ok(None);
+    }
+    let (CurveKind::BSpline(rail), CurveKind::BSpline(top)) = (rail.kind_mut(), top.kind_mut())
+    else {
+        return Ok(None);
+    };
+    BSplineSurface::create_ruled_surface(rail, top, SurfParamType::U)
+        .map(|wall| Some(Surface::from(wall)))
+}
+
 impl OffsetExecutive {
     /// Constructs a geometry-parameter snapshot with the creator's default angular
     /// tolerance, `2.0 * PI / 180.0` radians. Other executive settings use upstream defaults.
@@ -489,6 +617,9 @@ impl OffsetExecutive {
             faceuse_extension_reaches: BTreeMap::new(),
             edge_bounds: super::reach::EdgeBounds::default(),
             covered_recesses: Vec::new(),
+            left_recesses: Vec::new(),
+            close_recesses: true,
+            closed_a_recess: false,
             moved_faces: Vec::new(),
             carries_round: super::reach::Rounds::default(),
             reads_tori: false,
@@ -507,6 +638,7 @@ impl OffsetExecutive {
             inverted_faces: BTreeSet::new(),
             rebuilt_with_seam: false,
             outer_loop_cut: false,
+            rebuilt_beside_seam: false,
             periodic_boundary_ends: Vec::new(),
             wall_extensions: Vec::new(),
             walls_cut_through: Vec::new(),
@@ -638,6 +770,19 @@ impl OffsetExecutive {
     /// Sets `m_bExtendConvexEdges`.
     pub fn set_extend_convex_edges(&mut self, value: bool) {
         self.extend_convex_edges = value;
+    }
+
+    /// (not upstream, solidcraft#29693) Whether a recess that the move leaves behind is closed into
+    /// a window of the side beside it (the default); without it the move is refused at the
+    /// recess's corners.
+    pub(crate) fn set_close_recesses(&mut self, value: bool) {
+        self.close_recesses = value;
+    }
+
+    /// (not upstream, solidcraft#29693) Whether the last offset found a recess to close
+    /// ([`Self::set_close_recesses`]), however it ended.
+    pub(crate) fn closed_a_recess(&self) -> bool {
+        self.closed_a_recess
     }
 
     /// Sets `m_bMergeResults`.
@@ -1115,6 +1260,8 @@ impl OffsetExecutive {
         self.faceuse_extension_reaches.clear();
         self.edge_bounds.clear();
         self.covered_recesses.clear();
+        self.left_recesses.clear();
+        self.closed_a_recess = false;
         self.crossing_edgeuses.clear();
         self.periodic_boundary_ends.clear();
         self.mated_edgeuses.clear();
@@ -2068,19 +2215,34 @@ impl OffsetExecutive {
         let Some(offset) = self.offset_edgeuse(original) else {
             return Ok(());
         };
+        let within = self.approximation_tol_3d;
         let offset_brep = present(self.offset_brep.as_mut(), NO_OFFSET)?;
-        // cpp:2812: ruled blend (0) between the original edge use and its offset edge use
-        // (in the offset B-rep), curves in the same direction (1), no blend options
-        let new_surface = crate::topology::brep::p1::create_edge_edge_blend(
+        let exact = match wall_square_to_a_flat_face(
             kernel,
-            0,
             original_brep,
-            Some(original),
-            Some(offset_brep),
-            Some(offset),
-            1,
-            None,
-        )?;
+            original,
+            offset_brep,
+            offset,
+            within,
+        ) {
+            Err(e) if !e.is_cancelled() => None,
+            exact => exact?,
+        };
+        let new_surface = match exact {
+            Some(exact) => exact,
+            // cpp:2812: ruled blend (0) between the original edge use and its offset edge
+            // use (in the offset B-rep), curves in the same direction (1), no blend options
+            None => crate::topology::brep::p1::create_edge_edge_blend(
+                kernel,
+                0,
+                original_brep,
+                Some(original),
+                Some(offset_brep),
+                Some(offset),
+                1,
+                None,
+            )?,
+        };
         // cpp:2819: m_pOffsetBrep->CreateFaceFromSurface(pNewSurface, natural domain)
         let domain = new_surface.natural_uv_domain_with_nurb(kernel)?;
         let new_face = match notifications {

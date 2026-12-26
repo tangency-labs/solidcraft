@@ -700,10 +700,10 @@ impl FileAction {
             // While a spline is being placed, Undo takes its last point back first, as Ctrl+Z does.
             Self::Undo => {
                 if !crate::tools::undo_spline_point(app) {
-                    drop(app.run("edit.undo", json!({})));
+                    app.undo_or_redo("edit.undo");
                 }
             }
-            Self::Redo => drop(app.run("edit.redo", json!({}))),
+            Self::Redo => app.undo_or_redo("edit.redo"),
             Self::SaveJson => save_as_with_extension(app, "json"),
             Self::Revert => crate::documents::revert(app),
             Self::VerifySignature => {
@@ -1129,7 +1129,7 @@ pub fn save(app: &mut SolveApp) {
         }
         return;
     }
-    if crate::browser::needs_capture(app, crate::browser::SAVE) {
+    if crate::browser::asks_capture(app, crate::browser::SAVE) {
         app.tree.capture_prompt = Some(crate::browser::SAVE.into());
         return;
     }
@@ -1223,7 +1223,7 @@ pub(crate) fn save_as_named(app: &mut SolveApp, name: &str, extension: &str) {
     }
     // The Capture Position question first, as Save asks it: the file can't hold a move not
     // captured yet (#9736).
-    if crate::browser::needs_capture(app, crate::browser::SAVE) {
+    if crate::browser::asks_capture(app, crate::browser::SAVE) {
         app.tree.capture_prompt = Some(crate::browser::save_as_question(name, extension));
         return;
     }
@@ -1256,7 +1256,7 @@ pub(crate) fn download_design(app: &mut SolveApp) {
         app.set_status(tr!(app, "forms.prototype.finish_before_save").to_owned(), true);
         return;
     }
-    if crate::browser::needs_capture(app, crate::browser::SAVE) {
+    if crate::browser::asks_capture(app, crate::browser::SAVE) {
         app.tree.capture_prompt = Some(crate::browser::DOWNLOAD.into());
         return;
     }
@@ -1416,8 +1416,15 @@ fn takes_visible_only(name: &str) -> bool {
 
 /// The status line after an export: where the file went, with the bodies the exporter skipped and
 /// the first warning its writer gave. Each warning is kept in Messages, so what the file leaves out
-/// stays readable after the chip fades.
+/// stays readable after the chip fades. For an export of the design shown.
 pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value, visible_only: bool) {
+    let has_pmi = app.session.doc.annotations.has_pmi();
+    exported_design(app, path, result, visible_only, has_pmi);
+}
+
+/// [`exported`] for a design that may not be the one shown any more; `has_pmi`: it has GD&T or
+/// dimensions, so a STEP file without them says so.
+pub(crate) fn exported_design(app: &mut SolveApp, path: &str, result: &Value, visible_only: bool, has_pmi: bool) {
     use crate::i18n::LocaleNames as _;
 
     let listed = |key: &str| -> Vec<String> {
@@ -1450,7 +1457,7 @@ pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value, visible_o
         line.push_str(" · ");
         line.push_str(&tr!(language, "ui.exported_pmi", datums = &datums, tolerances = &tolerances, dimensions = &dimensions));
         say_pmi_left_out(app, language, pmi.get("not_written"), &mut line, "ui.pmi_not_written");
-    } else if solidcraft_engine::io::is_step_path(path) && app.session.doc.annotations.has_pmi() {
+    } else if solidcraft_engine::io::is_step_path(path) && has_pmi {
         // Written without it: say so, so nobody sends the file on thinking it is there.
         line.push_str(" · ");
         line.push_str(tr!(language, "ui.exported_without_pmi"));
@@ -3647,10 +3654,11 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     }
     crate::sketch3d::follow_view(app);
     crate::sketch3d::tab_shortcut(app, ctx);
-    // Insert Design's options panel and configuration picker, and an open Search commands box,
-    // handle Escape before clean view.
+    // Insert Design's options panel and configuration picker, an open Search commands box, and the
+    // card of an export that quitting waits for (`cad_ui`) handle Escape before clean view.
     if crate::view_windows::is_clean(app)
         && !app.ui.palette_open
+        && !(app.quit_waits_for_export() && app.file_load.card_shown)
         && app.insert_design_options.is_none()
         && !matches!(app.dialog.as_ref().map(|dialog| &dialog.kind), Some(crate::dialogs::Kind::InsertDesign(_)))
         && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
@@ -3778,7 +3786,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
             let key = crate::keymap::key_name(press.key, press.raw);
             let commands = crate::keymap::commands_for(app, &key);
             if let Some(id) = ["edit.undo", "edit.redo"].into_iter().find(|id| commands.contains(id)) {
-                drop(app.run(id, json!({})));
+                app.undo_or_redo(id);
                 handled.push((press.key, press.raw));
             }
         }
@@ -4009,7 +4017,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                         continue;
                     }
                     match crate::keymap::command_for(app, &key) {
-                        Some(id @ ("edit.undo" | "edit.redo")) => drop(app.run(id, json!({}))),
+                        Some(id @ ("edit.undo" | "edit.redo")) => app.undo_or_redo(id),
                         _ => crate::keymap::press(app, &key, repeat),
                     }
                 }
@@ -6269,6 +6277,271 @@ mod header_report_tests {
         export_on_the_window(&mut h, &refused.to_string_lossy());
         assert_eq!(told(&h), ours);
         assert!(!refused.exists());
+    }
+
+    /// Two designs in tabs, a box each, the first one shown. `pmi` says which of them has a datum.
+    fn two_designs(h: &mut crate::scenario::Harness, pmi: [bool; 2]) {
+        h.app.home.open = false;
+        for (i, datum) in pmi.into_iter().enumerate() {
+            if i > 0 {
+                crate::documents::new_tab(&mut h.app);
+            }
+            h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10})).unwrap();
+            if datum {
+                let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].clone();
+                h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": [20, 15, 0]}, "at": [0, -10]})).unwrap();
+            }
+            assert_eq!(h.app.session.doc.annotations.has_pmi(), datum);
+        }
+        crate::documents::switch(&mut h.app, 0);
+        h.settle();
+        assert_eq!((h.app.docs.count(), h.app.docs.active), (2, 0));
+    }
+
+    /// File › Export STEP of the design shown to `file`, held on the file worker until sent to.
+    fn held_step(h: &mut crate::scenario::Harness, file: &std::path::Path) -> std::sync::mpsc::Sender<()> {
+        answers(h, &[file]);
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        h.app.file_load.worker_gate = Some((started_tx, release_rx));
+        export(&mut h.app, "step");
+        held_export(h, &started);
+        release
+    }
+
+    /// An export that ends while another design is shown is still said for its own (#40098): its log
+    /// lines, written or refused, go to the design exported, and STEP's status line says GD&T was
+    /// left out when that design has some, whatever the one shown has.
+    #[test]
+    fn an_export_that_ends_behind_another_tab_is_said_for_the_design_exported() {
+        for pmi in [[true, false], [false, true]] {
+            let mut h = crate::scenario::Harness::new();
+            two_designs(&mut h, pmi);
+            let not_a_folder = h.dir.join("not-a-folder");
+            std::fs::write(&not_a_folder, b"a file").unwrap();
+            let (written, refused) = (h.dir.join("behind.step"), not_a_folder.join("part.step"));
+            for (file, on_the_window) in [(&written, h.dir.join("shown.step")), (&refused, refused.clone())] {
+                // The lines of the same export run on the window, with its design shown.
+                let start = h.app.session.log.len();
+                export_on_the_window(&mut h, &on_the_window.to_string_lossy());
+                let lines = h.app.session.log[start..].to_vec();
+                assert!(!lines.is_empty());
+
+                let release = held_step(&mut h, file);
+                crate::documents::switch(&mut h.app, 1);
+                h.frames(3);
+                assert!(h.app.docs.active == 1 && h.app.file_load.busy(), "the other design is shown while the export runs");
+                let shown = h.app.session.log.clone();
+                let start = h.app.docs.slot(0).unwrap().session.log.len();
+                release.send(()).unwrap();
+                h.settle();
+                assert_eq!(h.app.session.log, shown, "{pmi:?}: nothing in the log of the design shown");
+                assert_eq!(h.app.docs.slot(0).unwrap().session.log[start..], lines[..], "{pmi:?}: the design exported has its lines");
+                let (status, _, error) = h.app.status.clone().expect("a status line");
+                if file == &written {
+                    assert!(written.is_file() && status.starts_with("Exported ") && !error, "{status}");
+                    let language = solidcraft_ui_text::Locale::for_language(&h.app.preferences.language);
+                    assert_eq!(status.contains(tr!(language, "ui.exported_without_pmi")), pmi[0], "{pmi:?}: {status}");
+                } else {
+                    assert!(error, "{status}");
+                }
+                crate::documents::switch(&mut h.app, 0);
+                h.settle();
+            }
+        }
+    }
+
+    /// The tab closed while its design is exported (#40098): the file is written and said, with the
+    /// GD&T it leaves out, and the design still open gets none of the log lines.
+    #[test]
+    fn an_export_whose_tab_is_closed_is_written_and_leaves_the_other_design_alone() {
+        let mut h = crate::scenario::Harness::new();
+        two_designs(&mut h, [true, false]);
+        let file = h.dir.join("closed.step");
+        let release = held_step(&mut h, &file);
+        crate::documents::switch(&mut h.app, 1);
+        crate::documents::close(&mut h.app, 0, true);
+        h.frames(3);
+        assert!(h.app.docs.count() == 1 && h.app.file_load.busy() && !file.exists());
+        let shown = h.app.session.log.clone();
+        release.send(()).unwrap();
+        h.settle();
+        assert!(std::fs::read(&file).unwrap().starts_with(b"ISO-10303-21;"));
+        assert_eq!(h.app.session.log, shown);
+        let status = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        let language = solidcraft_ui_text::Locale::for_language(&h.app.preferences.language);
+        assert!(status.starts_with("Exported ") && status.contains(tr!(language, "ui.exported_without_pmi")), "{status}");
+    }
+
+    /// Quitting while File › Export is still being written waits for the file, and for one queued
+    /// behind it: the app ending would leave neither. Cancelling lets the app close at once.
+    #[test]
+    fn quitting_waits_for_an_export_still_being_written() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 2, "width": 3, "height": 4})).unwrap();
+        h.app.run("file.save_as", json!({"path": h.dir.join("part.sc").to_string_lossy()})).unwrap();
+        let (first, second, third) = (h.dir.join("first.step"), h.dir.join("second.step"), h.dir.join("third.step"));
+        answers(&mut h, &[first.as_path(), second.as_path(), third.as_path()]);
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        h.app.file_load.worker_gate = Some((started_tx, release_rx));
+        export(&mut h.app, "step");
+        held_export(&mut h, &started);
+        export(&mut h.app, "step");
+        for _ in 0..20 {
+            if !h.app.file_load.queued_requests().is_empty() {
+                break;
+            }
+            h.frame();
+        }
+        assert_eq!(h.app.file_load.queued_requests().len(), 1, "the second waits for the first");
+        crate::documents::request_quit(&mut h.app);
+        h.frames(3);
+        crate::view_memory::wait_for_pending().unwrap();
+        assert!(h.app.quit_requested, "a saved design has nothing to ask about");
+        assert!(!h.app.ready_to_quit(), "the export is still to be written");
+        release.send(()).unwrap();
+        quits_in_time(&mut h);
+        assert!(first.exists() && second.exists(), "both are on disk before the app may close");
+
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        h.app.file_load.worker_gate = Some((started_tx, release_rx));
+        export(&mut h.app, "step");
+        held_export(&mut h, &started);
+        assert!(!h.app.ready_to_quit(), "the export is still to be written");
+        h.app.file_load.cancel();
+        quits_in_time(&mut h);
+        drop(release);
+    }
+
+    /// The window stays up while quitting waits for an export. It takes no edit then, also with
+    /// "Wait for files to open" off: the app closes without asking again, so the edit would be lost.
+    #[test]
+    fn a_window_waiting_to_quit_for_an_export_takes_no_edit() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.file_operations_wait = false;
+        h.app.run("solid.box", json!({"length": 2, "width": 3, "height": 4})).unwrap();
+        h.app.run("file.save_as", json!({"path": h.dir.join("part.sc").to_string_lossy()})).unwrap();
+        let out = h.dir.join("out.step");
+        answers(&mut h, &[out.as_path()]);
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        h.app.file_load.worker_gate = Some((started_tx, release_rx));
+        export(&mut h.app, "step");
+        held_export(&mut h, &started);
+        crate::documents::request_quit(&mut h.app);
+        h.frames(3);
+        crate::view_memory::wait_for_pending().unwrap();
+        assert!(h.app.run("solid.box", json!({"length": 1, "width": 1, "height": 1})).is_err(), "the edit would be lost");
+        assert!(!h.app.session.is_dirty(), "nothing changed");
+        release.send(()).unwrap();
+        quits_in_time(&mut h);
+        assert!(out.exists());
+    }
+
+    /// A held File › Export of a saved design: the app, the file it is to write and the worker's
+    /// release.
+    fn held_step_export() -> (crate::scenario::Harness, std::path::PathBuf, std::sync::mpsc::Sender<()>) {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 2, "width": 3, "height": 4})).unwrap();
+        h.app.run("file.save_as", json!({"path": h.dir.join("part.sc").to_string_lossy()})).unwrap();
+        let out = h.dir.join("out.step");
+        answers(&mut h, &[out.as_path()]);
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        h.app.file_load.worker_gate = Some((started_tx, release_rx));
+        export(&mut h.app, "step");
+        held_export(&mut h, &started);
+        (h, out, release)
+    }
+
+    /// A close the host forces, such as a system shutdown or a lost graphics device, does not wait
+    /// for an export: unsaved changes are kept on the way out, while there is still time.
+    #[test]
+    fn a_close_nobody_chose_does_not_wait_for_an_export() {
+        let (mut h, _out, release) = held_step_export();
+        h.app.quit_requested = true;
+        crate::view_memory::wait_for_pending().unwrap();
+        assert!(h.app.ready_to_quit(), "a forced close goes at once");
+        drop(release);
+    }
+
+    /// The same when it comes while a quit the person chose is waiting.
+    #[test]
+    fn a_forced_close_ends_a_quit_that_waits_for_an_export() {
+        let (mut h, _out, release) = held_step_export();
+        crate::documents::request_quit(&mut h.app);
+        h.frames(3);
+        crate::view_memory::wait_for_pending().unwrap();
+        assert!(!h.app.ready_to_quit(), "the chosen quit waits");
+        h.app.force_close();
+        assert!(h.app.ready_to_quit(), "the forced close does not");
+        drop(release);
+    }
+
+    /// A clean view shows the export quitting waits for: in the operations panel, or on the card
+    /// where that panel is off, whose Cancel Escape is; it leaves the clean view as it is then.
+    #[test]
+    fn a_clean_view_shows_the_export_quitting_waits_for() {
+        let (mut h, out, release) = held_step_export();
+        h.app.home.open = false;
+        h.app.run("tab.window.clean", json!({"window": 0, "on": true})).unwrap();
+        crate::documents::request_quit(&mut h.app);
+        h.frames(3);
+        crate::view_memory::wait_for_pending().unwrap();
+        assert!(!h.app.ready_to_quit(), "the export is still to be written");
+        assert!(h.app.operations.rect.is_some() && h.widget("Cancel").is_none(), "the panel shows it, and no card says it twice");
+        h.app.preferences.operations_panel = false;
+        h.frames(3);
+        assert!(h.app.operations.rect.is_none());
+        assert!(crate::view_windows::is_clean(&h.app) && h.widget("Cancel").is_some(), "the card says what the window waits for");
+        h.step(&json!({"key": "Escape"})).unwrap();
+        assert!(crate::view_windows::is_clean(&h.app), "Escape went to the card");
+        quits_in_time(&mut h);
+        drop(release);
+        assert!(!out.exists(), "the export was cancelled");
+    }
+
+    /// The question about programs at work comes once the export is written: asked before, Escape
+    /// answered it and cancelled the export, and End them and quit ended them while the file was
+    /// still being written.
+    #[test]
+    fn quitting_asks_about_programs_at_work_after_the_export() {
+        use crate::update::{at_quit, others};
+        let (mut h, out, release) = held_step_export();
+        h.app.home.open = false;
+        at_quit::set_root(&mut h.app, Some(h.dir.join("installed")));
+        crate::documents::request_quit(&mut h.app);
+        h.frames(3);
+        crate::view_memory::wait_for_pending().unwrap();
+        let at_work =
+            others::Other { pid: u32::MAX - 13, role: others::Role::Background, counted: true, launcher: false, started_by: None, busy: true };
+        let found = || Some(others::AtQuit { end: Vec::new(), ask: vec![at_work.clone()] });
+        at_quit::decide(&mut h.app, found());
+        h.frames(2);
+        assert!(!at_quit::asking(&h.app) && !h.app.ready_to_quit(), "the export comes first");
+        assert!(at_quit::take_ending(&mut h.app).is_none(), "nothing is ended meanwhile");
+        release.send(()).unwrap();
+        quits_in_time(&mut h);
+        assert!(out.exists());
+        at_quit::decide(&mut h.app, found());
+        h.frames(2);
+        assert!(at_quit::asking(&h.app) && !h.app.ready_to_quit(), "now it is asked");
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.frames(2);
+        assert!(h.app.ready_to_quit() && at_quit::take_ending(&mut h.app).is_none(), "Escape leaves them running");
+        assert!(out.exists());
+    }
+
+    /// Frames until the app may close.
+    fn quits_in_time(h: &mut crate::scenario::Harness) {
+        let began = std::time::Instant::now();
+        while !h.app.ready_to_quit() {
+            assert!(began.elapsed() < std::time::Duration::from_secs(60), "the app never became ready to quit");
+            h.frame();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
     }
 
     /// The bench of #29139 (`--include-ignored`, `profiling` build): how long File › Export STEP of
