@@ -386,8 +386,14 @@ fn own_curve(curve: &Curve) -> Option<&BSplineCurve> {
     }
 }
 
-/// The trims of `e`; `None` where one fails a test other than the turn's. One on a surface held as a
-/// net fitted to what it is stays as it is: a bridge would be proved near the net alone.
+/// The trims of `e`; `None` where one fails a test other than the turn's.
+///
+/// A bridge is proved near the face's net, also where that net is fitted to an offset: the gap of the
+/// trim it takes the place of, and the tolerance of its edge, are stated to the same net, and how far
+/// the net is from the offset is the face's own bound, the same with either trim. Left out there, the
+/// walls of #20595's loft at 4.05, 4.3 and 5 mm are refused again
+/// (`a_lofted_shell_whose_edge_steps_sideways_builds`,
+/// `shells_of_a_loft_with_nearly_tangent_sides_build_at_every_wall`).
 fn trims_of(k: &Kernel, b: &Brep, e: EdgeId, ends: &EdgeEnds) -> Result<Option<Trims>> {
     let mut trims = Trims {
         of_splines: Vec::new(),
@@ -412,11 +418,6 @@ fn trims_of(k: &Kernel, b: &Brep, e: EdgeId, ends: &EdgeEnds) -> Result<Option<T
         let Some(surface) = surface.map(Surface::clone_for_evaluation).transpose()? else {
             return Ok(None);
         };
-        // a gap to a net fitted to the surface is not the gap to the surface (#39522 review)
-        if surface.net_is_fitted() {
-            trims.all = false;
-            continue;
-        }
         let Some(places) = sharp_places(k, curve, holder.index(), Some(&surface), ends)? else {
             return Ok(None);
         };
