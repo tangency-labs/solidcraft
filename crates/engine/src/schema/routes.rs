@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::motion::require;
-use super::route_check::{RouteAnchorParam, RouteGuideParam, route_key, route_schema};
+use super::route_check::{RouteAnchorParam, RouteGuideParam, guide_radius_schema, route_key, route_schema};
 use super::types::present;
 
 /// Make a saved cable route from anchors in `route.check`'s form. One undo step.
@@ -143,25 +143,28 @@ fn route_required(schema: &mut schemars::Schema) {
     require(schema, "route");
 }
 
-/// Keep a rounded guide with a saved route, read off an edge the parts have: a straight corner
-/// where two flat faces meet, or any edge of a corner the part already rounds (its radius is
-/// read). The guide is kept the way `route.edit`'s `guide` is, and changing it clears the
-/// accepted installation. One undo step.
+/// Read an outside right-angle guide from a part, as `route.edit` keeps it. The guide extends
+/// indefinitely along the edge. Check the actual parts with `route.check`'s `solved_against`.
+/// Changing the guide clears the accepted installation. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields, transform = route_guide_required)]
 pub struct RouteGuideReadParams {
     #[serde(default, deserialize_with = "route_key", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "route_schema")]
     pub route: Option<Value>,
-    /// A point on the edge, in world mm: where two flat faces of a part meet in the corner the
-    /// cable rounds, or on any edge of a rounded corner. A pick on a spline edge or a face's
-    /// seam is refused.
+    /// A world point (mm) within 0.001 mm of a single edge as shown: a convex straight corner
+    /// or an end arc or tangent edge of an outside quarter round. Seams, splines and ambiguous
+    /// picks (including vertices and coincident copies) are refused.
     pub edge: [f64; 3],
-    /// The corner's radius, in mm (above 0). A rounded corner's own radius is read, and giving
-    /// another is refused; a straight corner needs it.
-    #[serde(default)]
+    /// A sharp corner needs a virtual round's radius in mm (above 0, at most 1e6). This does
+    /// not round the part or set the cable's minimum bend radius. For a real round this only
+    /// checks the radius; the part's own radius is kept.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "guide_radius_schema")]
     pub radius: Option<f64>,
-    /// Lean the cable on the corner's other face instead. Default: false.
+    /// Swap the support and far face directions. This does not change the obstacle or force
+    /// contact on either face. Default: false.
     #[serde(default)]
     pub flip: Option<bool>,
 }

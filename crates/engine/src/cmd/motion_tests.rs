@@ -8219,7 +8219,10 @@ fn a_guide_is_read_off_a_rounded_corner() {
         json!({"name": "Wrap", "od": 4, "lengths": [56],
             "anchors": [{"occurrence": [], "point": [120, -2, 10]}, {"occurrence": [], "point": [160, 25, 10]}]}),
     );
-    // Half way along the end arc of the R8 round on the bracket's (40, 0) edge.
+    let check = |s: &mut Session| run(s, "route.check", json!({"route": "Wrap", "od": 4, "current_pose": true}));
+    let free = check(&mut s);
+    assert!(free["shape"]["wall"].is_null(), "{free}");
+    // Half way along the end arc of the R8 round on the bracket's (140, 0) edge.
     let (r, c) = (8.0f64 / std::f64::consts::SQRT_2, 8.0f64 / std::f64::consts::SQRT_2);
     let guided = run(&mut s, "route.guide", json!({"route": "Wrap", "edge": [132.0 + c, 8.0 - r, 0]}));
     let guide = &guided["guide"];
@@ -8227,7 +8230,7 @@ fn a_guide_is_read_off_a_rounded_corner() {
     assert_eq!(guide["radius"], json!(8.0), "{guided}");
     let point = guide["point"].as_array().unwrap();
     assert!(point.iter().zip([140.0, 0.0, 0.0]).all(|(a, b)| (a.as_f64().unwrap() - b).abs() < 1e-6), "{guided}");
-    // The two faces the round blends: x = 40 out of the material and y = 0 out of it, in one
+    // The two faces the round blends: x = 140 out of the material and y = 0 out of it, in one
     // order or the other.
     let normal = guide["normal"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
     let along = guide["along"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
@@ -8240,6 +8243,40 @@ fn a_guide_is_read_off_a_rounded_corner() {
     assert_eq!(listed["routes"][0]["support"]["radius"], json!(8.0), "{listed}");
     let checked = run(&mut s, "route.check", json!({"route": "Wrap", "od": 4, "current_pose": true}));
     assert_eq!(checked["shape"]["samples"][0]["result"], "solved", "{checked}");
+    let contact = &checked["shape"]["wall"][0];
+    assert_eq!(contact["result"], "contact", "{checked}");
+    // The centreline on the round is 8 + OD/2 from its axis through (132, 8).
+    let at = crate::params::vec3(&contact["at"]).unwrap();
+    assert!((at.dist(Vec3::new(132.0, 8.0, at.z)) - 10.0).abs() < 1e-6, "{contact}");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(check(&mut s), free);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(check(&mut s), checked);
+    run(
+        &mut s,
+        "route.edit",
+        json!({"route": "Wrap", "guide": {"occurrence": "Bracket:1", "point": [140, 0, 0], "normal": y, "along": x, "radius": 8}}),
+    );
+    assert_eq!(check(&mut s), checked);
+
+    // Both tangent edges lead to the same corner. A radius within tolerance confirms the
+    // model's radius, never replaces it. Flip swaps the labels of the two faces.
+    let first = run(&mut s, "route.guide", json!({"route": "Wrap", "edge": [140, 8, 10], "radius": 8.000007}));
+    assert_eq!(first["guide"]["radius"], json!(8.0));
+    let other = run(&mut s, "route.guide", json!({"route": "Wrap", "edge": [132, 0, 10], "flip": true}));
+    assert_eq!(first["guide"]["normal"], other["guide"]["along"]);
+    assert_eq!(first["guide"]["along"], other["guide"]["normal"]);
+    assert_eq!(other["guide"]["point"], json!([140.0, 0.0, 10.0]));
+
+    run(&mut s, "route.accept", json!({"route": "Wrap"}));
+    let installed = s.doc.cable_routes[0].clone();
+    assert!(installed.accepted.is_some());
+    run(&mut s, "route.guide", json!({"route": "Wrap", "edge": [132, 0, 10], "flip": true}));
+    assert!(s.execute("route.guide", &json!({"route": "Wrap", "edge": [132, 0, 10], "radius": 7})).is_err());
+    assert!(s.execute("route.guide", &json!({"route": "Wrap", "edge": [132, 0, 10], "width": 20})).is_err());
+    assert_eq!(s.doc.cable_routes[0], installed);
+    run(&mut s, "route.guide", json!({"route": "Wrap", "edge": [140, 30, 10], "radius": 6}));
+    assert!(s.doc.cable_routes[0].accepted.is_none());
 }
 
 /// A straight corner is read the same way, with the radius the caller's to give; a rounded
@@ -8253,14 +8290,145 @@ fn a_guide_needs_a_straight_corners_radius_and_refuses_another_rounds() {
         json!({"name": "Wrap", "od": 4, "lengths": [90],
             "anchors": [{"occurrence": "Bracket:1", "point": [40, 15, 10]}, {"occurrence": [], "point": [80, 15, 10]}]}),
     );
-    // A straight corner the part still has: x = 40 meets y = 30.
+    // A straight corner the part still has: x = 140 meets y = 30.
+    assert!(s.execute("route.guide", &json!({"route": "Wrap", "edge": [140, 30, 10]})).is_err());
     let guided = run(&mut s, "route.guide", json!({"route": "Wrap", "edge": [140, 30, 10], "radius": 6}));
     assert_eq!(guided["guide"]["radius"], json!(6.0), "{guided}");
     // The round's own radius is read; another is refused.
     let (r, c) = (8.0f64 / std::f64::consts::SQRT_2, 8.0f64 / std::f64::consts::SQRT_2);
     let e = s.execute("route.guide", &json!({"route": "Wrap", "edge": [132.0 + c, 8.0 - r, 0], "radius": 5})).unwrap_err().to_string();
     assert!(e.contains("own radius is 8"), "{e}");
-    // And a pick in the middle of a face is nobody's corner.
+    // The block's centre is nobody's corner, nor is a point 2 mm off the edge on its face.
     let e = s.execute("route.guide", &json!({"route": "Wrap", "edge": [120, 15, 10], "radius": 6})).unwrap_err().to_string();
     assert!(e.contains("no edge at"), "{e}");
+    assert!(s.execute("route.guide", &json!({"route": "Wrap", "edge": [140, 28, 10], "radius": 6})).is_err());
+}
+
+fn make_guide_route(s: &mut Session) {
+    run(
+        s,
+        "route.create",
+        json!({"name": "Wrap", "od": 4, "lengths": [56],
+            "anchors": [{"occurrence": [], "point": [20, -2, 10]}, {"occurrence": [], "point": [60, 25, 10]}]}),
+    );
+}
+
+#[test]
+fn a_guide_picks_the_shown_copy_of_a_nested_bracket_not_its_neighbour() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Frame", "grounded": false}));
+    run(&mut s, "component.create", json!({"name": "Bracket", "parent": "Frame"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[40, 0, 10]], "radius": 8, "body": "Block"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let frame = occ(&s, "Frame");
+    let bracket = occ(&s, "Bracket");
+    let copies = run(&mut s, "solid.pattern.rectangular", json!({"components": ["Frame"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 100}));
+    let second = copies["occurrences"][0].as_u64().unwrap();
+    // Another part's tangent edge lies just 1 mm from the first bracket's.
+    run(&mut s, "component.create", json!({"name": "Next", "grounded": false}));
+    run(&mut s, "solid.box", json!({"corner": [41, 0, 0], "length": 40, "width": 30, "height": 20, "body_name": "Other"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[41, 0, 10]], "radius": 8, "body": "Other"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    make_guide_route(&mut s);
+    let support = |s: &mut Session| run(s, "route.list", json!({}))["routes"][0]["support"].clone();
+    for (parent, x) in [(frame, 40.0), (second, 140.0)] {
+        run(&mut s, "route.guide", json!({"route": "Wrap", "edge": [x, 8, 10]}));
+        let kept = support(&mut s);
+        assert_eq!(kept["path"], json!([parent, bracket]), "{kept}");
+        assert_eq!(kept["at"], json!([x, 0.0, 10.0]));
+    }
+    // The first parent's uncommitted move takes (x, y) to (100 - y, x).
+    run(&mut s, "occurrence.move", json!({"occurrence": frame, "axis": [0, 0, 1], "angle": "90 deg", "translate": [100, 0, 0], "capture": false}));
+    run(&mut s, "route.guide", json!({"route": "Wrap", "edge": [92, 40, 10]}));
+    let shown = support(&mut s);
+    assert_eq!(shown["path"], json!([frame, bracket]));
+    assert!(crate::params::vec3(&shown["at"]).unwrap().dist(Vec3::new(100.0, 40.0, 10.0)) < 1e-8, "{shown}");
+    let normals = crate::params::vec3(&shown["normal"]).unwrap() + crate::params::vec3(&shown["along"]).unwrap();
+    assert!(normals.dist(Vec3::new(1.0, 1.0, 0.0)) < 1e-8, "{shown}");
+    run(&mut s, "component.revert_position", json!({}));
+    let original = support(&mut s);
+    assert!(crate::params::vec3(&original["at"]).unwrap().dist(Vec3::new(40.0, 0.0, 10.0)) < 1e-8, "{original}");
+    // With the two edges coincident the point no longer identifies one part.
+    run(&mut s, "occurrence.move", json!({"occurrence": "Next:1", "translate": [-1, 0, 0], "capture": false}));
+    assert!(s.execute("route.guide", &json!({"route": "Wrap", "edge": [40, 8, 10]})).is_err());
+    assert_eq!(support(&mut s), original);
+}
+
+#[test]
+fn a_guide_snaps_to_the_unique_edge_of_an_offset_root_body() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 400, "width": 300, "height": 2, "body_name": "Plate"}));
+    let mut offset = crate::doc::IDENTITY;
+    offset[3][0] = 100.;
+    s.doc_mut().body_offsets.insert("Plate".into(), offset);
+    s.refresh();
+    make_guide_route(&mut s);
+    let pick = |edge: [f64; 3]| json!({"route": "Wrap", "edge": edge, "radius": 0.5});
+    let guided = run(&mut s, "route.guide", pick([499.9995, 150.0, 2.0]));
+    assert_eq!(guided["guide"]["occurrence"], "root");
+    assert_eq!(guided["guide"]["point"], json!([500.0, 150.0, 2.0]));
+    let kept = s.doc.cable_routes[0].clone();
+    assert_eq!(kept.support.as_ref().unwrap().point, Vec3::new(500.0, 150.0, 2.0));
+    // On the top face, halfway between edges on the thin side, and at a three-edge vertex.
+    for point in [[490.0, 150.0, 2.0], [500.0, 150.0, 1.0], [500.0, 300.0, 2.0]] {
+        assert!(s.execute("route.guide", &pick(point)).is_err(), "{point:?}");
+    }
+    assert_eq!(s.doc.cable_routes[0], kept);
+}
+
+#[test]
+fn a_guide_refuses_an_inside_corner_both_sharp_and_rounded() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"corner": [20, -5, -1], "length": 25, "width": 20, "height": 22, "body_name": "Notch"}));
+    run(&mut s, "solid.combine", json!({"target": "Block", "tools": ["Notch"], "operation": "cut"}));
+    make_guide_route(&mut s);
+    assert!(s.execute("route.guide", &json!({"route": "Wrap", "edge": [20, 15, 10], "radius": 4})).is_err());
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 15, 10]], "radius": 4, "body": "Block"}));
+    // The R4 centred on (24, 11) meets both flats tangentially, but on the inside.
+    for edge in [[20, 11, 10], [24, 15, 10]] {
+        assert!(s.execute("route.guide", &json!({"route": "Wrap", "edge": edge})).is_err());
+    }
+    assert!(s.doc.cable_routes[0].support.is_none());
+}
+
+#[test]
+fn a_guide_refuses_a_cylinder_cut_by_two_radial_flats() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"center": [0, 0, 0], "radius": 10, "height": 20, "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, -1], "length": 20, "width": 20, "height": 22, "body_name": "Notch"}));
+    run(&mut s, "solid.combine", json!({"target": "Block", "tools": ["Notch"], "operation": "cut"}));
+    make_guide_route(&mut s);
+    // Both planes pass through the axis: orthogonal neighbours, but not tangent to the cylinder.
+    assert!(s.execute("route.guide", &json!({"route": "Wrap", "edge": [0, 10, 10]})).is_err());
+    assert!(s.doc.cable_routes[0].support.is_none());
+}
+
+#[test]
+fn a_guide_on_a_sharp_corner_is_virtual_not_a_clearance_check() {
+    // The taut cable's midpoint (39.5, 0.5) lies inside the sharp block. Its distance
+    // from the R8 axis (32, 8) is 15/sqrt(2) > 8 + OD/2, so it clears the real round.
+    for rounded in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Bracket"}));
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+        if rounded {
+            run(&mut s, "solid.fillet", json!({"edges": [[40, 0, 10]], "radius": 8, "body": "Block"}));
+        }
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let cut = 9.0 * std::f64::consts::SQRT_2;
+        run(
+            &mut s,
+            "route.create",
+            json!({"name": "Wrap", "od": 4, "lengths": [cut],
+            "anchors": [{"occurrence": [], "point": [35, -4, 10]}, {"occurrence": [], "point": [44, 5, 10]}]}),
+        );
+        let y = if rounded { 8 } else { 0 };
+        run(&mut s, "route.guide", json!({"route": "Wrap", "edge": [40, y, 10], "radius": 8}));
+        let checked = run(&mut s, "route.check", json!({"route": "Wrap", "current_pose": true, "solved_against": ["Bracket:1"]}));
+        assert_eq!(checked["shape"]["wall"][0]["result"], "free", "{checked}");
+        let part = &checked["solved_interference"]["samples"][0]["parts"][0];
+        assert_eq!(part["result"], if rounded { "no_overlap" } else { "overlap" }, "{checked}");
+    }
 }
