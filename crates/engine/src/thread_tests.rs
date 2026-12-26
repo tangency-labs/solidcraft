@@ -8301,7 +8301,8 @@ fn a_tapped_hole_threads_a_bored_plate_in_line_with_it_but_none_in_the_same_plac
 /// so it does not stand in the way of the plate's thread, nor the plate's in the way of the block's.
 #[test]
 fn a_bored_block_and_the_bored_plate_in_its_slot_are_both_threaded() {
-    for z in [6.0, 3.0] {
+    // the block's wall is 12 deep: its middle is the slot's lower lip, its upper one, and clear of it
+    for z in [6.0, 5.265, 3.0] {
         for block_first in [true, false] {
             let make = |bored: [bool; 2], modeled: bool| {
                 let mut s = Session::default();

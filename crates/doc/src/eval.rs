@@ -22192,15 +22192,12 @@ fn joined_walls(mut faces: Vec<(f64, f64, usize)>, tol: f64, across: f64) -> Vec
     pieces
 }
 
-/// A point on wall face `face` of `body` by which the thread finds that face: `guess`, a point
-/// at the wall's middle on one fixed side of the hole, when it lies on the face. A wall that is
-/// only part of a cylinder, as where a Through All hole runs out across the edge of a body
-/// further along, may have no material on that side: the face's own point nearest `guess`, clear
-/// of its edges, is taken instead (#34820).
+/// A point on wall face `face` of `body` by which the thread finds that face, where `guess`, a point
+/// at the wall's middle on one fixed side of the hole, is inside none of the wall's faces: the
+/// face's own point nearest `guess`, clear of its edges. A wall that is only part of a cylinder, as
+/// where a Through All hole runs out across the edge of a body further along, may have no material
+/// on that side (#34820), and the middle can be the lip of a slot across the wall.
 fn wall_probe(body: &ModelBody, face: usize, guess: Vec3, radius: f64, tol: f64) -> Vec3 {
-    if matches!(body.body.point_lies_on_face(face, guess, tol), Ok(Some(_))) {
-        return guess;
-    }
     match body.body.face_point_clear_of_edges(face, guess, (radius * 0.05).max(tol)) {
         Ok(Some(p)) => p,
         _ => guess,
