@@ -14471,6 +14471,34 @@ mod tests {
             }
         }
 
+        /// A disc lofted to a leaning ellipse above it, stitched together with a flat end in the
+        /// ellipse: Stitch takes them, with the whole circle sewn. The loft follows the drawn curve
+        /// as closely as the disc's edge, or its end leaves a gap that Stitch's check refuses.
+        #[test]
+        fn a_disc_lofted_to_a_leaning_ellipse_stitches_with_a_flat_end_too() {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Round"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 17.22}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": "Round", "body_name": "Disc"}));
+            let lean = 12.0f64.to_radians();
+            let plane = json!({"origin": [0, 0, 9.73], "x_dir": [lean.det_cos(), 0, lean.det_sin()], "y_dir": [0, 1, 0]});
+            run(&mut s, "sketch.create", json!({"plane": plane, "name": "Drawn"}));
+            run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [24.018, 4.41714], "minor_radius": 17.78745}));
+            run(&mut s, "sketch.finish", json!({}));
+            loft(&mut s, [&json!({"body": "Disc", "edges": [[0, -17.22, 0]]}), &json!({"sketch": "Drawn"})], ["g0", "g0"]).unwrap();
+            run(&mut s, "surface.patch", json!({"sketch": "Drawn", "body_name": "Top"}));
+            run(&mut s, "surface.stitch", json!({"bodies": ["Disc", "L", "Top"], "allow_open": true}));
+            let st = s.world_state().unwrap();
+            let body = &st.body("Disc").unwrap().body;
+            let q = solidcraft_kernel::query::Query::of(body);
+            for e in (0..body.record().edges.len()).filter(|e| q.edge_faces(*e).len() == 1) {
+                let [t0, t1] = q.edge_interval(e).unwrap();
+                let p = q.edge_at(e, t0 + 0.4 * (t1 - t0)).unwrap().0;
+                assert!(p.z > 1.0, "the circle is open at {p:?}");
+            }
+        }
+
         /// A loft to a body's closed edge runs through sampled points, so it has no line of its walls
         /// at an inner section to stop at. Keeping a part of it is refused, saying so.
         #[test]

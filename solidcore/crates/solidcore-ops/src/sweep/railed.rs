@@ -580,11 +580,12 @@ pub struct ClosedLoft {
 
 /// A sheet of one face through closed `sections`, in order, each at `stations` stations of even
 /// arc length ([`solidcore::sweep::section_blend`]), or more where the sheet needs them to follow
-/// a body's edges without corners at its two ends. `follow` is how near it is to come to them, and
-/// how near still does where that is not reached ([`followed`]). The kernel
-/// pairs the sections ([`solidcore::sweep::section_blend::pair_closed_sections`]), so neither the
-/// way a section is drawn round nor its start matters. The sheet's seam runs through the start of the first
-/// section that is a body's edges.
+/// the sections without corners at its two ends, a body's edges before drawn curves. `follow` is
+/// how near it is to come to them, and how near still does where that is not reached
+/// ([`followed`]). The kernel pairs the sections
+/// ([`solidcore::sweep::section_blend::pair_closed_sections`]), so neither the way a section is
+/// drawn round nor its start matters. The sheet's seam runs through the start of the first section
+/// that is a body's edges.
 ///
 /// An end above [`Continuity::G0`] continues the face behind a body's edges out over them
 /// ([`solidcore::sweep::section_blend::chain_frames_outward`]). Curves have no face, so they are
@@ -667,11 +668,12 @@ pub fn closed_loft(
 
 /// The surface of [`closed_loft`] with the fewest stations, from `stations` on and each time with
 /// one more between every two, at which its ends stay within `wanted` of the sections there that
-/// are a body's edges without corners: so near, Stitch sews the sheet to those edges all round. A
-/// curve that has to be left open, as a section with corners needs, strays about ten times as far
-/// beside its two ends as elsewhere. Where the most stations do not reach it, or more of them make
-/// no sheet, the nearest sheet within `enough` is taken, which Stitch still sews. Where there is
-/// none, `stations` are taken: more would cost everything built on the sheet and still not sew.
+/// have no corners: so near, Stitch sews the sheet all round to a body's edges, and to a flat end
+/// in a drawn curve. A curve that has to be left open, as a section with corners needs, strays about
+/// ten times as far beside its two ends as elsewhere. Where the most stations do not reach it, or
+/// more of them make no sheet, the nearest sheet within `enough` of the bodies' edges is taken,
+/// which Stitch still sews to them. Where there is none, `stations` are taken: more would cost
+/// everything built on the sheet and still not sew.
 fn followed(
     k: &mut solidcore::kernel::Kernel,
     sections: &[ClosedSection<'_>],
@@ -685,23 +687,34 @@ fn followed(
     let last = sections.len().saturating_sub(1);
     let mut rims = Vec::new();
     for (at, u) in [(0, 0.0), (last, 1.0)] {
-        if let (Some(ClosedSection::Edges { .. }), Some(own), Some(&place)) =
+        if let (Some(section), Some(own), Some(&place)) =
             (sections.get(at), loops.get(at), pairing.places.get(at))
         {
             if !own.has_corners() {
-                rims.push((own, place, u));
+                let edges = matches!(section, ClosedSection::Edges { .. });
+                rims.push((own, place, u, edges));
             }
         }
     }
-    let strays = |k: &solidcore::kernel::Kernel, made: &Surface, count: usize| -> Result<f64> {
-        let mut most = 0.0_f64;
-        for &(own, place, u) in &rims {
-            most = most.max(own.strays(k, place, count, made, u).map_err(status)?);
-        }
-        Ok(most)
-    };
+    let strays =
+        |k: &solidcore::kernel::Kernel, made: &Surface, count: usize| -> Result<[f64; 2]> {
+            // of the bodies' edges, and of the drawn curves
+            let [mut rim, mut drawn] = [0.0_f64; 2];
+            for &(own, place, u, edges) in &rims {
+                let off = own.strays(k, place, count, made, u).map_err(status)?;
+                if edges {
+                    rim = rim.max(off);
+                } else {
+                    drawn = drawn.max(off);
+                }
+            }
+            Ok([rim, drawn])
+        };
+    // A sheet that sews to the bodies' edges comes before one that does not, and of two that sew,
+    // the one nearer to both ends.
+    let rank = |[rim, drawn]: [f64; 2]| (rim > enough, rim.max(drawn));
     let first = strays(k, &asked, stations)?;
-    if first <= wanted {
+    if first[0].max(first[1]) <= wanted {
         return Ok(asked);
     }
     let mut nearest = (first, asked);
@@ -711,9 +724,9 @@ fn followed(
         let made = closed_surface(k, sections, loops, pairing, ends, count)
             .and_then(|made| Ok((strays(k, &made, count)?, made)));
         match made {
-            Ok((off, made)) if off <= wanted => return Ok(made),
+            Ok((off, made)) if off[0].max(off[1]) <= wanted => return Ok(made),
             Ok((off, made)) => {
-                if off <= enough && off < nearest.0 {
+                if off[0] <= enough && rank(off) < rank(nearest.0) {
                     nearest = (off, made);
                 }
             }
