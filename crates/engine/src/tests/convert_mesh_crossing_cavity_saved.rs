@@ -226,7 +226,8 @@ fn an_older_converted_mesh_keeps_its_body_beside_a_mesh_made_into_several() {
                 ("Mesh", 800.0 + 8.0 * 108.000_988_88),
             ];
             volumes_are(&mut s, &want, what);
-            let made: Vec<&str> = s.model.state().bodies.iter().map(|b| b.name.as_str()).collect();
+            let state = s.model.state();
+            let made: Vec<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
             assert_eq!(made, ["Mesh", "Side", "Post", "Print", "Print (2)", "Print (3)"], "{what}: each body keeps its place as it was made");
             let warned: Vec<&str> = s.model.results.iter().filter(|r| r.warning.is_some()).map(|r| r.name.as_str()).collect();
             assert!(warned == ["Solid"] && warns_of_parts_kept_apart(&s), "{what}: {:?}", s.model.results);
