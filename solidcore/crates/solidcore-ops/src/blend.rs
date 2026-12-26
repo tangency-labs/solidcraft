@@ -86,6 +86,7 @@ use solidcore::blend::fillet_law::{ProofWork, RunOn};
 use solidcore::blend::fillet_section::section::GN_THUMBWEIGHT_EQUAL_AREA;
 use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
+use solidcore::blend::foot_touching_rim::{lying_on, middles, plan as touching_rim_plan};
 use solidcore::blend::pinched_wall::{
     plan as pinched_wall_plan, plan_run_on as run_on_step_plan, PinchedWall,
 };
@@ -122,7 +123,7 @@ use crate::body::{
     finish, finish_under, judged_between_calls, Body, Contract, Expect, FinishJudge, Proof,
 };
 use crate::error::{reads_alike, status};
-use crate::session::{answer, measure_body, read_body, with_body};
+use crate::session::{answer, measure_body, measure_body_taken, read_body, read_held, with_body};
 use crate::tangent::Chain;
 use crate::{Error, FitKind, Result, RoomReason, Unblendable};
 
@@ -5704,6 +5705,13 @@ fn blend_routes(
         })? {
             return Ok(made);
         }
+        // (not upstream) a convex rim that touches the foot of a wall on its face and runs on past
+        // it, both rounded: the rims first, then the foot on what they left
+        if let Some(made) = crate::attempts::run_opt("ops.blend.rims_before_feet", || {
+            rims_before_feet(body, asked, options)
+        })? {
+            return Ok(made);
+        }
         // (not upstream, #29160) a constant round whose edges run tangentially into the foot of
         // a taller wall, the contact line still under the wall past the edge that touches it,
         // an event of the geometry ([`wall_carried_down::round_ending_under_a_wall`]: the
@@ -7618,6 +7626,239 @@ fn touching_faces_first(
         .collect();
     Ok(Some(Blended {
         dropped,
+        holes: Vec::new(),
+        made,
+    }))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// An edit of the body made once, right after [`rims_before_feet`] read the picks' places, as
+    /// another thread's could be (unit tests only).
+    static AFTER_RIM_PLACES: std::cell::Cell<Option<fn(&Body)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The rounds of `asked` built in two turns where a convex rim among them touches the concave
+/// foot of a wall on its face and runs on past it, the foot asked too ([`touching_rim_plan`]):
+/// the rims of a bar and the foot of a post as wide as the bar, away from the bar's end. The
+/// first turn rounds the picked chain's convex edges, cut off by the wall carried on down
+/// ([`round_into_wall::blend_into_walls`], which every such rim comes to: its face closes to a
+/// point at the foot); the second everything else, what is left of the foot with the first
+/// rounds' end arcs on the wall ([`concave_chain`]), each at the size of the foot it continues.
+/// The end arcs of the two sides end at one point, where the foot's round dies out: no corner is
+/// built over the touch. An asked edge of which the first turn left nothing is rounded over by
+/// the foot's round, so none is dropped. `body` takes the result; `None`, `body` untouched, where
+/// nothing is planned.
+///
+/// # Errors
+/// The plan's; a turn's refusal, which is the blend's: no other construction builds that vertex;
+/// [`Error::ChangedMeanwhile`], `body` as the other call left it, where another call edited it.
+fn rims_before_feet(
+    body: &Body,
+    asked: Asked<'_>,
+    options: BlendOptions,
+) -> Result<Option<Blended>> {
+    const CALL: &str = "blend_rims_before_feet";
+    let Asked {
+        order,
+        edges,
+        each,
+        edge_turns,
+        split,
+    } = asked;
+    // the picks' places, with the body's count of edits: the copies below must be of the body as
+    // it was here, or the places would name other edges
+    let picked = read_held(CALL, body, |_, held| {
+        let native = held.edge_list();
+        let edge_order = order.map_or(native, |o| o.edges.as_slice());
+        let places: Option<Vec<usize>> = edges
+            .iter()
+            .map(|&i| {
+                let e = edge_order.get(i)?;
+                native.iter().position(|n| n == e)
+            })
+            .collect();
+        Ok(places.map(|places| (places, held.edits())))
+    })?;
+    let Some((places, seen)) = picked else {
+        return Ok(None);
+    };
+    #[cfg(test)]
+    if let Some(edit) = AFTER_RIM_PLACES.with(std::cell::Cell::take) {
+        edit(body);
+    }
+    let first = measure_body(CALL, body, |k, b| {
+        let native = b.edge_list().to_vec();
+        let picked: Option<Vec<EdgeId>> = places.iter().map(|&p| native.get(p).copied()).collect();
+        let Some(picked) = picked else {
+            return Ok(Ok::<_, Error>(None));
+        };
+        // a plan that cannot be read is none: the blend goes on as without it
+        let plan = touching_rim_plan(k, b, &picked, TURN_OVER_ANGLE);
+        Ok(Ok(solidcore::error::ignored(plan)?.flatten()))
+    })??;
+    let Some(first) = first else {
+        return Ok(None);
+    };
+    let (out, copied) = body.copy_counted()?;
+    if copied != seen {
+        return Err(Error::ChangedMeanwhile);
+    }
+    let plain = out.copy()?;
+    let (mut at, mut sizes, mut turns) = (Vec::new(), Vec::new(), Vec::new());
+    for (i, (&place, &size)) in places.iter().zip(each).enumerate() {
+        if first.get(i) == Some(&true) {
+            at.push(place);
+            sizes.push(size);
+            turns.extend(edge_turns.get(i));
+        }
+    }
+    // the caller's judge is asked of the body it keeps, after the second turn
+    let rims = blend_impl_in(
+        &out,
+        None,
+        Blend::Round,
+        &at,
+        &sizes,
+        &turns,
+        &[],
+        Corners::Filled,
+        BlendOptions {
+            judge: None,
+            ..options
+        },
+        InTurn::No,
+        split,
+    )?;
+    // what the rims left of the other edges: the edges whose middles lie on them
+    let left = with_body(CALL, &out, |k, b| {
+        let faces = b.face_list().to_vec();
+        for i in &rims.made {
+            if let Some(&f) = faces.get(*i) {
+                b.add_attribute(
+                    EntityRef::Face(f),
+                    Attribute::application(TURN_MADE_ID, Behavior::Copy, TurnMade),
+                )?;
+            }
+        }
+        let tolerance = vertex::corner::xsect_tol_3d_of_brep(k, b);
+        Ok(Ok::<_, Error>((middles(k, b)?, tolerance)))
+    })??;
+    let (left, tolerance) = left;
+    let others: Vec<usize> = (0..places.len())
+        .filter(|&i| first.get(i) == Some(&false))
+        .collect();
+    let of = measure_body_taken(CALL, plain, |k, b| {
+        let native = b.edge_list().to_vec();
+        let picked: Option<Vec<EdgeId>> = others
+            .iter()
+            .map(|&i| places.get(i).and_then(|&p| native.get(p)).copied())
+            .collect();
+        let Some(picked) = picked else {
+            return Ok(Err(Error::Exception));
+        };
+        Ok(Ok(lying_on(k, b, &picked, &left, tolerance)?))
+    })??;
+    let feet = with_body(CALL, &out, |k, b| {
+        let native = b.edge_list().to_vec();
+        let mut chain: Vec<(EdgeId, usize)> = Vec::new();
+        let mut concave = Vec::new();
+        for ((&e, lies_on), middle) in native.iter().zip(&of).zip(&left) {
+            let Some(&i) = lies_on.and_then(|i| others.get(i)) else {
+                continue;
+            };
+            chain.push((e, i));
+            if middle.is_some_and(|(_, concave)| concave) {
+                concave.push(e);
+            }
+        }
+        let made: Vec<FaceId> = {
+            let faces = b.face_list();
+            rims.made
+                .iter()
+                .filter_map(|&i| faces.get(i).copied())
+                .collect()
+        };
+        // the rims' end arcs on the walls, each with the foot it runs on from
+        let grown = concave_chain(k, b, &concave, &made, &[])?;
+        let mut waiting: Vec<EdgeId> = grown
+            .into_iter()
+            .filter(|e| chain.iter().all(|(c, _)| c != e))
+            .collect();
+        let mut next = 0;
+        while let Some(&(e, i)) = chain.get(next) {
+            next += 1;
+            let (start, end) = edge::start_end_vertices(b, e)?;
+            let mut still = Vec::new();
+            for w in waiting {
+                let (from, to) = edge::start_end_vertices(b, w)?;
+                let joined = [from, to]
+                    .into_iter()
+                    .flatten()
+                    .any(|v| Some(v) == start || Some(v) == end);
+                if joined && concave.contains(&e) {
+                    chain.push((w, i));
+                    concave.push(w);
+                } else {
+                    still.push(w);
+                }
+            }
+            waiting = still;
+        }
+        let at: Option<Vec<(usize, usize)>> = chain
+            .iter()
+            .map(|&(e, i)| Some((native.iter().position(|&n| n == e)?, i)))
+            .collect();
+        Ok(at.ok_or(Error::Exception))
+    })??;
+    let at: Vec<usize> = feet.iter().map(|&(place, _)| place).collect();
+    let sizes: Vec<f64> = feet
+        .iter()
+        .filter_map(|&(_, i)| each.get(i).copied())
+        .collect();
+    let turns: Vec<EdgeTurn> = feet
+        .iter()
+        .filter_map(|&(_, i)| edge_turns.get(i).copied())
+        .collect();
+    let foot = blend_impl_in(
+        &out,
+        None,
+        Blend::Round,
+        &at,
+        &sizes,
+        &turns,
+        &[],
+        Corners::Filled,
+        options,
+        InTurn::No,
+        split,
+    )?;
+    // the marks off; the faces both turns made, by index
+    let made = with_body(CALL, &out, |_, b| {
+        let mut made = foot.made.clone();
+        for (i, f) in b.face_list().to_vec().into_iter().enumerate() {
+            let marks: Vec<AttributeHandle> = b
+                .entity_attributes(EntityRef::Face(f))
+                .iter()
+                .filter(|(_, a)| a.attribute_id() == TURN_MADE_ID)
+                .map(|&(h, _)| h)
+                .collect();
+            if !marks.is_empty() && !made.contains(&i) {
+                made.push(i);
+            }
+            for h in marks {
+                b.remove_attribute(EntityRef::Face(f), h)?;
+            }
+        }
+        made.sort_unstable();
+        Ok(Ok::<_, Error>(made))
+    })??;
+    if !body.take_from_unchanged(&out, seen) {
+        return Err(Error::ChangedMeanwhile);
+    }
+    Ok(Some(Blended {
+        dropped: vec![false; edges.len()],
         holes: Vec::new(),
         made,
     }))
