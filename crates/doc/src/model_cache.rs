@@ -594,13 +594,14 @@ impl Writer {
             return *i;
         }
         let names = crate::naming::names(b);
-        // A Split Face piece's former name follows (only then, so other records read as before).
+        // A face's former names follow (only then, so other records read as before).
         let info: Vec<Json> = names
             .info
             .iter()
-            .map(|i| match &i.former {
-                Some(former) => json!([i.aliases, i.bounds, i.verified, i.synonyms, former]),
-                None => json!([i.aliases, i.bounds, i.verified, i.synonyms]),
+            .map(|i| match (&i.former, &i.edge_former) {
+                (former, Some(edge_former)) => json!([i.aliases, i.bounds, i.verified, i.synonyms, former, edge_former]),
+                (Some(former), None) => json!([i.aliases, i.bounds, i.verified, i.synonyms, former]),
+                (None, None) => json!([i.aliases, i.bounds, i.verified, i.synonyms]),
             })
             .collect();
         let mut record = json!({"faces": *names.faces, "info": info});
@@ -1209,7 +1210,14 @@ impl PendingChecks {
 /// A face's [`FaceInfo`] as the model cache keeps it: its aliases, bounds, whether exact, its
 /// synonyms and, for a Split Face piece, the name it had before (absent in records without one).
 #[derive(serde::Deserialize)]
-struct SavedFaceInfo(Vec<String>, std::collections::BTreeSet<String>, bool, Vec<String>, #[serde(default)] Option<String>);
+struct SavedFaceInfo(
+    Vec<String>,
+    std::collections::BTreeSet<String>,
+    bool,
+    Vec<String>,
+    #[serde(default)] Option<String>,
+    #[serde(default)] Option<String>,
+);
 
 /// `T` read from a saved record where it is: `serde_json::from_value` would take a copy of the
 /// record's whole JSON first.
@@ -1269,12 +1277,13 @@ impl SavedModel {
             }
             let mut info: Vec<FaceInfo> = info
                 .into_iter()
-                .map(|SavedFaceInfo(aliases, bounds, verified, synonyms, former)| FaceInfo {
+                .map(|SavedFaceInfo(aliases, bounds, verified, synonyms, former, edge_former)| FaceInfo {
                     aliases,
                     synonyms,
                     bounds,
                     verified,
                     former,
+                    edge_former,
                     ..FaceInfo::default()
                 })
                 .collect();
