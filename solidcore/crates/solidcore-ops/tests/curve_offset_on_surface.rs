@@ -168,6 +168,85 @@ fn malformed_and_off_sheet_offsets_are_refused() {
     }
 }
 
+/// On the gently curved loft of #36460, bisecting the staying boundary along any of the four
+/// edges at 0.4 mm or 2.0 mm must never hit a false `folds over itself` error in the
+/// box-tolerance rim, and the resulting offset over the staying run must stay within tolerance.
+#[test]
+fn loft_edge_bisection_in_box_tolerance_rim_does_not_fold() {
+    let sec = |y: f64, dz: f64| Sweep::Nurbs {
+        degree: 3,
+        points: vec![
+            [0.0, y, dz, 1.0],
+            [20.0 / 3.0, y, 2.0 + dz, 1.0],
+            [20.0, y, 6.0 + dz, 1.0],
+            [100.0 / 3.0, y, 2.0 + dz, 1.0],
+            [40.0, y, dz, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0],
+    };
+    let body = loft(
+        &[
+            vec![sec(0.0, 0.0)],
+            vec![sec(20.0, 1.0)],
+            vec![sec(40.0, 0.0)],
+        ],
+        2,
+        false,
+    )
+    .unwrap();
+    let rec = body.to_record().unwrap().0;
+    assert_eq!(rec.edges.len(), 4);
+
+    for (edge_idx, edge) in rec.edges.iter().enumerate() {
+        let [a, b] = edge.interval;
+        let sliver = (b - a) * 1e-6;
+        for d in [0.4, 2.0] {
+            // Find the side that goes into the face (stays at the midpoint).
+            let mid_r = [0.5 * (a + b), 0.5 * (a + b) + sliver];
+            let side = [OffsetSide::Left, OffsetSide::Right]
+                .into_iter()
+                .find(|&s| offset_on_surface_over(edge.parameters(), mid_r, &rec, d, s, d).is_ok())
+                .unwrap_or_else(|| panic!("edge {edge_idx} d={d}: neither side stays at mid"));
+
+            // Bisect between the leaving start (`a`) and an interior staying probe (`a + (b-a)/32`):
+            // every refusal must be `leaves the surface`, never `folds over itself`.
+            let stays = |t: f64| {
+                let r = if t + sliver <= b {
+                    [t, t + sliver]
+                } else {
+                    [t - sliver, t]
+                };
+                match offset_on_surface_over(edge.parameters(), r, &rec, d, side, d) {
+                    Ok(_) => true,
+                    Err(e) if e.to_string().contains("leaves the surface") => false,
+                    Err(e) => panic!("edge {edge_idx} d={d} t={t}: unexpected refusal: {e}"),
+                }
+            };
+            let (mut out, mut inn) = (a, a + (b - a) / 32.0);
+            assert!(stays(inn), "edge {edge_idx} d={d}: inner probe left");
+            if !stays(out) {
+                for _ in 0..24 {
+                    let mid = 0.5 * (out + inn);
+                    if stays(mid) {
+                        inn = mid;
+                    } else {
+                        out = mid;
+                    }
+                }
+            }
+            let lo = inn + sliver;
+            let hi = b - (lo - a);
+            let off = offset_on_surface_over(edge.parameters(), [lo, hi], &rec, d, side, 1e-4)
+                .unwrap_or_else(|e| panic!("edge {edge_idx} d={d} [{lo}, {hi}]: {e}"));
+            assert!(
+                off.deviation <= 1e-4,
+                "edge {edge_idx} d={d}: {}",
+                off.deviation
+            );
+        }
+    }
+}
+
 /// The L (0,0)-(20,0)-(20,10)-(10,10)-(10,20)-(0,20) on XY, its loop counter-clockwise (the face
 /// to its left about +Z): at its re-entrant corner (10, 10) the loop comes in along -X and leaves
 /// along +Y, turning right about +Z. The

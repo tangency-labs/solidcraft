@@ -1,0 +1,1 @@
+offset: geodesic_offset evaluates out-of-bounds rim points smoothly on the end span instead of clamping to the boundary (#36460)

@@ -52,6 +52,7 @@ use crate::nurbs::crv_fit::p1::ParamMethod;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
+use crate::surface::surface_point_solve::p2::with_out_of_bounds_enabled;
 
 const OP: &str = "curve::geodesic_offset";
 
@@ -660,6 +661,11 @@ fn knot_on_way(
 struct Shoot<'a> {
     k: &'a Kernel,
     surface: &'a Surface,
+    /// `surface` with out-of-bounds evaluation enabled where supported: [`Shoot::inside`] admits
+    /// points up to `EFF_ZERO_DEG` past `domain`, and evaluating them on the end span's
+    /// continuation avoids clamping them onto the boundary (which zeroes the motion across the
+    /// side and makes neighbouring stations on a non-orthogonal surface read as folding over).
+    eval_surface: Option<Surface>,
     domain: &'a Extent2d,
     /// The surface's period along u and v over `domain` (0: not periodic).
     periods: (f64, f64),
@@ -742,9 +748,11 @@ impl<'a> Shoot<'a> {
             }
             knots
         };
+        let eval_surface = with_out_of_bounds_enabled(surface).map_err(GeodesicError::Kernel)?;
         let shoot = Shoot {
             k,
             surface,
+            eval_surface,
             domain,
             periods,
             knots: (
@@ -875,7 +883,9 @@ impl Shoot<'_> {
             }
         };
         let d = self
-            .surface
+            .eval_surface
+            .as_ref()
+            .unwrap_or(self.surface)
             .evaluate(
                 self.k,
                 uv,
