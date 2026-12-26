@@ -14,7 +14,7 @@ use serde_json::json;
 use solidcraft_engine::Session;
 use solidcraft_engine::view::{self, Guides, colors};
 use solidcraft_kernel_api::Vec3;
-use solidcraft_viewport::{Camera, Rgb, Scene, SceneLine};
+use solidcraft_viewport::{Camera, Rgb, Scene, SceneLine, StandardView};
 use solidcraft_viewport_gpu::GpuError;
 use solidcraft_viewport_gpu::capture::{self, Capturer};
 
@@ -841,6 +841,144 @@ fn zebra_on_flat_faces_holds_still_while_the_view_turns() {
     let (least, most) = (whites.iter().min().copied().unwrap_or(0), whites.iter().max().copied().unwrap_or(0));
     assert!(most > 1000, "white stripes: {whites:?}");
     assert!((most - least) * 10 < most, "white pixels jump while the view turns by 0.11 degree steps: {whites:?}");
+}
+
+/// Zebra's isophotes on a real part: each flat face has one colour, a ⌀20 round takes over the
+/// colour of the face it leaves tangentially, and a chamfer in its place shows a break. Asking for
+/// the reflection by name gives the picture Zebra always gave.
+#[test]
+fn isophotes_run_from_a_flat_face_into_a_round_and_break_at_a_chamfer() {
+    let Some(c) = capturer() else { return };
+    const SIZE: (u32, u32) = (640, 400);
+    let picture = |s: &Session, cam: &Camera| {
+        let guides = Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT };
+        let scene = view::scene_with_guides(s, cam, &[], guides).unwrap();
+        (c.rgba(&scene, cam, SIZE.0, SIZE.1).unwrap(), scene.radius)
+    };
+    let box_with =
+        |command: &str, params: serde_json::Value| session(&[("solid.box", json!({"length": 60, "width": 40, "height": 20})), (command, params)]);
+    // Value at a normal n: 2 (n . light), so 1.5 on top (black), 0.6 at the right (black), 1.18 at
+    // the front (white) and 1.89 on a 45 degree chamfer between top and front (white).
+    let light = json!({"direction": [0.3, -0.589_406, 0.75]});
+    let isophotes = json!({"pattern": "isophote", "light": light, "stripes": 4});
+    // The colour at a point: black or white, else the pixel itself fails the test.
+    let shown = |s: &mut Session, points: &[Vec3]| -> Vec<bool> {
+        s.execute("inspect.zebra", &isophotes).unwrap();
+        let cam = view::home_camera(s).unwrap();
+        let (img, radius) = picture(s, &cam);
+        let at = |p: Vec3| {
+            let (x, y, _) = cam.to_screen(p, f64::from(SIZE.0), f64::from(SIZE.1), radius).unwrap();
+            let p = pixels(&img).nth((y as u32 * SIZE.0 + x as u32) as usize).unwrap();
+            assert!(p[..3].iter().all(|&v| v > 225) || p[..3].iter().all(|&v| v < 40), "neither black nor white: {p:?}");
+            p[0] > 225
+        };
+        points.iter().map(|&p| at(p)).collect()
+    };
+    let along = |y: f64, z: f64| (0..9).map(move |k| Vec3::new(10.0 + 5.0 * f64::from(k), y, z));
+
+    let mut round = box_with("solid.fillet", json!({"edges": [[30, 0, 20]], "radius": 10}));
+    let top: Vec<Vec3> = [12.0, 20.0, 28.0, 36.0].into_iter().flat_map(|y| along(y, 20.0)).collect();
+    assert!(shown(&mut round, &top).iter().all(|white| !white), "the top is one black");
+    let front: Vec<Vec3> = [2.0, 5.0, 8.0].into_iter().flat_map(|z| along(0.0, z)).collect();
+    assert!(shown(&mut round, &front).iter().all(|white| *white), "the front is one white");
+    let right: Vec<Vec3> = [15.0, 25.0, 35.0].into_iter().flat_map(|y| [3.0, 8.0].map(|z| Vec3::new(60.0, y, z))).collect();
+    assert!(shown(&mut round, &right).iter().all(|white| !white), "the right side is one black");
+    // 5 degrees into the round, 0.87 mm from where it leaves the top.
+    let (sin, cos) = 5.0_f64.to_radians().sin_cos();
+    let into_round: Vec<Vec3> = along(10.0 - 10.0 * sin, 10.0 + 10.0 * cos).collect();
+    assert!(shown(&mut round, &into_round).iter().all(|white| !white), "the round goes on in the top's black");
+
+    let mut chamfered = box_with("solid.chamfer", json!({"edges": [[30, 0, 20]], "distance": 10}));
+    let beside: Vec<Vec3> = along(10.8, 20.0).collect();
+    assert!(shown(&mut chamfered, &beside).iter().all(|white| !white), "the top is black up to the chamfer");
+    let on_chamfer: Vec<Vec3> = along(9.2, 19.2).collect();
+    assert!(shown(&mut chamfered, &on_chamfer).iter().all(|white| *white), "the chamfer starts white");
+
+    round.execute("inspect.zebra", &json!({})).unwrap();
+    let cam = view::home_camera(&round).unwrap();
+    let default = picture(&round, &cam).0;
+    round.execute("inspect.zebra", &json!({"pattern": "reflection"})).unwrap();
+    assert!(picture(&round, &cam).0 == default, "the reflection by name is the default picture");
+}
+
+/// Zebra's light line on a real part, from the command to the picture: on a cylinder of radius 10
+/// the line of a light along Z through (0, 50, 0) stands at x = 0, y = 10, the far side has none,
+/// and a light placed by the command itself draws the same line however the view turns.
+#[test]
+fn a_light_line_stands_where_a_cylinder_faces_the_light() {
+    let Some(c) = capturer() else { return };
+    const SIZE: (u32, u32) = (480, 480);
+    let mut s = session(&[("solid.cylinder", json!({"radius": 10, "height": 20}))]);
+    // The colour of each point the view `cam` sees on the cylinder's side: white or grey.
+    let shown = |s: &Session, cam: &Camera, points: &[Vec3]| -> Vec<bool> {
+        let guides = Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT };
+        let scene = view::scene_with_guides(s, cam, &[], guides).unwrap();
+        let img = c.rgba(&scene, cam, SIZE.0, SIZE.1).unwrap();
+        let at = |p: Vec3| {
+            let (x, y, _) = cam.to_screen(p, f64::from(SIZE.0), f64::from(SIZE.1), scene.radius).unwrap();
+            let p = pixels(&img).nth((y as u32 * SIZE.0 + x as u32) as usize).unwrap();
+            assert!(p[..3].iter().all(|&v| v > 225) || p[..3].iter().all(|&v| (50..200).contains(&v)), "neither the line nor the body: {p:?}");
+            p[0] > 225
+        };
+        points.iter().map(|&p| at(p)).collect()
+    };
+    let side = |degrees: f64, z: f64| {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        Vec3::new(10.0 * sin, 10.0 * cos, z)
+    };
+    let row = |towards: f64| -> Vec<Vec3> { (-6..=6).flat_map(|k| [3.0, 11.0, 17.0].map(|z| side(towards + 8.0 * f64::from(k), z))).collect() };
+    let home = view::home_camera(&s).unwrap();
+    let from = |view: StandardView| {
+        let mut cam = home;
+        cam.set_view(view);
+        cam
+    };
+    // The band ends where 50 sin(turn) is 10, 11.5 degrees off the light.
+    let one_line: Vec<bool> = (-6i32..=6).flat_map(|k| [k.abs() <= 1; 3]).collect();
+    s.execute("inspect.zebra", &json!({"pattern": "light_line", "light": {"direction": "Z", "at": [0, 50, 0], "width": 20}})).unwrap();
+    assert_eq!(shown(&s, &from(StandardView::Back), &row(0.0)), one_line);
+    assert!(shown(&s, &from(StandardView::Front), &row(180.0)).iter().all(|line| !line), "no line on the far side");
+
+    // By default the light stands in front, 34.6 mm from the axis: a band 1.73 mm wide there ends
+    // 1.4 degrees off the front, from every view.
+    s.execute("inspect.zebra", &json!({"pattern": "light_line"})).unwrap();
+    let front: Vec<bool> = (-6i32..=6).flat_map(|k| [k == 0; 3]).collect();
+    for turn in [-0.4, 0.0, 0.4] {
+        let front_view = from(StandardView::Front);
+        let cam = Camera { yaw: front_view.yaw + turn, pitch: front_view.pitch + 0.2, ..front_view };
+        assert_eq!(shown(&s, &cam, &row(180.0)), front, "turned by {turn}");
+    }
+
+    // A box 60 by 40 by 20 whose top runs into a round of radius 10 along the front, under the
+    // same light: a band 3.74 mm wide up the middle of the round. The top is square to the light,
+    // and where it turns into the round there is no stray line along the edge.
+    let mut s =
+        session(&[("solid.box", json!({"length": 60, "width": 40, "height": 20})), ("solid.fillet", json!({"edges": [[30, 0, 20]], "radius": 10}))]);
+    s.execute("inspect.zebra", &json!({"pattern": "light_line"})).unwrap();
+    let home = view::home_camera(&s).unwrap();
+    let guides = Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT };
+    for turn in 0..6 {
+        let cam = Camera { yaw: home.yaw + 0.06 * f64::from(turn), ..home };
+        let scene = view::scene_with_guides(&s, &cam, &[], guides).unwrap();
+        let img = c.rgba(&scene, &cam, SIZE.0, SIZE.1).unwrap();
+        let drawn: Vec<[u8; 4]> = pixels(&img).collect();
+        let white = |x: f64, up: f64| {
+            // On the round `up` degrees from its foot, and past 90 on along the top.
+            let (sin, cos) = up.min(90.0).to_radians().sin_cos();
+            let p = Vec3::new(x, 10.0 - 10.0 * cos + (up - 90.0).max(0.0) / 10.0, 10.0 + 10.0 * sin);
+            let (x, y, _) = cam.to_screen(p, f64::from(SIZE.0), f64::from(SIZE.1), scene.radius).unwrap();
+            drawn[(y as u32 * SIZE.0 + x as u32) as usize][..3].iter().all(|&v| v > 225)
+        };
+        for x in (8..=228).map(|k| f64::from(k) * 0.25).filter(|x| ((x - 30.0).abs() - 1.87).abs() > 0.6) {
+            for up in [10.0, 30.0, 50.0, 70.0] {
+                assert_eq!(white(x, up), (x - 30.0).abs() < 1.87, "on the round at x {x}, {up} degrees up, view {turn}");
+            }
+            // The band ends with the round, where the edge is drawn over it.
+            for up in (0..=30).map(|k| 86.0 + f64::from(k)).filter(|_| (x - 30.0).abs() > 1.87) {
+                assert!(!white(x, up), "a stray line where the round meets the top at x {x}, {up}, view {turn}");
+            }
+        }
+    }
 }
 
 fn colors_of(c: [[f32; 3]; 2]) -> [[u8; 3]; 2] {

@@ -604,6 +604,21 @@ of the thread then advancing that many pitches.
 - **For translators:** a count of grooves wound together; not the turns of one groove along the
   thread, and not the end the thread starts from.
 
+### isophote
+
+A line on a surface along which the angle between the surface and a light direction is the same.
+
+It follows the surface alone, so it stays where it is on the model as the view turns. Where two
+faces meet, a line broken at the edge shows that only their positions fit, a line with a corner
+that their directions fit too, and a smooth line that their curvature fits as well.
+
+- **In SolidCraft:** the Isophotes stripe pattern in Zebra Analysis's details; `inspect.zebra`
+  takes it as `pattern: isophote`, with the light's direction as `light.direction`.
+- **Don't use:** contour, light line.
+- **Elsewhere:** line of equal brightness.
+- **For translators:** a line of equal lighting, not an isocurve (a curve along which one of a
+  face's own parameters is constant) and not a contour at one height.
+
 ### item number
 
 The number that names a row of a bill of materials, the one a parts list and a balloon show.
@@ -703,6 +718,21 @@ revision or the copy was changed in the design, and update the copy. A copy from
 - **Don't use:** link (a design's link to another file is something else), reference, source.
 - **Elsewhere:** library link, catalog origin.
 - **For translators:** a note of where a copy came from; not a shop receipt or a payment.
+
+### light line
+
+The highlight of one straight light on a surface: the points whose normal, drawn out as a line, meets the light.
+
+It follows the surface and the place of the light, not the eye, so it stays where it is on the
+model as the view turns. Where two faces meet it reads as an *isophote* does: a break
+shows that only their positions fit, a corner that their directions fit too, and a smooth line
+that their curvature fits as well.
+
+- **In SolidCraft:** the Light line pattern in Zebra Analysis's details; `inspect.zebra` takes it
+  as `pattern: light_line`, with the light as the line through `light.at` along `light.direction`.
+- **Don't use:** highlight, which marks what is selected or under the pointer.
+- **Elsewhere:** highlight line.
+- **For translators:** the bright line seen on the surface, not the lamp it comes from.
 
 ### line group
 

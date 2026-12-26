@@ -615,6 +615,8 @@ inspect.socket_reach .edge Point3
 inspect.thickness .edge_margin LengthExpr
 inspect.thickness .max LengthExpr
 inspect.thickness .min LengthExpr
+inspect.zebra .light<ZebraLightParams>.at Point3
+inspect.zebra .light<ZebraLightParams>.width LengthExpr
 joint.edit .offset LengthExpr
 joint.edit .offset_x LengthExpr
 joint.edit .offset_y LengthExpr

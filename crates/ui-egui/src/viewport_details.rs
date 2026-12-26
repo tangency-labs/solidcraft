@@ -5,6 +5,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use solidcraft_engine::{
+    schema::surface_analysis::ZebraPattern,
     status_details::ContinuityDetail,
     status_items::{StatusItem, StatusSetting},
 };
@@ -37,6 +38,12 @@ fn axis(value: [f64; 3]) -> DetailValue {
     };
     DetailValue::Axis { value, current }
 }
+/// Zebra's patterns in the order its card lists them, with their names.
+const ZEBRA_PATTERNS: [(ZebraPattern, &str); 3] = [
+    (ZebraPattern::Reflection, "ui.details_zebra_reflection"),
+    (ZebraPattern::Isophote, "ui.details_zebra_isophotes"),
+    (ZebraPattern::LightLine, "ui.details_zebra_light_line"),
+];
 const BUILD_AXES: [([f64; 3], &str); 6] = [
     ([1.0, 0.0, 0.0], "+X"),
     ([-1.0, 0.0, 0.0], "−X"),
@@ -67,6 +74,7 @@ fn selected<'a>(app: &SolveApp, rows: &'a [ContinuityDetail]) -> Option<&'a Cont
 
 pub(crate) fn primary(effect: &StatusItem) -> &'static str {
     match effect.setting {
+        StatusSetting::Zebra { pattern: ZebraPattern::LightLine, .. } => "width",
         StatusSetting::Draft { .. } | StatusSetting::Overhang { .. } => "angle",
         StatusSetting::Zebra { .. } => "stripes",
         StatusSetting::Accessibility { .. } => "direction",
@@ -93,9 +101,24 @@ pub(crate) fn description(app: &SolveApp, effect: &StatusItem) -> Details {
                 field("angle", "ui.details_overhang_limit", number(angle_deg, 0.0, 90.0, "°")),
             ];
         }
-        StatusSetting::Zebra { stripes } => {
-            details.caption = Some(tr(msg!("ui.details_zebra_caption")));
-            details.settings.push(field("stripes", "ui.details_stripes", DetailValue::Slider { value: stripes, min: 1.0, max: 200.0 }));
+        StatusSetting::Zebra { stripes, pattern, light } => {
+            details.caption = Some(match pattern {
+                ZebraPattern::Reflection => tr(msg!("ui.details_zebra_caption")),
+                ZebraPattern::Isophote => tr(msg!("ui.details_zebra_isophotes_caption")),
+                ZebraPattern::LightLine => tr(msg!("ui.details_zebra_light_line_caption")),
+            });
+            let options = ZEBRA_PATTERNS.iter().map(|(_, name)| solidcraft_ui_text::tr_by_id(name).to_owned()).collect();
+            let selected = ZEBRA_PATTERNS.iter().position(|(p, _)| *p == pattern).unwrap_or_default();
+            details.settings.push(field("pattern", "ui.details_zebra_pattern", DetailValue::Choice { selected, options }));
+            // A reflection has no light to place.
+            if let Some(light) = light {
+                details.settings.push(field("light", "ui.details_zebra_light", axis(light.direction)));
+            }
+            // The light line is one line, as wide as asked.
+            details.settings.push(match light.and_then(|light| light.width_mm) {
+                Some(width) => field("width", "ui.width", length(app, width)),
+                None => field("stripes", "ui.details_stripes", DetailValue::Slider { value: stripes, min: 1.0, max: 200.0 }),
+            });
         }
         StatusSetting::Accessibility { direction } => {
             details.caption = Some(tr(msg!("ui.details_access_caption")));
@@ -303,7 +326,35 @@ pub(crate) fn edit_params(app: &SolveApp, effect: &StatusItem, id: &str, value: 
             };
             Some(json!({"direction":direction,"angle":angle,"angle_tolerance_deg":angle_tolerance_deg}))
         }
-        StatusSetting::Zebra { stripes } => Some(json!({"stripes":if id=="stripes"{scalar(value)?}else{stripes}})),
+        StatusSetting::Zebra { stripes, pattern, light } => {
+            let shown = pattern;
+            let pattern = match (id, value) {
+                ("pattern", DetailValue::Choice { selected, .. }) => ZEBRA_PATTERNS.get(*selected)?.0,
+                _ => shown,
+            };
+            let mut params = json!({});
+            // The light line has no number of stripes to hand on.
+            if shown != ZebraPattern::LightLine && pattern != ZebraPattern::LightLine {
+                params["stripes"] = json!(if id == "stripes" { scalar(value)? } else { stripes });
+            }
+            if pattern != ZebraPattern::Reflection {
+                params["pattern"] = json!(pattern);
+                if let Some(light) = light {
+                    params["light"] = json!({"direction":if id=="light"{axis_value(value)?}else{light.direction}});
+                    if pattern == ZebraPattern::LightLine {
+                        // In mm, said so. A light turned another way finds its place anew: through
+                        // the old point it could run through the model.
+                        if let Some(width) = if id == "width" { Some(scalar(value)?) } else { light.width_mm } {
+                            params["light"]["width"] = json!(format!("{width} mm"));
+                        }
+                        if let Some(at) = light.at.filter(|_| id != "light") {
+                            params["light"]["at"] = json!(at);
+                        }
+                    }
+                }
+            }
+            Some(params)
+        }
         StatusSetting::Accessibility { direction } => Some(json!({"direction":if id=="direction"{axis_value(value)?}else{direction}})),
         StatusSetting::Curvature { radius_mm } => Some(json!({"radius":if id=="radius"{scalar(value)?}else{radius_mm}})),
         // Lengths in mm, said so: a bare number would be read in the design's unit.

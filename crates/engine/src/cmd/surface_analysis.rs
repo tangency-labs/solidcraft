@@ -6,7 +6,7 @@
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_feature_fabrication::overhang::{Settings, report_body};
-use solidcraft_geom::prelude::*;
+use solidcraft_geom::{Aabb3, prelude::*};
 
 use super::CommandSpec;
 use crate::params::{bad, bool_, direction3, num, num_any, str_, vec3};
@@ -36,7 +36,15 @@ pub static COMMANDS: &[CommandSpec] = &[
         .at("SKETCH", "INSPECT")
         .icon("zebra")
         .noundo()
-        .params("stripes?: number across the view (default 12); clear?: true turns the analysis off"),
+        .params(
+            "stripes?: number across the view (default 12); pattern?: reflection (default: light bars mirrored to the viewer, so the stripes move \
+             over the model as the view turns), isophote (bands of equal angle to the light, which stay where they are on the model) or \
+             light_line (the highlight of one straight light: where the surface's normal points at it, on the side the light is on; it \
+             stays where it is on the model too, and is 1 stripe); light?: {direction: X, Y, Z or [x,y,z]} for isophote and light_line only \
+             (default +Z), for light_line also at?: [x,y,z] a point the light runs through (default beside the visible bodies: above, or in \
+             front for a light closer to Z than 45°) and width?: the band's width on a flat face, a length (default a twentieth of the \
+             visible bodies' size); clear?: true turns the analysis off",
+        ),
     CommandSpec::new("inspect.draft", "Draft Analysis", crate::checked!("inspect.draft", draft))
         .contract(&DRAFT)
         .output(output_schema_for::<contract::AnalysisResult>)
@@ -191,7 +199,7 @@ impl SurfaceAnalysis {
     /// The command that turns this analysis on.
     pub fn command(self) -> &'static str {
         match self {
-            SurfaceAnalysis::Zebra { .. } => "inspect.zebra",
+            SurfaceAnalysis::Zebra { .. } | SurfaceAnalysis::LightLine { .. } => "inspect.zebra",
             SurfaceAnalysis::Draft { .. } => "inspect.draft",
             SurfaceAnalysis::Overhang { .. } => OVERHANG_COMMAND,
             SurfaceAnalysis::Curvature { .. } => "inspect.curvature_map",
@@ -236,8 +244,10 @@ fn turn_on(s: &mut Session, p: &Value, a: SurfaceAnalysis) -> Option<contract::A
     s.status_analysis_changed((!bool_(p, "clear").unwrap_or(false)).then_some(crate::status_items::StatusId::SurfaceAnalysis));
     s.refresh_display();
     let vector = |v: Vec3| [v.x, v.y, v.z];
+    let zebra = |contract::ShownZebra { stripes, pattern, light }| contract::Analysis::Zebra { stripes, pattern, light };
     s.analysis.map(|a| match a {
-        SurfaceAnalysis::Zebra { stripes } => contract::Analysis::Zebra { stripes },
+        SurfaceAnalysis::Zebra { stripes, light } => zebra(contract::ShownZebra::stripes(stripes, light)),
+        SurfaceAnalysis::LightLine { direction, at, width } => zebra(contract::ShownZebra::light_line(direction, at, width)),
         SurfaceAnalysis::Draft { pull, angle } => contract::Analysis::Draft { pull: vector(pull), angle },
         SurfaceAnalysis::Overhang { direction, angle, angle_tolerance_deg } => {
             contract::Analysis::Overhang { direction: vector(direction), angle, angle_tolerance_deg }
@@ -250,11 +260,63 @@ fn turn_on(s: &mut Session, p: &Value, a: SurfaceAnalysis) -> Option<contract::A
 }
 
 fn zebra(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "inspect.zebra";
     let stripes = num_any(p, "stripes").unwrap_or(12.0);
     if !(stripes.is_finite() && (1.0..=200.0).contains(&stripes)) {
-        return Err(bad("inspect.zebra", "`stripes` must be 1…200"));
+        return Err(bad(cmd, "`stripes` must be 1…200"));
     }
-    set(s, p, SurfaceAnalysis::Zebra { stripes })
+    // Only these two are read by the contract: the older keys keep their looser reading.
+    let lines: contract::ZebraParams = crate::schema::read(cmd, &json!({"pattern": p.get("pattern"), "light": p.get("light")}))?;
+    let light = match lines.pattern.unwrap_or_default() {
+        contract::ZebraPattern::Isophote => {
+            if lines.light.as_ref().is_some_and(|light| light.at.is_some() || light.width.is_some()) {
+                return Err(bad(cmd, "`light.at` and `light.width` need `pattern`: \"light_line\"; isophotes take only the light's direction"));
+            }
+            Some(lines.light.map_or(Vec3::Z, |light| light.direction.into()))
+        }
+        contract::ZebraPattern::LightLine => {
+            if p.get("stripes").is_some_and(|n| !n.is_null()) && stripes != 1.0 {
+                return Err(bad(cmd, "`stripes` must be 1 with `pattern`: \"light_line\", which has one light"));
+            }
+            let line = light_line(s, cmd, lines.light)?;
+            return set(s, p, line);
+        }
+        contract::ZebraPattern::Reflection if lines.light.is_some() => {
+            return Err(bad(cmd, "`light` needs `pattern`: \"isophote\" or \"light_line\"; a reflection has no light to place"));
+        }
+        contract::ZebraPattern::Reflection => None,
+    };
+    set(s, p, SurfaceAnalysis::Zebra { stripes, light })
+}
+
+/// Zebra's light line for `light`, what it leaves out taken from the box round the visible bodies.
+/// Found once, as the command runs, so the line stays where it is while the view turns and while
+/// the model is edited.
+fn light_line(s: &Session, cmd: &str, light: Option<contract::ZebraLightParams>) -> Result<SurfaceAnalysis> {
+    let (direction, at, width) = light.map_or((Vec3::Z, None, None), |light| (light.direction.into(), light.at, light.width));
+    let width = match width {
+        Some(width) => Some(expr_mm(s, &width.0).map_err(|err| bad(cmd, format!("light.width: {err}")))?),
+        None => None,
+    };
+    if width.is_some_and(|width| !(width > 0.0 && width < MAX_THICKNESS)) {
+        return Err(bad(cmd, format!("`light.width` must be more than 0 and less than {MAX_THICKNESS} mm")));
+    }
+    let (at, width) = match (at, width) {
+        (Some(at), Some(width)) => (at.0, width),
+        (at, width) => {
+            let world = s.world_state()?;
+            let shown = world.bodies.iter().filter(|b| s.overhang_body_visible(b)).map(|b| b.mesh_bounds());
+            let shown = shown.fold(Aabb3::EMPTY, |all, one| all.union(&one));
+            let across = shown.diagonal();
+            // With nothing to look at yet, as for a body 100 mm across at the origin.
+            let (middle, across) = if !shown.is_empty() && across > 0.0 { (shown.center(), across) } else { (Vec3::ZERO, 100.0) };
+            // Straight above, so the line crosses the faces that look up; a light that runs up
+            // stands in front instead, where the Front view looks from.
+            let side = if direction.z.abs() > std::f64::consts::FRAC_1_SQRT_2 { -Vec3::Y } else { Vec3::Z };
+            (at.map_or(middle + side * across, |at| at.0), width.unwrap_or(across / 20.0))
+        }
+    };
+    Ok(SurfaceAnalysis::LightLine { direction, at, width })
 }
 
 fn draft(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2066,7 +2128,7 @@ mod tests {
                 if single {
                     assert_eq!(s.analysis, None, "single-mode successful zero-result replacement retains its existing clear semantics");
                 } else {
-                    assert_eq!(s.analysis, Some(SurfaceAnalysis::Zebra { stripes: 14.5 }), "legacy zero result preserves shading");
+                    assert_eq!(s.analysis, Some(SurfaceAnalysis::Zebra { stripes: 14.5, light: None }), "legacy zero result preserves shading");
                 }
                 let expected = if single { vec![StatusId::Section] } else { vec![StatusId::SurfaceAnalysis, StatusId::Section] };
                 for policy in [true, false, true] {
@@ -2099,7 +2161,7 @@ mod tests {
             let items = status(&mut s);
             let expected = if continuity_first { vec![Continuity, SurfaceAnalysis, Section] } else { vec![SurfaceAnalysis, Continuity, Section] };
             assert_eq!(items.iter().map(|item| item.id).collect::<Vec<_>>(), expected);
-            assert_eq!(s.analysis, Some(crate::SurfaceAnalysis::Zebra { stripes: 14.5 }));
+            assert_eq!(s.analysis, Some(crate::SurfaceAnalysis::Zebra { stripes: 14.5, light: None }));
             assert_eq!(s.continuity.len(), 1);
             let before = (items.clone(), s.status_order.clone(), s.latest_analysis, s.revision, s.continuity.clone());
             for (command, params) in [
@@ -2190,7 +2252,32 @@ mod tests {
         let mut s = Session::default();
         assert!(status(&mut s).is_empty());
         for (command, params, setting, has_key) in [
-            ("inspect.zebra", json!({"stripes": 12.5}), StatusSetting::Zebra { stripes: 12.5 }, false),
+            (
+                "inspect.zebra",
+                json!({"stripes": 12.5}),
+                StatusSetting::Zebra { stripes: 12.5, pattern: contract::ZebraPattern::Reflection, light: None },
+                false,
+            ),
+            (
+                "inspect.zebra",
+                json!({"stripes": 12.5, "pattern": "isophote", "light": {"direction": [0, -2, 0]}}),
+                StatusSetting::Zebra {
+                    stripes: 12.5,
+                    pattern: contract::ZebraPattern::Isophote,
+                    light: Some(contract::ZebraLight { direction: [0.0, -1.0, 0.0], at: None, width_mm: None }),
+                },
+                false,
+            ),
+            (
+                "inspect.zebra",
+                json!({"pattern": "light_line", "light": {"direction": "X", "at": [0, 50, 7], "width": "4 mm"}}),
+                StatusSetting::Zebra {
+                    stripes: 1.0,
+                    pattern: contract::ZebraPattern::LightLine,
+                    light: Some(contract::ZebraLight { direction: [1.0, 0.0, 0.0], at: Some([0.0, 50.0, 7.0]), width_mm: Some(4.0) }),
+                },
+                false,
+            ),
             ("inspect.draft", json!({"pull": [0, -2, 0], "angle": 3.25}), StatusSetting::Draft { pull: [0.0, -1.0, 0.0], angle_deg: 3.25 }, true),
             ("inspect.environment_map", json!({}), StatusSetting::Environment, false),
             ("inspect.accessibility", json!({"direction": [-3, 0, 0]}), StatusSetting::Accessibility { direction: [-1.0, 0.0, 0.0] }, true),
@@ -2479,7 +2566,7 @@ mod tests {
         s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
         let undo = s.undo.len();
         s.execute("inspect.zebra", &json!({"stripes": 20})).unwrap();
-        assert_eq!(s.analysis, Some(SurfaceAnalysis::Zebra { stripes: 20.0 }));
+        assert_eq!(s.analysis, Some(SurfaceAnalysis::Zebra { stripes: 20.0, light: None }));
         s.execute("inspect.draft", &json!({"pull": [0, 0, 2], "angle": 3})).unwrap();
         assert!(matches!(s.analysis, Some(SurfaceAnalysis::Draft { angle, .. }) if angle == 3.0));
         s.execute("inspect.curvature_map", &json!({})).unwrap();

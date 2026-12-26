@@ -374,7 +374,7 @@ pub fn start_hook(app: &mut SolveApp, id: &str) -> bool {
     // Surface analyses toggle: a second click turns the same one off.
     use solidcraft_engine::SurfaceAnalysis as A;
     let same = match (id, app.session.analysis) {
-        ("inspect.zebra", Some(A::Zebra { .. })) => Some(true),
+        ("inspect.zebra", Some(A::Zebra { .. } | A::LightLine { .. })) => Some(true),
         ("inspect.draft", Some(A::Draft { .. })) => Some(true),
         ("inspect.overhang", Some(A::Overhang { .. })) => Some(true),
         ("inspect.curvature_map", Some(A::Curvature { .. })) => Some(true),
