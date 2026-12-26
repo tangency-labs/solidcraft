@@ -1189,6 +1189,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     Field::text("name", "Name", &mut name, ""),
                     Field::choice("ex_dir", "Direction", &mut new_mode, &["One Side", "Two Sides", "Symmetric"]),
                     Field::pick_choice("ex_ext", "Extent Type", &mut extent, &["Distance", "To Object", "All", "To Next"], &mut picked_extent)
+                        .with_help(&extrude_tip("Extent Type", tr!("ui.extrude_extent_tip")))
                         .reveals(&[TO_OBJECT]),
                 ],
             );
@@ -1312,17 +1313,22 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let second_wall = *wall_side == 3;
             let kept = keep_removed_value(&d.extra);
             let mut keep = kept;
-            let mut options = vec![Field::toggle("thin", "Thin Extrude", thin)];
+            let thin_tip = extrude_tip("Thin Extrude", tr!("ui.extrude_thin_tip"));
+            let reverse_tip = extrude_tip("Reverse Direction", tr!("ui.extrude_reverse_tip"));
+            let location_tip = extrude_tip("Wall Location", tr!("ui.extrude_location_tip"));
+            let wall_tip = extrude_tip("Wall Thickness", tr!("ui.extrude_wall_tip"));
+            let outside_tip = extrude_tip("Thickness Outside", tr!("ui.extrude_outside_tip"));
+            let mut options = vec![Field::toggle("thin", "Thin Extrude", thin).with_help(&thin_tip)];
             if *direction != 2 {
-                options.push(Field::toggle("reverse", "Reverse Direction", &mut reverse));
+                options.push(Field::toggle("reverse", "Reverse Direction", &mut reverse).with_help(&reverse_tip));
             }
             if was_thin {
                 options.extend([
-                    Field::choice("ex_wall", "Wall Location", wall_side, &WALL_LABELS),
-                    Field::positive("wall", "Wall Thickness", wall, ""),
+                    Field::choice("ex_wall", "Wall Location", wall_side, &WALL_LABELS).with_help(&location_tip),
+                    Field::positive("wall", "Wall Thickness", wall, "").with_help(&wall_tip),
                 ]);
                 if second_wall {
-                    options.push(Field::positive("wall2", "Thickness Outside", wall2, ""));
+                    options.push(Field::positive("wall2", "Thickness Outside", wall2, "").with_help(&outside_tip));
                 }
             }
             if cuts {
@@ -1352,6 +1358,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let old_start = if object_on(&d.inputs, FROM_OBJECT) { 2 } else { usize::from(*offset_start) };
             let mut start_mode = old_start;
             let expanded = old_start != 0 || *taper_present || !taper2.trim().is_empty();
+            let taper_tip = extrude_tip("Taper Angle", tr!("ui.extrude_taper_tip"));
             let mut fields =
                 vec![Field::choice("ex_start", "Start", &mut start_mode, &["Profile Plane", "Offset", "From Object"]).reveals(&[FROM_OBJECT])];
             if old_start != 0 {
@@ -1365,7 +1372,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let step_first = |text: &str, delta| angle_step(if text.trim().is_empty() { "0°" } else { text }, delta, 1.0, None);
             let step_second = |text: &str, delta| step_first(if text.trim().is_empty() { &first } else { text }, delta);
             if extrude_taper_shown(*direction, *thin, old_start == 1 && symmetric) {
-                fields.push(Field::step("taper", "Taper Angle", taper, "", "1°", &step_first));
+                fields.push(Field::step("taper", "Taper Angle", taper, "", "1°", &step_first).with_help(&taper_tip));
                 if two_sided(*direction) && !*all2 && !object_on(&d.inputs, TO_OBJECT2) {
                     fields.push(Field::step("taper2", "ui.taper_angle_2", taper2, &first, "1°", &step_second));
                 }
