@@ -1019,8 +1019,9 @@ pub fn offset_faces_keeping(
         // no valid body (its pointer check failing): moved again with the put-back building an
         // End across a notch split along the notch's line, as a fillet's second try does
         // ([`crate::blend`]'s `SplitEnds`). Only here, so that a move the first put-back
-        // builds keeps its result.
+        // builds keeps its result. Refused too, it leaves the first refusal's words and code.
         Err(refused @ Error::NotSolidBecause(crate::SolidTest::PointersInvalid)) => {
+            let failed = crate::session::failed_so_far();
             match offset_faces_in(
                 body,
                 order,
@@ -1036,6 +1037,7 @@ pub fn offset_faces_keeping(
                 }
                 Err(_) => {
                     crate::session::note_back(note);
+                    crate::session::failure_back(failed);
                     Err(refused)
                 }
             }
