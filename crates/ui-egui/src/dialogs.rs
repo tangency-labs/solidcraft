@@ -19,8 +19,7 @@ use solidcraft_engine::geom::Aabb3;
 
 use crate::SolveApp;
 use crate::selection::{
-    self, AXES, AXIS_PICKS, Accept, BODIES, CURVES, EDGES, FACES, PLANAR_FACES, PLANES, PROFILES, SelInput, SelectionExt as _, point_value as pt,
-    polyline_mid,
+    self, AXES, Accept, BODIES, CURVES, EDGES, FACES, PLANAR_FACES, PLANES, PROFILES, SelInput, SelectionExt as _, point_value as pt, polyline_mid,
 };
 use crate::tool_modifiers::{Audit, Scope, ToolModifiers};
 use crate::viewport::Hit;
@@ -304,7 +303,7 @@ crate::dialog_descriptor::dialog_descriptors! {
             FeatureKind::ConstructionPlane { plane: PlaneRef::Offset { distance, .. } }) {
             offset: String = "0 mm".into() => shown_expr(distance, ValueKind::Length),
         } => json!({"offset": offset});
-        AnglePlane("construct.plane.at_angle", "PLANE AT ANGLE", [("Plane", PLANES | PLANAR_FACES, false), ("Axis", AXIS_PICKS, false)],
+        AnglePlane("construct.plane.at_angle", "PLANE AT ANGLE", [("Plane", PLANES | PLANAR_FACES, false), (SelInput::axis("Axis"))],
             FeatureKind::ConstructionPlane { plane: PlaneRef::AtAngle { angle, direction_only, through_axis, .. } }) {
             angle: String = "45 deg".into() => shown_expr(angle, ValueKind::Angle),
             direction_only: bool = false => *direction_only,
@@ -469,8 +468,11 @@ crate::dialog_descriptor::dialog_descriptors! {
                 operation: usize,
                 opts: crate::dialogs_sweep::SweepOpts,
             },
-            /// Halfway between two planes or planar faces.
-            Midplane,
+            /// Halfway between two planes or planar faces. Of planes that meet, `other_bisector`
+            /// halves the larger angle (#36621).
+            Midplane {
+                other_bisector: bool,
+            },
             /// An imported mesh body rebuilt as editable faces (#3001).
             MeshConvert {
                 tolerance: String,
@@ -618,18 +620,22 @@ crate::dialog_descriptor::dialog_descriptors! {
                 slice: bool,
                 thickness: String,
             },
-            /// Measure one or two picked items (vertices, edges, faces), or the spacing of several
-            /// round ones: the result of the last measurement and the items it was for.
+            /// Measure one or two picked items (vertices, edges, faces), the spacing of several round
+            /// ones or the area inside several edges: the result of the last measurement and the items it was for.
             Measure {
                 /// Show an additional metric or inch readout without changing design units.
                 dual_units: bool,
                 /// Picks add up past two, to measure the spacing of round edges and holes along
                 /// a row or round a bolt circle (#10170). Off, a third pick starts over.
                 spacing: bool,
+                /// Picks add up past two, to measure the area inside the edges of a closed loop
+                /// (#37717). One of this and `spacing` is on at a time.
+                enclosed: bool,
                 result: Option<Value>,
                 of: Vec<Sel>,
-                /// The design `result` measured ([`measured_design`]).
-                at: Option<(String, usize, u64)>,
+                /// The design `result` measured ([`measured_design`]), and the section where it
+                /// measured a cut face.
+                at: Option<((String, usize, u64), Option<crate::cut_face::CutBy>)>,
                 /// The measure chosen in the panel (centre, min or max); `None` follows the result's
                 /// own default (centre where a round item gives one).
                 show: Option<Shown>,
@@ -753,6 +759,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 tolerance: f64,
                 /// Put the drawing's 0,0 on the model's origin instead of the camera target.
                 zero_origin: bool,
+                /// Leave out the edges where two faces run smoothly into each other (#37109).
+                omit_tangent: bool,
             },
             /// Insert SVG / DXF: where the picked drawing goes (`dialogs_insert_drawing`).
             InsertDrawing(crate::dialogs_insert_drawing::Place),
@@ -1298,6 +1306,11 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
         prepared.coalesce_undo("Align");
     } else if d.editing.is_none() && matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. })) {
         prepared.coalesce_undo("Split Face");
+    } else if matches!(d.kind, Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { .. }))
+        && crate::sketch_modify_ui::several_destinations(&d.inputs, &d.extra)
+    {
+        // One command for each To point (#36933), one Undo for all the copies.
+        prepared.coalesce_undo("Move/Copy Sketch Entities");
     }
     let revision = app.session.revision;
     let replies = app.session.accept_commands(prepared).map_err(|e| e.to_string())?;
@@ -1516,6 +1529,7 @@ pub(crate) fn fits(a: Accept, s: &Sel) -> bool {
         Sel::ExternalSketchCurve { .. } => a & selection::SKETCH_LINES != 0,
         Sel::Vertex { .. } => a & selection::VERTICES != 0,
         Sel::PointCloudPoint { .. } => a & selection::CLOUD_POINTS != 0,
+        Sel::CutFace { .. } => a & selection::CUT_FACES != 0,
         Sel::Feature { .. } => a & selection::FEATURES != 0,
         // Sketch points go into a sketch command's own inputs (Entities, a base point), so a
         // box selection and a pre-selection reach them the way a click already does.
@@ -1772,7 +1786,7 @@ impl Dialog {
             .named(s.doc.unique_name("Extrude")),
             "solid.revolve" => Dialog::new(
                 Kind::Revolve { angle: "360 deg".into(), operation: 0, axis: None },
-                vec![SelInput::new("Profile", PROFILES | PLANAR_FACES, true), SelInput::new("Axis", AXIS_PICKS, false)],
+                vec![SelInput::new("Profile", PROFILES | PLANAR_FACES, true), SelInput::axis("Axis")],
             ),
             "solid.fillet" => Dialog::new(fillet_kind(&fillet_radius_default(app), false), vec![SelInput::new("Edges", EDGES | FACES, true)]),
             "solid.chamfer" => Dialog::new(fillet_kind(&length_default(s, "1"), true), vec![SelInput::new("Edges", EDGES | FACES, true)]),
@@ -1881,7 +1895,7 @@ impl Dialog {
             // Plane, Axis and Point open as the method their picks call for (`dialogs_auto`).
             _ if solidcraft_engine::cmd::is_construct_tool(id) => return auto::start(app, id),
             "construct.plane.midplane" => Dialog::new(
-                Kind::Midplane,
+                Kind::Midplane { other_bisector: false },
                 vec![SelInput::new("First plane", PLANES | PLANAR_FACES, false), SelInput::new("Second plane", PLANES | PLANAR_FACES, false)],
             ),
             // Its Plane may stay empty: a straight edge or sketch line alone places the plane (#17274).
@@ -1921,9 +1935,10 @@ impl Dialog {
                 },
                 crate::dialogs_thread::inputs(),
             ),
-            "material.assign" => {
-                Dialog::new(Kind::Material { index: usize::MAX, editor: Default::default() }, vec![SelInput::new("Bodies", BODIES, true)])
-            }
+            "material.assign" => Dialog::new(
+                Kind::Material { index: usize::MAX, editor: Default::default() },
+                vec![SelInput::new("Bodies", selection::BODY_OR_FEATURE, true)],
+            ),
             "inspect.section" => Dialog::new(
                 Kind::Section {
                     placement: Default::default(),
@@ -1940,7 +1955,16 @@ impl Dialog {
                 vec![section::input()],
             ),
             "inspect.measure" => Dialog::new(
-                Kind::Measure { dual_units: false, spacing: false, result: None, of: Vec::new(), at: None, show: None, labels: Default::default() },
+                Kind::Measure {
+                    dual_units: false,
+                    spacing: false,
+                    enclosed: false,
+                    result: None,
+                    of: Vec::new(),
+                    at: None,
+                    show: None,
+                    labels: Default::default(),
+                },
                 vec![SelInput::new(
                     "Items",
                     FACES
@@ -1956,7 +1980,8 @@ impl Dialog {
                         | selection::CONSTRUCTION_POINTS
                         | selection::ORIGIN
                         | selection::SNAP_POINTS
-                        | selection::CLOUD_POINTS,
+                        | selection::CLOUD_POINTS
+                        | selection::CUT_FACES,
                     true,
                 )],
             ),
@@ -1979,7 +2004,7 @@ impl Dialog {
             ),
             "solid.pattern.circular" => Dialog::new(
                 Kind::PatternCirc { count: "6".into(), angle: "360 deg".into() },
-                vec![SelInput::new("Objects", BODIES, true), SelInput::new("Axis", AXIS_PICKS, false)],
+                vec![SelInput::new("Objects", BODIES, true), SelInput::axis("Axis")],
             ),
             "solid.loft" => Dialog::new(
                 Kind::Loft {
@@ -2092,7 +2117,7 @@ impl Dialog {
                     at: None,
                     refs: Default::default(),
                 },
-                vec![SelInput::new("Profile", PROFILES | PLANES, false), SelInput::new("Axis", AXIS_PICKS, false)],
+                vec![SelInput::new("Profile", PROFILES | PLANES, false), SelInput::axis("Axis")],
             ),
             "solid.combine" => Dialog::new(
                 Kind::Combine {
@@ -2387,10 +2412,10 @@ impl Dialog {
             let takes = |i: &SelInput| {
                 fits(i.accept, sel)
                     && (as_curve.is_none() || i.accept & CURVES != 0)
-                    && (i.accept != AXIS_PICKS || id != "solid.coil")
+                    && (!i.is_axis() || id != "solid.coil")
                     && (i.multi || i.items.is_empty() || split_trim::adds_plane(&d.kind, i, sel))
                     && (planar_ok || i.accept & FACES != 0 || !matches!(sel, Sel::Face { .. }))
-                    && (i.accept != AXIS_PICKS || takes_as_axis(s, sel))
+                    && (!i.is_axis() || takes_as_axis(s, sel))
                     && (feature_body_ok || i.accept & BODIES == 0 || i.accept & selection::FEATURES == 0)
                     && !i.rejects(sel)
             };
@@ -2432,6 +2457,7 @@ impl Dialog {
         }
         Self::take_component_bodies(app, &mut d);
         crate::sketch_modify_ui::take_drawn_points(app, &mut d, &preselection);
+        crate::cut_face::refuse_selected(&mut d, &preselection);
         // A primitive goes where a face or vertex is picked, standing on a planar face. The Box,
         // Sphere and Torus also go to a sketch point (#9403).
         if let Kind::Primitive { cmd, at, .. } = &mut d.kind {
@@ -2522,7 +2548,7 @@ impl Dialog {
 
     fn sync_material(&mut self, s: &Session) {
         let Kind::Material { index, editor } = &mut self.kind else { return };
-        let bodies = self.inputs.first().map(|input| input.items.body_names()).unwrap_or_default();
+        let bodies = self.inputs.first().map(|input| resolve_sel_body_names(&s.doc, &s.model.state(), &input.items)).unwrap_or_default();
         editor.sync_selection(&s.doc, &bodies, index);
     }
 
@@ -2763,7 +2789,7 @@ impl Dialog {
                 | Kind::AnglePlane { .. }
                 | Kind::TangentPlane { .. }
                 | Kind::PathPlane { .. }
-                | Kind::Midplane
+                | Kind::Midplane { .. }
                 | Kind::Construct { .. }
                 | Kind::Move { .. }
                 // Its editor shows each part where the feature puts it (#28548).
@@ -3073,7 +3099,7 @@ impl Dialog {
     /// or Move's pivot and points (`dialogs_move::sel_point`). Other point inputs take the
     /// centre as a vertex (`circle_centre_pick`).
     pub(crate) fn edge_is_centre(&self, inp: &SelInput) -> bool {
-        inp.accept != selection::AXIS_PICKS
+        !inp.is_axis()
             && (matches!(self.kind, Kind::Move { .. }) || (matches!(self.kind, Kind::Construct { .. }) && inp.accept & selection::VERTICES != 0))
     }
 
@@ -3395,7 +3421,7 @@ impl Dialog {
             return None;
         }
         let coil = matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. });
-        (inp.accept != AXIS_PICKS || if coil { coil_takes_as_axis(s, &sel) } else { takes_as_axis(s, &sel) })
+        (!inp.is_axis() || if coil { coil_takes_as_axis(s, &sel) } else { takes_as_axis(s, &sel) })
             .then_some(sel)
             .filter(|sel| crate::dialogs_assembly::alignment_accepts(s, self, sel))
     }
@@ -3885,8 +3911,10 @@ impl Dialog {
         }
         self.focus = true;
         // A measurement is between two items: a third pick starts over from the last one. With
-        // the panel's spacing option on, picks add up instead, as far as one measurement takes.
-        let most = if matches!(self.kind, Kind::Measure { spacing: true, .. }) { MEASURE_SPACING_ITEMS } else { 2 };
+        // the panel's spacing or area option on, picks add up instead, as far as one measurement
+        // takes.
+        let most =
+            if matches!(self.kind, Kind::Measure { spacing: true, .. } | Kind::Measure { enclosed: true, .. }) { MEASURE_SEVERAL_ITEMS } else { 2 };
         if matches!(self.kind, Kind::Measure { .. }) && inp.items.len() > most {
             let keep = inp.items.split_off(inp.items.len() - 1);
             inp.items = keep;
@@ -4309,7 +4337,7 @@ impl Dialog {
     /// chain holds it. In Frame Member's path only row `row`'s entries go: a line, or a pair's two points.
     pub(crate) fn remove_listed(&mut self, s: &Session, i: usize, row: usize, item: &Sel) {
         if matches!(self.kind, Kind::Section { .. }) {
-            section::remove(self, row);
+            section::remove(s, self, row);
             return;
         }
         let shell_chain = i == 0 && self.shell_faces(s).is_some();
@@ -5417,7 +5445,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::Mirror => "MIRROR",
         Kind::Measure { .. } => "MEASURE",
         Kind::Material { .. } => "PHYSICAL MATERIAL",
-        Kind::Midplane => "MIDPLANE",
+        Kind::Midplane { .. } => "MIDPLANE",
         Kind::MeshConvert { .. } => "CONVERT MESH",
         Kind::MeshReduce { .. } => "REDUCE MESH",
         Kind::MeshSectionStack { .. } => "SECTION STACK",
@@ -5572,7 +5600,7 @@ pub(crate) fn hint(inp: &SelInput) -> &'static str {
     let a = inp.accept;
     if a & PROFILES != 0 {
         "click profiles in the view"
-    } else if a == AXIS_PICKS {
+    } else if inp.is_axis() {
         "click an axis, a sketch line, a straight or circular edge, or a cylinder face"
     } else if a & EDGES != 0 {
         "click edges or faces"
@@ -5859,10 +5887,7 @@ fn switch_pattern_type(d: &mut Dialog, session: &Session, cur: usize, ty: usize)
                 SelInput::new("Direction 2", AXES | EDGES, false),
             ],
         ),
-        1 => (
-            Kind::PatternCirc { count: "6".into(), angle: "360 deg".into() },
-            vec![SelInput::new("Objects", BODIES, true), SelInput::new("Axis", AXIS_PICKS, false)],
-        ),
+        1 => (Kind::PatternCirc { count: "6".into(), angle: "360 deg".into() }, vec![SelInput::new("Objects", BODIES, true), SelInput::axis("Axis")]),
         _ => (
             Kind::PathPattern {
                 count: "4".into(),
@@ -6161,7 +6186,7 @@ pub(crate) fn selection_label(s: &Session, names: crate::prefs::OriginPlaneNames
     {
         return label;
     }
-    let axis = (inp.accept == selection::AXIS_PICKS || matches!(d.kind, Kind::Section { .. })) && round_axis(s, item).is_some();
+    let axis = (inp.is_axis() || matches!(d.kind, Kind::Section { .. })) && round_axis(s, item).is_some();
     let sketch_name = |id| s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_else(|| tr!("browser.sketch_name", number = &id.to_string()));
     // Another sketch's point (a Sphere's centre, #9403), named as Select Other names it.
     let external_point = |sketch: u64, id: &str| {
@@ -6207,6 +6232,7 @@ pub(crate) fn selection_label(s: &Session, names: crate::prefs::OriginPlaneNames
         // Points picked on one face are told apart by where they are (#24384).
         Sel::Face { body, index, point } if inp.places => format!("{body} · face {index} · {}", crate::snap_wake::label(*point)),
         Sel::Face { body, index, .. } => format!("{body} · face {index}"),
+        Sel::CutFace { body, .. } => tr!("cut_face.of_body", body = body),
         Sel::Edge { body, index, .. } if matches!(d.kind, Kind::Section { .. }) => {
             let kind = if axis { tr!("section.refs_rim") } else { tr!("Edge") };
             format!("{body} · {kind} {}", index.saturating_add(1))
@@ -8224,14 +8250,15 @@ fn fill_cells_between(
     out
 }
 
-/// The most picks Measure keeps with its spacing option on: what `inspect.measure` takes.
-const MEASURE_SPACING_ITEMS: usize = 64;
+/// The most picks Measure keeps with its spacing or area option on: what `inspect.measure` takes.
+const MEASURE_SEVERAL_ITEMS: usize = 64;
 
 /// Measure again when the picked items or the design changed (a parameter edited, undo, a script
-/// or an agent), as the quick readout does: the panel never shows the design as it was.
+/// or an agent) or the section a picked cut face is part of, as the quick readout does: the panel
+/// never shows the design as it was.
 fn update_measure(app: &SolveApp, d: &mut Dialog) {
     let items: Vec<Sel> = sels(d, 0).to_vec();
-    let now = Some(measured_design(&app.session));
+    let now = Some((measured_design(&app.session), crate::cut_face::cut_by(&app.session, &items)));
     if let Kind::Measure { result, of, at, labels, .. } = &mut d.kind
         && (*of != items || *at != now)
     {
@@ -8239,9 +8266,11 @@ fn update_measure(app: &SolveApp, d: &mut Dialog) {
         if *of != items {
             *labels = Default::default();
         }
-        *result = if items.is_empty() { None } else { Some(app.session.measure_items(&items)) };
+        // A cut face still being looked for is measured once it is found.
+        let ready = !crate::cut_face::awaited(app, &items);
+        *result = (ready && !items.is_empty()).then(|| app.session.measure_items(&items));
         *of = items;
-        *at = now;
+        *at = now.filter(|_| ready);
     }
 }
 
@@ -9163,8 +9192,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         d.value_focus = ctx.memory(|memory| memory.focused()).filter(|id| value_fields.iter().any(|(field, _)| field == id));
         // A value field clicked into: the pick field no longer waits.
         if d.value_focus.is_some() {
-            d.awaiting_pick = false;
-            d.pick_refused = None;
+            let waited = std::mem::take(&mut d.awaiting_pick);
+            d.pick_refused = d.pick_refused.filter(|why| !waited && crate::cut_face::refused(why));
         }
     }
     d.had_keyboard_focus = ctx.memory(|m| m.focused()).is_some();
@@ -9625,7 +9654,22 @@ pub(crate) fn remember(app: &mut SolveApp, dialog: &Dialog) {
     if !app.preferences.remember_dialog_values {
         return;
     }
-    let kind = &dialog.kind;
+    let mut kind = dialog.kind.clone();
+    // A network takes no Fullness: the value typed for a loop before the picks made a network was
+    // not applied, so the last loop's stays.
+    if let Kind::Surface(crate::dialogs_surface::Surf::Boundary { crown, join, .. }) = &mut kind
+        && crate::dialogs_surface::boundary_loop(&app.session, *join, &dialog.inputs).is_none()
+    {
+        *crown = app
+            .remembered_commands
+            .iter()
+            .find_map(|last| match &last.kind {
+                Kind::Surface(crate::dialogs_surface::Surf::Boundary { crown, .. }) => Some(*crown),
+                _ => None,
+            })
+            .unwrap_or(0.0);
+    }
+    let kind = &kind;
     // Constrain keeps its rule and that rule's value, never its picks (#27345).
     if let Kind::Assembly(crate::dialogs_assembly::Asm::Constrain(f)) = kind {
         crate::dialogs_constrain::remember(app, f, &dialog.inputs);
@@ -9693,6 +9737,8 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
         }
         (Kind::Hole { opts, .. }, Kind::Hole { opts: fresh, .. }) => opts.refs = fresh.refs.clone(),
         (Kind::Primitive { at, .. }, Kind::Primitive { at: fresh, .. }) => *at = *fresh,
+        // Every export starts with the tangent edges in it, so that none goes missing unnoticed.
+        (Kind::ViewDxf { omit_tangent, .. }, Kind::ViewDxf { omit_tangent: fresh, .. }) => *omit_tangent = *fresh,
         // Whether to place the tool, and the next rule's values, come back; the rules added were
         // picked on that Combine's bodies, so a new Combine picks its own (#23542).
         (Kind::Combine { placement, .. }, Kind::Combine { placement: fresh, .. }) => placement.rules = fresh.rules.clone(),
@@ -10005,6 +10051,8 @@ pub(crate) struct ModeDrafts {
     picks: std::collections::BTreeMap<&'static str, SelInput>,
     extend_to_face: Option<Value>,
     second_to_object: bool,
+    /// Patch and Boundary Surface: what decides Fullness and stands in `extra`.
+    pub(crate) kept_shape: crate::dialogs_surface::KeptShape,
     /// The Start offset while Profile Plane hides it (or Profile Plane's own while it is shown).
     start_offset: String,
     /// Path Pattern: the length of the Distance Type not shown (a pitch or an extent).
@@ -11013,8 +11061,8 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
     if let Kind::ModelGdt(k) = &d.kind {
         return crate::model_gdt::run(app, k, &d.inputs);
     }
-    if let Kind::ViewDxf { dashed, tolerance, zero_origin } = &d.kind {
-        return crate::dialogs_view_dxf::run(app, *dashed, *tolerance, *zero_origin);
+    if let Kind::ViewDxf { dashed, tolerance, zero_origin, omit_tangent } = &d.kind {
+        return crate::dialogs_view_dxf::run(app, *dashed, *tolerance, *zero_origin, *omit_tangent);
     }
     if let Kind::ViewNavigator(form) = &d.kind {
         return crate::view_gizmo::run_dialog(app, form, &d.inputs);
@@ -11232,6 +11280,14 @@ pub(crate) fn load_section_plane(app: &SolveApp, d: &mut Dialog, plane: Option<u
             }
         }
         None => {}
+    }
+    if let Some(&(saved, id)) = app.session.section_sources.get(&plane.id)
+        && let Some(p) = app.session.saved_section_plane(saved, id)
+        && let Some(p) = app.session.shown_section_planes(vec![p.clone()]).first()
+    {
+        section::follow::restore(d, saved, p);
+    } else {
+        section::follow::detach(d);
     }
     // A slice opens as one, with its thickness.
     if let Some(&t) = app.session.section_slices.get(&plane.id) {
@@ -11456,7 +11512,15 @@ fn same_plane(app: &SolveApp, c: &solidcraft_engine::SectionPlane, p: &solidcraf
 
 /// The saved section a plane of the section is (one of its planes is that cut), if any.
 pub(crate) fn saved_section_of(app: &SolveApp, c: &solidcraft_engine::SectionPlane) -> Option<String> {
-    app.session.doc.saved_sections.iter().find(|x| x.planes.iter().any(|p| !p.hidden && same_plane(app, c, p))).map(|x| x.name.clone())
+    if let Some(&(id, _)) = app.session.section_sources.get(&c.id) {
+        return app.session.doc.saved_sections.iter().find(|x| x.id == id).map(|x| x.name.clone());
+    }
+    app.session
+        .doc
+        .saved_sections
+        .iter()
+        .find(|x| x.planes.iter().any(|p| p.attachment.is_none() && !p.hidden && same_plane(app, c, p)))
+        .map(|x| x.name.clone())
 }
 
 /// The planes of the section a saved section is, on show or hidden.
@@ -11466,7 +11530,10 @@ pub(crate) fn saved_section_planes(app: &SolveApp, name: &str) -> Vec<solidcraft
         .section
         .iter()
         .chain(&app.session.section_hidden)
-        .filter(|c| saved.planes.iter().any(|p| !p.hidden && same_plane(app, c, p)))
+        .filter(|c| match app.session.section_sources.get(&c.id) {
+            Some(&(id, _)) => id == saved.id,
+            None => saved.planes.iter().any(|p| p.attachment.is_none() && !p.hidden && same_plane(app, c, p)),
+        })
         .copied()
         .collect()
 }
@@ -11492,12 +11559,14 @@ pub fn edit_saved_section(app: &mut SolveApp, name: &str) {
         }
         return;
     }
-    let Some(saved) = app.session.doc.saved_sections.iter().find(|x| x.name == name).cloned() else { return };
+    let Some(mut saved) = app.session.doc.saved_sections.iter().find(|x| x.name == name).cloned() else { return };
+    saved.planes = app.session.shown_section_planes(saved.planes);
     let Some(p) = saved.planes.iter().find(|p| !p.hidden).or(saved.planes.first()) else { return };
     app.start_section_edit();
     let Some(mut d) = app.dialog.take() else { return };
     if matches!(d.kind, Kind::Section { .. }) {
         section_from_geometry(&mut d, solidcraft_engine::SectionPlane { id: 0, origin: p.origin, normal: p.normal }, saved.hatch, None);
+        section::follow::restore(&mut d, saved.id, p);
         if let Some(t) = p.slice {
             set_section_slice(&mut d, t);
         }
@@ -12770,7 +12839,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 _ => return Err("pick the mesh body to reduce".into()),
             };
             if *mode == 0 {
-                let value = percentage.trim().parse::<f64>().map_err(|_| "enter a retained percentage between 0 and 100")?;
+                let value = crate::ui_kit::parse_number(percentage).ok_or("enter a retained percentage between 0 and 100")?;
                 if !value.is_finite() || value <= 0.0 || value >= 100.0 {
                     return Err("enter a retained percentage between 0 and 100".into());
                 }
@@ -12800,12 +12869,16 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             ("mesh.section_stack", p)
         }
-        Kind::Midplane => {
+        Kind::Midplane { other_bisector } => {
             need(0, "the first plane")?;
             need(1, "the second plane")?;
             let a = plane_arg(app, sels(d, 0).first())?;
             let b = plane_arg(app, sels(d, 1).first())?;
-            ("construct.plane.midplane", json!({"a": a, "b": b}))
+            let mut p = json!({"a": a, "b": b});
+            if *other_bisector {
+                p["other_bisector"] = json!(true);
+            }
+            ("construct.plane.midplane", p)
         }
         Kind::Construct { command, keys, t, chain, other_side, .. } => {
             let mut p = serde_json::Map::new();
@@ -13250,8 +13323,12 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 return Err(tr!("material.editor.save_or_discard").to_string());
             }
             need(0, "bodies")?;
+            let bodies = resolve_sel_body_names(&s.doc, &s.model.state(), sels(d, 0));
+            if bodies.is_empty() {
+                return Err("select bodies first".into());
+            }
             let name = s.doc.material_names().get(*index).cloned().ok_or_else(|| tr!("material.selection.choose").to_string())?;
-            ("material.assign", json!({"bodies": sels(d, 0).body_names(), "material": name}))
+            ("material.assign", json!({"bodies": bodies, "material": name}))
         }
         Kind::Section { offset, flip, hatch, edit, slice, thickness, .. } => {
             if !d.extra.contains_key("plane") {
@@ -13271,6 +13348,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             // An emptied field is zero; the command refuses an empty text.
             let length = |text: &str| crate::length_input::or_zero(&s.doc, text, ValueKind::Length);
             let mut p = json!({"plane": plane, "offset": length(offset), "flip": flip, "hatch": hatch, "save": name});
+            if !preview {
+                section::follow::params(app, d, cut, &mut p)?;
+            }
             if *slice {
                 p["slice"] = json!(length(thickness));
                 p["flip"] = json!(false);
@@ -13708,7 +13788,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         Kind::Sheet(k) => return crate::dialogs_sheet::commands(app, k, &d.inputs, &d.extra),
         Kind::Surface(k) => return crate::dialogs_surface::commands(app, k, &d.inputs, &d.extra),
         Kind::SketchModify(k) => return crate::sketch_modify_ui::commands(app, k, &d.inputs, &d.extra),
-        Kind::SaveMesh(k) => return crate::dialogs_save_mesh::commands(k, &d.inputs),
+        Kind::SaveMesh(k) => return crate::dialogs_save_mesh::commands_in(app, k, &d.inputs),
         Kind::UrdfExport(_)
         | Kind::SdfExport(_)
         | Kind::StepExport { .. }
@@ -13764,6 +13844,11 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         let fillet = matches!(d.kind, Kind::Fillet { chamfer: false, .. });
         let coil_profile = cmd == "solid.coil" && m.contains_key("sketch");
         for (k, v) in &d.extra {
+            // Section Analysis has already read its frame, pivot and saved name above.
+            // A fixed cut (including a preview or a detach) has no support-local pivot.
+            if cmd == "inspect.section" {
+                continue;
+            }
             // The ordinary Align snap choices stay in the form while both sides are frames.
             if matches!(k.as_str(), "from_snap" | "to_snap") && crate::dialogs_align::frames::enabled(d) {
                 continue;
@@ -14286,7 +14371,7 @@ pub(crate) fn is_straight_edge(s: &Session, sel: &Sel) -> bool {
     e.iter().all(|p| (*p - a).cross(dir).len() < tol)
 }
 
-/// Whether an axis input (`selection::AXIS_PICKS`) takes this pick: an edge or face only where
+/// Whether an axis input ([`SelInput::axis`]) takes this pick: an edge or face only where
 /// it has an axis (a straight or circular edge, a cylinder, cone or torus face).
 pub(crate) fn takes_as_axis(s: &Session, sel: &Sel) -> bool {
     match sel {
@@ -14494,16 +14579,17 @@ pub(crate) fn profile_indices(ss: &solidcraft_engine::doc::SolvedSketch, sel: &P
         ProfileSel::WholeBoundaries { .. } | ProfileSel::SidedCurves { .. } | ProfileSel::Mixed { .. } => {
             solidcraft_engine::doc::profile_selection_indices_lenient(ss, sel).map(|(found, _)| found).unwrap_or_default()
         }
-        ProfileSel::Curves { loops, sides } => loops
+        ProfileSel::Curves { loops, sides, holes } => loops
             .iter()
             .enumerate()
             .flat_map(|(k, l)| {
                 // Each loop with its own saved sides, which pick its region when a change made a
                 // twin bounded by the same curves (#23291).
                 let sides = if sides.len() == loops.len() { sides.get(k).cloned().into_iter().collect() } else { Vec::new() };
+                let holes = if holes.len() == loops.len() { holes.get(k).cloned().into_iter().collect() } else { Vec::new() };
                 // A loop no region has exactly any more shows what the feature builds from it (#29098),
                 // and a saved pick split across a line-arc touch keeps every recovered piece (#40159).
-                match solidcraft_engine::doc::profile_selection_indices_lenient(ss, &ProfileSel::Curves { loops: vec![l.clone()], sides }) {
+                match solidcraft_engine::doc::profile_selection_indices_lenient(ss, &ProfileSel::Curves { loops: vec![l.clone()], sides, holes }) {
                     Ok((found, _)) => found,
                     Err(_) => Vec::new(),
                 }
@@ -14688,6 +14774,31 @@ pub(crate) fn named_refill(s: &Session, body: Option<&str>, name: &str, point: V
 /// A saved face pick names its body independently; never fall back to another body.
 pub(crate) fn named_refill_on_body(s: &Session, body: &str, name: &str, point: Vec3) -> Option<Sel> {
     named_refill_in(s, Some(body), name, point, false, true)
+}
+
+/// The face named `name` that a feature takes as its tool (Surface Trim, Split Face, Surface Extend),
+/// on the body it names only, found as the feature finds it and at a point clear of the face's edges:
+/// the command finds the face again by that point. `saved` places the stored `point` where it is shown;
+/// `None` when the point is kept in the body's own frame.
+pub(crate) fn tool_face_refill(s: &Session, body: &str, name: &str, point: Vec3, saved: Option<&solidcraft_engine::doc::Mat>) -> Option<Sel> {
+    use solidcraft_engine::doc::{apply_point, mat_inverse, naming};
+
+    let st = s.model.state();
+    let source = st.body(body)?;
+    let placed = s
+        .placed_document()
+        .body_frames_with_source(&st)
+        .into_iter()
+        .find(|(_, definition, ..)| definition == source.definition_name())
+        .map(|(world, .., frame)| (world, frame));
+    let own = match (saved, &placed) {
+        (Some(saved), Some((_, frame))) => apply_point(&mat_inverse(frame)?, apply_point(saved, point)),
+        _ => point,
+    };
+    let (index, own) = naming::level_face_pick_on_body(source, name, own)?;
+    let (body, point) = placed.map_or_else(|| (source.name.clone(), own), |(world, frame)| (world, apply_point(&frame, own)));
+    crate::open_meshing::session_world(s).body(&body)?;
+    Some(Sel::Face { body, index, point })
 }
 
 fn named_refill_in(s: &Session, body: Option<&str>, name: &str, point: Vec3, edge: bool, strict: bool) -> Option<Sel> {
@@ -15867,6 +15978,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             if let FeatureKind::Fillet { style, .. } = &f.kind {
                 match style {
                     FilletStyle::Constant => {}
+                    FilletStyle::AcrossChamfer => {
+                        d.extra.insert("between_faces".into(), json!(true));
+                    }
                     FilletStyle::FullRound => {
                         d.extra.insert("type".into(), json!("full_round"));
                         dense::fillet_input(&mut d.inputs, &mut d.picked_edges, true);
@@ -15898,6 +16012,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                                 d.extra.insert("radii".into(), json!(radii));
                             }
                             FilletStyle::Constant
+                            | FilletStyle::AcrossChamfer
                             | FilletStyle::FullRound
                             | FilletStyle::Chord
                             | FilletStyle::Curvature
@@ -15965,7 +16080,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             if let FeatureKind::Fillet { faces, .. } = &f.kind
                 && let Some(input) = d.inputs.first_mut()
             {
-                for (i, face) in faces.iter().enumerate() {
+                // The third face is the saved bevel, never an additional user pick.
+                let count = if d.extra.contains_key("between_faces") { 2 } else { faces.len() };
+                for (i, face) in faces.iter().take(count).enumerate() {
                     if let Some(sel) = f
                         .face_names
                         .get(i)
@@ -17267,8 +17384,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::ConstructionPlane { plane: PlaneRef::Midplane { a, b, .. } } => {
+        FeatureKind::ConstructionPlane { plane: PlaneRef::Midplane { a, b, other_bisector, .. } } => {
             let mut d = start("construct.plane.midplane")?;
+            d.kind = Kind::Midplane { other_bisector: *other_bisector };
             if let Some(inp) = d.inputs.first_mut() {
                 inp.items = geo_sel(s, a).into_iter().collect();
             }

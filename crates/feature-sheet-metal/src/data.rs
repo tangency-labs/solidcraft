@@ -141,6 +141,18 @@ pub struct Rip {
     /// straight on, so that a cut through a flat panel is a rip too.
     pub turns: Vec<f64>,
     pub lap: Lap,
+    /// The edge of the converted body this rip parts, where Convert knows it: the walls it cuts are
+    /// named from it. A rip that a feature makes has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<ConvertedEdge>,
+}
+
+/// The converted body's actual boundary edge and its two incident source faces. These are
+/// construction identities, never a geometric match to a generated wall.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ConvertedEdge {
+    pub edge: usize,
+    pub faces: [usize; 2],
 }
 
 /// How a rip parts its panels: what each is cut back from the edge, given how far the sheet

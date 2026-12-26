@@ -127,6 +127,7 @@ fn first_match(list: &[Value], anchor: &Anchor) -> Option<usize> {
         Anchor::Id(id) => list.iter().position(|x| x.get("id").and_then(Value::as_u64) == Some(*id)),
         Anchor::Name(name) => list.iter().position(|x| x.get("name").and_then(Value::as_str) == Some(name.as_str())),
         Anchor::Index { at, of } => (list.len() == *of && *at < list.len()).then_some(*at),
+        Anchor::Curve(curve) => list.iter().position(|x| curve_of(x) == Some(curve.as_str())),
     }
 }
 
@@ -183,7 +184,7 @@ fn each_element_gets_the_partner_a_search_from_the_start_finds() {
                     (_, None) => 3,
                     (Anchor::Id(_), _) => 0,
                     (Anchor::Name(_), _) => 1,
-                    (Anchor::Index { .. }, _) => 2,
+                    (Anchor::Index { .. } | Anchor::Curve(_), _) => 2,
                 };
                 seen[kind] += 1;
             }
@@ -599,4 +600,11 @@ fn paths_are_named_whole_until_the_lines_fill_16_mib_then_counted() {
     assert!(expected.iter().map(String::len).sum::<usize>() + expected[1].len() > NAMED_BYTES);
     expected.push("5 more fields or elements".into());
     assert_eq!(said.restore_into(&mut saved), expected);
+}
+
+#[test]
+fn an_equation_records_own_curve_comes_before_a_degrees_field() {
+    let flat = serde_json::json!({"curve": "w1", "degrees": {"curve": "w2"}});
+    assert_eq!(curve_of(&flat), Some("w1"));
+    assert_eq!(curve_of(&serde_json::json!({"degrees": {"curve": "w2"}})), Some("w2"));
 }

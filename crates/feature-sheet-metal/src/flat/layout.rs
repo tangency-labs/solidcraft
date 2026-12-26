@@ -435,11 +435,35 @@ pub(crate) fn loop_box(l: &Loop2) -> Box2 {
     l.segs.iter().flat_map(|s| extremes(s, &[Vec2::X, Vec2::Y])).collect()
 }
 
+#[cfg(feature = "test-support")]
+static SWITCHED_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Makes every [`develop`] and [`super::fold`] fail for the rest of the process, whichever way they are
+/// called: the test that builds every sheet part without a flat (#6748, check 8 of the sheet metal plan,
+/// #34174) runs in a process of its own.
+#[cfg(feature = "test-support")]
+pub fn the_flat_fails_from_now_on() {
+    SWITCHED_OFF.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// How often [`super::fold`] was called in this process: the same test asks that no part's solid comes from it.
+#[cfg(feature = "test-support")]
+pub fn folds_so_far() -> usize {
+    FOLDS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) static FOLDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// The sheet's thickness and K-factor are a rule's, bounded as the rule's own check bounds them:
 /// a thickness of more than 0, and a K-factor from 0 to 1 that keeps the neutral surface within
 /// the thickness. Anything else (a NaN, a negative thickness) would lay every zone out NaN or
 /// wrongly wide, and place every panel past it nowhere.
 pub(crate) fn check_rule(sheet: &Sheet) -> Result<(), Refusal> {
+    #[cfg(feature = "test-support")]
+    if SWITCHED_OFF.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(Refusal::SwitchedOff);
+    }
     if !(sheet.thickness > 0.0 && sheet.thickness.is_finite()) {
         return Err(Refusal::Rule(RuleRefusal::Thickness));
     }

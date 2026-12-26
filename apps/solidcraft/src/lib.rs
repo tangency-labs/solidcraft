@@ -312,9 +312,7 @@ impl eframe::App for App {
         // Before the starting page returns, so a signal during the setup closes the app too.
         #[cfg(unix)]
         if system_quit::requested() {
-            self.solve.quit_requested = true;
-            // Nor about the background programs still at work (update::at_quit).
-            solidcraft_ui_egui::update::at_quit::system_quit(&mut self.solve);
+            self.solve.force_close();
         }
         #[cfg(target_os = "windows")]
         self.reconcile_gl_titlebar(ctx);
@@ -382,18 +380,12 @@ impl eframe::App for App {
         self.pointers.attach_x11(window, move || wake.request_repaint());
         self.solve.desktop_pen_reader = self.pointers.reads_pens();
         #[cfg(target_os = "macos")]
-        for f in if self.solve.file_picker_busy() { Vec::new() } else { open_documents::take() } {
-            self.solve.open_chosen_file(&f);
+        if !self.solve.file_picker_busy() {
+            self.solve.open_handed_files(open_documents::take().into_iter().map(|f| (f, false)));
         }
         // Files other launches handed over (single_instance.rs).
         if !self.solve.file_picker_busy() {
-            for (f, read_only) in single_instance::take() {
-                if read_only {
-                    self.solve.open_chosen_file_read_only(&f);
-                } else {
-                    self.solve.open_chosen_file(&f);
-                }
-            }
+            self.solve.open_handed_files(single_instance::take());
             // Workshop links: from this launch's command line, another launch or macOS.
             for link in single_instance::take_links() {
                 solidcraft_ui_egui::workshop::open_link(&mut self.solve, ctx, &link);
@@ -449,7 +441,7 @@ impl eframe::App for App {
         #[cfg(target_os = "windows")]
         {
             let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
-            if let Some(delay) = self.wheel_gestures.update(raw, now, solidcraft_ui_egui::prefs::BrowserScrollWheel::Automatic) {
+            if let Some(delay) = self.wheel_gestures.update(raw, now, self.solve.preferences.browser_scroll_wheel) {
                 ctx.request_repaint_after(delay);
             }
         }
@@ -897,7 +889,7 @@ impl App {
         solidcraft_engine::crash::phase(&format!("graphics device lost: {reason}"));
         gpu.lost_at = Some(device_lost::now_secs());
         gpu.reason = reason;
-        self.solve.quit_requested = true;
+        self.solve.force_close();
         // A full-graphics launch that lost its device to a driver reset failed, even after it
         // proved itself. An out-of-memory loss is not a driver failure: clear the trial flag
         // instead of forcing the next launch onto software rendering (#23651).
@@ -1477,28 +1469,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
         #[cfg(feature = "usage-stats")]
         usage_http: Some(std::sync::Arc::new(usage_http)),
         ticket_secrets: Some(std::sync::Arc::new(Keychain("SolidCraft tickets"))),
-        show_in_folder: Some(Box::new(|path| {
-            let folder = std::path::Path::new(path).parent().unwrap_or_else(|| std::path::Path::new("."));
-            let mut command = std::process::Command::new(if cfg!(target_os = "windows") {
-                "explorer"
-            } else if cfg!(target_os = "macos") {
-                "open"
-            } else {
-                "xdg-open"
-            });
-            command.arg(folder);
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::process::CommandExt;
-                command.creation_flags(0x08000000);
-            }
-            if let Ok(mut child) = command.spawn() {
-                // The folder is open either way; a reaper thread the system refuses must not crash the app.
-                let _ = std::thread::Builder::new().name("show in folder reaper".into()).spawn(move || {
-                    let _ = child.wait();
-                });
-            }
-        })),
+        show_in_folder: Some(Box::new(open_with::show_in_folder)),
         open_path: Some(Box::new(open_with::open_with_default_app)),
         open_bytes: None,
         workshop_get: Some(std::sync::Arc::new(workshop_get)),
@@ -2774,14 +2745,8 @@ pub fn run() -> eframe::Result {
                 // Lock files next to open designs: a design open on another computer says so (#5467),
                 // the files given at launch included.
                 solidcraft_ui_egui::open_elsewhere::start(app);
-                for (i, f) in files.iter().enumerate() {
-                    // After a crash, the files the first start opened read-only open read-only again.
-                    if i < read_only_count || launch_read_only.contains(f) {
-                        app.open_chosen_file_read_only(f);
-                    } else {
-                        app.open_chosen_file(f);
-                    }
-                }
+                // After a crash, the files the first start opened read-only open read-only again.
+                app.open_handed_files(files.iter().enumerate().map(|(i, f)| (f.clone(), i < read_only_count || launch_read_only.contains(f))));
                 // No file and no sample: the empty design takes Units of new designs (#1205).
                 // An opened file and the sample part keep the units they were saved or built with.
                 if files.is_empty() && !sample {

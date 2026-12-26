@@ -27,6 +27,9 @@ pub(super) fn from_design(
         name: file.to_string(),
         physics: options.physics,
         meshes_only: options.meshes_only,
+        simulation: options.simulation.clone(),
+        root_name: options.root_name.clone(),
+        component_names: options.component_names,
         y_up: options.y_up,
         default_colour: options.default_colour,
     };
