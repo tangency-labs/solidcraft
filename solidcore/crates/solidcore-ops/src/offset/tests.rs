@@ -16105,9 +16105,9 @@ fn a_post_barely_proud_of_a_blocks_side_shells() {
 
 /// solidcraft#40370: a block whose top falls by a degree along y, joined with a post in its corner
 /// that stands 4e-6 proud of the side x = 0 and 9e-6 proud of y = 0, shelled 1.081 inward open at
-/// its bottom. Along x the post's offset touches the curves where the old corner drops onto them,
-/// as on a level block, but the two faces of the edge do not stand square: an edge that ends at
-/// that touch parts from the others there, and the shell is refused.
+/// its bottom. The two faces of the edge along x do not stand square, so the post's offset touches
+/// it off the old corner's drop, by the wall times the sine of the slope; all edges there have to
+/// end at that touch, or they part from each other and the shell is refused.
 ///
 /// The volume is the block's under its mean height and the post's over it, less the inset's:
 /// the top's offset lies its distance over the slope's cosine below it.
@@ -16156,8 +16156,8 @@ fn a_post_barely_proud_under_a_sloping_top_still_shells() {
 /// within the body's tolerance.
 ///
 /// The volume is worked out by hand: the block's walls and floor, the post's wall over the top
-/// and its end, and the lid over the corner of the top the post cuts off. The dip changes it by
-/// less than 1e-5. So are the counts. Outside there are the block's 12 edges and 8 corners, the
+/// and its end, and the lid over the corner of the top the post cuts off, narrower on one side
+/// by what the post stands proud. The dip itself changes it by less than 1e-6. So are the counts. Outside there are the block's 12 edges and 8 corners, the
 /// post's foot cut at its two touches, its seam and the two places where the hollow's rim passes
 /// under it, and its seam and end: 21 edges, 14 vertices. The hollow has 23 and 14: 4 edges round
 /// its floor and 4 upright, 6 along its rim, 3 round the lid's underside, 2 from there to the
@@ -16168,10 +16168,10 @@ fn a_post_barely_proud_in_a_corner_of_the_open_top_shells() {
     all_fixes();
     let (outer, inner) = (PI * 16.0, PI * 12.25);
     let walls = 20.0 * 40.0 * 20.0 - 19.0 * 39.0 * 19.5;
-    let lid = 0.5 * 12.25 * (1.0 - PI / 4.0);
-    let want = walls + 2.0 * (outer - inner) + 0.5 * inner + lid;
     let mut wrong = Vec::new();
     for out in [0.0, 2e-6, 5e-6, 8e-6] {
+        let lid = 0.5 * (3.5 * (3.5 - out) - inner / 4.0);
+        let want = walls + 2.0 * (outer - inner) + 0.5 * inner + lid;
         let (b, o) = block_with_post_at_its_side(out, 4.0, 0.0, 22.0);
         let top = through(&b, &o, [10.0, 30.0, 20.0]);
         if let Err(e) = shell(&b, &o, &[top], -0.5) {
@@ -16181,7 +16181,7 @@ fn a_post_barely_proud_in_a_corner_of_the_open_top_shells() {
         b.check_solid().unwrap();
         assert!(b.is_manifold_solid().unwrap(), "{out:e} proud");
         let (measured, counts) = (volume(&b), b.counts().unwrap());
-        if rel(measured, want) > 1e-8 || counts != [18, 44, 28] {
+        if rel(measured, want) > 1e-9 || counts != [18, 44, 28] {
             wrong.push(format!("{out:e} proud: {measured} not {want}, {counts:?}"));
         }
     }
@@ -16194,9 +16194,8 @@ fn a_post_barely_proud_in_a_corner_of_the_open_top_shells() {
 /// crosses the side on both sides of the touch, 0.0053 from it. Neither crossing is a corner.
 ///
 /// The volume is the block's under its mean height and the post's over it, less the inset's: the
-/// top's offset lies its distance over the slope's cosine below it. The faces, edges and
-/// vertices are those under a level top, counted for
-/// [`a_post_barely_proud_of_a_blocks_side_shells`].
+/// top's offset lies its distance over the slope's cosine below it. The hollow has a copy of
+/// every edge and vertex of the part and of every face but the open one, where the rim is one.
 #[test]
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_post_barely_proud_of_a_side_under_a_sloping_top_shells() {
@@ -16229,6 +16228,8 @@ fn a_post_barely_proud_of_a_side_under_a_sloping_top_shells() {
             .unwrap();
         let (record, _) = joined.to_record().unwrap();
         let (b, o) = Body::from_record(&record, true).unwrap();
+        let [faces, edges, vertices] = b.counts().unwrap();
+        let topology = [2 * faces - 1, 2 * edges, 2 * vertices];
         let bottom = through(&b, &o, [10.0, 30.0, 0.0]);
         if let Err(e) = shell(&b, &o, &[bottom], -0.5) {
             wrong.push(format!("{out:e} proud: {e}"));
@@ -16237,7 +16238,7 @@ fn a_post_barely_proud_of_a_side_under_a_sloping_top_shells() {
         b.check_solid().unwrap();
         assert!(b.is_manifold_solid().unwrap(), "{out:e} proud");
         let (measured, counts) = (volume(&b), b.counts().unwrap());
-        if rel(measured, want) > 1e-8 || counts != [15, 34, 22] {
+        if rel(measured, want) > 1e-9 || counts != topology {
             wrong.push(format!("{out:e} proud: {measured} not {want}, {counts:?}"));
         }
     }
