@@ -36,7 +36,9 @@ pub struct PatternArc {
     pub start: f64,
     /// Where they end; a whole turn on from the start for a total of a whole turn.
     pub end: f64,
-    /// How much the total angle grows for each radian `end` moves on.
+    /// The total angle for each radian `end` stands from the original: how much the total grows as
+    /// `end` moves on. A whole turn with instances on both sides ends on the first of them, further
+    /// on than the last one, so its share is smaller than that of a total just short of it.
     pub per_end: f64,
 }
 
@@ -52,7 +54,10 @@ impl PatternTurn {
             return None;
         }
         let start = -heading * behind * circular_step(total, self.count);
-        Some(PatternArc { start, end: start + heading * total, per_end: heading * (ahead + behind) / ahead })
+        let end = start + heading * total;
+        // A total of nothing ends on the original.
+        let per_end = Some(total / end).filter(|share| share.is_finite()).unwrap_or(heading * (ahead + behind) / ahead);
+        Some(PatternArc { start, end, per_end })
     }
 }
 

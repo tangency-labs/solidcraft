@@ -615,7 +615,8 @@ fn a_pulled_parameter_that_sets_the_quantity_too_moves_the_grip_with_the_copies(
         }
         h.frames(2);
         let read = field(&h);
-        let value: i32 = read.strip_prefix("sweep = ").and_then(|text| text.strip_suffix(" deg")).and_then(|n| n.parse().ok()).expect("whole degrees");
+        let value: i32 =
+            read.strip_prefix("sweep = ").and_then(|text| text.strip_suffix(" deg")).and_then(|n| n.parse().ok()).expect("whole degrees");
         assert!(reads.contains(&value), "{read}, not {reads:?}");
         assert!(handle_at("pattern_angle").is_some(), "{read}");
     }

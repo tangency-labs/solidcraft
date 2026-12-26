@@ -9,6 +9,10 @@
 //! ([`solidcraft_engine::Session::pattern_guide_for_edit`]), and is kept until something else in
 //! the window changes, so a pull costs the same for 2 copies and for 200.
 //!
+//! The parameter a handle pulls may also give the quantity, or where the copies start on the path.
+//! The handle then stands where the preview's copies do, and the pull is read on what the handle
+//! moved on as it began ([`Pull`]): read on what it moves itself, it would run to and fro.
+//!
 //! A field that holds a parameter's name has its handle too, which changes the parameter: the field
 //! reads `name = value`, and OK and the preview set the parameter first ([`parameter_change`]). A
 //! formula is never replaced by a pull: its field has no handle.
@@ -167,12 +171,20 @@ pub(crate) fn parameter_change(app: &SolveApp, d: &Dialog) -> Option<(Dialog, (S
 }
 
 /// The dialog with a pulled parameter's new value itself in the field, for what is worked out
-/// before OK sets the parameter; `None` when none was pulled.
+/// before OK sets the parameter; `None` when none was pulled. What else reads the parameter needs
+/// [`pulled_change`] as well.
 pub(crate) fn with_pulled_value(app: &SolveApp, d: &Dialog) -> Option<Dialog> {
     with_text(d, pulled(app, d)?.1)
 }
 
-/// What a guide was read for: everything in the window but the value the handle moves.
+/// The `parameters.change` that gives a pulled parameter its value, for what is worked out before
+/// OK runs it.
+pub(crate) fn pulled_change(app: &SolveApp, d: &Dialog) -> Option<Value> {
+    parameter_change(app, d).map(|(_, (_, change))| change)
+}
+
+/// What a guide was read for: everything in the window but the value the handle moves, and the
+/// parameter that value sets, which the rest of the window may read.
 #[derive(Clone, PartialEq)]
 struct Key {
     session: u64,
@@ -182,6 +194,7 @@ struct Key {
     frame: solidcraft_engine::doc::Mat,
     command: &'static str,
     params: Value,
+    change: Option<Value>,
 }
 
 #[derive(Clone)]
@@ -201,8 +214,14 @@ pub(crate) fn guides_read() -> usize {
     GUIDES_READ.with(std::cell::Cell::get)
 }
 
+/// How many guides are kept: that of the value the field holds, and that of one a pull tried and
+/// left ([`pull_to`]).
+const GUIDES_KEPT: usize = 2;
+
 /// What the window's handle moves on. `None` where its value places no copy by itself, and while
-/// the pattern still misses a pick or can't be read.
+/// the pattern still misses a pick or can't be read. A pulled parameter counts with its new value in
+/// every expression of the window; an axis or a path that the parameter moves stays where the model
+/// shows it until OK, which spares the window's thread a rebuild for each step of the pull.
 fn guide(app: &SolveApp, ctx: &egui::Context, d: &Dialog) -> Option<Arc<PatternGuide>> {
     let any = if matches!(d.kind, Kind::PatternCirc { .. }) { "360 deg" } else { "1 mm" };
     let (command, params) = crate::dialogs::pattern_params(app, &with_text(d, any.into())?)?;
@@ -210,12 +229,11 @@ fn guide(app: &SolveApp, ctx: &egui::Context, d: &Dialog) -> Option<Arc<PatternG
     let editing = d.editing.map(|(id, _)| id);
     let component = editing.and_then(|id| session.doc.feature(id)).map_or(session.active_component, |feature| feature.component);
     let frame = crate::dialogs::feature_frame(session, component);
-    let key = Key { session: session.uid, revision: session.revision, editing, component, frame, command, params };
-    let slot = Id::unique("sc_pattern_guide");
-    if let Some(kept) = ctx.data(|m| m.get_temp::<Kept>(slot))
-        && kept.key == key
-    {
-        return kept.guide;
+    let key = Key { session: session.uid, revision: session.revision, editing, component, frame, command, params, change: pulled_change(app, d) };
+    let slot = Id::unique("sc_pattern_guides");
+    let mut kept = ctx.data(|m| m.get_temp::<Vec<Kept>>(slot)).unwrap_or_default();
+    if let Some(kept) = kept.iter().find(|kept| kept.key == key) {
+        return kept.guide.clone();
     }
     #[cfg(test)]
     GUIDES_READ.with(|read| read.set(read.get() + 1));
@@ -224,16 +242,32 @@ fn guide(app: &SolveApp, ctx: &egui::Context, d: &Dialog) -> Option<Arc<PatternG
         scratch.active_component = component;
         scratch.active_occurrence_path = None;
     }
-    let guide = scratch.pattern_guide_for_edit(command, &key.params, editing).ok().flatten().map(Arc::new);
-    ctx.data_mut(|m| m.insert_temp(slot, Kept { key, guide: guide.clone() }));
+    let guide = with_change(&mut scratch, key.change.as_ref())
+        .and_then(|()| scratch.pattern_guide_for_edit(command, &key.params, editing).ok().flatten())
+        .map(Arc::new);
+    kept.insert(0, Kept { key, guide: guide.clone() });
+    kept.truncate(GUIDES_KEPT);
+    ctx.data_mut(|m| m.insert_temp(slot, kept));
     guide
 }
 
+/// Set the parameter of `change` ([`pulled_change`]) in `scratch`, for the expressions that read it;
+/// nothing is rebuilt. `None` when it doesn't take the value.
+fn with_change(scratch: &mut solidcraft_engine::Session, change: Option<&Value>) -> Option<()> {
+    let Some(change) = change else { return Some(()) };
+    let part = |key: &str| change.get(key).and_then(Value::as_str);
+    scratch.doc_mut().change_param(part("name")?, part("expression")?, None, None).ok()
+}
+
 /// A pull under way.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Pull {
     /// The window it is in ([`Dialog::opened`]).
     opened: u64,
+    /// The value the pull began at, and what the handle moved on then. The pointer is read on these
+    /// until it ends.
+    from: f64,
+    guide: Arc<PatternGuide>,
     /// Where the pointer has taken the value, on past where it stops.
     reached: f64,
 }
@@ -246,11 +280,11 @@ fn pull_under_way(ctx: &egui::Context, d: &Dialog) -> Option<Pull> {
     ctx.data(|m| m.get_temp::<Pull>(pull_slot())).filter(|pull| pull.opened == d.opened)
 }
 
-/// Where the drag of the handle `id` has taken its value, from `now`: `pointed` is the value under
-/// the pointer, which comes round again every `lap`, and is read as the one nearest the last. So a
-/// pointer that goes on past the end of a full turn, or of a closed path, stays past it. `None`
-/// while the handle is not pulled.
-fn follow(ctx: &egui::Context, d: &mut Dialog, id: Id, now: f64, pointed: Option<f64>, lap: Option<f64>) -> Option<f64> {
+/// Where the drag of the handle `id` has taken its value, from `now` on `guide`: `pointed` is the
+/// value under the pointer, which comes round again every `lap`, and is read as the one nearest the
+/// last. So a pointer that goes on past the end of a full turn, or of a closed path, stays past it.
+/// `None` while the handle is not pulled.
+fn follow(ctx: &egui::Context, d: &mut Dialog, id: Id, guide: &Arc<PatternGuide>, now: f64, pointed: Option<f64>, lap: Option<f64>) -> Option<f64> {
     if !crate::motion::primary_dragging(ctx, id) {
         ctx.data_mut(|m| m.remove::<Pull>(pull_slot()));
         return None;
@@ -263,11 +297,47 @@ fn follow(ctx: &egui::Context, d: &mut Dialog, id: Id, now: f64, pointed: Option
         return None;
     }
     let pointed = pointed?;
-    let last = under_way.map_or(now, |pull| pull.reached);
-    let reached = lap.map_or(pointed, |lap| nearest_turn(pointed, last, lap));
-    ctx.data_mut(|m| m.insert_temp(pull_slot(), Pull { opened: d.opened, reached }));
+    let mut pull = under_way.unwrap_or_else(|| Pull { opened: d.opened, from: now, guide: guide.clone(), reached: now });
+    let reached = lap.map_or(pointed, |lap| nearest_turn(pointed, pull.reached, lap));
+    pull.reached = reached;
+    ctx.data_mut(|m| m.insert_temp(pull_slot(), pull));
     d.drag_undo.pulls();
     Some(reached)
+}
+
+/// The value of the window's field on `run`: `None` where the mark has no place for it, past the
+/// run's ends.
+fn on_run(doc: &Document, text: &str, run: &PatternRun) -> Option<f64> {
+    let (low, high) = (run.points.first()?.0, run.points.last()?.0);
+    // A length typed to a few places may lie past the end by a hair, and still builds.
+    let hair = 1e-5 * (high - low);
+    crate::length_input::eval(doc, text, ValueKind::Length).ok().filter(|v| (low - hair..=high + hair).contains(v)).map(|v| v.clamp(low, high))
+}
+
+/// Whether the value in the window's field leaves the handle a place in the view.
+fn has_handle(app: &SolveApp, ctx: &egui::Context, proj: &Proj, d: &Dialog) -> bool {
+    match guide(app, ctx, d).as_deref() {
+        Some(PatternGuide::Turn(_)) => true,
+        Some(PatternGuide::Run(run)) => text(&d.kind)
+            .and_then(|text| on_run(&app.session.doc, text, run))
+            .is_some_and(|now| super::path_point_in_view(proj, &super::path_on_screen(proj, &run.points), now).is_some()),
+        None => false,
+    }
+}
+
+/// Write the `value` a pull has reached. One that would take the handle away, since the parameter it
+/// sets leaves a single copy or moves the copies off the path, is not written, so the handle stays to
+/// carry on the drag.
+fn pull_to(app: &SolveApp, ctx: &egui::Context, proj: &Proj, d: &mut Dialog, field: &Field, value: String) {
+    let before = (text(&d.kind).cloned(), d.pulled_parameter.clone());
+    field.write(app, d, value);
+    if matches!(field, Field::Parameter { .. })
+        && !has_handle(app, ctx, proj, d)
+        && let (Some(field), (Some(text), pulled)) = (text_mut(&mut d.kind), before)
+    {
+        *field = text;
+        d.pulled_parameter = pulled;
+    }
 }
 
 /// Draw the open pattern window's handle, take its drag, and show its value beside it. False where
@@ -280,11 +350,10 @@ pub(super) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
     let ctx = ui.ctx().clone();
     let pulled_before = pull_under_way(&ctx, d).is_some();
     let before = text(&d.kind).cloned();
-    let handle = match guide(app, &ctx, d).as_deref() {
-        Some(PatternGuide::Turn(turn)) => turn_angle(app, ui, painter, proj, d, turn, base),
-        Some(PatternGuide::Run(run)) => slide(app, ui, painter, proj, d, run),
-        None => None,
-    };
+    let handle = guide(app, &ctx, d).and_then(|guide| match &*guide {
+        PatternGuide::Turn(turn) => turn_angle(app, ui, painter, proj, d, &guide, turn, base),
+        PatternGuide::Run(run) => slide(app, ui, painter, proj, d, &guide, run),
+    });
     if text(&d.kind) != before.as_ref() {
         // The handle was drawn for the value before.
         ctx.request_repaint();
@@ -306,12 +375,14 @@ pub(super) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
 
 /// Circular Pattern: the arc of the total angle and the grip at its end. Where the grip is, when it
 /// is in the view.
+#[allow(clippy::too_many_arguments)]
 fn turn_angle(
     app: &SolveApp,
     ui: &mut egui::Ui,
     painter: &egui::Painter,
     proj: &Proj,
     d: &mut Dialog,
+    guide: &Arc<PatternGuide>,
     turn: &PatternTurn,
     base: Vec3,
 ) -> Option<Pos2> {
@@ -328,14 +399,21 @@ fn turn_angle(
     let line: Vec<Pos2> = (0..=ARC_PIECES).filter_map(|k| proj.to_screen(on_arc(k))).collect();
     painter.add(egui::Shape::line(line, Stroke::new(2.0, Tokens::get().manipulator)));
     let mut pointed = String::new();
-    let (scale, Orbit { centre, x, y, radius }) = (arc.per_end, orbit);
+    let Orbit { centre, x, y, radius } = orbit;
+    // The share the pull began with: a whole turn opens evenly from where its grip was taken, though
+    // the copies, and the grip with them, move at once to stand on both ends.
+    let began = pull_under_way(ui.ctx(), d).and_then(|pull| match &*pull.guide {
+        PatternGuide::Turn(turn) => turn.arc(pull.from.to_radians()),
+        PatternGuide::Run(_) => None,
+    });
+    let scale = began.unwrap_or(arc).per_end;
     // Half a turn either way of the grip: `follow` counts the whole ones.
     let range = ((arc.end - PI) * scale, (arc.end + PI) * scale);
     let steps = crate::dialogs_move::Increments::Automatic;
     let end = super::rotation_handle(ui, painter, proj, centre, x, y, turn.axis, radius, arc.end, scale, 0.0, range, ANGLE, steps, &mut pointed)?;
     let pointed = pointed.strip_suffix(" deg").and_then(|degrees| degrees.parse().ok());
     let lap = 360.0 * scale.abs();
-    if let Some(reached) = follow(ui.ctx(), d, Id::unique(("sc_rotator", ANGLE)), total.to_degrees(), pointed, Some(lap)) {
+    if let Some(reached) = follow(ui.ctx(), d, Id::unique(("sc_rotator", ANGLE)), guide, total.to_degrees(), pointed, Some(lap)) {
         // An angle against the axis stays so: past nothing at all it would jump to a full turn.
         let way = if total < 0.0 { -1.0 } else { 1.0 };
         let (degrees, least) = if crate::tool_modifiers::manipulator_free() {
@@ -344,24 +422,36 @@ fn turn_angle(
             ((reached * way / ANGLE_STEP).round() * ANGLE_STEP, ANGLE_STEP)
         };
         let number = format!("{:.1}", degrees.clamp(least, 360.0) * way);
-        field.write(app, d, format!("{} deg", number.trim_end_matches('0').trim_end_matches('.')));
+        pull_to(app, ui.ctx(), proj, d, &field, format!("{} deg", number.trim_end_matches('0').trim_end_matches('.')));
     }
     proj.rect.contains(end).then_some(end)
 }
 
 /// Pattern on Path: the mark on the path at the copy the value places. Where it is.
-fn slide(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog, run: &PatternRun) -> Option<Pos2> {
+fn slide(
+    app: &SolveApp,
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    proj: &Proj,
+    d: &mut Dialog,
+    guide: &Arc<PatternGuide>,
+    run: &PatternRun,
+) -> Option<Pos2> {
     let doc = &app.session.doc;
     let typed = text(&d.kind)?.clone();
     let field = Field::of(doc, &typed, ValueKind::Length, d.pulled_parameter.as_deref())?;
     let (low, high) = (run.points.first()?.0, run.points.last()?.0);
-    // A length typed to a few places may lie past the end by a hair, and still builds.
-    let hair = 1e-5 * (high - low);
-    let now = crate::length_input::eval(doc, &typed, ValueKind::Length).ok().filter(|v| (low - hair..=high + hair).contains(v))?;
+    let now = on_run(doc, &typed, run)?;
     let screen = super::path_on_screen(proj, &run.points);
     let id = handle_id(&d.kind)?;
-    let mark = super::path_mark(ui, painter, proj, &screen, now.clamp(low, high), id, PATH)?;
-    if let Some(reached) = follow(ui.ctx(), d, id, now, mark.moved, run.lap) {
+    let mark = super::path_mark(ui, painter, proj, &screen, now, id, PATH)?;
+    // The run the pull began on, where its parameter has moved the copies' start since.
+    let began = pull_under_way(ui.ctx(), d).filter(|pull| !Arc::ptr_eq(&pull.guide, guide)).and_then(|pull| match &*pull.guide {
+        PatternGuide::Run(run) => Some(super::path_on_screen(proj, &run.points)),
+        PatternGuide::Turn(_) => None,
+    });
+    let pointed = mark.moved.and_then(|pointer| super::path_position_near(began.as_ref().unwrap_or(&screen), pointer));
+    if let Some(reached) = follow(ui.ctx(), d, id, guide, now, pointed, run.lap) {
         let free = crate::tool_modifiers::manipulator_free();
         let step = super::snap_step(app.cam.half_height(), super::grid_draw_context(app, proj));
         let least = if free { LEAST_FREE_LENGTH } else { step };
@@ -391,7 +481,7 @@ fn slide(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj
             } else {
                 super::format_len_triad_drag(doc, length, step, app.preferences.length_decimals)
             };
-            field.write(app, d, value);
+            pull_to(app, ui.ctx(), proj, d, &field, value);
         }
     }
     Some(mark.at)

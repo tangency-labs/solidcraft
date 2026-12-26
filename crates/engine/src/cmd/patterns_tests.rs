@@ -16713,6 +16713,13 @@ fn the_guide_of_a_total_angle_spans_the_copies() {
                 let grown = turn.arc(f64::to_radians(total) + 0.01 * arc.per_end).expect("an arc");
                 assert!((grown.end - arc.end - 0.01).abs() < 1e-9, "{p}: {arc:?} {grown:?}");
             }
+            // A pointer on the end reads the total itself, at a whole turn as well.
+            for total in [120.0, 360.0, -360.0] {
+                let p = json!({"bodies": ["Peg"], "axis": "Z", "count": 6, "angle": total, "alignment": alignment, "reversed": reversed});
+                let (_, Some(solidcraft_doc::PatternGuide::Turn(turn))) = copies_and_guide(&s, "solid.pattern.circular", &p) else { panic!("{p}") };
+                let arc = turn.arc(f64::to_radians(total)).expect("an arc");
+                assert!((arc.end * arc.per_end - f64::to_radians(total)).abs() < 1e-12, "{p}: {arc:?}");
+            }
         }
         let full = json!({"bodies": ["Peg"], "axis": "Z", "count": 6, "angle": 360});
         let (_, Some(solidcraft_doc::PatternGuide::Turn(turn))) = copies_and_guide(&s, "solid.pattern.circular", &full) else { panic!("{full}") };
