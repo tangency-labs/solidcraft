@@ -11078,7 +11078,12 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
         roll_marker(app, marker)?;
     }
     let mut replies = Vec::new();
-    for (cmd, params) in commands {
+    for (cmd, mut params) in commands {
+        let shown = already_in_sketch(app, &cmd, &mut params);
+        if let Some(shown) = shown.as_ref().filter(|s| s.all) {
+            show_present(app, shown, None);
+            continue;
+        }
         match app.run(&cmd, params) {
             Ok(reply) => {
                 replies.push((cmd.clone(), reply.clone()));
@@ -11091,7 +11096,10 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
                 if matches!(cmd.as_str(), "sketch.intersect" | "sketch.project")
                     && let Some(what) = link_status(app, &cmd, &reply)
                 {
-                    app.set_status(what, false);
+                    match &shown {
+                        Some(shown) => show_present(app, shown, Some(what)),
+                        None => app.set_status(what, false),
+                    }
                 }
             }
             Err(error) => {
@@ -11139,10 +11147,39 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
     Ok(())
 }
 
+/// The picks of an Intersect or Project the sketch shows already, asked before the command runs:
+/// the command refuses them, and in the window "you already have this" is no failure (#39867).
+/// `params` get the window's reference policy first, as [`SolveApp::run`] gives them.
+pub(crate) fn already_in_sketch(app: &SolveApp, cmd: &str, params: &mut Value) -> Option<solidcraft_engine::cmd::AlreadyShown> {
+    // While the design rebuilds the command waits and adds nothing yet: only it can say later.
+    if app.session.provisional || !matches!(cmd, "sketch.intersect" | "sketch.project") {
+        return None;
+    }
+    crate::sketch_tools::projection_policy(app, cmd, params);
+    solidcraft_engine::cmd::already_shown(&app.session, cmd, params)
+}
+
+/// Select the lines that show picks already in the sketch and say so, after what the command
+/// `added` for the other picks, if it ran.
+pub(crate) fn show_present(app: &mut SolveApp, shown: &solidcraft_engine::cmd::AlreadyShown, added: Option<String>) {
+    app.session.selection = shown.curves.iter().map(|id| Sel::SketchCurve { id: id.clone(), sketch: None }).collect();
+    let mut text = match added {
+        Some(added) => format!("{added} {}", tr!("ui.sketch_links_some_present", count = &shown.picks.to_string())),
+        None => tr!("ui.sketch_links_present").to_string(),
+    };
+    let hidden = tr!("ui.sketch_links_hidden", option = tr!("ui.show_projected_geometries"));
+    let hides = app.session.active_sketch.and_then(|id| app.session.doc.sketch(id).ok()).is_some_and(|sk| sk.view.hide_projected);
+    if hides && !text.contains(hidden.as_str()) {
+        text.push(' ');
+        text.push_str(&hidden);
+    }
+    app.set_localized_status(text, false);
+}
+
 /// What an Intersect or Project added to the sketch, for the status line, and that it is hidden
 /// when the sketch's Projected Geometries option is off: such a result showed nothing and said
 /// nothing, so it looked as if the click had done nothing.
-fn link_status(app: &SolveApp, cmd: &str, reply: &Value) -> Option<String> {
+pub(crate) fn link_status(app: &SolveApp, cmd: &str, reply: &Value) -> Option<String> {
     let links = reply.get("links").and_then(Value::as_array)?;
     let ids = |key: &str| -> Vec<&str> {
         links.iter().flat_map(|l| l.get(key).and_then(Value::as_array).into_iter().flatten()).filter_map(Value::as_str).collect()

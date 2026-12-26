@@ -1796,18 +1796,18 @@ impl Sketch {
         self.geometry_present(geom, LinkKind::Intersect, Some((source, placement)))
     }
 
-    /// The links whose curves already show the curves of `geom`, laid out as a new link of `kind`
-    /// would be, each once in the order first met: the references a Project or Intersect refused
-    /// as already in the sketch names, so the user finds the outline there (#34593). Curves match
-    /// as in [`Sketch::link_geometry_present`]; points on their own name no link.
-    pub fn links_showing(&self, geom: &[LinkGeom], kind: LinkKind) -> Vec<String> {
+    /// The ids of the linked curves that already show the curves of `geom`, laid out as a new link
+    /// of `kind` would be, each once in the order first met: what a Project or Intersect of
+    /// something already in the sketch points at, so the user finds it there (#34593, #39867).
+    /// Curves match as in [`Sketch::link_geometry_present`]; points on their own name no curve.
+    pub fn curves_showing(&self, geom: &[LinkGeom], kind: LinkKind) -> Vec<String> {
         let Ok(lay) = layout(geom, kind) else { return Vec::new() };
         let mut out: Vec<String> = Vec::new();
         for c in &lay.curves {
-            if let Some(link) = self.linked_curve_on(&lay, c).and_then(|i| self.curves.get(i)).and_then(|k| k.link.clone())
-                && !out.contains(&link)
+            if let Some(curve) = self.linked_curve_on(&lay, c).and_then(|i| self.curves.get(i))
+                && !out.contains(&curve.id)
             {
-                out.push(link);
+                out.push(curve.id.clone());
             }
         }
         out

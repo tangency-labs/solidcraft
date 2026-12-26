@@ -4679,9 +4679,18 @@ impl SolveApp {
             if id == "sketch.project"
                 && let Some(refs) = tools::projection_preselection(&self.session.selection)
             {
-                if self.run(id, json!({"refs":refs})).is_ok() {
+                let mut params = json!({"refs":refs});
+                let shown = dialogs::already_in_sketch(self, id, &mut params);
+                if let Some(shown) = shown.as_ref().filter(|s| s.all) {
+                    dialogs::show_present(self, shown, None);
+                } else if let Ok(reply) = self.run(id, params) {
                     let _ = self.session.execute("select.clear", &json!({}));
-                    self.set_status("Projection applied", false);
+                    if let Some(shown) = &shown {
+                        let added = dialogs::link_status(self, id, &reply);
+                        dialogs::show_present(self, shown, added);
+                    } else {
+                        self.set_status("Projection applied", false);
+                    }
                 }
                 return;
             }

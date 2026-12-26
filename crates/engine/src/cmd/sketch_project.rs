@@ -1308,7 +1308,7 @@ enum Added {
     /// A new link, by id, and whether its projection past a face's edge was cut short.
     Link(String, bool),
     /// Nothing: everything the reference resolves to is in the sketch already, shown by these
-    /// links (see [`Sketch::links_showing`]).
+    /// linked curves (see [`Sketch::curves_showing`]).
     Present(Vec<String>),
     /// Nothing: a plane parallel to the sketch plane (its own plane among them) has no line on
     /// it (#34442). The error is the one its resolve gives.
@@ -1345,7 +1345,7 @@ fn add_link_unless_present(
         };
         if skip_present && r.wires.is_empty() {
             if present {
-                return Ok(Added::Present(sk.links_showing(&r.geom, kind)));
+                return Ok(Added::Present(sk.curves_showing(&r.geom, kind)));
             }
             if kind == LinkKind::Intersect
                 && r.scan_fit
@@ -1353,7 +1353,7 @@ fn add_link_unless_present(
                 && let Ok(old) = resolve_new_placed_fit(s, doc, id, kind, &src, &placement, false)
                 && sk.link_geometry_or_points_present(&old.resolved.geom, &old.resolved.source, Some(placement.source.as_slice()))
             {
-                return Ok(Added::Present(sk.links_showing(&old.resolved.geom, kind)));
+                return Ok(Added::Present(sk.curves_showing(&old.resolved.geom, kind)));
             }
         }
         let link = sk.add_link_with_wires(kind, r.source, &r.geom, &r.wires)?;
@@ -1395,7 +1395,7 @@ fn add_link_unless_present(
     };
     if skip_present && r.wires.is_empty() {
         if present {
-            return Ok(Added::Present(sk.links_showing(&r.geom, kind)));
+            return Ok(Added::Present(sk.curves_showing(&r.geom, kind)));
         }
         if kind == LinkKind::Intersect
             && r.scan_fit
@@ -1403,7 +1403,7 @@ fn add_link_unless_present(
             && let Ok(old) = solidcraft_doc::project::resolve_at_fit(&doc, &vals, &st, &plane, kind, &src, frame.as_ref(), false)
             && sk.link_geometry_or_points_present(&old.geom, &old.source, None)
         {
-            return Ok(Added::Present(sk.links_showing(&old.geom, kind)));
+            return Ok(Added::Present(sk.curves_showing(&old.geom, kind)));
         }
     }
     // A mesh body is one face whose name says nothing of the flat patch picked: the link keeps
@@ -1534,8 +1534,8 @@ fn run_links(s: &mut Session, p: &Value, cmd: &str, kind: LinkKind, projection_l
                     }
                     out.push(result);
                 }
-                Ok(Added::Present(links)) => {
-                    shown.push(shown_as(sk, &what, &links));
+                Ok(Added::Present(curves)) => {
+                    shown.push(shown_as(sk, &what, &curves));
                     present.push(what);
                 }
                 Ok(Added::NoTrace(e)) => no_trace.push((what, named, e.to_string())),
@@ -1558,10 +1558,85 @@ fn run_links(s: &mut Session, p: &Value, cmd: &str, kind: LinkKind, projection_l
     reply(cmd, ProjectResult { links: out, already_projected: present, projects_to_nothing, warning, created: None, param_warnings: Vec::new() })
 }
 
+/// What the picks of a Project or Intersect find in the sketch already ([`already_shown`]).
+pub struct AlreadyShown {
+    /// The sketch's curves that show those picks, by id.
+    pub curves: Vec<String>,
+    /// How many of the picks they show.
+    pub picks: usize,
+    /// Whether the command would add nothing, and so refuse the picks.
+    pub all: bool,
+}
+
+/// Which of the `refs` that `cmd` (`sketch.project` or `sketch.intersect`) is about to take the
+/// sketch already shows, with nothing changed: the window points at those lines instead of
+/// showing the command's refusal (#39867). `None` when no line of the sketch shows any of them,
+/// when one that does is not on screen as a projected line ([`drawn_as_projected`]), and when a
+/// reference can't be read: the command then says why.
+pub fn already_shown(s: &Session, cmd: &str, p: &Value) -> Option<AlreadyShown> {
+    let kind = match cmd {
+        "sketch.project" => LinkKind::Project,
+        "sketch.intersect" => LinkKind::Intersect,
+        _ => return None,
+    };
+    let refs: Vec<&Value> = match p.get("refs").or_else(|| p.get("ref"))? {
+        Value::Array(a) => a.iter().take(1000).collect(),
+        v => vec![v],
+    };
+    let strict = p.get("strict_occurrence_references").and_then(Value::as_bool).unwrap_or(false);
+    let id = sketch_store::target(s, p, cmd).ok()?;
+    let kept = sketch_store::read(&s.doc, id).ok()?;
+    if kept.links.is_empty() {
+        return None;
+    }
+    let mut sk = kept.clone();
+    let picks: Vec<(LinkSource, Option<LinkPlacement>)> =
+        refs.into_iter().map(|v| pick(s, &s.doc, id, &sk, v, cmd, strict, PickedIn::Component)).collect::<Result<_>>().ok()?;
+    refresh(s, &s.doc, id, &mut sk);
+    let mut out = AlreadyShown { curves: Vec::new(), picks: 0, all: true };
+    for (src, placement) in picks {
+        match add_link_unless_present(s, &s.doc, id, &mut sk, kind, src, placement, true).ok()? {
+            Added::Link(..) => out.all = false,
+            Added::Present(mut curves) => {
+                // One picked twice is shown by a curve only this scratch copy has.
+                curves.retain(|c| kept.curves.iter().any(|k| k.id == *c));
+                if !curves.iter().all(|c| drawn_as_projected(&sk, c)) {
+                    return None;
+                }
+                if !curves.is_empty() {
+                    out.picks += 1;
+                }
+                for c in curves {
+                    if !out.curves.contains(&c) {
+                        out.curves.push(c);
+                    }
+                }
+            }
+            Added::NoTrace(_) => {}
+        }
+    }
+    (!out.curves.is_empty()).then_some(out)
+}
+
+/// Whether curve `id` of `sk` is drawn as a projected line, one the window can point at: not one
+/// of a hidden or lost link, not a line that Trim, Extend or Break replaced by its pieces, and not
+/// a text's outline. The sketch's own Projected Geometries option is left to the window.
+fn drawn_as_projected(sk: &Sketch, id: &str) -> bool {
+    let Some(i) = sk.curve_index(id) else { return false };
+    let link = sk.curves.get(i).and_then(|c| c.link.as_deref()).and_then(|l| sk.link(l));
+    link.is_some_and(|l| !l.hidden && !l.lost && l.kind != LinkKind::Text) && !sk.cut_source_of(i)
+}
+
 /// `what`, a reference refused as already in `sk`, with the links that show it there, so the
 /// user finds the outline in the sketch and sees no fault (#34593): "face of Body1 (in this sketch
-/// as projected reference j1 from face of Body1)". `what` alone when no link's curves show it.
-fn shown_as(sk: &Sketch, what: &str, links: &[String]) -> String {
+/// as projected reference j1 from face of Body1)". `what` alone when no linked `curves` show it.
+fn shown_as(sk: &Sketch, what: &str, curves: &[String]) -> String {
+    let mut links: Vec<&String> = Vec::new();
+    for link in curves.iter().filter_map(|id| sk.curves.iter().find(|c| c.id == *id)?.link.as_ref()) {
+        if !links.contains(&link) {
+            links.push(link);
+        }
+    }
     let named: Vec<String> = links
         .iter()
         .filter_map(|id| sk.link(id))

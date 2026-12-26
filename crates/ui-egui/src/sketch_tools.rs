@@ -1942,12 +1942,26 @@ fn project_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, hits: &[Hit]) {
         app.set_status(tr!(app, "sketch.project.nothing_under_cursor").to_string(), true);
         return;
     }
-    // A command failure is already reported by `SolveApp::run`. A refusal that returns
-    // before that (a file operation in progress) is not, so surface it here.
-    if let Err(error) = app.run("sketch.project", json!({"refs": refs}))
-        && !app.status.as_ref().is_some_and(|(_, _, is_error)| *is_error)
-    {
-        app.set_status(error, true);
+    let mut params = json!({"refs": refs});
+    let shown = crate::dialogs::already_in_sketch(app, "sketch.project", &mut params);
+    if let Some(shown) = shown.as_ref().filter(|s| s.all) {
+        crate::dialogs::show_present(app, shown, None);
+        return;
+    }
+    match app.run("sketch.project", params) {
+        Ok(reply) => {
+            if let Some(shown) = &shown {
+                let added = crate::dialogs::link_status(app, "sketch.project", &reply);
+                crate::dialogs::show_present(app, shown, added);
+            }
+        }
+        // A command failure is already reported by `SolveApp::run`. A refusal that returns
+        // before that (a file operation in progress) is not, so surface it here.
+        Err(error) => {
+            if !app.status.as_ref().is_some_and(|(_, _, is_error)| *is_error) {
+                app.set_status(error, true);
+            }
+        }
     }
 }
 

@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.sketch_links_present": "What you picked is already in the sketch (purple lines).",
+    "ui.sketch_links_some_present": "Already in the sketch (purple lines): {count}."
+  },
+  "ar": {
+    "ui.sketch_links_present": "ما اخترته موجود بالفعل في الرسم (الخطوط البنفسجية).",
+    "ui.sketch_links_some_present": "موجود بالفعل في الرسم (الخطوط البنفسجية): {count}."
+  },
+  "de": {
+    "ui.sketch_links_present": "Die Auswahl ist bereits in der Skizze (violette Linien).",
+    "ui.sketch_links_some_present": "Bereits in der Skizze (violette Linien): {count}."
+  },
+  "he": {
+    "ui.sketch_links_present": "מה שבחרת כבר נמצא בסקיצה (קווים סגולים).",
+    "ui.sketch_links_some_present": "כבר בסקיצה (קווים סגולים): {count}."
+  },
+  "ja": {
+    "ui.sketch_links_present": "選択したものはすでにスケッチにあります（紫色の線）。",
+    "ui.sketch_links_some_present": "すでにスケッチにあるもの（紫色の線）：{count}。"
+  },
+  "ko": {
+    "ui.sketch_links_present": "선택한 항목은 이미 스케치에 있습니다(보라색 선).",
+    "ui.sketch_links_some_present": "이미 스케치에 있음(보라색 선): {count}."
+  },
+  "vi": {
+    "ui.sketch_links_present": "Đối tượng đã chọn đã có trong bản phác thảo (các đường màu tím).",
+    "ui.sketch_links_some_present": "Đã có trong bản phác thảo (các đường màu tím): {count}."
+  },
+  "zh": {
+    "ui.sketch_links_present": "所选内容已在草图中（紫色线条）。",
+    "ui.sketch_links_some_present": "已在草图中（紫色线条）：{count}。"
+  }
+}
