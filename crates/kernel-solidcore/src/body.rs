@@ -538,6 +538,14 @@ impl WeakBodyIdentity {
 /// Heap bytes a record curve holds: kernel-api's plain read.
 pub use solidcraft_kernel_api::brep_values::record_curve_heap_bytes;
 
+/// A body's kernel forms as they were kept ([`Body::held_kernel_forms`]): held, so a release of
+/// the body's forms meanwhile frees neither, and [`Body::restore_kernel_forms`] keeps them again.
+#[derive(Clone, Default)]
+pub(crate) struct HeldKernelForms {
+    smlib: Option<std::sync::Arc<solidcraft_smlib::Brep>>,
+    ops: Option<std::sync::Arc<(solidcore_ops::Body, solidcore_ops::Order)>>,
+}
+
 /// A body's kernel forms ([`Body::kernel_forms`]) without the body: what lets them go once the
 /// body is only kept somewhere to find its result again. It keeps neither the body nor its forms.
 #[derive(Clone, Debug)]
@@ -2125,6 +2133,24 @@ impl Body {
         }
         if !before.ops {
             self.ops.release();
+        }
+    }
+
+    /// The body's kernel forms kept now, held whatever lets them go meanwhile, for work that runs
+    /// on the body later and must see the forms it has now ([`Body::restore_kernel_forms`]).
+    pub(crate) fn held_kernel_forms(&self) -> HeldKernelForms {
+        HeldKernelForms { smlib: self.smlib.get(), ops: self.ops.get() }
+    }
+
+    /// Keeps the forms `held` ([`Body::held_kernel_forms`]) again where the body let them go
+    /// since: a form made again from the record is not always the form the body had (an import's
+    /// part keeps the form SMLib made of the file).
+    pub(crate) fn restore_kernel_forms(&self, held: &HeldKernelForms) {
+        if let Some(form) = &held.smlib {
+            self.smlib.restore(form);
+        }
+        if let Some(form) = &held.ops {
+            self.ops.restore(form);
         }
     }
 
