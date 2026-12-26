@@ -1980,6 +1980,8 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
         .filter_map(|b| b.split_from.clone().map(|from| (b.name.clone(), from)))
         .collect();
     carry_looks(s, &pieces);
+    let taken_in = taken_in_by_join(s, id, &removed);
+    carry_painted_faces(s, before, &pieces, &taken_in)?;
     let split = split_note(&s.model.state(), &pieces);
     let fname = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
     // A warning (a reference found again elsewhere, a reduced radius) is part of
@@ -2185,6 +2187,84 @@ fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
             doc.appearances.bodies.insert(piece.clone(), look);
         }
     }
+}
+
+/// The bodies whose material feature `id`, a join, took into another: those `removed` by it, and a
+/// Combine's tools, which it may keep. Empty for any other feature.
+fn taken_in_by_join(s: &Session, id: u64, removed: &[&str]) -> Vec<String> {
+    let Some(f) = s.doc.feature(id) else { return Vec::new() };
+    let tools = match &f.kind {
+        FeatureKind::Combine { operation: solidcraft_doc::Operation::Join, tools, .. } => solidcraft_doc::plain(tools),
+        _ if solidcraft_doc::feature_operation(f) == Some(solidcraft_doc::Operation::Join) => Vec::new(),
+        _ => return Vec::new(),
+    };
+    removed.iter().map(|n| n.to_string()).chain(tools).collect()
+}
+
+/// A painted face stays painted on the body that now has it: a piece split off its body (`pieces`,
+/// `(piece, body)`), the body itself where only the other side of the face was picked, or the body
+/// a join took a painted body into (`taken_in`). Faces are matched by name with the painted ones of
+/// the bodies `before` the change.
+fn carry_painted_faces(s: &mut Session, before: &solidcraft_doc::ModelState, pieces: &[(String, String)], taken_in: &[String]) -> Result<()> {
+    if s.doc.appearances.faces.is_empty() {
+        return Ok(());
+    }
+    let painted_bodies: std::collections::HashSet<&str> = s.doc.appearances.faces.iter().map(|f| f.body.as_str()).collect();
+    let state = s.model.state();
+    // A piece of a face that Split Face cut is named by its own name; any other face by its name
+    // without the qualifier that tells apart the parts a later step cut it into.
+    let key = |name: &str| {
+        if solidcraft_doc::naming::names_split_piece(name) { name.to_string() } else { solidcraft_doc::naming::strip_piece(name).to_string() }
+    };
+    let mut faces = Vec::new();
+    for source in before.bodies.iter().filter(|b| painted_bodies.contains(b.definition_name())) {
+        let split = pieces.iter().any(|(_, from)| *from == source.name);
+        if !split && !taken_in.contains(&source.name) {
+            continue;
+        }
+        let source_names = solidcraft_doc::naming::face_names(source);
+        let mut wanted = std::collections::HashMap::new();
+        for (index, look) in s.doc.authored_face_colors(source) {
+            if let Some(name) = source_names.get(index).filter(|_| solidcraft_doc::naming::face_name_exact(source, index)) {
+                wanted.insert(key(name), look);
+            }
+        }
+        let targets = state.bodies.iter().filter(|b| {
+            if split {
+                b.name == source.name || pieces.iter().any(|(piece, from)| *from == source.name && *piece == b.name)
+            } else {
+                b.name != source.name && before.body(&b.name).is_none_or(|old| !old.body.same(&b.body))
+            }
+        });
+        for target in targets {
+            let painted: std::collections::HashSet<usize> = s.doc.authored_face_colors(target).into_iter().map(|(index, _)| index).collect();
+            for (index, name) in solidcraft_doc::naming::face_names(target).iter().enumerate() {
+                let Some(look) = wanted.get(&key(name)) else { continue };
+                if painted.contains(&index) || !solidcraft_doc::naming::face_name_exact(target, index) {
+                    continue;
+                }
+                if s.doc.appearances.faces.len().saturating_add(faces.len()) >= 100_000 {
+                    return Err(EngineError::Other("too many face appearances".into()));
+                }
+                let point = solidcraft_kernel::guard("face appearance", || {
+                    solidcraft_kernel::point_closest(Vec3::ZERO, &target.body, solidcraft_kernel::Members::Faces(&[index]))
+                })?;
+                let Some(point) = point else { continue };
+                faces.push(solidcraft_doc::appearance::FaceLook {
+                    body: target.definition_name().to_string(),
+                    point: point.to,
+                    look: look.clone(),
+                    name: Some(name.clone()),
+                    strict_name: false,
+                    certificate: None,
+                });
+            }
+        }
+    }
+    if !faces.is_empty() {
+        s.doc_mut().appearances.faces.extend(faces);
+    }
+    Ok(())
 }
 
 fn extrude(s: &mut Session, p: &Value) -> Result<Value> {
@@ -8256,6 +8336,7 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
 /// Split Body: the pieces past the first, new bodies of their own, take the body's physical
 /// material and appearance, as the pieces a cut leaves do (#30359).
 fn split_body(s: &mut Session, p: &Value) -> Result<Value> {
+    let before = s.model.state();
     let reply = split_body_feature(s, p)?;
     if let Some(body) = str_(p, "body") {
         let pieces: Vec<(String, String)> = reply
@@ -8268,6 +8349,7 @@ fn split_body(s: &mut Session, p: &Value) -> Result<Value> {
             .map(|piece| (piece.to_string(), body.to_string()))
             .collect();
         carry_looks(s, &pieces);
+        carry_painted_faces(s, &before, &pieces, &[])?;
     }
     Ok(reply)
 }
