@@ -97,15 +97,16 @@ fn a_flange_after_the_move_keeps_it() {
     near(flat_area(&mut p.s), twice, "flat with both flanges");
 }
 
-/// A sheet with a flange on both long sides and one on its end, the end moved or cut in between the
-/// first two or drawn there: the part is the same, in one piece in the flat. The first of the later
-/// flanges has the sheet's outline take the cut in, and the cut still took the strip up to the old
-/// end from the last one's bend, which left that flange loose.
+/// A sheet with a flange on both long sides and one on its end, set back from the corners, the end
+/// moved or cut in between the first two or drawn there: the part is the same, in one piece in the
+/// flat. The first of the later flanges has the sheet's outline take the cut in, and the cut still
+/// took the strip up to the old end from the last one's bend, which left that flange loose. Along
+/// the whole end, that flange lies flat where the cut took the first one's bend, and is refused.
 #[test]
 fn a_flange_on_the_moved_end_after_one_on_each_long_side_is_joined_to_the_sheet() {
     for ([x, y], d) in [([120.0, 60.0], 2.0), ([80.0, 50.0], 0.1), ([120.0, 60.0], 12.5)] {
         let end = x - d;
-        let part = |drawn: f64, by_cut: bool| {
+        let sides = |drawn: f64, by_cut: bool| {
             let mut s = Session::default();
             run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
             run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [drawn, y]}));
@@ -118,18 +119,27 @@ fn a_flange_on_the_moved_end_after_one_on_each_long_side_is_joined_to_the_sheet(
                 run(&mut s, "solid.offset_face", json!({"distance": -d, "faces": [[drawn, y / 2.0, 1.25]]}));
             }
             run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[x / 2.0, y, 2.5]], "height": 15}));
-            run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[end, y / 2.0, 2.5]], "height": 10}));
+            s
+        };
+        let last =
+            |setback: f64| json!({"type": "edge", "edges": [[end, y / 2.0, 2.5]], "height": 10, "start_setback": setback, "end_setback": setback});
+        let part = |drawn: f64, by_cut: bool| {
+            let mut s = sides(drawn, by_cut);
+            run(&mut s, "sheet.flange", last(8.0));
             let sizes = sizes(&mut s);
             (sizes, s.model.state().surface_sheets.first().unwrap().regions.len())
         };
         let (want, one) = part(end, false);
         assert_eq!(one, 1);
         for by_cut in [false, true] {
+            let what = format!("{x} x {y} less {d}, by a cut: {by_cut}");
             let (got, pieces) = part(x, by_cut);
-            assert_eq!(pieces, 1, "{x} x {y} less {d}, by a cut: {by_cut}: {got:?}, not {want:?}");
+            assert_eq!(pieces, 1, "{what}: {got:?}, not {want:?}");
             for (g, w) in got.into_iter().zip(want) {
-                near(g, w, &format!("{x} x {y} less {d}, by a cut: {by_cut}"));
+                near(g, w, &what);
             }
+            let refused = sides(x, by_cut).execute("sheet.flange", &last(0.0)).unwrap_err().to_string();
+            assert!(refused.contains("set its ends back from the corners"), "{what}: {refused}");
         }
     }
 }

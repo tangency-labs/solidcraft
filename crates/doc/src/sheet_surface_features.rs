@@ -4229,7 +4229,7 @@ impl SurfaceSheet {
                 let both = solidcraft_kernel::planar_regions_boolean(&back, std::slice::from_ref(r), BoolOp::Intersect, 1e-9)?;
                 if area(&both) > 1e-6 {
                     return err(
-                        "not supported yet: the flange lies flat where the cut across the bend took material of another panel or bend; make the flange lower",
+                        "not supported yet: the flange lies flat where the cut across the bend took material of another panel or bend; make the flange lower, or set its ends back from the corners",
                     );
                 }
             }
