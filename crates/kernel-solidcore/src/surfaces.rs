@@ -7608,7 +7608,7 @@ mod tests {
             let what = format!("{sides} sides to {radius}, by {t}");
             let corner = |i: usize| {
                 let a = std::f64::consts::TAU * (i % sides) as f64 / sides as f64;
-                Vec2::new(20.0 * a.cos(), 20.0 * a.sin())
+                Vec2::new(20.0 * cad_geom::det::cos(a), 20.0 * cad_geom::det::sin(a))
             };
             let outline = (0..sides).map(|i| Seg2::Line { a: corner(i), b: corner(i + 1) }).collect();
             let circle = Loop2::circle_from(Vec2::ZERO, radius, 0.0).segs;
