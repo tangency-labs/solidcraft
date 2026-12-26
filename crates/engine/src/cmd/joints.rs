@@ -5363,11 +5363,7 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
                     || (kept_kind == JointKind::LineOnPlane
                         && previous.constraint == Some(joints::Constraint::Tangent)
                         && is_model_round_wall_axis(&old.snap));
-                let mode = if keep_axis {
-                    CircleOriginMode::Axis
-                } else {
-                    CircleOriginMode::End
-                };
+                let mode = if keep_axis { CircleOriginMode::Axis } else { CircleOriginMode::End };
                 origin_param_with_options(s, Some(v), cmd, mode)
             })
             .transpose()
