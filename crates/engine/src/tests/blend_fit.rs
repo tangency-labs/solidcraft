@@ -4257,6 +4257,26 @@ fn a_sheet_round_with_three_faces_off_saved_by_0_71_0_is_said_and_refused_when_r
     assert!(rel(total, 1200.0 + 76.0 * PI) < 1e-6, "{total}");
 }
 
+/// SolidCraft 0.72.0 saved `two-large-rounds-0.72.0.sc` from a 13.358 × 13.528 × 6.681 block with
+/// two meeting rounds of radii 8.144 and 8.309 mm (`tangent_chain: false`), where 0.72.0 built a
+/// wrong 1018.034 mm³ solid instead of 971.924 mm³. Opened here, the saved 1018.034 mm³ body is
+/// shown with the rebuilt-differently note, and Undo reveals the rebuilt 971.924 mm³ solid.
+#[test]
+fn two_large_rounds_saved_by_0_72_0_says_it_came_out_differently() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/two-large-rounds-0.72.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    let saved = volume(&mut opened);
+    assert!(rel(saved, 1018.033_95) < 1e-5, "shown as 0.72.0 saved it: {saved}");
+    assert!(opened.rechecking(), "the saved rounds must be rechecked");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("B came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!(rel(volume(&mut opened), saved) < 1e-9, "kept as 0.72.0 saved it");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = volume(&mut opened);
+    assert!(rel(rebuilt, 971.924) < 1e-4, "rebuilt volume: {rebuilt}");
+}
+
 /// A rod revolved about `axis` (in the XZ plane), `size[0]` wide at its foot and `size[1]` high, its
 /// wall widening by `wall` per mm and its sketch plane turned by `tilt` off square to the axis, the
 /// rim at its top blended by 1 mm with `command`: its volume, or the refusal.

@@ -430,6 +430,18 @@ pub struct BandFace {
 }
 
 impl RunOut {
+    /// A convex cut from the original part has both ends of its picked
+    /// edge among its corners. Even the point halfway to the arc can lie
+    /// outside the material when the section runs far past a narrow side.
+    #[must_use]
+    pub fn holds_pick(&self, points: &[Point3]) -> bool {
+        let along = self.x.cross(self.y);
+        self.picks.into_iter().all(|d| {
+            let end = self.origin + along * d;
+            points.iter().any(|p| (*p - end).length() <= self.tolerance)
+        })
+    }
+
     /// Whether the material with its corners at `points` lies between the faces the picks of
     /// this run-out end on, as far as the longer of two. Past them it is another part's of the
     /// prism's line: a blend ends with its edge, or runs on to the wall of the round hole the edge
@@ -978,6 +990,119 @@ fn plan_swallowed(
     Ok(Some(plans))
 }
 
+/// Convex rounds whose original sections must be cut together. Building
+/// an overflowing round first can move the other round onto its cylinder
+/// or consume the other pick entirely.
+///
+/// The section lies inside the triangle from the edge to its two contacts.
+/// With square ends its reach therefore bounds the distance of the cut
+/// from the picked segment. Two disjoint segments can be within the sum
+/// of those reaches even if no edge connects them. At a shared vertex a
+/// rail can also land exactly at the far end of the other pick.
+///
+/// Without overflow the band check still owns the full round and its
+/// size limit. Equal rounds at a three-edge corner need a corner ball.
+///
+/// # Errors
+/// The kernel's errors from the wedges, the topology walks and the bounding box.
+pub fn plan_overlapping_rounds(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    each: &[f64],
+) -> Result<Option<Vec<RunOut>>> {
+    if edges.len() < 2 || edges.len() != each.len() {
+        return Ok(None);
+    }
+    let Some((wedges, mut plans, tolerance)) =
+        straight_sections(k, b, edges, RunOutKind::Round, each)?
+    else {
+        return Ok(None);
+    };
+    let zone = brep_zone_tol_3d(k, b, SmallTopoType::default()).max(tolerance);
+    let mut ends = std::collections::BTreeMap::<VertexId, Vec<usize>>::new();
+    let mut rounds = Vec::new();
+    for (idx, ((w, p), &r)) in wedges.iter().zip(&plans).zip(each).enumerate() {
+        for v in w.vertices {
+            ends.entry(v).or_default().push(idx);
+        }
+        let Some(missed) = ends_square(k, b, w, p.reach, [tolerance, zone])? else {
+            return Ok(None);
+        };
+        rounds.push((w, p.reach, missed, r));
+    }
+    // A common ball must be clipped as a sphere, even when it extends
+    // beyond an end face. Intersecting cylinders would leave a sharp tip.
+    // An ordinary unequal three-edge corner whose own rounds still fit must
+    // also keep its certified setback fill instead of being cut as prisms
+    // just because a distant edge overflows.
+    for at in ends.values() {
+        match at.as_slice() {
+            [] | [_] | [_, _] => {}
+            [i, j, l] => {
+                let (Some(&(_, _, _, ri)), Some(&(_, _, _, rj)), Some(&(_, _, _, rl))) =
+                    (rounds.get(*i), rounds.get(*j), rounds.get(*l))
+                else {
+                    return Ok(None);
+                };
+                let equal = (ri - rj).abs() <= tolerance && (ri - rl).abs() <= tolerance;
+                let swallows = at.iter().any(|&a| {
+                    rounds.get(a).is_some_and(|&(_, ra, missed, _)| {
+                        missed
+                            || at.iter().any(|&c| {
+                                c != a
+                                    && rounds.get(c).is_some_and(|&(wc, _, _, _)| {
+                                        ra + tolerance >= (wc.end - wc.start).length()
+                                    })
+                            })
+                    })
+                });
+                if equal || !swallows {
+                    return Ok(None);
+                }
+            }
+            _ => return Ok(None),
+        }
+    }
+    let mut overlap = false;
+    for (i, &(a, ra, first, _)) in rounds.iter().enumerate() {
+        k.check_cancelled("blend::run_out::plan_overlapping_rounds")?;
+        for &(c, rc, second, _) in rounds.iter().skip(i + 1) {
+            if a.vertices.iter().any(|v| c.vertices.contains(v)) {
+                // At a mitre the original edges already meet. A rail that
+                // reaches the far end leaves no edge for the second pass.
+                overlap |= first
+                    || second
+                    || ra + tolerance >= (c.end - c.start).length()
+                    || rc + tolerance >= (a.end - a.start).length();
+            } else if first || second {
+                let closest = crate::geom::geom_utility::p2::segment_segment_closest_point(
+                    a.start, a.end, c.start, c.end, tolerance,
+                )?;
+                let [gap, _] = closest.distances;
+                overlap |= ra + rc > gap + tolerance;
+            }
+            // A ball rolling off a strip onto the faces beyond it is
+            // planned separately, as a single round of their corner.
+            if swallowed_strip([a, c], ra + rc, tolerance).is_some() {
+                return Ok(None);
+            }
+        }
+    }
+    if !overlap {
+        return Ok(None);
+    }
+    for p in &mut plans {
+        if !convex_within(k, b, p, tolerance)? {
+            return Ok(None);
+        }
+        p.cut_together = true;
+    }
+    // Make the shorter cuts before the longer ones can take their edges.
+    plans.sort_by(|a, b| a.reach.total_cmp(&b.reach));
+    Ok(Some(plans))
+}
+
 /// [`plan_past_swallowed_edges`] where bands overlap on a strip ([`swallowed_strips`]) and what
 /// they take is not known in closed form ([`plan_past_swallowed_strip`]): strips side by side
 /// round a prism, or one that a notch splits. Two rounds of one radius that roll off their strip onto
@@ -1324,6 +1449,25 @@ pub fn bars(
     kind: RunOutKind,
     each: &[f64],
 ) -> Result<Option<Vec<RunOut>>> {
+    let Some((_, mut plans, _)) = straight_sections(k, b, edges, kind, each)? else {
+        return Ok(None);
+    };
+    for p in &mut plans {
+        p.cut_together = true;
+    }
+    Ok(Some(plans))
+}
+
+/// Straight convex wedges, their sections and the tolerance used to read them.
+type Sections = (Vec<StraightWedge>, Vec<RunOut>, f64);
+
+fn straight_sections(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    kind: RunOutKind,
+    each: &[f64],
+) -> Result<Option<Sections>> {
     let size = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?
         .size()
         .length();
@@ -1331,18 +1475,19 @@ pub fn bars(
         return Ok(None);
     }
     let tolerance = (size * 1e-9).max(1e-9);
-    let mut bars = Vec::new();
+    let mut wedges = Vec::new();
+    let mut plans = Vec::new();
     for (&e, &d) in edges.iter().zip(each) {
         let Some(w) = straight_wedge(k, b, e, tolerance)? else {
             return Ok(None);
         };
-        let (false, Some(mut p)) = (w.concave, one(&w, kind, d, size, tolerance)) else {
+        let (false, Some(p)) = (w.concave, one(&w, kind, d, size, tolerance)) else {
             return Ok(None);
         };
-        p.cut_together = true;
-        bars.push(p);
+        wedges.push(w);
+        plans.push(p);
     }
-    Ok(Some(bars))
+    Ok(Some((wedges, plans, tolerance)))
 }
 
 /// Whether two parts' volumes are one, within [`SAME_VOLUME`] of them.
@@ -3905,15 +4050,18 @@ fn clear_of_each_other(
     true
 }
 
-/// A chamfer's triangle carried along its edge's line without end: the three planes round it,
-/// each by its outward normal and a point on it.
+/// The three planes bounding a section's triangular prism, each given by
+/// its outward normal and a point on it.
 struct Trough([(Vec3, Point3); 3]);
 
 impl Trough {
-    /// The prism of `p`; `None` for a section that is no triangle, or one of no area.
+    /// The triangle up to the chord encloses the cut on the material side
+    /// of both faces, since the circular arc bows towards the edge.
     fn of(p: &RunOut) -> Option<Self> {
-        let RunOutSection::Triangle([a, b, c]) = p.section else {
-            return None;
+        let [a, b, c] = match p.section {
+            RunOutSection::Triangle(points) => points,
+            RunOutSection::Round { t0, t1, .. } => [[0.0; 2], t0, t1],
+            _ => return None,
         };
         // counterclockwise: outward is to the right of each side
         let side = |[x0, y0]: [f64; 2], [x1, y1]: [f64; 2]| {

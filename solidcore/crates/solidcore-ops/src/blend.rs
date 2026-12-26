@@ -5799,6 +5799,24 @@ fn blend_routes(
         && corners == Corners::Filled
         && !any_swept(turn, edge_turns)
     {
+        if kind == Blend::Round && edges.len() > 1 {
+            if let Some(made) = blend_running_out(
+                body,
+                order,
+                kind,
+                edges,
+                &each,
+                options.contract,
+                options.judge,
+                RunOutPlan::OverlappingRounds,
+            )? {
+                return Ok(Blended {
+                    dropped: vec![false; edges.len()],
+                    holes: Vec::new(),
+                    made,
+                });
+            }
+        }
         match crate::attempts::run_opt("ops.blend.running_out_swallowed", || {
             blend_running_out(
                 body,
@@ -11406,6 +11424,9 @@ fn blend_running_out(
             }
         }
         let planned = match which {
+            RunOutPlan::OverlappingRounds => {
+                solidcore::blend::run_out::plan_overlapping_rounds(k, b, &picked, each)?
+            }
             RunOutPlan::PastNarrowEnds => plan_past_narrow_ends(k, b, &picked, kind, each)?,
             // bands that overlap on a strip are the strip plans' to hold to what they take
             RunOutPlan::PastSwallowedEdges => plan_past_swallowed_chain(k, b, &picked, kind, each)?,
@@ -11442,6 +11463,41 @@ fn blend_running_out(
     let Some((plans, expect)) = planned else {
         return Ok(None);
     };
+    let result = cut_runs(
+        body,
+        &snapshot,
+        seen,
+        plans,
+        expect,
+        contract,
+        (kind, which),
+    );
+    // The executive would put the second round on a different support.
+    // An unresolved intersection must leave the original body intact.
+    if which == RunOutPlan::OverlappingRounds && !stopped(&result) && !matches!(result, Ok(Some(_)))
+    {
+        let cause = SolidError::blend(
+            "blend::run_out::plan_overlapping_rounds",
+            BlendFailure::NoRoom(NoRoomReason::BandsOverlap),
+        );
+        return Err(match failure(&cause) {
+            Some(error) => error,
+            None => Error::NoRoom,
+        });
+    }
+    result
+}
+
+fn cut_runs(
+    body: &Body,
+    snapshot: &Body,
+    seen: u64,
+    plans: Vec<solidcore::blend::run_out::RunOut>,
+    expect: Expect,
+    contract: Contract,
+    (kind, which): (solidcore::blend::run_out::RunOutKind, RunOutPlan),
+) -> Result<Option<Vec<usize>>> {
+    use solidcore::blend::run_out::RunOutKind;
     // a chamfer that keeps the far edge leaves all that stands on its faces standing, and never
     // a piece loose: what stood on the floor of a pocket in the strip it takes off, say. One
     // through a wall leaves none loose either: a rim that nothing holds together would fall in two
@@ -11466,7 +11522,10 @@ fn blend_running_out(
     runs.reverse();
     while let Some(run) = runs.pop() {
         let p = &run;
-        let out: &Body = built.as_ref().unwrap_or(&snapshot);
+        let out = match &built {
+            Some(out) => out,
+            None => snapshot,
+        };
         // A connected piece may have carried the same section across two picks.
         // Skip the second boolean only where the first built its blend face.
         if p.shared {
@@ -11483,7 +11542,7 @@ fn blend_running_out(
         // Mitred cuts use the original material. A previous fill can
         // change the backing face of a split straight edge as well.
         let source = if p.cut_together || (p.concave && (p.has_stops() || p.shared)) {
-            &snapshot
+            snapshot
         } else {
             out
         };
@@ -11501,10 +11560,23 @@ fn blend_running_out(
                 Some(pieces) => pieces,
                 None => return Ok(None),
             },
+            None if which == RunOutPlan::OverlappingRounds => {
+                let cuts = marked_pieces(&within)?;
+                // If the prism reaches only the picked piece, subtracting
+                // the full prism cuts the same material without coincident
+                // end faces at a shallow crossing of the two arcs.
+                match cuts.as_slice() {
+                    [(_, points)] if p.holds_pick(points) => vec![prism.body(p)?],
+                    _ => cuts
+                        .into_iter()
+                        .filter_map(|(piece, points)| p.holds_pick(&points).then_some(piece))
+                        .collect(),
+                }
+            }
             None => blend_pieces(&within, p)?,
         };
         let limits = if p.has_stops() {
-            read_body("blend_running_out", &snapshot, |k, b| {
+            read_body("blend_running_out", snapshot, |k, b| {
                 p.limits(k, b).map(Some)
             })?
         } else {
@@ -11632,6 +11704,12 @@ fn blend_running_out(
     let Some(out) = built else {
         return Ok(None);
     };
+    if which == RunOutPlan::OverlappingRounds {
+        let volume = out.volume(1e-10)?;
+        if !volume.is_finite() || volume <= 0.0 {
+            return Ok(None);
+        }
+    }
     // a strip's cuts leave the part in as many pieces as it was, nothing on its own; a closed void
     // they open is one shell less, and they close none off
     if matches!(
@@ -11640,7 +11718,7 @@ fn blend_running_out(
             | RunOutPlan::PastSwallowedStrips
             | RunOutPlan::PastOverlappingStrips
     ) {
-        let (solids, shells) = solids_and_shells(&snapshot)?;
+        let (solids, shells) = solids_and_shells(snapshot)?;
         let (left, bounding) = solids_and_shells(&out)?;
         if left > solids {
             if let Some(at) = stands_on_what_is_taken(&out, &carriers)? {
@@ -12140,6 +12218,8 @@ enum RunOutPlan {
     /// Before the executives: a convex chain whose mitred bands swallow one of its edges
     /// ([`solidcore::blend::run_out::plan_past_swallowed_chain`]).
     PastSwallowedEdges,
+    /// Interacting rounds whose original sections must be cut together.
+    OverlappingRounds,
     /// The two long edges of a narrow flat strip their blends swallow, rounds before the
     /// executives and chamfers after they refused ([`solidcore::blend::run_out::plan_past_swallowed_strip`]).
     PastSwallowedStrip,
