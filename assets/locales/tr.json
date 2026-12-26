@@ -4317,7 +4317,7 @@
   "prefs.browser_hover_shows_origin": "Tarayıcıda imlecin altındaki Orijin öğesini göster",
   "prefs.browser_hover_shows_origin_help": "Tarayıcıda bir Orijin düzlemi, ekseni veya noktasının üzerine gelmek, gizli olduğunda bile onu görünümde gösterir. Kapalı: Yalnızca zaten gösterilen bir orijin düzlemi vurgulanır.",
   "prefs.browser_reveal_on_hover": "Üzerine gelince göster",
-  "prefs.browser_scroll_wheel": "Tarayıcıda kaydırma tekerleği",
+  "prefs.browser_scroll_wheel": "Kaydırma tekerleği",
   "prefs.browser_scroll_wheel.always_pan": "Her zaman kaydır",
   "prefs.browser_scroll_wheel.always_zoom": "Her zaman yakınlaştır",
   "prefs.browser_scroll_wheel.automatic": "Otomatik",
