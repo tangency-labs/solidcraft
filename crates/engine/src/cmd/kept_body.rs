@@ -972,7 +972,10 @@ fn use_rebuilt(s: &mut Session, p: &Value) -> Result<Value> {
     for k in &chosen {
         let name = shown_name(&kept, k).to_string();
         if k.rebuilt != name && s.model.state().body(&k.rebuilt).is_some() && s.model.state().body(&name).is_none() {
-            super::browser::rename_one(s, CMD, &k.rebuilt, &name, true)?;
+            // A used-up body that can't move aside doesn't stop this command, as it never did.
+            if super::browser::rename_one(s, CMD, &k.rebuilt, &name, true).is_err() {
+                super::browser::rename_one(s, CMD, &k.rebuilt, &name, false)?;
+            }
         }
         if !bodies.contains(&name) {
             bodies.push(name);
