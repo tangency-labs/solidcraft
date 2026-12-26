@@ -747,10 +747,24 @@ pub(crate) mod timeline_clipboard {
     mod tests;
 }
 #[path = "."]
+pub(crate) mod tolerance_simulation {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::tolerance_simulation::*;
+    #[path = "tolerance_simulation_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod tolerance_stack {
     #[allow(unused_imports)]
     pub use solidcraft_engine::schema::tolerance_stack::*;
     #[path = "tolerance_stack_tests.rs"]
+    mod tests;
+}
+#[path = "."]
+pub(crate) mod tolerance_study {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::tolerance_study::*;
+    #[path = "tolerance_study_tests.rs"]
     mod tests;
 }
 #[path = "."]
