@@ -5961,7 +5961,9 @@ pub fn keep_in_place_params(
                 (snap_zero(p.z), 0.0)
             };
             if forbids_lateral {
-                (flip, [0.0, 0.0], offset, angle, vec![q(0), q(1), q2, q3])
+                // The free lateral coordinates follow the part, as the Planar arm derives them:
+                // a reference moved within the plane moves B's x and y, not its placement.
+                (flip, [0.0, 0.0], offset, angle, vec![snap_zero(p.x), snap_zero(p.y), q2, q3])
             } else {
                 (flip, [snap_zero(p.x - q(0)), snap_zero(p.y - q(1))], offset, angle, vec![q(0), q(1), q2, q3])
             }
