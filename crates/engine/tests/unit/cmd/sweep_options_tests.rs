@@ -1208,3 +1208,324 @@ fn an_edge_picked_on_a_swept_spline_wall_survives_a_change_of_the_spline() {
     assert!(ok(&s), "the fillet still finds its edge");
     assert_eq!(s.world_state().unwrap().body("Swept").unwrap().body.face_count(), before, "the same faces, one of them the round");
 }
+
+/// A circle on the XZ plane (radius 2, its centre 30 from the Z axis) swept along an equation
+/// curve that is a helix about Z from that centre (pitch 8, 1.5 turns), its turn fixed by Z: the
+/// circle carried by the helix's screw motion, which keeps it in a plane through the axis, so a
+/// coil of volume 2π · turns · area · 30 (Pappus). Its faces are named as the same sweep's that
+/// turns with the path.
+#[test]
+fn a_sweep_along_a_helix_keeping_its_turn_to_the_axis_is_the_screw_sweep() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create3d", json!({"name": "H"}));
+    run(
+        &mut s,
+        "sketch.equation_curve",
+        json!({"sketch": "H", "x": "30 * cos(t * 360)", "y": "30 * sin(t * 360)", "z": "8 * t", "start": 0, "end": 1.5}),
+    );
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "C"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [30, 0], "radius": 2, "id": "c"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let coil = |s: &mut Session, body: &str, orientation: Value| {
+        run(
+            s,
+            "solid.sweep",
+            json!({"sketch": "C", "path_sketch": "H", "path": [{"curve": "w1", "sketch": "H"}], "operation": "new", "body_name": body, "orientation": orientation}),
+        )
+    };
+    coil(&mut s, "Coil", json!([0, 0, 1]));
+    let body = &s.world_state().unwrap().body("Coil").unwrap().body.clone();
+    let v = solidcraft_kernel::validity(body);
+    assert!(v.ok(), "{v:?}");
+    let want = 2.0 * PI * 1.5 * PI * 4.0 * 30.0;
+    let got = measure(&s, "Coil").volume;
+    assert!((got - want).abs() < 1e-4 * want, "{got} vs {want}");
+    coil(&mut s, "Turning", json!("perpendicular"));
+    assert_eq!(face_names(&mut s, "Coil"), face_names(&mut s, "Turning"));
+}
+
+/// A circle on the plane square to an equation curve's start, swept along it: the curve is a
+/// helix (radius 30, pitch 8, 1.5 turns), drawn as a spline that starts a degree or two off the
+/// helix's direction, and the plane leans as far. The coil is that of a circle square to the
+/// helix all the way (area · the helix's length, by Pappus), as the sweep that turns with the
+/// path makes it. On the helix's own normal plane, the circle is swept as drawn.
+#[test]
+fn a_profile_on_a_plane_square_to_an_equation_curve_is_swept_square_to_its_helix() {
+    let rise = 8.0 / (2.0 * PI);
+    let slant = 30f64.det_hypot(rise);
+    let want = PI * 4.0 * 1.5 * 2.0 * PI * slant;
+    let square =
+        json!({"origin": [30, 0, 0], "normal": [0, -30.0 / slant, -rise / slant], "x_dir": [1, 0, 0], "y_dir": [0, -rise / slant, 30.0 / slant]});
+    for (plane, orientation, within) in
+        [(json!("p0"), json!([0, 0, 1]), 1e-6), (square, json!([0, 0, 1]), 1e-6), (json!("p0"), json!("perpendicular"), 1e-5)]
+    {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create3d", json!({"name": "H"}));
+        run(
+            &mut s,
+            "sketch.equation_curve",
+            json!({"sketch": "H", "x": "30 * cos(t * 360)", "y": "30 * sin(t * 360)", "z": "8 * t", "start": 0, "end": 1.5}),
+        );
+        run(&mut s, "construct.plane.along_path", json!({"name": "p0", "path": {"curve": "w1", "sketch": "H"}, "t": 0}));
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": "C"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 2, "id": "c"}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "solid.sweep",
+            json!({"sketch": "C", "path_sketch": "H", "path": [{"curve": "w1", "sketch": "H"}], "operation": "new", "body_name": "Coil", "orientation": orientation}),
+        );
+        let got = measure(&s, "Coil").volume;
+        assert!((got - want).abs() < within * want, "{plane} {orientation}: {got} vs {want}");
+    }
+}
+
+/// #29376: a bead swept along a helix of an equation curve, its turn fixed by the axis, joined to
+/// the cylinder the helix winds on. The equation curve is a spline through the formulas' points
+/// that strays from them by up to 0.01 mm, so the bead's walls skinned along it wove about the
+/// cylinder by up to 8e-3 mm, and the join failed ("the vertex related to the other edge use's
+/// vertex is not an end of the primary edge", or an intersection loop left open). Along the
+/// helix the formulas trace, the bead is its screw sweep and joins to one valid solid, more than
+/// the cylinder by less than the bead (half the bead's depth is sunk in the cylinder).
+#[test]
+fn a_bead_swept_along_a_helix_equation_curve_joins_the_cylinder_it_winds_on() {
+    for (radius, height) in [(30.0, 8.0), (28.0, 8.0)] {
+        let build = |operation: &str| {
+            let mut s = crate::session();
+            let parameter = |s: &mut Session, name: &str, expression: String| {
+                run(s, "parameters.add", json!({"name": name, "expression": expression}));
+            };
+            parameter(&mut s, "height", format!("{height} mm"));
+            parameter(&mut s, "core_r", format!("{radius} mm"));
+            for (name, expression) in [
+                ("pitch", "4 mm"),
+                ("width", "2.7 mm"),
+                ("r2", "0.6 mm"),
+                ("depth", "1.35 mm"),
+                ("r1", "0.366 * width"),
+                ("span", "sqrt((r1 + r2)^2 - (depth - r1 - r2)^2)"),
+                ("embed", "0.5 mm"),
+            ] {
+                parameter(&mut s, name, expression.to_string());
+            }
+            run(&mut s, "solid.cylinder", json!({"radius": "core_r", "height": "height", "operation": "new", "name": "core"}));
+            run(&mut s, "sketch.create3d", json!({"name": "helix"}));
+            run(
+                &mut s,
+                "sketch.equation_curve",
+                json!({"sketch": "helix", "x": "core_r * cos(t * 360)", "y": "core_r * sin(t * 360)", "z": "span + pitch * t", "start": 0, "end": "(height - 2 * span) / pitch", "tolerance": 0.01}),
+            );
+            run(&mut s, "construct.plane.along_path", json!({"name": "p0", "path": {"curve": "w1", "sketch": "helix"}, "t": 0}));
+            run(&mut s, "sketch.create", json!({"plane": "p0", "name": "profile"}));
+            let at = |u: &str, v: &str| json!([format!("-depth * {u}"), format!("span * {v}")]);
+            run(
+                &mut s,
+                "sketch.arc.three_point",
+                json!({"start": at("0", "-1"), "through": at("0.10743053", "-0.75089313"), "end": at("0.37778617", "-0.62221383"), "connect": true}),
+            );
+            run(
+                &mut s,
+                "sketch.arc.three_point",
+                json!({"start": at("0.37778617", "-0.62221383"), "through": at("1", "0"), "end": at("0.37778617", "0.62221383"), "connect": true}),
+            );
+            run(
+                &mut s,
+                "sketch.arc.three_point",
+                json!({"start": at("0.37778617", "0.62221383"), "through": at("0.10743053", "0.75089313"), "end": at("0", "1"), "connect": true}),
+            );
+            run(
+                &mut s,
+                "sketch.line",
+                json!({"points": [at("0", "1"), ["embed", "span"], ["embed", "-span"], at("0", "-1")], "closed": false, "connect": true}),
+            );
+            run(&mut s, "sketch.finish", json!({}));
+            run(
+                &mut s,
+                "solid.sweep",
+                json!({"sketch": "profile", "path_sketch": "helix", "path": [{"curve": "w1", "sketch": "helix"}], "operation": operation, "orientation": [0, 0, 1], "name": "bead"}),
+            );
+            s
+        };
+        let joined = build("join");
+        let state = joined.model.state();
+        assert_eq!(state.bodies.len(), 1, "r{radius} h{height}");
+        let body = &state.bodies[0].body;
+        let v = solidcraft_kernel::validity(body);
+        assert!(v.ok(), "r{radius} h{height}: {v:?}");
+        let joined_volume = solidcraft_kernel::measure(body).unwrap().volume;
+        let apart = build("new");
+        let bead = apart.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).fold(f64::NAN, f64::min);
+        let core = PI * radius * radius * height;
+        assert!(joined_volume > core + 0.5 * bead && joined_volume < core + bead, "r{radius} h{height}: {joined_volume} (core {core}, bead {bead})");
+    }
+}
+
+/// A sweep along a helix equation curve that the screw sweep does not make is the sweep along the
+/// curve as drawn, from the plane as given: the same as along a drawn 3D spline through the
+/// curve's own points. A profile with a hole, a turn fixed by a direction off the axis or across
+/// it, and a profile reaching past the axis, which a screw motion would sweep over itself.
+#[test]
+fn a_sweep_the_screw_sweep_does_not_make_follows_the_equation_curve_as_drawn() {
+    let axis = json!([0, 0, 1]);
+    for (name, helix_radius, turns, circles, orientation) in [
+        ("a hole", 20.0, 1.5, vec![2.0, 1.0], axis.clone()),
+        ("a hole, off the axis", 20.0, 1.5, vec![2.0, 1.0], json!([0, 0.176, 1])),
+        ("off the axis", 20.0, 1.5, vec![2.0], json!([0, 0.176, 1])),
+        ("a hair off the axis", 20.0, 1.5, vec![2.0], json!([0, 1e-4, 1])),
+        ("across the axis", 20.0, 1.5, vec![2.0], json!([1, 0, 0])),
+        ("past the axis", 3.0, 2.0, vec![4.0], axis),
+    ] {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create3d", json!({"name": "H"}));
+        run(
+            &mut s,
+            "sketch.equation_curve",
+            json!({"sketch": "H", "x": format!("{helix_radius} * cos(t * 360)"), "y": format!("{helix_radius} * sin(t * 360)"), "z": "8 * t", "start": 0, "end": turns}),
+        );
+        let fit = s.world_state().unwrap().sketches.iter().flat_map(|k| &k.sketch.wires).find(|w| w.id == "w1").unwrap().fit.clone();
+        run(&mut s, "sketch.create3d", json!({"name": "D"}));
+        let points: Vec<[f64; 3]> = fit.iter().map(|p| [p.x, p.y, p.z]).collect();
+        let drawn = run(&mut s, "sketch.spline3d", json!({"sketch": "D", "points": points}))["curves"][0].as_str().unwrap().to_string();
+        run(&mut s, "construct.plane.along_path", json!({"name": "p0", "path": {"curve": "w1", "sketch": "H"}, "t": 0}));
+        run(&mut s, "sketch.create", json!({"plane": "p0", "name": "C"}));
+        for radius in &circles {
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": radius}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let mut along = |sketch: &str, curve: &str, body: &str| {
+            let p = json!({"sketch": "C", "path_sketch": sketch, "path": [{"curve": curve, "sketch": sketch}], "operation": "new", "body_name": body, "orientation": orientation.clone(), "profiles": [0]});
+            run(&mut s, "solid.sweep", p);
+            measure(&s, body).volume
+        };
+        let (equation, drawn) = (along("H", "w1", "Equation"), along("D", &drawn, "Drawn"));
+        assert!((equation - drawn).abs() < 1e-12 * drawn, "{name}: {equation} vs {drawn}");
+    }
+}
+
+/// Parts from the review of #36997: a bead of exactly one turn, taller than its pitch, so its
+/// first and last sections overlap in one plane, joined to a cylinder on the axis. The turns are
+/// read back from the drawn path (SolidCraft's own Helix, or an equation curve started a few turns
+/// on) and came out a hair short of one, which put the two end faces in planes that were almost
+/// one: the first part came back open without a word, the others were refused. The profile is a
+/// trapezoid with two sides along the axis, on a plane through it, so the joined volume is the
+/// cylinder and 2π ∫ r · its height dr outside it, a quadratic Simpson's rule gives exactly.
+#[test]
+fn a_bead_of_one_turn_taller_than_its_pitch_joins_its_cylinder() {
+    // The path's radius, start and pitch; the profile's inner and outer sides (radius, from, to); the core's radius and height.
+    let detached = ((8.039, 2.857, 1.425912), [(9.72671711165552, 1.541, 1.541), (10.88071711165552, 1.541, 4.173)], (8.039, 6.831));
+    let across = ((5.11, 2.282, 1.135158), [(4.147, 1.324, 3.24), (6.073, 2.1862, 2.3778)], (5.341, 6.638));
+    let level = ((5.618, 2.438, 1.135), [(5.205, 1.719, 3.157), (6.032, 2.0785, 2.7975)], (5.618, 6.011));
+    for (name, started, ((radius, from, pitch), [inner, outer], (core, height))) in [
+        ("apart from the core", None, detached),
+        ("across the core's wall", None, across),
+        ("on the core's wall", None, level),
+        ("on the core's wall, its curve from t = 7", Some(7), level),
+        ("apart from the core, its curve from t = 0", Some(0), detached),
+    ] {
+        let mut s = crate::session();
+        if let Some(t0) = started {
+            run(&mut s, "sketch.create3d", json!({"name": "H"}));
+            run(
+                &mut s,
+                "sketch.equation_curve",
+                json!({"sketch": "H", "x": format!("{radius} * cos(t * 360)"), "y": format!("{radius} * sin(t * 360)"), "z": format!("{from} + {pitch} * (t - {t0})"), "start": t0, "end": t0 + 1}),
+            );
+        } else {
+            run(&mut s, "solid.cylinder", json!({"base": [0, 0, from], "radius": radius, "height": pitch, "operation": "new", "body_name": "Bar"}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "H"}));
+            run(&mut s, "sketch.helix", json!({"face": [radius, 0, from + 0.5 * pitch], "input": "turns", "turns": 1}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        run(
+            &mut s,
+            "sketch.create",
+            json!({"plane": {"origin": [0, 0, 0], "normal": [0, -1, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "C"}),
+        );
+        let mut points = vec![[inner.0, inner.1], [outer.0, outer.1], [outer.0, outer.2]];
+        if inner.2 > inner.1 {
+            points.push([inner.0, inner.2]);
+        }
+        run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.cylinder", json!({"radius": core, "height": height, "operation": "new", "body_name": "Core"}));
+        run(
+            &mut s,
+            "solid.sweep",
+            json!({"sketch": "C", "path_sketch": "H", "path": [{"curve": "w1", "sketch": "H"}], "operation": "join", "orientation": [0, 0, 1], "targets": ["Core"]}),
+        );
+        let body = &s.world_state().unwrap().body("Core").unwrap().body.clone();
+        let v = solidcraft_kernel::validity(body);
+        assert!(v.ok(), "{name}: {v:?}");
+        let ring = |r: f64| {
+            let along = (r - inner.0) / (outer.0 - inner.0);
+            r * ((inner.2 - inner.1) * (1.0 - along) + (outer.2 - outer.1) * along)
+        };
+        let a = f64::max(core, inner.0);
+        let want = PI * core * core * height + 2.0 * PI * (outer.0 - a) / 6.0 * (ring(a) + 4.0 * ring(0.5 * (a + outer.0)) + ring(outer.0));
+        let got = measure(&s, "Core").volume;
+        assert!((got - want).abs() < 1e-8 * want, "{name}: {got} vs {want}");
+    }
+}
+
+/// A bead 2 mm square at radius 15, three turns of pitch 5, swept along the helix of an equation
+/// curve or the Helix of a cylinder's face. Each flank is one face, so the next feature takes it
+/// whole, as on a sweep along any other path: moved out 0.1 mm it adds 0.1 times its area, 2π · 3 ·
+/// ∫ √(r² + (5/2π)²) dr. The start's face, pulled 0.5 mm, adds 0.5 times its area; a round of 0.2 mm
+/// along its four edges takes off (1 − π/4) · 0.2² times their length, but for its corners. In half
+/// turns, the flank was refused ("a blend on a moved face whose section is no circle", #36997).
+#[test]
+fn a_flank_and_an_end_of_a_bead_swept_along_a_helix_take_the_next_feature() {
+    let (turns, rise) = (3.0, 5.0 / (2.0 * PI));
+    let bead = 4.0 * 2.0 * PI * 15.0 * turns;
+    let slant = |r: f64| r.det_hypot(rise);
+    let flank = 2.0 * PI * turns * 2.0 / 6.0 * (slant(14.0) + 4.0 * slant(15.0) + slant(16.0));
+    // On the bead 1.25 turns up, at angle 90°, outside the cylinder: its lower and its upper flank.
+    let on_flank = |z: f64| json!([[0, 15.5, 5.0 + 5.0 * 1.25 + z]]);
+    let steps = [
+        ("the lower flank", "solid.offset_face", json!({"faces": on_flank(-1.0), "distance": 0.1}), 0.1 * flank, 1e-3 * flank),
+        ("the upper flank", "solid.offset_face", json!({"faces": on_flank(1.0), "distance": 0.1}), 0.1 * flank, 1e-3 * flank),
+        ("the start", "solid.press_pull", json!({"face": [15.5, 0, 5.5], "distance": 0.5}), 2.0, 1e-2),
+        ("the start's edges", "solid.fillet", json!({"faces": [[15.5, 0, 5.5]], "radius": 0.2}), -(1.0 - PI / 4.0) * 0.04 * 8.0, 1e-2),
+    ];
+    for equation in [true, false] {
+        for (what, command, params, adds, within) in &steps {
+            let mut s = crate::session();
+            if equation {
+                run(&mut s, "sketch.create3d", json!({"name": "H"}));
+                run(
+                    &mut s,
+                    "sketch.equation_curve",
+                    json!({"sketch": "H", "x": "15 * cos(t * 360)", "y": "15 * sin(t * 360)", "z": "5 + 5 * t", "start": 0, "end": turns}),
+                );
+            } else {
+                run(
+                    &mut s,
+                    "solid.cylinder",
+                    json!({"base": [0, 0, 5], "radius": 15, "height": 5.0 * turns, "operation": "new", "body_name": "Bar"}),
+                );
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": "H"}));
+                run(&mut s, "sketch.helix", json!({"face": [15, 0, 5.0 + 2.5 * turns], "input": "turns", "turns": turns}));
+                run(&mut s, "sketch.finish", json!({}));
+            }
+            run(
+                &mut s,
+                "sketch.create",
+                json!({"plane": {"origin": [0, 0, 0], "normal": [0, -1, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "C"}),
+            );
+            run(&mut s, "sketch.line", json!({"points": [[14, 4], [16, 4], [16, 6], [14, 6]], "closed": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(
+                &mut s,
+                "solid.sweep",
+                json!({"sketch": "C", "path_sketch": "H", "path": [{"curve": "w1", "sketch": "H"}], "operation": "new", "orientation": [0, 0, 1], "body_name": "Bead"}),
+            );
+            let before = measure(&s, "Bead").volume;
+            assert!((before - bead).abs() < 1e-8 * bead, "{before} vs {bead}");
+            s.execute(command, params).unwrap_or_else(|e| panic!("equation curve {equation}, {what}: {e}"));
+            let v = solidcraft_kernel::validity(&s.world_state().unwrap().body("Bead").unwrap().body);
+            assert!(v.ok(), "equation curve {equation}, {what}: {v:?}");
+            let got = measure(&s, "Bead").volume - before;
+            assert!((got - adds).abs() < *within, "equation curve {equation}, {what}: adds {got} vs {adds}");
+        }
+    }
+}

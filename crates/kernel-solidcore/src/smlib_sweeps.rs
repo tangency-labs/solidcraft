@@ -3519,12 +3519,14 @@ mod imp {
     }
 
     /// The profile `pieces` on `plane` carried by a screw motion about the axis through `origin`
-    /// along `axis`: `turns` right-handed turns, rising `pitch` per turn.
-    pub(crate) fn screw(plane: &Plane, pieces: &[Piece], origin: Vec3, axis: Vec3, pitch: f64, turns: f64) -> Result<Body> {
+    /// along `axis`: `turns` right-handed turns, rising `pitch` per turn. `continuous_flanks`: its
+    /// spline walls are one face each over all the turns, else a face each half turn.
+    pub(crate) fn screw(plane: &Plane, pieces: &[Piece], origin: Vec3, axis: Vec3, pitch: f64, turns: f64, continuous_flanks: bool) -> Result<Body> {
         let c = curves(plane, pieces)?;
         // Walls within a ten-thousandth of the pitch of the true screw surfaces.
         let tolerance = (pitch.abs() * 1e-4).clamp(1e-6, 1e-2);
-        let (brep, faces) = Brep::screw_sweep_faces(&c, p(origin), p(axis), pitch, turns, tolerance).map_err(|e| failed("screw sweep", e))?;
+        let (brep, faces) =
+            Brep::screw_sweep_faces(&c, p(origin), p(axis), pitch, turns, tolerance, continuous_flanks).map_err(|e| failed("screw sweep", e))?;
         let body = body_of(brep, "screw sweep")?;
         let roles = roles(&body, plane, None, &seeds(plane, pieces, |q| q), &[], true)?;
         with_history(body, &named_by_curve(roles, &faces, pieces)?, pieces)

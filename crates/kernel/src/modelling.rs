@@ -14,7 +14,7 @@
 //! [`split_body`], [`split_body_by_faces`], [`split_body_by_sheet_where_it_cuts`], [`trim_keep`],
 //! [`mutual_trim`].
 //! Sweeps and lofts: [`sweep`], [`sweep_with`], [`sweep_whole_sides`], [`sweep_point_path_with`],
-//! [`sweep_helix`], [`sweep_helix_radial`], [`swept_volume`], [`loft`], [`loft_with_rails`],
+//! [`sweep_helix`], [`sweep_along_helix`], [`sweep_helix_radial`], [`swept_volume`], [`loft`], [`loft_with_rails`],
 //! [`loft_regions`], [`loft_to_point`], [`loft_to_point_tangent`], [`loft_to_point_with_rails`].
 
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -1013,6 +1013,15 @@ pub fn sweep_helix(plane: &Plane, region: &Region2, axis_origin: Vec3, axis: Vec
     helical(plane, region, &Helix { origin: axis_origin, axis, pitch, turns, law: None, continuous_flanks: false })
 }
 
+/// [`sweep_helix`] along a helix that a path traces: each spline wall is one face over all the
+/// turns, as a sweep along any other path makes it.
+///
+/// # Errors
+/// As [`sweep_helix`].
+pub fn sweep_along_helix(plane: &Plane, region: &Region2, axis_origin: Vec3, axis: Vec3, pitch: f64, turns: f64) -> Result<Body> {
+    helical(plane, region, &Helix { origin: axis_origin, axis, pitch, turns, law: None, continuous_flanks: true })
+}
+
 /// [`sweep_helix`] with the profile moved off the axis as it turns, `offset` piecewise linear
 /// through `law`'s (turn, offset) pairs; `continuous_flanks` joins the spline walls across
 /// cylinder seams.
@@ -2009,6 +2018,9 @@ mod tests {
         let xz = Plane::XZ;
         let (o, z) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
         assert_eq!(rec(sweep_helix(&xz, &off, o, z, 2.0, 1.5)), rec(adapter::sweep_helix(&xz, &off, o, z, 2.0, 1.5)));
+        let along = Helix { origin: o, axis: z, pitch: 2.0, turns: 1.5, law: None, continuous_flanks: true };
+        assert_eq!(rec(sweep_along_helix(&xz, &off, o, z, 2.0, 1.5)), rec(Solidcore.sweep_helix(&xz, &off, &along)));
+        assert_ne!(rec(sweep_along_helix(&xz, &off, o, z, 2.0, 1.5)), rec(sweep_helix(&xz, &off, o, z, 2.0, 1.5)));
         let law = [(0.0, 0.0), (1.5, -0.3)];
         assert_eq!(
             rec(sweep_helix_radial(&xz, &off, o, z, 2.0, 1.5, &law, true)),

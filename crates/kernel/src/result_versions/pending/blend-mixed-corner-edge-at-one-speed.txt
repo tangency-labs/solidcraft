@@ -1,0 +1,1 @@
+blend: where a convex and a concave round meet at a corner, the side edge and its continuation past the corner run at one speed, so the patch fitted between them keeps its shape past a screw's edge (#29376)

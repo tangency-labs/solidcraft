@@ -407,12 +407,13 @@ impl Brep {
     /// `turns` right-handed turns about it, rising `pitch` (signed) per turn, capped at both ends,
     /// its walls within about `tolerance` of the true screw surfaces.
     pub fn screw_sweep(profile: &[Curve], origin: [f64; 3], direction: [f64; 3], pitch: f64, turns: f64, tolerance: f64) -> Result<Brep> {
-        Self::screw_sweep_faces(profile, origin, direction, pitch, turns, tolerance).map(|(brep, _)| brep)
+        Self::screw_sweep_faces(profile, origin, direction, pitch, turns, tolerance, false).map(|(brep, _)| brep)
     }
 
     /// [`screw_sweep`](Self::screw_sweep) with the profile curve each face of the result comes
     /// from: entry `i` is the index into `profile` of the curve that face `i` is a wall of, and
-    /// `None` for a cap.
+    /// `None` for a cap. With `join_spline_walls` a spline wall is one face over all the turns, else
+    /// a face each half turn.
     pub fn screw_sweep_faces(
         profile: &[Curve],
         origin: [f64; 3],
@@ -420,15 +421,16 @@ impl Brep {
         pitch: f64,
         turns: f64,
         tolerance: f64,
+        join_spline_walls: bool,
     ) -> Result<(Brep, Vec<Option<usize>>)> {
-        let r = core::sweep::screw_sweep_faces(profile, origin, direction, pitch, turns, None, tolerance, false)
+        let r = core::sweep::screw_sweep_faces(profile, origin, direction, pitch, turns, None, tolerance, join_spline_walls)
             .map(|(body, faces)| (Brep::made_core(body), faces));
         trace::call(
             "screw_sweep",
             &[],
             &r,
             |(brep, _)| vec![brep.id],
-            || json!({"profile": trace::curves(profile), "origin": origin, "direction": direction, "pitch": pitch, "turns": turns, "tolerance": tolerance}),
+            || json!({"profile": trace::curves(profile), "origin": origin, "direction": direction, "pitch": pitch, "turns": turns, "tolerance": tolerance, "join_spline_walls": join_spline_walls}),
         );
         r
     }

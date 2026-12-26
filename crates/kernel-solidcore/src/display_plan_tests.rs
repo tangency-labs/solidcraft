@@ -450,7 +450,7 @@ fn smlib_screw(section: solidcore_record::Loop2, base: f64, pitch: f64, turns: f
     let region = Region2 { outer: section, holes: Vec::new() };
     let Some(numbered) = crate::numbered::number_regions(std::slice::from_ref(&region)).pop() else { panic!("profile") };
     let profile = numbered.outer.oriented(false);
-    let groove = ok(crate::smlib_sweeps::screw(&plane, &crate::smlib_sweeps::pieces([&profile]), origin, Vec3::Z, pitch, turns));
+    let groove = ok(crate::smlib_sweeps::screw(&plane, &crate::smlib_sweeps::pieces([&profile]), origin, Vec3::Z, pitch, turns, false));
     ok(crate::native::smlib_body(&groove))
 }
 

@@ -154,7 +154,7 @@ impl Modelling for Solidcore {
 
     fn sweep_helix(&self, plane: &Plane, region: &Region2, h: &Helix<'_>) -> Result<Body> {
         match h.law {
-            None => crate::helix::sweep_helix(plane, region, h.origin, h.axis, h.pitch, h.turns),
+            None => crate::helix::sweep_helix_with(plane, region, h.origin, h.axis, h.pitch, h.turns, h.continuous_flanks),
             Some(law) => crate::helix::sweep_helix_radial(plane, region, h.origin, h.axis, h.pitch, h.turns, law, h.continuous_flanks),
         }
     }

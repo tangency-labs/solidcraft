@@ -1989,7 +1989,14 @@ fn smlib_sweep(
         _ if ctl.varies() => return crate::smlib_sweeps::sweep_controlled(plane, &oriented(region)?, path, ctl),
         crate::SweepOrientation::Perpendicular => false,
         crate::SweepOrientation::Parallel => true,
-        crate::SweepOrientation::Direction(_) => return crate::smlib_sweeps::sweep_controlled(plane, &oriented(region)?, path, ctl),
+        // Along a helix about the direction, the profile is carried by a screw motion: swept as
+        // one, its walls follow their screw surfaces rather than skins through sections (#29376).
+        crate::SweepOrientation::Direction(d) => {
+            if let Some(body) = crate::helix::screw_along_path(plane, region, path, d) {
+                return Ok(body);
+            }
+            return crate::smlib_sweeps::sweep_controlled(plane, &oriented(region)?, path, ctl);
+        }
     };
     let pieces = oriented(region)?;
     let pieces = match one_curve {

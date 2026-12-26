@@ -69,10 +69,124 @@ fn region_holds_axis(plane: &Plane, region: &Region2, axis_origin: Vec3, axis: V
 /// its attitude relative to the axis, as a screw motion does: SMLib's screw sweep, one wall per
 /// profile segment.
 pub fn sweep_helix(plane: &Plane, region: &Region2, axis_origin: Vec3, axis: Vec3, pitch: f64, turns: f64) -> Result<Body> {
+    sweep_helix_with(plane, region, axis_origin, axis, pitch, turns, false)
+}
+
+/// [`sweep_helix`], with `continuous_flanks` its spline walls one face each over all the turns;
+/// without, a face each half turn. A wall parallel to the axis is an exact cylinder, a face each
+/// half turn either way.
+pub(crate) fn sweep_helix_with(
+    plane: &Plane,
+    region: &Region2,
+    axis_origin: Vec3,
+    axis: Vec3,
+    pitch: f64,
+    turns: f64,
+    continuous_flanks: bool,
+) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "sweep_helix");
     let (k, profile) = helix_profile(region, axis_origin, axis, pitch, turns)?;
     check_turns(plane, &profile, axis_origin, k, pitch, turns, true)?;
-    crate::smlib_sweeps::screw(plane, &crate::smlib_sweeps::pieces([&profile]), axis_origin, k, pitch, turns)
+    crate::smlib_sweeps::screw(plane, &crate::smlib_sweeps::pieces([&profile]), axis_origin, k, pitch, turns, continuous_flanks)
+}
+
+/// The turns to sweep a profile over ([`sweep_helix`]) along a helix that a path traces: about
+/// `axis` through `axis_origin`, rising `pitch` per turn, over `turns` read back from the path's
+/// own points. A whole number where they are one but for the reading ([`whole_turns`]).
+///
+/// # Errors
+/// A profile that would sweep over itself ([`require_unfolded_screw_section`]): the kernel's check
+/// refuses its body only later.
+pub fn path_helix_turns(plane: &Plane, region: &Region2, axis_origin: Vec3, axis: Vec3, pitch: f64, turns: f64) -> Result<f64> {
+    require_unfolded_screw_section(plane, region, axis_origin, axis, pitch)?;
+    whole_turns(plane, region, axis_origin, axis, pitch, turns)
+}
+
+/// [`sweep_helix`] along a helix that a path traces, over its [`path_helix_turns`]. A spline wall is
+/// one face, as the sweep along any other path makes it: Offset Face and Fillet take a thread's
+/// flank as a whole, and refuse one of its half turns (#36997).
+fn sweep_along_helix(plane: &Plane, region: &Region2, axis_origin: Vec3, axis: Vec3, pitch: f64, turns: f64) -> Result<Body> {
+    let turns = path_helix_turns(plane, region, axis_origin, axis, pitch, turns)?;
+    sweep_helix_with(plane, region, axis_origin, axis, pitch, turns, true)
+}
+
+/// How far from a whole turn's end a sweep's last section still counts as there, in the model's
+/// zone tolerances. Two overlapping end faces up to two and a half of them apart failed to join
+/// (#36997), 14 parts out of 14 joined from three on; a screw sweep takes turns within four of
+/// touching as near ones.
+const WHOLE_TURN_ZONES: f64 = 4.0;
+
+/// `turns`, or the whole number of turns that ends every point of the profile within
+/// [`WHOLE_TURN_ZONES`] of where `turns` ends it: the sweep's last section then lies in its first
+/// one's plane, exactly. Read from a path's points, a whole turn comes back some 1e-12 short, and
+/// where the profile is taller than the pitch the two end faces overlap in planes that are one to
+/// a boolean but not the same numbers: the joined body came back open or was refused (#36997).
+fn whole_turns(plane: &Plane, region: &Region2, axis_origin: Vec3, axis: Vec3, pitch: f64, turns: f64) -> Result<f64> {
+    let arr = |v: Vec3| [v.x, v.y, v.z];
+    let zone = solidcore_ops::sweep::zone_tolerance().map_err(|e| KernelError::Failed(format!("a sweep along a helix: zone tolerance: {e}")))?;
+    let points: Vec<[f64; 3]> =
+        region.outer.segs.iter().flat_map(|s| (0..8).map(move |i| s.point_at(i as f64 / 8.0))).map(|q| arr(plane.to_world(q))).collect();
+    Ok(cad_geom::helix::whole_turns(turns, &points, arr(axis_origin), arr(axis), pitch, WHOLE_TURN_ZONES * zone))
+}
+
+/// Points of each span of a path [`helical_path`] checks: its ends and the points between at even
+/// steps of the span's parameter.
+const HELIX_PATH_SAMPLES: usize = 16;
+
+/// The screw motion that carries a point along `path` when the path is a helix: a point on its
+/// axis, the axis (the path turning right-handed about it), the rise along the axis per turn
+/// (negative where the path falls as it turns) and the turns. Only a path of free-form spans
+/// qualifies (a drawn 3D spline, the kernel's helix, an equation curve that is a helix), and only
+/// when its points ([`HELIX_PATH_SAMPLES`] steps of each span) lie within two millionths of their
+/// size, at least 2e-6, of one helix ([`cad_geom::helix::helix_through`]): [`crate::helix_curve`]'s
+/// spline lies within a millionth. A path of lines and arcs is what it is drawn as.
+pub(crate) fn helical_path(path: &[crate::PathSeg]) -> Option<(Vec3, Vec3, f64, f64)> {
+    let mut points: Vec<[f64; 3]> = Vec::new();
+    for seg in path {
+        let crate::PathSeg::Bezier(b) = seg else { return None };
+        // Each span after the first starts where the one before ends.
+        let from = usize::from(!points.is_empty());
+        for i in from..=HELIX_PATH_SAMPLES {
+            let q = b.point(i as f64 / HELIX_PATH_SAMPLES as f64)?;
+            points.push([q.x, q.y, q.z]);
+        }
+    }
+    let h = cad_geom::helix::helix_through_sized(&points, 2e-6, 2e-6)?;
+    let (origin, axis, pitch, turns) = cad_geom::helix::screw_motion(&h);
+    Some((Vec3::new(origin[0], origin[1], origin[2]), Vec3::new(axis[0], axis[1], axis[2]), pitch, turns))
+}
+
+/// A sweep along `path` with the profile's turn fixed by `direction` ([`crate::SweepOrientation::Direction`]),
+/// where the path is a helix about that direction ([`helical_path`]), either way along it: the
+/// profile keeps its attitude to the path's tangent and to the axis, so it is carried by the
+/// helix's screw motion, and the sweep is [`sweep_along_helix`] of the profile as drawn. Its walls lie
+/// on their screw surfaces, where a sweep at stations skins them through sections, and a
+/// fitted path's walls wander about the surfaces they should lie on (#29376). Only for a profile
+/// without holes on a plane the path starts on (a profile drawn away from the path's start is
+/// carried there by the sweep at stations). `None` where it does not apply, the profile would
+/// sweep over itself, or the screw sweep refuses it: the caller sweeps at stations.
+pub(crate) fn screw_along_path(plane: &Plane, region: &Region2, path: &[crate::PathSeg], direction: Vec3) -> Option<Body> {
+    if !region.holes.is_empty() {
+        return None;
+    }
+    let start = path.first()?.start();
+    let length: f64 = path.iter().map(|s| s.length()).sum::<Option<f64>>()?;
+    if !(length.is_finite() && plane.height(start).abs() <= (length * 1e-9).max(1e-9)) {
+        return None;
+    }
+    let (origin, axis, pitch, turns) = helical_path(path)?;
+    // The axis read back from the path's points is off the direction by what the fit leaves (1e-11
+    // on three turns, 4e-7 on a twentieth of one): the sweep turns about the direction itself. At
+    // 1e-11, a round between the start's face and a cylinder wall is refused.
+    let axis = cad_geom::helix::direction_as_axis([direction.x, direction.y, direction.z], [axis.x, axis.y, axis.z], 1e-6)?;
+    let axis = Vec3::new(axis[0], axis[1], axis[2]);
+    match sweep_along_helix(plane, region, origin, axis, pitch, turns) {
+        Ok(body) => Some(body),
+        Err(e) => {
+            log::debug!(target: "smlib", "a sweep along a helix as its screw sweep: {e}; swept at stations instead");
+            None
+        }
+    }
 }
 
 /// [`sweep_helix`] with the profile moved off the axis as it turns: at turn t it first moves
@@ -403,6 +517,49 @@ mod tests {
         let err = sweep_helix(&off, &region, Vec3::ZERO, Vec3::Z, 3.0, 3.0).err();
         let text = err.map(|e| e.to_string()).unwrap_or_default();
         assert!(text.contains("runs into itself") || text.contains("overlap"), "built overlapping turns: {text:?}");
+    }
+
+    /// A trapezoid taller than the pitch (on an axial plane, radius 4.147 to 6.073, 1.916 to 0.1916
+    /// tall, pitch 1.135158), swept whole turns read back a hair short or long: the same solid as
+    /// at the whole number, and joined to a cylinder it is one valid solid. At radius r the turns
+    /// stack to (n − 1) · min(pitch, h) + h, so the bead's volume is 2π ∫ r · that dr.
+    #[test]
+    fn whole_turns_read_a_hair_off_are_swept_as_whole_turns() {
+        use std::f64::consts::{PI, TAU};
+        let axial = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        let (a, b, pitch, core, height) = (4.147, 6.073, 1.135_158, 5.341, 9.0);
+        let region =
+            Region2 { outer: Loop2::polygon(&[Vec2::new(a, 1.324), Vec2::new(b, 2.1862), Vec2::new(b, 2.3778), Vec2::new(a, 3.24)]), holes: vec![] };
+        let tall = |r: f64| 1.916 + (0.1916 - 1.916) * (r - a) / (b - a);
+        let steps = 200_000;
+        let outside = |turns: f64, from: f64| {
+            let dr = (b - from) / f64::from(steps);
+            let ring = |i: i32| {
+                let r = from + (f64::from(i) + 0.5) * dr;
+                r * ((turns - 1.0) * tall(r).min(pitch) + tall(r)) * dr
+            };
+            TAU * (0..steps).map(ring).sum::<f64>()
+        };
+        for whole in [1.0, 2.0, 3.0] {
+            // The profile travels 38 mm a turn: the last two are 1.5e-5 and 3.4e-5 mm off.
+            for off in [0.0, -1.2e-12, 1.2e-12, -1e-9, 1e-9, -4e-7, 4e-7, -9e-7, 9e-7] {
+                let bead =
+                    sweep_along_helix(&axial, &region, Vec3::ZERO, Vec3::Z, pitch, whole + off).unwrap_or_else(|e| panic!("{whole} {off}: {e}"));
+                let (got, want) = (crate::measure(&bead).unwrap().volume, outside(whole, a));
+                assert!((got - want).abs() <= 1e-8 * want, "{whole} {off}: the bead {got} vs {want}");
+                let cylinder = crate::cylinder(Vec3::ZERO, Vec3::Z, core, height).unwrap();
+                let joined = crate::boolean(&cylinder, &bead, crate::BoolOp::Union).unwrap_or_else(|e| panic!("{whole} {off}: {e}")).unwrap();
+                assert!(joined.validity().is_empty(), "{whole} {off}: {:?}", joined.validity());
+                let (got, want) = (crate::measure(&joined).unwrap().volume, PI * core * core * height + outside(whole, core));
+                assert!((got - want).abs() <= 1e-8 * want, "{whole} {off}: joined {got} vs {want}");
+            }
+        }
+        // Clearly another number of turns stays as given.
+        let turns = |t: f64| whole_turns(&axial, &region, Vec3::ZERO, Vec3::Z, pitch, t).unwrap();
+        for t in [0.999, 1.001, 1.5, 0.25, 1e-3, 2.0 - 1e-5, 1.0 + 1.2e-6] {
+            assert_eq!(turns(t).to_bits(), t.to_bits(), "{t}");
+        }
+        assert_eq!((turns(1.0 - 1e-12), turns(2.0 + 1e-9)), (1.0, 2.0));
     }
 
     #[test]

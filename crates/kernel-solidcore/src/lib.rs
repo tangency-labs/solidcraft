@@ -519,6 +519,7 @@ pub use held::record_reads;
 pub use helix::HELIX_CURVE_MAX_TURNS;
 pub use helix::MAX_HELIX_TURNS;
 pub use helix::helix_curve;
+pub use helix::path_helix_turns;
 pub use helix::require_unfolded_screw_section;
 pub use iges_in::MAX_IGES_BYTES;
 pub use iges_in::iges_import;

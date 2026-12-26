@@ -2207,6 +2207,7 @@ impl FilletCorner {
         let mut curve2 = bspline_curve(env.pseudo, fe_on_edge)?;
 
         // join the 2 curves (JoinWith is virtual: SmLine and SmEllipse override it)
+        leave_at_speed(&curve1, &mut curve2)?;
         join_with(&*env.k, &mut curve1, true, &mut curve2, false)?;
         // upstream joins the edges' curve objects in place: the edits go back into the
         // same objects, which keep their edge owners
@@ -2960,6 +2961,37 @@ impl FilletCorner {
     }
 }
 
+/// Not upstream (solidcore-native): `next`, which runs on from the end of `curve`, rescaled in its
+/// parameter to leave that end at the speed `curve` arrives there. Its points stay as they are.
+///
+/// Joining two B-splines keeps each one's own parameter, and an edge's curve runs in whatever its
+/// maker gave it: a length, or the angle of a screw or an arc. Where the two differ, the joined
+/// curve jumps in speed at the join: by the radius, for a screw's edge past its continuation, which
+/// runs in millimetres. The corner patch is fitted over that parameter, and past such a jump the
+/// fit swings far enough to fold back. (A line or an arc is only ever continued as itself, by its
+/// own `JoinWith`.)
+fn leave_at_speed(curve: &Curve, next: &mut Curve) -> Result<()> {
+    let CurveKind::BSpline(curve) = curve.kind() else {
+        return Ok(());
+    };
+    let Some(next) = bspline_part_mut(next.kind_mut()) else {
+        return Ok(());
+    };
+    let speed = |c: &BSplineCurve, t: f64| -> Result<f64> {
+        Ok(c.evaluate(t, 1, true, false)?
+            .get(1)
+            .map_or(0.0, |d| d.length()))
+    };
+    let span = next.natural_interval();
+    let arrives = speed(curve, curve.natural_interval().max())?;
+    let leaves = speed(next, span.min())?;
+    if !(arrives > crate::math::EFF_ZERO && leaves > crate::math::EFF_ZERO) {
+        return Ok(());
+    }
+    let end = span.min() + span.length() * (leaves / arrives);
+    next.get_or_create_gw_nurb()?.reparam(span.min(), end)
+}
+
 /// `SmBSplineCurve::JoinWith` (virtual) on an edge's curve: the `SmLine` and `SmEllipse`
 /// overrides for those kinds, the B-spline join on the `SmBSplineCurve` part otherwise
 /// (shared with unit `blend.fillet_removal`).
@@ -3677,6 +3709,52 @@ mod tests {
             corner(Some(two.to_vec())).filleted_edgeuses().unwrap(),
             (two[0], two[1])
         );
+    }
+
+    /// A piece in another parameter (a hundredth of the first's, as a screw's edge of radius 100 in
+    /// its angle) leaves the join at the speed the first arrives, along the same points.
+    #[test]
+    fn a_curve_joined_on_leaves_at_the_speed_the_first_arrives() {
+        use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
+        let k = Kernel::default();
+        // the parabola y = turn (x - from)^2 over a unit of x, in 0..end
+        let bend = |from: f64, turn: f64, end: f64| {
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree: 2,
+                control_points: &[
+                    Vec3::new(from, 0.0, 0.0),
+                    Vec3::new(from + 0.5, 0.0, 0.0),
+                    Vec3::new(from + 1.0, turn, 0.0),
+                ],
+                form: BSplineCurveForm::Unspecified,
+                knot_multiplicities: &[3, 3],
+                knots: &[0.0, end],
+                knot_type: KnotType::Unspecified,
+                weights: None,
+                trim: None,
+            })
+            .unwrap()
+        };
+        let mut curve = Curve::from(bend(-1.0, 0.0, 1.0));
+        let mut next = Curve::from(bend(0.0, 0.25, 0.01));
+        let before: Vec<Vec3> = (0..=4)
+            .map(|i| next.evaluate_point(&k, 0.01 * f64::from(i) / 4.0).unwrap())
+            .collect();
+        leave_at_speed(&curve, &mut next).unwrap();
+        let span = next.natural_interval();
+        assert!((span.length() - 1.0).abs() < 1e-12, "{span:?}");
+        for (i, p) in (0..=4).zip(before) {
+            let q = next
+                .evaluate_point(&k, span.min() + span.length() * f64::from(i) / 4.0)
+                .unwrap();
+            assert!(p.distance(q) < 1e-14, "{p:?} {q:?}");
+        }
+        join_with(&k, &mut curve, true, &mut next, false).unwrap();
+        for from_left in [true, false] {
+            let d = curve.evaluate(&k, 1.0, 1, from_left, false).unwrap()[1];
+            assert!((d - Vec3::new(1.0, 0.0, 0.0)).length() < 1e-12, "{d:?}");
+        }
     }
 
     /// The curve join is shared with fillet removal, so a curve without a B-spline part
