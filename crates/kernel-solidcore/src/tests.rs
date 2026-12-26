@@ -7583,6 +7583,80 @@ fn a_torus_less_a_cylinder_in_its_tiny_hole_keeps_the_rest() {
     assert!((volume - want).abs() < 1e-10 * want, "{volume} vs {want}");
 }
 
+/// Two crossing rings, the lowest circle of one 0.0001 or 0.0003 µm below the middle plane of the
+/// other. The trims of one face of the result start on its closed surface's start, and their
+/// control points reach a little below it. The record had that face's outline a whole turn on, off
+/// its surface, so their common volume measured 176 mm³ instead of 220, and the cut and union were
+/// off too, without a message. At a height `z` each ring is a flat ring between two circles, so
+/// their common volume is the integral of the common area of the two, four lenses of two circles.
+#[test]
+fn rings_crossing_a_hair_beside_a_middle_plane_keep_their_volume() {
+    let lens = |a: f64, b: f64, d: f64| -> f64 {
+        if d >= a + b {
+            return 0.0;
+        }
+        if d <= (a - b).abs() {
+            return PI * a.min(b) * a.min(b);
+        }
+        let segment = |r: f64, s: f64| {
+            let angle = ((d * d + r * r - s * s) / (2.0 * d * r)).clamp(-1.0, 1.0).det_acos();
+            let (sin, cos) = angle.det_sin_cos();
+            r * r * (angle - sin * cos)
+        };
+        segment(a, b) + segment(b, a)
+    };
+    // The rings' main and tube radii, the distance of their axes, and the height of the second.
+    let common = |(a, ra): (f64, f64), (b, rb): (f64, f64), d: f64, up: f64| -> f64 {
+        let (low, high) = ((-ra).max(up - rb), ra.min(up + rb));
+        let (middle, half) = (0.5 * (low + high), 0.5 * (high - low));
+        let steps = 4000;
+        let sum: f64 = (0..steps)
+            .map(|k| {
+                let (sin, cos) = (PI * (f64::from(k) + 0.5) / f64::from(steps)).det_sin_cos();
+                let z = middle - half * cos;
+                let u = (ra * ra - z * z).max(0.0).sqrt();
+                let v = (rb * rb - (z - up) * (z - up)).max(0.0).sqrt();
+                (lens(a + u, b + v, d) - lens(a - u, b + v, d) - lens(a + u, b - v, d) + lens(a - u, b - v, d)) * sin
+            })
+            .sum();
+        sum * PI / f64::from(steps) * half
+    };
+    let turned = |body: &Body, by: Vec3, angle: f64| transform(body, by, Vec3::ZERO, Vec3::new(0.6, 0.0, 0.8), angle).unwrap();
+    let mut wrong = Vec::new();
+    for (scale, below, by, angle) in [
+        (1.0, 1e-7, Vec3::ZERO, 0.0),
+        (1.0, 3e-7, Vec3::ZERO, 0.0),
+        (1.0, 1e-7, Vec3::ZERO, 0.7),
+        (1.0, 1e-7, Vec3::new(100_000.0, -200_000.0, 50_000.0), 0.0),
+        (0.01, 1e-7, Vec3::ZERO, 0.0),
+        (1000.0, 1e-7, Vec3::ZERO, 0.0),
+        // on the plane, and as far above it
+        (1.0, 0.0, Vec3::ZERO, 0.0),
+        (1.0, -1e-7, Vec3::ZERO, 0.0),
+    ] {
+        let (first, second) = ((9.0 * scale, 3.5 * scale), (15.0 * scale, 3.75 * scale));
+        let (d, up) = (18.0 * scale, (3.75 - below) * scale);
+        let a = turned(&torus(Vec3::ZERO, first.0, first.1).unwrap(), by, angle);
+        let b = turned(&torus(Vec3::new(d, 0.0, up), second.0, second.1).unwrap(), by, angle);
+        let whole = |(r, t): (f64, f64)| 2.0 * PI * PI * r * t * t;
+        let shared = common(first, second, d, up);
+        for (what, x, y, op, want) in [
+            ("intersect", &a, &b, BoolOp::Intersect, shared),
+            ("intersect, swapped", &b, &a, BoolOp::Intersect, shared),
+            ("cut", &a, &b, BoolOp::Cut, whole(first) - shared),
+            ("union", &a, &b, BoolOp::Union, whole(first) + whole(second) - shared),
+        ] {
+            let made = boolean(x, y, op).unwrap_or_else(|e| panic!("{what} x{scale} {below:e}: {e}")).unwrap();
+            assert!(made.validity().is_empty(), "{what} x{scale} {below:e}: {:?}", made.validity());
+            let volume = measure_mass(&made).unwrap().volume;
+            if (volume - want).abs() > 1e-6 * whole(first) {
+                wrong.push(format!("{what} x{scale} {below:e} at {by:?} turned {angle}: {volume}, not {want}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// #35263: two equal parallel cylinders overlapping by 2e-5 must join and intersect cleanly
 /// across scales (r = 5, 50, 500, 5000), both at the origin and 100 km away, in either
 /// operand order.
