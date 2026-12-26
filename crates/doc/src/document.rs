@@ -4397,6 +4397,12 @@ pub enum FeatureKind {
         /// lofted exactly whatever it says (#32025).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sampled_sections: bool,
+        /// The loft runs through every section but keeps only its part between these two
+        /// sections (indices into `sections`, the first before the second): each wall cut back,
+        /// exactly, to where those sections lie on it. `None`, as every surface loft saved before
+        /// it, keeps the whole loft.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keep_between: Option<[usize; 2]>,
         /// Along three or more guide rails the walls lean beside a section that is not square to
         /// the loft, as designs saved before that was mended built them, so their result stays as
         /// it was (`format/pending/loft-rails-leaning.rs`). Off for a new loft, and after
