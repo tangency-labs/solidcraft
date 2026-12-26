@@ -1187,9 +1187,8 @@ fn comes_out(
             };
             match face_normal_at_point(k, b, f, p, within, side) {
                 Ok(None) => {}
-                Ok(Some(_)) => return Ok(true),
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                Err(_) => return Ok(true),
+                Ok(Some(_)) | Err(_) => return Ok(true),
             }
         }
     }
