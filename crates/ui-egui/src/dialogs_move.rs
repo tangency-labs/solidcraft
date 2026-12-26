@@ -10,6 +10,9 @@
 //! Where no sum of angles can make a turn, the turns so far go into the move made so far and the
 //! angle starts over (`bake_turn`).
 
+pub(crate) mod point_clouds;
+pub(crate) use point_clouds::{cloud_preview, clouds, open_on_cloud, row_item, stands_for_cloud, takes_placement_points};
+
 use crate::dialogs::tool_body::{ToolBody, render};
 use crate::selection::SelectionExt as _;
 use crate::tool_form::Field;
@@ -39,11 +42,14 @@ const POINTS: crate::selection::Accept = VERTICES | FACES | EDGES | ORIGIN | SNA
 pub(crate) const PLACEMENT_POINTS: crate::selection::Accept = POINTS | crate::selection::POINTS | EXTERNAL_POINTS | CONSTRUCTION_POINTS;
 
 /// What Move/Copy moves, one kind at a time (the Object row). More kinds can follow these.
-pub const OBJECTS: [&str; 3] = ["Components", "Bodies", "Faces"];
+pub const OBJECTS: [&str; 4] = ["Components", "Bodies", "Faces", "Point Clouds"];
 pub const OBJECT_COMPONENTS: usize = 0;
 pub const OBJECT_BODIES: usize = 1;
 /// Faces are moved by Transform Face: choosing them opens its dialog with the Object row kept on.
 pub const OBJECT_FACES: usize = 2;
+/// Point clouds move by their placement (`pointcloud.edit`'s `matrix`, #8609). A cloud is picked
+/// by any of its points, and stands for the whole cloud; it is never copied.
+pub const OBJECT_CLOUDS: usize = 3;
 /// Marks a Transform Face dialog opened as Move/Copy's Faces object. Dialog state, never a
 /// command parameter.
 pub(crate) const FROM_MOVE: &str = "from_move";
@@ -213,6 +219,7 @@ pub(crate) fn object(d: &Dialog) -> usize {
 
 fn set_object(d: &mut Dialog, o: usize) {
     d.extra.insert("object".into(), json!(o));
+    point_clouds::set_accepts(d, o);
 }
 
 /// One kind moves at a time, and Object follows what is picked; with nothing picked yet it
@@ -221,6 +228,9 @@ fn set_object(d: &mut Dialog, o: usize) {
 /// one component), and a body outside every component drops out. Once one kind is picked, the
 /// other is refused ([`admit`]).
 fn one_kind(app: &SolveApp, d: &mut Dialog) {
+    if point_clouds::alone(d) {
+        return;
+    }
     let unset = !d.extra.contains_key("object");
     let picks = items(d, 0);
     let components = picks.iter().any(|s| matches!(s, Sel::Occurrence { .. }));
@@ -251,6 +261,10 @@ pub(crate) fn admit(s: &solidcraft_engine::Session, d: &mut Dialog, sel: Sel) ->
     if !matches!(d.kind, Kind::Move { .. }) || d.active != 0 || d.editing.is_some() {
         return Some(sel);
     }
+    let sel = match point_clouds::admit(d, sel) {
+        std::ops::ControlFlow::Continue(sel) => sel,
+        std::ops::ControlFlow::Break(kept) => return kept,
+    };
     let picks = items(d, 0);
     if picks.is_empty() {
         return Some(sel);
@@ -293,6 +307,7 @@ pub(crate) fn picked(app: &SolveApp, s: &Sel) -> bool {
 
 /// Object chosen in its row: the picks become that kind.
 fn switch_object(app: &SolveApp, d: &mut Dialog, o: usize) {
+    point_clouds::start_empty(d, o);
     if o == OBJECT_COMPONENTS {
         to_components(&app.session, d);
     } else {
@@ -421,6 +436,9 @@ fn current_move(app: &SolveApp, body: &str) -> Option<Mat> {
 /// own move. Kept there, a pivot or From point picked mid-move doesn't move with the move it
 /// sets.
 pub(crate) fn from_shown(app: &SolveApp, sel: Sel) -> Sel {
+    if matches!(sel, Sel::PointCloudPoint { .. }) {
+        return point_clouds::from_shown(app, sel);
+    }
     let (Sel::Edge { body, .. } | Sel::Face { body, .. } | Sel::Vertex { body, .. }) = &sel else { return sel };
     let Some(back) = current_move(app, body).and_then(|m| mat_inverse(&m)) else { return sel };
     match sel {
@@ -467,7 +485,7 @@ fn bodies_of(app: &SolveApp, d: &Dialog) -> Vec<String> {
 
 /// Whether Create Copy is ticked. A move opened on a pasted component never copies it.
 fn copies(d: &Dialog) -> bool {
-    !pasted(d) && d.extra.get("copy").and_then(Value::as_bool).unwrap_or(false)
+    !pasted(d) && clouds(d).is_empty() && d.extra.get("copy").and_then(Value::as_bool).unwrap_or(false)
 }
 
 /// Whether Move/Copy was opened to place a component just pasted: Create Copy is not offered.
@@ -535,7 +553,7 @@ pub(crate) fn add_body_click(app: &mut SolveApp, hits: &[crate::viewport::Hit], 
 /// Point to Point with more than one To point, which copies the selection to each (#22900). An
 /// edited Move feature is one move, and a pasted design is moved, not copied.
 pub(crate) fn several_destinations(d: &Dialog) -> bool {
-    matches!(d.kind, Kind::Move { mode: POINT_TO_POINT, .. }) && d.editing.is_none() && !pasted(d) && items(d, 2).len() > 1
+    matches!(d.kind, Kind::Move { mode: POINT_TO_POINT, .. }) && d.editing.is_none() && !pasted(d) && clouds(d).is_empty() && items(d, 2).len() > 1
 }
 
 fn captures(d: &Dialog) -> bool {
@@ -903,6 +921,9 @@ fn single_joint_world_transform(app: &SolveApp, d: &Dialog, j: &SingleJointConst
 /// picked (or, with Create Copy, the bodies and components) move by solid.move. Empty when only
 /// components are picked, nothing moved them and nothing is left to capture: OK then just closes.
 pub fn commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, String> {
+    if !clouds(d).is_empty() {
+        return point_clouds::commands(app, d);
+    }
     if several_destinations(d) {
         // One copy at each To point, each moved from From to it; the original stays (#22900).
         let mut out = Vec::new();
@@ -1043,6 +1064,10 @@ fn expanded_placements(app: &SolveApp, places: &[Vec<u64>]) -> Vec<Vec<u64>> {
 /// is hidden is left out of the preview (it still moves on OK), so hiding a body or a component
 /// while it moves hides it; with everything hidden there is nothing to preview.
 pub(crate) fn preview(app: &SolveApp, d: &Dialog, cmds: &mut Vec<(String, Value)>) {
+    // Point clouds are drawn where the move puts them (`cloud_preview`); the design isn't changed.
+    if !clouds(d).is_empty() {
+        return cmds.clear();
+    }
     let places = placements(d);
     if !places.is_empty() {
         match constraint(app, d) {
@@ -1327,7 +1352,7 @@ pub(crate) fn sel_point(app: &SolveApp, d: &Dialog, s: Option<&Sel>) -> Option<V
             // The centre is found where the body was modelled; the picked point is where it stands.
             Some(crate::dialogs::edge_circle_in(&st, body, *index).map_or(*point, |(c, ..)| carried(d, on_moved(&bodies_of(app, d), s), c)))
         }
-        Sel::Vertex { point, .. } | Sel::Face { point, .. } => Some(*point),
+        Sel::Vertex { point, .. } | Sel::Face { point, .. } | Sel::PointCloudPoint { point, .. } => Some(*point),
         // A sketch point on another copy of its part, where that copy stands.
         Sel::PlacedSketchPoint { sketch, id, path } => {
             crate::open_meshing::session_world(&app.session).placed_sketch_point(*sketch, path, id).map(|(at, _)| at)
@@ -1365,6 +1390,7 @@ fn items(d: &Dialog, i: usize) -> &[Sel] {
 fn bodies_bounds(app: &SolveApp, d: &Dialog) -> Aabb3 {
     let names = bodies_of(app, d);
     let mut bb = Aabb3::EMPTY;
+    point_clouds::add_bounds(app, d, &mut bb);
     let Some((id, _)) = d.editing else {
         let st = crate::open_meshing::session_world(&app.session);
         for b in names.iter().filter_map(|n| st.body(n)) {
@@ -1887,7 +1913,8 @@ fn with_transform(mut p: Value, m: &Mat) -> Value {
 fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
     let Kind::Move { mode, x, y, z, rx, ry, rz, angle } = &d.kind else { return Err("not a move".into()) };
     let (bodies, components) = targets(app, d);
-    if bodies.is_empty() && components.is_empty() && placements(d).is_empty() && crate::dialogs::sel_feature_ids(items(d, 0)).is_empty() {
+    let nothing_else = placements(d).is_empty() && clouds(d).is_empty();
+    if bodies.is_empty() && components.is_empty() && nothing_else && crate::dialogs::sel_feature_ids(items(d, 0)).is_empty() {
         return Err("select bodies first".into());
     }
     let need_point = |i: usize, what: &str| sel_point(app, d, items(d, i).first()).ok_or(format!("select {what} first"));

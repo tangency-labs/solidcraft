@@ -8,6 +8,9 @@ use super::*;
 use crate::Services;
 use crate::dialogs::Dialog;
 
+#[path = "dialogs_move/point_clouds_tests.rs"]
+mod point_clouds_tests;
+
 fn move_dialog(mode: usize) -> Dialog {
     let mut s = solidcraft_engine_app::session();
     s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20})).unwrap();
