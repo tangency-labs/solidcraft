@@ -13030,14 +13030,17 @@ fn inspect_lists_section_and_checks() {
     let r = run(&mut s, "frame.end_plate.inspect", json!({"feature": id}));
     assert_eq!(r["mark"], "EP-1");
     assert_eq!(r["variant"], "Rect Tube 40x40x3, square cut");
-    assert_eq!(r["ends"], json!([{"number": 1, "body": "EP-1.1", "face_body": null}, {"number": 2, "body": "EP-1.2", "face_body": null}]));
+    assert_eq!(
+        r["ends"],
+        json!([{"number": 1, "body": "EP-1.1", "face_body": null, "turn": 0.0}, {"number": 2, "body": "EP-1.2", "face_body": null, "turn": 0.0}])
+    );
     // With a face plate, an end names its body too.
     let mut fp = capped_post(tube());
     let face = json!({"x0": -40, "x1": 40, "y0": -40, "y1": 40, "thickness": 10});
     let top_fp = face_pick(&fp, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
     let fid = run(&mut fp, "frame.end_plate", json!({"faces": [top_fp], "face_plate": face}))["feature"].clone();
     let ends = run(&mut fp, "frame.end_plate.inspect", json!({"feature": fid}))["ends"].clone();
-    assert_eq!(ends, json!([{"number": 1, "body": "EP-1.1", "face_body": "EP-1.1 FP"}]));
+    assert_eq!(ends, json!([{"number": 1, "body": "EP-1.1", "face_body": "EP-1.1 FP", "turn": 0.0}]));
     // The tube's outline and its hole, 40 across about the centre.
     let section = r["section"].as_array().unwrap();
     assert_eq!(section.len(), 2, "{r}");
@@ -13234,6 +13237,8 @@ fn end_plate_hostile_params_never_panic() {
         json!({"faces": [json!({"face": top["face"], "body": "Post", "index": top["index"], "number": 0})]}),
         json!({"faces": [json!({"face": top["face"], "body": "Post", "index": top["index"], "number": 1_000_001})]}),
         json!({"faces": [top.clone()], "direction": "sideways"}),
+        json!({"faces": [json!({"face": top["face"], "body": "Post", "index": top["index"], "turn": 1e300})]}),
+        json!({"faces": [json!({"face": top["face"], "body": "Post", "index": top["index"], "turn": "90 deg"})]}),
         json!({"faces": [{"face": [1e308, 0, 0], "body": "Post", "index": 0}]}),
         json!({"faces": [{"face": [0, 0, 300], "body": "Post", "index": u64::MAX}]}),
         json!({"faces": [one, also_one]}),
@@ -13319,6 +13324,47 @@ fn mating_of(s: &Session, name: &str) -> Option<solidcraft_doc::end_plate::Matin
 }
 
 const VERDICTS: [&str; 7] = ["flat", "root_radius", "corner_radius", "behind", "off", "open", "proud"];
+
+/// A plate 40 past the column's flange: inspect gives that part with hatch lines whether it is cut
+/// off or not, `trim_unsupported` cuts it, and an edit that leaves it out, a split and a saved file
+/// keep the setting.
+#[test]
+fn end_plate_trims_what_has_nothing_underneath_and_inspect_hatches_it() {
+    let (mut s, end) = beam_onto_column();
+    let params = |more: Value| {
+        let mut p = json!({"faces": [end], "name": "Plates",
+            "plate": {"x0": -60, "x1": 140, "y0": -60, "y1": 60, "thickness": 10}, "holes": [{"x": 120, "y": 0}]});
+        p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        p
+    };
+    run(&mut s, "frame.end_plate", params(json!({})));
+    let hole = PI * 81.0;
+    assert!(rel(measured(&mut s, "EP-1.1").1, (200.0 * 120.0 - hole) * 10.0) < 1e-6);
+    let inspect = |s: &mut Session| run(s, "frame.end_plate.inspect", json!({"feature": "Plates"}));
+    let whole = inspect(&mut s);
+    let part = &whole["unsupported"]["parts"][0];
+    assert_eq!((&whole["unsupported"]["can_trim"], &whole["unsupported"]["reason"]), (&json!(true), &Value::Null), "{whole}");
+    assert_eq!((&part["everywhere"], &part["face"], &part["ends"]), (&json!(true), &json!(false), &json!([])), "{part}");
+    let xs: Vec<f64> = part["outline"][0].as_array().unwrap().iter().map(|q| q[0].as_f64().unwrap()).collect();
+    assert!(xs.len() >= 4 && xs.iter().all(|x| (100.0 - 1e-6..=140.0 + 1e-6).contains(x)), "{part}");
+    let hatch = part["hatch"].as_array().unwrap();
+    assert!((5..200).contains(&hatch.len()) && hatch.iter().all(|l| l[0][0].as_f64().unwrap() >= 100.0 - 1e-6), "{part}");
+    assert!(!whole["checks"].to_string().contains("unsupported"), "{whole}");
+    // Cut off, with the hole that stood there named.
+    let redefine = |s: &mut Session, p: Value| run(s, "timeline.redefine", json!({"feature": "Plates", "command": "frame.end_plate", "params": p}));
+    redefine(&mut s, params(json!({"trim_unsupported": true})));
+    let cut = 160.0 * 120.0 * 10.0;
+    assert!(rel(measured(&mut s, "EP-1.1").1, cut) < 1e-6);
+    let r = inspect(&mut s);
+    assert_eq!(r["unsupported"], whole["unsupported"], "shown the same, cut or not");
+    assert!(r["checks"].to_string().contains("hole 1 is in an unsupported area that was removed"), "{r}");
+    redefine(&mut s, params(json!({})));
+    assert!(rel(measured(&mut s, "EP-1.1").1, cut) < 1e-6, "left out, the type's setting stays");
+    let mut back = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!(rel(measured(&mut back, "EP-1.1").1, cut) < 1e-6);
+    redefine(&mut s, params(json!({"trim_unsupported": false})));
+    assert!(rel(measured(&mut s, "EP-1.1").1, (200.0 * 120.0 - hole) * 10.0) < 1e-6);
+}
 
 #[test]
 fn end_plate_mating_cuts_the_column_and_inspect_lists_its_kind() {
@@ -13529,6 +13575,66 @@ fn three_end_plates() -> Session {
     s
 }
 
+/// The turns of the ends of Endplate Connector `id`.
+fn end_turns(s: &Session, id: u64) -> Vec<f64> {
+    let solidcraft_doc::FeatureKind::FrameEndPlate { ends, .. } = &s.doc.feature(id).unwrap().kind else { panic!() };
+    ends.iter().map(|e| e.turn).collect()
+}
+
+/// Each end's plate takes its own turn: one flipped points the other way with its hole, its name
+/// and type stay, and a split, a saved file and an edit keep it.
+#[test]
+fn end_plate_turns_each_ends_plate_by_its_own_angle() {
+    let mut s = two_posts(tube());
+    let pick = |s: &Session, body: &str, x: f64, turn: Value| {
+        let mut f = face_pick(s, body, [x, 0.0, 300.0], [0.0, 0.0, 1.0]);
+        f["turn"] = turn;
+        f
+    };
+    let faces = [pick(&s, "Post", 18.5, json!(0)), pick(&s, "Post2", 218.5, json!(-180))];
+    // 100 to one side of the post and 30 to the other three.
+    let p = json!({"faces": faces, "plate": {"x0": -30, "x1": 100, "y0": -30, "y1": 30, "thickness": 10}, "holes": [{"x": 70, "y": 0}], "bolt": 12});
+    let r = run(&mut s, "frame.end_plate", p);
+    let id = r["id"].as_u64().or_else(|| r["feature"].as_u64()).unwrap_or_else(|| s.doc.features.last().unwrap().id);
+    assert_eq!(plate_names(&mut s), ["EP-1.1", "EP-1.2"], "{r}");
+    assert_eq!(end_turns(&s, id), [0.0, 180.0], "kept within one turn");
+    let (a, b) = (measured(&mut s, "EP-1.1"), measured(&mut s, "EP-1.2"));
+    // About the posts' centres, x = 0 and x = 200, the one is the other pointing back.
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+    let (lo, hi) = ([a.2[0], a.2[1]], [a.3[0], a.3[1]]);
+    assert!(near(b.2[0] - 200.0, -hi[0]) && near(b.3[0] - 200.0, -lo[0]) && near(b.2[1], -hi[1]) && near(b.3[1], -lo[1]), "{a:?} {b:?}");
+    assert!(rel(a.1, b.1) < 1e-9 && rel(a.1, (130.0 * 60.0 - PI * 49.0) * 10.0) < 1e-6, "{a:?} {b:?}");
+    let r = run(&mut s, "frame.end_plate.inspect", json!({"feature": id}));
+    assert_eq!((&r["ends"][0]["turn"], &r["ends"][1]["turn"]), (&json!(0.0), &json!(180.0)), "{r}");
+    assert!(!r["checks"].to_string().contains("turned"), "a flipped plate still covers the tube: {r}");
+    // Saved only on the end that has one, and read back.
+    let saved = s.doc.to_json();
+    assert_eq!(saved.matches("\"turn\"").count(), 1, "{saved}");
+    let read = solidcraft_doc::Document::from_json(&saved).unwrap();
+    assert_eq!(read.feature(id).unwrap().kind, s.doc.feature(id).unwrap().kind);
+    // Split off, the end keeps its turn.
+    let r = run(&mut s, "frame.end_plate.split", json!({"feature": id, "ends": [2]}));
+    assert_eq!((end_turns(&s, id), end_turns(&s, r["feature"].as_u64().unwrap())), (vec![0.0], vec![180.0]));
+    let split = measured(&mut s, "EP-2.2");
+    assert!(split.2.iter().chain(&split.3).zip(b.2.iter().chain(&b.3)).all(|(p, q)| near(*p, *q)), "{split:?} {b:?}");
+}
+
+/// A turned plate whose hole lands on the member's steel, or that no longer covers the member,
+/// is named in the checks; it is built all the same.
+#[test]
+fn end_plate_checks_name_the_turned_plate_that_misses_its_member() {
+    let mut s = two_posts(tube());
+    let mut faces = [face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]), face_pick(&s, "Post2", [218.5, 0.0, 300.0], [0.0, 0.0, 1.0])];
+    faces[1]["turn"] = json!(180);
+    let p = json!({"faces": faces, "plate": {"x0": -20, "x1": 100, "y0": -30, "y1": 10, "thickness": 10}, "holes": [{"x": 70, "y": 0}], "bolt": 12});
+    let r = run(&mut s, "frame.end_plate", p);
+    assert_eq!(r["created_bodies"], json!(["EP-1.1", "EP-1.2"]), "{r}");
+    let id = s.doc.features.last().unwrap().id;
+    let r = run(&mut s, "frame.end_plate.inspect", json!({"feature": id}));
+    let named: Vec<&str> = r["checks"].as_array().unwrap().iter().filter_map(|c| c["text"].as_str()).filter(|t| t.starts_with("EP-1.")).collect();
+    assert_eq!(named, ["EP-1.2, turned 180°: the plate doesn't cover the whole section"], "{r}");
+}
+
 #[test]
 fn end_plate_split_moves_ends_and_renames_in_one_undo() {
     let mut s = three_end_plates();
@@ -13540,9 +13646,9 @@ fn end_plate_split_moves_ends_and_renames_in_one_undo() {
     // The new type comes right after the one it was split from, with a copy of every type field.
     assert_eq!(s.doc.feature_index(id), Some(source + 1));
     let type_of = |s: &Session, id: u64| match s.doc.feature(id).unwrap().kind.clone() {
-        solidcraft_doc::FeatureKind::FrameEndPlate { mark, ends, plate, holes, bolt, slot, face, mating, direction, variant } => (
+        solidcraft_doc::FeatureKind::FrameEndPlate { mark, ends, plate, holes, bolt, slot, face, mating, trim_unsupported, direction, variant } => (
             (mark, ends.iter().map(|e| e.number).collect::<Vec<_>>()),
-            format!("{variant:?} {plate:?} {holes:?} {bolt:?} {slot:?} {face:?} {mating:?} {direction:?}"),
+            format!("{variant:?} {plate:?} {holes:?} {bolt:?} {slot:?} {face:?} {mating:?} {trim_unsupported} {direction:?}"),
         ),
         k => panic!("{k:?}"),
     };

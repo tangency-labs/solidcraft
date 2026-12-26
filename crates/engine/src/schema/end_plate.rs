@@ -21,6 +21,11 @@ pub struct EndPick {
     #[serde(default)]
     #[schemars(range(min = 1, max = 1_000_000))]
     pub number: Option<u32>,
+    /// How far the end's plates are turned in their plane about the profile's centre, in degrees,
+    /// anticlockwise seen from outside the member (default 0; 180 flips them). The member doesn't move.
+    #[serde(default)]
+    #[schemars(range(min = -3600.0, max = 3600.0))]
+    pub turn: Option<f64>,
 }
 
 /// A plate's chamfers (default 0: none).
@@ -146,6 +151,10 @@ pub struct EndPlateParams {
     /// Default none; a redefine that leaves it out keeps the type's, unless it gives a face plate.
     #[serde(default)]
     pub mating: Option<MatingParams>,
+    /// Cut off the parts of the plates that have nothing underneath at any end, worked out again
+    /// whenever the model changes (default false; a redefine that leaves it out keeps the type's).
+    #[serde(default)]
+    pub trim_unsupported: Option<bool>,
     /// Default inward: the member is cut back by the plates' thickness.
     #[serde(default)]
     pub direction: Option<Direction>,
@@ -185,6 +194,8 @@ pub struct InspectEnd {
     pub number: u32,
     pub body: Option<String>,
     pub face_body: Option<String>,
+    /// How far its plates are turned, in degrees (0: not).
+    pub turn: f64,
 }
 
 /// One line of the type's checks; `level`: ok, info, warn or err.
@@ -227,6 +238,33 @@ pub struct InspectResult {
     pub fitting: Vec<InspectFit>,
     /// The kinds of mating face, most ends first (none without a Mating Surface).
     pub mating: Vec<InspectMating>,
+    /// The parts of the plates with nothing underneath, whether they are cut off or not.
+    pub unsupported: InspectUnsupported,
+}
+
+/// The parts of the type's plates that nothing touches from below, as the design is now.
+#[derive(Debug, Default, Serialize, JsonSchema)]
+pub struct InspectUnsupported {
+    /// Whether any end has something underneath: `trim_unsupported` does nothing without.
+    pub can_trim: bool,
+    /// Why the parts unsupported everywhere can't be cut off; none: they can, or there are none.
+    pub reason: Option<String>,
+    pub parts: Vec<InspectPart>,
+}
+
+/// One unsupported part of a plate, in plate mm.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct InspectPart {
+    /// The face plate's (else the end plate's).
+    pub face: bool,
+    /// Unsupported at every end that has something underneath: what `trim_unsupported` cuts off.
+    pub everywhere: bool,
+    /// The ends it is unsupported at, by number; empty when `everywhere`.
+    pub ends: Vec<u32>,
+    /// Its loops, outer first then its holes.
+    pub outline: Vec<Vec<[f64; 2]>>,
+    /// Hatch lines across it, for the editor to draw.
+    pub hatch: Vec<[[f64; 2]; 2]>,
 }
 
 /// One kind of mating face, in plate mm. Verdicts: flat, root_radius, corner_radius, behind, off,

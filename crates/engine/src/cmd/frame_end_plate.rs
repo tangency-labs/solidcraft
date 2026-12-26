@@ -5,17 +5,20 @@ use crate::params::bad;
 use crate::schema::end_cap::Direction;
 use crate::schema::end_plate::{
     ChamfersParams, EndPlateParams, EndPlateResult, InspectCheck, InspectEnd, InspectFit, InspectMating, InspectMatingHole, InspectParams,
-    InspectResult, InspectRun, InspectScanLine, LeftOut, MatingParams, SplitParams, SplitResult,
+    InspectPart, InspectResult, InspectRun, InspectScanLine, InspectUnsupported, LeftOut, MatingParams, SplitParams, SplitResult,
 };
 use crate::schema::{Contract, TypedContract, output_schema_for};
 use crate::{Result, Session};
 use serde_json::{Value, json};
 use solidcraft_doc::end_plate::{self, Chamfers, CheckLevel, End, FacePlate, Hole, Mating, Plate, PlateNums, TiltAxis};
 use solidcraft_doc::end_plate_mating::{self, HoleState, MatingKind};
+use solidcraft_doc::end_plate_support;
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::{Expr, FeatureKind, PlaneRef, end_cap, frame};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::{Vec3, WallVerdict};
+use solidcraft_kernel::api::record::profile::line_family::LineFamily;
+use solidcraft_kernel::api::{Vec2, Vec3, WallVerdict};
+use solidcraft_kernel::hatch::Mark;
 
 const CONTRACT: TypedContract<EndPlateParams> = TypedContract::new();
 const INSPECT_CONTRACT: TypedContract<InspectParams> = TypedContract::new();
@@ -27,14 +30,14 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<EndPlateResult>)
         .at("WELDMENTS", "CREATE")
         .icon("end_plate")
-        .params(concat!("faces: [{face:[x,y,z],body,index,path?,number?}] planar end faces of frame members, picked in world mm (1–256): any flat end, square or cut about one profile axis; the first that fits sets the type's profile and cut, and ends of another profile or cut, picked twice, or already on another Endplate Connector are left out (listed in the reply's left_out with the reason; none fitting is refused); number: the end's number in the plate names (default: one past the highest); mark?: the type's mark (default the next free EP-n); plate?: {x0,x1,y0,y1 (the outline from the profile's centre along its x and y), thickness, hole? (default the bolt's clearance: M4 4.5, M5 5.5, M6 6.6, M8 9, M10 11, M12 up the bolt + 2), edge_limit? (the Hole Edge Limit: the least distance from a hole's edge to the plate's edge, for editing and the checks; default 0), chamfer?: {corner?, bottom? (the Top Chamfer: the member side, welded to it), top? (the Bottom Chamfer: the face away from the member), hole_bottom?, hole_top? (the same for the holes)}} (default: the bounding box of every end's section where its member meets the plate, and 20 mm all round, 10 thick, no chamfers); holes?: [{x,y,vertical?}] (at most 64, shared by both plates; vertical: the slot runs along y); bolt? (default 16); slot?: the end plate's slot length centre to centre (default 0: round holes); face_plate?: {plate's fields, slot?} (default none; hole defaults to the end plate's); mating?: {hole?, slot?, hole_top?, hole_bottom?} the Mating Surface: holes cut through the member face each end plate bolts to, found by itself per end (default none; hole defaults to the end plate's, the rest to 0; not with face_plate; a redefine that leaves it out keeps the type's unless it gives a face plate, null takes it off); direction?: outward|inward (default inward: the member is cut back by the plates' thickness; outward: the plates stand past the end). One end plate body per end, named `<mark>.<number>`, and `<mark>.<number> FP` for its face plate", feature_common_doc!(), " → left_out: [{index, reason}]")),
+        .params(concat!("faces: [{face:[x,y,z],body,index,path?,number?,turn?}] planar end faces of frame members, picked in world mm (1–256): any flat end, square or cut about one profile axis; the first that fits sets the type's profile and cut, and ends of another profile or cut, picked twice, or already on another Endplate Connector are left out (listed in the reply's left_out with the reason; none fitting is refused); number: the end's number in the plate names (default: one past the highest); turn: degrees the end's plates, their holes and mating holes are turned about the profile's centre, anticlockwise seen from outside the member (default 0; 180 flips them; the member stays); mark?: the type's mark (default the next free EP-n); plate?: {x0,x1,y0,y1 (the outline from the profile's centre along its x and y), thickness, hole? (default the bolt's clearance: M4 4.5, M5 5.5, M6 6.6, M8 9, M10 11, M12 up the bolt + 2), edge_limit? (the Hole Edge Limit: the least distance from a hole's edge to the plate's edge, for editing and the checks; default 0), chamfer?: {corner?, bottom? (the Top Chamfer: the member side, welded to it), top? (the Bottom Chamfer: the face away from the member), hole_bottom?, hole_top? (the same for the holes)}} (default: the bounding box of every end's section where its member meets the plate, and 20 mm all round, 10 thick, no chamfers); holes?: [{x,y,vertical?}] (at most 64, shared by both plates; vertical: the slot runs along y); bolt? (default 16); slot?: the end plate's slot length centre to centre (default 0: round holes); face_plate?: {plate's fields, slot?} (default none; hole defaults to the end plate's); mating?: {hole?, slot?, hole_top?, hole_bottom?} the Mating Surface: holes cut through the member face each end plate bolts to, found by itself per end (default none; hole defaults to the end plate's, the rest to 0; not with face_plate; a redefine that leaves it out keeps the type's unless it gives a face plate, null takes it off); trim_unsupported?: cut off the parts of the plates with nothing underneath at any end that has something there, worked out again whenever the model changes (a flat face touching the outer plate counts, of any body, and the member's own outline is always kept; no hole is moved; a cut that would split the plate is left out with a warning; default false; a redefine that leaves it out keeps the type's); direction?: outward|inward (default inward: the member is cut back by the plates' thickness; outward: the plates stand past the end). One end plate body per end, named `<mark>.<number>`, and `<mark>.<number> FP` for its face plate", feature_common_doc!(), " → left_out: [{index, reason}]")),
     CommandSpec::new("frame.end_plate.inspect", "Inspect Endplate Connector", crate::checked!("frame.end_plate.inspect", inspect))
         .icon("inspect")
         .noundo()
         .read_only()
         .contract(&INSPECT_CONTRACT)
         .output(output_schema_for::<InspectResult>)
-        .params("feature: id|name of an Endplate Connector, mating_kind?: the kind of mating face (its place in the reply's mating) to give scan lines and hole clearances for (default none: no kind's) → mark, variant (the profile and cut it fits), section: the profile's section where the member meets the end plate (the end face, or behind it for inward plates), in plate mm (outline first, then holes; from the first end that resolves), beside: the faces facing that end's plates of the nearest body in front of them (up to the plates' larger side away, at most 2000 mm, or the plates' thickness into them; each face only where no nearer one hides it), in plate mm (each region's outline, then its holes), ends: [{number, body}] (body: the end plate's, null while the end is skipped), checks: [{level: ok|info|warn|err, text, mating?, kind?}], fitting: [{body, index, point}] (member end faces, as the design is now, that would fit and no Endplate Connector has yet; at most 256), mating: [{label, ends, thickness, tube, taper, gap, outline, lines: [{from, to, runs: [{at, verdict}]}], holes: [{state, clearance}], plate: [verdict], conflicts}] (the kinds of mating face, most ends first, in plate mm; verdicts flat|root_radius|corner_radius|behind|off|open|proud; hole states clear|shared|on_root|on_corner|behind|off|no_partner|overlap); a check line of the Mating Surface's has mating: true, and kind when it is about one kind"),
+        .params("feature: id|name of an Endplate Connector, mating_kind?: the kind of mating face (its place in the reply's mating) to give scan lines and hole clearances for (default none: no kind's) → mark, variant (the profile and cut it fits), section: the profile's section where the member meets the end plate (the end face, or behind it for inward plates), in plate mm (outline first, then holes; from the first end that resolves), beside: the faces facing that end's plates of the nearest body in front of them (up to the plates' larger side away, at most 2000 mm, or the plates' thickness into them; each face only where no nearer one hides it), in plate mm (each region's outline, then its holes), ends: [{number, body, face_body, turn}] (body: the end plate's, null while the end is skipped; turn: degrees its plates are turned), checks: [{level: ok|info|warn|err, text, mating?, kind?}], fitting: [{body, index, point}] (member end faces, as the design is now, that would fit and no Endplate Connector has yet; at most 256), mating: [{label, ends, thickness, tube, taper, gap, outline, lines: [{from, to, runs: [{at, verdict}]}], holes: [{state, clearance}], plate: [verdict], conflicts}] (the kinds of mating face, most ends first, in plate mm; verdicts flat|root_radius|corner_radius|behind|off|open|proud; hole states clear|shared|on_root|on_corner|behind|off|no_partner|overlap); a check line of the Mating Surface's has mating: true, and kind when it is about one kind; unsupported: {can_trim, reason, parts: [{face, everywhere, ends, outline, hatch: [[from, to]]}]} (the parts of the plates with nothing underneath, in plate mm, cut off or not: everywhere: at every end that has something there, what trim_unsupported cuts; else at the ends listed)"),
     CommandSpec::new("frame.end_plate.split", "Split Endplate Connector", crate::checked!("frame.end_plate.split", split))
         .icon("end_plate")
         .contract(&SPLIT_CONTRACT)
@@ -158,7 +161,7 @@ fn fitting(s: &Session, variant: &end_plate::Variant) -> Vec<InspectFit> {
         else {
             continue;
         };
-        let end = End { plane, member: member.clone(), number: 0 };
+        let end = End { plane, member: member.clone(), number: 0, turn: 0.0 };
         let Ok(fr) = end_plate::end_frame(&s.doc, &vals, s.active_component, &st, &end) else { continue };
         let out_axis = world_dir(s, &end.plane, s.active_component, fr.plane.normal());
         let normal = picked_normal(&end.plane).map(|n| world_dir(s, &end.plane, s.active_component, n)).unwrap_or(normal);
@@ -220,7 +223,7 @@ fn fit(
     }
     let st = s.model.state();
     let member = end_cap::member(&s.doc, &st, &plane).map_err(|e| e.to_string())?;
-    let end = End { plane, member, number: 0 };
+    let end = End { plane, member, number: 0, turn: 0.0 };
     let fr = end_plate::end_frame(&s.doc, vals, s.active_component, &st, &end).map_err(|e| e.to_string())?;
     // In world coordinates, as `taken` has them: the pick is in the active component's frame.
     let axis = world_dir(s, &end.plane, s.active_component, fr.plane.normal());
@@ -307,6 +310,10 @@ fn end_plate_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(n) = args.faces.iter().filter_map(|f| f.number).find(|n| !(1..=MAX_NUMBER).contains(n)) {
         return Err(bad(cmd, format!("end number {n} must be from 1 to {MAX_NUMBER}")));
     }
+    let most = crate::schema::frame::MAX_TURN_DEGREES;
+    if args.faces.iter().filter_map(|f| f.turn).any(|t| !(t.is_finite() && t.abs() <= most)) {
+        return Err(bad(cmd, format!("an end's `turn` must be a number of degrees within ±{most}")));
+    }
     let marks: Vec<String> = s
         .doc
         .features
@@ -328,12 +335,12 @@ fn end_plate_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     // A redefine fits the ends to the type being edited: `timeline.redefine` leaves it in the
     // design suppressed, its ends and mark let go.
     let redefined = s.doc.features.iter().find_map(|f| match &f.kind {
-        FeatureKind::FrameEndPlate { ends, mark, variant, mating, .. } if f.suppressed && ends.is_empty() && mark.is_empty() => {
-            Some((variant.clone(), mating.clone()))
+        FeatureKind::FrameEndPlate { ends, mark, variant, mating, trim_unsupported, .. } if f.suppressed && ends.is_empty() && mark.is_empty() => {
+            Some((variant.clone(), mating.clone(), *trim_unsupported))
         }
         _ => None,
     });
-    let (mut variant, kept) = redefined.map_or((None, None), |(v, m)| (Some(v), m));
+    let (mut variant, kept, trimmed) = redefined.map_or((None, None, false), |(v, m, t)| (Some(v), m, t));
     // Left out, a redefine keeps the type's Mating Surface, unless it gives a face plate (which
     // unticks it); null takes it off.
     let mating = match (p.get("mating"), args.mating) {
@@ -356,7 +363,7 @@ fn end_plate_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let plane = super::sketch::face::capture(s, &value, cmd)?;
         let sides: Vec<_> = fitted.iter().map(|(_, e, _, n)| (e.member.clone(), *n)).collect();
-        let (end, fr, normal) = match fit(s, &vals, &taken, &sides, variant.as_ref(), plane) {
+        let (mut end, fr, normal) = match fit(s, &vals, &taken, &sides, variant.as_ref(), plane) {
             Ok(fit) => fit,
             Err(reason) => {
                 left_out.push(LeftOut { index, reason });
@@ -377,6 +384,8 @@ fn end_plate_cmd(s: &mut Session, p: &Value) -> Result<Value> {
                 source.body_names.clear();
             }
         }
+        // Within one turn, so a whole turn is none.
+        end.turn = pick.turn.map_or(0.0, |t| t.rem_euclid(360.0)).min(360.0) % 360.0;
         variant.get_or_insert(fr.variant.clone());
         frames.push(fr);
         super::sketch::face::capture_positions(s, &end.plane)?;
@@ -464,6 +473,7 @@ fn end_plate_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         slot: len(args.slot, "0 mm"),
         face,
         mating,
+        trim_unsupported: args.trim_unsupported.unwrap_or(trimmed),
         direction: match args.direction {
             Some(Direction::Outward) => end_cap::Direction::Outward,
             Some(Direction::Inward) | None => end_cap::Direction::Inward,
@@ -508,7 +518,8 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "the plate's sizes and hole positions must be finite numbers"));
     }
     let before = s.model.state_before(id);
-    let first = ends.iter().find_map(|e| end_plate::end_frame(&s.doc, &vals, f.component, &before, e).ok());
+    let frame_of = |e: &End| end_plate::end_frame(&s.doc, &vals, f.component, &before, e).ok();
+    let first = ends.iter().find_map(frame_of);
     // The faces of the body the first end's plates face, from the stack's outer face, over both
     // plates' bounds.
     let stack = ep.t + fp.as_ref().map_or(0.0, |p| p.t);
@@ -518,6 +529,20 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     // Where the member meets the end plate (#30889): behind the end face for inward plates.
     let depth = end_plate::back_depth(*direction, ep.t, fp.as_ref().map(|p| p.t));
     let section = first.map(|fr| fr.section_at(depth)).unwrap_or_default();
+    // The type's own lines are about its plate as it stands unturned (without such an end, only
+    // what doesn't depend on the member); each turned plate gets a line of its own.
+    let unturned = ends.iter().filter(|e| e.turn == 0.0).find_map(frame_of).map(|fr| fr.section_at(depth)).unwrap_or_default();
+    let turned: Vec<InspectCheck> = ends
+        .iter()
+        .filter(|e| e.turn != 0.0)
+        .filter_map(|e| {
+            let line = end_plate::turned_check(&format!("{mark}.{}", e.number), e.turn, &ep, &at, &frame_of(e)?.section_at(depth))?;
+            Some(InspectCheck { level: "warn".into(), text: line.text, mating: false, kind: None })
+        })
+        .collect();
+    // What nothing touches from below, and what Remove unsupported areas made of it.
+    let trimmed = end_plate::trimmed(&s.doc, &vals, f, &before, &ep, fp.as_ref(), &at);
+    let trim_checks = trimmed.lines.into_iter().map(|text| InspectCheck { level: "warn".into(), text, mating: false, kind: None });
     // The bodies built, by their slots: 2·i is end i's plate, 2·i + 1 its face plate.
     let built: std::collections::BTreeMap<usize, String> = s
         .model
@@ -562,7 +587,9 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         })
     });
     let checks = mating_checks
-        .chain(end_plate::checks(&ep, fp.as_ref(), &at, d, &section).into_iter().map(|c| {
+        .chain(turned)
+        .chain(trim_checks)
+        .chain(end_plate::checks(&ep, fp.as_ref(), &at, d, &unturned).into_iter().map(|c| {
             InspectCheck {
                 level: match c.level {
                     CheckLevel::Ok => "ok",
@@ -593,13 +620,42 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         ends: ends
             .iter()
             .enumerate()
-            .map(|(i, e)| InspectEnd { number: e.number, body: built.get(&(2 * i)).cloned(), face_body: built.get(&(2 * i + 1)).cloned() })
+            .map(|(i, e)| InspectEnd {
+                number: e.number,
+                body: built.get(&(2 * i)).cloned(),
+                face_body: built.get(&(2 * i + 1)).cloned(),
+                turn: e.turn,
+            })
             .collect(),
         checks,
         fitting: fitting(s, variant_fit),
         mating,
+        unsupported: inspect_unsupported(trimmed.unsupported),
     };
     serde_json::to_value(out).map_err(|e| bad(cmd, e.to_string()))
+}
+
+/// The unsupported parts, as inspect gives them: each with its hatch lines, 45° and an even step
+/// for the plate's size apart.
+fn inspect_unsupported(u: end_plate_support::Unsupported) -> InspectUnsupported {
+    let mut parts = Vec::new();
+    for (face, removed, partial) in [(false, u.removed, u.partial), (true, u.face_removed, u.face_partial)] {
+        let all = std::iter::once((removed, Vec::new())).chain(partial);
+        for (region, ends) in all.flat_map(|(regions, ends)| regions.into_iter().map(move |r| (r, ends.clone()))) {
+            let bb = region.bounds();
+            let step = ((bb.max - bb.min).len() / 40.0).clamp(4.0, 1000.0);
+            let family = LineFamily { angle: std::f64::consts::FRAC_PI_4, origin: Vec2::ZERO, delta_x: 0.0, delta_y: step, dashes: Vec::new() };
+            // A part the kernel won't hatch still has its outline.
+            let marks = solidcraft_kernel::hatch::clip_line_family(&[family], &region).unwrap_or_default();
+            let hatch = marks.into_iter().filter_map(|m| match m {
+                Mark::Line { a, b } => Some([[a.x, a.y], [b.x, b.y]]),
+                Mark::Dot { .. } => None,
+            });
+            let outline = region.loops().map(|l| l.polyline(0.05).iter().map(|v| [v.x, v.y]).collect()).collect();
+            parts.push(InspectPart { face, everywhere: ends.is_empty(), ends, outline, hatch: hatch.collect() });
+        }
+    }
+    InspectUnsupported { can_trim: u.supported, reason: u.why_not, parts }
 }
 
 /// A verdict of the kernel's wall scan, as inspect gives it.

@@ -2868,6 +2868,10 @@ pub enum FeatureKind {
         /// Holes through the member face each end plate bolts to; never set with `face`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mating: Option<crate::end_plate::Mating>,
+        /// The parts of the plates with nothing underneath at any end are cut off, worked out
+        /// again at each evaluation (`end_plate_support`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        trim_unsupported: bool,
         #[serde(default)]
         direction: crate::end_cap::Direction,
     },
@@ -6148,7 +6152,7 @@ fn is_zero_u32(v: &u32) -> bool {
 }
 
 /// A parameter that is left out when it is 0 (an optional shape knob).
-fn is_zero(v: &f64) -> bool {
+pub(crate) fn is_zero(v: &f64) -> bool {
     *v == 0.0
 }
 

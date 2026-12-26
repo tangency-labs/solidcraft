@@ -716,6 +716,48 @@ feature, so it lasts through save, undo and edits.
 {"command": "frame.member", "params": {"sketch": "Frame", "profile": {"kind": "channel", "height": 200, "width": 90, "web": 7, "flange": 14}, "anchor": "top_right", "turns": {"l1": 180, "l3": 180}}}
 ```
 
+## An end plate's own turn
+
+In the **Endplate Connector**, each **Member Ends** row starts with its plate's name and has a small angle box and a ⇅ button: the box is
+how far that end's plate is turned, and ⇅ flips it 180° (again puts it back). A turn other than 0 shows
+in the accent colour. The command takes it as `turn` on a pick in `faces`, in degrees, and saves it with
+the end, so it lasts through save, undo, edits and Split.
+
+- The end plate and its face plate turn together with their holes, in the plane of the end, **about the
+  profile's centre**, anticlockwise seen from outside the member. The member stays where it is, and the
+  Mating Surface's holes go with the plate.
+- Turned plates stay in the same type, with the same mark and numbers: one plate to cut, mounted another
+  way round.
+- A turned plate that no longer covers its member, or has a hole on the member's steel, is built, and
+  named under the checks.
+- The Edit Plate sketch shows the plate as drawn; when the first end is turned, its profile is shown
+  turned behind it.
+
+```json
+{"command": "frame.end_plate", "params": {"faces": [{"face": [18.5, 0, 300], "body": "Post", "index": 7}, {"face": [18.5, 0, 0], "body": "Post", "index": 6, "turn": 180}]}}
+```
+
+## An end plate's unsupported areas
+
+The **Edit Plate** sketch hatches in red the parts of the plate with nothing underneath: where it reaches
+past the member it bolts to. A fainter hatch marks a part that only some of the type's ends have nothing
+under; point at it to see which. **Remove unsupported areas**, right of Snap, cuts the red parts off
+(`trim_unsupported` in the command). The cut follows the model: it is worked out again when the member
+underneath or the plate changes, and unticking gives the whole plate back.
+
+- A flat face of any body that touches the outer plate counts as support, all bodies together, and a
+  rounded tube's edges count out to its full width. Two plates of the type back to back (a splice)
+  support each other, and a bolt hole or opening closed in all round is no overhang. A plate held off
+  its member by a gap has no support. Nor does one against another member's bare end: that is half a
+  splice, plated later.
+- The plate always keeps the rectangle round its own member, and parts under 1 mm wide are left alone.
+- A type stays one shape: only what is unsupported at every end is cut. An end with nothing underneath at
+  all has no say.
+- Holes are never moved or deleted from the type. One in the cut, or nearer to it than the Hole Edge Limit,
+  is named under the checks.
+- A cut that would split the plate is not made: the whole plate is built, with a warning.
+- A face plate gets the same cut. Corner chamfers stay on the corners that are left; new corners are square.
+
 ## Rotate Member
 
 **Rotate Member** (WELDMENTS › MODIFY, `frame.rotate_member`) turns one member about its own line
