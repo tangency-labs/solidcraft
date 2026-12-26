@@ -355,7 +355,7 @@ pub enum ProfileSel {
 }
 
 /// A planar 3D loop of a sketch by the curves of its outer boundary.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 #[serde(deny_unknown_fields)]
 pub struct Loop3d {
     /// The sketch and the index in `profiles_3d` these curves were saved for. A release that does
@@ -365,8 +365,9 @@ pub struct Loop3d {
     pub index: usize,
     /// The boundary's curve ids, each once, sorted.
     pub curves: Vec<String>,
-    /// Which one it is among the sketch's loops bounded by exactly these curves, in their order (a
-    /// single curve that crosses itself bounds several).
+    /// Which one it is among the sketch's loops bounded by exactly these curves, on the same
+    /// `sides` of them where those are saved, in their order (a single curve that crosses itself
+    /// bounds several).
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub nth: usize,
     /// Another loop of the sketch was bounded by these curves too, by some of them alone, or by all
@@ -374,10 +375,24 @@ pub struct Loop3d {
     /// this one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exact: bool,
+    /// Another loop was bounded by exactly these curves when they were saved: a loop that alone has
+    /// them now may be that one, so it must lie on the same `sides` of them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
     /// The highest number a curve of the sketch had when these were saved, by the letters before
     /// it (`w` → 4 for `w1` to `w4`): a curve numbered higher was drawn after.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub last: std::collections::BTreeMap<String, u64>,
+    /// The side of each of `curves` the loop lies on, what tells it from other loops bounded by the
+    /// same curves, there already or made later: two circles that cross make a lens and two
+    /// crescents, whose order changes with their sizes (#39730). Empty where the loop runs along the
+    /// whole of its curves, or where the sides can't be told.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sides: Vec<SidedCurve>,
+    /// The normal of the loop's plane that left and right in `sides` are seen against: the plane
+    /// found later can face the other way. Absent where no side is one of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facing: Option<Dir>,
 }
 
 impl Loop3d {
@@ -407,9 +422,9 @@ impl ProfileSel {
 }
 
 /// The side of a sketch curve a region lies on: inside or outside a circle or arc (toward its
-/// centre or away from it), left or right of a line seen from its start to its end, or both
-/// sides, where the region's outline runs along the curve on one side and on the other (a ring
-/// a line cuts open).
+/// centre or away from it) or, for a planar 3D loop, any closed curve, left or right of a line
+/// seen from its start to its end, or both sides, where the region's outline runs along the curve
+/// on one side and on the other (a ring a line cuts open).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CurveSide {
