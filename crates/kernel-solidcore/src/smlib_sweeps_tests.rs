@@ -1491,6 +1491,95 @@ fn non_coplanar_arc_corner_trims_cleanly_along_corner_axis() {
     }
 }
 
+/// The profile's plane at the origin across a path that leaves along +x: x to the path's left, y up.
+const ACROSS_X: Plane = Plane { origin: Vec3::ZERO, x: Vec3::Y, y: Vec3::Z };
+
+/// The integral of `f` from `a` to `b` by Simpson's rule on `t` in `a + (b - a) sin^2 t`, which
+/// takes the square root at a round profile's sides away.
+fn integral(a: f64, b: f64, f: impl Fn(f64) -> f64) -> f64 {
+    let n = 400;
+    let h = FRAC_PI_2 / f64::from(n);
+    let g = |t: f64| f(a + (b - a) * t.det_sin().det_powi(2)) * (b - a) * (2.0 * t).det_sin();
+    (0..=n).map(|i| f64::from(if i == 0 || i == n { 1 } else { 2 + 2 * (i % 2) }) * g(f64::from(i) * h)).sum::<f64>() * h / 3.0
+}
+
+#[test]
+fn a_sweep_round_a_half_disc_keeps_the_corners_between_the_line_and_the_arc() {
+    // #40574: a half circle of radius R closed by its diameter. A profile point d inside the path
+    // runs round the outline moved d in: the line y = d and the arc of radius r = R - d, which
+    // cross at x = +-sqrt(r^2 - d^2). The moved outline is L(d) long and holds the area A(d).
+    let big = 41.52f64;
+    let across = |d: f64| ((big - d).det_powi(2) - d * d).sqrt();
+    let length = |d: f64| 2.0 * across(d) + 2.0 * (big - d) * (d / (big - d)).det_acos();
+    let area = |d: f64| (big - d).det_powi(2) * (d / (big - d)).det_acos() - d * across(d);
+    let half = FRAC_PI_2 * big * big;
+    let path = [
+        crate::PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(2.0 * big, 0.0, 0.0) },
+        crate::PathSeg::Arc { a: Vec3::new(2.0 * big, 0.0, 0.0), center: Vec3::new(big, 0.0, 0.0), axis: Vec3::Z, angle: PI },
+    ];
+    let bar = |from: f64, to: f64| region(Loop2::polygon(&[Vec2::new(from, 0.0), Vec2::new(to, 0.0), Vec2::new(to, 4.093), Vec2::new(from, 4.093)]));
+    // Outside, 3 wide: a strip along the line, a half ring, and at each corner the two 3 x 3
+    // halves up to the mitre.
+    let outside = 6.0 * big + FRAC_PI_2 * ((big + 3.0).det_powi(2) - big * big) + 2.0 * 9.0;
+    let chord = |d: f64| 2.0 * (16.0 - (d - 9.0).det_powi(2)).max(0.0).sqrt();
+    let cases = [
+        ("the issue's bar", bar(0.0, 18.668), 4.093 * (half - area(18.668)), 6),
+        ("a bar on both sides", bar(-3.0, 18.668), 4.093 * (half - area(18.668) + outside), 8),
+        ("a bar away from the path", bar(5.0, 12.0), 4.093 * (area(5.0) - area(12.0)), 6),
+        ("a round bar", region(Loop2::circle(Vec2::new(9.0, 0.0), 4.0)), integral(5.0, 13.0, |d| chord(d) * length(d)), 0),
+        // The line and the arc are at most R / 2 from both: wider, the bar fills the half disc.
+        ("a bar that fills it", bar(0.0, 0.7 * big), 4.093 * half, 0),
+    ];
+    for (what, section, want, faces) in cases {
+        let b = smlib_sweeps::sweep(&ACROSS_X, &pieces_of(&section), &path, false).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!((b.shell_count(), b.validity()), (1, Vec::<String>::new()), "{what}");
+        close(volume(&b), want, 1e-6, what);
+        if faces > 0 {
+            // Top and bottom, and each side a flat wall and a round one: nothing of the mitres.
+            // Outside, the round wall goes straight on to each of the two mitres.
+            assert_eq!(b.face_count(), faces, "{what}");
+            let named: Vec<String> = origins(&b).into_iter().filter(|o| o.contains("Profile")).collect();
+            assert_eq!(named, [0, 1, 1, 2, 3, 3].map(profile), "{what}");
+        }
+    }
+}
+
+#[test]
+fn a_sweep_meets_beside_an_arc_that_bends_away_and_between_two_arcs() {
+    // Along x to (20, 0), then a quarter turn of radius 30 that leaves along +y and bends away to
+    // the right (centre (50, 0)). Moved d in, the line y = d and the arc of radius 30 + d cross
+    // where sin(turned) = d / (30 + d).
+    let line = crate::PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(20.0, 0.0, 0.0) };
+    let away = crate::PathSeg::Arc { a: Vec3::new(20.0, 0.0, 0.0), center: Vec3::new(50.0, 0.0, 0.0), axis: Vec3::Z, angle: -FRAC_PI_2 };
+    let bar = region(Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(8.0, 0.0), Vec2::new(8.0, 5.0), Vec2::new(0.0, 5.0)]));
+    let moved = |d: f64| {
+        let r = 30.0 + d;
+        50.0 - (r * r - d * d).sqrt() + r * (FRAC_PI_2 - (d / r).det_asin())
+    };
+    let b = smlib_sweeps::sweep(&ACROSS_X, &pieces_of(&bar), &[line, away], false).unwrap();
+    assert_eq!((b.shell_count(), b.validity()), (1, Vec::<String>::new()));
+    close(volume(&b), 5.0 * integral(0.0, 8.0, moved), 1e-6, "an arc that bends away");
+    // A quarter turn of radius 30 to (30, 30) going up, then one of radius 50 about (30, -20)
+    // back to the left: moved d in, circles of radius 30 - d about (0, 30) and 50 - d about
+    // (30, -20) cross. Their centres lie D apart, and the law of cosines gives the angle at each
+    // centre between the other centre and the crossing; the corner itself is the one at d = 0.
+    let first = crate::PathSeg::Arc { a: Vec3::ZERO, center: Vec3::new(0.0, 30.0, 0.0), axis: Vec3::Z, angle: FRAC_PI_2 };
+    let second = crate::PathSeg::Arc { a: Vec3::new(30.0, 30.0, 0.0), center: Vec3::new(30.0, -20.0, 0.0), axis: Vec3::Z, angle: 1.0 };
+    let apart = 3400f64.sqrt();
+    let angles = |d: f64| {
+        let (r, q) = (30.0 - d, 50.0 - d);
+        [((apart * apart + r * r - q * q) / (2.0 * apart * r)).det_acos(), ((apart * apart + q * q - r * r) / (2.0 * apart * q)).det_acos()]
+    };
+    let [r0, q0] = angles(0.0);
+    let moved = |d: f64| {
+        let [r1, q1] = angles(d);
+        (30.0 - d) * (FRAC_PI_2 - (r0 - r1)) + (50.0 - d) * (1.0 - (q0 - q1))
+    };
+    let b = smlib_sweeps::sweep(&ACROSS_X, &pieces_of(&bar), &[first, second], false).unwrap();
+    assert_eq!((b.shell_count(), b.validity()), (1, Vec::<String>::new()));
+    close(volume(&b), 5.0 * integral(0.0, 8.0, moved), 1e-6, "two arcs");
+}
+
 /// The fit points of #17014's circle of radius 15 about (0, 20) and its ellipse of half-axes 20
 /// and 18, 12 each, starting at the bottom and running counter-clockwise.
 const ROUND: [[f64; 2]; 12] = [

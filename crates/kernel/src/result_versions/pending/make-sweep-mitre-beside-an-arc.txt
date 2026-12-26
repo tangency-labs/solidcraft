@@ -1,0 +1,1 @@
+make: a sweep round a corner beside an arc has its mitre where the two runs are equally far from the path, a parabola, ellipse or hyperbola, where it was cut on the plane halving the corner and lost what lies between the two; beside an ellipse or a spline it is still cut on that plane (#40574)
