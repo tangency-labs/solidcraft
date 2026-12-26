@@ -8967,6 +8967,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         weld_touches: _,
         body_name_log: _,
         newer_file: _,
+        part_source,
         render,
         format,
         format_pending,
@@ -9043,6 +9044,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *markup_images == b.markup_images
         && *linked_bodies_left_out == b.linked_bodies_left_out
         && *container_generator == b.container_generator
+        && *part_source == b.part_source
         && *kernel == b.kernel
         && *render == b.render
         && *format == b.format

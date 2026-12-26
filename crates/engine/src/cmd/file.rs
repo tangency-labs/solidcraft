@@ -3015,7 +3015,7 @@ fn read_design(s: &mut Session, path: &str, verify: bool, show: bool) -> Result<
     let preview = s.open_preview.take();
     let file = solidcraft_io::read_design_file_to_open(path, preview, verify, show);
     let (mut file, unread) = file.map_err(|e| unreadable_design(path, &e))?;
-    if let Some(stem) = default_name_for(&file.doc.name, path) {
+    if let Some(stem) = default_name_for(&file.doc, path) {
         file.doc.name = stem;
     }
     Ok((file, unread))
@@ -3264,9 +3264,10 @@ const DEFAULT_NAME: &str = "Untitled";
 
 /// A design still under the default name takes its file's name (`bracket.sc` →
 /// "bracket"); a name the user chose is kept. `None` when nothing changes.
-fn default_name_for(name: &str, path: &str) -> Option<String> {
-    let name = name.trim();
-    if !name.is_empty() && name != DEFAULT_NAME {
+fn default_name_for(doc: &Document, path: &str) -> Option<String> {
+    // In document.part even "Untitled" is an authored definition name.
+    let name = doc.name.trim();
+    if doc.part_source.is_some() || (!name.is_empty() && name != DEFAULT_NAME) {
         return None;
     }
     let stem = std::path::Path::new(path).file_stem()?.to_string_lossy().trim().to_string();
@@ -3279,16 +3280,16 @@ fn default_name_for(name: &str, path: &str) -> Option<String> {
 /// a file that stored another design's name — follows a Save As to the new file's name, so
 /// after Save As the open design *is* the new file (#4907). A plain Save to the same file
 /// never renames.
-fn saved_name(name: &str, old_path: Option<&str>, path: &str, user_named: bool) -> Option<String> {
-    if let Some(stem) = default_name_for(name, path) {
+fn saved_name(doc: &Document, old_path: Option<&str>, path: &str, user_named: bool) -> Option<String> {
+    if let Some(stem) = default_name_for(doc, path) {
         return Some(stem);
     }
-    if user_named {
+    if user_named || doc.part_source.is_some() {
         return None;
     }
     let stem = |p: &str| std::path::Path::new(p).file_stem().map(|x| x.to_string_lossy().trim().to_string()).filter(|x| !x.is_empty());
     let new = stem(path)?;
-    (old_path != Some(path) && name.trim() != new).then_some(new)
+    (old_path != Some(path) && doc.name.trim() != new).then_some(new)
 }
 
 /// Rename the design, and the undo and redo states that still carry the old name, so undo
@@ -3463,7 +3464,7 @@ fn write(
     }
     // Saving an unnamed or borrowed-named design to a new file names it after that file
     // (not an undoable edit); a name the user chose is kept (#4907).
-    let renamed = saved_name(&s.doc.name, s.path.as_deref(), path, s.user_named).map(|stem| (s.doc.name.clone(), stem));
+    let renamed = saved_name(&s.doc, s.path.as_deref(), path, s.user_named).map(|stem| (s.doc.name.clone(), stem));
     if let Some((from, to)) = &renamed {
         rename_design(s, from, to);
     }
@@ -4448,7 +4449,7 @@ impl Session {
         if self.path.as_deref() != Some(old_path) || old_path == new_path {
             return;
         }
-        if let Some(stem) = saved_name(&self.doc.name, Some(old_path), new_path, self.user_named) {
+        if let Some(stem) = saved_name(&self.doc, Some(old_path), new_path, self.user_named) {
             let from = self.doc.name.clone();
             rename_design(self, &from, &stem);
         }
@@ -6948,7 +6949,7 @@ fn recover(s: &mut Session, p: &Value) -> Result<Value> {
     let which = super::component_link::LinkedRead::read(p, cmd)?;
     let (bytes, entry) = crate::recovery::load_package(&dir, id)?;
     let (mut doc, draft) = solidcraft_io::read_recovery_container(&bytes)?;
-    if let Some(stem) = entry.path.as_deref().and_then(|path| default_name_for(&doc.name, path)) {
+    if let Some(stem) = entry.path.as_deref().and_then(|path| default_name_for(&doc, path)) {
         doc.name = stem;
     }
     // The copy holds the linked bodies the design had; a link not read before the copy was made
@@ -12472,6 +12473,32 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(s.doc.name, "Sample Plate", "a plain Save does not rename behind the user's back");
         s.execute("file.save_as", &json!({"path":dir.join("Bracket v3.solidcraft")})).unwrap();
         assert_eq!(s.doc.name, "Bracket v3");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn partdown_title_survives_open_save_as_and_file_rename() {
+        use solidcraft_io::part_source::{PartSource, pack, read};
+
+        let dir = name_dir("partdown");
+        let original = dir.join("plate.sc");
+        let copy = dir.join("copy.sc");
+        let root = r#"partdown 3
+part "Untitled" {
+    sketch plan on xy { outline = rect(90 mm, 40 mm) }
+    stock = extrude(plan, 6 mm)
+}
+"#;
+        let source = PartSource { root: root.into(), ..Default::default() };
+        std::fs::write(&original, pack(&source).unwrap()).unwrap();
+        let mut s = Session::default();
+        s.execute("doc.open", &json!({"path": original})).unwrap();
+        assert_eq!(s.doc.name, "Untitled");
+        s.execute("file.save_as", &json!({"path": copy})).unwrap();
+        assert_eq!(read(&std::fs::read(&copy).unwrap()).unwrap(), source);
+        s.follow_file_rename(&copy.to_string_lossy(), "moved.sc");
+        assert_eq!(s.path.as_deref(), Some("moved.sc"));
+        assert_eq!(s.doc.name, "Untitled");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

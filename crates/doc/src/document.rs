@@ -7875,6 +7875,9 @@ pub struct Document {
     /// this build couldn't read and keeps for the next save ([`crate::newer_file`]).
     #[serde(skip)]
     pub newer_file: Option<std::sync::Arc<crate::newer_file::NewerFile>>,
+    /// Source for a version 2 Partdown package, retained through edits and undo.
+    #[serde(skip)]
+    pub part_source: Option<std::sync::Arc<crate::part_source::PartSource>>,
     /// Self-declared generator metadata from container.json, kept on container saves.
     /// This is informational, not verified provenance, and is not part of document.json.
     #[serde(skip)]
@@ -8683,6 +8686,7 @@ impl Document {
             faces_renumbered: false,
             body_name_log: BodyNameLog::default(),
             newer_file: None,
+            part_source: None,
             container_generator: None,
             weld_touches: Default::default(),
             render: Default::default(),
@@ -9171,6 +9175,7 @@ impl Document {
             body_name_log: _,
             newer_file,
             container_generator,
+            part_source,
             render,
             format,
             format_pending,
@@ -9274,6 +9279,7 @@ impl Document {
             && *load_warnings == other.load_warnings
             && *newer_file == other.newer_file
             && *container_generator == other.container_generator
+            && *part_source == other.part_source
             && *format == other.format
             && *format_pending == other.format_pending
             && *certify_geometry == other.certify_geometry

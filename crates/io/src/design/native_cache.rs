@@ -1016,11 +1016,11 @@ pub(super) fn source_trusted(source: &str, in_tests: bool) -> bool {
 
 /// [`read_geometry_with`], a cache another build computed too, saying which it read.
 pub(super) fn read_geometry_any_build<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Result<(SavedModel, CacheStanding)> {
-    read_geometry(reader, document)
+    read_geometry(reader, document).map(|(model, standing, _)| (model, standing))
 }
 
 pub(super) fn read_geometry_with<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Result<SavedModel> {
-    current_only(read_geometry(reader, document))
+    current_only(read_geometry_any_build(reader, document))
 }
 
 fn current_only(read: Result<(SavedModel, CacheStanding)>) -> Result<SavedModel> {
@@ -1032,20 +1032,25 @@ fn current_only(read: Result<(SavedModel, CacheStanding)>) -> Result<SavedModel>
 
 /// The model cache and how it stands. A stale cache is decoded with every bound and check a
 /// current one has: it is the same untrusted input.
-fn read_geometry<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Result<(SavedModel, CacheStanding)> {
+fn read_geometry<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Result<(SavedModel, CacheStanding, Document)> {
     let (manifest, standing) = read_manifest(reader, document)?;
     // Validate the small parametric metadata before decoding any geometry.
     #[cfg(test)]
     VALIDATED.with(|n| n.set(n.get() + 1));
-    Document::from_json(std::str::from_utf8(document).map_err(invalid)?)?;
-    Ok((decode_geometry(reader, manifest)?, standing))
+    let doc = if reader.has_part(part_source::ROOT) {
+        reader.source_document()?
+    } else {
+        Document::from_json(std::str::from_utf8(document).map_err(invalid)?)?
+    };
+    Ok((decode_geometry(reader, manifest)?, standing, doc))
 }
 
 /// The model cache's manifest and how it stands for `document`, its bodies not read yet
 /// ([`decode_geometry`]).
 pub(super) fn read_manifest<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Result<(Value, CacheStanding)> {
     let container: Value = serde_json::from_slice(&reader.limited_part("container.json", 4096)?).map_err(invalid)?;
-    if container.get("format").and_then(Value::as_str) != Some(VERSION) {
+    let version = if reader.has_part(part_source::ROOT) { part_source::VERSION } else { VERSION };
+    if container.get("format").and_then(Value::as_str) != Some(version) {
         return Err(invalid("container version"));
     }
     let manifest: Value = serde_json::from_slice(&reader.limited_part(MANIFEST, max_manifest())?).map_err(invalid)?;
@@ -1124,8 +1129,11 @@ fn matrix_of(numbers: &[f64]) -> Result<[[f64; 4]; 4]> {
     Ok(t)
 }
 
-pub(super) fn geometry_preview(document: &[u8], model: &SavedModel) -> Result<DesignPreview> {
-    let doc = Document::from_json(std::str::from_utf8(document).map_err(invalid)?)?;
+pub(super) fn geometry_preview<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Result<DesignPreview> {
+    let (model, standing, doc) = read_geometry(reader, document)?;
+    if standing != CacheStanding::Current {
+        return Err(invalid("model cache key"));
+    }
     let world = solidcraft_doc::world_state(&doc, &*model.final_state()?)?;
     let mut preview = DesignPreview::default();
     let mut triangles = 0usize;

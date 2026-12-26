@@ -11,6 +11,10 @@ use std::sync::Arc;
 mod drawing;
 mod import_cache;
 mod native_cache;
+mod part_assembly;
+mod part_contract;
+mod part_model;
+pub mod part_source;
 mod provenance;
 mod text;
 mod thumbnail;
@@ -467,6 +471,10 @@ fn write_container(
     contents: ContainerContents<'_>,
     reuse: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
+    if let Some(source) = &doc.part_source {
+        let (writer, key) = part_source::prepare(doc, source, contents)?;
+        return finish_container(writer, &key, preview, geometry, None, budget);
+    }
     doc.render.validate().map_err(invalid)?;
     if doc.plugin_data.keys().filter(|key| solidcraft_doc::plugin_data::valid_key(key)).take(solidcraft_doc::plugin_data::MAX_FILES + 1).count()
         > solidcraft_doc::plugin_data::MAX_FILES
@@ -657,6 +665,17 @@ fn write_container(
         ContainerContents::Signed(save) => provenance::write(save, &mut writer, &metadata, &container_bytes, &doc.format, &doc.format_pending)?,
         ContainerContents::Design | ContainerContents::Recovery(None) => {}
     }
+    finish_container(writer, &metadata, preview, geometry, thumbnail, budget)
+}
+
+fn finish_container(
+    mut writer: PackageWriter,
+    metadata: &[u8],
+    preview: Option<&DesignPreview>,
+    geometry: Option<&solidcraft_doc::SavedModel>,
+    thumbnail: Option<&[u8]>,
+    budget: usize,
+) -> Result<Vec<u8>> {
     // The model cache is optional: one that does not fit the container keeps fewer states, or is
     // left out, never a failed save. Encoding it is a save's longest step: not begun once cancelled.
     if crate::safe_write::cancelled() {
@@ -665,7 +684,7 @@ fn write_container(
     native_cache::take_last_cache_refusal();
     native_cache::take_last_cache_partial();
     let cache = match geometry {
-        Some(g) => match native_cache::encode_model_with_budget(g, &metadata, writer.file_space(2, budget), writer.expanded_space(2)) {
+        Some(g) => match native_cache::encode_model_with_budget(g, metadata, writer.file_space(2, budget), writer.expanded_space(2)) {
             Ok(cache) => Some(cache),
             Err(_) if crate::safe_write::cancelled() => return Err(cancelled()),
             Err(_) => None,
@@ -680,7 +699,7 @@ fn write_container(
         writer.part(manifest_entry, &manifest, true)?;
         writer.part(payload_entry, &data, true)?;
     }
-    if let Some((manifest, data)) = preview.and_then(|p| encode_preview(p, &metadata).ok())
+    if let Some((manifest, data)) = preview.and_then(|p| encode_preview(p, metadata).ok())
         && writer.room(2, manifest.len().saturating_add(data.len()), budget)
     {
         writer.part("cache/preview.json", &manifest, false)?;
@@ -689,7 +708,7 @@ fn write_container(
         writer.part("cache/preview.bin", &data, true)?;
     }
     if let Some(png) = thumbnail {
-        thumbnail::write(&mut writer, png, &metadata)?;
+        thumbnail::write(&mut writer, png, metadata)?;
     }
     let bytes = writer.finish()?;
     Ok(bytes)
@@ -927,7 +946,7 @@ fn decode_cloud(bytes: &[u8], cloud: &mut solidcraft_doc::point_cloud::PointClou
 }
 
 /// A design container being read, within [`LIMITS`].
-struct PackageReader<R: Read + Seek>(Reader<R>);
+struct PackageReader<R: Read + Seek>(Reader<R>, Option<part_source::Opened>);
 
 impl<R: Read + Seek> std::ops::Deref for PackageReader<R> {
     type Target = Reader<R>;
@@ -958,7 +977,26 @@ fn blob_reusing(
 
 impl<R: Read + Seek> PackageReader<R> {
     fn new(source: R) -> Result<Self> {
-        Ok(Self(Reader::new(source, LIMITS)?))
+        Self::from_reader(Reader::new(source, LIMITS)?)
+    }
+
+    fn from_reader(mut reader: Reader<R>) -> Result<Self> {
+        if reader.has_part(part_source::ROOT) {
+            if reader.has_part("document.json") || reader.has_part("drawing.json") {
+                return Err(invalid("conflicting design sources in Partdown package"));
+            }
+        } else if reader.has_part("container.json") {
+            // A missing root cannot make a leftover JSON projection authoritative.
+            // Preserve the legacy reader's error and recovery paths for other headers.
+            if let Ok(bytes) = reader.limited_part("container.json", 4096)
+                && let Ok(header) = serde_json::from_slice::<Value>(&bytes)
+                && (header.get("source").and_then(Value::as_str) == Some(part_source::ROOT)
+                    || header.get("format").and_then(Value::as_str) == Some(part_source::VERSION))
+            {
+                return Err(invalid("missing document.part"));
+            }
+        }
+        Ok(Self(reader, None))
     }
 }
 
@@ -1113,7 +1151,7 @@ pub fn read_design_provenance_chain_file(path: &str) -> Option<ProvenanceChain> 
 
 fn read_preview<R: Read + Seek>(reader: &mut PackageReader<R>) -> Result<DesignPreview> {
     let container: Value = serde_json::from_slice(&reader.limited_part("container.json", 4096)?).map_err(invalid)?;
-    if !matches!(container.get("format").and_then(Value::as_str), Some(VERSION | LEGACY_VERSION)) {
+    if !matches!(container.get("format").and_then(Value::as_str), Some(VERSION | LEGACY_VERSION | part_source::VERSION)) {
         return Err(invalid("unsupported container version"));
     }
     let manifest: Value = serde_json::from_slice(&reader.limited_part("cache/preview.json", 65_536)?).map_err(invalid)?;
@@ -1122,7 +1160,7 @@ fn read_preview<R: Read + Seek>(reader: &mut PackageReader<R>) -> Result<DesignP
     {
         return Err(invalid("incompatible preview"));
     }
-    if manifest.get("document").and_then(Value::as_str) != Some(digest(&reader.document(16 << 20)?).as_str()) {
+    if manifest.get("document").and_then(Value::as_str) != Some(digest(&reader.cache_input(16 << 20)?).as_str()) {
         return Err(invalid("stale preview"));
     }
     let data = reader.limited_part("cache/preview.bin", MAX_PREVIEW_BYTES)?;
@@ -1217,7 +1255,10 @@ impl<'a> DesignContainerReader<Cursor<&'a [u8]>> {
     /// Inspect only bytes this process just wrote. Report the expanded opening limit separately so
     /// an oversized save can still inspect its cache and keep its provenance chain.
     pub fn from_written_bytes(bytes: &'a [u8]) -> Result<Self> {
-        Ok(Self { reader: PackageReader(Reader::with_open_limits(Cursor::new(bytes), WRITTEN_LIMITS, Some(LIMITS))?), other_rounds: None })
+        Ok(Self {
+            reader: PackageReader::from_reader(Reader::with_open_limits(Cursor::new(bytes), WRITTEN_LIMITS, Some(LIMITS))?)?,
+            other_rounds: None,
+        })
     }
 
     /// Whether the directory of the just-written container exceeds a part or total opening limit.
@@ -1237,8 +1278,8 @@ impl<R: Read + Seek> DesignContainerReader<R> {
         // An explicitly saved mesh avoids tessellation. Native cache is the default
         // fallback, generating a bounded provisional mesh without source imports.
         read_preview(&mut self.reader).ok().or_else(|| {
-            let document = self.reader.document(16 << 20).ok()?;
-            native_cache::geometry_preview(&document, &self.geometry()?).ok()
+            let document = self.reader.cache_input(16 << 20).ok()?;
+            native_cache::geometry_preview(&mut self.reader, &document).ok()
         })
     }
 
@@ -1279,13 +1320,13 @@ impl<R: Read + Seek> DesignContainerReader<R> {
 
     /// The saved model, when this build wrote it for exactly this document.
     pub fn geometry(&mut self) -> Option<solidcraft_doc::SavedModel> {
-        let document = self.reader.document(16 << 20).ok()?;
+        let document = self.reader.cache_input(16 << 20).ok()?;
         native_cache::read_geometry_with(&mut self.reader, &document).ok()
     }
 
     /// [`Self::geometry`], a model cache another build computed too, saying which it read.
     pub fn geometry_any_build(&mut self) -> Option<(solidcraft_doc::SavedModel, CacheStanding)> {
-        let document = self.reader.document(16 << 20).ok()?;
+        let document = self.reader.cache_input(16 << 20).ok()?;
         native_cache::read_geometry_any_build(&mut self.reader, &document).ok()
     }
 
@@ -1345,7 +1386,7 @@ impl<R: Read + Seek> DesignContainerReader<R> {
         }
         // Opening needs these same bytes for the authoritative document anyway. Point cloud
         // properties can exceed the metadata budget of a standalone preview.
-        let document = self.reader.document(max_design()).ok()?;
+        let document = self.reader.cache_input(max_design()).ok()?;
         let (manifest, standing) = native_cache::read_manifest(&mut self.reader, &document).ok()?;
         self.other_rounds = Some(native_cache::OtherRounds::of(&manifest));
         Some((manifest, standing))
@@ -1492,7 +1533,7 @@ pub fn design_content_sha256(bytes: &[u8]) -> Result<String> {
         if drawing::container_kind(&mut reader)? == FileKind::Drawing {
             return Err(invalid("this file is a SolidCraft drawing, not a design"));
         }
-        let document = reader.document(max_design())?;
+        let document = reader.cache_input(max_design())?;
         hash_container_content(&mut reader, &document)
     } else {
         hash_plain_json_content(bytes)
@@ -1554,6 +1595,11 @@ impl ComponentLinks {
 }
 
 fn read_package_component_links(reader: &mut PackageReader<impl Read + Seek>) -> Result<ComponentLinks> {
+    if reader.has_part(part_source::ROOT) {
+        // Version 2 imports always resolve within this package.
+        reader.cache_input(max_design())?;
+        return Ok(ComponentLinks { format: None, links: BTreeMap::new(), linked_bodies_left_out: false });
+    }
     reader.read_part_with("document.json", max_design(), |part, _| serde_json::from_reader(BufReader::new(part)).map_err(invalid))
 }
 
@@ -1608,8 +1654,9 @@ pub fn inspect_design_links_and_content_sha256(bytes: &[u8]) -> (Result<Vec<Stri
                 return (Err(IoError::Invalid(msg)), Err(e));
             }
         };
-        let document = reader.document(max_design()).map_err(IoError::from);
+        let document = reader.cache_input(max_design());
         let link_paths = match &document {
+            Ok(_) if reader.has_part(part_source::ROOT) => Ok(Vec::new()),
             Ok(doc) => serde_json::from_slice::<ComponentLinks>(doc).map_err(invalid).and_then(ComponentLinks::paths),
             Err(e) => Err(IoError::Invalid(e.to_string())),
         };
@@ -1641,7 +1688,16 @@ pub fn read_design_link_paths_file(path: &str, from: Option<&str>, scan_left: &m
     let mut source = open_regular_file(path)?;
     let links: ComponentLinks = if is_container_source(&mut source)? {
         let mut reader = PackageReader::new(source)?;
-        if !charge(reader.part_length("document.json")?) {
+        let length = if reader.has_part(part_source::ROOT) {
+            reader
+                .part_names()
+                .iter()
+                .filter(|n| !n.starts_with("cache/"))
+                .try_fold(0u64, |sum, n| reader.part_length(n).map(|len| sum.saturating_add(len)))?
+        } else {
+            reader.part_length("document.json")?
+        };
+        if !charge(length) {
             return Ok(None);
         }
         read_package_component_links(&mut reader)?
@@ -1843,6 +1899,9 @@ pub fn read_design_link_paths(path: &str) -> Result<Vec<String>> {
         let mut reader = PackageReader::new(source)?;
         if drawing::container_kind(&mut reader)? == FileKind::Drawing {
             return Ok(Vec::new());
+        }
+        if reader.has_part(part_source::ROOT) {
+            return read_package_component_links(&mut reader)?.paths();
         }
         // Read where the reader keeps it: the document's bytes are not copied again.
         let document = reader.document(max_design())?;
@@ -2275,6 +2334,9 @@ fn read_document<R: Read + Seek>(reader: &mut PackageReader<R>) -> Result<Docume
 fn read_document_within<R: Read + Seek>(reader: &mut PackageReader<R>, record_bodies: usize) -> Result<Document> {
     if drawing::container_kind(reader)? == FileKind::Drawing {
         return Err(IoError::Invalid(crate::design::DRAWING_NOT_A_DESIGN.into()));
+    }
+    if reader.has_part(part_source::ROOT) {
+        return reader.source_document();
     }
     let bytes = reader.document(max_design())?;
     let container: Value = serde_json::from_slice(&reader.limited_part("container.json", 4096)?).map_err(invalid)?;
@@ -6057,7 +6119,7 @@ mod tests {
 
     /// The parts of a design made a newer build's, by a container format this build does not know.
     fn mark_newer(entries: &mut BTreeMap<String, Vec<u8>>) {
-        entries.insert("container.json".into(), br#"{"format":"solidcraft-container/2"}"#.to_vec());
+        entries.insert("container.json".into(), br#"{"format":"solidcraft-container/3"}"#.to_vec());
     }
 
     /// The records of each import of a design, by feature.
@@ -6555,6 +6617,183 @@ mod tests {
             let blob = metadata["point_clouds"][0]["points_blob"].as_str().unwrap();
             assert_eq!(resaved[blob], entries[blob], "{complex}");
         }
+    }
+
+    const BASE_PART: &str = include_str!("../tests/partdown/base.part");
+    const INDEX_STRIP: &str = include_str!("../tests/partdown/strip.part");
+    const FIXTURE_ASSEMBLY: &str = include_str!("../tests/partdown/fixture.asm");
+
+    const MOUNT: &[u8] = br#"{
+          "format":"interspace/1","id":"mount","revision":"revA","unit":"mm",
+          "frame":{"origin":["0","0","0"],"x":["1","0","0"],"y":["0","1","0"]},
+          "profiles":[{"id":"pin","kind":"circular-contact","radius":"2.5","tolerance":"0.1","continuity":"none"}],
+          "permitted":[{"id":"envelope","lo":["-60","-15","0"],"hi":["60","15","6"]}],
+          "excluded":[]}"#;
+
+    fn partdown(root: &str) -> part_source::PartSource {
+        part_source::PartSource { root: root.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn partdown_container_uses_one_authority_and_refuses_unsaved_native_edits() {
+        let input = BASE_PART.replace('\n', "\r\n").replace("spacing\"", "spacing\" // Ø 48");
+        let package_source = partdown(&input);
+        let bytes = part_source::pack(&package_source).unwrap();
+        let entries = parts(&bytes);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries["document.part"], input.as_bytes());
+        assert_eq!(file_kind(&bytes).unwrap(), FileKind::Design);
+        assert!(crate::design_text(&bytes).contains(&input));
+        let mut doc = crate::read_design(&bytes).unwrap();
+        assert_eq!(doc.name, "Base plate");
+        assert_eq!(part_source::read(&write_design_container(&doc).unwrap()).unwrap(), package_source);
+        doc.set_param("span", "60 mm", None, None).unwrap();
+        let saved = write_design_container(&doc).unwrap();
+        let edited = part_source::read(&saved).unwrap();
+        assert_eq!(edited.root, input.replacen("48 mm", "60 mm", 1));
+        assert_ne!(design_content_sha256(&bytes).unwrap(), design_content_sha256(&saved).unwrap());
+        let restored = crate::read_design(&saved).unwrap();
+        assert_eq!(restored.params.iter().find(|p| p.name == "span").unwrap().expr, "60 mm");
+        doc.set_param("span", "80 mm", None, None).unwrap();
+        assert!(write_design_container(&doc).is_err());
+        doc.set_param("span", "60 mm", None, None).unwrap();
+        doc.features.pop();
+        assert!(write_design_container(&doc).is_err());
+        let old = write_design_container(&Document::new("Original")).unwrap();
+        assert!(parts(&old).contains_key("document.json"));
+        assert!(part_source::read(&old).is_err());
+        let mut both = entries;
+        both.insert("document.json".into(), parts(&old)["document.json"].clone());
+        assert!(crate::read_design(&package(&both)).is_err());
+        assert!(part_source::read(&package(&both)).is_err());
+        assert!(DesignContainerReader::from_written_bytes(&package(&both)).is_err());
+        both.remove("document.part");
+        assert!(crate::read_design(&package(&both)).is_err());
+        assert!(read_design_link_paths_bytes(&package(&both)).is_err());
+    }
+
+    #[test]
+    fn partdown_project_keeps_module_paths_virtual_and_pins_in_the_archive() {
+        let mut source = partdown(FIXTURE_ASSEMBLY);
+        assert!(part_source::pack(&source).is_err());
+        source.modules.insert("strip.part".into(), INDEX_STRIP.into());
+        let original = part_source::pack(&source).unwrap();
+        assert_eq!(part_source::read(&original).unwrap(), source);
+        assert!(read_design_link_paths_bytes(&original).unwrap().is_empty());
+        let (paths, hash) = inspect_design_links_and_content_sha256(&original);
+        assert!(paths.unwrap().is_empty());
+        assert_eq!(hash.unwrap(), design_content_sha256(&original).unwrap());
+        let contract = MOUNT;
+        let sha256 = digest(contract);
+        let blob = format!("blobs/{sha256}.interspace");
+        for name in ["lower", "upper"] {
+            source.contracts.push(part_source::ContractBinding {
+                target: format!("Index fixture.{name}"),
+                id: "mount".into(),
+                revision: "revA".into(),
+                sha256: sha256.clone(),
+                bytes: contract.to_vec(),
+            });
+        }
+        let pinned = part_source::pack(&source).unwrap();
+        assert_eq!(part_source::read(&pinned).unwrap(), source);
+        assert_ne!(design_content_sha256(&pinned).unwrap(), design_content_sha256(&original).unwrap());
+        let mut entries = parts(&pinned);
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[&blob], contract);
+        entries.get_mut(&blob).unwrap().push(b' ');
+        assert!(part_source::read(&package(&entries)).is_err());
+        source.root = source.root.replace("lower", "replaced");
+        assert!(part_source::pack(&source).is_err());
+        let mut source = partdown(FIXTURE_ASSEMBLY);
+        source.modules.insert("../strip.part".into(), INDEX_STRIP.into());
+        assert!(part_source::pack(&source).is_err());
+    }
+
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn partdown_hinge_needs_current_modules_and_contract_targets() {
+        let mut source = partdown(FIXTURE_ASSEMBLY);
+        source.modules.insert("strip.part".into(), INDEX_STRIP.into());
+        assert!(part_source::build(&source).unwrap_err().to_string().contains("checks are unsupported"));
+        source.root = FIXTURE_ASSEMBLY.replace("    check no_collisions(sweep: [])\n", "");
+        source.contracts.push(part_source::ContractBinding {
+            target: "Index fixture.lower".into(),
+            id: "mount".into(),
+            revision: "revA".into(),
+            sha256: digest(MOUNT),
+            bytes: MOUNT.to_vec(),
+        });
+        let built = part_source::build(&source).unwrap();
+        let (doc, cache) = read_design_with_model(&built).unwrap();
+        assert_eq!(doc.occurrences.len(), 2);
+        assert_eq!(doc.assembly.joints.len(), 1);
+        let saved = cache.unwrap();
+        let world = solidcraft_doc::world_state(&doc, &*saved.final_state().unwrap()).unwrap();
+        assert_eq!(world.bodies.len(), 2);
+        // The 16 mm and 18 mm pitches put the shared pivot 32 and 36 mm
+        // from the two centers. The plates meet at z=6 and overlap in plan.
+        let a = world.bodies[0].body.exact_bounds().unwrap();
+        let b = world.bodies[1].body.exact_bounds().unwrap();
+        let size =
+            [a.max.x.max(b.max.x) - a.min.x.min(b.min.x), a.max.y.max(b.max.y) - a.min.y.min(b.min.y), a.max.z.max(b.max.z) - a.min.z.min(b.min.z)];
+        for (actual, expected) in size.into_iter().zip([124., 30., 12.]) {
+            assert!((actual - expected).abs() < 1e-5, "{size:?}");
+        }
+        let volume = world.bodies.iter().map(|b| solidcraft_kernel::measure_mass(&b.body).unwrap().volume).sum::<f64>();
+        let expected = 2. * 6. * (120. * 30. - 5. * std::f64::consts::PI * 2.5_f64.powi(2));
+        assert!((volume - expected).abs() < 1e-5, "{volume}");
+        assert_eq!(part_source::read(&write_design_container(&doc).unwrap()).unwrap(), source);
+        let mut edited = doc.clone();
+        edited.assembly.joints.clear();
+        assert!(write_design_container(&edited).is_err());
+
+        let mut entries = parts(&built);
+        let mut header: Value = serde_json::from_slice(&entries["container.json"]).unwrap();
+        header["interspace"][0]["target"] = json!("Index fixture.upper");
+        entries.insert("container.json".into(), serde_json::to_vec(&header).unwrap());
+        let retargeted = package(&entries);
+        assert!(part_source::read(&retargeted).is_ok());
+        assert!(read_design_geometry(&retargeted).is_none());
+        let mut entries = parts(&built);
+        entries.insert("sources/strip.part".into(), INDEX_STRIP.replace("16 mm", "17 mm").into_bytes());
+        let changed = package(&entries);
+        assert!(crate::read_design(&changed).is_ok());
+        assert!(read_design_geometry(&changed).is_none());
+    }
+
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn partdown_cached_solid_is_disposable_and_never_wins_over_source() {
+        let source = partdown(BASE_PART);
+        let built = part_source::build(&source).unwrap();
+        let mut entries = parts(&built);
+        assert!(entries.contains_key("cache/model.json") && entries.contains_key("cache/bodies.bin"));
+        assert!(!entries.contains_key("document.json"));
+        assert_eq!(part_source::read(&built).unwrap(), source);
+        assert!(read_design_preview(&built).is_some());
+        let cached = read_design_geometry(&built).expect("current geometry");
+        let measured = |state: &solidcraft_doc::ModelState| {
+            assert_eq!(state.bodies.len(), 1);
+            solidcraft_kernel::measure_mass(&state.bodies[0].body).unwrap().volume
+        };
+        let volume = |diameter: f64| 6.0 * (90. * 40. - std::f64::consts::PI * diameter * diameter);
+        assert!((measured(&cached) - volume(5.)).abs() < 1e-5);
+        let without = part_source::pack(&source).unwrap();
+        assert!(read_design_geometry(&without).is_none());
+        assert_eq!(design_content_sha256(&built).unwrap(), design_content_sha256(&without).unwrap());
+        assert_eq!(crate::read_design(&built).unwrap(), crate::read_design(&without).unwrap());
+        let edited = BASE_PART.replace("bore = 5 mm", "bore = 6 mm");
+        entries.insert("document.part".into(), edited.into_bytes());
+        let stale = package(&entries);
+        assert!(read_design_geometry(&stale).is_none());
+        let rebuilt = part_source::build(&part_source::read(&stale).unwrap()).unwrap();
+        let current = read_design_geometry(&rebuilt).expect("replayed geometry");
+        assert!((measured(&current) - volume(6.)).abs() < 1e-5);
+        entries.insert("document.part".into(), b"partdown 3\npart".to_vec());
+        let invalid = package(&entries);
+        assert!(read_design_geometry(&invalid).is_none());
+        assert!(crate::read_design(&invalid).is_err());
     }
 
     fn parts(bytes: &[u8]) -> BTreeMap<String, Vec<u8>> {

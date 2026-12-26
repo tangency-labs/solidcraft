@@ -132,7 +132,7 @@ The header selects the reader. `partdown 3` followed by one quoted `part` or `as
 
 The supported Partdown parameters take finite dimensioned literals or a unitless `: count` or `: ratio`. An optional inclusive `in 2..8` or `in 4..20 mm` range precedes an optional quoted label. Counts must be integral. Bounds use the same suffix as the default, written once at the end. In SolidScript, unannotated parameters may also contain expressions. The unit set above omits compound units and the full Partdown physics vocabulary.
 
-This is a source reader with a bounded preview. It does not certify Partdown conformance or evaluate arbitrary CAD operations. Multiple definitions and per-member offset blocks require `solidscript 1`. The editor refuses to insert an extension into Partdown text. Native replay accepts only the documented SolidScript subset.
+The source reader provides a bounded preview. The [native adapter](README.md) uses a narrower construction plan for replay inside `.sc`. It does not certify Partdown conformance or evaluate arbitrary CAD operations. Multiple definitions and per-member offset blocks require `solidscript 1`. The editor refuses to insert an extension into Partdown text. Native replay accepts only the documented SolidScript subset.
 
 ### Assemblies
 

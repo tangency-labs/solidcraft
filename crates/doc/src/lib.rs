@@ -106,6 +106,7 @@ pub mod naming;
 pub mod occurrence_mirror;
 mod occurrence_tree;
 mod params;
+pub mod part_source;
 pub mod parting_draft;
 pub mod persistent_name;
 pub mod physical_material;

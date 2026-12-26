@@ -14,6 +14,7 @@ pub mod generator;
 mod lexer;
 pub mod links;
 mod offset;
+pub mod plan;
 pub mod rename;
 mod statements;
 mod syntax;

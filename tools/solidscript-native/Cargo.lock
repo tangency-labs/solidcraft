@@ -4318,6 +4318,7 @@ dependencies = [
  "solidcraft-kernel",
  "solidcraft-profile",
  "solidcraft-sketch",
+ "solidscript-lab",
  "sysinfo",
  "tempfile",
  "thiserror",

@@ -65,6 +65,7 @@ pub use design::inspect_design_links_and_content_sha256;
 pub use design::is_design_container;
 pub use design::large_file_text;
 pub use design::max_model_records;
+pub use design::part_source;
 pub use design::read_container_bytes;
 pub use design::read_design_file;
 pub use design::read_design_file_once;
@@ -3180,6 +3181,9 @@ pub fn write_design(doc: &Document) -> Result<Vec<u8>> {
 /// Why `doc` can't be saved as plain JSON, if it can't: it holds binary data. It depends only on
 /// the design, so a window can refuse before it starts a save.
 pub fn json_refusal(doc: &Document) -> Option<String> {
+    if doc.part_source.is_some() {
+        return Some("A Partdown design needs a .sc container to preserve source files and contract bindings".into());
+    }
     let binary = doc.binary_data();
     (!binary.is_empty()).then(|| format!("this design holds {} that {JSON_CANT_CARRY}: save it as a .{DESIGN_EXT} design", binary.join(" and ")))
 }

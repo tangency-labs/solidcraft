@@ -1,13 +1,43 @@
 ---
 name: solidscript
-description: Create and edit SolidCraft .solid files, rebuild supported parts, check measurements, and rename linked declarations using local Rust tools without MCP.
+description: Edit Partdown 3 inside a SolidCraft .sc file, pin Interspace contracts and rebuild supported parts and assemblies with local tools. Also handles standalone .solid experiments.
 ---
 
-# Edit a SolidScript design
+# Edit a SolidCraft design
 
 Work directly on UTF-8 source. Read the target, linked callers and requirements first. Preserve names, comments, units and equations. Change the driver that owns the requested dimension. If the source changes underneath you, reread it before applying the edit.
 
-## Start from the SolidCraft repository root
+## Edit Partdown inside one .sc file
+
+Run from the repository root. Every write requires a fresh output path. Keep the input until the new file has reopened successfully. A version 1 or JSON design needs its existing editor. Never convert it by changing the header.
+
+```sh
+cargo build --locked -j 1 -p solidcraft-io --no-default-features --features solidcore --bin sc-source
+src=target/debug/sc-source
+samples=docs/solidscript/examples
+work=$(mktemp -d)
+"$src" pack "$work/plate.sc" < "$samples/base.part"
+"$src" read "$work/plate.sc" > "$work/source"
+sed 's/bore = 5 mm/bore = 6 mm/' "$work/source" > "$work/proposed"
+diff -u "$work/source" "$work/proposed" || test "$?" = 1
+"$src" replace "$work/plate.sc" "$work/edited.sc" < "$work/proposed"
+"$src" build "$work/edited.sc" "$work/model.sc"
+"$src" read "$work/model.sc" > "$work/reopened"
+cmp "$work/proposed" "$work/reopened"
+```
+
+For an existing package, start with `read`. Review the diff and check the original is still current before publishing. Use the optional module name on `read` and `replace` for a linked part. An edit to a shared module affects every instance unless overridden.
+
+```sh
+"$src" pack "$work/hinge.sc" strip.part="$samples/strip.part" < "$samples/hinge.asm"
+"$src" read "$work/hinge.sc" strip.part > "$work/strip"
+"$src" pin "$work/hinge.sc" "$work/pinned.sc" 'Index hinge.lower' mount A "$samples/mount.interspace"
+"$src" build "$work/pinned.sc" "$work/assembled.sc"
+```
+
+Report packaging, native replay and interface conformance separately. `pack` checks source and links. `build` runs the [supported native subset](README.md) and writes a fresh model cache. `pin` checks contract identity and target. Fit, clearance and swept collision still require independent checks. Preserve every requirement if replay stops. Never remove one to get a passing build.
+
+## Standalone language and legacy experiments
 
 Use the pinned Rust toolchain. The source reader is small. Build the native engine only for geometry, native revisions or project commands. Keep these shell variables for the examples.
 

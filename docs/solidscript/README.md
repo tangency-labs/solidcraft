@@ -1,16 +1,24 @@
-# SolidScript
+# Partdown in SolidCraft
 
-**Draft version 1 with a standalone parser and opt-in native part replay**
+**One editable `.sc` file per design.** The opt-in [version 2 container](../design-container.md#partdown-source-packages-version-2) keeps the original Partdown 3 text in `document.part`. The root declaration selects a part or assembly. Linked sources and pinned Interspace contracts travel inside the same file. Delete the model cache and the source can still rebuild a supported design.
 
-A designer opens a rail in SolidCraft, moves a mounting pattern and saves. A coding agent changes the stock thickness in the same text file. Both edits must survive a clean checkout, with the original feature names, equations and engineering requirements intact. This is the release test for SolidScript.
+Use [the local editing guide](SKILL.md#edit-partdown-inside-one-sc-file) for commands. Start with [base.part](examples/base.part) or [hinge.asm](examples/hinge.asm) and [strip.part](examples/strip.part). These filenames are sample inputs. An agent can read, edit, rebuild and reopen a package without MCP or loose project files.
 
-SolidScript is a proposal for the editable source of a SolidCraft design. A person or agent can edit a `.solid` file directly. The same evaluator should serve desktop, web and a headless process. A project can build in a fresh process from its files and pinned dependencies. MCP can expose the same actions for remote or interactive use.
+| Operation | Coverage on this branch |
+|---|---|
+| Package and edit | The [Partdown reader](language.md#partdown-3-input) validates the supported syntax and package links independently of geometry. |
+| Rebuild a part | Centered XY rectangle, positive extrusion, optional vertical through holes, grid or plotted centers, optional indexed hole axes. A grid can remain a native pattern. |
+| Rebuild an assembly | Two instances of supported parts, literal overrides, one revolute joint on indexed hole frames and an optional matching pose. |
+| Save from the editor | Supported literal part parameters update their original tokens after the full document round-trips. Edit the source for assembly changes, regenerated stations or unsupported history changes. |
+| Keep an interface | Pin a [contract](examples/mount.interspace) to a named occurrence or frame. A pin authenticates the bytes against the stored digest. A separate evaluator must establish geometric fit. |
 
-## Edit Partdown 3 source
+The [fixture with a collision check](examples/fixture.asm) is a deliberate negative test for native replay. Packaging preserves the check. A build refuses to pass it without a checker. Version 1 and plain JSON designs retain their existing formats. There is no automatic conversion.
 
-The [reader](../../tools/solidscript/README.md) accepts a Partdown 3 subset directly. Try [base.part](examples/base.part), [strip.part](examples/strip.part) and [fixture.asm](examples/fixture.asm). Keep the original header, title, equations and unit spellings. The [language reference](language.md#editable-point-patterns) explains the preview limits.
+## Earlier SolidScript experiments
 
-In [stations.solid](examples/stations.solid), the fourth hole sits 2 mm to the right of its generated position. Change the pitch and the extra 2 mm follows the fourth hole. A change that removes that hole is rejected. This per-member override is a SolidScript extension. The new previews report local points only. They do not build geometry or change the app.
+The `.solid` examples below explore extensions and future editing behavior. They use the separate SolidScript 1 dialect. The version 2 package requires `partdown 3`.
+
+In [stations.solid](examples/stations.solid), the fourth hole sits 2 mm to the right of its generated position. Change the pitch and the extra 2 mm follows the fourth hole. A change that removes that hole is rejected. This per-member override is a SolidScript extension. The point preview reports local coordinates only.
 
 ## Run an editable part today
 

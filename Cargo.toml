@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "crates/kernel/services", "apps/*", "xtask"]
 # Third-party code kept with local fixes (vendor/), and the vendored SolidCore kernel (solidcore/);
 # neither is linted as ours. See CONTRIBUTING.md, "How the code is laid out".
-exclude = ["solidcore", "vendor"]
+exclude = ["solidcore", "vendor", "tools/solidscript"]
 
 [workspace.package]
 version = "0.70.0"

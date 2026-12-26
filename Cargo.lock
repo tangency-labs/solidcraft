@@ -7290,6 +7290,7 @@ dependencies = [
  "solidcraft-profile",
  "solidcraft-sketch",
  "solidcraft-testkit",
+ "solidscript-lab",
  "sysinfo",
  "tempfile",
  "thiserror 2.0.21",
@@ -7801,6 +7802,13 @@ dependencies = [
  "web-time",
  "wgpu",
  "winit",
+]
+
+[[package]]
+name = "solidscript-lab"
+version = "0.1.0"
+dependencies = [
+ "libm",
 ]
 
 [[package]]

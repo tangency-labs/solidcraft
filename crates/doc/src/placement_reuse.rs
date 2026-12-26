@@ -1310,6 +1310,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         weld_touches: _,
         body_name_log: _,
         newer_file: _,
+        part_source,
         render,
         format,
         format_pending,
@@ -1402,7 +1403,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         // The names of deleted features only label error messages.
         deleted_feature_names: _,
     } = a;
-    (Arc::ptr_eq(render, &b.render) || *render == b.render)
+    *part_source == b.part_source
+        && (Arc::ptr_eq(render, &b.render) || *render == b.render)
         && *format == b.format
         && *format_pending == b.format_pending
         && *name == b.name

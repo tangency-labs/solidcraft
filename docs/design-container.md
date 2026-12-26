@@ -1,4 +1,8 @@
-# Design containers, version 1
+# Design containers
+
+The default writer still creates version 1. The [opt-in version 2](#partdown-source-packages-version-2) carries editable Partdown text in the same file extension.
+
+## Version 1
 
 New designs use `.sc`; `.solidcraft` remains a supported legacy extension. Opening detects the ZIP
 local-header signature (`50 4b 03 04`) independently of the name; otherwise it uses
@@ -434,3 +438,21 @@ Desktop thumbnail reads seek within the file. The browser VFS supplies a bounded
 in-memory buffer instead; it avoids geometry reconstruction but does not provide
 range-based OPFS reads. IO checks the PNG header and hashes, while the consuming
 UI performs the full bounded PNG decode.
+
+## Partdown source packages, version 2
+
+The [source adapter](../crates/io/src/design/part_source.rs) reads and writes a ZIP with the following minimal manifest in `container.json`.
+
+```json
+{"format":"solidcraft-container/2","source":"document.part"}
+```
+
+`document.part` contains the original UTF-8 `partdown 3` text. Its declaration selects a part or assembly. Including `document.json` is an error. Logical imports resolve inside `sources/` using explicit names. No host search is allowed. The limits are 256 sources including the root, 1 MiB per file and 4 MiB total. The header has a 4096-byte limit. Legacy JSON and version 1 retain their own codecs. Signed saves and exporting a source-backed document through the plain JSON writer are unsupported.
+
+The optional `interspace` array in the header contains `target`, `id`, `revision` and `sha256` for each pin. The target combines the exact root title with a declared frame or occurrence, e.g. `Index hinge.lower`. Each unique payload lives at `blobs/<sha256>.interspace`. The reader checks the digest over the exact original bytes, basic header fields, unique requirement names, consistency of revisions and binding targets. Limits are 2 MiB per binding and 16 MiB combined. A changed target must resolve again. Changing contract bytes under an existing identity requires a new revision.
+
+[Interspace](https://github.com/tangency-labs/interspace/blob/a7afafba12f74214ec14ca0fda17eadd4ec4ff3e/SPEC.md) defines the interface independently of the construction history. A B-rep and an implicit replacement can both target the same contract. Each needs its own evidence against the requested profiles and volumes at the relevant placement. These packages carry the requirements only. The reader does not attest to author identity, full schema validity, fit or motion safety.
+
+The model cache uses the version 1 codec. Its document input is a canonical serialization of the manifest and a path-sorted map of source digests. A change to any module, source spelling, target, revision or contract digest invalidates the cache. Source editing discards old caches. The [local workflow](solidscript/SKILL.md#edit-partdown-inside-one-sc-file) can rebuild `cache/model.json` and `cache/bodies.bin` with the native evaluator.
+
+When a supported part opens, its native document retains an immutable source snapshot. On save, eligible parameter edits patch literal tokens in a copy. A fresh native projection must reproduce the edited history and retained document state. A mismatch fails the save with guidance to edit the source. Assembly saves require an unchanged projection. Edit the root or linked module to change placement or dimensions.

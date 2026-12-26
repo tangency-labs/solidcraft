@@ -1,0 +1,19 @@
+{
+  "format": "interspace/1",
+  "id": "mount",
+  "revision": "A",
+  "unit": "mm",
+  "frame": {"origin": ["0","0","0"], "x": ["1","0","0"], "y": ["0","1","0"]},
+  "profiles": [
+    {
+      "id": "seat",
+      "kind": "circular-contact",
+      "frame": {"origin": ["0","0","0"], "x": ["1","0","0"], "y": ["0","1","0"]},
+      "radius": "2.5",
+      "tolerance": "0.1",
+      "continuity": "none"
+    }
+  ],
+  "permitted": [{"id": "stock", "lo": ["-60","-15","0"], "hi": ["60","15","6"]}],
+  "excluded": []
+}

@@ -1,6 +1,6 @@
 # SolidScript source lab
 
-This standalone Rust workspace parses SolidCraft designs written in the [draft language](../../docs/solidscript/language.md). The CLI can print an outline, preview point positions or propose a source edit. Its only runtime crate dependency is the portable Rust math library `libm`. Use the separate [native tool](../solidscript-native/README.md) to build a supported part, inspect its final shape or edit its history. SolidCraft's app and document readers are unchanged.
+This standalone Rust workspace parses SolidCraft designs written in the [draft language](../../docs/solidscript/language.md). The CLI can print an outline, preview point positions or propose a source edit. Its only runtime crate dependency is the portable Rust math library `libm`. Use the separate [native tool](../solidscript-native/README.md) to build a supported part, inspect its final shape or edit its history. The [SolidCraft I/O adapter](../../crates/io/src/design/part_source.rs) uses this library for [Partdown packages](../../docs/solidscript/SKILL.md#edit-partdown-inside-one-sc-file). The native tool above remains specific to earlier SolidScript experiments.
 
 ## Try it from the repository root
 

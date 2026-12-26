@@ -72,13 +72,15 @@ For file output, keep the expected old bytes, acquire the project's write coordi
 
 ## Package transition
 
+The [version 2 prototype](../design-container.md#partdown-source-packages-version-2) implements an opt-in subset of the source package stage. It accepts linked source and Interspace pins. General migration, signing, arbitrary assets and default adoption remain open.
+
 The [existing format](../design-container.md) uses `container.json` and `document.json` plus content-addressed blobs. A legacy JSON design and a packaged file both remain readable. The [existing extensions](../book/src/guide/files.md) continue to identify SolidCraft documents.
 
 | Stage | Authority and behavior |
 |---|---|
 | Standalone | Open `.solid` as text. The new evaluator makes a transient native design. An explicit native export is a separate file. Legacy saves are unchanged. |
 | Comparison | Convert a copy into source and compare both cold builds. Keep the old document canonical in old containers. Never accept divergence silently. |
-| Source package | In a separately versioned container, require `document.solid` as root. Keep the small container manifest, imported blobs, linked source entries and optional verified caches. Old readers must detect the unsupported version. |
+| Source package | In a separately versioned container, require `document.part` as the Partdown 3 root. Keep the small container manifest, imported blobs, linked source entries and optional verified caches. Old readers must detect the unsupported version. |
 | Default | Consider a change only after corpus parity, cold replay, downgrade, recovery, versioning and release review. Unsupported models remain in the old format. |
 
 Use a new container version and declare the source root, language major, required profile versions, asset digests and encoding. Enforce total expanded size, count, recursion, duplicate path, traversal, link and digest checks before adoption. Readers never execute embedded scripts. Migrations run on copies. Preserve an unchanged original on any failed conversion. Cache misses and invalid caches trigger rebuild, never a source overwrite.

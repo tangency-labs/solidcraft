@@ -156,6 +156,17 @@ fn container_text(bytes: &[u8]) -> String {
                 continue;
             }
         };
+        if (name == super::part_source::ROOT || name.starts_with("sources/"))
+            && reader.has_part(super::part_source::ROOT)
+            && let Ok(source) = std::str::from_utf8(&part)
+        {
+            let _ = writeln!(out, "# {}", shown(name));
+            out.push_str(source);
+            if !source.ends_with('\n') {
+                out.push('\n');
+            }
+            continue;
+        }
         let json = std::str::from_utf8(&part).ok().filter(|text| serde_json::from_str::<IgnoredAny>(text).is_ok());
         match json {
             Some(text) if name == "container.json" && depth(text) <= MAX_DEPTH => {

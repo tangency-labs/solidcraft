@@ -1,7 +1,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use solidscript_lab::{edit, generator, links, parse, parse_file, rename, upgrade_legacy_ids};
+use solidscript_lab::{edit, generator, links, parse, parse_file, plan, rename, upgrade_legacy_ids};
 
 fuzz_target!(|source: &str| {
     if let Ok(clean) = upgrade_legacy_ids(source) {
@@ -12,6 +12,18 @@ fuzz_target!(|source: &str| {
     assert_eq!(parse_file(source).as_ref(), Ok(&doc));
     for node in &doc.expressions {
         assert!(!source[node.span.clone()].is_empty());
+    }
+    if let Ok(plate) = plan::plate(source) {
+        assert_eq!(plan::plate(source).as_ref(), Ok(&plate));
+        assert!(plate.size.iter().all(|n| n.is_finite() && *n > 0.));
+        if let Some(holes) = plate.holes {
+            assert!((1..=128).contains(&holes.centers.len()));
+            assert!(holes.diameter.is_finite() && holes.diameter > 0.);
+            for [x, y] in holes.centers {
+                assert!(2. * x.abs() + holes.diameter < plate.size[0]);
+                assert!(2. * y.abs() + holes.diameter < plate.size[1]);
+            }
+        }
     }
     let _ = parse(source);
     let _ = links::analyze(&[("source.solid", source)]);

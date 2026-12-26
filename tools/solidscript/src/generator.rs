@@ -70,7 +70,7 @@ impl Value {
 
 type Locals<'a> = [(&'a str, Value)];
 
-struct Evaluator<'a> {
+pub(super) struct Evaluator<'a> {
     file: &'a SourceFile,
     source: &'a str,
     // The offset limit keeps a formula bound to its definition site even
@@ -111,16 +111,39 @@ fn arithmetic(a: &Value, op: &str, b: &Value) -> Result<Value> {
 }
 
 impl<'a> Evaluator<'a> {
-    fn new(source: &'a str, file: &'a SourceFile) -> Self {
+    pub(super) fn new(source: &'a str, file: &'a SourceFile) -> Self {
         Self { source, file, bindings: HashMap::new(), remaining: MAX_WORK }
     }
-    fn bind(&mut self, item: &'a Item) {
+    pub(super) fn bind(&mut self, item: &'a Item) {
         if let Some(id) = item.values.first()
             && matches!(item.kind, Kind::Param | Kind::Let)
         {
             self.bindings.entry(&item.name).or_default().push((item.span.end, *id));
         }
     }
+    /// Use the very same bounds and units for the native replay plan and point previews.
+    pub(super) fn length(&mut self, id: ExprId) -> Result<f64> {
+        self.eval(id, &[], 0)?.length()
+    }
+
+    pub(super) fn validate_value(&mut self, id: ExprId) -> Result<()> {
+        self.eval(id, &[], 0).map(|_| ())
+    }
+
+    pub(super) fn xy_points(&mut self, id: ExprId) -> Result<Vec<[f64; 2]>> {
+        let values = self.eval(id, &[], 0)?;
+        let Value::List(items) = &values else { return Err("expected a point or list of points") };
+        let xy = |p: &Value| p.point()?.try_into().map_err(|_| "expected a two-dimensional point");
+        match items.first() {
+            Some(Value::List(_)) => {
+                self.spend(items.len())?;
+                items.iter().map(xy).collect()
+            }
+            Some(_) => Ok(vec![xy(&values)?]),
+            None => Err("empty point set"),
+        }
+    }
+
     fn bound(&self, name: &str, at: usize) -> Option<ExprId> {
         self.bindings.get(name)?.iter().rev().find(|(end, _)| *end <= at).map(|(_, id)| *id)
     }
