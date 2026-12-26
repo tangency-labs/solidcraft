@@ -1173,6 +1173,30 @@ fn edge_has_single_face(b: &Brep, e: EdgeId) -> Result<bool> {
     Ok(first.is_some())
 }
 
+/// Not upstream (tangency-labs/solidcore#3771): the tolerance of the one face made of `faces`
+/// where one of the two is a face of a blend's input (`is_input`) and the other a face the blend
+/// made that carries it on: the input face's own. The made face lies on the input face's
+/// surface, extended, or covered by it as [`edge::is_topological_without_growth`] asks. Its
+/// tolerance is the one the whole blend is fitted at, which bounds the blend's surfaces and
+/// stays on the blend's edges, this face's among them. Left on the merged face it would widen
+/// every edge of the input's face, however far from the blend, for a reader that takes an edge
+/// at its faces' tolerance. `None` for any other pair, whose merged face keeps the tolerance of
+/// the face that stays.
+///
+/// # Errors
+/// An id that is not a face of `brep`.
+pub fn continued_face_tolerance(
+    brep: &Brep,
+    [f0, f1]: [FaceId; 2],
+    is_input: impl Fn(FaceId) -> bool,
+) -> Result<Option<f64>> {
+    Ok(match (is_input(f0), is_input(f1)) {
+        (true, false) => Some(brep.face(f0)?.tolerance),
+        (false, true) => Some(brep.face(f1)?.tolerance),
+        _ => None,
+    })
+}
+
 /// Remove topological intersection edges and redundant vertices. `check_all_edges`
 /// defaults to true upstream; false checks only the intersection lists with live
 /// mates. In both modes the vertex list is the intersection list plus the deleted
@@ -1308,6 +1332,7 @@ pub fn boolean_post_process_with_notifications(
                 endpoints.push(v);
             }
         }
+        let continued = continued_face_tolerance(brep, [f0, f1], |f| kept_faces.contains(&f))?;
         // SER(DeleteEdge(pEdge, pSurfToKeep))
         match notifications.as_deref_mut() {
             Some(env) => {
@@ -1326,6 +1351,9 @@ pub fn boolean_post_process_with_notifications(
         };
         if kept_faces.contains(&f0) || kept_faces.contains(&f1) {
             kept_faces.insert(keep);
+        }
+        if let Some(tolerance) = continued {
+            crate::topology::face::p3::set_tolerance(brep, keep, tolerance, false, false)?;
         }
         // The native output starts as a default SmExtent2d and is written back
         // unconditionally, even if IsTopological left it untouched.
