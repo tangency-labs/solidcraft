@@ -52,7 +52,7 @@ pub struct MassMeasure {
     /// The body's [`Measures::measure_inertia`], where the integration that gave the volume gave
     /// it too. `None` says nothing: ask that.
     #[serde(skip)]
-    pub inertia: Option<[[f64; 3]; 3]>,
+    pub inertia: Option<Box<[[f64; 3]; 3]>>,
     /// As [`BodyMeasure::measured_by`].
     pub measured_by: &'static str,
     /// As [`BodyMeasure::notes`].

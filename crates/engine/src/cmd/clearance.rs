@@ -350,7 +350,7 @@ struct PairResult {
 impl PairResult {
     fn shares(&mut self, m: &solidcraft_kernel::MassMeasure) {
         self.overlap = Some((m.volume, m.area, m.bbox, m.centroid));
-        self.inertia = m.inertia;
+        self.inertia = m.inertia.as_deref().copied();
     }
 }
 

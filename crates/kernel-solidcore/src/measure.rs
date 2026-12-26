@@ -107,7 +107,7 @@ pub fn measure_mass(b: &Body) -> Result<MassMeasure> {
             *slot = kept;
             slot.values.ok_or_else(|| crate::KernelError::Failed("SMLib mass properties gave no values".into()))?
         };
-        (values, slot.inertia)
+        (values, slot.inertia.map(Box::new))
     };
     if let Some(cell) = &b.volume
         && let Ok(mut vslot) = cell.lock()
