@@ -772,6 +772,26 @@ fn extrude_to_next_stops_on_a_revolved_spline() {
     assert!((volume_of(&s, "Boss") - boss).abs() < 1e-6 * boss, "{} vs {boss}", volume_of(&s, "Boss"));
 }
 
+/// A narrow rectangle over the top of a ball runs down onto it (#40855): the ball lies under all of
+/// it, so the extrude holds the distance from the sketch to the ball over the rectangle, 6.551 +
+/// 15.093 - sqrt(15.093^2 - x^2 - y^2) integrated over it, 229.694696.
+#[test]
+fn extrude_to_next_stops_on_a_ball_under_the_whole_profile() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"center":[0,0,-15.093],"radius":15.093,"operation":"new","body_name":"Ball"}));
+    let (from, to) = ([-3.427_f64, 0.286], [8.757, 3.228]);
+    let along = [to[0] - from[0], to[1] - from[1]];
+    let half = 1.24 / (along[0] * along[0] + along[1] * along[1]).sqrt();
+    let corner = |p: [f64; 2], side: f64| [p[0] - side * half * along[1], p[1] + side * half * along[0]];
+    let corners = [corner(from, -1.0), corner(to, -1.0), corner(to, 1.0), corner(from, 1.0), corner(from, -1.0)];
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[0,0,6.551],"x_dir":[1,0,0],"y_dir":[0,1,0]},"name":"Rib"}));
+    run(&mut s, "sketch.line", json!({"points":corners}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Rib","to_next":true,"direction":"negative","operation":"new","body_name":"Wall"}));
+    let wall = 229.694_696_5;
+    assert!((volume_of(&s, "Wall") - wall).abs() < 1e-6 * wall, "{} against {wall}", volume_of(&s, "Wall"));
+}
+
 /// A boss from the top of the body its sketch lies on runs up to the first lid over it: the body
 /// it starts on, one behind the sketch and a lid beyond the first stop nothing. Base 20 x 20 x 10
 /// (4000), the boss 4 x 4 from z = 10 to the near lid's underside at z = 30: 4 x 4 x 20 = 320.
