@@ -152,7 +152,8 @@ fn vertical_drop_bar_left(panel_left: f32, target: Option<ObjectId>, groups: &[s
 fn vertical_marker(app: &mut SolveApp, ui: &mut egui::Ui, drag: &mut Option<Drag>) -> f32 {
     let t = Tokens::get();
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), t.space_12), Sense::drag());
-    crate::ui_kit::history_marker(ui.painter(), rect, true, crate::workspace::tab_accent(&t, &app.ui.tab));
+    // The same margin at both ends, so the line sits centred under the rows.
+    crate::ui_kit::history_marker(ui.painter(), rect.shrink2(vec2(t.space_8, 0.0)), true, crate::workspace::tab_accent(&t, &app.ui.tab));
     crate::scenario::publish_handle("timeline:rollback", rect.center());
     crate::scenario::publish_rect("history:marker", rect);
     if response.drag_started() {
@@ -668,7 +669,7 @@ fn timeline_group_name(
     // The folder's name is edited in its row as a browser row's is, however the rename began.
     let row = folder_row_id(group.id);
     crate::row_rename::adopt(app, &crate::context_menu::RenameWhat::TimelineGroup(group.id), row);
-    let label_left = rect.left() + 40.0 + offset;
+    let label_left = rect.left() + 42.0 + offset;
     let label = Rect::from_min_max(pos2(label_left, rect.top() + 1.0), pos2(rect.right() - 3.0, rect.bottom() - 1.0));
     if crate::row_rename::editor(app, ui, row, label, &format!("timeline-folder-rename:{}", group.name)).is_some() {
         return true;
@@ -680,7 +681,7 @@ fn timeline_group_name(
             pos2(label_left, rect.center().y),
             egui::Align2::LEFT_CENTER,
             &display_name,
-            egui::FontId::proportional(solidcraft_theme::Tokens::get().font_body),
+            egui::FontId::proportional(t.font_button),
             if faint { t.text.gamma_multiply(0.42) } else { t.text },
         );
     }
@@ -718,7 +719,7 @@ fn vertical_group_row(
         group: group.parent,
         indent_group: previous_visible_group.filter(|previous| Some(*previous) != group.parent),
     });
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), crate::ui_kit::TREE_ROW_HEIGHT), Sense::click_and_drag());
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), crate::ui_kit::HistoryStyle::Names.height()), Sense::click_and_drag());
     drop_zones.push((rect, group.id));
     slots.push(VerticalSlot { y: rect.bottom(), position: if open { position } else { end_position }, group: Some(group.id), indent_group: None });
     if selected || response.hovered() {
@@ -739,7 +740,8 @@ fn vertical_group_row(
     if suppressed {
         painter.multiply_opacity(0.42);
     }
-    let icon = Rect::from_center_size(pos2(rect.left() + 27.5 + offset, rect.center().y), vec2(17.0, 17.0));
+    let icon =
+        Rect::from_center_size(pos2(rect.left() + 27.5 + offset, rect.center().y), egui::Vec2::splat(crate::ui_kit::HistoryChip::names_icon()));
     let kind = crate::timeline::folder_kind_icon(app, group.id).unwrap_or("feature_group");
     icons::paint_icon(&painter, icon, kind, f32::from(t.icon.a()) / 255.0);
     if suppressed {
@@ -886,7 +888,7 @@ pub(crate) fn vertical_features(app: &mut SolveApp, ui: &mut egui::Ui, names: bo
         ui.cursor().top()
     });
     let among_features = |y: f32| features_top.is_none_or(|top| y >= top);
-    ui.spacing_mut().item_spacing.y = if names { t.space_2 } else { t.space_4 };
+    ui.spacing_mut().item_spacing.y = if names { 0.0 } else { t.space_4 };
     // The narrow icon strip has no room for nesting: it keeps the creation order.
     let under_feature = names && nests(app);
     let table = RowPlan::cached(app, ui, under_feature);
@@ -2375,7 +2377,7 @@ mod tests {
         assert!(ys.windows(2).all(|pair| pair[0] < pair[1]), "creation order: {ys:?}");
         assert!(handle_at("timeline-sketches-fold:Block").is_none());
         let row = crate::scenario::rect_of("history:feature:Block").unwrap();
-        assert_eq!(row.height(), crate::ui_kit::TREE_ROW_HEIGHT);
+        assert_eq!(row.height(), crate::ui_kit::HistoryStyle::Names.height());
     }
 
     #[test]
