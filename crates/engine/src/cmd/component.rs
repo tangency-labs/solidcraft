@@ -1229,8 +1229,10 @@ fn copy_bodies(s: &mut Session, p: &Value) -> Result<Value> {
         groups.entry((*component, Some(path.clone()))).or_default().push(source.clone());
     }
     drop(state);
-    // A body copied with the history rolled back skips the names bodies get after the marker.
-    let later = super::clipboard::later_body_names(s);
+    // A body copied with the history rolled back skips the names bodies get after the marker, and one copied
+    // while a feature is suppressed those of its bodies.
+    let mut later = super::clipboard::later_body_names(s);
+    later.extend(s.held_body_names());
     let mut scratch = s.scratch();
     let mut copies = Vec::new();
     for ((from, from_path), bodies) in groups {

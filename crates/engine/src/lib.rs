@@ -38,6 +38,7 @@ pub mod drawing_view;
 pub mod easyprint;
 mod edit_start;
 mod failure_codes;
+mod held_names;
 pub mod forms_prototype;
 pub mod frames;
 pub mod fuzz;
@@ -6339,6 +6340,7 @@ impl Session {
             }
         }
         self.kept_sketches = kept_why;
+        self.step_over_held_names(None);
         // Checked first: storing makes the document unique (a copy when the undo step shares it).
         let refreshed_before = Arc::as_ptr(&self.doc) as usize;
         let adopted = self.model.edited_sketches(&self.doc).any(|s| !kept.contains(&s.feature));
@@ -6980,6 +6982,7 @@ impl Session {
                         step.numbers = solidcraft_doc::bom::renumbered_views(&step.doc, &self.doc, &self.numbered_views);
                     }
                     if pin && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint") {
+                        self.step_over_held_names(None);
                         self.hide_split_pieces();
                         cmd::kept_body::drop_mended_errors(&mut v, &self.doc, &self.model);
                     }

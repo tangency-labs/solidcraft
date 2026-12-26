@@ -54,8 +54,10 @@ pub(super) fn paste_from_design(s: &mut Session, p: &Value) -> Result<Value> {
     // component (a body seen in another placement without that placement) where that name is
     // free here, else numbered.
     let state = s.model.state();
-    // With the history rolled back, the names bodies get after the marker are taken too.
-    let later = crate::cmd::clipboard::later_body_names(s);
+    // With the history rolled back, the names bodies get after the marker are taken too, and those of the
+    // bodies of suppressed features.
+    let mut later = crate::cmd::clipboard::later_body_names(s);
+    later.extend(s.held_body_names());
     let mut names: Vec<String> = Vec::new();
     let mut shapes = Vec::new();
     for (i, seen) in copy.bodies.iter().enumerate() {
