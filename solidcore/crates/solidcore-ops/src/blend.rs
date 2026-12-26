@@ -1130,6 +1130,13 @@ fn refused(names: Names<'_>, refusal: &BlendRefusal) -> Option<Error> {
             angle,
             largest,
         },
+        BlendRefusal::ChamferHeldOffSize {
+            edge: e,
+            percent_small,
+        } => Error::ChamferHeldOffSize {
+            edge: edge(e)?,
+            percent_small,
+        },
         BlendRefusal::LawEndsApart { .. } => Error::Unsupported(
             "a radius law that ends at another radius than it starts at, on a closed edge \
              (give both ends one radius)",
@@ -11815,7 +11822,9 @@ pub fn tangent_chain_with(
 /// edge repeated, a distance not finite, positive and at most [`MAX_SIZE`], or an angle not
 /// strictly between 0 and pi; the kernel's refusals ([`Error::Status`] for a face that is not
 /// the edge's or faces that make no wedge,
-/// [`Error::ChamferAngleTooLarge`] for an angle past the wedge's room); [`Error::TooLarge`],
+/// [`Error::ChamferAngleTooLarge`] for an angle past the wedge's room,
+/// [`Error::ChamferHeldOffSize`] for a chamfer that would come out another size than asked
+/// beside a curved face); [`Error::TooLarge`],
 /// [`Error::NoRoom`] and [`Error::NoEffect`] as for [`blend`]; those of the result contract
 /// ([`Contract::Closed`]).
 pub fn chamfer_sides(
