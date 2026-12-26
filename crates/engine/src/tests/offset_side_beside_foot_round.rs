@@ -341,3 +341,33 @@ fn moves_saved_wrong_by_0_72_1_open_as_saved_and_say_what_changed() {
         assert!(rel(volume(&mut s), rebuilt) < 1e-7, "{file}: {} for {rebuilt}", volume(&mut s));
     }
 }
+
+/// #41440: a hole cuts through the plate's other corner before the side moves. That corner's round is
+/// in two pieces, none a round between the two sides any more. The side moved without it, 1.9 to
+/// 107 mm³ off, once the boss's foot round came off for the move; 0.73.0 refused it. It is refused
+/// again. With the hole just inside the round the side moves with both corners.
+#[test]
+fn a_side_beside_a_corner_that_a_hole_cuts_through_is_refused() {
+    let boss = Boss { b: 5.77, h: 11.63, f: 1.208, x: 20.453, y: 19.777, chamfer: false };
+    let plate = Plate { l: 55.4, w: 53.7, t: 6.74, c: 8.01, bosses: &[boss] };
+    let radius: f64 = 2.0;
+    let holed = |past: f64| {
+        let mut s = plate.made();
+        let out = (plate.c - radius + past) * 0.5_f64.sqrt();
+        let (x, y) = (plate.l / 2.0 - plate.c + out, -plate.w / 2.0 + plate.c - out);
+        run(&mut s, "solid.cylinder", json!({"base": [x, y, -1], "radius": radius, "height": plate.t + 2.0, "operation": "cut", "targets": ["P"]}));
+        s
+    };
+    let side = |d: f64| json!({"body": "P", "faces": [[plate.l / 2.0, 0, plate.t / 2.0]], "distance": d});
+    for (past, d) in [(1.3, 0.5), (1.3, 0.263), (0.05, 0.5)] {
+        let mut s = holed(past);
+        let before = volume(&mut s);
+        let said = s.execute("solid.offset_face", &side(d)).unwrap_err().to_string();
+        assert!(said.contains("offset faces"), "{past} past the round, by {d}: {said}");
+        assert_eq!(volume(&mut s), before, "{past} past the round, by {d}");
+    }
+    let mut s = holed(-0.05);
+    run(&mut s, "solid.offset_face", side(0.5));
+    let (got, want) = (volume(&mut s), plate.volume(0.5) - PI * radius * radius * plate.t);
+    assert!(rel(got, want) < 1e-7, "just inside the round: {got}, want {want}");
+}
