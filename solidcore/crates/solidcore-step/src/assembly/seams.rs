@@ -235,8 +235,8 @@ fn spindle_inner_sheet(profile: &BCurve, ax: &Axis, tol: f64) -> bool {
 /// face from ring to ring, and those edges. What the loop runs between a seam's two uses is a
 /// ring, or several, and it goes on after them with the ring the seam left. A seam can be several
 /// edges end to end, with no ring where they meet, and can go on from a ring to a dead end and
-/// back, as a sphere's own does to its pole. `None` for a loop of one ring, and for one whose
-/// seams cross.
+/// back, as a sphere's own does to its pole. `None` for a loop with no such edge or of them alone,
+/// and for one whose seams cross.
 fn rings_joined(es: &[(u32, bool)]) -> Option<(Vec<Vec<(u32, bool)>>, Vec<u32>)> {
     let ways: HashSet<(u32, bool)> = es.iter().copied().collect();
     let (mut rings, mut seams) = (Vec::new(), Vec::new());
@@ -256,7 +256,7 @@ fn rings_joined(es: &[(u32, bool)]) -> Option<(Vec<Vec<(u32, bool)>>, Vec<u32>)>
     }
     rings.push(ring);
     rings.retain(|r| !r.is_empty());
-    (left.is_empty() && rings.len() > 1).then_some((rings, seams))
+    (left.is_empty() && !seams.is_empty() && !rings.is_empty()).then_some((rings, seams))
 }
 
 /// The path a slit runs out along: a loop that runs out along a chain of edges and straight back
@@ -1917,7 +1917,8 @@ impl Assembly<'_> {
     /// tube, through a new vertex, in the middle of the widest stretches of longitude and tube
     /// angle its loops keep clear of, where its torus is turned to start) as its outer bound,
     /// and its loops become its holes. A face on a sphere is completed the same way
-    /// ([`Self::complete_sphere_outside`]), and one the file bounds by a vertex loop at its pole
+    /// ([`Self::complete_sphere_outside`]), unless it has the sphere's seam already
+    /// ([`Self::turn_sphere_to_its_seam`]), and one the file bounds by a vertex loop at its pole
     /// and by holes' rims gets the sphere's seam as its outer bound
     /// ([`Self::complete_sphere_round_holes`]), as one with a slit in it does
     /// ([`Self::complete_sphere_round_slit`]). So is a face on a surface of revolution closed at both
@@ -1932,7 +1933,7 @@ impl Assembly<'_> {
         for fi in 0..self.faces.len() {
             let Some(face) = self.faces.get(fi) else { continue };
             if let BSurface::Sphere { frame, radius } = face.surface.clone() {
-                if self.complete_sphere_outside(fi, &frame, radius, &users, sides)? {
+                if !self.turn_sphere_to_its_seam(fi, &frame, radius)? && self.complete_sphere_outside(fi, &frame, radius, &users, sides)? {
                     completed += 1;
                 }
                 continue;
@@ -2718,9 +2719,13 @@ impl Assembly<'_> {
     /// seam could take, and the loop, winding round the axis at one rim and back at the other,
     /// was taken for a patch the file has the wrong way round.
     ///
-    /// Left as read where the seams are the sphere's own already: they run along its meridians,
-    /// and a ring goes round its axis, or the seams reach both its poles (#39255). Returns whether the face was completed; it keeps its loops
-    /// as they were if not.
+    /// Left as read where the seams join no two rings, or are the sphere's own already: they run
+    /// along its meridians, and a ring goes round its axis or the seams reach both its poles
+    /// (#39255). Not where a rim runs just beside a pole ([`Self::beside_a_pole`], #38757): there its
+    /// angle about the axis turns by up to half a turn within a few micrometres, which no (u, v)
+    /// curve fitted to it follows. Those seams are left out too, and the sphere is seated anew, its
+    /// pole well inside the hole. Returns whether the face was completed; it keeps its loops as they
+    /// were if not.
     fn complete_sphere_between_rings(
         &mut self,
         fi: usize,
@@ -2730,34 +2735,11 @@ impl Assembly<'_> {
         users: &HashMap<u32, Vec<(usize, bool)>>,
         sides: &HashMap<usize, bool>,
     ) -> R<bool> {
-        let (mut rings, mut seams) = (Vec::new(), Vec::new());
-        for l in loops {
-            match rings_joined(l) {
-                Some((of_loop, joined)) => {
-                    rings.extend(of_loop);
-                    seams.extend(joined);
-                }
-                None => rings.push(l.clone()),
-            }
-        }
-        if seams.is_empty() {
-            return Ok(false);
-        }
-        for ring in &rings {
-            for (&u, &(e, forward)) in ring.iter().zip(ring.iter().cycle().skip(1)) {
-                // Each edge ends where the next one starts, now that the seam between is gone.
-                if self.start((u.0, !u.1))? != self.start((e, forward))? {
-                    return Ok(false);
-                }
-            }
-        }
+        let Some((rings, seams, apart)) = self.rings_and_seams(loops)? else { return Ok(false) };
         let Some(ax) = axis(&BSurface::Sphere { frame: frame.clone(), radius }) else { return Ok(false) };
         let about = Perpendicular::new(&ax);
-        let mut own = rings.iter().any(|r| self.sweep(r, &about).is_some_and(|s| s.turns != 0)) || self.reach_both_poles(&seams, &ax)?;
-        for &e in &seams {
-            own = own && self.along_a_meridian(e, &ax)?;
-        }
-        if own {
+        let own = !apart || self.seams_are_own(&rings, &seams, &ax)?;
+        if own && !self.beside_a_pole(&rings, &about)? {
             return Ok(false);
         }
         let patches = rings.iter().map(|r| self.loop_samples(r)).collect::<R<Vec<_>>>()?;
@@ -2769,6 +2751,87 @@ impl Assembly<'_> {
         let Some(face) = self.faces.get_mut(fi) else { return Ok(false) };
         (face.loops, face.outer) = (as_read, outer);
         Ok(false)
+    }
+
+    /// The closed rings that `loops` are without the seams between and beside them, those seams
+    /// ([`rings_joined`]), and whether one joins two rings; `None` without a seam, or where a ring
+    /// is not closed without them.
+    fn rings_and_seams(&self, loops: &[Vec<(u32, bool)>]) -> R<Option<(Vec<Vec<(u32, bool)>>, Vec<u32>, bool)>> {
+        let (mut rings, mut seams, mut apart) = (Vec::new(), Vec::new(), false);
+        for l in loops {
+            match rings_joined(l) {
+                Some((of_loop, joined)) => {
+                    apart |= of_loop.len() > 1;
+                    rings.extend(of_loop);
+                    seams.extend(joined);
+                }
+                None => rings.push(l.clone()),
+            }
+        }
+        for ring in &rings {
+            for (&u, &(e, forward)) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+                // Each edge ends where the next one starts, now that the seam between is gone.
+                if self.start((u.0, !u.1))? != self.start((e, forward))? {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok((!seams.is_empty()).then_some((rings, seams, apart)))
+    }
+
+    /// Whether `seams` between `rings` are the own seam of the sphere about `ax`: they run along
+    /// its meridians, and a ring goes round it or they reach both its poles.
+    fn seams_are_own(&self, rings: &[Vec<(u32, bool)>], seams: &[u32], ax: &Axis) -> R<bool> {
+        let about = Perpendicular::new(ax);
+        let mut own = rings.iter().any(|r| self.sweep(r, &about).is_some_and(|s| s.turns != 0)) || self.reach_both_poles(seams, ax)?;
+        for &e in seams {
+            own = own && self.along_a_meridian(e, ax)?;
+        }
+        Ok(own)
+    }
+
+    /// Turn the sphere about `frame` of `radius` that face `fi` is on to its own seam (#39482):
+    /// where the seams at the face's rims run from one point to the one opposite, along a
+    /// meridian there, those are its poles, whichever way the file writes its axis (any frame
+    /// about its centre is the same surface). Taken for seams between rims alone, they were left
+    /// out, and the ball came in as the walls of its holes. Left as written where the seams are
+    /// its own already, or at one rim alone with none just beside a pole ([`Self::beside_a_pole`]),
+    /// and where a rim runs just beside a pole it would be turned to.
+    /// Returns whether it was turned.
+    fn turn_sphere_to_its_seam(&mut self, fi: usize, frame: &Frame, radius: f64) -> R<bool> {
+        let Some(loops) = self.faces.get(fi).and_then(rims) else { return Ok(false) };
+        let Some((rings, seams, apart)) = self.rings_and_seams(&loops)? else { return Ok(false) };
+        let Some(written) = axis(&BSurface::Sphere { frame: frame.clone(), radius }) else { return Ok(false) };
+        if self.seams_are_own(&rings, &seams, &written)? || !apart && !self.beside_a_pole(&rings, &Perpendicular::new(&written))? {
+            return Ok(false);
+        }
+        // The seams' ends at no rim and no other seam.
+        let (mut on_rings, mut ends) = (HashSet::new(), Vec::new());
+        for &ring_use in rings.iter().flatten() {
+            on_rings.insert(self.start(ring_use)?);
+        }
+        for &e in &seams {
+            ends.extend(self.edges.get(e as usize).ok_or("edge reference")?.vertices);
+        }
+        let free: Vec<u32> = ends.iter().copied().filter(|v| !on_rings.contains(v) && ends.iter().filter(|w| *w == v).count() == 1).collect();
+        let &[south, north] = free.as_slice() else { return Ok(false) };
+        let Some(z) = (self.vpoint(north)? - self.vpoint(south)?).normalized() else { return Ok(false) };
+        // It starts at the seam's own angle, that of its point farthest from the axis.
+        let o = Vec3::from(frame.origin);
+        let along: Vec<(u32, bool)> = seams.iter().map(|&e| (e, true)).collect();
+        let out = self.loop_samples(&along)?.into_iter().map(|p| p - o).map(|d| d - z * d.dot(z));
+        let Some(x) = out.max_by(|a, b| a.len().total_cmp(&b.len())).and_then(|d| d.normalized()) else { return Ok(false) };
+        let turned = BSurface::Sphere { frame: Frame { origin: frame.origin, x_axis: arr(x), y_axis: arr(z.cross(x)) }, radius };
+        let Some(ax) = axis(&turned) else { return Ok(false) };
+        if !self.reach_both_poles(&seams, &ax)?
+            || !self.seams_are_own(&rings, &seams, &ax)?
+            || self.beside_a_pole(&rings, &Perpendicular::new(&ax))?
+        {
+            return Ok(false);
+        }
+        let Some(face) = self.faces.get_mut(fi) else { return Ok(false) };
+        (face.surface, face.extent) = (turned, None);
+        Ok(true)
     }
 
     /// Whether `edges` have an end at each pole of `ax`: together, a seam from pole to pole.
@@ -2787,6 +2850,24 @@ impl Assembly<'_> {
             }
         }
         Ok(true)
+    }
+
+    /// Whether a rim among `rings` runs so near the axis `about` that it turns more than a quarter
+    /// turn round it over one of the [`parts`] of an edge, and none meets it: one that does is split
+    /// there ([`Self::split_at_poles`]).
+    fn beside_a_pole(&self, rings: &[Vec<(u32, bool)>], about: &Perpendicular) -> R<bool> {
+        let mut beside = false;
+        for &(e, _) in rings.iter().flatten() {
+            let edge = self.edges.get(e as usize).ok_or("edge reference")?;
+            for part in parts(edge.interval) {
+                let pieces = about.pieces(&edge.curve, part, self.tol);
+                if !pieces.iter().all(Piece::clear_of_axis) {
+                    return Ok(false);
+                }
+                beside |= pieces.iter().map(Piece::blocked).map(|[a, b]| b - a).sum::<f64>() > FRAC_PI_2;
+            }
+        }
+        Ok(beside)
     }
 
     /// Edge `e` runs along one meridian about `ax`, within the tolerance.
@@ -5213,6 +5294,11 @@ pub(crate) struct Piece {
 }
 
 impl Piece {
+    /// Its control points were found to lie clear of the axis: it comes near no pole there.
+    pub(crate) fn clear_of_axis(&self) -> bool {
+        !self.points.is_empty()
+    }
+
     /// The arc the piece blocks: its own, widened by its pad.
     pub(crate) fn blocked(&self) -> [f64; 2] {
         padded(self.arc, self.pad)
