@@ -666,6 +666,7 @@ fn room_reason(r: NoRoomReason) -> Option<RoomReason> {
         | NoRoomReason::OverflowWithConcaveBlend
         | NoRoomReason::OverflowWithRollover
         | NoRoomReason::OverflowWithGlobalMerge => R::RailLeavesFace,
+        NoRoomReason::ChamferOffsetsUnavailable => R::ChamferOffsetsUnavailable,
         NoRoomReason::FaceConsumed => R::FaceConsumed,
         NoRoomReason::BandsOverlap => R::BandsOverlap,
         NoRoomReason::BallsFold => R::BallsFold,
@@ -13200,11 +13201,30 @@ fn chamfer_sides_impl(
     contract: Contract,
     in_turn: InTurn,
 ) -> Result<()> {
-    or_with_trace_ends_closed(|| {
-        chamfer_sides_tried(
-            body, order, edges, along, distance, second, contract, in_turn,
-        )
-    })
+    let build = |body: &Body, order: Option<&crate::Order>, distance| {
+        or_with_trace_ends_closed(|| {
+            chamfer_sides_tried(
+                body, order, edges, along, distance, second, contract, in_turn,
+            )
+        })
+    };
+    match build(body, order, distance) {
+        Err(e @ Error::TooLarge { .. })
+            if in_turn == InTurn::No
+                && matches!(second, ChamferSecond::Angle(_))
+                && !estimated_sizes() =>
+        {
+            let note = crate::session::note();
+            let failed = crate::session::failed_so_far();
+            let refused = with_estimated_sizes(|| {
+                not_noting_narrow_rims(|| narrow_angle_fit(body, order, edges, distance, e, build))
+            })?;
+            crate::session::note_back(note);
+            crate::session::failure_back(failed);
+            Err(refused)
+        }
+        made => made,
+    }
 }
 
 /// [`chamfer_sides_impl`], in the try its traces end by.
@@ -13563,10 +13583,104 @@ fn chamfer_sides_once(
         made => return made,
     };
     match run(PieceLength::AnyConcave) {
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
         Err(e) => Err(larger_fit(refused, e)),
         made => made,
     }
+}
+
+/// Verify the distance as printed, on a copy, with all the same attempts as the request.
+/// Keep the original reason even if another check limits the distance on the copy.
+fn narrow_angle_fit(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    asked: f64,
+    mut refused: Error,
+    build: impl Fn(&Body, Option<&crate::Order>, f64) -> Result<()>,
+) -> Result<Error> {
+    let Error::TooLarge {
+        size,
+        kind: FitKind::Distance,
+        builds: false,
+        below,
+        ..
+    } = &mut refused
+    else {
+        return Ok(refused);
+    };
+    let copy = || match order {
+        Some(o) => body.copy_with_order(o).map(|(c, m)| (c, Some(m))),
+        None => body.copy().map(|c| (c, None)),
+    };
+    let try_size = |distance: f64| {
+        let Ok(fit) = format!("{distance:.6}").parse::<f64>() else {
+            return Err(Error::NoRoom);
+        };
+        if !size_ok(fit) || fit >= asked || reads_alike(fit, asked) {
+            return Err(Error::NoRoom);
+        }
+        let (probe, mapped) = copy()?;
+        build(&probe, mapped.as_ref(), fit)?;
+        Ok(fit)
+    };
+    let mut estimate = *size;
+    *size = 0.0;
+    *below = None;
+    for _ in 0..3 {
+        if !size_ok(estimate) {
+            break;
+        }
+        match try_size(estimate) {
+            Ok(fit) => {
+                *size = fit;
+                break;
+            }
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                return Err(e);
+            }
+            Err(Error::TooLarge {
+                size: next,
+                kind: FitKind::Distance,
+                ..
+            }) if next < estimate && !reads_alike(next, estimate) => estimate = next,
+            Err(_) => break,
+        }
+    }
+
+    // On a convex straight edge beside a cylinder, the cut can build beyond the
+    // executives' offset limit. On a concave one keep a verified section limit,
+    // but if none built, look for the last distance the executives can make.
+    if let &[index] = edges {
+        let (probe, mapped) = copy()?;
+        let search = with_body("chamfer_angle_fit", &probe, |k, b| {
+            let list = mapped
+                .as_ref()
+                .map_or_else(|| b.edge_list(), |o| o.edges.as_slice());
+            let Some(&e) = list.get(index) else {
+                return Ok(false);
+            };
+            let Some(curve) = edge::curve(b, e)? else {
+                return Ok(false);
+            };
+            Ok(solidcore::blend::run_out::beside_a_round_face(b, e)?
+                && curve.is_linear(k, edge::tolerance(b, e)?, false)?.linear
+                && (*size == 0.0 || !is_concave_edge(k, b, e)?))
+        })?;
+        if search {
+            let hint = (*size > 0.0).then_some(*size);
+            let tried = largest_that_fits(asked, hint, FIT_CANDIDATES, try_size, |e| match e {
+                Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile => {
+                    FitRefusal::Stop
+                }
+                _ => FitRefusal::Failed,
+            })?;
+            if let Some((_, fit)) = tried.found {
+                *size = size.max(fit);
+            }
+        }
+    }
+    Ok(refused)
 }
 
 /// [`chamfer_sides_impl`]'s kernel session on `body`, the pieces of `length` taken off the seams

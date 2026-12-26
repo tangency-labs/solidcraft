@@ -25,6 +25,26 @@ fn chamfer_error(s: &Session) -> Option<String> {
 }
 
 #[test]
+fn chamfer_between_upright_bars_reports_the_distance_that_fits() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 5, "height": 10, "operation": "new", "body_name": "A"}));
+    run(&mut s, "solid.cylinder", json!({"base": [5, 0, 0], "axis": [0, 0, 1], "radius": 2, "height": 10, "operation": "join"}));
+    let params = |distance: f64| json!({"edges": [[4.6, 1.9595917942265424, 5]], "distance": distance, "angle": "45 deg", "flip": true});
+    let mut fit = 0.0;
+    for distance in [4.8, 4.1, 3.0] {
+        let error = s.execute("solid.chamfer", &params(distance)).unwrap_err().to_string();
+        fit = error
+            .split_once("the largest distance that fits is ")
+            .and_then(|(_, rest)| rest.split_once(" mm"))
+            .and_then(|(n, _)| n.parse().ok())
+            .unwrap_or_else(|| panic!("{distance}: {error}"));
+        // The other face first is limited to less than 0.36 mm. This side reaches past the seam at 0.4 mm.
+        assert!(fit > 0.4 && fit < 0.431, "{error}");
+    }
+    run(&mut s, "solid.chamfer", params(fit));
+}
+
+#[test]
 fn chamfer_and_fillet_explain_how_to_blend_an_open_rim() {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XZ"}));
@@ -4255,6 +4275,125 @@ fn a_sheet_round_with_three_faces_off_saved_by_0_71_0_is_said_and_refused_when_r
     assert_eq!(rebuilt.len(), 4, "{rebuilt:?}");
     let total: f64 = rebuilt.iter().sum();
     assert!(rel(total, 1200.0 + 76.0 * PI) < 1e-6, "{total}");
+}
+
+#[test]
+fn a_ball_on_a_plate_distance_angle_chamfer_refusal_names_a_distance_that_builds() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-40, -40, -40], "length": 40, "width": 80, "height": 80, "operation": "new", "body_name": "A"}));
+    run(&mut s, "solid.sphere", json!({"center": [-3, 0, 0], "radius": 5, "operation": "join", "targets": ["A"]}));
+    let before = volume(&mut s);
+    let msg = s.execute("solid.chamfer", &json!({"edges": [[0, 2.4, 3.2]], "distance": 3, "angle": "45 deg"})).unwrap_err().to_string();
+    let named: f64 = msg
+        .split_once("the largest distance that fits is ")
+        .and_then(|(_, rest)| rest.split_once(" mm"))
+        .and_then(|(n, _)| n.parse().ok())
+        .unwrap_or_else(|| panic!("no distance named: {msg}"));
+    assert!(named > 0.3 && named < 0.4, "expected tightened fit around 0.346 mm, got {named} ({msg})");
+    assert!((volume(&mut s) - before).abs() < 1e-9);
+    run(&mut s, "solid.chamfer", json!({"edges": [[0, 2.4, 3.2]], "distance": named, "angle": "45 deg"}));
+    assert!(volume(&mut s) > before);
+}
+
+#[test]
+fn a_bar_sunk_in_a_plate_distance_angle_chamfer_refusal_names_a_distance_that_builds() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-40, -40, -20], "length": 40, "width": 80, "height": 40, "operation": "new", "body_name": "A"}));
+    run(&mut s, "solid.cylinder", json!({"base": [-3, 0, -20], "radius": 5, "height": 40, "axis": "Z", "operation": "join", "targets": ["A"]}));
+    let before = volume(&mut s);
+    let msg = s.execute("solid.chamfer", &json!({"edges": [[0, 4, 0]], "distance": 3, "angle": "30 deg", "flip": true})).unwrap_err().to_string();
+    let named: f64 = msg
+        .split_once("the largest distance that fits is ")
+        .and_then(|(_, rest)| rest.split_once(" mm"))
+        .and_then(|(n, _)| n.parse().ok())
+        .unwrap_or_else(|| panic!("no distance named: {msg}"));
+    assert!(named > 1.7 && named < 1.9, "expected tightened fit around 1.841 mm, got {named} ({msg})");
+    assert!((volume(&mut s) - before).abs() < 1e-9);
+    run(&mut s, "solid.chamfer", json!({"edges": [[0, 4, 0]], "distance": named, "angle": "30 deg", "flip": true}));
+    assert!(volume(&mut s) > before);
+}
+
+#[test]
+fn a_proud_bar_on_a_plate_distance_angle_chamfer_refusal_names_a_distance_that_builds() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-18, -9, 0], "length": 18, "width": 18, "height": 10, "operation": "new", "body_name": "A"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [1.4134405027426902, 0, 0], "axis": [0, 0, 1], "radius": 3, "height": 10, "operation": "new", "body_name": "B"}),
+    );
+    run(&mut s, "solid.combine", json!({"target": "A", "tools": ["B"], "operation": "join"}));
+    let params = |distance: f64| json!({"edges": [[0, 2.64616438363275, 5]], "distance": distance, "angle": "30 deg", "flip": true});
+    let before = volume(&mut s);
+    let error = s.execute("solid.chamfer", &params(4.528)).unwrap_err();
+    assert!(error.to_string().contains("the largest distance that fits is "), "{error}");
+    let Some(solidcraft_kernel::BlendFit::Distance(named)) = error.largest_fit() else { panic!("{error}") };
+    assert!((3.9..4.05).contains(&named), "{error}");
+    assert!((volume(&mut s) - before).abs() < 1e-9);
+    for distance in [3.9, named] {
+        run(&mut s, "solid.chamfer", params(distance));
+        assert!(volume(&mut s) > before);
+        assert!(s.model.state().body("A").unwrap().body.is_manifold_solid().unwrap());
+        run(&mut s, "edit.undo", json!({}));
+    }
+}
+
+#[test]
+fn a_lens_chamfer_with_both_feet_on_the_faces_names_the_distance_it_can_build() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 1.3655813414428233, "height": 10, "operation": "new", "body_name": "A"}),
+    );
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [3.4398397322423397, 0, 0], "axis": [0, 0, 1], "radius": 2.513131836244762, "height": 10, "operation": "intersect", "targets": ["A"]}),
+    );
+    let params = |distance: f64| json!({"edges": [[1.0729392547092702, 0.8447566251889929, 5]], "distance": distance, "angle": "15 deg"});
+    // The plane cut still works past the limit of the two offsets.
+    check_chamfer_cut_fit(&mut s, params, 0.6067422721066076, 1.2, 2.0);
+}
+
+#[test]
+fn a_cut_cylinder_chamfer_names_a_distance_that_builds_on_the_first_try() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 9.374411356637797, "height": 10, "operation": "new", "body_name": "A"}),
+    );
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [19.26731453076392, 0, 0], "axis": [0, 0, 1], "radius": 12.5, "height": 10, "operation": "new", "body_name": "B"}),
+    );
+    run(&mut s, "solid.combine", json!({"target": "A", "tools": ["B"], "operation": "cut"}));
+    let params = |distance: f64| json!({"edges": [[7.85939828374303, 5.109740394673375, 5]], "distance": distance, "angle": "20 deg", "flip": true});
+    check_chamfer_cut_fit(&mut s, params, 5.578, 10.0, 15.0);
+}
+
+fn check_chamfer_cut_fit(s: &mut Session, params: impl Fn(f64) -> serde_json::Value, original: f64, larger: f64, oversized: f64) {
+    let before = volume(s);
+    let error = s.execute("solid.chamfer", &params(oversized)).unwrap_err();
+    let msg = error.to_string();
+    assert!(msg.contains("SolidCraft can't build a chamfer of this size here"), "{msg}");
+    assert!(!msg.contains("larger than the faces") && !msg.contains("contact line leaves"), "{msg}");
+    assert!(msg.contains("the largest distance it can build is "), "{msg}");
+    let Some(solidcraft_kernel::BlendFit::Distance(named)) = error.largest_fit() else { panic!("{msg}") };
+    assert!((larger..oversized).contains(&named), "{msg}");
+    assert!((volume(s) - before).abs() < 1e-9);
+    // A refusal must include distances reachable by the cut alone. Verify the
+    // lower bound and the printed distance on the same unmodified part.
+    for distance in [original, larger, named] {
+        let reply = run(s, "solid.chamfer", params(distance));
+        assert!(reply["warning"].is_null(), "{reply}");
+        assert_eq!(chamfer_error(s), None);
+        assert!(s.model.state().body("A").unwrap().body.is_manifold_solid().unwrap());
+        assert!(volume(s) < before);
+        run(s, "edit.undo", json!({}));
+    }
 }
 
 /// A rod revolved about `axis` (in the XZ plane), `size[0]` wide at its foot and `size[1]` high, its

@@ -1099,6 +1099,15 @@ mod imp {
                         Some([x, y, z]) => format!(", at the edge at ({x:.3}, {y:.3}, {z:.3})"),
                         None => String::new(),
                     };
+                    if why == Some(solidcraft_smlib::RoomReason::ChamferOffsetsUnavailable) {
+                        use solidcraft_kernel_api::fit::{CHAMFER_BUILD_LIMIT, chamfer_distance_note};
+                        let mut message = format!("{CHAMFER_BUILD_LIMIT}{beside}");
+                        if size > 0.0 {
+                            let note = chamfer_distance_note(&message, size);
+                            message.push_str(&format!("; {note}"));
+                        }
+                        return KernelError::TooLarge(message);
+                    }
                     if let Some([x, y, z]) = face {
                         beside = format!("{beside}, limited by the face containing ({x:.3}, {y:.3}, {z:.3})");
                     }
