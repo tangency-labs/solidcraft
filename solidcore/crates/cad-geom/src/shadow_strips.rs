@@ -20,6 +20,7 @@
 
 mod seen;
 mod strips;
+mod walls;
 
 use cad_values::Vec3;
 
@@ -141,14 +142,12 @@ fn finite(v: Vec3) -> bool {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Tolerances {
     /// The angle, in radians, within which a face runs along the view.
-    #[cfg_attr(test, expect(dead_code, reason = "only walls are told apart by it"))]
     pub(super) angle: f64,
     /// How much further a face must lie to cover another.
     pub(super) height: f64,
     /// How wide an overlap must be to count.
     pub(super) overlap: f64,
     /// The parts a stretch of wall is divided into where it is tilted or round.
-    #[cfg_attr(test, expect(dead_code, reason = "only walls are divided by it"))]
     pub(super) steps: usize,
 }
 

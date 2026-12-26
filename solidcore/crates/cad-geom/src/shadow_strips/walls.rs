@@ -1,0 +1,1191 @@
+//! The area of a wall, a face that runs along the view, from which there is no way out along the
+//! view either way.
+//!
+//! The wall is walked from end to end as seen from above: by distance along a plane, by angle
+//! round a cylinder. Just off its surface, the highest face over a place and the lowest one under
+//! it bound the heights that are stuck both ways.
+
+use std::collections::BTreeSet;
+use std::f64::consts::{PI, TAU};
+
+use cad_values::Vec3;
+
+use super::seen::{Edge, Seen};
+use super::strips::{Covered, SAME_LIMIT};
+use super::{Halt, Patch, Poll, Shape, Tolerances, View, around};
+use crate::det;
+use crate::vec_geom::{EPS, Vec3Geom as _};
+
+/// How many of a blocker's outline errors off the wall it is looked up. Closer, a blocker that
+/// ends at the wall could be missed.
+const OFF: f64 = 3.0;
+
+/// A stretch of wall no longer than this is not divided.
+const SHORT: f64 = 0.05;
+
+/// Whether a face of this shape runs along `up`, within `angle` radians: a plane whose normal
+/// is square to it, or a cylinder whose axis runs along it.
+pub(super) fn is_wall(shape: &Shape, up: Vec3, angle: f64) -> bool {
+    let Some(up) = up.normalized() else {
+        return false;
+    };
+    match shape {
+        Shape::Plane { normal } => normal
+            .normalized()
+            .is_some_and(|n| n.dot(up).abs() <= angle),
+        Shape::Cylinder { axis, .. } => axis
+            .normalized()
+            .is_some_and(|a| a.cross(up).len() <= angle),
+        Shape::Box => false,
+    }
+}
+
+/// The area of `wall` that is stuck: under one of `above` and over one of `below`. `above` holds
+/// the regions of the wall's own solid that face down and all regions of other solids, `below`
+/// the same with up, and both hold every box. All of them are seen in `view`.
+///
+/// A wall that can't be read, or one with a place its outline crosses an odd number of times,
+/// comes back `open`.
+///
+/// # Errors
+///
+/// [`Halt`] when the poll says so.
+pub(super) fn stuck(
+    wall: &Patch,
+    view: &View,
+    above: &[&Seen],
+    below: &[&Seen],
+    tol: &Tolerances,
+    poll: &mut Poll<'_>,
+) -> Result<Covered, Halt> {
+    let mut out = Covered::default();
+    let Some(wall) = Wall::of(wall, view, tol) else {
+        out.open = true;
+        return Ok(out);
+    };
+    let near = wall.near(view.up, above, below, tol.height);
+    let limits = wall.limits(&near, poll)?;
+
+    // What faces that were read hold, and what any blocker holds.
+    let mut known = Tally::default();
+    let mut any = Tally::default();
+    for pair in limits.windows(2) {
+        let &[left, right] = pair else { continue };
+        let middle = 0.5 * (left + right);
+        poll.tick(count(wall.edges.len()))?;
+        let own: Vec<Edge> = wall
+            .edges
+            .iter()
+            .copied()
+            .filter(|[a, b]| (a[0] > middle) != (b[0] > middle))
+            .collect();
+        if own.is_empty() {
+            continue;
+        }
+        let mut over = Vec::new();
+        for blocker in &near {
+            let at = wall.course.beside(middle, blocker.off);
+            let seen = blocker.seen;
+            if !((seen.min[0]..=seen.max[0]).contains(&at[0])
+                && (seen.min[1]..=seen.max[1]).contains(&at[1]))
+            {
+                continue;
+            }
+            poll.tick(count(seen.edges.len()))?;
+            if seen.holds(at) {
+                over.push(*blocker);
+            }
+        }
+
+        let sloping = own
+            .iter()
+            .any(|&e| (height_at(e, right) - height_at(e, left)).abs() > SAME_LIMIT)
+            || over.iter().any(|b| !b.level);
+        let long = (right - left) * wall.course.scale() > SHORT;
+        let parts = if sloping && long { tol.steps.max(1) } else { 1 };
+        let width = (right - left) / parts as f64;
+        for part in 0..parts {
+            let from = left + width * part as f64;
+            let at = from + 0.5 * width;
+            poll.tick(count(own.len() + over.len()))?;
+            let mut heights: Vec<f64> = own.iter().map(|&e| height_at(e, at)).collect();
+            heights.sort_by(f64::total_cmp);
+            let (spans, alone) = heights.as_chunks::<2>();
+            out.open |= !alone.is_empty();
+
+            let found: Vec<Found> = over
+                .iter()
+                .map(|b| b.found(view, wall.course.beside(at, b.off)))
+                .collect();
+            let read: Vec<Found> = found.iter().copied().filter(|f| f.face.is_some()).collect();
+            let run = [from, from + width];
+            for &[low, high] in spans {
+                out.total += wall.course.scale() * width * (high - low);
+            }
+            known.add(run, spans, &read, &wall.course, tol.height);
+            any.add(run, spans, &found, &wall.course, tol.height);
+        }
+    }
+
+    for run in known.counted(&wall.course, tol.overlap) {
+        out.blocked += run.area;
+        out.by.extend(run.by);
+        if let Some((area, at, height)) = run.widest
+            && out.widest.is_none_or(|(widest, _)| area > widest)
+        {
+            out.widest = Some((area, wall.course.on_surface(at, height)));
+        }
+    }
+    let any: f64 = any
+        .counted(&wall.course, tol.overlap)
+        .iter()
+        .map(|run| run.area)
+        .sum();
+    out.unsure = (any - out.blocked).max(0.0);
+    Ok(out)
+}
+
+fn count(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// The height of an edge of the wall at a position it runs across.
+fn height_at([a, b]: Edge, at: f64) -> f64 {
+    a[1] + (b[1] - a[1]) * (at - a[0]) / (b[0] - a[0])
+}
+
+/// How a wall runs: what a position along it means.
+enum Course {
+    /// A plane. The position is the distance along `along`, and `out` is its normal, level.
+    Straight {
+        along: Vec3,
+        out: Vec3,
+        /// How far the plane lies along `out`.
+        offset: f64,
+        up: Vec3,
+        /// `along` and `out` in the picture.
+        seen: [[f64; 2]; 2],
+    },
+    /// A cylinder. The position is the angle round the axis, from the picture's x.
+    Round {
+        /// The point of the axis at height 0.
+        foot: Vec3,
+        /// The axis in the picture.
+        centre: [f64; 2],
+        radius: f64,
+        outward: f64,
+        view: View,
+    },
+}
+
+impl Course {
+    /// The point of the picture `off` the surface, out of the material, at a position.
+    fn beside(&self, at: f64, off: f64) -> [f64; 2] {
+        match *self {
+            Course::Straight {
+                offset,
+                seen: [along, out],
+                ..
+            } => {
+                let far = offset + off;
+                [along[0] * at + out[0] * far, along[1] * at + out[1] * far]
+            }
+            Course::Round {
+                centre,
+                radius,
+                outward,
+                ..
+            } => {
+                let radius = radius_off(radius, outward, off);
+                let (sin, cos) = det::sin_cos(at);
+                [centre[0] + radius * cos, centre[1] + radius * sin]
+            }
+        }
+    }
+
+    /// The point of the wall at a position and a height.
+    fn on_surface(&self, at: f64, height: f64) -> Vec3 {
+        match *self {
+            Course::Straight {
+                along,
+                out,
+                offset,
+                up,
+                ..
+            } => along * at + out * offset + up * height,
+            Course::Round {
+                foot, radius, view, ..
+            } => {
+                let (sin, cos) = det::sin_cos(at);
+                foot + (view.x * cos + view.y * sin) * radius + view.up * height
+            }
+        }
+    }
+
+    /// The length of wall to one unit of position.
+    fn scale(&self) -> f64 {
+        match *self {
+            Course::Straight { .. } => 1.0,
+            Course::Round { radius, .. } => radius,
+        }
+    }
+
+    /// Adds the positions at which the line or circle `off` the wall crosses an edge of the
+    /// picture.
+    fn crossings(&self, [a, b]: Edge, off: f64, found: &mut Vec<f64>) {
+        match *self {
+            Course::Straight {
+                offset,
+                seen: [along, out],
+                ..
+            } => {
+                let beyond = |p: [f64; 2]| p[0] * out[0] + p[1] * out[1] - (offset + off);
+                let (at_a, at_b) = (beyond(a), beyond(b));
+                if (at_a > 0.0) != (at_b > 0.0) {
+                    let t = at_a / (at_a - at_b);
+                    let x = a[0] + (b[0] - a[0]) * t;
+                    let y = a[1] + (b[1] - a[1]) * t;
+                    found.push(x * along[0] + y * along[1]);
+                }
+            }
+            Course::Round {
+                centre,
+                radius,
+                outward,
+                ..
+            } => {
+                let radius = radius_off(radius, outward, off);
+                let from = [a[0] - centre[0], a[1] - centre[1]];
+                let run = [b[0] - a[0], b[1] - a[1]];
+                // |from + t run| = radius.
+                let square = run[0] * run[0] + run[1] * run[1];
+                let half = from[0] * run[0] + from[1] * run[1];
+                let rest = from[0] * from[0] + from[1] * from[1] - radius * radius;
+                let under = half * half - square * rest;
+                if square <= 0.0 || under < 0.0 {
+                    return;
+                }
+                let root = det::sqrt(under);
+                for t in [(-half - root) / square, (-half + root) / square] {
+                    if (0.0..=1.0).contains(&t) {
+                        found.push(det::atan2(from[1] + run[1] * t, from[0] + run[0] * t));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The radius of the circle `off` a round wall of this radius; never less than half of it.
+fn radius_off(radius: f64, outward: f64, off: f64) -> f64 {
+    (radius + outward * off).max(0.5 * radius)
+}
+
+/// A wall, read.
+struct Wall {
+    course: Course,
+    /// Its outline, as `[position, height]`. Round the axis, the copies one turn to each side
+    /// are there too.
+    edges: Vec<Edge>,
+    /// The positions it lies between.
+    from: f64,
+    to: f64,
+    /// The heights it lies between.
+    low: f64,
+    high: f64,
+    /// The line error of its outline.
+    error: f64,
+}
+
+impl Wall {
+    /// `None` when the wall, the view or a tolerance can't be used.
+    fn of(patch: &Patch, view: &View, tol: &Tolerances) -> Option<Wall> {
+        let finite = view.is_finite()
+            && patch.is_finite()
+            && [tol.angle, tol.height, tol.overlap]
+                .iter()
+                .all(|t| t.is_finite());
+        let short = patch.rings.is_empty() || patch.rings.iter().any(|ring| ring.len() < 2);
+        if !finite || short || patch.error < 0.0 || !is_wall(&patch.shape, view.up, tol.angle) {
+            return None;
+        }
+        let up = view.up;
+        let see = |p: Vec3| [p.dot(view.x), p.dot(view.y)];
+        let corners = || patch.rings.iter().flatten();
+        let (low, high) = corners()
+            .map(|p| p.dot(up))
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), h| {
+                (low.min(h), high.max(h))
+            });
+        let ends = || patch.rings.iter().flat_map(|ring| around(ring));
+
+        let (course, edges, from, to) = match patch.shape {
+            Shape::Plane { normal } => {
+                let out = (normal - up * normal.dot(up)).normalized()?;
+                let along = up.cross(out);
+                let offset = corners().next()?.dot(out);
+                let edges: Vec<Edge> = ends()
+                    .map(|(a, b)| [[a.dot(along), a.dot(up)], [b.dot(along), b.dot(up)]])
+                    .collect();
+                let (from, to) = corners()
+                    .map(|p| p.dot(along))
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(from, to), s| {
+                        (from.min(s), to.max(s))
+                    });
+                let course = Course::Straight {
+                    along,
+                    out,
+                    offset,
+                    up,
+                    seen: [see(along), see(out)],
+                };
+                (course, edges, from, to)
+            }
+            Shape::Cylinder {
+                origin,
+                radius,
+                outward,
+                ..
+            } => {
+                if radius <= EPS || outward.abs() != 1.0 {
+                    return None;
+                }
+                let angle =
+                    |p: Vec3| det::atan2((p - origin).dot(view.y), (p - origin).dot(view.x));
+                let mut edges = Vec::new();
+                for (a, b) in ends() {
+                    // An edge turns the short way from its one corner to the other.
+                    let start = angle(*a);
+                    let mut turn = angle(*b) - start;
+                    if turn > PI {
+                        turn -= TAU;
+                    } else if turn <= -PI {
+                        turn += TAU;
+                    }
+                    for shift in [-TAU, 0.0, TAU] {
+                        let (s, t) = (start + shift, start + turn + shift);
+                        if s.max(t) > -PI && s.min(t) < PI {
+                            edges.push([[s, a.dot(up)], [t, b.dot(up)]]);
+                        }
+                    }
+                }
+                let course = Course::Round {
+                    foot: origin - up * origin.dot(up),
+                    centre: see(origin),
+                    radius,
+                    outward,
+                    view: *view,
+                };
+                (course, edges, -PI, PI)
+            }
+            Shape::Box => return None,
+        };
+        Some(Wall {
+            course,
+            edges,
+            from,
+            to,
+            low,
+            high,
+            error: patch.error,
+        })
+    }
+
+    /// The blockers that reach high or low enough and come close enough to matter.
+    fn near<'a>(
+        &self,
+        up: Vec3,
+        above: &[&'a Seen],
+        below: &[&'a Seen],
+        height: f64,
+    ) -> Vec<Near<'a>> {
+        let blockers = above
+            .iter()
+            .map(|&seen| (seen, true))
+            .chain(below.iter().map(|&seen| (seen, false)));
+        blockers
+            .filter_map(|(seen, above)| {
+                let reaches = if above {
+                    seen.high > self.low + height
+                } else {
+                    seen.low < self.high - height
+                };
+                let boxed = matches!(seen.shape, Shape::Box);
+                let error = if boxed { self.error } else { seen.error };
+                let off = OFF * error.max(0.0);
+                let (min, max) = self.reach(off);
+                let close = seen.min[0] <= max[0]
+                    && min[0] <= seen.max[0]
+                    && seen.min[1] <= max[1]
+                    && min[1] <= seen.max[1];
+                let level = match seen.shape {
+                    Shape::Plane { normal } => normal.cross(up).len() <= SAME_LIMIT,
+                    Shape::Cylinder { .. } => false,
+                    Shape::Box => true,
+                };
+                (reaches && close).then_some(Near {
+                    seen,
+                    up: above,
+                    off,
+                    level,
+                })
+            })
+            .collect()
+    }
+
+    /// The corners of a rectangle of the picture that holds the line or circle `off` the wall.
+    fn reach(&self, off: f64) -> ([f64; 2], [f64; 2]) {
+        let (a, b) = match self.course {
+            Course::Straight { .. } => (
+                self.course.beside(self.from, off),
+                self.course.beside(self.to, off),
+            ),
+            Course::Round {
+                centre,
+                radius,
+                outward,
+                ..
+            } => {
+                let r = radius_off(radius, outward, off);
+                (
+                    [centre[0] - r, centre[1] - r],
+                    [centre[0] + r, centre[1] + r],
+                )
+            }
+        };
+        (
+            [a[0].min(b[0]), a[1].min(b[1])],
+            [a[0].max(b[0]), a[1].max(b[1])],
+        )
+    }
+
+    /// The positions that bound the stretches: the wall's own corners, and where the line off
+    /// it crosses a blocker's outline.
+    fn limits(&self, near: &[Near<'_>], poll: &mut Poll<'_>) -> Result<Vec<f64>, Halt> {
+        let mut limits = vec![self.from, self.to];
+        limits.extend(self.edges.iter().flatten().map(|p| p[0]));
+        for blocker in near {
+            for &edge in &blocker.seen.edges {
+                poll.tick(1)?;
+                self.course.crossings(edge, blocker.off, &mut limits);
+            }
+        }
+        limits.retain(|at| (self.from..=self.to).contains(at));
+        limits.sort_by(f64::total_cmp);
+        limits.dedup_by(|a, b| (*a - *b).abs() < SAME_LIMIT);
+        Ok(limits)
+    }
+}
+
+/// A blocker that may matter to a wall.
+#[derive(Clone, Copy)]
+struct Near<'a> {
+    seen: &'a Seen,
+    /// It may block the way up; the other way if not.
+    up: bool,
+    /// How far off the wall it is looked up.
+    off: f64,
+    /// Its height is the same everywhere.
+    level: bool,
+}
+
+impl Near<'_> {
+    /// How it stands over a point of the picture that it holds.
+    fn found(&self, view: &View, at: [f64; 2]) -> Found {
+        // A box is in the way from its bottom to its top.
+        let boxed = matches!(self.seen.shape, Shape::Box);
+        let height = match (boxed, self.up) {
+            (false, _) => self.seen.height(view, at),
+            (true, true) => self.seen.high,
+            (true, false) => self.seen.low,
+        };
+        Found {
+            up: self.up,
+            height,
+            face: (!boxed).then_some(self.seen.face),
+        }
+    }
+}
+
+/// A blocker at one place along the wall.
+#[derive(Clone, Copy)]
+struct Found {
+    up: bool,
+    height: f64,
+    /// `None` for a box.
+    face: Option<usize>,
+}
+
+/// Stuck wall without a break along it.
+struct Run {
+    from: f64,
+    to: f64,
+    area: f64,
+    /// The faces that block some of it.
+    by: BTreeSet<usize>,
+    /// The largest single piece: its area, and the position and height of its middle.
+    widest: Option<(f64, f64, f64)>,
+}
+
+/// The stuck wall found so far, in runs from one end to the other.
+#[derive(Default)]
+struct Tally(Vec<Run>);
+
+impl Tally {
+    /// Adds what is stuck of one part of a stretch: of each span of wall there, what lies under
+    /// the highest blocker above and over the lowest below.
+    fn add(
+        &mut self,
+        [from, to]: [f64; 2],
+        spans: &[[f64; 2]],
+        found: &[Found],
+        course: &Course,
+        height: f64,
+    ) {
+        let heights = |up: bool| found.iter().filter(move |f| f.up == up).map(|f| f.height);
+        let up_to = heights(true).fold(f64::NEG_INFINITY, f64::max);
+        let down_to = heights(false).fold(f64::INFINITY, f64::min);
+        for &[low, high] in spans {
+            let (low, high) = (low.max(down_to), high.min(up_to));
+            if high - low <= height {
+                continue;
+            }
+            let area = course.scale() * (to - from) * (high - low);
+            if self.0.last().is_none_or(|run| from - run.to > SAME_LIMIT) {
+                self.0.push(Run {
+                    from,
+                    to,
+                    area: 0.0,
+                    by: BTreeSet::new(),
+                    widest: None,
+                });
+            }
+            let Some(run) = self.0.last_mut() else {
+                continue;
+            };
+            run.to = to;
+            run.area += area;
+            let blocks = |f: &&Found| {
+                if f.up {
+                    f.height - low > height
+                } else {
+                    high - f.height > height
+                }
+            };
+            run.by
+                .extend(found.iter().filter(blocks).filter_map(|f| f.face));
+            if run.widest.is_none_or(|(widest, ..)| area > widest) {
+                run.widest = Some((area, 0.5 * (from + to), 0.5 * (low + high)));
+            }
+        }
+    }
+
+    /// The runs longer along the wall than `overlap`. Round a whole turn, the last one goes on
+    /// into the first.
+    fn counted(mut self, course: &Course, overlap: f64) -> Vec<Run> {
+        let mut wrapped = 0.0;
+        if matches!(course, Course::Round { .. })
+            && let [first, .., last] = self.0.as_slice()
+            && first.from + PI <= SAME_LIMIT
+            && PI - last.to <= SAME_LIMIT
+            && let Some(last) = self.0.pop()
+            && let Some(first) = self.0.first_mut()
+        {
+            wrapped = last.to - last.from;
+            first.area += last.area;
+            first.by.extend(last.by);
+            if let Some(piece) = last.widest
+                && first.widest.is_none_or(|(widest, ..)| piece.0 > widest)
+            {
+                first.widest = Some(piece);
+            }
+        }
+        let mut first = true;
+        self.0.retain(|run| {
+            let joined = if std::mem::take(&mut first) {
+                wrapped
+            } else {
+                0.0
+            };
+            course.scale() * (run.to - run.from + joined) > overlap
+        });
+        self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::f64::consts::{PI, TAU};
+
+    use cad_values::Vec3;
+
+    use super::super::seen::Seen;
+    use super::super::strips::Covered;
+    use super::super::strips::tests::{
+        SAG, arc, arc_within, cylinder, flat, near, rect, tolerances, v,
+    };
+    use super::super::{Halt, Patch, Poll, Shape, Tolerances, View};
+    use super::{is_wall, stuck};
+    use crate::det;
+    use crate::vec_geom::Vec3Geom as _;
+
+    /// A patch as a caller gives it, its outline no surer than [`SAG`].
+    fn read(patch: Patch) -> Patch {
+        Patch {
+            error: SAG,
+            ..patch
+        }
+    }
+
+    /// The wall x = 10 with these corners as (y, z), the material at smaller x.
+    fn wall(corners: &[(f64, f64)]) -> Patch {
+        let corners: Vec<Vec3> = corners.iter().map(|&(y, z)| v(10.0, y, z)).collect();
+        read(flat(v(1.0, 0.0, 0.0), &corners))
+    }
+
+    /// A rectangle of the wall x = 10.
+    fn upright_wall(y0: f64, y1: f64, z0: f64, z1: f64) -> Patch {
+        wall(&[(y0, z0), (y1, z0), (y1, z1), (y0, z1)])
+    }
+
+    /// A level face in front of that wall, over x 10 to 40.
+    fn shelf(face: usize, z: f64, y0: f64, y1: f64, up: bool) -> Patch {
+        read(Patch {
+            face,
+            ..rect(z, 10.0, 40.0, y0, y1, up)
+        })
+    }
+
+    fn boxed(patch: Patch) -> Patch {
+        Patch {
+            shape: Shape::Box,
+            ..patch
+        }
+    }
+
+    /// The blockers above and below, chosen as a caller does: of the wall's own solid what
+    /// faces down and what faces up, of other solids and of boxes everything in both.
+    fn around(wall: &Patch, patches: &[Patch], view: &View) -> (Vec<Seen>, Vec<Seen>) {
+        let (mut above, mut below) = (Vec::new(), Vec::new());
+        for patch in patches {
+            for side in [1.0, -1.0] {
+                let both = patch.solid != wall.solid || matches!(patch.shape, Shape::Box);
+                let seen = || Seen::new(patch, view, side).unwrap();
+                if both || side < 0.0 {
+                    above.extend(seen());
+                }
+                if both || side > 0.0 {
+                    below.extend(seen());
+                }
+            }
+        }
+        (above, below)
+    }
+
+    fn poll_stuck(
+        wall: &Patch,
+        patches: &[Patch],
+        view: &View,
+        tol: &Tolerances,
+        poll: &mut Poll<'_>,
+    ) -> Result<Covered, Halt> {
+        let (above, below) = around(wall, patches, view);
+        let above: Vec<&Seen> = above.iter().collect();
+        let below: Vec<&Seen> = below.iter().collect();
+        stuck(wall, view, &above, &below, tol, poll)
+    }
+
+    fn with(wall: &Patch, patches: &[Patch], view: &View, tol: &Tolerances) -> Covered {
+        let stopped = || false;
+        let mut poll = Poll::new(&stopped, None);
+        poll_stuck(wall, patches, view, tol, &mut poll).unwrap()
+    }
+
+    fn measure(wall: &Patch, patches: &[Patch]) -> Covered {
+        with(wall, patches, &upright(), &tolerances())
+    }
+
+    fn upright() -> View {
+        View::along(v(0.0, 0.0, 1.0)).unwrap()
+    }
+
+    /// The view down Z with the angle of a round wall measured from X, so that it turns over
+    /// at 180°.
+    fn square_on() -> View {
+        View {
+            up: v(0.0, 0.0, 1.0),
+            x: v(1.0, 0.0, 0.0),
+            y: v(0.0, 1.0, 0.0),
+        }
+    }
+
+    /// A full circle about the Z axis, no further than `within` from it.
+    fn circle(radius: f64, z: f64, within: f64) -> Vec<Vec3> {
+        let (x, y) = (v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0));
+        arc_within(within, v(0.0, 0.0, z), radius, x, y, 0.0, TAU)
+    }
+
+    /// A round wall about the Z axis.
+    fn round(radius: f64, outward: f64, rings: Vec<Vec<Vec3>>) -> Patch {
+        cylinder(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), radius, outward, rings)
+    }
+
+    fn disc(face: usize, radius: f64, z: f64, up: bool, within: f64) -> Patch {
+        let normal = v(0.0, 0.0, if up { 1.0 } else { -1.0 });
+        Patch {
+            face,
+            error: within,
+            ..flat(normal, &circle(radius, z, within))
+        }
+    }
+
+    #[test]
+    fn a_wall_under_a_roof_and_over_a_floor_is_stuck() {
+        let wall = upright_wall(0.0, 30.0, 10.0, 20.0);
+        let patches = [
+            shelf(1, 20.0, 0.0, 30.0, false),
+            shelf(2, 10.0, 0.0, 30.0, true),
+        ];
+        let got = measure(&wall, &patches);
+        // 30 × 10, all of it.
+        near(got.total, 300.0, 1e-6);
+        near(got.blocked, 300.0, 1e-6);
+        near(got.unsure, 0.0, 0.0);
+        assert_eq!(got.by, BTreeSet::from([1, 2]));
+        assert!(!got.open);
+    }
+
+    #[test]
+    fn a_wall_open_above_is_free() {
+        let wall = upright_wall(0.0, 30.0, 10.0, 20.0);
+        let got = measure(&wall, &[shelf(2, 10.0, 0.0, 30.0, true)]);
+        near(got.total, 300.0, 1e-6);
+        near(got.blocked, 0.0, 0.0);
+        assert!(got.by.is_empty() && got.widest.is_none() && !got.open);
+    }
+
+    #[test]
+    fn only_the_strip_under_a_lug_is_stuck() {
+        let wall = upright_wall(0.0, 30.0, 10.0, 20.0);
+        let patches = [
+            shelf(7, 20.0, 5.0, 5.5, false),
+            shelf(3, 10.0, 0.0, 30.0, true),
+        ];
+        let got = measure(&wall, &patches);
+        // 0.5 × 10, its middle at y 5.25, half way up.
+        near(got.blocked, 5.0, 1e-6);
+        assert_eq!(got.by, BTreeSet::from([3, 7]));
+        let (area, at) = got.widest.unwrap();
+        near(area, 5.0, 1e-6);
+        assert!(at.dist(v(10.0, 5.25, 15.0)) < 1e-9, "{at:?}");
+    }
+
+    #[test]
+    fn a_closed_round_cavity_wall_is_stuck_at_coarse_outlines() {
+        for within in [1e-3, 1e-2] {
+            // One loop: round the floor, up the seam, back round the top and down again.
+            let mut ring = circle(12.0, 0.0, within);
+            ring.extend(circle(12.0, 30.0, within).into_iter().rev());
+            let wall = Patch {
+                error: within,
+                ..round(12.0, -1.0, vec![ring])
+            };
+            let patches = [
+                disc(1, 12.0, 0.0, true, within),
+                disc(2, 12.0, 30.0, false, within),
+            ];
+            let got = measure(&wall, &patches);
+            // 2π × 12 × 30.
+            near(got.total, 2261.947, 0.5);
+            near(got.blocked, 2261.947, 0.5);
+            assert!(!got.open);
+        }
+    }
+
+    #[test]
+    fn a_wall_partly_under_a_slanted_roof() {
+        let wall = upright_wall(0.0, 10.0, 0.0, 10.0);
+        // It rises 10 over y 0 to 10, from `low`.
+        let scene = |low: f64| {
+            let roof = read(flat(
+                v(0.0, 1.0, -1.0),
+                &[
+                    v(10.0, 0.0, low),
+                    v(40.0, 0.0, low),
+                    v(40.0, 10.0, low + 10.0),
+                    v(10.0, 10.0, low + 10.0),
+                ],
+            ));
+            [roof, shelf(2, 0.0, 0.0, 10.0, true)]
+        };
+        let stepped = |low: f64, steps: usize| {
+            let tol = Tolerances {
+                steps,
+                ..tolerances()
+            };
+            with(&wall, &scene(low), &upright(), &tol).blocked
+        };
+        // The height 5 + y up to y = 5, then 10: 37.5 + 50.
+        near(stepped(5.0, 16), 87.5, 0.1);
+        // 4 + y up to y = 6, then 10: 42 + 40.
+        near(stepped(4.0, 4), 82.0, 1.0);
+        // One part, read at y = 5 where the roof is at 10: all 10 × 10. None is taken as one.
+        near(stepped(5.0, 1), 100.0, 1e-6);
+        near(stepped(5.0, 0), 100.0, 1e-6);
+    }
+
+    #[test]
+    fn a_three_cornered_wall_keeps_its_shape() {
+        let wall = wall(&[(0.0, 0.0), (10.0, 0.0), (0.0, 10.0)]);
+        let patches = [
+            shelf(1, 6.0, 0.0, 5.0, false),
+            shelf(2, 0.0, 0.0, 10.0, true),
+        ];
+        let got = measure(&wall, &patches);
+        near(got.total, 50.0, 1e-6);
+        // 6 up to y = 4, then 10 - y up to y = 5: 24 + 5.5.
+        near(got.blocked, 29.5, 0.05);
+    }
+
+    #[test]
+    fn a_window_in_a_wall_is_not_wall() {
+        let mut wall = upright_wall(0.0, 10.0, 0.0, 10.0);
+        let window = upright_wall(3.0, 7.0, 3.0, 7.0).rings;
+        wall.rings.extend(window);
+        let patches = [
+            shelf(1, 10.0, 0.0, 10.0, false),
+            shelf(2, 0.0, 0.0, 10.0, true),
+        ];
+        let got = measure(&wall, &patches);
+        // 100 less 16.
+        near(got.total, 84.0, 1e-6);
+        near(got.blocked, 84.0, 1e-6);
+    }
+
+    #[test]
+    fn a_box_beside_a_wall_is_unsure_from_end_to_end() {
+        let wall = upright_wall(0.0, 10.0, 0.0, 10.0);
+        let corners = |z: f64| {
+            [
+                v(10.0, 0.0, z),
+                v(20.0, 0.0, z),
+                v(20.0, 10.0, z),
+                v(10.0, 10.0, z),
+            ]
+            .to_vec()
+        };
+        let beside = read(Patch {
+            shape: Shape::Box,
+            rings: vec![corners(4.0), corners(6.0)],
+            ..shelf(9, 4.0, 0.0, 10.0, true)
+        });
+        // Stuck inside the box's own height, 2 × 10.
+        let got = measure(&wall, std::slice::from_ref(&beside));
+        near(got.unsure, 20.0, 1e-6);
+        near(got.blocked, 0.0, 0.0);
+        // With a floor, from the floor to the box's top, 6 × 10.
+        let got = measure(&wall, &[beside, shelf(2, 0.0, 0.0, 10.0, true)]);
+        near(got.unsure, 60.0, 1e-6);
+        near(got.blocked, 0.0, 0.0);
+        assert!(got.by.is_empty() && got.widest.is_none());
+    }
+
+    #[test]
+    fn a_wall_pressed_against_another_solid_is_stuck() {
+        let wall = upright_wall(0.0, 10.0, 0.0, 10.0);
+        let other = |face: usize, z: f64, up: bool| {
+            read(Patch {
+                face,
+                solid: 1,
+                ..rect(z, 10.0, 20.0, 0.0, 10.0, up)
+            })
+        };
+        let got = measure(&wall, &[other(1, 0.0, false), other(2, 10.0, true)]);
+        near(got.blocked, 100.0, 1e-6);
+        assert_eq!(got.by, BTreeSet::from([1, 2]));
+    }
+
+    #[test]
+    fn a_box_over_a_wall_is_unsure() {
+        let wall = upright_wall(0.0, 30.0, 10.0, 20.0);
+        let mut over = boxed(shelf(1, 20.0, 0.0, 30.0, false));
+        let top = shelf(1, 25.0, 0.0, 30.0, false).rings;
+        over.rings.extend(top);
+        let floor = shelf(2, 10.0, 0.0, 30.0, true);
+        let got = measure(&wall, &[over.clone(), floor]);
+        near(got.blocked, 0.0, 0.0);
+        near(got.unsure, 300.0, 1e-6);
+        // Without the floor the way down is open.
+        let got = measure(&wall, &[over]);
+        near(got.blocked, 0.0, 0.0);
+        near(got.unsure, 0.0, 0.0);
+    }
+
+    #[test]
+    fn a_wall_is_told_by_the_angle() {
+        let up = v(0.0, 0.0, 1.0);
+        for (lean, wanted) in [(0.0, true), (0.5e-6, true), (-0.5e-6, true), (2e-6, false)] {
+            let (sin, cos) = det::sin_cos(lean);
+            let plane = Shape::Plane {
+                normal: v(cos, 0.0, sin) * 3.0,
+            };
+            assert_eq!(is_wall(&plane, up * 2.0, 1e-6), wanted, "plane {lean}");
+            for along in [1.0, -1.0] {
+                let round = Shape::Cylinder {
+                    origin: v(0.0, 0.0, 0.0),
+                    axis: v(sin, 0.0, cos) * along,
+                    radius: 4.0,
+                    outward: 1.0,
+                };
+                assert_eq!(is_wall(&round, up, 1e-6), wanted, "cylinder {lean}");
+            }
+        }
+        assert!(!is_wall(&Shape::Box, up, 1e-6));
+    }
+
+    #[test]
+    fn a_round_wall_over_the_turn_of_the_angle_is_whole() {
+        // 150° to 210°: across the angle ±π.
+        let (x, y) = (v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0));
+        let (from, to) = (PI - PI / 6.0, PI + PI / 6.0);
+        let mut ring = arc(v(0.0, 0.0, 0.0), 10.0, x, y, from, to);
+        ring.extend(arc(v(0.0, 0.0, 10.0), 10.0, x, y, to, from));
+        let wall = round(10.0, -1.0, vec![ring]);
+        let patches = [
+            disc(1, 10.0, 0.0, true, SAG),
+            disc(2, 10.0, 10.0, false, SAG),
+        ];
+        let got = with(&wall, &patches, &square_on(), &tolerances());
+        // 10 × π/3 × 10.
+        near(got.total, 104.7198, 1e-4);
+        near(got.blocked, 104.7198, 1e-4);
+        let (_, at) = got.widest.unwrap();
+        near(at.x * at.x + at.y * at.y, 100.0, 1e-9);
+        near(at.z, 5.0, 1e-9);
+        assert!(at.x < -8.6, "{at:?}");
+    }
+
+    #[test]
+    fn a_narrow_blocker_across_the_turn_of_the_angle_counts_whole() {
+        let wall = round(
+            10.0,
+            -1.0,
+            vec![circle(10.0, 0.0, SAG), circle(10.0, 10.0, SAG)],
+        );
+        // 0.003 wide about the angle ±π: each half alone is under `overlap`.
+        let lid = read(rect(10.0, -12.0, -8.0, -0.0015, 0.0015, false));
+        let patches = [disc(1, 10.0, 0.0, true, SAG), lid];
+        let got = with(&wall, &patches, &square_on(), &tolerances());
+        // Looked up at the radius 9.997, measured at 10, 10 high.
+        near(got.blocked, 2.0 * det::asin(0.0015 / 9.997) * 100.0, 1e-6);
+    }
+
+    #[test]
+    fn a_hole_outlined_by_two_circles_has_no_seam_to_need() {
+        let rings = vec![circle(12.0, 0.0, SAG), circle(12.0, 30.0, SAG)];
+        let patches = [
+            disc(1, 12.0, 0.0, true, SAG),
+            disc(2, 12.0, 30.0, false, SAG),
+        ];
+        let got = measure(&round(12.0, -1.0, rings), &patches);
+        near(got.total, 2261.947, 1e-3);
+        near(got.blocked, 2261.947, 1e-3);
+        assert!(!got.open);
+    }
+
+    #[test]
+    fn a_post_looks_outward() {
+        let rings = vec![circle(5.0, 0.0, SAG), circle(5.0, 10.0, SAG)];
+        let post = round(5.0, 1.0, rings);
+        let floor = read(rect(0.0, -20.0, 20.0, -20.0, 20.0, true));
+        let roof = |x0: f64| read(rect(10.0, x0, 20.0, -20.0, 20.0, false));
+        // 2π × 5 × 10.
+        near(
+            measure(&post, &[floor.clone(), roof(-20.0)]).blocked,
+            314.159,
+            1e-3,
+        );
+        // The roof over x > 0 only: from -π/2 to π/2, half of it.
+        near(
+            measure(&post, &[floor.clone(), roof(0.0)]).blocked,
+            157.080,
+            1e-3,
+        );
+        // A cap no wider than the post is not in its way.
+        let cap = disc(1, 5.0, 10.0, false, SAG);
+        near(measure(&post, &[floor, cap]).blocked, 0.0, 0.0);
+    }
+
+    #[test]
+    fn a_view_along_another_direction_measures_the_same() {
+        // The strip under a lug, and a cavity, with x, y and z moved on to y, z and x.
+        let turn = |p: Vec3| v(p.z, p.x, p.y);
+        let turned = |mut patch: Patch| {
+            for p in patch.rings.iter_mut().flatten() {
+                *p = turn(*p);
+            }
+            match &mut patch.shape {
+                Shape::Plane { normal } => *normal = turn(*normal),
+                Shape::Cylinder { origin, axis, .. } => {
+                    (*origin, *axis) = (turn(*origin), turn(*axis));
+                }
+                Shape::Box => {}
+            }
+            patch
+        };
+        let view = View::along(v(1.0, 0.0, 0.0)).unwrap();
+        let wall = turned(upright_wall(0.0, 30.0, 10.0, 20.0));
+        let patches = [
+            turned(shelf(7, 20.0, 5.0, 5.5, false)),
+            turned(shelf(3, 10.0, 0.0, 30.0, true)),
+        ];
+        let got = with(&wall, &patches, &view, &tolerances());
+        near(got.total, 300.0, 1e-6);
+        near(got.blocked, 5.0, 1e-6);
+        let (_, at) = got.widest.unwrap();
+        assert!(at.dist(turn(v(10.0, 5.25, 15.0))) < 1e-9, "{at:?}");
+
+        let rings = vec![circle(12.0, 0.0, SAG), circle(12.0, 30.0, SAG)];
+        let wall = turned(round(12.0, -1.0, rings));
+        let patches = [
+            turned(disc(1, 12.0, 0.0, true, SAG)),
+            turned(disc(2, 12.0, 30.0, false, SAG)),
+        ];
+        let got = with(&wall, &patches, &view, &tolerances());
+        near(got.blocked, 2261.947, 1e-3);
+    }
+
+    #[test]
+    fn narrow_blockers_side_by_side_along_a_wall_count_together() {
+        let wall = upright_wall(0.0, 10.0, 0.0, 10.0);
+        let wide = 0.0015;
+        for in_boxes in [false, true] {
+            let lid = |face: usize, from: f64, to: f64| {
+                let lid = shelf(face, 10.0, from, to, false);
+                if in_boxes { boxed(lid) } else { lid }
+            };
+            let mut patches: Vec<Patch> = (0..1000)
+                .map(|i| {
+                    let from = f64::from(i) * wide;
+                    lid(i as usize, from, from + wide)
+                })
+                .collect();
+            // Alone and 0.001 wide: too narrow to count.
+            patches.push(lid(5000, 8.0, 8.001));
+            patches.push(shelf(6000, 0.0, 0.0, 10.0, true));
+            let got = measure(&wall, &patches);
+            // 1.5 × 10.
+            if in_boxes {
+                near(got.unsure, 15.0, 1e-6);
+                near(got.blocked, 0.0, 0.0);
+                assert!(got.by.is_empty());
+            } else {
+                near(got.blocked, 15.0, 1e-6);
+                near(got.unsure, 0.0, 1e-6);
+                assert_eq!(got.by, (0..1000).chain([6000]).collect());
+            }
+        }
+    }
+
+    #[test]
+    fn a_wall_that_cannot_be_read_is_told() {
+        let good = upright_wall(0.0, 10.0, 0.0, 10.0);
+        let patches = [
+            shelf(1, 10.0, 0.0, 10.0, false),
+            shelf(2, 0.0, 0.0, 10.0, true),
+        ];
+        assert!(!measure(&good, &patches).open);
+
+        let ringed = |rings: Vec<Vec<Vec3>>| Patch {
+            rings,
+            ..good.clone()
+        };
+        let shaped = |shape: Shape| Patch {
+            shape,
+            ..good.clone()
+        };
+        let mut endless = good.clone();
+        endless.rings[0][1].z = f64::NAN;
+        let tube = |axis: Vec3, radius: f64, outward: f64| {
+            shaped(Shape::Cylinder {
+                origin: v(0.0, 0.0, 0.0),
+                axis,
+                radius,
+                outward,
+            })
+        };
+        let z = v(0.0, 0.0, 1.0);
+        let flat_along = |normal: Vec3| shaped(Shape::Plane { normal });
+        let bad = [
+            ("no loop", ringed(Vec::new())),
+            ("one corner", ringed(vec![vec![v(10.0, 0.0, 0.0)]])),
+            ("a corner", endless),
+            ("no normal", flat_along(v(0.0, 0.0, 0.0))),
+            ("a level face", flat_along(z)),
+            ("no axis", tube(v(0.0, 0.0, 0.0), 4.0, 1.0)),
+            ("an axis across", tube(v(1.0, 0.0, 0.0), 4.0, 1.0)),
+            ("no radius", tube(z, 0.0, 1.0)),
+            ("an outward side", tube(z, 4.0, 0.5)),
+            ("a box", shaped(Shape::Box)),
+            (
+                "an error",
+                Patch {
+                    error: f64::NAN,
+                    ..good.clone()
+                },
+            ),
+            (
+                "an error below zero",
+                Patch {
+                    error: -1.0,
+                    ..good.clone()
+                },
+            ),
+            // Once round the axis: one edge of its own at every place.
+            ("one end only", round(5.0, 1.0, vec![circle(5.0, 0.0, SAG)])),
+        ];
+        for (what, wall) in bad {
+            let got = measure(&wall, &patches);
+            assert!(got.open, "{what}");
+        }
+
+        let tol = tolerances();
+        let blind = View {
+            x: v(f64::NAN, 0.0, 0.0),
+            ..upright()
+        };
+        let stopped = || false;
+        let mut poll = Poll::new(&stopped, None);
+        assert!(
+            stuck(&good, &blind, &[], &[], &tol, &mut poll)
+                .unwrap()
+                .open
+        );
+        let nan = f64::NAN;
+        for tol in [
+            Tolerances { angle: nan, ..tol },
+            Tolerances { height: nan, ..tol },
+            Tolerances {
+                overlap: nan,
+                ..tol
+            },
+        ] {
+            assert!(with(&good, &patches, &upright(), &tol).open);
+        }
+    }
+
+    #[test]
+    fn a_stop_or_a_spent_limit_ends_the_wall() {
+        let wall = upright_wall(0.0, 30.0, 10.0, 20.0);
+        let patches = [shelf(1, 20.0, 0.0, 30.0, false)];
+        let ended = |stop: bool, limit: Option<u64>| {
+            let stopped = move || stop;
+            let mut poll = Poll::new(&stopped, limit);
+            poll_stuck(&wall, &patches, &upright(), &tolerances(), &mut poll).err()
+        };
+        assert_eq!(ended(true, None), Some(Halt::Stopped));
+        assert_eq!(ended(false, Some(1)), Some(Halt::Spent));
+        assert_eq!(ended(false, None), None);
+    }
+}

@@ -10,9 +10,9 @@ use crate::det;
 use crate::vec_geom::Vec3Geom as _;
 
 /// Two strip limits, or the facing sides of two pieces, closer than this are one.
-const SAME_LIMIT: f64 = 1e-9;
+pub(super) const SAME_LIMIT: f64 = 1e-9;
 
-/// What covers a region. Areas are on the region's own surface, not as seen.
+/// What covers a region or a wall. Areas are on its own surface, not as seen.
 #[derive(Default)]
 pub(super) struct Covered {
     /// The region's area.
@@ -430,7 +430,7 @@ impl Measure {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::BTreeSet;
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
@@ -443,9 +443,9 @@ mod tests {
     use crate::vec_geom::Vec3Geom as _;
 
     /// How far the outlines of the curved tests lie from the true circles.
-    const SAG: f64 = 1e-3;
+    pub(in super::super) const SAG: f64 = 1e-3;
 
-    fn tolerances() -> Tolerances {
+    pub(in super::super) fn tolerances() -> Tolerances {
         Tolerances {
             angle: 1e-6,
             height: 1e-6,
@@ -454,12 +454,12 @@ mod tests {
         }
     }
 
-    fn v(x: f64, y: f64, z: f64) -> Vec3 {
+    pub(in super::super) fn v(x: f64, y: f64, z: f64) -> Vec3 {
         Vec3::new(x, y, z)
     }
 
     /// A flat face of solid 0 with these corners, its normal out of the material.
-    fn flat(normal: Vec3, corners: &[Vec3]) -> Patch {
+    pub(in super::super) fn flat(normal: Vec3, corners: &[Vec3]) -> Patch {
         Patch {
             face: 0,
             solid: 0,
@@ -470,7 +470,7 @@ mod tests {
     }
 
     /// A level rectangle at height `z`, facing up or down.
-    fn rect(z: f64, x0: f64, x1: f64, y0: f64, y1: f64, up: bool) -> Patch {
+    pub(in super::super) fn rect(z: f64, x0: f64, x1: f64, y0: f64, y1: f64, up: bool) -> Patch {
         flat(
             v(0.0, 0.0, if up { 1.0 } else { -1.0 }),
             &[v(x0, y0, z), v(x1, y0, z), v(x1, y1, z), v(x0, y1, z)],
@@ -478,8 +478,28 @@ mod tests {
     }
 
     /// The points of an arc within [`SAG`] of it: `centre + radius (cos t e1 + sin t e2)`.
-    fn arc(centre: Vec3, radius: f64, e1: Vec3, e2: Vec3, from: f64, to: f64) -> Vec<Vec3> {
-        let most = 2.0 * det::acos(1.0 - SAG / radius);
+    pub(in super::super) fn arc(
+        centre: Vec3,
+        radius: f64,
+        e1: Vec3,
+        e2: Vec3,
+        from: f64,
+        to: f64,
+    ) -> Vec<Vec3> {
+        arc_within(SAG, centre, radius, e1, e2, from, to)
+    }
+
+    /// The points of an arc no further than `within` from it.
+    pub(in super::super) fn arc_within(
+        within: f64,
+        centre: Vec3,
+        radius: f64,
+        e1: Vec3,
+        e2: Vec3,
+        from: f64,
+        to: f64,
+    ) -> Vec<Vec3> {
+        let most = 2.0 * det::acos(1.0 - within / radius);
         let count = ((to - from).abs() / most).ceil() as u32;
         (0..=count)
             .map(|i| {
@@ -489,7 +509,7 @@ mod tests {
             .collect()
     }
 
-    fn cylinder(
+    pub(in super::super) fn cylinder(
         origin: Vec3,
         axis: Vec3,
         radius: f64,
@@ -552,7 +572,7 @@ mod tests {
         View::along(v(0.0, 0.0, 1.0)).unwrap()
     }
 
-    fn near(got: f64, want: f64, within: f64) {
+    pub(in super::super) fn near(got: f64, want: f64, within: f64) {
         assert!((got - want).abs() <= within, "{got}, not {want}");
     }
 

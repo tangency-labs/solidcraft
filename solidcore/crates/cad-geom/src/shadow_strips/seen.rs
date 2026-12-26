@@ -36,6 +36,8 @@ pub(super) struct Seen {
     pub(super) low: f64,
     /// No point of it lies higher.
     pub(super) high: f64,
+    /// How far the outline may lie from the true edge.
+    pub(super) error: f64,
 }
 
 impl Seen {
@@ -127,6 +129,7 @@ impl Seen {
             max,
             low,
             high,
+            error: patch.error,
         }))
     }
 
