@@ -6,6 +6,7 @@
 //! in one undo step, so Undo shows the rebuilt body. The open says which body differed and how.
 //! A body a link's Import feature made is shown as rebuilt instead: it is the linked file's, and a
 //! saved copy in front of it would stop its component following the file through Update Links.
+//! Where a step on it fails now it is kept as saved all the same, and that is said.
 //! A design whose rebuild matches is left exactly as it opened.
 //! A body an older version kept as saved, because it could not read the feature that makes it, is
 //! there twice once that feature builds again: one of the two is left out
@@ -1329,11 +1330,9 @@ fn no_longer_builds(step: &Refused) -> String {
     format!("{} built when this design was saved and no longer builds in this version of SolidCraft: {}", step.name, step.error)
 }
 
-/// The bodies of `rebuilt` that the saved model `saved` shows the step `feature` used up: those
-/// it works on, by name or by the features that made them, that the saved model does not have,
-/// and the pieces split from them since.
-fn used_up(doc: &Document, feature: u64, saved: &ModelState, rebuilt: &ModelState) -> BTreeSet<String> {
-    let Some(f) = doc.feature(feature) else { return BTreeSet::new() };
+/// The bodies of `rebuilt` the step `feature` works on, by name or by the features that made them.
+fn worked_on(doc: &Document, feature: u64, rebuilt: &ModelState) -> Vec<String> {
+    let Some(f) = doc.feature(feature) else { return Vec::new() };
     let mut names = f.kind.input_bodies();
     if let FeatureKind::Combine { tool_features: by, .. }
     | FeatureKind::BoundaryFill { tool_features: by, .. }
@@ -1341,7 +1340,14 @@ fn used_up(doc: &Document, feature: u64, saved: &ModelState, rebuilt: &ModelStat
     {
         names.extend(by.iter().flat_map(|id| rebuilt.feature_body_names(id.0)).map(str::to_string));
     }
-    let mut used: BTreeSet<String> = names.into_iter().filter(|name| saved.body(name).is_none() && rebuilt.body(name).is_some()).collect();
+    names
+}
+
+/// The bodies of `rebuilt` that the saved model `saved` shows the step `feature` used up: those
+/// it works on that the saved model does not have, and the pieces split from them since.
+fn used_up(doc: &Document, feature: u64, saved: &ModelState, rebuilt: &ModelState) -> BTreeSet<String> {
+    let mut used: BTreeSet<String> =
+        worked_on(doc, feature, rebuilt).into_iter().filter(|name| saved.body(name).is_none() && rebuilt.body(name).is_some()).collect();
     add_split_pieces(&mut used, saved, rebuilt);
     used
 }
@@ -1661,17 +1667,44 @@ fn keep_bodies(
         )
     };
     // Each body as saved, frozen once. A body a link made is its linked file's: a saved copy in
-    // front of it would hide what Update Links brings from the file, so it is shown as rebuilt.
+    // front of it would hide what Update Links brings from the file, so it is shown as rebuilt. Not
+    // where a step on it fails now: without that step the design has other material (#39700).
+    let mut kept_linked: Vec<(&str, String)> = Vec::new();
+    // How many are shown as rebuilt so that they follow their files.
+    let mut following = 0;
+    // Whether a step that fails now changed the body when the design was saved, as the saved model's
+    // states before and after it say: one it only refers to is as its file has it. Where a state was
+    // left out of the file, the bodies the step names.
+    let after = if failing.is_empty() { Vec::new() } else { model.states_after().unwrap_or_default() };
+    let changed_by = |feature: u64, name: &str| {
+        let then = failing.iter().find(|(id, _)| *id == feature).and_then(|(_, state)| state.as_ref());
+        let now = opened.features.iter().position(|f| f.id == feature).and_then(|at| after.get(at)?.as_ref());
+        match (then, now) {
+            // In neither: a part inserted after the step, which can't have changed it.
+            (Some(then), Some(now)) => then.body(name).map_or(now.body(name).is_some(), |body| difference(body, now.body(name)).is_some()),
+            _ => worked_on(&before.doc, feature, &rebuilt).iter().any(|body| body == name),
+        }
+    };
     let mut candidates: Vec<(&ModelBody, String, bool, Frozen)> = Vec::new();
     for (body, why, still_built) in changes {
         let why = why.unwrap_or_default();
         let linked = linked_component(&before.doc, body).or_else(|| rebuilt.body(&body.name).and_then(|b| linked_component(&before.doc, b)));
-        if let Some(component) = linked {
+        let step = refused.iter().filter(|_| linked.is_some()).find(|step| changed_by(step.feature, &body.name));
+        if let (Some(component), Some(step)) = (&linked, step) {
+            kept_linked.push((
+                &body.name,
+                format!(
+                    "{} is kept as saved because {} no longer builds, so what Update Links brings to the linked component {component} does not show on it; Use Rebuilt Body lets it follow its file again",
+                    body.name, step.name
+                ),
+            ));
+        } else if let Some(component) = linked {
             warnings.push(format!(
                 "{} came out differently when this version of SolidCraft rebuilt the design ({why}): it is shown as rebuilt, \
                  not kept as saved, so the linked component {component} still follows its file",
                 body.name
             ));
+            following += 1;
             continue;
         }
         // Its faces have other numbers than the design now uses: a joint on it would go to another face.
@@ -1689,9 +1722,12 @@ fn keep_bodies(
     }
     // Rebuilt bodies that are a saved one under another name, by the saved one: where the rebuild
     // finds a body more, those after it are named one on, and the last has no saved body of its name
-    // to be replaced by. Kept as well as the saved one, it would be in the design twice (#39055).
+    // to be replaced by. Kept as well as the saved one, it would be in the design twice (#39055). Not
+    // what a failing step had used up, which is taken away below and said: the tool of an Intersect
+    // that lies in its target is the saved body (#39700).
     let mut renamed: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-    for extra in rebuilt.bodies.iter().filter(|b| saved_state.body(&b.name).is_none() && linked_component(&before.doc, b).is_none()) {
+    let extra = |b: &&ModelBody| saved_state.body(&b.name).is_none() && !all_used.contains(&b.name) && linked_component(&before.doc, b).is_none();
+    for extra in rebuilt.bodies.iter().filter(extra) {
         if let Some((body, ..)) = candidates.iter().find(|(body, ..)| difference(body, Some(extra)).is_none()) {
             renamed.entry(body.name.as_str()).or_default().push(extra.name.clone());
         }
@@ -1755,6 +1791,7 @@ fn keep_bodies(
             !failed.contains(&(index - 1))
         });
     };
+    warnings.extend(kept_linked.into_iter().filter(|(body, _)| kept.iter().any(|k| k.body == *body)).map(|(_, line)| line));
     // What names the kept bodies' faces (a print face, a face's appearance, a configured face, a
     // joint) moves to the base features' faces, certified on the faces as they are now.
     let now = s.model.state();
@@ -1811,9 +1848,10 @@ fn keep_bodies(
         }
     }
     // The bodies a failing step had used up, taken away only when every body that differs is as it
-    // was saved: else the design would have neither the saved bodies nor the rebuilt ones.
+    // was saved: else the design would have neither the saved bodies nor the rebuilt ones. A linked
+    // body that follows its file is none that such a step changed.
     let mut left_out = false;
-    if kept.len() == total {
+    if kept.len() + following == total {
         for (step, bodies) in &used {
             // A piece a kept body's own Remove feature took with it is gone already.
             let state = s.model.state();
@@ -2874,6 +2912,165 @@ mod tests {
         assert!(said.contains("B is left out: Combine2 had used it up"), "{said}");
         assert!(said.contains("C is left out: Combine1 had used it up"), "{said}");
         assert_eq!(s.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>(), ["A"]);
+    }
+
+    /// #39700: an Intersect on an inserted STEP file's body, a 10 mm box, built when the design was
+    /// saved and is refused now. The body is kept as saved, the tool is left out, and it is said that
+    /// the link does not reach the body meanwhile. Without a refused step the body is shown as rebuilt.
+    #[test]
+    fn a_linked_body_whose_step_is_refused_is_kept_as_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("part.step");
+        let mut part = Session::default();
+        part.execute("solid.box", &json!({"body_name": "A", "length": 10, "width": 10, "height": 10})).unwrap();
+        part.execute("file.export_step", &json!({"path": path})).unwrap();
+        let design = |side: f64| {
+            let mut s = Session::default();
+            s.execute("file.insert_step", &json!({"path": path})).unwrap();
+            let a = s.model.state().bodies[0].name.clone();
+            s.execute("solid.box", &json!({"body_name": "B", "length": side, "width": side, "height": side, "operation": "new"})).unwrap();
+            s.execute("solid.combine", &json!({"target": a, "tools": ["B"], "operation": "intersect"})).unwrap();
+            (s, a)
+        };
+        let volumes = |s: &Session| {
+            let state = s.model.state();
+            state.bodies.iter().map(|b| (b.name.clone(), solidcraft_kernel::measure(&b.body).unwrap().volume.round())).collect::<Vec<_>>()
+        };
+        // Saved with the 4 mm corner the two boxes share, 64 mm³.
+        let (saved, a) = design(4.0);
+        assert!(super::linked_component(&saved.doc, saved.model.state().body(&a).unwrap()).is_some());
+        let (model, state) = (saved.model.saved(&saved.doc).unwrap(), saved.model.state());
+        let built: std::collections::BTreeSet<u64> = saved.model.results.iter().map(|r| r.id).collect();
+        let keep = |s: &mut Session| {
+            let opened = s.doc.clone();
+            super::keep_bodies(s, (&model, &opened), &state, &built, None).0.join(" ")
+        };
+
+        let (mut refused, _) = design(4.0);
+        let mut doc = (*refused.doc).clone();
+        let combine = doc.features.last().unwrap().id;
+        if let Some(solidcraft_doc::FeatureKind::Combine { tools, .. }) = doc.feature_mut(combine).map(|f| &mut f.kind) {
+            tools.push(solidcraft_doc::BodyName(a.clone()));
+        }
+        refused.set_doc(doc);
+        refused.refresh();
+        assert_eq!(volumes(&refused), [(a.clone(), 1000.0), ("B".to_string(), 64.0)]);
+        let said = keep(&mut refused);
+        assert_eq!(volumes(&refused), [(a.clone(), 64.0)], "{said}");
+        assert!(said.contains("no longer builds") && said.contains("B is left out") && said.contains("what Update Links brings"), "{said}");
+
+        let (mut other, _) = design(5.0);
+        let said = keep(&mut other);
+        assert_eq!(volumes(&other), [(a, 125.0)], "{said}");
+        assert!(said.contains("it is shown as rebuilt, not kept as saved") && !said.contains("what Update Links brings"), "{said}");
+    }
+
+    /// #39700: beside a linked body whose Intersect is refused, a second one that came out differently
+    /// and that a refused Join only reads (its tools are kept). That one follows its file, and the
+    /// Intersect's tool is left out all the same.
+    #[test]
+    fn a_linked_body_a_refused_step_only_reads_follows_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("part.step");
+        let mut part = Session::default();
+        part.execute("solid.box", &json!({"body_name": "A", "length": 10, "width": 10, "height": 10})).unwrap();
+        part.execute("file.export_step", &json!({"path": path})).unwrap();
+        let design = |notch: f64| {
+            let mut s = Session::default();
+            let mut linked = Vec::new();
+            for _ in 0..2 {
+                s.execute("file.insert_step", &json!({"path": path})).unwrap();
+                linked.push(s.model.state().bodies.last().unwrap().name.clone());
+            }
+            let cube = |s: &mut Session, name: &str, x: f64, side: f64| {
+                let p = json!({"body_name": name, "corner": [x, 0, 0], "length": side, "width": side, "height": side, "operation": "new"});
+                s.execute("solid.box", &p).unwrap();
+            };
+            cube(&mut s, "B", 0.0, 4.0);
+            s.execute("solid.combine", &json!({"target": linked[0], "tools": ["B"], "operation": "intersect"})).unwrap();
+            cube(&mut s, "N", 0.0, notch);
+            s.execute("solid.combine", &json!({"target": linked[1], "tools": ["N"], "operation": "cut"})).unwrap();
+            cube(&mut s, "D", 5.0, 10.0);
+            s.execute("solid.combine", &json!({"target": "D", "tools": [linked[1]], "operation": "join", "keep_tools": true})).unwrap();
+            (s, linked)
+        };
+        let volumes = |s: &Session| -> std::collections::BTreeMap<String, f64> {
+            s.model.state().bodies.iter().map(|b| (b.name.clone(), solidcraft_kernel::measure(&b.body).unwrap().volume.round())).collect()
+        };
+        let bodies = |of: &[(&String, f64)]| of.iter().map(|(name, volume)| ((*name).clone(), *volume)).collect();
+        let (saved, linked) = design(3.0);
+        let (a, c, d) = (&linked[0], &linked[1], &"D".to_string());
+        assert_eq!(volumes(&saved), bodies(&[(a, 64.0), (c, 973.0), (d, 1473.0)]));
+        let (model, state) = (saved.model.saved(&saved.doc).unwrap(), saved.model.state());
+        let built: std::collections::BTreeSet<u64> = saved.model.results.iter().map(|r| r.id).collect();
+
+        // The Intersect and the Join refused: here, for the target listed as its own tool too.
+        let (mut s, _) = design(2.0);
+        let mut doc = (*s.doc).clone();
+        for f in &mut doc.features {
+            if let solidcraft_doc::FeatureKind::Combine { target, tools, .. } = &mut f.kind
+                && target.0 != *c
+            {
+                tools.push(target.clone());
+            }
+        }
+        s.set_doc(doc);
+        s.refresh();
+        assert_eq!(volumes(&s), bodies(&[(a, 1000.0), (&"B".to_string(), 64.0), (c, 992.0), (d, 1000.0)]));
+        let opened = s.doc.clone();
+        let said = super::keep_bodies(&mut s, (&model, &opened), &state, &built, None).0.join(" ");
+        assert_eq!(volumes(&s), bodies(&[(a, 64.0), (c, 992.0), (d, 1473.0)]), "{said}");
+        assert!(said.contains(&format!("{a} is kept as saved because")) && !said.contains(&format!("{c} is kept as saved")), "{said}");
+        assert!(said.contains("B is left out"), "{said}");
+    }
+
+    /// #39700: a linked part inserted after the refused Intersect, and cut otherwise than when the
+    /// design was saved, follows its file: the Intersect never worked on it.
+    #[test]
+    fn a_linked_body_inserted_after_a_refused_step_follows_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("part.step");
+        let mut part = Session::default();
+        part.execute("solid.box", &json!({"body_name": "A", "length": 10, "width": 10, "height": 10})).unwrap();
+        part.execute("file.export_step", &json!({"path": path})).unwrap();
+        let design = |notch: f64| {
+            let mut s = Session::default();
+            let mut linked = Vec::new();
+            for (tool, side, operation) in [("B", 4.0, "intersect"), ("N", notch, "cut")] {
+                s.execute("file.insert_step", &json!({"path": path})).unwrap();
+                linked.push(s.model.state().bodies.last().unwrap().name.clone());
+                let cube = json!({"body_name": tool, "length": side, "width": side, "height": side, "operation": "new"});
+                s.execute("solid.box", &cube).unwrap();
+                s.execute("solid.combine", &json!({"target": linked.last(), "tools": [tool], "operation": operation})).unwrap();
+            }
+            (s, linked)
+        };
+        let volumes = |s: &Session| -> std::collections::BTreeMap<String, f64> {
+            s.model.state().bodies.iter().map(|b| (b.name.clone(), solidcraft_kernel::measure(&b.body).unwrap().volume.round())).collect()
+        };
+        let bodies = |of: &[(&String, f64)]| of.iter().map(|(name, volume)| ((*name).clone(), *volume)).collect();
+        let (saved, linked) = design(3.0);
+        let (a, later) = (&linked[0], &linked[1]);
+        assert_eq!(volumes(&saved), bodies(&[(a, 64.0), (later, 973.0)]));
+        let (model, state) = (saved.model.saved(&saved.doc).unwrap(), saved.model.state());
+        let built: std::collections::BTreeSet<u64> = saved.model.results.iter().map(|r| r.id).collect();
+
+        // The Intersect refused: here, for the target listed as its own tool too.
+        let (mut s, _) = design(2.0);
+        let mut doc = (*s.doc).clone();
+        for f in &mut doc.features {
+            if let solidcraft_doc::FeatureKind::Combine { target, tools, .. } = &mut f.kind
+                && target.0 == *a
+            {
+                tools.push(target.clone());
+            }
+        }
+        s.set_doc(doc);
+        s.refresh();
+        let opened = s.doc.clone();
+        let said = super::keep_bodies(&mut s, (&model, &opened), &state, &built, None).0.join(" ");
+        assert_eq!(volumes(&s), bodies(&[(a, 64.0), (later, 992.0)]), "{said}");
+        assert!(said.contains(&format!("{a} is kept as saved because")) && !said.contains(&format!("{later} is kept as saved")), "{said}");
     }
 
     /// A join that built when the design was saved and fails now: the saved A holds its tool B, a
