@@ -11,6 +11,7 @@
 //! | [`Curve::proved_near`]     | a line, a B-spline, and a conic by its rational B-spline |
 //! | [`Curve::proved_together`] | both ways                                               |
 //! | [`Curve::proved_overlap`]  | where two curves run together, the run proved both ways |
+//! | [`Curve::proved_beside`]   | how far a curve goes on beside the end of another        |
 //!
 //! **A tube.** A piece of a curve is enclosed by its chord and a radius `rho`: every point
 //! of the piece lies within `rho` of the chord's segment. A line's piece is its segment,
@@ -64,6 +65,19 @@
 //! (on this curve, the first and last of them by its parameter), and the run is then proved by
 //! [`Curve::proved_together`] over its two intervals. The drops only find where to look: a run
 //! is reported only as proved, or as found and not proved.
+//!
+//! **Where a run ends.** An end of one curve may land on an end of the other, off it by up to
+//! the radius along the curves: one curve goes on past the other's last point. The run ends
+//! there, not where the longer one does. So where an end's foot is the other curve's end and
+//! that end's own foot lies inside this curve, the first is left out and the second bounds the
+//! run. Of the two, one at most lands inside the other curve on an end, so one always stays.
+//!
+//! **A crossing.** A curve about as short as the radius that crosses the other has both its
+//! ends within the radius of it, as one running along it does. The run's two chords tell: past
+//! a lean of 30 degrees ([`RUN_LEAN_COS`]) between them, or where one has no length, the curves
+//! cross and are apart. A run whose chords are `L` long and whose ends lie within the radius `r`
+//! of each other leans by at most `asin(2 r / L)`, 30 degrees at `L = 4 r`, so only a run that
+//! reaches no farther than four radii from its start is asked; a longer one always runs along.
 //!
 //! **A loop.** Where the first and last of those ends lie within the radius of each other, the
 //! run's two ends are one point. Between them this curve either stays at that point (the
@@ -121,6 +135,13 @@ const EXIT_MAX_PIECES: usize = 64;
 
 /// The most pieces tried for one bound.
 pub const MAX_PIECES: usize = 4096;
+
+/// The cosine of the most a short run's two chords may lean from each other: 30 degrees
+/// (module docs, "A crossing").
+const RUN_LEAN_COS: f64 = 0.866_025_403_784_438_6;
+
+/// How many radii a run reaches at which its chords cannot lean past [`RUN_LEAN_COS`].
+const RUN_LEAN_RADII: f64 = 4.0;
 
 /// A piece of a curve enclosed by a segment: the piece lies within `rho` of the segment
 /// from `a` to `b`, and the segment within `rho` of the piece (module docs).
@@ -234,7 +255,8 @@ pub(crate) fn foot_on(
 pub enum Overlap {
     /// No run: fewer than two ends of the curves lie within the radius of the other, or the
     /// ends that do are within the radius of each other and the curves touch at a point there
-    /// or meet only there (module docs, "A loop").
+    /// or meet only there (module docs, "A loop"), or the curves cross there rather than run
+    /// along each other (module docs, "A crossing").
     Apart,
     /// The curves run together over the run, proved: every point of each part within the
     /// radius of the other part.
@@ -255,6 +277,23 @@ pub struct Run {
     pub fractions: [[f64; 2]; 2],
     /// Whether the other curve runs along the run in this curve's sense.
     pub same_sense: bool,
+}
+
+/// A box that holds a curve over an interval ([`Curve::reach`]): the pairs of many curves that
+/// cannot run together are told apart by it before [`Curve::proved_overlap`] is asked.
+#[derive(Clone, Copy, Debug)]
+pub struct Reach(Option<Extent3d>);
+
+impl Reach {
+    /// Whether a point of each curve may lie within `radius` of the other: `false` only where
+    /// both boxes are known and lie farther apart than that.
+    #[must_use]
+    pub fn may_meet(&self, other: &Self, radius: f64) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => !a.are_disjoint(b, radius),
+            _ => true,
+        }
+    }
 }
 
 /// An upper bound of the distance from `p` to the segment from `a` to `b` (module docs).
@@ -510,6 +549,21 @@ fn tube_from_hull(pts: &[Vec3], rounding: f64) -> Option<Tube> {
         b: last,
         rho,
     })
+}
+
+impl Tube {
+    /// Whether the piece is sure to lie within `radius` of `p` and not past the plane through `p`
+    /// square to the unit vector `ends`: both of its chord's ends do, `rho` inside of either. The
+    /// two are convex, so the whole chord does. The difference, the dot product with a vector of
+    /// length 1 to its rounding, and the length round by `gamma(8)`.
+    fn is_beside(&self, p: Vec3, ends: Vec3, radius: f64) -> bool {
+        [self.a, self.b].into_iter().all(|q| {
+            let d = q - p;
+            let off = d.length();
+            let slack = self.rho + gamma(8) * (off + q.length() + p.length());
+            d.dot(ends) + slack <= 0.0 && off + slack <= radius
+        })
+    }
 }
 
 /// Converts a [`Tube`] into its enclosing ball `(centre, radius)` (bit-identical to
@@ -2159,6 +2213,16 @@ impl Curve {
         )
     }
 
+    /// The box this curve stays in over `interval` ([`Curve::certified_bounding_box`]); of a kind
+    /// with none it may reach anywhere.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Curve::certified_bounding_box`].
+    pub fn reach(&self, k: &Kernel, interval: &Extent1d) -> Result<Reach> {
+        self.certified_bounding_box(k, interval).map(Reach)
+    }
+
     /// Where this curve over `interval` and `other` over `other_interval` run together within
     /// `radius` (module docs, "The run"): each curve's two ends dropped on the other, those
     /// within `radius` bounding the run, and the run proved by [`Curve::proved_together`].
@@ -2199,7 +2263,9 @@ impl Curve {
         for t in [interval.min(), interval.max()] {
             let p = self.evaluate_point(k, t)?;
             if let Some((s, d)) = foot_on(k, other, other_interval, p)? {
-                if d <= radius {
+                if d <= radius
+                    && !Self::goes_on_past(k, (self, interval), (other, other_interval), s)?
+                {
                     ends.push((t, s, p));
                 }
             }
@@ -2207,7 +2273,9 @@ impl Curve {
         for s in [other_interval.min(), other_interval.max()] {
             let q = other.evaluate_point(k, s)?;
             if let Some((t, d)) = foot_on(k, self, interval, q)? {
-                if d <= radius {
+                if d <= radius
+                    && !Self::goes_on_past(k, (other, other_interval), (self, interval), t)?
+                {
                     ends.push((t, s, q));
                 }
             }
@@ -2218,6 +2286,9 @@ impl Curve {
             return Ok(Overlap::Apart);
         };
         let (mine, theirs, same_sense) = if (p1 - p0).length() > radius {
+            if self.crosses(k, [t0, t1], other, [s0, s1], radius)? {
+                return Ok(Overlap::Apart);
+            }
             // the run lies between its two ends
             (
                 Extent1d::from_min_max(t0, t1),
@@ -2263,6 +2334,121 @@ impl Curve {
                 Overlap::Unproved(run)
             },
         )
+    }
+
+    /// How far this curve is proved to go on beside `p`, the end of another curve that runs out of
+    /// it along the unit vector `ends`: a parameter from the first of `past` on towards the second
+    /// (either way along the curve), all of the curve up to which lies within `radius` of `p` and
+    /// not past the plane through `p` square to `ends`. The curve is taken knot span by knot span; a
+    /// piece whose tube does not lie there is halved, at most [`DEPTH`] times, and the first one
+    /// still not proved ends it, so a curve that passes the plane or leaves the ball is followed to
+    /// within its span over `2^DEPTH` of there. The first of `past` where nothing is proved, as for
+    /// a curve of a kind without a hull (module docs).
+    ///
+    /// # Errors
+    ///
+    /// The kernel's cancellation; an unported evaluation; a malformed B-spline.
+    pub(crate) fn proved_beside(
+        &self,
+        k: &Kernel,
+        past: [f64; 2],
+        (p, ends): (Vec3, Vec3),
+        radius: f64,
+    ) -> Result<f64> {
+        let [from, to] = past;
+        let Some(form) = form(self).filter(|_| (to - from).abs() > 0.0) else {
+            return Ok(from);
+        };
+        // the pieces not looked at yet, the nearest to `from` last: near end, far end, halvings
+        let mut left: Vec<(f64, f64, usize)> = form
+            .breaks(from.min(to), from.max(to))?
+            .windows(2)
+            .filter_map(|w| {
+                let &[a, b] = w else { return None };
+                Some(if from < to { (a, b, 0) } else { (b, a, 0) })
+            })
+            .collect();
+        if from < to {
+            left.reverse();
+        }
+        let mut reached = from;
+        for _ in 0..MAX_PIECES {
+            k.check_cancelled("curve::proximity::proved_beside")?;
+            let Some((near, far, halved)) = left.pop() else {
+                break;
+            };
+            let tube = soft(form.tube(near.min(far), near.max(far)))?.flatten();
+            if tube.is_some_and(|t| t.is_beside(p, ends, radius)) {
+                reached = far;
+            } else if halved < DEPTH {
+                let middle = 0.5 * (near + far);
+                left.push((middle, far, halved + 1));
+                left.push((near, middle, halved + 1));
+            } else {
+                break;
+            }
+        }
+        Ok(reached)
+    }
+
+    /// Whether `ending`, an end of which has its foot at `foot` of `over`, goes on past `over`'s
+    /// end there (module docs, "Where a run ends"): the foot is an end of `over`, and that end's
+    /// own foot on `ending` lies inside it. Points within the scaled zero are one. The drops only
+    /// find where the run ends; the run is proved afterwards.
+    fn goes_on_past(
+        k: &Kernel,
+        (ending, ending_interval): (&Self, &Extent1d),
+        (over, over_interval): (&Self, &Extent1d),
+        foot: f64,
+    ) -> Result<bool> {
+        let at = over.evaluate_point(k, foot)?;
+        let zero = EFF_ZERO * (1.0 + at.x.abs().max(at.y.abs()).max(at.z.abs()));
+        let mut end = None;
+        for s in [over_interval.min(), over_interval.max()] {
+            let q = over.evaluate_point(k, s)?;
+            if (q - at).length() <= zero {
+                end = Some(q);
+            }
+        }
+        let Some(end) = end else {
+            return Ok(false);
+        };
+        let Some((back, _)) = foot_on(k, ending, ending_interval, end)? else {
+            return Ok(false);
+        };
+        let back = ending.evaluate_point(k, back)?;
+        for t in [ending_interval.min(), ending_interval.max()] {
+            if (ending.evaluate_point(k, t)? - back).length() <= zero {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether this curve and `other` cross over a run between the parameters `mine` of this
+    /// and `theirs` of `other`, in matching order, rather than run along each other (module docs,
+    /// "A crossing").
+    fn crosses(
+        &self,
+        k: &Kernel,
+        mine: [f64; 2],
+        other: &Self,
+        theirs: [f64; 2],
+        radius: f64,
+    ) -> Result<bool> {
+        let ends = |curve: &Self, [from, to]: [f64; 2]| -> Result<(Vec3, f64)> {
+            let start = curve.evaluate_point(k, from)?;
+            let chord = curve.evaluate_point(k, to)? - start;
+            let middle = curve.evaluate_point(k, 0.5 * (from + to))? - start;
+            Ok((chord, chord.length().max(middle.length())))
+        };
+        let ((a, reach_a), (b, reach_b)) = (ends(self, mine)?, ends(other, theirs)?);
+        if reach_a.min(reach_b) > RUN_LEAN_RADII * radius {
+            return Ok(false);
+        }
+        let along = a.dot(b);
+        let both = a.length() * b.length();
+        Ok(!(both > 0.0 && along >= RUN_LEAN_COS * both))
     }
 
     /// Whether this curve over `mine`, whose ends both lie at `at` (to `radius`), is a loop
@@ -2351,6 +2537,46 @@ mod tests {
             // At the stored horizontal y = fl(1/40), x = 16y is strictly inside
             // both pieces. This is an exact intersection of the stored inputs.
             assert!(!curve.proved_disjoint(&k, left, &crossing, domain).unwrap());
+        }
+    }
+
+    /// A polyline up the y axis, y = 0, 0.3, 0.5, 0.9, 1 at t = 0, 1/4 .. 1, goes on beside a point
+    /// up to the plane through it, over several knot spans and either way along the curve: to
+    /// y = 0.7 at t = 1/2 + (0.2 / 0.4) / 4, back to y = 0.4 at t = 1/4 + (0.1 / 0.2) / 4. A point
+    /// 0.1 beside it at y = 0.6 whose plane it never passes is left where the distance is 0.2, at
+    /// y = 0.6 + sqrt(0.2^2 - 0.1^2). It falls short of each by a span over `2^DEPTH`, never past
+    /// it. Nothing is proved from past the plane, from outside the radius or over no length.
+    #[test]
+    fn a_curve_is_followed_beside_an_end_to_the_plane_or_the_radius() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+
+        let k = Kernel::default();
+        let points = [0.0, 0.3, 0.5, 0.9, 1.0].map(|y| CPoint::new(0.0, y, 0.0, NOW));
+        let knots = vec![0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0];
+        let curve = Curve::from(BSplineCurve::from_nurb(
+            NurbCurve::new(points.to_vec(), 1, knots).unwrap(),
+            3,
+            false,
+        ));
+        let at = |x: f64, y: f64| Point3::new(x, y, 0.0);
+        let left_at = 0.5 + (0.1 + 0.03_f64.sqrt()) / 0.4 * 0.25;
+        for (past, p, ends, radius, want) in [
+            ([0.1, 1.0], at(0.0, 0.7), Vec3::Y, 2.0, 0.625),
+            ([1.0, 0.0], at(0.0, 0.4), Vec3::Y * -1.0, 2.0, 0.375),
+            ([0.5, 1.0], at(0.1, 0.6), Vec3::X, 0.2, left_at),
+            ([0.0, 1.0], at(0.0, 2.0), Vec3::Y, 3.0, 1.0),
+            ([0.9, 1.0], at(0.0, 0.7), Vec3::Y, 2.0, 0.9),
+            ([0.0, 1.0], at(0.0, 0.7), Vec3::Y, 0.5, 0.0),
+            ([0.3, 0.3], at(0.0, 0.7), Vec3::Y, 2.0, 0.3),
+        ] {
+            let reached = curve.proved_beside(&k, past, (p, ends), radius).unwrap();
+            let short = (want - reached) * (past[1] - past[0]).signum();
+            assert!(
+                (0.0..=1e-9).contains(&short),
+                "{past:?}, {p:?}: {reached} against {want}"
+            );
         }
     }
 
@@ -2759,6 +2985,73 @@ mod tests {
         );
         assert!(a.proved_overlap(&k, &ia, &copy, &ia, f64::NAN).is_err());
         assert!(a.proved_overlap(&k, &ia, &copy, &ia, 0.0).is_err());
+    }
+
+    /// solidcraft#40197: looked for within half a unit, a line from 0 to 10 and one from 0 to 9.7
+    /// run together up to 9.7, where the shorter one ends, though the longer one's end is
+    /// within the radius of it too; one shifted by 0.1 along it leaves 0.1 of each over.
+    #[test]
+    fn a_run_ends_where_the_shorter_curve_ends() {
+        let k = Kernel::default();
+        let line = |a: f64, b: f64| {
+            Curve::from(Line::from_points(
+                Point3::new(a, 0.0, 0.0),
+                Point3::new(b, 0.0, 0.0),
+                3,
+            ))
+        };
+        let a = line(0.0, 10.0);
+        let ia = a.natural_interval();
+        for (b, mine, theirs) in [
+            (line(0.0, 9.7), [0.0, 0.97], [0.0, 1.0]),
+            (line(9.7, 0.0), [0.0, 0.97], [0.0, 1.0]),
+            (line(0.1, 10.1), [0.01, 1.0], [0.0, 0.99]),
+        ] {
+            let ib = b.natural_interval();
+            for ((c, ic), (d, id), [e, f]) in [
+                ((&a, &ia), (&b, &ib), [mine, theirs]),
+                ((&b, &ib), (&a, &ia), [theirs, mine]),
+            ] {
+                let Overlap::Proved(run) = c.proved_overlap(&k, ic, d, id, 0.5).unwrap() else {
+                    panic!("not proved");
+                };
+                for (x, y) in run.fractions.iter().flatten().zip([e, f].iter().flatten()) {
+                    assert!((x - y).abs() <= 1e-12, "{run:?}: {e:?} {f:?}");
+                }
+            }
+        }
+    }
+
+    /// solidcraft#40197: a line of 0.7 across a long one has both its ends within half a unit of
+    /// it, and so has one of 0.9 at 45 degrees; they cross at one point and are apart. One of
+    /// 0.9 along the long line, 0.3 beside it, runs with it.
+    #[test]
+    fn a_short_curve_across_another_is_apart_from_it() {
+        let k = Kernel::default();
+        let line = |a: [f64; 2], b: [f64; 2]| {
+            Curve::from(Line::from_points(
+                Point3::new(a[0], a[1], 0.0),
+                Point3::new(b[0], b[1], 0.0),
+                3,
+            ))
+        };
+        let long = line([0.0, 0.0], [10.0, 0.0]);
+        let whole = long.natural_interval();
+        let half = 0.45 * std::f64::consts::FRAC_1_SQRT_2;
+        for (short, along) in [
+            (line([4.0, -0.35], [4.0, 0.35]), false),
+            (line([4.0 - half, -half], [4.0 + half, half]), false),
+            (line([4.0, 0.3], [4.9, 0.3]), true),
+        ] {
+            let its = short.natural_interval();
+            for overlap in [
+                long.proved_overlap(&k, &whole, &short, &its, 0.5).unwrap(),
+                short.proved_overlap(&k, &its, &long, &whole, 0.5).unwrap(),
+            ] {
+                assert_eq!(matches!(overlap, Overlap::Proved(_)), along, "{overlap:?}");
+                assert_eq!(overlap == Overlap::Apart, !along, "{overlap:?}");
+            }
+        }
     }
 
     /// Two circles of radius 4 about the origin in z = 0 (#18163): a closed curve has no ends,

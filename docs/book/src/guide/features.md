@@ -852,6 +852,37 @@ the initial world position and direction. The saved `offset` can be a length exp
 `inspect.section.list` returns the saved section ID and reports `reference` and `stale`
 for attached planes.
 
+## Continuity between two bodies
+
+**Continuity Analysis** measures the seams inside a body: the gap, the angle and the curvature jump
+between the two faces at each edge. It also measures the seam between two surface bodies that are
+not joined, so you can check a surface against its neighbour before you stitch them.
+
+While the tool runs, click **First body**, then the first surface body in the view, then the second
+one. Click a free edge instead of a face to measure that edge alone. Two surface bodies, or a free
+edge of each, that are selected when the tool starts are measured at once. **Search distance** says
+how far apart two free edges may lie and still be one seam. The seam is coloured and listed as one
+inside a body. The two bodies are not changed.
+
+A seam ends where the shorter of its two edges ends. What is left of the longer edge has no
+partner: it is listed as **Open** with its length, and never counts as passed. How far apart the
+edges run makes no difference to that; only a piece no longer than the gap tolerance is left out.
+A free edge you picked on its own is open over its whole length when no edge of the other body lies
+within the search distance. Between two whole bodies such edges are their outline and are not
+listed. Edges that only cross at a point are no seam. A mesh body has no exact faces to measure and
+is refused.
+
+```json
+{"command": "inspect.continuity", "params": {"between": ["Side", "Top"], "search_mm": 0.5}}
+```
+
+Each entry of `between` is a body's name, or `{"body": "Side", "edges": [[20, 0, 4]]}` with points
+on its free edges (or `{"index": 3}`). `seams` lists what was measured, `open` the parts without a
+partner, and `summary.worst` is `open` while there is one or no seam was found. `summary.skipped`
+counts the free edges of whole bodies with no partner within the search distance. Two edges that
+meet at both ends but part by more than the search distance between them are counted in
+`summary.unmeasured`, and their edges are listed as open: a larger `search_mm` measures them.
+
 ## Comparing two bodies
 
 **Compare Bodies** (`inspect.compare`) lays two versions of one part over each other, such as a

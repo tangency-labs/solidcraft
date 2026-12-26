@@ -2899,6 +2899,23 @@ fn a_variable_fillet_of_one_radius_along_a_twice_notched_rim_is_the_constant_fil
     assert!((variable - constant).abs() < 1e-6 * constant, "{variable}, constant {constant}");
 }
 
+/// Two edges of a box that share a corner, picked 1.2 from it and at their middles, are the same two
+/// edges: a variable fillet takes both either way (#40234). It leaves out a pick whose edge an
+/// earlier pick had already, and a pick less than a 64th of the edge's length from its end was
+/// taken for the first edge of that corner, so the second of these was never rounded, without a word.
+#[test]
+fn a_variable_fillet_rounds_two_edges_picked_beside_their_corner() {
+    let volume_with = |picks: serde_json::Value| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 20, "body_name": "Block"}));
+        run(&mut s, "solid.fillet", json!({"edges": picks, "type": "variable", "radius": 0.5, "radius2": 0.8, "start": [0, 0, 20]}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", s.model.results);
+        volume(&mut s)
+    };
+    let (beside, middle) = (volume_with(json!([[1.2, 0, 20], [0, 1.2, 20]])), volume_with(json!([[50, 0, 20], [0, 50, 20]])));
+    assert!((beside - middle).abs() < 1e-9 * middle, "beside the corner {beside}, at the middle {middle}");
+}
+
 /// A disc with two round notches centred on its rim, the notches chamfered 2.045, then a
 /// curvature-continuous round of `radius` on what is left of the rim, with the tangent chain or
 /// without it (#38216).

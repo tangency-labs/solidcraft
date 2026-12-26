@@ -59,7 +59,9 @@ pub(crate) fn kind_of(hit: &Hit) -> Accept {
 /// The kinds a click with tool `cmd` acts on. A tool with no row takes everything.
 fn tool_kinds(cmd: &str) -> Accept {
     match cmd {
-        // It measures seams: a face it ignores lights nothing over the seam colours it draws.
+        // It measures seams: a face it ignores lights nothing over the seam colours it draws. A
+        // field of it waiting for a body takes its faces too.
+        "inspect.continuity" if crate::sketch_tools::between().active.is_some() => selection::EDGES | selection::FACES,
         "inspect.continuity" => selection::EDGES,
         _ => EVERYTHING,
     }

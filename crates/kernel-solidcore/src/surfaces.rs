@@ -687,7 +687,7 @@ pub(crate) fn edge_near(body: &Body, p: Vec3) -> Option<usize> {
 /// point off them, one whose nearest point lies inside it comes before one whose nearest point is
 /// an end; else the first.
 pub(crate) fn nearest_record_edge(record: &Brep, p: Vec3, reach: f64) -> Option<(f64, usize)> {
-    nearest_edge(record, p, reach, false)
+    nearest_edge(record.edges.iter().enumerate(), p, reach, None)
 }
 
 /// [`nearest_record_edge`] for a surface built on a rim (Ruled Surface, Surface Patch, Surface
@@ -696,15 +696,20 @@ pub(crate) fn nearest_record_edge(record: &Brep, p: Vec3, reach: f64) -> Option<
 /// point is the rim's (#41013). The seam of a coil or a bent pipe runs along it, as a path a user
 /// may pick, and is taken as any other edge.
 pub(crate) fn nearest_rim_edge(record: &Brep, p: Vec3, reach: f64) -> Option<(f64, usize)> {
-    nearest_edge(record, p, reach, true)
+    nearest_edge(record.edges.iter().enumerate(), p, reach, Some(record))
 }
 
-/// [`nearest_record_edge`], or with `rims_first` [`nearest_rim_edge`].
-fn nearest_edge(record: &Brep, p: Vec3, reach: f64, rims_first: bool) -> Option<(f64, usize)> {
+/// [`nearest_record_edge`] among some of a body's edges, each with its index.
+pub(crate) fn nearest_edge_of<'e>(edges: impl Iterator<Item = (usize, &'e b::Edge)>, p: Vec3, reach: f64) -> Option<(f64, usize)> {
+    nearest_edge(edges, p, reach, None)
+}
+
+/// [`nearest_edge_of`], or [`nearest_rim_edge`] given the record `rims_of` the edges are of.
+fn nearest_edge<'e>(edges: impl Iterator<Item = (usize, &'e b::Edge)>, p: Vec3, reach: f64, rims_of: Option<&Brep>) -> Option<(f64, usize)> {
     // As near: within a billionth of the body's size.
     let on = reach * 2e-8 + 1e-9;
     let mut best: Option<NearEdge> = None;
-    for (i, e) in record.edges.iter().enumerate() {
+    for (i, e) in edges {
         // An edge whose box is farther than the reach, or than the best so far, is not the nearest:
         // the closest point is solved only for the few edges near `p`.
         let mut held = solidcraft_geom::Aabb3::EMPTY;
@@ -715,7 +720,7 @@ fn nearest_edge(record: &Brep, p: Vec3, reach: f64, rims_first: bool) -> Option<
         }
         let Some((distance, inside)) = edge_from_point(e, p, on) else { continue };
         let found = NearEdge { distance, inside, index: i };
-        if best.as_ref().is_none_or(|b| found.comes_before(b, on, rims_first.then_some(record))) {
+        if best.as_ref().is_none_or(|b| found.comes_before(b, on, rims_of)) {
             best = Some(found);
         }
     }

@@ -2176,6 +2176,9 @@ pub struct Session {
     /// The seams `inspect.continuity` last measured, for the viewport to shade. View state: not
     /// part of the design and not an undo step.
     pub continuity: Vec<ContinuitySeam>,
+    /// The open pieces `inspect.continuity` found beside the seams between two bodies, shaded as
+    /// `continuity` is and view state as it is.
+    pub continuity_open: Vec<ContinuityOpen>,
     /// The faces Isocurve Analysis shows the isoparametric curves of, for the viewport to draw
     /// ([`Session::isocurve_lines`]). View state: not part of the design and not an undo step.
     pub isocurves: Vec<IsoPick>,
@@ -2531,6 +2534,16 @@ pub struct ContinuitySeam {
     pub details: status_details::ContinuityDetail,
 }
 
+/// A part of a body's open edge that `inspect.continuity` found no edge of the other body along,
+/// where the viewport shades it. View state only: the design is untouched.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct ContinuityOpen {
+    /// Points along the piece, in world coordinates.
+    pub points: Vec<Vec3>,
+    /// Which piece, how long, and the measurement that found it.
+    pub details: status_details::ContinuityOpenDetail,
+}
+
 /// The thickness of material behind each point of a body's display mesh, as a Thickness
 /// analysis measures it ([`Session::thickness_map`]): exact, from the body's faces, at the mesh's
 /// positions. View state only: the design is untouched.
@@ -2761,6 +2774,7 @@ pub struct InspectState {
     pub section: SectionState,
     pub analysis: Option<SurfaceAnalysis>,
     pub continuity: Vec<ContinuitySeam>,
+    pub continuity_open: Vec<ContinuityOpen>,
     pub isocurves: Vec<IsoPick>,
     pub control_nets: Vec<NetPick>,
     pub comb: Option<Arc<CombView>>,
@@ -2777,6 +2791,7 @@ impl Session {
             section: self.section_state(),
             analysis: self.analysis,
             continuity: self.continuity.clone(),
+            continuity_open: self.continuity_open.clone(),
             isocurves: self.isocurves.clone(),
             control_nets: self.control_nets.clone(),
             comb: self.comb.clone(),
@@ -2798,7 +2813,7 @@ impl Session {
         }
         self.analysis = state.analysis;
         // Requested analysis survives an edit; sampled world geometry does not.
-        self.continuity = if current { state.continuity } else { Vec::new() };
+        (self.continuity, self.continuity_open) = if current { (state.continuity, state.continuity_open) } else { (Vec::new(), Vec::new()) };
         self.isocurves = state.isocurves;
         self.control_nets = state.control_nets;
         self.comb = state.comb;
@@ -3285,6 +3300,7 @@ impl Session {
             surface_types: false,
             analysis: None,
             continuity: Vec::new(),
+            continuity_open: Vec::new(),
             isocurves: Vec::new(),
             control_nets: Vec::new(),
             comb: None,
@@ -7597,6 +7613,7 @@ impl Session {
             surface_types: false,
             analysis: None,
             continuity: Vec::new(),
+            continuity_open: Vec::new(),
             isocurves: Vec::new(),
             control_nets: Vec::new(),
             comb: None,
@@ -7893,6 +7910,7 @@ impl Session {
             surface_types: false,
             analysis: None,
             continuity: Vec::new(),
+            continuity_open: Vec::new(),
             isocurves: Vec::new(),
             control_nets: Vec::new(),
             comb: None,

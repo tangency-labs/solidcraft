@@ -150,16 +150,16 @@ impl Session {
             return;
         }
         let before = self.status_items();
-        if single && self.analysis.is_some() && !self.continuity.is_empty() {
+        if single && self.analysis.is_some() && self.continuity_shown() {
             if self.latest_analysis == Some(StatusId::Continuity) {
                 self.analysis = None;
             } else {
-                self.continuity.clear();
+                self.clear_continuity();
             }
         }
         self.single_surface_analysis = single;
         let shading = self.analysis.is_some();
-        let continuity = !self.continuity.is_empty();
+        let continuity = self.continuity_shown();
         let section = !self.section.is_empty();
         let isolate = self.visibility.before_isolate.is_some();
         let control_net = !self.control_nets.is_empty();
@@ -178,8 +178,8 @@ impl Session {
                 id => id,
             };
             let active = match id {
-                StatusId::SurfaceAnalysis => self.analysis.is_some() || (single && !self.continuity.is_empty()),
-                StatusId::Continuity => !self.continuity.is_empty(),
+                StatusId::SurfaceAnalysis => self.analysis.is_some() || (single && self.continuity_shown()),
+                StatusId::Continuity => self.continuity_shown(),
                 StatusId::Section => !self.section.is_empty(),
                 StatusId::Isolate => self.visibility.before_isolate.is_some(),
                 StatusId::ControlNet => !self.control_nets.is_empty(),
@@ -198,7 +198,7 @@ impl Session {
             && self.single_surface_analysis
         {
             match source {
-                StatusId::SurfaceAnalysis => self.continuity.clear(),
+                StatusId::SurfaceAnalysis => self.clear_continuity(),
                 StatusId::Continuity => self.analysis = None,
                 StatusId::Section | StatusId::Isolate | StatusId::ControlNet => {}
             }
@@ -206,7 +206,7 @@ impl Session {
         // A successful Continuity measurement may find only open boundaries and no seams.
         // An ended/empty effect cannot become the winning source on the next policy change.
         let shading = self.analysis.is_some();
-        let continuity = !self.continuity.is_empty();
+        let continuity = self.continuity_shown();
         let active = |source: &StatusId| match source {
             StatusId::SurfaceAnalysis => shading,
             StatusId::Continuity => continuity,
@@ -224,8 +224,8 @@ impl Session {
             self.status_activated(id);
         }
         self.latest_analysis = activated.filter(active).or(self.latest_analysis.filter(active)).or(remaining);
-        self.status_slot(StatusId::SurfaceAnalysis, self.analysis.is_some() || (self.single_surface_analysis && !self.continuity.is_empty()));
-        self.status_slot(StatusId::Continuity, !self.single_surface_analysis && !self.continuity.is_empty());
+        self.status_slot(StatusId::SurfaceAnalysis, self.analysis.is_some() || (self.single_surface_analysis && self.continuity_shown()));
+        self.status_slot(StatusId::Continuity, !self.single_surface_analysis && self.continuity_shown());
     }
 
     /// Current effects, derived without evaluating the model or changing any session state.
@@ -246,15 +246,21 @@ impl Session {
                 }
             })
             .or_else(|| {
-                (self.single_surface_analysis && !self.continuity.is_empty()).then_some((
+                (self.single_surface_analysis && self.continuity_shown()).then_some((
                     "inspect.continuity",
-                    StatusSetting::Continuity { edge_count: self.continuity.len() },
+                    StatusSetting::Continuity { edge_count: self.continuity.len() + self.continuity_open.len() },
                     false,
                 ))
             });
         let analysis = analysis.map(|(command, setting, has_key)| item(StatusId::SurfaceAnalysis, command, setting, has_key));
-        let continuity = (!self.single_surface_analysis && !self.continuity.is_empty())
-            .then(|| item(StatusId::Continuity, "inspect.continuity", StatusSetting::Continuity { edge_count: self.continuity.len() }, false));
+        let continuity = (!self.single_surface_analysis && self.continuity_shown()).then(|| {
+            item(
+                StatusId::Continuity,
+                "inspect.continuity",
+                StatusSetting::Continuity { edge_count: self.continuity.len() + self.continuity_open.len() },
+                false,
+            )
+        });
         let section = self.section.first().map(|plane| {
             item(
                 StatusId::Section,

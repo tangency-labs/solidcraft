@@ -1575,6 +1575,18 @@ fn base_scene_key_with_names(
         format!("{:?}", seam.verdict).hash(&mut h);
         seam.order.hash(&mut h);
         seam.points.first().map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]).hash(&mut h);
+        // Two seams between bodies can share an edge: the part each runs over sets them apart.
+        seam.details.length_mm.to_bits().hash(&mut h);
+    }
+    for piece in &app.session.continuity_open {
+        piece.details.body.hash(&mut h);
+        piece.details.edge.hash(&mut h);
+        piece.details.edge_fractions.map(f64::to_bits).hash(&mut h);
+        // The points are what is drawn: other stations along the same part draw another line.
+        piece.points.len().hash(&mut h);
+        for p in &piece.points {
+            [p.x, p.y, p.z].map(f64::to_bits).hash(&mut h);
+        }
     }
     // A Thickness analysis draws bodies from their triangles with a value at each corner
     // ([`thickness_of`]); its limits and focus only change the colours, while method and
@@ -4642,6 +4654,18 @@ fn continuity_seams(sc: &mut GpuScene, app: &SolveApp) {
         for w in seam.points.windows(2) {
             if let (Some(a), Some(b)) = (w.first(), w.get(1)) {
                 sc.line(a.to_f32(), b.to_f32(), col, width, true);
+            }
+        }
+    }
+    // An open piece beside a seam between two bodies has nothing to meet: the colour of a gap.
+    for (piece, detail) in s.continuity_open.iter().zip(s.continuity_open_details()) {
+        if !detail.current {
+            continue;
+        }
+        let col = sc.color(c4(continuity_color(&tk, None)));
+        for w in piece.points.windows(2) {
+            if let (Some(a), Some(b)) = (w.first(), w.get(1)) {
+                sc.line(a.to_f32(), b.to_f32(), col, seam_width(None), true);
             }
         }
     }

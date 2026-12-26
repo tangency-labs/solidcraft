@@ -11,7 +11,7 @@ use solidcraft_geom::prelude::*;
 use super::CommandSpec;
 use crate::params::{bad, bool_, direction3, num, num_any, str_, vec3};
 use crate::schema::{TypedContract, output_schema_for, surface_analysis as contract};
-use crate::{ContinuitySeam, Result, Session, SurfaceAnalysis, kernel};
+use crate::{ContinuityOpen, ContinuitySeam, Result, Session, SurfaceAnalysis, kernel, status_details};
 
 const ZEBRA: TypedContract<contract::ZebraParams> = TypedContract::new();
 const DRAFT: TypedContract<contract::DraftParams> = TypedContract::new();
@@ -130,7 +130,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .params(
             "body?: name (default: the visible bodies); edges?: [x,y,z] points or {\"index\": i} (default: every edge of the body; \
-             a pick must match one body); samples?: 3…257 stations along each edge, ends included (default 33); \
+             a pick must match one body); between?: two surface bodies that are not joined, each its name or \
+             {\"body\": name, \"edges\": [picks of its open edges]}: measures the seams where their open edges run along each other \
+             within search_mm? (default 0.5); samples?: 3…257 stations along each edge, ends included (default 33); \
              gap_tolerance_mm? (default 0.001), angle_tolerance_deg? (default 1), curvature_tolerance_per_mm? (default 0.01), \
              curvature_change_tolerance_per_mm2? (default 0.001), curvature_change_rate_tolerance_per_mm3? (default 0.0001); \
              add?: true keeps the seams already shaded and adds these (measuring an edge again replaces it); \
@@ -138,7 +140,9 @@ pub static COMMANDS: &[CommandSpec] = &[
              jump of the curvature's change across the seam dκ/ds (G3) and of that change's rate d²κ/ds² (G4), from the \
              faces' exact derivatives, as {value, at: [x,y,z], edge_fraction}; its order (g0…g4: the highest every station \
              meets within the tolerances, null where the faces do not meet), its verdict (smooth: g2 or better, \
-             curvature_jump, sharp or gap) and a summary; the seams are shaded in the viewport",
+             curvature_jump, sharp or gap) and a summary; the seams are shaded in the viewport. With between: seams (the same values, \
+             bodies, edges and edge_fractions the seam runs over) and open: the parts of those edges without a partner, each with \
+             length_mm; summary.worst is open while there is one or no seam was found",
         ),
 ];
 
@@ -155,7 +159,7 @@ impl Session {
             Some("inspect.curvature_comb")
         } else if !self.isocurves.is_empty() {
             Some("inspect.isocurve")
-        } else if !self.continuity.is_empty() {
+        } else if self.continuity_shown() {
             Some("inspect.continuity")
         } else {
             None
@@ -179,7 +183,7 @@ impl Session {
             self.isocurves.clear();
         }
         if keep != Some("inspect.continuity") {
-            self.continuity.clear();
+            self.clear_continuity();
         }
         self.status_analysis_changed(None);
         // Only what is shown: an open feature editor stays valid (#10687).
@@ -1633,7 +1637,7 @@ fn inward_normals(
 fn continuity(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.continuity";
     if bool_(p, "clear").unwrap_or(false) {
-        s.continuity.clear();
+        s.clear_continuity();
         s.status_analysis_changed(None);
         s.refresh_display();
         return serde_json::to_value(contract::ContinuityResult::Cleared {
@@ -1658,7 +1662,13 @@ fn continuity(s: &mut Session, p: &Value) -> Result<Value> {
         curvature_change_per_mm2: tolerance(p, "curvature_change_tolerance_per_mm2", default.curvature_change_per_mm2)?,
         curvature_change_rate_per_mm3: tolerance(p, "curvature_change_rate_tolerance_per_mm3", default.curvature_change_rate_per_mm3)?,
     };
-    let picks = edge_picks(p)?;
+    if p.get("between").is_some() {
+        return continuity_between(s, p, samples, tolerances);
+    }
+    if p.get("search_mm").is_some() {
+        return Err(bad(cmd, "`search_mm` goes with `between`: the distance within which two bodies' edges are one seam"));
+    }
+    let picks = edge_picks(p.get("edges"))?;
     let st = s.world_state()?;
     let named = str_(p, "body");
     let candidates: Vec<&solidcraft_doc::ModelBody> = match named {
@@ -1704,37 +1714,7 @@ fn continuity(s: &mut Session, p: &Value) -> Result<Value> {
         let mut rows = Vec::new();
         for seam in &report.seams {
             summary.count(seam.verdict, seam.order);
-            seams.push(ContinuitySeam {
-                body: body.name.clone(),
-                edge: seam.edge,
-                points: seam.points.clone(),
-                verdict: seam.verdict,
-                order: seam.order,
-                details: crate::status_details::ContinuityDetail {
-                    body: body.name.clone(),
-                    edge: seam.edge,
-                    samples: seam.samples,
-                    gap_tolerance_mm: tolerances.gap_mm,
-                    angle_tolerance_deg: tolerances.angle_deg,
-                    curvature_tolerance_per_mm: tolerances.curvature_per_mm,
-                    gap_mm: seam.gap_mm.value,
-                    normal_angle_deg: seam.normal_angle_deg.value,
-                    curvature_jump_per_mm: seam.curvature_jump_per_mm.value,
-                    length_mm: seam.length,
-                    verdict: seam.verdict.into(),
-                    gap_at: [seam.gap_mm.at.x, seam.gap_mm.at.y, seam.gap_mm.at.z],
-                    gap_fraction: seam.gap_mm.edge_fraction,
-                    normal_angle_at: [seam.normal_angle_deg.at.x, seam.normal_angle_deg.at.y, seam.normal_angle_deg.at.z],
-                    normal_angle_fraction: seam.normal_angle_deg.edge_fraction,
-                    curvature_jump_at: [seam.curvature_jump_per_mm.at.x, seam.curvature_jump_per_mm.at.y, seam.curvature_jump_per_mm.at.z],
-                    curvature_jump_fraction: seam.curvature_jump_per_mm.edge_fraction,
-                    skipped: report.skipped,
-                    unmeasured: report.unmeasured,
-                    current: true,
-                    geometry_key: body.geometry_key(),
-                    feature: body.feature,
-                },
-            });
+            seams.push(shown_seam(body, seam, tolerances, [report.skipped, report.unmeasured], None));
             rows.push(contract::EdgeReport {
                 edge: seam.edge,
                 length_mm: seam.length,
@@ -1754,26 +1734,17 @@ fn continuity(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if bool_(p, "add").unwrap_or(false) {
         // The seams shown stay; an edge measured again takes its new reading.
-        s.continuity.retain(|kept| !seams.iter().any(|new| new.body == kept.body && new.edge == kept.edge));
+        s.continuity.retain(|kept| kept.details.between.is_some() || !seams.iter().any(|new| new.body == kept.body && new.edge == kept.edge));
         s.continuity.extend(seams);
     } else {
+        s.clear_continuity();
         s.continuity = seams;
     }
-    if !s.continuity.is_empty() {
-        s.analyses_off(Some("inspect.continuity"));
-    }
-    s.status_analysis_changed(Some(crate::status_items::StatusId::Continuity));
-    s.refresh_display();
+    show_continuity(s);
     serde_json::to_value(contract::ContinuityResult::Measured {
         analysis: "continuity".into(),
         samples,
-        tolerances: contract::Tolerances {
-            gap_mm: tolerances.gap_mm,
-            angle_deg: tolerances.angle_deg,
-            curvature_per_mm: tolerances.curvature_per_mm,
-            curvature_change_per_mm2: tolerances.curvature_change_per_mm2,
-            curvature_change_rate_per_mm3: tolerances.curvature_change_rate_per_mm3,
-        },
+        tolerances: tolerances_used(tolerances),
         bodies,
         summary: contract::Summary {
             edges: summary.edges,
@@ -1789,6 +1760,246 @@ fn continuity(s: &mut Session, p: &Value) -> Result<Value> {
         param_warnings: Vec::new(),
     })
     .map_err(|e| bad(cmd, e.to_string()))
+}
+
+/// Continuity Analysis just measured: it is the view analysis on now, if it shows anything.
+fn show_continuity(s: &mut Session) {
+    if s.continuity_shown() {
+        s.analyses_off(Some("inspect.continuity"));
+    }
+    s.status_analysis_changed(Some(crate::status_items::StatusId::Continuity));
+    s.refresh_display();
+}
+
+/// `inspect.continuity` with `between`: the seams between the open edges of two bodies that are
+/// not joined, measured and judged as the seams inside one body are, and the parts of those edges
+/// the other body has nothing along. The two bodies are taken in the design's order, so a reply
+/// does not depend on which was named first.
+fn continuity_between(s: &mut Session, p: &Value, samples: usize, tolerances: kernel::ContinuityTolerances) -> Result<Value> {
+    let cmd = "inspect.continuity";
+    if p.get("body").is_some() || p.get("edges").is_some() {
+        return Err(bad(cmd, "`between` names its bodies and edges itself: leave `body` and `edges` out"));
+    }
+    let search_mm = match p.get("search_mm") {
+        None => kernel::DEFAULT_SEARCH_MM,
+        Some(v) => match v.as_f64() {
+            Some(x) if x > 0.0 && x < 1e9 => x,
+            _ => return Err(bad(cmd, "`search_mm` must be a finite number above 0")),
+        },
+    };
+    let two = || bad(cmd, "`between` is two bodies, each a name or {\"body\": name, \"edges\": [picks]}");
+    let [one, other] = p.get("between").and_then(Value::as_array).map(Vec::as_slice).ok_or_else(two)? else { return Err(two()) };
+    let st = s.world_state()?;
+    let mut sides = Vec::with_capacity(2);
+    for entry in [one, other] {
+        let name = entry.as_str().or_else(|| str_(entry, "body")).ok_or_else(two)?;
+        let at = st.bodies.iter().position(|b| b.name == name).ok_or_else(|| bad(cmd, format!("no body `{name}`")))?;
+        let picks = edge_picks(entry.get("edges"))?;
+        if entry.is_object() && picks.is_empty() {
+            return Err(bad(cmd, format!("name an open edge of `{name}` in `edges`, or give its name alone for all of them")));
+        }
+        sides.push((at, picks));
+    }
+    sides.sort_by_key(|(at, _)| *at);
+    let mut found: Vec<(&solidcraft_doc::ModelBody, Vec<usize>)> = Vec::with_capacity(2);
+    let mut asked = Vec::with_capacity(2);
+    for (at, picks) in &sides {
+        let body = st.bodies.get(*at).ok_or_else(two)?;
+        let edges = open_edges(body, picks)?;
+        let edges = if picks.is_empty() { Vec::new() } else { edges };
+        asked.push(status_details::ContinuitySide::of(body, edges.clone()));
+        found.push((body, edges));
+    }
+    let ([(first, edges_a), (second, edges_b)], Ok(bodies)) = (found.as_slice(), <[status_details::ContinuitySide; 2]>::try_from(asked)) else {
+        return Err(two());
+    };
+    if first.name == second.name {
+        return Err(bad(cmd, format!("`between` names `{}` twice: leave it out to measure the seams inside one body", first.name)));
+    }
+    let report = kernel::seams_between([&first.body, &second.body], [edges_a, edges_b], search_mm, samples, tolerances)?;
+    let search = status_details::ContinuitySearch { search_mm, bodies };
+    let names = [first.name.clone(), second.name.clone()];
+    let mut summary = Summary { skipped: report.skipped, unmeasured: report.unmeasured, ..Summary::default() };
+    let mut shown = Vec::new();
+    let mut seams = Vec::new();
+    for kernel::SeamBetween { edges, along, report: seam } in &report.seams {
+        summary.count(seam.verdict, seam.order);
+        let between = status_details::ContinuityBetween { body: second.name.clone(), edge: edges[1], edge_fractions: *along, search: search.clone() };
+        shown.push(shown_seam(first, seam, tolerances, [report.skipped, report.unmeasured], Some(between)));
+        seams.push(contract::BetweenSeam {
+            bodies: names.clone(),
+            edges: *edges,
+            edge_fractions: *along,
+            length_mm: seam.length,
+            samples: seam.samples,
+            gap_mm: metric(seam.gap_mm),
+            normal_angle_deg: metric(seam.normal_angle_deg),
+            curvature_jump_per_mm: metric(seam.curvature_jump_per_mm),
+            curvature_change_jump_per_mm2: metric(seam.curvature_change_jump_per_mm2),
+            curvature_change_rate_jump_per_mm3: metric(seam.curvature_change_rate_jump_per_mm3),
+            order: seam.order.map(|g| g.as_str().to_string()),
+            verdict: verdict(seam.verdict),
+        });
+    }
+    let mut pieces = Vec::new();
+    let mut open = Vec::new();
+    for piece in &report.open {
+        let body = if piece.body == 0 { first } else { second };
+        let (Some(start), Some(end)) = (piece.points.first(), piece.points.last()) else { continue };
+        open.push(contract::OpenEdge {
+            body: body.name.clone(),
+            edge: piece.edge,
+            edge_fractions: piece.along,
+            length_mm: piece.length,
+            ends: [(*start).into(), (*end).into()],
+        });
+        pieces.push(ContinuityOpen {
+            points: piece.points.clone(),
+            details: status_details::ContinuityOpenDetail {
+                body: body.name.clone(),
+                edge: piece.edge,
+                edge_fractions: piece.along,
+                length_mm: piece.length,
+                samples,
+                gap_tolerance_mm: tolerances.gap_mm,
+                angle_tolerance_deg: tolerances.angle_deg,
+                curvature_tolerance_per_mm: tolerances.curvature_per_mm,
+                search: search.clone(),
+                current: true,
+            },
+        });
+    }
+    if bool_(p, "add").unwrap_or(false) {
+        // Everything shown stays but what an earlier measurement of these two bodies found.
+        s.continuity.retain(|kept| !kept.details.between.as_ref().is_some_and(|b| b.search.same_bodies(&search)));
+        s.continuity_open.retain(|kept| !kept.details.search.same_bodies(&search));
+    } else {
+        s.clear_continuity();
+    }
+    s.continuity.extend(shown);
+    s.continuity_open.extend(pieces);
+    show_continuity(s);
+    let worst = match summary.worst() {
+        // Nothing passes that was not measured whole.
+        Some(worst) if open.is_empty() && summary.unmeasured == 0 => match worst {
+            kernel::SeamVerdict::Smooth => contract::BetweenVerdict::Smooth,
+            kernel::SeamVerdict::CurvatureJump => contract::BetweenVerdict::CurvatureJump,
+            kernel::SeamVerdict::Sharp => contract::BetweenVerdict::Sharp,
+            kernel::SeamVerdict::Gap => contract::BetweenVerdict::Gap,
+        },
+        _ => contract::BetweenVerdict::Open,
+    };
+    serde_json::to_value(contract::ContinuityResult::Between {
+        analysis: "continuity".into(),
+        samples,
+        search_mm,
+        tolerances: tolerances_used(tolerances),
+        between: names,
+        seams,
+        summary: contract::BetweenSummary {
+            edges: summary.edges,
+            smooth: summary.smooth,
+            curvature_jump: summary.curvature_jump,
+            sharp: summary.sharp,
+            gap: summary.gap,
+            open: open.len(),
+            // From 0: a sum of no floats is -0.
+            open_length_mm: open.iter().fold(0.0, |length, piece| length + piece.length_mm),
+            skipped: summary.skipped,
+            unmeasured: summary.unmeasured,
+            orders: summary.orders(),
+            worst,
+        },
+        open,
+        param_warnings: Vec::new(),
+    })
+    .map_err(|e| bad(cmd, e.to_string()))
+}
+
+/// The open edges of `body` that `picks` mean (none: all of them), for a measurement between two
+/// bodies: refused, with the body named, where it has none to measure along.
+fn open_edges(body: &solidcraft_doc::ModelBody, picks: &[kernel::EdgePick]) -> Result<Vec<usize>> {
+    let cmd = "inspect.continuity";
+    if body.body.is_mesh() {
+        return Err(bad(cmd, format!("`{}` is a mesh body: continuity between two bodies needs the exact faces of surface bodies", body.name)));
+    }
+    let edges = kernel::pick_open_edges(&body.body, picks)?;
+    if edges.is_empty() {
+        return Err(bad(
+            cmd,
+            format!("`{}` has no open edge: continuity between two bodies is measured along the open edges of surface bodies", body.name),
+        ));
+    }
+    Ok(edges)
+}
+
+impl Session {
+    /// Whether `body` (with `edge`: that edge of it) can be one of the two `inspect.continuity`
+    /// measures `between`: what a pick in the window asks before it takes the body.
+    ///
+    /// # Errors
+    /// As the command refuses it: an unknown body, a mesh body, a body without an open edge, an
+    /// edge that is not open.
+    pub fn continuity_side(&self, body: &str, edge: Option<usize>) -> Result<()> {
+        let st = self.world_state()?;
+        let found = st.body(body).ok_or_else(|| bad("inspect.continuity", format!("no body `{body}`")))?;
+        let picks: Vec<kernel::EdgePick> = edge.map(kernel::EdgePick::Index).into_iter().collect();
+        open_edges(found, &picks).map(|_| ())
+    }
+}
+
+/// The seam `seam` of `body` as the viewport shades it and its details list it; `counts`: the
+/// edges its measurement left out and could not measure.
+fn shown_seam(
+    body: &solidcraft_doc::ModelBody,
+    seam: &kernel::SeamReport,
+    tolerances: kernel::ContinuityTolerances,
+    [skipped, unmeasured]: [usize; 2],
+    between: Option<status_details::ContinuityBetween>,
+) -> ContinuitySeam {
+    ContinuitySeam {
+        body: body.name.clone(),
+        edge: seam.edge,
+        points: seam.points.clone(),
+        verdict: seam.verdict,
+        order: seam.order,
+        details: status_details::ContinuityDetail {
+            body: body.name.clone(),
+            edge: seam.edge,
+            samples: seam.samples,
+            gap_tolerance_mm: tolerances.gap_mm,
+            angle_tolerance_deg: tolerances.angle_deg,
+            curvature_tolerance_per_mm: tolerances.curvature_per_mm,
+            gap_mm: seam.gap_mm.value,
+            normal_angle_deg: seam.normal_angle_deg.value,
+            curvature_jump_per_mm: seam.curvature_jump_per_mm.value,
+            length_mm: seam.length,
+            verdict: seam.verdict.into(),
+            gap_at: [seam.gap_mm.at.x, seam.gap_mm.at.y, seam.gap_mm.at.z],
+            gap_fraction: seam.gap_mm.edge_fraction,
+            normal_angle_at: [seam.normal_angle_deg.at.x, seam.normal_angle_deg.at.y, seam.normal_angle_deg.at.z],
+            normal_angle_fraction: seam.normal_angle_deg.edge_fraction,
+            curvature_jump_at: [seam.curvature_jump_per_mm.at.x, seam.curvature_jump_per_mm.at.y, seam.curvature_jump_per_mm.at.z],
+            curvature_jump_fraction: seam.curvature_jump_per_mm.edge_fraction,
+            skipped,
+            unmeasured,
+            between,
+            current: true,
+            geometry_key: body.geometry_key(),
+            feature: body.feature,
+        },
+    }
+}
+
+/// The tolerances a reply names.
+fn tolerances_used(tolerances: kernel::ContinuityTolerances) -> contract::Tolerances {
+    contract::Tolerances {
+        gap_mm: tolerances.gap_mm,
+        angle_deg: tolerances.angle_deg,
+        curvature_per_mm: tolerances.curvature_per_mm,
+        curvature_change_per_mm2: tolerances.curvature_change_per_mm2,
+        curvature_change_rate_per_mm3: tolerances.curvature_change_rate_per_mm3,
+    }
 }
 
 fn verdict(value: kernel::SeamVerdict) -> contract::Verdict {
@@ -1815,10 +2026,10 @@ fn tolerance(p: &Value, key: &str, default: f64) -> Result<f64> {
     }
 }
 
-/// The `edges` parameter: points on the edges to measure, or `{"index": i}` entries in the
-/// display mesh's edge order. Absent (or an empty list) means every edge of the body.
-fn edge_picks(p: &Value) -> Result<Vec<kernel::EdgePick>> {
-    let Some(value) = p.get("edges") else { return Ok(Vec::new()) };
+/// An `edges` list: points on the edges to measure, or `{"index": i}` entries in the display
+/// mesh's edge order. Absent (or an empty list) means every edge of the body.
+fn edge_picks(value: Option<&Value>) -> Result<Vec<kernel::EdgePick>> {
+    let Some(value) = value else { return Ok(Vec::new()) };
     let Some(list) = value.as_array() else {
         return Err(bad("inspect.continuity", "`edges` must be a list of [x,y,z] points or {\"index\": i} entries"));
     };
@@ -2615,6 +2826,302 @@ mod tests {
         assert_eq!(s.continuity.len(), 1, "without `add` the shading starts over");
         s.execute("inspect.continuity", &json!({"add": true})).unwrap();
         assert_eq!(s.continuity.len(), 12, "every edge once");
+    }
+
+    /// A sheet named `name`: the sketched curve `curve` extruded `height` along Z.
+    fn sheet(s: &mut Session, name: &str, curve: (&str, Value), height: f64) {
+        let sketch = format!("{name} path");
+        s.execute("sketch.create", &json!({"plane": "XY", "name": sketch})).unwrap();
+        let drawn = s.execute(curve.0, &curve.1).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let params = json!({"sketch": sketch, "curves": drawn["created"]["curves"], "distance": height, "body_name": name});
+        s.execute("surface.extrude", &params).unwrap();
+    }
+
+    fn line(from: [f64; 2], to: [f64; 2]) -> (&'static str, Value) {
+        ("sketch.line", json!({"points": [from, to]}))
+    }
+
+    /// A design with sheet Side, the line (0, 0) to (20, 0) extruded 8 mm, and sheet Top beside it
+    /// from `curve`.
+    fn side_and_top(curve: (&str, Value), height: f64) -> Session {
+        let mut s = Session::default();
+        sheet(&mut s, "Side", line([0.0, 0.0], [20.0, 0.0]), 8.0);
+        sheet(&mut s, "Top", curve, height);
+        s
+    }
+
+    /// The five sheets Top of #40197's table with their heights: in line with Side, moved 0.02 mm
+    /// across it, turned 1.5 degrees about the seam, a tangent arc of diameter 20, and in line but
+    /// only 5 mm high.
+    fn tops() -> [((&'static str, Value), f64); 5] {
+        let turn = 1.5f64.to_radians();
+        [
+            (line([20.0, 0.0], [32.0, 0.0]), 8.0),
+            (line([20.0, 0.02], [32.0, 0.02]), 8.0),
+            (line([20.0, 0.0], [20.0 + 12.0 * turn.det_cos(), 12.0 * turn.det_sin()]), 8.0),
+            (("sketch.arc.center_point", json!({"center": [20, 10], "start": [20, 0], "end": [30, 10]})), 8.0),
+            (line([20.0, 0.0], [32.0, 0.0]), 5.0),
+        ]
+    }
+
+    /// The gap, angle and curvature jump a seam row reads.
+    fn measures(row: &Value) -> [f64; 3] {
+        ["gap_mm", "normal_angle_deg", "curvature_jump_per_mm"].map(|key| row[key]["value"].as_f64().unwrap_or_else(|| panic!("no {key} in {row}")))
+    }
+
+    fn near(a: f64, b: f64, by: f64) -> bool {
+        (a - b).abs() <= by
+    }
+
+    /// The seam between two bodies that are not joined (#40197), with the default tolerances: its
+    /// gap, angle, curvature jump, order and length are what the two sheets were drawn with, the
+    /// part of the taller sheet's edge past the shorter one is open with its length, and the reply
+    /// is the same whichever body is named first. The design is not touched.
+    #[test]
+    fn continuity_between_two_sheets_reads_what_they_were_drawn_with() {
+        let expected = [
+            ([0.0, 0.0, 0.0], json!("g4"), "smooth", 8.0),
+            ([0.02, 0.0, 0.0], json!(null), "gap", 8.0),
+            ([0.0, 1.5, 0.0], json!("g0"), "sharp", 8.0),
+            ([0.0, 0.0, 0.1], json!("g1"), "curvature_jump", 8.0),
+            ([0.0, 0.0, 0.0], json!("g4"), "open", 5.0),
+        ];
+        for ((curve, height), (values, order, worst, length)) in tops().into_iter().zip(expected) {
+            let mut s = side_and_top(curve, height);
+            let (doc, undo, bodies) = (s.doc.clone(), s.undo.len(), s.model.state());
+            let v = s.execute("inspect.continuity", &json!({"between": ["Side", "Top"]})).unwrap();
+            let [seam] = v["seams"].as_array().unwrap().as_slice() else { panic!("one seam: {v}") };
+            for (got, want) in measures(seam).into_iter().zip(values) {
+                assert!(near(got, want, 1e-9), "{got} for {want}: {seam}");
+            }
+            assert_eq!(seam["order"], order, "{seam}");
+            assert!(near(seam["length_mm"].as_f64().unwrap(), length, 1e-9), "{seam}");
+            assert_eq!(seam["bodies"], json!(["Side", "Top"]));
+            assert_eq!(v["search_mm"], json!(0.5), "the distance used is in the reply");
+            assert_eq!(v["summary"]["worst"], json!(worst), "{v}");
+            let open = v["open"].as_array().unwrap();
+            if height < 8.0 {
+                let [piece] = open.as_slice() else { panic!("one open piece: {v}") };
+                assert_eq!(piece["body"], json!("Side"));
+                assert!(near(piece["length_mm"].as_f64().unwrap(), 3.0, 1e-9), "{piece}");
+                assert_eq!((v["summary"]["smooth"].clone(), v["summary"]["open"].clone()), (json!(1), json!(1)), "{v}");
+            } else {
+                assert!(open.is_empty(), "{v}");
+                assert_eq!(v["summary"]["open_length_mm"].to_string(), "0.0", "{v}");
+            }
+            // The worst spot is a point of the seam.
+            let at: [f64; 3] = serde_json::from_value(seam["normal_angle_deg"]["at"].clone()).unwrap();
+            assert!(near(at[0], 20.0, 1e-9) && near(at[1], 0.0, 1e-9) && (0.0..=8.0).contains(&at[2]), "{seam}");
+            assert_eq!(s.execute("inspect.continuity", &json!({"between": ["Top", "Side"]})).unwrap(), v, "the order of the bodies");
+            // Shaded and listed as a seam inside a body, with the other body beside it.
+            assert_eq!((s.continuity.len(), s.continuity_open.len()), (1, open.len()));
+            let details = s.execute("view.status_details", &json!({})).unwrap();
+            let row = &details["continuity"][0];
+            assert_eq!(row["gap_mm"], seam["gap_mm"]["value"]);
+            assert_eq!(
+                (row["between"]["body"].clone(), row["between"]["search_mm"].clone(), row["current"].clone()),
+                (json!("Top"), json!(0.5), json!(true))
+            );
+            assert_eq!(s.active_analysis(), Some("inspect.continuity"));
+            assert!(std::sync::Arc::ptr_eq(&doc, &s.doc) && std::sync::Arc::ptr_eq(&bodies, &s.model.state()));
+            assert_eq!(s.undo.len(), undo, "no undo step");
+        }
+    }
+
+    /// Stitched, the seam inside the new body reads the numbers measured between the two before.
+    #[test]
+    fn continuity_between_two_sheets_reads_as_their_stitched_seam() {
+        let [flat, _, turned, arc, _] = tops();
+        for (curve, height) in [flat, turned, arc] {
+            let mut s = side_and_top(curve, height);
+            let v = s.execute("inspect.continuity", &json!({"between": ["Side", "Top"]})).unwrap();
+            let before = v["seams"][0].clone();
+            s.execute("surface.stitch", &json!({"bodies": ["Side", "Top"], "allow_open": true})).unwrap();
+            let v = s.execute("inspect.continuity", &json!({"body": "Side", "edges": [[20, 0, 4]]})).unwrap();
+            let after = &edges(&v)[0];
+            for (a, b) in measures(&before).into_iter().zip(measures(after)) {
+                assert!(near(a, b, 1e-9), "{before} then {after}");
+            }
+            assert_eq!((&before["order"], &before["verdict"]), (&after["order"], &after["verdict"]));
+            assert!(near(before["length_mm"].as_f64().unwrap(), after["length_mm"].as_f64().unwrap(), 1e-9), "{before} then {after}");
+        }
+    }
+
+    /// Edges that cross at a point are no seam: nothing was measured, so nothing passes.
+    #[test]
+    fn continuity_between_sheets_that_cross_finds_no_seam() {
+        let mut s = side_and_top(line([10.0, -5.0], [10.0, 5.0]), 8.0);
+        let v = s.execute("inspect.continuity", &json!({"between": ["Side", "Top"]})).unwrap();
+        assert_eq!((v["seams"].clone(), v["summary"]["edges"].clone(), v["summary"]["worst"].clone()), (json!([]), json!(0), json!("open")), "{v}");
+        assert_eq!(v["summary"]["skipped"], json!(8), "both outlines: {v}");
+        // An edge asked for is open over its whole length.
+        let v = s.execute("inspect.continuity", &json!({"between": [{"body": "Side", "edges": [[5, 0, 8]]}, "Top"]})).unwrap();
+        assert_eq!((v["seams"].clone(), v["summary"]["open"].clone()), (json!([]), json!(1)), "{v}");
+        assert!(near(v["summary"]["open_length_mm"].as_f64().unwrap(), 20.0, 1e-9), "{v}");
+        assert_eq!((s.continuity.len(), s.continuity_open.len()), (0, 1), "shaded as open");
+        assert!(status(&mut s).iter().any(|item| item.command == "inspect.continuity"), "an open piece alone is on show");
+        s.execute("inspect.continuity", &json!({"clear": true})).unwrap();
+        assert!(!s.continuity_shown() && s.active_analysis().is_none());
+    }
+
+    /// One free edge of each body measures that pair alone, and the search distance decides what
+    /// is one seam.
+    #[test]
+    fn continuity_between_two_free_edges_and_a_search_distance() {
+        let mut s = side_and_top(line([20.3, 0.0], [32.0, 0.0]), 8.0);
+        let picked = json!([{"body": "Side", "edges": [[20, 0, 4]]}, {"body": "Top", "edges": [[20.3, 0, 4]]}]);
+        let v = s.execute("inspect.continuity", &json!({"between": picked})).unwrap();
+        // A slit in the plane of both sheets is a gap though their surfaces run on.
+        assert!(near(measures(&v["seams"][0])[0], 0.3, 1e-9), "{v}");
+        assert_eq!((v["summary"]["worst"].clone(), v["summary"]["open"].clone()), (json!("gap"), json!(0)), "{v}");
+        let index = v["seams"][0]["edges"].clone();
+        let by_index = json!([{"body": "Side", "edges": [{"index": index[0]}]}, {"body": "Top", "edges": [{"index": index[1]}]}]);
+        assert_eq!(s.execute("inspect.continuity", &json!({"between": by_index})).unwrap(), v);
+        // Closer than the slit there is no partner: both edges are open.
+        let v = s.execute("inspect.continuity", &json!({"between": picked, "search_mm": 0.1})).unwrap();
+        assert_eq!(
+            (v["summary"]["edges"].clone(), v["summary"]["open"].clone(), v["summary"]["worst"].clone()),
+            (json!(0), json!(2), json!("open")),
+            "{v}"
+        );
+        assert!(near(v["summary"]["open_length_mm"].as_f64().unwrap(), 16.0, 1e-9), "{v}");
+        // Of the whole bodies nothing was asked for by name: all eight edges are outline, none is
+        // listed as open and no pair is left unmeasured. Without a seam nothing passes.
+        let v = s.execute("inspect.continuity", &json!({"between": ["Side", "Top"], "search_mm": 0.1})).unwrap();
+        assert_eq!((v["seams"].clone(), v["open"].clone()), (json!([]), json!([])), "{v}");
+        let count = |key: &str| v["summary"][key].as_u64();
+        assert_eq!(["edges", "open", "skipped", "unmeasured"].map(count), [0, 0, 8, 0].map(Some), "{v}");
+        assert_eq!(v["summary"]["worst"], json!("open"), "{v}");
+    }
+
+    /// What is left of the longer edge is open however far off the other runs: 0.3 mm of an 8 mm
+    /// edge beside one 7.7 mm long and 0.4 mm away.
+    #[test]
+    fn continuity_between_lists_a_remainder_shorter_than_the_gap() {
+        let mut s = side_and_top(line([20.0, 0.4], [32.0, 0.4]), 7.7);
+        let v = s.execute("inspect.continuity", &json!({"between": ["Side", "Top"]})).unwrap();
+        let [seam] = v["seams"].as_array().unwrap().as_slice() else { panic!("one seam: {v}") };
+        assert!(near(measures(seam)[0], 0.4, 1e-9) && near(seam["length_mm"].as_f64().unwrap(), 7.7, 1e-9), "{seam}");
+        let [piece] = v["open"].as_array().unwrap().as_slice() else { panic!("one open piece: {v}") };
+        assert_eq!(piece["body"], json!("Side"));
+        assert!(near(piece["length_mm"].as_f64().unwrap(), 0.3, 1e-9), "{piece}");
+        assert_eq!(v["summary"]["worst"], json!("open"), "{v}");
+    }
+
+    /// `add` replaces what an earlier measurement of the same two bodies found and keeps the rest;
+    /// a change of either body ends the reading's hold on the geometry.
+    #[test]
+    fn continuity_between_joins_the_seams_shown_and_follows_both_bodies() {
+        let mut s = side_and_top(line([20.0, 0.0], [32.0, 0.0]), 5.0);
+        s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [0, 40, 0], "body_name": "Block"})).unwrap();
+        s.execute("inspect.continuity", &json!({"body": "Block"})).unwrap();
+        for between in [["Side", "Top"], ["Top", "Side"]] {
+            s.execute("inspect.continuity", &json!({"between": between, "add": true})).unwrap();
+            assert_eq!((s.continuity.len(), s.continuity_open.len()), (13, 1), "measured again, not added twice");
+        }
+        let undo = s.undo.len();
+        assert!(s.continuity_details().iter().all(|row| row.current) && s.continuity_open_details().iter().all(|row| row.current));
+        s.execute("solid.move", &json!({"bodies": ["Top"], "translate": [0, 1, 0]})).unwrap();
+        assert_eq!(s.continuity_details().iter().filter(|row| !row.current).count(), 1, "the seam to the moved body alone");
+        assert!(s.continuity_open_details().iter().all(|row| !row.current));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.undo.len(), undo);
+        assert!(s.continuity_details().iter().all(|row| row.current));
+        s.execute("inspect.continuity", &json!({"body": "Block", "edges": [{"index": 0}]})).unwrap();
+        assert_eq!((s.continuity.len(), s.continuity_open.len()), (1, 0), "without `add` the shading starts over");
+    }
+
+    /// Top moved before Side in the timeline turns the design's order of the two round: measured
+    /// again they are still the same two bodies, not added twice.
+    #[test]
+    fn continuity_between_two_bodies_is_one_measurement_whatever_their_order() {
+        let mut s = side_and_top(line([20.0, 0.0], [32.0, 0.0]), 5.0);
+        let measure =
+            |s: &mut Session| s.execute("inspect.continuity", &json!({"between": ["Side", "Top"], "add": true})).unwrap()["between"].clone();
+        assert_eq!(measure(&mut s), json!(["Side", "Top"]));
+        let top = s.doc.features.last().unwrap().name.clone();
+        for (position, feature) in ["Top path", top.as_str()].into_iter().enumerate() {
+            s.execute("timeline.reorder", &json!({"feature": feature, "position": position})).unwrap();
+        }
+        assert_eq!(s.continuity.len(), 1, "a move in the timeline leaves what is shown");
+        assert_eq!(measure(&mut s), json!(["Top", "Side"]));
+        assert_eq!((s.continuity.len(), s.continuity_open.len()), (1, 1));
+    }
+
+    /// Bodies of components are measured where they stand.
+    #[test]
+    fn continuity_between_bodies_of_moved_components() {
+        let mut s = Session::default();
+        sheet(&mut s, "Side", line([0.0, 0.0], [20.0, 0.0]), 8.0);
+        let component = s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap();
+        let occurrence = component["occurrence"].as_u64().unwrap();
+        sheet(&mut s, "Top", line([20.0, 30.0], [32.0, 30.0]), 8.0);
+        s.execute("component.activate", &json!({"component": 0})).unwrap();
+        let far = s.execute("inspect.continuity", &json!({"between": ["Side", "Top"]})).unwrap();
+        assert_eq!(far["summary"]["edges"], json!(0), "{far}");
+        s.execute("occurrence.move", &json!({"occurrence": occurrence, "translate": [0, -29.98, 0], "capture": false})).unwrap();
+        let v = s.execute("inspect.continuity", &json!({"between": ["Side", "Top"]})).unwrap();
+        assert_eq!(v["summary"]["edges"], json!(1), "{v}");
+        assert!(near(measures(&v["seams"][0])[0], 0.02, 1e-9), "{v}");
+    }
+
+    /// What `between` cannot measure is refused with the reason, and leaves what is shown alone.
+    #[test]
+    fn continuity_between_refuses_what_it_cannot_measure() {
+        let mut s = side_and_top(line([20.0, 0.0], [32.0, 0.0]), 8.0);
+        boxed(&mut s, 5.0);
+        s.execute("inspect.continuity", &json!({"between": ["Side", "Top"]})).unwrap();
+        let shown = s.continuity.clone();
+        let seam = s.continuity[0].edge;
+        let solid = s.model.state().bodies.iter().find(|b| !b.body.is_surface()).unwrap().name.clone();
+        for (params, says) in [
+            (json!({"between": []}), "two bodies"),
+            (json!({"between": ["Side"]}), "two bodies"),
+            (json!({"between": ["Side", "Top", "Side"]}), "two bodies"),
+            (json!({"between": "Side"}), "two bodies"),
+            (json!({"between": null}), "two bodies"),
+            (json!({"between": ["Side", 3]}), "two bodies"),
+            (json!({"between": ["Side", {"edges": [[20, 0, 4]]}]}), "two bodies"),
+            (json!({"between": ["Side", "Side"]}), "twice"),
+            (json!({"between": ["Side", "Nope"]}), "no body `Nope`"),
+            (json!({"between": ["Side", solid]}), "no open edge"),
+            (json!({"between": ["Side", "Top"], "body": "Side"}), "leave `body`"),
+            (json!({"between": ["Side", "Top"], "edges": [[20, 0, 4]]}), "leave `body`"),
+            (json!({"between": ["Side", {"body": "Top", "edges": []}]}), "name an open edge"),
+            (json!({"between": ["Side", {"body": "Top", "edges": [{"index": 99999}]}]}), "not an open edge"),
+            (json!({"between": ["Side", {"body": "Top", "edges": [[500, 0, 0]]}]}), "edge"),
+            (json!({"between": ["Side", "Top"], "search_mm": 0}), "search_mm"),
+            (json!({"between": ["Side", "Top"], "search_mm": -1}), "search_mm"),
+            (json!({"between": ["Side", "Top"], "search_mm": 1e300}), "search_mm"),
+            (json!({"between": ["Side", "Top"], "search_mm": null}), "search_mm"),
+            (json!({"between": ["Side", "Top"], "search_mm": "wide"}), "search_mm"),
+            (json!({"between": ["Side", "Top"], "samples": 2}), "samples"),
+            (json!({"search_mm": 0.5}), "`between`"),
+        ] {
+            let e = s.execute("inspect.continuity", &params).map(|v| v.to_string()).unwrap_err().to_string();
+            assert!(e.contains(says), "{params}: {e}");
+            assert_eq!(s.continuity, shown, "{params}");
+        }
+        assert_eq!(s.continuity[0].edge, seam);
+    }
+
+    /// A mesh body has no exact faces to measure: refused by name.
+    #[test]
+    fn continuity_between_refuses_a_mesh_body() {
+        let mut s = side_and_top(line([20.0, 0.0], [32.0, 0.0]), 8.0);
+        let dir = std::env::temp_dir().join(format!("solidcraft-continuity-between-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stl = dir.join("box.stl");
+        let mut source = Session::default();
+        boxed(&mut source, 5.0);
+        source.execute("file.export_stl", &json!({"path": stl.to_string_lossy()})).unwrap();
+        s.execute("file.insert_mesh", &json!({"path": stl.to_string_lossy()})).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let mesh = s.world_state().unwrap().bodies.iter().find(|b| b.body.is_mesh()).unwrap().name.clone();
+        let e = s.execute("inspect.continuity", &json!({"between": ["Side", mesh]})).map(|v| v.to_string()).unwrap_err().to_string();
+        assert!(e.contains(&mesh) && e.contains("mesh body"), "{e}");
+        assert!(!s.continuity_shown());
     }
 
     /// Hostile parameters are refused with an error, never a panic.
