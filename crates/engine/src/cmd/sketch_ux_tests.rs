@@ -3337,6 +3337,55 @@ fn a_changed_length_dimension_keeps_its_first_point() {
     assert!((at(&s, "p1").x + 30.0).abs() < 1e-6 && (at(&s, "p2").x - 30.0).abs() < 1e-6, "{:?} {:?}", at(&s, "p1"), at(&s, "p2"));
 }
 
+/// #38040: a dimension that is just a parameter (`w`) keeps its first point when the parameter
+/// changes, as one with a typed value does. Each rectangle `w` sizes grows from its own first
+/// corner, also a square sized by `w` both ways, and setting `w` back gives the first shape.
+#[test]
+fn a_length_that_is_a_parameter_keeps_its_first_point() {
+    let assert_at = |s: &Session, p: &str, x: f64, y: f64| {
+        let sk = sketch(s);
+        let at = sk.point(sk.resolve_point(p).unwrap()).unwrap();
+        assert!(at.dist(cad_values::Vec2::new(x, y)) < 1e-6, "{p} is at {at:?}, not at ({x}, {y})");
+    };
+    let mut s = new_sketch();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "20 mm"}));
+    let square = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 10], "p1": [30, 30]}));
+    let other = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [50, 0], "p1": [70, 10]}));
+    for side in [&square["sides"]["bottom"], &square["sides"]["right"], &other["sides"]["bottom"]] {
+        run(&mut s, "sketch.dimension", json!({"entities": [side], "value": "w"}));
+    }
+    for (change, w) in [
+        (json!({"name": "w", "expression": "24 mm"}), 24.0),
+        (json!({"changes": {"w": "30 mm"}}), 30.0),
+        (json!({"name": "w", "expression": "20 mm"}), 20.0),
+    ] {
+        run(&mut s, "parameters.change", change);
+        assert_at(&s, "p1", 10.0, 10.0);
+        assert_at(&s, "p3", 10.0 + w, 10.0 + w);
+        assert_at(&s, "p5", 50.0, 0.0);
+        assert_at(&s, "p6", 50.0 + w, 0.0);
+    }
+
+    // A rectangle centred on the Y axis must still grow both ways, and a free one keeps its corner
+    // all the same, whichever of the two was dimensioned first.
+    for centred_first in [false, true] {
+        let mut s = new_sketch();
+        run(&mut s, "parameters.add", json!({"name": "w", "expression": "20 mm"}));
+        let free = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [50, 20], "p1": [70, 30]}));
+        let centred = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-10, 0], "p1": [10, 10]}));
+        run(&mut s, "sketch.constraint.symmetry", json!({"a": "p5", "b": "p6", "line": "y"}));
+        let (free, centred) = (&free["sides"]["bottom"], &centred["sides"]["bottom"]);
+        for side in if centred_first { [centred, free] } else { [free, centred] } {
+            run(&mut s, "sketch.dimension", json!({"entities": [side], "value": "w"}));
+        }
+        run(&mut s, "parameters.change", json!({"name": "w", "expression": "30 mm"}));
+        assert_at(&s, "p1", 50.0, 20.0);
+        assert_at(&s, "p2", 80.0, 20.0);
+        assert_at(&s, "p5", -15.0, 0.0);
+        assert_at(&s, "p6", 15.0, 0.0);
+    }
+}
+
 /// #7912: a dimension can measure a model edge: the edge is projected into the sketch and the
 /// dimension measures the distance from the sketch's point to it.
 #[test]

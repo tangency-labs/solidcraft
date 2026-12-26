@@ -586,53 +586,121 @@ fn held_for_parameter(sketch: &Sketch, exprs: &HashMap<&str, &str>, name: &str) 
     offset
 }
 
+/// Every group of points to hold while `name` changes: the ones of [`held_for_parameter`] first,
+/// then those of each dimension whose whole expression is `name` (#38040), as if its value had been
+/// typed. A dimension whose points move with a group held already adds none: the two sides of a
+/// square of `w` by `w` grow from one corner, while a second rectangle keeps its own. Nor does one
+/// whose points every solve keeps where they are.
+fn held_groups(sketch: &Sketch, exprs: &HashMap<&str, &str>, name: &str) -> Vec<Vec<usize>> {
+    let mut groups: Vec<Vec<usize>> = held_for_parameter(sketch, exprs, name).into_iter().collect();
+    let is_name = |param: &str| exprs.get(param).is_some_and(|e| expr::without_formula_marker(e).trim() == name);
+    let starts: Vec<Vec<usize>> = sketch
+        .constraints
+        .iter()
+        .filter(|c| !c.driven && c.param.as_deref().is_some_and(is_name))
+        .map(|c| dimension_held_points(sketch, &c.kind))
+        .filter(|points| !points.is_empty())
+        .collect();
+    if starts.is_empty() {
+        return groups;
+    }
+    let locked = sketch.locked_points();
+    let mut held = groups.concat();
+    let (mut moving, _) = sketch.coupled(&held, &[]);
+    for points in starts {
+        if points.iter().any(|p| moving.get(*p) != Some(&false)) {
+            continue;
+        }
+        held.extend(&points);
+        (moving, _) = sketch.coupled(&held, &[]);
+        if points.iter().any(|p| locked.get(*p) == Some(&false)) {
+            groups.push(points);
+        }
+    }
+    groups
+}
+
+/// The groups whose points have no part in what kept a solve holding all of them from solving:
+/// those that nothing joins to a free point of the constraints `failing`. A shape that must grow
+/// both ways then doesn't stop the others from keeping their corners, whichever came first.
+fn groups_that_can_hold(sketch: &Sketch, groups: &[Vec<usize>], failing: &[String]) -> Vec<Vec<usize>> {
+    let locked = sketch.locked_points();
+    let mut failed: Vec<usize> =
+        sketch.constraints.iter().filter(|c| failing.contains(&c.id)).flat_map(|c| sketch.constraint_points(&c.kind)).collect();
+    failed.retain(|p| locked.get(*p) == Some(&false));
+    let (joined, _) = sketch.coupled(&failed, &[]);
+    groups.iter().filter(|points| points.iter().all(|p| joined.get(*p) == Some(&false))).cloned().collect()
+}
+
 /// A length dimension driven by `name` keeps its first point where it is when the value
-/// changes, so a rectangle's side grows from its first corner, not from both ends (#6070). A
-/// construction offset whose expression mentions `name` keeps its reference instead. An ordinary
-/// dimension that merely references `name` (a length of `width * 2`) is left to the normal
-/// solve, so both ends can still move. The sketch is solved here with those points held, before
-/// the design evaluates from its stored positions. Where holding them can't solve (a symmetry
-/// moves both ends), evaluation solves as before. A sketch that already has offset curves pins
-/// that dimension's first point and runs the full solve, so a tangent cap does not jump to
-/// another branch (#4823).
+/// changes, so a rectangle's side grows from its first corner, not from both ends (#6070). So
+/// does one whose whole expression is `name` (#38040). A construction offset whose expression
+/// mentions `name` keeps its reference instead. An ordinary dimension that only works its value
+/// out from `name` (a length of `width * 2`) is left to the normal solve, so both ends can still
+/// move. The sketch is solved here with those points held, before the design evaluates from its
+/// stored positions. Where holding the points of several dimensions can't solve, those that have no
+/// part in the failure are held ([`groups_that_can_hold`]), or else the first one's alone; where
+/// none can be held (a symmetry moves both ends), evaluation solves as before. A sketch that
+/// already has offset curves pins each dimension's first point and runs the full solve, so a
+/// tangent cap does not jump to another branch (#4823).
 fn keep_dimension_start(s: &mut Session, name: &str) {
     let exprs = param_exprs(&s.doc);
-    let targets: Vec<(u64, Vec<usize>)> = s
+    let targets: Vec<(u64, Vec<Vec<usize>>)> = s
         .doc
         .features
         .iter()
         .filter_map(|f| match &f.kind {
-            FeatureKind::Sketch { sketch, .. } => held_for_parameter(sketch, &exprs, name).map(|points| (f.id, points)),
+            FeatureKind::Sketch { sketch, .. } => Some((f.id, held_groups(sketch, &exprs, name))),
             _ => None,
         })
+        .filter(|(_, groups)| !groups.is_empty())
         .collect();
     if targets.is_empty() {
         return;
     }
     let vals = s.doc.evaluation_values();
-    for (id, points) in targets {
+    for (id, groups) in targets {
         let Ok(stored) = sketch_store::read(&s.doc, id) else { continue };
-        let mut trial = stored.clone();
-        if s.doc.apply_dimension_values(&vals, &mut trial).is_err() {
+        let mut valued = stored.clone();
+        if s.doc.apply_dimension_values(&vals, &mut valued).is_err() {
             continue;
         }
         let reference: Vec<_> = stored.points.iter().map(|p| p.pos).collect();
-        let solved = if trial.offsets.is_empty() && trial.freeform_offsets.is_empty() && trial.freeform_chain_offsets.is_empty() {
-            let hold = Hold { points, radii: Vec::new() };
-            solve_with(&mut trial, &hold, Some(&reference), Analysis::StatusOnly, None).keeps_orientation()
-        } else {
-            // A solve against stale offset points can stretch an attached cap into a different
-            // tangency branch. Keep the start through the complete solve/refresh sequence.
-            let Some(&start) = points.first() else { continue };
-            let Some(p) = trial.points.get_mut(start) else { continue };
-            p.fixed = true;
-            s.doc
-                .solve_sketch_with_analysis(&vals, &mut trial, &stored.driving_values(), Some(stored), Analysis::StatusOnly)
-                .is_ok_and(|report| report.keeps_orientation())
+        // The solved sketch, or else the constraints that failed.
+        let solve_holding = |groups: &[Vec<usize>]| -> (Option<Sketch>, Vec<String>) {
+            let mut trial = valued.clone();
+            let report = if trial.offsets.is_empty() && trial.freeform_offsets.is_empty() && trial.freeform_chain_offsets.is_empty() {
+                let hold = Hold { points: groups.concat(), radii: Vec::new() };
+                Some(solve_with(&mut trial, &hold, Some(&reference), Analysis::StatusOnly, None))
+            } else {
+                // A solve against stale offset points can stretch an attached cap into a different
+                // tangency branch. Keep the starts through the complete solve/refresh sequence.
+                for start in groups.iter().filter_map(|points| points.first()) {
+                    if let Some(p) = trial.points.get_mut(*start) {
+                        p.fixed = true;
+                    }
+                }
+                s.doc.solve_sketch_with_analysis(&vals, &mut trial, &stored.driving_values(), Some(stored), Analysis::StatusOnly).ok()
+            };
+            match report {
+                Some(report) if report.keeps_orientation() => (Some(trial), Vec::new()),
+                Some(report) => (None, report.failing),
+                None => (None, Vec::new()),
+            }
         };
-        if !solved {
-            continue;
+        let (mut solved, failing) = solve_holding(&groups);
+        if solved.is_none()
+            && let [first, _, ..] = groups.as_slice()
+        {
+            let able = groups_that_can_hold(&valued, &groups, &failing);
+            if !able.is_empty() && able.len() < groups.len() {
+                solved = solve_holding(&able).0;
+            }
+            if solved.is_none() {
+                solved = solve_holding(std::slice::from_ref(first)).0;
+            }
         }
+        let Some(mut trial) = solved else { continue };
         if stored.points.len() == trial.points.len() {
             // Only the points move: the stored dimensions keep their own values, and the order of
             // the points of one this edit drives to zero, which keeps their sides (#15766).
