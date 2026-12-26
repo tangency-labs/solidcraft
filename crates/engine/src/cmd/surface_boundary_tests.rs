@@ -739,7 +739,7 @@ fn g1_between_cut_edges_is_measurable_or_refused() {
         }
         Err(e) => {
             let e = e.to_string();
-            assert!(e.contains("past the kernel's limit of 1 mm"), "{e}");
+            assert!(e.contains("past the kernel's limit of 0.5 mm") && e.contains("Try another continuity"), "{e}");
         }
     }
 }
@@ -813,11 +813,12 @@ fn splines_that_run_past_the_crossings_bound_the_surface_between_them() {
 /// along an arc of radius 60; a drawn path is read as the smooth curve through its points, and
 /// the line has only its two ends, so the surface bows millimetres off it (0.71.0 made that
 /// surface, reaching y = −13.7 where the curves have y ≥ 0). The curves run about 9 mm past V2 in
-/// the second case, or end on it. Both are
-/// refused, naming U1.
+/// the second case, or end on it. Both are refused, naming U1 and what helps, and it does help: with
+/// the line drawn as a spline with a point in the middle, the surface is the strip along the curves,
+/// 30 mm wide and 100 + 60 · 0.9 mm long.
 #[test]
 fn a_side_too_far_from_the_surface_is_refused_past_a_crossing_too() {
-    for spans in [6, 7] {
+    for (spans, redrawn) in [(6, false), (7, false), (6, true), (7, true)] {
         let mut s = Session::default();
         let arc = |k: i32, z: f64| {
             let turn = 0.15 * f64::from(k);
@@ -825,15 +826,27 @@ fn a_side_too_far_from_the_surface_is_refused_past_a_crossing_too() {
         };
         for (name, z) in [("U1", 0.0), ("U2", 30.0)] {
             run(&mut s, "sketch.create3d", json!({"name": name}));
-            run(&mut s, "sketch.line3d", json!({"points": [[0.0, 0.0, z], [100.0, 0.0, z]]}));
+            if redrawn {
+                run(&mut s, "sketch.spline3d", json!({"points": [[0.0, 0.0, z], [50.0, 0.0, z], [100.0, 0.0, z]]}));
+            } else {
+                run(&mut s, "sketch.line3d", json!({"points": [[0.0, 0.0, z], [100.0, 0.0, z]]}));
+            }
             run(&mut s, "sketch.spline3d", json!({"points": (0..=spans).map(|k| arc(k, z)).collect::<Vec<_>>()}));
             run(&mut s, "sketch.finish", json!({}));
         }
         drawn3d(&mut s, "V1", "sketch.line3d", &[[0.0, 0.0, 0.0], [0.0, 0.0, 30.0]]);
         drawn3d(&mut s, "V2", "sketch.line3d", &[arc(6, 0.0), arc(6, 30.0)]);
         let refused = s.execute("surface.boundary", &network([&["w1", "w2"], &["w1", "w2"], &["w1"], &["w1"]]));
+        if redrawn {
+            let made = refused.unwrap_or_else(|e| panic!("{spans} spans, redrawn: {e}"));
+            let (face, total) = areas(&mut s, &first(&made["created_bodies"]));
+            let want = 30.0 * (100.0 + 60.0 * 0.9);
+            assert!((face - want).abs() < 1e-2 * want && (total - want).abs() < 1e-3 * want, "{face} / {total} vs {want}");
+            continue;
+        }
         let e = refused.map_or_else(|e| e.to_string(), |made| panic!("{spans} spans: made {made}"));
-        assert!(e.contains("U1: the surface can't be built closely enough along it") && e.contains("past the kernel's limit of 1 mm"), "{e}");
+        assert!(e.contains("U1: the surface can't be built closely enough along it") && e.contains("past the kernel's limit of 0.5 mm"), "{e}");
+        assert!(e.contains("draw the line as a spline with a point between its ends") && !e.contains("continuity"), "{e}");
     }
 }
 
@@ -1041,5 +1054,77 @@ fn an_out_of_order_boundary_surface_saved_by_0_69_0_proves_its_far_end_when_rebu
     assert!(failed.is_empty(), "it opens with no failed feature: {failed:?}");
     for t in far_end_tolerances(&opened) {
         assert!(t >= proved, "rebuilt, the z = 20 end carries its curve's proved gap: {t} vs {proved} in order");
+    }
+}
+
+/// Edit Feature gives the picks of a boundary surface or a surface loft where a moved or turned
+/// part shows them, as the new feature took them (#40102). The edit took them for points of the
+/// part: it was refused, or the surface went to another edge without an error.
+#[test]
+fn edits_in_a_moved_part_read_the_picks_where_they_are_shown() {
+    type Place = fn([f64; 3]) -> [f64; 3];
+    let places: [(Value, Place); 3] = [
+        (json!({"translate": [100, 0, 0], "space": "world"}), |[x, y, z]| [x + 100.0, y, z]),
+        // The part's front goes to where its back was: a pick on either is on an edge both ways.
+        (json!({"translate": [0, 30, 0], "space": "world"}), |[x, y, z]| [x, y + 30.0, z]),
+        (json!({"matrix": [[0, -1, 0, 10], [1, 0, 0, 20], [0, 0, 1, 3]]}), |[x, y, z]| [10.0 - y, x + 20.0, z + 3.0]),
+    ];
+    let edge = |p: [f64; 3]| json!({"body": "Block", "edges": [p]});
+    let front = [[20.0, 0.0, 20.0], [20.0, 0.0, 0.0]];
+    let back = [[20.0, 30.0, 20.0], [20.0, 30.0, 0.0]];
+    let sides = |at: Place, picks: [[f64; 3]; 2]| picks.map(|p| edge(at(p)));
+    for (place, at) in places {
+        let point = json!({"point": at([20.0, -10.0, 0.0])});
+        // The command, its picks, and others to edit it to.
+        let cases = [
+            ("surface.boundary", json!({"u": sides(at, front)}), json!({"u": sides(at, back)})),
+            ("surface.loft", json!({"sections": sides(at, front)}), json!({"sections": sides(at, back)})),
+            ("surface.boundary", json!({"u": [edge(at(front[0])), point]}), json!({"u": [edge(at(back[0])), point]})),
+        ];
+        for (command, picks, others) in cases {
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "Part", "activate": true, "grounded": false}));
+            run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+            let mut moved = place.clone();
+            moved["occurrence"] = json!("Part:1");
+            run(&mut s, "occurrence.move", moved);
+            run(&mut s, "component.activate", json!({"component": "Part"}));
+            let named = |params: &Value, name: &str| {
+                let mut params = params.clone();
+                params["name"] = json!(name);
+                params["body_name"] = json!(name);
+                params
+            };
+            // The saved picks to a millionth (a turned part leaves float dust) and the face shown.
+            let saved = |s: &mut Session, name: &str| {
+                let kind = &s.doc.features.iter().find(|f| f.name == name).unwrap().kind;
+                let picks: Vec<[f64; 3]> = match kind {
+                    solidcraft_doc::FeatureKind::SurfaceNetwork { u, .. } => {
+                        u.iter().flat_map(|c| c.edges.iter().chain(&c.point)).map(|p| [p.0.x, p.0.y, p.0.z]).collect()
+                    }
+                    solidcraft_doc::FeatureKind::SurfaceLoft { sections, .. } => {
+                        sections.iter().flat_map(|c| &c.edges).map(|p| [p.0.x, p.0.y, p.0.z]).collect()
+                    }
+                    other => panic!("{other:?}"),
+                };
+                let face = run(s, "model.faces", json!({"body": name}))["faces"][0].clone();
+                let centre: Vec<f64> = face["centroid"].as_array().unwrap().iter().filter_map(Value::as_f64).collect();
+                let near = |x: f64| (x * 1e6).round() as i64;
+                (picks.concat().into_iter().map(near).collect::<Vec<_>>(), centre.into_iter().map(near).collect::<Vec<_>>())
+            };
+            run(&mut s, command, named(&picks, "Sheet"));
+            let made = saved(&mut s, "Sheet");
+            let edit = |s: &mut Session, params: &Value| {
+                run(s, "timeline.redefine", json!({"feature": "Sheet", "command": command, "params": params}));
+            };
+            edit(&mut s, &picks);
+            assert_eq!(saved(&mut s, "Sheet"), made, "{command} {place}: an edit with the same picks");
+            // Other picks take the surface where a new one on them is.
+            run(&mut s, command, named(&others, "New"));
+            let new = saved(&mut s, "New");
+            assert_ne!(new, made);
+            edit(&mut s, &others);
+            assert_eq!(saved(&mut s, "Sheet"), new, "{command} {place}: an edit to other picks");
+        }
     }
 }
