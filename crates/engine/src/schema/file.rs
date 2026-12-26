@@ -2080,6 +2080,10 @@ pub struct OpenedFile {
     /// saved-model cache, false when the file was imported afresh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import_reused: Option<bool>,
+    /// The attributes, part numbers and material values a STEP file states, and which of them the
+    /// design keeps. Only when it states some. It is no warning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attributes: Option<super::insert_step::AttributesRead>,
     /// A STEP file opened with `pmi: true`: what of its semantic PMI came in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pmi: Option<super::insert_step::PmiRead>,

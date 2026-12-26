@@ -194,6 +194,29 @@ fn fail_on_import_warnings_stops_before_scripts_exports_and_reports() {
     assert!(control.status.success() && marker.exists(), "{}", String::from_utf8_lossy(&control.stderr));
 }
 
+/// An attribute of the file that the design does not keep is a note on stderr, not a warning: the
+/// strict gate lets the import through (#36637). A file without one has no note.
+#[test]
+fn an_attribute_not_kept_is_a_note_that_strict_imports_pass() {
+    let dir = Scratch::new();
+    let (plain, _, _) = step_inputs(&dir);
+    let text = std::fs::read_to_string(&plain).unwrap();
+    let part = text.lines().find_map(|line| line.split_once("=PRODUCT_DEFINITION('").map(|(id, _)| id)).expect("a part");
+    let attribute = format!(
+        "#90001=PROPERTY_DEFINITION('coating',$,{part});\n#90002=PROPERTY_DEFINITION_REPRESENTATION(#90001,#90003);\n\
+         #90003=REPRESENTATION('',(#90004),$);\n#90004=DESCRIPTIVE_REPRESENTATION_ITEM('','ZnNi');\n"
+    );
+    let with_attribute = dir.0.join("coated.step");
+    std::fs::write(&with_attribute, text.replace("ENDSEC;\nEND-ISO", &format!("{attribute}ENDSEC;\nEND-ISO"))).unwrap();
+    for (file, note) in [(&plain, None), (&with_attribute, Some("coated.step: note: attributes not kept: 1 (coating)"))] {
+        let output = cli().args(["eval", "--fail-on-import-warnings"]).arg(file).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success() && !stderr.contains("warning:"), "{stderr}");
+        assert_eq!(stderr.lines().filter(|line| line.contains("note: attributes")).count(), usize::from(note.is_some()), "{stderr}");
+        assert!(note.is_none_or(|note| stderr.contains(note)), "{stderr}");
+    }
+}
+
 /// SMLib's check of the imported parts ends after the read, so the reader's reply has no warning
 /// for a part that check fails. The strict gate waits for it and stops all the same, on a first
 /// read and on a reused import alike. The reader takes this block as it is, and the check fails

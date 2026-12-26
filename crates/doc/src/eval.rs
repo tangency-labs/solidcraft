@@ -41454,11 +41454,14 @@ fn eval_feature_kind(
             let last = if last.iter().map(|b| b.name.as_str()).eq(names.iter().flatten().map(String::as_str)) { last } else { Vec::new() };
             let mut last = last.into_iter();
             let mut kept: Vec<kernel::ImportIssue> = Vec::new();
+            let moves = import_moves(components, &imp);
             for (k, (b, name)) in imp.bodies.iter().zip(names).enumerate() {
                 let Some(name) = name else { continue };
                 let carried = f.link_faces.get(k).map_or(&[][..], Vec::as_slice);
                 let healed = heals.as_ref().and_then(|h| h.body(k));
                 let body = healed.map_or(&b.body, |h| &h.body);
+                let moved = moves.get(&k).map(|by| kernel::transform_matrix(body, *by)).transpose()?;
+                let body = moved.as_ref().unwrap_or(body);
                 let source = healed.map(|h| h.face_source.as_slice());
                 // Read again as something nothing can use (it measures as nothing): the body
                 // stays as it was, where that one is usable.
@@ -41954,24 +41957,81 @@ fn mesh_bodies(meshes: &[crate::MeshData], prepared: Option<&PreparedMeshImport>
 /// are the feature's stored names (by index), else the file's own; the ones past the file's
 /// bodies are kept for solids the reader left out.
 pub fn import_body_names(st: &ModelState, body_names: &[String], imp: &kernel::StepImport, skip: &[u64]) -> Vec<Option<String>> {
+    numbered_body_names(st, body_names, imp.bodies.iter().map(|b| b.name.as_str()), skip)
+}
+
+/// The bodies of an import's `tree`: the index of each, the STEP item it was read from, and where
+/// the tree places it. `None` when a product doesn't say its bodies' items (a tree saved before
+/// items were kept).
+pub fn import_tree_bodies(tree: &[kernel::StepNode]) -> Option<Vec<(usize, u64, Mat)>> {
+    let mut out = Vec::new();
+    let mut pending: Vec<(&kernel::StepNode, Mat)> = tree.iter().map(|n| (n, crate::IDENTITY)).collect();
+    while let Some((n, parent)) = pending.pop() {
+        let world = crate::mat_mul(&parent, &n.transform);
+        if n.items.len() != n.bodies.len() {
+            return None;
+        }
+        out.extend(n.bodies.iter().zip(&n.items).map(|(index, item)| (*index, *item, world)));
+        pending.extend(n.children.iter().map(|c| (c, world)));
+    }
+    Some(out)
+}
+
+/// What takes bodies of an import from where its file has them to where the design does, by index
+/// (#40820). An older reader took a record that only names a part for one more part, or missed that
+/// a part sits in an assembly: the tree the import keeps (`components`) then has other products than
+/// `imp`, the same file read now, and the design's components, places and steps go by the kept
+/// one. So a body that tree has elsewhere stays there. Made from the import alone, for its own
+/// bodies: an offset the design has for one of them (`Document::body_offsets`) goes on from there,
+/// and no other body of that name is moved. Trees of the same products give nothing: their bodies
+/// are where the file has them now.
+fn import_moves(components: &[kernel::StepNode], imp: &kernel::StepImport) -> BTreeMap<usize, Mat> {
+    let same_products = || {
+        let mut pending = vec![(components, imp.tree.as_slice())];
+        while let Some((was, is)) = pending.pop() {
+            if was.len() != is.len() || was.iter().zip(is).any(|(a, b)| a.name != b.name) {
+                return false;
+            }
+            pending.extend(was.iter().zip(is).map(|(a, b)| (a.children.as_slice(), b.children.as_slice())));
+        }
+        true
+    };
+    if components.is_empty() || components == imp.tree || same_products() {
+        return BTreeMap::new();
+    }
+    let (Some(was), Some(now)) = (import_tree_bodies(components), import_tree_bodies(&imp.tree)) else { return BTreeMap::new() };
+    let now: BTreeMap<usize, (u64, Mat)> = now.into_iter().map(|(index, item, at)| (index, (item, at))).collect();
+    was.into_iter()
+        .filter_map(|(index, item, at)| {
+            let (_, read) = now.get(&index).filter(|(read, _)| *read == item)?;
+            Some((index, crate::mat_mul(&at, &crate::mat_inverse(read)?)))
+        })
+        .filter(|(_, by)| !crate::is_identity(by))
+        .collect()
+}
+
+/// [`import_body_names`] of a file whose own names for its bodies are `own`.
+pub fn numbered_body_names<'a>(
+    st: &ModelState,
+    body_names: &[String],
+    own: impl ExactSizeIterator<Item = &'a str>,
+    skip: &[u64],
+) -> Vec<Option<String>> {
     let skip: std::collections::HashSet<u64> = skip.iter().copied().collect();
     // Files from board and assembly tools give thousands of bodies the same name: name them
     // from a set, not by searching the bodies for every candidate (cubic).
     let mut names = BodyNames::new(st);
     // Names kept after the file's bodies belong to solids this reader leaves out (#16857): no
     // other body takes them.
-    for kept in body_names.iter().skip(imp.bodies.len()).map(|n| n.trim()).filter(|n| !n.is_empty()) {
+    for kept in body_names.iter().skip(own.len()).map(|n| n.trim()).filter(|n| !n.is_empty()) {
         names.taken.insert(kept.to_string());
     }
-    imp.bodies
-        .iter()
-        .enumerate()
-        .map(|(k, b)| {
+    own.enumerate()
+        .map(|(k, own)| {
             if skip.contains(&(k as u64)) {
                 return None;
             }
-            let base = body_names.get(k).filter(|n| !n.trim().is_empty()).unwrap_or(&b.name);
-            Some(names.unique(base))
+            Some(names.unique(body_names.get(k).map(String::as_str).filter(|n| !n.trim().is_empty()).unwrap_or(own)))
         })
         .collect()
 }

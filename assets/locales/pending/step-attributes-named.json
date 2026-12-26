@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.attributes_not_kept": "Not kept from the file: attributes {count} ({names})."
+  },
+  "ar": {
+    "ui.attributes_not_kept": "لم يُحتفظ به من الملف: السمات {count} ({names})."
+  },
+  "de": {
+    "ui.attributes_not_kept": "Nicht aus der Datei übernommen: Attribute {count} ({names})."
+  },
+  "he": {
+    "ui.attributes_not_kept": "לא נשמר מהקובץ: מאפיינים {count} ({names})."
+  },
+  "ja": {
+    "ui.attributes_not_kept": "ファイルから保持されなかった属性: {count}（{names}）。"
+  },
+  "ko": {
+    "ui.attributes_not_kept": "파일에서 유지되지 않은 속성: {count}개({names})."
+  },
+  "vi": {
+    "ui.attributes_not_kept": "Không giữ lại từ tệp: thuộc tính {count} ({names})."
+  },
+  "zh": {
+    "ui.attributes_not_kept": "未从文件中保留的属性：{count}（{names}）。"
+  }
+}

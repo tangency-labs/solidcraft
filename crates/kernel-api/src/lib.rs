@@ -128,6 +128,7 @@ pub use held::{
     HeldLoop, HeldMass, HeldMesh, HeldMorph, HeldPlane, HeldQueries, HeldRayPick, HeldRegion, HeldShell, HeldSplitTool, HeldSurface, HeldTopology,
     Imported, RadiusLaw, RunOnColumn, StoredBody, Validity,
 };
+pub use import::{AttributeClass, AttributeFate, AttributeOn, AttributeUnused, AttributeValue, FileAttribute, FileAttributes};
 pub use import::{
     FileMaterial, HealedBody, ImportCheckProgress, ImportCheckRun, ImportCheckStage, ImportCheckWait, ImportHeals, ImportIssue, ImportReport,
     ImportedBody, IssueKind, LeftOut, StepImport, StepMetadata, StepNode,

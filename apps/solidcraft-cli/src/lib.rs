@@ -928,6 +928,10 @@ fn read_input(
         s.set_answers_import_checks(false);
         let opened = s.execute("doc.open", &json!({"path": path})).map_err(|e| e.to_string())?;
         let warned = print_file_warnings(path, &opened);
+        // No warning: the parts are as the file has them.
+        if let Some((count, names)) = solidcraft_engine::schema::insert_step::attributes_not_kept(&opened) {
+            solidcraft_engine::note!("{path}: note: attributes not kept: {count} ({names})");
+        }
         if warned && fail_on_import_warnings {
             return Err(import_warnings_stop(path));
         }

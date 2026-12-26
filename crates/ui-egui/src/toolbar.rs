@@ -1482,6 +1482,12 @@ pub(crate) fn say_pmi_read(app: &mut SolveApp, reply: &Value, joins: bool) {
     let count = |key: &str| pmi.get(key).and_then(Value::as_u64).unwrap_or(0).to_string();
     let mut line = tr!(language, "ui.imported_pmi", datums = &count("datums"), tolerances = &count("tolerances"));
     say_pmi_left_out(app, language, pmi.get("not_read"), &mut line, "ui.pmi_not_read");
+    say_with_status(app, line, joins);
+}
+
+/// Say `line` on the status line. `joins`: that line is about the same file, and keeps its text,
+/// its error and what it offers with `line` added.
+fn say_with_status(app: &mut SolveApp, line: String, joins: bool) {
     match app.status.as_mut().filter(|_| joins) {
         Some((text, ..)) => {
             text.push_str(" · ");
@@ -1490,6 +1496,17 @@ pub(crate) fn say_pmi_read(app: &mut SolveApp, reply: &Value, joins: bool) {
         }
         None => app.set_localized_status(line, false),
     }
+}
+
+/// After a STEP file is opened or inserted: the PMI that came in ([`say_pmi_read`]), then how many
+/// of the attributes the file states are not kept, with the first names. The reply lists each.
+/// `joins` as in [`say_pmi_read`].
+pub(crate) fn say_step_read(app: &mut SolveApp, reply: &Value, joins: bool) {
+    say_pmi_read(app, reply, joins);
+    let Some((count, names)) = solidcraft_engine::schema::insert_step::attributes_not_kept(reply) else { return };
+    let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
+    let line = tr!(language, "ui.attributes_not_kept", count = &count.to_string(), names = &names);
+    say_with_status(app, line, joins || reply.get("pmi").is_some_and(Value::is_object));
 }
 
 fn persistent_available(app: &SolveApp, id: &str) -> bool {
@@ -4788,6 +4805,30 @@ mod header_report_tests {
         assert_eq!(app.status.as_ref().map(|s| (s.0.as_str(), s.2)), Some((counts, false)));
         say_pmi_read(&mut app, &json!({}), false);
         assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some(counts), "a file read without its GD&T says nothing of it");
+    }
+
+    /// A STEP file's attributes the design does not keep take one line, joined to what the status
+    /// line says of the file: their number and three names, however many there are.
+    #[test]
+    fn attributes_not_kept_take_one_line_with_their_number_and_first_names() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        let row = |name: &str, kept: bool| json!({"part": "Housing", "name": name, "kept": kept});
+        let rows = [("coat thickness", false), ("coat thickness", false), ("", false), ("finish code", false), ("part_number", false)];
+        let mut rows: Vec<_> = rows.iter().map(|(name, kept)| row(name, *kept)).collect();
+        let reply = |rows: &[Value], not_kept: usize| json!({"attributes": {"kept": 1, "not_kept": not_kept, "rows": rows}});
+        app.set_status("Opened Housing", false);
+        say_step_read(&mut app, &reply(&rows, 5), true);
+        let line = "Not kept from the file: attributes 5 (coat thickness, finish code, part_number).";
+        let status = |app: &SolveApp| app.status.as_ref().map(|s| s.0.clone());
+        assert_eq!(status(&app), Some(format!("Opened Housing · {line}")));
+        rows.extend((0..200).map(|k| row(&format!("extra {k}"), false)));
+        say_step_read(&mut app, &reply(&rows, 1_000_000), false);
+        assert_eq!(status(&app).as_deref(), Some("Not kept from the file: attributes 1000000 (coat thickness, finish code, part_number, …)."));
+        app.set_status("Opened Housing", false);
+        for quiet in [json!({}), reply(&[row("density", true)], 0)] {
+            say_step_read(&mut app, &quiet, true);
+            assert_eq!(status(&app).as_deref(), Some("Opened Housing"), "nothing was lost: {quiet}");
+        }
     }
 
     /// File › Export MJCF… offers the usual `.xml` name and writes MuJoCo's format there, which a

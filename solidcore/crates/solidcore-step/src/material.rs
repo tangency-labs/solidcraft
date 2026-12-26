@@ -26,7 +26,7 @@ use crate::topology;
 use crate::units;
 
 /// The name every material property carries.
-const NAME: &str = "material property";
+pub(crate) const NAME: &str = "material property";
 
 /// What a material property is about.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -114,7 +114,7 @@ fn part(ex: &Exchange, id: u64) -> Option<u64> {
 /// Each `SHAPE_ASPECT` with the items its shape's representations list: the representations a
 /// `SHAPE_DEFINITION_REPRESENTATION` gives for a `PROPERTY_DEFINITION` of the aspect, in file
 /// order, each item once.
-fn aspect_items(ex: &Exchange) -> BTreeMap<u64, Vec<u64>> {
+pub fn aspect_items(ex: &Exchange) -> BTreeMap<u64, Vec<u64>> {
     let mut out: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     for e in ex.entities.values() {
         let Some(link) = e.record("SHAPE_DEFINITION_REPRESENTATION") else { continue };
@@ -138,7 +138,7 @@ fn aspect_items(ex: &Exchange) -> BTreeMap<u64, Vec<u64>> {
 
 /// The material name item `#id` gives: a `DESCRIPTIVE_REPRESENTATION_ITEM`'s description, else
 /// its name (the id), trimmed; `None` for anything else or a blank name.
-fn material_name(ex: &Exchange, id: u64) -> Option<String> {
+pub fn material_name(ex: &Exchange, id: u64) -> Option<String> {
     let p = ex.get(id)?.record("DESCRIPTIVE_REPRESENTATION_ITEM")?;
     let text = |i: usize| p.get(i).and_then(Param::as_str).map(str::trim).filter(|t| !t.is_empty());
     text(1).or_else(|| text(0)).map(str::to_string)
@@ -146,7 +146,7 @@ fn material_name(ex: &Exchange, id: u64) -> Option<String> {
 
 /// The density item `#id` gives, in grams per cubic centimetre: a `MEASURE_REPRESENTATION_ITEM`
 /// whose unit is a density ([`grams_per_cm3`]) and whose value is a finite number above 0.
-fn density_of(ex: &Exchange, id: u64) -> Option<f64> {
+pub fn density_of(ex: &Exchange, id: u64) -> Option<f64> {
     let e = ex.get(id)?;
     let item = e.record("MEASURE_REPRESENTATION_ITEM")?;
     // A simple item is (name, value, unit); a complex one keeps its value and unit in

@@ -278,6 +278,8 @@ pub use solidcraft_kernel_api::op_values::{CurveSide, OffsetToward};
 pub use solidcraft_kernel_api::record::{BoundaryLoop, InputBoundary, RegionWithHistory};
 pub use solidcraft_kernel_api::validation::{Recorded, Validation};
 pub use solidcraft_kernel_api::watch;
+/// What a STEP file states of its parts and materials, as values (kernel-api's), in every build.
+pub use solidcraft_kernel_api::{AttributeClass, AttributeFate, AttributeOn, AttributeUnused, AttributeValue, FileAttribute, FileAttributes};
 /// kernel-api's value types the application names at the root, in every build: the same items the
 /// solidcore adapter re-exports, so the stub build has them too.
 pub use solidcraft_kernel_api::{
