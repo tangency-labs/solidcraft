@@ -96,6 +96,7 @@ fn run(answer: Signed, link: &str, seen: Option<&Path>) -> Result<index::Resolve
         },
         &link,
         seen,
+        0,
         NOW,
         &semver::Version::parse("0.48.0-nightly.20261126.1").unwrap(),
     )
@@ -226,7 +227,7 @@ fn a_failed_signature_is_refused() {
     let keys = keys();
     let keys: Vec<(&str, &str)> = keys.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
     let link = link::parse("solidcraft://workshop/plugin/maker/gears").unwrap();
-    let offline = lookup(&keys, &|_| Err("offline".into()), &link, None, NOW, &semver::Version::new(0, 48, 0));
+    let offline = lookup(&keys, &|_| Err("offline".into()), &link, None, 0, NOW, &semver::Version::new(0, 48, 0));
     assert_eq!(offline, Err(Refusal::Unreachable("offline".into())));
 }
 
@@ -464,6 +465,37 @@ fn a_parts_library_unpacks_only_parts() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Installs of one library at once (the panel's and the `workshop.library.install` command's) each
+/// give the same folder with every file in it.
+#[test]
+fn a_library_installed_twice_at_once_is_complete() {
+    const FILES: usize = 200;
+    let dir = std::env::temp_dir().join(std::format!("sc-workshop-lib-twice-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let zip = dir.join("good.zip");
+    let names: Vec<String> = (0..FILES).map(|i| std::format!("Fasteners/M{i}/bolt.sc")).collect();
+    let entries: Vec<(&str, &[u8])> = names.iter().map(|name| (name.as_str(), &b"{}"[..])).collect();
+    zip_with(&zip, &entries, None);
+    for round in 0..5 {
+        let root = dir.join(std::format!("libraries-{round}"));
+        let start = std::sync::Barrier::new(4);
+        let install = || {
+            start.wait();
+            library::install(&zip, &root, "tangency-labs.fasteners", "1.2.0")
+        };
+        let results: Vec<_> = std::thread::scope(|s| {
+            let runs: Vec<_> = (0..4).map(|_| s.spawn(install)).collect();
+            runs.into_iter().map(|run| run.join().unwrap()).collect()
+        });
+        let shown = root.join("tangency-labs.fasteners/1.2.0/Fasteners");
+        let there = names.iter().filter(|name| root.join("tangency-labs.fasteners/1.2.0").join(name).is_file()).count();
+        assert_eq!(there, FILES, "round {round}: files in the installed copy; {results:?}");
+        assert!(results.iter().all(|result| result.as_ref().is_ok_and(|folder| *folder == shown)), "round {round}: {results:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_link_from_the_browser_build_or_while_busy_opens_nothing() {
     let mut h = crate::scenario::Harness::new();
@@ -596,4 +628,132 @@ fn the_question_ignores_keys_for_its_first_second() {
     assert!(!frame(1.1, vec![enter()]), "Enter after the delay answers");
     crate::ui_kit::set_dialog_mnemonics(false);
     assert!(h.app.workshop.asked_at.is_none());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn library_browser_filters_and_obeys_network_policy() {
+    let mut h = crate::scenario::Harness::new();
+    super::browser::fixture(&mut h.app).unwrap();
+    assert!(super::browser::offered(&h.app));
+    let shared = h.app.workshop.browser.shared.clone();
+    assert_eq!(super::browser::lock(&shared).kept("FASTENERS", 3).len(), 1);
+    assert!(super::browser::lock(&shared).kept("missing", 3).is_empty());
+    h.app.policy = crate::policy::Policy::from_json(r#"{"CheckForUpdates":0}"#);
+    assert!(!super::browser::offered(&h.app));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn library_browser_choosing_uses_the_existing_question() {
+    let mut h = crate::scenario::Harness::new();
+    super::browser::fixture(&mut h.app).unwrap();
+    super::browser::choose_after(&mut h.app, solidcraft_engine::workshop::Kind::Part, "fasteners", None);
+    assert!(h.app.workshop.ask.is_none(), "preview items cannot be installed");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hostile_library_indexes_are_refused_without_panicking() {
+    let (id, public) = test_key();
+    for body in [b"null".as_slice(), b"[]", b"{", b"{\"items\":[null]}"] {
+        assert!(
+            super::browser::read(
+                &[(id.as_str(), public.as_str())],
+                &|_| Ok(Signed { body: body.to_vec(), signature: Some(sign(body)), key_id: Some(id.clone()) }),
+                None,
+                0,
+                0,
+                &semver::Version::new(1, 0, 0)
+            )
+            .is_err_and(|error| matches!(error, Refusal::BadIndex(_)))
+        );
+    }
+}
+
+#[test]
+fn library_artwork_verifies_before_display() {
+    let (art, bytes) = super::browser::fixture_artwork().unwrap();
+    let picture = super::browser::decode_artwork(&art, &bytes).unwrap();
+    assert_eq!(picture.resolution(), [128, 64]);
+    let mut bad = art.clone();
+    bad.size += 1;
+    assert!(super::browser::decode_artwork(&bad, &bytes).is_none());
+    bad = art.clone();
+    bad.sha256 = "0".repeat(64);
+    assert!(super::browser::decode_artwork(&bad, &bytes).is_none());
+    bad = art.clone();
+    bad.width = 64;
+    assert!(super::browser::decode_artwork(&bad, &bytes).is_none());
+    for url in [
+        "https://evil.example/releases/download/v1/a.png",
+        "https://github.com.evil/a/b/releases/download/v1/a.png",
+        "http://github.com/a/b/releases/download/v1/a.png",
+    ] {
+        bad = art.clone();
+        bad.url = url.into();
+        assert!(super::browser::decode_artwork(&bad, &bytes).is_none());
+    }
+}
+
+#[test]
+fn library_artwork_uses_injected_download() {
+    let (art, bytes) = super::browser::fixture_artwork().unwrap();
+    let expected = art.url.clone();
+    let download: crate::update::install::HttpDownload = std::sync::Arc::new(move |url, path, progress| {
+        assert_eq!(url, expected);
+        assert!(progress(bytes.len() as u64, Some(bytes.len() as u64)));
+        std::fs::write(path, &bytes).unwrap();
+        Ok(())
+    });
+    assert!(super::browser::fetch_artwork(&download, &art).is_some());
+    let mut bad = art;
+    bad.url = "https://example.org/a.png".into();
+    assert!(super::browser::fetch_artwork(&download, &bad).is_none());
+}
+
+#[test]
+fn library_lookup_keeps_the_in_memory_sequence_floor() {
+    let (id, public) = test_key();
+    let answer = signed(&index_json(&id));
+    let link = link::parse("solidcraft://workshop/part/tangency-labs/fasteners").unwrap();
+    assert!(
+        lookup(
+            &[(id.as_str(), public.as_str())],
+            &|_| Ok(answer.clone()),
+            &link,
+            None,
+            43, // The signed fixture is sequence 42, below this already observed sequence.
+            NOW,
+            &semver::Version::new(1, 0, 0),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn library_item_previews_cannot_open_an_install_confirmation() {
+    let mut h = crate::scenario::Harness::new();
+    let preview = index_json(&test_key().0);
+    super::browser::fixture_items(&mut h.app, &preview["items"]).unwrap();
+    super::browser::choose_after(&mut h.app, solidcraft_engine::workshop::Kind::Part, "tangency-labs.fasteners", None);
+    assert!(h.app.workshop.ask.is_none());
+    assert!(super::browser::lock(&h.app.workshop.browser.shared).index.is_none());
+}
+
+#[test]
+fn library_artwork_budget_tracks_only_visible_items() {
+    let (art, _) = super::browser::fixture_artwork().unwrap();
+    let visible: Vec<_> = (0..600)
+        .map(|i| {
+            let mut art = art.clone();
+            art.sha256 = std::format!("{i:064x}");
+            art
+        })
+        .collect();
+    let wanted = super::browser::artwork_wanted(&visible);
+    assert_eq!(wanted.len(), 16); // At most sixteen full-size images are retained.
+    let next = super::browser::artwork_wanted(&visible[20..]);
+    assert!(wanted.is_disjoint(&next));
+    assert!(super::browser::artwork_wanted(&[]).is_empty());
 }

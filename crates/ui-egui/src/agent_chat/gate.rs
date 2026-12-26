@@ -507,6 +507,12 @@ fn command_on(id: &str, params: &Value, undo_left: usize, reach: Reach, unsaved:
         let entry = shown("entry");
         return Verdict::Ask(tr!("ui.plugin_run_consent", entry = &entry, path = &path));
     }
+    // Downloading and installing a whole parts library is the person's decision: the `consent` in
+    // the parameters is the Assistant's own.
+    if id == "workshop.library.install" {
+        let library = params.get("id").and_then(Value::as_str).unwrap_or_default().chars().filter(|c| !c.is_control()).take(200).collect::<String>();
+        return Verdict::Ask(format!("{id}: {library}"));
+    }
     // Files, and commands that replace, reload, or close the active design.
     // A library write changes files though it names none (only an id).
     let file_command = id.starts_with("file.")
@@ -1132,6 +1138,24 @@ mod tests {
         }
         assert_eq!(exec("library.places.list", json!({})), Verdict::Run { change: false });
         assert_eq!(exec("library.places.refresh", json!({})), Verdict::Run { change: true });
+    }
+
+    /// Installing a community parts library asks the person, whatever the Assistant says about
+    /// consent, alone and in a batch; the question names the library. A program with its own file
+    /// access is not asked.
+    #[test]
+    fn installing_a_parts_library_asks() {
+        let install = json!({"id": "user/shop-parts", "consent": true});
+        assert_eq!(exec("workshop.library.install", install.clone()), Verdict::Ask("workshop.library.install: user/shop-parts".into()));
+        let batch = json!({"commands": [{"command": "workshop.library.install", "params": install}]});
+        assert!(matches!(request("engine.batch", &batch, 0), Verdict::Ask(a) if a.contains("workshop.library.install: user/shop-parts")));
+        assert_eq!(command_as("workshop.library.install", &install, 0, Reach::OwnFiles), Verdict::Run { change: true });
+        // A hostile id is shown without its control characters and cut at 200 characters.
+        let long = format!("a\u{7}{}", "x".repeat(300));
+        assert_eq!(
+            exec("workshop.library.install", json!({"id": long, "consent": true})),
+            Verdict::Ask(format!("workshop.library.install: a{}", "x".repeat(199)))
+        );
     }
 
     /// A library write changes files though it names only ids, so each asks first, and its

@@ -44,6 +44,7 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     ("doc.info", "reads the design's file, which a copy has not"),
     ("inspect.section.list", "lists the section views shown, which a copy has not"),
     ("view.status_items", "reads the status bar's items, which a copy has not"),
+    ("workshop.list", "reads the app's Workshop index, which a copy has not"),
     ("inspect.overhang.report", "at most 64 bodies and 10 000 faces; fills the build plate cache the overhang view reuses"),
     ("inspect.compare_picture", "writes an overlay picture when given `overlay`"),
     ("render.backends", "reads the app's renderers, not the design"),

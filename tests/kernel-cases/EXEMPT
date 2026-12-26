@@ -8,7 +8,6 @@
 # bookkeeping. Each is covered by the engine's and the UI's own tests. A command added since this
 # folder stopped taking cases (tests/kernel-cases/CASES) is listed here too, its reason naming
 # where it is tested: its kernel case in solidcore's corpus, or its test in its area's test file.
-
 annotation.begin                  model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.cancel                 model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.check                  model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
@@ -957,7 +956,6 @@ weld.symbol.place                 moves a weld symbol's 3D place, no geometry: c
 weld.symbol.visibility            hides or shows one weld's symbol on its own, a display record, no geometry: crates/engine/src/schema/weld.rs::tests::weld_symbol_visibility
 weld.to_bodies                    copies built weld beads, graded with the weld builders in crates/feature-weld/src/weld_*_tests.rs, into bodies: crates/engine/src/tests.rs::tests::a_weld_converted_to_a_body_keeps_its_look_until_it_is_changed
 window.options.use_as_default     copies pop-out presentation settings to preferences; no geometry
-
 # Commands that make or change geometry and have no case yet. This section only shrinks: the
 # pull request that gives one a case in solidcore's corpus or a test moves its line to the section
 # above with where it is tested (the check fails on a listed command that a case here uses), and a
@@ -995,3 +993,6 @@ sketch.spline.control_point_5     sketch: a curve kind no case profiles yet
 sketch.spline3d                   sketch: a curve kind no case profiles yet
 sketch.spun_profile               sketch from the model: curves the kernel computes from bodies
 solid.dome                        the dome is tested in the engine: crates/engine/src/cmd/features_more_tests.rs (the kernel cap is in solidcore-ops dome_tests.rs)
+workshop.library.install          not geometry: installs a parts library from the index (crates/ui-egui/src/workshop/tests.rs, crates/engine/src/schema/workshop_tests.rs)
+workshop.list                     not geometry: reads the parts-library index (crates/ui-egui/src/workshop/tests.rs, crates/engine/src/schema/workshop_tests.rs)
+workshop.refresh                  not geometry: re-reads the parts-library index (crates/ui-egui/src/workshop/tests.rs, crates/engine/src/schema/workshop_tests.rs)

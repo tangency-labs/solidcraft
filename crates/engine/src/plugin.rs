@@ -611,6 +611,8 @@ pub fn command_group(id: &str) -> Option<&'static str> {
     match family {
         // The library places are app settings, so a plugin never adds a folder it was granted.
         _ if id.starts_with("library.places.") => Some("app"),
+        // Installing a parts library writes it into the person's libraries from the internet.
+        _ if id == "workshop.library.install" => Some("app"),
         "plugin" => Some("plugin"),
         "doc" => Some("doc"),
         // Markups are a file beside the design, with their pictures.

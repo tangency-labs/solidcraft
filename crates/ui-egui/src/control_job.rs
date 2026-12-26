@@ -1966,6 +1966,20 @@ impl SolveApp {
             self.queue_form_validation(req);
             return None;
         }
+        if cfg!(not(target_arch = "wasm32"))
+            && matches!(req.method.as_str(), "engine.execute" | "command")
+            && let Some((command, params)) = executed(&req.params)
+            && command.eq_ignore_ascii_case("workshop.library.install")
+        {
+            if answering_len >= MAX_ANSWERING {
+                match target {
+                    JobTarget::App => self.control_held.push_back(req),
+                    JobTarget::Chat => self.chat_jobs.held.push_back(req),
+                }
+                return None;
+            }
+            return self.answer_on_a_copy_into(req, "workshop.library.install", params, target);
+        }
         if self.apply_off_thread.is_none() || self.file_load_holds() || self.file_picker.is_some() {
             return Some(req);
         }
@@ -2165,7 +2179,13 @@ impl SolveApp {
             }
             Some(reply)
         });
-        let Some(rx) = rx else { return Some(req) };
+        let Some(rx) = rx else {
+            if id == "workshop.library.install" {
+                let _ = req.reply.send(json!({"ok": false, "error": "could not start library installation"}));
+                return None;
+            }
+            return Some(req);
+        };
         let writes_file = ANSWERED_ON_A_COPY.contains(&id);
         let job = ControlJob {
             label: label(self, id),
@@ -2175,6 +2195,14 @@ impl SolveApp {
             started: crate::now_ms(),
             steps: None,
         };
+        if id == "workshop.library.install" {
+            job.req.ticket.computing(false);
+            match target {
+                JobTarget::App => self.control_answering.push(job),
+                JobTarget::Chat => self.chat_jobs.answering.push(job),
+            }
+            return None;
+        }
         match within_wait(self, &job.done) {
             Some(reply) => self.answered(job, reply),
             None => {
@@ -3375,7 +3403,13 @@ fn answer_on_a_copy_for(
         }
         Some(reply)
     });
-    let Some(rx) = rx else { return Some(req) };
+    let Some(rx) = rx else {
+        if id == "workshop.library.install" {
+            let _ = req.reply.send(json!({"ok": false, "error": "could not start library installation"}));
+            return None;
+        }
+        return Some(req);
+    };
     let writes_file = ANSWERED_ON_A_COPY.contains(&id);
     let job = ControlJob {
         label: label_for(&bg.preferences.language, id),
@@ -3385,6 +3419,11 @@ fn answer_on_a_copy_for(
         started: crate::now_ms(),
         steps: None,
     };
+    if id == "workshop.library.install" {
+        job.req.ticket.computing(false);
+        slot.jobs.chat_jobs.answering.push(job);
+        return None;
+    }
     match within_wait_duration(apply_off_thread, &job.done) {
         Some(reply) => answered_on(&mut slot.session, bg.inspection_versions, bg.preferences, job, reply),
         None => {
@@ -3554,6 +3593,27 @@ fn offload_background_chat_control(
             steps: None,
         });
         return None;
+    }
+    // Installation writes the shared library: always use a worker, preference or not.
+    if cfg!(not(target_arch = "wasm32"))
+        && matches!(req.method.as_str(), "engine.execute" | "command")
+        && let Some((command, params)) = executed(&req.params)
+        && command.eq_ignore_ascii_case("workshop.library.install")
+    {
+        if slot.jobs.chat_jobs.answering.len() >= MAX_ANSWERING {
+            requeue_held(&mut slot.jobs.chat_jobs.held, req);
+            return None;
+        }
+        return answer_on_a_copy_for(
+            slot,
+            bg,
+            req,
+            "workshop.library.install",
+            params,
+            apply_off_thread,
+            #[cfg(test)]
+            apply_gate,
+        );
     }
     if apply_off_thread.is_none() {
         return Some(req);
@@ -3804,6 +3864,38 @@ fn finish_background_break_link_job(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn library_install_is_always_answered_by_a_worker() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.apply_off_thread = None;
+        let (req, _reply) =
+            ControlRequest::new("engine.execute", json!({"command": "workshop.library.install", "params": {"id": "fasteners", "consent": true}}));
+        let ctx = crate::fonts::test_context();
+        assert!(h.app.offload_control(&ctx, req).is_none());
+        assert_eq!(h.app.control_answering.len(), 1);
+        assert!(matches!(h.app.control_answering[0].work, Work::Answer { .. }));
+    }
+
+    #[test]
+    fn background_library_install_is_always_answered_by_a_worker() {
+        for wait in [None, Some(std::time::Duration::from_secs(1))] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.apply_off_thread = wait;
+            h.app.preferences.agent_off_thread = false;
+            h.app.home.open = false;
+            crate::documents::new_tab(&mut h.app);
+            let slot = h.app.docs.slot(0).unwrap();
+            let tab = slot.tab;
+            let (req, _reply) =
+                ControlRequest::new("engine.execute", json!({"command": "workshop.library.install", "params": {"id": "fasteners", "consent": true}}));
+            let ctx = crate::fonts::test_context();
+            h.app.run_background_control_request(&ctx, tab, req);
+            let slot = h.app.docs.slot_for_tab_mut(tab).unwrap();
+            assert_eq!(slot.jobs.chat_jobs.answering.len(), 1);
+            assert!(matches!(slot.jobs.chat_jobs.answering[0].work, Work::Answer { .. }));
+        }
+    }
 
     /// A computing batch is one row of the operations panel; its tooltip and `next` list the
     /// steps still to come (at most [`MAX_NEXT_SHOWN`]) and move up as the batch advances.
