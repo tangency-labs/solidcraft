@@ -676,11 +676,12 @@ pub fn line_preferring_hidden(s: &mut Session, sheet: u64, point_mm: Vec2, band_
 }
 
 /// Whether view `view`, as last drawn, has a line a click can pick ([`line_at`]): a stroke a body
-/// drew. A view still drawing or one that failed has none, nor a flat pattern view, nor a view
-/// shaded with no edges, whose picture draws it. What a tool says when a click on a view picks
-/// nothing.
+/// drew, or a flat pattern view's lines ([`flat_line_at`]). A view still drawing or one that failed
+/// has none, nor a view shaded with no edges, whose picture draws it. What a tool says when a click
+/// on a view picks nothing.
 pub fn has_pickable_lines(s: &Session, view: u64) -> bool {
     s.drawing_scenes.views.get(&view).is_some_and(|entry| match &entry.drawn {
+        Drawn { group: Some(_), .. } if entry.view.flat.is_some() => true,
         Drawn { group: Some(_), owners: Some(owners), .. } => owners.items.iter().any(Option::is_some),
         _ => false,
     })
@@ -5201,11 +5202,17 @@ fn provider_marks(
                 "centre annotations on a view of another design are not supported yet"
             })
         } else if d.view(group.view).and_then(crate::drawing_view::no_model_edges).is_some() {
-            Some(if weld {
-                "weld annotations on a flat pattern view are not supported yet"
+            // Centre marks and lines of the flat stay, but none last drawn on the model, where its
+            // view now draws a flat.
+            let of_the_flat = matches!(group.kind, ObjectKind::CentreMark | ObjectKind::CentreLine)
+                && s.drawing_scenes.views.get(&group.view).is_none_or(|entry| entry.view.flat.is_some());
+            if weld {
+                Some("weld annotations on a flat pattern view are not supported yet")
+            } else if of_the_flat {
+                None
             } else {
-                "centre annotations on a flat pattern view are not supported yet"
-            })
+                Some("it names the model, and its view draws a flat pattern")
+            }
         } else {
             None
         };

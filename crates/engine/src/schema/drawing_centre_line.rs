@@ -1,6 +1,6 @@
 //! Command contracts for manual centre lines.
 
-use super::drawing_dimension::{CandidateResult, CornerParam};
+use super::drawing_dimension::{CandidateResult, CornerParam, OrFlatHole};
 use super::drawing_view::ViewIdParam;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
@@ -36,8 +36,8 @@ impl JsonSchema for LineId {
 pub struct AddParams {
     /// An existing view id (priority), saved Browser name, printed label text, or structural label in the open drawing; text is trimmed, case-sensitive, and must identify exactly one view across all forms.
     pub view: ViewIdParam,
-    pub a: CornerParam,
-    pub b: CornerParam,
+    pub a: OrFlatHole<CornerParam>,
+    pub b: OrFlatHole<CornerParam>,
     pub overshoot_mm: f64,
 }
 

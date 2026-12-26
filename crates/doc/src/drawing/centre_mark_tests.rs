@@ -32,7 +32,7 @@ fn marked() -> (Drawing, u64) {
     d.add_centre_marks([Arc::new(CentreMark {
         id,
         view,
-        edge: ModelEdge { body: "Part".into(), origin_feature: 1, name: "rim".into(), path: vec![7] },
+        edge: ModelEdge { body: "Part".into(), origin_feature: 1, name: "rim".into(), path: vec![7] }.into(),
         overshoot_mm: 2.0,
         end_overshoot_mm: None,
     })]);
@@ -64,8 +64,8 @@ fn with_symbols_and_centres() -> (Drawing, [u64; 3]) {
     d.add_centre_lines([Arc::new(CentreLine {
         id: line,
         view: d.views[0].id,
-        a: point("rim-a"),
-        b: point("rim-b"),
+        a: point("rim-a").into(),
+        b: point("rim-b").into(),
         overshoot_mm: 2.0,
         end_overshoot_mm: None,
     })]);
@@ -130,7 +130,7 @@ fn saves_and_reopens_intent_and_removes_it_with_its_sheet() {
     let json = d.to_json().unwrap();
     let reopened = Drawing::from_json(&json).unwrap();
     assert_eq!(reopened, d);
-    assert_eq!(reopened.centre_mark(id).unwrap().edge.path, [7]);
+    assert_eq!(reopened.centre_mark(id).unwrap().edge.edge().unwrap().path, [7]);
     let mut without_marks = d.clone();
     without_marks.centre_marks.clear();
     let old_style = without_marks.to_json().unwrap();
@@ -177,7 +177,7 @@ fn rejects_invalid_values_missing_views_and_duplicate_ids() {
 
 #[test]
 fn centre_line_records_round_trip_and_follow_sheet_lifecycle() {
-    use crate::drawing::centre_line::CentreLine;
+    use crate::drawing::centre_line::{CentreLine, CentrePoint};
     use crate::drawing::dimension::{BodyPoint, ModelPoint};
     let (mut d, _) = marked();
     let mut ids = IdSource::seeded(12345);
@@ -197,8 +197,8 @@ fn centre_line_records_round_trip_and_follow_sheet_lifecycle() {
     d.add_centre_lines([Arc::new(CentreLine {
         id,
         view: d.views[0].id,
-        a: point("rim-a"),
-        b: point("rim-b"),
+        a: point("rim-a").into(),
+        b: point("rim-b").into(),
         overshoot_mm: 2.0,
         end_overshoot_mm: None,
     })]);
@@ -215,7 +215,7 @@ fn centre_line_records_round_trip_and_follow_sheet_lifecycle() {
     Arc::make_mut(&mut invalid.centre_lines[0]).view = 999;
     assert!(invalid.validate().is_err());
     let mut invalid = d.clone();
-    if let ModelPoint::Body(bp) = &mut Arc::make_mut(&mut invalid.centre_lines[0]).a {
+    if let CentrePoint::Model(ModelPoint::Body(bp)) = &mut Arc::make_mut(&mut invalid.centre_lines[0]).a {
         bp.edges.clear();
     }
     let error = invalid.validate().unwrap_err().to_string();
@@ -325,5 +325,45 @@ fn each_end_runs_its_own_length_and_saves_only_when_the_ends_differ() {
             let error = refused.validate().unwrap_err().to_string();
             assert!(error.contains("overshoot"), "end {end} at {bad}: {error}");
         }
+    }
+}
+
+/// A mark and a line on round cut-outs of a flat pattern save them as `{"hole": …}`, read back as they
+/// were, and are kept only on a flat pattern view: on a view of the model, or naming another place of the
+/// flat, the drawing is refused. A mark on a model edge is saved as it always was.
+#[test]
+fn a_flats_cut_outs_are_saved_and_belong_on_a_flat_pattern_view() {
+    use crate::drawing::centre_line::CentrePoint;
+    use crate::drawing::view::QuarterTurn;
+    use serde_json::{Value, json};
+
+    let (on_model, _) = with_symbols_and_centres();
+    let saved: Value = serde_json::from_str(&on_model.to_json().unwrap()).unwrap();
+    assert_eq!(saved["centre_marks"][0]["edge"], json!({"body": "Part", "origin_feature": 1, "name": "rim", "path": [7]}));
+
+    let hole = |x: f64| FlatRef::Hole { at: [x, -35.0], apart: Some(40.0), made: None };
+    let mut d = on_model;
+    Arc::make_mut(&mut d.centre_marks[0]).edge = MarkRim::Flat(hole(30.0));
+    let line = Arc::make_mut(&mut d.centre_lines[0]);
+    (line.a, line.b) = (CentrePoint::Flat(hole(30.0)), CentrePoint::Flat(hole(70.0)));
+    let error = d.validate().unwrap_err().to_string();
+    assert!(error.contains("on a flat pattern view"), "{error}");
+
+    let source = d.sources[0].id;
+    Arc::make_mut(&mut d.views[0]).kind = ViewKind::Flat { source, body: "Part".into(), turn: QuarterTurn::None };
+    d.validate().unwrap();
+    let saved = d.to_json().unwrap();
+    assert_eq!(Drawing::from_json(&saved).unwrap(), d);
+    let saved: Value = serde_json::from_str(&saved).unwrap();
+    assert_eq!(saved["centre_marks"][0]["edge"], json!({"hole": {"at": [30.0, -35.0], "apart": 40.0}}));
+    assert_eq!(saved["centre_lines"][0]["b"], json!({"hole": {"at": [70.0, -35.0], "apart": 40.0}}));
+
+    for bad in [FlatRef::Edge { at: [0.0, 0.0], away: [1.0, 0.0] }, FlatRef::Hole { at: [f64::NAN, 0.0], apart: None, made: None }] {
+        let mut invalid = d.clone();
+        Arc::make_mut(&mut invalid.centre_marks[0]).edge = MarkRim::Flat(bad.clone());
+        assert!(invalid.validate().is_err(), "a mark on {bad:?}");
+        let mut invalid = d.clone();
+        Arc::make_mut(&mut invalid.centre_lines[0]).b = CentrePoint::Flat(bad.clone());
+        assert!(invalid.validate().is_err(), "a line to {bad:?}");
     }
 }

@@ -413,11 +413,27 @@ fn flat_of_view(s: &Session, record: &Drawing, view: u64) -> Result<(String, Fla
     let Some(of) = resolved.flat else {
         return Err(bad(ADD, "a flat pattern dimension goes on a flat pattern view: this view draws the model, so dimension it by its edges"));
     };
+    let flat = flat_of_body(s, &of.body, ADD)?;
+    Ok((of.body, flat))
+}
+
+/// The places of sheet metal body `body`'s flat: refused where the flat can't be read.
+fn flat_of_body(s: &Session, body: &str, cmd: &str) -> Result<FlatFeatures> {
     let state = s.model.state();
-    let sheet = state.surface_sheets.iter().find(|sheet| sheet.body == of.body);
-    let sheet = sheet.ok_or_else(|| bad(ADD, solidcraft_doc::sheet::not_sheet_metal(&of.body)))?;
+    let sheet = state.surface_sheets.iter().find(|sheet| sheet.body == body);
+    let sheet = sheet.ok_or_else(|| bad(cmd, solidcraft_doc::sheet::not_sheet_metal(body)))?;
     sheet.flat_matches_body()?;
-    Ok((of.body, FlatFeatures::of(sheet)))
+    Ok(FlatFeatures::of(sheet))
+}
+
+/// The round cut-out nearest `at` on the flat that view `view` of `record` draws, for a centre mark or
+/// a centre line there (#39212): refused on a view of the model, and on a flat with none.
+pub(super) fn flat_hole(s: &Session, record: &Drawing, view: u64, at: [f64; 2], cmd: &str) -> Result<FlatRef> {
+    let resolved = record.resolve_view(view).map_err(|e| bad(cmd, e.to_string()))?;
+    let of =
+        resolved.flat.ok_or_else(|| bad(cmd, "`hole` names a round cut-out on a flat pattern view: this view draws the model, so give the edge"))?;
+    let found = flat_of_body(s, &of.body, cmd)?.hole_at(Vec2::new(at[0], at[1]));
+    found.ok_or_else(|| bad(cmd, "the flat pattern has no round cut-out"))
 }
 
 /// The place `param` names on `flat`: the nearest of its kind to its point, or bend by its number.

@@ -1,6 +1,6 @@
 //! Command contracts for pitch circles: a centre line circle through several holes.
 
-use super::drawing_dimension::{CandidateResult, EdgeParam};
+use super::drawing_dimension::{CandidateResult, EdgeParam, OrFlatHole};
 use super::drawing_view::ViewIdParam;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
@@ -36,8 +36,8 @@ pub struct AddParams {
     /// An existing view id (priority), saved Browser name, printed label text, or structural label in the open drawing; text is trimmed, case-sensitive, and must identify exactly one view across all forms.
     pub view: ViewIdParam,
     /// Each hole's circular rim edge: three or more for a pitch circle, one or more for the
-    /// centre marks the holes make.
-    pub holes: Vec<EdgeParam>,
+    /// centre marks the holes make. On a flat pattern view one or two round cut-outs of its flat.
+    pub holes: Vec<OrFlatHole<EdgeParam>>,
     pub overshoot_mm: f64,
 }
 

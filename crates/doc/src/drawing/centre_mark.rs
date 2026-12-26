@@ -7,14 +7,55 @@ use serde::{Deserialize, Serialize};
 use solidcraft_geom::paper::MAX_SIDE_MM;
 
 use super::by_id::Record;
-use super::dimension::{Lookup, ModelEdge, Status, check_edge};
+use super::dimension::{Lookup, ModelEdge, Reference, Status, check_edge};
+use super::flat_ref::FlatRef;
+use super::view::{ResolvedView, ViewKind};
 use super::{Drawing, require};
 use crate::{DocError, Document, Model, Result, ids};
 
 /// Maximum number of manual centre marks in a drawing.
 pub const MAX_CENTRE_MARKS: usize = 10_000;
 
-/// A manual mark attached to an edge of the model shown in a view.
+/// The most round cut-outs of a flat an automatic rule marks.
+pub const MAX_FLAT_MARKS: usize = super::auto_marks::MAX_GROUP_EDGES;
+
+/// Why a mark or a line that names the model isn't drawn on a flat pattern view.
+pub(super) const MODEL_ON_FLAT: &str = "it names the model, and its view draws a flat pattern";
+
+/// The round thing a centre mark is on: a rim of the model, or on a flat pattern view a round cut-out
+/// of the flat the view draws (#39212). An edge is saved as marks have always saved theirs.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum MarkRim {
+    /// A circle or an arc of the model.
+    Edge(ModelEdge),
+    /// A round cut-out ([`FlatRef::Hole`]) of the flat of the view's own body.
+    Flat(FlatRef),
+}
+
+impl From<ModelEdge> for MarkRim {
+    fn from(edge: ModelEdge) -> MarkRim {
+        MarkRim::Edge(edge)
+    }
+}
+
+impl MarkRim {
+    /// The model edge it names; none for a flat's cut-out.
+    pub fn edge(&self) -> Option<&ModelEdge> {
+        match self {
+            MarkRim::Edge(edge) => Some(edge),
+            MarkRim::Flat(_) => None,
+        }
+    }
+
+    /// The model reference it depends on; none for a flat's cut-out, which names no model edge.
+    pub fn reference(&self) -> Option<Reference<'_>> {
+        self.edge().map(Reference::Edge)
+    }
+}
+
+/// A manual mark attached to an edge of the model shown in a view, or to a round cut-out of the flat
+/// a flat pattern view draws.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CentreMark {
@@ -22,7 +63,7 @@ pub struct CentreMark {
     pub id: u64,
     #[serde(with = "crate::ids")]
     pub view: u64,
-    pub edge: ModelEdge,
+    pub edge: MarkRim,
     /// Extension beyond the circle at each end, in millimetres on paper.
     pub overshoot_mm: f64,
     /// Each arm's own extension beyond the circle, in millimetres on paper, in [`ARMS`] order. Saved
@@ -81,8 +122,9 @@ pub(super) struct MarkCircle {
     pub exact: bool,
 }
 
-/// Current model geometry, not saved in the drawing. The centre is in the design frame and the
-/// radius is in model millimetres. A missing or ambiguous edge keeps its status and no geometry.
+/// Current model geometry, not saved in the drawing. The centre is in the design frame (on a flat
+/// pattern view, at z 0 in the flat's own coordinates) and the radius is in model millimetres. A
+/// missing or ambiguous edge keeps its status and no geometry.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Resolved {
     pub status: Status,
@@ -101,8 +143,14 @@ impl Document {
             .iter()
             .map(|id| {
                 let mark = drawing.centre_mark(*id).ok_or_else(|| DocError::Unknown(format!("centre mark {}", ids::encode(*id))))?;
-                let basis = drawing.resolve_view(mark.view)?.drawn();
-                let found = lookup.mark_circle(&mark.edge, &basis);
+                let view = drawing.resolve_view(mark.view)?;
+                let found = match &mark.edge {
+                    MarkRim::Flat(hole) => {
+                        lookup.flat_hole(&view, hole).map(|(centre, radius)| MarkCircle { centre, radius, projected_radii: [radius; 2], exact: true })
+                    }
+                    MarkRim::Edge(_) if view.flat.is_some() => Err(Status::Unmeasurable(MODEL_ON_FLAT.into())),
+                    MarkRim::Edge(edge) => lookup.mark_circle(edge, &view.drawn()),
+                };
                 Ok(match found {
                     Ok(mark) => Resolved {
                         status: Status::Ok,
@@ -115,6 +163,13 @@ impl Document {
                 })
             })
             .collect()
+    }
+
+    /// Each round cut-out of the flat that flat pattern view `view` draws, as its centre (at z 0 in the
+    /// flat's own coordinates) and its radius, for automatic marks: none on any other view. Why not,
+    /// when the flat can't be read.
+    pub fn flat_round_holes(&self, model: &Model, view: &ResolvedView) -> std::result::Result<Vec<(Vec3, f64)>, Status> {
+        Lookup::new(self, model).flat_holes(view)
     }
 }
 
@@ -136,9 +191,21 @@ impl Drawing {
         self.centre_marks.check(MAX_CENTRE_MARKS, "centre mark", |mark| self.check_centre_mark(mark))
     }
 
+    /// The rules of a round cut-out a mark or a line on view `view` names: the view draws a flat, and
+    /// the reference is a cut-out's.
+    pub(super) fn check_flat_hole(&self, view: u64, hole: &FlatRef) -> Result<()> {
+        let flat = self.view(view).is_some_and(|view| matches!(view.kind, ViewKind::Flat { .. }));
+        require(flat, || "it names a round cut-out of a flat pattern, so it is on a flat pattern view".into())?;
+        require(matches!(hole, FlatRef::Hole { .. }), || "on a flat pattern view it names a round cut-out".into())?;
+        hole.check()
+    }
+
     fn check_centre_mark(&self, mark: &CentreMark) -> Result<()> {
         require(self.view(mark.view).is_some(), || format!("it is on view {}, which the drawing doesn't have", ids::encode(mark.view)))?;
-        check_edge(&mark.edge)?;
+        match &mark.edge {
+            MarkRim::Edge(edge) => check_edge(edge)?,
+            MarkRim::Flat(hole) => self.check_flat_hole(mark.view, hole)?,
+        }
         require(mark.overshoot_mm.is_finite() && (0.0..=MAX_SIDE_MM).contains(&mark.overshoot_mm), || {
             format!("its paper overshoot is 0 to {MAX_SIDE_MM} mm")
         })?;

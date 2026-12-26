@@ -1,14 +1,16 @@
 //! Commands for associative manual centre lines.
 
 use super::CommandSpec;
-use super::drawing_dimension::status_words;
+use super::drawing_centre_mark::check_draws_model;
+use super::drawing_dimension::{flat_hole, status_words};
 use super::drawing_view::{centre_warning, check_drawn};
 use crate::params::bad;
 use crate::schema::drawing_centre_line::{AddParams, ChangeResult, EditParams, LineParams, LineResult};
+use crate::schema::drawing_dimension::{CornerParam, OrFlatHole};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 use serde_json::Value;
-use solidcraft_doc::drawing::centre_line::CentreLine;
+use solidcraft_doc::drawing::centre_line::{CentreLine, CentrePoint};
 use solidcraft_doc::drawing::dimension::Status;
 use solidcraft_doc::ids;
 use std::sync::Arc;
@@ -27,7 +29,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .in_drawing()
         .contract(&ADD_CONTRACT)
         .output(output_schema_for::<LineResult>)
-        .params("view: saved view id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); a and b: model point picks; overshoot_mm: extension on paper at each end. The view must draw both parts and show the assembled design. One undo step."),
+        .params("view: saved view id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); a and b: model point picks, or on a flat pattern view {hole: [x, y]}, the centre of the round cut-out nearest that point of the flat (its own millimetres, as sheet.flat_pattern reports them; points are then answered there, at z 0); overshoot_mm: extension on paper at each end. The view must draw both parts and show the assembled design. One undo step."),
     CommandSpec::new(EDIT, "Edit Center Line", crate::checked!("drawing.center_line.edit", edit))
         .icon("edit")
         .in_drawing()
@@ -57,8 +59,14 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let view = request.view.resolve(s, ADD)?;
     record.view(view).ok_or_else(|| bad(ADD, format!("the drawing has no view {}", ids::encode(view))))?;
     crate::drawing_view::check_centre_view(&record, view, "centre lines", ADD)?;
-    let resolve = |pick: &crate::schema::drawing_dimension::CornerParam| {
-        s.doc.corner_reference(&s.model, &pick.pick, &pick.path).map_err(|e| bad(ADD, e.to_string()))
+    let resolve = |point: &OrFlatHole<CornerParam>| -> Result<CentrePoint> {
+        match point {
+            OrFlatHole::Hole(at) => flat_hole(s, &record, view, *at, ADD).map(CentrePoint::Flat),
+            OrFlatHole::Model(point) => {
+                check_draws_model(&record, view, ADD)?;
+                s.doc.corner_reference(&s.model, &point.pick, &point.path).map(CentrePoint::Model).map_err(|e| bad(ADD, e.to_string()))
+            }
+        }
     };
     let (a, b) = (resolve(&request.a)?, resolve(&request.b)?);
     check_drawn(s, &record, view, a.references().into_iter().chain(b.references()), ADD)?;

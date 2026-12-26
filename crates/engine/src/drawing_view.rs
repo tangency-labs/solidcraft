@@ -874,13 +874,12 @@ pub struct OnSheet {
 }
 
 /// Centre references still read the design's active geometry and placement. Other view states
-/// must omit them rather than put that geometry on a different configuration or position.
+/// must omit them rather than put that geometry on a different configuration or position. On a flat
+/// pattern view a centre annotation names round cut-outs of the flat the view draws (#39212).
 pub fn unsupported_centre_view(d: &Drawing, id: u64) -> Option<&'static str> {
     let view = d.resolve_view(id).ok()?;
     if d.own_source() != Some(view.source) {
         Some("a view of another design")
-    } else if d.view(id).and_then(no_model_edges).is_some() {
-        Some("a flat pattern view")
     } else if view.exploded.value != Exploded::Assembled {
         Some("an exploded view")
     } else if view.pose.value != Pose::Designed {

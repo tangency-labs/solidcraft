@@ -35,7 +35,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<RuleResult>)
         .params(concat!(
             "view: id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); enabled: bool. Disabling removes the rule and its exclusions; one undo step. Enabling is refused on a view that draws another ",
-            "configuration or position (not supported yet); disabling is always allowed. With the rule on, the view also draws a chain-dashed centre line along ",
+            "configuration or position (not supported yet); disabling is always allowed. On a flat pattern view the rule marks each round cut-out of the ",
+            "flat, and draws no centre lines or bolt circles. On any other view it also draws a chain-dashed centre line along ",
             "the axis of each round feature it sees from the side (a body's cylinder and cone faces on one axis, more than half a turn round it: one line ",
             "over a stepped shaft or a counterbored hole), 2 mm past each end, which a rim's exclusion drops; and a chain-dashed bolt circle ",
             "through each body's holes that lie evenly round one circle (three to 64 of them, of any sizes); it stays while any of its holes keeps its mark. ",
@@ -111,6 +112,12 @@ fn exclude(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(EXCLUDE, "automatic centre marks are disabled on this view"));
     }
     crate::drawing_view::check_centre_view(s.drawing(EXCLUDE)?, id, "an automatic centre mark exclusion", EXCLUDE)?;
+    if crate::drawing_view::no_model_edges(view).is_some() {
+        return Err(bad(
+            EXCLUDE,
+            "not supported yet: hiding one automatic centre mark of a flat pattern view: turn the rule off and mark the holes you want",
+        ));
+    }
     let edge: ModelEdge = match (request.edge, request.reference) {
         (Some(edge), None) => s.doc.edge_reference(&s.model, &edge.pick, &edge.path).map_err(|e| bad(EXCLUDE, e.to_string()))?,
         (None, Some(reference)) => serde_json::from_value(reference).map_err(|e| bad(EXCLUDE, format!("`reference`: {e}")))?,

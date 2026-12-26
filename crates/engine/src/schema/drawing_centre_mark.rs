@@ -1,6 +1,6 @@
 //! Command contracts for manually added centre marks.
 
-use super::drawing_dimension::{CandidateResult, EdgeParam};
+use super::drawing_dimension::{CandidateResult, EdgeParam, OrFlatHole};
 use super::drawing_view::ViewIdParam;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
@@ -36,7 +36,8 @@ impl JsonSchema for MarkId {
 pub struct AddParams {
     /// An existing view id (priority), saved Browser name, printed label text, or structural label in the open drawing; text is trimmed, case-sensitive, and must identify exactly one view across all forms.
     pub view: ViewIdParam,
-    pub edge: EdgeParam,
+    /// The circle or arc to mark, or on a flat pattern view a round cut-out of its flat.
+    pub edge: OrFlatHole<EdgeParam>,
     pub overshoot_mm: f64,
 }
 

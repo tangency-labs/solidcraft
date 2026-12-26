@@ -9,7 +9,8 @@
 //! of two or more holes too. What is kept has the Overshoot field's length, even one typed after
 //! the holes were picked. Esc drops the set being made and takes it off the sheet; with none, it
 //! puts the tool away. One hole is the Center Mark tool's (#25430). Both tools pick face-on
-//! circles and open model arcs, including projected ones ([`super::centre_mark::markable`]).
+//! circles and open model arcs, including projected ones, and the round cut-outs of a flat pattern
+//! view ([`super::centre_mark::markable`]), which make no pitch circle yet: the engine says so.
 use serde_json::{Map, Value, json};
 use solidcraft_engine::doc::drawing::centre_circle::HoleFit;
 use solidcraft_engine::doc::{Document, expr::Kind, ids};
@@ -86,7 +87,7 @@ pub(crate) fn on_sheet(
         draft.picks = None;
     }
     if clicked {
-        match edge_pick::pick(app, sheet, point, band, true) {
+        match edge_pick::pick_with_flat(app, sheet, point, band, true) {
             Ok(Some((view, hole))) if super::centre_mark::markable(app, view, &hole) => click_hole(app, &mut draft, (sheet, view), hole),
             Ok(Some(_)) => app.set_status(tr("ui.drawing_centre_line_tool.not_round").to_owned(), true),
             Ok(None) => super::centre_mark::say_why_nothing(app, objects, point, band),
@@ -96,7 +97,7 @@ pub(crate) fn on_sheet(
     // The hole a click would take is shaded before the click: a round edge of the set's view,
     // not in the set yet.
     let view = draft.picks.as_ref().map(|picks| picks.view);
-    if let Some((on, hole)) = edge_pick::hovered(app, at, sheet, point, band, true)
+    if let Some((on, hole)) = edge_pick::hovered_with_flat(app, at, sheet, point, band, true)
         && super::centre_mark::markable(app, on, &hole)
         && view.is_none_or(|view| view == on)
         && !draft.picks.as_ref().is_some_and(|picks| picks.holes.iter().any(|picked| picked.same(&hole)))
@@ -165,7 +166,7 @@ fn place(
     let made_from = removes.len();
     let mut steps = removes;
     steps.extend(groups.iter().map(|group| {
-        let holes: Vec<Value> = group.iter().map(|hole| hole.edge()).collect();
+        let holes: Vec<Value> = group.iter().map(|hole| hole.rim()).collect();
         (FROM_HOLES, json!({"view": view, "holes": holes, "overshoot_mm": overshoot_mm}))
     }));
     let replies = app.run_as_one_with_replies(&steps)?;
@@ -176,8 +177,15 @@ fn place(
 /// line's two end holes first and then each hole between them alone, for its centre mark.
 fn groups<'a>(app: &SolveApp, view: u64, holes: &'a [Picked]) -> Result<Vec<Vec<&'a Picked>>, String> {
     let drawing = app.session.drawing("drawing.inspect").map_err(|error| error.to_string())?;
-    let edges: Option<Vec<_>> = holes.iter().map(|hole| hole.reference(app)).collect();
-    let fit = edges.and_then(|edges| app.session.doc.hole_centres_fit(&app.session.model, drawing, view, &edges));
+    let (doc, model) = (&app.session.doc, &app.session.model);
+    let flat: Option<Vec<_>> = holes.iter().map(|hole| hole.flat_hole().cloned()).collect();
+    let fit = match flat {
+        Some(flat) => doc.flat_holes_fit(model, drawing, view, &flat),
+        None => {
+            let edges: Option<Vec<_>> = holes.iter().map(|hole| hole.reference(app)).collect();
+            edges.and_then(|edges| doc.hole_centres_fit(model, drawing, view, &edges))
+        }
+    };
     match placing_for(fit) {
         Some(Placing::Circle) => Ok(vec![holes.iter().collect()]),
         Some(Placing::Line(ends)) => {

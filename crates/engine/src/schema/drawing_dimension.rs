@@ -8,7 +8,7 @@
 use std::borrow::Cow;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
-use serde::de::Error as _;
+use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use solidcraft_doc::MAX_PLACEMENT_DEPTH;
@@ -26,6 +26,7 @@ use crate::params;
 const MAX_LISTED_EDGES: usize = 64;
 
 const EDGE: &str = "an edge is a point on it [x, y, z], or {point} or {body, index}, with path?";
+const FLAT_HOLE: &str = "a flat pattern's hole is {hole: [x, y]}, its centre in the flat's own millimetres";
 const FACE: &str = "a face is a point on it [x, y, z], or {point} or {body, index}, with path?";
 const LINE: &str = "a line is {edge: an edge} or {axis: a cylinder or cone face}";
 const INTERSECTION: &str = "an intersection is {a: line, b: line}, each line {edge} or {axis}";
@@ -50,6 +51,14 @@ pub struct EdgeParam {
 pub struct CornerParam {
     pub pick: CornerPick,
     pub path: Vec<u64>,
+}
+
+/// What a centre mark or a centre line is put on (#39212): the model, picked as `T` picks it, or on a
+/// flat pattern view a round cut-out of the flat, `{hole: [x, y]}` as [`FlatPlaceParam::Hole`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum OrFlatHole<T> {
+    Model(T),
+    Hole([f64; 2]),
 }
 
 /// One line of an angle (#33251): an edge, picked as [`EdgeParam`] picks one, or a line as an
@@ -306,6 +315,16 @@ impl<'de> Deserialize<'de> for EdgeParam {
     }
 }
 
+impl<'de, T: DeserializeOwned> Deserialize<'de> for OrFlatHole<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        let Some(at) = v.get("hole") else { return T::deserialize(v).map(OrFlatHole::Model).map_err(D::Error::custom) };
+        let alone = v.as_object().is_some_and(|o| o.len() == 1);
+        let at = <[f64; 2]>::deserialize(at).ok().filter(|at| alone && at.iter().all(|c| c.is_finite()));
+        at.map(OrFlatHole::Hole).ok_or_else(|| D::Error::custom(FLAT_HOLE))
+    }
+}
+
 impl<'de> Deserialize<'de> for ArmParam {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         arm_param(&Value::deserialize(d)?).map_err(D::Error::custom)
@@ -332,6 +351,24 @@ impl JsonSchema for EdgeParam {
         json_schema!({
             "description": "An edge: a point on it [x, y, z] in the design's frame, or {point} or {body, index} (its index among the body's edges as the model lists them), with path?: the ids of the occurrences its body is placed through, from the top.",
             "anyOf": [{"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}, {"type": "object"}]
+        })
+    }
+}
+
+impl<T: JsonSchema> JsonSchema for OrFlatHole<T> {
+    fn schema_name() -> Cow<'static, str> {
+        format!("{}OrFlatHole", T::schema_name()).into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let model = generator.subschema_for::<T>();
+        json_schema!({
+            "description": "On a view of the model, what it is on there; on a flat pattern view, {hole: [x, y]}: the round cut-out of the flat whose centre is nearest that point, in the flat's own millimetres.",
+            "anyOf": [model, {
+                "type": "object",
+                "properties": {"hole": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}},
+                "required": ["hole"],
+                "additionalProperties": false
+            }]
         })
     }
 }
