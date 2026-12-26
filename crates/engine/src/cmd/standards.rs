@@ -37,7 +37,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(STANDARDS, "Standards",
     .read_only()
     .contract(&CONTRACT)
     .output(output_schema_for::<StandardsResult>)
-    .params("→ {standards: [{area, value, edition, source, component?, drawing?, welds?}], findings: [{kind, drawing, value, against, components?, weld_symbols?, why, fix}]}: which standard each part of the design reads by. area is one of model_tolerances, weld_symbols, weld_limits, then for each drawing drawing_tolerances, drawing_numbers, drawing_projection and, when it has any, drawing_weld_symbols. source says where the value comes from: chosen (saved with the design, the weld or the drawing), units (the design's units), paper (the size of the drawing's first sheet), tolerances (the drawing's tolerances), numbers (the drawing's numbers), symbols (the welds' symbols) or preference (the design has none, value is null: a new weld takes the person's preference). A model_tolerances row with no component applies to every component that has no row of its own. findings lists what doesn't match: drawing_differs_from_model (the model has tolerances or dimensions that read by another standard than the drawing that draws them; a component that the drawing's views leave out isn't compared, a view of another configuration is compared with that configuration's parts, and a drawing with no view yet is compared with every component), numbers_differ_from_tolerances (a drawing writes its numbers by one standard and its tolerances by another) and weld_symbols_differ_from_model (a drawing draws weld symbols, listed in weld_symbols, to another standard than the design's welds). To change one: annotation.standard, weld.standard, drawing.gdt.standard, drawing.set. Read-only.")];
+    .params("→ {standards: [{area, value, edition, source, component?, drawing?, welds?}], findings: [{kind, drawing, value, against, components?, weld_symbols?, why, fix}]}: which standard each part of the design reads by. area is one of model_tolerances, weld_symbols, weld_limits, then for each drawing drawing_tolerances, drawing_numbers, drawing_projection and, when it has any, drawing_weld_symbols. source says where the value comes from: chosen (saved with the design, the weld or the drawing), units (the design's units), paper (the size of the drawing's first sheet), tolerances (the drawing's tolerances), numbers (the drawing's numbers), symbols (the welds' symbols) or preference (the design has none, value is null: a new weld takes the person's preference). A model_tolerances row with no component applies to every component that has no row of its own. findings lists what doesn't match: drawing_differs_from_model (the model has tolerances or dimensions that read by another standard than the drawing that draws them; a component that the drawing's views leave out isn't compared, a view of another configuration is compared with that configuration's parts, its overlays with the parts of theirs, and a drawing with no view yet is compared with every component), numbers_differ_from_tolerances (a drawing writes its numbers by one standard and its tolerances by another) and weld_symbols_differ_from_model (a drawing draws weld symbols, listed in weld_symbols, to another standard than the design's welds). To change one: annotation.standard, weld.standard, drawing.gdt.standard, drawing.set. Read-only.")];
 
 fn standards(s: &mut Session, p: &Value) -> Result<Value> {
     let StandardsParams {} = crate::schema::read(STANDARDS, p)?;
@@ -192,9 +192,9 @@ struct Placed {
     body: String,
 }
 
-/// The parts that the drawings' views can draw of the components with annotations, in each state of
-/// the design that a view draws. Each state is worked out once, however many drawings and views draw
-/// it, and only when a drawing reads by another standard than one of these components.
+/// The parts that the drawings' views can draw, in each state of the design that a view draws. Each
+/// state is worked out once, however many drawings and views draw it, and only when a drawing reads by
+/// another standard than a component with annotations.
 struct Parts<'a> {
     design: &'a Session,
     /// The components whose annotations a drawing can be compared with.
@@ -204,63 +204,62 @@ struct Parts<'a> {
 }
 
 impl Parts<'_> {
-    /// The state of the design whose parts `view` draws. A position or an exploded view only moves the
-    /// design's own parts; another configuration, or a study step that sets one, has other parts.
-    fn state(&self, view: &ResolvedView) -> Choice {
-        let choice = self.sessions.choice(view);
-        if choice.evaluates() { choice } else { Choice::default() }
-    }
-
-    /// The parts in `state`: the design's own, or those of the copy that a view of that state is drawn
-    /// from ([`copy_for`]), let go once they are read. None when the copy can't be made, as such a
-    /// view draws only its placeholder.
-    fn of(&mut self, state: Choice) -> &[Placed] {
-        let (design, annotated) = (self.design, &self.annotated);
-        self.placed.entry(state).or_insert_with_key(|state| {
+    /// The parts in `state` ([`ViewSessions::parts_choice`]): the design's own, or those of the copy
+    /// that a view of that state is drawn from ([`copy_for`]), let go once they are read. None when the
+    /// copy can't be made, as such a view draws only its placeholder.
+    fn of(&mut self, state: &Choice) -> &[Placed] {
+        let design = self.design;
+        self.placed.entry(state.clone()).or_insert_with_key(|state| {
             if state.is_placed() {
-                placed_bodies(design, annotated)
+                placed_bodies(design)
             } else {
-                copy_for(design, state).map_or_else(|_| Vec::new(), |copy| placed_bodies(&copy.session, annotated))
+                copy_for(design, state).map_or_else(|_| Vec::new(), |copy| placed_bodies(&copy.session))
             }
         })
     }
 }
 
-/// The bodies of `components` where `s` places them.
-fn placed_bodies(s: &Session, components: &BTreeSet<u64>) -> Vec<Placed> {
+/// The bodies of `s` where it places them.
+fn placed_bodies(s: &Session) -> Vec<Placed> {
     let placed = s.doc.body_frames_with_source(&s.model.state()).into_iter();
-    placed
-        .filter(|(_, _, component, _, _)| components.contains(component))
-        .map(|(_, body, component, path, _)| Placed { component, path, body })
-        .collect()
+    placed.map(|(_, body, component, path, _)| Placed { component, path, body }).collect()
 }
 
 /// Which of `components` the views of `d` draw, by the [`Filter`] each view is drawn with: one with
-/// a body that a view keeps. A drawing with no view yet will draw every one.
+/// a body that a view keeps, in its own position or in one of its overlays. A drawing with no view yet
+/// will draw every one.
 fn drawn_components(parts: &mut Parts, d: &Drawing, components: BTreeSet<u64>) -> BTreeSet<u64> {
     if d.views.is_empty() {
         return components;
     }
     let (s, own) = (parts.design, d.own_source());
     let views = d.views.iter().filter_map(|view| d.resolve_view(view.id).ok()).filter(|view| Some(view.source) == own);
-    let mut views: Vec<(Choice, ResolvedView)> = views.map(|view| (parts.state(&view), view)).collect();
-    // The design is built in another configuration only for what no other view already draws.
-    views.sort_by_key(|(state, _)| state.evaluates());
-    let mut drawn = BTreeSet::new();
-    for (state, view) in views {
+    let (flat, views): (Vec<ResolvedView>, Vec<ResolvedView>) = views.partition(|view| view.flat.is_some());
+    // A flat pattern view draws one body's flat, whatever its settings leave out.
+    let state = s.model.state();
+    let flat = flat.iter().filter_map(|view| state.bodies.iter().find(|b| view.flat.as_ref().is_some_and(|flat| b.name == flat.body)));
+    let mut drawn: BTreeSet<u64> = flat.map(|b| s.doc.model_body_component(b)).filter(|c| components.contains(c)).collect();
+    // Each view in its own position and in each of its overlays: the state it draws itself, and that one.
+    let mut draws: Vec<(Choice, Choice, &ResolvedView)> = Vec::new();
+    for view in &views {
+        let itself = parts.sessions.parts_choice(view, &view.pose.value);
+        let overlays = view.overlays.value.iter().map(|pose| (itself.clone(), parts.sessions.parts_choice(view, pose), view));
+        draws.extend(std::iter::once((itself.clone(), itself.clone(), view)).chain(overlays));
+    }
+    // The design is built in another configuration only for what nothing else already draws.
+    draws.sort_by_key(|(itself, state, _)| (itself.evaluates(), state.evaluates()));
+    for (itself, state, view) in draws {
         if drawn.len() == components.len() {
             break;
         }
-        if let Some(flat) = &view.flat {
-            // It draws one body's flat pattern, whatever its settings leave out.
-            let state = s.model.state();
-            drawn.extend(state.bodies.iter().find(|b| b.name == flat.body).map(|b| s.doc.model_body_component(b)).filter(|c| components.contains(c)));
+        let view = DrawnView::new(s, view.clone());
+        let filter = Filter::of_view(&view);
+        let kept = |b: &&Placed| filter.keeps(&b.path, &b.body);
+        // A view with nothing of its own to draw is a placeholder, without its overlays.
+        if itself != state && !parts.of(&itself).iter().any(|b| kept(&b)) {
             continue;
         }
-        let view = DrawnView::new(s, view);
-        let filter = Filter::of_view(&view);
-        let kept = parts.of(state).iter().filter(|b| components.contains(&b.component) && filter.keeps(&b.path, &b.body));
-        drawn.extend(kept.map(|b| b.component));
+        drawn.extend(parts.of(&state).iter().filter(kept).map(|b| b.component).filter(|c| components.contains(c)));
     }
     drawn
 }

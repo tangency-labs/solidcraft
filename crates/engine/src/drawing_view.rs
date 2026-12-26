@@ -582,7 +582,19 @@ impl<'a> ViewSessions<'a> {
     /// which draws the design itself, with no copy. A row that isn't the active one, or that the design
     /// no longer has, never asks. Every map of views by what they draw is keyed by it.
     pub fn choice(&self, view: &ResolvedView) -> Choice {
-        let choice = Choice::of(view);
+        self.key(Choice::of(view))
+    }
+
+    /// The key of a session with the parts that `view` draws in position `pose`, its own or one of its
+    /// overlays', wherever it places them. A position or an exploded view only moves parts, so views of
+    /// one configuration share one key; a study step counts when it sets a configuration or parameters.
+    pub(crate) fn parts_choice(&self, view: &ResolvedView, pose: &Pose) -> Choice {
+        let Choice { configuration, study, study_evaluates, .. } = self.key(Choice::of(view).with_pose(pose));
+        Choice { configuration, study: study.filter(|_| study_evaluates), study_evaluates, ..Choice::default() }
+    }
+
+    /// [`ViewSessions::choice`] for what a view draws.
+    fn key(&self, choice: Choice) -> Choice {
         let own = |row: &u64| self.placed.doc.configs.active_row().is_some_and(|active| active.id == *row) && self.matches();
         let study_evaluates = choice.study.and_then(|at| at.drawn(&self.placed.doc.assembly.studies)).is_some_and(|(m, _)| m.has_model_keys());
         Choice { configuration: choice.configuration.filter(|row| !own(row)), study_evaluates, ..choice }

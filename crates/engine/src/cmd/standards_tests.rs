@@ -203,6 +203,49 @@ fn a_view_of_a_configuration_is_compared_with_that_configurations_parts() {
     }
 }
 
+/// A view that draws other positions over its own is compared with the parts of each: a study step
+/// can switch the configuration, so an overlay can draw a component that the view's own position
+/// doesn't. What the view leaves out stays out of its overlays, and a view with nothing of its own to
+/// draw is a placeholder without them.
+#[test]
+fn a_views_overlays_are_compared_with_the_parts_they_draw() {
+    let (mut s, plate, occurrence) = box_and_an_asme_plate();
+    run(&mut s, "config.configure", json!({"occurrences": [occurrence]}));
+    run(&mut s, "config.row", json!({"name": "No plate", "from": "Default", "values": {format!("suppress_occurrence:{occurrence}"): true}}));
+    run(&mut s, "motion.study", json!({"name": "With", "steps": 10, "configs": [{"step": 0, "config": "Default"}]}));
+    run(&mut s, "motion.study", json!({"name": "Without", "steps": 10, "configs": [{"step": 0, "config": "No plate"}]}));
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "scale": "1:1", "position_mm": [150, 150]}))["view"].clone();
+    let drawing = s.open_drawing;
+    let (with, without) = (json!({"study": "With", "step": 5}), json!({"study": "Without", "step": 5}));
+    for (design, set, compared) in [
+        ("No plate", json!({"overlays": []}), false),
+        ("No plate", json!({"overlays": ["designed", without]}), false),
+        ("No plate", json!({"overlays": [without, with]}), true),
+        ("No plate", json!({"overlays": [with], "hide": [[occurrence]]}), false),
+        ("No plate", json!({"overlays": [with], "source": {"occurrences": [[occurrence]]}}), false),
+        ("Default", json!({"pose": without}), false),
+        ("Default", json!({"pose": without, "overlays": ["designed"]}), true),
+        ("Default", json!({"configuration": "No plate", "overlays": ["designed"]}), false),
+        ("Default", json!({"configuration": "No plate", "overlays": [with]}), true),
+    ] {
+        s.open_drawing = None;
+        run(&mut s, "config.activate", json!({"row": "Default"}));
+        s.open_drawing = drawing;
+        run(
+            &mut s,
+            "drawing.view.edit",
+            json!({"view": view, "set": {"overlays": null, "hide": null, "source": null, "pose": null, "configuration": null}}),
+        );
+        run(&mut s, "drawing.view.edit", json!({"view": view, "set": set}));
+        s.open_drawing = None;
+        run(&mut s, "config.activate", json!({"row": design}));
+        let found: Vec<_> = read_all(&mut s).findings.iter().map(|f| f.components.clone()).collect();
+        assert_eq!(found, if compared { vec![vec![plate]] } else { vec![] }, "the design is in {design}, the view draws {set}");
+    }
+}
+
 /// A drawing whose weld symbols are drawn to another standard than the design's welds names each of
 /// them, and what the finding says to do makes them match: a system of ISO 2553 is each symbol's own
 /// choice, AWS or ISO the drawing's profile.
