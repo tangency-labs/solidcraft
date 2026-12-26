@@ -73,8 +73,8 @@ fn reopen_and_recompute_twice(certify: bool) {
 /// swallows that top and 0.70.0 joined the two. At 5 mm it refused them, and that is what it saved:
 /// the box (400 x 10.0055) and the post (500) apart. The join builds now, so the design opens rebuilt:
 /// one part of 4000 + 25 x 15 = 4375 mm^3, less than 400 x 0.0055 = 2.2 more, and the note names the
-/// join. The box follows its STEP file, so its saved shape is not kept: Undo gives the rebuilt box
-/// beside the post as saved, 4000 + 500 mm^3.
+/// join. The box follows its STEP file, so its saved shape is not kept: Undo gives what earlier builds
+/// opened, the rebuilt part beside the post as saved, 4375 + 500 mm^3.
 #[test]
 fn a_join_to_an_import_0_70_0_refused_for_its_loose_edges_builds_when_opened() {
     let path =
@@ -97,7 +97,7 @@ fn a_join_to_an_import_0_70_0_refused_for_its_loose_edges_builds_when_opened() {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     holds(&mut s, 1, 4375.0, 2.3, "rebuilt");
     run(&mut s, "edit.undo", json!({}));
-    holds(&mut s, 2, 4500.0, 2.3, "Undo: the rebuilt box, the post as saved");
+    holds(&mut s, 2, 4875.0, 2.3, "Undo: the rebuilt part, the post as saved");
     run(&mut s, "edit.redo", json!({}));
     holds(&mut s, 1, 4375.0, 2.3, "Redo: rebuilt");
 }
