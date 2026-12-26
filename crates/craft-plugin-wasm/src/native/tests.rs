@@ -1954,6 +1954,55 @@ fn a_write_into_a_missing_sub_folder_makes_it_and_a_discarded_run_removes_it_aga
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// #40445: a file written to a granted folder on a network share is put in place, in a new
+/// sub-folder and over an older file too, and a run that doesn't publish leaves nothing there.
+/// The share is this computer's own `\\localhost\C$`, which only an administrator can open: where
+/// it can't be opened there is nothing to test.
+#[test]
+#[cfg(windows)]
+fn a_file_written_to_a_network_share_is_published() {
+    use files::Host;
+    let local = std::env::temp_dir().join(format!("craft-plugin-share-{}-{}", std::process::id(), NEXT_FILE.fetch_add(1, Ordering::Relaxed)));
+    std::fs::create_dir_all(&local).unwrap();
+    let share = PathBuf::from(format!(r"\\localhost\{}", local.to_string_lossy().replacen(':', "$", 1)));
+    if !share.is_dir() {
+        std::fs::remove_dir_all(local).unwrap();
+        return;
+    }
+    let granted = || {
+        let mut host = state(App::default());
+        let dir = Dir::open_ambient_dir(&share, cap_std::ambient_authority()).unwrap();
+        host.folders.insert("exports".into(), Folder { dir, path: share.clone(), read: true, write: true });
+        host
+    };
+    let names = || {
+        let mut names: Vec<_> = std::fs::read_dir(&local).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        names
+    };
+    for text in [b"first".to_vec(), b"second".to_vec()] {
+        let mut host = granted();
+        for path in ["part.3mf", "New/Deeper/part.3mf"] {
+            host.write_file("exports".into(), path.into(), b"replaced before it is published".to_vec()).unwrap();
+            host.write_file("exports".into(), path.into(), text.clone()).unwrap();
+        }
+        host.publish_writes().unwrap();
+        host.discard_writes();
+        for path in ["part.3mf", "New/Deeper/part.3mf"] {
+            assert_eq!(std::fs::read(local.join(path)).unwrap(), text, "{path}");
+        }
+        assert_eq!(std::fs::read_dir(local.join("New/Deeper")).unwrap().count(), 1, "no temporary file is left");
+        assert_eq!(names(), ["New", "part.3mf"], "no temporary file is left");
+    }
+    let mut host = granted();
+    host.write_file("exports".into(), "Other/part.3mf".into(), b"dropped".to_vec()).unwrap();
+    assert_eq!(names(), ["New", "Other", "part.3mf"]);
+    host.discard_writes();
+    assert_eq!(names(), ["New", "part.3mf"]);
+    drop(host);
+    std::fs::remove_dir_all(local).unwrap();
+}
+
 #[test]
 #[cfg(unix)]
 fn a_link_in_the_middle_of_a_new_folder_path_is_refused_before_anything_is_made() {
