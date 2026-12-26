@@ -2418,21 +2418,36 @@ impl Surface {
                 *pw = pw.transform(rma)?;
             }
         }
-        let side = |s: usize| match s {
-            0 => (0..=0, 0..=m),
-            1 => (0..=n, 0..=0),
-            2 => (n..=n, 0..=m),
-            _ => (0..=n, m..=m),
-        };
-        for (s, pole) in poles.into_iter().enumerate() {
-            let Some(p) = pole else { continue };
-            let moved = CPoint::new(p.x, p.y, p.z, NOW).transform(rma)?;
-            let (rows, columns) = side(s);
+        let mut images = [None; 4];
+        for (image, pole) in images.iter_mut().zip(poles) {
+            if let Some(p) = pole {
+                let moved = CPoint::new(p.x, p.y, p.z, NOW).transform(rma)?;
+                *image = Some(Vec3::new(moved.x, moved.y, moved.z));
+            }
+        }
+        self.set_collapsed_sides(images)
+    }
+
+    /// Puts every control point of each side with a point on that point, its weight kept: the
+    /// sides in the order of [`Self::clamped_collapsed_sides`], whose points these are after a
+    /// map ([`Self::transform`], and a record's own move in `solidcore-ops`).
+    ///
+    /// Errors when the net does not hold its indices.
+    pub fn set_collapsed_sides(&mut self, sides: [Option<Vec3>; 4]) -> Result<()> {
+        let (n, m, _, _) = self.array_sizes();
+        let nets = [
+            (0..=0, 0..=m),
+            (0..=n, 0..=0),
+            (n..=n, 0..=m),
+            (0..=n, m..=m),
+        ];
+        for ((rows, columns), side) in nets.into_iter().zip(sides) {
+            let Some(p) = side else { continue };
             for i in rows {
                 for j in columns.clone() {
                     let pw = self.cpt_mut(i, j)?;
                     let w = if pw.w == NOW { 1.0 } else { pw.w };
-                    *pw = CPoint::new(moved.x * w, moved.y * w, moved.z * w, pw.w);
+                    *pw = CPoint::new(p.x * w, p.y * w, p.z * w, pw.w);
                 }
             }
         }

@@ -179,7 +179,7 @@ impl Rigid {
             Surface::RationalSpline { u_knots, v_knots, homogeneous } => Surface::RationalSpline {
                 u_knots: u_knots.clone(),
                 v_knots: v_knots.clone(),
-                homogeneous: homogeneous.iter().map(|row| row.iter().map(|h| self.homogeneous(*h)).collect()).collect(),
+                homogeneous: solidcore_ops::affine::moved_net(u_knots, v_knots, homogeneous, |h| self.homogeneous(h)),
             },
             // The revolution's own placement is composed with the motion; profile and axis stay
             // where the producer put them.
@@ -698,7 +698,7 @@ impl Affine {
             Surface::RationalSpline { u_knots, v_knots, homogeneous } => Surface::RationalSpline {
                 u_knots: u_knots.clone(),
                 v_knots: v_knots.clone(),
-                homogeneous: homogeneous.iter().map(|row| row.iter().map(|h| self.homogeneous(*h)).collect()).collect(),
+                homogeneous: solidcore_ops::affine::moved_net(u_knots, v_knots, homogeneous, |h| self.homogeneous(h)),
             },
             Surface::Cylinder { .. }
             | Surface::Cone { .. }

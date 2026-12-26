@@ -11,12 +11,15 @@
 //! ([`square_plane_offset`]), whether a forward ray meets a padded box ([`ray_meets_box`]), a
 //! point under a map ([`apply_point`]), parallelograms on a plane ([`rect_of_aspect`],
 //! [`fit_aspect`], [`offset_quad`], [`parallelogram_point`]), and a direction turned to the
-//! sense of another ([`same_sense`]).
+//! sense of another ([`same_sense`]). And a rational surface's control points under a map
+//! ([`moved_net`]).
 
 use solidcore::geom::affine_fit;
 use solidcore::geom::certified::Verdict;
 use solidcore::geom::extent3d::Extent3d;
 use solidcore::math::AxisRefusal;
+use solidcore::nurbs::math::CPoint;
+use solidcore::nurbs::srf_basic::Surface;
 use solidcore::{Transform, Vec3};
 use solidcore_convert::{record_vec3, vec3 as kernel_vec3};
 use solidcore_record::Vec3 as RecordVec3;
@@ -186,6 +189,58 @@ pub fn rigid_plane_through(
         .rigid_plane_through(vec3(origin), vec3(u), vec3(v))
         .map_err(|_| Error::Argument)?;
     Ok(([o.x, o.y, o.z], [[u.x, u.y, u.z], [v.x, v.y, v.z]]))
+}
+
+/// The control points `[x w, y w, z w, w]` of a rational surface with knots `u_knots` and
+/// `v_knots`, each taken by `moved`, an affine map that keeps the weight. A side that is one point
+/// (a cone's apex, a sphere's pole) stays one: its control points hold that point times their own
+/// weights and would round apart, so the point is moved once and each is its image times its
+/// weight, as the kernel moves such a side ([`Surface::transform`]). Every other control point is
+/// what `moved` gives. A net the kernel does not take has no such side.
+pub fn moved_net(
+    u_knots: &[f64],
+    v_knots: &[f64],
+    net: &[Vec<[f64; 4]>],
+    moved: impl Fn([f64; 4]) -> [f64; 4],
+) -> Vec<Vec<[f64; 4]>> {
+    let out: Vec<Vec<[f64; 4]>> = net
+        .iter()
+        .map(|row| row.iter().map(|&h| moved(h)).collect())
+        .collect();
+    let surface = |net: &[Vec<[f64; 4]>]| {
+        let degree = |knots: &[f64], count: usize| knots.len().checked_sub(count + 1);
+        let points = |row: &Vec<[f64; 4]>| {
+            row.iter()
+                .map(|&[x, y, z, w]| CPoint::new(x, y, z, w))
+                .collect()
+        };
+        let p = degree(u_knots, net.len())?;
+        let q = degree(v_knots, net.first()?.len())?;
+        let net = net.iter().map(points).collect();
+        Surface::new(net, p, q, u_knots.to_vec(), v_knots.to_vec()).ok()
+    };
+    let Some(sides) = surface(net).map(|s| s.clamped_collapsed_sides(0.0)) else {
+        return out;
+    };
+    if sides.iter().all(Option::is_none) {
+        return out;
+    }
+    let images = sides.map(|side| {
+        side.map(|p| {
+            let [x, y, z, _] = moved([p.x, p.y, p.z, 1.0]);
+            Vec3::new(x, y, z)
+        })
+    });
+    let Some(mut image) = surface(&out) else {
+        return out;
+    };
+    if image.set_collapsed_sides(images).is_err() {
+        return out;
+    }
+    image
+        .rows()
+        .map(|row| row.iter().map(|p| [p.x, p.y, p.z, p.w]).collect())
+        .collect()
 }
 
 /// The plane through `origin` with the unit, square axes `x` and `y` brought onto the line
@@ -772,6 +827,53 @@ mod tests {
         );
         let big = [[f64::MAX; 4]; 4];
         assert_eq!(then(&big, &big), Err(Error::Argument));
+    }
+
+    /// tangency-labs/solidcraft#41119: the control points of a cone's apex stay one point under a
+    /// map (its image times their weights, bit for bit), and every other one is what the map gives.
+    /// Taken one by one the apex came out as several points at some of these sizes. A net whose
+    /// knots do not fit it has only what the map gives.
+    #[test]
+    fn a_moved_nets_apex_stays_one_point() {
+        let corner = std::f64::consts::FRAC_1_SQRT_2;
+        let circle = [
+            [1.0, 0.0, 1.0],
+            [corner, corner, corner],
+            [0.0, 1.0, 1.0],
+            [-corner, corner, corner],
+            [-1.0, 0.0, 1.0],
+        ];
+        let u = [0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0];
+        let v = [0.0, 0.0, 1.0, 1.0];
+        let mut apart = 0;
+        for i in 1..=40 {
+            let s = 250.0 * f64::from(i);
+            let (radius, height) = (s, 2.4 * s);
+            let net: Vec<Vec<[f64; 4]>> = circle
+                .iter()
+                .map(|&[x, y, w]| vec![[radius * x, radius * y, 0.0, w], [0.0, 0.0, height * w, w]])
+                .collect();
+            // the axis onto (0, -0.6, 0.8), the apex onto the origin
+            let moved = |[x, y, z, w]: [f64; 4]| {
+                [
+                    x,
+                    0.8 * y - 0.6 * z + w * (0.6 * height),
+                    0.6 * y + 0.8 * z - w * (0.8 * height),
+                    w,
+                ]
+            };
+            let got = moved_net(&u, &v, &net, moved);
+            let apex = moved([0.0, 0.0, height, 1.0]);
+            for (row, source) in got.iter().zip(&net) {
+                assert_eq!(row[0], moved(source[0]), "radius {radius}");
+                let w = source[1][3];
+                assert_eq!(row[1], [apex[0] * w, apex[1] * w, apex[2] * w, w]);
+                apart += usize::from(row[1] != moved(source[1]));
+            }
+            let plain = moved_net(&[], &v, &net, moved);
+            assert_eq!(plain[1][1], moved(net[1][1]), "radius {radius}");
+        }
+        assert!(apart > 0, "the map rounds the apex apart at some size");
     }
 
     #[test]
