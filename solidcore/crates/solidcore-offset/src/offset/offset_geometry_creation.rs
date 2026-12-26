@@ -678,7 +678,8 @@ fn ignore_soft<T>(r: Result<T>) -> Result<Option<T>> {
 }
 
 /// A trim miss can leave an edge for the later merge. A failed proof of which
-/// branch to retain cannot: preserve its reason before the unmated-edge path. Nor can a
+/// branch to retain cannot: preserve its reason before the unmated-edge path. Nor can an edge
+/// taken over whole by the face beside it ([`OffsetFailure::EdgeVanishes`]), nor a
 /// defect (the kernel's fault, [`SolidError::is_defect`]): it is passed on with its reason,
 /// never read as an edge that does not mate.
 fn mating_result<T>(r: Result<T>) -> Result<Option<T>> {
@@ -692,6 +693,7 @@ fn mating_result<T>(r: Result<T>) -> Result<Option<T>> {
                         | OffsetFailure::PeriodicBranchAmbiguous
                 ))
             ) || is_tangent_end_off_curve(&e)
+                || is_edge_vanishing(&e)
                 || e.is_defect() =>
         {
             Err(e)
@@ -706,6 +708,15 @@ fn is_tangent_end_off_curve(e: &SolidError) -> bool {
     matches!(
         e.failure().map(|f| &f.reason),
         Some(Reason::Offset(OffsetFailure::TangentEndOffCurve))
+    )
+}
+
+/// Whether `e` is the refusal of an edge of which the move leaves nothing
+/// ([`OffsetFailure::EdgeVanishes`]).
+fn is_edge_vanishing(e: &SolidError) -> bool {
+    matches!(
+        e.failure().map(|f| &f.reason),
+        Some(Reason::Offset(OffsetFailure::EdgeVanishes { .. }))
     )
 }
 
@@ -12007,7 +12018,7 @@ impl OffsetGeometryCreation {
                 // step that would close the gap: it fails. Any other problem is only
                 // reported, as upstream's
                 match extended {
-                    Err(e) if is_loose_tangent_edge(&e) => return Err(e),
+                    Err(e) if is_loose_tangent_edge(&e) || is_edge_vanishing(&e) => return Err(e),
                     r => {
                         let _ = ignore_soft(r)?;
                     }
