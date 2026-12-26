@@ -1,0 +1,25 @@
+{
+  "es": {
+    "forms.prototype.cage_only": "Solo jaula",
+    "forms.prototype.cage_only_help": "Dibuja las caras de la jaula de control, planas, en lugar de la superficie suave, a medida que se seleccionan.",
+    "forms.prototype.cage_only_needs_cage": "Requiere que Editar esté en Jaula.",
+    "nav.touchpad_auto.help": "Un desplazamiento, pellizco o giro con dos dedos en el panel táctil cambia al ajuste predefinido Panel táctil; un salto de la rueda del ratón o pulsar el botón central vuelve al ajuste elegido arriba. El ajuste elegido sigue siendo el guardado. No funciona en Linux con X11, donde el desplazamiento con dos dedos parece una rueda de ratón.",
+    "nav.touchpad_auto.label": "Usar el ajuste Panel táctil mientras se usa el panel táctil",
+    "prefs.import_memory_limit": "SolidCraft alcanzó el límite de memoria de importación. Puede ayudar aumentar el límite de STEP e importación.",
+    "prefs.legacy_max_file_size": "Tamaño máximo de archivo al abrir",
+    "prefs.legacy_max_file_size_design": "Tamaño máximo de archivo al abrir: diseño",
+    "prefs.legacy_max_file_size_step": "Tamaño máximo de archivo al abrir: STEP e importación",
+    "prefs.open_import_settings": "Abrir ajustes de importación",
+    "render.library_favorites_full": "La biblioteca de Render guarda como máximo {limit} favoritos. Quita uno primero.",
+    "ui.animation_saved_contact": "Se guardó {path}, pero el movimiento se detiene en el fotograma {frame}: {a} atravesaría {b}",
+    "ui.animation_saved_loop": "Se guardó {path}, pero el movimiento se detiene en el fotograma {frame}: el lazo que pasa por {joint} no puede cerrarse más",
+    "ui.animation_saved_unmoved": "Se guardó {path}, pero {joint} no mueve nada: {reason}",
+    "ui.joints_none_move": "Todavía no hay ninguna unión que pueda moverse. Añade una antes con Unión.",
+    "ui.midplane_other_bisector": "Otra bisectriz",
+    "ui.reach_by_dragging": "Arrastra la pieza en la vista hasta donde deba ir. Sus uniones la siguen, dentro de sus límites.",
+    "ui.reach_enable_drag": "En la barra de navegación, cambia Arrastrar de Nada a mover piezas.",
+    "ui.reach_finish_edit": "Termina o cancela la edición actual antes de arrastrar una pieza.",
+    "ui.surface_chamfer_reference": "Superficie de referencia",
+    "ui.surface_chamfer_reference_up": "La más elevada"
+  }
+}
