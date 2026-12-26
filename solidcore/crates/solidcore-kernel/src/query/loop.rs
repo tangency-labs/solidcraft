@@ -62,7 +62,7 @@
 
 use crate::curve::curve::p3::PointSolveOptions;
 use crate::curve::curve::Curve;
-use crate::error::{Result, SolidError};
+use crate::error::{ignored, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::geom_utility::p1::line_point_distance;
@@ -171,15 +171,6 @@ fn drop_on_edge(
             | SolidError::OutOfFuel { .. }),
         ) => Err(e),
         Err(_) => Ok(None),
-    }
-}
-
-/// The value of a call, or `None` when it failed and the point is not classified
-/// (`SM_POC_UNKNOWN`, tangency-labs/smlib 7a35f33). [`SolidError::Unported`] propagates.
-fn or_unknown<T>(r: Result<T>) -> Result<Option<T>> {
-    match r {
-        Err(e) if !e.is_unported_or_cancelled() => Ok(None),
-        r => r.map(Some),
     }
 }
 
@@ -372,7 +363,7 @@ pub(crate) fn contains_uv_point_with_topology(
     let zone_tol = face_rec.tolerance;
 
     let srf_uv_domain = surface.natural_uv_domain_with_nurb(k)?;
-    let Some(point_3d) = or_unknown(surface.evaluate_point(k, uv))? else {
+    let Some(point_3d) = ignored(surface.evaluate_point(k, uv))? else {
         return Ok(UvContainment::of(PointContainment::Unknown));
     };
     let uv_pt = Point3::new(uv.x, uv.y, 0.0);
@@ -565,7 +556,7 @@ pub(crate) fn contains_uv_point_with_topology(
             // Eval info for start point of this EU.
             let mut pt_der = [Vec3::UNDEF; 2];
             let Some((mut prev_uv, mut prev_uv_tan, mut prev_uv_tan_len)) =
-                or_unknown(eval_with_tangent(k, trim, prev_param, orient, &mut pt_der))?
+                ignored(eval_with_tangent(k, trim, prev_param, orient, &mut pt_der))?
             else {
                 return Ok(UvContainment::of(PointContainment::Unknown));
             };
@@ -692,7 +683,7 @@ pub(crate) fn contains_uv_point_with_topology(
                     }
 
                     let Some((uv_at, this_uv_tan, this_uv_tan_len)) =
-                        or_unknown(eval_with_tangent(k, trim, this_param, orient, &mut pt_der))?
+                        ignored(eval_with_tangent(k, trim, this_param, orient, &mut pt_der))?
                     else {
                         return Ok(UvContainment::of(PointContainment::Unknown));
                     };

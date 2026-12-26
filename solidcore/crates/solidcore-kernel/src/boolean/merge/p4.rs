@@ -79,7 +79,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use super::p1::{self, MergeOptions};
 use crate::boolean::wall_strips::{is_cylinder_wall, outside_sliver, strip_witness};
 use crate::error::boolean::{BooleanFailure, BooleanStage};
-use crate::error::{Failure, Result, SolidError};
+use crate::error::{ignored, Failure, Result, SolidError};
 use crate::geom::a_object::BooleanOperation;
 use crate::geom::attribute::{
     ids, Attribute, AttributeStore, Behavior, MergeRegionData, ObjectKey,
@@ -529,14 +529,6 @@ fn linked<T>(value: Option<T>, stage: BooleanStage, why: &'static str) -> Result
 fn operand(slot: &mut Option<Brep>) -> Result<&mut Brep> {
     slot.as_mut()
         .ok_or_else(|| SolidError::boolean(OP, BooleanFailure::MergeWithoutOperands))
-}
-
-fn ignored<T>(result: Result<T>) -> Result<Option<T>> {
-    match result {
-        Ok(value) => Ok(Some(value)),
-        Err(error) if error.is_unported_or_cancelled() => Err(error),
-        Err(_) => Ok(None),
-    }
 }
 
 fn pairs<A>(a: &[A], b: &[A]) -> Result<()> {

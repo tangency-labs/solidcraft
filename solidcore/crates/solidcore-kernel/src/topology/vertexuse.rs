@@ -92,7 +92,7 @@
 //!   part of this unit.
 
 use crate::error::topology::TopologyFailure;
-use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
+use crate::error::{ignored, EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::attribute::AttributeStore;
 #[cfg(test)]
 use crate::geom::attribute::ObjectKey;
@@ -154,16 +154,6 @@ pub const fn is_kind_of(t: i64) -> bool {
 
 fn null(reason: &'static str) -> SolidError {
     SolidError::invalid_input(OP, reason)
-}
-
-/// Ignores an ordinary upstream status; unported dependencies, cancellation and
-/// unavailable face trims propagate.
-fn ignored<T>(r: Result<T>) -> Result<Option<T>> {
-    match r {
-        Ok(v) => Ok(Some(v)),
-        Err(e) if e.is_unported_or_cancelled() => Err(e),
-        Err(_) => Ok(None),
-    }
 }
 
 /// Ignores the status of a topology call upstream ignores, letting

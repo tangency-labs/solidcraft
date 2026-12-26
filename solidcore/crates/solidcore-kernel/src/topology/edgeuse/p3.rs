@@ -3485,18 +3485,10 @@ pub(crate) fn trim_seen_past(
     trim: &Curve,
     tol: f64,
 ) -> Result<bool> {
-    // (what a step gives, an error other than unported or cancelled being nothing seen)
-    fn seen<T>(r: Result<T>) -> Result<Option<T>> {
-        match r {
-            Ok(v) => Ok(Some(v)),
-            Err(err) if err.is_unported_or_cancelled() => Err(err),
-            Err(_) => Ok(None),
-        }
-    }
-    let Some(Some((e, surface))) = seen(trim_pair_surface(b, eu))? else {
+    let Some(Some((e, surface))) = ignored(trim_pair_surface(b, eu))? else {
         return Ok(false);
     };
-    let Some(rec) = seen(b.edge(e))? else {
+    let Some(rec) = ignored(b.edge(e))? else {
         return Ok(false);
     };
     let Some(curve) = rec.curve.as_ref() else {
@@ -3505,14 +3497,14 @@ pub(crate) fn trim_seen_past(
     let ivl = &rec.interval;
     let past = |d: Option<f64>| d.is_some_and(|d| d.is_finite() && d > tol);
     for t in [ivl.min(), ivl.max()] {
-        if past(seen(same_parameter_gap_at(k, &surface, curve, trim, t))?) {
+        if past(ignored(same_parameter_gap_at(k, &surface, curve, trim, t))?) {
             return Ok(true);
         }
     }
     for i in 0..=TRIM_GAP_SAMPLES {
         let t = ivl.evaluate(f64::from(i) / f64::from(TRIM_GAP_SAMPLES));
         k.check_cancelled(OP)?;
-        if past(seen(sampled_gap_at(k, &surface, curve, trim, ivl, t))?) {
+        if past(ignored(sampled_gap_at(k, &surface, curve, trim, ivl, t))?) {
             return Ok(true);
         }
     }

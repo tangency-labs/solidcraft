@@ -51,7 +51,7 @@ use crate::blend::fillet_executive::p3::{
 use crate::blend::fillet_geom::p1::FilletErrorType;
 use crate::blend::law_corners::corners_after_the_trim;
 use crate::error::blend::BlendFailure;
-use crate::error::{EntityRef, Result, SolidError};
+use crate::error::{ignored, EntityRef, Result, SolidError};
 use crate::geom::attribute::{ids, Attribute, Behavior, TagData};
 use crate::geom::object::NotifyOperation;
 use crate::geom::tol::approx_tol3d;
@@ -145,15 +145,6 @@ fn step_failed_in(stage: &SolidError) -> SolidError {
         }
     }
     step_failed()
-}
-
-/// Ordinary statuses become `None`; deferrals propagate.
-fn ignore<T>(result: Result<T>) -> Result<Option<T>> {
-    match result {
-        Ok(value) => Ok(Some(value)),
-        Err(error) if error.is_unported_or_cancelled() => Err(error),
-        Err(_) => Ok(None),
-    }
 }
 
 fn target_edge(object: FilletObject) -> Result<EdgeId> {
@@ -899,7 +890,7 @@ impl FilletFinishAccess<FilletObject> for FinishAccess<'_, '_> {
         for id in faces {
             let this = key_of(EntityRef::Face(id));
             // SmTypes.h:659: SM_NO_GET_BREP(face) expands to a null object.
-            ignore(
+            ignored(
                 crate::geom::context::Context::with_notification_context(k, |_, context| {
                     let mut env = crate::topology::edge::NotifyEnv {
                         records: &mut *notification_records,

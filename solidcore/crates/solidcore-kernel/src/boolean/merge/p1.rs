@@ -80,7 +80,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::boolean::topology_intersector::p1::Relations;
 use crate::error::boolean::{BooleanFailure, BooleanStage};
-use crate::error::{EntityRef, Result, SolidError};
+use crate::error::{ignored, EntityRef, Result, SolidError};
 use crate::geom::a_object::{self, BooleanOperation};
 #[cfg(test)]
 use crate::geom::attribute::ObjectKey;
@@ -193,14 +193,6 @@ impl<T> MergeState<T> {
         if let Some(options) = options {
             self.options = *options;
         }
-    }
-}
-
-fn ignore_failure<T>(r: Result<T>) -> Result<Option<T>> {
-    match r {
-        Ok(v) => Ok(Some(v)),
-        Err(e) if e.is_unported_or_cancelled() => Err(e),
-        Err(_) => Ok(None),
     }
 }
 
@@ -464,7 +456,7 @@ pub(crate) fn recheck_wrong_void_region(
         let Some(&mate) = mates.get(&e) else {
             continue;
         };
-        let Some(Some(eu_id)) = ignore_failure(edge::find_radial_sector_at_edge(
+        let Some(Some(eu_id)) = ignored(edge::find_radial_sector_at_edge(
             k,
             brep,
             mate,
@@ -521,13 +513,12 @@ pub(crate) fn recheck_wrong_void_region(
         let Some(curve) = edge.curve.as_ref() else {
             continue;
         };
-        let Some(point) =
-            ignore_failure(curve.evaluate_point(k, edge.interval.evaluate(0.456789)))?
+        let Some(point) = ignored(curve.evaluate_point(k, edge.interval.evaluate(0.456789)))?
         else {
             continue;
         };
         let q = query.get_or_insert_with(|| BrepQuery::of_brep(brep));
-        let Some(pc) = ignore_failure(classify_point_editing_disabled(
+        let Some(pc) = ignored(classify_point_editing_disabled(
             k, q, brep, point, 0.0, false,
         ))?
         else {
@@ -546,11 +537,11 @@ pub(crate) fn recheck_wrong_void_region(
             }
         }
     }
-    if let Some(point) = ignore_failure(crate::topology::face::p2::calculate_an_internal_point(
+    if let Some(point) = ignored(crate::topology::face::p2::calculate_an_internal_point(
         k, other, other_face,
     ))? {
         let q = query.get_or_insert_with(|| BrepQuery::of_brep(brep));
-        if let Some(pc) = ignore_failure(classify_point_editing_disabled(
+        if let Some(pc) = ignored(classify_point_editing_disabled(
             k, q, brep, point, 0.0, false,
         ))? {
             if pc.point_class() == PointClassType::Region {
@@ -639,13 +630,12 @@ pub(crate) fn face_inside_region(
     for iu in 0..5u32 {
         for iv in 0..5u32 {
             let (fu, fv) = ((f64::from(iu) + 0.5) / 5.0, (f64::from(iv) + 0.5) / 5.0);
-            let Some(point) =
-                ignore_failure(surface.evaluate_point(k, uv_domain.evaluate(fu, fv)))?
+            let Some(point) = ignored(surface.evaluate_point(k, uv_domain.evaluate(fu, fv)))?
             else {
                 continue;
             };
             let mut pc = PointClassification::new(tau);
-            let on_face = ignore_failure(point_3d_classify_at(
+            let on_face = ignored(point_3d_classify_at(
                 k,
                 &mut scratch,
                 f,
@@ -661,7 +651,7 @@ pub(crate) fn face_inside_region(
             if !on_face {
                 continue;
             }
-            let Some(located) = ignore_failure(classify_point_editing_disabled(
+            let Some(located) = ignored(classify_point_editing_disabled(
                 k,
                 query,
                 target,
@@ -735,7 +725,7 @@ fn find_brep_region_of_other_face_inner(
             crate::boolean::wall_strips::strip_witness(k, other, other_face, brep)?
         {
             let query = BrepQuery::of_brep(brep);
-            if let Some(pc) = ignore_failure(classify_point_editing_disabled(
+            if let Some(pc) = ignored(classify_point_editing_disabled(
                 k,
                 &query,
                 brep,
@@ -773,7 +763,7 @@ fn find_brep_region_of_other_face_inner(
             let Some(&mate) = brep_mates.get(&e) else {
                 continue;
             };
-            let Some(Some(eu_id)) = ignore_failure(edge::find_radial_sector_at_edge(
+            let Some(Some(eu_id)) = ignored(edge::find_radial_sector_at_edge(
                 k,
                 brep,
                 mate,
@@ -812,7 +802,7 @@ fn find_brep_region_of_other_face_inner(
         let Some(&mate) = brep_mates.get(&e) else {
             continue;
         };
-        let Some(sector) = ignore_failure(edge::find_radial_sector_between(
+        let Some(sector) = ignored(edge::find_radial_sector_between(
             k,
             brep,
             mate,
@@ -889,14 +879,13 @@ fn find_brep_region_of_other_face_inner(
             .curve
             .as_ref()
             .ok_or_else(|| SolidError::boolean(OP, BooleanFailure::EdgeWithoutCurve))?;
-        let Some(point) =
-            ignore_failure(curve.evaluate_point(k, edge.interval.evaluate(0.456789)))?
+        let Some(point) = ignored(curve.evaluate_point(k, edge.interval.evaluate(0.456789)))?
         else {
             continue;
         };
         let query = query.get_or_insert_with(|| BrepQuery::of_brep(brep));
         // (the classification's construction tolerance, the edge's, is not read)
-        let Some(pc) = ignore_failure(classify_point_editing_disabled(
+        let Some(pc) = ignored(classify_point_editing_disabled(
             k, query, brep, point, 0.0, false,
         ))?
         else {
@@ -969,15 +958,14 @@ pub(crate) fn classify_unmated_other_face_with_query(
             .curve
             .as_ref()
             .ok_or_else(|| SolidError::boolean(OP, BooleanFailure::EdgeWithoutCurve))?;
-        let Some(point) =
-            ignore_failure(curve.evaluate_point(k, edge.interval.evaluate(0.456789)))?
+        let Some(point) = ignored(curve.evaluate_point(k, edge.interval.evaluate(0.456789)))?
         else {
             continue;
         };
         if let Some(region) = single_region {
             return Ok(Some((region, point)));
         }
-        let Some(pc) = ignore_failure(classify_point_editing_disabled(
+        let Some(pc) = ignored(classify_point_editing_disabled(
             k, query, brep, point, 0.0, false,
         ))?
         else {
@@ -1432,7 +1420,7 @@ pub fn boolean_post_process_with_notifications(
                     brep.geometry_owner_key(EntityRef::Edge(e)),
                 ));
             }
-            if let Some(survivor) = ignore_failure(
+            if let Some(survivor) = ignored(
                 crate::topology::brep::p5::delete_topological_vertex_joining(
                     k,
                     brep,
@@ -2399,21 +2387,21 @@ mod tests {
                 entity: EntityRef::Face(FaceId::from_index(0)),
             },
         ] {
-            assert_eq!(ignore_failure::<()>(Err(error.clone())), Err(error));
+            assert_eq!(ignored::<()>(Err(error.clone())), Err(error));
         }
     }
 
     #[test]
     fn cancellation_status_survives_ignored_merge_failure() {
         let cancelled = SolidError::cancelled("boolean-region-classification");
-        assert_eq!(ignore_failure::<()>(Err(cancelled.clone())), Err(cancelled));
-        assert_eq!(ignore_failure(Ok(7)), Ok(Some(7)));
+        assert_eq!(ignored::<()>(Err(cancelled.clone())), Err(cancelled));
+        assert_eq!(ignored(Ok(7)), Ok(Some(7)));
         assert_eq!(
-            ignore_failure::<()>(Err(SolidError::sm_err("ordinary-classification-failure"))),
+            ignored::<()>(Err(SolidError::sm_err("ordinary-classification-failure"))),
             Ok(None)
         );
         let unported = SolidError::unported("callee", "unit");
-        assert_eq!(ignore_failure::<()>(Err(unported.clone())), Err(unported));
+        assert_eq!(ignored::<()>(Err(unported.clone())), Err(unported));
     }
 
     #[test]

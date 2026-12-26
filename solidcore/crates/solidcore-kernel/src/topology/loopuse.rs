@@ -106,7 +106,7 @@ use std::ops::Deref;
 
 use crate::curve::curve::Curve;
 use crate::error::topology::TopologyFailure;
-use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
+use crate::error::{ignored, EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::attribute::{AttributeStore, ObjectKey};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::{Extent2d, SS_NONE};
@@ -1481,15 +1481,6 @@ fn drop_point(k: &Kernel, s: &Surface, dom: &Extent2d, p: Point3) -> Result<Opti
     let r = s.drop_point::<crate::surface::surface::p4::NoObject>(k, p, dom, &opts);
     let r = ignored(r)?;
     Ok(r.filter(|d| d.success).map(|d| d.result_uv))
-}
-
-/// Ignores a status upstream ignores ([`SolidError::Unported`] still propagates).
-fn ignored<T>(r: Result<T>) -> Result<Option<T>> {
-    match r {
-        Ok(v) => Ok(Some(v)),
-        Err(e) if e.is_unported_or_cancelled() => Err(e),
-        Err(_) => Ok(None),
-    }
 }
 
 /// `GetUVCornerBoundaries`: the sides of `uv_domain` (within `tol`) touched by the UV

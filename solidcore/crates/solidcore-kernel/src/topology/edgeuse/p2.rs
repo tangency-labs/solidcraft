@@ -76,7 +76,7 @@
 use crate::curve::crv_on_surf::CrvOnSurf;
 use crate::curve::curve::Curve;
 use crate::error::topology::TopologyFailure;
-use crate::error::{Result, SolidError};
+use crate::error::{ignored, Result, SolidError};
 use crate::geom::attribute::AttributeStore;
 use crate::geom::context::Context;
 use crate::geom::extent1d::{Extent1d, ExtentNd};
@@ -1433,15 +1433,6 @@ pub fn has_dog_leg_near_pole(k: &Kernel, b: &Brep, eu: EdgeuseId) -> Result<DogL
 
     // all done
     Ok(out)
-}
-
-/// Ignores a status upstream ignores ([`SolidError::Unported`] still propagates).
-fn ignored<T>(r: Result<T>) -> Result<Option<T>> {
-    match r {
-        Ok(v) => Ok(Some(v)),
-        Err(e) if e.is_unported_or_cancelled() => Err(e),
-        Err(_) => Ok(None),
-    }
 }
 
 #[cfg(test)]

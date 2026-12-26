@@ -49,7 +49,7 @@ use crate::blend::fillet_solver::p5::RailsFit;
 use crate::boolean::topology_intersector::p1::TopologyIntersector;
 use crate::error::blend::{BlendFailure, SolverFailure};
 pub use crate::error::blend::{FitKind, FitSize, NoRoomReason};
-use crate::error::{Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER};
+use crate::error::{ignored, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER};
 use crate::geom::assert_array::c_general;
 use crate::geom::object::NotifyOperation;
 use crate::geom::solution_array::SolutionObject;
@@ -99,19 +99,11 @@ fn gathered_both_sides(e: &SolidError) -> bool {
     )
 }
 
-fn ignore<T>(result: Result<T>) -> Result<Option<T>> {
-    match result {
-        Ok(value) => Ok(Some(value)),
-        Err(error) if error.is_unported_or_cancelled() => Err(error),
-        Err(_) => Ok(None),
-    }
-}
-
-/// [`ignore`] of a stage whose failure the executive reports with a failure of its own,
+/// [`ignored`] of a stage whose failure the executive reports with a failure of its own,
 /// keeping the stage's error for that failure's cause ([`failure_after`], #13790): an
 /// unported call, a cancellation, unavailable face trims or a certificate past its budget
 /// ([`SolidError::is_unported_or_cancelled`], of the stage's error itself, never of its
-/// causes) is passed on; any other error is the inner `Err` where [`ignore`] gives `None`.
+/// causes) is passed on; any other error is the inner `Err` where [`ignored`] gives `None`.
 pub(super) fn caught<T>(result: Result<T>) -> Result<Result<T>> {
     match result {
         Ok(value) => Ok(Ok(value)),
@@ -487,7 +479,7 @@ pub trait FilletFinishAccess<O: ClassObject + SolutionObject + Ord> {
     fn finish_pre_edit_faces(&mut self, k: &mut Kernel, brep: O) -> Result<()> {
         for face in self.finish_faces(brep)? {
             // SmTypes.h:659: SM_NO_GET_BREP(face) expands to a null object.
-            ignore(self.finish_notify_face(
+            ignored(self.finish_notify_face(
                 k,
                 face,
                 NotifyOperation::PreEdit,
@@ -4960,7 +4952,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                 }
             }
             for corner in adjusted.iter().copied() {
-                ignore(access.rails_reinitialize_corner(k, corner, self))?;
+                ignored(access.rails_reinitialize_corner(k, corner, self))?;
                 let noted_before = self.error.code;
                 self.rollover_adjusting = true;
                 let edges = caught(access.edges_calculate(k, corner, self));
@@ -5012,7 +5004,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         let fillet = access.faces_new_brep(k)?;
         self.fillet = Some(fillet);
         let tolerance = access.faces_tolerance(k, target)?;
-        ignore(access.faces_set_tolerance(k, fillet, tolerance))?;
+        ignored(access.faces_set_tolerance(k, fillet, tolerance))?;
         access.faces_enable_editing(fillet)?;
         let mut index = 0;
         while let Some(corner) = self.corners.get(index).copied() {
@@ -5042,7 +5034,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                 // SM_USE_OLDTOL: repeated comparison and full SetTolerance defaults.
                 // SmBrep.h:700 implicitly constructs SmZoneTol3d at this call.
                 let tolerance = zone_tol3d(k, tolerance);
-                ignore(access.faces_set_tolerance(k, fillet, tolerance))?;
+                ignored(access.faces_set_tolerance(k, fillet, tolerance))?;
             }
             let mut geom_index = 0;
             while let Some(geom) = access.faces_solver_geom(solver, geom_index)? {
@@ -5081,7 +5073,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
     ) -> Result<StitchAttempt> {
         crate::profile::profile_scope!(k, "blend::executive::stitch");
         for edge in access.stitch_edges(fillet)? {
-            ignore(access.stitch_attribute(edge, self.edge_attribute))?;
+            ignored(access.stitch_attribute(edge, self.edge_attribute))?;
         }
         let tolerance = access.faces_tolerance(k, fillet)?;
         // Opt-in, not upstream (`fixes.fillet_patch_keeps_fillet_edges`, WR-546, #1377;
@@ -5895,7 +5887,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         crate::profile::profile_scope!(k, "blend::executive::create_fillet_brep");
         // NER: upstream returns SM_ERR_NULL_POINTER, not invalid input.
         self.target.ok_or_else(no_target)?;
-        ignore(access.creation_smooth(k, self))?;
+        ignored(access.creation_smooth(k, self))?;
 
         // Opt-in, not upstream (`fixes.fillet_trace_reaches_rails`, WR-609/WR-610; the
         // fork's tangency-labs/smlib@a9277fd and @6e77631): each solver's base surfaces
@@ -6013,7 +6005,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         while let Some(solver) = self.solvers.get(index).copied() {
             if let Some(geom) = access.faces_solver_geom(solver, 0)? {
                 if let Some(face) = access.shrink_geometry_face(geom)? {
-                    ignore(access.shrink_actual_face(k, face))?;
+                    ignored(access.shrink_actual_face(k, face))?;
                 }
             }
             index += 1;
@@ -6210,7 +6202,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             if let Some(edge) = view.brep_edge.filter(|edge| edges.contains(edge)) {
                 let attribute = access.tag_merge_attribute(k)?;
                 attributes.push(attribute);
-                ignore(access.tag_merge_attach(edge, attribute))?;
+                ignored(access.tag_merge_attach(edge, attribute))?;
             }
         }
         // Upstream cbi_MAP_TOPO_EDGES=0: no attributes on extra mated edges.

@@ -134,7 +134,7 @@ use crate::curve::curve::Curve;
 use crate::curve::hermite_curve::HermiteCurve;
 use crate::error::blend::{BlendFailure, SolverFailure, TraceFailure};
 use crate::error::Failure;
-use crate::error::{Result, SolidError};
+use crate::error::{ignored, Result, SolidError};
 use crate::geom::certified::above;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
@@ -1090,15 +1090,6 @@ fn geom_rail(pseudo: &FilletBrep, geom: FilletGeomId, rail: usize) -> Result<Edg
 
 // ---- helpers --------------------------------------------------------------------------------
 
-/// A status upstream ignores: `Unported` still propagates.
-fn keep_unported<T>(r: Result<T>) -> Result<Option<T>> {
-    match r {
-        Ok(v) => Ok(Some(v)),
-        Err(e) if e.is_unported_or_cancelled() => Err(e),
-        Err(_) => Ok(None),
-    }
-}
-
 /// `SmCrvOnSurf(uv_curve, *surface, domain, 0, NULL)`.
 fn crv_on_surf(
     k: &Kernel,
@@ -1931,7 +1922,7 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
 
         // solve for the next SmTsectPt - save step output values
         let mut step = StepSolve::default();
-        if keep_unported(solver.step_solve(
+        if ignored(solver.step_solve(
             k,
             tsect,
             &mut step_size,
@@ -2009,7 +2000,7 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
             self.compute_point_values(solver, k, uvs, next_tsp, Some(tsect), Some(step_size));
 
         // stop criteria: fail to compute derivs when exiting a surface boundary - trace is done
-        if keep_unported(stat)?.is_none() {
+        if ignored(stat)?.is_none() {
             out.boundary_hit = true; // causes termination of current tracing
             return Ok(out);
         }
@@ -2108,7 +2099,7 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
                             next_tsp.uv_pos(SrfIndex::First),
                             next_tsp.uv_pos(SrfIndex::Second),
                         ];
-                        if keep_unported(self.compute_point_values(
+                        if ignored(self.compute_point_values(
                             solver,
                             k,
                             uv_array,
