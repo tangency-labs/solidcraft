@@ -116,6 +116,17 @@
 //! dropped intervals end on nothing but that edge, so no other split is lost. Otherwise the
 //! curve is imprinted as before.
 //!
+//! **Only where the walls cross.** The curve strays by `t / sin a`, so it is a second reading
+//! of the edge only where F and G cross there at an angle `a`: the rule asks for a strip of
+//! `t / sin a` narrower than the limit it allows the curve, `sin a > 1 / SHARED_LIMIT`
+//! (0.6°), read from the faces' directions off the edge where the intervals' ends drop onto
+//! it. Where a face beside a round of varying radius is pushed in, the round's wall starts
+//! along the wall of the slice taken off, and the two are within tolerance of each other over
+//! a wide strip. The edge then does not say which wall is inside the other; the curve does.
+//! With it dropped, no region of the result was left bounded (#39489).
+//! Some such parts build only without it, though, so a combine drops it at first, as before, and is
+//! done once more by the angle where that result does not stand ([`DoubtfulCurves`]).
+//!
 //! F and G may be fitted nets here. The shared edge says where the boundary is, which is what
 //! the rule above needs an exact face for. The screw groove of #23570 shares no edge with its
 //! tool along the thread, so it stays as it was.
@@ -136,7 +147,7 @@ use crate::error::Result;
 use crate::geom::tol::LARGE_SMALL_SIZE_RATIO;
 use crate::intersect::curve_class::p1::{CurveClassification, CurveInterval};
 use crate::intersect::point_class::{ClassGeometry, ClassObject, PointClassType};
-use crate::kernel::Kernel;
+use crate::kernel::{DoubtfulCurves, Kernel};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p2 as face;
 use crate::topology::{edge, Brep, EdgeId, VertexId};
@@ -144,6 +155,7 @@ use crate::EntityRef;
 
 use super::coincident_strip::FacePairIntersection;
 use super::duplicate_edge_run::{edge_ends, end_on_edge, is_whole_edge};
+use super::p1::ignore_soft;
 use super::p2::IntersectorBrepP2;
 
 const OP: &str = "boolean::topology_intersector::edge_along_face::merge_runs_beside_edges";
@@ -440,6 +452,57 @@ fn shared_edges<O: ClassObject>(
     Ok(shared)
 }
 
+/// The intervals of one curve of two faces that are near an edge both operands have.
+struct NearRuns<O> {
+    /// The two faces, the first operand's first; likewise in the other pairs.
+    faces: [O; 2],
+    /// The edge's two copies.
+    edges: [O; 2],
+    /// The largest certified distance from each copy.
+    gaps: [f64; 2],
+    /// Where the intervals' ends drop onto each copy, in one order.
+    ends: [Vec<f64>; 2],
+    /// Each interval, by its pair, curve and place.
+    runs: Vec<[usize; 3]>,
+}
+
+/// Whether the two faces cross at the shared edge, wherever an end of `near`'s intervals drops
+/// onto it, at an angle of a sine over `1 / SHARED_LIMIT` (module docs, "Only where the walls
+/// cross"). `false` where a face's direction off the edge is not known.
+///
+/// # Errors
+///
+/// Those of the edge use lookup; the unported and cancelled statuses of the evaluations.
+fn walls_cross<O: ClassObject>(
+    k: &Kernel,
+    brep: &mut impl IntersectorBrepP2<O>,
+    near: &NearRuns<O>,
+) -> Result<bool> {
+    let mut uses = Vec::new();
+    for (face, e) in near.faces.into_iter().zip(near.edges) {
+        let Some(eu) = brep.edge_edgeuse_of_face(e, face)? else {
+            return Ok(false);
+        };
+        uses.push(eu);
+    }
+    let ([eu1, eu2], [ends1, ends2]) = (uses.as_slice(), &near.ends) else {
+        return Ok(false);
+    };
+    for (&s1, &s2) in ends1.iter().zip(ends2) {
+        let off1 = ignore_soft(brep.edgeuse_evaluate_binormal(k, *eu1, s1))?;
+        let off2 = ignore_soft(brep.edgeuse_evaluate_binormal(k, *eu2, s2))?;
+        let (Some(a), Some(b)) = (off1, off2) else {
+            return Ok(false);
+        };
+        let (sine, unit) = (a.cross(b).length(), a.length() * b.length());
+        // a direction that is zero or no number does not cross
+        if (sine * SHARED_LIMIT).partial_cmp(&unit) != Some(core::cmp::Ordering::Greater) {
+            return Ok(false);
+        }
+    }
+    Ok(!ends1.is_empty())
+}
+
 /// Drops the curves of two faces that run beside an edge the two operands share (module
 /// docs, "An edge both operands have"), and raises the tolerances of the edge's two copies
 /// to the certified distance of those curves. Returns the number of intervals dropped.
@@ -456,9 +519,8 @@ pub(super) fn drop_runs_beside_shared_edges<O: ClassObject>(
     let inside = |ivl: &CurveInterval<O>| ivl.mid.point_class() == PointClassType::Face;
     // (read only when a curve that leaves an edge and returns to it is there)
     let mut shared: Option<Vec<[O; 2]>> = None;
-    let mut dropped: Vec<[usize; 3]> = Vec::new();
-    let mut raises: Vec<(O, f64)> = Vec::new();
-    for (pi, (_, _, are_coincident, fi, _)) in intersections.iter().enumerate() {
+    let mut near: Vec<NearRuns<O>> = Vec::new();
+    for (pi, (f1, f2, are_coincident, fi, _)) in intersections.iter().enumerate() {
         if *are_coincident {
             continue;
         }
@@ -494,8 +556,14 @@ pub(super) fn drop_runs_beside_shared_edges<O: ClassObject>(
             }
             for (edges, _, list) in beside.into_iter().filter(|(_, leaves, _)| *leaves) {
                 let mut gaps = [0.0_f64; 2];
+                let mut ends = [Vec::new(), Vec::new()];
                 let mut all_near = true;
-                'edges: for ((cc, e), gap) in [c1, c2].into_iter().zip(edges).zip(&mut gaps) {
+                'edges: for (((cc, e), gap), ends) in [c1, c2]
+                    .into_iter()
+                    .zip(edges)
+                    .zip(&mut gaps)
+                    .zip(&mut ends)
+                {
                     let Some((eb, id)) = edge_of(&*brep, e) else {
                         all_near = false;
                         break;
@@ -513,7 +581,10 @@ pub(super) fn drop_runs_beside_shared_edges<O: ClassObject>(
                         )?;
                         match found {
                             // written so that a NaN bound is not near
-                            Some((g, _)) if g < limit => *gap = gap.max(g),
+                            Some((g, params)) if g < limit => {
+                                *gap = gap.max(g);
+                                ends.extend(params);
+                            }
                             _ => {
                                 all_near = false;
                                 break 'edges;
@@ -524,9 +595,34 @@ pub(super) fn drop_runs_beside_shared_edges<O: ClassObject>(
                 if !all_near {
                     continue;
                 }
-                dropped.extend(list.into_iter().map(|ll| [pi, ci, ll]));
-                raises.extend(edges.into_iter().zip(gaps));
+                near.push(NearRuns {
+                    faces: [*f1, *f2],
+                    edges,
+                    gaps,
+                    ends,
+                    runs: list.into_iter().map(|ll| [pi, ci, ll]).collect(),
+                });
             }
+        }
+    }
+    let mut dropped: Vec<[usize; 3]> = Vec::new();
+    let mut raises: Vec<(O, f64)> = Vec::new();
+    for runs in near {
+        k.check_cancelled(OP_SHARED)?;
+        let measured = walls_cross(k, brep, &runs);
+        let cross = if k.contact_readings().doubtful_curves() == DoubtfulCurves::Measured {
+            measured?
+        } else {
+            // (the run is dropped whatever it is; an angle that cannot be read is in doubt)
+            k.check_cancelled(OP_SHARED)?;
+            measured.unwrap_or(false)
+        };
+        if !cross {
+            k.contact_readings().note_shared_run_kept();
+        }
+        if cross || k.contact_readings().doubtful_curves() != DoubtfulCurves::Measured {
+            dropped.extend(runs.runs);
+            raises.extend(runs.edges.into_iter().zip(runs.gaps));
         }
     }
     for (e, gap) in raises {
