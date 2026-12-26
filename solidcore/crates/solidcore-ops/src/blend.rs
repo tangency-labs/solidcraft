@@ -147,8 +147,8 @@ mod wall_carried_down;
 pub use band_features::{lost_beside, with_bores_unread, BandFeatureKind};
 pub use bore_cone::chamfer_size_estimate;
 pub use carry_on::{
-    carry_on, carry_on_loop, fill_past_rim, Carried, CarryOnBool, CarryOnOps, StepCause,
-    StepFailure,
+    blend_over_holes, carry_on, carry_on_loop, fill_past_rim, Carried, CarryOnBool, CarryOnOps,
+    Lids, OverHoles, StepCause, StepFailure,
 };
 pub use past_voids::with_voids_kept;
 pub use resize::{
@@ -10630,6 +10630,9 @@ pub struct CarriedFace {
     pub depth: [f64; 2],
     /// How far to either side of its plane the face's outline is to be carried.
     pub reach: f64,
+    /// How far from the edge's line a round of the radius asked touches the face's plane, and how far
+    /// from it the round is as good as level with that plane.
+    pub contact: [f64; 2],
     /// Which way along `across` from the edge's line the other face's material stands, in the
     /// face's plane: `1.0` or `-1.0`.
     pub other_side: f64,
@@ -10778,6 +10781,7 @@ fn carried_face_indices(
             ends: c.ends,
             depth: c.depth,
             reach: c.reach,
+            contact: c.contact,
             other_side: c.other_side,
             other: c.other,
             other_turns: c.other_turns,
@@ -10802,9 +10806,20 @@ pub struct Raised {
     pub bores: Vec<solidcore_record::Region2>,
     /// The outlines of the bores that open on the face itself and run square into it.
     pub open: Vec<solidcore_record::Region2>,
+    /// The outlines of those that lean a little, each in the plane square to its axis.
+    pub open_aside: Vec<(solidcore_record::Plane, solidcore_record::Region2)>,
     /// The outlines of `open`, each a little wider: what is cut with one has no side on the bore's
     /// own wall.
     pub open_wider: Vec<solidcore_record::Region2>,
+    /// The mouths of every hole in the face, each a little wider than it is: a thin solid of this
+    /// outline under the face closes the hole.
+    pub lids: Vec<solidcore_record::Region2>,
+    /// How far along the face's normal the lids go, up to the face.
+    pub lid_depth: [f64; 2],
+    /// Whether the face ends before the round's contact line somewhere along the edge.
+    pub short: bool,
+    /// Whether a round kept over the face alone would end in a ledge there.
+    pub ledge: bool,
 }
 
 /// What stands up on `body`'s face `c` (the kernel's [`solidcore::blend::carried_face::raised`]),
@@ -10835,6 +10850,7 @@ pub fn raised_ordered(
             ends: c.ends,
             depth: c.depth,
             reach: c.reach,
+            contact: c.contact,
             other_side: c.other_side,
             other: None,
             other_turns: None,
@@ -10869,11 +10885,32 @@ pub fn raised_ordered(
                     .iter()
                     .map(solidcore_convert::record_region2)
                     .collect(),
+                open_aside: raised
+                    .open_aside
+                    .iter()
+                    .map(|([x, y], region)| {
+                        let r = |a: Vec3| solidcore_record::Vec3::new(a.x, a.y, a.z);
+                        let plane = solidcore_record::Plane {
+                            origin: r(carried.origin),
+                            x: r(*x),
+                            y: r(*y),
+                        };
+                        (plane, solidcore_convert::record_region2(region))
+                    })
+                    .collect(),
                 open_wider: raised
                     .open_wider
                     .iter()
                     .map(solidcore_convert::record_region2)
                     .collect(),
+                lids: raised
+                    .lids
+                    .iter()
+                    .map(solidcore_convert::record_region2)
+                    .collect(),
+                lid_depth: raised.lid_depth,
+                short: raised.short,
+                ledge: raised.ledge,
             })
             .ok_or(Error::Exception))
     })?
