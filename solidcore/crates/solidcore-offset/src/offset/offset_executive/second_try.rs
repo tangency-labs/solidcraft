@@ -7,6 +7,9 @@
 //! - starts no other second try inside itself, which its caller sees to;
 //! - ends after a count of the kernel's checks for a cancellation, its caller's, and at once on one.
 //!
+//! Where the caller makes the same shell several times, all its second tries share that count, and
+//! where it asks for none, none is made ([`crate::kernel::SecondTries`]).
+//!
 //! The checks are counted, not timed, so a shell builds or is refused alike on every machine
 //! ([`CancelToken::with_fuel`]).
 //!
@@ -17,8 +20,9 @@ use crate::kernel::{CancelToken, Kernel};
 
 const OP: &str = "offset::offset_executive::second_try";
 
-/// `run`'s result, a second try at a shell that was refused, within `polls` checks of the kernel;
-/// `None` where it fails or its work is spent, and then the caller's first refusal stands.
+/// `run`'s result, a second try at a shell that was refused, within what the second tries before it
+/// left of `polls` checks of the kernel; `None` where it fails, its work is spent or it is not to be
+/// made ([`crate::kernel::SecondTries`]), and then the caller's first refusal stands.
 ///
 /// # Errors
 ///
@@ -28,6 +32,9 @@ pub(super) fn within_its_work<T>(
     polls: u64,
     run: impl FnOnce(&mut Kernel) -> Result<T>,
 ) -> Result<Option<T>> {
+    let Some(polls) = kernel.second_tries.left_of(polls) else {
+        return Ok(None);
+    };
     let caller = kernel.cancel_token().cloned();
     let work = CancelToken::with_fuel(polls);
     kernel.set_cancel_token(match &caller {
@@ -35,6 +42,9 @@ pub(super) fn within_its_work<T>(
         None => work.clone(),
     });
     let made = run(kernel);
+    kernel
+        .second_tries
+        .spend(work.polls().unwrap_or(polls).min(polls));
     match caller {
         Some(caller) => kernel.set_cancel_token(caller),
         None => kernel.clear_cancel_token(),
@@ -90,6 +100,41 @@ mod tests {
             });
             assert_eq!(got.unwrap().is_some(), made, "{checks}");
         }
+    }
+
+    /// The second tries at one shell share the limit, also where the caller makes the shell again;
+    /// with it spent, or none asked for, none starts.
+    #[test]
+    fn second_tries_share_one_limit() {
+        let mut k = Kernel::default();
+        k.second_tries.start(Some(0), false);
+        let some = |k: &Kernel| (0..400).try_for_each(|_| k.check_cancelled(OP));
+        assert!(matches!(
+            within_its_work(&mut k, POLLS, |k| some(k)),
+            Ok(Some(()))
+        ));
+        assert_eq!(k.second_tries.spent(), Some(400));
+        k.second_tries.start(Some(400), false);
+        assert!(matches!(
+            within_its_work(&mut k, POLLS, |k| some(k)),
+            Ok(Some(()))
+        ));
+        let mut checks = 0;
+        let made = within_its_work(&mut k, POLLS, |k| until_stopped(k, &mut checks));
+        assert!(matches!(made, Ok(None)), "{made:?}");
+        assert_eq!((checks, k.second_tries.spent()), (200, Some(POLLS)));
+        let mut started = false;
+        let made = within_its_work(&mut k, POLLS, |_| {
+            started = true;
+            Ok(())
+        });
+        assert!(matches!(made, Ok(None)) && !started && !k.second_tries.left_out());
+        k.second_tries.start(None, true);
+        let made = within_its_work(&mut k, POLLS, |_| {
+            started = true;
+            Ok(())
+        });
+        assert!(matches!(made, Ok(None)) && !started && k.second_tries.left_out());
     }
 
     /// A cancellation of the caller's ends it at once and is the answer, also where the try's

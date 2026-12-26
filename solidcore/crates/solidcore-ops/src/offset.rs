@@ -825,7 +825,7 @@ pub fn shell_with_walls(
         return Err(Error::Argument);
     }
     let mut thick = Vec::new();
-    let mut left_out = false;
+    let mut second = None;
     let touching = rules == ShellRules::TouchingWalls;
     let made = with_body_proof("SmApiShellBrepFull", body, |k, b, proof, kept| {
         if touching && !curved_wall_at_four_face_corner(b)? {
@@ -878,9 +878,11 @@ pub fn shell_with_walls(
         let made = if touching {
             k.with_touching_wall_rules(|k| shell_brep_full_with_walls(k, b, thickness, &open))
         } else {
-            k.short_walls.make_once(rules == ShellRules::UsualOnce);
+            let spent = SECOND_SHELLS.with(std::cell::Cell::get);
+            k.second_tries.start(spent, rules == ShellRules::UsualOnce);
             let made = shell_brep_full_with_walls(k, b, thickness, &open);
-            left_out = k.short_walls.make_once(false);
+            second = Some((k.second_tries.spent(), k.second_tries.left_out()));
+            k.second_tries.start(None, false);
             made
         };
         match made {
@@ -905,8 +907,11 @@ pub fn shell_with_walls(
             Err(e) => Ok(Err(status(e, &in_order(order)))),
         }
     });
-    if left_out {
-        SECOND_SHELL_LEFT.with(|c| c.set(true));
+    if let Some((spent, left_out)) = second {
+        SECOND_SHELLS.with(|c| c.set(spent));
+        if left_out {
+            SECOND_SHELL_LEFT.with(|c| c.set(true));
+        }
     }
     made??;
     Ok(thick)
@@ -915,6 +920,23 @@ pub fn shell_with_walls(
 thread_local! {
     /// Whether a shell by [`ShellRules::UsualOnce`] left its second try out on this thread.
     static SECOND_SHELL_LEFT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The checks done by the second tries at the shell [`settling_shell`] is making.
+    static SECOND_SHELLS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`crate::session::settling_node_ends`] of a shell, which `attempt` makes: it is made again with
+/// the ends of cut curves drawn otherwise where its answer does not stand. The second tries of all
+/// those shells are held to one count of work together, not each to its own. The thread's own count
+/// is back afterwards, also on a panic.
+pub fn settling_shell<T>(attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    struct Restore(Option<u64>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SECOND_SHELLS.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(SECOND_SHELLS.with(|c| c.replace(Some(0))));
+    crate::session::settling_node_ends(attempt, stands)
 }
 
 /// Whether a shell this thread made by [`ShellRules::UsualOnce`] was refused without the second
@@ -2405,5 +2427,7 @@ mod run_out;
 mod surface;
 pub use surface::offset_surface;
 
+#[cfg(test)]
+mod second_shell_tests;
 #[cfg(test)]
 mod tests;

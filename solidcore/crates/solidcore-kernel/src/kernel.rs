@@ -766,8 +766,6 @@ pub struct ShortWalls {
     met: Cell<bool>,
     cut_off: Cell<bool>,
     slivers: Cell<bool>,
-    once: Cell<bool>,
-    left_out: Cell<bool>,
 }
 
 impl ShortWalls {
@@ -800,28 +798,61 @@ impl ShortWalls {
         self.slivers.set(true);
     }
 
-    /// Whether a shell beside such a wall is made once, without that retry.
-    #[must_use]
-    pub fn once(&self) -> bool {
-        self.once.get()
-    }
-
-    /// Notes that the retry was left out.
-    pub fn note_left_out(&self) {
-        self.left_out.set(true);
-    }
-
-    /// Makes such shells once from here on, or not. Whether a retry was left out since this was
-    /// last called.
-    pub fn make_once(&self, once: bool) -> bool {
-        self.once.set(once);
-        self.left_out.replace(false)
-    }
-
     /// Cuts those slivers off from here on, or not. Whether one was since this was last called.
     pub fn cut_off(&self, cut: bool) -> bool {
         self.cut_off.set(cut);
         self.slivers.replace(false)
+    }
+}
+
+/// Not upstream (tangency-labs/solidcraft#38871): the work the second tries at one refused shell
+/// have done. A caller can make the same shell several times (with the ends of cut curves drawn
+/// otherwise): all the second tries it makes then share one limit, and it can ask for none.
+#[derive(Debug, Default)]
+pub struct SecondTries {
+    none: Cell<bool>,
+    left_out: Cell<bool>,
+    /// `None` where each second try has a limit of its own.
+    spent: Cell<Option<u64>>,
+}
+
+impl SecondTries {
+    /// Starts a shell, which makes no second try where `none`. Its second tries share their limit
+    /// with those before it, which did `spent` checks; with `None` each has its own.
+    pub fn start(&self, spent: Option<u64>, none: bool) {
+        self.none.set(none);
+        self.left_out.set(false);
+        self.spent.set(spent);
+    }
+
+    /// The checks of `limit` a second try has left, or `None` where it is not to be made. One that
+    /// is not made because the caller asked for none is noted ([`Self::left_out`]).
+    pub fn left_of(&self, limit: u64) -> Option<u64> {
+        if self.none.get() {
+            self.left_out.set(true);
+            return None;
+        }
+        let left = limit.saturating_sub(self.spent.get().unwrap_or(0));
+        (left > 0).then_some(left)
+    }
+
+    /// Adds the `checks` of a second try, where they share a limit.
+    pub fn spend(&self, checks: u64) {
+        self.spent
+            .set(self.spent.get().map(|s| s.saturating_add(checks)));
+    }
+
+    /// The checks the second tries have done, those before this shell included, where they share a
+    /// limit.
+    #[must_use]
+    pub fn spent(&self) -> Option<u64> {
+        self.spent.get()
+    }
+
+    /// Whether a second try was left out since [`Self::start`].
+    #[must_use]
+    pub fn left_out(&self) -> bool {
+        self.left_out.get()
     }
 }
 
@@ -3243,6 +3274,8 @@ pub struct Kernel {
     /// Not upstream (tangency-labs/solidcraft#37233): how a shell takes a short wall that closes
     /// up beside a corner of the void.
     pub short_walls: ShortWalls,
+    /// Not upstream (tangency-labs/solidcraft#38871): the work of a shell's second tries.
+    pub second_tries: SecondTries,
     /// Not upstream (tangency-labs/solidcraft#35983): how a shell's inset takes the faces through
     /// the end of a ball's zone that are not tangent to the ball.
     pub zone_crossings: ZoneCrossings,
@@ -3466,6 +3499,7 @@ impl Kernel {
             // (building cache trees insets no face)
             inset_crossings: InsetCrossings::default(),
             short_walls: ShortWalls::default(),
+            second_tries: SecondTries::default(),
             zone_crossings: ZoneCrossings::default(),
             // (building cache trees makes no blend faces)
             blend_face_log: None,
@@ -3613,6 +3647,7 @@ impl Kernel {
             work_counters: WorkCounters::default(),
             inset_crossings: InsetCrossings::default(),
             short_walls: ShortWalls::default(),
+            second_tries: SecondTries::default(),
             zone_crossings: ZoneCrossings::default(),
             blend_face_log: None,
             rolled_creases: Vec::new(),
