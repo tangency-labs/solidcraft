@@ -2866,10 +2866,16 @@ pub fn open_tab_at(app: &mut SolveApp, mut session: Session, at: usize) -> Resul
     Ok(())
 }
 
-/// Is the active design an untouched new one (it can be replaced instead of opening a tab)?
+/// Is the active design an untouched new one (it can be replaced instead of opening a tab)? One a
+/// note is being written for is not.
 pub fn active_is_blank(app: &SolveApp) -> bool {
     let s = &app.session;
-    s.path.is_none() && s.doc.features.is_empty() && s.doc.params.is_empty() && s.doc.components.is_empty() && !s.is_dirty()
+    s.path.is_none()
+        && s.doc.features.is_empty()
+        && s.doc.params.is_empty()
+        && s.doc.components.is_empty()
+        && !s.is_dirty()
+        && !app.design_note_drafts.waits(s.uid)
 }
 
 /// Whether [`adopt`] may replace the active blank design in place rather than opening a new tab.
@@ -2928,7 +2934,9 @@ pub(crate) fn replace_provisional_behind(app: &mut SolveApp, tab: u64, mut sessi
         return false;
     }
     let rev = slot.session.revision;
+    let was = slot.session.uid;
     slot.session.replace_design(session);
+    app.design_note_drafts.follow(was, slot.session.uid);
     slot.session.invalidate_view(rev);
     slot.link_stamps.clear();
     release_panels(app);
@@ -2950,8 +2958,12 @@ fn take_in_active(app: &mut SolveApp, mut session: Session, fresh: bool) -> bool
     app.bom = None;
     crate::design_properties::close_object(app);
     crate::sketch_attachment_ui::clear(app);
+    let was = app.session.uid;
     crate::stand_up::clear_offer(app);
     app.session.replace_design(session);
+    if !fresh {
+        app.design_note_drafts.follow(was, app.session.uid);
+    }
     release_panels(app);
     forget_sketch_views(app);
     give_up_renames_of_other_designs(app);
@@ -3614,6 +3626,7 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, discard: bool, nex
     if let Some(uid) = closing_uid {
         crate::render_workspace::prepare::document_closing(app, uid);
         crate::plugin_menu::document_closing(&mut app.plugin_menu, uid);
+        app.design_note_drafts.forget(uid);
         app.viewport.ink_selected_paths.retain(|(session, _, _), _| *session != uid);
         app.menu.confirm.take_if(|p| p.session == uid);
     }

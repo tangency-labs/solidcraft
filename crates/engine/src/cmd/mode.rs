@@ -282,7 +282,7 @@ pub(crate) fn cancel(s: &mut Session, label: &str) -> Option<usize> {
         s.undo.push(left);
         // A drawing's undone steps stay; the model's are replaced, as by any model change.
         s.redo.retain(|step| step.part.is_some());
-        s.doc = entry.doc;
+        super::design_notes::restore_design(s, entry.doc);
         s.pending_moves = entry.pending.moves;
         s.exploded = entry.pending.exploded;
         s.pending_move_records = entry.pending.records;

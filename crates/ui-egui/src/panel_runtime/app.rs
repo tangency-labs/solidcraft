@@ -1578,8 +1578,10 @@ pub(crate) fn tick_app(app: &mut crate::SolveApp, ctx: &egui::Context) {
             host.set_header_content(InstanceId("browser".into()), browser_header);
             // The open search box holds the magnifier.
             host.set_header_action_visible(InstanceId("browser".into()), ControlId("magnifier".into()), browser_header.is_none());
-            // Deleting the design's notes is a row of the Assistant's menu, not a button beside New chat.
-            host.set_header_action_visible(InstanceId("assistant".into()), ControlId(super::production::DELETE_NOTES.into()), false);
+            // The design's notes are rows of the Assistant's menu, not buttons beside New chat.
+            for action in [super::production::SHOW_NOTES, super::production::DELETE_NOTES] {
+                host.set_header_action_visible(InstanceId("assistant".into()), ControlId(action.into()), false);
+            }
             host.set_live_drag(app.preferences.live_panel_drag_preview);
             host.set_float_on_empty_drop(true);
             // #19054 and #19115 shipped with this on; 5921596eae dropped its preference and its default.

@@ -602,14 +602,28 @@ load servers you configured for them:
   it; what **Attach selection** adds is listed apart, as not placed in the message.
   **Cancel**, or **OK** with nothing picked, adds nothing.
 - **Save notes:** off by default, and a choice of each design. Ticked, each message that changes
-  the design leaves a note in it: the time, the agent, your request (up to 500 characters) and the
-  features and parameters the agent changed. The notes are saved in the design file, so whoever
-  gets the file gets them too. Unticking stops new notes and keeps the old ones. To take them out,
-  open the menu (⋯) in the panel's header, choose **Delete saved notes** (there while the design
-  has some, with their number), and save the design. It undoes as one step. The version before a
-  save stays beside the design as its `.bak` file, which holds the notes until you save again. A
-  component saved to its own part file, and a package without history, take no notes along; a
-  package with history takes the design's own.
+  the design leaves a note in it: the time, the agent, your request (up to 500 characters) and
+  the features and parameters the agent changed. The agent is also asked for its reason: one or
+  two sentences on what it decided and why, which it writes into the same note. The notes are
+  saved in the design file, so whoever gets the file gets them too. Unticking stops the
+  automatic notes and keeps the old ones; a note you ask the agent for is still written. To take
+  them out, open the menu (⋯) in the panel's header, choose **Delete saved notes** (there while
+  the design has some, with their number), and save the design. It undoes as one step. The
+  version before a save stays beside the design as its `.bak` file, which holds the notes until
+  you save again. A component saved to its own part file, and a package without history, take no
+  notes along; a package with history takes the design's own. Agents and scripts can also write,
+  change and delete single notes: `design_notes.add`, `design_notes.update`,
+  `design_notes.delete`.
+
+- **Design Notes:** the window that lists the notes, newest first. Open it from the menu (⋯) in the
+  panel's header. Each note shows when it was made and by whom, the request, the reason, and what
+  changed; a click on a feature's name selects the feature and brings it into view. **Show Notes**
+  in a feature's menu lists only the notes that name it. **Add Note** writes one about the features
+  selected in the History, or about that feature while **Show Notes** lists its notes, and each
+  note can be edited or deleted. Each is one undo step. A note you are writing waits when you
+  close the window or go to another design, until you keep or cancel it or close the design. If
+  the note you are editing is changed or deleted meanwhile, your text can be kept as a new note.
+  Cancelling a sketch, or the Assemble or Annotate mode, keeps the notes written in it.
 
 ## Custom instructions
 

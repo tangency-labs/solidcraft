@@ -1,8 +1,9 @@
 //! Design notes (#33142): what each Assistant turn changed, kept with the design while the design
 //! asks for it (`record`, off until turned on with `design_notes.record`). An entry holds when the
 //! turn ended (UTC), the agent, the request in short and the features and parameters it changed,
-//! by id and by name, so a renamed feature stays linked. Only this summary is saved: no
-//! transcript, no tool arguments, no attachments.
+//! by id and by name, so a renamed feature stays linked. Its `text` is the reason, written by the
+//! agent during the turn (`design_notes.add`) or by the user afterwards. Only this summary is saved:
+//! no transcript, no tool arguments, no attachments. An entry written by hand has no agent.
 //!
 //! These are not the viewport notes (`crate::notes`), which are callouts anchored to a point.
 
@@ -54,6 +55,9 @@ pub struct DesignNote {
     pub edited: Vec<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deleted: Vec<u64>,
+    /// Features the entry is about without having changed them, by id: linked by whoever wrote it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub about: Vec<u64>,
     /// Parameters the turn changed (not those a feature makes for itself).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parameters: Vec<ParamChange>,
@@ -165,6 +169,59 @@ impl DesignNotes {
         std::mem::take(&mut self.entries).len()
     }
 
+    /// Change the entry `id` with `change`, kept within the caps; its id stays. False when there is
+    /// no such entry.
+    pub fn amend(&mut self, id: u64, change: impl FnOnce(&mut DesignNote)) -> bool {
+        let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) else { return false };
+        let mut note = std::mem::take(entry);
+        change(&mut note);
+        note.id = id;
+        *entry = note.bounded();
+        true
+    }
+
+    /// Delete the entries `ids`. Returns how many there were.
+    pub fn delete(&mut self, ids: &std::collections::HashSet<u64>) -> usize {
+        let had = self.entries.len();
+        self.entries.retain(|e| !ids.contains(&e.id));
+        had - self.entries.len()
+    }
+
+    /// Keep a turn's entry. The entries the agent wrote during the turn (`written`, by id) hold its
+    /// reasons: they become one entry with what the turn changed, so a turn leaves one entry, not
+    /// two. Reasons that together are longer than one text may be stay entries of their own, with
+    /// the agent's name, from the first that does not fit: none is cut. So does one with a request of
+    /// its own, which the turn's would replace. `note` is added when it lists a change or holds a
+    /// reason: never an empty one.
+    pub fn finish_turn(&mut self, written: &std::collections::HashSet<u64>, note: DesignNote) {
+        let (reasons, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.entries).into_iter().partition(|e| written.contains(&e.id));
+        self.entries = kept;
+        let (own, reasons): (Vec<_>, Vec<_>) = reasons.into_iter().partition(|e| !e.request.is_empty());
+        let mut note = note;
+        let mut length = 0usize;
+        let joined = reasons
+            .iter()
+            .take_while(|r| {
+                // (and the line break before it)
+                length = length.saturating_add(r.text.chars().count()).saturating_add(usize::from(length > 0));
+                length <= MAX_TEXT_CHARS
+            })
+            .count();
+        let (joined, apart) = reasons.split_at(joined);
+        self.entries.extend(own.iter().chain(apart).map(|r| DesignNote { agent: note.agent.clone(), ..r.clone() }));
+        self.entries.sort_by_key(|e| e.id);
+        let texts: Vec<&str> = joined.iter().map(|r| r.text.as_str()).filter(|t| !t.is_empty()).collect();
+        note.text = texts.join("\n");
+        for id in joined.iter().flat_map(|r| &r.about) {
+            if !note.changed(*id) && !note.about.contains(id) {
+                note.about.push(*id);
+            }
+        }
+        if note.has_changes() || !note.text.is_empty() || !note.about.is_empty() {
+            self.push(note);
+        }
+    }
+
     /// Number the entries 1, 2, 3… oldest first.
     fn renumber(&mut self) {
         for (id, e) in (1u64..).zip(self.entries.iter_mut()) {
@@ -216,6 +273,11 @@ impl DesignNote {
         self
     }
 
+    /// Whether this entry lists the feature `id` as added, edited or deleted.
+    pub fn changed(&self, id: u64) -> bool {
+        [&self.added, &self.edited, &self.deleted].into_iter().any(|ids| ids.contains(&id))
+    }
+
     /// Whether this entry lists a change.
     pub fn has_changes(&self) -> bool {
         !(self.added.is_empty() && self.edited.is_empty() && self.deleted.is_empty() && self.parameters.is_empty())
@@ -231,7 +293,7 @@ impl DesignNote {
         self.agent = clip(&self.agent, MAX_AGENT_CHARS);
         self.request = clip(&self.request, MAX_REQUEST_CHARS);
         self.text = clip(&self.text, MAX_TEXT_CHARS);
-        for ids in [&mut self.added, &mut self.edited, &mut self.deleted] {
+        for ids in [&mut self.added, &mut self.edited, &mut self.deleted, &mut self.about] {
             ids.truncate(MAX_LINKS);
         }
         self.parameters.truncate(MAX_LINKS);
@@ -283,6 +345,7 @@ mod tests {
             added: vec![4],
             edited: vec![2],
             deleted: vec![3],
+            about: vec![7],
             parameters: vec![ParamChange {
                 name: "wall".into(),
                 from: Some("2".into()),
@@ -407,6 +470,87 @@ mod tests {
         let mut notes = DesignNotes { record: true, entries: vec![DesignNote { id: u64::MAX, ..entry() }] };
         assert_eq!(notes.push(entry()), 2);
         assert_eq!(notes.entries.iter().map(|e| e.id).collect::<Vec<_>>(), vec![1, 2]);
+    }
+
+    /// The reasons an agent wrote during a turn and what the turn changed are one entry; an entry
+    /// that is not the turn's stays as it is, and a turn without a reason still leaves its changes.
+    #[test]
+    fn a_turns_reasons_and_changes_are_one_entry() {
+        let mut notes = DesignNotes::default();
+        let by_hand = notes.push(DesignNote { text: "by hand".into(), ..DesignNote::default() });
+        let first = notes.push(DesignNote { text: "3 mm is stiff enough.".into(), about: vec![4, 9], ..DesignNote::default() });
+        let second = notes.push(DesignNote { text: "2 mm bent.".into(), ..DesignNote::default() });
+        let turn = DesignNote { at: 7, agent: "Agent".into(), request: "stiffer".into(), added: vec![4], ..DesignNote::default() };
+        notes.finish_turn(&[first, second].into_iter().collect(), turn.clone());
+        assert_eq!(notes.entries.len(), 2, "{notes:?}");
+        assert_eq!((notes.entries[0].id, notes.entries[0].text.as_str()), (by_hand, "by hand"));
+        let entry = &notes.entries[1];
+        assert_eq!(entry.text, "3 mm is stiff enough.\n2 mm bent.");
+        assert_eq!((&entry.added, &entry.about), (&vec![4], &vec![9]), "a changed feature is not listed twice");
+        assert_eq!((entry.at, entry.agent.as_str(), entry.request.as_str()), (7, "Agent", "stiffer"));
+        notes.finish_turn(&Default::default(), turn);
+        assert_eq!(notes.entries.len(), 3);
+        notes.finish_turn(&Default::default(), DesignNote::default());
+        assert_eq!(notes.entries.len(), 3, "no reason and no change, no entry");
+    }
+
+    /// An entry the agent wrote with a request of its own keeps it, with the agent's name, whether or
+    /// not the turn has an entry of its own; an empty entry is never left.
+    #[test]
+    fn a_reason_with_a_request_of_its_own_stays_an_entry() {
+        let own = DesignNote { at: 3, request: "Remember oak".into(), ..DesignNote::default() };
+        // Save notes off: the turn's entry has no request and no changes.
+        let mut notes = DesignNotes::default();
+        let id = notes.push(own.clone());
+        notes.finish_turn(&[id].into_iter().collect(), DesignNote { at: 7, agent: "Agent".into(), ..DesignNote::default() });
+        assert_eq!(notes.entries, [DesignNote { id, agent: "Agent".into(), ..own.clone() }], "kept, and no empty entry after it");
+
+        // On: the turn's own entry has the message as its request.
+        let mut notes = DesignNotes::default();
+        let id = notes.push(own.clone());
+        let reason = notes.push(DesignNote { text: "3 mm is stiff enough.".into(), ..DesignNote::default() });
+        let turn = DesignNote { at: 7, agent: "Agent".into(), request: "stiffer".into(), added: vec![4], ..DesignNote::default() };
+        notes.finish_turn(&[id, reason].into_iter().collect(), turn);
+        assert_eq!(notes.entries.len(), 2, "{notes:?}");
+        assert_eq!(notes.entries[0], DesignNote { id, agent: "Agent".into(), ..own });
+        assert_eq!((notes.entries[1].request.as_str(), notes.entries[1].text.as_str()), ("stiffer", "3 mm is stiff enough."));
+        assert_eq!(notes.entries[1].added, [4]);
+
+        // A reason emptied again leaves nothing.
+        let mut notes = DesignNotes::default();
+        let id = notes.push(DesignNote::default());
+        notes.finish_turn(&[id].into_iter().collect(), DesignNote { agent: "Agent".into(), request: "why".into(), ..DesignNote::default() });
+        assert!(notes.entries.is_empty(), "{notes:?}");
+    }
+
+    /// Reasons too long for one text are not cut: those that do not fit stay entries of their own.
+    #[test]
+    fn a_turns_reasons_too_long_for_one_text_stay_apart() {
+        let mut notes = DesignNotes::default();
+        let long = |c: char| c.to_string().repeat(MAX_TEXT_CHARS / 2);
+        let ids: Vec<u64> = ['a', 'b', 'c'].map(|c| notes.push(DesignNote { text: long(c), ..DesignNote::default() })).to_vec();
+        let turn = DesignNote { agent: "Agent".into(), request: "why".into(), added: vec![4], ..DesignNote::default() };
+        notes.finish_turn(&ids.iter().copied().collect(), turn);
+        let texts: Vec<&str> = notes.entries.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(texts, [long('b'), long('c'), long('a')], "each whole; two halves and a line break are one too many");
+        assert!(notes.entries.iter().all(|e| e.agent == "Agent"));
+        assert_eq!(notes.entries[2].added, vec![4], "the turn's own entry holds what fits");
+        assert!(notes.entries.windows(2).all(|w| w[0].id < w[1].id), "ids rise, oldest first");
+    }
+
+    #[test]
+    fn an_entry_is_amended_and_deleted_by_id() {
+        let mut notes = DesignNotes::default();
+        let ids: Vec<u64> = (0..3).map(|_| notes.push(entry())).collect();
+        assert!(notes.amend(ids[1], |n| {
+            n.text = "y".repeat(MAX_TEXT_CHARS * 2);
+            n.id = 99;
+        }));
+        assert_eq!((notes.entries[1].id, notes.entries[1].text.chars().count()), (ids[1], MAX_TEXT_CHARS), "its id stays, its text is cut");
+        assert_eq!(notes.entries[1].request, entry().request, "the rest stays");
+        assert!(!notes.amend(99, |_| {}));
+        assert_eq!(notes.delete(&[ids[0], 99].into_iter().collect()), 1);
+        assert_eq!(notes.entries.iter().map(|e| e.id).collect::<Vec<_>>(), ids[1..]);
     }
 
     #[test]

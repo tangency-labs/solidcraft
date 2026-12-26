@@ -13,6 +13,7 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, _bodies: &[String]
                 crate::edit_clipboard::leave_text(app, text);
             }
         }
+        "ui.showNotes" => crate::design_notes_window::open(app, id_of(p, "feature")),
         "ui.deleteFeatures" | "ui.deleteAfterMarker" => {
             let ids: Vec<u64> = p.get("features").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect();
             if !ids.is_empty() {
