@@ -808,12 +808,19 @@ pub fn is_direction(v: [f64; 3]) -> bool {
 }
 
 impl FeatureKind {
-    /// Turns the "up" of a Surface Chamfer by two sizes, +Z where none is saved, by `m`, as the
-    /// surface whose frame it is in ([`crate::ModelState::seam_frame_body`]) goes into another: its
-    /// distances stay on their surfaces. Any other feature is left as it is.
+    /// Whether this is a Surface Chamfer by two sizes that chooses their surfaces by its "up".
+    pub fn chamfers_by_up(&self) -> bool {
+        matches!(self, FeatureKind::SurfaceChamfer { distance2, angle, reference: crate::ChamferReference::Upward, .. }
+            if distance2.is_some() || angle.is_some())
+    }
+
+    /// Turns the "up" of a Surface Chamfer that chooses by it ([`Self::chamfers_by_up`]), +Z where
+    /// none is saved, by `m`, as the surface whose frame it is in
+    /// ([`crate::ModelState::seam_frame_body`]) goes into another: its distances stay on their
+    /// surfaces. Any other feature is left as it is.
     pub fn turn_chamfer_up(&mut self, m: &Mat) {
-        if let FeatureKind::SurfaceChamfer { distance2, angle, up, .. } = self
-            && (distance2.is_some() || angle.is_some())
+        if self.chamfers_by_up()
+            && let FeatureKind::SurfaceChamfer { up, .. } = self
         {
             *up = turned_up(*up, m);
         }
@@ -1010,10 +1017,13 @@ impl FeatureKind {
         }
         // So does a Move of bodies: its `translate` is how far the bodies go, in the frame it is
         // in, not a point.
-        if let FeatureKind::Move { translate, rotate_axis, .. } = self
+        if let FeatureKind::Move { translate, rotate_axis, follows_bodies, .. } = self
             && m[..3] != IDENTITY[..3]
         {
             map_vector_expr(m, translate);
+            if let Some(off) = follows_bodies {
+                *off = apply_vector(m, Vec3::from(*off)).into();
+            }
             if linear_determinant(m) < 0.0
                 && let Some(axis) = rotate_axis
             {

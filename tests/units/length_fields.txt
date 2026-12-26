@@ -587,6 +587,8 @@ frame.plate .x_offset LengthExpr
 frame.plate .y_offset LengthExpr
 frame.profile.insert .at Point2
 frame.rotate_member .face<FacePick>.face Point3
+frame.rotate_member .move_across LengthExpr
+frame.rotate_member .move_up LengthExpr
 frame.trim .gap LengthExpr
 inspect.classify_points .face<FaceRef> Point3
 inspect.classify_points .face<FaceRef>.point Point3
@@ -606,8 +608,12 @@ inspect.minimum_radius .edges[] Point3
 inspect.minimum_radius .faces[] Point3
 inspect.section .at LengthExpr
 inspect.section .offset LengthExpr
+inspect.section .pivot Point3
 inspect.section .plane<Plane>.origin Point3
 inspect.section .slice LengthExpr
+inspect.section.measure .at LengthExpr
+inspect.section.measure .offset LengthExpr
+inspect.section.measure .plane<Plane>.origin Point3
 inspect.socket_reach .edge Point3
 inspect.thickness .edge_margin LengthExpr
 inspect.thickness .max LengthExpr
@@ -1771,6 +1777,7 @@ surface.tspline.replace .face Point3
 surface.tspline.replace .orders[]<FillEdgeOrder>.edge Point3
 surface.tspline.weight .points[] Point3
 surface.tspline.weight_range .points[] Point3
+surface.unstitch .edges[] Point3
 surface.unstitch .faces[] Point3
 surface.untrim .face.point Point3
 surface.untrim .holes[] Point3

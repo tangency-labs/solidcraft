@@ -1,0 +1,34 @@
+{
+  "en": {
+    "sheet.library.number_without_unit": "These add a number without a unit, so their size changes with the design's unit: {values}. Write the unit after the number, such as Thickness + 0.02 in.",
+    "sheet.personal_rules.number_without_unit": "Write the unit after each number in a length, such as max(Thickness, 1 mm): a personal rule is used in designs of any unit."
+  },
+  "ar": {
+    "sheet.library.number_without_unit": "تضيف هذه القيم رقمًا بلا وحدة، فيتغير مقاسها بتغير وحدة التصميم: {values}. اكتب الوحدة بعد الرقم، مثل Thickness + 0.02 in.",
+    "sheet.personal_rules.number_without_unit": "اكتب الوحدة بعد كل رقم في الطول، مثل max(Thickness, 1 mm): تُستخدم القاعدة الشخصية في تصاميم بأي وحدة."
+  },
+  "de": {
+    "sheet.library.number_without_unit": "Hier wird eine Zahl ohne Einheit addiert, sodass sich das Maß mit der Einheit des Entwurfs ändert: {values}. Schreiben Sie die Einheit hinter die Zahl, etwa Thickness + 0.02 in.",
+    "sheet.personal_rules.number_without_unit": "Schreiben Sie in einer Länge die Einheit hinter jede Zahl, etwa max(Thickness, 1 mm): Eine persönliche Regel wird in Entwürfen mit beliebiger Einheit verwendet."
+  },
+  "he": {
+    "sheet.library.number_without_unit": "ערכים אלה מוסיפים מספר ללא יחידה, ולכן המידה משתנה עם יחידת התכן: {values}. יש לכתוב את היחידה אחרי המספר, למשל Thickness + 0.02 in.",
+    "sheet.personal_rules.number_without_unit": "יש לכתוב את היחידה אחרי כל מספר באורך, למשל max(Thickness, 1 mm): כלל אישי משמש בתכנים בכל יחידה."
+  },
+  "ja": {
+    "sheet.library.number_without_unit": "単位のない数値を足しているため、デザインの単位によって寸法が変わります: {values}。Thickness + 0.02 in のように、数値の後に単位を書いてください。",
+    "sheet.personal_rules.number_without_unit": "長さの各数値の後に単位を書いてください（例: max(Thickness, 1 mm)）。個人ルールはどの単位のデザインでも使われます。"
+  },
+  "ko": {
+    "sheet.library.number_without_unit": "단위가 없는 숫자를 더하므로 설계 단위에 따라 치수가 달라집니다: {values}. Thickness + 0.02 in처럼 숫자 뒤에 단위를 쓰세요.",
+    "sheet.personal_rules.number_without_unit": "길이의 각 숫자 뒤에 단위를 쓰세요(예: max(Thickness, 1 mm)). 개인 규칙은 어떤 단위의 설계에서도 사용됩니다."
+  },
+  "vi": {
+    "sheet.library.number_without_unit": "Các giá trị này cộng một số không có đơn vị, nên kích thước thay đổi theo đơn vị của thiết kế: {values}. Hãy viết đơn vị sau số, ví dụ Thickness + 0.02 in.",
+    "sheet.personal_rules.number_without_unit": "Hãy viết đơn vị sau mỗi số trong một độ dài, ví dụ max(Thickness, 1 mm): quy tắc cá nhân được dùng trong thiết kế với mọi đơn vị."
+  },
+  "zh": {
+    "sheet.library.number_without_unit": "以下值加了一个没有单位的数，尺寸会随设计的单位而变：{values}。请在数字后写上单位，例如 Thickness + 0.02 in。",
+    "sheet.personal_rules.number_without_unit": "请在长度中的每个数字后写上单位，例如 max(Thickness, 1 mm)：个人规则可用于任何单位的设计。"
+  }
+}
