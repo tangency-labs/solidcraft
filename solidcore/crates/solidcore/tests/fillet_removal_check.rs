@@ -444,6 +444,44 @@ fn removes_a_top_rim_whose_rounds_meet_at_mitres_over_sharp_upright_edges() {
     }
 }
 
+/// A mitre beside a curved wall is not taken. A block cut round by a cylinder has two flat
+/// walls that meet the round wall at sharp upright edges, and over each of those a straight
+/// rim round meets a rim round of the cylinder at a mitre. The rim keeps the refusal every
+/// join that is not tangent had, and the block stays as it is.
+#[test]
+fn a_rim_mitred_beside_a_round_wall_keeps_its_refusal() {
+    use solidcore::error::blend::{BlendFailure, RemovalRefusal};
+    use solidcore::error::Reason;
+    let mut k = Kernel::default();
+    let block = create_box(&mut k, Point3::ZERO, 20.0, 12.0, 8.0).unwrap();
+    let post = create_cylinder(&mut k, Point3::new(10.0, 6.0, 0.0), 8.0, 8.0).unwrap();
+    let mut body = boolean_intersection(&mut k, block, post).unwrap();
+    round_edges(&mut k, &mut body, 1.0, |p| {
+        p.iter().all(|p| (p.z - 8.0).abs() < 1e-7)
+    });
+    let rim = round_faces(&body, 8.0);
+    assert!(
+        rim.len() >= 4,
+        "two straight rounds and the cylinder's: {}",
+        rim.len()
+    );
+    body.set_editing_enabled(true);
+    let faces = body.face_list().to_vec();
+    let before = mass(&k, &mut body);
+    let err = delete_fillet_faces(&mut k, &mut body, &rim, None).unwrap_err();
+    assert!(
+        matches!(
+            err.failure().map(|f| &f.reason),
+            Some(Reason::Blend(BlendFailure::RemovalRefused(
+                RemovalRefusal::AdjacentEdgesTangent
+            )))
+        ),
+        "{err:?}"
+    );
+    assert_eq!(body.face_list(), faces.as_slice());
+    assert_eq!(mass(&k, &mut body), before);
+}
+
 #[test]
 fn removes_an_open_chain_between_two_ends_on_a_section_plane() {
     let mut k = Kernel::default();
