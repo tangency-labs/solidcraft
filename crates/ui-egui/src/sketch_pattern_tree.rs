@@ -248,6 +248,15 @@ mod tests {
             assert!(said.contains("pattern was released") && !error && h.app.status_undo, "{command}: {said}");
             h.app.run("edit.undo", json!({})).unwrap();
             assert!(h.app.session.doc.sketch(sketch).unwrap().patterns.contains(&pattern), "{command}: Undo brings the pattern back");
+
+            // With a drawing open, Undo goes through the drawing's steps: said without the button.
+            if command == "sketch.trim" {
+                h.app.run("sketch.finish", json!({})).unwrap();
+                h.app.run("drawing.create", json!({})).unwrap();
+                h.app.run(command, json!({"sketch":sketch,"curve":copy,"at":[20,8]})).unwrap();
+                let (said, ..) = h.app.status.clone().expect("a status message");
+                assert!(said.contains("pattern was released") && !h.app.status_undo, "{said}");
+            }
         }
     }
 
