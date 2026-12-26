@@ -1,0 +1,26 @@
+{
+  "en": {
+    "diagnostic.step_blend_direction": "The edge changed in the updated STEP file. Check the selected edge."
+  },
+  "ar": {
+    "diagnostic.step_blend_direction": "تغيّرت الحافة في ملف STEP المحدّث. تحقّق من الحافة المحدّدة."
+  },
+  "de": {
+    "diagnostic.step_blend_direction": "Die Kante hat sich in der aktualisierten STEP-Datei geändert. Prüfen Sie die ausgewählte Kante."
+  },
+  "he": {
+    "diagnostic.step_blend_direction": "המקצוע השתנה בקובץ STEP המעודכן. יש לבדוק את המקצוע שנבחר."
+  },
+  "ja": {
+    "diagnostic.step_blend_direction": "更新された STEP ファイルでエッジが変わりました。選択したエッジを確認してください。"
+  },
+  "ko": {
+    "diagnostic.step_blend_direction": "업데이트된 STEP 파일에서 모서리가 바뀌었습니다. 선택한 모서리를 확인하세요."
+  },
+  "vi": {
+    "diagnostic.step_blend_direction": "Cạnh đã thay đổi trong tệp STEP được cập nhật. Hãy kiểm tra cạnh đã chọn."
+  },
+  "zh": {
+    "diagnostic.step_blend_direction": "更新后的 STEP 文件中，边已改变。请检查所选的边。"
+  }
+}

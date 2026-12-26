@@ -6023,6 +6023,10 @@ fn apply_evaluated_link(
     {
         let old = super::file::import::OldStep { tree: components.clone(), names: old_names.clone(), skip: skip.clone() };
         ctx.step_queue.push(StepSync { slot, comp, feature: link.feature, old, import, selected: body_index.is_some() });
+        if let Some(state) = &before {
+            let (doc, model) = ctx.s.doc_mut_with_model();
+            doc.remember_step_corners(link.feature, model, state);
+        }
     }
     let built = built_link_bodies(ctx.s, link.feature);
     let import = ctx.kept_imports.last().cloned();

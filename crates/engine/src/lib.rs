@@ -3791,12 +3791,17 @@ impl Session {
 
     /// Mutable document (copy-on-write).
     pub fn doc_mut(&mut self) -> &mut Document {
+        self.doc_mut_with_model().0
+    }
+
+    /// Edit the document using the model as it was before the edit.
+    pub(crate) fn doc_mut_with_model(&mut self) -> (&mut Document, &Model) {
         self.forget_document_caches();
         #[cfg(test)]
         if Arc::strong_count(&self.doc) > 1 {
             tests::doc_copies::record();
         }
-        Arc::make_mut(&mut self.doc)
+        (Arc::make_mut(&mut self.doc), &self.model)
     }
 
     /// Make `doc` the design, as `*doc_mut() = doc` does, without first copying a shared
@@ -5425,6 +5430,7 @@ impl Session {
         let mut pins: Vec<(u64, Vec<String>)> = Vec::new();
         let mut by_place: Vec<(u64, bool)> = Vec::new();
         let mut kept_pins: Vec<(u64, Vec<String>)> = Vec::new();
+        let mut step_pins = Vec::new();
         let mut piece_pins: Vec<(u64, Vec<(u64, String)>)> = Vec::new();
         let mut sheet_pins: Vec<(u64, Vec<solidcraft_doc::SheetWalls>)> = Vec::new();
         let mut reserve: Vec<String> = Vec::new();
@@ -5445,6 +5451,9 @@ impl Session {
             let made = match known.remove(&f.id).filter(|(state, _, _)| std::sync::Weak::as_ptr(state) == Arc::as_ptr(&r.state)) {
                 Some(entry) => made_bodies.entry(f.id).or_insert(entry),
                 None => made_bodies.entry(f.id).or_insert_with(|| {
+                    if let Some(refs) = self.doc.renewed_step_corners(&self.model, f) {
+                        step_pins.push((f.id, refs));
+                    }
                     let (kept, made): (Vec<&solidcraft_doc::ModelBody>, Vec<_>) =
                         r.state.bodies.iter().filter(|b| b.feature == f.id).partition(|b| b.kept_removed);
                     let names = |bodies: Vec<&solidcraft_doc::ModelBody>| bodies.into_iter().map(|b| b.name.clone()).collect();
@@ -5565,7 +5574,14 @@ impl Session {
             }
         }
         self.made_bodies = made_bodies;
-        if pins.is_empty() && by_place.is_empty() && kept_pins.is_empty() && piece_pins.is_empty() && sheet_pins.is_empty() && reserve.is_empty() {
+        if step_pins.is_empty()
+            && pins.is_empty()
+            && by_place.is_empty()
+            && kept_pins.is_empty()
+            && piece_pins.is_empty()
+            && sheet_pins.is_empty()
+            && reserve.is_empty()
+        {
             return;
         }
         // The fingerprints that stand: taken before the pins change the design.
@@ -5574,11 +5590,17 @@ impl Session {
             .chain(&kept_pins)
             .map(|(id, _)| *id)
             .chain(by_place.iter().map(|(id, _)| *id))
+            .chain(step_pins.iter().map(|(id, _)| *id))
             .chain(piece_pins.iter().map(|(id, _)| *id))
             .chain(sheet_pins.iter().map(|(id, _)| *id))
             .collect();
         let keep = self.model.pinned_prefix(&self.doc, &renamed);
         let doc = self.doc_mut();
+        for (id, refs) in step_pins {
+            if let Some(f) = doc.feature_mut(id) {
+                f.edge_refs = refs;
+            }
+        }
         for (id, names) in pins {
             if let Some(f) = doc.feature_mut(id) {
                 f.body_names = names;
@@ -9658,6 +9680,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         renamed_faces: _,
         pieces_never_asked: _,
         joins_saved_as_one: _,
+        step_digests: _,
         weld_touches: _,
         body_name_log: _,
         newer_file: _,

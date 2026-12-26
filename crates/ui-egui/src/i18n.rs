@@ -660,6 +660,11 @@ impl LocaleNames for Locale {
         if let Some(message) = revolve_axis_hint(self, text) {
             return message;
         }
+        // A blend can follow several changed edges. Keep each edge name and any other notes.
+        let direction = Locale::new(&ENGLISH).text("diagnostic.step_blend_direction");
+        if text.contains(direction) {
+            return text.replace(direction, self.text("diagnostic.step_blend_direction"));
+        }
         if let Some((feature, reference)) = solidcraft_engine::doc::reselect_parts(text) {
             // Where the message describes what is gone, that is shown in place of the saved name.
             let described = solidcraft_engine::doc::reselect_lost(text)
@@ -1658,6 +1663,19 @@ mod tests {
             assert_ne!(translated, message, "{language}");
             // Right-to-left text comes back in display order, so only what it holds is checked.
             assert!(translated.contains("Fillet {2}") && translated.contains("`F4:side:c1#1|F4:top`"), "{language}: {translated}");
+        }
+    }
+
+    #[test]
+    fn step_link_direction_warning_keeps_the_edge_name_and_other_notes() {
+        install();
+        let note = "The edge changed in the updated STEP file. Check the selected edge.";
+        let message = format!("`F1:face:0|F1:face:1` {note}; `F1:face:2|F1:face:3` {note}; another warning");
+        assert_eq!(Locale::for_language("en").diagnostic(&message), message);
+        for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
+            let translated = Locale::for_language(language).diagnostic(&message);
+            assert!(!translated.contains(note), "{language}");
+            assert!(translated.starts_with("`F1:face:0|F1:face:1` ") && translated.ends_with("; another warning"), "{translated}");
         }
     }
 

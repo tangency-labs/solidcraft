@@ -1804,6 +1804,637 @@ fn step_source_link_assembly_update_keeps_repeated_bodies_and_components() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+fn write_step_block(path: &std::path::Path, length: f64, stepped: bool, first_faces: [Vec3; 2]) {
+    let mut source = Session::default();
+    run(&mut source, "solid.box", json!({"length": length, "width": 51.7, "height": 24.2}));
+    if stepped {
+        // Leave a 6 mm ledge beyond the original end wall.
+        run(&mut source, "solid.box", json!({"corner": [83.4, -1, 6], "length": 15, "width": 54, "height": 20, "operation": "cut"}));
+    }
+    write_step_with_first_faces(path, &source, first_faces);
+}
+
+fn write_step_with_first_faces(path: &std::path::Path, source: &Session, first_faces: [Vec3; 2]) {
+    // STEP face numbers follow the order in CLOSED_SHELL. Choose the first two faces by
+    // points in their interiors so the test doesn't depend on the boolean's face order.
+    let state = source.world_state().unwrap();
+    let body = &state.bodies[0].body;
+    let exported = solidcraft_kernel::step_export_with_face_ids(&[body], "SolidCraft").unwrap();
+    let first = first_faces.map(|p| {
+        let face = (0..body.face_count()).find(|&f| body.point_lies_on_face(f, p, 1e-6).unwrap().is_some()).unwrap();
+        format!("#{}", exported.face_ids[0][face])
+    });
+    let (head, rest) = exported.text.split_once("CLOSED_SHELL('',(").unwrap();
+    let (faces, tail) = rest.split_once("))").unwrap();
+    let mut ids: Vec<_> = faces.split(',').collect();
+    ids.sort_by_key(|id| first.iter().position(|s| s == *id).unwrap_or(2));
+    std::fs::write(path, format!("{head}CLOSED_SHELL('',({})){tail}", ids.join(","))).unwrap();
+}
+
+const STEPPED_VOLUME: f64 = (83.4 * 24.2 + 13.7 * 6.0) * 51.7;
+const BOTTOM: Vec3 = Vec3::new(40.0, 20.0, 0.0);
+const END_WALL: Vec3 = Vec3::new(83.4, 20.0, 15.0);
+
+fn blend_step_block(path: &std::path::Path, command: &str) -> (Session, u64) {
+    write_step_block(path, 83.4, false, [BOTTOM, END_WALL]);
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path}));
+    let mut params = json!({"edges": [[83.4, 25.85, 0]]});
+    params[if command == "solid.chamfer" { "distance" } else { "radius" }] = json!(2.2);
+    let id = run(&mut s, command, params)["feature"].as_u64().unwrap();
+    (s, id)
+}
+
+fn check_missing_step_edge(command: &str, first_faces: [Vec3; 2]) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("block.step");
+    let (mut s, id) = blend_step_block(&path, command);
+    write_step_block(&path, 97.1, true, first_faces);
+    let update = run(&mut s, "component.update_links", json!({}));
+    assert!(update["warnings"].to_string().contains("reselect"), "{command}: {update}");
+    assert_step_reselect(&s, id, STEPPED_VOLUME);
+}
+
+fn assert_step_reselect(s: &Session, id: u64, unblended: f64) {
+    let result = s.model.result(id).unwrap();
+    let volume = solidcraft_kernel::measure(&s.world_state().unwrap().bodies[0].body).unwrap().volume;
+    assert!(
+        result.error.as_deref().and_then(solidcraft_doc::reselect_parts).is_some(),
+        "error {:?}, warning {:?}, volume change {}",
+        result.error,
+        result.warning,
+        volume - unblended
+    );
+    assert!((volume - unblended).abs() < 1e-5, "{volume} vs {unblended}");
+    let feature = s.doc.feature(id).unwrap();
+    assert_eq!(solidcraft_doc::lost_blend_picks(&s.doc, &s.model.state_before(id), feature).unwrap(), [0]);
+}
+
+#[test]
+fn step_link_chamfer_does_not_fill_the_new_step() {
+    check_missing_step_edge("solid.chamfer", [BOTTOM, END_WALL]);
+}
+
+#[test]
+fn step_link_fillet_does_not_fill_the_new_step() {
+    check_missing_step_edge("solid.fillet", [BOTTOM, END_WALL]);
+}
+
+fn blend_at(s: &mut Session, command: &str, point: [f64; 3]) -> u64 {
+    let mut params = json!({"edges": [point], "name": "Bl"});
+    params[if command == "solid.chamfer" { "distance" } else { "radius" }] = json!(1.5);
+    run(s, command, params)["feature"].as_u64().unwrap()
+}
+
+fn blend_volume(s: &Session) -> f64 {
+    solidcraft_kernel::measure(&s.world_state().unwrap().bodies[0].body).unwrap().volume
+}
+
+fn check_step_blend(s: &Session, id: u64, expected: f64, turned: bool) {
+    let result = s.model.result(id).unwrap();
+    assert!(result.error.is_none(), "{:?}", result.error);
+    let volume = blend_volume(s);
+    assert!((volume - expected).abs() < 1e-5, "{volume} vs {expected}");
+    assert!(solidcraft_doc::lost_blend_picks(&s.doc, &s.model.state_before(id), s.doc.feature(id).unwrap()).unwrap().is_empty());
+    if turned {
+        let warning = result.warning.as_deref().unwrap_or_default();
+        assert!(warning.contains("changed in the updated STEP file") && warning.contains("Check"), "{warning:?}");
+    } else {
+        assert!(result.warning.is_none(), "{:?}", result.warning);
+    }
+}
+
+fn write_step_tool(path: &std::path::Path, height: u32) {
+    let mut source = Session::default();
+    run(&mut source, "solid.box", json!({"corner": [10, 10, 15], "length": 20, "width": 20, "height": height, "body_name": "Part"}));
+    run(&mut source, "file.export_step", json!({"path": path}));
+}
+
+fn combine_step_tool(path: &std::path::Path, operation: &str) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": 20, "body_name": "Base", "operation": "new"}));
+    run(&mut s, "solid.combine", json!({"target": "Base", "tools": ["Part"], "operation": operation, "name": "Co"}));
+    s
+}
+
+#[test]
+fn step_link_matching_update_keeps_the_blend_when_cut_becomes_join() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("part.step");
+    write_step_tool(&path, 10);
+    let mut s = combine_step_tool(&path, "cut");
+    let id = blend_at(&mut s, "solid.chamfer", [10., 10., 17.5]);
+    let original = s.doc.feature(id).unwrap().edge_refs[0].step_source.clone().unwrap();
+
+    // Only the part above the base grows. The pocket still has a 5 mm concave edge.
+    write_step_tool(&path, 12);
+    run(&mut s, "component.update_links", json!({}));
+    let area = 1.5 * 1.5 / 2.0;
+    check_step_blend(&s, id, 30000.0 + 5.0 * area, false);
+    let renewed = s.doc.feature(id).unwrap().edge_refs[0].clone();
+    assert_ne!(renewed.step_source.as_ref().unwrap(), &original);
+    assert_eq!(renewed.step_convex, Some(false));
+
+    // Join exposes the 7 mm boss and reverses the turn on the same two faces.
+    run(&mut s, "timeline.edit", json!({"feature": "Co", "set": {"operation": "join"}}));
+    check_step_blend(&s, id, 32000.0 + 20.0 * 20.0 * 7.0 - 7.0 * area, false);
+    let joined = &s.doc.feature(id).unwrap().edge_refs[0];
+    assert_eq!(joined.step_source, renewed.step_source);
+    assert_eq!(joined.step_convex, Some(true));
+}
+
+#[test]
+fn step_link_combine_edits_keep_both_blends_on_the_same_imported_faces() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("part.step");
+    write_step_tool(&path, 10);
+
+    // The 5 mm edge bounds a pocket on Cut and a boss on Join. The blend adds
+    // a triangle (or square less a quarter circle) to the pocket and removes it from the boss.
+    for (command, size, fraction) in [("solid.chamfer", "distance", 0.5), ("solid.fillet", "radius", 1.0 - std::f64::consts::FRAC_PI_4)] {
+        let delta = 5.0 * 1.5 * 1.5 * fraction;
+        let cut = ("cut", 17.5, 30000.0 + delta);
+        let join = ("join", 22.5, 34000.0 - delta);
+        for ((first, z, initial), (second, _, expected)) in [(cut, join), (join, cut)] {
+            let mut s = combine_step_tool(&path, first);
+            let id = run(&mut s, command, json!({"body": "Base", "edges": [[10, 10, z]], (size): 1.5, "name": "Bl"}))["feature"].as_u64().unwrap();
+            check_step_blend(&s, id, initial, false);
+            let picked = s.doc.feature(id).unwrap().edge_refs[0].clone();
+            assert!(picked.step_source.is_some());
+            assert_eq!(picked.step_convex, Some(first == "join"));
+            run(&mut s, "timeline.edit", json!({"feature": "Co", "set": {"operation": second}}));
+            check_step_blend(&s, id, expected, false);
+            let measured = super::volume(&mut s);
+            assert!((measured - expected).abs() < 1e-5, "{command} {first} to {second}: {measured} vs {expected}");
+            let now = &s.doc.feature(id).unwrap().edge_refs[0];
+            assert_eq!(now.step_source, picked.step_source);
+            assert_eq!(now.step_convex, Some(second == "join"));
+            run(&mut s, "timeline.edit", json!({"feature": "Co", "set": {"operation": first}}));
+            check_step_blend(&s, id, initial, false);
+        }
+    }
+}
+
+#[test]
+fn step_link_matching_update_renews_the_source_even_when_first_seen_on_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("block.step");
+    let design = dir.path().join("design.sc");
+    let (mut s, id) = blend_step_block(&path, "solid.chamfer");
+    let original = s.doc.feature(id).unwrap().edge_refs[0].clone();
+    run(&mut s, "file.save", json!({"path": design, "linked_bodies": false}));
+    write_step_block(&path, 84.4, false, [BOTTOM, Vec3::new(84.4, 20.0, 15.0)]);
+    run(&mut s, "component.update_links", json!({}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": design}));
+    for session in [&s, &opened] {
+        check_step_blend(session, id, (84.4 * 24.2 - 2.2 * 2.2 / 2.0) * 51.7, false);
+        let renewed = &session.doc.feature(id).unwrap().edge_refs[0];
+        assert_eq!(renewed.step_convex, original.step_convex);
+        assert!(renewed.step_source.is_some());
+        assert_ne!(renewed.step_source, original.step_source);
+        assert_eq!(renewed.step_source, s.doc.feature(id).unwrap().edge_refs[0].step_source);
+    }
+}
+
+#[test]
+fn step_link_pick_saved_with_only_a_turn_must_match_before_learning_the_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("block.step");
+    let design = dir.path().join("design.sc");
+    let (mut s, id) = blend_step_block(&path, "solid.chamfer");
+    let original = s.doc_mut().feature_mut(id).unwrap().edge_refs[0].step_source.take().unwrap();
+    run(&mut s, "file.save", json!({"path": design, "linked_bodies": false}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": design}));
+    assert_eq!(opened.doc.feature(id).unwrap().edge_refs[0].step_source.as_ref(), Some(&original));
+
+    write_step_block(&path, 97.1, true, [BOTTOM, END_WALL]);
+    let mut changed = Session::default();
+    run(&mut changed, "doc.open", json!({"path": design}));
+    assert_step_reselect(&changed, id, STEPPED_VOLUME);
+    assert!(changed.doc.feature(id).unwrap().edge_refs[0].step_source.is_none());
+}
+
+#[test]
+fn step_link_reused_face_numbers_do_not_identify_a_different_corner() {
+    // A concave foot cannot be the picked outside corner.
+    check_missing_step_edge("solid.chamfer", [Vec3::new(90.0, 20.0, 6.0), END_WALL]);
+
+    // The two numbers can also meet at an upright outside corner. Follow it with a
+    // warning. The round removes a square less a quarter circle along the 6 mm ledge.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("block.step");
+    let (mut s, id) = blend_step_block(&path, "solid.fillet");
+    write_step_block(&path, 97.1, true, [Vec3::new(90.0, 0.0, 3.0), Vec3::new(97.1, 20.0, 3.0)]);
+    run(&mut s, "component.update_links", json!({}));
+    check_step_blend(&s, id, STEPPED_VOLUME - 6.0 * 2.2 * 2.2 * (1.0 - std::f64::consts::FRAC_PI_4), true);
+}
+
+fn blend_box() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 20, "body_name": "Part"}));
+    s
+}
+
+fn check_step_toolbox_edit(command: &str, fraction: f64) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("part.step");
+    run(&mut blend_box(), "file.export_step", json!({"path": path}));
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"name": "ToolBox", "body_name": "Tool", "corner": [50, -5, 10], "length": 20, "width": 50, "height": 20, "operation": "new"}),
+    );
+    run(&mut s, "solid.combine", json!({"target": "Part", "tools": ["Tool"], "operation": "cut"}));
+    let id = blend_at(&mut s, command, [50., 20., 20.]);
+    assert_eq!(s.doc.feature(id).unwrap().edge_refs[0].step_convex, Some(true));
+    // Both cuts remove 10 × 40 × 10. The blend first removes material along
+    // the 40 mm top edge, then adds it at the inside corner of the slot.
+    let delta = 40.0 * 1.5 * 1.5 * fraction;
+    check_step_blend(&s, id, 44000.0 - delta, false);
+    run(&mut s, "timeline.edit", json!({"feature": "ToolBox", "set": {"corner": [50, -5, 5], "height": 10}}));
+    let result = s.model.result(id).unwrap();
+    assert!(result.error.is_none(), "{:?}", result.error);
+    assert!(result.warning.as_deref().is_some_and(|w| w.contains("took its place")), "{:?}", result.warning);
+    let volume = blend_volume(&s);
+    assert!((volume - (44000.0 + delta)).abs() < 1e-5, "{volume}");
+    let before = s.model.state_before(id);
+    let blend = s.doc.feature(id).unwrap();
+    assert!(solidcraft_doc::lost_blend_picks(&s.doc, &before, blend).unwrap().is_empty());
+
+    // Even a matching turn cannot justify leaving the pick on an unknown or different revision.
+    let mut other = blend.clone();
+    other.edge_refs[0].step_convex = Some(false);
+    for source in [None, Some("different".into())] {
+        other.edge_refs[0].step_source = source;
+        assert_eq!(solidcraft_doc::lost_blend_picks(&s.doc, &before, &other).unwrap(), [0]);
+    }
+}
+
+#[test]
+fn step_link_toolbox_edit_follows_the_replacement_chamfer_edge() {
+    check_step_toolbox_edit("solid.chamfer", 0.5);
+}
+
+#[test]
+fn step_link_toolbox_edit_follows_the_replacement_fillet_edge() {
+    check_step_toolbox_edit("solid.fillet", 1.0 - std::f64::consts::FRAC_PI_4);
+}
+
+#[test]
+fn step_link_draft_edit_keeps_both_blends_without_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("part.step");
+    run(&mut blend_box(), "file.export_step", json!({"path": path}));
+    for command in ["solid.chamfer", "solid.fillet"] {
+        let draft = |s: &mut Session, angle: &str| {
+            run(s, "solid.draft", json!({"faces": [[60, 20, 10]], "angle": angle, "neutral": "XY", "name": "Dr"}));
+        };
+        let mut direct = blend_box();
+        draft(&mut direct, "5 deg");
+        // At mid-height the wall is at x = 60 - 10 tan(5°).
+        blend_at(&mut direct, command, [59.125113365, 0., 10.]);
+        let expected = blend_volume(&direct);
+        if command == "solid.chamfer" {
+            assert!((expected - 47277.5047).abs() < 0.00005, "{expected}");
+        }
+
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": path}));
+        draft(&mut s, "3 deg");
+        let id = blend_at(&mut s, command, [59.4759222, 0., 10.]);
+        run(&mut s, "timeline.edit", json!({"feature": "Dr", "set": {"angle": "5 deg"}}));
+        check_step_blend(&s, id, expected, false);
+    }
+}
+
+#[test]
+fn step_link_slanted_end_follows_both_blends() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("slant.step");
+    let slant = |end: f64| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, 0], [end, 40], [0, 40]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 20}));
+        write_step_with_first_faces(&path, &s, [Vec3::new(20., 20., 20.), Vec3::new((60. + end) / 2., 20., 10.)]);
+        s
+    };
+    for command in ["solid.chamfer", "solid.fillet"] {
+        slant(40.);
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": path}));
+        let id = blend_at(&mut s, command, [50., 20., 20.]);
+        let mut direct = slant(50.);
+        blend_at(&mut direct, command, [55., 20., 20.]);
+        run(&mut s, "component.update_links", json!({}));
+        check_step_blend(&s, id, blend_volume(&direct), true);
+    }
+}
+
+#[test]
+fn step_link_rotated_box_warns_and_keeps_both_blends() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("part.step");
+    for command in ["solid.chamfer", "solid.fillet"] {
+        for angle in ["10 deg", "90 deg"] {
+            let mut source = blend_box();
+            run(&mut source, "file.export_step", json!({"path": path}));
+            let mut s = Session::default();
+            run(&mut s, "file.insert_step", json!({"path": path}));
+            let id = blend_at(&mut s, command, [60., 20., 0.]);
+            let expected = blend_volume(&s);
+            run(&mut source, "solid.move", json!({"bodies": ["Part"], "axis": [0, 0, 1], "angle": angle}));
+            run(&mut source, "file.export_step", json!({"path": path}));
+            run(&mut s, "component.update_links", json!({}));
+            check_step_blend(&s, id, expected, true);
+
+            // A rebuild keeps the warning. Restoring the source clears it.
+            let mut rebuilt = solidcraft_doc::Model::new();
+            rebuilt.evaluate(&solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            assert_eq!(rebuilt.result(id).unwrap().warning, s.model.result(id).unwrap().warning);
+            run(&mut blend_box(), "file.export_step", json!({"path": path}));
+            run(&mut s, "component.update_links", json!({}));
+            check_step_blend(&s, id, expected, false);
+        }
+    }
+}
+
+#[test]
+fn step_link_bowed_and_flat_end_wall_follow_both_blends() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("end_wall.step");
+    let make_part = |bowed: bool| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 80, "width": 40, "height": 20, "body_name": "A"}));
+        if bowed {
+            run(
+                &mut s,
+                "solid.cylinder",
+                json!({"base": [-40, 20, -5], "axis": [0, 0, 1], "radius": 100, "height": 30, "operation": "intersect", "targets": ["A"]}),
+            );
+        } else {
+            run(
+                &mut s,
+                "solid.box",
+                json!({"corner": [-150, -150, -5], "length": 210, "width": 400, "height": 30, "operation": "intersect", "targets": ["A"]}),
+            );
+        }
+        write_step_with_first_faces(&path, &s, [Vec3::new(30., 20., 20.), Vec3::new(60., 20., 10.)]);
+        s
+    };
+    for command in ["solid.chamfer", "solid.fillet"] {
+        let mut direct_flat = make_part(false);
+        blend_at(&mut direct_flat, command, [60., 20., 20.]);
+        let flat_vol = blend_volume(&direct_flat);
+
+        let mut direct_bowed = make_part(true);
+        blend_at(&mut direct_bowed, command, [60., 20., 20.]);
+        let bowed_vol = blend_volume(&direct_bowed);
+
+        if command == "solid.chamfer" {
+            assert!((flat_vol - 47955.0).abs() < 1e-3, "{flat_vol}");
+            assert!((bowed_vol - 47418.1114).abs() < 1e-3, "{bowed_vol}");
+        }
+
+        for start_bowed in [true, false] {
+            let (first_vol, second_vol) = if start_bowed { (bowed_vol, flat_vol) } else { (flat_vol, bowed_vol) };
+            make_part(start_bowed);
+            let mut s = Session::default();
+            run(&mut s, "file.insert_step", json!({"path": path}));
+            let id = blend_at(&mut s, command, [60., 20., 20.]);
+            check_step_blend(&s, id, first_vol, false);
+
+            // Switch between bowed and flat: keep the blend with a warning.
+            make_part(!start_bowed);
+            run(&mut s, "component.update_links", json!({}));
+            check_step_blend(&s, id, second_vol, true);
+
+            // Restoring the original shape clears the warning.
+            make_part(start_bowed);
+            run(&mut s, "component.update_links", json!({}));
+            check_step_blend(&s, id, first_vol, false);
+        }
+    }
+}
+
+#[test]
+fn step_link_reopen_without_embedded_bodies_checks_the_picked_corner() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("block.step");
+    let design = dir.path().join("design.sc");
+    let (mut s, id) = blend_step_block(&path, "solid.chamfer");
+    run(&mut s, "file.save", json!({"path": design, "linked_bodies": false}));
+    write_step_block(&path, 97.1, true, [BOTTOM, END_WALL]);
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": design}));
+    assert_step_reselect(&opened, id, STEPPED_VOLUME);
+}
+
+#[test]
+fn step_link_joined_chamfer_remembers_both_at_pick_and_on_first_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("block.step");
+    write_step_block(&path, 83.4, false, [BOTTOM, END_WALL]);
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path}));
+    let tool = s.model.state().bodies[0].name.clone();
+    // The joined bottom takes Base's name. Only the end wall still names the import.
+    run(&mut s, "solid.box", json!({"body_name": "Base", "corner": [-100, 0, 0], "length": 100, "width": 51.7, "height": 10}));
+    run(&mut s, "solid.combine", json!({"target": "Base", "tools": [tool], "operation": "join"}));
+    let id = run(&mut s, "solid.chamfer", json!({"body": "Base", "edges": [[83.4, 25.85, 0]], "distance": 2.2}))["feature"].as_u64().unwrap();
+    let chamfer = s.doc.feature(id).unwrap();
+    assert!(chamfer.edge_names[0].contains(":face:1") && chamfer.edge_names[0].contains(":-z"), "{:?}", chamfer.edge_names);
+    assert_eq!(chamfer.edge_refs[0].step_convex, Some(true));
+
+    // A release without this field has to learn it from the joined body before the update.
+    s.doc_mut().feature_mut(id).unwrap().edge_refs[0].step_convex = None;
+    write_step_block(&path, 97.1, true, [BOTTOM, END_WALL]);
+    run(&mut s, "component.update_links", json!({}));
+    assert_eq!(s.doc.feature(id).unwrap().edge_refs[0].step_convex, Some(true));
+    assert_step_reselect(&s, id, STEPPED_VOLUME + 100.0 * 51.7 * 10.0);
+}
+
+#[test]
+fn step_link_edited_rim_does_not_fillet_a_concave_shoulder() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shaft.step");
+    let mut shaft = Session::default();
+    run(&mut shaft, "solid.cylinder", json!({"radius": 20, "height": 24}));
+    let wall = Vec3::new(0., 20., 15.);
+    write_step_with_first_faces(&path, &shaft, [Vec3::ZERO, wall]);
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path}));
+    let id = run(&mut s, "solid.fillet", json!({"edges": [[0, 20, 24]], "radius": 2}))["feature"].as_u64().unwrap();
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"edges": [[0, 20, 0]]}}));
+    let rim = &s.doc.feature(id).unwrap().edge_refs[0];
+    assert_eq!(rim.dir, Vec3::ZERO);
+    assert_eq!(rim.step_convex, Some(true));
+
+    // Exercise the first update of a rim saved before the turn was recorded.
+    s.doc_mut().feature_mut(id).unwrap().edge_refs[0].step_convex = None;
+    // Reuse the numbers of the bottom and barrel for the shoulder and barrel.
+    run(&mut shaft, "solid.cylinder", json!({"radius": 30, "height": 6, "operation": "join"}));
+    write_step_with_first_faces(&path, &shaft, [Vec3::new(0., 25., 6.), wall]);
+    run(&mut s, "component.update_links", json!({}));
+    assert_step_reselect(&s, id, std::f64::consts::PI * (30.0 * 30.0 * 6.0 + 20.0 * 20.0 * 18.0));
+}
+
+#[test]
+fn step_link_reopening_keeps_the_saved_corner_decision() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("block.step");
+    let (mut s, id) = blend_step_block(&path, "solid.chamfer");
+    write_step_block(&path, 97.1, true, [BOTTOM, END_WALL]);
+    run(&mut s, "component.update_links", json!({}));
+    let mut rebuilt = solidcraft_doc::Model::new();
+    rebuilt.evaluate(&solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!(rebuilt.result(id).unwrap().error.as_deref().and_then(solidcraft_doc::reselect_parts).is_some());
+}
+
+#[test]
+fn step_link_release_101_reopens_the_saved_chamfer_with_its_warning() {
+    // SolidCraft 0.72.0 (e7ad9f3f0f) saved this after Update Links had already
+    // chamfered the step foot. The STEP link is relative here. Open the JSON
+    // without a model cache, so the old feature must actually rebuild.
+    let saved = include_str!("fixtures/step-chamfer-0.72.0.json");
+    let file: Value = serde_json::from_str(saved).unwrap();
+    assert_eq!(file["format"], "solidcraft/101");
+    assert!(file.get("format_pending").is_none());
+    assert!(file["features"][1]["edge_refs"][0].get("step_convex").is_none());
+    let dir = tempfile::tempdir().unwrap();
+    let design = dir.path().join("design.json");
+    std::fs::write(&design, saved).unwrap();
+    let mut s = Session::default();
+    let opened = run(&mut s, "doc.open", json!({"path": design}));
+    assert_eq!(opened["errors"], 0, "{opened}");
+    let result = s.model.result(4).unwrap();
+    assert!(result.error.is_none(), "{:?}", result.error);
+    assert!(result.warning.as_deref().is_some_and(|w| w.contains("took its place")), "{:?}", result.warning);
+    // The triangular fill is 2.2 × 2.2 / 2 along 51.7 mm, adding 125.114 mm³.
+    let volume = solidcraft_kernel::measure(&s.world_state().unwrap().bodies[0].body).unwrap().volume;
+    assert!((volume - STEPPED_VOLUME - 125.114).abs() < 1e-5, "{volume}");
+}
+
+#[test]
+fn step_link_blends_follow_the_end_of_a_longer_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("block.step");
+    for command in ["solid.chamfer", "solid.fillet"] {
+        let (mut s, id) = blend_step_block(&path, command);
+        write_step_block(&path, 84.4, false, [BOTTOM, Vec3::new(84.4, 20.0, 15.0)]);
+        let update = run(&mut s, "component.update_links", json!({}));
+        let result = s.model.result(id).unwrap();
+        assert!(result.error.is_none(), "{command}: {update}, {:?}", result.error);
+        let volume = solidcraft_kernel::measure(&s.world_state().unwrap().bodies[0].body).unwrap().volume;
+        let fraction = if command == "solid.chamfer" { 0.5 } else { 1.0 - std::f64::consts::FRAC_PI_4 };
+        let expected = (84.4 * 24.2 - fraction * 2.2 * 2.2) * 51.7;
+        assert!((volume - expected).abs() < 1e-5, "{command}: {volume} vs {expected}");
+    }
+}
+
+#[test]
+fn step_link_rotated_move_keeps_chamfer_on_step_and_linked_design() {
+    // Rotating an imported STEP body with an earlier solid.move changes the straight
+    // edge's world direction without changing the corner's convexity.
+    let dir = tempfile::tempdir().unwrap();
+    let step_path = dir.path().join("block.step");
+    write_step_block(&step_path, 83.4, false, [BOTTOM, Vec3::new(83.4, 20.0, 15.0)]);
+    let mut s = Session::default();
+    let inserted = run(&mut s, "file.insert_step", json!({"path": step_path}));
+    let body = inserted["bodies"][0].as_str().unwrap().to_string();
+    let mv = run(&mut s, "solid.move", json!({"bodies": [body], "axis": [0, 0, 1], "angle": "0 deg"}))["feature"].as_u64().unwrap();
+    let chamfer = run(&mut s, "solid.chamfer", json!({"edges": [[83.4, 25.85, 0.0]], "distance": 2.2}))["feature"].as_u64().unwrap();
+    assert_eq!(s.doc.feature(chamfer).unwrap().edge_refs[0].step_convex, Some(true));
+    let before = solidcraft_kernel::measure(&s.world_state().unwrap().bodies[0].body).unwrap().volume;
+    run(&mut s, "timeline.edit", json!({"feature": mv, "set": {"angle": "90 deg"}}));
+    let result = s.model.result(chamfer).unwrap();
+    assert!(result.error.is_none(), "{:?}", result.error);
+    assert!(result.warning.is_none(), "{:?}", result.warning);
+    let after = solidcraft_kernel::measure(&s.world_state().unwrap().bodies[0].body).unwrap().volume;
+    assert!((after - before).abs() < 1e-5, "{after} vs {before}");
+
+    // Changing the source length still leaves the local Move as the only rotation.
+    write_step_block(&step_path, 84.4, false, [BOTTOM, Vec3::new(84.4, 20.0, 15.0)]);
+    run(&mut s, "component.update_links", json!({}));
+    check_step_blend(&s, chamfer, after + 51.7 * 24.2, false);
+
+    // Linked .sc designs carry stable hashed link_faces and must not be tagged with
+    // step_convex; rotating them via solid.move keeps the chamfer cleanly too.
+    let mut part = Session::default();
+    run(&mut part, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 20, "operation": "new", "body_name": "Part"}));
+    let part_path = dir.path().join("part.sc");
+    run(&mut part, "file.save_as", json!({"path": part_path}));
+    let mut asm = Session::default();
+    let linked = run(&mut asm, "component.insert_design", json!({"path": part_path}));
+    let linked_body = linked["bodies"][0].as_str().unwrap().to_string();
+    let mv2 = run(&mut asm, "solid.move", json!({"bodies": [linked_body], "axis": [0, 0, 1], "angle": "0 deg"}))["feature"].as_u64().unwrap();
+    let chamfer2 = run(&mut asm, "solid.chamfer", json!({"edges": [[40.0, 15.0, 0.0]], "distance": 2.0}))["feature"].as_u64().unwrap();
+    assert_eq!(asm.doc.feature(chamfer2).unwrap().edge_refs[0].step_convex, None);
+    let before2 = solidcraft_kernel::measure(&asm.world_state().unwrap().bodies[0].body).unwrap().volume;
+    run(&mut asm, "timeline.edit", json!({"feature": mv2, "set": {"angle": "90 deg"}}));
+    let result2 = asm.model.result(chamfer2).unwrap();
+    assert!(result2.error.is_none(), "{:?}", result2.error);
+    assert!(result2.warning.is_none(), "{:?}", result2.warning);
+    let after2 = solidcraft_kernel::measure(&asm.world_state().unwrap().bodies[0].body).unwrap().volume;
+    assert!((after2 - before2).abs() < 1e-5, "{after2} vs {before2}");
+}
+
+#[test]
+fn step_link_non_uniform_scale_and_join_reorder_keep_named_step_chamfer() {
+    // Non-uniform solid.scale turns a diagonal straight STEP edge's direction without changing
+    // its named faces or convexity; downstream chamfer must keep rebinding cleanly.
+    let dir = tempfile::tempdir().unwrap();
+    let mut src = Session::default();
+    run(&mut src, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut src, "sketch.line", json!({"points": [[0, 0], [20, 0], [0, 20]], "closed": true}));
+    run(&mut src, "sketch.finish", json!({}));
+    run(&mut src, "solid.extrude", json!({"sketch": "S", "distance": 10, "operation": "new", "body_name": "Wedge"}));
+    let wedge_step = dir.path().join("wedge.step");
+    run(&mut src, "file.export_step", json!({"path": wedge_step}));
+
+    let mut s = Session::default();
+    let inserted = run(&mut s, "file.insert_step", json!({"path": wedge_step}));
+    let body = inserted["bodies"][0].as_str().unwrap().to_string();
+    let sc = run(&mut s, "solid.scale", json!({"bodies": [body], "factors": [1.0, 1.0, 1.0]}))["feature"].as_u64().unwrap();
+    let chamfer = run(&mut s, "solid.chamfer", json!({"edges": [[10.0, 10.0, 10.0]], "distance": 1.0}))["feature"].as_u64().unwrap();
+    assert_eq!(s.doc.feature(chamfer).unwrap().edge_refs[0].step_convex, Some(true));
+    run(&mut s, "timeline.edit", json!({"feature": sc, "set": {"factors": [2.0, 1.0, 1.0]}}));
+    let res = s.model.result(chamfer).unwrap();
+    assert!(res.error.is_none(), "{:?}", res.error);
+    assert!(res.warning.is_none(), "{:?}", res.warning);
+
+    // Moving a chamfer before a Join on an imported L-prism after an upstream Move shifted the
+    // saved pick point onto the concave corner must capture step_convex from the retained name.
+    let mut lsrc = Session::default();
+    let xz_plus_y = json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+    run(&mut lsrc, "sketch.create", json!({"plane": xz_plus_y, "name": "L"}));
+    run(&mut lsrc, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 10], [10, 10], [10, 20], [0, 20]], "closed": true}));
+    run(&mut lsrc, "sketch.finish", json!({}));
+    run(&mut lsrc, "solid.extrude", json!({"sketch": "L", "distance": -10, "operation": "new", "body_name": "LPrism"}));
+    let l_step = dir.path().join("lprism.step");
+    run(&mut lsrc, "file.export_step", json!({"path": l_step}));
+
+    let mut s2 = Session::default();
+    let ins2 = run(&mut s2, "file.insert_step", json!({"path": l_step}));
+    let lb = ins2["bodies"][0].as_str().unwrap().to_string();
+    let mv = run(&mut s2, "solid.move", json!({"bodies": [&lb], "translate": [0, 0, 0]}))["feature"].as_u64().unwrap();
+    run(&mut s2, "solid.box", json!({"corner": [-10, -2, -5], "length": 60, "width": 14, "height": 5, "operation": "new", "body_name": "Base"}));
+    let join = run(&mut s2, "solid.combine", json!({"target": "Base", "tools": [&lb], "operation": "join"}))["feature"].as_u64().unwrap();
+    let ch2 = run(&mut s2, "solid.chamfer", json!({"body": "Base", "edges": [[20.0, 5.0, 10.0]], "distance": 1.0}))["feature"].as_u64().unwrap();
+    assert_eq!(s2.doc.feature(ch2).unwrap().edge_refs[0].step_convex, Some(true));
+    run(&mut s2, "timeline.edit", json!({"feature": mv, "set": {"translate": [10, 0, 0]}}));
+    run(&mut s2, "timeline.reorder", json!({"feature": ch2, "before": join}));
+    let res2 = s2.model.result(ch2).unwrap();
+    assert!(res2.error.is_none(), "{:?}", res2.error);
+    assert_eq!(s2.doc.feature(ch2).unwrap().edge_refs[0].step_convex, Some(true));
+}
+
 #[test]
 fn step_source_link_update_rebuilds_downstream_features() {
     let dir = temp_dir("link-downstream");

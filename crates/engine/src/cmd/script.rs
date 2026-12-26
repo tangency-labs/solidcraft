@@ -374,14 +374,11 @@ fn capture_pick_names(s: &mut Session, step_raw: &Map<String, Value>, f: &mut Fe
     if has_edge_picks {
         match &f.kind {
             FeatureKind::Fillet { edges, body, .. } | FeatureKind::Chamfer { edges, body, .. } | FeatureKind::Dogbone { edges, body, .. } => {
-                if need_edge_refs {
-                    let refs = solidcraft_doc::edge_refs(&st, body, &solidcraft_doc::plain(edges));
-                    if !refs.is_empty() {
+                if need_edge_names {
+                    let (refs, names) = s.doc.blend_references(&st, body, &solidcraft_doc::plain(edges));
+                    if need_edge_refs {
                         f.edge_refs = refs;
                     }
-                }
-                if need_edge_names {
-                    let names = solidcraft_doc::edge_names_for(&st, body, &solidcraft_doc::plain(edges));
                     if names.iter().any(|n| !n.is_empty()) {
                         f.edge_names = names;
                     }
@@ -661,7 +658,7 @@ script_fields! {
     other: [
         // File, load, naming and allocation state.
         load_warnings, faces_renumbered, pieces_named_before, rounds_named_before, renamed_faces, pieces_never_asked, kept_faces, joins_saved_as_one, body_name_log,
-        newer_file, container_generator, weld_touches, kernel, next_id, reserved_body_names, first_box_picks, deleted_feature_names,
+        newer_file, container_generator, step_digests, weld_touches, kernel, next_id, reserved_body_names, first_box_picks, deleted_feature_names,
         next_component_color_index, linked_bodies_left_out, plugin_data_omissions,
         // Additional weld and review records.
         weld_bodies, weld_sequence, markup_images,

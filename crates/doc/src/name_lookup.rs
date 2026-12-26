@@ -1920,6 +1920,41 @@ fn renamed_edge(b: &ModelBody, faces: &Names, wanted: &str, near: Vec3) -> Optio
     (bounds_face && !replaced).then_some(edge)
 }
 
+/// The turn of a sharp STEP edge using an already-built body query.
+pub(crate) fn corner_convex_with(query: &solidcraft_kernel::query::Query<'_>, b: &ModelBody, edge: usize) -> Option<bool> {
+    query.sharp_edge_side(edge, cad_geom::affine::PARALLEL_ANGLE, b.body.tolerance())
+}
+
+/// The turn of a sharp STEP edge, read from the exact faces and their uses.
+pub(crate) fn corner_convex(b: &ModelBody, edge: usize) -> Option<bool> {
+    corner_convex_with(&solidcraft_kernel::query::Query::of(&b.body), b, edge)
+}
+
+/// STEP face numbers can be reused even for a different pair of faces that meet.
+/// Only compare turns across source revisions. Within the same file a Combine edit
+/// can legitimately turn the same named corner inside out. A turn saved without a
+/// revision still needs verification before we can trust it on this file.
+fn step_turn_to_check(reference: &crate::EdgeRef, source: Option<&str>) -> Option<bool> {
+    reference.step_convex.filter(|_| source.is_none() || source != reference.step_source.as_deref())
+}
+
+pub(crate) fn same_step_corner_with<'a>(
+    query: &std::cell::OnceCell<solidcraft_kernel::query::Query<'a>>,
+    b: &'a ModelBody,
+    edge: usize,
+    reference: &crate::EdgeRef,
+    source: Option<&str>,
+) -> bool {
+    step_turn_to_check(reference, source)
+        .is_none_or(|convex| corner_convex_with(query.get_or_init(|| solidcraft_kernel::query::Query::of(&b.body)), b, edge) == Some(convex))
+}
+
+/// Single-edge convenience wrapper around [`same_step_corner_with`].
+#[cfg(test)]
+pub(crate) fn same_step_corner(b: &ModelBody, edge: usize, reference: &crate::EdgeRef) -> bool {
+    same_step_corner_with(&std::cell::OnceCell::new(), b, edge, reference, None)
+}
+
 /// The edge that took the place of a stored edge name's edge once that edge is gone although
 /// both its faces are still there: an upstream edit moved a cut so that one of them no longer
 /// meets the other (a window in a wall moved up off the floor it used to open onto: its corner
@@ -1933,7 +1968,8 @@ fn renamed_edge(b: &ModelBody, faces: &Names, wanted: &str, near: Vec3) -> Optio
 /// (that is [`renamed_edge`]'s), two faces that still meet somewhere (a split edge's pieces), or an
 /// edge another feature covered: never an edge against another feature's face. Never a seam where
 /// a round meets a wall tangent (#775). The caller says the name moved.
-pub fn successor_edge(b: &ModelBody, name: &str, near: Vec3, dir: Vec3, taken: &[usize]) -> Option<EdgeHit> {
+pub fn successor_edge(b: &ModelBody, name: &str, near: Vec3, reference: &crate::EdgeRef, source: Option<&str>, taken: &[usize]) -> Option<EdgeHit> {
+    let dir = reference.dir;
     // A curved edge's `dir` is zero, which is parallel to nothing, not even itself.
     let parallel = |a: Vec3, b: Vec3| cad_geom::affine::directions_parallel(a.into(), b.into(), 1e-3);
     if !parallel(dir, dir) || legacy_name(name).is_some() || b.body.is_mesh() || !near.is_finite() {
@@ -1995,6 +2031,13 @@ pub fn successor_edge(b: &ModelBody, name: &str, near: Vec3, dir: Vec3, taken: &
         }
     }
     let (_, i) = best?;
+    // Across STEP revisions the same Import can make entirely different faces.
+    // Only follow a renumbered crease at the original pick with the same turn.
+    if let Some(convex) = step_turn_to_check(reference, source)
+        && (exact_edge_through(b, near) != Some(i) || corner_convex(b, i) != Some(convex))
+    {
+        return None;
+    }
     let point = solidcraft_kernel::edge_middle(&b.body, i).ok().flatten()?;
     Some(EdgeHit { edge: i, point, verified: false, on_point: false })
 }
@@ -5633,8 +5676,7 @@ mod tests {
         assert!(Arc::ptr_eq(&edge_name_index(&retied_body), &ridx));
     }
 
-    #[test]
-    fn a_whole_edge_recovers_every_piece_of_an_open_chain() {
+    fn open_chain() -> ModelBody {
         // Synthetic face names isolate the lookup rule: the top meets two adjacent side
         // faces named alike, giving two connected edges and two free ends.
         let solid = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 6., 4.)).unwrap();
@@ -5652,6 +5694,84 @@ mod tests {
             };
         }
         body.names = NameCell::known(Arc::new(names));
+        body
+    }
+
+    #[test]
+    fn a_split_step_blend_requires_every_piece_to_match_the_saved_corner() {
+        let body = open_chain();
+        let name = "F1:top|F2:side";
+        let pick = Vec3::new(62., 0., 10.);
+        let pieces = recover_split_edge(&body, name, pick).unwrap();
+        let mut doc = crate::Document::default();
+        let import = FeatureKind::Import {
+            file: "chain.step".into(),
+            step: "updated".into(),
+            components: Vec::new(),
+            skip: Vec::new(),
+            records: None,
+            body_index: None,
+        };
+        assert_eq!(doc.add_feature(import, None).unwrap(), 1);
+        let edges = vec![crate::Position(pick)];
+        let chamfer = FeatureKind::Chamfer {
+            edges: edges.clone(),
+            distance: "1".into(),
+            distance2: None,
+            angle: None,
+            flip: false,
+            body: None,
+            tangent_chain: false,
+            measure: crate::ChamferMeasure::NEW,
+            corner: crate::ChamferCorner::Mitre,
+            overflow: crate::FilletOverflow::NEW_CHAMFER,
+        };
+        let id = doc.add_feature(chamfer, None).unwrap();
+        let f = doc.feature_mut(id).unwrap();
+        f.edge_names = vec![name.into()];
+        let dir = solidcraft_kernel::datum::edge_line(&body.body, pieces[0].edge).unwrap().1;
+        f.edge_refs = vec![crate::EdgeRef { dir, min: Vec3::ZERO, max: pick, step_convex: None, step_source: None, step_original_dir: None }];
+        let resolve =
+            |doc: &crate::Document| crate::eval::blend_edges_on(doc, &body, doc.feature(id).unwrap(), &edges, &[0], false, true, true).unwrap();
+        assert_eq!(resolve(&doc).points.len(), 2);
+        // Both pieces still turn outward, even though the second runs at right angles.
+        let reference = &mut doc.feature_mut(id).unwrap().edge_refs[0];
+        reference.step_convex = Some(true);
+        reference.step_source = Some(crate::config::payload_digest("original"));
+        assert!(pieces.iter().all(|hit| same_step_corner(&body, hit.edge, reference)));
+        assert_eq!(resolve(&doc).points.len(), 2);
+        let mut state = crate::ModelState::default();
+        state.bodies.push(body.clone());
+        let model = crate::Model::showing(&doc, Arc::new(state));
+        let renewed = doc.renewed_step_corners(&model, doc.feature(id).unwrap()).unwrap();
+        assert_eq!(renewed[0].step_source, Some(crate::config::payload_digest("updated")));
+        doc.feature_mut(id).unwrap().edge_refs[0].step_convex = Some(false);
+        assert_eq!(resolve(&doc).lost, [0]);
+        assert!(doc.renewed_step_corners(&model, doc.feature(id).unwrap()).is_none());
+    }
+
+    #[test]
+    fn a_curved_step_pick_accepts_a_straight_edge_of_the_same_turn() {
+        let body = open_chain();
+        let edge = recover_split_edge(&body, "F1:top|F2:side", Vec3::new(10., 3., 4.)).unwrap()[0].edge;
+        let rim = crate::EdgeRef {
+            dir: Vec3::ZERO,
+            min: Vec3::ZERO,
+            max: Vec3::new(10., 6., 4.),
+            step_convex: Some(true),
+            step_source: None,
+            step_original_dir: None,
+        };
+        assert_eq!(corner_convex(&body, edge), Some(true));
+        assert!(same_step_corner(&body, edge, &rim));
+        let opposite = crate::EdgeRef { step_convex: Some(false), ..rim };
+        assert!(!same_step_corner(&body, edge, &opposite));
+    }
+
+    #[test]
+    fn a_whole_edge_recovers_every_piece_of_an_open_chain() {
+        let mut body = open_chain();
+        let faces = body.body.faces(0.01).unwrap();
         let name = "F1:top|F2:side";
         // The corner lies on both pieces, the interior pick on one, and the old pick
         // on neither after an edit moves the chain. Each still names the complete chain.

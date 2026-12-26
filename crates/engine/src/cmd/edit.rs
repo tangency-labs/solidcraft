@@ -2941,8 +2941,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         }
         s.flush_deferred_edits();
         let before = s.model.state_before(id);
-        nf.edge_refs = solidcraft_doc::edge_refs(&before, body, &solidcraft_doc::plain(a));
-        nf.edge_names = solidcraft_doc::edge_names_for(&before, body, &solidcraft_doc::plain(a));
+        (nf.edge_refs, nf.edge_names) = s.doc.blend_references(&before, body, &solidcraft_doc::plain(a));
     }
     // New edges for a path along a body's edges (or edges re-sent at the same coordinates): the names
     // of the edges there now, so the path follows them when an earlier feature moves them (#35212).
@@ -4595,7 +4594,7 @@ fn blend_across_join(old: &Document, next: &mut Document, after: &solidcraft_doc
         }
     }
     *body = Some(found?);
-    f.edge_refs = solidcraft_doc::edge_refs(&state, body, &solidcraft_doc::plain(edges));
+    f.edge_refs = old.blend_references_named(&state, body, &f.edge_names, &solidcraft_doc::plain(edges));
     Some(())
 }
 

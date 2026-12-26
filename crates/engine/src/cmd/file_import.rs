@@ -1113,10 +1113,7 @@ pub(crate) fn add_design_in(s: &mut Session, design: &solidcraft_io::NativeDesig
             FeatureKind::Fillet { edges, body, .. } | FeatureKind::Chamfer { edges, body, .. } => {
                 s.refresh();
                 let st = s.model.state();
-                (
-                    solidcraft_doc::edge_refs(&st, body, &solidcraft_doc::plain(edges)),
-                    solidcraft_doc::edge_names_for(&st, body, &solidcraft_doc::plain(edges)),
-                )
+                s.doc.blend_references(&st, body, &solidcraft_doc::plain(edges))
             }
             _ => (Vec::new(), Vec::new()),
         };
