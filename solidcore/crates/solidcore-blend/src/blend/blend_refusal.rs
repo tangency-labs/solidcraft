@@ -254,12 +254,13 @@ pub fn tangent_chain(
 }
 
 /// Whether `vertex` only joins the blended edges `e` and `f`: `e` runs on into `f` there as
-/// [`tangent_chain`] takes the next edge, and every other edge there is smooth, with no blend
-/// edge use. A blend of the two passes such a vertex without a corner. `false` where a sharp
-/// edge ends there too, and for one edge given twice (a closed edge's vertex).
+/// [`tangent_chain`] takes the next edge, and every other edge there is smooth all along
+/// ([`NotBlendable::Smooth`]). A blend of the two passes such a vertex without a corner. `false`
+/// where a sharp, an open or a partly tangent edge ends there too, and for one edge given twice
+/// (a closed edge's vertex).
 ///
 /// # Errors
-/// Those of [`edge::blend_edgeuse`] and [`continuing_edges`].
+/// Those of [`edge::blend_edgeuse_or_why`] and [`continuing_edges`].
 pub fn only_joins(
     k: &Kernel,
     b: &mut Brep,
@@ -271,7 +272,13 @@ pub fn only_joins(
         return Ok(false);
     }
     for x in vertex::edges(b, vertex, None)? {
-        if x != e && x != f && edge::blend_edgeuse(k, b, x)?.is_some() {
+        if x != e
+            && x != f
+            && !matches!(
+                edge::blend_edgeuse_or_why(k, b, x)?,
+                Err(NotBlendable::Smooth)
+            )
+        {
             return Ok(false);
         }
     }
