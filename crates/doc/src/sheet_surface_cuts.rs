@@ -3085,6 +3085,13 @@ fn onto_panels(
                 }
             }
             let left = if own.is_empty() { Left::Kept(region, origins, Vec::new()) } else { left(&region, origins, &own, &holders(sk, p), tol)? };
+            // A piece parted from the panel may hang on a stretch of a bend all the same: a cut that
+            // takes a narrow part of a flange whole, between two older cuts, leaves the flange on
+            // both sides of it (#41142). It is no loose piece: the cut parts pieces that each hold.
+            let left = match (left, whole.as_ref().map_or(&laid, |(_, pieces)| pieces)) {
+                (Left::Kept(_, _, parted), pieces) if hangs(&dev, pieces, &across, p, &parted, tol)? => Left::Apart,
+                (left, _) => left,
+            };
             match left {
                 Left::Kept(kept, origins, parted) => {
                     out.set_panel_region(p, kept, origins).map_err(|e| e.to_string())?;
@@ -3124,26 +3131,39 @@ fn onto_panels(
     }
     out.recesses = recesses;
     out.countersinks = countersinks;
-    // Folded, a stretch of a bend beside which the cut took both panels' material, with no wall
-    // of its own (the cut went through it whole), would come back with the sheet. A stretch that
+    // Folded, a stretch of a bend beside which the cut took both panels' material, or a tab of one
+    // beside which it took that of the one panel it rides with (#41142), with no wall of its own
+    // (the cut went through it whole), would come back with the sheet. A stretch that
     // a wall of the cut reaches was read with its walls (above). Whether a panel still holds one
     // that no wall reaches is read by region (see [`held`]); where neither does, whether the body
     // still has it is read at one point of it; where it has not, the stretch is a cut of the
     // sheet's.
     if let Some((fold, pieces)) = &whole {
         for (k, (piece, region)) in pieces.iter().enumerate() {
-            let (Piece::Zone(z), false, false) = (*piece, region.outer.segs.is_empty(), touched.contains(&k)) else { continue };
-            let Some(zone) = dev.zones.get(z) else { continue };
-            if held(&dev, zone, region, pieces, &gone_from, 0, tol)? || held(&dev, zone, region, pieces, &gone_from, 1, tol)? {
+            if region.outer.segs.is_empty() || touched.contains(&k) {
                 continue;
             }
-            let Some(bent) = fold.bends.get(zone.joint).copied().flatten() else { continue };
+            let (z, rides) = match *piece {
+                Piece::Zone(z) => (z, None),
+                Piece::Tab(z, p) => (z, Some(p)),
+                Piece::Panel(_) => continue,
+            };
+            let Some(zone) = dev.zones.get(z) else { continue };
+            let side = |k: usize| rides.is_none_or(|p| zone.panels.get(k) == Some(&p));
+            if (side(0) && held(&dev, zone, region, pieces, &gone_from, 0, tol)?) || (side(1) && held(&dev, zone, region, pieces, &gone_from, 1, tol)?) {
+                continue;
+            }
             // One point answers for the whole stretch, exactly: no wall of the cut reaches it, so
             // no face of the body runs through its material, which the cut took all of or none of.
             // The point is inside it by construction, not by a chosen offset: halfway through the
             // thickness, at the region's inner point (its centroid, or the middle of a span across
             // it), so no face of the body lies at it.
-            let middle = bent.point(region.interior_point(), t / 2.0);
+            let inner = region.interior_point();
+            let middle = match rides {
+                None => fold.bends.get(zone.joint).copied().flatten().map(|bent| bent.point(inner, t / 2.0)),
+                Some(p) => fold.panel_point(p, inner, t / 2.0),
+            };
+            let Some(middle) = middle else { continue };
             if now.classify_point(middle).map_err(|e| e.to_string())? != solidcraft_kernel::PointClass::Outside {
                 continue;
             }
@@ -3256,12 +3276,57 @@ fn held(
     k: usize,
     tol: f64,
 ) -> std::result::Result<bool, String> {
-    let (Some(&p), Some(&[a, b]), Some(&[c, _])) = (zone.panels.get(k), [zone.near, zone.far].get(k), [zone.far, zone.near].get(k)) else {
-        return Ok(false);
-    };
+    let Some(&p) = zone.panels.get(k) else { return Ok(false) };
     let taken = gone.iter().find(|(i, _)| *i == p).map(|(_, g)| g);
     let (Some(taken), Some(at)) = (taken, dev.placements.get(p).copied().flatten()) else { return Ok(true) };
     let own: Vec<Region2> = pieces.iter().filter(|(piece, _)| *piece == Piece::Panel(p)).map(|(_, r)| r.clone()).collect();
+    let taken: Vec<Region2> = taken.iter().map(|r| at.region(r)).collect();
+    shares_line(zone, zr, own, taken, k, tol)
+}
+
+/// Whether one of `parted`, pieces of panel `p` (in its chart) that a cut parted from it, hangs on
+/// a stretch of one of the panel's bends that the cut leaves: of the flat's `pieces`, less what the
+/// cut took `across` them (see [`shares_line`]).
+fn hangs(
+    dev: &Development,
+    pieces: &[(Piece, Region2)],
+    across: &[Region2],
+    p: usize,
+    parted: &[Region2],
+    tol: f64,
+) -> std::result::Result<bool, String> {
+    let (false, Some(at)) = (parted.is_empty(), dev.placements.get(p).copied().flatten()) else { return Ok(false) };
+    let parted: Vec<Region2> = parted.iter().map(|r| at.region(r)).collect();
+    for (piece, region) in pieces {
+        let Piece::Zone(z) = *piece else { continue };
+        let Some(zone) = dev.zones.get(z) else { continue };
+        for k in (0..zone.panels.len()).filter(|k| zone.panels.get(*k) == Some(&p)) {
+            if !shares_line(zone, region, parted.clone(), Vec::new(), k, tol)? {
+                continue;
+            }
+            for left in planar_regions_boolean(std::slice::from_ref(region), across, BoolOp::Cut, tol).map_err(|e| e.to_string())? {
+                if shares_line(zone, &left, parted.clone(), Vec::new(), k, tol)? {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether what `taken` leaves of `own`, material of the panel on side `k` of a bend's `zone`,
+/// shares a stretch of that side's tangent line with the zone's piece `zr` (all as laid out flat).
+fn shares_line(
+    zone: &solidcraft_feature_sheet_metal::Zone,
+    zr: &Region2,
+    own: Vec<Region2>,
+    taken: Vec<Region2>,
+    k: usize,
+    tol: f64,
+) -> std::result::Result<bool, String> {
+    let (Some(&[a, b]), Some(&[c, _])) = ([zone.near, zone.far].get(k), [zone.far, zone.near].get(k)) else {
+        return Ok(false);
+    };
     let Some(d) = (b - a).normalized() else { return Ok(false) };
     // The panel's side of its tangent line: away from the zone's other line. What lies past the
     // line, beyond the zone's end, is no hold of the bend's.
@@ -3292,7 +3357,10 @@ fn held(
             r
         })
         .collect();
-    let taken: Vec<Region2> = taken.iter().map(|r| at.region(r)).filter(|r| reaches(&r.outer)).collect();
+    if own.is_empty() {
+        return Ok(false);
+    }
+    let taken: Vec<Region2> = taken.into_iter().filter(|r| reaches(&r.outer)).collect();
     let kept = planar_regions_boolean(&own, &taken, BoolOp::Cut, tol).map_err(|e| e.to_string())?;
     let kept = planar_regions_boolean(&kept, std::slice::from_ref(&strip), BoolOp::Intersect, tol).map_err(|e| e.to_string())?;
     if kept.is_empty() {
@@ -3435,7 +3503,7 @@ mod tests {
     use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
     use solidcraft_geom::prelude::*;
 
-    use super::{Left, holds, left, loop_box_in, pick_largest, ray_crossings, reaches, seg_box};
+    use super::{Left, Piece, hangs, holds, left, loop_box_in, pick_largest, ray_crossings, reaches, seg_box};
 
     /// How near points are one, as a body reads them.
     const NEAR: f64 = 1e-6;
@@ -3459,6 +3527,32 @@ mod tests {
     fn polygon(pts: &[(f64, f64)]) -> Region2 {
         let pts: Vec<Vec2> = pts.iter().map(|(x, y)| Vec2::new(*x, *y)).collect();
         Region2 { outer: Loop2::polygon(&pts).ccw(), holes: Vec::new() }
+    }
+
+    /// #41142: a flange 100 wide in the flat above its bend (the zone y -4..0), cut apart at
+    /// x 45..50. The part right of the cut hangs on the bend's stretch x 50..100, so it is no loose
+    /// piece. It hangs on nothing where the same cut took that stretch too, where it begins 1 mm
+    /// past the bend's line, or where it only meets the stretch at a corner.
+    #[test]
+    fn a_part_of_a_flange_beside_a_stretch_of_its_bend_hangs_on_it() {
+        use solidcraft_feature_sheet_metal::{Development, Rigid2, Zone};
+        let rect = |x0: f64, x1: f64, y0: f64, y1: f64| polygon(&[(x0, y0), (x1, y0), (x1, y1), (x0, y1)]);
+        let line = |y: f64| [Vec2::new(0.0, y), Vec2::new(100.0, y)];
+        let zone = Zone { joint: 0, region: rect(0.0, 100.0, -4.0, 0.0), near: line(-4.0), far: line(0.0), panels: [0, 1], cuts: Vec::new() };
+        let dev = Development { placements: vec![Some(Rigid2::IDENTITY); 2], zones: vec![zone], ..Development::default() };
+        let pieces = [
+            (Piece::Panel(0), rect(0.0, 100.0, -60.0, -4.0)),
+            (Piece::Zone(0), rect(0.0, 45.0, -4.0, 0.0)),
+            (Piece::Zone(0), rect(50.0, 100.0, -4.0, 0.0)),
+            (Piece::Panel(1), rect(0.0, 100.0, 0.0, 26.0)),
+        ];
+        let asked = |parted: Region2, across: &[Region2], panel: usize| hangs(&dev, &pieces, across, panel, &[parted], NEAR);
+        assert_eq!(asked(rect(50.0, 100.0, 0.0, 26.0), &[], 1), Ok(true));
+        assert_eq!(asked(rect(50.0, 100.0, 0.0, 26.0), &[rect(48.0, 101.0, -10.0, 1.0)], 1), Ok(false));
+        assert_eq!(asked(rect(50.0, 100.0, 1.0, 26.0), &[], 1), Ok(false));
+        assert_eq!(asked(rect(46.0, 50.0, 0.0, 26.0), &[], 1), Ok(false));
+        assert_eq!(asked(rect(50.0, 100.0, -60.0, -4.0), &[], 0), Ok(true));
+        assert_eq!(hangs(&dev, &pieces, &[], 1, &[], NEAR), Ok(false));
     }
 
     /// Lines: along the edge, across it, touching it at a corner, or round it whole, a region

@@ -3539,3 +3539,32 @@ fn overlapping_holes_inside_a_wide_bend_never_take_the_whole_bend() {
     run(&mut old, "edit.undo", json!({}));
     assert!((exact_volume(&old) - rebuilt).abs() < 0.05, "rebuilt: {} against {rebuilt}", exact_volume(&old));
 }
+
+/// #41142: three round holes that overlap through a bend of radius 2, the third taking whole the
+/// narrow tab of the flange the first two left between them. That parted the flange, and the part
+/// beside the second hole came back without that hole: refused, or 16671.76 mm³ in 0.72.0. Every
+/// order gives 16549.940 mm³ (integrated apart from the kernel, fiber by fiber: 16549.950). With a
+/// fourth hole before that one, 16250.640: 16250.933 bent, less what a small tab of the bend
+/// weighs flat. In the last part the volume was wrong with no message: the tab's end in the bend
+/// was left behind (16506.671, where 16503.443 is right).
+#[test]
+fn a_hole_that_takes_a_flanges_tab_whole_keeps_the_holes_beside_it() {
+    let holes = [[73.714, 4.576, 3.509], [78.692, 5.57, 3.697], [74.057, 1.575, 5.473], [82.654, 6.556, 4.86]];
+    let left = [[73.85, 4.297, 3.258], [78.904, 5.376, 3.668], [74.183, 1.376, 5.822]];
+    let [a, b, c, d] = holes;
+    let [e, f, g] = left;
+    let cases: [(&[[f64; 3]], f64); 5] =
+        [(&[a, b, c], 16549.940), (&[c, b, a], 16549.940), (&[b, a, c], 16549.940), (&[a, b, d, c], 16250.640), (&[e, f, g], 16503.443)];
+    for (cuts, want) in cases {
+        let mut s = bend_of(2.0, 0.33, 2.0);
+        for [x, y, r] in cuts {
+            run(&mut s, "solid.cylinder", json!({"radius": r, "height": 70, "base": [x, y, -10], "axis": [0, 0, 1], "operation": "cut"}));
+        }
+        let got = exact_volume(&s);
+        assert!((got - want).abs() < 0.01, "{cuts:?}: {got} vs {want}");
+        // Unfolded and folded again, it is the same part.
+        run(&mut s, "sheet.unfold", json!({}));
+        run(&mut s, "sheet.refold", json!({}));
+        assert!((exact_volume(&s) - want).abs() < 0.01, "{cuts:?} refolded: {} vs {want}", exact_volume(&s));
+    }
+}

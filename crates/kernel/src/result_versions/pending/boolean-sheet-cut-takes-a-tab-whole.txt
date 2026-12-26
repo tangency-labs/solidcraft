@@ -1,0 +1,1 @@
+boolean: a cut that takes a narrow tab of a bent sheet's flange whole, between two older cuts, no longer leaves the tab's end in the bend behind, or the flange beside it without its older cut (#41142)
