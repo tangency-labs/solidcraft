@@ -23,6 +23,8 @@ macro_rules! navigation_preferences {
             browser_wheel_hint_dismissed: bool = false, PAGE_NAVIGATION;
             /// In a CATIA two-button drag, roll at the edge until the pointer enters the center circle.
             catia_edge_roll: bool = false, PAGE_NAVIGATION => check_tr("nav.catia_edge_roll.label");
+            /// FreeCAD CAD only. Releasing the side button resumes the middle drag.
+            freecad_edge_roll: bool = false, PAGE_NAVIGATION => check_tr("nav.catia_edge_roll.label");
             /// Opt in to rotation through both poles with roll, without the Shift axis-snap spring.
             /// Independent of mouse bindings; false also preserves existing saved presets' behavior.
             free_orbit: bool = false, PAGE_NAVIGATION;

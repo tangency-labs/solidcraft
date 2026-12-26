@@ -14582,6 +14582,22 @@ mod tests {
     }
 
     #[test]
+    fn freecad_edge_roll_is_independent_and_resets_with_navigation() {
+        let old: Prefs = serde_json::from_value(json!({"nav":"freecad","catia_edge_roll":true})).unwrap();
+        assert!(!old.freecad_edge_roll && old.catia_edge_roll);
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.prefs", json!({"open":"Navigation","nav":"freecad"}));
+        scroll_to_and_click(&mut h, "prefs:freecad_edge_roll");
+        assert!(h.app.preferences.freecad_edge_roll && !h.app.preferences.catia_edge_roll);
+        h.call("ui.prefs", json!({"button":"apply"}));
+        let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        restored.load_prefs(&h.app.prefs());
+        assert!(restored.preferences.freecad_edge_roll && !restored.preferences.catia_edge_roll);
+        h.call("ui.prefs", json!({"button":"defaults"}));
+        assert!(!h.app.preferences.freecad_edge_roll);
+    }
+
+    #[test]
     fn option_drag_rotation_is_saved_as_an_opt_in_navigation_preference() {
         let old: Prefs = serde_json::from_value(json!({"nav":"maya"})).unwrap();
         assert!(!old.prefer_option_drag_rotation);
