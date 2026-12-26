@@ -517,7 +517,8 @@ fn normalize_negative_dimension(s: &mut Session, name: &str, expr_text: &str) ->
 
 /// Points a driving dimension keeps when its own parameter changes. A length keeps the first
 /// point it measures from (a line's start, #6070). A point-to-line distance is a construction
-/// offset measured from the reference line, so that line stays and the offset point moves.
+/// offset measured from the reference line, so that line stays and the offset point moves. An angle
+/// is measured from its first line, so that one stays and the second one turns (#40734).
 fn dimension_held_points(sk: &Sketch, kind: &ConstraintKind) -> Vec<usize> {
     match kind {
         ConstraintKind::Distance { p, .. } | ConstraintKind::DistanceX { p, .. } | ConstraintKind::DistanceY { p, .. } => vec![*p],
@@ -525,7 +526,7 @@ fn dimension_held_points(sk: &Sketch, kind: &ConstraintKind) -> Vec<usize> {
             Some(CurveKind::Line { a, .. }) => vec![*a],
             _ => Vec::new(),
         },
-        ConstraintKind::PointLineDistance { l, .. } => reference_line_ends(sk, *l),
+        ConstraintKind::PointLineDistance { l, .. } | ConstraintKind::Angle { a: l, .. } => reference_line_ends(sk, *l),
         _ => Vec::new(),
     }
 }
@@ -873,7 +874,12 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         s.doc_mut().set_favorite(&name, f)?;
     }
     let live_driven = s.model.state().driven_params();
-    let (vals, _) = s.doc.param_values_with(Some(&live_driven));
+    // A text parameter's text may read any number; a number's reply reads its own value only.
+    let vals = if s.doc.text_param(&name).is_some() {
+        s.doc.param_values_with(Some(&live_driven)).0
+    } else {
+        s.doc.param_values_for(&name, Some(&live_driven))
+    };
     let value = match text_now(s, cmd, &name, &vals)? {
         Some(text) => AddedValue::Text { unit: solidcraft_doc::text_params::TEXT_UNIT.into(), text, value: None },
         None => AddedValue::Number {

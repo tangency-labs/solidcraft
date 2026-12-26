@@ -38,6 +38,30 @@ fn coincident_independent_primitives_keep_their_own_semantic_faces() {
     assert!(!b_names.contains(&format!("F{first}:+z")));
 }
 
+/// A revolve about a line of another sketch, copied with its component, turns about the copy's line:
+/// moving the original's line leaves the copy as it was (#36963).
+#[test]
+fn a_copied_revolve_turns_about_the_copied_sketchs_line() {
+    let mut s = Session::default();
+    let part = component(&mut s, "Part");
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Axis"}));
+    run(&mut s, "sketch.line", json!({"points":[[-5,-5],[-5,5]],"ids":["middle"],"construction":true}));
+    run(&mut s, "sketch.constraint.vertical", json!({"line":"middle"}));
+    let beside = run(&mut s, "sketch.dimension", json!({"entities":["origin","middle.start"],"type":"horizontal","value":5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Profile"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[10,0],"p1":[20,10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch":"Profile","axis":{"sketch":"Axis","curve":"middle"}}));
+    let copied = copy(&mut s, part)["component"].as_u64().unwrap();
+    // A 10 mm square whose centre is 20 mm from the axis, then 25 mm.
+    let ring = |radius: f64| 100.0 * std::f64::consts::TAU * radius;
+    near(volume(&mut s, copied), ring(20.0));
+    run(&mut s, "parameters.change", json!({"name":beside["param"],"expression":"10 mm"}));
+    near(volume(&mut s, part), ring(25.0));
+    near(volume(&mut s, copied), ring(20.0));
+}
+
 #[test]
 fn nested_definition_dag_and_histories_are_independent() {
     let mut s = Session::default();
@@ -3154,6 +3178,55 @@ fn a_pasted_materials_numbered_name_is_one_a_material_library_carries() {
     let path = std::env::temp_dir().join(format!("solidcraft-pasted-material-{}.json", std::process::id()));
     run(&mut target, "library.export", json!({"path":path,"overwrite":true}));
     let _ = std::fs::remove_file(path);
+}
+
+/// A copy that is its original's own shape is not measured against it (#35940).
+#[test]
+fn a_pasted_component_equals_the_original_and_is_not_measured() {
+    let mut s = Session::default();
+    let part = component(&mut s, "Part");
+    box2(&mut s);
+    super::MEASURED.set(0);
+    let new = copy(&mut s, part)["component"].as_u64().unwrap();
+    assert_eq!(super::MEASURED.get(), 0, "an exact copy is not measured");
+    // A 2 mm cube: 2 * 2 * 2.
+    near(volume(&mut s, part), 8.0);
+    near(volume(&mut s, new), 8.0);
+}
+
+/// A body held with an offset, as the parts of an imported assembly are: its copy has the same
+/// offset, so it is not measured either (#35940).
+#[test]
+fn a_copied_body_with_the_same_offset_is_not_measured() {
+    let mut s = Session::default();
+    let part = component(&mut s, "Part");
+    box2(&mut s);
+    let offset = solidcraft_doc::rigid(cad_values::Vec3::new(7.0, -3.0, 11.0), cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.5);
+    s.doc_mut().body_offsets.insert("Cube".into(), offset);
+    s.refresh();
+    super::MEASURED.set(0);
+    let new = copy(&mut s, part)["component"].as_u64().unwrap();
+    assert_eq!(super::MEASURED.get(), 0, "an exact copy is not measured");
+    let state = s.model.state();
+    let copied = state.bodies.iter().find(|b| s.doc.model_body_component(b) == new).unwrap();
+    assert_eq!(s.doc.model_body_offset(copied), Some(&offset));
+    // A 2 mm cube: 2 * 2 * 2.
+    near(volume(&mut s, new), 8.0);
+}
+
+/// What still has to be measured: another shape, and the same shape somewhere else.
+#[test]
+fn only_the_same_shape_in_the_same_place_is_an_exact_copy() {
+    let mut s = Session::default();
+    box2(&mut s);
+    run(&mut s, "solid.box", json!({"length":3,"width":2,"height":2,"operation":"new_body","body_name":"Longer"}));
+    let state = s.model.state();
+    let (cube, longer) = (&state.body("Cube").unwrap().body, &state.body("Longer").unwrap().body);
+    let mut moved = solidcraft_doc::IDENTITY;
+    moved[3][0] = 5.0;
+    assert!(super::copied_exactly(cube, None, cube, Some(&solidcraft_doc::IDENTITY)));
+    assert!(!super::copied_exactly(cube, None, longer, None));
+    assert!(!super::copied_exactly(cube, None, cube, Some(&moved)));
 }
 
 /// #35940, #27695: an imported solid that needs repair, held by a component that did not import

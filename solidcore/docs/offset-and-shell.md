@@ -499,13 +499,27 @@ the outward normal n lies beyond E' where h < d (1 − n·e). The rule is linear
 zone's edges and the depth is greatest at the piece's inner edge, so it is read along the edges
 of both faces, with a margin of ten tolerances. The faces get no offset, the piece before them is
 mated to E across them, and the walls' edges along the piece are squeezed out as a strip's ends
-are (`a_shell_whose_end_wall_holds_the_last_piece_of_a_round_builds`). A corner that stands on E'
-itself leaves a sliver of the zone and is still refused
-(`a_shell_with_a_dip_on_the_hollows_end_wall_is_not_left_solid`), as is a piece whose corners
-touch a further face.
+are (`a_shell_whose_end_wall_holds_the_last_piece_of_a_round_builds`). A piece whose
+corners touch a further face is refused. So is a corner that stands on E' itself where the merge
+closes only the sliver of the zone that E' cuts off
+(`a_shell_with_a_dip_on_the_hollows_end_wall_is_not_left_solid`); where it closes the whole hollow,
+the sliver stays on it, as follows.
 The piece before must run smoothly into the same two walls (`smooth_at`). The rounded side of a tube
 that ends flat just outside another tube leaves a strip with all the other marks, and a frame of
 lofted tubes was refused for it (`a_frame_of_lofted_tubes_is_hollowed_open_at_its_head`).
+
+Where such a corner stands exactly on E', the hollow keeps a sliver: two faces with the same two
+corners, 0.02 µm apart and crossed over each other. A ray that starts on one of them leaves the
+hollow where it should enter it, and the difference took the hollow for material and the wall for
+empty. So the test for a shell's side (`topology_traverser::is_inner_shell`) asks the rays that
+start on a sliver last (`a_hollow_added_by_0_71_0_is_taken_off_when_its_design_is_opened`).
+
+A face that runs through the point where a dip's ball touches the face beside the round, a pocket's
+wall cut down there, is not tangent to the ball and can cross its zone once both have moved. Most
+such shells build with the two taken as only touching, as the tangent faces there are, and are made
+so. One that is refused is made again with the pair cut (`ZoneCrossings`), and kept where no hollow
+is lost and the wall is nowhere thinner than asked
+(`a_pocket_through_the_point_a_dips_ball_touches_is_cut_in_its_shell`).
 
 ### 5.2 Mitres and the reach, as they run today
 
@@ -675,15 +689,16 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   Any inward shell can lose its hollow so, not only one with such a rebuild: a wall that the merge
   does not close is dropped, and another closed region hides the loss. A row of bosses whose
   hollows the wall parts leaves the top's inset open, and the inset of a pocket cut up from below
-  passes the top's and closes a ring with it (solidcraft#40635). So every inward shell is asked
-  (`Asked::EveryShell`), by points on which no wall has a hold however far it runs on past its
-  edges: each lies the wall and a margin or more behind every wall's whole plane, cylinder, cone,
-  sphere or torus, or in front of it. That leaves out the mitres, the wall beside a leaning
-  opening and the middle between two parted bosses, all farther than the wall from the trimmed
-  faces and still rightly solid. Before a wall on any other surface the point is kept only where
-  the wall's nearest point is seen nearly along its normal. Two losses still pass: one around which
-  every wall has some hollow left elsewhere (each wall's points are asked only until one lies in
-  the hollow), and one so narrow beside the wall that some wall run on holds every point in it
+  passes the top's and closes a ring with it (solidcraft#40635). So every inward shell is also
+  asked beside each of its walls (`cavity::hollow_lost_beside_a_wall`), by points on which no wall
+  has a hold however far it runs on past its edges: each lies the wall and a margin or more behind
+  every wall's whole plane, cylinder, cone, sphere or torus, or in front of it. That leaves out
+  the mitres, the wall beside a leaning opening and the middle between two parted bosses, all
+  farther than the wall from the trimmed faces and still rightly solid, so these points need no
+  second look near a sharp corner. A body with a wall on any other surface is not asked this. Two
+  losses still pass: one around which every wall has some hollow left elsewhere (each wall's points
+  are asked only until one lies in the hollow), and one so narrow beside the wall that some wall
+  run on holds every point in it
   (`a_shell_never_comes_out_without_its_main_hollow`, `solidcore-ops/src/offset/tests.rs`).
 - **The loop gaps** (`offset_executive/step_gaps.rs`, `close_loop_gaps`): where an input vertex's
   faces' offsets do not meet in one point, a face's loop has a gap between its two edges at the
@@ -714,8 +729,11 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   when that face's plane holds it and the closing stretch runs from an end vertex of that edge to
   a point inside it (with both ends inside the edge, the polygon gets its own face). At a corner of a
   thickened sheet's rim the segments are closed through the corner, where the two side walls end on
-  the straight lines to their offset edges' ends. A face's segments are oriented by the input's face use, so
-  faces whose surfaces face opposite ways chain into one polygon.
+  the straight lines to their offset edges' ends. Where one of the two faces' offsets ends short of
+  the other along their crease there, its edge was trimmed back and it has no segment: the stretch
+  cut off, which the other face's edge still runs along, bounds the same triangle
+  (`flat_walls_that_lean_differently_at_a_corner_thicken`, `solidcore-ops/src/offset/tests.rs`).
+  A face's segments are oriented by the input's face use, so faces whose surfaces face opposite ways chain into one polygon.
   In a local operation a flat face at most the tolerance wide, to rounding, closes to nothing here
   (`closes_to_nothing`): its short sides are squeezed out and the face is deleted. Where its two long
   sides are straight and do not coincide, the faces next to it are made to meet on its middle line
