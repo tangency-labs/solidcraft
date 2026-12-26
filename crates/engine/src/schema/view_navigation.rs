@@ -83,10 +83,8 @@ pub struct ZoomTool {
     pub on: Option<bool>,
 }
 
-/// Show or hide a viewport display setting: the Grid, the Ground Shadow or Continuous Orbit. The
-/// three commands read the one key the same way (`cmd/view_navigation.rs`'s `view_toggle`), so one
-/// contract describes all three. Omitting the key asks the UI to toggle the setting; `null` is not
-/// omitting it, which is what the handlers have always refused.
+/// Viewport settings such as Grid and Quick Measurement share `view_toggle` and this contract.
+/// Omitting the key asks the UI to toggle the setting. An explicit `null` is invalid.
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DisplayToggleParams {
@@ -215,10 +213,11 @@ pub struct StandardViewParams {
     pub camera: Option<CameraParam>,
 }
 
-/// Look straight at the first selected planar face or plane, centred on the point it was picked
-/// at (a plane: its origin); asked again while already facing it, look from the other side.
-/// Keeps the camera's distance, projection and up axis. Needs a planar face or plane in the
-/// selection. Display only: the design isn't changed and nothing is added to undo.
+/// Look along a straight model edge or normal to a planar edge, planar face, plane or
+/// finished sketch curve or profile. Uses the first supported selection. Targets the
+/// pick on model geometry, the centre for circular edges and arcs, the origin for
+/// planes and the centroid for profiles. Repeat to flip sides. Keeps the camera's
+/// distance, projection and up axis without editing the design or adding undo history.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct NormalToParams {
@@ -621,6 +620,7 @@ pub struct HistoryLayoutResult {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum GraphicsPreset {
+    Default,
     Performance,
     Quality,
 }
@@ -633,17 +633,17 @@ pub enum PresetQuality {
     Normal,
 }
 
-reads!(graphics_preset_value -> GraphicsPreset, "preset must be performance or quality");
+reads!(graphics_preset_value -> GraphicsPreset, "preset must be default, performance or quality");
 
 /// `view.graphics_preset`: one preset for ambient occlusion, tessellation and supersampling.
-/// Quality: ambient occlusion on, Fine, adaptive 2x supersampling. Performance: no ambient
+/// Default: ambient occlusion on, Normal, no supersampling. Quality: ambient occlusion on, Fine, adaptive 2x supersampling. Performance: no ambient
 /// occlusion, Normal, no supersampling. MSAA stays independent. A display setting the app keeps;
 /// the design is not changed.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = preset_required)]
 pub struct GraphicsPresetParams {
     // Optional in the type and required in the schema (`preset_required`), as `mode` above.
-    /// `performance` or `quality`.
+    /// `default`, `performance` or `quality`.
     #[serde(default, deserialize_with = "graphics_preset_value", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "GraphicsPreset")]
     pub preset: Option<GraphicsPreset>,
@@ -656,7 +656,7 @@ pub struct GraphicsPresetResult {
     /// Ambient occlusion on or off.
     pub enabled: bool,
     pub display_quality: PresetQuality,
-    /// The supersampling factor: 2 for Quality, 1 for Performance.
+    /// The supersampling factor: 2 for Quality, else 1.
     pub supersampling: f64,
     pub supersampling_adaptive: bool,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
@@ -764,6 +764,8 @@ pub enum NavigateAction {
     Counterclockwise,
     /// Turn half a turn about the screen's vertical axis, retaining screen up.
     TurnAround,
+    /// Roll back to zero, keeping where the camera looks.
+    Level,
     /// The isometric view, framed on the whole model.
     Home,
     /// Frame the whole model.
@@ -847,7 +849,7 @@ reads!(navigate_free_orbit -> bool, "free_orbit must be a boolean");
 /// A pan or orbit's `delta` and an orbit's `viewport` are read in two steps, as the handler
 /// does: a point, then its bounds, each with its own message.
 fn bounded_point_key<'de, D: Deserializer<'de>>(d: D, key: &str, in_bounds: fn(Vec2) -> bool, out_of_bounds: &str) -> Result<Option<Vec2>, D::Error> {
-    let point = read_with(d, &format!("`{key}` must be a point [x, y]"), crate::params::vec2)?;
+    let point = read_with(d, &format!("`{key}` must be a point [x, y] of numbers (each below 1e9 in size)"), crate::params::vec2)?;
     match point {
         Some(p) if !in_bounds(p) => Err(serde::de::Error::custom(whole(out_of_bounds))),
         point => Ok(point),
@@ -895,8 +897,8 @@ pub struct NavigateParams {
     #[schemars(schema_with = "point3_schema")]
     pub direction: Option<Vec3>,
     /// A turn without `direction`: left, right, up or down turn the view `degrees`, clockwise and
-    /// counterclockwise roll it a quarter turn, home shows the isometric view framed, fit frames
-    /// the model. Turn Around turns half a turn about screen up.
+    /// counterclockwise roll it a quarter turn, level rolls it back to zero, home shows the
+    /// isometric view framed, fit frames the model. Turn Around turns half a turn about screen up.
     #[serde(default, deserialize_with = "navigate_action", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "NavigateAction")]
     pub action: Option<NavigateAction>,

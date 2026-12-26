@@ -119,8 +119,19 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
         }
         "ui.moveBodies" => {
             let items: Vec<Value> = bodies.iter().map(|b| json!({"type": "body", "name": b})).collect();
-            let _ = app.run("select.set", json!({ "items": items }));
+            // A refused list leaves the old selection, which must not be moved in its place.
+            if let Err(e) = app.run("select.set", json!({ "items": items })) {
+                app.set_status(e, true);
+                return true;
+            }
+            // Move/Copy adds the bodies of the components picked in the Browser. A group's menu
+            // moves the group alone, so an earlier pick lets go (#36443). A body's menu keeps it:
+            // a body and a component picked together move together.
+            if p.get("only").and_then(Value::as_bool) == Some(true) {
+                app.tree.picked_components.clear();
+            }
             app.start("solid.move");
+            crate::dialogs_move::start_at_menu_point(app);
         }
         "ui.rename" => {
             let several: Option<Vec<String>> =
@@ -179,7 +190,7 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             let default_name = crate::export_name::default_for_bodies(app, bodies);
             let name = crate::export_name::offered_for_component(app, body, id_of(p, "component"), &default_name);
             // cadmpeg's Rhino writer needs a temporary file, which the browser has not.
-            let formats: Vec<&str> = ["step", "stp", "igs", "stl", "3mf", "obj", "glb", "usd", "usda", "usdc", "usdz", "3dm"]
+            let formats: Vec<&str> = ["step", "stp", "igs", "stl", "3mf", "obj", "osd", "glb", "usd", "usda", "usdc", "usdz", "3dm"]
                 .into_iter()
                 .filter(|f| *f != "3dm" || !cfg!(target_arch = "wasm32"))
                 .collect();
@@ -213,9 +224,14 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 app.edit_sketch(id);
             }
         }
+        "ui.editSketchInPlace" => {
+            if let Some(id) = id_of(p, "sketch") {
+                app.open_sketch(id, None, None, crate::SketchOpen::InPlace);
+            }
+        }
         "ui.enterBrush3d" => {
             if let Some(id) = id_of(p, "sketch") {
-                app.open_sketch(id, None, None, false);
+                app.open_sketch(id, None, None, crate::SketchOpen::KeepView);
                 if app.session.active_sketch == Some(id) {
                     app.start(crate::brush_3d::COMMAND);
                 }
@@ -267,19 +283,19 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
         }
         "ui.moveOccurrence" => {
             if let Some(o) = id_of(p, "occurrence") {
-                if crate::joint_handles::begin(app, o) {
-                    return true;
-                }
-                // Move/Copy on the component: it moves by its placement, at the placement named.
+                // Move/Copy on the components: the panel, on a jointed part too (its Joint Handles
+                // button shows the handles for one move).
                 let path: Vec<u64> =
                     p.get("path").and_then(Value::as_array).map(|p| p.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
                 let path = if path.last() == Some(&o) { path } else { crate::dialogs_move::first_path(app, o) };
-                crate::dialogs_move::open_on_occurrence(app, path, false);
+                let paths = crate::browser::selected_occurrence_paths(app, &path);
+                crate::joint_handles::close(app);
+                crate::dialogs_move::open_on_occurrences(app, paths, false);
             }
         }
         "ui.canvasVisible" | "ui.canvasLocked" => {
             // One `canvas.edit` for each canvas, merged into one undo step.
-            let (doc, mark) = (app.session.doc.clone(), crate::agent_chat::UndoMark::of(&app.session.undo));
+            let (doc, mark) = (app.session.doc.clone(), crate::undo_merge::UndoMark::of(&app.session.undo));
             for canvas in p.get("canvases").and_then(Value::as_array).into_iter().flatten() {
                 let mut params = p.clone();
                 if let Some(params) = params.as_object_mut() {
@@ -288,7 +304,16 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 }
                 let _ = app.run("canvas.edit", params);
             }
-            crate::agent_chat::merge_undo(&mut app.session.undo, &doc, &mark, "Edit Canvas");
+            crate::undo_merge::merge_undo(&mut app.session.undo, &doc, &mark, "Edit Canvas");
+        }
+        key if key.starts_with("ui.editJointLimits:") => {
+            if let Some(id) = key.strip_prefix("ui.editJointLimits:").and_then(|id| id.parse().ok())
+                && let Some(dialog) = crate::dialogs_assembly::edit_joint_limits(app, id)
+            {
+                app.view_windows.start_tool_panel(app.docs.current_tab());
+                app.tool = None;
+                app.dialog = Some(dialog);
+            }
         }
         "ui.editJoint" | "ui.editJointLimits" | "ui.driveJoint" | "ui.animateJoint" => {
             if let Some(id) = id_of(p, "joint") {
@@ -429,6 +454,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
         // carry) goes to the status line: nothing else would show why the menu changed nothing.
         "component.link_mode" if item.params.is_some() => crate::linked_source::change_mode(app, p.clone()),
         "body.remove_history" => remove_history(app, p.clone()),
+        // Repair Part checks and heals the whole part: off the window thread when it takes a while.
+        crate::refused_part::REPAIR if item.params.is_some() => match p.get("body").and_then(Value::as_str) {
+            Some(body) => crate::refused_part::repair(app, body),
+            None => return false,
+        },
         _ => return false,
     }
     true

@@ -7,6 +7,7 @@
 use serde_json::{Value, json};
 
 use solidcraft_doc::Note;
+use solidcraft_doc::ids::ObjectId;
 
 use super::CommandSpec;
 use crate::params::{bad, bool_, req_vec3, str_};
@@ -84,7 +85,7 @@ fn note_add(s: &mut Session, p: &Value) -> Result<Value> {
     if component != 0 && !s.doc.components.iter().any(|c| c.id == component) {
         return Err(bad(CMD, format!("no component {component}")));
     }
-    let id = s.doc_mut().allocate_id()?;
+    let id = s.doc_mut().new_object_id()?;
     let hidden = bool_(p, "hidden").unwrap_or(false);
     s.doc_mut().notes.push(Note { id, anchor, text: text.to_string(), hidden, component, plane });
     Ok(json!({ "note": id }))
@@ -92,7 +93,7 @@ fn note_add(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The index of a note by id.
 fn note_index(s: &Session, p: &Value, cmd: &str) -> Result<usize> {
-    let id = p.get("note").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "`note` must be a note id"))?;
+    let id = p.get("note").and_then(Value::as_u64).map(ObjectId::numbered).ok_or_else(|| bad(cmd, "`note` must be a note id"))?;
     s.doc.notes.iter().position(|n| n.id == id).ok_or_else(|| bad(cmd, format!("no note {id}")))
 }
 

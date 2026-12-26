@@ -1,0 +1,23 @@
+{
+  "ar": {
+    "ui.weld.notice.clash_part": "يمتد خط اللحام داخل {part}، وهو جزء لا يربطه هذا اللحام."
+  },
+  "de": {
+    "ui.weld.notice.clash_part": "Die Naht läuft in {part}, ein Teil, das diese Schweißnaht nicht verbindet."
+  },
+  "en": {
+    "ui.weld.notice.clash_part": "The bead runs into {part}, a part this weld does not join."
+  },
+  "he": {
+    "ui.weld.notice.clash_part": "התפר נכנס לתוך {part}, חלק שהריתוך הזה אינו מחבר."
+  },
+  "ja": {
+    "ui.weld.notice.clash_part": "ビードが、この溶接で接合しない部品{part}に食い込んでいます。"
+  },
+  "vi": {
+    "ui.weld.notice.clash_part": "Đường hàn chạy vào {part}, một chi tiết mà mối hàn này không nối."
+  },
+  "zh": {
+    "ui.weld.notice.clash_part": "焊道伸入了{part}，该零件不是此焊缝连接的零件。"
+  }
+}

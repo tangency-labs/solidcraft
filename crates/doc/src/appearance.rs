@@ -20,6 +20,10 @@ pub struct Look {
     pub color: [u8; 3],
     #[serde(default = "opaque")]
     pub opacity: f64,
+    /// The library entry it was copied from (`appearance.assign` with `entry`): a look with a receipt
+    /// equals only a look with the same receipt, so `library.entry.update` replaces exactly its copies.
+    #[serde(default, skip_serializing_if = "crate::library_origin::unsaved")]
+    pub origin: Option<crate::library_origin::LibraryOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pbr: Option<crate::pbr_appearance::PbrParameters>,
 }
@@ -30,6 +34,8 @@ struct LookWire {
     color: [u8; 3],
     #[serde(default = "opaque")]
     opacity: f64,
+    #[serde(default, deserialize_with = "crate::library_origin::read")]
+    origin: Option<crate::library_origin::LibraryOrigin>,
     #[serde(default)]
     pbr: Option<crate::pbr_appearance::PbrParameters>,
 }
@@ -40,7 +46,7 @@ impl TryFrom<LookWire> for Look {
         if value.pbr.is_some() && value.opacity != 1.0 {
             return Err("opaque PBR requires opacity 1; refraction/transmission is not supported".into());
         }
-        Ok(Self { name: value.name, color: value.color, opacity: value.opacity, pbr: value.pbr })
+        Ok(Self { name: value.name, color: value.color, opacity: value.opacity, pbr: value.pbr, origin: value.origin })
     }
 }
 
@@ -69,14 +75,14 @@ pub fn unnamed_colour(color: [u8; 3], opacity: f64) -> String {
 
 impl Look {
     pub fn custom(color: [u8; 3], opacity: f64) -> Look {
-        Look { name: CUSTOM.into(), color, opacity: opacity.clamp(0.0, 1.0), pbr: None }
+        Look { name: CUSTOM.into(), color, opacity: opacity.clamp(0.0, 1.0), pbr: None, origin: None }
     }
 
     /// A colour read from a file: called what the file calls it, else [`unnamed_colour`].
     pub fn imported(color: [u8; 3], opacity: f64, name: Option<&str>) -> Look {
         let opacity = opacity.clamp(0.0, 1.0);
         let name = name.map_or_else(|| unnamed_colour(color, opacity), str::to_string);
-        Look { name, color, opacity, pbr: None }
+        Look { name, color, opacity, pbr: None, origin: None }
     }
 
     /// The name to write with this look's colour in a file (a STEP `COLOUR_RGB` name): its own,
@@ -89,6 +95,12 @@ impl Look {
             return Err(crate::DocError::Invalid("opaque PBR requires opacity 1".into()));
         }
         self.pbr.map(|p| p.surface(self.color).map_err(|e| crate::DocError::Invalid(e.to_string()))).transpose()
+    }
+    /// Whether this look is the one `wanted` describes: equal to it, or equal but for a library receipt
+    /// `wanted` doesn't name. So a look given by its values finds the copies of a library entry too,
+    /// and a look given with its receipt finds only that entry's copies.
+    pub fn matches(&self, wanted: &Look) -> bool {
+        self == wanted || (wanted.origin.is_none() && self.origin.is_some() && Look { origin: None, ..self.clone() } == *wanted)
     }
     /// Colour as 0–1 fractions.
     pub fn rgb(&self) -> [f32; 3] {
@@ -180,7 +192,8 @@ impl Appearances {
     }
 
     /// Build a replacement without changing the source. Equality includes the label and
-    /// every optical value. Physical-material defaults are deliberately outside this scope.
+    /// every optical value, and the library receipt when `from` has one ([`Look::matches`]).
+    /// Physical-material defaults are deliberately outside this scope.
     /// `None` means no change, allowing callers to preserve history and revision.
     pub fn replacing(&self, from: &Look, to: &Look, scope: Option<&AppearanceScope>) -> crate::Result<Option<(Self, usize)>> {
         self.check_budget()?;
@@ -195,25 +208,25 @@ impl Appearances {
         }
         let body_in_scope = |body: &str| scope.is_none_or(|s| s.bodies.contains(body));
         let component_in_scope = |id: &u64| scope.is_none_or(|s| s.components.contains(id));
-        let count = self.bodies.iter().filter(|(body, look)| body_in_scope(body) && *look == from).count()
-            + self.faces.iter().filter(|face| body_in_scope(&face.body) && &face.look == from).count()
-            + self.components.iter().filter(|(id, look)| component_in_scope(id) && *look == from).count();
+        let count = self.bodies.iter().filter(|(body, look)| body_in_scope(body) && look.matches(from)).count()
+            + self.faces.iter().filter(|face| body_in_scope(&face.body) && face.look.matches(from)).count()
+            + self.components.iter().filter(|(id, look)| component_in_scope(id) && look.matches(from)).count();
         if count == 0 {
             return Ok(None);
         }
         let mut replaced = self.clone();
         for (body, look) in &mut replaced.bodies {
-            if body_in_scope(body) && look == from {
+            if body_in_scope(body) && look.matches(from) {
                 *look = to.clone();
             }
         }
         for face in &mut replaced.faces {
-            if body_in_scope(&face.body) && &face.look == from {
+            if body_in_scope(&face.body) && face.look.matches(from) {
                 face.look = to.clone();
             }
         }
         for (id, look) in &mut replaced.components {
-            if component_in_scope(id) && look == from {
+            if component_in_scope(id) && look.matches(from) {
                 *look = to.clone();
             }
         }
@@ -296,11 +309,11 @@ pub fn library(name: &str) -> Option<Look> {
     LIBRARY
         .iter()
         .find(|(n, _, _)| n.eq_ignore_ascii_case(name.trim()))
-        .map(|(n, c, o)| Look { name: n.to_string(), color: *c, opacity: *o, pbr: None })
+        .map(|(n, c, o)| Look { name: n.to_string(), color: *c, opacity: *o, pbr: None, origin: None })
         .or_else(|| {
             let (name, color, metallic, roughness) = OPAQUE_FINISHES.iter().find(|(n, ..)| n.eq_ignore_ascii_case(name.trim()))?;
             let pbr = crate::pbr_appearance::PbrParameters::new(*metallic, *roughness, 1.5).ok()?;
-            Some(Look { name: (*name).to_string(), color: *color, opacity: 1.0, pbr: Some(pbr) })
+            Some(Look { name: (*name).to_string(), color: *color, opacity: 1.0, pbr: Some(pbr), origin: None })
         })
         .or_else(|| crate::appearance_pack::find(name)?.opaque_look().ok())
 }
@@ -311,7 +324,7 @@ pub fn library(name: &str) -> Option<Look> {
 pub fn material_look(material: &str) -> Option<Look> {
     let (name, _, look) = crate::MATERIALS.iter().find(|(n, ..)| n.eq_ignore_ascii_case(material.trim()))?;
     let (color, opacity) = (*look)?;
-    Some(Look { name: name.to_string(), color, opacity, pbr: None })
+    Some(Look { name: name.to_string(), color, opacity, pbr: None, origin: None })
 }
 
 /// Whether a model body has a colour of its own from the file it came from: its kernel paint
@@ -583,17 +596,56 @@ impl Document {
         out
     }
 
+    /// How many faces of `b` show an appearance given to a face, each counted once.
+    pub fn painted_faces_found(&self, b: &crate::ModelBody) -> usize {
+        self.authored_face_colors(b).len()
+    }
+
+    /// For each of the design's face appearances, in their order, the faces of `b` that show it, by
+    /// index in ascending order: every piece of a face cut since it was painted. A face shows the
+    /// last appearance given to it, so each face is named once. Each comes with a point on it,
+    /// where `b` is: the appearance's own while that lies on it
+    /// ([`crate::naming::FaceHit::exact_pick`]). A strict appearance names one certified face, and
+    /// one of another body none of these: both have no faces here.
+    pub fn face_look_pieces(&self, b: &crate::ModelBody) -> Vec<Vec<(usize, Vec3)>> {
+        let mut shown = BTreeSet::new();
+        let mut pieces: Vec<_> = self
+            .appearances
+            .faces
+            .iter()
+            .rev()
+            .map(|face| {
+                if face.strict_name || face.body != b.definition_name() {
+                    return Vec::new();
+                }
+                let mut found = Vec::new();
+                self.apply_face_overrides_from(b, std::iter::once(face), &mut found);
+                found.sort_unstable_by_key(|(index, _)| *index);
+                let at = crate::apply_point(&b.source_transform, face.point);
+                let point = |index| crate::name_lookup::exact_pick_on(b, index, at).unwrap_or(at);
+                found.iter().filter(|(index, _)| shown.insert(*index)).map(|&(index, _)| (index, point(index))).collect()
+            })
+            .collect();
+        pieces.reverse();
+        pieces
+    }
+
     fn apply_face_overrides(&self, b: &crate::ModelBody, out: &mut Vec<(usize, Look)>) {
         self.apply_face_overrides_from(b, self.appearances.faces.iter().filter(|f| f.body == b.definition_name()), out);
     }
 
     fn apply_face_overrides_from<'a>(&self, b: &crate::ModelBody, overrides: impl IntoIterator<Item = &'a FaceLook>, out: &mut Vec<(usize, Look)>) {
+        let overrides: Vec<&FaceLook> = overrides.into_iter().collect();
+        if overrides.is_empty() {
+            return;
+        }
         let face_count = b.body.face_count();
         let names_cell: std::cell::OnceCell<std::sync::Arc<crate::history_names::Names>> = std::cell::OnceCell::new();
         let mut lookup: Option<crate::name_lookup::FaceNameLookup<'_>> = None;
+        let seam_adj_cell: std::cell::OnceCell<HashMap<usize, Vec<usize>>> = std::cell::OnceCell::new();
         let mut slots: Option<FaceColorSlots> = None;
 
-        for f in overrides {
+        for f in &overrides {
             let (p, look) = (crate::apply_point(&b.source_transform, f.point), f.look.clone());
             if f.strict_name {
                 let Some(name) = f.name.as_ref() else { continue };
@@ -618,21 +670,31 @@ impl Document {
                 continue;
             }
             // By name: the named face, every piece a later feature cut it into and the same-named
-            // pieces joined to them (a Split Face piece by its own name, that piece alone). The cap of
-            // one profile of an extrude is named by its own sides, so the other profiles' caps are
-            // not it. Else by the point.
+            // pieces joined to them. A Split Face piece shares its colour across an unsplit
+            // curved-surface seam, where the last colour given to either side wins, and never
+            // across a split line (#34786). The cap of one profile of an extrude is named by its
+            // own sides, so the other profiles' caps are not it. Else by the point.
             if let Some(n) = &f.name {
                 let lookup = lookup.get_or_insert_with(|| {
                     let names = names_cell.get_or_init(|| crate::naming::names(b));
                     crate::name_lookup::FaceNameLookup::new(names)
                 });
-                let named = lookup.matching_faces(n, face_count);
+                let named = lookup.look_faces(n, face_count);
                 let hits = if lookup.is_split_piece_match(n, &named) {
-                    named
+                    let seam_adj = seam_adj_cell.get_or_init(|| seam_adjacency(b));
+                    let candidates = lookup.faces_with_stem_slice(n);
+                    seam_joined(seam_adj, candidates, named)
                 } else if named.is_empty() {
-                    near_pieces(b, lookup.faces_with_stem_slice(n).to_vec(), p)
+                    let candidates = lookup.faces_with_stem_slice(n);
+                    if crate::history_names::names_split_piece(n) {
+                        let seam_adj = seam_adj_cell.get_or_init(|| seam_adjacency(b));
+                        near_seam_pieces(b, seam_adj, candidates, p)
+                    } else {
+                        near_pieces(b, candidates.to_vec(), p)
+                    }
                 } else {
-                    joined(b, lookup.faces_with_stem_slice(n), named)
+                    let candidates = lookup.faces_with_stem_slice(n);
+                    if isolated_named_face(b, candidates, &named) { named } else { joined(b, candidates, named) }
                 };
                 if !hits.is_empty() {
                     let table = slots.get_or_insert_with(|| FaceColorSlots::from_initial(std::mem::take(out)));
@@ -670,6 +732,25 @@ impl Document {
             Some(index) => index >= limit || self.features.get(index).is_some_and(|f| f.suppressed),
         }
     }
+}
+
+/// Many disjoint caps of one extrude share a stem. If the single face named by the paint
+/// has no edge in common with another candidate, no chain of joined pieces can start there.
+/// Only walk that face's edges. FaceNameLookup indexes each stem in increasing face order.
+fn isolated_named_face(b: &crate::ModelBody, candidates: &[usize], named: &[usize]) -> bool {
+    let [seed] = named else { return false };
+    if candidates.is_empty() || candidates == named {
+        return true;
+    }
+    let topology = b.body.topology();
+    let Some(loops) = topology.face_edge_loops(*seed) else { return false };
+    for (edge, _) in loops.into_iter().flatten() {
+        let Some(mut uses) = topology.edge_uses(edge as usize) else { return false };
+        if uses.any(|u| u.face as usize != *seed && candidates.binary_search(&(u.face as usize)).is_ok()) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Compact slot table maintaining last-writer order for `(face_index, Look)` pairs in `O(1)`
@@ -720,6 +801,74 @@ impl FaceColorSlots {
     }
 }
 
+/// Adjacency map of faces meeting along an unsplit curved-surface seam (never across an authored
+/// Split Face line). A split line drawn exactly on the seam cuts no new edge, so the kernel does
+/// not know it: there the names tell the sides apart (`#[F3:split:left]`, `#[F3:split:right]`).
+fn seam_adjacency(b: &crate::ModelBody) -> HashMap<usize, Vec<usize>> {
+    let names = crate::naming::names(b);
+    let sides = |face: usize| -> BTreeSet<&str> {
+        let (core, _) = names.faces.get(face).map_or(("", ""), |n| crate::history_names::instance_suffix(n));
+        let around = crate::piece_names::piece_parts(core).map(|(_, around)| around).unwrap_or_default();
+        around.into_iter().filter(|q| crate::history_names::is_piece_role(q)).collect()
+    };
+    let mut adj: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (x, y) in solidcraft_kernel::seam_face_pairs(&b.body).into_iter().filter(|&(x, y)| sides(x) == sides(y)) {
+        adj.entry(x).or_default().push(y);
+        adj.entry(y).or_default().push(x);
+    }
+    adj
+}
+
+/// `group` with every face of `candidates` reachable from it solely through unsplit curved-surface
+/// seams (`seam_adj`).
+fn seam_joined(seam_adj: &HashMap<usize, Vec<usize>>, candidates: &[usize], mut group: Vec<usize>) -> Vec<usize> {
+    if group.is_empty() || seam_adj.is_empty() {
+        group.sort_unstable();
+        return group;
+    }
+    let wanted: std::collections::HashSet<usize> = candidates.iter().copied().collect();
+    let mut seen: std::collections::HashSet<usize> = group.iter().copied().collect();
+    let mut queue = group.clone();
+    while let Some(g) = queue.pop() {
+        let Some(neighbours) = seam_adj.get(&g) else { continue };
+        for &h in neighbours {
+            if wanted.contains(&h) && seen.insert(h) {
+                group.push(h);
+                queue.push(h);
+            }
+        }
+    }
+    group.sort_unstable();
+    group
+}
+
+/// Point-fallback for a split-piece name whose numbered piece is gone: stays on the piece holding
+/// `p` and any sibling connected to it across an unsplit curved-surface seam, never crossing an
+/// authored split line.
+fn near_seam_pieces(b: &crate::ModelBody, seam_adj: &HashMap<usize, Vec<usize>>, hits: &[usize], p: Vec3) -> Vec<usize> {
+    if hits.is_empty() {
+        return Vec::new();
+    }
+    let face_count = b.body.face_count();
+    let mut candidates: Vec<usize> = hits.iter().copied().filter(|&face| face < face_count).collect();
+    candidates.sort_unstable();
+    candidates.dedup();
+    let hit_within = |tolerance: f64| candidates.iter().copied().find(|&face| b.body.point_lies_on_face(face, p, tolerance).ok().flatten().is_some());
+    let size = b.body.size();
+    let seed = [1e-6, 1e-4, 1e-2].into_iter().find_map(|k| hit_within(size * k + 1e-9)).or_else(|| hit_within(pick_tolerance(b)));
+    let Some(seed) = seed else { return Vec::new() };
+    seam_joined(seam_adj, &candidates, vec![seed])
+}
+
+/// `named` together with any sibling pieces sharing `face_name`'s stem across an unsplit
+/// curved-surface seam (never across a split line). Used by linked-component inheritance when a
+/// locally removed split-piece override blocks re-inheriting the same logical half.
+pub fn seam_connected_split_pieces(b: &crate::ModelBody, face_name: &str, named: &[usize]) -> Vec<usize> {
+    let seam_adj = seam_adjacency(b);
+    let candidates = crate::naming::faces_with_stem(b, face_name);
+    seam_joined(&seam_adj, &candidates, named.to_vec())
+}
+
 /// Of faces sharing one name stem, those joined (by shared B-rep edges) to the one that holds `p`:
 /// when the stored name no longer names any face, the same-named caps of separate profiles of one
 /// extrude are still left out.
@@ -727,24 +876,49 @@ fn near_pieces(b: &crate::ModelBody, hits: Vec<usize>, p: Vec3) -> Vec<usize> {
     if hits.len() < 2 {
         return hits;
     }
+    let face_count = b.body.face_count();
+    let mut candidates: Vec<usize> = hits.iter().copied().filter(|&face| face < face_count).collect();
+    candidates.sort_unstable();
+    candidates.dedup();
+    let hit_within = |tolerance: f64| candidates.iter().copied().find(|&face| b.body.point_lies_on_face(face, p, tolerance).ok().flatten().is_some());
     // Tightest tolerance first: on a thin body the face behind the picked one is also within the pick tolerance.
     let size = b.body.size();
-    let seed = [1e-6, 1e-4, 1e-2].iter().find_map(|k| faces_within(b, p, size * k + 1e-9).into_iter().find(|f| hits.contains(f)));
-    let Some(seed) = seed.or_else(|| faces_within(b, p, pick_tolerance(b)).into_iter().find(|f| hits.contains(f))) else { return hits };
+    let seed = [1e-6, 1e-4, 1e-2].into_iter().find_map(|k| hit_within(size * k + 1e-9)).or_else(|| hit_within(pick_tolerance(b)));
+    let Some(seed) = seed else { return hits };
     joined(b, &hits, vec![seed])
 }
 
 /// `group` with every face of `hits` joined to it through shared B-rep edges, sorted.
 fn joined(b: &crate::ModelBody, hits: &[usize], mut group: Vec<usize>) -> Vec<usize> {
+    if group.is_empty() || hits.iter().all(|h| group.contains(h)) {
+        group.sort_unstable();
+        return group;
+    }
+    let relevant: std::collections::HashSet<usize> = hits.iter().chain(&group).copied().collect();
+    let mut adj: HashMap<usize, Vec<usize>> = HashMap::with_capacity(relevant.len());
     let topology = b.body.topology();
-    let touch = |x: usize, y: usize| {
-        (0..topology.edge_count()).any(|e| {
-            let faces = topology.edge_faces(e);
-            faces.contains(&x) && faces.contains(&y)
-        })
-    };
-    while let Some(h) = hits.iter().copied().find(|h| !group.contains(h) && group.iter().any(|&g| touch(g, *h))) {
-        group.push(h);
+    for e in 0..topology.edge_count() {
+        let faces = topology.edge_faces(e);
+        for (idx, &x) in faces.iter().enumerate().filter(|(_, f)| relevant.contains(f)) {
+            for &y in faces.iter().skip(idx + 1).filter(|f| relevant.contains(f)) {
+                if x != y {
+                    adj.entry(x).or_default().push(y);
+                    adj.entry(y).or_default().push(x);
+                }
+            }
+        }
+    }
+    let wanted: std::collections::HashSet<usize> = hits.iter().copied().collect();
+    let mut seen: std::collections::HashSet<usize> = group.iter().copied().collect();
+    let mut queue = group.clone();
+    while let Some(g) = queue.pop() {
+        let Some(neighbours) = adj.get(&g) else { continue };
+        for &h in neighbours {
+            if wanted.contains(&h) && seen.insert(h) {
+                group.push(h);
+                queue.push(h);
+            }
+        }
     }
     group.sort_unstable();
     group
@@ -816,7 +990,7 @@ pub fn nearest_face(b: &crate::ModelBody, p: Vec3) -> Option<(f64, usize)> {
     let mut best: Option<(f64, u32)> = None;
     for (t, f) in m.triangles.iter().zip(&m.tri_face) {
         let Some([a, bb, c]) = m.tri(t) else { continue };
-        let d = closest_on_triangle(p, a, bb, c).dist(p);
+        let d = cad_geom::simplify::closest_on_triangle(p, a, bb, c).dist(p);
         if best.is_none_or(|(x, _)| d < x) {
             best = Some((d, *f));
         }
@@ -827,42 +1001,6 @@ pub fn nearest_face(b: &crate::ModelBody, p: Vec3) -> Option<(f64, usize)> {
 /// How far from a face of `b` a picked point may lie and still pick it (`face_index_at`).
 pub fn pick_tolerance(b: &crate::ModelBody) -> f64 {
     b.body.size() * 0.05 + 1e-6
-}
-
-/// The point of triangle abc nearest p.
-pub(crate) fn closest_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
-    let (ab, ac, ap) = (b - a, c - a, p - a);
-    let (d1, d2) = (ab.dot(ap), ac.dot(ap));
-    if d1 <= 0.0 && d2 <= 0.0 {
-        return a;
-    }
-    let bp = p - b;
-    let (d3, d4) = (ab.dot(bp), ac.dot(bp));
-    if d3 >= 0.0 && d4 <= d3 {
-        return b;
-    }
-    let vc = d1 * d4 - d3 * d2;
-    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        return a + ab * (d1 / (d1 - d3));
-    }
-    let cp = p - c;
-    let (d5, d6) = (ab.dot(cp), ac.dot(cp));
-    if d6 >= 0.0 && d5 <= d6 {
-        return c;
-    }
-    let vb = d5 * d2 - d1 * d6;
-    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        return a + ac * (d2 / (d2 - d6));
-    }
-    let va = d3 * d6 - d5 * d4;
-    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
-        return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
-    }
-    let den = va + vb + vc;
-    if den.abs() < 1e-300 {
-        return a;
-    }
-    a + ab * (vb / den) + ac * (vc / den)
 }
 
 #[cfg(test)]
@@ -898,6 +1036,36 @@ mod tests {
             let z = if pick == top { 0.1 } else { 0. };
             assert_eq!(near_pieces(&b, vec![pick, other], Vec3::new(5., 5., z)), vec![pick]);
         }
+    }
+
+    #[test]
+    fn disjoint_caps_need_only_the_named_faces_edges() {
+        let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 10.)).unwrap();
+        let b = crate::ModelBody::new("Box".into(), body, 1);
+        let at = |c: Vec3| one_face_at(&b, c).unwrap();
+        let (top, bottom, side) = (at(Vec3::new(5., 5., 10.)), at(Vec3::new(5., 5., 0.)), at(Vec3::new(10., 5., 5.)));
+        let mut caps = vec![top, bottom];
+        caps.sort_unstable();
+        assert!(isolated_named_face(&b, &caps, &[top]));
+        assert!(!isolated_named_face(&b, &caps, &caps));
+        assert!(!isolated_named_face(&b, &caps, &[side]), "a former name may match outside the stem");
+        caps.push(side);
+        caps.sort_unstable();
+        assert!(!isolated_named_face(&b, &caps, &[top]), "the side joins the caps");
+    }
+
+    /// `near_pieces` tests only the candidate faces sharing the stem, so another face of the body
+    /// at the picked point (such as a side wall meeting the picked cap) cannot hide the seed, and
+    /// a point off every candidate leaves `hits` intact.
+    #[test]
+    fn near_pieces_ignores_other_faces_at_the_point_and_keeps_hits_when_off() {
+        let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 0.1)).unwrap();
+        let faces = body.faces(0.01).unwrap();
+        let at_z = |z: f64| faces.iter().find(|f| (f.centroid.z - z).abs() < 1e-6 && f.plane_normal.is_some_and(|n| n.z.abs() > 0.99)).unwrap().index;
+        let (bottom, top) = (at_z(0.), at_z(0.1));
+        let b = crate::ModelBody::new("Thin".into(), body, 1);
+        assert_eq!(near_pieces(&b, vec![top, bottom], Vec3::new(0., 5., 0.1)), vec![top]);
+        assert_eq!(near_pieces(&b, vec![bottom, top], Vec3::new(5., 5., 50.)), vec![bottom, top]);
     }
 
     /// A face found by its name brings the same-named pieces joined to it through edges (as the
@@ -1157,7 +1325,7 @@ mod tests {
         let (mut doc, mut state) = chain_fixture();
         doc.materials.insert("B".into(), "Brass".into());
         doc.file_materials.insert("B".into(), "Brass".into());
-        let brass = Look { name: "Brass".into(), color: [208, 172, 88], opacity: 1.0, pbr: None };
+        let brass = Look { name: "Brass".into(), color: [208, 172, 88], opacity: 1.0, pbr: None, origin: None };
         // No colour of its own: the material's look.
         assert_eq!(doc.model_body_look(&state.bodies[0]), Some(brass.clone()));
         assert_eq!(doc.model_display_look(&state.bodies[0]), Some(brass.clone()));
@@ -1200,7 +1368,7 @@ mod tests {
     #[test]
     fn a_material_assigned_after_import_shows_over_the_file_colour() {
         let (mut doc, mut state) = chain_fixture();
-        let brass = Look { name: "Brass".into(), color: [208, 172, 88], opacity: 1.0, pbr: None };
+        let brass = Look { name: "Brass".into(), color: [208, 172, 88], opacity: 1.0, pbr: None, origin: None };
         let carried = Look::imported([51, 102, 153], 1.0, None);
         state.bodies[0].imported = Some(std::sync::Arc::new(ImportedLook { color: Some([0.2, 0.4, 0.6]), ..Default::default() }));
         let shown = |doc: &Document, state: &crate::ModelState| doc.model_display_look(&state.bodies[0]);
@@ -1337,7 +1505,9 @@ mod tests {
     }
 
     fn reference_apply_overrides(doc: &Document, b: &crate::ModelBody, out: &mut Vec<(usize, Look)>) {
-        for f in doc.appearances.faces.iter().filter(|f| f.body == b.definition_name()) {
+        let overrides: Vec<&FaceLook> = doc.appearances.faces.iter().filter(|f| f.body == b.definition_name()).collect();
+        let seam_adj = seam_adjacency(b);
+        for f in overrides {
             let (p, look) = (crate::apply_point(&b.source_transform, f.point), f.look.clone());
             if f.strict_name {
                 let Some(name) = f.name.as_ref() else { continue };
@@ -1359,11 +1529,16 @@ mod tests {
                 continue;
             }
             if let Some(n) = &f.name {
-                let named: Vec<usize> = (0..b.body.face_count()).filter(|i| crate::name_lookup::face_has_name(b, *i, n)).collect();
+                let named: Vec<usize> = (0..b.body.face_count()).filter(|i| crate::name_lookup::face_has_look(b, *i, n)).collect();
                 let hits = if crate::name_lookup::is_split_piece_match(b, n, &named) {
-                    named
+                    seam_joined(&seam_adj, &crate::naming::faces_with_stem(b, n), named)
                 } else if named.is_empty() {
-                    near_pieces(b, crate::naming::faces_with_stem(b, n), p)
+                    let candidates = crate::naming::faces_with_stem(b, n);
+                    if crate::history_names::names_split_piece(n) {
+                        near_seam_pieces(b, &seam_adj, &candidates, p)
+                    } else {
+                        near_pieces(b, candidates, p)
+                    }
                 } else {
                     joined(b, &crate::naming::faces_with_stem(b, n), named)
                 };
@@ -1660,6 +1835,288 @@ mod tests {
             doc.appearances.faces.len(),
         );
         assert!(last_len > 0);
+    }
+
+    /// Regression for #34786: splitting a cylindrical face with a two-line radial sketch creates
+    /// three sibling pieces (the 270-degree main body and two 45-degree stripe halves separated by
+    /// the seam). Assigning a face appearance to the two stripe pieces must colour only those two
+    /// pieces and leave the unassigned 270-degree sibling with the body appearance.
+    #[test]
+    fn split_cylinder_face_appearance_stays_on_assigned_pieces_only() {
+        let mut doc = Document::new("split_cylinder_appearance");
+        let sk1: crate::FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "sketch",
+            "plane": {"type": "origin", "name": "YZ"},
+            "sketch": {
+                "points": [
+                    {"fixed": true, "id": "origin", "pos": [0.0, 0.0]}
+                ],
+                "curves": [
+                    {"type": "circle", "id": "c1", "c": 0, "r": 4.0, "construction": false}
+                ],
+                "constraints": [],
+                "counters": {"c": 1, "p": 0}
+            }
+        }))
+        .unwrap();
+        let sk1_id = doc.add_feature(sk1, Some("Profile")).unwrap();
+        let ext: crate::FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "extrude",
+            "sketch": sk1_id,
+            "profiles": {"type": "all"},
+            "extent": {"convention": "total_distance", "direction": "positive", "distance": "11.5 mm"},
+            "operation": "new_body",
+        }))
+        .unwrap();
+        doc.add_feature(ext, Some("Cylinder")).unwrap();
+        let sk2: crate::FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "sketch",
+            "plane": {"type": "offset", "base": {"type": "origin", "name": "YZ"}, "distance": "11.5"},
+            "sketch": {
+                "points": [
+                    {"fixed": true, "id": "origin", "pos": [0.0, 0.0]},
+                    {"fixed": false, "id": "p1", "pos": [6.0, 6.0]},
+                    {"fixed": false, "id": "p2", "pos": [6.0, -6.0]}
+                ],
+                "curves": [
+                    {"type": "line", "id": "l1", "a": 0, "b": 1, "construction": false},
+                    {"type": "line", "id": "l2", "a": 0, "b": 2, "construction": false}
+                ],
+                "constraints": [],
+                "counters": {"l": 2, "p": 2}
+            }
+        }))
+        .unwrap();
+        let sk2_id = doc.add_feature(sk2, Some("SplitLines")).unwrap();
+        let split: crate::FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "split_face",
+            "faces": [[5.75, 4.0, 0.0]],
+            "plane": {"type": "origin", "name": "YZ"},
+            "sketch": sk2_id,
+            "loops": true,
+        }))
+        .unwrap();
+        doc.add_feature(split, Some("SplitCylinder")).unwrap();
+
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let errs: Vec<_> = model.results.iter().filter_map(|r| r.error.as_deref().map(|e| (r.name.as_str(), e))).collect();
+        assert!(errs.is_empty(), "{errs:?}");
+        let body = &model.state().bodies[0];
+        let names = crate::naming::names(body);
+        let side_faces: Vec<(usize, String, Option<String>)> = names
+            .faces
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.contains(":side:c1"))
+            .map(|(i, n)| (i, n.clone(), names.info.get(i).and_then(|info| info.former.clone())))
+            .collect();
+        assert_eq!(side_faces.len(), 3, "cylinder side should be split into 3 pieces, got {side_faces:?}");
+
+        let body_look = Look::custom([0x2c, 0x2e, 0x32], 1.0);
+        let stripe_look = Look::custom([0xc8, 0xcc, 0xd0], 1.0);
+        let black_look = Look::custom([0x10, 0x10, 0x10], 1.0);
+        doc.appearances.bodies.insert(body.name.clone(), body_look);
+        let centres = crate::naming::face_centres(body).unwrap();
+        // Identify the two narrow 45-degree stripe pieces (near +Y, y > 2) vs the 270-degree piece.
+        let mut stripe_faces = Vec::new();
+        let mut back_face = None;
+        for (idx, name, former) in &side_faces {
+            let c = centres[*idx];
+            if c.y > 2.0 {
+                stripe_faces.push((*idx, name.clone(), former.clone(), c));
+            } else {
+                back_face = Some((*idx, name.clone(), former.clone(), c));
+            }
+        }
+        assert_eq!(stripe_faces.len(), 2, "expected 2 stripe faces near +Y, side_faces={side_faces:?}");
+        let (back_idx, back_name, back_former, back_pt) = back_face.expect("expected 1 unassigned 270-degree back face");
+
+        // Subcase 1: live split-role names (`F2:side:c1#[F4:split:right]#1`, `#2`) share colour
+        // across the cylinder's own seam, where the last colour given to either half wins, and never
+        // bleed across the split lines onto the unassigned 270-degree sibling (`#[F4:split:left]`).
+        doc.appearances.faces.push(FaceLook {
+            body: body.name.clone(),
+            point: stripe_faces[0].3,
+            look: stripe_look.clone(),
+            name: Some(stripe_faces[0].1.clone()),
+            strict_name: false,
+            certificate: None,
+        });
+        let single_colors = doc.face_colors(body);
+        assert_eq!(
+            single_colors.len(),
+            2,
+            "painting one seam half (`{}`) must colour its unassigned seam twin (`{}`) without bleeding onto `{back_name}`, got {single_colors:?}",
+            stripe_faces[0].1,
+            stripe_faces[1].1,
+        );
+        assert!(single_colors.iter().all(|(i, l)| *i != back_idx && l == &stripe_look));
+        // Painted again on the other side of the seam, the whole stripe takes the last colour.
+        for reverse in [false, true] {
+            let mut distinct_doc = doc.clone();
+            distinct_doc.appearances.faces = vec![
+                FaceLook {
+                    body: body.name.clone(),
+                    point: stripe_faces[0].3,
+                    look: stripe_look.clone(),
+                    name: Some(stripe_faces[0].1.clone()),
+                    strict_name: false,
+                    certificate: None,
+                },
+                FaceLook {
+                    body: body.name.clone(),
+                    point: stripe_faces[1].3,
+                    look: black_look.clone(),
+                    name: Some(stripe_faces[1].1.clone()),
+                    strict_name: false,
+                    certificate: None,
+                },
+            ];
+            if reverse {
+                distinct_doc.appearances.faces.reverse();
+            }
+            let distinct = distinct_doc.face_colors(body);
+            assert_eq!(distinct.len(), 2, "reverse={reverse}: {distinct:?}");
+            let last = if reverse { &stripe_look } else { &black_look };
+            assert!(distinct.iter().all(|(_, l)| l == last), "reverse={reverse}: {distinct:?}");
+            assert!(distinct.iter().all(|(i, _)| *i != back_idx), "reverse={reverse}: {distinct:?}");
+        }
+        doc.appearances.faces.push(FaceLook {
+            body: body.name.clone(),
+            point: stripe_faces[1].3,
+            look: stripe_look.clone(),
+            name: Some(stripe_faces[1].1.clone()),
+            strict_name: false,
+            certificate: None,
+        });
+        let colors = doc.face_colors(body);
+        assert_eq!(colors.len(), 2, "live split-role names must colour only the 2 stripe faces, got {colors:?}");
+        assert!(colors.iter().all(|(i, _)| *i != back_idx), "unassigned `{back_name}` must not receive stripe override");
+
+        // Subcase 2: numbered piece names matching the split faces' `former` names (`F2:side:c1#2`,
+        // `F2:side:c1#3`) must also stay on those pieces alone instead of flooding via `joined()`
+        // onto the unassigned 270-degree sibling.
+        let mut former_doc = doc.clone();
+        former_doc.appearances.faces.clear();
+        for (_, _, former, pt) in &stripe_faces {
+            let former = former.clone().expect("split piece keeps its numbered former name");
+            former_doc.appearances.faces.push(FaceLook {
+                body: body.name.clone(),
+                point: *pt,
+                look: stripe_look.clone(),
+                name: Some(former),
+                strict_name: false,
+                certificate: None,
+            });
+        }
+        let former_colors = former_doc.face_colors(body);
+        assert_eq!(
+            former_colors.len(),
+            2,
+            "numbered former split names must colour only the 2 stripe faces (back `{back_former:?}` idx={back_idx} must stay unassigned), got {former_colors:?}"
+        );
+        assert!(former_colors.iter().all(|(i, _)| *i != back_idx));
+
+        // Subcase 3 (#34786 verbatim): when the three split pieces carry live numbered names
+        // `F2:side:c1#1` (270 deg), `F2:side:c1#2` and `F2:side:c1#3` (45 deg each), assigning
+        // `#C8CCD0` to `#2` and `#3` must leave `#1` unassigned, and assigning black to `#1`
+        // afterwards must leave `#2` and `#3` with `#C8CCD0`.
+        let mut numbered_names = names.faces.as_ref().clone();
+        let mut numbered_info = names.info.clone();
+        numbered_names[back_idx] = "F2:side:c1#1".into();
+        numbered_info[back_idx].former = None;
+        numbered_names[stripe_faces[0].0] = "F2:side:c1#2".into();
+        numbered_info[stripe_faces[0].0].former = None;
+        numbered_names[stripe_faces[1].0] = "F2:side:c1#3".into();
+        numbered_info[stripe_faces[1].0].former = None;
+        let mut numbered_body = body.clone();
+        numbered_body.names =
+            crate::naming::NameCell::saved(std::sync::Arc::new(crate::history_names::Names::new(numbered_names, numbered_info)), Some(4));
+        let mut numbered_doc = doc.clone();
+        numbered_doc.appearances.faces = vec![
+            FaceLook {
+                body: body.name.clone(),
+                point: stripe_faces[0].3,
+                look: stripe_look.clone(),
+                name: Some("F2:side:c1#2".into()),
+                strict_name: false,
+                certificate: None,
+            },
+            FaceLook {
+                body: body.name.clone(),
+                point: stripe_faces[1].3,
+                look: stripe_look.clone(),
+                name: Some("F2:side:c1#3".into()),
+                strict_name: false,
+                certificate: None,
+            },
+        ];
+        let numbered_colors = numbered_doc.face_colors(&numbered_body);
+        assert_eq!(
+            numbered_colors.len(),
+            2,
+            "numbered split pieces #2 and #3 must not bleed onto unassigned #1 (idx={back_idx}), got {numbered_colors:?}"
+        );
+        assert!(numbered_colors.iter().all(|(i, _)| *i != back_idx));
+        // Now assign black to #1: #2 and #3 must keep their stripe appearance.
+        numbered_doc.appearances.faces.push(FaceLook {
+            body: body.name.clone(),
+            point: back_pt,
+            look: black_look.clone(),
+            name: Some("F2:side:c1#1".into()),
+            strict_name: false,
+            certificate: None,
+        });
+        let after_black = numbered_doc.face_colors(&numbered_body);
+        assert_eq!(after_black.len(), 3, "all 3 split faces should now have distinct overrides, got {after_black:?}");
+        assert!(after_black.iter().any(|(i, l)| *i == back_idx && l == &black_look), "face #1 must be black");
+        for &(idx, _, _, _) in &stripe_faces {
+            assert!(after_black.iter().any(|(i, l)| *i == idx && l == &stripe_look), "stripe face {idx} must keep #C8CCD0");
+        }
+
+        // Control: an appearance assigned to the original unsplit face (`F2:side:c1`, no `#k`
+        // or split role) still reaches all three split pieces.
+        let mut whole_doc = doc.clone();
+        whole_doc.appearances.faces = vec![FaceLook {
+            body: body.name.clone(),
+            point: back_pt,
+            look: stripe_look.clone(),
+            name: Some("F2:side:c1".into()),
+            strict_name: false,
+            certificate: None,
+        }];
+        let whole_colors = whole_doc.face_colors(&numbered_body);
+        assert_eq!(whole_colors.len(), 3, "whole-face override must still cover all 3 split pieces, got {whole_colors:?}");
+
+        // Whole-face override followed by a single seam-piece override: both seam-connected
+        // stripe halves take the new stripe override, while the back piece keeps the whole-face
+        // colour across the split lines.
+        let mut layered_doc = doc.clone();
+        layered_doc.appearances.faces = vec![
+            FaceLook {
+                body: body.name.clone(),
+                point: back_pt,
+                look: black_look.clone(),
+                name: Some("F2:side:c1".into()),
+                strict_name: false,
+                certificate: None,
+            },
+            FaceLook {
+                body: body.name.clone(),
+                point: stripe_faces[0].3,
+                look: stripe_look.clone(),
+                name: Some(stripe_faces[0].1.clone()),
+                strict_name: false,
+                certificate: None,
+            },
+        ];
+        let layered = layered_doc.face_colors(body);
+        assert_eq!(layered.len(), 3, "layered overrides should colour all 3 pieces, got {layered:?}");
+        assert!(layered.iter().any(|(i, l)| *i == back_idx && l == &black_look), "back face keeps whole-face override");
+        for &(idx, _, _, _) in &stripe_faces {
+            assert!(layered.iter().any(|(i, l)| *i == idx && l == &stripe_look), "seam half {idx} takes stripe override");
+        }
     }
     mod starter_pack {
         use crate::appearance::Look;

@@ -213,6 +213,57 @@ fn fillet_preview_keeps_moving_while_its_radius_changes() {
     }
 }
 
+/// A coil's pitch dragged (#34540): each finished coil shows while the next pitch computes, as a
+/// distance does; before, every one was dropped until the slider held still. Its height above
+/// the base grows by `revolutions` times the pitch step, so the shown coil is the finished one.
+#[test]
+fn coil_preview_keeps_moving_while_its_pitch_changes() {
+    let s = solidcraft_engine_app::session_new(solidcraft_engine::doc::Document::new("Coil drag"));
+    let coil = |pitch: i32| vec![("solid.coil".into(), json!({"diameter":40,"revolutions":2,"pitch":pitch,"section_size":3}))];
+    let mut pv = PreviewState::default();
+    let mut tops = Vec::new();
+    for (finished, wanted) in [(8, 9), (9, 10), (10, 10)] {
+        let (old, new) = (coil(finished), coil(wanted));
+        let old_key = job_key(&old, s.revision, colors());
+        let key = job_key(&new, s.revision, colors());
+        assert!(stream_key(&old, s.revision, colors()).is_some(), "a coil's pitch streams");
+        let (tx, rx) = std::sync::mpsc::channel();
+        pv.running = Some((old_key, rx));
+        pv.running_tool = false;
+        pv.running_stream_key = stream_key(&old, s.revision, colors());
+        tx.send(WorkerResult::settled(compute(&s, &old, colors()))).unwrap();
+        pv.poll(key, stream_key(&new, s.revision, colors()));
+        assert!(pv.active && pv.error.is_none(), "the finished pitch shows during the drag: {:?}", pv.error);
+        assert_eq!(pv.shown_key, Some(old_key));
+        assert_eq!(pv.shown_key == Some(key), finished == wanted, "only the final pitch satisfies the latest request");
+        assert!(pv.running.is_none());
+        tops.push(pv.bounds.max.z);
+    }
+    // Two turns: one more mm of pitch lifts the helix's end by 2 mm. The top is read off the
+    // drawn mesh's end cap, whose tilt follows the pitch, so within a quarter mm.
+    assert!(tops.windows(2).all(|w| (w[1] - w[0] - 2.0).abs() < 0.25), "{tops:?}");
+    let base = coil(8);
+    for (field, value) in
+        [("axis", json!("X")), ("section", json!("square")), ("clockwise", json!(true)), ("base", json!([5, 0, 0])), ("operation", json!("new"))]
+    {
+        let mut changed = base.clone();
+        changed[0].1[field] = value;
+        assert_ne!(stream_key(&base, 7, colors()), stream_key(&changed, 7, colors()), "changed {field} is another setup");
+    }
+    for (command, field, from, to) in [
+        ("solid.box", "height", 10, 20),
+        ("solid.cylinder", "diameter", 4, 6),
+        ("solid.cone", "top_radius", 1, 2),
+        ("solid.sphere", "radius", 3, 5),
+        ("solid.torus", "minor", 1, 2),
+        ("solid.wedge", "length", 10, 12),
+    ] {
+        let at = |v: i32| vec![(command.to_string(), json!({ field: v }))];
+        assert!(stream_key(&at(from), 7, colors()).is_some(), "{command} {field} streams");
+        assert_eq!(stream_key(&at(from), 7, colors()), stream_key(&at(to), 7, colors()), "{command} {field}");
+    }
+}
+
 /// Edges picked one after another (#7167): the preview of the previous selection, still
 /// running, is left behind and asked to stop, so the current selection's starts at once instead
 /// of after it. `DETACHED` jobs are left behind at most: while they run, the next obsolete one is
@@ -354,11 +405,12 @@ fn a_rectangular_pattern_preview_leaves_runs_for_old_values_behind() {
     drop(tx);
 }
 
-/// A loft preview left behind by a dragged end arrow stops inside the kernel's check that its
-/// walls do not fold (#28187). Both ends turned in by 60 degrees at strength 2.9 fold, and the
-/// kernel takes about 6 seconds (on an M1 Pro) to refuse that. Cancelled once the loft is being
-/// built, the job ends within moments, so the drag's latest value need not wait for it: the
-/// check stops at its next patch, not after it ran out its budget.
+/// A loft preview left behind by a dragged end arrow stops within moments of being cancelled
+/// (#28187), so the drag's latest value need not wait for it. Both ends turned in by 60 degrees at
+/// strength 2.9 fold. The kernel's check that the walls do not fold used to take about 6 seconds
+/// (on an M1 Pro) to refuse that; since solidcore#3767 its search gives up once it stops making
+/// progress, well under a second. Cancelled as soon as the loft is being built, the job ends either
+/// cancelled inside its kernel work or with the loft's fold refusal, and either way within 2 s.
 #[test]
 fn a_folding_loft_preview_left_behind_stops_inside_its_check() {
     let mut s = solidcraft_engine_app::session_new(solidcraft_engine::doc::Document::new("Folding loft"));
@@ -386,7 +438,6 @@ fn a_folding_loft_preview_left_behind_stops_inside_its_check() {
         assert!(t0.elapsed() < std::time::Duration::from_secs(30), "the preview never reached the loft");
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    std::thread::sleep(std::time::Duration::from_millis(300));
     progress.cancel();
     let cancelled = std::time::Instant::now();
     let job = rx.recv_timeout(std::time::Duration::from_secs(60)).expect("the cancelled preview ends");
@@ -396,7 +447,7 @@ fn a_folding_loft_preview_left_behind_stops_inside_its_check() {
         Err(e) => Some(e.clone()),
     };
     let error = error.expect("a cancelled loft builds nothing");
-    assert!(error.contains("cancelled"), "the loft ends cancelled: {error}");
+    assert!(error.contains("cancelled") || error.contains("may fold"), "the loft ends cancelled or refused as folding: {error}");
     assert!(stopped < std::time::Duration::from_secs(2), "the check ran on for {stopped:?} after the cancel");
 }
 

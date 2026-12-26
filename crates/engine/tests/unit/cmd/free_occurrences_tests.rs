@@ -133,14 +133,26 @@ fn listed(reply: &Value, key: &str) -> Vec<u64> {
     reply[key].as_array().map(|l| l.iter().filter_map(|o| o["occurrence"].as_u64()).collect()).unwrap_or_default()
 }
 
-/// The mirror image of the rigidly held bracket has no joint of its own, but it follows the
-/// bracket: it is listed apart, with the occurrence it follows, not as free.
+/// A mirror image that follows its source inherits its source's DOF: mirroring the rigidly held
+/// bracket leaves the image with dof 0 (neither free nor driven, matching pattern copies of a
+/// held part, #34530), while mirroring a free part lists the image apart under `driven`, not as
+/// free.
 #[test]
 fn a_mirror_image_that_follows_its_source_is_driven_not_free() {
     let mut s = assembly();
     let before = run(&mut s, "inspect.free_occurrences", json!({}));
     assert!(before.get("driven").is_none(), "nothing follows another yet: {before}");
+
+    // Mirror of rigidly held Bracket (dof 0): inherits dof 0, so neither free nor driven.
     let r = run(&mut s, "component.mirror", json!({"components": ["Bracket"], "plane": "YZ"}));
+    let held_image = r["mirrored"][0]["occurrence"].as_u64().unwrap();
+    let r = run(&mut s, "inspect.free_occurrences", json!({}));
+    assert!(!listed(&r, "occurrences").contains(&held_image), "held mirror image is not free: {r}");
+    assert!(r.get("driven").is_none(), "held mirror image has dof 0, so not driven-free: {r}");
+    assert_eq!(r["summary"], before["summary"], "the held image adds nothing free: {r}");
+
+    // Mirror of free Loose (dof 6): inherits dof 6 > 0, so listed under driven, not free.
+    let r = run(&mut s, "component.mirror", json!({"components": ["Loose"], "plane": "YZ"}));
     let image = r["mirrored"][0]["occurrence"].as_u64().unwrap();
     let name = s.doc.occurrences.iter().find(|o| o.id == image).map(|o| o.name.clone()).unwrap();
 
@@ -149,7 +161,7 @@ fn a_mirror_image_that_follows_its_source_is_driven_not_free() {
     assert_eq!(r["summary"], before["summary"], "the image adds nothing free: {r}");
     assert_eq!(
         r["driven"],
-        json!([{"occurrence": image, "name": name, "follows": occ(&s, "Bracket"), "follows_name": "Bracket:1", "by": "mirror"}]),
+        json!([{"occurrence": image, "name": name, "follows": occ(&s, "Loose"), "follows_name": "Loose:1", "by": "mirror"}]),
         "{r}"
     );
     // Asked for by name, it is still apart.

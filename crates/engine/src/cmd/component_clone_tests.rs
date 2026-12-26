@@ -38,6 +38,30 @@ fn coincident_independent_primitives_keep_their_own_semantic_faces() {
     assert!(!b_names.contains(&format!("F{first}:+z")));
 }
 
+/// A revolve about a line of another sketch, copied with its component, turns about the copy's line:
+/// moving the original's line leaves the copy as it was (#36963).
+#[test]
+fn a_copied_revolve_turns_about_the_copied_sketchs_line() {
+    let mut s = Session::default();
+    let part = component(&mut s, "Part");
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Axis"}));
+    run(&mut s, "sketch.line", json!({"points":[[-5,-5],[-5,5]],"ids":["middle"],"construction":true}));
+    run(&mut s, "sketch.constraint.vertical", json!({"line":"middle"}));
+    let beside = run(&mut s, "sketch.dimension", json!({"entities":["origin","middle.start"],"type":"horizontal","value":5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Profile"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[10,0],"p1":[20,10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch":"Profile","axis":{"sketch":"Axis","curve":"middle"}}));
+    let copied = copy(&mut s, part)["component"].as_u64().unwrap();
+    // A 10 mm square whose centre is 20 mm from the axis, then 25 mm.
+    let ring = |radius: f64| 100.0 * std::f64::consts::TAU * radius;
+    near(volume(&mut s, copied), ring(20.0));
+    run(&mut s, "parameters.change", json!({"name":beside["param"],"expression":"10 mm"}));
+    near(volume(&mut s, part), ring(25.0));
+    near(volume(&mut s, copied), ring(20.0));
+}
+
 #[test]
 fn nested_definition_dag_and_histories_are_independent() {
     let mut s = Session::default();
@@ -231,6 +255,62 @@ fn reassigned_join_fillet_copy_preserves_external_and_owned_faces() {
         check(&mut reopened, new, 0.5);
         check(&mut reopened, part, 1.0);
     }
+}
+
+#[test]
+fn paste_new_tells_a_cut_bodys_faces_from_its_kept_tools() {
+    // The 10 x 10 pocket is 5 deep, and its walls are named after the kept tool's sides (#35519).
+    let quarter = 1.0 - std::f64::consts::FRAC_PI_4;
+    for (edges, body, radius) in [
+        // A pocket corner gains the fillet's section over the pocket's depth, the key's own loses it over its height.
+        (json!([[15, 10, 7]]), json!("Plate"), quarter * 5.0),
+        (json!([[15, 10, 12]]), json!("Key"), -quarter * 10.0),
+        (json!([[15, 10, 12], [0, 0, 5]]), Value::Null, -quarter * 20.0),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Plate"}));
+        run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[15,10,5],"body_name":"Key"}));
+        run(&mut s, "solid.combine", json!({"target":"Plate","tools":["Key"],"operation":"cut","keep_tools":true}));
+        let part = run(&mut s, "component.create", json!({"name":"Lid","activate":false}))["component"].as_u64().unwrap();
+        run(&mut s, "component.move_bodies", json!({"component":part,"bodies":["Plate","Key"]}));
+        run(&mut s, "component.activate", json!({"component":part}));
+        let mut fillet = json!({"edges":edges,"radius":1});
+        if !body.is_null() {
+            fillet["body"] = body;
+        }
+        run(&mut s, "solid.fillet", fillet);
+        let expected = 40.0 * 30.0 * 10.0 - 500.0 + 1000.0 + radius;
+        near(volume(&mut s, part), expected);
+        let new = copy(&mut s, part)["component"].as_u64().unwrap();
+        near(volume(&mut s, new), expected);
+        near(volume(&mut s, part), expected);
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!(reopened.doc.features.iter().all(|f| reopened.model.result(f.id).is_some_and(|r| r.error.is_none())));
+        near(volume(&mut reopened, new), expected);
+    }
+}
+
+#[test]
+fn paste_new_keeps_a_sketch_on_a_cut_body_and_its_kept_tool_apart() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Plate"}));
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[15,10,5],"body_name":"Key"}));
+    run(&mut s, "solid.combine", json!({"target":"Plate","tools":["Key"],"operation":"cut","keep_tools":true}));
+    let part = run(&mut s, "component.create", json!({"name":"Lid","activate":false}))["component"].as_u64().unwrap();
+    run(&mut s, "component.move_bodies", json!({"component":part,"bodies":["Plate","Key"]}));
+    run(&mut s, "component.activate", json!({"component":part}));
+    let id = run(&mut s, "sketch.create", json!({"plane":"XY"}))["sketch"].as_u64().unwrap();
+    // One edge of the pocket's floor and one of the key's top: the other body also has a face named as each edge's side is (#35519).
+    run(&mut s, "sketch.project", json!({"refs":[{"edge":[15,15,5],"body":"Plate"},{"edge":[20,10,15],"body":"Key"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let new = copy(&mut s, part)["component"].as_u64().unwrap();
+    let copied = s.doc.features.iter().find(|f| f.component == new && matches!(f.kind, solidcraft_doc::FeatureKind::Sketch { .. })).unwrap().id;
+    let names = |id: u64| -> Vec<_> { s.doc.sketch(id).unwrap().links.iter().filter_map(|link| link.edge_name.clone()).collect() };
+    assert_eq!(names(id).len(), 2);
+    let [plate, key] = names(copied).try_into().unwrap();
+    // Each edge is on the import of its own body.
+    let import = |name: &str| name.split(':').next().unwrap().to_string();
+    assert_ne!(import(&plate), import(&key), "{plate} {key}");
 }
 
 #[test]
@@ -706,32 +786,88 @@ fn transferred_frozen_face_paint_ignores_consumed_legacy_offset() {
 }
 
 #[test]
+fn copy_boundary_distance_reads_the_round_wall() {
+    use cad_values::Vec3;
+    let cylinder = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 10., 10.).unwrap();
+    let m = solidcraft_kernel::measure(&cylinder).unwrap();
+    assert_eq!((m.faces, m.edges, m.vertices, m.shells), (3, 3, 2, 1));
+    // At mid-height, 6² + 8² = 10² puts the point on the wall. A chord cuts inside it.
+    let point = Vec3::new(6., 8., 5.);
+    let distance = super::closest_boundary(&cylinder, point).unwrap().unwrap().distance;
+    assert!(distance <= 1e-8, "the point is on the wall, measured {distance} mm away");
+    let distance = super::closest_boundary(&cylinder, Vec3::new(6.6, 8.8, 5.)).unwrap().unwrap().distance;
+    assert!((distance - 1.).abs() <= 1e-8, "radius 11 is 1 mm outside the wall, measured {distance} mm away");
+    let wider = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 10.02, 10.).unwrap();
+    // At radius 10.01, the point is void in the first cylinder and stock in the wider one.
+    assert!(!super::material_probes_match(&cylinder, &wider, &[Vec3::new(6.006, 8.008, 5.)], 1e-5).unwrap());
+}
+
+#[test]
+fn copy_boundary_match_allows_different_vertex_tolerances() {
+    use cad_values::Vec3;
+    use solidcraft_kernel::PointClass;
+    let a = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 10.)).unwrap();
+    let mut record = a.try_record().unwrap().clone();
+    record.vertices.iter_mut().find(|vertex| vertex.point == [0.; 3]).unwrap().tolerance = 1e-4;
+    let b = solidcraft_kernel::Body::from_record(record).unwrap();
+    let p = Vec3::new(2.5e-5, 5e-5, 5e-5);
+    assert_eq!(a.classify_point(p).unwrap(), PointClass::Inside);
+    assert_eq!(b.classify_point(p).unwrap(), PointClass::OnBoundary);
+    assert!(super::material_probes_match(&a, &b, &[p], a.tolerance() + b.tolerance()).unwrap());
+}
+
+#[test]
+fn copy_boundary_match_accepts_a_surface_with_different_vertex_tolerances() {
+    use cad_values::Vec3;
+    use solidcraft_kernel::PointClass;
+    let cube = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 10.)).unwrap();
+    let a = solidcraft_kernel::copy_faces(&cube, &[Vec3::new(5., 5., 0.)]).unwrap();
+    assert!(a.is_surface());
+    assert_eq!((a.face_count(), a.edge_count()), (1, 4));
+    let mut record = a.try_record().unwrap().clone();
+    record.vertices.iter_mut().find(|vertex| vertex.point == [0.; 3]).unwrap().tolerance = 1e-4;
+    let b = solidcraft_kernel::Body::from_record(record).unwrap();
+    // 0.000056 mm outside the shared corner, only the raised tolerance reaches the point.
+    let p = Vec3::new(-2.5e-5, -5e-5, 0.);
+    assert_eq!(a.classify_point(p).unwrap(), PointClass::Outside);
+    assert_eq!(b.classify_point(p).unwrap(), PointClass::OnBoundary);
+    let reach = a.tolerance() + b.tolerance();
+    assert!(super::material_probes_match(&a, &b, &[p], reach).unwrap());
+    // A surface moved by 1 mm has no wall at that corner.
+    let moved_cube = solidcraft_kernel::box_solid(Vec3::new(1., 0., 0.), Vec3::new(11., 10., 10.)).unwrap();
+    let moved = solidcraft_kernel::copy_faces(&moved_cube, &[Vec3::new(6., 5., 0.)]).unwrap();
+    assert!(!super::material_probes_match(&moved, &b, &[p], reach).unwrap());
+    // Nor does a surface stand in for the solid it was copied from.
+    assert!(!super::material_probes_match(&cube, &b, &[p], reach).unwrap());
+}
+
+#[test]
 fn boundary_material_proof_requires_resolvable_stock_and_void() {
     use cad_values::Vec3;
-    let a = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 10.)).unwrap().mesh(&solidcraft_kernel::MeshTolerance::chord(1e-3)).unwrap();
-    let b = solidcraft_kernel::box_solid(Vec3::new(1e-5, 0., 0.), Vec3::new(10.00001, 10., 10.))
-        .unwrap()
-        .mesh(&solidcraft_kernel::MeshTolerance::chord(1e-3))
-        .unwrap();
+    use solidcraft_kernel::PointClass::{Inside, OnBoundary, Outside};
+    let a = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 10.)).unwrap();
+    let b = solidcraft_kernel::box_solid(Vec3::new(1e-5, 0., 0.), Vec3::new(10.00001, 10., 10.)).unwrap();
     let p = Vec3::new(5e-6, 5., 5.);
-    assert_ne!(a.contains(p), b.contains(p));
-    assert!((super::mesh_distance(&a, p) - 5e-6).abs() < 1e-12);
-    assert!((super::mesh_distance(&b, p) - 5e-6).abs() < 1e-12);
-    assert!(super::material_probe_matches(&a, &b, p, 1e-3, 1e-3));
-    let shifted = solidcraft_kernel::box_solid(Vec3::new(1., 0., 0.), Vec3::new(11., 10., 10.))
-        .unwrap()
-        .mesh(&solidcraft_kernel::MeshTolerance::chord(1e-3))
-        .unwrap();
-    assert!(!super::material_probe_matches(&a, &shifted, p, 1e-3, 1e-3));
-    let thin =
-        solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 1e-4)).unwrap().mesh(&solidcraft_kernel::MeshTolerance::chord(1e-6)).unwrap();
-    let thin_shifted = solidcraft_kernel::box_solid(Vec3::new(0., 0., 1e-4), Vec3::new(10., 10., 2e-4))
-        .unwrap()
-        .mesh(&solidcraft_kernel::MeshTolerance::chord(1e-6))
-        .unwrap();
+    // Both walls are 5 µm from p, within the kernel's boundary classification band.
+    assert_eq!(a.classify_point(p).unwrap(), OnBoundary);
+    assert_eq!(b.classify_point(p).unwrap(), OnBoundary);
+    assert!((super::closest_boundary(&a, p).unwrap().unwrap().distance - 5e-6).abs() < 1e-12);
+    assert!((super::closest_boundary(&b, p).unwrap().unwrap().distance - 5e-6).abs() < 1e-12);
+    assert!(super::material_probes_match(&a, &b, &[p], 1e-3).unwrap());
+    // The walls are 0.0001 mm from the midpoint, within the 0.001 mm comparison reach.
+    // The midpoint is far enough from each wall to have opposite material classes.
+    let farther = solidcraft_kernel::box_solid(Vec3::new(2e-4, 0., 0.), Vec3::new(10.0002, 10., 10.)).unwrap();
+    let between = Vec3::new(1e-4, 5., 5.);
+    assert_eq!(a.classify_point(between).unwrap(), Inside);
+    assert_eq!(farther.classify_point(between).unwrap(), Outside);
+    assert!(super::material_probes_match(&a, &farther, &[between], 1e-3).unwrap());
+    let shifted = solidcraft_kernel::box_solid(Vec3::new(1., 0., 0.), Vec3::new(11., 10., 10.)).unwrap();
+    assert!(!super::material_probes_match(&a, &shifted, &[p], 1e-3).unwrap());
+    let thin = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 1e-4)).unwrap();
+    let thin_shifted = solidcraft_kernel::box_solid(Vec3::new(0., 0., 1e-4), Vec3::new(10., 10., 2e-4)).unwrap();
     // Every resolvable replacement is void: thin ambiguous material is refused.
-    assert!(!super::material_probe_matches(&thin, &thin_shifted, Vec3::new(5., 5., 5e-5), 1e-3, 1e-3));
-    assert!(!super::material_probe_matches(&a, &b, p, f64::INFINITY, 1e-3));
+    assert!(!super::material_probes_match(&thin, &thin_shifted, &[Vec3::new(5., 5., 5e-5)], 1e-3).unwrap());
+    assert!(!super::material_probes_match(&a, &b, &[p], f64::INFINITY).unwrap());
 }
 
 #[test]
@@ -744,15 +880,13 @@ fn frozen_bore_boundary_copy_preserves_stock_void_and_reopen() {
         s
     };
     let mut s = bore(10.);
-    let source = s.model.state().body("Drilled").unwrap().body.mesh(&solidcraft_kernel::MeshTolerance::chord(1e-3)).unwrap();
-    // The exact R4 wall passes through x6; a chord may end either side of that
-    // cardinal angle, so its distance is bounded by the requested sag tolerance.
-    assert!(super::mesh_distance(&source, Vec3::new(6., 10., 5.)) <= 1e-3);
-    let shifted = bore(11.).model.state().body("Drilled").unwrap().body.mesh(&solidcraft_kernel::MeshTolerance::chord(1e-3)).unwrap();
-    let lost =
-        solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(30., 20., 10.)).unwrap().mesh(&solidcraft_kernel::MeshTolerance::chord(1e-3)).unwrap();
-    assert!(!super::material_probe_matches(&source, &shifted, Vec3::new(6.5, 10., 5.), 1e-3, 1e-3));
-    assert!(!super::material_probe_matches(&source, &lost, Vec3::new(10., 10., 5.), 1e-3, 1e-3));
+    let source = s.model.state().body("Drilled").unwrap().body.clone();
+    // At x = 10 - 4 the point lies on the exact R4 wall, regardless of the display chord.
+    assert!(super::closest_boundary(&source, Vec3::new(6., 10., 5.)).unwrap().unwrap().distance <= 1e-8);
+    let shifted = bore(11.).model.state().body("Drilled").unwrap().body.clone();
+    let lost = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(30., 20., 10.)).unwrap();
+    assert!(!super::material_probes_match(&source, &shifted, &[Vec3::new(6.5, 10., 5.)], 1e-3).unwrap());
+    assert!(!super::material_probes_match(&source, &lost, &[Vec3::new(10., 10., 5.)], 1e-3).unwrap());
     let created = run(&mut s, "component.from_bodies", json!({"bodies":["Drilled"]}));
     let part = created["components"][0]["component"].as_u64().unwrap();
     let copied = copy(&mut s, part)["component"].as_u64().unwrap();
@@ -2632,6 +2766,59 @@ fn a_part_pasted_from_another_design_keeps_its_images_offset() {
     near(image_centre(&target, &copy).z, original.z);
 }
 
+/// A part's quantity and built part number keep reading the parameters they name when the part is
+/// pasted into another design: those parameters come along, renamed where the name is taken.
+#[test]
+fn a_part_pasted_from_another_design_keeps_the_parameters_its_quantity_and_part_number_name() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"span","expression":"500 mm"}));
+    run(&mut s, "parameters.add", json!({"name":"code","expression":"7 mm"}));
+    let unit = run(&mut s, "component.create", json!({"name":"Unit","grounded":false}));
+    let (unit_id, occurrence) = (unit["component"].as_u64().unwrap(), unit["occurrence"].as_u64().unwrap());
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Cube"}));
+    let cable =
+        run(&mut s, "component.create", json!({"name":"Cable","parent":unit_id,"virtual":true,"bom_quantity":"2 * span + 50 mm"}))["component"]
+            .clone();
+    run(&mut s, "component.metadata.set", json!({"component":cable,"part_number_expression":"'CAB-' + number(code, 0)"}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    let mut target = Session::default();
+    run(&mut target, "parameters.add", json!({"name":"span","expression":"100 mm"}));
+    target.foreign_copy = Some(std::sync::Arc::new(crate::ForeignCopy::of(&s, Vec::new(), vec![vec![occurrence]]).unwrap()));
+    run(&mut target, "component.paste_from_design", json!({}));
+    let row =
+        |t: &mut Session| run(t, "assembly.bom", json!({}))["rows"].as_array().unwrap().iter().find(|r| r["definition"] == "Cable").cloned().unwrap();
+    let cable = row(&mut target);
+    assert_eq!((&cable["quantity"], &cable["part_number"]), (&json!(1050.0), &json!("CAB-7")), "{cable}");
+    // The target's own `span` stays as it was, and the copy follows its own parameter.
+    assert!(target.doc.params.iter().any(|p| p.name == "span" && p.expr == "100 mm"));
+    run(&mut target, "parameters.change", json!({"name":"span_2","expression":"700 mm"}));
+    let cable = row(&mut target);
+    assert_eq!(cable["quantity"], json!(1450.0), "{cable}");
+}
+
+/// Parameters named like the stand-ins used while renaming do not take each other's place.
+#[test]
+fn a_pasted_part_number_keeps_parameters_named_like_the_renaming_stand_ins() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"a","expression":"3 mm"}));
+    run(&mut s, "parameters.add", json!({"name":"__clone_reference_1","expression":"5 mm"}));
+    let part = run(&mut s, "component.create", json!({"name":"Part","virtual":true}));
+    run(
+        &mut s,
+        "component.metadata.set",
+        json!({"component":part["component"],"part_number_expression":"number(a, 0) + number(__clone_reference_1, 0)"}),
+    );
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    let occurrence = part["occurrence"].as_u64().unwrap();
+    let mut target = Session::default();
+    run(&mut target, "parameters.add", json!({"name":"a","expression":"100 mm"}));
+    target.foreign_copy = Some(std::sync::Arc::new(crate::ForeignCopy::of(&s, Vec::new(), vec![vec![occurrence]]).unwrap()));
+    run(&mut target, "component.paste_from_design", json!({}));
+    let rows = run(&mut target, "assembly.bom", json!({}))["rows"].clone();
+    let row = rows.as_array().unwrap().iter().find(|r| r["definition"] == "Part").unwrap();
+    assert_eq!(row["part_number"], json!("35"), "{row}");
+}
+
 /// Pasting a component into another design refuses a feature whose `body_features` references
 /// a feature outside the copied component tree, instead of silently copying a broken feature id.
 #[test]
@@ -2751,6 +2938,44 @@ fn paste_new_recovers_positional_face_name_on_frozen_body() {
 }
 
 #[test]
+fn a_component_of_seven_small_spheres_copies() {
+    let mut s = Session::default();
+    let id = component(&mut s, "Balls");
+    for i in 0..7 {
+        let name = format!("Ball{i}");
+        run(&mut s, "solid.sphere", json!({"radius": 4, "center": [10 * i, 0, 0], "operation": "new", "body_name": name}));
+    }
+    let before = volume(&mut s, id);
+    let copied = copy(&mut s, id);
+    near(volume(&mut s, copied["component"].as_u64().unwrap()), before);
+}
+
+#[test]
+fn a_component_of_forty_small_spheres_copies() {
+    // The check's budget is per body: forty spheres went far past the old component-wide sum.
+    let mut s = Session::default();
+    let id = component(&mut s, "Balls");
+    for i in 0..40 {
+        let name = format!("Ball{i}");
+        run(&mut s, "solid.sphere", json!({"radius": 4, "center": [10 * (i % 8), 10 * (i / 8), 0], "operation": "new", "body_name": name}));
+    }
+    let before = volume(&mut s, id);
+    let started = std::time::Instant::now();
+    let copied = copy(&mut s, id);
+    eprintln!("forty-sphere copy: {:?}", started.elapsed());
+    near(volume(&mut s, copied["component"].as_u64().unwrap()), before);
+}
+
+#[test]
+fn one_body_too_fine_to_check_is_refused_by_name() {
+    // 200 million probes over 756 per member: 264 550 boundary members across source and copy.
+    assert!(super::proof_work(132_275, 132_275).is_ok());
+    let refused = super::proof_work(132_276, 132_275).unwrap_err().to_string();
+    assert!(refused.contains("geometry verification exceeds copy work limit"), "{refused}");
+    assert!(super::proof_work(usize::MAX, usize::MAX).is_err());
+}
+
+#[test]
 fn namespace_component_copy_avoids_existing_text_names() {
     let mut source = solidcraft_doc::Document::new("source");
     source.create_parameter_group("servo", None, true).unwrap();
@@ -2769,4 +2994,406 @@ fn namespace_component_copy_avoids_existing_text_names() {
     assert!(table.columns.contains(&solidcraft_doc::config::Column::Param("servo_width_2".into())));
     let reopened = solidcraft_doc::Document::from_json(&target.doc.to_json()).unwrap();
     assert!(reopened.load_warnings.is_empty(), "{:?}", reopened.load_warnings);
+}
+
+#[test]
+fn a_copy_of_a_component_kept_out_of_the_history_bar_is_kept_out_too() {
+    let mut s = Session::default();
+    let knob = component(&mut s, "Knob");
+    box2(&mut s);
+    let inner = component(&mut s, "Shaft");
+    run(&mut s, "component.hide_history", json!({"component": knob}));
+    run(&mut s, "component.hide_history", json!({"component": inner}));
+    let copied = copy(&mut s, knob);
+    let new = copied["component"].as_u64().unwrap();
+    let hidden = |s: &Session, id: u64| s.doc.components.iter().find(|c| c.id == id).unwrap().history_hidden;
+    assert!(hidden(&s, new), "the copy of a hidden-history component shows its history");
+    let copies: Vec<u64> = s.doc.components.iter().filter(|c| c.id != knob && c.id != inner && c.id != new).map(|c| c.id).collect();
+    assert!(copies.iter().all(|c| hidden(&s, *c)), "{copies:?}");
+    // Showing the copy's history leaves the original's hidden.
+    run(&mut s, "component.show_history", json!({"component": new}));
+    assert!(hidden(&s, knob) && !hidden(&s, new));
+}
+
+#[test]
+fn swap_visibility_paste_new_maps_hidden_sketches_in_the_selected_assembly() {
+    let mut s = Session::default();
+    let assembly = component(&mut s, "Assembly");
+    let child = component(&mut s, "Part");
+    let sketch = run(&mut s, "sketch.create", json!({"plane":"XY","name":"Aux"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[3,3]}));
+    run(&mut s, "sketch.finish", json!({}));
+    box2(&mut s);
+    run(&mut s, "component.activate", json!({"component":0}));
+    let path = s.doc.first_path(child);
+    s.visibility.hidden_sketch_copies.entry(sketch).or_default().insert(path.clone());
+    let copy = copy(&mut s, assembly)["occurrence"].as_u64().unwrap();
+    let hidden = &s.visibility.hidden_sketch_copies;
+    assert_eq!(hidden.len(), 2);
+    assert!(hidden[&sketch].contains(&path));
+    let (&id, paths) = hidden.iter().find(|(id, _)| **id != sketch).unwrap();
+    let copy_path = s.doc.first_path(s.doc.feature(id).unwrap().component);
+    assert_eq!(copy_path.first(), Some(&copy));
+    assert_ne!(copy_path.last(), path.last());
+    assert!(paths.contains(&copy_path));
+}
+
+#[test]
+fn a_copy_of_a_component_shows_its_sketches_and_planes_as_the_original_does() {
+    let mut s = Session::default();
+    let knob = component(&mut s, "Knob");
+    let sketch = run(&mut s, "sketch.create", json!({"plane":"XY","name":"Aux"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[3,3]}));
+    run(&mut s, "sketch.finish", json!({}));
+    box2(&mut s);
+    let plane = run(&mut s, "construct.plane.offset", json!({"base":{"face":[1,1,2]},"offset":2,"name":"Above"}))["feature"].as_u64().unwrap();
+    s.visibility.hidden_sketches.push(sketch);
+    s.visibility.shown_sketches.push(sketch);
+    s.visibility.hidden_profiles.push(sketch);
+    s.visibility.shown_dimensions.push(sketch);
+    s.doc_mut().plane_extents.insert(plane, [0.0, 0.0, 9.0, 9.0]);
+    let new = copy(&mut s, knob)["component"].as_u64().unwrap();
+    let in_copy = |s: &Session, name: &str| s.doc.features.iter().find(|f| f.component == new && f.name.starts_with(name)).unwrap().id;
+    let (copied_sketch, copied_plane) = (in_copy(&s, "Aux"), in_copy(&s, "Above"));
+    let v = &s.visibility;
+    assert_eq!(v.hidden_sketches, [sketch, copied_sketch], "a hidden sketch is hidden in the copy");
+    assert_eq!(v.shown_sketches, [sketch, copied_sketch]);
+    assert_eq!(v.hidden_profiles, [sketch, copied_sketch]);
+    assert_eq!(v.shown_dimensions, [sketch, copied_sketch]);
+    assert_eq!(s.doc.plane_extents.get(&copied_plane), Some(&[0.0, 0.0, 9.0, 9.0]), "a plane dragged to a size keeps it");
+}
+
+/// An assembly with a part in it (a box and a sketch), nothing active: the assembly, its placement,
+/// the part, and the part's placement in it.
+fn assembly_with_a_part(s: &mut Session) -> [u64; 4] {
+    let made = run(s, "component.create", json!({"name": "Assembly", "grounded": false}));
+    let part = run(s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Block"}));
+    run(s, "sketch.create", json!({"name": "Outline", "plane": "XY"}));
+    run(s, "sketch.rectangle.two_point", json!({"p0": [-12, -8], "p1": [12, 8]}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "component.activate", json!({"component": 0}));
+    let id = |v: &Value, key: &str| v[key].as_u64().unwrap();
+    [id(&made, "component"), id(&made, "occurrence"), id(&part, "component"), id(&part, "occurrence")]
+}
+
+/// #37526: a part, or a folder, hidden inside an assembly is hidden in its Paste New copy, and
+/// showing it in the copy leaves the source's hidden.
+#[test]
+fn a_copy_of_an_assembly_hides_the_parts_and_folders_the_original_hides() {
+    let mut s = Session::default();
+    let [assembly, placed, _, inner] = assembly_with_a_part(&mut s);
+    let paste = |s: &mut Session| {
+        let made = run(s, "component.paste_new", json!({"component": assembly, "occurrence": placed, "translate": [40, 0, 0]}));
+        let (component, occurrence) = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());
+        vec![occurrence, s.doc.occurrences.iter().find(|o| o.parent == component).unwrap().id]
+    };
+    run(&mut s, "browser.visibility", json!({"paths": [[placed, inner]], "visible": false}));
+    let copy = paste(&mut s);
+    assert_eq!(s.visibility.hidden_occurrences, [vec![placed, inner], copy.clone()]);
+    assert!(!s.occurrence_visible(&copy) && s.occurrence_visible(&copy[..1]));
+    run(&mut s, "browser.visibility", json!({"paths": [copy], "visible": true}));
+    assert_eq!(s.visibility.hidden_occurrences, [vec![placed, inner]], "the original's part stays hidden");
+    run(&mut s, "browser.visibility", json!({"paths": [[placed, inner]], "visible": true}));
+
+    // Its folders: the part's own, and the assembly's.
+    let (part_key, own_key) = (format!("o:{placed}/{inner}/sketches"), format!("o:{placed}/bodies"));
+    run(&mut s, "browser.visibility", json!({"tree_folders": [part_key.clone(), own_key.clone()], "visible": false}));
+    let copy = paste(&mut s);
+    let copied = [format!("o:{}/{}/sketches", copy[0], copy[1]), format!("o:{}/bodies", copy[0])];
+    assert_eq!(s.visibility.hidden_folders, [part_key, own_key, copied[0].clone(), copied[1].clone()]);
+    assert!(s.visibility.hidden_occurrences.is_empty() && s.occurrence_visible(&copy));
+
+    // The assembly hidden whole: its copy shows, as before.
+    run(&mut s, "browser.visibility", json!({"paths": [[placed]], "visible": false}));
+    let copy = paste(&mut s);
+    assert_eq!(s.visibility.hidden_occurrences, [vec![placed]]);
+    assert!(s.occurrence_visible(&copy[..1]));
+}
+
+/// Another placement of the same component (`occurrence.copy`) hides the parts, folders and browser
+/// groups the original hides.
+#[test]
+fn another_placement_hides_the_parts_folders_and_groups_the_original_hides() {
+    let mut s = Session::default();
+    let [_, placed, part, inner] = assembly_with_a_part(&mut s);
+    let group = run(&mut s, "browser.group", json!({"component": part, "folder": "bodies", "items": ["Block"]}))["group"].as_u64().unwrap();
+    let (group_key, folder_key) = (format!("o:{placed}/{inner}/g{group}"), format!("o:{placed}/{inner}/sketches"));
+    run(&mut s, "browser.visibility", json!({"tree_folders": [group_key.clone(), folder_key.clone()], "visible": false}));
+    run(&mut s, "browser.visibility", json!({"paths": [[placed, inner]], "visible": false}));
+    let before = s.visibility.clone();
+    let made = run(&mut s, "occurrence.copy", json!({"occurrence": placed, "translate": [40, 0, 0]}))["occurrence"].as_u64().unwrap();
+    assert_eq!(s.visibility.hidden_occurrences, [vec![placed, inner], vec![made, inner]]);
+    let copied = [format!("o:{made}/{inner}/g{group}"), format!("o:{made}/{inner}/sketches")];
+    assert_eq!(s.visibility.hidden_folders, [group_key, folder_key, copied[0].clone(), copied[1].clone()]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.visibility, before, "undone with the copy");
+}
+
+#[test]
+fn a_copy_of_an_assembly_follows_the_parameters_its_parts_were_moved_by() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "dy", "expression": "10 mm"}));
+    let knob = component(&mut s, "Knob");
+    let kid = run(&mut s, "component.create", json!({"name": "Kid", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length":1,"width":1,"height":1,"body_name":"KidBox"}));
+    run(&mut s, "component.activate", json!({"component": knob}));
+    run(&mut s, "occurrence.move", json!({"occurrence": kid["occurrence"], "translate": ["0 mm", "dy", 0]}));
+    let copied = copy(&mut s, knob);
+    let new = copied["component"].as_u64().unwrap();
+    let placement = |s: &Session, owner: u64| s.doc.occurrences.iter().find(|o| o.parent == owner).unwrap().clone();
+    let (source, made) = (placement(&s, knob), placement(&s, new));
+    assert_eq!(made.expressed_moves.len(), 1, "the copy's part keeps the move it was typed with");
+    assert_eq!(made.expressed_moves[0].translate, source.expressed_moves[0].translate);
+    run(&mut s, "parameters.change", json!({"name": "dy", "expression": "25 mm"}));
+    let (source_after, made_after) = (placement(&s, knob), placement(&s, new));
+    let shift =
+        |a: &solidcraft_doc::Mat, b: &solidcraft_doc::Mat| -> Vec<f64> { a.iter().flatten().zip(b.iter().flatten()).map(|(a, b)| b - a).collect() };
+    let moved = shift(&source.transform, &source_after.transform);
+    assert!(moved.iter().any(|d| d.abs() > 1e-9), "the source's part follows the parameter");
+    assert_eq!(shift(&made.transform, &made_after.transform), moved, "the copy's part follows it by as much");
+}
+
+/// A material pasted from another design under a name this design has for another material is
+/// numbered within the 128 bytes a material library carries, so `library.export` still writes the
+/// design.
+#[test]
+fn a_pasted_materials_numbered_name_is_one_a_material_library_carries() {
+    // 64 two-byte characters: 128 bytes.
+    let name = "é".repeat(64);
+    let mut source = Session::default();
+    let part = component(&mut source, "Plate");
+    let occ = source.doc.occurrence_of(part).unwrap().id;
+    run(&mut source, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Plate"}));
+    run(&mut source, "material.create", json!({"name":name,"density_g_cm3":2}));
+    run(&mut source, "material.assign", json!({"bodies":["Plate"],"material":name}));
+    let mut target = Session {
+        foreign_copy: Some(std::sync::Arc::new(crate::ForeignCopy::of(&source, Vec::new(), vec![vec![occ]]).unwrap())),
+        ..Session::default()
+    };
+    run(&mut target, "material.create", json!({"name":name,"density_g_cm3":3}));
+    run(&mut target, "component.paste_from_design", json!({"translate":[0,80,0]}));
+    let made: Vec<&str> = target.doc.user_materials.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(made, [name.clone(), format!("{} (2)", "é".repeat(60))]);
+    let path = std::env::temp_dir().join(format!("solidcraft-pasted-material-{}.json", std::process::id()));
+    run(&mut target, "library.export", json!({"path":path,"overwrite":true}));
+    let _ = std::fs::remove_file(path);
+}
+
+/// A copy that is its original's own shape is not measured against it (#35940).
+#[test]
+fn a_pasted_component_equals_the_original_and_is_not_measured() {
+    let mut s = Session::default();
+    let part = component(&mut s, "Part");
+    box2(&mut s);
+    super::MEASURED.set(0);
+    let new = copy(&mut s, part)["component"].as_u64().unwrap();
+    assert_eq!(super::MEASURED.get(), 0, "an exact copy is not measured");
+    // A 2 mm cube: 2 * 2 * 2.
+    near(volume(&mut s, part), 8.0);
+    near(volume(&mut s, new), 8.0);
+}
+
+/// A body held with an offset, as the parts of an imported assembly are: its copy has the same
+/// offset, so it is not measured either (#35940).
+#[test]
+fn a_copied_body_with_the_same_offset_is_not_measured() {
+    let mut s = Session::default();
+    let part = component(&mut s, "Part");
+    box2(&mut s);
+    let offset = solidcraft_doc::rigid(cad_values::Vec3::new(7.0, -3.0, 11.0), cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.5);
+    s.doc_mut().body_offsets.insert("Cube".into(), offset);
+    s.refresh();
+    super::MEASURED.set(0);
+    let new = copy(&mut s, part)["component"].as_u64().unwrap();
+    assert_eq!(super::MEASURED.get(), 0, "an exact copy is not measured");
+    let state = s.model.state();
+    let copied = state.bodies.iter().find(|b| s.doc.model_body_component(b) == new).unwrap();
+    assert_eq!(s.doc.model_body_offset(copied), Some(&offset));
+    // A 2 mm cube: 2 * 2 * 2.
+    near(volume(&mut s, new), 8.0);
+}
+
+/// What still has to be measured: another shape, and the same shape somewhere else.
+#[test]
+fn only_the_same_shape_in_the_same_place_is_an_exact_copy() {
+    let mut s = Session::default();
+    box2(&mut s);
+    run(&mut s, "solid.box", json!({"length":3,"width":2,"height":2,"operation":"new_body","body_name":"Longer"}));
+    let state = s.model.state();
+    let (cube, longer) = (&state.body("Cube").unwrap().body, &state.body("Longer").unwrap().body);
+    let mut moved = solidcraft_doc::IDENTITY;
+    moved[3][0] = 5.0;
+    assert!(super::copied_exactly(cube, None, cube, Some(&solidcraft_doc::IDENTITY)));
+    assert!(!super::copied_exactly(cube, None, longer, None));
+    assert!(!super::copied_exactly(cube, None, cube, Some(&moved)));
+}
+
+/// #35940, #27695: an imported solid that needs repair, held by a component that did not import
+/// it, is copied as it is, inside its design and into another: the same record apart from its
+/// place, still marked as needing repair. Through STEP it came back as another shape and the
+/// copy was refused.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_copied_import_that_needs_repair_is_the_same_body() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-paste-needs-repair-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("block.step");
+    // The block's edge ends 4e-4 mm off its vertex: the reader keeps it, SMLib's check fails it.
+    let step = include_str!("../../../../tests/step-regressions/block_edge_off_its_face.step")
+        .replace("LENGTH_MEASURE(1.E-6)", "LENGTH_MEASURE(1.E-5)")
+        .replace(
+            "#200=CARTESIAN_POINT('',(0.00000000000000000E0,0.00000000000000000E0,0.00000000000000000E0));",
+            "#200=CARTESIAN_POINT('',(4.00000000000000019E-4,0.00000000000000000E0,0.00000000000000000E0));",
+        )
+        .replace("2.00000000000000004E-3", "0.00000000000000000E0")
+        .replace("#320=EDGE_CURVE('',#220,#228,#300,.T.);", "#320=EDGE_CURVE('',#220,#221,#300,.T.);")
+        .replace("#403=ORIENTED_EDGE('',#332,.F.);", "")
+        .replace(",#403,", ",")
+        .replace("#403=ORIENTED_EDGE('',*,*,#332,.F.);", "")
+        .replace("#441=ORIENTED_EDGE('',*,*,#332,.T.);", "")
+        .replace(",#441,", ",");
+    std::fs::write(&file, step).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": file.to_string_lossy()}));
+    s.settle_import_checks();
+    let name = body_names(&s).remove(0);
+    let part = run(&mut s, "component.create", json!({"name":"Part","grounded":false,"activate":false}));
+    let (component, occurrence) = (part["component"].as_u64().unwrap(), part["occurrence"].as_u64().unwrap());
+    // The body is held by the component with an offset, as the parts of an imported assembly are.
+    let offset = [[0.6, -0.8, 0.0, 7.0], [0.8, 0.6, 0.0, -3.0], [0.0, 0.0, 1.0, 11.0], [0.0, 0.0, 0.0, 1.0]];
+    s.doc_mut().body_components.insert(name.clone(), component);
+    s.doc_mut().body_offsets.insert(name.clone(), offset);
+    s.refresh();
+    let placed = |s: &Session, body: &solidcraft_doc::ModelBody| {
+        s.doc.model_body_offset(body).map_or_else(|| body.body.clone(), |offset| solidcraft_kernel::transform_matrix(&body.body, *offset).unwrap())
+    };
+    let body = s.model.state().body(&name).unwrap().clone();
+    assert_eq!(s.doc.model_body_offset(&body), Some(&offset), "the source body has an offset");
+    let source = placed(&s, &body);
+    let needs_repair = |s: &mut Session, body: &str| {
+        let defects = run(s, "document.inspect", json!({"bodies":"names"}))["defects"].clone();
+        defects.as_array().is_some_and(|all| all.iter().any(|d| d["body"] == body && d["kind"] == "needs_repair"))
+    };
+    assert!(needs_repair(&mut s, &name), "the source needs repair");
+
+    let check = |s: &mut Session, component: u64| {
+        let state = s.model.state();
+        let copy = state.bodies.iter().find(|b| s.doc.model_body_component(b) == component).unwrap().clone();
+        assert!(placed(s, &copy).same_content(&source), "the copy holds the source's own record");
+        assert!(needs_repair(s, &copy.name), "the copy is marked as the source is");
+        // The design saved and opened again holds the same body.
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!(placed(&reopened, reopened.model.state().body(&copy.name).unwrap()).same_content(&source));
+    };
+    let copied = copy(&mut s, component)["component"].as_u64().unwrap();
+    check(&mut s, copied);
+
+    let foreign_copy = Some(std::sync::Arc::new(crate::ForeignCopy::of(&s, Vec::new(), vec![vec![occurrence]]).unwrap()));
+    let mut target = Session { foreign_copy, ..Session::default() };
+    run(&mut target, "component.paste_from_design", json!({}));
+    let pasted = target.model.state().bodies[0].clone();
+    let component = target.doc.model_body_component(&pasted);
+    check(&mut target, component);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_part_pasted_from_another_design_follows_the_parameters_its_move_was_typed_with() {
+    let mut source = Session::default();
+    run(&mut source, "parameters.add", json!({"name": "dy", "expression": "10 mm"}));
+    let knob = component(&mut source, "Knob");
+    let kid = run(&mut source, "component.create", json!({"name": "Kid", "grounded": false}));
+    run(&mut source, "solid.box", json!({"length":1,"width":1,"height":1,"body_name":"KidBox"}));
+    run(&mut source, "component.activate", json!({"component": knob}));
+    run(&mut source, "occurrence.move", json!({"occurrence": kid["occurrence"], "translate": ["0 mm", "dy", 0]}));
+    let occ = source.doc.occurrence_of(knob).unwrap().id;
+    let mut target = Session {
+        foreign_copy: Some(std::sync::Arc::new(crate::ForeignCopy::of(&source, Vec::new(), vec![vec![occ]]).unwrap())),
+        ..Session::default()
+    };
+    run(&mut target, "parameters.add", json!({"name": "dy", "expression": "3 mm"}));
+    let pasted = run(&mut target, "component.paste_from_design", json!({"translate":[0,80,0]}));
+    let notices = pasted.to_string();
+    let first = pasted["paths"][0][0].as_u64().unwrap();
+    let comp = target.doc.occurrences.iter().find(|o| o.id == first).unwrap().component;
+    let placement = |s: &Session| s.doc.occurrences.iter().find(|o| o.parent == comp).unwrap().clone();
+    let made = placement(&target);
+    assert_eq!(made.expressed_moves.len(), 1, "the pasted part keeps its move: {notices}");
+    // The target's own `dy` is not the source's: the one that came is named apart, and holds the source's value.
+    let name = made.expressed_moves[0].translate[1].clone().unwrap();
+    assert_ne!(name, "dy", "{name}");
+    assert_eq!(target.doc.param("dy").unwrap().expr, "3 mm");
+    run(&mut target, "parameters.change", json!({"name": name, "expression": "25 mm"}));
+    let after = placement(&target);
+    let moved: Vec<f64> = after.transform.iter().flatten().zip(made.transform.iter().flatten()).map(|(a, b)| a - b).collect();
+    assert!(moved.iter().any(|d| (d.abs() - 15.0).abs() < 1e-6), "the pasted part follows the copied parameter by 15 mm: {moved:?}");
+}
+
+/// A source design with a part `Kid` in `Knob`, moved by the translation `translate` makes from the name of
+/// a generated parameter of the source that belongs to nothing in `Knob` (so it does not come), pasted into a
+/// target that has a generated parameter of that name of its own, or not. Gives the target and the reply.
+fn pasted_with_a_move(translate: impl Fn(&str) -> Value, target_has_one: bool) -> (Session, Value) {
+    let mut source = Session::default();
+    run(&mut source, "parameters.add", json!({"name": "dy", "expression": "10 mm"}));
+    let generated = source.doc_mut().new_model_param("4 mm", "mm").unwrap();
+    let knob = component(&mut source, "Knob");
+    let kid = run(&mut source, "component.create", json!({"name": "Kid", "grounded": false}));
+    run(&mut source, "solid.box", json!({"length":1,"width":1,"height":1,"body_name":"KidBox"}));
+    run(&mut source, "component.activate", json!({"component": knob}));
+    run(&mut source, "occurrence.move", json!({"occurrence": kid["occurrence"], "translate": translate(&generated)}));
+    let occ = source.doc.occurrence_of(knob).unwrap().id;
+    let mut target = Session {
+        foreign_copy: Some(std::sync::Arc::new(crate::ForeignCopy::of(&source, Vec::new(), vec![vec![occ]]).unwrap())),
+        ..Session::default()
+    };
+    if target_has_one {
+        assert_eq!(target.doc_mut().new_model_param("9 mm", "mm").unwrap(), generated, "the target's own parameter has the source's name");
+    }
+    let pasted = run(&mut target, "component.paste_from_design", json!({"translate":[0,80,0]}));
+    (target, pasted)
+}
+
+/// A move typed with a generated parameter that did not come does not follow the pasted design's own parameter
+/// of the same name: it is left out, and the reply says so.
+#[test]
+fn a_part_pasted_from_another_design_does_not_follow_a_parameter_of_the_same_name_that_did_not_come() {
+    let (target, pasted) = pasted_with_a_move(|g| json!(["0 mm", g, 0]), true);
+    let first = pasted["paths"][0][0].as_u64().unwrap();
+    let comp = target.doc.occurrences.iter().find(|o| o.id == first).unwrap().component;
+    let made = target.doc.occurrences.iter().find(|o| o.parent == comp).unwrap();
+    assert!(made.expressed_moves.is_empty(), "{:?}", made.expressed_moves);
+    assert!(pasted.to_string().contains("Kid keeps its place but not the move"), "{pasted}");
+}
+
+/// The user parameters a move names are not brought for a move that is left out: `dy` comes only if
+/// something that stays uses it.
+#[test]
+fn a_parameter_only_a_left_out_move_names_is_not_brought_with_the_paste() {
+    let (target, pasted) = pasted_with_a_move(|g| json!(["0 mm", format!("dy + {g}"), 0]), false);
+    assert!(pasted.to_string().contains("Kid keeps its place but not the move"), "{pasted}");
+    assert!(target.doc.param("dy").is_none() && target.doc.param("dy_2").is_none(), "{:?}", target.doc.params);
+}
+
+#[test]
+fn a_part_pasted_from_a_design_in_other_units_says_its_move_was_left_out() {
+    let mut source = Session::default();
+    run(&mut source, "document.units", json!({"units": "in"}));
+    run(&mut source, "parameters.add", json!({"name": "dy", "expression": "1 in"}));
+    let knob = component(&mut source, "Knob");
+    let kid = run(&mut source, "component.create", json!({"name": "Kid", "grounded": false}));
+    run(&mut source, "solid.box", json!({"length":1,"width":1,"height":1,"body_name":"KidBox"}));
+    run(&mut source, "component.activate", json!({"component": knob}));
+    run(&mut source, "occurrence.move", json!({"occurrence": kid["occurrence"], "translate": ["0 mm", "dy + 2", 0]}));
+    let occ = source.doc.occurrence_of(knob).unwrap().id;
+    let mut target = Session {
+        foreign_copy: Some(std::sync::Arc::new(crate::ForeignCopy::of(&source, Vec::new(), vec![vec![occ]]).unwrap())),
+        ..Session::default()
+    };
+    let pasted = run(&mut target, "component.paste_from_design", json!({"translate":[0,80,0]}));
+    let first = pasted["paths"][0][0].as_u64().unwrap();
+    let comp = target.doc.occurrences.iter().find(|o| o.id == first).unwrap().component;
+    let made = target.doc.occurrences.iter().find(|o| o.parent == comp).unwrap();
+    assert!(made.expressed_moves.is_empty(), "{:?}", made.expressed_moves);
+    assert!(pasted.to_string().contains("Kid keeps its place but not the move"), "{pasted}");
 }

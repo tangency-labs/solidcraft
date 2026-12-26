@@ -22,9 +22,11 @@ use crate::det;
 use crate::hash::BitsMap;
 use crate::vec_geom::Vec3Geom as _;
 use cad_values::Vec3;
-use nearest::{Aabb3, Bvh, closest_on_triangle};
+use nearest::{Aabb3, Bvh};
 
-mod nearest;
+pub(crate) mod nearest;
+
+pub use nearest::{MeshDistance, closest_on_triangle};
 
 /// An empty `Vec` with room for `n` items, or `None` where that much cannot be reserved (where
 /// `Vec::with_capacity` would panic).
@@ -258,17 +260,8 @@ impl<'a> Surface<'a> {
             .map(|&t| self.to_triangle(p, t))
             .fold(f64::INFINITY, f64::min);
         let best = std::cell::Cell::new(first);
-        let gap = |b: &Aabb3| {
-            let d = |v: f64, lo: f64, hi: f64| (lo - v).max(v - hi).max(0.0);
-            Vec3::new(
-                d(p.x, b.min.x, b.max.x),
-                d(p.y, b.min.y, b.max.y),
-                d(p.z, b.min.z, b.max.z),
-            )
-            .len()
-        };
         self.bvh.visit(
-            |b| best.get() > beyond && gap(b) < best.get(),
+            |b| best.get() > beyond && b.gap(p) < best.get(),
             |t| best.set(best.get().min(self.to_triangle(p, t))),
         );
         best.get()

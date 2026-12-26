@@ -68,6 +68,44 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
                 "parameters":{"kind":"face","dimensions":[10,10,10],"segments":[1,1,1]}},"tolerance":"form.tolerance","targets":["B"]}),
         ),
         (
+            "surface_tspline",
+            json!({"type":"surface_tspline","definition":{
+                "placement":{"origin":[2,3,4],"axes":[[1,0,0],[0,1,0],[0,0,1]]},
+                "degree":[1,1],"s":[0,1],"t":[0,1],"runs":[{"column":[0,0,1]},{"column":[1,0,1]},{"row":[0,0,1]},{"row":[1,0,1]}],
+                "points":[[0,0,0],[10,0,0],[0,10,0],[10,10,0]],"weights":[1,1,1,1]},
+                "attached":[{"side":"t0","body":"B","edges":[[5,0,0]],"order":"g1","pins":[{"edge":[5,0,0],"face":[5,-1,0]}]}]}),
+        ),
+        (
+            "surface_tspline_curves",
+            json!({"type":"surface_tspline","definition":{
+                "placement":{"origin":[2,3,4],"axes":[[1,0,0],[0,1,0],[0,0,1]]},
+                "degree":[1,1],"s":[0,1],"t":[0,1],"runs":[{"column":[0,0,1]},{"column":[1,0,1]},{"row":[0,0,1]},{"row":[1,0,1]}],
+                "points":[[0,0,0],[10,0,0],[0,10,0],[10,10,0]],"weights":[1,1,1,1]},
+                "attached":[{"side":"t1","curves":[{"sketch":1,"curve":"w1"}],"order":"g0"}]}),
+        ),
+        // A filled opening joined to its body: its rim's body, edges, own orders and marks.
+        (
+            "surface_tspline_fill",
+            json!({"type":"surface_tspline","definition":{
+                "placement":{"origin":[2,3,4],"axes":[[1,0,0],[0,1,0],[0,0,1]]},
+                "degree":[1,1],"s":[0,1],"t":[0,1],"runs":[{"column":[0,0,1]},{"column":[1,0,1]},{"row":[0,0,1]},{"row":[1,0,1]}],
+                "points":[[0,0,0],[10,0,0],[0,10,0],[10,10,0]],"weights":[1,1,1,1]},
+                "sewn":{"body":"B"},
+                "start":{"kind":"fill","spans":1,"offsets":[[0,0,1]],"rim":{"body":"B","edges":[[5,0,0],[5,10,0]],"order":"g1",
+                    "edge_orders":[{"edge":[5,0,0],"order":"g0"}],"corners":[{"at":[0,0,0],"as":"corner"}]}}}),
+        ),
+        // A replaced face: the face it takes the place of, and an edge with its own order. The
+        // offsets are displacements in the definition's frame, which its placement carries.
+        (
+            "surface_tspline_replace",
+            json!({"type":"surface_tspline","definition":{
+                "placement":{"origin":[2,3,4],"axes":[[1,0,0],[0,1,0],[0,0,1]]},
+                "degree":[1,1],"s":[0,1],"t":[0,1],"runs":[{"column":[0,0,1]},{"column":[1,0,1]},{"row":[0,0,1]},{"row":[1,0,1]}],
+                "points":[[0,0,0],[10,0,0],[0,10,0],[10,10,0]],"weights":[1,1,1,1]},
+                "sewn":{"body":"B","face":{"name":"F1:top","at":[5,5,0]}},
+                "start":{"kind":"replace","spans":1,"offsets":[[0,0,1]],"order":"g0","edge_orders":[{"edge":[5,0,0],"order":"g1"}]}}),
+        ),
+        (
             "dogbone",
             json!({"type": "dogbone", "edges": [o], "faces": [o], "diameter": "dogbone.diameter", "style": "minimal", "gap": "dogbone.gap",
                 "max_angle": "dogbone.max_angle", "along": [0, 0, 1]}),
@@ -202,6 +240,10 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         ("shell", json!({"type": "shell", "faces": [o], "thickness": "shell.thickness"})),
         ("dome", json!({"type": "dome", "face": o, "height": "dome.height"})),
         ("draft", json!({"type": "draft", "faces": [o], "angle": "draft.angle", "neutral": plane("draft_neutral"), "pull": [0, 0, 1]})),
+        (
+            "parting_draft",
+            json!({"type": "parting_draft", "plane": plane("parting_plane"), "angle": "parting_draft.angle", "normal": [0, 0, 1], "exclude": [o]}),
+        ),
         ("construction_plane", json!({"type": "construction_plane", "plane": plane("cplane")})),
         (
             "construction_plane_square_to_line",
@@ -234,6 +276,10 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         ("bounding_solid", json!({"type": "bounding_solid", "bodies": ["B"], "margin": "bounding.margin"})),
         ("pipe", json!({"type": "pipe", "path_sketch": 1, "path": ["l1"], "diameter": "pipe.diameter", "wall": "pipe.wall"})),
         ("cable_body", json!({"type": "cable_body", "route": 7})),
+        (
+            "solid_sweep",
+            json!({"type": "solid_sweep", "tool": "B", "motion": "screw", "path_sketch": 1, "path": ["l1"], "axis": ["solid_sweep.ax", "0", "1"], "origin": ["solid_sweep.x", "solid_sweep.y", "solid_sweep.z"], "distance": "solid_sweep.distance", "angle": "solid_sweep.angle", "pitch": "solid_sweep.pitch"}),
+        ),
         (
             "frame_member",
             json!({"type": "frame_member", "path_sketch": 1, "lines": ["l1"],
@@ -396,6 +442,19 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
                 "tolerance": "srebuild.tolerance"}),
         ),
         (
+            "surface_from_net",
+            json!({"type": "surface_from_net", "net": {"degree": {"u": 1, "v": 1},
+                "control_points": [[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], [[7.0, 8.0, 9.0], [10.0, 11.0, 12.0]]]}}),
+        ),
+        (
+            "edit_face",
+            json!({"type": "edit_face", "body": "B", "face": o,
+                "field": {"degree": {"u": 1, "v": 1}, "count": {"u": 2, "v": 2}, "knots": {"u": [0.0, 0.0, 1.0, 1.0], "v": [0.0, 0.0, 1.0, 1.0]},
+                    "vectors": [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]},
+                "made_on": {"degree": {"u": 3, "v": 3}, "count": {"u": 4, "v": 4}, "same_sense": true}, "freeform": true,
+                "driven": [{"by": ["eface.x", "eface.y", "eface.z"], "points": [{"at": [0, 1]}, {"at": [1, 1], "weight": 0.5}]}]}),
+        ),
+        (
             "surface_morph",
             json!({"type": "surface_morph", "body": "B", "faces": [o], "base": "B", "base_face": o,
                 "control": "B", "control_face": o, "projection": {"kind": "direction", "dir": [1.0, 0.0, 0.0]},
@@ -432,6 +491,7 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
             "surface_trim_mutual",
             json!({"type": "surface_trim", "body": "B", "plane": plane("trim"), "keep": o, "with": "B", "keep_with": [o, o], "stitch": true, "extend": true}),
         ),
+        ("surface_inset", json!({"type": "surface_inset", "body": "B", "distance": "inset.distance", "keep": [o]})),
         ("move", json!({"type": "move", "bodies": ["B"], "translate": ["move.x", "move.y", "move.z"], "angle": "move.angle"})),
         (
             "capture_position",
@@ -463,11 +523,11 @@ pub(super) fn with_refs(name: &str, mut v: Value) -> Value {
     let o = [0, 0, 0];
     let tool = json!({"body": "B", "point": o});
     let extra = match name {
-        "extrude" | "extrude_thin" | "revolve" | "sweep" | "sweep_options" | "pipe" | "coil" | "cell_grid" => {
+        "extrude" | "extrude_thin" | "revolve" | "sweep" | "sweep_options" | "pipe" | "coil" | "cell_grid" | "solid_sweep" => {
             json!({"targets": ["B"], "target_features": [7]})
         }
         "thicken" => json!({"body_features": [7], "targets": ["B"], "target_features": [8]}),
-        "living_hinge" => json!({"targets": ["B"]}),
+        "living_hinge" => json!({"targets": ["B"], "target_features": [7]}),
         "fillet_constant" | "fillet_chord" | "fillet_curvature" | "fillet_variable" | "fillet_spline" | "chamfer" | "vertex_chamfer" | "shell"
         | "dome" | "draft" | "offset_face" | "delete_face" | "replace_face" | "sheet_flange" | "sheet_hem" | "sheet_perforate" | "sheet_path"
         | "sheet_tab" | "sheet_unfold" | "boss" | "lip" | "snap_fit" | "rest" | "surface_offset" | "surface_midsurface" => {
@@ -486,7 +546,8 @@ pub(super) fn with_refs(name: &str, mut v: Value) -> Value {
             json!({"sections": [{"sketch": 4, "profiles": {"type": "all"}}, {"sketch": 5, "profiles": {"type": "all"}}], "targets": ["B"], "target_features": [7],
             "rails": [{"sketch": 6, "curves": ["l1"]}], "centerline": {"sketch": 7, "curves": ["l2"]}})
         }
-        "split" | "surface_trim" => json!({"tool": tool}),
+        "split" => json!({"tool": tool, "tool_body_features": [7]}),
+        "surface_trim" => json!({"tool": tool}),
         "split_line" => json!({"sketch": 6, "line": "l1"}),
         "surface_loft" => json!({"sections": [{"sketch": 4}, {"sketch": 5}], "rails": [{"sketch": 6, "curves": ["l1"]}]}),
         "split_face" => json!({"body": "B", "tool": tool, "sketch": 6}),
@@ -545,7 +606,8 @@ pub(super) fn with_points(name: &str, mut v: Value) -> Value {
         "transform_face" => json!({"origin": p(8.0)}),
         "move" => json!({"rotate_axis": [0.0, 1.0, 0.0]}),
         "split_face" => json!({"wires": ["w1"], "direction": [0.0, 0.6, 0.8]}),
-        "unstitch" | "reverse_normal" => json!({"faces": [p(10.0)]}),
+        "unstitch" => json!({"faces": [p(10.0)], "edges": [p(11.0)]}),
+        "reverse_normal" => json!({"faces": [p(10.0)]}),
         _ => json!({}),
     };
     if let (Some(o), Some(e)) = (v.as_object_mut(), extra.as_object()) {

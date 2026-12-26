@@ -43,6 +43,7 @@ dependencies = [
  "cad-values",
  "libm",
  "serde",
+ "serde_json",
  "solidcore-numerics",
 ]
 
@@ -71,13 +72,14 @@ dependencies = [
 
 [[package]]
 name = "cadmpeg-core"
-version = "0.7.3"
+version = "0.7.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6480d5baa4fe2dc7a4260c8f4fc1f7ff40e2a5b80dda3553e320e8cd6289ae18"
+checksum = "7e1abd219da2234fe318ac64a6f6e54630c9eba4f45f08df4b3f5f7c53e69cf4"
 dependencies = [
  "cadmpeg-derive",
  "flate2",
  "memchr",
+ "rayon-core",
  "roxmltree",
  "ruzstd",
  "self_cell",
@@ -90,15 +92,15 @@ dependencies = [
 
 [[package]]
 name = "cadmpeg-derive"
-version = "0.7.3"
+version = "0.7.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eecc62ce97137aee3b4435f3b8000d50f0085be8d9b79b51db339899047e847a"
+checksum = "95cef9094270b6306204699d7429d724c796ffbd57c62dafb881bacd5baa4ccb"
 
 [[package]]
 name = "cadmpeg-ir"
-version = "0.7.3"
+version = "0.7.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f40f2953a817fe56ec2a6bf2fcba43343bbd8d8f83db18ce4412182def1706a0"
+checksum = "89b0ba66d295a4f4bf61adb700480a554a9399f31790672b323dc69d35d42b93"
 dependencies = [
  "base64",
  "cadmpeg-core",
@@ -463,6 +465,7 @@ dependencies = [
  "serde_json",
  "solidcore-kernel",
  "solidcore-sweep",
+ "solidcore-weld-values",
 ]
 
 [[package]]
@@ -579,6 +582,7 @@ dependencies = [
  "cad-values",
  "solidcore-numerics",
  "solidcore-par",
+ "thiserror",
 ]
 
 [[package]]
@@ -637,6 +641,7 @@ version = "0.1.0"
 dependencies = [
  "solidcore",
  "solidcore-convert",
+ "solidcore-nurbs",
  "solidcore-ops",
  "solidcore-record",
 ]
@@ -654,6 +659,7 @@ name = "solidcore-sweep"
 version = "1.0.1"
 dependencies = [
  "cad-geom",
+ "cad-values",
  "solidcore-kernel",
 ]
 

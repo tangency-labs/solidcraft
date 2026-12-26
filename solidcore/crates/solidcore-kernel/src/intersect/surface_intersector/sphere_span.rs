@@ -33,7 +33,7 @@
 use std::collections::VecDeque;
 
 use crate::blend::fillet_section::interval::Ivl;
-use crate::blend::fillet_section::station::{ders_basis, Nurbs};
+use crate::blend::fillet_section::station::{ders_basis_flat, Mat, Nurbs};
 use crate::geom::vector3d::Vec3;
 use crate::kernel::Kernel;
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -115,6 +115,62 @@ pub enum Refusal {
 #[must_use]
 pub fn sphere_span_image(surface: &Surface, uv: [Vec3; 4], xyz: [Vec3; 4], tol: f64) -> SpanImage {
     certify(surface, bezier(uv), bezier(xyz), tol)
+}
+
+/// Not upstream: [`sphere_span_image`] kept in the surface's sphere span memo
+/// (`SphereSpanMemo`) by its inputs' bits, where the kernel memoises
+/// ([`Kernel::memoize_curve_caches`]): the same span asked again is answered from the memo,
+/// with what certifying it again gives. A surface other than a sphere is not kept.
+#[must_use]
+pub fn sphere_span_image_kept(
+    k: &Kernel,
+    surface: &Surface,
+    uv: [Vec3; 4],
+    xyz: [Vec3; 4],
+    tol: f64,
+) -> SpanImage {
+    if !k.memoize_curve_caches || !matches!(surface.kind(), SurfaceKind::Sphere(_)) {
+        return sphere_span_image(surface, uv, xyz, tol);
+    }
+    let mut key = [0_u64; 25];
+    for (slot, x) in key.iter_mut().zip(
+        uv.iter()
+            .chain(xyz.iter())
+            .flat_map(|v| [v.x, v.y, v.z])
+            .chain([tol]),
+    ) {
+        *slot = x.to_bits();
+    }
+    let memo = surface.continuity_memo().sphere_spans();
+    if let Some(image) = memo.get(&key).and_then(decode) {
+        return image;
+    }
+    let image = sphere_span_image(surface, uv, xyz, tol);
+    memo.put(key, encode(image));
+    image
+}
+
+/// `image` as the surface's memo keeps it: a tag and the bound's bits.
+fn encode(image: SpanImage) -> [u64; 2] {
+    match image {
+        SpanImage::NotASphere => [0, 0],
+        SpanImage::Certified(bound) => [1, bound.to_bits()],
+        SpanImage::NotCertified(Refusal::Off) => [2, 0],
+        SpanImage::NotCertified(Refusal::Depth) => [3, 0],
+        SpanImage::NotCertified(Refusal::Enclosure) => [4, 0],
+    }
+}
+
+/// The image [`encode`] gave `value`; `None` for a value it never gives.
+fn decode(value: [u64; 2]) -> Option<SpanImage> {
+    match value {
+        [0, _] => Some(SpanImage::NotASphere),
+        [1, bits] => Some(SpanImage::Certified(f64::from_bits(bits))),
+        [2, _] => Some(SpanImage::NotCertified(Refusal::Off)),
+        [3, _] => Some(SpanImage::NotCertified(Refusal::Depth)),
+        [4, _] => Some(SpanImage::NotCertified(Refusal::Enclosure)),
+        _ => None,
+    }
 }
 
 /// Not upstream (#16669): [`sphere_span_image`] for spans given as cubic Bezier control
@@ -913,7 +969,11 @@ fn derivative(q: &[Iv3]) -> Vec<Iv3> {
 /// degree), enclosed: de Casteljau's algorithm with argument `ts[l]` at level `l`. With
 /// every argument `t` it is the curve's point at `t`.
 fn blossom(q: &[Iv3], ts: &[f64]) -> Option<Iv3> {
-    let mut work = q.to_vec();
+    let mut held = [[Ivl::from(0.0); 3]; 4];
+    let work = held.get_mut(..q.len())?;
+    for (slot, point) in work.iter_mut().zip(q) {
+        *slot = *point;
+    }
     for level in 1..work.len() {
         let t = Ivl::from(*ts.get(level - 1)?);
         let s = Ivl::from(1.0) - t;
@@ -939,8 +999,9 @@ fn piece_hull(q: &[Iv3], a: f64, b: f64) -> Option<Iv3> {
     let degree = q.len().checked_sub(1)?;
     let mut out: Option<Iv3> = None;
     for j in 0..=degree {
-        let ts: Vec<f64> = (0..degree).map(|i| if i < j { b } else { a }).collect();
-        let c = blossom(q, &ts)?;
+        let mut ts = [a; 3];
+        ts.get_mut(..j)?.fill(b);
+        let c = blossom(q, ts.get(..degree)?)?;
         out = Some(match out {
             None => c,
             Some(o) => hull3(o, c),
@@ -1081,9 +1142,10 @@ fn hull3(a: Iv3, b: Iv3) -> Iv3 {
 /// derivatives past `order` are not computed and must not be read.
 fn patch_box(net: &Shifted, ku: usize, kv: usize, u: Ivl, v: Ivl, order: usize) -> Option<Ders> {
     let order = order.min(2);
-    let nu = ders_basis(&net.nurbs.u, ku, net.nurbs.p, u, order);
-    let nv = ders_basis(&net.nurbs.v, kv, net.nurbs.q, v, order);
-    let basis = |m: &Vec<Vec<Ivl>>, a: usize, i: usize| m.get(a).and_then(|r| r.get(i)).copied();
+    let nu = ders_basis_flat(&net.nurbs.u, ku, net.nurbs.p, u, order);
+    let nv = ders_basis_flat(&net.nurbs.v, kv, net.nurbs.q, v, order);
+    // (orders and degrees are small)
+    let basis = |m: &Mat<Ivl>, a: usize, i: usize| m.at(a as isize, i as isize);
     let mut h = [[[Ivl::from(0.0); 4]; 3]; 3];
     for (a, row) in h.iter_mut().enumerate() {
         for (b, hab) in row.iter_mut().enumerate() {
@@ -1095,7 +1157,7 @@ fn patch_box(net: &Shifted, ku: usize, kv: usize, u: Ivl, v: Ivl, order: usize) 
                     let li = 4
                         * ((ku + i).checked_sub(net.nurbs.p)? * net.nurbs.nv
                             + (kv + j).checked_sub(net.nurbs.q)?);
-                    let c = basis(&nu, a, i)? * basis(&nv, b, j)?;
+                    let c = basis(&nu, a, i) * basis(&nv, b, j);
                     for (e, he) in hab.iter_mut().enumerate() {
                         *he = *he + c * *net.pw.get(li + e)?;
                     }
@@ -1249,6 +1311,43 @@ mod tests {
             let seen = sound(k, &s, uv, xyz, 1e-2);
             assert!(seen < 1e-2 / 4.0, "{a:?} {b:?}: sampled {seen}");
         }
+    }
+
+    /// A span asked again is answered from the surface's memo with what certifying it again
+    /// gives, certified or not; an exact copy shares the memo, a clone starts empty; a kernel
+    /// that does not memoise keeps nothing; a plane is not kept.
+    #[test]
+    fn a_kept_span_certificate_is_the_fresh_one() {
+        let on = Kernel {
+            memoize_curve_caches: true,
+            ..Kernel::default()
+        };
+        let off = Kernel {
+            memoize_curve_caches: false,
+            ..Kernel::default()
+        };
+        let s = ball(&on);
+        let (uv, xyz) = spans(&on, &s, Point2::new(0.05, 0.3), Point2::new(0.1, 0.4));
+        for tol in [1e-2, 1e-9] {
+            let fresh = sphere_span_image(&s, uv, xyz, tol);
+            assert_eq!(sphere_span_image_kept(&on, &s, uv, xyz, tol), fresh);
+            assert_eq!(sphere_span_image_kept(&on, &s, uv, xyz, tol), fresh);
+        }
+        assert!(matches!(
+            sphere_span_image(&s, uv, xyz, 1e-2),
+            SpanImage::Certified(_)
+        ));
+        assert!(matches!(
+            sphere_span_image(&s, uv, xyz, 1e-9),
+            SpanImage::NotCertified(_)
+        ));
+        assert_eq!(s.continuity_memo().sphere_spans().len(), 2);
+        let copy = s.clone_for_evaluation().unwrap();
+        assert_eq!(copy.continuity_memo().sphere_spans().len(), 2);
+        assert_eq!(s.clone().continuity_memo().sphere_spans().len(), 0);
+        let t = ball(&off);
+        let _ = sphere_span_image_kept(&off, &t, uv, xyz, 1e-2);
+        assert_eq!(t.continuity_memo().sphere_spans().len(), 0);
     }
 
     /// A span whose UV Hermite crosses the seam u = 0, so the evaluator clamps part of it to

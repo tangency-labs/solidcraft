@@ -354,7 +354,7 @@ fn saved_aging_identity_reaches_real_gpu_after_cold_reopen() {
 
 #[test]
 fn scratch_world_point_is_invariant_when_only_camera_target_crosses_a_noise_period() {
-    let Some(executor) = executor() else { return };
+    let Some(executor) = camera_origin_executor() else { return };
     let context = executor.context;
     let mut stack = AgingStack::default();
     stack
@@ -522,7 +522,7 @@ fn scratch_band_reference(@builtin(global_invocation_id) gid:vec3<u32>){
 fn scratch_analytic_triangle_hits_keep_world_phase_for_signed_camera_and_world_origins() {
     use solidcraft_geom::Mesh;
     use solidcraft_render::ProductMesh;
-    let Some(executor) = executor() else { return };
+    let Some(executor) = camera_origin_executor() else { return };
     let context = executor.context;
     let source = format!(
         "{SHADER}\n{}",

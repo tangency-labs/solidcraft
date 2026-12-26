@@ -67,12 +67,11 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
     let item = anchor_item(app, d);
     // A section's distance arrow ends where its rings sit (the point it turns about), whatever
     // was picked: it starts that far back, on the plane at no distance.
-    if matches!(d.kind, Kind::Section { .. })
-        && let Some((centre, _)) = crate::dialogs::section_shown(app, d)
-        && let Ok((cut, _)) = crate::dialogs::section_cut(&app.session, d)
-    {
+    if matches!(d.kind, Kind::Section { .. }) {
+        let (centre, _) = crate::dialogs::section_shown(app, d)?;
+        let (cut, _) = crate::dialogs::section_cut(&app.session, d).ok()?;
         let n = cut.normal();
-        return Some((centre - n * n.dot(centre - cut.origin), Some(-n)));
+        return Some((cut.intersect_ray(centre, n)?, Some(-n)));
     }
     let Some(first) = &item else { return stored_plane(d) };
     // Placed only for a dialog with a pick to sit on: a dialog without one (a motion study playing
@@ -268,6 +267,11 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
         Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { .. }) => {
             (at, app.session.active_sketch.and_then(|id| st.sketch(id)).and_then(|ss| ss.plane.x.normalized()))
         }
+        // A sketch corner's radius or distance grows into the corner, from its point (#38923).
+        Kind::SketchModify(crate::sketch_modify_ui::Mod::Corner { .. }) => match crate::sketch_modify_ui::corner_handle(app, d) {
+            Some((corner, into)) => (corner, Some(into)),
+            None => (at, normal),
+        },
         // The rectangular pattern's spacing grows along the direction it was given, which the
         // module works out per variant. Offset's arrow is already computed above, per picked
         // curve, and `arrow` returns None for it so that one stands.
@@ -671,8 +675,14 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
     // The triad only registers an egui hit widget after a handle is under the pointer.
     // Test its geometry before navigation, including the first frame entering a handle.
     crate::joint_handles::owns_pointer(app, proj, p)
+        // Edit Canvas's image and grips: a press there drags the image, also where a preset's
+        // left drag on empty space orbits (OpenSCAD).
+        || crate::browser_canvas::owns_pointer(app, proj, p)
         || app.dialog.as_ref().and_then(|d| crate::dialogs_move::triad(app, d)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
         || app.dialog.as_ref().and_then(|d| crate::dialogs::section_triad(app, d)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
+        || crate::tspline_edit::triad(app).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
+        || crate::tspline_edit::owns_pointer(app, proj, p)
+        || crate::dialogs_tspline::owns_pointer(app, proj, p)
         || app
             .dialog
             .as_ref()
@@ -700,6 +710,9 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
         || app.dialog.as_ref().is_some_and(|d| matches!(&d.kind, Kind::Measure { labels, .. } if labels.contains(p)))
         || app.dialog.as_ref().is_some_and(|d| crate::loft_handles::owns_pointer(d, p))
         || app.dialog.as_ref().and_then(|d| d.path_plane_grip).is_some_and(|grip| grip.contains(p))
+        || app.dialog.as_ref().is_some_and(|d| matches!(&d.kind, Kind::Weld(state) if state.extent_grips.iter().any(|grip| grip.contains(p))))
+        || weld_section_at(app, proj, p)
+        || weld_corner_at(app, proj, p)
         || app.quick_measure.details().is_some() && app.quick_measure.labels.contains(p)
 }
 
@@ -719,6 +732,7 @@ fn quick_measure_paths(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Pa
 /// Draw the manipulator and the value box (called by the viewport after the model is drawn).
 pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj) {
     let _tool_window = ToolWindow::enter(app);
+    let grid_ctx = grid_draw_context(app, proj);
     crate::extrude_face_snap::set(None);
     // Plane Along Path's handle owns the pointer only where this frame draws it.
     if let Some(d) = app.dialog.as_mut() {
@@ -741,10 +755,29 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         app.dialog = Some(d);
         return;
     }
+    if matches!(d.kind, Kind::TsplineEdit(_)) {
+        app.dialog = Some(d);
+        crate::tspline_edit::canvas(app, ui, painter, proj);
+        crate::tspline_edit::marks_menu(app, ui, proj);
+        return;
+    }
+    if matches!(d.kind, Kind::Align { .. }) && crate::dialogs_align::frames::enabled(&d) {
+        crate::dialogs_align::frames::overlay(app, painter, proj, &d);
+    }
     if matches!(d.kind, Kind::ScanAlign(_)) {
         crate::dialogs_scan_align::overlay(app, painter, proj, &d);
         app.dialog = Some(d);
         return;
+    }
+    // An Opening's layout, from its preview's reply: over the canvas, as the other picks show.
+    if matches!(d.kind, Kind::Tspline(_)) {
+        crate::dialogs_tspline::overlay(app, ui, painter, proj, &mut d);
+        app.dialog = Some(d);
+        crate::dialogs_tspline::marks_menu(app, ui);
+        match app.dialog.take() {
+            Some(open) => d = open,
+            None => return,
+        }
     }
     if crate::dialogs_sheet::overlay(app, painter, proj.rect, &d) {
         app.dialog = Some(d);
@@ -762,11 +795,15 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
             return;
         }
     }
+    if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
+        crate::dialogs_move::paint_preview(app, &d, painter, proj, pos);
+    }
     if matches!(d.kind, Kind::TransformFace { .. }) {
         if let Some(t) = crate::dialogs::transform_face::triad(app, &d)
-            && let Some(g) = crate::gizmo::show(ui, painter, proj, egui::Id::unique("sc_transform_face_triad"), &t, snap_step(app.cam.half_height()))
+            && let Some(g) =
+                crate::gizmo::show(ui, painter, proj, egui::Id::unique("sc_transform_face_triad"), &t, snap_step(app.cam.half_height(), grid_ctx))
         {
-            crate::dialogs::transform_face::drag(app, &mut d, g);
+            crate::dialogs::transform_face::drag(app, &mut d, g, grid_ctx);
         }
         app.dialog = Some(d);
         return;
@@ -782,10 +819,10 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         let (mut dragged, mut released) = (false, false);
         let triad_id = egui::Id::unique("sc_move_triad");
         if let Some(t) = crate::dialogs_move::triad(app, &d) {
-            if let Some(g) = crate::gizmo::show(ui, painter, proj, triad_id, &t, snap_step(app.cam.half_height())) {
+            if let Some(g) = crate::gizmo::show(ui, painter, proj, triad_id, &t, snap_step(app.cam.half_height(), grid_ctx)) {
                 dragged = crate::dialogs_move::handle_value_field(&d, g.handle).is_some();
                 released = dragged && g.done;
-                crate::dialogs_move::drag(app, &mut d, g);
+                crate::dialogs_move::drag(app, &mut d, g, grid_ctx);
             } else if let Some(handle) = crate::gizmo::take_click(ui, triad_id) {
                 // A click on a handle, with no drag, still shows the value it drives.
                 released = crate::dialogs_move::show_handle_value(&mut d, handle);
@@ -869,10 +906,10 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
             crate::gizmo::give_way(!anchor_mode && unpicked);
             if let Some(t) = triad(&d) {
                 let drag = if spatial {
-                    let step = crate::sketch_move_ui::grid_step(app);
+                    let step = crate::sketch_move_ui::grid_step(app, grid_ctx);
                     crate::gizmo::show_with_snap(ui, painter, proj, sketch_move_id, &t, (step > 0.0).then_some(step))
                 } else {
-                    crate::gizmo::show(ui, painter, proj, sketch_move_id, &t, snap_step(app.cam.half_height()))
+                    crate::gizmo::show(ui, painter, proj, sketch_move_id, &t, snap_step(app.cam.half_height(), grid_ctx))
                 };
                 if let Some(g) = drag {
                     dragged = !anchor_mode && crate::dialogs_move::show_handle_value(&mut d, g.handle);
@@ -891,7 +928,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
                         });
                         crate::sketch_move_ui::drag(app, &mut d, proj, pos, g);
                     } else {
-                        sketch_move_drag(app, &mut d, &t, g);
+                        sketch_move_drag(app, &mut d, &t, g, grid_ctx);
                     }
                 } else if !anchor_mode && let Some(handle) = crate::gizmo::take_click(ui, sketch_move_id) {
                     released = crate::dialogs_move::show_handle_value(&mut d, handle);
@@ -929,12 +966,15 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     if crate::loft_handles::applies(&d) {
         crate::loft_handles::show(app, ui, painter, proj, &mut d);
     }
+    if matches!(d.kind, Kind::Section { .. }) {
+        section_references(app, &d, painter, proj);
+    }
     // Section Analysis: orbit rings turn the plane (its X and Y Angle); the distance arrow and
     // box below then run along the turned normal. While a ring turns, its angle is beside the
     // pointer.
     if let Some(t) = crate::dialogs::section_triad(app, &d)
         && let Some(g) =
-            crate::gizmo::show_sticky_rings(ui, painter, proj, egui::Id::unique("sc_section_triad"), &t, snap_step(app.cam.half_height()))
+            crate::gizmo::show_sticky_rings(ui, painter, proj, egui::Id::unique("sc_section_triad"), &t, snap_step(app.cam.half_height(), grid_ctx))
     {
         crate::dialogs::section_ring_drag(app, &mut d, g);
         if let Some(p) = ui.input(|i| i.pointer.latest_pos()) {
@@ -951,6 +991,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
             painter.galley(rect.min + vec2(4.0, 4.0), galley, tk.text);
         }
     }
+    weld_extent_arrows(app, ui, painter, proj, &mut d);
+    weld_sections_view(app, ui, painter, proj, &mut d);
+    weld_corners_view(ui, painter, proj, &mut d);
     if let Some((base, dir)) = anchor(app, &d)
         && let Some(bs) = proj.to_screen(base)
     {
@@ -1114,7 +1157,14 @@ pub(crate) fn handle_moves_axis(handle: crate::gizmo::Handle, axis: usize) -> bo
 }
 
 /// A triad drag on Move/Copy Sketch Entities, added to the values it had when the drag began.
-fn sketch_move_drag(app: &SolveApp, d: &mut Dialog, t: &crate::gizmo::Triad, g: crate::gizmo::Drag) {
+fn sketch_move_drag(
+    app: &SolveApp,
+    d: &mut Dialog,
+    t: &crate::gizmo::Triad,
+    g: crate::gizmo::Drag,
+    grid_ctx: solidcraft_engine::view::GridDrawContext,
+) {
+    crate::dialogs_move::show_handle_value(d, g.handle);
     let Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { x, y, z, angle, .. }) = &d.kind else { return };
     if g.started || !d.extra.contains_key("drag0") {
         let len = |v: &String| sketch_move_len(app, v);
@@ -1128,7 +1178,7 @@ fn sketch_move_drag(app: &SolveApp, d: &mut Dialog, t: &crate::gizmo::Triad, g: 
         if crate::tool_modifiers::manipulator_free() {
             format_len(&app.session.doc, mm)
         } else {
-            format_len_triad_drag(&app.session.doc, mm, snap_step(app.cam.half_height()), app.preferences.length_decimals)
+            format_len_triad_drag(&app.session.doc, mm, snap_step(app.cam.half_height(), grid_ctx), app.preferences.length_decimals)
         }
     };
     let Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { x, y, z, angle, three_d, .. }) = &mut d.kind else { return };
@@ -1163,17 +1213,15 @@ fn sketch_move_drag(app: &SolveApp, d: &mut Dialog, t: &crate::gizmo::Triad, g: 
     }
 }
 
-/// A round step for dragged values at this zoom (1, 2 or 5 times a power of ten).
-pub fn snap_step(half_height: f64) -> f64 {
-    let raw = (half_height / 40.0).max(1e-4);
-    let p = 10f64.det_powf(raw.det_log10().floor());
-    if raw / p < 2.0 {
-        p
-    } else if raw / p < 5.0 {
-        2.0 * p
-    } else {
-        5.0 * p
-    }
+/// Grid draw and snap settings for this viewport frame.
+pub(crate) fn grid_draw_context(app: &SolveApp, proj: &Proj) -> solidcraft_engine::view::GridDrawContext {
+    let viewport_px = f64::from(proj.rect.height().max(1.0)) * f64::from(app.viewport.pixels_per_point());
+    crate::prefs::grid_draw_context(&app.preferences, &app.session.doc.units, viewport_px)
+}
+
+/// Length snap step for 3D manipulator drags at this zoom, in model millimetres: the lines on screen.
+pub fn snap_step(half_height: f64, ctx: solidcraft_engine::view::GridDrawContext) -> f64 {
+    solidcraft_engine::view::manipulator_snap_step(half_height, ctx)
 }
 
 /// Parameter along the line `base + dir * t` closest to the view ray through `pos`.
@@ -1240,6 +1288,50 @@ fn offset_plane_shown(app: &SolveApp, d: &Dialog, base: Vec3, dir: Option<Vec3>)
     let height = |p| cad_geom::symmetry::MirrorPlane::through(base, n).map(|plane| plane.height(p));
     let off = through.and_then(height).or_else(|| crate::length_input::eval(&app.session.doc, offset, ValueKind::Length).ok())?;
     Some((base + n * off, if d.reverse { -n } else { n }))
+}
+
+/// Draw the inferred axes even before a plane exists. The arrow into the retained
+/// half-space follows Keep. Only the confirmed frame owns the drag handles.
+fn section_references(app: &SolveApp, d: &Dialog, painter: &egui::Painter, proj: &Proj) {
+    use crate::dialogs::section::{self, Reference};
+    let t = Tokens::get();
+    let bounds = std::cell::LazyCell::new(|| crate::viewport::view_bounds(app));
+    let mark = |item: &Sel, col: Color32| match section::reference(&app.session, item) {
+        Some(Reference::Axis((o, axis))) => {
+            let (a, b) = crate::viewport::axis_span(app, &bounds, o, axis);
+            if let (Some(a), Some(b)) = (proj.to_screen(a), proj.to_screen(b)) {
+                painter.extend(crate::ui_kit::dashed_line(&[a, b], painter.clip_rect(), Stroke::new(1.7, col), 9.0, 5.0));
+            }
+        }
+        Some(Reference::Point(p)) => {
+            if let Some(at) = proj.to_screen(p) {
+                painter.circle_stroke(at, 6.0, Stroke::new(2.0, col));
+            }
+        }
+        _ => {}
+    };
+    for item in crate::selection::items(&d.inputs, 0) {
+        mark(item, t.sel_edge);
+    }
+    let Some(item) = section::hover(app, d) else { return };
+    mark(&item, t.hover_edge);
+    if d.extra.get("planes_hidden").and_then(serde_json::Value::as_bool) == Some(true) {
+        return;
+    }
+    let Some((mut plane, slice)) = section::ghost(&app.session, d, &item) else { return };
+    let n = plane.normal();
+    if matches!(d.kind, Kind::Section { ref placement, .. } if placement.target == 0) {
+        let Some(centre) = plane.intersect_ray(app.cam.target, n) else { return };
+        plane.origin = centre;
+    }
+    let c = plane.origin;
+    let size = app.cam.half_height() * 0.4;
+    if let Some(q) = offset_plane_quad(proj, c, n, size) {
+        painter.extend(projected_polygon(&q, t.construction_plane, Stroke::new(1.4, t.hover_edge)));
+    }
+    if !slice && let (Some(a), Some(b)) = (proj.to_screen(c), proj.to_screen(plane.offset(-size * 0.55).origin)) {
+        arrow(painter, a, b, t.hover_edge);
+    }
 }
 
 fn offset_plane_quad(proj: &Proj, c: Vec3, n: Vec3, h: f64) -> Option<Vec<Pos2>> {
@@ -1342,6 +1434,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     };
     let mut focus = take_focus(ui.ctx(), d);
     let half_height = app.cam.half_height();
+    let grid_ctx = grid_draw_context(app, proj);
     let decimals = app.preferences.length_decimals;
     let axis = revolve_axis(app, d);
     if matches!(d.kind, Kind::Revolve { .. }) {
@@ -1398,6 +1491,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
                 true,
                 egui::Id::unique("sc_manipulator2"),
                 half_height,
+                grid_ctx,
                 0.0,
                 decimals,
                 distance2,
@@ -1438,7 +1532,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
             (base, bs, t2),
             (l2, false, 0.0, true),
             egui::Id::unique("sc_manipulator2"),
-            (half_height, decimals),
+            (half_height, decimals, grid_ctx),
             look2,
             distance2,
         );
@@ -1469,7 +1563,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
             (egui::Id::unique("sc_manipulator2"), [t.manipulator, t.accent])
         };
         let before = extent2.clone();
-        let ts = extent_arrow(&app.session.doc, ui, painter, proj, (base, bs, n2), sides2, id, half_height, decimals, ink, extent2);
+        let ts = extent_arrow(&app.session.doc, ui, painter, proj, (base, bs, n2), sides2, id, half_height, grid_ctx, decimals, ink, extent2);
         // Text that is no length yet has no tip: the box stays beside the base, as Extent's
         // does, so typing goes on in it.
         if let Some(tip) = ts {
@@ -1513,6 +1607,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
                     signed2,
                     egui::Id::unique("sc_manipulator2"),
                     half_height,
+                    grid_ctx,
                     0.0,
                     decimals,
                     spacing2,
@@ -1588,7 +1683,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
                 && let Some(v) = along(proj, p - side, centre, n)
             {
                 crate::tool_modifiers::set_manipulator_dragging(true);
-                let step = snap_step(half_height);
+                let step = snap_step(half_height, grid_ctx);
                 let thick = 2.0 * v.abs();
                 let thick = if crate::tool_modifiers::manipulator_free() { thick } else { (thick / step).round() * step };
                 if let Kind::Section { thickness, .. } = &mut d.kind {
@@ -1669,6 +1764,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
             false,
             egui::Id::unique("sc_manipulator_depth"),
             half_height,
+            grid_ctx,
             0.0,
             decimals,
             depth,
@@ -1714,6 +1810,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
                 false,
                 egui::Id::unique("sc_manipulator_offset2"),
                 half_height,
+                grid_ctx,
                 0.0,
                 decimals,
                 distance2,
@@ -1741,7 +1838,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         let before = extent.clone();
         let doc = &app.session.doc;
         let id = egui::Id::unique("sc_manipulator_extent");
-        let ts = extent_arrow(doc, ui, painter, proj, (base, bs, n), sides1, id, half_height, decimals, second_inks(), extent);
+        let ts = extent_arrow(doc, ui, painter, proj, (base, bs, n), sides1, id, half_height, grid_ctx, decimals, second_inks(), extent);
         if let Some(tip) = ts {
             handles.push(arrow_grab(bs, tip));
         }
@@ -1773,7 +1870,11 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         }
     }
     // A placement marker at the base: the arrow stands above it and the base dot is the marker's.
-    let clear = crate::place_gizmo::arrow_clearance(app, d);
+    // A sketch corner's arrow starts past the corner point, which a click still picks or lets go (#38923).
+    let clear = match &d.kind {
+        Kind::SketchModify(crate::sketch_modify_ui::Mod::Corner { .. }) => ARROW_TIP,
+        _ => crate::place_gizmo::arrow_clearance(app, d),
+    };
     // While an extrude's arrow is dragged, the flat faces it can stop at (#2398).
     let arrow_id = egui::Id::unique("sc_manipulator");
     let stops = match dir {
@@ -1865,6 +1966,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
             },
             arrow_id,
             half_height,
+            grid_ctx,
             &stops,
             decimals,
             dragged,
@@ -1880,7 +1982,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
                 && shown_value != original_shown
                 && let Ok(v) = crate::length_input::eval(&app.session.doc, &shown_value, ValueKind::Length)
             {
-                let step = snap_step(half_height);
+                let step = snap_step(half_height, grid_ctx);
                 *value = format_len_drag(&app.session.doc, (v - baseline) / symmetric_scale, step, decimals);
             }
             let behind = pattern_split.map_or(half, |(_, behind)| l * behind);
@@ -2029,7 +2131,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         && !reverse
         && let Some(n2) = second_dir.filter(|_| second_is_distance)
     {
-        drag_base_dot(&app.session.doc, ui, proj, &mut d.kind, (base, bs, n2), half_height, decimals);
+        drag_base_dot(&app.session.doc, ui, proj, &mut d.kind, (base, bs, n2), half_height, grid_ctx, decimals);
     }
     draw_secondary_boxes(ui, d, secondary_boxes, place);
 }
@@ -2109,8 +2211,16 @@ pub(crate) fn boxes_shown(ctx: &egui::Context) -> bool {
 /// Whether the command's value box takes the keyboard this frame: as the window opens, and after
 /// a pick. Without boxes in the view, it is left for the command window's value field (#9479).
 /// Only the window that shows the command has value boxes (see [`ToolWindow`]). A required pick
-/// still missing keeps the keyboard from every value box (#25925).
+/// still missing keeps the keyboard from every value box (#25925). While the pointer is still
+/// pressing or letting go (the double-click on a face that opened the window to edit it), the box
+/// waits for it to be idle: the click being handled would take the keyboard straight back, and the
+/// value would open unselected (T-7754).
 fn take_focus(ctx: &egui::Context, d: &mut Dialog) -> bool {
+    let pointer_busy = ctx.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released());
+    if d.focus && pointer_busy {
+        ctx.request_repaint();
+        return false;
+    }
     boxes_shown(ctx) && TOOL_WINDOW.get() && !d.awaits_required_pick() && std::mem::take(&mut d.focus)
 }
 
@@ -2453,7 +2563,8 @@ fn value_box_full(
     // Held in place while the pointer is over it and value stepping is on (see `value_box`): by
     // its pivot, the point of the box that sits at `at`, which is not always its top-left corner.
     let pointer = ui.ctx().pointer_hover_pos();
-    let held = ui.ctx().memory(|m| m.area_rect(area)).filter(|r| crate::value_step::enabled(ui.ctx()) && pointer.is_some_and(|p| r.contains(p)));
+    let held =
+        ui.ctx().memory(|m| m.area_rect(area)).filter(|r| pointer.is_some_and(|p| r.contains(p)) && crate::value_step::holds_box(ui.ctx(), id));
     let at = held.map_or(at, |r| pivot.pos_in_rect(&r));
     let place = if held.is_some() { BoxPlace { handles: None, handle_obstacles: &[], ..place } } else { place };
     // #6608: the box moves out of the command window it would otherwise cover, and out of the
@@ -2731,6 +2842,7 @@ fn drag_base_dot(
     kind: &mut Kind,
     (base, bs, n2): (Vec3, Pos2, Vec3),
     half_height: f64,
+    grid_ctx: solidcraft_engine::view::GridDrawContext,
     decimals: u8,
 ) {
     use crate::dialogs::{TWO_SIDES, TWO_SIDES_REVERSED};
@@ -2762,7 +2874,7 @@ fn drag_base_dot(
     };
     crate::tool_modifiers::set_manipulator_dragging(true);
     let free = crate::tool_modifiers::manipulator_free();
-    let step = snap_step(half_height);
+    let step = snap_step(half_height, grid_ctx);
     let snapped = (v / step).round() * step;
     if snapped.abs() < step * 0.5 {
         if !one_side {
@@ -2863,11 +2975,23 @@ fn drag_arrow(
     signed: bool,
     id: egui::Id,
     half_height: f64,
+    grid_ctx: solidcraft_engine::view::GridDrawContext,
     clear_px: f32,
     decimals: u8,
     value: &mut String,
 ) -> Option<Pos2> {
-    drag_arrow_looked(doc, ui, painter, proj, (base, bs, n), (l, signed, clear_px, false), id, (half_height, decimals), ArrowLook::Plain, value)
+    drag_arrow_looked(
+        doc,
+        ui,
+        painter,
+        proj,
+        (base, bs, n),
+        (l, signed, clear_px, false),
+        id,
+        (half_height, decimals, grid_ctx),
+        ArrowLook::Plain,
+        value,
+    )
 }
 
 /// The colour of a second arrow beside one drawn in `ink` (a pattern's extent beside its
@@ -2973,6 +3097,7 @@ fn extent_arrow(
     (ahead, behind): (f64, f64),
     id: egui::Id,
     half_height: f64,
+    grid_ctx: solidcraft_engine::view::GridDrawContext,
     decimals: u8,
     ink: [Color32; 2],
     value: &mut String,
@@ -2995,11 +3120,11 @@ fn extent_arrow(
     let ts = if scale != 1.0 || behind > 0.0 {
         let mut shown = format_len(doc, l * scale);
         let original = shown.clone();
-        let drawn = drag_arrow_to(doc, ui, painter, proj, line, id, half_height, &[], decimals, &mut shown, ink);
+        let drawn = drag_arrow_to(doc, ui, painter, proj, line, id, half_height, grid_ctx, &[], decimals, &mut shown, ink);
         if shown != original
             && let Ok(v) = crate::length_input::eval(doc, &shown, ValueKind::Length)
         {
-            *value = format_len_drag(doc, v / scale, snap_step(half_height), decimals);
+            *value = format_len_drag(doc, v / scale, snap_step(half_height, grid_ctx), decimals);
         }
         if behind > 0.0
             && let Some(bt) = proj.to_screen(base - n * (l * behind))
@@ -3008,7 +3133,7 @@ fn extent_arrow(
         }
         drawn
     } else {
-        drag_arrow_to(doc, ui, painter, proj, line, id, half_height, &[], decimals, value, ink)
+        drag_arrow_to(doc, ui, painter, proj, line, id, half_height, grid_ctx, &[], decimals, value, ink)
     };
     ts.map(|(ts, _, _)| ts)
 }
@@ -3024,13 +3149,434 @@ fn drag_arrow_looked(
     (base, bs, n): (Vec3, Pos2, Vec3),
     (l, signed, clear_px, head_on_value): (f64, bool, f32, bool),
     id: egui::Id,
-    (half_height, decimals): (f64, u8),
+    (half_height, decimals, grid_ctx): (f64, u8, solidcraft_engine::view::GridDrawContext),
     look: ArrowLook,
     value: &mut String,
 ) -> Option<Pos2> {
     let line = ArrowLine { base, bs, n, l, signed, clear_px, look, max: None, head_on_value, give_way: None, base_dot: false };
     let t = Tokens::get();
-    drag_arrow_to(doc, ui, painter, proj, line, id, half_height, &[], decimals, value, [t.manipulator, t.accent]).map(|(ts, _, _)| ts)
+    drag_arrow_to(doc, ui, painter, proj, line, id, half_height, grid_ctx, &[], decimals, value, [t.manipulator, t.accent]).map(|(ts, _, _)| ts)
+}
+
+/// The Weld panel's From/To arrows (6a), along the straight run its preview's builder told, from
+/// the end the start is measured from. The first ends where the weld starts and drags its start
+/// (its head on the value, so at 0 it stands before the run's end, not over the second arrow);
+/// the second, in the second arrow colour, runs on from there and drags its length.
+fn weld_extent_arrows(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog) {
+    let Kind::Weld(state) = &mut d.kind else { return };
+    // either arrow held: the preview is lit while it is dragged (W87)
+    let held = |name: &str| ui.ctx().is_being_dragged(egui::Id::unique(name));
+    state.arrow_dragged = held("sc_weld_extent_start") || held("sc_weld_extent_length");
+    let p = &mut state.panel;
+    state.extent_grips.clear();
+    if p.extent && p.extent_built() && p.section_picked.is_none() && !p.path_course.is_empty() {
+        state.extent_grips = weld_extent_on_path(app, ui, painter, proj, p);
+        return;
+    }
+    // a length picked on its own (6d) has its own arrows instead
+    let Some([a, b]) = p.path_run.filter(|_| p.extent && p.extent_built() && p.section_picked.is_none()) else { return };
+    let (a, b) = (Vec3::new(a[0], a[1], a[2]), Vec3::new(b[0], b[1], b[2]));
+    let Some(n) = (b - a).normalized() else { return };
+    let Some(bs) = proj.to_screen(a) else { return };
+    let doc = &app.session.doc;
+    let (half_height, decimals, grid_ctx) = (app.cam.half_height(), app.preferences.length_decimals, grid_draw_context(app, proj));
+    // an empty start is the run's end, as the panel saves it
+    let length_of =
+        |v: &str| crate::length_input::eval(doc, if v.trim().is_empty() { "0" } else { v }, ValueKind::Length).ok().filter(|v| v.is_finite());
+    if let Some(start) = length_of(&p.extent_start) {
+        let id = egui::Id::unique("sc_weld_extent_start");
+        drag_arrow_looked(
+            doc,
+            ui,
+            painter,
+            proj,
+            (a, bs, n),
+            (start, true, 0.0, true),
+            id,
+            (half_height, decimals, grid_ctx),
+            ArrowLook::Plain,
+            &mut p.extent_start,
+        );
+        // the weld starts on its path: a drag back past the run's end stops there
+        if length_of(&p.extent_start).is_some_and(|v| v < 0.0) {
+            p.extent_start = "0".into();
+        }
+    }
+    let base = a + n * length_of(&p.extent_start).unwrap_or(0.0).max(0.0);
+    if let (Some(length), Some(ls)) = (length_of(&p.extent_length), proj.to_screen(base)) {
+        let line = ArrowLine {
+            base,
+            bs: ls,
+            n,
+            l: length,
+            signed: false,
+            clear_px: 0.0,
+            look: ArrowLook::Plain,
+            max: None,
+            head_on_value: false,
+            give_way: None,
+            base_dot: false,
+        };
+        let id = egui::Id::unique("sc_weld_extent_length");
+        drag_arrow_to(doc, ui, painter, proj, line, id, half_height, grid_ctx, &[], decimals, &mut p.extent_length, second_inks());
+    }
+}
+
+/// How near (px) the pointer takes a corner of the Weld panel's preview (pg2 W2).
+const CORNER_REACH: f32 = 9.0;
+
+/// The box round a corner of the Weld panel's preview on screen that takes the pointer.
+fn corner_box(at: Pos2) -> egui::Rect {
+    egui::Rect::from_center_size(at, vec2(2.0 * CORNER_REACH, 2.0 * CORNER_REACH))
+}
+
+/// The corners of the Weld panel's preview on screen: each one's place in the list and point.
+fn weld_corner_points(p: &crate::weld_panel::WeldPanelState, proj: &Proj) -> Vec<(usize, Pos2)> {
+    p.preview_corners.iter().enumerate().filter_map(|(k, c)| Some((k, proj.to_screen(Vec3::new(c.0[0], c.0[1], c.0[2]))?))).collect()
+}
+
+/// Is `p` on the handle of a corner of the open Weld panel's preview that a click turns?
+fn weld_corner_at(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
+    let Some(Kind::Weld(state)) = app.dialog.as_ref().map(|d| &d.kind) else { return false };
+    let corners = &state.panel.preview_corners;
+    weld_corner_points(&state.panel, proj).iter().any(|&(k, at)| corners.get(k).is_some_and(|c| c.2) && corner_box(at).contains(p))
+}
+
+/// The ghost corners of the Weld panel's preview (pg2 W2, decided 13 Dec): at each outside corner
+/// that turns either way, the shape a click gives drawn see-through white with its edges dashed,
+/// and a round handle; a click turns the corner so, saved with the weld. A corner that turns one
+/// way only has no handle: the pointer over it says why.
+fn weld_corners_view(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog) {
+    let Kind::Weld(state) = &mut d.kind else { return };
+    if state.panel.preview_corners.is_empty() {
+        return;
+    }
+    let t = Tokens::get();
+    for line in crate::dialogs_weld::ghost_edges(state) {
+        let points: Vec<Pos2> = line.iter().filter_map(|q| proj.to_screen(Vec3::new(q[0], q[1], q[2]))).collect();
+        // a line partly behind the camera is left out, not drawn short
+        if points.len() == line.len() {
+            painter.extend(egui::Shape::dashed_line(&points, Stroke::new(1.5, t.text), 4.0, 3.0));
+        }
+    }
+    let p = &mut state.panel;
+    let hover = ui.input(|i| i.pointer.hover_pos()).filter(|_| ui.ctx().dragged_id().is_none());
+    let mut told = None;
+    for (k, at) in weld_corner_points(p, proj) {
+        let Some(&(point, now, swaps, rounds)) = p.preview_corners.get(k) else { continue };
+        let over = hover.is_some_and(|h| corner_box(at).contains(h));
+        if !swaps {
+            if over {
+                told = Some((at, tr!("ui.weld.corner.only_wrapped").to_string()));
+            }
+            continue;
+        }
+        let r = crate::motion::handle(ui, corner_box(at), egui::Id::unique("sc_weld_corner").with(k), egui::Sense::click());
+        if r.clicked() {
+            p.turn_corner(point, now, rounds);
+        }
+        painter.circle(at, 6.0, t.panel, Stroke::new(1.5, if over { t.accent } else { t.text }));
+        if over {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            let next = match p.corner_next(now, rounds) {
+                "mitred" => tr!("ui.weld.corner.to_mitred"),
+                "rounded" => tr!("ui.weld.corner.to_rounded"),
+                _ => tr!("ui.weld.corner.to_wrapped"),
+            };
+            told = Some((at, next.to_string()));
+        }
+    }
+    if let Some((at, text)) = told {
+        let galley = painter.layout_no_wrap(text, egui::FontId::proportional(t.font_small), t.text);
+        let rect = egui::Rect::from_min_size(at + vec2(18.0, -18.0 - galley.size().y), galley.size()).expand(4.0);
+        painter.rect_filled(rect, 4.0, t.panel);
+        painter.galley(rect.min + vec2(4.0, 4.0), galley, t.text);
+    }
+}
+
+/// The From/To arrows ([`weld_extent_arrows`]) on a sketch path that turns (T79): each has its head on the path, where the
+/// weld starts and where it ends, and points along the path there. A drag moves it to the path's
+/// point nearest the pointer, in the view's round steps unless the manipulators run free; the end
+/// stops at the path's. Returns where their heads are.
+fn weld_extent_on_path(
+    app: &SolveApp,
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    proj: &Proj,
+    p: &mut crate::weld_panel::WeldPanelState,
+) -> Vec<egui::Rect> {
+    let Some(total) = p.path_course.last().map(|(s, _)| *s).filter(|s| *s > 0.0) else { return Vec::new() };
+    // points off screen (behind the eye) keep their place, so no segment bridges them
+    let screen: Vec<(f64, Option<Pos2>)> =
+        p.path_course.iter().map(|(s, q)| (*s, proj.to_screen(Vec3::new(q[0], q[1], q[2])).filter(|q| q.x.is_finite() && q.y.is_finite()))).collect();
+    let doc = &app.session.doc;
+    let (step, decimals) = (snap_step(app.cam.half_height(), grid_draw_context(app, proj)), app.preferences.length_decimals);
+    // an empty start is the path's start, as the panel saves it
+    let length_of =
+        |v: &str| crate::length_input::eval(doc, if v.trim().is_empty() { "0" } else { v }, ValueKind::Length).ok().filter(|v| v.is_finite());
+    let mut grips = Vec::new();
+    // an arrow with its head `at` mm along: how far along a drag takes it, and whether it runs free
+    let mut arrow = |name: &str, at: f64, [rest, hot]: [Color32; 2]| -> Option<(f64, bool)> {
+        let at = at.clamp(0.0, total);
+        let head = path_point_at(&screen, at).filter(|q| proj.rect.contains(*q))?;
+        let near = total / 128.0;
+        let way = (path_point_at(&screen, at + near)? - path_point_at(&screen, at - near)?).normalized();
+        // a path seen end on has no direction on screen
+        let way = if way == egui::Vec2::ZERO { vec2(1.0, 0.0) } else { way };
+        let grip = egui::Rect::from_center_size(head, vec2(ARROW_TIP, ARROW_TIP));
+        let r = crate::motion::handle(ui, grip, egui::Id::unique(name), egui::Sense::DRAG);
+        crate::scenario::publish_handle(name, head);
+        grips.push(grip);
+        let lit = r.hovered() || r.dragged();
+        let colour = if lit { hot } else { rest };
+        arrow_wide(painter, head - way * 40.0, head, colour, 2.0);
+        if lit {
+            painter.circle_stroke(head, 8.0, Stroke::new(1.5, colour));
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+        if !r.dragged() {
+            return None;
+        }
+        // a drag, not a click: its release picks nothing
+        crate::tool_modifiers::set_manipulator_dragging(true);
+        // a press that has not moved keeps what was typed
+        let pointer = r.interact_pointer_pos().filter(|_| ui.input(|i| i.pointer.total_drag_delta()).is_some_and(|d| d != egui::Vec2::ZERO))?;
+        let to = path_drag_to(&screen, at, total / 4.0, pointer)?;
+        let free = crate::tool_modifiers::manipulator_free();
+        // the path's very end is taken exactly
+        Some((if free || total - to < step / 2.0 { to } else { ((to / step).round() * step).min(total) }, free))
+    };
+    let worded = |v: f64, free: bool| if free { format_len(doc, v) } else { format_len_drag(doc, v, step, decimals) };
+    let t = Tokens::get();
+    if let Some(start) = length_of(&p.extent_start)
+        && let Some((to, free)) = arrow("sc_weld_extent_start", start, [t.manipulator, t.accent])
+    {
+        // something of the path is left to weld
+        p.extent_start = worded(to.min(total - step).max(0.0), free);
+    }
+    let start = length_of(&p.extent_start).unwrap_or(0.0).max(0.0);
+    if let Some(length) = length_of(&p.extent_length)
+        && let Some((to, free)) = arrow("sc_weld_extent_length", start + length, second_inks())
+    {
+        p.extent_length = worded((to - start).max(if free { 1e-3 } else { step }), free);
+    }
+    grips
+}
+
+/// How far along the screen path `screen` the pointer drags an arrow now `at`: the path's nearest
+/// point, of the part within `reach` of it. Where a closed path's ends meet, or a path passes
+/// itself, the arrow then goes on along its own stretch and does not jump to the other.
+fn path_drag_to(screen: &[(f64, Option<Pos2>)], at: f64, reach: f64, pointer: Pos2) -> Option<f64> {
+    let near: Vec<(f64, Option<Pos2>)> = screen.iter().copied().filter(|(s, _)| (s - at).abs() <= reach).collect();
+    path_position_near(&near, pointer)
+}
+
+/// How near (px) the pointer lights up and picks a length of a weld's intermittent row (6d).
+const SECTION_REACH: f32 = 8.0;
+/// How near (px) a run of the row a click still counts as on the weld: its arrows and the
+/// checkboxes above its lengths.
+const RUN_REACH: f32 = 28.0;
+
+/// A length of the Weld panel's intermittent row on screen (6d): (other side, number), its ends,
+/// its own start and length where set, and whether it is left out.
+type SectionLine = ((bool, u32), Pos2, Pos2, bool);
+
+/// The [`SectionLine`]s of the Weld panel's row, both sides'.
+fn weld_section_lines(p: &crate::weld_panel::WeldPanelState, proj: &Proj) -> Vec<SectionLine> {
+    p.section_runs
+        .iter()
+        .flat_map(|(_, row)| row.iter())
+        .filter_map(|s| {
+            let edit = p.sections.iter().find(|e| e.number == s.number && e.other_side == s.other_side);
+            let skip = edit.map_or(s.skip, |e| e.skip);
+            let point = |q: [f64; 3]| proj.to_screen(Vec3::new(q[0], q[1], q[2]));
+            // where the preview laid it (over corners too, #24180 W10); moved by its own start or
+            // length along the run (shortcut: a straight run; upgrade when a row over corners
+            // shows its edits)
+            if edit.is_none_or(|e| e.start.is_none() && e.length.is_none()) {
+                return Some(((s.other_side, s.number), point(s.ends[0])?, point(s.ends[1])?, skip));
+            }
+            let span = p.section_span(s.other_side, s.number)?;
+            let [a, b] = span.run.map(|q| Vec3::new(q[0], q[1], q[2]));
+            let n = (b - a).normalized()?;
+            Some(((s.other_side, s.number), proj.to_screen(a + n * span.start)?, proj.to_screen(a + n * (span.start + span.length))?, skip))
+        })
+        .collect()
+}
+
+/// The Instances to skip checkbox of the length from `a` to `b` on screen: above its centre.
+fn section_checkbox(a: Pos2, b: Pos2) -> egui::Rect {
+    egui::Rect::from_center_size(a.lerp(b, 0.5) - vec2(0.0, 18.0), vec2(14.0, 14.0))
+}
+
+/// Is `p` on a length of the open Weld panel's intermittent row, or on its checkbox?
+fn weld_section_at(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
+    let Some(Kind::Weld(state)) = app.dialog.as_ref().map(|d| &d.kind) else { return false };
+    let skipping = state.panel.skipping;
+    weld_section_lines(&state.panel, proj)
+        .iter()
+        .any(|&(_, a, b, _)| to_segment(p, a, b) <= SECTION_REACH || (skipping && section_checkbox(a, b).contains(p)))
+}
+
+/// The lengths of the Weld panel's intermittent row in the view (6d). The beads are one body per
+/// pair of end shapes, not one per length, so a length shows as a line along its joint: the one
+/// under the pointer lights up with "Section n of N · length", and a click picks it. The picked
+/// one has two drag arrows like From/To's, its start from the run's first end and its length,
+/// which stop at its neighbours and set its own start and length. A length left out is a faint
+/// line; while the Instances to skip field is active, a checkbox above each length's centre
+/// leaves it out.
+fn weld_sections_view(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog) {
+    let Kind::Weld(state) = &mut d.kind else { return };
+    // a length's arrows held light the preview too (W87), after the From/To arrows' ([`weld_extent_arrows`])
+    let held = |name: &str| ui.ctx().is_being_dragged(egui::Id::unique(name));
+    state.arrow_dragged |= held("sc_weld_section_start") || held("sc_weld_section_length");
+    let p = &mut state.panel;
+    if p.section_runs.is_empty() {
+        return;
+    }
+    let doc = &app.session.doc;
+    let t = Tokens::get();
+    let lines = weld_section_lines(p, proj);
+    // nothing lights up while a handle is dragged, or over a placement handle
+    let hover = ui.input(|i| i.pointer.hover_pos()).filter(|h| ui.ctx().dragged_id().is_none() && !crate::place_gizmo::drawn_at(*h));
+    let under = hover.and_then(|h| {
+        lines
+            .iter()
+            .map(|l| (to_segment(h, l.1, l.2), l.0))
+            .filter(|(gap, key)| *gap <= SECTION_REACH && Some(*key) != p.section_picked)
+            .min_by(|x, y| x.0.total_cmp(&y.0))
+            .map(|(_, key)| key)
+    });
+    for &(key, a, b, skip) in &lines {
+        let (col, width) = if p.section_picked == Some(key) {
+            (t.accent, 4.0)
+        } else if under == Some(key) {
+            (t.accent, 5.0)
+        } else if skip {
+            (t.text.gamma_multiply(0.35), 1.5)
+        } else {
+            continue;
+        };
+        painter.line_segment([a, b], Stroke::new(width, col));
+    }
+    if let (Some(h), Some(key)) = (hover, under) {
+        // a click on the picked one goes to its arrows, so it takes none
+        let r = crate::motion::handle(
+            ui,
+            egui::Rect::from_center_size(h, vec2(2.0 * SECTION_REACH, 2.0 * SECTION_REACH)),
+            egui::Id::unique("sc_weld_section"),
+            egui::Sense::click(),
+        );
+        // a tack or a spot has no start or length of its own to drag (pg2-4)
+        let instances = p.instances_built();
+        if r.clicked() && !instances {
+            p.section_picked = Some(key);
+        }
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        if let Some(span) = p.section_span(key.0, key.1) {
+            let text = match p.weld_type {
+                crate::weld_panel::WeldType::Tack => format!("Tack {} of {}", key.1, span.of),
+                crate::weld_panel::WeldType::Spot => format!("Spot {} of {}", key.1, span.of),
+                _ => format!("Section {} of {} · {}", key.1, span.of, format_len(doc, span.length)),
+            };
+            let galley = painter.layout_no_wrap(text, egui::FontId::proportional(t.font_small), t.text);
+            let rect = egui::Rect::from_min_size(h + vec2(18.0, -18.0 - galley.size().y), galley.size()).expand(4.0);
+            painter.rect_filled(rect, 4.0, t.panel);
+            painter.galley(rect.min + vec2(4.0, 4.0), galley, t.text);
+        }
+    }
+    // a click in the view off the weld (on no other length, nor along its runs, where the
+    // arrows and checkboxes stand): back to the whole row.
+    // shortcut: "off" is by screen distance to the runs, not by what the click hits; upgrade
+    // if a drag arrow's value box ever stands farther out
+    let clicked = ui.input(|i| i.pointer.primary_clicked().then(|| i.pointer.interact_pos()).flatten());
+    if let Some(c) = clicked.filter(|c| ui.ctx().layer_id_at(*c) == Some(ui.layer_id()) && ui.clip_rect().contains(*c))
+        && (p.section_picked.is_some() || p.skipping)
+        && under.is_none()
+        && !p.section_runs.iter().any(|(run, _)| {
+            let [a, b] = run.map(|q| proj.to_screen(Vec3::new(q[0], q[1], q[2])));
+            a.zip(b).is_none_or(|(a, b)| to_segment(c, a, b) <= RUN_REACH)
+        })
+    {
+        (p.section_picked, p.skipping) = (None, false);
+    }
+    if p.skipping {
+        for &(key, a, b, skip) in &lines {
+            let rect = section_checkbox(a, b);
+            let label = tr!("ui.weld.skip_instance", number = &key.1.to_string());
+            let mut ticked = skip;
+            ui.push_id(("sc_weld_section_skip", key), |ui| crate::ui_kit::checkbox_at(ui, rect, &label, &mut ticked));
+            if ticked != skip {
+                p.section_mut(key.0, key.1).skip = ticked;
+            }
+        }
+    }
+    let Some((side, number)) = p.section_picked else { return };
+    let Some(span) = p.section_span(side, number) else { return };
+    let [a, b] = span.run.map(|q| Vec3::new(q[0], q[1], q[2]));
+    let (Some(n), Some(bs)) = ((b - a).normalized(), proj.to_screen(a)) else { return };
+    let (half_height, decimals, grid_ctx) = (app.cam.half_height(), app.preferences.length_decimals, grid_draw_context(app, proj));
+    let [low, high] = span.room;
+    let length_of = |v: &str| crate::length_input::eval(doc, v, ValueKind::Length).ok().filter(|v| v.is_finite());
+    // the start, from the run's first end: its length kept, it stops at its neighbours
+    let mut start = format_len(doc, span.start);
+    let shown = start.clone();
+    let id = egui::Id::unique("sc_weld_section_start");
+    drag_arrow_looked(
+        doc,
+        ui,
+        painter,
+        proj,
+        (a, bs, n),
+        (span.start, true, 0.0, true),
+        id,
+        (half_height, decimals, grid_ctx),
+        ArrowLook::Plain,
+        &mut start,
+    );
+    if start != shown
+        && let Some(v) = length_of(&start)
+    {
+        p.section_mut(side, number).start = Some(v.clamp(low, (high - span.length).max(low)));
+    }
+    // the length, on from the start: it stops at the next one
+    let begin = p.section_span(side, number).map_or(span.start, |s| s.start);
+    let base = a + n * begin;
+    let Some(ls) = proj.to_screen(base) else { return };
+    let mut length = format_len(doc, span.length);
+    let shown = length.clone();
+    let line = ArrowLine {
+        base,
+        bs: ls,
+        n,
+        l: span.length,
+        signed: false,
+        clear_px: 0.0,
+        look: ArrowLook::Plain,
+        max: Some(high - begin),
+        head_on_value: false,
+        give_way: None,
+        base_dot: false,
+    };
+    drag_arrow_to(
+        doc,
+        ui,
+        painter,
+        proj,
+        line,
+        egui::Id::unique("sc_weld_section_length"),
+        half_height,
+        grid_ctx,
+        &[],
+        decimals,
+        &mut length,
+        second_inks(),
+    );
+    if length != shown
+        && let Some(v) = length_of(&length)
+    {
+        p.section_mut(side, number).length = Some(v.min(high - begin));
+    }
 }
 
 /// Where a drag arrow stands: from `base` (on screen `bs`) along `n`, showing `l`; `signed` lets
@@ -3079,7 +3625,7 @@ pub(crate) fn arrow_ends(base: Vec3, n: Vec3, l: f64, min: f64, head_on_value: b
 /// or spline fillet has several radii).
 fn one_size_blend(d: &Dialog) -> bool {
     matches!(d.kind, Kind::Fillet { .. })
-        && !matches!(d.extra.get("type").and_then(serde_json::Value::as_str), Some("variable" | "spline" | "two_distance"))
+        && !matches!(d.extra.get("type").and_then(serde_json::Value::as_str), Some("variable" | "spline" | "two_distance" | "full_round"))
 }
 
 /// The most the main arrow of a Fillet or Chamfer window may be dragged to: the largest size
@@ -3127,6 +3673,7 @@ fn drag_arrow_to(
     line: ArrowLine,
     id: egui::Id,
     half_height: f64,
+    grid_ctx: solidcraft_engine::view::GridDrawContext,
     stops: &[crate::extrude_face_snap::Stop],
     decimals: u8,
     value: &mut String,
@@ -3198,7 +3745,7 @@ fn drag_arrow_to(
         crate::tool_modifiers::set_manipulator_dragging(true);
         let v = v - ui.data(|d| d.get_temp::<f64>(grab)).unwrap_or(0.0);
         let free = crate::tool_modifiers::manipulator_free();
-        let step = snap_step(half_height);
+        let step = snap_step(half_height, grid_ctx);
         stopped = if free { None } else { crate::extrude_face_snap::nearest(proj, base, n, v, stops).cloned() };
         let mut v = match &stopped {
             Some(stop) => stop.distance,
@@ -3275,20 +3822,31 @@ fn radius_spline_handles(
     let t = Tokens::get();
     let Kind::Fillet { chamfer: false, .. } = d.kind else { return false };
     let st = crate::open_meshing::session_world(&app.session);
-    let edges: Vec<(std::sync::Arc<Mesh>, usize, Vec3, Vec3)> = d
-        .inputs
-        .first()
-        .into_iter()
-        .flat_map(|i| &i.items)
+    let picks: &[Sel] = d.inputs.first().map(|i| i.items.as_slice()).unwrap_or_default();
+    let edge_of = |body: &str, index: usize| -> Option<(std::sync::Arc<Mesh>, usize, Vec3, Vec3)> {
+        let m = st.body(body)?.mesh();
+        let (a, b) = m.edges.get(index).and_then(|e| Some((*e.first()?, *e.last()?)))?;
+        Some((m, index, a, b))
+    };
+    let mut edges: Vec<(std::sync::Arc<Mesh>, usize, Vec3, Vec3)> = picks
+        .iter()
         .filter_map(|x| match x {
-            Sel::Edge { body, index, .. } => {
-                let m = st.body(body)?.mesh();
-                let (a, b) = m.edges.get(*index).and_then(|e| Some((*e.first()?, *e.last()?)))?;
-                Some((m, *index, a, b))
-            }
+            Sel::Edge { body, index, .. } => edge_of(body, *index),
             _ => None,
         })
         .collect();
+    // A spline fillet on faces alone: the edges they round, the first face's first one holding
+    // the start (as the dialog sends it), so its curve and handles show where it starts and Swap
+    // Ends moves them (#34073).
+    if edges.is_empty() && d.extra.get("type").and_then(Value::as_str) == Some("spline") {
+        for x in picks {
+            if let Sel::Face { body, index, .. } = x
+                && let Some(b) = st.body(body)
+            {
+                edges.extend(crate::dialogs::face_round_edges(b, *index).into_iter().filter_map(|e| edge_of(body, e)));
+            }
+        }
+    }
     let Some(&(_, _, a0, b0)) = edges.first() else { return false };
     let eval = |e: &str| crate::length_input::eval(&app.session.doc, e, ValueKind::Length).ok().filter(|v| v.is_finite());
     let style = d.extra.get("type").and_then(Value::as_str).unwrap_or("constant").to_string();
@@ -3304,7 +3862,8 @@ fn radius_spline_handles(
         };
         let spline = solidcraft_engine::doc::FilletStyle::spline(&knots, radii);
         let swap = d.extra.get("swap_ends").and_then(Value::as_bool).unwrap_or(false);
-        let start = if swap { b0 } else { a0 };
+        // Where the command starts it: an edited fillet's saved start at neither end too (#34073).
+        let start = crate::dialogs::fillet_start(d, Some((a0, b0))).unwrap_or(a0);
         // Each edge runs from its end nearest the start, as the fillet builds it.
         let laws = edges.iter().map(|(_, _, a, b)| Some((spline.clone(), if start.dist(*a) <= start.dist(*b) { *a } else { *b }))).collect();
         (laws, Some(spline), swap, false)
@@ -3383,6 +3942,7 @@ fn radius_spline_handles(
         }
     }
     let half_height = app.cam.half_height();
+    let grid_ctx = grid_draw_context(app, proj);
     let last = base.radii.len().saturating_sub(1);
     for (i, e) in drawn.iter().enumerate() {
         let at = |u: f64| e.start + (e.other - e.start) * u;
@@ -3422,7 +3982,7 @@ fn radius_spline_handles(
             {
                 crate::tool_modifiers::set_manipulator_dragging(true);
                 let free = crate::tool_modifiers::manipulator_free();
-                let step = snap_step(half_height);
+                let step = snap_step(half_height, grid_ctx);
                 let v = if free { v } else { (v / step).round() * step };
                 // Zero only at an end, where the round closes to a point.
                 let floor = if k == 0 || k == last {
@@ -3684,10 +4244,7 @@ fn measure_spacing(
         // starts no gap, takes its own below.
         let number = |k: usize, at: Pos2| {
             let Some(n) = order.get(k).map(|i| (i + 1).to_string()) else { return };
-            let galley = painter.layout_no_wrap(n.clone(), font.clone(), t.text);
-            let rect = egui::Rect::from_center_size(at + vec2(0.0, 16.0), galley.size() + vec2(8.0, 4.0));
-            painter.rect(rect, t.radius_sm.saturating_sub(1), t.overlay, Stroke::new(1.0, t.manipulator), egui::StrokeKind::Inside);
-            painter.galley(rect.center() - galley.size() * 0.5, galley, t.text);
+            let rect = crate::icons::markers::pick_number(painter, &t, at + vec2(0.0, 16.0), &n);
             crate::scenario::publish_target(&format!("measure:item:{n}"), rect);
         };
         number(g, sa);
@@ -4225,16 +4782,20 @@ fn angle_plane_turn(app: &SolveApp, d: &Dialog) -> Option<AngleTurn> {
 
 /// Plane at Angle from one sketch line (#17274): the plane it turns from and the axis it turns
 /// about, read as the saved plane reads them (`PlaneRef::from_one_line`): at 0 degrees the plane
-/// goes through the line square to the line's sketch, and it turns about the line, pointing as
-/// a model edge does.
-fn one_line_turn(app: &SolveApp, d: &Dialog) -> Option<(solidcraft_kernel::api::Plane, (Vec3, Vec3))> {
+/// goes through the line square to the line's sketch, and it turns about the line, the way an
+/// edited plane keeps on it (#38476), else pointing as a model edge does.
+pub(crate) fn one_line_turn(app: &SolveApp, d: &Dialog) -> Option<(solidcraft_kernel::api::Plane, (Vec3, Vec3))> {
     use solidcraft_engine::doc::construct::{GeoRef, model_axis_in, sketch_line_plane};
     let pick = d.inputs.get(1)?.items.first()?;
     let Sel::SketchCurve { id, sketch } = pick else { return None };
     let sketch = sketch.or_else(|| crate::dialogs::picks_sketch(app, std::slice::from_ref(pick), None))?;
     let st = crate::open_meshing::session_world(&app.session);
     let line = GeoRef::SketchCurve { sketch, curve: id.clone() };
-    let axis = model_axis_in(Some(&app.session.doc), &st, &line, 0).ok()?;
+    let (origin, dir) = model_axis_in(Some(&app.session.doc), &st, &line, 0).ok()?;
+    let axis = match crate::dialogs::axis_of(app, pick) {
+        Some((_, drawn)) => (origin, crate::dialogs::turning_dir(app, d, pick, drawn)),
+        None => (origin, dir),
+    };
     let square = solidcraft_engine::doc::PlaneRef::Perpendicular { plane: Box::new(sketch_line_plane(&st, &line).ok()?), line: Box::new(line) };
     let base = app.session.doc.resolve_plane_in(&Default::default(), &square, 0, 0, Some(&st)).ok()?;
     Some((base, axis))
@@ -4697,8 +5258,19 @@ pub(crate) fn normal_arrows(app: &SolveApp, d: &Dialog) -> Vec<(Vec3, Vec3)> {
             continue;
         }
         for (face, at) in picks {
-            if let Ok(Some(n)) = b.body.face_normal_at(face, at) {
-                out.extend(sides.iter().map(|s| (at, n * *s)));
+            // A face pick (`Sel::Face`) carries the ray hit on the display mesh, which on a curved
+            // face can sit outside the kernel's modelling tolerance (#32410). Project onto the
+            // exact face when `face_normal_at` does not recognise the raw mesh point.
+            let exact = match b.body.face_normal_at(face, at) {
+                Ok(Some(n)) => Some((at, n)),
+                Ok(None) => b.body.closest_to_point(&[face], &[], [at.x, at.y, at.z]).ok().flatten().and_then(|hit| {
+                    let on = Vec3::from(hit.to);
+                    b.body.face_normal_at(face, on).ok().flatten().map(|n| (on, n))
+                }),
+                Err(_) => None,
+            };
+            if let Some((origin, n)) = exact {
+                out.extend(sides.iter().map(|s| (origin, n * *s)));
             }
         }
     }
@@ -4882,11 +5454,53 @@ mod tests {
         assert!(worst <= 0.0, "a vertex {worst} px past the square");
     }
 
+    /// The manipulator snaps to the lines on screen. Through both halves of the 1 mm to 10 mm
+    /// cross-fade that step is 1 mm, and clear of a fade it is `grid_step`'s minor.
     #[test]
-    fn snapping_steps_and_formatting() {
-        assert_eq!(snap_step(40.0), 1.0);
-        assert_eq!(snap_step(100.0), 2.0);
-        assert_eq!(snap_step(4.0), 0.1);
+    fn manipulator_snaps_follow_the_lines_on_screen() {
+        let ctx = solidcraft_engine::view::GridDrawContext::default();
+        let check = |hh: f64, label: &str| {
+            let (drawn, fine) = solidcraft_engine::view::sketch_grid_step_with(hh, ctx);
+            let snap = snap_step(hh, ctx);
+            let (step, _) = ctx.grid_step(hh);
+            assert!(
+                (snap - drawn).abs() < 1e-12 && (fine - drawn).abs() < 1e-12,
+                "{label}: half height {hh}, snap {snap}, drawn {drawn}, lattice {fine}, grid_step minor {step}"
+            );
+            (drawn, step)
+        };
+        let (drawn, step) = check(40.0, "clear of a fade");
+        assert!((drawn - step).abs() < 1e-9 && (drawn - 1.0).abs() < 1e-9, "half height 40 draws the 1 mm lines, snap landed on {drawn}");
+        let (drawn, step) = check(400.0, "clear of a fade");
+        assert!((drawn - step).abs() < 1e-9 && (drawn - 10.0).abs() < 1e-9, "half height 400 draws the 10 mm lines, snap landed on {drawn}");
+        let half = |coarse: bool| {
+            (1..400).map(|h| h as f64).find(|hh| {
+                let levels = solidcraft_engine::view::grid_levels(*hh);
+                let partial = |minor: f64| levels.iter().any(|g| (g.minor - minor).abs() < 1e-6 && g.weight > 0.2 && g.weight < 0.8);
+                let (step, _) = ctx.grid_step(*hh);
+                partial(1.0) && partial(10.0) && (step - if coarse { 10.0 } else { 1.0 }).abs() < 1e-6
+            })
+        };
+        let early = half(false).expect("the early half of the 1 mm and 10 mm cross-fade");
+        let late = half(true).expect("the late half of the 1 mm and 10 mm cross-fade");
+        let (drawn, step) = check(early, "early half");
+        assert!((drawn - 1.0).abs() < 1e-6 && (step - 1.0).abs() < 1e-6, "early half height {early}: drawn {drawn}, grid_step minor {step}");
+        let (drawn, step) = check(late, "late half");
+        assert!((drawn - 1.0).abs() < 1e-6 && (step - 10.0).abs() < 1e-6, "late half height {late}: drawn {drawn}, grid_step minor {step}");
+        let ladder = solidcraft_engine::view::GridLadder::sanitized(1.0, 5);
+        let custom = solidcraft_engine::view::GridDrawContext { ladder, viewport_height_px: 0.0 };
+        let (drawn, fine) = solidcraft_engine::view::sketch_grid_step_with(40.0, custom);
+        let snap = snap_step(40.0, custom);
+        let (step, _) = custom.grid_step(40.0);
+        assert!(
+            (snap - drawn).abs() < 1e-12 && (drawn - step).abs() < 1e-9 && (fine - drawn).abs() < 1e-12,
+            "radix 5, half height 40: snap {snap}, drawn {drawn}, grid_step minor {step}"
+        );
+        assert!((snap - step / 5.0).abs() > 1e-6, "radix 5, half height 40: snap {snap} is minor/5");
+    }
+
+    #[test]
+    fn length_fields_format_without_binary_noise() {
         assert_eq!(format_len(&solidcraft_engine::doc::Document::default(), 12.0), "12 mm");
         assert_eq!(format_len(&solidcraft_engine::doc::Document::default(), -2.5), "-2.5 mm");
         assert_eq!(format_len(&solidcraft_engine::doc::Document::default(), -0.0001), "-0.0001 mm");
@@ -4899,6 +5513,9 @@ mod tests {
         assert_ne!(format!("{noisy}"), "1.2");
         assert_eq!(format_len_drag(&solidcraft_engine::doc::Document::default(), noisy, 0.2, 2), "1.20 mm");
         assert_eq!(format_len_drag(&solidcraft_engine::doc::Document::default(), noisy, 0.2, 1), "1.2 mm");
+        // 0.125 and 0.254 are not powers of ten: one place fewer would write 0.13 and 0.25.
+        assert_eq!(format_len_drag(&solidcraft_engine::doc::Document::default(), 0.125, 0.125, 2), "0.125 mm");
+        assert_eq!(format_len_drag(&solidcraft_engine::doc::Document::default(), 0.254, 0.254, 2), "0.254 mm");
     }
 
     /// #6608: a canvas value box never covers the command window: it moves out of it.
@@ -5605,6 +6222,13 @@ mod tests {
         // A sample on screen is its own point, though the one before it is hidden.
         assert_eq!(path_point_at(&hidden, 1.0), Some(egui::pos2(100.0, 100.0)));
         assert_eq!(path_position_near(&hidden, egui::pos2(50.0, -20.0)), None);
+        // A weld's From/To arrow on a closed square, 400 round, stays on its own side of the seam:
+        // at the path's end it does not jump to the start under the same pointer, and back.
+        let corners = [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0), (0.0, 0.0)];
+        let square: Vec<(f64, Option<Pos2>)> = corners.iter().enumerate().map(|(k, (x, y))| (100.0 * k as f64, Some(egui::pos2(*x, *y)))).collect();
+        let seam = egui::pos2(0.0, 0.0);
+        assert_eq!(path_drag_to(&square, 390.0, 100.0, seam), Some(400.0));
+        assert_eq!(path_drag_to(&square, 10.0, 100.0, seam), Some(0.0));
     }
 }
 

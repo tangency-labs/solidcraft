@@ -8,7 +8,9 @@
 use solidcore::geom::certified::Verdict;
 use solidcore::kernel::Kernel;
 use solidcore::query::contact::{self as c, Contact, Prepared};
+pub use solidcore::query::contact::{GapPlacement, PlacedGap};
 use solidcore::query::flush_contact;
+use solidcore::query::line_contact;
 use solidcore::topology::brep::p3::brep_copy;
 use solidcore::topology::Brep;
 use solidcore::Point3;
@@ -22,15 +24,41 @@ impl Answer for Vec<Contact> {}
 impl Answer for Vec<Point3> {}
 impl Answer for Verdict {}
 
-/// The bracket of the distance between two bodies' boundaries, at most the width asked.
+/// A bracket of the distance between two bodies or between their boundaries.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Gap {
-    /// No point of either boundary is nearer the other than this.
+    /// No point of either operand is nearer the other than this.
     pub lower: f64,
     /// The distance of the witness points, rounded up.
     pub upper: f64,
-    /// A point on each body `upper` apart, when one is known (the first on this body).
+    /// A point on each operand at most `upper` apart, when known (the first on this body).
     pub witness: Option<[[f64; 3]; 2]>,
+}
+
+/// Run a contact search with the caller's remaining kernel polls. An explicit
+/// cancellation keeps its own error even if it arrives at the fuel limit.
+fn with_contact_fuel<T>(
+    op: &'static str,
+    remaining: &mut usize,
+    f: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let token = if *remaining == usize::MAX {
+        crate::cancel::CancelToken::after_polls(u64::MAX)
+    } else {
+        crate::cancel::CancelToken::with_fuel(*remaining as u64)
+    };
+    let result = crate::cancel::within(&token, f);
+    *remaining =
+        remaining.saturating_sub(usize::try_from(token.polls().unwrap_or(0)).unwrap_or(usize::MAX));
+    if let Some((spent, limit)) = token.out_of_fuel() {
+        if matches!(result, Err(Error::Cancelled))
+            && crate::cancel::current().is_some_and(|caller| caller.is_explicitly_cancelled())
+        {
+            return result;
+        }
+        return Err(Error::OutOfFuel { op, spent, limit });
+    }
+    result
 }
 
 fn array(p: Point3) -> [f64; 3] {
@@ -73,6 +101,40 @@ pub fn poisoned(bodies: &[&Body]) -> Result<()> {
 }
 
 impl Body {
+    /// Enclose the greatest boundary penetration of either body inside the other.
+    /// The kernel refines the bracket relative to `tol`. The caller decides how to
+    /// use both bounds if the geometric search reaches its work limit.
+    /// Returns `None` if an exact surface definition has no depth enclosure.
+    ///
+    /// # Errors
+    /// Invalid operands, cancellation or exhausted caller fuel, and failures of
+    /// the exact contact query.
+    pub fn penetration(
+        &self,
+        other: &Body,
+        tol: f64,
+        remaining: &mut usize,
+    ) -> Result<Option<(f64, f64)>> {
+        const CALL: &str = "contact::penetration";
+
+        poisoned(&[self, other])?;
+        // The kernel bounds its subdivisions. Charge each poll to the caller's
+        // budget, or just count it when the caller uses a deadline instead.
+        with_contact_fuel(CALL, remaining, || {
+            run_on(CALL, &[("a", self), ("b", other)], |k| {
+                let a = copy_of(k, self)?;
+                let b = copy_of(k, other)?;
+                match c::penetration(k, &a, &b, tol) {
+                    Err(solidcore::SolidError::Unsupported {
+                        operation: "query::contact::penetration",
+                        ..
+                    }) => Ok(None),
+                    depth => depth.map(Some),
+                }
+            })
+        })
+    }
+
     /// Whether this body and `other` meet at `tol` (the caller's: ops invents none): share
     /// material, or have boundaries within `tol` of each other
     /// ([`solidcore::query::contact::meets`]). Neither body changes; `other` may be this body.
@@ -147,6 +209,35 @@ impl Body {
         })
     }
 
+    /// The minimum gap between two solids already moved into `placement`'s common frame.
+    /// Returns the measured distance and world witness, or `None` beyond the cutoff.
+    ///
+    /// # Errors
+    /// An undecided gap, exhausted caller fuel, or failures of the exact contact query.
+    pub fn solid_gap(
+        &self,
+        other: &Body,
+        placement: &GapPlacement,
+        remaining: &mut usize,
+    ) -> Result<Option<PlacedGap>> {
+        const CALL: &str = "contact::solid_gap";
+        poisoned(&[self, other])?;
+        let contact = with_contact_fuel(CALL, remaining, || {
+            run_on(CALL, &[("a", self), ("b", other)], |k| {
+                let mut a = copy_of(k, self)?;
+                let mut b = copy_of(k, other)?;
+                c::solid_gap(k, &mut a, &mut b, placement)
+            })
+        })?;
+        placement
+            .answer(contact)
+            .map_err(|[lower, upper]| Error::ContactUndecided {
+                other: 0,
+                lower,
+                upper,
+            })
+    }
+
     /// Whether this body and `other` are certified to share no interior volume without
     /// running a boolean ([`solidcore::query::contact::interiors_disjoint`]): `Some(true)`
     /// when certified disjoint or pure contact, `Some(false)` when real interior overlap is
@@ -193,11 +284,54 @@ pub fn flush_contact_points(target: &Body, tool: &Body) -> Result<Vec<[f64; 3]>>
     Ok(points.into_iter().map(array).collect())
 }
 
+/// Whether `a` and `b` have a pair of analytic faces (parallel cylinders, or a cylinder and a
+/// plane) that touch along a tangent generator segment longer than `tol` within `tol`
+/// ([`solidcore::query::line_contact::bodies_touch_along_line`]). Neither body changes.
+///
+/// # Errors
+/// [`Error::Refused`] for a tolerance not finite and positive; those of the session.
+pub fn bodies_touch_along_line(a: &Body, b: &Body, tol: f64) -> Result<bool> {
+    poisoned(&[a, b])?;
+    run_on(
+        "contact::bodies_touch_along_line",
+        &[("a", a), ("b", b)],
+        |k| {
+            let mut a = copy_of(k, a)?;
+            let mut b = copy_of(k, b)?;
+            line_contact::bodies_touch_along_line(k, &mut a, &mut b, tol)
+        },
+    )
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use crate::body::make_box;
+
+    #[test]
+    fn caller_cancellation_takes_precedence_over_the_depth_budget() {
+        let a = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
+        let b = make_box([8.0, 2.0, 2.0], [10.0, 10.0, 10.0]).unwrap();
+        assert!(matches!(
+            a.penetration(&b, 0.001, &mut 0),
+            Err(Error::OutOfFuel { .. })
+        ));
+        let caller = crate::cancel::CancelToken::new();
+        caller.cancel();
+        let result = crate::cancel::within(&caller, || a.penetration(&b, 0.001, &mut 0));
+        assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    }
+
+    #[test]
+    fn a_local_depth_budget_stop_does_not_spend_an_extra_caller_poll() {
+        let a = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
+        let b = make_box([8.0, 2.0, 2.0], [10.0, 10.0, 10.0]).unwrap();
+        let caller = crate::cancel::CancelToken::with_fuel(1);
+        let result = crate::cancel::within(&caller, || a.penetration(&b, 0.001, &mut 0));
+        assert!(matches!(result, Err(Error::OutOfFuel { .. })), "{result:?}");
+        assert_eq!(caller.polls(), Some(1));
+    }
 
     /// Two 10 mm cubes that share the plane y = 10: the tool's bottom face is
     /// back-to-back on the target's top, and the contact is that face's centroid.
@@ -339,5 +473,97 @@ mod tests {
                 .is_empty(),
             "tangent-only cylinder must have no flush contact"
         );
+    }
+
+    #[test]
+    fn bodies_touch_along_line_distinguishes_line_from_point_and_gap() {
+        let cyl_a = crate::make_cylinder([26.0, 0.0, -30.0], 5.0, 60.0).unwrap();
+        // #34911: overlapping by one tolerance (0.00001 mm) over full or partial height,
+        // both at x = 26 and at the origin.
+        let cyl_one_tol = crate::make_cylinder([35.99999, 0.0, -30.0], 5.0, 60.0).unwrap();
+        assert!(bodies_touch_along_line(&cyl_a, &cyl_one_tol, 1e-5).unwrap());
+
+        let cyl_origin = crate::make_cylinder([0.0, 0.0, -30.0], 5.0, 60.0).unwrap();
+        let cyl_origin_one_tol = crate::make_cylinder([9.99999, 0.0, -30.0], 5.0, 60.0).unwrap();
+        assert!(bodies_touch_along_line(&cyl_origin, &cyl_origin_one_tol, 1e-5).unwrap());
+
+        let cyl_short_tangent = crate::make_cylinder([36.0, 0.0, -10.0], 5.0, 20.0).unwrap();
+        assert!(bodies_touch_along_line(&cyl_a, &cyl_short_tangent, 1e-5).unwrap());
+
+        // Tilted short Ø10 discs (2 mm thick, height < radius) with axes along (1, 0, 1)/sqrt(2):
+        // world-box span along the axis is [-5, 7], while the true common generator is [0, 2].
+        let tilt = crate::affine::rotation(
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            std::f64::consts::FRAC_PI_4,
+        )
+        .unwrap();
+        let disc_a = crate::make_cylinder([0.0, 0.0, 0.0], 5.0, 2.0).unwrap();
+        disc_a.transform(&tilt).unwrap();
+        let disc_b = crate::make_cylinder([0.0, 10.0, 0.0], 5.0, 2.0).unwrap();
+        disc_b.transform(&tilt).unwrap();
+        assert!(
+            bodies_touch_along_line(&disc_a, &disc_b, 1e-5).unwrap(),
+            "tilted short tangent discs must report line contact"
+        );
+
+        let tilted_wall = make_box([-10.0, 5.0, -1.0], [20.0, 5.0, 4.0]).unwrap();
+        tilted_wall.transform(&tilt).unwrap();
+        assert!(
+            bodies_touch_along_line(&disc_a, &tilted_wall, 1e-5).unwrap(),
+            "tilted short disc resting on a tilted plane must report line contact"
+        );
+
+        // Two separate point contacts along the same generator line must NOT read as a line:
+        // a planar face on x = 5 with two pointed 45-degree teeth touching the generator (5, 0, z)
+        // only at z = 2 and z = 10 (with a recess everywhere in between).
+        let cyl_z = crate::make_cylinder([0.0, 0.0, -2.0], 5.0, 16.0).unwrap();
+        let make_tooth = |z_tip: f64| {
+            let b = make_box([5.0, 0.0, 0.0], [5.0, 2.0, 2.0]).unwrap();
+            let rot_x = crate::affine::rotation(
+                [5.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                -std::f64::consts::FRAC_PI_4,
+            )
+            .unwrap();
+            b.transform(&rot_x).unwrap();
+            let shift = crate::affine::translation([0.0, 0.0, z_tip]).unwrap();
+            b.transform(&shift).unwrap();
+            b
+        };
+        let backing = make_box([5.0, 1.0, 0.0], [5.0, 3.0, 12.0]).unwrap();
+        let with_first = crate::boolean::boolean(backing, make_tooth(2.0), crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let two_teeth =
+            crate::boolean::boolean(with_first, make_tooth(10.0), crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+        assert!(
+            !bodies_touch_along_line(&cyl_z, &two_teeth, 1e-5).unwrap(),
+            "two isolated vertex touches on a generator must not report line contact"
+        );
+
+        // End-to-end cylinders touching only at one point z = 30.
+        let cyl_end_point = crate::make_cylinder([36.0, 0.0, 30.0], 5.0, 20.0).unwrap();
+        assert!(!bodies_touch_along_line(&cyl_a, &cyl_end_point, 1e-5).unwrap());
+
+        // Cylinders separated by more than tolerance.
+        let cyl_apart = crate::make_cylinder([36.01, 0.0, -30.0], 5.0, 60.0).unwrap();
+        assert!(!bodies_touch_along_line(&cyl_a, &cyl_apart, 1e-5).unwrap());
+
+        // Two tangent spheres meet at a single point, not a line.
+        let sphere_a = crate::make_sphere([0.0, 0.0, 0.0], 5.0).unwrap();
+        let sphere_b = crate::make_sphere([10.0, 0.0, 0.0], 5.0).unwrap();
+        assert!(!bodies_touch_along_line(&sphere_a, &sphere_b, 1e-5).unwrap());
+
+        // Cylinder lying tangent along a planar box face meets along a line.
+        let wall = make_box([31.0, -10.0, -20.0], [5.0, 20.0, 40.0]).unwrap();
+        assert!(bodies_touch_along_line(&cyl_a, &wall, 1e-5).unwrap());
+        assert!(bodies_touch_along_line(&wall, &cyl_a, 1e-5).unwrap());
+
+        // Invalid tolerances are refused cleanly.
+        assert!(bodies_touch_along_line(&cyl_a, &cyl_one_tol, 0.0).is_err());
+        assert!(bodies_touch_along_line(&cyl_a, &cyl_one_tol, f64::NAN).is_err());
     }
 }

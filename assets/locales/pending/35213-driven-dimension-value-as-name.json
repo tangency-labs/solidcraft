@@ -1,0 +1,26 @@
+{
+  "en": {
+    "dialog.dimension_name_driven_value": "`{value}` is a value, not a name. A driven dimension only measures. To give it a value, first use {command} in its right-click menu."
+  },
+  "ar": {
+    "dialog.dimension_name_driven_value": "`{value}` قيمة وليست اسمًا. البُعد المُشتق يقيس فقط. لإعطائه قيمة، استخدم أولًا «{command}» من قائمة النقر بالزر الأيمن الخاصة به."
+  },
+  "de": {
+    "dialog.dimension_name_driven_value": "`{value}` ist ein Wert, kein Name. Ein abhängiges Maß misst nur. Um ihm einen Wert zu geben, verwenden Sie zuerst „{command}“ in seinem Rechtsklick-Menü."
+  },
+  "he": {
+    "dialog.dimension_name_driven_value": "`{value}` הוא ערך, לא שם. מידה מונעת רק מודדת. כדי לתת לה ערך, השתמש תחילה ב„{command}” בתפריט הלחיצה הימנית שלה."
+  },
+  "ja": {
+    "dialog.dimension_name_driven_value": "`{value}` は値であり、名前ではありません。従動寸法は測定するだけです。値を指定するには、まず右クリックメニューの「{command}」を使用してください。"
+  },
+  "ko": {
+    "dialog.dimension_name_driven_value": "`{value}`은(는) 이름이 아니라 값입니다. 종속 치수는 측정만 합니다. 값을 지정하려면 먼저 오른쪽 클릭 메뉴에서 '{command}'을(를) 사용하세요."
+  },
+  "vi": {
+    "dialog.dimension_name_driven_value": "`{value}` là một giá trị, không phải tên. Kích thước tham chiếu chỉ đo. Để đặt giá trị cho nó, trước tiên hãy dùng “{command}” trong menu chuột phải của nó."
+  },
+  "zh": {
+    "dialog.dimension_name_driven_value": "`{value}` 是数值，不是名称。被驱动尺寸仅用于测量。要为其指定数值，请先使用其右键菜单中的“{command}”。"
+  }
+}

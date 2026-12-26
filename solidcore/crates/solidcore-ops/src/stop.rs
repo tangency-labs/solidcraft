@@ -1048,7 +1048,7 @@ pub fn extrude_to_next(
                 "extrude_to_next: a face comes from neither the prism nor a body".into(),
             ));
         };
-        match body.face_normal_angle_interval(&rorder, f, along)? {
+        match body.face_normal_angle_interval_on_arcs(&rorder, f, along)? {
             None => return Ok(ToNext::Unproved { body: b, face: bf }),
             Some([_, hi]) if hi > BLOCKING_ANGLE => {
                 return Ok(ToNext::RunsOnPast { body: b, face: bf });
@@ -1669,6 +1669,62 @@ mod tests {
         assert_eq!(slab.counts().unwrap()[0], 6);
     }
 
+    /// Extrude To Next stops on a revolved B-spline vase, while refusing a boss that runs past
+    /// the vase's silhouette.
+    #[test]
+    fn a_prism_to_next_stops_on_a_revolved_spline() {
+        use crate::sweep::{revolve, Curve};
+        use std::f64::consts::PI;
+        all_fixes();
+
+        // The vase: a quadratic Bezier r(t) from 10 at z = 0, peaking at r = 12 at z = 10, back
+        // to 10 at z = 20.
+        let vase_profile = vec![
+            Curve::Line {
+                start: [0.0, 0.0, 0.0],
+                end: [10.0, 0.0, 0.0],
+            },
+            Curve::Nurbs {
+                degree: 2,
+                points: vec![
+                    [10.0, 0.0, 0.0, 1.0],
+                    [14.0, 0.0, 10.0, 1.0],
+                    [10.0, 0.0, 20.0, 1.0],
+                ],
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            },
+            Curve::Line {
+                start: [10.0, 0.0, 20.0],
+                end: [0.0, 0.0, 20.0],
+            },
+            Curve::Line {
+                start: [0.0, 0.0, 20.0],
+                end: [0.0, 0.0, 0.0],
+            },
+        ];
+        let vase = revolve(&vase_profile, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap();
+        let vase_boss = make_box([-20.0, -3.0, 6.0], [40.0, 6.0, 8.0]).unwrap();
+        let (v, hit, inside) = kept(next_of(&vase_boss, &[&vase], [1.0, 0.0, 0.0]));
+        // On z in [6, 14], r in [11.68, 12.0]; on y in [-3, 3], x in [-12.0, -sqrt(11.68^2 - 9)]
+        // (~ -11.29), so length in [8.0, 8.71], area = 48 -> volume in [384, 419].
+        assert!(
+            (384.0..=419.0).contains(&v) && hit == [0] && !inside,
+            "vase side boss: {v}"
+        );
+
+        // A boss running past the vase's silhouette to a backstop slab is refused as
+        // RunsOnPast (the revolved wall turns past 90°).
+        let backstop = make_box([16.0, -20.0, 0.0], [4.0, 40.0, 20.0]).unwrap();
+        let past_boss = make_box([-20.0, 8.0, 7.0], [50.0, 6.0, 6.0]).unwrap();
+        assert!(
+            matches!(
+                next_of(&past_boss, &[&vase, &backstop], [1.0, 0.0, 0.0]),
+                ToNext::RunsOnPast { body: 0, .. }
+            ),
+            "boss grazing past vase silhouette should be refused as RunsOnPast"
+        );
+    }
+
     /// A profile that starts inside a body runs on to the face it leaves by; one that starts
     /// partly inside, or that meets no body somewhere, or that runs on past a body's side, is
     /// refused.
@@ -1725,5 +1781,129 @@ mod tests {
             extrude_to_next(&column, &order, &[(&block, &border)], [0.0; 3]).unwrap_err(),
             Error::Argument
         );
+    }
+
+    /// A round column run down over the top of a ball stops on it, however wide a cap of it lies under
+    /// the column (#40855): with the ball's top at z = 0 and its radius 15, a column of radius `a` from
+    /// z = 6 holds `21 pi a^2 - 2 pi / 3 (15^3 - (15^2 - a^2)^(3/2))`. One wider than the ball misses it.
+    #[test]
+    fn a_prism_to_next_stops_on_a_ball_under_all_of_it() {
+        use std::f64::consts::PI;
+        all_fixes();
+        let down = [0.0, 0.0, -1.0];
+        let ball = crate::make_sphere([0.0, 0.0, -15.0], 15.0).unwrap();
+        let column = |x: f64, a: f64| make_cylinder([x, 0.0, -40.0], a, 46.0).unwrap();
+        // each with the root of `15^2 - a^2`
+        for (a, root) in [(4.2, 14.4), (9.0, 12.0), (12.0, 9.0), (14.4, 4.2)] {
+            let (v, hit, inside) = kept(next_of(&column(0.0, a), &[&ball], down));
+            let want = 21.0 * PI * a * a - 2.0 * PI / 3.0 * (3375.0 - root * root * root);
+            assert!(
+                (v - want).abs() < 1e-6 * want && hit == [0] && !inside,
+                "{a}: {v} against {want}"
+            );
+        }
+        // from a direction along no axis of the ball too
+        let ball = crate::make_sphere([0.0; 3], 15.0).unwrap();
+        for (a, root) in [(9.0, 12.0), (12.0, 9.0), (14.4, 4.2)] {
+            let tilted = make_cylinder([0.0, 0.0, -25.0], a, 46.0).unwrap();
+            let (one, two) = (1.0 / 3.0, 2.0 / 3.0);
+            tilted
+                .transform(&[
+                    [two, -one, two, 0.0],
+                    [two, two, -one, 0.0],
+                    [-one, two, two, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ])
+                .unwrap();
+            let (v, hit, inside) = kept(next_of(&tilted, &[&ball], [one, -two, -two]));
+            let want = 21.0 * PI * a * a - 2.0 * PI / 3.0 * (3375.0 - root * root * root);
+            assert!(
+                (v - want).abs() < 1e-6 * want && hit == [0] && !inside,
+                "tilted {a}: {v} against {want}"
+            );
+        }
+        let ball = crate::make_sphere([0.0, 0.0, -15.0], 15.0).unwrap();
+        for (x, a) in [(0.0, 16.0), (8.0, 9.0)] {
+            assert!(matches!(
+                next_of(&column(x, a), &[&ball], down),
+                ToNext::Missed { .. }
+            ));
+        }
+    }
+
+    /// A prism run perpendicular to a ring torus's axis stops on its near side and even at an
+    /// exact 90-degree tangent crest on a circular fillet blend, while a prism that runs past the
+    /// crest over the body is refused.
+    #[test]
+    fn a_prism_to_next_stops_on_a_ring_torus_and_its_tangent_crest() {
+        all_fixes();
+        let close = |a: f64, b: f64| (a - b).abs() <= 1e-5 * b.abs().max(1.0);
+        let right = [1.0, 0.0, 0.0];
+        // Box x -30..0, y -4..4, z 0.5..5.5 run +X onto the -X side of a ring torus about +Z
+        // (major 20, minor 6): integral over [-4, 4] x [0.5, 5.5] of
+        // 30 - sqrt((20 + sqrt(36 - z^2))^2 - y^2) = 208.535821...
+        let torus = crate::make_torus([0.0; 3], 20.0, 6.0).unwrap();
+        let column = make_box([-30.0, -4.0, 0.5], [30.0, 8.0, 5.0]).unwrap();
+        let (v, hit, inside) = kept(next_of(&column, &[&torus], right));
+        assert!(
+            close(v, 208.535_821_195) && hit == [0] && !inside,
+            "{v} {hit:?}"
+        );
+
+        // Cylinder r = 20, z 0..20 with its top edge rounded at R = 6 (ring torus major 14,
+        // minor 6, centred at z = 14). A horizontal cylinder of radius 6 centred at (y = 0,
+        // z = 14) run +X from x = -30 grazes the torus crest at (-14, 0, 20) where the outward
+        // normal is +Z (exact 90 degrees to +X): integral over the disc y^2 + (z - 14)^2 <= 36 of
+        // 30 - sqrt(r(z)^2 - y^2) with r(z) = 20 (z <= 14) and 14 + sqrt(36 - (z - 14)^2)
+        // (z > 14) = 1208.407224...
+        let filleted = make_cylinder([0.0; 3], 20.0, 20.0).unwrap();
+        let (rec, order) = filleted.to_record().unwrap();
+        let top_edges: Vec<usize> = (0..rec.edges.len())
+            .filter(|&e| (filleted.edge_middle(&order, e).unwrap()[2] - 20.0).abs() < 1e-6)
+            .collect();
+        assert!(!top_edges.is_empty());
+        crate::blend::blend_ordered(
+            &filleted,
+            &order,
+            crate::blend::Blend::Round,
+            &top_edges,
+            &vec![6.0; top_edges.len()],
+            &[],
+            crate::blend::Corners::Filled,
+            crate::blend::BlendOptions::default(),
+        )
+        .unwrap();
+        let horiz_cyl = |zc: f64, len: f64| {
+            let c = make_cylinder([0.0; 3], 6.0, len).unwrap();
+            c.transform(&[
+                [0.0, 0.0, -1.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [-30.0, 0.0, zc, 1.0],
+            ])
+            .unwrap();
+            c
+        };
+        let tangent_boss = horiz_cyl(14.0, 40.0);
+        let (v, hit, inside) = kept(next_of(&tangent_boss, &[&filleted], right));
+        assert!(
+            close(v, 1_208.407_224_228) && hit == [0] && !inside,
+            "{v} {hit:?}"
+        );
+
+        // Shifted up by 2 mm (top at z = 22 > 20), the boss runs over the torus crest: missed
+        // against the filleted cylinder alone, and runs-on-past when a backstop wall catches it
+        // behind the cylinder.
+        let high_boss = horiz_cyl(16.0, 40.0);
+        assert!(matches!(
+            next_of(&high_boss, &[&filleted], right),
+            ToNext::Missed { .. }
+        ));
+        let long_high_boss = horiz_cyl(16.0, 60.0);
+        let backstop = make_box([25.0, -15.0, 0.0], [5.0, 30.0, 30.0]).unwrap();
+        assert!(matches!(
+            next_of(&long_high_boss, &[&filleted, &backstop], right),
+            ToNext::RunsOnPast { body: 0, .. }
+        ));
     }
 }

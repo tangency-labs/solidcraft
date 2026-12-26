@@ -147,7 +147,9 @@ itself be a blend, at most `BLEND_MAX_DEPTH` (3) deep.
 S is evaluated by solving one station per point (Newton from the seeds; the stop is
 `station::STATION_STEP` = 1e-12 relative in each foot parameter) and the section in closed form
 along it; derivatives come order by order from the implicit function theorem
-(`ProceduralBlend::evaluate_definition`). B is built span by span: along s, the cubic Hermite
+(`ProceduralBlend::evaluate_definition`). For a ball of one radius with no law between two supports
+that are not blends and share one height profile over a plane, the station closes on the profiles' parameters instead of the heights, which keeps it regular where the
+rails meet ([generic-blend.md](generic-blend.md) §2.3). B is built span by span: along s, the cubic Hermite
 interpolant of the section's rows at two stations; across, the section's exact rational form.
 Stations stand at the rails' and leader's knots and wherever a foot crosses a support's knot line
 (`blend/fillet_section/section.rs`). Knots are inserted until each span's bound is at most a tenth
@@ -285,12 +287,13 @@ written as the operations it counts:
 | `surface::implicit::side_bounds` | the patches' points widened by `off_surface_bound`'s γ_(8L+16) A (and γ W_max in the weights), then rounded interval arithmetic: the move to the placement's frame and every Bernstein coefficient of W^d F, each binomial weight an exact integer | \|F\| over a Bézier patch of a net of a sphere, cone or torus, the certified line solve's side test dividing it by F's other factor |
 | `query::tangent_edge` (`node_error`, `lebesgue`, `piece_bound`, `acute_piece_bound`, `obtuse_bound`) | δ = (γ_4 π + 4u + γ_3(\|m\|/h + 1)) (1 + γ_4): the angle, its cosine (libm, 2 ulps) and the mapped node; Λ ×(1 + 16u); the atan/atan2/acos results ×(1 + 8u) | the Chebyshev nodes' rounding (the Markov term ΛδD²) and the tangency angle bound |
 | `sweep::stations` (`rail_crossing`) | γ_5 S_i, S_i = Σ_j (\|x_ij\| + \|p_j\| w_i) \|t_j\| | a rail's Bernstein distance coefficient from a station's plane; within it, taken as 0 |
-| `surface::extend::analytic` (private `certify_iso`) | γ_(12L+6) A_j, plus the plane's own (a parallel's height γ_(12L+7), a meridian's normal γ_(12L+8) + γ_12), × (1 + γ_16) | an extended analytic's iso control point off its plane; L de Boor levels, A_j its stencil's size (#15039) |
+| `surface::extend::analytic` (private `certify_iso`) | γ_(12L+6) A_j, plus the plane's own (a parallel's height γ_(12L+7), a meridian's normal γ_(12L+8) + γ_12), × (1 + γ_16) | an extended analytic's iso control point off its plane, from the joint on (the source's own points before it are held by its label's check); L de Boor levels, A_j its stencil's size (#15039) |
 | `surface::sphere::meridian_rounding` | S · 1.75 (γ_K + γ_33) \|P\| + 3.5 γ_4 \|P\| + γ_31 π r, K = 16(p + q + 2) | a half meridian's end angle as `IsArc` fits it; S its first-order conditioning, read off the fit (`end_angle_conditioning`) (#15039) |
 | `primitive::primitive_creation::p2::taper_walls` (`touch_bound`, `circles_may_meet`) | γ_16 (\|w\| + \|q\| + r); γ_12 (D² + (r_a ∓ r_b)²) | a draft's line's foot q off its circle (\|q\| − r) and circle/circle reach at a section crossing; within it, taken as touching |
 | `teeth::bound` (`sin_cos_at`, `atan_at`, `off`, `apart`) | sine, cosine and arc tangent enclosed from their series after taking off quarter turns (against pi enclosed) or halving the angle, the remainder of each series added as an interval; a length by a square root; every operation an outward-rounded `Ivl` one. Nothing is taken from the platform's sin, cos, atan or hypot, whose precision Rust leaves unspecified | the enclosures the tooth module's certificates below are made of, and the distance of a computed point from the true one |
 | `teeth::outline::sampled` (`teeth::bound::chord_bound`) | h²/8 · max \|P″\|, or its part across the chord where P′ runs along the chord on the whole stretch, from enclosures of P′ and P″ over the stretch; plus E, the larger of the proved distances of the chord's two computed ends from the curve; the width h rounded up | a chord between two computed points of a flank, a fillet or a spline piece, off its curve (Hausdorff) |
 | `teeth::involute` (`Flank::off`, `Fillet::off`, `HubFlank::off`) | the computed point (the platform's functions) measured against the true point enclosed in `Ivl` with `teeth::bound`'s series: `bound::off`, the largest distance from the point to the box. A root fillet's box widens by about ρ/\|v_c\| where the tip round's centre nears the line of rolling, and its bound with it | E of `sampled` for the three tooth curves, each point by itself |
+| `solidcore-hlr` `hlr::surface` (private `Nurbs::rounding`, `Nurbs::cells_near`) | K = 2 γ_(12(2p+1)) + γ_(12p+8), p the sum of the degrees: 2 (K (m + A w) / (w₀ − K w) + γ_2 A) + 4 γ_32 A, × (1 + γ_32), m and w the net's largest homogeneous coordinate and weight, w₀ its least weight, A its largest coordinate; then γ_64 (2 A + \|p₀\|) in the test of a ray through p₀ | how far a spline patch lies from the hull of the four corners of a cell of its sample grid, by the control points of its part there, and whether a ray passes farther than that |
 | `teeth::bspline::stretch_bend` (with `span_bend` and `teeth::outline::stretch_bends`) | 2 γ_(12p+4) of the largest active control coordinate, over the span of a break stretch's start and of its end; the Bezier points of the part of the span in hand, by blossoms in `Ivl`, and the hulls of their first and second differences, each cut to the whole span's hodograph hull | E, P′ and P″ of `sampled` for a part of a spline piece |
 | `teeth::outline::arc_steps` (with `Piece::chain`) | the sagitta 2 r sin²(δ/4) of the widest step δ = \|sweep\|/n + 2 γ_3 (\|start\| + \|sweep\|), plus an allowance E = 2 (256u r + γ_2 (\|c_x\| + \|c_y\| + 2r)) for a point; every point the chain computes is measured against the arc's true point enclosed (`bound::off`) and the arc refused where one lies farther off than E | a chord of an arc between two computed points, off the arc |
 | `teeth::outline::less_gap` (with `curve_tolerance`) | the gap as `bound::apart` bounds it (differences, squares and a square root in `Ivl`), taken off the tolerance in `Ivl`; a curve given as points, whose chords an outline cannot prove again, is proved to 63/64 of the tolerance by the tooth modules and its gap must fit in the rest | the chord that closes a piece on the next piece's start, pieces joining only within the join allowance |
@@ -302,9 +305,11 @@ written as the operations it counts:
 | `surface::cone::Cone::moved_parameter_gap` | 4ε of the largest \|D_i\| for its norm and 64ε S, S the largest coordinate of the four Cartesian row ends (`fl(H / w)`) and the shift; about 30u S a coordinate of each D_i; 4δ of the largest \|X'_i\| where the weights differ, δ ≤ `EFF_ZERO` their largest relative difference plus ε | a cone moved along its axis against the cone at the same parameters, both NURBs with bit-for-bit equal sweep knots and degree, weights equal to `EFF_ZERO` and a linear generator (degree 1): with equal weights both are `Σ c_i(u) X_i(t)` with the same non-negative `c_i = N_i w_i / Σ N_j w_j` summing to 1, so the gap is a convex combination of the rows' differences, each affine in `t` and largest at an end; weights δ apart move each `c_i` by at most `c_i 2δ / (1 − δ)` (the proof is in the fn's docs) |
 | `eval::pcurve` (`knot_shift_bound`, `boundary_gap_of`) | δ = γ₇ (max(\|t₀\|, \|t₁\|) + (t₁ − t₀)) + 4·2⁻¹⁰⁷⁴ a knot of the affine map onto an edge's interval (the underflow of the map taken as four subnormal steps); the curve's shift is the largest over t of Σ of the legs whose window holds t, each \|ΔP_i\| min(1, p δ / g_i), a leg with g_i = 0 (zero-width) counting its whole \|ΔP_i\|; each \|ΔP_i\| is `norm_up` of the coordinate differences, scaled so its squares cannot underflow and rounded up (γ₈, the subtractions included), the share and weight γ₄, so a weight is within γ₁₂ ≤ γ₁₆; the prefix sums' allowance 2 γ_(n+2) · total (total the sum of every leg's weight) and × (1 + γ₁₆), plus 4·2⁻¹⁰⁷⁴ a leg for a weight that underflows; the sum of three terms (the formed curve's `moved`, the certified distance, the shift; the extraction is a copy, 0) × (1 + γ₈) | a boundary iso-curve's control row on the edge's knots, mapped, against its exact image (the proof is in the fns' docs: the cumulative sums of the B-spline basis are the CDFs of the Curry–Schoenberg densities, which two knot vectors within δ couple within δ) |
 | `eval::pcurve` (`edge_form`) | 2 γ₄ S (1 + 2 max \|t\|) + 4·2⁻¹⁰⁷⁴, S the line's largest coordinate; 0 where both interval ends are 0 or 1 (the line's own ends); a B-spline edge, rational or not, is its own, 0 | a line edge formed as the degree-1 spline through its points at the interval's ends (the proof is in the fn's docs: three roundings a coordinate, the norm of three √3 of one) |
-| `eval::pcurve` (`rational_gap_of`) | the largest `norm_up` of the differences of the Cartesian control points (each a quotient `fl(x / w)`) of a rational edge and a rational boundary iso-curve on bit-for-bit equal knots (the iso's mapped onto the edge's interval), degree and weights, plus 8 γ₂ S (S the largest coordinate of either set), × (1 + γ₈) | the distance of two rational curves on one knot vector and one set of positive weights `w_i`: both are `Σ R_i(t) X_i` with the same non-negative `R_i = N_i w_i / Σ N_j w_j` summing to 1, so their difference is a convex combination of the `X_i` differences (the proof is in the fn's docs); any other pair of rational curves is not bounded and goes to the kernel |
+| `eval::pcurve` (`rational_gap_of`) | the largest `norm_up` of the differences of the Cartesian control points (each a quotient `fl(x / w)`) of a rational edge and a rational boundary iso-curve on bit-for-bit equal knots (the iso's mapped onto the edge's interval), degree and weights, plus 8 γ₂ S (S the largest coordinate of either set), × (1 + γ₈) | the distance of two rational curves on one knot vector and one set of positive weights `w_i`: both are `Σ R_i(t) X_i` with the same non-negative `R_i = N_i w_i / Σ N_j w_j` summing to 1, so their difference is a convex combination of the `X_i` differences (the proof is in the fn's docs); any other pair of rational curves of one degree is `eval::boundary_mobius`'s, and a rational one against a polynomial one is not bounded and goes to the kernel |
+| `eval::boundary_mobius` (`piece_gap`, `Spans`; `eval::pcurve`'s `rational_along`, `pace_across`) | on each piece, `max \|P_i − Q_i\| + (M / m − 1) max \|Q_i − Q_0\|`, `P_i`, `a_i` the edge's Bézier points and weights there, `Q_i`, `b_i = β_i r^i` the boundary's, `m ≤ a_i / b_i ≤ M`; a weighted coordinate off by `c X` and a weight by `c W`, `c = 2 γ_(12 (I + 1)) + γ_(8 p² + 8)` (`I` knots inserted, `X`, `W` the curve's largest), so a point by `2 (c X / w + S η)` a coordinate, `η = c W / w`, counted as `8 (c X / w + S η) + 8 γ₂ S` on a difference and on the `Q_i − Q_0`; `M / m` × (1 + γ_(8p+16) + 8 η); `2 γ₂` of each curve's speed `2 p (w_max / w_min) max \|P_i − P_j\|` for the rounded ends of the pieces; × (1 + γ₈). To which the stored pcurve adds `ε pace + ε' across`: `ε = \|x w − h\| / w` (the numerator exact, by one fused multiply-add, plus 4·2⁻¹⁰⁷⁴) the most a stored `h / w` is off the break `x` it stands for, `pace` the largest speed over its span's width, `ε'` and `across` the same of the held parameter (`2 q (w_max / w_min) 2 R / g`, `R` the net's reach from its first point, `g` the end span's width); × (1 + γ₈) | the distance, at every parameter, of a rational edge from the lift of the stored degree-1 rational pcurve along a rational boundary: on a piece in one span of both, the Möbius map `λ = r s / ((1 − s) + r s)` keeps the boundary's points and multiplies its weights by `r^i`, and two sets of positive weights whose ratios lie in `[m, M]` have basis functions within `M / m − 1` of each other, relatively; the pcurve's coordinates are convex combinations of its stored ones (the proofs are in the module's and the fns' docs) |
 | `eval::boundary_reparam` (`certify`) | `(certified_distance(edge, R) + 2 e + δ p D) (1 + γ₈)`, `R` the spline of the pieces of the boundary on `[γ_k, γ_(k+1)]` at the pace of `[τ_k, τ_(k+1)]` (knots `τ_k`, multiplicity `p`); `e = γ_(12 (I + 1)) · 2 M` (the boundary's Bézier decomposition, `I` insertions, `M` the largest coordinate of the boundary's and the edge's nets) `+ γ_(8 p² + 8) M` (the blossom at the two ends of each piece); `δ = γ₂` the rounding of a local parameter `(γ − κ_j) / (κ_(j+1) − κ_j)`, `D` the largest difference of consecutive Bézier points of any span | the distance, at every parameter, of an edge from the lift of the pcurve `(g(t), v₀)` with `g` piecewise linear through `(τ_k, γ_k)` (any monotone points, however found): a polynomial's restriction to an interval has Bézier points that do not depend on the pace, so each piece is the blossom of its span's points at the interval's ends and `R` is exactly the lift; every piece in one span of the boundary (a breakpoint at each interior knot `g` passes); a computed local parameter is within `δ` of the intended one, which moves a point by at most `δ p D` (`p D` bounds a Bézier curve's derivative); the net's rounding moves a point by at most twice its per-coordinate error (the proof is in the module's docs) |
 | `offset::construction::bernstein::Bounded` (`product_rounding`; `sheets::own_frame`, `RegularityForms::certified`, `tangent_certified`) | a product γ_K \|a\|∞ \|b\|∞, K = 2(d_u + d_v) + (d_u + 1)(d_v + 1) + 7, plus \|a\|∞ e_b + e_a \|b\|∞ + e_a e_b; a sum, both raised to its degrees, γ_(K+2) of the summands' sizes plus their e; a derivative γ_2 of its own size plus 2n e; a quarter γ_(d_u + d_v) of the size plus e; each × (1 + γ_16) plus 2⁻¹⁰²² for underflow; the move to the patch's frame, one fused multiply-add a coefficient, γ_1 of the moved net; the range comparison γ_8 of the two sides; the tangent bound R = q0 − q1 (x2 + c²) / (2c), its own rounding as above, plus γ_2 max \|q1 (x2 + c²)\| / (2c) for c² and 1 / (2c), compared with γ_4 | each coefficient of the shell's regularity forms q0, q1, x2 off the exact forms of the patch's net as the Bezier decomposition computed it (a running error bound, [14, §3.3]), e an operand's bound; each form's range is widened by its bound before a patch is certified, and a form with a coefficient or bound that is not finite certifies nothing |
+| `nurbs::srf_deviation::certified_rational_distance` (`hull_bound`, `piece_bound`) | the move to the rational surface's frame rounded once a coordinate (a fused multiply-add `x − c w` for a homogeneous one, a subtraction for the polynomial one's), γ_1 of each moved net's largest coordinate; the Bézier cutting γ_(12 (I + 1)) of twice each moved net's size (its largest coordinate or weight); N = A' − W Q and W raised as `Bounded` counts them, an overflowed coefficient refused; a point (\|N_ij\| + 2 e_N) / (W_ij − e_W), its length by `norm_up`, × (1 + γ_4) | the distance at every parameter of a rational surface S = A / W (positive weights) from a non-rational P (a refit): on each common Bézier patch S − P = N / W_e, a convex combination of the points N_ij / W_ij where every W_ij − e_W > 0 (a patch quartered up to 4 times, 4096 a call, while above the caller's tolerance) |
 
 In `precision_floor`, D is the stations' term (a foot within L_u η_u + L_v η_v of its root,
 η = `STATION_STEP` (1 + max |knot|), L the support's derivative bounds), M the net's size about the
@@ -331,15 +336,23 @@ Re-certification runs the same proof on a stored net. `ProceduralBlend::recertif
 definition, rebuilds the span's Hermite rows H, bounds |B − H| on the net's piece by control nets
 and |H − S| by `gn_certify_span`, and refuses the net where the sum with one floor passes ε, where
 a piece runs across a station, or where a foot crosses a support's knot line between two stations.
+A net that is not proved in its own frame is tried in others, each starting at the span the last one
+failed on. A level's bound is never under its bound on two of its pieces, so where a level failed the
+next is looked at first on the two pieces where it did, and taken whole only where those are within
+ε: a net that cannot be proved is refused without most of its pieces, and a net that can be keeps its
+proof.
 `recertify_faces` does this for every blend face of a body, as a body rebuilt from a record must be
 before its faces are operands. A kernel remembers each re-certification it finished
 (`Kernel::recertify_memo`, on with `memoize_curve_caches`), keyed on every bit of the blend's
 record and on the kernel's tolerances and fixes: a record read again on that kernel, its blend
 unchanged, gets the answer the proof gave, which is the answer running it again gives. Only a
-finished proof is kept, never a refusal or a cancel. Writing a body to its record keeps its faces'
-certificates there too (`face_definition`): every blend face of a body is certified (§7 inv. 1) and
+finished proof is kept as an answer, never a refusal or a cancel; that a net's proof ran to its end
+and did not prove it is kept apart, so the same net is refused again without running it. Writing a
+body to its record keeps its faces' certificates there too (`face_definition`): every blend face of a body is certified (§7 inv. 1) and
 its record rebuilds bit for bit (inv. 9), so a record a kernel wrote is read back without proving
-its blends again. An exact round and an offset sheet's net are kept the same way, the offset's bound
+its blends again. A body's arrays weigh every point, so a net made without weights, as a chamfer's is,
+is read back with weights of 1: it finds its proof only where that was made with room (every span
+from its own pieces, none at the last level), and is proved again otherwise. An exact round and an offset sheet's net are kept the same way, the offset's bound
 proved once for its writer and its reader.
 
 ### 4.6 Worked example: a patch on a sphere
@@ -514,6 +527,12 @@ across the side at its middle is the distance. That length is measured, not esti
 its truncation and rounding parts. The solve stops when the enclosure is within
 max(1e-9 d, its own width) of d, with the truncation part at most 1e-9 d and the rounding part at
 most 1e-6 d. `Extended::extension` is the extension's own certified bound against its construction.
+Where it is the smaller, `Ruled` counts each leg coordinate ρH_n − H_(n−1) at its own rounding,
+carried out to the extension's end, rather than at its terms' size: the product's fused remainder, with the difference exact by Sterbenz's lemma (or
+one more rounding of the leg), and ρ's own rounding (the division's residual over w_n) times
+|H_n|. Bounding the leg by its terms' size instead held a short rational arc far from the origin to
+the part's size times p e / h: the shell's 1e-4 offset round 17000 out, ruled 3000, came to
+4.9·10⁻³ against the 3·10⁻³ allowed (5.0·10⁻⁴ at its own and ρ's rounding), and was refused as `NotExact`.
 
 An extension that cannot be made exactly is refused with `SolidError::ExtendRefused` and an
 `ExtendRefusal`, naming a distance that works: `WeightVanishes` (a weight would not be positive),
@@ -522,6 +541,11 @@ An extension that cannot be made exactly is refused with `SolidError::ExtendRefu
 a side's edge row is proved one ellipse's arc (each piece on it to the rounding of the affine map
 that takes it to the unit circle), the extension stops at the turn that row leaves open, naming the
 length across there. A row not proved so goes on as before.
+A sheet trimmed within a closed cylinder has no turn left open in its surface, so its limit comes
+from its own boundary: `trim_extend::turn` reads the arc from the edge moved to the first ruling of
+the sheet it would meet, before anything is built, and only where that arc is certain.
+It stops 21 of the body's tolerances short of that ruling: nearer than 20, ten times the tolerance a
+record of the body holds, sewing the sheet's faces again joins the two edges.
 A curve's proportional extension (§6.7) refuses with `LengthNotMet`, naming no distance: the
 growth asked was not bracketed or found, or its certified enclosure is not within 1e-7 d of d.
 
@@ -552,6 +576,17 @@ the turn the source leaves open there, as an analytic's round its axis, and said
 A side refused as `NotExact` with no distance named (it stands far out on the sides before it) is
 refused naming the longest of d/2ⁱ at which every side extends.
 
+Round the axis of a cone, cylinder, sphere or torus (a revolved circle arc too) each side turns on no
+farther than a quarter of the turn the source leaves open, so its two sides never lap. A caller that
+knows how far round its work goes names it: `Surface::extended_sides_to_hold` takes runs (`AxisRun`,
+from a point over the source to a point past a side, the short way round). Runs that end within the
+reach a side has without them change nothing. Where one does not, let aᵢ be the turn the runs take
+past side i and l = open − a₀ − a₁. Side i then turns aᵢ + l/4. Every run is held, and the two sides
+together stay l/2 short of lapping. A side with a run is turned on in arcs of a quarter turn at most,
+each a new span of the analytic's own rows joined at a full knot: the source's last conic continued
+Natural reaches its parameter's infinity short of half a turn. Runs that leave nothing open are
+refused as `OverATurn`.
+
 ### 6.5 A caller keeping its face's own net
 
 A caller that keeps a face's UV trims on the extended surface needs the face's own parameters,
@@ -560,6 +595,11 @@ its own net (a B-spline on the plane's parameters), as cones, spheres and tori a
 face's trims still land on it. `extended_sides` widens a plane as a plane, keeping its kind for a
 caller that intersects with it. The offset executive takes the keeping form with `Ruled`
 (`offset/offset_executive/p1.rs`, `get_create_extended_surface`).
+
+A torus so extended is a B-spline with no torus label: its parameters past the source's box are not
+a torus's. `TorusForm` (`surface/extend/analytic.rs`) reads the torus off such a form, proved on its
+net by `lies_on`, and extends it again from the torus's own data, round its tube up to all that it
+leaves open. A second Offset Face or Transform Face carries the wall on this way.
 
 ### 6.6 The derived reach
 
@@ -608,11 +648,17 @@ A reviewer checks each of these on a change that touches a definition, a net or 
    proof: an identity for ε = 0, an enclosure otherwise. No net is stored with an estimated bound.
 2. **S answers final questions.** Intersection points, projections, the model check and continuity
    grading read S, or B only inside a `NetScope` that asks for at least ε.
-   The volume enclosure reads a round of one radius between NURBS faces on its S, by the rows
-   of its arc, or for a Gⁿ section of a fixed thumbweight by its feet's jets, which one
-   rational form in t takes to the section (`definition_box::section_enclosable`), where its map takes the net onto the leader's knots, its feet stay on its
-   supports' domains and its trims lie on the net's domain along s, and on its net B where S
-   is not enclosed at a point or along a trim. The sign of a body's volume (the solid test and
+   The volume enclosure reads round definitions between NURBS faces
+   (`definition_box::section_enclosable`). It uses the arc rows for a circular section with a
+   constant radius or one linear radius span. The linear law requires an exact NURBS form for
+   both supports and proof on the support pieces its feet reach. The law defines the span
+   outside its ends only when continuation is enabled. For a constant-radius Gⁿ section with a
+   fixed thumbweight, one rational form in t takes the feet's jets to the section. At the equal
+   area thumbweight the form follows w(s), which is enclosed from the feet as the certificate
+   encloses it, so the form's rows become series in s. The net's
+   longitudinal domain must map onto the leader, and the feet and trims must stay in the
+   supported domains. A round whose definition cannot be enclosed at a point or along a trim
+   is read on B. The sign of a body's volume (the solid test and
    the local operation's gate) reads every face on its net B first, so it decides on the body
    as stored, and reads those rounds on S only where the nets leave the sign undecided; until
    the enclosure widens the other certified faces by their ε, it reads them on B.

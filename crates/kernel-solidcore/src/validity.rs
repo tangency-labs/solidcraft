@@ -2,13 +2,16 @@
 //! result: the schema 4 record's structure and geometry (`Brep::validate`, `check_geometry`),
 //! and SMLib's own check of the same record.
 
+use cad_geom::plane_geom::PlaneGeom as _;
+
+use crate::native::refuse_mesh;
 use crate::{Body, brep_record};
 
 pub use solidcraft_kernel_api::validation::{SmlibCheck, Validity};
 
 /// Runs every validity check this build has on `body`.
 pub fn validity(body: &Body) -> Validity {
-    let record = brep_record(body).map_err(|e| e.to_string());
+    let record = refuse_mesh(body).and_then(|()| body.try_record()).map_err(|e| e.to_string());
     let checked = record.as_ref().map_err(Clone::clone).and_then(|r| {
         solidcore_ops::record_check::validate_built(r).map_err(|e| format!("structure: {e}"))?;
         solidcore_ops::record_check::agreement(r).map_err(|e| format!("geometry: {e}"))
@@ -27,8 +30,38 @@ pub fn validity(body: &Body) -> Validity {
 /// The record cannot be made, or the check refuses it other than by a gap (a point it cannot
 /// evaluate, a loop that runs the wrong way).
 pub fn largest_gap(body: &Body) -> Result<Option<f64>, String> {
+    refuse_mesh(body).map_err(|e| e.to_string())?;
+    let record = body.try_record().map_err(|e| e.to_string())?;
+    solidcore_ops::record_check::largest_gap(record).map(|g| g.map(|g| g.gap)).map_err(|e| e.to_string())
+}
+
+/// The first edge of `body` that runs through the inside of one of its faces
+/// ([`solidcore_ops::Body::first_crossing`] on the body's record as SMLib imports it), with the
+/// record's indices.
+///
+/// # Errors
+/// The record cannot be made or imported; the test could not run.
+pub fn crossing(body: &Body) -> Result<Option<solidcraft_kernel_api::validation::Crossing>, String> {
+    // a mesh body has no B-rep faces to cross
+    if body.is_mesh() {
+        return Ok(None);
+    }
     let record = brep_record(body).map_err(|e| e.to_string())?;
-    solidcore_ops::record_check::largest_gap(&record).map(|g| g.map(|g| g.gap)).map_err(|e| e.to_string())
+    let (decoded, order) = solidcore_ops::Body::from_record(&record, true).map_err(|e| e.to_string())?;
+    let found = decoded.first_crossing(&order).map_err(|e| e.to_string())?;
+    Ok(found.map(|c| solidcraft_kernel_api::validation::Crossing { edge: c.edge, face: c.face, at: c.at }))
+}
+
+/// Whether `body` passes through itself at one of `count` planes between each two neighbours of
+/// `planes` ([`solidcore_ops::Body::crosses_between`]), also where no edge runs through a face.
+///
+/// # Errors
+/// The record cannot be made or imported; the body could not be cut.
+pub(crate) fn crosses_between(body: &Body, planes: &[solidcore_record::Plane], count: u32) -> Result<bool, String> {
+    let record = brep_record(body).map_err(|e| e.to_string())?;
+    let (decoded, _) = solidcore_ops::Body::from_record(&record, true).map_err(|e| e.to_string())?;
+    let planes: Vec<_> = planes.iter().map(|p| (p.origin.into(), p.normal().into())).collect();
+    decoded.crosses_between(&planes, count).map_err(|e| e.to_string())
 }
 
 fn smlib_validity(body: &Body) -> Option<SmlibCheck> {
