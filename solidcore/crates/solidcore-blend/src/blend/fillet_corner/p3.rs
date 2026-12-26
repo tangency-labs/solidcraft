@@ -3192,7 +3192,7 @@ fn rails_cross_beside_a_closing_face(
     ang_tol_deg: f64,
 ) -> Result<bool> {
     let along = crate::math::det::cos(ang_tol_deg.to_radians());
-    let mut blended = Vec::with_capacity(solver_eus.len());
+    let mut blended = Vec::new();
     for &eu in solver_eus {
         let e = eu1::edge(b, eu)?.ok_or_else(|| invalid(OP_CREATE, "edge use without edge"))?;
         let concave = crate::blend::fillet_solver::p5::is_concave_edge(k, b, e)?;
