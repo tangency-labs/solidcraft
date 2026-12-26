@@ -106,6 +106,7 @@ use super::folded_corner::{folded_corner, FoldedCorner};
 use super::p1::{flush_crv, IntersectionPointType, SrfIndex, SurfaceIntersector, TsectPnt};
 use super::p4::IntersectorVirtuals;
 use super::sphere_span;
+use super::tangent_tracer::{branches_pass_beside, gap_is_thin, TcSrfEval};
 
 const OP_CPV: &str = "intersect::surface_intersector::p2::SurfaceIntersector::compute_point_values";
 const OP_SING: &str =
@@ -828,13 +829,29 @@ impl SurfaceIntersector<'_> {
                     )?;
                 }
 
+                let mut parallel = false;
                 if let Some([a, b, c, d]) = found {
                     // the values of the parallel point (no previous point: no
                     // further recursion)
                     let uvs_found = [Point2::new(a, b), Point2::new(c, d)];
+                    let traced = point.clone();
                     point.point_type = IntersectionPointType::Unknown;
                     self.compute_point_values(k, uvs_found, point, None, None)?;
+                    // Not upstream (#38848): not one two curves pass on either side
+                    let beside = self.boundary_starts.as_ref().is_some_and(|starts| {
+                        let tol = self.this_approx_tol_3d;
+                        let [p, q] = [SrfIndex::First, SrfIndex::Second].map(|s| point.srf_pos(s));
+                        curves_pass_beside(point, tol, starts)
+                            && k.contact_readings().passes_beside(gap_is_thin(p, q, tol))
+                    });
+                    if beside {
+                        *point = traced;
+                    } else {
+                        parallel = true;
+                    }
+                }
 
+                if parallel {
                     // opposite tangents: invert and recompute the UV tangents
                     if prev.crv_deriv().dot(point.crv_deriv()) < 0.0 {
                         point.curve_pv[1] = -point.curve_pv[1];
@@ -2145,6 +2162,27 @@ fn is_tangent_refusal(e: &SolidError) -> bool {
         && e.cause().is_none_or(is_tangent_refusal)
 }
 
+/// Not upstream (#38848): [`branches_pass_beside`] at a point the trace takes for a crossing
+/// of two curves.
+fn curves_pass_beside(point: &TsectPnt, tol: f64, starts: &[Point3]) -> bool {
+    point.point_type == IntersectionPointType::Singularity
+        && branches_pass_beside(
+            &[SrfIndex::First, SrfIndex::Second].map(|s| TcSrfEval {
+                p: point.srf_pos(s),
+                su: point.srf_du(s),
+                sv: point.srf_dv(s),
+                suu: point.srf_duu(s),
+                suv: point.srf_duv(s),
+                svv: point.srf_dvv(s),
+                n: point.srf_norm(s),
+                nu: Vec3::ZERO,
+                nv: Vec3::ZERO,
+            }),
+            tol,
+            starts,
+        )
+}
+
 /// `ComputeSingularityPoint` (virtual) on points outside the arena: the basic
 /// intersector does not handle singular or tangent points (`SM_ERR`).
 fn compute_singularity_point_base(
@@ -2928,5 +2966,79 @@ mod tests {
         // (the bounding planes of a plane go through `SmPlane::CreateIsoParametricCurve`,
         // surface.plane_p1, ported): no pair of boundary planes has opposite normals
         assert_eq!(r.unwrap(), BoundaryPlaneTestResult::Unknown);
+    }
+
+    /// `z = (a x^2 + b y^2) / 2 + gap` against the plane `z = 0`, at the origin.
+    fn parallel_point(a: f64, b: f64, gap: f64) -> TsectPnt {
+        let mut p = TsectPnt::zeroed();
+        p.point_type = IntersectionPointType::Singularity;
+        for (s, a, b, z) in [
+            (SrfIndex::First, a, b, gap),
+            (SrfIndex::Second, 0.0, 0.0, 0.0),
+        ] {
+            // a parameter that runs three times as fast, and one that leans
+            let m = p.srf_eval_matrix_mut(s);
+            m[0][0] = Vec3::new(0.0, 0.0, z);
+            m[1][0] = Vec3::new(3.0, 0.0, 0.0);
+            m[0][1] = Vec3::new(1.0, 1.0, 0.0);
+            m[2][0] = Vec3::new(0.0, 0.0, 9.0 * a);
+            m[1][1] = Vec3::new(0.0, 0.0, 3.0 * a);
+            m[0][2] = Vec3::new(0.0, 0.0, a + b);
+            m[2][2] = Vec3::new(0.0, 0.0, 1.0);
+        }
+        p
+    }
+
+    /// #38848: the hyperbola `a x^2 + b y^2 = -2 gap` passes the origin at `sqrt(2 |gap| / |k|)`,
+    /// `k` the curvature whose sign is not the gap's: for 1 and -4 and a gap of 1e-10,
+    /// 7.07e-6 one way and 1.41e-5 the other.
+    #[test]
+    fn curves_pass_beside_a_near_miss_by_the_hyperbolas_half_width() {
+        for (gap, half) in [
+            (1e-10_f64, (1e-10_f64 / 2.0).sqrt()),
+            (-1e-10, 2e-10_f64.sqrt()),
+        ] {
+            let p = parallel_point(1.0, -4.0, gap);
+            assert!(curves_pass_beside(&p, 0.999 * half, &[]), "{gap}");
+            assert!(!curves_pass_beside(&p, 1.001 * half, &[]), "{gap}");
+        }
+        // the surfaces meet there: the two curves cross
+        assert!(!curves_pass_beside(
+            &parallel_point(1.0, -4.0, 0.0),
+            1e-9,
+            &[]
+        ));
+        // or are as near as numbers of that size can put them, though that parts the curves
+        // by 1e-4: a curvature radius of 1e4 and a gap of 1e-12
+        assert!(!curves_pass_beside(
+            &parallel_point(1e-4, -1e-4, 1e-12),
+            1e-5,
+            &[]
+        ));
+        assert!(curves_pass_beside(
+            &parallel_point(1e-4, -1e-4, 1e-9),
+            1e-5,
+            &[]
+        ));
+        // one side of the other everywhere, and running along one line
+        assert!(!curves_pass_beside(
+            &parallel_point(1.0, 4.0, 1e-3),
+            1e-9,
+            &[]
+        ));
+        assert!(!curves_pass_beside(
+            &parallel_point(1.0, -0.05, 1e-3),
+            1e-9,
+            &[]
+        ));
+        // not where a curve starts within the place the surfaces are that near: here
+        // sqrt(2 * 1e-5 / 4) = 2.2e-3 of it
+        let p = parallel_point(1.0, -4.0, 1e-6);
+        assert!(!curves_pass_beside(&p, 1e-5, &[Vec3::new(2e-3, 0.0, 0.0)]));
+        assert!(curves_pass_beside(&p, 1e-5, &[Vec3::new(3e-3, 0.0, 0.0)]));
+        // not where the trace found no crossing of curves
+        let mut p = parallel_point(1.0, -4.0, 1e-3);
+        p.point_type = IntersectionPointType::TangentCurve;
+        assert!(!curves_pass_beside(&p, 1e-9, &[]));
     }
 }

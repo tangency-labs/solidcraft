@@ -22044,6 +22044,215 @@ fn two_cross_holes_overlapping_by_twenty_nanometres_cut_at_large_scale() {
     }
 }
 
+/// solidcraft#38848: a cylinder of radius 7.006 cut by a crossing one a hair thinner whose axis lies
+/// off by a tenth more than that, so that it opens the wall on one side by 3e-6 mm and by 1e-6 mm.
+/// The two walls come that near each other there without meeting, and cross in two lines on either
+/// side of the place, 0.013 mm apart in the first case. A trace that took the place for a point of
+/// its line went straight on to the other line: turned about their axes (which moves the seams, where
+/// the traces start), the cuts were refused, lost a piece or gave a solid that is not valid. One
+/// try alone still refuses the second pair in two of its twelve turns, so the cut is tried again as
+/// the app's are. The volumes are from the two cylinders' formulas: at a height `y` square to both
+/// axes each is a strip, and the strips share a parallelogram.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own set-up, not ops computing geometry
+fn a_cylinder_cut_by_a_crossing_one_a_hair_past_its_wall_is_whole_however_they_are_turned() {
+    const R: f64 = 7.006;
+    const SEAM: f64 = 0.6131;
+    all_fixes();
+    let cylinder = |base: [f64; 3], axis: [f64; 3], reference: [f64; 3], radius: f64| {
+        let circle = Curve::Arc {
+            center: base,
+            axis,
+            reference,
+            radius,
+            start: 0.0,
+            end: TAU,
+        };
+        extrude(&[circle], axis, 60.0, 0.0, DraftCorner::default(), true).unwrap()
+    };
+    for (thinner, degrees, want) in [(3e-5, 70.0_f64, 7300.389295), (1e-5, 80.0, 7389.792391)] {
+        let (s, c) = (degrees.to_radians().sin(), degrees.to_radians().cos());
+        for (turn, quarter) in (0..3).flat_map(|t| (0..4).map(move |q| (t, q))) {
+            let case = format!("{thinner:e} thinner at {degrees} degrees, turns {turn} {quarter}");
+            let t = SEAM + f64::from(turn) * PI / 18.0;
+            let q = SEAM + f64::from(quarter) * PI / 2.0;
+            let a = cylinder(
+                [0.0, 0.0, -30.0],
+                [0.0, 0.0, 1.0],
+                [t.cos(), t.sin(), 0.0],
+                R,
+            );
+            let b = cylinder(
+                [-30.0 * s, -1.1 * thinner, -30.0 * c],
+                [s, 0.0, c],
+                [-c * q.sin(), q.cos(), s * q.sin()],
+                R - thinner,
+            );
+            let once = || boolean(a.copy().unwrap(), b.copy().unwrap(), BooleanOp::Subtract);
+            let right = |cut: &Body, case: &str| {
+                let report = cut.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{case}: {}", report.text);
+                // the neck on the other side still joins the two ends
+                assert_eq!(cut.solid_count().unwrap(), 1, "{case}");
+                let volume = cut.volume(1e-6).unwrap();
+                assert!(
+                    (volume - want).abs() < 1e-3,
+                    "{case}: {volume} mm3, want {want}"
+                );
+            };
+            // one try alone may refuse the cut, but gives no wrong body
+            if let Ok(cut) = once() {
+                let case = format!("{case}, one try");
+                right(
+                    &cut.unwrap_or_else(|| panic!("{case}: nothing left")),
+                    &case,
+                );
+            }
+            let cut = session::settling_splits(
+                once,
+                Result::is_ok,
+                |r| matches!(r, Ok(Some(body)) if body.solid_count().unwrap() == 1),
+            )
+            .unwrap_or_else(|e| panic!("{case}: {e}"))
+            .unwrap_or_else(|| panic!("{case}: nothing left"));
+            right(&cut, &case);
+        }
+    }
+}
+
+/// solidcraft#38848: two more pairs of crossing cylinders of nearly equal radius, however they are
+/// turned. In the first the two walls stay 1.6e-6 mm apart where they come nearest on one side; the
+/// intersection gave back the whole first cylinder. In the second the thinner one reaches 4.4e-7 mm
+/// past the other's wall, and what is left of it is one body: its two ends are joined by the strip
+/// that sticks out, 0.005 mm wide. A gap that thin is read as a touch at first, which cuts the
+/// strip through, so the cut is tried again as the app's are. The volumes are from the formula
+/// above.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own set-up, not ops computing geometry
+fn crossing_cylinders_that_nearly_touch_are_cut_right_however_they_are_turned() {
+    const SEAM: f64 = 0.6131;
+    all_fixes();
+    let cylinder = |base: [f64; 3], axis: [f64; 3], reference: [f64; 3], radius: f64| {
+        let circle = Curve::Arc {
+            center: base,
+            axis,
+            reference,
+            radius,
+            start: 0.0,
+            end: TAU,
+        };
+        extrude(&[circle], axis, 60.0, 0.0, DraftCorner::default(), true).unwrap()
+    };
+    for (wide, thin, off, degrees, op, want) in [
+        (
+            9.153267543017128,
+            9.151675781158488,
+            0.0015901700967809892,
+            65.6873446653226_f64,
+            BooleanOp::Intersect,
+            4486.901669,
+        ),
+        (
+            7.006,
+            7.006 - 4.4e-4,
+            4.4044e-4,
+            70.0,
+            BooleanOp::Subtract,
+            7299.398586,
+        ),
+    ] {
+        let (s, c) = (degrees.to_radians().sin(), degrees.to_radians().cos());
+        for (quarter, other) in (0..4).flat_map(|t| (0..4).map(move |q| (t, q))) {
+            let case = format!("{op:?} at {degrees} degrees, turns {quarter} {other}");
+            let t = SEAM + f64::from(quarter) * PI / 2.0;
+            let q = SEAM + f64::from(other) * PI / 2.0;
+            let a = cylinder(
+                [0.0, 0.0, -30.0],
+                [0.0, 0.0, 1.0],
+                [t.cos(), t.sin(), 0.0],
+                wide,
+            );
+            let b = cylinder(
+                [-30.0 * s, off, -30.0 * c],
+                [s, 0.0, c],
+                [-c * q.sin(), q.cos(), s * q.sin()],
+                thin,
+            );
+            let result = session::settling_splits(
+                || boolean(b.copy().unwrap(), a.copy().unwrap(), op),
+                Result::is_ok,
+                |r| matches!(r, Ok(Some(body)) if body.solid_count().unwrap() == 1),
+            )
+            .unwrap_or_else(|e| panic!("{case}: {e}"))
+            .unwrap_or_else(|| panic!("{case}: nothing left"));
+            let report = result.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{case}: {}", report.text);
+            assert_eq!(result.solid_count().unwrap(), 1, "{case}");
+            let volume = result.volume(1e-6).unwrap();
+            assert!(
+                (volume - want).abs() < 1e-3,
+                "{case}: {volume} mm3, want {want}"
+            );
+        }
+    }
+}
+
+/// solidcraft#38848: a ball and a cylinder that passes its wall by 2.6e-7 and 2.1e-7 mm from
+/// inside, away from the ball's seam. Near the place some of the curves they meet in run at less
+/// than 10 degrees from end to end, and a step off such an edge reads either side: the
+/// intersection came out as the whole cylinder once the curves were right. The common volume is
+/// `2 sqrt(R^2 - r^2)` summed over the cylinder's disc.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own set-up, not ops computing geometry
+fn a_ball_and_a_cylinder_that_nearly_touch_are_cut_right_however_they_are_turned() {
+    all_fixes();
+    let pairs: [(f64, [f64; 2], f64, f64); 2] = [
+        (
+            4.061240360391915,
+            [2.605851901037832, 1.1017365127947427],
+            1.232055671292772,
+            25.622986,
+        ),
+        (
+            17.42550208202952,
+            [6.485997417612586, 2.7422357249198304],
+            10.383626174702455,
+            9324.891483,
+        ),
+    ];
+    for (wide, [x, y], thin, common) in pairs {
+        let ball = 4.0 / 3.0 * PI * wide.powi(3);
+        let rod = PI * thin * thin * 3.0 * wide;
+        for (op, want) in [
+            (BooleanOp::Intersect, common),
+            (BooleanOp::Subtract, ball - common),
+            (BooleanOp::Union, ball + rod - common),
+        ] {
+            for turn in [0.0, 0.35, 0.45, 0.6131, 0.9, 2.0, 3.7547] {
+                let case = format!("{op:?}, radius {wide}, turn {turn}");
+                let a = make_sphere([0.0; 3], wide).unwrap();
+                let b =
+                    solidcore_ops::make_cylinder([x, y, -1.5 * wide], thin, 3.0 * wide).unwrap();
+                b.transform(
+                    &solidcore_ops::affine::rotation([x, y, 0.0], [0.0, 0.0, 1.0], turn).unwrap(),
+                )
+                .unwrap();
+                let result = boolean(a, b, op)
+                    .unwrap_or_else(|e| panic!("{case}: {e}"))
+                    .unwrap_or_else(|| panic!("{case}: nothing left"));
+                let report = result.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{case}: {}", report.text);
+                assert_eq!(result.solid_count().unwrap(), 1, "{case}");
+                let volume = result.volume(1e-6).unwrap();
+                assert!(
+                    (volume - want).abs() < 1e-5 * want,
+                    "{case}: {volume} mm3, want {want}"
+                );
+            }
+        }
+    }
+}
+
 /// #38047: a plate whose spline side touches a bar's flat and crosses it a little further on.
 ///
 /// The side is one cubic from (0, 0.2220571) to (24.7672821, -0.1738611), 7.116226 high, under

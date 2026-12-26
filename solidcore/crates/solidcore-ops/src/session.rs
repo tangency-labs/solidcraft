@@ -50,7 +50,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
     AddedCrossings, CancelToken, ContactReading, ContactReadings, CornerEnds, Dip, HookTurns,
-    KeptShort, Kernel, KernelOptions, NodeEnds, PoleReading, PoleReadings, UpstreamFixes,
+    KeptShort, Kernel, KernelOptions, NearMisses, NodeEnds, PoleReading, PoleReadings,
+    UpstreamFixes,
 };
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
@@ -274,8 +275,9 @@ pub fn second_try() -> bool {
 /// the first is given do not start again inside it. Those are the one with the points beside a
 /// pole off it ([`settling_poles`], tangency-labs/solidcraft#29854) and the one with a vertex left
 /// on its loose edge ([`settling_splits`], tangency-labs/solidcraft#36678): inside every later try
-/// they made a refusal of a ball's cut six times as long. Puts the thread's own state back after
-/// it, also when `f` panics.
+/// they made a refusal of a ball's cut six times as long. Nor do those of a refusal with near
+/// misses read otherwise ([`settling_splits_held`], tangency-labs/solidcraft#38848). Puts the
+/// thread's own state back after it, also when `f` panics.
 fn trying_again<R>(f: impl FnOnce() -> R) -> R {
     struct Restore(bool);
     impl Drop for Restore {
@@ -727,8 +729,8 @@ pub(crate) fn ball_reading() -> BallReading {
 /// face, and two bodies' walls can run a hair apart.
 /// In a later try of the operation ([`trying_again`]) that is not tried again.
 ///
-/// `stands` and `whole` are asked only where a contact was in doubt, an edge was split so or a
-/// vertex was moved so.
+/// `stands` and `whole` are asked only where a contact was in doubt, an edge was split so, a
+/// vertex was moved so or two surfaces only came near each other.
 /// Both are to be `true` for stopped work, which is then passed on and not tried again.
 pub fn settling_splits<T>(
     attempt: impl FnMut() -> T,
@@ -741,11 +743,82 @@ pub fn settling_splits<T>(
 /// [`settling_splits`] of an operation whose answers can also be held against the dips beside its
 /// added crossings: `refuted` is as for [`settling_contacts_held`], and the refusal it gives does
 /// not stand, so the operation is done again without the splits there too.
+///
+/// Where two surfaces only come near each other somewhere ([`NearMisses`],
+/// tangency-labs/solidcraft#38848) and the answer does not stand, all of that is done again with
+/// two curves beside each such place, where one was read as a touch, and then with each read as a
+/// touch. An answer that stands but is not whole is held against the first of these alone: a
+/// touch cuts a neck thinner than the tolerance through. The answer that stands, and is whole if
+/// the first stood, is taken, and the first of all where none is. These are later tries of the
+/// operation ([`trying_again`]), and one that does not stand in such a try gets none of its own.
 pub fn settling_splits_held<T>(
     mut attempt: impl FnMut() -> T,
     stands: impl Fn(&T) -> bool,
     whole: impl Fn(&T) -> bool,
     refuted: impl Fn(&T, &[[f64; 3]]) -> Option<T>,
+) -> T {
+    let [touched, passed] = [Cell::new(false), Cell::new(false)];
+    let first = splits_held(
+        || {
+            let answer = attempt();
+            CONTACTS.with(|c| {
+                for other in c.borrow().other_near_misses() {
+                    match other {
+                        NearMisses::Beside => touched.set(true),
+                        NearMisses::Touching => passed.set(true),
+                        NearMisses::ByGap => {}
+                    }
+                }
+            });
+            answer
+        },
+        &stands,
+        &whole,
+        &refuted,
+    );
+    if !touched.get() && !passed.get() {
+        return first;
+    }
+    let stood = stands(&first);
+    if stood && (!touched.get() || whole(&first)) || !stood && TRYING_AGAIN.with(Cell::get) {
+        return first;
+    }
+    let (words, code) = (take_failure_detail(), take_failure_code());
+    for (other, tried) in [
+        (NearMisses::Beside, touched.get()),
+        (NearMisses::Touching, passed.get() && !stood),
+    ] {
+        if !tried {
+            continue;
+        }
+        let answer = trying_again(|| {
+            splits_held(
+                || {
+                    let readings = CONTACTS.with(|c| c.borrow().reading_near_misses(other));
+                    reading_contacts(readings, &mut attempt)
+                },
+                &stands,
+                &whole,
+                &refuted,
+            )
+        });
+        if stands(&answer) && (!stood || whole(&answer)) {
+            return answer;
+        }
+        // (its failure's words and code are not the next answer's)
+        let _ = (take_failure_detail(), take_failure_code());
+    }
+    DETAIL.with(|d| d.replace(words));
+    CODE.with(|c| c.set(code));
+    first
+}
+
+/// [`settling_splits_held`] with near misses read one way.
+fn splits_held<T>(
+    mut attempt: impl FnMut() -> T,
+    stands: &impl Fn(&T) -> bool,
+    whole: &impl Fn(&T) -> bool,
+    refuted: &impl Fn(&T, &[[f64; 3]]) -> Option<T>,
 ) -> T {
     let split = Cell::new(false);
     let left_edge = Cell::new(false);
@@ -759,8 +832,8 @@ pub fn settling_splits_held<T>(
             });
             answer
         },
-        &stands,
-        &refuted,
+        stands,
+        refuted,
     );
     if !split.get() && !left_edge.get() {
         return first;
@@ -777,8 +850,8 @@ pub fn settling_splits_held<T>(
                 let readings = CONTACTS.with(|c| readings(&c.borrow()));
                 reading_contacts(readings, &mut attempt)
             },
-            &stands,
-            &refuted,
+            stands,
+            refuted,
         );
         let stood = stands(&answer);
         (answer, stood)

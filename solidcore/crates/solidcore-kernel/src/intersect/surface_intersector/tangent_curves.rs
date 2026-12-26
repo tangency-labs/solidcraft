@@ -252,6 +252,7 @@ pub(crate) fn find_tangent_curves(
         tol,
         size,
     );
+    tr.starts = si.boundary_starts.clone().unwrap_or_default();
 
     // --- collect seeds (pairs: uv1, uv2)
     let mut seeds: Vec<[Point2; 2]> = Vec::new();
@@ -382,7 +383,7 @@ pub(crate) fn find_tangent_curves(
             if num_cross >= 2
                 && !node_known
                 && !along_one_line(&cross_dirs)
-                && tr.meets(k, &p.x)? != Some(false)
+                && tr.branches_meet(k, &p.x)?
             {
                 nodes.push(p);
                 node_dirs.push(cross_dirs);

@@ -171,6 +171,90 @@ pub(crate) struct TcPt {
     pub ang: f64,
 }
 
+/// The least ratio of the two curvatures below which [`branches_pass_beside`] takes the
+/// contact for one curve: `tan^2 15`, two lines meeting at 30 degrees, the angle below which
+/// the tangent curve pass takes two directions for one line.
+const ONE_CURVE_RATIO: f64 = 0.071_796_769_724_490_8;
+
+/// The gap [`branches_pass_beside`] takes for rounding, in units of the rounding of the
+/// coordinates and the radius of curvature there: a surface's numbers go through a few
+/// transforms and an evaluation of some tens of operations.
+const ROUNDING_ULPS: f64 = 64.0;
+
+/// Not the fork's (#38848): whether the surfaces, evaluated at a point of each where their
+/// normals are parallel, only come near each other there, and meet in two curves that pass the
+/// place on either side, each farther from it than `tol`.
+///
+/// Near such a point the gap between the surfaces is `g + (k1 x^2 + k2 y^2) / 2`, with `k1` and
+/// `k2` of opposite sign, so they meet in the two halves of a hyperbola, `sqrt(2 |g| / |k|)`
+/// from the point (`k` the one whose sign is not `g`'s). A gap far inside the tolerance leaves
+/// them far apart: two cylinders of radius 7 that miss touching by 3e-6 cross in curves
+/// 0.013 apart. A trace that takes the point for one of its own goes straight on to the
+/// other curve, and which traces do depends on where they start.
+///
+/// `false` where the two directions lie within 30 degrees of one line: the surfaces then run
+/// along each other, as a round does along its rail, and the point is one of that curve. `false`
+/// too where the gap is no more than rounding ([`ROUNDING_ULPS`]), and where one of `starts`,
+/// the points where the curves start on the domains' boundaries, lies within the place where
+/// the surfaces are within `tol` of each other. There a surface's seam runs through the place (a
+/// sphere's, touched on it by a cylinder): its start points are put on the point itself or, a
+/// hair apart, on either branch, the traces end at them, and those say how the curves join.
+pub(super) fn branches_pass_beside(e: &[TcSrfEval; 2], tol: f64, starts: &[Vec3]) -> bool {
+    let [first, second] = e;
+    let normal = first.n;
+    let e1 = unit(first.su);
+    let e2 = normal.cross(e1);
+    // the second fundamental form along `normal` on `e1` and `e2`
+    let bend = |s: &TcSrfEval| -> Option<[f64; 3]> {
+        let (a, b, c, d) = (s.su.dot(e1), s.sv.dot(e1), s.su.dot(e2), s.sv.dot(e2));
+        let det = a * d - b * c;
+        if det.abs() <= 1e-12 * (s.su.dot(s.su) + s.sv.dot(s.sv)) || det.is_nan() {
+            return None;
+        }
+        let (l, m, n) = (s.suu.dot(normal), s.suv.dot(normal), s.svv.dot(normal));
+        // the parameter steps of a unit step along `e1` and along `e2`
+        let (u1, v1, u2, v2) = (d / det, -c / det, -b / det, a / det);
+        Some([
+            l * u1 * u1 + 2.0 * m * u1 * v1 + n * v1 * v1,
+            l * u1 * u2 + m * (u1 * v2 + u2 * v1) + n * v1 * v2,
+            l * u2 * u2 + 2.0 * m * u2 * v2 + n * v2 * v2,
+        ])
+    };
+    let (Some(a), Some(b)) = (bend(first), bend(second)) else {
+        return false;
+    };
+    let [xx, xy, yy] = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let mean = (xx + yy) / 2.0;
+    let spread = ((xx - yy) * (xx - yy) / 4.0 + xy * xy).sqrt();
+    let (low, high) = (mean - spread, mean + spread);
+    if !(low < 0.0 && high > 0.0 && smin(-low, high) >= ONE_CURVE_RATIO * smax(-low, high)) {
+        return false;
+    }
+    let gap = (first.p - second.p).dot(normal);
+    let across = if gap > 0.0 { -low } else { high };
+    // Surfaces made to touch are apart by the rounding of the numbers they are made of, a few
+    // ulps of their coordinates and radii: 1e-12 at a radius of 10,000, which alone would part
+    // the curves by 1e-4.
+    let rounding = ROUNDING_ULPS * f64::EPSILON * (len(first.p) + 1.0 / across);
+    gap.abs() > rounding
+        && 2.0 * gap.abs() > across * tol * tol
+        && starts
+            .iter()
+            .all(|&s| (s - first.p).dot(s - first.p) * across > 2.0 * tol)
+}
+
+/// The gap below which [`crate::kernel::NearMisses::ByGap`] reads a near miss as a touch, over the
+/// tolerance: 1e-6 at the tolerance 5e-6. Crossing cylinders with a film of up to 6e-7 left between
+/// them were refused with the two curves apart, or could not be cut again through it, and built
+/// with a touch; those that lost a piece with a touch had a gap of 1.6e-6 or more on one side.
+const THIN_GAP: f64 = 0.2;
+
+/// Not the fork's (#38848): whether the gap between the points `p` and `q` of two surfaces is
+/// thin beside `tol` ([`THIN_GAP`]).
+pub(super) fn gap_is_thin(p: Vec3, q: Vec3, tol: f64) -> bool {
+    len(p - q) < THIN_GAP * tol
+}
+
 /// The constraints of [`TangentTracer::solve`] besides the contact rows
 /// (`TC_FREE`, `TC_PLANE`, `TC_FIX`, `TC_PLANEFIX`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,6 +325,9 @@ pub(crate) struct TangentTracer<'a> {
     pub sign: f64,
     /// `m_bTangent`: tangential curves (normals parallel), else crossing curves.
     pub tangent: bool,
+    /// Not the fork's (#38848): where the curves start on the domains' boundaries, for
+    /// [`branches_pass_beside`].
+    pub starts: Vec<Vec3>,
     /// `m_iFix2` / `m_dFix2`: a second parameter held on a domain boundary.
     fix2: Cell<Option<(usize, f64)>>,
     /// Not the fork's (#33606): [`Self::probe`] found a contact of higher order on the pair, so
@@ -277,6 +364,7 @@ impl<'a> TangentTracer<'a> {
             l: 0.05 * size,
             sign: 1.0,
             tangent: true,
+            starts: Vec::new(),
             fix2: Cell::new(None),
             higher_order: Cell::new(false),
             evals: Rc::new(RefCell::new(HashMap::new())),
@@ -452,6 +540,28 @@ impl<'a> TangentTracer<'a> {
         // the difference and its length round by at most `gamma(4)` of the gap
         let gap = len(pts[0] - pts[1]);
         Ok(Some(gap <= smax(bound * (1.0 + gamma(4)), 1e-17)))
+    }
+
+    /// Not the fork's (#38848): whether the branches of a crossing meet at `x`, a contact
+    /// [`Self::solve`] accepts: the surfaces meet there as far as it can be told
+    /// ([`Self::meets`]), and are not seen to pass it on either side
+    /// ([`branches_pass_beside`]), which tells for the surfaces that have no counted rounding.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::Unported`] from the evaluations.
+    pub(crate) fn branches_meet(&self, k: &Kernel, x: &[f64; 4]) -> Result<bool> {
+        if self.meets(k, x)? == Some(false) {
+            return Ok(false);
+        }
+        let [u1, v1, u2, v2] = *x;
+        let (Some(e1), Some(e2)) = (self.eval(k, 0, u1, v1)?, self.eval(k, 1, u2, v2)?) else {
+            return Ok(true);
+        };
+        let thin = gap_is_thin(e1.p, e2.p, self.tol);
+        let beside = branches_pass_beside(&[e1, e2], self.tol, &self.starts)
+            && k.contact_readings().passes_beside(thin);
+        Ok(!beside)
     }
 
     /// `Clamp`: both parameter pairs clamped to their domains.
@@ -1085,8 +1195,7 @@ impl<'a> TangentTracer<'a> {
                     if b < a && b <= cc && b < deg2rad(3.0) {
                         if let Some(m) = self.solve_node(k, &cur)? {
                             // a node is where the surfaces meet (#18930)
-                            if len(m.p - cur.p) < 2.0 * d_len && self.meets(k, &m.x)? != Some(false)
-                            {
+                            if len(m.p - cur.p) < 2.0 * d_len && self.branches_meet(k, &m.x)? {
                                 if (m.p - cur.p).dot(t) > 0.0 {
                                     pts.push(m);
                                 } else if let Some(last) = pts.last_mut() {

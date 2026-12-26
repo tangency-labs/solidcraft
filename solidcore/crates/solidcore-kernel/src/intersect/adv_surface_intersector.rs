@@ -776,6 +776,7 @@ impl<'s, 't, O: SolutionObject + 't> AdvSurfaceIntersector<'s, 't, O> {
             let surf_pnt = bss1.evaluate_point(k, uv)?;
 
             // Cases where surface normals are very close (traced on probation, above)
+            let crossing;
             {
                 let norm1 = surface_evaluate_normal(k, bss1, uv)?;
                 let norm2 = surface_evaluate_normal(k, bss2, uv2)?;
@@ -791,6 +792,7 @@ impl<'s, 't, O: SolutionObject + 't> AdvSurfaceIntersector<'s, 't, O> {
                     }
                     low_angle_start = true;
                 }
+                crossing = norm1.cross(norm2);
                 // too small an angle for a loop above the tolerance
                 if low_angle_start && angle_rad < min_loop_angle_rad {
                     continue;
@@ -803,6 +805,17 @@ impl<'s, 't, O: SolutionObject + 't> AdvSurfaceIntersector<'s, 't, O> {
                 surf_pnt,
                 &out.curves_3d,
                 None,
+                &mut drop_caches,
+            )? {
+                continue;
+            }
+            // Not upstream (#38848): the start point is looked for as far off as a curve can
+            // lie at its angle
+            if self.base.is_crossing_on_curve_cached(
+                k,
+                surf_pnt,
+                crossing,
+                &out.curves_3d,
                 &mut drop_caches,
             )? {
                 continue;

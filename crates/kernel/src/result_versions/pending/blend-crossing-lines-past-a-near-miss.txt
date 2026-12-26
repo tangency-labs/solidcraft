@@ -1,0 +1,1 @@
+blend: a crossing line past a place where two faces nearly touch no longer jumps to the crossing beside it (#38848)

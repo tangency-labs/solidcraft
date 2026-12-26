@@ -767,6 +767,10 @@ pub struct SurfaceIntersector<'s> {
     pub(crate) kept_touches: Vec<[TsectId; 2]>,
     /// `m_vThroughPoints`.
     pub(crate) through_points: Vec<TsectId>,
+    /// Not upstream (#38848): where the curves of a whole intersection start on the domains'
+    /// boundaries, for [`super::tangent_tracer::branches_pass_beside`]; `None` in every other
+    /// trace, which does not ask it.
+    pub(crate) boundary_starts: Option<Vec<Point3>>,
     /// Touching points [`SurfaceIntersector::find_boundary_start_points`] left out
     /// because a start point lies on them: added at the end of `DoIntersection` when
     /// no curve found covers them
@@ -999,6 +1003,7 @@ impl<'s> SurfaceIntersector<'s> {
             start_points: Vec::new(),
             kept_touches: Vec::new(),
             through_points: Vec::new(),
+            boundary_starts: None,
             deferred_touching: Vec::new(),
             advanced: false,
             knot_lines: None,
@@ -2174,6 +2179,92 @@ impl<'s> SurfaceIntersector<'s> {
             }
         }
         Ok(false)
+    }
+
+    /// Not upstream (#38848): [`SurfaceIntersector::is_point_on_curve_cached`] for a point of
+    /// the intersection where the unit normals' product (first by second) is `crossing`, its
+    /// length the sine of the angle the surfaces cross at: a curve
+    /// within the tolerance of both surfaces can lie `tolerance / sine` beside the line they
+    /// cross in, which at a small angle is past the ten tolerances that test looks out to.
+    /// Curves up to that far are asked the same question (whether the surfaces part in
+    /// between), and count only where the surfaces cross the same way round on them: between
+    /// two lines the surfaces cross in, they cross back, so the next line runs the other way
+    /// however near it is.
+    ///
+    /// Where two cylinders miss touching by a hair their lines turn back in a tight bend, and a
+    /// curve 15 tolerances off one there was not seen; it was traced a second time in part, and
+    /// the boolean met an edge with too many faces.
+    ///
+    /// # Errors
+    ///
+    /// As [`SurfaceIntersector::is_point_on_curve`].
+    pub(crate) fn is_crossing_on_curve_cached(
+        &self,
+        k: &Kernel,
+        point: Point3,
+        crossing: Vec3,
+        curves_3d: &[Curve],
+        caches: &mut DropPointCaches,
+    ) -> Result<bool> {
+        if self.is_point_on_curve_cached(k, point, curves_3d, None, caches)? {
+            return Ok(true);
+        }
+        let reach = self.this_approx_tol_3d / crossing.length();
+        if !(reach.is_finite() && reach > 10.0 * self.this_approx_tol_3d) {
+            return Ok(false);
+        }
+        for (jj, curve) in curves_3d.iter().enumerate() {
+            if curve.is_degenerate(k, EFF_ZERO, None)? {
+                continue;
+            }
+            let drop = curve.drop_point_in(
+                k,
+                &curve.natural_interval(),
+                point,
+                None,
+                reach,
+                None,
+                SolverOperation::Minimize,
+                caches,
+                jj,
+            )?;
+            if drop.success
+                && drop.distance < reach
+                && self.is_point_on_curve_gap_checked(k, curve, point, drop.parameter)?
+                    == Some(true)
+                && self
+                    .crossing_near(k, curve.evaluate_point(k, drop.parameter)?)?
+                    .is_some_and(|there| there.dot(crossing) > 0.0)
+            {
+                return Ok(k.contact_readings().passes_beside(false));
+            }
+        }
+        Ok(false)
+    }
+
+    /// Not upstream (#38848): the product of the unit normals, first by second, at the feet of
+    /// `point` on the two surfaces; `None` where a foot or a normal is not found.
+    fn crossing_near(&self, k: &Kernel, point: Point3) -> Result<Option<Vec3>> {
+        let mut normals = [Vec3::ZERO; 2];
+        for (srf, normal) in self.surfaces.iter().zip(&mut normals) {
+            let domain = srf.natural_uv_domain_with_nurb(k)?;
+            let opts = crate::surface::surface::p5::DropPointOptions::default();
+            let foot = crate::error::ignored(
+                srf.drop_point::<crate::surface::surface::p4::NoObject>(k, point, &domain, &opts),
+            )?;
+            let Some(foot) = foot.filter(|d| d.success) else {
+                return Ok(None);
+            };
+            let left = Side::Left;
+            let Some(n) =
+                crate::error::ignored(srf.evaluate_normal(k, foot.result_uv, left, left))?
+            else {
+                return Ok(None);
+            };
+            *normal = n;
+        }
+        let [first, second] = normals;
+        Ok(Some(first.cross(second)))
     }
 
     /// The mid-gap test of [`SurfaceIntersector::is_point_on_curve`] as the fork runs it

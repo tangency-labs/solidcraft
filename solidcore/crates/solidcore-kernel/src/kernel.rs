@@ -376,6 +376,8 @@ pub struct ContactReadings {
     /// Whether an edge is split only at a vertex strictly within the tolerance of it
     /// ([`Self::strict`]).
     strict: bool,
+    /// How a place is read where two surfaces only come near each other.
+    near_misses: NearMisses,
     crossings: AddedCrossings,
     /// Whether an end beside a corner is read as a crossing ([`Self::with_corner_ends`]).
     corner_ends: CornerEnds,
@@ -796,6 +798,61 @@ impl ContactReadings {
     #[must_use]
     pub fn left_a_loose_edge(&self) -> bool {
         self.loose_edges.left.load(Ordering::Relaxed)
+    }
+}
+
+/// How a place is read where two surfaces come near each other without meeting, and the curves they
+/// meet in pass it on either side (not upstream, tangency-labs/solidcraft#38848). Read as a touch
+/// the curves meet there. Neither reading serves every boolean: the one draws curves that run from
+/// one branch on to the other, the other two edges that a film between them, far thinner than the
+/// tolerance, does not keep apart.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum NearMisses {
+    /// A touch where the gap is thin beside the tolerance, two curves elsewhere.
+    #[default]
+    ByGap,
+    /// Two curves, however thin the gap.
+    Beside,
+    /// A touch, however wide the gap: every such place as it was read before.
+    Touching,
+}
+
+impl ContactReadings {
+    /// These readings with near misses read by `near_misses`. They note into the same record.
+    #[must_use]
+    pub fn reading_near_misses(&self, near_misses: NearMisses) -> Self {
+        Self {
+            near_misses,
+            ..self.clone()
+        }
+    }
+
+    /// Whether the curves pass a near miss on either side, by how it is read; `thin` says that
+    /// its gap is thin beside the tolerance. Notes which it was.
+    pub(crate) fn passes_beside(&self, thin: bool) -> bool {
+        let beside = match self.near_misses {
+            NearMisses::ByGap => !thin,
+            NearMisses::Beside => true,
+            NearMisses::Touching => false,
+        };
+        self.keep(if beside {
+            Note::PassedBeside
+        } else {
+            Note::ThinTouched
+        });
+        beside
+    }
+
+    /// The readings of near misses, after [`NearMisses::ByGap`], that would have read some
+    /// near miss otherwise than it was: none where none was found.
+    pub fn other_near_misses(&self) -> impl Iterator<Item = NearMisses> {
+        [
+            (Note::ThinTouched, NearMisses::Beside),
+            (Note::PassedBeside, NearMisses::Touching),
+        ]
+        .map(|(note, other)| self.has(note).then_some(other))
+        .into_iter()
+        .flatten()
     }
 }
 
@@ -4286,6 +4343,32 @@ impl Kernel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #38848: a near miss is read by its gap at first, and the other readings offered are only
+    /// those that would have read a place found otherwise.
+    #[test]
+    fn near_misses_are_read_by_their_gap_and_then_the_other_ways() {
+        use NearMisses::{Beside, ByGap, Touching};
+        let read = |near_misses, thin| {
+            let readings = ContactReadings::default().reading_near_misses(near_misses);
+            let beside = readings.passes_beside(thin);
+            (beside, readings.other_near_misses().collect::<Vec<_>>())
+        };
+        assert_eq!(read(ByGap, true), (false, vec![Beside]));
+        assert_eq!(read(ByGap, false), (true, vec![Touching]));
+        for thin in [true, false] {
+            assert!(read(Beside, thin).0);
+            assert!(!read(Touching, thin).0);
+        }
+
+        // a clone's places are in the same record, and none found leaves nothing to do otherwise
+        let readings = ContactReadings::default();
+        assert_eq!(readings.other_near_misses().count(), 0);
+        readings.clone().passes_beside(true);
+        readings.clone().passes_beside(false);
+        let others: Vec<_> = readings.other_near_misses().collect();
+        assert_eq!(others, [Beside, Touching]);
+    }
 
     #[test]
     fn all_turns_every_flag_on_and_default_none() {
