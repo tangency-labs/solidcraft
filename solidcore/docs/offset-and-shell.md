@@ -495,9 +495,11 @@ The end of a variable round is left out for another reason: it is not used up, t
 holds all of it (`offset_executive/round_end.rs`). A corner in the radius parts the round, and at
 a dip the ball's own zone lies between the pieces. With the corner nearer to the end plane E than
 the wall is thick, E' passes the whole last piece and the zone. A point at depth h under E with
-the outward normal n lies beyond E' where h < d (1 − n·e). The rule is linear in n·e between the
-zone's edges and the depth is greatest at the piece's inner edge, so it is read along the edges
-of both faces, with a margin of ten tolerances. The faces get no offset, the piece before them is
+the outward normal n lies beyond E' where h < d (1 − n·e). A point on the outward side of E
+has h below zero, and that inequality would hold for every wall, so a piece with such a point
+is kept. The rule is linear in n·e between the zone's edges and the depth is greatest at the
+piece's inner edge, so it is read along the edges of both faces, with a margin of ten
+tolerances. The faces get no offset, the piece before them is
 mated to E across them, and the walls' edges along the piece are squeezed out as a strip's ends
 are (`a_shell_whose_end_wall_holds_the_last_piece_of_a_round_builds`). A piece whose
 corners touch a further face is refused. So is a corner that stands on E' itself where the merge
