@@ -467,6 +467,23 @@ pub struct BlendOptions {
     /// the edges one at a time, a face carried on) refuse too. `false` (the default): refused,
     /// as before, and counted ([`square_wall_refusals`]).
     pub square_wall_runs: bool,
+    /// What a round that takes the whole wall of a low step does with a boss on that wall
+    /// ([`WallBoss::JoinedOrLoose`] unless asked).
+    pub wall_boss: WallBoss,
+}
+
+/// What becomes of a boss on a wall that a round wider than the wall takes whole
+/// (tangency-labs/solidcraft#40639).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WallBoss {
+    /// Its sides run on to the round, where they can; elsewhere it is left loose, a piece of its own.
+    #[default]
+    JoinedOrLoose,
+    /// Its sides run on to the round, or the round is refused: a turn of a blend made in turns, whose
+    /// later turn may not build beside it.
+    Joined,
+    /// It is left loose.
+    Loose,
 }
 
 /// [`square_wall_refusals`].
@@ -5771,6 +5788,7 @@ fn blend_routes(
                 RunOutPlan::PastNarrowSide {
                     keep_edges: true,
                     rims: false,
+                    joins: false,
                 },
             )
         }) {
@@ -6444,7 +6462,7 @@ fn blend_routes(
                 let keep_edges = edges.len() == 1 && options.edge_overflow.keeps_edges();
                 let note = crate::session::note();
                 let code = crate::session::code_now();
-                match crate::attempts::run_opt("ops.blend.past_narrow_side", || {
+                let past = |joins: bool| {
                     blend_running_out(
                         body,
                         order,
@@ -6456,8 +6474,25 @@ fn blend_routes(
                         RunOutPlan::PastNarrowSide {
                             keep_edges,
                             rims: true,
+                            joins,
                         },
                     )
+                };
+                match crate::attempts::run_opt("ops.blend.past_narrow_side", || {
+                    match past(options.wall_boss != WallBoss::Loose) {
+                        Err(
+                            e @ (Error::Cancelled
+                            | Error::OutOfFuel { .. }
+                            | Error::ChangedMeanwhile),
+                        ) => Err(e),
+                        Ok(None) | Err(_)
+                            if options.wall_boss == WallBoss::JoinedOrLoose
+                                && band_features::faces_hold_more(body, order, edges) =>
+                        {
+                            past(false)
+                        }
+                        made => made,
+                    }
                 }) {
                     Ok(Some(made)) => {
                         return Ok(Blended {
@@ -6880,8 +6915,24 @@ fn blend_routes(
                     [Side::Concave, Side::Convex],
                 )]
             };
+            // with a boss on the wall between them, joined to the outside round, the inside one may
+            // not build beside it: then once more with the boss left loose
+            let bosses: &[WallBoss] = if options.wall_boss == WallBoss::JoinedOrLoose
+                && band_features::faces_hold_more(body, order, edges)
+            {
+                &[WallBoss::Joined, WallBoss::Loose]
+            } else {
+                &[options.wall_boss]
+            };
+            let tries = bosses
+                .iter()
+                .flat_map(|&boss| orders.iter().map(move |&(name, sides)| (boss, name, sides)));
             let mut built = Ok(None);
-            for &(name, sides) in orders {
+            for (wall_boss, name, sides) in tries {
+                let turn_options = BlendOptions {
+                    wall_boss,
+                    ..turn_options
+                };
                 match crate::attempts::run_opt(name, || {
                     sides_in_turns(body, asked, turn_options, sides, alone)
                 }) {
@@ -11429,9 +11480,9 @@ fn blend_running_out(
                 RunOutKind::Chamfer => plan_chamfer_through_walls(k, b, &picked, each)?,
                 RunOutKind::Round => None,
             },
-            RunOutPlan::PastNarrowSide { keep_edges, rims } => {
-                plan_past_narrow_side(k, b, &picked, kind, each, keep_edges, rims)?
-            }
+            RunOutPlan::PastNarrowSide {
+                keep_edges, rims, ..
+            } => plan_past_narrow_side(k, b, &picked, kind, each, keep_edges, rims)?,
         };
         let Some(plans) = planned else {
             return Ok(Ok(None));
@@ -11446,6 +11497,7 @@ fn blend_running_out(
     // a piece loose: what stood on the floor of a pocket in the strip it takes off, say. One
     // through a wall leaves none loose either: a rim that nothing holds together would fall in two
     let through_walls = which == RunOutPlan::ChamferThroughWalls;
+    let joins = matches!(which, RunOutPlan::PastNarrowSide { joins: true, .. });
     let whole = if kind == RunOutKind::Chamfer
         && (through_walls || matches!(which, RunOutPlan::PastNarrowSide { .. }))
     {
@@ -11598,7 +11650,7 @@ fn blend_running_out(
             && !through_walls
             && which != RunOutPlan::PastOverlappingStrips
         {
-            match leaving_what_stands(out, &blended, &pieces, p, whole.is_some()) {
+            match leaving_what_stands(out, &blended, &pieces, p, whole.is_some(), joins) {
                 Ok(Some(standing)) => blended = standing,
                 Err(
                     e
@@ -12170,6 +12222,9 @@ enum RunOutPlan {
         /// so a rim chamfer they build (before them, this plan is tried for straight edges
         /// alone) stays theirs.
         rims: bool,
+        /// A boss on the face the round takes whole is run on to it, or the round is refused
+        /// ([`WallBoss`]).
+        joins: bool,
     },
     /// After the executives refused: equal chamfers between flat faces whose ends are flat, cut
     /// as the half-space they take ([`solidcore::blend::run_out::plan_chamfer_cut`]).
@@ -12558,6 +12613,7 @@ fn leaving_what_stands(
     pieces: &[Body],
     p: &solidcore::blend::run_out::RunOut,
     keep_all: bool,
+    joins: bool,
 ) -> Result<Option<Body>> {
     use solidcore::blend::run_out::{bores_in, regions_in_plane, stands_square};
     use solidcore::prism::profile::{Loop2, Region2, Seg2};
@@ -12565,13 +12621,13 @@ fn leaving_what_stands(
     let loose = cut.solid_count()?;
     let apart = loose > out.solid_count()?;
     // (what stands on a wall taken whole loses its foot there, whatever else holds it)
-    let on_the_wall = p.closed_along_side();
+    let on_the_wall = joins && p.closed_along_side();
     if !keep_all && !apart && !on_the_wall {
         return Ok(None);
     }
     let mut kept = Vec::new();
     for f in p.band_faces() {
-        if !keep_all && !apart && !f.taken {
+        if (f.taken && !joins) || (!keep_all && !apart && !f.taken) {
             continue;
         }
         // the layer from the face's plane out, `near` to `far` in from the edge

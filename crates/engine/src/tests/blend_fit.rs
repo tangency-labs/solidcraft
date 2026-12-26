@@ -3046,7 +3046,7 @@ fn a_round_that_takes_a_whole_wall_keeps_the_peg_on_it_joined() {
 /// The first part of #40639: a step 3.647 high along x, a round boss of 0.158 on its wall 2.045 out,
 /// its top edge and foot to be rounded 3.758. `lean` tilts the boss (its axis' part along x), and
 /// `bore` is a hole of 0.09 down its middle, that far past the wall.
-fn boss_on_a_low_step(lean: f64, bore: Option<f64>, rounds_first: bool, edges: &[[f64; 3]]) -> (Session, Result<(), String>) {
+fn boss_on_a_low_step(lean: f64, bore: Option<f64>, rounds_first: bool, edges: &[[f64; 3]]) -> (Session, Result<String, String>) {
     let (wall, out, at) = (8.445, 2.045, [2.554, 10.7848]);
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "A"}));
@@ -3064,7 +3064,11 @@ fn boss_on_a_low_step(lean: f64, bore: Option<f64>, rounds_first: bool, edges: &
         let hole = json!({"base": [at[0], wall - out - 1.0, at[1]], "axis": [0, 1, 0], "radius": 0.09, "height": out + 1.0 + past, "operation": "cut", "targets": ["P"]});
         run(&mut s, "solid.cylinder", hole);
     }
-    let made = if rounds_first { Ok(()) } else { s.execute("solid.fillet", &fillet).map(|_| ()).map_err(|e| e.to_string()) };
+    let made = if rounds_first {
+        Ok(String::new())
+    } else {
+        s.execute("solid.fillet", &fillet).map(|made| made["warning"].as_str().unwrap_or_default().to_owned()).map_err(|e| e.to_string())
+    };
     (s, made)
 }
 
@@ -3091,15 +3095,22 @@ fn rounds_wider_than_a_low_step_keep_the_boss_on_its_wall() {
     }
 }
 
-/// #40639: a boss leaning 5 degrees on that wall is not run on along its own lean yet. The round is
-/// refused, and the part stays as it was: straight on it would have a kink, and it came loose before.
+/// #40639: a boss leaning 5 degrees on that wall is not run on along its own lean yet: straight on
+/// it would have a kink. It is left loose, as before, and the reply says so. The round takes what it
+/// takes off the bare step: the arc is `r - sqrt(r^2 - u^2)` under the top at `u` from where it
+/// leaves it, as far as the foot, along 30.
 #[test]
-fn a_round_wider_than_a_low_step_is_refused_beside_a_leaning_boss() {
+fn a_round_wider_than_a_low_step_leaves_a_leaning_boss_loose_and_says_so() {
     let (mut before, _) = boss_on_a_low_step(0.0875, None, false, &[]);
     let (mut s, made) = boss_on_a_low_step(0.0875, None, false, &[[0.31, 8.445, 13.647]]);
-    assert!(made.is_err(), "{made:?}");
-    assert_eq!(s.model.state().body("P").unwrap().body.material_region_count(), 1);
-    assert!((volume(&mut s) - volume(&mut before)).abs() < 1e-9);
+    let warning = made.unwrap_or_else(|e| panic!("{e}"));
+    assert!(warning.contains("P is now 2 separate pieces"), "{warning}");
+    assert_eq!(s.model.state().body("P").unwrap().body.material_region_count(), 2);
+    let (r, over) = (3.758_f64, 3.758_f64 - 3.647);
+    let t = (r * r - over * over).sqrt();
+    let taken = 30.0 * (r * t - 0.5 * (t * over + r * r * (t / r).det_asin()));
+    let (got, want) = (volume(&mut s), volume(&mut before) - taken);
+    assert!((got - want).abs() < 1e-5, "{got}, not {want}");
 }
 
 /// `curvature-rounds-uneven-sheet-0.69.0.sc` was saved by SolidCraft 0.69.0: two walls 10 tall,
