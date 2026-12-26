@@ -21463,8 +21463,14 @@ fn unit3(a: [f64; 3]) -> [f64; 3] {
     a.map(|c| c / length)
 }
 
-/// The block all of `LEANING_SIDES` (a·x + b·y + c·z ≤ d) bound, stitched from its six faces.
+/// The block all of `LEANING_SIDES` bound.
 fn leaning_block() -> Body {
+    block_within(&LEANING_SIDES)
+}
+
+/// The block all six `sides` (a·x + b·y + c·z ≤ d) bound, stitched from its faces. The sides come
+/// in opposite pairs, and the second normals of the pairs are a left-handed triple.
+fn block_within(sides: &[[f64; 4]; 6]) -> Body {
     use solidcore::curve::{curve::Curve as KernelCurve, line::Line};
     use solidcore::geom::tol::USE_DEFAULT;
     use solidcore::sweep::segments::build_faces;
@@ -21472,7 +21478,7 @@ fn leaning_block() -> Body {
     use solidcore::Point3;
     // the corner on a leaning side, the floor or the top, and the front or the back (Cramer)
     let p = |x: usize, z: usize, y: usize| -> Point3 {
-        let [i, j, k] = [x, 2 + z, 4 + y].map(|s| LEANING_SIDES[s]);
+        let [i, j, k] = [x, 2 + z, 4 + y].map(|s| sides[s]);
         let [a, b, c] = [i, j, k].map(|s| [s[0], s[1], s[2]]);
         let (bc, ca, ab) = (cross3(b, c), cross3(c, a), cross3(a, b));
         let at = |n: usize| (bc[n] * i[3] + ca[n] * j[3] + ab[n] * k[3]) / dot3(a, bc);
@@ -21542,24 +21548,39 @@ fn leaning_cylinder(radius: f64, dx: f64, seam: f64) -> Body {
     .unwrap()
 }
 
-/// The common part's volume without the kernel: at each height along the cylinder's axis the six
-/// sides cut the section's plane in half planes, so the common section is a convex polygon (a
-/// square round the disc, clipped by each) within the disc; the midpoint rule over 20 000 slices.
-/// At radius 4.5 it gives 239.26466 (2 000 slices: 239.26472).
+/// The common part's volume without the kernel, [`common_by_slices`]. At radius 4.5 it gives
+/// 239.26466 (2 000 slices: 239.26472).
 fn leaning_common(radius: f64, dx: f64) -> f64 {
-    let (axis, [u, v]) = (leaning_axis(), leaning_frame());
+    common_by_slices(
+        &LEANING_SIDES,
+        [2.392 + dx, 2.0057, 27.5982],
+        (leaning_axis(), leaning_frame()),
+        radius,
+    )
+}
+
+/// The volume a block and a cylinder `LEANING_LENGTH` long from `base` share, without the kernel:
+/// at each height along the cylinder's axis the six sides cut the section's plane in half planes,
+/// so the common section is a convex polygon (a square round the disc, clipped by each) within the
+/// disc; the midpoint rule over 20 000 slices.
+fn common_by_slices(
+    sides: &[[f64; 4]; 6],
+    base: [f64; 3],
+    (axis, [u, v]): ([f64; 3], [[f64; 3]; 2]),
+    radius: f64,
+) -> f64 {
     let slices = 20_000_u32;
     let step = LEANING_LENGTH / f64::from(slices);
     let mut sum = 0.0;
     for n in 0..slices {
         let s = (f64::from(n) + 0.5) * step;
         let centre = [
-            2.392 + dx + s * axis[0],
-            2.0057 + s * axis[1],
-            27.5982 + s * axis[2],
+            base[0] + s * axis[0],
+            base[1] + s * axis[1],
+            base[2] + s * axis[2],
         ];
         let mut poly = vec![[-9.0, -9.0], [9.0, -9.0], [9.0, 9.0], [-9.0, 9.0]];
-        for side in LEANING_SIDES {
+        for &side in sides {
             let normal = [side[0], side[1], side[2]];
             let (a, b, d) = (
                 dot3(normal, u),
@@ -21636,6 +21657,172 @@ fn a_cylinder_leaving_two_leaning_sides_in_slivers_meets_the_block_in_their_comm
             assert!(report.is_valid(), "{at}: {}", report.text);
         }
     }
+}
+
+/// #38675: the six sides (a·x + b·y + c·z ≤ d) of a block 3.9 high, front, back, bottom, top,
+/// left and right. The front and the back lean 1.0656e-5 and 4.5606e-5 from the z axis.
+const HAIRPIN_SIDES: [[f64; 4]; 6] = [
+    [
+        -0.513_529_452_613_605,
+        0.858_071_967_369_18,
+        1.065_627_091_507_725e-5,
+        9.123_772_215_134_9,
+    ],
+    [
+        0.719_254_422_950_169_5,
+        -0.694_746_768_964_553_2,
+        4.560_627_358_639_578e-5,
+        -3.839_287_046_946_810_6,
+    ],
+    [
+        -0.034_894_515_378_876_39,
+        -0.032_318_711_956_898_05,
+        -0.998_868_296_450_498_2,
+        6.442_906_359_318_194,
+    ],
+    [
+        0.033_772_183_934_818_82,
+        0.033_177_725_810_613_75,
+        0.998_878_710_405_977_5,
+        -2.527_619_380_190_547_5,
+    ],
+    [
+        -0.901_800_148_177_498_4,
+        -0.431_829_663_611_356_7,
+        0.016_722_271_745_920_44,
+        19.823_972_381_314_24,
+    ],
+    [
+        0.901_487_412_336_526_8,
+        0.431_679_909_130_523_1,
+        0.031_191_368_226_742_02,
+        -10.154_138_266_519_329,
+    ],
+];
+
+const HAIRPIN_BASE: [f64; 3] = [
+    -15.142_444_030_969_65,
+    -3.673_666_595_327_912,
+    -7.043_143_008_024_43,
+];
+
+/// The cylinder of radius 4.5 and length 8 up z from `HAIRPIN_BASE`, moved by `by` across it.
+fn hairpin_cylinder(by: [f64; 2], seam: f64) -> Body {
+    let circle = Curve::Arc {
+        center: [
+            HAIRPIN_BASE[0] + by[0],
+            HAIRPIN_BASE[1] + by[1],
+            HAIRPIN_BASE[2],
+        ],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 4.5,
+        start: seam,
+        end: seam + TAU,
+    };
+    extrude(
+        &[circle],
+        [0.0, 0.0, 1.0],
+        LEANING_LENGTH,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap()
+}
+
+/// [`common_by_slices`] of the two.
+fn hairpin_common(by: [f64; 2]) -> f64 {
+    common_by_slices(
+        &HAIRPIN_SIDES,
+        [
+            HAIRPIN_BASE[0] + by[0],
+            HAIRPIN_BASE[1] + by[1],
+            HAIRPIN_BASE[2],
+        ],
+        ([0.0, 0.0, 1.0], [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
+        4.5,
+    )
+}
+
+/// The five combines of the two bodies, with the volume each must have when they share `common`.
+fn hairpin_combines(common: f64) -> [(bool, BooleanOp, f64); 5] {
+    let block = volume(&block_within(&HAIRPIN_SIDES));
+    let cylinder = PI * 4.5 * 4.5 * LEANING_LENGTH;
+    [
+        (true, BooleanOp::Intersect, common),
+        (false, BooleanOp::Intersect, common),
+        (true, BooleanOp::Subtract, block - common),
+        (false, BooleanOp::Subtract, cylinder - common),
+        (true, BooleanOp::Union, block + cylinder - common),
+    ]
+}
+
+/// #38675: a cylinder that just leaves a block's front and back meets it in their common part,
+/// 248.4818 by slices, whichever comes first and wherever its seam lies. The block is 355.7738,
+/// so less the cylinder it is 107.2919; the cylinder, `162 pi`, less the block is 260.4562; and
+/// the two joined are 616.2299.
+/// Each must have that volume or be refused: Intersect gave the whole cylinder.
+///
+/// Only the volume is asked for. A body that has it but fails the body check (an edge of the
+/// hairpin can end in a cusp, as in Intersect with the block first at seam 0) counts as refused.
+/// It is possible that none of the fifteen is sound.
+///
+/// Along the front the wall stands `1.0656e-5 (z + 4.5472)` outside, so it leaves the block at
+/// z = -4.547 and is 2.77e-5 out where the block's top cuts it off, at z = -1.947: a hairpin 2.6
+/// long whose branches end 2 sqrt(2 * 4.5 * 2.77e-5) = 0.032 apart. Along the back it stands
+/// 2.0e-5 out at the block's bottom and 1.98e-4 at its top. The front's hairpin is within 2e-5 of
+/// the side but for its last 0.72, so no point asked on it shows a side.
+#[test]
+fn a_cylinder_leaving_a_side_in_a_hairpin_too_shallow_to_read_is_cut_to_the_block_or_refused() {
+    all_fixes();
+    let common = hairpin_common([0.0; 2]);
+    assert!((common - 248.4818).abs() < 1e-3, "{common}");
+    for seam in [0.0, 1.0, 2.5] {
+        for (block_first, op, want) in hairpin_combines(common) {
+            let at = format!("seam {seam}, {op:?}, {block_first}");
+            let (a, b) = (
+                block_within(&HAIRPIN_SIDES),
+                hairpin_cylinder([0.0; 2], seam),
+            );
+            let (a, b) = if block_first { (a, b) } else { (b, a) };
+            let Ok(made) = boolean(a, b, op) else {
+                continue;
+            };
+            let made = made.unwrap_or_else(|| panic!("{at}: nothing"));
+            let got = volume(&made);
+            assert!((got - want).abs() < 1e-3, "{at}: {got} against {want}");
+        }
+    }
+}
+
+/// #38675's neighbours: the cylinder moved square to the front side, so that the hairpin there is
+/// from 7.7e-6 (under the tolerance all along) to 1.28e-4 deep at the block's top. The move is
+/// along the side's normal in the xy plane, so the depth changes by the move itself; along the back
+/// it changes by 0.965 of the move the other way, and past 2.1e-5 deeper in front the cylinder
+/// leaves the back in a hairpin too. A hairpin
+/// within the tolerance may be refused; none may come out as another volume, the whole
+/// cylinder's least of all. Some have to be built, or no volume was looked at.
+#[test]
+fn a_hairpin_of_any_depth_gives_the_common_part_or_a_refusal() {
+    all_fixes();
+    let mut built = 0;
+    for deeper in [-2e-5, -1e-5, -5e-6, 5e-6, 1e-5, 2e-5, 1e-4] {
+        let by = [HAIRPIN_SIDES[0][0] * deeper, HAIRPIN_SIDES[0][1] * deeper];
+        for (block_first, op, want) in hairpin_combines(hairpin_common(by)) {
+            let at = format!("{deeper} deeper, {op:?}, {block_first}");
+            let (a, b) = (block_within(&HAIRPIN_SIDES), hairpin_cylinder(by, 0.0));
+            let (a, b) = if block_first { (a, b) } else { (b, a) };
+            let Ok(made) = boolean(a, b, op) else {
+                continue;
+            };
+            let made = made.unwrap_or_else(|| panic!("{at}: nothing"));
+            let got = volume(&made);
+            assert!((got - want).abs() < 1e-3, "{at}: {got} against {want}");
+            built += 1;
+        }
+    }
+    assert!(built > 0, "every combine was refused");
 }
 
 /// #34272: a Boolean whose face building finds no radial sector of an edge for a new face's edge
