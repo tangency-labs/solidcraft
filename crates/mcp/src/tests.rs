@@ -12455,3 +12455,256 @@ fn docs_mcp_md_names_the_core_tools_and_gives_each_tool_one_row_with_every_param
         }
     }
 }
+
+#[test]
+fn run_script_dry_run_rolls_back_when_cancelled_while_remote_step_is_still_running() {
+    solidcraft_engine_app::install();
+    use std::io::{BufRead, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let in_slow_step = Arc::new(AtomicBool::new(false));
+    let cancel_attempted = Arc::new(AtomicBool::new(false));
+    let restored = Arc::new(AtomicBool::new(false));
+    let slow = in_slow_step.clone();
+    let cancel = cancel_attempted.clone();
+    let rest = restored.clone();
+    let (addr, seen) = scripted_app(move |req| match (req["method"].as_str(), req["params"]["command"].as_str()) {
+        (Some("engine.execute"), Some("edit.checkpoint")) => json!({"ok": true, "result": {"checkpoint": 42}}),
+        (Some("engine.execute"), Some("solid.box")) => json!({"ok": true, "result": {"body": "box"}}),
+        (Some("engine.execute"), Some("inspect.interference")) => {
+            slow.store(true, Ordering::SeqCst);
+            running()
+        }
+        (Some("engine.execute"), Some("edit.restore_checkpoint")) => {
+            assert_eq!(req["params"]["params"]["checkpoint"], 42);
+            rest.store(true, Ordering::SeqCst);
+            json!({"ok": true, "result": {"restored": true}})
+        }
+        (Some("control.cancel"), _) => {
+            cancel.store(true, Ordering::SeqCst);
+            running()
+        }
+        (Some("control.pending"), _) => {
+            json!({"ok": true, "result": {"pending": 1, "method": "engine.execute", "done": false}})
+        }
+        _ => json!({"ok": true, "result": {}}),
+    });
+
+    let (stdin, mut to_server) = std::io::pipe().unwrap();
+    let (from_server, stdout) = std::io::pipe().unwrap();
+    let server_thread = std::thread::spawn(move || {
+        let mut remote = crate::Remote::new(&addr, None);
+        remote.set_waits(quick_waits(5000, 15));
+        let mut s = Server::new(Box::new(remote));
+        s.serve(std::io::BufReader::new(stdin), stdout).unwrap();
+    });
+
+    writeln!(
+        to_server,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "run_script",
+                "arguments": {
+                    "dry_run": true,
+                    "deltas": false,
+                    "source": "solid.box({ length: 10, width: 10, height: 10 });\ninspect.interference({});"
+                }
+            }
+        })
+    )
+    .unwrap();
+
+    let start = Instant::now();
+    while !in_slow_step.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(in_slow_step.load(Ordering::SeqCst), "slow inspect.interference step never started");
+
+    writeln!(
+        to_server,
+        "{}",
+        json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 10, "reason": "client timeout"}})
+    )
+    .unwrap();
+
+    let mut replies = std::io::BufReader::new(from_server);
+    let mut line = String::new();
+    replies.read_line(&mut line).unwrap();
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    drop(to_server);
+    server_thread.join().unwrap();
+
+    assert!(cancel_attempted.load(Ordering::SeqCst), "control.cancel must be attempted via side channel");
+    assert!(restored.load(Ordering::SeqCst), "edit.restore_checkpoint must run via cleared cancel flag / side channel: {:?}", seen.lock().unwrap().1);
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+    let payload: Value = serde_json::from_str(text).unwrap_or_else(|_| json!({}));
+    assert_eq!(payload["rolled_back"], true, "{reply}");
+}
+
+#[test]
+fn run_script_dry_run_aborts_and_rolls_back_when_client_drops_stdout() {
+    solidcraft_engine_app::install();
+    use std::io::Write;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let in_interference = Arc::new(AtomicBool::new(false));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let ran_clearance = Arc::new(AtomicBool::new(false));
+    let restored = Arc::new(AtomicBool::new(false));
+    let slow = in_interference.clone();
+    let cancel_flag = cancelled.clone();
+    let clearance = ran_clearance.clone();
+    let rest = restored.clone();
+    let (addr, seen) = scripted_app(move |req| match (req["method"].as_str(), req["params"]["command"].as_str()) {
+        (Some("engine.execute"), Some("edit.checkpoint")) => json!({"ok": true, "result": {"checkpoint": 7}}),
+        (Some("engine.execute"), Some("solid.box")) => json!({"ok": true, "result": {"body": "box"}}),
+        (Some("engine.execute"), Some("inspect.interference")) => running(),
+        (Some("control.pending"), _) => {
+            slow.store(true, Ordering::SeqCst);
+            if cancel_flag.load(Ordering::SeqCst) {
+                json!({"ok": true, "result": {"pending": 1, "method": "engine.execute", "done": true, "reply": {"ok": false, "cancelled": true, "error": "cancelled: client disconnected"}}})
+            } else {
+                json!({"ok": true, "result": {"pending": 1, "method": "engine.execute", "done": false}})
+            }
+        }
+        (Some("engine.execute"), Some("inspect.clearance")) => {
+            clearance.store(true, Ordering::SeqCst);
+            json!({"ok": true, "result": {"minimum_mm": 1.0}})
+        }
+        (Some("engine.execute"), Some("edit.restore_checkpoint")) => {
+            assert_eq!(req["params"]["params"]["checkpoint"], 7);
+            rest.store(true, Ordering::SeqCst);
+            json!({"ok": true, "result": {"restored": true}})
+        }
+        (Some("control.cancel"), _) => {
+            cancel_flag.store(true, Ordering::SeqCst);
+            json!({"ok": true, "result": {"cancelled": 1, "method": "engine.execute", "outcome": "stopped"}})
+        }
+        _ => json!({"ok": true, "result": {}}),
+    });
+
+    let (stdin, mut to_server) = std::io::pipe().unwrap();
+    let (from_server, stdout) = std::io::pipe().unwrap();
+    let server_thread = std::thread::spawn(move || {
+        let mut remote = crate::Remote::new(&addr, None);
+        remote.set_waits(quick_waits(5000, 1000));
+        remote.set_progress_interval(Duration::from_millis(5));
+        let mut s = Server::new(Box::new(remote));
+        let _ = s.serve(std::io::BufReader::new(stdin), stdout);
+    });
+
+    writeln!(
+        to_server,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "run_script",
+                "arguments": {
+                    "dry_run": true,
+                    "deltas": false,
+                    "source": "solid.box({ length: 10, width: 10, height: 10 });\ninspect.interference({});\ninspect.clearance({});"
+                },
+                "_meta": {"progressToken": "dry-run-drop"}
+            }
+        })
+    )
+    .unwrap();
+
+    let start = Instant::now();
+    while !in_interference.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(in_interference.load(Ordering::SeqCst), "inspect.interference never started");
+
+    // Simulate the MCP client closing the transport cleanly or dropping its pipes mid-call.
+    drop(from_server);
+    let wait_cancel = Instant::now();
+    while !restored.load(Ordering::SeqCst) && wait_cancel.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(to_server);
+    server_thread.join().unwrap();
+
+    assert!(cancelled.load(Ordering::SeqCst), "broken stdout writer must cancel in-flight remote step: {:?}", seen.lock().unwrap().1);
+    assert!(!ran_clearance.load(Ordering::SeqCst), "subsequent inspect.clearance step must not execute after disconnect");
+    assert!(restored.load(Ordering::SeqCst), "edit.restore_checkpoint must run before server exits on disconnect: {:?}", seen.lock().unwrap().1);
+}
+
+#[test]
+fn run_script_dry_run_warns_next_call_when_checkpoint_restore_fails() {
+    solidcraft_engine_app::install();
+    use std::io::{BufRead, Write};
+
+    let (addr, _seen) = scripted_app(move |req| match (req["method"].as_str(), req["params"]["command"].as_str()) {
+        (Some("engine.execute"), Some("edit.checkpoint")) => json!({"ok": true, "result": {"checkpoint": 9}}),
+        (Some("engine.execute"), Some("solid.box")) => json!({"ok": true, "result": {"body": "box"}}),
+        (Some("engine.execute"), Some("edit.restore_checkpoint")) => {
+            json!({"ok": false, "error": "checkpoint 9 unavailable"})
+        }
+        _ => json!({"ok": true, "result": {}}),
+    });
+
+    let (stdin, mut to_server) = std::io::pipe().unwrap();
+    let (from_server, stdout) = std::io::pipe().unwrap();
+    let server_thread = std::thread::spawn(move || {
+        let mut s = Server::new(Box::new(crate::Remote::new(&addr, None)));
+        s.serve(std::io::BufReader::new(stdin), stdout).unwrap();
+    });
+
+    writeln!(
+        to_server,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "run_script",
+                "arguments": {
+                    "dry_run": true,
+                    "deltas": false,
+                    "source": "solid.box({ length: 10, width: 10, height: 10 });"
+                }
+            }
+        })
+    )
+    .unwrap();
+    let mut replies = std::io::BufReader::new(from_server);
+    let mut read_reply = || {
+        let mut line = String::new();
+        replies.read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    let r1 = read_reply();
+    writeln!(to_server, "{}", json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "measure", "arguments": {}}})).unwrap();
+    let r2 = read_reply();
+    writeln!(to_server, "{}", json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "measure", "arguments": {}}})).unwrap();
+    let r3 = read_reply();
+    drop(to_server);
+    server_thread.join().unwrap();
+
+    let payload1: Value = serde_json::from_str(r1["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload1["rolled_back"], false, "{payload1}");
+    assert!(payload1["note"].as_str().is_some_and(|n| n.contains("THE DESIGN MAY STILL HOLD UNRESTORED CHANGES")), "{payload1}");
+    let r2_texts: Vec<&str> = r2["result"]["content"].as_array().unwrap().iter().filter_map(|c| c["text"].as_str()).collect();
+    assert!(
+        r2_texts.iter().any(|t| t.contains("THE DESIGN MAY STILL HOLD UNRESTORED CHANGES")),
+        "expected next-call unrestored dry-run warning on reply 2: {r2}"
+    );
+    let r3_texts: Vec<&str> = r3["result"]["content"].as_array().unwrap().iter().filter_map(|c| c["text"].as_str()).collect();
+    assert!(
+        !r3_texts.iter().any(|t| t.contains("THE DESIGN MAY STILL HOLD UNRESTORED CHANGES")),
+        "unrestored dry-run warning must only be surfaced once: {r3}"
+    );
+}

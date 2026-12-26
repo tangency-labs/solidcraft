@@ -5465,4 +5465,70 @@ mod tests {
         assert_eq!(h.app.session.doc.links.len(), 1);
         assert!(h.app.session.world_state().unwrap().bodies.iter().any(|b| b.name == "ConcurrentBox"));
     }
+
+    /// A side-channel `edit.restore_checkpoint` sent while an earlier `Ahead` step is still
+    /// running in `control_job` waits in `control_held` across stale `tries + 1` retries and runs
+    /// only after the earlier step lands, leaving the design restored to the checkpoint.
+    #[test]
+    fn side_channel_restore_checkpoint_waits_for_in_flight_ahead_and_retries() {
+        let mut h = plate_with_holes(2);
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+
+        let cp = h.app.run("edit.checkpoint", json!({})).unwrap()["checkpoint"].as_u64().unwrap();
+        let base_doc = h.app.session.doc.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.control_rx = Some(rx);
+
+        let (req_step, reply_step) = ControlRequest::new(
+            "engine.execute",
+            json!({
+                "command": "solid.box",
+                "params": {"body_name": "DryRunBox", "corner": [60, 0, 0], "length": 8, "width": 8, "height": 8, "operation": "new_body"}
+            }),
+        );
+        tx.send(req_step).unwrap();
+        h.app.drain_control(&h.ctx);
+        assert!(matches!(h.app.control_job.as_ref().map(|j| &j.work), Some(Work::Ahead { tries: 0, .. })), "first step offloads onto control_job");
+        worker_done(&mut h.app);
+
+        // A concurrent edit makes the tries=0 evaluation stale before it lands.
+        h.app
+            .run(
+                "solid.box",
+                json!({"body_name": "ConcurrentBox", "corner": [90, 0, 0], "length": 6, "width": 6, "height": 6, "operation": "new_body"}),
+            )
+            .unwrap();
+
+        // Side-channel restore arrives while `control_job` is still running (and must retry).
+        let (req_restore, reply_restore) =
+            ControlRequest::new("engine.execute", json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": cp}}));
+        tx.send(req_restore).unwrap();
+        h.app.poll_control_jobs(&h.ctx);
+        h.app.drain_control(&h.ctx);
+
+        assert!(
+            matches!(h.app.control_job.as_ref().map(|j| &j.work), Some(Work::Ahead { tries: 1, .. })),
+            "stale first step retries synchronously onto control_job"
+        );
+        assert_eq!(h.app.control_held.len(), 1, "restore_checkpoint stays held behind retrying control_job");
+        assert!(reply_step.try_recv().is_err(), "first step has not landed yet");
+        assert!(reply_restore.try_recv().is_err(), "restore_checkpoint must not run ahead of in-flight step");
+
+        // Now the retry finishes and lands; only then does restore_checkpoint dispatch and execute.
+        worker_done(&mut h.app);
+        h.app.poll_control_jobs(&h.ctx);
+        h.app.drain_control(&h.ctx);
+        if h.app.control_job.is_some() {
+            worker_done(&mut h.app);
+            h.app.poll_control_jobs(&h.ctx);
+        }
+
+        assert_eq!(reply_step.try_recv().expect("step reply")["ok"], true);
+        assert_eq!(reply_restore.try_recv().expect("restore reply")["ok"], true);
+        assert!(h.app.control_held.is_empty());
+        assert!(h.app.control_job.is_none());
+        assert!(*h.app.session.doc == *base_doc, "checkpoint restore wins over the finished and retried step");
+    }
 }

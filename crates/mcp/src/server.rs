@@ -589,6 +589,15 @@ impl FlightState {
         }
         false
     }
+
+    /// Cancel whichever request is currently executing when the client disconnects (`EOF`).
+    fn cancel_active(&mut self) -> bool {
+        if self.current_ids.is_empty() {
+            return false;
+        }
+        self.current_cancel.store(true, Ordering::SeqCst);
+        true
+    }
 }
 
 /// A line for the stdout writer, with the message it answers counted as at work until the line
@@ -672,6 +681,8 @@ struct Agent {
     /// [`Server::serve`] to exit subscription backoff immediately when an app comes online.
     #[cfg(not(target_arch = "wasm32"))]
     remote_call_succeeded: bool,
+    /// Pending warning when a previous `dry_run` / `run_script` failed to roll back.
+    unrestored_dry_run: Option<String>,
 }
 
 impl Agent {
@@ -936,11 +947,13 @@ impl Tools for Agent {
             self.switch_conjure_mode(true, false);
         }
         let options = self.listed;
+        let prev_unrestored = self.unrestored_dry_run.take();
         let ctx = CallContext {
             progress: progress.cloned(),
             cancel: self.cancel.clone(),
             step_log: self.step_log.clone(),
             checkpoints: self.checkpoints.clone(),
+            unrestored_dry_run: Arc::new(std::sync::Mutex::new(None)),
         };
         self.backend.set_progress(progress.cloned());
         self.backend.set_cancel_flag(self.cancel.clone());
@@ -948,6 +961,9 @@ impl Tools for Agent {
         let mut result = vfs::scoped(scope, || call_tool_with_context(backend, name, args, options, &ctx));
         self.backend.set_progress(None);
         self.backend.set_cancel_flag(None);
+        if let Some(warn) = ctx.take_unrestored_dry_run() {
+            self.unrestored_dry_run = Some(warn);
+        }
         // Asked after the call: the first call may be the one that bridged to the app.
         if self.own_tabs && !self.backend.in_process() && turns_tab(name, args) {
             // The tab a successful reply names (`file.new` in a new tab, `document.activate`).
@@ -976,6 +992,11 @@ impl Tools for Agent {
             for file in design_files(name, given).iter().filter(|f| std::path::Path::new(f).is_absolute()) {
                 self.scope = self.scope.take().map(|s| s.with_design_file(file));
             }
+        }
+        if let Some(note) = prev_unrestored
+            && let Some(content) = result.get_mut("content").and_then(Value::as_array_mut)
+        {
+            content.push(json!({"type": "text", "text": note}));
         }
         if let Some(note) = self.backend.notice()
             && let Some(content) = result.get_mut("content").and_then(Value::as_array_mut)
@@ -1261,6 +1282,16 @@ fn run_stdin_reader(
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn cancel_on_broken_writer(flight: &Mutex<FlightState>, side: &Mutex<Option<Side>>, shutdown: &AtomicBool) {
+    if !shutdown.load(Ordering::SeqCst)
+        && flight.lock().ok().is_some_and(|mut f| f.cancel_active())
+        && let Some((mut remote, _, _, _)) = side_probe(side)
+    {
+        let _ = remote.cancel_side_channel();
+    }
+}
+
 /// SolidCraft's MCP server over a [`Backend`].
 pub struct Server {
     inner: solidcraft_mcp_server::Server<Agent>,
@@ -1296,6 +1327,7 @@ impl Server {
             defer_remote_baseline: false,
             #[cfg(not(target_arch = "wasm32"))]
             remote_call_succeeded: false,
+            unrestored_dry_run: None,
         };
         Self {
             inner: solidcraft_mcp_server::Server::new(info, agent),
@@ -1403,8 +1435,10 @@ impl Server {
         let refuse: Refuse = Arc::clone(&self.refuse_threads);
         #[cfg(not(test))]
         let refuse = Refuse;
+        let shutdown = AtomicBool::new(false);
         let result = std::thread::scope(|outer| {
             let writer_tx = tx.clone();
+            let (writer_flight, writer_side, writer_shutdown) = (&flight, &side, &shutdown);
             // With no thread to write or read on there is no session: an error, not a panic (#26214).
             let writer = start_thread(&refuse, "mcp stdout writer", outer, move || -> std::io::Result<()> {
                 let _done = EventDoneGuard(&writer_tx, || ServeEvent::WriterClosed);
@@ -1412,9 +1446,10 @@ impl Server {
                 // A reply's message stops counting as at work only once it is flushed (`_work`
                 // lives to the end of each turn).
                 for (line, _work) in out_rx {
-                    output.write_all(line.as_bytes())?;
-                    output.write_all(b"\n")?;
-                    output.flush()?;
+                    if let Err(e) = output.write_all(line.as_bytes()).and_then(|()| output.write_all(b"\n")).and_then(|()| output.flush()) {
+                        cancel_on_broken_writer(writer_flight, writer_side, writer_shutdown);
+                        return Err(e);
+                    }
                 }
                 Ok(())
             });
@@ -1425,7 +1460,6 @@ impl Server {
                     return Err(e);
                 }
             };
-            let shutdown = AtomicBool::new(false);
             let read = std::thread::scope(|scope| {
                 let (in_flight, flight, side, shutdown) = (&in_flight, &flight, &side, &shutdown);
                 let reader_out = out_tx.clone();
@@ -1472,15 +1506,19 @@ impl Server {
         #[cfg(not(test))]
         let refuse = Refuse;
         let writer_tx = tx.clone();
+        let writer_flight = Arc::clone(&flight);
+        let writer_side = Arc::clone(&side);
+        let writer_shutdown = Arc::clone(&shutdown);
         let writer = match spawn_thread(&refuse, "mcp stdout writer", move || -> std::io::Result<()> {
             let _done = EventDoneGuard(&writer_tx, || ServeEvent::WriterClosed);
             let mut output = output;
             // A reply's message stops counting as at work only once it is flushed (`_work` lives
             // to the end of each turn).
             for (line, _work) in out_rx {
-                output.write_all(line.as_bytes())?;
-                output.write_all(b"\n")?;
-                output.flush()?;
+                if let Err(e) = output.write_all(line.as_bytes()).and_then(|()| output.write_all(b"\n")).and_then(|()| output.flush()) {
+                    cancel_on_broken_writer(&writer_flight, &writer_side, &writer_shutdown);
+                    return Err(e);
+                }
             }
             Ok(())
         }) {
