@@ -1,6 +1,6 @@
 //! Untrim and extend of a sheet's faces, and a body trimmed along curves dropped square onto its
-//! faces. Each returns a new body and leaves its input unchanged; faces, holes and regions are
-//! chosen by points, as [`crate::ops`] chooses them.
+//! faces. Each returns a new body and leaves its input unchanged; holes, edges and regions are
+//! chosen by points, as [`crate::ops`] chooses them, and the face to untrim by its index.
 
 use serde_json::json;
 pub use solidcore_ops::extend::{ExtendNote, Measure, TurnRoom};
@@ -93,25 +93,27 @@ impl Brep {
         r
     }
 
-    /// The face nearest `point` (within `tolerance`) restored towards its surface: the holes
-    /// `holes` names taken away and its outer boundary as `outer` says ([`Outer`]): kept, or back
+    /// The face `face` (its index in the body's own order, which [`Brep::tagged`] keeps and
+    /// [`crate::history::Order`] maps) restored towards its surface: the holes `holes` names (each
+    /// within `tolerance` of its point) taken away and its outer boundary as `outer` says
+    /// ([`Outer`]): kept, or back
     /// on the surface's parameter box (a free-form surface's own, an analytic one's the box of the
     /// face's span; one all the way round closes on the surface's seam), or with
     /// [`Outer::Full`] a surface of revolution grown past the span to its full turn and its poles
     /// where it closes. The face alone, or
     /// with `in_place` the whole body with it replaced. Tags follow the face and its edges.
-    pub fn untrim_face(&self, point: [f64; 3], tolerance: f64, holes: Holes, outer: impl Into<Outer>, in_place: bool) -> Result<Brep> {
+    pub fn untrim_face(&self, face: usize, tolerance: f64, holes: Holes, outer: impl Into<Outer>, in_place: bool) -> Result<Brep> {
         let outer = outer.into();
         let holes = match holes {
             Holes::All => None,
             Holes::At(at) => Some(at),
         };
-        let r = core::trim::untrim_face(self.core(), point, tolerance, holes, outer, in_place).map(Brep::made_core);
+        let r = core::trim::untrim_face(self.core(), face, tolerance, holes, outer, in_place).map(Brep::made_core);
         trace::made(
             "untrim_face",
             &[self],
             &r,
-            || json!({"face": trace::picks(self, trace::PickKind::NearestFace, &[point], tolerance), "holes": holes, "outer": trace_outer(outer), "in_place": in_place}),
+            || json!({"face": trace::face(face, tolerance), "holes": holes, "outer": trace_outer(outer), "in_place": in_place}),
         );
         r
     }

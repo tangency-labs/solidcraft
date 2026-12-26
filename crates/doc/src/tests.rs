@@ -6456,6 +6456,28 @@ fn surface_fillet_and_chamfer_scope_each_face_slot_to_its_body() {
     assert_eq!(thread.face_slot_body(0), Some("T"));
 }
 
+/// Each face of an Untrim says for itself whether it is picked where its body is shown (#34052): the
+/// first with the feature's `shown_pick`, as a one-face Untrim always has, each further one with
+/// its own, left out when it is not. Each keeps its own body when a body is renamed.
+#[test]
+fn each_face_of_an_untrim_says_which_model_it_is_picked_in() {
+    let saved = serde_json::json!({
+        "type": "surface_untrim", "face": {"body": "A", "point": [1.0, 2.0, 0.0]}, "shown_pick": true,
+        "additional_faces": [{"body": "B", "point": [3.0, 2.0, 0.0]}, {"body": "C", "point": [5.0, 2.0, 0.0], "shown_pick": true}]
+    });
+    let mut kind: FeatureKind = serde_json::from_value(saved.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&kind).unwrap(), saved);
+    let faces = |kind: &FeatureKind| kind.untrim_faces().into_iter().map(|f| (f.body.0, f.point.0.x, f.shown_pick)).collect::<Vec<_>>();
+    assert_eq!(faces(&kind), [("A".to_string(), 1.0, true), ("B".to_string(), 3.0, false), ("C".to_string(), 5.0, true)]);
+    assert_eq!(kind.face_points().iter().map(|p| p.x).collect::<Vec<_>>(), [1.0, 3.0, 5.0]);
+    assert_eq!([0, 1, 2, 3].map(|slot| kind.face_slot_body(slot)), [Some("A"), Some("B"), Some("C"), None]);
+    kind.remap_bodies(&std::collections::BTreeMap::from([("C".into(), "Renamed".into())]));
+    assert_eq!(kind.input_bodies(), ["A", "B", "Renamed"]);
+    // A design saved before `additional_faces` has the one face.
+    let one: FeatureKind = serde_json::from_value(serde_json::json!({"type": "surface_untrim", "face": {"body": "A", "point": [1, 2, 0]}})).unwrap();
+    assert_eq!(faces(&one), [("A".to_string(), 1.0, false)]);
+}
+
 /// A Surface Chamfer saves an `up` only once it is not its frame's +Z (#38421): a turn about z, a
 /// shift and rounding leave none, a quarter turn about x takes +Z to -Y, half a turn to -Z, and
 /// turned back it stays saved, as +Z. A design without the field reads as none, and writes none.

@@ -4161,6 +4161,38 @@ mod tests {
         assert!((measure(&back).unwrap().bbox.max.z - 15.0).abs() < 1e-6);
     }
 
+    /// Back to the bounds goes the face whose edge is picked, where another lies on it (#34052).
+    /// Triangle A, (0, 0) (20, 0) (20, 20), and triangle B, (0, 0) (20, 20) (-6, 20), sewn along their
+    /// diagonal. A untrimmed is the square 20 · 20 = 400 over most of B, B untrimmed its span
+    /// 26 · 20 = 520 over all of A; the other, extended back to its bounds from an edge only it has
+    /// (B's side at (-3, 10), A's diagonal at (10, 10)), makes the two 920, less its own hole of
+    /// radius 1, which Extend keeps. The holes change the order of the faces: found by a point inside
+    /// it, the face extended was the other one, already on its bounds, and refused.
+    #[test]
+    fn the_face_picked_goes_back_to_its_bounds_where_another_lies_on_it() {
+        let holed = |outer: &[Vec2], hole: Option<Vec2>| {
+            let holes = hole.iter().map(|&c| Loop2::circle(c, 1.0).reversed()).collect();
+            patch_region(&Plane::XY, &Region2 { outer: Loop2::polygon(outer), holes }).unwrap()
+        };
+        let bounds = with(ExtendMode::Natural, ExtendLimit::Bounds, true);
+        for (in_a, in_b) in [(false, false), (true, false), (false, true), (true, true)] {
+            let a = holed(&[Vec2::ZERO, Vec2::new(20.0, 0.0), Vec2::new(20.0, 20.0)], in_a.then_some(Vec2::new(17.0, 8.0)));
+            let b = holed(&[Vec2::ZERO, Vec2::new(20.0, 20.0), Vec2::new(-6.0, 20.0)], in_b.then_some(Vec2::new(4.0, 17.0)));
+            let sheet = crate::stitch(&[&a, &b], 1e-3).unwrap();
+            assert_eq!((sheet.is_surface(), sheet.face_count()), (true, 2));
+            let (in_first, in_second) = (Vec3::new(15.0, 5.0, 0.0), Vec3::new(5.0, 15.0, 0.0));
+            for (untrimmed, edge, hole) in [(in_first, Vec3::new(-3.0, 10.0, 0.0), in_b), (in_second, Vec3::new(10.0, 10.0, 0.0), in_a)] {
+                let case = format!("holes in A {in_a}, in B {in_b}, extended at {edge:?}");
+                let face = sheet.face_at(untrimmed, 1e-6).unwrap();
+                let once = crate::untrim(&sheet, face, crate::UntrimHoles::All, true, true).unwrap();
+                let out = extend_surface(&once, &[edge], &bounds).unwrap_or_else(|e| panic!("{case}: {e}"));
+                let want = 920.0 - if hole { PI } else { 0.0 };
+                assert_eq!(out.face_count(), 2, "{case}");
+                assert!(rel(area(&out), want) < 1e-3, "{case}: {} vs {want}", area(&out)); // (measured on meshes)
+            }
+        }
+    }
+
     /// Three cubic spans of a spline meeting tangent, extruded 0…20 along Z: a sheet of three
     /// faces, as a fit-point spline's surface is (#3830).
     fn spline_spans() -> Body {

@@ -39,6 +39,13 @@ fn holed_sheet() -> Body {
 const SHEET: [f64; 3] = [2.0, 2.0, 0.0];
 const SHEET_RIM: [f64; 3] = [13.0, 10.0, 0.0];
 
+/// The face of `body` that `point` lies on (within `TOL`), in the body's own order: where it lies
+/// on none, one past its last face, which it doesn't have.
+fn face_at(body: &Body, point: [f64; 3]) -> usize {
+    let rows = body.face_distances_within(&body.own_order(), &[point], TOL).unwrap();
+    rows.iter().position(|row| matches!(row.first(), Some(Some(d)) if *d <= TOL)).unwrap_or(rows.len())
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Input {
     Plate,
@@ -63,6 +70,7 @@ fn plate() -> Body {
 #[derive(Clone, Copy, Debug)]
 struct Case {
     input: Input,
+    /// A point of the face ([`face_at`]).
     point: [f64; 3],
     /// `None`: every hole.
     holes: Option<&'static [[f64; 3]]>,
@@ -91,7 +99,7 @@ fn case(name: &str) -> (Case, Expect) {
         "outer_boundary_back_holes_gone" => (c(plate, TOP, None, true, false), Expect::Sheet(square, 1)),
         // In the solid, the hole's edges are the bore's too: no hole of a sheet.
         "a_hole_of_a_solid_in_place" => (c(plate, TOP, None, false, true), Expect::Fails(Error::Unsupported)),
-        "a_point_near_no_face" => (c(plate, [50.0, 50.0, 50.0], None, false, false), Expect::Fails(Error::NoMatch { point: 0 })),
+        "a_face_the_body_has_not" => (c(plate, [50.0, 50.0, 50.0], None, false, false), Expect::Fails(Error::Argument)),
         // The holed sheet, in place.
         "sheet_every_hole_taken_away" => (c(sheet, SHEET, None, false, true), Expect::Sheet(square, 1)),
         "sheet_the_hole_at_a_point_taken_away" => (c(sheet, SHEET, Some(&[SHEET_RIM]), false, true), Expect::Sheet(square, 1)),
@@ -130,7 +138,8 @@ fn judge(name: &str, who: &str, got: Got) -> Got {
 
 fn solidcore_case(name: &str) -> Got {
     let (c, _) = case(name);
-    let got = untrim_face(&c.input.core(), c.point, TOL, c.holes, c.outer, c.in_place).map(|b| {
+    let body = c.input.core();
+    let got = untrim_face(&body, face_at(&body, c.point), TOL, c.holes, c.outer, c.in_place).map(|b| {
         let (rec, _) = native(&to_arrays(&b).unwrap()).unwrap_or_else(|e| panic!("{name}: record: {e:?}"));
         solidcore_ops::record_check::validate(&rec).unwrap_or_else(|e| panic!("{name}: record: {e}"));
         Measured { area: area(&b, 1e-8).unwrap(), counts: counts(&b).unwrap() }
@@ -156,7 +165,7 @@ cases!(
     outer_boundary_back_hole_kept,
     outer_boundary_back_holes_gone,
     a_hole_of_a_solid_in_place,
-    a_point_near_no_face,
+    a_face_the_body_has_not,
     sheet_every_hole_taken_away,
     sheet_the_hole_at_a_point_taken_away,
     sheet_outer_boundary_back_hole_kept,
@@ -169,14 +178,17 @@ cases!(
 fn hostile_arguments_are_refused() {
     let b = make_box([0.0; 3], [10.0; 3]).unwrap();
     let p = [5.0, 5.0, 10.0];
-    assert_eq!(untrim_face(&b, [f64::NAN, 0.0, 0.0], TOL, None, true, false).err(), Some(Error::Argument));
-    for t in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-        assert_eq!(untrim_face(&b, p, t, None, true, false).err(), Some(Error::Argument), "tolerance {t}");
+    let f = face_at(&b, p);
+    for past in [6, usize::MAX] {
+        assert_eq!(untrim_face(&b, past, TOL, None, true, false).err(), Some(Error::Argument), "a box has six faces, not face {past}");
     }
-    assert_eq!(untrim_face(&b, p, TOL, Some(&[]), false, false).err(), Some(Error::Argument), "nothing to do");
-    assert_eq!(untrim_face(&b, p, TOL, Some(&[[f64::INFINITY; 3]]), false, false).err(), Some(Error::Argument));
+    for t in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert_eq!(untrim_face(&b, f, t, None, true, false).err(), Some(Error::Argument), "tolerance {t}");
+    }
+    assert_eq!(untrim_face(&b, f, TOL, Some(&[]), false, false).err(), Some(Error::Argument), "nothing to do");
+    assert_eq!(untrim_face(&b, f, TOL, Some(&[[f64::INFINITY; 3]]), false, false).err(), Some(Error::Argument));
     let many = vec![p; 10_001];
-    assert_eq!(untrim_face(&b, p, TOL, Some(&many), false, false).err(), Some(Error::Argument));
+    assert_eq!(untrim_face(&b, f, TOL, Some(&many), false, false).err(), Some(Error::Argument));
 }
 
 /// The body untrimmed is never changed.
@@ -184,8 +196,9 @@ fn hostile_arguments_are_refused() {
 fn the_body_stays_as_it_was() {
     let b = plate();
     let was = counts(&b).unwrap();
-    let _ = untrim_face(&b, TOP, TOL, None, true, false);
-    let _ = untrim_face(&b, TOP, TOL, None, false, true);
+    let top = face_at(&b, TOP);
+    let _ = untrim_face(&b, top, TOL, None, true, false);
+    let _ = untrim_face(&b, top, TOL, None, false, true);
     assert_eq!(counts(&b).unwrap(), was);
 }
 

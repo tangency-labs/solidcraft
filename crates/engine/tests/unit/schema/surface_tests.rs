@@ -103,7 +103,7 @@ fn schemas_and_the_key_check_agree() {
         ]),
     );
     assert_keys(input_schema_for::<OffsetParams>(), &with(&["body", "chain", "corners", "distance", "faces", "stays_surface", "tolerance"]));
-    assert_keys(input_schema_for::<UntrimParams>(), &with(&["face", "holes", "in_place", "outer"]));
+    assert_keys(input_schema_for::<UntrimParams>(), &with(&["face", "faces", "holes", "in_place", "outer"]));
     assert_keys(input_schema_for::<FairParams>(), &with(&["body", "faces", "iterations", "keep_edges", "strength", "tolerance"]));
 }
 
@@ -130,6 +130,9 @@ fn the_contracts_refuse_null_and_empty_where_the_handlers_do() {
         ("surface.thicken", json!({"bodies": [], "thickness": 1}), "`bodies` must list bodies"),
         ("surface.offset", json!({"faces": null, "distance": 1}), "`faces` must list points on the faces to offset"),
         ("surface.untrim", json!({"face": null}), "`face.body` must name a body"),
+        ("surface.untrim", json!({"faces": null}), "`faces` must list 1 to 1000 faces, each {body, point}: a body's name and [x, y, z] on the face"),
+        ("surface.untrim", json!({"faces": []}), "`faces` must list 1 to 1000 faces, each {body, point}: a body's name and [x, y, z] on the face"),
+        ("surface.untrim", json!({"face": [plate_top()]}), "`face` takes one {body, point}: give several faces as `faces`"),
     ] {
         let messages: Vec<String> = crate::schema::issues(id, &p).into_iter().map(|i| i.message).collect();
         assert_eq!(messages, [message], "{id} {p}");
@@ -197,6 +200,15 @@ fn strict_keeps_todays_errors() {
             ("surface.untrim", json!({"face": plate_top(), "holes": many})),
             // Nothing to untrim: no holes, and the outer boundary kept.
             ("surface.untrim", json!({"face": plate_top(), "holes": []})),
+            // Several faces (#34052): a list as `face`, a malformed `faces`, both, a body there
+            // isn't, hole points with several faces.
+            ("surface.untrim", json!({"face": [plate_top(), plate_top()]})),
+            ("surface.untrim", json!({"faces": []})),
+            ("surface.untrim", json!({"faces": [{"body": "Plate"}]})),
+            ("surface.untrim", json!({"faces": [plate_top(), 5]})),
+            ("surface.untrim", json!({"face": plate_top(), "faces": [plate_top()]})),
+            ("surface.untrim", json!({"faces": [plate_top(), {"body": "Nope", "point": [5, 5, 2]}]})),
+            ("surface.untrim", json!({"faces": [plate_top(), plate_top()], "holes": [[22, 10, 2]]})),
         ],
     );
     assert_strict_keeps_errors_on(

@@ -218,8 +218,6 @@ pub(crate) enum PickKind {
     Vertex,
     /// The nearest edge (`nearest_edge`, an extension's picker).
     NearestEdge,
-    /// The nearest face as it is trimmed (an untrim's picker).
-    NearestFace,
 }
 
 /// What one point picked: the entity's index in the body's list of its kind, and where it is
@@ -253,10 +251,16 @@ pub(crate) fn picks(body: &Brep, kind: PickKind, points: &[[f64; 3]], tolerance:
     };
     let kind = match kind {
         PickKind::Edge | PickKind::NearestEdge => "edge",
-        PickKind::Face | PickKind::NearestFace => "face",
+        PickKind::Face => "face",
         PickKind::Vertex => "vertex",
     };
     json!({"kind": kind, "points": points, "tolerance": tolerance, "picked": picked})
+}
+
+/// A face an operation takes by its index (an untrim), in the form of [`picks`], so the corpus
+/// reads both alike: no points, the one face picked.
+pub(crate) fn face(index: usize, tolerance: f64) -> Value {
+    json!({"kind": "face", "points": [], "tolerance": tolerance, "picked": [{"index": index, "at": []}]})
 }
 
 /// A profile, path or section curve as data.

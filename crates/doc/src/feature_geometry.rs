@@ -99,9 +99,8 @@ impl FeatureKind {
             FeatureKind::Boss { .. } | FeatureKind::SnapFit { .. } | FeatureKind::Rest { .. } => &["position"],
             FeatureKind::Thread { .. } => &["face", "up_to"],
             FeatureKind::ShaftSpline { .. } => &["shaft", "shaft_start", "bore", "bore_start"],
-            FeatureKind::SheetConvert { .. } | FeatureKind::Lip { .. } | FeatureKind::SurfaceUntrim { .. } | FeatureKind::SurfaceRuled { .. } => {
-                &["face"]
-            }
+            FeatureKind::SheetConvert { .. } | FeatureKind::Lip { .. } | FeatureKind::SurfaceRuled { .. } => &["face"],
+            FeatureKind::SurfaceUntrim { .. } => &["face", "additional_faces"],
             FeatureKind::Emboss { .. } | FeatureKind::Dome { .. } | FeatureKind::TransformFace { .. } => &["face"],
             FeatureKind::EditFace { .. } => &["face"],
             FeatureKind::Revolve { .. } => &["to"],
@@ -146,6 +145,14 @@ impl FeatureKind {
         }
     }
 
+    /// The faces an Untrim restores, in pick order: its `face`, then its `additional_faces`. Empty
+    /// for every other kind.
+    pub fn untrim_faces(&self) -> Vec<crate::UntrimFace> {
+        let FeatureKind::SurfaceUntrim { face, additional_faces, shown_pick, .. } = self else { return Vec::new() };
+        let first = crate::UntrimFace { body: face.body.clone(), point: face.point, shown_pick: *shown_pick };
+        std::iter::once(first).chain(additional_faces.iter().cloned()).collect()
+    }
+
     /// Whether face point `slot` of a Shaft Spline, in the order the geometry walk gives its points, is a face
     /// the teeth start from (`shaft_start`, `bore_start`). Such a face only says which end of the round face the
     /// teeth start at, and the point saved for it says so as well.
@@ -174,10 +181,16 @@ impl FeatureKind {
     }
 
     /// The body a face point slot picks a face of, when each slot names its own body: a Thread's
-    /// target faces, Split Face across bodies, the `a` and `b` faces of Surface Fillet and Surface Chamfer, and the
-    /// tool face of Split Face, Surface Trim and Surface Extend. The point is named, and found again, on that body only.
+    /// target faces, Split Face across bodies, the `a` and `b` faces of Surface Fillet and Surface Chamfer, the
+    /// tool face of Split Face, Surface Trim and Surface Extend, and an Untrim's faces. The point is named, and found
+    /// again, on that body only.
     pub fn face_slot_body(&self, slot: usize) -> Option<&str> {
         match self {
+            // Only with several faces: a one-face Untrim finds its face again as before.
+            FeatureKind::SurfaceUntrim { face, additional_faces, .. } if !additional_faces.is_empty() => match slot.checked_sub(1) {
+                None => Some(face.body.as_ref()),
+                Some(k) => additional_faces.get(k).map(|f| f.body.as_ref()),
+            },
             FeatureKind::SurfaceFillet { a, b, .. } | FeatureKind::SurfaceChamfer { a, b, .. } => match slot {
                 0 => Some(a.body.0.as_str()),
                 1 => Some(b.body.0.as_str()),

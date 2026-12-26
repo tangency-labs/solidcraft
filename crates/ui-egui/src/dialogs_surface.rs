@@ -242,11 +242,14 @@ crate::dialog_descriptor::dialog_descriptors! {
             /// `holes`: an index into [`UNTRIM_HOLES`].
             /// `full`: the feature's full outer boundary (`outer: "full"`), kept through an edit
             /// while `outer` stays on; the dialog has no control for it.
+            /// `kept`: the feature's faces as Edit Feature shows them, to send each back as it was
+            /// saved while it stays picked.
             Untrim {
                 holes: usize,
                 outer: bool,
                 in_place: bool,
                 full: bool,
+                kept: Vec<UntrimKept>,
             },
             /// `direction`: the stored sweep direction of the sketch's curves, one no pick stands
             /// for (Edit Feature); `keep_direction`: it is used while no direction is picked
@@ -422,6 +425,22 @@ pub struct PatchEdge {
     pub body: String,
     pub point: Vec3,
     pub g: Continuity,
+}
+
+/// A face of an edited Untrim. The dialog shows it on its body, where that is shown now; the
+/// feature keeps the point it was picked at, and in which frame, and a later move of a part takes
+/// the two apart. While the pick stays as it is shown, the command gets the saved one back.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UntrimKept {
+    /// The pick as the Face box holds it.
+    body: String,
+    shown: Vec3,
+    /// The feature untrims the face where it is, not a copy: what the pick stands for.
+    on_body: bool,
+    /// The saved point as the command takes it.
+    saved: Vec3,
+    /// Takes a hole's point from where the body is shown to where the command takes it with `saved`.
+    holes: Mat,
 }
 
 /// A Surface Loft section as the edited feature stores it, where its picks alone would not send it
@@ -775,7 +794,8 @@ fn inputs(k: &Surf) -> Vec<SelInput> {
             SelInput::new("Other surface (mutual trim)", BODIES, false),
             SelInput::new("Keep of the other surface", FACES, true).places(),
         ],
-        Surf::Untrim { .. } => vec![SelInput::new("Face", FACES, false), SelInput::new("Holes (edges on them)", EDGES, true)],
+        // Several faces untrim alike in one feature (#34052).
+        Surf::Untrim { .. } => vec![SelInput::new("Face", FACES, true), SelInput::new("Holes (edges on them)", EDGES, true)],
         Surf::SplitFace { .. } => vec![
             SelInput::new("Faces to split", FACES, true),
             // A sketch's curves divide the faces, as the command does (#17555), and so do 3D
@@ -820,7 +840,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             Surf::Ruled { distance: crate::dialogs::length_default(&app.session, "10"), mode: 0, angle: "5 deg".into(), flip: false, round: false }
         }
         "surface.trim" => Surf::Trim { extend: false, stitch: false, direction: None, face_normal: false },
-        "surface.untrim" => Surf::Untrim { holes: 0, outer: false, in_place: false, full: false },
+        "surface.untrim" => Surf::Untrim { holes: 0, outer: false, in_place: false, full: false, kept: Vec::new() },
         "solid.split_face" => Surf::SplitFace { direction: None, keep_direction: false },
         _ => Surf::simple_start(id)?.0,
     };
@@ -2114,17 +2134,35 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             }
             ("surface.trim", Value::Object(p))
         }
-        Surf::Untrim { holes, outer, in_place, full } => {
+        Surf::Untrim { holes, outer, in_place, full, kept } => {
             need(0, "the face to untrim")?;
-            let (body, point) = items(inputs, 0)
-                .first()
-                .and_then(|x| if let Sel::Face { body, point, .. } = x { Some((body.clone(), pt(*point))) } else { None })
-                .ok_or("pick the face to untrim")?;
-            let mut p = json!({"face": {"body": body, "point": point}});
+            let st = app.session.model.state();
+            // The saved face a pick still is, untrimmed the way it was (in place, or a copy).
+            let saved = |body: &str, point: Vec3| {
+                let on_body = *in_place && st.body(body).is_some_and(|b| b.body.is_surface());
+                kept.iter().find(|k| k.body == body && k.shown == point && k.on_body == on_body)
+            };
+            let picks: Vec<(&str, Vec3)> = items(inputs, 0)
+                .iter()
+                .filter_map(|x| if let Sel::Face { body, point, .. } = x { Some((body.as_str(), *point)) } else { None })
+                .collect();
+            let faces: Vec<Value> =
+                picks.iter().map(|&(body, point)| json!({"body": body, "point": pt(saved(body, point).map_or(point, |k| k.saved))})).collect();
+            // One face as `face`, as before; several as `faces` (#34052).
+            let multi = faces.len() > 1;
+            let mut p = match faces.as_slice() {
+                [] => return Err("pick the face to untrim".into()),
+                [face] => json!({"face": face}),
+                _ => json!({"faces": faces}),
+            };
             match holes {
                 0 => p["holes"] = json!("all"),
+                1 if multi => return Err("picked holes take one face: with several faces, take away every hole or none".into()),
                 1 => {
-                    let picked: Vec<Value> = items(inputs, 1).edge_points().into_iter().map(pt).collect();
+                    // With the face, in the frame it is given in.
+                    let with_face = picks.first().and_then(|&(body, point)| saved(body, point)).map(|k| k.holes);
+                    let given = |p: Vec3| pt(with_face.map_or(p, |m| solidcraft_engine::doc::apply_point(&m, p)));
+                    let picked: Vec<Value> = items(inputs, 1).edge_points().into_iter().map(given).collect();
                     if picked.is_empty() {
                         return Err("pick edges of the holes to remove".into());
                     }
@@ -2320,6 +2358,67 @@ fn shown_frame(s: &solidcraft_engine::Session, name: &str, frame: &Mat) -> Mat {
 fn body_frame(s: &solidcraft_engine::Session, name: &str, frame: &Mat) -> Mat {
     let st = s.model.state();
     s.placed_document().body_frames(&st).into_iter().find(|(world, ..)| world == name).map_or(*frame, |(.., m)| m)
+}
+
+/// The dialog for editing the Untrim `f`, its faces and holes on the bodies where they are shown
+/// now, wherever they were picked. Every face or none: one not found again leaves the box empty, to
+/// be picked again, rather than an edit that quietly drops it.
+/// `frame` maps the feature's component frame to the world.
+pub fn untrim_for_feature(app: &SolveApp, f: &solidcraft_engine::doc::Feature, frame: &Mat) -> Option<(Kind, Vec<SelInput>, Map<String, Value>)> {
+    use solidcraft_engine::doc::{IDENTITY, apply_point, mat_inverse, mat_mul};
+    let FeatureKind::SurfaceUntrim { holes, outer, full, in_place, .. } = &f.kind else { return None };
+    let s = &app.session;
+    let st = s.model.state();
+    let placed = s.placed_document().body_frames(&st);
+    let world = crate::open_meshing::session_world(s);
+    // Each face with the way from its saved frame to where its body is shown.
+    let found = || -> Option<Vec<(Sel, UntrimKept, Mat)>> {
+        let faces = solidcraft_engine::doc::untrim_faces_now(&s.doc, &st, f);
+        let show = |(face, now): (solidcraft_engine::doc::UntrimFace, Vec3)| {
+            // Only ever on the face's own body: a body that is gone finds nothing.
+            let name: &str = face.body.as_ref();
+            let drawn = world.body(name)?;
+            let own = st.body(name)?;
+            let to_world = placed.iter().find(|(world, ..)| world == name).map_or(IDENTITY, |(.., m)| *m);
+            let on_body = *in_place && own.body.is_surface();
+            // From the body as modelled to the frame the pick is read in, as the evaluation does.
+            let read_in = if face.shown_pick && !on_body { solidcraft_engine::doc::shown_in_frame(&s.doc, f.component, own).ok()? } else { IDENTITY };
+            let on_model = mat_inverse(&read_in)?;
+            let at = apply_point(&on_model, now);
+            let shown = apply_point(&to_world, at);
+            let index = solidcraft_engine::doc::appearance::face_index_at(drawn, shown)?;
+            let given = if on_body { to_world } else { *frame };
+            let kept = UntrimKept {
+                body: name.to_string(),
+                shown,
+                on_body,
+                saved: apply_point(&given, face.point.0),
+                holes: mat_mul(&given, &mat_mul(&read_in, &mat_inverse(&to_world)?)),
+            };
+            Some((Sel::Face { body: name.to_string(), index, point: shown }, kept, mat_mul(&to_world, &on_model)))
+        };
+        faces.into_iter().map(show).collect()
+    };
+    let found = found().unwrap_or_default();
+    let (index, picked) = match holes {
+        None => (0, Vec::new()),
+        Some(points) if points.is_empty() => (2, Vec::new()),
+        // The holes are the one face's, on its body and in its frame.
+        Some(points) => {
+            let edge = |p: &Position| match found.first() {
+                Some((_, face, to_shown)) => crate::dialogs::edge_sel_shown_on(s, &face.body, apply_point(to_shown, p.0)),
+                None => crate::dialogs::edge_sel(s, p.0),
+            };
+            (1, points.iter().filter_map(edge).collect())
+        }
+    };
+    let (faces, kept): (Vec<Sel>, Vec<UntrimKept>) = found.into_iter().map(|(sel, kept, _)| (sel, kept)).unzip();
+    let k = Surf::Untrim { holes: index, outer: *outer, in_place: *in_place, full: *full, kept };
+    let mut ins = inputs(&k);
+    for (input, picks) in ins.iter_mut().zip([faces, picked]) {
+        input.items = picks;
+    }
+    Some((Kind::Surface(k), ins, Map::new()))
 }
 
 /// The dialog for editing a surface feature.
@@ -2926,17 +3025,6 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                     with.iter().map(|n| Sel::Body { name: n.to_string() }).collect(),
                     keep_with_picks,
                 ],
-            )
-        }
-        FeatureKind::SurfaceUntrim { face, holes, outer, full, in_place, .. } => {
-            let (index, picked) = match holes {
-                None => (0, Vec::new()),
-                Some(points) if points.is_empty() => (2, Vec::new()),
-                Some(points) => (1, points.iter().filter_map(edge).collect()),
-            };
-            (
-                Surf::Untrim { holes: index, outer: *outer, in_place: *in_place, full: *full },
-                vec![crate::dialogs::saved_face_sel(s, Some(face.body.as_ref()), face.point.0).into_iter().collect(), picked],
             )
         }
         FeatureKind::SplitFace { faces, body, face_bodies, plane, tool, sketch, loops, wires, direction, .. } => {

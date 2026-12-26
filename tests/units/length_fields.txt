@@ -1779,6 +1779,7 @@ surface.tspline.weight_range .points[] Point3
 surface.unstitch .edges[] Point3
 surface.unstitch .faces[] Point3
 surface.untrim .face.point Point3
+surface.untrim .faces[].point Point3
 surface.untrim .holes[] Point3
 weld.copy .mirror<WeldMirrorPlane>.point Point3
 weld.copy .offset Point3

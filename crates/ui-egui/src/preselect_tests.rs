@@ -5047,6 +5047,51 @@ fn untrim_dialog_takes_a_face_its_holes_and_the_outer_boundary() {
     assert_eq!((back.inputs[0].items.len(), back.inputs[1].items.len()), (1, 1));
 }
 
+/// Several faces in one Untrim (#34052): the Face box takes both sheets' faces and sends them as
+/// `faces` (one face still goes as `face`); Edit Feature brings both back, and applying sends
+/// both again, so an edit never drops a face.
+#[test]
+fn untrim_dialog_takes_several_faces_and_keeps_them_through_an_edit() {
+    let square = |name: &str, z: f64| {
+        json!([
+            {"command": "sketch.create", "params": {"plane": "XY", "offset": z, "name": format!("S{name}")}},
+            {"command": "sketch.rectangle.two_point", "params": {"p0": [0, 0], "p1": [20, 20]}},
+            {"command": "sketch.finish", "params": {}},
+            {"command": "surface.patch", "params": {"sketch": format!("S{name}"), "body_name": name}}
+        ])
+    };
+    let mut steps = square("A", 0.0).as_array().cloned().unwrap();
+    steps.extend(square("B", 30.0).as_array().cloned().unwrap());
+    let mut app = app_with(serde_json::Value::Array(steps));
+    let mut d = start(&mut app, vec![], "surface.untrim");
+    if let Kind::Surface(crate::dialogs_surface::Surf::Untrim { holes, outer, in_place, .. }) = &mut d.kind {
+        (*holes, *outer, *in_place) = (2, true, true);
+    }
+    let a = Sel::Face { body: "A".into(), index: 0, point: Vec3::new(2.0, 2.0, 0.0) };
+    let b = Sel::Face { body: "B".into(), index: 0, point: Vec3::new(2.0, 2.0, 30.0) };
+    d.inputs[0].items = vec![a.clone()];
+    let (_, p) = apply_commands(&app, &d).unwrap().remove(0);
+    assert!(p.get("faces").is_none() && p["face"]["body"] == json!("A"), "{p}");
+    d.inputs[0].items = vec![a, b];
+    let (id, p) = apply_commands(&app, &d).unwrap().remove(0);
+    assert!(p.get("face").is_none(), "{p}");
+    assert_eq!(p["faces"], json!([{"body": "A", "point": [2.0, 2.0, 0.0]}, {"body": "B", "point": [2.0, 2.0, 30.0]}]), "{p}");
+    // Picked holes take one face.
+    if let Kind::Surface(crate::dialogs_surface::Surf::Untrim { holes, .. }) = &mut d.kind {
+        *holes = 1;
+    }
+    d.inputs[1].items = vec![Sel::Edge { body: "A".into(), index: 0, point: Vec3::new(0.0, 10.0, 0.0) }];
+    assert!(apply_commands(&app, &d).is_err(), "picked holes with two faces");
+    app.session.execute(&id, &p).unwrap();
+    let fid = app.session.doc.features.last().unwrap().id;
+    let back = crate::dialogs::for_feature(&app, fid, None).unwrap();
+    assert_eq!(back.inputs[0].items.len(), 2);
+    // (an edit: the command's parameters under `params`)
+    let (_, p) = apply_commands(&app, &back).unwrap().remove(0);
+    let bodies: Vec<&str> = p["params"]["faces"].as_array().into_iter().flatten().filter_map(|f| f["body"].as_str()).collect();
+    assert_eq!(bodies, ["A", "B"], "{p}");
+}
+
 /// An Untrim saved with `outer: "full"` (#34053) comes back through Edit Feature with its full
 /// boundary kept: the dialog has no control for it, and applying sends `"full"` again while
 /// "Restore outer boundary" stays on (off, it sends no `outer`).

@@ -334,6 +334,9 @@ pub struct UntrimFace(pub Value);
 impl<'de> Deserialize<'de> for UntrimFace {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let face = Value::deserialize(d)?;
+        if face.is_array() {
+            return Err(D::Error::custom(whole(UNTRIM_FACE_LIST)));
+        }
         if !face.get("body").is_some_and(Value::is_string) {
             return Err(D::Error::custom(whole("`face.body` must name a body")));
         }
@@ -357,6 +360,55 @@ impl JsonSchema for UntrimFace {
             "type": "object",
             "required": ["body", "point"],
             "properties": {"body": {"type": "string"}, "point": point_schema(generator)}
+        })
+    }
+}
+
+/// The handler's message for a list given as Untrim's `face`.
+pub(crate) const UNTRIM_FACE_LIST: &str = "`face` takes one {body, point}: give several faces as `faces`";
+/// The handler's message for Untrim's `faces` that isn't a list of 1 to [`MAX_UNTRIM_FACES`]
+/// faces, each `{body, point}`.
+pub(crate) const UNTRIM_FACES_FORM: &str = "`faces` must list 1 to 1000 faces, each {body, point}: a body's name and [x, y, z] on the face";
+/// The most faces one Untrim takes.
+pub(crate) const MAX_UNTRIM_FACES: usize = 1000;
+
+/// Untrim's `faces` (#34052): 1 to 1000 faces, each `{body, point}`, read as the handler reads
+/// them, with its message. Whether each body exists stays the handler's to check.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UntrimFaces(pub Vec<Value>);
+
+impl<'de> Deserialize<'de> for UntrimFaces {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match Value::deserialize(d)? {
+            Value::Array(faces)
+                if (1..=MAX_UNTRIM_FACES).contains(&faces.len())
+                    && faces.iter().all(|f| f.get("body").is_some_and(Value::is_string) && f.get("point").and_then(params::vec3).is_some()) =>
+            {
+                Ok(UntrimFaces(faces))
+            }
+            _ => Err(D::Error::custom(whole(UNTRIM_FACES_FORM))),
+        }
+    }
+}
+
+impl JsonSchema for UntrimFaces {
+    fn schema_name() -> Cow<'static, str> {
+        "UntrimFaces".into()
+    }
+    fn inline_schema() -> bool {
+        true
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "The faces to untrim alike in one feature, 1 to 1000, each `body`, by name, and `point`, a point on the face. Not with `face`.",
+            "type": "array",
+            "minItems": 1,
+            "maxItems": MAX_UNTRIM_FACES,
+            "items": {
+                "type": "object",
+                "required": ["body", "point"],
+                "properties": {"body": {"type": "string"}, "point": point_schema(generator)}
+            }
         })
     }
 }
@@ -429,21 +481,26 @@ impl JsonSchema for UntrimOuter {
     }
 }
 
-fn face_required(schema: &mut Schema) {
-    require(schema, "face");
+fn face_or_faces_required(schema: &mut Schema) {
+    schema.insert("anyOf".into(), json!([{"required": ["face"]}, {"required": ["faces"]}]));
 }
 
 /// Remove a face's holes, or restore its outer boundary, as a surface body; the face keeps its
-/// name. A solid's face is copied out. One undo step.
+/// name. A solid's face is copied out. Several faces (`faces`) are untrimmed alike in the one
+/// feature, each as its own surface body, or each where it is. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields, transform = face_required)]
+#[schemars(deny_unknown_fields, transform = face_or_faces_required)]
 pub struct UntrimParams {
-    // Optional in the type, required in the schema: left out, the handler refuses the call with
-    // its own message ("`face` is required: {body, point}"). A `null` goes to `UntrimFace`
-    // (`present`), which refuses it as the handler does.
+    // Optional in the type, one of the two required in the schema: both left out, the handler
+    // refuses the call with its own message ("`face` is required: …"), and both given ("give
+    // `face` or `faces`, not both"). A `null` goes to `UntrimFace` or `UntrimFaces` (`present`),
+    // which refuse it as the handler does.
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "UntrimFace")]
     pub face: Option<UntrimFace>,
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "UntrimFaces")]
+    pub faces: Option<UntrimFaces>,
     #[serde(default)]
     pub holes: Option<UntrimHoles>,
     #[serde(default)]

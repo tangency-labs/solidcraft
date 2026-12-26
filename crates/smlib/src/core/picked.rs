@@ -1,8 +1,8 @@
 //! What a pick by points chose, as indices into the body's own lists: for the operations a trace
 //! records ([`crate::trace`]), so the corpus names its edges, faces and corners by topology
 //! index as well as by the points the operation was given. Each point is picked alone, by the
-//! picker the operation runs (solidcore-ops' [`solidcore_ops::pick`], and the nearest edge or
-//! face as the extend and untrim picks take them), on a copy of the body as the operation
+//! picker the operation runs (solidcore-ops' [`solidcore_ops::pick`], and the nearest edge as the
+//! extend picks take it), on a copy of the body as the operation
 //! received it: a pick builds query caches on the body it reads, and the body traced stays as an
 //! untraced run leaves it.
 
@@ -36,13 +36,6 @@ pub(crate) fn picks(body: &Body, kind: PickKind, points: &[[f64; 3]], tolerance:
                 }
                 match super::trim::nearest_within(distances, tolerance) {
                     Some(e) => Pick { index: Some(e), at: ends(&adjacency, e), miss: None },
-                    None => Pick::missed("none"),
-                }
-            }
-            PickKind::NearestFace => {
-                let rows = ops_on(CALL, &[], || b.face_distances_within(&order, one, tolerance))?;
-                match super::trim::nearest_within(rows.iter().map(|row| row.first().copied().flatten()), tolerance) {
-                    Some(f) => Pick { index: Some(f), at: Vec::new(), miss: None },
                     None => Pick::missed("none"),
                 }
             }

@@ -1,0 +1,1 @@
+split: Untrim takes the face asked for where another face lies on it (#34052): it found the face again by a point inside it, and took the other one
