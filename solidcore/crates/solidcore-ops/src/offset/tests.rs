@@ -25403,21 +25403,29 @@ fn a_flat_moved_out_past_a_hole_that_took_a_whole_side_of_its_outline_keeps_that
             }
         }
     }
-    // a pocket 2 deep with sides 2 wide, and a side hole square into one of them
-    let pocketed = |height: f64| {
+    // a pocket with sides 2 wide, and a side hole square into one of them, its seam below,
+    // to a side or above
+    let pocketed = |height: f64, seam: f64| {
         let pocket = hexagon_bar(2.0, 10.0, 80.0);
         let place = crate::affine::translation([20.0, 15.0, 0.0]).unwrap();
         pocket.transform(&place).unwrap();
         let b = cut(make_box([0.0; 3], [40.0, 30.0, height]).unwrap(), pocket);
-        cut(b, x_cylinder(20.0, 15.0, 11.5, 1.6, 30.0))
+        let bore = x_cylinder(20.0, 15.0, 11.5, 1.6, 30.0);
+        let swing = crate::affine::rotation([0.0, 15.0, 11.5], [1.0, 0.0, 0.0], seam).unwrap();
+        bore.transform(&swing).unwrap();
+        cut(b, bore)
     };
-    for d in [1.7, 3.5] {
-        let want = volume(&pocketed(12.0 + d));
-        match face_at_z_moved(&pocketed(12.0), 12.0, (5.0, 5.0), d) {
-            Ok(v) if rel(v, want) > 1e-9 => {
-                wrong.push(format!("pocket, out {d}: {v}, expected {want}"));
+    for seam in [0.0, 0.5 * PI, PI] {
+        for d in [1.7, 3.5] {
+            let want = volume(&pocketed(12.0 + d, seam));
+            match face_at_z_moved(&pocketed(12.0, seam), 12.0, (5.0, 5.0), d) {
+                Ok(v) if rel(v, want) > 1e-9 => {
+                    wrong.push(format!(
+                        "pocket, seam {seam}, out {d}: {v}, expected {want}"
+                    ));
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
     // a notch 4 wide, x 10 to 14, and a slot from x = z - 12 to x = z - 2: over the notch's foot
