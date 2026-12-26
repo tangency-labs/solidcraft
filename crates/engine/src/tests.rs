@@ -2574,6 +2574,7 @@ mod loft_connector_after_a_gap_saved;
 mod loft_ring;
 mod loft_round_rims_import_saved;
 mod loft_spacing;
+mod loft_spiral_shell_saved;
 mod loose_hole_rim_join_refused_saved;
 mod lost_piece_beside_rounded_bore_saved;
 mod match_surface_gap_saved;
