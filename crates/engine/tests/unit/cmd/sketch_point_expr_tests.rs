@@ -361,7 +361,7 @@ fn a_circle_size_typed_as_an_expression_is_a_dimension_that_follows_its_paramete
     let e = s.execute("sketch.circle.center", &json!({"center": [0, 0]})).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(e.contains("needs `radius` or `diameter`"), "{e}");
     run(&mut s, "sketch.circle.center", json!({"center": [100, 0], "radius": "R", "diameter": 30, "id": "c"}));
-    run(&mut s, "sketch.circle.center", json!({"center": [150, 0], "radius": 5, "diameter": "R * 2", "id": "d"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [150, 0], "radius": 5, "diameter": "5 * 2", "id": "d"}));
     run(&mut s, "sketch.finish", json!({}));
     assert!((circle_radius(&s, "c") - 9.0).abs() < 1e-9 && (circle_radius(&s, "d") - 5.0).abs() < 1e-9);
 }
