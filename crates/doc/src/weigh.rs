@@ -2,11 +2,22 @@
 //! and the construction geometry placed by the mass both read it here, so the two agree.
 
 use cad_values::Vec3;
+use serde::{Deserialize, Serialize};
 use solidcraft_geom::{MassProperties, inertia};
 use solidcraft_kernel as kernel;
 
+use crate::construct::{AxisDef, Construct, ConstructGeom, SourceBody};
 use crate::eval::{append_warning, joined_bodies};
 use crate::{BodyName, DocError, Document, Feature, FeatureKind, ModelBody, ModelState, Result};
+
+impl Document {
+    /// Whether `name` is a body's own name anywhere in the timeline, one that is suppressed or
+    /// rolled back now too. A step that keeps the name of a body it weighs then means that body,
+    /// and not one that is called so where it is placed (`Block (Part:2)`).
+    pub fn is_own_name(&self, name: &str) -> bool {
+        self.features.iter().any(|f| f.gives_name(name))
+    }
+}
 
 impl FeatureKind {
     /// The bodies this step weighs together, by name: none for a step not placed by the mass.
@@ -32,7 +43,7 @@ impl FeatureKind {
 pub const EQUAL_MOMENTS: f64 = 1e-3;
 
 /// What one body adds to a centre of mass.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Weight {
     /// mm³
     pub volume: f64,
@@ -40,6 +51,17 @@ pub struct Weight {
     pub density: f64,
     /// The body's own centre of mass.
     pub centroid: Vec3,
+    /// Its inertia about that centre at unit density, where a principal axis is found from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inertia: Option<inertia::Tensor3>,
+}
+
+impl Weight {
+    /// The same body moved by `m`, a turn and a shift.
+    pub(crate) fn moved(&self, m: &crate::Mat) -> Weight {
+        let turn = [0, 1, 2].map(|row| [0, 1, 2].map(|column| m[column][row]));
+        Weight { centroid: crate::apply_point(m, self.centroid), inertia: self.inertia.map(|own| inertia::transformed(&own, &turn)), ..*self }
+    }
 }
 
 /// Why a body adds nothing to a centre of mass.
@@ -92,7 +114,7 @@ pub fn weigh(doc: &Document, definitions: &ModelState, b: &ModelBody, measured: 
     };
     match mass {
         Ok((volume, centroid)) if volume.is_finite() && centroid.is_finite() => {
-            Ok(Weight { volume, density: doc.density(b.definition_name()), centroid })
+            Ok(Weight { volume, density: doc.density(b.definition_name()), centroid, inertia: None })
         }
         Ok(_) => Err(NoWeight::NotFinite),
         Err(e) => Err(NoWeight::Unmeasured(e)),
@@ -103,6 +125,64 @@ pub fn weigh(doc: &Document, definitions: &ModelState, b: &ModelBody, measured: 
 pub fn center(weights: &[Weight]) -> Option<Vec3> {
     let parts: Vec<_> = weights.iter().map(|w| (w.volume, w.density, w.centroid)).collect();
     cad_geom::mass::weighted_center(&parts)
+}
+
+fn center_of(weights: &[Weight]) -> Result<Vec3> {
+    center(weights).ok_or_else(|| DocError::Invalid("the center of mass of these bodies is not finite".into()))
+}
+
+/// Principal axis `number` (1, 2 or 3, by the moment about it, smallest first) of the bodies
+/// together, each with its inertia: their centre of mass and the axis' unit direction, the ones
+/// Properties shows. Where the shape leaves the direction free (its moment equals another's, as
+/// across a cylinder), the axis takes the nearest one of the component, and the text says so.
+fn principal_axis(weights: &[Weight], number: u8) -> Result<(Vec3, Vec3, Option<String>)> {
+    let index = match number {
+        1..=3 => usize::from(number) - 1,
+        _ => return Err(DocError::Invalid(format!("there is no principal axis {number}: choose 1, 2 or 3"))),
+    };
+    let origin = center_of(weights)?;
+    let not_finite = || DocError::Invalid("the principal axes of these bodies are not finite".into());
+    let parts: Option<Vec<_>> = weights.iter().map(|w| Some((w.volume, w.density, w.centroid, w.inertia?))).collect();
+    let (moments, axes) = parts
+        .and_then(|parts| cad_geom::mass::weighted_inertia(&parts))
+        .and_then(|(_, tensor)| inertia::principal(&tensor, EQUAL_MOMENTS))
+        .ok_or_else(not_finite)?;
+    let free = inertia::free_axes(&moments, EQUAL_MOMENTS).get(index).copied().unwrap_or(false);
+    let note = free.then(|| {
+        format!(
+            "the shape does not fix the direction of principal axis {number}, as its moment of inertia equals another's: it takes the nearest axis of the component"
+        )
+    });
+    Ok((origin, axes.get(index).copied().ok_or_else(not_finite)?, note))
+}
+
+/// What the construction `c` is once each of the bodies it is weighed from is moved, by the one of
+/// `motions` at its place, in the frame of `c`. The center of mass and a principal axis are found
+/// again, since bodies moved each their own way don't take them along. Bodies that move as one do,
+/// so an axis their shape leaves free turns with them, as an axis picked on them does. `warning`
+/// is told where the shape leaves an axis free that is found again.
+pub(crate) fn moved(doc: &Document, c: &Construct, motions: &[crate::Mat], warning: &mut Option<String>) -> Result<Construct> {
+    let weights: Vec<_> = c.weights.iter().zip(motions).map(|(w, m)| w.moved(m)).collect();
+    let geom = match (&c.geom, motions) {
+        (ConstructGeom::Axis { .. }, [first, others @ ..]) if others.iter().all(|m| same_motion(first, m)) => c.geom.placed(first),
+        (ConstructGeom::Axis { .. }, _) => match doc.feature(c.feature).map(|f| &f.kind) {
+            Some(FeatureKind::ConstructionAxis { def: AxisDef::Principal { number, .. }, reverse }) => {
+                let (origin, dir, note) = principal_axis(&weights, *number)?;
+                if let Some(note) = note {
+                    append_warning(warning, format!("`{}`: {note}", c.name));
+                }
+                ConstructGeom::Axis { origin, dir: if *reverse { -dir } else { dir } }
+            }
+            _ => return Err(DocError::Invalid("it is no principal axis".into())),
+        },
+        _ => ConstructGeom::Point(center_of(&weights)?),
+    };
+    Ok(Construct { geom, weights, ..c.clone() })
+}
+
+/// Whether two motions are the same, to the rounding of the frames they are worked out in.
+fn same_motion(a: &crate::Mat, b: &crate::Mat) -> bool {
+    a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0))
 }
 
 /// `b`'s full measure, a sheet's with the holes of its perforation fields (#732), which its body
@@ -126,8 +206,19 @@ pub(crate) struct Chosen {
     pub own: String,
     /// Its name as the step's component sees it: a further placement's is `Block (Part:2)`.
     pub seen: String,
+    /// The placement it is chosen at, as occurrence ids from the root down; empty for the body
+    /// itself, where its component is placed first.
+    pub path: Vec<u64>,
     /// The one chosen is gone: an earlier Combine joined it into this one.
     pub joined: bool,
+}
+
+/// A placed body, as [`Document::body_frames_with_source`] lists them.
+type Placed = (String, String, u64, Vec<u64>, crate::Mat);
+
+/// The one of `found`; `None` for more than one, which leaves open which of them is meant.
+fn only<'a>(mut found: impl Iterator<Item = &'a Placed>) -> Option<&'a Placed> {
+    found.next().filter(|_| found.next().is_none())
 }
 
 /// The bodies of `st`, the model step `f` starts from, that `names` choose, in their order. A
@@ -146,26 +237,28 @@ pub(crate) fn chosen(doc: &Document, st: &ModelState, f: &Feature, names: &[Body
     let joined = std::cell::LazyCell::new(|| joined_bodies(doc, st, f));
     let find = |name: &str| {
         if st.body(name).is_some() {
-            return Some(Chosen { own: name.to_string(), seen: name.to_string(), joined: false });
+            return Some(Chosen { own: name.to_string(), seen: name.to_string(), path: Vec::new(), joined: false });
         }
-        let spelled = || {
-            let mut same = placed.iter().filter(|(_, own, _, path, _)| world.is_spelling(name, own, path));
-            same.next().filter(|_| same.next().is_none())
+        let there = |(seen, own, _, path, _): &Placed, joined: bool| Chosen {
+            own: own.clone(),
+            seen: seen.clone(),
+            path: if seen == own { Vec::new() } else { path.clone() },
+            joined,
         };
-        if let Some((seen, own, ..)) = placed.iter().find(|(world, ..)| world == name).or_else(spelled) {
-            return Some(Chosen { own: own.clone(), seen: seen.clone(), joined: false });
+        // A body's own name is never a placed one's, while that body isn't there either.
+        let placed = if doc.is_own_name(name) { &[][..] } else { &placed[..] };
+        let spelled = || only(placed.iter().filter(|(_, own, _, path, _)| world.is_spelling(name, own, path)));
+        if let Some(found) = placed.iter().find(|(world, ..)| world == name).or_else(spelled) {
+            return Some(there(found, false));
         }
         if let Some(base) = joined.get(name) {
-            return Some(Chosen { own: base.to_string(), seen: base.to_string(), joined: true });
-        }
-        if placed.is_empty() {
-            return None;
+            return Some(Chosen { own: base.to_string(), seen: base.to_string(), path: Vec::new(), joined: true });
         }
         // The name a joined body had at the placement where the body it is part of is now.
-        placed.iter().find_map(|(seen, own, component, path, _)| {
-            let here = |(lost, base): (&&str, &&str)| base == own && world.name(lost, *component, path) == name;
-            joined.iter().any(here).then(|| Chosen { own: own.clone(), seen: seen.clone(), joined: true })
-        })
+        let part_of = |own: &String, named: &dyn Fn(&str) -> bool| joined.iter().any(|(lost, base)| base == own && named(lost));
+        let named = placed.iter().find(|(_, own, component, path, _)| part_of(own, &|lost| world.name(lost, *component, path) == name));
+        let spelled = || only(placed.iter().filter(|(_, own, _, path, _)| part_of(own, &|lost| world.is_spelling(name, lost, path))));
+        named.or_else(spelled).map(|found| there(found, true))
     };
     names.iter().map(|name| find(&name.0)).collect()
 }
@@ -200,10 +293,11 @@ fn own_inertia(definitions: &ModelState, b: &ModelBody) -> Result<inertia::Tenso
 
 /// The bodies a step of the timeline weighs, as they are at that step.
 pub(crate) struct Weighed<'a> {
-    /// The bodies that count, by the names of their definitions.
-    pub bodies: Vec<String>,
-    /// Each that counts as it is placed, with what it weighs.
-    placed: Vec<(&'a ModelBody, Weight)>,
+    /// The bodies that count, each where it is chosen, and what each of them weighs.
+    pub bodies: Vec<SourceBody>,
+    pub weights: Vec<Weight>,
+    /// The same bodies, as they are placed.
+    placed: Vec<&'a ModelBody>,
     /// The model they are bodies of, or placed copies from.
     definitions: &'a ModelState,
 }
@@ -223,9 +317,9 @@ impl<'a> Weighed<'a> {
         names: &[BodyName],
         warning: &mut Option<String>,
     ) -> Result<Self> {
-        let mut found: Vec<&ModelBody> = Vec::new();
+        let mut found: Vec<(&ModelBody, Vec<u64>)> = Vec::new();
         for (name, chosen) in names.iter().zip(chosen(doc, st, f, names)) {
-            let (b, joined) = chosen.and_then(|c| Some((placed.body(&c.seen)?, c.joined))).ok_or_else(|| {
+            let (b, path, joined) = chosen.and_then(|c| Some((placed.body(&c.seen)?, c.path, c.joined))).ok_or_else(|| {
                 DocError::Invalid(format!(
                     "`{name}` is not among the bodies at this step (it was deleted or suppressed, or is made later in the timeline): edit the step and choose its bodies again"
                 ))
@@ -233,20 +327,18 @@ impl<'a> Weighed<'a> {
             if joined {
                 append_warning(warning, format!("`{name}` is part of `{}` now", b.name));
             }
-            if !found.iter().any(|x| x.name == b.name) {
-                found.push(b);
+            if !found.iter().any(|(x, _)| x.name == b.name) {
+                found.push((b, path));
             }
         }
-        let mut out = Weighed { bodies: Vec::new(), placed: Vec::new(), definitions: st };
+        let mut out = Weighed { bodies: Vec::new(), weights: Vec::new(), placed: Vec::new(), definitions: st };
         let (mut skipped, mut left_out) = (Vec::new(), Vec::new());
-        for b in found {
+        for (b, path) in found {
             match weigh(doc, st, b, Measured::Own) {
                 Ok(w) => {
-                    out.placed.push((b, w));
-                    let own = b.definition_name();
-                    if !out.bodies.iter().any(|x| x == own) {
-                        out.bodies.push(own.to_string());
-                    }
+                    out.weights.push(w);
+                    out.placed.push(b);
+                    out.bodies.push((b.definition_name().to_string(), path));
                 }
                 // Stopped, not measured: nothing is known about the body.
                 Err(NoWeight::Unmeasured(e)) if kernel::watch::cancelled() => return Err(DocError::Invalid(e)),
@@ -265,40 +357,34 @@ impl<'a> Weighed<'a> {
         Ok(out)
     }
 
-    pub fn center(&self) -> Result<Vec3> {
-        let weights: Vec<_> = self.placed.iter().map(|(_, w)| *w).collect();
-        center(&weights).ok_or_else(|| DocError::Invalid("the center of mass of these bodies is not finite".into()))
+    /// The point step `f` puts at their center of mass.
+    pub fn point(self, f: &Feature) -> Result<Construct> {
+        let at = center_of(&self.weights)?;
+        Ok(self.construct(f, ConstructGeom::Point(at)))
     }
 
-    /// Principal axis `number` (1, 2 or 3, by the moment about it, smallest first) of the bodies
-    /// together: their centre of mass and the axis' unit direction, the ones Properties shows.
-    /// Where the shape leaves the direction free (its moment equals another's, as across a
-    /// cylinder), the axis takes the nearest one of the component, and the step says so.
-    pub fn principal_axis(&self, number: u8, warning: &mut Option<String>) -> Result<(Vec3, Vec3)> {
-        let index = match number {
-            1..=3 => usize::from(number) - 1,
-            _ => return Err(DocError::Invalid(format!("there is no principal axis {number}: choose 1, 2 or 3"))),
-        };
-        let origin = self.center()?;
-        let mut parts = Vec::with_capacity(self.placed.len());
-        for (b, w) in &self.placed {
+    /// The axis step `f` puts along their principal axis `number` ([`principal_axis`]), pointing
+    /// the other way with `reverse`.
+    pub fn axis(mut self, f: &Feature, number: u8, reverse: bool, warning: &mut Option<String>) -> Result<Construct> {
+        for (w, b) in self.weights.iter_mut().zip(&self.placed) {
             let own = own_inertia(self.definitions, b).map_err(|e| DocError::Invalid(format!("no principal axis: `{}`: {e}", b.name)))?;
-            parts.push((w.volume, w.density, w.centroid, own));
+            w.inertia = Some(own);
         }
-        let found = cad_geom::mass::weighted_inertia(&parts).and_then(|(_, tensor)| inertia::principal(&tensor, EQUAL_MOMENTS));
-        let Some((moments, axes)) = found else {
-            return Err(DocError::Invalid("the principal axes of these bodies are not finite".into()));
-        };
-        let free = inertia::free_axes(&moments, EQUAL_MOMENTS);
-        if free.get(index).copied().unwrap_or(false) {
-            append_warning(
-                warning,
-                format!(
-                    "the shape does not fix the direction of principal axis {number}, as its moment of inertia equals another's: it takes the nearest axis of the component"
-                ),
-            );
+        let (origin, dir, note) = principal_axis(&self.weights, number)?;
+        if let Some(note) = note {
+            append_warning(warning, note);
         }
-        let dir = axes.get(index).copied().ok_or_else(|| DocError::Invalid("the principal axes of these bodies are not finite".into()))?;
-        Ok((origin, dir))
+        Ok(self.construct(f, ConstructGeom::Axis { origin, dir: if reverse { -dir } else { dir } }))
+    }
+
+    /// `geom` with what it is found again from when a Move takes its bodies along ([`moved`]): how
+    /// dense they are beside each other, so later steps have nothing to do for a material that
+    /// leaves it where it is.
+    fn construct(mut self, f: &Feature, geom: ConstructGeom) -> Construct {
+        let densest = self.weights.iter().map(|w| w.density).fold(0.0, f64::max);
+        if densest > 0.0 {
+            self.weights.iter_mut().for_each(|w| w.density /= densest);
+        }
+        Construct { weights: self.weights, ..Construct::on(f, geom, self.bodies) }
     }
 }
