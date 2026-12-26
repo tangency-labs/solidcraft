@@ -14819,6 +14819,252 @@ fn rectangular_pattern_total_length_measures_joined_boss_tool() {
     assert_eq!(matrices.len(), 2);
 }
 
+/// A 300 x 300 x 10 mm plate centred on the origin, with room for the rows below.
+fn total_length_plate(s: &mut Session) {
+    run(s, "solid.box", json!({"length": 300, "width": 300, "height": 10, "corner": [-150, -150, 0], "body_name": "Plate"}));
+}
+
+/// Where the last feature, a Pattern, puts each of its copies from its source.
+fn last_pattern_steps(s: &Session) -> Vec<[f64; 3]> {
+    let matrices = solidcraft_doc::feature_pattern_matrices(&s.doc, &s.model.state(), s.doc.features.last().unwrap()).unwrap();
+    matrices.iter().map(|m| [m[3][0], m[3][1], m[3][2]]).collect()
+}
+
+#[track_caller]
+fn assert_steps(got: &[[f64; 3]], want: &[[f64; 3]]) {
+    let near = |a: &[f64; 3], b: &[f64; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6);
+    assert!(got.len() == want.len() && got.iter().zip(want).all(|(a, b)| near(a, b)), "{got:?}, not {want:?}");
+}
+
+/// #38966: a source turned by a Move is measured as it is now. The boss is drawn 20 mm along X
+/// and 10 along Y, and a quarter turn about Z makes it 10 along X and 20 along Y: three copies
+/// over 100 mm along X stand (100 - 10) / 2 = 45 mm apart, and two over 60 mm along Y
+/// 60 - 20 = 40 mm. Measured as drawn, they stood 40 and 50 mm apart. The preview's markers
+/// stand at the same places: the turned boss spans x -10 to 0 and y 0 to 20, middle (-5, 10).
+#[test]
+fn rectangular_pattern_total_length_measures_the_source_as_a_move_turned_it() {
+    let row = json!({
+        "features": ["Boss"], "dir1": [1, 0, 0], "distance1": "count_total", "count1": 3, "extent1": 100,
+        "dir2": [0, 1, 0], "distance2": "count_total", "count2": 2, "extent2": 60
+    });
+    let want = [[0.0, 40.0, 0.0], [45.0, 0.0, 0.0], [45.0, 40.0, 0.0], [90.0, 0.0, 0.0], [90.0, 40.0, 0.0]];
+    for operation in ["join", "new_body"] {
+        let mut s = Session::default();
+        total_length_plate(&mut s);
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "corner": [0, 0, 10], "operation": operation, "name": "Boss"}));
+        let bodies: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        run(&mut s, "solid.move", json!({"bodies": bodies, "axis": [0, 0, 1], "angle": "90 deg"}));
+        let preview = s.pattern_marker_info("solid.pattern.rectangular", &row).unwrap();
+        run(&mut s, "solid.pattern.rectangular", row.clone());
+        assert_steps(&last_pattern_steps(&s), &want);
+        let mut shown: Vec<[f64; 3]> = preview.markers.iter().map(|m| [m.positions[0].x + 5.0, m.positions[0].y - 10.0, 0.0]).collect();
+        shown.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+        assert_steps(&shown, &want);
+        if operation == "new_body" {
+            // The copies themselves: from x = -10 to 90, and from y = 0 to 60.
+            let boxes: Vec<_> = body_boxes(&mut s).into_iter().filter(|b| b[0][2] > 5.0).collect();
+            assert_eq!(boxes.len(), 6, "{boxes:?}");
+            let low = |i: usize| boxes.iter().map(|b| b[0][i]).fold(f64::INFINITY, f64::min);
+            let high = |i: usize| boxes.iter().map(|b| b[1][i]).fold(f64::NEG_INFINITY, f64::max);
+            assert_box(&[[low(0), low(1), 10.0], [high(0), high(1), 15.0]], [[-10.0, 0.0, 10.0], [90.0, 60.0, 15.0]]);
+        }
+    }
+}
+
+/// #38966: only a Move that carries the source, before the pattern, changes its width. The boss
+/// drawn 20 mm along X keeps the drawn step, (100 - 20) / 2 = 40 mm, when its plate is shifted,
+/// when the plate is turned after the pattern, and when a turn takes only another body.
+#[test]
+fn rectangular_pattern_total_length_keeps_the_width_no_move_turned() {
+    let turn = |bodies: &str| json!({"bodies": [bodies], "axis": [0, 0, 1], "angle": "90 deg"});
+    let row = json!({"features": ["Boss"], "dir1": [1, 0, 0], "distance1": "count_total", "count1": 3, "extent1": 100});
+    for (before, after) in [(json!({"bodies": ["Plate"], "translate": [30, 20, 5]}), None), (turn("Other"), Some(turn("Plate")))] {
+        let mut s = Session::default();
+        total_length_plate(&mut s);
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "corner": [0, 0, 10], "operation": "join", "name": "Boss"}));
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [400, 0, 0], "operation": "new_body", "body_name": "Other"}));
+        run(&mut s, "solid.move", before);
+        run(&mut s, "solid.pattern.rectangular", row.clone());
+        let pattern = s.doc.features.last().unwrap().id;
+        if let Some(after) = after {
+            run(&mut s, "solid.move", after);
+        }
+        let f = s.doc.feature(pattern).unwrap();
+        let matrices = solidcraft_doc::feature_pattern_matrices(&s.doc, &s.model.state(), f).unwrap();
+        let steps: Vec<[f64; 3]> = matrices.iter().map(|m| [m[3][0], m[3][1], m[3][2]]).collect();
+        assert_steps(&steps, &[[40.0, 0.0, 0.0], [80.0, 0.0, 0.0]]);
+    }
+}
+
+/// #38966: a source built from bodies or edges is turned once, whatever the Moves did to those. A
+/// Combine that keeps its 20 x 10 mm peg measures the peg as joined: 10 mm along X when a quarter
+/// turn takes both bodies, when it takes the plate alone, and when the peg was shifted away first.
+/// Two holes 50 mm from the plate's right edge and 40 mm apart are 40 mm apart along X after the
+/// turn, so with their 10 mm diameters they take up 50 mm and a copy over 140 mm stands 90 mm on,
+/// whether they are drawn there or placed from one edge or two.
+#[test]
+fn rectangular_pattern_total_length_turns_a_source_once() {
+    for (moved, shifted) in [(json!(["Plate", "Peg"]), false), (json!(["Plate"]), false), (json!(["Plate"]), true)] {
+        let mut s = Session::default();
+        total_length_plate(&mut s);
+        total_length_peg_joined(&mut s);
+        if shifted {
+            run(&mut s, "solid.move", json!({"bodies": ["Peg"], "translate": [0, 0, 80]}));
+        }
+        run(&mut s, "solid.move", json!({"bodies": moved, "axis": [0, 0, 1], "angle": "90 deg"}));
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"features": ["C"], "dir1": [1, 0, 0], "distance1": "count_total", "count1": 3, "extent1": 100}),
+        );
+        assert_steps(&last_pattern_steps(&s), &[[45.0, 0.0, 0.0], [90.0, 0.0, 0.0]]);
+    }
+    for edges in 0..=2 {
+        let mut s = Session::default();
+        total_length_plate(&mut s);
+        total_length_holes(&mut s, edges);
+        run(&mut s, "solid.move", json!({"bodies": ["Plate"], "axis": [0, 0, 1], "angle": "90 deg"}));
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"features": ["H", "K"], "dir1": [1, 0, 0], "distance1": "count_total", "count1": 2, "extent1": 140}),
+        );
+        assert_steps(&last_pattern_steps(&s), &[[90.0, 0.0, 0.0]]);
+    }
+}
+
+/// A 20 x 10 x 5 mm `Peg` on the plate, joined to it by the Combine `C`, which keeps the peg.
+fn total_length_peg_joined(s: &mut Session) {
+    run(s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "corner": [0, 0, 10], "operation": "new_body", "body_name": "Peg"}));
+    run(s, "solid.combine", json!({"target": "Plate", "tools": ["Peg"], "operation": "join", "keep_tools": true, "name": "C"}));
+}
+
+/// Holes `H` and `K`, 10 mm across, in the plate at (100, 20) and (100, -20), placed from the first
+/// `edges` of its right and back edges.
+fn total_length_holes(s: &mut Session, edges: usize) {
+    for (name, y) in [("H", 20.0), ("K", -20.0)] {
+        let mut hole = json!({"position": [100, y, 10], "direction": [0, 0, -1], "diameter": 10, "depth": 5, "name": name});
+        let references = [json!({"edge": [150, 0, 10], "distance": 50}), json!({"edge": [0, 150, 10], "distance": 150.0 - y})];
+        if edges > 0 {
+            hole["references"] = Value::Array(references.into_iter().take(edges).collect());
+        }
+        run(s, "solid.hole", hole);
+    }
+}
+
+/// Makes the component `Arm`, active and not grounded; gives its placement.
+fn total_length_arm(s: &mut Session) -> u64 {
+    run(s, "component.create", json!({"name": "Arm", "grounded": false}))["occurrence"].as_u64().unwrap()
+}
+
+/// Turns the placement `occurrence` a quarter turn about Z and patterns `features` over `extent`
+/// along X, from the root. Gives the copies' steps, in the root's frame.
+fn total_length_from_the_root(s: &mut Session, occurrence: u64, features: Value, count: u32, extent: u32) -> Vec<[f64; 3]> {
+    run(s, "component.activate", json!({"component": 0}));
+    run(s, "occurrence.move", json!({"occurrence": occurrence, "axis": [0, 0, 1], "angle": "90 deg", "origin": [0, 0, 0]}));
+    run(
+        s,
+        "solid.pattern.rectangular",
+        json!({"features": features, "dir1": [1, 0, 0], "distance1": "count_total", "count1": count, "extent1": extent}),
+    );
+    assert_eq!(s.doc.features.last().unwrap().component, 0, "the pattern is the root's");
+    last_pattern_steps(s)
+}
+
+/// #38966: a Move in a placed component turns the source in that component's frame, before the
+/// component's own turn. The peg, 20 x 10 x 5 mm along the component's X, Y and Z, is turned a
+/// quarter turn about its X (20 x 5 x 10), and the component a quarter turn about Z, so the peg
+/// is 5 mm along the root's X: three copies over 100 mm stand (100 - 5) / 2 = 47.5 mm apart.
+/// Without the Move, or with the two turns in the other order, it is 10 mm there: 45 mm apart.
+#[test]
+fn rectangular_pattern_total_length_measures_a_turned_source_in_a_turned_component() {
+    for (turned, step) in [(false, 45.0), (true, 47.5)] {
+        let mut s = Session::default();
+        let arm = total_length_arm(&mut s);
+        run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 10, "corner": [0, 0, -10], "body_name": "Base"}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "corner": [0, 0, 0], "operation": "join", "name": "Peg"}));
+        if turned {
+            run(&mut s, "solid.move", json!({"bodies": ["Base"], "axis": [1, 0, 0], "angle": "90 deg"}));
+        }
+        let steps = total_length_from_the_root(&mut s, arm, json!(["Peg"]), 3, 100);
+        assert_steps(&steps, &[[step, 0.0, 0.0], [2.0 * step, 0.0, 0.0]]);
+    }
+}
+
+/// #38966: picked holes and a Combine's tools are measured where a turned component shows them.
+/// The holes at (100, 20) and (100, -20) in it are 40 mm apart along the root's X once it is
+/// turned a quarter turn, so they take up 50 mm and a copy over 140 mm stands 90 mm on; with the
+/// plate turned a quarter turn as well they are one above the other there, 10 mm wide: 130 mm. The
+/// 20 x 10 mm peg is 10 mm wide after the one turn and 20 mm after both: over 100 mm its copy
+/// stands 90 mm on, then 80 mm.
+#[test]
+fn rectangular_pattern_total_length_measures_holes_and_a_combine_in_a_turned_component() {
+    for (turned, holes, peg) in [(false, 90.0, 90.0), (true, 130.0, 80.0)] {
+        for (features, extent, step) in [(json!(["H", "K"]), 140, holes), (json!(["C"]), 100, peg)] {
+            let mut s = Session::default();
+            let arm = total_length_arm(&mut s);
+            total_length_plate(&mut s);
+            if extent == 140 {
+                total_length_holes(&mut s, 0);
+            } else {
+                total_length_peg_joined(&mut s);
+            }
+            if turned {
+                run(&mut s, "solid.move", json!({"bodies": ["Plate"], "axis": [0, 0, 1], "angle": "90 deg"}));
+            }
+            assert_steps(&total_length_from_the_root(&mut s, arm, features, 2, extent), &[[step, 0.0, 0.0]]);
+        }
+    }
+}
+
+/// #38966: a total length equal to the source's width is taken when a Move rounds that width a hair
+/// above it: a box 10 mm along Y shifted by 6.1 mm runs from 6.1 to 16.1, whose difference in
+/// binary is over 10. One copy over 10 mm along Y has no travel there, and the three over 100 mm
+/// along X stand (100 - 20) / 2 = 40 mm apart. A total truly shorter than the width is refused.
+#[test]
+fn rectangular_pattern_total_length_takes_a_width_rounded_over_the_total() {
+    for source in ["features", "bodies"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "corner": [0, 0, 10], "name": "Boss", "body_name": "Boss"}));
+        run(&mut s, "solid.move", json!({"bodies": ["Boss"], "translate": [0, 6.1, 0]}));
+        let mut row = json!({
+            "dir1": [1, 0, 0], "distance1": "count_total", "count1": 3, "extent1": 100,
+            "dir2": [0, 1, 0], "distance2": "count_total", "count2": 1, "extent2": 9.99
+        });
+        row[source] = json!(["Boss"]);
+        let refused = s.execute("solid.pattern.rectangular", &row).unwrap_err().to_string();
+        assert!(refused.contains("must fit the seed width"), "{source}: {refused}");
+        row["extent2"] = json!(10);
+        run(&mut s, "solid.pattern.rectangular", row);
+        assert_steps(&last_pattern_steps(&s), &[[40.0, 0.0, 0.0], [80.0, 0.0, 0.0]]);
+    }
+}
+
+/// `total-length-after-a-turn-0.70.0.sc` was saved by SolidCraft 0.70.0 from the plate and boss of
+/// [`rectangular_pattern_total_length_measures_the_source_as_a_move_turned_it`], with one row of
+/// three over 100 mm along X (#38966), when the last copy ended at x = 80. Opened now, the
+/// rebuild beside the window says the plate came out differently and keeps it as it was saved, and
+/// Undo shows it rebuilt, with the last copy ending at x = -10 + 100 = 90.
+#[test]
+fn a_total_length_pattern_after_a_turn_saved_by_0_70_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/total-length-after-a-turn-0.70.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    // The far side of the last boss: the largest x of a corner on the bosses' tops, z = 15.
+    let end = |s: &Session| {
+        let st = s.model.state();
+        let plate = &st.body("Plate").unwrap().body;
+        let corners = (0..plate.vertex_count()).filter_map(|i| plate.vertex_point(i));
+        corners.filter(|p| (p.z - 15.0).abs() < 1e-6).map(|p| p.x).fold(f64::NEG_INFINITY, f64::max)
+    };
+    assert!((end(&opened) - 80.0).abs() < 1e-6, "shown as 0.70.0 saved it at first: {}", end(&opened));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Plate came out differently"), "{said}");
+    assert!((end(&opened) - 80.0).abs() < 1e-6, "kept as saved: {}", end(&opened));
+    run(&mut opened, "edit.undo", json!({}));
+    assert!((end(&opened) - 90.0).abs() < 1e-6, "rebuilt: {}", end(&opened));
+}
+
 /// Missing second-direction values leave one row; suppressing a second seed
 /// leaves the surviving 10 mm seed at pitch (59.74 - 10) / 2 = 24.87.
 #[test]
