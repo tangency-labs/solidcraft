@@ -1865,6 +1865,18 @@ impl<'a> DistanceShape<'a> {
         DistanceShape { mesh_transform, ..Self::new(body, mesh, chord) }
     }
 
+    /// [`DistanceShape::with_triangle_set`] with a hierarchy another shape may hold too: the stub
+    /// keeps neither.
+    pub fn with_shared_triangle_set<S>(
+        body: &'a Body,
+        mesh: &'a solidcraft_kernel_api::Mesh,
+        mesh_transform: Option<[[f64; 4]; 4]>,
+        set: std::sync::Arc<S>,
+        chord: f64,
+    ) -> DistanceShape<'a> {
+        Self::with_triangle_set(body, mesh, mesh_transform, set, chord)
+    }
+
     /// Rough heap footprint of what this shape holds: nothing past the borrowed mesh in the stub.
     #[must_use]
     pub fn estimated_bytes(&self) -> usize {
