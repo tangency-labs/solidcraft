@@ -517,11 +517,15 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
                 load_warnings: _,
                 faces_renumbered: _,
                 pieces_named_before: _,
+                pieces_never_asked: _,
+                joins_saved_as_one: _,
                 weld_touches: _,
                 body_name_log: _,
                 container_generator: _,
                 kernel: _,
                 deleted_feature_names: _,
+                // Which rebuilt face a kept body's face is: only Use Rebuilt Body reads it.
+                kept_faces: _,
                 user_parameter_groups: _,
                 // Design notes record changes; they draw nothing.
                 design_notes: _,

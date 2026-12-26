@@ -46,6 +46,8 @@ pub struct Reconstruction {
     pub brep: brep::Brep,
     /// The tolerance the surfaces were fitted to (mm), after the limits [`reconstruct`] states.
     pub tolerance: f64,
+    /// Places read as two bands of cylinders or cones whose corners are on one sphere or torus too.
+    pub also_round: usize,
 }
 
 /// `triangles` over `positions` (mm) painted into face groups, each fitted a plane, cylinder,
@@ -104,7 +106,9 @@ pub fn reconstruct_watched(
     if brep.bodies != 1 {
         return Err(format!("the mesh is {} separate bodies: reconstruct rebuilds one", brep.bodies).into());
     }
-    Ok(Reconstruction { brep, tolerance: mesh.exact() })
+    // two groups a place
+    let also_round = painted.groups.iter().filter(|g| g.typed_by == refine::ALSO_ROUND).count() / 2;
+    Ok(Reconstruction { brep, tolerance: mesh.exact(), also_round })
 }
 
 #[cfg(test)]

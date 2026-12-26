@@ -289,14 +289,16 @@ pub fn png_with(renderer: Option<&Renderer>, scene: &Scene, cam: &Camera, width:
 /// pixel's alpha recovered from the difference ([`solidcraft_viewport::unblend`]). Straight RGBA:
 /// alpha 0 where nothing is drawn, 255 on an opaque body, in between on anti-aliased edges,
 /// see-through bodies and faded lines. Any renderer, at the cost of two drawings.
-/// `scene.background` and `scene.transparent` are put back as they were, also on an error.
+/// `scene.background`, its middle colour and `scene.transparent` are put back as they were, also on
+/// an error.
 pub fn rgba_transparent_with(renderer: Option<&Renderer>, scene: &mut Scene, cam: &Camera, width: u32, height: u32) -> Result<Picture, String> {
-    let keep = (scene.background, scene.transparent);
+    // A middle colour is painted over the plain backdrop, so it goes too.
+    let keep = (scene.background, scene.background_middle.take(), scene.transparent);
     // A scene left marked transparent is drawn with no backdrop at all, so both drawings would be
     // over black and unblend to an opaque black background.
     scene.transparent = false;
     let drawn = over_black_and_white(renderer, scene, cam, width, height);
-    (scene.background, scene.transparent) = keep;
+    (scene.background, scene.background_middle, scene.transparent) = keep;
     let (over_black, mut over_white) = drawn?;
     solidcraft_viewport::unblend(&mut over_white.rgba, &over_black.rgba);
     Ok(over_white)
@@ -440,6 +442,9 @@ mod tests {
     #[test]
     fn a_transparent_picture_is_clear_around_an_opaque_model_and_puts_the_background_back() {
         let stand_in: &Renderer = &|scene, _, w, h| {
+            if scene.background_middle.is_some() {
+                return Err("the middle colour is still set".into());
+            }
             // A transparent scene has no backdrop to the real renderers.
             let backdrop = scene.background.filter(|_| !scene.transparent);
             let Some((Rgb(r, g, b), _)) = backdrop else { return Err("no backdrop".into()) };
@@ -449,15 +454,16 @@ mod tests {
             Ok(Picture { rgba, renderer: "gpu" })
         };
         let gradient = Some((Rgb(10, 20, 30), Rgb(40, 50, 60)));
-        let mut scene = Scene { background: gradient, transparent: true, ..Default::default() };
+        let middle = Some(Rgb(70, 80, 90));
+        let mut scene = Scene { background: gradient, background_middle: middle, transparent: true, ..Default::default() };
         let picture = rgba_transparent_with(Some(stand_in), &mut scene, &Camera::default(), 4, 2).unwrap();
         assert_eq!(picture.renderer, "gpu");
         assert_eq!(picture.rgba[..4], [200, 30, 30, 255], "the model: opaque, its own colour");
         assert_eq!(picture.rgba[4..8], [199, 30, 30, 128], "the edge: half opaque, the model's colour");
         assert!(picture.rgba[8..].chunks(4).all(|p| p == [0, 0, 0, 0]), "nothing drawn: clear");
-        assert_eq!(scene.background, gradient);
+        assert_eq!((scene.background, scene.background_middle), (gradient, middle));
         assert!(scene.transparent);
         assert!(rgba_transparent_with(None, &mut scene, &Camera::default(), 4, 2).is_err());
-        assert_eq!(scene.background, gradient, "put back after an error too");
+        assert_eq!((scene.background, scene.background_middle), (gradient, middle), "put back after an error too");
     }
 }

@@ -18,7 +18,9 @@
 //! - A datum or a frame on a model edge is written on that edge's `EDGE_CURVE`.
 //! - Not written yet, each listed with why: a frame on a dimension
 //!   that is not a Ø or R of a model circle, a projected zone, annotations on parts placed in an
-//!   assembly, frames naming a datum that is not written, frames the standard's grammar refuses,
+//!   assembly, a datum whose letter another component's datum took (the file holds each letter
+//!   once), frames naming a datum of their component that is not written, frames the standard's
+//!   grammar refuses,
 //!   an angle from the sketch's own axes, arc sweeps and other dimension kinds, distances from a circle's centre, counts
 //!   of like features, a basic dimension with a tolerance, and a fit between two classes.
 
@@ -116,7 +118,7 @@ fn size_faces(bodies: &[&ModelBody], plane: &AnnotationPlane, constraint: &str) 
     let sketch = &plane.sketch;
     let c = sketch.constraints.iter().find(|c| c.id == constraint).ok_or_else(|| format!("its dimension `{constraint}` is gone"))?;
     let (ConstraintKind::Diameter { c: curve, .. } | ConstraintKind::Radius { c: curve, .. }) = c.kind else {
-        return Err("its dimension is not a Ø or R; other sizes are not written yet".into());
+        return Err("its dimension is not a ⌀ or R; other sizes are not written yet".into());
     };
     circle_faces(bodies, sketch, curve)
 }
@@ -236,7 +238,7 @@ fn dimension(bodies: &[&ModelBody], plane: &AnnotationPlane, c: &Constraint) -> 
     }
     let count = c.count.filter(|n| *n > 1);
     if count.is_some() && !matches!(c.kind, ConstraintKind::Diameter { .. } | ConstraintKind::Radius { .. }) {
-        return Err("a count of like features is written on a Ø or R only".into());
+        return Err("a count of like features is written on a ⌀ or R only".into());
     }
     let sketch = &plane.sketch;
     // The circle or arc whose centre point `p` is (an ellipse's centre is not written).
@@ -290,7 +292,7 @@ fn dimension(bodies: &[&ModelBody], plane: &AnnotationPlane, c: &Constraint) -> 
             (PmiMeasured::Angle { from: vec![curve_end(a)?], to: vec![curve_end(b)?] }, value)
         }
         ConstraintKind::LineAngle { .. } => return Err("it is an angle from the sketch's own axis, which is not on the model".into()),
-        _ => return Err("only Ø, R, linear distances and angles between two edges are written yet".into()),
+        _ => return Err("only ⌀, R, linear distances and angles between two edges are written yet".into()),
     };
     if let PmiMeasured::Distance { from, to } | PmiMeasured::Angle { from, to } = &measured
         && from == to
@@ -337,10 +339,12 @@ pub(crate) fn step_pmi(annotations: &Annotations, units: &str, bodies: &[&ModelB
     // Datums on a Ø or R dimension that is written: (plane, dimension id, letters). The dimension
     // carries them, as one size with datum feature.
     let mut on_sizes: Vec<(usize, String, String)> = Vec::new();
-    let mut letters: Vec<String> = Vec::new();
+    // Datums written, each with its component: the file holds a letter once, and a frame names only
+    // its own component's datum.
+    let mut letters: Vec<(u64, &str)> = Vec::new();
     for (index, plane) in annotations.planes.iter().enumerate() {
         for d in &plane.datums {
-            if letters.contains(&d.letters) {
+            if letters.iter().any(|(_, l)| *l == d.letters) {
                 report.not_written.push(format!("datum {} on {}: another datum {} is written already", d.letters, plane.name, d.letters));
                 continue;
             }
@@ -351,7 +355,7 @@ pub(crate) fn step_pmi(annotations: &Annotations, units: &str, bodies: &[&ModelB
                 match dimension(bodies, plane, c) {
                     Ok(PmiDimension { measured: PmiMeasured::Size { .. }, .. }) => {
                         on_sizes.push((index, constraint.clone(), d.letters.clone()));
-                        letters.push(d.letters.clone());
+                        letters.push((plane.component, &d.letters));
                         continue;
                     }
                     Ok(PmiDimension { measured: PmiMeasured::PatternSize { .. }, .. }) => {
@@ -365,7 +369,7 @@ pub(crate) fn step_pmi(annotations: &Annotations, units: &str, bodies: &[&ModelB
             }
             match items(bodies, plane, &d.controls) {
                 Ok(items) => {
-                    letters.push(d.letters.clone());
+                    letters.push((plane.component, &d.letters));
                     pmi.datums.push(PmiDatum { label: d.letters.clone(), items });
                 }
                 Err(why) => report.not_written.push(format!("datum {} on {}: {why}", d.letters, plane.name)),
@@ -381,8 +385,13 @@ pub(crate) fn step_pmi(annotations: &Annotations, units: &str, bodies: &[&ModelB
                 if f.zone.projected_height_mm.is_some() {
                     return Err("a projected zone is not written yet".to_owned());
                 }
-                if let Some(missing) = f.datums.iter().find(|r| !letters.contains(&r.identifier)) {
-                    return Err(format!("it names datum {}, which is not written", missing.identifier));
+                if let Some(missing) = f.datums.iter().find(|r| !letters.contains(&(plane.component, &r.identifier))) {
+                    let label = &missing.identifier;
+                    return Err(if letters.iter().any(|(_, l)| l == label) {
+                        format!("it names datum {label} of its own component, which is not written; the file's datum {label} is another component's")
+                    } else {
+                        format!("it names datum {label}, which is not written")
+                    });
                 }
                 let items = items(bodies, plane, &f.controls)?;
                 let on_size = matches!(f.controls, ModelControls::Dimension { .. });

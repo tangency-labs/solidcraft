@@ -1,0 +1,1 @@
+blend: a chamfer or fillet that ends exactly where a boss on a curved face starts (a lug in the bore whose rim is chamfered down to it) is built where it was refused as reaching the boss (#37905)

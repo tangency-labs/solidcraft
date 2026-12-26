@@ -1,0 +1,42 @@
+{
+  "en": {
+    "prefs.wheel_focused_only": "Focused only",
+    "prefs.wheel_focused_only_tip": "The wheel changes a number only when the field has keyboard focus and the pointer is over it.",
+    "prefs.wheel_on_hover": "On hover"
+  },
+  "ar": {
+    "prefs.wheel_focused_only": "عند التركيز فقط",
+    "prefs.wheel_focused_only_tip": "تغيّر العجلة الرقم فقط عندما يكون تركيز لوحة المفاتيح على الحقل ويكون المؤشر فوقه.",
+    "prefs.wheel_on_hover": "عند التمرير فوق الحقل"
+  },
+  "de": {
+    "prefs.wheel_focused_only": "Nur mit Fokus",
+    "prefs.wheel_focused_only_tip": "Das Mausrad ändert eine Zahl nur, wenn das Feld den Tastaturfokus hat und der Mauszeiger darüber liegt.",
+    "prefs.wheel_on_hover": "Bei Mauszeiger darüber"
+  },
+  "he": {
+    "prefs.wheel_focused_only": "רק במיקוד",
+    "prefs.wheel_focused_only_tip": "הגלגלת משנה מספר רק כאשר השדה במיקוד המקלדת והמצביע מעליו.",
+    "prefs.wheel_on_hover": "בריחוף"
+  },
+  "ja": {
+    "prefs.wheel_focused_only": "フォーカス時のみ",
+    "prefs.wheel_focused_only_tip": "キーボードフォーカスがあり、ポインターが重なっている入力欄の数値だけをホイールで変更します。",
+    "prefs.wheel_on_hover": "ホバー時"
+  },
+  "ko": {
+    "prefs.wheel_focused_only": "포커스가 있을 때만",
+    "prefs.wheel_focused_only_tip": "입력란에 키보드 포커스가 있고 포인터가 그 위에 있을 때만 휠로 숫자를 변경합니다.",
+    "prefs.wheel_on_hover": "마우스를 올릴 때"
+  },
+  "vi": {
+    "prefs.wheel_focused_only": "Chỉ khi ô đang được chọn",
+    "prefs.wheel_focused_only_tip": "Con lăn chỉ thay đổi số khi ô đang nhận dữ liệu từ bàn phím và con trỏ nằm trên ô đó.",
+    "prefs.wheel_on_hover": "Khi trỏ chuột"
+  },
+  "zh": {
+    "prefs.wheel_focused_only": "仅在聚焦时",
+    "prefs.wheel_focused_only_tip": "仅当输入框具有键盘焦点且指针悬停在其上时，滚轮才会更改数值。",
+    "prefs.wheel_on_hover": "悬停时"
+  }
+}

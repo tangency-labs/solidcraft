@@ -230,6 +230,10 @@ pub struct SelectionDeleteResult {
     /// These sketches are also included by name in `deleted`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub emptied_ink_sketches: Vec<u64>,
+    /// The ids of the sketch patterns released because part of them went: the copies left are
+    /// ordinary geometry now. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub released_patterns: Vec<String>,
     /// The occurrences that went (or would go): the ones asked for, alone while their component
     /// has others, and those a deleted component took with it. Left out when none went.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -291,6 +295,10 @@ pub struct SelectionDeleteResult {
     /// and need attention.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub datum_features: Option<Vec<String>>,
+    /// A drawing's delete: the ids of the weld annotations that went, with their views or on their
+    /// own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weld_annotations: Option<Vec<String>>,
     /// A drawing's delete: the ids of the sketches that went with their views.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sketches: Option<Vec<String>>,

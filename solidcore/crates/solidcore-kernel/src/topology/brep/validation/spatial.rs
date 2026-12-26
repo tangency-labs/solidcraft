@@ -100,7 +100,9 @@ impl SpatialIndex {
         }
         out
     }
-    fn select(&self, keep: impl Fn(&Extent3d) -> bool) -> Vec<usize> {
+    /// The ordinals, ascending, of the boxes `keep` accepts, and of those without a finite
+    /// box. `keep` must accept every box that holds one it accepts.
+    pub(crate) fn select(&self, keep: impl Fn(&Extent3d) -> bool) -> Vec<usize> {
         let mut result = self.unbounded.clone();
         let mut pending = Vec::new();
         if !self.nodes.is_empty() {

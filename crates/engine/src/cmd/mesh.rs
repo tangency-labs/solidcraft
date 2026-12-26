@@ -478,7 +478,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     let active_component = std::mem::replace(&mut s.active_component, owner);
     let active_occurrence_path = s.active_occurrence_path.take();
     let repair = bool_(p, "repair").unwrap_or(false);
-    let result = add_feature(s, p, FeatureKind::MeshConvert { body: body.into(), tolerance, method, repair });
+    let result = add_feature(s, p, FeatureKind::MeshConvert { body: body.into(), tolerance, method, repair, parts_apart: false });
     s.active_component = active_component;
     s.active_occurrence_path = active_occurrence_path;
     result

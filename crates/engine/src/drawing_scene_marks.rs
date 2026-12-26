@@ -3,17 +3,19 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cad_values::{Seg2, Vec2};
+use cad_values::{Seg2, Vec2, Vec3};
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::auto_marks::{
     CircularEdge, LineCandidate, MAX_GROUP_EDGES, MarkCandidate, axis_lines, bolt_circles, circular_edges, group_candidates, resolve_exclusions,
 };
 use solidcraft_doc::drawing::centre_line::ENDS;
 use solidcraft_doc::drawing::centre_mark::ARMS;
-use solidcraft_doc::drawing::view::ResolvedView;
+use solidcraft_doc::drawing::view::{Cut, ResolvedView};
 use solidcraft_feature_drawing::{detail_window, drawing_centre_mark};
+use solidcraft_geom::Aabb2;
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
+use solidcraft_geom::paper::text::Font;
 use solidcraft_geom::paper::{Dashes, Group, Item, ObjectKind};
 use solidcraft_geom::prelude::*;
 
@@ -47,6 +49,10 @@ pub(super) struct Mark {
     pub kind: ObjectKind,
     pub group: Option<Group>,
     pub why: Option<String>,
+    /// The fonts its group's text runs use, if any.
+    pub fonts: Vec<Font>,
+    /// Whether its text waits only until the search for a font to fall back to answers.
+    pub pending: bool,
     /// An automatic centre mark's or centre line's rim, which names it to
     /// `drawing.auto_center_mark.exclude` (#34859), and whether it is a centre line. None for
     /// everything else, a bolt circle included.
@@ -145,7 +151,16 @@ pub(super) fn centre_groups(
             Ok(group) => (Some(group), None),
             Err(why) => (None, Some(why)),
         };
-        groups.push(Mark { object: mark.id, view: mark.view, kind: ObjectKind::CentreMark, group, why, rim: None });
+        groups.push(Mark {
+            object: mark.id,
+            view: mark.view,
+            kind: ObjectKind::CentreMark,
+            group,
+            why,
+            fonts: Vec::new(),
+            pending: false,
+            rim: None,
+        });
     }
     for (i, line) in lines.into_iter().enumerate() {
         let (apart, line_group, iso) = view_info.get(&line.view).copied().unwrap_or((None, drawing.line_group, false));
@@ -172,7 +187,16 @@ pub(super) fn centre_groups(
             Ok(group) => (Some(group), None),
             Err(why) => (None, Some(why)),
         };
-        groups.push(Mark { object: line.id, view: line.view, kind: ObjectKind::CentreLine, group, why, rim: None });
+        groups.push(Mark {
+            object: line.id,
+            view: line.view,
+            kind: ObjectKind::CentreLine,
+            group,
+            why,
+            fonts: Vec::new(),
+            pending: false,
+            rim: None,
+        });
     }
     let wanted_circles: Vec<_> = circles.iter().map(|circle| circle.id).collect();
     let resolved_circles = s.doc.resolve_centre_circles(&s.model, drawing, &wanted_circles);
@@ -203,7 +227,16 @@ pub(super) fn centre_groups(
             Ok(group) => (Some(group), None),
             Err(why) => (None, Some(why)),
         };
-        groups.push(Mark { object: circle.id, view: circle.view, kind: ObjectKind::CentreLine, group, why, rim: None });
+        groups.push(Mark {
+            object: circle.id,
+            view: circle.view,
+            kind: ObjectKind::CentreLine,
+            group,
+            why,
+            fonts: Vec::new(),
+            pending: false,
+            rim: None,
+        });
     }
     for (id, (frame, at)) in frames {
         let Some(view) = drawing.view(*id) else { continue };
@@ -307,9 +340,11 @@ pub(super) fn groups(
     frames: &BTreeMap<u64, (ViewFrame, Vec2)>,
     shown: Option<&std::result::Result<ShownSet, Unmeasured>>,
     dimensions: &super::gdt::DimensionLines,
+    wait: bool,
 ) -> Vec<Mark> {
     let mut out = super::gdt::groups(s, drawing, frames, dimensions);
     out.extend(centre_groups(s, drawing, frames, shown));
+    out.extend(super::manual_weld::groups(s, drawing, frames, wait));
     out
 }
 
@@ -361,7 +396,7 @@ fn automatic(view: u64, result: std::result::Result<Group, String>, rim: Option<
         Ok(group) => (Some(group), None),
         Err(why) => (None, Some(why)),
     };
-    Mark { object: view, view, kind: ObjectKind::CentreMark, group, why, rim }
+    Mark { object: view, view, kind: ObjectKind::CentreMark, group, why, fonts: Vec::new(), pending: false, rim }
 }
 
 /// Explain annotations whose view has no drawable frame.
@@ -373,7 +408,16 @@ pub(super) fn unframed(drawing: &Drawing, id: u64, status: &super::Status) -> Ve
         .centre_marks
         .iter()
         .filter(|mark| mark.view == id)
-        .map(|mark| Mark { object: mark.id, view: id, kind: ObjectKind::CentreMark, group: None, why: Some(manual_why.clone()), rim: None })
+        .map(|mark| Mark {
+            object: mark.id,
+            view: id,
+            kind: ObjectKind::CentreMark,
+            group: None,
+            why: Some(manual_why.clone()),
+            fonts: Vec::new(),
+            pending: false,
+            rim: None,
+        })
         .collect();
     marks.extend(drawing.centre_lines.iter().filter(|line| line.view == id).map(|line| Mark {
         object: line.id,
@@ -381,6 +425,8 @@ pub(super) fn unframed(drawing: &Drawing, id: u64, status: &super::Status) -> Ve
         kind: ObjectKind::CentreLine,
         group: None,
         why: Some(manual_why.clone()),
+        fonts: Vec::new(),
+        pending: false,
         rim: None,
     }));
     marks.extend(drawing.centre_circles.iter().filter(|circle| circle.view == id).map(|circle| Mark {
@@ -389,6 +435,18 @@ pub(super) fn unframed(drawing: &Drawing, id: u64, status: &super::Status) -> Ve
         kind: ObjectKind::CentreLine,
         group: None,
         why: Some(manual_why.clone()),
+        fonts: Vec::new(),
+        pending: false,
+        rim: None,
+    }));
+    marks.extend(drawing.weld_annotations.iter().filter(|weld| weld.view == id).map(|weld| Mark {
+        object: weld.id,
+        view: id,
+        kind: ObjectKind::WeldAnnotation,
+        group: None,
+        why: Some("its view has no frame".into()),
+        fonts: Vec::new(),
+        pending: false,
         rim: None,
     }));
     if drawing.view(id).is_some_and(|view| view.centre_marks.is_some()) {
@@ -434,14 +492,52 @@ fn scan(shown: &ShownSet, view: &ResolvedView) -> Result<(Vec<CircularEdge>, Vec
         if body.body.is_mesh() {
             continue;
         }
-        edges.extend(circular_edges(body, &item.path, &view.basis).map_err(|e| bad(CMD, e.to_string()))?);
+        // A section view marks only what its cut keeps. A part drawn uncut keeps all of it.
+        let cut = view.cut.as_ref().filter(|cut| !item.reference && drawing_view::not_cut_yet_kind(cut.line.kind()).is_none());
+        let mut found = circular_edges(body, &item.path, &view.basis).map_err(|e| bad(CMD, e.to_string()))?;
+        found.retain(|edge| cut_keeps(cut, view.basis.offset(edge.depth).to_world(edge.center)));
+        edges.extend(found);
         if edges.len() > MAX_GROUP_EDGES {
             return Err(bad(CMD, format!("more than {MAX_GROUP_EDGES} automatic-mark edges to group")));
         }
-        lines.extend(axis_lines(body, &item.path, &view.basis).map_err(|e| bad(CMD, e.to_string()))?);
+        let mut found = axis_lines(body, &item.path, &view.basis).map_err(|e| bad(CMD, e.to_string()))?;
+        found.retain(|line| cut_keeps_part(cut, line.ends));
+        lines.extend(found);
     }
     let marks = group_candidates(&edges).map_err(|e| bad(CMD, e.to_string()))?;
     Ok((edges, marks, lines))
+}
+
+/// How near, in millimetres, a point and a cutting line count as the same place.
+const ON_CUT_MM: f64 = 1e-6;
+
+/// Whether a section view's `cut` keeps the model point `at`: it lies on the arrows' side of the
+/// cutting line, or on the line. Without a cut everything is kept.
+fn cut_keeps(cut: Option<&Cut>, at: Vec3) -> bool {
+    let Some(cut) = cut else { return true };
+    let p = cut.parent.to_local(at);
+    let mut around = Aabb2::EMPTY;
+    around.add(p);
+    let Ok(region) = cut.line.kept(around) else { return true };
+    region.contains(p) || region.outer.segs.iter().any(|seg| p.dist(seg.point_at(seg.closest_param(p))) <= ON_CUT_MM)
+}
+
+/// Whether `cut` keeps any part of the axis from one of `ends` to the other. An axis seen from the side
+/// runs along the cutting line's legs, so what is kept of it changes only level with the line's corners:
+/// each stretch between two corners is asked at its middle.
+fn cut_keeps_part(cut: Option<&Cut>, ends: [Vec3; 2]) -> bool {
+    let Some(of) = cut else { return true };
+    if ends.iter().any(|end| cut_keeps(cut, *end)) {
+        return true;
+    }
+    let [a, b] = ends.map(|end| of.parent.to_local(end));
+    let axis = Seg2::Line { a, b };
+    let mut at: Vec<f64> = of.line.points().iter().map(|corner| axis.closest_param(*corner)).collect();
+    at.sort_by(f64::total_cmp);
+    at.windows(2).any(|w| match w {
+        [from, to] => cut_keeps(cut, of.parent.to_world(axis.point_at((from + to) * 0.5))),
+        _ => false,
+    })
 }
 
 /// The common paper construction for manual marks and later automatic marks.

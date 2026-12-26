@@ -6,35 +6,42 @@
 //! between them each wall lies inside the other cylinder, within `δ` of its wall, along a thin
 //! strip (docs/booleans.md §6, "Circles a hair less than tangent"). Up to the contact tolerance
 //! ([`contact_tol_3d`]) the walls touch along one line and there is no strip. Past it and up to
-//! the intersection tolerance ([`xsect_tol_3d`], twice it) the walls cross, the strips are
-//! imprinted, and every point the classification of the remaining faces takes on a strip's
-//! edges (the crossing lines on the other wall, the rim arcs on the other's end faces) lies on
-//! the other operand's boundary, which gives no class (`classify_remaining`, `merge/p4.rs`,
-//! #6472), and the radial sector at a crossing line, stepped off it within the tolerance of
-//! the other wall, reads either side (`classify_edge_faces`, at 1.99e-5): the strips were kept
-//! or dropped as the flood left them, and the union was not a closed solid. The overlap past the contact tolerance is a real overlap, so the strips are
-//! merged: each is classified as what lies just inside the other wall, where the other
-//! operand's material is (a union drops both strips and joins the walls along the crossing
-//! lines into one solid; a difference keeps the tool's strip as the groove's floor).
+//! twice the intersection tolerance (`2 * xsect_tol_3d`, as [`band_witness`] reads a crossing
+//! band) the walls cross, the strips are imprinted, and every point the classification of the
+//! remaining faces takes on a strip's edges (the crossing lines on the other wall, the rim arcs
+//! on the other's end faces) lies on the other operand's boundary, which gives no class
+//! (`classify_remaining`, `merge/p4.rs`, #6472), while the radial sector at a crossing line
+//! steps off to the sum of the two edges' tolerances (`xsect_tol_3d`), so an overlap at or just
+//! past `xsect_tol_3d` (including a nominal `xsect_tol_3d` overlap nudged past it by coordinate
+//! rounding before the temporary origin shift, SolidCraft #34643) still leaves the two walls
+//! within or barely past the step-off threshold and reads either side (`classify_edge_faces`):
+//! the strips were kept or dropped as the flood left them, and the result was not a closed
+//! solid. The overlap past the contact tolerance is a real overlap, so the strips are merged:
+//! each is classified as what lies just inside the other wall, where the other operand's
+//! material is (a union drops both strips and joins the walls along the crossing lines into one
+//! solid; a difference keeps the tool's strip as the groove's floor).
 //!
 //! **The proof** ([`strip_witness`]). The strip is merged only where the distance between it
-//! and the other wall is proved within the intersection tolerance over the whole strip, from
-//! the definitions, not from samples. Let face `f` lie on the cylinder of radius `r₁` about an
-//! axis, and the other operand's face `g` on a cylinder of radius `r₂` about a parallel axis at
-//! distance `d`. A point of `f`'s cylinder at angle `φ` from the direction towards `g`'s axis
-//! lies at distance `ρ(φ) = √(d² + r₁² − 2 d r₁ cos φ)` from `g`'s axis, increasing in `|φ|`
-//! on `[0, π]`; so every point of `f`'s cylinder lies at least `d − r₁ = r₂ − δ` from it, within
-//! `δ` inside `g`'s wall. `f`'s edges must be lines along the axis (rulings) and circles on
-//! `f`'s cylinder (cross sections), and each end and the middle of each edge must lie within
-//! `r₂ + t` of `g`'s axis, `t` the intersection tolerance, read as every contact site reads a
-//! distance ([`within_contact_tol`]). Those points lie in the window `|φ| ≤ α`,
-//! `cos α = (d² + r₁² − (r₂ + t)²) / (2 d r₁)`, and `α` must be under `π / 4`: an arc whose
-//! ends and middle lie in such a window lies in it (one that left it through `φ = π` would turn
-//! more than `2π − 2α`, and its middle would lie more than `π − 2α > α` from the window's
-//! middle), and so does a ruling, and so does the face they bound (its rims are its edges).
-//! Over the face, then, `r₂ − δ ≤ ρ ≤ r₂ + t`: within `max(δ, t)` of `g`'s wall, both sides
-//! proved. The face's rulings must lie on `g`'s wall (the crossing lines) and its heights
-//! within `g`'s, so `g` is the wall the strip lies along, not one beyond its ends.
+//! and the other wall is proved within twice the intersection tolerance over the whole strip,
+//! from the definitions, not from samples. Let face `f` lie on the cylinder of radius `r₁` about
+//! an axis, and the other operand's face `g` on a cylinder of radius `r₂` about a parallel axis
+//! at distance `d`. A point of `f`'s cylinder at angle `φ` from the direction towards `g`'s
+//! axis lies at distance `ρ(φ) = √(d² + r₁² − 2 d r₁ cos φ)` from `g`'s axis, increasing in
+//! `|φ|` on `[0, π]`; so every point of `f`'s cylinder lies at least `d − r₁ = r₂ − δ` from it,
+//! within `δ` inside `g`'s wall. `f`'s edges must be lines along the axis (rulings) and circles
+//! on `f`'s cylinder (cross sections), evaluated at the edge curves' own endpoints and midpoints
+//! (a shared seam vertex may sit off `f`'s cylinder within its vertex tolerance), and each curve
+//! endpoint and midpoint must lie within `r₂ + t` of `g`'s axis, `t` the intersection tolerance,
+//! read as every contact site reads a distance ([`within_contact_tol`]). Those points lie in the
+//! window `|φ| ≤ α`, `cos α = (d² + r₁² − (r₂ + t)²) / (2 d r₁)`, and `α` must be under `π / 4`:
+//! an arc whose ends and middle lie in such a window lies in it (one that left it through
+//! `φ = π` would turn more than `2π − 2α`, and its middle would lie more than `π − 2α > α` from
+//! the window's middle), and so does a ruling, and so does the face they bound (its rims are
+//! its edges). Over the face, then, `r₂ − δ ≤ ρ ≤ r₂ + t`: within `max(δ, t)` of `g`'s wall,
+//! both sides proved. Every cross-section arc's midpoint must lie strictly inside `g`'s cylinder
+//! (`ρ < r₂`), excluding an outside sliver between a crossing line and a nearby seam edge; at
+//! least one ruling must lie on `g`'s wall (a crossing line); and `f`'s heights must lie within
+//! `g`'s, so `g` is the wall the strip lies along, not one beyond its ends.
 //!
 //! **The class.** The strip lies within the tolerance of `g`'s wall on the side of `g`'s axis,
 //! so it takes the class of the point `w` a hundred intersection tolerances (and under half
@@ -70,6 +77,13 @@
 //! two cross in 2e-5 above, bounds two such bands that share one circle and do not bulge past
 //! each other. The witness lies off the middle of `f`'s arc on the bisector, on the side away
 //! from `g`'s arc.
+//!
+//! A torus's own seam circle, its outer equator, splits a band there into two faces ([`bands`]).
+//! Two faces of one torus or sphere that share a circle are together such a band where the
+//! circle lies between the band's two along the chord and each face holds the middle of the arc
+//! over its own two circles: the two arcs then make up the arc over the chord, and the bound
+//! above is of all of it. Each face's witness lies off the middle of its own arc, along the
+//! chord's normal, so the two are classified alike.
 //!
 //! **A plane crossing a plane at a small angle** ([`plane_strip_witness`], #32349). A plane
 //! face that crosses a plane face of the other operand along a line, and on one side of the
@@ -114,8 +128,9 @@
 //! Deviations: not upstream. Two parallel or skew cylinders only from outside each other (two
 //! bosses, two holes or a boss and a hole crossing by a hair, not one cylinder inside another);
 //! coaxial bands only between cones, cylinders, planes square to the axis, spheres centred on it
-//! and tori about it, and only bands all round, each one face (not one a plane cuts through, nor
-//! one split by another circle); two planes only where every edge of the strip is a line.
+//! and tori about it, and only bands all round (not one a plane cuts through), each one face or,
+//! on a sphere or a torus, two that share a circle; two planes only where every edge of the strip
+//! is a line.
 //!
 //! **Two skew cylinders crossing by a hair** ([`crossed_cylinder_lens_witness`], #34616). Two
 //! cylinders with non-parallel unit axes `A₁`, `A₂` (`|A₁ × A₂| > PARALLEL`), radii `r₁`, `r₂`,
@@ -140,7 +155,7 @@ use crate::math::{det, Point3, Vec3};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1 as bp1;
 use crate::topology::face::{self, p4 as face4};
-use crate::topology::{edge, vertex, Brep, FaceId, VertexId};
+use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
 
 const OP_CROSSED_CYLINDER: &str = "boolean::wall_strips::crossed_cylinder_lens_witness";
 
@@ -172,16 +187,30 @@ impl Cylinder {
     }
 }
 
-/// What the edges of a face on a cylinder are: the ends and middles of all of them, and the
-/// ends of its rulings.
+/// What the edges of a face on a cylinder are: the curve endpoints and middles of all of them,
+/// the endpoint pairs of its rulings, and the curve midpoints of its cross-section arcs.
 struct Boundary {
     points: Vec<Point3>,
-    rulings: Vec<Point3>,
+    rulings: Vec<[Point3; 2]>,
+    arc_middles: Vec<Point3>,
+}
+
+/// Whether `b` has at least one non-infinite solid region. An open sheet (such as a cylinder
+/// wall used to split a solid) has none, so "the material just inside the other wall" does not
+/// exist on `opposite` (PR #35423).
+fn has_solid_region(b: &Brep) -> Result<bool> {
+    let infinite = b.infinite_region();
+    for r in bp1::regions(b, None)? {
+        if Some(r) != infinite && b.region(r)?.is_void() == 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Where face `f` of `source` is a strip of a wall of `opposite` (the module's proof): the
 /// point whose class it takes, a hundred intersection tolerances inside that wall from the
-/// strip's middle; `None` where it is not proved to be one.
+/// strip's middle; `None` where it is not proved to be one or `opposite` is not a solid.
 ///
 /// # Errors
 ///
@@ -192,6 +221,9 @@ pub(crate) fn strip_witness(
     f: FaceId,
     opposite: &Brep,
 ) -> Result<Option<Point3>> {
+    if !has_solid_region(opposite)? {
+        return Ok(None);
+    }
     if let Some(witness) = band_witness(k, source, f, opposite)? {
         return Ok(Some(witness));
     }
@@ -208,6 +240,7 @@ pub(crate) fn strip_witness(
     // evaluation); the band is read exactly below
     let mut walls = Vec::new();
     for g in bp1::faces(opposite, None)? {
+        k.check_cancelled("boolean::wall_strips::strip_witness")?;
         let Some(wall) = cylinder(opposite, g)? else {
             continue;
         };
@@ -216,7 +249,7 @@ pub(crate) fn strip_witness(
         }
         let distance = wall.off_axis(own.origin);
         let overlap = own.radius + wall.radius - distance;
-        if distance > 0.0 && overlap > 0.0 && overlap <= 2.0 * reach {
+        if distance > 0.0 && overlap > 0.0 && overlap <= 3.0 * reach {
             walls.push((g, wall, distance, overlap));
         }
     }
@@ -233,7 +266,14 @@ pub(crate) fn strip_witness(
             .fold(own.origin.max_dimension(), |m, p| m.max(p.max_dimension()))
             .max(wall.origin.max_dimension())
             + own.radius.max(wall.radius);
-        if within_contact_tol(overlap, contact, size) || !within_contact_tol(overlap, reach, size) {
+        // Past the contact tolerance and up to twice the intersection tolerance, as `band_witness`
+        // reads a crossing band: the radial sector at a crossing line steps off to the sum of the
+        // two edges' tolerances (`reach`), so an overlap at or just past `reach` (including a
+        // nominal `reach` overlap nudged past it by coordinate rounding before the temporary origin
+        // shift) still leaves the two walls within or barely past the step-off threshold.
+        if within_contact_tol(overlap, contact, size)
+            || !within_contact_tol(overlap, 2.0 * reach, size)
+        {
             continue;
         }
         // the window the edges' points must lie in is under a quarter turn
@@ -250,7 +290,18 @@ pub(crate) fn strip_witness(
         };
         let on_wall =
             |p: &Point3| within_contact_tol((wall.off_axis(*p) - wall.radius).abs(), reach, size);
-        if !boundary.points.iter().all(inside) || !boundary.rulings.iter().all(on_wall) {
+        // Each cross-section arc of a strip inside `wall` connects points with |φ| ≤ φ_cross and
+        // distinct angles, so its midpoint has |φ_mid| < φ_cross and lies strictly inside `wall`
+        // (ρ < wall.radius), whereas an outside sliver between a crossing line and a nearby edge
+        // has its arc midpoint outside `wall` (ρ > wall.radius).
+        let strictly_inside = |p: &Point3| wall.off_axis(*p) < wall.radius;
+        if !boundary.points.iter().all(inside)
+            || !boundary.arc_middles.iter().all(strictly_inside)
+            || !boundary
+                .rulings
+                .iter()
+                .any(|[a, b]| on_wall(a) && on_wall(b))
+        {
             continue;
         }
         let Some((low, high)) = vertex_heights(opposite, g, &wall)? else {
@@ -640,6 +691,15 @@ struct Ring {
     radius: f64,
     height: f64,
     point: Point3,
+    /// An edge of the circle.
+    edge: EdgeId,
+}
+
+/// The part of a surface of revolution between two circles about its axis: the circles, and
+/// each face it is made of with its own two, in order from the first circle to the second.
+struct Band {
+    ends: [Ring; 2],
+    faces: Vec<(FaceId, [Ring; 2])>,
 }
 
 /// A surface of revolution's meridian, its section in a half plane through the axis, with `x`
@@ -690,6 +750,35 @@ impl Meridian {
         // half² / (ρ + √(ρ² − half²)), the sagitta (a NaN one is none)
         let sagitta = half * half / (radius + (radius * radius - half * half).sqrt());
         (sagitta.is_finite() && side.abs() > 0.5 * radius).then(|| sagitta.copysign(side))
+    }
+
+    /// The middle of the meridian's arc between the circles `ends`, on their chord's bisector;
+    /// `None` where [`Self::offset`] gives none.
+    fn arc_middle(&self, [from, to]: &[Ring; 2]) -> Option<(f64, f64)> {
+        let (a, b) = ((from.radius, from.height), (to.radius, to.height));
+        let chord = det::hypot(b.0 - a.0, b.1 - a.1);
+        let normal = (-(b.1 - a.1) / chord, (b.0 - a.0) / chord);
+        let off = self.offset(a, b, normal)?;
+        let x = 0.5 * (a.0 + b.0) + off * normal.0;
+        let z = 0.5 * (a.1 + b.1) + off * normal.1;
+        (x.is_finite() && z.is_finite()).then_some((x, z))
+    }
+
+    /// Whether both are one circle, to the rounding of two copies of one definition.
+    fn same_circle(&self, other: &Self) -> bool {
+        let (
+            Self::Circle {
+                centre: (x, z),
+                radius: r,
+                ..
+            },
+            Self::Circle { centre, radius, .. },
+        ) = (*self, *other)
+        else {
+            return false;
+        };
+        det::hypot(x - centre.0, z - centre.1).max((r - radius).abs())
+            <= PARALLEL * (1.0 + r + x.abs())
     }
 }
 
@@ -803,75 +892,154 @@ fn band_witness(k: &Kernel, source: &Brep, f: FaceId, opposite: &Brep) -> Result
         if matches!((own, other), (Meridian::Line { .. }, Meridian::Line { .. })) {
             continue;
         }
-        let Some([low, high]) = rings(k, source, f, origin, axis)? else {
-            continue;
-        };
-        let Some(others) = rings(k, opposite, g, origin, axis)? else {
-            continue;
-        };
-        let (a, b) = ((low.radius, low.height), (high.radius, high.height));
-        let chord = det::hypot(b.0 - a.0, b.1 - a.1);
-        if chord.is_nan() || chord <= 0.0 {
+        let about = (origin, axis);
+        let ours = bands(k, source, f, about, &own)?;
+        if ours.is_empty() {
             continue;
         }
-        let normal = (-(b.1 - a.1) / chord, (b.0 - a.0) / chord);
-        let (Some(mine), Some(theirs)) = (own.offset(a, b, normal), other.offset(a, b, normal))
-        else {
-            continue;
-        };
-        let apart = (mine - theirs).abs();
-        if apart.is_nan() || apart <= 0.0 || apart > 2.0 * reach {
-            continue;
-        }
-        // the same circles, each on both surfaces: closer than the bands are apart between
-        // them, or they are the rims of two faces that end beside each other
-        let same = |a: &Ring, b: &Ring| {
-            det::hypot(a.radius - b.radius, a.height - b.height) <= 0.5 * apart
-        };
-        let on_both = |r: &Ring| {
-            own.distance(r.radius, r.height) <= 0.5 * apart
-                && other.distance(r.radius, r.height) <= 0.5 * apart
-        };
-        let matched = (same(&low, &others[0]) && same(&high, &others[1]))
-            || (same(&low, &others[1]) && same(&high, &others[0]));
-        if !(matched && on_both(&low) && on_both(&high)) {
-            continue;
-        }
-        let out = low.point - origin;
-        let out = (out - out.dot(axis) * axis) / low.radius;
-        let middle = (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1));
-        let at = |off: f64| {
-            origin + (middle.0 + off * normal.0) * out + (middle.1 + off * normal.1) * axis
-        };
-        // a torus's face between two of its circles is either arc of the tube: each must be
-        // the one over the chord, through the arc's middle
-        let short = |m: &Meridian, off: f64, b: &Brep, face: FaceId| -> Result<bool> {
-            match m {
-                Meridian::Circle { torus: true, .. } => {
-                    points_in_face(k, b, face, &[at(off)], contact)
+        let others = bands(k, opposite, g, about, &other)?;
+        for (mine, theirs) in ours.iter().flat_map(|m| others.iter().map(move |t| (m, t))) {
+            // off which side of the band's chord the other band lies
+            let Some((normal, side)) = apart(mine, &own, theirs, &other, reach) else {
+                continue;
+            };
+            let Some((_, rings)) = mine.faces.iter().find(|(face, _)| *face == f) else {
+                continue;
+            };
+            let [ring, _] = rings;
+            let out = ring.point - origin;
+            let out = (out - out.dot(axis) * axis) / ring.radius;
+            let at = |(x, z): (f64, f64)| origin + x * out + z * axis;
+            // a torus's face between two of its circles is either arc of the tube: each must be
+            // the one over the chord, through the arc's middle
+            let short = |m: &Meridian, b: &Brep, band: &Band| -> Result<bool> {
+                if !matches!(m, Meridian::Circle { torus: true, .. }) {
+                    return Ok(true);
                 }
-                _ => Ok(true),
+                for (face, rings) in &band.faces {
+                    let Some(middle) = m.arc_middle(rings) else {
+                        return Ok(false);
+                    };
+                    if !points_in_face(k, b, *face, &[at(middle)], contact)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            };
+            if !short(&own, source, mine)? || !short(&other, opposite, theirs)? {
+                continue;
             }
-        };
-        if !short(&own, mine, source, f)? || !short(&other, theirs, opposite, g)? {
-            continue;
+            let smallest = [own, other]
+                .iter()
+                .filter_map(|m| match m {
+                    Meridian::Circle { radius, .. } => Some(*radius),
+                    Meridian::Line { .. } => None,
+                })
+                .fold(f64::INFINITY, f64::min);
+            let step = (WITNESS_STEP * reach).min(0.5 * smallest).copysign(side);
+            let Some(middle) = own.arc_middle(rings) else {
+                continue;
+            };
+            let witness = (middle.0 + step * normal.0, middle.1 + step * normal.1);
+            // a band nearer the axis than the step has no witness on its own side of the axis
+            if witness.0 <= 0.0 {
+                continue;
+            }
+            return Ok(Some(at(witness)));
         }
-        let smallest = [own, other]
-            .iter()
-            .filter_map(|m| match m {
-                Meridian::Circle { radius, .. } => Some(*radius),
-                Meridian::Line { .. } => None,
-            })
-            .fold(f64::INFINITY, f64::min);
-        let step = (WITNESS_STEP * reach).min(0.5 * smallest);
-        let off = mine + step.copysign(mine - theirs);
-        // a band nearer the axis than the step has no witness on its own side of the axis
-        if middle.0 + off * normal.0 <= 0.0 {
-            continue;
-        }
-        return Ok(Some(at(off)));
     }
     Ok(None)
+}
+
+/// Where `mine`, on the meridian `own`, and `theirs`, on `other`, are the two bands between one
+/// pair of circles (the module's proof): the unit normal of the circles' chord in the half
+/// plane, and how far `mine`'s arc lies off `theirs` along it at the chord's middle, signed;
+/// `None` where they are not proved to be.
+fn apart(
+    mine: &Band,
+    own: &Meridian,
+    theirs: &Band,
+    other: &Meridian,
+    reach: f64,
+) -> Option<((f64, f64), f64)> {
+    let ([low, high], [first, last]) = (mine.ends, theirs.ends);
+    let (a, b) = ((low.radius, low.height), (high.radius, high.height));
+    let chord = det::hypot(b.0 - a.0, b.1 - a.1);
+    if chord.is_nan() || chord <= 0.0 {
+        return None;
+    }
+    let normal = (-(b.1 - a.1) / chord, (b.0 - a.0) / chord);
+    let side = own.offset(a, b, normal)? - other.offset(a, b, normal)?;
+    let apart = side.abs();
+    if apart.is_nan() || apart <= 0.0 || apart > 2.0 * reach {
+        return None;
+    }
+    // the same circles, each on both surfaces: closer than the bands are apart between
+    // them, or they are the rims of two faces that end beside each other
+    let same =
+        |a: &Ring, b: &Ring| det::hypot(a.radius - b.radius, a.height - b.height) <= 0.5 * apart;
+    let on_both = |r: &Ring| {
+        own.distance(r.radius, r.height) <= 0.5 * apart
+            && other.distance(r.radius, r.height) <= 0.5 * apart
+    };
+    let matched =
+        (same(&low, &first) && same(&high, &last)) || (same(&low, &last) && same(&high, &first));
+    // a circle that parts a band in two faces lies between its ends
+    let between = |band: &Band| {
+        band.faces.iter().flat_map(|(_, rings)| rings).all(|r| {
+            let along = (r.radius - a.0) * normal.1 - (r.height - a.1) * normal.0;
+            (-0.5 * apart..=chord + 0.5 * apart).contains(&along)
+        })
+    };
+    (matched && on_both(&low) && on_both(&high) && between(mine) && between(theirs))
+        .then_some((normal, side))
+}
+
+/// The bands of `b` about `about` (an origin and a unit axis) that face `f`, on the meridian
+/// `own`, is or is part of: `f` alone, and `f` with the face on the same sphere or torus over
+/// either of its two circles, as a torus's own seam circle parts a band. None where `f` is not
+/// the whole of its surface between two such circles.
+///
+/// # Errors
+///
+/// Those of the queries of the faces, edges, vertices and curves.
+fn bands(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    about: (Point3, Vec3),
+    own: &Meridian,
+) -> Result<Vec<Band>> {
+    let reach = xsect_tol_3d(k, SmallTopoType::NormalSize);
+    let Some(ends) = rings(k, b, f, about.0, about.1)? else {
+        return Ok(Vec::new());
+    };
+    let mut bands = vec![Band {
+        ends,
+        faces: vec![(f, ends)],
+    }];
+    if matches!(own, Meridian::Line { .. }) {
+        return Ok(bands);
+    }
+    let [low, high] = ends;
+    for (shared, end) in [(low, high), (high, low)] {
+        for g in edge::faces(b, shared.edge, None)? {
+            let on_own = meridian(b, g, Some(about), reach)?;
+            if g == f || !on_own.is_some_and(|(_, _, m)| m.same_circle(own)) {
+                continue;
+            }
+            let Some([p, q]) = rings(k, b, g, about.0, about.1)? else {
+                continue;
+            };
+            let off = |r: &Ring| det::hypot(r.radius - shared.radius, r.height - shared.height);
+            let far = if off(&p) <= off(&q) { q } else { p };
+            bands.push(Band {
+                ends: [end, far],
+                faces: vec![(f, [end, shared]), (g, [shared, far])],
+            });
+        }
+    }
+    Ok(bands)
 }
 
 /// The two circles about `axis` through `centre` that bound face `f`, the lower first, where
@@ -918,6 +1086,7 @@ fn rings(k: &Kernel, b: &Brep, f: FaceId, centre: Point3, axis: Vec3) -> Result<
                     radius,
                     height,
                     point,
+                    edge: e,
                 },
                 vec![s, z],
             )),
@@ -966,52 +1135,63 @@ fn cylinder(b: &Brep, f: FaceId) -> Result<Option<Cylinder>> {
     }))
 }
 
-/// The ends and middles of face `f`'s edges and the ends of its rulings, where every edge is
-/// a ruling of `own` (a line along its axis) or a cross section of it (a circle on it), and
-/// there is a ruling; `None` otherwise.
+/// The curve endpoints and middles of face `f`'s edges, the endpoint pairs of its rulings, and
+/// the midpoints of its cross-section arcs, where every edge is a ruling of `own` (a line along
+/// its axis) or a cross section of it (a circle on it), and there is at least one ruling and one
+/// cross-section arc; `None` otherwise.
+///
+/// The edge curves' own endpoints are evaluated rather than the vertex points, because an
+/// imprinted vertex shared with a neighbouring cylinder's seam can stand off `own`'s surface
+/// within its vertex tolerance even though the edge curve lies exactly on `own`.
 ///
 /// # Errors
 ///
-/// Those of the queries of the face's edges, their vertices and curves.
+/// Those of the queries of the face's edges and curves.
 fn boundary(k: &Kernel, b: &Brep, f: FaceId, own: &Cylinder) -> Result<Option<Boundary>> {
     let mut out = Boundary {
         points: Vec::new(),
         rulings: Vec::new(),
+        arc_middles: Vec::new(),
     };
+    let contact = contact_tol_3d(k);
     for e in face4::edges(b, f, None, false, None)? {
-        let (Some(s), Some(z)) = edge::start_end_vertices(b, e)? else {
-            return Ok(None);
-        };
-        let (s, z) = (b.vertex(s)?.point, b.vertex(z)?.point);
+        k.check_cancelled("boolean::wall_strips::boundary")?;
         let data = b.edge(e)?;
         let Some(curve) = data.curve.as_ref() else {
             return Ok(None);
         };
+        let c0 = curve.evaluate_point(k, data.interval.min())?;
+        let c1 = curve.evaluate_point(k, data.interval.max())?;
         let middle = curve.evaluate_point(k, data.interval.evaluate(0.5))?;
+        let on_tol = (PARALLEL * own.radius).max(contact.min(data.tolerance));
+        let on = |p: Point3| (own.off_axis(p) - own.radius).abs() <= on_tol;
         match curve.kind() {
             CurveKind::Line(_) => {
-                let along = z - s;
+                let along = c1 - c0;
                 let length = along.length();
                 if length.is_nan()
                     || length <= 0.0
                     || along.cross(own.axis).length() > PARALLEL * length
+                    || !(on(c0) && on(c1))
                 {
                     return Ok(None);
                 }
-                out.rulings.extend([s, z]);
+                out.rulings.push([c0, c1]);
             }
             CurveKind::Ellipse(ellipse) if ellipse.is_circle() => {
                 // a circle on the cylinder is a cross section of it
-                let on = |p: Point3| (own.off_axis(p) - own.radius).abs() <= PARALLEL * own.radius;
-                if !(on(s) && on(z) && on(middle)) {
+                if ellipse.position().z_axis().cross(own.axis).length() > PARALLEL
+                    || !(on(c0) && on(c1) && on(middle))
+                {
                     return Ok(None);
                 }
+                out.arc_middles.push(middle);
             }
             _ => return Ok(None),
         }
-        out.points.extend([s, z, middle]);
+        out.points.extend([c0, c1, middle]);
     }
-    Ok((!out.rulings.is_empty()).then_some(out))
+    Ok((!out.rulings.is_empty() && !out.arc_middles.is_empty()).then_some(out))
 }
 
 /// The lowest and highest heights along `wall`'s axis of face `g`'s vertices; `None` for a
@@ -1035,9 +1215,15 @@ fn vertex_heights(b: &Brep, g: FaceId, wall: &Cylinder) -> Result<Option<(f64, f
 
 #[cfg(test)]
 mod tests {
+    use std::f64::consts::PI;
+
     use super::*;
-    use crate::boolean::api_brep::boolean;
+    use crate::boolean::api_brep::{
+        boolean, boolean_difference, boolean_intersection, boolean_union,
+    };
     use crate::geom::a_object::BooleanOperation;
+    use crate::geom::axis2_placement::Axis2Placement;
+    use crate::primitive::api_primitives as api;
     use crate::primitive::api_primitives::create_cylinder;
     use crate::topology::brep::mirror::transform_matrix;
     use crate::topology::brep::p2::is_manifold_solid;
@@ -1087,6 +1273,118 @@ mod tests {
             assert!(check_brep(&mut k, &mut res, CheckLevel::Level2)
                 .unwrap()
                 .is_valid());
+        }
+    }
+
+    #[test]
+    fn wall_strip_holes_at_2e_5_overlap_succeed_far_from_origin() {
+        let make_cyl = |k: &mut Kernel, base: Point3, rad: f64, ht: f64, rot: f64| {
+            let mut c = create_cylinder(k, Point3::new(0.0, 0.0, 0.0), rad, ht).unwrap();
+            let (c_ang, s_ang) = (det::cos(rot), det::sin(rot));
+            let place = Axis2Placement::new(
+                base,
+                Vec3::new(c_ang, s_ang, 0.0),
+                Vec3::new(-s_ang, c_ang, 0.0),
+            );
+            crate::topology::brep::p5::transform(k, &mut c, &place, None, false).unwrap();
+            c
+        };
+
+        // 1. lin10k_seam0 (c+b)+s — previously failed with 4x Bad Gap (1.9999999e-5) + non-manifold
+        for rot in [0.0, 0.6131] {
+            for corner in [
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(10_000.0, -20_000.0, 5_000.0),
+                Point3::new(100_000.0, -200_000.0, 50_000.0),
+            ] {
+                let mut k = Kernel::default();
+                let mut body = api::create_box(&mut k, corner, 120.0, 40.0, 10.0).unwrap();
+                let base0 = Vec3::new(44.00004, 20.0, 0.0);
+                let step = Vec3::new(7.99998, 0.0, 0.0);
+                for i in 0u32..5 {
+                    let pos = if i == 1 {
+                        corner + base0 + step
+                    } else {
+                        corner + base0 + f64::from(i) * step
+                    };
+                    let h = make_cyl(&mut k, pos, 4.0, 10.0, rot);
+                    body = boolean_difference(&mut k, body, h).unwrap();
+                    let check = check_brep(&mut k, &mut body, CheckLevel::Level2).unwrap();
+                    assert!(
+                        check.is_valid(),
+                        "lin rot={rot} corner={corner:?} i={i}: {:?}",
+                        check.lines()
+                    );
+                    assert!(
+                        crate::topology::brep::is_outward_touching_solids(&mut k, &mut body)
+                            .unwrap(),
+                        "lin rot={rot} corner={corner:?} i={i}: not manifold"
+                    );
+                }
+            }
+        }
+
+        // 2. circ 0, 1k, 100k with both seam=0 and seam=0.6131 (all 6 holes)
+        for rot in [0.0, 0.6131] {
+            for center in [
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1_000.0, -2_000.0, 500.0),
+                Point3::new(100_000.0, -200_000.0, 50_000.0),
+            ] {
+                let mut k = Kernel::default();
+                let mut body = make_cyl(&mut k, center, 0.4, 0.1, rot);
+                for i in 0u32..6 {
+                    let ang = f64::from(i) * PI / 3.0;
+                    let p = Point3::new(
+                        center.x + 0.09998 * det::cos(ang),
+                        center.y + 0.09998 * det::sin(ang),
+                        center.z,
+                    );
+                    let hole = make_cyl(&mut k, p, 0.05, 0.1, rot);
+                    body = boolean_difference(&mut k, body, hole).unwrap();
+                    let check = check_brep(&mut k, &mut body, CheckLevel::Level2).unwrap();
+                    assert!(
+                        check.is_valid(),
+                        "circ rot={rot} center={center:?} i={i}: {:?}",
+                        check.lines()
+                    );
+                    assert!(
+                        crate::topology::brep::is_outward_touching_solids(&mut k, &mut body)
+                            .unwrap(),
+                        "circ rot={rot} center={center:?} i={i}: not manifold"
+                    );
+                }
+            }
+        }
+
+        // 3. Direct cylinder-cylinder union, difference, intersection at 2e-5 and 3e-5 overlap
+        for delta in [2.0e-5, 3.0e-5] {
+            for rot in [0.0, 0.6131] {
+                let base = Point3::new(100_000.0, -200_000.0, 50_000.0);
+                let step = Vec3::new(8.0 - delta, 0.0, 0.0);
+                for op in ["union", "diff", "inter"] {
+                    let mut k = Kernel::default();
+                    let a = make_cyl(&mut k, base, 4.0, 10.0, rot);
+                    let b = make_cyl(&mut k, base + step, 4.0, 10.0, rot);
+                    let mut out = match op {
+                        "union" => boolean_union(&mut k, a, b),
+                        "diff" => boolean_difference(&mut k, a, b),
+                        _ => boolean_intersection(&mut k, a, b),
+                    }
+                    .unwrap();
+                    let check = check_brep(&mut k, &mut out, CheckLevel::Level2).unwrap();
+                    assert!(
+                        check.is_valid(),
+                        "direct {op} delta={delta:e} rot={rot}: {:?}",
+                        check.lines()
+                    );
+                    assert!(
+                        crate::topology::brep::is_outward_touching_solids(&mut k, &mut out)
+                            .unwrap(),
+                        "direct {op} delta={delta:e} rot={rot}: not manifold"
+                    );
+                }
+            }
         }
     }
 }

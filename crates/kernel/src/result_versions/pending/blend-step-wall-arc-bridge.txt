@@ -1,0 +1,1 @@
+blend: the fillet run-out fill moves faces with Offset Face, which now bridges a wall's offset that ends on a step wall by its arc in the step wall's plane where it was refused (#35746)

@@ -1,0 +1,1 @@
+blend: two rounds that use up the flat face between them are both built where a line splits that face, or refused with a message where they can't be, no longer one round over the face with the other round left out

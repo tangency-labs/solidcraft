@@ -2751,6 +2751,12 @@ fn bspline_part(k: &Kernel, curve: &Curve) -> Result<Option<BSplineCurve>> {
 /// tolerance from `split_pnt` (unless `for_tesselation` re-projects the split point and
 /// finds it). `orient` says which half the original edge use keeps.
 ///
+/// `moved_ends` is how far the split moved the edge's own start and end along its curve's
+/// parameter (not upstream): the trim of a rational 3D curve ends at a knot that lies within a
+/// pole of the end asked for (`BSplineCurve::trim`), at the edge's far ends as at the split. The
+/// UV trim curve has no such knot, so its far ends are moved with the edge's, by
+/// reparameterisation, and the halves keep the intervals of their edges.
+///
 /// # Errors
 ///
 /// `SM_ERR_NULL_POINTER` for an edge use without face or a face without surface
@@ -2768,6 +2774,7 @@ pub fn make_vertex_split_uv_trim_curve(
     scaled_zero: f64,
     orient: OrientType,
     for_tesselation: bool,
+    moved_ends: [f64; 2],
 ) -> Result<()> {
     let Some(uv_trim_curve) = eu1::uv_trim_curve_pointer(b, eu_orig)?.cloned() else {
         return Ok(());
@@ -2873,11 +2880,12 @@ pub fn make_vertex_split_uv_trim_curve(
     //    sIvl1,   sIvl2   = UVTrimCurve [start,SplitParamUV], [SplitParamUV, end]
     //    sIvl13D, sIvl23D = 3DCurve     [start,SplitParam],   [SplitParam,   end]
     let mut ivl2 = ivl1;
+    let [start_moved, end_moved] = moved_ends;
     // (the SetMinMax statuses are not checked upstream)
     ivl1.set_min_max(ivl1.min(), edge_split_parameter_uv)?;
-    let ivl1_3d = Extent1d::from_min_max(ivl1.min(), edge_split_parameter);
+    let ivl1_3d = Extent1d::from_min_max(ivl1.min() + start_moved, edge_split_parameter);
     ivl2.set_min_max(edge_split_parameter_uv, ivl2.max())?;
-    let ivl2_3d = Extent1d::from_min_max(edge_split_parameter, ivl2.max());
+    let ivl2_3d = Extent1d::from_min_max(edge_split_parameter, ivl2.max() + end_moved);
 
     // trim and bind UVTrimCurves to Edgeuses (the attached curve is edited in place)
     {

@@ -966,6 +966,33 @@ fn a_closed_patch_started_elsewhere_is_the_same_surface_a_period_on() {
     assert!(reseam::reseamed(&half_cylinder(), 0, 1.0).is_none());
 }
 
+/// A closed patch whose two ends a file writes a rounding apart, which the evaluator takes as
+/// closed, is started elsewhere too, its ends their mean; ends farther apart than that are no
+/// seam (#38249).
+#[test]
+fn a_patch_whose_ends_are_a_rounding_apart_is_started_elsewhere() {
+    let apart = |gap: f64| {
+        let mut s = whole_cylinder();
+        let BSurface::RationalSpline { homogeneous, .. } = &mut s else { panic!("a rational cylinder") };
+        for p in homogeneous.last_mut().unwrap() {
+            p[1] += gap;
+        }
+        s
+    };
+    let s = apart(1e-14);
+    assert!(SurfaceEval::new(&s).unwrap().domain().period[0].is_some());
+    let moved = reseam::reseamed(&s, 0, 1.5).expect("started elsewhere");
+    let (old, new) = (SurfaceEval::new(&whole_cylinder()).unwrap(), SurfaceEval::new(&moved).unwrap());
+    assert!(new.domain().period[0].is_some());
+    for i in 0..=40 {
+        let u = 1.5 + 4.0 * f64::from(i) / 40.0;
+        let back = if u > 4.0 { u - 4.0 } else { u };
+        let (p, q) = (new.point([u, 0.3]).unwrap(), old.point([back, 0.3]).unwrap());
+        assert!(crate::vec::Vec3Geom::len(p - q) < 1e-12, "{u}: {p:?} against {q:?}");
+    }
+    assert!(reseam::reseamed(&apart(1e-3), 0, 1.5).is_none());
+}
+
 /// A start a rounding off an interior knot is that knot: no second knot is raised beside it.
 #[test]
 fn a_patch_started_a_rounding_off_a_knot_starts_on_it() {

@@ -480,6 +480,15 @@ fn patched_settings(s: &Session, name: &str, set: &Value, cmd: &str) -> Result<R
     Ok(setup)
 }
 
+/// Commands that take something out of a saved setup refuse a name that is not one, instead of
+/// saving an empty setup under it: a typo would otherwise leave a stray setup behind.
+fn require_saved_setup(s: &Session, name: &str, cmd: &str) -> Result<()> {
+    if s.doc.render.setups.contains_key(name) {
+        return Ok(());
+    }
+    Err(bad(cmd, format!("there is no render setup named `{name}`")))
+}
+
 fn backends(s: &mut Session, params: &Value) -> Result<Value> {
     if !params.as_object().is_some_and(|p| p.is_empty()) {
         return Err(bad("render.backends", "expected an empty parameter object"));

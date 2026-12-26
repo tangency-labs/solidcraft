@@ -1866,6 +1866,81 @@ fn a_corner_round_whose_rail_meets_the_top_next_to_w_builds_where_the_rounds_mee
     }
 }
 
+/// #33644: from 1.5e-3 to 2e-2 past r4 = 25 - sqrt 205 the round was refused (status 1001),
+/// though it built 1e-3 and 5e-2 past it. The side's lobe above the rail's end
+/// R = (-36, -65 - r4, 5) is 5 - sqrt(25 - (23 - rho)^2) high, rho = sqrt(18^2 + (y + 90)^2):
+/// 8.7e-8 at 1.5e-3, 1.5e-5 at 2e-2 and 9.7e-5 at 5e-2. The lobe's edge is fitted to 4.6e-5, so
+/// R counted as on that edge, not in the side, and the end was made at W instead of R. A gap
+/// that long closes only up to 1e-3 (100 of the body's tolerances).
+///
+/// Now each size builds valid, and adds the round's section r4^2 (1 - pi / 4) along the arm's
+/// height 5 (the foot round is above z = 5, so the round takes nothing from it). 1e-3 and 5e-2
+/// are the neighbours that built before; 3.4e-2 and 3.5e-2 are on either side of where the lobe
+/// is as high as its edge's tolerance (4.5e-5 and 4.7e-5).
+#[test]
+fn a_corner_round_ending_just_past_w_builds_at_every_size() {
+    let mut wrong = Vec::new();
+    for past in [1e-3, 1.5e-3, 2e-3, 3e-3, 1e-2, 2e-2, 3.4e-2, 3.5e-2, 5e-2] {
+        let r4 = CORNER_ROUND_REACHES_W + past;
+        for corpus in [true, false] {
+            let b = arm_boss_foot_only();
+            let before = b.volume(1e-9).unwrap();
+            if let Err(e) = corner_round(&b, r4, corpus) {
+                wrong.push(format!("{past} past W, corpus {corpus}: {e:?}"));
+                continue;
+            }
+            let report = b.check(CheckLevel::All).unwrap();
+            if !report.is_valid() {
+                wrong.push(format!("{past} past W, corpus {corpus}: {report}"));
+            }
+            let after = b.volume(1e-9).unwrap();
+            let expected = before + 5.0 * r4 * r4 * (1.0 - PI / 4.0);
+            // (a NaN volume is not close)
+            let close = (after - expected).abs() < 1e-6;
+            if !close {
+                wrong.push(format!(
+                    "{past} past W, corpus {corpus}: volume {after}, expected {expected}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// #33644: just past W = (-36, -90 + sqrt 205, 5) the arm's top ends at W, and one edge, between
+/// the corner round and the foot round, runs from there to the rail's end R = (-36, -65 - r4, 5).
+///
+/// The round's own end leaves R along the side and passes W at sqrt(r4^2 + d^2) - r4 (d from W to
+/// R): 1.2e-6 at 5e-3, 1.9e-5 at 2e-2 and 5.4e-5 at 3.4e-2, nearer the top's line from W to R
+/// than that edge's tolerance. So the top has no edge there. Three faces meet at W (the top and
+/// the two rounds) and three at R (the side and the two rounds), so three edges meet at each,
+/// and exactly one of them joins the two.
+#[test]
+fn a_corner_round_ending_just_past_w_meets_the_foot_round_in_one_edge() {
+    for past in [5e-3, 2e-2, 3.4e-2] {
+        let r4 = CORNER_ROUND_REACHES_W + past;
+        let b = arm_boss_foot_only();
+        corner_round(&b, r4, true).unwrap_or_else(|e| panic!("{past} past W: {e:?}"));
+        let (_, brep) = common::kernel_copy(&b);
+        // (the ends of the edges joined there are up to 5.4e-5 apart)
+        let edges_at = |y: f64| {
+            let p = solidcore::Vec3::new(-36.0, y, 5.0);
+            let at: Vec<_> = brep
+                .vertex_list()
+                .iter()
+                .copied()
+                .filter(|&v| brep.vertex(v).unwrap().point.distance(p) < 1e-4)
+                .collect();
+            assert_eq!(at.len(), 1, "{past} past W: vertices at y = {y}");
+            solidcore::topology::vertex::edges(&brep, at[0], None).unwrap()
+        };
+        let (at_w, at_r) = (edges_at(top_end_on_side()), edges_at(-65.0 - r4));
+        assert_eq!((at_w.len(), at_r.len()), (3, 3), "{past} past W");
+        let shared = at_w.iter().filter(|&e| at_r.contains(e)).count();
+        assert_eq!(shared, 1, "{past} past W");
+    }
+}
+
 /// A real miss next to the accepted case: [`arm_boss_foot_only`] with a hole 1 x 1 through the
 /// side round R = (-36, -80, 5), from x = -37 to -30, so the rail of the corner round r4 = 15
 /// meets z = 5 past W but off the side (in the hole), and the hole's edges on the side cross
@@ -5106,6 +5181,84 @@ fn a_boss_foot_round_wider_than_its_ledge_rolls_on_the_disc_s_rim() {
                 "r {r}, moved {moved}: volume {volume}, closed form {closed}"
             );
         }
+    }
+}
+
+/// #39329: a round at a boss's foot a little wider than the ledge, where the boss's top edge is
+/// rounded first and the foot's round reaches past what is left of the wall: it touches the top's
+/// round higher up, which leaves its other contact inside the ledge. Beside the wall alone the ball
+/// would hang past the disc's rim by a few degrees, and the round was refused.
+///
+/// With the ledge at z 0, the top's round of `t` has its middle at radius `a = b - t`, `h - t` up,
+/// and the ball of `r` its own `r` up, at `q = a + sqrt((r + t)^2 - (r - h + t)^2)` (39 of the
+/// disc's 40 for the first part). They touch at `z = h - t + t (r - h + t) / (r + t)`. Below, the
+/// part's radius is `q - sqrt(r^2 - (r - z)^2)`, above `a + sqrt(t^2 - (z - h + t)^2)`. The volume
+/// is `pi` times the integral of its square, summed here over `z` squared off at each end where
+/// the root ends, on the disc's `pi d^2 20`.
+#[test]
+fn a_boss_foot_round_that_touches_the_top_s_round_rests_on_its_ledge() {
+    // Simpson's rule on [0, 1]
+    let simpson = |f: &dyn Fn(f64) -> f64| {
+        let n = 2000;
+        let sum: f64 = (0..=n)
+            .map(|i| {
+                let weight = match i {
+                    0 | 2000 => 1.0,
+                    _ if i % 2 == 1 => 4.0,
+                    _ => 2.0,
+                };
+                weight * f(f64::from(i) / f64::from(n))
+            })
+            .sum();
+        sum / (3.0 * f64::from(n))
+    };
+    for (d, b, h, t, r) in [
+        (40.0_f64, 30.0_f64, 12.0_f64, 9.0_f64, 10.5_f64),
+        (20.0, 15.0, 6.0, 4.5, 5.25),
+        (50.0, 40.0, 14.0, 10.0, 10.5),
+    ] {
+        let a = b - t;
+        let q = a + ((r + t).powi(2) - (r - h + t).powi(2)).sqrt();
+        assert!(
+            b + r > d && q < d,
+            "the round of {r} is as the comment says"
+        );
+        let touch = h - t + t * (r - h + t) / (r + t);
+        let below = simpson(&|u| {
+            let z = touch * u * u;
+            (q - (r * r - (r - z).powi(2)).max(0.0).sqrt()).powi(2) * 2.0 * touch * u
+        });
+        let above = simpson(&|u| {
+            let z = h - (h - touch) * u * u;
+            (a + (t * t - (z - h + t).powi(2)).max(0.0).sqrt()).powi(2) * 2.0 * (h - touch) * u
+        });
+        let closed = PI * (d * d * 20.0 + below + above);
+        if r == 10.5 && d == 40.0 {
+            // what 0.70.0 built
+            assert!((closed - 134_161.263).abs() < 1e-3, "{closed}");
+        }
+        fixes();
+        let body = boolean(
+            make_cylinder([0.0, 0.0, -20.0], d, 20.0).unwrap(),
+            make_cylinder([0.0, 0.0, 0.0], b, h).unwrap(),
+            BooleanOp::Union,
+        )
+        .unwrap()
+        .unwrap();
+        // on the circle, away from the seam
+        let p = b * std::f64::consts::FRAC_1_SQRT_2;
+        for (z, size) in [(h, t), (0.0, r)] {
+            let e = edge_at(&body, [p, p, z]);
+            blend(&body, Blend::Round, &[e], &[size], &[], Corners::Filled)
+                .unwrap_or_else(|err| panic!("disc {d}, round of {size}: {err:?}"));
+        }
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "disc {d}: {report}");
+        let volume = body.volume(1e-10).unwrap();
+        assert!(
+            (volume - closed).abs() < 1e-9 * closed,
+            "disc {d}: volume {volume}, closed form {closed}"
+        );
     }
 }
 

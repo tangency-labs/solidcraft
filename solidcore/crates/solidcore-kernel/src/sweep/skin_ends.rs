@@ -25,6 +25,13 @@
 //! the skin's derivative there is `sum R[j](v) D[j]`, `R` the section's rational basis: along
 //! `direction` at every point of the section, never only at the control points.
 //!
+//! A control point of a circle's arc between the arc's ends lies off the circle, farther from
+//! its partner than the points of the arc are, so by that rule the wall leaves faster between
+//! the arcs' ends than at them: creased at the ends, and not round between two circles about
+//! one axis. Where the end section and its neighbour are each arcs of one circle, the speed is
+//! therefore measured between points of the curves (`end_speeds`), and the skin between such
+//! circles is a surface of revolution. [`EndTangent::by_control_points`] keeps the first rule.
+//!
 //! Every end condition is a field: one homogeneous derivative across the end section per
 //! control point of the compatible section (`skin_through_fields`, the one strip builder). The
 //! fields go to the interpolation of each column of control points with its end derivatives
@@ -139,6 +146,10 @@ pub struct EndTangent {
     /// (its lines along planes, its circle arcs along cones about their centres;
     /// [`SkinEnd::Drafted`]). 0 leaves along `direction` everywhere.
     pub angle: f64,
+    /// The speeds are measured between control points on circles too, as before
+    /// tangency-labs/solidcraft#38055: for a caller that keeps the shape of a loft it made then.
+    /// No effect on other sections, nor with a draft.
+    pub by_control_points: bool,
 }
 
 /// The largest draft a [`SkinEnd::Drafted`] end takes either way: 85 degrees, in radians.
@@ -245,6 +256,8 @@ pub enum SkinEnd {
         weight: f64,
         /// The derivatives across the section fixed, 1 to [`SQUARE_MOST_ORDER`].
         order: usize,
+        /// Between circles, as before #38055 ([`EndTangent::by_control_points`]).
+        by_control_points: bool,
     },
     /// Along the section's drafted extrusion: each straight piece of the section leaves along
     /// the plane through it that leans `angle` (radians) from square to the section's plane,
@@ -298,7 +311,7 @@ pub(crate) fn end_tangents_of(
     let before_last = last.and_then(|l| l.checked_sub(1));
     let one = |end: SkinEnd, at: Option<usize>, beside: Option<usize>, arriving: bool| {
         let (weight, order, angle) = match end {
-            SkinEnd::Square { weight, order } => (weight, order, 0.0),
+            SkinEnd::Square { weight, order, .. } => (weight, order, 0.0),
             SkinEnd::Drafted {
                 angle,
                 weight,
@@ -331,6 +344,13 @@ pub(crate) fn end_tangents_of(
             weight,
             order,
             angle,
+            by_control_points: matches!(
+                end,
+                SkinEnd::Square {
+                    by_control_points: true,
+                    ..
+                }
+            ),
         }))
     };
     let [start, end] = ends;
@@ -545,7 +565,7 @@ pub(crate) fn open_end_tangents(
     };
     let mut one = |end: SkinEnd, at: Option<usize>, beside: Option<usize>, arriving: bool| {
         let (weight, order, angle) = match end {
-            SkinEnd::Square { weight, order } => (weight, order, 0.0),
+            SkinEnd::Square { weight, order, .. } => (weight, order, 0.0),
             SkinEnd::Drafted {
                 angle,
                 weight,
@@ -593,6 +613,13 @@ pub(crate) fn open_end_tangents(
             weight,
             order,
             angle,
+            by_control_points: matches!(
+                end,
+                SkinEnd::Square {
+                    by_control_points: true,
+                    ..
+                }
+            ),
         }))
     };
     Ok([
@@ -1073,7 +1100,7 @@ pub(crate) fn skin_with_end_tangents(
     if start.is_none() && end.is_none() {
         return Err(bad("no end condition"));
     }
-    let leave = |e: Option<EndTangent>| -> Result<Option<(Vec3, f64, f64)>> {
+    let leave = |e: Option<EndTangent>| -> Result<Option<(Vec3, f64, f64, bool)>> {
         let Some(e) = e else { return Ok(None) };
         // (written to accept: a NaN weight or direction fails the comparison)
         if !(e.weight > 0.0 && e.weight.is_finite()) {
@@ -1093,7 +1120,7 @@ pub(crate) fn skin_with_end_tangents(
             .ok()
             .filter(|u| u.x.is_finite() && u.y.is_finite() && u.z.is_finite())
             .ok_or_else(|| bad("an end condition's direction has no length"))?;
-        Ok(Some((unit, e.weight, e.angle)))
+        Ok(Some((unit, e.weight, e.angle, e.by_control_points)))
     };
     let orders = ends.map(|e| e.map_or(0, |e| e.order));
     let (start, end) = (leave(start)?, leave(end)?);
@@ -1102,7 +1129,7 @@ pub(crate) fn skin_with_end_tangents(
     let mut riders = Vec::new();
     let mut rider_of = [None, None];
     for (slot, (e, at, toward)) in rider_of.iter_mut().zip([(start, 0, 1.0), (end, k, -1.0)]) {
-        if let Some((unit, _, angle)) = e.filter(|(_, _, a)| *a != 0.0) {
+        if let Some((unit, _, angle, _)) = e.filter(|(_, _, a, _)| *a != 0.0) {
             let section = cur.get(at).ok_or_else(|| bad("an end section"))?;
             *slot = Some(riders.len());
             riders.push(drafted_rider(section, unit, angle * toward)?);
@@ -1114,7 +1141,7 @@ pub(crate) fn skin_with_end_tangents(
     // section's point moved by it, less the point: the weight does not change across the end).
     let field = |at: usize,
                  beside: usize,
-                 (unit, weight, _): (Vec3, f64, f64),
+                 (unit, weight, _, by_control_points): (Vec3, f64, f64, bool),
                  last: bool,
                  rider: Option<usize>| {
         let section = cur.get(at).ok_or_else(|| bad("an end section"))?;
@@ -1162,9 +1189,9 @@ pub(crate) fn skin_with_end_tangents(
             }
             return Ok(out);
         }
+        let speeds = end_speeds(section, neighbour, dt, by_control_points)?;
         let mut out = Vec::new();
-        for (p, q) in section.cpts().iter().zip(neighbour.cpts()) {
-            let speed = dist_pt_pt(p.to_euclid(), q.to_euclid()) / dt;
+        for (p, speed) in section.cpts().iter().zip(speeds) {
             // (a finite weight over a tiny step, or a point near the largest coordinate, can
             // still overflow: refused, never carried into the field)
             let length = weight * speed;
@@ -1206,6 +1233,131 @@ pub(crate) fn skin_with_end_tangents(
         dir,
         &ts,
     )
+}
+
+/// The speed each control point of the end section `section` leaves at for a weight of 1:
+/// how far it is from the same control point of the compatible `neighbour`, over the step `dt`
+/// of the skinning parameter between them.
+///
+/// Where both sections are arcs of one circle each ([`on_one_circle`]) and not
+/// `by_control_points`, a control point off the curve takes the distance between the two
+/// curves' points at its Greville parameter instead. An arc's end, where the curve passes
+/// through the control point, takes the speeds of its two neighbours in the share it lies
+/// between them ([`joint_share`]; an open section's two ends keep their own). About one axis all
+/// these distances are one, the one between the arcs' ends, so the derivative's length is one
+/// all round (`sum R[j] D` is `D`) and the skin is a surface of revolution. Off one axis the
+/// control points of every row across the skin lie about an arc's end as the section's do, so
+/// the skin has no crease there where the two sections' arcs are split alike.
+///
+/// # Errors
+///
+/// Those of the curves' evaluation.
+fn end_speeds(
+    section: &Curve,
+    neighbour: &Curve,
+    dt: f64,
+    by_control_points: bool,
+) -> Result<Vec<f64>> {
+    let mut speeds: Vec<f64> = section
+        .cpts()
+        .iter()
+        .zip(neighbour.cpts())
+        .map(|(p, q)| dist_pt_pt(p.to_euclid(), q.to_euclid()) / dt)
+        .collect();
+    if by_control_points || !on_one_circle(section)? || !on_one_circle(neighbour)? {
+        return Ok(speeds);
+    }
+    let (p, knots) = (section.degree(), section.knots());
+    #[allow(clippy::cast_precision_loss)] // the degree
+    let over = 1.0 / p.max(1) as f64;
+    let mut joints = Vec::new();
+    for (j, speed) in speeds.iter_mut().enumerate() {
+        let window = knots.get(j + 1..=j + p).unwrap_or(&[]);
+        if window.first() == window.last() {
+            joints.push(j);
+            continue;
+        }
+        let greville = window.iter().sum::<f64>() * over;
+        let on = section.eval(greville, Side::Left)?;
+        let beside = neighbour.eval(greville, Side::Left)?;
+        *speed = dist_pt_pt(on, beside) / dt;
+    }
+    let points: Vec<Vec3> = section.cpts().iter().map(|c| c.to_euclid()).collect();
+    let closed = section.is_closed();
+    for j in joints {
+        let Some((before, after, share)) = joint_share(&points, j, closed) else {
+            continue;
+        };
+        let (Some(&a), Some(&b)) = (speeds.get(before), speeds.get(after)) else {
+            continue;
+        };
+        if let Some(speed) = speeds.get_mut(j) {
+            *speed = a * (1.0 - share) + b * share;
+        }
+    }
+    Ok(speeds)
+}
+
+/// The control points before and after `points[j]`, one the curve passes through smoothly, and
+/// the share of the way from the first to the second it lies at (between 0 and 1). The first
+/// and last control points of a `closed` curve are one point. `None` at an open curve's ends and
+/// where the point does not lie between the two.
+fn joint_share(points: &[Vec3], j: usize, closed: bool) -> Option<(usize, usize, f64)> {
+    let last = points.len().checked_sub(1)?;
+    if !closed && (j == 0 || j == last) {
+        return None;
+    }
+    let own = if j == 0 { last } else { j };
+    let before = own.checked_sub(1)?;
+    let after = if j == last { 1 } else { j + 1 };
+    let (a, at, b) = (*points.get(before)?, *points.get(j)?, *points.get(after)?);
+    let way = b - a;
+    let share = (at - a).dot(way) / way.dot(way);
+    (share > 0.0 && share < 1.0).then_some((before, after, share))
+}
+
+/// Whether `c` runs on one circle all along, an arc of it or the whole, within `MODEL_TOL`.
+/// Along a span of degree `p` the distance from the centre is that of a circle's points where a
+/// polynomial of degree `2 p` vanishes, so `2 p + 1` points of the span on the circle put the
+/// whole span on it.
+fn on_one_circle(c: &Curve) -> Result<bool> {
+    // (a polynomial curve is no circle)
+    if !c.is_rational() {
+        return Ok(false);
+    }
+    let p = c.degree();
+    let steps = 2 * p.max(1);
+    let mut points = Vec::new();
+    for pair in c.knots().get(p..=c.cpts().len()).unwrap_or(&[]).windows(2) {
+        let (Some(&a), Some(&b)) = (pair.first(), pair.get(1)) else {
+            continue;
+        };
+        if a < b {
+            for i in 0..=steps {
+                #[allow(clippy::cast_precision_loss)] // twice the degree at most
+                let t = i as f64 / steps as f64;
+                points.push(c.eval(a + (b - a) * t, Side::Left)?);
+            }
+        }
+    }
+    let third = points.len() / 3;
+    let (Some(&a), Some(&b), Some(&d)) = (points.first(), points.get(third), points.get(2 * third))
+    else {
+        return Ok(false);
+    };
+    let Some((centre, axis)) = circle_through(a, b, d) else {
+        return Ok(false);
+    };
+    let Ok(axis) = axis.unitize() else {
+        return Ok(false);
+    };
+    let radius = (a - centre).length();
+    Ok(radius > MODEL_TOL
+        && radius.is_finite()
+        && points.iter().all(|q| {
+            let r = *q - centre;
+            (r.length() - radius).abs() <= MODEL_TOL && r.dot(axis).abs() <= MODEL_TOL
+        }))
 }
 
 /// The knots across the sections of [`skin_through_hermite`]: degree `p`, the parameters `ts`
@@ -2033,14 +2185,11 @@ fn draft_piece(
     let (Some(&a), Some(&b), Some(&c)) = (samples.get(1), samples.get(4), samples.get(7)) else {
         return Err(bad("the section's pieces"));
     };
-    let (u, v) = (a - c, b - c);
-    let w = u.cross(v);
-    let ww = w.dot(w);
     let not_arc = || bad("a drafted end follows only lines and circle arcs about its direction");
-    if !(ww > 0.0 && ww.is_finite()) || w.cross(n).length() > 1e-9 * det::sqrt(ww) {
+    let (centre, w) = circle_through(a, b, c).ok_or_else(not_arc)?;
+    if w.cross(n).length() > 1e-9 * det::sqrt(w.dot(w)) {
         return Err(not_arc());
     }
-    let centre = c + (v * u.dot(u) - u * v.dot(v)).cross(w) * (0.5 / ww);
     let radius = (a - centre).length();
     if !(radius > MODEL_TOL && radius.is_finite())
         || samples.iter().any(|q| {
@@ -2060,6 +2209,18 @@ fn draft_piece(
         centre,
         radius,
         away,
+    })
+}
+
+/// The centre of the circle through three points and a normal of its plane (twice the
+/// triangle's area long); `None` for points on one line.
+fn circle_through(a: Vec3, b: Vec3, c: Vec3) -> Option<(Vec3, Vec3)> {
+    let (u, v) = (a - c, b - c);
+    let w = u.cross(v);
+    let ww = w.dot(w);
+    (ww > 0.0 && ww.is_finite()).then(|| {
+        let centre = c + (v * u.dot(u) - u * v.dot(v)).cross(w) * (0.5 / ww);
+        (centre, w)
     })
 }
 
@@ -2254,6 +2415,7 @@ mod tests {
             weight,
             order: 1,
             angle: 0.0,
+            by_control_points: false,
         }
     }
 
@@ -2391,6 +2553,7 @@ mod tests {
             weight,
             order,
             angle: 0.0,
+            by_control_points: false,
         }
     }
 
@@ -2515,7 +2678,11 @@ mod tests {
         // Each order a square end asks for reaches the tangent as given.
         let z = |h: f64| Some((Point3::new(0.0, 0.0, h), UP));
         for order in 1..=SQUARE_MOST_ORDER {
-            let end = SkinEnd::Square { weight: 1.0, order };
+            let end = SkinEnd::Square {
+                weight: 1.0,
+                order,
+                by_control_points: false,
+            };
             let [a, _] = end_tangents_of(&[z(0.0), z(1.0)], [end, SkinEnd::Free], 1e-6).unwrap();
             assert_eq!(a.map(|t| t.order), Some(order));
         }
@@ -2568,6 +2735,7 @@ mod tests {
         let square = SkinEnd::Square {
             weight: 1.5,
             order: 1,
+            by_control_points: false,
         };
         // Normals either way round: both ends run on upwards.
         for (n0, n1) in [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
@@ -2593,6 +2761,7 @@ mod tests {
             SkinEnd::Square {
                 weight: 1.0,
                 order: 1,
+                by_control_points: false,
             },
             SkinEnd::Free,
         ];
@@ -2793,6 +2962,7 @@ mod tests {
             SkinEnd::Square {
                 weight: 1.0,
                 order: 1,
+                by_control_points: false,
             },
             SkinEnd::Free,
         ];
@@ -2843,6 +3013,7 @@ mod tests {
             SkinEnd::Square {
                 weight: 1.0,
                 order: 1,
+                by_control_points: false,
             },
             SkinEnd::Free,
         ];
@@ -2876,6 +3047,7 @@ mod tests {
             SkinEnd::Square {
                 weight: 1.0,
                 order: 1,
+                by_control_points: false,
             },
             SkinEnd::Free,
         ];
@@ -2908,6 +3080,7 @@ mod tests {
                 weight: 10.0,
                 order: 1,
                 angle: 0.0,
+                by_control_points: false,
             }),
             None,
         ];
@@ -2932,6 +3105,7 @@ mod tests {
                 weight,
                 order: 1,
                 angle: 0.0,
+                by_control_points: false,
             })
         };
         assert!(run([None, None], Direction::U, None).is_err());
@@ -3322,6 +3496,7 @@ mod tests {
             weight: 1.0,
             order,
             angle: angle_deg.to_radians(),
+            by_control_points: false,
         }
     }
 
@@ -3530,6 +3705,188 @@ mod tests {
                 None
             )
             .is_err());
+        }
+    }
+
+    /// The skin of `cs` square to its ends, `orders` derivatives fixed at each (0: that end is
+    /// free), by the speeds of the curves' points or, as before, of the control points.
+    fn square_skin(cs: &[Curve], orders: [usize; 2], by_control_points: bool) -> Surface {
+        let ends = orders.map(|order| {
+            (order > 0).then_some(EndTangent {
+                by_control_points,
+                ..square(1.0, order)
+            })
+        });
+        let mut cs = cs.to_vec();
+        skin_with_end_tangents(&mut cs, ends, 3, 0.0, Direction::U, None, false, None).unwrap()
+    }
+
+    /// The largest turn (its sine) of the skin's normal across a quarter's end of [`circle`]s,
+    /// the seam included.
+    fn crease(s: &Surface) -> f64 {
+        let normal = |u: f64, v: f64, side: Side| {
+            let d = s.derivs(u, v, Side::Left, side, false, 1, 1).unwrap();
+            d[1][0].cross(d[0][1]).unitize().unwrap()
+        };
+        let mut most = 0.0_f64;
+        for i in 1..=9 {
+            let u = f64::from(i) / 10.0;
+            for (arrives, leaves) in [(0.25, 0.25), (0.5, 0.5), (0.75, 0.75), (1.0, 0.0)] {
+                let (a, b) = (
+                    normal(u, arrives, Side::Left),
+                    normal(u, leaves, Side::Right),
+                );
+                most = most.max(a.cross(b).length());
+            }
+        }
+        most
+    }
+
+    /// Circles of radius 2 (z = 0) and 4.5 (z = 3) about one axis (#38055). A point of the one
+    /// is c = sqrt(2.5^2 + 3^2) = sqrt(15.25) from its partner on the other, all round. With both
+    /// ends square the wall is the meridian r = 2 + 2.5 (3 t^2 - 2 t^3),
+    /// z = c (t - 3 t^2 + 2 t^3) + 3 (3 t^2 - 2 t^3), turned about the axis: the cubic Hermite
+    /// with the derivative (0, c) at both ends. By control points the arcs' middle ones, 2.5
+    /// sqrt(2) apart in the plane, left at sqrt(12.5 + 9) = sqrt(21.5).
+    #[test]
+    fn square_ends_between_coaxial_circles_make_a_surface_of_revolution() {
+        let cs = [circle(0.0, 0.0, 2.0), circle(0.0, 3.0, 4.5)];
+        let c = det::sqrt(15.25);
+        let round = square_skin(&cs, [1, 1], false);
+        let before = square_skin(&cs, [1, 1], true);
+        for (s, middle) in [(&round, c), (&before, det::sqrt(21.5))] {
+            // A cubic Bezier's first leg is a third of its end derivative.
+            for (j, speed) in [(0, c), (1, middle), (2, c)] {
+                let z = s.cpt(1, j).unwrap().to_euclid().z;
+                assert!((z - speed / 3.0).abs() < 1e-12, "{j}: {z}");
+            }
+        }
+        assert!(crease(&before) > 0.03, "{}", crease(&before));
+        for i in 0..=8 {
+            let t = f64::from(i) / 8.0;
+            let rise = t * t * (3.0 - 2.0 * t);
+            let (r, z) = (2.0 + 2.5 * rise, c * (t - rise) + 3.0 * rise);
+            for j in 0..=16 {
+                let v = f64::from(j) / 16.0;
+                let p = round.eval(t, v, Side::Left, Side::Left).unwrap();
+                let radius = det::sqrt(p.x * p.x + p.y * p.y);
+                assert!(
+                    (radius - r).abs() < 1e-10 && (p.z - z).abs() < 1e-10,
+                    "{t} {v}: {radius} {} for {r} {z}",
+                    p.z
+                );
+            }
+        }
+        // One square end, and ends that fix more derivatives, take the same speeds: every
+        // point round is at the radius and height of the quarter's end, which are those by
+        // control points.
+        for orders in [[1, 1], [1, 0], [0, 1], [2, 2], [3, 1], [0, 3]] {
+            let round = square_skin(&cs, orders, false);
+            let before = square_skin(&cs, orders, true);
+            assert!(crease(&round) < 1e-10, "{orders:?}: {}", crease(&round));
+            for i in 0..=8 {
+                let t = f64::from(i) / 8.0;
+                let q = before.eval(t, 0.25, Side::Left, Side::Left).unwrap();
+                for j in 0..=16 {
+                    let v = f64::from(j) / 16.0;
+                    let p = round.eval(t, v, Side::Left, Side::Left).unwrap();
+                    let radius = det::sqrt(p.x * p.x + p.y * p.y);
+                    assert!(
+                        (radius - q.y).abs() < 1e-10 && (p.z - q.z).abs() < 1e-10,
+                        "{orders:?} {t} {v}: {p:?} for {q:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Circles off one axis: the points' distances differ round the circle, and the wall is no
+    /// surface of revolution, but it runs smoothly over the quarters' ends and the seam, where
+    /// it creased by control points. An open arc keeps the speeds of its two ends.
+    #[test]
+    fn square_ends_between_circles_off_one_axis_leave_no_crease() {
+        let cs = [circle(0.0, 0.0, 2.0), circle(1.0, 3.0, 4.5)];
+        for orders in [[1, 1], [1, 0], [2, 2]] {
+            let (now, before) = (
+                square_skin(&cs, orders, false),
+                square_skin(&cs, orders, true),
+            );
+            assert!(crease(&now) < 1e-10, "{orders:?}: {}", crease(&now));
+            assert!(crease(&before) > 0.01, "{orders:?}: {}", crease(&before));
+        }
+        let arcs = [quarter(0.0, 2.0), quarter(3.0, 4.5)];
+        let (now, before) = (
+            square_skin(&arcs, [1, 1], false),
+            square_skin(&arcs, [1, 1], true),
+        );
+        assert_eq!(now.cpt(1, 0).unwrap(), before.cpt(1, 0).unwrap());
+        assert_eq!(now.cpt(1, 2).unwrap(), before.cpt(1, 2).unwrap());
+        assert!(now.cpt(1, 1).unwrap().to_euclid().z < before.cpt(1, 1).unwrap().to_euclid().z);
+    }
+
+    /// Sections that are not each one circle keep their speeds, bit for bit: ellipses, a circle
+    /// beside an ellipse, beside a square and beside a slot of lines and arcs, two such slots,
+    /// and squares.
+    #[test]
+    fn square_ends_off_circles_keep_every_bit() {
+        // Half as wide along y: the same knots and weights.
+        let ellipse = |z: f64, r: f64| {
+            let c = circle(0.0, z, r);
+            let half = |p: &CPoint| CPoint::new(p.x, 0.5 * p.y, p.z, p.w);
+            Curve::new(c.cpts().iter().map(half).collect(), 2, c.knots().to_vec()).unwrap()
+        };
+        // The circle's right half moved out by 3 and its left half by -3, joined by lines.
+        let slot = |z: f64, r: f64| {
+            let c = circle(0.0, z, r);
+            let at = |j: usize, x: f64| {
+                let p = c.cpts()[j];
+                CPoint::new(p.x + x * p.w, p.y, p.z, p.w)
+            };
+            let across = |y: f64| CPoint::new(0.0, y, z, 1.0);
+            let pts = vec![
+                at(0, 3.0),
+                at(1, 3.0),
+                at(2, 3.0),
+                across(r),
+                at(2, -3.0),
+                at(3, -3.0),
+                at(4, -3.0),
+                at(5, -3.0),
+                at(6, -3.0),
+                across(-r),
+                at(6, 3.0),
+                at(7, 3.0),
+                at(8, 3.0),
+            ];
+            let mut knots = vec![0.0; 3];
+            for i in 1..6 {
+                knots.extend([f64::from(i) / 6.0; 2]);
+            }
+            knots.extend([1.0; 3]);
+            Curve::new(pts, 2, knots).unwrap()
+        };
+        for cs in [
+            [ellipse(0.0, 2.0), ellipse(3.0, 4.5)],
+            [circle(0.0, 0.0, 2.0), ellipse(3.0, 4.5)],
+            [circle(0.0, 0.0, 2.0), square_loop(3.0, 4.5)],
+            [circle(0.0, 0.0, 2.0), slot(3.0, 4.5)],
+            [slot(0.0, 2.0), slot(3.0, 4.5)],
+            [square_loop(0.0, 2.0), square_loop(3.0, 4.5)],
+        ] {
+            for orders in [[1, 1], [1, 0], [2, 2]] {
+                let (now, before) = (
+                    square_skin(&cs, orders, false),
+                    square_skin(&cs, orders, true),
+                );
+                let bits = |s: &Surface| -> Vec<[u64; 4]> {
+                    let net = s.cpts();
+                    net.iter()
+                        .flatten()
+                        .map(|p| [p.x, p.y, p.z, p.w].map(f64::to_bits))
+                        .collect()
+                };
+                assert_eq!(bits(&now), bits(&before), "{orders:?}");
+            }
         }
     }
 }

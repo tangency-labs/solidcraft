@@ -86,6 +86,11 @@ impl Characteristic {
         }
     }
 
+    /// Runout controls a surface of revolution, never a derived feature.
+    pub fn is_runout(self) -> bool {
+        matches!(self, Self::CircularRunout | Self::TotalRunout)
+    }
+
     fn is_form(self) -> bool {
         matches!(self, Self::Straightness | Self::Flatness | Self::Roundness | Self::Cylindricity)
     }
@@ -111,6 +116,20 @@ impl Characteristic {
 pub enum Feature {
     Surface,
     DerivedFeatureOfSize,
+    /// A feature of size given by its diameter. What a characteristic controls there is
+    /// [`Feature::under`]'s: runout the surface of revolution, any other its derived feature.
+    DiameterOfSize,
+}
+
+impl Feature {
+    /// What `characteristic` controls on this feature: a surface or a derived feature of size.
+    pub fn under(self, characteristic: Characteristic) -> Feature {
+        match self {
+            Self::DiameterOfSize if characteristic.is_runout() => Self::Surface,
+            Self::DiameterOfSize => Self::DerivedFeatureOfSize,
+            other => other,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,6 +204,9 @@ pub struct Invalid(pub &'static str);
 
 pub type Result<T> = std::result::Result<T, Invalid>;
 
+/// Why runout is refused on a size that is not a diameter.
+pub const RUNOUT_NEEDS_SURFACE: &str = "runout controls a surface: pick its face, its edge or, on a drawing, its diameter dimension";
+
 fn require(condition: bool, message: &'static str) -> Result<()> {
     if condition { Ok(()) } else { Err(Invalid(message)) }
 }
@@ -221,7 +243,8 @@ impl Frame {
             identifier(&datum.identifier)?;
             require(!self.datums.iter().take(i).any(|d| d.identifier == datum.identifier), "a datum cannot recur in an ordered datum system")?;
         }
-        let derived = self.feature == Feature::DerivedFeatureOfSize;
+        let derived = self.feature.under(self.characteristic) == Feature::DerivedFeatureOfSize;
+        require(!derived || !self.characteristic.is_runout(), RUNOUT_NEEDS_SURFACE)?;
         let derived_allowed = matches!(
             self.characteristic,
             Straightness | Flatness | Parallelism | Perpendicularity | Angularity | Position | Concentricity | Symmetry

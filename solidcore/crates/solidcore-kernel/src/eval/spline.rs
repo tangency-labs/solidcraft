@@ -469,6 +469,9 @@ pub struct Nurbs {
     /// NLib's surface and its Euclidean net, `None` when the data are malformed (nothing
     /// then evaluates).
     nl: Option<(NlSurface, EuclidNet)>,
+    /// Cached projection search grid ([`super::uv::Starts`]), built lazily on first projection so
+    /// repeated [`super::SurfaceEval::project`] / [`super::uv::project`] calls reuse one grid.
+    starts: uv::Starts,
 }
 
 impl Nurbs {
@@ -513,6 +516,10 @@ impl Nurbs {
     /// Whole-surface certified bounds for pole classification ([`super::collapse`]).
     pub(super) fn collapse_bounds(&self) -> super::collapse::CollapseBounds {
         self.collapse_bounds
+    }
+    /// Lazily populated projection search grid shared by repeated projections onto this surface.
+    pub(super) fn starts(&self) -> &uv::Starts {
+        &self.starts
     }
 }
 
@@ -602,6 +609,7 @@ impl EvalSurface {
             closed,
             collapse_bounds,
             nl,
+            starts: uv::Starts::default(),
         }))
     }
 

@@ -544,7 +544,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
         None => {
             let mut end = t.scratch();
             drive_to(&mut end, to)?;
-            let (n, allowed) = geometry.samples_within(&t, &end).map_err(|e| match e {
+            let (n, allowed) = geometry.samples_within(&t, &end.doc).map_err(|e| match e {
                 EngineError::BadParams { msg, .. } => bad(cmd, format!("{msg} (or give a `step`)")),
                 e => e,
             })?;

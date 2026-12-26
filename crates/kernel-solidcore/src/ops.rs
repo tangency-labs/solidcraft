@@ -39,6 +39,17 @@ pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
     })
 }
 
+/// `body` cut by `tools` one after the other: what each left, up to the first that left nothing
+/// (`None`). Each cut is made by `cut`, which is [`boolean`] or a call that ends in it, and the
+/// answers are those of calling it for one tool at a time; the checks between the cuts of a part
+/// with a ball face run beside each other.
+///
+/// # Errors
+/// The first cut that fails.
+pub fn cut_in_turn(body: &Body, tools: &[&Body], cut: &dyn Fn(&Body, &Body) -> Result<Option<Body>>) -> Result<Vec<Option<Body>>> {
+    crate::smlib_boolean::cut_in_turn(body, tools, cut)
+}
+
 /// A boolean's result with each edge cut where its crease turns over
 /// ([`crate::blend::split_crease_flips`]: two tubes mitred, tangent at two points of the mitre),
 /// its history over `[a, b]`; the result as it is where no edge turns over or the cut fails
@@ -485,9 +496,8 @@ pub fn join_apart(bodies: &[Body]) -> Result<Option<Body>> {
     if bodies.len() < 2 || bodies.len() > 10_000 || bodies.iter().any(Body::is_mesh) {
         return Ok(None);
     }
-    let (joined, part) = joined(bodies)?;
+    let (joined, history) = joined(bodies)?;
     let counts: Vec<(usize, usize)> = bodies.iter().map(|b| (b.face_count(), b.edge_count())).collect();
-    let history = crate::history::of_part(&part, &counts);
     Ok(Some(joined.with_checked_history(Some(history), &counts)))
 }
 
@@ -500,8 +510,9 @@ pub fn join_pieces(pieces: Vec<Body>) -> Result<Option<Body>> {
     }
 }
 
-/// The records of `bodies` side by side, as one body, and where its items come from.
-fn joined(bodies: &[Body]) -> Result<(Body, part::Part)> {
+/// The records of `bodies` side by side, as one body, and its history over them. A face built fast
+/// stays unchecked: a join copies its stated bound and proves nothing.
+fn joined(bodies: &[Body]) -> Result<(Body, History)> {
     let records: Vec<&solidcore_record::brep::Brep> = bodies.iter().map(|b| b.kernel_record().as_ref()).collect();
     let part = part::compound(&records).map_err(|e| KernelError::Failed(format!("pieces: {e}")))?;
     // Each face's source, numbered as `compound` numbers the inputs: one after another.
@@ -511,9 +522,12 @@ fn joined(bodies: &[Body]) -> Result<(Body, part::Part)> {
         .iter()
         .any(|b| b.face_sources().is_some())
         .then(|| std::sync::Arc::new(part.faces.iter().map(|&f| sources.get(f as usize).cloned().flatten()).collect::<Vec<_>>()));
-    let mut body = Body::from_record(part.brep.clone())?.with_face_sources(mapped);
+    let counts: Vec<(usize, usize)> = bodies.iter().map(|b| (b.face_count(), b.edge_count())).collect();
+    let history = crate::history::of_part(&part, &counts);
+    let unchecked = crate::rigor::unchecked_from(&history, &bodies.iter().collect::<Vec<_>>());
+    let mut body = Body::from_smlib_record_unchecked(part.brep, unchecked)?.with_face_sources(mapped);
     body.regularization_protected = bodies.iter().any(|b| b.regularization_protected);
-    Ok((body, part))
+    Ok((body, history))
 }
 
 /// Affine transform by a column-major 4x4 matrix (rotations, translations, reflections,
@@ -522,6 +536,16 @@ fn joined(bodies: &[Body]) -> Result<(Body, part::Part)> {
 /// planes, a circle becomes an ellipse); any other matrix or body goes through SMLib's transform.
 /// Either way the result's faces and edges are the body's, in its history.
 pub fn transform_matrix(body: &Body, m: [[f64; 4]; 4]) -> Result<Body> {
+    let moved = transformed_by(body, m)?;
+    // A sweep that may fold back through itself says so wherever it is used (#38767).
+    Ok(match crate::validation::Unchecked::moved(body) {
+        Some(swept) => Body { unchecked: Some(std::sync::Arc::new(swept)), ..moved },
+        None => moved,
+    })
+}
+
+/// [`transform_matrix`], what `body`'s own steps left for its check not carried over.
+fn transformed_by(body: &Body, m: [[f64; 4]; 4]) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "transform_matrix");
     if m.iter().flatten().any(|x| !x.is_finite()) {
         return Err(KernelError::Invalid("non-finite transform".into()));
@@ -670,11 +694,11 @@ pub fn half_space_part_with(
     body: &Body,
     plane: &solidcore_record::Plane,
     positive: bool,
-    intersect: impl FnOnce(&Body, &Body) -> Result<Option<Body>>,
+    intersect: impl Fn(&Body, &Body) -> Result<Option<Body>>,
 ) -> Result<Option<Body>> {
     let _span = solidcraft_profile::span("kernel", "half_space_part");
     let plan = half_box_plan(body, plane, positive)?;
-    half_space_cut_part(body, plane, positive, plan, intersect)
+    half_space_cut_part(body, plane, positive, &plan, intersect)
 }
 
 /// The part of a body on one side of a plane (`None` when nothing is there), and the tool it is
@@ -691,10 +715,10 @@ pub fn half_space_with(
     body: &Body,
     plane: &solidcore_record::Plane,
     positive: bool,
-    intersect: impl FnOnce(&Body, &Body) -> Result<Option<Body>>,
+    intersect: impl Fn(&Body, &Body) -> Result<Option<Body>>,
 ) -> Result<(Option<Body>, Body)> {
     let _span = solidcraft_profile::span("kernel", "half_space");
-    half_space_cut(body, plane, positive, half_box(body, plane, positive)?, intersect)
+    half_space_cut(body, plane, positive, |positive| half_box(body, plane, positive), intersect)
 }
 
 /// [`half_space`] with a box sized from the body alone: its square covers the body around the
@@ -712,10 +736,10 @@ pub fn half_space_body_sized_with(
     body: &Body,
     plane: &solidcore_record::Plane,
     positive: bool,
-    intersect: impl FnOnce(&Body, &Body) -> Result<Option<Body>>,
+    intersect: impl Fn(&Body, &Body) -> Result<Option<Body>>,
 ) -> Result<(Option<Body>, Body)> {
     let _span = solidcraft_profile::span("kernel", "half_space_body_sized");
-    half_space_cut(body, plane, positive, body_sized_half_box(body, plane, positive)?, intersect)
+    half_space_cut(body, plane, positive, |positive| body_sized_half_box(body, plane, positive), intersect)
 }
 
 /// The kept side when `body` lies wholly on one side of `plane`, carrying the same 2-operand
@@ -732,29 +756,38 @@ fn half_space_cut_part(
     body: &Body,
     plane: &solidcore_record::Plane,
     positive: bool,
-    plan: HalfBoxPlan,
-    intersect: impl FnOnce(&Body, &Body) -> Result<Option<Body>>,
+    plan: &HalfBoxPlan,
+    intersect: impl Fn(&Body, &Body) -> Result<Option<Body>>,
 ) -> Result<Option<Body>> {
     if let Some(on_kept_side) = wholly_on_one_side(body, plane, positive)? {
+        let half = |positive| Ok(half_box_plan(body, plane, positive)?.build()?.with_face_sources(None));
+        if let Some((part, _)) = slab_cut(body, plane, positive, half, &intersect)? {
+            return Ok(Some(part));
+        }
         return if on_kept_side { Ok(Some(half_space_wholly_on_kept_side(body)?)) } else { Ok(None) };
     }
     let tool = plan.build()?.with_face_sources(None);
     intersect(body, &tool)
 }
 
-/// The part of `body` on one side of `plane`, cut with `tool`, a box from [`half_box`] or
-/// [`body_sized_half_box`], intersected by `intersect`.
+/// The part of `body` on one side of `plane`, cut with the box `half` makes for that side
+/// ([`half_box`] or [`body_sized_half_box`]), intersected by `intersect`.
 fn half_space_cut(
     body: &Body,
     plane: &solidcore_record::Plane,
     positive: bool,
-    tool: Body,
-    intersect: impl FnOnce(&Body, &Body) -> Result<Option<Body>>,
+    half: impl Fn(bool) -> Result<Body>,
+    intersect: impl Fn(&Body, &Body) -> Result<Option<Body>>,
 ) -> Result<(Option<Body>, Body)> {
     // The box's own construction roles describe no face of the design: the cut face has none.
-    let tool = tool.with_face_sources(None);
+    let half = |positive| Ok(half(positive)?.with_face_sources(None));
+    let tool = half(positive)?;
     // A body whose box lies wholly on one side needs no boolean: all of it, or none, is kept.
+    // Where a slab of it is past the plane after all, the boolean is asked first.
     if let Some(on_kept_side) = wholly_on_one_side(body, plane, positive)? {
+        if let Some(cut) = slab_cut(body, plane, positive, half, &intersect)? {
+            return Ok((Some(cut.0), cut.1));
+        }
         if !on_kept_side {
             return Ok((None, tool));
         }
@@ -763,6 +796,53 @@ fn half_space_cut(
         return Ok((Some(half_space_wholly_on_kept_side(body)?), tool));
     }
     Ok((intersect(body, &tool)?, tool))
+}
+
+/// The part of `body` on one side of `plane`, with the box it is cut with, where
+/// [`wholly_on_one_side`] takes the body to lie on one side and yet a whole side of its box is
+/// past the plane by more than two faces can be apart and touch: on a body over about 10 m a
+/// billionth of its size is more than that, and hides a slab the kernel can hold (#32093).
+/// `None` where the box leaves no such slab, and where either half does not stand, so the body
+/// counts as on one side as before. Both halves are made whichever is asked for, so that the two
+/// always tell the same: a slab cut off the body, or none.
+fn slab_cut(
+    body: &Body,
+    plane: &solidcore_record::Plane,
+    positive: bool,
+    half: impl Fn(bool) -> Result<Body>,
+    intersect: &impl Fn(&Body, &Body) -> Result<Option<Body>>,
+) -> Result<Option<(Body, Body)>> {
+    if body.is_surface() {
+        return Ok(None);
+    }
+    let contact = solidcore_ops::sweep::zone_tolerance().map_err(|e| KernelError::Failed(format!("split: {e}")))?;
+    if !body.exact_bounds()?.half_space_leaves_slab(crate::measure::corner_levels(body, plane)?, contact) {
+        return Ok(None);
+    }
+    let part = |positive| -> Result<Option<(Body, Body)>> {
+        let made = half(positive).and_then(|tool| Ok(intersect(body, &tool)?.map(|part| (part, tool))));
+        match made {
+            Ok(Some((part, tool))) => {
+                if !crate::validation::would_keep("split", &part, &[body])? {
+                    return Ok(None);
+                }
+                match part.measured_volume() {
+                    Ok(volume) => Ok((volume > 0.0).then_some((part, tool))),
+                    Err(e) if crate::smlib_boolean::stopped(&e) => Err(e),
+                    Err(_) => Ok(None),
+                }
+            }
+            Ok(None) => Ok(None),
+            Err(e) if crate::smlib_boolean::stopped(&e) => Err(e),
+            Err(_) => {
+                // (its failure's words are not the next answer's)
+                drop(solidcore_ops::session::take_failure_detail());
+                Ok(None)
+            }
+        }
+    };
+    let Some(cut) = part(positive)? else { return Ok(None) };
+    Ok(part(!positive)?.map(|_| cut))
 }
 
 /// The part of `body` inside the extruded section region. The prism is an auxiliary tool, so its
@@ -818,7 +898,8 @@ pub fn behind_planes_with(
 
 /// Whether `body`'s box lies wholly on the kept side of `plane` (`Some(true)`, the side its normal points to when
 /// `positive`), wholly on the other (`Some(false)`), or across it (`None`). Within a billionth of the body's size of
-/// the plane counts as on it: a body touching the plane is wholly on one side, as the boolean finds.
+/// the plane counts as on it: a body touching the plane is wholly on one side, as the boolean finds. On a large body
+/// that can hide a slab the boolean would cut off, which [`slab_cut`] looks for.
 fn wholly_on_one_side(body: &Body, plane: &solidcore_record::Plane, positive: bool) -> Result<Option<bool>> {
     let b = body.exact_bounds()?;
     let levels = crate::measure::box_levels(body, plane)?;

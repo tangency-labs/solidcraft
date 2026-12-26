@@ -1,0 +1,1 @@
+boolean: a cut, join or intersection that puts a separate piece of a body on the wrong side of the other is refused, where it kept or dropped the piece without a message (#39067)
