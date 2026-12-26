@@ -2158,6 +2158,36 @@ mod tests {
         assert!(!std::sync::Arc::ptr_eq(&image, &prepared));
     }
 
+    /// The trace preview of a straightened photo (#39296) reads the picture laid flat, not the photo.
+    #[test]
+    fn a_straightened_photo_previews_as_it_shows() {
+        let mut h = crate::scenario::Harness::new();
+        let id = canvas(&mut h);
+        let photo = h.app.session.doc.canvases[0].clone();
+        let corners = json!([[50, 180], [350, 180], [300, 20], [100, 20]]);
+        h.app.run("canvas.straighten_perspective", json!({"canvas": id, "corners": corners, "width": 60, "height": 40})).unwrap();
+        let c = h.app.session.doc.canvases[0].clone();
+        let shown = c.shown_pixels().map(|v| v as usize);
+        assert_ne!(shown, [400, 200]);
+        // The middle of the red square.
+        let red = c.straightened().unwrap().picture_point(super::Vec2::new(100.5, 100.5)).unwrap();
+        let at = super::TracePlacement::new(&c, None, shown).point(red);
+        let regions = vec![([at.x, at.y], 20.0)];
+        let resolution = super::PreparedTrace::SOURCE_RESOLUTION;
+        assert_ne!(super::preview_key(&photo, None, &regions, resolution), super::preview_key(&c, None, &regions, resolution));
+        let result = super::compute_trace(c.clone(), None, regions, None, vec![], vec![], resolution);
+        assert!(result.source == (c.data.clone(), c.perspective.clone()));
+        assert_eq!(result.prepared.unwrap().dimensions(), shown);
+        let [mask] = result.masks.as_slice() else { panic!("one region: {}", result.masks.len()) };
+        // The red square alone, 21 pixels a side in the photo, by the area of its four corners.
+        let flat = c.straightened().unwrap();
+        let corner = |x: f64, y: f64| flat.picture_point(super::Vec2::new(x, y)).unwrap();
+        let [p, q, r, s] = [corner(90.0, 90.0), corner(111.0, 90.0), corner(111.0, 111.0), corner(90.0, 111.0)];
+        let area = (r - p).cross(s - q).abs() / 2.0;
+        let square = mask.pixels.iter().filter(|v| **v == 1).count() as f64;
+        assert!((square / area - 1.0).abs() < 0.1, "{square} pixels, not {area}");
+    }
+
     fn computed_trace(h: &crate::scenario::Harness, c: &solidcraft_engine::doc::canvas::Canvas) -> solidcraft_engine::ComputedCommands {
         h.app
             .session

@@ -916,20 +916,33 @@ mod codec_tests {
         assert!(!super::preparing(&h.app), "a photo as taken needs no preparing");
 
         h.app.run("canvas.straighten_perspective", straighten(json!([[50, 180], [250, 180], [220, 40], [80, 40]]))).unwrap();
+        // Held back here for as long as it takes to look.
+        let c = h.app.session.doc.canvases[0].clone();
+        let (done, working) = super::mpsc::channel();
+        let picture = super::Picture::Working(working);
+        let cached = super::Cached { data: c.data.clone(), orientation: c.orientation, perspective: c.perspective.clone(), picture };
+        super::PIXELS.with(|m| m.borrow_mut().insert(c.id, cached));
         let (shot, _reply) = crate::control::ControlRequest::new("ui.screenshot", json!({}));
         assert!(super::preparing(&h.app));
-        assert!(super::gpu_images(&h.app).is_empty() || !super::preparing(&h.app), "nothing shows until it is laid flat");
+        assert!(super::gpu_images(&h.app).is_empty(), "nothing shows until it is laid flat");
+        assert!(h.app.request_must_hold(&shot, false, false), "the screenshot waits");
+        done.send(super::straightened_view(&c, super::MAX_SIDE)).unwrap();
+        assert!(!super::preparing(&h.app));
+        assert!(!h.app.request_must_hold(&shot, false, false), "the screenshot goes on");
+        let images = super::gpu_images(&h.app);
+        let [flat] = images.as_slice() else { panic!("one canvas: {}", images.len()) };
+        assert_eq!(flat.size, c.shown_pixels());
+        assert_ne!(flat.size, [300, 200]);
+
+        // Again, on its own thread.
+        super::PIXELS.with(|m| m.borrow_mut().clear());
         let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while super::preparing(&h.app) {
             assert!(std::time::Instant::now() < end, "the photo is laid flat");
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        assert!(!h.app.request_must_hold(&shot, false, false), "the screenshot goes on");
-        let images = super::gpu_images(&h.app);
-        let [flat] = images.as_slice() else { panic!("one canvas: {}", images.len()) };
-        let c = h.app.session.doc.canvases[0].clone();
-        assert_eq!(flat.size, c.shown_pixels());
-        assert_ne!(flat.size, [300, 200]);
+        let again = super::gpu_images(&h.app);
+        assert!(again.len() == 1 && again[0].rgba == flat.rgba, "the same picture");
 
         let mut other = c.clone();
         other.perspective.as_mut().unwrap().width = 50.0;

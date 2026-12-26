@@ -55,7 +55,10 @@ fn straighten_perspective(s: &mut Session, p: &Value) -> Result<Value> {
     let old = s.doc.canvases.get(i).ok_or_else(|| bad(cmd, "canvas"))?;
     let mut new = old.clone();
     let reply = match corners {
-        None => take_back(&mut new),
+        None => {
+            take_back(&mut new);
+            as_taken(&new)
+        }
         Some(corners) => {
             let [width, height] = [side(s, p, "width", cmd)?, side(s, p, "height", cmd)?];
             lay_flat(&mut new, corners, width, height).map_err(|why| bad(cmd, why))?
@@ -91,8 +94,10 @@ fn lay_flat(c: &mut Canvas, corners: [Vec2; 4], width: f64, height: f64) -> std:
         }
         rest = others;
     }
-    let (width_before, height_before) = c.perspective.as_ref().map_or((c.width, c.height), |p| (p.width_before, p.height_before));
-    let perspective = CanvasPerspective { corners, width, height, width_before, height_before };
+    // Corrected corners start from the photo as it was: laid flat from the straightened picture,
+    // each correction would move the place it is taken back to.
+    take_back(c);
+    let perspective = CanvasPerspective { corners, width, height, width_before: c.width, height_before: c.height };
     let flat = perspective.straightened([w, h]).ok_or("The four corners must form a shape without a dent.")?;
     let before = c.clone();
     (c.width, c.height, c.perspective) = (flat.width(), None, Some(perspective));
@@ -122,15 +127,18 @@ fn lay_flat(c: &mut Canvas, corners: [Vec2; 4], width: f64, height: f64) -> std:
 
 /// `c` as its photo was taken, at the size it had before it was straightened. One that is not
 /// straightened stays as it is.
-fn take_back(c: &mut Canvas) -> CanvasPerspectiveStraightened {
-    if let Some(perspective) = c.perspective.take() {
-        let mut flat = c.clone();
-        (c.width, c.height) = (perspective.width_before, perspective.height_before);
-        if let Some(straightened) = perspective.straightened(c.photo_pixels()) {
-            flat.perspective = Some(perspective);
-            keep_in_place(&flat, c, &straightened);
-        }
+fn take_back(c: &mut Canvas) {
+    let Some(perspective) = c.perspective.take() else { return };
+    let mut flat = c.clone();
+    (c.width, c.height) = (perspective.width_before, perspective.height_before);
+    if let Some(straightened) = perspective.straightened(c.photo_pixels()) {
+        flat.perspective = Some(perspective);
+        keep_in_place(&flat, c, &straightened);
     }
+}
+
+/// The reply for `c` showing its photo as it was taken.
+fn as_taken(c: &Canvas) -> CanvasPerspectiveStraightened {
     CanvasPerspectiveStraightened {
         canvas: c.id,
         pixels: c.shown_pixels(),
@@ -411,9 +419,16 @@ mod tests {
 
         // Corrected corners, and a design parameter for the size, which is read once.
         s.execute("parameters.add", &json!({"name": "w", "expression": "50 mm"})).unwrap();
-        let corners = [[101, 339], [519, 311], [450, 110], [140, 90]];
+        let corners = [[140, 300], [519, 311], [450, 110], [190, 95]];
         let r = s.execute(COMMAND, &json!({"canvas": "Canvas1", "corners": corners, "width": "w", "height": "w / 2 - 1 mm"})).unwrap();
         assert_eq!((r["width_mm"].as_f64(), r["height_mm"].as_f64()), (Some(50.0), Some(24.0)), "{r}");
+        // As if they had been the first ones.
+        let mut at_once = design(&png(&photo(BLACK, WHITE)));
+        at_once.doc_mut().canvases[0] = before.clone();
+        at_once.execute(COMMAND, &json!({"canvas": "Canvas1", "corners": corners, "width": 50, "height": 24})).unwrap();
+        let (got, want) = (&s.doc.canvases[0], &at_once.doc.canvases[0]);
+        assert!(got.center.dist(want.center) < 1e-9, "{:?}, not {:?}", got.center, want.center);
+        assert!(Canvas { center: want.center, ..got.clone() } == *want);
         for s in [&mut s, &mut reopened] {
             let r = s.execute(COMMAND, &json!({"canvas": "Canvas1", "corners": null})).unwrap();
             assert_eq!(r, json!({"canvas": before.id, "pixels": [600, 400], "warnings": []}));
@@ -524,8 +539,8 @@ mod tests {
         for damage in [
             |c: &mut Canvas| c.perspective.as_mut().unwrap().corners[2] = Vec2::new(150.0, 330.0),
             |c: &mut Canvas| c.perspective.as_mut().unwrap().width = 0.0,
-            |c: &mut Canvas| c.perspective.as_mut().unwrap().height = -1e300,
-            |c: &mut Canvas| c.perspective.as_mut().unwrap().corners = [Vec2::new(1e308, -1e308); 4],
+            |c: &mut Canvas| c.perspective.as_mut().unwrap().height = -solidcraft_doc::format::MAX_REAL,
+            |c: &mut Canvas| c.perspective.as_mut().unwrap().corners = [Vec2::new(solidcraft_doc::format::MAX_REAL, -1.0); 4],
         ] {
             let c = &mut s.doc_mut().canvases[0];
             *c = good.clone();
