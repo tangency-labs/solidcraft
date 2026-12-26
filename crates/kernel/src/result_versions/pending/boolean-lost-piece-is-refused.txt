@@ -1,0 +1,1 @@
+boolean: a cut or an intersection that lost a whole piece is refused (#39048)

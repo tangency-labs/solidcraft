@@ -268,7 +268,7 @@ fn num(body: &[(i32, String)], code: i32) -> f64 {
 }
 
 fn groups(text: &str) -> Vec<(i32, String)> {
-    let mut lines = text.lines();
+    let mut lines = crate::text_lines(text);
     let mut out = Vec::new();
     while let (Some(c), Some(v)) = (lines.next(), lines.next()) {
         if let Ok(code) = c.trim().parse::<i32>() {
@@ -510,5 +510,12 @@ mod tests {
     fn a_flat_drawing_does_not_span_z() {
         let t = dxf("0\nLINE\n10\n0\n20\n0\n30\n0\n11\n1\n21\n1\n31\n0\n");
         assert!(!spans_z(&read_dxf_3d(&t).unwrap(), 1e-6));
+    }
+
+    #[test]
+    fn a_3d_dxf_with_carriage_return_line_ends_reads_like_one_with_line_feeds() {
+        let text = dxf("0\nLINE\n10\n0\n20\n0\n30\n0\n11\n1\n21\n2\n31\n3\n").replace('\n', "\r");
+        let pts = points_of(&read_dxf_3d(&text).unwrap()[0].geom);
+        assert!(near(pts[0], (0.0, 0.0, 0.0)) && near(pts[1], (1.0, 2.0, 3.0)), "{pts:?}");
     }
 }
