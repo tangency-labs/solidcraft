@@ -1351,7 +1351,7 @@ fn round_a_plate_from_its_corner([x, y]: [f64; 2], r: [f64; 3], w: f64, h: f64) 
 #[test]
 fn a_mitre_beside_a_short_side_cuts_nothing_else() {
     for (size, r, w, h, may_refuse) in [
-        ([70.0, 60.0], [8.0, 4.0, 56.0], 3.9, 3.2, false),
+        ([70.0, 60.0], [8.0, 4.0, 56.0], 3.9_f64, 3.2, false),
         ([70.0, 60.0], [8.0, 4.0, 52.0], -15.0, 3.0, false),
         ([70.0, 60.0], [8.0, 4.0, 59.0], -15.0, 3.0, false),
         ([70.0, 4.5], [2.1, 2.1, 2.1], 2.0, 3.0, false),
