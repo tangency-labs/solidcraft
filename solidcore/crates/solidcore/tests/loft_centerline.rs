@@ -480,6 +480,180 @@ fn a_spline_centerline_uses_exact_crossings_and_planar_transport() {
     }
 }
 
+/// The path of one polynomial B-spline through `points`' net in the plane z = 0.
+fn planar_spline(points: &[(f64, f64)], degree: usize, knots: &[f64]) -> Path {
+    use solidcore::nurbs::{
+        crv_basic::Curve as NurbCurve,
+        math::{CPoint, NOW},
+    };
+    let net = points
+        .iter()
+        .map(|&(x, y)| CPoint::new(x, y, 0.0, NOW))
+        .collect();
+    Path {
+        pieces: vec![Piece::Spline(
+            NurbCurve::new(net, degree, knots.to_vec()).unwrap(),
+        )],
+    }
+}
+
+/// The antiderivative of `sqrt(400 + v^2)`, 0 at 0 and odd in `v`: the length of
+/// `x = 20 t, y = (k t - 1)^2` from its touch to where `dy / dt = v` is `run(v) / (2 k^2)`.
+fn run(v: f64) -> f64 {
+    let root = det::sqrt(400.0 + v * v);
+    0.5 * (v * root + 400.0 * det::ln((v + root) / 20.0))
+}
+
+/// #36086: a spline centerline that touches a plane meets it there, wherever along it that is.
+/// - x = 20 t, y = (3 t - 1)^2 (net y = 1, -2, 4) touches y = 0 at t = 1/3, x = 20/3. With
+///   v = 6 (3 t - 1), dy = v dt, its length is the integral of sqrt(400 + v^2) dv / 18, from
+///   v = -6 to 0 over from -6 to 12.
+/// - y = (3 t - 1)^2 (1 - t) (net y = 1, -4/3, 4/3, 0) touches at t = 1/3 and crosses at the end.
+/// - lifted by 1e-9, the first misses the plane; lowered by 1e-6, it crosses it twice.
+/// - lying in the plane, a spline is refused as before.
+#[test]
+fn a_spline_centerline_meets_a_plane_it_only_touches() {
+    let bezier = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let touching = |lift: f64| {
+        let net = [(0.0, 1.0 + lift), (10.0, -2.0 + lift), (20.0, 4.0 + lift)];
+        planar_spline(&net, 2, &bezier)
+    };
+    let met = touching(0.0)
+        .plane_crossings(Point3::ZERO, Vec3::Y)
+        .unwrap();
+    let want = run(6.0) / (run(6.0) + run(12.0));
+    assert_eq!(met.len(), 1, "{met:?}");
+    assert!((met[0] - want).abs() < 1e-10, "{met:?} vs {want}");
+
+    let k = Kernel::default();
+    let planes = [
+        (Point3::new(20.0 / 3.0, 0.0, 0.0), Vec3::Y),
+        (Point3::new(20.0, 4.0, 0.0), Vec3::X),
+    ];
+    let crossings = centerline_crossings(&k, &touching(0.0), &planes).unwrap();
+    assert!((crossings[0] - want).abs() < 1e-10 && crossings[1] == 1.0);
+
+    // the plane turned and moved with the curve: nothing about it is exact any more
+    for angle in [0.3, 1.1, 2.5] {
+        let (s, c) = det::sin_cos(angle);
+        let at = |x: f64, y: f64| (x * c - y * s + 7.3, x * s + y * c - 41.9);
+        let net = [at(0.0, 1.0), at(10.0, -2.0), at(20.0, 4.0)];
+        let met = planar_spline(&net, 2, &bezier)
+            .plane_crossings(Point3::new(7.3, -41.9, 0.0), Vec3::new(-s, c, 0.0))
+            .unwrap();
+        assert_eq!(met.len(), 1, "{angle}: {met:?}");
+        assert!((met[0] - want).abs() < 1e-7, "{angle}: {met:?} vs {want}");
+    }
+
+    let net = [
+        (0.0, 1.0),
+        (20.0 / 3.0, -4.0 / 3.0),
+        (40.0 / 3.0, 4.0 / 3.0),
+        (20.0, 0.0),
+    ];
+    let both = planar_spline(&net, 3, &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]);
+    let met = both.plane_crossings(Point3::ZERO, Vec3::Y).unwrap();
+    assert_eq!(met.len(), 2, "{met:?}");
+    assert!(met[0] > 0.2 && met[0] < 0.5 && met[1] == 1.0, "{met:?}");
+
+    let missed = touching(1e-9)
+        .plane_crossings(Point3::ZERO, Vec3::Y)
+        .unwrap();
+    assert!(missed.is_empty(), "{missed:?}");
+    let crossed = touching(-1e-6)
+        .plane_crossings(Point3::ZERO, Vec3::Y)
+        .unwrap();
+    assert_eq!(crossed.len(), 2, "{crossed:?}");
+
+    let flat = planar_spline(&[(0.0, 0.0), (10.0, 0.0), (20.0, 0.0)], 2, &bezier);
+    let e = flat.plane_crossings(Point3::ZERO, Vec3::Y).unwrap_err();
+    assert!(reason(&e).contains("lying in the section plane"), "{e}");
+}
+
+/// #36086: the loft between a section whose plane the spline centerline only touches and one it
+/// crosses is built, at a touch halfway along (found before) as at one a third along (refused
+/// before). The sections are unit squares about the centerline. In the centerline's frame the
+/// first one's side lies along the tangent and the last one's across it, so a share `w` of the
+/// way along, the station's side reaches `w` across. Its centre stays on the centerline, so the
+/// volume is the integral of `w` over the length `L` between the sections (Pappus): `L / 2`.
+/// It is asked within `h^2 / 6` of that (`h = pi / 180`), as along the quarter circle above.
+#[test]
+fn a_loft_is_built_from_a_section_its_spline_centerline_touches() {
+    let bezier = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    // x = 20 t, y = (k t - 1)^2 for k = 2 and 3; the end tangents run along (20, 2 k (k - 1))
+    for (net, k_t, end_slope) in [
+        ([(0.0, 1.0), (10.0, -1.0), (20.0, 1.0)], 2.0, 4.0),
+        ([(0.0, 1.0), (10.0, -2.0), (20.0, 4.0)], 3.0, 12.0),
+    ] {
+        let path = planar_spline(&net, 2, &bezier);
+        let along = Vec3::new(20.0, end_slope, 0.0).unitize().unwrap();
+        let across = Vec3::Z.cross(along);
+        let end = Point3::new(20.0, net[2].1, 0.0);
+        let square = |at: Point3, x: Vec3| {
+            [(1.0, -1.0), (1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0)]
+                .map(|(a, b)| at + x * (0.5 * a) + Vec3::Z * (0.5 * b))
+        };
+        let start = Point3::new(20.0 / k_t, 0.0, 0.0);
+        let (first, last) = (wire(&square(start, -Vec3::X)), wire(&square(end, across)));
+        let sections = [
+            RailSection {
+                origin: start,
+                normal: Vec3::Y,
+                curves: first.iter().collect(),
+            },
+            RailSection {
+                origin: end,
+                normal: along,
+                curves: last.iter().collect(),
+            },
+        ];
+        let mut k = Kernel::default();
+        let mut made = loft_centerline(&mut k, &sections, &path, true, false).unwrap();
+        assert_eq!(made.crossings[1], 1.0);
+        assert!(solidcore::topology::brep::is_outward_solid(&mut k, &mut made.skin.brep).unwrap());
+        let volume = solidcore::mass::integrator::properties::brep_volume_default(
+            &k,
+            &mut made.skin.brep,
+            1e-9,
+        )
+        .unwrap();
+        let want = 0.5 * run(end_slope) / (2.0 * k_t * k_t);
+        let h = PI / 180.0;
+        assert!(
+            (volume - want).abs() <= h * h / 6.0 * want,
+            "{volume} against {want}"
+        );
+    }
+}
+
+/// A touch at a knot, and one inside a later span of a spline of several, are each met once:
+/// the C1 quadratic y = (3 t - 1)^2 again, with a knot at the touch, then at 1/7 and 3/4. A
+/// quadratic's net point between knots a and b is its blossom 9 a b - 3 (a + b) + 1.
+#[test]
+fn a_spline_centerline_of_several_spans_touches_a_plane_once() {
+    let blossom = |a: f64, b: f64| (10.0 * (a + b), 9.0 * a * b - 3.0 * (a + b) + 1.0);
+    for inner in [vec![1.0 / 3.0], vec![1.0 / 7.0, 0.75]] {
+        let mut knots = vec![0.0; 3];
+        knots.extend(&inner);
+        knots.extend([1.0; 3]);
+        let net: Vec<(f64, f64)> = knots[1..knots.len() - 1]
+            .windows(2)
+            .map(|w| blossom(w[0], w[1]))
+            .collect();
+        let path = planar_spline(&net, 2, &knots);
+        let met = path.plane_crossings(Point3::ZERO, Vec3::Y).unwrap();
+        assert_eq!(met.len(), 1, "{inner:?}: {met:?}");
+        // the one-span curve's own fraction
+        let one = planar_spline(
+            &[(0.0, 1.0), (10.0, -2.0), (20.0, 4.0)],
+            2,
+            &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        );
+        let want = one.plane_crossings(Point3::ZERO, Vec3::Y).unwrap()[0];
+        assert!((met[0] - want).abs() < 1e-7, "{inner:?}: {met:?} vs {want}");
+    }
+}
+
 #[test]
 fn a_non_g1_spline_centerline_names_its_knot_tangents() {
     use solidcore::nurbs::{

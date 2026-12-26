@@ -105,7 +105,9 @@ use crate::math::det;
 use crate::math::{Point3, Vec3};
 use crate::nurbs::crv_basic::Curve as NurbCurve;
 use crate::nurbs::math::{gamma, CPoint, NOW};
-use crate::query::tangent_edge::{bernstein_roots, MAX_DEPTH, MAX_SUBDIVISIONS};
+use crate::query::tangent_edge::{
+    bernstein_roots, bernstein_roots_and_contacts, MAX_DEPTH, MAX_SUBDIVISIONS,
+};
 use crate::surface::procedural_sweep::path::{rodrigues, G1_TANGENTS};
 
 const OP: &str = "sweep::stations";
@@ -521,7 +523,9 @@ impl Path {
     /// quarter turn on, and `C` the signed distance of the arc's centre. A piece's end within
     /// `1e-9 (1 + |P|)` of the plane (the point rule of docs/procedural-sweep.md section 3.1,
     /// by which the path's pieces meet) is on it, and counted once where two pieces meet there.
-    /// An arc that only touches the plane meets it once.
+    /// An arc that only touches the plane meets it once. A spline meets it at the roots of the
+    /// plane's signed distance along it, one it only touches the plane at included
+    /// ([`bernstein_roots_and_contacts`]).
     ///
     /// # Errors
     ///
@@ -1394,8 +1398,23 @@ fn spline_length(c: &NurbCurve, a: f64, b: f64) -> Result<f64> {
     })
 }
 
+/// The parameters at which `c` meets the plane through `origin` square to `n`, crossing it or
+/// only touching it, each once.
 fn spline_plane_roots(c: &NurbCurve, origin: Point3, n: Vec3) -> Result<Vec<f64>> {
     let mut roots = Vec::new();
+    // S_i as below, over the whole curve's own control points
+    let size = |p: &CPoint| {
+        let w = if p.w == NOW { 1.0 } else { p.w };
+        (p.x.abs() + origin.x.abs() * w) * n.x.abs()
+            + (p.y.abs() + origin.y.abs() * w) * n.y.abs()
+            + (p.z.abs() + origin.z.abs() * w) * n.z.abs()
+    };
+    let largest = c.cpts().iter().map(size).fold(0.0, f64::max);
+    // A span's control points come from the curve's by at most `degree` convex combinations one
+    // after the other, each of 6 roundings (the ratio's three, two products, a sum); a distance
+    // is within gamma_5 S_i of its control point's, and one taken as 0 below is off by as much
+    // again: gamma_(6 degree) + 2 gamma_5 (1 + gamma_6), under gamma_(6 degree + 11)
+    let error = gamma(6 * c.degree() + 11) * largest;
     for span in c.decompose_bez()? {
         let (a, b) = span.param_bounds();
         let coeff: Vec<f64> = span
@@ -1406,10 +1425,7 @@ fn spline_plane_roots(c: &NurbCurve, origin: Point3, n: Vec3) -> Result<Vec<f64>
                 let d = (p.x - origin.x * w) * n.x
                     + (p.y - origin.y * w) * n.y
                     + (p.z - origin.z * w) * n.z;
-                let size = (p.x.abs() + origin.x.abs() * w) * n.x.abs()
-                    + (p.y.abs() + origin.y.abs() * w) * n.y.abs()
-                    + (p.z.abs() + origin.z.abs() * w) * n.z.abs();
-                if d.abs() <= gamma(5) * size * (1.0 + gamma(6)) {
+                if d.abs() <= gamma(5) * size(p) * (1.0 + gamma(6)) {
                     0.0
                 } else {
                     d
@@ -1421,13 +1437,11 @@ fn spline_plane_roots(c: &NurbCurve, origin: Point3, n: Vec3) -> Result<Vec<f64>
                 "a spline centerline piece lying in the section plane",
             ));
         }
-        let mut found = Vec::new();
-        let mut work = MAX_SUBDIVISIONS;
-        if !bernstein_roots(&coeff, 0.0, 1.0, MAX_DEPTH, &mut work, &mut found) {
+        let Some(found) = bernstein_roots_and_contacts(&coeff, error) else {
             return Err(invalid(
                 "a spline centerline plane crossing could not be isolated",
             ));
-        }
+        };
         for t in found {
             roots.push(if t == 0.0 {
                 a
