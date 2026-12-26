@@ -1,0 +1,1 @@
+offset: where an edge grazes a face, a touch between its two crossings joins both, where rounding gave it to one of them and the body could come back uncut (#38419)

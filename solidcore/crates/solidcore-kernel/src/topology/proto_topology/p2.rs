@@ -3028,7 +3028,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// ([`ProtoTopologyManager::create_vertex_definition`], which may compute the
     /// classifications' parameters) listed at `pv`, whose position becomes the average
     /// of its definitions' and whose tolerance grows to the objects' zone tolerances.
-    /// Returns the definition and whether it was created.
+    /// Not upstream (#38419): a new one that lies between two crossings of an edge and a face, and
+    /// could share the definition of each, takes the place of both. Returns the definition and
+    /// whether it was created.
     ///
     /// # Errors
     ///
@@ -3058,6 +3060,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         // cannot be evaluated there) measures no distance to tell two crossings apart by: the
         // first matching definition stands for it, as before #33617.
         let matching = self.matching_vertex_definitions(pv, Some(topo1), Some(topo2))?;
+        // the definitions of the two crossings that the point takes the place of
+        let mut split = Vec::new();
         if !matching.is_empty() {
             let is_vertex = |t: O| t.class_kind() == ClassObjectKind::Vertex;
             let new_pos = if is_vertex(topo1) || is_vertex(topo2) {
@@ -3081,19 +3085,60 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                     };
                 let limit = self.result_wide_vertex_limit();
                 let mut closest: Option<(f64, VertexDefId)> = None;
+                let mut known = false;
                 for &vd in &matching {
                     let v = self.vd_ref(vd)?;
                     let dist = new_pos.distance(v.position());
                     let within_combine = dist <= factor * (v.tolerance(k) + new_tol);
                     let within_limit =
                         crate::geom::tol::vertex_tol_covering_gap(dist, v.position()) < limit;
+                    known |= within_combine;
+                    if within_limit {
+                        split.push(vd);
+                    }
                     if (within_combine || within_limit)
                         && closest.is_none_or(|(best, _)| dist < best)
                     {
                         closest = Some((dist, vd));
                     }
                 }
-                if closest.is_none() && self.is_same_edge_face_crossing(k, brep, pv, pc1, pc2)? {
+                // Not upstream (#38419): the point lies between two crossings of the edge and the
+                // face, too far apart to share a definition, and could share each one's. Met
+                // first, it would have taken in both. Met last, it joined the one rounding made
+                // the nearer and moved it there: a piece of the edge then began and ended on one
+                // vertex and split the face where nothing divides it. So it takes their place, as
+                // if met first. That is not where the vertex ends up: `resolve_proto_edge` moves
+                // this definition to one crossing and makes another at the other, and the body
+                // keeps one vertex, at one of the two, whose tolerance covers the other. A
+                // definition that took two crossings' place is not replaced in turn, so none
+                // moves on step by step.
+                let between = match (split.as_slice(), pc1.point_class(), pc2.point_class()) {
+                    (
+                        &[a, b],
+                        PointClassType::Edge | PointClassType::Face,
+                        PointClassType::Edge | PointClassType::Face,
+                    ) if !known && pc1.point_class() != pc2.point_class() => {
+                        let (a, b) = (self.vd_ref(a)?, self.vd_ref(b)?);
+                        !a.joins_crossings()
+                            && !b.joins_crossings()
+                            && within_tolerance_of_segment(
+                                new_pos,
+                                a.position(),
+                                b.position(),
+                                new_tol,
+                            )
+                            && !self.seam_straddles().iter().any(|s| split.contains(&s.vd))
+                    }
+                    _ => false,
+                };
+                if !between {
+                    split.clear();
+                }
+                if !split.is_empty() {
+                    None
+                } else if closest.is_none()
+                    && self.is_same_edge_face_crossing(k, brep, pv, pc1, pc2)?
+                {
                     matching.first().copied()
                 } else {
                     closest.map(|(_, vd)| vd)
@@ -3113,6 +3158,18 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
         // add VertexDef to ProtoVertex list
         self.pv_attach_vertex_def(pv, vd)?;
+        if !split.is_empty() {
+            self.vertex_def_mut(vd)
+                .ok_or(dangling("vertex definition is deleted"))?
+                .set_joins_crossings();
+        }
+        for old in split {
+            let def = self.vd_ref(old)?;
+            let [mut old1, mut old2] = [1, 2].map(|which| *def.brep_point_classif(which));
+            self.pv_remove_vertex_def(pv, old)?;
+            self.delete_vertex_definition(old);
+            self.note_if_across_seam(k, brep, pv, vd, &mut old1, &mut old2)?;
+        }
 
         // ProtoVertex position = Avg(VertexDef positions)
         let vds = self

@@ -2534,6 +2534,22 @@ pub fn is_point_on_tsect_curve(
     next: &TsectPnt,
     approx_tol_3d: f64,
 ) -> Result<bool> {
+    Ok(foot_on_tsect_curve(k, point_to_test, prev, next, approx_tol_3d)?.is_some())
+}
+
+/// The foot of `point_to_test` on the traced curve span from `prev` to `next` and its distance
+/// from it, where [`is_point_on_tsect_curve`] holds; `None` where it does not.
+///
+/// # Errors
+///
+/// As [`is_point_on_tsect_curve`].
+pub(super) fn foot_on_tsect_curve(
+    k: &Kernel,
+    point_to_test: &TsectPnt,
+    prev: &TsectPnt,
+    next: &TsectPnt,
+    approx_tol_3d: f64,
+) -> Result<Option<(Point3, f64)>> {
     let mut tol = approx_tol_3d;
 
     // get max surfNorm/surfNorm angle at XSectCurve Segment endPoints
@@ -2576,7 +2592,7 @@ pub fn is_point_on_tsect_curve(
 
     // Not on curve if the bounding box tests fails.
     if box_3d.are_disjoint(&pnt_box, 0.0) {
-        return Ok(false);
+        return Ok(None);
     }
 
     // Do bounding-box checks in the uv-space of both surfaces.
@@ -2615,7 +2631,7 @@ pub fn is_point_on_tsect_curve(
         // If point is not contained by the expanded UVBounding Box - return FALSE.
         let uv = Vec3::from(point_to_test.uv_pos(srf));
         if !uv_box.contains_point(uv, 0.0) {
-            return Ok(false);
+            return Ok(None);
         }
     }
 
@@ -2642,19 +2658,19 @@ pub fn is_point_on_tsect_curve(
             let pv = herm_3d.evaluate(t, 1, true)?;
             let tangent = pv.get(1).copied().unwrap_or(Vec3::ZERO);
             if point_to_test.crv_deriv().dot(tangent) < 0.0 {
-                return Ok(true);
+                return Ok(Some((herm_3d.evaluate_point(t), dist)));
             }
         }
 
         // Check value on interior.  (Pass negative tol: just excludes end points.)
         if hermite_domain.contains_value(t, -EFF_ZERO) {
             let cbi_dist_limit = length / 2.0;
-            return Ok(dist <= cbi_dist_limit);
+            return Ok((dist <= cbi_dist_limit).then(|| (herm_3d.evaluate_point(t), dist)));
         }
     }
 
     // The point is not on the curve.
-    Ok(false)
+    Ok(None)
 }
 
 /// Not upstream (#2500): whether `point` lies on the traced span from `prev` to `next`
