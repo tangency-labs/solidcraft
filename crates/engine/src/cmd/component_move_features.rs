@@ -115,7 +115,6 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
             original: old.kind.clone(),
             before: CopiedProfile::of(s, &s.doc, old),
             moved: mat_mul(&to_dest, &s.doc.component_transform(old.component)),
-            on_original: None,
         };
         moved.iter().filter(|old| old.kind.turning_axis().is_some()).map(of).collect()
     };
