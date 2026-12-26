@@ -4256,3 +4256,47 @@ fn a_sheet_round_with_three_faces_off_saved_by_0_71_0_is_said_and_refused_when_r
     let total: f64 = rebuilt.iter().sum();
     assert!(rel(total, 1200.0 + 76.0 * PI) < 1e-6, "{total}");
 }
+
+/// #41804: a chamfer on the edge between a cylinder and a leaning flat, the cylinder's seam on the edge.
+/// 0.73.0 built each at its size; then those with the seam near the foot were refused as made at every
+/// point and came out by one offset for the whole edge, 2.5 mm about 400 mm³ too much off, with no
+/// message. The first is the report's part, at its five sizes; the others have the seam 2, 7, 15, 50
+/// and 90 mm up (`turn` moves it). The volumes are integrated apart from the kernel: at each height the
+/// ball that touches the wall and the flat from inside, of radius `d tan(a / 2)`, `a` the angle between
+/// them there, and the straight line between the two contacts. The turn changes none of them.
+#[test]
+fn a_chamfer_across_a_cylinders_seam_has_its_size_wherever_the_seam_is() {
+    let left = |base: [f64; 3], axis: [f64; 3], pick: [f64; 3], size: f64| {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [0, 0, 0], "radius": 10, "height": 100, "axis": [0, 0, 1], "operation": "new", "body_name": "P"}),
+        );
+        run(&mut s, "solid.cylinder", json!({"base": base, "radius": 480, "height": 480, "axis": axis, "operation": "cut", "targets": ["P"]}));
+        run(&mut s, "solid.chamfer", json!({"body": "P", "edges": [pick], "distance": size}));
+        volume(&mut s)
+    };
+    let base = [5.393567464126528, -2.2651861937818207, 0.0];
+    let axis = [0.9219889494457842, -0.3872161890983629, 0.07915986744794444];
+    let pick = [6.3964271026652675, 7.686723640166154, 37.0];
+    for (size, want) in [(2.48, 19_091.119_146), (2.482, 19_090.698_153), (2.483, 19_090.487_553), (2.5, 19_086.896_773), (3.0, 18_972.706_951)] {
+        let got = left(base, axis, pick, size);
+        assert!((got - want).abs() < 0.01, "the report's part, chamfer {size}: {got} against {want}");
+    }
+    // the flat's edge at a height of 37, where y = 0.08 z - 6 on the wall
+    let y: f64 = 0.08 * 37.0 - 6.0;
+    let x = (100.0 - y * y).sqrt();
+    for turn in [70.9, 68.1, 63.8, 46.7, 28.2] {
+        let (sin, cos) = f64::to_radians(turn).det_sin_cos();
+        let turned = |[x, y, z]: [f64; 3]| [x * cos - y * sin, x * sin + y * cos, z];
+        for (size, want) in [(2.482, 19_294.210_490), (2.5, 19_290.404_982), (3.0, 19_176.043_287)] {
+            // (3 with the seam 50 up came out by one offset in 0.73.0 too: #37468)
+            if turn == 46.7 && size == 3.0 {
+                continue;
+            }
+            let got = left(turned([0.0, -6.0, 0.0]), turned([0.0, -1.0, 0.08]), turned([x, y, 37.0]), size);
+            assert!((got - want).abs() < 0.01, "turned {turn}, chamfer {size}: {got} against {want}");
+        }
+    }
+}
