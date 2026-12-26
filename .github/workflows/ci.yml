@@ -939,6 +939,10 @@ jobs:
         run: |
           cargo xtask raw-files
           cargo test -p xtask raw_files --locked
+      - name: The list of STEP record types matches the reader
+        run: |
+          cargo xtask step-records
+          cargo test -p xtask step_records --locked
       - name: Maths is not copied out of SolidCore
         run: |
           cargo xtask maths-copies

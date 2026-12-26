@@ -1,0 +1,2434 @@
+# What SolidCraft does with each record type of STEP AP242 when it reads a file, one a line, sorted:
+# `<record type> <state> <first edition>-<last edition> <area>`. The names and editions are those of the
+# four published schemas (Editions 1 to 4, 2417 names); no text of the standard is here. ISO's list in
+# solidcore/crates/solidcore-record/src/step/short_names.rs has 2407 of them, with their short names.
+#
+#   used    the reader names it and it ends in the design (PMI: when the import is asked for it)
+#   kept    stored with the part and written back unchanged
+#   named   not brought in, and the import says so (PMI: when the import is asked for it)
+#   helper  never worth a message of its own: a unit, a point, a role, a supertype, a list. It serves another record
+#   silent  lost without a message
+#
+# `cargo xtask step-records` (xtask/src/step_records.rs) fails on a record type that is missing or
+# listed twice, on `used` where the reader's code (crates/kernel-solidcore/src/step_in and
+# solidcore/crates/solidcore-step, without the writer) has no such name, on another state where it
+# has one, and when more lines say `silent` than at the merge base. Change the state of a record in the
+# pull request that changes what the reader does with it. A line that said `named` or `helper` by
+# mistake may become `silent` with an entry in this head: `# corrected: <record type>: <why>`.
+a3m_data_quality_criteria_representation helper 4-4 quality reports
+a3m_data_quality_criterion helper 4-4 quality reports
+a3m_data_quality_criterion_specific_applied_value helper 4-4 quality reports
+a3m_data_quality_inspected_model_and_the_result helper 4-4 quality reports
+a3m_data_quality_inspection_criterion_report_item helper 4-4 quality reports
+a3m_data_quality_inspection_instance_report_item helper 4-4 quality reports
+a3m_data_quality_inspection_result helper 4-4 quality reports
+a3m_data_quality_inspection_result_representation helper 4-4 quality reports
+a3m_data_quality_target_accuracy_association helper 4-4 quality reports
+a3m_detailed_report_request helper 4-4 quality reports
+a3m_equivalence_accuracy_association helper 2-4 quality reports
+a3m_equivalence_assessment_by_logical_test silent 2-4 quality reports
+a3m_equivalence_assessment_by_numerical_test silent 2-4 quality reports
+a3m_equivalence_criteria_representation helper 2-4 quality reports
+a3m_equivalence_criterion helper 2-4 quality reports
+a3m_equivalence_criterion_for_assembly helper 2-4 quality reports
+a3m_equivalence_criterion_for_shape helper 2-4 quality reports
+a3m_equivalence_criterion_of_assembly_data_structure helper 2-4 quality reports
+a3m_equivalence_criterion_of_component_property_difference helper 2-4 quality reports
+a3m_equivalence_criterion_of_detailed_assembly_data_content helper 2-4 quality reports
+a3m_equivalence_criterion_of_detailed_shape_data_content helper 2-4 quality reports
+a3m_equivalence_criterion_of_representative_assembly_property_value helper 2-4 quality reports
+a3m_equivalence_criterion_of_representative_shape_property_value helper 2-4 quality reports
+a3m_equivalence_criterion_of_shape_data_structure helper 2-4 quality reports
+a3m_equivalence_criterion_report_item_with_measured_value helper 2-4 quality reports
+a3m_equivalence_criterion_with_specified_elements silent 2-4 quality reports
+a3m_equivalence_inspection_instance_report_item helper 2-4 quality reports
+a3m_equivalence_inspection_requirement_with_values helper 2-4 quality reports
+a3m_equivalence_inspection_result_representation helper 2-4 quality reports
+a3m_equivalence_inspection_result_representation_for_assembly helper 2-4 quality reports
+a3m_equivalence_inspection_result_representation_for_shape helper 2-4 quality reports
+a3m_equivalence_summary_report_request_with_representative_value helper 2-4 quality reports
+a3m_erroneous_pmi_data helper 4-4 quality reports
+a3m_erroneous_triangulated_shape_data helper 4-4 quality reports
+a3m_extreme_instance helper 4-4 quality reports
+a3m_inapt_pmi_data helper 4-4 quality reports
+a3m_inapt_triangulated_shape_data helper 4-4 quality reports
+a3m_inspected_model_and_inspection_result_relationship helper 2-4 quality reports
+a3m_instance_report_item_with_extreme_instances helper 4-4 quality reports
+a3m_pmi_data_quality_criterion helper 4-4 quality reports
+a3m_pmi_data_quality_inspection_result silent 4-4 quality reports
+a3m_summary_report_request_with_representative_value helper 4-4 quality reports
+a3m_triangulated_shape_data_quality_criterion helper 4-4 quality reports
+a3m_triangulated_shape_data_quality_inspection_result silent 4-4 quality reports
+a3ma_assembly_and_shape_criteria_relationship helper 2-4 quality reports
+a3ma_equivalence_criterion_assessment_threshold_relationship helper 2-4 quality reports
+a3ma_equivalence_inspection_result silent 2-4 quality reports
+a3ma_length_measure_and_context_dependent_measure_pair helper 2-4 quality reports
+a3ms_equivalence_criterion_with_specified_elements silent 2-4 quality reports
+a3ms_equivalence_inspection_result silent 2-4 quality reports
+abrupt_change_of_surface_normal silent 1-4 quality reports
+abrupt_normal_change_of_adjacent_faces silent 4-4 quality reports
+abrupt_normal_change_of_adjacent_triangles silent 4-4 quality reports
+abs_function helper 1-4 formulas
+absorbed_dose_measure_with_unit helper 1-4 units and measures
+absorbed_dose_unit helper 1-4 units and measures
+abstract_variable helper 1-4 handling rules
+abstracted_expression_function helper 1-4 formulas
+acceleration_measure_with_unit helper 1-4 units and measures
+acceleration_unit helper 1-4 units and measures
+acos_function helper 1-4 formulas
+action silent 1-4 approvals, contracts, changes
+action_actual helper 2-4 approvals, contracts, changes
+action_assignment helper 1-4 approvals, contracts, changes
+action_directive silent 1-4 approvals, contracts, changes
+action_directive_relationship helper 2-4 approvals, contracts, changes
+action_happening silent 2-4 approvals, contracts, changes
+action_method silent 1-4 process plans and tasks
+action_method_assignment helper 1-4 process plans and tasks
+action_method_relationship helper 1-4 process plans and tasks
+action_method_role helper 1-4 process plans and tasks
+action_method_to_select_from silent 4-4 process plans and tasks
+action_method_with_associated_documents silent 4-4 process plans and tasks
+action_method_with_associated_documents_constrained silent 4-4 process plans and tasks
+action_property helper 1-4 process plans and tasks
+action_property_representation helper 1-4 process plans and tasks
+action_relationship helper 1-4 approvals, contracts, changes
+action_request_assignment helper 1-4 approvals, contracts, changes
+action_request_solution helper 1-4 approvals, contracts, changes
+action_request_status helper 1-4 approvals, contracts, changes
+action_resource silent 1-4 process plans and tasks
+action_resource_relationship helper 2-4 process plans and tasks
+action_resource_requirement silent 1-4 process plans and tasks
+action_resource_requirement_relationship helper 4-4 process plans and tasks
+action_resource_type helper 1-4 process plans and tasks
+action_status helper 1-4 approvals, contracts, changes
+actuated_kinematic_pair silent 1-4 joints and movement
+add_element silent 1-4 approvals, contracts, changes
+additive_manufacturing_build_plate_relationship silent 2-4 additive setup
+additive_manufacturing_setup silent 2-4 additive setup
+additive_manufacturing_setup_relationship helper 2-4 additive setup
+additive_manufacturing_setup_workpiece_relationship silent 2-4 additive setup
+additive_manufacturing_support_structure_geometry_relationship silent 2-4 additive setup
+address helper 1-4 approvals, contracts, changes
+adjacent_triangle_pair helper 4-4 quality reports
+adjacent_triangulated_face_pair helper 4-4 quality reports
+advanced_brep_shape_representation helper 1-4 exact shape
+advanced_face used 1-4 exact shape
+advisory_task_step silent 4-4 process plans and tasks
+agc_with_dimension silent 1-4 assembly constraints
+aggregate_id_attribute silent 2-4 persistent ids
+all_around_shape_aspect helper 1-4 tolerances, datums, dimensions
+alternate_product_relationship silent 1-4 spare parts, raw parts, quantities
+alternative_solution_relationship helper 2-4 requirements and evidence
+amount_of_substance_measure_with_unit helper 1-4 units and measures
+amount_of_substance_unit helper 1-4 units and measures
+analysis_assignment helper 2-4 requirements and evidence
+analysis_item silent 2-4 requirements and evidence
+analysis_model silent 2-4 requirements and evidence
+analysis_representation_context helper 2-4 units and measures
+and_expression helper 1-4 formulas
+angle_assembly_constraint_with_dimension silent 1-4 assembly constraints
+angle_direction_reference helper 1-4 plies and laminates
+angle_geometric_constraint silent 1-4 sketches and parameters
+angular_dimension silent 1-4 drawing sheets
+angular_location named 1-4 tolerances, datums, dimensions
+angular_size silent 1-4 tolerances, datums, dimensions
+angularity_tolerance used 1-4 tolerances, datums, dimensions
+annotation_curve_occurrence silent 1-4 drawn annotations
+annotation_fill_area helper 1-4 drawn annotations
+annotation_fill_area_occurrence silent 1-4 drawn annotations
+annotation_occurrence silent 1-4 drawn annotations
+annotation_occurrence_associativity helper 1-4 drawn annotations
+annotation_occurrence_relationship helper 1-4 drawn annotations
+annotation_placeholder_leader_line helper 3-4 drawn annotations
+annotation_placeholder_occurrence silent 2-4 drawn annotations
+annotation_placeholder_occurrence_with_leader_line silent 3-4 drawn annotations
+annotation_plane silent 1-4 drawn annotations
+annotation_point_occurrence silent 2-4 drawn annotations
+annotation_subfigure_occurrence silent 1-4 drawn annotations
+annotation_symbol helper 1-4 drawn annotations
+annotation_symbol_occurrence silent 1-4 drawn annotations
+annotation_text helper 1-4 drawn annotations
+annotation_text_character helper 1-4 drawn annotations
+annotation_text_occurrence silent 1-4 drawn annotations
+annotation_to_annotation_leader_line helper 3-4 drawn annotations
+annotation_to_model_leader_line helper 3-4 drawn annotations
+ap242_assignment_object_relationship helper 2-4 standard part classes, groups
+apex helper 1-4 tolerances, datums, dimensions
+apll_point helper 3-4 curves and surfaces
+apll_point_with_surface helper 3-4 curves and surfaces
+application_context helper 1-4 products and names
+application_context_element helper 1-4 products and names
+application_defined_function helper 1-4 formulas
+application_protocol_definition helper 1-4 products and names
+applied_action_assignment helper 1-4 approvals, contracts, changes
+applied_action_method_assignment helper 1-4 process plans and tasks
+applied_action_request_assignment helper 1-4 approvals, contracts, changes
+applied_approval_assignment helper 1-4 approvals, contracts, changes
+applied_approval_scope helper 4-4 approvals, contracts, changes
+applied_area helper 1-4 holes and other features
+applied_attribute_classification_assignment helper 1-4 standard part classes, groups
+applied_certification_assignment helper 1-4 approvals, contracts, changes
+applied_classification_assignment helper 1-4 standard part classes, groups
+applied_classification_assignment_relationship helper 2-4 standard part classes, groups
+applied_contract_assignment helper 1-4 approvals, contracts, changes
+applied_date_and_time_assignment helper 1-4 approvals, contracts, changes
+applied_date_assignment helper 1-4 approvals, contracts, changes
+applied_description_text_assignment silent 2-4 products and names
+applied_description_text_assignment_relationship helper 2-4 products and names
+applied_directed_action_assignment helper 2-4 approvals, contracts, changes
+applied_document_reference helper 1-4 documents
+applied_document_usage_constraint_assignment helper 1-4 documents
+applied_effectivity_assignment helper 1-4 configurations and validity
+applied_event_occurrence_assignment helper 1-4 approvals, contracts, changes
+applied_experience_assignment helper 4-4 risks, people and qualifications
+applied_experience_type_assignment helper 4-4 risks, people and qualifications
+applied_external_identification_assignment silent 1-4 parts in other files
+applied_external_identification_assignment_relationship helper 2-4 parts in other files
+applied_group_assignment helper 1-4 standard part classes, groups
+applied_identification_assignment silent 1-4 products and names
+applied_ineffectivity_assignment helper 1-4 configurations and validity
+applied_location_assignment helper 2-4 approvals, contracts, changes
+applied_location_representation_assignment helper 2-4 approvals, contracts, changes
+applied_name_assignment silent 1-4 products and names
+applied_organization_assignment helper 1-4 approvals, contracts, changes
+applied_organization_type_assignment helper 2-4 approvals, contracts, changes
+applied_organizational_project_assignment helper 1-4 approvals, contracts, changes
+applied_person_and_organization_assignment helper 1-4 approvals, contracts, changes
+applied_person_type_assignment helper 4-4 risks, people and qualifications
+applied_person_type_definition_assignment helper 4-4 risks, people and qualifications
+applied_position_in_organization_assignment helper 4-4 risks, people and qualifications
+applied_position_in_organization_assignment_group_assignment helper 4-4 risks, people and qualifications
+applied_position_in_organization_group_assignment helper 4-4 risks, people and qualifications
+applied_position_in_organization_type_assignment helper 4-4 risks, people and qualifications
+applied_presented_item helper 1-4 saved views and sections
+applied_project_group_name_assignment helper 4-4 approvals, contracts, changes
+applied_qualification_type_assignment helper 4-4 risks, people and qualifications
+applied_security_classification_assignment helper 1-4 handling rules
+applied_state_observed_assignment helper 2-4 serial numbers, lots, states
+applied_state_type_assignment helper 2-4 serial numbers, lots, states
+applied_time_interval_assignment helper 1-4 approvals, contracts, changes
+applied_usage_right helper 1-4 handling rules
+approval silent 1-4 approvals, contracts, changes
+approval_assignment helper 1-4 approvals, contracts, changes
+approval_date_time helper 1-4 approvals, contracts, changes
+approval_person_organization helper 1-4 approvals, contracts, changes
+approval_relationship helper 1-4 approvals, contracts, changes
+approval_role helper 1-4 approvals, contracts, changes
+approval_status helper 1-4 approvals, contracts, changes
+area_based_llai helper 4-4 plies and laminates
+area_in_set helper 1-4 saved views and sections
+area_measure_with_unit helper 1-4 units and measures
+area_unit used 1-4 units and measures
+area_with_outer_boundary helper 1-4 constructed solids
+array_placement_group silent 1-4 assembly structure
+ascribable_state silent 2-4 serial numbers, lots, states
+ascribable_state_relationship helper 2-4 serial numbers, lots, states
+asin_function helper 1-4 formulas
+assembly_bond_definition silent 1-4 joints and bonds between parts
+assembly_component silent 1-4 assembly structure
+assembly_component_usage used 1-4 assembly structure
+assembly_component_usage_substitute silent 1-4 assembly structure
+assembly_geometric_constraint helper 1-4 sketches and parameters
+assembly_group_component silent 1-4 assembly structure
+assembly_group_component_definition_placement_link helper 1-4 assembly structure
+assembly_joint silent 1-4 joints and bonds between parts
+assembly_shape_constraint silent 2-4 assembly constraints
+assembly_shape_constraint_item_relationship helper 2-4 assembly constraints
+assembly_shape_joint silent 2-4 assembly constraints
+assembly_shape_joint_item_relationship helper 2-4 assembly constraints
+assigned_analysis silent 2-4 requirements and evidence
+assigned_requirement silent 1-4 requirements and evidence
+assignment_object_relationship helper 2-4 standard part classes, groups
+atan_function helper 1-4 formulas
+atom_based_literal helper 1-4 formulas
+atomic_formula helper 1-4 handling rules
+attachment_slot_as_planned silent 2-4 breakdowns and interfaces
+attachment_slot_as_realized silent 2-4 breakdowns and interfaces
+attachment_slot_design silent 2-4 breakdowns and interfaces
+attachment_slot_design_to_planned helper 2-4 breakdowns and interfaces
+attachment_slot_design_to_realized helper 2-4 breakdowns and interfaces
+attachment_slot_on_product silent 2-4 breakdowns and interfaces
+attachment_slot_planned_to_realized helper 2-4 breakdowns and interfaces
+attribute_assertion helper 1-4 handling rules
+attribute_classification_assignment helper 1-4 standard part classes, groups
+attribute_language_assignment silent 1-4 products and names
+attribute_value_assignment helper 1-4 products and names
+attribute_value_role helper 1-4 approvals, contracts, changes
+auxiliary_geometric_representation_item helper 1-4 sketches and parameters
+auxiliary_leader_line helper 3-4 drawn annotations
+axis1_placement used 1-4 curves and surfaces
+axis2_placement_2d used 1-4 curves and surfaces
+axis2_placement_3d used 1-4 curves and surfaces
+b_spline_basis helper 1-4 formulas
+b_spline_curve used 1-4 curves and surfaces
+b_spline_curve_knot_locator helper 1-4 curves and surfaces
+b_spline_curve_segment helper 1-4 curves and surfaces
+b_spline_curve_with_knots used 1-4 curves and surfaces
+b_spline_function helper 1-4 formulas
+b_spline_surface used 1-4 curves and surfaces
+b_spline_surface_knot_locator helper 1-4 curves and surfaces
+b_spline_surface_patch helper 1-4 curves and surfaces
+b_spline_surface_strip helper 1-4 curves and surfaces
+b_spline_surface_with_knots used 1-4 curves and surfaces
+b_spline_volume silent 2-4 constructed solids
+b_spline_volume_with_knots silent 2-4 constructed solids
+back_chaining_rule silent 1-4 handling rules
+back_chaining_rule_body helper 1-4 handling rules
+background_colour silent 1-4 colours and styles
+banded_matrix helper 2-4 formulas
+barring_hole silent 1-4 holes and other features
+basic_round_hole silent 3-4 holes and other features
+basic_round_hole_occurrence silent 3-4 holes and other features
+basic_round_hole_occurrence_in_assembly silent 3-4 holes and other features
+basic_sparse_matrix helper 1-4 formulas
+bead silent 1-4 holes and other features
+bead_end helper 1-4 holes and other features
+between_shape_aspect helper 1-4 tolerances, datums, dimensions
+beveled_sheet_representation silent 1-4 plies and laminates
+bezier_curve used 1-4 curves and surfaces
+bezier_surface used 1-4 curves and surfaces
+bezier_volume silent 2-4 constructed solids
+binary_assembly_constraint helper 1-4 assembly constraints
+binary_boolean_expression helper 1-4 formulas
+binary_function_call helper 1-4 formulas
+binary_generic_expression helper 1-4 formulas
+binary_literal helper 1-4 formulas
+binary_numeric_expression helper 1-4 formulas
+binary_representation_item helper 1-4 properties
+block silent 1-4 constructed solids
+block_volume silent 2-4 constructed solids
+boolean_defined_function helper 1-4 formulas
+boolean_expression helper 1-4 formulas
+boolean_literal helper 1-4 formulas
+boolean_representation_item helper 1-4 properties
+boolean_result silent 1-4 constructed solids
+boolean_result_2d silent 1-4 constructed solids
+boolean_variable helper 1-4 formulas
+boss silent 1-4 holes and other features
+boss_top helper 1-4 holes and other features
+bound_parameter_environment helper 1-4 formulas
+bound_variable_semantics helper 2-4 formulas
+bound_variational_parameter silent 1-4 sketches and parameters
+boundary_curve helper 1-4 curves and surfaces
+boundary_curve_of_b_spline_or_rectangular_composite_surface helper 1-4 curves and surfaces
+bounded_curve helper 1-4 curves and surfaces
+bounded_curve_with_length helper 3-4 sketches and parameters
+bounded_pcurve helper 1-4 curves and surfaces
+bounded_surface helper 1-4 curves and surfaces
+bounded_surface_curve used 1-4 curves and surfaces
+box_domain helper 1-4 curves and surfaces
+boxed_half_space silent 1-4 constructed solids
+breakdown_context helper 1-4 breakdowns and interfaces
+breakdown_element_group_assignment helper 1-4 breakdowns and interfaces
+breakdown_element_realization silent 1-4 breakdowns and interfaces
+breakdown_element_usage silent 1-4 breakdowns and interfaces
+breakdown_of silent 1-4 breakdowns and interfaces
+brep_with_voids used 1-4 exact shape
+butt_splice_area silent 4-4 plies and laminates
+butt_splice_area_llai_specification helper 4-4 plies and laminates
+bytes_representation_item helper 1-4 properties
+calendar_date helper 1-4 approvals, contracts, changes
+camera_image helper 1-4 saved views and sections
+camera_image_2d_with_scale helper 1-4 drawing sheets
+camera_image_3d_with_scale helper 1-4 saved views and sections
+camera_model helper 1-4 saved views and sections
+camera_model_d2 silent 1-4 drawing sheets
+camera_model_d3 silent 1-4 saved views and sections
+camera_model_d3_multi_clipping silent 1-4 saved views and sections
+camera_model_d3_multi_clipping_intersection silent 1-4 saved views and sections
+camera_model_d3_multi_clipping_union silent 1-4 saved views and sections
+camera_model_d3_with_hlhsr silent 1-4 saved views and sections
+camera_model_with_light_sources silent 1-4 saved views and sections
+camera_usage helper 1-4 saved views and sections
+capacitance_measure_with_unit helper 1-4 units and measures
+capacitance_unit helper 1-4 units and measures
+cartesian_11 helper 2-4 curves and surfaces
+cartesian_complex_number_region helper 1-4 formulas
+cartesian_point used 1-4 curves and surfaces
+cartesian_transformation_operator helper 1-4 curves and surfaces
+cartesian_transformation_operator_2d helper 1-4 curves and surfaces
+cartesian_transformation_operator_3d used 1-4 curves and surfaces
+causal_consequence silent 4-4 risks, people and qualifications
+cc_design_approval helper 1-4 approvals, contracts, changes
+cc_design_certification helper 1-4 approvals, contracts, changes
+cc_design_contract helper 1-4 approvals, contracts, changes
+cc_design_date_and_time_assignment helper 1-4 approvals, contracts, changes
+cc_design_person_and_organization_assignment helper 1-4 approvals, contracts, changes
+cc_design_security_classification helper 1-4 handling rules
+cc_design_specification_reference helper 1-4 documents
+cdgc_with_dimension silent 1-4 sketches and parameters
+celsius_temperature_measure_with_unit helper 1-4 units and measures
+centre_of_symmetry named 1-4 tolerances, datums, dimensions
+certification silent 1-4 approvals, contracts, changes
+certification_assignment helper 1-4 approvals, contracts, changes
+certification_type helper 1-4 approvals, contracts, changes
+chain_based_geometric_item_specific_usage silent 1-4 assembly structure
+chain_based_item_identified_representation_usage silent 1-4 assembly structure
+chamfer silent 1-4 holes and other features
+chamfer_offset helper 1-4 holes and other features
+change silent 1-4 approvals, contracts, changes
+change_composition_relationship helper 1-4 approvals, contracts, changes
+change_element helper 1-4 approvals, contracts, changes
+change_element_sequence helper 1-4 approvals, contracts, changes
+change_group silent 1-4 approvals, contracts, changes
+change_group_assignment helper 1-4 approvals, contracts, changes
+change_request silent 1-4 approvals, contracts, changes
+character_glyph_font_usage helper 1-4 drawn annotations
+character_glyph_style_outline helper 1-4 drawn annotations
+character_glyph_style_stroke helper 1-4 drawn annotations
+character_glyph_symbol helper 1-4 drawn annotations
+character_glyph_symbol_outline helper 1-4 drawn annotations
+character_glyph_symbol_stroke helper 1-4 drawn annotations
+characteristic_data_column_header helper 1-4 standard part classes, groups
+characteristic_data_column_header_link helper 1-4 standard part classes, groups
+characteristic_data_table_header silent 1-4 standard part classes, groups
+characteristic_data_table_header_decomposition helper 1-4 standard part classes, groups
+characteristic_type helper 1-4 standard part classes, groups
+characterized_chain_based_item_within_representation helper 1-4 properties
+characterized_class silent 1-4 standard part classes, groups
+characterized_experience helper 4-4 risks, people and qualifications
+characterized_item_within_representation helper 1-4 properties
+characterized_location_object helper 2-4 properties
+characterized_object helper 1-4 properties
+characterized_object_relationship helper 2-4 properties
+characterized_person_type_definition helper 4-4 risks, people and qualifications
+characterized_product_concept_feature silent 2-4 configurations and validity
+characterized_product_concept_feature_category silent 2-4 configurations and validity
+characterized_representation helper 1-4 properties
+circle used 1-4 curves and surfaces
+circular_area helper 1-4 constructed solids
+circular_closed_profile helper 1-4 holes and other features
+circular_involute named 2-4 curves and surfaces
+circular_path silent 1-4 joints and movement
+circular_pattern silent 1-4 holes and other features
+circular_runout_tolerance used 1-4 tolerances, datums, dimensions
+class silent 1-4 standard part classes, groups
+class_by_extension silent 1-4 standard part classes, groups
+class_by_intension silent 1-4 standard part classes, groups
+class_system silent 1-4 standard part classes, groups
+class_usage_effectivity_context_assignment helper 1-4 configurations and validity
+classification_assignment helper 1-4 standard part classes, groups
+classification_assignment_relationship helper 2-4 standard part classes, groups
+classification_role helper 1-4 standard part classes, groups
+clgc_with_dimension silent 1-4 sketches and parameters
+closed_curve_style_parameters helper 1-4 colours and styles
+closed_path_profile helper 1-4 holes and other features
+closed_shell used 1-4 exact shape
+clothoid named 2-4 curves and surfaces
+coaxial_assembly_constraint silent 1-4 assembly constraints
+coaxial_geometric_constraint silent 1-4 sketches and parameters
+coaxiality_tolerance used 1-4 tolerances, datums, dimensions
+collection silent 2-4 standard part classes, groups
+collection_assignment helper 2-4 standard part classes, groups
+collection_membership helper 2-4 standard part classes, groups
+collection_relationship helper 2-4 standard part classes, groups
+collection_version silent 2-4 standard part classes, groups
+collection_version_relationship helper 2-4 standard part classes, groups
+collection_version_sequence_relationship helper 2-4 standard part classes, groups
+collection_view_definition silent 2-4 standard part classes, groups
+colour helper 1-4 colours and styles
+colour_rgb used 1-4 colours and styles
+colour_specification helper 1-4 colours and styles
+common_datum helper 1-4 tolerances, datums, dimensions
+comparison_equal helper 1-4 formulas
+comparison_expression helper 1-4 formulas
+comparison_greater helper 1-4 formulas
+comparison_greater_equal helper 1-4 formulas
+comparison_less helper 1-4 formulas
+comparison_less_equal helper 1-4 formulas
+comparison_not_equal helper 1-4 formulas
+complex_area helper 1-4 constructed solids
+complex_clause helper 1-4 handling rules
+complex_conjunctive_clause helper 1-4 handling rules
+complex_disjunctive_clause helper 1-4 handling rules
+complex_number_literal helper 1-4 formulas
+complex_number_literal_polar helper 1-4 formulas
+complex_shelled_solid silent 1-4 construction steps
+complex_triangulated_face used 1-4 triangles
+complex_triangulated_surface_set named 1-4 triangles
+component_definition helper 1-4 assembly structure
+component_feature silent 1-4 wire harness
+component_feature_joint silent 1-4 joints and bonds between parts
+component_feature_relationship helper 1-4 wire harness
+component_mating_constraint_condition silent 1-4 assembly constraints
+component_path_shape_aspect helper 1-4 wire harness
+component_terminal silent 1-4 wire harness
+composite_assembly_sequence_definition silent 1-4 plies and laminates
+composite_assembly_table silent 1-4 plies and laminates
+composite_curve named 1-4 curves and surfaces
+composite_curve_on_surface helper 1-4 curves and surfaces
+composite_curve_segment helper 1-4 curves and surfaces
+composite_curve_transition_locator helper 1-4 curves and surfaces
+composite_group_shape_aspect helper 1-4 tolerances, datums, dimensions
+composite_hole silent 1-4 holes and other features
+composite_material_designation silent 1-4 plies and laminates
+composite_shape_aspect helper 1-4 tolerances, datums, dimensions
+composite_sheet_representation silent 1-4 plies and laminates
+composite_text helper 1-4 drawn annotations
+composite_text_with_associated_curves helper 1-4 drawn annotations
+composite_text_with_blanking_box helper 1-4 drawn annotations
+composite_text_with_delineation helper 1-4 drawn annotations
+composite_text_with_extent helper 1-4 drawn annotations
+composite_unit_shape_aspect helper 1-4 tolerances, datums, dimensions
+compound_feature silent 1-4 holes and other features
+compound_representation_item helper 1-4 properties
+compound_shape_representation silent 1-4 other states of a part
+concat_expression helper 1-4 formulas
+concentricity_tolerance used 1-4 tolerances, datums, dimensions
+concept_feature_operator helper 1-4 configurations and validity
+concept_feature_relationship helper 1-4 configurations and validity
+concept_feature_relationship_with_condition helper 1-4 configurations and validity
+concurrent_action_method silent 4-4 process plans and tasks
+concurrent_task_element silent 4-4 process plans and tasks
+condition helper 2-4 configurations and validity
+conditional_concept_feature silent 1-4 configurations and validity
+conditional_configuration silent 4-4 configurations and validity
+conditional_effectivity silent 2-4 configurations and validity
+conductance_measure_with_unit helper 1-4 units and measures
+conductance_unit helper 1-4 units and measures
+configurable_item silent 1-4 configurations and validity
+configuration_design silent 1-4 configurations and validity
+configuration_effectivity silent 1-4 configurations and validity
+configuration_item silent 1-4 configurations and validity
+configuration_item_hierarchical_relationship helper 1-4 configurations and validity
+configuration_item_relationship helper 1-4 configurations and validity
+configuration_item_revision_sequence helper 1-4 configurations and validity
+configured_effectivity_assignment helper 1-4 configurations and validity
+configured_effectivity_context_assignment helper 1-4 configurations and validity
+conic helper 1-4 curves and surfaces
+conical_stepped_hole_transition helper 1-4 holes and other features
+conical_surface used 1-4 curves and surfaces
+connected_edge_set helper 1-4 free curves, wireframes
+connected_edge_sub_set helper 3-4 free curves, wireframes
+connected_edge_with_length_set_representation silent 2-2 free curves, wireframes
+connected_face_set helper 1-4 exact shape
+connected_face_sub_set helper 1-4 surfaces without a body
+connected_volume_set helper 2-3 constructed solids
+connected_volume_sub_set helper 2-3 constructed solids
+connection_definition_to_connection helper 4-4 breakdowns and interfaces
+connection_zone_based_assembly_joint silent 1-4 joints and bonds between parts
+connection_zone_interface_plane_relationship helper 1-4 wire harness
+connectivity_definition silent 2-4 wire harness
+connectivity_definition_item_relationship helper 2-4 wire harness
+constant_function helper 1-4 formulas
+constituent_shape_aspect helper 2-4 tolerances, datums, dimensions
+constrained_kinematic_motion_representation silent 1-4 joints and movement
+constructive_geometry_representation silent 1-4 reference planes, axes and points
+constructive_geometry_representation_relationship helper 1-4 reference planes, axes and points
+contact_feature silent 2-4 wire harness
+contact_feature_definition silent 2-4 wire harness
+contact_feature_definition_fit_relationship helper 2-4 wire harness
+contact_feature_fit_relationship helper 2-4 wire harness
+contact_ratio_representation helper 1-4 joints and movement
+contacting_feature silent 1-4 wire harness
+contained_acceptance silent 4-4 risks, people and qualifications
+contained_analysis silent 4-4 risks, people and qualifications
+contained_communication silent 4-4 risks, people and qualifications
+contained_estimation silent 4-4 risks, people and qualifications
+contained_evaluation silent 4-4 risks, people and qualifications
+contained_identification silent 4-4 risks, people and qualifications
+contained_treatments silent 4-4 risks, people and qualifications
+containing_message silent 2-4 handling rules
+context_dependent_action_method_relationship helper 4-4 process plans and tasks
+context_dependent_action_relationship helper 4-4 approvals, contracts, changes
+context_dependent_invisibility silent 1-4 layers and visibility
+context_dependent_kinematic_link_representation helper 1-4 joints and movement
+context_dependent_over_riding_styled_item silent 1-4 colours of single placements
+context_dependent_shape_representation used 1-4 assembly structure
+context_dependent_unit helper 1-4 units and measures
+continuous_shape_aspect helper 1-4 tolerances, datums, dimensions
+contract silent 1-4 approvals, contracts, changes
+contract_assignment helper 1-4 approvals, contracts, changes
+contract_relationship helper 1-4 approvals, contracts, changes
+contract_type helper 1-4 approvals, contracts, changes
+conversion_based_unit used 1-4 units and measures
+convex_hexahedron silent 1-4 constructed solids
+coordinated_universal_time_offset helper 1-4 approvals, contracts, changes
+coordinates_list used 1-4 triangles
+core_sample silent 4-4 plies and laminates
+core_sample_llai_specification helper 4-4 plies and laminates
+cos_function helper 1-4 formulas
+counterbore_hole_definition silent 2-4 holes and other features
+counterbore_hole_occurrence silent 2-4 holes and other features
+counterbore_hole_occurrence_in_assembly silent 2-4 holes and other features
+counterdrill_hole_definition silent 2-4 holes and other features
+counterdrill_hole_occurrence silent 2-4 holes and other features
+counterdrill_hole_occurrence_in_assembly silent 2-4 holes and other features
+countersink_hole_definition silent 2-4 holes and other features
+countersink_hole_occurrence silent 2-4 holes and other features
+countersink_hole_occurrence_in_assembly silent 2-4 holes and other features
+criterion_report_item_with_number_of_instances helper 2-4 quality reports
+criterion_report_item_with_value helper 2-4 quality reports
+cross_sectional_alternative_shape_element silent 2-4 wire harness
+cross_sectional_group_shape_element silent 2-4 wire harness
+cross_sectional_group_shape_element_with_lacing silent 2-4 wire harness
+cross_sectional_group_shape_element_with_tubular_cover silent 2-4 wire harness
+cross_sectional_occurrence_shape_element silent 2-4 wire harness
+cross_sectional_part_shape_element silent 2-4 wire harness
+csg_2d_shape_representation helper 1-4 constructed solids
+csg_primitive_solid_2d silent 1-4 constructed solids
+csg_shape_representation helper 1-4 constructed solids
+csg_solid silent 1-4 constructed solids
+csg_solid_2d silent 1-4 constructed solids
+cubic_bezier_tessellated_edge helper 2-4 curved triangles
+cubic_bezier_triangulated_face named 2-4 curved triangles
+cubic_tessellated_connecting_edge helper 2-4 curved triangles
+currency helper 1-4 units and measures
+currency_measure_with_unit helper 1-4 units and measures
+current_change_element_assignment helper 1-4 approvals, contracts, changes
+curve helper 1-4 curves and surfaces
+curve_11 helper 2-4 curves and surfaces
+curve_based_path silent 1-4 joints and movement
+curve_based_path_with_orientation silent 1-4 joints and movement
+curve_based_path_with_orientation_and_parameters silent 1-4 joints and movement
+curve_bounded_surface silent 1-4 curves and surfaces
+curve_dimension silent 1-4 drawing sheets
+curve_distance_geometric_constraint silent 1-4 sketches and parameters
+curve_length_geometric_constraint silent 1-4 sketches and parameters
+curve_replica used 1-4 curves and surfaces
+curve_segment_set silent 1-4 free curves, wireframes
+curve_smoothness_geometric_constraint silent 1-4 sketches and parameters
+curve_style silent 1-4 colours and styles
+curve_style_font helper 1-4 colours and styles
+curve_style_font_and_scaling helper 1-4 colours and styles
+curve_style_font_pattern helper 1-4 colours and styles
+curve_style_parameters_representation helper 1-4 colours and styles
+curve_style_parameters_with_ends helper 1-4 colours and styles
+curve_style_rendering helper 1-4 colours and styles
+curve_swept_solid_shape_representation helper 1-4 free curves, wireframes
+curve_with_excessive_segments silent 1-4 quality reports
+curve_with_small_curvature_radius silent 1-4 quality reports
+cyclide_segment_solid silent 1-4 constructed solids
+cylindrical_11 helper 2-4 curves and surfaces
+cylindrical_pair silent 1-4 joints and movement
+cylindrical_pair_value helper 1-4 joints and movement
+cylindrical_pair_with_range silent 1-4 joints and movement
+cylindrical_point helper 2-4 curves and surfaces
+cylindrical_surface used 1-4 curves and surfaces
+cylindrical_volume silent 2-4 constructed solids
+cylindricity_tolerance used 1-4 tolerances, datums, dimensions
+darting_area silent 4-4 plies and laminates
+darting_area_llai_specification helper 4-4 plies and laminates
+data_environment helper 1-4 material
+data_equivalence_assessment_specification helper 2-4 quality reports
+data_equivalence_criteria_representation helper 2-4 quality reports
+data_equivalence_criterion silent 2-4 quality reports
+data_equivalence_criterion_assessment_association helper 3-4 quality reports
+data_equivalence_criterion_inspection_association helper 3-4 quality reports
+data_equivalence_definition silent 2-4 quality reports
+data_equivalence_definition_relationship helper 2-4 quality reports
+data_equivalence_definition_representation_relationship helper 2-4 quality reports
+data_equivalence_inspected_element_pair helper 2-4 quality reports
+data_equivalence_inspection_criterion_report helper 2-4 quality reports
+data_equivalence_inspection_criterion_report_item helper 2-4 quality reports
+data_equivalence_inspection_instance_report helper 2-4 quality reports
+data_equivalence_inspection_instance_report_item helper 2-4 quality reports
+data_equivalence_inspection_report helper 2-4 quality reports
+data_equivalence_inspection_requirement helper 2-4 quality reports
+data_equivalence_inspection_result silent 2-4 quality reports
+data_equivalence_inspection_result_representation helper 2-4 quality reports
+data_equivalence_inspection_result_with_judgement silent 2-4 quality reports
+data_equivalence_report_request helper 2-4 quality reports
+data_quality_assessment_measurement_association helper 1-4 quality reports
+data_quality_assessment_specification helper 1-4 quality reports
+data_quality_criteria_representation helper 1-4 quality reports
+data_quality_criterion silent 1-4 quality reports
+data_quality_criterion_assessment_association helper 1-4 quality reports
+data_quality_criterion_measurement_association helper 1-4 quality reports
+data_quality_definition silent 1-4 quality reports
+data_quality_definition_relationship helper 1-4 quality reports
+data_quality_definition_representation_relationship helper 1-4 quality reports
+data_quality_inspection_criterion_report helper 1-4 quality reports
+data_quality_inspection_criterion_report_item helper 1-4 quality reports
+data_quality_inspection_instance_report helper 1-4 quality reports
+data_quality_inspection_instance_report_item helper 1-4 quality reports
+data_quality_inspection_report silent 1-4 quality reports
+data_quality_inspection_result silent 1-4 quality reports
+data_quality_inspection_result_representation helper 1-4 quality reports
+data_quality_inspection_result_with_judgement silent 1-4 quality reports
+data_quality_measurement_requirement helper 1-4 quality reports
+data_quality_report_measurement_association helper 1-4 quality reports
+data_quality_report_request helper 1-4 quality reports
+date helper 1-4 approvals, contracts, changes
+date_and_time helper 1-4 approvals, contracts, changes
+date_and_time_assignment helper 1-4 approvals, contracts, changes
+date_assignment helper 1-4 approvals, contracts, changes
+date_representation_item helper 1-4 approvals, contracts, changes
+date_role helper 1-4 approvals, contracts, changes
+date_time_representation_item helper 1-4 approvals, contracts, changes
+date_time_role helper 1-4 approvals, contracts, changes
+dated_effectivity silent 1-4 configurations and validity
+datum used 1-4 tolerances, datums, dimensions
+datum_feature used 1-4 tolerances, datums, dimensions
+datum_feature_callout silent 1-4 drawing sheets
+datum_reference helper 1-4 tolerances, datums, dimensions
+datum_reference_compartment helper 1-4 tolerances, datums, dimensions
+datum_reference_element helper 1-4 tolerances, datums, dimensions
+datum_reference_modifier_with_value helper 1-4 tolerances, datums, dimensions
+datum_system used 1-4 tolerances, datums, dimensions
+datum_system_for_composite_group_element helper 4-4 tolerances, datums, dimensions
+datum_target silent 1-4 tolerances, datums, dimensions
+datum_target_callout silent 1-4 drawing sheets
+decision_point silent 4-4 process plans and tasks
+default_model_geometric_view silent 2-4 saved views and sections
+default_tolerance_table silent 1-4 notes and tables
+default_tolerance_table_cell helper 1-4 notes and tables
+defined_character_glyph helper 1-4 drawn annotations
+defined_constraint helper 1-4 sketches and parameters
+defined_function helper 1-4 formulas
+defined_symbol helper 1-4 drawn annotations
+definite_integral_expression helper 1-4 formulas
+definite_integral_function helper 1-4 formulas
+definitional_product_definition_usage helper 2-4 assembly structure
+definitional_representation used 1-4 properties
+definitional_representation_relationship helper 1-4 properties
+definitional_representation_relationship_with_same_context helper 1-4 drawn annotations
+degenerate_pcurve helper 1-4 curves and surfaces
+degenerate_toroidal_surface used 1-4 curves and surfaces
+delete_element silent 1-4 approvals, contracts, changes
+dependent_product_definition_exchange_context helper 4-4 products and names
+dependent_variable_definition helper 2-4 formulas
+derived_shape_aspect helper 1-4 tolerances, datums, dimensions
+derived_unit used 1-4 units and measures
+derived_unit_element used 1-4 units and measures
+description_attribute silent 1-4 products and names
+description_text helper 2-4 products and names
+description_text_assignment helper 2-4 products and names
+description_text_assignment_relationship helper 2-4 products and names
+descriptive_representation_item used 1-4 properties
+design_context helper 1-4 products and names
+design_make_from_relationship silent 1-4 spare parts, raw parts, quantities
+detailed_equivalence_report_request helper 2-4 quality reports
+detailed_equivalence_report_request_with_number_of_instances helper 2-4 quality reports
+detailed_report_request helper 1-4 quality reports
+detailed_report_request_with_number_of_data helper 1-4 quality reports
+diameter_dimension silent 1-4 drawing sheets
+dielectric_constant_measure_with_unit helper 1-4 units and measures
+different_angle_of_assembly_constraint silent 2-4 quality reports
+different_assembly_centroid silent 2-4 quality reports
+different_assembly_centroid_using_notional_solid silent 2-4 quality reports
+different_assembly_constraint_type silent 2-4 quality reports
+different_assembly_volume silent 2-4 quality reports
+different_bounding_box silent 2-4 quality reports
+different_centroid silent 2-4 quality reports
+different_component_identification_via_multi_level_reference silent 2-4 quality reports
+different_component_shape silent 2-4 quality reports
+different_component_type silent 2-4 quality reports
+different_curve_length silent 2-4 quality reports
+different_length_of_assembly_constraint silent 2-4 quality reports
+different_number_of_closed_shell silent 2-4 quality reports
+different_number_of_components silent 2-4 quality reports
+different_number_of_geometric_elements silent 2-4 quality reports
+different_number_of_geometric_elements_wireframe_model silent 2-4 quality reports
+different_number_of_topological_elements silent 2-4 quality reports
+different_number_of_topological_elements_wireframe_model silent 2-4 quality reports
+different_placement_of_component silent 2-4 quality reports
+different_surface_area silent 2-4 quality reports
+different_surface_normal silent 2-4 quality reports
+different_volume silent 2-4 quality reports
+dimension_callout silent 1-4 drawing sheets
+dimension_callout_component_relationship helper 1-4 drawing sheets
+dimension_callout_relationship helper 1-4 drawing sheets
+dimension_curve helper 1-4 drawing sheets
+dimension_curve_directed_callout silent 1-4 drawing sheets
+dimension_curve_terminator helper 1-4 drawing sheets
+dimension_curve_terminator_to_projection_curve_associativity helper 1-4 drawing sheets
+dimension_pair silent 1-4 joints and movement
+dimension_related_tolerance_zone_element helper 1-4 tolerances, datums, dimensions
+dimension_text_associativity helper 1-4 drawing sheets
+dimensional_characteristic_representation helper 1-4 tolerances, datums, dimensions
+dimensional_exponents helper 1-4 units and measures
+dimensional_location named 1-4 tolerances, datums, dimensions
+dimensional_location_with_datum_feature silent 1-4 tolerances, datums, dimensions
+dimensional_location_with_normal_constraint silent 4-4 tolerances, datums, dimensions
+dimensional_location_with_path silent 1-4 tolerances, datums, dimensions
+dimensional_size named 1-4 tolerances, datums, dimensions
+dimensional_size_with_datum_feature used 1-4 tolerances, datums, dimensions
+dimensional_size_with_path silent 1-4 tolerances, datums, dimensions
+directed_action silent 1-4 approvals, contracts, changes
+directed_action_assignment helper 2-4 approvals, contracts, changes
+directed_angle helper 1-4 tolerances, datums, dimensions
+directed_dimensional_location silent 1-4 tolerances, datums, dimensions
+directed_tolerance_zone silent 2-4 tolerances, datums, dimensions
+direction used 1-4 curves and surfaces
+direction_feature_tolerance_zone silent 4-4 tolerances, datums, dimensions
+direction_shape_representation helper 1-4 free curves, wireframes
+disallowed_assembly_relationship_usage silent 1-4 quality reports
+disconnected_face_set silent 1-4 quality reports
+discontinuous_geometry helper 1-4 quality reports
+div_expression helper 1-4 formulas
+document silent 1-4 documents
+document_file silent 1-4 documents
+document_identifier helper 1-4 documents
+document_identifier_assignment helper 1-4 documents
+document_product_association helper 1-4 documents
+document_product_equivalence silent 1-4 documents
+document_reference helper 1-4 documents
+document_relationship helper 1-4 documents
+document_representation_type helper 1-4 documents
+document_type helper 1-4 documents
+document_usage_constraint helper 1-4 documents
+document_usage_constraint_assignment helper 1-4 documents
+document_usage_role helper 1-4 documents
+dose_equivalent_measure_with_unit helper 1-4 units and measures
+dose_equivalent_unit helper 1-4 units and measures
+double_offset_shelled_solid silent 1-4 construction steps
+draped_defined_transformation helper 1-4 plies and laminates
+draped_orientation_angle helper 2-4 plies and laminates
+draughting_annotation_occurrence silent 1-4 drawn annotations
+draughting_callout silent 1-4 drawn annotations
+draughting_callout_relationship helper 1-4 drawn annotations
+draughting_elements helper 1-4 drawing sheets
+draughting_model helper 1-4 saved views and sections
+draughting_model_item_association helper 1-4 drawn annotations
+draughting_model_item_association_with_external_image_placement helper 4-4 drawn annotations
+draughting_model_item_association_with_placeholder helper 2-4 drawn annotations
+draughting_pre_defined_colour used 1-4 colours and styles
+draughting_pre_defined_curve_font helper 1-4 colours and styles
+draughting_pre_defined_text_font helper 1-4 drawn annotations
+draughting_specification_reference helper 2-4 documents
+draughting_subfigure_representation helper 1-4 drawing sheets
+draughting_symbol_representation helper 1-4 drawing sheets
+draughting_text_literal_with_delineation helper 1-4 drawn annotations
+draughting_title helper 1-4 drawing sheets
+drawing_definition silent 1-4 drawing sheets
+drawing_revision silent 1-4 drawing sheets
+drawing_revision_sequence helper 1-4 drawing sheets
+drawing_sheet_layout helper 1-4 drawing sheets
+drawing_sheet_revision silent 1-4 drawing sheets
+drawing_sheet_revision_sequence helper 1-4 drawing sheets
+drawing_sheet_revision_usage helper 1-4 drawing sheets
+dupin_cyclide_surface named 2-4 curves and surfaces
+duplicated_datum silent 4-4 quality reports
+eccentric_cone silent 1-4 constructed solids
+eccentric_conical_volume silent 2-4 constructed solids
+edge helper 1-4 exact shape
+edge_based_topological_representation_with_length_constraint helper 3-4 free curves, wireframes
+edge_based_wireframe_model silent 1-4 free curves, wireframes
+edge_based_wireframe_shape_representation helper 1-4 free curves, wireframes
+edge_blended_solid helper 1-4 construction steps
+edge_bounded_curve_with_length silent 3-4 free curves, wireframes
+edge_curve used 1-4 exact shape
+edge_loop used 1-4 exact shape
+edge_round silent 1-4 holes and other features
+edge_sealing silent 4-4 plies and laminates
+edge_sealing_llai_specification helper 4-4 plies and laminates
+edge_with_excessive_segments silent 1-4 quality reports
+edge_with_length silent 2-2 free curves, wireframes
+effectivity silent 1-4 configurations and validity
+effectivity_assignment helper 1-4 configurations and validity
+effectivity_context_assignment helper 1-4 configurations and validity
+effectivity_context_role helper 1-4 configurations and validity
+effectivity_relationship helper 1-4 configurations and validity
+electric_charge_measure_with_unit helper 1-4 units and measures
+electric_charge_unit helper 1-4 units and measures
+electric_current_measure_with_unit helper 1-4 units and measures
+electric_current_unit helper 1-4 units and measures
+electric_potential_measure_with_unit helper 1-4 units and measures
+electric_potential_unit helper 1-4 units and measures
+elementary_brep_shape_representation helper 1-4 exact shape
+elementary_function helper 1-4 formulas
+elementary_space helper 1-4 formulas
+elementary_surface helper 1-4 curves and surfaces
+ellipse used 1-4 curves and surfaces
+ellipsoid silent 1-4 constructed solids
+ellipsoid_volume silent 2-4 constructed solids
+elliptic_area helper 1-4 constructed solids
+end_task silent 4-4 process plans and tasks
+energy_measure_with_unit helper 1-4 units and measures
+energy_unit helper 1-4 units and measures
+entirely_narrow_face silent 1-4 quality reports
+entirely_narrow_solid silent 1-4 quality reports
+entirely_narrow_surface silent 1-4 quality reports
+entity_assertion helper 1-4 handling rules
+enum_reference_prefix helper 1-4 properties
+envelope silent 2-4 handling rules
+envelope_relationship helper 2-4 handling rules
+environment helper 1-4 formulas
+equal_parameter_constraint silent 1-4 sketches and parameters
+equals_expression helper 1-4 formulas
+equivalence_instance_report_item_with_notable_instances helper 2-4 quality reports
+equivalence_notable_instance helper 2-4 quality reports
+erroneous_b_spline_curve_definition silent 1-4 quality reports
+erroneous_b_spline_surface_definition silent 1-4 quality reports
+erroneous_data helper 1-4 quality reports
+erroneous_geometry helper 1-4 quality reports
+erroneous_manifold_solid_brep helper 1-4 quality reports
+erroneous_pmi_representation helper 4-4 quality reports
+erroneous_relation_of_pmi_and_feature helper 4-4 quality reports
+erroneous_topology helper 1-4 quality reports
+erroneous_topology_and_geometry_relationship helper 1-4 quality reports
+evaluated_characteristic silent 1-4 serial numbers, lots, states
+evaluated_characteristic_of_product_as_individual_test_result silent 1-4 serial numbers, lots, states
+evaluated_degenerate_pcurve helper 1-4 curves and surfaces
+evaluation_product_definition silent 1-4 requirements and evidence
+event_occurrence silent 1-4 approvals, contracts, changes
+event_occurrence_assignment helper 1-4 approvals, contracts, changes
+event_occurrence_characterized_object helper 4-4 approvals, contracts, changes
+event_occurrence_relationship helper 1-4 approvals, contracts, changes
+event_occurrence_role helper 1-4 approvals, contracts, changes
+event_probability silent 4-4 risks, people and qualifications
+evidence silent 2-4 requirements and evidence
+excessive_use_of_groups silent 1-4 quality reports
+excessive_use_of_layers silent 1-4 quality reports
+excessively_high_degree_curve silent 1-4 quality reports
+excessively_high_degree_surface silent 1-4 quality reports
+exclusive_product_concept_feature_category silent 1-4 configurations and validity
+executed_action silent 1-4 approvals, contracts, changes
+exit_loop silent 4-4 process plans and tasks
+exp_function helper 1-4 formulas
+expanded_uncertainty helper 1-4 units and measures
+experience silent 4-4 risks, people and qualifications
+experience_assignment helper 4-4 risks, people and qualifications
+experience_role helper 4-4 risks, people and qualifications
+experience_type silent 4-4 risks, people and qualifications
+experience_type_assignment helper 4-4 risks, people and qualifications
+experience_type_relationship helper 4-4 risks, people and qualifications
+experience_type_role helper 4-4 risks, people and qualifications
+explicit_composite_hole silent 2-4 holes and other features
+explicit_constraint helper 1-4 sketches and parameters
+explicit_geometric_constraint helper 1-4 sketches and parameters
+explicit_procedural_geometric_representation_item_relationship helper 1-4 construction steps
+explicit_procedural_representation_item_relationship helper 1-4 construction steps
+explicit_procedural_representation_relationship helper 1-4 construction steps
+explicit_procedural_shape_representation_relationship helper 1-4 construction steps
+explicit_round_hole silent 2-4 holes and other features
+explicit_table_function helper 1-4 formulas
+expression helper 1-4 formulas
+expression_conversion_based_unit helper 1-4 units and measures
+expression_denoted_function helper 1-4 formulas
+expression_extension_numeric helper 1-4 formulas
+expression_extension_string helper 1-4 formulas
+expression_extension_to_select helper 1-4 formulas
+extended_tuple_space helper 1-4 formulas
+extension helper 1-4 tolerances, datums, dimensions
+extent helper 1-4 holes and other features
+external_class_library silent 1-4 standard part classes, groups
+external_identification_assignment helper 1-4 parts in other files
+external_identification_assignment_relationship helper 2-4 parts in other files
+external_image_placement_in_callout helper 4-4 drawn annotations
+external_source helper 1-4 parts in other files
+external_source_relationship helper 1-4 parts in other files
+externally_conditioned_data_quality_criteria_representation helper 1-4 quality reports
+externally_conditioned_data_quality_criterion silent 1-4 quality reports
+externally_conditioned_data_quality_inspection_instance_report_item helper 1-4 quality reports
+externally_conditioned_data_quality_inspection_result silent 1-4 quality reports
+externally_conditioned_data_quality_inspection_result_representation helper 1-4 quality reports
+externally_defined_character_glyph helper 1-4 drawn annotations
+externally_defined_class silent 1-4 standard part classes, groups
+externally_defined_colour silent 1-4 colours and styles
+externally_defined_context_dependent_unit helper 1-4 units and measures
+externally_defined_conversion_based_unit helper 1-4 units and measures
+externally_defined_currency helper 1-4 units and measures
+externally_defined_curve_font helper 1-4 colours and styles
+externally_defined_dimension_definition silent 1-4 tolerances, datums, dimensions
+externally_defined_feature_definition silent 1-4 holes and other features
+externally_defined_general_property silent 1-4 documents
+externally_defined_hatch_style silent 1-4 colours and styles
+externally_defined_item helper 1-4 documents
+externally_defined_item_relationship helper 1-4 documents
+externally_defined_item_with_multiple_references helper 1-4 documents
+externally_defined_marker helper 1-4 colours and styles
+externally_defined_picture_representation_item helper 1-4 drawn annotations
+externally_defined_representation silent 1-4 other states of a part
+externally_defined_representation_item helper 1-4 other states of a part
+externally_defined_string helper 1-4 documents
+externally_defined_style helper 1-4 colours and styles
+externally_defined_symbol helper 1-4 drawn annotations
+externally_defined_terminator_symbol helper 1-4 drawn annotations
+externally_defined_text_font helper 1-4 drawn annotations
+externally_defined_tile helper 1-4 colours and styles
+externally_defined_tile_style silent 1-4 colours and styles
+externally_listed_data helper 1-4 formulas
+extreme_instance helper 1-4 quality reports
+extreme_patch_width_variation silent 1-4 quality reports
+extruded_area_solid silent 1-4 constructed solids
+extruded_face_solid silent 1-4 construction steps
+extruded_face_solid_with_draft_angle silent 1-4 construction steps
+extruded_face_solid_with_multiple_draft_angles silent 1-4 construction steps
+extruded_face_solid_with_trim_conditions silent 1-4 construction steps
+face used 1-4 exact shape
+face_based_surface_model silent 1-4 surfaces without a body
+face_bound used 1-4 exact shape
+face_outer_bound used 1-4 exact shape
+face_shape_representation helper 1-4 free curves, wireframes
+face_shape_representation_relationship helper 1-4 free curves, wireframes
+face_surface used 1-4 exact shape
+face_surface_shape_aspect helper 4-4 exact shape
+face_surface_with_excessive_patches_in_one_direction silent 1-4 quality reports
+faceted_brep used 1-4 exact shape
+faceted_brep_shape_representation helper 1-4 exact shape
+faceted_primitive silent 1-4 constructed solids
+fact_type helper 1-4 handling rules
+feature_component_definition helper 1-4 holes and other features
+feature_component_relationship helper 1-4 holes and other features
+feature_definition silent 1-4 holes and other features
+feature_definition_with_connection_area silent 1-4 holes and other features
+feature_for_datum_target_relationship helper 1-4 tolerances, datums, dimensions
+feature_in_panel silent 1-4 holes and other features
+feature_pattern silent 1-4 holes and other features
+fiber_orientation_angle_tolerance_deviation_area silent 4-4 plies and laminates
+fiber_orientation_angle_tolerance_deviation_area_llai_specification helper 4-4 plies and laminates
+fill_area_style helper 1-4 colours and styles
+fill_area_style_colour helper 1-4 colours and styles
+fill_area_style_hatching silent 1-4 colours and styles
+fill_area_style_tile_coloured_region helper 1-4 colours and styles
+fill_area_style_tile_curve_with_style helper 1-4 colours and styles
+fill_area_style_tile_symbol_with_style helper 1-4 drawn annotations
+fill_area_style_tiles silent 1-4 colours and styles
+fillet silent 1-4 holes and other features
+final_solution silent 2-4 requirements and evidence
+finite_function helper 1-4 formulas
+finite_integer_interval helper 1-4 formulas
+finite_real_interval helper 1-4 formulas
+finite_space helper 1-4 formulas
+fixed_constituent_assembly_constraint silent 1-4 assembly constraints
+fixed_element_geometric_constraint silent 1-4 sketches and parameters
+fixed_instance_attribute_set helper 1-4 sketches and parameters
+fixed_reference_swept_surface named 2-4 curves and surfaces
+flat_face silent 1-4 holes and other features
+flat_pattern_ply_representation_relationship helper 1-4 plies and laminates
+flatness_tolerance used 1-4 tolerances, datums, dimensions
+force_measure_with_unit helper 1-4 units and measures
+force_unit helper 1-4 units and measures
+format_function helper 1-4 formulas
+forward_chaining_rule silent 1-4 handling rules
+forward_chaining_rule_premise helper 1-4 handling rules
+founded_item helper 1-4 units and measures
+free_edge silent 1-4 quality reports
+free_form_assignment silent 1-4 sketches and parameters
+free_form_constraint helper 1-4 sketches and parameters
+free_form_relation helper 1-4 formulas
+free_kinematic_motion_representation silent 1-4 joints and movement
+free_variable_semantics helper 2-4 formulas
+frequency_measure_with_unit helper 1-4 units and measures
+frequency_unit helper 1-4 units and measures
+frozen_assignment silent 1-4 sketches and parameters
+fully_constrained_pair silent 1-4 joints and movement
+func helper 1-4 handling rules
+function_application helper 1-4 formulas
+function_space helper 1-4 formulas
+functional_breakdown_context helper 1-4 breakdowns and interfaces
+functional_element_usage silent 1-4 breakdowns and interfaces
+functionally_defined_transformation silent 1-4 assembly structure
+g1_discontinuity_between_adjacent_faces silent 1-4 quality reports
+g1_discontinuous_curve silent 1-4 quality reports
+g1_discontinuous_surface silent 1-4 quality reports
+g2_discontinuity_between_adjacent_faces silent 1-4 quality reports
+g2_discontinuous_curve silent 1-4 quality reports
+g2_discontinuous_surface silent 1-4 quality reports
+gap_between_adjacent_edges_in_loop silent 1-4 quality reports
+gap_between_edge_and_base_surface silent 1-4 quality reports
+gap_between_faces_related_to_an_edge silent 1-4 quality reports
+gap_between_pcurves_related_to_an_edge silent 1-4 quality reports
+gap_between_vertex_and_base_surface silent 1-4 quality reports
+gap_between_vertex_and_edge silent 1-4 quality reports
+gap_in_triangulated_face silent 4-4 quality reports
+gap_in_triangulated_shell_or_solid silent 4-4 quality reports
+gear silent 1-4 holes and other features
+gear_pair silent 1-4 joints and movement
+gear_pair_value helper 1-4 joints and movement
+gear_pair_with_range silent 1-4 joints and movement
+general_datum_reference helper 1-4 tolerances, datums, dimensions
+general_feature silent 1-4 holes and other features
+general_linear_function helper 1-4 formulas
+general_material_property silent 1-4 material
+general_part_feature_without_pmi silent 4-4 quality reports
+general_property silent 1-4 properties
+general_property_association helper 1-4 properties
+general_property_relationship helper 1-4 properties
+generated_finite_numeric_space helper 1-4 formulas
+generic_character_glyph_symbol helper 1-4 drawn annotations
+generic_expression helper 1-4 formulas
+generic_literal helper 1-4 formulas
+generic_product_definition_reference helper 1-4 assembly structure
+generic_property_relationship helper 2-4 properties
+generic_variable helper 1-4 formulas
+geometric_alignment helper 1-4 tolerances, datums, dimensions
+geometric_contact helper 1-4 tolerances, datums, dimensions
+geometric_curve_set named 1-4 free curves, wireframes
+geometric_gap_in_topology helper 1-4 quality reports
+geometric_intersection helper 1-4 tolerances, datums, dimensions
+geometric_item_specific_usage used 1-4 assembly structure
+geometric_model_element_relationship silent 1-4 free curves, wireframes
+geometric_representation_context used 1-4 units and measures
+geometric_representation_context_with_parameter helper 1-4 units and measures
+geometric_representation_item helper 1-4 properties
+geometric_set silent 1-4 free curves, wireframes
+geometric_tolerance used 1-4 tolerances, datums, dimensions
+geometric_tolerance_auxiliary_classification silent 2-4 tolerances, datums, dimensions
+geometric_tolerance_related_to_edge silent 4-4 quality reports
+geometric_tolerance_relationship silent 1-4 tolerances, datums, dimensions
+geometric_tolerance_with_datum_reference used 1-4 tolerances, datums, dimensions
+geometric_tolerance_with_defined_area_unit silent 1-4 tolerances, datums, dimensions
+geometric_tolerance_with_defined_unit silent 1-4 tolerances, datums, dimensions
+geometric_tolerance_with_maximum_tolerance silent 1-4 tolerances, datums, dimensions
+geometric_tolerance_with_modifiers used 1-4 tolerances, datums, dimensions
+geometrical_tolerance_callout silent 1-4 drawing sheets
+geometrically_bounded_2d_wireframe_representation helper 1-4 free curves, wireframes
+geometrically_bounded_surface_shape_representation helper 1-4 surfaces without a body
+geometrically_bounded_wireframe_shape_representation helper 1-4 free curves, wireframes
+geometry_to_topology_item_association silent 3-4 exact shape
+geometry_to_topology_model_association silent 3-4 exact shape
+geometry_with_local_irregularity helper 1-4 quality reports
+geometry_with_local_near_degeneracy helper 1-4 quality reports
+global_assignment silent 1-4 sketches and parameters
+global_uncertainty_assigned_context used 1-4 units and measures
+global_unit_assigned_context used 1-4 units and measures
+gps_filter helper 2-4 surface texture, hardness
+gps_filtration_specification silent 2-4 surface texture, hardness
+ground_fact helper 1-4 handling rules
+group silent 1-4 standard part classes, groups
+group_assignment helper 1-4 standard part classes, groups
+group_geometric_tolerance_with_datum_system_reference silent 4-4 tolerances, datums, dimensions
+group_relationship helper 1-4 standard part classes, groups
+guide_curve silent 4-4 plies and laminates
+guide_curve_llai_specification helper 4-4 plies and laminates
+half_space_2d silent 1-4 constructed solids
+half_space_solid silent 1-4 constructed solids
+hardness_representation silent 1-4 surface texture, hardness
+harness_node silent 2-4 wire harness
+harness_segment silent 2-4 wire harness
+hash_based_v5_uuid_attribute silent 4-4 persistent ids
+hexahedron_volume silent 2-4 constructed solids
+hidden_element_over_riding_styled_item silent 1-4 colours and styles
+hierarchical_interface_connection silent 2-4 breakdowns and interfaces
+high_degree_axi_symmetric_surface silent 1-4 quality reports
+high_degree_conic silent 1-4 quality reports
+high_degree_linear_curve silent 1-4 quality reports
+high_degree_planar_surface silent 1-4 quality reports
+high_order_kinematic_pair helper 1-4 joints and movement
+hole_bottom helper 1-4 holes and other features
+hole_in_panel silent 1-4 holes and other features
+homogeneous_linear_function helper 1-4 formulas
+homokinetic_pair silent 1-4 joints and movement
+hybrid_brep_edge_assignment silent 4-4 curved triangles
+hybrid_brep_face_assignment silent 4-4 curved triangles
+hybrid_brep_shape_representation helper 4-4 curved triangles
+hybrid_brep_vertex_assignment silent 4-4 curved triangles
+hyperbola used 1-4 curves and surfaces
+id_attribute silent 1-4 persistent ids
+identification_assignment helper 1-4 products and names
+identification_assignment_relationship helper 2-4 products and names
+identification_dependent_product_definition_exchange_context helper 4-4 products and names
+identification_role helper 1-4 products and names
+idrm_classification_assignment helper 2-4 approvals, contracts, changes
+illuminance_measure_with_unit helper 1-4 units and measures
+illuminance_unit helper 1-4 units and measures
+implicit_explicit_positioned_sketch_relationship helper 1-4 sketches and parameters
+implicit_intersection_curve helper 1-4 sketches and parameters
+implicit_model_intersection_curve helper 1-4 sketches and parameters
+implicit_planar_curve helper 1-4 sketches and parameters
+implicit_planar_intersection_point helper 1-4 sketches and parameters
+implicit_planar_projection_point helper 1-4 sketches and parameters
+implicit_point_on_plane helper 1-4 sketches and parameters
+implicit_projected_curve helper 1-4 sketches and parameters
+implicit_silhouette_curve helper 1-4 sketches and parameters
+imported_curve_function helper 1-4 formulas
+imported_point_function helper 1-4 formulas
+imported_surface_function helper 1-4 formulas
+imported_volume_function helper 1-4 formulas
+in_zone helper 2-4 plies and laminates
+inappropriate_element_visibility silent 1-4 quality reports
+inappropriate_use_of_layer silent 1-4 quality reports
+inapt_data helper 1-4 quality reports
+inapt_geometry helper 1-4 quality reports
+inapt_manifold_solid_brep helper 1-4 quality reports
+inapt_pmi_representation helper 4-4 quality reports
+inapt_relation_of_pmi_and_feature helper 4-4 quality reports
+inapt_topology helper 1-4 quality reports
+inapt_topology_and_geometry_relationship helper 1-4 quality reports
+incidence_assembly_constraint silent 1-4 assembly constraints
+incidence_geometric_constraint silent 1-4 sketches and parameters
+included_text_block helper 1-4 drawn annotations
+inclusion_product_concept_feature silent 1-4 configurations and validity
+inconsistent_adjacent_face_normals silent 1-4 quality reports
+inconsistent_angle_between_annotation_value_and_shape silent 4-4 quality reports
+inconsistent_curve_transition_code silent 1-4 quality reports
+inconsistent_edge_and_curve_directions silent 1-4 quality reports
+inconsistent_element_reference silent 1-4 quality reports
+inconsistent_face_and_closed_shell_normals silent 1-4 quality reports
+inconsistent_face_and_surface_normals silent 1-4 quality reports
+inconsistent_feature_for_range_symbol silent 4-4 quality reports
+inconsistent_length_between_annotation_value_and_shape silent 4-4 quality reports
+inconsistent_normals_of_adjacent_faces silent 4-4 quality reports
+inconsistent_normals_of_adjacent_triangles silent 4-4 quality reports
+inconsistent_surface_transition_code silent 1-4 quality reports
+inconsistent_triangle_normal_and_normal_at_vertex silent 4-4 quality reports
+incorrect_datum_reference_by_datum_target silent 4-4 quality reports
+incorrect_geometric_relation_of_datum_and_toleranced_feature silent 4-4 quality reports
+incorrect_relation_of_geometric_tolerance_and_datum_feature silent 4-4 quality reports
+incorrect_relation_of_geometric_tolerance_and_feature silent 4-4 quality reports
+incorrect_relation_of_geometric_tolerance_modifier_to_feature silent 4-4 quality reports
+incorrect_spatial_arrangement_of_datum_targets silent 4-4 quality reports
+incorrect_unit_of_tolerance_value silent 4-4 quality reports
+independent_limits_of_linear_dimensional_size_characteristic_representation silent 4-4 tolerances, datums, dimensions
+index_expression helper 1-4 formulas
+indirectly_selected_elements helper 1-4 quality reports
+indirectly_selected_shape_elements helper 1-4 quality reports
+indistinct_curve_knots silent 1-4 quality reports
+indistinct_surface_knots silent 1-4 quality reports
+inductance_measure_with_unit helper 1-4 units and measures
+inductance_unit helper 1-4 units and measures
+information_right silent 1-4 handling rules
+information_usage_right silent 1-4 handling rules
+inner_void_in_triangulated_solid silent 4-4 quality reports
+instance_attribute_reference helper 1-4 sketches and parameters
+instance_report_item_with_extreme_instances helper 1-4 quality reports
+instance_usage_context_assignment helper 1-4 assembly structure
+instanced_feature silent 1-4 holes and other features
+insufficiently_constrained_datum_system silent 4-4 quality reports
+int_literal helper 1-4 formulas
+int_numeric_variable helper 1-4 formulas
+int_value_function helper 1-4 formulas
+integer_defined_function helper 1-4 formulas
+integer_interval_from_min helper 1-4 formulas
+integer_interval_to_max helper 1-4 formulas
+integer_representation_item helper 1-4 properties
+integer_tuple_literal helper 1-4 formulas
+interface_component silent 2-4 breakdowns and interfaces
+interface_connection silent 2-4 breakdowns and interfaces
+interface_connector_as_planned silent 2-4 breakdowns and interfaces
+interface_connector_as_realized silent 2-4 breakdowns and interfaces
+interface_connector_definition silent 2-4 breakdowns and interfaces
+interface_connector_design silent 2-4 breakdowns and interfaces
+interface_connector_design_to_planned helper 2-4 breakdowns and interfaces
+interface_connector_design_to_realized helper 2-4 breakdowns and interfaces
+interface_connector_occurrence silent 2-4 breakdowns and interfaces
+interface_connector_planned_to_realized helper 2-4 breakdowns and interfaces
+interface_connector_version silent 2-4 breakdowns and interfaces
+interface_definition_connection helper 2-4 breakdowns and interfaces
+interface_definition_for helper 2-4 breakdowns and interfaces
+interface_specification_definition silent 2-4 breakdowns and interfaces
+interface_specification_version silent 2-4 breakdowns and interfaces
+interfaced_group_component silent 1-4 breakdowns and interfaces
+interpolated_configuration_representation silent 1-4 joints and movement
+interpolated_configuration_segment helper 1-4 joints and movement
+interpolated_configuration_sequence silent 1-4 joints and movement
+intersecting_connected_face_sets silent 1-4 quality reports
+intersecting_loops_in_face silent 1-4 quality reports
+intersecting_shells_in_solid silent 1-4 quality reports
+intersection_curve used 1-4 curves and surfaces
+interval_expression helper 1-4 formulas
+invisibility used 1-4 layers and visibility
+iso4217_currency helper 1-4 units and measures
+item_defined_transformation used 1-4 assembly structure
+item_identified_representation_usage helper 1-4 assembly structure
+item_link_motion_relationship helper 1-4 joints and movement
+joggle silent 1-4 holes and other features
+joggle_termination helper 1-4 holes and other features
+kinematic_analysis_consistency silent 1-4 joints and movement
+kinematic_analysis_result silent 1-4 joints and movement
+kinematic_control silent 1-4 joints and movement
+kinematic_joint silent 1-4 joints and movement
+kinematic_link silent 1-4 joints and movement
+kinematic_link_representation helper 1-4 joints and movement
+kinematic_link_representation_association helper 1-4 joints and movement
+kinematic_loop helper 1-4 joints and movement
+kinematic_pair helper 1-4 joints and movement
+kinematic_path helper 1-4 joints and movement
+kinematic_path_defined_by_curves silent 1-4 joints and movement
+kinematic_path_defined_by_nodes silent 1-4 joints and movement
+kinematic_path_segment helper 1-4 joints and movement
+kinematic_property_definition_representation helper 1-4 joints and movement
+kinematic_property_mechanism_representation helper 1-4 joints and movement
+kinematic_property_topology_representation helper 1-4 joints and movement
+kinematic_topology_directed_structure helper 1-4 joints and movement
+kinematic_topology_network_structure helper 1-4 joints and movement
+kinematic_topology_structure helper 1-4 joints and movement
+kinematic_topology_substructure helper 1-4 joints and movement
+kinematic_topology_tree_structure helper 1-4 joints and movement
+known_source helper 1-4 parts in other files
+laid_defined_transformation helper 1-4 plies and laminates
+laid_orientation_angle helper 2-4 plies and laminates
+laminate_table silent 1-4 plies and laminates
+language helper 1-4 products and names
+language_dependent_product_definition_exchange_context helper 4-4 products and names
+large_aspect_ratio_triangle silent 4-4 quality reports
+large_number_of_triangles silent 4-4 quality reports
+leader_curve silent 1-4 drawn annotations
+leader_directed_callout silent 1-4 drawn annotations
+leader_directed_dimension silent 1-4 drawing sheets
+leader_terminator silent 1-4 drawn annotations
+length_function helper 1-4 formulas
+length_measure_with_unit helper 1-4 units and measures
+length_unit used 1-4 units and measures
+light_source silent 1-4 saved views and sections
+light_source_ambient silent 1-4 saved views and sections
+light_source_directional silent 1-4 saved views and sections
+light_source_positional silent 1-4 saved views and sections
+light_source_spot silent 1-4 saved views and sections
+like_expression helper 1-4 formulas
+limited_length_area_indicator silent 4-4 plies and laminates
+limits_and_fits helper 1-4 tolerances, datums, dimensions
+line used 1-4 curves and surfaces
+line_and_point_on_plane helper 4-4 curves and surfaces
+line_based_llai helper 4-4 plies and laminates
+line_on_plane_pcurve helper 4-4 curves and surfaces
+line_profile_tolerance used 1-4 tolerances, datums, dimensions
+linear_array_component_definition_link helper 1-4 assembly structure
+linear_array_placement_group_component silent 1-4 assembly structure
+linear_dimension silent 1-4 drawing sheets
+linear_flexible_and_pinion_pair silent 1-4 joints and movement
+linear_flexible_and_planar_curve_pair silent 1-4 joints and movement
+linear_flexible_link_representation helper 1-4 joints and movement
+linear_path silent 1-4 joints and movement
+linear_profile helper 1-4 holes and other features
+linearized_table_function helper 1-4 formulas
+link_motion_relationship helper 1-4 joints and movement
+link_motion_representation_along_path silent 1-4 joints and movement
+link_motion_transformation helper 1-4 joints and movement
+listed_complex_number_data helper 2-4 formulas
+listed_data helper 1-4 formulas
+listed_integer_data helper 2-4 formulas
+listed_logical_data helper 2-4 formulas
+listed_product_space helper 1-4 formulas
+listed_real_data helper 2-4 formulas
+listed_string_data helper 2-4 formulas
+literal_conjunction helper 1-4 handling rules
+literal_disjunction helper 1-4 handling rules
+literal_number helper 1-4 formulas
+local_b_spline helper 2-4 curves and surfaces
+local_time helper 1-4 approvals, contracts, changes
+locally_refined_spline_curve named 2-4 curves and surfaces
+locally_refined_spline_surface named 2-4 curves and surfaces
+locally_refined_spline_volume silent 2-4 constructed solids
+location silent 2-4 approvals, contracts, changes
+location_assignment helper 2-4 approvals, contracts, changes
+location_in_aggregate_representation_item helper 1-4 approvals, contracts, changes
+location_relationship helper 2-4 approvals, contracts, changes
+location_representation_assignment helper 2-4 approvals, contracts, changes
+location_representation_relationship helper 4-4 approvals, contracts, changes
+location_representation_role helper 2-4 approvals, contracts, changes
+location_role helper 2-4 approvals, contracts, changes
+location_shape_representation helper 1-4 free curves, wireframes
+locator helper 1-4 holes and other features
+log10_function helper 1-4 formulas
+log2_function helper 1-4 formulas
+log_function helper 1-4 formulas
+logical_literal helper 1-4 formulas
+logical_representation_item helper 1-4 properties
+loop helper 1-4 exact shape
+looping_element silent 4-4 process plans and tasks
+loss_tangent_measure_with_unit helper 1-4 units and measures
+lot_effectivity silent 1-4 configurations and validity
+low_order_kinematic_pair silent 1-4 joints and movement
+low_order_kinematic_pair_value helper 1-4 joints and movement
+low_order_kinematic_pair_with_motion_coupling helper 1-4 joints and movement
+low_order_kinematic_pair_with_range silent 1-4 joints and movement
+luminous_flux_measure_with_unit helper 1-4 units and measures
+luminous_flux_unit helper 1-4 units and measures
+luminous_intensity_measure_with_unit helper 1-4 units and measures
+luminous_intensity_unit helper 1-4 units and measures
+machining_process_executable silent 2-4 process plans and tasks
+magnetic_flux_density_measure_with_unit helper 1-4 units and measures
+magnetic_flux_density_unit helper 1-4 units and measures
+magnetic_flux_measure_with_unit helper 1-4 units and measures
+magnetic_flux_unit helper 1-4 units and measures
+make_from_feature_relationship helper 1-4 holes and other features
+make_from_usage_option silent 1-4 spare parts, raw parts, quantities
+manifold_solid_brep used 1-4 exact shape
+manifold_subsurface_shape_representation helper 1-4 surfaces without a body
+manifold_surface_shape_representation helper 1-4 surfaces without a body
+manufacturing_edge_of_part silent 4-4 plies and laminates
+manufacturing_edge_of_part_llai_specification helper 4-4 plies and laminates
+manufacturing_edge_of_ply silent 4-4 plies and laminates
+manufacturing_edge_of_ply_llai_specification helper 4-4 plies and laminates
+mapped_item used 1-4 assembly structure
+marking silent 1-4 holes and other features
+mass_measure_with_unit helper 1-4 units and measures
+mass_unit used 1-4 units and measures
+mated_part_relationship silent 1-4 assembly constraints
+material_designation silent 1-4 material
+material_designation_characterization helper 1-4 material
+material_property silent 1-4 material
+material_property_representation helper 1-4 material
+mathematical_description helper 2-4 formulas
+maths_boolean_variable helper 2-4 formulas
+maths_enum_literal helper 1-4 formulas
+maths_function helper 1-4 formulas
+maths_integer_variable helper 2-4 formulas
+maths_real_variable helper 2-4 formulas
+maths_space helper 1-4 formulas
+maths_string_variable helper 2-4 formulas
+maths_tuple_literal helper 1-4 formulas
+maths_value_precision_qualifier helper 2-4 formulas
+maths_variable helper 1-4 formulas
+mating_material silent 2-4 assembly constraints
+mating_material_items helper 2-4 assembly constraints
+maximum_function helper 1-4 formulas
+measure_qualification helper 1-4 tolerances, datums, dimensions
+measure_representation_item used 1-4 units and measures
+measure_with_unit used 1-4 units and measures
+mechanical_context helper 1-4 products and names
+mechanical_design_and_draughting_relationship helper 1-4 saved views and sections
+mechanical_design_geometric_presentation_area helper 1-4 saved views and sections
+mechanical_design_geometric_presentation_representation helper 1-4 colours and styles
+mechanical_design_presentation_representation_with_draughting helper 1-4 drawn annotations
+mechanical_design_requirement_item_association helper 2-4 notes and tables
+mechanical_design_shaded_presentation_area helper 1-4 saved views and sections
+mechanical_design_shaded_presentation_representation helper 1-4 colours and styles
+mechanism_representation silent 1-4 joints and movement
+mechanism_state_representation silent 1-4 joints and movement
+message_contents_assignment helper 2-4 handling rules
+message_contents_group helper 2-4 handling rules
+message_relationship helper 2-4 handling rules
+min_and_major_ply_orientation_basis helper 1-4 plies and laminates
+minimum_function helper 1-4 formulas
+minus_expression helper 1-4 formulas
+minus_function helper 1-4 formulas
+mismatch_of_arcwise_connected_curves silent 2-4 quality reports
+mismatch_of_arcwise_connected_surfaces silent 2-4 quality reports
+mismatch_of_arcwise_connected_surfaces_boundary silent 2-4 quality reports
+mismatch_of_component silent 2-4 quality reports
+mismatch_of_edges silent 2-4 quality reports
+mismatch_of_faces silent 2-4 quality reports
+mismatch_of_point_cloud_and_related_geometry silent 2-4 quality reports
+mismatch_of_points silent 2-4 quality reports
+mismatch_of_underlying_edge_geometry silent 2-4 quality reports
+mismatch_of_underlying_face_geometry silent 2-4 quality reports
+missing_assembly_constraint silent 2-4 quality reports
+missing_component silent 2-4 quality reports
+missing_edge silent 2-4 quality reports
+missing_face silent 2-4 quality reports
+mod_expression helper 1-4 formulas
+model_geometric_view silent 2-4 saved views and sections
+modified_geometric_tolerance silent 1-4 tolerances, datums, dimensions
+modified_pattern silent 1-4 holes and other features
+modified_solid helper 1-4 construction steps
+modified_solid_with_placed_configuration helper 1-4 construction steps
+modify_element silent 1-4 approvals, contracts, changes
+moments_of_inertia_representation silent 1-4 stated mass or inertia
+monitor silent 4-4 risks, people and qualifications
+mult_expression helper 1-4 formulas
+multi_language_attribute_assignment silent 1-4 products and names
+multi_level_reference_designator silent 1-4 assembly structure
+multiple_arity_boolean_expression helper 1-4 formulas
+multiple_arity_function_call helper 1-4 formulas
+multiple_arity_generic_expression helper 1-4 formulas
+multiple_arity_numeric_expression helper 1-4 formulas
+multiply_defined_cartesian_points silent 1-4 quality reports
+multiply_defined_curves silent 1-4 quality reports
+multiply_defined_directions silent 1-4 quality reports
+multiply_defined_edges silent 1-4 quality reports
+multiply_defined_faces silent 1-4 quality reports
+multiply_defined_geometry helper 1-4 quality reports
+multiply_defined_placements silent 1-4 quality reports
+multiply_defined_solids silent 1-4 quality reports
+multiply_defined_surfaces silent 1-4 quality reports
+multiply_defined_vertices silent 1-4 quality reports
+name_assignment helper 1-4 products and names
+name_attribute silent 1-4 products and names
+named_unit helper 1-4 units and measures
+narrow_surface_patch silent 1-4 quality reports
+near_point_relationship helper 1-4 sketches and parameters
+nearly_degenerate_geometry helper 1-4 quality reports
+nearly_degenerate_surface_boundary silent 1-4 quality reports
+nearly_degenerate_surface_patch silent 1-4 quality reports
+nearly_overlapping_triangles silent 4-4 quality reports
+neutral_sketch_representation silent 1-4 sketches and parameters
+next_assembly_usage_occurrence used 1-4 assembly structure
+ngon_closed_profile helper 1-4 holes and other features
+no_general_part_feature_association helper 4-4 quality reports
+no_splice_area silent 4-4 plies and laminates
+no_splice_area_llai_specification helper 4-4 plies and laminates
+non_agreed_accuracy_parameter_usage silent 1-4 quality reports
+non_agreed_scale_usage silent 1-4 quality reports
+non_agreed_unit_usage silent 1-4 quality reports
+non_homogeneous_triangle_size silent 4-4 quality reports
+non_manifold_at_edge silent 1-4 quality reports
+non_manifold_at_triangle_edge silent 4-4 quality reports
+non_manifold_at_triangle_vertex silent 4-4 quality reports
+non_manifold_at_vertex silent 1-4 quality reports
+non_manifold_surface_shape_representation helper 1-4 surfaces without a body
+non_referenced_coordinate_system silent 1-4 quality reports
+non_smooth_geometry_transition_across_edge helper 1-4 quality reports
+non_uniform_zone_definition silent 1-4 tolerances, datums, dimensions
+not_expression helper 1-4 formulas
+null_representation_item helper 1-4 properties
+numeric_defined_function helper 1-4 formulas
+numeric_expression helper 1-4 formulas
+numeric_variable helper 1-4 formulas
+object_role helper 1-4 approvals, contracts, changes
+observation silent 4-4 serial numbers, lots, states
+observation_consequence silent 4-4 risks, people and qualifications
+observation_relationship helper 4-4 serial numbers, lots, states
+odd_function helper 1-4 formulas
+offset_curve_2d helper 1-4 curves and surfaces
+offset_curve_3d named 1-4 curves and surfaces
+offset_surface used 1-4 curves and surfaces
+one_direction_repeat_factor helper 1-4 holes and other features
+open_closed_shell silent 1-4 quality reports
+open_edge_loop silent 1-4 quality reports
+open_path silent 2-4 free curves, wireframes
+open_path_profile helper 1-4 holes and other features
+open_shell used 1-4 exact shape
+or_expression helper 1-4 formulas
+ordinal_date helper 1-4 approvals, contracts, changes
+ordinate_dimension silent 1-4 drawing sheets
+organization silent 1-4 approvals, contracts, changes
+organization_assignment helper 1-4 approvals, contracts, changes
+organization_relationship helper 1-4 approvals, contracts, changes
+organization_role helper 1-4 approvals, contracts, changes
+organization_type helper 2-4 approvals, contracts, changes
+organization_type_assignment helper 2-4 approvals, contracts, changes
+organization_type_role helper 2-4 approvals, contracts, changes
+organizational_address helper 1-4 approvals, contracts, changes
+organizational_project silent 1-4 approvals, contracts, changes
+organizational_project_assignment helper 1-4 approvals, contracts, changes
+organizational_project_relationship helper 1-4 approvals, contracts, changes
+organizational_project_role helper 1-4 approvals, contracts, changes
+oriented_closed_shell used 1-4 exact shape
+oriented_edge used 1-4 exact shape
+oriented_face used 1-4 exact shape
+oriented_joint helper 1-4 joints and movement
+oriented_open_shell used 1-4 exact shape
+oriented_path helper 1-4 free curves, wireframes
+oriented_surface silent 1-4 curves and surfaces
+oriented_tolerance_zone silent 2-4 tolerances, datums, dimensions
+outer_boundary_curve helper 1-4 curves and surfaces
+outer_round silent 1-4 holes and other features
+outside_profile silent 1-4 holes and other features
+over_riding_styled_item used 1-4 colours and styles
+over_used_vertex silent 1-4 quality reports
+overcomplex_geometry helper 1-4 quality reports
+overcomplex_topology_and_geometry_relationship helper 1-4 quality reports
+overlap_splice_area silent 4-4 plies and laminates
+overlap_splice_area_llai_specification helper 4-4 plies and laminates
+overlapping_geometry helper 1-4 quality reports
+package_product_concept_feature silent 1-4 configurations and validity
+pair_representation_relationship helper 1-4 joints and movement
+pair_value helper 1-4 joints and movement
+parabola used 1-4 curves and surfaces
+parallel_assembly_constraint silent 1-4 assembly constraints
+parallel_assembly_constraint_with_dimension silent 1-4 assembly constraints
+parallel_composed_function helper 1-4 formulas
+parallel_geometric_constraint silent 1-4 sketches and parameters
+parallel_offset helper 1-4 tolerances, datums, dimensions
+parallel_offset_geometric_constraint silent 1-4 sketches and parameters
+parallelism_tolerance used 1-4 tolerances, datums, dimensions
+parametric_representation_context helper 1-4 units and measures
+part_laminate_table silent 1-4 plies and laminates
+partial_circular_profile helper 1-4 holes and other features
+partial_derivative_expression helper 1-4 formulas
+partial_derivative_function helper 1-4 formulas
+partial_document_with_structured_text_representation_assignment silent 1-4 notes and tables
+partly_overlapping_curves silent 1-4 quality reports
+partly_overlapping_edges silent 1-4 quality reports
+partly_overlapping_faces silent 1-4 quality reports
+partly_overlapping_solids silent 1-4 quality reports
+partly_overlapping_surfaces silent 1-4 quality reports
+path silent 1-4 free curves, wireframes
+path_area_with_parameters helper 1-4 constructed solids
+path_feature_component silent 1-4 wire harness
+path_node helper 1-4 joints and movement
+path_parameter_representation helper 1-4 properties
+path_parameter_representation_context helper 1-4 units and measures
+path_shape_representation helper 1-4 tolerances, datums, dimensions
+pattern_offset_membership helper 1-4 holes and other features
+pattern_omit_membership helper 1-4 holes and other features
+pcurve used 1-4 curves and surfaces
+pdgc_with_dimension silent 1-4 sketches and parameters
+percentage_laminate_table silent 1-4 plies and laminates
+perpendicular_assembly_constraint silent 1-4 assembly constraints
+perpendicular_geometric_constraint silent 1-4 sketches and parameters
+perpendicular_to helper 1-4 tolerances, datums, dimensions
+perpendicularity_tolerance used 1-4 tolerances, datums, dimensions
+person silent 1-4 approvals, contracts, changes
+person_and_organization silent 1-4 approvals, contracts, changes
+person_and_organization_address helper 1-4 approvals, contracts, changes
+person_and_organization_assignment helper 1-4 approvals, contracts, changes
+person_and_organization_role helper 1-4 approvals, contracts, changes
+person_type silent 4-4 risks, people and qualifications
+person_type_assignment helper 4-4 risks, people and qualifications
+person_type_definition silent 4-4 risks, people and qualifications
+person_type_definition_assignment helper 4-4 risks, people and qualifications
+person_type_definition_formation helper 4-4 risks, people and qualifications
+person_type_definition_relationship helper 4-4 risks, people and qualifications
+person_type_definition_role helper 4-4 risks, people and qualifications
+person_type_role helper 4-4 risks, people and qualifications
+personal_address helper 1-4 approvals, contracts, changes
+pgc_with_dimension silent 1-4 sketches and parameters
+physical_breakdown_context helper 1-4 breakdowns and interfaces
+physical_component silent 1-4 wire harness
+physical_component_feature silent 1-4 wire harness
+physical_component_interface_terminal silent 2-4 wire harness
+physical_component_terminal silent 1-4 wire harness
+physical_element_usage silent 1-4 breakdowns and interfaces
+picture_representation silent 1-4 drawn annotations
+picture_representation_item helper 1-4 drawn annotations
+placed_datum_target_feature silent 1-4 tolerances, datums, dimensions
+placed_feature silent 1-4 holes and other features
+placement helper 1-4 curves and surfaces
+planar_box helper 1-4 curves and surfaces
+planar_curve_pair silent 1-4 joints and movement
+planar_curve_pair_range helper 1-4 joints and movement
+planar_extent helper 1-4 holes and other features
+planar_pair silent 1-4 joints and movement
+planar_pair_value helper 1-4 joints and movement
+planar_pair_with_range silent 1-4 joints and movement
+planar_shape_representation helper 1-4 free curves, wireframes
+plane used 1-4 curves and surfaces
+plane_angle_and_length_pair helper 1-4 construction steps
+plane_angle_and_ratio_pair helper 1-4 construction steps
+plane_angle_measure_with_unit helper 1-4 units and measures
+plane_angle_unit used 1-4 units and measures
+plus_expression helper 1-4 formulas
+plus_minus_tolerance helper 1-4 tolerances, datums, dimensions
+ply_angle_representation helper 2-4 plies and laminates
+ply_drop_off_stay_out_area silent 4-4 plies and laminates
+ply_drop_off_stay_out_area_llai_specification helper 4-4 plies and laminates
+ply_laminate_sequence_definition silent 1-4 plies and laminates
+ply_laminate_table silent 1-4 plies and laminates
+ply_orientation_angle helper 2-4 plies and laminates
+ply_wrinkle_allowance_area silent 4-4 plies and laminates
+ply_wrinkle_allowance_area_llai_specification helper 4-4 plies and laminates
+pmi_requirement_item_association helper 2-4 notes and tables
+pmidq_length_measure_for_incorrect_geometric_relation_of_datum_and_toleranced_feature helper 4-4 quality reports
+pmidq_length_measure_for_incorrect_spatial_arrangement_of_datum_targets helper 4-4 quality reports
+pmidq_length_measure_for_insufficiently_constrained_datum_system helper 4-4 quality reports
+pocket silent 1-4 holes and other features
+pocket_bottom helper 1-4 holes and other features
+pogc_with_dimension silent 1-4 sketches and parameters
+point helper 1-4 curves and surfaces
+point_and_vector helper 1-4 curves and surfaces
+point_array helper 2-4 curves and surfaces
+point_based_llai helper 4-4 plies and laminates
+point_cloud_dataset silent 2-4 point clouds
+point_cloud_dataset_with_colours silent 2-4 point clouds
+point_cloud_dataset_with_intensities silent 2-4 point clouds
+point_cloud_dataset_with_normals silent 2-4 point clouds
+point_cloud_superdataset silent 2-4 point clouds
+point_distance_geometric_constraint silent 1-4 sketches and parameters
+point_in_volume helper 2-4 constructed solids
+point_on_curve helper 1-4 curves and surfaces
+point_on_edge_curve helper 1-4 curves and surfaces
+point_on_face_surface helper 1-4 curves and surfaces
+point_on_line helper 4-4 curves and surfaces
+point_on_planar_curve_pair silent 1-4 joints and movement
+point_on_planar_curve_pair_value helper 1-4 joints and movement
+point_on_planar_curve_pair_with_range silent 1-4 joints and movement
+point_on_plane helper 4-4 curves and surfaces
+point_on_surface helper 1-4 curves and surfaces
+point_on_surface_pair silent 1-4 joints and movement
+point_on_surface_pair_value helper 1-4 joints and movement
+point_on_surface_pair_with_range silent 1-4 joints and movement
+point_path silent 1-4 joints and movement
+point_placement_shape_representation helper 1-4 free curves, wireframes
+point_replica helper 1-4 curves and surfaces
+point_style silent 1-4 colours and styles
+point_to_point_path silent 1-4 joints and movement
+polar_11 helper 2-4 curves and surfaces
+polar_complex_number_region helper 1-4 formulas
+polar_point helper 2-4 curves and surfaces
+poly_loop used 1-4 exact shape
+polygonal_area helper 1-4 constructed solids
+polyline used 1-4 curves and surfaces
+position_in_organization silent 4-4 risks, people and qualifications
+position_in_organization_assignment helper 4-4 risks, people and qualifications
+position_in_organization_relationship helper 4-4 risks, people and qualifications
+position_in_organization_role helper 4-4 risks, people and qualifications
+position_in_organization_type silent 4-4 risks, people and qualifications
+position_in_organization_type_assignment helper 4-4 risks, people and qualifications
+position_in_organization_type_role helper 4-4 risks, people and qualifications
+position_tolerance used 1-4 tolerances, datums, dimensions
+positioned_sketch silent 1-4 sketches and parameters
+positive_length_measure_with_unit helper 2-4 units and measures
+positive_plane_angle_measure_with_unit helper 2-4 units and measures
+potting_area silent 4-4 plies and laminates
+potting_area_llai_specification helper 4-4 plies and laminates
+power_expression helper 1-4 formulas
+power_measure_with_unit helper 1-4 units and measures
+power_unit helper 1-4 units and measures
+pre_defined_character_glyph helper 1-4 drawn annotations
+pre_defined_colour helper 1-4 colours and styles
+pre_defined_curve_font helper 1-4 colours and styles
+pre_defined_dimension_symbol helper 1-4 drawn annotations
+pre_defined_geometrical_tolerance_symbol helper 1-4 drawn annotations
+pre_defined_item helper 1-4 drawn annotations
+pre_defined_marker helper 1-4 colours and styles
+pre_defined_point_marker_symbol helper 1-4 drawn annotations
+pre_defined_surface_condition_symbol helper 1-4 drawn annotations
+pre_defined_surface_side_style helper 1-4 colours and styles
+pre_defined_symbol helper 1-4 drawn annotations
+pre_defined_terminator_symbol helper 1-4 drawn annotations
+pre_defined_text_font helper 1-4 drawn annotations
+pre_defined_tile helper 1-4 colours and styles
+precision_qualifier helper 1-4 tolerances, datums, dimensions
+predefined_picture_representation_item helper 1-4 drawn annotations
+prescribed_path silent 1-4 joints and movement
+presentation_area helper 1-4 saved views and sections
+presentation_layer_assignment used 1-4 layers and visibility
+presentation_representation helper 1-4 layers and visibility
+presentation_set helper 1-4 saved views and sections
+presentation_size helper 1-4 saved views and sections
+presentation_style_assignment helper 1-4 colours and styles
+presentation_style_by_context helper 1-4 drawn annotations
+presentation_view helper 1-4 saved views and sections
+presented_item helper 1-4 saved views and sections
+presented_item_representation helper 1-4 saved views and sections
+pressure_measure_with_unit helper 1-4 units and measures
+pressure_unit helper 1-4 units and measures
+previous_change_element_assignment helper 1-4 approvals, contracts, changes
+primitive_2d helper 1-4 constructed solids
+primitive_2d_with_inner_boundary helper 1-4 constructed solids
+prismatic_pair silent 1-4 joints and movement
+prismatic_pair_value helper 1-4 joints and movement
+prismatic_pair_with_range silent 1-4 joints and movement
+probability_representation silent 4-4 risks, people and qualifications
+procedural_representation silent 1-4 construction steps
+procedural_representation_sequence silent 1-4 construction steps
+procedural_shape_representation silent 1-4 construction steps
+procedural_shape_representation_sequence silent 1-4 construction steps
+procedural_solid_representation_sequence silent 2-4 construction steps
+process_operation silent 1-4 process plans and tasks
+process_or_process_relationship_effectivity silent 4-4 process plans and tasks
+process_plan silent 1-4 process plans and tasks
+process_product_association helper 1-4 process plans and tasks
+process_property_association helper 1-4 process plans and tasks
+product used 1-4 products and names
+product_as_planned silent 1-4 serial numbers, lots, states
+product_category silent 1-4 products and names
+product_category_relationship helper 1-4 products and names
+product_class silent 1-4 configurations and validity
+product_concept silent 1-4 configurations and validity
+product_concept_context helper 1-4 configurations and validity
+product_concept_feature silent 1-4 configurations and validity
+product_concept_feature_association helper 1-4 configurations and validity
+product_concept_feature_category silent 1-4 configurations and validity
+product_concept_feature_category_usage helper 1-4 configurations and validity
+product_concept_relationship helper 1-4 configurations and validity
+product_context helper 1-4 products and names
+product_data_and_data_equivalence_relationship helper 2-4 quality reports
+product_data_and_data_quality_relationship helper 1-4 quality reports
+product_definition used 1-4 products and names
+product_definition_context helper 1-4 products and names
+product_definition_context_association helper 1-4 products and names
+product_definition_context_role helper 1-4 products and names
+product_definition_effectivity silent 1-4 configurations and validity
+product_definition_element_relationship silent 1-4 products and names
+product_definition_formation helper 1-4 products and names
+product_definition_formation_relationship silent 1-4 products and names
+product_definition_formation_resource silent 2-4 process plans and tasks
+product_definition_formation_with_specified_source helper 1-4 documents
+product_definition_group_assignment helper 1-4 standard part classes, groups
+product_definition_kinematics helper 1-4 joints and movement
+product_definition_occurrence silent 2-4 assembly structure
+product_definition_occurrence_reference silent 2-4 assembly structure
+product_definition_occurrence_reference_with_local_representation silent 2-4 assembly structure
+product_definition_occurrence_relationship helper 1-4 assembly structure
+product_definition_process silent 1-4 process plans and tasks
+product_definition_reference silent 1-4 assembly structure
+product_definition_reference_with_local_representation silent 1-4 assembly structure
+product_definition_relationship silent 1-4 assembly structure
+product_definition_relationship_kinematics helper 1-4 joints and movement
+product_definition_relationship_relationship helper 2-4 assembly structure
+product_definition_resource silent 1-4 process plans and tasks
+product_definition_shape used 1-4 products and names
+product_definition_specified_occurrence silent 2-4 assembly structure
+product_definition_substitute silent 1-4 assembly structure
+product_definition_usage helper 1-4 assembly structure
+product_definition_usage_relationship helper 2-4 assembly structure
+product_definition_with_associated_documents used 1-4 documents
+product_design_to_individual helper 1-4 serial numbers, lots, states
+product_design_version_to_individual helper 1-4 serial numbers, lots, states
+product_group silent 2-4 configurations and validity
+product_group_attribute_assignment helper 2-4 configurations and validity
+product_group_attribute_set helper 2-4 configurations and validity
+product_group_attributes helper 2-4 configurations and validity
+product_group_context helper 2-4 configurations and validity
+product_group_membership helper 2-4 configurations and validity
+product_group_membership_rules helper 2-4 configurations and validity
+product_group_purpose helper 2-4 configurations and validity
+product_group_relationship helper 2-4 configurations and validity
+product_group_rule helper 2-4 configurations and validity
+product_group_rule_assignment helper 2-4 configurations and validity
+product_group_rules helper 2-4 configurations and validity
+product_identification silent 1-4 products and names
+product_in_attachment_slot silent 2-4 breakdowns and interfaces
+product_material_composition_relationship silent 1-4 material
+product_planned_to_realized helper 1-4 serial numbers, lots, states
+product_process_plan silent 1-4 process plans and tasks
+product_related_product_category silent 1-4 products and names
+product_relationship silent 1-4 products and names
+product_resource helper 2-4 documents
+product_specification silent 1-4 products and names
+profile_floor helper 1-4 holes and other features
+projected_zone_definition silent 1-4 tolerances, datums, dimensions
+projected_zone_definition_with_offset silent 1-4 tolerances, datums, dimensions
+projection_curve helper 1-4 drawing sheets
+projection_directed_callout silent 1-4 drawing sheets
+promissory_usage_occurrence silent 1-4 assembly structure
+property_definition used 1-4 properties
+property_definition_relationship helper 1-4 properties
+property_definition_representation used 1-4 properties
+property_process silent 1-4 process plans and tasks
+protrusion silent 1-4 holes and other features
+pyramid_volume silent 2-4 constructed solids
+qualification_type silent 4-4 risks, people and qualifications
+qualification_type_assignment helper 4-4 risks, people and qualifications
+qualification_type_relationship helper 4-4 risks, people and qualifications
+qualification_type_role helper 4-4 risks, people and qualifications
+qualified_representation_item helper 1-4 properties
+qualitative_uncertainty helper 1-4 units and measures
+quantified_assembly_component_usage silent 1-4 spare parts, raw parts, quantities
+quantifier_expression helper 1-4 formulas
+quasi_uniform_curve used 1-4 curves and surfaces
+quasi_uniform_surface used 1-4 curves and surfaces
+quasi_uniform_volume silent 2-4 constructed solids
+rack_and_pinion_pair silent 1-4 joints and movement
+rack_and_pinion_pair_value helper 1-4 joints and movement
+rack_and_pinion_pair_with_range silent 1-4 joints and movement
+radioactivity_measure_with_unit helper 1-4 units and measures
+radioactivity_unit helper 1-4 units and measures
+radius_dimension silent 1-4 drawing sheets
+radius_geometric_constraint silent 1-4 sketches and parameters
+range_characteristic helper 1-4 properties
+ratio_measure_with_unit helper 1-4 units and measures
+ratio_unit helper 1-4 units and measures
+rational_b_spline_curve used 1-4 curves and surfaces
+rational_b_spline_surface used 1-4 curves and surfaces
+rational_b_spline_volume silent 2-4 constructed solids
+rational_locally_refined_spline_curve named 2-4 curves and surfaces
+rational_locally_refined_spline_surface named 2-4 curves and surfaces
+rational_locally_refined_spline_volume silent 2-4 constructed solids
+rational_representation_item helper 1-4 properties
+rationalize_function helper 1-4 formulas
+real_defined_function helper 1-4 formulas
+real_interval_from_min helper 1-4 formulas
+real_interval_to_max helper 1-4 formulas
+real_literal helper 1-4 formulas
+real_numeric_variable helper 1-4 formulas
+real_representation_item helper 1-4 properties
+real_tuple_literal helper 1-4 formulas
+rectangular_area helper 1-4 constructed solids
+rectangular_array_placement_group_component silent 1-4 assembly structure
+rectangular_closed_profile helper 1-4 holes and other features
+rectangular_composite_surface silent 1-4 curves and surfaces
+rectangular_composite_surface_transition_locator helper 1-4 curves and surfaces
+rectangular_pattern silent 1-4 holes and other features
+rectangular_pyramid silent 1-4 constructed solids
+rectangular_trimmed_surface used 1-4 curves and surfaces
+referenced_modified_datum helper 1-4 tolerances, datums, dimensions
+regular_table_function helper 2-4 formulas
+reindexed_array_function helper 1-4 formulas
+reinforcement_orientation_basis helper 2-4 plies and laminates
+related_consequence silent 4-4 risks, people and qualifications
+relationship_condition helper 4-4 process plans and tasks
+relative_event_occurrence silent 1-4 approvals, contracts, changes
+removal_volume silent 1-4 holes and other features
+rep_item_group helper 1-4 standard part classes, groups
+repackaging_function helper 1-4 formulas
+reparametrised_composite_curve_segment helper 1-4 curves and surfaces
+replicate_feature silent 1-4 holes and other features
+repositioned_neutral_sketch silent 1-4 sketches and parameters
+repositioned_tessellated_item named 1-4 triangles
+representation used 1-4 properties
+representation_context helper 1-4 units and measures
+representation_context_reference helper 2-4 properties
+representation_item used 1-4 properties
+representation_item_relationship helper 1-4 properties
+representation_map helper 1-4 assembly structure
+representation_proxy_item helper 1-4 other states of a part
+representation_reference helper 2-4 properties
+representation_relationship used 1-4 properties
+representation_relationship_with_transformation used 1-4 assembly structure
+representative_shape_representation silent 1-4 other states of a part
+representative_triangle helper 4-4 quality reports
+requirement_assigned_object helper 1-4 requirements and evidence
+requirement_assignment silent 1-4 requirements and evidence
+requirement_for_action_resource helper 1-4 process plans and tasks
+requirement_source silent 1-4 requirements and evidence
+requirement_view_definition_relationship helper 1-4 requirements and evidence
+resistance_measure_with_unit helper 1-4 units and measures
+resistance_unit helper 1-4 units and measures
+resource_property helper 1-4 process plans and tasks
+resource_property_representation helper 1-4 process plans and tasks
+resource_requirement_type helper 1-4 process plans and tasks
+restriction_function helper 1-4 formulas
+resulting_path silent 1-4 joints and movement
+retention silent 1-4 handling rules
+revolute_pair silent 1-4 joints and movement
+revolute_pair_value helper 1-4 joints and movement
+revolute_pair_with_range silent 1-4 joints and movement
+revolved_area_solid silent 1-4 constructed solids
+revolved_face_solid silent 1-4 construction steps
+revolved_face_solid_with_trim_conditions silent 1-4 construction steps
+revolved_profile silent 1-4 holes and other features
+rgc_with_dimension silent 1-4 sketches and parameters
+rib_top silent 1-4 holes and other features
+rib_top_floor helper 1-4 holes and other features
+right_angular_wedge silent 1-4 constructed solids
+right_circular_cone silent 1-4 constructed solids
+right_circular_cylinder silent 1-4 constructed solids
+right_to_usage_association helper 1-3 handling rules
+rigid_link_representation helper 1-4 joints and movement
+rigid_subsketch silent 1-4 sketches and parameters
+risk silent 4-4 risks, people and qualifications
+risk_acceptance silent 4-4 risks, people and qualifications
+risk_activity_structure silent 4-4 risks, people and qualifications
+risk_analysis silent 4-4 risks, people and qualifications
+risk_assessment silent 4-4 risks, people and qualifications
+risk_attitude silent 4-4 risks, people and qualifications
+risk_communication silent 4-4 risks, people and qualifications
+risk_consequence silent 4-4 risks, people and qualifications
+risk_control silent 4-4 risks, people and qualifications
+risk_estimation silent 4-4 risks, people and qualifications
+risk_evaluation silent 4-4 risks, people and qualifications
+risk_event silent 4-4 risks, people and qualifications
+risk_identification silent 4-4 risks, people and qualifications
+risk_impact_assignment helper 4-4 risks, people and qualifications
+risk_level silent 4-4 risks, people and qualifications
+risk_measure silent 4-4 risks, people and qualifications
+risk_perception silent 4-4 risks, people and qualifications
+risk_perception_characterized_object helper 4-4 risks, people and qualifications
+risk_perception_context helper 4-4 risks, people and qualifications
+risk_perception_formation helper 4-4 risks, people and qualifications
+risk_perception_relationship helper 4-4 risks, people and qualifications
+risk_perception_source_assignment helper 4-4 risks, people and qualifications
+risk_relationship helper 4-4 risks, people and qualifications
+risk_treatment silent 4-4 risks, people and qualifications
+role_association helper 1-4 approvals, contracts, changes
+rolling_curve_pair silent 1-4 joints and movement
+rolling_curve_pair_value helper 1-4 joints and movement
+rolling_surface_pair silent 1-4 joints and movement
+rolling_surface_pair_value helper 1-4 joints and movement
+rotation_about_direction helper 1-4 joints and movement
+round_hole silent 1-4 holes and other features
+round_hole_bottom_condition helper 4-4 holes and other features
+rounded_end helper 1-4 holes and other features
+rounded_u_profile helper 1-4 holes and other features
+roundness_tolerance used 1-4 tolerances, datums, dimensions
+row_representation_item helper 1-4 properties
+row_value helper 1-4 properties
+row_variable helper 1-4 handling rules
+rule_action helper 1-4 handling rules
+rule_condition helper 1-4 handling rules
+rule_definition silent 1-4 handling rules
+rule_set silent 1-4 handling rules
+rule_set_group silent 1-4 handling rules
+rule_software_definition silent 1-4 handling rules
+rule_superseded_assignment helper 1-4 handling rules
+rule_supersedence helper 1-4 handling rules
+ruled_surface_swept_area_solid silent 1-4 constructed solids
+runout_zone_definition silent 1-4 tolerances, datums, dimensions
+runout_zone_orientation silent 1-4 tolerances, datums, dimensions
+runout_zone_orientation_reference_direction helper 1-4 tolerances, datums, dimensions
+same_as_external_item_assignment silent 2-4 documents
+satisfied_requirement silent 1-4 requirements and evidence
+satisfies_requirement silent 1-4 requirements and evidence
+satisfying_item silent 1-4 requirements and evidence
+scalar_variable helper 1-4 handling rules
+scan_3d_model silent 2-4 point clouds
+scan_data_shape_representation helper 2-4 point clouds
+scanned_data_item helper 2-4 point clouds
+scanner_basic_properties silent 2-4 point clouds
+scanner_property helper 2-4 point clouds
+screw_pair silent 1-4 joints and movement
+screw_pair_value helper 1-4 joints and movement
+screw_pair_with_range silent 1-4 joints and movement
+sculptured_solid silent 1-4 construction steps
+sdgc_with_dimension silent 1-4 sketches and parameters
+seam_curve used 1-4 curves and surfaces
+seam_edge used 2-3 surfaces without a body
+security_classification silent 1-4 handling rules
+security_classification_assignment helper 1-4 handling rules
+security_classification_level helper 1-4 handling rules
+selector_function helper 1-4 formulas
+self_intersecting_curve silent 1-4 quality reports
+self_intersecting_geometry helper 1-4 quality reports
+self_intersecting_loop silent 1-4 quality reports
+self_intersecting_shell silent 1-4 quality reports
+self_intersecting_surface silent 1-4 quality reports
+self_intersecting_triangulated_face silent 4-4 quality reports
+self_intersecting_triangulated_shell_or_solid silent 4-4 quality reports
+semantic_pmi_without_presentation silent 4-4 quality reports
+sequential_method silent 4-4 process plans and tasks
+serial_action_method silent 4-4 process plans and tasks
+serial_numbered_effectivity silent 1-4 configurations and validity
+series_composed_function helper 1-4 formulas
+shape_aspect used 1-4 tolerances, datums, dimensions
+shape_aspect_associativity helper 1-4 tolerances, datums, dimensions
+shape_aspect_deriving_relationship helper 1-4 tolerances, datums, dimensions
+shape_aspect_occurrence helper 2-4 holes and other features
+shape_aspect_relationship used 1-4 tolerances, datums, dimensions
+shape_aspect_relationship_representation_association helper 1-4 properties
+shape_criteria_representation_with_accuracy helper 1-4 quality reports
+shape_data_quality_assessment_by_logical_test silent 1-4 quality reports
+shape_data_quality_assessment_by_numerical_test silent 1-4 quality reports
+shape_data_quality_criteria_representation helper 1-4 quality reports
+shape_data_quality_criterion silent 1-4 quality reports
+shape_data_quality_criterion_and_accuracy_association helper 1-4 quality reports
+shape_data_quality_inspected_shape_and_result_relationship helper 1-4 quality reports
+shape_data_quality_inspection_criterion_report helper 1-4 quality reports
+shape_data_quality_inspection_instance_report helper 1-4 quality reports
+shape_data_quality_inspection_instance_report_item helper 1-4 quality reports
+shape_data_quality_inspection_result silent 1-4 quality reports
+shape_data_quality_inspection_result_representation helper 1-4 quality reports
+shape_data_quality_lower_value_limit helper 1-4 quality reports
+shape_data_quality_upper_value_limit helper 1-4 quality reports
+shape_data_quality_value_limit helper 1-4 quality reports
+shape_data_quality_value_range helper 1-4 quality reports
+shape_defining_relationship helper 1-4 holes and other features
+shape_definition_representation used 1-4 properties
+shape_dimension_representation helper 1-4 tolerances, datums, dimensions
+shape_feature_definition silent 1-4 holes and other features
+shape_feature_definition_element_relationship helper 2-4 holes and other features
+shape_feature_definition_fit_relationship helper 2-4 holes and other features
+shape_feature_definition_relationship helper 2-4 holes and other features
+shape_feature_fit_relationship helper 2-4 holes and other features
+shape_inspection_result_accuracy_association helper 1-4 quality reports
+shape_inspection_result_representation_with_accuracy helper 1-4 quality reports
+shape_measurement_accuracy helper 1-4 quality reports
+shape_representation helper 1-4 exact shape
+shape_representation_reference helper 2-4 properties
+shape_representation_relationship used 1-4 properties
+shape_representation_with_parameters helper 1-4 properties
+shape_summary_request_with_representative_value helper 1-4 quality reports
+sharp_triangle_vertex silent 4-4 quality reports
+shell_based_surface_model used 1-4 surfaces without a body
+shell_based_wireframe_model silent 1-4 free curves, wireframes
+shell_based_wireframe_shape_representation helper 1-4 free curves, wireframes
+shelled_solid silent 1-4 construction steps
+short_height_triangle silent 4-4 quality reports
+short_length_curve silent 1-4 quality reports
+short_length_curve_segment silent 1-4 quality reports
+short_length_edge silent 1-4 quality reports
+short_triangle_edge silent 4-4 quality reports
+si_absorbed_dose_unit helper 1-4 units and measures
+si_capacitance_unit helper 1-4 units and measures
+si_conductance_unit helper 1-4 units and measures
+si_dose_equivalent_unit helper 1-4 units and measures
+si_electric_charge_unit helper 1-4 units and measures
+si_electric_potential_unit helper 1-4 units and measures
+si_energy_unit helper 1-4 units and measures
+si_force_unit helper 1-4 units and measures
+si_frequency_unit helper 1-4 units and measures
+si_illuminance_unit helper 1-4 units and measures
+si_inductance_unit helper 1-4 units and measures
+si_magnetic_flux_density_unit helper 1-4 units and measures
+si_magnetic_flux_unit helper 1-4 units and measures
+si_power_unit helper 1-4 units and measures
+si_pressure_unit helper 1-4 units and measures
+si_radioactivity_unit helper 1-4 units and measures
+si_resistance_unit helper 1-4 units and measures
+si_unit used 1-4 units and measures
+simple_boolean_expression helper 1-4 formulas
+simple_clause helper 1-4 handling rules
+simple_generic_expression helper 1-4 formulas
+simple_numeric_expression helper 1-4 formulas
+simple_string_expression helper 1-4 formulas
+simplified_counterbore_hole_definition silent 2-4 holes and other features
+simplified_counterdrill_hole_definition silent 2-4 holes and other features
+simplified_countersink_hole_definition silent 2-4 holes and other features
+simplified_spotface_hole_definition silent 2-4 holes and other features
+simultaneous_constraint_group silent 1-4 sketches and parameters
+simultaneous_task_element silent 4-4 process plans and tasks
+sin_function helper 1-4 formulas
+single_area_csg_2d_shape_representation helper 1-4 constructed solids
+single_boundary_csg_2d_shape_representation helper 1-4 constructed solids
+single_property_is_definition helper 1-4 properties
+single_texture_style_tessellation_specification silent 2-4 colours and styles
+skew_line_distance_geometric_constraint silent 1-4 sketches and parameters
+slash_expression helper 1-4 formulas
+sliding_curve_pair silent 1-4 joints and movement
+sliding_curve_pair_value helper 1-4 joints and movement
+sliding_surface_pair silent 1-4 joints and movement
+sliding_surface_pair_value helper 1-4 joints and movement
+slot silent 1-4 holes and other features
+slot_end helper 1-4 holes and other features
+small_area_face silent 1-4 quality reports
+small_area_surface silent 1-4 quality reports
+small_area_surface_patch silent 1-4 quality reports
+small_triangulated_shell silent 4-4 quality reports
+small_volume_solid silent 1-4 quality reports
+smeared_material_definition silent 1-4 plies and laminates
+software_for_data_quality_check helper 1-4 quality reports
+solid_angle_measure_with_unit helper 1-4 units and measures
+solid_angle_unit helper 1-4 units and measures
+solid_curve_font helper 1-4 colours and styles
+solid_model helper 1-4 exact shape
+solid_replica silent 1-4 constructed solids
+solid_with_angle_based_chamfer silent 1-4 construction steps
+solid_with_chamfered_edges helper 1-4 construction steps
+solid_with_circular_pattern silent 1-4 construction steps
+solid_with_circular_pocket silent 1-4 construction steps
+solid_with_circular_protrusion silent 1-4 construction steps
+solid_with_conical_bottom_round_hole silent 1-4 construction steps
+solid_with_constant_radius_edge_blend silent 1-4 construction steps
+solid_with_curved_slot silent 1-4 construction steps
+solid_with_depression helper 1-4 construction steps
+solid_with_double_offset_chamfer silent 1-4 construction steps
+solid_with_excessive_number_of_voids silent 1-4 quality reports
+solid_with_flat_bottom_round_hole silent 1-4 construction steps
+solid_with_general_pocket silent 1-4 construction steps
+solid_with_general_protrusion silent 1-4 construction steps
+solid_with_groove silent 1-4 construction steps
+solid_with_hole helper 1-4 construction steps
+solid_with_incomplete_circular_pattern silent 1-4 construction steps
+solid_with_incomplete_rectangular_pattern silent 1-4 construction steps
+solid_with_pocket helper 1-4 construction steps
+solid_with_protrusion helper 1-4 construction steps
+solid_with_rectangular_pattern silent 1-4 construction steps
+solid_with_rectangular_pocket silent 1-4 construction steps
+solid_with_rectangular_protrusion silent 1-4 construction steps
+solid_with_shape_element_pattern helper 1-4 construction steps
+solid_with_single_offset_chamfer silent 1-4 construction steps
+solid_with_slot helper 1-4 construction steps
+solid_with_spherical_bottom_round_hole silent 1-4 construction steps
+solid_with_stepped_round_hole silent 1-4 construction steps
+solid_with_stepped_round_hole_and_conical_transitions silent 1-4 construction steps
+solid_with_straight_slot silent 1-4 construction steps
+solid_with_tee_section_slot silent 1-4 construction steps
+solid_with_through_depression silent 1-4 construction steps
+solid_with_trapezoidal_section_slot silent 1-4 construction steps
+solid_with_variable_radius_edge_blend silent 1-4 construction steps
+solid_with_wrong_number_of_voids silent 1-4 quality reports
+source_for_requirement helper 1-4 requirements and evidence
+sourced_requirement silent 1-4 requirements and evidence
+specification_definition silent 1-4 documents
+specified_higher_usage_occurrence used 1-4 assembly structure
+sphere silent 1-4 constructed solids
+spherical_cap silent 1-4 holes and other features
+spherical_pair silent 1-4 joints and movement
+spherical_pair_value helper 1-4 joints and movement
+spherical_pair_with_pin silent 1-4 joints and movement
+spherical_pair_with_pin_and_range silent 1-4 joints and movement
+spherical_pair_with_range silent 1-4 joints and movement
+spherical_point helper 2-4 curves and surfaces
+spherical_surface used 1-4 curves and surfaces
+spherical_volume silent 2-4 constructed solids
+spotface_definition silent 2-4 holes and other features
+spotface_hole_definition silent 2-4 holes and other features
+spotface_occurrence silent 2-4 holes and other features
+spotface_occurrence_in_assembly silent 2-4 holes and other features
+sql_mappable_defined_function helper 1-4 formulas
+square_root_function helper 1-4 formulas
+square_u_profile helper 1-4 holes and other features
+standard_table_function helper 2-4 formulas
+standard_uncertainty helper 1-4 units and measures
+start_request silent 1-4 approvals, contracts, changes
+start_task silent 4-4 process plans and tasks
+start_work silent 1-4 approvals, contracts, changes
+state_definition_to_state_assignment_relationship helper 2-4 serial numbers, lots, states
+state_observed silent 2-4 serial numbers, lots, states
+state_observed_assignment helper 2-4 serial numbers, lots, states
+state_observed_relationship helper 2-4 serial numbers, lots, states
+state_observed_role helper 2-4 serial numbers, lots, states
+state_predicted silent 2-4 serial numbers, lots, states
+state_type silent 2-4 serial numbers, lots, states
+state_type_assignment helper 2-4 serial numbers, lots, states
+state_type_relationship helper 2-4 serial numbers, lots, states
+state_type_role helper 2-4 serial numbers, lots, states
+statechar_applied_object helper 2-4 serial numbers, lots, states
+statechar_object helper 2-4 serial numbers, lots, states
+statechar_relationship_object helper 2-4 serial numbers, lots, states
+statechar_type_applied_object helper 2-4 serial numbers, lots, states
+statechar_type_object helper 2-4 serial numbers, lots, states
+statechar_type_relationship_object helper 2-4 serial numbers, lots, states
+steep_angle_between_adjacent_edges silent 1-4 quality reports
+steep_angle_between_adjacent_faces silent 1-4 quality reports
+steep_geometry_transition_across_edge helper 1-4 quality reports
+step silent 1-4 holes and other features
+stitching_area silent 4-4 plies and laminates
+stitching_area_llai_specification helper 4-4 plies and laminates
+straightness_tolerance used 1-4 tolerances, datums, dimensions
+strategy_point silent 4-4 plies and laminates
+strategy_point_llai_specification helper 4-4 plies and laminates
+strict_triangular_matrix helper 2-4 formulas
+string_defined_function helper 1-4 formulas
+string_expression helper 1-4 formulas
+string_literal helper 1-4 formulas
+string_variable helper 1-4 formulas
+structured_dimension_callout silent 1-4 drawing sheets
+structured_message silent 2-4 handling rules
+structured_text_composition helper 1-4 notes and tables
+structured_text_representation silent 1-4 notes and tables
+styled_item used 1-4 colours and styles
+styled_tessellated_item_with_colours silent 2-4 colours and styles
+su_parameters helper 1-4 joints and movement
+subedge named 1-4 free curves, wireframes
+subface named 1-4 surfaces without a body
+subpath helper 3-4 free curves, wireframes
+subsketch silent 1-4 sketches and parameters
+substring_expression helper 1-4 formulas
+summary_report_request helper 1-4 quality reports
+summary_report_request_with_number_of_instances helper 2-4 quality reports
+supplied_part_relationship silent 1-4 approvals, contracts, changes
+surface helper 1-4 curves and surfaces
+surface_condition_callout silent 1-4 drawing sheets
+surface_curve used 1-4 curves and surfaces
+surface_curve_swept_area_solid silent 1-4 constructed solids
+surface_curve_swept_surface named 2-4 curves and surfaces
+surface_distance_assembly_constraint_with_dimension silent 1-4 assembly constraints
+surface_distance_geometric_constraint silent 1-4 sketches and parameters
+surface_of_linear_extrusion used 1-4 curves and surfaces
+surface_of_revolution used 1-4 curves and surfaces
+surface_pair helper 1-4 joints and movement
+surface_pair_with_range silent 1-4 joints and movement
+surface_patch helper 1-4 curves and surfaces
+surface_patch_set silent 1-4 surfaces without a body
+surface_porosity_allowance_area silent 4-4 plies and laminates
+surface_porosity_allowance_area_llai_specification helper 4-4 plies and laminates
+surface_preparation_area silent 4-4 plies and laminates
+surface_preparation_area_llai_specification helper 4-4 plies and laminates
+surface_profile_tolerance used 1-4 tolerances, datums, dimensions
+surface_rendering_properties helper 1-4 colours and styles
+surface_replica used 1-4 curves and surfaces
+surface_shape_aspect helper 4-4 curves and surfaces
+surface_side_style helper 1-4 colours and styles
+surface_smoothness_geometric_constraint silent 1-4 sketches and parameters
+surface_style_boundary silent 1-4 colours and styles
+surface_style_control_grid silent 1-4 colours and styles
+surface_style_fill_area helper 1-4 colours and styles
+surface_style_parameter_line silent 1-4 colours and styles
+surface_style_reflectance_ambient silent 1-4 colours and styles
+surface_style_reflectance_ambient_diffuse silent 1-4 colours and styles
+surface_style_reflectance_ambient_diffuse_specular silent 1-4 colours and styles
+surface_style_rendering helper 1-4 colours and styles
+surface_style_rendering_with_properties helper 1-4 colours and styles
+surface_style_segmentation_curve silent 1-4 colours and styles
+surface_style_silhouette silent 1-4 colours and styles
+surface_style_transparent used 1-4 colours and styles
+surface_style_usage used 1-4 colours and styles
+surface_texture_representation silent 1-4 surface texture, hardness
+surface_with_excessive_patches_in_one_direction silent 1-4 quality reports
+surface_with_small_curvature_radius silent 1-4 quality reports
+surfaced_open_shell named 1-4 surfaces without a body
+swept_area_solid silent 1-4 constructed solids
+swept_curve_surface_geometric_constraint silent 1-4 sketches and parameters
+swept_disk_solid silent 1-4 constructed solids
+swept_face_solid silent 1-4 construction steps
+swept_point_curve_geometric_constraint silent 1-4 sketches and parameters
+swept_surface helper 1-4 curves and surfaces
+symbol helper 1-4 drawn annotations
+symbol_colour helper 1-4 drawn annotations
+symbol_representation helper 1-4 drawn annotations
+symbol_representation_map helper 1-4 drawn annotations
+symbol_style helper 1-4 drawn annotations
+symbol_target helper 1-4 drawn annotations
+symmetric_banded_matrix helper 2-4 formulas
+symmetric_matrix helper 2-4 formulas
+symmetric_shape_aspect helper 1-4 tolerances, datums, dimensions
+symmetry_geometric_constraint silent 1-4 sketches and parameters
+symmetry_tolerance used 1-4 tolerances, datums, dimensions
+system_breakdown_context helper 2-4 breakdowns and interfaces
+system_element_usage silent 2-4 breakdowns and interfaces
+table_representation_item helper 1-4 notes and tables
+tactile_appearance_representation silent 1-4 colours and styles
+tagged_text_format helper 1-4 notes and tables
+tagged_text_item helper 1-4 notes and tables
+tan_function helper 1-4 formulas
+tangent helper 1-4 tolerances, datums, dimensions
+tangent_assembly_constraint silent 1-4 assembly constraints
+tangent_geometric_constraint silent 1-4 sketches and parameters
+taper helper 1-4 holes and other features
+task_element silent 4-4 process plans and tasks
+task_element_relationship helper 4-4 process plans and tasks
+task_element_sequence silent 4-4 process plans and tasks
+task_invocation silent 4-4 process plans and tasks
+task_method silent 4-4 process plans and tasks
+task_method_relationship helper 4-4 process plans and tasks
+task_method_version silent 4-4 process plans and tasks
+task_method_version_relationship helper 4-4 process plans and tasks
+task_objective silent 4-4 process plans and tasks
+task_step silent 4-4 process plans and tasks
+tee_profile helper 1-4 holes and other features
+terminal_feature silent 2-4 wire harness
+terminal_location_group silent 2-4 wire harness
+terminator_symbol silent 1-4 drawn annotations
+tessellated_annotation_occurrence silent 1-4 drawn annotations
+tessellated_brep_shape_representation helper 4-4 curved triangles
+tessellated_closed_shell named 4-4 curved triangles
+tessellated_connecting_edge helper 1-4 triangles
+tessellated_constructive_geometry_representation silent 4-4 curved triangles
+tessellated_constructive_geometry_representation_relationship helper 4-4 curved triangles
+tessellated_curve_set named 1-4 triangles
+tessellated_edge helper 1-4 triangles
+tessellated_edge_curve helper 4-4 curved triangles
+tessellated_face helper 1-4 triangles
+tessellated_face_surface named 4-4 curved triangles
+tessellated_geometric_set named 1-4 triangles
+tessellated_item helper 1-4 triangles
+tessellated_manifold_subsurface_shape_representation helper 4-4 curved triangles
+tessellated_manifold_surface_shape_representation helper 4-4 curved triangles
+tessellated_open_shell named 4-4 curved triangles
+tessellated_point_set named 1-4 triangles
+tessellated_shape_representation helper 1-4 triangles
+tessellated_shape_representation_with_accuracy_parameters helper 2-4 triangles
+tessellated_shell used 1-4 triangles
+tessellated_solid used 1-4 triangles
+tessellated_structured_item helper 1-4 triangles
+tessellated_surface_set helper 1-4 triangles
+tessellated_vertex helper 1-4 triangles
+tessellated_vertex_point helper 4-4 curved triangles
+tessellated_wire named 1-4 triangles
+tetrahedron silent 1-4 constructed solids
+tetrahedron_volume silent 2-4 constructed solids
+text_font helper 1-4 drawn annotations
+text_font_family helper 1-4 drawn annotations
+text_font_in_family helper 1-4 drawn annotations
+text_literal helper 1-4 drawn annotations
+text_literal_with_associated_curves helper 1-4 drawn annotations
+text_literal_with_blanking_box helper 1-4 drawn annotations
+text_literal_with_delineation helper 1-4 drawn annotations
+text_literal_with_extent helper 1-4 drawn annotations
+text_string_representation silent 1-4 notes and tables
+text_style helper 1-4 drawn annotations
+text_style_for_defined_font helper 1-4 drawn annotations
+text_style_with_box_characteristics helper 1-4 drawn annotations
+text_style_with_mirror helper 1-4 drawn annotations
+text_style_with_spacing helper 1-4 drawn annotations
+texture_style_specification helper 2-4 colours and styles
+texture_style_tessellation_specification helper 2-4 colours and styles
+thermal_component silent 1-4 wire harness
+thermal_resistance_measure_with_unit helper 1-4 units and measures
+thermal_resistance_unit helper 1-4 units and measures
+thermodynamic_temperature_measure_with_unit helper 1-4 units and measures
+thermodynamic_temperature_unit helper 1-4 units and measures
+thickened_face_solid silent 1-4 construction steps
+thickness_laminate_table silent 1-4 plies and laminates
+thin_slit_in_triangulated_shell_or_solid silent 4-4 quality reports
+thin_thickness_of_triangulated_shell_or_solid silent 4-4 quality reports
+thread silent 1-4 holes and other features
+thread_runout helper 1-4 holes and other features
+time_interval helper 1-4 approvals, contracts, changes
+time_interval_assignment helper 1-4 approvals, contracts, changes
+time_interval_based_effectivity silent 1-4 configurations and validity
+time_interval_relationship helper 1-4 approvals, contracts, changes
+time_interval_role helper 1-4 approvals, contracts, changes
+time_interval_with_bounds helper 1-4 approvals, contracts, changes
+time_measure_with_unit helper 1-4 units and measures
+time_unit helper 1-4 units and measures
+tolerance_value helper 1-4 tolerances, datums, dimensions
+tolerance_zone used 1-4 tolerances, datums, dimensions
+tolerance_zone_definition helper 1-4 tolerances, datums, dimensions
+tolerance_zone_form helper 1-4 tolerances, datums, dimensions
+tolerance_zone_with_datum silent 2-4 tolerances, datums, dimensions
+topological_representation_item helper 1-4 exact shape
+topology_related_to_multiply_defined_geometry helper 1-4 quality reports
+topology_related_to_nearly_degenerate_geometry helper 1-4 quality reports
+topology_related_to_overlapping_geometry helper 1-4 quality reports
+topology_related_to_self_intersecting_geometry helper 1-4 quality reports
+topology_to_geometry_item_association silent 3-4 exact shape
+topology_to_geometry_model_association silent 3-4 exact shape
+toroidal_surface used 1-4 curves and surfaces
+toroidal_volume silent 2-4 constructed solids
+torus silent 1-4 constructed solids
+total_runout_tolerance used 1-4 tolerances, datums, dimensions
+track_blended_solid helper 1-4 construction steps
+track_blended_solid_with_end_conditions silent 1-4 construction steps
+transformation_with_derived_angle silent 1-4 assembly structure
+transition_feature silent 1-4 holes and other features
+transport_feature silent 2-4 wire harness
+triangle_edge helper 4-4 quality reports
+triangle_edge_in_free_edge_loop helper 4-4 quality reports
+triangle_vertex helper 4-4 quality reports
+triangular_matrix helper 2-4 formulas
+triangulated_face used 1-4 triangles
+triangulated_face_element helper 4-4 quality reports
+triangulated_point_cloud_dataset named 2-4 point clouds
+triangulated_surface_set used 1-4 triangles
+trimmed_curve used 1-4 curves and surfaces
+tsdq_inspection_element helper 4-4 quality reports
+tsdq_inspection_representation_item_relationship helper 4-4 quality reports
+tsdq_location_of_extreme_value helper 4-4 quality reports
+tsdq_location_of_extreme_value_representation_item_relationship helper 4-4 quality reports
+tsdq_positive_length_measure_for_abrupt_normal_change_of_adjacent_faces helper 4-4 quality reports
+tsdq_positive_length_measure_for_gap_in_triangulated_face helper 4-4 quality reports
+tsdq_positive_length_measure_for_gap_in_triangulated_shell_or_solid helper 4-4 quality reports
+tsdq_positive_length_measure_for_inconsistent_normals_of_adjacent_faces helper 4-4 quality reports
+tsdq_positive_length_measure_for_non_manifold_at_triangle_edge helper 4-4 quality reports
+tsdq_positive_length_measure_for_non_manifold_at_triangle_vertex helper 4-4 quality reports
+tsdq_positive_length_measure_for_self_intersecting_triangulated_shell_or_solid helper 4-4 quality reports
+tsdq_positive_length_measure_for_triangle_edge_in_free_edge_loop helper 4-4 quality reports
+turned_knurl silent 1-4 holes and other features
+twisted_cross_sectional_group_shape_element silent 2-4 wire harness
+two_direction_repeat_factor helper 1-4 holes and other features
+type_qualifier helper 1-4 tolerances, datums, dimensions
+unary_boolean_expression helper 1-4 formulas
+unary_function_call helper 1-4 formulas
+unary_generic_expression helper 1-4 formulas
+unary_numeric_expression helper 1-4 formulas
+unbound_parameter_environment helper 1-4 formulas
+unbound_variational_parameter silent 1-4 sketches and parameters
+unbound_variational_parameter_semantics helper 1-4 sketches and parameters
+uncertainty_assigned_representation helper 1-4 units and measures
+uncertainty_measure_with_unit helper 1-4 units and measures
+uncertainty_qualifier helper 1-4 tolerances, datums, dimensions
+unconstrained_pair silent 1-4 joints and movement
+unconstrained_pair_value helper 1-4 joints and movement
+unequally_disposed_geometric_tolerance silent 1-4 tolerances, datums, dimensions
+uniform_curve used 1-4 curves and surfaces
+uniform_product_space helper 1-4 formulas
+uniform_resource_identifier helper 1-4 parts in other files
+uniform_surface used 1-4 curves and surfaces
+uniform_volume silent 2-4 constructed solids
+universal_pair silent 1-4 joints and movement
+universal_pair_value helper 1-4 joints and movement
+universal_pair_with_range silent 1-4 joints and movement
+unused_patches silent 1-4 quality reports
+unused_shape_element silent 1-4 quality reports
+usage_association helper 1-4 assembly structure
+user_defined_11 helper 2-4 drawn annotations
+user_defined_curve_font helper 1-4 colours and styles
+user_defined_llai silent 4-4 plies and laminates
+user_defined_marker helper 1-4 colours and styles
+user_defined_terminator_symbol helper 1-4 drawn annotations
+user_selected_elements helper 1-4 quality reports
+user_selected_shape_elements helper 1-4 quality reports
+uuid_attribute helper 4-4 persistent ids
+uuid_attribute_with_approximate_location silent 4-4 persistent ids
+uuid_context helper 4-4 persistent ids
+uuid_provenance helper 4-4 persistent ids
+uuid_relationship helper 4-4 persistent ids
+v4_uuid_attribute silent 4-4 persistent ids
+v5_uuid_attribute silent 4-4 persistent ids
+validation silent 2-4 requirements and evidence
+validation_software_identification helper 2-4 quality reports
+value_format_type_qualifier helper 1-4 tolerances, datums, dimensions
+value_function helper 1-4 formulas
+value_range helper 1-4 tolerances, datums, dimensions
+value_representation_item helper 1-4 properties
+variable helper 1-4 formulas
+variable_expression helper 1-4 formulas
+variable_semantics helper 1-4 formulas
+variational_current_representation_relationship helper 1-4 sketches and parameters
+variational_parameter helper 1-4 sketches and parameters
+variational_representation silent 1-4 sketches and parameters
+variational_representation_item helper 1-4 sketches and parameters
+vector used 1-4 curves and surfaces
+vector_style helper 1-4 colours and styles
+vee_profile helper 1-4 holes and other features
+velocity_measure_with_unit helper 1-4 units and measures
+velocity_unit helper 1-4 units and measures
+verification silent 2-4 requirements and evidence
+verification_relationship helper 2-4 requirements and evidence
+versioned_action_request silent 1-4 approvals, contracts, changes
+versioned_action_request_relationship helper 1-4 approvals, contracts, changes
+vertex helper 1-4 exact shape
+vertex_loop used 1-4 exact shape
+vertex_on_edge helper 2-2 free curves, wireframes
+vertex_point used 1-4 exact shape
+vertex_shell helper 1-4 free curves, wireframes
+view_volume helper 1-4 saved views and sections
+visual_appearance_representation silent 1-4 colours and styles
+volume silent 1-4 constructed solids
+volume_measure_with_unit helper 1-4 units and measures
+volume_unit used 1-4 units and measures
+volume_with_faces helper 2-3 constructed solids
+volume_with_parametric_boundary silent 2-3 constructed solids
+volume_with_shell silent 2-3 constructed solids
+wedge_volume silent 2-4 constructed solids
+week_of_year_and_day_date helper 1-4 approvals, contracts, changes
+wire_shell helper 1-4 free curves, wireframes
+wrong_element_name silent 1-4 quality reports
+wrongly_oriented_void silent 1-4 quality reports
+wrongly_placed_loop silent 1-4 quality reports
+wrongly_placed_void silent 1-4 quality reports
+xor_expression helper 1-4 formulas
+year_month helper 1-4 approvals, contracts, changes
+zero_surface_normal silent 1-4 quality reports
+zone_breakdown_context helper 2-4 breakdowns and interfaces
+zone_element_usage silent 2-4 breakdowns and interfaces
+zone_structural_makeup silent 1-4 plies and laminates
