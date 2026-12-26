@@ -331,6 +331,31 @@ fn two_opposite_corner_rounds_come_off_and_the_floor_round_runs_into_both() {
     }
 }
 
+/// The same on a boss 60 x 40 x 30 on a plate 90 x 70 x 10, two opposite corners rounded with 6 and its
+/// foot with 2: refused until both rounds of the foot came off together. The foot's round of `r`, mitred
+/// round the four sharp corners, adds `200 (1 - pi/4) r^2 + 4 (5/3 - pi/2) r^3`.
+#[test]
+fn two_opposite_corner_rounds_of_a_boss_come_off_and_the_round_of_its_foot_runs_into_both() {
+    let pi = std::f64::consts::PI;
+    let want = 135_000.0 + 200.0 * (1.0 - pi / 4.0) * 4.0 + 4.0 * (5.0 / 3.0 - pi / 2.0) * 8.0;
+    for corners in [[[0, 0], [60, 40]], [[60, 0], [0, 40]]] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"corner": [-15, -15, 0], "length": 90, "width": 70, "height": 10, "body_name": "P"}));
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 10], "length": 60, "width": 40, "height": 30, "operation": "join", "targets": ["P"]}));
+        let upright = corners.map(|[x, y]| [x, y, 25]);
+        run(&mut s, "solid.fillet", json!({"body": "P", "edges": upright, "radius": 6}));
+        run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[30, 0, 10], [60, 20, 10], [30, 40, 10], [0, 20, 10]], "radius": 2}));
+        // 6 (1 - 1/sqrt 2) off both walls
+        let h = 6.0 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+        let picks = corners.map(|[x, y]| [if x == 0 { h } else { 60.0 - h }, if y == 0 { h } else { 40.0 - h }, 25.0]);
+        run(&mut s, "face.delete", json!({"body": "P", "faces": picks}));
+        let v = volume(&mut s, "P");
+        assert!((v - want).abs() < 1e-7 * want, "{corners:?}: {v}, want {want}");
+        // the plate's 6 faces, the boss's 5 and the 4 rounds of its foot
+        assert_eq!(faces(&s, "P"), 15, "{corners:?}");
+    }
+}
+
 /// A pocket 60 x 40 in a block 90 x 70 x 40, 30 deep, `corners` rounded with 6, then its floor and
 /// its upper edge; and a point halfway round each corner.
 fn rounded_floor_and_upper_edge(corners: &[[i32; 2]], floor: f64, upper: f64) -> (Session, Vec<[f64; 3]>) {

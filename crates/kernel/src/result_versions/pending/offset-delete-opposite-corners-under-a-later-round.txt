@@ -1,1 +1,0 @@
-offset: the rounds of two opposite corners of a pocket come off with the later round of its floor mitred in both corners, not cut short in one (#40019)
