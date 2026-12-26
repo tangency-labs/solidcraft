@@ -22768,6 +22768,109 @@ fn a_round_on_one_of_stacked_boxes_leaves_all_three() {
 /// A blend of the edge at this place in a body's list.
 type OnEdge = Box<dyn Fn(&Body, usize) -> Result<(), Error>>;
 
+/// Rounds of the same body one after the other, on another of its solids each time: each takes
+/// `(1 - pi / 4) r^2 h` off. The bottom box's is one the whole body builds right, and the body's
+/// edges are not numbered without gaps after it.
+#[test]
+fn rounds_one_after_the_other_on_stacked_boxes_each_find_their_edge() {
+    all_fixes();
+    let (size, heights, r) = ([27.264, 46.64], [47.788, 31.648, 23.472], 1.3632);
+    let [x, y] = size;
+    let picks = [
+        ([0.0, y, 20.0], heights[0]),
+        ([x, y, 63.612], heights[1]),
+        ([x, 0.0, 90.0], heights[2]),
+        ([x, 0.0, 63.612], heights[1]),
+        ([x, 0.0, 20.0], heights[0]),
+    ];
+    for turned in 0..picks.len() {
+        let body = side_by_side(&stacked(size, heights, 1.0));
+        let mut want = x * y * heights.iter().sum::<f64>();
+        for n in 0..picks.len() {
+            let (at, h) = picks[(n + turned) % picks.len()];
+            let edges = edges_at(&body, &[at]);
+            blend(&body, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+            want -= (1.0 - PI / 4.0) * r * r * h;
+            let case = format!("round {n} from {turned}");
+            holds_solids(Ok(Some(body.copy().unwrap())), 3, want, &case);
+        }
+    }
+}
+
+/// The same rounds of a body whose faces, edges and vertices are not numbered from the start: two more
+/// boxes, the first and the last of it, were deleted. A copy of such a body has other numbers.
+#[test]
+fn a_round_on_stacked_boxes_finds_its_edge_beside_deleted_boxes() {
+    use solidcore::topology::brep::p2::ArenaNotifyState;
+    use solidcore::topology::brep::p3::{brep_copy, delete_face, DeleteFaceOptions};
+    use solidcore::topology::topology_traverser::Marks;
+    all_fixes();
+    let (size, heights, r) = ([27.264, 46.64], [47.788, 31.648, 23.472], 1.3632);
+    let [x, y] = size;
+    let boxes = || {
+        let mut k = solidcore::Kernel::default();
+        let more = |x: f64| make_box([x, 0.0, 0.0], [1.0, 2.0, 3.0]).unwrap();
+        let mut all = vec![more(500.0)];
+        all.extend(stacked(size, heights, 1.0));
+        all.push(more(600.0));
+        let all = all.into_iter();
+        let breps = all
+            .map(|b| brep_copy(&mut k, &b.kernel()).unwrap())
+            .collect();
+        let mut b = solidcore::boolean::api_brep::combine_disjoint_breps(&mut k, breps).unwrap();
+        let faces = b.face_list().to_vec();
+        let gone = faces[..6].iter().chain(&faces[faces.len() - 6..]);
+        b.set_editing_enabled(true);
+        for &f in gone {
+            let mut state = ArenaNotifyState::new(&b);
+            let mut env = state.env(None);
+            let options = DeleteFaceOptions {
+                delete_edges_vertices: true,
+                ..DeleteFaceOptions::default()
+            };
+            delete_face(&mut k, &mut b, &mut env, &mut Marks::default(), f, options).unwrap();
+        }
+        b.set_editing_enabled(false);
+        b.refresh_cached_topology();
+        Body::from_kernel(b)
+    };
+    let full = x * y * heights.iter().sum::<f64>();
+    let off = |h: f64| (1.0 - PI / 4.0) * r * r * h;
+    for (at, h) in [
+        ([x, y, 63.612], heights[1]),
+        ([0.0, y, 20.0], heights[0]),
+        ([x, 0.0, 90.0], heights[2]),
+    ] {
+        let body = boxes();
+        let edges = edges_at(&body, &[at]);
+        blend(&body, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+        holds_solids(Ok(Some(body)), 3, full - off(h), &format!("{at:?}"));
+    }
+}
+
+/// A radius law runs along one chain: an edge on each of two touching boxes is none, as it is none on
+/// one box, and the body stays as it was.
+#[test]
+fn a_radius_law_along_edges_of_two_stacked_boxes_is_refused() {
+    use solidcore_ops::blend::fillet_variable_chain_from;
+    all_fixes();
+    let (size, heights) = ([27.264, 46.64], [47.788, 31.648, 23.472]);
+    let [x, y] = size;
+    let body = side_by_side(&stacked(size, heights, 1.0));
+    let full = x * y * heights.iter().sum::<f64>();
+    let law = |body: &Body, edges: &[usize]| {
+        let (knots, radii) = ([0.0, 0.0, 1.0, 1.0], [1.2, 2.4]);
+        fillet_variable_chain_from(body, edges, [x, y, 47.788], 1, &knots, &radii)
+    };
+    let two = edges_at(&body, &[[x, y, 63.612], [0.0, y, 20.0]]);
+    let refused = law(&body, &two);
+    assert!(matches!(refused, Err(Error::Unsupported(_))), "{refused:?}");
+    let left = body.volume(1e-9).unwrap();
+    assert!((left - full).abs() < 1e-7 * full, "{left}");
+    law(&body, &two[..1]).unwrap();
+    assert!(body.volume(1e-9).unwrap() < full - 1.0);
+}
+
 /// The other blends of an upright edge of the box in the middle (tangency-labs/solidcraft#41633) take off
 /// it what they take off the box alone: chamfers `a b h / 2`, a round with a radius that grows along
 /// the edge and one between two distances as measured there.

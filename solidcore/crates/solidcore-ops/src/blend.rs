@@ -4075,11 +4075,16 @@ fn blend_impl(
         && (edge_turns.is_empty() || edge_turns.len() == edges.len());
     if corners == Corners::Filled && each_has_its_own {
         let vertices: Vec<usize> = setbacks.iter().map(|s| s.vertex).collect();
-        let done = touching::where_picked(
-            body,
+        let wanted = touching::Wanted {
             order,
             edges,
-            &vertices,
+            vertices: &vertices,
+            on_one: false,
+        };
+        let mut marked = Vec::new();
+        let done = touching::where_picked(
+            body,
+            &wanted,
             options.contract,
             |body, picks| {
                 let sizes: Vec<f64> = match sizes {
@@ -4130,10 +4135,15 @@ fn blend_impl(
                 }
                 Ok(made)
             },
+            |made| {
+                marked = taken_whole::made_by_marks(made)?;
+                Ok(())
+            },
         )?;
         if let Some(done) = done {
             let mut blended = Blended {
                 dropped: vec![false; edges.len()],
+                made: marked,
                 ..Blended::default()
             };
             for (picks, made) in done {
@@ -4145,9 +4155,6 @@ fn blend_impl(
                 if !picks.alone {
                     blended.made = made.made;
                 }
-            }
-            if blended.made.is_empty() {
-                blended.made = taken_whole::made_by_marks(body)?;
             }
             return Ok(blended);
         }
@@ -13215,9 +13222,16 @@ pub fn fillet_two_distances(
         return Err(Error::Argument);
     }
     let contract = Contract::Closed;
-    let done = touching::where_picked(body, None, edges, &[], contract, |body, picks| {
+    let wanted = touching::Wanted {
+        order: None,
+        edges,
+        vertices: &[],
+        on_one: false,
+    };
+    let on_it = |body: &Body, picks: &touching::Picks| {
         two_distances_as_one(body, &picks.edges, distances, flip)
-    })?;
+    };
+    let done = touching::where_picked(body, &wanted, contract, on_it, |_| Ok(()))?;
     match done {
         Some(_) => Ok(()),
         None => two_distances_as_one(body, edges, distances, flip),
@@ -13332,7 +13346,13 @@ fn chamfer_sides_impl(
 ) -> Result<()> {
     // each on the solid it is on, as in [`blend_impl`]; faces by index are the whole body's
     if in_turn == InTurn::No && !matches!(along, Along::Faces(_)) {
-        let done = touching::where_picked(body, order, edges, &[], contract, |body, picks| {
+        let wanted = touching::Wanted {
+            order,
+            edges,
+            vertices: &[],
+            on_one: false,
+        };
+        let on_it = |body: &Body, picks: &touching::Picks| {
             let each: Vec<[f64; 3]>;
             let along = match along {
                 Along::FacingEach(all) => {
@@ -13352,7 +13372,8 @@ fn chamfer_sides_impl(
                 contract,
                 in_turn,
             )
-        })?;
+        };
+        let done = touching::where_picked(body, &wanted, contract, on_it, |_| Ok(()))?;
         if done.is_some() {
             return Ok(());
         }
@@ -14200,11 +14221,18 @@ fn variable_chain(
     (degree, knots, radii): (usize, &[f64], &[f64]),
     with: &dyn Fn(FilletLaw) -> solidcore::Result<FilletLaw>,
 ) -> Result<()> {
-    // on the solid it is on, as in [`blend_impl`]
+    // on the solid it is on, as in [`blend_impl`]; edges on two solids are no chain
     let law = (degree, knots, radii);
-    let done = touching::where_picked(body, None, edges, &[], Contract::Closed, |body, picks| {
+    let wanted = touching::Wanted {
+        order: None,
+        edges,
+        vertices: &[],
+        on_one: true,
+    };
+    let on_it = |body: &Body, picks: &touching::Picks| {
         variable_chain_as_one(body, &picks.edges, start, law, with)
-    })?;
+    };
+    let done = touching::where_picked(body, &wanted, Contract::Closed, on_it, |_| Ok(()))?;
     match done {
         Some(_) => Ok(()),
         None => variable_chain_as_one(body, edges, start, law, with),
@@ -14458,7 +14486,13 @@ fn fillet_variable_impl(
         VariableStart::Vertex(v) => vec![v],
         VariableStart::Point(_) => Vec::new(),
     };
-    let done = touching::where_picked(body, order, &[edge], &vertex, contract, |body, picks| {
+    let wanted = touching::Wanted {
+        order,
+        edges: &[edge],
+        vertices: &vertex,
+        on_one: true,
+    };
+    let on_it = |body: &Body, picks: &touching::Picks| {
         let &[edge] = picks.edges.as_slice() else {
             return Err(Error::Argument);
         };
@@ -14469,7 +14503,8 @@ fn fillet_variable_impl(
         variable_as_one(
             body, None, edge, start, degree, knots, radii, contract, section,
         )
-    })?;
+    };
+    let done = touching::where_picked(body, &wanted, contract, on_it, |_| Ok(()))?;
     match done {
         Some(_) => Ok(()),
         None => variable_as_one(

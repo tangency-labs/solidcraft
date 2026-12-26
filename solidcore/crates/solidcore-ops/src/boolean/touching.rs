@@ -32,17 +32,20 @@ use solidcore::kernel::Kernel;
 use solidcore::mass::enclosure::{faces_volume_sign_within_cells, VolumeSign};
 use solidcore::query::api_queries::brep_is_closed_touching_solids;
 use solidcore::topology::brep::p2::ArenaNotifyState;
-use solidcore::topology::brep::p3::{brep_copy, delete_face, DeleteFaceOptions};
+use solidcore::topology::brep::p3::{
+    brep_copy_mapped, brep_copy_with_source_map, delete_face, DeleteFaceOptions,
+};
 use solidcore::topology::face::p2::face_side_regions;
 use solidcore::topology::face::p4::edges;
 use solidcore::topology::topology_traverser::Marks;
 use solidcore::topology::{edge, EdgeId, FaceId, RegionId};
-use solidcore::{Brep, Result as KernelResult};
+use solidcore::{Brep, EntityRef, Result as KernelResult};
 
 use super::{boolean_as_one, finished, result, BooleanOp, Done};
 use crate::body::{Body, Contract, Expect};
 use crate::check::CheckLevel;
 use crate::session::{read_body, read_locked, run};
+use crate::split::copies_of;
 use crate::{Error, Result};
 
 /// The faces of each solid of `b`, in the order of its faces. `None` where a face lies between
@@ -137,6 +140,9 @@ fn without(k: &mut Kernel, b: &mut Brep, others: &[FaceId]) -> KernelResult<()> 
 const SIGN_CELLS: usize = 4096;
 const SIGN_CELLS_PER_FACE: usize = 256;
 
+/// Some solids of a body as one of their own, and its lists in the ids that body has.
+type Named = (Body, crate::Order);
+
 /// The solids of a body: their faces, and a box round each.
 struct Solids {
     faces: Vec<Vec<FaceId>>,
@@ -159,11 +165,17 @@ impl Solids {
             // boolean of the whole body sets it right; taken alone it would be kept as it is,
             // and its volume taken off the others' in the check of the result
             if face_to_face {
-                let mut read = brep_copy(k, b)?;
+                let (mut read, map) = brep_copy_mapped(k, b)?;
                 for solid in &faces {
+                    let Some(solid) = copies_of(&map, solid, EntityRef::Face, |e| match e {
+                        EntityRef::Face(f) => Some(f),
+                        _ => None,
+                    }) else {
+                        return Ok(None);
+                    };
                     let cells = SIGN_CELLS.max(solid.len().saturating_mul(SIGN_CELLS_PER_FACE));
                     if !matches!(
-                        faces_volume_sign_within_cells(k, &mut read, solid, cells)?,
+                        faces_volume_sign_within_cells(k, &mut read, &solid, cells)?,
                         VolumeSign::Positive(_)
                     ) {
                         return Ok(None);
@@ -212,27 +224,68 @@ impl Solids {
     /// Each of `sets` of these solids of `body` as a body. `None` where one does not come out as
     /// that many solids.
     fn bodies(&self, body: &Body, sets: &[Vec<usize>]) -> Result<Option<Vec<Body>>> {
+        let named = self.bodies_named(body, sets)?;
+        Ok(named.map(|all| all.into_iter().map(|(body, _)| body).collect()))
+    }
+
+    /// [`Solids::bodies`], each with its own lists in the ids that `body` has for the same faces, edges
+    /// and vertices: the copies have ids of their own.
+    fn bodies_named(&self, body: &Body, sets: &[Vec<usize>]) -> Result<Option<Vec<Named>>> {
         let breps = read_body("touching_solids", body, |k, b| {
-            let mut breps: Vec<Brep> = Vec::new();
+            let mut breps: Vec<(Brep, crate::Order)> = Vec::new();
             for set in sets {
                 k.check_cancelled("touching_solids")?;
-                let others: Vec<FaceId> = self
-                    .faces
+                let ours: Vec<FaceId> = set
                     .iter()
-                    .enumerate()
-                    .filter(|(i, _)| !set.contains(i))
-                    .flat_map(|(_, f)| f.iter().copied())
+                    .filter_map(|&i| self.faces.get(i))
+                    .flatten()
+                    .copied()
                     .collect();
-                let mut one = brep_copy(k, b)?;
+                let (mut one, map) = brep_copy_with_source_map(k, b)?;
+                let of = |e: EntityRef| map.get_at(Some(e)).ok().flatten();
+                let others: Vec<FaceId> = one
+                    .face_list()
+                    .iter()
+                    .copied()
+                    .filter(|&f| {
+                        !matches!(of(EntityRef::Face(f)), Some(EntityRef::Face(f)) if ours.contains(&f))
+                    })
+                    .collect();
                 without(k, &mut one, &others)?;
                 if solids_in(&one) != set.len() {
                     return Ok(None);
                 }
-                breps.push(one);
+                let faces = copies_of(&map, one.face_list(), EntityRef::Face, |e| match e {
+                    EntityRef::Face(f) => Some(f),
+                    _ => None,
+                });
+                let edges = copies_of(&map, one.edge_list(), EntityRef::Edge, |e| match e {
+                    EntityRef::Edge(e) => Some(e),
+                    _ => None,
+                });
+                let vertices = copies_of(&map, one.vertex_list(), EntityRef::Vertex, |e| match e {
+                    EntityRef::Vertex(v) => Some(v),
+                    _ => None,
+                });
+                let (Some(faces), Some(edges), Some(vertices)) = (faces, edges, vertices) else {
+                    return Ok(None);
+                };
+                let order = crate::Order {
+                    split_edges: 0,
+                    faces,
+                    edges,
+                    vertices,
+                };
+                breps.push((one, order));
             }
             Ok(Some(breps))
         })?;
-        Ok(breps.map(|breps| breps.into_iter().map(|b| Body::held(b, None)).collect()))
+        Ok(breps.map(|breps| {
+            let held = breps
+                .into_iter()
+                .map(|(b, order)| (Body::held(b, None), order));
+            held.collect()
+        }))
     }
 }
 
@@ -464,24 +517,39 @@ pub(crate) struct Picks {
     pub(crate) alone: bool,
 }
 
-/// What `run` makes of the solids of `body` that hold the `edges` and `vertices` picked (through
-/// `order`, or by their index in its own lists), each on its own, where two of its solids touch at
+/// What is picked of a body for [`where_picked`]: edges and vertices through `order`, or by their index
+/// in the body's own lists.
+pub(crate) struct Wanted<'a> {
+    pub(crate) order: Option<&'a crate::Order>,
+    pub(crate) edges: &'a [usize],
+    pub(crate) vertices: &'a [usize],
+    /// Whether all of it must be on one solid, as the edges of one chain are.
+    pub(crate) on_one: bool,
+}
+
+/// What `run` makes of the solids of `body` that hold the edges and vertices `wanted`, each on its own, where two of its solids touch at
 /// faces. `body` takes them, put back beside its other solids; or what `run` makes of the whole
 /// body, where that is as good ([`kept`]). What `run` gave of each comes back with the picks it had.
-/// `None`, `body` untouched, where no solids touch, a pick is on none or on two of them, or they are
-/// not bodies of their own.
+/// `before_taken` is given the body put together of the solids, where that is the one kept, before
+/// `body` takes it. `None`, `body` untouched, where no solids touch, a pick is on none or on two of
+/// them, or they are not bodies of their own.
 ///
 /// # Errors
-/// Those of `run` on one of the solids, and [`Error::ChangedMeanwhile`] where `body` changed while
+/// Those of `run` on one of the solids, those of `before_taken`, and [`Error::ChangedMeanwhile`] where `body` changed while
 /// this was built.
 pub(crate) fn where_picked<T>(
     body: &Body,
-    order: Option<&crate::Order>,
-    edges: &[usize],
-    vertices: &[usize],
+    wanted: &Wanted<'_>,
     contract: Contract,
     run: impl Fn(&Body, &Picks) -> Result<T>,
+    before_taken: impl FnOnce(&Body) -> Result<()>,
 ) -> Result<Option<Vec<(Picks, T)>>> {
+    let &Wanted {
+        order,
+        edges,
+        vertices,
+        on_one,
+    } = wanted;
     if edges.is_empty() || body.is_poisoned() || !read_locked(body, |b| solids_in(b) > 1) {
         return Ok(None);
     }
@@ -494,8 +562,10 @@ pub(crate) fn where_picked<T>(
         Err(e) if ends(&e) => return Err(e),
         Ok(None) | Err(_) => return Ok(None),
     };
-    // each solid keeps the ids its body has
-    let lists: Vec<crate::Order> = picked.iter().map(Body::own_order).collect();
+    if on_one && picked.len() != 1 {
+        return Ok(None);
+    }
+    let (picked, lists): (Vec<Body>, Vec<crate::Order>) = picked.into_iter().unzip();
     let Some(shares) = shared_out(named, &lists, edges, vertices, true) else {
         return Ok(None);
     };
@@ -521,6 +591,10 @@ pub(crate) fn where_picked<T>(
         Err(e) if ends(&e) => return Err(e),
         Err(_) => return Ok(None),
     };
+    // nothing after `body` has taken it can be refused or cancelled
+    if !is_whole {
+        before_taken(&made)?;
+    }
     if !body.take_from_unchanged(&made, seen) {
         return Err(Error::ChangedMeanwhile);
     }
@@ -530,14 +604,14 @@ pub(crate) fn where_picked<T>(
     }))
 }
 
-/// The solids of `body` with the `edges` named through `order`, each as a body of its own that keeps
-/// its ids, and all its others as one body. `None` where no two solids touch at faces, an edge is on
+/// The solids of `body` with the `edges` named through `order`, each as a body of its own with its lists
+/// in the ids of `body` ([`Solids::bodies_named`]), and all its others as one body. `None` where no two solids touch at faces, an edge is on
 /// none or on two of them, or they are not bodies of their own.
 fn taken_out(
     body: &Body,
     order: &crate::Order,
     edges: &[usize],
-) -> Result<Option<(Vec<Body>, Option<Body>)>> {
+) -> Result<Option<(Vec<Named>, Option<Body>)>> {
     let Some(solids) = Solids::of(body, true)?.filter(|s| s.face_to_face) else {
         return Ok(None);
     };
@@ -569,15 +643,15 @@ fn taken_out(
     if !others.is_empty() {
         sets.push(others);
     }
-    let Some(mut bodies) = solids.bodies(body, &sets)? else {
+    let Some(mut bodies) = solids.bodies_named(body, &sets)? else {
         return Ok(None);
     };
     let rest = if bodies.len() > picked {
-        bodies.pop()
+        bodies.pop().map(|(rest, _)| rest)
     } else {
         None
     };
-    for one in &bodies {
+    for (one, _) in &bodies {
         // several read as one, joined at an edge
         if read_body("touching_solids", one, |k, b| touches_itself(k, b))? {
             return Ok(None);
@@ -591,8 +665,8 @@ fn taken_out(
     Ok(Some((bodies, rest)))
 }
 
-/// The picks of `edges` and `vertices`, named through `order`, on each of the bodies with these own
-/// `lists`; `None` where one is on none or on more than one.
+/// The picks of `edges` and `vertices`, named through `order`, on each of the bodies with these
+/// `lists` of their own, in the ids of `order`; `None` where one is on none or on more than one.
 fn shared_out(
     order: &crate::Order,
     lists: &[crate::Order],
