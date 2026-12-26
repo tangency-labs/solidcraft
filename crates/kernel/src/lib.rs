@@ -408,6 +408,12 @@ impl FilletOverflowScope {
     pub fn left_a_ride(&self) -> bool {
         false
     }
+
+    /// Whether a chamfer made meanwhile cut past an edge it was to keep: none is made.
+    #[must_use]
+    pub fn cut_past(&self) -> bool {
+        false
+    }
 }
 
 /// Every fillet this thread makes takes `overflow` until the returned scope is dropped: what a

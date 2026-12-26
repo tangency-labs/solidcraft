@@ -3079,6 +3079,7 @@ pub fn show_mm(app: &SolveApp, v: f64, power: i32) -> String {
     let sup = match power {
         2 => "²",
         3 => "³",
+        4 => "⁴",
         _ => "",
     };
     let value = v * k.det_powi(power);
@@ -3102,6 +3103,7 @@ pub(crate) fn show_measure_secondary(app: &SolveApp, v: f64, power: i32) -> Stri
     let sup = match power {
         2 => "²",
         3 => "³",
+        4 => "⁴",
         _ => "",
     };
     format!("{value:.precision$} {suffix}{sup}")
