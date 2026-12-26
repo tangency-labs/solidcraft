@@ -71,7 +71,8 @@ pub enum Overflow {
     #[default]
     RollPast,
     /// As [`Overflow::KeepEdges`], and a concave round whose contact line leaves its face partway
-    /// across a sharp edge and comes back across it rolls on that edge between the two
+    /// across a sharp edge and comes back across it rolls on that edge between the two, or up to
+    /// the point where its face closes at the end of the picked edges
     /// ([`solidcore_ops::EdgeOverflow::RideEdges`], #16948).
     RideEdges,
 }

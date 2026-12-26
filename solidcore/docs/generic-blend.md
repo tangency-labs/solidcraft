@@ -634,7 +634,8 @@ simple root α* = ±√(2c/Δκ), so Newton converges quadratically down to P. T
 first class: curve-dropping and face orientation take the first non-zero derivative there, and the
 model check accepts the s^(−1/2) curvature growth at that vertex only. Where E osculates F (Δκ = 0),
 the end is refused. A round fading to nothing (its two contacts merging) is singular in the round's
-own system and is refused until its own chart is derived.
+own system there: its trace starts at that end, where the ball's contacts are known to be the one
+point, toward the round's next section, and is never marched into it.
 
 **A tangent end at a touch.** The seam T may be one the model holds as a touch within its
 tolerance: an end face a hair inside or outside F's tangent plane, joined to F along one line
@@ -1213,6 +1214,19 @@ bounding planes (at a crossing it lies in one: the ball touches the face too); a
 not hold, or does not build, is refused as the run was before. Tests: `tangent_rollover.rs`
 `a_round_past_a_dipping_arch_partway_rolls_on_its_edge_there`,
 `a_round_rolls_partway_on_an_arch_that_dips_just_under_its_rail`.
+The ride can also end where the round does. Where the face beside a concave round closes to a
+point V at the end of the round's edge E₀, its other edge E there sharp, convex and tangent to E₀,
+no ball rests on the face near V at any radius, but one that rides E fits up to V: the offset of the
+round's other face W and E's pipe meet at V + r n_W, tangent to each other there, so both contacts
+are V, the section shrinks to nothing and the round runs out in the point (§3.1). In the distance s
+from V, with κ the relative curvature of E and E₀ in the face, the ball's centre rises over the
+face by √(rκ) s to first order: the round's contact on W leaves V at that slope. The ride starts at
+the one ball that touches the face, E and W at once, found on E as the zero of the clearance from W
+of the ball resting on the face at E. The round's edge is split at that ball's section, a vertex and
+no geometry; the piece before rolls on the face, the piece after on E's pipe, and they share the
+section, a Join (`blend::ride_to_point`). A round rides so only where its caller asks, as above: a
+wall beyond E that carries on above the face ends the round itself, and keeps doing so. Test:
+`tangent_rollover.rs` `the_reported_cylinder_s_foot_is_rounded_to_both_its_points`.
 A pocket past its walls is still refused (`blend.rs`). Convex overflow still moves the sharp edge.
 The ball may touch the rim as little as the angle tolerance (0.5 degrees) past the face, along a
 straight step and on a flat ledge about a coaxial wall, a boss's foot on a disc (#22150). Test:
