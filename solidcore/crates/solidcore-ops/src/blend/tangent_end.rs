@@ -65,22 +65,10 @@ fn tool(tool: &EdgeTool) -> Result<Body> {
         Ok(())
     })?;
     // kept in front of the flat faces the edge ends on, by a box behind each
-    let Some(&[first, _, above]) = tool.sections.first() else {
-        return Ok(body);
-    };
-    let size = tool.sections.iter().flatten().fold(0.0, |far: f64, p| {
-        far.max(p.distance(first)).max(p.distance(above))
-    });
     let mut kept = body;
-    for &[at, x, y, normal] in &tool.stops {
-        let behind = make_box([0.0; 3], [4.0 * size, 4.0 * size, 2.0 * size])?;
-        let o = at - (x + y + normal) * (2.0 * size);
-        behind.transform(&[
-            [x.x, x.y, x.z, 0.0],
-            [y.x, y.y, y.z, 0.0],
-            [normal.x, normal.y, normal.z, 0.0],
-            [o.x, o.y, o.z, 1.0],
-        ])?;
+    for stop in &tool.stops {
+        let behind = make_box([0.0; 3], stop.sides)?;
+        behind.transform(&stop.place)?;
         kept = boolean(kept, behind, BooleanOp::Subtract)?.ok_or(Error::Unsupported(
             "a chamfer's tool lies behind the face its edge ends on",
         ))?;

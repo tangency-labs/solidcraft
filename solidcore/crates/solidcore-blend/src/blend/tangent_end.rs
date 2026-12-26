@@ -60,9 +60,35 @@ pub struct EdgeTool {
     /// chamfer that overlaps it cuts one off).
     pub on_chamfer: [Point3; 3],
     /// Where a flat face stands across an end of the edge, the part going on behind it (a loft on
-    /// a plate): the edge's end there, two unit directions along the face, square to each other,
-    /// and its normal out of the part, right-handed. The tool must stay in front of it.
-    pub stops: Vec<[Vec3; 4]>,
+    /// a plate): a box behind that face past the whole tool, to take off the tool.
+    pub stops: Vec<Stop>,
+}
+
+/// A box with a corner at the origin and its sides along the axes, and where it goes.
+#[derive(Clone, Copy, Debug)]
+pub struct Stop {
+    /// The lengths of its sides.
+    pub sides: [f64; 3],
+    /// The transform that puts it in place, a row each for where the three axes and the origin
+    /// go.
+    pub place: [[f64; 4]; 4],
+}
+
+impl Stop {
+    /// The box behind the flat face with the unit normal `normal` out of the part, `x` and `y`
+    /// along it, that hides everything there up to `far` from `at` on it.
+    fn behind([at, x, y, normal]: [Vec3; 4], far: f64) -> Self {
+        let corner = at - (x + y + normal) * (2.0 * far);
+        Self {
+            sides: [4.0 * far, 4.0 * far, 2.0 * far],
+            place: [
+                [x.x, x.y, x.z, 0.0],
+                [y.x, y.y, y.z, 0.0],
+                [normal.x, normal.y, normal.z, 0.0],
+                [corner.x, corner.y, corner.z, 1.0],
+            ],
+        }
+    }
 }
 
 /// An end of the edge on one of its faces ([`end_on`]).
@@ -93,6 +119,9 @@ struct Foot {
     root: Point2,
     out: Vec3,
 }
+
+/// A station of the edge: its parameter, its point, and the chamfer's foot on each face.
+type Station = (f64, Point3, [Foot; 2]);
 
 /// The edge's curve, carried on past its ends by its derivatives there.
 struct Leader {
@@ -453,7 +482,7 @@ pub fn plan(
         });
         near.push(at.uv);
     }
-    let (&[ref s0, ref s1], &[near0, near1]) = (supports.as_slice(), near.as_slice()) else {
+    let ([s0, s1], &[near0, near1]) = (supports.as_slice(), near.as_slice()) else {
         return Err(defect(OP, "an edge between two faces has two supports"));
     };
 
@@ -465,10 +494,10 @@ pub fn plan(
 
     // the feet at `n + 1` stations, from the middle out both ways so each starts from its
     // neighbour's place on the faces
-    let feet = |n: usize| -> Result<Option<Vec<(f64, Point3, [Foot; 2])>>> {
+    let feet = |n: usize| -> Result<Option<Vec<Station>>> {
         let half = n / 2;
         let mut out = Vec::with_capacity(n + 1);
-        let at = |i: usize, near: [Point2; 2]| -> Result<Option<(f64, Point3, [Foot; 2])>> {
+        let at = |i: usize, near: [Point2; 2]| -> Result<Option<Station>> {
             k.check_cancelled(OP)?;
             let t = from + (to - from) * (i as f64 / n as f64);
             let Some((e, tangent)) = leader.at(k, t)? else {
@@ -562,6 +591,14 @@ pub fn plan(
             on_chamfer = Some([(a.at + c.at) * 0.5, a.at, c.at]);
         }
     }
+    let stops = stops
+        .into_iter()
+        .map(|stop| {
+            let [at, ..] = stop;
+            let points = sections.iter().flatten();
+            Stop::behind(stop, points.fold(0.0, |far, p| p.distance(at).max(far)))
+        })
+        .collect();
     Ok(on_chamfer.map(|on_chamfer| EdgeTool {
         sections,
         on_chamfer,
