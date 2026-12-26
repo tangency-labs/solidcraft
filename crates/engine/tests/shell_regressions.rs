@@ -916,16 +916,19 @@ fn a_modelled_m12_rod_shell_keeps_a_sealed_cavity() {
 /// #21873: the same M12x1.75 rod with a hole of radius 1.5, 4 mm deep, in its top. A 1.225 mm
 /// wall uses up the thread as above, and the hole's faces lie inside the thread's root, so the
 /// cavity is the root's cylinder inset by the wall, less the hole grown by the wall: radius
-/// 2.725 over the hole's 4 mm (its floor sinks by the wall, and so does the cavity's top). The
-/// hole's faces are none of the thread's, so the rod was not read as one whose thread the wall
-/// uses up, and every piece of both flanks was offset.
+/// 2.725 from 1.225 mm under the hole's floor up to the cavity's top. The hole's faces are none
+/// of the thread's, so the rod was not read as one whose thread the wall uses up, and every
+/// piece of both flanks was offset.
 #[test]
 fn a_modelled_m12_rod_with_a_hole_in_its_end_shell_keeps_the_cores_cavity() {
     let wall = 1.225;
     let core = 6.0 - 5.0 * 3.0_f64.sqrt() / 16.0 * 1.75 - wall;
-    let hole = std::f64::consts::PI * (1.5 + wall) * (1.5 + wall) * 4.0;
-    // closed, the cavity ends a wall short of both caps; with the bottom open it runs out there
-    for (faces, height, shells) in [(json!([]), 14.0 - 2.0 * wall, 2), (json!([[0, 0, 0]]), 14.0 - wall, 1)] {
+    let grown = std::f64::consts::PI * (1.5 + wall) * (1.5 + wall);
+    // closed, the cavity ends a wall short of both caps; an opened cap, the bottom or the top
+    // with the hole in it, lets it run out there
+    let cases =
+        [(json!([]), 14.0 - 2.0 * wall, 4.0, 2), (json!([[0, 0, 0]]), 14.0 - wall, 4.0, 1), (json!([[0, 3, 14]]), 14.0 - wall, 4.0 + wall, 1)];
+    for (faces, height, hole, shells) in cases {
         let mut s = crate::session();
         run(&mut s, "solid.cylinder", json!({"radius": 6, "height": 14, "base": [0, 0, 0], "axis": "Z", "operation": "new", "body_name": "Part"}));
         run(&mut s, "solid.thread", json!({"face": [0, -6, 7], "designation": "M12x1.75", "modeled": true}));
@@ -938,7 +941,7 @@ fn a_modelled_m12_rod_with_a_hole_in_its_end_shell_keeps_the_cores_cavity() {
         assert_eq!(body.shell_count(), shells, "open faces {faces}");
         assert!(body.validity().is_empty(), "{:?}", body.validity());
         let removed = solid - volume(&s);
-        let want = std::f64::consts::PI * core * core * height - hole;
+        let want = std::f64::consts::PI * core * core * height - grown * hole;
         assert!((removed - want).abs() < 1e-6 * solid, "open faces {faces}: removed {removed}, want {want}");
     }
 }

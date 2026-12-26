@@ -26901,48 +26901,111 @@ fn m8_rod(threaded: bool, bored: bool) -> Body {
     rod
 }
 
-/// solidcraft#21873: a closed shell of the M8 rod with a wall of 0.875, which uses up its
-/// thread: the ridge is `3/4 P` = 0.9375 wide at the root and each flank moves
+/// solidcraft#21873: a shell of the M8 rod with a wall of 0.875, which uses up its thread:
+/// the ridge is `3/4 P` = 0.9375 wide at the root and each flank moves
 /// `t (sec 30 - tan 30)` = 0.5052 into it. So the cavity is the inset of the rod's core: the
-/// cylinder of radius `R - t` from `t` to `10 - t`, less, in the bored rod, the hole grown by
-/// the wall, radius `1 + t` over the hole's three (its floor sinks by `t` and the cavity's top
-/// with it). The shell adds to the rod what it adds to the core.
+/// cylinder of radius `R - t` from `t` to `10 - t`, or out to an opened cap, less, in the
+/// bored rod, the hole grown by the wall: radius `1 + t` from `7 - t`, where its floor sinks
+/// to, up to the cavity's top. Closed, with the bottom open and with the top open (in the
+/// bored rod the cap that holds the hole), the test checks the volume removed, the cavity's
+/// two cylinders by their radii and their rim circles by centre and radius, and that the shell
+/// adds to the rod the faces, edges and vertices it adds to the core.
 ///
 /// The bored rod was not read as a rod whose thread the wall uses up, its hole's faces being
 /// none of the thread's, and every piece of both flanks was offset.
 #[test]
 fn a_threaded_rod_bored_in_its_end_gets_its_cores_cavity() {
+    use solidcore_record::brep::{Curve, Surface};
+
     all_fixes();
     let wall = 0.875;
     let root = 4.0 - 5.0 * det::sqrt(3.0) / 16.0 * 1.25;
-    let shelled = |threaded: bool, bored: bool| {
-        let case = format!("threaded {threaded}, bored {bored}");
-        let b = m8_rod(threaded, bored);
-        let (solid, before) = (volume(&b), b.counts().unwrap());
-        shell(&b, &order(&b), &[], -wall).unwrap_or_else(|e| panic!("{case}: {e}"));
-        let failures = b.check(crate::CheckLevel::All).unwrap().failures;
-        assert_eq!(failures, 0, "{case}");
-        let after = b.counts().unwrap();
-        let added = [0, 1, 2].map(|i| after[i] - before[i]);
-        (solid, solid - volume(&b), added)
-    };
+    let (inner, grown) = (root - wall, 1.0 + wall);
+    // the cavity's ends along the axis, and the cap opened: the face flat at that height
+    let cases = [
+        ("closed", wall, 10.0 - wall, None),
+        ("bottom open", 0.0, 10.0 - wall, Some(0.0)),
+        ("top open", wall, 10.0, Some(10.0)),
+    ];
     for bored in [false, true] {
-        let hole = if bored {
-            PI * (1.0 + wall) * (1.0 + wall) * 3.0
-        } else {
-            0.0
-        };
-        let want = PI * (root - wall) * (root - wall) * (10.0 - 2.0 * wall) - hole;
-        let (_, core, core_added) = shelled(false, bored);
-        assert!(
-            rel(core, want) < 1e-9,
-            "bored {bored}: the core {core}, {want}"
-        );
-        let (solid, removed, added) = shelled(true, bored);
-        assert!(
-            (removed - want).abs() < 1e-6 * solid,
-            "bored {bored}: {removed}, {want}"
-        );
-        assert_eq!(added, core_added, "bored {bored}");
+        for (what, low, high, opened) in cases {
+            let case = format!("bored {bored}, {what}");
+            let shelled = |threaded: bool| {
+                let b = m8_rod(threaded, bored);
+                let o = order(&b);
+                let open: Vec<usize> = opened
+                    .iter()
+                    .map(|&z: &f64| {
+                        face(&b, &o, |e| {
+                            (e.min().z - z).abs() < 1e-9 && (e.max().z - z).abs() < 1e-9
+                        })
+                    })
+                    .collect();
+                let (solid, before) = (volume(&b), b.counts().unwrap());
+                shell(&b, &o, &open, -wall)
+                    .unwrap_or_else(|e| panic!("{case}, threaded {threaded}: {e}"));
+                let failures = b.check(crate::CheckLevel::All).unwrap().failures;
+                assert_eq!(failures, 0, "{case}, threaded {threaded}");
+                let after = b.counts().unwrap();
+                let added = [0, 1, 2].map(|i| after[i] as i64 - before[i] as i64);
+                (b, solid, added)
+            };
+            let hole = if bored {
+                PI * grown * grown * (high - (7.0 - wall))
+            } else {
+                0.0
+            };
+            let want = PI * inner * inner * (high - low) - hole;
+            let (core, core_solid, core_added) = shelled(false);
+            assert!(
+                rel(core_solid - volume(&core), want) < 1e-9,
+                "{case}: the core"
+            );
+            let (rod, solid, added) = shelled(true);
+            let removed = solid - volume(&rod);
+            assert!(
+                (removed - want).abs() < 1e-6 * solid,
+                "{case}: {removed}, {want}"
+            );
+            assert_eq!(added, core_added, "{case}");
+            // the cavity's cylinders and their rims, where the closed form puts them (the
+            // record holds the hole's grown wall as a cone of half angle 0)
+            let (record, _) = rod.to_record().unwrap();
+            let radius_of = |surface: &Surface| match surface {
+                Surface::Cylinder { radius, .. } => Some(*radius),
+                Surface::Cone {
+                    radius_at_origin,
+                    half_angle,
+                    ..
+                } if *half_angle == 0.0 => Some(*radius_at_origin),
+                _ => None,
+            };
+            let mut rims = vec![(inner, low), (inner, high)];
+            if bored {
+                rims.extend([(grown, 7.0 - wall), (grown, high)]);
+            }
+            for (radius, z) in rims {
+                assert_eq!(
+                    record
+                        .faces
+                        .iter()
+                        .filter(|f| {
+                            radius_of(&f.surface).is_some_and(|r| (r - radius).abs() < 1e-9)
+                        })
+                        .count(),
+                    1,
+                    "{case}: one cylinder of radius {radius}"
+                );
+                assert!(
+                    record.edges.iter().any(|edge| {
+                        matches!(&edge.curve, Curve::Circle { frame, radius: r }
+                            if (r - radius).abs() < 1e-9
+                                && frame.origin.into_iter().zip([0.0, 0.0, z])
+                                    .all(|(got, want)| (got - want).abs() < 1e-9))
+                    }),
+                    "{case}: no circle of radius {radius} at height {z}"
+                );
+            }
+        }
     }
 }
