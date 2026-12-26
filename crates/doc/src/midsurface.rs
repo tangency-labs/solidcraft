@@ -34,6 +34,7 @@ use cad_geom::stepped_lines::{
 };
 use cad_geom::vector::distance_along;
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use solidcraft_geom::ArcMap;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::brep::Loop as Bounds;
 use solidcraft_kernel::api::{OffsetWall, WallLimits, WallRelation};
@@ -1992,6 +1993,10 @@ fn patched_area(wall: &Pair, patches: &[&Pair], sag: f64, slack: f64) -> Option<
 /// A flat pair whose only competitors are patches on it ([`patch_on`]), together standing on no
 /// more than [`PATCH_SHARE`] of it ([`patched_area`]), is not left for a decision: the patches are.
 /// Returns each such pair with its patches.
+///
+/// Nor do two pairs in one halfway plane compete where one stands in an opening the other is only
+/// filled over ([`stands_in`]): they lie side by side, and the build leaves the first's place out of
+/// the second's sheet ([`open_around_sheets`]).
 fn rivalries(pairs: &mut [Pair], tol: f64) -> Result<Vec<(usize, Vec<usize>)>> {
     let slack = tol.clamp(1e-9, 1e-4);
     // Curved edges are compared on chords as fine as the outlines are read.
@@ -2037,6 +2042,9 @@ fn rivalries(pairs: &mut [Pair], tol: f64) -> Result<Vec<(usize, Vec<usize>)>> {
     let mut patches: Vec<Vec<usize>> = vec![Vec::new(); pairs.len()];
     for (i, j) in checks {
         let (Some(p), Some(r)) = (pairs.get(i), pairs.get(j)) else { continue };
+        if stands_in(p, r, tol) || stands_in(r, p, tol) {
+            continue;
+        }
         // A sliver no wider than how far the two regions' readings can stand apart is where the
         // walls meet, not a wall both cover ([`competing_area`]): a piece of the overlap counts
         // when any part of it is wider, so a sliver never hides a wall both cover, beside it or
@@ -2201,6 +2209,26 @@ fn rim_of(body: &Body, q: &Query, face: usize, flat: Option<&Flat>, pairs: &[Pai
         }
     }
     Ok((near, held_by))
+}
+
+/// Whether flat pair `inner` lies in an opening that flat pair `outer`, in the same halfway plane,
+/// is filled over: the part of a plate inside a closed frame of walls standing on it, beside the
+/// part outside. The faces outside the frame and inside it are two, side by side; only the filling
+/// lays one pair over the other. A pair whose faces have no part in common (with a frame on each side
+/// of the plate, one face outside it and one inside) is all filling, and has no `filled` of its own.
+fn stands_in(inner: &Pair, outer: &Pair, tol: f64) -> bool {
+    let filling = if outer.filled.is_empty() && outer.filled_over > 0.0 { &outer.shared } else { &outer.filled };
+    if inner.round.is_some() || outer.round.is_some() || filling.is_empty() {
+        return false;
+    }
+    same_direction(inner.mid.outward, outer.mid.outward)
+        && distance_along(inner.mid.point, outer.mid.point, outer.mid.outward).abs() <= tol
+        && in_frame(inner, &outer.frame, tol * 100.0).is_some_and(|on| {
+            on.first().is_some_and(|r| {
+                let at = r.interior_point();
+                filling.iter().any(|o| o.contains(at))
+            })
+        })
 }
 
 /// What `q` shares, read in `to`'s coordinates; `None` when it has a curved edge.
@@ -3775,6 +3803,8 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run, cut: bool) 
     };
     // One polygon per piece a pair shares.
     let mut built: Vec<(usize, Sheet)> = Vec::new();
+    // The area each pair's sheet is still filled over.
+    let mut filled: Vec<f64> = vec![0.0; pairs.len()];
     for (i, p) in pairs.iter().enumerate() {
         if p.round.is_some() {
             if let Some(sheet) = rounds.get_mut(i).and_then(Option::take) {
@@ -3789,6 +3819,9 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run, cut: bool) 
         let sheet_frame = frame_of(&frame);
         let Some((circles, Joined { shared, filled_over, rounds, .. })) = joins.get_mut(i).and_then(Option::take) else { continue };
         circled.extend(rounds.into_iter().map(|r| (i, r)));
+        if let Some(slot) = filled.get_mut(i) {
+            *slot = filled_over;
+        }
         for region in &shared {
             let mut corners = Vec::new();
             let mut curved = false;
@@ -3828,10 +3861,7 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run, cut: bool) 
                 ));
             }
             if filled_over > 0.0 {
-                notes.push(format!(
-                    "filled over {:.1} mm² of openings that do not go straight through (in one face only, or closed or narrowing between the faces: a boss, rib, pocket or counterbore stands there): model that part separately",
-                    filled_over
-                ));
+                notes.push(filled_note(filled_over));
             }
             built.push((
                 i,
@@ -3888,6 +3918,7 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run, cut: bool) 
         }
         whole.extend(refused);
     };
+    built = open_around_sheets(pairs, built, &mut joining, &filled, tol)?;
     // Never silent: a flat wall meeting a round one at an angle that is not joined keeps its own
     // edge there, and says why; so does the first of two round walls that meet.
     for j in &joints {
@@ -3939,6 +3970,135 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run, cut: bool) 
         }
     }
     Ok((built, joining))
+}
+
+/// The note of a flat sheet filled over `area` mm² of openings.
+fn filled_note(area: f64) -> String {
+    format!(
+        "filled over {area:.1} mm² of openings that do not go straight through (in one face only, or closed or narrowing between the faces: a boss, rib, pocket or counterbore stands there): model that part separately"
+    )
+}
+
+/// `lp`, read in `from`'s coordinates, in those of `to`, a plane parallel to it. A point is refused
+/// only for a number that is not finite, and is then left as it is for the kernel to refuse.
+fn loop_in_frame(lp: &Loop2, from: &Frame, to: &Frame) -> Loop2 {
+    let map = |v: Vec2| ms::from_frame(from, [v.x, v.y]).and_then(|p| ms::in_frame(to, p)).map_or(v, |[x, y]| Vec2::new(x, y));
+    let arc = ArcMap::rigid(map);
+    Loop2 { segs: lp.segs.iter().map(|s| s.mapped(map, arc)).collect() }
+}
+
+/// Flat sheet `sheet`'s outline in the plane, without its slits ([`one_sheet`]) and whether it had
+/// any: `None` when it has fewer than three corners.
+fn whole_outline(sheet: &Sheet) -> Result<Option<(Loop2, bool)>> {
+    if sheet.curved {
+        return Ok(Some((sheet.outline.clone(), false)));
+    }
+    if sheet.corners.len() < 3 {
+        return Ok(None);
+    }
+    let open = ms::without_slits(&sheet.corners).map_err(ops_err("a slit in a sheet's outline"))?;
+    let corners = distinct_corners(&frame_of(&sheet.frame), open.as_ref().unwrap_or(&sheet.corners))?;
+    Ok((corners.len() >= 3).then(|| (Loop2::polygon(&corners), open.is_some())))
+}
+
+/// The sheets `built`, each that is filled over an opening opened again round the sheets that
+/// stand in it, in its own plane ([`stands_in`]): the plate outside a closed frame of walls round
+/// the plate inside it. The inner sheet's joints have moved its edge onto the walls' halfway
+/// planes, so the hole's edge is that same line: nothing is covered twice or left out, and the
+/// outer sheet meets every wall the inner one is joined to (`joining` is told). `filled` is the
+/// area each pair's sheet is filled over: what is left of it stays in the sheet's note. A hole the
+/// kernel refuses to cut leaves the sheet filled over, said.
+fn open_around_sheets(
+    pairs: &[Pair],
+    built: Vec<(usize, Sheet)>,
+    joining: &mut FlatJoining,
+    filled: &[f64],
+    tol: f64,
+) -> Result<Vec<(usize, Sheet)>> {
+    /// A sheet in an opening of pair `outer`'s, read in that pair's frame.
+    struct Inner {
+        outer: usize,
+        pair: usize,
+        outline: Region2,
+        /// A point of it, in none of its holes.
+        at: Vec2,
+    }
+    let stands = |i: usize| built.iter().any(|(j, s)| *j == i && s.body.is_none() && !s.collapsed);
+    let mut inners: Vec<Inner> = Vec::new();
+    for (i, outer) in pairs.iter().enumerate().filter(|(i, p)| !p.filled.is_empty() && stands(*i)) {
+        let to = frame_of(&outer.frame);
+        for (j, inner) in pairs.iter().enumerate().filter(|(j, _)| *j != i) {
+            if !stands_in(inner, outer, tol) {
+                continue;
+            }
+            for (_, sheet) in built.iter().filter(|(k, s)| *k == j && s.body.is_none() && !s.collapsed) {
+                let Some((outline, _)) = whole_outline(sheet)? else { continue };
+                let from = frame_of(&sheet.frame);
+                let read = |lp: &Loop2| loop_in_frame(lp, &from, &to).ccw();
+                let region = Region2 { outer: read(&outline), holes: sheet.holes.iter().map(|h| read(h).reversed()).collect() };
+                inners.push(Inner { outer: i, pair: j, at: region.interior_point(), outline: self::filled(&region) });
+            }
+        }
+    }
+    if inners.is_empty() {
+        return Ok(built);
+    }
+    // The larger first: one inside another (a frame in a frame) is in that one's opening too.
+    inners.sort_by(|a, b| b.outline.area().total_cmp(&a.outline.area()));
+    let mut opened: Vec<(usize, usize)> = Vec::new();
+    let mut out: Vec<(usize, Sheet)> = Vec::with_capacity(built.len());
+    for (i, mut sheet) in built {
+        let within: Vec<&Inner> = inners.iter().filter(|x| x.outer == i).collect();
+        if within.is_empty() || sheet.collapsed {
+            out.push((i, sheet));
+            continue;
+        }
+        let Some((outline, slit)) = whole_outline(&sheet)? else {
+            out.push((i, sheet));
+            continue;
+        };
+        // Where a joint has opened the sheet already (a tube on the plate) there is nothing to cut.
+        let region = Region2 { outer: outline.ccw(), holes: sheet.holes.clone() };
+        let mut cut: Vec<Region2> = Vec::new();
+        for x in &within {
+            if region.contains(x.at) && !cut.iter().any(|c| c.contains(x.at)) {
+                cut.push(x.outline.clone());
+            }
+        }
+        if cut.is_empty() {
+            out.push((i, sheet));
+            continue;
+        }
+        let regions = match planar_regions_boolean(&holes_within(region, sheet.faces)?, &cut, BoolOp::Cut, 1e-7) {
+            Ok(regions) => regions,
+            Err(e @ KernelError::Stopped(_)) => return Err(DocError::Kernel(e)),
+            Err(e) => {
+                say(&mut sheet, format!("filled over the sheets that stand in its openings too, so the two lie over each other there: {e}"));
+                out.push((i, sheet));
+                continue;
+            }
+        };
+        if slit {
+            say(&mut sheet, RUNS_UNDER.to_string());
+        }
+        let openings = pairs.get(i).map_or(&[][..], |p| p.filled.as_slice());
+        let stood: f64 = openings.iter().filter(|o| within.iter().any(|x| o.contains(x.at))).map(|o| o.area()).sum();
+        let left = filled.get(i).copied().unwrap_or_default() - stood;
+        sheet.notes.retain(|n| !n.starts_with("filled over"));
+        if left > tol {
+            sheet.notes.push(filled_note(left));
+        }
+        sheet.holes.clear();
+        out.extend(as_sheets(i, &sheet, regions)?);
+        opened.extend(within.iter().map(|x| (i, x.pair)));
+    }
+    for (outer, inner) in opened {
+        let made: Vec<usize> = joining.meets.iter().filter(|(o, _, joined)| *o == inner && *joined).map(|(_, w, _)| *w).collect();
+        for slot in joining.meets.iter_mut().filter(|(o, w, _)| *o == outer && made.contains(w)) {
+            slot.2 = true;
+        }
+    }
+    Ok(out)
 }
 
 /// Why a joint is not made when no side of the owner's sheet lies along it.
@@ -4588,8 +4748,15 @@ fn one_sheet(pieces: &[(usize, Sheet)]) -> Result<Option<Vec<(usize, Sheet)>>> {
     let what = |why: String| DocError::Invalid(format!("midsurface: joining the pieces of the sheet of faces {:?}: {why}", whole.faces));
     let Some((head, rest)) = regions.split_first() else { return Err(what("no piece has an outline".into())) };
     let union = planar_regions_boolean(std::slice::from_ref(head), rest, BoolOp::Union, 1e-7).map_err(|e| stop_or(e, |e| what(e.to_string())))?;
-    let mut merged = Vec::with_capacity(union.len());
-    for region in union {
+    Ok(Some(as_sheets(i, &whole, union)?))
+}
+
+/// Flat pair `i`'s sheet `whole` made of `regions`, read in its frame: one sheet for each, with the
+/// holes `whole` has and the region's own.
+fn as_sheets(i: usize, whole: &Sheet, regions: Vec<Region2>) -> Result<Vec<(usize, Sheet)>> {
+    let frame = frame_of(&whole.frame);
+    let mut sheets = Vec::with_capacity(regions.len());
+    for region in regions {
         let mut sheet = whole.clone();
         sheet.corners = region
             .outer
@@ -4599,9 +4766,9 @@ fn one_sheet(pieces: &[(usize, Sheet)]) -> Result<Option<Vec<(usize, Sheet)>>> {
             .collect::<Result<_>>()?;
         sheet.outline = region.outer;
         sheet.holes.extend(region.holes);
-        merged.push((i, sheet));
+        sheets.push((i, sheet));
     }
-    Ok(Some(merged))
+    Ok(sheets)
 }
 
 /// The joints between flat walls, and the faces closing them: one rule for every side of a flat
@@ -6403,8 +6570,10 @@ mod tests {
             ..plate.clone()
         };
         let mut pairs = vec![stand_in(plate.faces, rect(100.0, 40.0), filled)];
+        // A patch is a wall of another thickness: its halfway plane is not the wall's.
+        let mid = OutwardPlane { point: ahead(plate.mid.point, plate.mid.outward), ..plate.mid };
         for (i, r) in patches.iter().enumerate() {
-            pairs.push(stand_in([plate.faces[0], 90 + i], r.clone(), Vec::new()));
+            pairs.push(Pair { mid, ..stand_in([plate.faces[0], 90 + i], r.clone(), Vec::new()) });
         }
         pairs
     }

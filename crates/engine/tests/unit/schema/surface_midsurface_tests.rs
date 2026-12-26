@@ -1407,6 +1407,97 @@ fn a_stepped_wall_saved_by_0_69_0_says_its_midsurface_came_out_differently() {
     assert!((area - 13_440.0).abs() < 1e-6, "rebuilt: {area}");
 }
 
+/// Four walls 2 thick and 20 high round (x0, y0) to (x1, y1), measured between their middles, from
+/// height z up.
+fn frame_of_walls([x0, y0, x1, y1]: [f64; 4], z: f64) -> Vec<(&'static str, Value)> {
+    let (length, width) = (x1 - x0 + 2.0, y1 - y0 + 2.0);
+    [
+        ([x0 - 1.0, y0 - 1.0, z], length, 2.0),
+        ([x0 - 1.0, y1 - 1.0, z], length, 2.0),
+        ([x0 - 1.0, y0 - 1.0, z], 2.0, width),
+        ([x1 - 1.0, y0 - 1.0, z], 2.0, width),
+    ]
+    .into_iter()
+    .map(|(corner, l, w)| ("solid.box", json!({"corner": corner, "length": l, "width": w, "height": 20, "operation": "join", "targets": ["Part"]})))
+    .collect()
+}
+
+/// A plate 140 x 120 x 2 from (-20, -20), its top on z = 0, with `more` made to it.
+fn plate_with(more: Vec<(&'static str, Value)>) -> Session {
+    let mut commands = vec![("solid.box", json!({"corner": [-20, -20, -2], "length": 140, "width": 120, "height": 2, "body_name": "Part"}))];
+    commands.extend(more);
+    design(&commands)
+}
+
+/// #38576: a closed frame of walls, 100 x 80 between their middles, on a plate 20 inside its edge.
+/// The plate's faces outside the frame and inside it were taken for two walls in one place, and
+/// neither was built; with the review pairs, the plate was built whole and once more inside. Its
+/// 140 x 120 = 16800 mm² are covered once now, and each wall runs from the plate's halfway plane, 21
+/// high: 360 x 21 = 7560 for the frame. Both ways of asking give the same, with nothing left to say.
+/// A hole of radius 5 through the plate inside the frame stays open.
+#[test]
+fn a_plate_is_covered_once_inside_a_closed_frame_of_walls() {
+    let frame = || frame_of_walls([0.0, 0.0, 100.0, 80.0], 0.0);
+    let hole = ("solid.cylinder", json!({"base": [50, 40, -5], "radius": 5, "height": 10, "operation": "cut", "targets": ["Part"]}));
+    let mut holed = frame();
+    holed.push(hole);
+    for (more, want) in [(frame(), 24_360.0), (holed, 24_360.0 - 25.0 * std::f64::consts::PI)] {
+        for review in [false, true] {
+            let mut s = plate_with(more.clone());
+            let (area, warning) = midsurface_area(&mut s, "Part", json!({"include_review_pairs": review}));
+            assert!((area - want).abs() < 1e-4, "review {review}: {area}, not {want}; {warning}");
+            assert_eq!(warning, "", "review {review}");
+            let state = s.model.state();
+            let mid = state.body("Mid").unwrap_or_else(|| panic!("no body Mid"));
+            assert_eq!(solidcraft_kernel::failing_check(&mid.body), Ok(solidcraft_kernel::Checked::Passed), "review {review}");
+        }
+    }
+}
+
+/// The same with a wall across the frame's middle (80 x 21 more), a frame of 40 x 40 inside the
+/// frame (160 x 21 more), a frame under the plate as well (360 x 21 more), and a tube of radii 28 and
+/// 30, 20 high, in place of the frame: its sheet, of radius 29, is 2 pi 29 x 21.
+#[test]
+fn a_plate_is_covered_once_inside_cells_nested_frames_and_a_tube() {
+    let frame = || frame_of_walls([0.0, 0.0, 100.0, 80.0], 0.0);
+    let mut cells = frame();
+    cells.push(("solid.box", json!({"corner": [49, 0, 0], "length": 2, "width": 80, "height": 20, "operation": "join", "targets": ["Part"]})));
+    let mut nested = frame();
+    nested.extend(frame_of_walls([30.0, 20.0, 70.0, 60.0], 0.0));
+    let mut both_sides = frame();
+    both_sides.extend(frame_of_walls([0.0, 0.0, 100.0, 80.0], -22.0));
+    let cylinder = |radius: f64, operation: &str| {
+        ("solid.cylinder", json!({"base": [50, 40, 0], "radius": radius, "height": 20, "operation": operation, "targets": ["Part"]}))
+    };
+    let tube = vec![cylinder(30.0, "join"), cylinder(28.0, "cut")];
+    for (what, more, want) in [
+        ("cells", cells, 26_040.0),
+        ("nested", nested, 27_720.0),
+        ("both sides", both_sides, 31_920.0),
+        ("tube", tube, 16_800.0 + 1_218.0 * std::f64::consts::PI),
+    ] {
+        let (area, warning) = midsurface_area(&mut plate_with(more), "Part", json!({}));
+        assert!((area - want).abs() < want * 1e-4, "{what}: {area}, not {want}; {warning}");
+        assert!(!warning.contains("filled over"), "{what}: {warning}");
+    }
+}
+
+/// `midsurface-frame-on-a-plate-0.70.0.sc` was saved by the SolidCraft 0.70.0 release CLI from the
+/// second script of #38576 (with the review pairs): the plate inside the frame is there twice, 32360
+/// mm² in all. The pending result version rebuilds it on open; the rebuild says the midsurface
+/// came out differently and keeps it, and Undo shows it rebuilt, 24360 mm².
+#[test]
+fn a_frame_on_a_plate_saved_by_0_70_0_says_its_midsurface_came_out_differently() {
+    let mut opened = open_saved("midsurface-frame-on-a-plate-0.70.0.sc");
+    let (area, _) = saved_mid(&opened);
+    assert!((area - 32_360.0).abs() < 1e-6, "shown as 0.70.0 saved it at first: {area}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Mid"), "{said}");
+    opened.execute("edit.undo", &json!({})).unwrap_or_else(|e| panic!("{e}"));
+    let (area, _) = saved_mid(&opened);
+    assert!((area - 24_360.0).abs() < 1e-6, "rebuilt: {area}");
+}
+
 /// `midsurface-short-rib-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: a plate
 /// 100 x 60 x 4 and a rib 3 thick and 20 tall from its edge y = 0 to y = 40, with
 /// `surface.midsurface` at `stitch` off, which 0.69.0 built with a slit in the plate's sheet
