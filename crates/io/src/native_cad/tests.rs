@@ -337,7 +337,7 @@ fn decoding_is_capped() {
     assert_eq!(solidcraft_cadmpeg::DEFAULT_MAX_BYTES, crate::MAX_STEP_BYTES as u64);
 }
 
-/// A raised "Largest file to open" limit is the limit cadmpeg reads with on every route
+/// A raised "File size limits" limit is the limit cadmpeg reads with on every route
 /// ([`cadmpeg_limit`]), which raises every decode cap in proportion (`crates/cadmpeg`'s tests), not
 /// only the input size.
 #[test]

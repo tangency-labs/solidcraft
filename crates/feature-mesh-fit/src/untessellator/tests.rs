@@ -94,7 +94,17 @@ fn build_with_bare_facets(bare: &Facets, parts: &[(&Facets, super::surface::Surf
     }
     let mut mesh = mesh::Mesh::new(flat).unwrap();
     mesh.set_tolerance(0.05).unwrap();
-    let painted = Painted { groups, owner: Vec::new(), fills: 0, second_opinions: 0, absorbed: 0, unpainted: 0, joined: 0, supergroups: Vec::new() };
+    let painted = Painted {
+        groups,
+        owner: Vec::new(),
+        fills: 0,
+        second_opinions: 0,
+        absorbed: 0,
+        unpainted: 0,
+        joined: 0,
+        supergroups: Vec::new(),
+        or_else: None,
+    };
     brep::build(&mesh, &painted).unwrap()
 }
 

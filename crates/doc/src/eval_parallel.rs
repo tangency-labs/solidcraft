@@ -813,7 +813,7 @@ mod tests {
             f.component = comp;
             f.body_names = vec![if k < 2 { "SharedBlock".into() } else { format!("ImpBody{k}") }];
             if k == 2 {
-                f.link_faces = vec![vec!["F1:top".into(), "F1:bottom".into()]];
+                f.link_faces = vec![vec!["F1:top".into(), "F1:bottom".into()]].into();
                 f.link_threads = vec![vec![ThreadInfo {
                     feature: 0,
                     body: String::new(),

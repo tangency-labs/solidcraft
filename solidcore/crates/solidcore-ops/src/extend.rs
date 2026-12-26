@@ -66,12 +66,15 @@ use solidcore::topology::brep::p3 as brep_p3;
 use solidcore::topology::brep::sheet::{
     merged_faces, one_surface, preserve_side_splits, sheet_of, sheet_on, Pieces,
 };
-use solidcore::topology::brep::side_extend::extended_side;
+use solidcore::topology::brep::side_extend::{extended_side, faces_of};
 use solidcore::topology::brep::trim_extend::corner::corner_distances;
 use solidcore::topology::brep::trim_extend::curved::{
     extend_trim_on_surface, extend_trim_past_the_sides_told,
 };
 use solidcore::topology::brep::trim_extend::extend_trim;
+use solidcore::topology::brep::trim_extend::turn::room_to_a_turn;
+/// The room a sheet's edges have round their cylinder ([`extend_room_to_a_turn`]).
+pub use solidcore::topology::brep::trim_extend::turn::TurnRoom;
 use solidcore::topology::face::{p1 as face_p1, p2 as face_p2, p4 as face_p4};
 use solidcore::topology::{Brep, EdgeId, FaceId};
 use solidcore::{EntityRef, SolidError};
@@ -1128,6 +1131,42 @@ pub fn extend_distances_at_corners(
                 Err(e) => Err(refused(e)),
             },
         )
+    })
+    .and_then(|r| r)
+}
+
+/// How far the record edges `edges` of the sheet `sheet` (each of one face) may be extended
+/// together naturally before the sheet meets itself again round the cylinder their faces lie on:
+/// the kernel's [`room_to_a_turn`], read off the sheet's own boundary with nothing built. `None`
+/// where no edge's room is certain (another surface, an edge that is no ruling, an outline that
+/// slopes or bends in the way); a distance is named as building only where every edge of `edges`
+/// builds at it. [`extend_sheet_measured`] has that limit itself only for a face
+/// that is all of a surface less than a turn round. It computes nothing.
+///
+/// # Errors
+/// - [`Error::Argument`]: no edges, or one past the record's list, of no face or of two;
+/// - the kernel's errors.
+pub fn extend_room_to_a_turn(
+    sheet: &Body,
+    order: &Order,
+    edges: &[usize],
+) -> Result<Option<TurnRoom>> {
+    if edges.is_empty() {
+        return Err(Error::Argument);
+    }
+    let picked = edges
+        .iter()
+        .map(|&e| order.edges.get(e).copied().ok_or(Error::Argument))
+        .collect::<Result<Vec<EdgeId>>>()?;
+    read_body("extend_room_to_a_turn", sheet, |k, b| {
+        let mut picks = Vec::new();
+        for &e in &picked {
+            let &[f] = faces_of(b, e)?.as_slice() else {
+                return Ok(Err(Error::Argument));
+            };
+            picks.push((f, e));
+        }
+        Ok(Ok(room_to_a_turn(k, b, &picks)?))
     })
     .and_then(|r| r)
 }

@@ -96,13 +96,35 @@ pub(crate) fn decode_with_fcstd_depth(
 
     let depth = if id == "fcstd" { fcstd_depth } else { DecodeDepth::Design };
     let options = DecodeOptions { demand: depth.into(), policy, strictness: Default::default() };
-    let decoded = codec.decode(&mut Cursor::new(bytes), &options).map_err(|e| {
-        ExchangeError::Unreadable(match e {
-            DecodeFailure::Codec(e) => format!("{name}: could not read this {id} file: {e}"),
-            other => format!("{name}: {other}"),
-        })
+    let decoded = codec.decode(&mut Cursor::new(bytes), &options).map_err(|error| match error {
+        DecodeFailure::Codec(codec) => decode_error(name, &id, codec, bytes, &options.policy),
+        other => ExchangeError::Unreadable(format!("{name}: {other}")),
     })?;
     Ok((id, decoded))
+}
+
+pub(crate) fn decode_error(name: &str, id: &str, codec: cadmpeg_core::CodecError, bytes: &[u8], policy: &DecodePolicy) -> ExchangeError {
+    use cadmpeg_core::decode::{LimitScope, ResourceDimension, ResourceFailure};
+    let detail = format!("{name}: could not read this {id} file: {codec}");
+    if let cadmpeg_core::CodecError::ResourceLimit(limit) = codec
+        && limit.dimension == ResourceDimension::RetainedBytes
+        && limit.reason == ResourceFailure::BudgetExceeded
+        && limit.scope == LimitScope::Session
+    {
+        let required = limit.used.saturating_add(limit.additional);
+        // Ask the codec for the allowance with just the policy cap raised. Its other
+        // bound depends on the input length, even when the policy cap was hit first.
+        let mut raised = *policy;
+        raised.limits.max_retained_bytes = required;
+        let arena = DecodeArena::new();
+        if limit.limit == policy.limits.max_retained_bytes
+            && DecodeContext::from_root_bytes(bytes, &arena, &raised).is_ok_and(|(ctx, _)| ctx.retained_bytes_available() >= required)
+        {
+            return ExchangeError::ImportMemory { detail, required };
+        }
+        return ExchangeError::Unreadable(format!("{detail}. The import setting cannot raise the memory allowance for this input size."));
+    }
+    ExchangeError::Unreadable(detail)
 }
 
 /// Mark hidden the shapes of FreeCAD's binders (a `ShapeBinder` or `SubShapeBinder`: a reference

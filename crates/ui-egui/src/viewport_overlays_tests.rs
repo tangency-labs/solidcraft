@@ -975,6 +975,44 @@ fn compass_negative_ends_are_hollow_and_positive_ends_are_chunkier() {
 }
 
 #[test]
+fn import_limit_actions_reveal_the_field_from_home_and_the_view_without_changing_it() {
+    use solidcraft_engine::io::limits;
+    for (home, handle) in [(true, "home:error_action"), (false, "toast:import_settings")] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.language = "en".into();
+        crate::prefs::open_at(&mut h.app, crate::prefs::PAGE_GENERAL);
+        h.frames(5);
+        crate::prefs::reveal_preference(&mut h, "dialog:section:FILES");
+        h.step(&json!({"click": {"handle": "dialog:section:FILES"}})).unwrap();
+        h.frames(3);
+        assert!(crate::scenario::rect_of("prefs:max_step_file_mb").is_none());
+        h.step(&json!({"click": {"handle": "prefs:cancel"}})).unwrap();
+        h.frames(3);
+        assert!(!h.app.prefs_window.shell.open);
+        h.app.home.open = home;
+        let old = h.app.preferences.max_step_file_mb;
+        let error = format!("part.step: {}", limits::too_large(limits::Kind::Step, 600 * limits::MB));
+        h.app.set_status(error.clone(), true);
+        h.frames(3);
+        assert!(crate::scenario::handle_at(handle).is_some(), "{handle}");
+        h.app.prefs_window.shell.filter = "unrelated search".into();
+        h.step(&json!({"click": {"handle": handle}})).unwrap();
+        h.frames(5);
+        let window = &h.app.prefs_window.shell;
+        assert!(window.open && window.filter.is_empty());
+        assert_eq!(window.section, crate::prefs::PAGE_GENERAL);
+        let outlined = crate::scenario::handle_at("prefs:revealed").unwrap();
+        let row = crate::scenario::rect_of("prefs:max_step_file_mb").unwrap();
+        assert!(crate::scenario::rect_of("prefs:page_body").unwrap().contains(row.center()));
+        let group = crate::scenario::rect_of("dialog:row:File size limits: STEP and import").unwrap();
+        assert!(group.center().distance(outlined) < 1.0);
+        assert_eq!(h.app.preferences.max_step_file_mb, old);
+        assert!(h.app.messages.iter().any(|message| message.text == error));
+    }
+}
+
+#[test]
 fn status_toast_keeps_the_messages_handle_and_opens_the_message_history() {
     for mode in [LayoutMode::Floating, LayoutMode::Docked] {
         for error in [false, true] {
@@ -1707,6 +1745,38 @@ fn combs_shown_together_share_one_scale() {
     set_comb_options(&mut h.app, CombOptions { length: 3.0, teeth: 12 });
     assert!((ratio(&h) - 2.0).abs() < 1e-9, "{}", ratio(&h));
     assert_eq!(shown_combs(&h.app)[1].len(), 12);
+}
+
+/// The tool takes a 3D sketch curve with the click that takes a flat one, in an open sketch: a comb
+/// on each, at one scale, so the teeth of a 3D arc of radius 5 are twice those of a circle of
+/// radius 10. The comb of the arc shows its new shape after a point moves.
+#[test]
+fn a_click_on_a_3d_sketch_curve_combs_it() {
+    use crate::sketch_tools::shown_combs;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create3d", json!({})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 10})).unwrap();
+    // Radius 5 about (30, 0, 8), its middle point on top.
+    let arc = json!({"start": [25, 0, 8], "through": [30, 0, 13], "end": [35, 0, 8]});
+    let arc = h.app.run("sketch.arc3d", arc).unwrap()["curves"][0].as_str().unwrap().to_string();
+    h.call("ui.view", json!({"view": "home"}));
+    h.settle();
+    h.step(&json!({"start": "inspect.curvature_comb"})).unwrap();
+    h.frame();
+    let half = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+    h.step(&json!({"click": {"world": [half, half, 0]}})).unwrap();
+    h.step(&json!({"click": {"world": [30, 0, 13]}})).unwrap();
+    let combs = shown_combs(&h.app);
+    assert_eq!(combs.len(), 2, "{:?}", h.app.status);
+    let tooth = |c: &[[Vec3; 2]]| c[0][0].dist(c[0][1]);
+    // A flat curve's curvature is a difference quotient, good to about 1e-9.
+    assert!((tooth(&combs[1]) / tooth(&combs[0]) - 2.0).abs() < 1e-7, "{} and {}", tooth(&combs[0]), tooth(&combs[1]));
+    // The middle point 2 mm up on a chord of 10: (25 + 4)/4 = 7.25 mm.
+    h.app.run("sketch.move3d", json!({"wire": arc, "index": 1, "to": [30, 0, 10]})).unwrap();
+    h.settle();
+    let combs = shown_combs(&h.app);
+    assert!((tooth(&combs[1]) / tooth(&combs[0]) - 10.0 / 7.25).abs() < 1e-7, "{} and {}", tooth(&combs[0]), tooth(&combs[1]));
 }
 
 /// The view analysis buttons are one toggle group, reflecting the session's one analysis on:
