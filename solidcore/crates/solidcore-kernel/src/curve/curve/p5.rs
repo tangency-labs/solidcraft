@@ -144,7 +144,7 @@ use crate::nurbs::b_spline_curve::speed::SpanSpeed;
 use crate::nurbs::b_spline_curve::{BSplineCurve, GapFix};
 use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::surface::surface::p2::MAX_GEOMETRY_NESTING;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 const OP_CLEANUP: &str = "curve::curve::p5::crvs_cleanup";
 const OP_CACHE: &str = "curve::curve::p5::validate_curve_cache";
@@ -598,6 +598,11 @@ impl CurveMemo {
         Self(shared)
     }
 
+    /// This memo without keeping its caches alive ([`WeakCurveMemo`]).
+    pub(crate) fn downgrade(&self) -> WeakCurveMemo {
+        WeakCurveMemo(Arc::downgrade(self.0.get_or_init(Arc::default)))
+    }
+
     /// Whether `other` shares this memo: a clone of the same curve value, with no edit
     /// of either since (an edit replaces the memo, [`Curve::kind_mut`]).
     pub(crate) fn is_shared_with(&self, other: &Self) -> bool {
@@ -685,6 +690,20 @@ impl CurveMemo {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         entry.trim = Some((*key, Arc::clone(cache)));
+    }
+}
+
+/// A [`CurveMemo`] that does not keep the caches in it alive: they go with the last curve
+/// that shares it.
+#[derive(Debug)]
+pub(crate) struct WeakCurveMemo(Weak<Mutex<CurveMemoSlots>>);
+
+impl WeakCurveMemo {
+    /// The memo, shared, while a curve (or another holder) still has it.
+    pub(crate) fn upgrade(&self) -> Option<CurveMemo> {
+        let shared = OnceLock::new();
+        let _ = shared.set(self.0.upgrade()?);
+        Some(CurveMemo(shared))
     }
 }
 

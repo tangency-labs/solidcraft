@@ -1067,6 +1067,12 @@ impl Curve {
         &self.memo
     }
 
+    /// Gives this curve the cache memo `memo`, which must be of this same geometry (or
+    /// empty), and returns the one it had.
+    pub(crate) fn replace_memo(&mut self, memo: CurveMemo) -> CurveMemo {
+        core::mem::replace(&mut self.memo, memo)
+    }
+
     /// The key this curve object is notified under, once a context has issued it one
     /// (the kernel issues it; there is no setter).
     #[must_use]

@@ -116,6 +116,7 @@
 //!   tolerance for at most `SETTLE_ROUNDS` rounds.
 
 use crate::curve::crv_on_surf::CrvOnSurf;
+use crate::curve::curve::p5::{CurveMemo, WeakCurveMemo};
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::topology::TopologyFailure;
 use crate::error::{ignored, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
@@ -918,6 +919,10 @@ pub(crate) fn gap_sample_key_of(
 /// Maximum number of drops kept by [`UvDropMemo`]; oldest evicted first.
 const UV_DROP_MEMO_CAPACITY: usize = 8192;
 
+/// How many of the last drops made or met [`UvDropMemo`] keeps the curve caches of alive
+/// itself: a trim's caches (a tessellation tree each) are many times the trim's own size.
+const UV_DROP_MEMO_WARM: usize = 1024;
+
 /// Not upstream: content-keyed memo of [`create_uv_trim_curve`]'s plain drops, the UV trim
 /// curve a first `DropCurve` makes in one piece over the edge's whole interval. A body read
 /// back from its record has no trims on its analytic faces (the import rebuilds them), so
@@ -930,22 +935,66 @@ const UV_DROP_MEMO_CAPACITY: usize = 8192;
 /// owner, which a hit still does. Bounded by [`UV_DROP_MEMO_CAPACITY`] with deterministic
 /// FIFO eviction. A hit is what the drop makes again; clearing it changes no result, only
 /// speed.
+///
+/// The trims of a body share their curve caches ([`CurveMemo`]: a tessellation tree each) with
+/// the clones of the same trim. A kept drop names those caches without keeping them alive, so
+/// they go with the last body that uses the trim (tangency-labs/solidcraft#39789: every trim of
+/// every body a session had made kept its caches here, which no budget counted and closing the
+/// design did not free). Only the last [`UV_DROP_MEMO_WARM`] drops made or met keep theirs,
+/// for the operations of one feature, each of which may read the body's record afresh.
 #[derive(Debug, Default)]
 pub(crate) struct UvDropMemo {
-    drops: std::collections::BTreeMap<ContentId, CreatedUvTrimCurve>,
+    drops: std::collections::BTreeMap<ContentId, KeptUvDrop>,
     order: std::collections::VecDeque<ContentId>,
+    /// The caches of the last drops made or met, the oldest first.
+    warm: std::collections::VecDeque<CurveMemo>,
+}
+
+/// A drop [`UvDropMemo`] keeps.
+#[derive(Debug)]
+struct KeptUvDrop {
+    /// The drop, its curve with an empty cache memo of its own.
+    drop: CreatedUvTrimCurve,
+    /// The cache memo of the trims given out for it.
+    caches: WeakCurveMemo,
+}
+
+impl KeptUvDrop {
+    /// Keeps `drop`, and the caches of its curve only while something else holds them.
+    fn new(mut drop: CreatedUvTrimCurve) -> (Self, CurveMemo) {
+        let memo = drop.curve.replace_memo(CurveMemo::new());
+        let caches = memo.downgrade();
+        (Self { drop, caches }, memo)
+    }
 }
 
 impl UvDropMemo {
-    /// The drop made before for `key`, if kept.
-    fn get(&self, key: ContentId) -> Option<CreatedUvTrimCurve> {
-        self.drops.get(&key).cloned()
+    /// The drop made before for `key`, if kept, sharing its curve's caches with the trims
+    /// given out for `key` before that are still in use.
+    fn get(&mut self, key: ContentId) -> Option<CreatedUvTrimCurve> {
+        let kept = self.drops.get_mut(&key)?;
+        let memo = kept.caches.upgrade().unwrap_or_default();
+        kept.caches = memo.downgrade();
+        let mut drop = kept.drop.clone();
+        let _ = drop.curve.replace_memo(memo.share());
+        self.keep_warm(memo);
+        Some(drop)
+    }
+
+    /// Keeps the caches in `memo` alive until [`UV_DROP_MEMO_WARM`] more drops were made or met.
+    fn keep_warm(&mut self, memo: CurveMemo) {
+        self.warm.push_back(memo);
+        while self.warm.len() > UV_DROP_MEMO_WARM {
+            let _ = self.warm.pop_front();
+        }
     }
 
     /// Keeps `drop` for `key`, evicting the oldest entry past [`UV_DROP_MEMO_CAPACITY`].
     fn insert(&mut self, key: ContentId, drop: CreatedUvTrimCurve) {
+        let (kept, memo) = KeptUvDrop::new(drop);
+        self.keep_warm(memo);
         if let Some(existing) = self.drops.get_mut(&key) {
-            *existing = drop;
+            *existing = kept;
             return;
         }
         while self.order.len() >= UV_DROP_MEMO_CAPACITY {
@@ -957,7 +1006,7 @@ impl UvDropMemo {
             }
         }
         self.order.push_back(key);
-        self.drops.insert(key, drop);
+        self.drops.insert(key, kept);
     }
 }
 
@@ -6780,6 +6829,66 @@ mod tests {
         let mut b = Brep::new();
         let eu = b.add_edgeuse_record(Edgeuse::default()).unwrap();
         (b, eu)
+    }
+
+    /// The key of the drop numbered `n`.
+    fn drop_key(n: usize) -> ContentId {
+        let mut d = Digest::new();
+        d.usize(n);
+        d.finish()
+    }
+
+    /// A drop: the straight (u, v) trim from `(0, 0)` to `(1, v)`.
+    fn straight_drop(v: f64) -> CreatedUvTrimCurve {
+        use crate::nurbs::crv_basic::Curve as NlCurve;
+        use crate::nurbs::math::{CPoint, NOW, NOZ};
+        let ends = vec![
+            CPoint::new(0.0, 0.0, NOZ, NOW),
+            CPoint::new(1.0, v, NOZ, NOW),
+        ];
+        let line = NlCurve::new(ends, 1, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+        CreatedUvTrimCurve {
+            curve: Curve::from(BSplineCurve::from_nurb(line, 2, false)),
+            max_dist_to_surf: 0.0,
+            max_deviation: None,
+        }
+    }
+
+    /// tangency-labs/solidcraft#39789: the kept drops do not keep the curve caches of trims no
+    /// body uses any more. The caches stay while a body has the trim, and for the next
+    /// [`UV_DROP_MEMO_WARM`] drops after that; then they go, and the drop itself is still kept.
+    #[test]
+    fn a_kept_drop_lets_go_of_the_caches_of_a_trim_no_body_uses() {
+        let mut memo = UvDropMemo::default();
+        let in_body = straight_drop(0.5);
+        let shape = format!("{:?}", in_body.curve.clone().kind());
+        let caches = in_body.curve.memo().downgrade();
+        memo.insert(drop_key(0), in_body.clone());
+        let mut next = 1;
+        let mut more_drops = |memo: &mut UvDropMemo| {
+            for _ in 0..UV_DROP_MEMO_WARM {
+                memo.insert(drop_key(next), straight_drop(1.0));
+                next += 1;
+            }
+        };
+
+        // a body still uses the trim: its caches stay, and the next body with it shares them
+        more_drops(&mut memo);
+        assert!(caches.upgrade().is_some(), "the body's trim has its caches");
+        let hit = memo.get(drop_key(0)).expect("the drop is kept");
+        assert!(hit.curve.memo().is_shared_with(in_body.curve.memo()));
+
+        // no body uses it: its caches stay for the drops of the same feature, then go
+        drop((hit, in_body));
+        assert!(caches.upgrade().is_some(), "just met: kept warm");
+        more_drops(&mut memo);
+        assert!(caches.upgrade().is_none(), "nothing uses the caches");
+
+        // the drop is still the one made, and two bodies given it now share new caches
+        let again = memo.get(drop_key(0)).expect("the drop is kept");
+        assert_eq!(format!("{:?}", again.curve.kind()), shape);
+        let other = memo.get(drop_key(0)).expect("the drop is kept");
+        assert!(other.curve.memo().is_shared_with(again.curve.memo()));
     }
 
     /// A `sphere_no_pole` of radius 23.567 centred at `center` (built at the origin and moved
