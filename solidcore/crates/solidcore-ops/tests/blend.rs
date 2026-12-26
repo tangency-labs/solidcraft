@@ -27497,7 +27497,8 @@ fn uneven_corner(turn: f64) -> (Body, [usize; 2]) {
 /// SolidCraft #38226: the two nearly parallel edges of [`uneven_corner`] rounded together. The
 /// rounds' rails on the face between them cross 21.7 r up the edges, on the edges while
 /// r < 0.47, and the crease runs from there down through the plane opposite: the mitre that
-/// ends on that face. Looking for a run-on past a wall there must not take that away.
+/// ends on that face. Both edges can be pieces of one curve that bends at the corner, and each
+/// one's direction has to be read on its own piece.
 ///
 /// The volumes are the block's part inside the four planes less what the rounds take. Both
 /// axes pass through the point C at r inside the first plane and both walls; the round on an
