@@ -3015,7 +3015,10 @@ impl GnSectionFsg {
                 .count();
             // the certificate's work budget, or the fork's stop: refused, not certified
             // ("the blend could not be certified within its tolerance")
-            if halvings + over > budget || stations.len() > GN_MAX_STATIONS {
+            // The raised budget of a coarse proof reaches past the stop on its own, so its stations
+            // are counted with those this round adds (#41207).
+            let added = if coarse_first { over } else { 0 };
+            if halvings + over > budget || stations.len() + added > GN_MAX_STATIONS {
                 return Err(SolidError::blend(
                     OP_CERTIFY,
                     BlendFailure::NotCertified {

@@ -295,6 +295,26 @@ fn station_crossings(b: &Brep) -> (usize, usize) {
     (crossings, missed)
 }
 
+/// The rounds two deep as they were built: a hash of every knot, control point and weight of
+/// their nets and of their certified bounds. A number is written so that it reads back as itself,
+/// so two builds have one hash only when they are the same to the bit.
+fn round_as_built(b: &Brep) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    for &f in b.face_list() {
+        let Some(s) = face2::surface(b, f).unwrap() else {
+            continue;
+        };
+        if let SurfaceKind::ProceduralBlend(pb) = s.kind() {
+            if pb.depth() == 2 {
+                format!("{:?}", pb.net()).hash(&mut hash);
+                pb.bound().to_bits().hash(&mut hash);
+            }
+        }
+    }
+    hash.finish()
+}
+
 /// What the case gives: the second round's grading, its counts and crossings.
 #[derive(Debug)]
 struct Outcome {
@@ -306,6 +326,8 @@ struct Outcome {
     crossings: usize,
     missed: usize,
     sound: bool,
+    /// [`round_as_built`].
+    built: u64,
 }
 
 /// The twisted wedge with its front edge rounded r 3: that round is its definition.
@@ -361,6 +383,7 @@ fn round_on_a_round(k: &mut Kernel) -> Outcome {
         crossings,
         missed,
         sound,
+        built: round_as_built(&kept),
     }
 }
 
@@ -436,7 +459,7 @@ fn a_round_on_a_definition_is_the_same_worked_out_beside_or_alone() {
     let told = |o: &Outcome| {
         (
             (o.graded, o.spans, o.crossings, o.missed, o.sound),
-            [o.circle.to_bits(), o.net.to_bits()],
+            [o.circle.to_bits(), o.net.to_bits(), o.built],
         )
     };
     assert_eq!(told(&a), told(&b), "{a:?} {b:?}");
