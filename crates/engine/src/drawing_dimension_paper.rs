@@ -1475,7 +1475,10 @@ fn angular(a: [Vec2; 2], b: [Vec2; 2], other_side: bool, offset: f64, place: &Te
     // A place with no direction from the vertex (on it) gives none: the text goes as an unplaced one.
     let towards = at_of(place).and_then(|at| (at - vertex).normalized());
     let at = towards.map_or(DimText::Across(offset.abs()), |u| DimText::At(u * offset.abs()));
-    Some(Piece { frame: DimFrame::Angular { vertex, d0, sweep }, at, reach: [None, None], swapped: cross < 0.0, text })
+    // Pair each ray with its own measured edge segment so extension-line gaps sit at the closest
+    // geometry ends rather than at the intersection vertex.
+    let reach = if cross >= 0.0 { [Some((a0, a1)), Some((b0, b1))] } else { [Some((b0, b1)), Some((a0, a1))] };
+    Some(Piece { frame: DimFrame::Angular { vertex, d0, sweep }, at, reach, swapped: cross < 0.0, text })
 }
 
 /// A circle's or an arc's radius or diameter, from its centre and the arc's start, middle and end,
