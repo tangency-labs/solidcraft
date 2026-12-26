@@ -570,9 +570,30 @@ pub fn run_along(start: Vec3, end: Vec3, points: &[Vec3]) -> Option<f64> {
     Some(high.min(length) - low.max(0.0))
 }
 
+/// How many times as fast as `before` a curve goes on at `after`, its velocities either side of a
+/// joint. `None` where it stands still on a side, or turns there by more than the angle whose
+/// cosine is `least_cos`.
+pub fn speed_ratio(before: Vec3, after: Vec3, least_cos: f64) -> Option<f64> {
+    let (slow, fast) = (Vec3Geom::len(before), Vec3Geom::len(after));
+    if !(slow > 0.0 && fast > 0.0) {
+        return None;
+    }
+    (Vec3Geom::dot(before, after) / (slow * fast) >= least_cos).then_some(fast / slow)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_joint_has_a_speed_ratio_where_the_curve_runs_straight_on() {
+        let v = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+        assert_eq!(speed_ratio(v(2.0, 0.0), v(6.0, 0.0), 0.99), Some(3.0));
+        // A quarter turn, a turn back, and a side that stands still.
+        for after in [v(0.0, 6.0), v(-6.0, 0.0), v(0.0, 0.0)] {
+            assert_eq!(speed_ratio(v(2.0, 0.0), after, 0.99), None);
+        }
+    }
 
     /// The Z line through (1, 2, 3), seen by a ray along -Y from (5, 10, 7): the nearest point
     /// of the line is level with the ray, (1, 2, 7). Held to a reach of 2 it stops at (1, 2, 5).

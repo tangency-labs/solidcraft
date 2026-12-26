@@ -277,10 +277,29 @@ fn general_fill(
             Some(Some(side)) => ts.iter().map(|t| side.across(record, *t).map_err(|e| e.to_string())).collect(),
         }
     };
-    let spec =
-        IsoSpec { tol: face_tolerance(body), angle_tol: PATCH_ANGLE_TOL_DEG.to_radians(), crown, corner_turn: CORNER_TURN_DEG.to_radians(), points };
-    let fill = solidcraft_geom::fill_iso::iso_fill(&edges, &mut across, &spec).map_err(spline_error)?;
-    let made = quilt_body(body, record, &pieces, &fill, face_tolerance(body))?;
+    let spec = IsoSpec {
+        tol: face_tolerance(body),
+        angle_tol: PATCH_ANGLE_TOL_DEG.to_radians(),
+        crown,
+        crease_free: false,
+        corner_turn: CORNER_TURN_DEG.to_radians(),
+        points,
+    };
+    let mut fill = solidcraft_geom::fill_iso::iso_fill(&edges, &mut across, &spec).map_err(spline_error)?;
+    let mut made = quilt_body(body, record, &pieces, &fill, face_tolerance(body))?;
+    // A crown creases the fill a little where its edges break. Only a crease Stitch would refuse is
+    // taken out, so every patch that stitches stays as it was made before.
+    // Where that can't be done, the creased patch is what there is, as before.
+    if crown != 0.0
+        && creased(&made)?
+        && let Ok(smooth) = solidcraft_geom::fill_iso::iso_fill(&edges, &mut across, &IsoSpec { crease_free: true, ..spec })
+    {
+        match quilt_body(body, record, &pieces, &smooth, face_tolerance(body)) {
+            Ok(again) if !creased(&again)? => (fill, made) = (smooth, again),
+            Err(stopped @ KernelError::Stopped(_)) => return Err(stopped),
+            _ => {}
+        }
+    }
     refuse_flat_corners(&made)?;
     let a = fill.achieved;
     let report = PatchReport {
@@ -293,6 +312,15 @@ fn general_fill(
         point_gap: a.point_deviation,
     };
     Ok((made, report))
+}
+
+/// Whether a face of a general fill fails the kernel's test of a crease across a knot line
+/// (`SmSurface Test #4`), which Stitch refuses the sheet for (#37173).
+fn creased(made: &Body) -> Result<bool> {
+    let faces: Vec<usize> = (0..made.face_count()).collect();
+    let report =
+        made.smlib()?.check_local(&faces, &[], solidcraft_smlib::CheckLevel::All).map_err(|e| crate::smlib_error("patch: SMLib's check", e))?;
+    Ok(report.text.lines().any(|line| line.contains("SmSurface::Test #4 ")))
 }
 
 /// Refuses a general fill with a flat corner: a corner of one of its patches where the surface's

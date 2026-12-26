@@ -124,7 +124,9 @@
 //!   misses only an order above G1 is the closest the finest space holds, its jumps reported
 //!   ([`Achieved::jumps`]).
 //! - **A crown** fills the middle out along the normals, on control points clear of the rows the
-//!   conditions hold, so the loop and the conditions across it do not move.
+//!   conditions hold, so the loop and the conditions across it do not move. Moved one by one,
+//!   they crease the fill where a knot is as many times as the degree;
+//!   [`IsoSpec::crease_free`] keeps it tangent there.
 //!
 //! The fill's boundary is exact, whatever its inside: a station's gap is nought by construction.
 //! Input is hostile: sizes are capped and every evaluation checked; nothing here panics.
@@ -261,6 +263,9 @@ pub struct IsoSpec<'a> {
     pub angle_tol: f64,
     /// How full the middle is made (as [`crate::fill::fill_loop`]'s crown).
     pub crown: f64,
+    /// Whether the crown keeps the fill tangent across its knot lines, where the crown alone
+    /// leaves a crease of a degree or so ([`crease_free`]).
+    pub crease_free: bool,
     /// How far (radians) the loop may turn at a vertex for it not to be a corner of the region
     /// (the edges either side are then one side of the fill).
     pub corner_turn: f64,
@@ -1792,7 +1797,15 @@ pub fn iso_fill(
             let must = !folded && report.point_deviation <= spec.tol && along.angle.iter().all(|a| *a <= spec.angle_tol);
             let refine = refinable(&spans, wanted, shared, quilt.unknowns);
             if !wanted.iter().any(|w| *w) || (must && !refine) {
-                let quilt = crowned(quilt, &stations, spec.crown, size)?;
+                let unknowns = quilt.unknowns;
+                let quilt = match crowned(quilt, &stations, spec, size) {
+                    // Finer spaces have rows for the crown on both sides of every break.
+                    Err(SplineError::Unsupported(_)) if spec.crease_free && refinable(&spans, [true; 2], shared, unknowns) => {
+                        halve(&mut extra, &mut spans, &spaces, [true; 2], shared);
+                        continue;
+                    }
+                    made => made?,
+                };
                 let report = if spec.crown == 0.0 {
                     report
                 } else {
@@ -2125,28 +2138,8 @@ fn knot_line_rows(quilt: &Quilt, angle_tol: f64) -> SplineResult<Vec<Row>> {
                 if m < space.degree() {
                     continue;
                 }
-                // The point (x, t) in the patch's (u, v), and its one-sided derivatives across.
-                let at = |t: f64| if d == 0 { [x, t] } else { [t, x] };
-                let across = |t: f64, left: bool| -> SplineResult<Vec<(usize, usize, f64)>> {
-                    let [u, v] = at(t);
-                    let (du, dv) = if d == 0 { (1, 0) } else { (0, 1) };
-                    patch.row_sided(u, v, du, dv, if d == 0 { [left, false] } else { [false, left] })
-                };
-                let speed = |row: &[(usize, usize, f64)]| row.iter().fold(Vec3::ZERO, |s, (i, j, c)| s + patch.at(*i, *j) * *c);
-                let ratio = |t: f64| -> SplineResult<Option<f64>> {
-                    let (a, b) = (speed(&across(t, true)?), speed(&across(t, false)?));
-                    let (la, lb) = (a.len(), b.len());
-                    if !(la > 0.0 && lb > 0.0) {
-                        return Ok(None);
-                    }
-                    Ok((a.dot(b) / (la * lb) >= angle_tol.det_cos()).then_some(lb / la))
-                };
-                let ends = [ratio(0.0)?, ratio(1.0)?];
-                let (r0, r1) = match ends {
-                    [Some(a), Some(b)] => (a, b),
-                    [Some(a), None] | [None, Some(a)] if patch.pole && d == 1 => (a, a),
-                    _ => continue,
-                };
+                let across = |t: f64, left: bool| across_knot_line(patch, d, x, t, left);
+                let Some([r0, r1]) = knot_line_ratio(patch, d, x, angle_tol)? else { continue };
                 for i in 0..count {
                     let t = (i as f64 + 0.5) / count as f64;
                     let r = r0 * (1.0 - t) + r1 * t;
@@ -2158,6 +2151,28 @@ fn knot_line_rows(quilt: &Quilt, angle_tol: f64) -> SplineResult<Vec<Row>> {
         }
     }
     Ok(rows)
+}
+
+/// The one-sided derivative across the knot line at `x` along direction `d` of `patch`, at `t`
+/// along the line, as coefficients on its control points.
+fn across_knot_line(patch: &Patch, d: usize, x: f64, t: f64, left: bool) -> SplineResult<Vec<(usize, usize, f64)>> {
+    let ([u, v], [du, dv], side) = if d == 0 { ([x, t], [1, 0], [left, false]) } else { ([t, x], [0, 1], [false, left]) };
+    patch.row_sided(u, v, du, dv, side)
+}
+
+/// How fast `patch` leaves the knot line at `x` along direction `d` against how fast it comes to
+/// it, at the line's two ends: the ratio is linear between them. `None` where the loop itself
+/// turns there by more than `angle_tol`, so the patch cannot be tangent across the line.
+fn knot_line_ratio(patch: &Patch, d: usize, x: f64, angle_tol: f64) -> SplineResult<Option<[f64; 2]>> {
+    let speed = |t: f64, left: bool| -> SplineResult<Vec3> {
+        Ok(across_knot_line(patch, d, x, t, left)?.iter().fold(Vec3::ZERO, |s, (i, j, c)| s + patch.at(*i, *j) * *c))
+    };
+    let ratio = |t: f64| -> SplineResult<Option<f64>> { Ok(cad_geom::vec_geom::speed_ratio(speed(t, true)?, speed(t, false)?, angle_tol.det_cos())) };
+    Ok(match [ratio(0.0)?, ratio(1.0)?] {
+        [Some(a), Some(b)] => Some([a, b]),
+        [Some(a), None] | [None, Some(a)] if patch.pole && d == 1 => Some([a, a]),
+        _ => None,
+    })
 }
 
 /// A station's rows (module docs), linearised about the patch as it stands:
@@ -2570,7 +2585,8 @@ fn folds(patch: &Patch) -> bool {
 /// control points clear of the rows the conditions hold (n + 1 rows from a G^n edge), so the loop and the conditions across it do not move. One patch
 /// rises by `16·u(1−u)·v(1−v)`; patches about a centre by `u(2−u)·v(2−v)`, nought on the loop and
 /// one at the centre, the same on a spoke from either side.
-fn crowned(mut quilt: Quilt, stations: &[Station], crown: f64, size: f64) -> SplineResult<Quilt> {
+fn crowned(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec, size: f64) -> SplineResult<Quilt> {
+    let crown = spec.crown;
     if crown == 0.0 {
         return Ok(quilt);
     }
@@ -2607,21 +2623,75 @@ fn crowned(mut quilt: Quilt, stations: &[Station], crown: f64, size: f64) -> Spl
                 let Some(Some(id)) = quilt.slots.get(k).and_then(|s| s.get(patch.flat(i, j))) else { continue };
                 let (x, y) = (gu.get(i).copied().unwrap_or(0.5), gv.get(j).copied().unwrap_or(0.5));
                 let Some(n) = patch.normal(x, y) else { continue };
-                moved.entry(*id).or_insert_with(|| patch.at(i, j) + n * (out * crown * size * bump(k, x, y)));
+                moved.entry(*id).or_insert_with(|| n * (out * crown * size * bump(k, x, y)));
             }
         }
     }
     if moved.is_empty() {
         return Err(SplineError::Unsupported("a crown on a fill with no room inside its held rows".into()));
     }
+    if spec.crease_free {
+        crease_free(&quilt, &mut moved, spec.angle_tol)?;
+    }
     let mut values = quilt.values();
-    for (id, v) in moved {
+    for (id, by) in moved {
         if let Some(x) = values.get_mut(id) {
-            *x = v;
+            *x += by;
         }
     }
     quilt.set(&values);
     Ok(quilt)
+}
+
+/// Makes a crown keep the fill tangent across its knot lines ([`knot_line_rows`]). `moved` is how
+/// far the crown moves each unknown. Where a knot is as many times as the degree, the row of
+/// control points on its line is what joins the two sides: its move becomes the average of the
+/// rows' beside it that leaves the line as many times faster than it comes to it as the fill does
+/// ([`knot_line_ratio`]). Rows the conditions hold, and lines the loop itself turns at, are left.
+/// So is a fill of degree one, whose rows all lie on knot lines. Refused where the conditions hold
+/// the rows on both sides of a line the crown moves: tangent there, the crown would be flattened.
+fn crease_free(quilt: &Quilt, moved: &mut std::collections::HashMap<usize, Vec3>, angle_tol: f64) -> SplineResult<()> {
+    for (k, patch) in quilt.patches.iter().enumerate() {
+        for d in 0..2 {
+            let (Some(space), Some(other)) = (patch.spaces.get(d), patch.spaces.get(1 - d)) else { continue };
+            let (degree, knots) = (space.degree(), space.knots());
+            if degree < 2 {
+                continue;
+            }
+            for (x, m) in interior_knots(space) {
+                if m != degree {
+                    continue;
+                }
+                let Some([r0, r1]) = knot_line_ratio(patch, d, x, angle_tol)? else { continue };
+                let first = knots.partition_point(|k| *k < x);
+                // The row on the line, and the knots before and after it.
+                let Some(row) = first.checked_sub(1) else { continue };
+                let (Some(before), Some(after)) = (knots.get(row), knots.get(first + m)) else { continue };
+                for (c, t) in greville(other).into_iter().enumerate() {
+                    let place = |r: usize| if d == 0 { (r, c) } else { (c, r) };
+                    let (i, j) = place(row);
+                    let Some(Some(id)) = quilt.slots.get(k).and_then(|s| s.get(patch.flat(i, j))) else { continue };
+                    if !moved.contains_key(id) {
+                        continue;
+                    }
+                    let beside = |r: usize, span: f64| {
+                        let (i, j) = place(r);
+                        let terms = quilt.terms(k, patch.flat(i, j));
+                        let by =
+                            terms.iter().flat_map(|t| t.iter()).fold(Vec3::ZERO, |s, &(id, c)| s + moved.get(&id).copied().unwrap_or(Vec3::ZERO) * c);
+                        (by, patch.weight(i, j) / span)
+                    };
+                    let ((a, wa), (b, wb)) = (beside(row - 1, x - before), beside(row + 1, after - x));
+                    if a == Vec3::ZERO && b == Vec3::ZERO {
+                        return Err(SplineError::Unsupported("a crown kept tangent across a break with no room beside it".into()));
+                    }
+                    let wa = wa * (r0 * (1.0 - t) + r1 * t);
+                    moved.insert(*id, (a * wa + b * wb) * (1.0 / (wa + wb)));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

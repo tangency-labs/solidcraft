@@ -51,7 +51,7 @@ const ALPHA: f64 = 0.5;
 const BETA: f64 = 0.35;
 
 fn spec() -> IsoSpec<'static> {
-    IsoSpec { tol: 1e-6, angle_tol: 0.05f64.to_radians(), crown: 0.0, corner_turn: 1f64.to_radians(), points: &[] }
+    IsoSpec { tol: 1e-6, angle_tol: 0.05f64.to_radians(), crown: 0.0, crease_free: false, corner_turn: 1f64.to_radians(), points: &[] }
 }
 
 /// The arc of the circle about `frame`'s z of radius `r` from angle `a0` to `a1`, on its NURBS
@@ -1126,4 +1126,108 @@ fn a_loop_constants_close_keeps_its_edges_control_points() {
             assert!(patch.at(i, j).dist(*p) < 1e-12 && (patch.weight(i, j) - w).abs() < 1e-13, "({i}, {j})");
         }
     }
+}
+
+/// A 10 x 10 square whose bottom and top edges are lines that break at `at`: past it they run
+/// `fast[0]` and `fast[1]` times as fast along the bottom and the top, both seen from the left. All
+/// four edges have `simple` as their other knots.
+fn broken_square(at: f64, fast: [f64; 2], simple: &[f64]) -> Vec<IsoEdge> {
+    let edge = |x: &dyn Fn(f64) -> Vec3, breaks: &[f64]| {
+        let mut knots: Vec<f64> = simple.iter().chain(breaks).chain(&[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).copied().collect();
+        knots.sort_by(f64::total_cmp);
+        // A line's control points are its points half way between the knots each depends on.
+        let points = (1..knots.len() - 2).map(|i| x(0.5 * (knots[i] + knots[i + 1]))).collect();
+        IsoEdge { degree: 2, knots, points, weights: None }
+    };
+    let broken = move |fast: f64, y: f64| {
+        let x = 10.0 / (1.0 + fast * (1.0 - at) / at);
+        move |t: f64| Vec3::new(if t <= at { x * t / at } else { x + (10.0 - x) * (t - at) / (1.0 - at) }, y, 0.0)
+    };
+    let (bottom, top) = (broken(fast[0], 0.0), broken(fast[1], 10.0));
+    vec![
+        edge(&bottom, &[at, at]),
+        edge(&|t| Vec3::new(10.0, 10.0 * t, 0.0), &[]),
+        edge(&|t| top(1.0 - t), &[1.0 - at, 1.0 - at]),
+        edge(&|t| Vec3::new(0.0, 10.0 * (1.0 - t), 0.0), &[]),
+    ]
+}
+
+/// The plane the square lies in, met tangent from all four sides.
+fn flat_beside(p: Vec3) -> (Vec3, Vec3) {
+    let leave = if p.y < 1e-9 {
+        Vec3::Y
+    } else if p.x > 10.0 - 1e-9 {
+        -Vec3::X
+    } else if p.y > 10.0 - 1e-9 {
+        -Vec3::Y
+    } else {
+        Vec3::X
+    };
+    (Vec3::Z, leave)
+}
+
+/// The largest angle (degrees) a fill's normal turns by across the breaks of its patches' spaces
+/// that are as many times as the degree.
+fn largest_crease(fill: &IsoFill) -> f64 {
+    let mut worst = 0.0f64;
+    for patch in &fill.patches {
+        let s = &patch.surface;
+        for d in 0..2 {
+            let space = Space::new(s.degree()[d], s.knots()[d].clone()).unwrap();
+            for (x, m) in interior_knots(&space) {
+                if m < space.degree() {
+                    continue;
+                }
+                for k in 1..40 {
+                    let t = f64::from(k) / 40.0;
+                    let normal = |x: f64| {
+                        let (_, su, sv) = s.derivs(if d == 0 { [x, t] } else { [t, x] }).unwrap();
+                        su.cross(sv)
+                    };
+                    let (a, b) = (normal(x - 1e-9), normal(x + 1e-9));
+                    worst = worst.max(a.cross(b).len().det_atan2(a.dot(b)).to_degrees());
+                }
+            }
+        }
+    }
+    worst
+}
+
+/// A crown on a tangent fill whose edges break creases it across the breaks, and kept tangent it
+/// does not (#37173): with the edges as fast on both sides of a break, three times as fast past it,
+/// and three times on one edge and twice on the other. Past a break off the middle, the crown's own
+/// slopes on the two sides differ, so a plain average of the rows beside it, without the speeds,
+/// would leave 15 degrees and more there. Where the ratio changes along the break it is followed at
+/// the control points, to within the degree Stitch takes. The loop stays to the bit.
+#[test]
+fn a_crown_kept_tangent_leaves_no_crease_where_the_edges_break() {
+    let eighths: Vec<f64> = (1..8).map(|k| f64::from(k) / 8.0).filter(|k| *k != 0.375 && *k != 0.625).collect();
+    for (fast, most) in [([1.0, 1.0], 0.05), ([3.0, 3.0], 0.05), ([3.0, 2.0], 1.0)] {
+        let edges = broken_square(0.375, fast, &eighths);
+        let fill =
+            |crown: f64, crease_free: bool| iso_fill(&edges, &mut beside_by(&edges, flat_beside), &IsoSpec { crown, crease_free, ..spec() }).unwrap();
+        let (plain, creased, smooth) = (fill(0.0, false), fill(0.2, false), fill(0.2, true));
+        let turns = [&plain, &creased, &smooth].map(largest_crease);
+        eprintln!("{fast:?}: the normal turns by {turns:?} degrees across the breaks: plain, crowned, crowned and kept tangent");
+        assert!(turns[0] < 0.01 && turns[1] > 5.0 && turns[2] < most, "{fast:?}: {turns:?}");
+        for i in 0..=20 {
+            let x = f64::from(i) / 20.0;
+            for uv in [[x, 0.0], [x, 1.0], [0.0, x], [1.0, x]] {
+                let at = |f: &IsoFill| f.patches[0].surface.eval(uv[0], uv[1]).unwrap();
+                assert_eq!(at(&plain), at(&smooth), "the loop moved at {uv:?}");
+            }
+        }
+        let beside = |f: &IsoFill| f.patches[0].surface.eval(0.7, 0.5).unwrap().z;
+        assert!((beside(&smooth) - beside(&creased)).abs() < 0.05 * beside(&creased), "{fast:?}: {} for {}", beside(&smooth), beside(&creased));
+    }
+}
+
+/// With one break and no other knots, the only row the crown moves is the one on the break: kept
+/// tangent there it would be flat. The spaces are refined for it, and it rises.
+#[test]
+fn a_crown_kept_tangent_is_not_flattened_where_only_the_break_has_room() {
+    let edges = broken_square(0.375, [1.0, 1.0], &[]);
+    let fill = iso_fill(&edges, &mut beside_by(&edges, flat_beside), &IsoSpec { crown: 0.2, crease_free: true, ..spec() }).unwrap();
+    let (rise, turn) = (fill.patches[0].surface.eval(0.5, 0.5).unwrap().z, largest_crease(&fill));
+    assert!(rise > 1.0 && turn < 0.05, "risen {rise}, turned {turn} degrees");
 }

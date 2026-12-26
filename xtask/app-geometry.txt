@@ -1325,7 +1325,6 @@ crates/geom/src/fill_iso.rs:corner_agreement cross=2,dot=5,normalized=1
 crates/geom/src/fill_iso.rs:crowned dot=1
 crates/geom/src/fill_iso.rs:folds dot=1
 crates/geom/src/fill_iso.rs:foot_gluing dot=5
-crates/geom/src/fill_iso.rs:knot_line_rows dot=1
 crates/geom/src/fill_iso.rs:least_squares solve=1
 crates/geom/src/fill_iso.rs:linkage_rows cross=1,dot=2
 crates/geom/src/fill_iso.rs:loop_sides dot=1
