@@ -554,6 +554,71 @@ fn a_long_face_costs_linearly_in_its_knot_spans() {
     );
 }
 
+/// Every point of a surface line between two v knots lies in the same knot spans, so the
+/// line's integral reads the surface there once, not at each of its points (it did: as many
+/// readings as evaluations), and every value of the integrand keeps its bits.
+#[test]
+fn a_surface_line_reads_its_surface_once_between_two_knots() {
+    let k = Kernel::default();
+    let n = 8_usize;
+    let surface = long_strip(n);
+    let origin = Vec3::new(0.3, -0.2, -1.0);
+    let layout = PrecisePropertyLayout::new(PPF_ALL);
+    let row = |line: &OdeIsoCurveLength<'_>, v: f64| {
+        let mut dydx = vec![0.0; layout.num_components + 1];
+        line.evaluate(v, &mut dydx).unwrap();
+        dydx.into_iter().map(f64::to_bits).collect::<Vec<_>>()
+    };
+    for u in [0.0, 0.2, 0.55, 1.0] {
+        let plain = OdeIsoCurveLength::new(&k, &surface, u, origin, 0.0, &layout);
+        for lo in (0..n).map(|j| j as f64) {
+            let hi = lo + 1.0;
+            // from below at the end too, as a piece that stops at a knot
+            let plain = plain.with_v_end_from_below(hi);
+            let span = plain.knot_span(lo + 0.5).unwrap();
+            let line = plain.with_knot_span(Some(&span));
+            // inside the span, on its knots, past them and past the surface
+            for v in [lo + 1e-12, lo + 0.3, hi - 1e-12, lo, hi, hi + 0.25, -1.0] {
+                assert_eq!(row(&line, v), row(&plain, v), "u {u}, v {v} of {lo}..{hi}");
+            }
+        }
+    }
+
+    // a face with a thickness reads its two offset surfaces at each point
+    let thick = OdeIsoCurveLength::new(&k, &surface, 0.2, origin, 0.1, &layout);
+    assert!(thick.knot_span(0.5).is_none());
+    k.work_counters.reset();
+    row(&thick, 0.5);
+    assert_eq!(k.work_counters.mass_iso_surface_reads(), 2);
+
+    k.work_counters.reset();
+    boundary_properties(
+        &k,
+        &surface,
+        &strip_trims(n),
+        &Extent2d::from_bounds(0.0, 0.0, 1.0, n as f64),
+        &Extent3d::from_points(
+            Point3::new(-1.0, -1.0, -1.0),
+            Point3::new(2.0, n as f64 + 1.0, 1.0),
+        ),
+        OrientType::Opposite,
+        1e-9,
+        origin,
+        0.5 * n as f64 / 10.0,
+        0.0,
+        PPF_ALL,
+    )
+    .unwrap();
+    let reads = k.work_counters.mass_iso_surface_reads();
+    let points = k.work_counters.mass_iso_evaluations();
+    eprintln!("{reads} surface readings for {points} points");
+    // the coarser of the two rules a line is integrated by takes 7 points at least
+    assert!(
+        reads > 0 && 7 * reads <= points,
+        "{reads} surface readings for {points} points of its lines"
+    );
+}
+
 /// Each property group's error against `reference` (indexed by `layout`), over the
 /// largest reference value of the group: area, volume, then the moment groups.
 fn group_errors(
