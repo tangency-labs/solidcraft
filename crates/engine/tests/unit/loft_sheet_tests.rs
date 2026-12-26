@@ -541,6 +541,51 @@ fn a_narrow_strip_through_waves_on_knots_of_their_own_is_kept_between_two_of_the
     }
 }
 
+/// The same of a strip through a 120° arc of radius 10, a spline through 121 points of the arc moved
+/// by d = (0, 0.5, 0.1), and the arc moved by 2d: the whole loft is on the knots its rational
+/// sections need (tangency-labs/solidcraft#35142), a part of it on the exact union of all of them.
+/// With T the arc's unit tangent at the angle θ, |T × d|² = 0.5² sin² θ + 0.1², so each part has the
+/// area 10 ∫ √(0.25 sin² θ + 0.01) dθ from 30° to 150°. The spline ends without curvature, which
+/// takes it off the arc there and moves the two areas by 3e-6 of it, one up and one down.
+#[test]
+fn a_narrow_strip_through_arcs_and_a_spline_is_kept_between_two_of_them() {
+    let mut s = crate::session();
+    let turn = std::f64::consts::TAU / 3.0;
+    let from = std::f64::consts::FRAC_PI_6;
+    let at = |i: u32, y: f64| {
+        let (sin, cos) = (from + turn * f64::from(i) / 120.0).det_sin_cos();
+        [10.0 * cos, y + 10.0 * sin]
+    };
+    for (name, y, z) in [("A", 0.0, 0.0), ("B", 0.5, 0.1), ("C", 1.0, 0.2)] {
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": name}));
+        if name == "B" {
+            let points: Vec<[f64; 2]> = (0..=120).map(|i| at(i, y)).collect();
+            run(&mut s, "sketch.spline.fit_point", json!({"points": points, "periodic": false}));
+        } else {
+            run(&mut s, "sketch.arc.center_point", json!({"center": [0.0, y], "start": at(0, y), "end": at(120, y)}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let sections = json!([{"sketch": "A", "curves": ["a1"]}, {"sketch": "B", "curves": ["s1"]}, {"sketch": "C", "curves": ["a1"]}]);
+    let steps = 2000;
+    let part = (0..steps)
+        .map(|i| {
+            let sin = (from + turn * (f64::from(i) + 0.5) / f64::from(steps)).det_sin();
+            (0.25 * sin * sin + 0.01).sqrt() * 10.0 * turn / f64::from(steps)
+        })
+        .sum::<f64>();
+    run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Whole"}));
+    let whole = points_along(&mut s, "Whole");
+    for (name, keep) in [("First", [0, 1]), ("Second", [1, 2])] {
+        let made = s.execute("surface.loft", &json!({"sections": sections, "keep_between": keep, "body_name": name}));
+        assert!(made.is_ok(), "{name}: {:?}", made.err().map(|e| e.to_string()));
+        let got = measure(&s, name).area;
+        assert!((got - part).abs() < 1e-5 * part, "{name}: {got} vs {part}");
+        let exact = points_along(&mut s, name);
+        assert!(whole < exact, "{name}: the whole loft has fewer points along it, {whole} and {exact}");
+    }
+}
+
 /// A closed section on the plane `z` up: a circle of radius `r`, or a square `r` to each side.
 fn closed_section(s: &mut Session, name: &str, z: f64, r: f64, square: bool) {
     run(s, "sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": name}));
