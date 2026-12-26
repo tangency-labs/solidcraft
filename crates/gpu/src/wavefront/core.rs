@@ -992,6 +992,49 @@ mod layout_tests {
             optics_or_coat: [0.0; 4],
         }
     }
+
+    #[test]
+    fn packed_bvh_partitions_nine_triangles_with_tied_centroids() {
+        // Nine triangles exercise an uneven split. Equal centroids can
+        // change places, so follow the packed child links as the shader does.
+        for reverse in [false, true] {
+            let mut triangles: Vec<_> = (0..9).map(tri).collect();
+            if reverse {
+                triangles.reverse();
+            }
+            let tree = build_layout(&mut triangles).unwrap();
+            let (nodes, rest) = tree.as_chunks::<{ NODE_BYTES as usize }>();
+            assert!(rest.is_empty());
+            let mut visited = vec![false; nodes.len()];
+            let mut occurrences = Vec::new();
+            let mut stack = vec![(0usize, [f32::MIN; 3], [f32::MAX; 3])];
+            while let Some((index, parent_lo, parent_hi)) = stack.pop() {
+                assert!(!visited[index], "revisited node {index}");
+                visited[index] = true;
+                let [lx, ly, lz, start, hx, hy, hz, count] =
+                    std::array::from_fn(|i| u32::from_le_bytes(nodes[index][4 * i..4 * i + 4].try_into().unwrap()));
+                let lo = [lx, ly, lz].map(f32::from_bits);
+                let hi = [hx, hy, hz].map(f32::from_bits);
+                for k in 0..3 {
+                    assert!(parent_lo[k] <= lo[k] && lo[k] <= hi[k] && hi[k] <= parent_hi[k], "node {index}, axis {k}");
+                }
+                let start = start as usize;
+                if count == 0 {
+                    stack.extend([(start, lo, hi), (start + 1, lo, hi)]);
+                } else {
+                    for triangle in &triangles[start..start + count as usize] {
+                        for v in triangle.vertices {
+                            assert!((0..3).all(|k| lo[k] <= v[k] && v[k] <= hi[k]), "leaf {index} misses {v:?}");
+                        }
+                        occurrences.push(triangle.occurrence);
+                    }
+                }
+            }
+            occurrences.sort_unstable();
+            assert_eq!(occurrences, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        }
+    }
+
     #[test]
     fn certified_caustic_front_tag_survives_bvh_reorder_and_rounded_plane_mismatch() {
         use cad_geom::mesh_qualification::{Axis3, certify_box_front};
