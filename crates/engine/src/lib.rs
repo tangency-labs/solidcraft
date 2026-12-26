@@ -38,13 +38,13 @@ pub mod drawing_view;
 pub mod easyprint;
 mod edit_start;
 mod failure_codes;
-mod held_names;
 pub mod forms_prototype;
 pub mod frames;
 pub mod fuzz;
 pub mod generator;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod gpg;
+mod held_names;
 pub mod kernel_case;
 pub mod licences;
 mod mesh_lines;
