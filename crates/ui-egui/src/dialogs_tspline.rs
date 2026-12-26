@@ -20,7 +20,7 @@
 use crate::{
     SolveApp,
     dialogs::{Kind, tool_body::ToolBody},
-    selection::{EDGES, FACES, PLANAR_FACES, PLANES, SelInput, SelectionExt as _, items, point_value as pt},
+    selection::{EDGES, FACES, SelInput, SelectionExt as _, items, point_value as pt},
     tool_form::Field,
     tspline_rim::{self, Marker, Origin, RimDrag},
 };
@@ -127,7 +127,7 @@ fn inputs(start: usize) -> Vec<SelInput> {
     } else if start == FACE {
         vec![SelInput::new("ui.tspline.face", FACES, false).tip("ui.tspline.face_tip")]
     } else {
-        vec![SelInput::new("Plane", PLANES | PLANAR_FACES, false)]
+        vec![SelInput::plane("Plane")]
     }
 }
 

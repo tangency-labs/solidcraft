@@ -1024,10 +1024,12 @@ fn bad(key: &str, label: &str, why: &str) -> Bad {
 /// The pick inputs: the outside of a shaft and a bore, one round face each, both optional, and after each the
 /// face its teeth start from, which a picked part needs.
 fn inputs() -> Vec<SelInput> {
+    // Faces only: `face_in` reads no edge.
+    let round = |label| SelInput { accept: FACES, ..SelInput::round_face(label) };
     vec![
-        SelInput::new(PICK_SHAFT, FACES, false).tip("shaft_spline.pick_shaft_help"),
+        round(PICK_SHAFT).tip("shaft_spline.pick_shaft_help"),
         SelInput::new(PICK_SHAFT_START, FACES, false).tip("shaft_spline.pick_shaft_start_help"),
-        SelInput::new(PICK_BORE, FACES, false).tip("shaft_spline.pick_bore_help"),
+        round(PICK_BORE).tip("shaft_spline.pick_bore_help"),
         SelInput::new(PICK_BORE_START, FACES, false).tip("shaft_spline.pick_bore_start_help"),
     ]
 }

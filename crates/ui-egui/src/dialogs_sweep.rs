@@ -13,7 +13,7 @@ use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::kernel::MAX_LOFT_RAILS;
 
 use crate::SolveApp;
-use crate::selection::{AXES, CURVES, EDGES, SelInput};
+use crate::selection::{CURVES, SelInput};
 
 /// The orientation choices, in combo order: perpendicular, parallel, a direction.
 const ORIENTATIONS: [&str; 3] = ["Turn with Path", "Keep as Drawn", "Follow Direction"];
@@ -87,7 +87,7 @@ fn world_axis(d: Vec3) -> Option<&'static str> {
 /// The input that picks a Follow Direction sweep's direction: an axis, a sketch line or a
 /// straight edge.
 pub fn direction_input() -> SelInput {
-    SelInput::new("Direction", AXES | EDGES, false)
+    SelInput::direction("Direction")
 }
 
 /// The guide rail rows' labels, in order: a loft takes up to [`MAX_LOFT_RAILS`] rails.

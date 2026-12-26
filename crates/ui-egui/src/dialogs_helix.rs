@@ -82,7 +82,7 @@ impl HelixOpts {
 /// The face pick.
 const FACE: &str = "ui.helix_face";
 /// The start point pick, shown while the start is at a point.
-const START_POINT: &str = "ui.helix_start_point";
+pub(crate) const START_POINT: &str = "ui.helix_start_point";
 /// The end point pick, shown while the end is at a point.
 const END_POINT: &str = "ui.helix_end_point";
 
@@ -93,8 +93,8 @@ pub fn inputs() -> Vec<SelInput> {
 }
 
 /// A start or end point pick, drawn under its condition.
-fn point_input(label: &'static str) -> SelInput {
-    SelInput::new(label, FACES, false).places().tip("ui.helix_point_tip").follows_control()
+pub(crate) fn point_input(label: &'static str) -> SelInput {
+    SelInput { accept: FACES, ..SelInput::face_place(label) }.places().tip("ui.helix_point_tip").follows_control()
 }
 
 /// Show the point pick `label` while `on`, else hide it; a hidden pick is kept as a draft and

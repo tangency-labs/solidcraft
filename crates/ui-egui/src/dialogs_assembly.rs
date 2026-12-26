@@ -27,8 +27,8 @@ use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
 use crate::preview::{Built, Colors};
 use crate::selection::{
-    AXES, BODIES, CONSTRUCTION_POINTS, EDGES, FACES, ORIGIN, PLANAR_FACES, PLANES, POINTS, PROFILES, SelInput, SelectionExt as _, VERTICES,
-    items as sel_items, point_value as pt, polyline_mid, same_item,
+    AXES, BODIES, CONSTRUCTION_POINTS, EDGES, FACES, ORIGIN, PLANAR_FACES, PLANES, POINTS, SelInput, SelectionExt as _, VERTICES, items as sel_items,
+    point_value as pt, polyline_mid, same_item,
 };
 use solidcraft_theme::Tokens;
 
@@ -618,14 +618,14 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             vec![SelInput::new("Components", BODIES, true), SelInput::new("Position", SNAPS, false)],
         ),
         "joint.origin" => {
-            (Asm::JointOrigin { name: String::new(), frame: false, between_faces: false, hover: None }, vec![SelInput::new("Snap", SNAPS, false)])
+            (Asm::JointOrigin { name: String::new(), frame: false, between_faces: false, hover: None }, vec![SelInput::joint_origin("Snap")])
         }
         "joint.rigid_group" => (Asm::RigidGroup { whole_components: Vec::new() }, vec![SelInput::new("Components", BODIES, true)]),
         "joint.drive" => {
             let joint = picked_drive_joint(app);
             (Asm::Drive { joint, values: current_values(s, joint), focus: true, drafts: Default::default() }, vec![])
         }
-        "motion.trace" => (Asm::Trace(Box::new(trace::form(s, picked_joint(app, false)))), vec![SelInput::new("Point", SNAPS, false)]),
+        "motion.trace" => (Asm::Trace(Box::new(trace::form(s, picked_joint(app, false)))), vec![SelInput::joint_origin("Point")]),
         "joint.motion_link" => {
             let moving = movable(s);
             let a = moving.first().copied().unwrap_or_default();
@@ -862,18 +862,17 @@ fn sync_joint_origin_inputs(app: &SolveApp, between_faces: bool, inputs: &mut Ve
     };
     if between_faces {
         let mut first = inputs.first().cloned().unwrap_or_else(|| SelInput::new("joint_origin.face_1", PLANAR_FACES, false));
-        first.label = "joint_origin.face_1";
-        first.accept = PLANAR_FACES;
+        first.take_role(SelInput::new("joint_origin.face_1", PLANAR_FACES, false));
         first.items.retain(planar);
         first.from_face.clear();
         let second = SelInput::new("joint_origin.face_2", PLANAR_FACES, false);
-        let snap = SelInput::new("joint_origin.snap_optional", SNAPS, false);
+        let snap = SelInput::joint_origin("joint_origin.snap_optional");
         *inputs = vec![first, second, snap];
         *active = inputs.iter().position(|i| i.items.is_empty()).unwrap_or(0);
     } else {
         let kept =
-            inputs.get(2).filter(|i| !i.items.is_empty()).or_else(|| inputs.first()).cloned().unwrap_or_else(|| SelInput::new("Snap", SNAPS, false));
-        let mut single = SelInput::new("Snap", SNAPS, false);
+            inputs.get(2).filter(|i| !i.items.is_empty()).or_else(|| inputs.first()).cloned().unwrap_or_else(|| SelInput::joint_origin("Snap"));
+        let mut single = SelInput::joint_origin("Snap");
         single.items = kept.items;
         single.from_face = kept.from_face;
         *inputs = vec![single];
@@ -1286,7 +1285,7 @@ pub fn edit_link(app: &SolveApp, index: usize) -> Option<Dialog> {
                 phase: 0.0,
                 editing: Some(index),
             })),
-            vec![SelInput::new("Gear 1 (optional)", FACES | EDGES, false), SelInput::new("Gear 2 (optional)", FACES | EDGES, false)],
+            crate::dialogs_coupling::inputs("joint.gear"),
         ),
         Coupling::RackPinion { radius, reverse } => (
             Asm::Coupling(Box::new(crate::dialogs_coupling::CouplingForm {
@@ -1301,7 +1300,7 @@ pub fn edit_link(app: &SolveApp, index: usize) -> Option<Dialog> {
                 phase: 0.0,
                 editing: Some(index),
             })),
-            vec![SelInput::new("Pinion (optional)", FACES | EDGES, false)],
+            crate::dialogs_coupling::inputs("joint.rack_pinion"),
         ),
         Coupling::Screw { pitch, reverse } => (
             Asm::Coupling(Box::new(crate::dialogs_coupling::CouplingForm {
@@ -1341,11 +1340,7 @@ pub fn edit_link(app: &SolveApp, index: usize) -> Option<Dialog> {
                     animate: false,
                     phase: 0.0,
                 })),
-                vec![
-                    SelInput::new("Profile", PROFILES | EDGES, true),
-                    SelInput::new("Roller (optional)", FACES | EDGES, false),
-                    SelInput::new("Tip (optional)", FACES | EDGES | VERTICES, false),
-                ],
+                crate::dialogs_coupling::cam::inputs(true),
             )
         }
     };

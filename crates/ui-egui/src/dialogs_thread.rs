@@ -782,7 +782,7 @@ const UP_TO_ACCEPT: Accept = FACES | PLANES;
 
 /// The selection inputs of a new thread dialog.
 pub(crate) fn inputs() -> Vec<SelInput> {
-    vec![SelInput::new("Cylindrical face", FACES, false)]
+    vec![SelInput { accept: FACES, ..SelInput::round_face("Cylindrical face") }]
 }
 
 /// The inner end: square or a fade, the fade's typed length (empty: ISO 3508's runout, the

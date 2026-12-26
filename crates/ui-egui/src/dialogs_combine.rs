@@ -11,7 +11,7 @@ use solidcraft_engine::doc::CombineConstraint;
 use solidcraft_engine::doc::joints::Constraint;
 
 use crate::SolveApp;
-use crate::dialogs_assembly::{SNAPS, SnapPt, picked_snap};
+use crate::dialogs_assembly::{SnapPt, picked_snap};
 use crate::selection::SelInput;
 
 /// The pick input for the tool's reference, shown while the tool is placed.
@@ -175,8 +175,9 @@ pub(crate) fn rows(
     let enter = render(host, [Field::section("combine_placement", tr!("ui.combine_placement"), was_on, fields)]);
     let shown = f.on && one;
     let had = inputs.iter().any(|i| i.label == TOOL_REFERENCE);
-    drafts.pick(inputs, active, TOOL_REFERENCE, SNAPS, shown);
-    drafts.pick(inputs, active, TARGET_REFERENCE, SNAPS, shown);
+    for label in [TOOL_REFERENCE, TARGET_REFERENCE] {
+        drafts.pick_as(inputs, active, label, || SelInput::joint_origin(label).follows_control(), shown);
+    }
     if shown
         && !had
         && let Some(at) = inputs.iter().position(|i| i.label == TOOL_REFERENCE)

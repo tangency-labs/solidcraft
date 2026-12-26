@@ -139,6 +139,25 @@ pub const CURVE_PLACES: Accept = 524288;
 /// has an axis (a straight or circular edge, a cylinder, cone or torus face; the dialog takes
 /// only those, `Dialog::candidate_on`).
 pub const AXIS_PICKS: Accept = AXES | EDGES | FACES;
+/// What a direction input takes (Rectangular Pattern, Sweep, Ruled Surface, Split Face): an origin
+/// or construction axis, a straight sketch line and an edge of the model, a round one standing for
+/// its axis (`dialogs::axis_of`).
+pub const DIRECTION_PICKS: Accept = AXES | EDGES;
+/// What a plane input takes (Create Sketch, Mirror, Offset Plane, Draft's Neutral plane): an
+/// origin or construction plane, and a flat face of the model.
+pub const PLANE_PICKS: Accept = PLANES | PLANAR_FACES;
+/// What a field for one point of the model takes (Offset Plane's Through point, Plane at Angle's
+/// Pivot, Cell Grid's Anchor): a vertex, a sketch point, a construction point, a snap point (the
+/// middle of an edge, a circle's centre) and the origin. A round edge stands for its centre
+/// (`Dialog::circle_centre_pick`), so edges are not among the kinds.
+pub const POINT_PICKS: Accept = VERTICES | POINTS | CONSTRUCTION_POINTS | SNAP_POINTS | ORIGIN;
+
+/// What a field for a place on a face takes (Hole's Face, Insert Hardware): a face, flat or curved,
+/// at the spot that was clicked, and a sketch point that lies on one.
+pub const FACE_PLACE_PICKS: Accept = PLANAR_FACES | FACES | POINTS;
+/// What a round face field takes (Gear, Rack and Pinion, Cam's Roller, Axis Through Cylinder): the
+/// face, or an edge of it. That the face is round is checked when it is used.
+pub const ROUND_FACE_PICKS: Accept = FACES | EDGES;
 
 /// What a pick field is for. The purpose decides the field's filter, its hint, what it draws in
 /// the view and how its chips read, so every field of one purpose behaves the same (#39314).
@@ -150,6 +169,18 @@ pub enum Purpose {
     Other,
     /// One axis in space ([`SelInput::axis`]).
     Axis,
+    /// One direction in space ([`SelInput::direction`]). Where the pick lies does not count.
+    Direction,
+    /// One plane ([`SelInput::plane`]).
+    Plane,
+    /// One point of the model ([`SelInput::point`]).
+    Point,
+    /// A place on a face ([`SelInput::face_place`]): where the face was clicked counts.
+    FacePlace,
+    /// One round face, for its axis or its radius ([`SelInput::round_face`]).
+    RoundFace,
+    /// A place a joint can start at, with its direction ([`SelInput::joint_origin`]).
+    JointOrigin,
 }
 
 /// One selection input of a command dialog ("Profiles", "Edges", "Plane", ...).
@@ -236,6 +267,64 @@ impl SelInput {
         SelInput { purpose: Purpose::Axis, ..SelInput::new(label, AXIS_PICKS, false) }
     }
 
+    /// A field for one direction: it takes [`DIRECTION_PICKS`]. A field that also uses where the
+    /// line lies is not one (Perpendicular Plane's Line).
+    pub fn direction(label: &'static str) -> SelInput {
+        SelInput { purpose: Purpose::Direction, ..SelInput::new(label, DIRECTION_PICKS, false) }
+    }
+
+    /// A field for one plane: it takes [`PLANE_PICKS`], a face only where it is flat
+    /// (`Dialog::candidate_on`).
+    pub fn plane(label: &'static str) -> SelInput {
+        SelInput { purpose: Purpose::Plane, ..SelInput::new(label, PLANE_PICKS, false) }
+    }
+
+    /// A field for one point of the model: it takes [`POINT_PICKS`]. Only for a command that keeps
+    /// what was picked, or that says it keeps the place alone.
+    pub fn point(label: &'static str) -> SelInput {
+        SelInput { purpose: Purpose::Point, ..SelInput::new(label, POINT_PICKS, false) }
+    }
+
+    /// A field for a place on a face: it takes [`FACE_PLACE_PICKS`]. A field that uses the whole
+    /// face, wherever it was clicked, is not one (Lip's Rim face).
+    pub fn face_place(label: &'static str) -> SelInput {
+        SelInput { purpose: Purpose::FacePlace, ..SelInput::new(label, FACE_PLACE_PICKS, false) }
+    }
+
+    /// A field for one round face: it takes [`ROUND_FACE_PICKS`].
+    pub fn round_face(label: &'static str) -> SelInput {
+        SelInput { purpose: Purpose::RoundFace, ..SelInput::new(label, ROUND_FACE_PICKS, false) }
+    }
+
+    /// A field for a joint's origin or another place read the same way (Joint Origin's Snap,
+    /// Motion Trace's Point, Constrain's references): it takes `dialogs_assembly::SNAPS`, and
+    /// `dialogs_assembly::picked_snap` says which place a pick means.
+    pub fn joint_origin(label: &'static str) -> SelInput {
+        SelInput { purpose: Purpose::JointOrigin, ..SelInput::new(label, crate::dialogs_assembly::SNAPS, false) }
+    }
+
+    /// Is this a field for a joint's origin ([`SelInput::joint_origin`])? The Joint dialog's own
+    /// fields (Component 1, Component 2, Position) are still built by hand, so their kinds tell for
+    /// them.
+    pub(crate) fn is_joint_origin(&self) -> bool {
+        self.purpose == Purpose::JointOrigin || self.accept == crate::dialogs_assembly::SNAPS
+    }
+
+    /// Is this one of Move/Copy's point fields that take sketch and construction points besides
+    /// faces and edges (Rotate's Pivot, From, To, Point)? They are still built by hand, so their
+    /// kinds tell.
+    pub(crate) fn is_move_point(&self) -> bool {
+        self.accept == crate::dialogs_move::PLACEMENT_POINTS
+    }
+
+    /// Give this field the role of `role`, its label, purpose and kinds together, and keep its
+    /// picks.
+    pub(crate) fn take_role(&mut self, role: SelInput) {
+        self.label = role.label;
+        self.purpose = role.purpose;
+        self.accept = role.accept;
+    }
+
     /// Is this a field for an axis ([`SelInput::axis`])?
     pub fn is_axis(&self) -> bool {
         self.purpose == Purpose::Axis
@@ -297,13 +386,18 @@ impl SelInput {
         true
     }
 
-    /// Joint-origin inputs (`SNAPS`) have no snap for a sketch curve: `fits`/`accepts` let
+    /// Joint-origin inputs have no snap for a sketch curve: `fits`/`accepts` let
     /// `Sel::SketchCurve` through via its `AXES` bit, but `snap_of` can't resolve it. Reject it
-    /// here so every path into a `SNAPS` input shares one definition. Only an input that takes
-    /// exactly the joint-origin kinds: one that takes more besides them (Measure's items take
-    /// sketch curves too) handles them itself.
+    /// here so every path into such an input shares one definition. An input that takes more than
+    /// the joint-origin kinds (Measure's items take sketch curves too) is none, and handles them
+    /// itself.
+    ///
+    /// A field for one point of the model ([`SelInput::point`]) has no reference to a sketch point
+    /// on another copy of its part, which `fits` lets through with the snap points: OK would fail
+    /// on it.
     pub fn rejects(&self, sel: &Sel) -> bool {
-        (self.accept == crate::dialogs_assembly::SNAPS && matches!(sel, Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. }))
+        (self.is_joint_origin() && matches!(sel, Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. }))
+            || (self.purpose == Purpose::Point && matches!(sel, Sel::PlacedSketchPoint { .. }))
             // A curve or point of the open sketch itself, as a pre-selection or a marquee has it.
             || (self.other_sketches
                 && matches!(sel, Sel::SketchCurve { sketch: None, .. } | Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. }))

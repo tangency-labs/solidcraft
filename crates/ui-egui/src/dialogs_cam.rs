@@ -10,7 +10,7 @@ use solidcraft_engine::Sel;
 use solidcraft_engine::Session;
 use solidcraft_engine::doc::joints::JointKind;
 
-use super::{ROUND, joint_row, occurrence, pick, picked_radius, trim, turn};
+use super::{joint_row, occurrence, pick, picked_radius, trim, turn};
 use crate::SolveApp;
 use crate::dialogs_assembly::Asm;
 use crate::selection::{EDGES, FACES, PROFILES, SNAP_POINTS, SelInput, SelectionExt as _, VERTICES, point_value};
@@ -68,12 +68,19 @@ pub fn start(app: &SolveApp) -> (Asm, Vec<SelInput>) {
         animate: false,
         phase: 0.0,
     };
-    let inputs = vec![
-        SelInput::new("Profile", PROFILES | EDGES, true).chains(),
-        SelInput::new("Roller (optional)", ROUND, false),
-        SelInput::new("Tip (optional)", FACES | EDGES | VERTICES | SNAP_POINTS, false),
-    ];
-    (Asm::Cam(Box::new(f)), inputs)
+    (Asm::Cam(Box::new(f)), inputs(false))
+}
+
+/// The cam's pick fields, in the order of [`PROFILE`], [`ROLLER`] and [`TIP`]. A cam being edited
+/// (`editing`) has no Tangent Chain on its profile, and its tip takes no snap point.
+pub(crate) fn inputs(editing: bool) -> Vec<SelInput> {
+    let profile = SelInput::new("Profile", PROFILES | EDGES, true);
+    let snaps = if editing { 0 } else { SNAP_POINTS };
+    vec![
+        if editing { profile } else { profile.chains() },
+        SelInput::round_face("Roller (optional)"),
+        SelInput::new("Tip (optional)", FACES | EDGES | VERTICES | snaps, false),
+    ]
 }
 
 /// The occurrence the profile picked in `inputs` is on: an edge's body's, or a sketch's component's

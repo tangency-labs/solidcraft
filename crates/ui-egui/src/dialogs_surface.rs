@@ -22,7 +22,7 @@ use crate::SolveApp;
 use crate::dialogs::{Kind, OPS, op_index};
 use crate::loft_sections::SurfaceSection;
 use crate::selection::{
-    AXES, BODIES, CURVES, EDGES, FACES, PLANES, POINTS, PROFILES, SKETCH_LINES, SNAP_POINTS, SelInput, SelectionExt as _, VERTICES, items,
+    BODIES, CURVES, EDGES, FACES, PLANES, POINTS, PROFILES, SKETCH_LINES, SNAP_POINTS, SelInput, SelectionExt as _, VERTICES, items,
     point_value as pt,
 };
 
@@ -736,6 +736,8 @@ fn extrude_tapers(direction: usize) -> bool {
 const RULED_MODES: [(&str, &str); 4] = [("Normal", "normal"), ("Tangent", "tangent"), ("Angle", "angle"), ("Direction", "direction")];
 
 fn inputs(k: &Surf) -> Vec<SelInput> {
+    // The points on the pieces to keep: several on one face count one by one.
+    let keep = |label| SelInput { accept: FACES, multi: true, ..SelInput::face_place(label) }.places();
     match k {
         Surf::Extrude { .. } => vec![SelInput::new("Profiles or curves", PROFILES | CURVES, true)],
         Surf::Revolve { .. } => vec![SelInput::new("Profiles or curves", PROFILES | CURVES, true), SelInput::axis("Axis")],
@@ -776,18 +778,14 @@ fn inputs(k: &Surf) -> Vec<SelInput> {
         Surf::Unstitch => vec![SelInput::new("Body, or faces to take out", BODIES | FACES, true)],
         Surf::ReverseNormal => vec![SelInput::new("Surface, or faces to turn over", BODIES | FACES, true)],
         Surf::Ruled { .. } => {
-            vec![
-                SelInput::new("Edges", EDGES, true).chains(),
-                SelInput::new("Reference face", FACES, false),
-                SelInput::new("Direction", AXES | EDGES, false),
-            ]
+            vec![SelInput::new("Edges", EDGES, true).chains(), SelInput::new("Reference face", FACES, false), SelInput::direction("Direction")]
         }
         Surf::Trim { .. } => vec![
             SelInput::new("Surface", BODIES, false),
             SelInput::new("ui.trim_tool", BODIES | PLANES | FACES | CURVES, true).tip("ui.trim_tool_tip"),
-            SelInput::new("Keep (points on it)", FACES, true).places(),
+            keep("Keep (points on it)"),
             SelInput::new("Other surface (mutual trim)", BODIES, false),
-            SelInput::new("Keep of the other surface", FACES, true).places(),
+            keep("Keep of the other surface"),
         ],
         Surf::Untrim { .. } => vec![SelInput::new("Face", FACES, false), SelInput::new("Holes (edges on them)", EDGES, true)],
         Surf::SplitFace { .. } => vec![
@@ -798,7 +796,7 @@ fn inputs(k: &Surf) -> Vec<SelInput> {
             // its picks are 3D curves of one sketch does it take several ([`sync_split_tool`]).
             SelInput::new("Splitting tool", PLANES | FACES | SKETCH_LINES, false).tip("ui.split_face_tool_tip"),
             // The direction the sketch's curves are swept along (optional).
-            SelInput::new("Direction", AXES | EDGES, false).tip("ui.split_face_direction_tip"),
+            SelInput::direction("Direction").tip("ui.split_face_direction_tip"),
         ],
         _ => k.simple_inputs(),
     }
