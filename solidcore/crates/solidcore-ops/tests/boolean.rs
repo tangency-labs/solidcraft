@@ -8333,8 +8333,20 @@ fn a_boss_overhanging_a_frustums_rim_by_exactly_the_tolerance_joins() {
 fn a_cylinder_level_with_a_rounds_end_cuts_where_its_rim_reaches_the_rounds_seam() {
     all_fixes();
     let rounded = |k: f64| {
-        let disc = solidcore_ops::make_cylinder([0.0; 3], 60.0 * k, 14.0 * k).unwrap();
-        let cone = make_cone([0.0, 0.0, 14.0 * k], 35.0 * k, 25.0 * k, 40.0 * k).unwrap();
+        // both as SolidCraft makes them: the disc's seam aside, the cone's, and so the round's, at +x
+        let disc = rod([0.0; 3], 60.0 * k, 14.0 * k);
+        let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+            start: [a[0] * k, 0.0, a[1] * k],
+            end: [b[0] * k, 0.0, b[1] * k],
+        };
+        let section = [
+            line([0.0, 14.0], [35.0, 14.0]),
+            line([35.0, 14.0], [25.0, 54.0]),
+            line([25.0, 54.0], [0.0, 54.0]),
+            line([0.0, 54.0], [0.0, 14.0]),
+        ];
+        let cone = revolve(&section, [0.0; 3], [0.0, 0.0, -1.0], TAU, true).unwrap();
+        let (disc, cone) = (round_tripped(&disc), round_tripped(&cone));
         let part = boolean(disc, cone, BooleanOp::Union).unwrap().unwrap();
         let foot = common::edge_at(&part, [35.0 * k, 0.0, 14.0 * k]);
         blend(
@@ -8346,7 +8358,7 @@ fn a_cylinder_level_with_a_rounds_end_cuts_where_its_rim_reaches_the_rounds_seam
             Corners::Filled,
         )
         .unwrap();
-        part
+        round_tripped(&part)
     };
     for (k, way, rows) in [
         (
@@ -8363,7 +8375,7 @@ fn a_cylinder_level_with_a_rounds_end_cuts_where_its_rim_reaches_the_rounds_seam
             let at = [x * k * way[0], x * k * way[1], -k];
             let part = rounded(k);
             let whole = volume(&part);
-            let tool = solidcore_ops::make_cylinder(at, 5.0 * k, 15.0 * k).unwrap();
+            let tool = round_tripped(&rod(at, 5.0 * k, 15.0 * k));
             let cut = boolean(part, tool, BooleanOp::Subtract)
                 .unwrap_or_else(|e| panic!("{k} {way:?} {x}: {e:?}"))
                 .unwrap();
