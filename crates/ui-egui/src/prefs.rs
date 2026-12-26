@@ -3150,6 +3150,12 @@ pub(crate) fn show_measure_secondary(app: &SolveApp, v: f64, power: i32) -> Stri
     format!("{value:.precision$} {suffix}{sup}")
 }
 
+/// [`show_measure`] in its two parts: the design's unit, and with `dual` the bracketed second
+/// unit, which Measure's item lines and the quick measurement draw weaker than the first (#23600).
+pub(crate) fn show_measure_parts(app: &SolveApp, v: f64, power: i32, dual: bool) -> (String, Option<String>) {
+    (show_mm(app, v, power), dual.then(|| format!("[{}]", show_measure_secondary(app, v, power))))
+}
+
 /// Measure's optional second unit. Metric designs add inches; inch/foot designs add mm.
 /// Conversion uses the original value, including the appropriate power for area and volume.
 pub(crate) fn show_measure(app: &SolveApp, v: f64, power: i32, dual: bool) -> String {

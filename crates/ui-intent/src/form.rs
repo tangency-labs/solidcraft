@@ -682,9 +682,16 @@ pub enum Content<'a> {
 #[derive(Clone, Debug)]
 pub enum Report {
     Line(String, String),
+    /// A line in runs: each in the report ink, or (`true`) in the weaker hint ink.
+    Parts(String, Vec<(String, bool)>),
     Error(String),
     Note(String, String),
-    Section { id: String, label: String, expanded: bool, rows: Vec<Report> },
+    Section {
+        id: String,
+        label: String,
+        expanded: bool,
+        rows: Vec<Report>,
+    },
 }
 
 impl Report {

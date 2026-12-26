@@ -16,6 +16,10 @@ fn report(ui: &mut egui::Ui, line: &Report) {
         Report::Line(id, text) => {
             ui_kit::text(ui, text, ui_kit::Text::Report(id, false));
         }
+        Report::Parts(id, parts) => {
+            let parts: Vec<(&str, bool)> = parts.iter().map(|(text, weak)| (text.as_str(), *weak)).collect();
+            ui_kit::report_parts(ui, &parts, id);
+        }
         Report::Error(error) => {
             ui_kit::text(ui, error, ui_kit::Text::Error("error"));
         }

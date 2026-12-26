@@ -1264,6 +1264,22 @@ pub fn text(ui: &mut Ui, text: &str, style: Text<'_>) -> Response {
     text_impl(ui, text, style, CellTooltip::Own)
 }
 
+/// A `Text::Report(key, false)` line in runs: each in the report ink, or in the weaker hint ink
+/// when its flag is set (each second unit of a Measure item line, #23600). One wrapping label.
+pub fn report_parts(ui: &mut Ui, parts: &[(&str, bool)], key: &str) -> Response {
+    let t = Tokens::get();
+    let font = egui::FontId::proportional(t.font_label);
+    let mut job = egui::text::LayoutJob::default();
+    for (part, weak) in parts {
+        job.append(part, 0.0, egui::TextFormat::simple(font.clone(), if *weak { t.form_dim } else { t.form_ink }));
+    }
+    let response = ui.add(egui::Label::new(job).wrap());
+    let id = format!("dialog:report:{key}");
+    solidcraft_ui_registry::publish_rect(&id, response.rect);
+    solidcraft_ui_registry::publish_handle(&id, response.rect.center());
+    response
+}
+
 /// One name-cell tooltip: the action hint, with the full name only if the cell clips it.
 pub fn name_cell_with_hint(ui: &mut Ui, name: &str, strong: bool, hint: &str) -> Response {
     text_impl(ui, name, Text::NameCell(strong), CellTooltip::Hint(hint))

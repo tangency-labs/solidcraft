@@ -722,6 +722,132 @@ fn dual_measure_toggle_updates_panel_and_viewport_and_can_be_turned_off() {
     dual_measure_evidence(&mut h, "dual-measure-distance.png");
 }
 
+/// The painted lines holding `needle` in more than one colour section, each with where it is painted.
+fn two_part_lines(h: &mut Harness, needle: &str) -> Vec<(egui::Pos2, egui::text::LayoutJob)> {
+    let time = h.ctx.input(|i| i.time) + 1e-4;
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
+        time: Some(time),
+        ..Default::default()
+    };
+    let mut output = h.ctx.run_ui(raw, |ui| h.app.ui(ui));
+    output.textures_delta.clear();
+    output
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(text) if text.galley.text().contains(needle) && text.galley.job.sections.len() > 1 => {
+                Some((text.pos, (*text.galley.job).clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The colour `part` of a painted line is drawn in.
+fn colour_of(job: &egui::text::LayoutJob, part: &str) -> egui::Color32 {
+    let at = egui::epaint::text::ByteIndex(job.text.find(part).unwrap());
+    job.sections.iter().find(|s| s.byte_range.contains(&at)).unwrap().format.color
+}
+
+/// #23600: an item's own line ("Item 2  At 3.00 mm [0.1181 in], …") sets each second unit apart
+/// as the distance does, while its text stays the one line it always was.
+#[test]
+fn dual_measure_item_lines_paint_the_second_unit_weaker() {
+    let mut h = vertex_measurement([0., 0., 0.], [3., 4., 12.]);
+    h.app.preferences.length_decimals = 2;
+    h.step(&json!({"click":{"handle":"measure:dual_units"}})).unwrap();
+    h.frames(3);
+    let t = solidcraft_theme::Tokens::get();
+    let lines = two_part_lines(&mut h, "3.00 mm [0.1181 in], 4.00 mm [0.1575 in], 12.00 mm [0.4724 in]");
+    assert_eq!(lines.len(), 1, "the second item's line is painted in parts");
+    let job = &lines[0].1;
+    for primary in ["3.00 mm", "4.00 mm", "12.00 mm"] {
+        assert_eq!(colour_of(job, primary), t.form_ink, "{primary}: {:?}", job.text);
+    }
+    for secondary in ["[0.1181 in]", "[0.1575 in]", "[0.4724 in]"] {
+        assert_eq!(colour_of(job, secondary), t.form_dim, "{secondary}: {:?}", job.text);
+    }
+    assert_ne!(t.form_ink, t.form_dim);
+}
+
+/// #23600: the canvas labels set the second unit apart too: the distance and each axis
+/// offset in the label ink, their second unit in the weaker ink.
+#[test]
+fn dual_measure_canvas_labels_paint_the_second_unit_weaker() {
+    let mut h = vertex_measurement([0., 0., 0.], [3., 4., 12.]);
+    h.app.preferences.length_decimals = 2;
+    h.app.preferences.measure_axis_distances = true;
+    h.step(&json!({"click":{"handle":"measure:dual_units"}})).unwrap();
+    h.frames(3);
+    let t = solidcraft_theme::Tokens::get();
+    for (key, primary, secondary) in [("measure:label", "13.00 mm", "[0.5118 in]"), ("measure:label:z", "Z: 12.00 mm", "[0.4724 in]")] {
+        let label = crate::scenario::rect_of(key).unwrap();
+        let lines: Vec<_> = two_part_lines(&mut h, &format!("{primary} {secondary}")).into_iter().filter(|(at, _)| label.contains(*at)).collect();
+        assert_eq!(lines.len(), 1, "{key} is painted in two parts");
+        let job = &lines[0].1;
+        assert_eq!((colour_of(job, primary), colour_of(job, secondary)), (t.text, t.text_dim), "{key}: {:?}", job.text);
+        assert_ne!(t.text, t.text_dim);
+    }
+}
+
+/// #23600: the Dual units box is remembered:a new Measure, and one after a restart, opens with
+/// the choice last made, until it is unticked again.
+#[test]
+fn dual_measure_choice_is_remembered_across_restarts() {
+    let dual = |app: &crate::SolveApp| {
+        let kind = crate::dialogs::Dialog::for_command(app, "inspect.measure").unwrap().kind;
+        matches!(kind, Kind::Measure { dual_units: true, .. })
+    };
+    let mut h = vertex_measurement([0., 0., 0.], [3., 4., 12.]);
+    assert!(!h.app.preferences.measure_dual_units, "off by default");
+    h.step(&json!({"click":{"handle":"measure:dual_units"}})).unwrap();
+    h.frames(2);
+    assert!(h.app.preferences.measure_dual_units, "ticking the box sets the preference");
+    let mut restored = crate::SolveApp::new(Default::default(), Default::default());
+    restored.load_prefs(&h.app.prefs());
+    assert!(restored.preferences.measure_dual_units, "the choice survives a restart");
+    assert!(dual(&restored), "Measure opens with Dual units ticked after a restart");
+    h.step(&json!({"click":{"handle":"measure:dual_units"}})).unwrap();
+    h.frames(2);
+    assert!(!h.app.preferences.measure_dual_units);
+    restored.load_prefs(&h.app.prefs());
+    assert!(!dual(&restored), "unticked, a new Measure opens with one unit again");
+}
+
+/// #23600: Preferences > Tools > Defaults resets the Dual units choice while Measure is open: the
+/// open panel's box shows the reset, closing Measure does not write the old choice back, and the
+/// box still works afterwards.
+#[test]
+fn dual_measure_box_follows_a_reset_while_measure_is_open() {
+    let ticked = |h: &Harness| matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Measure { dual_units: true, .. });
+    let mut h = vertex_measurement([0., 0., 0.], [3., 4., 12.]);
+    h.step(&json!({"click":{"handle":"measure:dual_units"}})).unwrap();
+    h.frames(2);
+    assert!(h.app.preferences.measure_dual_units && ticked(&h));
+    h.call("ui.prefs", json!({"open":"Tools"}));
+    h.call("ui.prefs", json!({"button":"defaults"}));
+    h.frames(3);
+    assert!(!h.app.preferences.measure_dual_units, "Defaults resets the choice");
+    assert!(!ticked(&h), "the open Measure's box shows the reset");
+    h.call("ui.prefs", json!({"button":"ok"}));
+    h.frames(2);
+    assert!(!h.app.preferences.measure_dual_units && !ticked(&h));
+    h.step(&json!({"click":{"handle":"measure:dual_units"}})).unwrap();
+    h.frames(2);
+    assert!(h.app.preferences.measure_dual_units && ticked(&h), "the box still sets the preference after a reset");
+    // A change made elsewhere (a script, Cancel) reaches the open box too.
+    h.app.preferences.measure_dual_units = false;
+    h.frames(2);
+    assert!(!ticked(&h), "a change made elsewhere reaches the open box too");
+    h.call("ui.key", json!({"key":"Escape"}));
+    h.frames(2);
+    assert!(h.app.dialog.is_none(), "Measure is closed");
+    assert!(!h.app.preferences.measure_dual_units, "closing Measure does not write the old choice back");
+    let kind = crate::dialogs::Dialog::for_command(&h.app, "inspect.measure").unwrap().kind;
+    assert!(matches!(kind, Kind::Measure { dual_units: false, .. }), "a new Measure opens with one unit");
+}
+
 /// Optional full-size UI evidence from the same rendered controls exercised by the test.
 fn dual_measure_evidence(h: &mut Harness, name: &str) {
     let Ok(dir) = std::env::var("SOLIDCRAFT_DUAL_MEASURE_EVIDENCE") else { return };
@@ -984,6 +1110,19 @@ fn measure_area_option_gives_the_area_inside_an_opening() {
     }
     let place = |of: &str| text.iter().position(|s| s.starts_with(of)).unwrap();
     assert!(place("Enclosed area") < place("Item 1"), "the area comes before the edges' lengths: {text:?}");
+    // With Dual units the area and the perimeter have their second unit in its own cell, as the
+    // distance has, and each edge's length has it in the weaker ink (#23600).
+    h.step(&json!({"click":{"handle":"measure:dual_units"}})).unwrap();
+    h.frames(3);
+    let text = painted_text(&mut h);
+    let second = |h: &Harness, value: f64, power: i32| crate::prefs::show_measure_secondary(&h.app, value, power);
+    for want in ["60.00 mm²".to_owned(), second(&h, 60.0, 2), "32.00 mm".to_owned(), second(&h, 32.0, 1)] {
+        assert!(text.contains(&want), "{want}: {text:?}");
+    }
+    let length = format!("[{}]", second(&h, 10.0, 1));
+    let lines = two_part_lines(&mut h, &length);
+    let t = solidcraft_theme::Tokens::get();
+    assert!(!lines.is_empty() && lines.iter().all(|(_, job)| colour_of(job, &length) == t.form_dim), "{length}: {lines:?}");
     h.step(&json!({"click":{"handle":"measure:spacing"}})).unwrap();
     h.frames(3);
     assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Measure { spacing: true, enclosed: false, .. }));

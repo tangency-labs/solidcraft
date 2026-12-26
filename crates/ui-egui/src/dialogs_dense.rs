@@ -2769,7 +2769,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Gusset(k) => enter |= crate::dialogs_gusset::rows(app, host, k),
         Kind::FramePlate(k) => enter |= crate::dialogs_frame_plate::rows(app, host, k),
         Kind::Assembly(k) => enter |= crate::dialogs_assembly::rows(app, host, k, &mut d.inputs, &mut d.active),
-        Kind::Measure { result, show, dual_units, spacing, enclosed, labels, .. } => {
+        Kind::Measure { result, show, dual_units, dual_seen, spacing, enclosed, labels, .. } => {
             let mut quick = app.preferences.quick_measure;
             render(
                 host,
@@ -2781,7 +2781,25 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 let _ = app.run("view.quick_measure", json!({"on":quick}));
             }
             let drawn = labels.hovered_axis;
+            // Dual units is remembered between uses (#23600). The preference changed underneath the
+            // open panel (Preferences > Tools > Defaults, Cancel, a script): the box takes the new
+            // value, as the view's X/Y/Z distances follow theirs. Only a change of the stored value
+            // does this, so the panel's own choice is never undone by a value it has already seen.
+            let stored = app.preferences.measure_dual_units;
+            if stored != *dual_seen {
+                *dual_units = stored;
+                *dual_seen = stored;
+                // The view was painted with the old choice before these rows.
+                host.request_repaint();
+            }
+            let dual_was = *dual_units;
             measure_rows(app, host, result.as_ref(), show, dual_units, (spacing, enclosed), &mut labels.hovered_axis);
+            // Saved when it is changed here, not on every pass, so that an open Measure does not
+            // write its own choice back over a preference set meanwhile.
+            if *dual_units != dual_was {
+                app.preferences.measure_dual_units = *dual_units;
+                *dual_seen = *dual_units;
+            }
             // The view was painted before these rows: paint it again for the new hover.
             if labels.hovered_axis != drawn {
                 host.request_repaint();
@@ -3105,8 +3123,9 @@ fn measure_rows(
         // Each item's diameter only: a row's own figures follow.
         for (i, it) in r["items"].as_array().into_iter().flatten().enumerate() {
             let label = tr!("measure.item", number = &(i + 1).to_string());
-            let size = crate::quick_measure::item_lines_with_units(app, it, *dual).into_iter().next().unwrap_or_default();
-            let rows = [crate::tool_form::Report::line(&format!("measure_item_{i}_0"), format!("{label}  {size}"))];
+            let mut size = crate::quick_measure::item_parts_with_units(app, it, *dual).into_iter().next().unwrap_or_default();
+            size.insert(0, (format!("{label}  "), false));
+            let rows = [measure_parts_line(&format!("measure_item_{i}_0"), size)];
             render(host, [Field::content(&format!("measured_item_{i}"), crate::tool_form::Content::Report(&rows))]);
         }
         measure_spacing_rows(app, host, sp, *dual);
@@ -3118,16 +3137,14 @@ fn measure_rows(
     let mut rows = Vec::new();
     let mut measurements = Vec::new();
     for (i, item) in r["items"].as_array().into_iter().flatten().enumerate() {
-        for (k, line) in crate::quick_measure::item_lines_with_units(app, item, *dual).into_iter().enumerate() {
+        for (k, mut line) in crate::quick_measure::item_parts_with_units(app, item, *dual).into_iter().enumerate() {
             // Item descriptions include coordinate triples: keep the complete line wrapping
             // above the comparable results, without widening their value/action columns.
-            let text = if k == 0 {
+            if k == 0 {
                 let item = tr!("measure.item", number = &(i + 1).to_string());
-                format!("{item}  {line}")
-            } else {
-                line
-            };
-            measurements.push(crate::tool_form::Report::line(&format!("measure_item_{i}_{k}"), text));
+                line.insert(0, (format!("{item}  "), false));
+            }
+            measurements.push(measure_parts_line(&format!("measure_item_{i}_{k}"), line));
         }
     }
     // The area inside a loop is what was asked for: it comes before the length of every edge.
@@ -3231,6 +3248,16 @@ fn measure_rows(
         render(host, [Field::content("measured_items", crate::tool_form::Content::Report(&measurements))]);
     }
     *hovered_axis = hovered.and_then(|i| rows.get(i)).and_then(|row| offset_axis(&row.0));
+}
+
+/// A Measure item line: with Dual units its second units in the weaker ink (#23600);
+/// otherwise the plain report line it always was.
+fn measure_parts_line(id: &str, parts: Vec<(String, bool)>) -> crate::tool_form::Report {
+    if parts.iter().any(|(_, weak)| *weak) {
+        crate::tool_form::Report::Parts(id.to_owned(), parts)
+    } else {
+        crate::tool_form::Report::line(id, parts.into_iter().map(|(text, _)| text).collect::<String>())
+    }
 }
 
 /// The rows of a pair's X, Y and Z offsets, in the Measure tool and in quick measurement.
