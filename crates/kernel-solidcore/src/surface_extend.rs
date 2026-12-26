@@ -1670,12 +1670,30 @@ fn still_there(body: &Body, now: &solidcraft_smlib::Brep, order: Option<&solidcr
     let (Some(order), Some(now_order)) = (order, now_order) else { return Ok(p) };
     let Ok(history) = raw.history(std::slice::from_ref(order), &now_order) else { return Ok(p) };
     let from = EdgeOrigin::Edge { operand: 0, edge: *edge };
-    let left = history.edges.iter().position(|e| e.origins.contains(&from)).ok_or_else(|| {
-        KernelError::Invalid(format!(
-            "the edge at {p} is gone once the edges picked before it are extended: they run along it to its other end (leave it out, or extend it first)"
-        ))
-    })?;
-    edge_middle(now.record(), left)
+    if let Some(left) = history.edges.iter().position(|e| e.origins.contains(&from)) {
+        return edge_middle(now.record(), left);
+    }
+    // The pieces of a side can be joined to one edge, which comes from one of them only (#34349):
+    // the picked edge is there where the whole of it lies on one edge of `now`.
+    if let Some(middle) = on_one_edge(record_edge(&record, *edge)?, now.record(), body.size() * 1e-7 + 1e-9) {
+        return Ok(middle);
+    }
+    Err(KernelError::Invalid(format!(
+        "the edge at {p} is gone once the edges picked before it are extended: they run along it to its other end (leave it out, or extend it first)"
+    )))
+}
+
+/// The middle of `edge` where the whole of it lies on one edge of `now`, within `slack` (seen at its
+/// ends and three points between them); none where it does not.
+fn on_one_edge(edge: &brep::Edge, now: &brep::Brep, slack: f64) -> Option<Vec3> {
+    let curve = ExactCurve::read(edge.parameters()).ok()?;
+    let [start, end] = edge.interval;
+    let points = [0.5, 0.0, 0.25, 0.75, 1.0].map(|s| curve.point(start + s * (end - start)));
+    let on = |e: &brep::Edge, p: Option<Vec3>| {
+        let near = |p: Vec3| solidcore_ops::curve::closest_point_over(e.parameters(), e.interval, p.into(), slack).ok().flatten();
+        p.and_then(near).is_some_and(|c| c.distance <= slack)
+    };
+    now.edges.iter().any(|e| points.iter().all(|p| on(e, *p))).then_some(points[0]).flatten()
 }
 
 /// solidcore-ops' note on the extension of the edge picked at `at`, as the adapter says it.
@@ -6178,6 +6196,13 @@ mod tests {
         assert_eq!(grown.face_count(), 1);
         assert_eq!(grown.edge_count(), 3, "lone wall must keep its far rim whole (3 edges)");
         assert!(rel(area(&grown) - area(wall), 10.0 * PI) < 1e-3);
+
+        // Both rims at once, the far one picked on either of its two pieces, which the near rim's
+        // extension joins: each rim moves by 1, so the wall is 12 high.
+        for y in [5.0, -5.0] {
+            let both = extend_surface(wall, &[near_rim, Vec3::new(0.0, y, 10.0)], &natural(1.0)).unwrap();
+            assert!(rel(area(&both), 120.0 * PI) < 1e-9, "far rim at y = {y}: {}", area(&both));
+        }
 
         // 2. Extend on the far rim builds cleanly with one whole rim edge.
         let extended_far = extend_surface(&grown, &[far_rim], &natural(1.0)).unwrap();
