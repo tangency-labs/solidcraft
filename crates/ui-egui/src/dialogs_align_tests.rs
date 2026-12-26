@@ -1325,7 +1325,7 @@ fn bodies_align_onto_a_point_where_its_placed_part_shows_it() {
         let frame = match hit {
             Hit::SketchPoint { sketch, .. } => json!({"sketch": sketch, "point": "p"}),
             Hit::ConstructionPoint { feature, .. } => json!({"construct_point": feature.unwrap().to_string()}),
-            _ => unreachable!(),
+            other => panic!("not a point: {other:?}"),
         };
         assert_eq!(p["to_frame"], frame, "{p}");
         assert!(min.dist(at - Vec3::new(0.0, 2.0, 0.0)) < 1e-9 && max.dist(at + Vec3::new(2.0, 0.0, 2.0)) < 1e-9, "{hit:?}: {min:?} {max:?}");
@@ -1348,7 +1348,7 @@ fn bodies_align_onto_a_point_where_its_placed_part_shows_it() {
     let copy = h.app.run("occurrence.copy", json!({"occurrence": post, "translate": [40, 0, 0]})).unwrap()["occurrence"].as_u64().unwrap();
     h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [100, 0, 0], "body_name": "Block"})).unwrap();
     h.settle();
-    let Hit::SketchPoint { sketch: id, .. } = sketch else { unreachable!() };
+    let Hit::SketchPoint { sketch: id, .. } = sketch else { panic!("a sketch point") };
     let placed = Hit::PlacedSketchPoint { sketch: id, id: "p".into(), path: vec![copy], at: Vec3::ZERO };
     for (hit, at) in [(sketch, Vec3::new(3.0, 4.0, 0.0)), (construction, Vec3::new(3.0, 4.0, 5.0)), (placed, Vec3::new(43.0, 4.0, 0.0))] {
         h.app.start("solid.align");
@@ -1415,7 +1415,7 @@ fn align_starts_with_the_sketch_points_selected_before_it() {
     let (foot, [point, _]) = part_with_points(&mut h, "Foot", [4.0, 4.0, 4.0]);
     let copy = h.app.run("occurrence.copy", json!({"occurrence": foot, "translate": [40, 0, 0]})).unwrap()["occurrence"].as_u64().unwrap();
     h.settle();
-    let Hit::SketchPoint { sketch, .. } = point else { unreachable!() };
+    let Hit::SketchPoint { sketch, .. } = point else { panic!("a sketch point") };
     let placed = Hit::PlacedSketchPoint { sketch, id: "p".into(), path: vec![copy], at: Vec3::ZERO };
     for command in ["solid.align", "occurrence.align"] {
         for (from, to, moves, at) in [(&placed, &point, copy, 0.0), (&point, &placed, foot, 40.0)] {
@@ -1465,15 +1465,18 @@ fn a_subassemblys_own_point_moves_it_and_not_the_part_inside() {
     h.app.run("occurrence.move", json!({"occurrence": foot, "translate": [50, 0, 0]})).unwrap();
     assert_eq!(h.app.session.doc.first_placed_path(h.app.session.doc.occurrences.iter().find(|o| o.id == arm).unwrap().component), [unit, arm]);
     h.settle();
-    let align = |h: &mut Harness, from: &Hit| {
+    let align = |h: &mut Harness, from: &Hit, cumulative: bool| {
         h.app.session.selection.clear();
         h.app.start("occurrence.align");
         h.frames(2);
+        if cumulative {
+            align_click(h, "Cumulative snap");
+        }
         pick_hit(h, 1, from);
         pick_hit(h, 2, &target);
         let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap());
         h.app.dialog = None;
-        commands.map(|mut commands| commands.remove(0).1)
+        commands.map(|mut commands| commands.remove(0))
     };
     let at = |h: &Harness, path: &[u64]| {
         let [x, y, z, _] = h.app.session.occurrence_placement(path).unwrap().world[3];
@@ -1489,18 +1492,22 @@ fn a_subassemblys_own_point_moves_it_and_not_the_part_inside() {
         let part_alone = matches!(scope, Some("subassembly" | "joint"));
         for (hits, path) in [(&own, vec![unit]), (&inside, if part_alone { vec![unit, arm] } else { vec![unit] })] {
             for (from, end) in hits.iter().zip([Vec3::new(50.0, 0.0, 5.0), Vec3::new(50.0, 0.0, 0.0)]) {
-                let p = align(&mut h, from).unwrap();
-                assert_eq!(p["paths"], json!([path]), "{scope:?} {from:?}: {p}");
-                h.app.run("occurrence.align", p).unwrap();
-                assert!(at(&h, &[unit, arm]).dist(end) < 1e-9, "{scope:?} {from:?}: {:?}", at(&h, &[unit, arm]));
-                let stands = if path.len() == 1 { end } else { Vec3::new(0.0, 0.0, 30.0) };
-                assert!(at(&h, &[unit]).dist(stands) < 1e-9, "{scope:?} {from:?}: {:?}", at(&h, &[unit]));
-                h.app.run("edit.undo", json!({})).unwrap();
+                // Cumulative snap moves the same placement to the same place, by its matrix.
+                for (cumulative, command) in [(false, "occurrence.align"), (true, "occurrence.move")] {
+                    let (cmd, p) = align(&mut h, from, cumulative).unwrap();
+                    let moved = if cumulative { json!([p["path"]]) } else { p["paths"].clone() };
+                    assert_eq!((cmd.as_str(), moved), (command, json!([path])), "{scope:?} {from:?}: {p}");
+                    h.app.run(&cmd, p).unwrap();
+                    assert!(at(&h, &[unit, arm]).dist(end) < 1e-9, "{scope:?} {from:?} {cmd}: {:?}", at(&h, &[unit, arm]));
+                    let stands = if path.len() == 1 { end } else { Vec3::new(0.0, 0.0, 30.0) };
+                    assert!(at(&h, &[unit]).dist(stands) < 1e-9, "{scope:?} {from:?} {cmd}: {:?}", at(&h, &[unit]));
+                    h.app.run("edit.undo", json!({})).unwrap();
+                }
             }
         }
         h.app.run("component.activate", json!({"component": component, "occurrence": unit, "path": [unit]})).unwrap();
         for from in &own {
-            let p = align(&mut h, from);
+            let p = align(&mut h, from, false).map(|(_, p)| p);
             match scope {
                 None => assert_eq!(p.unwrap_err(), solidcraft_ui_text::tr_by_id("ui.align_faces_not_a_part"), "{from:?}"),
                 Some(_) => assert_eq!(p.unwrap()["paths"], json!([[unit]]), "{scope:?} {from:?}"),
