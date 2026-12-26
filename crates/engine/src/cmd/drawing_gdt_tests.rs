@@ -1407,6 +1407,24 @@ fn a_rebind_shows_a_bores_new_size_and_fit_and_what_uses_it_and_changes_nothing(
     assert_eq!(serde_json::to_string(&*s.doc).unwrap(), saved);
 }
 
+/// #36556: a datum on the size goes with it. The bore's size is datum B, and a parallelism on that size
+/// that names B names its own feature: on the new bore as on the old one.
+#[test]
+fn a_rebind_judges_a_datum_on_the_size_where_the_end_goes() {
+    let (mut s, plane) = bore_fixture();
+    let own = json!({"plane": plane, "controls": {"dimension": "k1"}, "at": [90, 30], "characteristic": "parallelism", "tolerance_mm": 0.1, "datums": [{"letters": "B"}]});
+    let frame = format!("frame/{}", run(&mut s, "annotation.frame.add", own)["id"]);
+    let checked = run(&mut s, "annotation.check", json!({}));
+    assert_eq!(checked["counts"], json!([{"kind": "self_datum", "count": 1}]), "{checked}");
+    let size = format!("dimension/{plane}/k1");
+    let was = on(&mut s, &size)[0].clone();
+    run(&mut s, "timeline.delete", json!({"feature": "Bore"}));
+    bore(&mut s, 17.5, 40, "Wider");
+    let shown = run(&mut s, "annotation.rebind", json!({"id": size, "was": was, "to": {"face": [57.5, 20, 30]}, "dry_run": true}));
+    let found: Vec<_> = shown["findings"].as_array().unwrap().iter().map(|f| (f["id"].clone(), f["kind"].clone())).collect();
+    assert_eq!(found, [(json!(frame), json!("self_datum"))], "{shown}");
+}
+
 /// #36556: a slot cuts the face a height is measured to in two. Both pieces are listed first, the slot's
 /// floor after them, and none is chosen; nor is one of two that a name finds.
 #[test]

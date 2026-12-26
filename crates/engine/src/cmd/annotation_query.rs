@@ -23,7 +23,7 @@ use solidcraft_sketch::{Constraint, ConstraintKind, DimensionTolerance};
 use super::CommandSpec;
 use super::annotation::{PlaneNow, body_maker, dimension_text, has_component, plane_now, reference_status, references};
 use super::annotation_check::{kind_of, on_plane, plane_finding};
-use super::annotation_rules::faces_between;
+use super::annotation_rules::{datums_on, faces_between};
 use crate::params::bad;
 use crate::schema::annotation::{CheckFinding, CheckKind, KindParam, ReferenceResult};
 use crate::schema::annotation_query::{
@@ -419,6 +419,14 @@ pub(super) struct Findings<'a> {
 impl<'a> Findings<'a> {
     pub fn new(s: &'a Session) -> Self {
         Findings { s, gdt: s.doc.annotations.findings(&s.doc.units), datums: BTreeMap::new(), planes: BTreeMap::new() }
+    }
+
+    /// The findings with `edited`, a changed copy of a plane of the design, in that plane's place: a datum
+    /// on it is where `edited` has it, for every tolerance that names it.
+    pub fn with(s: &'a Session, edited: &AnnotationPlane) -> Self {
+        let planes = s.doc.annotations.planes.iter().map(|plane| if plane.id == edited.id { edited } else { plane });
+        let datums = BTreeMap::from([(edited.component, datums_on(s, edited.component, planes))]);
+        Findings { datums, ..Findings::new(s) }
     }
 
     /// How `row` stands and what is wrong with it, its plane's finding first. On a plane that isn't

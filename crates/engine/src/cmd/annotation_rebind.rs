@@ -219,7 +219,7 @@ fn reading(s: &Session, host: &Host<'_>, constraint: &str) -> Option<Reading> {
 
 /// What `annotation.check` says of dimension `constraint` of `host` and of what is on it.
 fn findings_on(s: &Session, host: &Host<'_>, constraint: &str) -> Vec<FindingAfter> {
-    let mut wrong = Findings::new(s);
+    let mut wrong = Findings::with(s, host.plane);
     let on_it = host.records().filter(|record| record.constraint() == Some(constraint));
     on_it
         .flat_map(|record| {

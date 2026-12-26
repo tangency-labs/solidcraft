@@ -442,8 +442,13 @@ pub(crate) fn element(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, cont
 /// component, which `annotation.check` lists, is known for what it is and gives no direction or
 /// axis, so no tolerance fits or fails by it.
 pub(crate) fn datums_of(s: &Session, component: u64) -> Vec<Datum> {
+    datums_on(s, component, s.doc.annotations.planes.iter())
+}
+
+/// [`datums_of`] with `planes` for the annotation planes of the design.
+pub(super) fn datums_on<'a>(s: &Session, component: u64, planes: impl Iterator<Item = &'a AnnotationPlane>) -> Vec<Datum> {
     let mut out: Vec<Datum> = Vec::new();
-    for plane in s.doc.annotations.planes.iter().filter(|p| p.component == component && !p.datums.is_empty()) {
+    for plane in planes.filter(|p| p.component == component && !p.datums.is_empty()) {
         let now = plane_now(s, plane);
         for datum in &plane.datums {
             match out.iter_mut().find(|d| d.letters == datum.letters) {
