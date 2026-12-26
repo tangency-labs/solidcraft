@@ -392,3 +392,44 @@ fn a_g2_round_over_a_touching_pin_refused_by_0_69_0_builds_when_opened() {
     let round = 16_924.516_188 + pin;
     assert!((volume(&mut s) - round).abs() < 1e-4, "the rebuild: {} against {round}", volume(&mut s));
 }
+
+/// #40751: a chord or G2 foot fillet on a low step whose top edge is rounded rolls smoothly over
+/// the top round (9 faces) instead of falling back to a carried-on flat ledge (10 faces).
+/// On the issue's step (`8.874` high, `r_top = 7.621`, `chord = 9.031168`), rolling onto the top
+/// round lowers the normal separation to `62.97°`, so holding the requested chord `9.031168 mm`
+/// gives rolling radius `8.646209 mm` and closed-form volume `11278.585662 mm³`.
+#[test]
+fn chord_and_g2_foot_fillets_roll_over_a_rounded_low_step_without_a_ledge() {
+    let make_step = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 24, "height": 10, "operation": "new", "body_name": "P"}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [0, 8.108, 10], "length": 30, "width": 15.892, "height": 8.874, "operation": "join", "targets": ["P"]}),
+        );
+        run(&mut s, "solid.fillet", json!({"edges": [[3, 8.108, 18.874]], "radius": 7.621}));
+        s
+    };
+
+    // Constant-chord foot round: smooth 9-face rollover holding exact chord 9.031168 mm.
+    let mut s_chord = make_step();
+    run(&mut s_chord, "solid.fillet", json!({"edges": [[3, 8.108, 10]], "radius": 9.031_168, "type": "chord"}));
+    let m_chord = run(&mut s_chord, "inspect.measure", json!({}));
+    assert_eq!(m_chord["total"]["faces"].as_u64(), Some(9), "chord faces: {m_chord}");
+    let v_chord = m_chord["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((v_chord - 11_278.585_662).abs() < 1e-4, "chord volume {v_chord}");
+
+    // Curvature-continuous (G2) foot round: smooth 9-face rollover, no flat ledge.
+    let mut s_g2 = make_step();
+    run(&mut s_g2, "solid.fillet", json!({"edges": [[3, 8.108, 10]], "radius": 6.386, "type": "curvature"}));
+    let m_g2 = run(&mut s_g2, "inspect.measure", json!({}));
+    assert_eq!(m_g2["total"]["faces"].as_u64(), Some(9), "g2 faces: {m_g2}");
+    let v_g2 = m_g2["total"]["volume_mm3"].as_f64().unwrap();
+    assert!(v_g2 > 11_205.477_4, "g2 volume {v_g2}");
+
+    // Oversized chord that cannot fit on the top round is refused cleanly rather than inventing a
+    // carried-on ledge on the smooth-topped wall.
+    let mut s_over = make_step();
+    assert!(s_over.execute("solid.fillet", &json!({"edges": [[3, 8.108, 10]], "radius": 25.0, "type": "chord"})).is_err());
+}

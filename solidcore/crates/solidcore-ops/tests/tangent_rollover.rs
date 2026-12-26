@@ -10261,3 +10261,262 @@ mod seam_beside_a_slanted_end {
         }
     }
 }
+
+/// Exact volume of a step `[0, y0, h0]` of size `(length, width - y0, h1)` joined onto a base
+/// `[0, 0, 0]` of size `(length, width, h0)`, with its top edge rounded by `r_top` and its foot
+/// rounded smoothly onto that top round by a ball of radius `r_foot` (`r_foot > h1 - r_top`),
+/// together with `(floor_y, chord_between_rails)`.
+fn step_rollover_oracle(
+    length: f64,
+    width: f64,
+    h0: f64,
+    y0: f64,
+    h1: f64,
+    r_top: f64,
+    r_foot: f64,
+) -> (f64, f64, f64) {
+    let yc = y0 + r_top;
+    let h_flat = h1 - r_top;
+    let dz = r_foot - h_flat;
+    let dy = ((r_top + r_foot).powi(2) - dz * dz).sqrt();
+    let floor_y = yc - dy;
+    let beta = det::atan2(dy, dz);
+    let chord = 2.0 * r_foot * det::sin(0.5 * beta);
+    let a_top = h_flat * r_top * det::sin(beta)
+        + r_top * r_top * (0.5 * beta + 0.25 * det::sin(2.0 * beta));
+    let a_foot = r_foot * r_foot * (det::sin(beta) - 0.5 * beta - 0.25 * det::sin(2.0 * beta));
+    let vol = (width * h0 + (width - yc) * h1 + a_top + a_foot) * length;
+    (vol, floor_y, chord)
+}
+
+/// Rolling radius `r_foot > h1 - r_top` whose smooth rollover between the floor `z = h0` and the
+/// step's top round cylinder of radius `r_top` has exact rail-to-rail chord `target_chord`.
+fn chord_rollover_radius(h1: f64, r_top: f64, target_chord: f64) -> f64 {
+    let h_flat = h1 - r_top;
+    let chord_at = |r: f64| {
+        let dz = r - h_flat;
+        let dy = ((r_top + r).powi(2) - dz * dz).sqrt();
+        2.0 * r * det::sin(0.5 * det::atan2(dy, dz))
+    };
+    let mut lo = h_flat.max(1e-9);
+    let mut hi = target_chord.max(lo) * 2.0;
+    while chord_at(hi) < target_chord {
+        hi *= 2.0;
+    }
+    for _ in 0..80 {
+        let mid = 0.5 * (lo + hi);
+        if chord_at(mid) < target_chord {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+/// #40751: a constant-chord or curvature-continuous (G2) round at the foot of a low step whose
+/// top edge is already rounded rolls smoothly over the smooth seam onto the top round (9 faces,
+/// no flat ledge), rather than failing on the narrow flat wall and falling back to a carried-on
+/// ledge.
+///
+/// For a constant-chord round of width `c`, once the fillet rolls off the vertical wall onto the
+/// top round cylinder of radius `r_top`, the floor and cylinder normals meet at `beta < pi/2`, so
+/// keeping exact chord `|p0 - p1| = c` requires the larger rolling radius `r_eff` satisfying
+/// `2 r_eff sin(beta/2) = c`. For the issue's step (`8.874` high, `r_top = 7.621`, `c = 9.031168`):
+/// `beta = 62.97°`, `r_eff = 8.646209 mm`, exact volume `11278.585662 mm³`, 9 faces.
+/// A G2 round shares the constant-radius rails of `r = 6.386 mm` (`floor_y = 2.696 mm`) with 9
+/// faces and no flat ledge.
+#[test]
+fn chord_and_g2_foot_rounds_roll_over_low_step_top_round_without_a_ledge() {
+    fixes();
+    let make_step = |length: f64, width: f64, h0: f64, y0: f64, h1: f64, r_top: f64| {
+        let base = make_box([0.0, 0.0, 0.0], [length, width, h0]).unwrap();
+        let top = make_box([0.0, y0, h0], [length, width - y0, h1]).unwrap();
+        let b = boolean(base, top, BooleanOp::Union).unwrap().unwrap();
+        let top_e = edge_at(&b, [length * 0.1, y0, h0 + h1]);
+        blend(&b, Blend::Round, &[top_e], &[r_top], &[], Corners::Filled).unwrap();
+        b
+    };
+
+    // Issue #40751 and both user-reported steps in its comments.
+    let cases = [
+        (
+            "issue_40751",
+            30.0,
+            24.0,
+            10.0,
+            8.108,
+            8.874,
+            7.621,
+            6.386,
+            9.031_168,
+        ),
+        (
+            "comment_8mm",
+            40.0,
+            30.0,
+            10.0,
+            10.0,
+            8.0,
+            6.0,
+            5.0,
+            5.0 * 2.0_f64.sqrt(),
+        ),
+        (
+            "comment_10mm",
+            40.0,
+            30.0,
+            10.0,
+            9.0,
+            10.0,
+            7.0,
+            6.0,
+            6.0 * 2.0_f64.sqrt(),
+        ),
+    ];
+    for (name, length, width, h0, y0, h1, r_top, r_foot, chord) in cases {
+        // 1. Constant-chord foot round: smooth 9-face rollover holding exact chord width `chord`.
+        let b = make_step(length, width, h0, y0, h1, r_top);
+        let foot = edge_at(&b, [length * 0.1, y0, h0]);
+        blend(&b, Blend::Chord, &[foot], &[chord], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{name} chord: {e:?}"));
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "{name} chord invalid"
+        );
+        assert_eq!(b.counts().unwrap()[0], 9, "{name} chord face count");
+        let r_eff = chord_rollover_radius(h1, r_top, chord);
+        let (want_vol, want_floor_y, check_chord) =
+            step_rollover_oracle(length, width, h0, y0, h1, r_top, r_eff);
+        assert!((check_chord - chord).abs() < 1e-9);
+        let got_vol = b.volume(1e-9).unwrap();
+        assert!(
+            (got_vol - want_vol).abs() < 1e-4,
+            "{name} chord vol {got_vol} != closed-form {want_vol}"
+        );
+        // Verify the built foot-round face actually spans the requested chord between its rails.
+        let (k, brep) = common::kernel_copy(&b);
+        let mut chord_face_ok = false;
+        for &f in brep.face_list() {
+            let bb = solidcore::query::api_queries::face_bounding_box(&k, &brep, f, true).unwrap();
+            if (bb.min().y - want_floor_y).abs() < 1e-3 && (bb.min().z - h0).abs() < 1e-3 {
+                let dy = bb.max().y - bb.min().y;
+                let dz = bb.max().z - bb.min().z;
+                let measured_chord = (dy * dy + dz * dz).sqrt();
+                assert!(
+                    (measured_chord - chord).abs() < 1e-4,
+                    "{name} measured chord {measured_chord} != {chord}"
+                );
+                chord_face_ok = true;
+            }
+        }
+        assert!(chord_face_ok, "{name} missing rolled chord face");
+
+        // 2. G2 curvature-continuous foot round: smooth 9-face rollover sharing constant-radius rails.
+        let b_g2 = make_step(length, width, h0, y0, h1, r_top);
+        let foot_g2 = edge_at(&b_g2, [length * 0.1, y0, h0]);
+        blend(
+            &b_g2,
+            Blend::Curvature,
+            &[foot_g2],
+            &[r_foot],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("{name} g2: {e:?}"));
+        assert!(
+            b_g2.check(CheckLevel::All).unwrap().is_valid(),
+            "{name} g2 invalid"
+        );
+        assert_eq!(b_g2.counts().unwrap()[0], 9, "{name} g2 face count");
+        let (round_vol, round_floor_y, _) =
+            step_rollover_oracle(length, width, h0, y0, h1, r_top, r_foot);
+        let g2_vol = b_g2.volume(1e-9).unwrap();
+        assert!(
+            g2_vol > round_vol,
+            "{name} g2 vol {g2_vol} should exceed circular rollover {round_vol}"
+        );
+        let (k_g2, brep_g2) = common::kernel_copy(&b_g2);
+        let has_g2_rails = brep_g2.face_list().iter().any(|&f| {
+            let bb =
+                solidcore::query::api_queries::face_bounding_box(&k_g2, &brep_g2, f, true).unwrap();
+            (bb.min().y - round_floor_y).abs() < 1e-3 && (bb.min().z - h0).abs() < 1e-3
+        });
+        assert!(has_g2_rails, "{name} g2 missing expected rolled floor rail");
+    }
+
+    // Sweep 20 varied low steps: every smooth rollover builds with 9 faces (never a 10-face ledge)
+    // and matches the closed-form chord volume.
+    for i in 0..20_u32 {
+        let f = f64::from(i);
+        let h1 = 5.0 + 0.35 * f;
+        let flat = 0.4 + 0.08 * f64::from(i % 7);
+        let r_top = h1 - flat;
+        let y0 = 9.0 + 0.25 * f64::from(i % 5);
+        let r_nom = flat + 0.6 + 0.15 * f64::from(i % 6);
+        let chord = r_nom * 2.0_f64.sqrt();
+        let r_eff = chord_rollover_radius(h1, r_top, chord);
+        let (want_vol, floor_y, _) = step_rollover_oracle(30.0, 28.0, 10.0, y0, h1, r_top, r_eff);
+        if floor_y <= 0.5 {
+            continue;
+        }
+        let b = make_step(30.0, 28.0, 10.0, y0, h1, r_top);
+        let foot = edge_at(&b, [3.0, y0, 10.0]);
+        blend(&b, Blend::Chord, &[foot], &[chord], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("sweep {i} chord: {e:?}"));
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "sweep {i} chord"
+        );
+        assert_eq!(b.counts().unwrap()[0], 9, "sweep {i} chord faces");
+        let got_vol = b.volume(1e-9).unwrap();
+        assert!(
+            (got_vol - want_vol).abs() < 1e-4,
+            "sweep {i} chord vol {got_vol} != {want_vol}"
+        );
+
+        let b_g2 = make_step(30.0, 28.0, 10.0, y0, h1, r_top);
+        let foot_g2 = edge_at(&b_g2, [3.0, y0, 10.0]);
+        blend(
+            &b_g2,
+            Blend::Curvature,
+            &[foot_g2],
+            &[r_nom],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("sweep {i} g2: {e:?}"));
+        assert!(
+            b_g2.check(CheckLevel::All).unwrap().is_valid(),
+            "sweep {i} g2"
+        );
+        assert_eq!(b_g2.counts().unwrap()[0], 9, "sweep {i} g2 faces");
+    }
+
+    // Oversized chord on #40751's step: c = 11.0 would fit on the unrolled vertical wall carried
+    // up (r_0 = 7.7782 < 8.108), but once rolled onto the top round it requires floor_y = -0.3497
+    // (past y = 0). Refused cleanly by blend, and carried_faces does not offer the smooth-topped
+    // wall.
+    let b_over = make_step(30.0, 24.0, 10.0, 8.108, 8.874, 7.621);
+    let foot_over = edge_at(&b_over, [3.0, 8.108, 10.0]);
+    assert!(
+        blend(
+            &b_over,
+            Blend::Chord,
+            &[foot_over],
+            &[11.0],
+            &[],
+            Corners::Filled
+        )
+        .is_err(),
+        "oversized chord must be refused"
+    );
+    let carried = solidcore_ops::carried_faces(&b_over, foot_over, 11.0).unwrap();
+    // Only the sharp-edged floor face (normal +z) may be carried on, never the smooth-topped wall.
+    assert!(
+        carried
+            .iter()
+            .all(|c| (c.along[0] * c.across[1] - c.along[1] * c.across[0]).abs() > 0.9),
+        "smooth-topped wall must not be offered as a carried face: {carried:?}"
+    );
+}
