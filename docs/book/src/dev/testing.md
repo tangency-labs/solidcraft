@@ -214,3 +214,36 @@ To run exactly what a pull request runs: `cargo nextest run --cargo-profile ci -
 join the list (the `default-filter` in `.config/nextest.toml`) if it guards robustness rather
 than everyday behaviour; a geometry test that takes over about 45 s can join the nightly list
 (both profiles' filters).
+
+## Diagnose photon failures on software Vulkan
+
+If a photon test reports zero or low power on software Vulkan, record the Mesa
+version and selected adapter before changing the shader or the test. Two Mesa
+releases can both report `llvmpipe` with the same LLVM version but produce
+different results.
+
+At SolidCraft commit `21d72477466f`, these four tests failed on Debian 12 with
+Mesa 22.3.6. The same test executable passed all four with Mesa 25.0.7.
+Both runs used CPU Vulkan and LLVM 15.0.6. No test was skipped.
+In the first test, Mesa 22.3.6 returned zero RGB power for a disk integral
+of about 0.31831.
+
+- `path::tests::delta_source_photon_power_matches_directional_and_point_disk_integrals`
+- `path::tests::guided_photons_preserve_parallel_point_spot_and_area_power_at_a_translated_aperture`
+- `path::tests::photon_subsurface_flight_precedes_a_closer_analytic_emitter`
+- `path::tests::rough_volume_photon_kernels_and_hg_delta_connection_match_independent_measures`
+
+Build the test executable once with
+`cargo test --locked --profile ci -p solidcraft-gpu --lib --no-run`.
+For each runtime, use its matching Vulkan driver manifest and a separate shader
+cache. Run each exact test name with the same executable:
+
+```sh
+SOLIDCRAFT_GPU=software SOLIDCRAFT_REQUIRE_GPU=1 \
+  VK_DRIVER_FILES="$vulkan_manifest" MESA_SHADER_CACHE_DIR="$shader_cache" \
+  "$test_binary" --exact "$test_name" --nocapture --test-threads=1
+```
+
+Check the adapter printed by the test and compare the four results. This is
+a runtime comparison, not a minimum supported Mesa version. A green general
+CI run does not cover it if the separate GPU path jobs were skipped.
