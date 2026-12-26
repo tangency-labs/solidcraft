@@ -1081,8 +1081,9 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
 
 /// The openings over `mouth`, a hole whose mouth what stands beside it covers in part: the holes
 /// just `below` the face in it, which the foot has no part of. `None` unless they are open all the way
-/// up, square to the face, that is where the walls at the mouth are, and where these holes and what
-/// stands just `above` the face in the mouth make up all of it.
+/// up, square to the face, that is where the walls at the mouth are, the foot's too (the section below
+/// a foot that tapers is wider than the foot), and where these holes and what stands just `above` the
+/// face in the mouth make up all of it.
 fn open_beside_a_foot(
     k: &Kernel,
     b: &Brep,
@@ -1092,7 +1093,7 @@ fn open_beside_a_foot(
     tol: f64,
 ) -> Result<Option<Vec<Region2>>> {
     let up = mouth.piece.along.cross(mouth.piece.across);
-    for &(e, _) in &mouth.falls {
+    for &(e, _) in &mouth.rim {
         for wall in edge::faces(b, e, None)? {
             let square = wall == mouth.piece.face
                 || match wall_support(k, b, wall)? {
