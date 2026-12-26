@@ -7596,3 +7596,208 @@ fn joint_tool_keeps_angle_unfocused_and_allows_visibility_shortcut_on_selected_b
     assert!(h.app.session.occurrence_hidden(&[occ_a]), "V must hide A:1 after selecting it in Browser with both components picked");
     assert_eq!(angle_text(&h), "0 deg", "Angle must stay 0 deg when toggling visibility for Alignments");
 }
+
+/// Two parts for an Untrim: sheet A in part PA (z = 0) and sheet B in part PB (z = 30), each a
+/// 20 × 20 square at x 0…20 with a Ø10 hole round (10, 10), PB then moved 100 along x.
+fn untrim_parts(active: &str) -> Session {
+    let mut s = solidcraft_engine_app::session();
+    for (part, name, z) in [("PA", "A", 0), ("PB", "B", 30)] {
+        for (command, params) in [
+            ("component.activate", json!({"component": "root"})),
+            ("component.create", json!({"name": part, "grounded": false})),
+            ("sketch.create", json!({"plane": "XY", "offset": z, "name": format!("S{name}")})),
+            ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]})),
+            ("sketch.finish", json!({})),
+            ("surface.patch", json!({"sketch": format!("S{name}"), "body_name": name})),
+            ("sketch.create", json!({"plane": "XY", "offset": z, "name": format!("H{name}")})),
+            ("sketch.circle.center", json!({"center": [10, 10], "diameter": 10})),
+            ("sketch.finish", json!({})),
+            ("surface.trim", json!({"body": name, "curves": {"sketch": format!("H{name}")}, "keep": [2, 2, z]})),
+        ] {
+            s.execute(command, &params).unwrap();
+        }
+    }
+    untrim_move(&mut s, "PB", json!([100, 0, 0]), true);
+    s.execute("component.activate", &json!({"component": active})).unwrap();
+    s
+}
+
+/// `part` moved by `by` in the world; not `captured`: left as an uncaptured move.
+fn untrim_move(s: &mut Session, part: &str, by: serde_json::Value, captured: bool) {
+    s.execute("occurrence.move", &json!({"occurrence": format!("{part}:1"), "space": "world", "translate": by, "capture": captured})).unwrap();
+}
+
+/// Every body where it is shown: its name, box corners and area, to 1e-5.
+fn untrim_shown(s: &Session) -> Vec<(String, [i64; 7])> {
+    let st = s.world_state().unwrap();
+    let measured = |b: &solidcraft_engine::doc::ModelBody| {
+        let m = solidcraft_engine::kernel::measure(&b.body).unwrap();
+        let (low, high) = (m.bbox.min, m.bbox.max);
+        [low.x, low.y, low.z, high.x, high.y, high.z, m.area].map(|v| (v * 1e5).round() as i64)
+    };
+    st.bodies.iter().map(|b| (b.name.clone(), measured(b))).collect()
+}
+
+/// The faces the Untrim `id` saves: body, point (to 1e-6) and whether it is picked where shown.
+fn untrim_saved(s: &Session, id: u64) -> Vec<(String, [i64; 3], bool)> {
+    let faces = s.doc.feature(id).unwrap().kind.untrim_faces();
+    let point = |p: Vec3| [p.x, p.y, p.z].map(|v| (v * 1e6).round() as i64);
+    faces.iter().map(|f| (f.body.to_string(), point(f.point.0), f.shown_pick)).collect()
+}
+
+/// Edit Feature on the Untrim `id`, its dialog changed by `change`, and OK. What the Face box held.
+fn untrim_edited(s: Session, id: u64, change: impl Fn(&mut Dialog)) -> (Session, Vec<Sel>) {
+    let mut app = SolveApp::new(s, Services::default());
+    let (end, at) = (app.session.doc.features.len(), app.session.doc.feature_index(id).unwrap());
+    app.session.execute("timeline.roll_to", &json!({"position": at})).unwrap();
+    let mut d = crate::dialogs::for_feature(&app, id, Some(at)).unwrap();
+    let faces = d.inputs[0].items.clone();
+    change(&mut d);
+    let commands = apply_commands(&app, &d).unwrap();
+    app.session.execute("timeline.roll_to", &json!({"position": end})).unwrap();
+    for (command, params) in &commands {
+        app.session.execute(command, params).unwrap_or_else(|e| panic!("{command} {params}: {e}"));
+    }
+    (std::mem::take(&mut app.session), faces)
+}
+
+/// Edit Feature on an Untrim whose parts were moved since it was made, and OK with nothing
+/// changed, leaves everything where it is and the feature as it was saved: each face keeps its
+/// point and the frame it was picked in. For one face (every hole, or its hole picked) and for
+/// both, in either pick order; copied and in place; made in the root, in PB and in PA; the moves
+/// captured or not. The Face box holds each face where its body is shown: 2 or 4 from the side it
+/// was picked at. From the root, A is picked where it is modelled and PA then moves by 100: its
+/// copy stays at x 0…20 and stays there after the edit. Before, OK sent the point where A is now,
+/// taken as a new pick, and the copy moved to x 100…120.
+#[test]
+fn an_unchanged_edit_of_an_untrim_of_moved_parts_changes_nothing() {
+    let a = json!({"body": "A", "point": [4, 2, 0]});
+    let b = json!({"body": "B", "point": [104, 2, 30]});
+    let picks = [vec![&a], vec![&b], vec![&a, &b], vec![&b, &a]];
+    // (made in; how far PA and PB move along x afterwards: a face picked where it is shown must
+    // still be under its pick)
+    for (active, pa, pb) in [("root", 100, 1), ("PB", 3, 1), ("PA", 1, 3)] {
+        for faces in &picks {
+            for (in_place, hole, captured) in
+                [(false, false, true), (false, false, false), (true, false, true), (true, false, false), (false, true, true), (true, true, true)]
+            {
+                if hole && faces.len() > 1 {
+                    continue;
+                }
+                let case = format!("{active} {faces:?} in place {in_place} hole {hole} captured {captured}");
+                let mut s = untrim_parts(active);
+                let mut p = json!({"faces": faces, "in_place": in_place});
+                if hole {
+                    let on_a = faces[0]["body"] == "A";
+                    p["holes"] = if on_a { json!([[15, 10, 0]]) } else { json!([[115, 10, 30]]) };
+                }
+                let id = s.execute("surface.untrim", &p).unwrap_or_else(|e| panic!("{case}: {e}"))["feature"].as_u64().unwrap();
+                untrim_move(&mut s, "PA", json!([pa, 0, 0]), captured);
+                untrim_move(&mut s, "PB", json!([pb, 0, 0]), captured);
+                let (shown, saved) = (untrim_shown(&s), untrim_saved(&s, id));
+                let kind = s.doc.feature(id).unwrap().kind.clone();
+                let (s, held) = untrim_edited(s, id, |d| assert_eq!(d.inputs[1].items.len(), usize::from(hole), "{case}"));
+                assert_eq!(held.len(), faces.len(), "{case}: {held:?}");
+                for (sel, face) in held.iter().zip(faces) {
+                    let Sel::Face { body, point, .. } = sel else { panic!("{case}: {sel:?}") };
+                    assert_eq!(json!(body), face["body"], "{case}");
+                    let from = if body == "A" { f64::from(pa) } else { 100.0 + f64::from(pb) };
+                    assert!((0.0..=5.0).contains(&(point.x - from)), "{case}: {point:?} is not on {body} where it is shown");
+                }
+                assert_eq!(untrim_shown(&s), shown, "{case}");
+                assert_eq!(untrim_saved(&s, id), saved, "{case}");
+                assert_eq!(serde_json::to_value(&s.doc.feature(id).unwrap().kind).unwrap(), serde_json::to_value(&kind).unwrap(), "{case}");
+            }
+        }
+    }
+}
+
+/// An edit of an Untrim made in a part that is turned: the points go out of its frame and back
+/// with rounding, and each face still keeps the frame it was picked in. PA, turned 30° about z,
+/// takes its own A and B, 100 away and picked where it is shown; then PB moves by 1.
+#[test]
+fn an_unchanged_edit_of_an_untrim_in_a_turned_part_keeps_its_picks() {
+    let mut s = untrim_parts("root");
+    s.execute("occurrence.move", &json!({"occurrence": "PA:1", "space": "world", "axis": [0, 0, 1], "angle": 30})).unwrap();
+    s.execute("component.activate", &json!({"component": "PA"})).unwrap();
+    // (4, 4) on A, turned by 30°
+    let (sin, cos) = (0.5, 3f64.sqrt() / 2.0);
+    let on_a = [4.0 * cos - 4.0 * sin, 4.0 * sin + 4.0 * cos, 0.0];
+    let faces = json!([{"body": "A", "point": on_a}, {"body": "B", "point": [104, 2, 30]}]);
+    let id = s.execute("surface.untrim", &json!({"faces": faces})).unwrap()["feature"].as_u64().unwrap();
+    untrim_move(&mut s, "PB", json!([1, 0, 0]), true);
+    let (shown, saved) = (untrim_shown(&s), untrim_saved(&s, id));
+    assert_eq!(saved.iter().map(|f| f.2).collect::<Vec<_>>(), [false, true]);
+    let (s, held) = untrim_edited(s, id, |_| {});
+    assert_eq!(held.len(), 2);
+    assert_eq!(untrim_shown(&s), shown);
+    assert_eq!(untrim_saved(&s, id), saved);
+}
+
+/// What an edit does change is picked where it is shown, and only that. A untrimmed alone from the
+/// root, PA then moved by 100: with a face of B added, A's copy stays at x 0…20 and B's is made at
+/// 100…120. Untrimmed in place and turned into a copy by the edit, A is copied where it is shown,
+/// at 100…120; a copy turned into an untrim in place makes A itself whole (400), where it is.
+#[test]
+fn an_edit_of_an_untrim_of_a_moved_part_changes_what_it_changes_only() {
+    use crate::dialogs_surface::Surf;
+    let make = |in_place: bool| {
+        let mut s = untrim_parts("root");
+        let p = json!({"face": {"body": "A", "point": [4, 2, 0]}, "in_place": in_place});
+        let id = s.execute("surface.untrim", &p).unwrap()["feature"].as_u64().unwrap();
+        untrim_move(&mut s, "PA", json!([100, 0, 0]), true);
+        (s, id)
+    };
+    // Where the whole squares start along x, with their heights.
+    let whole = |s: &Session| -> Vec<(i64, i64)> {
+        untrim_shown(s).into_iter().filter(|(_, m)| m[6] == 400 * 100_000).map(|(_, m)| (m[0] / 100_000, m[2] / 100_000)).collect()
+    };
+    let turn = |on: bool| {
+        move |d: &mut Dialog| {
+            if let Kind::Surface(Surf::Untrim { in_place, .. }) = &mut d.kind {
+                *in_place = on;
+            }
+        }
+    };
+    let (s, id) = make(false);
+    assert_eq!(whole(&s), [(0, 0)]);
+    let (s, _) = untrim_edited(s, id, |d| {
+        d.inputs[0].items.push(Sel::Face { body: "B".into(), index: 0, point: Vec3::new(104.0, 2.0, 30.0) });
+    });
+    assert_eq!(whole(&s), [(0, 0), (100, 30)], "a face of B added");
+    let (s, id) = make(true);
+    assert_eq!(whole(&s), [(100, 0)]);
+    let (s, _) = untrim_edited(s, id, turn(false));
+    assert_eq!(whole(&s), [(100, 0)], "a copy where A is shown");
+    assert_eq!(s.world_state().unwrap().bodies.len(), 3, "A, B and the copy");
+    let (s, id) = make(false);
+    let (s, _) = untrim_edited(s, id, turn(true));
+    assert_eq!(whole(&s), [(100, 0)], "A itself");
+    assert_eq!(s.world_state().unwrap().bodies.len(), 2);
+}
+
+/// A face an earlier edit moved off its saved point is still the face of an unchanged edit: the top
+/// of a 40 × 20 plate, copied out at z = 10; the plate made 20 high takes the copy to z = 20, with
+/// the part it is in moved by 100 as well, and the edit leaves it there, its point now on the face.
+#[test]
+fn an_unchanged_edit_of_an_untrim_follows_a_face_an_earlier_edit_moved() {
+    for (moved, in_part) in [(false, false), (true, true), (true, false)] {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap();
+        s.execute("solid.box", &json!({"length": 40, "width": 20, "height": 10, "body_name": "Plate", "name": "Plate"})).unwrap();
+        s.execute("component.activate", &json!({"component": if in_part { "Part" } else { "root" }})).unwrap();
+        let made = s.execute("surface.untrim", &json!({"face": {"body": "Plate", "point": [5, 5, 10]}, "outer": true, "body_name": "Top"}));
+        let id = made.unwrap()["feature"].as_u64().unwrap();
+        s.execute("timeline.edit", &json!({"feature": "Plate", "set": {"height": "20"}})).unwrap();
+        if moved {
+            untrim_move(&mut s, "Part", json!([100, 0, 0]), true);
+        }
+        let shown = untrim_shown(&s);
+        let top = shown.iter().find(|(name, _)| name == "Top").unwrap().1;
+        assert_eq!((top[2], top[5], top[6]), (2_000_000, 2_000_000, 80_000_000), "{shown:?}");
+        let (s, held) = untrim_edited(s, id, |_| {});
+        assert!(matches!(held.as_slice(), [Sel::Face { point, .. }] if (point.z - 20.0).abs() < 1e-6), "{held:?}");
+        assert_eq!(untrim_shown(&s), shown, "moved {moved}, made in the part {in_part}");
+        assert_eq!(untrim_saved(&s, id), [("Plate".to_string(), [5_000_000, 5_000_000, 20_000_000], false)]);
+    }
+}

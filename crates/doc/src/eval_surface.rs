@@ -1825,16 +1825,24 @@ fn untrim_faces(doc: &Document, st: &mut ModelState, f: &Feature, picks: &[Untri
     {
         let modelled: &ModelState = st;
         let shown = if copied.iter().any(|pick| pick.shown_pick) { Some(crate::eval::state_in_frame(doc, modelled, f.component)?) } else { None };
-        let mut seen: Vec<(&str, usize)> = Vec::new();
+        // The faces copied so far, as the bodies are modelled: a body may number its faces otherwise
+        // where it is shown (the kernel makes some anew to move them), so two picks of one body in
+        // different frames are told apart on the modelled one, each point taken back to it.
+        let mut seen: Vec<(&str, Option<usize>)> = Vec::new();
         for &pick in &copied {
             let from = shown.as_deref().filter(|_| pick.shown_pick).unwrap_or(modelled);
             let mb = from.body(&pick.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", pick.body)))?;
             let fi = find(mb, pick).map_err(|e| named(pick, e))?;
-            if seen.contains(&(pick.body.as_ref(), fi)) {
+            let on_model = match modelled.body(&pick.body).filter(|_| pick.shown_pick) {
+                Some(own) => crate::mat_inverse(&crate::eval::shown_in_frame(doc, f.component, own)?)
+                    .and_then(|back| crate::appearance::face_index_at(own, crate::apply_point(&back, pick.point.0))),
+                None => Some(fi),
+            };
+            if on_model.is_some() && seen.contains(&(pick.body.as_ref(), on_model)) {
                 again.push(pick);
                 continue;
             }
-            seen.push((pick.body.as_ref(), fi));
+            seen.push((pick.body.as_ref(), on_model));
             let copy = one(mb, fi, pick, false).map_err(|e| named(pick, e))?;
             made.push(mb.traced().then(copy));
         }

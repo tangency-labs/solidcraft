@@ -845,7 +845,9 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
 /// its source is placed apart from the component the feature is made in (without a body named,
 /// any body). An edit that keeps the body and picks keeps what the feature had, so one saved with
 /// picks where the sheet is modelled stays so. Each face of an Untrim (#34052) has its own, for its
-/// own body, and keeps it when an edit keeps that pick.
+/// own body, and keeps it when an edit keeps that pick: gives the point it was saved with, as the
+/// command takes it, on the same body. Such a pick stands for the face it picks now, where an edit
+/// before the feature has moved that face off the point.
 fn pick_frame(s: &Session, mut kind: FeatureKind) -> FeatureKind {
     use FeatureKind::{Patch, SurfaceOffset, SurfaceRuled, SurfaceUntrim};
     let old = s.redefining.and_then(|id| s.doc.feature(id)).map(|f| &f.kind);
@@ -860,14 +862,31 @@ fn pick_frame(s: &Session, mut kind: FeatureKind) -> FeatureKind {
             None => frames.iter().any(|(_, _, m)| moved(m)),
         }
     };
-    if let SurfaceUntrim { face, additional_faces, shown_pick, .. } = &mut kind {
-        let had = old.map(FeatureKind::untrim_faces).unwrap_or_default();
-        let shown = |body: &BodyName, point: &Position| {
-            had.iter().find(|had| had.body == *body && had.point == *point).map_or_else(|| apart(Some(body.as_ref())), |had| had.shown_pick)
+    if let SurfaceUntrim { face, additional_faces, in_place, shown_pick, .. } = &mut kind {
+        let st = s.model.state();
+        let had = s.redefining.and_then(|id| s.doc.feature(id)).map(|f| solidcraft_doc::untrim_faces_now(&s.doc, &st, f)).unwrap_or_default();
+        // A face untrimmed where it is has its point on the body, a copied one in the feature's
+        // component: the same numbers don't mean the same pick.
+        let in_place_changes = *in_place != matches!(old, Some(SurfaceUntrim { in_place: true, .. }));
+        let same_way = |body: &str| !in_place_changes || st.body(body).is_none_or(|b| !b.body.is_surface());
+        // The points are still in the world; a saved one is in the feature's component.
+        let active = super::component::moves_into_active_frame(s).then(|| s.active_component_frame());
+        let active = active.and_then(|m| Some((m, solidcraft_doc::mat_inverse(&m)?)));
+        let shown = |body: &BodyName, point: &mut Position| {
+            let own = active.map_or(point.0, |(_, back)| solidcraft_doc::apply_point(&back, point.0));
+            // (to rounding: the point went out of the component's frame and back)
+            let kept = |(face, _): &&(UntrimFace, cad_values::Vec3)| {
+                face.body == *body && face.point.0.dist(own) <= 1e-9 * (1.0 + face.point.0.len()) && same_way(body)
+            };
+            let Some((face, now)) = had.iter().find(kept) else { return apart(Some(body.as_ref())) };
+            if *now != face.point.0 {
+                point.0 = active.map_or(*now, |(m, _)| solidcraft_doc::apply_point(&m, *now));
+            }
+            face.shown_pick
         };
-        *shown_pick = shown(&face.body, &face.point);
+        *shown_pick = shown(&face.body, &mut face.point);
         for face in additional_faces {
-            face.shown_pick = shown(&face.body, &face.point);
+            face.shown_pick = shown(&face.body, &mut face.point);
         }
         return kind;
     }
