@@ -3466,6 +3466,34 @@ fn perpendicular_3d_line_to_origin_plane_construction_plane_and_planar_face() {
 }
 
 #[test]
+fn equal_3d_follows_a_2d_circle_and_a_model_edge() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 20, "width": 20, "height": 35}));
+    sketch_3d_on_xy(&mut s);
+    let c2 = run(&mut s, "sketch.circle.center", json!({"center": [30, 0], "radius": 8}))["curves"][0].as_str().unwrap().to_string();
+    let arc = run(&mut s, "sketch.arc3d", json!({"start": [0, 0, 0], "through": [10, 10, 3], "end": [20, 0, 6]}))["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(&mut s, "sketch.constraint.equal", json!({"a": arc, "b": c2}));
+    let measured = |s: &mut Session, id: &str| run(s, "sketch.dimension", json!({"entities": [id], "driven": true}))["measured"].as_f64().unwrap();
+    assert!((measured(&mut s, &arc) - 8.0).abs() < 1e-6);
+    let line = run(&mut s, "sketch.line3d", json!({"points": [[0, 30, 0], [5, 40, 9]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.equal", json!({"a": line, "b": {"edge": [100, 0, 17]}}));
+    assert!((measured(&mut s, &line) - 35.0).abs() < 1e-6);
+    // Deleting the 2D circle takes the Equal held to it along, and nothing else.
+    let sketch = s.active_sketch.unwrap();
+    let equals = |s: &Session| {
+        let all = &s.doc.sketch(sketch).unwrap().wire_constraints;
+        all.iter().filter(|c| matches!(c.kind, solidcraft_sketch::WireConstraintKind::Equal { .. })).count()
+    };
+    assert_eq!(equals(&s), 2);
+    run(&mut s, "sketch.delete", json!({"entities": [c2]}));
+    assert_eq!(equals(&s), 1);
+    s.doc.sketch(sketch).unwrap().validate_wire_constraints().unwrap();
+}
+
+#[test]
 fn tangent_3d_to_2d_curves_model_edges_and_planar_faces() {
     let mut s = Session::default();
     run(&mut s, "parameters.add", json!({"name": "d", "expression": "20 mm"}));

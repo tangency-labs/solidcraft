@@ -1,0 +1,109 @@
+{
+  "area": "fillets",
+  "bodies": {
+    "b1": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [
+        "b1"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b2"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b2"
+      ],
+      "op": "blend_dropping",
+      "outputs": [
+        "b3"
+      ],
+      "params": {
+        "edges": {
+          "kind": "edge",
+          "picked": [
+            {
+              "at": [],
+              "index": 4
+            },
+            {
+              "at": [],
+              "index": 0
+            },
+            {
+              "at": [],
+              "index": 26
+            },
+            {
+              "at": [],
+              "index": 24
+            },
+            {
+              "at": [],
+              "index": 19
+            },
+            {
+              "at": [],
+              "index": 17
+            },
+            {
+              "at": [],
+              "index": 16
+            }
+          ]
+        },
+        "kind": "round",
+        "sizes": [
+          2.0,
+          2.0,
+          2.0,
+          2.0,
+          2.0,
+          2.0,
+          2.0
+        ],
+        "turn": "mitre_first"
+      }
+    }
+  ],
+  "case": "20018-round-past-a-short-edge-of-its-tangent-chain",
+  "expected": {
+    "body_count": 1,
+    "faces": 18,
+    "method": "V = V0 - T. V0 is the plate's volume, the integral over y of its width times its height. Angles: the chamfer face's normal is at c = atan(7/11) from x, the bevel's at b = atan(3/8) from z. Height: 25 up to y1 = 62 - 20 tan(b/2) = 58.373308; 5 + sqrt(20^2 - (y - y1)^2) up to y1 + 20 sin b = 65.395777; 25 - (y - 62) 3/8 up to 70. Width: 40 up to y2 = 59 - 25 tan(c/2) = 51.719983; 15 + sqrt(25^2 - (y - y2)^2) up to y2 + 25 sin c = 65.141870; the chamfer's line 40 - (y - 59) 7/11 up to 64 + 6 sin c = 67.221253; x3 + sqrt(6^2 - (y - 64)^2), x3 = 33 - 6 tan((pi/2 - c)/2) = 29.706325, up to 70. V0 = 68431.817025. T is what a round of radius R = 2 takes. Growing the radius r by dr moves the ball's centre by -m dr / cos h (m the unit bisector of the two faces' outward normals, 2h the angle between them), so the round's point at the angle a from m moves in by (cos a / cos h - 1) dr; its area element is r (1 - r k.n) da ds, n the direction from the centre to it, ds along the centre's path and k the path's curvature vector. Over a in [-h, h]: dT/dr = integral of [2 r (tan h - h) - r^2 (k.m) (h / cos h - sin h)] ds. The centre's path is the plate's outline moved in by r (radii 25 - r and 6 - r at the rounds) at the height of the top moved down by r (flat, radius 20 - r, bevel). Gauss quadrature between the path's breaks: T = 69.698360575 (17.446114520 at r = 1). On a straight square edge this is (1 - pi/4) r^2 per mm. V = 68362.118664. The solidcore-ops test the_chain_round_oracle_gives_the_volumes_its_cases_state computes T. A round reduced to 1.199 would leave 68406.7427. Faces: the plate's 11 (top, bottom, four walls, chamfer face, bevel, three rounds) and one round face per edge of the chain, 7.",
+    "outcome": "solid",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#20018"
+    ],
+    "tolerance": {
+      "abs_mm": 0.0001
+    },
+    "volume_mm3": 68362.118664,
+    "what": "#20018: an R2 round along the smooth chain of seven top edges of a 40 x 70 x 25 plate: its back corner is chamfered (7 along x, 11 along y), a bevel runs along its back (8 along the top, 3 down), an R20 round lies between the top and the bevel, and R25 and R6 rounds stand at the chamfer face's two sides. The chamfer face meets the R20 round along a short edge, from y = 65.1419 to 65.3958. The ball fits: rolling on both faces it touches the chamfer face from the face's start, y = 65.1419, to 65.3958 + 2 (0.5369 - 0.3511) = 65.767 (the y of the chamfer's and of the bevel's normal), and the face runs on to 67.221. In the sections square to the edge at its own points the ball touches the chamfer's plane 0.21 behind for each mm of radius, so above R1.199 before the face starts in every one of them. The round was then taken to roll on the R25 round beside the face and refused as larger than its faces."
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "records": "20018-round-past-a-short-edge-of-its-tangent-chain.bodies.json.gz",
+  "result": [
+    {
+      "body": "Plate",
+      "made": "b3"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcraft#20018"
+  ],
+  "ungraded": [],
+  "what": "#20018: an R2 round along the smooth chain of seven top edges of a 40 x 70 x 25 plate: its back corner is chamfered (7 along x, 11 along y), a bevel runs along its back (8 along the top, 3 down), an R20 round lies between the top and the bevel, and R25 and R6 rounds stand at the chamfer face's two sides. The chamfer face meets the R20 round along a short edge, from y = 65.1419 to 65.3958. The ball fits: rolling on both faces it touches the chamfer face from the face's start, y = 65.1419, to 65.3958 + 2 (0.5369 - 0.3511) = 65.767 (the y of the chamfer's and of the bevel's normal), and the face runs on to 67.221. In the sections square to the edge at its own points the ball touches the chamfer's plane 0.21 behind for each mm of radius, so above R1.199 before the face starts in every one of them. The round was then taken to roll on the R25 round beside the face and refused as larger than its faces.",
+  "why_not": []
+}

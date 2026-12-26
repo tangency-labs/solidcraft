@@ -31,7 +31,7 @@
 //! **Where it declines** (the shell is then refused, as `eliminated_strip::rails` says): other
 //! ends, such as a blind pocket's; a prism that is not made; a cavity that is no solid once the
 //! prism is taken out; one that leaves solid what every correct shell hollows, beside the grown
-//! hole (`cavity::solid_at`: a sliver between it and other walls, which the inset had lost);
+//! hole (`cavity::solid_where_hollow`: a sliver between it and other walls, which the inset had lost);
 //! or one that still reaches into the grown hole. The last happens where
 //! another wall the hole runs into closes to nothing in the same inset, and it is read off the
 //! cavity itself: no end, quarter or middle of its edges may lie inside the grown hole between
@@ -40,7 +40,7 @@
 //! Deviations: none (no upstream counterpart). No recursion.
 
 use super::cancel::privately;
-use super::cavity::{solid_at, Mitres};
+use super::cavity::{hollow_margin, solid_where_hollow};
 use super::clip::{face_hull, projection};
 use super::consumed::plane;
 use super::eliminated_strip::neighbour;
@@ -438,20 +438,18 @@ pub(super) fn cavity(
             holes.push(piece.grown);
         }
         cavity.refresh_cached_topology();
+        let kept: Vec<FaceId> = bp1::faces(part, None)?
+            .into_iter()
+            .filter(|f| !open.contains(f))
+            .collect();
         for hole in holes {
             if hole.is_entered(k, &cavity)? {
                 return Ok(None);
             }
-            let solid = solid_at(
-                k,
-                part,
-                open,
-                d,
-                part.tolerance(),
-                &cavity,
-                Mitres::BehindBothPlanes,
-                |_, b, walls, step| hole.beside(b, walls, d, step - d),
-            )?;
+            let fit = part.tolerance();
+            let off = 2.0 * hollow_margin(part, fit, &cavity)?;
+            let beside = hole.beside(part, &kept, d, off)?;
+            let solid = solid_where_hollow(k, part, open, d, fit, &cavity, Some(beside))?;
             if solid.is_some() {
                 return Ok(None);
             }

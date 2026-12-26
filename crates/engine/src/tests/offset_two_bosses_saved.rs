@@ -228,18 +228,33 @@ fn a_shell_saved_by_0_69_0_with_a_thin_wall_past_a_hole_is_kept_and_then_made_wh
 /// #37123 beside another pocket: a 70 x 42.01 x 7.2 plate with a hole of radius 5.8 about
 /// (-2.52, -0.57) and two pockets, from (0, 0) to (13.124, 5.2) and from (-7.721, 2.996) to
 /// (5.965, 4.89), shelled 0.94 with the top open. Moved in, the hole's wall, the first pocket's side
-/// at x = -0.94 and the plate's at y = 6.07 leave a sliver of hollow between them, 0.42 x 0.09. The
-/// shell loses it: 0.71.0 left its 0.110 mm³ solid. It is refused, and the part stays as it was.
+/// at x = -0.94 and the plate's at y = 6.07 leave a sliver of hollow between them, 0.42 x 0.09.
+/// 0.71.0 left its 0.110 mm³ solid; it is hollow like the rest.
+///
+/// The cavity is 6.26 high on the plate's inset, 68.12 x 40.13, less the first pocket's, 15.004 x 7.01
+/// up to the plate's, less the second's left of that, 7.721 x 3.774, less what the disc of radius
+/// 6.74 covers besides. From the disc's centre the first pocket's inset is right of x = 1.58 and
+/// above y = -0.37, the second's from y = 2.626 to 6.4 and right of x = -6.141, and the plate's
+/// side is at y = 6.64. At height y the disc is `w(y) = sqrt(6.74² - y²)` wide each way, so that is
+/// `2 w` below the first pocket, then `w + 1.58`, then `w - 6.141` beside the second while positive,
+/// then `w + 1.58` again until `w` is 1.58, then `2 w`.
 #[test]
-fn a_shell_that_loses_a_sliver_of_hollow_beside_a_hole_is_refused() {
+fn a_shell_with_a_sliver_of_hollow_beside_a_hole_keeps_it() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"corner": [-35, -35, 0], "length": 70, "width": 42.01, "height": 7.2}));
     run(&mut s, "solid.cylinder", json!({"base": [-2.52, -0.57, -1], "axis": [0, 0, 1], "radius": 5.8, "height": 9.2, "operation": "cut"}));
     run(&mut s, "solid.box", json!({"corner": [0, 0, -1], "length": 13.124, "width": 5.2, "height": 9.2, "operation": "cut"}));
     run(&mut s, "solid.box", json!({"corner": [-7.721, 2.996, -1], "length": 13.686, "width": 1.894, "height": 9.2, "operation": "cut"}));
     let before = volume(&mut s);
-    let made = s.execute("solid.shell", &json!({"faces": [[34.8, -34.8, 7.2]], "thickness": 0.94}));
-    let said = made.err().map(|e| e.to_string()).unwrap_or_default();
-    assert!(said.contains("the face comes apart around a hole"), "{said}");
-    assert!(rel(volume(&mut s), before) < 1e-12, "changed: {}", volume(&mut s));
+    let r = 6.74_f64;
+    let up_to = |y: f64| (y * (r * r - y * y).sqrt() + r * r * (y / r).det_asin()) / 2.0;
+    let w = |from: f64, to: f64| up_to(to) - up_to(from);
+    let (beside, across) = ((r * r - 6.141 * 6.141).sqrt(), (r * r - 1.58 * 1.58).sqrt());
+    let disc = 2.0 * w(-r, -0.37) + w(-0.37, 2.626) + 1.58 * (2.626 + 0.37) + w(2.626, beside) - 6.141 * (beside - 2.626)
+        + w(6.4, across)
+        + 1.58 * (across - 6.4)
+        + 2.0 * w(across, 6.64);
+    let right = before - 6.26 * (68.12 * 40.13 - 15.004 * 7.01 - 7.721 * 3.774 - disc);
+    run(&mut s, "solid.shell", json!({"faces": [[34.8, -34.8, 7.2]], "thickness": 0.94}));
+    assert!(rel(volume(&mut s), right) < 1e-9, "{} against {right}", volume(&mut s));
 }
