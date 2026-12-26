@@ -8,6 +8,13 @@
 //! `φ = (R² − r²)/4`, so the dome is the surface of revolution `H · (1 − r²/R²)^(k + 1)`, a
 //! polynomial the spline holds exactly.
 //!
+//! A corner of the loop that opens past 180°, to an angle `ω`, needs a higher power. There `φ`
+//! grows from the corner only as `r^(π/ω)`, so the power above bends without bound beside it, and
+//! a spline held to that ripples. A surface whose derivatives up to order `k + 1` are continuous,
+//! and which touches the plane to order `k` along two lines that cross, has all of them zero at
+//! the crossing, so it leaves it as `r^(k + 2)` at least: the power that does is
+//! `(k + 2)·ω/π`, and the next whole number is taken ([`inward_corner`]).
+//!
 //! Both steps are linear least squares on one biquintic B-spline grid over the loop's box:
 //! first `φ` (its Poisson residual at points inside the loop, its value along it), then `h` (the
 //! power of `φ` inside, zero derivatives up to order `k` along the loop). Where the loop leaves a
@@ -26,6 +33,7 @@ use crate::spline::{invalid, HPoint, NurbsSurface, SplineError, SplineResult};
 use cad_geom::det::DetMath as _;
 use cad_geom::vec_geom::Vec3Geom as _;
 use cad_values::Vec3;
+use std::f64::consts::PI;
 
 /// The highest order of contact with the loop's plane a dome is made for.
 pub const MAX_CONTACT: usize = 3;
@@ -51,6 +59,8 @@ struct Level {
     /// alone held, the surface rippled there more tightly than anywhere inside, and an offset of
     /// the whole surface folded.
     bend: f64,
+    /// The power of `φ` where it is not the contact's own, for a loop with an inward corner.
+    power: Option<usize>,
 }
 
 impl Level {
@@ -68,11 +78,13 @@ const fn level(spans: usize, hold: f64) -> Level {
         spans,
         hold,
         bend: 1e-3,
+        power: None,
     }
 }
 
 /// The grids tried, coarse to fine. The last one gives up some closeness to `φ`'s power inside,
-/// where nothing is seen of it, for a loop held ten times closer.
+/// where nothing is seen of it, for a loop held ten times closer. Beside an inward corner it is
+/// seen, as ripples all over the dome, so a loop with one takes [`CORNER_SPANS`] instead.
 const LEVELS: [Level; 5] = [
     level(8, 1e3),
     level(16, 1e3),
@@ -85,6 +97,17 @@ const LEVELS: [Level; 5] = [
 /// that is asked on it and inside.
 const LIGHTER_BEND: f64 = 1e-4;
 const NEARLY: f64 = 3.0;
+/// The spans of the grids tried with the power an inward corner needs.
+const CORNER_SPANS: [usize; 3] = [48, 64, 96];
+/// The weight of `φ`'s second derivatives past the loop against its Poisson residual inside, with
+/// the power an inward corner needs. A loop with such a corner can leave much of its box empty,
+/// and the penalty on the jumps alone leaves `φ` too loose there for its equations to be solved.
+const PAST: f64 = 1e-4;
+/// How far a corner has to open past 180° to count as an inward one: 1°. Under it `φ²` still
+/// leaves the corner as `r^1.98`, which the grids hold as they hold a smooth side.
+const INWARD: f64 = PI / 180.0;
+/// How far from a corner, in parts of its sides, their directions there are read.
+const CORNER_STEP: f64 = 1.0 / 1024.0;
 /// Most spans along the box's longer side.
 const MAX_SPANS: usize = 128;
 /// The weight of `φ = 0` along the loop against its Poisson residual inside.
@@ -127,7 +150,10 @@ pub struct LoopDome {
 ///
 /// The box is the smallest one with a side along the loop, so a rectangle's sides run along the
 /// grid. Grids are tried from coarse to fine until every loop point is within `tol` of the
-/// surface and the inside is close to the dome's own shape.
+/// surface and the inside is close to the dome's own shape. A loop with a corner that opens past
+/// 180° and no such grid takes the power of `φ` that corner needs, which leaves the plane more
+/// slowly along the whole loop. A loop with no such corner ([`opens_inward`]) has nothing to gain
+/// from it, and is refused.
 ///
 /// # Errors
 /// A crown outside [`MIN_CROWN`]..=[`MAX_CROWN`] or a tolerance that is not positive; a loop that
@@ -138,6 +164,34 @@ pub fn dome_loop(
     tol: f64,
     crown: f64,
     contact: usize,
+) -> SplineResult<LoopDome> {
+    dome(sides, point, tol, crown, contact, &CORNER_SPANS)
+}
+
+/// [`dome_loop`] for a loop it has refused, given from another of its corners or the other way
+/// round: the same grids without the finer ones an inward corner takes. Those are most of the
+/// work and have been tried, on the same box, so a refusal does not pay for them at every start.
+///
+/// # Errors
+/// As [`dome_loop`].
+pub fn dome_loop_again(
+    sides: usize,
+    point: &mut dyn FnMut(usize, f64) -> Option<Vec3>,
+    tol: f64,
+    crown: f64,
+    contact: usize,
+) -> SplineResult<LoopDome> {
+    dome(sides, point, tol, crown, contact, &[])
+}
+
+/// [`dome_loop`] with the grids `corner_spans` for a loop with an inward corner.
+fn dome(
+    sides: usize,
+    point: &mut dyn FnMut(usize, f64) -> Option<Vec3>,
+    tol: f64,
+    crown: f64,
+    contact: usize,
+    corner_spans: &[usize],
 ) -> SplineResult<LoopDome> {
     if sides == 0 || sides.saturating_mul(FRAME_POINTS) > MAX_LOOP_POINTS / 2 {
         return Err(SplineError::TooLarge(format!("a loop of {sides} sides")));
@@ -152,12 +206,15 @@ pub fn dome_loop(
     let seats = sample(&vec![FRAME_POINTS; sides], point)?;
     let plan = Plan::new(&seats)?;
     let height = crown * plan.size;
+    let corner = inward_corner(&plan, sides, point);
     let mut fit = |level: &Level| fit(&plan, &seats, point, height, contact, level);
     let mut off = f64::INFINITY;
     // The finest dome so far that keeps the loop without folding: what is left when no grid is as
     // close as asked inside, or the finer ones cannot be solved.
     let mut kept = None;
-    for (index, level) in LEVELS.iter().enumerate() {
+    // The last grid only ripples beside an inward corner.
+    let levels = LEVELS.len() - usize::from(corner.is_some());
+    for (index, level) in LEVELS.iter().take(levels).enumerate() {
         let Some(made) = fit(level)? else { continue };
         off = off.min(made.dome.deviation);
         let keeps = made.dome.deviation <= tol;
@@ -191,11 +248,87 @@ pub fn dome_loop(
             }
         }
     }
-    kept.ok_or_else(|| {
-        SplineError::Unsupported(format!(
+    if let Some(kept) = kept {
+        return Ok(kept);
+    }
+    let Some(corner) = corner else {
+        return Err(SplineError::Unsupported(format!(
             "a dome over this loop (it stays {off:e} off the loop, tolerance {tol:e})"
-        ))
-    })
+        )));
+    };
+    let power = corner_power(contact, corner);
+    for &spans in corner_spans {
+        let level = Level {
+            power: Some(power),
+            ..level(spans, 1e3)
+        };
+        if let Some(made) = fit(&level)? {
+            off = off.min(made.dome.deviation);
+            if made.dome.deviation <= tol && !made.folds {
+                return Ok(made.dome);
+            }
+        }
+    }
+    Err(SplineError::Unsupported(format!(
+        "a smooth crown on this loop; a lower crown, or a loop whose corners point inward less, \
+         may work (the closest dome stays {off:e} off the loop, tolerance {tol:e})"
+    )))
+}
+
+/// Whether the closed planar loop of `sides` curves ([`dome_loop`]) has a corner between two of its
+/// sides that opens past 180° inside, by more than 1°. Never so for a convex loop, nor for a loop
+/// no plane is found for.
+pub fn opens_inward(sides: usize, point: &mut dyn FnMut(usize, f64) -> Option<Vec3>) -> bool {
+    if sides == 0 || sides.saturating_mul(FRAME_POINTS) > MAX_LOOP_POINTS / 2 {
+        return false;
+    }
+    sample(&vec![FRAME_POINTS; sides], point)
+        .and_then(|seats| Plan::new(&seats))
+        .is_ok_and(|plan| inward_corner(&plan, sides, point).is_some())
+}
+
+/// The widest angle the loop opens to inside at a corner between two of its sides, where that is
+/// past 180° by [`INWARD`]; `None` for a loop with no such corner.
+///
+/// The directions are chords of the sides, whose ends are three points of the loop in its order. On
+/// a convex loop such points never turn away from the inside, however long the chords, so it has
+/// none, whatever its sides.
+fn inward_corner(
+    plan: &Plan,
+    sides: usize,
+    point: &mut dyn FnMut(usize, f64) -> Option<Vec3>,
+) -> Option<f64> {
+    let mut at = |k: usize, t: f64| {
+        let p = point(k, t).filter(|p| p.is_finite());
+        p.map(|p| plan.project(p).0)
+    };
+    let mut widest = PI + INWARD;
+    let mut found = None;
+    for k in 0..sides {
+        let before = at((k + sides - 1) % sides, 1.0 - CORNER_STEP)?;
+        let corner = at(k, 0.0)?;
+        let after = at(k, CORNER_STEP)?;
+        let a = [corner[0] - before[0], corner[1] - before[1]];
+        let b = [after[0] - corner[0], after[1] - corner[1]];
+        // How far the loop turns towards its inside.
+        let left = (a[0] * b[1] - a[1] * b[0]).det_atan2(a[0] * b[0] + a[1] * b[1]);
+        let turn = if plan.counter_clockwise { left } else { -left };
+        if PI - turn > widest {
+            widest = PI - turn;
+            found = Some(widest);
+        }
+    }
+    found
+}
+
+/// The power of `φ` that leaves every corner of a loop as a surface smooth enough does, `corner`
+/// being its widest inward one's angle `ω`: at least `(contact + 2)·ω/π`.
+fn corner_power(contact: usize, corner: f64) -> usize {
+    let least = contact + 2;
+    // An angle is under a full turn, so the power is at most twice that.
+    (least..2 * least)
+        .find(|power| *power as f64 * PI >= least as f64 * corner)
+        .unwrap_or(2 * least)
 }
 
 /// A dome one grid makes.
@@ -619,7 +752,8 @@ impl Grid {
     }
 
     /// The control heights of the dome of height 1 over the loop `rim`, and how far it is from
-    /// `φ`'s power inside. `level` weighs the contact along the loop and what is asked past it.
+    /// `φ`'s power inside. `level` weighs the contact along the loop and what is asked past it,
+    /// and gives the power where it is not `contact + 1`.
     fn dome(
         &self,
         rim: &[[f64; 2]],
@@ -664,6 +798,13 @@ impl Grid {
             let weight = EDGE_WEIGHT * length / (area * step);
             poisson.add(&Row::new(u, v, &[[0, 0]]), 0.0, weight);
         }
+        if level.power.is_some() {
+            for (u, v) in &outside {
+                for order in [[2, 0], [1, 1], [0, 2]] {
+                    poisson.add(&Row::new(u, v, &[order]), 0.0, PAST * share);
+                }
+            }
+        }
         let phi = poisson.solve()?;
         let depth: Vec<f64> = inside
             .iter()
@@ -674,7 +815,8 @@ impl Grid {
             return invalid("the loop has no inside for a dome");
         }
         // The dome: φ's power inside, every derivative up to the contact zero along the loop.
-        let power = |phi: f64| crate::powi(phi / deepest, contact as i32 + 1);
+        let exponent = level.power.unwrap_or(contact + 1) as i32;
+        let power = |phi: f64| crate::powi(phi / deepest, exponent);
         let shape: Vec<f64> = depth.iter().map(|p| power(*p)).collect();
         let mut dome = self.equations(JUMPS[1])?;
         for ((_, u, v), target) in inside.iter().zip(&shape) {

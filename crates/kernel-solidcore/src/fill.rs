@@ -33,7 +33,7 @@ use crate::history::{Change, EdgeOrigin, EdgeProv, FaceProv, History};
 use crate::sew::{PartEdge, PartFace, PartUse, Parts, assemble};
 use crate::surfaces::nearest_record_edge;
 use crate::{KernelError, Result};
-use solidcore_nurbs::loop_dome::dome_loop;
+use solidcore_nurbs::loop_dome::{dome_loop, dome_loop_again, opens_inward};
 pub use solidcraft_kernel_api::op_values::{PatchReport, PatchSpec};
 
 mod rechart;
@@ -675,7 +675,10 @@ pub(crate) fn patch_loop(body: &Body, at: &[Vec3], crown: f64) -> Result<Body> {
 /// out of -0.9…3, a sheet of more than one face or with a hole. Its history is over `[sheet]`:
 /// the face is new, its edges the sheet's own.
 ///
-/// A loop no dome is found for takes the bump Patch's crown gives it.
+/// A loop no dome is found for takes the bump Patch's crown gives it, unless it has a corner that
+/// points inward ([`opens_inward`]): then it is refused. The bump moves only control points whose
+/// cells keep clear of the loop, so its rise starts at a staircase of cells, which cuts the middle
+/// of such a loop up (#38384).
 pub fn crown_loop_sheet(sheet: &Body, crown: f64, orders: &[Continuity]) -> Result<Body> {
     sheet.require_brep("crown")?;
     // A range test also throws out NaN.
@@ -731,15 +734,21 @@ fn fill_chain(body: &Body, record: &b::Brep, chain: &[(usize, bool)], crown: f64
         None => {
             let tol = face_tolerance(body);
             let mut point = |k: usize, t: f64| sides.get_mut(k).and_then(|s| s.point(t));
-            let mut dome = sheet.and_then(|s| dome_loop(chain.len(), &mut point, tol, crown, s.contact).ok());
-            let mut fill = match dome {
-                Some(_) => None,
-                None => Some(solidcraft_geom::fill::fill_loop(chain.len(), &mut point, tol, crown)),
+            let (mut dome, missed) = match sheet.map(|s| dome_loop(chain.len(), &mut point, tol, crown, s.contact)) {
+                Some(Ok(dome)) => (Some(dome), None),
+                Some(Err(e)) => (None, Some(e)),
+                None => (None, None),
+            };
+            let mut fill = match (&dome, missed) {
+                (Some(_), _) => None,
+                // The bump cuts the middle of a loop with an inward corner up (#38384).
+                (None, Some(e)) if opens_inward(chain.len(), &mut point) => Some(Err(e)),
+                (None, _) => Some(solidcraft_geom::fill::fill_loop(chain.len(), &mut point, tol, crown)),
             };
             if let (Some(Err(_)), Some(s)) = (&fill, sheet) {
                 // The dome is fitted from the loop's first side on, so a loop it just misses is often
                 // followed from another start or the other way round: those are tried before the loop
-                // is refused.
+                // is refused. The finer grids for an inward corner ran from the first start only.
                 let n = chain.len();
                 dome = (1..2 * n).find_map(|turn| {
                     let (start, back) = (turn / 2, turn % 2 == 1);
@@ -747,7 +756,7 @@ fn fill_chain(body: &Body, record: &b::Brep, chain: &[(usize, bool)], crown: f64
                         false => point((start + k) % n, t),
                         true => point((start + n - 1 - k) % n, 1.0 - t),
                     };
-                    let mut dome = dome_loop(n, &mut turned, tol, crown, s.contact).ok()?;
+                    let mut dome = dome_loop_again(n, &mut turned, tol, crown, s.contact).ok()?;
                     dome.counter_clockwise ^= back;
                     Some(dome)
                 });
@@ -2153,6 +2162,11 @@ mod tests {
         let want = crown * 10.2 * 7.0f64.sqrt();
         assert!((top.z - want).abs() < 1e-9 * want, "the crest is at {top}, wanted {want} high");
         assert!(top.dist(Vec3::new(10.0, 10.0 / 3.0f64.sqrt(), top.z)) < 1e-2, "the crest is at {top}");
+        // The corner (2, 2) points inward between arms 2 wide and 40 long, too narrow for any dome's
+        // grid: the crown says so, where a loop with no such corner takes the bump.
+        let slit = flat_loop(&[[0.0, 0.0], [40.0, 0.0], [2.0, 2.0], [0.0, 40.0]]);
+        let e = super::crown_loop_sheet(&slit, 0.25, &[]).unwrap_err();
+        assert!(e.to_string().contains("a smooth crown on this loop"), "{e}");
         // Hostile crowns are refused before anything is built.
         for crown in [f64::NAN, f64::INFINITY, 3.01, -0.91, 1e300] {
             let e = super::crown_loop_sheet(&square, crown, &[]).unwrap_err();
