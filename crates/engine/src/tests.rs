@@ -2624,6 +2624,7 @@ mod round_over_two_holes_saved;
 mod round_under_taller_wall_saved;
 mod rounded_boxes_join;
 mod rounded_loft_face;
+mod rounds_at_chamfer_size_saved;
 mod rounds_in_turns_left_sharp_saved;
 mod seam_end_closed_saved;
 mod seam_point_follows_height_saved;
