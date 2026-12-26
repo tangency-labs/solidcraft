@@ -130,6 +130,8 @@ pub enum PanelAction {
     QuoteSelection {
         text: String,
     },
+    /// Permanently hide the empty-chat introduction until re-enabled in Preferences > Assistant.
+    DismissIntro,
 }
 
 /// Run one thing the panel recorded.
@@ -211,6 +213,7 @@ pub fn run(app: &mut SolveApp, ctx: &egui::Context, action: PanelAction) {
         }
         PanelAction::DeleteSavedNotes => super::delete_saved_notes(app),
         PanelAction::QuoteSelection { text } => super::quote_selection(app, ctx, &text),
+        PanelAction::DismissIntro => app.preferences.agent_chat_show_intro = false,
     }
 }
 
@@ -304,6 +307,8 @@ pub struct PanelView {
     pub saved_notes: usize,
     /// Allowed model IDs configured in Preferences → Assistant for this agent (empty: show all).
     pub visible_models: Vec<String>,
+    /// Show the short introduction and hint in an empty Assistant chat (`agent_chat_show_intro`).
+    pub show_intro: bool,
 }
 
 impl PanelView {
@@ -346,6 +351,7 @@ impl PanelView {
             save_notes: app.session.doc.design_notes.record,
             saved_notes: app.session.doc.design_notes.entries.len(),
             visible_models,
+            show_intro: app.preferences.agent_chat_show_intro,
         }
     }
 }
@@ -4007,7 +4013,7 @@ fn conversation_in_viewport(
                 }
             });
         } else {
-            new_chat_intro(ui, room);
+            new_chat_intro(ui, room, view.show_intro, chat);
         }
     }
     if let Some((n, text)) = edit_done {
@@ -4058,21 +4064,34 @@ fn conversation_in_viewport(
 /// again, so they never show in the wrong place. Taller than the room, the conversation keeps its
 /// bottom in view, so the hint stays just above the message box and the start scrolls up.
 #[cfg(not(target_arch = "wasm32"))]
-fn new_chat_intro(ui: &mut egui::Ui, room: f32) {
+fn new_chat_intro(ui: &mut egui::Ui, room: f32, show_intro: bool, chat: &mut AgentChat) {
     let t = Tokens::get();
     let id = ui.scope_id().with("sc_agent_chat_intro_height");
     let known = ui.data(|data| data.get_temp::<f32>(id));
     ui.add_space(known.map_or(0.0, |height| (room - height).max(0.0)));
     let intro = ui_kit::assistant_prose(ui, |ui| {
         ui.vertical(|ui| {
-            ui.label(RichText::new(tr!("ui.agent_chat_intro_short")).color(t.text_dim));
+            if show_intro {
+                ui.label(RichText::new(tr!("ui.agent_chat_intro_short")).color(t.text_dim));
+            }
             ui.label(RichText::new(tr!("ui.agent_chat_privacy")).color(t.text_dim).size(t.font_small));
-            ui.label(tr!("ui.agent_chat_hint"));
+            if show_intro {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(tr!("ui.agent_chat_hint"));
+                    let dismiss = ui_kit::button(ui, tr!("ui.agent_chat_intro_dismiss"), ui_kit::Button::Small);
+                    solidcraft_ui_registry::publish_handle("agent_chat:intro_dismiss", dismiss.rect.center());
+                    if dismiss.clicked() {
+                        chat.actions.push(PanelAction::DismissIntro);
+                    }
+                });
+            }
         })
         .response
         .rect
     });
-    solidcraft_ui_registry::publish_rect("agent_chat:intro", intro);
+    if show_intro {
+        solidcraft_ui_registry::publish_rect("agent_chat:intro", intro);
+    }
     if known.is_none_or(|height| (height - intro.height()).abs() > 0.5) {
         ui.data_mut(|data| data.insert_temp(id, intro.height()));
         ui.ctx().request_discard("Assistant intro measured");
@@ -5070,6 +5089,7 @@ mod tests {
             save_notes: false,
             saved_notes: 0,
             visible_models: Vec::new(),
+            show_intro: true,
         }
     }
 
@@ -5440,6 +5460,81 @@ mod tests {
         assert!(intro.height() > conversation.height(), "the introduction is taller than the conversation: {intro:?} in {conversation:?}");
         assert!(intro.bottom() <= conversation.bottom(), "the hint is not cut off: {intro:?} in {conversation:?}");
         assert!(intro.bottom() > conversation.top(), "the hint is not scrolled out of view: {intro:?} in {conversation:?}");
+    }
+
+    #[test]
+    fn dismiss_intro_button_hides_empty_chat_introduction_and_persists_in_prefs() {
+        let ctx = crate::fonts::test_context();
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.preferences.agents.push(agents::AgentConfig { id: "plate".into(), name: "Plate agent".into(), ..Default::default() });
+        app.agent_chat.detection = Some(discover::Detection::default());
+        app.agent_chat.picking = Some(false);
+        app.agent_chat.state = Some(State::Ready);
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(440.0, 720.0));
+        let draw = |app: &mut SolveApp, events: Vec<egui::Event>| -> Vec<String> {
+            solidcraft_ui_registry::clear_handles();
+            let input = egui::RawInput { screen_rect: Some(rect), events, ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| {
+                let mut prefs = AgentPanelPrefs::read(&app.preferences);
+                let view = PanelView::of(app, ui.ctx());
+                header(&mut app.agent_chat, &view, ui, &mut prefs);
+                desktop_body(&mut app.agent_chat, &view, ui, Flow::Tall, &prefs);
+            });
+            let texts = crate::test_support::text_shapes(&output).map(|text| text.galley.text().to_string()).collect();
+            output.textures_delta.clear();
+            run_actions(app, &ctx);
+            texts
+        };
+
+        assert!(app.preferences.agent_chat_show_intro, "shown by default");
+        let mut texts = Vec::new();
+        for _ in 0..3 {
+            texts = draw(&mut app, Vec::new());
+        }
+        assert!(texts.iter().any(|text| text == tr!("ui.agent_chat_intro_dismiss")), "dismiss button drawn: {texts:?}");
+        let dismiss_at = solidcraft_ui_registry::handle_at("agent_chat:intro_dismiss").expect("dismiss button handle published");
+
+        draw(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(dismiss_at),
+                egui::Event::PointerButton { pos: dismiss_at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            ],
+        );
+        draw(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(dismiss_at),
+                egui::Event::PointerButton {
+                    pos: dismiss_at,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(!app.preferences.agent_chat_show_intro, "clicking Don't show again persists preference false");
+
+        let after_texts = draw(&mut app, Vec::new());
+        assert!(solidcraft_ui_registry::rect_of("agent_chat:intro").is_none(), "intro hidden after dismiss");
+        assert!(!after_texts.iter().any(|text| text == tr!("ui.agent_chat_intro_short")));
+        assert!(!after_texts.iter().any(|text| text == tr!("ui.agent_chat_hint")));
+        assert!(!after_texts.iter().any(|text| text == tr!("ui.agent_chat_intro_dismiss")));
+        assert!(
+            after_texts.iter().any(|text| text == tr!("ui.agent_chat_privacy")),
+            "privacy line stays visible after dismissing intro: {after_texts:?}"
+        );
+
+        let restored: crate::prefs::Prefs = serde_json::from_value(serde_json::to_value(&app.preferences).unwrap()).unwrap();
+        assert!(!restored.agent_chat_show_intro, "preference round-trips through JSON");
+
+        // Re-enabling in Preferences > Assistant restores the intro.
+        app.preferences.agent_chat_show_intro = true;
+        let restored_texts = draw(&mut app, Vec::new());
+        assert!(restored_texts.iter().any(|text| text == tr!("ui.agent_chat_intro_short")));
+        assert!(restored_texts.iter().any(|text| text == tr!("ui.agent_chat_privacy")));
+        assert!(restored_texts.iter().any(|text| text == tr!("ui.agent_chat_hint")));
+        assert!(solidcraft_ui_registry::rect_of("agent_chat:intro").is_some());
     }
 
     /// #23867: the assistant on bare Alt takes a right Alt press and its release, and a key the

@@ -17,6 +17,9 @@ macro_rules! assistant_preferences {
             /// and size as the system last reported them (`[x, y, width, height]`, points; `x` can be
             /// negative or past the main screen when the window sits on another one).
             agent_chat_popped: bool = false, PAGE_ASSISTANT;
+            /// Show the short introduction and hint in an empty Assistant chat (#30770).
+            /// Users can dismiss it directly from the intro; turning this back on restores it.
+            agent_chat_show_intro: bool = true, PAGE_ASSISTANT;
             /// Changes the agent may make for one message; 0 is no limit.
             agent_chat_turn_limit: u32 = crate::agent_chat::gate::DEFAULT_TURN_LIMIT, PAGE_ASSISTANT;
             agent_chat_window: Option<[f32; 4]> = None, PAGE_ASSISTANT;
