@@ -1,0 +1,1 @@
+blend: a chamfer or round past the seam of a bore it opens into takes off the whole of its band, not half of it (#40888)

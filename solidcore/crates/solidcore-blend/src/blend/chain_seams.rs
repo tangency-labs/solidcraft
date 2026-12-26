@@ -587,8 +587,13 @@ pub fn turn_seams(
 /// input's and the edges the turned seam split are whole again. A turn of another surface is
 /// left as it is.
 ///
+/// The surface goes back facing the way the face faces now (solidcraft#40888): the blend's
+/// stitch reverses the face of a bore, whose surface then has U and V exchanged against the one
+/// kept from before the blend. Given that one as it was, the face would be read inside out, and
+/// its seam be made across the hole the blend opened in it, not on the face either side of it.
+///
 /// # Errors
-/// Those of the face walk and [`turn_seam`].
+/// Those of the face walk, of reversing the surface and of [`turn_seam`].
 pub fn seams_back(k: &mut Kernel, b: &mut Brep, turned: &[TurnedSeam]) -> Result<()> {
     for t in turned {
         let Some(placed) = cylinder_placed(&t.turned) else {
@@ -596,15 +601,31 @@ pub fn seams_back(k: &mut Kernel, b: &mut Brep, turned: &[TurnedSeam]) -> Result
         };
         let mut on = Vec::new();
         for &f in b.face_list() {
-            if b.face(f)?.surface.as_ref().and_then(cylinder_placed) == Some(placed) {
-                on.push(f);
+            let Some(now) = b.face(f)?.surface.as_ref() else {
+                continue;
+            };
+            if cylinder_placed(now) == Some(placed) {
+                on.push((f, uv_exchanged(now) != uv_exchanged(&t.turned)));
             }
         }
-        for f in on {
-            turn_seam(k, b, f, t.was.clone())?;
+        for (f, reversed) in on {
+            let mut was = t.was.clone();
+            if reversed {
+                was.swap_uv(k)?;
+            }
+            turn_seam(k, b, f, was)?;
         }
     }
     Ok(())
+}
+
+/// Whether a cylinder's U and V are exchanged, which reverses its normal; `None` for any other
+/// surface.
+fn uv_exchanged(s: &Surface) -> Option<bool> {
+    match s.kind() {
+        SurfaceKind::Cone(c) if c.is_cylinder() => Some(c.rev().swap_uv()),
+        _ => None,
+    }
 }
 
 /// A turned surface's placement and radius, a cylinder's ([`cylinder_placed`]) or a sphere's: no
