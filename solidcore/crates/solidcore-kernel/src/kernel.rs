@@ -365,14 +365,15 @@ pub struct ContactReadings {
 
 /// Where a boolean puts the vertex that splits an edge beside a seam of the other body, when the
 /// edge's own tolerance covers the seam's point (not upstream, tangency-labs/solidcraft#36678): an
-/// edge read from a file can lie 0.04 beside its face. The vertex goes to the seam, off the edge;
+/// edge read from a file can lie 0.04 beside its face; or when the seam's point is more than a tenth
+/// of that tolerance away: two walls can run a hair apart. The vertex goes to the seam, off the edge;
 /// a boolean may build only so, or only with the vertex on the edge. A clone notes into the same
 /// record.
 #[derive(Clone, Debug, Default)]
 struct LooseEdges {
-    /// The vertex stays on the edge ([`ContactReadings::on_loose_edges`]).
+    /// The vertex is merged as without the seam ([`ContactReadings::on_loose_edges`]).
     kept: bool,
-    /// Whether some vertex was put on the seam that the edge's tolerance would have kept.
+    /// Whether some vertex was put on the seam that would have been merged otherwise.
     left: Arc<AtomicBool>,
 }
 
@@ -667,8 +668,10 @@ impl ContactReadings {
 }
 
 impl ContactReadings {
-    /// These readings with the vertex that splits an edge beside a seam of the other body left on
-    /// the edge where the edge's own tolerance covers the seam's point, not moved to the seam.
+    /// These readings with the vertex that splits an edge beside a seam of the other body not
+    /// moved to the seam in two cases: where the edge's own tolerance covers the seam's point it
+    /// stays on the edge, and where that point is more than a tenth of the tolerance away it goes
+    /// between the two, as it does with no seam there.
     /// They note into the same record.
     #[must_use]
     pub fn on_loose_edges(&self) -> Self {
@@ -677,7 +680,7 @@ impl ContactReadings {
         readings
     }
 
-    /// Whether such a vertex stays on its edge ([`Self::on_loose_edges`]); where it does not, that
+    /// Whether such a vertex is merged as without the seam ([`Self::on_loose_edges`]); where it does not, that
     /// is noted ([`Self::left_a_loose_edge`]).
     pub(crate) fn keeps_on_loose_edge(&self) -> bool {
         if !self.loose_edges.kept {
@@ -686,7 +689,7 @@ impl ContactReadings {
         self.loose_edges.kept
     }
 
-    /// Whether a vertex was moved to a seam that [`Self::on_loose_edges`] leaves on its edge, so
+    /// Whether a vertex was moved to a seam that [`Self::on_loose_edges`] does not move there, so
     /// an operation that failed with these may succeed with those.
     #[must_use]
     pub fn left_a_loose_edge(&self) -> bool {
