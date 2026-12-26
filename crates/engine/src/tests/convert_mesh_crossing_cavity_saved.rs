@@ -160,6 +160,70 @@ fn blocks_on_parts_0_72_0_left_apart_for_a_shared_edge_stay_on_their_faces() {
     }
 }
 
+/// A design of the tests' fixtures without the model it was saved with, in `dir`.
+fn without_its_model(name: &str, dir: &std::path::Path) -> std::path::PathBuf {
+    use std::io::{Read as _, Write as _};
+    let bytes = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(name)).unwrap();
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let path = dir.join(name);
+    let mut out = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+    let mut left_out = 0;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).unwrap();
+        let inside = entry.name().unwrap().to_string();
+        if inside.starts_with("cache/") {
+            left_out += 1;
+            continue;
+        }
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).unwrap();
+        out.start_file(inside, zip::write::SimpleFileOptions::default()).unwrap();
+        out.write_all(&data).unwrap();
+    }
+    assert!(left_out > 0, "{name} has no saved model");
+    out.finish().unwrap();
+    path
+}
+
+/// Two of the designs above and below, evaluated as they open, with no saved model to show first: from a file
+/// without one, in a window and as a script opens it, and by a script from the file as saved, whose body is then
+/// kept in front of the rebuilt one. The parts are united in the first, 998 mm3, and stay apart in the second,
+/// whose block needs a facet, as where a window rebuilds them. Opened again, they are the same, taken from the
+/// model kept for the design and not rebuilt.
+#[test]
+fn parts_an_older_version_left_apart_are_settled_where_the_open_evaluates_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let windowed = || Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    for (name, volume, united) in
+        [("convert-mesh-touching-boxes-plain-0.72.0.sc", 998.0, true), ("convert-mesh-block-on-a-flat-strip-0.71.0.sc", 1113.273756136578, false)]
+    {
+        let path = without_its_model(name, dir.path());
+        for (what, mut s) in
+            [("window", windowed()), ("script", Session::default()), ("window again", windowed()), ("script again", Session::default())]
+        {
+            run(&mut s, "doc.open", json!({"path": path}));
+            assert!(!s.rechecking(), "{name}, {what}: evaluated as it opened");
+            assert_eq!(s.model.recomputed > 0, what == "window", "{name}, {what}: only the first open evaluates");
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{name}, {what}: {:?}", s.model.results);
+            assert_eq!(says_parts_are_united_since(&s), united, "{name}, {what}: {:?}", s.model.results);
+            let (got, _) = body_of(&mut s, "Mesh");
+            assert!(rel(got, volume) < 1e-9, "{name}, {what}: {got}");
+            assert!(!s.doc.to_json().contains("parts_unsettled") && !s.document_differs(), "{name}, {what}: settled, with nothing to save");
+            crate::wait_for_kept_designs();
+        }
+        let saved = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(name);
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": saved}));
+        if united {
+            let (got, _) = body_of(&mut s, "Mesh");
+            assert!(rel(got, 1070.0) < 1e-9, "{name}: kept as saved: {got}");
+            run(&mut s, "edit.undo", json!({}));
+        }
+        let (got, _) = body_of(&mut s, "Mesh");
+        assert!(rel(got, volume) < 1e-9, "{name}: {got}");
+    }
+}
+
 /// `convert-mesh-block-on-a-flat-strip-0.71.0.sc` and `convert-mesh-offset-post-wall-0.69.0.sc`, saved by the release
 /// CLIs: a mesh of a prism and a post through it. In the first, a 0.3 mm block (0.027 mm3) is sketched on one of the 24
 /// flat strips the post's wall has as facets; united, the wall is one cylinder with no flat to sketch on. In the second,

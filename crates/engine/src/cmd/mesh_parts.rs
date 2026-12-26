@@ -7,9 +7,9 @@ use crate::Session;
 
 /// Unite them in `s`, just opened, where every name the design has of their faces still finds its face,
 /// and else keep the body it was saved with. It is no unsaved change and no undo step, and nothing is
-/// evaluated again where no parts overlap.
-pub(crate) fn settle(s: &mut Session) {
-    let Some((doc, kept)) = mesh_parts::settled(&s.doc, &s.model) else { return };
+/// evaluated again where no parts overlap. Returns whether the design says anything new of them.
+pub(crate) fn settle(s: &mut Session) -> bool {
+    let Some((doc, kept)) = mesh_parts::settled(&s.doc, &s.model) else { return false };
     let clean = !s.document_differs();
     let unsettled = (s.doc.clone(), s.model.clone());
     let ids: Vec<u64> = doc.features.iter().map(|f| f.id).collect();
@@ -28,7 +28,7 @@ pub(crate) fn settle(s: &mut Session) {
         if solidcraft_doc::progress::cancelled() {
             // Nothing was seen: the next open looks.
             (s.doc, s.model) = unsettled;
-            return;
+            return false;
         }
         if !mesh_parts::holds(&apart.0, &kept, &apart.1, &s.model) {
             (s.doc, s.model) = apart;
@@ -39,6 +39,7 @@ pub(crate) fn settle(s: &mut Session) {
         s.saved = s.doc.clone();
         s.forget_dirty_answer();
     }
+    true
 }
 
 /// Take into `doc`, edited meanwhile, what `from`, the same design as it was settled beside the window,

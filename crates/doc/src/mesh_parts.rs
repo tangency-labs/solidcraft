@@ -61,6 +61,17 @@ pub fn united(doc: &Document, kept: &[u64]) -> Document {
     out
 }
 
+/// `doc`, not settled yet, as it may have been settled where `model` is its evaluation since: the conversions
+/// `model` has united named by the mesh's facets, or as `doc` says, as those are that never were apart. Which it
+/// was, the fingerprints of `model` tell. Empty where there is nothing to settle.
+pub fn settled_as(doc: &Document, model: &Model) -> Vec<Document> {
+    let Some((out, _)) = settled(doc, model) else { return Vec::new() };
+    let unsettled = doc.features.iter().filter(|f| is_unsettled(f)).map(|f| f.id);
+    let since: Vec<u64> = unsettled.filter(|id| built(model, *id).is_some_and(|r| says(r, PARTS_UNITED_SINCE))).collect();
+    let by_facets = united(&out, &since);
+    if by_facets.features == out.features { vec![out] } else { vec![by_facets, out] }
+}
+
 /// Whether the design is whole with the parts of the conversions `kept` united: `now` is it evaluated so,
 /// `was` with the parts apart. Each conversion unites them; every name of their faces the design has is a
 /// face's; and each step says and fails at what it did before, its sketch where it was. A step that did not
