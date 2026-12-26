@@ -1049,7 +1049,7 @@ impl Queue {
     }
 
     fn enqueue_plan_index(&mut self, reader: &super::Reader, plan_idx: usize, batch: &mut Vec<QueuedJob>) {
-        let Some(p) = reader.plan.get(plan_idx).filter(|_| !reader.set_aside.contains_key(&plan_idx)) else { return };
+        let Some(p) = reader.plan.get(plan_idx).filter(|_| !reader.set_aside.contains(&plan_idx)) else { return };
         if !self.submitted.insert(p.item) || reader.oriented.contains_key(&p.item) || reader.unreadable.contains_key(&p.item) {
             return;
         }
@@ -1085,7 +1085,7 @@ impl Queue {
                 .enumerate()
                 .skip(self.next)
                 .filter(|(idx, p)| {
-                    !reader.set_aside.contains_key(idx)
+                    !reader.set_aside.contains(idx)
                         && seen.insert(p.item)
                         && !self.submitted.contains(&p.item)
                         && !reader.oriented.contains_key(&p.item)

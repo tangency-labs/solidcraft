@@ -4646,6 +4646,58 @@ fn a_mapping_brings_no_other_main_shape_with_it() {
     assert_eq!(root_items(&step_import(&text).unwrap()), [("Block", &[106][..]), ("Holder", &[])]);
 }
 
+/// A mesh `Holder LOD` of the holder of [`mapped_block`], an alternative of its main shape.
+const HOLDER_MESH: &str = "#983=TESSELLATED_SHAPE_REPRESENTATION('Holder LOD',(#790),#20);\n#984=SHAPE_DEFINITION_REPRESENTATION(#904,#983);\n\
+    #985=NAME_ATTRIBUTE('alternative shape representation',#984);\n";
+
+/// A shape left out of a part stays out whole, also what it maps of another part: a block that a
+/// second shape of the holder shows again, at another place or the same one, is there once.
+#[test]
+fn a_shape_left_out_brings_no_mapped_part_with_it() {
+    let named = "#992=NAME_ATTRIBUTE('alternative shape representation',#991);\n";
+    let second = "#990=SHAPE_REPRESENTATION('exploded',(#993),#20);\n#991=SHAPE_DEFINITION_REPRESENTATION(#904,#990);\n\
+        #993=MAPPED_ITEM('',#964,#994);\n#994=AXIS2_PLACEMENT_3D('',#995,$,$);\n#995=CARTESIAN_POINT('',(9.,0.,0.));\n";
+    let own = "#980=MANIFOLD_SOLID_BREP('Own',#100);\n";
+    let exact = [EXACT, LOD_1_IS_ALTERNATIVE];
+    let text = |more: &str, main: &str| mapped_block(&exact, &(second.to_string() + named + more)).replace("(#963,#980)", main);
+    let moved = |text: &str, x: &str| text.replace("(9.,0.,0.)", x);
+    // The holder's main shape maps the block too, or is a solid of its own.
+    for (text, items) in [
+        (text("", "(#963)"), vec![("Holder", &[101][..])]),
+        (moved(&text("", "(#963)"), "(5.,0.,0.)"), vec![("Holder", &[101])]),
+        (text(own, "(#980)"), vec![("Block", &[101]), ("Holder", &[980])]),
+    ] {
+        for workers in [1, 8] {
+            let imp = step_import_with_workers(&text, workers).unwrap();
+            assert_eq!(root_items(&imp), items, "{:?}", imp.warnings);
+            assert!(rel(imp.bodies.iter().map(|b| measure(&b.body).unwrap().volume).sum(), 1000.0 * items.len() as f64) < 1e-9);
+            let holder: Vec<_> = imp.representations.iter().filter(|s| s.part == "Holder").map(|s| (s.name.as_str(), s.used)).collect();
+            assert_eq!(holder, [("", true), ("exploded", false)]);
+            assert_eq!(step_import_of_design(&text, None, None, true, &imp.tree).unwrap().tree, imp.tree);
+        }
+        // A design from before the reader knew alternatives keeps what it has.
+        for text in [&text, &text.replace(LOD_1, "").replace(LOD_1_IS_ALTERNATIVE, "")] {
+            let then = step_import(&text.replace("NAME_ATTRIBUTE('alternative", "NAME_ATTRIBUTE('other")).unwrap();
+            let kept = step_import_of_design(text, None, None, true, &then.tree).unwrap();
+            assert_eq!(root_items(&kept), root_items(&then), "{:?}", kept.warnings);
+        }
+    }
+    // The same for a holder that a third part maps.
+    let top = "#950=PRODUCT_DEFINITION('design','',#951,#8);\n#951=PRODUCT_DEFINITION_FORMATION('','',#952);\n#952=PRODUCT('T','Top','',());\n\
+        #953=PRODUCT_DEFINITION_SHAPE('','',#950);\n#954=SHAPE_REPRESENTATION('',(#956),#20);\n#955=SHAPE_DEFINITION_REPRESENTATION(#953,#954);\n\
+        #956=MAPPED_ITEM('',#957,#966);\n#957=REPRESENTATION_MAP(#965,#960);\n";
+    for (text, items) in
+        [(text(top, "(#963)"), vec![("Top", &[101][..])]), (text(&format!("{own}{top}"), "(#980)"), vec![("Block", &[101]), ("Top", &[980])])]
+    {
+        let imp = step_import(&text).unwrap();
+        assert_eq!(root_items(&imp), items, "{:?}", imp.warnings);
+        assert_eq!(step_import_of_design(&text, None, None, true, &imp.tree).unwrap().tree, imp.tree);
+    }
+    // It comes in with the block where the holder's main shape gives no body.
+    let imp = step_import(&text("#980=MANIFOLD_SOLID_BREP('Own',#982);\n#982=CLOSED_SHELL('',());\n", "(#980)")).unwrap();
+    assert_eq!(root_items(&imp), [("Block", &[101][..]), ("Holder", &[101])], "{:?}", imp.warnings);
+}
+
 /// A mesh mapped for itself comes in where it is mapped, beside the exact shape at the part's own
 /// place, and is listed as used. A design from before the reader knew alternatives, with the mesh at
 /// the part's place too, keeps it.
@@ -4658,6 +4710,11 @@ fn a_mesh_mapped_for_itself_is_listed_as_used() {
     assert_eq!(then.tree[0].items.len(), 2);
     let kept = step_import_of_design(&file(LOD_1_IS_ALTERNATIVE), None, None, true, &then.tree).unwrap();
     assert_eq!(kept.tree, then.tree);
+    // A link between the two shapes makes a mapping of either one of the block: it comes in once.
+    let linked = LOD_1_IS_ALTERNATIVE.to_string() + "#986=SHAPE_REPRESENTATION_RELATIONSHIP('','',#60,#760);\n";
+    for text in [file(&linked), mapped_block(&[EXACT, &linked], "")] {
+        assert_eq!(root_items(&step_import(&text).unwrap()), [("Holder", &[101][..])]);
+    }
 }
 
 /// The number that chooses one body counts the bodies of every shape and of every part, as it did

@@ -54,9 +54,18 @@ pub struct Part {
     pub definition: u64,
     /// Its shapes that hold bodies, the best one to read first.
     pub shapes: Vec<Shape>,
-    /// The items (entity ids) that only show this part once more: of the shapes not used, but for
-    /// those that a used shape holds too. Another part may hold them as its own.
-    pub left_out: Vec<u64>,
+}
+
+impl Part {
+    /// The items (entity ids) that only show this part once more where a reader uses the shapes
+    /// `is_used` says, each by its place in `shapes`: those of the other shapes, but for the ones
+    /// that a used shape holds too. Another part may hold them as its own.
+    pub fn left_out(&self, is_used: impl Fn(usize) -> bool) -> Vec<u64> {
+        let (used, others): (Vec<_>, Vec<_>) = self.shapes.iter().enumerate().partition(|(i, _)| is_used(*i));
+        let items = |shapes: Vec<(usize, &Shape)>| shapes.into_iter().flat_map(|(_, s)| s.items.clone()).collect::<Vec<u64>>();
+        let mut seen: HashSet<u64> = items(used).into_iter().collect();
+        items(others).into_iter().filter(|item| seen.insert(*item)).collect()
+    }
 }
 
 /// The parts the file gives alternative shapes of, in id order.
@@ -90,10 +99,7 @@ pub fn read(ex: &Exchange) -> Vec<Part> {
         }
         if shapes.len() > 1 && shapes.iter().any(|s| s.alternative) {
             choose(&mut shapes);
-            let mut seen: HashSet<u64> = shapes.iter().filter(|s| s.used).flat_map(|s| s.items.iter().copied()).collect();
-            let extra = shapes.iter().filter(|s| !s.used).flat_map(|s| s.items.iter().copied());
-            let left_out = extra.filter(|item| seen.insert(*item)).collect();
-            parts.push(Part { definition, shapes, left_out });
+            parts.push(Part { definition, shapes });
         }
     }
     if walk.work.get() > MAX_WORK {
