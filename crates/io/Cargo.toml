@@ -59,6 +59,8 @@ serde_json = { workspace = true, features = ["raw_value"] }
 sha2 = { workspace = true }
 chardetng = { workspace = true }
 encoding_rs = { workspace = true }
+# Runtime-dispatched delimiter search for the STEP text reader.
+memchr = { version = "2" }
 # FreeCAD, Rhino, OpenUSD and IGES import read through crates/cadmpeg (RFC 0021).
 solidcraft-cadmpeg = { workspace = true }
 # Sheet PNGs (src/paper/png.rs).

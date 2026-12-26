@@ -581,7 +581,9 @@ impl Lexer<'_> {
     }
     fn number(&mut self) -> Result<Param, Error> {
         let st = self.i;
+        let mut real = false;
         while let Some(c) = self.peek() {
+            real |= matches!(c, b'.' | b'E' | b'e');
             if c.is_ascii_digit() || matches!(c, b'+' | b'-' | b'.' | b'E' | b'e') {
                 self.i += 1;
             } else {
@@ -589,13 +591,7 @@ impl Lexer<'_> {
             }
         }
         let t = std::str::from_utf8(self.s.get(st..self.i).unwrap_or(&[])).unwrap_or("");
-        // Part 21 numbers start with a digit after the sign; a lone `.` or `+.` (or `-.E3`)
-        // would otherwise become 0.0 through the `1.` fix-up below.
-        let mantissa = t.split(['E', 'e']).next().unwrap_or("");
-        if !mantissa.bytes().any(|c| c.is_ascii_digit()) {
-            return self.fail(&format!("bad number `{t}`"));
-        }
-        if !t.contains(['.', 'E', 'e']) {
+        if !real {
             return match t.parse::<i64>() {
                 Ok(i) => Ok(Param::Int(i)),
                 // An integer is a count or an index: one beyond i64 is refused, not rounded
@@ -611,14 +607,9 @@ impl Lexer<'_> {
                 Err(_) => self.fail(&format!("bad number `{t}`")),
             };
         }
-        // STEP allows `1.` and `1.E-3`.
-        let fixed = t.replace(".E", ".0E").replace(".e", ".0e");
-        let fixed = if fixed.ends_with('.') {
-            format!("{fixed}0")
-        } else {
-            fixed
-        };
-        match fixed.parse::<f64>() {
+        // Rust accepts the Part 21 forms 1. and 1.E-3 directly. Keep integers on the
+        // checked i64 path above, including the overflow diagnostic.
+        match t.parse::<f64>() {
             Ok(x) => Ok(Param::Real(x)),
             Err(_) => self.fail(&format!("bad number `{t}`")),
         }
@@ -887,6 +878,10 @@ impl Lexer<'_> {
 /// ([`SHORT_NAMES`]). `step-import`'s table (#2582) mapped `CMCRSG` to `COMPOSITE_CURVE`; it is
 /// `COMPOSITE_CURVE_SEGMENT`, and `COMPOSITE_CURVE` is `CMPCRV`.
 fn long_name(name: String) -> String {
+    // ISO's short names include two-letter names such as GC, but none longer than six.
+    if name.len() > 6 {
+        return name;
+    }
     match SHORT_NAMES.binary_search_by(|(short, _)| (*short).cmp(name.as_str())) {
         Ok(i) => SHORT_NAMES
             .get(i)
@@ -1758,6 +1753,24 @@ FILE_NAME('a');junk').;ENDSEC;DATA;ENDSEC;END-ISO-10303-21;"
             format!("ISO-10303-21;\nHEADER;\n{bad}DATA;\n#1=A();\nENDSEC;\nEND-ISO-10303-21;\n");
         let e = parse(&broken).unwrap_err().to_string();
         assert!(e.contains(&format!("line {}", n + 3)), "{e}");
+    }
+
+    #[test]
+    fn step_reals_keep_signed_zero_and_integers_keep_their_range() {
+        let ex = parse(&data("#1=A(1.,1.E-3,+2.e2,-0.,1E+2,17);")).unwrap();
+        let p = ex.get(1).unwrap().params();
+        assert_eq!(p.first(), Some(&Param::Real(1.0)));
+        assert_eq!(p.get(1), Some(&Param::Real(0.001)));
+        assert_eq!(p.get(2), Some(&Param::Real(200.0)));
+        assert_eq!(
+            p.get(3).and_then(Param::as_f64).unwrap().to_bits(),
+            (-0.0f64).to_bits()
+        );
+        assert_eq!(p.get(4), Some(&Param::Real(100.0)));
+        assert_eq!(p.get(5), Some(&Param::Int(17)));
+        for broken in ["+.", "-.E3", "1.e", "1E+-2", "9223372036854775808"] {
+            assert!(parse(&data(&format!("#1=A({broken});"))).is_err());
+        }
     }
 
     #[test]

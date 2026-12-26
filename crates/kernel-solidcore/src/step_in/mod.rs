@@ -571,8 +571,11 @@ impl Reader {
     }
 
     /// Indexes what the read needs from the file's entities, in id order, and counts its solid
-    /// items for progress.
-    fn index(&mut self) {
+    /// items for progress. Return the product definitions in id order and whether any
+    /// record can link material or validation data to a representation.
+    fn index(&mut self) -> (Vec<u64>, bool) {
+        let mut products = Vec::new();
+        let mut has_property_link = false;
         let ex = self.ex.clone();
         let ex = &*ex;
         let mut pds: HashMap<u64, u64> = HashMap::new(); // PDS → definition
@@ -593,6 +596,10 @@ impl Reader {
         let mut outside_coloured: HashSet<u64> = HashSet::new(); // items with an outside colour
         // The entity map is ordered by id: one walk visits each entity once, in id order.
         for (&id, e) in &ex.entities {
+            // Both property readers look through all records of a complex instance.
+            if !has_property_link && e.is_complex() && e.has("PROPERTY_DEFINITION_REPRESENTATION") {
+                has_property_link = true;
+            }
             if solidcore_step::topology::is_solid_item(e.name()) || (tessellated::is_item(e) && !tessellated::is_piece(e)) {
                 solid_items += 1;
             }
@@ -609,6 +616,7 @@ impl Reader {
             let p = e.params();
             let rf = |i: usize| p.get(i).and_then(Param::as_ref_id);
             match e.name() {
+                "PRODUCT_DEFINITION" => products.push(id),
                 "PRODUCT_DEFINITION_SHAPE" | "SHAPE_ASPECT" | "PROPERTY_DEFINITION" => {
                     if let Some(d) = rf(2) {
                         pds.insert(id, d);
@@ -622,6 +630,7 @@ impl Reader {
                     }
                 }
                 "PROPERTY_DEFINITION_REPRESENTATION" => {
+                    has_property_link = true;
                     if let (Some(property), Some(representation)) = (rf(0), rf(1)) {
                         property_reps.insert(property, representation);
                     }
@@ -824,6 +833,7 @@ impl Reader {
                 self.once = once;
             }
         }
+        (products, has_property_link)
     }
 
     /// SURFACE_STYLE_TRANSPARENT under a style list, on `side` (0 = opaque, 1 = invisible).
@@ -1916,7 +1926,7 @@ impl Reader {
 
     /// The product definitions that no product in `roots` reaches through the assembly usages, in id order, and
     /// whether some of them are components of one another in a loop (the rest hang off a missing or looping parent).
-    fn products_no_root_reaches(&self, roots: &[u64]) -> (Vec<u64>, bool) {
+    fn products_no_root_reaches(&self, roots: &[u64], products: Vec<u64>) -> (Vec<u64>, bool) {
         let child_of = |nauo: &u64| self.ex.get(*nauo).and_then(|e| e.params().get(4)).and_then(Param::as_ref_id);
         let mut reached: HashSet<u64> = roots.iter().copied().collect();
         let mut todo: Vec<u64> = roots.to_vec();
@@ -1927,9 +1937,8 @@ impl Reader {
                 }
             }
         }
-        let mut left: Vec<u64> =
-            self.ex.entities.iter().filter(|(id, e)| e.name() == "PRODUCT_DEFINITION" && !reached.contains(id)).map(|(id, _)| *id).collect();
-        left.sort();
+        // The index already collected every product definition in id order.
+        let left: Vec<u64> = products.into_iter().filter(|id| !reached.contains(id)).collect();
         // Peel the definitions with no component left among them: whatever cannot be peeled lies in or under a loop.
         let inside: HashSet<u64> = left.iter().copied().collect();
         let mut open: HashMap<u64, usize> = left.iter().map(|&pd| (pd, 0)).collect();
@@ -2651,22 +2660,21 @@ impl LiveReading {
         let mut rd = Reader::new(ex.clone(), workers);
         rd.closed_surface_models = closed_surface_models;
         rd.watch = watch.clone();
-        solidcraft_profile::scope("import", "step.index", || rd.index());
-        // The figures the file states for its parts are about whole parts: a read of one body
-        // occurrence does not check them.
-        if body_index.is_none() {
-            rd.stated = solidcore_step::validation::read(&ex);
+        let (products, has_property_link) = solidcraft_profile::scope("import", "step.index", || rd.index());
+        if has_property_link {
+            // Stated figures refer to whole parts. A read of one occurrence does not check them.
+            if body_index.is_none() {
+                rd.stated = solidcore_step::validation::read(&ex);
+            }
+            rd.read_materials();
         }
-        rd.read_materials();
         // Roots: product definitions that are nobody's component.
         let child_pds: HashSet<u64> =
             rd.children.values().flatten().filter_map(|n| ex.get(*n).and_then(|e| e.params().get(4)).and_then(Param::as_ref_id)).collect();
-        let mut roots: Vec<u64> =
-            ex.entities.iter().filter(|(id, e)| e.name() == "PRODUCT_DEFINITION" && !child_pds.contains(id)).map(|(id, _)| *id).collect();
-        roots.sort();
+        let roots: Vec<u64> = products.iter().copied().filter(|id| !child_pds.contains(id)).collect();
         // A product that no top-level product reaches (its parent is missing, or it and its parent are components of
         // one another) is never walked: say its structure is left out (its solids still come in).
-        let (cut_off, in_loop) = rd.products_no_root_reaches(&roots);
+        let (cut_off, in_loop) = rd.products_no_root_reaches(&roots, products);
         if let Some(&first) = cut_off.first() {
             let n = cut_off.len();
             let looping = if in_loop { ", and some of them are components of one another" } else { "" };

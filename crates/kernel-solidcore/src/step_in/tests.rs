@@ -8888,6 +8888,22 @@ fn a_parts_material_reaches_a_solid_it_maps() {
            #65=AXIS2_PLACEMENT_3D('',#66,$,$);\n#66=CARTESIAN_POINT('',(0.,0.,0.));\n"
         + &material_property(700, "#50", "Steel", "7850.");
     assert_eq!(cube_with(&mapped), vec![(101, file("Steel", 7.85))]);
+    // The link can be a later record of a complex entity. The index must still
+    // schedule the material reader even if no simple link exists.
+    let complex = mapped
+        .lines()
+        .map(|line| {
+            if line.contains("=PROPERTY_DEFINITION_REPRESENTATION(") {
+                line.replace("=PROPERTY_DEFINITION_REPRESENTATION(", "=(REPRESENTATION_ITEM('')PROPERTY_DEFINITION_REPRESENTATION(")
+                    .replace(");", "));")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_ne!(mapped.trim(), complex);
+    assert_eq!(cube_with(&complex), vec![(101, file("Steel", 7.85))]);
 }
 
 /// Two parts whose shapes are the one representation of the cube, each with a material of its own

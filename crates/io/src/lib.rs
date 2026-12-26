@@ -744,22 +744,23 @@ pub(crate) fn iges_decoder(bytes: &[u8]) -> impl Fn(&[u8]) -> String {
 fn step_pieces(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
     let mut rest = bytes;
     std::iter::from_fn(move || {
-        let find =
-            |from: usize, pattern: &[u8]| rest.get(from..)?.windows(pattern.len()).position(|w| w == pattern).map(|at| from + at + pattern.len());
         let end = match rest {
             [] => return None,
             [b'\'', ..] => {
                 let mut at = 1;
                 loop {
-                    match find(at, b"'") {
+                    match rest.get(at..).and_then(|s| memchr::memchr(b'\'', s)).map(|i| at + i + 1) {
                         Some(next) if rest.get(next) == Some(&b'\'') => at = next + 1,
                         Some(next) => break next,
                         None => break rest.len(),
                     }
                 }
             }
-            [b'/', b'*', ..] => find(2, b"*/").unwrap_or(rest.len()),
-            _ => (1..rest.len()).find(|&at| rest.get(at) == Some(&b'\'') || rest.get(at..at + 2) == Some(b"/*")).unwrap_or(rest.len()),
+            [b'/', b'*', ..] => rest.get(2..).and_then(|s| memchr::memmem::find(s, b"*/")).map_or(rest.len(), |i| i + 4),
+            // Look for the next string or comment in one scan. A slash alone is ordinary text.
+            _ => memchr::memchr2_iter(b'\'', b'/', rest)
+                .find(|&i| i != 0 && (rest.get(i) == Some(&b'\'') || rest.get(i + 1) == Some(&b'*')))
+                .unwrap_or(rest.len()),
         };
         let (piece, after) = rest.split_at_checked(end).unwrap_or((rest, &[]));
         rest = after;
@@ -4577,6 +4578,15 @@ mod tests {
         let text: &[u8] = b"#1=A('it''s',/* a 'note' */'x');'open";
         let pieces: Vec<&[u8]> = step_pieces(text).collect();
         assert_eq!(pieces, [&b"#1=A("[..], b"'it''s'", b",", b"/* a 'note' */", b"'x'", b");", b"'open"]);
+    }
+
+    #[test]
+    fn step_text_scans_across_slashes_doubled_quotes_and_unclosed_comments() {
+        let bytes: &[u8] = b"/a//b/'i''j'/* '/' *//z/*open'";
+        let pieces: Vec<_> = step_pieces(bytes).collect();
+        assert_eq!(pieces, [&b"/a//b/"[..], b"'i''j'", b"/* '/' */", b"/z", b"/*open'"]);
+        let long = [b"01234567".repeat(256).as_slice(), b"/", b"''", b"/*", b"/"].concat();
+        assert_eq!(step_pieces(&long).map(<[u8]>::len).collect::<Vec<_>>(), [2049, 2, 3]);
     }
 
     /// A mesh body beside a solid (#24825): STEP and IGES write the solid and leave the mesh out
