@@ -1229,6 +1229,9 @@ thread_local! {
     /// While a capture step solves its joints ([`keep_failures`]): the digest of what a failed
     /// origin lookup reads of the design besides the model ([`lookup_digest`]).
     static FAILURE_SCOPE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// Whether an origin resolved on this thread looked for a face on every body of the model, as
+    /// it does for a name the side's own component lacks (`face::named_face`).
+    static LOOKED_EVERYWHERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether the solves on this thread may keep their failed lookups with the model states.
     static KEEP_FAILURES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -2179,13 +2182,22 @@ fn resolve_on_part_with<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
         &part
     };
     // Geometry snaps search the component's bodies, but their frames do not depend on the
-    // joint's values: kept for as long as the component's bodies are the same.
+    // joint's values: kept for as long as the component's bodies are the same. A face on none of
+    // them (its body was made a part since) is looked for on every body: such a frame is kept for
+    // as long as all of them are the same (#41805).
     if o.snap.uses_body_only_cache() {
         let kept = origin_key(doc, o, bodies_for);
-        if let Some((key, bodies)) = &kept
-            && let Some(found) = st.origin_frames.get(key, bodies)
-        {
-            return Ok(found);
+        let everywhere = || origin_key(doc, o, &|_| &st.bodies);
+        match kept.as_ref().and_then(|(key, bodies)| st.origin_frames.get(key, bodies)) {
+            Some(Some(found)) => return Ok(found),
+            Some(None) => {
+                if let Some((key, bodies)) = everywhere()
+                    && let Some(Some(found)) = st.origin_frames.get(&key, &bodies)
+                {
+                    return Ok(found);
+                }
+            }
+            None => {}
         }
         // A failure depends on every body of the model (a name its component lacks is looked
         // for on all of them): a capture step's solve keeps it with this very model.
@@ -2195,6 +2207,7 @@ fn resolve_on_part_with<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
         {
             return Err(failed);
         }
+        LOOKED_EVERYWHERE.set(false);
         let made = match resolve_snap(doc, st, o, side, params, false) {
             Ok(made) => made,
             Err(e) => {
@@ -2208,7 +2221,14 @@ fn resolve_on_part_with<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
         };
         st.origin_frames.note_resolved();
         if let Some((key, bodies)) = kept {
-            st.origin_frames.put(key, made, bodies);
+            if LOOKED_EVERYWHERE.get() {
+                st.origin_frames.put(key, None, bodies);
+                if let Some((key, bodies)) = everywhere() {
+                    st.origin_frames.put(key, Some(made), bodies);
+                }
+            } else {
+                st.origin_frames.put(key, Some(made), bodies);
+            }
         }
         return Ok(made);
     }
@@ -2216,8 +2236,9 @@ fn resolve_on_part_with<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
 }
 
 /// What [`ModelState::origin_frames`] keys an origin by: its definition, its component, and each
-/// body of the component's identity and offset, with the bodies themselves to check a hit
-/// against. `None` when a body has no identity to key by.
+/// body of the component's identity, owner and offset, with the bodies themselves to check a hit
+/// against. `None` when a body has no identity to key by. An origin looked for on every body is
+/// keyed by them all: `bodies_for` gives them then.
 fn origin_key<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
     doc: &Document,
     o: &JointOrigin,
@@ -2231,7 +2252,7 @@ fn origin_key<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
     let (mut bodies, mut kept) = (Vec::new(), Vec::new());
     for b in bodies_for(comp) {
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        b.name.hash(&mut h);
+        (&b.name, b.component, b.transferred).hash(&mut h);
         doc.model_body_offset(b).iter().flat_map(|m| m.iter().flatten()).for_each(|v| v.to_bits().hash(&mut h));
         bodies.push(b.geometry_key()?);
         bodies.push(h.finish());

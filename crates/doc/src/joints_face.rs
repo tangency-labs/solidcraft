@@ -88,6 +88,7 @@ fn face_by_name<'a>(doc: &Document, st: &'a ModelState, component: u64, pick: Ve
     // On none of them (the face's body has gone to another component since): wherever the name
     // is now. Never silently resolve onto a different linked component's own bodies (e.g. after
     // single-placement `component.relink` when a face was not matched onto the new source).
+    super::LOOKED_EVERYWHERE.set(true);
     let hit = crate::name_lookup::locate_face(st, name, pick).ok_or_else(|| gone(name))?;
     let body = st.bodies.get(hit.body).ok_or_else(|| gone(name))?;
     if body.component != component
