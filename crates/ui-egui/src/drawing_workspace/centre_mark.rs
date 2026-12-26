@@ -11,7 +11,7 @@ use solidcraft_engine::render::VisualStyle;
 use solidcraft_kernel::api::record::Vec2;
 
 use super::close_panel;
-use super::edge_pick::{self, Of, Picked, Shape};
+use super::edge_pick::{self, Of, Picked, Shape, Want};
 use crate::{SolveApp, drawing_sheet_page::OnScreen};
 
 /// The tool's card, as Detail View's (@Nathan-Dane on #25430 and #25431): one line on what a click
@@ -37,14 +37,19 @@ pub(crate) fn on_sheet(
     clicked: bool,
 ) {
     if clicked {
-        match edge_pick::pick(app, sheet, point, band, true) {
+        match edge_pick::pick_want(app, sheet, point, band, true, Want::Centre) {
             Ok(Some((view, edge))) if markable(app, view, &edge) => mark(app, view, &edge),
-            Ok(Some(_)) => app.set_status(tr!("ui.drawing_centre_mark_tool.not_round").to_owned(), true),
+            Ok(Some((view, edge))) => match rim_of_outline(app, view, &edge, point) {
+                Some(rim) => mark(app, view, &rim),
+                None => app.set_status(tr!("ui.drawing_centre_mark_tool.not_round").to_owned(), true),
+            },
             Ok(None) => say_why_nothing(app, objects, point, band),
             Err(error) => app.set_status(error, true),
         }
     }
-    if let Some((_, edge)) = edge_pick::hovered(app, at, sheet, point, band, true).filter(|(view, edge)| markable(app, *view, edge)) {
+    if let Some((_, edge)) =
+        edge_pick::hovered_want(app, at, sheet, point, band, true, Want::Centre).filter(|(view, edge)| markable(app, *view, edge))
+    {
         edge_pick::paint_pick(painter, at, edge.shape, &edge.stroke);
     }
 }
@@ -75,7 +80,7 @@ fn shaded(app: &SolveApp, view: u64) -> bool {
 pub(super) fn markable(app: &SolveApp, view: u64, edge: &Picked) -> bool {
     let Of::Edge(index) = edge.of else { return false };
     if matches!(edge.shape, Shape::Round(_)) {
-        return edge.has_centre(app);
+        return edge.has_centre(app, None);
     }
     let Ok(drawing) = app.session.drawing("drawing.inspect") else { return false };
     let Ok(resolved) = drawing.resolve_view(view) else { return false };
@@ -83,6 +88,14 @@ pub(super) fn markable(app: &SolveApp, view: u64, edge: &Picked) -> bool {
     resolved.cut.is_none()
         && resolved.breaks.is_none()
         && app.session.doc.can_mark_open_arc(&app.session.model, &edge.body, index, &edge.path, &resolved.basis)
+}
+
+/// Where the click landed on the outline of a round face (a fillet's torus) with no edge drawn under
+/// it: the face's round edge whose circle the outline traces there, picked as that edge (#33115).
+fn rim_of_outline(app: &SolveApp, view: u64, outline: &Picked, point: Vec2) -> Option<Picked> {
+    let Of::Outline(face) = outline.of else { return None };
+    let index = solidcraft_engine::cmd::drawing_traced_edge(&app.session, view, &outline.body, face, &outline.path, &outline.stroke, point, true)?;
+    Some(Picked { of: Of::Edge(index), ..outline.clone() })
 }
 
 /// Marks the centre of `edge` in view `view`, one undo step. A refusal (a part the view leaves

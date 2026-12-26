@@ -16,8 +16,8 @@
 # nightly; the slowest geometry tests and the whole naming corpus run only nightly and in Run
 # workflow (the `ci-merge` profile there). The reference tests and the doc tests run in the merge queue, on main and nightly, not
 # on pull requests (the fast lane, in Select checks); a break there is fixed forward on main. The
-# Windows jobs (D3D12 shaders and app startup) run nightly, and in the merge queue only for a group
-# that changes what they exercise. Windows Clippy (windows-check.yml, cross-checked on Linux) runs for
+# Windows jobs (D3D12 shaders, and app startup) run nightly, and in the merge queue only for a group
+# that changes what each of them exercises. Windows Clippy (windows-check.yml, cross-checked on Linux) runs for
 # every approved pull request, merge group and batch that changes code, so no change lands that does
 # not compile for Windows. The wasm check and browser smoke (up to 45 minutes) run nightly and in
 # the merge queue for a group that touches app dependencies, the web app, assets or the browser
@@ -190,6 +190,11 @@ jobs:
     outputs:
       native: ${{ steps.paths.outputs.native }}
       windows: ${{ steps.paths.outputs.windows }}
+      # Windows D3D12 FXC shaders runs (scripts/ci/windows_shaders.py): graphics code changed. Its `if` and
+      # the `ci` job's check both read this.
+      windows_shaders: ${{ steps.paths.outputs.windows_shaders }}
+      # That job also runs the 3D view crate's own shader tests: the nightly and the release gate only.
+      windows_view: ${{ steps.paths.outputs.windows_view }}
       # The GPU path tests run (see the rule where it is computed). The job's `if` and the `ci` job's check both read this, so they cannot disagree.
       gpu: ${{ steps.paths.outputs.gpu }}
       full: ${{ steps.paths.outputs.full }}
@@ -286,6 +291,7 @@ jobs:
           native=false
           full_run=false
           windows=false
+          windows_shaders=false
           deps=false
           wasm=false
           solidcore=false
@@ -520,6 +526,9 @@ jobs:
             # the nightly runs it whatever changed. A group that can't be compared runs it.
             if git diff --no-renames --name-only -z "$GROUP_BASE_SHA...$GROUP_HEAD_SHA" > "$RUNNER_TEMP/ci-paths"; then
               windows_paths "$RUNNER_TEMP/ci-paths" "$GROUP_BASE_SHA...$GROUP_HEAD_SHA"
+              # The shader job only for a group that changes graphics code; if the script fails, it runs.
+              shaders=$(python3 -I scripts/ci/windows_shaders.py --base "$GROUP_BASE_SHA" --head "$GROUP_HEAD_SHA") || shaders=
+              if [ "$shaders" != windows_shaders=false ]; then windows_shaders=true; fi
               deps_wasm_paths "$RUNNER_TEMP/ci-paths"
               solidcore_paths "$RUNNER_TEMP/ci-paths"
               python_paths "$RUNNER_TEMP/ci-paths"
@@ -542,6 +551,7 @@ jobs:
                 echo "No code changed: repository checks only, no native jobs."
                 native=false
                 windows=false
+                windows_shaders=false
                 deps=false
                 full=true
                 packages=
@@ -550,11 +560,12 @@ jobs:
               fi
             else
               windows=true
+              windows_shaders=true
               deps=true
               wasm=true
               solidcore=true
             fi
-            echo "windows=$windows deps=$deps wasm=$wasm solidcore=$solidcore for $GROUP_BASE_SHA...$GROUP_HEAD_SHA"
+            echo "windows=$windows windows_shaders=$windows_shaders deps=$deps wasm=$wasm solidcore=$solidcore for $GROUP_BASE_SHA...$GROUP_HEAD_SHA"
             # A release's batch (Tickets: batch/<id>-release-jump, the release PR alone on main): when it is
             # exactly one merge onto main of a head that scripts/ci/release_pr.py proves is that main plus the
             # version bump and format fold, its tree is tested main plus a deterministic edit, so nothing is
@@ -583,6 +594,7 @@ jobs:
                   release_batch=$release
                   native=false
                   windows=false
+                  windows_shaders=false
                   deps=false
                   wasm=false
                   solidcore=false
@@ -594,6 +606,7 @@ jobs:
             # The nightly run and Run workflow: everything, Windows included.
             native=true
             windows=true
+            windows_shaders=true
             # Run workflow (a fork's full run too) checks SolidCore as the merge queue does.
             if [ "$EVENT_NAME" = workflow_dispatch ]; then solidcore=true; fi
             # PRs cannot save the wasm cache. Warm it nightly instead of rebuilding after every merge.
@@ -780,6 +793,9 @@ jobs:
             schedule) gpu=true ;;
             workflow_dispatch) if [ "$RELEASE_GATE" != true ]; then gpu=true; fi ;;
           esac
+          # The 3D view crate's own shader tests on Windows: the nightly and the release gate.
+          windows_view=false
+          if [ "$EVENT_NAME" = schedule ] || [ "$RELEASE_GATE" = true ]; then windows_view=true; fi
           # The kernel's loopback tests: when the native checks test a kernel crate. Not on a pull
           # request: its batch runs them before it lands (12-14 to 12-23 December 2026: the only failure
           # in 5 of 2,274 pull request runs).
@@ -814,6 +830,8 @@ jobs:
             echo "loopback=$loopback"
             echo "gpu=$gpu"
             echo "windows=$windows"
+            echo "windows_shaders=$windows_shaders"
+            echo "windows_view=$windows_view"
             echo "oracle=$oracle"
             echo "python=$python"
             echo "typescript=$typescript"
@@ -946,6 +964,8 @@ jobs:
           cargo xtask web-offline-test || echo "::warning title=Web app offline test failed (non-blocking, #14591)::cargo xtask web-offline-test failed; see this step's log. Tracked in #14591."
       - name: Affected-package selection self-test
         run: python3 -I scripts/ci/test_affected.py
+      - name: Windows shader job selection self-test
+        run: python3 -I scripts/ci/test_windows_shaders.py
       - name: Build disk file times self-test
         run: python3 -I scripts/ci/test_warm_target.py
       - name: Merge onto main self-test
@@ -1916,7 +1936,7 @@ jobs:
   windows-fxc:
     name: Windows D3D12 FXC shaders
     needs: [changes, checks, clippy, solidcore-lint]
-    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result) && contains(fromJSON('["success", "skipped"]'), needs.solidcore-lint.result))) && (needs.changes.outputs.windows == 'true') }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result) && contains(fromJSON('["success", "skipped"]'), needs.solidcore-lint.result))) && (needs.changes.outputs.windows_shaders == 'true') }}
     # 16 vCPU: nearly all of this job is a compile from cold, which keeps 8 busy. On 8 it would be the last
     # job of a merge batch to finish.
     runs-on: ${{ vars.CI_RUNNER_WINDOWS || 'blacksmith-16vcpu-windows-2025' }}
@@ -1947,6 +1967,11 @@ jobs:
       # in SolidCraft or FXC; serial runs never hit it.
       # Test targets only: the crate's 85 examples have no tests (clippy checks they compile).
       - run: cargo test -p solidcraft-gpu --lib --bins --tests --profile ci --locked -- --test-threads=1
+      # The shader and drawing tests of the 3D view crate (crates/viewport-gpu), one at a time too. They
+      # take minutes, so the nightly and the release gate run them, not a merge batch.
+      - name: The 3D view's own shader tests
+        if: ${{ !cancelled() && needs.changes.outputs.windows_view == 'true' }}
+        run: cargo test -p solidcraft-viewport-gpu --lib --profile ci --locked -- --test-threads=1
 
   # The Windows app starts D3D12 first and only the backend it uses (a Vulkan driver crashed the
   # app at startup on Intel). Start the real app on the runner (its D3D12 adapter is WARP) with
@@ -2243,6 +2268,7 @@ jobs:
           QUICK: ${{ needs.changes.outputs.quick }}
           QUICK_COMPILE: ${{ needs.quick-compile.result }}
           WINDOWS: ${{ needs.changes.outputs.windows }}
+          WINDOWS_SHADERS: ${{ needs.changes.outputs.windows_shaders }}
           ORACLE_RUN: ${{ needs.changes.outputs.oracle }}
           PYTHON_RUN: ${{ needs.changes.outputs.python }}
           TYPESCRIPT_RUN: ${{ needs.changes.outputs.typescript }}
@@ -2332,8 +2358,10 @@ jobs:
           if [ "$ORACLE_RUN" = true ] || { { [ "$PYTHON_RUN" = true ] || [ "$TYPESCRIPT_RUN" = true ]; } && [ "$NATIVE" != true ]; }; then
             test "$ORACLE" = success
           fi
-          if [ "$WINDOWS" = true ]; then
+          if [ "$WINDOWS_SHADERS" = true ]; then
             test "$WINDOWS_FXC" = success
+          fi
+          if [ "$WINDOWS" = true ]; then
             test "$WINDOWS_BUILD" = success
             test "$WINDOWS_STARTUP" = success
           fi
@@ -2923,13 +2951,54 @@ jobs:
   # failed nor fully passed (cancelled) leaves the issue as it is. The only job that may write issues.
   nightly-alert:
     name: Nightly alert
-    needs: [dependency-advisories, changes, checks-queue, ci, build-tests, gpu-path-tests, action-matrix, action-matrix-determinism, property-tests]
+    needs: [dependency-advisories, changes, checks-queue, ci, build-tests, gpu-path-tests, windows-fxc, action-matrix, action-matrix-determinism, property-tests]
     if: always() && github.event_name == 'schedule'
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
     timeout-minutes: ${{ vars.CI_RUNNER && 15 || 5 }}
     permissions:
       issues: write
+      # To name the pull requests merged since the last nightly that finished.
+      contents: read
+      actions: read
     steps:
+      # Some of the Windows shader tests run in the nightly only, after the merge. When they fail, the
+      # issue names the pull requests merged since the last finished nightly that changed graphics code.
+      # A step of its own with its own limit: if it fails or hangs, the issue is still written.
+      # GitHub's compare gives main's chain of merges between the two nightlies; git then fetches the
+      # file lists of just those commits, without history or contents (a few MB). Not `git fetch
+      # --shallow-since`: a merge of an older pull request ends the history there, and the list is wrong.
+      - name: Find the merged pull requests that changed graphics code
+        id: graphics
+        if: needs.windows-fxc.result == 'failure'
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          GIT_NO_LAZY_FETCH: "1"
+        run: |
+          set -o pipefail
+          prev=$(gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?event=schedule&per_page=20" \
+            --jq "[.workflow_runs[] | select(.id != $GITHUB_RUN_ID and (.conclusion == \"success\" or .conclusion == \"failure\"))] | first | .head_sha // empty")
+          test -n "$prev"
+          cd "$(mktemp -d)"
+          gh api --paginate "repos/$GH_REPO/compare/$prev...$SHA?per_page=100" \
+            --jq '.commits[] | "\(.sha) \(.parents[0].sha) \(.commit.message | split("\n")[0])"' > commits
+          # From this nightly back to the last one by first parents; fails if they don't connect.
+          awk -v at="$SHA" -v stop="$prev" '
+            { parent[$1] = $2; pr[$1] = ($3 == "Merge" && $4 ~ /^#[0-9]+:?$/) ? $4 : "" }
+            END { while (at != stop) { if (!(at in parent)) exit 1; print parent[at], at, pr[at]; at = parent[at] } }' commits > chain
+          git init -q .
+          { echo "$prev"; cut -d' ' -f2 chain; } \
+            | git fetch -q --no-tags --depth=1 --filter=blob:none --stdin "$GITHUB_SERVER_URL/$GH_REPO"
+          while read -r parent sha pr; do
+            changed=$(git diff-tree -r --name-only "$parent" "$sha" -- crates/gpu crates/viewport-gpu crates/viewport \
+              crates/render crates/color crates/doc/src/gpu_plan.rs ':(glob)**/*.wgsl' Cargo.lock)
+            if [ -n "$changed" ]; then echo "${pr:-$sha}"; fi
+          done < chain > found
+          prs=$(tr -d : < found | sort -u | paste -sd , - | sed 's/,/, /g')
+          echo "prs=${prs:-none}" | tee -a "$GITHUB_OUTPUT"
       - name: Open, update or close the nightly issue
         env:
           GH_TOKEN: ${{ github.token }}
@@ -2937,6 +3006,7 @@ jobs:
           RESULTS: ${{ toJSON(needs) }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           SHA: ${{ github.sha }}
+          GRAPHICS_PRS: ${{ steps.graphics.outputs.prs }}
         run: |
           title="Nightly CI is failing"
           failed=$(jq -r 'to_entries[] | select(.value.result == "failure") | .key' <<<"$RESULTS")
@@ -2947,6 +3017,11 @@ jobs:
             body="The nightly run on ${SHA:0:9} failed: $RUN_URL
 
           Failed jobs: $(paste -sd , - <<<"$failed" | sed 's/,/, /g')."
+            if grep -qx windows-fxc <<<"$failed"; then
+              body="$body
+
+          The Windows shader tests failed. Pull requests merged since the last finished nightly that changed the graphics crates, a shader or Cargo.lock: ${GRAPHICS_PRS:-the list could not be read}."
+            fi
             if [ -n "$issue" ]; then
               gh issue comment "$issue" --body "$body"
             else
