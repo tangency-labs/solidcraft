@@ -25012,6 +25012,64 @@ fn a_flat_moved_out_beside_a_hole_between_two_all_but_parallel_sides_closes_the_
     assert!(rel(got, want) < 1e-9, "{got}, expected {want}");
 }
 
+/// (#33940, review) A cross-shaped plate whose two arms are 2e-6 out of line, and side holes that
+/// run through from one side of an arm to the other and part its top: through either arm, through
+/// both, and through the middle as well. The sides of the one arm were run on as whole planes to
+/// the other's, a hair beside its own, and the move was refused.
+///
+/// The expected volumes are those of the same plate drawn at the new height.
+#[test]
+fn a_flat_moved_out_beside_holes_from_side_to_side_of_its_arms_keeps_the_arms_apart() {
+    all_fixes();
+    let cut = |a: Body, b: Body| {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let plate = |height: f64, holes: &[f64]| {
+        let mut b = make_box([0.0; 3], [60.0, 100.0, height]).unwrap();
+        for (x, y) in [
+            (-20.0, -40.0),
+            (40.0, -40.0),
+            (-19.999_998, 65.0),
+            (40.000_002, 65.0),
+        ] {
+            b = cut(b, make_box([x, y, -1.0], [40.0, 75.0, 80.0]).unwrap());
+        }
+        for &y in holes {
+            b = cut(b, x_cylinder(-10.0, y, 11.3, 2.0, 80.0));
+        }
+        b
+    };
+    let mut wrong = Vec::new();
+    for holes in [&[15.0][..], &[85.0], &[15.0, 85.0], &[15.0, 50.0, 85.0]] {
+        for d in [0.9, -0.5] {
+            let b = plate(12.0, holes);
+            let o = order(&b);
+            let top: Vec<usize> = {
+                let k = Kernel::default();
+                let brep = b.lock();
+                (0..o.faces.len())
+                    .filter(|&i| {
+                        let bound = face_bounding_box(&k, &brep, o.faces[i], true).unwrap();
+                        bound.min().z > 11.999
+                    })
+                    .collect()
+            };
+            assert_eq!(top.len(), holes.len() + 1, "the pieces of the top");
+            let moved = offset_faces_with(&b, &o, &top, d, Contract::Proved);
+            let (got, want) = (volume(&b), volume(&plate(12.0 + d, holes)));
+            if moved.is_err() || rel(got, want) > 1e-9 {
+                wrong.push(format!(
+                    "holes {holes:?}, by {d}: {got}, expected {want}, {:?}",
+                    moved.err()
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// (solidcraft#31522) A 60 x 40 x 20 block, its upright edges rounded R and its bottom r > R: the
 /// ball does not roll round the corner, and the corner is a spline patch with one side
 /// collapsed, at the vertex on the bottom face. In the shell the patch's offset is taken on its

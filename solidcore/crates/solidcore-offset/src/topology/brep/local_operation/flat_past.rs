@@ -678,6 +678,7 @@ fn runs_along(s: &AnalyticSupport, n: Vec3) -> bool {
 }
 
 /// An edge of a moved face, and what is beside it.
+#[derive(Clone)]
 struct RimEdge {
     curve: Curve,
     ends: [Option<VertexId>; 2],
@@ -811,21 +812,9 @@ fn closing<'a>(
     }
     // from `p`'s far end to the end it shares with `head`, and from the end `q` shares with
     // `tail` to its far end
-    let parted = |of: &RimEdge, by: &RimEdge| -> Result<Option<[Point3; 2]>> {
-        let (shared, rest): (Vec<&VertexId>, Vec<&VertexId>) = of
-            .ends
-            .iter()
-            .flatten()
-            .partition(|v| by.ends.contains(&Some(**v)));
-        let ([shared], [rest]) = (shared.as_slice(), rest.as_slice()) else {
-            return Ok(None);
-        };
-        Ok(Some([
-            vertex::point(b, **shared)?,
-            vertex::point(b, **rest)?,
-        ]))
-    };
-    let (Some([a, before]), Some([z, after])) = (parted(p, head)?, parted(q, tail)?) else {
+    let (Some(([a, before], _)), Some(([z, after], _))) =
+        (parted(b, p, head)?, parted(b, q, tail)?)
+    else {
         return Ok(None);
     };
     let (Ok(on), Ok(off)) = ((a - before).unitize(), (after - z).unitize()) else {
@@ -871,6 +860,137 @@ fn closing<'a>(
         }
     }
     Ok(Some(lines))
+}
+
+/// The end that `of` shares with its neighbour `by`, then its other end, and the vertex of that.
+/// `None` where they share none, or both.
+fn parted(b: &Brep, of: &RimEdge, by: &RimEdge) -> Result<Option<([Point3; 2], VertexId)>> {
+    let (shared, rest): (Vec<VertexId>, Vec<VertexId>) = of
+        .ends
+        .iter()
+        .flatten()
+        .partition(|v| by.ends.contains(&Some(**v)));
+    let ([shared], [rest]) = (shared.as_slice(), rest.as_slice()) else {
+        return Ok(None);
+    };
+    let ends = [vertex::point(b, *shared)?, vertex::point(b, *rest)?];
+    Ok(Some((ends, *rest)))
+}
+
+/// A loop of a moved face, or the loops of more of them as one ([`across`]).
+struct Outline {
+    /// The moved faces it is of.
+    of: Vec<FaceId>,
+    sides: Vec<RimEdge>,
+    /// The edges on the holes between those faces.
+    over: Vec<RimEdge>,
+}
+
+/// The loop `sides` begun anew at each of its chains of edges on walls that lean: the chain, and
+/// the others from the wall behind it round to the one before it.
+fn chains(sides: &[RimEdge]) -> Vec<(Vec<&RimEdge>, Vec<&RimEdge>)> {
+    let mut out = Vec::new();
+    let mut before = sides.last();
+    for (start, side) in sides.iter().enumerate() {
+        if !side.straight && before.is_some_and(|s| s.straight) {
+            let round = sides.iter().skip(start).chain(sides.iter().take(start));
+            let chain: Vec<&RimEdge> = round.clone().take_while(|s| !s.straight).collect();
+            let rest = round.skip(chain.len()).collect();
+            out.push((chain, rest));
+        }
+        before = Some(side);
+    }
+    out
+}
+
+/// The loops `one` and `two` of different moved faces as one, where a hole from wall to wall is
+/// all that parts them: each of the two walls is one face on both sides of it, and goes on over
+/// the hole. A loop closed by itself there would need the walls to meet ([`closing`]), and two
+/// that run side by side do not.
+fn across(b: &Brep, m: &Moved<'_>, one: &Outline, two: &Outline) -> Result<Option<Outline>> {
+    if one.of.iter().any(|f| two.of.contains(f)) {
+        return Ok(None);
+    }
+    let [ours, theirs]: [Vec<&RimEdge>; 2] = [one, two].map(|o| o.sides.iter().collect());
+    let both: Vec<&RimEdge> = ours.iter().chain(&theirs).copied().collect();
+    for (chain, rest) in chains(&one.sides) {
+        for (beyond, onward) in chains(&two.sides) {
+            let ([q, between @ .., p], [next, others @ .., last]) =
+                (rest.as_slice(), onward.as_slice())
+            else {
+                continue;
+            };
+            let (Some(from), Some(to)) = (&p.on, &q.on) else {
+                continue;
+            };
+            let over: Vec<&RimEdge> = chain.iter().chain(&beyond).copied().collect();
+            let hole = over.first().and_then(|s| s.on);
+            let one_hole = over
+                .iter()
+                .all(|s| matches!((&s.on, &hole), (Some(s), Some(t)) if same_surface(s, t, m.tol)));
+            let planes = [from, to]
+                .iter()
+                .all(|s| matches!(s, AnalyticSupport::Plane { .. }));
+            if !(one_hole && planes && p.faces == next.faces && q.faces == last.faces)
+                || closing(b, m, p, &chain, q, &ours)?.is_some()
+                || closing(b, m, last, &beyond, next, &theirs)?.is_some()
+                || takes_a_wall(b, m, [from, to], &over, &both)?
+            {
+                continue;
+            }
+            let (Some(there), Some(back)) = (
+                one_wall(b, [p, next], [&chain, &beyond])?,
+                one_wall(b, [last, q], [&beyond, &chain])?,
+            ) else {
+                continue;
+            };
+            let kept = |sides: &[&RimEdge]| -> Vec<RimEdge> {
+                sides.iter().map(|s| (*s).clone()).collect()
+            };
+            let mut sides = kept(between);
+            sides.push(there);
+            sides.extend(kept(others));
+            sides.push(back);
+            return Ok(Some(Outline {
+                of: one.of.iter().chain(&two.of).copied().collect(),
+                sides,
+                over: one
+                    .over
+                    .iter()
+                    .chain(&two.over)
+                    .chain(over)
+                    .cloned()
+                    .collect(),
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// The edges `p` and `q` of one plane wall as one: `p` ends at the first of the chain `over`,
+/// and `q` begins at the last of the chain `beyond`. `None` where `q` is not ahead of `p`: then
+/// the two faces are on the inside of what the chains are on (the flat of a round bar, parted by
+/// a slot), and nothing of it is between them.
+fn one_wall(
+    b: &Brep,
+    [p, q]: [&RimEdge; 2],
+    [over, beyond]: [&[&RimEdge]; 2],
+) -> Result<Option<RimEdge>> {
+    let (Some(head), Some(tail), Some(on)) = (over.first(), beyond.last(), &p.on) else {
+        return Ok(None);
+    };
+    let (Some(([a, start], v)), Some(([z, end], w))) = (parted(b, p, head)?, parted(b, q, tail)?)
+    else {
+        return Ok(None);
+    };
+    if (z - a).dot(a - start) <= 0.0 {
+        return Ok(None);
+    }
+    Ok(Some(RimEdge {
+        curve: Stretch::line([start, end], on)?.curve,
+        ends: [Some(v), Some(w)],
+        ..p.clone()
+    }))
 }
 
 /// A loop of a moved face as its straight walls alone draw it, and the edges it was closed over.
@@ -992,8 +1112,9 @@ fn add<'a>(round: &mut Vec<Stretch<'a>>, next: Stretch<'a>, tol: f64) -> Result<
 /// of a moved face has nothing else beside it (a drilled hole, a pocket, the foot of a boss, a
 /// plate's outline), what is on its other side is no part of the move, whatever the other faces
 /// beside the moved ones do. Nor is it where the loop has, in one of its walls, a side hole that
-/// breaks through the moved face ([`closing`]). The loop is swept through the layer as one solid:
-/// its walls need no whole surfaces across the layer, and a plate may have any number of them.
+/// breaks through the moved face ([`closing`]), or a hole from wall to wall between two of them
+/// ([`across`]). The loop is swept through the layer as one solid: its walls need no whole
+/// surfaces across the layer, and a plate may have any number of them.
 fn within_straight_walls(
     k: &mut Kernel,
     b: &mut Brep,
@@ -1004,48 +1125,79 @@ fn within_straight_walls(
     let mut layer = layer;
     let mut told: Vec<FaceId> = Vec::new();
     let mut untold: Vec<FaceId> = Vec::new();
+    let mut inner = Vec::new();
+    let mut outlines: Vec<Outline> = Vec::new();
     for &f in m.picked {
-        let inner = face_ops::calculate_an_internal_point(k, b, f)?;
+        inner.push((f, face_ops::calculate_an_internal_point(k, b, f)?));
         for l in face_ops::loops(b, f, false, None)? {
-            let sides = sides_of(k, b, m, f, l)?;
-            let beside: Vec<FaceId> = sides.iter().flat_map(|s| s.faces.clone()).collect();
-            let Some(rim) = straight_rim(b, m, &sides)? else {
-                untold.extend(beside);
-                continue;
+            let mut outline = Outline {
+                of: vec![f],
+                sides: sides_of(k, b, m, f, l)?,
+                over: Vec::new(),
             };
-            let curves: Vec<Option<&Curve>> = rim.curves.iter().map(Some).collect();
-            let mut prism = create_linear_sweep(k, &curves, m.way, 3.0 * depth, true)?;
-            // a loop round the face, or a hole in it: the edges it was closed over are on the
-            // face's side of it, and no other moved face is on the other
-            let round = holds(k, &mut prism, inner, m.tol)?;
-            let mut fits = true;
-            for side in &rim.over {
-                let along = side.curve.natural_interval();
-                for s in [0.25, 0.5, 0.75] {
-                    let p = side.curve.evaluate_point(k, along.evaluate(s))?;
-                    fits = fits && holds(k, &mut prism, p, m.tol)? == round;
+            // each time one less, until none of them goes on in another
+            let mut apart = Vec::new();
+            while let Some(other) = outlines.pop() {
+                if let Some(one) = across(b, m, &outline, &other)? {
+                    outline = one;
+                    outlines.append(&mut apart);
+                } else {
+                    apart.push(other);
                 }
             }
-            for &other in m.picked.iter().filter(|&&other| other != f) {
-                let p = face_ops::calculate_an_internal_point(k, b, other)?;
-                fits = fits && !round && !holds(k, &mut prism, p, m.tol)?;
-            }
-            if !fits {
-                untold.extend(beside);
-                continue;
-            }
-            untold.extend(rim.over.iter().flat_map(|s| s.faces.iter().copied()));
-            told.extend(beside);
-            // from as far before the layer to as far behind it
-            let mut back = Axis2Placement::IDENTITY;
-            back.set_origin(m.way * -depth);
-            transform(k, &mut prism, &back)?;
-            layer = if round {
-                boolean_intersection(k, layer, prism)?
-            } else {
-                boolean_difference(k, layer, prism)?
-            };
+            outlines.extend(apart.into_iter().rev());
+            outlines.push(outline);
         }
+    }
+    for Outline { of, sides, over } in &outlines {
+        let beside: Vec<FaceId> = sides
+            .iter()
+            .chain(over)
+            .flat_map(|s| s.faces.clone())
+            .collect();
+        let Some(rim) = straight_rim(b, m, sides)? else {
+            untold.extend(beside);
+            continue;
+        };
+        let over: Vec<&RimEdge> = rim.over.into_iter().chain(over).collect();
+        let curves: Vec<Option<&Curve>> = rim.curves.iter().map(Some).collect();
+        let mut prism = create_linear_sweep(k, &curves, m.way, 3.0 * depth, true)?;
+        // a loop round its faces, or a hole in one: the edges it was closed over are on the
+        // faces' side of it, and no other moved face is on the other
+        let mut within = Vec::new();
+        for (f, p) in &inner {
+            within.push((of.contains(f), holds(k, &mut prism, *p, m.tol)?));
+        }
+        let round = within.contains(&(true, true));
+        let mut fits = within.iter().all(|&(ours, inside)| {
+            if ours {
+                inside == round
+            } else {
+                !round && !inside
+            }
+        });
+        for side in &over {
+            let along = side.curve.natural_interval();
+            for s in [0.25, 0.5, 0.75] {
+                let p = side.curve.evaluate_point(k, along.evaluate(s))?;
+                fits = fits && holds(k, &mut prism, p, m.tol)? == round;
+            }
+        }
+        if !fits {
+            untold.extend(beside);
+            continue;
+        }
+        untold.extend(over.iter().flat_map(|s| s.faces.iter().copied()));
+        told.extend(beside);
+        // from as far before the layer to as far behind it
+        let mut back = Axis2Placement::IDENTITY;
+        back.set_origin(m.way * -depth);
+        transform(k, &mut prism, &back)?;
+        layer = if round {
+            boolean_intersection(k, layer, prism)?
+        } else {
+            boolean_difference(k, layer, prism)?
+        };
     }
     told.retain(|g| !untold.contains(g));
     Ok((layer, told))
