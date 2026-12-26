@@ -62,6 +62,9 @@ const METHODS: &[&str] = &[
     "engine.execute",
     "engine.batch",
     "ui.view",
+    // Reads or sets the view only; Conjure's pictures save and put back the user's view with it
+    // (#40017).
+    "ui.camera",
     "ui.render",
     "ui.screenshot",
     "mcp.options",
@@ -1518,6 +1521,20 @@ mod tests {
                 assert_eq!(request_as("control.subscribe", &params, 0, reach), Verdict::Run { change: false }, "{params}");
             }
             assert!(matches!(request_as("control.subscribe", &json!([true]), 0, reach), Verdict::Refuse(_)));
+        }
+    }
+
+    /// #40017: Conjure's pictures read the camera with `ui.camera`, turn the view, then set the
+    /// camera back with it. It changes the view only, so it runs at once, with either reach, and
+    /// counts as no change; its params are named fields like every other request's.
+    #[test]
+    fn the_agents_tools_may_read_and_set_the_camera() {
+        let reply = json!({"target": [1, 2, 3], "yaw": 0.3, "pitch": 0.7, "roll": 0.0, "distance": 120, "fov": 0.0, "up": "z", "frame": null});
+        for reach in [Reach::AppOnly, Reach::OwnFiles] {
+            for params in [json!({}), Value::Null, reply.clone(), json!({"fit": true})] {
+                assert_eq!(request_as("ui.camera", &params, 0, reach), Verdict::Run { change: false }, "{params}");
+            }
+            assert!(matches!(request_as("ui.camera", &json!([[1, 2, 3]]), 0, reach), Verdict::Refuse(_)));
         }
     }
 

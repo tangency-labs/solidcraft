@@ -2593,53 +2593,9 @@ fn app_quit(app: &mut SolveApp, ctx: &egui::Context, q: params::Quit) -> Outcome
 /// `false` frames nothing.
 /// Nothing changes when a field is refused.
 fn camera(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
-    // `frame` is what a reply carries for a design with its own orientation (#6455).
-    const FIELDS: [&str; 9] = ["target", "yaw", "pitch", "roll", "distance", "fov", "up", "frame", "fit"];
-    let o = match p {
-        Value::Null => serde_json::Map::new(),
-        Value::Object(o) => o.clone(),
-        _ => return Err("params must be an object".into()),
-    };
-    if let Some(k) = o.keys().find(|k| !FIELDS.contains(&k.as_str())) {
-        return Err(format!("unknown camera field `{k}` (it takes {})", FIELDS.join(", ")));
-    }
-    // A `frame` key says the frame the angles are in (null: none); a bad one is refused, as the
-    // view commands refuse it (#6455).
-    let stated = solidcraft_viewport::stated_frame(p)?;
-    let mut cam = drawn(app);
+    let o = camera_fields(p)?;
     let sets = o.keys().any(|k| k != "fit");
-    if sets {
-        let mut v = serde_json::to_value(cam).map_err(|e| e.to_string())?;
-        for (k, x) in o.iter().filter(|(k, _)| *k != "fit") {
-            v[k] = x.clone();
-        }
-        cam = serde_json::from_value(v).map_err(|e| format!("bad camera: {e}"))?;
-        // A reply (which always says its frame, null included) from another frame turns into the
-        // active frame, keeping the view it was captured at; a partial update with no `frame` is
-        // read in the active frame. A partial update that does set `frame` reads the fields it
-        // leaves out (the current angles) as if they were in that frame too.
-        let given = stated.unwrap_or(app.cam.frame);
-        if given == app.cam.frame {
-            cam.frame = app.cam.frame;
-        } else {
-            cam = solidcraft_viewport::Camera { frame: given, ..cam }.in_frame(app.cam.frame);
-        }
-        // The distance cap is far past any Fit (so every reply replays) and still finite in f32.
-        if !cam.is_valid() || cam.distance > 1e15 || cam.pitch.abs() > std::f64::consts::FRAC_PI_2 {
-            return Err("the camera must be finite, with a distance up to 1e15 mm and a pitch within ±π/2".into());
-        }
-        // Straight up or down keeps a heading, as the standard views do.
-        let lim = std::f64::consts::FRAC_PI_2 - 1e-6;
-        cam.pitch = cam.pitch.clamp(-lim, lim);
-        // Perspective, its angle and the up axis are settings the camera follows, not its own.
-        if cam.fov != drawn(app).fov {
-            return Err("`fov` follows Perspective view (ui.set {perspective}) and its angle (ui.prefs {perspective_fov})".into());
-        }
-        cam.fov = app.cam.fov;
-        if cam.up != app.cam.up {
-            return Err("`up` follows the up axis preference (ui.prefs {up_axis})".into());
-        }
-    }
+    let cam = if sets { camera_set(app.cam, drawn(app), &o, p)? } else { drawn(app) };
     let fit = match o.get("fit") {
         None | Some(Value::Bool(false)) => None,
         Some(Value::Bool(true)) if !crate::render_workspace::active(app) && crate::viewport::view_bounds(app).is_empty() => {
@@ -2669,6 +2625,87 @@ fn camera(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
         None => {}
     }
     serde_json::to_value(drawn(app).captured()).map_err(|e| e.to_string())
+}
+
+/// A `ui.camera` request's fields, each one it knows (an empty set for no params).
+fn camera_fields(p: &Value) -> Result<serde_json::Map<String, Value>, String> {
+    // `frame` is what a reply carries for a design with its own orientation (#6455).
+    const FIELDS: [&str; 9] = ["target", "yaw", "pitch", "roll", "distance", "fov", "up", "frame", "fit"];
+    let o = match p {
+        Value::Null => serde_json::Map::new(),
+        Value::Object(o) => o.clone(),
+        _ => return Err("params must be an object".into()),
+    };
+    if let Some(k) = o.keys().find(|k| !FIELDS.contains(&k.as_str())) {
+        return Err(format!("unknown camera field `{k}` (it takes {})", FIELDS.join(", ")));
+    }
+    Ok(o)
+}
+
+/// The camera that the fields `o` of a `ui.camera` request `p` set (all but `fit`), over `shown`,
+/// the camera as the window draws it; `own` is the tab's own camera, whose frame, angle and up
+/// axis it keeps. Nothing changes when a field is refused.
+fn camera_set(own: Camera, shown: Camera, o: &serde_json::Map<String, Value>, p: &Value) -> Result<Camera, String> {
+    // A `frame` key says the frame the angles are in (null: none); a bad one is refused, as the
+    // view commands refuse it (#6455).
+    let stated = solidcraft_viewport::stated_frame(p)?;
+    let mut v = serde_json::to_value(shown).map_err(|e| e.to_string())?;
+    for (k, x) in o.iter().filter(|(k, _)| *k != "fit") {
+        v[k] = x.clone();
+    }
+    let mut cam: Camera = serde_json::from_value(v).map_err(|e| format!("bad camera: {e}"))?;
+    // A reply (which always says its frame, null included) from another frame turns into the
+    // active frame, keeping the view it was captured at; a partial update with no `frame` is
+    // read in the active frame. A partial update that does set `frame` reads the fields it
+    // leaves out (the current angles) as if they were in that frame too.
+    let given = stated.unwrap_or(own.frame);
+    if given == own.frame {
+        cam.frame = own.frame;
+    } else {
+        cam = Camera { frame: given, ..cam }.in_frame(own.frame);
+    }
+    // The distance cap is far past any Fit (so every reply replays) and still finite in f32.
+    if !cam.is_valid() || cam.distance > 1e15 || cam.pitch.abs() > std::f64::consts::FRAC_PI_2 {
+        return Err("the camera must be finite, with a distance up to 1e15 mm and a pitch within ±π/2".into());
+    }
+    // Straight up or down keeps a heading, as the standard views do.
+    let lim = std::f64::consts::FRAC_PI_2 - 1e-6;
+    cam.pitch = cam.pitch.clamp(-lim, lim);
+    // Perspective, its angle and the up axis are settings the camera follows, not its own.
+    if cam.fov != shown.fov {
+        return Err("`fov` follows Perspective view (ui.set {perspective}) and its angle (ui.prefs {perspective_fov})".into());
+    }
+    cam.fov = own.fov;
+    if cam.up != own.up {
+        return Err("`up` follows the up axis preference (ui.prefs {up_axis})".into());
+    }
+    Ok(cam)
+}
+
+/// `ui.camera` on a design in a background tab: the same reads and sets as [`camera`], on that
+/// tab's own camera, so an agent working there can put back a view it turned (#40017). `fit`
+/// frames the whole model (`true`); framing chosen occurrences needs the tab shown.
+fn camera_background(session: &solidcraft_engine::Session, cam: &mut Camera, bg: &BackgroundContext<'_>, p: &Value) -> Result<Value, String> {
+    let o = camera_fields(p)?;
+    let shown = |c: &Camera| Camera { fov: bg.view_fov, ..*c };
+    let fit = match o.get("fit") {
+        None | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) if !solidcraft_engine::view::bounds(session).is_ok_and(|b| !b.is_empty()) => {
+            return Err("nothing is shown to fit".into());
+        }
+        Some(Value::Bool(true)) => true,
+        Some(Value::Array(_)) => {
+            return Err(format!("{} `ui.camera` `fit` with occurrences requires the design tab to be active", solidcraft_control::NOT_RUN));
+        }
+        Some(_) => return Err("`fit` must be true, false or a list of occurrences".into()),
+    };
+    if o.keys().any(|k| k != "fit") {
+        *cam = camera_set(*cam, shown(cam), &o, p)?;
+    }
+    if fit {
+        fit_background_camera(session, cam, bg.view_fov);
+    }
+    serde_json::to_value(shown(cam).captured()).map_err(|e| e.to_string())
 }
 
 /// The camera as the window draws it: with the view's angle ([`SolveApp::view_fov`]), or in Render
@@ -2930,6 +2967,7 @@ fn dispatch_background(
         "engine.commands" => wrap(execute_background(session, cam, big_operation, sketch_last_views, bg, "engine.commands", json!({}))),
         "ui.render" => with(p, |q: params::Render| ui_render_background(session, cam, bg, q)),
         "ui.view" => with(p, |q: params::View| ui_view_background(session, cam, bg, q)),
+        "ui.camera" => wrap(camera_background(session, cam, bg, p)),
         "engine.execute" | "command" => with(p, |q: params::Execute| {
             let id = q.command.clone();
             wrap(execute_background(session, cam, big_operation, sketch_last_views, bg, &id, q.params()))
