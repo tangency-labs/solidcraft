@@ -7061,6 +7061,15 @@ fn chain_fingerprint(
         _ => false,
     };
     let fp = if !rolled_back && !f.suppressed && exact_pick { fp ^ exact_face_lookup_salt() } else { fp };
+    // Older sheet features could drop a different body's flat-pattern warning. Replay only
+    // where a warning was present before the feature, leaving clean assemblies' keys alone.
+    let fp = if !rolled_back && st.is_some_and(|s| sheet_after_unsupported_edit(f, s)) {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        "sheet-flat-warning-by-body".hash(&mut h);
+        fp ^ h.finish()
+    } else {
+        fp
+    };
     // An edge flange on a sheet with a cut across a joint rebuilds once (#25042).
     let fp =
         if !rolled_back && !f.suppressed && st.is_some_and(|st| more::edge_flange_on_cut_sheet(f, st)) { fp ^ edge_flange_cut_salt() } else { fp };
@@ -7073,6 +7082,10 @@ fn chain_fingerprint(
     let fp = if !rolled_back && !f.suppressed && copy_replays_hole(doc, f) { fp ^ copy_hole_salt() } else { fp };
     // A SheetUnfold (unfold or refold) on a sheet with flat cuts rebuilds once (#35449).
     if !rolled_back && !f.suppressed && st.is_some_and(|st| more::sheet_unfold_on_cut_sheet(f, st)) { fp ^ refold_cut_salt() } else { fp }
+}
+
+fn sheet_after_unsupported_edit(f: &Feature, before: &ModelState) -> bool {
+    !f.suppressed && f.kind.is_sheet() && before.surface_sheets.iter().any(|sk| sk.altered_by.is_some())
 }
 
 /// Invalidates results whose start face or object limit was chosen from a display mesh.

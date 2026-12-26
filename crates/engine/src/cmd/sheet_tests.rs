@@ -12522,6 +12522,39 @@ fn a_mirror_or_a_join_into_a_sheet_refuses_its_flat_pattern_naming_the_feature()
     assert!((flat(&mut s)["flat_size_mm"][1].as_f64().unwrap_or(0.0) - 75.0).abs() < 1e-9);
 }
 
+/// A pad on one sheet must neither prevent a flange on another nor disappear from the
+/// export checks when that flange builds. A flange on the padded sheet would still lose it.
+#[test]
+fn a_flange_on_another_sheet_keeps_the_padded_sheets_export_warning() {
+    let mut s = Session::default();
+    base(&mut s, 100.0, 60.0);
+    rectangle_tool(&mut s, "Other", [160.0, 0.0], [260.0, 60.0]);
+    run(&mut s, "sheet.flange", json!({"sketch": "Other"}));
+    rectangle_tool(&mut s, "Block", [10.0, 10.0], [20.0, 20.0]);
+    run(&mut s, "solid.extrude", json!({"sketch": "Block", "distance": 10, "operation": "join", "targets": ["Body1"]}));
+    run(&mut s, "sheet.flange", json!({"body": "Body2", "edges": [[260, 30, 2.5]], "height": 20}));
+
+    let check = |s: &mut Session| {
+        assert!(contains(s, [15.0, 15.0, 6.0]), "the pad stays on the first sheet");
+        for command in ["sheet.flat_pattern", "sheet.export_dxf", "sheet.export_bend_table"] {
+            let error = s.execute(command, &json!({"body": "Body1"})).unwrap_err().to_string();
+            assert!(error.contains("can't include Extrude1"), "{error}");
+            run(s, command, json!({"body": "Body2"}));
+        }
+        let error = s.execute("sheet.export_dxf", &json!({"per_body": true})).unwrap_err().to_string();
+        assert!(error.contains("can't include Extrude1"), "{error}");
+    };
+    check(&mut s);
+    let saved = s.model.saved(&s.doc).unwrap();
+    let mut reopened = Session::opened((*s.doc).clone(), Some(&saved));
+    check(&mut reopened);
+    let features = reopened.doc.features.len();
+    let error = reopened.execute("sheet.flange", &json!({"body": "Body1", "edges": [[100, 30, 2.5]], "height": 20})).unwrap_err().to_string();
+    assert!(error.contains("would lose what Extrude1 changed"), "{error}");
+    assert_eq!(reopened.doc.features.len(), features);
+    check(&mut reopened);
+}
+
 /// A fillet on a sheet's corner, a round through the thickness, is an arc of its outline, as
 /// `a_corner_rounded_through_the_sheet_is_an_arc_of_its_outline` has it: the flat pattern draws
 /// the round the body has, and a flange made after it keeps it.

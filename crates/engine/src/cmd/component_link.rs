@@ -3150,14 +3150,14 @@ fn saved_errored_feature(doc: &Document, saved: &solidcraft_doc::SavedModel, val
 }
 
 /// The design in `bytes` as the model cache another build saved for it has it, nothing evaluated
-/// ([`Session::opened_from_another_build`]). `None` when the file keeps no such model, one saved
+/// ([`solidcraft_doc::Model::adopt_for_link_recovery`]). `None` when the file keeps no such model, one saved
 /// while its checks ran, one this build cannot take, or one with a failing feature of its own.
 fn saved_by_another_build(bytes: &[u8], validation: solidcraft_kernel::Validation) -> Option<Session> {
     let (doc, stale) = solidcraft_io::read_design_with_stale_model(bytes)?;
     if stale.is_unchecked() {
         return None;
     }
-    let mut part = Session::opened_from_another_build(doc, &stale, validation).ok()?;
+    let mut part = Session::from_other_build_cache(doc, &stale, validation, solidcraft_doc::Model::adopt_for_link_recovery).ok()?;
     settle_pending_import_checks(&mut part);
     part.model.results.iter().all(|r| r.error.is_none()).then_some(part)
 }
