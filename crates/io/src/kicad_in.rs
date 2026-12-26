@@ -10,6 +10,7 @@
 //! rotation alone. 3D models are authored for the front and get a half turn about X on a back
 //! footprint, which also puts them below the board.
 
+use cad_geom::aabb2::Aabb2;
 use cad_geom::annotation;
 use cad_geom::det;
 use cad_geom::det::DetMath;
@@ -1338,6 +1339,14 @@ fn keep_holes(board: &mut KicadBoard, holes: KicadHoles) {
 /// shape, so a slot counts when its end comes to an edge and not when it only lies beside one.
 fn reaches_an_outline(outlines: &[Vec<[f64; 2]>], drill: &KicadDrill) -> bool {
     solidcraft_feature_holes::ops::board_drill::hole_reaches_loops(drill.center, drill.size, drill.angle, outlines)
+}
+
+/// [`reaches_an_outline`] for a barrel, which is cut exactly: an outline is drawn with chords, so a
+/// drill can cross its arc without reaching them. One that is only near an edge loses nothing to
+/// the cut.
+fn barrel_reaches_an_outline(outlines: &[Vec<[f64; 2]>], drill: &KicadDrill) -> bool {
+    let size = drill.size.map(|side| side.abs() + 2.0 * CURVE_TOLERANCE);
+    reaches_an_outline(outlines, &KicadDrill { size, ..drill.clone() })
 }
 
 /// The matrix that maps a board point (KiCad's Y down) to SolidCraft's Y up.
@@ -3323,8 +3332,9 @@ enum CutoutCut {
 
 /// Cut `drill` out of the board where it reaches the edge of a cutout: the first holes of `region`,
 /// one for each of `boxes` (a box that cannot be told is always near). The cut is the kernel's
-/// exact planar boolean and sees only the cutouts the drill reaches, with the board's outline when
-/// it reaches that too. With `edge` it is cut at that outline even when it reaches no cutout.
+/// exact planar boolean and sees only the cutouts and earlier drills the drill reaches, with the
+/// board's outline when it reaches that too. With `edge` it is cut at that outline even when it
+/// reaches no cutout.
 fn cut_at_cutouts(region: &Region2, boxes: &[Option<Box2>], drill: &Loop2, center: Vec2, reach: f64, edge: bool) -> CutoutCut {
     let at = (Vec2::new(center.x - reach, center.y - reach), Vec2::new(center.x + reach, center.y + reach));
     let reached = |loop_: &Loop2| distance_to_loop(loop_, center).is_some_and(|d| d < reach);
@@ -3332,7 +3342,7 @@ fn cut_at_cutouts(region: &Region2, boxes: &[Option<Box2>], drill: &Loop2, cente
     for (cutout, frame) in region.holes.iter().zip(boxes) {
         if frame.is_none_or(|frame| boxes_meet(at, frame)) && reached(cutout) {
             let Some((lo, hi)) = loop_frame(cutout) else { return CutoutCut::Failed };
-            around = (Vec2::new(around.0.x.min(lo.x), around.0.y.min(lo.y)), Vec2::new(around.1.x.max(hi.x), around.1.y.max(hi.y)));
+            around = box_around(around, (lo, hi));
             near.push(cutout.clone());
         } else {
             far.push(cutout.clone());
@@ -3344,6 +3354,29 @@ fn cut_at_cutouts(region: &Region2, boxes: &[Option<Box2>], drill: &Loop2, cente
     let at_edge = reached(&region.outer);
     if near.is_empty() && !at_edge {
         return CutoutCut::Away;
+    }
+    // The drills cut before that run into this one, or into one that does, open up with it: a hole
+    // left as it was would cross the opening.
+    let mut rest: Vec<(&Loop2, Option<Box2>)> = region.holes.iter().skip(boxes.len()).map(|hole| (hole, loop_frame(hole))).collect();
+    let solid = |outline: &Loop2| Region2 { outer: outline.ccw(), holes: Vec::new() };
+    let mut tools = vec![(solid(drill), Some(at), None)];
+    let mut next = 0;
+    while let Some((tool, frame, _)) = tools.get(next).cloned() {
+        next += 1;
+        rest.retain(|(hole, hole_frame)| {
+            let apart = frame.zip(*hole_frame).is_some_and(|(a, b)| !boxes_meet(a, b));
+            // Two the kernel cannot compare are taken to meet.
+            let meet = !apart
+                && planar_cut(std::slice::from_ref(&tool), &[solid(hole)], solidcraft_kernel::BoolOp::Intersect)
+                    .is_none_or(|common| !common.is_empty());
+            if meet {
+                tools.push((solid(hole), *hole_frame, Some(*hole)));
+                if let Some((lo, hi)) = *hole_frame {
+                    around = box_around(around, (lo, hi));
+                }
+            }
+            !meet
+        });
     }
     let outer = if at_edge {
         region.outer.clone()
@@ -3358,8 +3391,16 @@ fn cut_at_cutouts(region: &Region2, boxes: &[Option<Box2>], drill: &Loop2, cente
         cutout.contains(center) && drill.polyline(CURVE_TOLERANCE).iter().all(on)
     };
     let refused = if near.iter().any(within) { CutoutCut::Away } else { CutoutCut::Failed };
-    let drill = Region2 { outer: drill.ccw(), holes: Vec::new() };
-    let Some(mut pieces) = planar_cut(&[Region2 { outer, holes: near }], &[drill], solidcraft_kernel::BoolOp::Cut) else { return refused };
+    let mut pieces = vec![Region2 { outer, holes: near }];
+    for (tool, frame, earlier) in tools {
+        match (planar_cut(&pieces, &[tool], solidcraft_kernel::BoolOp::Cut), earlier) {
+            (Some(left), _) => pieces = left,
+            // An earlier hole the kernel cannot join to the opening stays as it was: the drill's
+            // own cut stands.
+            (None, Some(hole)) => rest.push((hole, frame)),
+            (None, None) => return refused,
+        }
+    }
     pieces.sort_by(|a, b| b.outer.signed_area().abs().total_cmp(&a.outer.signed_area().abs()));
     for piece in &mut pieces {
         *piece = Region2 { outer: piece.outer.ccw(), holes: piece.holes.iter().map(|hole| hole.ccw().reversed()).collect() };
@@ -3378,7 +3419,7 @@ fn cut_at_cutouts(region: &Region2, boxes: &[Option<Box2>], drill: &Loop2, cente
     };
     far.iter().for_each(|hole| place(hole, &mut board, &mut pieces));
     let cutouts = board.holes.len();
-    region.holes.iter().skip(boxes.len()).for_each(|hole| place(hole, &mut board, &mut pieces));
+    rest.iter().for_each(|(hole, _)| place(hole, &mut board, &mut pieces));
     CutoutCut::Cut { board, cutouts, pieces }
 }
 
@@ -4792,7 +4833,10 @@ fn copper_meshes(
         // Modelled copper through a hole also lines it, from one face of the board to the other.
         if mode == KicadCopper::Mesh && drilled && hole > 0.0 {
             // At the board's edge or a cutout's, only the part on the board, as a pad's.
-            match via_drill(via).filter(|drill| reaches_an_outline(&board.outlines, drill)).map(|drill| cutter.barrel(&drill, true)) {
+            match via_drill(via)
+                .filter(|drill| barrel_reaches_an_outline(&board.outlines, drill))
+                .map(|drill| cutter.barrel_at(&drill, &board.outlines))
+            {
                 Some(Some(pieces)) => pieces.iter().for_each(|piece| add(&mut barrels, &|p| p.add_region(piece, 0.0, thickness))),
                 Some(None) => warnings
                     .push(format!("the barrel of the via at ({:.3}, {:.3}) mm could not be cut to the board: it is left out", center[0], -center[1])),
@@ -4951,7 +4995,7 @@ fn copper_meshes(
         for footprint in &board.footprints {
             let transform = footprint_world(footprint);
             for drill in footprint.pads.iter().filter_map(|pad| pad_drill(&transform, pad)).filter(|drill| drill.plated) {
-                match cutter.barrel(&drill, reaches_an_outline(&board.outlines, &drill)) {
+                match cutter.barrel_at(&drill, &board.outlines) {
                     Some(pieces) => {
                         for piece in &pieces {
                             add(&mut pad_barrels, &|p| p.add_region(piece, 0.0, thickness));
@@ -5410,9 +5454,16 @@ fn boxes_meet(a: Box2, b: Box2) -> bool {
     a.0.x <= b.1.x && b.0.x <= a.1.x && a.0.y <= b.1.y && b.0.y <= a.1.y
 }
 
-/// The board as copper is cut to it: its regions with their cutouts, without the drills, and the
-/// drills by themselves, each with a box so that a cut only sees what is near it. The cuts are the
-/// kernel's exact planar booleans.
+/// The box round two boxes.
+fn box_around(a: Box2, b: Box2) -> Box2 {
+    let both = Aabb2 { min: a.0, max: a.1 }.union(&Aabb2 { min: b.0, max: b.1 });
+    (both.min, both.max)
+}
+
+/// The board as copper is cut to it: its regions with their cutouts, without the drills (but for
+/// an island the drills take away whole, which is not there), and the drills by themselves, each
+/// with a box so that a cut only sees what is near it. The cuts are the kernel's exact planar
+/// booleans.
 struct BoardCutter {
     /// A region, its outline's box and its cutouts' (None: a box that cannot be told, always near).
     regions: Vec<(Region2, Option<Box2>, Vec<Option<Box2>>)>,
@@ -5438,7 +5489,38 @@ impl BoardCutter {
         let mut drills: Vec<KicadDrill> = drills.iter().filter(|drill| drill_region(drill, 0.0).is_some()).cloned().collect();
         drills.sort_by(|a, b| a.center[0].total_cmp(&b.center[0]));
         let reach = drills.iter().map(|drill| drill.size[0].abs().max(drill.size[1].abs()) * 0.5).fold(0.0, f64::max);
-        Self { regions, drills, reach }
+        let mut cutter = Self { regions, drills, reach };
+        let gone: Vec<bool> = cutter.regions.iter().map(|(region, frame, _)| cutter.is_drilled_away(region, *frame)).collect();
+        let mut at = gone.into_iter();
+        cutter.regions.retain(|_| !at.next().unwrap_or(false));
+        cutter
+    }
+
+    /// Is `region` an island in a cutout that its drills leave nothing of? No copper stands where
+    /// it was.
+    fn is_drilled_away(&self, region: &Region2, frame: Option<Box2>) -> bool {
+        let Some(frame) = frame else { return false };
+        // Drills that together are smaller than the island cannot cover it, which settles every
+        // real board without a cut.
+        let covered: f64 = self.drills_near(frame).map(|drill| (drill.size[0] * drill.size[1]).abs()).sum();
+        let area = region.area();
+        if covered < area {
+            return false;
+        }
+        let Some(corner) = region.outer.polyline(CURVE_TOLERANCE).first().copied() else { return false };
+        if !self.regions.iter().any(|(other, _, _)| other.holes.iter().any(|cutout| cutout.contains(corner))) {
+            return false;
+        }
+        let mut left = vec![region.clone()];
+        for drill in self.drills_near(frame) {
+            let cut = drill_region(drill, 0.0).and_then(|drill| planar_cut(&left, &[drill], solidcraft_kernel::BoolOp::Cut));
+            let Some(cut) = cut else { return false };
+            left = cut;
+            if left.is_empty() {
+                return true;
+            }
+        }
+        false
     }
 
     /// The drills whose own box meets `near`.
@@ -5476,6 +5558,14 @@ impl BoardCutter {
         self.on_board(&copper, near)
     }
 
+    /// The barrel of a plated hole (see [`Self::barrel`]), cut to the board where the drill comes to
+    /// one of its `outlines`. One that is only near an edge stays whole when the kernel refuses the
+    /// cut.
+    fn barrel_at(&self, drill: &KicadDrill, outlines: &[Vec<[f64; 2]>]) -> Option<Vec<Region2>> {
+        let cut = self.barrel(drill, barrel_reaches_an_outline(outlines, drill));
+        if cut.is_none() && !reaches_an_outline(outlines, drill) { self.barrel(drill, false) } else { cut }
+    }
+
     /// The barrel of a plated hole: the drill's outline around the opening its plating leaves, one
     /// wall in on every side. Where other holes run into it, their openings are open there too.
     /// At the board's `edge` or a cutout's (a castellated pad) it is the part of the tube on the
@@ -5486,17 +5576,19 @@ impl BoardCutter {
         let center = Vec2::new(drill.center[0], drill.center[1]);
         let (Some(outer), Some(opening)) = (drill_region(drill, 0.0), drill_region(drill, PLATING_THICKNESS)) else { return Some(Vec::new()) };
         let on_board = self.regions.iter().any(|(region, _, _)| region_takes_drill(region, center));
-        // Centred in a cutout, it is cut from what it reaches of the board and of an island in the
-        // cutout, if the kernel can.
-        let from_cutout = || {
+        if !on_board {
+            if !self.regions.iter().any(|(region, _, _)| region.holes.iter().any(|cutout| cutout.contains(center))) {
+                return Some(Vec::new());
+            }
+            // Centred in a cutout, it is cut from what it reaches of the board and of an island in
+            // the cutout. Where the kernel refuses that cut, its barrel cannot be told.
             let reach = drill_reach(drill);
             let refused = |(region, _, boxes): &(Region2, Option<Box2>, Vec<Option<Box2>>)| {
                 matches!(cut_at_cutouts(region, boxes, &outer.outer, center, reach, true), CutoutCut::Failed)
             };
-            self.regions.iter().any(|(region, _, _)| region.holes.iter().any(|cutout| cutout.contains(center))) && !self.regions.iter().any(refused)
-        };
-        if !on_board && !from_cutout() {
-            return Some(Vec::new());
+            if self.regions.iter().any(refused) {
+                return None;
+            }
         }
         let near = drill_box(drill);
         let mut tube = vec![Region2 { outer: outer.outer, holes: vec![opening.outer.reversed()] }];
