@@ -171,7 +171,7 @@ impl Cage {
                 .find(|&(a, b)| key(a, b) == key(e.a, e.b))
                 .ok_or_else(|| bad("invalid boundary"))?;
             if next.insert(a, b).is_some() {
-                return Err(bad("branching boundary"));
+                return Err(bad("two openings touch at a single point; keep a face between them"));
             }
         }
         let mut loops = Vec::new();

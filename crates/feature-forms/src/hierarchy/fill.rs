@@ -164,6 +164,11 @@ impl Hierarchy {
 
     fn check_quad_cap_slot(&self) -> Result<()> {
         self.validate_quad_cap_slots()?;
+        if self.quad_cap_faces().count() >= MAX_QUAD_CAPS {
+            return Err(bad(&format!(
+                "a refined Form holds at most {MAX_QUAD_CAPS} caps, and this would make more; delete a cap or cap fewer openings at once"
+            )));
+        }
         if !self.can_reserve_quad_cap() || (!self.has_quad_cap_history() && self.leaves.contains(&CAP_SLOT)) {
             return Err(bad("this Form cannot allocate another quad cap face"));
         }
@@ -182,7 +187,7 @@ impl Hierarchy {
         face
     }
 
-    /// Replace one interior material disk with a derived cap. The immutable
+    /// Replace each interior material disk the faces make up with a derived cap. The immutable
     /// evaluator stays in place. Only the selected visible leaf owners retire.
     pub fn erase_and_cap(&self, faces: &[usize]) -> Result<Self> {
         self.check_quad_cap_slot()?;
@@ -190,7 +195,7 @@ impl Hierarchy {
             return Err(bad("refined Erase and Fill needs original leaf charts without extrusion or trim walls"));
         }
         if faces.is_empty() || faces.len() > MAX_PICKS {
-            return Err(bad("select 1..256 faces of one four-sided interior region"));
+            return Err(bad("select 1..256 faces of four-sided interior regions"));
         }
         let source = self.skin_layout()?;
         let selected: BTreeSet<_> = faces.iter().copied().collect();
@@ -205,7 +210,7 @@ impl Hierarchy {
             .take(MAX_FILL_CELLS + 1)
             .collect();
         if cells.is_empty() || cells.len() > MAX_FILL_CELLS {
-            return Err(bad("the selected Erase and Fill region exceeds its evaluator cell budget"));
+            return Err(bad("the selected Erase and Fill regions exceed their evaluator cell budget"));
         }
         let (cage, _, _) = self.tags()?;
         let topology = cage.topology()?;
@@ -246,15 +251,24 @@ impl Hierarchy {
             return Err(bad("Erase and Fill changed unrelated evaluator ownership"));
         }
         let rims = cage.boundary_loops_where(|cell| skin.owners.get(cell).is_some_and(Option::is_some))?;
-        let mut matching = rims.iter().filter(|rim| rim.len() == interface.len() && pairs(rim).all(|(a, b)| interface.contains(&(b, a))));
-        let rim =
-            matching.next().filter(|_| matching.next().is_none()).ok_or_else(|| bad("the erased region must expose exactly one new complete rim"))?;
+        let new: Vec<_> = rims.iter().filter(|rim| pairs(rim).any(|(a, b)| interface.contains(&(b, a)))).collect();
         let mut work = MAX_FILL_CELLS;
-        if missing_disk(&cage, &topology, &skin.owners, rim, &mut work)? != cells {
-            return Err(bad("the erased faces must form one complete material disk"));
+        let mut filled = BTreeSet::new();
+        for rim in &new {
+            let region = missing_disk(&cage, &topology, &skin.owners, rim, &mut work)
+                .map_err(|_| bad("an erased region must be one patch with a single rim, not a ring around faces that stay"))?;
+            filled.extend(region);
         }
-        let cap = Self::quad_cap_sides(&topology, &skin, rim, rims.len() == out.quad_cap_faces().count() + 1)?;
-        out.install_quad_cap(cap);
+        if filled != cells {
+            return Err(bad("each erased region must border retained faces"));
+        }
+        let closes_skin = rims.len() == out.quad_cap_faces().count() + new.len();
+        for rim in new {
+            let cap = Self::quad_cap_sides(&topology, &skin, rim, closes_skin)
+                .map_err(|error| bad(&format!("{}; select faces that four whole edges surround, or open the region with Delete Faces", error.0)))?;
+            out.check_quad_cap_slot()?;
+            out.install_quad_cap(cap);
+        }
         out.layout()?;
         Ok(out)
     }
@@ -339,7 +353,10 @@ impl Hierarchy {
         if rim.len() > MAX_FILL_CELLS {
             return Err(bad("refined hole rim budget exceeded"));
         }
-        let mut ordered = free_rim_sides(topology, layout, rim, 4, false)?;
+        let mut ordered = free_rim_sides(topology, layout, rim, rim.len(), false)?;
+        if ordered.len() != 4 {
+            return Err(bad(&format!("a cap needs a rim of exactly four edges, and this one has {}", ordered.len())));
+        }
         ordered.reverse();
         let sides = ordered
             .into_iter()

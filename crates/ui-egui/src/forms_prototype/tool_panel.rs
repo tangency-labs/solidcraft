@@ -245,7 +245,7 @@ fn form_state_unavailable(form: &solidcraft_engine::forms_prototype::Form, mode:
         if cfg!(target_arch = "wasm32") {
             return Some("forms.fill.erase_desktop_required");
         }
-        if !hierarchy.supports_hole_restoration() || form.matching.is_some() || form.symmetry.is_some() {
+        if !hierarchy.supports_hole_restoration() || form.matching.is_some() {
             return Some("forms.fill.erase_refined_unavailable");
         }
     }
@@ -314,8 +314,12 @@ pub(super) fn topology_unavailable(app: &SolveApp, tool: &str) -> Option<&'stati
         return Some(reason);
     }
     let cap_selected = surface::cap_selected(app);
-    if tool == "delete_faces" && cap_selected {
-        if app.forms_prototype.elements.len() != 1 {
+    if tool == "delete_faces"
+        && let Some(cap) = surface::selected_cap(app)
+    {
+        // With symmetry on, the cap's copies may be selected too: they go with it.
+        let caps = form.mirror_face_selection(&[cap]).unwrap_or_default();
+        if !app.forms_prototype.elements.iter().all(|element| matches!(element, Element::Face(face) if caps.contains(face))) {
             return Some("forms.fill.select_cap_only");
         }
         if cfg!(target_arch = "wasm32") {
@@ -1565,6 +1569,48 @@ mod tests {
         assert_eq!(app.session.forms_prototype.as_ref().unwrap().inspect()["undo"], undo);
         assert_eq!(app.forms_prototype.elements, picked);
         assert_eq!(app.forms_prototype.pivot, Some(pivot));
+    }
+    /// With symmetry on the panel offers the tool and sends the picked side only: the command caps
+    /// the copy too. The sheet has six rows of four faces, mirrored about Y: face 5 in row 1 has its copy, 17, in row 4.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn refined_erase_and_fill_is_offered_with_symmetry_and_previews_both_caps() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.run("form.prototype.create", json!({"primitive":"face","dimensions":[8,12,1],"segments":[4,6,1],"levels":0})).unwrap();
+        app.run("form.prototype.symmetry", json!({"axis":1})).unwrap();
+        app.run("form.prototype.refine", json!({"faces":[0],"counts":[2,2]})).unwrap();
+        let before = app.session.forms_prototype.as_ref().unwrap().definition();
+        let picked = BTreeSet::from([Element::Face(5)]);
+        app.forms_prototype.elements = picked.clone();
+        selection::sync(&mut app);
+        assert_eq!(unavailable(&app, Mode::EraseFill), None);
+        start(&mut app, Mode::EraseFill);
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        let request = params(&app, &state).unwrap();
+        assert_eq!(request["topology"]["faces"], json!([5]));
+        state.desired = Some(request.clone());
+        compute(&mut app, &egui::Context::default(), &mut state, request);
+        let work = state.pending.take().unwrap();
+        let result = work.done.recv().unwrap();
+        let (tx, done) = std::sync::mpsc::channel();
+        tx.send(result).unwrap();
+        state.pending = Some(Pending { done, ..work });
+        app.forms_prototype.tool_panel = Some(state);
+        tick(&mut app);
+        let state = app.forms_prototype.tool_panel.as_ref().unwrap();
+        assert!(state.error.is_none(), "{:?}", state.error);
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        assert_eq!(form.hierarchy.as_ref().unwrap().quad_cap_faces().count(), 2);
+        assert!(form.logical.faces[5].is_empty() && form.logical.faces[17].is_empty());
+        // Delete Faces takes a cap with its copy, but no ordinary face beside them.
+        let caps: BTreeSet<_> = form.hierarchy.as_ref().unwrap().quad_cap_faces().map(Element::Face).collect();
+        app.forms_prototype.elements = caps.clone();
+        assert_eq!(topology_unavailable(&app, "delete_faces"), None);
+        app.forms_prototype.elements.insert(Element::Face(6));
+        assert_eq!(topology_unavailable(&app, "delete_faces"), Some("forms.fill.select_cap_only"));
+        cancel(&mut app);
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().definition(), before);
+        assert_eq!(app.forms_prototype.elements, picked);
     }
     #[cfg(not(target_arch = "wasm32"))]
     #[test]

@@ -156,12 +156,16 @@ surface normal and parameter direction. Each edit drives the cap's rim and
 rebuilds the cap; the whole cap is not constrained to move rigidly. Edits whose
 CAD seams cannot be rebuilt are refused without changing the Form or its Undo
 history. Dragging uses a background worker and keeps one Undo step.
-To remove a cap, select only the cap face and
+To remove a cap, select only the cap face, or it and its copies, and
 choose **Delete Faces** or press Delete. Undo restores the cap. Capping the
 same rim again creates a new face ID. Browser cap-face transforms remain
 unavailable; edits to their rim use a background worker when CAD validation
-is required. Extrusion, Match and symmetry require a Form without a derived
-cap. Bridge also requires a Form without retired cap faces. Scripts can use
+is required. Extrusion and Match require a Form without a derived cap, and
+New cap a Form without symmetry. With symmetry on, moving or deleting a cap
+does the same to its copies. Symmetry can be turned on for a capped Form when
+every cap has a cap as its copy and the hidden points under the erased faces
+match too; two bumps of different height leave points that do not. Bridge also
+requires a Form without retired cap faces. Scripts can use
 `fill_mode: "new_cap"` or `tool: "delete_faces"` with the cap face ID in
 `form.prototype.topology`.
 
@@ -229,12 +233,22 @@ refinement into regular quads. Scripts pass `segments`, `offset` and `blend`
 with `tool: "bridge"` in `form.prototype.topology`; without them Bridge
 makes one row between the nearest points.
 
-On a refined Form, select the faces of one four-sided interior region and
-choose **Erase and Fill**. Apply replaces that region with a new cap over the
-exposed rim in one Undo step. Other openings and caps keep their state.
-Cancel restores the original faces and selection. The underlying subdivision controls remain in
-the evaluator to preserve the surrounding skin. This operation takes a single
-region on an independent Form without symmetry, extrusion or a trim wall.
+On a refined Form, select the faces of one or more four-sided interior regions
+and choose **Erase and Fill**. Apply replaces each region with a new cap over
+its exposed rim in one Undo step. With symmetry on, the copies of the selected
+faces are erased and capped in the same step; a region that is its own copy
+gets one cap. Other openings and caps keep their state. Cancel restores the
+original faces and selection. The underlying subdivision controls remain in
+the evaluator to preserve the surrounding skin. A region is four-sided when
+its rim has exactly four edges once its faces are gone: one face, or all the
+faces that refining one face made. A corner of a neighbouring face in the
+middle of a side splits that side in two, so two faces side by side are
+refused, with the number of edges. Regions must not touch each other, an
+opening or a cap, not even at a point. A Form holds at most eight caps, copies
+included, so with more than eight sectors no region can be capped. This
+operation needs a Form without Match, extrusion or a trim wall. If one region
+or copy cannot be capped, the whole step is refused and the Form stays as it
+was.
 
 To **Collapse** a refined boundary side in the desktop editor, select both
 free endpoints of one planar leaf side. The midpoint stays on the fitted
@@ -718,8 +732,8 @@ an active Form for export does not finish or mutate the live editor.
 
 ## Known gaps and review boundaries
 
-- With symmetry on, Insert Point, Bridge, Weld, Unweld, refined Erase and Fill,
-  Collapse, New cap, derived caps, trim walls and Form Surface stay unavailable.
+- With symmetry on, Insert Point, Bridge, Weld, Unweld, Collapse, New cap,
+  trim walls and Form Surface stay unavailable.
   Circular symmetry also refuses Match and refined Insert Loop, and does not
   keep a mirror inside each sector. With as many sectors as faces around the
   axis, a side face touches its own copies, so it extrudes along the axis only.
@@ -757,8 +771,9 @@ an active Form for export does not finish or mutate the live editor.
 - Mixed-depth whole-loop insertion follows stations on the subdivision grid.
   Off-grid cuts, some chart-corner transitions, dissolved seams and trim walls
   require additional topology support. Mirrored strips must use compatible
-  stations and seam directions where they overlap. Refined Fill Hole and
-  Erase and Fill add four-sided caps one opening at a time. The separate Weld
+  stations and seam directions where they overlap. Refined Fill Hole adds
+  a four-sided cap to one opening at a time. Caps with more than four edges on
+  their rim are not supported. The separate Weld
   command joins two saved refined Forms at coincident rims. Interior Collapse
   and the in-editor Weld and Thicken tools still require a base cage.
 - Region selection requires complete exact face and guide mappings. Unsupported
