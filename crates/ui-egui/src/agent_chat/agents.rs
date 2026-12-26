@@ -420,6 +420,7 @@ pub const OPENAI_PRESETS: &[ApiPreset] = &[
     ApiPreset { name: "bf16.ai", base_url: "https://api.bf16.ai/v1" },
     ApiPreset { name: "Cheaper Inference", base_url: "https://api.cheaperinference.com/v1" },
     ApiPreset { name: "DeepSeek", base_url: "https://api.deepseek.com" },
+    ApiPreset { name: "dory2-metal", base_url: "http://localhost:8427/v1" },
     ApiPreset { name: "Google Gemini", base_url: "https://generativelanguage.googleapis.com/v1beta/openai" },
     ApiPreset { name: "Hopscotch", base_url: "https://api.hopscotchlabs.ai/v1" },
     ApiPreset { name: "LLMTR", base_url: "https://llmtr.com/v1" },
@@ -624,6 +625,9 @@ mod tests {
         assert!(presets(Protocol::OpenAi).iter().all(|p| !p.name.is_empty() && p.base_url.starts_with("http")));
         assert!(
             presets(Protocol::OpenAi).iter().any(|p| p.name == "Rapid-MLX" && p.base_url == "http://localhost:8000/v1" && key_safe_for(p.base_url))
+        );
+        assert!(
+            presets(Protocol::OpenAi).iter().any(|p| p.name == "dory2-metal" && p.base_url == "http://localhost:8427/v1" && key_safe_for(p.base_url))
         );
         assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == "Mammouth AI" && key_safe_for(p.base_url)));
         assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == "Mistral AI" && p.base_url == "https://api.mistral.ai/v1"));
