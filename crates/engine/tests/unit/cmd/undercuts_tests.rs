@@ -156,7 +156,7 @@ fn bad_calls_are_refused() {
         (json!({"max_steps": 0}), "`max_steps`"),
         (json!({"body": 5}), "`body`"),
         (json!({"body": "Nope"}), "no body `Nope`"),
-        (json!({"pul": [1, 0, 0]}), "pul"),
+        (json!({"pul": [1, 0, 0]}), "`pul`"),
     ] {
         let e = refused(&mut s, p.clone());
         assert!(e.contains(says), "{p}: {e}");

@@ -69,7 +69,8 @@ pub struct UndercutFace {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum UncheckedReason {
-    /// It is neither flat nor a round cylinder.
+    /// It is neither flat nor a round cylinder. One in a hollow without a way out is listed
+    /// under `sealed` instead.
     CurvedFace,
     /// The face or one of its edges can't be read, or its outline has a gap.
     Unreadable,
@@ -105,15 +106,17 @@ pub struct Undercuts {
     pub undercuts: Vec<UndercutFace>,
     /// The faces to look at: the area found may be a real undercut or the method's own error.
     pub possible_undercuts: Vec<UndercutFace>,
-    /// The faces of sealed hollows, by index.
+    /// The faces of hollows without a way out, by index, curved ones too.
     pub sealed: Vec<usize>,
     /// The faces, or parts of faces, that could not be judged.
     pub unchecked: Vec<UncheckedFace>,
-    /// "Free" means free down to this size, in mm.
+    /// "Free" means free down to this size, in mm. It is 0.004, and more where a tall wall
+    /// leans a little off the pull.
     pub free_tolerance_mm: f64,
     /// The steps the check took.
     pub steps: u64,
-    /// The limit on the work ran out.
+    /// The limit on the work ran out. `unchecked` may still be empty, when only the work on the
+    /// errors was left: read `complete`.
     pub limit_reached: bool,
     /// Every face was judged and the limit was not reached.
     pub complete: bool,

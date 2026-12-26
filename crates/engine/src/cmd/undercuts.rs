@@ -21,7 +21,7 @@ const CMD: &str = "inspect.undercuts";
 
 /// Steps a check may take where it holds up the window: in the browser, and on the desktop's
 /// window thread. About half a second of a release build on a desktop, where a plate of 256 posts
-/// takes 458 million steps and 2.5 to 3 s; a browser is assumed to be several times slower.
+/// takes 513 million steps and about 3 s; a browser is assumed to be several times slower.
 const WINDOW_WORK: u64 = 100_000_000;
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Find Undercuts", crate::checked!("inspect.undercuts", undercuts))
@@ -40,9 +40,12 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Find Undercuts", 
          Free means free down to `free_tolerance_mm`; it is not a proof. \
          The part is free of undercuts only when `clear` is true. Look at every place in `possible_undercuts`: it may be a real undercut or the method's own error. \
          `approximate` areas come with `error_estimate_mm2`, an estimate and not a bound. \
+         It is null when it could not be worked out. \
          `max_steps` ends a long check early and lists the rest under `unchecked`. Use it from a script, where nobody can press Stop. \
          A cone, ball, ring or free-form face is listed under `unchecked`, and so is what it may block. In the browser, and when the check runs on the window's own \
-         thread, a long check ends early and lists the rest there too.",
+         thread, a long check ends early and lists the rest there too. \
+         When `limit_reached` is true `unchecked` may still be empty, because the limit can also end the work on the errors: read `complete`. \
+         A curved face in a hollow without a way out is listed under `sealed`.",
     )];
 
 /// The lower of the two, where both are given.
