@@ -2950,10 +2950,40 @@ pub(crate) fn joins(body: &Body) -> Result<Vec<Option<bool>>> {
 /// it is tangent to where the wall meets its face) is a crease everywhere else, which is not
 /// smooth; nor is a cusp, its faces folded back on each other (outward normals opposite), which
 /// SMLib rounds like any other edge, nor an edge with other than two uses. Decided by
-/// solidcore's exact test ([`solidcore_ops::tangent::edges_smooth_ordered`]); an edge it leaves
-/// undecided is not smooth, as the tangent chain reads it ([`chain_of`]).
+/// solidcore's exact test ([`solidcore_ops::tangent::edges_proved_smooth_ordered`]); an edge it
+/// leaves undecided is not smooth, as the tangent chain reads it ([`chain_of`]), and one it will not
+/// decide is not either. A cancel or a spent budget stops the work.
 pub(crate) fn smooth_joins(body: &Body, edges: &[usize]) -> Result<Vec<bool>> {
-    Ok(edges_within(body, edges, TANGENT)?.into_iter().map(|s| s == Some(true)).collect())
+    if edges.is_empty() {
+        return Ok(Vec::new());
+    }
+    // (another kernel's own answer, as in [`edges_within`])
+    if let Some(given) = body.held_edges_within(edges, TANGENT) {
+        return Ok(given.into_iter().map(|s| s == Some(true)).collect());
+    }
+    let form = body.ops_body_result("smooth edges", || KernelError::Invalid("a mesh body has no smooth edges".into()))?;
+    let (ops, order) = &*form;
+    each_or_all(edges, false, |some| solidcore_ops::tangent::edges_proved_smooth_ordered(ops, order, some, TANGENT))
+}
+
+/// What `decide` answers for `edges`, asked together, and where the kernel will not decide one of
+/// them edge by edge, so the others keep theirs: that one's answer is then `unsaid`. A cancel or a
+/// spent budget ([`stops`]) stops the work.
+fn each_or_all<T: Copy>(edges: &[usize], unsaid: T, decide: impl Fn(&[usize]) -> solidcore_ops::Result<Vec<T>>) -> Result<Vec<T>> {
+    let failed = |e| crate::body::ops_failure("deciding which edges are smooth", e);
+    match decide(edges) {
+        Ok(all) => Ok(all),
+        Err(e) if stops(&e) => Err(failed(e)),
+        Err(_) if edges.len() == 1 => Ok(vec![unsaid]),
+        Err(_) => edges
+            .iter()
+            .map(|&e| match decide(&[e]) {
+                Ok(one) => Ok(one.first().copied().unwrap_or(unsaid)),
+                Err(e) if stops(&e) => Err(failed(e)),
+                Err(_) => Ok(unsaid),
+            })
+            .collect(),
+    }
 }
 
 /// Whether each of `edges` (record edges of `body`) has its faces meeting within `angle`
@@ -2973,21 +3003,7 @@ pub(crate) fn edges_within(body: &Body, edges: &[usize], angle: f64) -> Result<V
     }
     let form = body.ops_body_result("smooth edges", || KernelError::Invalid("a mesh body has no smooth edges".into()))?;
     let (ops, order) = &*form;
-    let failed = |e| crate::body::ops_failure("deciding which edges are smooth", e);
-    match solidcore_ops::tangent::edges_smooth_ordered(ops, order, edges, angle) {
-        Ok(all) => Ok(all),
-        Err(e) if stops(&e) => Err(failed(e)),
-        Err(_) if edges.len() == 1 => Ok(vec![None]),
-        // One edge the kernel will not decide: ask edge by edge, so the others keep theirs.
-        Err(_) => edges
-            .iter()
-            .map(|&e| match solidcore_ops::tangent::edges_smooth_ordered(ops, order, &[e], angle) {
-                Ok(one) => Ok(one.first().copied().flatten()),
-                Err(e) if stops(&e) => Err(failed(e)),
-                Err(_) => Ok(None),
-            })
-            .collect(),
-    }
+    each_or_all(edges, None, |some| solidcore_ops::tangent::edges_smooth_ordered(ops, order, some, angle))
 }
 
 /// Whether solidcore's failure stops the work (a cancel, a spent budget, a bad argument), rather

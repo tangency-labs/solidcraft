@@ -1152,6 +1152,7 @@ pub type ExtensionTry<'a> = dyn Fn(&usize) -> Option<(Body, History)> + Sync + '
 /// is capped across that end, so the round's sharp edge stops there in a flat face; a capped
 /// try that fails is followed by a shorter one, one that does not close ends the search. `None`
 /// where no try closes the loop; a try that fails is passed over like one that does not close.
+/// Faces in several pieces, not joined across edges, have no try made for them.
 ///
 /// The four tries without caps share nothing (each edits a copy of `body`), so `first` makes
 /// them: given their places in that order and the try itself, it answers with what the first
@@ -1159,13 +1160,16 @@ pub type ExtensionTry<'a> = dyn Fn(&usize) -> Option<(Body, History)> + Sync + '
 /// each other.
 ///
 /// # Errors
-/// [`Error::Cancelled`] when the work is cancelled; the error of the body's box.
+/// [`Error::Cancelled`] when the work is cancelled; the error of the body's box or its faces.
 pub fn remove_extending_neighbours_retrying(
     body: &Body,
     order: &Order,
     faces: &[usize],
     first: impl FnOnce(&[usize], &ExtensionTry<'_>) -> Option<(Body, History)>,
 ) -> Result<Option<(Body, History)>> {
+    if !in_one_piece("remove_extending_neighbours_retrying", body, order, faces)? {
+        return Ok(None);
+    }
     let passed_over = |e: Error| match e {
         Error::Cancelled => Err(e),
         _ if crate::cancel::is_cancelled() => Err(Error::Cancelled),
@@ -1221,7 +1225,7 @@ pub fn remove_extending_neighbours_retrying(
 /// the same way. Where a wall runs on past a corner beside the ring (two rounds of a foot on a
 /// curved floor end at other heights there), the faces along the ring are rebuilt whole, so that
 /// it is cut back at the corner. `None` where the selection is no such ring or no distance closes
-/// it.
+/// it; faces in several pieces, not joined across edges, are no ring.
 ///
 /// # Errors
 /// [`Error::Cancelled`] when the work is cancelled; the error of the body's box;
@@ -1232,6 +1236,9 @@ pub fn remove_ring_extending_neighbours(
     faces: &[usize],
     first: impl FnOnce(&[usize], &ExtensionTry<'_>) -> Option<(Body, History)>,
 ) -> Result<Option<(Body, History)>> {
+    if !in_one_piece("remove_ring_extending_neighbours", body, order, faces)? {
+        return Ok(None);
+    }
     let shorter = read_body("remove_ring_extending_neighbours", body, |k, b| {
         solidcore::blend::feature_executive::shorter_ext_dists(k, b)
     })?;
@@ -1312,6 +1319,34 @@ enum Boundary {
     /// Two loops neither of which closes alone: the neighbours along one meet those along the
     /// other.
     Ring,
+}
+
+/// Whether record faces `faces` hang together across the edges they share. A removal closes one
+/// feature, the faces the kernel reaches from the first across such edges, and does nothing for a
+/// selection in several pieces ([`remove_extended_feature`]); this says so without a copy of the
+/// body.
+fn in_one_piece(call: &'static str, body: &Body, order: &Order, faces: &[usize]) -> Result<bool> {
+    let picked = faces
+        .iter()
+        .map(|&i| order::face(order, i))
+        .collect::<Result<Vec<_>>>()?;
+    read_body(call, body, |_, b| {
+        let mut apart: HashSet<FaceId> = picked.iter().copied().collect();
+        let mut next: Vec<FaceId> = picked.first().copied().into_iter().collect();
+        for f in &next {
+            apart.remove(f);
+        }
+        while let Some(f) = next.pop() {
+            for e in face_p4::edges(b, f, None, false, None)? {
+                next.extend(
+                    edge::faces(b, e, None)?
+                        .into_iter()
+                        .filter(|g| apart.remove(g)),
+                );
+            }
+        }
+        Ok(apart.is_empty())
+    })
 }
 
 /// Whether face `f` lies between material and none.

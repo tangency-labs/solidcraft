@@ -13,6 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::body::Body;
+use crate::delete_face::unexplained;
 use crate::history::FaceOrigin;
 use crate::{KernelError, Result, delete_faces, knowing_earlier_bodies};
 
@@ -108,9 +109,12 @@ pub fn delete_rounds(body: &Body, limit: f64, before: Vec<Option<(usize, Body)>>
             // gone with the rounds taken off before them
             taken.extend(ask);
         } else {
+            #[cfg(test)]
+            tests::ASKED.with(|n| n.set(n.get() + 1));
             let on = steps.last().unwrap_or(body);
-            let healed =
-                if steps.is_empty() { knowing_earlier_bodies(before.clone(), || delete_faces(on, &faces)) } else { delete_faces(on, &faces) };
+            // only a set refused on its own is told why
+            let heal = || if ask.len() > 1 { unexplained(|| delete_faces(on, &faces)) } else { delete_faces(on, &faces) };
+            let healed = if steps.is_empty() { knowing_earlier_bodies(before.clone(), heal) } else { heal() };
             match healed {
                 Ok(healed) => {
                     now.step(&healed)?;

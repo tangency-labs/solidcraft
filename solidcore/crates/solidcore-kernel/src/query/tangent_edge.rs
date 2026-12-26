@@ -6,7 +6,7 @@
 //!
 //! | Rust                    | Upstream |
 //! |-------------------------|----------|
-//! | [`tangent_all_along`]   | (none)   |
+//! | [`tangent_all_along`], [`tangent_proved`] | (none) |
 //! | [`Tangency`]            | (none)   |
 //! | [`g2_all_along`], [`G2`] | (none)   |
 //! | `bernstein_roots` (private) | (none) |
@@ -112,7 +112,9 @@
 //! positive (its enclosure loose, not its value), the box is its control points' hull.
 //!
 //! **The cost.** Each piece between the pcurves' knots is decided on a budget of `MAX_POINTS`
-//! evaluations; a piece past it is [`Tangency::Undecided`], not an error.
+//! evaluations; a piece past it is [`Tangency::Undecided`], not an error. A part left undecided
+//! does not end the decision, as a witness further on makes the edge not tangent; for a caller
+//! that asks only for proved tangency both answers are the same, so [`tangent_proved`] ends there.
 //!
 //! **Platforms.** The points use the platform's `cos`, the bounds its `ln`, `atan`, `atan2` and
 //! `acos`, each taken within 2 ulps: the verdicts are sound on any platform where that holds
@@ -2192,6 +2194,33 @@ pub fn tangent_all_along(
     decide(k, b, e, max_angle, &mut Counts::default())
 }
 
+/// Whether [`tangent_all_along`] is [`Tangency::Tangent`], asked alone: it ends at the first part of
+/// the edge left undecided, where that one goes on over the rest for a witness. On a free-form
+/// round whose definition is enclosed nowhere, that is a few parts instead of over a minute.
+///
+/// # Errors
+///
+/// As [`tangent_all_along`], for the parts looked at.
+pub fn tangent_proved(k: &Kernel, b: &mut Brep, e: EdgeId, max_angle: f64) -> Result<bool> {
+    proved(k, b, e, max_angle, &mut Counts::default())
+}
+
+/// [`tangent_proved`], counting into `counts`.
+///
+/// # Errors
+///
+/// As [`tangent_proved`].
+pub fn proved(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    max_angle: f64,
+    counts: &mut Counts,
+) -> Result<bool> {
+    let found = decide_to(k, b, e, max_angle, counts, End::Undecided)?;
+    Ok(found == Some(Tangency::Tangent))
+}
+
 /// Points [`sampled_tangency`] reads on each piece between the pcurves' knots, its ends
 /// included.
 const SAMPLED_POINTS: usize = 9;
@@ -2243,6 +2272,8 @@ pub struct Counts {
     pub not_enclosed: usize,
     /// Points evaluated on the pieces between the pcurves' knots that hold no witness.
     points: usize,
+    /// Parts looked at, halved ones included.
+    parts: usize,
 }
 
 impl Counts {
@@ -2251,6 +2282,21 @@ impl Counts {
     pub const fn points(&self) -> usize {
         self.points
     }
+
+    /// Parts looked at across the edge's pieces, halved ones included.
+    #[must_use]
+    pub const fn parts(&self) -> usize {
+        self.parts
+    }
+}
+
+/// Where [`decide_to`] ends, short of a witness.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// With every part looked at.
+    All,
+    /// At the first part left undecided.
+    Undecided,
 }
 
 /// Counts one point against [`POLL_POINTS`], polling the kernel's cancel token (bounded work
@@ -2289,6 +2335,18 @@ pub fn decide(
     e: EdgeId,
     max_angle: f64,
     counts: &mut Counts,
+) -> Result<Option<Tangency>> {
+    decide_to(k, b, e, max_angle, counts, End::All)
+}
+
+/// [`decide`], ending at `end`.
+fn decide_to(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    max_angle: f64,
+    counts: &mut Counts,
+    end: End,
 ) -> Result<Option<Tangency>> {
     if !(0.0..std::f64::consts::PI).contains(&max_angle) {
         return Err(invalid("a tangency angle in [0, pi)"));
@@ -2329,13 +2387,11 @@ pub fn decide(
     // points since the cancel token was last polled; full, so the first point polls
     let mut since_poll = POLL_POINTS;
     let mut note = |angle: Option<f64>, margin: f64, at: f64| {
-        if undecided.is_none() {
-            undecided = Some(Tangency::Undecided {
-                angle: angle.unwrap_or(std::f64::consts::PI),
-                margin,
-                at,
-            });
-        }
+        *undecided.get_or_insert_with(|| Tangency::Undecided {
+            angle: angle.unwrap_or(std::f64::consts::PI),
+            margin,
+            at,
+        })
     };
     for (r0, r1) in pieces(&pair.breaks) {
         // each piece between the pcurves' knots on its own budget of points; past it, the
@@ -2350,9 +2406,13 @@ pub fn decide(
         }];
         while let Some(part) = stack.pop() {
             if pair.points > MAX_POINTS {
-                note(None, 0.0, 0.5 * (r0 + r1));
+                let first = note(None, 0.0, 0.5 * (r0 + r1));
+                if end == End::Undecided {
+                    return Ok(Some(first));
+                }
                 break;
             }
+            counts.parts += 1;
             let Part { s0, s1, .. } = part;
             let ma = match &mut def_a {
                 CachedDef::None => Margin::Bounded(0.0),
@@ -2541,7 +2601,10 @@ pub fn decide(
                         });
                     } else {
                         counts.not_enclosed += 1;
-                        note(bound, margin, mid);
+                        let first = note(bound, margin, mid);
+                        if end == End::Undecided {
+                            return Ok(Some(first));
+                        }
                     }
                 }
                 bound => {
@@ -2592,7 +2655,10 @@ pub fn decide(
                             unenclosed,
                         });
                     } else {
-                        note(bound, margin, mid);
+                        let first = note(bound, margin, mid);
+                        if end == End::Undecided {
+                            return Ok(Some(first));
+                        }
                     }
                 }
             }

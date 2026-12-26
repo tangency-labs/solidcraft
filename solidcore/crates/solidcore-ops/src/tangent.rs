@@ -33,7 +33,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore::query::edge_turn::{convex_at, crease_closings, turn_at};
-use solidcore::query::tangent_edge::{tangent_all_along, Tangency};
+use solidcore::query::tangent_edge::{tangent_all_along, tangent_proved, Tangency};
 use solidcore::topology::edgeuse::{p1 as eu1, p3 as eu3};
 use solidcore::topology::VertexId;
 use solidcore::topology::{edge, face, vertex};
@@ -461,6 +461,39 @@ pub fn edges_smooth_ordered(
                 Some(Tangency::NotTangent) | None => Some(false),
                 Some(Tangency::Undecided { .. }) => None,
             });
+        }
+        Ok(Ok(out))
+    })?
+}
+
+/// Whether each of `body`'s edges at record indices `edges` (through `order`) is proved smooth:
+/// where [`edges_smooth_ordered`] gives `Some(true)`. An edge that cannot be proved is given up at
+/// its first part that is undecided ([`solidcore::query::tangent_edge::tangent_proved`]), where
+/// that one looks over the rest too, to tell a crease from an edge left undecided.
+///
+/// # Errors
+/// As [`edges_smooth_ordered`].
+pub fn edges_proved_smooth_ordered(
+    body: &Body,
+    order: &Order,
+    edges: &[usize],
+    angle: f64,
+) -> Result<Vec<bool>> {
+    if !angle_ok(angle) {
+        return Err(Error::Argument);
+    }
+    if edges.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (copy, mapped) = body.copy_with_order(order)?;
+    with_body("edges_proved_smooth_ordered", &copy, |k, b| {
+        let mut out = Vec::with_capacity(edges.len());
+        for &i in edges {
+            let Some(&e) = mapped.edges.get(i) else {
+                return Ok(Err(Error::Argument));
+            };
+            give_trims(k, b, e)?;
+            out.push(tangent_proved(k, b, e, angle)?);
         }
         Ok(Ok(out))
     })?

@@ -22634,6 +22634,43 @@ fn a_notch_chamfer_groove_round_a_plug_leaves_the_plug_side_with_no_area() {
     assert!((v - want).abs() < 1e-6 * want, "{v} {want}");
 }
 
+/// Two opposite sides of a block 4 by 3 by 2, which share no edge, are no feature a removal can
+/// close: no try is made. Two sides that share one are tried, at all four distances.
+#[test]
+fn faces_in_separate_pieces_have_no_extension_tried() {
+    let block = make_box([0.0; 3], [4.0, 3.0, 2.0]).unwrap();
+    let (_, order) = block.to_record().unwrap();
+    let at = |p: [f64; 3]| block.face_at(&order, p, 1e-6).unwrap().unwrap();
+    let (left, right, top) = (
+        at([0.0, 1.5, 1.0]),
+        at([4.0, 1.5, 1.0]),
+        at([2.0, 1.5, 2.0]),
+    );
+    let tries = |faces: &[usize]| {
+        use solidcore_ops::trim::{
+            remove_extending_neighbours_retrying, remove_ring_extending_neighbours,
+        };
+        let made = std::cell::Cell::new([0; 2]);
+        let count = |i: usize, places: &[usize]| {
+            let mut n = made.get();
+            n[i] += places.len();
+            made.set(n);
+        };
+        let first = remove_extending_neighbours_retrying(&block, &order, faces, |places, _| {
+            count(0, places);
+            None
+        });
+        let ring = remove_ring_extending_neighbours(&block, &order, faces, |places, _| {
+            count(1, places);
+            None
+        });
+        assert!(first.unwrap().is_none() && ring.unwrap().is_none());
+        made.get()
+    };
+    assert_eq!(tries(&[left, right]), [0, 0]);
+    assert_eq!(tries(&[left, top]), [4, 4]);
+}
+
 /// A rectangle `2w` by `2h` about the origin extruded `height` with every wall leaning in by
 /// `taper` degrees: a frustum whose top is `2(w - height tan(taper))` by
 /// `2(h - height tan(taper))`.

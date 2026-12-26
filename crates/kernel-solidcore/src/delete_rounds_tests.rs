@@ -1,9 +1,15 @@
 use solidcore_record::Vec3;
 
 use super::{RoundSet, delete_rounds, rounds_up_to};
-use crate::{Body, BoolOp, boolean, box_solid, chamfer, cylinder, fillet, fillet_variable};
+use crate::delete_face::TRIED;
+use crate::{Body, BoolOp, boolean, box_solid, chamfer, cylinder, delete_faces, fillet, fillet_variable};
 
 const PI: f64 = std::f64::consts::PI;
+
+std::thread_local! {
+    /// How often this thread asked for a pick to be taken off ([`delete_rounds`]).
+    pub(super) static ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 fn v(x: f64, y: f64, z: f64) -> Vec3 {
     Vec3::new(x, y, z)
@@ -152,6 +158,53 @@ fn a_round_that_cannot_come_off_is_named_and_the_others_go() {
     let [kept] = off.kept.as_slice() else { panic!("{:?}", off.kept) };
     assert!((kept.set.radii[1] - 1.0).abs() < 5e-3 && !kept.why.is_empty() && kept.at.is_some(), "{kept:?}");
     near(off.steps.last().unwrap(), before + (1.0 - PI / 4.0) * 4.0 * 60.0);
+}
+
+/// 25 posts of radius 6 on a plate, each with a round of 1 at its foot, and `stuck` of them with an
+/// arm whose round of 0.5, a ring of free-form faces round it, cannot be taken off today.
+fn posts(stuck: usize) -> Body {
+    let up = v(0.0, 0.0, 1.0);
+    let at: Vec<(f64, f64)> = (0..25).map(|i| (20.0 + 40.0 * f64::from(i / 5), 20.0 + 40.0 * f64::from(i % 5))).collect();
+    let mut b = box_solid(Vec3::ZERO, v(200.0, 200.0, 10.0)).unwrap();
+    for &(x, y) in &at {
+        b = join(&b, &cylinder(v(x, y, 10.0), up, 6.0, 24.0).unwrap());
+    }
+    for &(x, y) in &at[..stuck] {
+        b = join(&b, &cylinder(v(x, y, 22.0), v(1.0, 0.0, 0.0), 3.6, 16.0).unwrap());
+    }
+    let feet: Vec<Vec3> = at.iter().map(|&(x, y)| v(x, y + 6.0, 10.0)).collect();
+    let arms: Vec<Vec3> = at[..stuck].iter().map(|&(x, y)| v(x + 6.0, y, 25.6)).collect();
+    fillet(&fillet(&b, &feet, 1.0).unwrap(), &arms, 0.5).unwrap()
+}
+
+/// The work with 1, 5 and 20 refused rounds among 25 that come off, counted, so it cannot grow back
+/// (a pick in several pieces had the body copied for every try). Halving asks at most two picks a
+/// level for each refused set, and one for all at first. Only a set asked on its own has its gap
+/// tried, once, by its neighbours: its edges are not proved smooth, so it is not tried as a ring.
+/// What giving up that proof costs is counted in solidcore-ops' tests
+/// (`an_unproved_edge_is_given_up_at_once`). Each foot's round holds `2 pi (7 (1 - pi/4) - 1/6)`:
+/// the corner `1 - sqrt(1 - u^2)` high at `7 - u` from the axis, for `u` from 0 to 1.
+#[test]
+fn refused_rounds_cost_a_few_asks_and_one_try_each() {
+    let foot = 2.0 * PI * (7.0 * (1.0 - PI / 4.0) - 1.0 / 6.0);
+    for stuck in [1_usize, 5, 20] {
+        let b = posts(stuck);
+        let before = volume(&b);
+        for count in [&ASKED, &TRIED] {
+            count.with(|n| n.set(0));
+        }
+        let off = delete_rounds(&b, 1.0, Vec::new()).unwrap();
+        let [asked, tried] = [&ASKED, &TRIED].map(|count| count.with(std::cell::Cell::get));
+        assert_eq!((off.taken.len(), off.kept.len()), (25, stuck));
+        near(off.steps.last().unwrap(), before - 25.0 * foot);
+        let levels = (25 + stuck).next_power_of_two().ilog2() as usize;
+        assert!(asked <= 1 + 2 * levels * stuck, "{stuck} refused: {asked} asks");
+        assert_eq!(tried, stuck, "{stuck} refused");
+        // each is told the reason it is refused for when it is picked by itself
+        for kept in off.kept.iter().take(1) {
+            assert_eq!(kept.why, delete_faces(&b, &kept.set.faces).unwrap_err().to_string());
+        }
+    }
 }
 
 /// A limit that is no radius is refused.
