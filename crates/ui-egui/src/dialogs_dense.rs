@@ -4074,18 +4074,18 @@ mod tests {
     /// and gives them back as they were.
     #[test]
     fn between_faces_apart_edit_keeps_both_faces_and_the_point() {
-        use solidcraft_engine::doc::{FilletStyle, Position};
+        use solidcraft_engine::doc::{Document, FacePick, FilletStyle, Position};
         let mut h = Harness::new();
         boss_walls(&mut h);
         h.app.run("solid.fillet", json!({"between_faces":[[20,-25,0],[20,-30,-5]],"radius":10,"name":"Round"})).unwrap();
         // What the command saves for the bosses' walls when a kernel makes the round.
-        let mut doc = h.app.session.doc.clone();
+        let mut doc = Document::clone(&h.app.session.doc);
         let f = doc.features.last_mut().unwrap();
         let near = Vec3::new(20., -15., 15.);
         if let FeatureKind::Fillet { style, edges, faces, .. } = &mut f.kind {
             *style = FilletStyle::AcrossGap { near: Some(Position(near)) };
             edges.clear();
-            *faces = [0., 40.].map(|x| Position(Vec3::new(x, -15., 15.))).to_vec();
+            *faces = [0., 40.].map(|x| FacePick(Vec3::new(x, -15., 15.))).to_vec();
         }
         f.edge_names.clear();
         f.face_names = ["F2:side", "F3:side"].map(Into::into).to_vec();
