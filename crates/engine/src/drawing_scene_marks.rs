@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use cad_geom::axis_geom::shadow_far_edge;
 use cad_values::{Seg2, Vec2, Vec3};
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::auto_marks::{
@@ -501,7 +502,7 @@ fn scan(shown: &ShownSet, view: &ResolvedView) -> Result<(Vec<CircularEdge>, Vec
             return Err(bad(CMD, format!("more than {MAX_GROUP_EDGES} automatic-mark edges to group")));
         }
         let mut found = axis_lines(body, &item.path, &view.basis).map_err(|e| bad(CMD, e.to_string()))?;
-        found.retain(|line| cut_keeps_part(cut, line.ends));
+        found.retain(|line| cut_keeps_round(cut, line));
         lines.extend(found);
     }
     let marks = group_candidates(&edges).map_err(|e| bad(CMD, e.to_string()))?;
@@ -522,21 +523,20 @@ fn cut_keeps(cut: Option<&Cut>, at: Vec3) -> bool {
     region.contains(p) || region.outer.segs.iter().any(|seg| p.dist(seg.point_at(seg.closest_param(p))) <= ON_CUT_MM)
 }
 
-/// Whether `cut` keeps any part of the axis from one of `ends` to the other. An axis seen from the side
-/// runs along the cutting line's legs, so what is kept of it changes only level with the line's corners:
-/// each stretch between two corners is asked at its middle.
-fn cut_keeps_part(cut: Option<&Cut>, ends: [Vec3; 2]) -> bool {
+/// How far inside a round feature's outline a point is asked about: past [`ON_CUT_MM`], so that a
+/// cut that only touches the feature keeps none of it.
+const INSIDE_ROUND_MM: f64 = 2.0 * ON_CUT_MM;
+
+/// Whether `cut` keeps any of the round feature `line` is the centre line of: of one of its faces,
+/// its radius counted, wherever the axis itself lies. What is kept lies on the arrows' side, so the
+/// feature's far edge that way is asked about, level with its ends and the cutting line's corners.
+fn cut_keeps_round(cut: Option<&Cut>, line: &LineCandidate) -> bool {
     let Some(of) = cut else { return true };
-    if ends.iter().any(|end| cut_keeps(cut, *end)) {
-        return true;
-    }
-    let [a, b] = ends.map(|end| of.parent.to_local(end));
-    let axis = Seg2::Line { a, b };
-    let mut at: Vec<f64> = of.line.points().iter().map(|corner| axis.closest_param(*corner)).collect();
-    at.sort_by(f64::total_cmp);
-    at.windows(2).any(|w| match w {
-        [from, to] => cut_keeps(cut, of.parent.to_world(axis.point_at((from + to) * 0.5))),
-        _ => false,
+    let (_, arrows) = of.line.first_way();
+    line.parts.iter().any(|part| {
+        shadow_far_edge(&of.parent, part.ends, part.radii, arrows, of.line.points(), INSIDE_ROUND_MM)
+            .into_iter()
+            .any(|at| cut_keeps(cut, of.parent.to_world(at)))
     })
 }
 

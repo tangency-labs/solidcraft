@@ -6788,6 +6788,56 @@ fn a_section_view_marks_no_hole_the_cut_takes_away() {
     assert!(lines.len() == 1 && (lines[0].ends[0].x - 50.0).abs() < 1e-9, "offset: {lines:?}");
 }
 
+/// A hole the cut runs through beside its axis keeps its centre line while any of the hole is kept,
+/// its radius counted where the cut is: a cone counts as wide as it is there, a blind hole only as
+/// far as it goes, and a hole seen end-on in the parent as its circle (#38233).
+#[test]
+fn a_section_view_keeps_the_centre_line_of_a_hole_cut_beside_its_axis() {
+    let mut s = block();
+    let upright = |x: f64, z: f64, height: f64| json!({"radius": 3, "height": height, "base": [x, 25, z], "operation": "cut", "targets": ["Block"]});
+    run(&mut s, "solid.cylinder", upright(60.7, -1.0, 22.0));
+    // Blind, from z = 10 up.
+    run(&mut s, "solid.cylinder", upright(80.0, 10.0, 11.0));
+    // 2 wide at the block's bottom, 5 at z = 10 and 8 at its top.
+    let cone = json!({"radius": 1.7, "top_radius": 8.3, "height": 22, "base": [20, 25, -1], "operation": "cut", "targets": ["Block"]});
+    run(&mut s, "solid.cone", cone);
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let front = run(&mut s, BASE, json!({"sheet": sheet, "view": "front", "scale": "1:1", "position_mm": [100, 150]}));
+    let top = run(&mut s, BASE, json!({"sheet": sheet, "view": "top", "scale": "1:1", "position_mm": [100, 220]}));
+    let full = |x: f64| json!([[x, -10], [x, 70]]);
+    // Right keeps the larger x.
+    for (parent, kind, points, arrows, kept) in [
+        (&front, "full", full(62.5), "right", vec![60.7, 80.0]),
+        (&front, "full", full(62.5), "left", vec![20.0, 60.7]),
+        (&top, "full", full(62.5), "right", vec![60.7, 80.0]),
+        // Past the hole's wall at 63.7 none of it is kept.
+        (&front, "full", full(64.0), "right", vec![80.0]),
+        (&front, "full", full(82.0), "right", vec![80.0]),
+        // The cone is 8 wide at its top; 28.1 is past that.
+        (&front, "full", full(27.0), "right", vec![20.0, 60.7, 80.0]),
+        (&front, "full", full(28.1), "right", vec![60.7, 80.0]),
+        // Kept past x = 27 below z = 10 only, where the cone reaches x = 25 at most.
+        (&front, "offset", json!([[27, -10], [27, 10], [40, 10], [40, 30]]), "right", vec![60.7, 80.0]),
+        // Kept past x = 82 below z = 5 only, under the blind hole.
+        (&front, "offset", json!([[82, -10], [82, 5], [95, 5], [95, 30]]), "right", vec![]),
+        // The step at y = 26 leaves the hole's circle past x = 62 there, up to x = 63.5.
+        (&top, "offset", json!([[64, -10], [64, 26], [62, 26], [62, 60]]), "right", vec![60.7, 80.0]),
+    ] {
+        let line = json!({"kind": kind, "points": points, "arrows": arrows});
+        let made = run(&mut s, SECTION, json!({"parent": parent["view"], "line": line, "place": {"at": [260.0, 150.0]}}));
+        let id = ids::decode(made["view"].as_str().unwrap()).unwrap();
+        run(&mut s, "drawing.auto_center_mark.set", json!({"view": made["view"], "enabled": true}));
+        let (_, lines) = crate::drawing_scene::automatic_mark_candidates(&s, id).unwrap();
+        let mut axes: Vec<f64> = lines.iter().map(|line| line.ends[0].x).collect();
+        axes.sort_by(f64::total_cmp);
+        let near = axes.iter().zip(&kept).all(|(a, b)| (a - b).abs() < 1e-9);
+        assert!(axes.len() == kept.len() && near, "{line}: {axes:?}, not {kept:?}");
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+    }
+}
+
 /// A cutting line as `drawing.view.section` and `drawing.view.edit` take it.
 fn cutting(kind: &str, points: Value, arrows: &str) -> Value {
     json!({"kind": kind, "points": points, "arrows": arrows})
