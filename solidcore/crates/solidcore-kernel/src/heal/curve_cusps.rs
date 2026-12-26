@@ -17,6 +17,11 @@
 //!    when `assert_valid_on_edge` passes, both endpoints stay within half their vertices'
 //!    tolerances, every incident face gap is certified within `0.5 * edge.tolerance`, and all
 //!    UV trims remain (or rebuild) within `edge.tolerance`.
+//! 4. **Refit along two faces that all but run together**: where the edge's two faces meet at so
+//!    small an angle that rounding fixes its course along them no better than several tolerances,
+//!    the smooth fits of 3 may lie as far from the old curve as that angle leaves open
+//!    (`crossing_reach`). Every other certificate of 3 holds: on both faces, at both vertices and
+//!    for the UV trims.
 //!
 //! ## 2D UV trim curves (`SmBSplineCurve::Test #13`)
 //! When a 2D UV trim fails `Test #13` (for example due to a spurious drop spike, micro-oscillation,
@@ -42,6 +47,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::blend::blend_corner::proved_trim::proved_trim_gap;
 use crate::blend::fillet_section::interval::Ivl;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{ignored, Result};
@@ -59,12 +65,12 @@ use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::crv_basic::Curve as NlCurve;
 use crate::nurbs::crv_fit::p1::approx_knots;
 use crate::nurbs::crv_fit::within::refit_within;
-use crate::nurbs::knots::KnotVector;
+use crate::nurbs::knots::{KnotVector, Side};
 use crate::nurbs::math::{CPoint, NOW};
 use crate::query::curve_surface_gap::{
     curve_face_gap_bound, point_face_gap_bound, trim_same_parameter_gap_bound_within,
 };
-use crate::surface::surface::Surface;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1;
 use crate::topology::brep::p9::{
     issue_curve_identity, make_vertex_split_edge_with_curve_identity, CurveIdentity,
@@ -82,6 +88,14 @@ const OP: &str = "heal::curve_cusps";
 /// Share of edge tolerance allowed for 3D curve-to-face gap after refit (`SmBrep::Test #4`
 /// checks against edge tolerance; SMLib's `SetUVTrimCurve` checks half).
 const GAP_SHARE: f64 = 0.5;
+
+/// Points of an edge at which the angle between its two faces is read ([`crossing_reach`]).
+const REACH_SAMPLES: u32 = 33;
+
+/// How far, in tolerances of its edge, a crossing of two faces that run together is moved at most
+/// ([`crossing_reach`]): as far as a boolean takes a crossing beside a shared edge for that edge
+/// (`boolean::topology_intersector::edge_along_face`).
+const REACH_LIMIT: f64 = 100.0;
 
 /// An edge split to isolate a `SmBSplineCurve::Test #14` cusp or sharp end.
 #[derive(Debug, Clone, PartialEq)]
@@ -217,18 +231,45 @@ pub fn split_sharp_edge_at(
     })
 }
 
+/// Whether the B-spline 3D curve of some edge of `b` fails `SmBSplineCurve::Test #14`.
+///
+/// # Errors
+/// Cancellation and arena/geometry evaluation failures.
+pub fn has_sharp_edge_curve(k: &Kernel, b: &Brep) -> Result<bool> {
+    for e in p1::edges(b, None)? {
+        k.check_cancelled(OP)?;
+        if !matches!(
+            b.edge(e)?.curve.as_ref().map(Curve::kind),
+            Some(CurveKind::BSpline(_))
+        ) {
+            continue;
+        }
+        let ends = edge_ends(k, b, e)?;
+        if edge_curve_reads_sharp(k, b, e, &ends)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the B-spline 3D curve of `e` fails `SmBSplineCurve::Test #14`.
+fn edge_curve_reads_sharp(k: &Kernel, b: &Brep, e: EdgeId, ends: &EdgeEnds) -> Result<bool> {
+    let Some(CurveKind::BSpline(bs)) = b.edge(e)?.curve.as_ref().map(Curve::kind) else {
+        return Ok(false);
+    };
+    if bs.dim() != 3 {
+        return Ok(false);
+    }
+    let (ok, list) = check_bspline(k, bs, ObjectKey(u64::from(e.index())), None, Some(ends))?;
+    Ok(!ok && !failing_params_for_test(&list, 14).is_empty())
+}
+
 /// Whether the B-spline 3D curve of `e` fails `SmBSplineCurve::Test #14` or one of its
 /// B-spline UV trims fails `Test #13`.
 fn edge_reads_sharp(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<bool> {
     let ends = edge_ends(k, b, e)?;
-    if let Some(CurveKind::BSpline(bs)) = b.edge(e)?.curve.as_ref().map(Curve::kind) {
-        if bs.dim() == 3 {
-            let (ok, list) =
-                check_bspline(k, bs, ObjectKey(u64::from(e.index())), None, Some(&ends))?;
-            if !ok && !failing_params_for_test(&list, 14).is_empty() {
-                return Ok(true);
-            }
-        }
+    if edge_curve_reads_sharp(k, b, e, &ends)? {
+        return Ok(true);
     }
     for eu in edge::edgeuses(b, e, None, None)? {
         let (trim_opt, holder_opt) = eu1::uv_trim_curve(b, eu)?;
@@ -609,15 +650,13 @@ fn sync_trims_for_replaced_3d_curve(
         else {
             return Ok(false);
         };
-        let gap_ok = trim_same_parameter_gap_bound_within(
+        let gap_ok = same_parameter_gap(
             k,
             &surface,
             &cand_eval,
             &trim,
             [ivl.min(), ivl.max()],
-            1e-12,
-            [edge_tol, edge_tol],
-            None,
+            edge_tol,
         )?
         .is_some_and(|g| g.is_finite() && g <= edge_tol);
         let trim_valid = match trim.kind() {
@@ -993,6 +1032,70 @@ fn heal_3d_edge_cusps(
             .push((e, CuspRefusal::NotCertifiedWithinTolerance));
     }
     Ok(())
+}
+
+/// How far along its two faces the curve of `e` can be moved and still lie on both within
+/// `allowed`, or `None` where that is no more than `allowed` itself or not known.
+///
+/// A crossing of two walls that meet at an angle `a` is only fixed to `t / sin a` along them by a
+/// distance `t` from both. Where the walls all but run together, a trace of their crossing can
+/// jump from side to side by more than the edge's tolerance while it stays on both: the jumps are
+/// rounding, and any curve in the strip `allowed / sin a` wide about it is as good a crossing.
+/// `sin a` is the largest sine between the faces' normals at [`REACH_SAMPLES`] points, and the
+/// strip is held to [`REACH_LIMIT`] tolerances. The angle is sampled, not bounded, so a curve
+/// moved by this is to be proved on both faces ([`validate_3d_replacement`] does).
+fn crossing_reach(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    ivl: Extent1d,
+    allowed: f64,
+    edge_tol: f64,
+) -> Result<Option<f64>> {
+    let mut sides = Vec::new();
+    for eu in edge::edgeuses(b, e, None, None)? {
+        let (Some(trim), Some(holder)) = eu1::uv_trim_curve(b, eu)? else {
+            return Ok(None);
+        };
+        if holder != eu {
+            continue;
+        }
+        let Some(f) = eu1::face(b, holder)? else {
+            return Ok(None);
+        };
+        let Some(surface) = b.face(f)?.surface.as_ref() else {
+            return Ok(None);
+        };
+        let trim = prepared_curve_for_eval(k, trim)?;
+        sides.push((f, trim, surface.clone_for_evaluation()?));
+    }
+    let [(f1, trim1, s1), (f2, trim2, s2)] = sides.as_slice() else {
+        return Ok(None);
+    };
+    if f1 == f2 {
+        return Ok(None);
+    }
+    let normal = |trim: &Curve, surface: &Surface, t: f64| -> Result<Option<Vec3>> {
+        let Some(p) = ignored(trim.evaluate_point(k, t))? else {
+            return Ok(None);
+        };
+        ignored(surface.evaluate_normal(k, Point2::new(p.x, p.y), Side::Left, Side::Left))
+    };
+    let mut sine = 0.0_f64;
+    for i in 0..REACH_SAMPLES {
+        let t = ivl.evaluate(f64::from(i) / f64::from(REACH_SAMPLES - 1));
+        let (Some(n1), Some(n2)) = (normal(trim1, s1, t)?, normal(trim2, s2, t)?) else {
+            return Ok(None);
+        };
+        let (cross, unit) = (n1.cross(n2).length(), n1.length() * n2.length());
+        // (a normal that is zero or no number says nothing)
+        if !(cross.is_finite() && unit.is_finite() && unit > EFF_ZERO) {
+            return Ok(None);
+        }
+        sine = sine.max(cross / unit);
+    }
+    let reach = (allowed / sine.max(f64::MIN_POSITIVE)).min(REACH_LIMIT * edge_tol);
+    Ok((reach > allowed).then_some(reach))
 }
 
 /// Attempts to split `e` at interior `Test #14` parameters and/or `split_sharp_ends`,
@@ -1972,12 +2075,27 @@ fn try_refit_3d_cusp_edge(
         params.push(t);
     }
 
+    let mut fits = Vec::new();
     for &spans in &[8usize, 16, 32] {
         let Some(cand) = fit_clamped_cubic(&samples, &params, [t0, t1], spans, 3)? else {
             continue;
         };
         if let Some(gap) =
             try_accept_3d_candidate(k, b, e, &cand, ivl, orig_curve, Some(allowed_shift), env)?
+        {
+            return Ok(Some(gap));
+        }
+        fits.push(cand);
+    }
+
+    // 4. The same fits, where the two faces all but run together along the edge: how far the
+    //    curve moves along them says nothing there, only how far it is off them.
+    let Some(reach) = crossing_reach(k, b, e, ivl, allowed_shift, edge_tol)? else {
+        return Ok(None);
+    };
+    for cand in &fits {
+        if let Some(gap) =
+            try_accept_3d_candidate(k, b, e, cand, ivl, orig_curve, Some(reach), env)?
         {
             return Ok(Some(gap));
         }
@@ -2466,6 +2584,34 @@ fn trace_projected_uv(
     Ok(uvs)
 }
 
+/// A proved bound within `allowed` on how far the trim `uv` of `surface` stands from its edge
+/// `curve` at each parameter of `range` ([`trim_same_parameter_gap_bound_within`]). A round kept as
+/// its definition has no exact net to bound the trim on: there it is bounded on the round's net,
+/// and the net's own distance from the definition added ([`proved_trim_gap`]).
+fn same_parameter_gap(
+    k: &Kernel,
+    surface: &Surface,
+    curve: &Curve,
+    uv: &Curve,
+    range: [f64; 2],
+    allowed: f64,
+) -> Result<Option<f64>> {
+    if matches!(surface.kind(), SurfaceKind::ProceduralBlend(_)) {
+        let ivl = Extent1d::from_min_max(range[0], range[1]);
+        return proved_trim_gap(k, surface, uv, curve, ivl, allowed);
+    }
+    trim_same_parameter_gap_bound_within(
+        k,
+        surface,
+        curve,
+        uv,
+        range,
+        1e-12,
+        [allowed, allowed],
+        None,
+    )
+}
+
 /// Validates a candidate 2D UV trim `cand` against domain bounds, periodic jumps, `Test #13`,
 /// pole dog-leg check, and `trim_same_parameter_gap_bound_within`, returning `(cand, gap)` on pass.
 #[allow(clippy::too_many_arguments)]
@@ -2498,16 +2644,7 @@ fn validate_2d_uv_trim_candidate(
         return Ok(None);
     }
     let cand_curve = Curve::from(cand.clone());
-    let Some(gap) = trim_same_parameter_gap_bound_within(
-        k,
-        surface,
-        edge_curve,
-        &cand_curve,
-        [t0, t1],
-        1e-12,
-        [allowed_gap, allowed_gap],
-        None,
-    )?
+    let Some(gap) = same_parameter_gap(k, surface, edge_curve, &cand_curve, [t0, t1], allowed_gap)?
     else {
         return Ok(None);
     };

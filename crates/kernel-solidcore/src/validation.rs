@@ -529,6 +529,12 @@ fn matches_named_test(name: &str, list: &[&str]) -> bool {
     list.iter().any(|t| name.strip_prefix(t).is_some_and(|rest| rest.is_empty() || rest.starts_with(':')))
 }
 
+/// Whether `detail`, the check of a body, fails a test of how sharply a curve turns
+/// ([`INHERITED_CURVE_CUSP_TESTS`]).
+pub(crate) fn has_curve_cusp(detail: &str) -> bool {
+    test_names(detail).is_some_and(|names| names.iter().any(|n| matches_named_test(n, INHERITED_CURVE_CUSP_TESTS)))
+}
+
 /// Whether `failure` fails a test that makes the body unusable: one that is neither a warning
 /// about a curve's shape ([`WARNING_TESTS`]) nor about how a curve is stored ([`STORAGE_TESTS`]).
 /// Those alone leave a valid edge (a boolean takes a part that comes in with them), so a body

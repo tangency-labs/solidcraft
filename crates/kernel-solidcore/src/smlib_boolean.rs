@@ -154,6 +154,19 @@ mod smlib {
         (std::sync::Arc::new(brep), order)
     }
 
+    /// `a` and `b` combined by `op` ([`boolean_settled`]). Two walls that all but touch meet in a curve
+    /// whose course along them is rounding's, kinks of a few nanometres included. Where the answer has
+    /// a curve with such a kink and is not one to keep, the boolean is done once more with the kinks
+    /// smoothed ([`solidcore_ops::session::settling_kinks`], #41102). A kink an operand came in with
+    /// is not the boolean's to smooth.
+    pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
+        let came_kinked = |body: &&Body| crate::validation::known_now(body).is_some_and(|c| crate::validation::has_curve_cusp(&c.text));
+        solidcore_ops::session::settling_kinks(
+            || boolean_settled(a, b, op),
+            |r| [a, b].iter().any(came_kinked) || passes(r.as_ref().map(Option::as_ref), &[a, b]),
+        )
+    }
+
     /// `a` and `b` combined by `op` in SMLib, with the history SMLib's tags give (none where a
     /// body's face and edge order cannot be matched to SMLib's). `None`: the result is empty.
     /// Where it fails and a contact of the two could be read otherwise, it is tried again with
@@ -165,7 +178,7 @@ mod smlib {
     /// a spherical face still fails, up to three times more with its sphere read another way
     /// ([`settled`]). A union of a body with a spherical face that holds less than one of its
     /// pieces is tried again too, and refused where no try holds them ([`lost_a_piece`]).
-    pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
+    fn boolean_settled(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         let guarded = op == BoolOp::Union && [a, b].into_iter().any(has_ball_face);
         let lost = |r: &Result<Option<Body>>| guarded && r.as_ref().is_ok_and(|made| made.as_ref().is_some_and(|m| lost_a_piece(m, &[a, b])));
         let stood = |r: &Result<Option<Body>>| stands(r.as_ref().map(Option::as_ref)) && !lost(r);

@@ -27,7 +27,9 @@ use solidcore::error::topology::TopologyFailure;
 use solidcore::error::Reason;
 use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::tol::{brep_zone_tol_3d, skin_reach_3d, zone_tol3d, SmallTopoType};
-use solidcore::heal::curve_cusps::heal_curve_cusps as kernel_heal_curve_cusps;
+use solidcore::heal::curve_cusps::{
+    has_sharp_edge_curve, heal_curve_cusps as kernel_heal_curve_cusps,
+};
 use solidcore::kernel::Kernel;
 use solidcore::math::Point3;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
@@ -51,7 +53,7 @@ use solidcore::{Brep, EntityRef, SolidError};
 
 use crate::body::{finish_under, finish_under_or_keep, Body, Contract, Expect, Outward, Proof};
 use crate::measure::{locate_points_with_tolerances, Located};
-use crate::session::{read_locked, run_on, run_taking, BallReading};
+use crate::session::{read_locked, run_on, run_taking, BallReading, Kinks};
 use crate::{Error, Order, PointLocation, Result};
 
 /// Which boolean.
@@ -106,12 +108,26 @@ fn finished(k: &mut Kernel, r: Brep, expect: Expect, contract: Contract) -> Kern
 /// sound result for a sub-micron gap. Either can itself fail with the kernel's error, which
 /// then comes back in place of the [`Error::NotSolidBecause`] the check would have given.
 /// Last, a tolerance the `coarser` operand's allows is made one the result's own allows
-/// ([`CoarserTolerance::cover`]).
+/// ([`CoarserTolerance::cover`]). Edge curves that turn too sharply for the check are looked for
+/// or smoothed ([`cusps_healed`]) once the tolerances are settled, where the thread asked for
+/// either ([`crate::session::settling_kinks`]).
 fn after_boolean(k: &mut Kernel, r: &mut Brep, coarser: CoarserTolerance) -> KernelResult<()> {
     shrink_folded_faces(k, r)?;
     update_tolerances_after_boolean(k, r)?;
     coarser.cover(k, r)?;
     collapse_proved_coincident_two_edge_faces(k, r)?;
+    match crate::session::kinks() {
+        Kinks::LookedFor => match has_sharp_edge_curve(k, r) {
+            Ok(true) => crate::session::note_kink(),
+            Err(e) if e.is_cancelled() => return Err(e),
+            // (a curve that cannot be read is left to the check)
+            Ok(false) | Err(_) => {}
+        },
+        Kinks::Smoothed => {
+            cusps_healed(k, r)?;
+        }
+        Kinks::Found | Kinks::Left => {}
+    }
     Ok(())
 }
 

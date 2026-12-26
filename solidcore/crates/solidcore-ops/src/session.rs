@@ -580,6 +580,75 @@ pub fn settling_by<T>(first: T, second: impl FnOnce() -> T, stands: impl Fn(&T) 
     first
 }
 
+/// What this thread's booleans do about edge curves of their results that turn too sharply for the
+/// validity check (`SmBSplineCurve` test 14).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kinks {
+    /// Nothing: nobody asked.
+    Left,
+    /// They look for one.
+    LookedFor,
+    /// They looked, and there was one.
+    Found,
+    /// They smooth them by the certified repair of [`crate::heal`], which raises no tolerance and
+    /// changes nothing it cannot prove.
+    Smoothed,
+}
+
+/// `attempt`, an operation whose booleans may give a body the check refuses for a kink in an edge
+/// curve (tangency-labs/solidcraft#41102): where two faces all but touch, rounding decides the
+/// course of the curve they meet in along them, and it can come out with a turn far smaller than
+/// the edge's tolerance. Where a boolean gave such a curve and the answer does not stand (`stands`),
+/// the operation is done once more with those curves smoothed. That answer is returned where it
+/// stands, and the first otherwise, with its failure's words and code for [`take_failure_detail`]
+/// and [`take_failure_code`].
+///
+/// `stands` is asked only where there was such a curve. It is to be `true` for stopped work, which
+/// is then passed on and not tried again.
+pub fn settling_kinks<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    let own = kinks();
+    if own == Kinks::Smoothed {
+        return attempt();
+    }
+    let (first, after) = with_kinks(Kinks::LookedFor, &mut attempt);
+    if after != Kinks::Found {
+        return first;
+    }
+    // (an attempt this one is part of had one too)
+    note_kink();
+    settling_by(
+        first,
+        || with_kinks(Kinks::Smoothed, &mut attempt).0,
+        stands,
+    )
+}
+
+/// Runs `f` with this thread's booleans doing `what` about kinks, restoring the thread's own setting
+/// afterwards, also when `f` panics: its answer, and what the setting had become.
+fn with_kinks<R>(what: Kinks, f: impl FnOnce() -> R) -> (R, Kinks) {
+    struct Restore(Kinks);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            KINKS.with(|k| k.set(self.0));
+        }
+    }
+    let _restore = Restore(KINKS.with(|k| k.replace(what)));
+    let r = f();
+    (r, kinks())
+}
+
+/// What this thread's booleans do about kinks ([`settling_kinks`]).
+pub(crate) fn kinks() -> Kinks {
+    KINKS.with(Cell::get)
+}
+
+/// Notes that a boolean's result has a kink, where that is looked for.
+pub(crate) fn note_kink() {
+    if kinks() == Kinks::LookedFor {
+        KINKS.with(|k| k.set(Kinks::Found));
+    }
+}
+
 /// How this thread's booleans read the spheres of their operands ([`settling_latitudes`]).
 pub(crate) fn ball_reading() -> BallReading {
     BALLS.with(Cell::get)
@@ -1083,6 +1152,8 @@ thread_local! {
     static CERTIFY: Cell<bool> = const { Cell::new(true) };
     /// How this thread's booleans read spheres ([`settling_latitudes`]).
     static BALLS: Cell<BallReading> = const { Cell::new(BallReading::USUAL) };
+    /// What this thread's booleans do about kinks in their results ([`settling_kinks`]).
+    static KINKS: Cell<Kinks> = const { Cell::new(Kinks::Left) };
     /// How this thread's calls read contacts ([`settling_contacts`]).
     static CONTACTS: std::cell::RefCell<ContactReadings> =
         std::cell::RefCell::new(ContactReadings::default());

@@ -77,9 +77,53 @@ fn faces_beside_rounds_are_pushed_in_by_another_reading_of_the_crossing() {
     push_in([58.689, 20.484, 43.397], false, [3.909, 5.713], 0.0, -0.628, 51200.383187);
 }
 
+/// Such parts whose slice and round all but coincide beside the shared edge, so that rounding decides
+/// how the curve they cross in runs along them: it came out with a kink a few nanometres wide, which
+/// the check refuses (#41102, its part first). The volumes are worked out by hand ([`by_hand`]).
+#[test]
+fn faces_beside_rounds_are_pushed_in_without_a_kink_where_the_walls_cross() {
+    let parts = [
+        ([54.56, 33.691, 34.203], [4.375, 4.507], 0.0, -0.471),
+        ([39.087, 29.332, 32.549], [5.386, 5.263], 32.549, -0.527),
+        ([21.469, 35.356, 53.663], [4.263, 4.513], 0.0, -0.455),
+        ([22.312, 21.799, 28.757], [5.201, 5.054], 28.757, -0.549),
+    ];
+    for (size, radii, z, d) in parts {
+        let ([_, got], faces) = pushed_in(size, true, radii, z, d);
+        let want = by_hand(size, radii, z, -d);
+        // (the round's sections are circles but for its slope squared, 1e-4 at most)
+        assert!(rel(got, want) < 1e-7, "{size:?}: {got} against {want}");
+        assert_eq!(faces, 10, "{size:?}");
+    }
+}
+
+/// The volume of a block of `size` without a quarter, its inner corner rounded from `r0` at the bottom
+/// to `r1` at the top, once a slice `d` thick over the face at height `z` is taken off. A corner of
+/// radius `r` fills `(1 - π/4) r²`, so between two heights a round that runs evenly from `r` to `s`
+/// fills `(1 - π/4) (r² + r s + s²) / 3` of each mm. Where the round widens away from the face, what
+/// it fills outside the slice stays.
+fn by_hand([a, b, h]: [f64; 3], [r0, r1]: [f64; 2], z: f64, d: f64) -> f64 {
+    let filled = |r: f64, s: f64| (1.0 - std::f64::consts::FRAC_PI_4) * (r * r + r * s + s * s) / 3.0;
+    let (at_face, far) = if z == 0.0 { (r0, r1) } else { (r1, r0) };
+    let at_cut = at_face + (far - at_face) * d / h;
+    let left_out = (filled(at_face, at_cut) - filled(at_face, at_face)).max(0.0);
+    (0.75 * a * b + filled(at_cut, far)) * (h - d) + left_out * d
+}
+
 /// A block of `size`, with a quarter cut out of it (`inner`) or not, rounded from `radii` in the
 /// corner that leaves or at the origin; its face at height `z` is moved by `d`.
-fn push_in([a, b, h]: [f64; 3], inner: bool, [r0, r1]: [f64; 2], z: f64, d: f64, volume: f64) {
+fn push_in(size: [f64; 3], inner: bool, [r0, r1]: [f64; 2], z: f64, d: f64, volume: f64) {
+    let ([whole, got], _) = pushed_in(size, inner, [r0, r1], z, d);
+    let [a, b, h] = size;
+    assert!(rel(got, volume) < 1e-8, "{a} x {b} x {h}: {got} against {volume}");
+    let r = if z == 0.0 { r0 } else { r1 };
+    let corner = (1.0 - std::f64::consts::FRAC_PI_4) * r * r;
+    let face = if inner { 0.75 * a * b + corner } else { a * b - corner };
+    assert!(rel(whole - got, -d * face) < 1e-3, "{a} x {b} x {h}: {} against {}", whole - got, -d * face);
+}
+
+/// The volumes of the part of [`push_in`] before and after its face is moved, and its faces then.
+fn pushed_in([a, b, h]: [f64; 3], inner: bool, [r0, r1]: [f64; 2], z: f64, d: f64) -> ([f64; 2], u64) {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": a, "width": b, "height": h, "body_name": "P"}));
     let [x, y] = if inner { [a / 2.0, b / 2.0] } else { [0.0; 2] };
@@ -91,12 +135,8 @@ fn push_in([a, b, h]: [f64; 3], inner: bool, [r0, r1]: [f64; 2], z: f64, d: f64,
     run(&mut s, "solid.fillet", round);
     let (whole, _) = measured(&mut s, "rounded");
     run(&mut s, "solid.press_pull", json!({"face": [0.3 * a, 0.35 * b, z], "distance": d}));
-    let (got, _) = measured(&mut s, "pushed in");
-    assert!(rel(got, volume) < 1e-8, "{a} x {b} x {h}: {got} against {volume}");
-    let r = if z == 0.0 { r0 } else { r1 };
-    let corner = (1.0 - std::f64::consts::FRAC_PI_4) * r * r;
-    let face = if inner { 0.75 * a * b + corner } else { a * b - corner };
-    assert!(rel(whole - got, -d * face) < 1e-3, "{a} x {b} x {h}: {} against {}", whole - got, -d * face);
+    let (got, faces) = measured(&mut s, "pushed in");
+    ([whole, got], faces)
 }
 
 /// The same part saved by SolidCraft 0.71.0 opens and rebuilds as saved, with nothing said, and

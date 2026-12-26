@@ -1394,3 +1394,41 @@ fn an_operation_a_late_step_told_in_is_done_again_without_them() {
     assert_eq!(run(false, &[2]), (1, vec![1]));
     assert!(!CONTACTS.with(|c| c.borrow().late_steps().told()));
 }
+
+/// An operation with a kink in a result is done once more with the kinks smoothed where its answer
+/// does not stand, and only then; with no second answer that stands, the first is given. Kinks are
+/// looked for in no other operation, and the thread is left as it was.
+#[test]
+fn an_operation_with_a_kink_is_done_again_with_the_kinks_smoothed() {
+    let run = |kink: bool, right: &[u8]| {
+        let mut tries = Vec::new();
+        let answer = settling_kinks(
+            || {
+                let try_ = u8::try_from(tries.len()).unwrap() + 1;
+                tries.push(kinks());
+                if kink {
+                    note_kink();
+                }
+                try_
+            },
+            |r| right.contains(r),
+        );
+        (answer, tries)
+    };
+    let (looked, smoothed) = (Kinks::LookedFor, Kinks::Smoothed);
+    assert_eq!(run(true, &[1]), (1, vec![looked]));
+    assert_eq!(run(true, &[2]), (2, vec![looked, smoothed]));
+    assert_eq!(run(true, &[]), (1, vec![looked, smoothed]));
+    assert_eq!(run(false, &[2]), (1, vec![looked]));
+    note_kink();
+    assert_eq!(kinks(), Kinks::Left);
+
+    // One inside another: the inner one's kink is the outer one's too, and what the outer one does
+    // smoothed is not tried twice inside.
+    let mut inner = Vec::new();
+    let answer = settling_kinks(
+        || settling_kinks(|| inner.push((kinks(), note_kink()).0), |()| true),
+        |()| false,
+    );
+    assert_eq!((answer, inner), ((), vec![looked, smoothed]));
+}
