@@ -190,8 +190,7 @@ fn pick(s: &Session, p: &Value, cmd: &str) -> Result<Canvas> {
     let all = &s.doc.canvases;
     let found = match p.get("canvas") {
         None | Some(Value::Null) => all.last(),
-        Some(Value::Number(n)) => all.iter().find(|c| c.id.to_string() == n.to_string()),
-        Some(Value::String(x)) => all.iter().find(|c| c.id.to_string() == *x || c.name == *x),
+        Some(key @ (Value::Number(_) | Value::String(_))) => super::sketch_canvas::index_of(s, key, cmd)?.and_then(|i| all.get(i)),
         _ => return Err(bad(cmd, "`canvas` must be an id or a name")),
     };
     found.cloned().ok_or_else(|| {

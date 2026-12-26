@@ -4,8 +4,8 @@
 //! cache to the exact document, and to the source, platform and geometry kernel that computed it
 //! (docs/design-container.md).
 use super::*;
-use sha2::{Digest, Sha256};
 use solidcraft_doc::{ModelState, SavedModel};
+use solidcraft_format::container::sha256;
 
 const FORMAT: &str = "solidcraft-model-cache/10";
 // Only caches with drafted or separate walls need a reader that understands them. A reader
@@ -654,7 +654,7 @@ impl Encoded {
             let detail = match res {
                 Some(Ok(bytes)) => {
                     let next = slices.len();
-                    let i = *by_digest.entry(Sha256::digest(&bytes)).or_insert(next);
+                    let i = *by_digest.entry(sha256(&bytes)).or_insert(next);
                     if i == next {
                         slices.push(bytes);
                     }
