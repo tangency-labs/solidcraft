@@ -3331,7 +3331,7 @@ pub fn beside_a_round_face(b: &Brep, edge: EdgeId) -> Result<bool> {
     let faces = edge::faces(b, edge, None)?;
     for &f in &faces {
         match implicit_on(b, f)? {
-            Some(Implicit::Cone { tan_angle, .. }) if tan_angle == 0.0 => round = true,
+            Some(Implicit::Cone { tan_angle: 0.0, .. }) => round = true,
             Some(Implicit::Plane { .. }) => {}
             _ => return Ok(false),
         }

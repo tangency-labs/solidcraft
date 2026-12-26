@@ -77,21 +77,18 @@ pub(super) fn at_the_size_asked(
                 .body
                 .copy_counted()
                 .and_then(|(made, seen)| Ok(elsewhere(&made, &planned.cut)?.then_some(seen)));
-            match or_none(read)? {
-                Some(seen) => {
-                    cut_and_installed(
-                        asked.body,
-                        planned.snapshot,
-                        seen,
-                        &planned.cut,
-                        planned.expect,
-                        asked.contract,
-                    )?;
-                }
-                None => {
-                    note_back(noted);
-                    code_back(code);
-                }
+            if let Some(seen) = or_none(read)? {
+                cut_and_installed(
+                    asked.body,
+                    planned.snapshot,
+                    seen,
+                    &planned.cut,
+                    planned.expect,
+                    asked.contract,
+                )?;
+            } else {
+                note_back(noted);
+                code_back(code);
             }
             Ok(())
         }
