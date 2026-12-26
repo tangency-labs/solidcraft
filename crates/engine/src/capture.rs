@@ -207,10 +207,14 @@ pub fn png_with_body_labels(
 ) -> Result<(Png, BodyLabels), String> {
     let world = session.world_state().map_err(|e| e.to_string())?;
     let bodies = snapshot_body_refs(session, &world)?;
-    if bodies.len() != scene.meshes.len() {
+    // The scene draws the welds' beads after the bodies. A bead is no body: it covers what is
+    // behind it and gets no label.
+    let drawn = session.drawn_world_state().map_err(|e| e.to_string())?;
+    if view::visible_body_meshes(session, &drawn).count() != scene.meshes.len() {
         return Err("the scene meshes do not match the design's shown bodies".into());
     }
-    let visibility = solidcraft_viewport::mesh_visibility(scene, cam, width as usize, height as usize)?;
+    let mut visibility = solidcraft_viewport::mesh_visibility(scene, cam, width as usize, height as usize)?;
+    visibility.truncate(bodies.len());
     let renderer = installed();
     let Picture { mut rgba, renderer } = if transparent {
         rgba_transparent_with(renderer.as_deref(), scene, cam, width, height)?
@@ -392,6 +396,37 @@ mod tests {
         assert!(png.bytes.starts_with(b"\x89PNG"));
         assert_eq!(png.renderer, "cpu");
         assert_eq!((warning("cpu"), warning("gpu"), warning("gpu-software")), (Some(CPU_WARNING), None, None));
+    }
+
+    /// A weld's bead is drawn after the bodies and is no body: a labelled picture of a welded
+    /// design labels the two plates and nothing else.
+    #[test]
+    fn a_labelled_picture_of_a_welded_design_labels_the_bodies_and_not_the_bead() {
+        let mut session = Session::default();
+        for (name, corner, size) in [("Plate", [-50, -30, -8], [100, 60, 8]), ("Stem", [-50, -4, 0], [100, 8, 40])] {
+            let [length, width, height] = size;
+            let params = json!({"length": length, "width": width, "height": height, "corner": corner, "body_name": name, "operation": "new"});
+            session.execute("solid.box", &params).unwrap();
+        }
+        let world = session.world_state().unwrap();
+        let face = |name: &str, normal: [f64; 3], at: [f64; 3]| {
+            let body = &world.body(name).unwrap().body;
+            let level = |f| body.face_square_level(f, normal.into(), at.into()).unwrap();
+            let index = (0..body.face_count()).find(|&f| level(f).is_some_and(|l| l.level.abs() < 1e-9)).unwrap();
+            json!({"face": at, "body": name, "index": index})
+        };
+        let line = [face("Plate", [0.0, 0.0, 1.0], [0.0, -20.0, 0.0]), face("Stem", [0.0, -1.0, 0.0], [0.0, -4.0, 20.0])];
+        session.execute("weld.create", &json!({"weld_type": "fillet", "size": {"a": 4}, "picks": {"line": line}})).unwrap();
+
+        let cam = Camera::default();
+        let mut scene = view::scene(&session, &cam).unwrap();
+        assert_eq!(scene.meshes.len(), 3, "the two plates and the bead are drawn");
+        install_test_renderer();
+        let (_, labels) = png_with_body_labels(&session, &mut scene, &cam, 320, 200, false).unwrap();
+        let mut named: Vec<&str> = labels.labelled.iter().map(|l| l.body.body.as_str()).collect();
+        named.sort_unstable();
+        assert_eq!(named, ["Plate", "Stem"]);
+        assert_eq!((labels.unlabelled, labels.hidden), (Vec::new(), Vec::new()));
     }
 
     /// The desktop app shows its start page while its renderer is still being set up: a picture
