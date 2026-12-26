@@ -62,4 +62,5 @@ coordinates of the whole design. The set at a component's first placement has th
 each other one also names its occurrence: `Rim line (Rim:2)`.
 
 IGES names hold ASCII characters only: any other character is written as `_`, as in the names of
-bodies.
+bodies. A number is added when another body or sketch already has that name in the file, and the
+reply's warnings give the old and the new name.

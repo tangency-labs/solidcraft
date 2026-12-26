@@ -609,3 +609,26 @@ fn an_iges_file_has_the_curves_of_a_3d_sketch_as_one_named_group() {
     }
     let _ = std::fs::remove_file(&path);
 }
+
+/// #40200 with #39408: an IGES file names a sketch's group as it names a body: in ASCII, apart from
+/// every body and sketch with another name, and the reply says what became of the name.
+#[test]
+fn an_iges_file_keeps_different_sketch_names_different() {
+    let mut s = crate::session();
+    run(&mut s, json!([{"command":"solid.box","params":{"length":40,"width":30,"height":5,"body_name":"底板"}}]));
+    for name in ["盖板", "Rim line", "天板"] {
+        rim_line(&mut s, name);
+    }
+    let path = export_path("names.igs");
+    let reply = s.execute("file.export", &json!({"path": path, "sketch_curves": true})).unwrap();
+    let file = IgesFile::read(&path);
+    let names: Vec<String> = file.sets().into_iter().map(|(name, _)| name).collect();
+    assert_eq!(names, ["__ (2)", "Rim line", "__ (3)"]);
+    let solid = file.0.values().find(|e| e.kind == 186).unwrap();
+    assert_eq!(file.name(solid), "__");
+    let warnings: Vec<&str> = reply["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    let [body, sketches] = warnings[..] else { panic!("{warnings:?}") };
+    assert!(body.contains("1 body name is") && body.contains("`底板` as `__`"), "{body}");
+    assert!(sketches.contains("2 sketch names are") && sketches.contains("`盖板` as `__ (2)`, `天板` as `__ (3)`"), "{sketches}");
+    let _ = std::fs::remove_file(&path);
+}
