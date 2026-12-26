@@ -13,7 +13,8 @@
 //! ([`solidcraft_smlib::Brep::split_body`]); the history is SMLib's own.
 //!
 //! Which side of a tool a point is on is its offset along the normal of the nearest patch
-//! ([`ToolSide`]): each patch's surface is prepared once (its projection grid kept), never per
+//! ([`ToolSide`]; at a corner of a sketch curve, where two are as near, of the one that offset is
+//! largest from): each patch's surface is prepared once (its projection grid kept), never per
 //! point. Every patch's normal points to the tool's positive side: a plane's normal, a face's
 //! outward side, the left of a sketch curve (inside a closed one, counter-clockwise).
 
@@ -945,9 +946,11 @@ impl Measured {
         Ok(Measured { eval, starts: Starts::default(), domain: p.domain, sign: if p.flip { -1.0 } else { 1.0 } })
     }
 
-    /// The nearest point of the patch to `p` (its parameters kept in the patch's box, a
-    /// periodic one taken round to it), and `p`'s offset along the patch's side there.
-    fn near(&self, p: Vec3) -> Option<(f64, f64)> {
+    /// How far `p` is from the nearest point of the patch (its parameters kept in the patch's box,
+    /// a periodic one taken round to it), and `p`'s offset along the patch's side there. A curve's
+    /// wall is measured square to its `sweep`: on a wall leaning to the sweep, the point kept in
+    /// the box is on the right end line but not at the height nearest `p`.
+    fn near(&self, p: Vec3, sweep: Option<Vec3>) -> Option<(f64, f64)> {
         let uv = self.eval.project_with(&self.starts, p, None, f64::INFINITY)?;
         let period = self.eval.domain().period;
         let mut q = [0.0; 2];
@@ -965,14 +968,39 @@ impl Measured {
         }
         let (at, su, sv) = self.eval.derivs(q[0], q[1])?;
         let n = su.cross(sv).normalized()?;
-        Some(((p - at).len(), (p - at).dot(n) * self.sign))
+        let far = sweep.map_or_else(|| (p - at).len(), |s| solidcore_ops::measure::distance_to_line(a3(at), a3(s), a3(p)));
+        Some((far, (p - at).dot(n) * self.sign))
     }
 }
 
+/// The most two pieces of a curve may be apart where they join (sketch curves are chained within
+/// it): walls whose distances from a point differ by no more can be one corner's.
+const JOINT_GAP: f64 = 1e-6;
+
 /// Which side of a tool a point is on, the tool's surfaces prepared once for many points.
-pub(crate) struct ToolSide(Vec<Measured>);
+pub(crate) struct ToolSide {
+    patches: Vec<Measured>,
+    /// The direction a curve's walls are swept along; `None` for a plane or a face.
+    sweep: Option<Vec3>,
+}
 
 impl ToolSide {
+    /// The side field of each of `groups`, the patches of `tool` ([`cutters`]).
+    fn fields(tool: &SplitTool, groups: &[Vec<Patch>]) -> Result<Vec<ToolSide>> {
+        groups
+            .iter()
+            .enumerate()
+            .map(|(i, g)| {
+                let sweep = match tool {
+                    SplitTool::Plane(_) | SplitTool::Face { .. } => None,
+                    SplitTool::Curves { plane, along, .. } => Some(sweep_of(plane, *along)?),
+                    SplitTool::Curves3d { wires } => wires.get(i).map(|w| w.along),
+                };
+                Ok(ToolSide { patches: g.iter().map(Measured::new).collect::<Result<_>>()?, sweep })
+            })
+            .collect()
+    }
+
     /// The side field of `tool` (one field: a sketch tool with one curve), its patches reaching
     /// past `near`.
     pub(crate) fn of(tool: &SplitTool, near: &Body) -> Result<ToolSide> {
@@ -986,17 +1014,41 @@ impl ToolSide {
     }
 
     fn against(tool: &SplitTool, near: &Body, against: Against) -> Result<ToolSide> {
-        let mut groups = cutters(tool, &reach_of(near), against)?;
-        match (groups.pop(), groups.is_empty()) {
-            (Some(g), true) => Ok(ToolSide(g.iter().map(Measured::new).collect::<Result<_>>()?)),
+        let mut fields = ToolSide::fields(tool, &cutters(tool, &reach_of(near), against)?)?;
+        match (fields.pop(), fields.is_empty()) {
+            (Some(field), true) => Ok(field),
             _ => Err(invalid("one tool at a time")),
         }
     }
 
     /// The side of `p`: its sign says which, zero on the tool (NaN where it can't be told): the
     /// offset from the nearest patch along its side.
+    ///
+    /// Past a corner of a curve the walls meeting there are equally near, and their offsets can
+    /// have opposite signs: the largest one is right. All walls run along one sweep, so seen along
+    /// it they leave the corner as rays, and a point nearest the corner is 90° to 180° from each.
+    /// Its offset from a ray is its distance times the sine of that angle, so the largest is from
+    /// the ray it is turned least from. No other ray lies between them, so the point is on the side
+    /// of that ray it seems to be on; from a ray turned further, another ray can lie between. That
+    /// holds for convex and reflex corners, for any number of walls and, by the tangents there, for
+    /// curved ones (but not at a cusp, where two walls leave along one ray and their offsets are
+    /// opposite and equal, which tells nothing). It would not for faces meeting at a corner in
+    /// space, which no tool has: the pieces of a continued face join smoothly, with one normal at a
+    /// join.
     pub(crate) fn at(&self, p: Vec3) -> f64 {
-        self.0.iter().filter_map(|m| m.near(p)).min_by(|a, b| a.0.total_cmp(&b.0)).map_or(f64::NAN, |(_, side)| side)
+        let near: Vec<(f64, f64)> = self.patches.iter().filter_map(|m| m.near(p, self.sweep)).collect();
+        let least = near.iter().fold(f64::INFINITY, |d, (far, _)| d.min(*far));
+        // The joint's gap, and rounding.
+        let tied = least + JOINT_GAP + least * 1e-12;
+        near.iter().filter(|(far, _)| *far <= tied).map(|(_, side)| *side).reduce(|a, b| if b.abs() > a.abs() { b } else { a }).unwrap_or(f64::NAN)
+    }
+
+    /// The side of `p` that names a piece of Split Face: the offset from the first of the patches
+    /// nearest `p`, a corner's walls not weighed against each other as [`ToolSide::at`] does. A
+    /// saved design finds a split's pieces again by these names, so they stay what they were made
+    /// with: past a sharp corner the name can be the other side's, but always the same one.
+    fn naming(&self, p: Vec3) -> f64 {
+        self.patches.iter().filter_map(|m| m.near(p, None)).min_by(|a, b| a.0.total_cmp(&b.0)).map_or(f64::NAN, |(_, side)| side)
     }
 }
 
@@ -1031,15 +1083,13 @@ impl Span {
 }
 
 /// Which side of each field of `tool` each of the faces `faces` of `split` (a body `tool` split
-/// with [`split_faces`]) lies on: the tool's field at a point inside the face, on its surface and
-/// inside its trims (SMLib's `CalculateAnInternalPoint`). Each piece of a split face lies wholly
-/// on one side of every field, so one point says which; a face that lies on a field says nothing,
-/// and nor does any piece about a closed 3D curve that turns no one way about its sweep.
+/// with [`split_faces`]) lies on: the tool's field ([`ToolSide::naming`]) at a point inside the
+/// face, on its surface and inside its trims (SMLib's `CalculateAnInternalPoint`). Each piece of a
+/// split face lies wholly on one side of every field, so one point says which; a face that lies on
+/// a field says nothing, and nor does any piece about a closed 3D curve that turns no one way about
+/// its sweep.
 pub fn split_piece_sides(split: &Body, faces: &[usize], tool: &SplitTool) -> Result<PieceSides> {
-    let fields: Vec<ToolSide> = cutters(tool, &reach_of(split), Against::Faces { body: split, faces, solid: false })?
-        .iter()
-        .map(|g| g.iter().map(Measured::new).collect::<Result<Vec<_>>>().map(ToolSide))
-        .collect::<Result<_>>()?;
+    let fields = ToolSide::fields(tool, &cutters(tool, &reach_of(split), Against::Faces { body: split, faces, solid: false })?)?;
     // Each patch's positive side is a sketch curve's left: inside a counter-clockwise loop,
     // outside a clockwise one.
     // `None`: which side is which cannot be told for any piece.
@@ -1101,7 +1151,7 @@ pub fn split_piece_sides(split: &Body, faces: &[usize], tool: &SplitTool) -> Res
                     if spans.get(k).is_some_and(|s| s.as_ref().zip(p).is_some_and(|(s, p)| s.passed_by(p))) {
                         return Some(false);
                     }
-                    let side = field.at(p?);
+                    let side = field.naming(p?);
                     (side.is_finite() && side.abs() > tol).then_some((side > 0.0) == ahead)
                 })
                 .collect()
@@ -1142,10 +1192,7 @@ pub(crate) fn field_count(tool: &SplitTool) -> Result<usize> {
 /// before the cut parts its faces only where it lies on the tool ([`touch_of`]): a short join
 /// beside the cut, or ending on it, is near the tool on a large body without being cut.
 pub(crate) fn regions(split: &Body, tool: &SplitTool) -> Result<(Vec<usize>, usize)> {
-    let fields: Vec<ToolSide> = cutters(tool, &reach_of(split), Against::Faces { body: split, faces: &[], solid: false })?
-        .iter()
-        .map(|g| g.iter().map(Measured::new).collect::<Result<Vec<_>>>().map(ToolSide))
-        .collect::<Result<_>>()?;
+    let fields = ToolSide::fields(tool, &cutters(tool, &reach_of(split), Against::Faces { body: split, faces: &[], solid: false })?)?;
     let near = (split.size() * 2e-3).max(1e-4);
     let touch = crate::surface_trim::touch_of(split);
     let along = |e: &brep::Edge, tol: f64| -> bool {
@@ -2586,6 +2633,84 @@ mod tests {
         assert!(split_faces(&b, &[side], &SplitTool::Plane(mid)).is_ok());
         let e = split_faces(&b, &[side, t], &SplitTool::Plane(mid)).unwrap_err().to_string();
         assert!(e.contains(&format!("face {t}")), "{e}");
+    }
+
+    /// The closed chain `segs` begun at each of its segments in turn.
+    fn begun_anywhere(segs: &[Seg2]) -> Vec<Vec<Seg2>> {
+        (0..segs.len()).map(|k| segs.iter().cycle().skip(k).take(segs.len()).copied().collect()).collect()
+    }
+
+    /// The closed chain through `pts`, in lines.
+    fn polygon(pts: &[[f64; 2]]) -> Vec<Seg2> {
+        let at = |p: &[f64; 2]| Vec2::new(p[0], p[1]);
+        pts.iter().zip(pts.iter().cycle().skip(1)).map(|(a, b)| Seg2::Line { a: at(a), b: at(b) }).collect()
+    }
+
+    /// The offsets of `p` from the closed chain `segs` swept `along`, begun at each segment in
+    /// turn and run both ways, a clockwise run's turned over: all the counter-clockwise loop's.
+    fn offsets(segs: &[Seg2], along: Option<Vec3>, p: Vec3) -> Vec<f64> {
+        let b = box_solid(Vec3::ZERO, Vec3::new(100.0, 100.0, 10.0)).unwrap();
+        let back: Vec<Seg2> = segs.iter().rev().map(Seg2::reversed).collect();
+        let mut out = Vec::new();
+        for (sign, chain) in [(1.0, segs), (-1.0, back.as_slice())] {
+            for c in begun_anywhere(chain) {
+                let tool = SplitTool::Curves { plane: Plane::XY, curves: vec![c], along, one_curve: Vec::new() };
+                out.push(sign * ToolSide::of(&tool, &b).unwrap().at(p));
+            }
+        }
+        out
+    }
+
+    /// #37148: past a sharp corner of a loop both walls are equally near, and one can have the
+    /// point on its wrong side. The corner's own side is the answer, wherever the loop begins and
+    /// whichever way it runs. By hand, the point less the corner, crossed with a wall's unit
+    /// direction:
+    /// - the triangle's corner (75, 60), walls along (0.6, 0.8) and (-50, -20)/√2900: from (95, 95),
+    ///   (20, 35) is +5 off the first and (20·20 - 50·35)/√2900 = -1350/√2900 off the second, the
+    ///   larger and right; (60, 47) is inside, 0.6·7 = 4.2 off the first wall, the nearest;
+    /// - the notch's tip (60, 30), a reflex corner, walls along (0.6, 0.8) and (-5, -20)/√425: from
+    ///   (62, 50), (2, 20) is 0.6·20 - 0.8·2 = +10.4 off the first (inside, right) and
+    ///   (-5·20 + 20·2)/√425 = -2.9 off the second.
+    #[test]
+    fn past_a_sharp_corner_the_side_is_the_corners() {
+        let triangle = polygon(&[[25.0, 40.0], [60.0, 40.0], [75.0, 60.0]]);
+        let notched = polygon(&[[10.0, 10.0], [45.0, 10.0], [60.0, 30.0], [55.0, 10.0], [90.0, 10.0], [90.0, 90.0], [10.0, 90.0]]);
+        for (segs, p, want) in [(&triangle, [95.0, 95.0], -1350.0 / 2900f64.sqrt()), (&triangle, [60.0, 47.0], 4.2), (&notched, [62.0, 50.0], 10.4)] {
+            let got = offsets(segs, None, Vec3::new(p[0], p[1], 0.0));
+            assert!(got.iter().all(|x| (x - want).abs() < 1e-9), "{p:?}: {got:?}, not {want}");
+        }
+    }
+
+    /// The same corner made by a curved wall: from (30, 50) below the line y = 50 to (70, 50), an
+    /// arc about (50, 65) or a cubic, both ending along (0.6, 0.8), and the line back along
+    /// (-1, 0). (73, 70) is past the corner in x and y both, and the loop lies at x ≤ 70, y ≤ 50,
+    /// so the corner is nearest: (3, 20) is 0.6·20 - 0.8·3 = +9.6 off the curve's end and -20 off
+    /// the line, the larger and right.
+    #[test]
+    fn past_a_corner_of_a_curved_wall_the_side_is_the_corners() {
+        let v = Vec2::new;
+        let back = Seg2::Line { a: v(70.0, 50.0), b: v(30.0, 50.0) };
+        let lean = 0.75f64.det_atan();
+        let arc = Seg2::Arc { center: v(50.0, 65.0), radius: 25.0, start: std::f64::consts::PI + lean, sweep: std::f64::consts::PI - 2.0 * lean };
+        let cubic = Seg2::Cubic { p0: v(30.0, 50.0), p1: v(36.0, 42.0), p2: v(64.0, 42.0), p3: v(70.0, 50.0) };
+        for curve in [arc, cubic] {
+            let got = offsets(&[curve, back], None, Vec3::new(73.0, 70.0, 0.0));
+            assert!(got.iter().all(|x| (x + 20.0).abs() < 1e-6), "{curve:?}: {got:?}");
+        }
+    }
+
+    /// Walls swept aslant, along (1, 0, 1): a point is on the side its foot along the sweep is of
+    /// the loop drawn at z = 0, past the corners too, and as far up as down. The walls lean to
+    /// the sweep differently, so their distances are only equal at a corner measured square to it.
+    #[test]
+    fn past_a_corner_swept_aslant_the_side_is_the_corners() {
+        let triangle = polygon(&[[25.0, 40.0], [60.0, 40.0], [75.0, 60.0]]);
+        for (x, y, inside) in [(95.0, 95.0, false), (95.0, 5.0, false), (5.0, 95.0, false), (80.0, 62.0, false), (60.0, 47.0, true)] {
+            for h in [0.0, 7.0] {
+                let got = offsets(&triangle, Some(Vec3::new(1.0, 0.0, 1.0)), Vec3::new(x + h, y, h));
+                assert!(got.iter().all(|s| (*s > 0.0) == inside && s.abs() > 1.0), "({x}, {y}) up {h}: {got:?}");
+            }
+        }
     }
 
     #[test]

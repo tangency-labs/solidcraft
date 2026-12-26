@@ -13154,6 +13154,81 @@ mod tests {
         assert!((area(&s, "U") - 200.0).abs() < 1e-9, "{}", area(&s, "U"));
     }
 
+    /// #37148: a 100 × 100 sheet cut by a triangle of |35 · 20 - 0 · 50| / 2 = 350 keeps the other
+    /// 9650 wherever outside it the point to keep is, past its sharp corners too, whichever corner
+    /// the triangle is drawn from; a point inside keeps the 350. Swept aslant it cuts the same: the
+    /// sketch lies on the sheet.
+    #[test]
+    fn trim_keeps_the_side_of_a_point_past_a_sharp_corner() {
+        let mut s = Session::default();
+        sheet(&mut s, "XY", "Sheet", [0.0, 0.0], [100.0, 100.0]);
+        for (name, points) in
+            [("A", json!([[25, 40], [60, 40], [75, 60]])), ("B", json!([[60, 40], [75, 60], [25, 40]])), ("C", json!([[75, 60], [60, 40], [25, 40]]))]
+        {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": name}));
+            run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            for direction in [json!("normal"), json!([1, 0, 1])] {
+                for (keep, want) in [([95, 95, 0], 9650.0), ([95, 5, 0], 9650.0), ([5, 95, 0], 9650.0), ([80, 62, 0], 9650.0), ([60, 47, 0], 350.0)] {
+                    run(&mut s, "surface.trim", json!({"body": "Sheet", "curves": {"sketch": name, "direction": direction}, "keep": keep}));
+                    let kept = area(&s, "Sheet");
+                    assert!((kept - want).abs() < 1e-6, "{name} along {direction}, {keep:?}: {kept}");
+                    run(&mut s, "edit.undo", json!({}));
+                }
+            }
+        }
+    }
+
+    /// The same at the tip of an open V (#37814, #37874), whichever end it is drawn from. A V with its
+    /// tip at height 24 in a 40 × 40 sheet is 6 wide at the top, 16 above: 48 of the 1600. One across
+    /// the foot of a quarter wall of radius 50, 38 high, has its tip at (26, 2) and meets the foot at
+    /// y = 27 and y = 30. A strip dy wide at y is 50 dy / sqrt(2500 - y²) long on the wall, so of
+    /// 950 π the V takes the integral of 15 - y/2 over 26 to 30 less that of 54 - 2y over 26 to 27.
+    #[test]
+    fn trim_keeps_the_side_of_a_point_past_the_tip_of_an_open_v() {
+        let mut s = Session::default();
+        let cases = [
+            ("Flat", json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]})),
+            ("Round", json!({"origin": [50, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]})),
+        ];
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "F"}));
+        run(&mut s, "sketch.line", json!({"points": [[-20, 0], [20, 0]], "ids": ["foot"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "F", "curves": ["foot"], "distance": 40, "body_name": "Flat"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "G"}));
+        let r = 1250f64.sqrt();
+        run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [r, -r], "sweep": 90, "id": "rim"}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "G", "curves": ["rim"], "distance": 38, "body_name": "Round"}));
+        // The integrals of 50 / sqrt(2500 - y²) and of y times it.
+        let long = |y: f64| 50.0 * cad_geom::det::asin(y / 50.0);
+        let moment = |y: f64| -50.0 * (2500.0 - y * y).sqrt();
+        let notch = 15.0 * (long(30.0) - long(26.0)) - (moment(30.0) - moment(26.0)) / 2.0 - 54.0 * (long(27.0) - long(26.0))
+            + 2.0 * (moment(27.0) - moment(26.0));
+        let cuts = [
+            (
+                [[-3.9375, 45.0], [0.0, 24.0], [3.9375, 45.0]],
+                vec![[-15.0, 0.0, 30.0], [0.0, 0.0, 15.0], [2.0, 0.0, 15.0], [-2.0, 0.0, 15.0], [19.0, 0.0, 15.0], [5.0, 0.0, 5.0]],
+                1552.0,
+            ),
+            ([[40.0, -5.0], [26.0, 2.0], [29.5, -5.0]], vec![[50.0, 0.0, 19.0]], 950.0 * std::f64::consts::PI - notch),
+        ];
+        for ((body, plane), (v, keeps, want)) in cases.iter().zip(cuts) {
+            for (end, points) in [("a", v), ("b", [v[2], v[1], v[0]])] {
+                let name = format!("{body}{end}");
+                run(&mut s, "sketch.create", json!({"plane": plane, "name": name}));
+                run(&mut s, "sketch.line", json!({"points": points}));
+                run(&mut s, "sketch.finish", json!({}));
+                for keep in &keeps {
+                    run(&mut s, "surface.trim", json!({"body": body, "curves": {"sketch": name}, "keep": [keep]}));
+                    let kept = area(&s, body);
+                    assert!((kept - want).abs() < 1e-6, "{name}, {keep:?}: {kept}, not {want}");
+                    run(&mut s, "edit.undo", json!({}));
+                }
+            }
+        }
+    }
+
     /// The `Strip` of [`trim_keeps_a_round_corner_the_cut_does_not_part`]: its faces and area.
     /// Each strip reaches the plane z = 4 after 8 mm (it climbs 1 mm in 2, running 4√3 out), so
     /// two strips of `side` by 8 make 16·`side`. The corner between them is a quarter of a cone
