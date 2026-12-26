@@ -1104,49 +1104,86 @@ fn domain_from_trims(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<()> {
     face::p2::set_uv_domain(b, f, &found.domain)
 }
 
-/// Not the fork's: whether the fillet face `f` on `sheet` turns through at most a quarter turn
-/// between its two rail edges (`n0 · n1 >= 0`). An edge-contact concave round over an overhanging
-/// step whose radius is smaller than the step's height curls past 90°, which the unholed merge
-/// refuses so callers carry the wall on past its top instead; keeping holes here on such a round
-/// would sew the edge-contact round instead of taking that fallback.
-fn rails_within_quarter_turn(
+/// A fillet face's two rail edges in the pseudo-Brep, each paired with the target face it lies on.
+type RailPair = [(EdgeId, FaceId); 2];
+
+/// Not the fork's: whether an edge-contact concave fillet face `f` on `sheet` approaches its cliff
+/// face (the rail face not in `blended_faces`) without curling past it (`n_edge · n_cliff >= 0`).
+/// Where `n_edge · n_cliff < 0`, the fillet arc bulges past the cliff face's plane before turning
+/// back to the edge, which the unholed merge refuses with `Status(1001)` (so callers carry the
+/// wall on past its far edge instead). Keeping holes here on such a round would sew the
+/// edge-contact round instead of taking that same fallback. When neither rail lies on a blended
+/// face, falls back to checking that the section turns at most a quarter turn (`n0 · n1 >= 0`).
+#[allow(clippy::too_many_arguments)]
+fn edge_contact_stays_under_cliff(
     k: &Kernel,
+    target: &Brep,
     pseudo: &Brep,
     sheet: &mut Brep,
+    blended_faces: &[FaceId],
     f: FaceId,
-    rails: [EdgeId; 2],
+    rails: RailPair,
     on_tol: f64,
 ) -> Result<bool> {
-    let Some(c0) = edge::curve(pseudo, rails[0])? else {
+    let [(e0, f0), (e1, f1)] = rails;
+    let (in0, in1) = (blended_faces.contains(&f0), blended_faces.contains(&f1));
+    if in0 && in1 {
+        return Ok(true);
+    }
+    let ((e_support, f_support), (e_cliff, f_cliff), has_support) = match (in0, in1) {
+        (true, false) => ((e0, f0), (e1, f1), true),
+        (false, true) => ((e1, f1), (e0, f0), true),
+        _ => ((e0, f0), (e1, f1), false),
+    };
+    let Some(c_support) = edge::curve(pseudo, e_support)? else {
         return Ok(false);
     };
-    let Some(c1) = edge::curve(pseudo, rails[1])? else {
+    let Some(c_cliff) = edge::curve(pseudo, e_cliff)? else {
         return Ok(false);
     };
-    let ivl0 = c0.natural_interval();
-    let ivl1 = c1.natural_interval();
+    let ivl_support = c_support.natural_interval();
+    let ivl_cliff = c_cliff.natural_interval();
     for frac in [0.5, 0.25, 0.75] {
-        let p0 = c0.evaluate_point(k, ivl0.evaluate(frac))?;
-        let p1 = c1.evaluate_point(k, ivl1.evaluate(frac))?;
-        if p0.is_undef() || p1.is_undef() {
+        let p_support = c_support.evaluate_point(k, ivl_support.evaluate(frac))?;
+        let p_cliff = c_cliff.evaluate_point(k, ivl_cliff.evaluate(frac))?;
+        if p_support.is_undef() || p_cliff.is_undef() {
             continue;
         }
-        let (Some(uv0), Some(uv1)) = (
-            face_parameters_at_point(k, sheet, f, p0, on_tol)?,
-            face_parameters_at_point(k, sheet, f, p1, on_tol)?,
+        let (Some(uv_support), Some(uv_cliff)) = (
+            face_parameters_at_point(k, sheet, f, p_support, on_tol)?,
+            face_parameters_at_point(k, sheet, f, p_cliff, on_tol)?,
         ) else {
             continue;
         };
         let Some(surface) = face::p2::surface(sheet, f)? else {
             return Ok(false);
         };
-        let n0 = surface.evaluate_normal(k, uv0, Side::Left, Side::Left)?;
-        let n1 = surface.evaluate_normal(k, uv1, Side::Left, Side::Left)?;
-        let (l0, l1) = (n0.length(), n1.length());
+        let s_support = surface.evaluate_normal(k, uv_support, Side::Left, Side::Left)?;
+        let s_cliff = surface.evaluate_normal(k, uv_cliff, Side::Left, Side::Left)?;
+        let (l0, l1) = (s_support.length(), s_cliff.length());
         if !l0.is_finite() || !l1.is_finite() || l0 <= EFF_ZERO_SQRT || l1 <= EFF_ZERO_SQRT {
             continue;
         }
-        return Ok((n0 / l0).dot(n1 / l1) >= -1.0e-6);
+        let (u_support, u_cliff) = (s_support / l0, s_cliff / l1);
+        if !has_support {
+            return Ok(u_support.dot(u_cliff) >= -1.0e-6);
+        }
+        let Some(n_support) =
+            crate::blend::carried_face::face_normal_at(k, target, f_support, p_support, on_tol)?
+        else {
+            continue;
+        };
+        let Some(n_cliff) =
+            crate::blend::carried_face::face_normal_at(k, target, f_cliff, p_cliff, on_tol)?
+        else {
+            continue;
+        };
+        let sign = if u_support.dot(n_support) >= 0.0 {
+            1.0
+        } else {
+            -1.0
+        };
+        return Ok((u_cliff * sign).dot(n_cliff) >= -1.0e-6);
     }
     Ok(false)
 }
@@ -1316,7 +1353,7 @@ impl FilletSession<'_> {
         let mut chamfers: Vec<bool> = Vec::new();
         let mut edge_overflowed: Vec<bool> = Vec::new();
         let mut solver_blended_faces: Vec<Vec<FaceId>> = Vec::new();
-        let mut solver_rail_pairs: Vec<Vec<(FaceId, [EdgeId; 2])>> = Vec::new();
+        let mut solver_rail_pairs: Vec<Vec<(FaceId, RailPair)>> = Vec::new();
         for &solver in &solvers {
             let FilletObject::Solver(id) = solver else {
                 return Err(invalid("object is not a solver"));
@@ -1346,10 +1383,10 @@ impl FilletSession<'_> {
                 let mut pair = [None; 2];
                 for (ii, slot) in pair.iter_mut().enumerate() {
                     let Some(rail) = geom.rail(ii) else { continue };
-                    *slot = Some(rail);
                     let Some(f) = self.objects.pseudo.fillet_edge(rail)?.original_face() else {
                         continue;
                     };
+                    *slot = Some((rail, f));
                     if !supports.contains(&f) {
                         supports.push(f);
                     }
@@ -1393,10 +1430,11 @@ impl FilletSession<'_> {
             };
         }
         let on_tol = 10.0 * tol;
-        // not the fork's: an edge-contact concave round whose section stays within 90° between its
-        // rails keeps holes on the face it overflowed; one curling past 90° (radius smaller than an
-        // overhanging step's height) is left to the merge, which refuses it just as without a hole
+        // not the fork's: an edge-contact concave round that stays under its cliff face
+        // (`n_edge · n_cliff >= 0`) keeps holes on the face it overflowed; one curling past the
+        // cliff face's plane is left to the merge, which refuses it just as without a hole
         {
+            let target = &*self.objects.target;
             let pseudo = self.objects.pseudo.brep();
             let sheet_ref = self
                 .objects
@@ -1414,14 +1452,23 @@ impl FilletSession<'_> {
                     *overflowed = false;
                     continue;
                 }
-                let mut within_quarter = !rail_pairs.is_empty();
+                let mut stays_under = !rail_pairs.is_empty();
                 for &(face, rails) in rail_pairs {
-                    if !rails_within_quarter_turn(k, pseudo, sheet_ref, face, rails, on_tol)? {
-                        within_quarter = false;
+                    if !edge_contact_stays_under_cliff(
+                        k,
+                        target,
+                        pseudo,
+                        sheet_ref,
+                        blended_faces,
+                        face,
+                        rails,
+                        on_tol,
+                    )? {
+                        stays_under = false;
                         break;
                     }
                 }
-                if within_quarter {
+                if stays_under {
                     for &f in blended_faces {
                         if !supports.contains(&f) {
                             supports.push(f);

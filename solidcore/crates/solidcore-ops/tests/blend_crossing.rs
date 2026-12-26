@@ -2726,7 +2726,7 @@ fn overhanging_step_with_wall_hole_keeps_same_round_as_without_hole() {
 
     // Overhanging step with r >= h (4.2 on 4.1): unholed builds the edge-contact round, and
     // holed keeps a bore square to the leaning wall open on that exact same round.
-    let norm = 4.1_f64.hypot(0.7);
+    let norm = det::hypot(4.1, 0.7);
     let (c, s) = (4.1 / norm, 0.7 / norm);
     let (wy, wz) = (9.052 - 0.35, 12.05);
     let hole = make_cylinder([0.0, 0.0, 0.0], 0.6, 60.0).unwrap();
@@ -2768,4 +2768,110 @@ fn overhanging_step_with_wall_hole_keeps_same_round_as_without_hole() {
             .unwrap(),
         Outside
     );
+
+    // Sloping-floor overhanging step (floor falling away from (14.6, 10) to (0, 7.7), wall
+    // leaning out to (13.3, 14.1), flat top z = 14.1): the edge-contact round curls past the top
+    // face plane up to r_top90 = 5.036 mm (where n_edge · n_top = 0), so at r = 4.592 unholed
+    // refuses it and holed must refuse it too; at r = 5.1 unholed builds the edge-contact round
+    // and holed keeps a wall-normal hole open on that same round.
+    let make_sloping = |floor_z0: f64| {
+        let pts = [
+            [0.0, 0.0, 0.0],
+            [0.0, 27.6, 0.0],
+            [0.0, 27.6, 14.1],
+            [0.0, 13.3, 14.1],
+            [0.0, 14.6, 10.0],
+            [0.0, 0.0, floor_z0],
+        ];
+        let edges: Vec<_> = (0..pts.len())
+            .map(|i| Curve::Line {
+                start: pts[i],
+                end: pts[(i + 1) % pts.len()],
+            })
+            .collect();
+        extrude(
+            &edges,
+            [1.0, 0.0, 0.0],
+            30.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap()
+    };
+    let make_sloping_normal_hole = |r: f64| {
+        let n = det::hypot(4.1, 1.3);
+        let (c, s) = (4.1 / n, 1.3 / n);
+        // Mid-upper wall point (on (14.6, 10) -> (13.3, 14.1) at z = 12.87) so the wall-normal
+        // bore stays clear of both the falling and rising floor rails.
+        let t = (12.87 - 10.0) / 4.1;
+        let (wy, wz) = (14.6 - 1.3 * t, 12.87);
+        let cyl = make_cylinder([0.0, 0.0, 0.0], r, 30.0).unwrap();
+        cyl.transform(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, s, -c, 0.0],
+            [0.0, c, s, 0.0],
+            [10.159, wy - 4.0 * c, wz - 4.0 * s, 1.0],
+        ])
+        .unwrap();
+        cyl
+    };
+    // Falling floor: r = 4.592 < 5.036 refuses on both unholed and holed (with the rev-223 hole).
+    let unholed_fall = make_sloping(7.7);
+    let e_uf = edge_at(&unholed_fall, [28.3, 14.6, 10.0]);
+    assert!(
+        blend(
+            &unholed_fall,
+            Blend::Round,
+            &[e_uf],
+            &[4.592],
+            &[],
+            Corners::Filled
+        )
+        .is_err(),
+        "unholed falling-floor r=4.592 should refuse edge-contact"
+    );
+    let holed_fall = boolean(
+        make_sloping(7.7),
+        make_wall_hole(0.336, 12.87, 40.9),
+        BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let e_hf = edge_at(&holed_fall, [28.3, 14.6, 10.0]);
+    assert!(
+        blend(
+            &holed_fall,
+            Blend::Round,
+            &[e_hf],
+            &[4.592],
+            &[],
+            Corners::Filled
+        )
+        .is_err(),
+        "holed falling-floor r=4.592 must also refuse edge-contact (matching unholed)"
+    );
+    // Falling floor r = 5.1 > 5.036 and rising floor r = 3.5 > 3.330: unholed builds edge-contact,
+    // and holed keeps a wall-normal bore open on that exact same round.
+    for (floor_z0, r_ok) in [(7.7, 5.1), (12.3, 3.5)] {
+        let hole_s = make_sloping_normal_hole(0.336);
+        let ref_s = make_sloping(floor_z0);
+        let e_rs = edge_at(&ref_s, [28.3, 14.6, 10.0]);
+        blend(&ref_s, Blend::Round, &[e_rs], &[r_ok], &[], Corners::Filled).unwrap();
+        let ref_hs = boolean(ref_s, hole_s.copy().unwrap(), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let got_s = boolean(make_sloping(floor_z0), hole_s, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let e_gs = edge_at(&got_s, [28.3, 14.6, 10.0]);
+        blend(&got_s, Blend::Round, &[e_gs], &[r_ok], &[], Corners::Filled).unwrap();
+        assert!(got_s.check(CheckLevel::All).unwrap().is_valid());
+        assert!(
+            rel(volume(&got_s), volume(&ref_hs)) < 1e-7,
+            "sloping z0={floor_z0} r={r_ok}: {} vs {}",
+            volume(&got_s),
+            volume(&ref_hs)
+        );
+    }
 }

@@ -488,7 +488,7 @@ fn an_overhanging_step_with_a_wall_hole_keeps_the_unholed_foot_round() {
     // Foot radius 4.2 >= step height 4.1: unholed part gets the edge-contact round, and a bore
     // square to the leaning wall matches rounds-first-then-hole tightly.
     let foot_large = json!({"edges": [[20.3, 9.052, 10]], "body": "P", "radius": 4.2});
-    let norm = 4.1_f64.hypot(0.7);
+    let norm = cad_geom::det::hypot(4.1, 0.7);
     let (c, sn) = (4.1 / norm, 0.7 / norm);
     let normal_hole = json!({
         "base": [10.159, 8.702 - 20.0 * c, 12.05 - 20.0 * sn],
@@ -512,6 +512,38 @@ fn an_overhanging_step_with_a_wall_hole_keeps_the_unholed_foot_round() {
     run(&mut s, "solid.fillet", top);
     let got_large = volume(&mut s);
     assert!((got_large - ref_large).abs() < 1e-4, "got_large: {got_large} vs ref {ref_large}");
+}
+
+/// An overhanging step whose floor falls away from the foot (`(0, 7.7)` to `(14.6, 10)`, wall
+/// leaning out to `(13.3, 14.1)`, flat top `z = 14.1`) with a wall hole: at `r = 4.592`, the
+/// edge-contact round turns less than 90° from the floor (`85.8°`) yet curls past the top face
+/// plane (`n_edge · n_top < 0`), so without the hole the step gets the carried-wall round
+/// (`9,642.695 mm³`, `9,642.658 mm³` with the hole first on `main` and 0.72.0) rather than the
+/// edge-contact round (`9,627.824 mm³`). The wall hole must not switch which round the step gets.
+#[test]
+fn a_sloping_floor_step_with_a_wall_hole_keeps_the_unholed_foot_round() {
+    let build = |s: &mut Session| {
+        run(s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "A"}));
+        run(s, "sketch.line", json!({"points": [[0, 0], [27.6, 0], [27.6, 14.1], [13.3, 14.1], [14.6, 10], [0, 7.7], [0, 0]]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "A", "distance": 30, "operation": "new", "body_name": "P"}));
+    };
+    let hole = json!({"base": [10.159, -20, 12.87], "radius": 0.336, "height": 40.9, "axis": [0, 1, 0], "operation": "cut", "targets": ["P"]});
+    let foot = json!({"edges": [[28.3, 14.6, 10]], "body": "P", "radius": 4.592});
+
+    let mut reference = Session::default();
+    build(&mut reference);
+    run(&mut reference, "solid.fillet", foot.clone());
+    run(&mut reference, "solid.cylinder", hole.clone());
+    let ref_vol = volume(&mut reference);
+    assert!((ref_vol - 9_642.695).abs() < 1e-2, "ref_vol: {ref_vol}");
+
+    let mut s = Session::default();
+    build(&mut s);
+    run(&mut s, "solid.cylinder", hole);
+    run(&mut s, "solid.fillet", foot);
+    let got = volume(&mut s);
+    assert!((got - ref_vol).abs() < 0.1, "got: {got} vs ref {ref_vol}");
 }
 
 /// Both long edges of a low step, rounded in one Fillet with a hole or slot beside the wall. The two
