@@ -688,6 +688,104 @@ fn holds_coincidence(surfaces: Surfaces, gap: f64) -> bool {
     }
 }
 
+/// When two planar operands are mated along an edge that is offset from the exact line of
+/// intersection between a classified face and a near-parallel bounding plane of the sector
+/// (for instance, two boxes rotated by a few microradians whose corner edges lie within
+/// tolerance of each other, #33615), the infinitesimal binormal angle alone ignores the
+/// plane-to-plane offset `h0` at the edge and can place the face on the wrong side of the
+/// bounding plane.
+///
+/// For a non-sliver planar sector (`ang1 >= SECTOR_CLEAR_ANGLE`) where the classified face
+/// leaves within `SECTOR_CLEAR_ANGLE` of one bounding plane on a distinct surface
+/// (`Surfaces::Other`), project `start_point` onto the classified plane and measure the
+/// signed height `h(s) = (q3 - o_bound) · n_in + s * (b3 · n_in)` at `s = tolerance` along
+/// the sector's inward normal `n_in`. When `|h0|` exceeds floating-point rounding on the
+/// planes, `h(tolerance)` decides whether the face actually enters the sector (`Some(true)`)
+/// or lies outside it (`Some(false)`).
+#[allow(clippy::too_many_arguments)]
+fn planar_offset_inside_sector(
+    k: &Kernel,
+    brep: &Brep,
+    sector_eu: EdgeuseId,
+    eu_radial: EdgeuseId,
+    other: &Brep,
+    classify_eu: EdgeuseId,
+    start_point: Point3,
+    tolerance: f64,
+    tangent: Vec3,
+    b1: Vec3,
+    b2: Vec3,
+    b3: Vec3,
+    ang1: f64,
+    ang2: f64,
+    ang3: f64,
+    other_than_sector: &mut Option<Surfaces>,
+    other_than_radial: &mut Option<Surfaces>,
+) -> Result<Option<bool>> {
+    let (bound_eu, raw_in, known) =
+        if ang2 < SECTOR_CLEAR_ANGLE && ang2 < 0.5 * ang1 && ang2 <= ang3 + EFF_ZERO {
+            (sector_eu, tangent.cross(b1), other_than_sector)
+        } else if ang3 < SECTOR_CLEAR_ANGLE && ang3 < 0.5 * ang1 && ang3 < ang2 {
+            (eu_radial, b2.cross(tangent), other_than_radial)
+        } else {
+            return Ok(None);
+        };
+    if on_other_surfaces(k, brep, bound_eu, other, classify_eu, known)? != Surfaces::Other {
+        return Ok(None);
+    }
+    let plane_of = |b: &Brep, eu: EdgeuseId| -> Result<Option<(Point3, Vec3)>> {
+        let Some(f) = eu1::face(b, eu)? else {
+            return Ok(None);
+        };
+        let Some(SurfaceKind::Plane(p)) = b
+            .face(f)?
+            .surface
+            .as_ref()
+            .map(crate::surface::surface::Surface::kind)
+        else {
+            return Ok(None);
+        };
+        let n = p.evaluate_normal();
+        let len = n.length();
+        if !len.is_finite() || len <= 0.0 {
+            return Ok(None);
+        }
+        Ok(Some((p.position().origin(), n * (1.0 / len))))
+    };
+    let (Some((o_bound, n_bound)), Some((o_cls, n_cls))) =
+        (plane_of(brep, bound_eu)?, plane_of(other, classify_eu)?)
+    else {
+        return Ok(None);
+    };
+    let n_in_len = raw_in.length();
+    if !n_in_len.is_finite() || n_in_len <= 0.0 {
+        return Ok(None);
+    }
+    let n_in = raw_in * (1.0 / n_in_len);
+    let q_bound = start_point - (start_point - o_bound).dot(n_bound) * n_bound;
+    let q_cls = start_point - (start_point - o_cls).dot(n_cls) * n_cls;
+    let h0 = (q_cls - q_bound).dot(n_in);
+    let scale = 1.0
+        + start_point
+            .max_dimension()
+            .max(o_bound.max_dimension())
+            .max(o_cls.max_dimension());
+    if !h0.is_finite() || h0.abs() <= EFF_ZERO * scale {
+        return Ok(None);
+    }
+    let b3_len = b3.length();
+    let b3_unit = if b3_len.is_finite() && b3_len > 0.0 {
+        b3 * (1.0 / b3_len)
+    } else {
+        b3
+    };
+    let h = h0 + tolerance.max(0.0) * b3_unit.dot(n_in);
+    if !h.is_finite() || h == 0.0 {
+        return Ok(None);
+    }
+    Ok(Some(h > 0.0))
+}
+
 /// `SmEdge::RadialSectorClassify`: where the face of `classify_eu` lies relative to
 /// the sector between the face of `sector_eu` and the face of its radial partner, at
 /// the edge's normalised parameter `normalized_param`. The binormals of the three
@@ -1877,6 +1975,31 @@ fn sector_classify(
         }
 
         if all_planes {
+            if !lamina_edge && ang1 >= SECTOR_CLEAR_ANGLE {
+                if let Some(other) = other_brep.as_deref() {
+                    if let Some(offset_inside) = planar_offset_inside_sector(
+                        k,
+                        brep,
+                        sector_eu,
+                        eu_radial,
+                        other,
+                        classify_eu,
+                        start_point,
+                        tolerance,
+                        s1.tangent,
+                        s1.binormal,
+                        s2.binormal,
+                        bin3,
+                        ang1,
+                        ang2,
+                        ang3,
+                        &mut other_than_sector,
+                        &mut other_than_radial,
+                    )? {
+                        inside = offset_inside;
+                    }
+                }
+            }
             break;
         }
 

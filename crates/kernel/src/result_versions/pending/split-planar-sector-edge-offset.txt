@@ -1,0 +1,1 @@
+split: account for plane-to-plane offset at mated edges in planar radial-sector classification used by split booleans (#33615)

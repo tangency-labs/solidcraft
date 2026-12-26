@@ -19721,6 +19721,156 @@ fn a_wedge_a_hair_steep_is_cut_or_empty_never_refused() {
     }
 }
 
+/// solidcraft#33615: two identical boxes rotated by a few microradians and shifted by tens of
+/// micrometres previously got their union and intersection swapped (`Vol(A ∪ B) < Vol(A ∩ B)`),
+/// while `B \ A` was refused as all regions void.
+#[test]
+#[allow(clippy::disallowed_methods)] // constructing orthonormal test transforms
+fn issue_33615_near_parallel_boxes_union_and_intersection() {
+    all_fixes();
+    let dims = [4.565119349038742, 9.907169657794112, 2.600177689307876];
+    let box_vol = dims[0] * dims[1] * dims[2];
+    let x = [
+        0.9999999999717433,
+        7.083279657678758e-6,
+        2.51805193544373e-6,
+    ];
+    let y = [
+        -7.083263052395317e-6,
+        0.9999999999531703,
+        -6.594443218241515e-6,
+    ];
+    let z = [
+        x[1] * y[2] - x[2] * y[1],
+        x[2] * y[0] - x[0] * y[2],
+        x[0] * y[1] - x[1] * y[0],
+    ];
+    let t = [
+        3.836136085189068e-5,
+        -2.4741115411508474e-5,
+        2.6918562464617324e-5,
+    ];
+    let make_pair = |scale: f64| {
+        let a = make_box([0.0, 0.0, 0.0], dims).unwrap();
+        let b = make_box([0.0, 0.0, 0.0], dims).unwrap();
+        let (sx, sy, sz, st) = if scale == 1.0 {
+            (x, y, z, t)
+        } else {
+            let ax = [1.0, x[1] * scale, x[2] * scale];
+            let lx = (ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]).sqrt();
+            let sx = [ax[0] / lx, ax[1] / lx, ax[2] / lx];
+            let ay0 = [y[0] * scale, 1.0, y[2] * scale];
+            let d = sx[0] * ay0[0] + sx[1] * ay0[1] + sx[2] * ay0[2];
+            let ay = [ay0[0] - d * sx[0], ay0[1] - d * sx[1], ay0[2] - d * sx[2]];
+            let ly = (ay[0] * ay[0] + ay[1] * ay[1] + ay[2] * ay[2]).sqrt();
+            let sy = [ay[0] / ly, ay[1] / ly, ay[2] / ly];
+            let sz = [
+                sx[1] * sy[2] - sx[2] * sy[1],
+                sx[2] * sy[0] - sx[0] * sy[2],
+                sx[0] * sy[1] - sx[1] * sy[0],
+            ];
+            (sx, sy, sz, [t[0] * scale, t[1] * scale, t[2] * scale])
+        };
+        b.transform(&[
+            [sx[0], sx[1], sx[2], 0.0],
+            [sy[0], sy[1], sy[2], 0.0],
+            [sz[0], sz[1], sz[2], 0.0],
+            [st[0], st[1], st[2], 1.0],
+        ])
+        .unwrap();
+        (a, b)
+    };
+
+    for scale in [1.0_f64, 1.5, 2.0, 3.0, 5.0] {
+        let check_solid = |label: &str, body: &Body| -> f64 {
+            assert!(
+                body.is_manifold_solid().unwrap(),
+                "scale={scale} {label}: not manifold solid"
+            );
+            let chk = body.check(CheckLevel::All).unwrap();
+            assert!(chk.is_valid(), "scale={scale} {label}: {}", chk.text);
+            body.volume(1e-12).unwrap()
+        };
+
+        let (a, b) = make_pair(scale);
+        let uni = boolean(a, b, BooleanOp::Union)
+            .unwrap_or_else(|e| panic!("scale={scale} A ∪ B: {e}"))
+            .expect("A ∪ B must be non-empty");
+        let v_uni = check_solid("A ∪ B", &uni);
+
+        let (a, b) = make_pair(scale);
+        let uni_rev = boolean(b, a, BooleanOp::Union)
+            .unwrap_or_else(|e| panic!("scale={scale} B ∪ A: {e}"))
+            .expect("B ∪ A must be non-empty");
+        let v_uni_rev = check_solid("B ∪ A", &uni_rev);
+
+        let (a, b) = make_pair(scale);
+        let inter = boolean(a, b, BooleanOp::Intersect)
+            .unwrap_or_else(|e| panic!("scale={scale} A ∩ B: {e}"))
+            .expect("A ∩ B must be non-empty");
+        let v_inter = check_solid("A ∩ B", &inter);
+
+        let (a, b) = make_pair(scale);
+        let inter_rev = boolean(b, a, BooleanOp::Intersect)
+            .unwrap_or_else(|e| panic!("scale={scale} B ∩ A: {e}"))
+            .expect("B ∩ A must be non-empty");
+        let v_inter_rev = check_solid("B ∩ A", &inter_rev);
+
+        let (a, b) = make_pair(scale);
+        let ab = boolean(a, b, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("scale={scale} A \\ B: {e}"))
+            .expect("A \\ B must be non-empty");
+        let v_ab = check_solid("A \\ B", &ab);
+
+        let (a, b) = make_pair(scale);
+        let ba = boolean(b, a, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("scale={scale} B \\ A: {e}"))
+            .expect("B \\ A must be non-empty");
+        let v_ba = check_solid("B \\ A", &ba);
+
+        // Fundamental inclusion-exclusion, commutativity, and containment identities:
+        // Vol(A ∪ B) > Vol(A) > Vol(A ∩ B), Vol(A ∪ B) + Vol(A ∩ B) == 2 * Vol(A),
+        // and Vol(A \ B) == Vol(B \ A) == Vol(A) - Vol(A ∩ B).
+        assert!(
+            v_uni > box_vol && box_vol > v_inter,
+            "scale={scale}: expected v_uni ({v_uni}) > box_vol ({box_vol}) > v_inter ({v_inter})"
+        );
+        assert!(
+            (v_uni - v_uni_rev).abs() < 1e-6 && (v_inter - v_inter_rev).abs() < 1e-6,
+            "scale={scale}: commutativity violated: U=({v_uni}, {v_uni_rev}), I=({v_inter}, {v_inter_rev})"
+        );
+        assert!(
+            ((v_uni + v_inter) - 2.0 * box_vol).abs() < 1e-6,
+            "scale={scale}: inclusion-exclusion violated: v_uni={v_uni}, v_inter={v_inter}, 2*V={}",
+            2.0 * box_vol
+        );
+        let expected_diff = box_vol - v_inter;
+        assert!(
+            (v_ab - expected_diff).abs() < 1e-6 && (v_ba - expected_diff).abs() < 1e-6,
+            "scale={scale}: diff mismatch: v_ab={v_ab}, v_ba={v_ba}, expected={expected_diff}"
+        );
+        if scale == 1.0 {
+            const WANT_UNI: f64 = 117.600_611_878_130;
+            const WANT_INTER: f64 = 117.598_002_851_733;
+            const WANT_DIFF: f64 = 0.001_304_513_198_5;
+            assert!(
+                (v_uni - WANT_UNI).abs() / WANT_UNI < 1e-9
+                    && (v_uni_rev - WANT_UNI).abs() / WANT_UNI < 1e-9,
+                "scale=1 union mismatch: v_uni={v_uni:.12}, v_uni_rev={v_uni_rev:.12}, want={WANT_UNI:.12}"
+            );
+            assert!(
+                (v_inter - WANT_INTER).abs() / WANT_INTER < 1e-9
+                    && (v_inter_rev - WANT_INTER).abs() / WANT_INTER < 1e-9,
+                "scale=1 intersection mismatch: v_inter={v_inter:.12}, v_inter_rev={v_inter_rev:.12}, want={WANT_INTER:.12}"
+            );
+            assert!(
+                (v_ab - WANT_DIFF).abs() < 1e-8 && (v_ba - WANT_DIFF).abs() < 1e-8,
+                "scale=1 diff mismatch: v_ab={v_ab:.12}, v_ba={v_ba:.12}, want={WANT_DIFF:.12}"
+            );
+        }
+    }
+}
+
 /// #32208: a cone (base radius 15, height 20, apex up) whose apex sits 0.00002 or 0.00005 inside
 /// a block's underside, joined to or intersected with the block, at sizes 1 and 1000. The
 /// underside cuts the cone in a circle of radius 15/20 times the depth (1.5e-5 at 0.00002),
