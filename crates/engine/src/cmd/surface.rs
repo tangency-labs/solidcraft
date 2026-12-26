@@ -7881,7 +7881,6 @@ mod tests {
             rectangle(s, "A", [[0.0; 3], X, Y], 100.0, 60.0);
             run(s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 40, z], "body_name": "B"}));
         };
-        let mut built = Vec::new();
         for what in ["disc in a tube", "wide disc", "fin past the end", "overlap", "ring", "crossing walls", "solid apart", "solid on it"] {
             let mut s = Session::default();
             let mut bodies = vec!["A", "B"];
@@ -7915,10 +7914,7 @@ mod tests {
                 "solid apart" => solid(&mut s, 20.0),
                 _ => solid(&mut s, 0.0),
             }
-            if s.execute("surface.stitch", &json!({"bodies": bodies})).is_err() {
-                continue;
-            }
-            built.push(what);
+            run(&mut s, "surface.stitch", json!({"bodies": bodies}));
             let plain = area(&s, "A");
             run(&mut s, "edit.undo", json!({}));
             let reply = run(&mut s, "surface.stitch", json!({"bodies": bodies, "divide_faces": true}));
@@ -7926,8 +7922,6 @@ mod tests {
             let said = reply["warning"].as_str().unwrap_or_default();
             assert_eq!(said.contains("No face was divided: one of the bodies is a solid"), what.starts_with("solid"), "{what}: {said}");
         }
-        // What the plain Stitch builds of these is not all a matter of this test, but it is not none.
-        assert!(["disc in a tube", "fin past the end", "ring", "crossing walls"].iter().all(|w| built.contains(w)), "{built:?}");
     }
 
     /// The floor and wall already in one body, left apart by a Stitch without the option, are
