@@ -1203,7 +1203,7 @@ pub(crate) fn export_command(app: &mut SolveApp, path: &str, command: &'static s
 
 /// What File › Export and the right-click Export… say once the export of `design` has run: where the
 /// file went with its warnings ([`crate::toolbar::exported_from`]), and for File › Export a failure
-/// again.
+/// again. `design` need not be the one shown now.
 fn say_export(app: &mut SolveApp, request: &Request, design: &Document, r: &Result<Value, String>) {
     let Kind::Export { status_error, .. } = request.kind else { return };
     match r {
@@ -1221,8 +1221,13 @@ fn say_export(app: &mut SolveApp, request: &Request, design: &Document, r: &Resu
 /// or its failure on the status line, the bug report's step and the plugins' event, then
 /// [`say_export`]. What `run` does after a command that changes the design (the sketch's camera,
 /// the sheet's views) is left out: an export changes nothing, and it lands later.
+/// By then another design may be shown: the log lines go to the design that was exported, and to
+/// none once its tab is closed. `design` is that one too, as it was when the export began
+/// ([`say_export`]).
 fn export_landed(app: &mut SolveApp, request: &Request, design: &Document, said: Vec<String>, r: Result<Value, String>) -> Result<Value, String> {
     let (command, params) = request.command();
+    // Set aside while the export is said, so that every line it writes can be moved to its design.
+    let behind = request.tab.filter(|tab| *tab != app.docs.current_tab()).map(|tab| (tab, std::mem::take(&mut app.session.log)));
     for line in said {
         app.session.echo(line);
     }
@@ -1230,6 +1235,14 @@ fn export_landed(app: &mut SolveApp, request: &Request, design: &Document, said:
     crate::plugin_events::command_completed(app, command, r.is_ok());
     crate::issue_report::ticket::step_params(app, command, &params);
     say_export(app, request, design, &r);
+    if let Some((tab, shown)) = behind {
+        let lines = std::mem::replace(&mut app.session.log, shown);
+        if let Some(slot) = app.docs.slot_for_tab_mut(tab) {
+            for line in lines {
+                slot.session.echo(line);
+            }
+        }
+    }
     r
 }
 

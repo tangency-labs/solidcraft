@@ -21,7 +21,7 @@ The Edit Form panel opens with the primitive controls expanded. Enable
 **Compact Form editor** in Design preferences to put selection and transforms
 first and focus the panel on the active tool. In that layout, open **Primitive**
 to replace the starting shape, **Primitive dimensions** to set its dimensions
-and segments, or **CAD diagnostics** to run a CAD check.
+and segments, or **CAD diagnostics** to run a CAD check or the cage check.
 
 1. Choose the primitive's dimensions and segment counts before sculpting.
    Primitive settings lock after sculpting; the transform tools remain available.
@@ -694,6 +694,53 @@ change is one Undo step, and the frozen points are saved with the Form. Freezing
 a point of a Form Pipe stops it from following its path, like any other
 sculpting.
 
+### Cage check
+
+Ripples in a smooth Form, which a laminate mold or a glossy print shows, mostly start where its
+cage is irregular. **Check Form Cage** in the **CAD diagnostics** section finds those places
+without changing the Form. It counts four kinds and marks them in the view:
+
+- **Star points**, a point where other than four cage edges meet, or more than three on an open
+  rim (three is regular there, two is a corner). The patches around one cannot meet as smoothly
+  as elsewhere (see the seam kinds below). They are ringed in the warning colour.
+- **Faces with other than four sides**, such as a triangle or a pentagon. Subdivision turns the
+  middle of each into a star point. Their sides are drawn in the warning colour.
+- **T-points**, which only refining makes: a point on the side of a face, where an edge of a
+  finer neighbour ends. The surface stays regular there; the mark shows where the refinement
+  changes depth. They are ringed in the accent colour. The ends of a dissolved edge are not
+  T-points.
+- **Free edges**, the edges of one face only, with the number of open rims they make. They are
+  drawn in the accent colour.
+
+**Select** beside a count selects every element of that kind and switches the selection filter
+to Points, Edges or Faces (with All it stays on All), so the other tools work on them, Smooth
+on the star points for example. Points that cannot be picked, such as the fixed rim of a Form
+Surface, are left out, and are not marked either, so a count can be higher than the marks you
+see. While the check is on and its section open, the counts and marks follow every edit (a drag
+when it ends; while a Shift-drag extrudes, the marks wait for its end, as the new faces change
+what they mark). Folding the section stops the check and takes the marks away until it is opened
+again, so a large cage costs nothing while you do not look; **Hide cage check** turns it off.
+The check adds no Undo step.
+
+The check covers the whole Form: with symmetry on, a star point and its mirror partner count as
+two. A refined Form, and one with a dissolved edge, keep their faces as a hierarchy over a cage
+of four-sided faces: the panel shows the T-point count for them, and for the others the face
+count (always zero on a refined Form). On such a Form the star points are counted in the cage
+the subdivision runs on (the base cage refined, with its extrusions). A star point inside a
+dissolved region is counted, though no face you can select has it, so it is neither marked nor
+selectable. T-points and free edges are those of the faces you select; a quad cap or a
+boundary collapse counts as such faces. Neither the ends of a dissolved edge nor the tip of a
+collapsed side are T-points. A deleted face of a refined Form leaves a rim; its points are not
+T-points, and a point on that rim with four edges is not a star point either, since the deleted
+cells stay in that cage. Creases and sharp points are not taken into account: a star point on a
+crease is still listed. A derived trim wall's faces count toward the free edges and rims; its
+own points are not checked for star points or T-points.
+
+Scripts use `form.prototype.cage_check` (no parameters). The reply lists `star_points` (each
+with its `vertex`, its `valence` and whether it is on a `rim`), `n_gons` (`face` and `sides`),
+`t_points`, `free_edges` (each as its two points, the smaller first) and `open_rims`, with the
+same IDs the selection and the other Form commands take.
+
 ## Geometry and source references
 
 Local refinement retains logical leaf identities and sparse details over
@@ -862,6 +909,7 @@ file pickers; their host UI supplies file paths. Useful entry points are:
 | `form.prototype.create` | Start a primitive Form |
 | `form.prototype.inspect` | Inspect the active editor |
 | `form.prototype.validate` | Check the active Form without changing it |
+| `form.prototype.cage_check` | List the star points, faces with other than four sides, T-points and free edges of the active Form's cage |
 | `form.prototype.refine` | Add local hierarchical leaves |
 | `form.prototype.insert_edge`, `form.prototype.insert_points`, `form.prototype.insert_loop` | Insert topology |
 | `form.prototype.match` | Associate an opening with CAD support |
