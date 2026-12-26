@@ -1,10 +1,13 @@
 //! Imported mesh bodies: parametric reconstruction, and a stack of sections sketched through
 //! one.
 
+use std::collections::HashMap;
+
 use serde_json::{Value, json};
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::{FeatureKind, MeshConvertMethod};
 use solidcraft_geom::PlaneGeom;
+use solidcraft_kernel::mesh_fit::MeshRepairReport;
 
 use super::{
     CommandSpec,
@@ -463,6 +466,65 @@ fn target(s: &Session, p: &Value, cmd: &str) -> Result<String> {
     }
 }
 
+/// Most meshes [`CheckCache`] keeps a report of; it starts over when full.
+const MAX_CHECKS: usize = 256;
+
+/// What `mesh.check`'s trial repairs came to, by the mesh's geometry
+/// ([`solidcraft_doc::ModelBody::geometry_key`]). Scratch copies share it: a repair takes seconds
+/// on a large scan, so it runs on a copy beside the window, and the window's run of the same check
+/// (a batch's step, a check started from the command search) finds it here. A cancelled repair
+/// leaves nothing.
+#[derive(Default)]
+pub(crate) struct CheckCache {
+    reports: HashMap<u64, MeshRepairReport>,
+    /// Why a copy's repair was refused, for the window's run of the same check, which takes it. It
+    /// is given once: a repair can also be refused for want of memory, so the next check tries again.
+    refusals: HashMap<u64, String>,
+    /// The repairs run, for the tests.
+    #[cfg(test)]
+    pub(crate) repairs: usize,
+}
+
+impl CheckCache {
+    pub(crate) fn clear(&mut self) {
+        self.reports.clear();
+        self.refusals.clear();
+    }
+
+    /// The outcome kept for the mesh `key`; a refusal only for the window's run (`on_a_copy` false).
+    fn take(&mut self, key: u64, on_a_copy: bool) -> Option<std::result::Result<MeshRepairReport, String>> {
+        if let Some(report) = self.reports.get(&key) {
+            return Some(Ok(report.clone()));
+        }
+        if on_a_copy { None } else { self.refusals.remove(&key).map(Err) }
+    }
+
+    pub(crate) fn keep(&mut self, key: u64, outcome: &std::result::Result<MeshRepairReport, String>, on_a_copy: bool) {
+        if self.reports.len() + self.refusals.len() >= MAX_CHECKS {
+            self.clear();
+        }
+        match outcome {
+            Ok(report) => {
+                self.refusals.remove(&key);
+                self.reports.insert(key, report.clone());
+            }
+            Err(reason) if on_a_copy => {
+                self.refusals.insert(key, reason.clone());
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+impl Session {
+    /// Whether the report of the mesh body `name` is kept ([`CheckCache`]), so `mesh.check` answers
+    /// without repairing it.
+    pub fn has_mesh_check(&self, name: &str) -> bool {
+        let key = self.model.state().body(name).and_then(|b| b.geometry_key());
+        key.is_some_and(|key| self.mesh_checks.lock().is_ok_and(|checks| checks.reports.contains_key(&key)))
+    }
+}
+
 /// Show the same repair Convert Mesh would try, including the report it normally discards.
 /// Read the component definition as Convert Mesh does. A placement must not change the
 /// result of the repair or which corners fall within the weld distance.
@@ -486,15 +548,32 @@ fn check_mesh(s: &mut Session, p: &Value) -> Result<Value> {
     if stopped() {
         return Err(EngineError::Cancelled(cmd.into()));
     }
-    let attempt = repair_mesh(positions, triangles);
-    if stopped() {
-        return Err(EngineError::Cancelled(cmd.into()));
-    }
-    let report = match attempt {
-        Ok(mesh) => mesh.report,
-        Err(MeshFitError::Cancelled(_)) => return Err(EngineError::Cancelled(cmd.into())),
-        Err(MeshFitError::Failed(reason)) => return Err(bad(cmd, reason.to_string())),
+    let key = source.geometry_key();
+    let kept = key.and_then(|key| s.mesh_checks.lock().ok()?.take(key, s.is_copy));
+    let outcome = match kept {
+        Some(outcome) => outcome,
+        None => {
+            let outcome = match repair_mesh(positions, triangles) {
+                Ok(mesh) => Ok(mesh.report),
+                Err(MeshFitError::Cancelled(_)) => return Err(EngineError::Cancelled(cmd.into())),
+                Err(MeshFitError::Failed(reason)) => Err(reason.to_string()),
+            };
+            if stopped() {
+                return Err(EngineError::Cancelled(cmd.into()));
+            }
+            if let Ok(mut checks) = s.mesh_checks.lock() {
+                #[cfg(test)]
+                {
+                    checks.repairs += 1;
+                }
+                if let Some(key) = key {
+                    checks.keep(key, &outcome, s.is_copy);
+                }
+            }
+            outcome
+        }
     };
+    let report = outcome.map_err(|reason| bad(cmd, reason))?;
     let reply = MeshCheckResult {
         body,
         triangles: triangles.len(),

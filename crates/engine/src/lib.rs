@@ -2119,6 +2119,9 @@ pub struct Session {
     /// Pairs `inspect.interference` answered, by the bodies' geometry where they stood (shared
     /// with scratch copies): a pair whose bodies did not change or move is not checked again.
     interference_cache: std::sync::Arc<std::sync::Mutex<cmd::interference::PairCache>>,
+    /// The trial repairs `mesh.check` ran, by the mesh's geometry (shared with scratch copies):
+    /// a mesh checked on a copy is not repaired again on the window thread.
+    mesh_checks: std::sync::Arc<std::sync::Mutex<cmd::mesh::CheckCache>>,
     /// Recent body renames: the design before and after each, and the names, so undo and redo
     /// follow them without evaluating either.
     body_renames: Vec<BodyRename>,
@@ -3250,6 +3253,7 @@ impl Session {
             dirty_cache: Default::default(),
             clearance_cache: Default::default(),
             interference_cache: Default::default(),
+            mesh_checks: Default::default(),
             body_renames: Vec::new(),
             body_name_change: None,
             contact_meshes: Default::default(),
@@ -4465,7 +4469,7 @@ impl Session {
 
     /// The design built again from nothing (`timeline.compute_all`): a fresh model under the same
     /// validation, and nothing taken from the configuration rows built before (`config.activate`)
-    /// or the clearance and interference checks. The fresh model keeps its results in `kept`, if
+    /// or the clearance, interference and mesh checks. The fresh model keeps its results in `kept`, if
     /// given ([`Model::keep`]): a rebuild evaluated ahead on a copy keeps there what it builds,
     /// and the run that follows here takes it rather than building it all again on the window.
     pub(crate) fn rebuild_from_nothing(&mut self, kept: Option<Arc<solidcraft_doc::KeptResults>>) {
@@ -4479,6 +4483,9 @@ impl Session {
             cache.clear();
         }
         if let Ok(mut cache) = self.interference_cache.lock() {
+            cache.clear();
+        }
+        if let Ok(mut cache) = self.mesh_checks.lock() {
             cache.clear();
         }
         self.set_validation(validation);
@@ -7542,6 +7549,7 @@ impl Session {
             dirty_cache: Default::default(),
             clearance_cache: self.clearance_cache.clone(),
             interference_cache: self.interference_cache.clone(),
+            mesh_checks: self.mesh_checks.clone(),
             body_renames: self.body_renames.clone(),
             body_name_change: self.body_name_change.clone(),
             contact_meshes: self.contact_meshes.clone(),
@@ -7837,6 +7845,7 @@ impl Session {
             dirty_cache: Default::default(),
             clearance_cache: Default::default(),
             interference_cache: Default::default(),
+            mesh_checks: Default::default(),
             body_renames: Vec::new(),
             body_name_change: None,
             contact_meshes: Default::default(),

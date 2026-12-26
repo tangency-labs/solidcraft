@@ -4777,6 +4777,14 @@ impl SolveApp {
             let _ = self.run_heavy(id, json!({}));
             return;
         }
+        // Check Mesh repairs a copy of the mesh, seconds on a large scan: off the window thread too.
+        // The run here then finds the report kept.
+        if id == "mesh.check" {
+            if self.run_heavy(id, json!({})).is_err() {
+                self.restore_command_tab();
+            }
+            return;
+        }
         // Move Features to Component takes the features selected in the Browser or the History,
         // into the active component; started with none, it says so instead of the command's
         // "`features` must list 1...1000 features" (#18702).

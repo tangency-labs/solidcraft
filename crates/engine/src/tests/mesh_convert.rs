@@ -708,6 +708,36 @@ fn mesh_check_reports_a_closed_source_and_keeps_cancellation_distinct_from_damag
     assert_eq!(s.doc.to_json(), before);
 }
 
+/// The window's `mesh.check` takes the report of the copy that repaired the mesh beside it. A mesh
+/// that moved is another mesh. A refusal is taken once, as the repair can also be refused for want
+/// of memory: the check after it tries again.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn a_mesh_checked_on_a_copy_is_not_repaired_again() {
+    let mut s = damaged_box();
+    let p = json!({"body": "Mesh"});
+    let repairs = |s: &Session| s.mesh_checks.lock().unwrap().repairs;
+    let beside = run(&mut s.scratch(), "mesh.check", p.clone());
+    assert_eq!(beside["repair"]["closed"], true);
+    assert!(s.has_mesh_check("Mesh"));
+    assert_eq!(run(&mut s, "mesh.check", p.clone()), beside);
+    assert_eq!(repairs(&s), 1, "the copy's repair alone");
+
+    run(&mut s, "solid.move", json!({"bodies": ["Mesh"], "translate": [5, 0, 0]}));
+    assert!(!s.has_mesh_check("Mesh"));
+    run(&mut s, "mesh.check", p.clone());
+    assert_eq!(repairs(&s), 2, "the mesh where it stands now");
+
+    let mut s = damaged_box();
+    let key = s.model.state().body("Mesh").unwrap().geometry_key().unwrap();
+    s.mesh_checks.lock().unwrap().keep(key, &Err("no memory".into()), true);
+    let refused = s.execute("mesh.check", &p).unwrap_err().to_string();
+    assert!(refused.contains("no memory"), "{refused}");
+    assert_eq!(repairs(&s), 0, "the copy's refusal, not another try");
+    assert_eq!(run(&mut s, "mesh.check", p)["repair"]["closed"], true);
+    assert_eq!(repairs(&s), 1);
+}
+
 /// T-3005: a lone flat sheet (a 10 x 10 mm square of two facets) is refused as open, but Repair
 /// mesh cannot close it either, so the refusal does not send the user to that option: it is
 /// refused unchanged, and the repair on is refused too.

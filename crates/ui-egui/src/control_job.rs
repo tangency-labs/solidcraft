@@ -228,6 +228,11 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.silhouette",
     // The exact section of every shown body, by default.
     "inspect.section.measure",
+    // Repairs a mesh as Convert Mesh would, to report what that comes to: seconds on a large scan.
+    // After a design change in a batch it is no answer of the batch's start ([`reads_ahead`]): it
+    // runs ahead with the changes ([`AHEAD_AREAS`]), and the window's run finds its report kept
+    // (`Session::mesh_checks`).
+    "mesh.check",
 ];
 
 /// Exports and readings computing at once on copies; more wait held until one ends.
@@ -5230,6 +5235,71 @@ mod tests {
         assert_eq!(untimed(&beside), untimed(&here));
         assert!(*h.app.session.doc == *twin.app.session.doc);
         assert_eq!(undo_len, twin.app.session.undo.len());
+    }
+
+    /// A 10 x 20 x 30 mm box scanned without its top, imported as the mesh body Scan.
+    fn open_scan() -> crate::scenario::Harness {
+        use solidcraft_engine::doc::{Document, FeatureKind, MeshData};
+        let corners = [[0., 0., 0.], [10., 0., 0.], [10., 20., 0.], [0., 20., 0.], [0., 0., 30.], [10., 0., 30.], [10., 20., 30.], [0., 20., 30.]];
+        let triangles = vec![0, 2, 1, 0, 3, 2, 0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7];
+        let mesh = MeshData {
+            name: "Scan".into(),
+            positions: corners.as_flattened().to_vec().into(),
+            triangles: triangles.into(),
+            color: None,
+            corner_normals: Default::default(),
+            fan_diagonals: Default::default(),
+        };
+        let mut doc = Document::default();
+        doc.add_feature(FeatureKind::MeshImport { file: "scan.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.session = solidcraft_engine::Session::new(doc);
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        h
+    }
+
+    /// An agent's `mesh.check` repairs the mesh to say what that comes to, seconds on a large scan.
+    /// It ran ahead on a copy, then again on the window thread, which held the window and its Stop.
+    /// Sent alone or first in a batch it is answered from the copy; after a design change it runs
+    /// ahead with the change, and the window finds the report kept.
+    #[test]
+    fn a_mesh_check_is_repaired_beside_the_window() {
+        let here = open_scan().app.run("mesh.check", json!({"body": "Scan"})).unwrap();
+        assert_eq!((&here["repair"]["holes_filled"], &here["repair"]["closed"]), (&json!(1), &json!(true)), "{here}");
+        let check = json!({"command": "mesh.check", "params": {"body": "Scan"}});
+
+        let mut h = open_scan();
+        let (req, reply) = ControlRequest::new("engine.execute", check.clone());
+        assert!(copy_read_for(&h.app.session, &req).is_some(), "read on a copy");
+        assert!(req.ticket.take());
+        assert!(h.app.offload_control_into(&h.ctx, req, JobTarget::App).is_none(), "it leaves the window thread");
+        let mut alone = None;
+        for _ in 0..3000 {
+            h.app.poll_control_jobs(&h.ctx);
+            alone = reply.try_recv().ok();
+            if alone.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(alone.expect("answered")["result"], here);
+
+        let change = json!({"command": "solid.box", "params": {"corner": [50, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new_body"}});
+        for (steps, at) in [([check.clone(), change.clone()], 0), ([change, check], 1)] {
+            let mut h = open_scan();
+            let request = json!({"commands": steps});
+            assert_eq!(reads_ahead("engine.batch", &request).len(), 1 - at, "answered from the copy when it comes first");
+            let (left, reply) = offload(&mut h, &request);
+            assert!(left.is_none(), "step {at}: the batch leaves the window thread");
+            worker_done(&mut h.app);
+            assert!(h.app.session.has_mesh_check("Scan"), "step {at}: repaired before the window runs the batch");
+            h.app.poll_control_jobs(&h.ctx);
+            let beside = reply.try_recv().expect("answered once its evaluation is in");
+            assert_eq!(beside["result"]["completed"], 2, "{beside}");
+            assert_eq!(untimed(&beside["result"]["results"][at]), here, "step {at}");
+        }
     }
 
     /// Build a saved assembly under `dir/asm/main.sc` that links `dir/parts/block.sc` via a
