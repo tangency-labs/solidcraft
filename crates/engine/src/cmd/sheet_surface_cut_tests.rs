@@ -661,22 +661,29 @@ fn a_box_beside_another_along_a_bend_takes_its_share_of_the_bend() {
 }
 
 /// Two box cuts side by side along a bend and then a hole through it that ends at their edge,
-/// saved by 0.72.0 (`sheet-hole-after-two-boxes-*.sc`). They are built again as they were saved,
-/// with nothing to say, through Compute All too, and a later hole is cut in them. The first has a
-/// wall parted from the plate by its cuts, two pieces in one body.
+/// saved by 0.72.0 (`sheet-hole-after-two-boxes-*.sc`). They open as saved and every step builds.
+/// The first is built again as it was saved; it has a wall parted from the plate by its cuts, two
+/// pieces in one body. An edge of the second moves, so it says so and keeps the saved body; Undo
+/// shows the rebuilt one, of the same volume. A later hole is cut in either.
 #[test]
 fn a_hole_after_two_boxes_saved_by_0_72_0_opens_as_saved() {
-    for (part, t, saved) in [(189, 0.8, 8581.99922), (509, 1.5, 15612.80374)] {
+    for (part, t, saved, differs) in [(189, 0.8, 8581.99922, false), (509, 1.5, 15612.80374, true)] {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/sheet-hole-after-two-boxes-{part}-0.72.0.sc"));
         let mut old = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
         run(&mut old, "doc.open", json!({"path": path}));
         assert!((exact_volume(&old) - saved).abs() < 1e-3, "{part} opened as saved: {}", exact_volume(&old));
         let said = old.settle_recheck(true).join(" ");
-        assert!(!said.contains("can't be rebuilt") && !said.contains("came out differently"), "{part}: {said:?}");
+        assert!(!said.contains("can't be rebuilt"), "{part}: {said:?}");
+        assert_eq!(said.contains("Plate came out differently") && said.contains("Undo shows the rebuilt one"), differs, "{part}: {said:?}");
         run(&mut old, "timeline.compute_all", json!({}));
         assert!((exact_volume(&old) - saved).abs() < 0.02, "{part} after Compute All: {}", exact_volume(&old));
         run(&mut old, "solid.cylinder", json!({"radius": 1, "height": 20, "base": [4, 45, -10], "axis": "Z", "operation": "cut"}));
         assert!((exact_volume(&old) - (saved - PI * t)).abs() < 0.02, "{part} with a later hole: {}", exact_volume(&old));
+        if differs {
+            run(&mut old, "edit.undo", json!({}));
+            run(&mut old, "edit.undo", json!({}));
+            assert!((exact_volume(&old) - saved).abs() < 0.05, "{part} rebuilt: {}", exact_volume(&old));
+        }
     }
 }
 

@@ -807,6 +807,43 @@ impl Reader<'_> {
 /// known, and a wall face bounding it (for orienting open boundary chains).
 struct Piece(Vec<Vec3>, Vec<Seg2>, Option<usize>);
 
+/// Whether round wall `f`, run on along its axis past its ends through what an older cut left
+/// empty, comes out of the sheet at depth `side`: the hole goes through there, and would show it
+/// had it been cut first.
+fn runs_on_to(now: &Body, q: &Query, slab: &dyn Fibers, f: usize, side: f64, tol: f64, sag: f64) -> Result<bool, String> {
+    let Some(FaceSurface::Cylinder { axis, .. }) = face_surface(now, f) else { return Ok(false) };
+    let t = slab.thickness();
+    let step = t / 16.0;
+    let outside = |p: Vec3| now.classify_point(p).map(|c| c == solidcraft_kernel::PointClass::Outside).map_err(|e| e.to_string());
+    for l in &face_loops(q, f).map_err(|e| e.to_string())? {
+        let TopoLoop::Edges(edges) = l else { continue };
+        for (_, p) in edges.iter().flat_map(|oe| q.edge_points(oe.0 as usize, sag).unwrap_or_default()) {
+            // An end on the older cut lies within the thickness.
+            if slab.depth(p).is_none_or(|d| d.w <= tol * 10.0 || d.w >= t - tol * 10.0) {
+                continue;
+            }
+            for way in [axis.vec(), -axis.vec()] {
+                let mut last = 0.0;
+                for k in 1..=64 {
+                    let at = f64::from(k) * step;
+                    let Some(d) = slab.depth(p + way * at) else { break };
+                    if (d.w - side).abs() > tol * 10.0 && d.w > 0.0 && d.w < t {
+                        last = at;
+                        continue;
+                    }
+                    // Out of the sheet: at the face looked for, with nothing but the gap before it.
+                    let reaches = if side > 0.0 { d.w >= t - tol * 10.0 } else { d.w <= tol * 10.0 };
+                    if reaches && last > 0.0 && outside(p + way * (0.5 * step))? && outside(p + way * (0.5 * last))? && outside(p + way * last)? {
+                        return Ok(true);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Whether `now` has material between wall `f` and the panel's face at depth `side`: on the
 /// fibers through the wall's edges, halfway from the edge to that face. A bore that leaves a skin
 /// there does not go through.
@@ -907,8 +944,12 @@ pub(crate) fn shadow(
                 crate::sheet_surface_cuts::NOT_SQUARE
             );
             // A square wall that ends on an older cut's wall may reach one of the panel's faces
-            // only, where the older cut took all that lay between it and the other (#41033).
-            if !ends || near == far || metal_beyond(now, q, slab, f, if near { slab.thickness() } else { 0.0 }, tol, sag)? {
+            // only: the older cut took all that lay between it and the other, or the stretch where
+            // it reached the other (#41033).
+            let other = if near { slab.thickness() } else { 0.0 };
+            let went_through =
+                ends && near != far && (runs_on_to(now, q, slab, f, other, tol, sag)? || !metal_beyond(now, q, slab, f, other, tol, sag)?);
+            if !went_through {
                 return Err(short);
             }
             stops_short.get_or_insert(short);
