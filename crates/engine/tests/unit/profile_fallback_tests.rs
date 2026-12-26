@@ -283,14 +283,14 @@ fn twin_regions(r: &str, picks: &[[f64; 2]]) -> Session {
 }
 
 /// The radius grows until the line's end lies inside the lens, so the line no longer cuts it and
-/// the sketch has other regions. The extrude still builds the regions under its points: the lens
-/// once (both its halves were picked) and the two halves of the crescent, as an extrude made on
-/// the new radius does (#22390).
+/// the sketch has other regions. The extrude still builds the regions picked: the lens once (both
+/// its halves were picked) and the two halves of the crescent, as an extrude made on the new
+/// radius does (#22390). The points are saved as the sides of the curves each region lies on.
 #[test]
 fn twin_regions_picked_by_points_follow_a_change_of_the_regions() {
     let mut s = twin_regions("3.04 mm", &TWIN_PICKS);
     let saved = serde_json::to_value(&s.doc.find_feature("E").unwrap().kind).unwrap().to_string();
-    assert!(saved.contains("\"points\""), "the picks are saved by their points: {saved}");
+    assert!(saved.contains("\"sided_curves\""), "the picks are saved by the sides of their curves (#35324): {saved}");
     let before = volume(&s);
     run(&mut s, "parameters.change", json!({"name": "r", "expression": "3.45 mm"}));
     assert_eq!(result(&s, "E").0, None);
@@ -458,6 +458,45 @@ fn a_region_a_change_makes_a_twin_of_another_keeps_building() {
         assert!((changed - built).abs() < 1e-3, "by index: {by_index}: {changed} after the change, {built} built so (before {before})");
         assert!(changed < before, "the bite grew into the right half: {before} to {changed}");
     }
+}
+
+/// #35324: two concentric circles, `c1` of diameter d + 2 and `c2` of diameter d + 6, and two rays
+/// `l1`, `l2` from the centre 22.5° apart. The ring sector between the circles and the rays is
+/// picked by a point at radius 6.5. Its twin (the rest of the ring) is bounded by the same four
+/// curves, so the pick is saved by the side of each it lies on. As d grows past 11 mm `c1` passes
+/// the picked point; the extrude still builds the ring sector, where it silently took the pie
+/// sector inside `c1` that now lies under the point. The ring sector is 22.5/360 = 1/16 of the
+/// ring between radii (d + 2)/2 and (d + 6)/2, extruded 16 mm:
+/// 16 · π/16 · ((d + 6)² − (d + 2)²)/4 = π (2d + 8), so 81.68, 93.62, 94.88 and 103.67 mm³ for
+/// d = 9, 10.9, 11.1 and 12.5.
+#[test]
+fn a_point_picked_twin_keeps_its_region_when_a_curve_moves_past_the_point() {
+    let mut s = crate::session();
+    let script = [
+        ("parameters.add", json!({"name": "d", "expression": "9 mm"})),
+        ("sketch.create", json!({"plane": "XY", "name": "S"})),
+        ("sketch.circle.center", json!({"center": [0, 0], "radius": 5.5})),
+        ("sketch.circle.center", json!({"center": [0, 0], "radius": 7.5})),
+        ("sketch.line", json!({"points": [[0, 0], [15, 0]]})),
+        ("sketch.line", json!({"points": [[0, 0], [13.8582, 5.74025]]})),
+        ("sketch.dimension", json!({"entities": ["c1"], "type": "diameter", "value": "d + 2 mm"})),
+        ("sketch.dimension", json!({"entities": ["c2"], "type": "diameter", "value": "d + 6 mm"})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "S", "profiles": [{"point": [6.37, 1.29]}], "distance": 16, "name": "E", "operation": "new"})),
+    ];
+    for (id, params) in script {
+        run(&mut s, id, params);
+    }
+    for d in [9.0, 10.9, 11.1, 12.5] {
+        run(&mut s, "parameters.change", json!({"name": "d", "expression": format!("{d} mm")}));
+        assert_eq!(result(&s, "E"), (None, None), "d = {d}");
+        let expected = std::f64::consts::PI * (2.0 * d + 8.0);
+        let built = volume(&s);
+        assert!((built - expected).abs() < 0.05, "d = {d}: {built} mm³, the ring sector is {expected}");
+    }
+    let saved = serde_json::to_value(&s.doc.find_feature("E").unwrap().kind).unwrap().to_string();
+    assert!(saved.contains("\"sided_curves\""), "saved by the sides of its curves: {saved}");
+    assert_eq!(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap(), *s.doc, "the saved pick reopens");
 }
 
 /// The area (mm²) of the lens inside a circle of radius 20 and one of radius 10 whose centres are

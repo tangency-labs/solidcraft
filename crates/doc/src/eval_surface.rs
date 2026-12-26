@@ -131,13 +131,22 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     }
                 }
                 for (k, (i, found)) in profiles_3d.iter().zip(crate::patch_loops(ss, profiles_3d, loops_3d)).enumerate() {
-                    let p = found.and_then(|k| ss.profiles_3d.get(k)).ok_or_else(|| {
+                    let (at, p) = found.and_then(|at| Some((at, ss.profiles_3d.get(at)?))).ok_or_else(|| {
                         DocError::Invalid(if loops_3d.get(k).is_some_and(|l| l.names(ss.feature, *i)) {
                             format!("a 3D loop of this patch is no longer in sketch `{}`: edit the patch and pick its boundary again", ss.name)
                         } else {
                             format!("sketch {sk} has no 3D profile {i}")
                         })
                     })?;
+                    if loops_3d.get(k).is_some_and(|l| l.names(ss.feature, *i) && crate::patch_loop_mostly_new(ss, l, at)) {
+                        append_warning(
+                            warning,
+                            format!(
+                                "most of the loop of this patch was drawn again in sketch `{}`: it uses the only loop there that fits; if that is another one, edit the patch and pick its boundary again",
+                                ss.name
+                            ),
+                        );
+                    }
                     made.push(kernel::patch_region(&p.plane, &p.region)?);
                 }
             }
@@ -475,7 +484,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let trimmed = match (tool_body, tool, curves) {
                 (Some(name), None, None) => {
                     if name == body {
-                        return Err(DocError::Invalid("the cutting sheet must be another body".into()));
+                        return Err(DocError::Invalid("the cutting body must be another body".into()));
                     }
                     let tb = tst.body(name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
                     let emptied = emptied_where_closed(&mb, sheet)?;
@@ -484,7 +493,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     }
                     kernel::trim_sheet_keep(emptied.as_ref().unwrap_or(sheet), &tb.body, keeps)?
                 }
-                (Some(_), _, _) => return Err(DocError::Invalid("give a cutting sheet, a tool face or curves, not several tools".into())),
+                (Some(_), _, _) => return Err(DocError::Invalid("give a cutting body, a tool face or curves, not several tools".into())),
                 (None, Some(t), _) => {
                     let tb = tst.body(&t.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", t.body)))?;
                     let (_, face) = tb
@@ -1053,6 +1062,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 // offset); the walls lean from there to the far end.
                 let d = val(vals, &extent.distance, Kind::Length)?;
                 let reach = if extent.direction == crate::Direction::Negative { -d } else { d };
+                extrude_within_reach([off, off + reach])?;
                 let regions = tapered_sheet_regions(&ss, profiles.as_ref(), curves)?;
                 let mut notes = Vec::new();
                 let corners = regions
@@ -1065,7 +1075,25 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 for note in notes {
                     append_warning(warning, note);
                 }
-                let body = kernel::extrude_sheet_tapered(&ss.plane, &regions, &corners, off, off + reach, taper)?;
+                let walls = |regions: &[Region2], corners: &[kernel::DraftCorner]| {
+                    kernel::extrude_sheet_tapered(&ss.plane, regions, corners, off, off + reach, taper).map_err(DocError::from)
+                };
+                // Each profile is built alone first, to tell which one is refused or comes out
+                // short: in the one sheet of several the farthest hides the others.
+                let mut each = Vec::with_capacity(regions.len());
+                for (k, (region, corner)) in regions.chunks(1).zip(corners.chunks(1)).enumerate() {
+                    each.push(walls(region, corner).map_err(|e| super::refused_draft(e, None, k, &regions))?);
+                }
+                let travel = ss.plane.normal() * reach.signum();
+                if let Some(note) =
+                    super::taper_short_note(&each, ss.plane.offset(off).origin, travel, taper, super::TaperReach::Distance(reach.abs()))
+                {
+                    append_warning(warning, note);
+                }
+                let body = match <[Body; 1]>::try_from(each) {
+                    Ok([only]) => only,
+                    Err(_) => walls(&regions, &corners)?,
+                };
                 let chains: Vec<Vec<Seg2>> = regions.into_iter().flat_map(|r| std::iter::once(r.outer).chain(r.holes)).map(|lp| lp.segs).collect();
                 push_sheet(st, f, crate::lineage::ChainRoles { sketch: &ss, chains: &chains }.tool(body));
                 return Ok(());
@@ -1077,6 +1105,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 None => {
                     let d = val(vals, &extent.distance, Kind::Length)?;
                     let (a, b) = extent_sides(vals, extent, d, extent.direction, None)?;
+                    extrude_within_reach([a + off, b + off])?;
                     sheet_walls(&ss, &chains, a + off, b + off, *whole_curves)?
                 }
             };
@@ -1204,7 +1233,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 // The path runs on from the end nearest the middle of the curves.
                 let pts: Vec<Vec2> = chains.iter().flatten().flat_map(|s| s.polyline(1e-2)).collect();
                 let start = ss.plane.to_world(pts.iter().fold(Vec2::default(), |a, p| a + *p) * (1.0 / pts.len().max(1) as f64));
-                let segs = crate::eval::edge_path_segments(doc, st, f.component, body, path_edges, start, Some(&ss.plane))?;
+                let segs = crate::eval::edge_path_segments(doc, st, f.component, body, path_edges, &f.edge_names, start, Some(&ss.plane))?;
                 let path_start = segs.first().map(kernel::PathSeg::start).unwrap_or(start);
                 let rails = crate::eval::rail_polylines(doc, st, rails, f.component, path_start)?;
                 let ctl = crate::eval::sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;

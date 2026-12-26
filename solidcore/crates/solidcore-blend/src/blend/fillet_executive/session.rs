@@ -530,8 +530,21 @@ enum ChamferMeasure {
     AsBefore,
 }
 
+/// Whether a round that meets no other may roll over a smooth far edge where its ball touches
+/// the face beside it past that face's end (`tangent_rollover::sides_wholly_off`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PastWalls {
+    /// It may, and none has.
+    Allowed,
+    /// A side of a round has.
+    Taken,
+    /// It may not ([`FilletSession::withhold_rolls_past_walls`]).
+    Withheld,
+}
+
 /// Owned objects and the target borrowed by the executive.
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)] // each an independent switch or note of the session
 struct SessionObjects<'target> {
     target: &'target mut Brep,
     second_base: Option<SecondBase<'target>>,
@@ -585,6 +598,8 @@ struct SessionObjects<'target> {
     /// Not upstream (#10876): note the blend corner's Roll-over corners the corners step
     /// refuses ([`FilletSession::set_roll_over_classify`]).
     roll_over_classify: bool,
+    /// Not upstream: see [`PastWalls`].
+    past_walls: PastWalls,
     /// Not upstream (#10876): the Roll-over corners noted.
     roll_overs: Vec<crate::blend::blend_corner::rollover::RollOver>,
     /// Not upstream (#10876): the session is the Roll-over's second pass
@@ -610,6 +625,12 @@ struct SessionObjects<'target> {
     /// Not upstream: the corners step came to a blend corner whose event is a Turn, the one
     /// kind of corner whose making reads the turn choice ([`FilletSession::met_a_turn`]).
     met_a_turn: bool,
+    /// Not upstream (solidcraft#20018): sides roll over at a joint of the blend too
+    /// ([`FilletSession::set_roll_over_at_joints`]).
+    roll_over_at_joints: bool,
+    /// Not upstream (solidcraft#20018): a side was kept on its own face because its rail comes
+    /// onto it at a joint ([`FilletSession::kept_a_side_at_a_joint`]).
+    kept_a_side_at_a_joint: bool,
     /// The fork's `m_vSetBackVertices` (`AddSetBackVertex`; WR-697, 79d4763): the
     /// vertices the caller sets back, where no Ball is built.
     set_back_vertices: Vec<VertexId>,
@@ -620,6 +641,10 @@ struct SessionObjects<'target> {
     /// the fillet surfaces noted before the merge where their radius law turns, which the
     /// split after it finds again ([`law_corners`]).
     radius_corner_surfaces: Vec<law_corners::RadiusCornerSurface>,
+    /// Not the fork's (tangency-labs/solidcraft#29652): each round built exactly at its law's
+    /// corners in the intermediate body, before the trim at the creases, with a face it was
+    /// built into there ([`law_corners`]).
+    round_faces: Vec<(crate::blend::fillet_geom::p1::FilletGeomId, FaceId)>,
     /// (not upstream) The last Setback refusal noted, as data, for `DoFilleting` to return
     /// once its later steps have made it their own failure (`edge_refusals`).
     setback_refusal: Option<crate::blend::blend_refusal::BlendRefusal>,
@@ -2413,6 +2438,7 @@ impl<'target> FilletSession<'target> {
                 turns: crate::blend::blend_corner::TurnChoice::Mitre,
                 edge_turns: Vec::new(),
                 roll_over_classify: false,
+                past_walls: PastWalls::Allowed,
                 roll_overs: Vec::new(),
                 roll_over_ends: Vec::new(),
                 rolled_ends_unbuilt: Vec::new(),
@@ -2420,9 +2446,12 @@ impl<'target> FilletSession<'target> {
                 narrowing_walls_gap: None,
                 auto_turn_asked: false,
                 met_a_turn: false,
+                roll_over_at_joints: false,
+                kept_a_side_at_a_joint: false,
                 set_back_vertices: Vec::new(),
                 set_back_fills: Vec::new(),
                 radius_corner_surfaces: Vec::new(),
+                round_faces: Vec::new(),
                 setback_refusal: None,
                 blend_face_marks: Vec::new(),
                 chamfer_corner: None,
@@ -4234,6 +4263,23 @@ impl<'target> FilletSession<'target> {
         self.objects.roll_over_classify = classify;
     }
 
+    /// Not upstream (SolidCraft #37515): no round or chamfer rolls over a smooth far edge
+    /// where its ball touches the face beside it past that face's end. For the caller whose
+    /// blend failed after one did ([`Self::rolled_past_a_wall`]), to build it again without
+    /// and be refused as such a blend is, naming the size that fits. Set it before
+    /// [`Self::create_corners`], which rolls the rounds over.
+    pub fn withhold_rolls_past_walls(&mut self) {
+        self.objects.past_walls = PastWalls::Withheld;
+    }
+
+    /// Whether [`Self::create_corners`] rolled a side of a round or chamfer over a smooth far
+    /// edge only because its ball was read past the end of the face beside it
+    /// ([`Self::withhold_rolls_past_walls`]).
+    #[must_use]
+    pub fn rolled_past_a_wall(&self) -> bool {
+        self.objects.past_walls == PastWalls::Taken
+    }
+
     /// Not upstream (#16404): the point of the first vertex where the corners step found a
     /// face beside a blended edge closing to a point, so that no blend of any size fits there;
     /// `None` where it found none.
@@ -4266,6 +4312,22 @@ impl<'target> FilletSession<'target> {
     #[must_use]
     pub fn met_a_turn(&self) -> bool {
         self.objects.met_a_turn
+    }
+
+    /// Not upstream (solidcraft#20018): whether a side whose rail comes onto its own face at a
+    /// joint of the blend rolls over all the same, where the sections' ball says so. Off (the
+    /// default), it stays on its face. A caller turns it on to build again a blend that was
+    /// refused after [`Self::kept_a_side_at_a_joint`]. Set it before
+    /// [`Self::create_corners`], which rolls the rounds over.
+    pub fn set_roll_over_at_joints(&mut self, roll: bool) {
+        self.objects.roll_over_at_joints = roll;
+    }
+
+    /// Not upstream (solidcraft#20018): whether this session kept a side on its own face
+    /// because its rail comes onto it at a joint of the blend, whatever the session's outcome.
+    #[must_use]
+    pub fn kept_a_side_at_a_joint(&self) -> bool {
+        self.objects.kept_a_side_at_a_joint
     }
 
     /// Not upstream (#10876): the Roll-over corners noted by the corners step
