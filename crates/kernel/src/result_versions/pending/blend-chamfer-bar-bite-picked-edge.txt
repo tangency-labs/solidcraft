@@ -1,0 +1,1 @@
+blend: a large distance-and-angle chamfer on a bar with a round bite cuts the picked edge instead of the opposite edge (#41071)

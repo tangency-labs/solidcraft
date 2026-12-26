@@ -59,6 +59,111 @@ use crate::kernel::Kernel;
 use crate::surface::procedural_blend::NetScope;
 use crate::topology::brep::{p1, p3};
 use crate::topology::{Brep, BrepId, EdgeId, VertexId};
+
+/// Not upstream (#41071): one active solver's picked edge before blending, used to verify
+/// after trimming that the blend actually replaced the picked edge rather than jumping to
+/// an opposite edge of the same two faces.
+struct PickedEdgeSnapshot {
+    edge: EdgeId,
+    faces: [crate::topology::FaceId; 2],
+    ends: [crate::math::Point3; 2],
+    mid: crate::math::Point3,
+}
+
+impl FilletSession<'_> {
+    fn capture_picked_edges(&self, k: &Kernel) -> Result<Vec<PickedEdgeSnapshot>> {
+        use crate::topology::{edge, edgeuse::p1 as eu1};
+        if !self.executive.options.trimming {
+            return Ok(Vec::new());
+        }
+        let target = &*self.objects.target;
+        let mut out = Vec::new();
+        for solver in self.objects.solvers.iter().flatten() {
+            let (Some(u0), Some(u1)) = (solver.base().edgeuse(0)?, solver.base().edgeuse(1)?)
+            else {
+                continue;
+            };
+            let Some(edge_id) = eu1::edge(target, u0)? else {
+                continue;
+            };
+            let (Some(f0), Some(f1)) = (eu1::face(target, u0)?, eu1::face(target, u1)?) else {
+                continue;
+            };
+            let (Some(v0), Some(v1)) = (
+                edge::start_vertex(target, edge_id)?,
+                edge::end_vertex(target, edge_id)?,
+            ) else {
+                continue;
+            };
+            let p0 = target.vertex(v0)?.point;
+            let p1 = target.vertex(v1)?.point;
+            let Some(curve) = edge::curve(target, edge_id)? else {
+                continue;
+            };
+            let ivl = edge::interval(target, edge_id)?;
+            let mid = curve.evaluate_point(k, ivl.evaluate(0.5))?;
+            out.push(PickedEdgeSnapshot {
+                edge: edge_id,
+                faces: [f0, f1],
+                ends: [p0, p1],
+                mid,
+            });
+        }
+        Ok(out)
+    }
+
+    fn verify_picked_edges_replaced(
+        &mut self,
+        k: &Kernel,
+        picked: &[PickedEdgeSnapshot],
+    ) -> Result<()> {
+        use crate::topology::edge;
+        if picked.is_empty() {
+            return Ok(());
+        }
+        let target = &*self.objects.target;
+        let tol = 10.0 * target.tolerance().max(1e-6);
+        for snap in picked {
+            if target.edge(snap.edge).is_err() {
+                continue;
+            }
+            let now_faces = edge::faces(target, snap.edge, None)?;
+            if now_faces.len() != 2
+                || !now_faces.contains(&snap.faces[0])
+                || !now_faces.contains(&snap.faces[1])
+            {
+                continue;
+            }
+            let (Some(v0), Some(v1)) = (
+                edge::start_vertex(target, snap.edge)?,
+                edge::end_vertex(target, snap.edge)?,
+            ) else {
+                continue;
+            };
+            let q0 = target.vertex(v0)?.point;
+            let q1 = target.vertex(v1)?.point;
+            let same_ends = (q0.distance(snap.ends[0]) <= tol && q1.distance(snap.ends[1]) <= tol)
+                || (q0.distance(snap.ends[1]) <= tol && q1.distance(snap.ends[0]) <= tol);
+            if !same_ends {
+                continue;
+            }
+            let Some(curve) = edge::curve(target, snap.edge)? else {
+                continue;
+            };
+            let ivl = edge::interval(target, snap.edge)?;
+            let now_mid = curve.evaluate_point(k, ivl.evaluate(0.5))?;
+            if now_mid.distance(snap.mid) <= tol {
+                self.note_refusal(Refusal {
+                    code: FilletErrorType::EdgeProblem,
+                    reason: None,
+                    comment: "Fillet Error: the blend did not replace the picked edge",
+                });
+                return Err(step_failed());
+            }
+        }
+        Ok(())
+    }
+}
 use std::collections::BTreeSet;
 
 /// (#29989) the session's lists of bands that cross past their ends, meet at free ends and
@@ -1470,6 +1575,7 @@ impl FilletSession<'_> {
         self.mark_target_faces()?;
         // WR-661: the boundary an open result must keep to be kept.
         self.objects.open_input = OpenInput::capture(self.objects.target)?;
+        let picked_edges = self.capture_picked_edges(k)?;
         self.with_filleting_context(k, |session, k| {
             let made = session.create_fillet_brep(k, error_out.as_deref_mut());
             if let Err(error) = &made {
@@ -1522,11 +1628,14 @@ impl FilletSession<'_> {
             {
                 let kept = session.keep_features_in_bands(k);
                 if !matches!(kept, Ok(false)) {
+                    let verified = kept
+                        .map(drop)
+                        .and_then(|()| session.verify_picked_edges_replaced(k, &picked_edges));
                     session.objects.target.set_editing_enabled(editing);
                     if let Some(output) = error_out {
                         output.assign(&session.executive.error);
                     }
-                    return kept.map(drop);
+                    return verified;
                 }
             }
             // WR-695 (the fork's TrimAtCreases, smlib#79 step 6, which deletes the
@@ -1551,20 +1660,23 @@ impl FilletSession<'_> {
                 .and_then(|()| session.trim_at_creases(k));
                 // not the fork's (#27668): an overflow into the material at an end of mixed
                 // convexity that does not trim names the size that stays on its face
-                let result = session.refuse_end_overflow_not_trimmed(k, result);
+                let result = session
+                    .refuse_end_overflow_not_trimmed(k, result)
+                    .and_then(|()| session.verify_picked_edges_replaced(k, &picked_edges));
                 session.objects.target.set_editing_enabled(editing);
                 if let Some(output) = error_out {
                     output.assign(&session.executive.error);
                 }
                 return result;
             }
-            let result = session.merge_fillet(k);
+            let result = session
+                .merge_fillet(k)
+                .and_then(|()| session.verify_picked_edges_replaced(k, &picked_edges));
             session.objects.target.set_editing_enabled(editing);
-            result?;
             if let Some(output) = error_out {
                 output.assign(&session.executive.error);
             }
-            Ok(())
+            result
         })
     }
 

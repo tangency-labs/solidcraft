@@ -3791,3 +3791,162 @@ fn a_plate_s_corner_past_its_thickness_or_with_a_facet_is_not_cut_as_a_mitre() {
         );
     }
 }
+
+/// SolidCraft #41071: a large distance-and-angle chamfer on one upright edge of a bar with a
+/// round bite (where the two cylindrical faces meet at two mirror edges) must cut the picked
+/// edge, never jump to the opposite edge. On bar `R1 = 3` with bite `R2 = 5` at `x = 5.5`
+/// (`h = 10`), the chamfer `2.5 mm` at `45 deg` along the bite removes the closed-form area
+/// `tri(E+, F1, F2) + seg(R1, d1) - seg(R2, d2)` times 10 (`36.314929 mm^3`), placing its rails
+/// at `(0.5110, +0.3321)` and `(-1.4814, +2.6087)` while leaving the opposite edge at
+/// `(1.2955, -2.7059)` untouched.
+#[test]
+fn chamfer_on_bar_with_round_bite_cuts_picked_edge() {
+    all_fixes();
+    let has_upright_edge = |b: &Body, ex: f64, ey: f64| {
+        let (rec, _) = b.to_record().unwrap();
+        rec.edges.iter().any(|e| {
+            let p0 = rec.vertices[e.vertices[0] as usize].point;
+            let p1 = rec.vertices[e.vertices[1] as usize].point;
+            ((p0[0] - ex).abs() + (p0[1] - ey).abs() < 1e-3)
+                && ((p1[0] - ex).abs() + (p1[1] - ey).abs() < 1e-3)
+                && (p0[2] - p1[2]).abs() > 9.0
+        })
+    };
+    let build_bar_with_bite = |bar_r: f64, bite_r: f64, bite_x: f64| {
+        built(|k| {
+            let bar = create_cylinder(k, Point3::ZERO, bar_r, 10.0)?;
+            let bite = create_cylinder(k, Point3::new(bite_x, 0.0, 0.0), bite_r, 10.0)?;
+            boolean_difference(k, bar, bite)
+        })
+    };
+    let check_case = |bar_r: f64,
+                      bite_r: f64,
+                      bite_x: f64,
+                      dist: f64,
+                      deg: f64,
+                      along_bite: bool,
+                      must_build: bool| {
+        let b = build_bar_with_bite(bar_r, bite_r, bite_x);
+        let before_vol = b.volume(1e-12).unwrap();
+        let x = (bar_r * bar_r - bite_r * bite_r + bite_x * bite_x) / (2.0 * bite_x);
+        let y = (bar_r * bar_r - x * x).sqrt();
+        let picked = edge_at(&b, [x, y, 5.0]);
+        let facing = if along_bite {
+            [1.0, -1.0, 0.0]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        let res = chamfer_sides_facing(
+            &b,
+            &[picked],
+            dist,
+            ChamferSecond::Angle(deg.to_radians()),
+            facing,
+        );
+        if must_build {
+            res.as_ref().unwrap_or_else(|e| {
+                panic!(
+                    "bar={bar_r} bite={bite_r}@{bite_x} d={dist} {deg}deg bite={along_bite}: {e:?}"
+                )
+            });
+        }
+        if res.is_ok() {
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(
+                report.is_valid(),
+                "bar={bar_r} bite={bite_r}@{bite_x} d={dist} {deg}deg: {report}"
+            );
+            assert!(
+                !has_upright_edge(&b, x, y),
+                "picked edge at ({x:.4}, +{y:.4}) was left uncut for bar={bar_r} bite={bite_r}@{bite_x} d={dist} {deg}deg"
+            );
+            assert!(
+                has_upright_edge(&b, x, -y),
+                "opposite edge at ({x:.4}, -{y:.4}) was cut instead for bar={bar_r} bite={bite_r}@{bite_x} d={dist} {deg}deg"
+            );
+            Some((b, before_vol))
+        } else {
+            None
+        }
+    };
+
+    // Main reproducer: bar R=3, bite R=5 at x=5.5, 2.5 mm x 45 deg along bite.
+    let (b, before_vol) = check_case(3.0, 5.0, 5.5, 2.5, 45.0, true, true).unwrap();
+    let (r1, r2, d) = (3.0_f64, 5.0_f64, 5.5_f64);
+    let ex = (r1 * r1 - r2 * r2 + d * d) / (2.0 * d);
+    let ey = (r1 * r1 - ex * ex).sqrt();
+    let ang_e2 = ey.atan2(ex - d);
+    let dtheta = 2.0 * (2.5 / (2.0 * r2)).asin();
+    let a2 = ang_e2 + dtheta;
+    let f2 = [d + r2 * a2.cos(), r2 * a2.sin()];
+    let ang = 45.0_f64.to_radians();
+    let dir = [
+        a2.sin() * ang.cos() + a2.cos() * ang.sin(),
+        -a2.cos() * ang.cos() + a2.sin() * ang.sin(),
+    ];
+    let b_c = f2[0] * dir[0] + f2[1] * dir[1];
+    let c_c = f2[0] * f2[0] + f2[1] * f2[1] - r1 * r1;
+    let l = -b_c + (b_c * b_c - c_c).sqrt();
+    let f1 = [f2[0] + l * dir[0], f2[1] + l * dir[1]];
+    let d1 = f1[1].atan2(f1[0]) - ey.atan2(ex);
+    let seg1 = 0.5 * r1 * r1 * (d1 - d1.sin());
+    let seg2 = 0.5 * r2 * r2 * (dtheta - dtheta.sin());
+    let tri = 0.5 * ((f1[0] - ex) * (f2[1] - ey) - (f1[1] - ey) * (f2[0] - ex)).abs();
+    let want_removed = 10.0 * (tri + seg1 - seg2);
+    let got_removed = before_vol - b.volume(1e-12).unwrap();
+    assert!(
+        (got_removed - want_removed).abs() < 1e-4,
+        "removed {got_removed:.6} vs closed-form {want_removed:.6}"
+    );
+    // Both chamfer rail edges must sit on the +y side, at f1 and f2.
+    assert!(
+        has_upright_edge(&b, f1[0], f1[1]),
+        "missing rail at f1={f1:?}"
+    );
+    assert!(
+        has_upright_edge(&b, f2[0], f2[1]),
+        "missing rail at f2={f2:?}"
+    );
+
+    // At 3 mm the offset folds past the bar's axis and is refused without modifying the body.
+    let b3 = build_bar_with_bite(3.0, 5.0, 5.5);
+    let (before3, _) = b3.to_record().unwrap();
+    let e3 = edge_at(&b3, [ex, ey, 5.0]);
+    assert!(chamfer_sides_facing(
+        &b3,
+        &[e3],
+        3.0,
+        ChamferSecond::Angle(45.0_f64.to_radians()),
+        [1.0, -1.0, 0.0],
+    )
+    .is_err());
+    assert_eq!(b3.to_record().unwrap().0, before3);
+
+    // Second part across the reported angles and transition distances.
+    for (deg, dist) in [
+        (15.0, 2.5421),
+        (20.0, 2.5),
+        (30.0, 2.5),
+        (40.0, 2.5),
+        (45.0, 2.4826),
+        (50.0, 2.5),
+        (60.0, 2.4907),
+        (75.0, 2.6),
+    ] {
+        check_case(
+            3.03092789850533,
+            5.0,
+            5.44868544716428,
+            dist,
+            deg,
+            true,
+            true,
+        );
+    }
+
+    // Other parts from #41071 (both along bite and along bar).
+    check_case(3.0, 5.0, 5.5, 2.5, 60.0, true, true);
+    check_case(5.0, 10.0, 12.0, 4.0, 60.0, true, true);
+    check_case(5.0, 20.0, 22.0, 4.0, 60.0, true, true);
+    check_case(10.0, 15.0, 20.0, 4.0, 60.0, false, true);
+}
