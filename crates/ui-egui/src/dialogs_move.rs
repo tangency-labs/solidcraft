@@ -269,8 +269,21 @@ fn travel_scope(app: &SolveApp, d: &Dialog) -> Value {
 /// A refused destination leaves the last valid preview visible. Only drawing and picking
 /// use these positions. OK always resolves the actual picks again.
 pub(crate) fn held_travel(app: &SolveApp, d: &Dialog) -> Option<Dialog> {
+    let mode = travel_mode(d);
+    if mode == 0 {
+        return None;
+    }
+    // Keep the body at the same place as its snap points while picking. An incomplete
+    // free step previews the chain alone. OK still checks the real directional picks.
+    if items(d, 1).is_empty() || items(d, to_index(d)).is_empty() || (mode == PICK_DIRECTION && items(d, 2).is_empty()) {
+        chain(d)?;
+        let mut held = d.clone();
+        set_travel(&mut held, 0);
+        held.inputs.get_mut(2)?.items.clear();
+        return Some(held);
+    }
     let saved = d.extra.get("travel_preview")?;
-    if travel_mode(d) == 0 || items(d, to_index(d)).is_empty() || travel_results(app, d).is_ok() || saved["scope"] != travel_scope(app, d) {
+    if travel_results(app, d).is_ok() || saved["scope"] != travel_scope(app, d) {
         return None;
     }
     let mut held = d.clone();

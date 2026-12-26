@@ -5269,6 +5269,28 @@ fn clearing_a_following_turns_pivot_follows_the_centre() {
 }
 
 #[test]
+fn incomplete_direction_previews_the_chain_but_cannot_apply_it() {
+    let mut h = translated_box();
+    let mut d = h.app.dialog.take().unwrap();
+    switch_type(&h.app, &mut d, POINT_TO_POINT);
+    let check = |d: &Dialog| {
+        let cmds = crate::dialogs::preview_commands(&h.app, d).unwrap();
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0].0, "solid.move");
+        let m = transform(&h.app, &cmds[0].1).unwrap();
+        near(apply_point(&m, Vec3::ZERO), Vec3::new(10.0, 0.0, 0.0));
+        assert!(crate::dialogs::apply_commands(&h.app, d).is_err());
+    };
+    set_travel(&mut d, 1);
+    check(&d); // No From.
+    d.inputs[1].items = vec![Sel::Vertex { body: String::new(), point: Vec3::ZERO }];
+    check(&d); // No To.
+    set_travel(&mut d, PICK_DIRECTION);
+    d.inputs[3].items = vec![Sel::Vertex { body: String::new(), point: Vec3::new(25.0, 0.0, 0.0) }];
+    check(&d); // Both points, but no axis.
+}
+
+#[test]
 fn point_to_point_projects_a_point_but_intersects_a_face_and_holds_the_last_preview() {
     let mut h = crate::scenario::Harness::new();
     h.app.run("solid.box", json!({"length":20,"width":30,"height":5})).unwrap();
