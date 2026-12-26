@@ -1,6 +1,6 @@
 //! The free edges of a body, those on the boundary of one face only, and whether a point of its
 //! faces is on one: where an open body ends beside a point. Read from the edges' exact curves
-//! ([`edge_closest_point`]), never a mesh.
+//! ([`closest_point`]), never a mesh.
 //!
 //! Upstream: none (not in SMLib).
 //!
@@ -11,7 +11,8 @@
 //! Deviations: no upstream counterpart.
 
 use crate::geom::extent3d::Extent3d;
-use crate::query::api_queries::{edge_bounding_box, edge_closest_point};
+use crate::query::api_queries::edge_bounding_box;
+use crate::query::edge::closest_point;
 use crate::topology::edgeuse::p1::edge_is_lamina;
 use crate::{Brep, EdgeId, Kernel, Point3, Result};
 
@@ -43,14 +44,20 @@ impl FreeEdges {
 
     /// Whether `point`, a point of the faces, is on a free edge within `tol`. An edge without a
     /// closest point to it is not one it is on.
-    #[must_use]
-    pub fn hold(&self, k: &Kernel, b: &Brep, point: Point3, tol: f64) -> bool {
-        self.0
-            .iter()
-            .filter(|(_, reach)| reach.contains_point(point, tol))
-            .any(|(e, _)| {
-                edge_closest_point(k, b, *e, point).is_ok_and(|c| c.closest.distance <= tol)
-            })
+    ///
+    /// # Errors
+    ///
+    /// Those of [`closest_point`]: a solve that is stopped or refused says nothing of the point.
+    pub fn hold(&self, k: &Kernel, b: &Brep, point: Point3, tol: f64) -> Result<bool> {
+        for (e, reach) in &self.0 {
+            if !reach.contains_point(point, tol) {
+                continue;
+            }
+            if closest_point(k, b, *e, point)?.is_some_and(|c| c.distance <= tol) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -79,12 +86,18 @@ mod tests {
         let edges = brep_edges(&b, None).unwrap();
         let free = FreeEdges::of(&k, &b, &edges).unwrap();
         assert!(!free.is_empty());
-        let on = |x: f64, y: f64, tol: f64| free.hold(&k, &b, Point3::new(x, y, x * y / 4.0), tol);
+        let at = |x: f64, y: f64| Point3::new(x, y, x * y / 4.0);
+        let on = |x: f64, y: f64, tol: f64| free.hold(&k, &b, at(x, y), tol).unwrap();
         for (x, y) in [(1.0, 0.0), (4.0, 3.0), (2.5, 4.0), (0.0, 0.5), (4.0, 4.0)] {
             assert!(on(x, y, 1e-6), "({x}, {y})");
         }
         assert!(on(2.0, 0.01, 0.02) && !on(2.0, 0.01, 0.001));
         assert!(!on(2.0, 2.0, 0.02));
         assert!(FreeEdges::of(&k, &b, &[]).unwrap().is_empty());
+        // Stopped, the solve says nothing of the point: not that it is on no free edge.
+        let none = crate::geom::context::ProofWork::new(0);
+        k.context.set_proof_work(Some(none));
+        let e = free.hold(&k, &b, at(1.0, 0.0), 1e-6).unwrap_err();
+        assert!(matches!(e, crate::SolidError::OutOfFuel { .. }), "{e:?}");
     }
 }

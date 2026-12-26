@@ -14,7 +14,7 @@ use solidcore_record::Vec3;
 
 use crate::body::Body;
 use crate::error::status;
-use crate::measure::{face_normal_in_body, PointClass};
+use crate::measure::{face_normal_in_body, Deferred, Normal, PointClass};
 use crate::order::Order;
 use crate::session::with_body;
 use crate::{Error, Result};
@@ -58,8 +58,9 @@ impl Body {
     ///
     /// # Errors
     /// [`Error::Argument`] for a coordinate that is not finite, or an `aside` that is not finite
-    /// or below zero; the kernel's error making its search structures; [`Error::Cancelled`] when
-    /// the token over the call stops it.
+    /// or below zero; the kernel's error making its search structures, or reading the side at a
+    /// foot where no other face tells it; [`Error::Cancelled`] when the token over the call stops
+    /// it.
     pub fn side_distances(
         &self,
         order: &Order,
@@ -129,27 +130,19 @@ fn read_sides(
             continue;
         };
         let at = Point3::new(foot[0], foot[1], foot[2]);
-        let mut first = None;
-        let mut normals = Vec::new();
-        for (index, f) in faces.at_point(at, tol, None).map_err(status)? {
-            match face_normal_in_body(k, b, f, at, tol) {
-                Ok(Some(n)) => {
-                    first.get_or_insert(index);
-                    normals.push(Vec3::from(n.value));
-                }
-                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-                // no side that faces out, or no normal there (an apex): the other faces tell
-                Ok(None) | Err(_) => {}
-            }
-        }
+        let at_foot = faces.at_point(at, tol, None).map_err(status)?;
+        let read = at_foot
+            .into_iter()
+            .map(|(index, f)| (index, face_normal_in_body(k, b, f, at, tol)));
+        let (face, normals) = facing(read)?;
         let stand = stand_over(Vec3::from(p), Vec3::from(foot), &normals);
-        let (Some(face), Some(stand)) = (first, stand) else {
+        let (Some(face), Some(stand)) = (face, stand) else {
             out.push(None);
             continue;
         };
         // Further to the side than the foot is known by: past an edge. Past a free one the face
         // has ended; past one of two faces the point is as far as its foot, whatever the angle.
-        let past_free = stand.aside > tol && free.hold(k, b, at, tol);
+        let past_free = stand.aside > tol && free.hold(k, b, at, tol).map_err(status)?;
         let signed = if past_free {
             stand.height
         } else {
@@ -166,4 +159,64 @@ fn read_sides(
         }));
     }
     Ok(out)
+}
+
+/// The first of the faces read at a foot that has a normal there, and all their normals. A face
+/// without one, or with no side that faces out, says nothing of the side: the others tell. Neither
+/// does one whose normal could not be read, which is an error only where none of the others has one.
+fn facing(
+    read: impl Iterator<Item = (usize, Result<Option<Normal>>)>,
+) -> Result<(Option<usize>, Vec<Vec3>)> {
+    let mut first = None;
+    let mut normals = Vec::new();
+    let mut refused = Deferred::start();
+    for (index, normal) in read {
+        match normal {
+            Ok(Some(n)) => {
+                first.get_or_insert(index);
+                normals.push(Vec3::from(n.value));
+            }
+            Ok(None) | Err(Error::Degenerate | Error::Unsupported(_)) => {}
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+            Err(e) => refused.keep(e),
+        }
+    }
+    if first.is_some() {
+        return Ok(refused.resolved((first, normals)));
+    }
+    refused.finish::<()>()?;
+    Ok((None, normals))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A face that has no normal at a foot (an apex) leaves the point unmeasured; one whose normal
+    /// was refused is an error, unless another face there has one. A stop is always one.
+    #[test]
+    fn a_refused_normal_counts_only_where_no_other_face_has_one() {
+        let up = || {
+            Ok(Some(Normal {
+                value: [0.0, 0.0, 1.0],
+                bound: 0.0,
+            }))
+        };
+        let refused = || Err(Error::Argument);
+        let read = |faces: Vec<Result<Option<Normal>>>| facing(faces.into_iter().enumerate());
+        assert_eq!(
+            read(vec![refused(), up()]),
+            Ok((Some(1), vec![Vec3::from([0.0, 0.0, 1.0])]))
+        );
+        let apex = || Err(Error::Degenerate);
+        assert_eq!(read(vec![apex(), Ok(None)]), Ok((None, Vec::new())));
+        assert_eq!(
+            read(vec![apex(), refused(), Ok(None)]),
+            Err(Error::Argument)
+        );
+        assert_eq!(
+            read(vec![up(), Err(Error::Cancelled)]),
+            Err(Error::Cancelled)
+        );
+    }
 }
