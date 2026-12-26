@@ -3655,6 +3655,47 @@ mod tests {
         }
     }
 
+    /// The foot of a wall 4.51 high over a wide floor, too low for a round of 6.94, with a boss of
+    /// 2.088 standing 1.457 high on the floor 2.429 before it, up through the round (#41482). The
+    /// round's circle touches the floor and passes through the wall's top edge, so its centre is `r`
+    /// up and `c = sqrt(r^2 - (r - h)^2)` before the wall, and it stands `r - sqrt(r^2 - (c - u)^2)`
+    /// high at `u` before it. It adds that over the part's length, less what of it stands on the boss
+    /// up to the boss's top. The boss was gone and the wall's top ran on in a ledge, 117.22 too large.
+    /// Picked with the foot of a second such wall, both rounds add what each adds alone.
+    #[test]
+    fn a_round_over_the_top_of_a_low_wall_keeps_a_boss_standing_up_through_it() {
+        use solidcore_record::{Loop2, Plane, Region2, Vec2};
+        let (r, h, len, before, q, top) = (6.94_f64, 4.51_f64, 60.0_f64, 2.429_f64, 2.088_f64, 1.457_f64);
+        let c = (r * r - (r - h) * (r - h)).sqrt();
+        let bare = len * (r * c - 0.5 * (c * (r * r - c * c).sqrt() + r * r * (c / r).det_asin()));
+        let steps = 20_000_u32;
+        let on_boss: f64 = (0..steps)
+            .map(|i| {
+                let a = std::f64::consts::PI * (f64::from(i) + 0.5) / f64::from(steps);
+                let past = (c - before - q * a.det_cos()).max(0.0);
+                let half = q * a.det_sin();
+                (r - (r * r - past * past).sqrt()).min(top) * 2.0 * half * half * std::f64::consts::PI / f64::from(steps)
+            })
+            .sum();
+        let block = |y: [f64; 2], up: f64| crate::box_solid(Vec3::new(0.0, y[0], -20.0), Vec3::new(len, y[1], up)).unwrap();
+        let join = |a: &Body, b: &Body| crate::boolean(a, b, crate::BoolOp::Union).unwrap().unwrap();
+        let foot = Plane { origin: Vec3::new(30.572, -before, -5.0), x: Vec3::X, y: Vec3::new(0.0, 1.0, 0.0) };
+        let boss =
+            crate::extrude(&foot, &[Region2 { outer: Loop2::circle(Vec2::new(0.0, 0.0), q), holes: vec![] }], 0.0, 5.0 + top).unwrap().remove(0);
+        let one = join(&join(&block([-40.0, 20.0], 0.0), &block([0.0, 20.0], h)), &boss);
+        let two = join(&one, &block([-40.0, -30.0], h));
+        let (near, far) = (Vec3::new(2.0, 0.0, 0.0), Vec3::new(2.0, -30.0, 0.0));
+        for (what, body, picks, want) in [("one", &one, &[near][..], bare - on_boss), ("two", &two, &[near, far], 2.0 * bare - on_boss)] {
+            let volume = crate::measure(body).unwrap().volume;
+            let (made, _) = fillet_removing(body, picks, r, FilletTurn::Mitre).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let m = crate::measure(&made).unwrap();
+            let added = m.volume - volume;
+            assert!((added - want).abs() < 1e-5 * want, "{what}: added {added} for {want}");
+            assert_eq!((m.shells, made.face_count()), (1, body.face_count() + 1), "{what}");
+            assert!(crate::validity(&made).ok(), "{what}");
+        }
+    }
+
     /// The boss's concave base edge on the rounded plate: rounded 5 (its contact line on the
     /// plate's front face stays short of x 32.5, where the face's top edge turns into the r16
     /// corner's arc) SMLib builds it; rounded 6 and 8 the line runs past there and SMLib
