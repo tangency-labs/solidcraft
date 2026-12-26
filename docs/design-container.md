@@ -243,6 +243,15 @@ when the format, the producer, the evaluation source, the platform, the kernel a
 digests match: the same source compiled for the same platform computes the same
 numbers on the same kernel; a design opened on the other kernel is evaluated on it. The application version and the commit are recorded, not compared.
 
+Because the whole of `document.json` is hashed, a tool that edits it in place, even only its
+`metadata` (a PDM or ERP updating a description or a part number), leaves the cache unused: the
+next open evaluates the design again. Where SolidCraft can run, change the properties with it,
+which keeps the cache:
+
+```sh
+solidcraft-cli exec --in part.scprt --save part.scprt document.metadata.set '{"values": {"description": "Bracket"}}'
+```
+
 A model with a custom Rib or Web growth direction uses `solidcraft-model-cache/11` and
 records the direction capability even in a partial cache. Earlier builds skip that
 cache, so opening and saving cannot replace the inclined wall with a fixed import.
