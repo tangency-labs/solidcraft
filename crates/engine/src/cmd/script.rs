@@ -1322,6 +1322,7 @@ fn timeline_steps(
             solidcraft_doc::joints::JointKind::PointOnPlane => "point_on_plane",
             solidcraft_doc::joints::JointKind::PointOnLine => "point_on_line",
             solidcraft_doc::joints::JointKind::LineOnPlane => "line_on_plane",
+            solidcraft_doc::joints::JointKind::Symmetric => "symmetric",
         };
         let a = joint_origin_arg(&j.a, doc)?;
         let b = joint_origin_arg(&j.b, doc)?;

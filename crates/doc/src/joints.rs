@@ -716,6 +716,11 @@ pub enum JointKind {
     /// B's z axis lies in A's xy plane (`offset` off it: a cylinder's radius makes it tangent);
     /// B slides on the plane, turns about A's z and about its own axis.
     LineOnPlane,
+    /// B's face is symmetric to A's plane about the joint's xy plane: B's z stays against A's
+    /// (the two face opposite ways across the reference) and B's origin stays `distance` off it,
+    /// free in the plane (`x`, `y`) and to turn about the normal (`angle`). Two symmetric
+    /// joints about one plane hold a pair of faces equally far on opposite sides of it.
+    Symmetric,
 }
 
 impl JointKind {
@@ -734,6 +739,7 @@ impl JointKind {
             "pointonplane" | "pointonface" => JointKind::PointOnPlane,
             "pointonline" | "pointonaxis" => JointKind::PointOnLine,
             "lineonplane" | "lineonface" => JointKind::LineOnPlane,
+            "symmetric" | "symmetry" | "mirror" => JointKind::Symmetric,
             _ => return None,
         })
     }
@@ -752,6 +758,7 @@ impl JointKind {
             JointKind::PointOnPlane => &["x", "y", "yaw", "pitch", "roll"],
             JointKind::PointOnLine => &["slide", "yaw", "pitch", "roll"],
             JointKind::LineOnPlane => &["x", "y", "turn", "spin"],
+            JointKind::Symmetric => &["x", "y", "angle", "distance"],
         }
     }
     pub fn is_angle(self, i: usize) -> bool {
@@ -769,6 +776,7 @@ impl JointKind {
                 | JointKind::PointOnPlane
                 | JointKind::PointOnLine
                 | JointKind::LineOnPlane
+                | JointKind::Symmetric
         )
     }
 }
@@ -1794,6 +1802,7 @@ pub fn motion(kind: JointKind, q: &[f64]) -> Mat {
         JointKind::PointOnPlane => shift(v(0), v(1), 0.0),
         JointKind::PointOnLine => shift(0.0, 0.0, v(0)),
         JointKind::LineOnPlane => mat_mul(&shift(v(0), v(1), 0.0), &rot_z(v(2))),
+        JointKind::Symmetric => mat_mul(&shift(v(0), v(1), v(3)), &rot_z(v(2))),
     }
 }
 
@@ -1842,6 +1851,8 @@ fn link_factors(j: &Joint) -> Vec<LinkFactor> {
         JointKind::Cylindrical => vec![Turn(2, 0), Move(2, 1)],
         JointKind::PinSlot => vec![Move(0, 1), Turn(2, 0)],
         JointKind::Planar | JointKind::LineOnPlane => vec![Move(0, 0), Move(1, 1), Turn(2, 2)],
+        // `distance` is the third value, after `angle`: a move along z, then the in-plane turn.
+        JointKind::Symmetric => vec![Move(0, 0), Move(1, 1), Move(2, 3), Turn(2, 2)],
         JointKind::Ball => vec![Turn(2, 0), Turn(1, 1), Turn(2, 2)],
         JointKind::Parallel | JointKind::Perpendicular | JointKind::Angle => vec![Move(0, 0), Move(1, 1), Move(2, 2), Turn(2, 3)],
         JointKind::PointOnPlane => vec![Move(0, 0), Move(1, 1)],
@@ -5905,6 +5916,31 @@ pub fn keep_in_place_params(
             let spin = det::atan2(r_rem[0][1], r_rem[0][0]);
             (flip, [0.0, 0.0], snap_zero(p.z), 0.0, vec![snap_zero(p.x), snap_zero(p.y), snap_zero(wrap_pi(turn)), snap_zero(wrap_pi(spin))])
         }
+        JointKind::Symmetric => {
+            require_parallel("planes")?;
+            // B faces the opposite way across the plane (the default mate), as two faces held
+            // symmetrically about it do.
+            let flip = aligned_flip;
+            let keep_angle = j.exprs.value(2).is_some();
+            let (q2, angle) = if keep_angle {
+                let q2 = q(2);
+                (q2, snap_zero(wrap_pi(theta - q2)))
+            } else {
+                (snap_zero(wrap_pi(theta)), 0.0)
+            };
+            let keep_distance = j.exprs.value(3).is_some();
+            let (q3, offset) = if keep_distance {
+                let q3 = q(3);
+                (q3, snap_zero(p.z - q3))
+            } else {
+                (snap_zero(p.z), 0.0)
+            };
+            if forbids_lateral {
+                (flip, [0.0, 0.0], offset, angle, vec![q(0), q(1), q2, q3])
+            } else {
+                (flip, [snap_zero(p.x - q(0)), snap_zero(p.y - q(1))], offset, angle, vec![q(0), q(1), q2, q3])
+            }
+        }
     };
     if forbids_lateral && offset_xy != [0.0, 0.0] && offset_xy[0].det_hypot(offset_xy[1]) <= POS_TOL {
         offset_xy = [0.0, 0.0];
@@ -6189,6 +6225,7 @@ mod tests {
                 JointKind::PointOnPlane,
                 JointKind::PointOnLine,
                 JointKind::LineOnPlane,
+                JointKind::Symmetric,
             ] {
                 joint.kind = kind;
                 joint.offset = 2.7;
@@ -6250,7 +6287,7 @@ mod tests {
         }
     }
 
-    const EVERY_KIND: [JointKind; 13] = [
+    const EVERY_KIND: [JointKind; 14] = [
         JointKind::Rigid,
         JointKind::Revolute,
         JointKind::Slider,
@@ -6264,6 +6301,7 @@ mod tests {
         JointKind::PointOnPlane,
         JointKind::PointOnLine,
         JointKind::LineOnPlane,
+        JointKind::Symmetric,
     ];
 
     /// Values for a joint of `kind` away from any special pose (a ball's pitch off 0).

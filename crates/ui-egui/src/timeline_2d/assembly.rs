@@ -122,6 +122,7 @@ pub fn format_joint_tooltip(joint: &VisualJoint, is_active: bool) -> String {
         JointKind::PointOnPlane => "Point On Plane",
         JointKind::PointOnLine => "Point On Line",
         JointKind::LineOnPlane => "Line On Plane",
+        JointKind::Symmetric => "Symmetric",
     };
 
     let status = if joint.suppressed {

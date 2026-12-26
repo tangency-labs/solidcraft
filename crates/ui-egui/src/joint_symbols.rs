@@ -268,6 +268,8 @@ pub(crate) fn symbol(kind: JointKind) -> Symbol {
         JointKind::PointOnPlane => (vec![plate()], vec![(centre, POINT)]),
         JointKind::PointOnLine => (vec![vec![[-1.15, 0.0], [1.15, 0.0]]], vec![(centre, POINT)]),
         JointKind::LineOnPlane => (vec![plate(), vec![[-1.15, 0.0], [1.15, 0.0]]], Vec::new()),
+        // Two faces held equally far on opposite sides of the plane between them.
+        JointKind::Symmetric => (vec![plate(), vec![[-1.0, 0.75], [1.0, 0.75]], vec![[-1.0, -0.75], [1.0, -0.75]]], Vec::new()),
     };
     Symbol { lines, dots }
 }
@@ -354,7 +356,7 @@ pub(crate) fn family(kind: JointKind) -> Family {
         JointKind::Rigid => Family::Fixed,
         JointKind::Revolute | JointKind::Slider | JointKind::Cylindrical | JointKind::PinSlot | JointKind::Planar | JointKind::Ball => Family::Motion,
         JointKind::Parallel | JointKind::Perpendicular | JointKind::Angle => Family::Relation,
-        JointKind::PointOnPlane | JointKind::PointOnLine | JointKind::LineOnPlane => Family::Contact,
+        JointKind::PointOnPlane | JointKind::PointOnLine | JointKind::LineOnPlane | JointKind::Symmetric => Family::Contact,
     }
 }
 
