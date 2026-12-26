@@ -6437,6 +6437,23 @@ fn a_surface_chamfer_saves_its_up_only_once_it_is_not_z() {
     assert_eq!(serde_json::to_value(&kind).unwrap()["up"], new["up"]);
 }
 
+/// A Surface Chamfer saves its `reference` only when it names a surface (#32436): a design saved
+/// before reads as upward and writes none.
+#[test]
+fn a_surface_chamfer_saves_its_reference_only_when_it_names_a_surface() {
+    let mut saved = serde_json::json!({"type": "surface_chamfer", "a": {"body": "A", "point": [0, 5, 0]}, "b": {"body": "B", "point": [0, 0, 5]},
+        "distance": "2 mm", "distance2": "1 mm"});
+    let old: FeatureKind = serde_json::from_value(saved.clone()).unwrap();
+    assert!(matches!(old, FeatureKind::SurfaceChamfer { reference: ChamferReference::Upward, .. }) && old.chamfers_by_up());
+    assert!(serde_json::to_value(&old).unwrap().get("reference").is_none());
+    for (word, reference) in [("first", ChamferReference::First), ("second", ChamferReference::Second)] {
+        saved["reference"] = serde_json::json!(word);
+        let kind: FeatureKind = serde_json::from_value(saved.clone()).unwrap();
+        assert!(matches!(kind, FeatureKind::SurfaceChamfer { reference: r, .. } if r == reference) && !kind.chamfers_by_up());
+        assert_eq!(serde_json::to_value(&kind).unwrap()["reference"], saved["reference"]);
+    }
+}
+
 #[test]
 fn restoring_a_thread_pick_preserves_saved_bits_but_follows_an_upstream_move() {
     for saved in [Vec3::new(3.0, -0.0, 5.0), Vec3::new(1e8, -0.0, 5.0)] {

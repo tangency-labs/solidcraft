@@ -246,7 +246,7 @@ fn open_loops(body: &Body) -> Result<usize> {
 pub(crate) fn or_carried_on(plain: Result<Body>, body: &Body, edges: &[Vec3], reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Body> {
     match (plain, edges) {
         (Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })), [pick]) => {
-            attempts::run_opt("app.carried_on.concave_overflow_round", || concave_overflow_round(body, *pick, reach, blend))?.ok_or(e)
+            attempts::run_opt("app.carried_on.concave_overflow_round", || concave_overflow_round(body, *pick, reach, Beside::Read, blend))?.ok_or(e)
         }
         (Err(e), [_, _, ..]) if loop_may_carry(&e) => {
             attempts::run_opt("app.carried_on.concave_loop_round", || concave_loop_round(body, edges, reach, blend))?.ok_or(e)
@@ -525,7 +525,9 @@ fn fillet_carrying(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -
                 }
                 or_refused(e, || {
                     attempts::run_opt("app.fillet.concave_overflow_round", || {
-                        concave_overflow_round(body, *pick, radius, |carried| crate::blend_smlib::fillet(carried, &[*pick], radius, turn))
+                        concave_overflow_round(body, *pick, radius, Beside::Read, |carried| {
+                            crate::blend_smlib::fillet(carried, &[*pick], radius, turn)
+                        })
                     })
                 })
                 .map(|b| (b, Vec::new()))
@@ -689,6 +691,17 @@ pub(crate) fn or_refused<T>(e: KernelError, instead: impl FnOnce() -> Result<Opt
     }
 }
 
+/// What a blend made with a face carried on does with the holes in the bosses beside its edge.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Beside {
+    /// Not read, for a chamfer.
+    Unread,
+    /// Read in the finished body, for a round: one that lost a hole is refused, and none is made
+    /// on another face instead. It would end where the round without the boss does not, with no
+    /// message (solidcraft#38840).
+    Read,
+}
+
 /// A concave blend (a round or a chamfer) on one straight edge whose contact line runs off the
 /// flat face it rolls on (the face's outline turns away there, into a rounded corner or an
 /// opening), which SMLib refuses (solidcore#3252), or just past the largest blend that fits fails
@@ -704,6 +717,7 @@ pub(crate) fn or_refused<T>(e: KernelError, instead: impl FnOnce() -> Result<Opt
 /// far from the edge's line, as the added material's own exact box is across, and a margin more:
 /// that material touches the edge, so none of it stands further off. `reach`: how far the blend
 /// reaches from the edge (a round's radius, a chamfer's larger distance), which sizes the slab.
+/// `beside`: what becomes of the holes in the bosses beside it.
 ///
 /// The kernel says where that gives the blend it would build on an unbounded face, and
 /// measures the slab ([`solidcore_ops::carried_faces_ordered`]: a straight concave edge, a flat
@@ -718,10 +732,10 @@ pub(crate) fn or_refused<T>(e: KernelError, instead: impl FnOnce() -> Result<Opt
 /// them), without a largest size that fits: SMLib's refusal names one for the face as it is, which a larger blend carried on may
 /// still beat. Its steps are checked as they are built whatever the evaluation checks, also
 /// under `Validation::Off`.
-fn concave_overflow_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
+fn concave_overflow_round(body: &Body, pick: Vec3, reach: f64, beside: Beside, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
     // Each step checked as it is built: one whose result the check refuses fails that step, so
     // the caller never gets a body the feature's check refuses later.
-    crate::validation::validating(crate::Validation::EachStep, || carried_on_round(body, pick, reach, blend)).0
+    crate::validation::validating(crate::Validation::EachStep, || carried_on_round(body, pick, reach, beside, blend)).0
 }
 
 /// A step of [`carried_on_round`] that failed, why, and the failed call of the solidcore wrapper
@@ -801,7 +815,11 @@ fn rolled_off_other_face(body: &Body, rec: &Faces, e: usize, c_face: usize, carr
 /// ([`solidcore_ops::carry_on`]) on this body's operations. Where no face builds and the blend with
 /// one carried on was refused for a pin or hole it would remove, that refusal: it names what is in
 /// the way, which the blend's own first failure may not.
-fn carried_on_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
+///
+/// The slab closes the bores through a tube, open again in the finished body, so a round there may
+/// fill a hole in a boss: with [`Beside::Read`] the finished body is read for those, and where it lost
+/// one the round is refused (solidcraft#38840).
+fn carried_on_round(body: &Body, pick: Vec3, reach: f64, beside: Beside, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
     // Where it applies: one edge picked, a body the kernel holds, and a face to carry on.
     let Ok((picked, _)) = crate::blend_smlib::picked_edges(body, &[pick]) else { return Ok(None) };
     let [e] = picked.as_slice() else { return Ok(None) };
@@ -813,19 +831,47 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -
         return Ok(None);
     }
     let rec = Faces::of(body)?;
-    let steps = CarryOn { body, faces: Some((&rec, e)) };
-    let lost = std::cell::RefCell::new(None);
-    let blend = |carried: &Body| {
-        blend(carried).inspect_err(|e| {
+    let lost = std::cell::Cell::new(None);
+    let bosses = (beside != Beside::Unread).then_some(BossesBeside { edge: e, reach, lost: &lost });
+    let steps = CarryOn { body, faces: Some((&rec, e)), beside: bosses };
+    let refused = std::cell::RefCell::new(None);
+    let keeping = std::cell::Cell::new(beside == Beside::Unread);
+    // whether a face was passed over because the round on it would remove a boss or a hole
+    let passed_over = std::cell::Cell::new(false);
+    let made = |carried: &Body| {
+        let made = if keeping.get() { blend(carried) } else { solidcore_ops::with_bores_unread(|| blend(carried)) };
+        made.inspect_err(|e| {
             let code = crate::failure::code_for(e);
             if code.as_ref().is_some_and(crate::failure::round_loses_a_feature) {
-                lost.borrow_mut().get_or_insert_with(|| (e.clone(), code));
+                refused.borrow_mut().get_or_insert_with(|| (e.clone(), code));
+                passed_over.set(true);
             }
         })
     };
-    match solidcore_ops::carry_on(&steps, body, &found, body.size(), blend) {
-        Ok(Some(c)) => Ok(Some(if c.history { over_body_alone(c.body, body, e) } else { c.body.without_history() })),
-        Ok(None) => lost.into_inner().map_or(Ok(None), |(e, code)| Err(crate::failure::remember(e, code))),
+    // A face passed over for a boss or a hole would have carried the round without it: the next
+    // face's round ends elsewhere, so it is no answer.
+    let mut carried = solidcore_ops::carry_on(&steps, body, &found, body.size(), made);
+    // With the holes left unread the round is made on the face as it is, so it has room there and
+    // ends there without the boss: on the face carried on it would end elsewhere. Only one that
+    // has no room there either is made once more on the faces carried on, keeping the holes.
+    let loses = beside == Beside::Read && lost.get().is_some() && carried.is_ok();
+    if loses && !cancelled() && solidcore_ops::with_bores_unread(|| blend(body)).is_err() {
+        let first = lost.take();
+        keeping.set(true);
+        passed_over.set(false);
+        carried = solidcore_ops::carry_on(&steps, body, &found, body.size(), made);
+        // the same holds for a face the round is refused on for what it would remove
+        if passed_over.get() || !matches!(carried, Ok(Some(_))) {
+            lost.set(lost.get().or(first));
+        }
+    }
+    match carried {
+        Ok(Some(c)) if lost.get().is_none() => Ok(Some(if c.history { over_body_alone(c.body, body, e) } else { c.body.without_history() })),
+        Ok(_) => match (refused.into_inner(), lost.take()) {
+            (Some((e, code)), _) => Err(crate::failure::remember(e, code)),
+            (None, Some(lost)) => Err(feature_lost(lost)),
+            (None, None) => Ok(None),
+        },
         Err(f) => Err(carried_on_failure(failed_step(f))),
     }
 }
@@ -868,7 +914,7 @@ fn carried_on_loop(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn(&Body
     let (ops, order) = &*form;
     let Ok(Some(plan)) = solidcore_ops::carried_loop_ordered(ops, order, &picked, reach) else { return Ok(None) };
     let rec = Faces::of(body)?;
-    let steps = CarryOn { body, faces: Some((&rec, first)) };
+    let steps = CarryOn { body, faces: Some((&rec, first)), beside: None };
     match solidcore_ops::carry_on_loop(&steps, body, &plan, body.size(), blend) {
         Ok(Some(b)) => Ok(Some(b.without_history())),
         Ok(None) => Ok(None),
@@ -878,10 +924,31 @@ fn carried_on_loop(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn(&Body
 
 /// The operations [`solidcore_ops::carry_on`] and [`solidcore_ops::fill_past_rim`] run on
 /// `body`'s blend: this adapter's own, each recording its history. `faces`: `body`'s faces and
-/// the picked edge, for the steps that read them.
+/// the picked edge, for the steps that read them. `beside`: for the check that the result keeps the
+/// holes in the bosses beside the edge.
 struct CarryOn<'a> {
     body: &'a Body,
     faces: Option<(&'a Faces, usize)>,
+    beside: Option<BossesBeside<'a>>,
+}
+
+/// The picked edge, how far its round reaches, and the first hole or boss the result lost.
+struct BossesBeside<'a> {
+    edge: usize,
+    reach: f64,
+    lost: &'a std::cell::Cell<Option<LostFeature>>,
+}
+
+/// A boss or a hole a round lost, and the middle of its rim.
+type LostFeature = (solidcore_ops::BandFeatureKind, [f64; 3]);
+
+/// The refusal of a round for the boss or hole it lost, with the code the kernel's own refusal of it
+/// has.
+fn feature_lost((kind, at): LostFeature) -> KernelError {
+    use solidcore_ops::{Error, ErrorClass, FailureCode};
+    let code = FailureCode { call: "blend", kind: FailureCode::OPS, operation: "BandFeatureLost", class: ErrorClass::Refusal };
+    let error = crate::body::ops_failure("fillet", Error::BandFeatureLost { kind, at });
+    crate::failure::remember(error, Some(crate::failure::error_code(code)))
 }
 
 impl solidcore_ops::CarryOnOps for CarryOn<'_> {
@@ -971,6 +1038,16 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
         rolled_off_other_face(self.body, rec, e, c.face, carried, rounded, c.along)
     }
 
+    fn keeps_features(&self, joined: &Body) -> Result<bool> {
+        let (Some(beside), Some(before), Some(after)) = (&self.beside, self.body.ops_body(), joined.ops_body()) else { return Ok(true) };
+        let lost = solidcore_ops::lost_beside(&before.0, &before.1, beside.edge, beside.reach, &after.0)
+            .map_err(|err| crate::body::ops_failure("checking the holes in the bosses beside the edge", err))?;
+        if beside.lost.get().is_none() {
+            beside.lost.set(lost);
+        }
+        Ok(lost.is_none())
+    }
+
     fn carried_face_survives(&self, c: &solidcore_ops::CarriedFace, joined: &Body, history: bool) -> Result<bool> {
         if history {
             return Ok(joined
@@ -1041,7 +1118,7 @@ fn filled_past_rim_steps(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn
     let (ops, order) = &*form;
     let plan = solidcore_ops::fill_past_rim_ordered(ops, order, &picked, reach);
     let Ok(Some(plan)) = plan else { return Ok(None) };
-    let steps = CarryOn { body, faces: None };
+    let steps = CarryOn { body, faces: None, beside: None };
     solidcore_ops::fill_past_rim(&steps, body, &plan, blend)
         .map(|joined| joined.map(Body::without_history))
         .map_err(|f| filled_past_rim_failure(failed_step(f)))
@@ -1811,8 +1888,8 @@ use solidcraft_kernel_api::FirstFace;
 /// Where an edge's two faces face up alike, its first face is the one SMLib gives it on `body`
 /// itself with the other edges, the other with `flip`, decided once on `body` and kept through
 /// every turn the edges are built in, each turn on the body the one before it made, whose faces
-/// may be listed in another order ([`first_directions`]). Along a direction `first` gives, every
-/// edge's face is decided so.
+/// may be listed in another order ([`first_directions`]). Along a direction `first` gives, or by
+/// the surface it names, every edge's face is decided so.
 pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: impl Into<FirstFace>) -> Result<Body> {
     let first = first.into();
     let _span = solidcraft_profile::span("kernel", "chamfer_sides");
@@ -1833,8 +1910,12 @@ pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, fi
     if edges.is_empty() || edges.len() > MAX_BLEND_EDGES {
         return Err(KernelError::Invalid(format!("select 1…{MAX_BLEND_EDGES} edges")));
     }
-    match (first_directions(body, edges, first, first.along.is_some()), first.along) {
+    match (first_directions(body, edges, first, first.along.is_some() || first.sewn_from.is_some()), first.along) {
         (Some(firsts), _) => crate::blend_smlib::chamfer_sides_each_along(body, edges, d1, side, &firsts),
+        // Never by up instead: that could be the other surface.
+        (None, _) if first.sewn_from.is_some() => {
+            Err(KernelError::Invalid("which surface the chamfer's first distance is along cannot be told at an edge of the seam".into()))
+        }
         (None, None) => crate::blend_smlib::chamfer_sides(body, edges, d1, side, first.flip),
         (None, Some(_)) => crate::blend_smlib::chamfer_sides_along(body, edges, d1, side, looking(first)),
     }
@@ -1852,10 +1933,26 @@ fn looking(first: FirstFace) -> Vec3 {
 /// `first` gives, faces that lean alike but for rounding are a tie
 /// ([`solidcore_ops::chamfer_first_faces_steady_ordered`]), which the surfaces set
 /// ([`ties_by_surface`]); along up, only what is compared equal is taken by the faces' order, as
-/// every chamfer without a direction of its own was built. `None` where the kernel cannot tell.
+/// every chamfer without a direction of its own was built. By the surface `first` names, the face
+/// sewn from it (the other with `flip`), and no tie. `None` where the kernel, or the stitch's
+/// history, cannot tell.
 fn first_faces(body: &Body, ops: &solidcore_ops::Body, order: &solidcore_ops::Order, once: &[usize], first: FirstFace) -> Option<Vec<(usize, bool)>> {
     let d = looking(first);
     let facing = [d.x, d.y, d.z];
+    if let Some(surface) = first.sewn_from {
+        let takes = |face: usize| sewn_from(body, face).map(|(operand, _)| (operand == surface) != first.flip);
+        return once
+            .iter()
+            .map(|&e| {
+                let [(f, _), (g, _)] = solidcore_ops::edge_faces_along_ordered(ops, order, e, facing).ok()?;
+                match (takes(f)?, takes(g)?) {
+                    (true, false) => Some((f, false)),
+                    (false, true) => Some((g, false)),
+                    _ => None,
+                }
+            })
+            .collect();
+    }
     match first.along {
         Some(_) => ties_by_surface(body, ops, order, once, solidcore_ops::chamfer_first_faces_steady_ordered(ops, order, once, facing).ok()?),
         None => solidcore_ops::chamfer_first_faces_ordered(ops, order, once, facing).ok(),
@@ -2092,7 +2189,7 @@ fn chamfer_carrying_face_tried(body: &Body, edges: &[Vec3], distance: f64) -> Re
         Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) => or_refused(e, || {
             if let [pick] = edges
                 && let Some(b) = attempts::run_opt("app.chamfer.concave_overflow_round", || {
-                    concave_overflow_round(body, *pick, distance, |carried| chamfer(carried, &[*pick], distance))
+                    concave_overflow_round(body, *pick, distance, Beside::Unread, |carried| chamfer(carried, &[*pick], distance))
                 })?
             {
                 return Ok(Some(b));
@@ -2155,7 +2252,7 @@ fn chamfer_sides_carrying_face_tried(body: &Body, edges: &[Vec3], d1: f64, side:
                     // Deliberate: where the first face cannot be told, SMLib's refusal stands.
                     let Some(normal) = first_face_normal(body, *pick, first) else { return Ok(None) };
                     if let Some(b) = attempts::run_opt("app.chamfer_sides.concave_overflow_round", || {
-                        concave_overflow_round(body, *pick, reach, |carried| {
+                        concave_overflow_round(body, *pick, reach, Beside::Unread, |carried| {
                             crate::blend_smlib::chamfer_sides_along(carried, &[*pick], d1, side, normal)
                         })
                     })? {
@@ -2198,8 +2295,8 @@ fn second_face_first(l0: f64, l1: f64) -> Option<bool> {
 /// ([`second_face_first`]). Where they lean exactly alike the first of them in the body's order
 /// takes it, as SMLib gives it on `body` itself, and with `flip` the second: `flip` swaps the
 /// two distances there too. Along a direction `first` gives, faces that lean alike but for
-/// rounding are taken by their surfaces ([`ties_by_surface`]). The face is
-/// [`first_directions`]'s, as for edges filled past the rim.
+/// rounding are taken by their surfaces ([`ties_by_surface`]); by a surface `first` names, no lean
+/// is read. The face is [`first_directions`]'s, as for edges filled past the rim.
 ///
 /// `None` where the edge, its faces or the choice cannot be told (a mesh body, an edge not
 /// between two faces, leans that rounding decides), and where its normal does not single the
@@ -2214,7 +2311,7 @@ fn first_face_normal(body: &Body, pick: Vec3, first: impl Into<FirstFace>) -> Op
     if f0 == f1 {
         return None;
     }
-    if first.along.is_none() {
+    if first.along.is_none() && first.sewn_from.is_none() {
         second_face_first(l0, l1)?;
     }
     // the same rule as the edges filled past the rim
@@ -3551,7 +3648,7 @@ mod tests {
         for mode in crate::Validation::ALL {
             let seen = std::cell::Cell::new(None);
             let (out, deferred) = crate::validation::validating(mode, || {
-                concave_overflow_round(&body, BOSS_EDGE, 8.0, |carried| {
+                concave_overflow_round(&body, BOSS_EDGE, 8.0, Beside::Read, |carried| {
                     seen.set(Some(crate::validation::step()));
                     chamfer(carried, &[BOSS_EDGE], 8.0)
                 })
@@ -4066,7 +4163,7 @@ mod tests {
         let body = crate::build::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
         let edge = [Vec3::new(10.0, 5.0, 10.0)];
         let on_top = |along: Option<Vec3>, flip: bool| {
-            let first = FirstFace { along, flip };
+            let first = FirstFace { along, flip, ..FirstFace::default() };
             let out = chamfer_sides_carrying_face(&body, &edge, 2.0, ChamferSide::Distance(1.0), first).unwrap_or_else(|e| panic!("{first:?}: {e}"));
             let ends = |x: f64, z: f64| has_vertex(&out, Vec3::new(x, 0.0, 10.0), 1e-9) && has_vertex(&out, Vec3::new(10.0, 0.0, z), 1e-9);
             assert!(ends(8.0, 9.0) != ends(9.0, 8.0), "{first:?}");
@@ -4151,7 +4248,7 @@ mod tests {
         let (cy, big, yp): (f64, f64, f64) = (-14.038301415494109, 12.90348790056394, -10.5);
         let boss = Vec3::new((big * big - (yp - cy).det_powi(2)).sqrt() / big, (yp - cy) / big, 0.0);
         for (first, plate, along_boss) in [(Vec3::new(0.0, -1.0, 0.0), 9.0, 10.0), (boss, 10.0, 9.0)] {
-            let out = concave_overflow_round(&body, BOSS_EDGE, 10.0, |carried| {
+            let out = concave_overflow_round(&body, BOSS_EDGE, 10.0, Beside::Read, |carried| {
                 crate::blend_smlib::chamfer_sides_along(carried, &[BOSS_EDGE], 9.0, ChamferSide::Distance(10.0), first)
             })
             .expect("carried on")
@@ -4778,7 +4875,8 @@ mod tests {
             assert!(m.bbox.min.dist(before.bbox.min) < 1e-9 && m.bbox.max.dist(before.bbox.max) < 1e-9, "{what}: {:?}", m.bbox);
         };
         let smlib = added(&crate::fillet_chord(&body, &[BOSS_EDGE], 7.0).unwrap());
-        let carried = concave_overflow_round(&body, BOSS_EDGE, 7.0, |c| crate::blend_smlib::fillet_chord(c, &[BOSS_EDGE], 7.0)).unwrap().unwrap();
+        let carried =
+            concave_overflow_round(&body, BOSS_EDGE, 7.0, Beside::Read, |c| crate::blend_smlib::fillet_chord(c, &[BOSS_EDGE], 7.0)).unwrap().unwrap();
         assert!((added(&carried) - smlib).abs() < 1e-6, "chord: carried on {}, SMLib {smlib}", added(&carried));
         let mut last = smlib;
         for c in [8.0, 10.0] {
@@ -4788,7 +4886,8 @@ mod tests {
             last = added(&round);
         }
         let smlib = added(&fillet_g2(&body, &[BOSS_EDGE], 5.0).unwrap());
-        let carried = concave_overflow_round(&body, BOSS_EDGE, 5.0, |c| crate::blend_smlib::fillet_g2(c, &[BOSS_EDGE], 5.0)).unwrap().unwrap();
+        let carried =
+            concave_overflow_round(&body, BOSS_EDGE, 5.0, Beside::Read, |c| crate::blend_smlib::fillet_g2(c, &[BOSS_EDGE], 5.0)).unwrap().unwrap();
         assert!((added(&carried) - smlib).abs() < 1e-6, "G2: carried on {}, SMLib {smlib}", added(&carried));
         // 7, 8 and 8.5 build carried on, on Linux and Windows alike (9 too, since the boolean drops
         // the crossing of the G2 face and the boss traced inside their contact band, #15417: the
@@ -5235,7 +5334,7 @@ mod tests {
         // search's steps of 0.001 below 1
         let half = std::f64::consts::FRAC_1_SQRT_2;
         let bound = 2.06 * half / (1.0 + 0.8 * half);
-        let slanted = FirstFace { along: Some(Vec3::new(-half, 0.0, half)), flip: false };
+        let slanted = FirstFace { along: Some(Vec3::new(-half, 0.0, half)), flip: false, sewn_from: None };
         let search = chamfer_sides_max_why(&body, &rim, 1.0, ChamferSide::Distance(0.8), slanted).unwrap();
         let (scale, made) = search.found.unwrap();
         assert!((0.95 * bound - 0.88384).abs() < 1e-5 && (scale - 0.883).abs() < 1e-9, "{scale}");
