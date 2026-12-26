@@ -3915,6 +3915,44 @@ fn a_barrels_side_gives_no_construction_axis_or_centre_as_before_it_was_a_torus(
     eprintln!("barrel side: axis {:?}; centre {:?}", axis.err().map(|e| e.to_string()), centre.err().map(|e| e.to_string()));
 }
 
+/// A hole's outline with a gap too small to see is left out of the part: Extrude says so, with the
+/// gap and where it is, and says nothing when the outline closes (#40500).
+#[test]
+fn an_extrude_warns_of_a_hole_left_out_by_a_gap() {
+    for (end, warned) in [(10.0, false), (10.0002, true), (10.01, true)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+        run(&mut s, "sketch.line", json!({"points": [[10, 10], [20, 10], [20, 20], [10, 20], [10, end]], "infer": false}));
+        run(&mut s, "sketch.finish", json!({}));
+        let reply = run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 5}));
+        assert_eq!(reply.to_string().contains("they make no hole"), warned, "{end}: {reply}");
+    }
+}
+
+#[test]
+fn a_loose_end_that_closes_no_outline_brings_no_warning() {
+    let line = |points: serde_json::Value| ("sketch.line", json!({"points": points, "infer": false}));
+    let quiet: [Vec<(&str, serde_json::Value)>; 4] = [
+        vec![line(json!([[10, 10], [10.7, 10]]))],
+        vec![line(json!([[5, 10], [15, 10]])), line(json!([[15.6, 10], [25, 10]]))],
+        vec![line(json!([[5, 10], [25, 10]])), line(json!([[5, 10.8], [25, 10.8]]))],
+        vec![line(json!([[5, 10], [25, 10]])), line(json!([[5, 10.5], [25, 10.5]])), line(json!([[5, 11], [25, 11]]))],
+    ];
+    let pieces = vec![line(json!([[10, 10], [20, 10], [20, 20]])), line(json!([[19.99, 20], [10, 20], [10, 10.01]]))];
+    for (lines, warned) in quiet.into_iter().map(|q| (q, false)).chain([(pieces, true)]) {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S; left"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+        for (command, params) in &lines {
+            run(&mut s, command, params.clone());
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let reply = run(&mut s, "solid.extrude", json!({"sketch": "S; left", "distance": 5}));
+        assert_eq!(reply.to_string().contains("they make no hole"), warned, "{lines:?}: {reply}");
+    }
+}
+
 /// A pattern in the root whose source stands in a moved component, ending To Object on the
 /// plate's far edge: the copies are spaced from where the source is shown, as they are with the
 /// component left where it was made (#40322). Plate 80 x 40 x 10 with a boss at (15, 20); the
