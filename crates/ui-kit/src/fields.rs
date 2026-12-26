@@ -2156,10 +2156,20 @@ fn paired_fields(
 ) -> bool {
     let t = Tokens::get();
     super::row(ui, label, |ui| {
-        let width = ((dimension(ui.available_width()) - t.space_8) / 2.0).max(0.0);
+        // A word before one value only ("to") takes its room from both, so the editors stay alike.
+        let captions = if axes[0].is_empty() == axes[1].is_empty() {
+            [0.0; 2]
+        } else {
+            axes.map(|axis| match axis {
+                "" => 0.0,
+                _ => ui.painter().layout_no_wrap(axis.to_owned(), egui::FontId::proportional(t.font_label), t.dialog_label).size().x + t.space_8,
+            })
+        };
+        let width = ((dimension(ui.available_width()) - t.space_8 - captions[0] - captions[1]) / 2.0).max(0.0);
         let mut enter = false;
         ui.spacing_mut().item_spacing.x = t.space_8;
         for (index, ((axis, value), name)) in axes.into_iter().zip(values).zip(names).enumerate() {
+            let width = width + captions[index];
             ui.allocate_ui_with_layout(vec2(width, row_height()), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
                 if !axis.is_empty() {
