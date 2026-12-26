@@ -213,11 +213,12 @@ pub struct StandardViewParams {
     pub camera: Option<CameraParam>,
 }
 
-/// Look straight at the first selected planar face, plane or profile of a finished sketch, centred
-/// on the point it was picked at (a plane: its origin; a profile: its centroid); asked again while
-/// already facing it, look from the other side. Keeps the camera's distance, projection and up
-/// axis. Needs one of these in the selection, or a `section`. Display only: the design isn't
-/// changed and nothing is added to undo.
+/// Look along a straight model edge or normal to a planar edge, planar face, plane or
+/// finished sketch curve or profile, or squarely at the cut of a `section`. Uses the first
+/// supported selection when no `section` is given. Targets the pick on model geometry, the
+/// centre for circular edges and arcs, the origin for planes and the centroid for profiles.
+/// Repeat to flip sides. Keeps the camera's distance, projection and up axis without editing
+/// the design or adding undo history.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct NormalToParams {
