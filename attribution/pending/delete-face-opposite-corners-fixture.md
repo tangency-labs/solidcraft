@@ -1,0 +1,1 @@
+| crates/engine/src/tests/fixtures/delete-face-opposite-corners-short-floor-round-0.71.0.sc | SolidCraft contributors | a pocket with two opposite corner rounds taken off by Delete Face, the round along its floor short at one of them, saved by the released SolidCraft 0.71.0; no user part, no third-party geometry; saved-design test fixture | MIT OR Apache-2.0 |

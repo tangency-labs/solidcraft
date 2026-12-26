@@ -300,6 +300,206 @@ fn three_corner_rounds_come_off_under_a_later_round_all_the_way_round() {
     }
 }
 
+/// The part of #40019 sharp, a block 73 x 55 x 40 with a pocket 53 x 35 x 30, and the round of
+/// 2.22 along its floor mitred in all four corners: it fills
+/// `2 (53 + 35) (1 - pi/4) r^2 - 4 (5/3 - pi/2) r^3`, as in the test above.
+fn opposite_corners_off() -> f64 {
+    let (pi, r) = (std::f64::consts::PI, 2.22);
+    73.0 * 55.0 * 40.0 - 53.0 * 35.0 * 30.0 + 176.0 * (1.0 - pi / 4.0) * r * r - 4.0 * (5.0 / 3.0 - pi / 2.0) * r * r * r
+}
+
+/// #40019: two opposite corners of a pocket rounded, then its floor. The floor's round is two
+/// rounds then, each from one sharp corner through a rounded one to the other sharp corner. Both
+/// stay when the two corners come off, mitred in all four. One was cut off flat short of its corner.
+#[test]
+fn two_opposite_corner_rounds_come_off_and_the_floor_round_runs_into_both() {
+    for corners in [[[53, 0, 25], [0, 35, 25]], [[0, 0, 25], [53, 35, 25]]] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"corner": [-10, -10, 0], "length": 73, "width": 55, "height": 40, "body_name": "P"}));
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 10], "length": 53, "width": 35, "height": 30, "operation": "cut", "targets": ["P"]}));
+        run(&mut s, "solid.fillet", json!({"body": "P", "edges": corners, "radius": 6.49}));
+        let floor = [[26.5, 0.0, 10.0], [26.5, 35.0, 10.0], [0.0, 17.5, 10.0], [53.0, 17.5, 10.0]];
+        run(&mut s, "solid.fillet", json!({"body": "P", "edges": floor, "radius": 2.22}));
+        // Halfway round each: 6.49 (1 - 1/sqrt 2) off both walls.
+        let h = 6.49 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+        let picks = corners.map(|[x, y, _]| [if x == 0 { h } else { 53.0 - h }, if y == 0 { h } else { 35.0 - h }, 25.0]);
+        run(&mut s, "face.delete", json!({"body": "P", "faces": picks}));
+        let (v, want) = (volume(&mut s, "P"), opposite_corners_off());
+        assert!((v - want).abs() < 1e-7 * want, "{corners:?}: {v}, want {want}");
+        // the block's 6 faces, the pocket's 5 and the 4 rounds of its floor
+        assert_eq!(faces(&s, "P"), 15, "{corners:?}");
+    }
+}
+
+/// The same on a boss 60 x 40 x 30 on a plate 90 x 70 x 10, two opposite corners rounded with 6 and its
+/// foot with 2: refused until both rounds of the foot came off together. The foot's round of `r`, mitred
+/// round the four sharp corners, adds `200 (1 - pi/4) r^2 + 4 (5/3 - pi/2) r^3`.
+#[test]
+fn two_opposite_corner_rounds_of_a_boss_come_off_and_the_round_of_its_foot_runs_into_both() {
+    let pi = std::f64::consts::PI;
+    let want = 135_000.0 + 200.0 * (1.0 - pi / 4.0) * 4.0 + 4.0 * (5.0 / 3.0 - pi / 2.0) * 8.0;
+    for corners in [[[0, 0], [60, 40]], [[60, 0], [0, 40]]] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"corner": [-15, -15, 0], "length": 90, "width": 70, "height": 10, "body_name": "P"}));
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 10], "length": 60, "width": 40, "height": 30, "operation": "join", "targets": ["P"]}));
+        let upright = corners.map(|[x, y]| [x, y, 25]);
+        run(&mut s, "solid.fillet", json!({"body": "P", "edges": upright, "radius": 6}));
+        run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[30, 0, 10], [60, 20, 10], [30, 40, 10], [0, 20, 10]], "radius": 2}));
+        // 6 (1 - 1/sqrt 2) off both walls
+        let h = 6.0 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+        let picks = corners.map(|[x, y]| [if x == 0 { h } else { 60.0 - h }, if y == 0 { h } else { 40.0 - h }, 25.0]);
+        run(&mut s, "face.delete", json!({"body": "P", "faces": picks}));
+        let v = volume(&mut s, "P");
+        assert!((v - want).abs() < 1e-7 * want, "{corners:?}: {v}, want {want}");
+        // the plate's 6 faces, the boss's 5 and the 4 rounds of its foot
+        assert_eq!(faces(&s, "P"), 15, "{corners:?}");
+    }
+}
+
+/// A pocket 60 x 40 in a block 90 x 70 x 40, 30 deep, `corners` rounded with 6, then its floor and
+/// its upper edge; and a point halfway round each corner.
+fn rounded_floor_and_upper_edge(corners: &[[i32; 2]], floor: f64, upper: f64) -> (Session, Vec<[f64; 3]>) {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [-15, -15, 0], "length": 90, "width": 70, "height": 40, "body_name": "P"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 10], "length": 60, "width": 40, "height": 30, "operation": "cut", "targets": ["P"]}));
+    let upright: Vec<[i32; 3]> = corners.iter().map(|&[x, y]| [x, y, 25]).collect();
+    run(&mut s, "solid.fillet", json!({"body": "P", "edges": upright, "radius": 6}));
+    for (z, radius) in [(10, floor), (40, upper)] {
+        run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[30, 0, z], [60, 20, z], [30, 40, z], [0, 20, z]], "radius": radius}));
+    }
+    // 6 (1 - 1/sqrt 2) off both walls
+    let h = 6.0 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+    let picks = corners.iter().map(|&[x, y]| [if x == 0 { h } else { 60.0 - h }, if y == 0 { h } else { 40.0 - h }, 25.0]).collect();
+    (s, picks)
+}
+
+/// All four corners of a pocket come off where its floor and its upper edge are rounded, by two
+/// radii or by one: both rounds go back on, mitred. A round of `r` along the floor fills
+/// `200 (1 - pi/4) r^2 - 4 (5/3 - pi/2) r^3`, and one along the upper edge takes off
+/// `200 (1 - pi/4) r^2 + 4 (5/3 - pi/2) r^3`.
+#[test]
+fn four_corner_rounds_come_off_between_a_rounded_floor_and_a_rounded_upper_edge() {
+    let (flat, turn) = (200.0 * (1.0 - std::f64::consts::FRAC_PI_4), 4.0 * (5.0 / 3.0 - std::f64::consts::FRAC_PI_2));
+    for (floor, upper) in [(2.0_f64, 1.5_f64), (2.0, 2.0)] {
+        let (mut s, picks) = rounded_floor_and_upper_edge(&[[0, 0], [60, 0], [60, 40], [0, 40]], floor, upper);
+        run(&mut s, "face.delete", json!({"body": "P", "faces": picks}));
+        let want = 180_000.0 + flat * (floor * floor - upper * upper) - turn * (floor * floor * floor + upper * upper * upper);
+        let v = volume(&mut s, "P");
+        assert!((v - want).abs() < 1e-7 * want, "{floor} {upper}: {v}, want {want}");
+        // the block's 6 faces, the pocket's 5 and the 8 rounds
+        assert_eq!(faces(&s, "P"), 19, "{floor} {upper}");
+    }
+}
+
+/// With two opposite corners rounded in such a pocket, floor and upper edge have two rounds each, all
+/// ending in the picked corners. They don't come off together yet, so the pick is refused and the part
+/// stays: with only some of them off, the others were cut off flat at the corners, 4.092 mm³ short.
+#[test]
+fn two_opposite_corner_rounds_between_a_rounded_floor_and_a_rounded_upper_edge_are_not_cut_short() {
+    for (corners, floor, upper) in [([[0, 0], [60, 40]], 2.0, 1.5), ([[60, 0], [0, 40]], 2.0, 1.5), ([[0, 0], [60, 40]], 2.0, 2.0)] {
+        let (mut s, picks) = rounded_floor_and_upper_edge(&corners, floor, upper);
+        let before = volume(&mut s, "P");
+        let refused = s.execute("face.delete", &json!({"body": "P", "faces": picks})).unwrap_err().to_string();
+        assert!(refused.contains("the corner of a round made after it"), "{corners:?} {floor} {upper}: {refused}");
+        assert!((volume(&mut s, "P") - before).abs() < 1e-9 * before, "{corners:?} {floor} {upper}");
+    }
+}
+
+/// An L-shaped pocket with two outer corners and the inner one rounded with 8, then its upper edge with 2
+/// and its floor with 2.5. The three corners don't come off together yet, so the pick is refused and the
+/// part stays: the floor's round came back in pieces, 19.6 mm³ off, in a body that checked valid.
+#[test]
+fn an_l_shaped_pockets_corner_rounds_between_two_later_rounds_are_not_built_wrong() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [-15, -15, -10], "length": 90, "width": 80, "height": 22, "body_name": "P"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, 0], [60, 22], [32, 22], [32, 50], [0, 50]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 12, "operation": "cut", "targets": ["P"]}));
+    run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[60, 0, 6], [32, 22, 6], [0, 50, 6]], "radius": 8}));
+    for (z, radius) in [(12, 2.0), (0, 2.5)] {
+        let edges = [[30, 0, z], [60, 11, z], [46, 22, z], [32, 36, z], [16, 50, z], [0, 25, z]];
+        run(&mut s, "solid.fillet", json!({"body": "P", "edges": edges, "radius": radius}));
+    }
+    let before = volume(&mut s, "P");
+    // 8 (1 - 1/sqrt 2) off both walls
+    let h = 8.0 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+    let picks = [[60.0 - h, h, 6.0], [32.0 + h, 22.0 + h, 6.0], [h, 50.0 - h, 6.0]];
+    let refused = s.execute("face.delete", &json!({"body": "P", "faces": picks})).unwrap_err().to_string();
+    assert!(refused.contains("the corner of a round made after it"), "{refused}");
+    assert!((volume(&mut s, "P") - before).abs() < 1e-9 * before);
+}
+
+/// The same with other sizes and a fourth corner picked, which leaves only two sharp ones. The floor's
+/// round was left on along the inner corner, and closed off there 7.794 short of it: 16.718 mm³
+/// missing in a body that checked valid.
+#[test]
+fn an_l_shaped_pockets_floor_round_is_not_closed_off_short_of_its_inner_corner() {
+    let (w, h, a, b, r) = (60.181, 43.75, 23.049, 21.919, 7.794);
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [-15, -15, -10], "length": 90.181, "width": 73.75, "height": 24.395, "body_name": "P"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [w, 0], [w, b], [a, b], [a, h], [0, h]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 14.395, "operation": "cut", "targets": ["P"]}));
+    run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[0, 0, 7], [w, 0, 7], [a, b, 7], [0, h, 7]], "radius": r}));
+    for (z, radius) in [(14.395, 2.314), (0.0, 2.667)] {
+        let edges = [[w / 2.0, 0.0, z], [w, b / 2.0, z], [41.615, b, z], [a, 32.8345, z], [a / 2.0, h, z], [0.0, h / 2.0, z]];
+        run(&mut s, "solid.fillet", json!({"body": "P", "edges": edges, "radius": radius}));
+    }
+    let before = volume(&mut s, "P");
+    // r (1 - 1/sqrt 2) off both walls
+    let d = r * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+    let picks = [[d, d, 7.0], [w - d, d, 7.0], [a + d, b + d, 7.0], [d, h - d, 7.0]];
+    let refused = s.execute("face.delete", &json!({"body": "P", "faces": picks})).unwrap_err().to_string();
+    assert!(refused.contains("the corner of a round made after it"), "{refused}");
+    assert!((volume(&mut s, "P") - before).abs() < 1e-9 * before);
+}
+
+/// One corner of an L-shaped pocket, rounded with 8, off again under two later rounds of 2: refused.
+/// The floor's round and the upper edge's were cut off beside the corner, 31 mm³ off by the
+/// 131801.864 mm³ of the pocket made without the corner's round, and valid.
+#[test]
+fn one_corner_round_of_an_l_shaped_pocket_does_not_cut_two_later_rounds_off() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [-15, -15, -10], "length": 90, "width": 80, "height": 22, "body_name": "P"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, 0], [60, 22], [32, 22], [32, 50], [0, 50]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 12, "operation": "cut", "targets": ["P"]}));
+    run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[0, 0, 6]], "radius": 8}));
+    for z in [12, 0] {
+        let edges = [[30, 0, z], [60, 11, z], [46, 22, z], [32, 36, z], [16, 50, z], [0, 25, z]];
+        run(&mut s, "solid.fillet", json!({"body": "P", "edges": edges, "radius": 2}));
+    }
+    let before = volume(&mut s, "P");
+    let h = 8.0 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+    let refused = s.execute("face.delete", &json!({"body": "P", "faces": [[h, h, 6.0]]})).unwrap_err().to_string();
+    assert!(refused.contains("the corner of a round made after it"), "{refused}");
+    assert!((volume(&mut s, "P") - before).abs() < 1e-9 * before);
+}
+
+/// #40019: that part saved by the released 0.71.0, 2.721 mm³ short in one corner. Opened now, the
+/// rebuild says that it came out differently and keeps it as saved, and Undo shows it whole.
+#[test]
+fn a_floor_round_0_71_0_left_short_of_a_corner_is_whole_when_rebuilt() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/delete-face-opposite-corners-short-floor-round-0.71.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let is = |s: &mut Session, want: f64, when: &str| {
+        let v = volume(s, "P");
+        assert!((v - want).abs() < 1e-7 * want, "{when}: {v}, want {want}");
+    };
+    let saved = 105_129.228_602_154;
+    is(&mut opened, saved, "shown as saved");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("P came out differently"), "{said}");
+    is(&mut opened, saved, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    is(&mut opened, opposite_corners_off(), "rebuilt");
+}
+
 /// A face whose neighbours can't close the gap is refused, and the design is unchanged.
 #[test]
 fn a_box_face_cannot_be_deleted() {
