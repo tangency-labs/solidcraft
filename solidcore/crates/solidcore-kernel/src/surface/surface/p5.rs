@@ -190,6 +190,18 @@ fn at(m: &[Vec<Vec3>], i: usize, j: usize, op: &'static str) -> Result<Vec3> {
 
 // ---- IsSingularity ----------------------------------------------------------------------------
 
+/// Not upstream (tangency-labs/solidcraft#41119): whether the first derivative `d` vanishes at
+/// the point it was taken at but for rounding. Beside a pole it grows with the distance from the
+/// pole, `d = cross * (t - t0)`, `cross` the mixed derivative and `t` the parameter across the
+/// collapsed side, so its zero is `|d| / |cross|` away: under `EFF_ZERO` of the domain's
+/// `length` in `t`, it is here. Upstream's test, `|d|` under a fixed 1e-12, depends on where the
+/// surface is: a collapsed row moved away from the origin rounds to equal points, and one moved
+/// onto it keeps the rounding of the coordinates it came from, more than 1e-12 on a cone a few
+/// metres across.
+fn vanishes_at_the_end(d: Vec3, cross: Vec3, length: f64) -> bool {
+    d.length() < EFF_ZERO * cross.length() * length
+}
+
 /// The result of [`Surface::is_singularity`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Singularity {
@@ -304,6 +316,10 @@ impl Surface {
                     let suv = at(&m3, 1, 1, OP_SING)?;
                     let mag_su_v = su_unit.dot(suv);
 
+                    // Not upstream (tangency-labs/solidcraft#41119): on the pole itself what is
+                    // left of Su is rounding, and its direction, read below, is any direction.
+                    singular_u = vanishes_at_the_end(su, suv, dom_size.y);
+
                     // At the low end of the domain (the v domain), Su would be
                     // increasing, at the top it's decreasing.
                     let mid_param = self.natural_uv_domain_with_nurb(k)?.v_interval().mid();
@@ -340,6 +356,9 @@ impl Surface {
                     let sv_unit = at(&m3, 0, 1, OP_SING)?.unitize_or_z();
                     let suv = at(&m3, 1, 1, OP_SING)?;
                     let mag_sv_u = sv_unit.dot(suv);
+
+                    // (as above, for the other direction)
+                    singular_v = vanishes_at_the_end(sv, suv, dom_size.x);
 
                     // At the low end of the domain (the u domain), Sv would be
                     // increasing, at the top it's decreasing.
