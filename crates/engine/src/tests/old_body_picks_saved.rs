@@ -83,9 +83,57 @@ fn a_pick_made_now_takes_its_own_body_and_so_does_a_saved_step_picked_again() {
     run(&mut s, "timeline.edit", json!({"feature": "F", "set": {"distance": 0.6}}));
     let got = size(&mut s, "Off");
     assert!(rel(got, OF_D) < 1e-6, "another distance: {got}");
+    // Sent again whole, as its window does: the same pick keeps `D`, one 1 mm beside it takes `T`.
+    let beside = json!([[-222.91516713340562, 313.0845925698364, 39.2708625293826]]);
+    for (faces, area) in [(&pick, OF_D), (&beside, OF_T)] {
+        let params = json!({"faces": faces, "distance": 0.7, "body_name": "Off"});
+        run(&mut s, "timeline.redefine", json!({"feature": "F", "command": "surface.offset", "params": params}));
+        let got = size(&mut s, "Off");
+        assert!(rel(got, area) < 1e-6, "sent again, {faces}: {got}");
+    }
+    let mut s = opened(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file));
     run(&mut s, "timeline.edit", json!({"feature": "F", "set": {"faces": pick}}));
     let got = size(&mut s, "Off");
     assert!(rel(got, OF_T) < 1e-6, "picked again: {got}");
+}
+
+/// A patch over the open top of `Part`, 20 x 10 mm, saved before with picks a rounding error above it:
+/// `Around`, 0.001 mm larger on every side, was taken. It stays so when only its
+/// continuity or the whole step with the same edges is sent, and goes to `Part` once its edges are picked again.
+#[test]
+fn a_saved_patch_keeps_its_body_until_its_edges_are_picked_again() {
+    let (of_part, of_around) = (20.0 * 10.0, 20.002 * 10.002);
+    let mut s = Session::default();
+    for (name, g) in [("Part", 0.0), ("Around", 0.001)] {
+        let block = json!({"corner": [-g, -g, -g], "length": 20.0 + 2.0 * g, "width": 10.0 + 2.0 * g, "height": 5.0 + 2.0 * g, "body_name": name, "operation": "new"});
+        run(&mut s, "solid.box", block);
+    }
+    let edges = json!([[10, 0, 5], [20, 5, 5], [10, 10, 5], [0, 5, 5]]);
+    run(&mut s, "surface.patch", json!({"edges": edges, "body": "Part", "body_name": "Lid", "name": "Close"}));
+    let mut doc = (*s.doc).clone();
+    let step = doc.features.iter_mut().find(|f| f.name == "Close").unwrap();
+    let solidcraft_doc::FeatureKind::Patch { edges: picks, body, .. } = &mut step.kind else { panic!("a Patch") };
+    *body = None;
+    for pick in picks.iter_mut() {
+        pick.0.z = 5.0 + 1e-9;
+    }
+    let above = json!(picks.iter().map(|p| [p.0.x, p.0.y, p.0.z]).collect::<Vec<_>>());
+    step.edge_names.clear();
+    step.exact_box_pick = true;
+    let old = Session::opened(doc, None);
+    let edits = [
+        ("only the continuity", "timeline.edit", json!({"feature": "Close", "set": {"continuity": "g0"}}), of_around),
+        ("sent again whole", "timeline.redefine", json!({"feature": "Close", "command": "surface.patch", "params": {"edges": above}}), of_around),
+        ("picked again", "timeline.edit", json!({"feature": "Close", "set": {"edges": above}}), of_part),
+    ];
+    for (what, command, params, area) in edits {
+        let mut s = Session::opened((*old.doc).clone(), None);
+        let got = size(&mut s, "Lid");
+        assert!((got - of_around).abs() < 1e-3, "as saved: {got}");
+        run(&mut s, command, params);
+        let got = size(&mut s, "Lid");
+        assert!((got - area).abs() < 1e-3, "{what}: {got}, not {area}");
+    }
 }
 
 /// Two bodies of two posts 10 mm wide each, `Around` 0.001 mm larger on every side, and an old Offset

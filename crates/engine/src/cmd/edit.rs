@@ -2959,6 +2959,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     } else if f.kind.edge_path().is_some() {
         nf.edge_names.clear();
     }
+    // Picked again, also at the same points: a saved feature takes the body picked now. An edit that
+    // sends no pick keeps it on its body.
+    nf.exact_box_pick = f.exact_box_pick && !FeatureKind::BODY_PICKS.iter().any(|field| sets_path(set, field)) && f.kind.finds_body_as(&nf.kind);
     // A patch's or a boundary surface's edges picked anew: their names now (#33103). An edit of
     // anything else leaves the names alone, the picks being where the edges were, not where they are.
     // Picks sent again at the same coordinates are named anew too, as a blend's are. A pick the
@@ -3005,7 +3008,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             Vec::new()
         } else {
             s.flush_deferred_edits();
-            solidcraft_doc::surface_edge_names(&s.doc, &s.model.state_before(id), nf.component, &nf.kind)
+            solidcraft_doc::surface_edge_names(&s.doc, &s.model.state_before(id), nf.component, &nf.kind, nf.exact_box_pick)
         };
         let names: Vec<String> = now_flat
             .iter()
@@ -3221,7 +3224,6 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             nf.sheet_walls = solidcraft_doc::sheet_walls(&s.doc, &before, &nf.kind, &nf.face_names, nf.component);
             nf.plain_face_names = false;
             nf.piece_face_names = false;
-            nf.exact_box_pick = false;
         }
     }
     // Hole edits refuse out-of-range drill tip angles (#9088), matching `solid.hole` while leaving
@@ -6892,7 +6894,14 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         slot.sheet_walls = new.sheet_walls;
         slot.plain_face_names = new.plain_face_names;
         slot.piece_face_names = new.piece_face_names;
-        slot.exact_box_pick = new.exact_box_pick;
+        // Every edit made this way sends the picks: the same ones keep a saved feature on its body.
+        slot.exact_box_pick = old.exact_box_pick && old.kind.finds_body_as(&slot.kind);
+        if slot.exact_box_pick {
+            let names = solidcraft_doc::surface_edge_names(&s.doc, &s.model.state_before(id), slot.component, &slot.kind, true);
+            if !names.is_empty() {
+                slot.edge_names = names;
+            }
+        }
         slot.param_names = param_names;
         if params.get("participants").is_some() || params.get("target_features").is_some() || targets_are_participants || all_touched {
             slot.participants = new.participants;
