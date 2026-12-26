@@ -715,6 +715,28 @@ impl ShortWalls {
     }
 }
 
+/// Not upstream (tangency-labs/solidcraft#33240): whether an inset takes out the corner patch of a
+/// boss's foot round whose tube passes its axis, its two foot cylinders mated across it. The caller
+/// that asks for it puts the part of the patch short of the axis back into the result; nobody else
+/// may ask, as the wall under a corner without it is thinner than asked.
+#[derive(Debug, Default)]
+pub struct FootCorners {
+    mitred: Cell<bool>,
+}
+
+impl FootCorners {
+    /// Whether such patches are taken out.
+    #[must_use]
+    pub fn mitred(&self) -> bool {
+        self.mitred.get()
+    }
+
+    /// Takes them out from here on, or not. What it was before.
+    pub fn set_mitred(&self, mitred: bool) -> bool {
+        self.mitred.replace(mitred)
+    }
+}
+
 /// Counts of the work done by the steps of a boolean, a blend or a tight box whose cost once
 /// grew with the square of the body's size, so a test can check how that work grows: the same
 /// on every machine, where a ratio of times is not (the SolidCraft fork's `SmWorkCounters`,
@@ -3104,6 +3126,9 @@ pub struct Kernel {
     /// Not upstream (tangency-labs/solidcraft#37233): how a shell takes a short wall that closes
     /// up beside a corner of the void.
     pub short_walls: ShortWalls,
+    /// Not upstream (tangency-labs/solidcraft#33240): how an inset takes the corner patches of a
+    /// boss's foot round whose tube passes its axis.
+    pub foot_corners: FootCorners,
     /// Not upstream (tangency-labs/solidcore#2489): while `Some`, each fillet session that
     /// finishes filleting appends the faces it made in its target, each with what made it
     /// ([`crate::blend::definition_check`]), for the check that every blend face is a
@@ -3324,6 +3349,7 @@ impl Kernel {
             // (building cache trees insets no face)
             inset_crossings: InsetCrossings::default(),
             short_walls: ShortWalls::default(),
+            foot_corners: FootCorners::default(),
             // (building cache trees makes no blend faces)
             blend_face_log: None,
             // (building cache trees rolls no round)
@@ -3470,6 +3496,7 @@ impl Kernel {
             work_counters: WorkCounters::default(),
             inset_crossings: InsetCrossings::default(),
             short_walls: ShortWalls::default(),
+            foot_corners: FootCorners::default(),
             blend_face_log: None,
             rolled_creases: Vec::new(),
             coons_tangency_log: RefCell::new(None),

@@ -53,7 +53,7 @@
 //! Deviations: none (no upstream counterpart). Any step that does not go through leaves the
 //! body to the executive unchanged; only a cancellation is passed on.
 
-mod corners;
+pub(super) mod corners;
 
 use super::consumed;
 use super::covered_recess::{edges_across, loop_count, outward_normal};
@@ -544,7 +544,7 @@ fn dimpled(k: &mut Kernel, mut o: Brep, holes: &[Hole], d: f64) -> Result<Option
 }
 
 /// A cancellation passed on; any other failure leaves the body to the executive.
-fn or_none<T>(r: Result<Option<T>>) -> Result<Option<T>> {
+pub(super) fn or_none<T>(r: Result<Option<T>>) -> Result<Option<T>> {
     match r {
         Err(e) if e.is_cancelled() => Err(e),
         Err(_) => Ok(None),
@@ -658,5 +658,6 @@ pub fn offset_with_pinched_rims(
     if corners.is_empty() {
         return Ok(Some(o));
     }
-    or_none(corners::cornered(k, &o, &corners, distance))
+    let arcs = corners::rim_arcs(&corners, distance);
+    or_none(corners::cornered(k, &o, &arcs, None))
 }
