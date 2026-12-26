@@ -10855,6 +10855,10 @@ pub struct Raised {
     pub open: Vec<solidcore_record::Region2>,
     /// The outlines of those that lean a little, each in the plane square to its axis.
     pub open_aside: Vec<(solidcore_record::Plane, solidcore_record::Region2)>,
+    /// Whether a hole in the face is in neither: a blend that covers it can't be opened over it.
+    pub unopened: bool,
+    /// The lids of the holes that something standing beside them covers in part.
+    pub covered: Vec<solidcore_record::Region2>,
     /// The outlines of `open`, each a little wider: what is cut with one has no side on the bore's
     /// own wall.
     pub open_wider: Vec<solidcore_record::Region2>,
@@ -10944,6 +10948,12 @@ pub fn raised_ordered(
                         };
                         (plane, solidcore_convert::record_region2(region))
                     })
+                    .collect(),
+                unopened: raised.unopened,
+                covered: raised
+                    .covered
+                    .iter()
+                    .map(solidcore_convert::record_region2)
                     .collect(),
                 open_wider: raised
                     .open_wider
