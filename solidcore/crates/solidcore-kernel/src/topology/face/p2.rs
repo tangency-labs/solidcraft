@@ -2985,15 +2985,7 @@ pub fn trim_curve_breaks(
 /// the `SmBSplineCurve` part of a curve of a B-spline-derived kind (a slicing copy),
 /// `None` for other kinds (the cast is null).
 fn bspline_slice(curve: &Curve) -> Option<Curve> {
-    let base = match curve.kind() {
-        CurveKind::BSpline(c) => c.clone(),
-        CurveKind::Line(c) => c.base.clone(),
-        CurveKind::Ellipse(c) => c.base().clone(),
-        CurveKind::Hyperbola(c) => c.base().clone(),
-        CurveKind::Parabola(c) => c.base().clone(),
-        _ => return None,
-    };
-    Some(Curve::from(base))
+    curve.b_spline_base().cloned().map(Curve::from)
 }
 
 /// A trimmed slicing copy ([`bspline_slice`]) of `curve`; the trim's error after the

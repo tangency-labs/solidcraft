@@ -55,7 +55,7 @@ use crate::blend::fillet_geom::p1::{FilStatus, FilletBrep, FilletGeomId, FilletS
 use crate::blend::fillet_geom::p4::set_edge_curve;
 use crate::blend::fillet_solver::p1::{FilletSolver, FilletSurfaceGeneratorType};
 use crate::blend::fillet_solver::p5::{edge_bounds_material_linked, is_concave_edge};
-use crate::curve::curve::{Curve, CurveKind};
+use crate::curve::curve::Curve;
 use crate::error::blend::{
     BlendFailure, CornerInput, CornerStep, FilletSetUp, MixedStep, SolverFailure,
 };
@@ -617,19 +617,6 @@ fn max(a: f64, b: f64) -> f64 {
     }
 }
 
-/// `SM_CAST_PTR(SmBSplineCurve, ..)`: the B-spline of the kinds derived from
-/// `SmBSplineCurve`.
-fn bspline_curve(curve: &Curve) -> Option<&BSplineCurve> {
-    match curve.kind() {
-        CurveKind::BSpline(b) => Some(b),
-        CurveKind::Line(l) => Some(l.base()),
-        CurveKind::Ellipse(e) => Some(e.base()),
-        CurveKind::Hyperbola(h) => Some(h.base()),
-        CurveKind::Parabola(p) => Some(p.base()),
-        _ => None,
-    }
-}
-
 /// `SM_CAST_PTR(SmBSplineSurface, ..)`: the B-spline net of the kinds derived from
 /// `SmBSplineSurface`.
 fn bspline_surface(s: &Surface) -> Option<&BSplineSurface> {
@@ -782,7 +769,9 @@ fn rail_wall(
     rail_at: RailAt,
     at: EntityRef,
 ) -> Result<Surface> {
-    let b0 = bspline_curve(rail).ok_or_else(|| rail_not_bspline(op, rail_at, rail, at))?;
+    let b0 = rail
+        .b_spline_base()
+        .ok_or_else(|| rail_not_bspline(op, rail_at, rail, at))?;
     let b1 = b0
         .create_extended_curve_by_distance(
             0.25 * reach,
@@ -1267,7 +1256,7 @@ pub fn calc_mixed_edge_geom(
                 blend_edgeuse(&ring, ii),
             )
         })?;
-        let mut pc = algebra::from_bspline(bspline_curve(&uv1).ok_or_else(|| {
+        let mut pc = algebra::from_bspline(uv1.b_spline_base().ok_or_else(|| {
             not_bspline(
                 OP_EDGE,
                 MixedStep::TrimlineNotBSpline,
@@ -1348,7 +1337,7 @@ pub fn calc_mixed_edge_geom(
 
     // the rail pieces A-P (B1's), B-Q (B2's), the lines V-P, V-Q, and the arc X-V
     let (ap, bq) = {
-        let r0 = algebra::from_bspline(bspline_curve(&rails.on_wall[0]).ok_or_else(|| {
+        let r0 = algebra::from_bspline(rails.on_wall[0].b_spline_base().ok_or_else(|| {
             rail_not_bspline(
                 OP_EDGE,
                 rails.wall_at[0],
@@ -1356,7 +1345,7 @@ pub fn calc_mixed_edge_geom(
                 blend_edgeuse(&ring, 0),
             )
         })?)?;
-        let r1 = algebra::from_bspline(bspline_curve(&rails.on_wall[1]).ok_or_else(|| {
+        let r1 = algebra::from_bspline(rails.on_wall[1].b_spline_base().ok_or_else(|| {
             rail_not_bspline(
                 OP_EDGE,
                 rails.wall_at[1],

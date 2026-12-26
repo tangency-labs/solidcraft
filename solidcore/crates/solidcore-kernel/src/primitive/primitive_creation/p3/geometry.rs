@@ -43,14 +43,7 @@ const OP: &str = "primitive::primitive_creation::p3::prepare_curve_sweep";
 const PATH_VALUES: &str = "the path's evaluation succeeded without its point or first derivative, though it returns the point and each derivative asked for";
 
 pub(super) fn bspline(curve: &Curve) -> Option<BSplineCurve> {
-    match curve.kind() {
-        CurveKind::BSpline(c) => Some(c.clone()),
-        CurveKind::Line(c) => Some(c.base().clone()),
-        CurveKind::Ellipse(c) => Some(c.base().clone()),
-        CurveKind::Parabola(c) => Some(c.base().clone()),
-        CurveKind::Hyperbola(c) => Some(c.base().clone()),
-        _ => None,
-    }
+    curve.b_spline_base().cloned()
 }
 
 /// The curve as `(SmBSplineCurve*)curve` reaches it: its B-spline with the NURB that

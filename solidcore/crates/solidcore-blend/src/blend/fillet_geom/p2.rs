@@ -1306,20 +1306,7 @@ fn with_lazy_nurb(s: &Surface) -> Cow<'_, Surface> {
     Cow::Borrowed(s)
 }
 
-/// The `SmBSplineCurve` (base) of a curve kind derived from it (`SmLine`,
-/// `SmEllipse`/`SmCircle`, `SmHyperbola`, `SmParabola`), `None` for the others.
-const fn b_spline_base(c: &Curve) -> Option<&BSplineCurve> {
-    match c.kind() {
-        CurveKind::BSpline(b) => Some(b),
-        CurveKind::Line(l) => Some(l.base()),
-        CurveKind::Ellipse(e) => Some(e.base()),
-        CurveKind::Hyperbola(h) => Some(h.base()),
-        CurveKind::Parabola(p) => Some(p.base()),
-        _ => None,
-    }
-}
-
-/// [`b_spline_base`], mutably: the receiver of a non-virtual `SmBSplineCurve` method.
+/// [`Curve::b_spline_base`], mutably: the receiver of a non-virtual `SmBSplineCurve` method.
 fn b_spline_base_mut(c: &mut Curve) -> Option<&mut BSplineCurve> {
     match c.kind_mut() {
         CurveKind::BSpline(b) => Some(b),
@@ -1964,7 +1951,7 @@ fn through_closure(k: &Kernel, curve: &Curve, ivl: &Extent1d, from: f64, to: f64
         let mut span = Extent1d::from_min_max(min, max);
         part.trim(k, &mut span, TrimMode::Notify)?;
         // (a trimmed piece keeps the candidate's kind, a B-spline curve's: a defect otherwise)
-        b_spline_base(&part).cloned().ok_or_else(|| {
+        part.b_spline_base().cloned().ok_or_else(|| {
             SolidError::blend(
                 OP_SRF_SRF,
                 BlendFailure::IntersectionCurveNotBSpline {
@@ -2522,7 +2509,7 @@ fn joined_across_seam(
         return Ok(None);
     }
     let [first, second] = pieces;
-    let (Some(first), Some(second)) = (b_spline_base(first), b_spline_base(second)) else {
+    let (Some(first), Some(second)) = (first.b_spline_base(), second.b_spline_base()) else {
         return Ok(None);
     };
     let mut pieces = [first.clone(), second.clone()];
@@ -6645,7 +6632,7 @@ impl FilletBrep {
                 // p3DCurve is an SmBSplineCurve* (its virtuals dispatch on the curve)
                 let c3 = curve_3d
                     .as_ref()
-                    .filter(|c| b_spline_base(c).is_some())
+                    .filter(|c| c.b_spline_base().is_some())
                     .ok_or_else(|| broken_link(OP, LIFT_NOT_BSPLINE))?;
                 // Test and see if this edge intersects with the original corner
                 if the_corner.test_rail_rail_interpolation_curve(k, target, c3)? {

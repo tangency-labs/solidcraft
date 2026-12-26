@@ -1275,15 +1275,7 @@ impl FilletGeom {
     /// Virtual operations must use [`Self::center_line_geometry`] to retain analytic state.
     #[must_use]
     pub fn center_line_curve(&self) -> Option<&BSplineCurve> {
-        use crate::curve::curve::CurveKind;
-        match self.center_line_curve.as_ref()?.kind() {
-            CurveKind::BSpline(curve) => Some(curve),
-            CurveKind::Line(curve) => Some(curve.base()),
-            CurveKind::Ellipse(curve) => Some(curve.base()),
-            CurveKind::Hyperbola(curve) => Some(curve.base()),
-            CurveKind::Parabola(curve) => Some(curve.base()),
-            _ => None,
-        }
+        self.center_line_curve.as_ref()?.b_spline_base()
     }
 
     /// `GetCenterLineCurve`: the actual object, including its analytic derived type.

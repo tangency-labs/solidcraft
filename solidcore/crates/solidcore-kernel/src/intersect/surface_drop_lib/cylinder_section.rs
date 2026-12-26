@@ -50,7 +50,7 @@
 //! drop traces as upstream. No recursion: the pieces wait on an explicit list, bounded
 //! by the halvings.
 
-use crate::curve::curve::{Curve, CurveKind};
+use crate::curve::curve::Curve;
 use crate::error::{ignored, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
@@ -523,15 +523,7 @@ impl Section {
 
 /// The NURB of a curve of a B-spline kind.
 fn curve_nurb(curve: &Curve) -> Option<&NurbCurve> {
-    let base = match curve.kind() {
-        CurveKind::BSpline(c) => c,
-        CurveKind::Line(c) => c.base(),
-        CurveKind::Ellipse(c) => c.base(),
-        CurveKind::Parabola(c) => c.base(),
-        CurveKind::Hyperbola(c) => c.base(),
-        _ => return None,
-    };
-    base.gw_nurb()
+    curve.b_spline_base()?.gw_nurb()
 }
 
 /// A piece of the UV curve: its parameter range, the circle segment it lies on and its

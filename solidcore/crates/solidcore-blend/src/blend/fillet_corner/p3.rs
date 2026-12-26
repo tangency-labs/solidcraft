@@ -597,19 +597,6 @@ pub(crate) fn move_vertexuse(
     Ok(())
 }
 
-/// The `SmBSplineCurve` part of a curve (`SM_CAST_PTR(SmBSplineCurve, ...)`: the
-/// analytic curves derive from it upstream).
-fn bspline_part(curve: &Curve) -> Option<BSplineCurve> {
-    match curve.kind() {
-        CurveKind::BSpline(c) => Some(c.clone()),
-        CurveKind::Line(c) => Some(c.base.clone()),
-        CurveKind::Ellipse(c) => Some(c.base().clone()),
-        CurveKind::Hyperbola(c) => Some(c.base().clone()),
-        CurveKind::Parabola(c) => Some(c.base().clone()),
-        _ => None,
-    }
-}
-
 /// The primary edge use of a pseudo-B-rep edge (`GetPrimaryEdgeuse`), required: a fillet
 /// edge without one is invalid input ([`FilletSetUp::PrimaryEdgeUse`] at the edge,
 /// `SM_ERR_NULL_POINTER`), as a caller can give the corner steps such an edge
@@ -1921,7 +1908,8 @@ impl FilletCorner {
                         let mate_eu = mate_eu.ok_or_else(|| no_mate(OP_PATCH, prim_eu))?;
                         ps_curve = eu1::uv_trim_curve(env.pseudo.brep(), mate_eu)?
                             .0
-                            .and_then(bspline_part);
+                            .and_then(Curve::b_spline_base)
+                            .cloned();
                         base_surface.clone_from(&env.target.face(orig_face)?.surface);
                         face_sides |= u32::try_from(ii)
                             .ok()
@@ -1932,7 +1920,8 @@ impl FilletCorner {
                         // use primaryEdgeuse to get (neighborFace,UVTrimCurve) pair
                         ps_curve = eu1::uv_trim_curve(env.pseudo.brep(), prim_eu)?
                             .0
-                            .and_then(bspline_part);
+                            .and_then(Curve::b_spline_base)
+                            .cloned();
                         let g = env
                             .pseudo
                             .fillet_edgeuse(prim_eu)?
@@ -2014,7 +2003,8 @@ impl FilletCorner {
                     )
                 })?;
                 curves_3d.push(
-                    bspline_part(c)
+                    c.b_spline_base()
+                        .cloned()
                         .ok_or_else(|| invalid(OP_PATCH, "boundary curve is not a B-spline"))?,
                 );
             }
@@ -3015,7 +3005,7 @@ pub(crate) fn join_with_gap(
     }
 }
 
-/// The `SmBSplineCurve` part of a curve, mutable (mirrors [`bspline_part`]).
+/// The `SmBSplineCurve` part of a curve, mutable (mirrors [`Curve::b_spline_base`]).
 fn bspline_part_mut(kind: &mut CurveKind) -> Option<&mut BSplineCurve> {
     match kind {
         CurveKind::BSpline(c) => Some(c),

@@ -384,18 +384,6 @@ fn regular(p: &[[Vec3; 3]; 3]) -> bool {
     su.min(sv) > EFF_ZERO_SQRT * su.max(sv)
 }
 
-/// The B-spline part of a curve of a kind derived from `SmBSplineCurve`.
-fn b_spline_part(curve: &Curve) -> Option<&BSplineCurve> {
-    match curve.kind() {
-        CurveKind::BSpline(b) => Some(b),
-        CurveKind::Line(l) => Some(l.base()),
-        CurveKind::Ellipse(e) => Some(e.base()),
-        CurveKind::Hyperbola(h) => Some(h.base()),
-        CurveKind::Parabola(p) => Some(p.base()),
-        _ => None,
-    }
-}
-
 /// The 3D side curves of the natural UV trim loop of `surface` over `domain`
 /// (`CreateNaturalUVTrimCurves(ctx, domain, SM_SP_V, FALSE, ..)`); the status is
 /// not checked upstream.
@@ -1598,7 +1586,7 @@ impl Surface {
         opt_ds_def: Option<&DerivSurfDefinition<'_>>,
     ) -> Result<Self> {
         // check assumptions - curves currently must be BSplineCurves
-        let (Some(rail1), Some(rail2)) = (b_spline_part(curve1), b_spline_part(curve2)) else {
+        let (Some(rail1), Some(rail2)) = (curve1.b_spline_base(), curve2.b_spline_base()) else {
             return Err(SolidError::invalid_input(
                 OP_BLEND,
                 "input curves must currently be SmBSplineCurves",
@@ -3032,7 +3020,7 @@ impl Surface {
         }
 
         // Special case Line/Surface intersections
-        if b_spline_part(curve).is_some() {
+        if curve.b_spline_base().is_some() {
             // Note: cannot use IsLinear() here: for GlobalLineIntersect(), we also
             // require constant speed. Use IsLine(). [B196] Tolerance: whatever we use
             // here can result in errors of that magnitude, so use a very tight one.
@@ -3251,7 +3239,7 @@ impl Surface {
             )?;
             Ok(gap_sols)
         };
-        let nurb = b_spline_part(curve).and_then(BSplineCurve::gw_nurb);
+        let nurb = curve.b_spline_base().and_then(BSplineCurve::gw_nurb);
         let mut added = false;
         for gap in &gaps {
             let gap_sols = solve_over(gap)?;
@@ -3503,7 +3491,7 @@ impl Surface {
         let SurfaceKind::Plane(plane) = self.kind() else {
             return Ok(None);
         };
-        let Some(nurb) = b_spline_part(curve).and_then(BSplineCurve::gw_nurb) else {
+        let Some(nurb) = curve.b_spline_base().and_then(BSplineCurve::gw_nurb) else {
             return Ok(None);
         };
         let (p, cpts, knots) = (nurb.degree(), nurb.cpts(), nurb.knots());

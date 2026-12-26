@@ -226,14 +226,7 @@ impl TrimPart {
 
 /// The NURBS form of a UV trim curve, where it has one.
 fn trim_nurb(c: &Curve) -> Option<&crate::nurbs::crv_basic::Curve> {
-    match c.kind() {
-        CurveKind::BSpline(x) => x.gw_nurb(),
-        CurveKind::Ellipse(x) => x.base().gw_nurb(),
-        CurveKind::Hyperbola(x) => x.base().gw_nurb(),
-        CurveKind::Parabola(x) => x.base().gw_nurb(),
-        CurveKind::Line(x) => x.base().gw_nurb(),
-        _ => None,
-    }
+    c.b_spline_base()?.gw_nurb()
 }
 
 /// The homogeneous control points of each Bézier segment of a UV trim curve's NURBS form; `None`

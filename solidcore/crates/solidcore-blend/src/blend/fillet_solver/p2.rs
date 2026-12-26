@@ -554,26 +554,12 @@ pub(crate) fn store_parts(
     }
     if let Some(center_line) = center_line {
         // The native base pointer retains the actual derived curve object.
-        if bspline_part(&center_line).is_none() {
+        if center_line.b_spline_base().is_none() {
             return Err(fail(SolverFailure::CenterLineNotBSpline { fillet_geom: g }));
         }
         pseudo.geom_mut(g)?.center_line_curve = Some(center_line);
     }
     Ok(())
-}
-
-/// The `SmBSplineCurve` part of a curve (`SM_CAST_PTR(SmBSplineCurve, ..)`: the analytic
-/// curves derive from it upstream).
-fn bspline_part(curve: &Curve) -> Option<&BSplineCurve> {
-    use crate::curve::curve::CurveKind;
-    match curve.kind() {
-        CurveKind::BSpline(c) => Some(c),
-        CurveKind::Line(c) => Some(c.base()),
-        CurveKind::Ellipse(c) => Some(c.base()),
-        CurveKind::Hyperbola(c) => Some(c.base()),
-        CurveKind::Parabola(c) => Some(c.base()),
-        _ => None,
-    }
 }
 
 /// `GetOrCreateUVTrimCurve` hands back an `SmBSplineCurve*`: only the kinds deriving

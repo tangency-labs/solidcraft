@@ -183,14 +183,7 @@ const ANALYTIC_TOL_SCALE: f64 = 100.0;
 
 /// The `SmBSplineCurve` base object of a generator.
 pub(crate) fn gen_base(c: &Curve) -> Result<&BSplineCurve> {
-    match c.kind() {
-        CurveKind::BSpline(b) => Ok(b),
-        CurveKind::Ellipse(e) => Ok(e.base()),
-        CurveKind::Line(l) => Ok(l.base()),
-        CurveKind::Hyperbola(h) => Ok(h.base()),
-        CurveKind::Parabola(p) => Ok(p.base()),
-        _ => Err(not_b_spline()),
-    }
+    c.b_spline_base().ok_or_else(not_b_spline)
 }
 
 /// The `SmBSplineCurve` base object of a generator, mutably (`None` for a kind not

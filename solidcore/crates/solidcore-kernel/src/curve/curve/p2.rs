@@ -1654,15 +1654,8 @@ impl Curve {
         let Some(work) = k.context.proof_work() else {
             return Ok(());
         };
-        let base = match &self.kind {
-            CurveKind::BSpline(c) => Some(c),
-            CurveKind::Ellipse(c) => Some(c.base()),
-            CurveKind::Hyperbola(c) => Some(c.base()),
-            CurveKind::Parabola(c) => Some(c.base()),
-            CurveKind::Line(c) => Some(c.base()),
-            _ => None,
-        };
-        let cost = base
+        let cost = self
+            .b_spline_base()
             .and_then(|c| c.gw_nurb())
             .and_then(|c| u64::try_from(c.knots().len()).ok())
             .and_then(|n| n.checked_mul(2)?.checked_add(8))

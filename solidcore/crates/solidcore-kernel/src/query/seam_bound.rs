@@ -100,7 +100,6 @@ use crate::blend::fillet_section::certificate::{curve_derivs_over, NurbsCurve};
 use crate::blend::fillet_section::interval::{round_down, round_up, Ivl};
 use crate::blend::fillet_section::series::V3;
 use crate::blend::fillet_section::station::Partials;
-use crate::curve::curve::p2::{Curve as SmCurve, CurveKind};
 use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::kernel::Kernel;
@@ -1401,19 +1400,6 @@ pub fn seam_angle_within(
     Ok(true)
 }
 
-/// The B-spline a curve is (a line's, a conic's base), `None` for any other kind.
-#[must_use]
-pub fn curve_b_spline(c: &SmCurve) -> Option<&BSplineCurve> {
-    match c.kind() {
-        CurveKind::BSpline(b) => Some(b),
-        CurveKind::Line(l) => Some(&l.base),
-        CurveKind::Ellipse(e) => Some(e.base()),
-        CurveKind::Hyperbola(h) => Some(h.base()),
-        CurveKind::Parabola(p) => Some(p.base()),
-        _ => None,
-    }
-}
-
 /// [`seam_angle_enclosure`] of edge `e` of `b` between its two faces' surfaces, along the
 /// edge's curve over its interval.
 ///
@@ -1447,7 +1433,7 @@ pub fn edge_seam_angle_enclosure(
         .curve
         .as_ref()
         .ok_or_else(|| SolidError::invalid_input(OP, "edge without a curve"))?;
-    let Some(bs) = curve_b_spline(curve) else {
+    let Some(bs) = curve.b_spline_base() else {
         return Ok(None);
     };
     seam_angle_enclosure(k, bs, edge.interval, [surface(fa)?, surface(fb)?], below)

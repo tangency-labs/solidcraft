@@ -312,14 +312,10 @@ impl CacheFace<EntityRef> for BrepCacheFace<'_> {
             return Err(cache_face_entity("not an edge use"));
         };
         // SM_CAST_PTR(SmBSplineCurve, ..): the analytic curves derive from it upstream
-        Ok(match eu1::uv_trim_curve(self.b, eu)?.0.map(Curve::kind) {
-            Some(CurveKind::BSpline(c)) => Some(c.clone_exact()),
-            Some(CurveKind::Line(c)) => Some(c.base.clone_exact()),
-            Some(CurveKind::Ellipse(c)) => Some(c.base().clone_exact()),
-            Some(CurveKind::Hyperbola(c)) => Some(c.base().clone_exact()),
-            Some(CurveKind::Parabola(c)) => Some(c.base().clone_exact()),
-            _ => None,
-        })
+        Ok(eu1::uv_trim_curve(self.b, eu)?
+            .0
+            .and_then(Curve::b_spline_base)
+            .map(BSplineCurve::clone_exact))
     }
 
     fn edgeuse_uv_trim_memo(

@@ -2738,7 +2738,7 @@ fn merge_brep_in(
                 Some(c) => {
                     let new_curve = c.copy(k)?;
                     // m_pUVTrimCurve = SM_CAST_PTR(SmBSplineCurve, pNewCurve); NER(..)
-                    if curve_bspline_base(&new_curve).is_none() {
+                    if new_curve.b_spline_base().is_none() {
                         return Err(SolidError::topology(
                             OP,
                             TopologyFailure::CurveNotBSpline {
@@ -6745,7 +6745,7 @@ fn turn_to_nurbs_in(
         // LiftCurve is pCurve is an SmCrvOnSurf (status ignored)
         if let CurveKind::CrvOnSurf(cos) = curve.kind() {
             // (`*SM_CAST_PTR(SmBSplineCurve, GetUVCurve())`: dereferenced unchecked)
-            if curve_bspline_base(cos.uv_curve()).is_none() {
+            if cos.uv_curve().b_spline_base().is_none() {
                 return Err(null_deref("curve on surface without a B-spline UV curve"));
             }
             // (`pCrvOnSurf->GetBaseSurface()`: the curve's own surface, not a copy)
@@ -6829,18 +6829,6 @@ fn turn_to_nurbs_in(
         b.set_geometry_owner_key(EntityRef::Edge(e), Some(edge_ref));
     }
     Ok(())
-}
-
-/// The `SmBSplineCurve` part of a curve that is a kind of it (`SmLine`, the conics).
-fn curve_bspline_base(c: &Curve) -> Option<&BSplineCurve> {
-    match c.kind() {
-        CurveKind::BSpline(x) => Some(x),
-        CurveKind::Line(x) => Some(x.base()),
-        CurveKind::Ellipse(x) => Some(x.base()),
-        CurveKind::Parabola(x) => Some(x.base()),
-        CurveKind::Hyperbola(x) => Some(x.base()),
-        _ => None,
-    }
 }
 
 // ---- OrientTrimmedSurfaces ----------------------------------------------------------------------

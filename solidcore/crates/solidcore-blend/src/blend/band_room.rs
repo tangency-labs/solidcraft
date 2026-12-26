@@ -39,7 +39,6 @@ use crate::blend::round_room::{refused, RoundRefusal};
 use crate::curve::curve::{Curve, CurveKind};
 use crate::geom::certified::{unit, unit_error, unit_error_of, Bounded, Verdict};
 use crate::math::{Point3, Vec3};
-use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::math::{gamma, NOW, NOZ};
 use crate::surface::implicit::{lies_on, Implicit};
 use crate::surface::surface::SurfaceKind;
@@ -136,19 +135,6 @@ fn max_abs(p: Point3) -> f64 {
     p.x.abs().max(p.y.abs()).max(p.z.abs())
 }
 
-/// The B-spline form of a curve kind built on one (a line, a conic, a B-spline), `None` for
-/// the others.
-fn b_spline_of(c: &Curve) -> Option<&BSplineCurve> {
-    match c.kind() {
-        CurveKind::BSpline(c) => Some(c),
-        CurveKind::Line(c) => Some(c.base()),
-        CurveKind::Ellipse(c) => Some(c.base()),
-        CurveKind::Hyperbola(c) => Some(&c.base),
-        CurveKind::Parabola(c) => Some(c.base()),
-        _ => None,
-    }
-}
-
 /// Whether the edge `x` of `b` is straight: a line, or a curve whose control points all lie
 /// on the line through its vertices within the rounding of measuring it (as
 /// [`crate::surface::implicit::lies_on`] judges a support), so that it is the segment between
@@ -160,7 +146,7 @@ fn straight(b: &Brep, x: EdgeId) -> Result<bool> {
     if matches!(curve.kind(), CurveKind::Line(_)) {
         return Ok(true);
     }
-    let Some(base) = b_spline_of(curve) else {
+    let Some(base) = curve.b_spline_base() else {
         return Ok(false);
     };
     let (Some(va), Some(vb)) = edge::start_end_vertices(b, x)? else {
@@ -421,7 +407,7 @@ impl EdgeBand {
             } else {
                 // An edge with no hull to bound it by proves no room here, but the edges after
                 // it still bound the room from above (#35677).
-                let Some(base) = edge.curve.as_ref().and_then(b_spline_of) else {
+                let Some(base) = edge.curve.as_ref().and_then(Curve::b_spline_base) else {
                     // no control points to bound it by
                     lower = 0.0;
                     continue;

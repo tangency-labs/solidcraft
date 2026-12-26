@@ -29,8 +29,7 @@ use crate::blend::fillet_section::certificate::{
 use crate::blend::fillet_section::interval::{round_up, Ivl};
 use crate::blend::fillet_section::series::V3;
 use crate::blend::fillet_section::station::{as_b_spline, Nurbs};
-use crate::curve::curve::{Curve, CurveKind};
-use crate::nurbs::b_spline_curve::BSplineCurve;
+use crate::curve::curve::Curve;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::brep::evaluate_surface_normal;
 use crate::query::edge_turn::turn_at;
@@ -357,27 +356,6 @@ pub struct WedgeBound {
 /// still proved, only less tight.
 pub const MAX_WEDGE_PIECES: usize = 1 << 12;
 
-/// The B-spline a trim curve is (a line, a conic and the like are B-splines with a kind);
-/// `None` for one that is not.
-fn trim_b_spline(c: &Curve) -> Option<&BSplineCurve> {
-    match c.kind() {
-        CurveKind::BSpline(b) => Some(b),
-        CurveKind::Line(l) => Some(l.base()),
-        CurveKind::Ellipse(e) => Some(e.base()),
-        CurveKind::Hyperbola(h) => Some(h.base()),
-        CurveKind::Parabola(p) => Some(p.base()),
-        CurveKind::Hermite(_)
-        | CurveKind::Projected(_)
-        | CurveKind::Iso(_)
-        | CurveKind::Offset(_)
-        | CurveKind::Conic(_)
-        | CurveKind::CrvInVolume(_)
-        | CurveKind::CrvOnSurf(_)
-        | CurveKind::TangentField(_)
-        | CurveKind::Composite(_) => None,
-    }
-}
-
 /// A piece `[a, z]` of an edge's parameter with the upper end `hi` of its normals' cosine,
 /// ordered by `hi` (then by `a`) so the piece to halve next is the greatest.
 #[derive(Debug, Clone, Copy)]
@@ -488,7 +466,7 @@ fn side(k: &Kernel, b: &mut Brep, u: EdgeuseId, t: f64) -> Result<Side> {
     let (face, outward_n) = outward(k, b, u, t)?;
     let trim = eu1::uv_trim_curve(b, u)?
         .0
-        .and_then(trim_b_spline)
+        .and_then(Curve::b_spline_base)
         .ok_or_else(|| invalid("an edge use's trim curve is no B-spline"))?;
     let trim = NurbsCurve::of(trim)?;
     let rec = b.face(face)?;
@@ -622,7 +600,7 @@ pub fn widest_wedge_at_points(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<f64
     let (t0, t1) = (t0.min(t1), t0.max(t1));
     let mut breaks = vec![t0, t1];
     for u in [u0, u1] {
-        let trim = eu1::uv_trim_curve(b, u)?.0.and_then(trim_b_spline);
+        let trim = eu1::uv_trim_curve(b, u)?.0.and_then(Curve::b_spline_base);
         if let Some(net) = trim.and_then(|c| c.nurb.as_ref()) {
             breaks.extend(net.knots().iter().copied().filter(|&t| t0 < t && t < t1));
         }

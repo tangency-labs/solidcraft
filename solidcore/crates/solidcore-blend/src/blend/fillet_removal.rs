@@ -1238,7 +1238,7 @@ impl FilletRemoval {
         let runs_on = match side_edge {
             Some(side) if !reached => {
                 let c = edge_curve(b, side)?;
-                bspline_part(c).is_some()
+                c.b_spline_base().is_some()
                     && (matches!(c.kind(), CurveKind::Ellipse(e) if !self.exact_only || e.is_circle())
                         || c.is_linear(k, tol, false)?.linear)
             }
@@ -1274,7 +1274,7 @@ impl FilletRemoval {
         if !(self.exact_only || (stat_ok && success && crv_dist <= tol)) {
             if let Some(side) = side_edge {
                 let side_curve = edge_curve(b, side)?.clone();
-                if bspline_part(&side_curve).is_some()
+                if side_curve.b_spline_base().is_some()
                     && crate::curve::ellipse::Ellipse::is_nurb_curve_circle(k, &side_curve, None)?
                         .is_some()
                 {
@@ -1829,7 +1829,7 @@ impl FilletRemoval {
         };
         let r = (|| -> Result<Extent1d> {
             // pCurve will have to be a SmBSplineCurve, for JoinWith().
-            if bspline_part(&curve).is_none() {
+            if curve.b_spline_base().is_none() {
                 return Err(curve_without_net(Some(side_edge), &curve));
             }
             let mut curve_domain = curve.natural_interval();
@@ -2221,7 +2221,7 @@ fn max3(a: f64, b: f64, c: f64) -> f64 {
     }
 }
 
-/// [`bspline_part`] for a call on it: upstream calls `CreateExtendedCurve` on the curve
+/// [`Curve::b_spline_base`] for a call on it: upstream calls `CreateExtendedCurve` on the curve
 /// object itself, whose `GetOrCreateGwNurbPointer` runs a line's own `MakeNurb`, so a
 /// line's part comes with its NURB ([`crate::curve::line::Line::base_with_nurb`]), where
 /// a two-point line has none yet.
@@ -2231,19 +2231,7 @@ fn bspline_part_with_nurb(
     if let CurveKind::Line(l) = c.kind() {
         return Ok(Some(l.base_with_nurb()?));
     }
-    Ok(bspline_part(c).map(std::borrow::Cow::Borrowed))
-}
-
-/// The `SmBSplineCurve` part of a curve (`SM_CAST_PTR(SmBSplineCurve, ..)`).
-fn bspline_part(c: &Curve) -> Option<&crate::nurbs::b_spline_curve::BSplineCurve> {
-    match c.kind() {
-        CurveKind::BSpline(c) => Some(c),
-        CurveKind::Line(c) => Some(&c.base),
-        CurveKind::Ellipse(c) => Some(c.base()),
-        CurveKind::Hyperbola(c) => Some(c.base()),
-        CurveKind::Parabola(c) => Some(c.base()),
-        _ => None,
-    }
+    Ok(c.b_spline_base().map(std::borrow::Cow::Borrowed))
 }
 
 /// The first derivative of `pCurve->Evaluate(t, 1, bFromLeft, aPV)` (non-zero tangents,
@@ -3057,7 +3045,7 @@ mod tests {
         assert!(line.base().gw_nurb().is_none());
         let c = Curve::from(line);
         let bare =
-            bspline_part(&c)
+            c.b_spline_base()
                 .unwrap()
                 .create_extended_curve(2.0, ContinuityType::CInfinity, true);
         assert!(!matches!(bare, Ok(Some(_))), "{bare:?}");

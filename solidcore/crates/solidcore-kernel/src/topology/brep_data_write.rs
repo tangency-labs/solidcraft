@@ -507,28 +507,7 @@ impl VertexData {
     }
 }
 
-/// `SM_CAST_PTR(SmBSplineCurve, pCrv)`: the B-spline part of the kinds derived from
-/// `SmBSplineCurve`, `None` for the others.
-const fn bspline_curve_part(c: &Curve) -> Option<&BSplineCurve> {
-    match c.kind() {
-        CurveKind::BSpline(b) => Some(b),
-        CurveKind::Line(l) => Some(l.base()),
-        CurveKind::Ellipse(e) => Some(e.base()),
-        CurveKind::Hyperbola(h) => Some(h.base()),
-        CurveKind::Parabola(p) => Some(p.base()),
-        CurveKind::Hermite(_)
-        | CurveKind::Projected(_)
-        | CurveKind::Iso(_)
-        | CurveKind::Offset(_)
-        | CurveKind::Conic(_)
-        | CurveKind::CrvInVolume(_)
-        | CurveKind::CrvOnSurf(_)
-        | CurveKind::TangentField(_)
-        | CurveKind::Composite(_) => None,
-    }
-}
-
-/// [`bspline_curve_part`], mutable.
+/// [`Curve::b_spline_base`], mutable.
 fn bspline_curve_part_mut(c: &mut Curve) -> Option<&mut BSplineCurve> {
     match c.kind_mut() {
         CurveKind::BSpline(b) => Some(b),
@@ -603,7 +582,7 @@ pub fn write_curve_to_db(
         if let CurveKind::Line(l) = curve.kind() {
             l.base_with_nurb()?.write_to_db(db, version)?;
         } else {
-            let b = bspline_curve_part(curve).ok_or_else(|| {
+            let b = curve.b_spline_base().ok_or_else(|| {
                 SolidError::topology(OP_CURVE, TopologyFailure::CurveNotBSpline { entity: None })
             })?;
             b.write_to_db(db, version)?;
