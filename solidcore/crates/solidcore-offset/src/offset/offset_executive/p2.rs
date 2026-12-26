@@ -6212,7 +6212,9 @@ pub fn shell_brep_simple_reporting(
 }
 
 /// [`shell_brep_simple_reporting`]'s inward shell, and where its walls did not close, the one with
-/// the regions of its inset taken in the other two ways.
+/// the regions of its inset taken in the other two ways: those turned inside out kept as cavity,
+/// then the walls apart traced. Neither starts another second try, and both share one limit of
+/// work.
 fn shell_tracing_regions(
     kernel: &mut Kernel,
     original: &Brep,
@@ -6260,8 +6262,9 @@ fn shell_tracing_regions(
 }
 
 /// The most checks of the kernel the tries with the regions of an inset taken another way may
-/// take, both together ([`super::second_try`]).
-const REGION_TRIES_POLLS: u64 = u64::MAX;
+/// take, both together ([`super::second_try`]). Of 172 blocks with slots that one of them made, all
+/// but one took fewer than 360,000. Blocks that stay refused can take 3 million, 10 s.
+const REGION_TRIES_POLLS: u64 = 500_000;
 
 /// Whether a shell was refused because the walls its inset was made with did not close: the merge
 /// failed over them, or the body it built is not sound. A refusal that names a face or a wall

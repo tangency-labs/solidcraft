@@ -693,6 +693,12 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   right and none of the points above, nor of those just under its openings, is solid in it
   (`cavity::solid_in_shell`): one face can open into two pockets, of which one is lost
   (`a_block_whose_open_bottom_has_two_pockets_keeps_both_or_is_refused`).
+- **Walls that stay apart.** Where a slot's corner goes through the side of another slot, the walls
+  round it can stop short of each other. A shell refused after that is made once more with them
+  traced (`Kernel::walls_apart`), and measured in the same way (solidcraft#37404). This try and the
+  one with the regions kept come only where the merge failed or the body was not sound. They start
+  no other second try, and share one limit of work (`second_try::within_its_work`), counted in the
+  kernel's checks for a cancellation: a shell that needs more stays refused.
 - **The loop gaps** (`offset_executive/step_gaps.rs`, `close_loop_gaps`): where an input vertex's
   faces' offsets do not meet in one point, a face's loop has a gap between its two edges at the
   vertex. Where the gap's end lies on the other edge, that edge is trimmed to it and the vertex
