@@ -15,17 +15,21 @@
 //!   drawing's content fields (`characteristic`, `zone`, `datums`; `letters`) with the same types
 //!   and rules ([`solidcraft_geom::gdt`]); only the host differs: what they control is a model face
 //!   or edge by persistent name ([`ModelControls`]), and their place is on their plane.
+//! - **Surface textures are the texture records.** [`ModelTexture`] keeps a
+//!   [`solidcraft_geom::surface_texture::Indication`] as it is: its values are in the unit it names
+//!   (µm or µin), never the design's. It is on one face.
 //! - **Lost references are kept.** A face or edge that is gone marks its annotation lost
 //!   ([`Status::Lost`]); nothing is deleted or moved to other geometry. The findings a drawing's GD&T
 //!   gives (a letter no datum has, a grammar the standard refuses, a repeated letter) are the same
 //!   here, per component ([`Attention`]).
 //!
-//! The rules, beside the records': ids are unique among planes, frames and datums; a plane's
+//! The rules, beside the records': ids are unique among planes, frames, datums and textures; a plane's
 //! component and name (1 to [`MAX_NAME_BYTES`] bytes, no control characters); references keep a
 //! drawing dimension's reference rules; places and offsets are finite and at most [`MAX_REAL`] each
 //! way; a leader's place along an edge is from 0 to 1; a datum's letters are one or two capitals
-//! without I, O and Q; a frame names at most three datums; at most [`MAX_PLANES`] planes, and at
-//! most [`MAX_PER_PLANE`] frames and as many datums on each.
+//! without I, O and Q; a frame names at most three datums; a texture is on a face, and keeps its own
+//! rules ([`solidcraft_geom::surface_texture::Indication::validate`]); at most [`MAX_PLANES`] planes,
+//! and at most [`MAX_PER_PLANE`] frames, as many datums and as many textures on each.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -33,6 +37,7 @@ use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::PlaneGeom;
 use solidcraft_geom::gdt::{self, Characteristic, DatumReference, Feature, Standard, Zone};
+use solidcraft_geom::surface_texture::Indication;
 use solidcraft_sketch::Sketch;
 
 use crate::drawing::dimension::{check_edge, check_face};
@@ -43,7 +48,7 @@ use crate::{DocError, Document, Model, PlaneRef, Result};
 
 /// The most annotation planes a design may have.
 pub const MAX_PLANES: usize = 1_000;
-/// The most frames, and the most datums, one plane may hold.
+/// The most frames, the most datums, and the most surface textures, one plane may hold.
 pub const MAX_PER_PLANE: usize = 1_000;
 /// The longest plane name, in bytes.
 pub const MAX_NAME_BYTES: usize = 256;
@@ -97,6 +102,8 @@ pub struct AnnotationPlane {
     pub frames: Vec<ModelFrame>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub datums: Vec<ModelDatum>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub textures: Vec<ModelTexture>,
     /// Kept but not drawn.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
@@ -178,6 +185,19 @@ pub struct ModelDatum {
     pub letters: String,
 }
 
+/// A surface texture on a face of the model: the [`Indication`], hosted on a plane.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelTexture {
+    pub id: u64,
+    /// The face it is on ([`ModelControls::Face`]; the others are refused).
+    pub controls: ModelControls,
+    /// The symbol's tip, in millimetres on its plane.
+    pub at: [f64; 2],
+    /// What the face's texture must be, in the standard and the unit it names.
+    pub indication: Indication,
+}
+
 /// The face of `b` that a model annotation's face `name` finds, as [`Document::finds_one`] reads it:
 /// none when the name finds no face or several.
 pub fn annotated_face(b: &crate::ModelBody, name: &str) -> Option<usize> {
@@ -201,7 +221,8 @@ impl Annotations {
     }
 
     /// Whether there is a datum, a frame or a dimension on the model: what a STEP file's semantic
-    /// PMI can hold. An empty annotation plane and a note are not.
+    /// PMI can hold. An empty annotation plane and a note are not, and neither is a surface texture,
+    /// for which there is no public STEP practice as data.
     pub fn has_pmi(&self) -> bool {
         self.planes.iter().any(|p| !p.datums.is_empty() || !p.frames.is_empty() || p.sketch.constraints.iter().any(|c| c.kind.is_dimension()))
     }
@@ -216,9 +237,35 @@ impl Annotations {
         })
     }
 
-    /// Every id the annotations use: planes, frames and datums.
+    /// Follow simultaneous body renames (old name to new) in what frames, datums and surface textures
+    /// are on, and in the faces planes lie on, as a drawing's references do.
+    pub(crate) fn rename_bodies(&mut self, renames: &std::collections::HashMap<&str, &str>) {
+        let follow = |body: &mut String| {
+            if let Some(&new) = renames.get(body.as_str()) {
+                *body = new.to_string();
+            }
+        };
+        for plane in &mut self.planes {
+            if let PlaneSource::Face { face, .. } = &mut plane.on {
+                follow(&mut face.body);
+            }
+            let frames = plane.frames.iter_mut().map(|f| &mut f.controls);
+            let datums = plane.datums.iter_mut().map(|d| &mut d.controls);
+            for controls in frames.chain(datums).chain(plane.textures.iter_mut().map(|t| &mut t.controls)) {
+                match controls {
+                    ModelControls::Face { face, .. } => follow(&mut face.body),
+                    ModelControls::Edge { edge, .. } => follow(&mut edge.body),
+                    ModelControls::Dimension { .. } => {}
+                }
+            }
+        }
+    }
+
+    /// Every id the annotations use: planes, frames, datums and textures.
     pub fn ids(&self) -> impl Iterator<Item = u64> + '_ {
-        self.planes.iter().flat_map(|p| std::iter::once(p.id).chain(p.frames.iter().map(|f| f.id)).chain(p.datums.iter().map(|d| d.id)))
+        self.planes.iter().flat_map(|p| {
+            std::iter::once(p.id).chain(p.frames.iter().map(|f| f.id)).chain(p.datums.iter().map(|d| d.id)).chain(p.textures.iter().map(|t| t.id))
+        })
     }
 
     pub fn plane(&self, id: u64) -> Option<&AnnotationPlane> {
@@ -237,6 +284,11 @@ impl Annotations {
     /// Datum `id` and the plane it is on.
     pub fn datum(&self, id: u64) -> Option<(&AnnotationPlane, &ModelDatum)> {
         self.planes.iter().find_map(|p| p.datums.iter().find(|d| d.id == id).map(|d| (p, d)))
+    }
+
+    /// Surface texture `id` and the plane it is on.
+    pub fn texture(&self, id: u64) -> Option<(&AnnotationPlane, &ModelTexture)> {
+        self.planes.iter().find_map(|p| p.textures.iter().find(|t| t.id == id).map(|t| (p, t)))
     }
 
     /// The datums of component `component`, on all its planes, in plane order.
@@ -309,8 +361,8 @@ impl Annotations {
                     require(offset_mm.is_finite() && offset_mm.abs() <= MAX_REAL, || format!("a plane's offset is at most {MAX_REAL} mm"))?;
                 }
             }
-            require(plane.frames.len() <= MAX_PER_PLANE && plane.datums.len() <= MAX_PER_PLANE, || {
-                format!("a plane holds at most {MAX_PER_PLANE} frames and {MAX_PER_PLANE} datums")
+            require([plane.frames.len(), plane.datums.len(), plane.textures.len()].iter().all(|n| *n <= MAX_PER_PLANE), || {
+                format!("a plane holds at most {MAX_PER_PLANE} frames, {MAX_PER_PLANE} datums and {MAX_PER_PLANE} surface textures")
             })?;
             for frame in &plane.frames {
                 require(frame.id != 0 && ids.insert(frame.id), || format!("frame {} repeats an id", frame.id))?;
@@ -329,6 +381,15 @@ impl Annotations {
                 check_controls(plane, &datum.controls)?;
                 check_at(datum.at)?;
                 check_letters(&datum.letters)?;
+            }
+            for texture in &plane.textures {
+                require(texture.id != 0 && ids.insert(texture.id), || format!("surface texture {} repeats an id", texture.id))?;
+                require(matches!(texture.controls, ModelControls::Face { .. }), || {
+                    format!("surface texture {} isn't on a face: a surface texture goes on a face", texture.id)
+                })?;
+                check_controls(plane, &texture.controls)?;
+                check_at(texture.at)?;
+                texture.indication.validate().map_err(|e| DocError::Invalid(e.to_string()))?;
             }
         }
         Ok(())

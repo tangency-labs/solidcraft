@@ -1877,6 +1877,17 @@ impl Document {
         Lookup::new(self, model).finds_one(reference)
     }
 
+    /// The one face `face` finds on `model`: the occurrences its body is placed through, its body's
+    /// index and its own. None when the name finds no face, or several, as [`Document::finds_one`].
+    /// Without a path, the body is at its component's own placement ([`Document::body_frame_at`]), the
+    /// first. So two references are on the same face exactly when this is the same.
+    pub fn found_face(&self, model: &Model, face: &ModelFace) -> Option<(Vec<u64>, usize, usize)> {
+        let lookup = Lookup::new(self, model);
+        let (body, found) = lookup.found_face(face)?;
+        let path = if face.path.is_empty() { self.first_path(self.model_body_component(lookup.state.bodies.get(body)?)) } else { face.path.clone() };
+        Some((path, body, found))
+    }
+
     /// Whether `reference` names, on `model`, the wall or a rim of one whole round hole or boss:
     /// the faces a face's name finds are all walls of one, or the edges an edge's name finds are all
     /// pieces of its rims ([`Lookup::whole_round`]). Its axis is then a derived feature of size a
@@ -3100,10 +3111,16 @@ impl<'a> Lookup<'a> {
                 edge.and_then(|edge| self.edges(&edge).ok()).is_some_and(|found| self.exact_circle(&found).is_some())
             }
             Reference::Point(point) => self.corner(point).is_ok(),
-            Reference::Face(face) => {
-                let body = self.body(&face.body, face.origin_feature, &face.path).ok().and_then(|(i, _)| self.state.bodies.get(i));
-                body.is_some_and(|b| faces_named(b, &face.name).0.len() == 1)
-            }
+            Reference::Face(face) => self.found_face(face).is_some(),
+        }
+    }
+
+    /// [`Document::found_face`].
+    fn found_face(&self, face: &ModelFace) -> Option<(usize, usize)> {
+        let (i, _) = self.body(&face.body, face.origin_feature, &face.path).ok()?;
+        match faces_named(self.state.bodies.get(i)?, &face.name).0.as_slice() {
+            [only] => Some((i, *only)),
+            _ => None,
         }
     }
 

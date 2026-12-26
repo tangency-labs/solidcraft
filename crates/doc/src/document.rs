@@ -9420,7 +9420,7 @@ impl Document {
 
     /// Rename body `old` to `new` where the design keeps things by body name outside its
     /// features: materials, print faces, appearances, plastic rules, configuration columns, offsets, components and the
-    /// browser's groups and order, intended contacts, and drawing references. (The features are the rename command's to change.)
+    /// browser's groups and order, intended contacts, annotations on the model, and drawing references. (The features are the rename command's to change.)
     ///
     /// A name the design numbered (`Body1`) is not used again after the rename: the design's
     /// counter starts over at every evaluation, so without this a design that is evaluated
@@ -9523,6 +9523,7 @@ impl Document {
                 f.body = new.to_string();
             }
         }
+        self.annotations.rename_bodies(&renames);
         // A weld's picks follow their part's new name: by the old one the weld was lost (item 20)
         for pick in self.welds.iter_mut().flat_map(|w| w.settings.picks.values_mut().flatten()) {
             if let Some(&new) = pick.body.as_deref().and_then(|b| renames.get(b)) {

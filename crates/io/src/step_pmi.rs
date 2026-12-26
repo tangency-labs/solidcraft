@@ -46,7 +46,7 @@ pub struct PmiReport {
     pub tolerances: usize,
     /// Dimensions written.
     pub dimensions: usize,
-    /// One line for each datum, frame or dimension not written, with why.
+    /// One line for each datum, frame, dimension or surface texture not written, with why.
     pub not_written: Vec<String>,
 }
 
@@ -425,6 +425,13 @@ pub(crate) fn step_pmi(annotations: &Annotations, units: &str, bodies: &[&ModelB
                 Err(why) => report.not_written.push(format!("dimension {} on {}: {why}", c.id, plane.name)),
             }
         }
+    }
+    // No public practice says how STEP holds a surface texture as data: each is listed, so
+    // that none is dropped unseen (#36560).
+    for plane in &annotations.planes {
+        report
+            .not_written
+            .extend(plane.textures.iter().map(|t| format!("surface texture {} on {}: no public STEP practice for it as data", t.id, plane.name)));
     }
     report.datums = letters.len();
     report.tolerances = pmi.tolerances.len();

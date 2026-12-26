@@ -1802,6 +1802,7 @@ fn an_annotation_plane_offset_beside_a_parameter_is_drawn_in_the_designs_unit() 
         sketch: solidcraft_engine::doc::sketch::Sketch::new(),
         frames: Vec::new(),
         datums: Vec::new(),
+        textures: Vec::new(),
         hidden: false,
     });
     let z = crate::model_annotations::plane_of(&h.app, id).map_or(f64::NAN, |p| p.origin.z);

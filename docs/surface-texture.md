@@ -6,6 +6,14 @@ existing serde/thiserror dependencies. It does not register commands, save an
 annotation in a Drawing, place it on a sheet, make leaders, attach it to a view or
 dimension, or implement ISO 13715 edges.
 
+On the model, `annotation.texture.add`, `.edit`, `.inspect` and `.delete` (#36560) save an
+`Indication` unchanged on one face, on an annotation plane
+(`solidcraft_doc::annotations::ModelTexture`). They refuse what the record can't hold, and ask
+for a missing acceptance rule. `annotation.list` lists the textures. `annotation.check` reports a
+lost or split face, and two textures on one face that ask for different things of one parameter:
+only there is a microinch compared with a micrometre, by its exact ratio of 0.0254. A STEP
+export with PMI lists each texture under `pmi.not_written`. The window doesn't show them yet.
+
 `Indication` contains an explicit standard, symbol kind (any process, removal
 required, removal prohibited), ordered parameter lines, optional lay and process,
 and an all-round intent. The standard belongs to the indication; changing the

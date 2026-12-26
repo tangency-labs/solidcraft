@@ -10677,6 +10677,37 @@ fn rename_body_keys_batch_swaps_and_rotates_cycles_simultaneously() {
     assert_eq!(doc.body_components.get("Motor"), Some(&30));
 }
 
+/// #36560: the annotations on the model follow a body rename, two bodies that swap names included:
+/// what a frame, a datum and a surface texture are on, and the face an annotation plane lies on. A
+/// reference to another body stays, and so does the face's own name.
+#[test]
+fn rename_body_keys_batch_follows_what_model_annotations_are_on() {
+    let face = |body: &str| serde_json::json!({"face": {"face": {"body": body, "origin_feature": 1, "name": "F1:+z"}, "at": [1.0, 2.0, 3.0]}});
+    let edge = |body: &str| serde_json::json!({"edge": {"edge": {"body": body, "origin_feature": 1, "name": "F1:+z|F1:-y"}}});
+    let annotations = |a: &str, b: &str| -> crate::annotations::Annotations {
+        let on = serde_json::json!({"face": {"face": {"body": a, "origin_feature": 1, "name": "F1:+z"},
+            "plane": {"origin": [0.0, 0.0, 3.0], "x_dir": [1.0, 0.0, 0.0], "y_dir": [0.0, 1.0, 0.0]}}});
+        let frame = |id: u64, controls| serde_json::json!({"id": id, "controls": controls, "at": [0.0, 0.0], "characteristic": "flatness", "zone": {"value_mm": 0.1, "shape": "width"}});
+        let line = serde_json::json!({"parameter": "Ra", "tolerance": "upper", "limit_um": 0.8, "acceptance": "maximum"});
+        let indication =
+            serde_json::json!({"specification": {"standard": "iso_21920_1_2021", "lines": [line]}, "kind": "any_process", "all_round": false});
+        let texture = |id: u64, body: &str| serde_json::json!({"id": id, "controls": face(body), "at": [0.0, 0.0], "indication": indication});
+        serde_json::from_value(serde_json::json!({"planes": [{
+            "id": 2, "name": "Face", "on": on,
+            "frames": [frame(3, face(a)), frame(4, edge(b)), frame(5, face("Other"))],
+            "datums": [{"id": 6, "controls": edge(a), "at": [0.0, 0.0], "letters": "A"}],
+            "textures": [texture(7, a), texture(8, b)],
+        }]}))
+        .unwrap()
+    };
+    let mut doc = Document::new("annotated");
+    doc.annotations = annotations("Motor", "Bracket");
+    doc.rename_body_keys("Motor", "Drive");
+    assert_eq!(doc.annotations, annotations("Drive", "Bracket"));
+    doc.rename_body_keys_batch(&[("Drive".into(), "Bracket".into()), ("Bracket".into(), "Drive".into())]);
+    assert_eq!(doc.annotations, annotations("Bracket", "Drive"));
+}
+
 #[test]
 fn body_renames_to_composes_cycles_branches_and_truncation() {
     use std::collections::BTreeMap;
