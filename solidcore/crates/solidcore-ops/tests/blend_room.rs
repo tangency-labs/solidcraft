@@ -5690,10 +5690,12 @@ fn a_notched_strip_s_edges_are_rounded_with_one_piece_left_out() {
 
 /// A wall whose inner side is upright at `x` = 89 above z = 8 and leans away from the spoke by 3
 /// below it, from z = 0 to 30, with a spoke |y| <= 8, z from 4 to 16, joined to that side: the
-/// wall flat, or turned about z as a wheel's rim, or a hub with the spoke outside it.
+/// wall flat, or turned about z as a wheel's rim, or a hub with the spoke outside it. `FlatTwice`
+/// is the flat wall leaning away above z = 12 too, by 3 at z = 20.
 #[derive(Clone, Copy, Debug)]
 enum Wall {
     Flat,
+    FlatTwice,
     Rim,
     Hub,
 }
@@ -5701,6 +5703,14 @@ enum Wall {
 fn spoke_on_a_kinked_wall(wall: Wall) -> Body {
     use solidcore_ops::sweep::{extrude, revolve, Curve as Seg, DraftCorner};
     let section: &[(f64, f64)] = match wall {
+        Wall::FlatTwice => &[
+            (92.0, 0.0),
+            (100.0, 0.0),
+            (100.0, 20.0),
+            (92.0, 20.0),
+            (89.0, 12.0),
+            (89.0, 8.0),
+        ],
         Wall::Hub => &[
             (0.0, 0.0),
             (86.0, 0.0),
@@ -5718,7 +5728,7 @@ fn spoke_on_a_kinked_wall(wall: Wall) -> Body {
     };
     // flat: the section run along y; turned: from the side away from the spoke, its seam there
     let at = |(x, z): (f64, f64)| match wall {
-        Wall::Flat => [x, -40.0, z],
+        Wall::Flat | Wall::FlatTwice => [x, -40.0, z],
         _ => [-x, 0.0, z],
     };
     let sides: Vec<Seg> = (0..section.len())
@@ -5727,7 +5737,7 @@ fn spoke_on_a_kinked_wall(wall: Wall) -> Body {
             end: at(section[(i + 1) % section.len()]),
         })
         .collect();
-    let body = if matches!(wall, Wall::Flat) {
+    let body = if matches!(wall, Wall::Flat | Wall::FlatTwice) {
         extrude(&sides, [0.0, 1.0, 0.0], 80.0, 0.0, DraftCorner::Round, true).unwrap()
     } else {
         let turn = std::f64::consts::TAU;
@@ -5751,7 +5761,7 @@ fn spoke_on_a_kinked_wall(wall: Wall) -> Body {
 fn spoke_round_section(wall: Wall, r: f64) -> f64 {
     let (big, w) = (89.0_f64, 8.0_f64);
     let (q, side) = match wall {
-        Wall::Flat => return (1.0 - std::f64::consts::FRAC_PI_4) * r * r,
+        Wall::Flat | Wall::FlatTwice => return (1.0 - std::f64::consts::FRAC_PI_4) * r * r,
         Wall::Rim => (big - r, 1.0),
         Wall::Hub => (big + r, -1.0),
     };
@@ -5777,12 +5787,12 @@ fn spoke_round_section(wall: Wall, r: f64) -> f64 {
 fn spoke_round_adds(wall: Wall, y: f64, r: f64) -> f64 {
     let b = spoke_on_a_kinked_wall(wall);
     let before = b.volume(1e-12).unwrap();
-    let x = if matches!(wall, Wall::Flat) {
+    let x = if matches!(wall, Wall::Flat | Wall::FlatTwice) {
         89.0
     } else {
         (89.0_f64 * 89.0 - 64.0).sqrt()
     };
-    let e = edge_at(&b, [x, y, 12.0]);
+    let e = edge_at(&b, [x, y, 10.0]);
     blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
         .unwrap_or_else(|e| panic!("{wall:?} R{r}: {e:?}"));
     assert!(
@@ -5815,6 +5825,27 @@ fn a_spoke_s_round_ends_square_at_a_flat_wall_s_kink_that_would_take_its_edge() 
             let got = spoke_round_adds(Wall::Flat, y, r);
             assert!((got - want).abs() < 1e-7, "R{r}: {got} vs {want}");
         }
+    }
+}
+
+/// The wall leaning away at both ends of the edge, z = 8 and 12: each leaning wall takes 8 / 3 of
+/// the radius off the edge's 4, so up to R0.75 the round ends on both, adding 4 A less the first
+/// moment twice, and from there on it ends square at both, adding 4 A (tangency-labs/solidcraft#40916).
+#[test]
+fn a_spoke_s_round_ends_square_at_two_kinks_that_would_take_its_edge_between_them() {
+    all_fixes();
+    for (r, square) in [
+        (0.5, false),
+        (0.74, false),
+        (0.75, true),
+        (0.8, true),
+        (2.0, true),
+    ] {
+        let whole = 4.0 * spoke_round_section(Wall::FlatTwice, r);
+        let moment = r * r * r * (5.0 / 6.0 - std::f64::consts::FRAC_PI_4);
+        let want = whole - if square { 0.0 } else { 16.0 / 3.0 * moment };
+        let got = spoke_round_adds(Wall::FlatTwice, 8.0, r);
+        assert!((got - want).abs() < 1e-7, "R{r}: {got} vs {want}");
     }
 }
 

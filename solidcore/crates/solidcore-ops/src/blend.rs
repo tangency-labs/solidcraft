@@ -2130,10 +2130,6 @@ fn pass_on(
         if wall_rolls() == WallRolls::Withheld {
             s.withhold_rolls_past_walls();
         }
-        // read as the corners are made
-        if square_ends() == SquareEnds::Asked {
-            s.set_square_ends();
-        }
         // read as the chamfers are prepared
         s.set_chamfers_as_before(CHAMFERS_AS_BEFORE.with(std::cell::Cell::get));
         // read as the corners are made
@@ -2194,9 +2190,6 @@ fn pass_on(
             .map(|()| Ok(Vec::new()));
         if s.rolled_past_a_wall() {
             note_wall_roll();
-        }
-        if s.met_an_end_on_a_leaning_face() {
-            note_leaning_end();
         }
         // a swept turn the corners step refused, with the kernel's reason
         let pass_has_swept =
@@ -5052,96 +5045,6 @@ fn or_refused_at_the_wall<T>(run: impl Fn() -> Result<T>) -> Result<T> {
     }
 }
 
-/// How this thread's sessions end a round on a face that, carried on, takes the round's whole edge
-/// ([`FilletSession::set_square_ends`], [`or_with_square_ends`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SquareEnds {
-    /// Outside [`or_with_square_ends`]: on that face.
-    Outside,
-    /// The first try: on that face; `true` once one has met such an end.
-    Watching(bool),
-    /// The second try: square to the edge.
-    Asked,
-}
-
-thread_local! {
-    static SQUARE_ENDS: std::cell::Cell<SquareEnds> =
-        const { std::cell::Cell::new(SquareEnds::Outside) };
-}
-
-fn square_ends() -> SquareEnds {
-    SQUARE_ENDS
-        .try_with(std::cell::Cell::get)
-        .unwrap_or(SquareEnds::Outside)
-}
-
-/// Notes that a session of this try ended a blend on a face that leans away from its edge.
-fn note_leaning_end() {
-    if square_ends() == SquareEnds::Watching(false) {
-        let _ = SQUARE_ENDS.try_with(|c| c.set(SquareEnds::Watching(true)));
-    }
-}
-
-/// `run` with the state `state`, put back as it was afterwards; the state `run` left.
-fn in_square_ends<T>(state: SquareEnds, run: impl FnOnce() -> T) -> (T, SquareEnds) {
-    let was = SQUARE_ENDS
-        .try_with(|c| c.replace(state))
-        .unwrap_or(SquareEnds::Outside);
-    let made = run();
-    let left = SQUARE_ENDS
-        .try_with(|c| c.replace(was))
-        .unwrap_or(SquareEnds::Outside);
-    (made, left)
-}
-
-/// (not upstream, tangency-labs/solidcraft#40916) `run`, a whole blend; where it is refused after a
-/// session ended a round on a face that leans away from its concave edge, once more: where that
-/// face, carried on past the edge's end, takes the whole of the edge, the end is cut square to the
-/// edge at its vertex instead.
-/// The side of a spoke against a wheel rim whose wall kinks at a height within the spoke's: the
-/// round of the upright edge above the kink ends on the leaning wall below it, carried on up, and
-/// from some radius that wall passes over the top of the spoke before the round has left it. Only
-/// a refused blend comes to it (not one refused because the round passes over the face it ends on,
-/// [`RoomReason::EndPassesOverEndFace`]), its result passes the checks every blend's does, and where it does
-/// not build the first refusal stands. A blend inside a blend is part of its try.
-fn or_with_square_ends<T>(run: impl Fn() -> Result<T>) -> Result<T> {
-    if square_ends() != SquareEnds::Outside {
-        return run();
-    }
-    let refused = match in_square_ends(SquareEnds::Watching(false), &run) {
-        (Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)), _) => {
-            return Err(e)
-        }
-        // passed over by the round, that face does not take the edge: the largest ball that
-        // reaches it is the round's limit, and the refusal names it
-        (
-            Err(
-                e @ Error::TooLarge {
-                    why: Some(RoomReason::EndPassesOverEndFace),
-                    ..
-                },
-            ),
-            _,
-        ) => return Err(e),
-        (Err(e), SquareEnds::Watching(true)) => e,
-        (made, _) => return made,
-    };
-    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
-    match in_square_ends(SquareEnds::Asked, || {
-        crate::attempts::run("ops.blend.square_ends", &run)
-    })
-    .0
-    {
-        Ok(made) => Ok(made),
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
-        Err(_) => {
-            crate::session::note_back(note);
-            crate::session::failure_back(failed);
-            Err(refused)
-        }
-    }
-}
-
 /// Which try at a blend this thread is in ([`or_at_a_looser_tolerance`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ToleranceTry {
@@ -5251,28 +5154,6 @@ fn tight_then_looser<T>(run: impl Fn() -> Result<T>) -> Result<T> {
 /// first refusal, or of two size refusals the one whose largest fit is larger.
 #[allow(clippy::too_many_arguments)]
 fn blend_impl_in(
-    body: &Body,
-    order: Option<&crate::Order>,
-    kind: Blend,
-    edges: &[usize],
-    sizes: &[f64],
-    edge_turns: &[EdgeTurn],
-    setbacks: &[SetBack],
-    corners: Corners,
-    options: BlendOptions,
-    in_turn: InTurn,
-    split: SplitEnds,
-) -> Result<Blended> {
-    or_with_square_ends(|| {
-        blend_with_ends_as_asked(
-            body, order, kind, edges, sizes, edge_turns, setbacks, corners, options, in_turn, split,
-        )
-    })
-}
-
-/// [`blend_impl_in`], its rounds ending as the try it is in asks ([`or_with_square_ends`]).
-#[allow(clippy::too_many_arguments)]
-fn blend_with_ends_as_asked(
     body: &Body,
     order: Option<&crate::Order>,
     kind: Blend,

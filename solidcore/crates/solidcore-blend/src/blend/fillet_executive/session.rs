@@ -600,8 +600,6 @@ struct SessionObjects<'target> {
     roll_over_classify: bool,
     /// Not upstream: see [`PastWalls`].
     past_walls: PastWalls,
-    /// Not upstream (tangency-labs/solidcraft#40916): see [`square_ends::SquareEnds`].
-    square_ends: square_ends::SquareEnds,
     /// Not upstream (#10876): the Roll-over corners noted.
     roll_overs: Vec<crate::blend::blend_corner::rollover::RollOver>,
     /// Not upstream (#10876): the session is the Roll-over's second pass
@@ -2435,7 +2433,6 @@ impl<'target> FilletSession<'target> {
                 edge_turns: Vec::new(),
                 roll_over_classify: false,
                 past_walls: PastWalls::Allowed,
-                square_ends: square_ends::SquareEnds::OnFace,
                 roll_overs: Vec::new(),
                 roll_over_ends: Vec::new(),
                 rolled_ends_unbuilt: Vec::new(),
@@ -3216,7 +3213,6 @@ impl<'target> FilletSession<'target> {
             narrowing_walls_gap,
             auto_turn_asked,
             met_a_turn,
-            square_ends,
             ..
         } = &mut self.objects;
         let turns = *turns;
@@ -3483,14 +3479,9 @@ impl<'target> FilletSession<'target> {
                 corner.roll_over = roll_over_ends.contains(&vertex);
                 // (#34108) the End split along a notch's line, as the session's caller asked
                 corner.split_at_notch = split_ends_at_notches;
-                // (tangency-labs/solidcraft#40916) an End on a face that leans away from the edge:
-                // noted, or, where that face carried on takes the round's whole edge, square to
-                // the edge as the session's caller asked
-                if *square_ends != square_ends::SquareEnds::Square {
-                    if square_ends::ends_on_leaning_face(k, target, &corner)? {
-                        *square_ends = square_ends::SquareEnds::Met;
-                    }
-                } else if let &[edgeuse] = edgeuses.as_slice() {
+                // (tangency-labs/solidcraft#40916) an End on a face that leans away from the edge
+                // and that carried on takes the round's whole edge: square to the edge instead
+                if let &[edgeuse] = edgeuses.as_slice() {
                     let object =
                         FilletObject::Topology(FilletBody::Target, EntityRef::Edgeuse(edgeuse));
                     let solver = match executive.fillet_solver_of_edgeuse(object) {
@@ -3500,7 +3491,12 @@ impl<'target> FilletSession<'target> {
                         _ => None,
                     };
                     if let Some(solver) = solver {
-                        if square_ends::ends_past_edge(k, target, &corner, solver)? {
+                        let blended = |eu| {
+                            let object =
+                                FilletObject::Topology(FilletBody::Target, EntityRef::Edgeuse(eu));
+                            executive.fillet_solver_of_edgeuse(object).is_some()
+                        };
+                        if square_ends::ends_past_edge(k, target, &corner, solver, &blended)? {
                             corner.kind = FilletCornerKind::NByTwo;
                             if let Some(blend) = corner.blend.as_mut() {
                                 blend.end = crate::blend::blend_corner::BlendEnd::Capped;
@@ -4282,22 +4278,6 @@ impl<'target> FilletSession<'target> {
     /// passes. Off by default. Set it before [`Self::create_corners`].
     pub fn set_roll_over_classify(&mut self, classify: bool) {
         self.objects.roll_over_classify = classify;
-    }
-
-    /// Not upstream (tangency-labs/solidcraft#40916): a round whose concave edge runs on at an
-    /// angle past a vertex, along a face that leans away from it, ends at the vertex square to its
-    /// edge where that face, carried on, would take the round's whole edge. For the caller whose
-    /// blend was refused after such an end was met ([`Self::met_an_end_on_a_leaning_face`]), to build
-    /// it again so. Set it before [`Self::create_corners`], which makes the ends.
-    pub fn set_square_ends(&mut self) {
-        self.objects.square_ends = square_ends::SquareEnds::Square;
-    }
-
-    /// Whether [`Self::create_corners`] ended a blend on a face that leans away from its concave
-    /// edge, so that [`Self::set_square_ends`] may end it otherwise.
-    #[must_use]
-    pub fn met_an_end_on_a_leaning_face(&self) -> bool {
-        self.objects.square_ends == square_ends::SquareEnds::Met
     }
 
     /// Not upstream (SolidCraft #37515): no round or chamfer rolls over a smooth far edge
