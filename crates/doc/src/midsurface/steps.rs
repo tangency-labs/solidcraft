@@ -384,8 +384,8 @@ fn step_between(q: &Query, flat: usize, [(i, p, pf), (j, r, rf)]: [(usize, &Pair
     Ok(Step { flat, pairs: [i, j], others: [pf, rf], between, straight: lines, edges: [ours, theirs], square, loose, ledge })
 }
 
-/// How far apart two levels of a wall must lie to be two: the joints' `matching` is for edges, and
-/// on a large part lies past a real difference in thickness.
+/// How far apart two levels of a wall must lie to be two, and the two edges of a step that leans:
+/// the joints' `matching` is for edges, and on a large part lies past a real difference.
 fn level_slack(matching: f64) -> f64 {
     matching * 0.01
 }
@@ -443,8 +443,9 @@ fn only_touch(regions: &[Region2], matching: f64) -> bool {
 
 /// The pairs `chosen` with every other pair of `analysis` that one of their walls steps to: what a
 /// sheet on one level runs through, whatever keeps those pairs from being built on their own.
-/// Pairs with a face in `excluded` are left out. In the analysis's order.
-pub fn with_their_steps(body: &Body, analysis: &Analysis, chosen: Vec<Pair>, excluded: &[usize]) -> Vec<Pair> {
+/// Pairs with a face in `excluded`, and those of the faces of one of `left_out`, are left out. In the
+/// analysis's order.
+pub fn with_their_steps(body: &Body, analysis: &Analysis, chosen: Vec<Pair>, excluded: &[usize], left_out: &[[usize; 2]]) -> Vec<Pair> {
     let q = Query::of(body);
     let matching = (body.size() * 1e-6).max(1e-6) * 100.0;
     let borders = borders_of(body, &q);
@@ -461,7 +462,7 @@ pub fn with_their_steps(body: &Body, analysis: &Analysis, chosen: Vec<Pair>, exc
                 .flatten()
                 .filter(|j| taken.get(**j) == Some(&false))
                 .filter_map(|j| analysis.pairs.get(*j).map(|r| (*j, r)))
-                .filter(|(_, r)| !r.faces.iter().any(|f| excluded.contains(f)))
+                .filter(|(_, r)| !r.faces.iter().any(|f| excluded.contains(f)) && !left_out.iter().any(|two| r.is_of(*two)))
                 .map(|(j, r)| (j, across(r, flat)))
                 .filter(|(_, other)| !rims.contains(other))
                 .collect();
@@ -688,14 +689,15 @@ fn through(mine: &[&Pair], steps: &[Step], pairs: &[Pair], main: f64, level: [f6
                 flat.push(ms::onto_plane(&one.mid, at).map_err(ops_err("a step on its wall's level"))?);
             }
             let [a0, a1, b0, b1] = flat[..] else { continue };
-            let Some((_, corners)) = face_between([a0, a1], [b0, b1], matching) else { continue };
+            // However narrow it is: the edges are the body's own, not the joints'.
+            let Some((_, corners)) = face_between([a0, a1], [b0, b1], level_slack(matching)) else { continue };
             let mut outline = Vec::new();
             for c in corners {
                 let [u, v] = ms::in_frame(&frame, c).map_err(ops_err("a step on its wall's level"))?;
                 outline.push(Vec2::new(u, v));
             }
             let strip = [Region2 { outer: Loop2::polygon(&outline).ccw(), holes: Vec::new() }];
-            if !only_touch(&boolean(&strip, &one.shared, BoolOp::Cut, base.faces)?, matching) {
+            if !only_touch(&boolean(&strip, &one.shared, BoolOp::Cut, base.faces)?, level_slack(matching)) {
                 one.shared = boolean(&one.shared, &strip, BoolOp::Union, base.faces)?;
             }
         }

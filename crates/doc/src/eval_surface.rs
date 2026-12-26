@@ -1646,7 +1646,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // The pairs were stored for the walls as they stepped then, or before the steps were
             // asked for: a thickness that is not among them is left out, and said.
             if let mid::StepMode::Level(_) = steps {
-                let missing: Vec<[usize; 2]> = mid::with_their_steps(&mb.body, &analysis, chosen.clone(), &[])
+                let missing: Vec<[usize; 2]> = mid::with_their_steps(&mb.body, &analysis, chosen.clone(), &[], &[])
                     .iter()
                     .filter(|p| !chosen.iter().any(|c| c.faces == p.faces))
                     .map(|p| p.faces)

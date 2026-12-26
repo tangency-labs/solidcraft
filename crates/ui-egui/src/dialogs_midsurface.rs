@@ -361,6 +361,14 @@ pub fn command(o: &MidOpts, inputs: &[SelInput]) -> Result<(&'static str, Value)
     if !o.steps.is_apart() {
         p["steps"] = json!(o.steps);
     }
+    // A sheet on one level runs on through every thickness its wall steps to, ticked or not: one
+    // whose Build is off is left out by name.
+    if o.steps == solidcraft_engine::doc::MidsurfaceSteps::OneLevel {
+        let unticked: Vec<Value> = o.pairs.iter().filter(|x| !x.build).map(|x| x.points.clone()).collect();
+        if !unticked.is_empty() {
+            p["exclude_pairs"] = json!(unticked);
+        }
+    }
     if !o.level.trim().is_empty() {
         p["level"] = json!(o.level);
     }
@@ -511,6 +519,15 @@ mod tests {
         let kept = MidOpts { steps: solidcraft_engine::doc::MidsurfaceSteps::OneLevel, level: "1 mm".into(), ..o.clone() };
         let (_, p) = command(&kept, &ins).unwrap();
         assert_eq!((&p["steps"], &p["level"]), (&json!("one_level"), &json!("1 mm")));
+        assert!(p.get("exclude_pairs").is_none());
+        // On one level the engine adds the thicknesses a ticked wall steps to: a card whose Build
+        // is off is named, so that it stays out. With each thickness on its own nothing is added.
+        let mut two = kept.clone();
+        two.pairs.push(Proposed { points: json!([[9, 1, 4], [9, 1, 0]]), found: None, notes: Vec::new(), build: false });
+        let (_, p) = command(&two, &ins).unwrap();
+        assert_eq!((&p["pairs"], &p["exclude_pairs"]), (&json!([[[1, 1, 2], [1, 1, 0]]]), &json!([[[9, 1, 4], [9, 1, 0]]])));
+        two.steps = solidcraft_engine::doc::MidsurfaceSteps::Connected;
+        assert!(command(&two, &ins).unwrap().1.get("exclude_pairs").is_none());
         let (_, p) = command(&o, &ins).unwrap();
         // A stored tolerance (no box either) goes back the same way, and none stored is left out.
         assert!(p.get("tolerance").is_none());

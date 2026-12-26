@@ -368,3 +368,65 @@ fn an_edited_feature_says_what_its_level_and_steps_cannot_do() {
     edit(&mut s, json!({"steps": "one_level", "max_thickness": "7 mm"})).unwrap();
     assert!(said(&s).contains("also step to the pairs of faces"), "{}", said(&s));
 }
+
+/// An edit that sends back the level its feature was saved with is made, though no wall steps any
+/// more: the plate's sheet stays at z = 1.5 and the warning says that the level places nothing. A new
+/// feature with that level, and an edit that gives another one, are refused.
+#[test]
+fn an_edit_keeps_a_level_whose_wall_no_longer_steps() {
+    let mut s = design(&[block([0.0, 0.0, 0.0], [100.0, 60.0, 3.0], "new")]);
+    let sent = |level: &str| json!({"body": "Part", "pairs": [[[50, 30, 3], [50, 30, 0]]], "steps": "one_level", "level": level});
+    let none = "none of the walls built does";
+    let e = s.execute("surface.midsurface", &sent("1 mm")).unwrap_err().to_string();
+    assert!(e.contains(none), "{e}");
+    let id = {
+        midsurface(&mut s, &json!({"name": "M"})).unwrap();
+        s.execute("timeline.edit", &json!({"feature": "M", "set": {"steps": "one_level", "level": "1 mm"}})).unwrap();
+        s.doc.features.iter().find(|f| f.name == "M").unwrap().id
+    };
+    let mut again = |level: &str| s.execute("timeline.redefine", &json!({"feature": id, "command": "surface.midsurface", "params": sent(level)}));
+    let e = again("2 mm").unwrap_err().to_string();
+    assert!(e.contains(none), "{e}");
+    again("1 mm").unwrap();
+    let warning = s.model.result(id).and_then(|f| f.warning.clone()).unwrap_or_default();
+    assert!(warning.contains("places nothing"), "{warning}");
+    let bounds = s.model.state().body("Mid").unwrap().body.exact_bounds().unwrap();
+    assert!((bounds.min.z - 1.5).abs() < 1e-6 && (bounds.max.z - 1.5).abs() < 1e-6, "{bounds:?}");
+}
+
+/// The plate 4 thick up to x = 50 and 2 thick past it, its thick half picked. On one level its sheet
+/// runs on through the thin half, 100 x 60; with that pair left out, only the thick half is made,
+/// 50 x 60, and the warning names the other. Its flat side is the thick half's too, so `exclude`,
+/// which goes by faces, could not say it by a point there.
+#[test]
+fn a_pair_left_out_stays_out_of_the_sheet_on_one_level() {
+    let thick = json!([[[25, 30, 4], [25, 30, 0]]]);
+    let on = json!({"steps": "one_level", "pairs": thick.clone()});
+    check(&midsurface(&mut stepped_plate(), &on).unwrap(), 6000.0, 1, [1.0, 1.0]);
+    // Its points in the other order: a pair is its two faces.
+    let left = json!({"steps": "one_level", "pairs": thick, "exclude_pairs": [[[75, 30, 0], [75, 30, 2]]]});
+    let made = midsurface(&mut stepped_plate(), &left).unwrap();
+    check(&made, 3000.0, 1, [2.0, 2.0]);
+    assert!(made.warning.contains("also step to the pairs of faces"), "{}", made.warning);
+    let astray = json!({"steps": "one_level", "exclude_pairs": [[[75, 30, 0], [75, 30, 9]]]});
+    let e = midsurface(&mut stepped_plate(), &astray).unwrap_err();
+    assert!(e.contains("`exclude_pairs`: no face"), "{e}");
+}
+
+/// A panel 4000 x 2000, 2 thick up to x = 2000 and 2.4 thick from x = 2000.2, its step a slope only
+/// 0.2 wide. On one level its sheet is whole, 8 000 000: the strip over the slope, 400, was left out
+/// as narrower than what two edges are matched within on a panel this large.
+#[test]
+fn a_narrow_sloped_step_is_in_the_sheet_on_one_level() {
+    let outline = [[0.0, 0.0], [4000.0, 0.0], [4000.0, 2.4], [2000.2, 2.4], [2000.0, 2.0], [0.0, 2.0]];
+    let mut s = design(&[
+        ("sketch.create", json!({"plane": "XZ", "name": "Outline"})),
+        ("sketch.line", json!({"points": outline, "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "Outline", "distance": 2000, "operation": "new", "body_name": "Part"})),
+    ]);
+    let made = midsurface(&mut s, &json!({"steps": "one_level", "max_thickness": 3, "stitch": false})).unwrap();
+    assert!((made.area - 8_000_000.0).abs() < 1e-3, "{made:?}");
+    assert_eq!((made.faces, made.bodies), (1, 1), "{made:?}");
+    assert!((made.z[1] - made.z[0]).abs() < 1e-6, "{made:?}");
+}

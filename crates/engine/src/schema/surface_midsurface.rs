@@ -68,6 +68,12 @@ pub struct MidsurfaceParams {
     #[serde(default)]
     #[schemars(length(max = 10000))]
     pub exclude: Option<Vec<Point3>>,
+    /// Pairs not to build, given as in `pairs`, 10,000 at most. With `steps: one_level` they also
+    /// stay out of the sheet that runs through their wall: the way to leave one thickness out of it
+    /// that has its flat side in common with the others. Default: none.
+    #[serde(default)]
+    #[schemars(length(max = 10000))]
+    pub exclude_pairs: Option<Vec<[Point3; 2]>>,
     /// Also build the pairs that need a decision (chunky, partial, competing, blocked). A round
     /// wall whose two faces do not cover the same part of the wall (partial, or an opening in one
     /// face only) is not built even then: the reply's `warning` names its faces. Default: false.
@@ -133,8 +139,8 @@ pub enum MidsurfaceSteps {
     Apart,
     /// One sheet runs through the whole wall on one level (`level`) and carries the main wall's
     /// thickness; the reply's `warning` names each thickness it runs through. The feature stores
-    /// the pairs of all the thicknesses, also those needing a decision, except those `exclude`
-    /// leaves out.
+    /// the pairs of all the thicknesses, also those needing a decision, except those `exclude` or
+    /// `exclude_pairs` leaves out.
     OneLevel,
     /// Each thickness has its sheet halfway through it, over its own part of the wall, and a face
     /// joins the two sheets' edges at the step: across a straight step, square or leaning, or

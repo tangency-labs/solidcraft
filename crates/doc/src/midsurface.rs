@@ -250,6 +250,11 @@ impl Pair {
         self.faces.contains(&f) || self.stepped.also.iter().any(|side| side.contains(&f))
     }
 
+    /// Whether the pair is of the two faces `two`, whichever comes first.
+    pub fn is_of(&self, [a, b]: [usize; 2]) -> bool {
+        self.faces == [a, b] || self.faces == [b, a]
+    }
+
     /// Whether a face bordering the faces `beside` closes the wall: it borders one on each side.
     fn closed_by(&self, beside: &[usize]) -> bool {
         self.faces.iter().zip(&self.stepped.also).all(|(f, also)| beside.contains(f) || also.iter().any(|g| beside.contains(g)))

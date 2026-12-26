@@ -255,7 +255,7 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "solid.align" => &[("bodies", Body)],
         // Midsurface finds its own pairs of faces in the solid's frame: picked pairs go there,
         // and the command is not taken whole into the active component's frame on top.
-        "surface.midsurface" => &[("pairs", Picks), ("exclude", Picks), ("body", Body)],
+        "surface.midsurface" => &[("pairs", Picks), ("exclude", Picks), ("exclude_pairs", Picks), ("body", Body)],
         // Rebuild Surface refits its faces in their body's own frame, as Offset Faces does.
         "surface.rebuild" => &[("faces", Picks), ("body", Body)],
         // Edit Face moves its face's points in their body's own frame, as Rebuild Surface does.
