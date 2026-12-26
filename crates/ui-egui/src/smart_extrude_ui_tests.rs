@@ -2,7 +2,9 @@
 //! from, a drag into a body cuts and stays a Cut past the far side, and explicit choices win.
 use crate::dialogs::{Dialog, Kind};
 use crate::scenario::Harness;
+use cad_values::Vec3;
 use serde_json::json;
+use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
 
 const JOIN: usize = 1;
@@ -114,15 +116,16 @@ fn reversing_past_the_start_joins_again() {
     assert!((volume(&h) - 20.0 * 20.0 * 16.0).abs() < 1e-6, "{}", volume(&h));
 }
 
-/// Reverse is an explicit choice: the operation stops following the geometry.
+/// Reverse is the user's direction, not their operation (#27060): into the box the operation
+/// still follows the geometry, and it stays automatic through a drag.
 #[test]
-fn an_explicit_reverse_keeps_the_operation() {
+fn an_explicit_reverse_keeps_the_operation_automatic() {
     let mut h = box_with_top_extrude(true);
     h.step(&json!({"widget":"Reverse Direction"})).unwrap();
     h.frames(2);
-    assert_eq!(state(&h), (1, JOIN, false), "reversed into the box, the operation stays as it was");
+    assert_eq!(state(&h), (1, CUT, true), "reversed into the box: Cut");
     drag_to(&mut h, 2.0);
-    assert_eq!(state(&h), (1, JOIN, false));
+    assert_eq!(state(&h), (1, CUT, true), "the direction stays as set; the operation stays automatic");
 }
 
 /// Choose Operation › Cut in the open window, as a person does.
@@ -434,4 +437,201 @@ fn the_extrude_options_show_their_labels_whole() {
             assert!(rect.right() <= clip.right() + 0.5, "{label}: {rect:?} is not clipped by {clip:?}");
         }
     }
+}
+
+// #27060: an extrude whose result overlaps a body defaults to Cut however it got there, until
+// the Operation is chosen by hand.
+
+/// Wait for the window's operation check, then give the window's state.
+fn settled(h: &mut Harness) -> (usize, usize, bool) {
+    for _ in 0..500 {
+        h.frames(1);
+        if !h.app.dialog.as_ref().is_some_and(|d| d.op_auto.pending) {
+            break;
+        }
+    }
+    h.frames(2);
+    state(h)
+}
+
+/// Choose `item` in the combo `label`, as a hand does.
+fn choose(h: &mut Harness, label: &str, item: &str) {
+    h.step(&json!({"click": {"handle": format!("dialog:{label}")}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click": {"handle": format!("dialog:{label}:{item}")}})).unwrap();
+    h.frames(3);
+}
+
+/// A 20 x 20 x 10 box (z 0..10) with a 10 x 10 profile sketched on its side wall (x = 0), the
+/// Extrude window open on it; it points away from the box.
+fn box_with_wall_extrude() -> (Harness, u64) {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0]})).unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane": {"face": [0, 10, 5]}})).unwrap()["sketch"].as_u64().unwrap();
+    let plane = h.app.session.model.state().sketch(sketch).unwrap().plane;
+    let at = |y: f64, z: f64| {
+        let p = plane.to_local(Vec3::new(0.0, y, z));
+        json!([p.x, p.y])
+    };
+    h.app.run("sketch.rectangle.two_point", json!({"p0": at(5.0, 2.0), "p1": at(15.0, 8.0)})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.step(&json!({"start":"solid.extrude"})).unwrap();
+    h.frames(2);
+    (h, sketch)
+}
+
+/// Flip Direction (Reverse Direction) on a profile on the top face turns the extrude into the box.
+#[test]
+fn flipping_a_top_extrude_into_the_box_cuts() {
+    let mut h = box_with_top_extrude(false);
+    assert_eq!(settled(&mut h), (0, JOIN, true), "it opens pointing away from the box");
+    h.step(&json!({"widget":"Reverse Direction"})).unwrap();
+    assert_eq!(settled(&mut h).1, CUT, "flipped into the box");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(h.app.dialog.is_none());
+    assert!((volume(&h) - (4000.0 - 1000.0)).abs() < 1e-6, "a square hole right through: {}", volume(&h));
+}
+
+/// Double-clicking the arrow in the view flips the direction as Reverse Direction does, and the
+/// operation follows the result just the same.
+#[test]
+fn flipping_a_top_extrude_with_the_arrow_into_the_box_cuts() {
+    let mut h = box_with_top_extrude(false);
+    assert_eq!(settled(&mut h), (0, JOIN, true), "it opens pointing away from the box");
+    h.step(&json!({"click":{"handle":"arrow"},"double":true})).unwrap();
+    assert_eq!(settled(&mut h), (1, CUT, true), "flipped into the box by the arrow");
+}
+
+/// The same on a profile on a wall: out of the wall it joins, flipped into the box it cuts,
+/// whichever way the view made it open.
+#[test]
+fn flipping_a_wall_extrude_into_the_box_cuts() {
+    let (mut h, sketch) = box_with_wall_extrude();
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![solidcraft_engine::Sel::Profile { sketch, index: 0 }];
+    let (_, opened, _) = settled(&mut h);
+    if opened == CUT {
+        // It opened pointing into the wall: flip it out first.
+        h.step(&json!({"widget":"Reverse Direction"})).unwrap();
+    }
+    assert_eq!(settled(&mut h).1, JOIN, "pointing out of the wall: Join");
+    h.step(&json!({"widget":"Reverse Direction"})).unwrap();
+    assert_eq!(settled(&mut h).1, CUT, "flipped into the wall");
+    h.step(&json!({"widget":"Reverse Direction"})).unwrap();
+    assert_eq!(settled(&mut h).1, JOIN, "flipped back out");
+}
+
+/// Extent All into the box (flipped) cuts through it.
+#[test]
+fn extent_all_into_the_box_cuts() {
+    let mut h = box_with_top_extrude(false);
+    h.step(&json!({"widget":"Reverse Direction"})).unwrap();
+    choose(&mut h, "Extent Type", "All");
+    assert_eq!(settled(&mut h).1, CUT, "all the way through the box");
+    // Away from the box, All has nothing to cut: it stays a Join.
+    h.step(&json!({"widget":"Reverse Direction"})).unwrap();
+    assert_eq!(settled(&mut h).1, JOIN, "all the way away from the box");
+}
+
+/// Extent All from a profile inside the box (on a plane through it) cuts, whichever way.
+#[test]
+fn extent_all_from_a_profile_inside_the_box_cuts() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0]})).unwrap();
+    h.app.run("sketch.create", json!({"plane":{"origin":[0,0,5],"x_dir":[1,0,0],"y_dir":[0,1,0]}})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[5,5],"p1":[15,15]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.step(&json!({"start":"solid.extrude"})).unwrap();
+    h.frames(2);
+    choose(&mut h, "Extent Type", "All");
+    assert_eq!(settled(&mut h).1, CUT, "up through the box");
+}
+
+/// Symmetric on a profile on the top face goes into the box too: Cut.
+#[test]
+fn symmetric_into_the_box_cuts() {
+    let mut h = box_with_top_extrude(false);
+    choose(&mut h, "Direction", "Symmetric");
+    assert_eq!(settled(&mut h).1, CUT, "half of it goes into the box");
+}
+
+/// Two Sides, the second side into the box, cuts.
+#[test]
+fn two_sides_into_the_box_cut() {
+    let mut h = box_with_top_extrude(false);
+    choose(&mut h, "Direction", "Two Sides");
+    assert_eq!(settled(&mut h).1, CUT, "the second side goes into the box");
+}
+
+/// Set the typed fields of an open Two Sides extrude: Distance, Distance 2 and the offset of To
+/// Object 2.
+fn type_sides(h: &mut Harness, sides: [&str; 3]) {
+    let Some(Dialog { kind: Kind::Extrude { distance, distance2, to_offset2, .. }, .. }) = &mut h.app.dialog else { panic!("extrude dialog") };
+    for (field, text) in [distance, distance2, to_offset2].into_iter().zip(sides) {
+        *field = text.into();
+    }
+    h.frames(2);
+}
+
+/// Two Sides: a sign that turns a side over, or an offset that carries To Object 2's end over the
+/// sketch, decides the operation again. The Cut chosen for the second side into the box does not
+/// stay on an extrude that is wholly above it: that one touches nothing, so it is a New Body.
+#[test]
+fn two_sides_turned_away_from_the_box_stop_cutting() {
+    const NEW: usize = 0;
+    let mut h = box_with_top_extrude(false);
+    choose(&mut h, "Direction", "Two Sides");
+    let mut wrong = Vec::new();
+    for (distance, distance2, expected) in
+        [("10 mm", "5 mm", CUT), ("10 mm", "-15 mm", NEW), ("-5 mm", "-15 mm", CUT), ("10 mm", "-15 mm", NEW), ("10 mm", "5 mm", CUT)]
+    {
+        type_sides(&mut h, [distance, distance2, ""]);
+        let op = settled(&mut h).1;
+        if op != expected {
+            wrong.push(format!("{distance} and {distance2}: {op}, expected {expected}"));
+        }
+    }
+
+    let d = h.app.dialog.as_mut().unwrap();
+    crate::dialogs::set_object(&mut d.inputs, &mut d.active, crate::dialogs::TO_OBJECT2, true);
+    let underside = Sel::Plane { name: "XY".into(), feature: None };
+    d.inputs.iter_mut().find(|i| i.label == crate::dialogs::TO_OBJECT2).unwrap().items = vec![underside];
+    // The box's underside is 10 mm below the sketch: an offset of -2 mm ends 8 mm below it and one
+    // of -25 mm 15 mm above it.
+    for (offset, expected) in [("", CUT), ("-2 mm", CUT), ("-25 mm", NEW), ("-2 mm", CUT)] {
+        type_sides(&mut h, ["10 mm", "5 mm", offset]);
+        let op = settled(&mut h).1;
+        if op != expected {
+            wrong.push(format!("To Object 2 with offset {offset:?}: {op}, expected {expected}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// An Operation chosen by hand stays through every later change.
+#[test]
+fn a_hand_chosen_operation_survives_flip_all_and_symmetric() {
+    for (op, label) in [("Join", JOIN), ("New Body", 0)] {
+        let mut h = box_with_top_extrude(false);
+        choose(&mut h, "Operation", op);
+        assert_eq!(settled(&mut h).1, label, "{op} chosen");
+        h.step(&json!({"widget":"Reverse Direction"})).unwrap();
+        assert_eq!(settled(&mut h).1, label, "{op} after Flip");
+        choose(&mut h, "Extent Type", "All");
+        assert_eq!(settled(&mut h).1, label, "{op} after Extent All");
+        choose(&mut h, "Direction", "Symmetric");
+        assert_eq!(settled(&mut h).1, label, "{op} after Symmetric");
+        drag_to(&mut h, 5.0);
+        assert_eq!(settled(&mut h).1, label, "{op} after a drag");
+    }
+}
+
+/// Cut chosen by hand stays Cut when the extrude then points away from the box.
+#[test]
+fn a_hand_chosen_cut_survives_a_flip_away() {
+    let mut h = box_with_top_extrude(false);
+    choose_cut(&mut h);
+    h.step(&json!({"widget":"Reverse Direction"})).unwrap();
+    assert_eq!(settled(&mut h).1, CUT);
 }

@@ -2117,14 +2117,14 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         d.restore_value_focus = false;
     }
     // Double-clicking the arrow reverses the direction, as the window's Reverse Direction does
-    // (#17402). Symmetric has no direction to reverse.
+    // (#17402): the operation still follows the result (#27060). Symmetric has no direction to
+    // reverse.
     if reverse
-        && let Kind::Extrude { direction, smart, auto_op, .. } = &mut d.kind
+        && let Kind::Extrude { direction, smart, .. } = &mut d.kind
         && let Some(reversed) = reversed_direction(*direction)
     {
         *direction = reversed;
         smart.manual_dir = true;
-        *auto_op = false;
     }
     // A double-click that just reversed the direction leaves Distance 2's side to the next frame.
     if dot_drawn

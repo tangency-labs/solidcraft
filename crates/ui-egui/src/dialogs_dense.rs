@@ -1203,8 +1203,8 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     _ => usize::from(reversed),
                 };
                 d.extra.insert("convention".into(), json!(solidcraft_engine::doc::ExtrudeConvention::TotalDistance));
+                // The direction is the user's now; the operation still follows the result (#27060).
                 smart.manual_dir = true;
-                *auto_op = false;
             }
             *all = extent == 2;
             // To Next: each part of the profile runs on to the first face of a body in its way.
@@ -1287,7 +1287,6 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             // Field renderer keys Options and Advanced independently of conditional picks.
             let Kind::Extrude {
                 direction,
-                auto_op,
                 smart,
                 taper,
                 taper_present,
@@ -1332,8 +1331,8 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             put_keep_removed(&mut d.extra, kept, keep);
             if was_reversed != reverse {
                 *direction = if two_sided(*direction) { if reverse { TWO_SIDES_REVERSED } else { TWO_SIDES } } else { usize::from(reverse) };
+                // A flip is the user's direction; the operation still follows the result (#27060).
                 smart.manual_dir = true;
-                *auto_op = false;
             }
             if was_thin != *thin {
                 set_thin(&mut d.inputs, *thin);

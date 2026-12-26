@@ -938,3 +938,59 @@ fn a_kept_object_height_is_the_models_own() {
     // The near side of the first cylinder and of the second, along X.
     assert!((answers[0] - 65.0).abs() < 1e-9 && (answers[6] - 66.0).abs() < 1e-9, "{answers:?}");
 }
+
+/// #27060: a 40 x 40 x 10 base with a 20 x 20 profile on its top face, and a 20 mm block above
+/// (z 15..35) over the profile; the Extrude dialog open, nothing chosen by hand.
+fn auto_to_scene() -> Harness {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 10, "body_name": "Base"})).unwrap();
+    h.app
+        .run("solid.box", json!({"corner": [10, 10, 15], "length": 20, "width": 20, "height": 20, "body_name": "Block", "operation": "new"}))
+        .unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane": {"face": [20, 20, 10]}, "name": "Top"})).unwrap()["sketch"].as_u64().unwrap();
+    let plane = h.app.session.model.state().sketch(sketch).unwrap().plane;
+    let at = |x: f64, y: f64| {
+        let p = plane.to_local(Vec3::new(x, y, 10.0));
+        json!([p.x, p.y])
+    };
+    h.app.run("sketch.rectangle.two_point", json!({"p0": at(10.0, 10.0), "p1": at(30.0, 30.0)})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.start("solid.extrude");
+    h.frames(2);
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Profile { sketch, index: 0 }];
+    h
+}
+
+fn settled_operation(h: &mut Harness) -> usize {
+    for _ in 0..500 {
+        h.frames(1);
+        if !h.app.dialog.as_ref().is_some_and(|d| d.op_auto.pending) {
+            break;
+        }
+    }
+    h.frames(2);
+    let Some(Kind::Extrude { operation, .. }) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("the extrude dialog") };
+    *operation
+}
+
+/// (#27060) This covers the body's own far face only, which was already a Cut before the fix; it
+/// guards that To Object keeps cutting when picked. A To Object through ANOTHER body stays a Join:
+/// Target Bodies defaults to the profile's own body, so that body is not a target.
+/// To Object on the far face of the body the profile sits on (its bottom) goes through that
+/// body: Cut. To a face away from every body it is a Join.
+#[test]
+fn to_object_through_a_body_to_its_far_face_cuts() {
+    let mut h = auto_to_scene();
+    assert_eq!(settled_operation(&mut h), 1, "it opens as a Join");
+    pick_to(&mut h, Vec3::new(5.0, 5.0, 0.0));
+    assert_eq!(settled_operation(&mut h), 2, "to the bottom face of the base: Cut");
+}
+
+/// An Operation chosen by hand stays when To Object is picked.
+#[test]
+fn a_hand_chosen_operation_survives_to_object() {
+    let mut h = auto_to_scene();
+    set_operation(&mut h, 1);
+    pick_to(&mut h, Vec3::new(5.0, 5.0, 0.0));
+    assert_eq!(settled_operation(&mut h), 1, "Join stays");
+}

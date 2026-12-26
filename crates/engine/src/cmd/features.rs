@@ -654,8 +654,17 @@ pub fn extrude_reach(s: &Session, p: &Value) -> Option<f64> {
         return Some(h).filter(|h| h.is_finite());
     }
     let d = built_length(s, &expr(p, "distance")?).ok()?;
-    let dir = str_(p, "direction").map(str::to_ascii_lowercase);
-    Some(if matches!(dir.as_deref(), Some("negative" | "reverse" | "flip")) { -d } else { d })
+    Some(if negative_direction(p) { -d } else { d })
+}
+
+/// Whether an extrude's `direction` is the negative one.
+fn negative_direction(p: &Value) -> bool {
+    str_(p, "direction").is_some_and(|d| ["negative", "reverse", "flip"].iter().any(|name| d.eq_ignore_ascii_case(name)))
+}
+
+/// Whether an extrude's parameters ask for Through All: `through_all: true` or `extent: through_all`.
+fn through_all_given(p: &Value) -> bool {
+    bool_(p, "through_all").unwrap_or(false) || str_(p, "extent").is_some_and(|e| e.eq_ignore_ascii_case("through_all"))
 }
 
 /// How far past the profile [`auto_operation`] looks for material it starts in.
@@ -827,7 +836,17 @@ fn auto_operation_in(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, fr
     if to_next_given(p) {
         return Some(if inside(base + n * near(d)) { "cut" } else { "join" });
     }
-    if into(d) {
+    // Two Sides: the second side goes into a body as well (#27060). It runs the other way from
+    // the profile, unless a sign or an offset puts both ends on one side: the extrude is then
+    // only what lies between them.
+    let goes_in = match second_reach(s, p, st, base, n, frame, d) {
+        Some(e) if e * d > 0.0 => {
+            let (start, end) = if d.abs() < e.abs() { (d, e) } else { (e, d) };
+            inside(base + n * (start + near(end - start))) || inside(base + n * ((start + end) * 0.5))
+        }
+        second => into(d) || second.is_some_and(into),
+    };
+    if goes_in {
         Some("cut")
     } else {
         // A profile can meet material along its side, or only around part of a
@@ -835,6 +854,39 @@ fn auto_operation_in(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, fr
         // Default additions to Join and let the boolean merge the actual geometry.
         Some("join")
     }
+}
+
+/// Where a Two Sides extrude's second side ends along `n` from `base`, where the extrude starts,
+/// as the evaluator builds it: To Object 2 moved by its offset, Through All 2 away from the first
+/// side (which reaches `first`), or Distance 2, signed, on the side [`solidcraft_doc::second_side`]
+/// gives it. `None` for a one-sided extrude.
+fn second_reach(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, base: Vec3, n: Vec3, frame: u64, first: f64) -> Option<f64> {
+    let reach = if let Some(to2) = p.get("to2") {
+        let level = match object_target(s, to2, base, n, frame)? {
+            ObjectTarget::Point(t) => solidcraft_kernel::affine::distance_along(base.into(), n.into(), t.into()),
+            ObjectTarget::Level(h) => h,
+        };
+        let offset = expr(p, "to_offset2").and_then(|e| built_length(s, &e).ok()).unwrap_or(0.0);
+        // Past the object by the offset, in the direction travelled.
+        level + if level >= 0.0 { offset } else { -offset }
+    } else if bool_(p, "through_all2").unwrap_or(false) {
+        solidcraft_doc::second_side(first, false, true) * all_reach(st, base)
+    } else {
+        let follows_first = p.get("to").is_some() || through_all_given(p);
+        built_length(s, &expr(p, "distance2")?).ok()? * solidcraft_doc::second_side(first, negative_direction(p), follows_first)
+    };
+    Some(reach).filter(|r| r.is_finite() && r.abs() > 1e-9)
+}
+
+/// How far from `base` the model's bodies reach: past every one of them.
+fn all_reach(st: &solidcraft_doc::ModelState, base: Vec3) -> f64 {
+    st.bodies
+        .iter()
+        .filter_map(|b| b.body.exact_bounds().ok())
+        .filter(|bb| !bb.is_empty())
+        .map(|bb| bb.center().dist(base) + bb.diagonal())
+        .filter(|r| r.is_finite())
+        .fold(1.0, f64::max)
 }
 
 /// The box outside which [`solidcraft_kernel::Body::classify_point`] never finds `body`'s
@@ -866,20 +918,11 @@ pub(crate) fn auto_operation_point_tests() -> usize {
 /// direction: past every body of the model. Without it `auto` could not tell a cut through
 /// a part from an addition and made a separate body.
 fn through_all_reach(st: &solidcraft_doc::ModelState, p: &Value, base: Vec3) -> Option<f64> {
-    let through_all = bool_(p, "through_all").unwrap_or(false) || str_(p, "extent").is_some_and(|e| e.eq_ignore_ascii_case("through_all"));
-    if !through_all && !to_next_given(p) {
+    if !through_all_given(p) && !to_next_given(p) {
         return None;
     }
-    let reach = st
-        .bodies
-        .iter()
-        .filter_map(|b| b.body.exact_bounds().ok())
-        .filter(|bb| !bb.is_empty())
-        .map(|bb| bb.center().dist(base) + bb.diagonal())
-        .filter(|r| r.is_finite())
-        .fold(1.0, f64::max);
-    let dir = str_(p, "direction").map(str::to_ascii_lowercase);
-    Some(if matches!(dir.as_deref(), Some("negative" | "reverse" | "flip")) { -reach } else { reach })
+    let reach = all_reach(st, base);
+    Some(if negative_direction(p) { -reach } else { reach })
 }
 
 /// Whether a solid extrude's parameters ask for To Next: `to_next: true` or `extent: to_next`.

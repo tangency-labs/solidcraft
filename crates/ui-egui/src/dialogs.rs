@@ -8360,6 +8360,35 @@ fn auto_operation(app: &SolveApp, d: &mut Dialog) {
         smart.start = start;
         smart.latch = None;
     }
+    // A new direction (Symmetric, Two Sides) or extent (All, To Next, To Object, a second side)
+    // reaches elsewhere: the latch was decided for the old one (#27060).
+    // So does a sign that turns one of Two Sides over, and To Object 2's object or offset. How long
+    // Distance 2 is does not count: a Join does not turn into a Cut by a longer second side.
+    let turned = match &d.kind {
+        Kind::Extrude { distance2, direction, .. } if two_sided(*direction) => {
+            let back = crate::length_input::eval_or_zero(&app.session.doc, distance2, ValueKind::Length).is_ok_and(|v| v < 0.0);
+            Some([dist < 0.0, back])
+        }
+        _ => None,
+    };
+    let mode = json!([
+        params.get("direction"),
+        params.get("extent"),
+        params.get("through_all"),
+        params.get("to_next"),
+        params.get("to").is_some(),
+        params.get("through_all2"),
+        params.get("to2"),
+        params.get("to_offset2"),
+        params.get("distance2").is_some(),
+        turned
+    ]);
+    if let Kind::Extrude { smart, .. } = &mut d.kind
+        && smart.mode != mode
+    {
+        smart.mode = mode;
+        smart.latch = None;
+    }
     // Showing or hiding a body changes what the extrude meets: the latch was decided among the
     // bodies shown before (#9919).
     let shown = solidcraft_engine::shown_scope(&app.session);
