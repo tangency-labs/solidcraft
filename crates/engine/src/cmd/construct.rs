@@ -433,11 +433,16 @@ fn geo_in(s: &Session, v: Option<&Value>, cmd: &str, what: &str, st: &solidcraft
         return Err(bad(cmd, format!("faces of several bodies meet at `{what}` ({}): name one with `body`", g.face_bodies(st).join(", "))));
     }
     // A construction's picks are read where the design places the bodies (`frames::pending_pick_frame`).
+    // A point of an edge or a face, such as its middle, goes there with the edge or the face.
+    let picked = match &g {
+        GeoRef::Snap { of, .. } => of.as_ref(),
+        g => g,
+    };
     if cmd.starts_with("construct.")
-        && let GeoRef::Face { at, .. } | GeoRef::Edge { at, .. } | GeoRef::Vertex { at, .. } = &mut g
+        && let GeoRef::Face { at, .. } | GeoRef::Edge { at, .. } | GeoRef::Vertex { at, .. } = picked
         && let Some(m) = crate::frames::pending_pick_frame(s, *at)
     {
-        *at = solidcraft_doc::apply_point(&m, *at);
+        g.map_points(&mut |p| *p = solidcraft_doc::apply_point(&m, *p), &mut |_| {});
     }
     Ok(g)
 }

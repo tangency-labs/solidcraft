@@ -299,7 +299,7 @@ crate::dialog_descriptor::dialog_descriptors! {
             tangent: bool = false => *tangent,
         } => if *tangent { json!({"angle": angle, "tangent": true}) } else { json!({"angle": angle}) };
         // A point picked as well puts the plane through it instead of at the distance.
-        OffsetPlane("construct.plane.offset", "OFFSET PLANE", [("Plane", PLANES | PLANAR_FACES, false), ("Through point", selection::VERTICES | selection::POINTS | selection::SNAP_POINTS, false)],
+        OffsetPlane("construct.plane.offset", "OFFSET PLANE", [("Plane", PLANES | PLANAR_FACES, false), (SelInput::point("Through point"))],
             FeatureKind::ConstructionPlane { plane: PlaneRef::Offset { distance, .. } }) {
             offset: String = "0 mm".into() => shown_expr(distance, ValueKind::Length),
         } => json!({"offset": offset});
@@ -312,7 +312,7 @@ crate::dialog_descriptor::dialog_descriptors! {
         } => json!({"angle": angle, "direction_only": direction_only});
         // With a reference plane, the plane touches where the face turns towards it (#8822); with
         // a point, where the point is, following it round a smooth side (#26900).
-        TangentPlane("construct.plane.tangent", "TANGENT PLANE", [("Face", FACES, false), ("Reference plane", PLANES | PLANAR_FACES, false), ("At point", selection::VERTICES | selection::POINTS | selection::CONSTRUCTION_POINTS | selection::SNAP_POINTS, false)],
+        TangentPlane("construct.plane.tangent", "TANGENT PLANE", [("Face", FACES, false), ("Reference plane", PLANES | PLANAR_FACES, false), (SelInput::point("At point"))],
             FeatureKind::ConstructionPlane { plane: PlaneRef::Tangent { angle, .. } }) {
             angle: String = "0 deg".into() => angle.as_ref().map_or_else(|| "0 deg".to_string(), ToString::to_string),
         } => json!({"angle": angle});
@@ -1903,7 +1903,7 @@ impl Dialog {
             }
             id if construct_picks(id).is_some() => {
                 let (command, title, picks) = construct_picks(id)?;
-                let inputs = picks.iter().map(|(label, accept, _, many)| SelInput::new(label, *accept, *many)).collect();
+                let inputs = picks.iter().map(|(label, takes, _, many)| takes.input(label, *many)).collect();
                 let keys = picks.iter().map(|(_, _, key, _)| *key).collect();
                 let along = command == "construct.point.along_path";
                 let t = along.then(|| "0.5".to_string());
@@ -6293,6 +6293,10 @@ fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> 
     // An edited Plane at Angle's saved fixed plane goes once another Plane is picked (#29494).
     if matches!(d.kind, Kind::AnglePlane { .. }) && index == 0 {
         return Some("base");
+    }
+    // So does its saved pivot, once another point is picked.
+    if matches!(d.kind, Kind::AnglePlane { .. }) && d.inputs.get(index).is_some_and(|i| i.label == "Pivot") {
+        return Some("pivot");
     }
     if let Kind::Construct {
         command:
@@ -12959,7 +12963,11 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 }
             }
             if *direction_only && let Some(pivot) = angle_pivot(d) {
-                p["pivot"] = construct_ref(app, pivot)?;
+                // An edited plane's saved pivot, until another is picked.
+                p["pivot"] = match d.extra.get("pivot") {
+                    Some(saved) => saved.clone(),
+                    None => construct_ref(app, pivot)?,
+                };
             }
             ("construct.plane.at_angle", p)
         }
@@ -13823,6 +13831,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             // So is an older Offset Plane's kept origin: it goes as `centred` (above).
             if matches!(d.kind, Kind::OffsetPlane { .. }) && k == "keep_origin" {
+                continue;
+            }
+            // An edited Plane at Angle's saved pivot goes with its pick (above), or not at all.
+            if matches!(d.kind, Kind::AnglePlane { .. }) && k == "pivot" {
                 continue;
             }
             if fillet && !dense::fillet_option_applies(&d.extra, k) {
@@ -14828,23 +14840,44 @@ fn emboss_face_sel(s: &Session, component: u64, face: &solidcraft_engine::doc::E
     Some(Sel::Face { body: world_name, index, point })
 }
 
+/// What an input of a construct tool takes.
+enum Takes {
+    /// One point ([`SelInput::scan_point`]).
+    Point,
+    /// These kinds, for no shared purpose.
+    Kinds(Accept),
+}
+
+impl Takes {
+    fn input(&self, label: &'static str, many: bool) -> SelInput {
+        match self {
+            Takes::Point => SelInput { multi: many, ..SelInput::scan_point(label) },
+            Takes::Kinds(accept) => SelInput::new(label, *accept, many),
+        }
+    }
+}
+
 /// The construct tools that take only picks (#2474, #2494): their command, dialog title and
 /// inputs as (label, what it accepts, parameter, whether it takes any number of picks). Offset
 /// Plane, Midplane, Plane Along Path and Plane At Angle have dialogs of their own.
 ///
 /// An input that takes any number of picks fills a list parameter: everything picked goes into
 /// it, in the order it was picked. Only the average of points does, and its order means nothing.
-fn construct_picks(id: &str) -> Option<(&'static str, &'static str, &'static [(&'static str, Accept, &'static str, bool)])> {
-    const PLANE: Accept = PLANES | PLANAR_FACES;
-    const POINT: Accept = selection::VERTICES | selection::POINTS | selection::CONSTRUCTION_POINTS | selection::SNAP_POINTS | selection::CLOUD_POINTS;
-    const LINE: Accept = EDGES | AXES;
-    const CURVE: Accept = EDGES | CURVES;
+fn construct_picks(id: &str) -> Option<(&'static str, &'static str, &'static [(&'static str, Takes, &'static str, bool)])> {
+    use Takes::Kinds;
+    const PLANE: Takes = Kinds(PLANES | PLANAR_FACES);
+    const POINT: Takes = Takes::Point;
+    const LINE: Takes = Kinds(EDGES | AXES);
+    const PATH: Takes = Kinds(EDGES | CURVES);
+    const CURVE: Takes = Kinds(EDGES | CURVES | AXES);
     Some(match id {
-        "construct.axis.through_cylinder" => ("construct.axis.through_cylinder", "AXIS THROUGH CYLINDER", &[("Face", FACES | EDGES, "face", false)]),
+        "construct.axis.through_cylinder" => {
+            ("construct.axis.through_cylinder", "AXIS THROUGH CYLINDER", &[("Face", Kinds(FACES | EDGES), "face", false)])
+        }
         "construct.axis.normal_to_face" => (
             "construct.axis.normal_to_face",
             "AXIS PERPENDICULAR TO FACE OR PLANE",
-            &[("Face or plane", FACES | PLANES, "face", false), ("Point", POINT, "point", false)],
+            &[("Face or plane", Kinds(FACES | PLANES), "face", false), ("Point", POINT, "point", false)],
         ),
         "construct.axis.two_planes" => {
             ("construct.axis.two_planes", "AXIS THROUGH TWO PLANES", &[("First plane", PLANE, "a", false), ("Second plane", PLANE, "b", false)])
@@ -14854,27 +14887,25 @@ fn construct_picks(id: &str) -> Option<(&'static str, &'static str, &'static [(&
         }
         "construct.axis.edge" => ("construct.axis.edge", "AXIS THROUGH EDGE", &[("Edge", LINE, "edge", false)]),
         "construct.point.vertex" => ("construct.point.vertex", "POINT AT VERTEX", &[("Point", POINT, "point", false)]),
-        "construct.point.two_edges" => (
-            "construct.point.two_edges",
-            "POINT THROUGH TWO EDGES",
-            &[("First edge", CURVE | AXES, "a", false), ("Second edge", CURVE | AXES, "b", false)],
-        ),
+        "construct.point.two_edges" => {
+            ("construct.point.two_edges", "POINT THROUGH TWO EDGES", &[("First edge", CURVE, "a", false), ("Second edge", CURVE, "b", false)])
+        }
         "construct.point.three_planes" => (
             "construct.point.three_planes",
             "POINT THROUGH THREE PLANES",
             &[("First plane", PLANE, "a", false), ("Second plane", PLANE, "b", false), ("Third plane", PLANE, "c", false)],
         ),
-        "construct.point.center" => ("construct.point.center", "POINT AT CENTER", &[("Circle or sphere", FACES | CURVE, "of", false)]),
-        "construct.point.edge_plane" => {
-            ("construct.point.edge_plane", "POINT AT EDGE AND PLANE", &[("Edge", CURVE | AXES, "edge", false), ("Plane", PLANE, "plane", false)])
+        "construct.point.center" => {
+            ("construct.point.center", "POINT AT CENTER", &[("Circle or sphere", Kinds(FACES | EDGES | CURVES), "of", false)])
         }
-        "construct.point.along_path" => ("construct.point.along_path", "POINT ALONG PATH", &[("Path", CURVE, "path", false)]),
+        "construct.point.edge_plane" => {
+            ("construct.point.edge_plane", "POINT AT EDGE AND PLANE", &[("Edge", CURVE, "edge", false), ("Plane", PLANE, "plane", false)])
+        }
+        "construct.point.along_path" => ("construct.point.along_path", "POINT ALONG PATH", &[("Path", PATH, "path", false)]),
         "construct.point.average" => ("construct.point.average", "POINT AT AVERAGE OF POINTS", &[("Points", POINT, "points", true)]),
-        "construct.plane.axis_point" => (
-            "construct.plane.axis_point",
-            "cmd.construct.plane.axis_point",
-            &[("Axis", LINE | CURVES, "axis", false), ("Point", POINT, "point", false)],
-        ),
+        "construct.plane.axis_point" => {
+            ("construct.plane.axis_point", "cmd.construct.plane.axis_point", &[("Axis", CURVE, "axis", false), ("Point", POINT, "point", false)])
+        }
         "construct.plane.two_edges" => {
             ("construct.plane.two_edges", "PLANE THROUGH TWO EDGES", &[("First edge", LINE, "a", false), ("Second edge", LINE, "b", false)])
         }
@@ -14889,7 +14920,7 @@ fn construct_picks(id: &str) -> Option<(&'static str, &'static str, &'static [(&
         "construct.plane.square_to_line" => (
             "construct.plane.square_to_line",
             "cmd.construct.plane.square_to_line",
-            &[("Line", LINE | CURVES, "line", false), ("Point", POINT, "point", false)],
+            &[("Line", CURVE, "line", false), ("Point", POINT, "point", false)],
         ),
         _ => return None,
     })
@@ -15180,6 +15211,11 @@ pub(crate) fn angle_pivot(d: &Dialog) -> Option<&Sel> {
         return None;
     }
     d.inputs.iter().find(|i| i.label == "Pivot").and_then(|i| i.items.first())
+}
+
+/// Show Plane at Angle's Pivot row, or put it away with its pick.
+pub(crate) fn show_angle_pivot(d: &mut Dialog, on: bool) {
+    d.mode_drafts.pick_as(&mut d.inputs, &mut d.active, "Pivot", || SelInput::point("Pivot").follows_control(), on);
 }
 
 /// The direction the Plane at Angle dialog turns about for the sketch line `sel`, drawn along
@@ -17369,10 +17405,15 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 }
             }
             if *direction_only {
-                const PIVOT: Accept = selection::VERTICES | selection::POINTS | selection::CONSTRUCTION_POINTS;
-                set_object_accepting(&mut d.inputs, &mut d.active, "Pivot", PIVOT, true);
+                show_angle_pivot(&mut d, true);
                 if let Some(inp) = d.inputs.iter_mut().find(|i| i.label == "Pivot") {
                     inp.items = pivot.as_deref().and_then(|g| point_sel(s, g)).into_iter().collect();
+                    // The pick only shows where the pivot was: a middle or a centre sent as that
+                    // place would become the nearest vertex. The saved reference is sent until
+                    // another point is picked, in the component's own frame, as the base is.
+                    if !inp.items.is_empty() {
+                        d.extra.insert("pivot".into(), serde_json::to_value(pivot).ok()?);
+                    }
                 }
             }
             d

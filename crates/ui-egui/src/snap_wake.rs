@@ -79,6 +79,13 @@ fn input_takes(app: &SolveApp) -> bool {
     d.active_input().is_some_and(|i| i.accept & crate::selection::SNAP_POINTS != 0) && !(joint && app.ui.pick_off.iter().any(|x| x == "vertices"))
 }
 
+/// Whether the active dialog input is a field for one point of the model (`SelInput::point`).
+/// Where its command keeps the point, the middle of an edge follows the edge; Cell Grid and Living
+/// Hinge keep only the place, of the middle as of a corner or a circle's centre.
+fn keeps_point(app: &SolveApp) -> bool {
+    app.dialog.as_ref().and_then(|d| d.active_input()).is_some_and(|i| i.purpose == crate::selection::Purpose::Point)
+}
+
 /// Whether a sketch tool that places points is active (2D or 3D).
 fn sketch_drawing(app: &SolveApp) -> bool {
     app.session.active_sketch.is_some() && app.tool.as_ref().is_some_and(|t| crate::sketch_tools::places_points(t) || crate::sketch3d::drawing(app))
@@ -129,7 +136,9 @@ fn same_item(a: &Sel, b: &Sel) -> bool {
 ///
 /// A sketch curve under the pointer wakes its points even where the input doesn't take the
 /// curve itself (Move's points), so it is looked for among all the hits (`hits`), not only the
-/// hover.
+/// hover. So does an edge in a field for one point of the model ([`keeps_point`]), which takes no
+/// edges: the hover never holds a straight one there, and its middle could not be picked
+/// (#39319).
 ///
 /// In a joint origin input snap points belong to a face (#11476): an edge, or a body vertex that
 /// isn't a woken point, stands for the flat face beside it ([`face_context`]; `hits` again),
@@ -175,8 +184,12 @@ pub fn update(app: &mut SolveApp, hits: &[Hit], keep: bool, near: Option<(&Proj,
         Some(h) => item_of(app, h),
         None => None,
     };
-    let curve = hits.iter().find_map(|h| item_of(app, h)).filter(|i| matches!(i, Sel::ExternalSketchCurve { .. }));
-    let Some(item) = curve.or(hovered) else { return };
+    let edges = keeps_point(app);
+    let under = hits
+        .iter()
+        .find_map(|h| item_of(app, h))
+        .filter(|i| matches!(i, Sel::ExternalSketchCurve { .. }) || (edges && matches!(i, Sel::Edge { .. })));
+    let Some(item) = under.or(hovered) else { return };
     if app.viewport.woken.has(&item) || app.viewport.woken.kept_over.as_ref().is_some_and(|k| same_item(k, &item)) {
         return;
     }
@@ -385,16 +398,38 @@ fn shown_rims(app: &SolveApp) -> Vec<(Vec3, Vec3)> {
     }
 }
 
-/// How many woken points a dialog remembers (the oldest are forgotten first).
+/// How many woken points a dialog remembers besides the picked ones (the oldest are forgotten
+/// first).
 const REMEMBERED: usize = 256;
 
-/// Remember points woken by `item`, for [`snapped`].
+/// Remember points woken by `item`, for [`snapped`]. A point the dialog holds as a pick stays,
+/// however many others wake after it: the pick is only its place, and without the item that woke
+/// it an edge's middle would be sent as a vertex, which is the nearest corner.
 fn remember(app: &mut SolveApp, item: &Sel, points: &[SnapPoint]) {
     let seen = &mut app.viewport.snapped;
     seen.retain(|(_, p)| !points.iter().any(|q| q.at == p.at));
     seen.extend(points.iter().map(|p| (item.clone(), p.clone())));
-    let over = seen.len().saturating_sub(REMEMBERED);
-    seen.drain(..over);
+    if seen.len() <= REMEMBERED {
+        return;
+    }
+    let picks: Vec<Vec3> = app
+        .dialog
+        .iter()
+        .flat_map(|d| &d.inputs)
+        .flat_map(|i| &i.items)
+        .filter_map(|s| match s {
+            Sel::Vertex { point, .. } => Some(*point),
+            _ => None,
+        })
+        .collect();
+    // The picks don't count: a field that holds more of them than this still remembers the points
+    // just woken, which the next click can take.
+    let mut over = seen.iter().filter(|(_, p)| !picks.contains(&p.at)).count().saturating_sub(REMEMBERED);
+    seen.retain(|(_, p)| {
+        let forget = over > 0 && !picks.contains(&p.at);
+        over -= usize::from(forget);
+        !forget
+    });
 }
 
 /// The snap point picked at `at` while this dialog was open, and the item that woke it.

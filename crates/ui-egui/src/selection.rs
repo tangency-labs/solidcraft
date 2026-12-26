@@ -114,6 +114,9 @@ pub const FEATURES: Accept = 1024;
 /// Bodies (viewport or browser) and/or upstream timeline features whose live created bodies are
 /// resolved dynamically on rebuild.
 pub const BODY_OR_FEATURE: Accept = BODIES | FEATURES;
+/// What a point field of the construction tools takes: [`POINT_PICKS`], and the sampled points of
+/// a point cloud, which keep their place.
+pub const SCAN_POINT_PICKS: Accept = POINT_PICKS | CLOUD_POINTS;
 /// Points of the sketch being modified; unlike POINTS these never enable cross-sketch picking.
 pub const SKETCH_POINTS: Accept = 2048;
 /// The origin point, picked as a vertex of no body (in the viewport or the browser's Origin).
@@ -139,6 +142,11 @@ pub const CURVE_PLACES: Accept = 524288;
 /// has an axis (a straight or circular edge, a cylinder, cone or torus face; the dialog takes
 /// only those, `Dialog::candidate_on`).
 pub const AXIS_PICKS: Accept = AXES | EDGES | FACES;
+/// What a field for one point of the model takes (Offset Plane's Through point, Plane at Angle's
+/// Pivot, Cell Grid's Anchor): a vertex, a sketch point, a construction point, a snap point (the
+/// middle of an edge, a circle's centre) and the origin. A round edge stands for its centre
+/// (`Dialog::circle_centre_pick`), so edges are not among the kinds.
+pub const POINT_PICKS: Accept = VERTICES | POINTS | CONSTRUCTION_POINTS | SNAP_POINTS | ORIGIN;
 
 /// What a pick field is for. The purpose decides the field's filter, its hint, what it draws in
 /// the view and how its chips read, so every field of one purpose behaves the same (#39314).
@@ -150,6 +158,8 @@ pub enum Purpose {
     Other,
     /// One axis in space ([`SelInput::axis`]).
     Axis,
+    /// One point of the model ([`SelInput::point`]).
+    Point,
 }
 
 /// One selection input of a command dialog ("Profiles", "Edges", "Plane", ...).
@@ -236,9 +246,21 @@ impl SelInput {
         SelInput { purpose: Purpose::Axis, ..SelInput::new(label, AXIS_PICKS, false) }
     }
 
+    /// A field for one point of the model: it takes [`POINT_PICKS`]. Only for a command that keeps
+    /// what was picked, or that says it keeps the place alone.
+    pub fn point(label: &'static str) -> SelInput {
+        SelInput { purpose: Purpose::Point, ..SelInput::new(label, POINT_PICKS, false) }
+    }
+
     /// Is this a field for an axis ([`SelInput::axis`])?
     pub fn is_axis(&self) -> bool {
         self.purpose == Purpose::Axis
+    }
+
+    /// A field for one point of the model or of a point cloud ([`SCAN_POINT_PICKS`]), otherwise as
+    /// [`SelInput::point`].
+    pub fn scan_point(label: &'static str) -> SelInput {
+        SelInput { accept: SCAN_POINT_PICKS, ..SelInput::point(label) }
     }
 
     /// This input drawn by the control that shows it (see [`SelInput::follows_control`]).
@@ -302,8 +324,13 @@ impl SelInput {
     /// here so every path into a `SNAPS` input shares one definition. Only an input that takes
     /// exactly the joint-origin kinds: one that takes more besides them (Measure's items take
     /// sketch curves too) handles them itself.
+    ///
+    /// A field for one point of the model ([`SelInput::point`]) has no reference to a sketch point
+    /// on another copy of its part, which `fits` lets through with the snap points: OK would fail
+    /// on it.
     pub fn rejects(&self, sel: &Sel) -> bool {
         (self.accept == crate::dialogs_assembly::SNAPS && matches!(sel, Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. }))
+            || (self.purpose == Purpose::Point && matches!(sel, Sel::PlacedSketchPoint { .. }))
             // A curve or point of the open sketch itself, as a pre-selection or a marquee has it.
             || (self.other_sketches
                 && matches!(sel, Sel::SketchCurve { sketch: None, .. } | Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. }))

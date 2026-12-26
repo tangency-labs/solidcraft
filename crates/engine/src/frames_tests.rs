@@ -3099,6 +3099,9 @@ fn construction_picks_on_a_part_whose_move_is_pending_are_found_where_the_design
         // The plane halfway between the block's ends, and the block's top corner.
         run(&mut s, "construct.plane.midplane", json!({"a": {"face": at(0.0, 10.0, 5.0)}, "b": {"face": at(30.0, 10.0, 5.0)}, "name": "Half"}));
         run(&mut s, "construct.point.vertex", json!({"point": {"vertex": at(30.0, 20.0, 10.0)}, "name": "Corner"}));
+        // The middle of its top front edge, 30 long, as the window gives it: the edge picked 12 along.
+        let middle = json!({"type": "snap", "of": {"type": "edge", "at": at(12.0, 0.0, 10.0)}, "kind": "middle", "at": at(15.0, 0.0, 10.0)});
+        run(&mut s, "construct.point.vertex", json!({"point": middle, "name": "Middle"}));
         let plane = |name: &str| construction_planes(&s).into_iter().find(|(_, n, _)| n == name).map(|(.., p)| p).unwrap();
         let touch = plane("Touch");
         assert!(
@@ -3113,8 +3116,9 @@ fn construction_picks_on_a_part_whose_move_is_pending_are_found_where_the_design
         let (_, _, o, d) = construction_axes(&s).into_iter().find(|(_, n, ..)| n == "Spin").unwrap();
         let off = placed(50.0, 10.0, 0.0) - o;
         assert!(d.dot(turned(0.0, 0.0, 1.0)).abs() > 1.0 - 1e-9 && (off - d * off.dot(d)).length() < 1e-6, "{placing:?}: {o:?} {d:?}");
-        let (.., corner) = construction_points(&s).into_iter().find(|(_, n, _)| n == "Corner").unwrap();
-        assert!(near(corner, placed(30.0, 20.0, 10.0)), "{placing:?}: {corner:?}");
+        let point = |name: &str| construction_points(&s).into_iter().find(|(_, n, _)| n == name).map(|(.., p)| p).unwrap();
+        assert!(near(point("Corner"), placed(30.0, 20.0, 10.0)), "{placing:?}: {:?}", point("Corner"));
+        assert!(near(point("Middle"), placed(15.0, 0.0, 10.0)), "{placing:?}: {:?}", point("Middle"));
     }
 }
 
