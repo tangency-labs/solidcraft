@@ -154,115 +154,144 @@ fn a_weighted_profile_made_now_in_a_saved_design_is_exact() {
     assert_eq!(chords(&s, "Drawn"), [true; 4]);
 }
 
-/// `spline-crosses-itself-0.73.0.sc`, saved by the 0.73.0 release CLI: the sketch Through is the
-/// closed quartic `(1, 0.2) b + (−0.6, 2.2) t b`, `b = 300 t (t − 0.3)(t − 1)`, which passes its own end
-/// at t = 0.3, and Crossing the open cubic (0, 0), (80, 40), (−50, 40), (30, 0), which crosses itself,
-/// with a line from end to end. Each is extruded 10 whole (Rounds, Loop) and 20 by a pick of its
-/// first region (Picked rounds, Picked loop). 0.73.0 found one region in each, the quartic's two
-/// rounds as one with one wall, and the cubic's loop alone with its wall in chords.
+/// `plain-splines-through-themselves-0.73.0.sc`, saved by the 0.73.0 release CLI: designs on splines
+/// without weights that cross themselves, pass their own end or only close on themselves in one
+/// span. 0.73.0 loses or joins some of their regions (#41751), and these features stand on
+/// that:
+/// - Lofted through its end, Coil: the closed quartic through its own end at t = 0.3, one profile
+///   there, lofted to a circle and coiled a quarter turn;
+/// - Lofted crossing: an open cubic that crosses itself, closed by a line, one profile there;
+/// - Large round, Small round: two of the rounds of the closed quintic through its own end at 0.3 and
+///   0.5, each picked, and saved with as many times its curve as it has chords;
+/// - Drop, Rounded drop: a closed cubic with a sharp tip, drawn clockwise, its wall in chords, and
+///   the same with the upright edge at the tip rounded;
+/// - Both: a drop whose tip is the corner of a rectangle, picked as one region with it;
+/// - Plate, Edge: a drop as the hole of a plate whose side its tip touches, and one beside a
+///   rectangle whose side its tip touches, which 0.73.0 leaves out.
 ///
-/// This build finds two in each: the rounds of `1.16 · 300² ∫ (t (t − 0.3)(t − 1))² dt = 6.1369303` and
-/// `257.3487840` (from 0 to 0.3 and on to 1), and the cubic's loop `(3000/7) √(5/7) = 362.2089663` with
-/// the region beside it, 240 less. So each body comes out differently: that is said, the loops
-/// are kept as saved, and Undo shows them rebuilt. A pick of the quartic is both of its rounds, with
-/// a note; one of the cubic alone is its loop still.
+/// Weighted splines alone are read in a new way, so every body stays, and nothing is said.
 #[test]
-fn a_spline_that_crosses_itself_saved_by_0_73_0_says_its_regions_came_out_differently() {
-    let volumes = |s: &mut Session| -> Vec<(String, u64, f64)> {
+fn plain_splines_through_themselves_saved_by_0_73_0_stay() {
+    let saved = [
+        ("Lofted through its end", 3, 5338.582067189067),
+        ("Lofted crossing", 341, 8318.98403051754),
+        ("Coil", 3, 17383.77038918295),
+        ("Large round", 1305, 3800.3549535665275),
+        ("Small round", 263, 31.722001539832895),
+        ("Drop", 298, 4499.743199934283),
+        ("Rounded drop", 285, 8875.91063480674),
+        ("Both", 9, 8500.0),
+        ("Plate", 7, 59500.0),
+        ("Edge", 6, 8000.0),
+    ];
+    let is_saved = |s: &mut Session, when: &str| {
+        let said: Vec<_> =
+            s.model.results.iter().filter_map(|r| r.error.as_ref().or(r.warning.as_ref()).map(|e| format!("{}: {e}", r.name))).collect();
+        assert!(said.is_empty(), "{when}: {said:?}");
         let m = run(s, "inspect.measure", json!({}));
-        let body = |b: &Value| (b["name"].as_str().unwrap().into(), b["faces"].as_u64().unwrap(), b["volume_mm3"].as_f64().unwrap());
-        m["bodies"].as_array().unwrap().iter().map(body).collect()
+        let bodies = m["bodies"].as_array().unwrap();
+        assert_eq!(bodies.len(), saved.len(), "{when}: {m}");
+        for (name, faces, volume) in saved {
+            let b = bodies.iter().find(|b| b["name"] == name).unwrap_or_else(|| panic!("{when}: no {name}"));
+            let got = b["volume_mm3"].as_f64().unwrap();
+            assert!(b["faces"] == faces && rel(got, volume) < 1e-9, "{when}: {name}: {b}");
+        }
     };
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spline-crosses-itself-0.73.0.sc");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/plain-splines-through-themselves-0.73.0.sc");
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
-    let saved =
-        [("Rounds", 3, 2634.857142857), ("Picked rounds", 3, 5269.714285714), ("Loop", 341, 3621.931912280), ("Picked loop", 341, 7243.863824561)];
-    let is_saved = |when: &str, got: &[(String, u64, f64)], names: &[&str]| {
-        for (name, faces, volume) in saved.iter().filter(|(name, ..)| names.contains(name)) {
-            let (_, f, v) = got.iter().find(|b| b.0 == *name).unwrap_or_else(|| panic!("{when}: no {name}: {got:?}"));
-            assert!(f == faces && rel(*v, *volume) < 1e-9, "{when}: {name}: {got:?}");
-        }
-    };
-    let shown = volumes(&mut s);
-    assert_eq!(shown.len(), 4, "{shown:?}");
-    is_saved("shown at first", &shown, &["Rounds", "Picked rounds", "Loop", "Picked loop"]);
-
-    let said = s.settle_recheck(true).join(" ");
-    for (name, ..) in saved {
-        assert!(said.contains(&format!("{name} came out differently")), "{name}: {said}");
-    }
-    is_saved("kept", &volumes(&mut s), &["Loop", "Picked loop"]);
-
-    run(&mut s, "edit.undo", json!({}));
-    let mut rebuilt = volumes(&mut s);
-    rebuilt.sort_by(|a, b| a.2.total_cmp(&b.2));
-    let (small, large, round) = (6.136930285714, 257.348784, 3000.0 / 7.0 * (5.0f64 / 7.0).sqrt());
-    // Two flat ends, and a wall for each of the loop's pieces: two of the curve, and the line.
-    let want = [
-        (4, 10.0 * small),
-        (4, 20.0 * small),
-        (5, 10.0 * (round - 240.0)),
-        (4, 10.0 * large),
-        (4, 10.0 * round),
-        (4, 20.0 * large),
-        (4, 20.0 * round),
-    ];
-    assert_eq!(rebuilt.len(), want.len(), "{rebuilt:?}");
-    for (got, (faces, volume)) in rebuilt.iter().zip(want) {
-        assert!(got.1 == faces && rel(got.2, volume) < 1e-6, "{got:?} against {faces} faces, {volume}: {rebuilt:?}");
-    }
-    let warned: Vec<&str> = s.model.results.iter().filter_map(|r| r.warning.as_deref()).filter(|w| w.contains("crosses itself")).collect();
-    let note = "`s1` of Through crosses itself, so it bounds 2 regions; using each of them";
-    assert!(warned.len() == 1 && warned[0].contains(note), "{warned:?}");
+    is_saved(&mut s, "shown at first");
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty() && !s.is_dirty(), "nothing came out differently: {said:?}");
+    run(&mut s, "timeline.compute_all", json!({}));
+    is_saved(&mut s, "computed again");
 }
 
-/// A new design's sketch with these splines, one span each of its control points, and weights `ratioⁱ`,
-/// extruded 10: each body's faces and volume, by volume.
-fn extruded_spans(splines: &[&[[f64; 2]]], ratio: f64) -> Vec<(u64, f64)> {
-    let mut s = Session::default();
-    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+/// Draws a sketch of these splines, one span each of its control points, with weights `2ⁱ`, which draw
+/// the same curve as weights 1.
+fn weighted_spans(s: &mut Session, plane: &str, name: &str, splines: &[&[[f64; 2]]]) {
+    run(s, "sketch.create", json!({"plane": plane, "name": name}));
     for ctrl in splines {
         let n = ctrl.len();
-        let mut dxf =
-            format!("0\nSECTION\n2\nENTITIES\n0\nSPLINE\n70\n{}\n71\n{}\n72\n{}\n73\n{n}\n", if ratio == 1.0 { 0 } else { 4 }, n - 1, 2 * n);
+        let mut dxf = format!("0\nSECTION\n2\nENTITIES\n0\nSPLINE\n70\n4\n71\n{}\n72\n{}\n73\n{n}\n", n - 1, 2 * n);
         (0..2 * n).for_each(|k| dxf += &format!("40\n{}\n", k / n));
-        if ratio != 1.0 {
-            (0..n).for_each(|i| dxf += &format!("41\n{}\n", ratio.det_powi(i as i32)));
-        }
+        (0..n).for_each(|i| dxf += &format!("41\n{}\n", 1 << i));
         ctrl.iter().for_each(|[x, y]| dxf += &format!("10\n{x}\n20\n{y}\n30\n0\n"));
-        run(&mut s, "sketch.insert_dxf", json!({"text": dxf + "0\nENDSEC\n0\nEOF\n"}));
+        run(s, "sketch.insert_dxf", json!({"text": dxf + "0\nENDSEC\n0\nEOF\n"}));
     }
-    run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 10}));
-    let m = run(&mut s, "inspect.measure", json!({}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// Each body's faces and volume, by volume.
+fn faces_and_volumes(s: &mut Session) -> Vec<(u64, f64)> {
+    let m = run(s, "inspect.measure", json!({}));
     let body = |b: &Value| (b["faces"].as_u64().unwrap(), b["volume_mm3"].as_f64().unwrap());
     let mut bodies: Vec<(u64, f64)> = m["bodies"].as_array().unwrap().iter().map(body).collect();
     bodies.sort_by(|a, b| a.1.total_cmp(&b.1));
     bodies
 }
 
-/// #34064 (review): a closed spline of one span that passes its own end twice extrudes as three
-/// solids, one a round, plain and weighted, each with two walls of the curve and two flat ends. The
-/// quintic is `(1, 0.2) b + (−0.6, 2.2) t b`, `b = 1500 t (t − ¼)(t − 0.7)(t − 1)`; a round's area is `1.16 ∫ b²
-/// dt`: 22.0971135, 57.1146766 and 94.2703528. Two closed cubics that touch at their ends make two solids
-/// the same way: (0, 0), (5, −8), (15, 0), (0, 0) has the area `0.15 · |(5, −8) × (15, 0)| = 18`.
+/// #34064 (review): a closed weighted spline of one span that passes its own end twice extrudes as
+/// three solids, one a round, each with two flat ends and the curve's one or two walls, not its
+/// chords. The quintic is `(1, 0.2) b + (−0.6, 2.2) t b`, `b = 1500 t (t − ¼)(t − 0.7)(t − 1)`; a round's
+/// area is `1.16 ∫ b² dt`: 22.0971135, 57.1146766 and 94.2703528. Two closed cubics that touch at
+/// their ends make two solids the same way: (0, 0), (5, −8), (15, 0), (0, 0) has the area
+/// `0.15 · |(5, −8) × (15, 0)| = 18`.
 #[test]
-fn closed_spans_that_touch_at_a_point_extrude_as_a_solid_each() {
+fn closed_weighted_spans_that_touch_at_a_point_extrude_as_a_solid_each() {
     let quintic = [[0.0, 0.0], [-52.5, -10.5], [79.5, -45.0], [2.25, 209.25], [-27.0, -162.0], [0.0, 0.0]];
-    let is = |got: Vec<(u64, f64)>, want: &[f64]| {
+    let is = |splines: &[&[[f64; 2]]], want: &[f64]| {
+        let mut s = Session::default();
+        weighted_spans(&mut s, "XY", "S", splines);
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 10}));
+        let got = faces_and_volumes(&mut s);
         assert_eq!(got.len(), want.len(), "{got:?}");
         for ((faces, volume), want) in got.iter().zip(want) {
-            assert!(*faces == 4 && rel(*volume, *want) < 1e-6, "{got:?} against {want}");
+            assert!((3..=4).contains(faces) && rel(*volume, *want) < 1e-6, "{got:?} against {want}");
         }
     };
     let turned = quintic.map(|[x, y]| [-x, -y]);
     let backwards: Vec<[f64; 2]> = quintic.iter().rev().copied().collect();
-    for ratio in [1.0, 2.0] {
-        for ctrl in [&quintic[..], &turned[..], &backwards[..]] {
-            is(extruded_spans(&[ctrl], ratio), &[220.971135, 571.146766, 942.703528]);
-        }
-        let tear = [[0.0, 0.0], [5.0, -8.0], [15.0, 0.0], [0.0, 0.0]];
-        is(extruded_spans(&[&tear[..], &tear.map(|[x, y]| [-x, -y])[..]], ratio), &[180.0, 180.0]);
+    for ctrl in [&quintic[..], &turned[..], &backwards[..]] {
+        is(&[ctrl], &[220.971135, 571.146766, 942.703528]);
     }
+    let tear = [[0.0, 0.0], [5.0, -8.0], [15.0, 0.0], [0.0, 0.0]];
+    is(&[&tear[..], &tear.map(|[x, y]| [-x, -y])[..]], &[180.0, 180.0]);
+}
+
+/// #34064 (review): the closed weighted quartic through its own end at t = 0.3 is two profiles, so a
+/// loft or a coil that takes the sketch as one is refused, as 0.73.0 refuses it with this curve
+/// in chords ("the sketch has 3" there, one of them a sliver). One round picked by a point builds. It is
+/// `(1, 0.2) b + (−0.6, 2.2) t b`, `b = 300 t (t − 0.3)(t − 1)`, from 0.3 on: its area is `A = 1.16 ∫ b² dt =
+/// 257.348784`, its centroid at `x = ½ ∫ x² dy / A = −8.2609979`. Lofted to itself 30 up it is a prism of
+/// `30 A`, and coiled a quarter turn about the line `x = −50` it is `A (π/2) (50 − 8.2609979)`, by Pappus,
+/// as the pitch moves each slice along itself.
+#[test]
+fn a_weighted_spline_through_its_own_end_lofts_and_coils_by_a_pick() {
+    let quartic = [[0.0, 0.0], [22.5, 4.5], [-29.0, 29.0], [-21.0, -126.0], [0.0, 0.0]];
+    let mut s = Session::default();
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 30, "name": "Up"}));
+    weighted_spans(&mut s, "XY", "S", &[&quartic]);
+    weighted_spans(&mut s, "Up", "T", &[&quartic]);
+    let refused = |s: &mut Session, id: &str, params: Value| s.execute(id, &params).unwrap_err().to_string();
+    let coil = |profiles: Option<Value>| {
+        let mut params = json!({"sketch": "S", "base": [-50, 0, 0], "axis": [0, 1, 0], "pitch": 200, "turns": 0.25});
+        if let Some(profiles) = profiles {
+            params["profiles"] = profiles;
+        }
+        params
+    };
+    let said = refused(&mut s, "solid.loft", json!({"sections": [{"sketch": "S"}, {"sketch": "T"}]}));
+    assert!(said.contains("each loft section must be one profile"), "{said}");
+    let said = refused(&mut s, "solid.coil", coil(None));
+    assert!(said.contains("takes one closed profile (the sketch has 2)"), "{said}");
+
+    let round = json!([{"point": [-7, -22]}]);
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "S", "profiles": round}, {"sketch": "T", "profiles": round}]}));
+    let got = faces_and_volumes(&mut s);
+    assert!(got.len() == 1 && got[0].0 <= 4 && rel(got[0].1, 30.0 * 257.348784) < 1e-6, "{got:?}");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "solid.coil", coil(Some(round)));
+    let got = faces_and_volumes(&mut s);
+    assert!(got.len() == 1 && got[0].0 <= 4 && rel(got[0].1, 16872.679570) < 1e-5, "{got:?}");
 }

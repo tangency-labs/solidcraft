@@ -536,41 +536,48 @@ fn end_param(sh: &Shape, p: Vec2, tol: f64) -> Option<f64> {
     }
 }
 
-/// An exact segment of a free-form curve, with the parameter each point of its polyline lies at:
-/// chord `j` of the polyline stands for the segment from `at[j]` to `at[j + 1]`. A segment that
-/// crosses itself, or comes back to its own end, passes one point twice, and the point alone does
-/// not say which pass a piece of a chord ends on: its parameter is looked for within the chord's own
-/// stretch.
+/// An exact segment of a free-form curve and, for a weighted piece ([`Seg2::Rational`]), the
+/// parameter each point of its polyline lies at: chord `j` of the polyline stands for the segment
+/// from `at[j]` to `at[j + 1]`. A segment that crosses itself, or comes back to its own end, passes one
+/// point twice, and the point alone does not say which pass a piece of a chord ends on: its parameter
+/// is looked for within the chord's own stretch.
+///
+/// Every other kind has no `at`, and its parameters are looked for along the whole segment, which
+/// names one pass only: a spline without weights that crosses itself loses a region (#41751).
+/// Telling its passes apart changes how the regions of saved designs are cut and picked, so it
+/// stays as it is here; designs saved before weighted pieces draw those in chords
+/// ([`crate::Curve::chords`]).
 struct ExactSpan {
     seg: Seg2,
     at: Vec<f64>,
 }
 
 impl ExactSpan {
-    /// The parameters chord `j` runs between.
+    /// The segment, and its polyline through the curve ends in `ends` that lie on it.
+    fn sampled(seg: Seg2, ends: &[Vec2], tol: f64) -> (ExactSpan, Vec<Vec2>) {
+        let (poly, at) = match seg {
+            Seg2::Rational { .. } => cad_geom::passes::polyline_through(&seg, ends, SAMPLE_TOL, tol),
+            _ => (polyline_through(&seg, ends, tol), Vec::new()),
+        };
+        (ExactSpan { seg, at }, poly)
+    }
+
+    /// The parameters chord `j` runs between: the whole segment's where its passes are not told
+    /// apart.
     fn stretch(&self, j: usize) -> (f64, f64) {
         self.at.get(j).copied().zip(self.at.get(j + 1).copied()).unwrap_or((0.0, 1.0))
     }
 }
 
-/// How a piece of a traced loop meets what comes before it.
-#[derive(Clone, Copy, Default)]
-struct Before {
-    /// A lobe of no area was left out there ([`without_lobes_of_no_area`]).
-    lobe: bool,
-    /// Pieces of other loops end at the node too.
-    shared: bool,
-}
-
 /// Put exact free-form segments back. A loop that runs over all the pieces of one, in order,
 /// gets the whole segment; one that runs over part of it (cut by a crossing, also with itself) gets
 /// the exact sub-segment, its ends moved to the true crossing with the neighbouring segment. Where
-/// that crossing cannot be found the loop keeps the polyline pieces. `before` says how each piece
-/// meets the one before it.
+/// that crossing cannot be found the loop keeps the polyline pieces. `lobes` says before which pieces
+/// a lobe of no area was left out ([`without_lobes_of_no_area`]).
 fn restore_exact(
     segs: Vec<Seg2>,
     tags: &[Option<(Piece, bool)>],
-    before: &[Before],
+    lobes: &[bool],
     exact: &std::collections::HashMap<usize, Vec<ExactSpan>>,
 ) -> Vec<Seg2> {
     let n = segs.len();
@@ -579,20 +586,20 @@ fn restore_exact(
     }
     let tag = |i: usize| tags.get(i % n).copied().flatten();
     let span = |ci: usize, k: usize| exact.get(&ci).and_then(|spans| spans.get(k));
-    // Whether piece `i` goes on along the exact segment the one before it lies on. Where the
-    // segment crosses itself the loop turns from one stretch of it onto another: the curve between
-    // the two is no part of the loop. Pieces too short to keep are left out too, but no point
-    // between those lies further than a join away.
+    // Whether piece `i` goes on along the exact segment the one before it lies on. Where a
+    // weighted segment crosses itself the loop turns from one stretch of it onto another: the
+    // curve between the two is no part of the loop. Pieces too short to keep are left out too, but
+    // no point between those lies further than a join away.
     let goes_on = |i: usize| -> bool {
         let (Some(((ci, k, j0, _), fwd)), Some(((c2, k2, j1, _), f2))) = (tag(i + n - 1), tag(i)) else { return false };
         if (ci, k, fwd) != (c2, k2, f2) {
             return false;
         }
-        if before.get(i % n).is_some_and(|b| b.lobe) {
+        let (Some(joint), Some(span)) = (segs.get(i % n).map(Seg2::start), span(ci, k)) else { return true };
+        if span.at.is_empty() || lobes.get(i % n) == Some(&true) {
             return true;
         }
         let (from, to) = if fwd { (j0, j1) } else { (j1, j0) };
-        let (Some(joint), Some(span)) = (segs.get(i % n).map(Seg2::start), span(ci, k)) else { return false };
         from <= to && (from + 1..=to).all(|j| span.at.get(j).is_some_and(|t| span.seg.point_at(*t).dist(joint) <= TANGENT_JOIN_TOL))
     };
     // Start where a run begins so no run wraps around.
@@ -686,9 +693,9 @@ fn restore_exact(
     }
     let out: Vec<Seg2> = runs.into_iter().flat_map(Run::into_segs).collect();
     match out.as_slice() {
-        // One segment from a node back to it, where other loops end there too: the kernel takes a
-        // closed edge only where it has its corner to itself, so it is two.
-        [round] if before.get(r).is_some_and(|b| b.shared) => cad_geom::rational_piece::opened(round, MERGE_TOL),
+        // A weighted piece ends apart from its start, as `Nurbs::segs` gives them: one round of a
+        // curve that crosses itself is two.
+        [round @ Seg2::Rational { .. }] => cad_geom::rational_piece::opened(round, MERGE_TOL),
         _ => out,
     }
 }
@@ -2042,14 +2049,15 @@ const CHORD_SIDE_SAMPLES: usize = 16;
 fn chord_crossing_from_sampling(chord: &Shape, seg: &Seg2, stretch: (f64, f64), other: &Shape, tol: f64) -> Option<Vec2> {
     let Shape::Line { a, b } = *chord else { return None };
     let (sa, sb) = (side_of(other, a), side_of(other, b));
-    let (on, s_off, t0, t1) = match (sa.abs() <= tol, sb.abs() <= tol) {
-        (true, false) => (a, sb, stretch.0, stretch.1),
-        (false, true) => (b, sa, stretch.1, stretch.0),
+    let (on, off, s_off) = match (sa.abs() <= tol, sb.abs() <= tol) {
+        (true, false) => (a, b, sb),
+        (false, true) => (b, a, sa),
         _ => return None,
     };
     if !s_off.is_finite() {
         return None;
     }
+    let [t0, t1] = [on, off].map(|p| seg.closest_param_between(p, stretch.0, stretch.1));
     (1..CHORD_SIDE_SAMPLES)
         .all(|n| {
             let t = t0 + (t1 - t0) * n as f64 / CHORD_SIDE_SAMPLES as f64;
@@ -2504,11 +2512,8 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
     let mut whole_graph_complete = true;
     let mut expected = std::collections::HashMap::<usize, Vec<usize>>::new();
     // End points of the profile curves, by x: free-form polylines pass through those lying on
-    // them ([`cad_geom::passes::polyline_through`]), at every pass: a curve's own end too, where the
-    // curve comes back to it. The chords stray from the curve by up to [`SAMPLE_TOL`], far more
-    // than `tol`: a curve ending on another between two samples, on the side away from the chord,
-    // ended short of the polyline and never met it, so the regions it closes were not found
-    // (#12324).
+    // them ([`polyline_through`]), a weighted piece's at every pass by them
+    // ([`cad_geom::passes::polyline_through`]).
     let mut curve_ends: Vec<Vec2> = curves
         .iter()
         .filter_map(|ci| sk.curves.get(*ci))
@@ -2564,7 +2569,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                     let mut spans = Vec::with_capacity(ex.len());
                     let mut sampled = Vec::with_capacity(ex.len());
                     for (k, seg) in ex.into_iter().enumerate() {
-                        let (poly, at) = cad_geom::passes::polyline_through(&seg, &curve_ends, SAMPLE_TOL, tol);
+                        let (span, poly) = ExactSpan::sampled(seg, &curve_ends, tol);
                         let n = poly.len().saturating_sub(1);
                         spans.push(n);
                         for (j, w) in poly.windows(2).enumerate() {
@@ -2574,7 +2579,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                                 tags.push(Some((ci, k, j, n)));
                             }
                         }
-                        sampled.push(ExactSpan { seg, at });
+                        sampled.push(span);
                     }
                     expected.insert(ci, spans);
                     exact.insert(ci, sampled);
@@ -3201,14 +3206,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                 edge_analytic.push(e.analytic);
             }
             let keep = without_lobes_of_no_area(&segs, &edge_nodes, |q| curve_end_index.contains(q));
-            let mut meets: Vec<Before> = edge_nodes
-                .iter()
-                .enumerate()
-                .map(|(i, (from, _))| Before {
-                    lobe: keep.get((i + keep.len() - 1) % keep.len()) == Some(&false),
-                    shared: degree.get(*from).is_some_and(|d| *d > 2),
-                })
-                .collect();
+            let mut lobes: Vec<bool> = (0..keep.len()).map(|i| keep.get((i + keep.len() - 1) % keep.len()) == Some(&false)).collect();
             // The lobe traced from its other side is a loop of its own: no region either (below).
             lobe_twins.extend(hs.iter().zip(&keep).filter(|(_, k)| !**k).map(|(h, _)| h ^ 1));
             if keep.iter().any(|k| !k) {
@@ -3224,10 +3222,10 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                 kept(&mut alts, &keep);
                 kept(&mut ptags, &keep);
                 kept(&mut coverage_tags, &keep);
-                kept(&mut meets, &keep);
+                kept(&mut lobes, &keep);
             }
             let segs = close_graph_joints(segs, &edge_nodes, &edge_analytic, &joints, TANGENT_JOIN_TOL);
-            let lp = Loop2 { segs: close_line_joints(restore_exact(segs, &ptags, &meets, &exact), ENDPOINT_JOIN_TOL) };
+            let lp = Loop2 { segs: close_line_joints(restore_exact(segs, &ptags, &lobes, &exact), ENDPOINT_JOIN_TOL) };
             let area = lp.signed_area();
             let perimeter: f64 = lp.segs.iter().map(Seg2::length).sum();
             // A sliver a chorded curve's chords leave against an analytic curve where the two
@@ -3459,6 +3457,65 @@ fn area_about_start(segs: &[Seg2]) -> f64 {
 
 /// Chord tolerance of the polylines free-form curves take part in the profile graph as.
 const SAMPLE_TOL: f64 = 1e-3;
+
+/// The polyline of a free-form segment, through every point of `ends` (sorted by x) lying on
+/// the segment within `tol`, away from its own ends. The chords stray from the curve by up to
+/// [`SAMPLE_TOL`], far more than `tol`: a curve ending on the segment between two samples, on
+/// the side away from the chord, ended short of the polyline and never met it, so the regions
+/// it closes were not found (#12324). Each such end is a sample of the polyline instead.
+fn polyline_through(seg: &Seg2, ends: &[Vec2], tol: f64) -> Vec<Vec2> {
+    let poly = seg.polyline(SAMPLE_TOL);
+    let bounds = poly
+        .iter()
+        .fold(Aabb2::EMPTY, |mut b, p| {
+            b.add(*p);
+            b
+        })
+        .inflated(SAMPLE_TOL + tol);
+    if !(bounds.min.is_finite() && bounds.max.is_finite()) {
+        return poly;
+    }
+    let from = ends.partition_point(|p| p.x < bounds.min.x);
+    let mut on: Vec<(f64, Vec2)> = Vec::new();
+    for &e in ends.get(from..).unwrap_or(&[]) {
+        if e.x > bounds.max.x {
+            break;
+        }
+        if e.y < bounds.min.y || e.y > bounds.max.y {
+            continue;
+        }
+        let s = seg.closest_param(e);
+        let q = seg.point_at(s);
+        if (1e-9..1.0 - 1e-9).contains(&s) && q.dist(e) <= tol && q.dist(seg.start()) > tol && q.dist(seg.end()) > tol {
+            on.push((s, e));
+        }
+    }
+    if on.is_empty() {
+        return poly;
+    }
+    on.sort_by(|a, b| a.0.total_cmp(&b.0));
+    on.dedup_by(|a, b| a.1.dist(b.1) <= tol);
+    // Split the segment at each end in turn and sample the pieces; the end itself joins them,
+    // so the curve ending there meets the polyline at exactly its end point.
+    let mut out: Vec<Vec2> = Vec::new();
+    let mut rest = *seg;
+    for (s, e) in on {
+        let u = rest.closest_param(seg.point_at(s));
+        if !(1e-9..1.0 - 1e-9).contains(&u) {
+            continue;
+        }
+        let (left, right) = rest.split_at(u);
+        let piece = left.polyline(SAMPLE_TOL);
+        if let Some((_, init)) = piece.split_last() {
+            out.extend(init.iter().skip(usize::from(!out.is_empty())));
+        }
+        out.push(e);
+        rest = right;
+    }
+    let piece = rest.polyline(SAMPLE_TOL);
+    out.extend(piece.iter().skip(usize::from(!out.is_empty())));
+    out
+}
 
 /// Nest the loops of every island into profiles: a loop inside a loop of another connected
 /// component (from any island) becomes a hole of the innermost one containing it.

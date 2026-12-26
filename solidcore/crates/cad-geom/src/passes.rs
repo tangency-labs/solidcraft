@@ -2,8 +2,8 @@
 //!
 //! A free-form segment that crosses itself, or comes back to its own end, passes one point more
 //! than once. The nearest parameter ([`Seg2Geom::closest_param`]) names one of those passes, so
-//! what has to meet the segment at every one of them (the regions a sketch curve closes with
-//! itself) asks here.
+//! what has to meet the segment at every one of them (the regions a weighted sketch curve closes
+//! with itself) asks here. It takes every kind of segment.
 
 use cad_values::{Seg2, Vec2};
 

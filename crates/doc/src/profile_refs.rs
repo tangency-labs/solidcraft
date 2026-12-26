@@ -617,7 +617,6 @@ fn quoted(ids: &[String]) -> String {
 ///    ([`joined_pieces`]: a piece bounded only by new curves too), whose union is the region that
 ///    was picked (islands inside it stay holes, as they were). A piece inside one of the picked
 ///    profile's `holes` stays out too ([`without_holes`]).
-///    One free curve that bounds several regions by itself is all of them ([`rounds_of_a_curve`]).
 /// 2. Otherwise the profile whose outer loop shares the most of its curves, at least half of
 ///    them; a tie goes to the one with the fewest curves the loop did not have, and a tie left
 ///    after that is not guessed.
@@ -679,9 +678,6 @@ fn fallback_loop(ss: &SolvedSketch, curves: &[String], holes: &[&Vec<String>]) -
     if from_offset {
         return None;
     }
-    if let Some(rounds) = rounds_of_a_curve(ss, curves) {
-        return Some(rounds);
-    }
     // 2. The closest loop by the curves it shares.
     let count = |profile: &solidcraft_sketch::Profile, inside: bool| {
         profile.outer_curves.iter().map(String::as_str).filter(|id| stored.contains(id) == inside).collect::<BTreeSet<_>>().len()
@@ -715,23 +711,6 @@ fn fallback_loop(ss: &SolvedSketch, curves: &[String], holes: &[&Vec<String>]) -
         curves.len()
     );
     Some((vec![index], note))
-}
-
-/// The regions a saved loop of one free curve names once the curve is found to cross itself: every
-/// profile bounded by that curve alone, together the region that was picked, with a note. A
-/// closed curve that passes its own end in between, or crosses itself, was one region in
-/// designs saved before its rounds were told apart (#34064). `None` unless it bounds several, and
-/// for lines, arcs, circles and offset outputs. Only while a feature is evaluated: a command's
-/// pick is ambiguous then.
-fn rounds_of_a_curve(ss: &SolvedSketch, curves: &[String]) -> Option<(Vec<usize>, String)> {
-    let [id] = curves else { return None };
-    if is_analytic(&ss.sketch, id) || is_offset_output(&ss.sketch, id) {
-        return None;
-    }
-    let alone = |profile: &solidcraft_sketch::Profile| !profile.outer_curves.is_empty() && profile.outer_curves.iter().all(|curve| curve == id);
-    let rounds: Vec<usize> = ss.profiles.iter().enumerate().filter(|(_, profile)| alone(profile)).map(|(index, _)| index).collect();
-    let count = rounds.len();
-    (count > 1).then(|| (rounds, format!("{} of {} crosses itself, so it bounds {count} regions; using each of them", quoted(curves), ss.name)))
 }
 
 /// The curves of a loop as runs: consecutive pieces of one curve counted once, read round the
@@ -972,9 +951,7 @@ fn selection_indices_in(
                                 (solidcraft_sketch::CurvePick::Missing, Some(notes)) => {
                                     fallback_loop(ss, curves, &holes).or_else(pieces).map(|found| (found, notes))
                                 }
-                                (solidcraft_sketch::CurvePick::Ambiguous(_), Some(notes)) => {
-                                    pieces().or_else(|| rounds_of_a_curve(ss, curves)).map(|found| (found, notes))
-                                }
+                                (solidcraft_sketch::CurvePick::Ambiguous(_), Some(notes)) => pieces().map(|found| (found, notes)),
                                 _ => None,
                             };
                             let Some(((found, note), notes)) = fallback else {
@@ -2801,46 +2778,5 @@ mod tests {
             ends: Default::default(),
         };
         assert!(profile_selection_indices_lenient(&ell_ss2, &ell_sel).is_err(), "changed hole set must still be refused");
-    }
-
-    /// #34064 (review): a saved pick of one closed spline that passes its own end at t = ½. It was one
-    /// region when it was saved; now each of its two rounds is, and the pick is both, with a note,
-    /// while a command's pick of the curve is ambiguous, and a list with a count of its pieces, which
-    /// named one region of several, stays exact. The quartic is `(1, 0.2) b + (−0.6, 2.2) t b`, `b =
-    /// 300 t (t − ½)(t − 1)`, each round `1.16 · 300² ∫ (t (t − ½)(t − 1))² dt = 62.142857` over half
-    /// of 0…1, the integral 1/1680.
-    #[test]
-    fn a_saved_pick_of_a_curve_that_crosses_itself_is_each_of_its_rounds() {
-        let mut sketch = Sketch::new();
-        let mut pts: Vec<usize> =
-            [[0., 0.], [37.5, 7.5], [-15., 55.], [-15., -90.]].iter().map(|[x, y]| sketch.add_point(Vec2::new(*x, *y), None).unwrap()).collect();
-        pts.push(pts[0]);
-        let spline = solidcraft_sketch::CurveKind::Spline { pts, control: true, degree: 4, periodic: false, nurbs: None, handles: Vec::new() };
-        sketch.add_curve(spline, Some("s1")).unwrap();
-        let report = solve(&mut sketch);
-        let profiles = find_profiles(&sketch);
-        let ss = SolvedSketch {
-            feature: 1,
-            name: "Sketch1".into(),
-            plane: Plane::XY,
-            sketch,
-            report,
-            profiles,
-            profiles_3d: Vec::new(),
-            ends: Default::default(),
-        };
-        let areas: Vec<f64> = ss.profiles.iter().map(|p| p.region.area()).collect();
-        assert!(areas.len() == 2 && areas.iter().all(|a| (a - 1.16 * 90000.0 / 1680.0).abs() < 1e-6), "{areas:?}");
-
-        let once = ProfileSel::Curves { loops: vec![vec!["s1".into()]], sides: Vec::new(), holes: Vec::new() };
-        let whole = ProfileSel::WholeBoundaries { profiles: vec![WholeProfileBoundary { outer: vec!["s1".into()], holes: Vec::new() }] };
-        for saved in [once, whole] {
-            assert!(profile_selection_indices(&ss, &saved).is_err(), "a command's pick stays exact");
-            let (indices, notes) = profile_selection_indices_lenient(&ss, &saved).unwrap();
-            assert_eq!(indices, [0, 1]);
-            assert_eq!(notes, ["`s1` of Sketch1 crosses itself, so it bounds 2 regions; using each of them"]);
-        }
-        let counted = ProfileSel::Curves { loops: vec![vec!["s1".into(); 3]], sides: Vec::new(), holes: Vec::new() };
-        assert!(profile_selection_indices_lenient(&ss, &counted).is_err());
     }
 }

@@ -3530,21 +3530,19 @@ fn controls_of(n: usize, x: &[f64], y: &[f64]) -> Vec<Vec2> {
 }
 
 /// A spline of `ctrl` in spans of the `degree`, each full: its inner knots have the multiplicity
-/// `degree`. Weights over that of the last are `ratioⁱ`, which draw the same curve as weights 1 (each
-/// span's parameter runs along it unevenly).
+/// `degree`. Its weights are `ratioⁱ`, which draw the same curve as weights 1 (each span's parameter
+/// runs along it unevenly), so its areas are the plain curve's.
 fn spans_of(ctrl: &[Vec2], degree: usize, ratio: f64) -> Nurbs {
     let spans = (ctrl.len() - 1) / degree;
     let mut knots = vec![0.0; degree + 1];
     (1..spans).for_each(|k| knots.extend(vec![k as f64; degree]));
     knots.extend(vec![spans as f64; degree + 1]);
-    let weights = if ratio == 1.0 { Vec::new() } else { (0..ctrl.len()).map(|i| ratio.det_powi(i as i32)).collect() };
-    Nurbs { knots, weights }
+    Nurbs { knots, weights: (0..ctrl.len()).map(|i| ratio.det_powi(i as i32)).collect() }
 }
 
-/// The profiles of a sketch with that spline, and a line from its end to its start where these
-/// lie apart, by area.
-fn regions_of_spline(ctrl: &[Vec2], degree: usize, nurbs: Nurbs) -> Vec<Profile> {
-    let mut sk = Sketch::new();
+/// Adds a spline of these control points (plain without `nurbs`), and a line from its end to its
+/// start where these lie apart.
+fn add_spline(sk: &mut Sketch, ctrl: &[Vec2], degree: usize, nurbs: Option<Nurbs>) {
     let mut pts: Vec<usize> = Vec::new();
     let closed = ctrl[0].dist(ctrl[ctrl.len() - 1]) < 1e-9;
     let count = ctrl.len() - usize::from(closed);
@@ -3553,30 +3551,39 @@ fn regions_of_spline(ctrl: &[Vec2], degree: usize, nurbs: Nurbs) -> Vec<Profile>
     if closed {
         pts.push(start);
     }
-    let nurbs = (!nurbs.weights.is_empty() || ctrl.len() > degree + 1).then_some(nurbs);
     sk.add_curve(CurveKind::Spline { pts, control: true, degree: degree as u8, periodic: false, nurbs, handles: Vec::new() }, None).unwrap();
     if !closed {
         sk.add_curve(CurveKind::Line { a: end, b: start }, None).unwrap();
     }
-    let mut profiles = find_profiles(&sk);
+}
+
+/// The profiles of a sketch with that spline alone, by area.
+fn regions_of_spline(ctrl: &[Vec2], degree: usize, nurbs: Nurbs) -> Vec<Profile> {
+    let mut sk = Sketch::new();
+    add_spline(&mut sk, ctrl, degree, Some(nurbs));
+    by_area(&sk)
+}
+
+fn by_area(sk: &Sketch) -> Vec<Profile> {
+    let mut profiles = find_profiles(sk);
     profiles.sort_by(|a, b| a.region.area().total_cmp(&b.region.area()));
     profiles
 }
 
-/// Checks the regions of the curve with those controls against `areas` (rising): plain and with
-/// weights `2ⁱ` and `0.4ⁱ`, drawn both ways, as given, turned by 37° at a tenth of the size and
-/// at ten times it. Each is bounded by the curve itself, not by chords of it: the only lines
-/// are the `lines` drawn, and no loop is one closed segment where another loop touches it.
+/// Checks the regions of the curve with those controls against `areas` (rising): with weights `2ⁱ`
+/// and `0.4ⁱ`, drawn both ways, as given, and turned by 37° at a tenth of the size, ten times it
+/// and a hundred times it. Each is bounded by the curve itself, not by chords of it: the only
+/// lines are the `lines` drawn, and each segment ends apart from its start.
 fn check_regions_of_spline(ctrl: &[Vec2], degree: usize, areas: &[f64], lines: usize) {
     let (sin, cos) = (37f64.to_radians().det_sin(), 37f64.to_radians().det_cos());
-    for (size, turned) in [(1.0, false), (0.1, true), (10.0, true)] {
+    for (size, turned) in [(1.0, false), (0.1, true), (10.0, true), (100.0, true)] {
         for backwards in [false, true] {
             let mut placed: Vec<Vec2> =
                 ctrl.iter().map(|p| if turned { v(cos * p.x - sin * p.y, sin * p.x + cos * p.y) } else { *p } * size).collect();
             if backwards {
                 placed.reverse();
             }
-            for ratio in [1.0, 2.0, 0.4] {
+            for ratio in [2.0, 0.4] {
                 let case = format!("size {size}, backwards {backwards}, weights {ratio}^i");
                 let profiles = regions_of_spline(&placed, degree, spans_of(&placed, degree, ratio));
                 let got: Vec<f64> = profiles.iter().map(|p| p.region.area() / (size * size)).collect();
@@ -3588,9 +3595,7 @@ fn check_regions_of_spline(ctrl: &[Vec2], degree: usize, areas: &[f64], lines: u
                 let segs = || profiles.iter().flat_map(|p| &p.region.outer.segs);
                 assert_eq!(segs().filter(|s| matches!(s, Seg2::Line { .. })).count(), lines, "{case}: chords");
                 assert!(segs().count() <= 4 * areas.len(), "{case}: {} segments", segs().count());
-                if areas.len() > 1 {
-                    assert!(segs().all(|s| s.start().dist(s.end()) > 1e-3 * size), "{case}: a closed segment");
-                }
+                assert!(segs().all(|s| s.start().dist(s.end()) > 1e-3 * size), "{case}: a closed segment");
             }
         }
     }
@@ -3629,8 +3634,8 @@ fn rounds(k: f64, roots: &[f64], closed: bool) -> (Vec<Vec2>, Vec<f64>) {
     (ctrl, areas)
 }
 
-/// #34064 (review): a closed span that passes its own end inside itself bounds one region a round,
-/// wherever on it that is, plain and weighted. Its parameter there was looked for along the whole
+/// #34064 (review): a closed weighted span that passes its own end inside itself bounds one region
+/// a round, wherever on it that is. Its parameter there was looked for along the whole
 /// span, which names one pass only: of the quintic through its end at t = ¼ and 0.7 a sketch
 /// lost two of three regions. The areas ([`rounds`], `1.16 k² ∫ Π (t − rᵢ)² dt`) in numbers: 22.0971,
 /// 57.1147 and 94.2704 for that one with k = 1500.
@@ -3647,8 +3652,8 @@ fn a_span_through_its_own_end_bounds_a_region_a_round() {
     }
 }
 
-/// #34064 (review): a closed span with no such pass is one region, bounded by the span itself and
-/// not by chords of it, drawn either way round: `b = 300 t (1 − t)` closes `1.16 · 300² / 30 =
+/// #34064 (review): a closed weighted span with no such pass is one region, bounded by the span
+/// itself and not by chords of it, drawn either way round: `b = 300 t (1 − t)` closes `1.16 · 300² / 30 =
 /// 3480`. So is a spline whose start lies on it further along, a loop with a tail: `b = 100 t (t −
 /// 0.6)` closes `1.16 · 100² · 0.6⁵ / 30 = 30.06720`, and the tail bounds nothing.
 #[test]
@@ -3664,10 +3669,10 @@ fn a_loop_that_ends_on_itself_is_drawn_exactly_both_ways_round() {
         if backwards {
             ctrl.reverse();
         }
-        for ratio in [1.0, 2.0, 0.4] {
+        for ratio in [2.0, 0.4] {
             let mut sk = Sketch::new();
             let pts = ctrl.iter().map(|p| sk.add_point(*p, None).unwrap()).collect();
-            let nurbs = (ratio != 1.0).then(|| spans_of(&ctrl, 3, ratio));
+            let nurbs = Some(spans_of(&ctrl, 3, ratio));
             sk.add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs, handles: Vec::new() }, None).unwrap();
             let profiles = find_profiles(&sk);
             let [profile] = &profiles[..] else { panic!("{backwards} {ratio}: {} profiles", profiles.len()) };
@@ -3677,7 +3682,7 @@ fn a_loop_that_ends_on_itself_is_drawn_exactly_both_ways_round() {
     }
 }
 
-/// #34064 (review): an open span that crosses itself, closed by a line, bounds its loop and the
+/// #34064 (review): an open weighted span that crosses itself, closed by a line, bounds its loop and the
 /// region between its two tails and the line. The cubic (0, 0), (80, 40), (−50, 40), (30, 0) has,
 /// with `u = 1 − 2t`, `y = 30 (1 − u²)` and `x = 15 + u (37.5 − 52.5 u²)`, so it crosses itself at
 /// `u² = 5/7`, the point (15, 60/7). The integral of `y dx` from `−u` to `u` is `F(u) = 60 (37.5 u −
@@ -3694,7 +3699,7 @@ fn an_open_span_that_crosses_itself_bounds_its_loop_and_the_region_beside_it() {
     check_regions_of_spline(&halves, 3, &areas, 1);
 }
 
-/// #34064 (review): two crossings in one span. The quintic `x = 100 u (u² − 0.2)(u² − 0.6)`, `y = 40 (1
+/// #34064 (review): two crossings in one weighted span. The quintic `x = 100 u (u² − 0.2)(u² − 0.6)`, `y = 40 (1
 /// − u²)`, `u = 1 − 2t`, is the same height at `±u` only, so it crosses itself at `u² = 0.2` and at
 /// `u² = 0.6`, both on `x = 0`, and nowhere else. A line along `y = 0` joins its ends. The two sides
 /// lie `2 |x|` apart, so with `G(u) = u⁷/7 − 0.16 u⁵ + 0.04 u³` the regions between the heights are
@@ -3713,6 +3718,83 @@ fn a_span_that_crosses_itself_twice_bounds_three_regions() {
     assert!(areas.iter().all(|a| *a > 1.0), "{areas:?}");
     areas.sort_by(f64::total_cmp);
     check_regions_of_spline(&ctrl, 5, &areas, 1);
+}
+
+/// #34064 (review): a plain spline across a weighted one that crosses itself. The weighted cubic is the
+/// one above ([`an_open_span_that_crosses_itself_bounds_its_loop_and_the_region_beside_it`]), the
+/// plain one the parabola `y = a − 0.02 X²`, `X = x − 15` from −40 to 40, raised to a cubic, through the points of
+/// the loop at `u² = r² = 0.3`: `y = 21`, `X = ±q`, `q = r (37.5 − 52.5 · 0.3) = 21.75 r`, so `a = 21 + 0.02 q²`. It
+/// meets the curve nowhere else: with `w = u²` the curve lies `30 (1 − w) − a + 0.02 w (37.5 − 52.5 w)²` above it,
+/// which falls from `w = 0` on and only rises again past 5/7, to −19.3 at `w = 1`. And it passes `y = 0` at
+/// `|X| > 34`, off the line. So it cuts the loop in two, the upper part `F(r) − 2 (a q − 0.02 q³ / 3)`, and the region
+/// beside the loop stays whole. The plain one's two loose ends bound nothing.
+#[test]
+fn a_plain_spline_across_a_weighted_one_that_crosses_itself_cuts_its_loop() {
+    let ctrl = [v(0.0, 0.0), v(80.0, 40.0), v(-50.0, 40.0), v(30.0, 0.0)];
+    let (r, round) = (0.3f64.sqrt(), 3000.0 / 7.0 * (5.0f64 / 7.0).sqrt());
+    let q = 21.75 * r;
+    let a = 21.0 + 0.02 * q * q;
+    let upper = 60.0 * r * (37.5 - 65.0 * 0.3 + 31.5 * 0.09) - 2.0 * (a * q - 0.02 * q * q * q / 3.0);
+    let mut areas = [round - 240.0, upper, round - upper];
+    assert!(areas.iter().all(|a| *a > 1.0), "{areas:?}");
+    areas.sort_by(f64::total_cmp);
+    // y = (a − 32) + 128 t − 128 t² from X = −40 to 40, as t runs from 0 to 1.
+    let across = controls_of(3, &[-25.0, 80.0], &[a - 32.0, 128.0, -128.0]);
+    for ratio in [2.0, 0.4] {
+        for plain_first in [false, true] {
+            let mut sk = Sketch::new();
+            let plain = |sk: &mut Sketch| {
+                let pts = across.iter().map(|p| sk.add_point(*p, None).unwrap()).collect();
+                sk.add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
+            };
+            if plain_first {
+                plain(&mut sk);
+            }
+            add_spline(&mut sk, &ctrl, 3, Some(spans_of(&ctrl, 3, ratio)));
+            if !plain_first {
+                plain(&mut sk);
+            }
+            let case = format!("weights {ratio}^i, plain first {plain_first}");
+            let profiles = by_area(&sk);
+            let got: Vec<f64> = profiles.iter().map(|p| p.region.area()).collect();
+            assert_eq!(got.len(), 3, "{case}: {got:?}");
+            for (g, want) in got.iter().zip(areas) {
+                assert!((g - want).abs() < 1e-6 * want, "{case}: {got:?} against {areas:?}");
+            }
+            let lines = profiles.iter().flat_map(|p| &p.region.outer.segs).filter(|s| matches!(s, Seg2::Line { .. })).count();
+            assert_eq!(lines, 1, "{case}: chords");
+        }
+    }
+}
+
+/// #34064 (review): a spline without weights has the regions it had before weighted ones had exact
+/// pieces, also beside a weighted one. The cubic above drawn without weights is 0.73.0's one region in
+/// chords, its loop: 3621.931912280 mm³ in 341 faces where that is extruded 10. The
+/// region beside it is missing, which is #41751; this test changes with that. A weighted spline in
+/// the same sketch leaves it as it is to the bit, and has its own two regions.
+#[test]
+fn a_plain_spline_that_crosses_itself_is_as_it_was_beside_a_weighted_one() {
+    let ctrl = [v(0.0, 0.0), v(80.0, 40.0), v(-50.0, 40.0), v(30.0, 0.0)];
+    let moved = ctrl.map(|p| p + v(200.0, 0.0));
+    let mut sk = Sketch::new();
+    add_spline(&mut sk, &ctrl, 3, None);
+    let alone = by_area(&sk);
+    let [plain] = &alone[..] else { panic!("{} profiles", alone.len()) };
+    assert!((plain.region.area() - 362.193191228).abs() < 1e-8, "{}", plain.region.area());
+    let chords = plain.region.outer.segs.len();
+    assert!(chords > 300, "{chords}");
+    assert!(plain.region.outer.segs.iter().all(|s| matches!(s, Seg2::Line { .. })));
+
+    add_spline(&mut sk, &moved, 3, Some(spans_of(&moved, 3, 2.0)));
+    let both = by_area(&sk);
+    assert_eq!(both.len(), 3);
+    let same = both.iter().find(|p| p.region.outer.segs.len() == chords).expect("the plain one's loop");
+    assert_eq!(format!("{:?}", same.region), format!("{:?}", plain.region));
+    assert_eq!(same.outer_curves, plain.outer_curves);
+    let round = 3000.0 / 7.0 * (5.0f64 / 7.0).sqrt();
+    for want in [round - 240.0, round] {
+        assert!(both.iter().any(|p| (p.region.area() - want).abs() < 1e-6 * want), "{want}");
+    }
 }
 
 /// #34064 (review): the same with weights that bend the curve: the cubic (0, 0), (80, 40), (−50, 40),

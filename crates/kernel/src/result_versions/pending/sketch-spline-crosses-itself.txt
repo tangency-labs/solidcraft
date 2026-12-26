@@ -1,1 +1,0 @@
-sketch: a spline that crosses itself, or passes its own end, bounds each of its regions, in exact pieces, where some were lost or taken as one (#34064)
