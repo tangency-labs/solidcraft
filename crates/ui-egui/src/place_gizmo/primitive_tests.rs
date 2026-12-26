@@ -1380,6 +1380,72 @@ fn a_new_coils_arrows_stay_on_it_when_its_direction_is_typed_in_a_turned_compone
     assert!(arrows(&mut h).is_empty());
 }
 
+/// An end cut square to a steep wire reaches less along the axis than the section is wide. An
+/// overall height counts that reach, as the command does: the arrow stands on the wire's end, and
+/// goes down to coils lower than the section is wide.
+#[test]
+fn the_overall_height_of_a_coil_with_square_ends_is_pulled_at_the_end_of_its_wire() {
+    let coil = |section: &str, position: &str, height: f64| {
+        json!({"diameter": 40, "height": height, "pitch": 120, "section": section, "section_size": 4, "section_position": position,
+            "end_cut": "square", "height_measure": "overall"})
+    };
+    let edited = |params: serde_json::Value| {
+        let mut h = Harness::new();
+        h.app.set_origin_shown(false);
+        if params.get("axis").is_some() {
+            h.app.run("solid.cylinder", json!({"diameter": 40, "height": 10, "body_name": "Shaft"})).unwrap();
+        }
+        let made = h.app.run("solid.coil", params).unwrap_or_else(|e| panic!("{e}"));
+        let name = made["name"].as_str().unwrap().to_string();
+        let (_, low, high) = measured(&mut h);
+        h.settle();
+        look(&mut h);
+        h.step(&json!({"call": "ui.editFeature", "params": {"feature": name}})).unwrap();
+        h.settle();
+        (h, low, high)
+    };
+    let height = |h: &Harness| {
+        let sizes = super::sizes::sizes(&h.app, h.app.dialog.as_ref().expect("Edit Feature"), &|_, _| Some(Vec3::X));
+        sizes.into_iter().find(|s| s.key == "coil_height")
+    };
+    // One of them takes its diameter from the wall it winds round.
+    let mut round_a_shaft = coil("square", "center", 40.0);
+    round_a_shaft.as_object_mut().unwrap().remove("diameter");
+    round_a_shaft["axis"] = json!({"face": [20, 0, 5], "body": "Shaft"});
+    round_a_shaft["operation"] = json!("new");
+    let mut shapes = vec![("the shaft's diameter".to_string(), round_a_shaft)];
+    for section in ["square", "triangle"] {
+        for position in ["inside", "center", "outside"] {
+            shapes.push((format!("{section} {position}"), coil(section, position, 40.0)));
+        }
+    }
+    for (what, params) in shapes {
+        let (h, low, high) = edited(params);
+        let size = height(&h).unwrap_or_else(|| panic!("{what}: no height"));
+        assert!((high.z - low.z - 40.0).abs() < 1e-6, "{what}: {low:?} {high:?}");
+        let (foot, top) = (size.wall.at(0.0).z, size.wall.at(40.0).z);
+        assert!((foot - low.z).abs() < 1e-6 && (top - high.z).abs() < 1e-6, "{what}: {foot} to {top}, built {low:?} {high:?}");
+    }
+
+    // 4 · 40 π / √((40 π)² + 120²) is 2.893: the wire's reach at an end.
+    let (mut h, _, high) = edited(coil("square", "center", 40.0));
+    let range = height(&h).expect("the height").range;
+    assert_eq!(range.hold(3.5, 0.1), (3.5, false));
+    assert!((range.hold(0.0, 0.0).0 - 2.893).abs() < 1e-3, "{range:?}");
+    pull(&mut h, "height", [0.0, 0.0, high.z], [0.0, 0.0, -20.0]);
+    let short = mm(&h, "coil_height");
+    assert!(short > 2.893 && short < 4.0, "{short}");
+    ok(&mut h);
+    let (_, low, high) = measured(&mut h);
+    assert!((high.z - low.z - short).abs() < 1e-6, "{short}: {low:?} {high:?}");
+    // With square ends the command wants the pitch beside this height: by its revolutions there is
+    // no such coil, and no arrow for it.
+    let (mut h, ..) = edited(coil("square", "center", 40.0));
+    h.app.dialog.as_mut().unwrap().extra.insert("size_by".into(), json!("height_revolutions"));
+    h.settle();
+    assert!(arrows(&mut h).is_empty());
+}
+
 /// In a component that is placed turned every shape lies turned, and so do its walls and arrows.
 #[test]
 fn the_arrows_of_every_shape_in_a_turned_component_stand_on_its_walls() {

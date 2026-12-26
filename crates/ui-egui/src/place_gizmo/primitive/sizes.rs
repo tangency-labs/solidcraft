@@ -348,6 +348,12 @@ impl<'a> Shape<'a> {
         Some(climbs((point, direction)))
     }
 
+    /// The diameter of a coil: the typed one, or the picked axis' own while the field is empty.
+    fn coil_diameter(&self) -> Option<f64> {
+        let picked = || crate::dialogs::coil_picked_diameter(&self.app.session, crate::dialogs::sels(self.d, 1).first()?);
+        if text(self.d, "diameter")?.trim().is_empty() { picked() } else { self.value("diameter") }
+    }
+
     /// The outside of the wire, and the end of the climb by whichever of the pitch and the height
     /// the window asks for. A sketch's section has no diameter of its own: only the climb.
     fn coil(&mut self) -> Option<()> {
@@ -364,25 +370,31 @@ impl<'a> Shape<'a> {
             let middle = sketch.plane.to_world(sketch.profiles.get(index)?.centroid);
             base += axis * solidcraft_kernel::affine::distance_along(base.into(), axis.into(), middle.into());
         }
-        // What the height counts past the climb of the wire's centre line, and the least climb of
-        // a turn: neighbouring turns may not touch.
-        let past = if option("height_measure") == Some("overall") { section } else { 0.0 };
+        let inside = match position {
+            Some("inside") => 1.0,
+            Some("outside") => 0.0,
+            _ => 0.5,
+        };
+        let wire = WireSection { size: section, triangle: option("section") == Some("triangle"), inside };
+        // What the height counts past the climb of the wire's centre line, as `solid.coil` takes it
+        // off; with square ends the command has no such height by the revolutions.
+        let past = match by {
+            Some(_) if drawn.is_some() || option("height_measure") != Some("overall") => 0.0,
+            Some("height_pitch") if option("end_cut") == Some("square") => wire.square_end(self.coil_diameter()?, self.value("pitch")?),
+            Some(_) if option("end_cut") == Some("square") => return None,
+            Some(_) => section,
+            None => 0.0,
+        };
+        // The least climb of a turn: neighbouring turns may not touch.
         let apart = turns.filter(|n| *n > 1.0).map_or(0.0, |_| section);
         let (key, per, low) = match by {
             Some("height_pitch") => (COIL_HEIGHT, 1.0, past),
             Some(_) => (COIL_HEIGHT, 1.0, past + apart * turns.unwrap_or(0.0)),
             None => ("pitch", turns?, apart),
         };
-        let past = if key == COIL_HEIGHT { past } else { 0.0 };
         let climb = Rise { per, past, ..Rise::new(base, axis, self.value(key).unwrap_or(0.0)) };
         self.add(key, climb.wall(), Range::beyond(low, climb.way()));
         if drawn.is_none() {
-            let inside = match position {
-                Some("inside") => 1.0,
-                Some("outside") => 0.0,
-                _ => 0.5,
-            };
-            let wire = WireSection { size: section, triangle: option("section") == Some("triangle"), inside };
             let side = (self.side)(climb.at(0.5), Some(axis))?;
             // The section stays clear of the axis.
             let range = Range { low: wire.least_diameter(), ..Range::ABOVE_ZERO };

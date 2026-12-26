@@ -2,6 +2,8 @@
 //! which way it goes and how far it goes with its size. An application stands a drag arrow on each
 //! ([`SizeWall`]); which size a wall belongs to, and how far it may be pulled, are its choices.
 
+use std::f64::consts::PI;
+
 use cad_values::Vec3;
 
 /// One wall a size moves. It stands `share` of the size from `base` along `dir` (unit), so moving
@@ -193,6 +195,21 @@ impl WireSection {
         }
     }
 
+    /// How far the wire reaches along the coil's axis at an end cut square to it: its size by the
+    /// cosine of its slope, which is steeper where a turn of `pitch` goes round a smaller circle.
+    /// The middle of the section runs on that circle. An end cut through the axis reaches the
+    /// whole size.
+    #[must_use]
+    pub fn square_end(&self, diameter: f64, pitch: f64) -> f64 {
+        let round = PI * (diameter + self.depth() * (1.0 - 2.0 * self.inside));
+        let turn = crate::det::hypot(round, pitch);
+        if turn > 0.0 {
+            self.size * round.abs() / turn
+        } else {
+            self.size
+        }
+    }
+
     /// The outside of the wire, which the coil's diameter moves, to the `side` (unit) of `centre`,
     /// a point on the axis.
     #[must_use]
@@ -368,6 +385,31 @@ mod tests {
         assert_eq!(section(false, 0.0).least_diameter(), 0.0);
         let depth = section(true, 1.0).least_diameter() * 0.5;
         assert!((depth * depth - 6.75).abs() < 1e-12, "3 · √3 / 2: {depth}");
+    }
+
+    #[test]
+    fn a_square_end_reaches_less_along_the_axis_the_steeper_the_wire() {
+        let section = |triangle, inside| WireSection {
+            size: 4.0,
+            triangle,
+            inside,
+        };
+        // A turn of 120 round 40 π: 4 · 40 π / √((40 π)² + 120²).
+        let reach = section(false, 0.5).square_end(40.0, 120.0);
+        assert!((reach - 2.892_866_993_370_1).abs() < 1e-12, "{reach}");
+        assert_eq!(section(false, 0.5).square_end(40.0, -120.0), reach);
+        assert_eq!(section(false, 0.5).square_end(40.0, 0.0), 4.0);
+        // The middle of the section runs on a circle 4 narrower or wider, a triangle's 2 √3.
+        for (triangle, depth) in [(false, 4.0), (true, 4.0 * 0.75_f64.sqrt())] {
+            for (inside, way) in [(1.0, -1.0), (0.0, 1.0)] {
+                let middle = section(triangle, 0.5).square_end(40.0 + way * depth, 120.0);
+                let reach = section(triangle, inside).square_end(40.0, 120.0);
+                assert!(
+                    (reach - middle).abs() < 1e-12,
+                    "{triangle} {inside}: {reach}"
+                );
+            }
+        }
     }
 
     #[test]
