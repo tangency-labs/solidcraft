@@ -25,7 +25,7 @@ use std::sync::OnceLock;
 use serde_json::{Map, Value, json};
 
 use crate::expr;
-use crate::sheet::{AngleDisplay, ReliefShape, SheetRule, UnfoldMethod};
+use crate::sheet::{AngleDisplay, BendReliefShape, ReliefShape, SheetRule, UnfoldMethod};
 
 /// The `format` a JSON pack names.
 pub const FORMAT: &str = "solidcraft-sheet-rules";
@@ -64,6 +64,7 @@ const COLUMNS: &[&str] = &[
     "hem_gap",
     "gap",
     "angle_display",
+    "bend_relief_shape",
 ];
 
 /// Where a pack's values come from: a published table, a standard, a shop's own chart.
@@ -210,6 +211,24 @@ impl PackRule {
             given: Given { k_factor: true, bend_radius: true },
             sources: Vec::new(),
         })
+    }
+
+    /// The rule's lengths that put a number without a unit beside one that has it (`Thickness + 0.02`),
+    /// by field name: that number would be read in the unit of whichever design the rule goes into.
+    pub fn lengths_without_a_unit(&self) -> Vec<&'static str> {
+        let unknown = |n: &str| Err(crate::DocError::Expr(format!("unknown parameter `{n}`")));
+        // The rule's own thickness: a value may have none at another. A thickness that reads a
+        // design's parameter is not known here, and 1 mm stands in for it.
+        let own = expr::eval_with(&self.rule.thickness, &unknown).and_then(|v| v.to_kind(expr::Kind::Length));
+        let thickness = expr::Value::length(own.unwrap_or(1.0));
+        let with_thickness = |n: &str| if n == "Thickness" { Ok(thickness) } else { unknown(n) };
+        let fields = self.rule.fields().into_iter().filter(|(.., kind)| *kind == expr::Kind::Length);
+        // One that doesn't work out here (an empty one, or one that reads a design's parameter) says
+        // nothing of its numbers.
+        fields
+            .filter(|(_, e, _)| expr::eval_with(e, &with_thickness).is_ok() && expr::eval_with_units_given(e, &with_thickness).is_none())
+            .map(|(key, ..)| key)
+            .collect()
     }
 
     /// The minimum inside radius for a sheet `thickness` mm thick, when one is published.
@@ -491,6 +510,9 @@ fn pack_rule(row: usize, fields: &[(&str, String)], skipped: &mut Skipped) -> Re
         if expr::definition(text).is_some() {
             return Err(fail(format!("`{key}` is `{text}`: give a value, not a parameter definition")));
         }
+        if let Some(why) = expr::thousands_separator(text) {
+            return Err(fail(format!("`{key}`: {why}")));
+        }
         if let Some(other) = crate::sheet::rule_references(key, text).into_iter().next() {
             return Err(fail(format!("`{key}` uses `{other}`: a pack's values may use only the rule's own `Thickness`")));
         }
@@ -516,6 +538,10 @@ fn pack_rule(row: usize, fields: &[(&str, String)], skipped: &mut Skipped) -> Re
     if let Some(shape) = get("corner_relief_shape") {
         rule.corner_relief_shape =
             ReliefShape::parse(shape).ok_or_else(|| fail("`corner_relief_shape` must be notch, round, rectangular or tear".into()))?.name().into();
+    }
+    if let Some(shape) = get("bend_relief_shape") {
+        rule.bend_relief_shape =
+            BendReliefShape::parse(shape).ok_or_else(|| fail("`bend_relief_shape` must be rectangular, obround or tear".into()))?.name().into();
     }
     if let Some(display) = get("angle_display") {
         rule.angle_display = AngleDisplay::parse(display).ok_or_else(|| fail("`angle_display` must be bend or included".into()))?.name().into();
@@ -572,8 +598,8 @@ fn split_outside_quotes(text: &str, separator: char) -> impl Iterator<Item = &st
     })
 }
 
-fn csv_fields(record: &str, line: usize) -> Result<Vec<String>, PackError> {
-    split_outside_quotes(record.trim_end_matches('\r'), ',')
+fn csv_fields(record: &str, line: usize, separator: char) -> Result<Vec<String>, PackError> {
+    split_outside_quotes(record.trim_end_matches('\r'), separator)
         .map(|raw| {
             let field = raw.trim();
             if !field.contains('"') {
@@ -590,9 +616,11 @@ fn csv_fields(record: &str, line: usize) -> Result<Vec<String>, PackError> {
 }
 
 fn read_csv(text: &str) -> Result<ReadPack, PackError> {
-    let mut records = split_outside_quotes(text, '\n').enumerate().filter(|(_, r)| !r.trim().is_empty());
+    let text = crate::csv::line_feeds(text);
+    let mut records = split_outside_quotes(&text, '\n').enumerate().filter(|(_, r)| !r.trim().is_empty());
     let Some((line, header)) = records.next() else { return Err(PackError::Empty) };
-    let header = csv_fields(header, line + 1)?;
+    let separator = crate::csv::separator(header);
+    let header = csv_fields(header, line + 1, separator)?;
     for column in REQUIRED {
         if !header.iter().any(|h| h.eq_ignore_ascii_case(column)) {
             return Err(PackError::MissingColumn(column));
@@ -604,7 +632,7 @@ fn read_csv(text: &str) -> Result<ReadPack, PackError> {
         if row >= MAX_RULES {
             return Err(PackError::TooManyRules);
         }
-        let cells = csv_fields(record, line + 1)?;
+        let cells = csv_fields(record, line + 1, separator)?;
         if cells.len() > header.len() {
             let name = cells.first().map_or("", String::as_str);
             return Err(row_error(
@@ -651,6 +679,9 @@ fn rule_json(r: &PackRule) -> Value {
     }
     row.insert("corner_relief_shape".into(), json!(rule.corner_relief_shape));
     row.insert("angle_display".into(), json!(rule.angle_display));
+    if BendReliefShape::parse(&rule.bend_relief_shape).is_some_and(|shape| shape != BendReliefShape::Rectangular) {
+        row.insert("bend_relief_shape".into(), json!(rule.bend_relief_shape));
+    }
     if !r.sources.is_empty() {
         row.insert("source".into(), json!(r.sources));
     }
@@ -710,6 +741,7 @@ pub fn write_csv(pack: &RulePack) -> String {
                 }
                 "corner_relief_shape" => &rule.corner_relief_shape,
                 "angle_display" => &rule.angle_display,
+                "bend_relief_shape" => &rule.bend_relief_shape,
                 key => rule.fields().into_iter().find(|(k, _, _)| *k == key).map_or("", |(_, text, _)| text.as_str()),
             }
         };

@@ -203,3 +203,48 @@ fn issue_32292_fillet_small_shelled_cylinder_far_from_origin() {
     }
     assert!(failures.is_empty(), "#32292 failures:\n{}", failures.join("\n"));
 }
+
+/// A 30 x 30 x 10 block with a radius 5 bore, its top rim rounded 2. The round is a torus, and
+/// so is its image in a shell, in an offset of the whole solid and in STEP. Each volume is the
+/// block and the bore, less the round's spandrel (1 - π/4) r² turned about the bore's axis, its
+/// centroid (10 - 3π)/(12 - 3π) r out from the bore (Pappus). The shell's cavity is the block
+/// less 1 on each closed side, about a radius 6 bore whose round is 1; the offset by 0.5 is the
+/// block grown by 0.5 all round, about a radius 4.5 bore whose round is 2.5.
+#[test]
+fn a_bore_rims_round_is_a_torus_through_shell_offset_and_step() {
+    use std::f64::consts::PI;
+    let solid = |side: f64, height: f64, bore: f64, r: f64| {
+        let out = bore + (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI) * r;
+        (side * side - PI * bore * bore) * height - (1.0 - PI / 4.0) * r * r * 2.0 * PI * out
+    };
+    let tori = |b: &Body| face_kinds(b).into_iter().filter(|k| *k == FaceKind::Torus).count();
+    let check = |name: &str, b: &Body, volume: f64| {
+        assert!(b.validity().is_empty(), "{name}: {:?}", b.validity());
+        let got = measure(b).unwrap().volume;
+        assert!((got - volume).abs() < 1e-6 * volume, "{name}: volume {got}, want {volume}");
+    };
+
+    let block = box_solid(Vec3::ZERO, Vec3::new(30.0, 30.0, 10.0)).unwrap();
+    let bore = cylinder(Vec3::new(15.0, 15.0, 0.0), Vec3::Z, 5.0, 10.0).unwrap();
+    let drilled = boolean(&block, &bore, BoolOp::Cut).unwrap().unwrap();
+    let body = fillet(&drilled, &[Vec3::new(20.0, 15.0, 10.0)], 2.0).unwrap();
+    let whole = solid(30.0, 10.0, 5.0, 2.0);
+    check("round", &body, whole);
+    let faces = tori(&body);
+    assert!(faces > 0, "{:?}", face_kinds(&body));
+
+    let reopened = decode_native_body(&encode_native_body(&body).unwrap()).unwrap();
+    assert_eq!(tori(&reopened), faces, "saved and opened");
+
+    let shelled = shell(&reopened, &[Vec3::new(2.0, 2.0, 0.0)], 1.0).unwrap();
+    check("shell", &shelled, whole - solid(28.0, 9.0, 6.0, 1.0));
+    assert_eq!(tori(&shelled), 2 * faces, "shell: {:?}", face_kinds(&shelled));
+
+    let grown = offset_solid(&reopened, 0.5, false).unwrap();
+    check("offset", &grown, solid(31.0, 11.0, 4.5, 2.5));
+    assert_eq!(tori(&grown), faces, "offset: {:?}", face_kinds(&grown));
+
+    let step = step_export_bodies(&[ExportBody { name: "block".into(), body: &body, color: None }], &StepHeader::default()).unwrap();
+    assert_eq!(step.matches("TOROIDAL_SURFACE(").count(), faces, "STEP");
+    check("STEP", &step_import(&step).unwrap().bodies[0].body, whole);
+}

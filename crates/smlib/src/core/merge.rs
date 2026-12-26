@@ -25,10 +25,20 @@ pub(crate) fn stitch(body: &Body, tolerance: f64) -> Result<(Body, bool)> {
     stitch_by(body, tolerance, solidcore_ops::stitch::stitch)
 }
 
+/// Sew within the explicitly requested pairing distance.
+pub(crate) fn stitch_at_requested_tolerance(body: &Body, tolerance: f64) -> Result<(Body, bool)> {
+    stitch_by(body, tolerance, solidcore_ops::stitch::stitch_at_requested_tolerance)
+}
+
 /// [`stitch`] without raising the body's tolerance to cover the widest sewn item
 /// ([`solidcore_ops::stitch::stitch_uncovered`]): the tolerances stay SMLib's own.
 pub(crate) fn stitch_uncovered(body: &Body, tolerance: f64) -> Result<(Body, bool)> {
     stitch_by(body, tolerance, solidcore_ops::stitch::stitch_uncovered)
+}
+
+/// [`stitch`] of the faces a file's import read ([`solidcore_ops::stitch::stitch_imported`]).
+pub(crate) fn stitch_imported(body: &Body, tolerance: f64) -> Result<(Body, bool)> {
+    stitch_by(body, tolerance, solidcore_ops::stitch::stitch_imported)
 }
 
 /// The stitch `sew` runs on a copy of `body`, after the checks both stitches share.

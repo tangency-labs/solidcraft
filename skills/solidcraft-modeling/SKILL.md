@@ -70,7 +70,7 @@ With only the MCP tools, a part with many steps, computed positions or loops goe
 - **Profiles:** extrude takes every region by default, and a region inside another is a hole in it: two concentric circles give a ring. A third circle inside the ring gives a separate disc body. Pass `profiles` to choose regions.
 - **Order:** fillet the outside edges before you shell, so the shell follows the fillets. There are two exceptions:
   - An edge of the face the shell removes, such as the rim of an open box: round it after the shell, because the shell can fail on it.
-  - A fillet between two curved faces, such as a sphere joined to a cylinder: the shell then fails with `offset: only bodies with planes, cylinders, cones, spheres and tori`. Shell first. The inside corner then stays sharp, so the wall there is thinner than `thickness`.
+  - A fillet between two curved faces, such as a sphere joined to a cylinder: older builds failed the shell on it with `offset: only bodies with planes, cylinders, cones, spheres and tori`, a message no build gives now (0.67.1 builds the shell after the fillet). Shell first, if you still want to. The inside corner then stays sharp, so the wall there is thinner than `thickness`.
 
 ## Verify
 - **Each stage:** read the batch's `report` (`report: true`): which bodies each step added, removed or changed, and which features newly fail. A cut or hole that changed no body has missed, even though it reported success. Then run the stage's checks: `measure {}` (about 0.9 KB per body; `{"summary":true}` keeps name, bbox, face count and `closed`) for extents, and the commands of "The check loop" in `solidcraft-checking` for the rest.
@@ -85,7 +85,7 @@ With only the MCP tools, a part with many steps, computed positions or loops goe
     - Holes of one radius on one axis line, such as blind holes from both sides, merge into one entry whose `extent` spans the material between them. Check their depths with `inspect.holes`.
     - Features that are not round, such as a square hole or a rectangular boss, have no cylinder entry. Check them with the top-view screenshot.
   - The full `body_topology` is a last resort: it costs 25-45 KB and splits cylinders into half faces.
-- **Final look:** one `screenshot {"source":"model","view":"iso","width":480,"height":320}`. Use `"view":"top"` for features inside walls, which the iso view hides.
+- **Final look:** one `screenshot {"source":"model","view":"iso","width":480,"height":320}`. Use `"view":"top"` for features inside walls, which the iso view hides. For parts inside others, `"hide": ["Housing"]` or `"opacity": [{"percent": 25, "bodies": ["Housing"]}]` changes that one picture only; never make a material see-through for it.
   - For a design with several bodies, add `"labels":"bodies"` to match their names to the picture. The reply also lists visible bodies without a callout and bodies the camera cannot see.
   - `width` and `height` apply only to model renders.
   - When the server is bridged, `source` defaults to the whole app window and `view` also turns the user's camera, so pass `"source":"model"` and leave out `view` unless the user wants the camera moved.
@@ -96,7 +96,7 @@ With only the MCP tools, a part with many steps, computed positions or loops goe
 **3D printing.** A body is exported as it lies in the model, so a part modelled standing up reaches the slicer standing up. For each body to print:
 1. Mark the flat face it prints on: `body.print_face {"body":"Body1","point":[x,y,z]}`, a point on that face.
 2. Check the marks: `body.print_faces` returns `all_set: true` when every body has one, and `lost` for a mark whose face a change removed.
-3. Export through `call_command`, since the `export` tool (listed only with `--all-tools`) does not pass the option: `call_command {"id":"file.export","params":{"path":"part.3mf","lay_on_print_faces":true}}` (STL and 3MF only). `file.send_to_slicer` lays the bodies on their print faces without it.
+3. Export with `call_command {"id":"file.export","params":{"path":"part.3mf","lay_on_print_faces":true}}` (STL and 3MF only); the `export` tool (listed only with `--all-tools`) takes `lay_on_print_faces` too. `file.send_to_slicer` lays the bodies on their print faces without it.
 
 Each body is then written lying on its print face at Z = 0, also after later design changes. The export's `print_faces` lists the bodies it laid, and its `warnings` name each body that was written as it lies.
 

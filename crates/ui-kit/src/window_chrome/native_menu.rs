@@ -3,7 +3,8 @@
 //!
 //! The bar follows the system's layout: the app menu (About, the app's entries, Services, Hide,
 //! Hide Others, Show All, Quit), then the app's menus. The menu whose id is [`WINDOW`] also gets
-//! the system's window entries (Minimize, Zoom, Enter Full Screen, Bring All to Front). An entry's
+//! the system's window entries (Minimize, Zoom, Enter Full Screen, Bring All to Front), and the
+//! menu whose id is [`EDIT`] the system's editing entries ([`SYSTEM_EDIT`]). An entry's
 //! `shortcut` is a menu accelerator (`Cmd+Shift+S`, `Cmd+,`). A menu's own id (`menu.file`, ...)
 //! names it for [`MenuTable::replace`] and is never dispatched, so an item with such an id is a
 //! submenu even with no children yet. The layout ([`MenuTable`]) is the
@@ -17,6 +18,14 @@ use serde_json::Value;
 pub const WINDOW: &str = "menu.window";
 /// The id of the app menu (the one titled with the app's name).
 pub const APP: &str = "menu.app";
+/// The id of the app's Edit menu: the system's editing entries ([`SYSTEM_EDIT`]) are added to it.
+pub const EDIT: &str = "menu.edit";
+
+/// The system's editing entries, with their keys (Cmd+Z, Cmd+Shift+Z, Cmd+X, Cmd+C, Cmd+V,
+/// Cmd+A). AppKit sends each to the key window's first responder: a native text field (a save
+/// panel's name) acts on it itself, and the app's own window takes it as that key press (winit's
+/// view answers them so). Without them a save panel's name field has no copy and paste keys.
+const SYSTEM_EDIT: [System; 6] = [System::Undo, System::Redo, System::Cut, System::Copy, System::Paste, System::SelectAll];
 
 /// What the app puts in its menu bar.
 #[derive(Clone, Debug)]
@@ -31,6 +40,19 @@ pub struct MenuBar {
     pub quit: Item,
     /// The menus after the app menu, left to right: each `Item`'s children are its entries.
     pub menus: Vec<Item>,
+    /// The labels of the system's editing entries ([`SYSTEM_EDIT`]), in the app's language.
+    pub edit_labels: EditLabels,
+}
+
+/// The labels of the system's editing entries.
+#[derive(Clone, Debug, Default)]
+pub struct EditLabels {
+    pub undo: String,
+    pub redo: String,
+    pub cut: String,
+    pub copy: String,
+    pub paste: String,
+    pub select_all: String,
 }
 
 /// The app menu's About entry for an app named `title`, in the current language.
@@ -57,6 +79,13 @@ pub enum System {
     Zoom,
     FullScreen,
     BringAllToFront,
+    /// The editing entries ([`SYSTEM_EDIT`]).
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
 }
 
 /// One menu row. An entry carries the key its native item is made with; the [`MenuTable`] maps
@@ -118,6 +147,15 @@ impl MenuTable {
         for menu in &bar.menus {
             let within = [menu.id.clone()];
             let mut rows = self.rows(&menu.children, &within);
+            if menu.id == EDIT {
+                let system = |s: &[System]| s.iter().map(|s| Row::System(*s)).collect::<Vec<_>>();
+                if !rows.is_empty() {
+                    rows.push(Row::Separator);
+                }
+                rows.extend(system(&SYSTEM_EDIT[..2]));
+                rows.push(Row::Separator);
+                rows.extend(system(&SYSTEM_EDIT[2..]));
+            }
             if menu.id == WINDOW {
                 rows.extend([Row::Separator, Row::System(System::Minimize), Row::System(System::Zoom), Row::System(System::FullScreen)]);
                 rows.extend([Row::Separator, Row::System(System::BringAllToFront)]);
@@ -188,7 +226,7 @@ pub use native::NativeMenu;
 
 #[cfg(target_os = "macos")]
 mod native {
-    use super::{MenuBar, MenuTable, Row, System, about_label, hide_label};
+    use super::{EditLabels, MenuBar, MenuTable, Row, System, about_label, hide_label};
     use crate::Item;
     use muda::{AboutMetadata, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu, accelerator::Accelerator};
     use serde_json::Value;
@@ -206,6 +244,7 @@ mod native {
         table: MenuTable,
         title: String,
         version: String,
+        edit_labels: EditLabels,
         items: Vec<(String, MenuItem)>,
         /// Every submenu by its id.
         submenus: Vec<(String, Submenu)>,
@@ -222,7 +261,14 @@ mod native {
             // Rows first: the bar is only installed, and taken down on drop, once it is whole.
             let mut table = MenuTable::default();
             let menus = table.layout(bar);
-            let mut rows = Rows { table, title: bar.title.clone(), version: bar.version.clone(), items: Vec::new(), submenus: Vec::new() };
+            let mut rows = Rows {
+                table,
+                title: bar.title.clone(),
+                version: bar.version.clone(),
+                edit_labels: bar.edit_labels.clone(),
+                items: Vec::new(),
+                submenus: Vec::new(),
+            };
             let menu = Menu::new();
             for m in menus {
                 let sub = Submenu::new(m.label, m.enabled);
@@ -294,6 +340,12 @@ mod native {
                 System::Zoom => PredefinedMenuItem::maximize(None),
                 System::FullScreen => PredefinedMenuItem::fullscreen(None),
                 System::BringAllToFront => PredefinedMenuItem::bring_all_to_front(None),
+                System::Undo => PredefinedMenuItem::undo(Some(&self.edit_labels.undo)),
+                System::Redo => PredefinedMenuItem::redo(Some(&self.edit_labels.redo)),
+                System::Cut => PredefinedMenuItem::cut(Some(&self.edit_labels.cut)),
+                System::Copy => PredefinedMenuItem::copy(Some(&self.edit_labels.copy)),
+                System::Paste => PredefinedMenuItem::paste(Some(&self.edit_labels.paste)),
+                System::SelectAll => PredefinedMenuItem::select_all(Some(&self.edit_labels.select_all)),
             }
         }
 
@@ -388,8 +440,10 @@ mod tests {
                     "File",
                     vec![entry("file.new", "New").key("Cmd+N"), submenu("menu.file.recent", "Open Recent", recent), Item::sep()],
                 ),
+                submenu(EDIT, "Edit", vec![]),
                 submenu(WINDOW, "Window", vec![entry("ui.agent_chat", "Agent Chat")]).on_if(false),
             ],
+            edit_labels: EditLabels::default(),
         }
     }
 
@@ -405,10 +459,15 @@ mod tests {
         let mut table = MenuTable::default();
         let menus = table.layout(&bar);
         let titles: Vec<_> = menus.iter().map(|m| (m.id, m.label, m.enabled)).collect();
-        assert_eq!(titles, [(APP, "Craft", true), ("menu.file", "File", true), (WINDOW, "Window", false)], "a menu that is off stays off");
+        assert_eq!(
+            titles,
+            [(APP, "Craft", true), ("menu.file", "File", true), (EDIT, "Edit", true), (WINDOW, "Window", false)],
+            "a menu that is off stays off"
+        );
         assert_eq!(shape(&menus[0].rows), ["About", "-", "ui.prefs", "-", "Services", "-", "Hide", "HideOthers", "ShowAll", "-", "app.quit"]);
         assert_eq!(shape(&menus[1].rows), ["file.new", "[menu.file.recent: ui.file.open_recent - ui.file.clear_recent]", "-"]);
-        assert_eq!(shape(&menus[2].rows), ["ui.agent_chat", "-", "Minimize", "Zoom", "FullScreen", "-", "BringAllToFront"]);
+        assert_eq!(shape(&menus[2].rows), ["Undo", "Redo", "-", "Cut", "Copy", "Paste", "SelectAll"], "the system's editing entries");
+        assert_eq!(shape(&menus[3].rows), ["ui.agent_chat", "-", "Minimize", "Zoom", "FullScreen", "-", "BringAllToFront"]);
         // Menu ids are never entries.
         assert!(table.entries().all(|(_, id, _)| !id.starts_with("menu.")));
         assert_eq!(table.entries().count(), 6);
@@ -438,7 +497,7 @@ mod tests {
         assert_eq!(table.find(&file[0]), Some(("file.new", None)), "the rest of File stays");
         assert_eq!(table.entries().count(), 5);
         assert!(table.replace("menu.nothing", &fresh).is_err());
-        for menu in [APP, "menu.file", WINDOW] {
+        for menu in [APP, "menu.file", EDIT, WINDOW] {
             assert!(table.replace(menu, &fresh).is_err(), "{menu} is a menu of the bar, built once");
         }
         assert_eq!(table.entries().count(), 5, "a refused replace forgets nothing");

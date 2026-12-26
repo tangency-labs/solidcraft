@@ -1,0 +1,32 @@
+{
+  "en": {
+    "cmd.body_mass": "Include in Mass"
+  },
+  "ar": {
+    "cmd.body_mass": "تضمين في الكتلة"
+  },
+  "de": {
+    "cmd.body_mass": "In Masse einbeziehen"
+  },
+  "es": {
+    "cmd.body_mass": "Incluir en la masa"
+  },
+  "fr": {
+    "cmd.body_mass": "Inclure dans la masse"
+  },
+  "he": {
+    "cmd.body_mass": "כלול במסה"
+  },
+  "ja": {
+    "cmd.body_mass": "質量に含める"
+  },
+  "ko": {
+    "cmd.body_mass": "질량에 포함"
+  },
+  "vi": {
+    "cmd.body_mass": "Tính vào khối lượng"
+  },
+  "zh": {
+    "cmd.body_mass": "计入质量"
+  }
+}

@@ -30,18 +30,18 @@ solidcore-nurbs = { version = "0.1.0", path = "../solidcore-nurbs" }
 # The typed refusals applications name without a kernel (a dome's), defined once.
 cad-refusals = { version = "0.1.0", path = "../cad-refusals" }
 solidcore-weld-values = { version = "0.1.0", path = "../solidcore-weld-values" }
-serde = { version = "1", features = ["derive"] }
-spade = { version = "2.15", default-features = false, features = ["std"] }
+serde = { workspace = true, features = ["derive"] }
+spade = { workspace = true, default-features = false, features = ["std"] }
 thiserror.workspace = true
 # Threads a call waits for: std threads on the desktop, the browser's worker pool (`beside`, `blend_setback`).
 solidcore-par = { version = "0.1.0", path = "../solidcore-par" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # The kept workers of `beside::work_beside` (the browser build works its items one by one).
-rayon = "1.12"
+rayon = { workspace = true }
 
 [dev-dependencies]
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 
 [lints]
 workspace = true

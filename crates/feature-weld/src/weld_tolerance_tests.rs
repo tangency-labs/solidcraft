@@ -173,6 +173,8 @@ fn the_other_rows_read_their_sizes_and_name_their_refusal_point() {
     assert!(close(gap(Joint::Butt, s(6.0, None)).outside.unwrap(), 12.0));
     assert!(close(gap(Joint::Butt, s(15.0, None)).outside.unwrap(), 20.0));
     assert!(gap(Joint::Butt, s(6.0, None)).proposed, "AWS's correction limit is not a fit-up allowance");
+    // W30: refused past that limit too
+    assert_eq!((gap(Joint::Butt, s(6.0, None)).refused_past, gap(Joint::Butt, s(15.0, None)).refused_past), (Some(12.0), Some(20.0)));
     // a groove's drift: AWS Figure 5.3's 1/16 in
     let d = tolerance(Family::Aws, Joint::Butt, Deviation::Drift, s(6.0, None), Level::C).unwrap();
     assert!(close(d.silent, 1.5875));

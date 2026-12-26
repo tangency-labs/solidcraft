@@ -1,0 +1,81 @@
+{
+  "id": "material-fkm-75-shore-a",
+  "look": "appearance-rubber-black",
+  "card": {
+    "schema_version": 2,
+    "designation": "FKM 75 Shore A",
+    "family": "polymer",
+    "description": "Global O-Ring and Seal compound V75-B102: black fluorocarbon rubber (FKM), bisphenol cure, general purpose, ASTM D2000 M4HK710.\nRubber's stiffness depends on the strain; it is not one number. The card holds no stiffness.\nThe values are the sheet's \"RESULT\" column, from the supplier's tests on compound slabs and buttons, for general reference. The sheet prints no basis word for them.",
+    "designations": [
+      "V75-B102"
+    ],
+    "sources": [
+      {
+        "id": "GOR-V75B102",
+        "title": "Global O-Ring and Seal, material data sheet, compound V75-B102 (FKM), report date 2025-05-08",
+        "kind": "public_reference",
+        "license": "Facts cited from Global O-Ring and Seal's public page; the page is not copied or redistributed.",
+        "reference": "https://www.globaloring.com/wp-content/uploads/2026/04/MDS-V75-B102.pdf"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 1840
+        },
+        "source_id": "GOR-V75B102",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; \"PHYSICAL PROPERTIES\", row \"Density\", \"RESULT\" column, 1.84 Mg/m³",
+          "method": "CNS 5341-96, Method A"
+        }
+      },
+      {
+        "data": {
+          "kind": "hardness",
+          "scale": "shore_a",
+          "value": 75
+        },
+        "source_id": "GOR-V75B102",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; \"RESULT\" column; the requirement column prints 75 ±5",
+          "method": "ASTM D2240, Type A"
+        }
+      },
+      {
+        "data": {
+          "kind": "tensile_strength",
+          "pa": 16500000.0
+        },
+        "source_id": "GOR-V75B102",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; \"RESULT\" column, printed 16.5 (2,393) MPa (PSI)",
+          "method": "ASTM D412, Method A"
+        }
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 2.04
+        },
+        "source_id": "GOR-V75B102",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; \"RESULT\" column, printed 204 %",
+          "method": "ASTM D412, Method A"
+        }
+      }
+    ]
+  }
+}

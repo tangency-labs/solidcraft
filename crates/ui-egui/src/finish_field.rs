@@ -8,10 +8,11 @@ use solidcraft_ui_text::tr_by_id;
 
 /// The message ids of the common finishes, in the order the list shows them. Each message is the
 /// finish as it is written into the design (a colour or grade stays in the text).
-const COMMON: [&str; 8] = [
+const COMMON: [&str; 9] = [
     "ui.finish.common.powder_coat_matt",
     "ui.finish.common.powder_coat_gloss",
     "ui.finish.common.zinc_plate",
+    "ui.finish.common.galvanized",
     "ui.finish.common.anodized_clear",
     "ui.finish.common.anodized_black",
     "ui.finish.common.passivated",
@@ -34,7 +35,7 @@ pub fn common_values() -> Vec<String> {
 }
 
 /// [`common_values`] in `locale`. Read through `Locale::reading`, not the catalog's JSON, which a
-/// release build leaves out for every language but English and the right-to-left ones.
+/// release build leaves out for every language but English.
 fn common_values_in(locale: solidcraft_ui_text::Locale) -> Vec<String> {
     let english = solidcraft_ui_text::Locale::for_language("en");
     COMMON.iter().map(|id| locale.reading(id).or_else(|| english.reading(id)).unwrap_or(id).to_string()).collect()
@@ -80,6 +81,18 @@ mod tests {
             assert!(seen.insert(*finish), "{finish} twice");
         }
         assert!(all.contains(&"Powder coat, RAL 9005, matt"), "a black powder coat is on the list");
+    }
+
+    /// Steel for outdoor work is often hot-dip galvanized: the list offers it beside zinc plating,
+    /// in English and in a language that translates it.
+    #[test]
+    fn hot_dip_galvanized_is_a_common_finish() {
+        crate::i18n::install();
+        let english = common_values_in(solidcraft_ui_text::Locale::for_language("en"));
+        let zinc = english.iter().position(|f| f == "Zinc plate, clear").unwrap();
+        assert_eq!(english.get(zinc + 1).map(String::as_str), Some("Hot-dip galvanized"));
+        let german = common_values_in(solidcraft_ui_text::Locale::for_language("de"));
+        assert_eq!(german.get(zinc + 1).map(String::as_str), Some("Feuerverzinkt"));
     }
 
     /// A pick stores the finish in reading order, as a catalog holds it, not as the window draws it

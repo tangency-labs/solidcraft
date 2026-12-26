@@ -72,9 +72,34 @@ pub struct BlendReply {
     pub bytes: Option<usize>,
 }
 
+/// What a Form makes when it is finished: a solid (its cage must be closed) or a surface body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ResultKind {
+    Solid,
+    Surface,
+}
+impl From<ResultKind> for crate::doc::forms::FormResult {
+    fn from(kind: ResultKind) -> Self {
+        match kind {
+            ResultKind::Solid => Self::Solid,
+            ResultKind::Surface => Self::Surface,
+        }
+    }
+}
+impl From<crate::doc::forms::FormResult> for ResultKind {
+    fn from(result: crate::doc::forms::FormResult) -> Self {
+        match result {
+            crate::doc::forms::FormResult::Solid => Self::Solid,
+            crate::doc::forms::FormResult::Surface => Self::Surface,
+        }
+    }
+}
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Create {
+    /// What Finish makes; omitted, a closed cage makes a solid and an open one a surface.
+    pub result: Option<ResultKind>,
     pub dimensions: Option<[f64; 3]>,
     pub segments: Option<[usize; 3]>,
     pub radii: Option<[f64; 2]>,
@@ -121,6 +146,33 @@ pub struct Pipe {
     pub section_density: Option<usize>,
     pub path_samples: Option<usize>,
     pub overrides: Option<Vec<PipeOverride>>,
+    #[serde(default)]
+    pub regenerate: bool,
+}
+/// One closed, flat profile of sketch curves or CAD edges, extruded along the normal of its plane.
+/// At most 128 curves or edges, which do not cross or touch one another: curved parts that pass
+/// within 0.0011 mm of each other may count as touching, a thin tip such as a trailing edge does
+/// not. A 3D sketch curve known only as points (as from a mesh body) is refused.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Extrude {
+    pub sketch: Option<u64>,
+    pub curves: Option<Vec<String>>,
+    pub body: Option<String>,
+    pub edges: Option<Vec<usize>>,
+    /// Distance in mm along the normal of the profile's plane, 0.001..10000 either way (20).
+    pub distance: Option<f64>,
+    /// Half of the distance to each side of the profile (false).
+    pub symmetric: Option<bool>,
+    /// Segments around the profile, 3..256 (16). Closed ends raise an odd number by one.
+    pub segments: Option<usize>,
+    /// Segments along the distance, 1..64 (2). The cage has at most 1875 faces, those of closed
+    /// ends included: with open ends, `segments` times `layers`.
+    pub layers: Option<usize>,
+    /// The change of direction in degrees above which the profile has a sharp corner, 1..180 (30).
+    pub corner_angle: Option<f64>,
+    /// Close both ends (true).
+    pub caps: Option<bool>,
     #[serde(default)]
     pub regenerate: bool,
 }
@@ -411,10 +463,37 @@ pub struct Smooth {
     pub strength: f64,
     /// 1 to 100.
     #[serde(default = "one")]
+    #[schemars(range(min = 1, max = 100))]
     pub iterations: usize,
     /// Control points unless `surface` is given.
     #[serde(default = "control_points")]
     pub points: ProjectionPoints,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Interpolate {
+    /// The points the surface is to pass through, where they are now; every point when empty.
+    #[serde(default)]
+    pub vertices: Vec<usize>,
+}
+/// What an Interpolate did: `interpolate` in the reply of `form.prototype.interpolate` and of its
+/// preview.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct InterpolateReply {
+    /// How many points the surface now passes through: the given ones and their symmetry
+    /// partners, without the frozen ones.
+    pub points: usize,
+    /// How many of the given points and their partners are frozen: they stay where they were, and
+    /// the surface is not solved for them.
+    pub held: usize,
+    /// How many control points moved.
+    pub moved: usize,
+    /// The farthest a control point went (mm).
+    pub largest_move: f64,
+    /// How far the surface was from the worst of the points before (mm).
+    pub before: f64,
+    /// The largest distance left between the surface and one of the points (mm), at most 1e-6.
+    pub deviation: f64,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -464,6 +543,35 @@ pub struct MakeSymmetric {
     /// In mm (0.01): the report counts differences larger than this. It changes nothing else.
     pub tolerance: Option<f64>,
 }
+/// What Make Circular keeps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CircularKeep {
+    /// Each group of turned copies meets at its mean.
+    #[default]
+    Average,
+    /// The sector centred on `sector_point` keeps its shape and is copied around.
+    Sector,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MakeCircular {
+    /// One of the Form's own axes through its origin: 0 (X), 1 (Y), 2 (Z). Give this or `line`.
+    pub axis: Option<usize>,
+    /// Any other axis: X, Y or Z of the active component, a construction axis by name,
+    /// {origin?, dir} in design coordinates, or a straight or circular edge or round face picked
+    /// on a body.
+    pub line: Option<super::types::AxisLine>,
+    /// Number of equal sectors around the axis, 2..64.
+    #[schemars(range(min = 2, max = 64))]
+    pub sectors: usize,
+    #[serde(default)]
+    pub keep: CircularKeep,
+    /// A Form point (control id) off the axis whose sector is kept; required with keep `sector`.
+    pub sector_point: Option<usize>,
+    /// In mm (0.01): the report counts differences larger than this. It changes nothing else.
+    pub tolerance: Option<f64>,
+}
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Empty {}
@@ -488,6 +596,9 @@ pub struct FinishOptions {
     pub tolerance: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub operation: Option<String>,
+    /// What Finish makes. Kept on the Form itself, not among the staged options.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<ResultKind>,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -528,6 +639,21 @@ pub struct Topology {
     pub fill_mode: FillMode,
     /// CAD fit tolerance in millimetres for refined Fill, Erase and Fill or cap removal.
     pub tolerance: Option<f64>,
+    /// Bridge: rows of faces across the gap, 1 to 64. Each row after the first adds a ring of
+    /// points between the two openings.
+    #[serde(default = "one")]
+    pub segments: usize,
+    /// Bridge: turns the pairing of the two openings' points by this many points, negative the
+    /// other way. 0 pairs the nearest points.
+    #[serde(default)]
+    pub offset: i64,
+    /// Bridge with several segments: how far the rings follow the direction of the faces at both
+    /// openings, from 0 (straight lines between the openings) to 1 (the default).
+    #[serde(default = "full_blend")]
+    pub blend: f64,
+}
+fn full_blend() -> f64 {
+    1.0
 }
 #[derive(Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -566,6 +692,7 @@ fn half() -> f64 {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ToolPreview {
+    pub extrude: Option<Extrude>,
     pub pipe: Option<Pipe>,
     pub surface: Option<Surface>,
     pub matching: Option<Match>,
@@ -573,7 +700,9 @@ pub struct ToolPreview {
     pub project: Option<Project>,
     pub pull: Option<Pull>,
     pub smooth: Option<Smooth>,
+    pub interpolate: Option<Interpolate>,
     pub make_symmetric: Option<MakeSymmetric>,
+    pub make_circular: Option<MakeCircular>,
     pub unweld: Option<Unweld>,
     pub weld: Option<Weld>,
 }
@@ -727,24 +856,40 @@ pub struct Reply {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hierarchy: Option<serde_json::Value>,
     /// The Form's own mirror plane through its origin (0 YZ, 1 XZ, 2 XY); null with symmetry off,
-    /// but also with a mirror about another plane, an offset one included.
+    /// but also with circular symmetry and a mirror about another plane, an offset one included.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symmetry: Option<usize>,
-    /// The mirror plane whenever the Form is mirrored: {origin, normal} in mm in the editor's
-    /// frame.
+    /// The mirror plane whenever the Form is mirrored (not with circular symmetry): {origin,
+    /// normal} in mm in the editor's frame.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symmetry_plane: Option<serde_json::Value>,
     /// Frozen points: logical point IDs that edits leave where they are.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frozen: Option<Vec<usize>>,
+    /// What Finish makes, solid or surface; null for a Form saved before the choice (a closed
+    /// cage makes a solid, an open one a surface).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<Option<ResultKind>>,
     /// What Make Symmetric did: groups (mirrored pairs), fixed (points on the plane), moved,
     /// largest_move, mismatched, deviation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub make_symmetric: Option<serde_json::Value>,
+    /// The axis of circular symmetry: {origin, dir, sectors}, origin and dir in the editor's frame
+    /// (mm); absent with a mirror or symmetry off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symmetry_axis: Option<serde_json::Value>,
+    /// What Make Circular did: groups (of one point per sector), fixed (points on the axis), moved,
+    /// largest_move, mismatched, deviation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub make_circular: Option<serde_json::Value>,
     /// What Pull did, in its own reply and in its preview's: the points it moved and left, and
     /// whether the evaluated Form keeps the offset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pull: Option<PullReply>,
+    /// What Interpolate did, in its own reply and in its preview's: how many points the surface
+    /// now passes through, how far they moved and what is left.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interpolate: Option<InterpolateReply>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edge_creases: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]

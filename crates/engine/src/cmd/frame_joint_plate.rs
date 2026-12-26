@@ -17,7 +17,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<FeatureResult>)
         .icon("gusset")
         .enabled(not_in_sketch)
-        .params("joints: [{face: {face:[x,y,z],body,index,path?} a planar face of a member, on the plate's side; members: [{body, reach?}] the 2–6 frame member bodies meeting there}] (1–64); reach: length along each member from the joint; fit_holes?: 1–60, fit each member's reach to that many holes instead; edges?: straight|arc (default straight); thickness: length; sides?: one|both (default one); cutback?: corner cut-back (default 0 mm); setback?: edge set-back (default 0 mm); lines?: none|one|two hole lines along each member (default none); pattern?: opposite|staggered (default opposite); hole_diameter? (default 22 mm), edge_distance? (default 30 mm), pitch? (default 60 mm), gauge? (default 55 mm), end_clearance? (default 30 mm): lengths. Members must be rectangular hollow sections. Makes `Joint plate`, `Joint plate (2)`… and a `Joint plate packer N` under each member whose face stops short of a plate. Common name/body_name fields supported."),
+        .params(concat!("joints: [{face: {face:[x,y,z],body,index,path?} a planar face of a member, on the plate's side; members: [{body, reach?}] the 2–6 frame member bodies meeting there}] (1–64); reach: length along each member from the joint; fit_holes?: 1–60, fit each member's reach to that many holes instead; edges?: straight|arc (default straight); thickness: length; sides?: one|both (default one); cutback?: corner cut-back (default 0 mm); setback?: edge set-back (default 0 mm); lines?: none|one|two hole lines along each member (default none); pattern?: opposite|staggered (default opposite); hole_diameter? (default 22 mm), edge_distance? (default 30 mm), pitch? (default 60 mm), gauge? (default 55 mm), end_clearance? (default 30 mm): lengths. Members must be rectangular hollow sections. Makes `Joint plate`, `Joint plate (2)`… and a `Joint plate packer N` under each member whose face stops short of a plate", feature_common_doc!())),
     CommandSpec::new("frame.joint_plate.check", "Joint Plate Checks", crate::checked!("frame.joint_plate.check", check))
         .icon("inspect")
         .noundo()
@@ -29,7 +29,7 @@ pub static COMMANDS: &[CommandSpec] = &[
 
 fn joint_plate_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "frame.joint_plate";
-    let args: JointPlateParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let args: JointPlateParams = crate::schema::read(cmd, p)?;
     let allowed = CONTRACT.allowed_keys();
     if let Some(key) = p.as_object().and_then(|object| object.keys().find(|key| !allowed.contains(key.as_str()))) {
         return Err(bad(cmd, format!("unknown parameter `{key}`")));

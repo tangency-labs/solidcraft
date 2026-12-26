@@ -1,1 +1,0 @@
-offset: no put-back result moves (Move and Offset Faces' put-back refuses variable rounds); this file follows the blend family's variable round law along arc length, as the blend -> offset coupling asks (T-5031)

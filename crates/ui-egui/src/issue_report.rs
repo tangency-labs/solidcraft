@@ -1085,7 +1085,7 @@ pub(crate) fn receive(app: &mut SolveApp, token: u64, image: Arc<ColorImage>) {
         match fitted(image, MAX_IMAGE_PIXELS, max_side) {
             Some(image) => {
                 draft.view = in_app.then(|| {
-                    let scale = image.size[0] as f32 / ctx_width.max(1.0);
+                    let scale = image.resolution()[0] as f32 / ctx_width.max(1.0);
                     ticket::crop(&image, view_rect, scale)
                 });
                 draft.image = Some(image);
@@ -1102,9 +1102,9 @@ pub(crate) fn receive(app: &mut SolveApp, token: u64, image: Arc<ColorImage>) {
 /// factor that fits. A preview texture over the GPU's limit fails its upload, and the window's
 /// device panics on that. `None` only for a frame whose size doesn't match its pixels.
 fn fitted(image: Arc<ColorImage>, max: usize, max_side: usize) -> Option<Arc<ColorImage>> {
-    let [w, h] = image.size;
+    let [w, h] = image.resolution();
     let n = w.checked_mul(h)?;
-    if n == 0 || n != image.pixels.len() || max == 0 || max_side == 0 {
+    if n == 0 || n != image.pixels().len() || max == 0 || max_side == 0 {
         return None;
     }
     let fits = |k: usize| w.div_ceil(k) <= max_side && h.div_ceil(k) <= max_side && w.div_ceil(k).saturating_mul(h.div_ceil(k)) <= max;
@@ -1124,7 +1124,7 @@ fn fitted(image: Arc<ColorImage>, max: usize, max_side: usize) -> Option<Arc<Col
             let cols = ox * k..((ox + 1) * k).min(w);
             let (mut sum, mut count) = ([0_u64; 4], 0_u64);
             for y in rows.clone() {
-                for p in image.pixels.get(y * w + cols.start..y * w + cols.end).unwrap_or_default() {
+                for p in image.pixels().get(y * w + cols.start..y * w + cols.end).unwrap_or_default() {
                     for (s, c) in sum.iter_mut().zip(p.to_array()) {
                         *s += u64::from(c);
                     }
@@ -2732,11 +2732,11 @@ mod tests {
         let draft = h.app.issue_report.draft.as_ref().unwrap();
         assert!(draft.body.contains("SecondBox") && draft.body.contains(&format!("Revision: {}", h.app.session.revision)), "{}", draft.body);
         assert_eq!((&*draft.title, &*draft.description, &*draft.steps, &*draft.expected), ("Title", "Happened", "Steps", "Expected"));
-        assert_eq!(draft.image.as_ref().unwrap().size, [4, 3], "the old screenshot stays until the new one is taken");
+        assert_eq!(draft.image.as_ref().unwrap().resolution(), [4, 3], "the old screenshot stays until the new one is taken");
         let token = h.app.issue_report.pending.as_ref().unwrap().token;
         receive(&mut h.app, token, green(6, 5));
         let draft = h.app.issue_report.draft.as_ref().unwrap();
-        assert_eq!(draft.image.as_ref().unwrap().size, [6, 5]);
+        assert_eq!(draft.image.as_ref().unwrap().resolution(), [6, 5]);
         assert_eq!(draft.note, NOTE_DETAILS_UPDATED);
         // And again: the rebuilt draft is the new baseline.
         h.app.run("solid.box", json!({"length":3,"width":3,"height":3,"name":"ThirdBox"})).unwrap();
@@ -2800,7 +2800,7 @@ mod tests {
         begin(&mut app, &ctx, None, None);
         let token = app.issue_report.pending.as_ref().unwrap().token;
         receive(&mut app, token, green(4, 3));
-        let kept = |app: &SolveApp| app.issue_report.draft.as_ref().unwrap().image.as_ref().map(|i| i.size);
+        let kept = |app: &SolveApp| app.issue_report.draft.as_ref().unwrap().image.as_ref().map(|i| i.resolution());
         // Waits for the preview, then is refused: the selection changed meanwhile.
         app.preview.busy = true;
         retake(&mut app, &ctx, None);
@@ -2845,7 +2845,7 @@ mod tests {
         assert!(pending(&app) && app.issue_report.draft.as_ref().unwrap().image.is_none());
         receive(&mut app, token, image.clone());
         assert!(!pending(&app));
-        assert_eq!(app.issue_report.draft.as_ref().unwrap().image.as_ref().unwrap().size, [4, 3]);
+        assert_eq!(app.issue_report.draft.as_ref().unwrap().image.as_ref().unwrap().resolution(), [4, 3]);
         assert_eq!(app.shots.pending.len(), 1, "report cannot consume the control request");
         app.issue_report = ReportState::default();
         begin(&mut app, &ctx, None, None);
@@ -2872,10 +2872,10 @@ mod tests {
         let draft = app.issue_report.draft.as_ref().unwrap();
         assert!(draft.note.contains("captured"), "{}", draft.note);
         let image = draft.image.as_ref().expect("the report keeps a screenshot");
-        assert_eq!(image.size, [3008, 1692]);
+        assert_eq!(image.resolution(), [3008, 1692]);
         // The halves still meet in the middle.
         assert_eq!(
-            [image.pixels[0], image.pixels[1503], image.pixels[1504], image.pixels[3007]],
+            [image.pixels()[0], image.pixels()[1503], image.pixels()[1504], image.pixels()[3007]],
             [egui::Color32::RED, egui::Color32::RED, egui::Color32::BLUE, egui::Color32::BLUE]
         );
     }
@@ -2894,7 +2894,7 @@ mod tests {
         h.frames(4);
         let max_side = h.ctx.input(|i| i.max_texture_side);
         let draft = h.app.issue_report.draft.as_ref().unwrap();
-        let size = draft.image.as_ref().expect("the report keeps a screenshot").size;
+        let size = draft.image.as_ref().expect("the report keeps a screenshot").resolution();
         assert!(size[0] <= max_side && size[1] <= max_side, "{size:?} over {max_side}");
         assert!(draft.texture.is_some(), "the preview is drawn");
     }
@@ -2911,16 +2911,15 @@ mod tests {
         let grey = egui::Color32::from_gray;
         let checks = frame([5, 3], &|x, y| grey(if (x + y) % 2 == 0 { 0 } else { 200 }));
         let image = fitted(checks, 6, 16).unwrap();
-        assert_eq!(image.size, [3, 2]);
-        assert_eq!(image.pixels, [grey(100), grey(100), grey(100), grey(100), grey(100), grey(0)]);
+        assert_eq!(image.resolution(), [3, 2]);
+        assert_eq!(image.pixels(), [grey(100), grey(100), grey(100), grey(100), grey(100), grey(0)]);
         // A long strip goes down by the factor its area or its length needs: 1000 × 2 into 4
         // pixels is by 250, and into a side of 300 by 4.
         let strip = frame([1000, 2], &|_, _| egui::Color32::GREEN);
-        assert_eq!(fitted(strip.clone(), 4, 16).unwrap().size, [4, 1]);
-        assert_eq!(fitted(strip, 10_000, 300).unwrap().size, [250, 1]);
-        let mut short = ColorImage::new([2, 2], vec![egui::Color32::GREEN; 4]);
-        short.pixels.pop();
-        assert!(fitted(Arc::new(short), 16, 16).is_none(), "a frame with fewer pixels than its size is refused");
+        assert_eq!(fitted(strip.clone(), 4, 16).unwrap().resolution(), [4, 1]);
+        assert_eq!(fitted(strip, 10_000, 300).unwrap().resolution(), [250, 1]);
+        // A frame with fewer pixels than its size can no longer be made: egui 0.38's `ColorImage`
+        // keeps its pixels private and `ColorImage::new` checks their count.
         assert!(fitted(Arc::new(ColorImage::new([0, 0], vec![])), 16, 16).is_none());
     }
 
@@ -3346,6 +3345,25 @@ mod tests {
         let bytes: Vec<u8> = requests.iter().filter(|r| r.method == "PUT").flat_map(|r| r.body.clone().unwrap_or_default()).collect();
         assert!(bytes.windows(19).any(|w| w == b"SECRET-DESIGN-BYTES"), "the ticked design goes with the draft");
         assert!(app.session.log.iter().any(|l| l.contains("Problem report: opened in the browser")), "each step is in the log");
+    }
+
+    /// With every box unticked, the request that opens the draft holds what the person typed, the
+    /// consent record and the app's id, and nothing about the computer: its name went along on
+    /// Windows and Linux (#39368).
+    #[test]
+    fn a_report_with_every_box_unticked_sends_nothing_about_the_computer() {
+        let (mut app, _, requests, _) = ticket_app(true, None);
+        let ctx = crate::fonts::test_context();
+        let none = payload::Ticks { system: false, repro: false, log: false, screenshot: false, design: false, crash: false, kernel_case: false };
+        tickets::send(&mut app, payload::build(&form(), none, &evidence_with_design(), "t"));
+        frames_until(&mut app, &ctx, |a| a.tickets.sending.is_none());
+        let requests = requests.lock().unwrap();
+        let draft = requests.iter().find(|r| r.url.ends_with("/api/drafts")).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(draft.body.as_deref().unwrap()).unwrap();
+        let mut fields: Vec<&str> = body.as_object().unwrap().keys().map(String::as_str).collect();
+        fields.sort_unstable();
+        assert_eq!(fields, ["app", "body", "client_id", "consent", "title", "type"]);
+        assert!(!requests.iter().any(|r| r.url.contains("/api/uploads")), "no attachment");
     }
 
     /// The same report sent again within half an hour makes no second draft: the first one's page
@@ -4458,6 +4476,129 @@ mod tests {
         let older: u64 = (2..=KEEP).filter_map(|n| std::fs::metadata(dir.join(previous_name(n))).ok()).map(|m| m.len()).sum();
         assert!(older <= MAX_KEPT_BYTES, "{older} bytes");
         assert!(dir.join(previous_name(1)).exists() && dir.join(previous_name(2)).exists(), "the newest stay");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Which earlier logs a start deletes (`log_file::files_to_drop`, on every system): of those
+    /// no window holds, the oldest until `KEEP` are left; a held log is never deleted and counts
+    /// for nothing, so the newest log is never the one to go for a held old one.
+    #[test]
+    fn ticket_report_log_to_delete_is_the_oldest_not_held() {
+        use crate::log_file::{Kept, files_to_drop};
+        let (u, h) = (Kept { size: 1, held: false }, Kept { size: 1, held: true });
+        // The log being moved first, then the earlier ones, newest first.
+        assert_eq!(files_to_drop(&[u, u, u, u, u, u], 5, 100), vec![5], "six not held: the oldest");
+        assert_eq!(files_to_drop(&[u, u, u, u, u, h], 5, 100), Vec::<usize>::new(), "five not held and one held: none");
+        assert_eq!(files_to_drop(&[u, u, u, u, u, u, h], 5, 100), vec![5], "six not held: the oldest of them, not the held one");
+        assert_eq!(files_to_drop(&[u, u, h, h, h, h], 5, 100), Vec::<usize>::new(), "the newest earlier log stays beside four held ones");
+        assert_eq!(files_to_drop(&[u, h, h, h, h, h], 5, 100), Vec::<usize>::new(), "all held: all stay");
+        assert_eq!(files_to_drop(&[u, u, u, u, u, u, h, u], 5, 100), vec![7, 5], "two over");
+        // Size: past the room the older ones have, the oldest not held go; a held one counts for nothing.
+        let big = |size: u64, held: bool| Kept { size, held };
+        let sized = [big(9, false), big(5, false), big(5, false), big(5, true), big(5, false)];
+        assert_eq!(files_to_drop(&sized, 5, 11), vec![4], "10 fit, the next 5 do not; the held one is not counted");
+        assert_eq!(files_to_drop(&sized, 5, 100), Vec::<usize>::new());
+    }
+
+    /// A start moves the log of a window still running (it goes on writing to the moved file, one
+    /// file for each window) and never deletes an earlier log a window still has open: held logs
+    /// are not counted among those kept (`log_file::rotate`).
+    #[test]
+    fn ticket_report_log_of_a_running_window_is_kept() {
+        use crate::log_file::{FILE, KEEP, PREVIOUS, open_for_run, previous_name, rotate};
+        let dir = temp_dir("log-held");
+        std::fs::create_dir_all(&dir).unwrap();
+        let read = |name: String| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+        let exists = |n: usize| dir.join(previous_name(n)).exists();
+        // A window writes to the log; a start moves it, and the window goes on writing to it.
+        let mut window = open_for_run(&dir.join(FILE)).unwrap();
+        std::io::Write::write_all(&mut window, b"window\n").unwrap();
+        rotate(&dir);
+        std::io::Write::write_all(&mut window, b"more\n").unwrap();
+        assert!(!dir.join(FILE).exists());
+        assert_eq!(read(PREVIOUS.to_string()), "window\nmore\n");
+        // Two more earlier logs than are kept, the fifth held by a window (and the first still by
+        // the first window): the oldest not held goes, the held one stays.
+        for n in 2..=KEEP + 2 {
+            std::fs::write(dir.join(previous_name(n)), format!("log {n}\n")).unwrap();
+        }
+        let oldest = open_for_run(&dir.join(previous_name(KEEP))).unwrap();
+        std::fs::write(dir.join(FILE), "now\n").unwrap();
+        rotate(&dir);
+        assert_eq!(read(PREVIOUS.to_string()), "now\n");
+        assert_eq!(read(previous_name(2)), "window\nmore\n");
+        assert_eq!(
+            [3, 4, 5, 6, 7].map(|n| read(previous_name(n))),
+            ["log 2\n", "log 3\n", "log 4\n", "log 5\n", "log 6\n"],
+            "`log 7` went, the held `log 5` stayed"
+        );
+        assert!(!exists(8));
+        // Every earlier log but the newest held: none is deleted.
+        let held: Vec<_> = (2..=7).filter_map(|n| open_for_run(&dir.join(previous_name(n))).ok()).collect();
+        std::fs::write(dir.join(FILE), "again\n").unwrap();
+        rotate(&dir);
+        assert_eq!(read(PREVIOUS.to_string()), "again\n");
+        assert_eq!(read(previous_name(8)), "log 6\n", "all {} kept", held.len());
+        // Once the windows are gone the oldest are deleted again.
+        drop((window, oldest, held));
+        std::fs::write(dir.join(FILE), "last\n").unwrap();
+        rotate(&dir);
+        assert_eq!((1..=10).filter(|n| exists(*n)).count(), KEEP);
+        // Logs left under temporary names by a start that stopped are older than those still in
+        // place: they go back after them, in their own order.
+        for n in 3..=KEEP {
+            std::fs::remove_file(dir.join(previous_name(n))).unwrap();
+        }
+        std::fs::write(dir.join(previous_name(2)), "in place\n").unwrap();
+        std::fs::write(dir.join("solidcraft.rotating.1.log"), "stray 1\n").unwrap();
+        std::fs::write(dir.join("solidcraft.rotating.2.log"), "stray 2\n").unwrap();
+        std::fs::write(dir.join(FILE), "next\n").unwrap();
+        rotate(&dir);
+        assert_eq!([1, 2, 3, 4, 5].map(|n| read(previous_name(n))), ["next\n", "last\n", "in place\n", "stray 1\n", "stray 2\n"]);
+        assert!(![1, 2].iter().any(|k| dir.join(format!("solidcraft.rotating.{k}.log")).exists()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// However many windows hold their logs, the next start still finds each of them, and so does
+    /// the report of a crashed run.
+    #[test]
+    fn ticket_report_log_of_the_fortieth_window_is_found() {
+        use crate::log_file::{FILE, open_for_run, previous_name, rotate, run_header, run_tail_in};
+        let dir = temp_dir("log-forty");
+        std::fs::create_dir_all(&dir).unwrap();
+        let start = "2026-11-27T10:00:00Z";
+        let mut windows = Vec::new();
+        for pid in 1..=40u32 {
+            rotate(&dir);
+            let mut log = open_for_run(&dir.join(FILE)).unwrap();
+            std::io::Write::write_all(&mut log, format!("{}\nwindow {pid}\n", run_header(pid, start)).as_bytes()).unwrap();
+            windows.push(log);
+        }
+        assert!(dir.join(previous_name(39)).exists(), "the first window's log");
+        for pid in [1, 20, 40] {
+            assert_eq!(run_tail_in(&dir, pid, start, 10, 1000), Some(vec![format!("window {pid}")]));
+        }
+        // Once they are closed, the next start deletes them down to the usual number.
+        drop(windows);
+        rotate(&dir);
+        assert_eq!((1..=60).filter(|n| dir.join(previous_name(*n)).exists()).count(), crate::log_file::KEEP);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two starts at once: the second does not get the lock while the first holds it, and goes on
+    /// without it (a window always has a log); once it is let go, the next start gets it.
+    #[test]
+    fn ticket_report_log_starts_take_turns() {
+        use crate::log_file::RotateLock;
+        use std::time::Duration;
+        let dir = temp_dir("log-lock");
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = RotateLock::take_within(&dir, Duration::from_millis(100));
+        assert!(first.held());
+        let second = RotateLock::take_within(&dir, Duration::from_millis(60));
+        assert!(!second.held(), "the lock is held by the first");
+        drop(first);
+        assert!(RotateLock::take_within(&dir, Duration::from_millis(100)).held());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -26,6 +26,8 @@
 //!   is down: moved on after the hold, it draws a selection box from where it was held instead.
 //!   A pen does this in a tool too, where its plain drags draw; lifted still there, it clicks
 //!   for the tool, since the list doesn't open over a tool.
+//!   A pen whose Hold has a job on the Pen & Touch page does that job instead of the box when it
+//!   moves on (`pen_buttons::hold_moved`).
 //!
 //! The control channel's `ui.selectOther` opens, describes and picks from the list.
 
@@ -492,8 +494,17 @@ pub fn rows(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<Row> {
 
 /// [`rows`], with how many things were under the cursor in all.
 fn rows_capped(app: &SolveApp, proj: &Proj, pos: Pos2, through: bool) -> (Vec<Row>, usize) {
-    let hits = if through { crate::viewport::pick_through(app, proj, pos) } else { crate::viewport::pick_all(app, proj, pos) };
+    let mut hits = if through { crate::viewport::pick_through(app, proj, pos) } else { crate::viewport::pick_all(app, proj, pos) };
+    // a weld's bead is no body of the design: no face, edge or body of it can be selected
+    hits.retain(|hit| match hit {
+        Hit::Face { body, .. } | Hit::Edge { body, .. } | Hit::Vertex { body, .. } => app.session.weld_of_body(body).is_none(),
+        _ => true,
+    });
     let mut found = crate::viewport::candidates(app, &hits);
+    let section = app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Section { .. }));
+    if section {
+        found.extend(hits.iter().flat_map(|hit| crate::dialogs::section::alternatives(&app.session, hit)));
+    }
     let dialog = app.dialog.as_ref().is_some_and(|d| d.wants_picks());
     // A body behind each face (a whole-object selection mode already turns faces into objects).
     if !dialog && crate::selection_mode::picks(app) == solidcraft_engine::PickMode::Faces {
@@ -533,8 +544,21 @@ fn rows_capped(app: &SolveApp, proj: &Proj, pos: Pos2, through: bool) -> (Vec<Ro
         })
         .map(|(hit, sel)| {
             let shown = shown_as(&hit, &sel);
-            let label = label(app, &shown);
-            let short_label = short_label(app, &shown);
+            let description = if section {
+                crate::dialogs::section::point_label(app, &hit, &sel).or_else(|| {
+                    matches!(crate::dialogs::section::reference(&app.session, &sel), Some(crate::dialogs::section::Reference::Axis(_)))
+                        .then(|| tr!("section.refs_axis"))
+                })
+            } else {
+                None
+            };
+            let (label, short_label) = match (description, &shown) {
+                (Some(text), Sel::Vertex { body, point }) => {
+                    (crate::dialogs::section::point_text(body, *point, text), crate::dialogs::section::point_text("", *point, text))
+                }
+                (Some(text), _) => (format!("{text} · {}", label(app, &shown)), format!("{text} · {}", short_label(app, &shown))),
+                _ => (label(app, &shown), short_label(app, &shown)),
+            };
             let category = Category::of(&shown);
             let hierarchy = hierarchy_for(app, &shown);
             Row { icon: icon(app, &shown), hit, sel, label, short_label, category, hierarchy }
@@ -738,7 +762,7 @@ pub fn label(app: &SolveApp, sel: &Sel) -> String {
             format!("Point {index} · {name}")
         }
         Sel::Edge { body, index, .. } => format!("Edge {} · {body}", index + 1),
-        Sel::Face { body, index, .. } => format!("Face {} · {body}", index + 1),
+        Sel::Face { body, index, .. } => format!("Face {} · {body}", solidcraft_engine::doc::face_numbers::number(*index)),
         Sel::Body { name } => format!("Body · {name}"),
         Sel::JointOrigin { name } => name.clone(),
         Sel::Occurrence { path } => format!("Occurrence {path:?}"),
@@ -796,7 +820,7 @@ fn short_label(app: &SolveApp, sel: &Sel) -> String {
     match sel {
         Sel::Vertex { .. } => "Vertex".to_string(),
         Sel::Edge { index, .. } => format!("Edge {}", index + 1),
-        Sel::Face { index, .. } => format!("Face {}", index + 1),
+        Sel::Face { index, .. } => format!("Face {}", solidcraft_engine::doc::face_numbers::number(*index)),
         Sel::Body { name } => body_display_name(app, name),
         Sel::ExternalSketchPoint { sketch, id } | Sel::PlacedSketchPoint { sketch, id, .. } => in_sketch(*sketch, &|sk| point_label(sk, id)),
         Sel::ExternalSketchCurve { sketch, id } => in_sketch(*sketch, &|sk| curve_label(sk, id)),
@@ -1263,12 +1287,19 @@ pub fn track_hold(
             // The cancelled press stays consumed until it lifts, so a new tool cannot click it.
         } else {
             let moved = hover.is_some_and(|p| p.distance(p0) > TOUCH_HOLD_SLOP);
-            if !area && moved {
-                app.viewport.select_other.area_chips = true;
+            if !area && moved && down && by == By::Pen && crate::pen_buttons::hold_moved(app, p0) {
+                // The pen's Hold job takes the press from here; it stays consumed until it lifts.
+                app.viewport.select_other.armed = None;
+            } else {
+                if !area && moved {
+                    app.viewport.select_other.area_chips = true;
+                }
+                area |= moved;
+                app.viewport.select_other.area = area;
             }
-            area |= moved;
-            app.viewport.select_other.area = area;
-            if !down && !area && app.tool.is_some() {
+            if app.viewport.select_other.armed.is_none() {
+                // Handed over to the pen's Hold job.
+            } else if !down && !area && app.tool.is_some() {
                 // The list doesn't open over a running tool: the lift is the tool's click, as a
                 // tap there would be.
                 crate::tools::on_click(app, proj, p0, held.shift);
@@ -1343,11 +1374,14 @@ pub(crate) fn hovered_profile(app: &SolveApp) -> Option<(u64, usize)> {
 /// While the list is open, the hovered row is what the viewport lights up.
 pub fn hover_override(app: &mut SolveApp) {
     let Some(popup) = active_popup(app) else { return };
-    app.viewport.hover = popup
-        .hovered
-        .and_then(|i| popup.rows.get(i))
-        .filter(|row| !matches!(row.sel, Sel::Body { .. } | Sel::Occurrence { .. }))
-        .map(|row| row.hit.clone());
+    let section = app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Section { .. }));
+    app.viewport.hover =
+        popup.hovered.and_then(|i| popup.rows.get(i)).filter(|row| !matches!(row.sel, Sel::Body { .. } | Sel::Occurrence { .. })).map(|row| {
+            match (&row.hit, &row.sel) {
+                (Hit::Edge { .. }, Sel::Vertex { body, point }) if section => Hit::Vertex { body: body.clone(), point: *point },
+                _ => row.hit.clone(),
+            }
+        });
 }
 
 /// What a repeat click must find unchanged: the model, the view, the sketch and the filter.

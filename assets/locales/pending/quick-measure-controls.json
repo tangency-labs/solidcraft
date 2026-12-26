@@ -1,0 +1,42 @@
+{
+  "en": {
+    "cmd.view.quick_measure": "Quick Measurement",
+    "help.view.quick_measure": "Show measurements for the selection in the bottom right corner of the view when Measure is closed.",
+    "measure.quick_on_selection": "Quick measurement on selection"
+  },
+  "ar": {
+    "cmd.view.quick_measure": "قياس سريع",
+    "help.view.quick_measure": "اعرض قياسات التحديد في الزاوية السفلية اليمنى من العرض عندما تكون أداة القياس مغلقة.",
+    "measure.quick_on_selection": "قياس سريع عند التحديد"
+  },
+  "he": {
+    "cmd.view.quick_measure": "מדידה מהירה",
+    "help.view.quick_measure": "הצגת מידות הבחירה בפינה הימנית התחתונה של התצוגה כשכלי המדידה סגור.",
+    "measure.quick_on_selection": "מדידה מהירה בעת בחירה"
+  },
+  "ja": {
+    "cmd.view.quick_measure": "クイック測定",
+    "help.view.quick_measure": "測定ツールを閉じているときに、選択した要素の測定値をビューの右下に表示します。",
+    "measure.quick_on_selection": "選択時にクイック測定"
+  },
+  "vi": {
+    "cmd.view.quick_measure": "Đo nhanh",
+    "help.view.quick_measure": "Hiện số đo của vùng chọn ở góc dưới bên phải khung nhìn khi công cụ Đo đóng.",
+    "measure.quick_on_selection": "Đo nhanh khi chọn"
+  },
+  "zh": {
+    "cmd.view.quick_measure": "快速测量",
+    "help.view.quick_measure": "关闭测量工具后，在视图右下角显示所选元素的测量值。",
+    "measure.quick_on_selection": "选择时快速测量"
+  },
+  "de": {
+    "cmd.view.quick_measure": "Schnellmessung",
+    "help.view.quick_measure": "Zeigt die Maße der Auswahl unten rechts in der Ansicht an, wenn das Messwerkzeug geschlossen ist.",
+    "measure.quick_on_selection": "Schnellmessung bei Auswahl"
+  },
+  "ko": {
+    "cmd.view.quick_measure": "빠른 측정",
+    "help.view.quick_measure": "측정 도구가 닫혀 있을 때 뷰 오른쪽 아래에 선택한 항목의 측정값을 표시합니다.",
+    "measure.quick_on_selection": "선택 시 빠른 측정"
+  }
+}

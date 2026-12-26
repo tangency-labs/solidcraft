@@ -197,3 +197,56 @@ fn wr75_steinmetz_crossing_points_are_reported() {
         assert!(touches_at(&fixed, n), "{n:?}: {:?}", fixed.curve_types);
     }
 }
+
+/// solidcraft#33606 (SCX's truth catalogue, `flat-contact-misread`): the strip
+/// `z = (x - 1/2)^4` over `[0, 1]^2` (degree 4 by 1, control heights
+/// `(1, -1, 1, -1, 1) / 16`) touches the plane `z = 0` along the segment `x = 1/2`,
+/// `0 <= y <= 1`, with a contact of fourth order: across the segment the surfaces stay
+/// within the tolerance for `|x - 1/2| <= tol^(1/4)`, so the probe read the contact as a
+/// coincidence and the solve stopped short of the curve, and only its two end points came
+/// back. Now one tangent curve runs from end to end, every point of it within the
+/// tolerance of both surfaces (the strip's height there, `(x - 1/2)^4`, under it).
+#[test]
+fn a_quartic_strip_touching_a_plane_along_a_line_is_one_tangent_curve() {
+    let k = Kernel::default();
+    let b = [1.0, -1.0, 1.0, -1.0, 1.0].map(|c| c / 16.0);
+    let net: Vec<Vec<CPoint>> = b
+        .iter()
+        .enumerate()
+        .map(|(i, &h)| {
+            [0.0, 1.0]
+                .iter()
+                .map(|&y| CPoint::new(i as f64 / 4.0, y, h, 1.0))
+                .collect()
+        })
+        .collect();
+    let knots = |p: usize| [vec![0.0; p + 1], vec![1.0; p + 1]].concat();
+    let strip = Surface::from(BSplineSurface::from_nurb(
+        NurbSurface::new(net, 4, 1, knots(4), knots(1)).unwrap(),
+        false,
+    ));
+    let plane = plane();
+    for (a, bb) in [(&strip, &plane), (&plane, &strip)] {
+        let x = intersect(a, bb);
+        assert_eq!(
+            x.curve_types,
+            [TsectCurveType::Tangent],
+            "{:?}",
+            x.curve_types
+        );
+        let c = &x.curves_3d[0];
+        let ivl = c.natural_interval();
+        let (mut lo, mut hi) = (f64::MAX, f64::MIN);
+        for j in 0..=200 {
+            let p = c
+                .evaluate_point(&k, ivl.evaluate(f64::from(j) / 200.0))
+                .unwrap();
+            let e = p.x - 0.5;
+            let strip_height = e * e * e * e;
+            assert!(p.z.abs() < 1e-6 && strip_height < 1e-6, "{p:?}");
+            lo = lo.min(p.y);
+            hi = hi.max(p.y);
+        }
+        assert!(lo < 1e-6 && hi > 1.0 - 1e-6, "y from {lo} to {hi}");
+    }
+}

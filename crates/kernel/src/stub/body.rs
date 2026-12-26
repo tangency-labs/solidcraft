@@ -33,6 +33,8 @@ pub use solidcraft_kernel_api::look::{COLOUR_NAME_MAX, FacePaint, Paint, colour_
 /// How [`Body::export_mesh`] meshes and what it reports: kernel-api's values, as the solidcore
 /// build names them.
 pub use solidcraft_kernel_api::mesh_export::{CurvedFaces, FaceModes, MESH_MIN_ANGLE, MeshSpec, PlanStats, PlanarFaces, ShapeLimit, Unshaped};
+/// The most edges one fillet or chamfer blends: kernel-api's value.
+pub use solidcraft_kernel_api::op_values::MAX_BLEND_EDGES;
 /// A corner's default setback, a short setback's words and the helix's turns: kernel-api's values.
 pub use solidcraft_kernel_api::op_values::{DEFAULT_SETBACK_FACTOR, MAX_HELIX_TURNS, SETBACK_AT_LEAST};
 /// The iso grid's and the boundary surface's limits: kernel-api's values.
@@ -285,6 +287,15 @@ impl Body {
         self.held.is_sheet().unwrap_or_else(|| unanswered("Body::is_surface", false))
     }
 
+    /// A copy of a closed body whose non-infinite regions are marked void: refused in the stub
+    /// build, or a shallow clone when already a surface.
+    pub fn as_closed_surface(&self) -> Result<Body> {
+        if self.is_surface() {
+            return Ok(self.clone());
+        }
+        Err(KernelError::Failed(format!("closed surface copy: {NO_KERNEL}")))
+    }
+
     /// How far a piece of a planar edge read as a line or an arc may lie from the edge's curve
     /// (mm), as its kernel gives it; 0 where it gives none (no piece is taken as on the edge past
     /// rounding).
@@ -316,6 +327,21 @@ impl Body {
             Some([lo, hi]) => Ok(cad_geom::Aabb3 { min: Vec3::from(lo), max: Vec3::from(hi) }),
             None => refused("the exact box of the body"),
         }
+    }
+
+    /// Bounds guaranteed to contain every point of `self`, paired with whether they are exact.
+    ///
+    /// # Errors
+    /// As [`Body::exact_bounds`].
+    pub fn conservative_bounds(&self) -> Result<(cad_geom::Aabb3, bool)> {
+        self.exact_bounds().map(|bb| (bb, true))
+    }
+
+    /// Identity of the bounds cell that would be measured if [`Body::conservative_bounds`] ran
+    /// now, or `None` when bounds are already available without calling the kernel.
+    #[must_use]
+    pub fn cold_bounds_key(&self) -> Option<usize> {
+        None
     }
 
     /// The box its kernel gives, to frame a view; empty (counted) where it gives none.
@@ -379,10 +405,25 @@ impl Body {
         refused("the faces of the body")
     }
 
+    /// Each face's centre on the mesh at chord `tol`, which numbers the pieces of one face.
+    ///
+    /// # Errors
+    /// The stub's refusal: no kernel meshes its faces.
+    pub fn mesh_face_centres(&self, _tol: f64) -> Result<Vec<Vec3>> {
+        refused("the centres of the faces' meshes")
+    }
+
     /// The face nearest `p` and how far it is; none (counted) in the stub build.
     #[must_use]
     pub fn nearest_face(&self, _p: Vec3) -> Option<(f64, usize)> {
         unanswered("Body::nearest_face", None)
+    }
+
+    /// [`Body::nearest_face`]'s distance for each of `points`: infinite (counted) in the stub
+    /// build, as the solidcore build's where none is answered.
+    #[must_use]
+    pub fn nearest_distances(&self, points: &[Vec3]) -> Vec<f64> {
+        unanswered("Body::nearest_distances", vec![f64::INFINITY; points.len()])
     }
 
     /// The face's plane, when it is planar; none (counted) in the stub build.
@@ -415,6 +456,12 @@ impl Body {
     /// The stub's refusal: no kernel meshes its edges.
     pub fn nearest_edge(&self, _p: Vec3, _tol: f64) -> Result<Option<(usize, f64)>> {
         refused("the edge nearest a point")
+    }
+
+    /// The edge of `lines` nearest `p`: none in the stub build, which measures no edge.
+    #[must_use]
+    pub fn nearest_edge_on_lines(_lines: &[Vec<Vec3>], _p: Vec3) -> Option<(usize, f64)> {
+        unanswered("Body::nearest_edge_on_lines", None)
     }
 
     /// The face `p` lies on.
@@ -503,6 +550,22 @@ impl Body {
     /// Always, in the stub build: it meshes no body.
     pub fn mesh(&self, _tolerance: &MeshTolerance) -> Result<Mesh> {
         refused("a mesh of the body")
+    }
+
+    /// An authored vertex on a mesh facet group.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it holds no mesh body.
+    pub fn mesh_facet_point(&self, _face: usize, _tol: f64) -> Result<Option<Vec3>> {
+        refused("a mesh facet point")
+    }
+
+    /// Distance to a mesh facet group.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it holds no mesh body.
+    pub fn mesh_facet_distance(&self, _face: usize, _at: Vec3, _tol: f64) -> Result<f64> {
+        refused("a mesh facet distance")
     }
 
     /// [`Body::mesh`] at `t`, given a plan made of this body at `t`.
@@ -912,6 +975,14 @@ impl Body {
         refused("flat face normal")
     }
 
+    /// Side edge midpoints and radius for a full round.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn full_round_section(&self, _walls: [(usize, usize); 2], _caps: [usize; 2]) -> Result<Option<([Vec3; 2], f64)>> {
+        refused("full round")
+    }
+
     /// The points of faces `faces` and edges `edges` nearest `p`.
     ///
     /// # Errors
@@ -926,6 +997,14 @@ impl Body {
     /// Always, in the stub build.
     pub fn closest_to_points(&self, _faces: &[usize], _points: &[[f64; 3]]) -> Result<Vec<Option<MembersClosest>>> {
         refused("closest to points")
+    }
+
+    /// The point of each pair's face nearest the pair's point.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn closest_on_faces(&self, _pairs: &[(usize, [f64; 3])]) -> Result<Vec<Option<MembersClosest>>> {
+        refused("closest on faces")
     }
 
     /// Whether the evaluated Form over `faces` of `cage` keeps an offset from this body.
@@ -1186,6 +1265,15 @@ impl Body {
         refused("Body::material_points")
     }
 
+    /// Points on its faces with the area each stands for: refused, the stub has no kernel to
+    /// evaluate a face.
+    ///
+    /// # Errors
+    /// Always: the stub's refusal.
+    pub fn area_samples(&self, _spacing: f64, _max: usize) -> Result<solidcraft_kernel_api::AreaSamples> {
+        refused("Body::area_samples")
+    }
+
     /// Face `face`'s surface exactly (canonical index), as its kernel gives it; `None` past the
     /// faces, or (counted) where its kernel gives none.
     #[must_use]
@@ -1273,10 +1361,21 @@ impl Body {
         unanswered("Body::face_and_dist_at", None)
     }
 
+    /// Batched face picks are unavailable in the stub build.
+    #[must_use]
+    pub fn try_faces_at(&self, _points: &[Vec3], _tol: f64) -> Option<Vec<Option<usize>>> {
+        unanswered("Body::try_faces_at", None)
+    }
+
     /// Each face's box: none in the stub build.
     #[must_use]
     pub fn face_boxes(&self) -> Option<Vec<cad_geom::Aabb3>> {
         unanswered("Body::face_boxes", None)
+    }
+
+    /// No exact face boxes are available without a kernel.
+    pub fn touches_within(&self, _other: &Body, _tol: f64) -> Result<Option<bool>> {
+        unanswered("Body::touches_within", Ok(None))
     }
 
     /// Which faces' boxes lie within `tol` of `p`: none in the stub build.
@@ -1329,6 +1428,14 @@ impl Body {
     /// Always, in the stub build: it measures no face.
     pub fn face_within(&self, _p: Vec3, _reach: f64) -> Result<Option<usize>> {
         refused("the face within reach of a point")
+    }
+
+    /// Whether each of `points` has a face within `reach`.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it measures no face.
+    pub fn points_within_faces(&self, _points: &[Vec3], _reach: f64) -> Result<Vec<bool>> {
+        refused("the faces within reach of points")
     }
 
     /// The direction from edge `edge` into face `face`.
@@ -1447,6 +1554,26 @@ impl Body {
         _tol: f64,
     ) -> Result<Vec<solidcraft_kernel_api::op_values::OpenStretch>> {
         refused("open stretches")
+    }
+
+    /// Exact plane sections labelled by record face.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no faces of its own.
+    pub fn plane_sections(&self, _plane: &Plane) -> Result<Vec<(usize, solidcraft_kernel_api::record::brep::Curve, [f64; 2])>> {
+        refused("plane sections")
+    }
+
+    /// Exact plane sections of the listed record faces only.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no faces of its own.
+    pub fn selected_plane_sections(
+        &self,
+        _plane: &Plane,
+        _faces: &[usize],
+    ) -> Result<Vec<(usize, solidcraft_kernel_api::record::brep::Curve, [f64; 2])>> {
+        refused("plane sections")
     }
 
     /// The nearest points of face `face` of this body and face `other_face` of `other` held to
@@ -2069,6 +2196,14 @@ pub fn boolean(_a: &Body, _b: &Body, _op: BoolOp) -> Result<Option<Body>> {
     refused("boolean")
 }
 
+/// `body` cut by `tools` one after the other.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn cut_in_turn(_body: &Body, _tools: &[&Body]) -> Result<Vec<Option<Body>>> {
+    refused("cuts")
+}
+
 /// The union of `bodies`.
 ///
 /// # Errors
@@ -2122,6 +2257,37 @@ pub fn encode_native_body(_body: &Body) -> Result<Vec<u8>> {
     refused("encoding a body")
 }
 
+/// What a body's encoding is written from, as the solidcore build's `EncodedIdentity`: in the
+/// stub build, which encodes no body, the body held.
+#[derive(Clone, Debug)]
+pub struct EncodedIdentity(WeakBodyIdentity, usize);
+
+impl EncodedIdentity {
+    /// Whether `body` is the body this identity came from.
+    #[must_use]
+    pub fn matches(&self, body: &Body) -> bool {
+        self.0.matches(body)
+    }
+
+    /// Whether the body this identity came from is still alive anywhere.
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        self.0.is_alive()
+    }
+
+    /// The body's [`Body::solid_id`] when the identity was taken.
+    #[must_use]
+    pub fn bucket(&self) -> usize {
+        self.1
+    }
+}
+
+/// The [`EncodedIdentity`] of `body`.
+#[must_use]
+pub fn encoded_identity(body: &Body) -> EncodedIdentity {
+    EncodedIdentity(body.weak_identity(), body.solid_id())
+}
+
 /// A coarse mesh of `body` (finer with `detail`, 1-8) charged to `remaining` triangles.
 ///
 /// # Errors
@@ -2166,6 +2332,21 @@ pub fn transform_matrix(_body: &Body, _m: [[f64; 4]; 4]) -> Result<Body> {
 /// # Errors
 /// Always, in the stub build.
 pub fn offset_surface(_body: &Body, _faces: &[usize], _distance: f64, _tolerance: f64) -> Result<Body> {
+    refused("offset")
+}
+
+/// Faces `faces` of `body` offset by `distance`, their sharp edges as `corners` says, with the
+/// faces moved apart that could not be joined.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn offset_surface_with(
+    _body: &Body,
+    _faces: &[usize],
+    _distance: f64,
+    _tolerance: f64,
+    _corners: solidcraft_kernel_api::OffsetCorners,
+) -> Result<(Body, Vec<solidcraft_kernel_api::OffsetKeptApart>)> {
     refused("offset")
 }
 
@@ -2215,6 +2396,14 @@ pub fn parallel_faces(_body: &Body, _plane: &Plane) -> Result<solidcraft_kernel_
 /// Always, in the stub build.
 pub fn plane_section_regions(_body: &Body, _plane: &Plane, _tolerance: f64) -> Result<Vec<Region2>> {
     refused("plane section")
+}
+
+/// The regions where `plane` cuts `body`, measured.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn section_measure(_body: &Body, _plane: &Plane, _tolerance: f64) -> Result<Vec<solidcraft_kernel_api::SectionRegion>> {
+    refused("section measure")
 }
 
 /// Planar regions `a` combined with `b` by `op`.
@@ -2790,6 +2979,7 @@ mod tests {
         assert_eq!(crate::SEAM_ANGLE, solidcraft_kernel_api::op_values::SEAM_ANGLE);
         // A held body has no sweep for an Offset Face to lose, and no frame a thread starts on.
         assert_eq!(crate::sweep_face_count(&body), 0);
+        assert!(crate::extended_rounds(&body).is_empty());
         let axis = cad_geom::vec_geom::Vec3Geom::unit(Vec3::new(0.0, 0.0, 1.0)).unwrap();
         let bore = crate::CylinderFace { axis_point: o, axis, radius: 1.0, start: 0.0, end: 1.0, internal: true };
         assert_eq!(crate::cylinder_start_at(&body, o, &bore, |_| Some(0.0)), None);
@@ -2837,6 +3027,8 @@ mod tests {
         assert_eq!(body.into_ready_for_tests().face_count(), 6);
         assert_eq!(body.keeping_plans().face_count(), 6);
         assert!(body.mesh_plan(&MeshTolerance::chord(0.1)).is_err());
+        assert!(body.mesh_facet_point(0, 0.1).is_err());
+        assert!(body.mesh_facet_distance(0, Vec3::ZERO, 0.1).is_err());
         assert!(crate::step_export(&[&body], "test").is_err());
         let tool = crate::SplitTool::Plane(Plane::XY);
         assert!(crate::split_faces(&body, &[0], &tool).is_err());

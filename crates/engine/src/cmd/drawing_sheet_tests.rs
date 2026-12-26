@@ -65,6 +65,88 @@ fn a_new_sheet_takes_the_paper_of_the_sheet_it_follows() {
     assert!(added.documents.is_some() && added.excluded.print && !added.excluded.count);
 }
 
+#[test]
+fn sheet_border_margins_keep_other_sides_and_the_saved_filing_width() {
+    let mut s = drawing_session();
+    // A company border can have a different line and grid from the ISO template.
+    s.edit_drawing("test", |drawing| {
+        let border = Arc::make_mut(&mut drawing.sheets[0]).border.as_mut().unwrap();
+        border.drawing_border_line_mm = 0.35;
+        border.grid = solidcraft_geom::drawing_sheet::GridRule::Equal { columns: 6, rows: 4 };
+        Ok(())
+    })
+    .unwrap();
+    run(&mut s, "drawing.sheet.add", json!({}));
+    let before = sheets(&s);
+    let steps = s.undo.len();
+    let edit = json!({"sheet":"Sheet 1", "margins":{"left_mm":31.0,"bottom_mm":24.0}, "filing_margin":true});
+    assert!(crate::schema::issues("drawing.sheet.set", &edit).is_empty());
+    run(&mut s, "drawing.sheet.set", edit.clone());
+    let after = sheets(&s);
+    assert_eq!(after[1], before[1]);
+    let mut expected = before[0].border.unwrap();
+    expected.margins.left_mm = 31.0;
+    expected.margins.bottom_mm = 24.0;
+    expected.filing_margin = true;
+    assert_eq!(after[0].border, Some(expected));
+    // The ISO filing width is 20 mm. Switching it off must restore the separately saved 31 mm.
+    assert_eq!(after[0].drawing_space().unwrap().min.x, 20.0);
+    run(&mut s, "drawing.sheet.set", edit);
+    assert_eq!(s.undo.len(), steps + 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(sheets(&s), before);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(sheets(&s), after);
+    let inspected = run(&mut s, "drawing.inspect", json!({}));
+    assert_eq!(inspected["sheets"][0]["margins"]["left_mm"], 31.0);
+    assert_eq!(inspected["sheets"][0]["filing_margin"], true);
+    let saved = Drawing::from_json(&s.drawing("test").unwrap().to_json().unwrap()).unwrap();
+    assert_eq!(saved.sheets, after);
+    run(&mut s, "drawing.sheet.set", json!({"sheet":"Sheet 1","filing_margin":false}));
+    assert_eq!(sheets(&s)[0].drawing_space().unwrap().min.x, 31.0);
+}
+
+#[test]
+fn sheet_border_margins_refuse_invalid_or_borderless_edits_atomically() {
+    let mut s = drawing_session();
+    let before = sheets(&s);
+    let steps = s.undo.len();
+    for (margins, reason) in [
+        (json!({"left_mm":-1}), "left_mm"),
+        (json!({"bottom_mm":"ten"}), "bottom_mm"),
+        (json!({"top_mm":null}), "top_mm"),
+        (json!({"top_mm":5001}), "top_mm"),
+        (json!({"left":12}), "left"),
+        (json!({"left_mm":210,"right_mm":210}), "drawing space"),
+    ] {
+        let why = refused(&mut s, "drawing.sheet.set", json!({"sheet":"Sheet 1","name":"Changed","margins":margins}));
+        assert!(why.contains(reason), "{why}");
+        assert_eq!(sheets(&s), before);
+    }
+    assert!(refused(&mut s, "drawing.sheet.set", json!({"sheet":"Sheet 1","filing_margin":1})).contains("filing_margin"));
+    assert_eq!(s.undo.len(), steps);
+    s.edit_drawing("test", |drawing| {
+        let sheet = Arc::make_mut(&mut drawing.sheets[0]);
+        sheet.set_title_block(None);
+        sheet.border = None;
+        Ok(())
+    })
+    .unwrap();
+    assert!(refused(&mut s, "drawing.sheet.set", json!({"sheet":"Sheet 1","margins":{"left_mm":12}})).contains("no drawing border"));
+    assert!(sheets(&s)[0].border.is_none());
+}
+
+#[test]
+fn sheet_border_margins_report_views_outside_without_moving_them() {
+    let (mut s, [_, _, top]) = three_views();
+    let views = s.drawing("test").unwrap().views.clone();
+    // The upper view is centred at y = 250 mm. An 80 mm top margin on A3 leaves y <= 217 mm.
+    let answer = run(&mut s, "drawing.sheet.set", json!({"sheet":"Sheet 1","margins":{"top_mm":80}}));
+    let name = ids::encode(top);
+    assert!(answer["outside"].as_array().unwrap().iter().any(|entry| entry["view"] == name), "{answer}");
+    assert_eq!(s.drawing("test").unwrap().views, views);
+}
+
 /// A sheet sets a line group of its own for its views, or `null` follows the drawing's again, each
 /// one undo step; anything but a name of ISO 128's series is refused.
 #[test]
@@ -527,4 +609,47 @@ fn a_title_blocks_cells_read_the_model() {
     assert!(overrides(&s).is_empty());
     let reply = run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": block()}));
     assert!(reply.get("lost").is_none(), "nothing typed, nothing lost: {reply}");
+}
+
+/// A drawing takes ISO or ASME from its first sheet's paper until it has a dimension: from then a
+/// change of paper, or of which sheet is first, leaves how its dimensions are written alone, both
+/// ways between A3 and ANSI C (#33961). The standard kept is part of the same undo step, is saved
+/// with the drawing, and `drawing.gdt.standard` still changes it.
+#[test]
+fn a_change_of_paper_keeps_how_existing_dimensions_are_written() {
+    let size = |s: &mut Session, size: &str| run(s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "size": {"standard": size}}));
+    let profile = |s: &mut Session| run(s, "drawing.inspect", json!({}))["profile"]["id"].as_str().unwrap().to_string();
+    // The box is 40 long: ISO writes 40.00, ASME drops a millimetre value's trailing zeros.
+    for (first, other, id, text) in [("a3", "ansi_c", "iso_decimal_point", "40.00"), ("ansi_c", "a3", "asme_y14_5", "40")] {
+        let mut s = drawing_session();
+        let view = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [150, 150]}));
+        size(&mut s, first);
+        assert_eq!((profile(&mut s).as_str(), s.drawing("test").unwrap().gdt_standard), (id, None), "no dimension yet: the paper's");
+        let kind = json!({"linear": {"a": [0, 0, 0], "b": [40, 0, 0], "direction": "horizontal"}});
+        let added = run(&mut s, "drawing.dimension.add", json!({"view": view["view"], "kind": kind}));
+        let reads = |s: &mut Session| run(s, "drawing.dimension.inspect", json!({"dimension": added["dimension"]}))["text"].clone();
+        assert_eq!(reads(&mut s), text);
+        run(&mut s, "drawing.sheet.add", json!({"size": {"standard": other}}));
+        let order: Vec<String> = sheets(&s).iter().rev().map(|sheet| ids::encode(sheet.id)).collect();
+
+        for change in ["paper", "order"] {
+            let (before, steps) = (s.drawing("test").unwrap().to_json().unwrap(), s.undo.len());
+            if change == "paper" {
+                size(&mut s, other);
+            } else {
+                run(&mut s, "drawing.sheet.reorder", json!({"sheets": order}));
+            }
+            assert_eq!((reads(&mut s), profile(&mut s).as_str()), (json!(text), id), "{first} to {other}: {change}");
+            assert_eq!(s.undo.len(), steps + 1, "one undo step");
+            let opened = Drawing::from_json(&s.drawing("test").unwrap().to_json().unwrap()).unwrap();
+            assert_eq!(opened.drafting_profile().id, id, "saved with it");
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before, "undo puts all of it back");
+        }
+        size(&mut s, other);
+        size(&mut s, first);
+        assert_eq!(reads(&mut s), text, "and back again");
+        run(&mut s, "drawing.gdt.standard", json!({"standard": if first == "a3" { "asme" } else { "iso" }}));
+        assert_ne!(reads(&mut s), text, "a standard chosen still rewrites it");
+    }
 }

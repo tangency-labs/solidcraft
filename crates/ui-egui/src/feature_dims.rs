@@ -119,6 +119,9 @@ thread_local! {
     static DRAG: RefCell<Option<Drag>> = const { RefCell::new(None) };
     static EDIT: RefCell<Option<Edit>> = const { RefCell::new(None) };
     static DRAWN: RefCell<Vec<Drawn>> = const { RefCell::new(Vec::new()) };
+    /// A click on a face or edge whose body's face names are not worked out yet, with the
+    /// selection it made: its values show once they are ([`show_waiting`]).
+    static WAITING: RefCell<Option<(solidcraft_engine::Sel, Vec<solidcraft_engine::Sel>)>> = const { RefCell::new(None) };
 }
 
 /// Keep what the view `view` drew in `frame` (none: it drew nothing), dropping drawings older
@@ -247,12 +250,14 @@ fn extrude_lines(app: &SolveApp, proj: &Proj, id: u64, values: &[Input]) -> Vec<
 }
 
 /// Where the values without a line are listed: a face of the feature that is picked, else the
-/// first face, edge or point the feature was given, else the middle of its profile.
+/// first face, edge or point the feature was given, else the middle of its profile. Asked at every
+/// frame, it works out no face names: a picked face counts once they are known
+/// ([`crate::timeline::name_followed`]).
 fn list_anchor(app: &SolveApp, id: u64) -> Option<Vec3> {
     let picked = app.session.selection.iter().find_map(|s| match s {
         solidcraft_engine::Sel::Face { body, index, point } => {
             let st = crate::open_meshing::still_world(app);
-            (crate::context_menu::face_feature(app, st.body(body)?, *index) == Some(id)).then_some(*point)
+            (crate::timeline::followed_face_feature(app, st.body(body)?, *index) == Some(id)).then_some(*point)
         }
         solidcraft_engine::Sel::Edge { body, index, point } => {
             let st = crate::open_meshing::still_world(app);
@@ -466,7 +471,11 @@ pub(crate) fn cancel() {
 /// click on a component picks it to move and join, so only a face, an edge or a sketch of the
 /// active level shows them (the design's own bodies while no component is active); Edit
 /// Dimensions in a face's menu still shows any.
+///
+/// The window does not wait for the face names of the body clicked: where they are not worked out
+/// yet nothing shows at first, and the click is answered once they are ([`show_waiting`]).
 pub(crate) fn clicked(app: &mut SolveApp, sel: Option<&solidcraft_engine::Sel>, sketch: Option<u64>) {
+    WAITING.with(|w| *w.borrow_mut() = None);
     if !app.preferences.dimensions_on_face_click || app.dialog.is_some() || app.tool.is_some() || app.session.active_sketch.is_some() {
         return;
     }
@@ -487,13 +496,20 @@ pub(crate) fn clicked(app: &mut SolveApp, sel: Option<&solidcraft_engine::Sel>, 
         app.viewport.edit_dimensions = Some(s);
         return;
     }
+    if let Some(pick @ (solidcraft_engine::Sel::Face { body, .. } | solidcraft_engine::Sel::Edge { body, .. })) = sel
+        && crate::open_meshing::still_world(app)
+            .body(body)
+            .is_some_and(|b| (!assembly || doc.model_body_component(b) == active) && crate::timeline::names_missing(app, b))
+    {
+        WAITING.with(|w| *w.borrow_mut() = Some((pick.clone(), app.session.selection.clone())));
+    }
     let shown = match sel {
         Some(solidcraft_engine::Sel::Face { body, index, .. }) => {
             let st = crate::open_meshing::still_world(app);
             let feature = st
                 .body(body)
                 .filter(|b| !assembly || doc.model_body_component(b) == active)
-                .and_then(|b| crate::context_menu::face_feature(app, b, *index));
+                .and_then(|b| crate::timeline::followed_face_feature(app, b, *index));
             match crate::context_menu::feature_and_sketch(app, feature) {
                 (Some(f), sketch) if sketch.is_some() || !inputs(app, f).is_empty() => Some((f, sketch)),
                 _ => None,
@@ -528,6 +544,28 @@ pub(crate) fn clicked(app: &mut SolveApp, sel: Option<&solidcraft_engine::Sel>, 
     app.viewport.edit_dimensions = sketch;
 }
 
+/// The body whose face names a click waits for ([`clicked`]).
+pub(crate) fn waiting_body() -> Option<String> {
+    WAITING.with(|w| match w.borrow().as_ref() {
+        Some((solidcraft_engine::Sel::Face { body, .. } | solidcraft_engine::Sel::Edge { body, .. }, _)) => Some(body.clone()),
+        _ => None,
+    })
+}
+
+/// Answers the click that waited for face names ([`clicked`]), once they are worked out and while
+/// what it selected is still what is selected.
+pub(crate) fn show_waiting(app: &mut SolveApp) {
+    let Some(body) = waiting_body() else { return };
+    if crate::open_meshing::still_world(app).body(&body).is_some_and(|b| crate::timeline::names_missing(app, b)) {
+        return;
+    }
+    if let Some((pick, selected)) = WAITING.with(|w| w.borrow_mut().take())
+        && app.session.selection == selected
+    {
+        clicked(app, Some(&pick), None);
+    }
+}
+
 /// The two face names an edge name joins (`<face A>|<face B>`): split at the `|` outside any
 /// piece qualifier's brackets, after the edge's own piece number (`~k`) is taken off.
 fn edge_faces(name: &str) -> Vec<String> {
@@ -550,8 +588,10 @@ fn edge_faces(name: &str) -> Vec<String> {
 }
 
 /// The feature that made edge `index` of `body`: of the features that made its two faces, the
-/// one latest in the history, since that one cut the edge. `None` for an unnamed edge.
+/// one latest in the history, since that one cut the edge. `None` for an unnamed edge, and while
+/// the body's face names, which an edge's name joins, are not worked out.
 fn edge_feature(app: &SolveApp, body: &solidcraft_engine::doc::ModelBody, index: usize) -> Option<u64> {
+    crate::timeline::followed_names(body)?;
     let names = solidcraft_engine::doc::naming::edge_names(body);
     let doc = &app.session.doc;
     edge_faces(names.get(index)?)

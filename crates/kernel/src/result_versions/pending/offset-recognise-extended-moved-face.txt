@@ -1,1 +1,0 @@
-offset: recognise moved faces whose surface was extended past the target offset surface's natural domain (for example, inward face offsets of revolved profiles) so valid moves are not refused as having no effect (#34110)

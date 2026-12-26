@@ -519,14 +519,14 @@ pub fn wire_edges(kernel: &mut Kernel, brep: &Brep, id: ShellId) -> Result<Vec<E
     }
     // GetBrep is required even when the edge list happens to be empty.
     let owner = shell_brep(brep, id)?.ok_or(invalid_members())?;
-    // SmBrep::GetEdges (unit topology.brep_p1, which replaced the co-port)
-    for edge in crate::topology::brep::p1::edges(owner, None)? {
-        if crate::topology::edge::is_wire(owner, edge)? {
-            let primary = crate::topology::edgeuse::p1::primary_edgeuse(owner, edge)?
-                .ok_or(invalid_members())?;
-            if owner.edgeuse(primary)?.owner == crate::topology::EdgeuseOwner::Shell(Some(id)) {
-                output.push(edge);
-            }
+    // Iterate the B-rep's edge list directly without cloning all edge ids; an edge is a
+    // wire edge of `id` iff its primary edge use is owned by `EdgeuseOwner::Shell(Some(id))`.
+    for &edge in owner.edge_list() {
+        let Some(&primary) = owner.edge(edge)?.edgeuses.first() else {
+            continue;
+        };
+        if owner.edgeuse(primary)?.owner == crate::topology::EdgeuseOwner::Shell(Some(id)) {
+            output.push(edge);
         }
     }
     Ok(output)
@@ -1103,7 +1103,12 @@ fn refresh_faceuse_sibling_links(brep: &mut Brep, owner: ShellId) -> Result<()> 
     let members = brep.shell(owner)?.get_faceuses()?;
     let mut previous = members.last().copied();
     for (&member, &next) in members.iter().zip(members.iter().cycle().skip(1)) {
-        brep.faceuse_mut(member)?.sibling_links = Some((Some(next), previous));
+        // (a link that stays is not written, so an edit's undo log keeps no copy of its face
+        // use: removing one face would else write every face use of the shell)
+        let links = Some((Some(next), previous));
+        if brep.faceuse(member)?.sibling_links != links {
+            brep.faceuse_mut(member)?.sibling_links = links;
+        }
         previous = Some(member);
     }
     Ok(())

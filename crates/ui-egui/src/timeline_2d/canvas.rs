@@ -23,7 +23,8 @@ pub const PINNED_LEFT_WIDTH: f32 = 160.0;
 pub const CHIP_WIDTH: f32 = 38.0;
 pub const CHIP_HEIGHT: f32 = 32.0;
 pub const SCROLLBAR_RESERVE_HEIGHT: f32 = 10.0;
-pub const MIN_DOCK_HEIGHT: f32 = HEADER_TOTAL_HEIGHT + ROW_HEIGHT + SCROLLBAR_RESERVE_HEIGHT;
+/// Two rows at least: a short resize keeps the 2D view and never leaves a lone row.
+pub const MIN_DOCK_HEIGHT: f32 = HEADER_TOTAL_HEIGHT + 2.0 * ROW_HEIGHT + SCROLLBAR_RESERVE_HEIGHT;
 pub const DOCK_TOTAL_HEIGHT: f32 = HEADER_TOTAL_HEIGHT + 4.0 * ROW_HEIGHT + SCROLLBAR_RESERVE_HEIGHT;
 pub const VIRTUAL_GROUP_HEIGHT: f32 = DOCK_TOTAL_HEIGHT;
 
@@ -65,11 +66,12 @@ impl ComponentTracks {
         }
         let f = &session.doc.features[i];
         let results = &session.model.results;
+        let before_state = self.states.get(&f.id).and_then(|&(before, _)| before.map(|b| results[b].state.as_ref()));
         let states = self
             .states
             .get(&f.id)
             .map(|&(before, after)| (before.map_or(&[][..], |b| results[b].state.bodies.as_slice()), results[after].state.bodies.as_slice()));
-        let affected = affected_components(&session.doc, f, states, Some(final_state));
+        let affected = affected_components(&session.doc, f, states, before_state, Some(final_state));
         for &cid in &affected {
             let first = self.first_use.entry(cid).or_insert(i);
             *first = (*first).min(i);
@@ -703,11 +705,21 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
                             };
                             let is_adjacent = state.is_selection_adjacent(&dep_graph.features);
                             let sel_count = state.selected_features.len();
-                            let items = chip_menu_items(is_suppressed, is_adjacent, sel_count, &targets);
+                            let mut items = chip_menu_items(is_suppressed, is_adjacent, sel_count, &targets);
+                            if targets.as_slice() == [fid]
+                                && let Some(feature) = app.session.doc.feature(fid)
+                            {
+                                let extra = crate::timeline::convert_blend_items(&feature.kind, fid);
+                                if !extra.is_empty()
+                                    && let Some(pos) = items.iter().position(|item| item.id == "ui.findBrowser")
+                                {
+                                    items.splice(pos + 1..pos + 1, extra);
+                                }
+                            }
                             if let Some(picked) = Menu::context_items(&resp, &items) {
                                 match picked.id.as_str() {
-                                    // The History menu's command: what the features made, found in the Browser.
-                                    "ui.findBrowser" => {
+                                    // The History menu's commands: Find in Browser and in-place Fillet <-> Chamfer conversion.
+                                    "ui.findBrowser" | "solid.convert_blend" => {
                                         crate::context_menu::run_item(app, &picked, chip_rect.left_top());
                                     }
                                     "edit" => {
@@ -845,8 +857,8 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
                 {
                     state.set_group_folded(*group_id, false);
                 } else {
-                    // Like a plain chip click, the group's features replace any picked joints too.
-                    app.tree.picked_joints.clear();
+                    // Like a plain chip click, the group's features replace any Browser picks too.
+                    crate::browser::let_go_of_picks(app);
                     state.selected_joints.clear();
                     state.selected_features.clear();
                     for &fid in features {
@@ -1146,6 +1158,10 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
     {
         if modifiers.shift {
             keep_other_selection = modifiers.command || modifiers.ctrl;
+            if !keep_other_selection {
+                crate::browser::let_go_of_picks(app);
+                state.selected_joints.clear();
+            }
             state.select_range(&dep_graph.features, fid, keep_other_selection);
         } else if modifiers.command || modifiers.ctrl {
             keep_other_selection = true;
@@ -1154,7 +1170,7 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
             // The open form took every profile of the sketch (#6106, #7381).
         } else {
             // A plain click selects the feature alone, as in the 1D timeline.
-            app.tree.picked_joints.clear();
+            crate::browser::let_go_of_picks(app);
             state.selected_joints.clear();
             state.select_single(fid);
         }
@@ -1241,32 +1257,55 @@ fn push_feature_selection(app: &mut SolveApp, features: &BTreeSet<u64>, keep_oth
 
 /// Helper: constructs visual columns respecting folded group states.
 fn build_visual_columns(doc: &Document, folded_groups: &BTreeSet<ObjectId>) -> Vec<VisualColumn> {
+    let features: Vec<u64> = doc.features.iter().map(|f| f.id).collect();
+    visual_columns_for(&features, &doc.timeline_groups, folded_groups)
+}
+
+/// The columns for features in timeline order. A folded folder takes in the features of the
+/// folders nested in it as well as its own, as the 1D timeline does (#24364); an open folder's
+/// columns name the innermost folder each feature is in.
+fn visual_columns_for(features: &[u64], groups: &[solidcraft_engine::doc::TimelineGroup], folded_groups: &BTreeSet<ObjectId>) -> Vec<VisualColumn> {
+    let parent_of: HashMap<ObjectId, Option<ObjectId>> = groups.iter().map(|g| (g.id, g.parent)).collect();
+    let mut outermost_folded: HashMap<ObjectId, Option<ObjectId>> = HashMap::with_capacity(groups.len());
+    if !folded_groups.is_empty() {
+        for g in groups {
+            let mut outermost = None;
+            let mut current = Some(g.id);
+            for _ in 0..groups.len() {
+                let Some(id) = current else { break };
+                if folded_groups.contains(&id) {
+                    outermost = Some(id);
+                }
+                current = parent_of.get(&id).copied().flatten();
+            }
+            outermost_folded.insert(g.id, outermost);
+        }
+    }
+    let mut feature_group: HashMap<u64, ObjectId> = HashMap::new();
+    for g in groups {
+        for &fid in &g.features {
+            feature_group.entry(fid).or_insert(g.id);
+        }
+    }
+
+    let folded_owner = |fid: u64| feature_group.get(&fid).and_then(|gid| outermost_folded.get(gid).copied().flatten());
+
     let mut columns = Vec::new();
     let mut i = 0;
-    let n = doc.features.len();
-
-    while i < n {
-        let f = &doc.features[i];
-        let grp = doc.timeline_groups.iter().find(|g| g.features.contains(&f.id));
-
-        if let Some(g) = grp {
-            if folded_groups.contains(&g.id) {
-                // Collect contiguous features belonging to this group
-                let mut grp_features = Vec::new();
-                while i < n && g.features.contains(&doc.features[i].id) {
-                    grp_features.push(doc.features[i].id);
-                    i += 1;
+    while let Some(&id) = features.get(i) {
+        if let Some(folded) = folded_owner(id) {
+            let mut grp_features = Vec::new();
+            while let Some(&fid) = features.get(i) {
+                if folded_owner(fid) != Some(folded) {
+                    break;
                 }
-                columns.push(VisualColumn::FoldedGroup { group_id: g.id, features: grp_features });
-                continue;
-            } else {
-                columns.push(VisualColumn::Features { step_number: i + 1, features: vec![f.id], open_group: Some(g.id) });
+                grp_features.push(fid);
                 i += 1;
-                continue;
             }
+            columns.push(VisualColumn::FoldedGroup { group_id: folded, features: grp_features });
+            continue;
         }
-
-        columns.push(VisualColumn::Features { step_number: i + 1, features: vec![f.id], open_group: None });
+        columns.push(VisualColumn::Features { step_number: i + 1, features: vec![id], open_group: feature_group.get(&id).copied() });
         i += 1;
     }
     columns
@@ -2162,7 +2201,7 @@ pub fn feature_affected_components(doc: &Document, model: Option<&Model>, f: &Fe
     let after = model.and_then(|m| m.result(f.id));
     let states = before.as_ref().zip(after).map(|(a, b)| (a.bodies.as_slice(), b.state.bodies.as_slice()));
     let final_state = model.map(Model::state);
-    affected_components(doc, f, states, final_state.as_deref())
+    affected_components(doc, f, states, before.as_deref(), final_state.as_deref())
 }
 
 #[cfg(test)]
@@ -2170,7 +2209,13 @@ thread_local! {
     pub(super) static FEATURES_CHECKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn affected_components(doc: &Document, f: &Feature, states: Option<(&[ModelBody], &[ModelBody])>, final_state: Option<&ModelState>) -> Vec<u64> {
+fn affected_components(
+    doc: &Document,
+    f: &Feature,
+    states: Option<(&[ModelBody], &[ModelBody])>,
+    before_state: Option<&ModelState>,
+    final_state: Option<&ModelState>,
+) -> Vec<u64> {
     #[cfg(test)]
     FEATURES_CHECKED.with(|n| n.set(n.get() + 1));
     let mut comps = BTreeSet::new();
@@ -2235,6 +2280,20 @@ fn affected_components(doc: &Document, f: &Feature, states: Option<(&[ModelBody]
     for p in &f.participants {
         if let Some(cid) = resolve_body(p) {
             comps.insert(cid);
+        }
+    }
+
+    for fid in f.feature_body_ids() {
+        if let Some(state) = before_state {
+            for name in state.feature_body_names(fid.0) {
+                if let Some(mb) = state.bodies.iter().find(|body| body.name == name) {
+                    comps.insert(doc.model_body_component(mb));
+                }
+            }
+        } else if states.is_none()
+            && let Some(feat) = doc.feature(fid.0)
+        {
+            comps.insert(feat.component);
         }
     }
 
@@ -2392,5 +2451,76 @@ mod tests {
         let rows = [0, 10, 20, 30];
         assert_eq!(occupied_rows(&col, |&id| (id == 2).then_some(&[10][..]), &rows), Some(0..=3));
         assert_eq!(occupied_rows(&col, |&id| Some(if id == 2 { &[10] } else { &[30] }), &rows), Some(1..=3));
+    }
+
+    #[test]
+    fn feature_body_refs_report_upstream_components_even_without_model_states() {
+        let mut s = solidcraft_engine_app::session();
+        let comp = s.execute("component.create", &serde_json::json!({"name": "Sub", "activate": true})).unwrap()["component"].as_u64().unwrap();
+        s.execute("solid.box", &serde_json::json!({"length": 10, "width": 10, "height": 10, "body_name": "SubBox", "name": "SubMaker"})).unwrap();
+        s.execute("component.activate", &serde_json::json!({"component": 0})).unwrap();
+        s.execute("solid.move", &serde_json::json!({"body_features": ["SubMaker"], "translate": [5, 0, 0], "name": "RootMove"})).unwrap();
+        let mv = s.doc.find_feature("RootMove").unwrap();
+        let comps = affected_components(&s.doc, mv, None, None, None);
+        assert!(comps.contains(&0), "includes feature's own component: {comps:?}");
+        assert!(comps.contains(&comp), "includes component of referenced body_features: {comps:?}");
+    }
+
+    #[test]
+    fn feature_body_refs_keep_historical_component_before_later_body_transfer() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &serde_json::json!({"length": 10, "width": 10, "height": 10, "body_name": "RootBox", "name": "BoxMaker"})).unwrap();
+        s.execute("solid.move", &serde_json::json!({"body_features": ["BoxMaker"], "translate": [5, 0, 0], "name": "RootMove"})).unwrap();
+        let comp = s.execute("component.from_bodies", &serde_json::json!({"bodies": ["RootBox"], "name": "LaterComp"})).unwrap()["components"][0]
+            ["component"]
+            .as_u64()
+            .unwrap();
+        let mv = s.doc.find_feature("RootMove").unwrap();
+        let comps = feature_affected_components(&s.doc, Some(&s.model), mv);
+        assert_eq!(comps, vec![0], "earlier Move must stay on root track, not later transfer target {comp}: {comps:?}");
+    }
+
+    /// #24364: a folder moved into another belongs to it. Folded, the outer folder is one card
+    /// holding the nested folder's features too, as in the 1D timeline, not two cards side by side.
+    #[test]
+    fn a_folded_folder_holds_the_features_of_the_folder_nested_in_it() {
+        let g = ObjectId::numbered;
+        let (buttons, import) = (g(1), g(2));
+        let groups = vec![
+            solidcraft_engine::doc::TimelineGroup { id: buttons, name: "buttons".into(), parent: None, features: vec![5, 6, 7, 8], joints: vec![] },
+            solidcraft_engine::doc::TimelineGroup {
+                id: import,
+                name: "import".into(),
+                parent: Some(buttons),
+                features: vec![1, 2, 3, 4],
+                joints: vec![],
+            },
+        ];
+        let features = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+        let shown = |folded: &[ObjectId]| -> Vec<(Option<ObjectId>, bool, Vec<u64>)> {
+            visual_columns_for(&features, &groups, &folded.iter().copied().collect())
+                .iter()
+                .map(|col| match col {
+                    VisualColumn::FoldedGroup { group_id, features } => (Some(*group_id), true, features.clone()),
+                    VisualColumn::Features { features, open_group, .. } => (*open_group, false, features.clone()),
+                })
+                .collect()
+        };
+        let one_card = vec![(Some(buttons), true, vec![1, 2, 3, 4, 5, 6, 7, 8]), (None, false, vec![9])];
+        assert_eq!(shown(&[buttons, import]), one_card, "both folded: one card for the outer folder");
+        assert_eq!(shown(&[buttons]), one_card, "the outer folder folded hides the open folder inside it");
+
+        let mut inner_folded = vec![(Some(import), true, vec![1, 2, 3, 4])];
+        inner_folded.extend((5..=8).map(|id| (Some(buttons), false, vec![id])));
+        inner_folded.push((None, false, vec![9]));
+        assert_eq!(shown(&[import]), inner_folded, "the outer folder open shows the nested folder's card inside it");
+
+        let folder_of = |id: u64| match id {
+            1..=4 => Some(import),
+            5..=8 => Some(buttons),
+            _ => None,
+        };
+        let open: Vec<_> = features.iter().map(|&id| (folder_of(id), false, vec![id])).collect();
+        assert_eq!(shown(&[]), open, "both open: each column names its innermost folder");
     }
 }

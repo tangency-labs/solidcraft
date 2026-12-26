@@ -179,6 +179,36 @@ fn coating_add_to_dimension_opens_gap_on_positive_spacer() {
     assert_eq!(r["rss"]["p_bind_analytical"], 0.0);
 }
 
+/// Every number in `v` that is a negative zero, with its path.
+fn negative_zeros(v: &Value, at: &str, out: &mut Vec<String>) {
+    match v {
+        Value::Number(n) => {
+            if n.as_f64().is_some_and(|x| x == 0.0 && x.is_sign_negative()) {
+                out.push(at.to_string());
+            }
+        }
+        Value::Array(a) => a.iter().enumerate().for_each(|(i, x)| negative_zeros(x, &format!("{at}[{i}]"), out)),
+        Value::Object(o) => o.iter().for_each(|(k, x)| negative_zeros(x, &format!("{at}.{k}"), out)),
+        _ => {}
+    }
+}
+
+/// A part with no coating and no tolerance has nothing to shift or widen, so the reply says `0.0`
+/// for those, never `-0.0`: a pin of nominal 0 against a plain 2 mm slot, and a flush stack.
+#[test]
+fn a_stack_without_coating_or_tolerance_reports_plain_zeros() {
+    let mut s = crate::session();
+    for contributors in [
+        json!([{"name": "Slot", "nominal": 2.0, "tolerance": 0.0}, {"name": "Pin", "nominal": 0.0, "sign": -1.0, "tolerance": 0.0}]),
+        json!([{"name": "Slot", "nominal": 2.0}, {"name": "Pin", "nominal": 2.0, "sign": -1.0}]),
+    ] {
+        let r = run(&mut s, "inspect.tolerance_stack", json!({"contributors": contributors, "trials": 10}));
+        let mut found = Vec::new();
+        negative_zeros(&r, "reply", &mut found);
+        assert!(found.is_empty(), "negative zero at {found:?} in {r}");
+    }
+}
+
 /// Hostile inputs are cleanly refused with `BadParams` and never panic.
 #[test]
 fn hostile_tolerance_stack_params_never_panic() {

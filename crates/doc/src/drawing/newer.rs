@@ -44,8 +44,11 @@ struct Retained {
 }
 
 impl PartialEq for Retained {
+    /// The same record when it holds the same value. Its text, kept only when it reads as that value
+    /// ([`Retained::new`]), decides how it is written: a record an upgrade rewrote keeps none until
+    /// it is saved, then reads back with the saved text, and is still the same record.
     fn eq(&self, other: &Self) -> bool {
-        self.value == other.value && self.raw.as_deref().map(RawValue::get) == other.raw.as_deref().map(RawValue::get)
+        self.value == other.value
     }
 }
 
@@ -213,6 +216,9 @@ impl NewerDrawing {
         })?;
         plan.read(value, "datum_features", "datum feature", super::gdt::MAX_DATUM_FEATURES, |d: super::gdt::DatumFeature| {
             [Some(d.view), d.controls.dimension()]
+        })?;
+        plan.read(value, "weld_annotations", "weld annotation", super::weld::MAX_WELD_ANNOTATIONS, |w: super::weld::WeldAnnotation| {
+            [Some(w.view), None]
         })?;
         plan.read(value, "centre_marks", "centre mark", super::centre_mark::MAX_CENTRE_MARKS, |m: super::centre_mark::CentreMark| {
             [Some(m.view), None]
@@ -395,6 +401,7 @@ fn editable_count(d: &Drawing, path: &str) -> usize {
         "placed_symbols" => d.placed_symbols.len(),
         "feature_frames" => d.feature_frames.len(),
         "datum_features" => d.datum_features.len(),
+        "weld_annotations" => d.weld_annotations.len(),
         image::FILES => d.images.len(),
         image::PLACED => d.sheet_images.len(),
         image::LOGOS => d.logos().count(),

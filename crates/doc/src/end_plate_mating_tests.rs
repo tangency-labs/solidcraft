@@ -975,3 +975,38 @@ fn a_copy_scanned_side_by_side_keeps_the_unchecked_faces_and_scans_the_same() {
     let scan = |b: &kernel::Body| kernel::probe::probe(b, "test", |p| p.wall_scan(&q)).unwrap().unwrap();
     assert_eq!(scan(&copy), scan(&marked));
 }
+
+/// A mating body another kernel holds is scanned by that kernel or not at all: one whose kernel
+/// gives no probe session is never copied out as a record, and its refusal is passed on by the
+/// wall scan, not read as no wall. A real miss (a face the body has not) is still no wall.
+#[test]
+fn a_held_mating_body_whose_kernel_refuses_the_scan_is_a_refusal_not_no_wall() {
+    #[derive(Debug)]
+    struct Loopback(kernel::api::record::brep::Brep);
+    impl kernel::api::HeldBody for Loopback {
+        fn backend(&self) -> kernel::api::BackendId {
+            kernel::api::BackendId("loopback")
+        }
+        fn export(&self) -> Result<kernel::api::Exported, kernel::api::BackendError> {
+            Ok(kernel::api::Exported { record: self.0.clone(), history: None })
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+    let (mut doc, st) = beam_onto_column(500.0, turned());
+    let end = end_at(&doc, &st, "B", Vec3::X, 500.0, 1);
+    let fid = add_connector(&mut doc, &st, vec![end], rect(-60.0, 60.0, -60.0, 60.0, 10.0), vec![hole(0.0, 30.0), hole(50.0, 30.0)]);
+    let (report, _) = report_of(&doc, fid);
+    let src = &report.sources[0];
+    let q = WallQuery { points: vec![[0.0, 30.0], [50.0, 30.0]], lines: Vec::new(), ..src.query.clone() };
+    let held = kernel::Body::held(std::sync::Arc::new(Loopback(src.body.try_record().unwrap().clone())));
+    assert!(copy_of(&held).is_none(), "a held body was copied out as a record");
+    for copy in [false, true] {
+        let e = scan_wall(&held, &q, copy).unwrap_err().to_string();
+        assert!(e.contains("not supported") && e.contains("loopback"), "{e}");
+    }
+    let past = WallQuery { faces: vec![usize::MAX / 2], ..q.clone() };
+    assert!(scan_wall(&src.body, &past, false).unwrap().is_none(), "a real miss reads as no wall");
+    assert!(scan_wall(&src.body, &q, false).unwrap().is_some());
+}

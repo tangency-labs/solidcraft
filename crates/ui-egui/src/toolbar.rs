@@ -347,7 +347,7 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
             };
             let measure = |text: &str| app_bar::chip_width(ui.ctx(), Some(text));
             let offers = app_bar::Offers {
-                update: crate::update::offered(app).map(|release| measure(&tr!("update.button_version", version = release.version()))),
+                update: crate::update::pill_text(app).map(|text| measure(&text)),
                 managed: app.policy.managed_by().map(|label| measure(&label)),
             };
             let card_shapes = customizing.then(|| [ui.painter().add(egui::Shape::Noop), ui.painter().add(egui::Shape::Noop)]);
@@ -487,13 +487,12 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
 
 /// Reserved slots keep the tab minimum in the layout, so their labels need no second tab allowance.
 fn draw_bar_offers(app: &mut SolveApp, ui: &mut egui::Ui, out: &app_bar::BarOut) -> (Option<Rect>, Option<Rect>) {
-    let update = crate::update::offered(app).map(|r| r.version().to_string()).and_then(|version| {
-        let full = tr!("update.button_version", version = &version);
+    let update = crate::update::pill_text(app).and_then(|full| {
         let labels = [full.as_str(), tr!("update.button")];
         let (rect, response) = app_bar::paint_motion(ui, "offered", out.offer, |ui| {
             offer_pill(ui, out.offer, out.offer_labeled, &labels, 0.0, "update", "titlebar:update", false)
         })?;
-        if response.backing_on_hover_text(tr!("update.available", version = &version)).clicked() {
+        if response.backing_on_hover_text(&full).clicked() {
             run_overflow_control(app, "offered");
         }
         Some(rect)
@@ -516,7 +515,7 @@ pub(crate) fn command_search(app: &mut SolveApp, ctx: &egui::Context) {
     let anchor = ctx
         .data(|data| data.get_temp::<Rect>(egui::Id::unique("sc_ribbon_search")))
         .filter(|rect| rect.top() >= 0.0 && rect.bottom() <= app_bar::HEIGHT);
-    let closed = !app.ui.palette_open
+    let closed = !crate::shortcut_box::open_here(app)
         && egui::containers::AreaState::load(ctx, egui::Id::unique("sc_sbox")).is_none_or(|area| area.rect().height() <= app_bar::HEIGHT);
     if let Some(rect) = anchor.filter(|_| closed) {
         let layers = [egui::Order::Background, egui::Order::Foreground].map(|order| egui::LayerId::new(order, egui::Id::unique("sc_sbox")));
@@ -715,7 +714,13 @@ impl FileAction {
             Self::Command(command) => app.start(command),
             Self::OpenRecent(path) => crate::home::open_recent(app, path),
             Self::ClearRecent => {
-                app.home.recent.clear();
+                // Remembered as removed, as "Remove from list" does, so the web build, which lists
+                // its stored designs again after each reload, does not list them. Not through
+                // `HomeState::forget`: that also drops each design's security-scoped bookmark, and
+                // Clear Recent has never touched those (a design open now, or a linked file, keeps
+                // its access).
+                let cleared = std::mem::take(&mut app.home.recent);
+                app.home.forgotten.extend(cleared);
                 app.home.opened_at.clear();
             }
             Self::Settings => crate::prefs::open_at(app, 0),
@@ -808,7 +813,7 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     }
     rows.push(Item::sep());
     rows.push(row("save", tr!(app, "ui.save"), &save_key, "save", shown));
-    let key = |id: &str| crate::ui_kit::chord_label(&crate::keymap::effective(app, id).unwrap_or_default());
+    let key = |id: &str| crate::keymap::display_for(app, id).unwrap_or_default();
     rows.push(row("save_as", &format!("{}…", tr!(app, "ui.save_as")), &key("file.save_as"), "save", shown));
     rows.push(row("save_all", tr!(app, "cmd.file.save_all"), &key("file.save_all"), "save", shown));
     rows.push(row("revert", tr!(app, "ui.revert_to_saved"), "", "open", shown && app.session.path.is_some()));
@@ -832,14 +837,19 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
             row("pointcloud.insert", tr!(app, "file_menu.point_cloud"), &key("pointcloud.insert"), "import", shown),
         ],
     ));
+    // Kept as last ticked; the menu stays open, so a format can be picked next.
+    let visible_only = Item::action(EXPORT_VISIBLE_ONLY, tr!(app, "file_menu.visible_bodies_only"), "eye")
+        .checked(app.preferences.export_visible_only)
+        .keep_open(true)
+        .on_if(shown);
     let mut cad = vec![row("file.export_step", tr!(app, "file_menu.step"), &key("file.export_step"), "export", shown)];
-    // Keep STEP and its shortcut going straight to Save, even when the design has face groups.
-    if app.session.named_face_selections().next().is_some() {
-        cad.push(row("export_step_options", tr!(app, "file_menu.step_options"), "", "export", FileAction::Export("step").enabled(app)));
-    }
+    // Keep STEP and its shortcut going straight to Save, even when the design has face groups or GD&T.
+    cad.push(row("export_step_options", tr!(app, "file_menu.step_options"), "", "export", shown && FileAction::Export("step").enabled(app)));
     cad.push(row("export_iges", tr!(app, "file_menu.iges"), "", "export", shown));
     cad.push(row("file.export_view_dxf", tr!(app, "file_menu.view_dxf"), &key("file.export_view_dxf"), "export", shown));
     let mut exports = vec![
+        visible_only,
+        Item::sep(),
         sub("file.menu.cad_2d", tr!(app, "file_menu.cad_2d"), "export", cad),
         sub(
             "file.menu.mesh",
@@ -959,6 +969,10 @@ pub(crate) fn file_menu_row(id: &str) -> Option<&'static str> {
     })
 }
 
+/// The File › Export row that ticks Visible bodies only ([`SolveApp::preferences`]'s
+/// `export_visible_only`, #26619).
+pub(crate) const EXPORT_VISIBLE_ONLY: &str = "export_visible_only";
+
 /// The File menu row of an export slot: this, then its `plugin_id.entry`.
 const PLUGIN_EXPORT: &str = "plugin_export:";
 
@@ -1027,12 +1041,16 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
             if app.dialog.is_some() {
                 crate::dialogs::cancel(app);
             }
-            app.dialog = Some(crate::dialogs::Dialog::new(crate::dialogs::Kind::StepExport { named_selections: false }, Vec::new()));
+            app.dialog = Some(crate::dialogs::Dialog::new(
+                crate::dialogs::Kind::StepExport { named_selections: false, pmi: step_pmi_default(app), edition: 0 },
+                Vec::new(),
+            ));
         }
         "export_iges" => FileAction::Export("igs").run(app),
         "export_glb" => FileAction::Export("glb").run(app),
         "export_usd" => FileAction::Export("usd").run(app),
         "export_json" => FileAction::Export("json").run(app),
+        EXPORT_VISIBLE_ONLY => app.preferences.export_visible_only = !app.preferences.export_visible_only,
         "install" => {
             if let Some(offer) = crate::install::offered(app) {
                 crate::install::start(app, offer);
@@ -1053,6 +1071,17 @@ fn sheet_tool(app: &SolveApp, on_sheet: bool, key: &str) -> Option<&'static str>
         return None;
     }
     crate::keymap::commands_for(app, key).into_iter().find_map(crate::drawing_workspace::counterpart)
+}
+
+/// Whether an open drawing takes the keys (its selection keys and its own history), not the design
+/// behind it.
+fn drawing_keys(app: &SolveApp) -> bool {
+    crate::drawing_workspace::active(app) && app.bom.is_none() && app.design_properties.is_none() && !crate::dialogs_sheet::flat_active(app)
+}
+
+/// Whether Cut, Copy and Paste act on the design: it is on screen and no drawing takes the keys.
+pub fn design_clipboard(app: &SolveApp) -> bool {
+    design_shown(app) && !drawing_keys(app)
 }
 
 /// Whether the design is on screen: viewport/menu editing stays disabled behind File.
@@ -1158,11 +1187,15 @@ fn save_drawing_file_as(app: &mut SolveApp, id: u64, file: &str) {
         match app.run("drawing.save_file", params) {
             Ok(saved) => {
                 let written = saved["path"].as_str().unwrap_or(&path).to_string();
+                crate::save_job::save_as_ended(app, &written, None);
                 app.home.add_recent(&written);
                 let name = std::path::Path::new(&written).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(written);
                 app.set_localized_status(tr!(app, "drawing.file_saved", name = &name), false);
             }
-            Err(error) => app.set_status(error, true),
+            Err(error) => match crate::save_job::save_as_ended(app, &path, Some(&error)) {
+                Some(folder) => crate::save_job::say_try_folder(app, &error, &folder),
+                None => app.set_status(error, true),
+            },
         }
     });
 }
@@ -1287,8 +1320,7 @@ pub(crate) fn start_export(app: &mut SolveApp, id: &str) -> bool {
 /// file while Preferences › General › Export STEP and IGES with cadmpeg is on; else left out, so
 /// SolidCraft's own writer writes it. The command never reads the preference itself.
 pub(crate) fn with_export_writer(app: &SolveApp, name: &str, params: &mut Value) {
-    let step_or_iges =
-        matches!(solidcraft_engine::io::Format::from_name(name), Ok(solidcraft_engine::io::Format::Step | solidcraft_engine::io::Format::Iges));
+    let step_or_iges = solidcraft_engine::io::Format::from_name(name).is_ok_and(|f| f.takes("writer"));
     if app.preferences.cadmpeg_export && step_or_iges {
         params["writer"] = json!("cadmpeg");
     }
@@ -1299,16 +1331,50 @@ fn export_filename(app: &SolveApp, ext: &str) -> String {
     format!("{}.{ext}", crate::export_name::offered(app, body.as_deref(), &app.session.doc.name))
 }
 
-/// Only SolidCraft's STEP writer supports named faces. Leave the user's usual writer
-/// and assembly structure alone when the box is clear.
-pub(crate) fn export_step(app: &mut SolveApp, named_selections: bool) {
-    if !named_selections {
+/// Whether a STEP file's GD&T and dimensions are written, and read in, unless the person says
+/// otherwise: where the STEP options' and the import options' tick starts, and what an export or an
+/// import that shows no options does.
+pub(crate) const STEP_PMI_BY_DEFAULT: bool = false;
+
+/// Whether the shown design's STEP export starts with its GD&T and dimensions included.
+fn step_pmi_default(app: &SolveApp) -> bool {
+    STEP_PMI_BY_DEFAULT && app.session.doc.annotations.has_pmi()
+}
+
+/// The AP242 editions STEP options offers, in its order: the first is what every other export writes.
+const STEP_EDITIONS: [u8; 3] = [1, 3, 4];
+
+/// Only SolidCraft's STEP writer supports named faces and GD&T, both in a flat file, and a later
+/// AP242 `edition` (an index into [`STEP_EDITIONS`]). Leave the user's usual writer and assembly
+/// structure alone when the options are as they start.
+pub(crate) fn export_step(app: &mut SolveApp, named_selections: bool, pmi: bool, edition: usize) {
+    if !named_selections && !pmi && edition == 0 {
         return export_as(app, "step", None);
     }
     let name = export_filename(app, "step");
-    app.pick_save(&name, &["step"], |app, path| {
+    app.pick_save(&name, &["step"], move |app, path| {
         if let Some(path) = path {
-            crate::file_load::export_command(app, &path, "file.export_step", json!({"named_selections": true}), true);
+            let mut params = json!({"instance_suffix": app.preferences.step_export_instance_suffix});
+            if let Some(edition) = STEP_EDITIONS.get(edition).filter(|_| edition > 0) {
+                params["ap242_edition"] = json!(edition);
+            }
+            if named_selections {
+                params["named_selections"] = json!(true);
+            }
+            if pmi {
+                params["pmi"] = json!(true);
+                // A flat file of a design with components names the placed bodies it holds.
+                if !named_selections && !app.preferences.export_visible_only && !app.session.doc.occurrences.is_empty() {
+                    let world = crate::open_meshing::session_world(&app.session);
+                    params["bodies"] = json!(world.bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>());
+                }
+            }
+            // File › Export › Visible bodies only (#26619): named faces on hidden bodies are left
+            // out with their bodies.
+            if app.preferences.export_visible_only {
+                params["visible_only"] = json!(true);
+            }
+            crate::file_load::export_command(app, &path, "file.export_step", params, true);
         }
     });
 }
@@ -1331,16 +1397,27 @@ fn export_as(app: &mut SolveApp, ext: &str, format: Option<&str>) {
         params["hierarchy"] = json!(app.preferences.glb_export_hierarchy);
         // STEP only, and not read for the other formats (#31153).
         params["instance_suffix"] = json!(app.preferences.step_export_instance_suffix);
+        if app.preferences.export_visible_only && takes_visible_only(format.as_deref().unwrap_or(&path)) {
+            params["visible_only"] = json!(true);
+        }
         // Written on the file worker. A refused export says why on the status line (`run`
         // reports nothing by itself).
         crate::file_load::export(app, &path, params, true);
     });
 }
 
+/// Whether File › Export's Visible bodies only applies to a file `name` (a path or a format): every
+/// format `file.export` writes bodies of, not URDF, MJCF, SDF and design JSON, which write the
+/// whole design and refuse `visible_only`.
+fn takes_visible_only(name: &str) -> bool {
+    use solidcraft_engine::io::Format;
+    Format::from_name(name).is_ok_and(|format| format.takes("visible_only"))
+}
+
 /// The status line after an export: where the file went, with the bodies the exporter skipped and
 /// the first warning its writer gave. Each warning is kept in Messages, so what the file leaves out
 /// stays readable after the chip fades.
-pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value) {
+pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value, visible_only: bool) {
     use crate::i18n::LocaleNames as _;
 
     let listed = |key: &str| -> Vec<String> {
@@ -1362,7 +1439,57 @@ pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value) {
     if !skipped.is_empty() {
         line.push_str(&tr!(language, "ui.exported_skipped", items = &skipped.join(", ")));
     }
+    // The tick is kept from one export to the next: say it was on, so a forgotten tick is seen.
+    if visible_only {
+        line.push_str(tr!(language, "ui.exported_visible_only"));
+    }
+    // What of the GD&T the file holds, and each item it leaves out in Messages.
+    if let Some(pmi) = result.get("pmi") {
+        let count = |key: &str| pmi.get(key).and_then(Value::as_u64).unwrap_or(0).to_string();
+        let (datums, tolerances, dimensions) = (count("datums"), count("tolerances"), count("dimensions"));
+        line.push_str(" · ");
+        line.push_str(&tr!(language, "ui.exported_pmi", datums = &datums, tolerances = &tolerances, dimensions = &dimensions));
+        say_pmi_left_out(app, language, pmi.get("not_written"), &mut line, "ui.pmi_not_written");
+    } else if solidcraft_engine::io::is_step_path(path) && app.session.doc.annotations.has_pmi() {
+        // Written without it: say so, so nobody sends the file on thinking it is there.
+        line.push_str(" · ");
+        line.push_str(tr!(language, "ui.exported_without_pmi"));
+    }
     app.set_localized_status(line, false);
+}
+
+/// The items of a STEP file's GD&T that were not written, or not read: each with its reason in
+/// Messages, and how many on the status line `line`.
+fn say_pmi_left_out(app: &mut SolveApp, language: solidcraft_ui_text::Locale, items: Option<&Value>, line: &mut String, item: &str) {
+    use crate::i18n::LocaleNames as _;
+
+    let items: Vec<&str> = items.and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+    for text in &items {
+        app.messages.push(&language.format(item, &[("item", &language.diagnostic(text))]), false, crate::now_ms());
+    }
+    if !items.is_empty() {
+        line.push(' ');
+        line.push_str(&tr!(language, "ui.pmi_left_out", count = &items.len().to_string()));
+    }
+}
+
+/// After a STEP file is opened or inserted with its GD&T: what came in on the status line, and each
+/// item that did not in Messages. `joins`: the status line is about this file, and keeps its text,
+/// its error and what it offers (Undo) with the counts added.
+pub(crate) fn say_pmi_read(app: &mut SolveApp, reply: &Value, joins: bool) {
+    let Some(pmi) = reply.get("pmi").filter(|pmi| pmi.is_object()) else { return };
+    let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
+    let count = |key: &str| pmi.get(key).and_then(Value::as_u64).unwrap_or(0).to_string();
+    let mut line = tr!(language, "ui.imported_pmi", datums = &count("datums"), tolerances = &count("tolerances"));
+    say_pmi_left_out(app, language, pmi.get("not_read"), &mut line, "ui.pmi_not_read");
+    match app.status.as_mut().filter(|_| joins) {
+        Some((text, ..)) => {
+            text.push_str(" · ");
+            text.push_str(&line);
+            app.messages.push(&line, false, crate::now_ms());
+        }
+        None => app.set_localized_status(line, false),
+    }
 }
 
 fn persistent_available(app: &SolveApp, id: &str) -> bool {
@@ -1443,7 +1570,7 @@ fn paint_persistent_ribbon(app: &SolveApp, ui: &egui::Ui, paints: Vec<Persistent
                 kept: persistent_kept(app, id),
                 // Resolve the genuine live tool after dispatch too: a click may have ended it.
                 // The compatibility presentation keeps its original transient recipe.
-                running: pressed && app.tool.as_ref().is_some_and(|tool| tool.cmd == id),
+                running: pressed && app.tool.as_ref().is_some_and(|tool| tool.cmd == crate::sketch3d::tool_command(app, id)),
                 focus_ring: pressed,
                 label: paint.label,
                 enabled: paint.enabled,
@@ -1544,6 +1671,7 @@ fn ribbon_tabs(app: &mut SolveApp, ui: &mut egui::Ui, row: Rect) -> Option<bool>
             } else {
                 0.0
             },
+            fold_search: ui.ctx().content_rect().width() < crate::small_window::FULL_LAYOUT.x,
             buttons: jobs
                 .iter()
                 .map(|(id, label, ready)| ribbon::TabButton { id, label, ready: ready.as_ref().map(|_| ()).map_err(String::as_str) })
@@ -1589,16 +1717,21 @@ pub(crate) fn shell_cards(app: &SolveApp, available: Rect) -> crate::ui_kit::Car
     }
 }
 
-/// The ribbon is folded to its tab row (`ribbon_tabs_only`, #10112). The Render workspace keeps
-/// its own stage bar whole.
+/// The ribbon is folded to its tab row (`ribbon_tabs_only`, #10112), by the preference or for a
+/// short window. The Render workspace keeps its own stage bar whole.
 pub(crate) fn tabs_only(app: &SolveApp) -> bool {
-    app.preferences.ribbon_tabs_only && !crate::render_workspace::active(app)
+    (app.preferences.ribbon_tabs_only || !app.shell.small_window.bands.panels) && !crate::render_workspace::active(app)
+}
+
+/// The ribbon's buttons carry their labels: the preference, unless the window is too short.
+pub(crate) fn labels(app: &SolveApp) -> bool {
+    app.preferences.ribbon_labels && app.shell.small_window.bands.labels
 }
 
 /// The height the ribbon keeps from the view: the tab row alone while it is folded, whose panels
 /// then open over the view.
 pub(crate) fn reserved_height(app: &SolveApp) -> f32 {
-    if tabs_only(app) { TAB_ROW_HEIGHT + 1.0 } else { ribbon_height(app.preferences.ribbon_labels) }
+    if tabs_only(app) { TAB_ROW_HEIGHT + 1.0 } else { ribbon_height(labels(app)) }
 }
 
 /// Where one pass of the ribbon draws: the folded tab row, the whole ribbon, or the whole ribbon
@@ -1618,10 +1751,13 @@ fn pop_out_ribbon_id(ctx: &egui::Context) -> egui::Id {
     egui::Id::unique((POP_OUT_RIBBON, ctx.viewport_id()))
 }
 
+/// The layer a view window's ribbon is drawn on, over its view.
+pub(crate) fn pop_out_ribbon_layer(ctx: &egui::Context) -> egui::LayerId {
+    egui::LayerId::new(egui::Order::Middle, pop_out_ribbon_id(ctx))
+}
+
 pub(crate) fn pop_out_ribbon_focus(ctx: &egui::Context) -> bool {
-    ctx.memory(|m| m.focused())
-        .and_then(|id| ctx.read_response(id))
-        .is_some_and(|response| response.layer_id == egui::LayerId::new(egui::Order::Middle, pop_out_ribbon_id(ctx)))
+    ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).is_some_and(|response| response.layer_id == pop_out_ribbon_layer(ctx))
 }
 
 /// The usual full ribbon, painted in its own clipped layer. Its bounding box is an
@@ -1639,7 +1775,7 @@ pub(crate) fn pop_out_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, content: Rec
     let (height, margin) = if render {
         (crate::ui_kit::StageBar::HEIGHT, crate::ui_kit::StageBar::gap(layout))
     } else {
-        (ribbon_height(app.preferences.ribbon_labels), Container::for_layout(layout, Surface::Chrome).gap())
+        (ribbon_height(labels(app)), Container::for_layout(layout, Surface::Chrome).gap())
     };
     let top = reveal_top.unwrap_or(content.top());
     let slide = (height + 2.0 * margin) * (1.0 - fraction);
@@ -1729,7 +1865,7 @@ fn open_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, available: Rect, folded: R
     let t = Tokens::get();
     let layout = app.ui.layout;
     let floating = Container::for_layout(layout, Surface::Panel).floating();
-    let full = ribbon_height(app.preferences.ribbon_labels);
+    let full = ribbon_height(labels(app));
     let cards = crate::ui_kit::Cards::new(available, layout, full, WORKSPACE_WIDTH);
     let r = if floating {
         Rect::from_min_max(cards.workspace.min, cards.ribbon.max)
@@ -1890,7 +2026,7 @@ pub(crate) fn tab_sections<'a>(root: &'a Node, tab: &str) -> &'a [Node] {
 
 impl<'n> RibbonPanels<'n> {
     fn new(app: &SolveApp, ui: &egui::Ui, tab: &str, sections: &'n [Node], painter: &egui::Painter) -> Self {
-        let labels = app.preferences.ribbon_labels;
+        let labels = labels(app);
         let open_menu = ui.ctx().data(|d| d.get_temp::<egui::Id>(egui::Id::unique("sc_panel_open")));
         // The legacy section keys still identify customization, drag targets and
         // geometry (collapsed icon, search highlight and total in the tooltip).
@@ -2223,7 +2359,7 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
     let t = Tokens::get();
     let layout = app.ui.layout;
     let host = Container::for_layout(layout, Surface::Chrome);
-    let labels = app.preferences.ribbon_labels;
+    let labels = labels(app);
     let group_height = if labels { GROUP_HEIGHT } else { ICON_GROUP_HEIGHT };
     let RibbonShape { floating, cards, r, ws, folded } = shape;
     {
@@ -3336,7 +3472,8 @@ pub(crate) fn end_running_command(app: &mut SolveApp, id: &str) -> bool {
     if persistent_available(app, id) {
         return false;
     }
-    if app.tool.as_ref().is_some_and(|t| t.cmd == id) {
+    let runs = crate::sketch3d::tool_command(app, id);
+    if app.tool.as_ref().is_some_and(|t| t.cmd == runs) {
         crate::dim_view::cancel();
         app.tool = None;
         return true;
@@ -3374,6 +3511,26 @@ pub(crate) fn unfinished(app: &SolveApp) -> bool {
         || crate::occurrence_drag::active(app)
         || crate::occurrence_rotate::active(app)
         || crate::joint_drag::cancellable(app)
+        || app.tree.canvas_panel.as_ref().is_some_and(|p| p.edit_drag.is_some())
+}
+
+/// Close Review, or else Bill of Materials, for an Escape with nothing left to cancel or deselect
+/// (#39156). One window a press, Review first: it is drawn over the report. A pin being written or
+/// placed is Review's own to cancel.
+fn close_report_window(app: &mut SolveApp) -> bool {
+    if app.review.open {
+        // Its own Escape: the report under it stays for the next press.
+        if app.review.draft.is_some() || app.review.placing {
+            return false;
+        }
+        crate::review_pins::set_open(app, Some(false));
+        return true;
+    }
+    if crate::bom_panel::available(app) {
+        app.bom = None;
+        return true;
+    }
+    false
 }
 
 /// Cancels what one Esc cancels before it reaches the dialog, the selection or the sketch:
@@ -3385,6 +3542,7 @@ pub(crate) fn cancel_unfinished(app: &mut SolveApp) -> bool {
         || crate::occurrence_drag::cancel(app)
         || crate::occurrence_rotate::cancel(app)
         || crate::joint_drag::cancel(app)
+        || crate::browser_canvas::cancel_drag(app)
     {
         return true;
     }
@@ -3393,6 +3551,8 @@ pub(crate) fn cancel_unfinished(app: &mut SolveApp) -> bool {
     }
     if crate::select_other::is_open(app) {
         crate::select_other::close(app);
+    } else if crate::snap_cycle::release(app) {
+        // The tool goes on, with the snap it finds itself.
     } else if !app.preferences.escape_closes_analyses && app.tool.as_ref().is_some_and(|t| t.cmd == "inspect.curvature_comb") {
         // Escape puts the comb tool down and keeps its combs on; a right click or the button
         // still turns them off. `escape_closes_analyses` brings back Escape turning them off.
@@ -3408,6 +3568,7 @@ pub(crate) fn cancel_unfinished(app: &mut SolveApp) -> bool {
 /// The Sketch Palette's Done button: what Esc does, repeated until the tool is down, so one press keeps what
 /// was drawn (a Line chain, a spline) and leaves the tool, where Esc takes two in the Line tool.
 pub(crate) fn finish_tool(app: &mut SolveApp) {
+    crate::snap_cycle::release(app);
     // Bounded: a tool that keeps itself after Esc must not hang the frame.
     for _ in 0..4 {
         if app.tool.is_none() || !cancel_unfinished(app) {
@@ -3484,8 +3645,12 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     if app.sketch_notices.focus_shortcut(ctx, app.session.uid, app.view_windows.current_window()) {
         return;
     }
-    // Insert Design's options panel and configuration picker handle Escape before clean view.
+    crate::sketch3d::follow_view(app);
+    crate::sketch3d::tab_shortcut(app, ctx);
+    // Insert Design's options panel and configuration picker, and an open Search commands box,
+    // handle Escape before clean view.
     if crate::view_windows::is_clean(app)
+        && !app.ui.palette_open
         && app.insert_design_options.is_none()
         && !matches!(app.dialog.as_ref().map(|dialog| &dialog.kind), Some(crate::dialogs::Kind::InsertDesign(_)))
         && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
@@ -3549,7 +3714,8 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         || crate::dialogs_save_mesh::popup_open(ctx)
         || crate::opacity_menu::asking(app)
         || crate::hole_presets::name_prompt_open(app.dialog.as_ref())
-        || crate::personal_sheet_rules::name_prompt_open(app.dialog.as_ref());
+        || crate::personal_sheet_rules::name_prompt_open(app.dialog.as_ref())
+        || crate::thread_sizes::name_prompt_open(app.dialog.as_ref());
     // An inline editor, or a cell edit in a drawing table's window, owns the keyboard. egui takes
     // the focus from a field when Esc arrives, so the grid's own edit is asked, not the focus.
     let inline_editor = crate::dim_view::editing() || crate::drawing_workspace::table_window::editing(app, ctx);
@@ -3616,6 +3782,24 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 handled.push((press.key, press.raw));
             }
         }
+        // `]` and `[` step the drawing snap while the box shows the cursor's value. In a box with a
+        // typed value they are typing, as a key that can start a value (a letter, a digit, a
+        // decimal point) always is, whatever it is bound to.
+        if crate::sketch_dims::unlocked_box_focused(app, ctx) {
+            let keys: Vec<_> = ctx.input(|i| crate::keymap::chord_keys(i).into_iter().filter(|c| c.pressed).collect());
+            let mut ran = Vec::new();
+            for (index, press) in keys.iter().enumerate() {
+                let key = crate::keymap::key_name(press.key, press.modifiers);
+                let plain = key.trim_start_matches("Shift+");
+                let types = plain.len() == 1 || matches!(plain, "Period" | "Comma" | "Minus");
+                let commands = crate::keymap::commands_for(app, &key);
+                if let Some(id) = ["sketch.snap.next", "sketch.snap.previous"].into_iter().find(|id| !types && commands.contains(id)) {
+                    drop(app.run(id, json!({})));
+                    ran.push(index);
+                }
+            }
+            drop_shortcut_events(ctx, &ran, &ran);
+        }
         if !handled.is_empty() {
             let keep = |event: &egui::Event| !matches!(event, egui::Event::Key {key, modifiers, ..} if handled.contains(&(*key, *modifiers)));
             ctx.input_mut(|input| {
@@ -3625,11 +3809,14 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
             return;
         }
     }
+    // Search commands open in another window takes only Escape here, which closes it: S moves it to
+    // this window (#36860).
+    let search_has_key = crate::shortcut_box::open_here(app) || (app.ui.palette_open && ctx.input(|input| input.key_pressed(egui::Key::Escape)));
     if popup_owner
         || inline_editor
         || chat_owner
         || crate::ui_kit::text_edit_owned_escape(ctx)
-        || (crate::viewport_status::enabled(app) && app.ui.palette_open)
+        || (crate::viewport_status::enabled(app) && search_has_key)
         || (ctx.egui_wants_keyboard_input() && !(crate::viewport_status::enabled(app) && app.viewport_status.owns_focus(ctx)))
     {
         if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
@@ -3650,8 +3837,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     // drawing takes the shared selection keys (Escape, Delete, Select All) on its own objects,
     // and undo and redo step through that drawing's own history only, so Ctrl+Z and Ctrl+Y pass.
     // Explicit source editors retain their existing shortcuts while open.
-    let drawing =
-        crate::drawing_workspace::active(app) && app.bom.is_none() && app.design_properties.is_none() && !crate::dialogs_sheet::flat_active(app);
+    let drawing = drawing_keys(app);
     let shown = design_shown(app) && !drawing;
     let drawing_history = drawing && design_shown(app) && app.session.open_drawing.is_some();
     let clipboard_resets = if shown {
@@ -3677,7 +3863,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
             next_reset += 1;
         }
         use egui::Key;
-        if crate::forms_prototype::undo_insert_point_key(app, k, mods) {
+        if crate::forms_prototype::take_back_pick_key(app, k, mods) {
             ran.push(index);
             consumed.push(index);
             continue;
@@ -3788,6 +3974,11 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                         app.start(tool);
                     } else if command == Some("drawing.print") && !repeat {
                         crate::keymap::press(app, &key, repeat);
+                    } else if command.is_some_and(crate::drawing_workspace::runs_on_sheet) && command != Some("drawing.print") {
+                        // A chord bound to a command the sheet has (Design Properties, Bill of
+                        // Materials) runs it, as its button and the command search do there.
+                        ran.push(index);
+                        crate::keymap::press(app, &key, repeat);
                     }
                 }
                 // Ctrl+W closes the view shown, and the design with it when that is its only view;
@@ -3846,6 +4037,21 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
             ran.push(index);
             continue;
         }
+        // Any other key bound to a command the sheet has (Design Properties, Bill of Materials, a
+        // drawing command) runs it there, as its button and the command search do. Model
+        // commands stay off the sheet, so they never change the design behind it.
+        if drawing_history {
+            let key = crate::keymap::key_name(k, mods);
+            let command = crate::keymap::command_for(app, &key);
+            if command.is_some_and(crate::drawing_workspace::runs_on_sheet) {
+                ran.push(index);
+                // Held down, a key bound to Print asks once, as its chord does.
+                if !(repeat && command == Some("drawing.print")) {
+                    crate::keymap::press(app, &key, repeat);
+                }
+                continue;
+            }
+        }
         if !shown {
             continue;
         }
@@ -3890,14 +4096,14 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     // A sketch left blank is taken away instead, in one undo step, so no empty
                     // sketch stays behind.
                     let blank = app.session.doc.sketch(sketch).is_ok_and(crate::sketch_palette::is_blank);
-                    let depth = app.session.undo.len();
+                    let start = crate::undo_merge::GestureStart::of(&app.session.undo);
                     app.finish_sketch();
                     if blank
                         && app.session.active_sketch.is_none()
                         && app.session.doc.feature(sketch).is_some()
                         && app.run("timeline.delete", json!({ "feature": sketch })).is_ok()
                     {
-                        app.session.undo.truncate(depth + 1);
+                        start.fold(&mut app.session.undo);
                     }
                     continue;
                 }
@@ -3947,11 +4153,20 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     // A Thickness analysis measuring beside the window stops (T-4815), once
                     // nothing in front takes the press; the bodies it measured stay coloured.
                     app.last_escape = None;
-                } else if crate::viewport_status::enabled(app) && crate::viewport_status::escape(app, repeat) {
+                } else if (crate::viewport_status::enabled(app) && crate::viewport_status::escape(app, repeat))
+                    || (!app.session.has_selection() && app.session.active_sketch.is_none() && !repeat && close_report_window(app))
+                {
                     app.last_escape = None;
-                } else if app.session.has_selection() || app.session.active_sketch.is_none() {
+                } else if app.session.has_selection()
+                    || app.tree.selected_weld.is_some()
+                    || !app.tree.picked_canvases.is_empty()
+                    || !app.tree.picked_joints.is_empty()
+                    || app.session.active_sketch.is_none()
+                {
                     crate::edit_clipboard::drop_cut(app);
-                    app.tree.picked_joints.clear();
+                    crate::browser::let_go_of_picks(app);
+                    // A weld selected by its bead or its row in the Welds folder lets go too.
+                    app.tree.selected_weld = None;
                     app.viewport.edit_dimensions = None;
                     app.viewport.edit_feature = None;
                     let _ = app.run("select.clear", json!({}));
@@ -4395,7 +4610,14 @@ mod header_report_tests {
         h.app.run("solid.box", json!({"length":14,"width":14,"height":8,"body_name":"Air"})).unwrap();
         h.app.session.doc_mut().name = "Airbox".into();
         h.app.run("named_selection.save", json!({"name":"parts","items":[{"type":"body","name":"Air"}]})).unwrap();
-        assert_eq!(options_enabled(&file_rows(&h.app)), None);
+        // STEP options is always offered, for its GD&T; the face names only with a group of faces.
+        assert_eq!(options_enabled(&file_rows(&h.app)), Some(true));
+        run_file_row(&mut h.app, "export_step_options");
+        h.frames(3);
+        assert!(crate::scenario::handle_at("dialog:step:named_selections").is_none());
+        assert!(crate::scenario::handle_at("dialog:step:pmi").is_some());
+        crate::dialogs::cancel(&mut h.app);
+        h.frames(2);
         let faces: Vec<_> = (0..6).map(|index| json!({"type":"face","body":"Air","index":index})).collect();
         h.app.run("named_selection.save", json!({"name":"outer","items":faces})).unwrap();
         h.app.disk_prompt = true;
@@ -4416,7 +4638,7 @@ mod header_report_tests {
             h.call("ui.resize", json!({"width":width,"height":height}));
             run_file_row(&mut h.app, "export_step_options");
             h.frames(3);
-            assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::StepExport { named_selections: false })));
+            assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::StepExport { named_selections: false, .. })));
             assert!(crate::scenario::handle_at("dialog:step:named_selections").is_some());
             if checked {
                 h.step(&json!({"click":{"handle":"dialog:step:named_selections"}})).unwrap();
@@ -4434,6 +4656,138 @@ mod header_report_tests {
             assert_eq!(text.matches("ADVANCED_FACE('outer',").count(), if checked { 6 } else { 0 });
             assert_eq!(text.matches("ADVANCED_FACE('',").count(), if checked { 0 } else { 6 });
         }
+    }
+
+    /// STEP options › Include GD&T and dimensions: greyed out while the model has none; ticked, the
+    /// file holds them, the status line says how many, and what is left out is in Messages. The
+    /// file opened with the same tick brings the datums and tolerances back, and that design, which
+    /// has a component, exports them again.
+    #[test]
+    fn step_options_write_gdt_and_the_import_options_read_it_back() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let target = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        let chosen = target.clone();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.borrow().clone())))));
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Block"})).unwrap();
+        // Opens the options, ticks the box when it can be, exports to `file`, and gives its text.
+        let export = |h: &mut crate::scenario::Harness, file: &str| {
+            let path = h.dir.join(file);
+            *target.borrow_mut() = path.to_string_lossy().into_owned();
+            run_file_row(&mut h.app, "export_step_options");
+            h.frames(3);
+            h.step(&json!({"click":{"handle":"dialog:step:pmi"}})).unwrap();
+            h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+            h.frames(3);
+            h.settle();
+            std::fs::read_to_string(path).unwrap()
+        };
+        let status = |h: &crate::scenario::Harness| h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert!(!export(&mut h, "none.step").contains("DATUM"), "greyed out: a click leaves it off");
+        assert!(!status(&h).contains("GD&T"), "{}", status(&h));
+
+        let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].clone();
+        h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": [20, 15, 0]}, "at": [0, -10]})).unwrap();
+        h.app
+            .run(
+                "annotation.frame.add",
+                json!({"plane": plane, "controls": {"face": [20, 15, 10]}, "at": [0, 30], "characteristic": "parallelism", "tolerance_mm": 0.1, "datums": [{"letters": "A"}]}),
+            )
+            .unwrap();
+        h.app
+            .run(
+                "sketch.dimension",
+                json!({"sketch": plane, "entities": [{"edge": [0, 0, 5], "body": "Block"}, {"edge": [40, 0, 5], "body": "Block"}], "text_at": [20, -15]}),
+            )
+            .unwrap();
+        h.app.run("note.add", json!({"anchor": [0, 0, 0], "text": "Deburr"})).unwrap();
+        let text = export(&mut h, "gdt.step");
+        assert_eq!((text.matches("DATUM_FEATURE(").count(), text.matches("PARALLELISM_TOLERANCE(").count()), (1, 1), "{text}");
+        let line = status(&h);
+        assert!(line.contains("GD&T written: datums 1, tolerances 1, dimensions 1.") && line.contains("Left out: 1"), "{line}");
+        let said = |h: &crate::scenario::Harness, text: &str| h.app.messages.iter().any(|m| m.text.contains(text));
+        assert!(said(&h, "GD&T not written: 1 note"), "the note is listed with why");
+
+        // The plain STEP… row writes none, and says so. A format that never holds it says nothing.
+        let path = h.dir.join("plain.step");
+        *target.borrow_mut() = path.to_string_lossy().into_owned();
+        run_file_row(&mut h.app, "file.export_step");
+        h.frames(3);
+        h.settle();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("DATUM_FEATURE("));
+        let left_out = "GD&T and dimensions left out: STEP options… can include them.";
+        assert!(status(&h).ends_with(left_out), "{}", status(&h));
+        exported(&mut h.app, "plain.stl", &json!({}), false);
+        assert!(!status(&h).contains("GD&T"), "{}", status(&h));
+
+        // Open it with the tick on.
+        let file = h.dir.join("gdt.step").to_string_lossy().into_owned();
+        crate::file_load::begin(&mut h.app, &file, false);
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"import_options:pmi"}})).unwrap();
+        h.step(&json!({"click":{"handle":"import_options:ok"}})).unwrap();
+        h.settle();
+        assert!(h.app.session.doc.annotations.has_pmi() && !h.app.session.doc.occurrences.is_empty());
+        let line = status(&h);
+        assert!(line.contains("GD&T read in: datums 1, tolerances 1.") && line.contains("Left out: 1"), "{line}");
+        assert!(said(&h, "GD&T not read in:"), "the dimension is listed with why");
+        let text = export(&mut h, "again.step");
+        assert_eq!((text.matches("DATUM_FEATURE(").count(), text.matches("PARALLELISM_TOLERANCE(").count()), (1, 1), "a flat file: {text}");
+    }
+
+    /// #36562: STEP options › AP242 edition: as it starts the file is the one the plain STEP… row
+    /// writes; Edition 3 or 4 is what the file then declares, with or without the other options.
+    #[test]
+    fn step_options_choose_the_edition_the_file_declares() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let target = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        let chosen = target.clone();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.borrow().clone())))));
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Block"})).unwrap();
+        let export = |h: &mut crate::scenario::Harness, row: &str, edition: Option<&str>| {
+            let path = h.dir.join("block.step");
+            *target.borrow_mut() = path.to_string_lossy().into_owned();
+            run_file_row(&mut h.app, row);
+            h.frames(3);
+            if let Some(edition) = edition {
+                h.step(&json!({"click":{"handle":"dialog:step:edition"}})).unwrap();
+                h.frames(2);
+                h.step(&json!({"click":{"handle":format!("dialog:AP242 edition:{edition}")}})).unwrap();
+                h.frames(2);
+            }
+            if row == "export_step_options" {
+                h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+                h.frames(3);
+            }
+            h.settle();
+            std::fs::read_to_string(path).unwrap()
+        };
+        let plain = export(&mut h, "file.export_step", None);
+        assert!(plain.contains("{ 1 0 10303 442 1 1 4 }"));
+        assert_eq!(export(&mut h, "export_step_options", None), plain);
+        for (edition, declared) in [("step_export.edition_3", "{ 1 0 10303 442 4 1 4 }"), ("step_export.edition_4", "{ 1 0 10303 442 7 1 4 }")] {
+            let text = export(&mut h, "export_step_options", Some(edition));
+            assert!(text.contains(declared) && text.contains("MANIFOLD_SOLID_BREP("), "{edition}: {text}");
+        }
+    }
+
+    /// The GD&T counts join the status about the file: its text, its error and its Undo stay. A
+    /// status about something else is replaced.
+    #[test]
+    fn the_gdt_counts_keep_what_the_status_line_says_and_offers() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        let reply = json!({"pmi": {"datums": 2, "tolerances": 3}});
+        app.set_status("1 body could not be read", true);
+        app.status_undo = true;
+        say_pmi_read(&mut app, &reply, true);
+        let counts = "GD&T read in: datums 2, tolerances 3.";
+        assert_eq!(app.status.as_ref().map(|s| (s.0.clone(), s.2)), Some((format!("1 body could not be read · {counts}"), true)));
+        assert!(app.status_undo);
+        say_pmi_read(&mut app, &reply, false);
+        assert_eq!(app.status.as_ref().map(|s| (s.0.as_str(), s.2)), Some((counts, false)));
+        say_pmi_read(&mut app, &json!({}), false);
+        assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some(counts), "a file read without its GD&T says nothing of it");
     }
 
     /// File › Export MJCF… offers the usual `.xml` name and writes MuJoCo's format there, which a
@@ -4611,10 +4965,72 @@ mod header_report_tests {
         assert_eq!(text.lines().next().and_then(|line| line.chars().nth(72)), Some('S'), "an IGES file is written: {text}");
     }
 
+    /// File › Export › Visible bodies only (#26619): off by default, a tick that keeps the menu open
+    /// and stays as last ticked. Ticked, STEP from the File menu leaves the hidden body out and the
+    /// status line says so; design JSON, which writes the whole design, still exports; Export STL
+    /// opens Save As Mesh with the visible body in Bodies. Unticked, STEP writes every body.
+    #[test]
+    fn file_menu_exports_only_the_visible_bodies_while_ticked() {
+        use crate::selection::SelectionExt as _;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let target = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        let chosen = target.clone();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.borrow().clone())))));
+        for (name, x) in [("Shown", 0), ("Hidden", 10)] {
+            h.app
+                .run("solid.box", json!({"body_name": name, "length": 2, "width": 3, "height": 4, "corner": [x, 0, 0], "operation": "new"}))
+                .unwrap();
+        }
+        h.app.run("browser.visibility", json!({"visible": false, "items": ["Hidden"]})).unwrap();
+        let tick = |app: &SolveApp| {
+            let rows = file_rows(app);
+            let export = rows.iter().find(|row| row.id == "file.menu.export").expect("File has Export");
+            export.children.iter().find(|row| row.id == EXPORT_VISIBLE_ONLY).cloned().expect("Export has the tick")
+        };
+        // Exports from the File menu to `file`, and the solids the STEP file holds.
+        let export = |h: &mut crate::scenario::Harness, row: &str, file: &str| {
+            let path = h.dir.join(file);
+            *target.borrow_mut() = path.to_string_lossy().into_owned();
+            run_file_row(&mut h.app, row);
+            h.frames(3);
+            h.settle();
+            std::fs::read_to_string(path).unwrap().matches("MANIFOLD_SOLID_BREP(").count()
+        };
+        assert!(!h.app.preferences.export_visible_only, "off by default");
+        let row = tick(&h.app);
+        assert_eq!(row.checked, Some(false));
+        assert!(row.keep_open && row.enabled, "a tick that leaves the menu open");
+        assert_eq!(export(&mut h, "file.export_step", "all.step"), 2, "unticked: every body, as before");
+        let line = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert!(!line.contains("visible bodies only"), "{line}");
+
+        run_file_row(&mut h.app, EXPORT_VISIBLE_ONLY);
+        assert!(h.app.preferences.export_visible_only && tick(&h.app).checked == Some(true), "ticked, and kept");
+        assert_eq!(export(&mut h, "file.export_step", "visible.step"), 1, "ticked: the hidden body is left out");
+        let line = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert!(line.ends_with("(visible bodies only)"), "the status line says the tick was on: {line}");
+        // Design JSON refuses `visible_only`: the tick leaves it out, and the export still runs.
+        *target.borrow_mut() = h.dir.join("design.json").to_string_lossy().into_owned();
+        run_file_row(&mut h.app, "export_json");
+        h.frames(3);
+        h.settle();
+        assert!(h.dir.join("design.json").is_file(), "design JSON is written whole");
+        run_file_row(&mut h.app, "file.export_stl");
+        let dialog = h.app.dialog.as_ref().expect("Export STL opens Save As Mesh");
+        assert_eq!(crate::selection::items(&dialog.inputs, 0).body_names(), ["Shown"], "Bodies starts with the visible body");
+        crate::dialogs::cancel(&mut h.app);
+
+        run_file_row(&mut h.app, EXPORT_VISIBLE_ONLY);
+        assert!(!h.app.preferences.export_visible_only);
+        assert_eq!(export(&mut h, "file.export_step", "again.step"), 2, "unticked again: every body");
+    }
+
     /// File › Export SDF Model… first asks whether gravity pulls on the links (on unless unticked),
-    /// then offers the model's name with no `.sdf` ending and no file type: the name given is the
-    /// model's folder, with `model.sdf` and `model.config` in it and the meshes in its `meshes/`
-    /// folder.
+    /// how `model.sdf` names its meshes (relative to it unless chosen otherwise) and whether the
+    /// bodies collide as simple shapes (off unless ticked), then offers the model's name with no
+    /// `.sdf` ending and no file type: the name given is the model's folder, with `model.sdf` and
+    /// `model.config` in it and the meshes in its `meshes/` folder.
     #[test]
     fn file_menu_exports_sdf_as_a_model_folder_of_the_name_given() {
         let mut h = crate::scenario::Harness::new();
@@ -4626,15 +5042,19 @@ mod header_report_tests {
         }));
         h.app.run("solid.box", json!({"length":2,"width":3,"height":4})).unwrap();
         h.app.session.doc_mut().name = "Bracket".into();
-        // The menu item opens the dialog, gravity on; its Export button asks for the folder.
-        let export = |h: &mut crate::scenario::Harness, gravity: bool| {
+        // The menu item opens the dialog, gravity on, files named relative to model.sdf and meshes
+        // as collisions; its Export button asks for the folder.
+        let export_with = |h: &mut crate::scenario::Harness, form: crate::dialogs_sdf::SdfExport| {
             run_file_row(&mut h.app, "file.export_sdf");
-            let Some(crate::dialogs::Kind::SdfExport(form)) = h.app.dialog.as_ref().map(|d| d.kind.clone()) else { panic!("no SDF dialog") };
-            assert!(form.gravity, "gravity is on unless unticked");
+            let Some(crate::dialogs::Kind::SdfExport(shown)) = h.app.dialog.as_ref().map(|d| d.kind.clone()) else { panic!("no SDF dialog") };
+            assert!(shown.gravity && shown.mesh_paths == 0 && !shown.simple_collisions, "{shown:?}");
             h.app.dialog = None;
-            crate::dialogs_sdf::run(&mut h.app, &crate::dialogs_sdf::SdfExport { gravity }).unwrap();
+            crate::dialogs_sdf::run(&mut h.app, &form).unwrap();
             h.frames(3);
             h.settle();
+        };
+        let export = |h: &mut crate::scenario::Harness, gravity: bool| {
+            export_with(h, crate::dialogs_sdf::SdfExport { gravity, ..crate::dialogs_sdf::SdfExport::default() });
         };
         export(&mut h, false);
         assert_eq!(offered.borrow().last().cloned(), Some(("Bracket".to_string(), Vec::new())));
@@ -4653,6 +5073,19 @@ mod header_report_tests {
         export(&mut h, true);
         let sdf = std::fs::read_to_string(folder.join("model.sdf")).unwrap();
         assert!(!sdf.contains("<gravity>"), "{sdf}");
+
+        // Mesh paths "model:// and file://" and Simple collision shapes ticked: model.sdf names
+        // the meshes model://Bracket/…, model_file_uris.sdf beside it file:// and the folder's
+        // full path, and the box collides as a box, not as its mesh.
+        let both = crate::dialogs_sdf::SdfExport { mesh_paths: 3, simple_collisions: true, ..crate::dialogs_sdf::SdfExport::default() };
+        export_with(&mut h, both);
+        let sdf = std::fs::read_to_string(folder.join("model.sdf")).unwrap();
+        assert!(sdf.contains("<uri>model://Bracket/meshes/"), "{sdf}");
+        let collision = sdf.split("<collision ").nth(1).unwrap_or_default();
+        assert!(collision.contains("<box><size>") && !collision.contains("<mesh>"), "{sdf}");
+        let file_uris = std::fs::read_to_string(folder.join("model_file_uris.sdf")).unwrap();
+        assert!(file_uris.contains("<uri>file://") && file_uris.contains("/Bracket/meshes/"), "{file_uris}");
+        assert!(std::fs::read_dir(folder.join("meshes")).unwrap().count() == 1, "the box's STL, and no collision mesh");
 
         // A refused export says why on the status line: a regular file where the folder goes.
         std::fs::remove_dir_all(&folder).unwrap();
@@ -4673,7 +5106,7 @@ mod header_report_tests {
             "warnings": ["Pin: written as its mesh, without its name or colour", "Loose: written as its mesh"],
             "skipped": ["Hidden"]
         });
-        exported(&mut h.app, "part.3dm", &result);
+        exported(&mut h.app, "part.3dm", &result, false);
         let (line, _, error) = h.app.status.clone().expect("a status line");
         let language = solidcraft_ui_text::Locale::for_language(&h.app.preferences.language);
         let skipped = tr!(language, "ui.exported_skipped", items = "Hidden");
@@ -4690,7 +5123,7 @@ mod header_report_tests {
         assert!(messages.iter().any(|m| m.contains("Pin: written as its mesh")), "{messages:?}");
         assert!(messages.iter().any(|m| m.contains("Loose: written as its mesh")), "{messages:?}");
 
-        exported(&mut h.app, "part.step", &json!({"path": "part.step"}));
+        exported(&mut h.app, "part.step", &json!({"path": "part.step"}), false);
         assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some("Exported part.step"));
     }
 
@@ -4708,10 +5141,10 @@ mod header_report_tests {
         let stitch = crate::i18n::tr_diagnostic(sentence);
         assert_ne!(stitch, sentence, "the sample is a known engine sentence");
         let path = format!("/work/{sentence}step");
-        exported(&mut h.app, &path, &json!({"path": path}));
+        exported(&mut h.app, &path, &json!({"path": path}), false);
         let line = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
         assert_eq!(line, format!("Exported {path}"));
-        exported(&mut h.app, &path, &json!({"path": path, "warnings": [sentence], "skipped": ["Hidden"]}));
+        exported(&mut h.app, &path, &json!({"path": path, "warnings": [sentence], "skipped": ["Hidden"]}), false);
         let line = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
         let language = solidcraft_ui_text::Locale::for_language(&h.app.preferences.language);
         let skipped = tr!(language, "ui.exported_skipped", items = "Hidden");
@@ -4880,6 +5313,20 @@ mod header_report_tests {
         h.app.issue_report.draft = None;
         assert!(FileAction::Undo.enabled(&h.app) && FileAction::Settings.enabled(&h.app) && FileAction::Quit.enabled(&h.app));
         assert!(crate::help::available(&h.app, "shortcuts"));
+    }
+
+    /// A host that lists its stored designs again after a reload (the web build) must not list the
+    /// ones the user cleared: each is remembered as removed, as "Remove from list" does, but its
+    /// bookmark is kept (a no-op outside the Mac App Store build, so not asserted here).
+    #[test]
+    fn clearing_the_recent_designs_removes_each_for_good_like_remove_from_list() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.recent = vec!["/opfs/a.sc".into(), "/opfs/b.sc".into()];
+        FileAction::ClearRecent.run(&mut h.app);
+        assert!(h.app.home.recent.is_empty());
+        assert!(h.app.home.forgotten.contains("/opfs/a.sc") && h.app.home.forgotten.contains("/opfs/b.sc"), "{:?}", h.app.home.forgotten);
+        h.app.home.add_recent("/opfs/a.sc");
+        assert!(!h.app.home.forgotten.contains("/opfs/a.sc") && h.app.home.forgotten.contains("/opfs/b.sc"));
     }
 
     #[test]
@@ -5350,6 +5797,8 @@ mod header_report_tests {
             page: "https://example.invalid/release".to_string(),
             assets: Vec::new(),
             from_feed: false,
+            translated_notes: None,
+            notes_retry_after_s: None,
         });
         h.call("ui.resize", json!({"width":320,"height":720}));
         h.frames(3);
@@ -5736,7 +6185,7 @@ mod header_report_tests {
     fn export_on_the_window(h: &mut crate::scenario::Harness, path: &str) {
         let params = json!({"path": path, "hierarchy": h.app.preferences.glb_export_hierarchy});
         match h.app.run("file.export", params) {
-            Ok(result) => exported(&mut h.app, path, &result),
+            Ok(result) => exported(&mut h.app, path, &result, false),
             Err(e) => h.app.set_status(e, true),
         }
     }
@@ -6356,6 +6805,10 @@ mod dropdown_tests {
             h.call("ui.set", json!({"layout":mode}));
             h.call("ui.resize", json!({"width":1200,"height":320}));
             h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+            h.frames(4);
+            // A window this short folds the ribbon to its tabs: the tab opens its panels.
+            assert!(tabs_only(&h.app));
+            h.step(&json!({"click":{"handle":"tab:SKETCH"}})).unwrap();
             h.frames(4);
             h.step(&json!({"click":{"handle":"panel:SKETCH:CREATE"}})).unwrap();
             h.frames(4);
@@ -9699,6 +10152,47 @@ mod command_start_tab_tests {
         let language = solidcraft_ui_text::Locale::for_language("de");
         assert_eq!(status, tr!(language, "ui.break_link_done", name = sentence));
         assert!(!status.contains(&stitch), "{status}");
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// Break Link on a flexible hinge says two things (#34020): the joint it removed, and that
+    /// the parts move on their own now. Both reach Messages, and the status line keeps the last
+    /// warning rather than the plain done, which would hide them.
+    #[test]
+    fn ribbon_break_link_shows_every_warning_of_a_flexible_subassembly() {
+        let folder = std::env::temp_dir().join(format!("solidcraft-break-link-hinge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let (base, arm, hinge) = (folder.join("base.sc"), folder.join("arm.sc"), folder.join("hinge.sc"));
+        for (path, [length, width, height]) in [(&base, [40, 20, 5]), (&arm, [30, 4, 4])] {
+            let mut part = solidcraft_engine_app::session();
+            part.execute("solid.box", &json!({"length": length, "width": width, "height": height})).unwrap();
+            part.execute("file.save", &json!({"path": path})).unwrap();
+        }
+        let mut assembly = solidcraft_engine_app::session();
+        assembly.execute("component.insert_design", &json!({"path": base, "structure": true})).unwrap();
+        assembly.execute("component.insert_design", &json!({"path": arm, "translate": [0, 8, 5], "structure": true})).unwrap();
+        let origin = |part: &str| json!({"occurrence": part, "point": [0, 10, 7], "z": [0, 0, 1]});
+        let joint = json!({"type": "revolute", "name": "Hinge", "flip": true, "limits": [[-90, 90]], "a": origin("base"), "b": origin("arm")});
+        assembly.execute("joint.create", &joint).unwrap();
+        assembly.execute("file.save", &json!({"path": hinge})).unwrap();
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        let inserted = h.app.run("component.insert_design", json!({"path": hinge, "flexible": true})).unwrap();
+        let (component, occurrence) = (inserted["component"].as_u64().unwrap(), inserted["occurrence"].as_u64().unwrap());
+        h.app.ui.tab = "INSERT".into();
+        h.app.status = None;
+        h.app.run("select.set", json!({"items": [{"type": "occurrence", "path": [occurrence]}]})).unwrap();
+        h.app.start("component.break_link");
+        assert!(!h.app.session.doc.links.contains_key(&component), "the link is broken: {:?}", h.app.status);
+        let said: Vec<String> = h.app.messages.iter().map(|m| m.text.clone()).collect();
+        assert!(said.iter().any(|m| m.contains("removed") && m.contains("Hinge")), "Messages name the removed joint: {said:?}");
+        assert!(said.iter().any(|m| m.contains("move on its own")), "Messages say the parts are free now: {said:?}");
+        let (status, _, error) = h.app.status.clone().expect("the status line keeps a warning");
+        assert!(status.contains("move on its own"), "the last warning stays on the status line: {status}");
+        assert_ne!(status, tr!("ui.break_link_done", name = "hinge"));
+        assert!(!error);
         let _ = std::fs::remove_dir_all(folder);
     }
 

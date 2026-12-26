@@ -116,3 +116,22 @@ fn a_tight_budget_coarsens_the_spacing() {
     assert!((5_000..=24_000).contains(&c.a_to_b.points), "{}", c.a_to_b.points);
     assert!(c.regions.is_empty());
 }
+
+#[test]
+fn compare_until_stops_without_running_unstarted_work() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let a = cuboid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0));
+    let b = cuboid(Vec3::new(0.0, 0.0, 0.5), Vec3::new(40.0, 30.0, 10.5));
+    let checks = AtomicUsize::new(0);
+    let ran = AtomicUsize::new(0);
+    let each = |n: usize, job: &(dyn Fn(usize) + Sync)| {
+        for i in 0..n {
+            ran.fetch_add(1, Ordering::Relaxed);
+            job(i);
+        }
+    };
+    let res = compare_until(&a, &b, &CompareOptions::default(), &each, &|| checks.fetch_add(1, Ordering::Relaxed) >= 4);
+    assert!(res.is_none());
+    // Stopped before scheduling later passes (deviate/sided/region_volume): well below full 6+ jobs.
+    assert!(ran.load(Ordering::Relaxed) <= 3, "ran {} jobs", ran.load(Ordering::Relaxed));
+}

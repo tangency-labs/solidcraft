@@ -1,7 +1,9 @@
 //! `weld.export` (#24180): the design's saved welds as a list for quality assurance, CSV or JSON.
 //!
-//! The list holds what each weld's record holds (`solidcraft_doc::weld`) and nothing else: no weld
-//! is built, measured or followed, and no value is filled in. A value the record does not hold is
+//! The list holds what each weld's record holds (`solidcraft_doc::weld`), and the passes a weld
+//! with no layout saved was laid in by itself as its beads were last laid, and the lengths an
+//! intermittent weld lays on its joint (both built here only for a weld whose beads' notices are
+//! not at hand): no other value is built, measured or filled in. A value the record does not hold is
 //! `null` in JSON and an empty cell in CSV, so it never reads as zero. The format is the one agreed
 //! on the weld tracker: one JSON object a weld with its sides nested, one CSV row a side, fixed
 //! column order, a new column only at the end.
@@ -12,8 +14,11 @@ use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 use serde::Serialize;
 use serde_json::Value;
-use solidcraft_doc::weld::{MAX_WELDS, TYPES, WeldRecord, WeldSpans};
-use std::collections::BTreeMap;
+use solidcraft_doc::ModelState;
+use solidcraft_doc::weld::{MAX_WELDS, TYPES, WeldRecord, WeldSettings, WeldSpans};
+use solidcraft_doc::weld_build::WeldNotice;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 const CMD: &str = "weld.export";
 const CONTRACT: TypedContract<WeldExportParams> = TypedContract::new();
@@ -25,7 +30,7 @@ const VERSION: u32 = 1;
 const SIZE_COLUMNS: [&str; 13] = ["a", "z", "z1", "z2", "h", "s", "d", "w", "t", "l", "e", "c", "n"];
 /// The sizes given a column after version 1's: the columns of version 1 never move, so each goes
 /// after the last column of the row, in this order.
-const LATER_SIZE_COLUMNS: [&str; 1] = ["h2"];
+const LATER_SIZE_COLUMNS: [&str; 2] = ["h2", "o"];
 
 /// The NDT methods with a CSV column, in column order. The list is the export's own, not
 /// `solidcraft_doc::weld::NDT_METHODS`: the columns of version 1 never move, so a method added to
@@ -41,15 +46,16 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Export Welds", cr
     .params(concat!(
         "format?: csv|json (default: by the path's ending, else json); path?: the file to write (left out: the text comes back as text); ",
         "bom?: true (csv only: a UTF-8 byte order mark first, for Excel); ids?: [weld identities]; numbers?: [weld numbers]; ",
-        "process?: [ISO 4063 texts as saved]; weld_type?: [types]; statuses?: [built|no_longer_fits|lost|ambiguous|failed|suppressed] ",
+        "process?: [ISO 4063 texts as saved]; weld_type?: [types]; statuses?: [built|no_longer_fits|lost|ambiguous|failed|suppressed|converted] ",
         "(each filter given narrows the list; a weld that does not exist is refused); with_status?: true (fill status and status_reason ",
         "as weld.status gives them: each weld built on a copy of the design, which takes longer; statuses does it too) ",
         "→ {format, welds, rows? (csv), path?, text?}. Every saved weld is listed in number order, whether it builds or not: ",
         "id, number, label, weld_type, process, position, wps, execution_class, quality, ndt, filler, tail_text, joint_length_mm, ",
-        "deposited_length_mm, passes, layer_count, pass_total, status, status_reason, and for each side its size and spans. ",
+        "deposited_length_mm, passes, layer_count, pass_total, status, status_reason, and for each side its weld_type, size, spans and ",
+        "deposited_length_mm (an intermittent weld's lengths as laid on its joint: none left out or cut off is counted). ",
         "JSON nests the sides in the weld; CSV has one row a side with the weld's values repeated. A value the record does not hold ",
-        "is null in JSON and empty in CSV (execution_class and joint_length_mm always in this version; status and status_reason ",
-        "unless with_status or statuses is given). Nothing is changed; nothing is built unless the status is asked for.",
+        "is null in JSON and empty in CSV (execution_class where the design has none, joint_length_mm always in this version; status and status_reason ",
+        "unless with_status or statuses is given). passes: as saved, else as the weld lays them by itself. Nothing is changed.",
     ))];
 
 /// The list as its JSON file holds it.
@@ -87,7 +93,8 @@ struct Entry {
     joint_length_mm: Option<f64>,
     /// What its sides deposit together, when each side's is known.
     deposited_length_mm: Option<f64>,
-    /// Passes a layer, root first; none when the weld has no pass layout.
+    /// Passes a layer, root first: the layout saved, else the one its beads were laid in by
+    /// themselves; none when the weld has neither.
     passes: Option<Vec<u32>>,
     layer_count: Option<usize>,
     pass_total: Option<u64>,
@@ -105,27 +112,115 @@ struct Ndt {
     note: Option<String>,
 }
 
-/// One side of a weld's joint. A weld on both sides has the same settings on each today.
+/// One side of a weld's joint. The other side of a weld on both sides has its own type and sizes
+/// where it differs from the arrow side.
 #[derive(Serialize)]
 struct Side {
     side: &'static str,
+    weld_type: String,
     size: BTreeMap<String, f64>,
     spans: Option<WeldSpans>,
-    /// An intermittent weld's elements together, their count times their length; none for a
-    /// continuous weld, which deposits its joint's length.
+    /// An intermittent weld's lengths together ([`deposited`]); none for a continuous weld, which
+    /// deposits its joint's length.
     deposited_length_mm: Option<f64>,
 }
 
-fn entry(record: &WeldRecord, status: Option<&WeldStatusEntry>) -> Entry {
-    let s = &record.settings;
-    let deposited = s.spans.as_ref().map(|spans| f64::from(spans.count) * spans.length_mm);
-    let side = |side| Side { side, size: s.size.clone(), spans: s.spans.clone(), deposited_length_mm: deposited };
-    let sides = match (s.both_sides, s.side.as_str()) {
-        (true, _) => vec![side("arrow"), side("other")],
-        (false, "other") => vec![side("other")],
-        (false, _) => vec![side("arrow")],
+/// What the intermittent weld `w` lays on its arrow side and on its other side of `world` (mm): the
+/// lengths its builder laid, so without the ones left out and what the joint's end or its From/To
+/// cuts off. None where that is not known: a weld that does not build, is suppressed or is bodies now
+/// (`converted`, [`Session::converted_welds`]) lays none.
+fn deposited(s: &Session, w: &WeldRecord, world: &Arc<ModelState>, converted: &BTreeSet<u64>) -> [Option<f64>; 2] {
+    if w.suppressed || converted.contains(&w.id) {
+        return [None; 2];
+    }
+    let told = s.weld_built_on(w.id, world).or_else(|| crate::weld_beads::told_on(&w.settings, world));
+    let Some(told) = told else { return [None; 2] };
+    let [arrow, other] = match w.settings.sides_apart() {
+        // Each side is a weld of its own, and the notices don't say which one a row is on: each is
+        // asked for its own.
+        Some((arrow, other)) => [arrow, other].map(|side| {
+            let [length, _] = laid(&side, &crate::weld_beads::told_on(&side, world)?);
+            length
+        }),
+        None => laid(&w.settings, &told),
     };
-    let passes = (!s.passes.is_empty()).then(|| s.passes.clone());
+    let other_built = !told.iter().any(|notice| matches!(notice, WeldNotice::OtherSideNotBuilt { .. }));
+    [arrow, other.filter(|_| other_built || !w.settings.both_sides)]
+}
+
+/// The lengths `told`, a builder's notices of the weld `s`, says it laid on each side (mm); a weld
+/// on one side has the same on both.
+fn laid(s: &WeldSettings, told: &[WeldNotice]) -> [Option<f64>; 2] {
+    // The other types lay no row, one that can't be laid is built whole, a part standing in it
+    // shortens it, and one along several sketch paths is told for the first only.
+    let paths = s.path.as_ref().map_or(1, |path| usize::from(!path.curves.is_empty()) + path.contours.len());
+    if !["fillet", "butt", "edge", "seam"].contains(&s.weld_type.as_str())
+        || told.contains(&WeldNotice::SpansNotShown)
+        || told.contains(&WeldNotice::LengthsCut)
+        || paths > 1
+    {
+        return [None; 2];
+    }
+    let (mut arrow, mut other) = (None, None);
+    let rows = told.iter().filter_map(|notice| match notice {
+        WeldNotice::Sections { sections, .. } => Some(sections),
+        _ => None,
+    });
+    for section in rows.flatten() {
+        let [from, to] = section.along;
+        let length = if section.skip { 0.0 } else { (to - from).abs() };
+        *(if section.other_side { &mut other } else { &mut arrow }).get_or_insert(0.0) += length;
+    }
+    // To a millionth of a millimetre, as the Weld panel writes lengths.
+    let round = |length: f64| (length * 1e6).round() / 1e6;
+    match (s.both_sides, s.weld_type.as_str()) {
+        (false, _) => [[arrow, other].into_iter().flatten().reduce(|a, b| a + b).map(round); 2],
+        // A fillet's two beads each have a row of their own; a groove's and an edge weld's share one.
+        (true, "fillet") => [arrow.map(round), other.map(round)],
+        (true, "butt" | "edge") => [arrow.map(round); 2],
+        // A seam lies between its sheets, once.
+        (true, _) => [arrow.map(round), None],
+    }
+}
+
+/// Weld `record`'s entry; `laid`: what its builder said when its beads were last laid
+/// (`Session::weld_notices`), which gives the passes a weld with no layout saved
+/// was laid in by itself; `lengths`: what it deposits on its arrow and its other side
+/// ([`deposited`]); `status`: where it stands, when asked for; `class`: the design's execution
+/// class (EN 1090-2), which every weld of it takes.
+fn entry(
+    record: &WeldRecord,
+    laid: Option<&[WeldNotice]>,
+    lengths: [Option<f64>; 2],
+    status: Option<&WeldStatusEntry>,
+    class: Option<String>,
+) -> Entry {
+    let s = &record.settings;
+    let [on_arrow, on_other] = lengths;
+    let side = |side, weld_type: &str, size: &BTreeMap<String, f64>, deposited_length_mm| Side {
+        side,
+        weld_type: weld_type.to_owned(),
+        size: size.clone(),
+        spans: s.spans.clone(),
+        deposited_length_mm,
+    };
+    let arrow = || side("arrow", &s.weld_type, &s.size, on_arrow);
+    let other = || match s.other_side.as_ref().filter(|_| s.both_sides) {
+        Some(own) => side("other", &own.weld_type, &own.size, on_other),
+        None => side("other", &s.weld_type, &s.size, on_other),
+    };
+    let sides = match (s.both_sides, s.side.as_str()) {
+        (true, _) => vec![arrow(), other()],
+        (false, "other") => vec![other()],
+        (false, _) => vec![arrow()],
+    };
+    let by_itself = || {
+        laid?.iter().find_map(|n| match n {
+            WeldNotice::PassLayout { layout } => Some(layout.clone()),
+            _ => None,
+        })
+    };
+    let passes = if s.passes.is_empty() { by_itself() } else { Some(s.passes.clone()) };
     Entry {
         id: record.id,
         number: record.number,
@@ -134,7 +229,7 @@ fn entry(record: &WeldRecord, status: Option<&WeldStatusEntry>) -> Entry {
         process: s.process.clone(),
         position: s.position.clone(),
         wps: s.wps.clone(),
-        execution_class: None,
+        execution_class: class,
         quality: s.quality.clone(),
         ndt: s.ndt.as_ref().map(|ndt| Ndt { methods: ndt.methods.clone(), note: ndt.note.clone() }),
         filler: s.filler.clone(),
@@ -148,6 +243,16 @@ fn entry(record: &WeldRecord, status: Option<&WeldStatusEntry>) -> Entry {
         status: status.map(|status| super::drawing_view::snake_name(status.status)),
         status_reason: status.and_then(|status| status.why.clone()),
     }
+}
+
+/// Whether a weld of `s` may be laid in passes without a layout saved: a fillet or a butt weld
+/// with a pass height, or a process whose single-pass limits the standard gives
+/// (`solidcraft_doc::weld_passes::pass_limits`).
+fn lays_passes_itself(s: &solidcraft_doc::weld::WeldSettings) -> bool {
+    let fillet = s.weld_type == "fillet";
+    s.passes.is_empty()
+        && (fillet || s.weld_type == "butt")
+        && (s.pass_height.is_some() || solidcraft_doc::weld_passes::pass_limits(s.process.as_deref(), s.position.as_deref(), fillet).is_some())
 }
 
 /// A number as the JSON writes it, so both files show the same text; empty for none.
@@ -173,6 +278,7 @@ fn csv(entries: &[Entry]) -> (String, usize) {
     header.extend(NDT_COLUMNS.iter().map(|method| format!("ndt_{}_percent", method.to_ascii_lowercase())));
     header.extend(["ndt_note", "filler", "tail_text", "status", "status_reason"].map(String::from));
     header.extend(LATER_SIZE_COLUMNS.iter().map(|key| format!("size_{key}_mm")));
+    header.push("side_weld_type".into());
     let mut out = header.iter().map(|name| quote(name)).collect::<Vec<_>>().join(",");
     out.push('\n');
     let mut rows = 0;
@@ -200,6 +306,7 @@ fn csv(entries: &[Entry]) -> (String, usize) {
             row.push(text(&weld.ndt.as_ref().and_then(|ndt| ndt.note.clone())));
             row.extend([&weld.filler, &weld.tail_text, &weld.status, &weld.status_reason].map(text));
             row.extend(LATER_SIZE_COLUMNS.iter().map(|key| number(side.size.get(*key))));
+            row.push(side.weld_type.clone());
             out.push_str(&row.iter().map(|field| quote(field)).collect::<Vec<_>>().join(","));
             out.push('\n');
             rows += 1;
@@ -266,11 +373,32 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         None
     };
     let status_of = |weld: &WeldRecord| statuses.as_ref().and_then(|all| all.iter().find(|status| status.id == weld.id));
-    let entries: Vec<Entry> = chosen
-        .into_iter()
-        .filter(|weld| request.statuses.as_ref().is_none_or(|wanted| status_of(weld).is_some_and(|status| wanted.contains(&status.status))))
-        .map(|weld| entry(weld, status_of(weld)))
-        .collect();
+    let converted = s.converted_welds();
+    let mut entries = Vec::new();
+    let mut world = None;
+    for w in chosen {
+        let status = status_of(w);
+        if request.statuses.as_ref().is_some_and(|wanted| !status.is_some_and(|status| wanted.contains(&status.status))) {
+            continue;
+        }
+        let mut laid = s.weld_notices(w.id).map(|n| n.to_vec());
+        // a weld just placed keeps its beads without their notices: one that may lay its passes
+        // by itself is built here to read them
+        if laid.is_none() && lays_passes_itself(&w.settings) {
+            if world.is_none() {
+                world = Some(s.world_state()?);
+            }
+            if let Some(state) = &world {
+                let parts: Vec<(&str, &solidcraft_doc::kernel::Body)> = state.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+                laid = solidcraft_doc::weld_build::build_weld(&w.settings, &parts).ok().map(|built| built.notices);
+            }
+        }
+        if w.settings.spans.is_some() && world.is_none() {
+            world = Some(s.world_state()?);
+        }
+        let lengths = world.as_ref().filter(|_| w.settings.spans.is_some()).map_or([None; 2], |state| deposited(s, w, state, &converted));
+        entries.push(entry(w, laid.as_deref(), lengths, status, s.doc.weld_execution_class.map(|c| c.name().to_owned())));
+    }
     let welds = entries.len();
     let (mut text, rows) = match format {
         WeldExportFormat::Csv => {

@@ -51,6 +51,13 @@ pub fn model_point(frame: &Placement, map: Option<&BreakMap>, paper: Vec2) -> Re
     map.map_or_else(|| Ok(Some(local / frame.factor)), |map| map.to_model(local))
 }
 
+/// Whether the straight line through unbroken paper points `a` and `b` is shown in its own
+/// direction on the broken view ([`BreakMap::keeps_direction`]).
+pub fn keeps_direction(frame: &Placement, map: &BreakMap, a: Vec2, b: Vec2) -> Result<bool> {
+    let by = frame.origin;
+    map.keeps_direction((a - by) / frame.factor, (b - by) / frame.factor)
+}
+
 /// Retained pieces of an unbroken straight paper segment, in displayed paper coordinates.
 pub fn line(frame: &Placement, map: &BreakMap, a: Vec2, b: Vec2) -> Result<Vec<[Vec2; 2]>> {
     if a == b {

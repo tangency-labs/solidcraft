@@ -15,12 +15,13 @@
 
 use solidcore::blend::fill_past_rim::Piece;
 use solidcore::blend::past_opening::{edges_through, join_run_on, plan, PastOpening, Support};
+use solidcore::blend::round_into_wall::{end_points, is_an_end};
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
 use solidcore::{EntityRef, Vec3};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
 
 use super::{
-    blend_expect, blend_impl_in, done, edge_point, Blend, BlendOptions, Corners, InTurn,
+    blend_expect, blend_impl_in, done, edge_point, Blend, BlendOptions, Corners, InTurn, SplitEnds,
     TURN_OVER_ANGLE,
 };
 use crate::measure::PointClass;
@@ -164,7 +165,8 @@ fn within(column: &Body, s: Support) -> Result<Option<Body>> {
 /// `order`), refused as overflowing its end on an opening's wall, built as the module says.
 /// `body` takes the result; the faces the round made, by index in its face list. `None`,
 /// `body` untouched, where the kernel plans no such end, a boolean gives nothing, the edges are
-/// not found again on the filled part, or the round there is refused.
+/// not found again on the filled part, one of them runs on past the openings there into an edge
+/// that was not picked, or the round there is refused.
 ///
 /// # Errors
 /// The round's cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`]
@@ -175,6 +177,7 @@ pub(super) fn round_past_opening(
     edges: &[usize],
     each: &[f64],
     options: BlendOptions,
+    split: SplitEnds,
 ) -> Result<Option<Vec<usize>>> {
     let Some(&radius) = each.first() else {
         return Ok(None);
@@ -211,9 +214,10 @@ pub(super) fn round_past_opening(
             }
         }
         let expect = blend_expect(k, b, options.contract)?.judged_by(options.judge);
-        Ok(Ok::<_, Error>(Some((plans, mids, expect))))
+        let ends = end_points(b, &picked)?;
+        Ok(Ok::<_, Error>(Some((plans, mids, ends, expect))))
     })??;
-    let Some((plans, mids, expect)) = planned else {
+    let Some((plans, mids, ends, expect)) = planned else {
         return Ok(None);
     };
     // the part filled within each column with its round's two faces' material, and the
@@ -291,6 +295,7 @@ pub(super) fn round_past_opening(
     let found = with_body("round_past_opening", &filled, |k, b| {
         let native = b.edge_list().to_vec();
         let mut at = Vec::new();
+        let mut on = Vec::new();
         for m in &mids {
             let through = edges_through(k, b, Vec3::new(m[0], m[1], m[2]), tolerance)?;
             if through.is_empty() {
@@ -300,15 +305,31 @@ pub(super) fn round_past_opening(
                 if let Some(i) = native.iter().position(|&n| n == e) {
                     if !at.contains(&i) {
                         at.push(i);
+                        on.push(e);
                     }
                 }
             }
         }
-        Ok(Ok(Some(at)))
+        Ok(Ok(Some((at, end_points(b, &on)?))))
     })??;
-    let Some(mapped) = found else {
+    let Some((mapped, run_to)) = found else {
         return Ok(None);
     };
+    // (#38092) an opening across an edge parts it in two, and the fill joins them again: a piece
+    // that was not picked stays sharp, so where a picked edge now runs on past the opening into
+    // one, the round is not built here
+    for q in run_to {
+        if is_an_end(q, &ends, tolerance) {
+            continue;
+        }
+        let mut within = false;
+        for col in &columns {
+            within = within || col.classify_point(a3(q))? != PointClass::Outside;
+        }
+        if !within {
+            return Ok(None);
+        }
+    }
     let chain = crate::blend::tangent_chain(&filled, None, &mapped, &[], TURN_OVER_ANGLE)?;
     let mut at = mapped.clone();
     for &i in &chain.members {
@@ -353,6 +374,7 @@ pub(super) fn round_past_opening(
         Corners::Filled,
         inner,
         InTurn::Yes,
+        split,
     ) {
         Ok(made) => made.made,
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),

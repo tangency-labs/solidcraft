@@ -1,0 +1,7 @@
+# Crates the owner let grow in xtask/app-geometry.txt, each to a ceiling (`cargo xtask app-geometry`).
+# <crate dir> <lines> <operations> owner <YYYY-MM-DD> #<PR> <why>. Tracked debt: delete a line once
+# its maths has moved to solidcore (#35626).
+crates/feature-weld 84 378 owner 2026-12-20 #35311 playground welds land; move to solidcore #35626
+crates/sketch 209 623 owner 2026-12-20 #35311 weld tangent chains; move to solidcore #35626
+crates/ui-egui 438 1108 owner 2026-12-20 #35311 weld panel and canvas drawing; move to solidcore #35626
+crates/weld-curved 27 95 owner 2026-12-20 #35311 curved bead builder; move to solidcore #35626

@@ -953,8 +953,11 @@ fn merge_knots(sur: &mut [Surface], d: Direction) -> Result<Vec<Vec<f64>>> {
 /// surface join as a rational one (weights `1.0` on the non-rational one). Any `dir`
 /// other than [`Direction::U`] joins in v.
 ///
-/// Errors: [`NurbsFailure::Input`] when the net sizes or degrees across `dir` differ;
-/// errors of the degree elevation; `InvalidInput` for invalid surfaces and for a
+/// Knots across `dir` that differ between the two are merged first ([`make_compatible`]
+/// across).
+///
+/// Errors: [`NurbsFailure::Input`] when the net sizes or degrees across `dir` still
+/// differ; errors of the degree elevation and of the knot merge; `InvalidInput` for invalid surfaces and for a
 /// surface whose control points mix rational and non-rational.
 pub fn join(sur1: &Surface, sur2: &Surface, dir: Direction, tol: f64) -> Result<Surface> {
     const OP: &str = "nurbs::srf_tool::p3::join";
@@ -976,6 +979,24 @@ pub fn join(sur1: &Surface, sur2: &Surface, dir: Direction, tol: f64) -> Result<
         (tr(sur1), tr(sur2))
     } else {
         (sur1.clone(), sur2.clone())
+    };
+
+    // Not upstream (SCX catalogue 134): the joined net takes its knots across the joint
+    // from `sur1`, so `sur2`'s must be the same. Upstream checked only the counts and
+    // degrees there, and a `sur2` with other knots across came out moved. Pieces over the
+    // same interval across whose knots there differ are made compatible across first
+    // (knots merged by insertion, which does not move either surface); pieces that agree
+    // are joined as they are, and pieces over other intervals across are refused below
+    // as before.
+    let (ka, kb) = (a.u_knots(), b.u_knots());
+    let same_span = ka.first() == kb.first() && ka.last() == kb.last();
+    let (a, b) = if ka == kb || !same_span {
+        (a, b)
+    } else {
+        let mut pair = [a, b];
+        make_compatible(&mut pair, Direction::U)?;
+        let [a, b] = pair;
+        (a, b)
     };
 
     // Check for errors, compute indexes, and raise degree if required.
@@ -1087,6 +1108,50 @@ mod tests {
         let u = vec![0.0, 0.0, 0.0, 0.0, 0.4, 1.0, 1.0, 1.0, 1.0];
         let v = vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0];
         Surface::new(net, 3, 2, u, v).unwrap()
+    }
+
+    /// SCX catalogue 134: two pieces of one surface that meet along a joint, each with a
+    /// knot across inserted that the other lacks (the first at u 0.5, the second at u 0.2).
+    /// Knot insertion does not move a surface, so the pieces still meet exactly and their
+    /// join is the surface they were cut from. Before, the join took the first piece's
+    /// knots across for both (same counts, other values), and the second half came out
+    /// moved. Joined in u (the transposed pieces) the same holds.
+    #[test]
+    fn a_join_keeps_both_pieces_when_their_knots_across_differ() {
+        let s = sample();
+        for dir in [Direction::V, Direction::U] {
+            let (across, t) = if dir == Direction::V {
+                (Direction::U, 0.3)
+            } else {
+                (Direction::V, 0.4)
+            };
+            let (a, b) = super::super::p1::split(&s, t, dir).unwrap();
+            let a = insert_knots(&a, &[0.5], across).unwrap();
+            let b = insert_knots(&b, &[0.2], across).unwrap();
+            let joined = join(&a, &b, dir, 1e-9).unwrap();
+            let d = max_dist(&s, &joined);
+            assert!(
+                d < 1e-9,
+                "{dir:?}: the joined surface is {d} off the surface cut"
+            );
+        }
+    }
+
+    /// `BSplineSurface::join_surface` (the fillet's piece joins and the seam heal's
+    /// re-seam) makes its two pieces compatible across before it calls `join`. After that
+    /// their knots across are equal bit for bit, also where two knots lay within the
+    /// knot-merge tolerance of each other, so `join` takes its old path for them and
+    /// their results do not move.
+    #[test]
+    fn pieces_made_compatible_across_have_equal_knots_there() {
+        let s = sample();
+        let (a, b) = super::super::p1::split(&s, 0.3, Direction::V).unwrap();
+        let a = insert_knots(&a, &[0.5, 0.7], Direction::U).unwrap();
+        let b = insert_knots(&b, &[0.2, 0.7 + 1e-12], Direction::U).unwrap();
+        let mut pair = [a, b];
+        make_compatible(&mut pair, Direction::U).unwrap();
+        assert_eq!(pair[0].u_knots(), pair[1].u_knots());
+        assert_eq!(pair[0].p(), pair[1].p());
     }
 
     fn max_dist(a: &Surface, b: &Surface) -> f64 {

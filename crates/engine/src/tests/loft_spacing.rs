@@ -191,3 +191,27 @@ fn a_small_end_section_moved_off_centre_never_builds_a_body_past_its_sections() 
         assert!(rel(got, want) < 1e-2, "centre {first_centre}: {got} vs {want}");
     }
 }
+
+/// `loft-circles-leave-angle-refused-0.69.0.sc`, saved by SolidCraft 0.69.0: a 40 x 40 x 5 block
+/// from z = 10, and a loft from a circle of radius 5 (z = 0) to one of radius R (z = 10) joined
+/// to it, leaving the first at 60 degrees. R was changed from 6 to 10 mm, where 0.69.0 refused
+/// the loft: between the quarters' ends its turn was 1.41 times too large, and turned the wall
+/// into the circle's plane.
+///
+/// Turned alike all round, the wall is the surface of revolution of the cubic Hermite from
+/// (r, z) = (5, 0) with the derivative (5 cos 60 + 10 sin 60, 10 cos 60 - 5 sin 60) to (10, 10)
+/// with (5, 10). Its volume is `pi ∫ r² z' dt`, of degree 8 in `t`: 2249.316941337 by Simpson's
+/// rule on 4000 steps, beside the block's 8000.
+#[test]
+fn a_loft_angle_0_69_0_refused_between_circles_builds_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-circles-leave-angle-refused-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!((volume(&mut s) - 8000.0).abs() < 1e-6, "shown as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut s) - 8000.0).abs() < 1e-6, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!((volume(&mut s) - (8000.0 + 2249.316941337)).abs() < 1e-3, "rebuilt: {}", volume(&mut s));
+}

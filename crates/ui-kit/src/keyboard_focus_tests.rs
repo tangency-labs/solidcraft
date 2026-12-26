@@ -275,3 +275,123 @@ fn file_cards_scroll_into_view_with_tab_and_shift_tab() {
         }
     }
 }
+
+/// A form box and a table cell that open and are handed the keyboard (a value opened for
+/// editing, a name asked for) select their text, so typing replaces it (T-7754); a caret the code
+/// placed itself stays, a box shown all along keeps its caret, and a click into the box still puts
+/// the caret where it lands.
+#[test]
+fn a_box_given_the_keyboard_selects_its_text_unless_its_caret_was_placed() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Given {
+        Plain,
+        Caret,
+        Kept,
+    }
+    fn draw(ctx: &egui::Context, text: &mut String, cell: bool, events: Vec<egui::Event>, give: Option<Given>) -> egui::Rect {
+        let id = egui::Id::unique("handed box");
+        let mut rect = egui::Rect::NOTHING;
+        raw_frame(ctx, egui::RawInput { events, ..Default::default() }, |ui| {
+            ui.set_width(280.0);
+            let response = if cell { cell_editor(ui, id, text, "", false) } else { crate::fields::buffered_field(ui, id, text, true) };
+            rect = response.rect;
+            if let Some(given) = give {
+                if given != Given::Plain {
+                    let mut state = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
+                    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(2))));
+                    state.store(ui.ctx(), id);
+                }
+                if given == Given::Kept {
+                    keep_caret(ui.ctx(), id);
+                }
+                response.request_focus();
+            }
+        });
+        rect
+    }
+    let quiet = |ctx: &egui::Context, text: &mut String, cell: bool| {
+        for _ in 0..3 {
+            draw(ctx, text, cell, Vec::new(), None);
+        }
+    };
+    for cell in [false, true] {
+        // Handed over with egui's own caret: the text is selected. With a caret placed in the
+        // middle, or one kept at the end, the caret stays.
+        for (given, start, typed_in, expected) in
+            [(Given::Plain, "12mm", "8", "8"), (Given::Caret, "12mm", "0", "120mm"), (Given::Kept, "12", "3", "123")]
+        {
+            let ctx = context();
+            install_keyboard_focus(&ctx);
+            let mut text = start.to_owned();
+            draw(&ctx, &mut text, cell, Vec::new(), None);
+            draw(&ctx, &mut text, cell, Vec::new(), Some(given));
+            quiet(&ctx, &mut text, cell);
+            draw(&ctx, &mut text, cell, typed(typed_in), None);
+            assert_eq!(text, expected, "cell {cell}: typing {typed_in:?} into {start:?}");
+        }
+        // A box that was there all along and gets the keyboard back keeps its caret.
+        let ctx = context();
+        install_keyboard_focus(&ctx);
+        let mut text = "12".to_owned();
+        for _ in 0..10 {
+            draw(&ctx, &mut text, cell, Vec::new(), None);
+        }
+        draw(&ctx, &mut text, cell, Vec::new(), Some(Given::Plain));
+        quiet(&ctx, &mut text, cell);
+        draw(&ctx, &mut text, cell, typed("3"), None);
+        assert_eq!(text, "123", "cell {cell}: a box shown all along keeps its caret");
+        // A click at the end puts the caret there.
+        let ctx = context();
+        install_keyboard_focus(&ctx);
+        let mut text = "12".to_owned();
+        let rect = draw(&ctx, &mut text, cell, Vec::new(), None);
+        let at = egui::pos2(rect.right() - 4.0, rect.center().y);
+        draw(&ctx, &mut text, cell, pointer(at, true), None);
+        draw(&ctx, &mut text, cell, pointer(at, false), None);
+        quiet(&ctx, &mut text, cell);
+        draw(&ctx, &mut text, cell, typed("0"), None);
+        assert_eq!(text, "120", "cell {cell}: a click keeps the caret where it lands");
+    }
+}
+
+/// A value box opened, closed with Escape before anything is typed, and opened again selects its
+/// text again: egui collapsing the old selection while the box was away is not a caret the code
+/// placed, so typing replaces the value ("8", not "12mm8").
+#[test]
+fn a_box_reopened_after_escape_selects_its_text_again() {
+    for cell in [false, true] {
+        let ctx = context();
+        install_keyboard_focus(&ctx);
+        let id = egui::Id::unique("reopened box");
+        let mut text = "12mm".to_owned();
+        let draw = |text: &mut String, events: Vec<egui::Event>, give: bool| {
+            raw_frame(&ctx, egui::RawInput { events, ..Default::default() }, |ui| {
+                ui.set_width(280.0);
+                let response = if cell { cell_editor(ui, id, text, "", false) } else { crate::fields::buffered_field(ui, id, text, true) };
+                if give {
+                    response.request_focus();
+                }
+            });
+        };
+        let closed = || {
+            for _ in 0..6 {
+                raw_frame(&ctx, egui::RawInput::default(), |_| {});
+            }
+        };
+        for round in 0..2 {
+            draw(&mut text, Vec::new(), false);
+            draw(&mut text, Vec::new(), true);
+            for _ in 0..3 {
+                draw(&mut text, Vec::new(), false);
+            }
+            if round == 0 {
+                // Escape without typing: the box closes with the value as it was.
+                draw(&mut text, key(egui::Key::Escape, false), false);
+                assert!(ctx.memory(|m| m.focused()) != Some(id), "cell {cell}: Escape lets the keyboard go");
+                closed();
+            }
+        }
+        draw(&mut text, typed("8"), false);
+        assert_eq!(text, "8", "cell {cell}: typing into the reopened box replaced the value");
+    }
+}

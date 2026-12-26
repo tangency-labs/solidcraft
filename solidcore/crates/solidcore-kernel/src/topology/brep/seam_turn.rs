@@ -14,6 +14,8 @@
 //! | [`join_across_seam`] | two faces a seam splits apart turned and joined into one    |
 //! | [`seam_split`], [`SeamSplit`] | an edge between two such faces, and the turned surface |
 //! | [`ruling_split`] | such an edge where neither face's own surface closes round the axis |
+//! | [`turn_seam_away`] | a cylinder's seam turned opposite a point          |
+//! | [`swept_ruling_split`] | such an edge at an end of both faces' own turns |
 //! | [`turned_by`] | a surface turned about its placement's axis                         |
 //! | [`edges_arc`], [`covering_arc`] | the arc of angles edges cover round an axis   |
 //! | [`edge_arcs`] | an edge's arcs, each under half a turn: its own, or its knot spans' |
@@ -587,6 +589,47 @@ pub fn ruling_split(
     }))
 }
 
+/// [`ruling_split`] of two faces as a reader of a file leaves a wall it was split in (#32012): at
+/// least one has less than the whole turn for a surface, and the edge lies at an end of both
+/// turns. `None` for any other edge, so for a split of two faces that each have the whole turn:
+/// a body built here has those, and [`seam_split`] says which of them are to be joined.
+///
+/// # Errors
+///
+/// As [`ruling_split`].
+pub fn swept_ruling_split(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<Option<SeamSplit>> {
+    let faces = edge::faces(b, e, None)?;
+    let (&[f, g], (Some(s), Some(z))) = (faces.as_slice(), edge::start_end_vertices(b, e)?) else {
+        return Ok(None);
+    };
+    let mut part = false;
+    for face in [f, g] {
+        let Some(SurfaceKind::Cone(cone)) = b.face(face)?.surface.as_ref().map(Surface::kind)
+        else {
+            return Ok(None);
+        };
+        let turn = cone.rev().anal_uv_domain.u_interval();
+        part |= turn.length() < 360.0;
+        let position = cone.rev().position();
+        for v in [s, z] {
+            let d = vertex::point(b, v)? - position.origin();
+            let within = vertex::tolerance(b, v)?.max(k.tolerances.zone_tol_3d);
+            let at_an_end = [turn.min(), turn.max()].into_iter().any(|end| {
+                let (sin, cos) = det::sin_cos(end.to_radians());
+                let ruling = position.x_axis() * cos + position.y_axis() * sin;
+                d.dot(ruling) > within && d.dot(position.z_axis().cross(ruling)).abs() <= within
+            });
+            if !at_an_end {
+                return Ok(None);
+            }
+        }
+    }
+    if !part {
+        return Ok(None);
+    }
+    ruling_split(k, b, e, &[])
+}
+
 /// Closed 360-degree cone or cylinder `surface` turned about its axis so its seam lies in the
 /// middle of the widest angular gap between all vertices of `faces` (and the old seam angle),
 /// placing the new seam maximally far from every existing vertex and corner when the faces or
@@ -875,6 +918,32 @@ pub fn turned_by(
     let mut placed = surface.clone();
     placed.transform(k, &Axis2Placement::from_to(position, &turned), None)?;
     Ok(placed)
+}
+
+/// Face `f` of `b`, on a cylinder, with its seam turned to the ruling opposite `from`
+/// ([`turn_seam`]), so that what is drawn round `from` does not cross it. Whether it was turned:
+/// not where the face lies on no cylinder or `from` is on the axis.
+///
+/// # Errors
+///
+/// Those of placing the surface and of [`turn_seam`].
+pub fn turn_seam_away(k: &mut Kernel, b: &mut Brep, f: FaceId, from: Point3) -> Result<bool> {
+    let Some(surface) = b.face(f)?.surface.clone() else {
+        return Ok(false);
+    };
+    let SurfaceKind::Cone(cone) = surface.kind() else {
+        return Ok(false);
+    };
+    if !cone.is_cylinder() {
+        return Ok(false);
+    }
+    let position = *cone.rev().position();
+    let Some(at) = angle_about(&position, from) else {
+        return Ok(false);
+    };
+    let turned = turned_by(k, &surface, &position, at + PI)?;
+    turn_seam(k, b, f, turned)?;
+    Ok(true)
 }
 
 /// The shortest arc (start, width) round `position`'s axis that holds the angles of the edges

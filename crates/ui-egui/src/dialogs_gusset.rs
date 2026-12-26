@@ -77,6 +77,7 @@ pub fn rows(app: &SolveApp, host: &mut impl ToolBody, g: &mut Gusset) -> bool {
             selected: &mut selected,
             labels: &[tr!(app, "ui.gusset.negative"), tr!(app, "ui.gusset.center"), tr!(app, "ui.gusset.positive")],
             icons: &["gusset_side_negative", "gusset_side_center", "gusset_side_positive"],
+            off: None,
         },
     )]);
     g.placement = match selected {

@@ -173,6 +173,74 @@ fn keyboard_paste_still_works_with_and_without_middle_button() {
     }
 }
 
+/// The macOS menu bar's Edit menu greys what would do nothing: the sketch's selection cuts and
+/// copies, Paste waits for a copy, nothing selected cuts nothing; a text field with the keyboard
+/// takes them for its own selection, and pastes clipboard text.
+#[test]
+fn the_edit_menu_offers_what_would_act() {
+    let (mut h, _) = rectangle();
+    let menu = super::edit_menu(&h.app, &h.ctx);
+    assert!(menu.cut && menu.copy && !menu.paste && !menu.paste_text && menu.select_all, "{menu:?}");
+    assert!(super::copy(&mut h.app));
+    assert!(super::edit_menu(&h.app, &h.ctx).paste, "a copy pastes");
+    h.app.run("select.clear", json!({})).unwrap();
+    let menu = super::edit_menu(&h.app, &h.ctx);
+    assert!(!menu.cut && !menu.copy && menu.paste, "{menu:?}");
+
+    let field = egui::Id::unique("edit menu field");
+    egui::text_edit::TextEditState::default().store(&h.ctx, field);
+    h.ctx.memory_mut(|m| m.request_focus(field));
+    let menu = super::edit_menu(&h.app, &h.ctx);
+    assert_eq!(menu, super::EditMenu { cut: false, copy: false, paste: false, paste_text: true, select_all: true }, "no text selected");
+    let mut state = egui::text_edit::TextEditState::default();
+    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(3))));
+    state.store(&h.ctx, field);
+    let menu = super::edit_menu(&h.app, &h.ctx);
+    assert!(menu.cut && menu.copy && menu.paste_text && !menu.paste, "{menu:?}");
+
+    // A button with the keyboard (reached with Tab) takes none of them.
+    h.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("edit menu button")));
+    assert_eq!(super::edit_menu(&h.app, &h.ctx), super::EditMenu::default());
+}
+
+/// An Edit menu item chosen with the mouse does what its key does, with no key press made up where
+/// there is another way: Cut, Copy and Paste are egui's requests for them, Undo and Select All run
+/// the design's own actions, and only a text field with the keyboard gets its Undo shortcut.
+#[test]
+fn an_edit_menu_item_does_what_its_key_does() {
+    use super::MenuEdit;
+    let (mut h, _) = rectangle();
+    let ctx = egui::Context::default();
+    let mut raw = egui::RawInput::default();
+    for edit in [MenuEdit::Cut, MenuEdit::Copy, MenuEdit::Paste] {
+        super::menu_edit(&mut h.app, &ctx, &mut raw, edit);
+    }
+    let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+    out.textures_delta.clear();
+    use egui::ViewportCommand::{RequestCopy, RequestCut, RequestPaste};
+    let mut requests = out.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.commands.clone()).unwrap_or_default();
+    requests.retain(|c| matches!(c, RequestCut | RequestCopy | RequestPaste));
+    assert_eq!(requests, vec![RequestCut, RequestCopy, RequestPaste]);
+
+    let done = h.app.session.undo.len();
+    super::menu_edit(&mut h.app, &ctx, &mut raw, MenuEdit::Undo);
+    assert_eq!(h.app.session.undo.len(), done - 1, "the design's undo runs");
+    super::menu_edit(&mut h.app, &ctx, &mut raw, MenuEdit::Redo);
+    assert_eq!(h.app.session.undo.len(), done, "and its redo");
+    h.app.run("select.clear", json!({})).unwrap();
+    super::menu_edit(&mut h.app, &ctx, &mut raw, MenuEdit::SelectAll);
+    assert!(!h.app.session.selection.is_empty(), "Select All selects");
+    assert!(raw.events.is_empty(), "no key press is made up: {:?}", raw.events);
+
+    let field = egui::Id::unique("menu edit field");
+    egui::text_edit::TextEditState::default().store(&ctx, field);
+    ctx.memory_mut(|m| m.request_focus(field));
+    super::menu_edit(&mut h.app, &ctx, &mut raw, MenuEdit::Undo);
+    assert_eq!(h.app.session.undo.len(), done, "the design is not undone");
+    let undo_key = |e: &egui::Event| matches!(e, egui::Event::Key { key: egui::Key::Z, modifiers, .. } if modifiers.command && !modifiers.shift);
+    assert!(raw.events.len() == 2 && raw.events.iter().all(undo_key), "the text field's own Undo: {:?}", raw.events);
+}
+
 #[test]
 fn ctrl_c_ctrl_v_pastes_the_sketch_selection_at_the_cursor_selected_in_one_undo_step() {
     let (mut h, rect) = rectangle();
@@ -925,6 +993,41 @@ fn components_copied_in_another_design_paste_as_independent_copies() {
     assert_eq!(app.session.doc.components.len(), 1, "the original stays as it was");
 }
 
+/// Paste New leaves behind a joint to a part that was not copied: the status line says so (the
+/// command's reply did, and the window dropped it).
+#[test]
+fn paste_new_says_which_joint_was_not_copied() {
+    let mut app = plain_app();
+    let a = app.run("component.create", json!({"name":"Part"})).unwrap()["occurrence"].as_u64().unwrap();
+    app.run("solid.box", json!({"length":2,"width":2,"height":2,"body_name":"Cube"})).unwrap();
+    app.run("component.activate", json!({"component": 0})).unwrap();
+    let b = app.run("component.create", json!({"name":"Base"})).unwrap()["occurrence"].as_u64().unwrap();
+    app.run("solid.box", json!({"length":2,"width":2,"height":2,"corner":[0,0,5],"body_name":"Plate"})).unwrap();
+    app.run("component.activate", json!({"component": 0})).unwrap();
+    app.run("joint.as_built", json!({"type":"rigid","a":b,"b":a,"name":"Bolted"})).unwrap();
+    select(&mut app, json!({"type": "occurrence", "path": [a]}));
+    assert!(super::copy(&mut app));
+    assert!(super::paste_as(&mut app, None, true));
+    assert_eq!(app.session.doc.assembly.joints.len(), 1, "the joint is not copied");
+    let status = app.status.as_ref().expect("a status").0.clone();
+    assert!(status.starts_with("Pasted a new copy of Part"), "{status}");
+    assert!(status.contains("Skipped joint `Bolted`"), "{status}");
+}
+
+/// Paste of copied features leaves a body transfer out: that is said too.
+#[test]
+fn paste_of_features_says_a_body_transfer_was_not_pasted() {
+    let mut app = plain_app();
+    app.run("solid.box", json!({"length":2,"width":2,"height":2,"name":"Base","body_name":"Cube"})).unwrap();
+    app.run("component.create", json!({"name":"Part", "activate": false})).unwrap();
+    app.run("component.move_bodies", json!({"bodies":["Cube"], "component":"Part"})).unwrap();
+    let transfer = app.session.doc.features.last().unwrap().name.clone();
+    app.run("timeline.copy", json!({"features": ["Base", transfer]})).unwrap();
+    app.run("timeline.paste", json!({"translate": [20, 0, 0]})).unwrap();
+    let status = app.status.as_ref().expect("a status").0.clone();
+    assert_eq!(status, format!("{transfer} is a body transfer and was not pasted"));
+}
+
 /// The status of a copied component names its paste keys the way the platform names them:
 /// Cmd on a Mac, Ctrl elsewhere (the shared chord label, not a literal Ctrl).
 #[test]
@@ -1392,4 +1495,22 @@ fn clipboard_shortcut_between_two_escapes_does_not_finish_sketch() {
     h.app.run("select.clear", json!({})).unwrap();
     press(&mut h, 16.1, esc);
     assert!(h.app.session.active_sketch.is_none(), "two consecutive Escapes after Ctrl+V must finish the sketch");
+}
+
+/// #37194: Copy with a face selected copies nothing, and its message names the tool that copies a
+/// face, which the Edit menu reaches too. With nothing selected it still asks for something to
+/// copy, and the menu's Copy stays grey.
+#[test]
+fn copying_a_face_points_to_offset_surface() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+    for (items, offered, message) in [
+        (json!([{"type": "face", "body": "Block", "point": [20, 15, 20]}]), true, tr!("clipboard.copy_face").to_string()),
+        (json!([]), false, tr!("clipboard.select_to_copy").to_string()),
+    ] {
+        h.app.run("select.set", json!({ "items": items })).unwrap();
+        assert_eq!(super::edit_menu(&h.app, &h.ctx).copy, offered, "{items}: the Edit menu");
+        assert!(!super::copy(&mut h.app), "{items}: nothing is copied");
+        assert!(h.app.status.as_ref().is_some_and(|s| s.0.contains(&message)), "{items}: {:?}", h.app.status);
+    }
 }

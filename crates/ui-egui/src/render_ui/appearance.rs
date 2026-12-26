@@ -129,6 +129,7 @@ pub(super) fn targets(app: &SolveApp, step: LookStep) -> Targets {
 
 fn decode_look(value: &Value) -> Option<Look> {
     Some(Look {
+        origin: None,
         name: value.get("name")?.as_str()?.into(),
         color: dialogs_appearance::parse_color(value.get("color")?)?,
         opacity: value.get("opacity")?.as_f64()?,
@@ -155,7 +156,8 @@ fn look_params(look: &Look) -> Value {
     json!({"name":look.name,"color":look.color,"opacity":look.opacity,"pbr":look.pbr})
 }
 pub(super) fn users(app: &SolveApp, look: &Look) -> usize {
-    assigned_looks(app).filter(|l| *l == look).count()
+    // The same rule `appearance.replace` matches by: a copy with a library receipt counts as its look.
+    assigned_looks(app).filter(|l| l.matches(look)).count()
 }
 fn assigned_looks(app: &SolveApp) -> impl Iterator<Item = &Look> {
     let appearances = &app.session.doc.appearances;
@@ -499,7 +501,7 @@ fn draw(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View, selected: &Targe
         return Ok(());
     }
     if let Some(to) = replacement.and_then(|id| id.parse::<usize>().ok()).and_then(|index| replacements.get(index)) {
-        let to = Look { name: to.name.clone(), color: to.color, opacity: to.opacity, pbr: to.pbr };
+        let to = Look { name: to.name.clone(), color: to.color, opacity: to.opacity, pbr: to.pbr, origin: None };
         let step = view.inspected.filter(|step| *step != LookStep::Material).unwrap_or(mode_step(view.mode));
         let replace_targets = targets(app, step);
         assign(app, &replace_targets, from, &to, view.all_users)?;

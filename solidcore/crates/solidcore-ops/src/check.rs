@@ -81,6 +81,17 @@ impl std::fmt::Display for CheckReport {
     }
 }
 
+/// An edge of a body that runs through the inside of one of its faces ([`Body::first_crossing`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Crossing {
+    /// The edge's index in the body's record.
+    pub edge: Option<usize>,
+    /// The face's index in the body's record.
+    pub face: Option<usize>,
+    /// A point where the edge passes through the face, in mm.
+    pub at: [f64; 3],
+}
+
 /// Why [`Body::check`] could not run.
 enum Refusal {
     /// A test the kernel has not ported (its [`SolidError::Unported`]).
@@ -154,6 +165,56 @@ impl Body {
             Ok(checked)
         })?;
         report(checked, &owners)
+    }
+
+    /// Whether a UV trim of the body reads as having a span of one point by its face's surface
+    /// at the middle of the trim
+    /// ([`solidcore::topology::brep::validation::has_trim_pole_at_middle`]), which the check's
+    /// own test no longer takes on its own.
+    ///
+    /// # Errors
+    /// Those of the session's call on the body.
+    pub fn has_trim_pole_at_middle(&self) -> Result<bool> {
+        read_body("trim poles", self, |k, b| {
+            solidcore::topology::brep::validation::has_trim_pole_at_middle(k, b)
+        })
+    }
+
+    /// The first edge of the body that runs through the inside of one of its faces
+    /// ([`solidcore::topology::brep::validation::crossing::first_crossing`]): two of its faces
+    /// cross. Not part of [`Body::check`], which runs after every feature: this costs a
+    /// curve/surface solve for each edge lying against a face it does not bound, so it is asked
+    /// for on its own (a check on request, a certified export). The edge and the face are given
+    /// as indices in the record `order` is the [`Order`] of (`None` for one it does not name).
+    ///
+    /// # Errors
+    /// Those of the session's call on the body.
+    pub fn first_crossing(&self, order: &Order) -> Result<Option<Crossing>> {
+        read_body("crossing faces", self, |k, b| {
+            let found = solidcore::topology::brep::validation::crossing::first_crossing(k, b)?;
+            Ok(found.map(|c| Crossing {
+                edge: order.edges.iter().position(|e| *e == c.edge),
+                face: order.faces.iter().position(|f| *f == c.face),
+                at: [c.at.x, c.at.y, c.at.z],
+            }))
+        })
+    }
+
+    /// Whether the body passes through itself at one of `count` planes between each two neighbours
+    /// of `planes`, each a point and a normal
+    /// ([`solidcore::topology::brep::validation::slices::crosses_between`]). It finds walls that
+    /// pass through each other where no edge does, which [`Body::first_crossing`] does not.
+    ///
+    /// # Errors
+    /// Those of the session's call on the body and of cutting it.
+    pub fn crosses_between(&self, planes: &[([f64; 3], [f64; 3])], count: u32) -> Result<bool> {
+        let planes: Vec<_> = planes
+            .iter()
+            .map(|(p, n)| ((*p).into(), (*n).into()))
+            .collect();
+        read_body("crossing slices", self, |k, b| {
+            solidcore::topology::brep::validation::slices::crosses_between(k, b, &planes, count)
+        })
     }
 
     /// [`Body::check_scoped`] of a body nobody else reads, which it takes: the check runs on the

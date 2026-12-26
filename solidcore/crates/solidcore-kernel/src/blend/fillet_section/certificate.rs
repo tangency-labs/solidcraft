@@ -201,6 +201,7 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 pub use crate::nurbs::curve_enclosure::{
     curve_derivs_over, curve_derivs_over_about, curve_derivs_over_centred, NurbsCurve,
 };
+use crate::surface::procedural_blend::chamfer::{HeldAngle, StationSize};
 use crate::surface::surface::Surface;
 
 const OP: &str = "blend::fillet_section::certificate";
@@ -432,9 +433,21 @@ pub enum GnLaw<'a> {
     /// The setbacks along faces 0 and 1 (equal, or two that differ: T-7073) measured at the
     /// wedge of the two current feet.
     EqualSetback([f64; 2]),
+    /// A distance along one face and the angle to it, measured at the wedge of the two current
+    /// feet.
+    HeldAngle(HeldAngle),
     /// A constant ball on supports of one height profile: the stations close on the
     /// profiles' parameters ([`super::shared_profile`]).
     SharedProfile(SharedProfile),
+}
+
+impl From<StationSize> for GnLaw<'_> {
+    fn from(size: StationSize) -> Self {
+        match size {
+            StationSize::Setbacks(d) => Self::EqualSetback(d),
+            StationSize::Angle(held) => Self::HeldAngle(held),
+        }
+    }
 }
 
 impl<'a> GnLaw<'a> {
@@ -456,6 +469,7 @@ impl<'a> GnLaw<'a> {
         match *self {
             Self::Curve { .. } => None,
             Self::EqualSetback(setbacks) => Some(StationRule::EqualSetback(setbacks)),
+            Self::HeldAngle(held) => Some(StationRule::HeldAngle(held)),
             Self::SharedProfile(shared) => Some(StationRule::SharedProfile(shared)),
         }
     }
@@ -2630,26 +2644,52 @@ fn vat(v: &VSer<Ivl>, q: usize, i: usize, k: usize) -> Ivl {
     v.a.get(q).map_or(IZ, |c| c.at(i, k))
 }
 
-/// `sm_GnRowTermsOver`: the row terms over one piece, folded into `rt` (largest X, Y, R;
-/// least W); `false` where w's enclosure or a term is not proved. `f`, `centre`: the
-/// feet's and V's series over the piece (to order `K = 4 + SM_GN_TAYLOR` in s); `fm`,
-/// `cm`: at its middle (to K - 1); `d`: s less the middle over the piece.
-#[allow(clippy::too_many_arguments)]
-pub fn gn_row_terms_over(
-    k: &Kernel,
-    vary: &mut GnVarying,
+/// The equal area thumbweight over a piece: an interval that holds, for every s of the
+/// piece, the root w of `I(w) = Tg(s)` (`tg0`, the target's enclosure over the piece), by
+/// interval Newton about the float root `guess` on intervals of w widened from it; `None`
+/// where no step proves it (from `sm_GnRowTermsOver`, shared with the volume enclosure,
+/// #13644).
+pub(crate) fn gn_w_root(k: &Kernel, cells: &mut GnAreaCells, guess: f64, tg0: Ivl) -> Option<Ivl> {
+    let phi = cells.at(k, guess) - tg0;
+    let mut rho = 1.0e-12 * (1.0 + guess.abs());
+    for _ in 0..40 {
+        let w = Ivl::new(guess - rho, guess + rho);
+        if w.hi >= 1.0 {
+            return None;
+        }
+        // `held`: the interval (holding w, so the guess) over which `d1` holds I'; off the
+        // cells' grid the wider one the sum is kept by (#13383), where the root's
+        // interval Newton test is taken: `nn` inside it holds the root for every s
+        let (series, held) = cells.over_held(k, w);
+        let d1 = series.at(1);
+        if d1.hi < 0.0 {
+            let nn = Ivl::from(guess) - phi / d1;
+            if nn.lo > held.lo && nn.hi < held.hi {
+                return Some(nn);
+            }
+        }
+        rho *= 4.0;
+    }
+    None
+}
+
+/// `x = (F1 - V).(F2 - V) / (r1 r2)`, the cosine of the angle between the ball's radii to
+/// its contacts (offsets `r`), as a series in s over a piece, in its Taylor form at the
+/// piece's middle ([`centred`]) over `d`, s less the middle: its coefficients to order
+/// `K - 1` at the middle from the feet's and V's series there (`fm`, `cm`), its coefficient
+/// of order `K = 4 + SM_GN_TAYLOR` from theirs over the piece (`f`, `centre`). Taken about
+/// the middle, the feet and V keep the travel they share along the piece (from
+/// `sm_GnRowTermsOver`, shared with the volume enclosure, #13644).
+#[must_use]
+pub(crate) fn gn_wedge_cos_over(
     f: &[VSer<Ivl>; 2],
     centre: &VSer<Ivl>,
     fm: &[VSer<Ivl>; 2],
     cm: &VSer<Ivl>,
+    r: [f64; 2],
     d: Ivl,
-    guess: f64,
-    bar: &GnSectionFormT<Ivl>,
-    o: [f64; 3],
-    rt: &mut GnRowTerms,
-) -> bool {
+) -> Tay<Ivl> {
     const K: usize = 4 + TAYLOR;
-    let n = vary.n;
     let [f0, f1] = f;
     let [fm0, fm1] = fm;
     // x = (F1 - V).(F2 - V) / (r1 r2): at the middle to order K - 1, over the piece at
@@ -2673,43 +2713,40 @@ pub fn gn_row_terms_over(
             }
         }
     }
-    let [r1, r2] = vary.r;
+    let [r1, r2] = r;
     let inv_rr = Ivl::from(1.0) / (Ivl::from(r1) * Ivl::from(r2));
     for xi in &mut x_mid {
         *xi = *xi * inv_rr;
     }
     x_top = x_top * inv_rr;
-    let u = gn_half_angle(&centred(&x_mid, x_top, K, d));
+    centred(&x_mid, x_top, K, d)
+}
+
+/// `sm_GnRowTermsOver`: the row terms over one piece, folded into `rt` (largest X, Y, R;
+/// least W); `false` where w's enclosure or a term is not proved. `f`, `centre`: the
+/// feet's and V's series over the piece (to order `K = 4 + SM_GN_TAYLOR` in s); `fm`,
+/// `cm`: at its middle (to K - 1); `d`: s less the middle over the piece.
+#[allow(clippy::too_many_arguments)]
+pub fn gn_row_terms_over(
+    k: &Kernel,
+    vary: &mut GnVarying,
+    f: &[VSer<Ivl>; 2],
+    centre: &VSer<Ivl>,
+    fm: &[VSer<Ivl>; 2],
+    cm: &VSer<Ivl>,
+    d: Ivl,
+    guess: f64,
+    bar: &GnSectionFormT<Ivl>,
+    o: [f64; 3],
+    rt: &mut GnRowTerms,
+) -> bool {
+    const K: usize = 4 + TAYLOR;
+    let n = vary.n;
+    let u = gn_half_angle(&gn_wedge_cos_over(f, centre, fm, cm, vary.r, d));
     let tg = gn_target(&u);
-    let phi = vary.cells.at(k, guess) - tg.at(0);
-    let mut w0 = IZ;
-    let mut root = false;
-    let mut rho = 1.0e-12 * (1.0 + guess.abs());
-    let mut it = 0;
-    while it < 40 && !root {
-        let w = Ivl::new(guess - rho, guess + rho);
-        let below_one = w.hi < 1.0;
-        if !below_one {
-            break;
-        }
-        // `held`: the interval (holding w, so the guess) over which `d1` holds I'; off the
-        // cells' grid the wider one the sum is kept by (#13383), where the root's
-        // interval Newton test is taken: `nn` inside it holds the root for every s
-        let (series, held) = vary.cells.over_held(k, w);
-        let d1 = series.at(1);
-        if d1.hi < 0.0 {
-            let nn = Ivl::from(guess) - phi / d1;
-            if nn.lo > held.lo && nn.hi < held.hi {
-                w0 = nn;
-                root = true;
-            }
-        }
-        it += 1;
-        rho *= 4.0;
-    }
-    if !root {
+    let Some(w0) = gn_w_root(k, &mut vary.cells, guess, tg.at(0)) else {
         return false;
-    }
+    };
     let [w_lo, w_hi] = rt.w;
     rt.w = [cmin(w_lo, w0.lo), cmax(w_hi, w0.hi)];
     let over_w0 = vary.cells.over(k, w0);
@@ -2780,6 +2817,25 @@ pub fn gn_row_terms_over(
 
 /// The arc's homogeneous rows `H[j][q]` and weights `W[j]` ([`arc_rows`]).
 pub type ArcRows<S, const N: usize = { TAY + 1 }> = ([[TayN<S, N>; 3]; 3], [TayN<S, N>; 3]);
+
+/// The displacement from the ball centre to the touch circle centre, along the ball's
+/// velocity. It is the projection of the first rail's radius onto the tangent.
+pub(super) fn touch_offset<S: TayScalar + GnScalar, const N: usize>(
+    radius: &[TayN<S, N>; 3],
+    tangent: &[TayN<S, N>; 3],
+) -> Option<[TayN<S, N>; 3]> {
+    let mut dd = TayN::<S, N>::zero();
+    let mut bd = TayN::<S, N>::zero();
+    for (&dq, &bq) in tangent.iter().zip(radius) {
+        dd = dd + dq * dq;
+        bd = bd + bq * dq;
+    }
+    if !dd.at(0).is_positive() {
+        return None;
+    }
+    let along = bd / dd;
+    Some(tangent.map(|dq| along * dq))
+}
 
 /// `sm_ArcRows` (cc08236): the ball's circle as rows: the rational quadratic arc from the
 /// rail `rho1` to `rho2` about the ball's centre `m`, its control points `rho1, P1, rho2`
@@ -2950,18 +3006,13 @@ fn arc_terms_of<S: OverPiece>(
 ) -> ArcTerms {
     let [rho0, rho1] = rho;
     if let Some(dm) = dm {
-        let mut dd = Tay::<S>::zero();
-        let mut bd = Tay::<S>::zero();
-        for ((&dq, &mq), &r0q) in dm.iter().zip(&mc).zip(rho0) {
-            dd = dd + dq * dq;
-            bd = bd + (r0q - mq) * dq;
-        }
-        if !dd.at(0).is_positive() {
+        let [a, b, c] = *rho0;
+        let [x, y, z] = mc;
+        let Some(offset) = touch_offset(&[a - x, b - y, c - z], dm) else {
             return ArcTerms::UNPROVED;
-        }
-        let kk = bd / dd;
-        for (mq, &dq) in mc.iter_mut().zip(dm) {
-            *mq = *mq + kk * dq;
+        };
+        for (mq, dq) in mc.iter_mut().zip(offset) {
+            *mq = *mq + dq;
         }
     }
     let Some((h, w)) = arc_rows(rho0, rho1, &mc, o) else {
@@ -3889,17 +3940,22 @@ fn floor_terms(e4: &Enclosure, h: f64, n: usize) -> ([[f64; MAX_E + 1]; 2], [f64
     (m4, uv)
 }
 
-/// Folds piece `p`'s floor terms into the level's (#14405): its terms as held where they
-/// are final (its feet's Taylor models taken, or none to take), else [`floor_terms`] from
-/// its middle's point enclosure.
-fn piece_floor(acc: &mut LevelAcc, p: &CertifiedPiece, l_jets: usize) {
-    let (m4, uv) = if let Some(inp) = p.inputs.as_deref() {
+/// Piece `p`'s floor terms (#14405): its terms as held where they are final (its feet's
+/// Taylor models taken, or none to take), else [`floor_terms`] from its middle's point
+/// enclosure.
+fn floor_of(p: &CertifiedPiece, l_jets: usize) -> ([[f64; MAX_E + 1]; 2], [f64; 2]) {
+    if let Some(inp) = p.inputs.as_deref() {
         let [s0, s1] = p.s;
         floor_terms(&inp.e4, s1 - s0, l_jets)
     } else {
         let (m4, uv, _, _, _, _) = p.tight.as_deref().map_or(&p.fourth, |t| &t.fourth);
         (*m4, *uv)
-    };
+    }
+}
+
+/// Folds piece `p`'s floor terms ([`floor_of`]) into the level's.
+fn piece_floor(acc: &mut LevelAcc, p: &CertifiedPiece, l_jets: usize) {
+    let (m4, uv) = floor_of(p, l_jets);
     for (af, pf) in acc.m4_floor.iter_mut().zip(&m4) {
         for (a, &v) in af.iter_mut().zip(pf).take(l_jets + 1) {
             *a = cmax(*a, v);
@@ -4613,6 +4669,223 @@ pub struct SpanReuse<'a> {
     /// whose pieces would only prove a bound over the target. A caller that takes a proved
     /// bound over the target as the span's bound leaves this off.
     pub over_is_halved: bool,
+    /// In: how many levels past [`SPAN_MAX_LEVEL`] may be tried. They stop where the span's
+    /// least values are over the target: no level certifies it. Not used with [`Self::finest`].
+    pub deeper: u32,
+    /// In: the finest level tried, whatever [`Self::deeper`] says; `None`: [`SPAN_MAX_LEVEL`] and
+    /// the levels `deeper` adds.
+    pub finest: Option<u32>,
+    /// Out: the pieces enclosed, those taken from an inherited level not counted: the
+    /// certificate's work, the same on every machine.
+    pub pieces: usize,
+    /// In: where this same span, to this same target ([`SpanReuse::to_target`]), ran out of
+    /// levels before ([`SpanReuse::ran_out`]). The levels go on from the one after
+    /// [`SPAN_MAX_LEVEL`]; the ones up to it would only give that bound again.
+    pub resume: Option<SpanRanOut>,
+    /// Out: the span's bound is over the target and nothing but the last level allowed stopped
+    /// it. `None` where it is certified, and where no finer level can certify it.
+    pub ran_out: Option<SpanRanOut>,
+    /// Out: how many levels two of their pieces ruled out ([`level_over_at`]): no other piece of
+    /// them was enclosed.
+    pub ruled_out: u32,
+}
+
+/// Where a span's levels ended with its bound over the target ([`SpanReuse::ran_out`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpanRanOut {
+    /// The least bound its levels proved, infinite where they proved none.
+    pub bound: f64,
+    /// The span's least values so far: no level's bound is under them.
+    pub least: f64,
+    /// The middle of the piece that kept the last level over the target, where one is known: the
+    /// levels that go on look there first ([`level_over_at`]).
+    pub worst: Option<f64>,
+}
+
+/// The first level [`gn_certify_span_reusing`] looks at where the level before it failed before
+/// it takes the level whole ([`level_over_at`]): of 16 pieces, the two looked at are an eighth.
+const LOOK_FIRST_FROM: u32 = 4;
+
+/// How far over the target, of it, a level's bound on two of its pieces has to be to rule the
+/// level out ([`level_over_at`]). The caller adds the target's own terms to a span's bound again,
+/// so a bound this close is left to the whole level.
+const LOOK_FIRST_ROOM: f64 = 1.0e-6;
+
+/// The piece `[ea.s, eb.s]` of a level with its enclosures `pe`: what [`absorb_piece`] folds in.
+fn certified_piece(
+    pe: PieceEnclosures,
+    (ea, eb): (&GnStation, &GnStation),
+    faces_n: [&Nurbs; 2],
+    ctx: &LevelCtx,
+    tm_faces: bool,
+) -> CertifiedPiece {
+    let (fourth, series) = match (&pe.e5, &pe.mid) {
+        (Some(e5), Some((mid, e4))) => fourth_of(e5, e4, eb.s - ea.s, ctx.l_jets, *mid),
+        _ => (UNPROVED_FOURTH, None),
+    };
+    let inputs = match pe.mid {
+        Some((mid, e4)) if tm_faces => Some(Box::new(PieceInputs {
+            at: span_at(faces_n, ea, eb),
+            mid,
+            e4,
+        })),
+        _ => None,
+    };
+    CertifiedPiece {
+        s: [ea.s, eb.s],
+        fourth,
+        series: if ctx.rows_vary {
+            series.map(Box::new)
+        } else {
+            None
+        },
+        tight: None,
+        inputs,
+    }
+}
+
+/// The middle of the piece that keeps a level over its target. Where the level's floor is over
+/// it ([`piece_floor`]), that is the piece with the largest floor: the pieces before it may be
+/// pending still, but nothing they take is what stops the level, and the interval terms of a
+/// piece not tightened say more of its enclosure's width than of its derivatives. Else it is the
+/// piece that is not proved, or, where all are, the one with the largest bound of its own
+/// ([`jets_uv_bound`], and the arc's rows as [`close_level`] takes them). A guess of where the
+/// next level fails, which decides nothing but where it is looked at first ([`level_over_at`]).
+fn worst_middle(acc: &LevelAcc, pieces: &[CertifiedPiece], ctx: &LevelCtx) -> Option<f64> {
+    let k4 = ctx.h * ctx.h * ctx.h * ctx.h / 384.0;
+    let floor_over = jets_uv_bound(ctx, &acc.m4_floor, &acc.uv4_floor) > ctx.target;
+    let worst = if floor_over || acc.proved {
+        let mut most: Option<(f64, &CertifiedPiece)> = None;
+        for (p, held) in pieces.iter().zip(&acc.pieces) {
+            let size = if floor_over {
+                let (m4, uv4) = floor_of(p, ctx.l_jets);
+                jets_uv_bound(ctx, &m4, &uv4)
+            } else {
+                let (m4, uv4, ..) = p.tight.as_deref().map_or(&p.fourth, |t| &t.fourth);
+                let mut size = jets_uv_bound(ctx, m4, uv4);
+                if let Some(arc) = &held.arc {
+                    for ((&x, &y), &w) in arc.x.iter().zip(&arc.y).zip(&arc.w_lo) {
+                        size = cmax(size, k4 * (x + y * arc.r) / (w - k4 * y));
+                    }
+                }
+                size
+            };
+            if most.is_none_or(|(m, _)| size > m) {
+                most = Some((size, p));
+            }
+        }
+        most.map(|(_, p)| p)
+    } else {
+        // the pieces are folded in until one is not proved
+        let pending = acc.pieces.iter().position(|held| held.pending);
+        pending
+            .and_then(|i| pieces.get(i))
+            .or_else(|| pieces.last())
+    };
+    worst.map(|p| 0.5 * (p.s[0] + p.s[1]))
+}
+
+/// What [`level_over_at`] says of a level from two of its pieces.
+enum Look {
+    /// Nothing: the level is taken whole.
+    Open,
+    /// It does not certify the span. With a guess of where the next one fails.
+    Over(f64),
+    /// No level certifies the span.
+    Never,
+}
+
+/// Whether level `level` of a span is over its target already on the two pieces about `at`, where
+/// the level before it failed (not the fork's, solidcraft#38239).
+///
+/// A level's bound is taken from its pieces' largest terms (and least weights), and it is proved
+/// only where every piece is, so its bound on two of them is never over its bound on all, and two
+/// of which one is not proved leave it unproved. The two are enclosed as the whole level encloses
+/// them and closed as it is ([`close_level`]), so a level ruled out here is one the whole of it
+/// would not have certified either, without its other `2^level - 2` pieces. Where an evaluation
+/// fails, the whole level says what comes of it.
+///
+/// # Errors
+///
+/// A cancel.
+#[allow(clippy::too_many_arguments)]
+fn level_over_at(
+    k: &Kernel,
+    faces_n: [&Nurbs; 2],
+    leader_n: &NurbsCurve,
+    faces: [&Surface; 2],
+    center: &BSplineCurve,
+    r: [f64; 2],
+    side: [f64; 2],
+    law: Option<&GnLaw<'_>>,
+    extra: usize,
+    end_at: &dyn Fn(f64) -> Result<Option<GnStation>>,
+    level: u32,
+    at: f64,
+    sc: &SpanCtx<'_, '_, '_>,
+    lb: &mut f64,
+) -> Result<Look> {
+    let ctx = sc.level;
+    let pieces = 1_usize << level;
+    let pairs = pieces / 2;
+    let along = (at - sc.a.s) / ctx.h * pairs as f64;
+    if along.is_nan() || along < 0.0 || pairs == 0 {
+        return Ok(Look::Open);
+    }
+    let first = 2 * (along as usize).min(pairs - 1);
+    let mut ends = Vec::new();
+    for i in first..=first + 2 {
+        k.check_cancelled(OP_CERTIFY_SPAN)?;
+        let end = if i == 0 {
+            Ok(Some(*sc.a))
+        } else if i == pieces {
+            Ok(Some(*sc.b))
+        } else {
+            end_at(i as f64 / pieces as f64)
+        };
+        match end {
+            Ok(Some(st)) => ends.push(st),
+            // the whole level needs this station too
+            Ok(None) => return Ok(Look::Over(at)),
+            Err(e) if e.is_cancelled() || e.is_out_of_fuel() => return Err(e),
+            Err(_) => return Ok(Look::Open),
+        }
+    }
+    let mut acc = LevelAcc::new(sc.bar.w.len());
+    let mut own = Vec::new();
+    for (ea, eb) in ends.iter().zip(ends.iter().skip(1)) {
+        if !acc.proved {
+            break;
+        }
+        k.check_cancelled(OP_CERTIFY_SPAN)?;
+        let always = sc.feet.on && gate(&acc, ctx, *lb) <= ctx.target;
+        let pe = match piece_enclosures(
+            k, faces_n, leader_n, faces, center, ea, eb, r, side, ctx.l_jets, law, extra, None,
+            always,
+        ) {
+            Ok(pe) => pe,
+            Err(e) if e.is_cancelled() || e.is_out_of_fuel() => return Err(e),
+            Err(_) => return Ok(Look::Open),
+        };
+        let mut piece = certified_piece(pe, (ea, eb), faces_n, ctx, sc.feet.on);
+        absorb_piece(k, &mut acc, &mut piece, true, sc, None, lb);
+        own.push(piece);
+    }
+    if acc.proved && acc.lazy.pending {
+        resolve_pending(k, &mut acc, &mut own, sc, None, *lb)?;
+    }
+    if acc.proved {
+        let (mut bound, mut last) = (f64::INFINITY, f64::INFINITY);
+        let (flow, _) = close_level(k, &mut acc, &mut own, sc, &mut bound, &mut last, None, *lb)?;
+        if bound <= ctx.target * (1.0 + LOOK_FIRST_ROOM) {
+            return Ok(Look::Open);
+        }
+        // its least values are over the target, as at the end of a whole level
+        if matches!(flow, Flow::Stop) {
+            return Ok(Look::Never);
+        }
+    }
+    Ok(Look::Over(worst_middle(&acc, &own, ctx).unwrap_or(at)))
 }
 
 /// [`gn_certify_span`] taking from and giving to its neighbours ([`SpanReuse`]), not the
@@ -4732,7 +5005,23 @@ pub fn gn_certify_span_reusing(
     // feet's Taylor models are taken only while it is at most the target (#14405)
     let mut lb = 0.0_f64;
     // a halved span's pieces over this half: its level one coarser than theirs
-    let mut start = reuse.start.min(SPAN_MAX_LEVEL);
+    let finest = match reuse.finest {
+        Some(f) => f.min(SPAN_MAX_LEVEL),
+        None => SPAN_MAX_LEVEL.saturating_add(reuse.deeper),
+    };
+    let mut start = reuse.start.min(finest).min(SPAN_MAX_LEVEL);
+    // to a target, a level is looked at first where the one before it failed
+    // ([`level_over_at`]); not where the thumbweight varies, whose range is met over every level
+    // proved, nor on a blend by its definition, whose faces keep what the levels solve
+    let look_first = reuse.to_target && vary.is_none() && defs.is_none();
+    let mut worst = reuse.resume.and_then(|at| at.worst);
+    reuse.ran_out = None;
+    reuse.ruled_out = 0;
+    if let Some(at) = reuse.resume {
+        bound_out = at.bound;
+        lb = at.least;
+        start = SPAN_MAX_LEVEL.saturating_add(1);
+    }
     let inherit = reuse.inherit;
     // (`SpanReuse::reads_start` makes the same test: the section build takes a span worked
     // out ahead from another start where this one does not read it)
@@ -4781,10 +5070,72 @@ pub fn gn_certify_span_reusing(
     if stop_over && lb > target {
         return Ok(bound_out);
     }
+    // the station a level's piece ends at, `t` of the way along the span: `None` where it is not
+    // solved
+    let end_at = |t: f64| -> Result<Option<GnStation>> {
+        let s = a.s + t * h;
+        let mut seed = [0.0_f64; 4];
+        for (c, sc) in seed.iter_mut().enumerate() {
+            let ac = a.x.get(c).map_or(f64::NAN, |x| x.at(0, 0));
+            let bc = b.x.get(c).map_or(f64::NAN, |x| x.at(0, 0));
+            *sc = (1.0 - t) * ac + t * bc;
+        }
+        let sm = center.evaluate_point(s)?;
+        let point = Trunc::new(0, 0)?;
+        let tol = 1.0e-9 * smax(1.0, sm.length());
+        let end_r = law_series(law, s, 0, false)?;
+        match gn_solve_station_with(
+            k,
+            faces,
+            center,
+            s,
+            seed,
+            r,
+            side,
+            point,
+            tol,
+            StationOptions {
+                law: end_r.as_ref(),
+                rule: law.and_then(GnLaw::rule),
+                ..StationOptions::default()
+            },
+        )
+        .0
+        {
+            Ok((st, _)) => Ok(Some(st)),
+            // a cancel (#2136) is not an unsolved piece: it ends the operation
+            Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => Err(e),
+            Err(_) => Ok(None),
+        }
+    };
+    // whether a finer level could still certify the span once the levels end
+    let mut open = true;
     // the last level whose end stations were all solved, and those stations
     let mut solved_ends: Option<(u32, Vec<GnStation>)> = None;
-    for level in start..=SPAN_MAX_LEVEL {
+    for level in start..=finest {
         k.check_cancelled(OP_CERTIFY_SPAN)?;
+        if level > SPAN_MAX_LEVEL && lb > target {
+            open = false;
+            break;
+        }
+        if let Some(at) = worst.filter(|_| look_first && level >= LOOK_FIRST_FROM) {
+            let look = level_over_at(
+                k, faces_n, leader_n, faces, center, r, side, law, extra, &end_at, level, at, &sc,
+                &mut lb,
+            )?;
+            match look {
+                Look::Open => {}
+                Look::Over(at) => {
+                    reuse.ruled_out += 1;
+                    worst = Some(at);
+                    continue;
+                }
+                Look::Never => {
+                    open = false;
+                    break;
+                }
+            }
+        }
         let pieces = 1_usize << level;
         let coarser = match &solved_ends {
             Some((l, e)) if l + 1 == level => Some(e),
@@ -4805,41 +5156,11 @@ pub fn gn_certify_span_reusing(
                 continue;
             }
             let t = i as f64 / pieces as f64;
-            let s = a.s + t * h;
-            let mut seed = [0.0_f64; 4];
-            for (c, sc) in seed.iter_mut().enumerate() {
-                let ac = a.x.get(c).map_or(f64::NAN, |x| x.at(0, 0));
-                let bc = b.x.get(c).map_or(f64::NAN, |x| x.at(0, 0));
-                *sc = (1.0 - t) * ac + t * bc;
-            }
-            let sm = gn_try!(center.evaluate_point(s), bound_out);
-            let point = Trunc::new(0, 0)?;
-            let tol = 1.0e-9 * smax(1.0, sm.length());
-            let end_r = gn_try!(law_series(law, s, 0, false), bound_out);
-            match gn_solve_station_with(
-                k,
-                faces,
-                center,
-                s,
-                seed,
-                r,
-                side,
-                point,
-                tol,
-                StationOptions {
-                    law: end_r.as_ref(),
-                    rule: law.and_then(GnLaw::rule),
-                    ..StationOptions::default()
-                },
-            )
-            .0
-            {
-                Ok((st, _)) => ends.push(st),
-                // a cancel (#2136) is not an unsolved piece: it ends the operation
-                Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
-                    return Err(e)
-                }
-                Err(_) => solved = false,
+            if let Some(st) = gn_try!(end_at(t), bound_out) {
+                ends.push(st);
+            } else {
+                solved = false;
+                worst = Some(a.s + t * h);
             }
             i += 1;
         }
@@ -4869,6 +5190,7 @@ pub fn gn_certify_span_reusing(
                 break;
             }
             k.check_cancelled(OP_CERTIFY_SPAN)?;
+            reuse.pieces += 1;
             // the piece's enclosures ([`gn_fourth_over_series`]'s); the middle's also where
             // the piece's is not proved, for its feet's Taylor models (#14405)
             let always = tm_faces && gate(&acc, &ctx, lb) <= target;
@@ -4897,29 +5219,7 @@ pub fn gn_certify_span_reusing(
                 ),
             };
             let pe = gn_try!(pe, bound_out);
-            let (fourth, series) = match (&pe.e5, &pe.mid) {
-                (Some(e5), Some((mid, e4))) => fourth_of(e5, e4, eb.s - ea.s, l_jets, *mid),
-                _ => (UNPROVED_FOURTH, None),
-            };
-            let inputs = match pe.mid {
-                Some((mid, e4)) if tm_faces => Some(Box::new(PieceInputs {
-                    at: span_at(faces_n, ea, eb),
-                    mid,
-                    e4,
-                })),
-                _ => None,
-            };
-            let mut piece = CertifiedPiece {
-                s: [ea.s, eb.s],
-                fourth,
-                series: if rows_vary {
-                    series.map(Box::new)
-                } else {
-                    None
-                },
-                tight: None,
-                inputs,
-            };
+            let mut piece = certified_piece(pe, (ea, eb), faces_n, &ctx, tm_faces);
             absorb_piece(
                 k,
                 &mut acc,
@@ -4938,6 +5238,9 @@ pub fn gn_certify_span_reusing(
             resolve_pending(k, &mut acc, &mut level_pieces, &sc, vary.as_deref_mut(), lb)?;
         }
         if !acc.proved {
+            if look_first {
+                worst = worst_middle(&acc, &level_pieces, &ctx);
+            }
             continue;
         }
         let mut own = CertifiedLevel {
@@ -4954,13 +5257,24 @@ pub fn gn_certify_span_reusing(
             vary.as_deref_mut(),
             lb,
         )?;
+        if look_first {
+            worst = worst_middle(&acc, &own.pieces, &ctx);
+        }
         if certified {
             reuse.first = reuse.first.or(Some(own.level));
             reuse.kept = Some(own);
         }
         if matches!(flow, Flow::Stop) {
+            open = false;
             break;
         }
+    }
+    if open && lb <= target {
+        reuse.ran_out = Some(SpanRanOut {
+            bound: bound_out,
+            least: lb,
+            worst,
+        });
     }
     Ok(bound_out)
 }
@@ -6808,6 +7122,174 @@ mod tests {
         assert!(over > target, "{over}");
         assert_eq!(over, f64::INFINITY);
         assert!(halved.kept.is_none() && halved.first.is_none());
+    }
+
+    /// solidcraft#38239: a span that ran out of levels goes on from the next one, and ends where
+    /// a run of all the levels from 0 ends, bit for bit, without the first ones again. The ball
+    /// of [`a_span_over_its_least_values_stops_at_its_first_piece`], to a target between the
+    /// span's least values and the bound its first levels reach. Every level's bound is over the
+    /// largest fourth derivative on the span and the least values are at its pieces' middles, so
+    /// there is such a target; halving finds one.
+    #[test]
+    fn a_span_out_of_levels_goes_on_from_the_next_one() {
+        let k = Kernel::default();
+        let (big_r, r) = (3.0, 1.0);
+        let (faces, nets, leader, side, feet) =
+            rolled_ball(&k, false, Vec3::ZERO, big_r, r, [10.0, 80.0]);
+        let [f0, f1] = &faces;
+        let [n0, n1] = &nets;
+        let ln = NurbsCurve::of(&leader).unwrap();
+        let rr = [r, r];
+        let station_at = |s: f64| {
+            let [fp, fc] = feet(s);
+            let (pu, pv) = nearest_uv(n0, fp);
+            let (u, v) = nearest_uv(n1, fc);
+            station(&k, [f0, f1], &leader, s, [pu, pv, u, v], rr, side)
+        };
+        let (a, b) = (station_at(0.25), station_at(0.75));
+        let certify = |target: f64, deeper: u32, resume: Option<SpanRanOut>| {
+            let mut reuse = SpanReuse {
+                to_target: true,
+                deeper,
+                resume,
+                ..SpanReuse::default()
+            };
+            let bound = gn_certify_span_reusing(
+                &k,
+                [n0, n1],
+                &ln,
+                [f0, f1],
+                &leader,
+                &a,
+                &b,
+                rr,
+                side,
+                1,
+                target,
+                None,
+                None,
+                None,
+                &mut reuse,
+            )
+            .unwrap();
+            (bound, reuse.ran_out, reuse.first)
+        };
+        let (mut under, mut over) = (0.0, certify(f64::MAX, 0, None).0);
+        assert!(over.is_finite());
+        let mut found = None;
+        for _ in 0..40 {
+            let target = 0.5 * (under + over);
+            let (bound, ran_out, _) = certify(target, 0, None);
+            if let Some(at) = ran_out {
+                assert!(bound > target && at.bound.to_bits() == bound.to_bits());
+                assert!(at.least <= target);
+                found = Some((target, at));
+                break;
+            }
+            if bound <= target {
+                over = target;
+            } else {
+                under = target;
+            }
+        }
+        let (target, at) = found.expect("a target the first levels do not settle");
+        let (whole, whole_out, _) = certify(target, 2, None);
+        let (rest, rest_out, first) = certify(target, 2, Some(at));
+        assert_eq!(rest.to_bits(), whole.to_bits(), "{rest} {whole}");
+        assert_eq!(rest_out.is_some(), whole_out.is_some());
+        assert!(first.is_none_or(|l| l > SPAN_MAX_LEVEL), "{first:?}");
+    }
+
+    /// solidcraft#38239: a level that does not certify a span is ruled out by two of its pieces,
+    /// where the level before it failed.
+    ///
+    /// The ball of [`a_span_over_its_least_values_stops_at_its_first_piece`], its feet alone
+    /// (n = 0). The plane's foot is the centre line's `(x, y)`, so its parameters' term is at
+    /// least `k4 (|x| + |y|)`, `k4 = h^4 / 384`. The arc is even about s = 0.5 (45
+    /// degrees) and the sum is largest there: call it `m`. (The cylinder's foot turns with the
+    /// centre line, both a quarter's or less of a circle whose middle is at 45 degrees, so its
+    /// parameter is linear in s and has no term.) A piece takes each parameter in its Taylor
+    /// form at the piece's middle, at least the fourth derivatives there and the fifth ones times
+    /// half its length, and x and y change opposite ways along the arc, so the two fifth ones do
+    /// not cancel. With `L_xy = 4 e^(i 45) (2 / (1 - i a (2 s - 1)) - 1)`, `a = tan 17.5`, that
+    /// is worked out in closed form.
+    ///
+    /// Over `[0.5, 0.75]` the first piece of a level is its worst: 1.0243 m, 1.0122 m and
+    /// 1.0061 m at the levels 4, 5 and 6. To a target of 1.002 m no level up to
+    /// [`SPAN_MAX_LEVEL`] certifies the span, and that piece says so each time: the three are
+    /// ruled out without their other 14, 30 and 62 pieces, and the finest level taken whole is
+    /// one of the first four. The least values are at most m, so the span is left to deeper
+    /// levels, which go on as a run of all of them does.
+    ///
+    /// Over `[0.25, 0.75]` the first pieces of a level are under a target of 1.005 m (0.81 m and
+    /// 0.94 m at the level 3) and the ones that keep it over lie further on (1.040 m and 1.092 m,
+    /// the third and the fourth). The level 4 is looked at there, not at its start, where it
+    /// would be taken whole: the halves of those pieces have 1.011 m and 1.048 m.
+    #[test]
+    fn a_level_over_the_target_is_ruled_out_by_two_of_its_pieces() {
+        let k = Kernel::default();
+        let (big_r, r) = (3.0, 1.0);
+        let (faces, nets, leader, side, feet) =
+            rolled_ball(&k, false, Vec3::ZERO, big_r, r, [10.0, 80.0]);
+        let [f0, f1] = &faces;
+        let [n0, n1] = &nets;
+        let ln = NurbsCurve::of(&leader).unwrap();
+        let rr = [r, r];
+        let station_at = |s: f64| {
+            let [fp, fc] = feet(s);
+            let (pu, pv) = nearest_uv(n0, fp);
+            let (u, v) = nearest_uv(n1, fc);
+            station(&k, [f0, f1], &leader, s, [pu, pv, u, v], rr, side)
+        };
+        let d4 = leader.evaluate(0.5, 4, true, false).unwrap()[4];
+        let certify = |[sa, sb]: [f64; 2], over: f64, deeper: u32, resume: Option<SpanRanOut>| {
+            let (a, b) = (station_at(sa), station_at(sb));
+            let h = sb - sa;
+            let target = over * h * h * h * h / 384.0 * (d4.x.abs() + d4.y.abs());
+            let mut reuse = SpanReuse {
+                to_target: true,
+                deeper,
+                resume,
+                ..SpanReuse::default()
+            };
+            let bound = gn_certify_span_reusing(
+                &k,
+                [n0, n1],
+                &ln,
+                [f0, f1],
+                &leader,
+                &a,
+                &b,
+                rr,
+                side,
+                0,
+                target,
+                None,
+                None,
+                None,
+                &mut reuse,
+            )
+            .unwrap();
+            if deeper == 0 {
+                assert!(bound > target, "{bound} {target}");
+            }
+            let taken = reuse.kept.map(|l| l.level);
+            (bound, reuse.ran_out, reuse.ruled_out, taken)
+        };
+        let (span, over) = ([0.5, 0.75], 1.002);
+        let (_, ran_out, ruled_out, taken) = certify(span, over, 0, None);
+        assert_eq!(ruled_out, 3);
+        assert!(taken.is_none_or(|l| l < 4), "{taken:?}");
+        let at = ran_out.expect("the span is left to deeper levels");
+        assert!(at.worst.is_some_and(|s| (s - 0.5).abs() < 0.25 / 64.0));
+        let (whole, whole_out, whole_ruled_out, _) = certify(span, over, 2, None);
+        let (rest, rest_out, rest_ruled_out, _) = certify(span, over, 2, Some(at));
+        assert_eq!(rest.to_bits(), whole.to_bits(), "{rest} {whole}");
+        assert_eq!(rest_out.is_some(), whole_out.is_some());
+        assert_eq!(whole_ruled_out, 3 + rest_ruled_out);
+        // the worst pieces past the level's first ones
+        let (_, _, ruled_out, _) = certify([0.25, 0.75], 1.005, 0, None);
+        assert!(ruled_out >= 1, "the level 4 is taken whole");
     }
 
     /// A cone of `bot` radius at z = 0 to `top` at z = `height` about the z axis, a whole

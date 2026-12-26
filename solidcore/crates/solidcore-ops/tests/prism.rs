@@ -15,6 +15,7 @@ use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_3, FRAC_PI_4, PI, TAU};
 
 use solidcore::math::det;
 use solidcore_ops::prism::bridge_walls;
+use solidcore_ops::prism::section_measure;
 use solidcore_ops::prism::{
     extrude_planar_regions, fill_channel, fitted_loop, loop_crosses_itself, loop_distance,
     loop_holds, planar_faces_on, planar_regions_boolean, plane_section_regions, prism_equivalent,
@@ -3097,6 +3098,7 @@ fn a_channel_is_filled_in_the_records_types_and_a_refusal_comes_back_with_its_fi
         face,
         second_face: None,
         depth: None,
+        run_out: None,
     };
     let filled = fill_channel(&left, &right, None, &options(Contour::Flat))
         .unwrap()
@@ -3167,6 +3169,7 @@ fn bridged_walls_come_back_in_the_record_types_and_fill() {
         face: Contour::Flat,
         second_face: None,
         depth: None,
+        run_out: None,
     };
     let filled = fill_channel(&b.left, &b.right, None, &options)
         .unwrap()
@@ -3820,6 +3823,68 @@ fn a_plane_holding_a_face_of_the_body_sections_it_in_that_face() {
         .is_empty());
 }
 
+/// #34014: the section of a 60 x 40 x 25 block with a radius 8 hole along Z at (20, 15), by
+/// z = 10, is 2400 - 64π in area and 200 + 16π round, with one hole; its centroid is the block's
+/// less the hole's moment, ((2400·30 - 64π·20) / A, (2400·20 - 64π·15) / A, 10).
+#[test]
+fn a_section_of_a_drilled_block_is_measured_exactly() {
+    all_fixes();
+    let block = make_box([0.0; 3], [60.0, 40.0, 25.0]).unwrap();
+    let drill = make_cylinder([20.0, 15.0, -5.0], 8.0, 40.0).unwrap();
+    let body = solidcore_ops::boolean::boolean(block, drill, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let at = |z: f64| Plane {
+        origin: Vec3::new(0.0, 0.0, z),
+        ..Plane::XY
+    };
+    let cut = section_measure(&body, &at(10.0), 1e-6).unwrap();
+    assert_eq!((cut.len(), cut[0].holes), (1, 1));
+    let hole = 64.0 * PI;
+    let area = 2400.0 - hole;
+    assert!((cut[0].area - area).abs() < 1e-9 && cut[0].area_bound < 1e-9);
+    assert!((cut[0].perimeter - (200.0 + 16.0 * PI)).abs() < 1e-9 && cut[0].perimeter_bound < 1e-9);
+    let c = cut[0].centroid;
+    let (x, y) = (
+        (2400.0 * 30.0 - hole * 20.0) / area,
+        (2400.0 * 20.0 - hole * 15.0) / area,
+    );
+    assert!(cut[0].centroid_bound < 1e-6);
+    assert!((c.x - x).hypot(c.y - y) <= cut[0].centroid_bound + 1e-12);
+    assert_eq!(c.z, 10.0);
+    assert!(section_measure(&body, &at(30.0), 1e-6).unwrap().is_empty());
+    assert!(matches!(
+        section_measure(&body, &at(10.0), 0.0),
+        Err(Error::Argument)
+    ));
+}
+
+/// The cylinder of radius 5 about Z cut by the plane through (0, 0, 20) at 45 degrees is the
+/// ellipse of semi-axes 5√2 and 5: area 25√2 π, perimeter 4 · 5√2 · E(1/2) with the complete
+/// elliptic integral E(m = 1/2) = 1.350643881047675 (Abramowitz & Stegun, table 17.1), centroid
+/// on the axis.
+#[test]
+fn a_slanted_section_of_a_cylinder_is_measured_as_its_ellipse() {
+    all_fixes();
+    let body = make_cylinder([0.0; 3], 5.0, 40.0).unwrap();
+    let plane = Plane {
+        origin: Vec3::new(0.0, 0.0, 20.0),
+        x: Vec3::new(FRAC_1_SQRT_2, 0.0, FRAC_1_SQRT_2),
+        y: Vec3::new(0.0, 1.0, 0.0),
+    };
+    let cut = section_measure(&body, &plane, 1e-6).unwrap();
+    assert_eq!((cut.len(), cut[0].holes), (1, 0));
+    let root2 = 2.0_f64.sqrt();
+    assert!((cut[0].area - 25.0 * root2 * PI).abs() < 1e-6, "{cut:?}");
+    let round = 20.0 * root2 * 1.350_643_881_047_675;
+    assert!((cut[0].perimeter - round).abs() < 1e-6, "{cut:?}");
+    let c = cut[0].centroid;
+    assert!(
+        c.x.abs() < 1e-6 && c.y.abs() < 1e-6 && (c.z - 20.0).abs() < 1e-6,
+        "{c:?}"
+    );
+}
+
 /// #25109: a section curve given twice is kept once. The 10 mm cube with its vertical edge at
 /// x = 0, y = 0 rounded to radius 2 has the round's axis at (2, 2); the round meets the face
 /// y = 0 along the line x = 2, y = 0 (its tangent seam). On the plane x = 2 the round's circle
@@ -3944,6 +4009,171 @@ fn loop_distance_is_the_gap_between_loops_and_zero_where_they_touch() {
     assert_eq!(loop_distance(&square(0.0), &square(3.0), f64::NAN), None);
 }
 
+#[test]
+fn round_planar_offsets_match_parallel_body_area_and_erosion() {
+    use solidcore_ops::prism::offset_planar_regions;
+    all_fixes();
+    let source = rectangle(v(0.0, 0.0), v(1.0, 2.0));
+    let grown = offset_planar_regions(std::slice::from_ref(&source), 0.1).unwrap();
+    // Steiner's formula: A + perimeter*r + pi*r^2 = 2 + 6*0.1 + pi*0.01.
+    let measured: f64 = grown.iter().map(area).sum();
+    assert!(
+        (measured - (2.0 + 0.6 + PI * 0.01)).abs() < 1e-8,
+        "{measured}"
+    );
+    let shrunk = offset_planar_regions(std::slice::from_ref(&source), -0.1).unwrap();
+    // Inward parallel edges leave the 0.8 by 1.8 rectangle.
+    assert!((shrunk.iter().map(area).sum::<f64>() - 1.44).abs() < 1e-8);
+    assert!(offset_planar_regions(std::slice::from_ref(&source), -0.6)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        offset_planar_regions(std::slice::from_ref(&source), 0.0).unwrap(),
+        vec![source]
+    );
+}
+
+#[test]
+fn round_planar_path_buffer_keeps_arc_area_and_round_ends() {
+    use solidcore_ops::prism::buffer_planar_path;
+    all_fixes();
+    let line = [Seg2::Line {
+        a: v(0.0, 0.0),
+        b: v(2.0, 0.0),
+    }];
+    let capsule = buffer_planar_path(&line, 0.1).unwrap();
+    // A 2 by 0.2 strip, with two half-discs of radius 0.1.
+    assert!((capsule.iter().map(area).sum::<f64>() - (0.4 + PI * 0.01)).abs() < 1e-8);
+    let arc = [Seg2::Arc {
+        center: v(0.0, 0.0),
+        radius: 2.0,
+        start: 0.0,
+        sweep: PI,
+    }];
+    let bent = buffer_planar_path(&arc, 0.1).unwrap();
+    // A semicircular band: pi*(2.1^2-1.9^2)/2, plus one complete end disc.
+    assert!((bent.iter().map(area).sum::<f64>() - (0.4 * PI + PI * 0.01)).abs() < 1e-8);
+    let circle = [Seg2::Arc {
+        center: v(0.0, 0.0),
+        radius: 2.0,
+        start: 0.0,
+        sweep: TAU,
+    }];
+    let ring = buffer_planar_path(&circle, 0.1).unwrap();
+    assert!((ring.iter().map(area).sum::<f64>() - 0.8 * PI).abs() < 1e-8);
+    assert!(buffer_planar_path(&line, f64::NAN).is_err());
+    assert!(buffer_planar_path(&line, -0.1).is_err());
+}
+
+#[test]
+fn inward_round_offset_normalizes_overlap_and_expands_holes() {
+    use solidcore_ops::prism::offset_planar_regions;
+    all_fixes();
+    let ring = Region2 {
+        outer: Loop2::circle(v(0.0, 0.0), 3.0),
+        holes: vec![Loop2 {
+            segs: vec![Seg2::Arc {
+                center: v(0.0, 0.0),
+                radius: 1.0,
+                start: 0.0,
+                sweep: -TAU,
+            }],
+        }],
+    };
+    let eroded = offset_planar_regions(&[ring], -0.2).unwrap();
+    // The outer radius becomes 2.8, and the hole radius becomes 1.2.
+    assert!(
+        (eroded.iter().map(area).sum::<f64>() - PI * (2.8_f64.powi(2) - 1.2_f64.powi(2))).abs()
+            < 1e-8
+    );
+    let joined = [
+        rectangle(v(0.0, 0.0), v(2.0, 2.0)),
+        rectangle(v(1.0, 0.0), v(3.0, 2.0)),
+    ];
+    let eroded = offset_planar_regions(&joined, -0.1).unwrap();
+    // Normalize the union first: it is one 3 by 2 rectangle, so erosion leaves 2.8 by 1.8.
+    assert!((eroded.iter().map(area).sum::<f64>() - 2.8 * 1.8).abs() < 1e-8);
+}
+
+#[test]
+fn display_circle_facets_preserve_the_requested_angular_count() {
+    all_fixes();
+    let circle = Loop2::circle(v(0.0, 0.0), 2.0);
+    let faceted = cad_geom::buffer::faceted_loop(&circle, 64).unwrap();
+    assert_eq!(faceted.segs.len(), 64);
+    // Area of the regular 64-gon inscribed in a radius-2 circle: n*r^2*sin(tau/n)/2.
+    let expected = 128.0 * (TAU / 64.0).sin();
+    assert!((loop_area(&faceted) - expected).abs() < 1e-9);
+    assert!(cad_geom::buffer::faceted_loop(&circle, 0).is_err());
+    assert!(cad_geom::buffer::faceted_loop(&circle, 4097).is_err());
+}
+
+#[test]
+fn rounded_rectangle_profiles_keep_exact_corner_and_stadium_areas() {
+    all_fixes();
+    let rounded = cad_geom::buffer::rounded_rectangle(2.0, 3.0, 0.4).unwrap();
+    // Remove four r*r corner squares, replace them with one radius-r circle.
+    assert!((loop_area(&rounded) - (6.0 - (4.0 - PI) * 0.16)).abs() < 1e-9);
+    let oval = cad_geom::buffer::rounded_rectangle(1.0, 2.0, 0.5).unwrap();
+    // The central 1 by 1 strip and two half-discs of radius 0.5.
+    assert!((loop_area(&oval) - (1.0 + PI * 0.25)).abs() < 1e-9);
+    let circle = cad_geom::buffer::rounded_rectangle(1.0, 1.0, 0.5).unwrap();
+    assert!((loop_area(&circle) - PI * 0.25).abs() < 1e-9);
+    assert_eq!(circle.segs.len(), 1);
+    assert!(cad_geom::buffer::rounded_rectangle(1.0, 2.0, 0.6).is_err());
+}
+
+#[test]
+fn grouped_planar_openings_union_only_the_overlapping_row() {
+    all_fixes();
+    let base = rectangle(v(0.0, 0.0), v(10.0, 10.0));
+    let openings = [
+        rectangle(v(1.0, 1.0), v(3.0, 3.0)),
+        rectangle(v(2.0, 1.0), v(4.0, 3.0)),
+        rectangle(v(3.0, 1.0), v(5.0, 3.0)),
+    ];
+    let (result, skipped) =
+        solidcore_ops::prism::subtract_planar_openings(&[base], &openings).unwrap();
+    assert_eq!(skipped, 0);
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].holes.len(), 1);
+    // Three overlapping 2 by 2 squares make one 4 by 2 opening.
+    assert!((area(&result[0]) - 92.0).abs() < 1e-8);
+}
+
+/// Running out of fuel stops the grouped openings. It is not a refused group, which would be
+/// left closed and counted in `skipped`.
+#[test]
+fn grouped_planar_openings_stop_when_fuel_runs_out() {
+    use solidcore_ops::fuel::{self, Fuel};
+    all_fixes();
+    let base = rectangle(v(0.0, 0.0), v(10.0, 10.0));
+    // The two overlap and reach past the board's left edge, so the group needs a union and a
+    // subtraction.
+    let openings = [
+        rectangle(v(-1.0, 1.0), v(3.0, 3.0)),
+        rectangle(v(2.0, 1.0), v(4.0, 3.0)),
+    ];
+    let cut =
+        || solidcore_ops::prism::subtract_planar_openings(std::slice::from_ref(&base), &openings);
+    let mut stopped = 0;
+    // Double each call's limit until the work fits: every shorter limit must stop.
+    for power in 0..40 {
+        match fuel::within(Fuel::Limit(1 << power), cut) {
+            Err(Error::OutOfFuel { .. }) => stopped += 1,
+            Ok((result, skipped)) => {
+                assert_eq!(skipped, 0, "a stopped group was counted as refused");
+                // The openings remove 4 by 2 from the 10 by 10 board.
+                assert!((result.iter().map(area).sum::<f64>() - 92.0).abs() < 1e-8);
+                assert!(stopped > 0, "the smallest limit never ran out");
+                return;
+            }
+            Err(other) => panic!("limit 2^{power}: {other:?}"),
+        }
+    }
+    panic!("the cut never fit its fuel");
+}
+
 /// tangency-labs/solidcore#3751: a planar union whose second operand contains a gently curving
 /// polyline (as a skewed sheet-metal bend zone's side does) runs `boolean_2d` cleanup before
 /// copying that face into the primary operand. When `Line::join_with` merges `(-2e-5, 3) -> (0, 2)`
@@ -4020,4 +4250,223 @@ fn a_planar_union_keeps_a_gently_curved_polylines_vertices_exact() {
         area(&out[0])
     );
     assert!((area(&out[1]) - 40.0).abs() < 1e-9, "got {}", area(&out[1]));
+}
+
+/// #31849: a sheet metal cut's outline is a curve through points of the hole's rim, up to 1e-4 mm
+/// off the exact rim between them. The region inside the exact arc less the region inside that
+/// curve is a few slivers. The stitch at the end of the planar boolean glues the two sides of the
+/// narrowest one, which left a face with no loops, and reading the result failed with
+/// "solidcore failed (status 1001)". Nothing is left of that sliver now, and what the cut takes
+/// and what it leaves add up to the region.
+#[test]
+fn a_sliver_narrower_than_the_tolerance_leaves_no_face_behind() {
+    // the rim from (60.19, -45.14) to (58.94, -44.5), and the curve through points of it
+    let rim = Seg2::Conic {
+        a: v(60.18776580827, -45.13689158161),
+        apex: v(59.732772694087, -44.5),
+        b: v(58.942038115749, -44.5),
+        w: 0.887526228418,
+    };
+    let through = [
+        [
+            (60.18776580827, -45.13689158161),
+            (60.145844388312, -45.078263261067),
+            (60.100236906532, -45.023184693883),
+            (60.050570307945, -44.971306387697),
+        ],
+        [
+            (60.050570307945, -44.971306387697),
+            (60.000903709359, -44.919428081512),
+            (59.947177993965, -44.870750036324),
+            (59.890512326722, -44.826320729216),
+        ],
+        [
+            (59.890512326722, -44.826320729216),
+            (59.833846659479, -44.781891422108),
+            (59.774241040388, -44.741710853078),
+            (59.712625268954, -44.70612951277),
+        ],
+        [
+            (59.712625268954, -44.70612951277),
+            (59.651009497521, -44.670548172461),
+            (59.587383573745, -44.639566060874),
+            (59.522837785445, -44.613333697237),
+        ],
+        [
+            (59.522837785445, -44.613333697237),
+            (59.458291997145, -44.5871013336),
+            (59.39282634432, -44.565618717913),
+            (59.32735384262, -44.548790623332),
+        ],
+        [
+            (59.32735384262, -44.548790623332),
+            (59.261881340919, -44.531962528751),
+            (59.196401990344, -44.519788955276),
+            (59.132056011367, -44.51171845654),
+        ],
+        [
+            (59.132056011367, -44.51171845654),
+            (59.06771003239, -44.503647957803),
+            (59.004497425012, -44.499680533804),
+            (58.94203811574, -44.5),
+        ],
+    ];
+    let (from, to) = (
+        v(60.18776580827, -45.13689158161),
+        v(58.942038115749, -44.5),
+    );
+    let closed = |segs: Vec<Seg2>, inner: Vec2| Region2 {
+        outer: Loop2 {
+            segs: segs
+                .into_iter()
+                .chain([
+                    Seg2::Line { a: to, b: inner },
+                    Seg2::Line { a: inner, b: from },
+                ])
+                .collect(),
+        },
+        holes: vec![],
+    };
+    let exact = closed(vec![rim], v(59.3, -45.5));
+    let curve = through.map(|[p0, p1, p2, p3]| Seg2::Cubic {
+        p0: v(p0.0, p0.1),
+        p1: v(p1.0, p1.1),
+        p2: v(p2.0, p2.1),
+        p3: v(p3.0, p3.1),
+    });
+    let outline = closed(curve.to_vec(), v(59.0, -46.5));
+    let of = |op| -> f64 {
+        planar_regions_boolean(
+            std::slice::from_ref(&exact),
+            std::slice::from_ref(&outline),
+            op,
+            1.187e-5,
+        )
+        .unwrap()
+        .iter()
+        .map(area)
+        .sum()
+    };
+    let (left, taken) = (of(BooleanOp::Subtract), of(BooleanOp::Intersect));
+    // the slivers: the curve is at most 2e-4 mm off the 1.4 mm rim
+    assert!((0.0..3e-4).contains(&left), "{left}");
+    // what the stitch glues is narrower than the tolerance along at most the rim's length
+    assert!(
+        (left + taken - area(&exact)).abs() < 1.5 * 1.187e-5,
+        "{left} + {taken}"
+    );
+}
+
+/// Two arcs that meet in a corner and, at the other, a step apart. The step can stay open, and the
+/// 2D boolean then loses the whole panel or keeps it whole: such a result is refused, never
+/// returned. The step of 5e-5 is cut right and must stay so. Each circle of radius 5 stands 4 off the chord, which is 6 long.
+#[test]
+fn a_planar_boolean_that_loses_a_face_is_refused() {
+    let panel = rectangle(v(0.0, 0.0), v(100.0, 40.0));
+    let whole = 4000.0;
+    let half = det::atan2(3.0, 4.0);
+    let lens = 25.0 * (2.0 * half - 0.96);
+    for d in [2e-7, 3e-6, 9e-6, 5e-5, 1e-3] {
+        let arc = |x: f64, start: f64| Seg2::Arc {
+            center: v(x, 20.0),
+            radius: 5.0,
+            start,
+            sweep: 2.0 * half,
+        };
+        let hole = Region2 {
+            outer: Loop2 {
+                segs: vec![
+                    arc(46.0, -half),
+                    Seg2::Line {
+                        a: v(50.0, 23.0),
+                        b: v(50.0 + d, 23.0),
+                    },
+                    arc(54.0 + d, PI - half),
+                    Seg2::Line {
+                        a: v(50.0 + d, 17.0),
+                        b: v(50.0, 17.0),
+                    },
+                ],
+            },
+            holes: vec![],
+        };
+        for (op, exact) in [
+            (BooleanOp::Subtract, whole - lens),
+            (BooleanOp::Intersect, lens),
+            (BooleanOp::Union, whole),
+        ] {
+            match planar_regions_boolean(
+                std::slice::from_ref(&panel),
+                std::slice::from_ref(&hole),
+                op,
+                1e-7,
+            ) {
+                Ok(made) => {
+                    let made = made.iter().map(area).sum::<f64>();
+                    assert!(
+                        (made - exact).abs() < 10.0 * d,
+                        "{op:?} step {d}: {made} vs {exact}"
+                    );
+                }
+                Err(e) => assert!(d != 5e-5, "{op:?} step {d}: {e:?}"),
+            }
+        }
+    }
+}
+
+/// #31849: an outline with a step shorter than the tolerance bodies are built to (1e-5 mm) comes
+/// out of the region round it, however long the step is and whatever stands on either side of it.
+/// The step had no edge in the outline's face, so the outline cut into the region came apart at
+/// it: the region was lost whole, or kept whole. The outline is a 3 x 2 rectangle (6 mm^2) whose
+/// right side is stepped by `d`, once from line to line and once between two cubics that run
+/// along the same lines, so both take 6 mm^2 but for under 3 `d`, and the panel is 100 x 4.7.
+#[test]
+fn a_step_shorter_than_the_tolerance_does_not_open_an_outline() {
+    let panel = rectangle(v(0.0, 0.0), v(100.0, 4.7));
+    let whole = 470.0;
+    let straight = |a: Vec2, b: Vec2| Seg2::Cubic {
+        p0: a,
+        p1: v(a.x + (b.x - a.x) / 3.0, a.y + (b.y - a.y) / 3.0),
+        p2: v(b.x + (a.x - b.x) / 3.0, b.y + (a.y - b.y) / 3.0),
+        p3: b,
+    };
+    let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+    for d in [2e-7, 8.7e-7, 3e-6, 9e-6, 2.1e-5, 5e-5] {
+        for curved in [false, true] {
+            let side = |a, b| if curved { straight(a, b) } else { line(a, b) };
+            let hole = Region2 {
+                outer: Loop2 {
+                    segs: vec![
+                        line(v(50.0, 1.0), v(53.0, 1.0)),
+                        side(v(53.0, 1.0), v(53.0, 2.0)),
+                        line(v(53.0, 2.0), v(53.0 + d, 2.0)),
+                        side(v(53.0 + d, 2.0), v(53.0 + d, 3.0)),
+                        line(v(53.0 + d, 3.0), v(50.0, 3.0)),
+                        line(v(50.0, 3.0), v(50.0, 1.0)),
+                    ],
+                },
+                holes: vec![],
+            };
+            for (op, exact) in [
+                (BooleanOp::Subtract, whole - 6.0),
+                (BooleanOp::Intersect, 6.0),
+                (BooleanOp::Union, whole),
+            ] {
+                let made = planar_regions_boolean(
+                    std::slice::from_ref(&panel),
+                    std::slice::from_ref(&hole),
+                    op,
+                    1e-7,
+                )
+                .unwrap_or_else(|e| panic!("{op:?} step {d}, curved {curved}: {e:?}"))
+                .iter()
+                .map(area)
+                .sum::<f64>();
+                assert!(
+                    (made - exact).abs() < 3.0 * d,
+                    "{op:?} step {d}, curved {curved}: {made} vs {exact}"
+                );
+            }
+        }
+    }
 }

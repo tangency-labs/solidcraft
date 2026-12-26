@@ -98,7 +98,7 @@ macro_rules! point_key {
         fn $name<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Point2>, D::Error> {
             params::vec2(&Value::deserialize(d)?)
                 .map(|p| Some(Point2(p)))
-                .ok_or_else(|| refuse(concat!("`", $key, "` must be a point [x, y]")))
+                .ok_or_else(|| refuse(concat!("`", $key, "` must be a point [x, y] of numbers (each below 1e9 in size)")))
         }
     )+};
 }
@@ -109,7 +109,7 @@ point_key!(to_point: "to", at_point: "at");
 fn from_point<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Point2>, D::Error> {
     match Value::deserialize(d)? {
         Value::Null => Ok(None),
-        v => params::vec2(&v).map(|p| Some(Point2(p))).ok_or_else(|| refuse("`from` must be a point [x, y]")),
+        v => params::vec2(&v).map(|p| Some(Point2(p))).ok_or_else(|| refuse("`from` must be a point [x, y] of numbers (each below 1e9 in size)")),
     }
 }
 
@@ -611,6 +611,10 @@ pub struct DeleteResult {
     /// what remained of each is normal geometry now.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub broken_links: Vec<BrokenLink>,
+    /// The ids of the sketch patterns the delete released: the copies left are ordinary geometry
+    /// now, and no longer follow the pattern's quantity or spacing. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub released_patterns: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -787,9 +791,17 @@ impl MoveOne {
     /// `near` when the key is there (`near: null` is refused), and `point` only without it.
     /// `k` is the entry's position, which the handler's messages name.
     fn read(m: &Value, k: usize) -> Result<Self, String> {
-        let to = m.get("to").and_then(params::vec2).map(Point2).ok_or_else(|| format!("moves[{k}]: `to` must be a point [x, y]"))?;
+        let to = m
+            .get("to")
+            .and_then(params::vec2)
+            .map(Point2)
+            .ok_or_else(|| format!("moves[{k}]: `to` must be a point [x, y] of numbers (each below 1e9 in size)"))?;
         let near = match m.get("near") {
-            Some(v) => Some(params::vec2(v).map(Point2).ok_or_else(|| format!("moves[{k}]: `near` must be a point [x, y]"))?),
+            Some(v) => Some(
+                params::vec2(v)
+                    .map(Point2)
+                    .ok_or_else(|| format!("moves[{k}]: `near` must be a point [x, y] of numbers (each below 1e9 in size)"))?,
+            ),
             None => None,
         };
         let point = match (near, m.get("point")) {
@@ -910,7 +922,8 @@ fn drag_required(schema: &mut Schema) {
 /// Drag a sketch point or curve from where it was grabbed to a position: points and the
 /// material point grabbed on a line move toward it within the design constraints, and when exact
 /// placement is impossible, bounded feasible steps minimize the cursor distance. Splines slide
-/// by `to` minus `from`; a circle or arc grabbed on its edge takes the radius to `to`. Long
+/// by `to` minus `from`; a circle or arc grabbed on its edge takes the radius to `to`, or moves by `to` minus `from`
+/// when the constraints hold its radius. Long
 /// moves keep the solution branch, and arcs cannot sweep through their starts. With
 /// `live: true` (one frame of a drag; such calls are not checked against this schema yet), later
 /// features stay stale until `sketch.drag_end`, and `dof` stays from before the drag.

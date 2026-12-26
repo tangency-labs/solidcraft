@@ -80,7 +80,7 @@ fn strict_keeps_todays_errors() {
         ("material.edit", json!({"material": 5})),
         ("material.edit", json!({"material": "Timber", "density_g_cm3": null})),
         ("material.edit", json!({"material": "Timber", "name": "Aluminum"})),
-        ("material.edit", json!({"material": "Timber", "opacity": 0.5})),
+        ("material.edit", json!({"material": "Timber", "opacity": 0.5, "pbr": {"metallic": 0, "roughness": 0.4, "dielectric_ior": 1.5}})),
         ("material.delete", json!({"material": "Timber"})),
         ("material.delete", json!({"material": "Timber", "replace": "timber"})),
         ("material.delete", json!({"material": "Timber", "replace": "Nope"})),

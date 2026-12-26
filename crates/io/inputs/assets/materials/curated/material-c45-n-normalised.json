@@ -1,0 +1,136 @@
+{
+  "id": "material-c45-n-normalised",
+  "look": "appearance-steel-satin",
+  "card": {
+    "schema_version": 2,
+    "designation": "C45 +N (normalised)",
+    "family": "metal",
+    "description": "C45 to EN ISO 683-1. Ovako variant 047A, \"+N\", formats \"Tube,wall\" and \"Round bar\". These are Ovako variant values, not the EN ISO 683 tables. Each size band (\"< 10\", \"10 < 50\", \"< 50\", as printed) is printed for both formats with the same values; the card keeps the first band, \"< 10\".\nLegend \"Rp0.2 * Reh, ** Rel\": an unmarked yield is Rp0.2. 1.0503, C45E 1.1191 and AISI 1045 are on the page's similar list.\nOvako's page says its data are general guidance only, with no warranty.",
+    "designations": [
+      "C45"
+    ],
+    "similar_to": [
+      "1.0503",
+      "C45E 1.1191",
+      "AISI 1045"
+    ],
+    "sources": [
+      {
+        "id": "S41",
+        "title": "Ovako AB, Steel Navigator, \"C45\", live page",
+        "kind": "public_reference",
+        "license": "Facts cited from Ovako AB's public page; the page is not copied or redistributed.",
+        "reference": "https://steelnavigator.ovako.com/steel-grades/c45"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "yield_strength",
+          "pa": 320000000
+        },
+        "source_id": "S41",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Yield strength min\"; Rp0.2 (unmarked); variant 047A +N; band \"< 10\"; printed for both formats, \"Tube,wall\" and \"Round bar\", with the same values"
+        },
+        "basis": "minimum"
+      },
+      {
+        "data": {
+          "kind": "tensile_strength",
+          "pa": 660000000
+        },
+        "source_id": "S41",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"660 typical\"; variant 047A +N; band \"< 10\"; printed for both formats, \"Tube,wall\" and \"Round bar\", with the same values"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 0.16
+        },
+        "source_id": "S41",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page (\"Elongation A5 [%]\", no min); A5; 047A +N, all three bands, both formats"
+        }
+      },
+      {
+        "data": {
+          "kind": "hardness",
+          "scale": "brinell",
+          "value": 190
+        },
+        "source_id": "S41",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"190 HB typical\"; 047A +N, all three bands, both formats"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 7800
+        },
+        "source_id": "S41",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Other properties (typical values)\"; no temperature printed"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "elasticity",
+          "model": {
+            "symmetry": "isotropic",
+            "young_modulus_pa": 210000000000,
+            "poisson_ratio": 0.3
+          }
+        },
+        "source_id": "S41",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Other properties (typical values)\": \"Youngs module (GPa)\", \"Poisson´s ratio (-)\"; no temperature printed"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "thermal_expansion",
+          "per_k": [
+            0.000012,
+            0.000012,
+            0.000012
+          ],
+          "axes": "material123"
+        },
+        "source_id": "S41",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Average CTE 20-300°C\""
+        },
+        "basis": "typical"
+      }
+    ]
+  }
+}

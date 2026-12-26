@@ -3,6 +3,10 @@
 
 pub use solidcraft_kernel_api::watch::*;
 
+pub(crate) fn stopped() -> bool {
+    cancelled() || solidcraft_smlib::stop::token().is_some_and(|token| token.is_cancelled())
+}
+
 /// Run `f`, which calls solidcore-ops directly rather than through SMLib, under the stop token
 /// of the work on this thread (`solidcraft_smlib::stop`): a stopped job then stops its ops calls
 /// at the kernel's next check, as SMLib's own calls do (#10577). With no token, `f` just runs.

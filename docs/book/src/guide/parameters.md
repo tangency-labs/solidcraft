@@ -3,7 +3,10 @@
 Every dimension and feature input is a **model parameter** (`d1`, `d2`, …). **User parameters**
 are ones you add yourself, with a unit, an expression and an optional comment. Change them in
 **Change Parameters** (`parameters.change`). The timeline rebuilds from the first feature that
-uses them. Rest the pointer on a parameter's name to read its comment, even while the table is too
+uses them. Called from a script or an agent, the command's reply lists the features that now fail
+(`errors`) and the features whose warning the change gave, changed or ended (`warnings`, each with
+its warning now, or `null` when it ended), such as an extrude whose sketch outline comes to cross
+itself. Rest the pointer on a parameter's name to read its comment, even while the table is too
 narrow to show it.
 
 When creating or editing a sketch dimension, its value editor shows its model parameter
@@ -99,6 +102,7 @@ The **Filter** box lists the parameters whose name, expression, comment or group
 you type, in any case. It also finds a name by the starts of its words, in order: `toodia`,
 `toofla` and `outdia` all find `tooth_outward_flange_diameter`. Underscores, hyphens and
 camelCase (`boltHoleDepth`) separate the words. Autocomplete offers parameters the same way.
+The bar with the filter, import and export stays at the top while the list scrolls under it.
 
 Press **Enter** in the new parameter's name, expression or comment field to add it. While the table is too narrow
 for its Unit and Comment columns, both fields sit below the new row.
@@ -113,12 +117,15 @@ applies what you typed, and **Up/Down** picks one of them first. A unit right af
 (`10 mm`) is left alone; anywhere else a unit is a prefix like any other, so `rad` followed by
 **Enter** gives `radius`.
 
-With **Preferences › Design › Step values with the arrow keys and the wheel** on (it is off
-by default) and no suggestions open, **Up/Down** step a plain number in any value field (a dialog's rows,
-the value box beside the geometry, a sketch dimension, a parameter's expression) by 1 in the
-unit it is written in: `20 mm` becomes `21 mm`, `2,5 mm` becomes `3,5 mm`. Hold **Shift** for 10
-or **Alt/Option** for 0.1. The mouse wheel over the focused field does the same, a step a notch,
-and the preview follows each step. An expression such as `width / 2` is left as typed.
+Turn on **Preferences › Design › Step values with arrows and wheel** to adjust plain numbers.
+Use **Up/Down** in the field you are editing. For the mouse wheel, choose **On hover** to step
+the number under the pointer, or **Focused only** to require a click or **Tab** into that field first.
+With **Focused only**, scrolling over another field leaves its value alone.
+
+In an expression field, each step changes the number by 1 in its written unit. For example,
+`20 mm` becomes `21 mm`. Hold **Shift** for 10 or **Alt/Option** for 0.1. The preview follows
+each step. An expression such as `width / 2` stays as typed. When suggestions are open, the
+arrow keys move through the list.
 
 Expressions are unit-aware: `2 * width + 5 mm`, `angle / 2`, `sqrt(area)`, `1 in + 3 mm`, using
 `+ - * / ^ %`, parentheses, `sin cos tan asin acos atan atan2 sinh cosh tanh asinh acosh atanh sqrt
@@ -191,6 +198,7 @@ an unchanged field cannot reinterpret it. Computed sizes and tolerances keep the
 precision when written back into editable fields, independently of display precision.
 
 By default, `parameters.export` writes user parameters to CSV or JSON for `parameters.import`.
+Import reads the `favorite` column or field too: `true` marks the parameter, `false` clears the mark, and a table without it leaves marks alone.
 For a report that also includes sketch dimensions, named driven dimensions and feature inputs,
 call `parameters.export` with `{"include_model": true}`. Add `"format": "json"` for JSON.
 Each row then includes its `source` (`user`, `sketch`, `driven` or `feature`), its `owner` (the

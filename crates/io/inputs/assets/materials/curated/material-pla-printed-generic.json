@@ -1,0 +1,177 @@
+{
+  "id": "material-pla-printed-generic",
+  "look": "appearance-pla-smooth-pbr",
+  "card": {
+    "schema_version": 2,
+    "designation": "PLA (printed, generic)",
+    "family": "polymer",
+    "description": "Printed values are Polymaker PolyLite™ PLA's (TDS V5.4, no date printed, linked as its TDS from Polymaker's own wiki page https://wiki.polymaker.com/polymaker-products/more-about-our-products/documents/technical-data-sheets/pla/polylite-tm-pla). Specimens: printing temperature 230 °C, bed 50 °C, shell 2, top and bottom layer 3, infill 100 %, environmental temperature ambient, cooling fan ON; \"Based on 0.4 mm nozzle\".\nThe density is NatureWorks Ingeo 3D850's, the resin's density (a solid part), not a printed part's; Polymaker's own 1.17 is not on the card. NatureWorks gives these as typical values for injection-moulded bars, not as a specification. Its sheet is linked as \"3D850 Technical Data Sheet\" from https://natureworksllc.com/technologies-and-products/products/3d-series-for-3d-printing .\nPolymaker sheet: tables \"PHYSICAL PROPERTIES\", \"THERMAL PROPERTIES\" and \"MECHANICAL PROPERTIES\", all \"Typical Value\"; The sheet says these typical values are for comparing materials, not for specifying a design or checking quality. No test speed or test temperature printed. Directions are printed \"X-Y\" and \"Z\".",
+    "designations": [
+      "PolyLite™ PLA"
+    ],
+    "similar_to": [
+      "PLA"
+    ],
+    "sources": [
+      {
+        "id": "NEW-6",
+        "title": "Polymaker, \"PolyLite™ PLA\" Technical Data Sheet V5.4",
+        "kind": "public_reference",
+        "license": "Facts cited from Polymaker's public page; the page is not copied or redistributed.",
+        "reference": "https://cdn.shopify.com/s/files/1/0548/7299/7945/files/PolyLite_PLA_TDS_EN_V5.4.pdf?v=1731949179"
+      },
+      {
+        "id": "NW-3D850",
+        "title": "NatureWorks LLC, \"Ingeo Biopolymer 3D850 Technical Data Sheet\", document code NW3D850_090716V1",
+        "kind": "public_reference",
+        "license": "Facts cited from NatureWorks LLC's public page; the page is not copied or redistributed.",
+        "reference": "https://natureworksllc.com/getContentAsset/6d5ea62c-7872-4297-aff7-67b8a53fe47f/53ffd608-340f-457b-b656-6b8cc0000bd4/TechnicalDataSheet_3D850_monofilament.pdf?language=en"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 1240
+        },
+        "source_id": "NW-3D850",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Ingeo 3D850 resin, injection-moulded bars, typical; the resin's density (a solid part); \"Specific Gravity, g/cc\"; ASTM D792",
+          "method": "ASTM D792"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "tensile_modulus",
+          "pa": 3426900000
+        },
+        "source_id": "NEW-6",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Typical Value\"; ISO 527, GB/T 1040; direction Xy (printed \"X-Y\"); printed \"3426.9 ± 64.8\"",
+          "direction": "xy",
+          "method": "ISO 527, GB/T 1040"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "tensile_modulus",
+          "pa": 3064900000
+        },
+        "source_id": "NEW-6",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Typical Value\"; ISO 527, GB/T 1040; direction Z (printed \"Z\"); printed \"3064.9 ± 83.4\"",
+          "direction": "z",
+          "method": "ISO 527, GB/T 1040"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "tensile_strength",
+          "pa": 52300000
+        },
+        "source_id": "NEW-6",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Typical Value\"; ISO 527, GB/T 1040; direction Xy (printed \"X-Y\"); printed \"52.3 ± 0.3\"",
+          "direction": "xy",
+          "method": "ISO 527, GB/T 1040"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "tensile_strength",
+          "pa": 40500000
+        },
+        "source_id": "NEW-6",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Typical Value\"; ISO 527, GB/T 1040; direction Z (printed \"Z\"); printed \"40.5 ± 0.5\"",
+          "direction": "z",
+          "method": "ISO 527, GB/T 1040"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 0.063
+        },
+        "source_id": "NEW-6",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Typical Value\"; ISO 527, GB/T 1040; direction Xy (printed \"X-Y\"); printed \"6.3 ± 0.6\"",
+          "direction": "xy",
+          "method": "ISO 527, GB/T 1040"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 0.018
+        },
+        "source_id": "NEW-6",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Typical Value\"; ISO 527, GB/T 1040; direction Z (printed \"Z\"); printed \"1.8 ± 0.1\"",
+          "direction": "z",
+          "method": "ISO 527, GB/T 1040"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "heat_deflection",
+          "k": 331.15,
+          "load_pa": 1800000
+        },
+        "source_id": "NEW-6",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Typical Value\"; ISO 75; 1.8MPa",
+          "method": "ISO 75"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "heat_deflection",
+          "k": 333.15,
+          "load_pa": 450000
+        },
+        "source_id": "NEW-6",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Typical Value\"; ISO 75; 0.45MPa",
+          "method": "ISO 75"
+        },
+        "basis": "typical"
+      }
+    ]
+  }
+}

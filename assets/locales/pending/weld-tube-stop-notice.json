@@ -13,7 +13,7 @@
   },
   "ar": {
     "ui.weld.notice.stops_past_fillet_angle": "تتوقف الدرزة حيث تنفتح أوجه الأنابيب بأكثر من {degrees}°: بعدها يلزم لحام أخدودي ({source}).",
-    "ui.weld.notice.stops_where_leg_leaves_face": "تتوقف الدرزة حيث يخرج أحد الساقين عن وجهه، وتلتقي الأوجه هناك بزاوية {degrees}°."
+    "ui.weld.notice.stops_where_leg_leaves_face": "تتوقف الدرزة حيث يخرج أحد ضلعي اللحام عن وجهه، وتلتقي الأوجه هناك بزاوية {degrees}°."
   },
   "he": {
     "ui.weld.notice.stops_past_fillet_angle": "התפר נעצר היכן שפאות הצינורות נפתחות מעבר ל-{degrees}°: מעבר לכך נדרש ריתוך חריץ ({source}).",

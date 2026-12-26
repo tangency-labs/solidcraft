@@ -19,6 +19,9 @@ use std::path::{Path, PathBuf};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 
+/// Chromium cannot cache a file this large in a private window.
+const PRIVATE_WINDOW_LIMIT: u64 = 256 * 1024 * 1024;
+
 const BUDGET_FILE: &str = "xtask/web-size-budget.toml";
 /// The headroom a new budget line gets over the size it was measured at.
 const HEADROOM_PERCENT: u64 = 3;
@@ -47,6 +50,9 @@ pub fn run(root: &Path, rest: &[&str]) -> Result<(), String> {
             return Err(format!("web-size: two wasm files are both named `{name}` once their hashes are dropped"));
         }
         report.push_str(&format!("{name} ({shown}): raw {}, gzip {}, code section {}\n", mb(m.raw), mb(m.gzip), mb(m.code)));
+        if let Some(warning) = private_window_warning(m.raw) {
+            report.push_str(&format!("  {warning}\n"));
+        }
         if m.crates.is_empty() {
             report.push_str("  no name section (stripped by wasm-opt), so no per-crate table\n");
         } else {
@@ -91,6 +97,13 @@ pub fn run(root: &Path, rest: &[&str]) -> Result<(), String> {
     } else {
         Err(format!("web-size:\n{}", failures.join("\n\n")))
     }
+}
+
+/// Advisory only: the reviewed size budget remains the pass/fail criterion.
+fn private_window_warning(raw: u64) -> Option<&'static str> {
+    (raw >= PRIVATE_WINDOW_LIMIT).then_some(
+        "WARNING: wasm reaches Chromium's private-window cache limit of 256 MiB (268,435,456 bytes); offline installation may fail in a private window.",
+    )
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -374,6 +387,17 @@ fn mb(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warns_at_the_private_window_limit() {
+        assert_eq!(private_window_warning(PRIVATE_WINDOW_LIMIT - 1), None);
+        for bytes in [PRIVATE_WINDOW_LIMIT, PRIVATE_WINDOW_LIMIT + 1] {
+            let warning = private_window_warning(bytes).unwrap();
+            assert!(warning.contains("WARNING"));
+            assert!(warning.contains("private-window"));
+            assert!(warning.contains("256 MiB (268,435,456 bytes)"));
+        }
+    }
 
     fn leb(mut v: u64, out: &mut Vec<u8>) {
         loop {

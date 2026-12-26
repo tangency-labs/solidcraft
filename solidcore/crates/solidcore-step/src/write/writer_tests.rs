@@ -32,7 +32,7 @@ impl Reference {
                 '\'' => o.push_str("''"),
                 '\\' => o.push_str("\\\\"),
                 c if c.is_ascii() && !c.is_ascii_control() => o.push(c),
-                c if c.is_ascii_control() => {}
+                c if c.is_ascii_control() && !matches!(c, '\t' | '\n' | '\r') => {}
                 c if u32::from(c) <= 0xFFFF => write!(o, "\\X2\\{:04X}\\X0\\", u32::from(c)).unwrap(),
                 c => write!(o, "\\X4\\{:08X}\\X0\\", u32::from(c)).unwrap(),
             }
@@ -283,4 +283,12 @@ fn an_entity_is_shared_with_the_whole_of_another_only() {
         }
     }
     assert_eq!(w.len(), 1203);
+}
+
+#[test]
+fn permitted_metadata_controls_are_encoded_without_loss() {
+    // Part 21 X2 encodes UCS-2 code points: TAB=0009, LF=000A, CR=000D.
+    assert_eq!(super::string("AB\t12"), "'AB\\X2\\0009\\X0\\12'");
+    assert_eq!(super::string("B\n2\r3"), "'B\\X2\\000A\\X0\\2\\X2\\000D\\X0\\3'");
+    assert_eq!(super::string("PN-12"), "'PN-12'");
 }

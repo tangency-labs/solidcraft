@@ -14,7 +14,7 @@ use crate::schema::{ParamCheck, input_schema_for, issues, output_schema_for};
 fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<AppearanceAssignParams>(),
-        &["appearance", "bodies", "body", "color", "components", "faces", "name", "opacity", "pbr"],
+        &["appearance", "bodies", "body", "color", "components", "entry", "faces", "name", "opacity", "pbr"],
     );
     assert_keys(input_schema_for::<AppearanceChainParams>(), &["target"]);
     assert_keys(input_schema_for::<AppearanceLibraryParams>(), &[]);
@@ -477,11 +477,7 @@ fn favourite_refusals_name_the_command_called() {
         s.execute("appearance.favorite", &p).err().map(|e| e.to_string())
     };
     for level in [ParamCheck::Off, ParamCheck::Warn] {
-        assert_eq!(
-            error(json!({"look": {"appearance": "Copper"}}), level),
-            bad_params("appearance.favorite", "missing field `favorite`"),
-            "{level:?}"
-        );
+        assert_eq!(error(json!({"look": {"appearance": "Copper"}}), level), bad_params("appearance.favorite", "`favorite` is required"), "{level:?}");
     }
     assert_eq!(error(json!({"look": {"appearance": "Copper"}}), ParamCheck::Strict), bad_params("appearance.favorite", "`favorite` is required"));
     for level in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {

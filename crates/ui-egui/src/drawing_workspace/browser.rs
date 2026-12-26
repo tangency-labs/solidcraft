@@ -588,8 +588,8 @@ pub(crate) fn name_of(app: &SolveApp, id: u64) -> Option<String> {
 
 pub(crate) fn view_name(app: &SolveApp, drawing: &Drawing, view: &View, number: usize) -> String {
     // What the person named it comes first (#24734).
-    if !view.name.is_empty() {
-        return view.name.clone();
+    if let Some(name) = view.saved_name() {
+        return name.to_string();
     }
     given_view_name(app, drawing, view, number)
 }

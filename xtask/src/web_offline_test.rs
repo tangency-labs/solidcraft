@@ -411,7 +411,8 @@ const DRAWING_TEST: &str = r#"(async (plate, kept) => {
     }
     const read = [];
     for (const dimension of dimensions) read.push((await run('drawing.dimension.inspect', {dimension})).text);
-    check(same(read, ['100.00', '80.00', 'Ø10.00']), 'the dimensions read ' + JSON.stringify(read));
+    // The numbers, and that the last is a diameter: which character stands for one is not this test's business.
+    check(same(read.map(text => text.replace('Ø', '⌀')), ['100.00', '80.00', '⌀10.00']), 'the dimensions read ' + JSON.stringify(read));
     // The text each dimension's group sets in the scene every export writes. Groups name their
     // objects by number, past what a JavaScript number holds exactly, so they are matched as a set.
     const groups = (await run('drawing.scene', {sheet: 'Sheet 1'})).scene.groups.filter(g => g.kind === 'dimension');
@@ -549,13 +550,15 @@ const FORM_CHECK_TEST: &str = r#"(async (recipe, roundTripOnly) => {
         await app.execute('form.prototype.create', {primitive:'face', segments:[1,1,1], levels:0});
         await app.execute('form.prototype.refine', {faces:[0], counts:[2,2]});
     };
+    // Check is on the FORM tab (the shared environment card has no Check button of its own).
     const openCheck = async () => {
+        const button = 'button:form.prototype.validate';
         const handles = await wait(
-            () => app.request('ui.handles', {prefix:'forms_check_cad'}),
-            values => values.some(h => h.name === 'forms_check_cad'),
+            () => app.request('ui.handles', {prefix:button}),
+            values => values.some(h => h.name === button),
             'Form CAD check button did not appear',
         );
-        const {x, y} = handles.find(h => h.name === 'forms_check_cad');
+        const {x, y} = handles.find(h => h.name === button);
         await app.request('ui.click', {x, y});
     };
     const current = () => wait(inspect, value => !value.pending && (value.report || value.error), 'Form CAD check did not settle');
@@ -597,7 +600,7 @@ const FORM_CHECK_TEST: &str = r#"(async (recipe, roundTripOnly) => {
             'worker did not certify the reopened solid: ' + JSON.stringify(checked));
     };
     try {
-        await app.request('ui.prefs', {forms_compact_editor:false, forms_cad_tolerance:0.05});
+        await app.request('ui.prefs', {forms_cad_tolerance:0.05});
         await app.execute('file.new');
         await roundTrip();
         if (roundTripOnly) return 'sculpted box cage and measured solid survived save/reopen and a real worker CAD check';
@@ -662,7 +665,6 @@ const FORM_PREVIEW_TEST: &str = r#"(async () => {
         throw new Error(label);
     };
     try {
-        await app.request('ui.prefs', {forms_compact_editor:false});
         await app.execute('file.new');
         await app.execute('solid.box', {corner:[-0.5,-0.5,-0.5], length:1, width:1, height:1, body_name:'Base'});
         await app.execute('form.prototype.create', {size:8, segments:[1,1,1], levels:2});
@@ -811,6 +813,10 @@ const API_TEST: &str = r#"(async () => {
     }
     // A design saved where the browser keeps nothing is refused (#18522); browser storage keeps it.
     await rejects(() => app.execute('file.save', {path: '/upload/linked-part.sc'}), 'cannot keep a design at that path');
+    // No command writes over the files the app keeps for itself in browser storage (#35267).
+    for (const name of ['recovery.sc', 'recovery.json', 'keep-p1-a1.sc']) {
+        await rejects(() => app.execute('parameters.export', {path: '/opfs/' + name, format: 'json'}), 'keeps for its own files');
+    }
     // Browser files exist only in the VFS: native filesystem metadata cannot find them.
     await app.execute('file.save', {path: '/opfs/linked-part.sc'});
     await app.execute('file.new');

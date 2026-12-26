@@ -30,6 +30,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+use solidcraft_io::formats;
 
 use super::check::{located, whole};
 use super::types::{not_blank_pattern, whitespace_class};
@@ -210,7 +211,7 @@ fn leave_unread(value: &mut Value) {
     let Some(path) = keys.get("path").and_then(Value::as_str).filter(|p| !p.trim().is_empty() && p.len() < 4096).map(str::to_string) else {
         return;
     };
-    if !solidcraft_io::is_mesh_path(&path) && !solidcraft_io::is_ply_path(&path) {
+    if !formats::reads_as(&path, formats::ImportTarget::Mesh) {
         // Refused for its kind before anything else is read.
         for key in ["name", "up", "names", "folder", "units", "origin", "crease_angle_degrees", "geometry"] {
             keys.remove(key);
@@ -218,16 +219,16 @@ fn leave_unread(value: &mut Value) {
         return;
     }
     let up_given = keys.get("up").is_some_and(|u| !u.is_null());
-    let gltf_or_usd = solidcraft_io::is_gltf_path(&path) || solidcraft_io::is_usd_path(&path);
-    if !(up_given && gltf_or_usd) {
+    let takes_up = formats::takes(&path, "up");
+    if !(up_given && takes_up) {
         keys.remove("names");
         keys.remove("folder");
     }
-    if !gltf_or_usd {
+    if !takes_up {
         keys.remove("up");
     }
     // Any other file is refused `geometry` with the handler's own message.
-    if !solidcraft_io::is_usd_path(&path) {
+    if !formats::takes(&path, "geometry") {
         keys.remove("geometry");
     }
 }

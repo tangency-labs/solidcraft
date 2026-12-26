@@ -1,1 +1,0 @@
-blend: a blend whose run-out fill builds a sampled (Certify geometry off) offset sheet judges it with the candidate and the base evaluated on each patch's sample grid at once, the same values to a few ULPs

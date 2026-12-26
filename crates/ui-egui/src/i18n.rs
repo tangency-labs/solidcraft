@@ -7,21 +7,20 @@ use solidcraft_ui_text::{Catalog, Locale};
 /// A catalog's JSON, for the tests that read it (the catalogs' coverage and wording). The app
 /// reads every catalog but English from its table (`build.rs`, `numbered_tables`), embedded
 /// deflated and inflated when it is first read, so outside tests the JSON is left out of the
-/// program (but for the right-to-left catalogs, see `reading_json!`).
+/// program. A right-to-left catalog's table holds the lines in display order, so it has a second
+/// one in reading order (`with_reading`) for what a design stores.
 macro_rules! json {
     ($locale:literal) => {
         if cfg!(test) { include_str!(concat!(env!("OUT_DIR"), "/locales/", $locale, ".json")) } else { "" }
     };
 }
 
-/// A right-to-left catalog's JSON, embedded in every build: its table holds the lines in display
-/// order (as egui draws them), and what a design stores must be in reading order
-/// (`Locale::reading`, the finish field's picks).
-macro_rules! reading_json {
-    ($locale:literal) => {
-        include_str!(concat!(env!("OUT_DIR"), "/locales/", $locale, ".json"))
-    };
-}
+/// The Hindi table. The web build leaves it out, since it never reads it: no web font has
+/// Devanagari, so `Locale::for_language` gives English for `hi` there (`NO_WEB_FONT`).
+#[cfg(not(target_arch = "wasm32"))]
+const HINDI_TABLE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/locales/hi.tbl.z"));
+#[cfg(target_arch = "wasm32")]
+const HINDI_TABLE: &[u8] = &[];
 
 static ENGLISH: Catalog = Catalog::numbered(
     "en",
@@ -29,7 +28,8 @@ static ENGLISH: Catalog = Catalog::numbered(
     include_str!(concat!(env!("OUT_DIR"), "/locales/en.json")),
     include_bytes!(concat!(env!("OUT_DIR"), "/locales/en.tbl.z")),
 );
-static ARABIC: Catalog = Catalog::numbered("ar", "العربية", reading_json!("ar"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/ar.tbl.z")));
+static ARABIC: Catalog = Catalog::numbered("ar", "العربية", json!("ar"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/ar.tbl.z")))
+    .with_reading(include_bytes!(concat!(env!("OUT_DIR"), "/locales/ar.reading.tbl.z")));
 static BULGARIAN: Catalog = Catalog::numbered("bg", "Български", json!("bg"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/bg.tbl.z")));
 static BOSNIAN: Catalog = Catalog::numbered("bs", "Bosanski", json!("bs"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/bs.tbl.z")));
 static CATALAN: Catalog = Catalog::numbered("ca", "Català", json!("ca"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/ca.tbl.z")));
@@ -44,8 +44,9 @@ static BASQUE: Catalog = Catalog::numbered("eu", "Euskara", json!("eu"), include
 static FINNISH: Catalog = Catalog::numbered("fi", "Suomi", json!("fi"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/fi.tbl.z")));
 static FRENCH: Catalog = Catalog::numbered("fr", "Français", json!("fr"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/fr.tbl.z")));
 static GALICIAN: Catalog = Catalog::numbered("gl", "Galego", json!("gl"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/gl.tbl.z")));
-static HEBREW: Catalog = Catalog::numbered("he", "עברית", reading_json!("he"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/he.tbl.z")));
-static HINDI: Catalog = Catalog::numbered("hi", "हिन्दी", json!("hi"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/hi.tbl.z")));
+static HEBREW: Catalog = Catalog::numbered("he", "עברית", json!("he"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/he.tbl.z")))
+    .with_reading(include_bytes!(concat!(env!("OUT_DIR"), "/locales/he.reading.tbl.z")));
+static HINDI: Catalog = Catalog::numbered("hi", "हिन्दी", json!("hi"), HINDI_TABLE);
 static CROATIAN: Catalog = Catalog::numbered("hr", "Hrvatski", json!("hr"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/hr.tbl.z")));
 static HUNGARIAN: Catalog = Catalog::numbered("hu", "Magyar", json!("hu"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/hu.tbl.z")));
 static INDONESIAN: Catalog = Catalog::numbered("id", "Bahasa Indonesia", json!("id"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/id.tbl.z")));
@@ -226,6 +227,61 @@ fn default_name(locale: Locale, text: &str) -> Option<String> {
 fn translated_detail(locale: Locale, text: &str, id: &str) -> Option<String> {
     let (before, after) = text.split_once(Locale::new(&ENGLISH).text(id))?;
     Some(format!("{before}{}{after}", locale.text(id)))
+}
+
+/// An airfoil error ends in the hint. The filename may itself contain the same words.
+fn airfoil_binary_hint(locale: Locale, text: &str) -> Option<String> {
+    let id = "diagnostic.airfoil_binary_file";
+    let before = text.strip_suffix(Locale::new(&ENGLISH).text(id))?;
+    Some(format!("{before}{}", locale.text(id)))
+}
+
+/// Recognition refusals keep face names and coordinates literal in command and timeline errors.
+fn sheet_recognition_refusal(locale: Locale, text: &str) -> Option<String> {
+    if let Some((before, detail)) = text.split_once("Material is missing from the recognised sheet at face `") {
+        for (reason, id) in [
+            ("This torus face curves in two directions and cannot be unfolded.", "diagnostic.sheet_recognize_saved_fold"),
+            ("The face is not accounted for by a panel, bend, roll or sheet edge.", "diagnostic.sheet_recognize_saved_face"),
+        ] {
+            let suffix = format!(". {reason} This saved recognition keeps its previous result.");
+            let Some((location, after)) = detail.split_once(suffix.as_str()) else { continue };
+            let Some((face, point)) = location.rsplit_once("` at ") else { continue };
+            let message = locale.format(id, &[("face", face), ("point", point)]);
+            return Some(format!("{before}{message}{after}"));
+        }
+    }
+    let (before, detail) = text.split_once("Cannot recognise sheet metal: ")?;
+    for (prefix, suffix, id) in [
+        (
+            "a hem or fold follows a bend at face `",
+            ". This torus face curves in two directions and cannot be unfolded. The solid is unchanged.",
+            "diagnostic.sheet_recognize_fold_on_bend",
+        ),
+        (
+            "face `",
+            " is not accounted for by a panel, bend, roll or sheet edge. The solid is unchanged.",
+            "diagnostic.sheet_recognize_unaccounted_face",
+        ),
+    ] {
+        let Some(detail) = detail.strip_prefix(prefix) else { continue };
+        let Some((location, after)) = detail.split_once(suffix) else { continue };
+        let Some((face, point)) = location.rsplit_once("` at ") else { continue };
+        let message = locale.format(id, &[("face", face), ("point", point)]);
+        return Some(format!("{before}{message}{}", sheet_recognition_way_out(locale, after)));
+    }
+    None
+}
+
+/// What follows a recognition refusal: which other faces it holds for, and how to leave them out.
+fn sheet_recognition_way_out(locale: Locale, text: &str) -> String {
+    const ALL: &str = ". Pick all of these faces in Skip Faces to leave them out.";
+    if let Some(rest) = text.strip_prefix(" Pick this face in Skip Faces to leave it out.") {
+        return format!(" {}{rest}", locale.text("diagnostic.sheet_recognize_skip_one"));
+    }
+    match text.strip_prefix(" The same goes for: ").and_then(|t| t.split_once(ALL)) {
+        Some((faces, rest)) => format!(" {}{rest}", locale.format("diagnostic.sheet_recognize_skip_all", &[("faces", faces)])),
+        None => text.to_string(),
+    }
 }
 
 /// A revolve can report the same axis hint in a command error or a timeline diagnostic.
@@ -513,6 +569,9 @@ impl LocaleNames for Locale {
     }
 
     fn diagnostic(self, text: &str) -> String {
+        if let Some(message) = airfoil_binary_hint(self, text) {
+            return message;
+        }
         // A linked design's name is user text, even when it contains a backtick.
         if let Some((before, after)) = Locale::new(&ENGLISH).text("diagnostic.bom_missing_suppressions").split_once("{design}")
             && let Some(design) = text.strip_prefix(before).and_then(|rest| rest.strip_suffix(after))
@@ -520,6 +579,9 @@ impl LocaleNames for Locale {
             return tr!(self, "diagnostic.bom_missing_suppressions", design = design);
         }
         if let Some(message) = save_warning(self, text) {
+            return message;
+        }
+        if let Some(message) = translated_detail(self, text, "error.emboss_plane_orientation") {
             return message;
         }
         if let Some(message) = revolve_axis_hint(self, text) {
@@ -604,6 +666,9 @@ impl LocaleNames for Locale {
         if let Some(message) = delete_face_grew(self, text) {
             return message;
         }
+        if let Some(message) = sheet_recognition_refusal(self, text) {
+            return message;
+        }
         if let Some(message) = curve_pick_error(self, text) {
             return message;
         }
@@ -611,7 +676,12 @@ impl LocaleNames for Locale {
             "diagnostic.pattern_circular_coordinate_range",
             "diagnostic.pattern_spacing_coordinate_range",
             "diagnostic.blend_open_rim",
+            "diagnostic.emboss_across_axis",
             "diagnostic.thread_flat_face",
+            "diagnostic.drawing_dimension_reads_zero_horizontal",
+            "diagnostic.drawing_dimension_reads_zero_vertical",
+            "diagnostic.drawing_dimension_reads_zero_along",
+            "diagnostic.drawing_dimension_reads_zero_end_on",
         ] {
             if let Some(message) = translated_detail(self, text, id) {
                 return message;
@@ -689,8 +759,14 @@ pub fn tr_engine_error(error: &str) -> String {
     // `EngineError::BadParams` carries `invalid parameters for `<command>`: ` in front.
     let text = error.strip_prefix("invalid parameters for `").and_then(|rest| rest.split_once("`: ")).map_or(error, |(_, text)| text);
     let locale = solidcraft_ui_text::locale();
-    if let Some(message) = revolve_axis_hint(locale, text)
+    if let Some(message) = translated_detail(locale, text, "error.emboss_plane_orientation") {
+        return message;
+    }
+    if let Some(message) = sheet_recognition_refusal(locale, text)
+        .or_else(|| airfoil_binary_hint(locale, text))
+        .or_else(|| revolve_axis_hint(locale, text))
         .or_else(|| translated_detail(locale, text, "diagnostic.blend_open_rim"))
+        .or_else(|| translated_detail(locale, text, "diagnostic.emboss_across_axis"))
         .or_else(|| translated_detail(locale, text, "diagnostic.thread_flat_face"))
     {
         return message;
@@ -729,6 +805,14 @@ pub fn tr_engine_error(error: &str) -> String {
     }
     if text == "joint limit minimum must not exceed maximum" {
         return tr!("joint.error.limit_order").to_string();
+    }
+    if let Some(why) = text.strip_suffix(solidcraft_engine::cmd::BREAK_OR_POINTS) {
+        if why == solidcraft_engine::cmd::BREAK_NEEDS_A_PLACE {
+            return tr!("sketch.error.break_needs_a_place").to_string();
+        }
+        if why == solidcraft_engine::cmd::BREAK_NEEDS_TWO_PLACES {
+            return tr!("sketch.error.break_needs_two_places").to_string();
+        }
     }
     if text == "nothing to break at there" {
         return tr!("sketch.error.nothing_to_break").to_string();
@@ -794,7 +878,8 @@ mod tests {
 
     /// A string id, as code written before `tr!` reads it (`tr("ui.x")`, `app.tr("ui.x")`), finds
     /// the same text as the checked message, in the catalogs as a release embeds them: tables
-    /// only (German, Japanese), and the right-to-left ones with their JSON (Arabic, Hebrew).
+    /// only (German, Japanese), and the right-to-left ones (Arabic, Hebrew), whose JSON a test
+    /// build still has.
     #[test]
     fn a_string_id_reads_as_its_checked_message_in_a_release_embedding() {
         static GERMAN_AS_RELEASED: Catalog = Catalog::numbered("de", "Deutsch", "", include_bytes!(concat!(env!("OUT_DIR"), "/locales/de.tbl.z")));
@@ -818,6 +903,34 @@ mod tests {
         assert_eq!(tr(id), tr!("ui.cancel"));
         assert_eq!(tr(owned.as_str()), tr!("ui.cancel"));
         assert_eq!(tr(msg!("ui.cancel")), tr!("ui.cancel"));
+    }
+
+    /// A release build embeds no JSON for Arabic and Hebrew either: what a design stores is read
+    /// from their second table. It gives, for every message, what the JSON gives.
+    #[test]
+    fn a_right_to_left_catalog_without_json_reads_as_its_json_does() {
+        static ARABIC_AS_RELEASED: Catalog = Catalog::numbered("ar", "العربية", "", include_bytes!(concat!(env!("OUT_DIR"), "/locales/ar.tbl.z")))
+            .with_reading(include_bytes!(concat!(env!("OUT_DIR"), "/locales/ar.reading.tbl.z")));
+        static HEBREW_AS_RELEASED: Catalog = Catalog::numbered("he", "עברית", "", include_bytes!(concat!(env!("OUT_DIR"), "/locales/he.tbl.z")))
+            .with_reading(include_bytes!(concat!(env!("OUT_DIR"), "/locales/he.reading.tbl.z")));
+        install();
+        let english: Messages = serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/locales/en.json"))).unwrap();
+        for (catalog, json) in [
+            (&ARABIC_AS_RELEASED, include_str!(concat!(env!("OUT_DIR"), "/locales/ar.json"))),
+            (&HEBREW_AS_RELEASED, include_str!(concat!(env!("OUT_DIR"), "/locales/he.json"))),
+        ] {
+            let json: Messages = serde_json::from_str(json).unwrap();
+            // A table holds English's ids only, so the catalog must have no others.
+            assert!(json.keys().all(|id| english.contains_key(id)), "{}", catalog.id);
+            let released = Locale::new(catalog);
+            let mut shown_differs = false;
+            for id in english.keys() {
+                let reading = released.reading(id);
+                assert_eq!(reading, json.get(id).map(String::as_str), "{}: {id}", catalog.id);
+                shown_differs |= reading.is_some_and(|reading| reading != released.text(id));
+            }
+            assert!(shown_differs, "{}: some text is shown in display order, or this test proves nothing", catalog.id);
+        }
     }
 
     #[test]
@@ -879,6 +992,27 @@ mod tests {
     }
 
     #[test]
+    fn binary_airfoil_errors_keep_the_filename_in_commands_and_previews() {
+        install();
+        let id = "diagnostic.airfoil_binary_file";
+        let english = "Insert Airfoil needs a Selig or Lednicer .dat coordinate file. This file contains binary data.";
+        assert_eq!(Locale::for_language("en").text(id), english);
+        let message = format!("wing.png: {english}");
+        for language in ["en-GB", "ar", "de", "he", "ja", "ko", "vi", "zh"] {
+            let _scope = scope(language);
+            let translated = Locale::for_language(language).text(id);
+            assert_ne!(translated, english, "{language}");
+            let expected = format!("wing.png: {translated}");
+            assert_eq!(super::tr_engine_error(&message), expected);
+            assert_eq!(super::tr_diagnostic(&message), expected);
+            let repeated = format!("{english}.png: {english}");
+            let expected = format!("{english}.png: {translated}");
+            assert_eq!(super::tr_engine_error(&repeated), expected);
+            assert_eq!(super::tr_diagnostic(&repeated), expected);
+        }
+    }
+
+    #[test]
     fn open_rim_blend_hint_is_translated_in_command_and_timeline_errors() {
         install();
         let _scope = scope("de");
@@ -908,6 +1042,36 @@ mod tests {
             assert_eq!(Locale::for_language("en").diagnostic(&message), message);
         }
         assert_eq!(super::tr_engine_error(english), Locale::for_language("de").text(id));
+    }
+
+    /// A drawing dimension refused because it would read 0 gives its reason in the interface
+    /// language (#34609): the panel showed a Spanish lead-in followed by the engine's English. Each
+    /// reason the engine gives is the English text of its catalog message, and the Dimension tool's
+    /// panel (`tr_diagnostic`) puts the translation in its place, keeping what comes around it.
+    #[test]
+    fn a_drawing_dimension_that_reads_0_is_refused_in_the_interface_language() {
+        use super::LocaleNames;
+        use solidcraft_engine::doc::drawing::measure;
+
+        install();
+        for (engine, id) in [
+            (measure::READS_ZERO_HORIZONTAL, "diagnostic.drawing_dimension_reads_zero_horizontal"),
+            (measure::READS_ZERO_VERTICAL, "diagnostic.drawing_dimension_reads_zero_vertical"),
+            (measure::READS_ZERO_ALONG, "diagnostic.drawing_dimension_reads_zero_along"),
+            (measure::READS_ZERO_END_ON, "diagnostic.drawing_dimension_reads_zero_end_on"),
+        ] {
+            assert_eq!(Locale::for_language("en").text(id), engine, "{id}");
+            let message = format!("drawing view: {engine}");
+            assert_eq!(Locale::for_language("en").diagnostic(&message), message);
+            for language in ["es", "de", "ja", "zh", "ko", "vi", "ar", "he"] {
+                let locale = Locale::for_language(language);
+                let translated = locale.text(id);
+                assert_ne!(engine, translated, "{language} {id}");
+                assert_eq!(locale.diagnostic(&message), format!("drawing view: {translated}"), "{language} {id}");
+            }
+            let _scope = scope("es");
+            assert_eq!(super::tr_diagnostic(engine), Locale::for_language("es").text(id));
+        }
     }
 
     #[test]
@@ -1354,6 +1518,28 @@ mod tests {
                 assert_ne!(translated, message, "{language}: {reason:?} must be translated");
                 assert!(!translated.contains(reason), "{language}: English reason left in {translated}");
             }
+        }
+    }
+
+    #[test]
+    fn sheet_recognition_refusals_translate_with_literal_face_and_point() {
+        install();
+        for message in [
+            "Cannot recognise sheet metal: a hem or fold follows a bend at face `F4:side` at (1.000, 2.000, 3.000). This torus face curves in two directions and cannot be unfolded. The solid is unchanged. Pick this face in Skip Faces to leave it out.",
+            "Cannot recognise sheet metal: face `F4:side` at (1.000, 2.000, 3.000) is not accounted for by a panel, bend, roll or sheet edge. The solid is unchanged. The same goes for: `F5` (4.000, 5.000, 6.000), `F6` (7.000, 8.000, 9.000). Pick all of these faces in Skip Faces to leave them out.",
+            "Material is missing from the recognised sheet at face `F4:side` at (1.000, 2.000, 3.000). This torus face curves in two directions and cannot be unfolded. This saved recognition keeps its previous result.",
+            "Material is missing from the recognised sheet at face `F4:side` at (1.000, 2.000, 3.000). The face is not accounted for by a panel, bend, roll or sheet edge. This saved recognition keeps its previous result.",
+        ] {
+            let wrapped = format!("sheet.recognize: {message}; another warning");
+            assert_eq!(Locale::for_language("en").diagnostic(&wrapped), wrapped);
+            let translated = Locale::for_language("de").diagnostic(&wrapped);
+            assert_ne!(translated, wrapped);
+            assert!(translated.contains("`F4:side`") && translated.contains("(1.000, 2.000, 3.000)"), "{translated}");
+            assert!(!translated.contains("Skip Faces"), "the way out is translated too: {translated}");
+            if message.contains("The same goes for") {
+                assert!(translated.contains("`F5` (4.000, 5.000, 6.000), `F6` (7.000, 8.000, 9.000)"), "{translated}");
+            }
+            assert!(translated.starts_with("sheet.recognize: ") && translated.ends_with("; another warning"));
         }
     }
 
@@ -1810,6 +1996,89 @@ mod tests {
         }
     }
 
+    /// The figures in a text, as digit strings: `1,048,576`, `1 048 576` and `1.048.576` all read
+    /// `1048576`, and a number below two digits is left out (it is mostly a count word).
+    fn figures(text: &str) -> BTreeSet<String> {
+        let chars: Vec<char> = text.chars().collect();
+        let mut result = BTreeSet::new();
+        let mut current = String::new();
+        let mut i = 0;
+        let mut in_name = false;
+        while i < chars.len() {
+            let c = chars[i];
+            match c {
+                '{' => in_name = true,
+                '}' => in_name = false,
+                _ if in_name => {}
+                _ if c.is_ascii_digit() => current.push(c),
+                ',' | '.' | ' ' | '\u{a0}' | '\u{202f}' | '\u{2009}' | '\u{2019}' | '\'' if !current.is_empty() => {
+                    let group = &chars[(i + 1).min(chars.len())..];
+                    let digits = group.iter().take_while(|d| d.is_ascii_digit()).count();
+                    if digits != 3 {
+                        if current.len() >= 2 {
+                            result.insert(std::mem::take(&mut current));
+                        }
+                        current.clear();
+                    }
+                }
+                _ => {
+                    if current.len() >= 2 {
+                        result.insert(std::mem::take(&mut current));
+                    }
+                    current.clear();
+                }
+            }
+            i += 1;
+        }
+        if current.len() >= 2 {
+            result.insert(current);
+        }
+        result
+    }
+
+    /// A message that states a limit (a depth, a byte count, a port, a pixel count) must state the
+    /// same figures in every language. A translation written for an older limit kept saying 16 path
+    /// bounces and a 128-byte name after the app moved to 64 and 512, and an example command with
+    /// port 7878 while the default is 27878; nothing checked the numbers. These messages are read
+    /// against English, and English against the constants the app enforces.
+    #[test]
+    fn translations_of_limit_messages_state_the_figures_english_states() {
+        install();
+        let english: Messages = serde_json::from_str(ENGLISH.source).unwrap();
+        let ids = [
+            "ai.prefs.control_port_note",
+            "prefs.plugin_resource_limits_note",
+            "prefs.sketch.max_points_note",
+            "render.cpu_body_missing",
+            "render.cpu_environment_bounds",
+            "render.cpu_path_help",
+            "render.cpu_progressive_limits",
+            "render.image_too_large",
+            "render.output_presentation_limits",
+            "render.studio_environment_bounds",
+            "view_gizmo.too_detailed",
+        ];
+        let path_depth = solidcraft_engine::render::job::MAX_PATH_DEPTH.to_string();
+        assert!(figures(&english["render.cpu_path_help"]).contains(&path_depth), "render.cpu_path_help must name the path depth limit {path_depth}");
+        let mut wrong = Vec::new();
+        for catalog in LOCALES {
+            let messages: Messages = serde_json::from_str(catalog.source).unwrap();
+            for id in ids {
+                let (Some(text), Some(original)) = (messages.get(id), english.get(id)) else { continue };
+                let stated = figures(text);
+                let missing: Vec<String> = figures(original).into_iter().filter(|number| !stated.contains(number)).collect();
+                if !missing.is_empty() {
+                    wrong.push(format!("{} {id}: does not state {}", catalog.id, missing.join(", ")));
+                }
+                // The example command carries the default port too, and a digit-set check cannot see a port typed as 7878.
+                if id == "ai.prefs.control_port_note" && !text.contains("127.0.0.1:27878") {
+                    wrong.push(format!("{} {id}: the example command does not use 127.0.0.1:27878", catalog.id));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "translations that disagree with English on a limit:\n{}", wrong.join("\n"));
+    }
+
     /// A toolbar tab or panel reaches the UI as a bare source string (`toolbar::TABS`,
     /// `CommandSpec::tab` / `.panel`) and is resolved only by `label()`'s English-text lookup, so
     /// a heading missing from `en.json` can never translate in any locale. There are a dozen of
@@ -1910,6 +2179,29 @@ mod tests {
                 assert_eq!(placeholders(&text), placeholders(original), "{}: {id}", catalog.id);
             }
         }
+    }
+
+    /// A catalog is JSON, so a line break in a message is written `\n`. Written `\\n` it is the two
+    /// characters backslash and n, and the tooltip shows them in the middle of its text. Two
+    /// Brazilian Portuguese tooltips did that. English writes no such sequence, so no translation
+    /// may either.
+    #[test]
+    fn no_translation_shows_an_escape_sequence_as_text() {
+        install();
+        let english: Messages = serde_json::from_str(ENGLISH.source).unwrap();
+        let mut wrong = Vec::new();
+        for catalog in LOCALES {
+            let messages: Messages = serde_json::from_str(catalog.source).unwrap();
+            for (id, text) in messages {
+                let original = english.get(&id).map(String::as_str).unwrap_or_default();
+                for escape in ["\\n", "\\r", "\\t", "\\\""] {
+                    if text.contains(escape) && !original.contains(escape) {
+                        wrong.push(format!("{} {id}: shows {escape} as text", catalog.id));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "translations that show an escape sequence as text:\n{}", wrong.join("\n"));
     }
 
     /// `label()` resolves a literal by its English text (or, failing that, an id); `text()` only

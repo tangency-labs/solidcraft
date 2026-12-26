@@ -144,11 +144,13 @@ fn closest_tool<'a>(defs: &'a [Value], name: &str) -> Option<&'a str> {
     if name.len() > 64 {
         return None;
     }
+    let lower = name.to_ascii_lowercase();
     defs.iter()
         .filter_map(|d| d["name"].as_str())
         .filter_map(|t| {
-            let d = edit_distance(name, t);
-            (d <= 2).then_some((d, t))
+            let max_d = (t.chars().count() / 3).clamp(1, 2);
+            let d = edit_distance(&lower, &t.to_ascii_lowercase());
+            (d <= max_d).then_some((d, t))
         })
         .min_by_key(|&(d, _)| d)
         .map(|(_, t)| t)
@@ -163,6 +165,8 @@ pub fn check_arguments(defs: &[Value], name: &str, args: &Value) -> Result<(), S
         {
             return format!("unknown tool `{name}` (did you mean `{closest}`?)");
         }
+        let has_execute = defs.iter().any(|d| d["name"] == "execute");
+        let has_call_command = defs.iter().any(|d| d["name"] == "call_command");
         if name.contains('.') || name.contains(':') || name.contains('_') {
             let dotted = if name.contains('.') {
                 name.to_string()
@@ -171,12 +175,19 @@ pub fn check_arguments(defs: &[Value], name: &str, args: &Value) -> Result<(), S
             } else {
                 name.replacen('_', ".", 1)
             };
-            format!(
-                "unknown tool `{name}`: engine commands are not MCP tools — call `execute` with {{\"command\": \"{dotted}\", \"params\": {{...}}}} (or `call_command` with {{\"id\": \"{dotted}\", \"params\": {{...}}}})"
-            )
-        } else {
-            format!("unknown tool `{name}`")
+            let via = match (has_execute, has_call_command) {
+                (true, true) => Some(format!(
+                    "call `execute` with {{\"command\": \"{dotted}\", \"params\": {{...}}}} (or `call_command` with {{\"id\": \"{dotted}\", \"params\": {{...}}}})"
+                )),
+                (true, false) => Some(format!("call `execute` with {{\"command\": \"{dotted}\", \"params\": {{...}}}}")),
+                (false, true) => Some(format!("call `call_command` with {{\"id\": \"{dotted}\", \"params\": {{...}}}}")),
+                (false, false) => None,
+            };
+            if let Some(via) = via {
+                return format!("unknown tool `{name}`: engine commands are not MCP tools — {via}");
+            }
         }
+        format!("unknown tool `{name}`")
     })?;
     let schema = &def["inputSchema"];
     let Some(a) = args.as_object() else { return Err(format!("{name}: arguments must be an object")) };
@@ -200,6 +211,7 @@ pub fn check_arguments(defs: &[Value], name: &str, args: &Value) -> Result<(), S
                 continue;
             }
             let valid: Vec<&str> = props.map(|p| p.keys().map(String::as_str).collect()).unwrap_or_default();
+            let hint = nearest(k, &valid).map(|s| format!(" (did you mean `{s}`?)")).unwrap_or_default();
             let valid = if valid.is_empty() { "none".to_string() } else { valid.join(", ") };
             let k_shown: String = k.chars().take(64).collect();
             if name == "measure" && k == "bodies" {
@@ -212,7 +224,7 @@ pub fn check_arguments(defs: &[Value], name: &str, args: &Value) -> Result<(), S
                     "inspect_design: unknown argument `include`; toggle sections with booleans (`bodies`, `timeline`, `sketches`, `joints`, `measure`); its arguments are: {valid}"
                 ));
             }
-            return Err(format!("{name}: unknown argument `{k_shown}`; its arguments are: {valid}"));
+            return Err(format!("{name}: unknown argument `{k_shown}`{hint}; its arguments are: {valid}"));
         };
         if v.is_null() {
             continue;
@@ -243,6 +255,23 @@ pub fn check_arguments(defs: &[Value], name: &str, args: &Value) -> Result<(), S
         }
     }
     Ok(())
+}
+
+/// The argument `key` was probably meant to be: the one of `names` a few letters away (`bodys`
+/// for `bodies`, `View` for `view`), when exactly one is nearest. A long key is not compared.
+fn nearest<'a>(key: &str, names: &[&'a str]) -> Option<&'a str> {
+    let key = key.to_ascii_lowercase();
+    if key.is_empty() || key.len() > 64 {
+        return None;
+    }
+    let near = (key.chars().count() / 4).max(2).min(key.chars().count() - 1);
+    let mut found: Vec<(usize, &str)> =
+        names.iter().map(|n| (edit_distance(&key, &n.to_ascii_lowercase()), *n)).filter(|(d, _)| *d <= near).collect();
+    found.sort_unstable();
+    match found.as_slice() {
+        [(d, n), rest @ ..] if rest.first().is_none_or(|(next, _)| next > d) => Some(n),
+        _ => None,
+    }
 }
 
 /// Check `args` against prompt `name` as `defs` list it (MCP `Prompt`): unknown prompt, missing

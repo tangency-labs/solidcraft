@@ -23,6 +23,9 @@
 // clippy.toml `allow-print-in-tests` covers only #[test] functions.
 #![allow(clippy::print_stderr)]
 
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use solidcraft_engine::geom::prelude::*;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -82,7 +85,7 @@ fn designs() -> Vec<(String, Source)> {
 /// Builds a design. A design file (also a design saved as JSON) is opened, and a script is run. A
 /// `.sc` file (or one of an older extension) is opened whether it holds a container or JSON.
 fn load(source: &Source) -> Result<Session, String> {
-    let mut s = solidcraft_engine_app::session();
+    let mut s = crate::cli_support::session();
     let script = match source {
         Source::Sample(script) => script(),
         Source::File(path) if solidcraft_engine::io::is_design_container_path(path) => {
@@ -92,7 +95,7 @@ fn load(source: &Source) -> Result<Session, String> {
             return Ok(s);
         }
         Source::File(path) if path.file_name().is_some_and(|n| n == "recipe.json") => {
-            let out = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli")).arg("recipe").arg(path).output().map_err(|e| e.to_string())?;
+            let out = crate::cli_support::command().arg("recipe").arg(path).output().map_err(|e| e.to_string())?;
             if !out.status.success() {
                 return Err(format!("recipe: {}", String::from_utf8_lossy(&out.stderr).trim()));
             }
@@ -215,6 +218,31 @@ fn face_label(st: &ModelState, body: usize, face: usize) -> String {
     }
 }
 
+/// The body the edge `name`, picked at `p`, of a fillet or chamfer is on. One fillet can round edges
+/// of several bodies, so each edge is looked for on its own, as the feature does: on the body it
+/// names, else on the one body where the name finds an edge, or where it finds one at the pick
+/// when several bodies have the name. Where no body has it, the body nearest the pick, on which it
+/// is then reported as gone.
+fn blend_edge_body<'a>(st: &'a ModelState, body: &Option<solidcraft_engine::doc::BodyName>, name: &str, p: Vec3) -> Option<&'a ModelBody> {
+    if body.is_none() {
+        let hits: Vec<(&ModelBody, bool)> = st
+            .bodies
+            .iter()
+            .filter(|b| !b.body.is_mesh())
+            .filter_map(|b| naming::locate_edge(b, name, p).ok().map(|hit| (b, hit.on_point)))
+            .collect();
+        let at_pick: Vec<&ModelBody> = hits.iter().filter(|(_, on)| *on).map(|(b, _)| *b).collect();
+        match (hits.as_slice(), at_pick.as_slice()) {
+            ([(b, _)], _) => return Some(b),
+            (_, [b]) => return Some(b),
+            // The feature takes none of them: it asks for the edge to be picked again.
+            ([_, ..], _) => return None,
+            ([], _) => {}
+        }
+    }
+    solidcraft_engine::doc::blend_target(st, body, &[p]).ok().and_then(|i| st.bodies.get(i))
+}
+
 /// Every name feature `f` stores, with what it finds in the model before it, as a feature
 /// rebuilding finds it, and whether it finds anything.
 fn record_refs(out: &mut Vec<(String, bool)>, s: &Session, f: &Feature) {
@@ -242,8 +270,17 @@ fn record_refs(out: &mut Vec<(String, bool)>, s: &Session, f: &Feature) {
     }
     // Edges a feature picks by point and stores by name.
     if f.edge_names.iter().any(|n| !n.is_empty()) {
+        // A fillet or chamfer reads a name `locate_edge` doesn't find in more ways (a wall that took
+        // another name since, #37119). Only an edge the pick lies on counts here: one that merely
+        // took the lost edge's place is still reported as gone.
+        let as_blended = |b: &ModelBody, k: usize| match &f.kind {
+            FeatureKind::Fillet { edges, .. } | FeatureKind::Chamfer { edges, .. } => {
+                solidcraft_engine::doc::blend_edge_by_name(b, f, edges, k).filter(|hit| hit.on_point)
+            }
+            _ => None,
+        };
         let edge = |out: &mut Vec<(String, bool)>, b: &ModelBody, k: usize, n: &str, p: Vec3| {
-            let (found, ok) = match naming::locate_edge(b, n, p) {
+            let (found, ok) = match naming::locate_edge(b, n, p).or_else(|e| as_blended(b, k).ok_or(e)) {
                 Ok(hit) => (
                     format!(
                         "{} edge {}{}",
@@ -261,15 +298,12 @@ fn record_refs(out: &mut Vec<(String, bool)>, s: &Session, f: &Feature) {
         match &f.kind {
             FeatureKind::Fillet { edges, body, .. } | FeatureKind::Chamfer { edges, body, .. } => {
                 let pts: Vec<Vec3> = solidcraft_engine::doc::plain(edges);
-                match solidcraft_engine::doc::blend_target(&before, body, &pts).ok().and_then(|i| before.bodies.get(i)) {
-                    Some(b) => {
-                        for (k, p) in pts.iter().enumerate() {
-                            if let Some(n) = named(k) {
-                                edge(out, b, k, n, *p);
-                            }
-                        }
+                for (k, p) in pts.iter().enumerate() {
+                    let Some(n) = named(k) else { continue };
+                    match blend_edge_body(&before, body, n, *p) {
+                        Some(b) => edge(out, b, k, n, *p),
+                        None => out.push((format!("{who} edge {k} `{n}` -> no body to round"), false)),
                     }
-                    None => out.push((format!("{who} edges: no body to round"), false)),
                 }
             }
             FeatureKind::SheetConvert { body, bends, .. } => match before.body(body) {
@@ -521,7 +555,7 @@ fn t4812_builds_side_by_side_place_alike_to_the_bit() {
     let (_, source) = designs().into_iter().find(|(n, _)| n == name).expect("t4812 is in the corpus");
     let places = || -> Vec<(String, [u64; 4])> {
         let s = load(&source).unwrap_or_else(|e| panic!("{name} does not load: {e}"));
-        build(&s).names.iter().map(|(n, at)| (n.clone(), at.map(f64::to_bits))).collect()
+        build(s).names.iter().map(|(n, at)| (n.clone(), at.map(f64::to_bits))).collect()
     };
     let builds: Vec<Vec<(String, [u64; 4])>> = std::thread::scope(|scope| {
         let builds: Vec<_> =
@@ -666,9 +700,20 @@ fn record_reads_report() -> Option<String> {
     Some(out)
 }
 
-fn build(s: &Session) -> Build {
+/// The build of `s`: its names and how it saves, as the design was opened, then what its stored
+/// names find. A design saved rolled back is rolled to its end for those: the steps after the
+/// marker are not built where it was saved, and their names must find their faces and edges once
+/// they are.
+fn build(mut s: Session) -> Build {
     let names = s.model.state().bodies.iter().flat_map(placed_names).collect();
+    let saves_alike = saves_alike(&s);
     let mut refs = Vec::new();
+    if s.doc.marker.is_some()
+        && let Err(e) = s.execute("timeline.roll_to_end", &json!({}))
+    {
+        refs.push((format!("the design does not roll to its end: {e}"), false));
+    }
+    let s = &s;
     for f in s.doc.features.iter().filter(|f| !f.suppressed) {
         let from = refs.len();
         record_refs(&mut refs, s, f);
@@ -678,7 +723,7 @@ fn build(s: &Session) -> Build {
             refs.iter_mut().skip(from).for_each(|(_, ok)| *ok = true);
         }
     }
-    Build { names, refs, saves_alike: saves_alike(s) }
+    Build { names, refs, saves_alike }
 }
 
 /// Where two builds name their faces and edges apart (at most `cap` of them): a name only one
@@ -720,6 +765,51 @@ const UNSTABLE: [(&str, &str); 1] = [(
     "regressions/closed_sweep_torus_cut",
     "the halves of each swept wall lie level along every axis, so which is `#1` and which `#2` follows the order the kernel gives the faces in, which changes from one build to the next",
 )];
+
+/// What fails today, one design and one problem a line: (design, how its problem starts, why). It is
+/// printed, not failed on. Any other problem fails the test, of these designs too, and so does a
+/// line here whose problem is gone. It is kept here and not in `tests/KNOWN_FAILING_TESTS`, which
+/// lists whole tests: there, one design that fails hid every design that failed after it.
+const KNOWN: [(&str, &str, &str); 2] = [
+    (
+        "regressions/fuzz_seed_158_shell",
+        "does not load: step 8 (solid.shell): ",
+        "#24551: two cylinders cross under the open face, and the gap in the offset's loops there cannot be bridged (solidcore#3454); never built",
+    ),
+    (
+        "fixtures/delete-face-ring-curved-wall-refused-0.70.0",
+        "stored names that find nothing, in features that build:\n  ref Delete (6) face 1 `F5:blend(F2:+z|F2:-y)` -> gone",
+        "the wall that round ends on was made a cylinder after the round was picked, so the round has another name now; Delete Face finds it by its point (#14206), and `the_floor_rounds_0_70_0_refused_beside_a_curved_wall_come_off_when_rebuilt` checks the volume",
+    ),
+];
+
+/// Of `problems` (design, what is wrong), those `known` does not list, then the lines of `known`
+/// whose design is one of `designs` but whose problem is gone.
+fn not_known(problems: &[(String, String)], designs: &[&str], known: &[(&str, &str, &str)]) -> Vec<String> {
+    let is = |(design, starts, _): &(&str, &str, &str), (name, what): &(String, String)| design == name && what.starts_with(starts);
+    let new = problems.iter().filter(|p| !known.iter().any(|k| is(k, p))).map(|(name, what)| format!("{name}: {what}"));
+    let gone = known
+        .iter()
+        .filter(|k| designs.contains(&k.0) && !problems.iter().any(|p| is(k, p)))
+        .map(|(design, starts, _)| format!("{design}: KNOWN lists a problem it no longer has, remove it: {starts}"));
+    new.chain(gone).collect()
+}
+
+/// A problem [`KNOWN`] lists hides neither another design's problem nor another one of its own
+/// design, and a line whose problem is gone is reported.
+#[test]
+fn a_known_problem_hides_no_other() {
+    let known = [("a", "does not load: step 8", "why")];
+    let p = |name: &str, what: &str| (name.to_owned(), what.to_owned());
+    let listed = p("a", "does not load: step 8 (solid.shell): refused");
+    assert!(not_known(std::slice::from_ref(&listed), &["a", "b"], &known).is_empty());
+    assert_eq!(not_known(&[listed.clone(), p("b", "does not load: step 8")], &["a", "b"], &known), ["b: does not load: step 8"]);
+    assert_eq!(not_known(&[listed, p("a", "two builds name it apart")], &["a"], &known), ["a: two builds name it apart"]);
+    let gone = not_known(&[p("a", "does not load: step 2")], &["a"], &known);
+    assert!(gone.len() == 2 && gone[0] == "a: does not load: step 2" && gone[1].contains("remove it"), "{gone:?}");
+    // A run without the design (the sample) says nothing of it.
+    assert!(not_known(&[], &["b"], &known).is_empty());
+}
 
 /// The designs that take longest to build, heaviest first, with one build's time (ci profile,
 /// `load` and `build` of this test with one worker, 2026-11-21). Each of the 38 designs that took
@@ -787,14 +877,53 @@ fn a_sample_of_the_corpus_names_alike_every_build_and_fails_where_a_reference_is
     check(designs, false);
 }
 
-/// The whole corpus. Nightly only (`.config/nextest.toml`); every merge checks [`SAMPLE`].
+/// The designs of `corpus` whose files `paths` lists (from the repository's root, separated by
+/// spaces). A listed file that is not there is passed over: the change deleted it. One that is
+/// there but that the corpus does not read is an error.
+fn only_listed(corpus: Vec<(String, Source)>, paths: &str) -> Vec<(String, Source)> {
+    let root = root();
+    let mut listed: Vec<PathBuf> = paths.split_whitespace().map(|p| root.join(p)).filter(|p| p.exists()).collect();
+    let found: Vec<(String, Source)> = corpus
+        .into_iter()
+        .filter(|(_, source)| match source {
+            Source::File(path) => listed.iter().position(|p| p == path).map(|i| listed.swap_remove(i)).is_some(),
+            Source::Sample(_) => false,
+        })
+        .collect();
+    assert!(listed.is_empty(), "NAMING_CORPUS_DESIGNS lists files the corpus does not read: {listed:?}");
+    found
+}
+
+/// A list of design files picks those designs and no others, and a deleted one is passed over.
+#[test]
+fn a_list_of_files_picks_their_designs() {
+    let names = |paths: &str| only_listed(designs(), paths).into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+    assert_eq!(
+        names("tests/oracle/73-sm-hem/recipe.json examples/deleted.json examples/acceptance/sensor_enclosure.json "),
+        ["examples/sensor_enclosure", "oracle/73-sm-hem"]
+    );
+    assert!(names("examples/deleted.json").is_empty());
+    assert!(std::panic::catch_unwind(|| names("Cargo.toml")).is_err(), "a file the corpus does not read is an error");
+}
+
+/// The whole corpus. Nightly (`.config/nextest.toml`) and in a merge batch that changes an example
+/// design or this file (`naming_corpus_paths` in `.github/workflows/ci.yml`); every merge checks
+/// [`SAMPLE`]. A pull request that adds or changes designs checks those alone:
+/// `NAMING_CORPUS_DESIGNS` lists their files (`naming_design_paths` there).
 #[test]
 fn corpus_designs_name_alike_every_build_and_fail_where_a_reference_is_gone() {
     let designs = designs();
     for heavy in HEAVIEST {
         assert!(designs.iter().any(|(name, _)| name == heavy), "HEAVIEST lists `{heavy}`, which is not in the corpus any more");
     }
-    check(designs, true);
+    match std::env::var("NAMING_CORPUS_DESIGNS") {
+        Ok(paths) if !paths.trim().is_empty() => {
+            let designs = only_listed(designs, &paths);
+            eprintln!("NAMING_CORPUS_DESIGNS: {} design(s) checked", designs.len());
+            check(designs, false);
+        }
+        _ => check(designs, true),
+    }
 }
 
 /// Every design of `designs` loads, two builds name it alike and its stored names find what they
@@ -822,7 +951,7 @@ fn check(designs: Vec<(String, Source)>, whole: bool) {
         for _ in 0..workers {
             scope.spawn(|| {
                 while let Some(&(d, which)) = jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                    let got = load(&designs[d].1).map(|s| build(&s));
+                    let got = load(&designs[d].1).map(build);
                     builds.lock().unwrap_or_else(|e| e.into_inner()).insert((d, which), got);
                 }
             });
@@ -879,29 +1008,38 @@ fn check(designs: Vec<(String, Source)>, whole: bool) {
             problems.push(e);
         }
     }
+    let mut of_designs: Vec<(String, String)> = Vec::new();
     for (name, got) in &results {
+        let mut wrong = |what: String| of_designs.push((name.clone(), what));
         let (first, second) = match got {
             Ok(builds) => builds,
             Err(e) => {
-                problems.push(format!("{name}: does not load: {e}"));
+                wrong(format!("does not load: {e}"));
                 continue;
             }
         };
         // Both builds save, open and save again. One problem is enough, from either of them.
         if let Some(e) = first.saves_alike.as_ref().err().or(second.saves_alike.as_ref().err()) {
-            problems.push(format!("{name}: {e}"));
+            wrong(e.clone());
         }
         let lost: Vec<&str> = first.refs.iter().filter(|(_, ok)| !ok).map(|(r, _)| r.as_str()).collect();
         if !lost.is_empty() {
-            problems.push(format!("{name}: stored names that find nothing, in features that build:\n  {}", lost.join("\n  ")));
+            wrong(format!("stored names that find nothing, in features that build:\n  {}", lost.join("\n  ")));
         }
         let apart = differences(first, second, 40);
         if !apart.is_empty() {
             match UNSTABLE.iter().find(|(design, _)| design == name) {
                 Some((_, why)) => eprintln!("{name} (not checked: {why}):\n  {}", apart.join("\n  ")),
-                None => problems.push(format!("{name}: two builds name it apart (first, then second):\n  {}", apart.join("\n  "))),
+                None => wrong(format!("two builds name it apart (first, then second):\n  {}", apart.join("\n  "))),
             }
         }
     }
-    assert!(problems.is_empty(), "{} of {} design(s) of the corpus:\n{}", problems.len(), results.len(), problems.join("\n"));
+    for (name, what) in &of_designs {
+        if let Some((_, _, why)) = KNOWN.iter().find(|(design, starts, _)| design == name && what.starts_with(starts)) {
+            eprintln!("{name} (known, {why}): {what}");
+        }
+    }
+    let checked: Vec<&str> = results.iter().map(|(name, _)| name.as_str()).collect();
+    problems.extend(not_known(&of_designs, &checked, &KNOWN));
+    assert!(problems.is_empty(), "{} problem(s) in {} design(s) of the corpus:\n{}", problems.len(), results.len(), problems.join("\n"));
 }

@@ -145,6 +145,8 @@ impl Fixture {
             edges,
             centre: false,
             end_of_first: None,
+            extreme: None,
+            extreme_along: None,
             path: Vec::new(),
         }
     }
@@ -166,12 +168,14 @@ impl Fixture {
             decimals: 2,
             override_text,
             tolerance: None,
+            role: Default::default(),
             last_good: None,
             from_model: None,
             text_height: None,
             length_format: None,
             first_end: None,
             second_end: None,
+            extension_from_point: false,
         })]);
         self.d.validate().unwrap();
         id
@@ -319,7 +323,7 @@ fn a_circle_and_an_arc_read_their_radius_and_diameter() {
     let fillet = f.add(front, radial(&arc, false), None);
     let r = f.resolve(across);
     assert_reads(&r, 12.0, false);
-    assert_eq!(r.text.as_deref(), Some("Ø12.00"));
+    assert_eq!(r.text.as_deref(), Some("⌀12.00"));
     assert!(r.exact, "{r:?}");
     let centre = Vec3::new(40.0, 0.0, 15.0);
     assert!(r.points[0].dist(centre) < EPS, "the centre: {r:?}");
@@ -470,6 +474,8 @@ fn one_piece_of_a_name_is_that_edge() {
         edges: vec![rim.name],
         centre: true,
         end_of_first: None,
+        extreme: None,
+        extreme_along: None,
         path: Vec::new(),
     });
     let up = DimensionKind::Linear { a: f.corner([0.0, 0.0, 0.0]), b: centre, direction: LinearDirection::Vertical, reading: Reading::Projected };
@@ -608,6 +614,8 @@ fn a_holes_centre_is_found_through_its_rim() {
         edges: vec![rim.name],
         centre: true,
         end_of_first: None,
+        extreme: None,
+        extreme_along: None,
         path: Vec::new(),
     });
     let to_centre = |f: &mut Fixture, direction| {
@@ -644,6 +652,8 @@ fn a_suppressed_or_failed_feature_is_not_lost() {
         edges: vec![rim.name.clone()],
         centre: true,
         end_of_first: None,
+        extreme: None,
+        extreme_along: None,
         path: Vec::new(),
     });
     let to_centre =

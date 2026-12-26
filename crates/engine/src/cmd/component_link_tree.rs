@@ -256,9 +256,17 @@ impl SourceTree {
             }
             // What a ratio or a cam's table is worked out from is the linked design's geometry,
             // so both are carried as that design last worked them out, and Update Links reads
-            // them again. A cam keeps its table and says that it is one.
+            // them again. A cam keeps its table and says that it is one. An offset's expression
+            // names that design's parameters, so the offset is carried as a number, like the
+            // joints' expressions are.
             let cam = l.is_cam();
-            self.links.push(MotionLink { coupling: None, lift: if cam { l.lift.clone() } else { Vec::new() }, carried_cam: cam, ..l.clone() });
+            self.links.push(MotionLink {
+                coupling: None,
+                lift: if cam { l.lift.clone() } else { Vec::new() },
+                carried_cam: cam,
+                offset_expr: None,
+                ..l.clone()
+            });
         }
         self.fixed = solidcraft_doc::joints::solve(doc, st).fixed.iter().copied().filter(|o| placed.contains(o)).collect();
         self
@@ -288,27 +296,11 @@ pub(super) struct SyncedDoc {
 }
 
 /// Rename component `id` as `component.rename` does: its placements still named after it
-/// ("Old:2") follow. A name another placement of this design has already ("Pin:1", where the
-/// design has a part of that name of its own) is not taken twice: the placement gets the first
-/// free number instead, as a new one would, since commands find a placement by its name.
+/// ("Old:2") follow, and a name another placement of this design has already is not taken twice.
 fn rename(d: &mut Document, id: u64, name: &str) {
     let Some(c) = d.components.iter_mut().find(|c| c.id == id) else { return };
     let old = std::mem::replace(&mut c.name, name.to_string());
-    let mut taken: HashSet<String> = d.occurrences.iter().map(|o| o.name.clone()).collect();
-    let mut free = 1usize;
-    for o in d.occurrences.iter_mut().filter(|o| o.component == id) {
-        let k = o.name.strip_prefix(old.as_str()).and_then(|rest| rest.strip_prefix(':'));
-        if let Some(k) = k.filter(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit())) {
-            let mut new = format!("{name}:{k}");
-            while taken.contains(&new) {
-                new = format!("{name}:{free}");
-                free += 1;
-            }
-            taken.remove(&o.name);
-            taken.insert(new.clone());
-            o.name = new;
-        }
-    }
+    crate::cmd::component::rename_placements(d, id, &old, name);
 }
 
 /// The most components and occurrences of a linked design that a link keeps as a subassembly.

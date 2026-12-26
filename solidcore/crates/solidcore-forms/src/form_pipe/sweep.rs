@@ -332,11 +332,34 @@ mod transport_pin {
             if case % 89 == 0 {
                 u = b;
             }
-            assert_eq!(
-                bits(transport(u, a, b)),
-                bits(oracle(u, a, b)),
-                "{u:?} {a:?} {b:?}"
-            );
+            let dot = a.dot(b).clamp(-1.0, 1.0);
+            if dot >= 0.0 || dot < -1.0 + 1e-10 {
+                assert_eq!(
+                    bits(transport(u, a, b)),
+                    bits(oracle(u, a, b)),
+                    "{u:?} {a:?} {b:?}"
+                );
+            } else if case % 89 != 0 {
+                // Past a quarter turn the kernel writes 1 + a · b as |a × b|² / (1 - a · b),
+                // so the two agree only to the oracle's own rounding: its 1 + a · b is off by
+                // up to ~2 ulp of 1, a relative 2 EPS / (1 + a · b), on a term of size up to
+                // (1 - a · b) |u| <= 2 |u| in a turned u of length |u| across b.
+                let carried = transport(u, a, b).unwrap();
+                let old = oracle(u, a, b).unwrap();
+                let bound = 16.0 * f64::EPSILON / (1.0 + dot) + 1e-14;
+                assert!(
+                    (carried - old).length() <= bound,
+                    "{u:?} {a:?} {b:?}: {carried:?} vs {old:?}"
+                );
+            } else {
+                // A carried direction along the next tangent (u = b, not across a): the two
+                // still agree on whether a perpendicular is left.
+                assert_eq!(
+                    transport(u, a, b).is_ok(),
+                    oracle(u, a, b).is_ok(),
+                    "{u:?} {a:?} {b:?}"
+                );
+            }
         }
     }
 }

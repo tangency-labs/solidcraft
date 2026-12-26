@@ -853,7 +853,7 @@ pub fn coaxial(a: &BlendQuadric, b: &BlendQuadric, tol: f64, reach: f64) -> Opti
     let point_b = matches!(b.kind, Q::Sphere | Q::Point);
     let axis_a = matches!(a.kind, Q::Cylinder | Q::Cone | Q::Line | Q::Torus);
     let axis_b = matches!(b.kind, Q::Cylinder | Q::Cone | Q::Line | Q::Torus);
-    let ang_tol = tol / reach.max(tol);
+    let ang_tol = crate::geom::tol::lean_sine(reach, tol);
 
     if point_a && point_b {
         let d = b.point - a.point;
@@ -1165,7 +1165,7 @@ pub fn classify_blend_spine(centre: Point3, tol: f64, blend: &mut ExactBlend) {
         return;
     }
 
-    let ang_tol = tol / reach.max(tol);
+    let ang_tol = crate::geom::tol::lean_sine(reach, tol);
     let (ea, eb) = (a.kind, b.kind);
 
     // two planes: a line
@@ -1793,6 +1793,36 @@ pub fn circle_chord_feet(blend: &ExactBlend) -> Option<(Point2, [Point2; 2])> {
         return None;
     }
     Some((spine, feet))
+}
+
+/// The wedge between the faces' tangents at a circle chamfer's feet ([`circle_chord_feet`]),
+/// each face's normal there turned towards the other foot. For a distance and an angle, whose
+/// spine may lie on or behind the face the angle is measured from (`HeldAngle`): the direction
+/// from a foot to the spine is then none or the outward one. `None` where the feet have none.
+#[must_use]
+pub fn circle_chord_wedge(blend: &ExactBlend) -> Option<f64> {
+    let (_, [f1, f2]) = circle_chord_feet(blend)?;
+    let (a, d) = (blend.point, blend.dir);
+    let mut inward = [Point2::new(0.0, 0.0); 2];
+    for (((n, face), foot), other) in inward
+        .iter_mut()
+        .zip(&blend.faces)
+        .zip([f1, f2])
+        .zip([f2, f1])
+    {
+        let (x, y) = match meridian(face, a, d)? {
+            Meridian::Line { e, .. } => (-e.y, e.x),
+            Meridian::Circle { c, .. } => (foot.x - c.x, foot.y - c.y),
+        };
+        let to = x * (other.x - foot.x) + y * (other.y - foot.y);
+        let l = det::hypot(x, y).copysign(to);
+        if !(l.is_finite() && l != 0.0) {
+            return None;
+        }
+        *n = Point2::new(x / l, y / l);
+    }
+    let [n1, n2] = inward;
+    Some(core::f64::consts::PI - det::acos((n1.x * n2.x + n1.y * n2.y).clamp(-1.0, 1.0)))
 }
 
 /// Not the fork (#17875): the surface a chamfer of the circle class lies on, from its

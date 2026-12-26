@@ -65,7 +65,7 @@ impl<'de> Deserialize<'de> for SilhouetteCamera {
         let camera =
             Camera { target: named.target, yaw: named.yaw, pitch: named.pitch, distance: named.distance, fov: named.fov, ..Default::default() };
         if !camera.is_valid() || !camera.fov.is_finite() || camera.fov < 0.0 {
-            return Err(D::Error::custom(whole("the camera must be finite with a positive distance")));
+            return Err(D::Error::custom(whole(crate::cmd::browser::camera_problem(&camera))));
         }
         Ok(SilhouetteCamera(named))
     }
@@ -139,6 +139,14 @@ fn body_names<'de, D: Deserializer<'de>>(d: D) -> Result<Option<BodyNames>, D::E
 /// range read as the largest.
 fn rows<'de, D: Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
     read_with(d, "`rows` must be an integer", |v| v.as_i64().or_else(|| v.as_u64().map(|n| n.min(i64::MAX as u64) as i64)))
+}
+
+fn tangent_edges_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description": "Whether to draw the edges where two faces run smoothly into each other, as a flat face into a fillet. One that is also the outline is always drawn. Default: true.",
+        "type": "boolean",
+        "default": true
+    })
 }
 
 fn rows_schema(_: &mut SchemaGenerator) -> Schema {
@@ -382,6 +390,11 @@ pub struct ExportViewDxfParams {
     #[serde(default, deserialize_with = "curves", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "curves_schema")]
     pub curves: Option<DxfCurves>,
+    /// Whether to draw the edges where two faces run smoothly into each other, as a flat face into
+    /// a fillet. One that is also the outline is always drawn. Default: true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "tangent_edges_schema")]
+    pub tangent_edges: Option<bool>,
     /// The `.dxf` file to write. Default: the reply carries the DXF text instead.
     #[serde(default, deserialize_with = "export_path", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "path_schema")]

@@ -211,6 +211,7 @@ mod tests {
             path: "a.svg".into(),
             x: 10.0,
             y: 5.0,
+            z: 0.0,
             scale: 1.0,
             angle: 0.0,
             natural: Some((20.0, 10.0)),
@@ -220,6 +221,7 @@ mod tests {
             align: Align::Middle,
             simplify: 0.0,
             group: false,
+            dropped: false,
             auto: false,
             auto_value: None,
         }

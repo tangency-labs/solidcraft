@@ -1,6 +1,6 @@
 //! One field for geometry picked in the viewport, including the optional chain and item list.
 use crate::ui_kit::{self as kit, BackingTooltipExt as _};
-use solidcraft_ui_intent::form::{GeometryPick, PickOutcome, PickTone};
+use solidcraft_ui_intent::form::{GeometryPick, PickColour, PickOutcome, PickTone};
 
 /// The same accessible selection status for ordinary and inline geometry pickers.
 pub(super) fn selection_chip(ui: &mut egui::Ui, label: &str, text: &str, state: kit::Selection, enabled: bool) -> egui::Response {
@@ -14,14 +14,32 @@ pub(super) fn selection_chip(ui: &mut egui::Ui, label: &str, text: &str, state: 
     chip
 }
 
+/// The theme's colour for a box's picks in the view, and for the strip beside the box.
+pub(crate) fn pick_colour(colour: PickColour) -> egui::Color32 {
+    let t = solidcraft_theme::Tokens::get();
+    match colour {
+        PickColour::Selection => t.sel_face,
+        PickColour::FirstAxis => t.principal_axis_1,
+        PickColour::ThirdAxis => t.principal_axis_3,
+    }
+}
+
 pub(super) fn show(ui: &mut egui::Ui, id: &str, pick: &GeometryPick<'_>, out: &mut PickOutcome) {
     let t = solidcraft_theme::Tokens::get();
     out.shown = true;
+    // the box's colour: a strip down the left of its chip and of each of its rows
+    let strip = |ui: &egui::Ui, rect: egui::Rect| {
+        if let Some(colour) = pick.colour {
+            let at = egui::Rect::from_min_size(rect.min, egui::vec2(t.space_4, rect.height()));
+            ui.painter().rect_filled(at, 0.0, pick_colour(colour));
+        }
+    };
     kit::row(ui, pick.label, |ui| {
         ui.horizontal(|ui| {
             let chip = selection_chip(ui, pick.label, pick.prompt, kit::Selection { active: pick.active, filled: pick.filled }, pick.available)
                 .backing_on_hover_text(pick.help);
             let chip_rect = chip.rect;
+            strip(ui, chip_rect);
             out.activate = chip.clicked();
             out.chip_hovered = chip.hovered();
             if pick.clearable {
@@ -53,8 +71,9 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, pick: &GeometryPick<'_>, out: &m
         let spacing = ui.spacing().item_spacing.y;
         let row_height = kit::row_height() + spacing;
         let step = row_height + spacing;
-        // Ten rows before the list scrolls, and half the next to show that it does.
-        egui::ScrollArea::vertical().id_salt(id).max_height(step * 10.5).show_rows(ui, row_height, list.count, |ui, visible| {
+        // Ten rows (or the list's own number) before it scrolls, and half the next to show that it does.
+        let most = f32::from(list.rows.unwrap_or(10)) + 0.5;
+        egui::ScrollArea::vertical().id_salt(id).max_height(step * most).show_rows(ui, row_height, list.count, |ui, visible| {
             solidcraft_ui_registry::publish_rect(&format!("dialog:list_view:{}", pick.label), ui.clip_rect());
             // The row lit from the view is scrolled into sight (a row in sight stays put).
             if let Some(lit) = list.lit {
@@ -88,6 +107,7 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, pick: &GeometryPick<'_>, out: &m
                         None => kit::list_row_inked(ui, &key, &(list.label)(index), ink),
                     },
                 };
+                strip(ui, row.rect);
                 if list.lit == Some(index) {
                     ui.painter().set(background, egui::Shape::rect_filled(row.rect, t.radius_sm, t.hover));
                     solidcraft_ui_registry::publish_rect(&format!("dialog:lit:{key}"), row.rect);

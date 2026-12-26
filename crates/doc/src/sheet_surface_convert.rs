@@ -60,6 +60,7 @@ use solidcraft_feature_sheet_metal::{
     Anchor, Bend, Corner, CornerRelief, Cut, Datum, Development, Fold, Joint, JointKind, Lap, Panel, Query, Relief, Rigid2, Rigid3, Rip, Sheet,
     Surface, Tail, ZoneEnds, curve_through, develop, fold, tear_slit,
 };
+use solidcraft_feature_sheet_metal::{DevelopError, JointRefusal, joint_words};
 use solidcraft_kernel::api::record::brep::Loop as Bounds;
 use solidcraft_kernel::api::record::brep::history::FaceOrigin;
 use solidcraft_kernel::{Body, FaceSurface, face_surface};
@@ -67,11 +68,19 @@ use solidcraft_kernel::{Body, FaceSurface, face_surface};
 use crate::sheet::FlatWork;
 
 use crate::sheet::{BendReliefShape, ReliefShape};
-use crate::sheet_surface::{ConvertedEdge, Piece, PieceSource, Pieces, RegionOrigins, Regions, charge_sources, entry, split_sources};
+use crate::sheet_surface::{ConvertedEdge, ON_LINE, Piece, PieceSource, Pieces, RegionOrigins, Regions, charge_sources, entry, split_sources};
 use crate::{DocError, ModelBody, Result};
 
 /// Normals closer than this (radians) meet smoothly: the sheet runs on across their edge.
 const SMOOTH: f64 = 1e-6;
+
+/// The widest angle (radians) between the normals of a modelled bend and a face it runs into that
+/// can still be a hair's miss (see `tangent` in [`read_surfaces`]).
+const HAIR_TURN: f64 = 1e-2;
+
+/// A picked roll that meets a face at less than this (radians), but not smoothly, was meant to run
+/// into it: refused, as the face would otherwise be left out of the sheet.
+const NEARLY: f64 = 0.1;
 
 /// The rule's values Convert works with.
 #[derive(Clone, Copy, Debug)]
@@ -931,11 +940,9 @@ fn tear(
         // wall.
         let (edge, back) = if joint.a.panel == wall.0.panel { (&rip.edges.0, cut.0) } else { (&rip.edges.1, -cut.1) };
         let Some((point, way)) = at_end(edge) else { return Err("a rip has no edge".into()) };
-        let Some(way) = way.normalized() else { return Err("a rip's edge has no length".into()) };
-        let Some(q) = crossing(b.tangent(wall), (point + way.perp() * back, way)) else {
+        let Some(wall_at) = cad_geom::sheet_tear::rip_tangent_at(wall.0.origin, wall.0.dir, b.tangent(wall).0, point, way, back) else {
             return Err("a bend runs along the rip".into());
         };
-        let wall_at = (q - wall.0.origin).dot(wall.0.dir);
         // The rip's plane through the corner, toward the bend's own wall, in the bend's frame
         // at its `a` anchor.
         let own = if joint.a.panel == wall.0.panel { m } else { -m };
@@ -944,6 +951,70 @@ fn tear(
         *slot = (near_at, far_at, Relief::Tear { normal, offset });
     }
     Ok(Some(out))
+}
+
+/// Tears bend `b`'s end `e` (0 at its start, 1 at its length) tight against the rip plane that
+/// parts its panels from the neighbouring wall or flange at `b.ends[e]`, when the rip runs across
+/// the bend rather than alongside it. Each panel (`a` and `b`) ends where its own tangent line
+/// meets its rip's cut-back edge (falling back to the corner plane's intersection on the other
+/// side when only one panel has a rip ending there). `None` if no qualifying rip ends there.
+#[allow(clippy::too_many_arguments)]
+fn tear_rip(
+    b: &BendEdge,
+    bend: &Bend,
+    e: usize,
+    joints: &[Joint],
+    rips: &[RipEnds],
+    places: &[Rigid3],
+    t: f64,
+    near: impl Fn(Vec3, Vec3) -> bool,
+) -> Option<(f64, f64, Relief)> {
+    let v = if e == 0 { b.ends[0] } else { b.ends[1] };
+    let at_end = |pts: &[Vec2], end: usize| {
+        if end == 0 {
+            pts.first().zip(pts.get(1)).map(|(p, q)| (*p, *q - *p))
+        } else {
+            pts.last().zip(pts.iter().rev().nth(1)).map(|(p, q)| (*p, *p - *q))
+        }
+    };
+    let mut hits: [Option<(f64, Vec3)>; 2] = [None, None];
+    for (r, ends, planes, ways) in rips {
+        let Some(end) = ends.iter().position(|p| near(*p, v)) else { continue };
+        if cad_geom::sheet_tear::bend_end_alongside(b.ends[0], b.ends[1], e == 1, ways.get(end).copied(), ALONGSIDE)? {
+            continue;
+        }
+        let Some(m) = planes.get(end).copied().flatten() else { continue };
+        let Some(joint) = joints.get(*r) else { continue };
+        let JointKind::Rip(rip) = &joint.kind else { continue };
+        let turn = if end == 0 { rip.turns.first() } else { rip.turns.last() };
+        let cut = rip.lap.cuts(turn.copied().unwrap_or_default(), t);
+        for (slot, (an, side)) in hits.iter_mut().zip([(b.a, 1.0), (b.b, -1.0)]) {
+            let (edge, back, own) = if joint.a.panel == an.panel {
+                (&rip.edges.0, cut.0, m)
+            } else if joint.b.panel == an.panel {
+                (&rip.edges.1, -cut.1, -m)
+            } else {
+                continue;
+            };
+            let Some((point, way)) = at_end(edge, end) else { continue };
+            let Some(at) = cad_geom::sheet_tear::rip_tangent_at(an.origin, an.dir, b.tangent((an, side)).0, point, way, back) else {
+                continue;
+            };
+            if slot.is_none_or(|(prev, _)| if e == 0 { at > prev } else { at < prev }) {
+                *slot = Some((at, own));
+            }
+        }
+    }
+    let own = hits[0].or(hits[1])?.1;
+    let (normal, offset) = anchor_plane(places, b.a, own, v)?;
+    let (sin, cos) = bend.angle.det_sin_cos();
+    let sign = if b.toward { 1.0 } else { -1.0 };
+    let sheet = if b.toward { b.radius + t } else { b.radius };
+    let near_at = hits[0].map(|(n, _)| n).or_else(|| cad_geom::sheet_tear::plane_along_at(normal, offset, 0.0, -b.setback))?;
+    let far_at = hits[1]
+        .map(|(f, _)| f)
+        .or_else(|| cad_geom::sheet_tear::plane_along_at(normal, offset, sign * (sheet - sheet * cos), sheet * sin - b.setback))?;
+    Some((near_at, far_at, Relief::Tear { normal, offset }))
 }
 
 /// Where a bend's free end at `end` along its anchors meets each panel's tangent line, `(a, b)`,
@@ -1048,6 +1119,13 @@ fn outline_ends(sheet: &Sheet, b: &BendEdge, bend: &Bend, end: f64, tol: f64) ->
         }
         if let Some((_, s, across)) = beside {
             return Some((s, across));
+        }
+        // The panel's edge runs on along its anchor either side of the end: no side of the panel ends
+        // there. A cut-out that only touches the edge at the end (one drawn from the corner of a tear
+        // relief's slit) has sides through it, and bounds nothing of the bend (#36777).
+        let runs_on = |(p, q): ((f64, f64), (f64, f64))| on_anchor(p) && on_anchor(q) && p.0.min(q.0) < end - tol && p.0.max(q.0) > end + tol;
+        if lines.iter().flatten().flatten().any(|&l| runs_on(l)) {
+            return None;
         }
         let mut found = None;
         for &(p, q) in lines.iter().flatten().flatten() {
@@ -1289,10 +1367,21 @@ enum Reading {
 /// Measures `mb` for Recognize (#6748), as [`convert_surfaces`] reads it with
 /// [`SheetFaces::Sheet`]: its own thickness, its modelled bends' inside radii and its surface
 /// side, the side of the face at `face` or else of its largest face. A body that is no sheet of
-/// one thickness is refused, naming the thicknesses found.
+/// one thickness is refused, naming the thicknesses found. A fold Recognize can't lay flat is no
+/// part of what it reads: see [`measure_sheet_to_recognize`].
 pub fn measure_sheet_body(mb: &ModelBody, face: Option<Vec3>, skip: &[Vec3], to_world: &crate::Mat) -> Result<SheetMeasure> {
+    measure_sheet(mb, face, skip, to_world, false)
+}
+
+/// [`measure_sheet_body`] for a body a sheet or a rule is about to be made from: refused, as
+/// Recognize refuses it, where the sheet would leave out a fold that can't be laid flat (#36249).
+pub fn measure_sheet_to_recognize(mb: &ModelBody, face: Option<Vec3>, skip: &[Vec3], to_world: &crate::Mat) -> Result<SheetMeasure> {
+    measure_sheet(mb, face, skip, to_world, true)
+}
+
+fn measure_sheet(mb: &ModelBody, face: Option<Vec3>, skip: &[Vec3], to_world: &crate::Mat, require_all: bool) -> Result<SheetMeasure> {
     let plain = crate::sheet_plain_threads::plain_threads(mb);
-    match read_surfaces(plain.as_ref().map_or(mb, |(p, _)| p), None, &[], SheetFaces::Sheet { face, skip }, &[], false, to_world)? {
+    match read_surfaces(plain.as_ref().map_or(mb, |(p, _)| p), None, &[], SheetFaces::Sheet { face, skip }, &[], false, to_world, require_all)? {
         Reading::Measured(m) => Ok(m),
         Reading::Converted(_) => err("the body was converted, not measured"),
     }
@@ -1305,7 +1394,7 @@ pub fn measure_sheet_body(mb: &ModelBody, face: Option<Vec3>, skip: &[Vec3], to_
 pub fn recognized_gap(mb: &ModelBody, face: Option<Vec3>, skip: &[Vec3], rule: ConvertRule, to_world: &crate::Mat) -> Option<f64> {
     let plain = crate::sheet_plain_threads::plain_threads(mb);
     let source = plain.as_ref().map_or(mb, |(p, _)| p);
-    match read_surfaces(source, Some(&|_| Ok(rule)), &[], SheetFaces::Sheet { face, skip }, &[], false, to_world) {
+    match read_surfaces(source, Some(&|_| Ok(rule)), &[], SheetFaces::Sheet { face, skip }, &[], false, to_world, true) {
         Ok(Reading::Converted(c)) => c.own_gap,
         _ => None,
     }
@@ -1329,7 +1418,22 @@ pub fn convert_surfaces(
     outward: bool,
     to_world: &crate::Mat,
 ) -> Result<SurfaceConversion> {
-    match read_surfaces(mb, Some(rule), bends, faces, engrave, outward, to_world)? {
+    convert_surfaces_checked(mb, rule, bends, faces, engrave, outward, to_world, true)
+}
+
+/// Saved recognition steps without the face-accounting marker retain their result and warn.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn convert_surfaces_checked(
+    mb: &ModelBody,
+    rule: &dyn Fn(Option<f64>) -> Result<ConvertRule>,
+    bends: &[Vec3],
+    faces: SheetFaces,
+    engrave: &[Vec3],
+    outward: bool,
+    to_world: &crate::Mat,
+    require_all: bool,
+) -> Result<SurfaceConversion> {
+    match read_surfaces(mb, Some(rule), bends, faces, engrave, outward, to_world, require_all)? {
         Reading::Converted(c) => Ok(*c),
         Reading::Measured(_) => err("the body was measured, not converted"),
     }
@@ -1337,6 +1441,7 @@ pub fn convert_surfaces(
 
 /// [`convert_surfaces`]; with no rule, the body measured (see [`measure_sheet_body`]) once its
 /// sheet's faces and modelled bends are read.
+#[allow(clippy::too_many_arguments)]
 fn read_surfaces(
     mb: &ModelBody,
     rule: Option<&dyn Fn(Option<f64>) -> Result<ConvertRule>>,
@@ -1345,6 +1450,7 @@ fn read_surfaces(
     engrave: &[Vec3],
     outward: bool,
     to_world: &crate::Mat,
+    require_all: bool,
 ) -> Result<Reading> {
     let at = |p: Vec3| at(crate::apply_point(to_world, p));
     let b = &mb.body;
@@ -1691,13 +1797,28 @@ fn read_surfaces(
             _ => 0.0,
         }
     };
+    // Gross outline area of face `f` (excluding inner hole/cutout loops), so cutting holes into
+    // a face does not shrink it below an equal-sized un-drilled side face (#35292).
+    let face_outer_area = |f: usize| -> f64 {
+        let chart = charts.get(f).and_then(Option::as_ref).map_or(0.0, |(r, _)| r.outer.signed_area().abs());
+        match probe(f) {
+            Some(Shape::Plane { .. }) => chart,
+            Some(Shape::Cylinder { radius, .. }) => chart * radius,
+            _ => 0.0,
+        }
+    };
+    let face_holes = |f: usize| -> f64 {
+        let n = charts.get(f).and_then(Option::as_ref).map_or(0usize, |(r, _)| r.holes.len());
+        f64::from(u32::try_from(n).unwrap_or(u32::MAX))
+    };
     // Recognizing, where the walk starts, and so which side of a shell or a plate is the sheet's
-    // surface: the face given, else the largest face with another behind it; of two as large (a
-    // plate's sides), the one facing most up, then most along y and x, then the one higher up;
-    // and from there the larger of the body's two sides (below). Chosen from the picks and the
-    // geometry, never from the order of the body's faces. Converting, the body is surfaces, which
-    // take the rule's thickness: every face is the sheet's (the faces picked, with every face a
-    // bend joins to them), and nothing depends on where the walk starts.
+    // surface: the face given, else the face with the largest outer outline area that has another
+    // behind it; of two with the same outer area (e.g. a square bar's sides), the one carrying
+    // more inner cutouts/holes, then the one facing most up, then most along y and x, then the
+    // one higher up; and from there the larger of the body's two sides (below). Chosen from the
+    // picks and the geometry, never from the order of the body's faces. Converting, the body is
+    // surfaces, which take the rule's thickness: every face is the sheet's (the faces picked, with
+    // every face a bend joins to them), and nothing depends on where the walk starts.
     let first_thin = match faces {
         SheetFaces::Sheet { face: Some(p), .. } => {
             let f = face_at(p, "surface face")?;
@@ -1716,14 +1837,15 @@ fn read_surfaces(
             let faces: Vec<(usize, f64)> = (0..count).filter_map(|f| thin(f).map(|d| (f, d))).collect();
             let keys = faces.iter().map(|&(f, _)| {
                 let [nz, ny, nx, pz, py, px] = facing(f);
-                [face_area(f), nz, ny, nx, pz, py, px]
+                [face_outer_area(f), face_holes(f), nz, ny, nx, pz, py, px]
             });
             // Each in turn, a number as far from another as rounding allows: a plate stood on its
             // edge by a turn of 90 degrees has an up of about 6e-17 on one side and -6e-17 on the
             // other, which is not a side facing more up.
             highest(keys.collect(), |i, top| match i {
                 0 => 1e-9 * top.abs(),
-                1..=3 => 1e-9,
+                1 => 0.5,
+                2..=4 => 1e-9,
                 _ => tol,
             })
             .and_then(|i| faces.get(i).copied())
@@ -1758,21 +1880,37 @@ fn read_surfaces(
     let modelled_t = own.unwrap_or(t);
     let shapes: Vec<std::result::Result<Shape, &'static str>> = (0..count).map(|f| Shape::of(b, &q, f, outward && sheet.is_none(), tol)).collect();
     let shape = |f: usize| shapes.get(f).copied().unwrap_or(Err("a face the body does not have"));
+    // The angle between two unit normals, and whether they point the same way.
+    let between = |a: Vec3, b: Vec3| a.dot(b).clamp(-1.0, 1.0).det_acos();
+    let meet = |a: Vec3, b: Vec3| between(a, b) <= SMOOTH;
     // Whether faces of shapes `x` and `y` meet smoothly at edge `e`: their normals at its middle.
     // Two planes need no point, a plane's normal being the same all over it. Any other two faces
     // at an edge with no middle can't be read: not smooth, and the body is refused (`no_middle`)
     // before anything read from it is given, as no seam is told from a rip there.
     let no_middle = std::cell::Cell::new(false);
-    let smooth = |e: usize, x: &Shape, y: &Shape| -> bool {
-        let meet = |a: Vec3, b: Vec3| a.dot(b).clamp(-1.0, 1.0).det_acos() <= SMOOTH;
+    let turn = |e: usize, x: &Shape, y: &Shape| -> Option<f64> {
         match (middle_of(e), x, y) {
-            (Some(m), ..) => meet(x.out(m), y.out(m)),
-            (None, Shape::Plane { out: a, .. }, Shape::Plane { out: b, .. }) => meet(*a, *b),
+            (Some(m), ..) => Some(between(x.out(m), y.out(m))),
+            (None, Shape::Plane { out: a, .. }, Shape::Plane { out: b, .. }) => Some(between(*a, *b)),
             (None, ..) => {
                 no_middle.set(true);
-                false
+                None
             }
         }
+    };
+    let smooth = |e: usize, x: &Shape, y: &Shape| turn(e, x, y).is_some_and(|a| a <= SMOOTH);
+    // Whether a cylinder runs into a plane at edge `e`, as a bend modelled with its radius does:
+    // smoothly, or a hair off it, as in a section drawn with rounded coordinates (#9644). The line
+    // the cylinder would touch the plane at is then within ten tolerances of the edge.
+    let tangent = |e: usize, x: &Shape, y: &Shape| -> bool {
+        let Some(a) = turn(e, x, y) else { return false };
+        a <= SMOOTH
+            || match (x, y) {
+                (Shape::Cylinder { radius, .. }, Shape::Plane { .. }) | (Shape::Plane { .. }, Shape::Cylinder { radius, .. }) => {
+                    a <= HAIR_TURN && a * radius <= tol * 10.0
+                }
+                _ => false,
+            }
     };
     let refuse_unread = || -> Result<()> {
         if no_middle.get() { err("not supported yet: an edge between two faces of the body has no middle to read it at") } else { Ok(()) }
@@ -1897,7 +2035,7 @@ fn read_surfaces(
                             !rim && !other_side
                                 && !rims.contains(&g)
                                 && !recessed(f, g)
-                                && (smooth(e, &sf, &sg) || matches!((sf, sg), (Shape::Plane { .. }, Shape::Plane { .. })))
+                                && (tangent(e, &sf, &sg) || matches!((sf, sg), (Shape::Plane { .. }, Shape::Plane { .. })))
                         }
                         _ => false,
                     }
@@ -1958,6 +2096,130 @@ fn read_surfaces(
         }
     }
 
+    // The walk can't cross a surface that is no panel, bend or roll, so a fold running on from
+    // the sheet through one (a hem round a bend is a torus) was dropped without a word (#36249).
+    // Only such a face is refused: one the sheet runs on into smoothly, that is one side of a
+    // wall of the sheet's thickness, and no part of a recess or a boss. What else the walk
+    // leaves (an island in a pocket, walls standing on a plate) is read, or refused, below.
+    let mut coverage_notes = Vec::new();
+    if let (true, Some(d)) = (recognizing && !surface, sheet) {
+        let mut skins = side.clone();
+        for &f in &side {
+            if let Some((_, back, true)) = behind(f)
+                && !skins.contains(&back)
+            {
+                skins.extend(walk(back));
+            }
+        }
+        let opened: BTreeSet<usize> = skins
+            .iter()
+            .filter_map(|f| openings.get(*f))
+            .flatten()
+            .filter_map(|(_, what)| match what {
+                Opening::Recess(faces) | Opening::Raised(_, faces) => Some(faces),
+                Opening::Through | Opening::Open => None,
+            })
+            .flatten()
+            .copied()
+            .collect();
+        // Skip is intentional: a face met only by skipped skins (or their opposites), or by
+        // what lies beyond them, is outside the requested sheet.
+        let mut omitted = skipped.clone();
+        for &f in &skipped {
+            if let Some((_, back, true)) = behind(f) {
+                omitted.insert(back);
+            }
+        }
+        if !omitted.is_empty() {
+            // Keep the two skins connected to the starting panel without crossing a skip.
+            // A panel beyond a skipped flange must not bring a fold farther out back into
+            // the check.
+            let root = (!omitted.contains(&start)).then_some(start).or_else(|| side.iter().copied().find(|f| !omitted.contains(f)));
+            let mut kept = BTreeSet::new();
+            let mut queue: VecDeque<usize> = root.into_iter().collect();
+            if let Some((_, back, true)) = root.and_then(behind) {
+                queue.push_back(back);
+            }
+            while let Some(f) = queue.pop_front() {
+                if omitted.contains(&f) || !skins.contains(&f) || !kept.insert(f) {
+                    continue;
+                }
+                queue.extend(around.get(f).into_iter().flatten().copied());
+            }
+            omitted.extend(skins.difference(&kept).copied());
+        }
+        let normal = |f: usize, p: Vec3| q.face_uv(f, p, near).and_then(|uv| q.face_normal(f, uv));
+        // The face across a wall `d` thick from face `g`: `d` into the material from a point
+        // inside `g`, facing the other way. Points inside, as a rounded edge's tangent line
+        // lies `d` from the plate's other side without being a wall.
+        let across_wall = |g: usize| -> Option<usize> {
+            const AT: [f64; 3] = [0.5, 0.25, 0.75];
+            let [[u0, u1], [v0, v1]] = q.record().faces.get(g)?.domain;
+            AT.iter().flat_map(|a| AT.iter().map(move |b| [u0 + a * (u1 - u0), v0 + b * (v1 - v0)])).find_map(|uv| {
+                let p = q.face_point(g, uv).filter(|p| q.face_contains(g, *p, tol * 10.0))?;
+                let n = q.face_normal(g, uv)?;
+                let back = p - n * d;
+                q.faces_at(back, tol * 10.0).into_iter().map(|(_, h)| h).find(|&h| h != g && normal(h, back).is_some_and(|m| meet(n, -m)))
+            })
+        };
+        let mut missing = BTreeSet::new();
+        for &f in skins.difference(&omitted) {
+            for &(e, g) in edges_of(f) {
+                if shape(g).is_ok() || omitted.contains(&g) || opened.contains(&g) || missing.contains(&g) {
+                    continue;
+                }
+                let smooth_on = middle_of(e).is_some_and(|m| normal(f, m).zip(normal(g, m)).is_some_and(|(a, b)| meet(a, b)));
+                // Of a wall's two sides one is named: skipping either leaves both out.
+                if smooth_on && across_wall(g).is_some_and(|h| !omitted.contains(&h) && !missing.contains(&h)) {
+                    missing.insert(g);
+                }
+            }
+        }
+        // Name the doubly curved fold first, rather than a returning panel beyond it.
+        let torus = missing.iter().copied().find(|f| matches!(face_surface(b, *f), Some(FaceSurface::Torus { .. })));
+        if let Some(f) = torus.or_else(|| missing.first().copied()) {
+            let place = |f: usize| (face_names.get(f).cloned().unwrap_or_else(|| f.to_string()), at(face_point(&q, f).unwrap_or_default()));
+            let (name, point) = place(f);
+            let reason = if torus.is_some() {
+                "This torus face curves in two directions and cannot be unfolded."
+            } else {
+                "The face is not accounted for by a panel, bend, roll or sheet edge."
+            };
+            if require_all {
+                // Every other such face too (a drawn box has one at each corner), so that they can
+                // all be skipped at once.
+                const NAMED: usize = 12;
+                let mut others: Vec<String> = missing.iter().filter(|g| **g != f).map(|g| place(*g)).map(|(n, p)| format!("`{n}` {p}")).collect();
+                let unnamed = others.len().saturating_sub(NAMED);
+                others.truncate(NAMED);
+                let mut others = others.join(", ");
+                if unnamed > 0 {
+                    others.push_str(&format!(" (+{unnamed})"));
+                }
+                let way_out = if others.is_empty() {
+                    "Pick this face in Skip Faces to leave it out.".to_string()
+                } else {
+                    format!("The same goes for: {others}. Pick all of these faces in Skip Faces to leave them out.")
+                };
+                return err(if torus.is_some() {
+                    format!(
+                        "Cannot recognise sheet metal: a hem or fold follows a bend at face `{name}` at {point}. \
+                         {reason} The solid is unchanged. {way_out}"
+                    )
+                } else {
+                    format!(
+                        "Cannot recognise sheet metal: face `{name}` at {point} is not accounted for by a panel, bend, roll or sheet edge. \
+                         The solid is unchanged. {way_out}"
+                    )
+                });
+            }
+            coverage_notes.push(format!(
+                "Material is missing from the recognised sheet at face `{name}` at {point}. {reason} \
+                 This saved recognition keeps its previous result."
+            ));
+        }
+    }
+
     // A pick on the other side of a shell or a plate is the face, or the edge, across the
     // thickness from it on the side the sheet is.
     let across = |g: usize| behind(g).filter(|h| h.2).map(|h| h.1);
@@ -1983,7 +2245,7 @@ fn read_surfaces(
     for e in (0..edge_count).filter(|e| picked(bends, *e)) {
         let Some((x, y)) = pair(e) else { continue };
         match (shape(x), shape(y)) {
-            (Ok(sx), Ok(sy)) if x != y && smooth(e, &sx, &sy) => rolled.extend([x, y].into_iter().filter(|g| is_roll(*g)).filter_map(on_side)),
+            (Ok(sx), Ok(sy)) if x != y && tangent(e, &sx, &sy) => rolled.extend([x, y].into_iter().filter(|g| is_roll(*g)).filter_map(on_side)),
             _ => bent.extend(on_side_edge(e)),
         }
     }
@@ -1998,7 +2260,7 @@ fn read_surfaces(
                     return None;
                 }
                 let sh = shape(h).ok()?;
-                (matches!(sh, Shape::Plane { .. }) && smooth(e, &sg, &sh)).then_some(h)
+                (matches!(sh, Shape::Plane { .. }) && tangent(e, &sg, &sh)).then_some(h)
             })
             .collect()
     };
@@ -2018,7 +2280,7 @@ fn read_surfaces(
         edges_of(g)
             .iter()
             .copied()
-            .filter_map(|(e, h)| (h != g && side.contains(&h) && shape(h).is_ok_and(|sh| smooth(e, &sg, &sh))).then_some(h))
+            .filter_map(|(e, h)| (h != g && side.contains(&h) && shape(h).is_ok_and(|sh| tangent(e, &sg, &sh))).then_some(h))
             .collect()
     };
     // A modelled bend picked on its roll across the thickness from the faces picked: its outside
@@ -2094,7 +2356,7 @@ fn read_surfaces(
                 for &(e, h) in edges_of(g) {
                     if let (Ok(sg), Ok(sh)) = (shape(g), shape(h))
                         && side.contains(&h)
-                        && smooth(e, &sg, &sh)
+                        && tangent(e, &sg, &sh)
                     {
                         faces.insert(h);
                     }
@@ -2241,7 +2503,7 @@ fn read_surfaces(
             let Some([t0, t1]) = q.edge_interval(e) else { continue };
             let (Some((p0, _)), Some((p1, _))) = (q.edge_at(e, t0), q.edge_at(e, t1)) else { continue };
             let along = (p1 - p0).normalized().is_some_and(|d| d.cross(axis).len() <= 1e-6);
-            if along && smooth(e, sf, sg) && !sides.iter().any(|(h, _)| *h == g) {
+            if along && tangent(e, sf, sg) && !sides.iter().any(|(h, _)| *h == g) {
                 sides.push((g, e));
             }
         }
@@ -2255,13 +2517,19 @@ fn read_surfaces(
         // Each plane's tangent line is the axis's foot on it; it runs on square across that line
         // to where the other plane crosses it, the sharp, as far as the cylinder runs along its
         // axis.
-        let run_on = |plane: &Plane, n: Vec3, m: Vec3, o: Vec3| -> Option<(f64, Vec3)> {
-            let foot = origin - n * (origin - plane.origin).dot(n);
+        // Where the cylinder meets the plane a hair off smoothly, the panel ends at the edge
+        // itself, so it runs on from there.
+        let hair_off = |g: usize, e: usize| shaped.get(&g).filter(|s| !smooth(e, sf, s)).and_then(|_| middle_of(e));
+        let run_on = |plane: &Plane, n: Vec3, m: Vec3, o: Vec3, edge: Option<Vec3>| -> Option<(f64, Vec3)> {
+            let foot = edge.unwrap_or_else(|| origin - n * (origin - plane.origin).dot(n));
             let w = n.cross(axis).normalized()?;
             let by = (o - foot).dot(m) / w.dot(m);
             by.is_finite().then(|| (by.abs(), foot + w * by))
         };
-        let (Some((sa, on)), Some((sb, _))) = (run_on(pa, *na, *nb, pb.origin), run_on(pb, *nb, *na, pa.origin)) else { continue };
+        let (Some((sa, on)), Some((sb, _))) = (run_on(pa, *na, *nb, pb.origin, hair_off(a, ea)), run_on(pb, *nb, *na, pa.origin, hair_off(bb, eb)))
+        else {
+            continue;
+        };
         let along: Vec<f64> = [ea, eb].iter().filter_map(|e| q.edge_points(*e, sag)).flatten().map(|(_, p)| (p - origin).dot(axis)).collect();
         let (lo, hi) = along.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), x| (l.min(*x), h.max(*x)));
         if !(hi > lo) {
@@ -2285,6 +2553,19 @@ fn read_surfaces(
         for g in &m.rolls {
             shaped.remove(g);
             sheet_faces.remove(g);
+        }
+    }
+    // A roll picked as a bend that is none, as it only nearly runs into a face beside it: that face
+    // would be left out of the sheet, or cut off from it, without a word (#9644).
+    for (&g, sg) in shaped.iter().filter(|(g, s)| rolled.contains(g) && matches!(s, Shape::Cylinder { .. })) {
+        for &(e, h) in edges_of(g).iter().filter(|(_, h)| side.contains(h) && !skipped.contains(h) && !engraved.contains(h)) {
+            let Ok(sh @ Shape::Plane { .. }) = shape(h) else { continue };
+            if let Some(a) = turn(e, sg, &sh).filter(|a| *a > SMOOTH && *a <= NEARLY) {
+                let (p, by) = (at(middle_of(e).unwrap_or_default()), a.to_degrees());
+                return err(format!(
+                    "the bend's round meets the face beside it at {p} at an angle of {by:.4}°, not smoothly: make the round tangent to the face"
+                ));
+            }
         }
     }
     refuse_unread()?;
@@ -2641,6 +2922,7 @@ fn read_surfaces(
                 tails: (Tail::Keep, Tail::Keep),
                 relief: (Relief::None, Relief::None),
                 k_factor: None,
+                keeps_overhang: [[false; 2]; 2],
             };
             // A wall standing on part of the other panel's edge, its outside in one plane with
             // that edge where it runs on past the wall, bends only where it stands. Past the
@@ -2749,6 +3031,7 @@ fn read_surfaces(
             tails: (Tail::Keep, Tail::Keep),
             relief: (Relief::None, Relief::None),
             k_factor: None,
+            keeps_overhang: [[false; 2]; 2],
         };
         rip_origins.push(None);
         modelled_radii.push((joints.len(), m.inside));
@@ -2797,7 +3080,12 @@ fn read_surfaces(
                 (!pts.is_empty()).then(|| pts.iter().map(|c| c.y).sum::<f64>() / pts.len() as f64)
             };
             let (Some(va), Some(vb)) = (angle(ea), angle(eb)) else { continue };
-            let turn = if vb >= va { 1.0 } else { -1.0 };
+            // The face runs from plane to plane. A hair off smooth (see `tangent`), it turns a hair
+            // more or less than the bend: spread over the bend's angle, it leaves no sliver of the
+            // zone uncovered, which would cut the wall off the bend.
+            let swept = vb - va;
+            let spread = swept.abs() > SMOOTH && (SMOOTH..=2.0 * HAIR_TURN).contains(&(swept.abs() - bend.angle).abs());
+            let turn = if spread { bend.angle / swept } else { 1.0_f64.copysign(swept) };
             let (base, rate) = ((origin - o3).dot(d3), axis.dot(d3));
             let map = |c: Vec2| lay(base + rate * c.x, -setback + turn * (c.y - va) * neutral);
             let laid = |l: &Loop2| -> Option<Loop2> {
@@ -2882,6 +3170,7 @@ fn read_surfaces(
     }
     let reliefs = Reliefs::of(rule);
     let mut notes = settle(&mut model, &places, &reliefs, &|_| None, &|_| None, &|_, _| false, tol, &at, &mut Vec::new())?;
+    notes.extend(coverage_notes);
     // Where walls round an opening were cut on its corners' diagonals, say so.
     if let Some((panel, corner)) = opening_corners.first() {
         let p = places.get(*panel).map_or(Vec3::default(), |place| place.point(corner.extend(0.0)));
@@ -2942,7 +3231,32 @@ fn read_surfaces(
             }
         }
     }
-    let development = develop(&model, &made_anchors(&model, &places)).map_err(|e| DocError::Invalid(e.to_string()))?;
+    // A joint or panel the layout refuses is named by where it is on the body and by its faces,
+    // never by its index in the sheet (#33844).
+    let faces_of = |panels: &[usize]| -> Vec<String> {
+        panels.iter().filter_map(|i| order.get(*i)).filter_map(|f| face_names.get(*f)).map(|n| format!("`{n}`")).collect()
+    };
+    let development = develop(&model, &made_anchors(&model, &places)).map_err(|e| {
+        DocError::Invalid(match e {
+            DevelopError::Joint(j, why) => {
+                // A rip may part a panel from itself: its face is named once.
+                let mut panels: Vec<usize> = model.joints.get(j).map(|x| vec![x.a.panel, x.b.panel]).unwrap_or_default();
+                panels.dedup();
+                let point = edges.get(j).map(|p| at(*p)).or_else(|| {
+                    let f = panels.first().and_then(|i| order.get(*i))?;
+                    face_point(&q, *f).map(at)
+                });
+                refused_joint_words(point.as_deref(), &faces_of(&panels), why)
+            }
+            DevelopError::Panel(i, words) => {
+                let point = order.get(i).and_then(|f| face_point(&q, *f)).map_or_else(String::new, |p| format!(" at {}", at(p)));
+                let names = faces_of(&[i]).join(", ");
+                let names = if names.is_empty() { names } else { format!(" ({names})") };
+                format!("the panel from the face{point}{names}: {words}; skip that face to leave it out of the sheet")
+            }
+            e => e.to_string(),
+        })
+    })?;
     // A ring that closes lies flat as a tree of panels does (see `ring_closes`); one that doesn't
     // needs a rip.
     let open: Vec<_> = development.loops.iter().filter(|m| !ring_closes(m.distance, m.angle, tol)).collect();
@@ -2985,7 +3299,7 @@ fn read_surfaces(
         let names = named(&gone_faces);
         // A body that is sheet metal already, as a plate (#22938), is Recognize's: said first,
         // with the thickness Recognize reads.
-        let advice = match (!recognizing).then(|| measure_sheet_body(mb, None, &[], to_world)) {
+        let advice = match (!recognizing).then(|| measure_sheet_to_recognize(mb, None, &[], to_world)) {
             Some(Ok(m)) => format!(
                 "The body is sheet metal {:.3} mm thick already: Recognize it instead, or skip those faces{names}, or use a thinner rule",
                 m.thickness
@@ -3505,7 +3819,15 @@ pub(crate) fn settle(
                     None
                 }
             };
-            if let Some(s) = rip_cut(b, e, &side) {
+            let corner_relief = chosen([b.joint, b.joint]).map_or(reliefs.corner, |(r, _)| r);
+            if matches!(corner_relief, CornerRelief::Tear)
+                && let Some(Joint { kind: JointKind::Bend(bend), .. }) = sheet.joints.get(b.joint)
+                && let Some(torn_end) = tear_rip(b, bend, e, &sheet.joints, &rips, places, t, near)
+            {
+                if let Some(slot) = ends.get_mut(i).and_then(|x| x.get_mut(e)) {
+                    *slot = torn_end;
+                }
+            } else if let Some(s) = rip_cut(b, e, &side) {
                 let a = if e == 0 { s } else { b.len - s };
                 if let Some(slot) = ends.get_mut(i).and_then(|x| x.get_mut(e)) {
                     *slot = (a, a, Relief::Notch);
@@ -3553,54 +3875,6 @@ pub(crate) fn settle(
     Ok(notes)
 }
 
-/// Where the flat `dev` of `sheet` is cut along the `junctions` of split edges (see
-/// [`SurfaceSheet::slits`]): at each junction whose two bends turn to opposite sides, along the
-/// line the two zones' ends share there, from the deeper of the bends' tangent lines on the panel
-/// they stand on out to the nearer of their flanges' far edges (each flange's farthest corner on
-/// that line). Past that only the longer flange's material lies on the line: nothing of the other
-/// is left to part.
-fn junction_slits(sheet: &Sheet, dev: &Development, junctions: &[[usize; 2]]) -> Vec<[Vec2; 2]> {
-    let mut out = Vec::new();
-    for &[ends, starts] in junctions {
-        let bend = |j: usize| match sheet.joints.get(j) {
-            Some(Joint { b, kind: JointKind::Bend(bend), .. }) => Some((*b, bend.toward_material, bend.length)),
-            _ => None,
-        };
-        let zone = |j: usize| dev.zones.iter().find(|z| z.joint == j);
-        let (Some((bx, toward_x, length)), Some((by, toward_y, _)), Some(zx), Some(zy)) = (bend(ends), bend(starts), zone(ends), zone(starts)) else {
-            continue;
-        };
-        if toward_x == toward_y {
-            continue;
-        }
-        // The one bend ends at the junction and the other starts there: the line across from the
-        // panel they stand on toward their flanges.
-        let (near_x, near_y) = (zx.near[1], zy.near[0]);
-        let Some(n) = (zx.far[1] - near_x).normalized() else { continue };
-        // How far out along that line a flange reaches: its panel's farthest corner on it.
-        let reach = |an: &Anchor, at: f64| -> Option<f64> {
-            let place = dev.placements.get(an.panel).copied().flatten()?;
-            let corner = an.origin + an.dir * at;
-            let region = &sheet.panels.get(an.panel)?.region;
-            region
-                .outer
-                .segs
-                .iter()
-                .map(Seg2::start)
-                .filter(|v| (*v - corner).dot(an.dir).abs() <= 1e-9)
-                .map(|v| place.point(v).dot(n))
-                .reduce(f64::max)
-        };
-        let (Some(far_x), Some(far_y)) = (reach(&bx, length), reach(&by, 0.0)) else { continue };
-        let (start, end) = (near_x.dot(n).min(near_y.dot(n)), far_x.min(far_y));
-        if end > start + 1e-9 {
-            let along = near_x.dot(n);
-            out.push([near_x + n * (start - along), near_x + n * (end - along)]);
-        }
-    }
-    out
-}
-
 /// Where the flat `dev` of `sheet` is cut at each bend end a tear bend relief parts (`torn`, see
 /// [`SurfaceSheet::torn`]): along the zone's end, from `depth` inside the tangent line of the
 /// panel that runs on past it (as deep as the rule's slot would reach) out to the far edge of the
@@ -3623,11 +3897,27 @@ fn tear_slits(sheet: &Sheet, dev: &Development, torn: &[(usize, usize, bool)], d
     out
 }
 
-/// The stretches of the cut `[a, b]` that lie in the material of the flat `regions`: the line split
-/// where it crosses their loops, each piece kept where its middle lies inside an outline and in
-/// none of its holes. A notch through a junction's far edge leaves the cut from the bend line out
-/// to the notch's edge; where it takes the whole line, no cut is left.
-fn in_material(regions: &[Region2], [a, b]: [Vec2; 2]) -> Vec<[Vec2; 2]> {
+/// The stretches of the cut `[a, b]` that lie in the material of the flat `regions`: the line less
+/// what runs along an edge of their loops, split where it crosses them, each piece kept where its
+/// middle lies inside an outline and in none of its holes. A notch through a junction's far edge
+/// leaves the cut from the bend line out to the notch's edge; where it takes the whole line, no
+/// cut is left. Along an edge the blank is cut already, and whether a point on it is inside is a
+/// toss-up: a tear ends where the plate does, not at the end of the flange's free side (#39416).
+pub(crate) fn in_material(regions: &[Region2], [a, b]: [Vec2; 2]) -> Vec<[Vec2; 2]> {
+    let cut = Seg2::Line { a, b };
+    let edges = regions.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes)).flat_map(|l| &l.segs);
+    let along: Vec<Seg2> = edges.filter_map(|edge| cut.shared_with(edge, ON_LINE)).collect();
+    cut.uncovered_by(&along, ON_LINE)
+        .iter()
+        .flat_map(|piece| between_crossings(regions, [piece.start(), piece.end()]))
+        // A rounding at a piece's end is no cut.
+        .filter(|[p, q]| p.dist(*q) > ON_LINE)
+        .collect()
+}
+
+/// The stretches of `[a, b]`, which runs along no edge of the flat `regions`, inside them (see
+/// [`in_material`]).
+fn between_crossings(regions: &[Region2], [a, b]: [Vec2; 2]) -> Vec<[Vec2; 2]> {
     let line = [Seg2::Line { a, b }];
     let mut at = vec![0.0, 1.0];
     for l in regions.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes)) {
@@ -3855,6 +4145,37 @@ fn highest<const N: usize>(keys: Vec<[f64; N]>, slack: impl Fn(usize, f64) -> f6
     left.last().map(|(at, _)| *at)
 }
 
+/// A refused joint in a user's terms (#33844): the edge at `point` (the middle of the body's
+/// edge the joint was read from) between `faces`, what is wrong, and what to change. A rip is an
+/// edge the sheet is cut open along; a bend or seam is laid out across its edge.
+fn refused_joint_words(point: Option<&str>, faces: &[String], why: JointRefusal) -> String {
+    let faces = match faces {
+        [] => String::new(),
+        [one] => format!(" on {one}"),
+        [rest @ .., last] => format!(" between {} and {last}", rest.join(", ")),
+    };
+    let edge = match point {
+        Some(p) => format!("the edge at {p}{faces}"),
+        None if !faces.is_empty() => format!("the edge{faces}"),
+        None => "an edge of the sheet".to_string(),
+    };
+    let rip = matches!(
+        why,
+        JointRefusal::RipPoints
+            | JointRefusal::RipNotFinite
+            | JointRefusal::RipLap
+            | JointRefusal::RipOffSurface
+            | JointRefusal::RipOffOutline
+            | JointRefusal::RipAgainstOutline
+    );
+    let (what, todo) = if rip {
+        ("can't be cut open", "pick it as a bend, or skip one of the faces beside it")
+    } else {
+        ("can't be laid flat", "skip one of the faces beside it")
+    };
+    format!("{edge} {what}: {}. To convert the body, {todo}", joint_words(why))
+}
+
 /// A point of face `f`: halfway along the first edge of its outer loop.
 fn face_point(q: &Query, f: usize) -> Option<Vec3> {
     let loops = q.face_loops(f)?;
@@ -3963,7 +4284,8 @@ impl SurfaceConversion {
     pub fn solid(&self) -> Result<Body> {
         let places: Vec<Option<Rigid3>> = self.places.iter().copied().map(Some).collect();
         let folded = fold_onto(&self.sheet, &self.development, &places)?;
-        Ok(crate::sheet_surface_fold::solid(
+        Ok(crate::sheet_surface_fold::lapped_solid(
+            &self.sheet,
             &self.development,
             &folded,
             self.thickness,
@@ -3991,8 +4313,17 @@ impl SurfaceConversion {
             made.push((p, r));
             Some((made.len() - 1).to_string())
         };
-        let (body, keys) =
-            crate::sheet_surface_fold::solid(&self.development, &folded, self.thickness, pieces.source(), &[], &[], &mut FlatWork::new(), &keep)?;
+        let (body, keys) = crate::sheet_surface_fold::lapped_solid(
+            &self.sheet,
+            &self.development,
+            &folded,
+            self.thickness,
+            pieces.source(),
+            &[],
+            &[],
+            &mut FlatWork::new(),
+            &keep,
+        )?;
         let made = made.into_inner();
         let at = |k: &Option<String>| k.as_deref().and_then(|k| k.parse::<usize>().ok()).and_then(|k| made.get(k).cloned());
         // What each face was made for, and a panel's cap's sketch frame, carried through the cuts.
@@ -4242,7 +4573,8 @@ pub struct SurfaceSheet {
     /// sides (see [`SurfaceSheet::junctions`]), as last laid out: each `[start, end]` in the flat,
     /// from the deeper of the two bends' lines on the panel they stand on out to the nearer of
     /// their flanges' far edges. The cut has no width: the flat's material (`regions`) is the same
-    /// either side of it, and the two stretches part along it, as they do folded.
+    /// either side of it, and the two stretches part along it, as they do folded. Also the cuts
+    /// along the sides of a flange in a hole that lie along the hole's, with no relief between.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slits: Vec<[Vec2; 2]>,
     /// The bend ends a tear bend relief parts, as last settled (see [`settle`]): each bend's
@@ -4250,6 +4582,14 @@ pub struct SurfaceSheet {
     /// the one that runs on past the end. The flat is cut along each (see [`tear_slits`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub torn: Vec<(usize, usize, bool)>,
+    /// The junctions of split edges whose segment asked for a `tear` (`sheet.flange`'s
+    /// `segments[].relief`), each as [`SurfaceSheet::junctions`] has the pair, with how far
+    /// before the deeper bend line the slit starts. A tear is the junction's own slit, made
+    /// whichever sides the two bends turn to and started this far into the panel they stand on
+    /// (see [`SurfaceSheet::slits`]). A relief that takes material out is a cut of the sheet's
+    /// ([`SurfaceSheet::relieve_junction`]) and needs no record.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub junction_tears: Vec<([usize; 2], f64)>,
     /// Why a relief asked for was not cut, as the sheet was last built.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
@@ -4410,15 +4750,24 @@ pub enum PanelMade {
     /// A contour flange's panel along its sketch curve `curve`.
     Contour { feature: u64, curve: String },
     /// A panel a bend makes (a flange, a hem, a path flange's first) on the rim `on` of another
-    /// panel; none where what made that rim is not known.
-    Bend { feature: u64, on: Option<SheetPart> },
+    /// panel; none where what made that rim is not known, or where the rim is on an edge of the
+    /// body the sheet was converted from: `edge` is that rim then (#38345).
+    Bend {
+        feature: u64,
+        on: Option<SheetPart>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edge: Option<SheetPart>,
+    },
     /// A path flange's panel along its path's sketch line `curve`, past its first.
     Chain { feature: u64, curve: String },
     /// A piece of panel `from` a fold parted off, the `place`th (from 1) the fold parted off it in
     /// the order the pieces start along its line: its faces are pieces of `from`'s, whose chart it
     /// keeps.
     Fold { feature: u64, from: String, place: usize },
-    /// A panel Convert made from face `face` of the body it converted.
+    /// A panel Convert made from face `face` of the body it converted: the face's place in that
+    /// body as the conversion read it, which names the panel's faces after that face's while it
+    /// converts. The panel's key holds the face's name, never this place (see
+    /// [`SurfaceSheet::converted`]).
     Converted { feature: u64, face: usize },
 }
 
@@ -4751,13 +5100,19 @@ impl SurfaceSheet {
     }
 
     /// A converted body's sheet as the model keeps it, for the body `body` under the rule `rule`,
-    /// and its folded solid. `feature` is the Convert: each panel's key is its and the face of the
-    /// body the panel was (see [`PanelMade::Converted`]).
-    pub fn converted(body: &str, rule: &str, c: &SurfaceConversion, feature: u64) -> Result<(SurfaceSheet, Body)> {
+    /// and its folded solid. `feature` is the Convert, and `names` the model's names for the faces
+    /// of the body it converted, by their places in it: each panel's key is the Convert's and the
+    /// name of the face the panel was (`F2/F1:+z`), never the face's place in the body, which an
+    /// edit before the Convert can change (#7990; see [`PanelMade::Converted`]).
+    pub fn converted(body: &str, rule: &str, c: &SurfaceConversion, feature: u64, names: &[String]) -> Result<(SurfaceSheet, Body)> {
         let mut recipes = Vec::with_capacity(c.sheet.panels.len());
         let mut keyed = c.sheet.clone();
         for (panel, face) in keyed.panels.iter_mut().zip(&c.faces) {
-            panel.name = format!("F{feature}/face{face}");
+            let name = names
+                .get(*face)
+                .filter(|n| !n.is_empty())
+                .ok_or_else(|| DocError::Invalid(format!("a face of `{body}` has no name to key its panel by")))?;
+            panel.name = format!("F{feature}/{name}");
             recipes.push((panel.name.clone(), PanelMade::Converted { feature, face: *face }));
         }
         // The flat lies where the conversion's development laid it out (see `made_flat`).
@@ -4783,6 +5138,7 @@ impl SurfaceSheet {
             junctions: Vec::new(),
             kept_ends: Vec::new(),
             slits: Vec::new(),
+            junction_tears: Vec::new(),
             notes: c.notes.clone(),
             // The engravings Convert keeps; Recognize reads a body's own once it is built.
             recesses: c.recesses.clone(),
@@ -4811,8 +5167,9 @@ impl SurfaceSheet {
         sheet.remember_rip_origins(&c.rip_origins);
         let pieces = &c.pieces()?.geometry;
         // A flange on a hole's edge must lie clear in the hole when laid flat, as `build` checks.
-        crate::sheet_surface::refuse_overlaps(&c.sheet, &[], &c.development, pieces, &mut FlatWork::new())?;
+        let cuts = crate::sheet_surface::refuse_overlaps(&c.sheet, &[], &c.development, pieces, &mut FlatWork::new())?;
         sheet.laid_out(&c.development, pieces, c.flat()?)?;
+        sheet.cut_along(cuts);
         let (solid, parts, frames) = c.parted_solid(&sheet)?;
         sheet.parts = parts;
         sheet.frames = frames;
@@ -4969,6 +5326,7 @@ impl SurfaceSheet {
                     tails: (Tail::Keep, Tail::Keep),
                     relief: (Relief::None, Relief::None),
                     k_factor: None,
+                    keeps_overhang: [[false; 2]; 2],
                 })
             };
             joints.push(Joint { a: on_a, b: on_b, kind });
@@ -5021,6 +5379,7 @@ impl SurfaceSheet {
             junctions: Vec::new(),
             kept_ends: Vec::new(),
             slits: Vec::new(),
+            junction_tears: Vec::new(),
             notes: Vec::new(),
             recesses: Vec::new(),
             countersinks: Vec::new(),
@@ -5054,6 +5413,13 @@ impl SurfaceSheet {
         let before = self.perforation_joints.iter().find(|(f, _)| *f == p.feature).map_or(0, |(_, n)| *n);
         let zones: Vec<Region2> = self.bends.iter().filter(|b| b.joint < before).map(|b| b.zone.clone()).collect();
         crate::sheet::perforation_grid(&self.regions, &zones, p)
+    }
+
+    /// Every hole of the sheet's perforation fields in the flat, field by field, as its centre and
+    /// radius: what the flat pattern's DXF and a drawing's flat pattern view draw of a sheet as it is
+    /// read ([`Self::shown`]), whether its fields are cut into the solid or not.
+    pub fn perforation_circles(&self) -> Vec<(Vec2, f64)> {
+        self.perforations.iter().flat_map(|p| self.perforation_holes(p).into_iter().map(|c| (c, p.diameter / 2.0))).collect()
     }
 
     /// Whether the flat describes the body: refused while a feature the sheet can't hold changed
@@ -5376,10 +5742,11 @@ impl SurfaceSheet {
         let pieces = crate::sheet_surface::pieces(&dev, &seeds, &self.rip_origin_seeds(), &mut work)?;
         let Regions { geometry: pieces, origins: piece_origins } = pieces;
         // A flange on a hole's edge must lie clear in the hole when laid flat.
-        crate::sheet_surface::refuse_overlaps(&self.sheet, &self.junctions, &dev, &pieces, &mut work)?;
+        let cuts = crate::sheet_surface::refuse_overlaps(&self.sheet, &self.junctions, &dev, &pieces, &mut work)?;
         let regions = crate::sheet_surface::join_pieces(&pieces, &mut work)?;
         self.check_countersinks(&dev, &pieces)?;
         self.laid_out(&dev, &pieces, regions)?;
+        self.cut_along(cuts);
         // The loose pieces lie in the flat where their panels do.
         let loose: Vec<Region2> =
             self.loose.iter().filter_map(|l| dev.placements.get(l.panel).copied().flatten().map(|at| at.region(&l.region))).collect();
@@ -5422,7 +5789,8 @@ impl SurfaceSheet {
             Some(folded) => {
                 let forms = crate::sheet_surface_bead::forms(self, &solid_pieces, folded)?;
                 let holes = modelled(Some(folded))?;
-                crate::sheet_surface_fold::solid(
+                crate::sheet_surface_fold::lapped_solid(
+                    &self.sheet,
                     &dev,
                     folded,
                     self.thickness,
@@ -5815,22 +6183,28 @@ impl SurfaceSheet {
     }
 
     /// Where `dev` cut no bend relief past a bend's end that a panel runs on past, the relief
-    /// having no width: a note for each, at the end on that panel's tangent line.
+    /// having no width, and where it cut away a corner of a panel that the bend would have left
+    /// loose: a note for each, at the end on that panel's tangent line.
     fn unrelieved(&self, dev: &Development) -> Result<Vec<String>> {
-        if dev.unrelieved.is_empty() {
+        if dev.unrelieved.is_empty() && dev.trimmed_corners.is_empty() {
             return Ok(Vec::new());
         }
         let places = fold_onto(&self.sheet, dev, &self.places)?.places;
         let t = self.sheet.thickness;
         let mut notes = Vec::new();
-        for &(j, panel, u) in &dev.unrelieved {
+        let unrelieved = dev.unrelieved.iter().map(|end| (end, false));
+        for (&(j, panel, u), trimmed) in unrelieved.chain(dev.trimmed_corners.iter().map(|end| (end, true))) {
             let Some(Joint { a, b, kind: JointKind::Bend(bend) }) = self.sheet.joints.get(j) else { continue };
             // The `a` panel's material lies left of its anchor, the `b` panel's right.
             let (an, side) = if a.panel == panel { (a, 1.0) } else { (b, -1.0) };
             let c = an.origin + an.dir * u + an.dir.perp() * (side * bend.setback(t));
             let Some(place) = places.get(panel).copied().flatten() else { continue };
-            let note =
-                format!("no bend relief at {}: the relief width {:.4} mm leaves nothing to cut", at(place.point(c.extend(0.0))), self.reliefs.width);
+            let end = at(place.point(c.extend(0.0)));
+            let note = if trimmed {
+                format!("the corner past the bend's end at {end} was cut away: the bend leaves nothing to hold it")
+            } else {
+                format!("no bend relief at {end}: the relief width {:.4} mm leaves nothing to cut", self.reliefs.width)
+            };
             if !notes.contains(&note) {
                 notes.push(note);
             }
@@ -5840,7 +6214,7 @@ impl SurfaceSheet {
 
     /// Settles where the sheet's bends end (see [`settle`]), from where its development `dev`
     /// folds its panels.
-    fn settle(&mut self, dev: &Development) -> Result<()> {
+    pub(crate) fn settle(&mut self, dev: &Development) -> Result<()> {
         let folded = fold_onto(&self.sheet, dev, &self.places)?;
         let places: Vec<Rigid3> =
             folded.places.iter().copied().collect::<Option<_>>().ok_or_else(|| DocError::Invalid("a panel of the sheet has no place".into()))?;
@@ -5906,9 +6280,16 @@ impl SurfaceSheet {
         out
     }
 
+    /// Adds `cuts`, each with no width, to [`SurfaceSheet::slits`], as far as they run through
+    /// the flat's material.
+    fn cut_along(&mut self, cuts: Vec<[Vec2; 2]>) {
+        let cuts: Vec<[Vec2; 2]> = cuts.into_iter().flat_map(|s| in_material(&self.regions, s)).collect();
+        self.slits.extend(cuts);
+    }
+
     /// Keeps the flat `regions` of the development `dev` (joined from its `pieces`), with its
     /// bends and their tabs, and rolls and their lines.
-    fn laid_out(&mut self, dev: &Development, pieces: &[(Piece, Region2)], regions: Vec<Region2>) -> Result<()> {
+    pub(crate) fn laid_out(&mut self, dev: &Development, pieces: &[(Piece, Region2)], regions: Vec<Region2>) -> Result<()> {
         self.bends = dev
             .zones
             .iter()
@@ -5932,7 +6313,7 @@ impl SurfaceSheet {
             })
             .collect();
         self.regions = regions;
-        self.slits = junction_slits(&self.sheet, dev, &self.junctions)
+        self.slits = crate::sheet_surface_junction::junction_slits(&self.sheet, dev, &self.junctions, &self.junction_tears)
             .into_iter()
             .chain(tear_slits(&self.sheet, dev, &self.torn, self.reliefs.depth))
             .flat_map(|s| in_material(&self.regions, s))
@@ -5960,6 +6341,36 @@ impl SurfaceSheet {
 
 #[cfg(test)]
 mod tests {
+    /// A convert refused at a joint names the edge by its point and faces and says what to do,
+    /// never the joint's index in the sheet (#33844: "joint 69: a rip's edge runs against its
+    /// panel's outline").
+    #[test]
+    fn a_refused_joint_is_named_by_its_edge_and_faces() {
+        use solidcraft_feature_sheet_metal::{DevelopError, JointRefusal};
+        let old = DevelopError::Joint(69, JointRefusal::RipAgainstOutline).to_string();
+        assert_eq!(old, "joint 69: a rip's edge runs against its panel's outline");
+        let said = super::refused_joint_words(
+            Some("(100.000, 0.000, 20.000)"),
+            &["`F1:end`".to_string(), "`F2:side`".to_string()],
+            JointRefusal::RipAgainstOutline,
+        );
+        assert_eq!(
+            said,
+            "the edge at (100.000, 0.000, 20.000) between `F1:end` and `F2:side` can't be cut open: a rip's edge runs against its \
+             panel's outline. To convert the body, pick it as a bend, or skip one of the faces beside it"
+        );
+        assert!(!said.contains("joint"), "{said}");
+        let bend = super::refused_joint_words(Some("(1.000, 2.000, 3.000)"), &[], JointRefusal::BendRange);
+        assert!(
+            bend.starts_with("the edge at (1.000, 2.000, 3.000) can't be laid flat: ") && bend.ends_with("skip one of the faces beside it"),
+            "{bend}"
+        );
+        let nowhere = super::refused_joint_words(None, &[], JointRefusal::RipOffOutline);
+        let one = super::refused_joint_words(None, &["`F3`".to_string()], JointRefusal::RipOffOutline);
+        assert!(one.starts_with("the edge on `F3` can't be cut open"), "{one}");
+        assert!(nowhere.starts_with("an edge of the sheet can't be cut open"), "{nowhere}");
+    }
+
     #[test]
     fn the_highest_key_is_the_same_in_any_order() {
         // Each is within the slack of its neighbour on the first value, the ends are not.
@@ -6006,6 +6417,7 @@ mod tests {
             tails: (Tail::Keep, Tail::Keep),
             relief: (Relief::None, Relief::None),
             k_factor: None,
+            keeps_overhang: [[false; 2]; 2],
         };
         let edge = BendEdge {
             joint: 0,
@@ -6065,6 +6477,48 @@ mod tests {
         assert_eq!(extent_across(&arch, (Vec2::new(-1.0, 3.0), Vec2::X)), None);
     }
 
+    /// A cut keeps to the material: not along an edge, on whichever side of it the material lies, for
+    /// all of the edge or a part of it, nor through a hole (#39416). An L, 10 x 10 less its corner
+    /// past (4, 4), with a hole x 1 … 2, y 1 … 3; and a strip with a round hole of radius 1.
+    #[test]
+    fn a_cut_keeps_to_the_material_and_off_the_outline() {
+        use super::in_material;
+        use solidcraft_geom::Vec2Geom;
+        let v = Vec2::new;
+        let l = Region2 {
+            outer: Loop2::polygon(&[v(0.0, 0.0), v(10.0, 0.0), v(10.0, 4.0), v(4.0, 4.0), v(4.0, 10.0), v(0.0, 10.0)]),
+            holes: vec![Loop2::polygon(&[v(1.0, 1.0), v(1.0, 3.0), v(2.0, 3.0), v(2.0, 1.0)])],
+        };
+        let disc = Loop2 { segs: vec![Seg2::Arc { center: v(7.0, 2.0), radius: 1.0, start: 0.0, sweep: 2.0 * PI }] };
+        let round = Region2 { outer: Loop2::polygon(&[v(0.0, 0.0), v(10.0, 0.0), v(10.0, 4.0), v(0.0, 4.0)]), holes: vec![disc] };
+        let check = |r: &Region2, cut: [Vec2; 2], want: &[[Vec2; 2]]| {
+            // Run either way, a cut keeps the same stretches.
+            for back in [false, true] {
+                let [a, b] = if back { [cut[1], cut[0]] } else { cut };
+                let mut got = in_material(std::slice::from_ref(r), [a, b]);
+                if back {
+                    got = got.into_iter().rev().map(|[p, q]| [q, p]).collect();
+                }
+                let near = got.len() == want.len() && got.iter().flatten().zip(want.iter().flatten()).all(|(p, q)| p.dist(*q) < 1e-9);
+                assert!(near, "{cut:?}, back {back}: {got:?}, not {want:?}");
+            }
+        };
+        // Up to the inside corner, then along the edge above it (material left of it) or beside it
+        // (material below it), and on past the outline.
+        check(&l, [v(4.0, 1.0), v(4.0, 12.0)], &[[v(4.0, 1.0), v(4.0, 4.0)]]);
+        check(&l, [v(1.0, 4.0), v(12.0, 4.0)], &[[v(1.0, 4.0), v(4.0, 4.0)]]);
+        // On a part of an edge only, and along the outline's own sides.
+        check(&l, [v(4.0, 5.0), v(4.0, 7.0)], &[]);
+        check(&l, [v(0.0, 0.0), v(10.0, 0.0)], &[]);
+        check(&l, [v(0.0, 2.0), v(0.0, 9.0)], &[]);
+        // Past a hole, along its side: what lies before it and after it; and through it.
+        check(&l, [v(2.0, 0.0), v(2.0, 10.0)], &[[v(2.0, 0.0), v(2.0, 1.0)], [v(2.0, 3.0), v(2.0, 10.0)]]);
+        check(&l, [v(0.0, 2.0), v(10.0, 2.0)], &[[v(0.0, 2.0), v(1.0, 2.0)], [v(2.0, 2.0), v(10.0, 2.0)]]);
+        // Through a round hole 0.6 above its centre, where it is 1.6 across, and clear of every edge.
+        check(&round, [v(5.0, 2.6), v(9.0, 2.6)], &[[v(5.0, 2.6), v(6.2, 2.6)], [v(7.8, 2.6), v(9.0, 2.6)]]);
+        check(&round, [v(1.0, 1.0), v(4.0, 3.0)], &[[v(1.0, 1.0), v(4.0, 3.0)]]);
+    }
+
     /// #21829: a cone frustum roll must be recognized and converted at any sweep angle (not only
     /// multiples of 90°), including non-quarter sweeps and a closed 360° cone, preserving its
     /// solid volume and producing the expected annular-sector flat pattern.
@@ -6106,7 +6560,8 @@ mod tests {
             let pick = Vec3::new(45.0 * mid.det_cos(), 45.0 * mid.det_sin(), 20.0);
             let conv = convert_surfaces(&mb, &|_| Ok(rule), &[], SheetFaces::Sheet { face: Some(pick), skip: &[] }, &[], false, &IDENTITY)
                 .unwrap_or_else(|e| panic!("convert_surfaces {deg}°: {e}"));
-            let (sheet, solid) = SurfaceSheet::converted("Cone", "T1", &conv, 1).unwrap_or_else(|e| panic!("converted {deg}°: {e}"));
+            let (sheet, solid) =
+                SurfaceSheet::converted("Cone", "T1", &conv, 1, &crate::naming::face_names(&mb)).unwrap_or_else(|e| panic!("converted {deg}°: {e}"));
             assert!(solid.validity().is_empty(), "{deg}°: {:?}", solid.validity());
             let vol = solidcraft_kernel::measure(&solid).unwrap().volume;
             let expected = 50.0 * 44.6 * rad;
@@ -6134,8 +6589,8 @@ mod tests {
             let mb = ModelBody::new("ConeSheet".into(), surface, 2);
             let conv = convert_surfaces(&mb, &|_| Ok(rule), &[], SheetFaces::AllBut(&[]), &[], outward, &IDENTITY)
                 .unwrap_or_else(|e| panic!("convert sheet {deg}° outward={outward}: {e}"));
-            let (sheet, solid) =
-                SurfaceSheet::converted("ConeSheet", "T1", &conv, 2).unwrap_or_else(|e| panic!("converted sheet {deg}° outward={outward}: {e}"));
+            let (sheet, solid) = SurfaceSheet::converted("ConeSheet", "T1", &conv, 2, &crate::naming::face_names(&mb))
+                .unwrap_or_else(|e| panic!("converted sheet {deg}° outward={outward}: {e}"));
             assert!(solid.validity().is_empty(), "sheet {deg}° outward={outward}: {:?}", solid.validity());
             assert_eq!(sheet.regions.len(), 1, "sheet {deg}° outward={outward}: expected 1 flat region");
         }
@@ -6201,7 +6656,7 @@ mod tests {
         assert!((recognized.thickness - 2.0).abs() < 1e-9);
         assert_eq!(recognized.sheet.panels.len(), 2);
         assert_eq!(recognized.sheet.joints.len(), 1);
-        let (rec_sheet, rec_solid) = SurfaceSheet::converted("Bracket", "T1", &recognized, 1).unwrap();
+        let (rec_sheet, rec_solid) = SurfaceSheet::converted("Bracket", "T1", &recognized, 1, &crate::naming::face_names(&mb)).unwrap();
         assert!(rec_solid.validity().is_empty(), "{:?}", rec_solid.validity());
         assert_eq!(rec_sheet.regions.len(), 1);
         assert_eq!(rec_sheet.regions[0].holes.len(), 6);
@@ -6217,7 +6672,7 @@ mod tests {
         let converted = convert_surfaces(&mb, &|_| Ok(rule), &bend_pick, SheetFaces::Picked(&picked_faces), &[], false, &IDENTITY).unwrap();
         assert_eq!(converted.sheet.panels.len(), 2);
         assert_eq!(converted.sheet.joints.len(), 1);
-        let (conv_sheet, conv_solid) = SurfaceSheet::converted("Bracket", "T1", &converted, 2).unwrap();
+        let (conv_sheet, conv_solid) = SurfaceSheet::converted("Bracket", "T1", &converted, 2, &crate::naming::face_names(&mb)).unwrap();
         assert!(conv_solid.validity().is_empty(), "{:?}", conv_solid.validity());
         assert_eq!(conv_sheet.regions.len(), 1);
         assert_eq!(conv_sheet.regions[0].holes.len(), 6);
@@ -6427,6 +6882,7 @@ mod tests {
             tails: (Tail::Keep, Tail::Keep),
             relief: (Relief::None, Relief::None),
             k_factor: None,
+            keeps_overhang: [[false; 2]; 2],
         };
         let joint = |a: usize, b: usize, at: Vec2, toward: bool| Joint {
             a: Anchor { panel: a, origin: at, dir: Vec2::X },

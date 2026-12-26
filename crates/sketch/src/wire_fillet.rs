@@ -45,7 +45,8 @@ fn own_points(kind: &mut WireConstraintKind) -> Vec<&mut WirePoint> {
         WireConstraintKind::Coincident { a, b } | WireConstraintKind::Distance { a, b, .. } | WireConstraintKind::AxisDistance { a, b, .. } => {
             vec![a, b]
         }
-        WireConstraintKind::PointOnLine { p, .. }
+        WireConstraintKind::Midpoint { p, .. }
+        | WireConstraintKind::PointOnLine { p, .. }
         | WireConstraintKind::Fix { p, .. }
         | WireConstraintKind::OnPlane { p, .. }
         | WireConstraintKind::PlaneDistance { p, .. }
@@ -53,6 +54,8 @@ fn own_points(kind: &mut WireConstraintKind) -> Vec<&mut WirePoint> {
         WireConstraintKind::AlongAxis { .. }
         | WireConstraintKind::Angle { .. }
         | WireConstraintKind::Radius { .. }
+        | WireConstraintKind::Diameter { .. }
+        | WireConstraintKind::ArcLength { .. }
         | WireConstraintKind::Parallel { .. }
         | WireConstraintKind::Perpendicular { .. }
         | WireConstraintKind::Collinear { .. }

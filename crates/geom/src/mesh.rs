@@ -244,6 +244,10 @@ pub trait MeshGeom {
     /// Pieces of one surface joined across hidden seams, including `face` itself.
     fn surface_patch(&self, face: usize) -> Vec<usize>;
 
+    /// The seams' face links, read once over every edge, for [`MeshGeom::surface_patch`] of many
+    /// faces: asked one face at a time, each read every edge again (#34268).
+    fn surface_patches(&self) -> SurfacePatches;
+
     /// A complete circular rim may be split into several kernel edges. Keep its pieces
     /// together for picking, without joining other tangent curves or changing edge indices.
     fn circular_rim(&self, edge: usize) -> Vec<usize>;
@@ -418,11 +422,14 @@ impl MeshGeom for Mesh {
     }
 
     fn surface_patch(&self, face: usize) -> Vec<usize> {
+        self.surface_patches().patch(face)
+    }
+
+    fn surface_patches(&self) -> SurfacePatches {
         if self.seams.is_empty() || self.edge_faces.is_empty() {
-            return vec![face];
+            return SurfacePatches::default();
         }
-        let adj = seam_face_adj(self);
-        surface_patch_from_adj(&adj, face)
+        SurfacePatches { adj: seam_face_adj(self) }
     }
 
     fn circular_rim(&self, edge: usize) -> Vec<usize> {
@@ -706,6 +713,19 @@ impl MeshGeom for Mesh {
 
     fn inside_index(&self) -> InsideIndex<'_> {
         InsideIndex::new(self)
+    }
+}
+
+/// A mesh's faces linked across its hidden seams ([`MeshGeom::surface_patches`]).
+#[derive(Clone, Debug, Default)]
+pub struct SurfacePatches {
+    adj: std::collections::HashMap<usize, Vec<usize>>,
+}
+
+impl SurfacePatches {
+    /// [`MeshGeom::surface_patch`] of `face`.
+    pub fn patch(&self, face: usize) -> Vec<usize> {
+        surface_patch_from_adj(&self.adj, face)
     }
 }
 

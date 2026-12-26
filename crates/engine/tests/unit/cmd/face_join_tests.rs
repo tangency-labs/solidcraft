@@ -172,7 +172,7 @@ fn face_join_of_a_step_import_keeps_all_32_neighbours_unchanged() {
     for i in 0..31 {
         run(&mut source, "solid.box", json!({"corner":[100+20*i,100,0],"length":5,"width":5,"height":5,"body_name":format!("Distant{i}")}));
     }
-    let step = solidcraft_io::export(&source.model.state(), &[], solidcraft_io::Format::Step, "Original assembly").unwrap();
+    let step = solidcraft_io::export(&source.model.state(), &[], solidcraft_io::Format::STEP, "Original assembly").unwrap();
     let imported = solidcraft_io::step_import_feature(&step, "original-assembly.step").unwrap();
     let mut doc = Document::new("Imported assembly");
     let feature = doc.add_feature(imported.kind, None).unwrap();
@@ -777,7 +777,11 @@ fn inward_face_joins_preserve_the_existing_box() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"distance": 10, "body_name": "Body1"}));
     run(&mut s, "solid.extrude", json!({"distance": -1, "operation": "join", "faces": [[3, 3, 10], [3, -10, 5], [-10, 3, 5]], "face_body": "Body1"}));
-    assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()));
+    // Each slab adds nothing, and its join says so instead of passing in silence.
+    let said: Vec<_> = s.model.results.iter().filter_map(|r| r.warning.as_deref()).collect();
+    let note = "the join adds no material: what it builds lies inside `Body1` already; check where its profile lies, the direction and the distance";
+    assert_eq!(said, [note; 3]);
     let state = s.model.state();
     assert_eq!(state.bodies.len(), 1);
     let body = &state.body("Body1").unwrap().body;

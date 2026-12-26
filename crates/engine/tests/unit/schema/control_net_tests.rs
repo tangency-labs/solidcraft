@@ -8,7 +8,7 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 #[test]
 fn schemas_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<ControlNetParams>(), &["body", "face", "frame"]);
+    assert_keys(input_schema_for::<ControlNetParams>(), &["body", "edit", "face", "frame"]);
     assert_keys(input_schema_for::<InspectNetParams>(), &["add", "clear", "faces", "show"]);
     assert_keys(input_schema_for::<NetCheckParams>(), &["body", "face", "preset", "tolerance_mm"]);
 }

@@ -6,6 +6,8 @@
 //! and so is which control points are one point and move together (a closed surface's seam, a
 //! pole). Ops checks the record and converts.
 
+use solidcore::eval::pcurve::near_side;
+use solidcore::kernel::Kernel;
 use solidcore::nurbs::b_spline_surface::BSplineSurface;
 use solidcore::nurbs::crv_basic::Boundary;
 use solidcore::nurbs::geom::Rectangle;
@@ -19,7 +21,9 @@ pub use solidcore::nurbs::srf_basic::Direction;
 use solidcore::nurbs::srf_basic::{
     falloff_weight as kernel_falloff, FalloffShape, Surface as NurbSurface,
 };
-use solidcore::nurbs::srf_deviation::{certified_distance, certified_distance_in};
+use solidcore::nurbs::srf_deviation::{
+    certified_distance, certified_distance_in, certified_rational_distance_in,
+};
 use solidcore::nurbs::srf_match::{match_boundary, match_plane as kernel_match_plane};
 pub use solidcore::nurbs::srf_match::{MatchOrder, MatchRows, SeamBounds};
 use solidcore::nurbs::srf_rebuild::{refit, refit_budget, refit_certificate};
@@ -51,11 +55,13 @@ use solidcore::surface::side::BoxSide;
 
 mod edit;
 mod field;
+pub mod relief;
 pub use edit::{
     edit_faces, EdgeEdited, EdgeKind, EditLimits, EditRefusal, EditReport, FaceEdited, FaceRebuild,
     NetShape, EDIT_MAX_SAMPLES,
 };
-pub use field::field_face;
+pub use field::{field_face, field_of_moves, field_plus, offset_field, soft_points};
+pub use solidcore::nurbs::offset_field::{Lock as FieldLock, Locks as FieldLocks, OffsetField};
 
 /// The most sample points a rebuild fits (rows times columns).
 pub const REBUILD_MAX_SAMPLES: usize = 1 << 20;
@@ -197,8 +203,8 @@ pub struct FaceNet {
     /// holds a weight for each point.
     pub rational: bool,
     /// Whether the face is less than its surface's whole natural box (another domain, holes,
-    /// or a boundary off the box's sides, as [`untrimmed`] decides): a net edit
-    /// ([`move_face_cvs`]) refuses it, though its net reads.
+    /// or a boundary off the box's sides by more than a fit's accuracy, as [`untrimmed`]
+    /// decides): a net edit ([`move_face_cvs`]) refuses it, though its net reads.
     pub trimmed: bool,
     /// Whether the face's normal in its shell is its surface's natural normal (`∂S/∂u ×
     /// ∂S/∂v`): the first shell use's `forward`; `None` for a face no shell uses.
@@ -293,6 +299,32 @@ pub fn face_surface_net(
     max_points: usize,
 ) -> std::result::Result<FaceNet, NetRefusal> {
     face_spline(body, face, max_points).map(|(read, _)| read)
+}
+
+/// The control net Edit Face moves on face `face` of `body` ([`field::field_of_moves`]): a
+/// B-spline face's own, as [`face_surface_net`] reads it, or an analytic face's (a plane,
+/// cylinder, cone, sphere or torus) exact NURBS form over the face, as [`face_net`] converts it,
+/// which the edit then keeps. Edit Face is asked for by the user: the kernel never converts a face
+/// on its own. An analytic face's net has no sense of its own to the face (`same_sense` `None`).
+/// At most `max_points` points are read.
+///
+/// # Errors
+/// As [`face_surface_net`]; an analytic face with no exact NURBS form over it (a face with
+/// holes, a blend or sweep by its definition) as [`NetRefusal::NotSpline`] by its kind.
+pub fn face_edit_net(
+    body: &Brep,
+    face: usize,
+    max_points: usize,
+) -> std::result::Result<FaceNet, NetRefusal> {
+    match face_surface_net(body, face, max_points) {
+        Err(NetRefusal::NotSpline { kind }) => {
+            let sheet = face_sheet(body, face).map_err(|_| NetRefusal::NotSpline { kind })?;
+            let mut read = face_surface_net(&sheet, 0, max_points)?;
+            read.same_sense = None;
+            Ok(read)
+        }
+        read => read,
+    }
 }
 
 /// The face record `face` of `body` and the knots and net of the B-spline surface of its own it
@@ -610,7 +642,27 @@ fn side_in(domain: [[f64; 2]; 2], pcurve: &Curve2) -> Option<Boundary> {
     }
 }
 
-/// The one edge loop of `face` with each use's side of the face's box ([`side_in`]).
+/// The side of `face`'s box `pcurve` lies on: exactly ([`side_in`]), or, on a polynomial spline
+/// face, to a fit's accuracy ([`near_side`]). An edge fitted on its own, as an offset sheet's
+/// boundary is, lies that far off its surface's side, which is no trim.
+fn face_side(face: &Face, pcurve: &Curve2) -> Option<Boundary> {
+    side_in(face.domain, pcurve).or_else(|| {
+        if face.nurbs.is_some() || !matches!(face.surface, Surface::Spline { .. }) {
+            return None;
+        }
+        let surface = solidcore_convert::surface(&face.surface).ok()?;
+        Some(
+            match near_side(&surface, &solidcore_convert::curve2(pcurve))? {
+                BoxSide::UMin => Boundary::Left,
+                BoxSide::UMax => Boundary::Right,
+                BoxSide::VMin => Boundary::Bottom,
+                BoxSide::VMax => Boundary::Top,
+            },
+        )
+    })
+}
+
+/// The one edge loop of `face` with each use's side of the face's box ([`face_side`]).
 ///
 /// # Errors
 /// [`Error::Unsupported`] for a face with holes or a use off its box's sides.
@@ -621,7 +673,7 @@ fn sided_loop(face: &Face) -> Result<Vec<(&OrientedEdge, Boundary)>> {
     edges
         .iter()
         .map(|e| {
-            side_in(face.domain, &e.pcurve)
+            face_side(face, &e.pcurve)
                 .map(|s| (e, s))
                 .ok_or(Error::Unsupported("a trimmed face"))
         })
@@ -634,12 +686,18 @@ fn sided_loop(face: &Face) -> Result<Vec<(&OrientedEdge, Boundary)>> {
 /// the face's order (the kernel's `editable_sheet`): each use takes the side of the sheet's use at
 /// its place in the loop. Any other face's sheet is on the face's own surface's parameters
 /// (its exact NURBS form, or the spline itself), so each use keeps its own side ([`sided_loop`]).
+/// With `in_order` ([`Edit::in_loop_order`]) the sheet is on parameters of its own, its edges in the
+/// face's order, whatever the face lies on.
 ///
 /// # Errors
 /// As [`sided_loop`]; [`Error::Unsupported`] for a planar face whose loop and its sheet's differ
 /// in length.
-fn sheet_sided_loop<'a>(face: &'a Face, sheet: &Face) -> Result<Vec<(&'a OrientedEdge, Boundary)>> {
-    if !planar(face) {
+fn sheet_sided_loop<'a>(
+    face: &'a Face,
+    sheet: &Face,
+    in_order: bool,
+) -> Result<Vec<(&'a OrientedEdge, Boundary)>> {
+    if !in_order && !planar(face) {
         return sided_loop(face);
     }
     let [Loop::Edges { edges }] = face.loops.as_slice() else {
@@ -1031,14 +1089,16 @@ pub fn move_face_net(
 }
 
 /// One face's part of an edit: the face, its one-face sheet moved, the sides of its box whose
-/// edges the moved sheet gives, the corner points of its net that moved, and the net's rows and
-/// columns.
+/// edges the moved sheet gives, the corner points of its net that moved, the net's rows and
+/// columns, and whether the sheet is on parameters of its own, its edges in the face's order
+/// ([`sheet_sided_loop`]).
 struct Edit {
     face: usize,
     moved: Brep,
     changed: Vec<Boundary>,
     corners: Vec<(usize, usize)>,
     dims: (usize, usize),
+    in_order: bool,
 }
 
 impl Edit {
@@ -1057,6 +1117,16 @@ impl Edit {
                 .filter(|&(i, j)| (i == 0 || i == last_i) && (j == 0 || j == last_j))
                 .collect(),
             dims,
+            in_order: false,
+        }
+    }
+
+    /// The edit that puts face `face` on the surface of `sheet`, whose edges are the face's own, in
+    /// the face's order: no edge moves.
+    fn in_loop_order(face: usize, sheet: Brep, dims: (usize, usize)) -> Self {
+        Self {
+            in_order: true,
+            ..Self::moving(face, sheet, &[], dims)
         }
     }
 
@@ -1110,7 +1180,7 @@ fn follow_and_splice(
         face,
         NetFace {
             surface: kernel_surface(u, v, net)?,
-            sides: edge_sides(sheet_sided_loop(old_face, sheet_face)?)?,
+            sides: edge_sides(sheet_sided_loop(old_face, sheet_face, false)?)?,
         },
     );
     let mut moves = follow(body, &faces, seeds)?;
@@ -1188,7 +1258,7 @@ fn splice_judged(
             return Err(Error::Argument);
         };
         let old_face = body.faces.get(edit.face).ok_or(Error::Argument)?;
-        let old_loop = sheet_sided_loop(old_face, new_face)?;
+        let old_loop = sheet_sided_loop(old_face, new_face, edit.in_order)?;
         let new_loop = sided_loop(new_face)?;
         let changed = &edit.changed;
         for (old_use, side) in &old_loop {
@@ -1266,7 +1336,7 @@ fn splice_judged(
             return Err(Error::Argument);
         };
         let old_face = body.faces.get(edit.face).ok_or(Error::Argument)?;
-        let old_loop = sheet_sided_loop(old_face, new_face)?;
+        let old_loop = sheet_sided_loop(old_face, new_face, edit.in_order)?;
         let new_loop = sided_loop(new_face)?;
         let mut kept = Vec::new();
         let f = out.faces.get_mut(edit.face).ok_or(Error::Argument)?;
@@ -1284,6 +1354,18 @@ fn splice_judged(
                 if let Some((n, _)) = same {
                     u.pcurve = n.pcurve.clone();
                     kept.push(p);
+                } else if !edit.in_order
+                    && !edit.changed.contains(side)
+                    && new_face.domain == old_face.domain
+                    && side_in(old_face.domain, &u.pcurve).is_none()
+                    && matches!(old_face.surface, Surface::Spline { .. })
+                    && !moved_edges
+                        .iter()
+                        .any(|&(e, _, _)| usize::try_from(u.edge).is_ok_and(|i| i == e))
+                {
+                    // a fitted edge on a side that stayed: its pcurve still runs along it, and
+                    // one made again need not, the edge running at its own pace
+                    kept.push(p);
                 }
             }
         }
@@ -1300,7 +1382,7 @@ fn splice_judged(
             return Err(Error::Argument);
         };
         let old_face = body.faces.get(edit.face).ok_or(Error::Argument)?;
-        let old_loop = sheet_sided_loop(old_face, new_face)?;
+        let old_loop = sheet_sided_loop(old_face, new_face, edit.in_order)?;
         for ((u, a), (_, b)) in old_loop.iter().zip(old_loop.iter().cycle().skip(1)) {
             if a == b || !edit.corner_moved(*a, *b) {
                 continue;
@@ -1379,6 +1461,9 @@ fn splice_judged(
             }
         }
     }
+    // an edge turned over lists its ends the other way round, so its vertices can now be met
+    // out of the order the record holds them in
+    number_vertices(&mut out)?;
     // each rebuilt neighbour's box around its new loops, the kernel's
     let neighbours: Vec<usize> = refit
         .iter()
@@ -1404,6 +1489,53 @@ fn splice_judged(
     let (after, order) = Body::from_record(&out, true)?;
     stays_solid(was_solid, &after)?;
     Ok((out, after, order))
+}
+
+/// Numbers `b`'s vertices in the record's canonical order, the order they are first met in
+/// walking the edges (start, end), then the vertex loops, then the vertex shells, and points
+/// each of those at its vertex's new number. A record already in that order is left as it is.
+fn number_vertices(b: &mut Brep) -> Result<()> {
+    let Brep {
+        vertices,
+        edges,
+        faces,
+        shells,
+        ..
+    } = b;
+    let mut numbers: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut ordered = Vec::new();
+    let mut number = |v: &mut u32| -> Result<()> {
+        let next = u32::try_from(ordered.len()).map_err(|_| Error::Argument)?;
+        *v = match numbers.entry(*v) {
+            Entry::Occupied(known) => *known.get(),
+            Entry::Vacant(new) => {
+                let old = usize::try_from(*new.key()).map_err(|_| Error::Argument)?;
+                ordered.push(vertices.get(old).ok_or(Error::Argument)?.clone());
+                *new.insert(next)
+            }
+        };
+        Ok(())
+    };
+    for e in edges {
+        for v in &mut e.vertices {
+            number(v)?;
+        }
+    }
+    for l in faces.iter_mut().flat_map(|f| &mut f.loops) {
+        if let Loop::Vertex { vertex } = l {
+            number(vertex)?;
+        }
+    }
+    for s in shells {
+        if let Shell::Vertex { vertex } = s {
+            number(vertex)?;
+        }
+    }
+    if ordered.len() != vertices.len() {
+        return Err(Error::Argument);
+    }
+    *vertices = ordered;
+    Ok(())
 }
 
 /// Refuses `out` where `body` was a closed solid facing out and `out` is not one
@@ -1656,17 +1788,17 @@ pub fn move_net(
 
 /// `sheet`'s surface refitted to degrees `(deg_u, deg_v)` with `(spans_u, spans_v)` uniform
 /// spans on `[0, 1]²`, and the kernel's certified bound of how far the refit is from the
-/// surface at every parameter ([`certified_distance`]), kept when within `tol`. The surface,
+/// surface at every parameter ([`certified_refit_bound`]), kept when within `tol`. The surface,
 /// its box mapped onto `[0, 1]²`, is refitted by the kernel ([`refit`]: sampled at even steps
 /// of each parameter, four per control point each way, at most [`REBUILD_MAX_SAMPLES`] in all,
 /// and fitted by least squares through its boundary rows). [`edit_faces`] refits a body's
 /// faces the same way, each on its own box.
 ///
-/// A rational surface (an analytic face's exact form) is not rebuilt: the kernel's certified
-/// bound takes polynomial surfaces only, so a refit could not say how far it moved.
+/// A rational surface (an analytic face's exact form) is refitted the same way, to a
+/// non-rational net, and certified by the kernel's rational bound.
 ///
 /// # Errors
-/// As [`control_net`]; [`Error::Unsupported`] for a rational surface; [`Error::Argument`] for
+/// As [`control_net`]; [`Error::Argument`] for
 /// a surface on knots not clamped (a periodic one), a degree of 0 or past the record's most, no
 /// spans, fewer than two or more than 4096 control points either way, more samples (or
 /// certificate patch points, [`refit_certificate`]) than [`REBUILD_MAX_SAMPLES`], or a `tol`
@@ -1683,11 +1815,6 @@ pub fn rebuild(
     let sheet = editable(sheet)?;
     let first = first_side(&sheet)?;
     let ((u, v), points) = untrimmed(&sheet)?;
-    if points.is_rational() {
-        return Err(Error::Unsupported(
-            "a rational surface: no certified bound for its refit",
-        ));
-    }
     let degrees_ok = |d: usize| (1..=MAX_SPLINE_DEGREE).contains(&d);
     if !(degrees_ok(deg_u) && degrees_ok(deg_v) && tol.is_finite() && tol >= 0.0) {
         return Err(Error::Argument);
@@ -1718,7 +1845,7 @@ pub fn rebuild(
             return Ok(Err(Error::Argument));
         }
         let fit = refit(k, &unit, degree, spans, REBUILD_MAX_SAMPLES)?;
-        let bound = certified_distance_in(k, &unit, &fit)?;
+        let bound = certified_refit_bound(k, &unit, &fit, tol)?;
         Ok(Ok((fit, bound)))
     })??;
     let (fit, bound) = fitted;
@@ -1729,6 +1856,27 @@ pub fn rebuild(
         sheet_starting(k, BSplineSurface::from_gw_nurb(&fit), first)
     }))?;
     Ok((made, bound))
+}
+
+/// The kernel's certified bound of how far `fit` (non-rational, on `original`'s domain) is from
+/// `original` at every parameter, the one rule every refit here is kept by ([`rebuild`],
+/// [`edit_faces`]): [`certified_distance_in`] for a polynomial surface, and for a rational one
+/// [`certified_rational_distance_in`], its pieces refined until within `want` (the caller's
+/// tolerance) as far as the kernel's caps allow.
+///
+/// # Errors
+/// The kernel's bound's.
+pub(crate) fn certified_refit_bound(
+    k: &Kernel,
+    original: &NurbSurface,
+    fit: &NurbSurface,
+    want: f64,
+) -> solidcore::Result<f64> {
+    if original.is_rational() {
+        certified_rational_distance_in(k, original, fit, want)
+    } else {
+        certified_distance_in(k, original, fit)
+    }
 }
 
 /// `sheet` with the control rows next to its record edge `edge` moved so the edge meets record
@@ -1883,9 +2031,9 @@ pub fn match_plane(
     Ok((made, after))
 }
 
-/// The side of its face's box record edge `edge` of the one-face untrimmed `sheet` runs along:
-/// its use's pcurve all on `u = umin` (left), `u = umax` (right), `v = vmin` (bottom) or
-/// `v = vmax` (top).
+/// The side of its face's box record edge `edge` of the one-face untrimmed `sheet` runs along
+/// ([`face_side`]): `u = umin` (left), `u = umax` (right), `v = vmin` (bottom) or `v = vmax`
+/// (top).
 ///
 /// # Errors
 /// As [`untrimmed`]; [`Error::Argument`] for an edge the face does not use, or one not on a side.
@@ -1894,31 +2042,14 @@ fn side_of(sheet: &Brep, edge: usize) -> Result<Boundary> {
     let [face] = sheet.faces.as_slice() else {
         return Err(Error::Argument);
     };
-    let [[u0, u1], [v0, v1]] = face.domain;
     let [Loop::Edges { edges }] = face.loops.as_slice() else {
         return Err(Error::Argument);
     };
-    let Some(used) = edges
+    edges
         .iter()
         .find(|e| usize::try_from(e.edge).is_ok_and(|i| i == edge))
-    else {
-        return Err(Error::Argument);
-    };
-    let Curve2::Spline { points: uv, .. } = &used.pcurve else {
-        return Err(Error::Argument);
-    };
-    let on = |k: usize, at: f64| uv.iter().all(|p| p.get(k) == Some(&at));
-    if on(0, u0) {
-        Ok(Boundary::Left)
-    } else if on(0, u1) {
-        Ok(Boundary::Right)
-    } else if on(1, v0) {
-        Ok(Boundary::Bottom)
-    } else if on(1, v1) {
-        Ok(Boundary::Top)
-    } else {
-        Err(Error::Argument)
-    }
+        .and_then(|used| face_side(face, &used.pcurve))
+        .ok_or(Error::Argument)
 }
 
 /// Whether the first and last `degree + 1` of `knots` are each one value.
@@ -1940,14 +2071,14 @@ pub(crate) enum RecordNet<'a> {
 }
 
 impl RecordNet<'_> {
-    fn rows(self) -> usize {
+    pub(crate) fn rows(self) -> usize {
         match self {
             Self::Plain(n) => n.len(),
             Self::Rational(n) => n.len(),
         }
     }
 
-    fn cols(self) -> usize {
+    pub(crate) fn cols(self) -> usize {
         match self {
             Self::Plain(n) => n.first().map_or(0, Vec::len),
             Self::Rational(n) => n.first().map_or(0, Vec::len),
@@ -1957,13 +2088,40 @@ impl RecordNet<'_> {
     fn is_rational(self) -> bool {
         matches!(self, Self::Rational(_))
     }
+
+    /// The box (least and greatest corner) of the net's points, which holds the surface; `None`
+    /// for a net with a weight that is not positive, whose surface can leave it.
+    // A homogeneous point read as the point it is.
+    #[allow(clippy::float_arithmetic)]
+    pub(crate) fn hull_box(self) -> Option<[[f64; 3]; 2]> {
+        let mut out = [[f64::INFINITY; 3], [f64::NEG_INFINITY; 3]];
+        let mut add = |p: [f64; 3]| {
+            let [min, max] = &mut out;
+            for ((lo, hi), x) in min.iter_mut().zip(max).zip(p) {
+                *lo = lo.min(x);
+                *hi = hi.max(x);
+            }
+        };
+        match self {
+            Self::Plain(n) => n.iter().flatten().for_each(|p| add(*p)),
+            Self::Rational(n) => {
+                for &[x, y, z, w] in n.iter().flatten() {
+                    if w.is_nan() || w <= 0.0 {
+                        return None;
+                    }
+                    add([x / w, y / w, z / w]);
+                }
+            }
+        }
+        Some(out)
+    }
 }
 
 /// The kernel's surface of a record net and its knots (degrees from the knot counts).
 ///
 /// # Errors
 /// [`Error::Argument`] for knots that do not fit the net.
-fn kernel_surface(u: &[f64], v: &[f64], net: RecordNet<'_>) -> Result<NurbSurface> {
+pub(crate) fn kernel_surface(u: &[f64], v: &[f64], net: RecordNet<'_>) -> Result<NurbSurface> {
     let p = u.len().checked_sub(net.rows() + 1).ok_or(Error::Argument)?;
     let q = v.len().checked_sub(net.cols() + 1).ok_or(Error::Argument)?;
     let pw = match net {
@@ -1991,7 +2149,7 @@ fn kernel_surface(u: &[f64], v: &[f64], net: RecordNet<'_>) -> Result<NurbSurfac
 /// B-spline surface, polynomial or rational (no separate NURBS form), its domain the surface's
 /// natural box, one loop, and every use's pcurve on a side of that box (a spline pcurve whose
 /// control points all share the side's u or v: by their convex hull, the whole pcurve lies on
-/// it).
+/// it), or, on a polynomial surface, within a fit's accuracy of one ([`face_side`]).
 ///
 /// # Errors
 /// [`Error::Argument`] for a record of more or fewer faces or another surface;
@@ -2015,7 +2173,7 @@ pub(crate) fn untrimmed(sheet: &Brep) -> Result<((&[f64], &[f64]), RecordNet<'_>
 /// # Errors
 /// As [`untrimmed`].
 #[allow(clippy::type_complexity)]
-fn untrimmed_face(face: &Face) -> Result<((&[f64], &[f64]), RecordNet<'_>)> {
+pub(crate) fn untrimmed_face(face: &Face) -> Result<((&[f64], &[f64]), RecordNet<'_>)> {
     let (u_knots, v_knots, net) = match (&face.surface, &face.nurbs) {
         (
             Surface::Spline {
@@ -2048,14 +2206,11 @@ fn untrimmed_face(face: &Face) -> Result<((&[f64], &[f64]), RecordNet<'_>)> {
     let [Loop::Edges { edges }] = face.loops.as_slice() else {
         return trimmed;
     };
-    for used in edges {
-        let Curve2::Spline { points: uv, .. } = &used.pcurve else {
-            return trimmed;
-        };
-        let side = |k: usize, at: f64| uv.iter().all(|p| p.get(k) == Some(&at));
-        if !(side(0, u0) || side(0, u1) || side(1, v0) || side(1, v1)) {
-            return trimmed;
-        }
+    if edges
+        .iter()
+        .any(|used| face_side(face, &used.pcurve).is_none())
+    {
+        return trimmed;
     }
     Ok(((u_knots, v_knots), net))
 }
@@ -2463,6 +2618,45 @@ mod tests {
             control_net(&smaller),
             Err(Error::Unsupported("a trimmed face"))
         );
+    }
+
+    /// [`sheet`] with the pcurve on one side of its box moved `by` into the box.
+    fn inside(by: f64) -> Brep {
+        let mut s = sheet();
+        let face = &mut s.faces[0];
+        let [[u0, _], [v0, _]] = face.domain;
+        let Loop::Edges { edges } = &mut face.loops[0] else {
+            panic!("a sheet's loop of edges")
+        };
+        let mut moved = 0;
+        for used in edges {
+            let Curve2::Spline { points, .. } = &mut used.pcurve else {
+                panic!("a spline pcurve")
+            };
+            for (k, at) in [(0, u0), (1, v0)] {
+                if moved == 0 && points.iter().all(|p| p.get(k) == Some(&at)) {
+                    for p in points.iter_mut() {
+                        p[k] += by;
+                    }
+                    moved += 1;
+                }
+            }
+        }
+        assert_eq!(moved, 1);
+        s
+    }
+
+    /// An edge fitted on its own lies a fit's accuracy off its surface's side, here 2 x 10⁻⁸ of
+    /// a box of [0, 1] on a patch a few mm across, which is no trim: the face reads as untrimmed
+    /// and its net as the exact sheet's. A boundary 10⁻³ inside is a trim.
+    #[test]
+    fn a_boundary_a_fit_off_a_side_is_no_trim() {
+        let fitted = inside(2e-8);
+        assert!(!face_surface_net(&fitted, 0, 1000).unwrap().trimmed);
+        assert_eq!(control_net(&fitted), control_net(&sheet()));
+        let cut = inside(1e-3);
+        assert!(face_surface_net(&cut, 0, 1000).unwrap().trimmed);
+        assert_eq!(control_net(&cut), Err(Error::Unsupported("a trimmed face")));
     }
 
     /// A ruled sheet between two cubic Béziers reads as a 4 by 2 net (or 2 by 4: the kernel

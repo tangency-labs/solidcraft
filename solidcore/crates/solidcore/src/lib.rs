@@ -15,7 +15,9 @@ pub use solidcore_forms::{
 };
 pub use solidcore_hlr::hlr;
 pub use solidcore_kernel::*;
-pub use solidcore_local::{gap_wedge, line_split, vertex_chamfer};
+pub use solidcore_local::{
+    cone_plug, flat_cap, gap_wedge, line_layers, line_split, open_direction, vertex_chamfer,
+};
 pub use solidcore_meshfit::mesh_reconstruction;
 pub use solidcore_numerics as numerics;
 pub use solidcore_offset::{offset, topology};

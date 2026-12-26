@@ -34,6 +34,8 @@ pub(crate) enum Target {
     Usd,
     Step,
     Iges,
+    /// Read only: cadmpeg has no Creo writer.
+    Creo,
 }
 
 impl Target {
@@ -43,6 +45,7 @@ impl Target {
             crate::Format::Rhino => Target::Rhino,
             crate::Format::Usd => Target::Usd,
             crate::Format::Iges => Target::Iges,
+            crate::Format::Creo => Target::Creo,
         }
     }
 }
@@ -168,7 +171,7 @@ pub(crate) fn needs(target: Target, options: &ExportOptions) -> crate::ExportNee
         Target::Rhino => Some(RHINO),
         Target::Step => Some(STEP),
         Target::Iges => Some(IGES),
-        Target::FreeCad => None,
+        Target::FreeCad | Target::Creo => None,
     };
     // A mesh beside every shape, as OpenUSD writes, or only meshes: every mesh is read.
     let every = options.meshes_only || writes.is_some_and(|w| w.brep_meshes);
@@ -192,6 +195,7 @@ pub(crate) fn write(model: &ExportModel, target_format: Target, options: &Export
         Target::Rhino if cfg!(target_arch = "wasm32") => return Err(unwritable(format!("{name}: {RHINO_IN_BROWSER}"))),
         Target::Rhino => (Codec::Rhino, RHINO_TARGET, RHINO),
         Target::FreeCad => return Err(unwritable(format!("{name}: {FREECAD_REFUSED}"))),
+        Target::Creo => return Err(unwritable(format!("{name}: Creo files cannot be exported: cadmpeg reads them and writes none"))),
         Target::Step => (Codec::Step, STEP_TARGET, STEP),
         Target::Iges => (Codec::Iges, IGES_TARGET, IGES),
     };

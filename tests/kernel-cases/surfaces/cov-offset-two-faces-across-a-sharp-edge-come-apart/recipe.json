@@ -25,6 +25,7 @@
      ]
     ],
     "distance": 1,
+    "corners": "apart",
     "body_name": "Pair"
    }
   },

@@ -1,0 +1,32 @@
+{
+  "en": {
+    "cmd.weld.suppress": "Suppress Weld",
+    "cmd.weld.symbol.delete": "Delete Weld Symbol",
+    "ui.weld.add_symbol": "Add Symbol"
+  },
+  "ar": {
+    "cmd.weld.suppress": "تعطيل اللحام",
+    "cmd.weld.symbol.delete": "حذف رمز اللحام",
+    "ui.weld.add_symbol": "إضافة رمز"
+  },
+  "he": {
+    "cmd.weld.suppress": "השבתת ריתוך",
+    "cmd.weld.symbol.delete": "מחיקת סמל ריתוך",
+    "ui.weld.add_symbol": "הוספת סמל"
+  },
+  "ja": {
+    "cmd.weld.suppress": "溶接を抑制",
+    "cmd.weld.symbol.delete": "溶接記号を削除",
+    "ui.weld.add_symbol": "記号を追加"
+  },
+  "vi": {
+    "cmd.weld.suppress": "Tạm nén mối hàn",
+    "cmd.weld.symbol.delete": "Xóa ký hiệu hàn",
+    "ui.weld.add_symbol": "Thêm ký hiệu"
+  },
+  "zh": {
+    "cmd.weld.suppress": "抑制焊缝",
+    "cmd.weld.symbol.delete": "删除焊接符号",
+    "ui.weld.add_symbol": "添加符号"
+  }
+}

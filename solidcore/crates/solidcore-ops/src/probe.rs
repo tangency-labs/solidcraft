@@ -12,6 +12,7 @@ use solidcore::eval::{EvalSurface, SurfaceEval};
 use solidcore::geom::tol::{brep_zone_tol_3d, size_estimate_to_zone_tol_3d, SmallTopoType};
 use solidcore::geom::vector3d::Point3;
 use solidcore::kernel::Kernel;
+use solidcore::line_layers;
 use solidcore::mass::integrator::properties::region_material;
 use solidcore::query::brep::{face_hits_kept, BrepClassifier, KeptRays, Ray};
 use solidcore::query::face::p1 as face_p1;
@@ -95,6 +96,34 @@ impl Probe<'_> {
                 })
                 .collect(),
         )
+    }
+
+    /// The least and the most layers of material the line through `through` along `direction`
+    /// runs in: from `reach` before `through`, which the caller puts outside the body, a face
+    /// met against its outward normal starts a layer and one met along it ends one. A body
+    /// whose faces do not run through each other has 0 at least and 1 at most on every line. One
+    /// that an edit ran through itself has more, or fewer: a pocket sunk past a bore takes the
+    /// bore's air away a second time, and the line has -1 there. `None` where the line does not
+    /// tell: it touches a face without crossing it, meets two at one place (an edge), or does
+    /// not end outside; or a query fails.
+    pub fn layers_along(
+        &mut self,
+        through: [f64; 3],
+        direction: [f64; 3],
+        reach: f64,
+    ) -> Option<[i32; 2]> {
+        let v = |p: [f64; 3]| solidcore::Vec3::new(p[0], p[1], p[2]);
+        let line = line_layers::line(v(through), v(direction), reach)?;
+        let a = |v: solidcore::Vec3| [v.x, v.y, v.z];
+        let hits = self.ray_hits(a(line.start), a(line.direction))?;
+        let met = hits
+            .into_iter()
+            .map(|hit| {
+                let normal = self.outward_normal(hit.face?, hit.point)?;
+                Some((hit.distance, v(normal)))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        line_layers::layers(line.direction, &met, self.zone_tolerance())
     }
 
     /// The normal of record face `face` at `p`, out of the material, as the face is used by
@@ -278,7 +307,7 @@ impl SurfaceEvaluator {
     /// The point and its first derivatives along u and v at `(u, v)`.
     #[must_use]
     pub fn derivs(&self, u: f64, v: f64) -> Option<([f64; 3], [f64; 3], [f64; 3])> {
-        let a = |v: solidcore::math::Vec3| [v.x, v.y, v.z];
+        let a = |v: solidcore::Vec3| [v.x, v.y, v.z];
         self.0.derivs(u, v).map(|(p, du, dv)| (a(p), a(du), a(dv)))
     }
 

@@ -2,10 +2,11 @@
 //!
 //! Upstream: none (not upstream; solidcore-native).
 //!
-//! | Rust          | Upstream |
-//! |---------------|----------|
-//! | [`plane_of`]  | none     |
-//! | [`PlaneOf`]   | none     |
+//! | Rust                 | Upstream |
+//! |----------------------|----------|
+//! | [`plane_of`]         | none     |
+//! | [`plane_of_points`]  | none     |
+//! | [`PlaneOf`]          | none     |
 //!
 //! Each curve lies in the convex hull of points the record gives it: a line segment of its two
 //! points, a polyline and a spline of their control points, a rational spline of its Euclidean
@@ -18,11 +19,12 @@
 //! conditioned as the points allow.
 //!
 //! Rounding (docs/definitions-and-certificates.md §4.4): a corner of a conic carries
-//! `γ_3 (|o| + r_x |x| + r_y |y|)` per coordinate, a Euclidean point of a rational spline
-//! `γ_1` of itself; a point off by `e` per coordinate is at most `2 e` (`√3 e`) farther from the
-//! plane. The distance `|(q - c) . n| / |n|` is computed with the normal made unit: the
-//! difference rounds by `γ_1` and the dot by `γ_3` of `|q - c|` per component (`2 (γ_1 + γ_3)
-//! |q - c|` in all), and the unit normal's length is 1 within `γ_8`.
+//! `γ_3 (|o_k| + r_x |x_k| + r_y |y_k|)` on coordinate `k`, a Euclidean point of a rational spline
+//! `γ_1 |q_k|` on coordinate `k`; projected onto the unit normal `n`, a per-component error `e`
+//! moves `q · n` by at most `Σ_k e_k |n_k|` (so an in-plane translation adds zero error along a
+//! vanishing component of `n`). The distance `|(q - c) . n| / |n|` is computed with the normal
+//! made unit: the difference rounds by `γ_1` and the dot by `γ_3` of `|q - c|` per component
+//! (`2 (γ_1 + γ_3) |q - c|` in all), and the unit normal's length is 1 within `γ_8`.
 //!
 //! Deviations: none (no upstream counterpart). A line is read as its segment from `start` to
 //! `end`. No recursion.
@@ -67,20 +69,46 @@ pub fn plane_of(curves: &[Curve], tol: f64) -> Result<Option<PlaneOf>> {
             "a tolerance not finite and positive",
         ));
     }
-    let mut points: Vec<(Point3, f64)> = Vec::new();
+    let mut points: Vec<(Point3, Vec3)> = Vec::new();
     for c in curves {
         hull(c, &mut points)?;
     }
-    if !points
-        .iter()
-        .all(|(p, e)| p.x.is_finite() && p.y.is_finite() && p.z.is_finite() && e.is_finite())
-    {
+    plane_of_points(&points, tol)
+}
+
+/// The plane every point of `points` (each with its non-negative per-component coordinate
+/// rounding error) lies within `tol` of, certified as [`plane_of`], or `None` when no such
+/// plane is proved: the points are not planar within `tol`, or they span no unique plane (all
+/// within `tol` of one point or of one line).
+///
+/// # Errors
+///
+/// `InvalidInput` for a tolerance not finite and positive or numbers not finite;
+/// [`QueryFailure::BoundOverflows`] for points so large their chords or normal overflow.
+pub(crate) fn plane_of_points(points: &[(Point3, Vec3)], tol: f64) -> Result<Option<PlaneOf>> {
+    if !(tol.is_finite() && tol > 0.0) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a tolerance not finite and positive",
+        ));
+    }
+    if !points.iter().all(|(p, e)| {
+        p.x.is_finite()
+            && p.y.is_finite()
+            && p.z.is_finite()
+            && e.x.is_finite()
+            && e.y.is_finite()
+            && e.z.is_finite()
+            && e.x >= 0.0
+            && e.y >= 0.0
+            && e.z >= 0.0
+    }) {
         return Err(SolidError::invalid_input(OP, "numbers not finite"));
     }
     let Some(&(c0, e0)) = points.first() else {
         return Ok(None);
     };
-    let far = |a: &&(Point3, f64), b: &&(Point3, f64)| {
+    let far = |a: &&(Point3, Vec3), b: &&(Point3, Vec3)| {
         (a.0 - c0).length().total_cmp(&(b.0 - c0).length())
     };
     let Some(&(along, _)) = points.iter().max_by(far) else {
@@ -91,7 +119,7 @@ pub fn plane_of(curves: &[Curve], tol: f64) -> Result<Option<PlaneOf>> {
     if reach <= tol {
         return Ok(None);
     }
-    let off = |a: &&(Point3, f64), b: &&(Point3, f64)| {
+    let off = |a: &&(Point3, Vec3), b: &&(Point3, Vec3)| {
         chord
             .cross(a.0 - c0)
             .length()
@@ -116,12 +144,17 @@ pub fn plane_of(curves: &[Curve], tol: f64) -> Result<Option<PlaneOf>> {
         return Err(overflow());
     }
     let mut deviation = 0.0_f64;
-    for &(q, e) in &points {
+    for &(q, e) in points {
         let w = q - c0;
         let d = w.dot(normal).abs();
+        // Per-component coordinate rounding projected onto the unit normal (with gamma_12
+        // covering normal's gamma_8 unitization plus the dot's operations).
+        let err_n = (e.x + e0.x) * normal.x.abs()
+            + (e.y + e0.y) * normal.y.abs()
+            + (e.z + e0.z) * normal.z.abs();
         let bound = (d * (1.0 + gamma(8))
             + 2.0 * (gamma(1) + gamma(3)) * w.length() * (1.0 + gamma(5))
-            + 2.0 * (e + e0))
+            + err_n * (1.0 + gamma(12)))
             * (1.0 + gamma(2));
         if !bound.is_finite() {
             return Err(overflow());
@@ -135,16 +168,16 @@ pub fn plane_of(curves: &[Curve], tol: f64) -> Result<Option<PlaneOf>> {
     }))
 }
 
-/// Pushes the points whose convex hull holds `c`, each with the error of its coordinates.
-fn hull(c: &Curve, out: &mut Vec<(Point3, f64)>) -> Result<()> {
+/// Pushes the points whose convex hull holds `c`, each with its per-component rounding error.
+fn hull(c: &Curve, out: &mut Vec<(Point3, Vec3)>) -> Result<()> {
     let p3 = |p: &[f64; 3]| Point3::new(p[0], p[1], p[2]);
     match c {
         Curve::Line { start, end } => {
-            out.push((p3(start), 0.0));
-            out.push((p3(end), 0.0));
+            out.push((p3(start), Vec3::ZERO));
+            out.push((p3(end), Vec3::ZERO));
         }
         Curve::Polyline { points } | Curve::Spline { points, .. } => {
-            out.extend(points.iter().map(|p| (p3(p), 0.0)));
+            out.extend(points.iter().map(|p| (p3(p), Vec3::ZERO)));
         }
         Curve::RationalSpline { homogeneous, .. } => {
             for &[x, y, z, w] in homogeneous {
@@ -152,7 +185,11 @@ fn hull(c: &Curve, out: &mut Vec<(Point3, f64)>) -> Result<()> {
                     return Err(SolidError::invalid_input(OP, "a weight not positive"));
                 }
                 let q = Point3::new(x / w, y / w, z / w);
-                let e = gamma(1) * q.x.abs().max(q.y.abs()).max(q.z.abs());
+                let e = Vec3::new(
+                    gamma(1) * q.x.abs(),
+                    gamma(1) * q.y.abs(),
+                    gamma(1) * q.z.abs(),
+                );
                 out.push((q, e));
             }
         }
@@ -169,13 +206,16 @@ fn hull(c: &Curve, out: &mut Vec<(Point3, f64)>) -> Result<()> {
 }
 
 /// The four corners of the parallelogram `origin ± rx x ± ry y` round a conic of the frame,
-/// each with the rounding of computing it.
-fn corners(frame: &crate::eval::Frame, rx: f64, ry: f64, out: &mut Vec<(Point3, f64)>) {
+/// each with the per-component rounding of computing it.
+fn corners(frame: &crate::eval::Frame, rx: f64, ry: f64, out: &mut Vec<(Point3, Vec3)>) {
     let v = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
     let (o, x, y) = (v(frame.origin), v(frame.x_axis), v(frame.y_axis));
     let (rx, ry) = (rx.abs(), ry.abs());
-    let size = |a: Vec3| a.x.abs().max(a.y.abs()).max(a.z.abs());
-    let e = gamma(3) * (size(o) + rx * size(x) + ry * size(y));
+    let e = Vec3::new(
+        gamma(3) * (o.x.abs() + rx * x.x.abs() + ry * y.x.abs()),
+        gamma(3) * (o.y.abs() + rx * x.y.abs() + ry * y.y.abs()),
+        gamma(3) * (o.z.abs() + rx * x.z.abs() + ry * y.z.abs()),
+    );
     for (sx, sy) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
         out.push((o + x * (sx * rx) + y * (sy * ry), e));
     }

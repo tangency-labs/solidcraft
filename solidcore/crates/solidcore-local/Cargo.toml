@@ -1,6 +1,6 @@
 [package]
 name = "solidcore-local"
-description = "solidcore's local constructions: the wedge a deleted round leaves, a chamfered vertex's cut, cut points along a profile edge"
+description = "solidcore's local constructions: the wedge a deleted round leaves, the plug a chamfer's cone runs on into, the open direction of a lump, a chamfered vertex's cut, cut points along a profile edge"
 edition.workspace = true
 license.workspace = true
 # The kernel's crates are released together under one version.

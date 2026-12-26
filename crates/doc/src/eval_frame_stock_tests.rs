@@ -624,7 +624,7 @@ mod fit_members_side_by_side {
         out[first] = None;
         assert_eq!(fail(&l.fits, &out, &regions), format!("no member {first}"));
         // A member that isn't there, last or first; a tool of one that isn't there; a profile with no area.
-        let stray = Fit { member: 999, at_start: true, against: vec![0], gap: None };
+        let stray = Fit { member: 999, at_start: true, against: vec![0], gap: None, coped: None };
         let mut fits = l.fits.clone();
         fits.push(stray.clone());
         fail(&fits, &l.cut, &regions);

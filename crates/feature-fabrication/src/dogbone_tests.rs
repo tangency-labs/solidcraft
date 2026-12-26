@@ -17,6 +17,11 @@ fn close3(a: Vec3, b: Vec3) -> bool {
     close(a.x, b.x, 1e-12) && close(a.y, b.y, 1e-12) && close(a.z, b.z, 1e-12)
 }
 
+/// Whether `r` is a [`Skip::TooOpen`] reporting the corner angle `angle` (radians, to 10⁻¹²).
+fn too_open<T>(r: std::result::Result<T, Skip>, angle: f64) -> bool {
+    matches!(r, Err(Skip::TooOpen { angle: got }) if close(got, angle, 1e-12))
+}
+
 /// The unit wall directions of a corner of angle `theta`: `a` along +x, `b` turned `theta` from it.
 fn walls(theta: f64) -> (Vec3, Vec3) {
     (Vec3::X, Vec3::new(theta.det_cos(), theta.det_sin(), 0.0))
@@ -57,7 +62,7 @@ fn removed_area(angle: f64, options: &Options) -> Option<f64> {
     match options.style {
         Style::Normal => Some(r * r * (PI - angle - angle.det_sin())),
         Style::Minimal { gap } => Some(2.0 * segment((r + gap) * (angle / 2.0).det_sin())),
-        Style::TBone { .. } if angle >= FRAC_PI_2 - ANGLE_SLACK => Some(PI * r * r / 2.0),
+        Style::TBone { .. } if angle >= FRAC_PI_2 - 1e-9 => Some(PI * r * r / 2.0),
         Style::TBone { .. } => None,
     }
 }
@@ -255,10 +260,42 @@ fn a_t_bone_bites_every_corner_of_a_square_pocket_the_same_way_round() {
 fn corners_more_open_than_the_largest_angle_are_skipped() {
     let (a, b) = walls(FRAC_PI_2 + 0.01);
     let square_only = Options { radius: R, style: Style::Normal, max_angle: FRAC_PI_2 };
-    assert_eq!(wedge_relief(a, b, Vec3::Z, 1.0, 1.0, &square_only).unwrap(), Err(Skip::TooOpen));
+    assert!(too_open(wedge_relief(a, b, Vec3::Z, 1.0, 1.0, &square_only).unwrap(), FRAC_PI_2 + 0.01));
     // A square corner computed with rounding is still relieved.
     let (a, b) = walls(FRAC_PI_2 + 1e-9);
     assert!(wedge_relief(a, b, Vec3::Z, 1.0, 1.0, &square_only).unwrap().is_ok());
+}
+
+#[test]
+fn corners_within_a_hundredth_of_a_degree_of_the_largest_angle_are_relieved() {
+    let deg = |d: f64| d.to_radians();
+    let limit = |max_angle: f64, style: Style| Options { radius: R, style, max_angle };
+    let styles = [Style::Normal, Style::Minimal { gap: 0.1 }, Style::TBone { side: Side::Longer }, Style::TBone { side: Side::Shorter }];
+    // A wall 0.0028° off square (#35551), and others up to 0.01° past the limit, are relieved
+    // as the corner they are, by every style, at 90° and at other limits, a fractional one too.
+    for max in [90.0, 120.0, 87.5, 30.0] {
+        for past in [0.0, 0.0028, 0.005, 0.0099] {
+            let (a, b) = walls(deg(max + past));
+            for style in styles {
+                let w = wedge_relief(a, b, Vec3::Z, 10.0, 5.0, &limit(deg(max), style)).unwrap();
+                let Ok(w) = w else { panic!("{max}° + {past}°, {style:?}: {w:?}") };
+                // Placed as with no limit at all: the limit decides only whether.
+                assert_eq!(Ok(w), wedge_relief(a, b, Vec3::Z, 10.0, 5.0, &opts(style)).unwrap(), "{max}° + {past}°");
+            }
+        }
+        // Past the hundredth of a degree: skipped, with the angle measured.
+        for past in [0.0101, 0.02, 1.0] {
+            let (a, b) = walls(deg(max + past));
+            for style in styles {
+                assert!(too_open(wedge_relief(a, b, Vec3::Z, 10.0, 5.0, &limit(deg(max), style)).unwrap(), deg(max + past)), "{max}° + {past}°");
+            }
+        }
+    }
+    // The slack holds for a typed limit as well: a square corner is relieved with 89.995°, and
+    // skipped with 89.98°.
+    let (a, b) = walls(FRAC_PI_2);
+    assert!(wedge_relief(a, b, Vec3::Z, 1.0, 1.0, &limit(deg(89.995), Style::Normal)).unwrap().is_ok());
+    assert!(too_open(wedge_relief(a, b, Vec3::Z, 1.0, 1.0, &limit(deg(89.98), Style::Normal)).unwrap(), FRAC_PI_2));
 }
 
 #[test]
@@ -311,7 +348,7 @@ fn corner_centres_of_a_square_slot_corner() {
     // Skips and refusals pass through.
     let o = Options { max_angle: FRAC_PI_2, ..opts(Style::Normal) };
     let (a, b) = walls(FRAC_PI_2 + 0.01);
-    assert_eq!(corner_centre(a, b, z, 1.0, 1.0, &o).unwrap(), Err(Skip::TooOpen));
+    assert!(too_open(corner_centre(a, b, z, 1.0, 1.0, &o).unwrap(), FRAC_PI_2 + 0.01));
     let bad = Options { radius: 0.0, ..o };
     assert!(corner_centre(x, y, z, 1.0, 1.0, &bad).is_err());
 }
@@ -409,7 +446,7 @@ fn a_relief_cylinder_runs_the_edge_and_its_extensions() {
     assert_eq!(c.height, 8.0);
     // Skipped like a wedge.
     let open = Options { radius: R, style: Style::Normal, max_angle: 1.0 };
-    assert_eq!(relief_cylinder(&edge(Vec3::ZERO, Vec3::Z), walls, [1.0; 2], [0.0; 2], &open).unwrap(), Err(Skip::TooOpen));
+    assert!(too_open(relief_cylinder(&edge(Vec3::ZERO, Vec3::Z), walls, [1.0; 2], [0.0; 2], &open).unwrap(), FRAC_PI_2));
 }
 
 #[test]
@@ -514,9 +551,29 @@ fn an_edge_relief_reads_its_walls_and_ends() {
     assert_eq!(edge_relief(&up, &outside, [floor, top], &opts(Style::Normal)).unwrap(), EdgeRelief::Skipped(Skip::Convex));
     let flat = [face(Vec3::Y, true), face(Vec3::Y, false)];
     assert_eq!(edge_relief(&up, &flat, [floor, top], &opts(Style::Normal)).unwrap(), EdgeRelief::Smooth);
+    // A wall 0.0028° off square, from its exact face normal (as #35551 measured it: outward
+    // (0.99999999877, 4.95e-5, 0)), is relieved with the largest angle 90°, on the corner's
+    // bisector; 0.02° off, it is skipped with the angle it measures.
+    let square = Options { radius: R, style: Style::Normal, max_angle: FRAC_PI_2 };
+    for (lean, relieved) in [(4.95e-5_f64, true), (0.02_f64.to_radians(), false)] {
+        let (s, c) = (lean.det_sin(), lean.det_cos());
+        let tilted = [edge(Vec3::new(0.0, 0.0, 4.0), Vec3::new(-14.0 * s, 14.0 * c, 4.0))];
+        let walls = [Wall { outward: Vec3::Y, left: true, sides: &along_x }, Wall { outward: Vec3::new(c, s, 0.0), left: false, sides: &tilted }];
+        match edge_relief(&up, &walls, [floor, top], &square).unwrap() {
+            EdgeRelief::Relief(cyl) if relieved => {
+                let bisector = (Vec3::X + Vec3::new(-s, c, 0.0)).unitized().unwrap();
+                assert!(close3(cyl.base, Vec3::new(0.0, 0.0, 4.0) + bisector * R), "{cyl:?}");
+            }
+            EdgeRelief::Skipped(skip) if !relieved => assert!(too_open(Err::<(), _>(skip), FRAC_PI_2 + lean), "{skip:?}"),
+            r => panic!("lean {lean}: {r:?}"),
+        }
+    }
     // A corner more open than the largest angle.
     let narrow = Options { radius: R, style: Style::Normal, max_angle: 1.0 };
-    assert_eq!(edge_relief(&up, &walls, [floor, top], &narrow).unwrap(), EdgeRelief::Skipped(Skip::TooOpen));
+    let EdgeRelief::Skipped(skip) = edge_relief(&up, &walls, [floor, top], &narrow).unwrap() else {
+        panic!("relieved a corner more open than 1 rad")
+    };
+    assert!(too_open(Err::<(), _>(skip), FRAC_PI_2));
 }
 
 #[test]

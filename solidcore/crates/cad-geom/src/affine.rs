@@ -233,6 +233,50 @@ pub fn direction_cosine(a: [f64; 3], b: [f64; 3]) -> Option<f64> {
     vector::direction_cosine(a, b, 1e-9)
 }
 
+/// The unit meridian generator of a cone with `axis` and `half_angle` on the side `way` (when
+/// `way` is square to `axis` within `square_tol`), together with the unit normal to the plane of
+/// that meridian and the axis (`meridian × axis`). `None` when the cone angle is outside
+/// `(1e-9, π/2 - 1e-9)`, either vector is zero/non-finite, or `way` is not square to `axis`.
+#[must_use]
+pub fn cone_meridian(
+    axis: [f64; 3],
+    half_angle: f64,
+    way: [f64; 3],
+    square_tol: f64,
+) -> Option<([f64; 3], [f64; 3])> {
+    if !(half_angle.is_finite()
+        && half_angle > 1e-9
+        && half_angle < std::f64::consts::FRAC_PI_2 - 1e-9
+        && square_tol.is_finite()
+        && square_tol >= 0.0)
+    {
+        return None;
+    }
+    let axis = directed_unit(axis)?;
+    let way = directed_unit(way)?;
+    if vector::dot(axis, way).abs() > square_tol {
+        return None;
+    }
+    let (sin, cos) = crate::det::sin_cos(half_angle);
+    let meridian = vector::add(vector::scaled(axis, cos), vector::scaled(way, sin));
+    let normal = directed_unit(vector::cross(meridian, axis))?;
+    Some((meridian, normal))
+}
+
+/// An upper bound on the distance from `origin` to every point in the axis-aligned box `[min, max]`:
+/// distance from `origin` to the box centre plus half the box diagonal. `None` if non-finite or
+/// non-positive.
+#[must_use]
+pub fn bounds_reach(origin: [f64; 3], min: [f64; 3], max: [f64; 3]) -> Option<f64> {
+    if !(finite3(origin) && finite3(min) && finite3(max)) {
+        return None;
+    }
+    let size = vector::sub(max, min);
+    let center = vector::add(min, vector::scaled(size, 0.5));
+    let reach = vector::length(vector::sub(origin, center)) + vector::length(size) * 0.5;
+    (reach.is_finite() && reach > 0.0).then_some(reach)
+}
+
 /// Lines within this angle (radians) of each other, either way along, are one direction: a
 /// hundredth of a degree. An app comparing edges that run parallel passes it to
 /// [`directions_parallel`].
@@ -260,6 +304,38 @@ pub fn about(fixed: [f64; 3], x: [f64; 3], y: [f64; 3], z: [f64; 3]) -> Matrix {
         [z[0], z[1], z[2], 0.0],
         [t[0], t[1], t[2], 1.0],
     ]
+}
+
+/// The scale by `factors` along X, Y and Z, or along the images of X, Y and Z under the rotation
+/// `turn`, that keeps `fixed` where it is. Along a direction `t` by the factor `k` it adds
+/// `(k - 1) t tᵀ` to the identity, so a direction with the factor 1 stays exactly as it was.
+#[must_use]
+pub fn scaling(fixed: [f64; 3], factors: [f64; 3], turn: Option<&Matrix>) -> Matrix {
+    let [kx, ky, kz] = factors;
+    let Some(turn) = turn else {
+        return [
+            [kx, 0.0, 0.0, 0.0],
+            [0.0, ky, 0.0, 0.0],
+            [0.0, 0.0, kz, 0.0],
+            [
+                fixed[0] * (1.0 - kx),
+                fixed[1] * (1.0 - ky),
+                fixed[2] * (1.0 - kz),
+                1.0,
+            ],
+        ];
+    };
+    let [x, y, z, _] = rows(turn);
+    let mut out = IDENTITY;
+    for (t, k) in [(x, kx), (y, ky), (z, kz)] {
+        let shares = [t[0], t[1], t[2], -vector::dot(t, fixed)];
+        for (row, share) in out.iter_mut().zip(shares) {
+            row[0] += share * t[0] * (k - 1.0);
+            row[1] += share * t[1] * (k - 1.0);
+            row[2] += share * t[2] * (k - 1.0);
+        }
+    }
+    out
 }
 
 /// Why [`rotation`] refuses a turn.
@@ -509,6 +585,300 @@ pub fn similarity_preimage(c: f64, s: f64, shift: Vec2, p: Vec2) -> Vec2 {
 mod tests {
     use super::*;
 
+    /// A quarter turn about Z sends X to Y, so the factor 2 of X acts along Y: (1, 3, 5) about
+    /// (1, 1, 0) goes to (1, 1 + 2·2, 5). Turned by a, the direction u = (cos a, sin a, 0) is
+    /// doubled and the one square to it stays.
+    #[test]
+    fn a_turned_scale_acts_along_the_turned_axes_and_keeps_its_point() {
+        let near = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).all(|(p, q)| (p - q).abs() < 1e-12);
+        let fixed = [1.0, 1.0, 0.0];
+        let quarter = rotation([0.0; 3], [0.0, 0.0, 1.0], std::f64::consts::FRAC_PI_2).unwrap();
+        let m = scaling(fixed, [2.0, 1.0, 1.0], Some(&quarter));
+        assert!(near(apply_point(&m, [1.0, 3.0, 5.0]), [1.0, 5.0, 5.0]));
+        let m = scaling(fixed, [2.0, 1.0, 1.0], None);
+        assert!(near(apply_point(&m, [3.0, 3.0, 5.0]), [5.0, 3.0, 5.0]));
+
+        let angle = std::f64::consts::FRAC_PI_6;
+        let turn = rotation([0.0; 3], [0.0, 0.0, 1.0], angle).unwrap();
+        let (s, c) = crate::det::sin_cos(angle);
+        let m = scaling(fixed, [2.0, 1.0, 1.0], Some(&turn));
+        assert!(near(apply_point(&m, fixed), fixed));
+        assert!(near(
+            apply_point(&m, [1.0 + c, 1.0 + s, 0.0]),
+            [1.0 + 2.0 * c, 1.0 + 2.0 * s, 0.0]
+        ));
+        assert!(near(
+            apply_point(&m, [1.0 - s, 1.0 + c, 4.0]),
+            [1.0 - s, 1.0 + c, 4.0]
+        ));
+        assert!((linear_determinant(&m) - 2.0).abs() < 1e-12);
+    }
+
+    // The angle matches may miss by in these tests: 0.001 mm over 100 mm.
+    const LEAN: f64 = 1e-5;
+
+    /// Imported faces are square or parallel only to the digits their file has. That noise turns
+    /// no part and refuses no match (review of #37748).
+    #[test]
+    fn rigid_matches_take_a_noisy_direction_for_the_one_it_is_meant_as() {
+        use crate::rigid_match::{Reference::*, fit};
+        let (origin, z) = ([0.; 3], [0., 0., 1.]);
+        let near = |p: Matrix, from, to| {
+            let off = vector::length(vector::sub(apply_point(&p, from), to));
+            assert!(off < 1e-4, "{off}");
+        };
+        let axis = (Line(origin, z), Line([30., 0., 0.], z));
+        for lean in [0., 5e-10, 2e-9, 1e-8, 1e-7, 1e-6] {
+            let (a, b) = ([lean, 0., 1.], [0., lean, 1.]);
+            for (from, to) in [(a, z), (z, b), (a, b)] {
+                let seat = (Plane(origin, from), Plane([30., 0., 6.], to));
+                let p = fit(&[axis, seat], 1e-7, LEAN).expect("a hair off square still seats");
+                assert_eq!((p.slides, p.turns), (0, 1), "{lean}");
+                near(p.matrix, [10., 0., 0.], [40., 0., 6.]);
+                // Two bores with such axes still fix the turn between them, and leave the slide.
+                let second = (Line([17., 0., 5.], from), Line([30., 17., 5.], to));
+                let p = fit(&[axis, second], 1e-7, LEAN).expect("two bores fit");
+                assert_eq!((p.slides, p.turns), (1, 0), "{lean}");
+                near(p.matrix, [17., 0., 0.], [30., 17., 0.]);
+            }
+        }
+        // A lean that is no noise is still a conflict, and a clear one still sets the turn.
+        let seat = |from, to| [axis, (Plane(origin, from), Plane([30., 0., 6.], to))];
+        assert!(fit(&seat([1e-4, 0., 1.], z), 1e-7, LEAN).is_none());
+        let p = fit(&seat([0.1, 0., 1.], [0., 0.1, 1.]), 1e-7, LEAN).unwrap();
+        assert_eq!(p.turns, 0);
+        near(p.matrix, [10., 0., 0.], [30., 10., 6.]);
+    }
+
+    /// Unit directions a tiny angle `t` apart have a cross product of length `t`, which is too
+    /// short for `rotation` to take as an axis (review of #37748). The turn by `t` that carries
+    /// (t, 0, 1) to Z runs from Z towards -X, so X rises by `t`: the point 1000 along it ends
+    /// 1000 t above the seat. The turn back lowers it by as much. Onto -Z it is the turn by
+    /// pi - t about +Y, which takes X to -X and lowers it by `t`.
+    #[test]
+    fn rigid_matches_turn_by_a_lean_far_below_the_shortest_axis() {
+        use crate::rigid_match::{Reference::Plane, fit};
+        let (origin, up, down) = ([0.; 3], [0., 0., 1.], [0., 0., -1.]);
+        for t in [1e-14, 1e-13, 9e-13] {
+            let lean = [t, 0., 1.];
+            for (from, to, x, rise) in [
+                (lean, up, 1000., 1000. * t),
+                (up, lean, 1000., -1000. * t),
+                (lean, down, -1000., -1000. * t),
+            ] {
+                let seat = (Plane(origin, from), Plane([0., 0., 6.], to));
+                let p = fit(&[seat], 1e-7, LEAN).expect("a tiny lean still seats");
+                assert_eq!((p.slides, p.turns), (2, 1), "{from:?} to {to:?}");
+                let end = apply_point(&p.matrix, [1000., 0., 0.]);
+                assert!((end[0] - x).abs() < 1e-9 && end[1].abs() < 1e-9, "{end:?}");
+                assert!((end[2] - 6. - rise).abs() < 2e-12, "{end:?}, not {rise} up");
+            }
+        }
+    }
+
+    #[test]
+    fn rigid_matches_retain_axis_roll_and_height_and_refuse_incompatible_pairs() {
+        use crate::rigid_match::{Reference::*, fit};
+        let (x, y, z) = ([1., 0., 0.], [0., 1., 0.], [0., 0., 1.]);
+        let origin = [0.; 3];
+        let axis = (Line(origin, z), Line([30., 0., 6.], z));
+        let flat = (Plane(x, x), Plane([30., 1., 0.], y));
+        let seat = (Plane(origin, z), Plane([0., 0., 6.], z));
+        let p = fit(&[axis], 1e-7, LEAN).unwrap();
+        assert_eq!((p.slides, p.turns), (1, 1));
+        assert_eq!(apply_point(&p.matrix, origin), [30., 0., 0.]);
+        let p = fit(&[axis, flat, seat], 1e-7, LEAN).unwrap();
+        assert_eq!((p.slides, p.turns), (0, 0));
+        assert_eq!(apply_point(&p.matrix, x), [30., 1., 6.]);
+        let wrong = (Point(origin), Point([40., 0., 6.]));
+        assert!(fit(&[axis, flat, seat, wrong], 1e-7, LEAN).is_none());
+        assert!(fit(&[seat, axis, flat, seat], 1e-7, LEAN).is_some());
+        assert!(fit(&[axis, (seat.0, seat.1.reversed())], 1e-7, LEAN).is_none());
+        assert!(fit(&[(Point(origin), Line(x, z))], 1e-7, LEAN).is_none());
+        assert!(fit(&[(Point(origin), Point([f64::NAN; 3]))], 1e-7, LEAN).is_none());
+        assert!(fit(&[(Line(x, origin), Line(y, z))], 1e-7, LEAN).is_none());
+    }
+
+    #[test]
+    fn rigid_matches_use_the_long_baseline_in_every_pick_order() {
+        use crate::rigid_match::{Reference::Point, fit};
+        let turn = rotation([0.; 3], [0., 0., 1.], 0.2).unwrap();
+        let m = then(&turn, &translation_of([30.; 3])).unwrap();
+        let points = [[0.; 3], [5e-7, 0., 0.], [0., 200., 0.]];
+        let [a, b, c] = points.map(|p| (Point(p), Point(apply_point(&m, p))));
+        for order in [
+            [a, b, c],
+            [a, c, b],
+            [b, a, c],
+            [b, c, a],
+            [c, a, b],
+            [c, b, a],
+        ] {
+            let pose = fit(&order, 1e-7, LEAN).expect("all orders of the same three points fit");
+            assert_eq!(pose.turns, 0);
+            for p in points {
+                assert!(
+                    vector::length(vector::sub(
+                        apply_point(&pose.matrix, p),
+                        apply_point(&m, p)
+                    )) <= 1e-7
+                );
+            }
+        }
+    }
+
+    /// Normals a hair apart are one direction (review of #37748). Planes 1e-10 rad and 1e-6 mm
+    /// apart do meet, 1e-6 / 1e-10 = 10 000 mm away, but the part does not slide there: the second
+    /// pair fits where the first one put the part and takes no slide, or it is a conflict.
+    #[test]
+    fn rigid_matches_distinguish_tilted_planes_from_parallel_planes() {
+        use crate::rigid_match::{Reference::Plane, fit};
+        let (o, z) = ([0.; 3], [0., 0., 1.]);
+        let base = (Plane(o, z), Plane(o, z));
+        // The part's face through `from` onto the face through `to`, both with the normal (t, 0, 1).
+        let fitted = |t: f64, from, to| {
+            let n = [t, 0., 1.];
+            fit(&[base, (Plane(from, n), Plane(to, n))], 1e-7, LEAN)
+        };
+        for t in [0., 1e-10, 1e-8, 1e-6] {
+            // Picks 50 mm apart along X are 50 t apart square to the planes. A lean of t explains
+            // up to 2 t (50 + 50) = 200 t: over the distance of the pick from the first one, and
+            // over the distance from it to its target.
+            let p = fitted(t, [50., 0., 0.], o).expect("the pair fits where the part is");
+            assert_eq!((p.slides, p.turns), (2, 1), "{t}");
+            assert_eq!(apply_point(&p.matrix, o), o, "{t}");
+            // A real gap stays a conflict: 1e-6 mm at one place, and 0.001 mm between picks 100 mm
+            // apart, where the lean explains 2 t (100 + 100) = 400 t, at most 0.0004 mm.
+            assert!(fitted(t, o, [0., 0., 1e-6]).is_none(), "{t}");
+            assert!(fitted(t, o, [100., 0., 1e-3]).is_none(), "{t}");
+        }
+        // 0.01 rad is no noise. The target plane 0.01 x + z = 1 meets z = 0 at x = 100, so the
+        // part slides 100 mm along X and keeps the slide along Y alone. Two directions fix the turn.
+        let p = fitted(0.01, o, [0., 0., 1.]).expect("sliding along X satisfies both planes");
+        assert_eq!((p.slides, p.turns), (1, 0));
+        let end = apply_point(&p.matrix, o);
+        assert!(
+            vector::length(vector::sub(end, [100., 0., 0.])) < 1e-9,
+            "{end:?}"
+        );
+    }
+
+    /// A third direction that follows from two earlier ones but for noise fixes no slide either
+    /// (review of #37748). All three do meet, with 1e-10 rad and 1e-6 mm as far as 10 000 mm away.
+    /// The part stays: the third pair fits there, or it is a conflict.
+    #[test]
+    fn rigid_matches_do_not_slide_by_the_noise_in_a_third_direction() {
+        use crate::rigid_match::{Reference::*, fit};
+        let (o, x, z) = ([0.; 3], [1., 0., 0.], [0., 0., 1.]);
+        let flat = |n| (Plane(o, n), Plane(o, n));
+        let half = 0.75_f64.sqrt();
+        for t in [0., 1e-10, 1e-8, 1e-6] {
+            // The two first pairs, the third at a point, how far apart its picks are along the
+            // direction that stays free, and a gap.
+            let cases = [
+                // A second side, and an axis along the edge of the seat and the side.
+                (
+                    [flat(z), flat(x)],
+                    Plane(o, [1., t, 0.]),
+                    [0., 50., 0.],
+                    [1e-6, 0., 0.],
+                ),
+                (
+                    [flat(z), flat(x)],
+                    Line(o, [t, 1., 0.]),
+                    [0., 50., 0.],
+                    [1e-6, 0., 0.],
+                ),
+                // Three sides of a hexagon: the third normal is the second less the first.
+                (
+                    [flat(x), flat([0.5, half, 0.])],
+                    Plane(o, [-0.5, half, t]),
+                    [0., 0., 50.],
+                    [-1e-6, 0., 0.],
+                ),
+                // An axis in a seat (matched twice) whose normal is 0.01 rad off one of the two
+                // normals square to the axis. Only 0.01 of that one is left, with t of noise in it.
+                (
+                    [flat([0., 1., 0.01]), flat([0., 1., 0.01])],
+                    Line(o, [1., t, 0.]),
+                    [50., 0., 0.],
+                    [0., 1e-6, 0.],
+                ),
+            ];
+            for (i, ([a, b], third, apart, gap)) in cases.into_iter().enumerate() {
+                let at = |p| match third {
+                    Point(_) => Point(p),
+                    Line(_, d) => Line(p, d),
+                    Plane(_, n) => Plane(p, n),
+                };
+                // The picks stand 50 t off, and the lean of t explains up to 2 t (50 + 50).
+                let p = fit(&[a, b, (at(apart), third)], 1e-7, LEAN).expect("it fits in place");
+                assert_eq!((p.slides, p.turns), (1, 0), "{i}, {t}");
+                let end = apply_point(&p.matrix, o);
+                assert!(vector::length(end) < 1e-9, "{i}, {t}: {end:?}");
+                // At one place the lean explains nothing.
+                assert!(
+                    fit(&[a, b, (third, at(gap))], 1e-7, LEAN).is_none(),
+                    "{i}, {t}"
+                );
+            }
+            // An axis, then a seat square to it but for t. The seat keeps its own normal: with the
+            // axis's direction in its place, picks 50 mm apart would leave the part 50 t off.
+            let bore = (Line(o, [t, 0., 1.]), Line(o, [t, 0., 1.]));
+            let seat = (Plane([50., 0., 0.], z), Plane(o, z));
+            let p = fit(&[bore, seat], 1e-7, LEAN).expect("the axis and the seat fit");
+            assert_eq!((p.slides, p.turns), (0, 1), "{t}");
+            let end = apply_point(&p.matrix, o);
+            assert!(vector::length(end) < 1e-9, "{t}: {end:?}");
+        }
+        // 0.01 rad is no noise. The plane x + 0.01 y = 1 meets x = 0 at y = 100.
+        let tilted = (Plane(o, [1., 0.01, 0.]), Plane(x, [1., 0.01, 0.]));
+        let p = fit(&[flat(z), flat(x), tilted], 1e-7, LEAN).expect("the three planes meet");
+        assert_eq!((p.slides, p.turns), (0, 0));
+        let end = apply_point(&p.matrix, o);
+        assert!(
+            vector::length(vector::sub(end, [0., 100., 0.])) < 1e-9,
+            "{end:?}"
+        );
+    }
+
+    #[test]
+    fn rigid_matches_infer_roll_from_distinct_points_and_parallel_lines() {
+        use crate::rigid_match::{Reference::*, fit};
+        let (x, y, z) = ([1., 0., 0.], [0., 1., 0.], [0., 0., 1.]);
+        let origin = [0.; 3];
+        for pairs in [
+            vec![
+                (Point(origin), Point(origin)),
+                (Point(x), Point(y)),
+                (Point(z), Point(z)),
+            ],
+            vec![(Point(x), Point(y)), (Line(origin, z), Line(origin, z))],
+            vec![(Line(origin, z), Line(origin, z)), (Line(x, z), Line(y, z))],
+        ] {
+            let p = fit(&pairs, 1e-7, LEAN).unwrap();
+            assert_eq!(p.turns, 0);
+            assert_eq!(apply_point(&p.matrix, x), y);
+            assert_eq!(apply_point(&p.matrix, z), z);
+        }
+        let p = fit(
+            &[(Point(origin), Point(x)), (Point(x), Point(origin))],
+            1e-7,
+            LEAN,
+        )
+        .unwrap();
+        assert_eq!((p.slides, p.turns), (0, 1));
+        assert!(vector::length(apply_point(&p.matrix, x)) < 1e-12);
+        assert!(
+            fit(
+                &[(Point(origin), Point(x)), (Point(x), Point(x))],
+                1e-7,
+                LEAN
+            )
+            .is_none()
+        );
+    }
+
     #[test]
     fn recentring_encloses_a_displacement_smaller_than_one_ulp() {
         let far = 9e11;
@@ -664,6 +1034,84 @@ fn turn_axes([w, x, y, z]: [f64; 4]) -> [[f64; 3]; 3] {
     ]
 }
 
+/// The squared length of the allowed part of a unit turn at or below which [`match_frames`]
+/// refuses. Below 1e-6 in length, what is left of the turn is noise of the picked faces.
+const MIN_ALLOWED_TURN_SQ: f64 = 1.0e-12;
+
+/// A rigid placement between two right-handed frames, limited to selected
+/// translations and turns in the initial source axes. The first three entries
+/// enable travel, the last three enable components of the rotation axis.
+/// With `same_z` false the frames meet face to face, keeping X aligned.
+/// `angle` adds a turn about the original target Z before applying the limits.
+///
+/// # Errors
+/// Invalid frames, non-finite motion, or a half turn whose axis is entirely
+/// locked, or so nearly that at most 1e-6 of the unit turn is left. In that
+/// case no closest allowed turn stands out from the noise of the frames.
+pub fn match_frames(
+    from: &Matrix,
+    to: &Matrix,
+    same_z: bool,
+    angle: f64,
+    enabled: [bool; 6],
+) -> Result<Matrix, Refused> {
+    let [x, y, z, p] = rows(from);
+    let [u, v, w, q] = rows(to);
+    if !crate::frame::proper_axes([x, y, z], 1e-10)
+        || !crate::frame::proper_axes([u, v, w], 1e-10)
+        || !angle.is_finite()
+        || !enabled.contains(&true)
+    {
+        return Err(Refused);
+    }
+    let [tx, ty, tz, rx, ry, rz] = enabled;
+    let offset = vector::sub(q, p);
+    let mut travel = [0.0; 3];
+    for (basis, keep) in [(x, tx), (y, ty), (z, tz)] {
+        if keep {
+            travel = vector::add(travel, vector::scaled(basis, vector::dot(offset, basis)));
+        }
+    }
+    if !(rx || ry || rz) {
+        return translation(travel);
+    }
+
+    // Work in the source basis with its pivot at zero. Conjugate the allowed
+    // turn back to world coordinates only once, after all restrictions.
+    let origin = [0.0; 3];
+    let basis = about(origin, x, y, z);
+    let back = about(
+        origin,
+        [x[0], y[0], z[0]],
+        [x[1], y[1], z[1]],
+        [x[2], y[2], z[2]],
+    );
+    let side = if same_z { 1.0 } else { -1.0 };
+    let target = about(origin, u, vector::scaled(v, side), vector::scaled(w, side));
+    let extra = rotation(origin, w, angle).map_err(|_| Refused)?;
+    let target = concat(&target, &extra);
+    let turn = if rx && ry && rz {
+        concat(&back, &target)
+    } else {
+        // Among unit quaternions with locked coordinates zero, the normalised
+        // projection maximises |dot| with the requested turn (Cauchy-Schwarz).
+        // This minimises angular error without choosing an Euler order.
+        let mut allowed = turn_of(&concat(&target, &back));
+        for (c, keep) in allowed.iter_mut().skip(1).zip([rx, ry, rz]) {
+            if !keep {
+                *c = 0.0;
+            }
+        }
+        if quat_dot(allowed, allowed) <= MIN_ALLOWED_TURN_SQ {
+            return Err(Refused);
+        }
+        let [a, b, c] = turn_axes(quat_unit(allowed));
+        concat(&concat(&back, &about(origin, a, b, c)), &basis)
+    };
+    let [a, b, c, _] = rows(&turn);
+    then(&about(p, a, b, c), &translation(travel)?)
+}
+
 /// The part of the way from the rigid map `from` to the rigid map `to` that an eased move shows
 /// at `t` (0 to 1 of its time), eased out (`1 - (1 - t)^3`): the turn by the shortest arc, and
 /// `centre` (the moved bodies' middle) along a straight line. At `t >= 1`, `to` itself; before 0,
@@ -692,6 +1140,61 @@ pub fn eased_pose(from: &Matrix, to: &Matrix, centre: [f64; 3], t: f64) -> Matri
     ]
 }
 
+/// Whether the axis-aligned bounding box `min..=max` straddles or touches the plane through
+/// `origin` with normal `normal` (within `tol` along `normal`).
+#[must_use]
+pub fn aabb_straddles_plane(
+    min: [f64; 3],
+    max: [f64; 3],
+    origin: [f64; 3],
+    normal: [f64; 3],
+    tol: f64,
+) -> bool {
+    let mut lo_d = f64::INFINITY;
+    let mut hi_d = f64::NEG_INFINITY;
+    for &x in &[min[0], max[0]] {
+        for &y in &[min[1], max[1]] {
+            for &z in &[min[2], max[2]] {
+                let d = vector::dot(vector::sub([x, y, z], origin), normal);
+                lo_d = lo_d.min(d);
+                hi_d = hi_d.max(d);
+            }
+        }
+    }
+    lo_d <= tol && hi_d >= -tol
+}
+
+/// Proper rigid-body 3×4 transform (`[[f64; 4]; 3]`, row-major `[R | t]` for `solid.move`) that
+/// translates the center of `min..=max` to `[0, 0, 0]` and permutes/signs axes so extents satisfy
+/// `Lx >= Ly >= Lz` with `det(R) = +1` (never a reflection). When `flip_z` is `true`, applies an
+/// additional 180° rotation about the new X axis (`Y -> -Y`, `Z -> -Z`).
+#[must_use]
+pub fn canonical_pose_matrix(min: [f64; 3], max: [f64; 3], flip_z: bool) -> [[f64; 4]; 3] {
+    let ext = vector::sub(max, min);
+    let center = vector::scaled(vector::add(min, max), 0.5);
+    let mut axes = [
+        (0usize, ext[0], [1.0, 0.0, 0.0]),
+        (1usize, ext[1], [0.0, 1.0, 0.0]),
+        (2usize, ext[2], [0.0, 0.0, 1.0]),
+    ];
+    axes.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let r0 = axes[0].2;
+    let mut r1 = axes[1].2;
+    let mut r2 = axes[2].2;
+    if vector::triple_product(r0, r1, r2) < 0.0 {
+        r2 = vector::scaled(r2, -1.0);
+    }
+    if flip_z {
+        r1 = vector::scaled(r1, -1.0);
+        r2 = vector::scaled(r2, -1.0);
+    }
+    [
+        [r0[0], r0[1], r0[2], -vector::dot(r0, center)],
+        [r1[0], r1[1], r1[2], -vector::dot(r1, center)],
+        [r2[0], r2[1], r2[2], -vector::dot(r2, center)],
+    ]
+}
+
 #[cfg(test)]
 mod eased_pose_tests {
     use super::*;
@@ -703,6 +1206,72 @@ mod eased_pose_tests {
             [0.0, 0.0, 1.0, 0.0],
             [5.0, 0.0, 0.0, 1.0],
         ]
+    }
+
+    #[test]
+    fn frame_match_projects_about_the_source_not_the_world_origin() {
+        let source = translation_of([9., -3., 2.]);
+        let mut target = quarter_turn_about_z();
+        target[3] = [70., 15., -3., 1.];
+        let turn = match_frames(
+            &source,
+            &target,
+            true,
+            0.,
+            [false, false, false, false, false, true],
+        )
+        .unwrap();
+        let image = apply_point(&turn, [10., -3., 2.]);
+        assert!(vector::length_squared(vector::sub(image, [9., -2., 2.])) < 1e-22);
+
+        // A face-to-face match needs a half turn about X. Only Z is available.
+        assert!(
+            match_frames(
+                &source,
+                &source,
+                false,
+                0.,
+                [false, false, false, false, false, true]
+            )
+            .is_err()
+        );
+        assert!(match_frames(&source, &source, true, f64::NAN, [true; 6]).is_err());
+        let aligned = match_frames(
+            &source,
+            &target,
+            false,
+            -std::f64::consts::FRAC_PI_2,
+            [true; 6],
+        )
+        .unwrap();
+        let image = apply_point(&aligned, [10., -2., 3.]);
+        assert!(vector::length_squared(vector::sub(image, [71., 14., -4.])) < 1e-22);
+    }
+
+    #[test]
+    fn frame_match_refuses_a_turn_left_over_from_a_tiny_lean() {
+        let source = translation_of([9., -3., 2.]);
+        let only_z = [false, false, false, false, false, true];
+        for (lean_x, lean_y) in [(1e-9, 1e-9), (1e-9, 0.), (0., 1e-9)] {
+            let z = vector::unit([lean_x, lean_y, 1.]).unwrap();
+            let x = vector::unit(vector::cross([0., 1., 0.], z)).unwrap();
+            let mut target = about([0.; 3], x, vector::cross(z, x), z);
+            target[3] = [70., 15., -3., 1.];
+
+            // Face to face needs a half turn about X; Z gets only what the lean leaves over.
+            assert!(
+                match_frames(&source, &target, false, 0., only_z).is_err(),
+                "{lean_x} {lean_y}"
+            );
+            // The same way round, the lean is just a tiny turn and the part stays in place.
+            let kept = match_frames(&source, &target, true, 0., only_z).unwrap();
+            let point = [10., -2., 3.];
+            let image = apply_point(&kept, point);
+            assert!(
+                vector::length_squared(vector::sub(image, point)) < 1e-16,
+                "{lean_x} {lean_y}: {image:?}"
+            );
+        }
     }
 
     #[test]
@@ -771,5 +1340,39 @@ mod turned_about_axis_tests {
             turned_about_axis(&place, &turned, on, dir, 20.0, 1e-9),
             "{turned:?}"
         );
+    }
+
+    #[test]
+    fn cone_meridian_and_bounds_reach() {
+        let (meridian, normal) = cone_meridian(
+            [0.0, 0.0, -1.0],
+            std::f64::consts::FRAC_PI_4,
+            [1.0, 0.0, 0.0],
+            1e-9,
+        )
+        .unwrap();
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        assert!(
+            (meridian[0] - s).abs() < 1e-12
+                && meridian[1].abs() < 1e-12
+                && (meridian[2] + s).abs() < 1e-12
+        );
+        assert!(
+            normal[0].abs() < 1e-12
+                && (normal[1].abs() - 1.0).abs() < 1e-12
+                && normal[2].abs() < 1e-12
+        );
+        assert!(
+            cone_meridian(
+                [0.0, 0.0, 1.0],
+                std::f64::consts::FRAC_PI_4,
+                [0.0, 0.0, 1.0],
+                1e-9
+            )
+            .is_none()
+        );
+        assert!(cone_meridian([0.0, 0.0, 1.0], 0.0, [1.0, 0.0, 0.0], 1e-9).is_none());
+        let reach = bounds_reach([0.0; 3], [0.0; 3], [3.0, 4.0, 0.0]).unwrap();
+        assert!((reach - 5.0).abs() < 1e-12);
     }
 }

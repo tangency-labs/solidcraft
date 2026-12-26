@@ -10,6 +10,7 @@
 //! | [`arrangement`]   | none (S3: cell complex arrangement of `∂B ∪ Σ` and coincident multiplicities) |
 //! | [`bernstein`]     | none     |
 //! | [`extract`]       | none (S5: boundary extraction of `∂M`, plane canonicalization, and exact analytic edges) |
+//! | [`extract_sheet`] | none (the joined sheet offset: the `d` side of a one-sided thicken, #32027) |
 //! | [`labels`]        | none (S4: winding-number cavity rule, sealed voids, and `NO_ROOM` / `WALLS_TOUCH`) |
 //! | [`mitres`]        | none (S2: per-edge mitres, per-vertex mitre graphs, `build_raw_offset_surface`) |
 //! | [`sheets`]        | none (S1; replaces `N_SrfOffset` and the fold check) |
@@ -29,6 +30,7 @@
 
 pub mod arrangement;
 pub mod extract;
+pub mod extract_sheet;
 pub mod labels;
 pub mod mitres;
 

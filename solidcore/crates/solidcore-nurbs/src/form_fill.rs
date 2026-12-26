@@ -8,6 +8,7 @@
 
 pub mod basis;
 pub mod linkage;
+pub mod ring;
 
 /// Why a fill operation is refused: the words the kernel's error gave, under the same
 /// operation name.

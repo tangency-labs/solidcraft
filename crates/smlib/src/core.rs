@@ -51,10 +51,10 @@ mod trim_tests;
 
 #[cfg(test)]
 pub(crate) use convert::from_arrays;
-pub(crate) use convert::{from_arrays_with_shell_order, plane_placement, to_arrays, to_arrays_sampled_trims};
+pub(crate) use convert::{MAX_VALUE, from_arrays_with_shell_order, plane_placement, to_arrays, to_arrays_sampled_trims};
 pub(crate) use measure::{
-    area, bounds, check, check_local, check_owned, check_scoped, classify_point, classify_points, curve_face_gap_bound, edge_face_distance,
-    face_flat_corners, is_manifold_solid, mass_properties, solid_count,
+    area, bounds, check, check_local, check_owned, check_scoped, classify_point, classify_points, clearly_encloses_volume, curve_face_gap_bound,
+    curve_face_side_gap_bound, edge_face_distance, face_flat_corners, has_trim_pole_at_middle, is_manifold_solid, mass_properties, solid_count,
 };
 
 /// A solidcore body: solidcore-ops' own, with its own lock (solidcore's operations take
@@ -136,9 +136,9 @@ static POOL: Mutex<Pool<Kernel>> = Mutex::new(Pool { idle: Vec::new(), running: 
 static SHARED_MEMOS: Mutex<Option<solidcore_ops::session::SharedMemos>> = Mutex::new(None);
 
 /// Names this crate's fixes ([`fixes`]) to solidcore-ops' session, once: the kernels of its
-/// calls then run with the fixes this crate's own kernels run with ([`fresh`]). Without it
-/// solidcore-ops runs with every fix off, so a call the app makes through solidcore-ops (a
-/// measure, a planar boolean) ran on another kernel behaviour than the modelling beside it.
+/// calls then run with the fixes this crate's own kernels run with ([`fresh`]). A call the app
+/// makes through solidcore-ops before this runs with them too: the workspace builds
+/// solidcore-ops with its feature `all-fixes`.
 pub(crate) fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -177,14 +177,16 @@ pub(crate) fn write_kernel_profiles(w: &mut impl std::io::Write) -> std::io::Res
 
 /// What a call must not find from the calls before it: the same operation on the same bodies
 /// answers the same on any kernel, however much that kernel did first. (The stations it
-/// remembers; marks, identities and what is only kept to reuse memory change no answer, and a
-/// kernel holds no position in a random sequence: each sampling call draws from the start of the
-/// seed's. The certificates it finished, kept by the exact content of their inputs
+/// remembers, and that a boolean is under way: one that failed part way leaves the context saying
+/// so, and solves on a surface go by it. Marks, identities and what is only kept to reuse memory
+/// change no answer, and a kernel holds no position in a random sequence: each sampling call draws
+/// from the start of the seed's. The certificates it finished, kept by the exact content of their inputs
 /// (`certificates`, the curve analyses), are the answers running them again gives, so they
 /// stay. Tolerances and fixes are the same on every kernel.)
 fn start_clean(k: &mut Kernel) {
     *k.blend_station_memo.borrow_mut() = Default::default();
     k.upstream_ub_passed.clear();
+    k.context.set_doing_boolean(false);
 }
 
 /// A kernel kept out of use until dropped ([`crate::hold_a_kernel`]).
@@ -361,6 +363,30 @@ pub(crate) fn make_cylinder(origin: [f64; 3], radius: f64, height: f64) -> Resul
     call::ops("create_cylinder", || solidcore_ops::make_cylinder(origin, radius, height))
 }
 
+/// A sheet of one face on the B-spline surface a control net gives
+/// ([`solidcore_ops::net_sheet::sheet_from_net`]), taken as a body with the record's order: the
+/// outer error is the call's (a cancel, a panic, the kernel failing while it builds the sheet or
+/// reads it back as a body), the inner one the net's typed refusal.
+#[allow(clippy::type_complexity)]
+pub(crate) fn sheet_from_net(
+    degree: [usize; 2],
+    knots: Option<[Vec<f64>; 2]>,
+    points: &[Vec<[f64; 3]>],
+    weights: Option<&[Vec<f64>]>,
+) -> Result<std::result::Result<(Body, solidcore_ops::net_sheet::NetSheet), solidcore_ops::net_sheet::NetSheetRefusal>> {
+    use solidcore_ops::net_sheet::{NetSheetRefusal, sheet_from_net};
+    call::ops("sheet_from_net", || {
+        let (record, sheet) = match sheet_from_net(degree, knots, points, weights) {
+            Ok(made) => made,
+            // The kernel's own failure, a stop among them, is the call's, not a refusal of the net.
+            Err(NetSheetRefusal::Failed(e)) => return Err(e),
+            Err(why) => return Ok(Err(why)),
+        };
+        let (body, _) = Body::from_record(&record, true)?;
+        Ok(Ok((body, sheet)))
+    })
+}
+
 /// A sphere, radius positive ([`solidcore_ops::make_sphere`]).
 pub(crate) fn make_sphere(center: [f64; 3], radius: f64) -> Result<Body> {
     call::ops("create_sphere", || solidcore_ops::make_sphere(center, radius))
@@ -426,6 +452,23 @@ mod tests {
         assert!(make_box([0.0; 3], [1.0, -1.0, 1.0]).is_err());
         let b = make_box([0.0; 3], [1.0; 3]).unwrap();
         assert!(volume(&b, f64::INFINITY).is_err());
+    }
+
+    /// A boolean that fails part way leaves its kernel's context saying that one is under way. The
+    /// next call on that kernel starts without it.
+    #[test]
+    fn a_boolean_that_failed_is_not_under_way_in_the_next_call() {
+        for _ in 0..20 {
+            let failed: Result<()> = run("fails", |k| {
+                k.context.set_doing_boolean(true);
+                let stopped = CancelToken::new();
+                stopped.cancel();
+                k.cancel = Some(stopped);
+                k.check_cancelled("failed part way")
+            });
+            assert!(failed.is_err());
+            assert!(run("next", |k| Ok(!k.context.doing_boolean())).unwrap());
+        }
     }
 
     #[test]

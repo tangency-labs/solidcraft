@@ -846,7 +846,18 @@ pub(super) fn fan(kinds: &[&str]) -> Session {
 pub(super) fn link(s: &mut Session, a: &str, b: &str, ratio: f64, offset: f64) {
     let id = |s: &Session, n: &str| s.doc.assembly.joints.iter().find(|j| j.name == n).map_or(0, |j| j.id);
     let (a, b) = (id(s, a), id(s, b));
-    s.doc_mut().assembly.links.push(joints::MotionLink { a, ia: 0, b, ib: 0, ratio, offset, coupling: None, lift: Vec::new(), carried_cam: false });
+    s.doc_mut().assembly.links.push(joints::MotionLink {
+        a,
+        ia: 0,
+        b,
+        ib: 0,
+        ratio,
+        offset,
+        coupling: None,
+        lift: Vec::new(),
+        carried_cam: false,
+        offset_expr: None,
+    });
 }
 
 fn mimic_package(s: &Session) -> UrdfPackage {
@@ -976,6 +987,7 @@ fn a_driver_that_closes_a_loop_leaves_the_follower_free_and_warns() {
         coupling: None,
         lift: Vec::new(),
         carried_cam: false,
+        offset_expr: None,
     });
     let p = mimic_package(&s);
     assert!(!p.xml.contains("<mimic"), "{}", p.xml);
@@ -1334,9 +1346,20 @@ fn physical_override_refuses_hostile_values() {
         json!({"component": "B", "mass": 1.0, "inertia": [0, 1, 1, 0, 0, 0]}),
         json!({"component": "B", "com": [1, 2, 3]}),
         json!({"component": "Nobody", "mass": 1.0}),
+        // A number a design file cannot hold (more than 1e9 either way) saved, and the design
+        // then did not open again: "damaged design: the number 10000000000 is out of range".
+        json!({"component": "B", "mass": 1.0, "com": [1e10, 5, 5]}),
+        json!({"component": "B", "mass": 1.0, "com": [0, -1e300, 0]}),
+        json!({"component": "B", "mass": 1.0, "inertia": [1e10, 1, 1, 0, 0, 0]}),
+        json!({"component": "B", "mass": 1.0, "inertia": [1, 1, 1, 0, -1e10, 0]}),
     ] {
+        let saved = s.doc.to_json();
         assert!(s.execute("component.physical_override", &p).is_err(), "{p}");
+        assert_eq!(s.doc.to_json(), saved, "{p}: a refused call changed the design");
     }
+    // The file's own limit is a number it holds.
+    run(&mut s, "component.physical_override", json!({"component": "B", "mass": 1.0, "com": [1e9, -1e9, 0], "inertia": [1e9, 1, 1, 0, -1e9, 0]}));
+    assert!(solidcraft_doc::Document::from_json(&s.doc.to_json()).is_ok(), "a design with the override at the limit opens again");
 }
 
 #[test]
@@ -1388,6 +1411,21 @@ fn auto_removes_the_entry() {
     run(&mut s, "body.collision", json!({"body": "Block", "shape": "sphere"}));
     run(&mut s, "body.collision", json!({"body": "Block", "shape": "auto"}));
     assert!(s.doc.collision_shapes.is_empty());
+}
+
+/// A link whose only body is left out of the mass (`body.mass`: a cable drawn along its route)
+/// still draws it and collides with it, but carries the export's token mass, as a link with no
+/// closed body does, and no warning; the other link weighs what it did.
+#[test]
+fn a_link_holding_only_a_body_left_out_of_the_mass_gets_the_token_mass() {
+    let mut s = two_cubes();
+    let a = inertial_of(&package(&s), "A").mass;
+    run(&mut s, "body.mass", json!({"component": "B", "include": false}));
+    let p = package(&s);
+    assert_eq!(inertial_of(&p, "B").mass, 1e-6, "{}", p.xml);
+    assert_eq!(inertial_of(&p, "A").mass, a);
+    assert!(matches!(collisions_of(&p, "B"), [CollisionGeom::Mesh { file, .. }] if file == "t-B.stl"), "{}", p.xml);
+    assert!(!p.warnings.iter().any(|w| w.contains("mass")), "{:?}", p.warnings);
 }
 
 #[test]

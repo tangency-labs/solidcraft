@@ -72,11 +72,11 @@
 //!   [`crate::geom::solution_array::Solution::limit_root`]) gives no vote, and the next test
 //!   point is tried, as `topology_traverser::is_inner_shell` abandons such a ray.
 //! - **Shell walk.** `DeleteFace` marks everything its shell joins to the first vertex
-//!   of the deleted face, then reads the marks of that face's vertices. With a table of
-//!   marks ([`delete_face`]) the port's walk ends when the last of those vertices is
-//!   marked: the same answer, and the same marks as far as the walk goes. With the
-//!   caller's records ([`delete_face_with_body_identity`]), which keep the marks after
-//!   the call as upstream's objects do, the walk is upstream's.
+//!   of the deleted face, then reads the marks of that face's vertices. The port's walk
+//!   ends when the last of those vertices is marked, with a table of marks
+//!   ([`delete_face`]) and with the caller's records ([`delete_face_with_body_identity`])
+//!   alike: the same answer, and the same marks as far as the walk goes. The marks are
+//!   of the delete's own mark generation, which nothing reads after it (#6478).
 //! - **Split shells' regions.** The fork's `SplitDisconnectedShells` gives each part a
 //!   bounded region's split shell leaves a region of its own. The port regroups the parts
 //!   by nesting: a void part lying directly inside an outer part stays in that part's
@@ -238,17 +238,17 @@ impl Brep {
     /// Removes `f` from the face list (`m_pFaceListHead->Remove`, also what deleting
     /// the face does through `~SmTopology`).
     pub(crate) fn remove_from_face_list(&mut self, f: FaceId) {
-        self.face_list.retain(|&x| x != f);
+        crate::topology::remove_listed(&mut self.face_list, f);
     }
 
     /// Removes `e` from the edge list (`~SmTopology` of a deleted edge).
     pub(crate) fn remove_from_edge_list(&mut self, e: EdgeId) {
-        self.edge_list.retain(|&x| x != e);
+        crate::topology::remove_listed(&mut self.edge_list, e);
     }
 
     /// Removes `v` from the vertex list (`~SmTopology` of a deleted vertex).
     pub(crate) fn remove_from_vertex_list(&mut self, v: VertexId) {
-        self.vertex_list.retain(|&x| x != v);
+        crate::topology::remove_listed(&mut self.vertex_list, v);
     }
 
     /// `PreInsert(pRegion)` on the B-rep's region list: the region joins the list as
@@ -457,8 +457,8 @@ fn normalized_evaluate(
 pub(super) enum DeletionMarks<'a> {
     /// A table of marks: the deletion's working state, read for its own questions only.
     Indexed(&'a mut Marks),
-    /// The caller's notification records, which keep every mark after the call (upstream
-    /// keeps them in the objects).
+    /// The caller's notification records, which keep every mark a walk makes after the call
+    /// (upstream keeps them in the objects).
     Retained,
 }
 
@@ -1364,7 +1364,7 @@ fn check_keys_once(
     let own = |e: EntityRef, key: ObjectKey| {
         !is_reserved_key(key) || serial.is_some_and(|s| topology_entity(s, key) == Some(e))
     };
-    let (_, progress) = records
+    let progress = records
         .progress_for(progress.0, progress.1)
         .ok_or(RESERVED_KEY)?;
     // (the progress only moves once every index this edit covers has passed)
@@ -1447,7 +1447,7 @@ fn seed_records_once(
 ) -> Result<()> {
     let brep_key = p2::brep_ref(b).key;
     let slots = slot_counts(b);
-    let (_, progress) = records
+    let progress = records
         .progress_for(progress.0, progress.1)
         .ok_or(RESERVED_KEY)?;
     let from = progress.seeded_to;
@@ -1724,6 +1724,24 @@ pub fn with_kernel_callbacks<R>(
     with_lent_context(k, |k, ctx| kernel_named_edit(k, ctx, b, edit))?
 }
 
+/// Readies `env`, the environment [`with_kernel_callbacks`] lent for `b`, for another edit
+/// of `b` in the same scope: its records are the default ones of `b`'s objects as they now
+/// are, as a scope of its own would start with ([`reseed_records`], so only what changed is
+/// visited). A run of small edits of a large B-rep takes one scope and calls this before
+/// each: opening a scope renames every attribute of the B-rep, and so does closing it.
+pub(crate) fn ready_for_next_edit(b: &mut Brep, env: &mut NotifyEnv<'_>) {
+    let Some(serial) = b.notify_serial() else {
+        return;
+    };
+    let scheme = KeyScheme {
+        key_of: &move |e| topology_ref(serial, e),
+        entity_of: &move |key| topology_entity(serial, key),
+        brep_key: p2::brep_ref(b).key,
+        serial: Some(serial),
+    };
+    reseed_records(&mut *env.records, b, &scheme);
+}
+
 /// What [`edit_brep`] lends its edit: the notification environment and the traversal
 /// marks that the lower-level topology operations take (`delete_face`,
 /// `make_edge_in_face`, `stitch_faces`, ...). One set of marks serves the whole edit,
@@ -1806,15 +1824,16 @@ pub fn api_brep_copy(
     brep: Option<&Brep>,
     source_key: &dyn Fn(EntityRef) -> ObjectRef,
 ) -> Result<Brep> {
-    api_brep_copy_mapped(k, env, brep, source_key, None)
+    api_brep_copy_mapped(k, env, brep, source_key, None, None)
 }
 
-/// [`api_brep_copy`], filling `reverse_map` (when given) with each source entity's copy.
+/// [`api_brep_copy`], with optional maps from copy to source and from source to copy.
 fn api_brep_copy_mapped(
     k: &mut Kernel,
     env: &mut NotifyEnv<'_>,
     brep: Option<&Brep>,
     source_key: &dyn Fn(EntityRef) -> ObjectRef,
+    copy_map: Option<&mut CopyBrepMap<EntityRef>>,
     reverse_map: Option<&mut CopyBrepMap<EntityRef>>,
 ) -> Result<Brep> {
     let Some(brep) = brep else {
@@ -1871,7 +1890,7 @@ fn api_brep_copy_mapped(
             )
         })
         .collect();
-    let copy = copy_brep(k, env, brep, source, None, reverse_map, true, false);
+    let copy = copy_brep(k, env, brep, source, copy_map, reverse_map, true, false);
     for (key, handles) in lent {
         for h in handles {
             env.attributes.remove_attribute(key, h, false)?;
@@ -1917,7 +1936,7 @@ fn api_brep_copy_mapped(
 /// Those of [`api_brep_copy`] (the two namings are the B-rep's own and never share an
 /// attribute key).
 pub fn brep_copy(k: &mut Kernel, brep: &Brep) -> Result<Brep> {
-    brep_copy_into(k, brep, None)
+    brep_copy_into(k, brep, None, None)
 }
 
 /// [`brep_copy`] and the copy of each of `brep`'s entities: the copy's ids are its own
@@ -1929,13 +1948,28 @@ pub fn brep_copy(k: &mut Kernel, brep: &Brep) -> Result<Brep> {
 /// Those of [`brep_copy`].
 pub fn brep_copy_mapped(k: &mut Kernel, brep: &Brep) -> Result<(Brep, CopyBrepMap<EntityRef>)> {
     let mut map = CopyBrepMap::default();
-    let copy = brep_copy_into(k, brep, Some(&mut map))?;
+    let copy = brep_copy_into(k, brep, None, Some(&mut map))?;
+    Ok((copy, map))
+}
+
+/// [`brep_copy`] and a map from each copied entity to its source entity.
+///
+/// # Errors
+///
+/// Those of [`brep_copy`].
+pub fn brep_copy_with_source_map(
+    k: &mut Kernel,
+    brep: &Brep,
+) -> Result<(Brep, CopyBrepMap<EntityRef>)> {
+    let mut map = CopyBrepMap::new();
+    let copy = brep_copy_into(k, brep, Some(&mut map), None)?;
     Ok((copy, map))
 }
 
 fn brep_copy_into(
     k: &mut Kernel,
     brep: &Brep,
+    copy_map: Option<&mut CopyBrepMap<EntityRef>>,
     reverse_map: Option<&mut CopyBrepMap<EntityRef>>,
 ) -> Result<Brep> {
     use crate::topology::loopuse::notify_ref;
@@ -1943,7 +1977,8 @@ fn brep_copy_into(
     let mut env = state.env(None);
     // both B-reps under their own naming: `api_brep_copy` names the source in a
     // private domain for the copy, so the source's attribute lists stay its own
-    let mut copy = api_brep_copy_mapped(k, &mut env, Some(brep), &notify_ref, reverse_map)?;
+    let mut copy =
+        api_brep_copy_mapped(k, &mut env, Some(brep), &notify_ref, copy_map, reverse_map)?;
     // (not upstream) `copy_brep` records every geometry owner under `env.key_of`,
     // which is the Notify scheme's own identity: the copy is named as a fresh body
     copy.set_naming(crate::topology::NamingScheme::Notify);
@@ -2544,7 +2579,7 @@ fn merge_brep_in(
             nf.tolerance = ftol;
         }
 
-        b.geometry_owner_keys.insert(EntityRef::Face(new_f), owner);
+        b.set_geometry_owner_key(EntityRef::Face(new_f), Some(owner));
         b.sync_face_surface_tolerance(new_f)?;
 
         // add newFace to target Brep FaceList
@@ -2676,7 +2711,7 @@ fn merge_brep_in(
         let owner = (env.key_of)(EntityRef::Edge(new_e));
         let _ = new_c.set_owner(Some(owner), None);
         b.edge_mut(new_e)?.curve = Some(new_c);
-        b.geometry_owner_keys.insert(EntityRef::Edge(new_e), owner);
+        b.set_geometry_owner_key(EntityRef::Edge(new_e), Some(owner));
 
         // Relate the Edges.
         set(
@@ -2726,8 +2761,7 @@ fn merge_brep_in(
             // edge use is named by the caller's key, recorded so trims made later
             // (`SetUVTrimCurve`) are named alike
             let eu_owner = (env.key_of)(EntityRef::Edgeuse(new_eu));
-            b.geometry_owner_keys
-                .insert(EntityRef::Edgeuse(new_eu), eu_owner);
+            b.set_geometry_owner_key(EntityRef::Edgeuse(new_eu), Some(eu_owner));
             if let Some(mut c) = uv {
                 let _ = c.set_owner(Some(eu_owner), None);
                 b.edgeuse_mut(new_eu)?.uv_trim_curve = Some(c);
@@ -3200,7 +3234,7 @@ pub fn delete_face(
 
 /// Delete a face using the actual notification records for traversal marks and
 /// an explicitly issued B-rep notification identity. The records keep the marks of the
-/// walk over what is left of the shell, so that walk is upstream's whole one.
+/// walk, which ends at the deleted face's last vertex as with a table of marks (#6478).
 ///
 /// # Errors
 /// Those of [`delete_face`]. Earlier edits and retained marks remain on failure.
@@ -4273,6 +4307,56 @@ fn faceuse_seed_vertex(b: &Brep, fu: FaceuseId) -> Result<Option<VertexId>> {
     Ok(None)
 }
 
+/// Generation-stamped arena-index mask with overflow `BTreeSet` fallback for O(1) membership
+/// and O(1) reset across shells without any out-of-bounds panic risk.
+struct StampMask {
+    stamps: Vec<u32>,
+    gen: u32,
+    overflow: std::collections::BTreeSet<u32>,
+}
+
+impl StampMask {
+    fn new() -> Self {
+        Self {
+            stamps: Vec::new(),
+            gen: 0,
+            overflow: std::collections::BTreeSet::new(),
+        }
+    }
+
+    fn clear_for_slots(&mut self, slots: usize) {
+        self.overflow.clear();
+        if self.stamps.len() < slots {
+            self.stamps.resize(slots, 0);
+        }
+        if let Some(next) = self.gen.checked_add(1) {
+            self.gen = next;
+        } else {
+            self.stamps.fill(0);
+            self.gen = 1;
+        }
+    }
+
+    #[inline]
+    fn contains(&self, raw: u32) -> bool {
+        let idx = raw as usize;
+        match self.stamps.get(idx) {
+            Some(&s) => s == self.gen,
+            None => self.overflow.contains(&raw),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, raw: u32) {
+        let idx = raw as usize;
+        if let Some(slot) = self.stamps.get_mut(idx) {
+            *slot = self.gen;
+        } else {
+            self.overflow.insert(raw);
+        }
+    }
+}
+
 /// Reconciles every surviving touched shell after a batch deletion: destroys empty
 /// shells, gives surviving isolated vertices their own vertex shells, and splits any
 /// disconnected shell into one shell per connected component in a single pass.
@@ -4321,23 +4405,28 @@ fn reconcile_shells_after_batch(
     }
 
     let mut shell_iso_verts: BTreeMap<ShellId, Vec<VertexuseId>> = BTreeMap::new();
-    for v in p1::vertices(b, None)? {
-        if !vertex::is_shell_vertex(b, v)? {
-            continue;
-        }
-        let Some(vu) = vertex::primary_vertexuse(b, v)? else {
+    let mut iso_candidates: Vec<(VertexuseId, ShellId)> = Vec::new();
+    for &v in b.vertex_list() {
+        let Some(&vu) = b.vertex(v)?.vertexuses.first() else {
             continue;
         };
         if let VertexuseOwner::Shell(Some(raw_s)) = b.vertexuse(vu)?.owner {
-            let s = resolve_merged_shell(merged_into, raw_s);
-            if s != raw_s {
-                b.vertexuse_mut(vu)?.owner = VertexuseOwner::Shell(Some(s));
-            }
-            if touched_shells.contains(&s) {
-                shell_iso_verts.entry(s).or_default().push(vu);
-            }
+            iso_candidates.push((vu, raw_s));
         }
     }
+    for (vu, raw_s) in iso_candidates {
+        let s = resolve_merged_shell(merged_into, raw_s);
+        if s != raw_s {
+            b.vertexuse_mut(vu)?.owner = VertexuseOwner::Shell(Some(s));
+        }
+        if touched_shells.contains(&s) {
+            shell_iso_verts.entry(s).or_default().push(vu);
+        }
+    }
+
+    let mut visited_fus = StampMask::new();
+    let mut visited_eus = StampMask::new();
+    let mut comp_fu_mask = StampMask::new();
 
     for &shell in touched_shells {
         if merged_into.contains_key(&shell) {
@@ -4405,8 +4494,11 @@ fn reconcile_shells_after_batch(
         // `lock`'s mark generation on each call.
         let mut lock = MarkLock::new(core::slice::from_mut(&mut k.context), 0, ALL_MARKS)?;
         let mut marks = Marks::default();
-        let mut visited_fus: BTreeSet<FaceuseId> = BTreeSet::new();
-        let mut visited_eus: BTreeSet<EdgeuseId> = BTreeSet::new();
+        visited_fus.clear_for_slots(b.faceuses().slot_count());
+        let track_eus = !wires.is_empty();
+        if track_eus {
+            visited_eus.clear_for_slots(b.edgeuses().slot_count());
+        }
         let mut components: Vec<(Vec<FaceuseId>, Vec<EdgeuseId>, bool)> = Vec::new();
 
         let walk_res: Result<()> = (|| {
@@ -4423,17 +4515,23 @@ fn reconcile_shells_after_batch(
                     Some(&mut comp_fus),
                     &lock,
                 )?;
-                if comp_fus.iter().any(|fu| visited_fus.contains(fu)) {
+                if comp_fus.iter().any(|fu| visited_fus.contains(fu.index())) {
                     continue;
                 }
-                visited_fus.extend(&comp_fus);
-                visited_eus.extend(&comp_eus);
+                for &fu in &comp_fus {
+                    visited_fus.insert(fu.index());
+                }
+                if track_eus {
+                    for &eu in &comp_eus {
+                        visited_eus.insert(eu.index());
+                    }
+                }
                 if !comp_fus.is_empty() || !comp_eus.is_empty() {
                     components.push((comp_fus, comp_eus, true));
                 }
             }
             for &fu in &all_fus {
-                if visited_fus.contains(&fu) {
+                if visited_fus.contains(fu.index()) {
                     continue;
                 }
                 let Some(seed_v) = faceuse_seed_vertex(b, fu)? else {
@@ -4451,14 +4549,20 @@ fn reconcile_shells_after_batch(
                     Some(&mut comp_fus),
                     &lock,
                 )?;
-                visited_fus.extend(&comp_fus);
-                visited_eus.extend(&comp_eus);
+                for &fu_id in &comp_fus {
+                    visited_fus.insert(fu_id.index());
+                }
+                if track_eus {
+                    for &eu_id in &comp_eus {
+                        visited_eus.insert(eu_id.index());
+                    }
+                }
                 if !comp_fus.is_empty() || !comp_eus.is_empty() {
                     components.push((comp_fus, comp_eus, false));
                 }
             }
             for &eu in &wires {
-                if visited_eus.contains(&eu) {
+                if visited_eus.contains(eu.index()) {
                     continue;
                 }
                 let (_, seed_v) = eu_vertex(b, eu)?;
@@ -4474,8 +4578,12 @@ fn reconcile_shells_after_batch(
                     Some(&mut comp_fus),
                     &lock,
                 )?;
-                visited_fus.extend(&comp_fus);
-                visited_eus.extend(&comp_eus);
+                for &fu_id in &comp_fus {
+                    visited_fus.insert(fu_id.index());
+                }
+                for &eu_id in &comp_eus {
+                    visited_eus.insert(eu_id.index());
+                }
                 if !comp_fus.is_empty() || !comp_eus.is_empty() {
                     components.push((comp_fus, comp_eus, false));
                 }
@@ -4501,7 +4609,7 @@ fn reconcile_shells_after_batch(
                 // Match `wire_split_shell`'s face-use order when a wire split moved this
                 // component out of the wire-bearing shell.
                 for &fu in &all_fus {
-                    if !visited_fus.contains(&fu) {
+                    if !visited_fus.contains(fu.index()) {
                         comp0_fus.push(fu);
                     }
                 }
@@ -4520,26 +4628,32 @@ fn reconcile_shells_after_batch(
             continue;
         };
         if !last_seeded && !last_fus.is_empty() {
-            let comp_set: BTreeSet<FaceuseId> = last_fus.into_iter().collect();
+            comp_fu_mask.clear_for_slots(b.faceuses().slot_count());
+            for &fu in &last_fus {
+                comp_fu_mask.insert(fu.index());
+            }
             last_fus = all_fus
                 .iter()
                 .copied()
-                .filter(|fu| comp_set.contains(fu))
+                .filter(|fu| comp_fu_mask.contains(fu.index()))
                 .collect();
         }
         for &fu in &all_fus {
-            if !visited_fus.contains(&fu) {
+            if !visited_fus.contains(fu.index()) {
                 last_fus.push(fu);
             }
         }
 
         for (mut comp_fus, comp_eus, seeded) in components {
             if !seeded && !comp_fus.is_empty() {
-                let comp_set: BTreeSet<FaceuseId> = comp_fus.into_iter().collect();
+                comp_fu_mask.clear_for_slots(b.faceuses().slot_count());
+                for &fu in &comp_fus {
+                    comp_fu_mask.insert(fu.index());
+                }
                 comp_fus = all_fus
                     .iter()
                     .copied()
-                    .filter(|fu| comp_set.contains(fu))
+                    .filter(|fu| comp_fu_mask.contains(fu.index()))
                     .collect();
             }
             let new_shell = b.add_shell_record(crate::topology::Shell {
@@ -4660,21 +4774,20 @@ fn delete_face_nesting(
             }
             if need_traversal {
                 // The walk answers one question: which of the face's vertices the shell
-                // still joins to `v`. A table of marks is read for those vertices and
-                // nothing else, so there the walk ends at the last of them (not upstream).
-                // The caller's records keep every mark after the call, as upstream's
-                // objects do, so there the walk marks everything joined to `v`.
-                let mut asked = match marks {
-                    // (a vertex whose test fails stays asked about, so the loop reports
-                    // the failure after the walk, as before)
-                    DeletionMarks::Indexed(_) => verts
-                        .iter()
-                        .flatten()
-                        .copied()
-                        .filter(|&x| !vertex::is_shell_vertex(b, x).unwrap_or(false))
-                        .collect(),
-                    DeletionMarks::Retained => std::collections::BTreeSet::new(),
-                };
+                // still joins to `v`, so it ends at the last of them (not upstream), with a
+                // table of marks and with the caller's records alike. Upstream's walk marked
+                // everything joined to `v`; those marks belong to this delete's mark
+                // generation, released at its end, and nothing reads them after it (#6478:
+                // a blend's face deletes walked 548,247 faces on 408 chamfered rims, now
+                // 1,594).
+                // (a vertex whose test fails stays asked about, so the loop reports the
+                // failure after the walk, as before)
+                let mut asked = verts
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .filter(|&x| !vertex::is_shell_vertex(b, x).unwrap_or(false))
+                    .collect();
                 marks.with_marks(env.records, env.key_of, |marks| {
                     tt::shell_traversal_to_vertices(k, b, marks, v, shell, &mut asked, lock)
                 })?;
@@ -6195,6 +6308,151 @@ fn squeeze_edge_in(
     Ok(())
 }
 
+/// Not upstream (tangency-labs/solidcraft#37090): remove a degenerate closed pinch edge
+/// `e` (`start == end`) whose edge uses all sit inside multi-edge loops (none is a
+/// 1-edge loop or strut), unlinking each edge use from its loop without merging adjacent
+/// faces or deleting its vertex.
+///
+/// # Errors
+///
+/// [`TopologyFailure::VertexNotOnEdge`] when `e` is not closed;
+/// [`TopologyFailure::EdgeNotDeletable`] when `e` is a wire, has no edge uses, or any
+/// edge use is adjacent to `e` itself in its loop; otherwise those of the topology edits.
+pub fn collapse_closed_edge(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    e: EdgeId,
+) -> Result<()> {
+    with_caller_identities(k, b, env, None, |k, b, env| {
+        collapse_closed_edge_in(k, b, env, e)
+    })
+}
+
+fn collapse_closed_edge_in(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    e: EdgeId,
+) -> Result<()> {
+    let v1 = edge::vertex(b, e)?;
+    let v2 = edge::other_vertex(b, e, v1)?;
+    if v1.is_none() || v1 != v2 {
+        return Err(SolidError::topology(OP, TopologyFailure::VertexNotOnEdge));
+    }
+    if vertexuse::edge_is_wire(b, e)? {
+        return Err(SolidError::topology(OP, TopologyFailure::EdgeNotDeletable));
+    }
+    let edgeuses = edge::edgeuses(b, e, None, None)?;
+    if edgeuses.is_empty() {
+        return Err(SolidError::topology(OP, TopologyFailure::EdgeNotDeletable));
+    }
+    // Every edge use must sit between two OTHER edges in its loop so unlinking it leaves
+    // every loop closed at `v1` without creating an empty loop or merging faces.
+    for &eu in &edgeuses {
+        let eu_cw = eu1::cw_edgeuse(b, eu)?.ok_or(null_deref("edge use without CW"))?;
+        let eu_ccw = eu1::ccw_edgeuse(b, eu)?.ok_or(null_deref("edge use without CCW"))?;
+        if eu1::edge(b, eu_cw)? == Some(e) || eu1::edge(b, eu_ccw)? == Some(e) {
+            return Err(SolidError::topology(OP, TopologyFailure::EdgeNotDeletable));
+        }
+    }
+
+    ignore_soft(brep_notify(
+        b,
+        env,
+        NotifyOperation::PreEdit,
+        [brep_arg(b), None, None],
+    ))?;
+    let eref = (env.key_of)(EntityRef::Edge(e));
+    let bref = p2::brep_ref(b);
+    ignore_soft(edge::notify(
+        b,
+        e,
+        env,
+        NotifyOperation::PreEdit,
+        [Some(eref), Some(bref), None],
+    ))?;
+    let cref = edge_curve_ref(k, b, env, e)?;
+    ignore_soft(brep_notify(
+        b,
+        env,
+        NotifyOperation::RmFromBrep,
+        [
+            arg(EntityRef::Edge(e)),
+            brep_arg(b),
+            cref.map(NotifyArg::Object),
+        ],
+    ))?;
+
+    for &eu in &edgeuses {
+        if let Some(face) = eu1::face(b, eu)? {
+            ignore_soft(face_notify(
+                b,
+                face,
+                env,
+                NotifyOperation::PreEdit,
+                [arg(EntityRef::Face(face)), brep_arg(b), None],
+            ))?;
+        }
+        b.edgeuse_mut(eu)?.uv_trim_curve = None;
+        let eu_cw = eu1::cw_edgeuse(b, eu)?.ok_or(null_deref("edge use without CW"))?;
+        let eu_ccw = eu1::ccw_edgeuse(b, eu)?.ok_or(null_deref("edge use without CCW"))?;
+        let lu = eu1::loopuse(b, eu)?.ok_or(null_deref("edge use without loop use"))?;
+        if b.loopuse(lu)?.start == LoopuseStart::Edgeuse(Some(eu)) {
+            b.loopuse_mut(lu)?.start = LoopuseStart::Edgeuse(Some(eu_cw));
+        }
+        b.edgeuse_mut(eu_cw)?.ccw = Some(eu_ccw);
+        b.edgeuse_mut(eu_ccw)?.cw = Some(eu_cw);
+    }
+
+    let mut destroy_err: Option<SolidError> = None;
+    for &eu in &edgeuses {
+        let vu = eu1::vertexuse(b, eu)?.ok_or(null_deref("edge use without vertex use"))?;
+        let v = vertexuse::vertex(b, vu)?.ok_or(null_deref("vertex use without vertex"))?;
+        edge_remove_edgeuse(b, e, eu)?;
+        vertex_remove_vertexuse(b, v, vu)?;
+        {
+            let rec = b.edgeuse_mut(eu)?;
+            rec.ccw = None;
+            rec.cw = None;
+        }
+        if let Err(err) = crate::topology::edgeuse::p2::destroy(k, b, eu, env) {
+            if b.edgeuse(eu).is_ok() {
+                let _ = b.remove_edgeuse_record(eu);
+            }
+            let eu_key = (env.key_of)(EntityRef::Edgeuse(eu)).key;
+            let _ = env.attributes.clear_attributes(eu_key);
+            if destroy_err.is_none() {
+                destroy_err = Some(err);
+            }
+        }
+        b.remove_vertexuse_record(vu)?;
+    }
+
+    ignore_soft(edge::notify(
+        b,
+        e,
+        env,
+        NotifyOperation::Destruction,
+        [Some(eref), None, None],
+    ))?;
+    let expected = p1::default_edge_owner(b, e);
+    let owned = b
+        .edge(e)?
+        .curve
+        .as_ref()
+        .is_some_and(|c| c.owner().is_some_and(|o| o == expected || o == eref));
+    if owned {
+        b.edge_mut(e)?.curve = None;
+        b.set_geometry_owner_key(EntityRef::Edge(e), None);
+    }
+    b.remove_edge_record(e)?;
+    if let Some(err) = destroy_err {
+        return Err(err);
+    }
+    Ok(())
+}
+
 /// The loop part of [`squeeze_edge`]: every edge use of the squeezed edge is taken out
 /// of its loop (its UV trim curve deleted; a loop of only this edge becomes a vertex
 /// loop at `survivor`).
@@ -7211,6 +7469,8 @@ mod tests {
             assert_ne!(legacy_key, body.key);
             let face = b.face_list()[0];
             let face_ref = key_of(EntityRef::Face(face));
+            let face_vertices =
+                crate::topology::face::p4::vertices(&b, face, None, false, None).unwrap();
             if fail_after_notifications {
                 // Defined NER after the actual public-edit notification prefix.
                 b.face_mut(face).unwrap().faceuse = None;
@@ -7268,9 +7528,13 @@ mod tests {
                 assert!(records
                     .values()
                     .any(|record| record.get_mark(MarkType::Mark2) > 0));
-                // the records keep the whole walk: every face left in the shell
-                assert!(b.face_list().iter().all(|&f| {
-                    records[&key_of(EntityRef::Face(f)).key].is_marked(&k.context, MarkType::Mark2)
+                // the records keep the walk's answer: the deleted face's vertices, all still
+                // joined to the shell, are marked (#6478: the walk ends once they are, so it
+                // need not mark every face left in the shell)
+                assert_eq!(face_vertices.len(), 4);
+                assert!(face_vertices.iter().all(|&v| {
+                    records[&key_of(EntityRef::Vertex(v)).key]
+                        .is_marked(&k.context, MarkType::Mark2)
                 }));
             }
             outer
@@ -8798,7 +9062,7 @@ mod tests {
                 if i == 40 {
                     for (b, keys) in [(&mut a, &keys_a), (&mut r, &keys_r)] {
                         let e = b.edges().ids().next().unwrap();
-                        let curve = b.edges.get_mut(e).unwrap().curve.as_mut().unwrap();
+                        let curve = b.edges.get_mut(e, None).unwrap().curve.as_mut().unwrap();
                         let _ = curve.set_owner(Some(keys[&EntityRef::Edge(e)]), None);
                     }
                     let whole = entities(&a).len() as u64;
@@ -9429,5 +9693,109 @@ pub(crate) mod test_support {
             b_batch.shell(batch_shells[0]).unwrap().faces,
             derived_shell_faces(&b_batch, batch_shells[0]).unwrap()
         );
+    }
+
+    #[test]
+    fn collapse_closed_edge_rejects_open_edge() {
+        use crate::error::topology::TopologyFailure;
+        use crate::kernel::Kernel;
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::brep::p2::ArenaNotifyState;
+
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        b.set_editing_enabled(true);
+        let e = b.edge_list()[0];
+        let mut state = ArenaNotifyState::new(&b);
+        let mut env = state.env(None);
+        let err = super::collapse_closed_edge(&mut k, &mut b, &mut env, e).unwrap_err();
+        assert_eq!(
+            err.topology_failure(),
+            Some(&TopologyFailure::VertexNotOnEdge)
+        );
+    }
+
+    /// Regression test for PR #39301 review: when an edge-use destruction observer returns
+    /// `Cancelled`, `collapse_closed_edge` still removes the edge-use records and clears all of
+    /// their attribute associations in `env.attributes`.
+    #[test]
+    fn collapse_closed_edge_clears_edgeuse_attributes_on_cancelled_destruction() {
+        use crate::error::{EntityRef, Result as KernelResult, SolidError};
+        use crate::geom::attribute::{
+            ids, Attribute, AttributeHandlers, AttributeView, Behavior, ObjectKey, Placement,
+        };
+        use crate::kernel::Kernel;
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::brep::p2::ArenaNotifyState;
+        use crate::topology::edge;
+        use crate::topology::edgeuse::p1 as eu1;
+        use crate::topology::loopuse::notify_ref;
+        use crate::topology::vertexuse;
+
+        #[derive(Debug, Clone, PartialEq)]
+        struct CancelEdgeuseDestruction;
+        impl AttributeHandlers for CancelEdgeuseDestruction {
+            fn destruction(
+                &self,
+                _view: &AttributeView<'_>,
+                _deleted: ObjectKey,
+            ) -> KernelResult<Vec<Placement>> {
+                Err(SolidError::cancelled("test::cancel_edgeuse_destruction"))
+            }
+        }
+
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        b.set_editing_enabled(true);
+        let e = b.edge_list()[0];
+        let edgeuses = edge::edgeuses(&b, e, None, None).unwrap();
+        assert!(!edgeuses.is_empty());
+        let (v0, v1) = edge::start_end_vertices(&b, e).unwrap();
+        let (v0, v1) = (v0.unwrap(), v1.unwrap());
+        assert_ne!(v0, v1);
+        // Retarget every vertex use of `e` that points to `v1` onto `v0` so `e` is a closed
+        // pinch edge sitting between distinct neighbors in every face loop.
+        for &eu in &edgeuses {
+            let vu = eu1::vertexuse(&b, eu).unwrap().unwrap();
+            if vertexuse::vertex(&b, vu).unwrap() == Some(v1) {
+                b.vertex_mut(v1).unwrap().vertexuses.retain(|&u| u != vu);
+                b.vertex_mut(v0).unwrap().vertexuses.push(vu);
+                b.vertexuse_mut(vu).unwrap().vertex = Some(v0);
+            }
+        }
+
+        let mut state = ArenaNotifyState::new(&b);
+        let attr = state
+            .attributes
+            .insert(Attribute::application(
+                ids::USER_1,
+                Behavior::Reference,
+                CancelEdgeuseDestruction,
+            ))
+            .unwrap();
+        let eu_keys: Vec<ObjectKey> = edgeuses
+            .iter()
+            .map(|&eu| notify_ref(EntityRef::Edgeuse(eu)).key)
+            .collect();
+        for &key in &eu_keys {
+            state.attributes.add_attribute(key, attr).unwrap();
+        }
+
+        let err = {
+            let mut env = state.env(None);
+            super::collapse_closed_edge(&mut k, &mut b, &mut env, e)
+        }
+        .unwrap_err();
+        assert!(err.is_cancelled(), "expected Cancelled, got {err:?}");
+        assert!(b.edge(e).is_err());
+        for (&eu, &key) in edgeuses.iter().zip(&eu_keys) {
+            assert!(b.edgeuse(eu).is_err());
+            assert!(
+                state.attributes.find_attribute(key, ids::USER_1).is_none(),
+                "edgeuse {eu:?} attribute association must be cleared on cancelled destruction"
+            );
+        }
     }
 }

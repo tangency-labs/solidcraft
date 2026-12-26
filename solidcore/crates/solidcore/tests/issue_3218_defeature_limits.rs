@@ -1662,6 +1662,35 @@ mod ring_grooves {
         }
     }
 
+    /// brep-bench `edit/shaft-v-groove-deleted` (MIT OR Apache-2.0): the V-groove turned into
+    /// the shaft by a boolean, not by the shaft's own profile, so its rims are the intersection
+    /// edges of the shaft's cylinder with the groove's cones: fitted splines that lie on the
+    /// circles to the edges' tolerance, not exactly. Deleting both cones still closes the gap
+    /// with the cylinder run on across it: the plain shaft, `pi 5^2 20`, three faces.
+    #[test]
+    fn a_v_groove_cut_by_a_boolean_closes_on_the_shaft() {
+        use solidcore::boolean::api_brep::boolean_difference;
+        let mut k = kernel();
+        let shaft = turned_part(
+            &mut k,
+            &[(0.0, 0.0), (5.0, 0.0), (5.0, 20.0), (0.0, 20.0), (0.0, 0.0)],
+            false,
+        );
+        let cutter = turned_part(
+            &mut k,
+            &[(3.0, 10.0), (7.0, 6.0), (7.0, 14.0), (3.0, 10.0)],
+            false,
+        );
+        let mut body = boolean_difference(&mut k, shaft, cutter).unwrap();
+        body.use_arena_naming().unwrap();
+        let vee = Groove {
+            meridian: &[(5.0, 8.0), (3.0, 10.0), (5.0, 12.0)],
+            ..SQUARE
+        };
+        remove(&mut k, &mut body, &vee, None).unwrap();
+        solid(&mut k, &mut body, 3, PI * 5.0 * 5.0 * 20.0);
+    }
+
     #[test]
     fn cylinder_and_cone_continue_to_the_circle_where_they_meet() {
         let mut k = kernel();

@@ -1,0 +1,23 @@
+{
+  "en": {
+    "ui.slicer_one_window_off": "{slicer}'s own setting “{setting}” is off, so each send opens a new {slicer} window. Turn it on in {slicer}'s Preferences to add parts to the window that is open"
+  },
+  "pl": {
+    "ui.slicer_one_window_off": "Ustawienie „{setting}” programu {slicer} jest wyłączone, więc każde wysłanie otwiera nowe okno {slicer}. Włącz je w Preferencjach programu {slicer}, aby dodawać części do otwartego okna"
+  },
+  "ar": {
+    "ui.slicer_one_window_off": "الإعداد «{setting}» في {slicer} معطَّل، لذا يفتح كل إرسال نافذة {slicer} جديدة. فعِّله في تفضيلات {slicer} لإضافة الأجزاء إلى النافذة المفتوحة"
+  },
+  "he": {
+    "ui.slicer_one_window_off": "ההגדרה \"{setting}\" של {slicer} כבויה, ולכן כל שליחה פותחת חלון {slicer} חדש. הפעילו אותה בהעדפות של {slicer} כדי להוסיף חלקים לחלון הפתוח"
+  },
+  "ja": {
+    "ui.slicer_one_window_off": "{slicer} の設定「{setting}」がオフのため、送信するたびに新しい {slicer} ウィンドウが開きます。開いているウィンドウにパーツを追加するには、{slicer} の環境設定でオンにしてください"
+  },
+  "vi": {
+    "ui.slicer_one_window_off": "Cài đặt “{setting}” của {slicer} đang tắt, nên mỗi lần gửi sẽ mở một cửa sổ {slicer} mới. Hãy bật cài đặt này trong phần Tùy chọn của {slicer} để thêm chi tiết vào cửa sổ đang mở"
+  },
+  "zh": {
+    "ui.slicer_one_window_off": "{slicer} 的“{setting}”设置已关闭，因此每次发送都会打开一个新的 {slicer} 窗口。请在 {slicer} 的偏好设置中开启它，以便将零件添加到已打开的窗口"
+  }
+}

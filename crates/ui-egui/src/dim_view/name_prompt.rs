@@ -83,8 +83,8 @@ pub(super) fn show_alone(app: &mut SolveApp, ctx: &egui::Context) {
     match draw(app, ctx, &mut naming, None) {
         Some(true) => {
             let name = naming.name.trim().to_string();
-            if name.is_empty() {
-                naming.error = Some(tr!("dialog.dimension_name_driven_empty").to_string());
+            if let Some(why) = not_a_name(&name) {
+                naming.error = Some(why);
             } else {
                 match app.run("sketch.toggle_driven", json!({"constraint": naming.constraint, "driven": true, "name": name})) {
                     Ok(_) => return,
@@ -231,15 +231,28 @@ fn draw(app: &SolveApp, ctx: &egui::Context, naming: &mut Naming, param: Option<
     answer
 }
 
+/// Why `typed` cannot be a name at all: nothing is typed, or it is a value such as `38` or `38 mm`,
+/// typed to set the dimension's size (#35213). The second says how the dimension takes a value.
+fn not_a_name(typed: &str) -> Option<String> {
+    if typed.is_empty() {
+        return Some(tr!("dialog.dimension_name_driven_empty").to_string());
+    }
+    let toggle = "sketch.toggle_driven";
+    solidcraft_engine::doc::expr::is_literal(typed).then(|| {
+        let command = solidcraft_ui_text::tr_command(toggle, crate::command_label(toggle));
+        tr!("dialog.dimension_name_driven_value", value = typed, command = command).to_string()
+    })
+}
+
 /// Name the dimension as typed and insert the name; a refused name stays in the prompt with why.
 fn accept(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit) {
     let Some(naming) = e.naming.as_mut() else { return };
     let name = naming.name.trim().to_string();
-    // The new dimension in the box takes its own name when it is made: not that one.
-    if name.is_empty() {
-        naming.error = Some(tr!("dialog.dimension_name_driven_empty").to_string());
+    if let Some(why) = not_a_name(&name) {
+        naming.error = Some(why);
         return;
     }
+    // The new dimension in the box takes its own name when it is made: not that one.
     if e.draft.is_some() && name == e.param {
         naming.error = Some(tr!("dialog.dimension_name_driven_taken", name = &name).to_string());
         return;

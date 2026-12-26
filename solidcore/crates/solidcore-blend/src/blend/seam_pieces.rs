@@ -89,12 +89,28 @@
 //! and the ball's seam turned (solidcraft#32241). A plain split point on any other picked rim is
 //! left: a rod's end rounded by its length has the rod's foot just within the cross-section.
 //!
+//! **A chamfer that does not hold its setback across a seam.** Where a chamfer held at every
+//! station is refused as it stands, it is built once more with the seams cleared
+//! ([`with_seams_cleared`]) before anything else takes its place (solidcraft#38020). Then two
+//! picked pieces that a cylinder's or cone's seam alone splits are joined whatever their length,
+//! and a face whose seam lies where a chamfer's end can run over it is turned too
+//! ([`seams_under_end`]): a hole's rim on a slanted flat face, picked up to the face's edge, with
+//! the hole's seam on the rim of the face past it. How far the end runs there is not asked: past
+//! a slanted face's edge it runs on along the hole's wall until it leaves the face beside, many
+//! times its setback, and the refusal has told already that the chamfer does not hold with the
+//! seam where it is. A chamfer that builds as it stands is not touched.
+//!
 //! **A piece that is not picked.** Where a picked edge ends at a seam split's vertex and its
 //! curve runs on into a piece that is not picked ([`across_seam_split`]), the split is joined
 //! whatever the pieces' length: the two are one edge that the seam alone splits, no blend ends
 //! in the middle of a smooth edge, and the session runs a picked edge on across a seam's own
 //! vertex in the same way (`runs_on_across_seams`, #2864). The picked edge is then the whole
 //! edge (solidcraft#26811).
+//!
+//! **A seam inside the band.** A cylinder's straight seam, or split, between two longer pieces
+//! that no contact line of the blend crosses ([`seam_inside_band`], solidcraft#34107) is taken
+//! off the chain too, but only for a blend refused with the seam left where it is
+//! ([`with_band_seams`]).
 //!
 //! The Roll-over's second pass does the same for its cylinders
 //! ([`crate::blend::blend_corner::rollover::chain_off_seams`], #19505). The seam is not put back
@@ -119,6 +135,15 @@
 //! at the seam holds. A face's seam is turned whole, and [`turn_seam`] joins the pieces at every
 //! vertex the seam ended at: a face with such a pair at any of its seam's vertices, or a touch
 //! whose next piece the blend does not cover (below), is not turned.
+//!
+//! **A foot refused in pieces.** A boss's foot that hangs over one side of its plate is split by
+//! the boss's seam into two long pieces, and the Join between them does not hold where the blend
+//! runs off the plate past another side: that side's wall, carried on, trims the blend of one
+//! edge whose rail leaves the face and comes back ([`crate::blend::fillet_solver::p5`]), and here
+//! a piece's rail ends off the face, or the next piece is a second blend that adds material. Such
+//! a blend is built once more with the seam off its concave edges, however long their pieces
+//! ([`PieceLength::AnyConcave`], solidcraft#32172). A ball's foot keeps its pieces: its seam
+//! goes to the middle of the chain, not into the gap.
 //!
 //! **A seam that touches the chain.** Where the seam of a cone or cylinder runs on through the
 //! chain's vertex instead of ending at it ([`seam_touch`]: the vertex's other edges are the
@@ -151,12 +176,15 @@
 //! [`seam_into_widest_gap`]: crate::surface::step_seam::seam_into_widest_gap
 
 use crate::blend::blend_corner::end::{side_edgeuse_across_seam_vertex, SIDE_EDGE_CHAIN_STEPS};
+use crate::blend::carried_face::face_normal_at;
 use crate::blend::chain_seams::{analytic_seam_in_gap, spline_seam_in_gap};
 use crate::blend::fillet_corner::g1::ignored;
 use crate::blend::fillet_executive::p2::RunOn;
 use crate::blend::fillet_executive::session::runs_on_across_seams;
+use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::curve::curve::Curve;
 use crate::error::{Result, SolidError};
+use crate::geom::certified::gamma;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::global_solver::SolverOperation;
 use crate::kernel::Kernel;
@@ -165,7 +193,8 @@ use crate::query::api_queries::{edge_plane_crossings, PlaneCrossing};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::seam_turn::{
     angle_about, cone_seam_in_vertex_gap, join_across_seam, join_split_ends, seam_split,
-    sphere_seam_split, turn_seam, turned_by, wrapping_cone_seam_split, SeamSplit,
+    sphere_seam_split, swept_ruling_split, turn_seam, turned_by, wrapping_cone_seam_split,
+    SeamSplit,
 };
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
@@ -174,6 +203,17 @@ use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
 ///
 /// [`Curve::proved_length_at_most`]: crate::curve::curve::Curve::proved_length_at_most
 const LENGTH_PIECES: usize = 256;
+
+/// Which pieces of a chain, asked at one size along one side, are taken off the seam between them
+/// (module docs, "Which pieces").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PieceLength {
+    /// Those the blend's reach makes too short for the Join at the seam.
+    Short,
+    /// Those, and concave ones of any length: for a blend refused with them apart (module docs,
+    /// "A foot refused in pieces").
+    AnyConcave,
+}
 
 /// The chain `edges` of a blend taken off the seams of closed faces where a seam's vertex cuts
 /// off a piece of the chain no longer than the blend reaches there, or where a seam touches the
@@ -207,6 +247,7 @@ pub fn chain_off_short_seam_pieces(
     edges: &[EdgeId],
     reach: &[f64],
     along: &[FaceId],
+    length: PieceLength,
 ) -> Result<Option<Vec<(usize, EdgeId)>>> {
     let Pieces {
         faces,
@@ -215,7 +256,7 @@ pub fn chain_off_short_seam_pieces(
         through,
         joins,
         points,
-    } = pieces(k, b, edges, reach, along)?;
+    } = pieces(k, b, edges, reach, along, length)?;
     if faces.is_empty()
         && splits.is_empty()
         && through.is_empty()
@@ -251,10 +292,8 @@ pub fn chain_off_short_seam_pieces(
         if b.edge(found.edge).is_err() {
             continue;
         }
-        let split = match split_of(k, b, found.edge) {
-            Ok(Some(split)) => split,
-            Err(c) if c.is_cancelled() => return Err(c),
-            Ok(None) | Err(_) => continue,
+        let Some(split) = split_across(k, b, found.edge)? else {
+            continue;
         };
         let mut trial = b.clone_standing_for_self_keeping_definitions()?;
         let into = match join_across_seam(
@@ -531,8 +570,8 @@ fn middle(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<Point3>> {
 }
 
 /// The faces of `b` whose seam [`chain_off_short_seam_pieces`] would move off the chain
-/// `edges` (`reach` as it takes it): each seam's face at a vertex where the seam cuts off a
-/// piece of the chain no longer than the blend reaches (whatever its surface) or touches the
+/// `edges` (`reach` and `length` as it takes them): each seam's face at a vertex where the seam
+/// cuts off a piece of the chain that `length` names (whatever its surface) or touches the
 /// chain (a cone's or cylinder's), and the two faces of each seam split there it would join.
 /// Empty where there is none; `b` is not edited.
 ///
@@ -543,6 +582,7 @@ pub fn short_seam_piece_faces(
     b: &mut Brep,
     edges: &[EdgeId],
     reach: &[f64],
+    length: PieceLength,
 ) -> Result<Vec<FaceId>> {
     let Pieces {
         mut faces,
@@ -551,7 +591,7 @@ pub fn short_seam_piece_faces(
         joins,
         points,
         ..
-    } = pieces(k, b, edges, reach, &[])?;
+    } = pieces(k, b, edges, reach, &[], length)?;
     for (v, _) in points {
         if let Some(&at) = vertex::edges(b, v, None)?.first() {
             faces.extend(edge::faces(b, at, None)?);
@@ -610,6 +650,7 @@ fn pieces(
     edges: &[EdgeId],
     reach: &[f64],
     along: &[FaceId],
+    length: PieceLength,
 ) -> Result<Pieces> {
     if !(reach.len() == 1 || reach.len() == edges.len()) {
         return Err(SolidError::invalid_input(
@@ -630,6 +671,7 @@ fn pieces(
         ));
     }
     let reach_of = |i: usize| reach.get(if reach.len() == 1 { 0 } else { i }).copied();
+    let cleared = seams_cleared();
     // every edge's size: the name reach is one edge's size further down
     let reaches = reach;
     let tol_deg = k.tolerances.ang_tol_deg;
@@ -663,6 +705,13 @@ fn pieces(
         let (start, end) = edge::start_end_vertices(b, e)?;
         for at in [start, end].into_iter().flatten() {
             if let Some(r) = reach_of(i) {
+                if cleared {
+                    for f in seams_under_end(k, b, e, at, edges)? {
+                        if !out.faces.contains(&f) {
+                            out.faces.push(f);
+                        }
+                    }
+                }
                 let (splits, points) = splits_beside(k, b, e, at, edges, r)?;
                 for v in points {
                     if !out.points.iter().any(|&(p, _)| p == v) {
@@ -671,6 +720,7 @@ fn pieces(
                 }
                 for split in splits {
                     if asked_at_one_size(b, &split, edges, reaches)?
+                        && asked_at_one_side(b, &split, edges, along)?
                         && !out.splits.iter().any(|s| s.edge == split.edge)
                     {
                         out.splits.push(split);
@@ -752,6 +802,7 @@ fn pieces(
                 None => {
                     if let Some(split) = split {
                         if asked_at_one_size(b, &split, edges, reaches)?
+                            && asked_at_one_side(b, &split, edges, along)?
                             && !out.splits.iter().any(|s| s.edge == split.edge)
                         {
                             out.splits.push(split);
@@ -799,21 +850,38 @@ fn pieces(
             // beside it comes back over the cross-section there
             let seam_faces = seam_faces_at(k, b, at, e, n)?;
             let mut ball = split.is_none() && seam_faces.is_empty();
+            let mut cones = !seam_faces.is_empty();
             for &f in &seam_faces {
                 let kind = b.face(f)?.surface.as_ref().map(Surface::kind);
                 ball |= matches!(kind, Some(SurfaceKind::Sphere(_)));
+                cones &= matches!(kind, Some(SurfaceKind::Cone(_)));
             }
             let short = if ball {
                 section_cut(k, b, e, at, edges, reach)?
             } else {
-                within_corner_reach(k, b, e, at, edges, reach)?
+                (cleared && split.is_none() && cones)
+                    || within_corner_reach(k, b, e, at, edges, reach)?
                     || within_corner_reach(k, b, n, at, edges, reach)?
+                    || (length == PieceLength::AnyConcave
+                        && is_concave_edge(k, b, e)?
+                        && is_concave_edge(k, b, n)?)
+                    || (along.is_empty()
+                        && seam_in_band_taken(
+                            k,
+                            b,
+                            [e, n],
+                            at,
+                            split.as_ref(),
+                            &seam_faces,
+                            reach,
+                        )?)
             };
             if !short {
                 continue;
             }
             if let Some(split) = split {
                 if asked_at_one_size(b, &split, edges, reaches)?
+                    && asked_at_one_side(b, &split, edges, along)?
                     && !out.splits.iter().any(|s| s.edge == split.edge)
                 {
                     out.splits.push(split);
@@ -843,6 +911,52 @@ fn pieces(
     Ok(out)
 }
 
+/// The cylinders and cones of chain edge `e` whose seam a chamfer's end at `e`'s end `at` can run
+/// over: `at` is an end of the chain `edges`, and a side edge there lies on the face and ends
+/// where the face's seam (both its sides on the face) begins.
+///
+/// # Errors
+/// Those of the topology walks and the seam test.
+fn seams_under_end(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    at: VertexId,
+    edges: &[EdgeId],
+) -> Result<Vec<FaceId>> {
+    let mut found = Vec::new();
+    let through = vertex::edges(b, at, None)?;
+    if edge::is_closed(b, e)? || through.iter().any(|&x| x != e && edges.contains(&x)) {
+        return Ok(found);
+    }
+    let on_e = edge::faces(b, e, None)?;
+    for side in through {
+        if side == e {
+            continue;
+        }
+        let Some(far) = far_end(b, side, at)? else {
+            continue;
+        };
+        let on_side = edge::faces(b, side, None)?;
+        for x in vertex::edges(b, far, None)? {
+            let [f] = *edge::faces(b, x, None)?.as_slice() else {
+                continue;
+            };
+            let kind = b.face(f)?.surface.as_ref().map(Surface::kind);
+            if x != side
+                && !found.contains(&f)
+                && on_e.contains(&f)
+                && on_side.contains(&f)
+                && matches!(kind, Some(SurfaceKind::Cone(_)))
+                && edge::is_seam(k, b, x)?
+            {
+                found.push(f);
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// Whether the chain `edges` at each end of seam split `split` are asked at one size (`reach`:
 /// one for all, or one an edge). The join makes one edge of the pieces at both of the split's
 /// ends, and one edge takes one size: chain edges asked at different sizes there are left apart.
@@ -869,6 +983,226 @@ fn asked_at_one_size(b: &Brep, split: &SeamSplit, edges: &[EdgeId], reach: &[f64
         }
     }
     Ok(true)
+}
+
+/// Whether the chain `edges` at each end of seam split `split` run along compatible chamfer
+/// sides (`along`: empty, or one face per edge). Two chain edges at an end of `split` must share
+/// the same `along` face, or both run along the two faces `split.faces` that the join merges.
+fn asked_at_one_side(
+    b: &Brep,
+    split: &SeamSplit,
+    edges: &[EdgeId],
+    along: &[FaceId],
+) -> Result<bool> {
+    if along.is_empty() {
+        return Ok(true);
+    }
+    for &v in &split.ends {
+        let mut sides = Vec::new();
+        for x in vertex::edges(b, v, None)? {
+            if let Some(&f) = edges
+                .iter()
+                .position(|&y| y == x)
+                .and_then(|i| along.get(i))
+            {
+                sides.push(f);
+            }
+        }
+        if let Some(&first) = sides.first() {
+            let compatible = sides
+                .iter()
+                .skip(1)
+                .all(|&f| f == first || (split.faces.contains(&first) && split.faces.contains(&f)));
+            if !compatible {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Whether the seam at `at`, between the chain's pieces `pieces`, is taken off the chain because
+/// it lies inside the blend's band ([`seam_inside_band`]): only under [`with_band_seams`]' second
+/// try, else it is left where it is and only noted. A check that fails says no; only a cancel is
+/// an error.
+fn seam_in_band_taken(
+    k: &Kernel,
+    b: &mut Brep,
+    pieces: [EdgeId; 2],
+    at: VertexId,
+    split: Option<&SeamSplit>,
+    seam_faces: &[FaceId],
+    reach: f64,
+) -> Result<bool> {
+    let [e, n] = pieces;
+    let inside = match seam_inside_band(k, b, e, n, at, split, seam_faces, reach) {
+        Err(c) if c.is_cancelled() => return Err(c),
+        inside => inside.unwrap_or(false),
+    };
+    if !inside {
+        return Ok(false);
+    }
+    Ok(match BAND_SEAMS.with(std::cell::Cell::get) {
+        BandSeams::Taken => true,
+        BandSeams::Watching(_) => {
+            BAND_SEAMS.with(|c| c.set(BandSeams::Watching(true)));
+            false
+        }
+        BandSeams::Off => false,
+    })
+}
+
+/// Exact closed-form check whether a straight cylinder seam edge (or cylinder [`SeamSplit`] edge)
+/// at vertex `at` lies completely inside a rolling-ball blend band of radius `reach`
+/// (tangency-labs/solidcraft#34107): along the seam ruling `P(t) = p0 + t d`, `t in [0, L]`,
+/// the cylinder outward normal `n_f` is constant, so the rolling ball centers touching the
+/// cylinder along the seam form the line segment `C(t) = (p0 + sign * reach * n_f) + t d`.
+/// When the other face of `e` is a sphere, plane, or cylinder and the closed-form `[min, max]`
+/// distance from `C(t)` to that surface strictly excludes the rolling-ball contact distance (with
+/// a conservative Higham rounding margin), no ball of radius `reach` touching the cylinder along
+/// the seam can touch the other face—so the Join rail on the cylinder cannot cross the seam edge.
+#[allow(clippy::too_many_arguments)]
+fn seam_inside_band(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    n: EdgeId,
+    at: VertexId,
+    split: Option<&SeamSplit>,
+    seam_faces: &[FaceId],
+    reach: f64,
+) -> Result<bool> {
+    let (seam_e, seam_f, exclude_faces): (EdgeId, FaceId, Vec<FaceId>) = if let Some(sp) = split {
+        (sp.edge, sp.faces[0], sp.faces.to_vec())
+    } else if let [f] = *seam_faces {
+        let mut found = None;
+        for x in vertex::edges(b, at, None)? {
+            if x == e || x == n {
+                continue;
+            }
+            if edge::faces(b, x, None)?.as_slice() == [f] && edge::is_seam(k, b, x)? {
+                found = Some(x);
+                break;
+            }
+        }
+        let Some(se) = found else {
+            return Ok(false);
+        };
+        (se, f, vec![f])
+    } else {
+        return Ok(false);
+    };
+
+    let Some(seam_surface) = b.face(seam_f)?.surface.as_ref() else {
+        return Ok(false);
+    };
+    let SurfaceKind::Cone(cyl) = seam_surface.kind() else {
+        return Ok(false);
+    };
+    if !cyl.is_cylinder() {
+        return Ok(false);
+    }
+    let cyl_axis = cyl.rev().position().z_axis();
+    let Some(other_f) = edge::faces(b, e, None)?
+        .into_iter()
+        .find(|f| !exclude_faces.contains(f))
+    else {
+        return Ok(false);
+    };
+    let Some(far) = far_end(b, seam_e, at)? else {
+        return Ok(false);
+    };
+    let p0 = vertex::point(b, at)?;
+    let p1 = vertex::point(b, far)?;
+    let seg = p1 - p0;
+    let length = seg.length();
+    if !(length.is_finite() && length > b.tolerance()) {
+        return Ok(false);
+    }
+    let Ok(d) = seg.unitize() else {
+        return Ok(false);
+    };
+    if d.cross(cyl_axis).length() > 1e-6 {
+        return Ok(false);
+    }
+    let tol = b.tolerance().max(edge::tolerance(b, seam_e)?);
+    // Verify the seam edge is straight along `p0..p1` (not a curved or reversed segment).
+    if let Some(curve) = edge::curve(b, seam_e)? {
+        if !curve.is_linear(k, tol, false)?.linear {
+            return Ok(false);
+        }
+    }
+    let Some(n_f) = face_normal_at(k, b, seam_f, p0, tol)? else {
+        return Ok(false);
+    };
+    let Some(n_g) = face_normal_at(k, b, other_f, p0, tol)? else {
+        return Ok(false);
+    };
+    // Convex edge: ball lies inside the solid (opposite outward normals); concave: outside.
+    let sign = if is_concave_edge(k, b, e)? { 1.0 } else { -1.0 };
+    let c0 = p0 + n_f * (sign * reach);
+    let c1 = p1 + n_f * (sign * reach);
+    let Some(other_surface) = b.face(other_f)?.surface.as_ref() else {
+        return Ok(false);
+    };
+    match other_surface.kind() {
+        SurfaceKind::Sphere(sphere) => {
+            let centre = sphere.base().position().origin();
+            let r_s = sphere.radius();
+            let outward_sign = if n_g.dot(p0 - centre) >= 0.0 {
+                1.0
+            } else {
+                -1.0
+            };
+            let r_target = r_s + (sign * outward_sign) * reach;
+            if !(r_target.is_finite() && r_target > 0.0) {
+                return Ok(false);
+            }
+            let w0 = c0 - centre;
+            let w1 = c1 - centre;
+            let t_star = (-w0.dot(d)).max(0.0).min(length);
+            let d_min = (w0 + d * t_star).length();
+            let d_max = w0.length().max(w1.length());
+            let eps = gamma(32) * (r_s + reach + length + d_max + 1.0) + tol;
+            Ok(r_target + eps < d_min || r_target - eps > d_max)
+        }
+        SurfaceKind::Plane(plane) => {
+            let origin = plane.position().origin();
+            let s0 = (c0 - origin).dot(n_g);
+            let s1 = (c1 - origin).dot(n_g);
+            let s_target = sign * reach;
+            let s_min = s0.min(s1);
+            let s_max = s0.max(s1);
+            let eps = gamma(32) * (reach + length + s0.abs().max(s1.abs()) + 1.0) + tol;
+            Ok(s_target + eps < s_min || s_target - eps > s_max)
+        }
+        SurfaceKind::Cone(cone2) if cone2.is_cylinder() => {
+            let pos = cone2.rev().position();
+            let origin = pos.origin();
+            let axis2 = pos.z_axis();
+            let r2 = cone2.radius(0.0);
+            let rad0 = (p0 - origin) - axis2 * (p0 - origin).dot(axis2);
+            let outward_sign = if n_g.dot(rad0) >= 0.0 { 1.0 } else { -1.0 };
+            let r_target = r2 + (sign * outward_sign) * reach;
+            if !(r_target.is_finite() && r_target > 0.0) {
+                return Ok(false);
+            }
+            let w0 = c0 - origin;
+            let u0 = w0 - axis2 * w0.dot(axis2);
+            let ud = d - axis2 * d.dot(axis2);
+            let ud_sq = ud.dot(ud);
+            let t_star = if ud_sq > 0.0 {
+                (-u0.dot(ud) / ud_sq).max(0.0).min(length)
+            } else {
+                0.0
+            };
+            let d_min = (u0 + ud * t_star).length();
+            let d_max = u0.length().max((u0 + ud * length).length());
+            let eps = gamma(32) * (r2 + reach + length + d_max + 1.0) + tol;
+            Ok(r_target + eps < d_min || r_target - eps > d_max)
+        }
+        _ => Ok(false),
+    }
 }
 
 /// The chain edge `e` continued across its end `at` where the seams of both its faces end
@@ -1202,7 +1536,7 @@ fn seam_faces_at(
 /// surface's parameterisation: the chain is then blended across it as it is).
 ///
 /// # Errors
-/// A cancellation of reading the split; those of the topology walks and the tangent test.
+/// Those of reading the split ([`split_across`]), the topology walks and the tangent test.
 fn across_seam_split(
     k: &Kernel,
     b: &mut Brep,
@@ -1229,10 +1563,8 @@ fn across_seam_split(
         if !on_cones_or_spheres(b, x)? {
             continue;
         }
-        let split = match split_of(k, b, x) {
-            Ok(Some(split)) => split,
-            Err(c) if c.is_cancelled() => return Err(c),
-            Ok(None) | Err(_) => continue,
+        let Some(split) = split_across(k, b, x)? else {
+            continue;
         };
         if edge::is_closed(b, n)? {
             continue;
@@ -1492,6 +1824,123 @@ fn on_cones_or_spheres(b: &Brep, x: EdgeId) -> Result<bool> {
         spheres &= matches!(kind, Some(SurfaceKind::Sphere(_)));
     }
     Ok(cones || spheres)
+}
+
+std::thread_local! {
+    /// [`with_swept_walls`] is running on this thread.
+    static SWEPT_WALLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether [`with_swept_walls`] is running on this thread.
+#[must_use]
+pub fn swept_walls() -> bool {
+    SWEPT_WALLS.with(std::cell::Cell::get)
+}
+
+/// `f`, with the chains it blends on this thread taken across the split of a wall whose two faces
+/// each have their own part of the turn ([`swept_ruling_split`], #32012): for a blend that was
+/// refused with the wall left in two. A file's reader leaves such walls, and the quarter rounds
+/// of a tongue as thick as they are wide are the same to look at, and blend as they are.
+pub fn with_swept_walls<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            SWEPT_WALLS.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(SWEPT_WALLS.with(|c| c.replace(true)));
+    f()
+}
+
+std::thread_local! {
+    /// [`with_seams_cleared`] is running on this thread.
+    static SEAMS_CLEARED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether [`with_seams_cleared`] is running on this thread.
+fn seams_cleared() -> bool {
+    SEAMS_CLEARED.with(std::cell::Cell::get)
+}
+
+/// `f`, with the chains it blends on this thread taken off a cylinder's or cone's seam that
+/// splits them or lies under their ends, however long the pieces (module docs, "A chamfer that
+/// does not hold its setback across a seam").
+pub fn with_seams_cleared<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            SEAMS_CLEARED.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(SEAMS_CLEARED.with(|c| c.replace(true)));
+    f()
+}
+
+/// What a chain is asked of a seam that lies inside its blend's band ([`seam_inside_band`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BandSeams {
+    /// Outside [`with_band_seams`]: left where it is.
+    Off,
+    /// Left where it is; `true` once one was seen.
+    Watching(bool),
+    /// Taken off the chain, the pieces joined.
+    Taken,
+}
+
+std::thread_local! {
+    static BAND_SEAMS: std::cell::Cell<BandSeams> = const { std::cell::Cell::new(BandSeams::Off) };
+}
+
+/// Whether [`with_band_seams`] is running on this thread.
+#[must_use]
+pub fn band_seams_asked() -> bool {
+    BAND_SEAMS.with(std::cell::Cell::get) != BandSeams::Off
+}
+
+/// `f`, with the seams that lie inside the band of the chains it blends on this thread
+/// ([`seam_inside_band`], solidcraft#34107) taken off the chain where `take`, else left where they
+/// are; and whether one was left so.
+///
+/// That a contact line passes such a seam by does not say that the Join at it fails: the contact
+/// may have rolled on past the seam's far end, onto the round over a pocket's rim. The pieces on
+/// both sides build there, and the one edge they join into may not. So the seam is taken only for
+/// a blend that was refused with it left.
+pub fn with_band_seams<T>(take: bool, f: impl FnOnce() -> T) -> (T, bool) {
+    struct Restore(BandSeams);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            BAND_SEAMS.with(|c| c.set(before));
+        }
+    }
+    let state = if take {
+        BandSeams::Taken
+    } else {
+        BandSeams::Watching(false)
+    };
+    let _restore = Restore(BAND_SEAMS.with(|c| c.replace(state)));
+    let made = f();
+    let left = BAND_SEAMS.with(std::cell::Cell::get) == BandSeams::Watching(true);
+    (made, left)
+}
+
+/// [`split_of`] an edge the chain runs on across, where the two faces may also each have their own
+/// part of the turn for a surface ([`swept_ruling_split`], #32012), under [`with_swept_walls`]. Beside the chain such a pair is
+/// left: the quarter rounds over and under a wall's middle are one, and a blend that ends on them
+/// is built on each.
+///
+/// # Errors
+/// A cancellation of [`split_of`]; those of [`swept_ruling_split`].
+fn split_across(k: &Kernel, b: &mut Brep, x: EdgeId) -> Result<Option<SeamSplit>> {
+    if let Some(split) = split_of(k, b, x)? {
+        return Ok(Some(split));
+    }
+    if !swept_walls() {
+        return Ok(None);
+    }
+    swept_ruling_split(k, b, x)
 }
 
 /// Not upstream (solidcraft#20980): the seam splits beside chain edge `e` at its end `at`: for
@@ -2002,6 +2451,104 @@ mod tests {
             (wide_unblended - 1.0).abs() < 1e-9,
             "expected 1.0 when unblended angle >= 45°, got {wide_unblended}"
         );
+        Ok(())
+    }
+
+    /// #34107: on an R=25 sphere minus an r=15 cylinder at z=10.1, the cylinder seam edge at
+    /// x=+15, z=10.1 lies inside the rolling-ball band strictly above r = 297.99 / 80 = 3.724875.
+    /// `short_seam_piece_faces` must leave r = 2.0 untouched, select the cylinder seam at r = 6.0
+    /// and r = 8.0, and refuse joining when pieces ask for different sizes or chamfer sides.
+    #[test]
+    fn seam_inside_band_leaves_small_radius_untouched_and_turns_swallowed_cylinder_seam(
+    ) -> Result<()> {
+        use crate::boolean::api_brep::boolean_difference;
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::primitive::api_primitives::{create_cylinder_on, create_sphere};
+
+        let mut kernel = Kernel::default();
+        let sphere = create_sphere(&mut kernel, Point3::ZERO, 25.0)?;
+        let frame = Axis2Placement::new(
+            Point3::new(0.0, -30.0, 10.1),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, -1.0),
+        );
+        let cutter = create_cylinder_on(&mut kernel, &frame, 15.0, 60.0)?;
+        let mut body = boolean_difference(&mut kernel, sphere, cutter)?;
+        body.set_editing_enabled(true);
+
+        let mut rim_edges = Vec::new();
+        let mut split_vertex = None;
+        for &e in &body.edge_list().to_vec() {
+            if edge::is_seam(&kernel, &mut body, e)? {
+                continue;
+            }
+            let fs = edge::faces(&body, e, None)?;
+            if fs.len() == 2 && on_cones_or_spheres(&body, e)? {
+                split_vertex = edge::start_vertex(&body, e)?;
+            } else if fs.len() == 2 {
+                rim_edges.push(e);
+            }
+        }
+        let split_v = split_vertex.expect("cylinder seam-split vertex");
+        assert!(rim_edges.len() >= 2);
+
+        // Control: at r = 2.0 (< 3.724875), the cylinder rail crosses the seam -> untouched.
+        assert!(
+            short_seam_piece_faces(&kernel, &mut body, &rim_edges, &[2.0], PieceLength::Short)?
+                .is_empty(),
+            "r = 2.0 crosses the cylinder seam and must not trigger seam turning"
+        );
+
+        // Above r = 3.724875 the seam is seen from geometry alone: left where it is on a blend's
+        // first try, taken off the chain on its second.
+        for r in [6.0, 8.0] {
+            let (left, seen) = with_band_seams(false, || {
+                short_seam_piece_faces(&kernel, &mut body, &rim_edges, &[r], PieceLength::Short)
+            });
+            assert!(left?.is_empty(), "r = {r}: taken on the first try");
+            assert!(seen, "r = {r}: the swallowed cylinder seam is not seen");
+            let (taken, _) = with_band_seams(true, || {
+                short_seam_piece_faces(&kernel, &mut body, &rim_edges, &[r], PieceLength::Short)
+            });
+            assert!(!taken?.is_empty(), "r = {r}: not taken on the second try");
+        }
+        let (small, seen) = with_band_seams(true, || {
+            short_seam_piece_faces(&kernel, &mut body, &rim_edges, &[2.0], PieceLength::Short)
+        });
+        assert!(small?.is_empty() && !seen, "r = 2.0 crosses the seam");
+
+        // Unequal sizes on rim pieces must refuse joining the seam split.
+        let mut mixed_sizes = body.clone_standing_for_self_keeping_definitions()?;
+        let reaches: Vec<f64> = (0..rim_edges.len()).map(|i| 6.0 + i as f64).collect();
+        assert!(
+            with_band_seams(true, || chain_off_short_seam_pieces(
+                &mut kernel,
+                &mut mixed_sizes,
+                &rim_edges,
+                &reaches,
+                &[],
+                PieceLength::Short
+            ))
+            .0?
+            .is_none(),
+            "must refuse joining a seam split with unequal sizes"
+        );
+
+        // Equal sizes at r = 6.0 join the seam split and remove `split_v`.
+        let kept = with_band_seams(true, || {
+            chain_off_short_seam_pieces(
+                &mut kernel,
+                &mut body,
+                &rim_edges,
+                &[6.0],
+                &[],
+                PieceLength::Short,
+            )
+        })
+        .0?
+        .expect("r = 6.0 must join the swallowed cylinder seam split");
+        assert!(!body.vertex_list().contains(&split_v));
+        assert!(kept.len() < rim_edges.len());
         Ok(())
     }
 }

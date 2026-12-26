@@ -1,1 +1,0 @@
-make: an extrusion of several regions and a sweep run the booleans, which prove an edge piece in a face's band with the faster certified length bound on cubic and rational spline edges

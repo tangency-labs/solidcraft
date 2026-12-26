@@ -11,6 +11,17 @@ rust-version = "1.85"
 
 [workspace.dependencies]
 thiserror = "2"
+# Third-party crates: each version is stated once here, and every crate that uses one
+# inherits it with `workspace = true` and lists its own features. cadmpeg-ir stays in
+# solidcore-cadir, the one crate here allowed to name cadmpeg.
+flate2 = "1.1"
+libm = "0.2.16"
+miniz_oxide = "0.9"
+rayon = "1.12"
+serde = "1"
+# The app pins the same (root Cargo.toml).
+serde_json = { version = "1", features = ["float_roundtrip"] }
+spade = { version = "2.15", default-features = false }
 
 # Lints shared by every crate that opts in with `[lints] workspace = true`.
 # No crate contains `unsafe` (forbidden). Test code may unwrap/expect/panic/index: see

@@ -1,0 +1,171 @@
+{
+  "area": "surfaces",
+  "bodies": {
+    "b2": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "cap": false,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 20.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "nurbs": {
+              "degree": 2,
+              "knots": [
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                1.0,
+                1.0
+              ],
+              "points": [
+                [
+                  -10.0,
+                  0.0,
+                  0.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  10.0,
+                  0.0,
+                  1.0
+                ],
+                [
+                  10.0,
+                  0.0,
+                  0.0,
+                  1.0
+                ]
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                30.0,
+                0.0,
+                0.0
+              ],
+              "start": [
+                10.0,
+                0.0,
+                0.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b2"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b3"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b3"
+      ],
+      "op": "offset_sheet_joined",
+      "outputs": [
+        "b4"
+      ],
+      "params": {
+        "distance": 2.0
+      }
+    }
+  ],
+  "case": "32027-offset-arch-and-line-joined",
+  "expected": {
+    "area_mm2": 829.4227,
+    "bbox": {
+      "max": [
+        30,
+        3,
+        20
+      ],
+      "min": [
+        -8.585786437626904,
+        -2,
+        0
+      ]
+    },
+    "body_count": 1,
+    "boundary_edges": 6,
+    "faces": 2,
+    "method": "arch: the quadratic Bezier (-10,0), (0,10), (10,0), length L = 10 (sqrt 2 + asinh 1) = 22.955871; its offset by 2 to the concave side is L - 2 (pi/2) long (the tangent turns pi/2 along it). Line (10,0)-(30,0). At the joint the faces turn 45 deg and the offsets separate: each is extended 2 tan 22.5 deg to the mitre (the arch along its ruled tangent continuation). Area 20 (L - pi + 20 + 2 x 2 tan 22.5 deg) = 829.4227. One open shell of 2 faces, 7 edges, 6 vertices. The arch's offset is certified within the body tolerance, so the default relative tolerance 1e-3 holds.",
+    "shells": 1,
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#32027"
+    ],
+    "valid": false,
+    "what": "a parabola arch and a line meeting at 45 deg (a B-spline face and a plane, 20 high) offset 2 to the arch's concave side: one sheet, the joint mitred"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "outcome": {
+    "ran": true,
+    "raw_counts": {
+      "edges": 7,
+      "faces": 2,
+      "vertices": 6
+    }
+  },
+  "records": "32027-offset-arch-and-line-joined.bodies.json.gz",
+  "result": [
+    {
+      "body": "Off",
+      "made": "b4"
+    }
+  ],
+  "rig": {
+    "error": null,
+    "known_failing": null,
+    "measured": {
+      "area_mm2": 829.4226802513053,
+      "body_count": 1,
+      "edges": 3,
+      "faces": 2,
+      "vertices": 2,
+      "volume_mm3": 0.0
+    },
+    "refused_with": null,
+    "status": "pass"
+  },
+  "sources": [
+    "tangency-labs/solidcraft#32027"
+  ],
+  "traced_ops": [
+    "extrude",
+    "tagged",
+    "offset_sheet_joined"
+  ],
+  "ungraded": [],
+  "what": "a parabola arch and a line meeting at 45 deg (a B-spline face and a plane, 20 high) offset 2 to the arch's concave side: one sheet, the joint mitred",
+  "why_not": []
+}

@@ -13,8 +13,8 @@ use super::{CommandSpec, in_sketch};
 use crate::params::{bad, num, req_vec2, str_, string_list, vec2};
 use crate::schema::sketch_constraints::{
     AutoConstrainDatumParams, AutoConstrainParams, AutoConstrainResult, ConstrainerParams, ConstrainerResult, ConstraintAdded, CurvatureParams,
-    FinishAutoConstrainParams, Glyph, GlyphsParams, GlyphsResult, PolygonParams, PolygonResult, Snap, SnapParams, SnapResult, ToggleDiameterParams,
-    ToggleDiameterResult, ToggleDrivenParams, ToggleDrivenResult,
+    FinishAutoConstrainParams, Glyph, GlyphsParams, GlyphsResult, PolygonParams, PolygonResult, Snap, SnapParams, SnapResult, SnapStep,
+    SnapStepParams, ToggleDiameterParams, ToggleDiameterResult, ToggleDrivenParams, ToggleDrivenResult,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -29,6 +29,7 @@ const CONSTRAINER_CONTRACT: TypedContract<ConstrainerParams> = TypedContract::ne
 const TOGGLE_DRIVEN_CONTRACT: TypedContract<ToggleDrivenParams> = TypedContract::new();
 const GLYPHS_CONTRACT: TypedContract<GlyphsParams> = TypedContract::new();
 const SNAP_CONTRACT: TypedContract<SnapParams> = TypedContract::new();
+const SNAP_STEP_CONTRACT: TypedContract<SnapStepParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("sketch.constraint.curvature", "Curvature", crate::checked!("sketch.constraint.curvature", c_smooth))
@@ -53,21 +54,21 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&AUTO_CONSTRAIN_CONTRACT)
         .output(output_schema_for::<AutoConstrainResult>)
-        .params(concat!("tolerance?: mm (default 0.01), angle_tolerance?: deg (default 1), dimensions?: bool (default true): infer constraints, then dimension until fully constrained", sketch_target_doc!())),
+        .params(concat!("tolerance?: mm (default 0.01), angle_tolerance?: deg (default 1), dimensions?: bool (default true), datum?: point ref the position dimensions are measured from (default the sketch origin; an unknown point is refused): infer constraints, then dimension until fully constrained", sketch_target_doc!())),
     CommandSpec::new("sketch.auto_constrain_from_datum", "AutoConstrain from Datum", crate::checked!("sketch.auto_constrain_from_datum", auto_constrain_datum))
         .at("SKETCH", "CONSTRAINTS")
         .icon("auto_constrain")
         .enabled(in_sketch)
         .contract(&AUTO_CONSTRAIN_DATUM_CONTRACT)
         .output(output_schema_for::<AutoConstrainResult>)
-        .params(concat!("datum: point ref (default origin); like AutoConstrain with positions measured from the datum", sketch_target_doc!())),
+        .params(concat!("datum?: point ref (default the sketch origin); like AutoConstrain with positions measured from the datum", sketch_target_doc!())),
     CommandSpec::new("sketch.finish_auto_constrain", "Finish with AutoConstrain", crate::checked!("sketch.finish_auto_constrain", auto_constrain_finish))
         .at("SKETCH", "FINISH SKETCH")
         .icon("finish")
         .enabled(in_sketch)
         .contract(&FINISH_AUTO_CONSTRAIN_CONTRACT)
         .output(output_schema_for::<AutoConstrainResult>)
-        .params(concat!("like AutoConstrain, then Finish Sketch", sketch_target_doc!())),
+        .params(concat!("like AutoConstrain (tolerance?, angle_tolerance?, dimensions?, datum?), then Finish Sketch", sketch_target_doc!())),
     CommandSpec::new("sketch.constrainer", "Sketch Constrainer", crate::checked!("sketch.constrainer", smart_constrain))
         .at("SKETCH", "CREATE")
         .icon("constrainer")
@@ -79,7 +80,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&TOGGLE_DRIVEN_CONTRACT)
         .output(output_schema_for::<ToggleDrivenResult>)
-        .params(concat!("constraint: dimension id, driven?: bool (default toggles); a driving dimension gets a parameter with its current value", sketch_target_doc!(), ". Making a dimension driving (driven: false, or a toggle of a driven one) works only in the sketch being edited, because its check reads that sketch")),
+        .params(concat!("constraint: dimension id, driven?: bool (default toggles), name?: a read-only parameter that holds the value while the dimension is driven; a driving dimension gets a parameter with its current value, named as its read-only parameter was when it had one", sketch_target_doc!(), ". A blank `name` is ignored. Any other `name` is refused in a sheet sketch, and ignored when the dimension is driving after the call. Otherwise `name` is refused when it is not a valid parameter name or another parameter has it. When a dimension that stays driven already has a read-only parameter, `name` renames that parameter. Making a dimension driving (driven: false, or a toggle of a driven one) works only in the sketch being edited, because its check reads that sketch → constraint, driven, param? (the read-only parameter's name, when the call gives `name` and the dimension is driven after it), sketch")),
     CommandSpec::new("sketch.toggle_diameter", "Toggle Radius / Diameter", crate::checked!("sketch.toggle_diameter", toggle_diameter))
         .icon("dimension")
         .enabled(in_sketch)
@@ -98,7 +99,29 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&SNAP_CONTRACT)
         .output(output_schema_for::<SnapResult>)
         .params("at: [x,y], from?: [x,y] (previous click), radius?: mm (snap distance, default 1): what a click there would snap to and infer"),
+    CommandSpec::new("sketch.snap.next", "Next Snap", crate::checked!("sketch.snap.next", snap_next)).in_sketch_part().icon("snap")
+        .key("CloseBracket")
+        .enabled(in_sketch)
+        .noundo().doc_only()
+        .contract(&SNAP_STEP_CONTRACT)
+        .output(output_schema_for::<SnapStep>)
+        .params("no parameters → step: 1; while a sketch tool places a point, the window holds its snap on the next curve, crossing, midpoint or point, going outwards from the cursor and round to the nearest again; the click places the point there. Never edits the design"),
+    CommandSpec::new("sketch.snap.previous", "Previous Snap", crate::checked!("sketch.snap.previous", snap_previous)).in_sketch_part().icon("snap")
+        .key("OpenBracket")
+        .enabled(in_sketch)
+        .noundo().doc_only()
+        .contract(&SNAP_STEP_CONTRACT)
+        .output(output_schema_for::<SnapStep>)
+        .params("no parameters → step: -1; as sketch.snap.next, the other way round. Never edits the design"),
 ];
+
+fn snap_next(_s: &mut Session, _p: &Value) -> Result<Value> {
+    reply("sketch.snap.next", SnapStep { step: 1, param_warnings: Vec::new() })
+}
+
+fn snap_previous(_s: &mut Session, _p: &Value) -> Result<Value> {
+    reply("sketch.snap.previous", SnapStep { step: -1, param_warnings: Vec::new() })
+}
 
 fn c_smooth(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.constraint.curvature";
@@ -371,6 +394,9 @@ fn auto_constrain_finish(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.active_sketch = None;
     s.sketching_view = None;
+    if let Some(sketch) = id {
+        super::sketch::qualify_selected_sketch_points(s, sketch);
+    }
     s.revision += 1;
     Ok(r)
 }

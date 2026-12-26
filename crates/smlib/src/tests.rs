@@ -136,7 +136,7 @@ fn in_own_process(test: &str, f: impl FnOnce()) {
 }
 
 /// Entry points that ask no kernel, so have nothing to say here.
-const NO_KERNEL: [&str; 21] = [
+const NO_KERNEL: &[&str] = &[
     "inertia_tensor",
     "is_valid",
     "failed_tests",
@@ -157,10 +157,26 @@ const NO_KERNEL: [&str; 21] = [
     // a thread's blend overflow (#30466): a setting the next blend reads, no kernel call
     "overflow_scope",
     "overflow",
+    // a thread's paired rounds on a step's riser: a setting the next blend reads, no kernel call
+    "paired_riser_scope",
+    "paired_riser",
+    // a thread's chamfer corner type: a setting the next chamfer reads, no kernel call
+    "chamfer_corner_scope",
+    "chamfer_corner",
     // whether a blend since the scope kept edges: a thread-local count, no kernel call
     "kept_edges",
+    // whether a blend since the scope left a ride on an edge out: the same, no kernel call
+    "left_a_ride",
+    // whether a chamfer since the scope cut past an edge it was to keep: a count too
+    "cut_past",
     // the body told checked for the next blend of it (its stamp read under its lock), no kernel call
     "with_input_checked",
+    // how far a taper reached before its walls closed, from the profile: arithmetic, no kernel call
+    "from_profile",
+    // what an error already in hand stands for, no kernel call
+    "is_generic_kernel_failure",
+    "is_axis_inside_face",
+    "is_failed_operation",
 ];
 
 const ANSWERING: &[&str] = &[
@@ -190,6 +206,8 @@ const ANSWERING: &[&str] = &[
     "blend_dropping_turns",
     "blend_dropping_turns_edges",
     "blend_dropping_edges",
+    "blend_dropping_edges_into_square_walls",
+    "blend_dropping_into_square_walls",
     "blend_setback",
     "blend_setback_edges",
     "blend_setback_open",
@@ -206,11 +224,15 @@ const ANSWERING: &[&str] = &[
     "fillet_two_distances",
     "shell",
     "shell_faces",
+    "shell_faces_with_walls",
+    "curved_wall_at_four_face_corner",
     "offset_faces_by_index",
     "offset_faces",
     "transform_face",
     "thicken",
     "thicken_closed",
+    "thicken_by_joints",
+    "has_rim_joints",
     "offset_solid",
     "merge_faces",
     "merge_faces_keeping_edges",
@@ -220,22 +242,33 @@ const ANSWERING: &[&str] = &[
     "split_body",
     "split_body_by_sheet",
     "trim_sheet",
+    "trim_sheet_by_solid",
     "split_sheet",
     "untrim_face",
     "extend_sheet",
     "extend_sheet_measured",
+    "extend_sheet_keeping_splits",
     "extend_distances_at_corners",
     "face_points",
     "trim_by_dropped_curves",
+    "trim_faces_by_curves",
     "stitch",
+    "stitch_at_requested_tolerance",
     "stitch_uncovered",
+    "stitch_imported",
+    "sheet_from_net",
     "offset_sheet",
+    "offset_sheet_joined",
+    "turns_sharply",
     "classify_point",
     "classify_points",
+    "refuting_point",
     "mass_properties",
+    "clearly_encloses_volume",
     "bounds",
     "edge_face_distance",
     "curve_face_gap_bound",
+    "curve_face_side_gap_bound",
     "area",
     "is_manifold_solid",
     "tagged",
@@ -243,6 +276,7 @@ const ANSWERING: &[&str] = &[
     "check",
     "check_local",
     "face_flat_corners",
+    "has_trim_pole_at_middle",
     "check_owned",
     "check_stitched",
     "make_cylinder",
@@ -259,8 +293,11 @@ const ANSWERING: &[&str] = &[
     "sweep",
     "sweep_placed",
     "project_curves",
+    "project_curves_with_turns",
+    "project_curves_past_face",
     "face_section",
     "loft",
+    "loft_with",
     "sweep_stations",
     "loft_to_point",
     "loft_to_point_tangent",
@@ -367,6 +404,10 @@ fn every_entry_point_answers() {
     );
     says("blend_dropping_edges", a.blend_dropping_edges(Blend::Round, Turn::Mitre, &[0], &[1.0]));
     assert!(a.blend_dropping_edges(Blend::Round, Turn::Mitre, &[usize::MAX], &[1.0]).is_err());
+    says("blend_dropping_into_square_walls", a.blend_dropping_into_square_walls(Blend::Round, Turn::Mitre, &edge, &[1.0], 0.1));
+    assert!(a.blend_dropping_into_square_walls(Blend::Round, Turn::Mitre, &[], &[], 0.1).is_err());
+    says("blend_dropping_edges_into_square_walls", a.blend_dropping_edges_into_square_walls(Blend::Round, Turn::Mitre, &[0], &[1.0]));
+    assert!(a.blend_dropping_edges_into_square_walls(Blend::Round, Turn::Mitre, &[usize::MAX], &[1.0]).is_err());
     let corner = [p(10.0, 10.0, 10.0)];
     let three = [p(5.0, 10.0, 10.0), p(10.0, 5.0, 10.0), p(10.0, 10.0, 5.0)];
     says("blend_setback", a.blend_setback(Blend::Round, &three, &[1.0; 3], &corner, &[2.0], 0.1));
@@ -385,13 +426,17 @@ fn every_entry_point_answers() {
     says("fillet_two_distances", a.fillet_two_distances(&edge, 0.1, [1.0, 2.0], false));
     says("shell", a.shell(&top, 0.1, 1.0));
     says("shell_faces", a.shell_faces(&[0], 1.0));
+    says("shell_faces_with_walls", a.shell_faces_with_walls(&[0], 1.0, crate::ShellRules::Usual).map(|(made, _)| made));
+    says("curved_wall_at_four_face_corner", a.curved_wall_at_four_face_corner());
     assert!(a.shell_faces(&[usize::MAX], 1.0).is_err());
     says("offset_faces", a.offset_faces(&top, 0.1, 1.0));
-    says("offset_faces_by_index", a.offset_faces_by_index(&[0], 1.0));
+    says("offset_faces_by_index", a.offset_faces_by_index(&[0], 1.0).map(|(moved, _)| moved));
     assert!(a.offset_faces_by_index(&[usize::MAX], 1.0).is_err());
     let lost_face = crate::PickedFace { index: usize::MAX, at: top[0], tolerance: 0.1 };
     assert!(a.transform_face(lost_face, p(0.0, 0.0, 1.0), top[0], p(0.0, 0.0, 1.0), 0.0).is_err());
     says("thicken", a.thicken(1.0, false));
+    says("thicken_by_joints", a.thicken_by_joints(1.0, false));
+    says("has_rim_joints", a.has_rim_joints());
     says("offset_solid", a.offset_solid(1.0, true));
     says("merge_faces", a.merge_faces(&top, 0.1));
     says("merge_faces_keeping_edges", a.merge_faces_keeping_edges(&[0]));
@@ -408,25 +453,43 @@ fn every_entry_point_answers() {
     let sheet = says("planar_faces", Brep::planar_faces(&lines)).unwrap();
     says("split_body_by_sheet", a.split_body_by_sheet(&sheet, 0));
     says("trim_sheet", a.trim_sheet(&sheet, &[p(5.0, 5.0, 5.0)]));
+    says("trim_sheet_by_solid", sheet.trim_sheet_by_solid(&a, Some(p(5.0, 5.0, 5.0)), &[]));
+    says("trim_sheet_by_solid", sheet.trim_sheet_by_solid(&a, None, &[p(5.0, 5.0, 5.0)]));
     says("split_sheet", a.split_sheet(&sheet));
     says("untrim_face", sheet.untrim_face(p(5.0, 5.0, 5.0), 0.1, Holes::All, true, false));
     says("extend_sheet", sheet.extend_sheet(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural));
     says("extend_sheet_measured", sheet.extend_sheet_measured(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural, Measure::AtMiddle));
+    says("extend_sheet_keeping_splits", sheet.extend_sheet_keeping_splits(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural, Measure::AtMiddle));
     says("extend_distances_at_corners", sheet.extend_distances_at_corners(&[p(5.0, 0.0, 5.0)], 0.1, 1.0, Continuation::Natural));
     assert!(sheet.extend_distances_at_corners(&[], 0.1, 1.0, Continuation::Natural).is_err());
     assert!(a.extend_distances_at_corners(&[p(5.0, 10.0, 10.0)], 0.1, f64::NAN, Continuation::Natural).is_err());
     says("face_points", a.face_points());
     says("trim_by_dropped_curves", sheet.trim_by_dropped_curves(std::slice::from_ref(&lines), &[p(5.0, 5.0, 5.0)], 1e-6));
+    says("trim_faces_by_curves", sheet.trim_faces_by_curves(&[(0, lines.clone())], &[p(5.0, 5.0, 5.0)], 1e-6));
     says("stitch", sheet.stitch(0.1));
+    says("stitch_at_requested_tolerance", sheet.stitch_at_requested_tolerance(0.1));
     says("stitch_uncovered", sheet.stitch_uncovered(0.1));
+    says("stitch_imported", sheet.stitch_imported(0.1));
+    says("sheet_from_net", Brep::sheet_from_net([1, 1], None, &[vec![[0.0; 3], [1.0, 0.0, 0.0]], vec![[0.0, 1.0, 0.0], [1.0, 1.0, 0.0]]], None));
+    says("sheet_from_net", Brep::sheet_from_net([3, 3], None, &[vec![[f64::NAN; 3]]], None));
     says("offset_sheet", sheet.offset_sheet(1.0));
+    says("offset_sheet_joined", sheet.offset_sheet_joined(1.0));
+    assert!(sheet.offset_sheet_joined(f64::NAN).is_err());
+    says("turns_sharply", sheet.turns_sharply(1.0));
+    assert!(sheet.turns_sharply(f64::NAN).is_err());
     says("classify_point", a.classify_point([1.0; 3]));
     says("classify_points", a.classify_points(&[[1.0; 3], [f64::NAN; 3]]));
+    says(
+        "refuting_point",
+        a.refuting_point(&t, BooleanOp::Union, a.boolean(&t, BooleanOp::Union).ok().flatten().as_ref(), &[[7.0, 7.0, 10.0], [f64::NAN; 3]]),
+    );
     says("mass_properties", a.mass_properties(1e-6));
+    says("clearly_encloses_volume", a.clearly_encloses_volume());
     says("bounds", a.bounds());
     says("edge_face_distance", a.edge_face_distance(0, 0));
     let spline = solidcore_record::brep::Curve::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[0.0; 3], [1.0; 3]] };
     says("curve_face_gap_bound", a.curve_face_gap_bound(&spline, [0.0, 1.0], 0, 1e-3));
+    says("curve_face_side_gap_bound", a.curve_face_side_gap_bound(&spline, [0.0, 1.0], 0, 1e-3));
     says("area", a.area(1e-6));
     says("is_manifold_solid", a.is_manifold_solid());
     says("history", says("tagged", a.tagged(0)).unwrap().history());
@@ -434,6 +497,7 @@ fn every_entry_point_answers() {
     says("check_stitched", a.check_stitched(CheckLevel::All));
     says("check_local", a.check_local(&[0], &[0], CheckLevel::All));
     says("face_flat_corners", a.face_flat_corners(0));
+    says("has_trim_pole_at_middle", a.has_trim_pole_at_middle());
     says("check_owned", a.try_clone().and_then(|c| c.check_owned(CheckLevel::All)));
     says("make_cylinder", Brep::make_cylinder([0.0; 3], 1.0, 1.0));
     says("make_sphere", Brep::make_sphere([0.0; 3], 1.0));
@@ -449,11 +513,14 @@ fn every_entry_point_answers() {
     says("sweep", Brep::sweep(&lines, &run, SweepFrame::Follow, true));
     says("sweep_placed", Brep::sweep_placed(&lines, &run, SweepFrame::Follow, true));
     says("project_curves", a.project_curves(top[0], 0.1, &lines, p(0.0, 0.0, -1.0), 0.01));
+    says("project_curves_with_turns", a.project_curves_with_turns(top[0], 0.1, &lines, p(0.0, 0.0, -1.0), 0.01));
+    says("project_curves_past_face", a.project_curves_past_face(top[0], 0.1, &lines, p(0.0, 0.0, -1.0), 0.01));
     says("face_section", a.face_section(top[0], 0.1, top[0], p(1.0, 0.0, 0.0), 0.01));
     let lifted: Vec<Curve> = (0..4)
         .map(|i| Curve::Line { start: [square[i][0], square[i][1], 9.0], end: [square[(i + 1) % 4][0], square[(i + 1) % 4][1], 9.0] })
         .collect();
-    says("loft", Brep::loft(&[lines.clone(), lifted], 1, true));
+    says("loft", Brep::loft(&[lines.clone(), lifted.clone()], 1, true));
+    says("loft_with", Brep::loft_with(&[lines.clone(), lifted], 1, true, Default::default()));
     let i3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     says("sweep_stations", Brep::sweep_stations(&lines, &[Affine { m: i3, t: [0.0; 3] }, Affine { m: i3, t: [0.0, 0.0, 2.0] }], Ends::Capped));
     says("loft_to_point", Brep::loft_to_point(&lines, p(5.0, 5.0, 12.0)));
@@ -931,6 +998,32 @@ fn a_work_limit_stops_a_call_at_its_count_and_says_so() {
     assert!(result.is_err() && !spent, "stopped from outside, not by the limit");
 }
 
+/// A stop met anywhere in making a sheet from a control net is the call's error, not a refusal
+/// of the net: each limit on the kernel's checks short of the one the call finishes within stops
+/// it with the outer cancellation, and at least one of them stops it past its own check before it
+/// starts, inside the kernel's work.
+#[test]
+fn a_sheet_from_a_net_stopped_anywhere_is_the_call_s_cancellation() {
+    let points = vec![vec![[0.0, 0.0, 0.0], [0.0, 10.0, 0.0]], vec![[10.0, 0.0, 0.0], [10.0, 10.0, 0.0]]];
+    let mut stopped = 0_u32;
+    for polls in 1..=100_000_u64 {
+        let (made, spent) = stop::within_polls(polls, || Brep::sheet_from_net([1, 1], None, &points, None));
+        match made {
+            Ok(Ok(_)) => {
+                assert!(!spent, "made, yet stopped at check {polls}");
+                assert!(stopped >= 2, "stopped only before it started: {stopped}");
+                return;
+            }
+            Ok(Err(why)) => panic!("stopped at check {polls}, the net came back refused: {why}"),
+            Err(e) => {
+                assert!(spent && e.to_string().contains("cancel"), "check {polls}: {e}");
+                stopped += 1;
+            }
+        }
+    }
+    panic!("the sheet was not made within 100000 checks");
+}
+
 /// Every call samples the same random points, whatever its kernel did before: what depends on
 /// them answers the same on any kernel of the pool. (Seven points of a box's first face, each
 /// dithered by a random draw, after the call has sampled the box's other faces.)
@@ -967,7 +1060,7 @@ fn every_call_starts_clean_on_any_kernel() {
 /// `#[cfg(test)]` item of another kind, or a `mod name;` declaration, hides no code).
 #[test]
 fn status_sites_only_shrink() {
-    const SITES: &[(&str, usize)] = &[("core/blend.rs", 2), ("core/measure.rs", 1), ("core/ssi.rs", 1), ("core/sweep.rs", 3)];
+    const SITES: &[(&str, usize)] = &[("core/blend.rs", 2), ("core/ssi.rs", 1)];
     /// The lines of `text` outside its top-level inline test modules (rustfmt closes one with a
     /// `}` alone at the start of a line).
     fn code_lines(text: &str) -> Vec<&str> {
@@ -1038,6 +1131,35 @@ fn status_sites_only_shrink() {
         assert!(*n <= listed, "{file} makes {n} bare statuses, {listed} listed: carry the typed refusal (Error::Refused), not a new status");
     }
     assert_eq!(found, expected, "fewer bare statuses than listed: lower the counts in SITES");
+}
+
+/// What a passed-on status means is solidcore-ops' to say ([`solidcore_ops::Error`]'s predicates),
+/// for the bare status and for the refusal that carries one: the same errors as the numbers this
+/// crate's callers compared with, in the same words (RFC 0024 §7.3, #25054).
+#[test]
+#[allow(deprecated)] // solidcore-ops' bare status is one of the refusals
+fn a_status_is_read_by_solidcore_ops_predicates() {
+    use solidcore_ops::Error as Ops;
+    for code in [1001, 1006, 1007, 1020, 1025, 1040, -1101] {
+        for e in [Error::Status(code), Error::Refused(Ops::Status(code))] {
+            assert!(e.is_generic_kernel_failure(), "{e:?}");
+            assert_eq!(e.is_axis_inside_face(), code == 1025, "{e:?}");
+            assert_eq!(e.is_failed_operation(), code == 1001, "{e:?}");
+        }
+        let words = if code == 1007 { "SMLib rejected the input (SM_ERR_INVALID_INPUT)".to_owned() } else { format!("SMLib failed (status {code})") };
+        assert_eq!(Error::Status(code).to_string(), words);
+    }
+    let typed = [
+        Error::Argument,
+        Error::NotSolid,
+        Error::NoRoom,
+        Error::Solidcore("smlib_copy: solidcore failed (status 1001)".into()),
+        Error::Rejected { operation: "x", reason: "y" },
+        Error::Refused(Ops::NoRoom),
+    ];
+    for e in typed {
+        assert!(!e.is_generic_kernel_failure() && !e.is_axis_inside_face() && !e.is_failed_operation(), "{e:?}");
+    }
 }
 
 /// Each operand of a boolean tagged as it is and combined (solidcore#3359): the same record, the

@@ -63,6 +63,33 @@ pub struct FaceOffset {
     /// From an edge: the edge's point nearest the point asked, where the link finds the edge
     /// again next time (so it follows the edge as the model changes).
     pub edge_at: Option<Vec3>,
+    /// From curves: the side of them that was asked for (before any flip), which
+    /// [`OffsetToward::Side`] asks for again wherever the curves go. None from an edge, and where
+    /// a point lies on the left of some of the curves and on the right of others.
+    pub side: Option<CurveSide>,
+}
+
+/// A side of a curve lying on a face, seen along the curve's direction with the normal of the
+/// face's surface (`S_u x S_v`) pointing up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CurveSide {
+    Left,
+    Right,
+}
+
+/// The side of curves lying on a face that their offset goes to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OffsetToward {
+    /// The side of each curve that this point of the face is on.
+    Point(Vec3),
+    /// This side of every curve, which stays the same side however the curves move.
+    Side(CurveSide),
+}
+
+impl From<Vec3> for OffsetToward {
+    fn from(point: Vec3) -> Self {
+        Self::Point(point)
+    }
 }
 
 /// The direction a ruled strip leaves its edge.
@@ -109,7 +136,8 @@ pub enum ExtendMode {
     /// The surface itself, continued.
     #[default]
     Natural,
-    /// Continued tangent to the surface across the edge (G1).
+    /// Continued flat, tangent to the surface across the edge (G1): straight along the
+    /// surface's tangent there, never bending.
     Tangent,
     /// Continued keeping the surface's curvature across the edge (G2).
     Curvature,
@@ -134,6 +162,28 @@ pub struct RepairOptions {
 }
 /// The inner loops Untrim takes away: [`crate::modelling::UntrimHoles`], named here too.
 pub use crate::modelling::UntrimHoles;
+
+/// What Untrim does with a face's outer boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UntrimOuter {
+    /// Kept as it is.
+    Kept,
+    /// Back on the surface's natural bounds: a free-form surface's own, an analytic surface's the
+    /// face's own span.
+    Span,
+    /// As [`UntrimOuter::Span`], and a surface of revolution (a cylinder, cone, sphere, torus)
+    /// grown past the face's span to its full turn, and to its poles, wherever it closes; a
+    /// direction that doesn't close (a cylinder's height) keeps the span (#34053).
+    Full,
+}
+
+impl From<bool> for UntrimOuter {
+    /// `true`: [`UntrimOuter::Span`] (what `outer` asked before [`UntrimOuter::Full`]); `false`:
+    /// [`UntrimOuter::Kept`].
+    fn from(outer: bool) -> Self {
+        if outer { Self::Span } else { Self::Kept }
+    }
+}
 
 /// What the offset is taken from.
 #[derive(Clone, Copy, Debug)]
@@ -195,6 +245,11 @@ pub struct ExtendOptions<'a, B> {
     pub angle: f64,
 }
 
+/// What is said of [`ExtendNote::TangentFollowsSurface`]: a tangent extension that could not run
+/// off flat and follows the surface instead, bending with it.
+pub const TANGENT_FOLLOWS_THE_SURFACE: &str =
+    "Tangent could not run off flat from these edges (flat strips off them would not meet), so the extension follows the surface and bends with it";
+
 /// What a caller may want to say about a surface extension that built (`extend_surface_noted`).
 /// A copy of solidcore's, which the adapter converts.
 #[derive(Debug, Clone, PartialEq)]
@@ -213,6 +268,17 @@ pub enum ExtendNote {
         /// Why the offset across the surface was not built, in the kernel's words.
         why: String,
     },
+    /// The extension of a one-face sheet could not be checked for running back through the face
+    /// it extends (#34464): the reads that look for that crossing failed, so the extension is
+    /// built as it was before the check, unchecked rather than shown to pass.
+    SelfCrossingUnchecked {
+        /// Why the check could not be made, in the kernel's words.
+        why: String,
+    },
+    /// A tangent extension of an edge trimmed within a curved surface could not run off flat
+    /// (flat strips off the picked edges would not meet), so the trim grew along the surface
+    /// instead and the extension bends with it.
+    TangentFollowsSurface,
 }
 
 // Copied as references are, whatever `B` is (a derive would ask `B: Copy`).
@@ -290,18 +356,34 @@ pub struct LoftShape {
     /// otherwise along the section's extrusion drafted by it, outward from its inside when
     /// positive (a body's drafted walls, where the section is its face).
     pub draft: [f64; 2],
+    /// The sections are spaced as before #33625, by the distances between their homogeneous
+    /// control points, so a loft through arcs, ellipses or conics keeps the shape it was made with
+    /// then. Off, they are spaced by points on them, and where the loft lies does not change it.
+    pub homogeneous_spacing: bool,
+    /// An end above `g0` between two circles leaves by the distances between their arcs' control
+    /// points, as before #38055, so a loft made then keeps the shape it had, creased at the arcs'
+    /// ends. Off, it leaves by the distances between the circles' points: round about one axis.
+    pub control_point_ends: bool,
 }
 
 impl Default for LoftShape {
     fn default() -> Self {
-        Self { connectors: Vec::new(), leave: [LoftLeave::default(); 2], continuity: [crate::Continuity::G0; 2], draft: [0.0; 2] }
+        Self {
+            connectors: Vec::new(),
+            leave: [LoftLeave::default(); 2],
+            continuity: [crate::Continuity::G0; 2],
+            draft: [0.0; 2],
+            homogeneous_spacing: false,
+            control_point_ends: false,
+        }
     }
 }
 
 impl LoftShape {
-    /// Whether it changes nothing: no connector, both ends at their default and at `g0`.
+    /// Whether it changes nothing: no connector, both ends at their default and at `g0`, the
+    /// sections spaced as a new loft's.
     pub fn is_plain(&self) -> bool {
-        self.connectors.is_empty() && self.leaves_default() && self.free_ends()
+        self.connectors.is_empty() && self.leaves_default() && self.free_ends() && !self.homogeneous_spacing
     }
 
     /// Whether both ends only pass through their sections (`g0`).
@@ -534,6 +616,16 @@ pub enum SpaceLoftSection {
     Space(crate::PointPath),
 }
 
+/// A point of a loft section drawn in a 3D sketch ([`SpaceLoftSection::Space`]) and where on it:
+/// the piece of its path (one drawn curve) and the fraction (0 to 1) of that piece in the path's
+/// direction, each span of the piece an equal share.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpaceLoftPoint {
+    pub at: Vec3,
+    pub piece: usize,
+    pub fraction: f64,
+}
+
 /// What a search for the largest blend size that fits found: the largest size it built, with its
 /// result, or (none built) the smallest size it tried and that candidate's own refusal, so a
 /// caller can describe what was tried instead of repeating the first refusal's estimate. `B` is
@@ -673,6 +765,9 @@ pub struct FillOptions {
     /// The depth (measured from the deeper toe along the depth normal, or from the chord);
     /// `None` fills the whole channel.
     pub depth: Option<f64>,
+    /// The face's toes run out this far past each toe along its side, a circle tangent to the
+    /// side and to the face; `None` keeps them sharp. Not with [`Contour::ConvexBlended`].
+    pub run_out: Option<f64>,
 }
 
 /// What a caller may want to report about a channel fill that built. A copy of solidcore's,
@@ -1270,6 +1365,43 @@ impl SeamHeal {
     }
 }
 
+/// What `heal_face_loops` did: face loops SMLib's check refuses as running the wrong way or
+/// enclosing no area, fixed without moving any geometry.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LoopHeal {
+    /// Loops of no area removed: each ran along its edges there and back, edges no other face
+    /// uses.
+    pub dropped_loops: usize,
+    /// Faces whose outer loop was not listed first, and now is.
+    pub reordered_faces: usize,
+    /// Failed tests of SMLib's check before and after the heal.
+    pub failed: [usize; 2],
+    /// For each face of the healed body, the face index of the input body it came from.
+    pub face_source: Vec<usize>,
+    /// SMLib's check of the healed body as kept (`failing_check`): what
+    /// it fails, `None` when it passes.
+    pub check: Option<crate::CheckFailure>,
+}
+
+impl LoopHeal {
+    /// The face-loop heal in a line, for a repair report.
+    pub fn summary(&self) -> String {
+        let mut done = Vec::new();
+        if self.dropped_loops > 0 {
+            done.push(format!("{} face loops of no area removed", self.dropped_loops));
+        }
+        if self.reordered_faces > 0 {
+            done.push(format!("{} faces with their outer loop put first", self.reordered_faces));
+        }
+        format!(
+            "{} (check fails {} tests now, was {})",
+            if done.is_empty() { "repaired".into() } else { done.join(", ") },
+            self.failed[1],
+            self.failed[0],
+        )
+    }
+}
+
 /// A face rebuilt so SMLib takes it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RebuiltFace {
@@ -1341,6 +1473,9 @@ pub struct RepairReport {
     /// Periodic-surface seam defects (`SmFace::Test #36`, `#29`, `#31`, `SmVertexuse::Test #5`)
     /// healed without growing tolerances.
     pub seam_healed: Option<SeamHeal>,
+    /// Face loops running the wrong way or enclosing no area (`SmTrimmingTools::Test #3`, `#4`)
+    /// healed without moving geometry.
+    pub loop_healed: Option<LoopHeal>,
     /// The heal of those defects failed inside the kernel (a panic it caught), and this is
     /// why: the repair went on without it, from the part as it was.
     pub heal_failed: Option<String>,
@@ -1361,6 +1496,7 @@ impl RepairReport {
             || self.gap_repaired.is_some()
             || self.cusp_healed.is_some()
             || self.seam_healed.is_some()
+            || self.loop_healed.is_some()
             || !self.rebuilt.is_empty()
             || !self.sewn.is_empty()
             || self.holes.iter().any(|h| h.patched)
@@ -1534,6 +1670,11 @@ pub const MAX_ISO_COUNT: usize = 100;
 
 /// Most points picking the edges of one curve of a boundary surface.
 pub const MAX_EDGE_PICKS: usize = 10_000;
+/// Most edges one fillet or chamfer blends in one step (#35335): SMLib's blend takes this many
+/// (`MAX_POINTS`, as for Shell's faces, #28161), and solidcore's adapter checks the two agree when
+/// it builds. A pattern of studs has thousands of edges to round; it stays a limit because input
+/// is hostile.
+pub const MAX_BLEND_EDGES: usize = 4096;
 /// Most sketch curves one curve of a boundary surface chains.
 pub const MAX_CHAIN_CURVES: usize = 1000;
 /// The smallest tangent strength of a G1 or G2 curve of a boundary network: solidcore's,

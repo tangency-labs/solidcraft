@@ -52,7 +52,8 @@ pub enum SurfacingRefusal {
     Invalid(&'static str),
     /// The layers would close up on themselves (a bore narrower than they are thick). `fits` is the
     /// thickest that built, for all the layers together.
-    #[error("layers this thick close up on the picked faces; at most {fits} in all fits")]
+    // shown rounded down, so the size named builds (SU17: 3.9990234375 is "3.99")
+    #[error("layers this thick close up on the picked faces; at most {} mm in all fits", (.fits * 100.0).floor() / 100.0)]
     TooThick { fits: f64 },
     /// The region meets none of the picked faces.
     #[error("the region lies off the picked faces")]

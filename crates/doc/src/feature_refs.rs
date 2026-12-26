@@ -93,6 +93,7 @@ impl FeatureKind {
             FeatureKind::Pipe { path_sketch, path, .. } | FeatureKind::Pattern { pattern: PatternKind::Path { path_sketch, path, .. }, .. } => {
                 ids(path_sketch.0, path)
             }
+            FeatureKind::SolidSweep { path_sketch: Some(path_sketch), path, .. } => ids(path_sketch.0, path),
             FeatureKind::Split { sketch: Some(s), line, curves, .. } => {
                 if s.0 == sketch && line.as_deref() == Some(curve) {
                     // `line` stays one of the pieces; the others join its chain.
@@ -134,13 +135,28 @@ impl FeatureKind {
                     }
                 }
             }
-            FeatureKind::SurfaceLoft { sections, rails: r, .. } => {
+            FeatureKind::SurfaceLoft { sections, rails: r, centerline, .. } => {
                 for section in sections {
                     ids(section.sketch.0, &mut section.curves);
                 }
                 rails(r);
+                if let Some(line) = centerline {
+                    entries(line.sketch, &mut line.curves);
+                }
             }
             FeatureKind::SurfaceTrim { curves: Some(t), .. } => ids(t.sketch.0, &mut t.curves),
+            // A T-spline side along sketch curves keeps its whole run: the pieces take the cut
+            // curve's place, and the kernel puts them end to end.
+            FeatureKind::SurfaceTspline { attached, .. } => {
+                for a in attached {
+                    if let crate::tspline_surface::AttachTo::Curves { curves } = &mut a.to
+                        && let Some(i) = curves.iter().position(|c| c.sketch.0 == sketch && c.curve == curve)
+                    {
+                        let named = pieces.iter().map(|p| crate::tspline_surface::AttachedCurve { sketch: SketchId(sketch), curve: p.clone() });
+                        curves.splice(i..=i, named);
+                    }
+                }
+            }
             // Separate members would become more members; only a continuous chain stays one.
             FeatureKind::FrameMember { path_sketch: Some(s), lines, continuous: true, .. } => ids(s.0, lines),
             _ => {}
@@ -157,6 +173,17 @@ impl FeatureKind {
             }
         });
         v
+    }
+
+    /// The sketches whose deletion deletes the feature with them ([`crate::Document::delete_feature`]):
+    /// its [`FeatureKind::input_sketches`], but a T-spline Surface's. Its sides only run along
+    /// sketch curves: the sheet, and its hand-shaped cage, stay, and such a side asks for its curves
+    /// to be picked again ([`crate::tspline_surface`]).
+    pub fn deleted_with_sketches(&self) -> Vec<u64> {
+        match self {
+            FeatureKind::SurfaceTspline { .. } => Vec::new(),
+            _ => self.input_sketches(),
+        }
     }
 
     /// Whether the feature refers to the feature `id` (by id: a patterned or mirrored feature,
@@ -226,6 +253,11 @@ impl FeatureKind {
             }
             Ref::Body(_) => {}
         });
+        // The axis a revolve or coil turns about can be a line of another sketch. The feature is not
+        // built from that sketch (`input_sketches`), so the walk does not list it.
+        if let FeatureKind::Revolve { axis, .. } | FeatureKind::SurfaceRevolve { axis, .. } | FeatureKind::Coil { axis_ref: Some(axis), .. } = self {
+            axis.remap_owner(ids);
+        }
     }
 
     /// Point references to bodies (by name) at their copies.

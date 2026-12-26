@@ -139,7 +139,7 @@ fn string_into(s: &str, o: &mut String) {
             '\'' => o.push_str("''"),
             '\\' => o.push_str("\\\\"),
             c if c.is_ascii() && !c.is_ascii_control() => o.push(c),
-            c if c.is_ascii_control() => {}
+            c if c.is_ascii_control() && !matches!(c, '\t' | '\n' | '\r') => {}
             c if u32::from(c) <= 0xFFFF => {
                 let _ = write!(o, "\\X2\\{:04X}\\X0\\", u32::from(c));
             }

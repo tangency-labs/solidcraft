@@ -255,14 +255,23 @@ fn a_region_within_the_tolerance_of_the_face_s_edges_lays_the_whole_face() {
     assert!(s.notices.is_empty(), "{:?}", s.notices);
 }
 
-/// A surfacing weld is built again from its picks at every open and saves nothing to tell how a
-/// pick was read, so one beside an edge of a long face keeps the face 0.64 took: the wall across
-/// the edge, not the plate's top the point lies on.
+/// A pick beside an edge of a long face takes the face the point lies on, the plate's top, not the
+/// wall across the edge: the kernel's `nearest_face` reads picks by the exact distance. Before, it
+/// took the wall; a saved weld picked so is built on the top when opened, a `make` result change
+/// (result_versions/pending/make-welds-shared-fixes.txt).
 #[test]
-fn a_pick_beside_an_edge_of_a_long_face_keeps_the_face_a_saved_weld_took() {
+fn a_pick_beside_an_edge_of_a_long_face_takes_the_face_it_lies_on() {
     let plate = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(100.0, 100.0, 1.0)).unwrap();
     let s = surfacing(&plate, &[[50.0, 1.0, 1.0]], None, &style(3.0, 1, LayerEdges::Square), &WeldSettings::default(), Level::C).unwrap();
-    close(volume(&s.layers[0]), 100.0 * 1.0 * 3.0, 1e-9, "on the wall");
+    close(volume(&s.layers[0]), 100.0 * 100.0 * 3.0, 1e-9, "on the top");
     let bb = s.layers[0].exact_bounds().unwrap();
-    assert!((bb.min.y + 3.0).abs() < 1e-9 && bb.max.y.abs() < 1e-9, "away from the wall: {bb:?}");
+    assert!((bb.min.z - 1.0).abs() < 1e-9 && (bb.max.z - 4.0).abs() < 1e-9, "up from the top: {bb:?}");
+}
+
+/// SU17: the thickness that fits is told rounded down to 0.01 mm, so the size named builds
+/// (never 3.9990234375, nor 4.00 where 3.999 is the most that fits).
+#[test]
+fn layers_too_thick_tell_the_thickness_that_fits_rounded_down() {
+    let why = SurfacingRefusal::TooThick { fits: 3.999_023_437_5 }.to_string();
+    assert!(why.contains("at most 3.99 mm in all fits"), "{why}");
 }

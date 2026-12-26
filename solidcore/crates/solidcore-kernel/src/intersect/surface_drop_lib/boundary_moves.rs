@@ -3,7 +3,7 @@
 //! [`super::p1::fix_boundary_curves`] (not upstream).
 //!
 //! Upstream: `sm_FixBoundaryCurves` (`source/SMLib/src/SmSurfaceDropLib.cpp`), which this
-//! replaces where the surface is a B-spline or an offset of one.
+//! replaces where the surface is a B-spline, a surface of extrusion, or an offset of one.
 //!
 //! | Rust                            | Upstream               |
 //! |---------------------------------|------------------------|
@@ -89,8 +89,9 @@
 //! [`super::p2::add_to_curve_bounded`]) moves the span before the polygon is fixed up
 //! here, and its move is not part of the bound.
 //!
-//! Deviations: not upstream (above). Used for B-spline surfaces and offsets of them;
-//! other nonprocedural surfaces keep upstream's [`super::p1::fix_boundary_curves`].
+//! Deviations: not upstream (above). Used for B-spline surfaces, surfaces of extrusion,
+//! and offsets of them; other nonprocedural surfaces keep upstream's
+//! [`super::p1::fix_boundary_curves`].
 
 use crate::blend::fillet_section::interval::{round_down, round_up, Ivl};
 use crate::blend::fillet_section::series::V3;
@@ -248,20 +249,21 @@ fn plus(a: IV3, b: IV3) -> IV3 {
 }
 
 impl MoveBound {
-    /// The bound of a B-spline surface, or of an offset of one (its own parameters are
-    /// its net's); `None` for any other kind, a net that does not agree, or a surface (or
-    /// an offset's base) that carries a procedural definition: the kernel evaluates that
-    /// exactly, not its net, so a bound on the net would not hold for it (as
-    /// `offset_executive::face` guards). The procedural drop preserves its traced jets
-    /// with a whole-polygon domain proof; other surfaces without a bound keep the
-    /// upstream fix-up.
+    /// The bound of a surface evaluated directly from a B-spline net (`BSpline`, `Sphere`,
+    /// `Torus`, `SurfOfRevolution`, `SurfOfExtrusion`), or of an offset of a B-spline or
+    /// surface of extrusion (its own parameters are its net's); `None` for any other kind,
+    /// a net that does not agree, or a surface (or an offset's base) that carries a
+    /// procedural definition: the kernel evaluates that exactly, not its net, so a bound on
+    /// the net would not hold for it (as `offset_executive::face` guards). The procedural
+    /// drop preserves its traced jets with a whole-polygon domain proof; other surfaces
+    /// without a bound keep the unbounded boundary fix-up.
     #[must_use]
     pub fn of(k: &Kernel, surface: &Surface, budget: f64) -> Option<Self> {
         if surface.procedural_definition().is_some() {
             return None;
         }
-        match surface.kind() {
-            SurfaceKind::BSpline(b) => Nurbs::of(b).ok().map(|net| Self {
+        let plain = |b: &crate::nurbs::b_spline_surface::BSplineSurface| {
+            Nurbs::of(b).ok().map(|net| Self {
                 net,
                 offset: None,
                 budget,
@@ -269,18 +271,33 @@ impl MoveBound {
                 refused: Cell::new(false),
                 proved_span: Cell::new(false),
                 exact: None,
-            }),
+            })
+        };
+        let offset_base_net = |s: &Surface| match s.kind() {
+            SurfaceKind::BSpline(b) => Nurbs::of(b).ok(),
+            SurfaceKind::SurfOfExtrusion(_) => s
+                .extrusion_base_with_nurb(k)
+                .ok()
+                .and_then(|b| Nurbs::of(&b).ok()),
+            _ => None,
+        };
+        match surface.kind() {
+            SurfaceKind::BSpline(b) => plain(b),
+            SurfaceKind::Sphere(_) | SurfaceKind::Torus(_) | SurfaceKind::SurfOfRevolution(_) => {
+                surface.analytic_base_with_nurb(k).ok().and_then(plain)
+            }
+            SurfaceKind::SurfOfExtrusion(_) => surface
+                .extrusion_base_with_nurb(k)
+                .ok()
+                .and_then(|b| plain(&b)),
             SurfaceKind::OffsetSurface(o) => {
                 if o.base_surface().procedural_definition().is_some() {
                     return None;
                 }
-                let SurfaceKind::BSpline(b) = o.base_surface().kind() else {
-                    return None;
-                };
                 let d = o.offset_distance();
                 let domain = o.base_surface().natural_uv_domain_with_nurb(k).ok()?;
                 (d.is_finite())
-                    .then(|| Nurbs::of(b).ok())
+                    .then(|| offset_base_net(o.base_surface()))
                     .flatten()
                     .map(|net| Self {
                         net,
@@ -821,6 +838,189 @@ impl MoveBound {
         let bound = round_up(round_up(su * lu) + round_up(sv * lv));
         bound.is_finite().then_some(bound)
     }
+
+    /// Certified upper bound of how far the surface image of a cubic Bezier span moves from
+    /// `clamp_dom(old(t))` to `new(t)` when proved within `limit`, or `None` otherwise.
+    ///
+    /// Uses the single-box [`Self::span_bound`] first; only when that returns a finite bound
+    /// above a positive `limit` does it bisect the Bezier pair by outward-rounded de Casteljau
+    /// subdivision (explicit stack, bounded split count) so varying surface speeds along the
+    /// span (for example near a sphere pole) and domain clamping of `old(t)` tighten the proof.
+    fn span_bound_within(
+        &self,
+        k: &Kernel,
+        old: [Point3; 4],
+        new: [Point3; 4],
+        dom: &Extent2d,
+        limit: f64,
+    ) -> Result<Option<f64>> {
+        let Some(coarse) = self.span_bound(old, new, dom) else {
+            return Ok(None);
+        };
+        if coarse == 0.0 || (coarse.is_finite() && coarse <= limit) {
+            return Ok(Some(coarse));
+        }
+        if limit <= 0.0 || !limit.is_finite() {
+            return Ok(None);
+        }
+        let u_moved = old.iter().zip(&new).any(|(o, n)| o.x != n.x);
+        let v_moved = old.iter().zip(&new).any(|(o, n)| o.y != n.y);
+        let new_in_dom = new.iter().all(|p| {
+            dom.u_min() <= p.x && p.x <= dom.u_max() && dom.v_min() <= p.y && p.y <= dom.v_max()
+        });
+        let init = (
+            old.map(|p| Ivl::from(p.x)),
+            old.map(|p| Ivl::from(p.y)),
+            new.map(|p| Ivl::from(p.x)),
+            new.map(|p| Ivl::from(p.y)),
+            0u8,
+        );
+        let mut stack = vec![init];
+        let mut splits = 0usize;
+        let mut worst = 0.0_f64;
+        while let Some((ou, ov, nu, nv, depth)) = stack.pop() {
+            k.check_cancelled(OP)?;
+            let clamped_ou = clamp_ivl(hull4(ou), dom.u_min(), dom.u_max());
+            let clamped_nu = clamp_ivl(hull4(nu), dom.u_min(), dom.u_max());
+            let box_u = clamped_ou.hull(clamped_nu);
+            let clamped_ov = clamp_ivl(hull4(ov), dom.v_min(), dom.v_max());
+            let clamped_nv = clamp_ivl(hull4(nv), dom.v_min(), dom.v_max());
+            let box_v = clamped_ov.hull(clamped_nv);
+            let Some((lu, lv)) = self.lipschitz(box_u, box_v) else {
+                return Ok(None);
+            };
+            let du = if u_moved {
+                let Some(d) = coord_move_bound(ou, nu, clamped_ou, clamped_nu, new_in_dom) else {
+                    return Ok(None);
+                };
+                d
+            } else {
+                0.0
+            };
+            let dv = if v_moved {
+                let Some(d) = coord_move_bound(ov, nv, clamped_ov, clamped_nv, new_in_dom) else {
+                    return Ok(None);
+                };
+                d
+            } else {
+                0.0
+            };
+            let term_u = if du == 0.0 { 0.0 } else { round_up(du * lu) };
+            let term_v = if dv == 0.0 { 0.0 } else { round_up(dv * lv) };
+            let piece = if term_u == 0.0 && term_v == 0.0 {
+                0.0
+            } else {
+                round_up(term_u + term_v)
+            };
+            if piece.is_finite() && piece <= limit {
+                worst = worst.max(piece);
+                continue;
+            }
+            if depth >= MAX_SPAN_BOUND_DEPTH || splits >= MAX_SPAN_BOUND_SPLITS {
+                return Ok(None);
+            }
+            splits += 1;
+            let (ou_l, ou_r) = split_cubic_ivl(ou);
+            let (ov_l, ov_r) = split_cubic_ivl(ov);
+            let (nu_l, nu_r) = split_cubic_ivl(nu);
+            let (nv_l, nv_r) = split_cubic_ivl(nv);
+            stack.push((ou_r, ov_r, nu_r, nv_r, depth + 1));
+            stack.push((ou_l, ov_l, nu_l, nv_l, depth + 1));
+        }
+        Ok(Some(worst))
+    }
+}
+
+/// Maximum midpoint splits in [`MoveBound::span_bound_within`].
+const MAX_SPAN_BOUND_SPLITS: usize = 32;
+
+/// Maximum bisection depth in [`MoveBound::span_bound_within`].
+const MAX_SPAN_BOUND_DEPTH: u8 = 10;
+
+/// Outward-rounded midpoint `(a + b) / 2`.
+fn ivl_mid(a: Ivl, b: Ivl) -> Ivl {
+    (a + b).mul_f64(0.5)
+}
+
+/// Outward-rounded de Casteljau midpoint split of a cubic Bezier coordinate.
+fn split_cubic_ivl(c: [Ivl; 4]) -> ([Ivl; 4], [Ivl; 4]) {
+    let q0 = c[0];
+    let q1 = ivl_mid(c[0], c[1]);
+    let q2 = ivl_mid(c[1], c[2]);
+    let q3 = ivl_mid(c[2], c[3]);
+    let r1 = ivl_mid(q1, q2);
+    let r2 = ivl_mid(q2, q3);
+    let s = ivl_mid(r1, r2);
+    ([q0, q1, r1, s], [s, r2, q3, c[3]])
+}
+
+/// Hull of four intervals.
+fn hull4(c: [Ivl; 4]) -> Ivl {
+    c[0].hull(c[1]).hull(c[2]).hull(c[3])
+}
+
+/// Monotone clamp of an interval into `[lo, hi]` without panicking on unordered or NaN bounds.
+fn clamp_ivl(x: Ivl, lo: f64, hi: f64) -> Ivl {
+    let clamp_scalar = |v: f64| {
+        if v < lo {
+            lo
+        } else if v > hi {
+            hi
+        } else {
+            v
+        }
+    };
+    Ivl::new(clamp_scalar(x.lo), clamp_scalar(x.hi))
+}
+
+/// Upper bound on `|new(t) - clamp(old(t))|` (or `|new(t) - old(t)|` when `new` is not known to
+/// lie inside the domain) for one coordinate of a cubic Bezier sub-span.
+fn coord_move_bound(
+    old: [Ivl; 4],
+    new: [Ivl; 4],
+    clamped_old: Ivl,
+    clamped_new: Ivl,
+    new_in_dom: bool,
+) -> Option<f64> {
+    let interior = interior_basis_max();
+    let b_max: [f64; 4] = [1.0, interior, interior, 1.0];
+    let mut sum = 0.0_f64;
+    let mut max_d = 0.0_f64;
+    for ((&o, &n), b) in old.iter().zip(&new).zip(b_max) {
+        let d = if o.lo == o.hi && n.lo == n.hi && o.lo == n.lo {
+            0.0
+        } else {
+            (n - o).mag()
+        };
+        if !d.is_finite() {
+            return None;
+        }
+        if d > max_d {
+            max_d = d;
+        }
+        if d != 0.0 {
+            sum = round_up(sum + round_up(b * d));
+        }
+    }
+    if !(sum.is_finite() && max_d.is_finite()) {
+        return None;
+    }
+    let mut best = sum.min(max_d);
+    if new_in_dom {
+        let clamped_diff = if clamped_old.lo == clamped_old.hi
+            && clamped_new.lo == clamped_new.hi
+            && clamped_old.lo == clamped_new.lo
+        {
+            0.0
+        } else {
+            (clamped_new - clamped_old).mag()
+        };
+        if !clamped_diff.is_finite() {
+            return None;
+        }
+        best = best.min(clamped_diff);
+    }
+    Some(best)
 }
 
 /// One parameter axis of a UV point (`x` = u, `y` = v).
@@ -1024,9 +1224,9 @@ fn polygon_bound(
         let (Some(old), Some(new)) = (span_of(traced, s), span_of(moved, s)) else {
             return Err(SolidError::invalid_input(OP, "control point index"));
         };
-        match bound.span_bound(old, new, dom) {
-            Some(b) if b == 0.0 || (b.is_finite() && b <= limit) => spent = spent.max(b),
-            _ => return Ok(None),
+        match bound.span_bound_within(k, old, new, dom, limit)? {
+            Some(b) => spent = spent.max(b),
+            None => return Ok(None),
         }
     }
     Ok(Some(spent))
@@ -1206,9 +1406,7 @@ fn fix_interior(
     // the bound of a span moved to `new`, if it fits (the cancel token polled first)
     let fits = |old: [Point3; 4], new: [Point3; 4]| -> Result<Option<f64>> {
         k.check_cancelled(OP)?;
-        Ok(bound
-            .span_bound(old, new, dom)
-            .filter(|c| *c == 0.0 || *c <= bound.budget))
+        bound.span_bound_within(k, old, new, dom, bound.budget)
     };
     let with = |span: [Point3; 4], j: usize, c: f64| {
         let mut out = span;
@@ -1924,5 +2122,228 @@ mod tests {
                 "side {side}: non-monotone turn still flattens"
             );
         }
+    }
+
+    /// A surface of extrusion (and an offset of one) evaluates on its exact NURB net, so
+    /// [`MoveBound::of`] bounds its boundary fix-ups and protects oblique crossings inside
+    /// the tolerance band on uneven domains (tangency-labs/solidcraft#32149).
+    #[test]
+    fn a_surface_of_extrusion_and_its_offset_have_certified_bounds() {
+        use crate::curve::curve::Curve;
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::geom::vector3d::Vec3;
+        use crate::nurbs::b_spline_curve::{BSplineCurve, NurbCircleParam};
+        use crate::surface::offset_surface::OffsetSurface;
+        use crate::surface::surf_of_extrusion::SurfOfExtrusion;
+
+        let k = Kernel::default();
+        let frame = Axis2Placement::new(Point3::ZERO, Vec3::X, Vec3::Y);
+        let arc = BSplineCurve::create_circle_segment(
+            3,
+            &frame,
+            8.0,
+            0.0,
+            90.0,
+            NurbCircleParam::Quadratic,
+        )
+        .expect("quarter arc");
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 150.0);
+        let mut extrusion =
+            SurfOfExtrusion::new(&k, Curve::from(arc), Point3::ZERO, Vec3::Z, domain, false)
+                .expect("extrusion");
+        extrusion.make_nurb(&k).expect("nurb");
+        let surface = Surface::from(extrusion);
+        let dom = surface.natural_uv_domain_with_nurb(&k).expect("domain");
+
+        let b = MoveBound::of(&k, &surface, 1e-3).expect("extrusion bound");
+        let off =
+            Surface::from(OffsetSurface::new(&k, -1.0, surface.clone(), false, 0).expect("offset"));
+        assert!(MoveBound::of(&k, &off, 1e-3).is_some());
+
+        // Short monotone crossing inside the u_min tolerance band (u in [0, 1], v in [0, 150],
+        // so L_u ~ 12.6 vs L_v = 1 -> uv_tol_v / uv_tol_u ~ 6.8 >= UNEVEN_SURFACE_RATIO):
+        // bounded fix-up must keep the crossing instead of flattening it into a cusp.
+        let tol_u = 1e-5 / (12.6 + 1.0);
+        let tol_v = 1e-5 / 2.0;
+        let u0 = dom.min().x;
+        let v_mid = 0.5 * (dom.min().y + dom.max().y);
+        let mut p = vec![
+            Point3::new(u0 + 0.01, v_mid - 1.0, 0.0),
+            Point3::new(u0 + 0.005, v_mid - 0.5, 0.0),
+            Point3::new(u0 + 4e-7, v_mid - 1e-4, 0.0),
+            Point3::new(u0 + 2e-7, v_mid, 0.0),
+            Point3::new(u0, v_mid + 1e-4, 0.0),
+            Point3::new(u0, v_mid + 0.5, 0.0),
+            Point3::new(u0, v_mid + 1.0, 0.0),
+        ];
+        let traced = p.clone();
+        let _ = fix_boundary_curves_bounded(&k, &mut p, &[0.0, 1.0, 2.0], &dom, tol_u, tol_v, &b)
+            .expect("bounded fix");
+        assert_eq!(p, traced, "extrusion crossing must not flatten into a cusp");
+        assert!(!b.refused());
+    }
+
+    /// #32903: analytic surfaces evaluated directly from their B-spline net (`Sphere`, `Torus`,
+    /// `SurfOfRevolution`, `SurfOfExtrusion`) get a `MoveBound` from that net so boundary
+    /// flattening cannot pull a dropped UV trim past its tolerance budget.
+    #[test]
+    fn analytic_nurb_evaluated_surfaces_have_move_bounds() {
+        use crate::curve::curve::Curve;
+        use crate::curve::line::Line;
+        use crate::geom::extent1d::Extent1d;
+        use crate::math::Vec3;
+        use crate::surface::sphere::{Sphere, SphereOptions};
+        use crate::surface::surf_of_extrusion::SurfOfExtrusion;
+        use crate::surface::surf_of_revolution::SurfOfRevolution;
+        use crate::surface::torus::{Torus, TorusOptions};
+
+        let k = Kernel::default();
+        let sphere = Surface::from(
+            Sphere::new(
+                &k,
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Extent2d::from_bounds(0.0, -90.0, 360.0, 90.0),
+                10.0,
+                SphereOptions::default(),
+            )
+            .expect("sphere"),
+        );
+        let sb = MoveBound::of(&k, &sphere, 2e-5).expect("sphere bound");
+        let sdom = sphere.natural_uv_domain_with_nurb(&k).expect("sphere dom");
+        // Bound holds across interior knots and right up to the poles (order = 1 never divides by |N|).
+        let (lu, lv) = sb
+            .speed_over([sdom.u_min(), sdom.u_max()], [sdom.v_min(), sdom.v_max()])
+            .expect("sphere speed");
+        assert!(lu.is_finite() && lu > 0.0 && lv.is_finite() && lv > 0.0);
+
+        let torus = Surface::from(
+            Torus::new(
+                &k,
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Extent2d::from_bounds(0.0, 0.0, 360.0, 360.0),
+                10.0,
+                3.0,
+                TorusOptions::default(),
+            )
+            .expect("torus"),
+        );
+        assert!(MoveBound::of(&k, &torus, 2e-5).is_some());
+
+        let gen_line = Curve::from(Line::bounded(
+            Point3::new(5.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            &Extent1d::from_min_max(0.0, 4.0),
+            &crate::curve::line::BoundedLineOptions::default(),
+        ));
+        let rev = Surface::from(
+            SurfOfRevolution::new(
+                &k,
+                gen_line.clone(),
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Extent2d::from_bounds(0.0, 0.0, 180.0, 4.0),
+                false,
+            )
+            .expect("revolution"),
+        );
+        assert!(MoveBound::of(&k, &rev, 2e-5).is_some());
+
+        let ext = Surface::from(
+            SurfOfExtrusion::new(
+                &k,
+                gen_line,
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Extent2d::from_bounds(0.0, 0.0, 4.0, 3.0),
+                false,
+            )
+            .expect("extrusion"),
+        );
+        assert!(MoveBound::of(&k, &ext, 2e-5).is_some());
+    }
+
+    /// Near a sphere pole where `|S_u|` varies sharply along the span and an interior control
+    /// point leaves the domain, de Casteljau bisection in `span_bound_within` certifies the
+    /// clamped move within a tight budget that the single-box `span_bound` overestimates, while
+    /// still refusing a budget below the true 3D move.
+    #[test]
+    fn near_pole_sphere_clamp_is_certified_by_span_bisection() {
+        use crate::math::Vec3;
+        use crate::surface::sphere::{Sphere, SphereOptions};
+
+        let k = Kernel::default();
+        let sphere = Surface::from(
+            Sphere::new(
+                &k,
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Extent2d::from_bounds(0.0, -90.0, 360.0, 90.0),
+                5.4,
+                SphereOptions::default(),
+            )
+            .expect("sphere"),
+        );
+        let bound = MoveBound::of(&k, &sphere, 5.5e-6).expect("sphere bound");
+        let dom = Extent2d::from_bounds(0.0, 0.99418644, 0.0001463895, 0.99994048);
+        let old = [
+            Point3::new(0.0, 0.999940475, 0.0),
+            Point3::new(0.000488319, 0.999772662, 0.0),
+            Point3::new(0.000140881, 0.999604898, 0.0),
+            Point3::new(0.000141361, 0.999437184, 0.0),
+        ];
+        let mut new = old;
+        new[1].x = dom.u_max();
+
+        // Single-box bound overestimates the move above budget (5.5e-6).
+        let coarse = bound.span_bound(old, new, &dom).expect("coarse bound");
+        assert!(coarse > 5.5e-6, "expected coarse > 5.5e-6, got {coarse:e}");
+
+        // Bisection certifies the true clamped move well inside budget.
+        let tight = bound
+            .span_bound_within(&k, old, new, &dom, 5.5e-6)
+            .expect("no error")
+            .expect("certified within 5.5e-6");
+        assert!(tight <= 5.5e-6 && tight > 0.0, "tight = {tight:e}");
+
+        // Still refuses a budget smaller than the actual 3D move at t = 0.125.
+        let eval_cubic = |pts: [Point3; 4], t: f64| {
+            let s = 1.0 - t;
+            let b = [s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t];
+            let x = b[0] * pts[0].x + b[1] * pts[1].x + b[2] * pts[2].x + b[3] * pts[3].x;
+            let y = b[0] * pts[0].y + b[1] * pts[1].y + b[2] * pts[2].y + b[3] * pts[3].y;
+            (x, y)
+        };
+        let (ox, oy) = eval_cubic(old, 0.125);
+        let (nx, ny) = eval_cubic(new, 0.125);
+        let p_old = sphere
+            .evaluate_point(
+                &k,
+                crate::geom::vector2d::Point2::new(
+                    ox.clamp(dom.u_min(), dom.u_max()),
+                    oy.clamp(dom.v_min(), dom.v_max()),
+                ),
+            )
+            .expect("eval old");
+        let p_new = sphere
+            .evaluate_point(&k, crate::geom::vector2d::Point2::new(nx, ny))
+            .expect("eval new");
+        let actual = p_old.distance(p_new);
+        assert!(
+            tight >= actual,
+            "certified bound {tight:e} must be >= actual move {actual:e}"
+        );
+        assert!(
+            bound
+                .span_bound_within(&k, old, new, &dom, actual * 0.5)
+                .expect("no error")
+                .is_none(),
+            "must refuse budget below actual move {actual:e}"
+        );
     }
 }

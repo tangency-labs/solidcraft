@@ -123,6 +123,16 @@ impl DisplayOpacity {
         }
     }
 
+    /// Clear here each body percentage `base` had and `changed` no longer has, whether or not the
+    /// body is still there: a copy that forgot a deleted body's percentage, so that a body which
+    /// later takes its name starts opaque, says so this way. [`take_changes`](Self::take_changes)
+    /// leaves such a removal out, as a body that is gone lost its percentage with it.
+    pub fn take_forgotten(&mut self, base: &DisplayOpacity, changed: &DisplayOpacity) {
+        for name in base.bodies.keys().filter(|name| !changed.bodies.contains_key(*name)) {
+            self.set_body(name, OPAQUE);
+        }
+    }
+
     /// Keep only the placements `kept` says are still there.
     pub fn retain_placements(&mut self, kept: impl Fn(&Vec<u64>) -> bool) {
         self.placements.retain(|path, _| kept(path));
@@ -242,6 +252,24 @@ mod tests {
         let mut live = of(&[("Kept", 10), ("Cleared", 70), ("Gone", 60), ("Meanwhile", 90)], &[(&[1], 50), (&[2], 40)]);
         live.take_changes(&base, &copy, |b| b != "Gone", |p| p != [2]);
         assert_eq!(live, of(&[("Kept", 10), ("Gone", 60), ("Meanwhile", 90), ("New", 30)], &[(&[1], 20), (&[2], 40)]));
+    }
+
+    /// A percentage a copy forgot is cleared here even when its body is gone there, and a
+    /// percentage the copy kept or changed is not touched.
+    #[test]
+    fn a_percentage_a_copy_forgot_is_cleared_with_its_gone_body() {
+        let of = |bodies: &[(&str, u8)]| {
+            let mut o = DisplayOpacity::default();
+            bodies.iter().for_each(|(b, p)| o.set_body(b, *p));
+            o
+        };
+        let base = of(&[("Forgotten", 40), ("Kept", 80), ("Changed", 70)]);
+        let copy = of(&[("Kept", 80), ("Changed", 20)]);
+        let mut live = of(&[("Forgotten", 40), ("Kept", 10), ("Changed", 70), ("Meanwhile", 90)]);
+        live.take_changes(&base, &copy, |b| b != "Forgotten", |_| true);
+        assert_eq!(live.body("Forgotten"), 40, "take_changes leaves a gone body's removal out");
+        live.take_forgotten(&base, &copy);
+        assert_eq!(live, of(&[("Kept", 10), ("Changed", 20), ("Meanwhile", 90)]));
     }
 
     /// An entry left by a deleted body does not land on a body renamed to its name.

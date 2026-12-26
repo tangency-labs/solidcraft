@@ -92,7 +92,7 @@ fn refusal(id: &str, params: &Value, dry_run: bool) -> Option<String> {
         if let Some(why) = crate::tools::dry_run_refusal(c, Some(params)) {
             return Some(format!("{why}: a dry run never writes; run the script without dry_run"));
         }
-        if let Some(group) = solidcraft_engine::plugin::command_group(c) {
+        if let Some(group) = solidcraft_engine::plugin::command_group_for(c, params) {
             return Some(format!("`{c}` reaches outside the open design ({group}), which a dry run never does: run the script without dry_run"));
         }
     }
@@ -149,6 +149,8 @@ struct Steps {
     /// One row per command that can change geometry: `{step, line, command, delta?, expectation?}`.
     rows: Vec<Value>,
     reads: usize,
+    /// Whether a non-read command reached execution, even if it failed after mutating session state.
+    attempted_write: bool,
     /// The step that stopped the run, with why.
     failed: Option<Value>,
 }
@@ -200,6 +202,7 @@ fn command(
         }
     };
     if let Some(why) = contract(id, &params, mode.in_process, mode.level) {
+        let why = crate::tools::enrich_command_error(id, &params, why);
         steps.failed = Some(fail_row(json!(why)));
         return Err(command_error(id, why));
     }
@@ -211,6 +214,9 @@ fn command(
         // A step that changes geometry without a delta leaves the last read stale.
         *last = None;
     }
+    // Mark before executing because commands such as `sketch.edit` can mutate session state
+    // (closing an active sketch) before returning an error, and a JS catch clears `steps.failed`.
+    steps.attempted_write |= !is_pure_read(id);
     let reply = match exec(b, id, params.clone()) {
         Ok(r) => r,
         Err(e) => {
@@ -292,7 +298,14 @@ fn expect_now(b: &mut dyn Backend, steps: &mut Steps, expectation: Value, line: 
 }
 
 /// Run the script on a worker thread and answer its calls here, until it ends.
-fn on_worker(b: &mut dyn Backend, ctx: &CallContext, mode: &Mode, source: &str, steps: &mut Steps) -> Result<Outcome, ScriptError> {
+fn on_worker(
+    b: &mut dyn Backend,
+    ctx: &CallContext,
+    mode: &Mode,
+    source: &str,
+    steps: &mut Steps,
+    printed: Arc<Mutex<String>>,
+) -> Result<Outcome, ScriptError> {
     let cancelled = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel::<Request>();
     let mut last: Option<crate::step_delta::Snapshot> = None;
@@ -302,7 +315,7 @@ fn on_worker(b: &mut dyn Backend, ctx: &CallContext, mode: &Mode, source: &str, 
             let host = Arc::new(ChannelHost { tx: Mutex::new(tx) });
             let rt = TsRuntime::new(solidcraft_engine::script_api::profile(TsLimits::agent(), host))
                 .map_err(|e| ScriptError::Internal { message: format!("the script binding: {e}") })?;
-            rt.run(source, &Run::new().stop_when(move || stop.load(Ordering::Relaxed)))
+            rt.run(source, &Run::new().stop_when(move || stop.load(Ordering::Relaxed)).keep_failed_output(printed))
         });
         let worker = match worker {
             Ok(w) => w,
@@ -380,6 +393,13 @@ fn flag(a: &Map<String, Value>, key: &str, default: bool) -> Result<bool, String
     }
 }
 
+/// Whether `id` is explicitly declared read-only (`Effect::Read` and non-undoable), so running it
+/// leaves the design and authoring state unchanged. Unknown commands and `.noundo()` edits such as
+/// `edit.undo`, `edit.redo`, `sketch.edit`, or `sketch.finish` return `false` and keep rollback.
+fn is_pure_read(id: &str) -> bool {
+    solidcraft_engine::find_command(id).is_some_and(|spec| !spec.undoable && spec.effect == solidcraft_engine::plugin::Effect::Read)
+}
+
 /// `run_script {source, dry_run?, rollback?, deltas?, report?, allow_invalid?}`.
 pub(crate) fn run_script(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx: &CallContext) -> Value {
     let Some(source) = a.get("source").and_then(Value::as_str) else {
@@ -411,8 +431,12 @@ pub(crate) fn run_script(b: &mut dyn Backend, a: &Map<String, Value>, opts: Opti
     let before = report.then(|| crate::batch_report::Snapshot::take(b));
     let start = Undo::begin(b);
     let mut steps = Steps::default();
-    let result = on_worker(b, ctx, &mode, source, &mut steps);
-    let mut reply = json!({"ok": result.is_ok(), "steps": steps.rows, "commands": steps.ran.len() - steps.reads, "reads": steps.reads});
+    let printed = Arc::new(Mutex::new(String::new()));
+    let result = on_worker(b, ctx, &mode, source, &mut steps, printed.clone());
+    let commands = steps.ran.len().saturating_sub(steps.reads);
+    let rollback_steps = steps.ran.iter().filter(|id| !is_pure_read(id)).count();
+    let needs_rollback = rollback_steps > 0 || steps.attempted_write;
+    let mut reply = json!({"ok": result.is_ok(), "steps": steps.rows, "commands": commands, "reads": steps.reads});
     match &result {
         Ok(outcome) => {
             reply["value"] = outcome.value.clone();
@@ -422,6 +446,12 @@ pub(crate) fn run_script(b: &mut dyn Backend, a: &Map<String, Value>, opts: Opti
             }
         }
         Err(e) => {
+            // What the script had printed stays in the reply: a run stopped by its wall time or by a
+            // failing step would else lose what its checks had already found.
+            let printed = printed.lock().map(|p| p.trim_end().to_owned()).unwrap_or_default();
+            if !printed.is_empty() {
+                reply["output"] = json!(printed);
+            }
             reply["error"] = error_json(e, source, steps.failed.as_ref());
             if let Some(f) = &steps.failed {
                 reply["failed_step"] = f.clone();
@@ -433,16 +463,20 @@ pub(crate) fn run_script(b: &mut dyn Backend, a: &Map<String, Value>, opts: Opti
         crate::batch_report::attach(b, before.as_ref(), &mut reply);
     }
     let go_back = dry_run || (result.is_err() && rollback);
-    if go_back {
-        let (went_back, undone) = start.rollback(b, steps.ran.len());
+    if go_back && needs_rollback {
+        let (went_back, undone) = if rollback_steps == 0 && matches!(start, Undo::None) { (false, 0) } else { start.rollback(b, rollback_steps) };
         reply["rolled_back"] = json!(went_back);
         reply["undone"] = json!(undone);
     } else {
         start.finish(b);
+        if go_back {
+            reply["rolled_back"] = json!(false);
+            reply["undone"] = json!(0);
+        }
     }
     if dry_run {
         reply["dry_run"] = json!(true);
-    } else if result.is_err() && !rollback && !steps.ran.is_empty() {
+    } else if result.is_err() && !rollback && needs_rollback {
         reply["note"] = json!("rollback: false, so the steps that ran stay in the design");
     }
     text_result(&reply, result.is_err(), opts)

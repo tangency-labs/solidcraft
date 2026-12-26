@@ -1,9 +1,11 @@
 //! Wavefront OBJ import: polygon meshes (`v`, `f` with any of `v`, `v/vt`, `v//vn`, `v/vt/vn`,
 //! negative indices counting back), one mesh body per object (`o`, else group `g`). Polygons
-//! are split into fans, and the diagonals a split adds inside a face are recorded so the
-//! viewport keeps them out of the drawn edges. Authored corner normals and smoothing groups
-//! are retained. Texture coordinates and materials are not consumed. The file is
-//! untrusted: counts are capped and bad lines become warnings.
+//! are split into fans, or for a concave one into triangles inside its outline, and the
+//! diagonals a split adds inside a face are recorded so the viewport keeps them out of the drawn
+//! edges. Authored corner normals and smoothing groups are retained. A body whose faces all have
+//! one colour takes it from the material library the file names (`mtllib`, `usemtl`); textures and
+//! texture coordinates are not consumed. The file is untrusted: counts are capped and bad lines
+//! become warnings.
 
 use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
@@ -19,6 +21,33 @@ struct Face {
     smoothing: u32,
 }
 
+/// Whether a line is a data line (a vertex, normal, texture coordinate or element) that ends in a
+/// backslash, which the format reads as continuing on the next line. A name line is not one:
+/// a name may end in a backslash.
+fn continues(line: &str) -> bool {
+    // A backslash inside a comment continues nothing: the comment ends the line.
+    let line = line.split('#').next().unwrap_or("").trim_end();
+    line.ends_with('\\') && matches!(line.split_whitespace().next(), Some("v" | "vn" | "vt" | "vp" | "f" | "l" | "p"))
+}
+
+/// `first`, a line for which [`continues`] is true, joined with the lines after it that its
+/// backslashes continue, one space where each backslash was.
+fn join_continued<'a>(first: &str, rest: &mut impl Iterator<Item = &'a str>) -> String {
+    let mut joined = first.split('#').next().unwrap_or("").trim_end().trim_end_matches('\\').to_string();
+    for next in rest.by_ref() {
+        joined.push(' ');
+        let next = next.split('#').next().unwrap_or("").trim_end();
+        match next.strip_suffix('\\') {
+            Some(more) => joined.push_str(more),
+            None => {
+                joined.push_str(next);
+                break;
+            }
+        }
+    }
+    joined
+}
+
 fn index(token: &str, len: usize) -> Option<u32> {
     let value: i64 = token.parse().ok()?;
     let len = i64::try_from(len).ok()?;
@@ -26,6 +55,7 @@ fn index(token: &str, len: usize) -> Option<u32> {
     (0..len).contains(&value).then(|| u32::try_from(value).ok()).flatten()
 }
 
+use crate::polygon::beyond_a_fan;
 use crate::threemf::MeshObject;
 use crate::{IoError, Result};
 
@@ -33,8 +63,144 @@ use crate::{IoError, Result};
 const MAX_VERTICES: usize = 20_000_000;
 const MAX_TRIANGLES: usize = 20_000_000;
 
-/// Meshes of an OBJ file and what could not be read.
-pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Vec<String>)> {
+/// Most material libraries read for one file.
+const MAX_LIBRARIES: usize = 16;
+
+/// The materials the faces of each object use: `None` for faces before any `usemtl`.
+#[derive(Default)]
+struct Materials {
+    names: Vec<String>,
+    index: std::collections::HashMap<String, usize>,
+    current: Option<usize>,
+    /// What the `mtllib` lines name, each library once, and whether they name more than we read.
+    libraries: Vec<String>,
+    more_libraries: bool,
+    of_object: Vec<std::collections::BTreeSet<Option<usize>>>,
+}
+
+impl Materials {
+    /// `usemtl name`: the faces after it have that material.
+    fn select(&mut self, name: &str) {
+        self.current = (!name.is_empty()).then(|| {
+            *self.index.entry(name.to_string()).or_insert_with(|| {
+                self.names.push(name.to_string());
+                self.names.len() - 1
+            })
+        });
+    }
+
+    /// A face of the object at `place` has the current material.
+    fn use_on(&mut self, place: usize) {
+        if self.of_object.len() <= place {
+            self.of_object.resize_with(place + 1, Default::default);
+        }
+        if let Some(used) = self.of_object.get_mut(place) {
+            used.insert(self.current);
+        }
+    }
+
+    /// `mtllib names`: one library or several. A name may hold spaces, so it runs to its `.mtl`.
+    fn look_in(&mut self, names: &str) {
+        let lower = names.to_ascii_lowercase();
+        let ends = lower.match_indices(".mtl").map(|(at, ending)| at + ending.len());
+        let ends = ends.filter(|&end| lower.get(end..).is_some_and(|after| after.chars().next().is_none_or(char::is_whitespace)));
+        let mut start = 0;
+        for end in ends.chain([names.len()]) {
+            let name = names.get(start..end).unwrap_or("").trim();
+            start = end;
+            if name.is_empty() || self.libraries.iter().any(|l| l == name) {
+                continue;
+            }
+            if self.libraries.len() < MAX_LIBRARIES {
+                self.libraries.push(name.to_string());
+            } else {
+                self.more_libraries = true;
+            }
+        }
+    }
+
+    /// Give each of `objects` (its place among the file's objects, and the mesh) the colour all its
+    /// faces have. `load` reads a library beside the file.
+    fn color(self, objects: &mut [(usize, MeshObject)], load: crate::Loader<'_>, warnings: &mut Vec<String>) {
+        if self.names.is_empty() || self.libraries.is_empty() {
+            return;
+        }
+        let mut colors = std::collections::HashMap::new();
+        for name in &self.libraries {
+            match beside(name).and_then(&mut *load) {
+                Ok(bytes) => library_colors(&bytes, &mut colors),
+                Err(e) => warnings.push(format!("the material library `{name}` could not be read, so bodies keep the default colour: {e}")),
+            }
+        }
+        if self.more_libraries {
+            warnings.push(format!(
+                "only the first {MAX_LIBRARIES} material libraries were read, so bodies with materials of the others keep the default colour"
+            ));
+        }
+        let mut several = 0usize;
+        for (place, object) in objects {
+            let mut found = self
+                .of_object
+                .get(*place)
+                .into_iter()
+                .flatten()
+                .map(|m| m.and_then(|m| self.names.get(m)).and_then(|name| colors.get(name)).copied());
+            let first = found.next().flatten();
+            if found.all(|color| color == first) {
+                object.color = first;
+            } else {
+                several += 1;
+            }
+        }
+        if several > 0 {
+            warnings.push(format!("{several} body(ies) have faces of more than one colour and keep the default colour"));
+        }
+    }
+}
+
+/// The name after `keyword` on a line, without a comment. A `#` with a space on both sides starts
+/// one; any other is part of the name, as in `Material #25`.
+fn named<'a>(line: &'a str, keyword: &str) -> &'a str {
+    let rest = line.trim().strip_prefix(keyword).unwrap_or("");
+    rest.split(" # ").next().unwrap_or("").trim()
+}
+
+/// The library `name` as a file in the OBJ's own folder, wherever the program that wrote it kept it.
+fn beside(name: &str) -> std::result::Result<&str, String> {
+    let file = name.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    if file.is_empty() || file == "." || file == ".." || file.contains(':') {
+        return Err("it is not the name of a file".into());
+    }
+    Ok(file)
+}
+
+/// The diffuse colour (`Kd`) of each material (`newmtl`) of a library, into `colors`.
+fn library_colors(bytes: &[u8], colors: &mut std::collections::HashMap<String, [f32; 3]>) {
+    let text = String::from_utf8_lossy(crate::without_byte_order_mark(bytes));
+    let mut material = None;
+    for line in text.lines().map(str::trim) {
+        match line.split_once(char::is_whitespace) {
+            Some(("newmtl", _)) => material = Some(named(line, "newmtl").to_string()),
+            Some(("Kd", values)) => {
+                let kd: Vec<f32> = values.split_whitespace().map_while(|v| v.parse().ok()).filter(|v: &f32| v.is_finite()).collect();
+                // One number stands for all three; `Kd spectral` and `Kd xyz` give no numbers here.
+                let kd = match kd[..] {
+                    [r, g, b, ..] => [r, g, b],
+                    [grey] => [grey; 3],
+                    _ => continue,
+                };
+                if let Some(name) = &material {
+                    colors.insert(name.clone(), kd.map(|v| v.clamp(0.0, 1.0)));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Meshes of an OBJ file and what could not be read. `load` reads the material libraries it names,
+/// by their file names.
+pub fn read_obj(bytes: &[u8], default_name: &str, load: crate::Loader<'_>) -> Result<(Vec<MeshObject>, Vec<String>)> {
     let text = String::from_utf8_lossy(bytes);
     let mut verts: Vec<Vec3> = Vec::new();
     // Objects: name, polygons as vertex indices into `verts`, and the fan diagonals
@@ -42,11 +208,24 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
     let mut objects: Vec<(String, Vec<Face>, Vec<[u32; 2]>)> = vec![(default_name.to_string(), Vec::new(), Vec::new())];
     let mut warnings: Vec<String> = Vec::new();
     let mut bad_lines = 0usize;
+    // Elements that are not faces: polylines, points, and free-form curves and surfaces.
+    let (mut polylines, mut points, mut free_form) = (0usize, 0usize, 0usize);
     let mut triangles = 0usize;
+    // Face lines read, usable or not.
+    let mut face_lines = 0usize;
     let mut named_by_o = false;
+    let mut materials = Materials::default();
     let mut normals = Vec::<Vec3>::new();
     let mut smoothing = 0u32;
-    for raw in text.lines() {
+    let mut lines = crate::text_lines(&text);
+    while let Some(first) = lines.next() {
+        let joined;
+        let raw = if continues(first) {
+            joined = join_continued(first, &mut lines);
+            joined.as_str()
+        } else {
+            first
+        };
         let line = raw.split('#').next().unwrap_or("").trim();
         let mut it = line.split_whitespace();
         match it.next() {
@@ -110,6 +289,7 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
                 }
             }
             Some("f") => {
+                face_lines += 1;
                 let corners: Option<Vec<Corner>> = it
                     .map(|tok| {
                         let mut fields = tok.split('/');
@@ -126,12 +306,18 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
                         if triangles > MAX_TRIANGLES {
                             return Err(IoError::Invalid(format!("OBJ with more than {MAX_TRIANGLES} triangles")));
                         }
+                        materials.use_on(objects.len() - 1);
                         if let Some((_, tris, diags)) = objects.last_mut() {
-                            for k in 1..p.len() - 1 {
-                                tris.push(Face { corners: [p[0], p[k], p[k + 1]], smoothing });
-                            }
-                            // The fan's diagonals: the sides it adds inside the polygon, from
-                            // its first corner to each corner the first triangle does not use.
+                            let split = if p.len() > 3 {
+                                let corners: Vec<Vec3> = p.iter().filter_map(|c| verts.get(c.vertex as usize).copied()).collect();
+                                beyond_a_fan(&corners)
+                            } else {
+                                None
+                            };
+                            // Each triangle as places in `p`: the split's, else the fan's.
+                            let places: Vec<[usize; 3]> = split.unwrap_or_else(|| (1..p.len() - 1).map(|k| [0, k, k + 1]).collect());
+                            tris.extend(places.iter().map(|t| Face { corners: t.map(|i| p[i]), smoothing }));
+                            // The split's diagonals: the sides it adds inside the polygon.
                             // A triangle face adds none. A pair that is a side of the polygon's
                             // own perimeter is the outline, not a split's side (a face listing
                             // its first corner again, as `f 1 2 3 1` does), so it is left out:
@@ -145,10 +331,12 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
                                     }
                                 }
                             }
-                            for k in 2..p.len() - 1 {
-                                let (a, b) = (p[0].vertex, p[k].vertex);
-                                if a != b && !side.contains(&(a.min(b), a.max(b))) {
-                                    diags.push([a.min(b), a.max(b)]);
+                            // Two triangles share each diagonal: it is listed once.
+                            for &[i, j, k] in places.iter().filter(|_| p.len() > 3) {
+                                for (a, b) in [(p[i].vertex, p[j].vertex), (p[j].vertex, p[k].vertex), (p[k].vertex, p[i].vertex)] {
+                                    if a != b && side.insert((a.min(b), a.max(b))) {
+                                        diags.push([a.min(b), a.max(b)]);
+                                    }
                                 }
                             }
                         }
@@ -159,14 +347,32 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
                     return Err(IoError::Invalid(format!("OBJ with more than {MAX_TRIANGLES} triangles")));
                 }
             }
+            // The name is the rest of the line as written, as an object's is.
+            Some(keyword @ ("mtllib" | "usemtl")) => {
+                let name = named(raw, keyword);
+                if keyword == "usemtl" {
+                    materials.select(name);
+                } else {
+                    materials.look_in(name);
+                }
+            }
+            Some("l") => polylines += 1,
+            Some("p") => points += 1,
+            Some("curv" | "curv2" | "surf") => free_form += 1,
             _ => {}
         }
     }
     if bad_lines > 0 {
         warnings.push(format!("{bad_lines} vertex or face line(s) could not be read and were left out"));
     }
+    // Only faces make a solid: say what else the file held that was left out.
+    for (count, what) in [(polylines, "line (l)"), (points, "point (p)"), (free_form, "free-form curve or surface (curv, curv2, surf)")] {
+        if count > 0 {
+            warnings.push(format!("{count} {what} element(s) are not faces and were left out"));
+        }
+    }
     let mut out = Vec::new();
-    for (name, tris, diags) in objects {
+    for (place, (name, tris, diags)) in objects.into_iter().enumerate() {
         if tris.is_empty() {
             continue;
         }
@@ -202,18 +408,133 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
                 }
             }
         }
-        out.push(MeshObject { name, positions: mesh.positions, triangles: mesh.triangles, corner_normals, fan_diagonals, ..Default::default() });
+        let object = MeshObject { name, positions: mesh.positions, triangles: mesh.triangles, corner_normals, fan_diagonals, ..Default::default() };
+        out.push((place, object));
     }
     if out.is_empty() {
-        return Err(IoError::Invalid("OBJ has no faces".into()));
+        // Faces that were all left out are not a file without faces: say what was wrong with them.
+        return Err(IoError::Invalid(if face_lines > 0 && bad_lines > 0 {
+            format!(
+                "OBJ has no usable faces: {bad_lines} vertex, normal or face line(s) could not be read (a coordinate is not a finite number, a normal does not have three numbers, or a face has fewer than three corners or names a vertex the file does not have)"
+            )
+        } else {
+            "OBJ has no faces".into()
+        }));
     }
-    Ok((out, warnings))
+    materials.color(&mut out, load, &mut warnings);
+    Ok((out.into_iter().map(|(_, object)| object).collect(), warnings))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use cad_geom::det::DetMath;
+
+    /// [`super::read_obj`] of a file on its own: it can read no material library.
+    fn read_obj(bytes: &[u8], name: &str) -> Result<(Vec<MeshObject>, Vec<String>)> {
+        super::read_obj(bytes, name, &mut |_| Err("no files here".into()))
+    }
+
+    /// Bodies written with their colours by this crate's own writer, and a file as other programs
+    /// write one, come back in the colours of the material library beside it.
+    #[test]
+    fn bodies_take_the_colours_of_the_material_library() {
+        let mesh = solidcraft_geom::Mesh { positions: vec![Vec3::ZERO, Vec3::X, Vec3::Y], triangles: vec![[0, 1, 2]], ..Default::default() };
+        let body = |name, color| crate::ObjBody { name, mesh: &mesh, color: Some(color) };
+        let written = crate::obj_files(&[body("Red one", [1.0, 0.0, 0.0]), body("Teal", [0.0, 0.5, 0.25])], "two parts.mtl");
+        let mut asked = Vec::new();
+        let (objs, warnings) = super::read_obj(written.obj.as_bytes(), "x", &mut |name| {
+            asked.push(name.to_string());
+            Ok(written.mtl.clone().into_bytes())
+        })
+        .unwrap();
+        assert_eq!(asked, ["two parts.mtl"]);
+        assert_eq!(objs.iter().map(|o| o.color).collect::<Vec<_>>(), [Some([1.0, 0.0, 0.0]), Some([0.0, 0.5, 0.25])]);
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        // Two libraries on one line, one kept elsewhere when the file was written; grey as one
+        // number; a colour past 1; two materials of one colour; and two of different colours.
+        let faces = "v 0 0 0\nv 1 0 0\nv 0 1 0\n";
+        let src = format!(
+            "mtllib C:\\work\\a.mtl b.mtl\n{faces}o Grey\nusemtl grey\nf 1 2 3\no Same\nusemtl hot\nf 1 2 3\nusemtl hot too\nf 1 2 3\no Two\nf 1 2 3\nusemtl grey\nf 1 2 3\no Unknown\nusemtl gone\nf 1 2 3\n"
+        );
+        let mut library = |name: &str| match name {
+            "a.mtl" => Ok("\u{feff}newmtl grey\nKd 0.5\n".as_bytes().to_vec()),
+            "b.mtl" => Ok(b"newmtl hot\n\tKa 0 0 0\n\tKd 2 0.25 0\nnewmtl hot too\nKd 1 0.25 0\nnewmtl odd\nKd spectral f.rfl\n".to_vec()),
+            other => Err(format!("no {other}")),
+        };
+        let (objs, warnings) = super::read_obj(src.as_bytes(), "x", &mut library).unwrap();
+        assert_eq!(objs.iter().map(|o| o.color).collect::<Vec<_>>(), [Some([0.5; 3]), Some([1.0, 0.25, 0.0]), None, None]);
+        assert_eq!(warnings, ["1 body(ies) have faces of more than one colour and keep the default colour"]);
+    }
+
+    /// The ways an OBJ names its libraries and materials: a library that is missing does not hide the
+    /// next one, a comment is no part of a name, and a `#` in a name is.
+    #[test]
+    fn material_and_library_names_are_read_as_programs_write_them() {
+        let colors = |libraries: &str, materials: &[&str]| {
+            let used: String = materials.iter().map(|m| format!("usemtl {m}\nf 1 2 3\n")).collect();
+            let src = format!("{libraries}\nv 0 0 0\nv 1 0 0\nv 0 1 0\n{used}");
+            let mut asked = Vec::new();
+            let (objs, warnings) = super::read_obj(src.as_bytes(), "x", &mut |name| {
+                asked.push(name.to_string());
+                match name {
+                    "a.mtl" => {
+                        Ok(b"newmtl red # as on the drawing\nKd 1 0 0\nnewmtl Material #25\nKd 0 1 0\nnewmtl Material #26\nKd 0 0 1\n".to_vec())
+                    }
+                    "b one.MTL" => Ok(b"newmtl blue\nKd 0 0 1\n".to_vec()),
+                    _ => Err("no such file".into()),
+                }
+            })
+            .unwrap();
+            (objs[0].color, asked, warnings.len())
+        };
+        let (red, green, blue) = (Some([1.0, 0.0, 0.0]), Some([0.0, 1.0, 0.0]), Some([0.0, 0.0, 1.0]));
+        assert_eq!(colors("mtllib a.mtl # colours", &["red # note"]), (red, vec!["a.mtl".into()], 0));
+        assert_eq!(colors("mtllib a.mtl", &["Material #25"]).0, green);
+        assert_eq!(colors("mtllib a.mtl", &["Material #26"]).0, blue);
+        assert_eq!(colors("mtllib gone.mtl a.mtl", &["red"]), (red, vec!["gone.mtl".into(), "a.mtl".into()], 1));
+        assert_eq!(colors("mtllib a.mtl sub/b one.MTL", &["blue"]), (blue, vec!["a.mtl".into(), "b one.MTL".into()], 0));
+        assert_eq!(colors("mtllib a.mtl sub/b one.MTL", &["red"]).0, red);
+        // Every name on a line counts to the most that are read, and the rest are not passed over in silence.
+        let many: String = (0..20).map(|k| format!(" {k}.mtl")).collect();
+        let (color, asked, warnings) = colors(&format!("mtllib{many}"), &["red"]);
+        assert_eq!((color, asked.len(), warnings), (None, MAX_LIBRARIES, MAX_LIBRARIES + 1));
+        // One colour among many materials is still another colour.
+        let used: Vec<String> = (0..100).map(|k| format!("gone {k}")).chain(["red".into()]).collect();
+        let used: Vec<&str> = used.iter().map(String::as_str).collect();
+        assert_eq!(colors("mtllib a.mtl", &used), (None, vec!["a.mtl".into()], 1));
+    }
+
+    /// A library that is not there is named in a warning and the bodies still come in; one no face
+    /// uses is not read; and a name never leaves the file's folder.
+    #[test]
+    fn a_missing_material_library_is_a_warning() {
+        let src = "mtllib gone.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl red\nf 1 2 3\n";
+        let (objs, warnings) = read_obj(src.as_bytes(), "x").unwrap();
+        assert_eq!((objs.len(), objs[0].color), (1, None));
+        assert_eq!(warnings, ["the material library `gone.mtl` could not be read, so bodies keep the default colour: no files here"]);
+        let (_, warnings) = read_obj(src.replace("usemtl red\n", "").as_bytes(), "x").unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        for (name, file) in [("../../a.mtl", Some("a.mtl")), ("/etc/a.mtl", Some("a.mtl")), ("..", None), ("C:a.mtl", None), ("a/", None)] {
+            assert_eq!(beside(name).ok(), file, "{name}");
+        }
+    }
+
+    #[test]
+    fn lines_points_and_free_form_elements_are_counted_as_left_out() {
+        let src = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\nl 1 2\nl 2 3\np 1\ncurv 0 1 1 2 3\nsurf 0 1 0 1 1 2 3\n";
+        let (objs, warnings) = read_obj(src.as_bytes(), "x").unwrap();
+        assert_eq!(objs.len(), 1);
+        assert_eq!(
+            warnings,
+            [
+                "2 line (l) element(s) are not faces and were left out",
+                "1 point (p) element(s) are not faces and were left out",
+                "2 free-form curve or surface (curv, curv2, surf) element(s) are not faces and were left out"
+            ]
+        );
+    }
 
     #[test]
     fn authored_corner_normals_and_smoothing_groups_survive_import() {
@@ -345,6 +666,102 @@ mod tests {
         }
     }
 
+    /// An L-shaped plate whose top and bottom are one six-sided face each, as a modeller writes
+    /// them, starting at any corner: 3 x 1 of volume in a closed body, not a notch filled in.
+    #[test]
+    fn a_concave_face_keeps_its_notch() {
+        let ell = [(0, 0), (2, 0), (2, 1), (1, 1), (1, 2), (0, 2)];
+        for start in 0..6 {
+            let mut src = String::new();
+            for z in [0, 1] {
+                for (x, y) in ell {
+                    src += &format!("v {x} {y} {z}\n");
+                }
+            }
+            let round = |k: usize| (start + k) % 6;
+            let face =
+                |corners: &mut dyn Iterator<Item = usize>| format!("f {}\n", corners.map(|c| (c + 1).to_string()).collect::<Vec<_>>().join(" "));
+            src += &face(&mut (0..6).rev().map(round));
+            src += &face(&mut (0..6).map(|k| round(k) + 6));
+            for k in 0..6 {
+                let next = (k + 1) % 6;
+                src += &face(&mut [k, next, next + 6, k + 6].into_iter());
+            }
+            let (objs, warnings) = read_obj(src.as_bytes(), "plate").unwrap();
+            assert!(warnings.is_empty(), "{warnings:?}");
+            let plate = &objs[0];
+            assert_eq!(plate.triangles.len(), 2 * 4 + 6 * 2);
+            let area: f64 = plate
+                .triangles
+                .iter()
+                .map(|t| {
+                    let [a, b, c] = t.map(|i| plate.positions[i as usize]);
+                    0.5 * (b - a).cross(c - a).len()
+                })
+                .sum();
+            assert!((area - (2.0 * 3.0 + 8.0)).abs() < 1e-12, "corner {start}: area {area}");
+            // Three diagonals inside each L, one in each side.
+            assert_eq!(plate.fan_diagonals.len(), 2 * 3 + 6);
+            let volume: f64 = plate
+                .triangles
+                .iter()
+                .map(|t| {
+                    let [a, b, c] = t.map(|i| plate.positions[i as usize]);
+                    a.dot(b.cross(c)) / 6.0
+                })
+                .sum();
+            assert!((volume - 3.0).abs() < 1e-12, "corner {start}: volume {volume}");
+        }
+    }
+
+    /// A file whose faces are all unreadable is not a file with no faces: the error says how many
+    /// lines could not be read and why they can fail. A file with no face lines keeps its message.
+    #[test]
+    fn a_file_whose_faces_are_all_unreadable_says_so() {
+        for src in [
+            "v nan 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n",
+            "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 4\n",
+            "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\n",
+            "v 0 0 0\nv 1 0 0\nf 1 2\n",
+        ] {
+            let error = read_obj(src.as_bytes(), "x").unwrap_err().to_string();
+            assert!(error.starts_with("OBJ has no usable faces: ") && error.contains("could not be read"), "{src:?}: {error}");
+        }
+        let error = read_obj(b"v nan 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n", "x").unwrap_err().to_string();
+        assert!(error.contains(": 2 vertex, normal or face line(s)"), "{error}");
+        // A normal with too few numbers is counted too, and named in the reasons.
+        let error = read_obj(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nvn 0 0\nf 1 2 4\n", "x").unwrap_err().to_string();
+        assert!(error.contains(": 2 vertex, normal or face line(s)") && error.contains("a normal does not have three numbers"), "{error}");
+        for src in ["", "v 0 0 0\nv 1 0 0\n", "v 0 0 0\nl 1 1\n", "v nan 0 0\n"] {
+            assert_eq!(read_obj(src.as_bytes(), "x").unwrap_err().to_string(), "OBJ has no faces", "{src:?}");
+        }
+    }
+
+    /// A data line that ends in a backslash goes on in the next line, as the format says, so a long
+    /// face may be written over several lines. A name that ends in a backslash is only a name.
+    #[test]
+    fn a_data_line_ending_in_a_backslash_goes_on_in_the_next() {
+        let (objs, warnings) = read_obj(b"v 0 0 0\nv 1 0 \\\n0\nv 0 1 0\nv 1 1 0\nf 1 2 \\\n  3 \\\n4\n", "x").unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(objs.len(), 1);
+        assert_eq!(objs[0].positions.len(), 4);
+        assert_eq!(objs[0].triangles.len(), 2, "the quad over three lines is two triangles");
+        assert_eq!(objs[0].positions[1], Vec3::new(1.0, 0.0, 0.0), "a vertex over two lines keeps its z");
+        let (objs, warnings) = read_obj(b"o C:\\parts\\\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n", "x").unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!((objs[0].name.as_str(), objs[0].triangles.len()), ("C:\\parts\\", 1));
+        // A continued last line is the whole file, with nothing after it to join.
+        let (objs, _) = read_obj(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3 \\", "x").unwrap();
+        assert_eq!(objs[0].triangles.len(), 1);
+        // A backslash inside a comment ends nothing: the next line is still its own record.
+        let (objs, warnings) = read_obj(b"v 0 0 0\nv 1 0 0\nv 0 1 0 # note \\\nf 1 2 3\n", "x").unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(objs[0].triangles.len(), 1, "a comment's backslash does not swallow the face");
+        // A comment after a real continuation is dropped, and the next line still joins.
+        let (objs, _) = read_obj(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 \\\n3 # done\n", "x").unwrap();
+        assert_eq!(objs[0].triangles.len(), 1);
+    }
+
     #[test]
     fn hostile_obj_never_panics() {
         for src in [
@@ -361,5 +778,16 @@ mod tests {
             assert!(r.is_ok(), "{src:?}");
         }
         assert!(read_obj(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\nf 1 2 x", "x").unwrap().1.len() == 1);
+    }
+
+    #[test]
+    fn carriage_return_line_ends_read_like_line_feeds() {
+        let lf = "o Tri # note\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 \\\n2 3\n";
+        for text in [lf.to_string(), lf.replace('\n', "\r\n"), lf.replace('\n', "\r")] {
+            let (objects, warnings) = read_obj(text.as_bytes(), "x").unwrap_or_else(|e| panic!("{text:?}: {e}"));
+            assert!(warnings.is_empty(), "{text:?}: {warnings:?}");
+            assert_eq!(objects.len(), 1, "{text:?}");
+            assert_eq!((objects[0].positions.len(), objects[0].triangles.len()), (3, 1), "{text:?}");
+        }
     }
 }

@@ -157,6 +157,10 @@ fn a_preview_cancelled_while_the_read_is_held_leaves_no_failure_in_the_shared_ca
     let _ = std::fs::remove_file(path);
 }
 
+/// The file-size limits are process-wide: tests that read or change them take turns.
+#[cfg(any(not(target_arch = "wasm32"), feature = "solidcore"))]
+pub(crate) static FILE_LIMITS_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(feature = "solidcore")]
 /// The largest files read (#4086). Over the default limits a STEP file, a design file and a glTF
 /// file (#17446) are refused before anything is read, saying how to raise the limit; with the
@@ -174,6 +178,7 @@ fn raised_file_limits_let_larger_step_and_design_files_be_read() {
             let _ = limits::set_preferred(FileLimits::DEFAULT);
         }
     }
+    let _turn = FILE_LIMITS_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let _defaults = Defaults;
     let dir = std::env::temp_dir().join(format!("solidcraft-4086-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -297,4 +302,30 @@ fn a_step_file_too_large_for_the_memory_opens_with_a_warning() {
         "{reply}"
     );
     let _ = std::fs::remove_file(path);
+}
+
+/// #36728: `long-plain-edge-open-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI after
+/// `file.insert_step` of the block of
+/// `a_spline_top_split_by_a_plain_edge_that_needs_its_5000_points_imports_closed` (kernel-solidcore's
+/// STEP tests): 100 x 50 mm under the top z = 10 + 0.003 x², which one edge of 5,000 control points
+/// splits. 0.69.0 left out the two faces on that edge and saved the other five as an open sheet. The
+/// part is linked to its file, so the design now shows the solid and says it came out differently:
+/// 7 faces in the kernel, 6 as measured (the split top is one smooth face), and
+/// 50 x (10 x 100 + 0.003 x 100³ / 3) = 100,000 mm³.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_part_with_a_long_plain_edge_saved_open_by_0_69_0_opens_as_the_solid() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/long-plain-edge-open-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    super::run(&mut s, "doc.open", json!({"path": path}));
+    let saved = super::run(&mut s, "inspect.measure", json!({}));
+    assert_eq!((&saved["body_count"], &saved["bodies"][0]["faces"]), (&json!(1), &json!(5)), "shown as 0.69.0 saved it at first: {saved}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("split top came out differently") && said.contains("shown as rebuilt"), "{said}");
+    let now = super::run(&mut s, "inspect.measure", json!({}));
+    let body = &now["bodies"][0];
+    assert_eq!((&now["body_count"], &body["closed"], &body["faces"]), (&json!(1), &json!(true), &json!(6)), "{now}");
+    assert_eq!(&body["kernel"]["faces"], &json!(7), "{now}");
+    let volume = body["volume_mm3"].as_f64().unwrap();
+    assert!((volume - 100_000.0).abs() < 1e-9 * 100_000.0, "volume {volume}");
 }

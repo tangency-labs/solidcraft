@@ -1,12 +1,14 @@
 //! Configurations: the design's configuration table (rows of parameter values and feature
 //! suppressions) and switching between its rows.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Weak};
 
 use serde_json::{Value, json};
-use solidcraft_doc::DEFAULT_MATERIAL;
 use solidcraft_doc::config::{Column, MAX_COLUMNS, RowKey, RuleEffect, RuleTrace};
 use solidcraft_doc::ids::ObjectId;
+use solidcraft_doc::{DEFAULT_MATERIAL, Document};
 
 use super::CommandSpec;
 use crate::params::{bad, bool_, str_, string_list};
@@ -37,7 +39,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CONFIGURE_CONTRACT)
         .output(output_schema_for::<ConfigTableReply>)
         .params(
-        "params?: [parameter names]; features?: [feature names or ids]; joints?: [joint ids or names]; materials?: [body names]; appearances?: [body names]; folders?: [folder ids or names] (columns to add; with no rows yet, a \"Default\" row takes the current values)",
+        "params?: [parameter names]; features?: [feature names or ids]; joints?: [joint ids or names]; occurrences?: [placement ids]; materials?: [body names]; appearances?: [body names]; folders?: [folder ids or names]; welds?: [weld ids] (columns to add; with no rows yet, a \"Default\" row takes the current values)",
     ),
     CommandSpec::new("config.table", "Display Configuration Table", crate::checked!("config.table", show_table))
         .at("SOLID", "CONFIGURE")
@@ -45,12 +47,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&TABLE_READ_CONTRACT)
         .output(output_schema_for::<ConfigTableOutput>)
-        .params("reply?: full (default, the whole table) or short (column keys, row ids and names, row_count and active row)"),
+        .params("reply?: full (default, the whole table) or short (column keys, row ids and names, row_count and active row); in the full table a row not built since the design or its cells last changed has unchecked: true"),
     CommandSpec::new("config.column", "Configuration Column", crate::checked!("config.column", column))
         .icon("configuration_table")
         .contract(&COLUMN_CONTRACT)
         .output(output_schema_for::<ConfigTableReply>)
-        .params("param? | feature? | joint? | material? | appearance? | folder? (target name or id); delete?: bool"),
+        .params("param? | feature? | joint? | occurrence? (id) | material? | appearance? | folder? (target name or id) | weld? (weld id); delete?: bool"),
     CommandSpec::new("config.row", "Configuration Row", crate::checked!("config.row", row))
         .icon("configuration_table")
         .contract(&ROW_EDIT_CONTRACT)
@@ -116,7 +118,8 @@ fn folder_id(s: &Session, value: &Value, cmd: &str) -> Result<ObjectId> {
 }
 
 fn column_of(s: &Session, p: &Value, cmd: &str) -> Result<Column> {
-    const TARGETS: &[&str] = &["param", "feature", "joint", "material", "appearance", "component_appearance", "face_appearance", "folder"];
+    const TARGETS: &[&str] =
+        &["param", "feature", "joint", "occurrence", "material", "appearance", "component_appearance", "face_appearance", "folder", "weld"];
     if TARGETS.iter().filter(|k| p.get(**k).is_some()).count() != 1 {
         let named = TARGETS.iter().map(|k| format!("`{k}`")).collect::<Vec<_>>();
         let mut message = format!("give exactly one configuration target: {} or {}", named[..named.len() - 1].join(", "), named[named.len() - 1]);
@@ -199,6 +202,13 @@ fn column_of(s: &Session, p: &Value, cmd: &str) -> Result<Column> {
             return Ok(if appearance { Column::Appearance(body) } else { Column::Material(body) });
         }
     }
+    if let Some(value) = p.get("occurrence") {
+        let id = value.as_u64().ok_or_else(|| bad(cmd, "`occurrence` must be a placement id"))?;
+        if bool_(p, "delete") != Some(true) && !s.doc.occurrences.iter().any(|o| o.id == id) {
+            return Err(bad(cmd, format!("no occurrence {id}")));
+        }
+        return Ok(Column::SuppressOccurrence(id));
+    }
     if let Some(value) = p.get("joint") {
         let key = value
             .as_str()
@@ -233,6 +243,13 @@ fn column_of(s: &Session, p: &Value, cmd: &str) -> Result<Column> {
     }
     if let Some(id) = p.get("feature").and_then(Value::as_u64) {
         return s.doc.feature(id).map(|_| Column::Suppress(id)).ok_or_else(|| bad(cmd, format!("no feature {id}")));
+    }
+    if let Some(value) = p.get("weld") {
+        let id = value.as_u64().ok_or_else(|| bad(cmd, "`weld` must be a weld's id, as weld.create returned it"))?;
+        if !s.doc.welds.iter().any(|w| w.id == id) {
+            return Err(bad(cmd, format!("weld {id} does not exist")));
+        }
+        return Ok(Column::SuppressWeld(id));
     }
     let f = str_(p, "feature").ok_or_else(|| bad(cmd, "give `param` or `feature`"))?;
     feature_id(s, f, cmd).map(Column::Suppress)
@@ -301,9 +318,14 @@ fn configure(s: &mut Session, p: &Value) -> Result<Value> {
             add_column(s, c, cmd)?;
         }
     }
-    for (plural, singular) in
-        [("joints", "joint"), ("component_appearances", "component_appearance"), ("face_appearances", "face_appearance"), ("folders", "folder")]
-    {
+    for (plural, singular) in [
+        ("joints", "joint"),
+        ("occurrences", "occurrence"),
+        ("component_appearances", "component_appearance"),
+        ("face_appearances", "face_appearance"),
+        ("folders", "folder"),
+        ("welds", "weld"),
+    ] {
         if let Some(values) = p.get(plural) {
             let values = values
                 .as_array()
@@ -365,6 +387,7 @@ fn table(s: &Session, cmd: &str) -> Result<ConfigTable> {
     let keys: Vec<String> = t.columns.iter().map(|c| s.doc.config_key(c)).collect();
     let styles = s.doc.configuration_style_status(&s.model.state());
     let matches = s.doc.configuration_matches() && styles.is_ok();
+    let unchecked = s.unchecked_rows();
     let rows = t
         .rows
         .iter()
@@ -378,6 +401,7 @@ fn table(s: &Session, cmd: &str) -> Result<ConfigTable> {
             } else {
                 s.row_failures.get(&r.id).cloned().unwrap_or_default()
             },
+            unchecked: unchecked.contains(&r.id),
         })
         .collect();
     let targets = t
@@ -385,6 +409,12 @@ fn table(s: &Session, cmd: &str) -> Result<ConfigTable> {
         .iter()
         .map(|column| {
             let label = match column {
+                Column::SuppressOccurrence(id) => {
+                    format!(
+                        "Suppress Occurrence: {}",
+                        s.doc.occurrences.iter().find(|o| o.id == *id).map(|o| o.name.clone()).unwrap_or_else(|| id.to_string())
+                    )
+                }
                 Column::SuppressJoint(id) => {
                     format!("Suppress Joint: {}", s.doc.joint(*id).map(|j| j.name.clone()).unwrap_or_else(|| id.to_string()))
                 }
@@ -398,6 +428,14 @@ fn table(s: &Session, cmd: &str) -> Result<ConfigTable> {
                         solidcraft_doc::persistent_name::split_feature(&target.name).map(|(_, role)| role).unwrap_or(&target.name)
                     )
                 }
+                Column::SuppressWeld(id) => format!(
+                    "Suppress Weld: {}",
+                    s.doc
+                        .welds
+                        .iter()
+                        .find(|w| w.id == *id)
+                        .map_or_else(|| id.to_string(), |w| w.label.clone().unwrap_or_else(|| format!("W{}", w.number)))
+                ),
                 Column::SuppressFolder(id) => {
                     format!("Suppress Folder: {}", s.doc.timeline_group(*id).map(|g| g.name.clone()).unwrap_or_else(|| id.to_string()))
                 }
@@ -433,6 +471,13 @@ fn column(s: &mut Session, p: &Value) -> Result<Value> {
                 r.cells.remove(i);
             }
         }
+        // Placements have no manual suppression switch. Removing the column releases this
+        // override, while a suppressed pattern can still keep the same placement inactive.
+        if let Column::SuppressOccurrence(id) = c
+            && t.suppressed_occurrences.remove(&id)
+        {
+            s.refresh();
+        }
     } else {
         add_column(s, c, cmd)?;
     }
@@ -451,8 +496,12 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
             (Some(i), s.doc.configs.rows.get(i).map(|r| r.name.clone()).unwrap_or_default())
         }
         _ => {
-            let name =
-                str_(p, "name").map(str::trim).filter(|n| !n.is_empty() && n.len() <= 128).ok_or_else(|| bad(cmd, "`name` is required"))?.to_string();
+            let given = str_(p, "name");
+            let name = given
+                .map(str::trim)
+                .filter(|n| !n.is_empty() && n.len() <= 128)
+                .ok_or_else(|| bad(cmd, crate::schema::config::row_name_refusal(given)))?
+                .to_string();
             (s.doc.configs.rows.iter().position(|r| r.name == name), name)
         }
     };
@@ -460,6 +509,20 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
         let i = idx.ok_or_else(|| bad(cmd, format!("no row `{name}`")))?;
         if s.doc.configs.rows.len() == 1 && !s.doc.configs.rules.is_empty() {
             return Err(bad(cmd, "delete rules before deleting the last configuration row"));
+        }
+        // A study that switches to this row would take a row of the same name made later.
+        let keyed: Vec<&str> =
+            s.doc.assembly.studies.iter().filter(|m| m.configs.iter().any(|k| k.config == name)).map(|m| m.name.as_str()).collect();
+        if !keyed.is_empty() {
+            return Err(bad(
+                cmd,
+                format!(
+                    "motion {} {} switch to `{name}`: change {} first",
+                    if keyed.len() == 1 { "study" } else { "studies" },
+                    keyed.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", "),
+                    if keyed.len() == 1 { "it" } else { "them" }
+                ),
+            ));
         }
         let t = &mut s.doc_mut().configs;
         let removed = t.rows.remove(i);
@@ -527,11 +590,16 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
                                     .is_some_and(|f| f.name == *k && s.doc.features.iter().filter(|other| other.name == f.name).count() == 1)
                         }
                         Column::SuppressJoint(id) => *k == format!("suppress_joint:{id}") || s.doc.joint(*id).is_some_and(|j| j.name == *k),
+                        Column::SuppressWeld(id) => *k == format!("suppress_weld:{id}"),
                         Column::SuppressFolder(id) => s
                             .doc
                             .timeline_group(*id)
                             .is_some_and(|g| g.name == *k && s.doc.timeline_groups.iter().filter(|other| other.name == g.name).count() == 1),
-                        Column::Material(_) | Column::Appearance(_) | Column::ComponentAppearance(_) | Column::FaceAppearance(_) => false,
+                        Column::SuppressOccurrence(_)
+                        | Column::Material(_)
+                        | Column::Appearance(_)
+                        | Column::ComponentAppearance(_)
+                        | Column::FaceAppearance(_) => false,
                     })
                 })
                 .ok_or_else(|| bad(cmd, format!("`{k}` is not a column (config.column adds one)")))?;
@@ -547,6 +615,12 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 _ => {}
             }
+            // A value given here, not one copied from a saved row.
+            if let Some(Column::Param(name)) = s.doc.configs.columns.get(col)
+                && s.doc.text_param(name).is_none()
+            {
+                crate::cmd::features::typed(&text).map_err(|why| bad(cmd, format!("`{k}`: {why}")))?;
+            }
             if let Some(cell) = cells.get_mut(col) {
                 *cell = text;
             }
@@ -560,7 +634,10 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "configuration name already exists"));
     }
     for (column, value) in s.doc.configs.columns.iter().zip(&cells) {
-        if matches!(column, Column::Suppress(_) | Column::SuppressJoint(_) | Column::SuppressFolder(_)) {
+        if matches!(
+            column,
+            Column::Suppress(_) | Column::SuppressJoint(_) | Column::SuppressOccurrence(_) | Column::SuppressFolder(_) | Column::SuppressWeld(_)
+        ) {
             solidcraft_doc::config::suppression_cell(value).map_err(|e| bad(cmd, e.to_string()))?;
         }
     }
@@ -816,9 +893,126 @@ fn problems_now(s: &Session) -> RowProblems {
     problems
 }
 
+/// The designs a configuration row's last build answers for, with the cells it was built from:
+/// the design it was built on, and the ones switching rows or saving made of it since. Held
+/// weakly: a design counts while the session or its history still holds it, so a check keeps
+/// no design alive.
+#[derive(Clone)]
+pub(crate) struct RowCheck {
+    cells: Vec<String>,
+    designs: Vec<Weak<Document>>,
+}
+
+/// How many designs one row's check keeps, the newest: each may be compared with the design.
+const CHECKED_DESIGNS: usize = 32;
+
+impl RowCheck {
+    pub(crate) fn hash_into(&self, hasher: &mut impl Hasher) {
+        self.cells.hash(hasher);
+        for design in &self.designs {
+            design.as_ptr().hash(hasher);
+        }
+    }
+}
+
+/// Whether `now` builds every row as `then` did: the same design but for its name, the table's
+/// rows and which of them is on (each row's cells are compared on their own), and the ids
+/// handed out.
+fn builds_rows_alike(then: &Arc<Document>, now: &Arc<Document>) -> bool {
+    if Arc::ptr_eq(then, now) {
+        return true;
+    }
+    let mut then = Document::clone(then);
+    then.name.clone_from(&now.name);
+    then.next_id = now.next_id;
+    then.configs.rows.clone_from(&now.configs.rows);
+    then.configs.row_identities.clone_from(&now.configs.row_identities);
+    then.configs.active.clone_from(&now.configs.active);
+    then == **now
+}
+
+impl Session {
+    /// A design just opened: nothing has changed it, so no row is marked until something does.
+    pub(crate) fn assume_rows_checked(&mut self) {
+        let design = Arc::downgrade(&self.doc);
+        self.row_checks = self.doc.configs.rows.iter().map(|r| (r.id, RowCheck { cells: r.cells.clone(), designs: vec![design.clone()] })).collect();
+    }
+
+    /// The rows not built since the design or their cells last changed. The active row is built
+    /// while the design matches it.
+    pub(crate) fn unchecked_rows(&self) -> BTreeSet<u64> {
+        let table = &self.doc.configs;
+        let active = table.active_row().map(|r| r.id).filter(|_| self.doc.configuration_matches());
+        // Rows mostly share a design: compare each once.
+        let mut compared: Vec<(*const Document, bool)> = Vec::new();
+        let mut alike = |then: &Weak<Document>| {
+            let key = then.as_ptr();
+            if let Some((_, same)) = compared.iter().find(|(at, _)| *at == key) {
+                return *same;
+            }
+            let same = then.upgrade().is_some_and(|then| builds_rows_alike(&then, &self.doc));
+            compared.push((key, same));
+            same
+        };
+        table
+            .rows
+            .iter()
+            .filter(|r| Some(r.id) != active)
+            .filter(|r| !self.row_checks.get(&r.id).is_some_and(|check| check.cells == r.cells && check.designs.iter().rev().any(&mut alike)))
+            .map(|r| r.id)
+            .collect()
+    }
+
+    /// Row `id`'s build answers for the design as it is now.
+    fn check_row(&mut self, id: u64) {
+        let Some(row) = self.doc.configs.rows.iter().find(|r| r.id == id) else { return };
+        let check = self.row_checks.entry(id).or_insert_with(|| RowCheck { cells: row.cells.clone(), designs: Vec::new() });
+        if check.cells != row.cells {
+            check.cells.clone_from(&row.cells);
+            check.designs.clear();
+        }
+        let now = Arc::as_ptr(&self.doc);
+        check.designs.retain(|design| design.as_ptr() != now);
+        check.designs.push(Arc::downgrade(&self.doc));
+        // Designs gone from the history can't come back, nor can a row none is left for.
+        self.row_checks.retain(|_, check| {
+            check.designs.retain(|design| design.strong_count() > 0);
+            let excess = check.designs.len().saturating_sub(CHECKED_DESIGNS);
+            check.designs.drain(..excess);
+            !check.designs.is_empty()
+        });
+    }
+
+    /// Run `change`, which leaves every row building as it did (a switch of rows, a save): the
+    /// rows checked before it, and with `switches` the row then on, are checked after it.
+    pub(crate) fn keeping_row_checks<T>(&mut self, switches: bool, change: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.doc.configs.rows.is_empty() {
+            return change(self);
+        }
+        let unchecked = self.unchecked_rows();
+        let mut checked: Vec<u64> = self.doc.configs.rows.iter().map(|r| r.id).filter(|id| !unchecked.contains(id)).collect();
+        let before = self.doc.clone();
+        let out = change(self)?;
+        if switches {
+            checked.extend(self.doc.configs.active_row().map(|r| r.id));
+        }
+        if switches || !Arc::ptr_eq(&before, &self.doc) {
+            for id in checked {
+                self.check_row(id);
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// Remember what row `id` had wrong when it was last built; a row that built without problems
 /// is taken off, the only way it is.
 fn remember(s: &mut Session, id: u64, problems: RowProblems) {
+    // Designs checked before answer for this build too only where it found the same.
+    if s.row_failures.get(&id).cloned().unwrap_or_default() != problems {
+        s.row_checks.remove(&id);
+    }
+    s.check_row(id);
     if problems.is_empty() {
         s.row_failures.remove(&id);
     } else {
@@ -852,7 +1046,12 @@ fn activate(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "config.activate";
     let short = reply_kind(p, cmd)? == RowReplyKind::Short;
     let before = short.then(|| s.model.state());
-    let out = activation(s, p, failures_asked(p))?;
+    let mut out = s.keeping_row_checks(true, |s| activation(s, p, failures_asked(p)))?;
+    // The reply's table was made before the other rows' checks were carried over.
+    let unchecked = s.unchecked_rows();
+    for row in &mut out.table.rows {
+        row.unchecked = unchecked.contains(&row.id);
+    }
     let Some(before) = before else {
         return to_reply(cmd, out);
     };
@@ -1429,6 +1628,7 @@ mod tests {
             base_exprs: Vec::new(),
             starts_at: None,
             constraint: None,
+            center_faces: false,
             dynamics: Vec::new(),
         });
         s.refresh();
@@ -2006,6 +2206,22 @@ mod tests {
         assert!(err.contains("no body `KB (K:9)`"), "{err}");
     }
 
+    /// A row a motion study switches to is not deleted: a row made later under its name would be switched to.
+    #[test]
+    fn a_row_a_motion_study_switches_to_is_not_deleted() {
+        let mut s = Session::default();
+        run(&mut s, "config.row", json!({"name": "Closed"}));
+        run(&mut s, "config.row", json!({"name": "Open"}));
+        run(&mut s, "motion.study", json!({"name": "S", "steps": 10, "configs": [{"step": 0, "config": "Closed"}, {"step": 5, "config": "Open"}]}));
+        let e = s.execute("config.row", &json!({"name": "Open", "delete": true})).unwrap_err().to_string();
+        assert!(e.contains("motion study `S`") && e.contains("`Open`"), "{e}");
+        assert_eq!(s.doc.configs.rows.len(), 2);
+        let study = s.doc.assembly.studies[0].id;
+        run(&mut s, "motion.study", json!({"study": study, "configs": [{"step": 0, "config": "Closed"}]}));
+        run(&mut s, "config.row", json!({"name": "Open", "delete": true}));
+        assert_eq!(s.doc.configs.rows.len(), 1);
+    }
+
     fn run(s: &mut Session, id: &str, p: Value) -> Value {
         match s.execute(id, &p) {
             Ok(v) => v,
@@ -2162,6 +2378,167 @@ mod tests {
         assert_eq!(run(&mut s, "config.table", json!({}))["active"], Value::Null);
         let t = run(&mut s, "config.row", json!({"name": "Again"}));
         assert!(id_of(&t, "Again").unwrap() > long, "{t}");
+    }
+
+    /// A row's name is 1 to 128 bytes once spaces at either end are dropped. A name over that says
+    /// how long it is and what the limit is.
+    #[test]
+    fn a_row_name_over_the_limit_says_how_long_it_is() {
+        let mut s = Session::default();
+        for (name, bytes) in [("n".repeat(129), 129), ("é".repeat(65), 130), (format!("  {}  ", "n".repeat(200)), 200)] {
+            let error = s.execute("config.row", &json!({"name": name})).unwrap_err().to_string();
+            assert!(error.contains(&format!("is {bytes} bytes")) && error.contains("at most 128"), "{bytes} bytes: {error}");
+        }
+    }
+
+    /// A name that is empty, only spaces, or not text is still a name that was not given.
+    #[test]
+    fn an_empty_or_untextual_row_name_is_still_required() {
+        let mut s = Session::default();
+        for name in [json!(""), json!("   "), json!(null), json!(true)] {
+            let error = s.execute("config.row", &json!({"name": name})).unwrap_err().to_string();
+            assert!(error.contains("`name` is required"), "{name}: {error}");
+        }
+    }
+
+    /// 128 bytes are taken, as 128 letters or as 64 letters of two bytes each.
+    #[test]
+    fn a_row_name_of_128_bytes_is_taken() {
+        let mut s = Session::default();
+        for name in ["n".repeat(128), "é".repeat(64)] {
+            run(&mut s, "config.row", json!({"name": name}));
+            assert!(run(&mut s, "config.table", json!({}))["rows"].as_array().is_some_and(|rows| rows.iter().any(|r| r["name"] == name)));
+        }
+    }
+
+    /// The rows `config.table` says were not built since the last change.
+    fn unchecked(s: &mut Session) -> Vec<String> {
+        let table = run(s, "config.table", json!({}));
+        let rows = table["rows"].as_array().cloned().unwrap_or_default();
+        rows.iter().filter(|r| r["unchecked"] == true).filter_map(|r| r["name"].as_str().map(str::to_owned)).collect()
+    }
+
+    /// Two boxes and a Remove of the second, which the rows switch off or on; `with-tab`, the row
+    /// that keeps it, is on and every row has been rebuilt.
+    fn two_boxes() -> Session {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "base", "body_name": "base"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0], "name": "tab", "body_name": "tab"}));
+        run(&mut s, "solid.remove", json!({"bodies": ["tab"], "name": "remove-tab"}));
+        run(&mut s, "config.configure", json!({"features": ["remove-tab"]}));
+        run(&mut s, "config.row", json!({"name": "with-tab", "values": {"suppress:remove-tab": "true"}}));
+        run(&mut s, "config.row", json!({"name": "without-tab", "values": {"suppress:remove-tab": "false"}}));
+        run(&mut s, "config.activate", json!({"row": "with-tab"}));
+        run(&mut s, "config.rebuild_all", json!({}));
+        s
+    }
+
+    /// An edit that breaks other rows marks them as not built since (#37784): a fillet on the body
+    /// two of the three rows remove. The row on is built as it stands.
+    #[test]
+    fn rows_are_unchecked_after_an_edit_until_they_are_rebuilt() {
+        let mut s = two_boxes();
+        assert_eq!(unchecked(&mut s), Vec::<String>::new());
+        let fillet = json!({"body": "tab", "edges": [[35, 0, 10]], "radius": 1, "name": "round-tab"});
+        run(&mut s, "solid.fillet", fillet);
+        assert_eq!(unchecked(&mut s), ["Default", "without-tab"]);
+        // Undone, the design is the one the rows were built on.
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(unchecked(&mut s), Vec::<String>::new());
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(unchecked(&mut s), ["Default", "without-tab"]);
+        // `Default` and `without-tab` remove `tab`, so both fail.
+        let all = run(&mut s, "config.rebuild_all", json!({}));
+        assert_eq!(all["failed"], 2, "{all}");
+        assert_eq!(unchecked(&mut s), Vec::<String>::new());
+        // What they were found to have belongs to the filleted design.
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(unchecked(&mut s), ["Default", "without-tab"]);
+    }
+
+    /// Switching, previewing and saving change no row's build, so they mark nothing (#37784); a
+    /// new row is marked alone, and a design opened from disk is not marked until it changes.
+    #[test]
+    fn rows_stay_checked_while_nothing_changes_them() {
+        let mut s = two_boxes();
+        for row in ["without-tab", "Default", "with-tab"] {
+            run(&mut s, "config.activate", json!({"row": row}));
+            assert_eq!(unchecked(&mut s), Vec::<String>::new(), "{row}");
+        }
+        run(&mut s, "config.row", json!({"name": "new"}));
+        assert_eq!(unchecked(&mut s), ["new"]);
+        run(&mut s, "config.preview", json!({"row": "new"}));
+        assert_eq!(unchecked(&mut s), Vec::<String>::new());
+        let dir = std::env::temp_dir().join(format!("solidcraft-rows-unchecked-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.sc").to_string_lossy().into_owned();
+        run(&mut s, "file.save", json!({"path": path}));
+        assert_eq!(unchecked(&mut s), Vec::<String>::new());
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": path}));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(unchecked(&mut opened), Vec::<String>::new());
+        run(&mut opened, "solid.fillet", json!({"body": "tab", "edges": [[35, 0, 10]], "radius": 1}));
+        assert_eq!(unchecked(&mut opened), ["Default", "without-tab", "new"]);
+    }
+
+    /// Undo goes back past any few switches to designs the rows were checked on (#37784).
+    #[test]
+    fn rows_stay_checked_after_undoing_many_switches() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "width", "expression": "10 mm"}));
+        run(&mut s, "config.configure", json!({"params": ["width"]}));
+        let rows: Vec<String> = (11..17).map(|w| format!("w{w}")).collect();
+        for (row, w) in rows.iter().zip(11..17) {
+            run(&mut s, "config.row", json!({"name": row, "values": {"width": format!("{w} mm")}}));
+        }
+        run(&mut s, "config.activate", json!({"row": "Default"}));
+        run(&mut s, "config.rebuild_all", json!({}));
+        for row in &rows {
+            run(&mut s, "config.activate", json!({"row": row}));
+        }
+        for row in &rows {
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(unchecked(&mut s), Vec::<String>::new(), "{row}");
+        }
+    }
+
+    /// The reply to a switch says what the table then says (#37784).
+    #[test]
+    fn a_switch_replies_with_the_checks_it_carried_over() {
+        let mut s = two_boxes();
+        let reply = run(&mut s, "config.activate", json!({"row": "without-tab"}));
+        let rows = reply["rows"].as_array().cloned().unwrap_or_default();
+        assert_eq!(rows.len(), 3, "{reply}");
+        assert!(rows.iter().all(|r| r["unchecked"] != true), "{reply}");
+        assert_eq!(unchecked(&mut s), Vec::<String>::new());
+    }
+
+    /// A cancelled command checks no row (#37784).
+    #[test]
+    fn a_cancelled_rebuild_leaves_rows_unchecked() {
+        let mut s = two_boxes();
+        run(&mut s, "config.row", json!({"name": "new"}));
+        let commands = [("config.rebuild_all", json!({})), ("config.preview", json!({"row": "new"})), ("config.activate", json!({"row": "new"}))];
+        for (command, params) in commands {
+            let progress = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
+            progress.cancel();
+            let out = solidcraft_doc::progress::watch(progress, || s.execute(command, &params));
+            assert!(matches!(out, Err(crate::EngineError::Cancelled(_))), "{command}: {out:?}");
+            assert_eq!(unchecked(&mut s), ["new"], "{command}");
+        }
+    }
+
+    /// Designs the history no longer holds are dropped from the checks, and with them the entries
+    /// of rows that are gone (#37784).
+    #[test]
+    fn checks_of_designs_that_are_gone_are_dropped() {
+        let mut s = two_boxes();
+        let gone = super::RowCheck { cells: Vec::new(), designs: vec![std::sync::Weak::new()] };
+        s.row_checks.insert(u64::MAX, gone);
+        run(&mut s, "config.preview", json!({"row": "without-tab"}));
+        assert!(!s.row_checks.contains_key(&u64::MAX));
+        assert_eq!(s.row_checks.len(), 3);
     }
 
     /// A row put on a copy of the session ([`super::put_row`]) is what activating it makes: a row that
@@ -2500,6 +2877,81 @@ mod tests {
             run(&mut s, "config.activate", json!({"row":"Default"}));
             assert!((volume(&mut s) - 1250.0).abs() < 1e-6, "{typed}: still 12.5 mm long");
         }
+    }
+
+    /// A sum in a row keeps its length on a switch as a plain number does: `100/2` stayed as it was
+    /// and read as 50 inches. A text that names its unit, or takes it from a parameter, is not
+    /// touched.
+    #[test]
+    fn configuration_sums_keep_physical_units_on_switch() {
+        for units in ["in", "cm"] {
+            for (typed, kept) in
+                [("100/2", "(100/2) * 1 mm"), ("=45+5", "(45+5) * 1 mm"), ("w + 30", "w + 30 mm"), ("100 mm/2", "100 mm/2"), ("w * 2.5", "w * 2.5")]
+            {
+                let mut s = Session::default();
+                run(&mut s, "parameters.add", json!({"name":"w","expression":"20 mm"}));
+                run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10}));
+                let length = s.doc.features[0].param_names[0].clone();
+                run(&mut s, "config.configure", json!({"params":[length]}));
+                run(&mut s, "config.row", json!({"name":"Long","values":{length.clone(): typed}}));
+                run(&mut s, "config.activate", json!({"row":"Default"}));
+                run(&mut s, "document.units", json!({"units":units}));
+                assert_eq!(s.doc.configs.rows.iter().find(|row| row.name == "Long").map(|row| row.cells[0].as_str()), Some(kept));
+                run(&mut s, "config.activate", json!({"row":"Long"}));
+                assert!((volume(&mut s) - 5000.0).abs() < 1e-6, "{typed} in {units}: still 50 mm long");
+            }
+        }
+        // A cell is judged by its own row's `n` of 1 or 2, not by the 0 of the row in use: with 0 a
+        // unit after the plain numbers would seem right, or the cell would not read at all. In a row
+        // where `n` is 0 the text still stays, as `n` can be 1 later. `k` is a length: the 1 added
+        // to it can't be left without a unit inside brackets that get one.
+        for units in ["in", "cm"] {
+            for (typed, n, kept, long) in [
+                ("w * (n + 1) / (n + 2)", "1", "w * (n + 1) / (n + 2)", 40.0 / 3.0),
+                ("w * (n + 1) / (n + 2)", "0", "w * (n + 1) / (n + 2)", 10.0),
+                ("w / n + 5", "2", "w / n + 5 mm", 15.0),
+                ("w / (k + 1)", "1", "w / (k + 1)", 20.0),
+            ] {
+                let mut s = Session::default();
+                run(&mut s, "parameters.add", json!({"name":"w","expression":"20 mm"}));
+                run(&mut s, "parameters.add", json!({"name":"n","expression":"0","unit":"none"}));
+                run(&mut s, "parameters.add", json!({"name":"k","expression":"0 mm"}));
+                run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10}));
+                let length = s.doc.features[0].param_names[0].clone();
+                run(&mut s, "config.configure", json!({"params":[length, "n"]}));
+                run(&mut s, "config.row", json!({"name":"Big","values":{length.clone(): typed, "n": n}}));
+                run(&mut s, "config.activate", json!({"row":"Default"}));
+                run(&mut s, "document.units", json!({"units":units}));
+                assert_eq!(s.doc.configs.rows.iter().find(|row| row.name == "Big").map(|row| row.cells[0].as_str()), Some(kept));
+                run(&mut s, "config.activate", json!({"row":"Big"}));
+                assert!((volume(&mut s) - long * 100.0).abs() < 1e-6, "{typed} in {units}: still {long} mm long");
+            }
+        }
+        // From inches: `max(h, 1)` is the 1 there and in cm, and `h` in mm, so the text stays.
+        let mut s = Session::default();
+        run(&mut s, "document.units", json!({"units":"in"}));
+        run(&mut s, "parameters.add", json!({"name":"w","expression":"20 mm"}));
+        run(&mut s, "parameters.add", json!({"name":"h","expression":"5 mm"}));
+        run(&mut s, "solid.box", json!({"length":"10 mm","width":"10 mm","height":"10 mm"}));
+        let length = s.doc.features[0].param_names[0].clone();
+        run(&mut s, "config.configure", json!({"params":[length]}));
+        run(&mut s, "config.row", json!({"name":"Ratio","values":{length: "w / max(h, 1)"}}));
+        run(&mut s, "config.activate", json!({"row":"Default"}));
+        run(&mut s, "document.units", json!({"units":"cm"}));
+        assert_eq!(s.doc.configs.rows.iter().find(|row| row.name == "Ratio").map(|row| row.cells[0].as_str()), Some("w / max(h, 1)"));
+        run(&mut s, "config.activate", json!({"row":"Ratio"}));
+        assert!((volume(&mut s) - 2000.0).abs() < 1e-6, "still 20 mm long");
+        // The row in use when the unit changes keeps its size and stays the row in use.
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10}));
+        let length = s.doc.features[0].param_names[0].clone();
+        run(&mut s, "config.configure", json!({"params":[length]}));
+        run(&mut s, "config.row", json!({"name":"Long","values":{length: "100/2"}}));
+        run(&mut s, "config.activate", json!({"row":"Long"}));
+        run(&mut s, "document.units", json!({"units":"in"}));
+        assert!((volume(&mut s) - 5000.0).abs() < 1e-6);
+        assert!(s.doc.configuration_matches());
+        assert_eq!(s.doc.configs.active.as_deref(), Some("Long"));
     }
 
     #[test]
@@ -3207,6 +3659,46 @@ mod tests {
         assert!(s.doc.configuration_matches());
     }
 
+    /// #24180 W36: a configuration can suppress a weld: its column is keyed by the weld's label or
+    /// W-number, a row turns it off or on, the table says whether the design matches, the column is
+    /// saved, and deleting the weld removes its column.
+    #[test]
+    fn a_configuration_suppresses_a_weld() {
+        let mut s = Session::default();
+        let [w1, w2] = [1, 2].map(|n| {
+            let weld = crate::tests::tee_weld(&mut s, n, json!({"size": {"z": 4}}));
+            run(&mut s, "weld.create", weld)["id"].as_u64().unwrap()
+        });
+        // labelled as the weld panel's Q210 label names it
+        s.doc_mut().welds[1].label = Some("Root".into());
+        let table = run(&mut s, "config.configure", json!({"welds": [w1, w2]}));
+        assert_eq!(s.doc.configs.columns, vec![super::Column::SuppressWeld(w1), super::Column::SuppressWeld(w2)]);
+        assert!(table.to_string().contains("suppress_weld:W1") && table.to_string().contains("suppress_weld:Root"), "{table}");
+        run(&mut s, "config.row", json!({"name": "Without W1", "values": {"suppress_weld:W1": true}}));
+
+        run(&mut s, "config.activate", json!({"row": "Without W1"}));
+        let on = |s: &Session, id: u64| s.doc.welds.iter().find(|w| w.id == id).map(|w| w.suppressed);
+        assert_eq!((on(&s, w1), on(&s, w2)), (Some(true), Some(false)));
+        assert!(s.doc.configuration_matches());
+        run(&mut s, "weld.suppress", json!({"ids": [w2], "suppressed": true}));
+        assert!(!s.doc.configuration_matches(), "W2 off is not the row");
+        run(&mut s, "config.activate", json!({"row": "Default"}));
+        assert_eq!((on(&s, w1), on(&s, w2)), (Some(false), Some(false)));
+        assert!(s.doc.configuration_matches());
+
+        let bad = s.execute("config.row", &json!({"name": "Bad", "values": {"suppress_weld:W1": "maybe"}}));
+        assert!(matches!(bad, Err(crate::EngineError::BadParams { .. })), "{bad:?}");
+        let gone = s.execute("config.column", &json!({"weld": w2 + 1000}));
+        assert!(matches!(gone, Err(crate::EngineError::BadParams { .. })), "{gone:?}");
+
+        let read = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
+        assert_eq!(read.configs.columns, s.doc.configs.columns);
+
+        run(&mut s, "weld.delete", json!({"id": w1}));
+        assert_eq!(s.doc.configs.columns, vec![super::Column::SuppressWeld(w2)]);
+        assert!(s.doc.configs.rows.iter().all(|r| r.cells.len() == 1));
+    }
+
     #[test]
     fn suppress_joint_refuses_new_conflicts_and_errors_but_allows_existing_conflicts() {
         let mut s = Session::default();
@@ -3376,6 +3868,283 @@ mod tests {
     }
 
     #[test]
+    fn suppress_occurrence_changes_only_one_placement_of_a_linked_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("plate.sc");
+        let parent = dir.path().join("parent.sc");
+        let mut part = Session::default();
+        run(&mut part, "solid.box", json!({"length":10,"width":5,"height":2}));
+        run(&mut part, "file.save", json!({"path":source}));
+        let mut s = Session::default();
+        let link = run(&mut s, "component.insert_design", json!({"path":source,"name":"Plate"}));
+        let first = s.doc.occurrence_of(link["component"].as_u64().unwrap()).unwrap().id;
+        let copy = run(&mut s, "occurrence.copy", json!({"component":link["component"],"translate":[50,0,0]}))["occurrence"].as_u64().unwrap();
+        let key = format!("suppress_occurrence:{first}");
+        let table = run(&mut s, "config.configure", json!({"occurrences":[first]}));
+        assert_eq!(table["columns"], json!([key]));
+        assert_eq!(table["rows"][0]["values"][&key], "false");
+        assert!(s.execute("config.row", &json!({"name":"One","values":{&key:"maybe"}})).is_err());
+        run(&mut s, "config.row", json!({"name":"One","values":{&key:true}}));
+        run(&mut s, "config.column", json!({"occurrence":copy}));
+        run(&mut s, "config.row", json!({"name":"None","values":{&key:true,format!("suppress_occurrence:{copy}"):true}}));
+        let mass = |s: &mut Session, count: usize| {
+            assert_eq!(s.world_state().unwrap().bodies.len(), count);
+            let bom = run(s, "assembly.bom", json!({"mass":true}));
+            assert_eq!(bom["rows"][0]["count"], count as u64);
+            assert!((volume(s) - 100.0 * count as f64).abs() < 1e-6);
+            bom["total_mass_g"].as_f64().unwrap()
+        };
+        let both = mass(&mut s, 2);
+        // The centre of the bodies the model shows: the plates are equal, so the mean of theirs.
+        let centre = |s: &mut Session| -> [f64; 3] {
+            let measured = run(s, "inspect.measure", json!({}));
+            let bodies = measured["bodies"].as_array().unwrap();
+            let mut sum = [0.0; 3];
+            for body in bodies {
+                for (axis, sum) in sum.iter_mut().enumerate() {
+                    *sum += body["center_of_mass"][axis].as_f64().unwrap();
+                }
+            }
+            sum.map(|v| v / bodies.len() as f64)
+        };
+        // Two equal plates 50 mm apart along X: the pair's centre is midway, so the copy alone is
+        // 25 mm past it and the first alone 25 mm before it, at the same Y and Z.
+        let pair = centre(&mut s);
+        let alone = |s: &mut Session, dx: f64| {
+            let c = centre(s);
+            assert!((c[0] - pair[0] - dx).abs() < 1e-6 && (c[1] - pair[1]).abs() < 1e-6 && (c[2] - pair[2]).abs() < 1e-6, "{c:?} against {pair:?}");
+        };
+        run(&mut s, "config.row", json!({"name":"Copy out","values":{format!("suppress_occurrence:{copy}"):true}}));
+        run(&mut s, "config.activate", json!({"row":"Copy out"}));
+        assert_eq!(s.doc.active_occurrences().map(|o| o.id).collect::<Vec<_>>(), vec![first]);
+        assert!(both > 0.0 && (mass(&mut s, 1) * 2.0 - both).abs() < 1e-6);
+        alone(&mut s, -25.0);
+        run(&mut s, "config.activate", json!({"row":"One"}));
+        assert!(s.doc.configuration_matches());
+        assert_eq!(s.doc.active_occurrences().map(|o| o.id).collect::<Vec<_>>(), vec![copy]);
+        assert!((mass(&mut s, 1) * 2.0 - both).abs() < 1e-6);
+        alone(&mut s, 25.0);
+        for every in [false, true] {
+            let listed = run(&mut s, "assembly.mass_properties", json!({"every_placement":every}));
+            assert_eq!(listed["occurrences"].as_array().unwrap().len(), 2);
+            assert_eq!(listed["occurrences"][1]["occurrence"], copy);
+            assert!((listed["occurrences"][1]["mass"]["mass_kg"].as_f64().unwrap() * 2000.0 - both).abs() < 1e-6);
+        }
+        // Undo goes back to the row before, redo to this one.
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.active_occurrences().map(|o| o.id).collect::<Vec<_>>(), vec![first]);
+        alone(&mut s, -25.0);
+        run(&mut s, "edit.redo", json!({}));
+        alone(&mut s, 25.0);
+        run(&mut s, "file.save", json!({"path":parent}));
+        let mut back = Session::default();
+        run(&mut back, "doc.open", json!({"path":parent}));
+        assert!(back.doc.configuration_matches());
+        assert!((mass(&mut back, 1) * 2.0 - both).abs() < 1e-6);
+        alone(&mut back, 25.0);
+        // Link this assembly one level deeper. Keep the surviving placement's
+        // frame, and make sure suppressing the parent leaves no orphan mass.
+        let mut outer = Session::default();
+        let top = run(&mut outer, "component.insert_design", json!({"path":parent,"structure":true}));
+        let id = outer.doc.occurrence_of(top["component"].as_u64().unwrap()).unwrap().id;
+        assert!((volume(&mut outer) - 100.0).abs() < 1e-6);
+        alone(&mut outer, 25.0);
+        run(&mut outer, "config.configure", json!({"occurrences":[id]}));
+        run(&mut outer, "config.row", json!({"name":"Empty","values":{format!("suppress_occurrence:{id}"):true}}));
+        run(&mut outer, "config.activate", json!({"row":"Empty"}));
+        assert!(outer.world_state().unwrap().bodies.is_empty());
+        assert_eq!(run(&mut outer, "assembly.mass_properties", json!({}))["occurrences"].as_array().unwrap().len(), 1);
+        run(&mut back, "config.activate", json!({"row":"None"}));
+        assert!(back.world_state().unwrap().bodies.is_empty());
+        assert_eq!(run(&mut back, "assembly.bom", json!({}))["rows"], json!([]));
+        run(&mut back, "config.activate", json!({"row":"Default"}));
+        assert_eq!(mass(&mut back, 2), both);
+        run(&mut back, "config.activate", json!({"row":"One"}));
+        run(&mut back, "config.column", json!({"occurrence":first,"delete":true}));
+        assert_eq!(mass(&mut back, 2), both);
+        back.doc_mut().remove_occurrences(&std::collections::BTreeSet::from([copy]));
+        assert!(back.doc.configs.columns.is_empty());
+        assert!(back.doc.configs.rows.iter().all(|row| row.cells.is_empty()));
+    }
+
+    /// A part placed at 20, 70 and 120 mm along X, with a 1 mm cube and a sketch `S` on XY, a
+    /// column for each placement, and the rows `Without first` and `None`. Returns the component
+    /// and its three placements.
+    fn part_placed_three_times() -> (Session, u64, [u64; 3]) {
+        let mut s = Session::default();
+        let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        let (component, first) = (part["component"].as_u64().unwrap(), part["occurrence"].as_u64().unwrap());
+        run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.point", json!({"point": [0, 0]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "occurrence.move", json!({"occurrence": first, "translate": [20, 0, 0]}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let second = run(&mut s, "occurrence.copy", json!({"occurrence": first, "translate": [50, 0, 0]}))["occurrence"].as_u64().unwrap();
+        let third = run(&mut s, "occurrence.copy", json!({"occurrence": first, "translate": [100, 0, 0]}))["occurrence"].as_u64().unwrap();
+        let x = |id: u64| s.doc.occurrences.iter().find(|o| o.id == id).unwrap().transform[3][0];
+        assert_eq!([x(first), x(second), x(third)], [20.0, 70.0, 120.0]);
+        let key = |id: u64| format!("suppress_occurrence:{id}");
+        run(&mut s, "config.configure", json!({"occurrences": [first, second, third]}));
+        run(&mut s, "config.row", json!({"name": "Without first", "values": {key(first): true}}));
+        run(&mut s, "config.row", json!({"name": "None", "values": {key(first): true, key(second): true, key(third): true}}));
+        (s, component, [first, second, third])
+    }
+
+    /// Where the world shows the cubes of side `side`: the X of each one's lowest corner, in order.
+    fn cubes_at(s: &Session, side: f64) -> Vec<f64> {
+        use solidcraft_geom::MeshGeom as _;
+        let world = s.world_state().unwrap();
+        let bounds = world.bodies.iter().map(|b| b.mesh().bounds());
+        let mut at: Vec<f64> = bounds.filter(|b| (b.max.x - b.min.x - side).abs() < 1e-9).map(|b| (b.min.x * 1e6).round() / 1e6).collect();
+        at.sort_by(f64::total_cmp);
+        at
+    }
+
+    /// #33176: a row that suppresses the placement being edited leaves the edit in its component,
+    /// as a deleted placement does, at the first placement still placed: a box made at a world
+    /// point shows at that point. With no placement left, the frame is the first placement's own,
+    /// so the box stands at the typed point once a row places the part again. Before, both cases
+    /// took the world point as the component's own, and the box stood a placement away from it.
+    #[test]
+    fn a_row_that_suppresses_the_edited_placement_keeps_world_input_where_it_is_typed() {
+        let (mut s, component, [first, second, third]) = part_placed_three_times();
+        run(&mut s, "component.activate", json!({"component": component, "occurrence": first, "path": [first]}));
+        assert_eq!(s.active_component_frame()[3][0], 20.0);
+
+        run(&mut s, "config.activate", json!({"row": "Without first"}));
+        assert_eq!(s.active_component, component);
+        // 100 mm in the world is 30 mm in the part where the second placement shows it, so the
+        // third placement, 50 mm on, shows it at 150 mm.
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [100, 0, 0], "operation": "new"}));
+        assert_eq!(cubes_at(&s, 5.0), [100.0, 150.0]);
+        assert_eq!((s.active_occurrence_path.clone(), s.active_path()), (Some(vec![second]), vec![second]));
+        assert_eq!(s.active_component_frame()[3][0], 70.0);
+        // A sketch on the box's top face, picked where the second placement shows it, lies there:
+        // the face is found from the placement that is edited.
+        run(&mut s, "sketch.create", json!({"plane": {"face": [102.5, 2.5, 5]}, "name": "Top"}));
+        run(&mut s, "sketch.point", json!({"point": [1, 1]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let top = s.doc.find_feature("Top").unwrap().id;
+        let plane = s.world_state().unwrap().sketches.iter().find(|sk| sk.feature == top).unwrap().plane;
+        assert!((plane.origin.z - 5.0).abs() < 1e-9 && plane.x.z.abs() < 1e-9 && plane.y.z.abs() < 1e-9, "{plane:?}");
+        // The same with the part activated only after the row.
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.activate", json!({"component": component}));
+        assert_eq!(s.active_occurrence_path, Some(vec![second]));
+        assert_eq!(s.active_component_frame()[3][0], 70.0);
+        // A placement of its own stays the one edited: the row does not suppress it.
+        run(&mut s, "component.activate", json!({"component": component, "occurrence": third, "path": [third]}));
+        run(&mut s, "config.activate", json!({"row": "Default"}));
+        run(&mut s, "config.activate", json!({"row": "Without first"}));
+        assert_eq!(s.active_occurrence_path, Some(vec![third]));
+        assert_eq!(s.active_component_frame()[3][0], 120.0);
+
+        // Nothing places the part: the first placement's own frame, 20 mm along X.
+        run(&mut s, "config.activate", json!({"row": "None"}));
+        assert!(s.world_state().unwrap().bodies.is_empty());
+        assert_eq!((s.active_component, s.active_occurrence_path.clone()), (component, None));
+        assert_eq!(s.active_component_frame()[3][0], 20.0);
+        run(&mut s, "solid.box", json!({"length": 3, "width": 3, "height": 3, "corner": [200, 0, 0], "operation": "new"}));
+        run(&mut s, "config.activate", json!({"row": "Default"}));
+        assert_eq!(cubes_at(&s, 3.0), [200.0, 250.0, 300.0]);
+    }
+
+    /// #33176: with the first of three placements suppressed, the part's sketch is drawn at the
+    /// second and copied to the third, also while the second is the placement being edited.
+    /// Before, the copies were worked out from the suppressed first placement, so the third
+    /// showed no sketch, and the edited placement drew its sketch a placement away.
+    #[test]
+    fn a_sketch_is_shown_on_every_placement_left_when_the_first_is_suppressed() {
+        let (mut s, component, [first, second, third]) = part_placed_three_times();
+        let sketch = s.doc.find_feature("S").unwrap().id;
+        // Where the sketch is drawn, and the placements it is copied to with the move to each.
+        let shown = |s: &Session| {
+            let world = s.world_state().unwrap();
+            let mm = |x: f64| (x * 1e6).round() / 1e6;
+            let drawn = world.sketches.iter().find(|sk| sk.feature == sketch).unwrap().plane.origin.x;
+            let copies =
+                world.sketch_copies.get(&sketch).map(|copies| copies.iter().map(|c| (c.path.clone(), mm(c.delta[3][0]))).collect::<Vec<_>>());
+            (mm(drawn), copies.unwrap_or_default())
+        };
+        assert_eq!(shown(&s), (20.0, vec![(vec![second], 50.0), (vec![third], 100.0)]));
+        run(&mut s, "config.activate", json!({"row": "Without first"}));
+        assert_eq!(shown(&s), (70.0, vec![(vec![third], 50.0)]));
+        assert_eq!(s.feature_path(component), [second]);
+        run(&mut s, "component.activate", json!({"component": component, "occurrence": second, "path": [second]}));
+        assert_eq!(shown(&s), (70.0, vec![(vec![third], 50.0)]));
+        run(&mut s, "component.activate", json!({"component": component, "occurrence": third, "path": [third]}));
+        assert_eq!(shown(&s), (120.0, vec![(vec![second], -50.0)]));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "config.activate", json!({"row": "Default"}));
+        assert_eq!(shown(&s), (20.0, vec![(vec![second], 50.0), (vec![third], 100.0)]));
+        assert_eq!(s.feature_path(component), [first]);
+    }
+
+    /// #33176: a construction point of the design on a point of the part's sketch stands where
+    /// the world shows that sketch: at the part's first placement, and at the second while a row
+    /// suppresses the first. Before, a row switch kept the point the row before it had built, so
+    /// what a row gave depended on the rows activated before it.
+    #[test]
+    fn a_design_point_on_a_part_sketch_follows_the_row_that_is_active() {
+        let (mut s, _, [_, second, _]) = part_placed_three_times();
+        let sketch = run(&mut s, "sketch.inspect", json!({"sketch": "S"}));
+        let point = sketch["points"][0]["id"].as_str().unwrap().to_string();
+        run(&mut s, "construct.point.vertex", json!({"point": {"sketch": "S", "point": point}, "name": "Pin"}));
+        let pin = |s: &Session| {
+            let state = s.model.state();
+            match &state.construct.iter().find(|c| c.name == "Pin").unwrap().geom {
+                solidcraft_doc::construct::ConstructGeom::Point(p) => (p.x * 1e6).round() / 1e6,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(pin(&s), 20.0);
+        run(&mut s, "config.activate", json!({"row": "Without first"}));
+        assert_eq!(pin(&s), 70.0);
+        // The same as a design evaluated from nothing gives.
+        run(&mut s, "timeline.compute_all", json!({}));
+        assert_eq!(pin(&s), 70.0);
+        // After a move of the placement that stands in for the first one, too.
+        run(&mut s, "occurrence.move", json!({"occurrence": second, "translate": [10, 0, 0]}));
+        let moved = pin(&s);
+        run(&mut s, "timeline.compute_all", json!({}));
+        assert_eq!(moved, pin(&s));
+        run(&mut s, "config.activate", json!({"row": "Default"}));
+        assert_eq!(pin(&s), 20.0);
+    }
+
+    /// #33176: a construction plane of the part is shown where the world has it and a feature
+    /// reads it: at the part's first placement, and at the second while a row suppresses the
+    /// first. Before, the view kept drawing it at the suppressed placement, where no part is.
+    #[test]
+    fn a_part_plane_is_shown_at_the_first_placement_left_when_the_first_is_suppressed() {
+        let (mut s, component, _) = part_placed_three_times();
+        run(&mut s, "component.activate", json!({"component": component}));
+        run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 5, "name": "Wall"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let mm = |x: f64| (x * 1e6).round() / 1e6;
+        // Where the view draws the plane, and where the world has it.
+        let wall = |s: &Session| {
+            let shown = crate::view::construction_planes(s).into_iter().find(|(_, name, _)| name == "Wall").unwrap().2;
+            let world = s.world_state().unwrap();
+            let placed = match &world.construct.iter().find(|c| c.name == "Wall").unwrap().geom {
+                solidcraft_doc::construct::ConstructGeom::Plane(p) => p.origin.x,
+                other => panic!("{other:?}"),
+            };
+            (mm(shown.origin.x), mm(placed))
+        };
+        assert_eq!(wall(&s), (25.0, 25.0));
+        run(&mut s, "config.activate", json!({"row": "Without first"}));
+        assert_eq!(wall(&s), (75.0, 75.0));
+        // The same while the part is the one edited, at the second placement.
+        run(&mut s, "component.activate", json!({"component": component}));
+        assert_eq!(wall(&s), (75.0, 75.0));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "config.activate", json!({"row": "Default"}));
+        assert_eq!(wall(&s), (25.0, 25.0));
+    }
+
+    #[test]
     fn suppress_folder_toggles_nested_features_and_joints_per_row() {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Base", "name": "Base"}));
@@ -3454,6 +4223,7 @@ mod tests {
             base_exprs: Vec::new(),
             starts_at: None,
             constraint: None,
+            center_faces: false,
             dynamics: Vec::new(),
         };
 

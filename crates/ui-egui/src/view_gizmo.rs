@@ -22,7 +22,7 @@ use solidcraft_engine::geom::{Mesh, Vec3Geom};
 use crate::SolveApp;
 use crate::context_menu::act;
 use crate::dialogs::Kind;
-use crate::prefs::{NavigatorStyle, NavigatorTexture};
+use crate::prefs::{NavigatorPosition, NavigatorStyle, NavigatorTexture};
 use crate::selection::{BODIES, SelInput};
 use crate::ui_kit::Item;
 use solidcraft_engine::Sel;
@@ -354,7 +354,8 @@ fn snapshot(name: &str, mesh: &Mesh, colour: Option<[u8; 3]>, faces: &BTreeMap<u
 }
 
 /// The menu a right-click on the view navigator opens: Axes and Custom, the current one
-/// marked. Custom opens the Custom View Navigator panel, which sets it on OK.
+/// marked, the corner Position submenu, then Home. Custom opens the Custom View Navigator panel,
+/// which sets it on OK.
 pub(crate) fn menu_items(app: &SolveApp) -> Vec<Item> {
     let mut items: Vec<Item> = NavigatorStyle::ALL
         .into_iter()
@@ -370,6 +371,19 @@ pub(crate) fn menu_items(app: &SolveApp) -> Vec<Item> {
             })
         })
         .collect();
+    // Which corner of the 3D view shows the navigator (#28233): Top left, Top right (default),
+    // Bottom left, Bottom right.
+    let mut position = act("ui.navigatorPositionMenu", tr!(app, "navbar.custom.position"), "move");
+    position.children = NavigatorPosition::ALL
+        .into_iter()
+        .map(|corner| {
+            act("ui.navigatorPosition", app.tr_by_id(corner.label_id()), "move")
+                .with(json!({ "position": corner }))
+                .key(if app.preferences.navigator_position == corner { "current" } else { "" })
+        })
+        .collect();
+    items.push(Item::sep());
+    items.push(position);
     // The design's own Home view (#19972): the camera as it is now, and back to the iso view.
     items.push(Item::sep());
     items.push(act("ui.setHome", "Set Current View as Home", "home"));
@@ -819,11 +833,11 @@ mod tests {
             }
             let rows = items(&h.app, &Target::ViewGizmo);
             let labels: Vec<_> = rows.iter().map(|r| r.label.as_str()).collect();
-            // Test change: Set as (#6455) and its separator now open the navigator's menu.
+            // Test change: Set as (#6455) opens the navigator's menu and Position (#28233) sits between the types and Home.
             assert_eq!(
                 labels,
-                ["Set as", "", "Axes", "Custom", "", "Set Current View as Home", "Reset Home View"],
-                "Set as, the two types, then Home"
+                ["Set as", "", "Axes", "Custom", "", "Position", "", "Set Current View as Home", "Reset Home View"],
+                "Set as, the two types, Position, then Home"
             );
             let current: Vec<_> = rows.iter().filter(|i| i.shortcut == "current").collect();
             assert_eq!(current.len(), 1);
@@ -834,6 +848,58 @@ mod tests {
         }
         assert_eq!(h.app.session.doc.to_json(), design);
         assert!(!h.app.session.has_selection(), "a right-click on the navigator selects nothing");
+    }
+
+    /// #28233: right-clicking the navigator offers Position (Top left, Top right, Bottom left,
+    /// Bottom right) and picking a corner moves the navigator and persists across restarts.
+    #[test]
+    fn the_navigator_menu_moves_the_navigator_to_each_corner() {
+        use crate::context_menu::{Target, items};
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.resize", json!({"width": 1280, "height": 720}));
+        h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10})).unwrap();
+        h.settle();
+
+        let open_menu = |h: &mut crate::scenario::Harness| {
+            crate::context_menu::close(&mut h.app);
+            let c = crate::scenario::rect_of("axis_view:outer").expect("the navigator is shown").center();
+            h.call("ui.click", json!({"x": c.x, "y": c.y, "button": "right"}));
+            assert_eq!(h.app.menu.target, Target::ViewGizmo);
+        };
+
+        let rows = items(&h.app, &Target::ViewGizmo);
+        let position = rows.iter().find(|r| r.label == "Position").expect("Position submenu");
+        let corner_labels: Vec<_> = position.children.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(corner_labels, ["Top left", "Top right", "Bottom left", "Bottom right"]);
+        assert_eq!(
+            position.children.iter().find(|c| c.shortcut == "current").map(|c| c.label.as_str()),
+            Some("Top right"),
+            "Top right is marked current by default"
+        );
+
+        let mut centers = Vec::new();
+        for (label, expected) in [
+            ("Top left", NavigatorPosition::TopLeft),
+            ("Top right", NavigatorPosition::TopRight),
+            ("Bottom left", NavigatorPosition::BottomLeft),
+            ("Bottom right", NavigatorPosition::BottomRight),
+        ] {
+            open_menu(&mut h);
+            assert_eq!(h.call("ui.menuPick", json!({"item": label}))["ok"], true, "pick {label}");
+            h.settle();
+            assert_eq!(h.app.preferences.navigator_position, expected);
+            let rows = items(&h.app, &Target::ViewGizmo);
+            let position = rows.iter().find(|r| r.label == "Position").expect("Position submenu");
+            assert_eq!(position.children.iter().find(|c| c.shortcut == "current").map(|c| c.label.as_str()), Some(label));
+            let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+            restored.load_prefs(&h.app.prefs());
+            assert_eq!(restored.preferences.navigator_position, expected, "{label} persists across restart");
+            centers.push(crate::scenario::rect_of("axis_view:outer").expect("navigator rect").center());
+        }
+        assert!(centers[0].x < centers[1].x, "Top left is left of Top right");
+        assert!(centers[2].x < centers[3].x, "Bottom left is left of Bottom right");
+        assert!(centers[0].y < centers[2].y, "Top left is above Bottom left");
+        assert!(centers[1].y < centers[3].y, "Top right is above Bottom right");
     }
 
     /// The navigator's menu sets the camera as it is now as the design's Home view, and Home goes

@@ -150,6 +150,39 @@ fn a_title_blocks_text_is_written_as_filled_outlines() {
     assert_eq!(png, scene_png(&s, sheet, PngOptions { dpi: 50.0, colour: PngColour::Grey }));
 }
 
+/// A drawing held until it is updated is read as the sheet page shows it, but an export never goes
+/// without a text whose font the window is still searching for. The character is this test's alone.
+#[test]
+fn a_held_drawings_export_waits_for_a_texts_font() {
+    let (mut s, sheet, _) = front_and_top();
+    let block = serde_json::to_value(solidcraft_geom::title_block::default_block()).unwrap();
+    run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(sheet), "title_block": block}));
+    run(&mut s, "drawing.set", json!({"updates": "deferred"}));
+    let hold = solidcraft_sketch::fallback::gate::hold('\u{31f0}');
+    run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(sheet), "title_block_overrides": {"title": "Plate \u{31f0}"}}));
+    // Its views are drawn: only the text is left to wait for.
+    run(&mut s, "drawing.update", json!({}));
+    let svg = exported(&mut s, json!({"sheet": ids::encode(sheet)}));
+    drop(hold);
+    assert_eq!(String::from_utf8(svg).unwrap(), String::from_utf8(scene_svg(&s, sheet)).unwrap());
+}
+
+/// The same for a dimension's text in such a drawing.
+#[test]
+fn a_held_drawings_export_waits_for_a_dimensions_font() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    run(&mut s, "drawing.set", json!({"updates": "deferred"}));
+    let hold = solidcraft_sketch::fallback::gate::hold('\u{31f1}');
+    let p = json!({"view": ids::encode(front), "kind": {"length": {"edge": [50, 0, 20]}}});
+    let added = run(&mut s, "drawing.dimension.add", p)["dimension"].clone();
+    run(&mut s, "drawing.dimension.edit", json!({"dimension": added, "set": {"override_text": "\u{31f1} 100"}}));
+    // Its views are drawn: only the text is left to wait for.
+    run(&mut s, "drawing.update", json!({}));
+    let svg = exported(&mut s, json!({"sheet": ids::encode(sheet)}));
+    drop(hold);
+    assert_eq!(String::from_utf8(svg).unwrap(), String::from_utf8(scene_svg(&s, sheet)).unwrap());
+}
+
 /// With a path the file holds the same SVG and the reply names it instead.
 #[test]
 fn a_path_gets_the_svg_written_to_it() {
@@ -303,6 +336,35 @@ fn an_iso_view_of_a_hole_meeting_a_slightly_leaning_floor_exports() {
     let reply = run(&mut s, CMD, json!({"sheet": "Sheet 1"}));
     let statuses: Vec<_> = reply["views"].as_array().unwrap().iter().map(|v| v["status"].clone()).collect();
     assert_eq!(statuses, [json!("drawn")], "{reply}");
+}
+
+/// #34580: a full section view of a part with a modelled internal thread whose cutting line is
+/// slightly off the thread axis (e.g. 0.1 mm or 0.5 mm over 90 mm, or 1 mm over 200 mm) must
+/// still draw and export instead of failing with "paper scene: non-finite or excessive coordinate".
+#[test]
+fn a_section_view_slightly_off_axis_on_a_modeled_internal_thread_exports() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"diameter": 30, "height": 25, "base": [0, 0, 0], "body_name": "Plug"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 8.5, "height": 27, "base": [0, 0, -1], "operation": "cut", "targets": ["Plug"]}));
+    run(&mut s, "solid.thread", json!({"face": [4.25, 0, 12], "designation": "M10", "modeled": true}));
+    run(&mut s, "drawing.create", json!({}));
+    for (label, pts) in [
+        ("vertical", json!([[0.0, -100.0], [0.0, 100.0]])),
+        ("0.01/90", json!([[0.0, -45.0], [0.01, 45.0]])),
+        ("0.1/90", json!([[0.0, -45.0], [0.1, 45.0]])),
+        ("0.5/90", json!([[0.0, -45.0], [0.5, 45.0]])),
+        ("1/200", json!([[0.0, -100.0], [1.0, 100.0]])),
+        ("2/90", json!([[0.0, -45.0], [2.0, 45.0]])),
+        ("10/90", json!([[0.0, -45.0], [10.0, 45.0]])),
+    ] {
+        let sheet = run(&mut s, "drawing.sheet.add", json!({}))["sheet"].clone();
+        let base = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "front", "scale": "1:1", "position_mm": [110, 150]}));
+        let line = json!({"kind": "full", "points": pts, "arrows": "right"});
+        run(&mut s, "drawing.view.section", json!({"parent": base["view"], "line": line, "place": {"at": [110, 70]}}));
+        let reply = run(&mut s, CMD, json!({"sheet": sheet}));
+        let statuses: Vec<_> = reply["views"].as_array().unwrap().iter().map(|v| v["status"].clone()).collect();
+        assert_eq!(statuses, [json!("drawn"), json!("drawn")], "tilt {label}: {reply}");
+    }
 }
 
 /// An offset section cuts on both parallel legs. The front view's horizontal axis is model X,
@@ -941,9 +1003,6 @@ fn a_sheet_with_an_offset_section_draws_only_the_jog_beside_a_blind_pocket() {
 /// The cubic side of a 100 × 40 × 1 mm plate's round lies a little off its circular rims.
 #[test]
 fn a_thin_section_across_a_spline_round_fills_and_exports() {
-    use solidcraft_geom::Region2Geom;
-    use solidcraft_geom::paper::{Item, ObjectKind};
-
     let folder = Folder::new("drawing-thin-section-spline-round");
     let step = folder.path("plate.step");
     std::fs::write(&step, include_bytes!("../../../../tests/step-regressions/thin_plate_spline_round.step")).unwrap();
@@ -957,14 +1016,26 @@ fn a_thin_section_across_a_spline_round_fills_and_exports() {
         "drawing.view.section",
         json!({"parent": std["top"], "line": {"kind": "full", "points": [[-10, 37], [110, 37]], "arrows": "left"}}),
     );
-    let reply = run(&mut s, "drawing.scene", json!({"sheet": "Sheet 1"}));
+    let (solid, pdf, dxf) = thin_section_exports(&mut s, &section, false);
+    assert_eq!(solid, 0);
+    run(&mut s, "drawing.view.edit", json!({"view": section["view"], "set": {"hatch_thin_faces": true}}));
+    let (strokes, hatched_pdf, hatched_dxf) = thin_section_exports(&mut s, &section, true);
+    assert_eq!((hatched_pdf, hatched_dxf), (pdf + strokes, dxf + strokes));
+}
+
+/// Compare the number of new strokes in both vector exports with the sheet's hatching.
+fn thin_section_exports(s: &mut Session, section: &Value, lines: bool) -> (usize, usize, usize) {
+    use solidcraft_geom::Region2Geom;
+    use solidcraft_geom::paper::{Item, ObjectKind};
+
+    let reply = run(s, "drawing.scene", json!({"sheet": "Sheet 1"}));
     let view = reply["views"].as_array().unwrap().iter().find(|v| v["view"] == section["view"]).unwrap();
     assert_eq!(view["status"], "drawn", "{view}");
-    assert_eq!(view["hatches"][0]["filled"], true, "{view}");
+    assert_eq!(view["hatches"][0]["filled"], !lines, "{view}");
 
     let sheet = s.drawing("test").unwrap().sheets[0].id;
     let id = ids::decode(section["view"].as_str().unwrap()).unwrap();
-    let scene = sheet_scene(&s, sheet);
+    let scene = sheet_scene(s, sheet);
     let group = scene.groups.iter().find(|g| g.object == id && g.kind == ObjectKind::View).unwrap();
     let fills: Vec<_> = group
         .items
@@ -974,16 +1045,35 @@ fn a_thin_section_across_a_spline_round_fills_and_exports() {
             _ => None,
         })
         .collect();
-    assert_eq!(fills.len(), 1);
     // The cut is a 1 mm tall rectangle ending where y = 37 meets the r = 10 round centered at (90, 30).
     let expected_area = 90.0 + 51.0_f64.sqrt();
-    let area = fills[0].area();
-    assert!((area - expected_area).abs() < 1e-4, "filled area {area} mm², expected {expected_area} mm²");
+    let area = if lines {
+        use crate::drawing_view::{drawn_view, hatches, measured, shown, view_frame};
 
-    let pdf = exported(&mut s, json!({"sheet": "Sheet 1", "format": "pdf"}));
+        assert!(fills.is_empty());
+        assert!(view["hatches"][0]["strokes"].as_u64().is_some_and(|n| n > 0), "{view}");
+        // Strokes carry no area in the paper scene. Measure the projected section that supplied them.
+        let section = drawn_view(s, s.drawing("test").unwrap(), id).unwrap();
+        let source = shown(s);
+        let (set, extents) = measured(&source, &section).unwrap();
+        let frame = view_frame(&section, &extents.model, cad_values::Vec2::ZERO, "test").unwrap();
+        let hatch = hatches(&set, section.cut.as_ref().unwrap(), &frame, section.line_group.value);
+        assert_eq!(hatch.bodies.len(), 1);
+        assert_eq!(hatch.bodies[0].regions.len(), 1);
+        hatch.bodies[0].regions[0].area()
+    } else {
+        assert_eq!(fills.len(), 1);
+        fills[0].area()
+    };
+    assert!((area - expected_area).abs() < 1e-4, "section area {area} mm², expected {expected_area} mm²");
+
+    let pdf = exported(s, json!({"sheet": "Sheet 1", "format": "pdf"}));
     assert!(pdf.starts_with(b"%PDF-"));
-    let dxf = exported(&mut s, json!({"sheet": "Sheet 1", "format": "dxf"}));
-    solidcraft_io::read_dxf_file(std::str::from_utf8(&dxf).unwrap()).unwrap();
+    let dxf = exported(s, json!({"sheet": "Sheet 1", "format": "dxf"}));
+    let dxf = solidcraft_io::read_dxf_file(std::str::from_utf8(&dxf).unwrap()).unwrap();
+    let thin = dxf.entities().iter().filter(|entry| dxf.layer(entry.layer()).unwrap().name() == "THIN").count();
+    let pdf_strokes = pdf_pages(&pdf)[0].1.lines().filter(|line| *line == "S").count();
+    (view["hatches"][0]["strokes"].as_u64().unwrap() as usize, pdf_strokes, thin)
 }
 
 /// Intersect the rendered hatch strokes with two horizontal lines through a blind pocket.
@@ -2063,8 +2153,8 @@ fn the_milestone_plate_runs_the_m2_checkpoint_by_commands_alone() {
     run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "documents": null}));
     let dimensions: Vec<Value> = made.into_iter().map(|(id, ..)| id).collect();
     let texts = |given: [Option<&str>; 3]| given.map(|t| t.map(str::to_string)).to_vec();
-    let plate = texts([Some("100.00"), Some("80.00"), Some("Ø10.00")]);
-    let wide = texts([Some("100.00"), Some("100.00"), Some("Ø10.00")]);
+    let plate = texts([Some("100.00"), Some("80.00"), Some("⌀10.00")]);
+    let wide = texts([Some("100.00"), Some("100.00"), Some("⌀10.00")]);
 
     // Made, then deferred and updated: the same files.
     assert_eq!(read_and_shown(&mut s, &dimensions), (plate.clone(), plate.clone()));
@@ -2105,7 +2195,7 @@ fn the_milestone_plate_runs_the_m2_checkpoint_by_commands_alone() {
     let steps = s.undo.len();
     let pick = json!({"dimension": dimensions[2], "slot": "edge", "pick": {"edge": [25, 20, 20]}});
     let repaired = run(&mut s, "drawing.dimension.repair", pick);
-    assert_eq!((&repaired["status"], &repaired["text"], s.undo.len()), (&json!("ok"), &json!("Ø10.00"), steps + 1), "{repaired}");
+    assert_eq!((&repaired["status"], &repaired["text"], s.undo.len()), (&json!("ok"), &json!("⌀10.00"), steps + 1), "{repaired}");
     let (fixed, waiting) = sheet_1_exported(&mut s);
     assert!(waiting == 0 && fixed != unrepaired, "the repaired dimension is drawn");
     assert_eq!(read_and_shown(&mut s, &dimensions), (wide.clone(), wide.clone()));
@@ -2265,6 +2355,59 @@ fn a_shaded_view_is_embedded_in_the_pdf() {
     let pages = pdf_pages(&bytes);
     assert_eq!(pages[0].1.matches(" Do").count(), 2, "the front view's picture, and the top view's, which follows it");
     assert_eq!(exported(&mut s, json!({"sheet": ids::encode(sheet), "format": "pdf"})), bytes, "the same bytes twice");
+}
+
+/// The width and height of each image XObject in a PDF (a picture, or its soft mask), in file order.
+fn pdf_image_sizes(bytes: &[u8]) -> Vec<[u32; 2]> {
+    // ASCII only: the dictionaries are, and a stream's bytes are never read.
+    let text: String = bytes.iter().map(|&b| if b.is_ascii() { b as char } else { '?' }).collect();
+    let number = |dict: &str, key: &str| -> u32 {
+        let at = dict.find(key).unwrap_or_else(|| panic!("{key} in {dict}")) + key.len();
+        dict[at..].split_whitespace().next().unwrap().trim_end_matches(|c: char| !c.is_ascii_digit()).parse().unwrap()
+    };
+    text.split(" 0 obj")
+        .skip(1)
+        .filter_map(|object| {
+            let dict = &object[..object.find("stream").unwrap_or(object.len())];
+            dict.contains("/Subtype /Image").then(|| [number(dict, "/Width "), number(dict, "/Height ")])
+        })
+        .collect()
+}
+
+/// A sheet's shaded views are embedded in its PDF at the sheet's own dpi (#34586), not always at
+/// 300. The issue's view: a 50.8 by 25.4 mm front face at 1:1 is a picture exactly 2 by 1 inches,
+/// so its grid ([`solidcraft_geom::paper::Picture::grid`]) is 2 × dpi by dpi pixels. Main passed
+/// `DEFAULT_DPI` (300) for every page, so each export below held a 600 × 300 image. A sheet finer
+/// than a picture is ever drawn (2400 dpi, which the sheet takes) is embedded at that finest,
+/// 1200, as `drawing.view.snapshot` reports it, never refused. Each page of a PDF of several
+/// sheets has its own sheet's.
+#[test]
+fn a_pdfs_shaded_views_are_embedded_at_their_sheets_dpi() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 50.8, "width": 30, "height": 25.4}));
+    run(&mut s, "drawing.create", json!({"name": "Sampling", "template": "iso-a4-part"}));
+    let first = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let base = |s: &mut Session, sheet: &str, at: [f64; 2]| {
+        let view = json!({"sheet": sheet, "view": "front", "position_mm": at, "scale": "1:1", "visual_style": "shaded"});
+        run(s, "drawing.view.base", view);
+    };
+    base(&mut s, &first, [120.0, 130.0]);
+    for (dpi, pixels) in [(150.0, [300, 150]), (300.0, [600, 300]), (600.0, [1200, 600]), (2400.0, [2400, 1200])] {
+        run(&mut s, "drawing.sheet.set", json!({"sheet": first, "dpi": dpi}));
+        let bytes = exported(&mut s, json!({"sheet": first, "format": "pdf", "stamp": false}));
+        let sizes = pdf_image_sizes(&bytes);
+        assert!(!sizes.is_empty() && sizes.iter().all(|size| *size == pixels), "{dpi} dpi: {sizes:?}, not {pixels:?}");
+    }
+    // Two sheets, each at its own: the 600 dpi sheet's page first, then the 150 dpi sheet's.
+    run(&mut s, "drawing.sheet.set", json!({"sheet": first, "dpi": 600}));
+    let added = run(&mut s, "drawing.sheet.add", json!({"size": {"standard": "a4"}, "orientation": "portrait"}));
+    let second = added["sheet"].as_str().unwrap().to_owned();
+    base(&mut s, &second, [105.0, 150.0]);
+    run(&mut s, "drawing.sheet.set", json!({"sheet": second, "dpi": 150}));
+    let bytes = exported(&mut s, json!({"sheets": [first, second], "format": "pdf", "stamp": false}));
+    let sizes = pdf_image_sizes(&bytes);
+    assert!(sizes.contains(&[1200, 600]) && sizes.contains(&[300, 150]), "{sizes:?}");
+    assert!(sizes.iter().all(|size| [[1200, 600], [300, 150]].contains(size)), "{sizes:?}");
 }
 
 /// A DXF read back: each entity's type, its layer (group 8) and its own weight (group 370), in

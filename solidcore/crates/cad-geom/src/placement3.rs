@@ -223,6 +223,18 @@ pub fn scale_points<'a>(points: impl IntoIterator<Item = &'a mut Vec3>, k: f64) 
     }
 }
 
+/// The box of the points as `(min, max)`, each `[x, y, z]`, or `None` when there are none.
+#[must_use]
+pub fn bounds<'a>(points: impl IntoIterator<Item = &'a Vec3>) -> Option<([f64; 3], [f64; 3])> {
+    points.into_iter().fold(None, |b, p| match b {
+        None => Some(([p.x, p.y, p.z], [p.x, p.y, p.z])),
+        Some((lo, hi)) => Some((
+            [lo[0].min(p.x), lo[1].min(p.y), lo[2].min(p.z)],
+            [hi[0].max(p.x), hi[1].max(p.y), hi[2].max(p.z)],
+        )),
+    })
+}
+
 /// The XY box of the points as `(min, max)`, or `None` when there are none.
 #[must_use]
 pub fn xy_bounds<'a>(points: impl IntoIterator<Item = &'a Vec3>) -> Option<([f64; 2], [f64; 2])> {
@@ -236,13 +248,14 @@ pub fn xy_bounds<'a>(points: impl IntoIterator<Item = &'a Vec3>) -> Option<([f64
 }
 
 /// Place points: move `pivot` to the origin, turn by `angle` (radians, counter-clockwise about
-/// Z), scale by `k` (Z too), then move by `offset` in X and Y.
+/// Z), scale by `k` (Z too), then move by `offset`. A pivot with Z 0 keeps the points'
+/// own heights (scaled); one at their middle height brings that height to Z 0.
 pub fn place_points<'a>(
     points: impl IntoIterator<Item = &'a mut Vec3>,
-    pivot: [f64; 2],
+    pivot: [f64; 3],
     k: f64,
     angle: f64,
-    offset: [f64; 2],
+    offset: [f64; 3],
 ) {
     let (sin, cos) = angle.det_sin_cos();
     for p in points {
@@ -250,7 +263,7 @@ pub fn place_points<'a>(
         *p = Vec3::new(
             (x * cos - y * sin) * k + offset[0],
             (x * sin + y * cos) * k + offset[1],
-            p.z * k,
+            (p.z - pivot[2]) * k + offset[2],
         );
     }
 }
@@ -367,7 +380,7 @@ mod tests {
     fn points_are_scaled_boxed_and_placed_about_a_pivot() {
         let mut pts = vec![Vec3::new(100.0, 0.0, 1.0), Vec3::new(110.0, 4.0, 3.0)];
         assert_eq!(xy_bounds(&pts), Some(([100.0, 0.0], [110.0, 4.0])));
-        place_points(&mut pts, [105.0, 2.0], 2.0, 0.0, [0.0, 0.0]);
+        place_points(&mut pts, [105.0, 2.0, 0.0], 2.0, 0.0, [0.0, 0.0, 0.0]);
         assert_eq!(
             pts,
             vec![Vec3::new(-10.0, -4.0, 2.0), Vec3::new(10.0, 4.0, 6.0)]
@@ -378,5 +391,6 @@ mod tests {
             vec![Vec3::new(-5.0, -2.0, 1.0), Vec3::new(5.0, 2.0, 3.0)]
         );
         assert_eq!(xy_bounds(&Vec::<Vec3>::new()), None);
+        assert_eq!(bounds(&Vec::<Vec3>::new()), None);
     }
 }

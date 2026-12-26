@@ -70,8 +70,20 @@ pub fn read_dxf_3d_counting(text: &str) -> Result<(Vec<Entity3>, Vec<(String, us
         }
         let end = groups[at + 1..].iter().position(|g| g.0 == 0).map_or(groups.len(), |n| at + 1 + n);
         let body = &groups[at + 1..end];
+        // A hidden entity (group 60 of 1) is no part of the drawing. A hidden polyline's vertices
+        // follow it as records of their own, which are passed over below.
+        if num(body, 60) == 1.0 {
+            at = end;
+            continue;
+        }
         let layer = body.iter().find(|g| g.0 == 8).map_or_else(|| "0".to_string(), |g| g.1.clone());
         let on = |geom: Geom3| Entity3 { layer: layer.clone(), geom };
+        // Paper space (group 67 of 1: a layout's border and title block) is not the model, as in a
+        // flat import. A paper-space polyline's vertices are passed over below.
+        if num(body, 67) == 1.0 {
+            at = end;
+            continue;
+        }
         match name.as_str() {
             "LINE" => {
                 let a = Vec3::new(num(body, 10), num(body, 20), num(body, 30));
@@ -268,7 +280,7 @@ fn num(body: &[(i32, String)], code: i32) -> f64 {
 }
 
 fn groups(text: &str) -> Vec<(i32, String)> {
-    let mut lines = text.lines();
+    let mut lines = crate::text_lines(text);
     let mut out = Vec::new();
     while let (Some(c), Some(v)) = (lines.next(), lines.next()) {
         if let Ok(code) = c.trim().parse::<i32>() {
@@ -286,8 +298,8 @@ fn points_mut(geom: &mut [Entity3]) -> impl Iterator<Item = &mut Vec3> {
     })
 }
 
-/// The XY box of every point, as `(min, max)`; `None` when there are none.
-pub fn xy_bounds_3d(geom: &[Entity3]) -> Option<([f64; 2], [f64; 2])> {
+/// The box of every point, as `(min, max)`, each `[x, y, z]`; `None` when there are none.
+pub fn bounds_3d(geom: &[Entity3]) -> Option<([f64; 3], [f64; 3])> {
     // An arc counts by its extent, not by the three points that define it.
     let mut pts: Vec<Vec3> = Vec::new();
     for e in geom {
@@ -297,12 +309,12 @@ pub fn xy_bounds_3d(geom: &[Entity3]) -> Option<([f64; 2], [f64; 2])> {
             Geom3::Arc([a, m, b]) => pts.extend(cad_geom::placement3::arc_extremes(*a, *m, *b)),
         }
     }
-    cad_geom::placement3::xy_bounds(&pts)
+    cad_geom::placement3::bounds(&pts)
 }
 
 /// Place the drawing: move `pivot` to the origin, turn by `angle` (radians, about Z), scale by `k`,
 /// then move by `offset` in X and Y.
-pub fn place_entities(geom: &mut [Entity3], pivot: [f64; 2], k: f64, angle: f64, offset: [f64; 2]) {
+pub fn place_entities(geom: &mut [Entity3], pivot: [f64; 3], k: f64, angle: f64, offset: [f64; 3]) {
     cad_geom::placement3::place_points(points_mut(geom), pivot, k, angle, offset);
 }
 
@@ -386,6 +398,17 @@ mod tests {
         assert!(near(pts[1], (25.4, 0.0, 25.4)), "{pts:?}");
     }
 
+    /// An entity whose group 60 is 1 is hidden, a polyline with its vertices: it is neither drawn nor
+    /// counted as left out.
+    #[test]
+    fn hidden_entities_are_not_drawn() {
+        let hidden = "0\nLINE\n60\n1\n10\n0\n20\n3\n30\n0\n11\n9\n21\n3\n31\n0\n0\nSPLINE\n60\n1\n0\nPOLYLINE\n60\n1\n66\n1\n70\n8\n0\nVERTEX\n10\n5\n20\n5\n30\n5\n0\nVERTEX\n10\n6\n20\n5\n30\n5\n0\nSEQEND\n";
+        let shown = "0\nLINE\n60\n0\n10\n0\n20\n0\n30\n0\n11\n1\n21\n0\n31\n0\n";
+        let (entities, left_out) = read_dxf_3d_counting(&dxf(&format!("{hidden}{shown}"))).unwrap();
+        assert_eq!(left_out, []);
+        assert_eq!(entities.iter().map(|e| points_of(&e.geom)).collect::<Vec<_>>(), [vec![(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)]]);
+    }
+
     #[test]
     fn a_polyline_in_a_flipped_object_system_is_read_in_world_coordinates() {
         // Extrusion (0, 0, -1), elevation 5: the vertex (1, 2) is the world point (-1, 2, -5).
@@ -410,6 +433,18 @@ mod tests {
         let (read, skipped) = read_dxf_3d_counting(&dxf(e)).unwrap();
         assert_eq!(read.len(), 1);
         assert_eq!(skipped, vec![("INSERT".to_string(), 1), ("SPLINE".to_string(), 1), ("TEXT".to_string(), 2)]);
+    }
+
+    /// An entity whose group 67 is 1 is in paper space (a title block, a border), not in the model:
+    /// it is neither drawn nor counted, and a paper-space polyline takes its vertices with it.
+    #[test]
+    fn paper_space_is_no_part_of_the_model() {
+        let border = "0\nLINE\n67\n1\n10\n0\n20\n0\n11\n420\n21\n297\n0\nTEXT\n67\n1\n10\n0\n20\n0\n1\nTITLE\n";
+        let frame = "0\nPOLYLINE\n67\n1\n66\n1\n70\n1\n0\nVERTEX\n67\n1\n10\n0\n20\n0\n0\nVERTEX\n67\n1\n10\n420\n20\n0\n0\nSEQEND\n67\n1\n";
+        let model = "0\nLINE\n67\n0\n10\n0\n20\n0\n30\n0\n11\n1\n21\n0\n31\n5\n";
+        let (read, skipped) = read_dxf_3d_counting(&dxf(&format!("{border}{frame}{model}"))).unwrap();
+        assert_eq!(read.iter().map(|e| points_of(&e.geom)).collect::<Vec<_>>(), [vec![(0.0, 0.0, 0.0), (1.0, 0.0, 5.0)]]);
+        assert!(skipped.is_empty(), "{skipped:?}");
     }
 
     #[test]
@@ -439,7 +474,7 @@ mod tests {
         // A 270 degree arc of radius 10 is 20 wide and 20 tall, not the width of its three points.
         let arc = "0\nARC\n10\n0\n20\n0\n40\n10\n50\n0\n51\n270\n";
         let read = read_dxf_3d(&dxf(arc)).unwrap();
-        let (lo, hi) = xy_bounds_3d(&read).unwrap();
+        let (lo, hi) = bounds_3d(&read).unwrap();
         assert!((hi[0] - lo[0] - 20.0).abs() < 1e-9 && (hi[1] - lo[1] - 20.0).abs() < 1e-9, "{lo:?} {hi:?}");
     }
 
@@ -510,5 +545,12 @@ mod tests {
     fn a_flat_drawing_does_not_span_z() {
         let t = dxf("0\nLINE\n10\n0\n20\n0\n30\n0\n11\n1\n21\n1\n31\n0\n");
         assert!(!spans_z(&read_dxf_3d(&t).unwrap(), 1e-6));
+    }
+
+    #[test]
+    fn a_3d_dxf_with_carriage_return_line_ends_reads_like_one_with_line_feeds() {
+        let text = dxf("0\nLINE\n10\n0\n20\n0\n30\n0\n11\n1\n21\n2\n31\n3\n").replace('\n', "\r");
+        let pts = points_of(&read_dxf_3d(&text).unwrap()[0].geom);
+        assert!(near(pts[0], (0.0, 0.0, 0.0)) && near(pts[1], (1.0, 2.0, 3.0)), "{pts:?}");
     }
 }

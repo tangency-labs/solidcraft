@@ -40,7 +40,8 @@ pub static COMMANDS: &[CommandSpec] = &[
              periodic {u,v}, domain {u,v: [start, end]}, control_points[i][j] (i the u index, j the v index; mm), \
              weights (laid out as control_points; null unless rational), ties ([[i,j]…] groups of points that are one \
              point) and editable {ok, reason?: trimmed|periodic|unclamped}. A face on a plane, an analytic surface, a \
-             blend or a sweep has no control net and is refused, naming its surface",
+             blend or a sweep has no control net and is refused, naming its surface; edit?: true reads the net \
+             surface.edit_face moves instead, an analytic face's exact NURBS form (same_sense null)",
         ),
     CommandSpec::new("inspect.control_net_check", "Check Control Net", crate::checked!("inspect.control_net_check", check_net))
         .icon("spline_cv")
@@ -203,7 +204,9 @@ fn refused(cmd: &str, r: &NetRefused) -> EngineError {
 fn face_near<'a>(bodies: impl Iterator<Item = &'a solidcraft_doc::ModelBody>, at: Vec3) -> Option<(&'a solidcraft_doc::ModelBody, usize)> {
     bodies
         .filter_map(|b| {
-            let (d, f) = solidcraft_doc::appearance::nearest_face(b, at)?;
+            // A B-rep body's face is found by exact distance: a curved face's display mesh lies
+            // inside its surface, so another body's mesh can lie nearer a point on the face.
+            let (d, f) = if b.body.is_mesh() { solidcraft_doc::appearance::nearest_face(b, at)? } else { b.body.nearest_face(at)? };
             (d <= solidcraft_doc::appearance::pick_tolerance(b)).then_some((d, b, f))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))
@@ -275,7 +278,8 @@ fn read_net(s: &mut Session, p: &Value) -> Result<Value> {
                 .ok_or_else(|| bad(cmd, format!("`{}` has no body of its own to read in its component's frame", b.name)))?
         }
     };
-    let net = crate::kernel::nets::face_net(&read_from.body, index, MAX_NET_POINTS).map_err(|r| refused(cmd, &r))?;
+    let read = if p.get("edit").and_then(Value::as_bool) == Some(true) { crate::kernel::nets::edit_net } else { crate::kernel::nets::face_net };
+    let net = read(&read_from.body, index, MAX_NET_POINTS).map_err(|r| refused(cmd, &r))?;
     let reply = net_reply(b.name.clone(), index, face_name(b, index), frame, net);
     serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
@@ -389,9 +393,9 @@ fn show_nets(s: &mut Session, p: &Value) -> Result<Value> {
     if add {
         // A face picked again is shown once, as this call says.
         let again = |k: &NetPick| {
-            picks
-                .iter()
-                .any(|(f, n)| n.body == k.body && st.body(&k.body).and_then(|b| solidcraft_doc::appearance::face_index_at(b, k.at)) == Some(*f))
+            picks.iter().any(|(f, n)| {
+                n.body == k.body && st.body(&k.body).and_then(|b| face_near(std::iter::once(b), k.at)).map(|(_, face)| face) == Some(*f)
+            })
         };
         s.control_nets.retain(|k| !again(k));
     } else {
@@ -411,7 +415,9 @@ fn show_nets(s: &mut Session, p: &Value) -> Result<Value> {
 /// is hidden, not drawn, gone, or its face no longer has a net.
 fn pick_net<'a>(s: &Session, st: &'a solidcraft_doc::ModelState, k: &NetPick) -> Option<(&'a solidcraft_doc::ModelBody, usize, FaceNet)> {
     let b = st.body(&k.body).filter(|b| s.body_visible(&b.name) && s.display_opacity(&b.name) > 0.0)?;
-    let face = solidcraft_doc::appearance::face_index_at(b, k.at)?;
+    // The face as `show_nets` found it, by exact distance, not by the display mesh: near a planar
+    // cap the mesh can put a point on a curved wall nearer the cap.
+    let (_, face) = face_near(std::iter::once(b), k.at)?;
     let net = crate::kernel::nets::face_net(&b.body, face, MAX_NET_POINTS).ok()?;
     Some((b, face, net))
 }

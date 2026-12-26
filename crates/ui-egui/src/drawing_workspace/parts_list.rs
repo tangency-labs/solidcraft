@@ -103,7 +103,7 @@ impl Draft {
 pub(super) fn millimetres(text: &str) -> Result<f64, String> {
     let text = text.trim();
     let number = text.strip_suffix("mm").unwrap_or(text).trim();
-    number.parse::<f64>().ok().filter(|value| value.is_finite()).ok_or_else(|| tr!("ui.drawing_parts_list.number").to_owned())
+    crate::ui_kit::parse_number(number).ok_or_else(|| tr!("ui.drawing_parts_list.number").to_owned())
 }
 
 /// The Parts List tool's own card ([`drawing_parts_list_tool_panel`]). While placing, it says how
@@ -134,6 +134,7 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64
     // The box changes the list at once, as it did before the card had fields (PR 20112): its own
     // undo step, outside Cancel, Apply and OK.
     let mut ticked = hardware;
+    let mut renumber = false;
     let columns = saved
         .columns
         .iter()
@@ -147,6 +148,7 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64
         row_height: &mut draft.row_height,
         columns,
         hardware: &mut ticked,
+        renumber: &mut renumber,
         refused: draft.checked.as_ref().err().map(String::as_str),
     };
     let answer = drawing_parts_list_tool_panel::editing(app, ctx, title, list);
@@ -157,6 +159,11 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64
         && let Err(error) = app.run("drawing.table.edit", json!({"table": ids::encode(id), "set": {"list": {"press_in_hardware": ticked}}}))
     {
         app.set_status(error, true);
+    }
+    // Renumber runs the command the list's own menu runs, with the same table: its own undo step, outside
+    // Cancel, Apply and OK. A refusal goes to the status line, as for any command run.
+    if renumber {
+        let _ = app.run("drawing.parts_list.renumber", json!({"table": ids::encode(id)}));
     }
     match answer {
         Some(ui_kit::Action::Cancel) => {

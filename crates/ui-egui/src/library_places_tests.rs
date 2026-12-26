@@ -203,3 +203,48 @@ fn the_harness_app_has_no_my_library_after_a_restart() {
         assert_eq!(h.app.preferences.my_library_folder, "", "{how}");
     }
 }
+
+/// A copy of a library entry goes first in the recent entries, once, at most 32. A material's star
+/// goes into the user's library favourites and an appearance's into the Render library's, by its
+/// look, the key the Appearance panel's own star gives. The next command sees each change.
+#[test]
+fn copies_and_stars_of_library_entries_are_kept_in_the_preferences() {
+    let mut h = Harness::new();
+    run(&mut h, "solid.box", json!({"body_name": "Specimen", "length": 10, "width": 10, "height": 10}));
+    let listed = run(&mut h, "library.entry.list", json!({"library": "solidcraft.builtin"}));
+    let ids = |kind: &str| -> Vec<String> {
+        let entries = listed["entries"].as_array().cloned().unwrap_or_default();
+        entries.iter().filter(|e| e["kind"] == kind).filter_map(|e| e["id"].as_str().map(str::to_string)).collect()
+    };
+    let (materials, looks) = (ids("material"), ids("appearance"));
+    assert!(materials.len() > 33 && !looks.is_empty(), "{} materials", materials.len());
+    for id in &materials[..33] {
+        run(&mut h, "material.assign", json!({"bodies": ["Specimen"], "entry": id}));
+    }
+    let recent = &h.app.preferences.library_recent;
+    assert_eq!((recent.len(), recent.front()), (32, Some(&materials[32])), "newest first, the oldest gone");
+    run(&mut h, "material.assign", json!({"bodies": ["Specimen"], "entry": materials[5]}));
+    let recent = &h.app.preferences.library_recent;
+    assert_eq!((recent.len(), recent.front(), recent.iter().filter(|id| **id == materials[5]).count()), (32, Some(&materials[5]), 1));
+    run(&mut h, "appearance.assign", json!({"bodies": ["Specimen"], "entry": looks[0]}));
+    assert_eq!(h.app.preferences.library_recent.front(), Some(&looks[0]), "a look's copy counts too");
+    let picks = run(&mut h, "library.entry.picks", json!({}));
+    assert_eq!(picks["recent"][0]["entry"], json!(looks[0]), "the next command sees it");
+
+    run(&mut h, "library.entry.favorite", json!({"entry": materials[0], "favorite": true}));
+    assert!(h.app.preferences.library_favorites.contains(&materials[0]));
+    let picks = run(&mut h, "library.entry.picks", json!({}));
+    assert_eq!((&picks["favorites"][0]["entry"], &picks["favorites"][0]["state"]), (&json!(materials[0]), &json!("usable")));
+    run(&mut h, "library.entry.favorite", json!({"entry": materials[0], "favorite": false}));
+    assert!(h.app.preferences.library_favorites.is_empty());
+
+    let before = h.app.preferences.render_library_favorites.clone();
+    let starred = run(&mut h, "library.entry.favorite", json!({"entry": looks[0], "favorite": true}));
+    let with_star = h.app.preferences.render_library_favorites.clone();
+    assert_eq!(with_star.len(), before.len() + 1, "one list: the Render library's");
+    assert!(h.app.preferences.library_favorites.is_empty());
+    run(&mut h, "library.entry.favorite", json!({"entry": looks[0], "favorite": false}));
+    assert_eq!(h.app.preferences.render_library_favorites, before);
+    run(&mut h, "appearance.favorite", json!({"look": starred["look"], "favorite": true}));
+    assert_eq!(h.app.preferences.render_library_favorites, with_star, "the Appearance panel's star is the same one");
+}

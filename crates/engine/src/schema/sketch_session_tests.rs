@@ -260,7 +260,10 @@ fn the_types_read_each_key_as_the_handler_does() {
     // sketch.dimension_text: `at` is read only without `reset: true`.
     assert!(messages("sketch.dimension_text", json!({"dimension": "d1", "reset": true, "at": "anywhere"})).is_empty());
     assert!(messages("sketch.dimension_text", json!({"dimension": "d1", "reset": true})).is_empty());
-    assert_eq!(messages("sketch.dimension_text", json!({"dimension": "d1", "reset": false, "at": 1})), ["`at` must be a point [x, y]"]);
+    assert_eq!(
+        messages("sketch.dimension_text", json!({"dimension": "d1", "reset": false, "at": 1})),
+        ["`at` must be a point [x, y] of numbers (each below 1e9 in size)"]
+    );
     assert_eq!(messages("sketch.dimension_text", json!({"dimension": "d1", "reset": "yes"})), ["`reset` must be true or false"]);
     assert!(messages("sketch.dimension_text", json!({"dimension": "d1", "at": {"x": 1, "y": 2}})).is_empty());
 
@@ -279,9 +282,18 @@ fn the_types_read_each_key_as_the_handler_does() {
     assert!(messages("sketch.move_points", json!({"moves": [{"point": "origin", "to": [0, 0], "bogus": 1}]})).is_empty());
     assert_eq!(messages("sketch.move_points", json!({"moves": []})), ["`moves` must be a list of {point | near, to}"]);
     assert_eq!(messages("sketch.move_points", json!({"moves": "origin"})), ["`moves` must be a list of {point | near, to}"]);
-    assert_eq!(messages("sketch.move_points", json!({"moves": [{"point": "origin"}]})), ["moves[0]: `to` must be a point [x, y]"]);
-    assert_eq!(messages("sketch.move_points", json!({"moves": [{"to": [1], "point": "origin"}]})), ["moves[0]: `to` must be a point [x, y]"]);
-    assert_eq!(messages("sketch.move_points", json!({"moves": [{"to": [1, 2], "near": null}]})), ["moves[0]: `near` must be a point [x, y]"]);
+    assert_eq!(
+        messages("sketch.move_points", json!({"moves": [{"point": "origin"}]})),
+        ["moves[0]: `to` must be a point [x, y] of numbers (each below 1e9 in size)"]
+    );
+    assert_eq!(
+        messages("sketch.move_points", json!({"moves": [{"to": [1], "point": "origin"}]})),
+        ["moves[0]: `to` must be a point [x, y] of numbers (each below 1e9 in size)"]
+    );
+    assert_eq!(
+        messages("sketch.move_points", json!({"moves": [{"to": [1, 2], "near": null}]})),
+        ["moves[0]: `near` must be a point [x, y] of numbers (each below 1e9 in size)"]
+    );
     assert_eq!(messages("sketch.move_points", json!({"moves": [{"to": [1, 2], "point": 5}]})), ["`point` must be a point reference"]);
     assert_eq!(
         messages("sketch.move_points", json!({"moves": [{"to": [1, 2], "point": "origin"}, {"to": [1, 2], "point": 5}]})),

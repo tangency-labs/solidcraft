@@ -216,6 +216,13 @@ pub enum Profile {
     Table {
         points: Vec<(f64, f64)>,
     },
+    /// A table whose segments ease: over segment `i`, at the fraction `τ` of its time, the value
+    /// has gone `a·τ + b·τ² + c·τ³` of the way to the next point, with `blends[i] = [a, b, c]`
+    /// (a segment without one is linear). Speed and acceleration are those of the cubic.
+    Eased {
+        points: Vec<(f64, f64)>,
+        blends: Vec<[f64; 3]>,
+    },
 }
 
 impl Profile {
@@ -264,6 +271,32 @@ impl Profile {
                     })
                     .unwrap_or((last.1, 0.0, 0.0))
             }
+            Profile::Eased { points, blends } => {
+                let (Some(first), Some(last)) = (points.first(), points.last()) else { return (0.0, 0.0, 0.0) };
+                if t <= first.0 {
+                    return (first.1, 0.0, 0.0);
+                }
+                if t >= last.0 {
+                    return (last.1, 0.0, 0.0);
+                }
+                points
+                    .windows(2)
+                    .enumerate()
+                    .find_map(|(i, w)| {
+                        let (a, b) = (w.first()?, w.get(1)?);
+                        (t >= a.0 && t < b.0).then(|| {
+                            let [p, q, r] = blends.get(i).copied().unwrap_or([1.0, 0.0, 0.0]);
+                            let (time, span) = (b.0 - a.0, b.1 - a.1);
+                            let tau = (t - a.0) / time;
+                            (
+                                a.1 + span * tau * (p + tau * (q + tau * r)),
+                                span / time * (p + tau * (2.0 * q + tau * 3.0 * r)),
+                                span / (time * time) * (2.0 * q + tau * 6.0 * r),
+                            )
+                        })
+                    })
+                    .unwrap_or((last.1, 0.0, 0.0))
+            }
         }
     }
 
@@ -276,11 +309,16 @@ impl Profile {
             Profile::Harmonic { offset, amplitude, frequency, phase } => {
                 fin(*offset) && fin(*amplitude) && fin(*frequency) && fin(*phase) && frequency.abs() < 1e6
             }
-            Profile::Table { points } => {
+            Profile::Table { points } | Profile::Eased { points, .. } => {
                 if points.is_empty() || points.len() > MAX_PROFILE_POINTS {
                     return Err(format!("a table needs 1 to {MAX_PROFILE_POINTS} points"));
                 }
-                points.iter().all(|(t, v)| fin(*t) && fin(*v))
+                let blends_ok = match self {
+                    Profile::Eased { blends, .. } => blends.len() < points.len() && blends.iter().flatten().all(|x| fin(*x)),
+                    _ => true,
+                };
+                blends_ok
+                    && points.iter().all(|(t, v)| fin(*t) && fin(*v))
                     && points.windows(2).all(|w| matches!((w.first(), w.get(1)), (Some(a), Some(b)) if b.0 > a.0))
             }
         };

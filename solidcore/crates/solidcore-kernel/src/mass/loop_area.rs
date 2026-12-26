@@ -531,6 +531,87 @@ fn shifted(p: [Ivl; 2], s: (Ivl, Ivl)) -> [Ivl; 2] {
     ]
 }
 
+/// The curves' part of the loop's area enclosed with no cells, where every curve is a
+/// polyline (degree 1) or a chain of conic arcs (degree 2, each interior knot at least
+/// double, so each span's three control points are its own), clamped, every weight
+/// positive: `None` for any other curve. Each span runs from its first control point `A` to
+/// its last `C`; its integral is the chord's, `((A_x - x0) + (C_x - x0)) (C_y - A_y) / 2`,
+/// plus the area between the arc and the chord. A conic arc of positive weights lies in its
+/// control triangle `A B C`, so the region between it and its chord does too, traversed in
+/// the triangle's sense: that area lies between 0 and the triangle's signed area
+/// `((B - A) x (C - A)) / 2`. A line's span has none. A curve taken backwards negates its
+/// part; `shift(i)` translates curve `i`, as in [`area_sign`]. Everything is enclosed in
+/// rounded intervals, so the enclosure holds the exact area.
+fn chords_and_bulges(
+    curves: &[(&NurbsCurve, bool)],
+    shift: &impl Fn(usize) -> (Ivl, Ivl),
+    x0: Ivl,
+) -> Option<Ivl> {
+    let half = Ivl::from(0.5);
+    let mut sum = Ivl::from(0.0);
+    for (i, &(cn, forwards)) in curves.iter().enumerate() {
+        let p = cn.p;
+        let spans_whole = cn.n.checked_sub(1).and_then(|m| m.checked_rem(p));
+        if !(p == 1 || p == 2)
+            || cn.n < p + 1
+            || cn.pw.len() != 4 * cn.n
+            || cn.u.len() != cn.n + p + 1
+            || spans_whole != Some(0)
+        {
+            return None;
+        }
+        // clamped, and every interior knot of multiplicity exactly p: the curve is
+        // continuous, and an arc's spans are its control triples
+        let (first, last) = (*cn.u.first()?, *cn.u.last()?);
+        let interior_end = cn.u.len().checked_sub(p + 1)?;
+        let head = cn.u.get(..=p)?;
+        let tail = cn.u.get(interior_end..)?;
+        let interior = cn.u.get(p + 1..interior_end)?;
+        if head.iter().any(|&x| x != first) || tail.iter().any(|&x| x != last) {
+            return None;
+        }
+        if interior.chunk_by(|a, b| a == b).any(|run| run.len() != p) {
+            return None;
+        }
+        let (sx, sy) = shift(i);
+        let mut points = Vec::new();
+        for c in cn.pw.chunks_exact(4) {
+            let &[x, y, _, w] = c else {
+                return None;
+            };
+            if !(w > 0.0 && w.is_finite()) {
+                return None;
+            }
+            let w = Ivl::from(w);
+            points.push([Ivl::from(x) / w + sx, Ivl::from(y) / w + sy]);
+        }
+        let mut part = Ivl::from(0.0);
+        // each span from its first control point `a` (index s) to its last `c` (s + p),
+        // through `b` (s + 1) for an arc
+        let mut s = 0_usize;
+        let mut a = *points.get(s)?;
+        loop {
+            let next = s.checked_add(p)?;
+            let Some(&c) = points.get(next) else {
+                break;
+            };
+            part = part + ((a[0] - x0) + (c[0] - x0)) * (c[1] - a[1]) * half;
+            if p == 2 {
+                let b = *points.get(s.checked_add(1)?)?;
+                let t = ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) * half;
+                part = part + Ivl::new(t.lo.min(0.0), t.hi.max(0.0));
+            }
+            a = c;
+            s = next;
+        }
+        if !forwards {
+            part = Ivl::new(-part.hi, -part.lo);
+        }
+        sum = sum + part;
+    }
+    (sum.lo.is_finite() && sum.hi.is_finite()).then_some(sum)
+}
+
 /// [`lifted_loop_area_sign`]; [`loop_area_sign`] with no shifts.
 fn area_sign(
     k: &Kernel,
@@ -562,6 +643,22 @@ fn area_sign(
     let mut fixed = Ivl::from(0.0);
     for ((_, p), (q, _)) in loop_ends.iter().zip(loop_ends.iter().cycle().skip(1)) {
         fixed = fixed + ((p[0] - x0) + (q[0] - x0)) * (q[1] - p[1]) * Ivl::from(0.5);
+    }
+
+    // a loop of lines and conic arcs, each in its control triangle, decides at once
+    if let Some(quick) = chords_and_bulges(curves, &shift, x0) {
+        let t = fixed + quick;
+        let area = LoopArea {
+            lo: t.lo,
+            hi: t.hi,
+            cells: 0,
+        };
+        if t.lo > 0.0 && t.hi.is_finite() {
+            return Ok(LoopAreaSign::Positive(area));
+        }
+        if t.hi < 0.0 && t.lo.is_finite() {
+            return Ok(LoopAreaSign::Negative(area));
+        }
     }
 
     let mut cells: Vec<Cell> = Vec::new();
@@ -940,6 +1037,77 @@ mod tests {
             LoopAreaSign::Negative(a) => assert!(holds(&a, -area), "{a:?} misses {}", -area),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// A circle of radius 3 far from the origin, as four quarter arcs and as one curve of
+    /// four arcs (double interior knots), decides from its chords and arcs' triangles with no
+    /// cell, its enclosure holding `9 pi`, either way round; a polyline square too.
+    #[test]
+    fn a_circle_of_conic_arcs_decides_with_no_cell() {
+        let k = Kernel::default();
+        let (cx, cy, r) = (1e3, -2e3, 3.0);
+        let area = std::f64::consts::PI * r * r;
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        // the quarter arcs from angle 0 round to 360, each turned a quarter from the last
+        let corners = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)];
+        let arc = |q: usize| {
+            let (ax, ay) = corners[q];
+            let (bx, by) = corners[(q + 1) % 4];
+            NurbsCurve {
+                p: 2,
+                n: 3,
+                u: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                pw: vec![
+                    cx + r * ax,
+                    cy + r * ay,
+                    0.0,
+                    1.0,
+                    (cx + r * (ax + bx)) * w,
+                    (cy + r * (ay + by)) * w,
+                    0.0,
+                    w,
+                    cx + r * bx,
+                    cy + r * by,
+                    0.0,
+                    1.0,
+                ],
+            }
+        };
+        let arcs: Vec<NurbsCurve> = (0..4).map(arc).collect();
+        let mut pw = Vec::new();
+        for (q, a) in arcs.iter().enumerate() {
+            pw.extend_from_slice(&a.pw[if q == 0 { 0 } else { 4 }..]);
+        }
+        let whole = NurbsCurve {
+            p: 2,
+            n: 9,
+            u: vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0],
+            pw,
+        };
+        let ccw: Vec<(&NurbsCurve, bool)> = arcs.iter().map(|a| (a, true)).collect();
+        let cw: Vec<(&NurbsCurve, bool)> = arcs.iter().rev().map(|a| (a, false)).collect();
+        for (lp, sign) in [
+            (ccw, 1.0),
+            (cw, -1.0),
+            (vec![(&whole, true)], 1.0),
+            (vec![(&whole, false)], -1.0),
+        ] {
+            match area_sign(&k, &lp, &[]).unwrap() {
+                LoopAreaSign::Positive(a) if sign > 0.0 => {
+                    assert!(holds(&a, area) && a.cells == 0, "{a:?}");
+                }
+                LoopAreaSign::Negative(a) if sign < 0.0 => {
+                    assert!(holds(&a, -area) && a.cells == 0, "{a:?}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        // a knot of multiplicity one in an arc chain is left to the cells
+        let mut single = whole.clone();
+        single.u = vec![0.0, 0.0, 0.0, 1.0, 2.0, 2.0, 2.5, 3.0, 3.0, 4.0, 4.0, 4.0];
+        let x0 = Ivl::from(0.0);
+        let zero = Ivl::from(0.0);
+        assert!(chords_and_bulges(&[(&single, true)], &|_| (zero, zero), x0).is_none());
     }
 
     /// Loops of area 0 never decide: a curve and its way back, and a figure of eight of two

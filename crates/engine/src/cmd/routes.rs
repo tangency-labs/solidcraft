@@ -40,8 +40,9 @@ pub(super) const EDIT_DOC: &str = "route: id|name; anchors?: [{occurrence, point
 
 pub(super) const BODY_DOC: &str = "route: id|name (a route with its od, or a ribbon section); name?, body_name? → the Cable \
 feature: the route's cable swept where the parts are placed, rebuilt as joints move them. A route with lengths lays the shape \
-route.check solves; one without, its anchors with their rounded corners. A ribbon sweeps its rectangle, its face turned as \
-its anchors hold it. Top assembly only";
+route.check solves; one without, its anchors with their rounded corners; corner_radius? (mm, a route without lengths) also \
+rounds every corner it leaves sharp, for the body only, smaller where that does not fit (named in the warning). A ribbon \
+sweeps its rectangle, its face turned as its anchors hold it. Top assembly only";
 pub(super) const DELETE_DOC: &str = "route: id|name → route (the deleted id). One undo step";
 pub(super) const ACCEPT_DOC: &str = "route: id|name (a route with its lengths) → route, name, spans, length_mm: the cable's \
 solved shape where the parts are placed now, kept on the route as the installation the user accepted. Route Check's pose chain \
@@ -134,6 +135,11 @@ fn route_index(s: &Session, key: &Value, cmd: &str) -> Result<usize> {
             .map(|(i, route)| (route.id, i)),
     )?
     .ok_or_else(|| bad(cmd, format!("no route `{key}`")))
+}
+
+/// The id of the saved route `key` names (an id or a name), as `route_index` finds it.
+pub(crate) fn route_id(s: &Session, key: &Value, cmd: &str) -> Result<u64> {
+    route_index(s, key, cmd).map(|i| s.doc.cable_routes[i].id)
 }
 
 /// A saved anchor needs one exact placement. An occurrence reference selects that leaf
@@ -389,12 +395,17 @@ impl Session {
     /// The saved routes the view draws, at the pose the world shows: each healthy route's
     /// centreline — its marked corners' arcs where they construct and fit at that pose,
     /// else its anchors' own polyline — while a route with invalid bend inputs or a broken
-    /// anchor is left out until it is repaired. The anchors ride the placements the view
-    /// shows, as component origins do.
+    /// anchor is left out until it is repaired, and so is a route the browser hides (its own
+    /// eye, or the Cable routes folder's). The anchors ride the placements the view shows, as
+    /// component origins do.
     pub fn shown_routes(&self) -> Vec<(String, Vec<Vec3>)> {
         const STEPS: usize = 16;
         let mut out = Vec::with_capacity(self.doc.cable_routes.len());
-        for route in &self.doc.cable_routes {
+        // The routes folder's eye hides them all, a route's own eye that route (#3719).
+        if self.folder_hidden("c0/routes") {
+            return out;
+        }
+        for route in self.doc.cable_routes.iter().filter(|r| !self.visibility.hidden_routes.contains(&r.id)) {
             let Ok(bends) = Bends::saved(&route.anchors, None, &route.name, "route.show") else { continue };
             // Every anchor resolves, or the route draws nothing: a partial line would stand
             // for a part of the route the design no longer has.
@@ -581,13 +592,14 @@ pub(super) fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let index = route_index(s, &key, cmd)?;
     let id = s.doc.cable_routes[index].id;
     s.doc_mut().cable_routes.remove(index);
+    s.visibility.hidden_routes.retain(|h| *h != id);
     super::typed_reply(cmd, RouteDeleted { route: id, param_warnings: Vec::new() })
 }
 
 /// `route.body`: a Cable feature for a saved route, in the top assembly's timeline.
 pub(super) fn body(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "route.body";
-    let params: RouteBodyParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let params: RouteBodyParams = crate::schema::read(cmd, p)?;
     let key = params.route.clone().ok_or_else(|| bad(cmd, "`route` must be an id or a name"))?;
     let index = route_index(s, &key, cmd)?;
     let route = &s.doc.cable_routes[index];
@@ -597,6 +609,20 @@ pub(super) fn body(s: &mut Session, p: &Value) -> Result<Value> {
     if route.section.is_none() && !route.od.is_some_and(|d| d.is_finite() && d > 0.0) {
         return Err(bad(cmd, format!("route `{}` has no outside diameter: give it one with route.edit od", route.name)));
     }
-    let kind = solidcraft_doc::FeatureKind::CableBody { route: route.id };
+    if let Some(r) = params.corner_radius {
+        if !(r.is_finite() && r > 0.0) {
+            return Err(bad(cmd, "`corner_radius` must be a radius above 0 mm"));
+        }
+        if route.lengths.is_some() {
+            return Err(bad(
+                cmd,
+                format!(
+                    "route `{}` holds its cable's lengths, so its body is the cable's solved shape: `corner_radius` rounds only a route without lengths",
+                    route.name
+                ),
+            ));
+        }
+    }
+    let kind = solidcraft_doc::FeatureKind::CableBody { route: route.id, corner_radius: params.corner_radius };
     super::super::features::add_feature(s, p, kind)
 }

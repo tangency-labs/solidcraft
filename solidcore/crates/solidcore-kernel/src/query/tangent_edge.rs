@@ -4333,6 +4333,32 @@ pub fn crease_turns(
     e: EdgeId,
     smooth: f64,
 ) -> Result<Vec<(f64, crate::math::Point3)>> {
+    crease_turns_with(k, b, e, smooth, true)
+}
+
+/// [`crease_turns`] by the interval sampler alone, the f64 pre-scan
+/// ([`crease_keeps_its_side`]) skipped: what the pre-scan must agree with (tests).
+///
+/// # Errors
+///
+/// As [`crease_turns`].
+#[doc(hidden)]
+pub fn crease_turns_sampled(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    smooth: f64,
+) -> Result<Vec<(f64, crate::math::Point3)>> {
+    crease_turns_with(k, b, e, smooth, false)
+}
+
+fn crease_turns_with(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    smooth: f64,
+    prescan: bool,
+) -> Result<Vec<(f64, crate::math::Point3)>> {
     if !(smooth > 0.0 && smooth < std::f64::consts::FRAC_PI_2) {
         return Err(invalid("a smooth angle in (0, pi / 2)"));
     }
@@ -4365,7 +4391,7 @@ pub fn crease_turns(
         ));
     }
     let open = det::sin(smooth);
-    if crease_keeps_its_side(k, b, e, &pair, &breaks, open)? {
+    if prescan && crease_keeps_its_side(k, b, e, &pair, &breaks, open)? {
         return Ok(Vec::new());
     }
     let mut since_poll = POLL_POINTS;
@@ -4470,6 +4496,83 @@ fn surface_normal_at(k: &Kernel, b: &Brep, eu: EdgeuseId, t: f64) -> Result<Opti
     )
 }
 
+/// The normal `S_u x S_v` of use `u`'s net (the surface the interval sampler reads) at the
+/// point of its pcurve at `t`, in f64, times the net's weight to the fourth (a positive
+/// factor): `(A_u w - A w_u) x (A_v w - A w_v)`. The pcurve's point is clamped to the net's
+/// domain where the face's evaluator clamps (`Use::uv_box`). `None` where the use has no
+/// pcurve or the net's knots do not reach the point.
+///
+/// # Errors
+///
+/// The pcurve's evaluator's.
+fn net_normal_at(k: &Kernel, b: &Brep, u: &Use, t: f64) -> Result<Option<Vec3>> {
+    let Some(pcurve) = eu1::uv_trim_curve(b, u.eu)?.0 else {
+        return Ok(None);
+    };
+    let Some(at) = pcurve.evaluate(k, t, 0, true, false)?.first().copied() else {
+        return Ok(None);
+    };
+    let n = &u.net;
+    let (mut x, mut y) = (at.x, at.y);
+    if u.clamps && !u.plane {
+        let (Some((u0, u1)), Some((v0, v1))) = (domain(&n.u, n.p), domain(&n.v, n.q)) else {
+            return Ok(None);
+        };
+        // (a domain that is not an ordered pair of numbers is no net to read: the sampler
+        // decides; `max`/`min`, not `clamp`, which panics on one)
+        if !(u0 <= u1 && v0 <= v1) {
+            return Ok(None);
+        }
+        x = x.max(u0).min(u1);
+        y = y.max(v0).min(v1);
+    }
+    let (su, sv) = (
+        crate::eval::plan::span_of(&n.u, n.p, n.nu, x),
+        crate::eval::plan::span_of(&n.v, n.q, n.nv, y),
+    );
+    let (Some([bu, dbu]), Some([bv, dbv])) = (
+        crate::eval::plan::basis_ders(&n.u, su, n.p, x),
+        crate::eval::plan::basis_ders(&n.v, sv, n.q, y),
+    ) else {
+        return Ok(None);
+    };
+    // the homogeneous point and its two partials
+    let (mut a, mut au, mut av) = ([0.0_f64; 4], [0.0_f64; 4], [0.0_f64; 4]);
+    for i in 0..=n.p {
+        let Some(ri) = (su + i).checked_sub(n.p) else {
+            return Ok(None);
+        };
+        let (Some(&nb), Some(&nd)) = (bu.get(i), dbu.get(i)) else {
+            return Ok(None);
+        };
+        for j in 0..=n.q {
+            let Some(cj) = (sv + j).checked_sub(n.q) else {
+                return Ok(None);
+            };
+            let (Some(&mb), Some(&md)) = (bv.get(j), dbv.get(j)) else {
+                return Ok(None);
+            };
+            let Some(c) = n.pw.get(4 * (ri * n.nv + cj)..4 * (ri * n.nv + cj) + 4) else {
+                return Ok(None);
+            };
+            for (l, &cl) in c.iter().enumerate() {
+                if let (Some(a), Some(au), Some(av)) = (a.get_mut(l), au.get_mut(l), av.get_mut(l))
+                {
+                    *a += nb * mb * cl;
+                    *au += nd * mb * cl;
+                    *av += nb * md * cl;
+                }
+            }
+        }
+    }
+    let [ax, ay, az, w] = a;
+    let [ux, uy, uz, wu] = au;
+    let [vx, vy, vz, wv] = av;
+    let su_w = Vec3::new(ux * w - ax * wu, uy * w - ay * wu, uz * w - az * wu);
+    let sv_w = Vec3::new(vx * w - ax * wv, vy * w - ay * wv, vz * w - az * wv);
+    Ok(Some(su_w.cross(sv_w)))
+}
+
 /// How far past its rounding an f64 reading of a sample must lie before
 /// [`crease_keeps_its_side`] trusts it, relative to the vectors' lengths. The interval
 /// sampler's values are the middles of enclosures a few units in the last place wide, and the
@@ -4509,28 +4612,32 @@ fn crease_keeps_its_side(
     breaks: &[f64],
     open: f64,
 ) -> Result<bool> {
-    // A blend's or a ball patch's net approximates its surface, which the evaluator reads
-    // instead; every other kind with a net is the B-spline surface the net is made of
-    // ([`as_b_spline`]), so the evaluator reads the same surface as the sampler.
-    if pair.a.definition.is_some() || pair.c.definition.is_some() {
-        return Ok(false);
+    // A blend's or a ball patch's net approximates its surface, which the face's evaluator
+    // reads instead: there the net itself is read in f64 ([`net_normal_at`]), the surface the
+    // sampler reads. Every other kind with a net is the B-spline surface the net is made of
+    // ([`as_b_spline`]), so its evaluator reads the same surface as the sampler.
+    let mut on_net = [false; 2];
+    for (net, u) in on_net.iter_mut().zip([&pair.a, &pair.c]) {
+        *net = u.definition.is_some()
+            || eu1::face(b, u.eu)
+                .ok()
+                .flatten()
+                .and_then(|f| b.face(f).ok())
+                .and_then(|f| f.surface.as_ref())
+                .is_none_or(|s| {
+                    matches!(
+                        s.kind(),
+                        SurfaceKind::ProceduralBlend(_) | SurfaceKind::BallPatch(_)
+                    )
+                });
     }
-    for eu in [pair.a.eu, pair.c.eu] {
-        let approximate = eu1::face(b, eu)
-            .ok()
-            .flatten()
-            .and_then(|f| b.face(f).ok())
-            .and_then(|f| f.surface.as_ref())
-            .is_none_or(|s| {
-                matches!(
-                    s.kind(),
-                    SurfaceKind::ProceduralBlend(_) | SurfaceKind::BallPatch(_)
-                )
-            });
-        if approximate {
-            return Ok(false);
+    let normal_at = |b: &Brep, u: &Use, net: bool, t: f64| -> Result<Option<Vec3>> {
+        if net {
+            net_normal_at(k, b, u, t)
+        } else {
+            surface_normal_at(k, b, u.eu, t)
         }
-    }
+    };
     let options = BinormalOptions::default();
     let mut since_poll = POLL_POINTS;
     let mut seen: Option<bool> = None;
@@ -4542,13 +4649,13 @@ fn crease_keeps_its_side(
     };
     let mid = 0.5 * (ivl.min() + ivl.max());
     let mut ways = [0.0_f64; 2];
-    for (way, eu) in ways.iter_mut().zip([pair.a.eu, pair.c.eu]) {
-        let given = match evaluate_binormal(k, b, eu, mid, false, &options) {
+    for ((way, u), net) in ways.iter_mut().zip([&pair.a, &pair.c]).zip(on_net) {
+        let given = match evaluate_binormal(k, b, u.eu, mid, false, &options) {
             Ok(at) => at.face_normal,
             Err(err) if err.is_cancelled() => return Err(err),
             Err(_) => return Ok(false),
         };
-        let own = match surface_normal_at(k, b, eu, mid) {
+        let own = match normal_at(b, u, net, mid) {
             Ok(Some(n)) => n,
             Err(err) if err.is_cancelled() => return Err(err),
             Ok(None) | Err(_) => return Ok(false),
@@ -4580,8 +4687,8 @@ fn crease_keeps_its_side(
             )]
             let t = s0 + (s1 - s0) * (j as f64 / TURN_SAMPLES as f64);
             let (Some(fa), Some(fc)) = (
-                read!(surface_normal_at(k, b, pair.a.eu, t)),
-                read!(surface_normal_at(k, b, pair.c.eu, t)),
+                read!(normal_at(b, &pair.a, on_net[0], t)),
+                read!(normal_at(b, &pair.c, on_net[1], t)),
             ) else {
                 return Ok(false);
             };

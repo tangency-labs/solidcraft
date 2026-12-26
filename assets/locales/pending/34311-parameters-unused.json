@@ -1,0 +1,38 @@
+{
+  "en": {
+    "parameters.redesign.delete_unused": "Delete {count} unused",
+    "parameters.redesign.only_unused": "Only unused parameters"
+  },
+  "ar": {
+    "parameters.redesign.delete_unused": "حذف {count} غير مستخدم",
+    "parameters.redesign.only_unused": "المعلمات غير المستخدمة فقط"
+  },
+  "de": {
+    "parameters.redesign.delete_unused": "{count} unbenutzte löschen",
+    "parameters.redesign.only_unused": "Nur unbenutzte Parameter"
+  },
+  "he": {
+    "parameters.redesign.delete_unused": "מחיקת {count} שאינם בשימוש",
+    "parameters.redesign.only_unused": "רק פרמטרים שאינם בשימוש"
+  },
+  "ja": {
+    "parameters.redesign.delete_unused": "未使用の {count} 件を削除",
+    "parameters.redesign.only_unused": "未使用のパラメータのみ"
+  },
+  "ko": {
+    "parameters.redesign.delete_unused": "사용하지 않는 {count}개 삭제",
+    "parameters.redesign.only_unused": "사용하지 않는 매개변수만"
+  },
+  "vi": {
+    "parameters.redesign.delete_unused": "Xóa {count} tham số không dùng",
+    "parameters.redesign.only_unused": "Chỉ tham số không dùng"
+  },
+  "zh": {
+    "parameters.redesign.delete_unused": "删除 {count} 个未使用项",
+    "parameters.redesign.only_unused": "仅显示未使用的参数"
+  },
+  "fr": {
+    "parameters.redesign.delete_unused": "Supprimer {count} inutilisés",
+    "parameters.redesign.only_unused": "Paramètres inutilisés seulement"
+  }
+}

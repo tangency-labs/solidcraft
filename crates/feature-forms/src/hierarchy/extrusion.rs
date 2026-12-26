@@ -243,17 +243,18 @@ impl Hierarchy {
                 requested.push(edge);
             }
             if let Some(symmetry) = symmetry {
-                let reflected = path
-                    .iter()
-                    .map(|&v| symmetry.partners.get(v).copied().ok_or_else(|| bad("missing edge mirror partner")))
-                    .collect::<Result<Vec<_>>>()?;
-                let first = *reflected.first().ok_or_else(|| bad("empty mirrored edge"))?;
-                let last = *reflected.last().ok_or_else(|| bad("empty mirrored edge"))?;
-                let partner = paths.get(&key(first, last)).ok_or_else(|| bad("the reflected edge is not a logical boundary"))?;
-                if partner != &reflected && !partner.iter().eq(reflected.iter().rev()) {
-                    return Err(bad("the reflected path has a different subdivision"));
+                // The path's mirror image, or each turned copy around a circular axis.
+                let mut reflected = path.clone();
+                for _ in 1..symmetry.order() {
+                    reflected = reflected.into_iter().map(|v| symmetry.image(v)).collect::<Result<_>>()?;
+                    let first = *reflected.first().ok_or_else(|| bad("empty mirrored edge"))?;
+                    let last = *reflected.last().ok_or_else(|| bad("empty mirrored edge"))?;
+                    let partner = paths.get(&key(first, last)).ok_or_else(|| bad("the reflected edge is not a logical boundary"))?;
+                    if partner != &reflected && !partner.iter().eq(reflected.iter().rev()) {
+                        return Err(bad("the reflected path has a different subdivision"));
+                    }
+                    mirrored.extend(reflected.windows(2).map(|pair| key(pair[0], pair[1])));
                 }
-                mirrored.extend(reflected.windows(2).map(|pair| key(pair[0], pair[1])));
             }
         }
         let cage = self.evaluate()?;

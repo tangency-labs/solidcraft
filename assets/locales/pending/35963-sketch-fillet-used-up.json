@@ -1,0 +1,42 @@
+{
+  "en": {
+    "sketch.fillet_used_up": "Fillet: the radius needs all of lines {lines}, so they were removed. A smaller radius later does not bring them back.",
+    "sketch.fillet_used_up_one": "Fillet: the radius needs all of line {lines}, so the line was removed. A smaller radius later does not bring it back.",
+    "sketch.fillet_used_up_released": "Constraints removed too: {names}."
+  },
+  "ar": {
+    "sketch.fillet_used_up": "تقويس: يحتاج نصف القطر إلى كامل الخطوط {lines}، لذلك أُزيلت. لن يعيدها نصف قطر أصغر لاحقًا.",
+    "sketch.fillet_used_up_one": "تقويس: يحتاج نصف القطر إلى كامل الخط {lines}، لذلك أُزيل الخط. لن يعيده نصف قطر أصغر لاحقًا.",
+    "sketch.fillet_used_up_released": "أُزيلت القيود أيضًا: {names}."
+  },
+  "he": {
+    "sketch.fillet_used_up": "עיגול: הרדיוס דורש את כל אורך הקווים {lines}, ולכן הם הוסרו. רדיוס קטן יותר בהמשך לא יחזיר אותם.",
+    "sketch.fillet_used_up_one": "עיגול: הרדיוס דורש את כל אורך הקו {lines}, ולכן הקו הוסר. רדיוס קטן יותר בהמשך לא יחזיר אותו.",
+    "sketch.fillet_used_up_released": "הוסרו גם אילוצים: {names}."
+  },
+  "ja": {
+    "sketch.fillet_used_up": "フィレット: 半径が線 {lines} の全長を必要とするため、これらの線を削除しました。後で半径を小さくしても線は戻りません。",
+    "sketch.fillet_used_up_one": "フィレット: 半径が線 {lines} の全長を必要とするため、線を削除しました。後で半径を小さくしても線は戻りません。",
+    "sketch.fillet_used_up_released": "一緒に削除された拘束: {names}。"
+  },
+  "vi": {
+    "sketch.fillet_used_up": "Bo tròn: bán kính cần toàn bộ các đường {lines} nên chúng đã bị xóa. Sau này giảm bán kính cũng không khôi phục chúng.",
+    "sketch.fillet_used_up_one": "Bo tròn: bán kính cần toàn bộ đường {lines} nên đường này đã bị xóa. Sau này giảm bán kính cũng không khôi phục nó.",
+    "sketch.fillet_used_up_released": "Ràng buộc cũng bị xóa: {names}."
+  },
+  "zh": {
+    "sketch.fillet_used_up": "圆角：半径需要直线 {lines} 的全部长度，因此这些直线已被删除。之后减小半径不会恢复它们。",
+    "sketch.fillet_used_up_one": "圆角：半径需要直线 {lines} 的全部长度，因此该直线已被删除。之后减小半径不会恢复它。",
+    "sketch.fillet_used_up_released": "同时删除的约束：{names}。"
+  },
+  "de": {
+    "sketch.fillet_used_up": "Verrundung: Der Radius braucht die ganzen Linien {lines}, daher wurden sie entfernt. Ein kleinerer Radius bringt sie später nicht zurück.",
+    "sketch.fillet_used_up_one": "Verrundung: Der Radius braucht die ganze Linie {lines}, daher wurde sie entfernt. Ein kleinerer Radius bringt sie später nicht zurück.",
+    "sketch.fillet_used_up_released": "Ebenfalls entfernte Abhängigkeiten: {names}."
+  },
+  "ko": {
+    "sketch.fillet_used_up": "필렛: 반지름에 선 {lines}의 전체 길이가 필요하여 이 선들을 제거했습니다. 나중에 반지름을 줄여도 선은 돌아오지 않습니다.",
+    "sketch.fillet_used_up_one": "필렛: 반지름에 선 {lines}의 전체 길이가 필요하여 선을 제거했습니다. 나중에 반지름을 줄여도 선은 돌아오지 않습니다.",
+    "sketch.fillet_used_up_released": "함께 제거된 구속 조건: {names}."
+  }
+}

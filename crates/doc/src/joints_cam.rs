@@ -1103,6 +1103,7 @@ mod tests {
             base_exprs: Vec::new(),
             starts_at: None,
             constraint: None,
+            center_faces: false,
             dynamics: Vec::new(),
         };
         let occ = |id: u64, grounded: bool| crate::Occurrence {
@@ -1195,6 +1196,7 @@ mod tests {
             base_exprs: Vec::new(),
             starts_at: None,
             constraint: None,
+            center_faces: false,
         };
         let occ = |id: u64, grounded: bool| crate::Occurrence {
             id,
@@ -1256,6 +1258,7 @@ mod tests {
             offset: 0.0,
             lift: Vec::new(),
             carried_cam: false,
+            offset_expr: None,
         };
         let cam_def = Cam { profile: profile_ramp, follower: Follower::Knife, tip: None, reverse: false };
         let err_slider = setup(&doc, &st, &slider_cam_link, &cam_def).unwrap_err();

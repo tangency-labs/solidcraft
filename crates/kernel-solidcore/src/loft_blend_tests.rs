@@ -590,3 +590,42 @@ fn a_section_held_by_position_refuses_a_leave_of_no_length_in_the_apps_words() {
         }
     }
 }
+
+/// The first kernel call of a process gives what the same call gives later. solidcore-ops was told
+/// which fixes to run with only as some call came through SolidCraft's own wrapper, so a blend made
+/// before any of those ran without them, and came out an ulp apart from the same blend made after
+/// (a surface loft through 3D sketch sections). The rest of the process's tests may have made calls
+/// already, so the test runs again in a process of its own.
+#[test]
+fn the_first_blend_of_a_process_is_the_one_made_later() {
+    const ALONE: &str = "SOLIDCRAFT_TEST_FIRST_KERNEL_CALL";
+    if std::env::var_os(ALONE).is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "loft_blend::tests::the_first_blend_of_a_process_is_the_one_made_later", "--nocapture"])
+            .env(ALONE, "1")
+            .output()
+            .unwrap();
+        let (out, err) = (String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+        assert!(result.status.success() && out.contains("1 passed"), "{out}{err}");
+        return;
+    }
+    // An L of two 10 mm legs to the same L moved 10 along its first leg.
+    let stations = 41;
+    let section = |x: f64| -> Vec<Frame> {
+        solidcore_ops::sweep::railed::point_frames(&[[x, 0.0, 0.0], [x + 10.0, 0.0, 0.0], [x + 10.0, 10.0, 0.0]], [10.0, 0.0, 0.0], stations)
+            .unwrap()
+            .into_iter()
+            .map(|f| Frame { p: f.p.into(), leave: f.leave.into(), bend: f.bend.into(), bend_change: f.bend_change.into() })
+            .collect()
+    };
+    let sections = [section(0.0), section(10.0)];
+    let made = || {
+        let body = loft_blend(&sections, [Continuity::G0, Continuity::G0], [0.0, 0.0], stations).unwrap();
+        (body.record().clone(), solidcore_ops::session::fixes())
+    };
+    let first = made();
+    solidcraft_smlib::start();
+    let later = made();
+    assert_eq!(first.1, later.1, "the fixes the calls ran with");
+    assert_eq!(first.0, later.0, "the blends made");
+}

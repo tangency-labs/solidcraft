@@ -712,6 +712,13 @@ pub(crate) mod surface_ruled {
     mod tests;
 }
 #[path = "."]
+pub(crate) mod surface_tspline {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::surface_tspline::*;
+    #[path = "surface_tspline_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod sweep_clearance {
     #[allow(unused_imports)]
     pub use solidcraft_engine::schema::sweep_clearance::*;

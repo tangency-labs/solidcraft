@@ -25,7 +25,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("selection.delete", "De
     .contract(&DELETE_CONTRACT)
     .output(output_schema_for::<SelectionDeleteResult>)
     .params(
-        "items?: [selection items including {type: joint_origin, name}]; components?, occurrences?, canvases?, point_clouds?, joints?: [ids or names] (an occurrence goes alone while its component has others; a component's last occurrence takes the component with it, with its subcomponents, occurrences and features, as component.delete does);preserve_projection_link?: bool (default false, passed to sketch.delete including dry_run); dry_run?: bool → deleted, emptied_ink_sketches (if any), deleted_occurrences (if any: [{occurrence, name}], those asked for and those their component took), deleted_joints, deleted_joint_origins (if any, by name), would_fail, skipped (one undo step). With a drawing open, items are its views, annotations (feature control frames and datum features too), tables, placed symbols and placed images ({type: drawing, drawing, object}); each view takes its annotations and placed symbols with it; a view with views projected or cut from it is refused, naming them, unless they are in items or contents: delete takes them too → views, dimensions, balloons, notes, tables, centre_marks, centre_lines, centre_circles, tags, placed_symbols, sketches, fills, images?, feature_frames?, datum_features?: [the ids that went], deleted: the names of the views that went with those asked for",
+        "items?: [selection items including {type: joint_origin, name}]; components?, occurrences?, canvases?, point_clouds?, joints?: [ids or names] (an occurrence goes alone while its component has others; a component's last occurrence takes the component with it, with its subcomponents, occurrences and features, as component.delete does);preserve_projection_link?: bool (default false, passed to sketch.delete including dry_run); dry_run?: bool → deleted, emptied_ink_sketches (if any), deleted_occurrences (if any: [{occurrence, name}], those asked for and those their component took), deleted_joints, deleted_joint_origins (if any, by name), would_fail, would_fail_joints (if any: names of joints and mates that solved and now cannot, a lost face or origin), skipped (one undo step). With a drawing open, items are its views, annotations (feature control frames, datum features and weld annotations too), tables, placed symbols and placed images ({type: drawing, drawing, object}); each view takes its annotations and placed symbols with it; a view with views projected or cut from it is refused, naming them, unless they are in items or contents: delete takes them too → views, dimensions, balloons, notes, tables, centre_marks, centre_lines, centre_circles, tags, placed_symbols, sketches, fills, images?, feature_frames?, datum_features?, weld_annotations?: [the ids that went], deleted: the names of the views that went with those asked for",
     )];
 
 /// Run another command's body inside this one (so the whole delete is one undo step).
@@ -34,6 +34,11 @@ fn sub(s: &mut Session, id: &str, p: Value) -> Result<Value> {
     let r = spec.run_nested(s, &p)?;
     s.refresh();
     Ok(r)
+}
+
+/// The sketch patterns `sketch.delete` says it released (#39672).
+fn released_patterns(reply: &Value) -> Vec<String> {
+    crate::params::string_list_or_default(reply, "released_patterns")
 }
 
 /// `component.delete` of each of `components` inside this command, as [`sub`] would run it for
@@ -66,7 +71,12 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         // What the check computes is kept where this session keeps it (a check run ahead, off a
         // front end's window thread), so the delete itself finds it there (#9917).
         t.model.keep(s.model.kept());
-        return apply(&mut t, p);
+        let mut would = apply(&mut t, p)?;
+        // Nothing was released: a front end tells of a release beside an Undo for it.
+        if let Some(reply) = would.as_object_mut() {
+            reply.remove("released_patterns");
+        }
+        return Ok(would);
     }
     // A delete that is refused part-way puts the design back, and with it the selection: an item
     // that went before the refusal (a joint origin, an occurrence) is there again, still selected.
@@ -115,7 +125,9 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
             .iter()
             .map(|item| match item {
                 Sel::SketchCurve { id, sketch: target } if target.is_none() || *target == sketch => Ok(id.clone()),
-                Sel::SketchPoint { id } | Sel::SketchConstraint { id } => Ok(id.clone()),
+                // A point named in another sketch (`<sketch id>:<point id>`) is refused as a curve is.
+                Sel::SketchPoint { id } if Sel::point_sketch(id).is_none_or(|(named, _)| Some(named) == sketch) => Ok(id.clone()),
+                Sel::SketchConstraint { id } => Ok(id.clone()),
                 _ => Err(bad(cmd, "sketch geometry must belong to the active sheet sketch")),
             })
             .collect::<Result<Vec<_>>>()?;
@@ -123,15 +135,17 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
             keep_shared_ends(&sk, &mut entities);
         }
         let spec = super::find_command("sketch.delete").ok_or_else(|| EngineError::UnknownCommand("sketch.delete".into()))?;
-        spec.run_nested_continuing(s, &json!({"entities":entities}))?;
+        let gone = spec.run_nested_continuing(s, &json!({"entities":entities}))?;
         return serde_json::to_value(SelectionDeleteResult {
             deleted: Vec::new(),
             emptied_ink_sketches: Vec::new(),
+            released_patterns: released_patterns(&gone),
             deleted_occurrences: Vec::new(),
             deleted_joints: Vec::new(),
             deleted_joint_origins: Vec::new(),
             bodies: Vec::new(),
             would_fail: Vec::new(),
+            would_fail_joints: Vec::new(),
             skipped: Vec::new(),
             views: None,
             dimensions: None,
@@ -145,6 +159,7 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
             placed_symbols: None,
             feature_frames: None,
             datum_features: None,
+            weld_annotations: None,
             sketches: None,
             fills: None,
             images: None,
@@ -157,7 +172,7 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
     let open = s.drawing(cmd)?.clone();
     let (mut views, mut dimensions, mut balloons, mut notes, mut centre_marks, mut centre_lines, mut centre_circles, mut tags, mut placed) =
         (BTreeSet::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let (mut images, mut frames, mut datums) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut images, mut frames, mut datums, mut welds) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut tables = Vec::new();
     for item in items {
         let Sel::Drawing { drawing, object } = item else { return Err(model()) };
@@ -189,6 +204,8 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
             frames.push(*object);
         } else if open.datum_feature(*object).is_some() {
             datums.push(*object);
+        } else if open.weld_annotation(*object).is_some() {
+            welds.push(*object);
         } else if open.tables.by_id(*object).is_some() {
             tables.push(*object);
         } else {
@@ -207,6 +224,7 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
         && images.is_empty()
         && frames.is_empty()
         && datums.is_empty()
+        && welds.is_empty()
         && tables.is_empty()
     {
         return Err(bad(cmd, "nothing to delete"));
@@ -270,6 +288,9 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
     gone.datum_features.extend(datums);
     gone.datum_features.sort_unstable();
     gone.datum_features.dedup();
+    gone.weld_annotations.extend(welds);
+    gone.weld_annotations.sort_unstable();
+    gone.weld_annotations.dedup();
     gone.tables.extend(tables);
     gone.tables.sort_unstable();
     gone.tables.dedup();
@@ -284,11 +305,13 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
     let reply = SelectionDeleteResult {
         deleted: also,
         emptied_ink_sketches: Vec::new(),
+        released_patterns: Vec::new(),
         deleted_occurrences: Vec::new(),
         deleted_joints: Vec::new(),
         deleted_joint_origins: Vec::new(),
         bodies: Vec::new(),
         would_fail: Vec::new(),
+        would_fail_joints: Vec::new(),
         skipped: Vec::new(),
         views: Some(listed(&gone.views)),
         dimensions: Some(listed(&gone.dimensions)),
@@ -302,6 +325,7 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
         placed_symbols: Some(listed(&gone.placed_symbols)),
         feature_frames: (!gone.feature_frames.is_empty()).then(|| listed(&gone.feature_frames)),
         datum_features: (!gone.datum_features.is_empty()).then(|| listed(&gone.datum_features)),
+        weld_annotations: (!gone.weld_annotations.is_empty()).then(|| listed(&gone.weld_annotations)),
         sketches: Some(listed(&gone.sketches)),
         fills: Some(listed(&gone.fills)),
         images: (!gone.images.is_empty()).then(|| listed(&gone.images)),
@@ -322,6 +346,67 @@ pub(crate) fn in_drawing(s: &Session, p: &Value) -> bool {
     named || s.sheet_sketching()
 }
 
+/// How many of the selected edges a refusal looks up the faces of: a box select can hold
+/// thousands, and a front end shows the first reason.
+const MAX_NAMED_EDGES: usize = 16;
+
+/// Why edge `index` of `body`, picked at `point`, isn't deleted, naming the faces beside it to
+/// pick instead (#36037): a hole's wall for the hole's rim, else the two faces by their kind.
+/// `None` when the pick is no longer on that edge or a face beside it has no useful name.
+fn edge_refusal(s: &Session, body: &str, index: usize, point: Vec3) -> Option<String> {
+    let world = s.world_state().ok()?;
+    let body = &world.body(body)?.body;
+    if !solidcraft_kernel::points::stored_edge(body, index, [point.x, point.y, point.z]).ok()? {
+        return None;
+    }
+    let topology = body.topology();
+    let faces = topology.edge_faces(index);
+    // A whole circle between two faces, one of them the inside of a cylinder. The foot of a boss
+    // is such a circle too, on the cylinder's outside.
+    let whole_circle = topology.edge_vertices(index).is_some_and(|[a, b]| a == b) && solidcraft_kernel::edge_circle(body, index).is_some();
+    if whole_circle && faces.len() == 2 && faces.iter().any(|&f| solidcraft_kernel::cylinder_between_rims(body, f).is_some_and(|c| c.internal)) {
+        return Some(
+            "an edge can't be deleted on its own: select the hole's wall, the cylindrical face inside the hole, and delete that instead".into(),
+        );
+    }
+    let names = faces.iter().map(|&f| face_in_words(body, f)).collect::<Option<Vec<_>>>()?;
+    let pick = match names.as_slice() {
+        [one] => format!("the {one} it is on"),
+        [a, b] if a == b => format!("either {a} beside it"),
+        [a, b] => format!("the {a} or the {b} beside it"),
+        _ => return None,
+    };
+    Some(format!("an edge can't be deleted on its own: select {pick}, and delete that instead"))
+}
+
+/// Face `face` of `body` as a user finds it in the view: its kind, and the axis a flat one faces
+/// along. `None` for a surface with no everyday name.
+fn face_in_words(body: &solidcraft_kernel::Body, face: usize) -> Option<String> {
+    use solidcraft_kernel::{FaceSurface, FaceSurfaceKind};
+    const AXES: [(&str, [f64; 3]); 6] = [
+        ("+X", [1.0, 0.0, 0.0]),
+        ("-X", [-1.0, 0.0, 0.0]),
+        ("+Y", [0.0, 1.0, 0.0]),
+        ("-Y", [0.0, -1.0, 0.0]),
+        ("+Z", [0.0, 0.0, 1.0]),
+        ("-Z", [0.0, 0.0, -1.0]),
+    ];
+    let FaceSurfaceKind::Analytic(surface) = solidcraft_kernel::face_surface_kind(body, face) else { return None };
+    Some(match surface {
+        FaceSurface::Plane { normal, .. } => {
+            let n = normal.vec();
+            match AXES.iter().find(|(_, axis)| solidcraft_kernel::points::same_direction([n.x, n.y, n.z], *axis)) {
+                Some((name, _)) => format!("flat face facing {name}"),
+                None => "sloping flat face".into(),
+            }
+        }
+        FaceSurface::Cylinder { .. } => "cylindrical face".into(),
+        FaceSurface::Cone { .. } => "conical face".into(),
+        FaceSurface::Sphere { .. } => "spherical face".into(),
+        FaceSurface::Torus { .. } => "torus face".into(),
+    })
+}
+
 /// The delete itself, on `s`: the session, or for `dry_run` a scratch copy of it, which is why
 /// it is apart from `delete`. When nothing could be deleted, the error is the first reason
 /// something was skipped.
@@ -335,13 +420,14 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         // however many (the 10000-item cap is for lists a caller sends). A locked body stays, as
         // it does when the selection names it (the app leaves it out).
         // The scope itself, not whatever the session has selected now.
-        let locked: std::collections::HashSet<&str> = s.visibility.locked_bodies.iter().map(String::as_str).collect();
+        // A body goes from every placement of its part, so one locked on any of them stays.
+        let locked: std::collections::HashSet<String> = s.own_body_names(s.visibility.locked_bodies.clone()).into_iter().collect();
         let mut items: Vec<Sel> =
-            s.shown_body_names()?.into_iter().filter(|name| !locked.contains(name.as_str())).map(|name| Sel::Body { name }).collect();
+            s.own_body_names(s.shown_body_names()?).into_iter().filter(|name| !locked.contains(name)).map(|name| Sel::Body { name }).collect();
         // Any items named beside the scope go too.
         if let Some(Value::Array(a)) = p.get("items") {
             for v in a.iter().take(10_000) {
-                let x: Sel = serde_json::from_value(v.clone()).map_err(|e| bad(cmd, format!("bad item {v}: {e}")))?;
+                let x = serde_json::from_value::<Sel>(v.clone()).map_err(|e| bad(cmd, format!("bad item {v}: {e}")))?.in_edited_sketch(s);
                 if !items.contains(&x) {
                     items.push(x);
                 }
@@ -351,9 +437,10 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         match p.get("items") {
             None | Some(Value::Null) => Vec::new(),
-            Some(Value::Array(a)) if a.len() <= 10_000 => {
-                a.iter().map(|v| serde_json::from_value(v.clone()).map_err(|e| bad(cmd, format!("bad item {v}: {e}")))).collect::<Result<_>>()?
-            }
+            Some(Value::Array(a)) if a.len() <= 10_000 => a
+                .iter()
+                .map(|v| serde_json::from_value::<Sel>(v.clone()).map(|x| x.in_edited_sketch(s)).map_err(|e| bad(cmd, format!("bad item {v}: {e}"))))
+                .collect::<Result<_>>()?,
             Some(_) => return Err(bad(cmd, "`items` must be a list of selection items")),
         }
     };
@@ -388,6 +475,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         .collect();
     let before = s.model.clone();
     let before_doc = s.doc.clone();
+    let joints_failing = super::failing_joint_ids(s);
     let mut joints = p
         .get("joints")
         .and_then(Value::as_array)
@@ -419,17 +507,31 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let mut origins = BTreeSet::new();
     // A click on a mesh picks one of its faces, but a mesh face can't be deleted on its own:
     // the person meant the mesh, so the face stands for its body (#18464).
-    let mesh_names: Vec<String> =
-        s.world_state().map(|w| w.bodies.iter().filter(|b| b.body.is_mesh()).map(|b| b.name.clone()).collect()).unwrap_or_default();
+    let mesh_names: BTreeSet<String> = s.model.state().bodies.iter().filter(|b| b.body.is_mesh()).map(|b| b.name.clone()).collect();
     // A name alone is found as every command finds a construction feature by name: the active
     // component's own first, and a name several share is refused with their ids (#28953).
     let picked = |name: &str, feature: Option<u64>, what: &str| match feature {
         Some(id) => Ok(s.doc.feature(id)),
         None => super::construct::construction_feature(s, name, what, cmd),
     };
+    // A body picked on another placement of its part (`Lid (K:2)`) is the part's own.
+    let copies = s.own_bodies_of_copies(items.iter().filter_map(|x| match x {
+        Sel::Body { name } | Sel::Face { body: name, .. } | Sel::Edge { body: name, .. } | Sel::Vertex { body: name, .. } => Some(name.as_str()),
+        _ => None,
+    }));
+    let own_name = |name: &str| -> String { copies.get(name).cloned().unwrap_or_else(|| name.to_string()) };
+    // An edge or vertex of a body that goes, or loses a face, in this delete needs no other pick.
+    let going: BTreeSet<String> = items
+        .iter()
+        .filter_map(|x| match x {
+            Sel::Body { name } | Sel::Face { body: name, .. } => Some(own_name(name)),
+            _ => None,
+        })
+        .collect();
+    let mut edges_refused = 0;
     for x in &items {
         match x {
-            Sel::Face { body, .. } if mesh_names.contains(body) => bodies.push(body.clone()),
+            Sel::Face { body, .. } if mesh_names.contains(&own_name(body)) => bodies.push(own_name(body)),
             Sel::Occurrence { path } => {
                 selected_occurrences.push(s.occurrence_placement(path)?.occurrence.to_string());
             }
@@ -459,12 +561,24 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
             Sel::JointOrigin { name } => {
                 origins.insert(name.as_str());
             }
-            Sel::Body { name } => bodies.push(name.clone()),
+            Sel::Body { name } => bodies.push(own_name(name)),
             Sel::Face { body, point, .. } => match faces.iter_mut().find(|(b, _)| b == body) {
                 Some((_, ps)) => ps.push(*point),
                 None => faces.push((body.clone(), vec![*point])),
             },
-            Sel::Edge { .. } | Sel::Vertex { .. } => skip("edges and vertices are deleted with their body or face".into()),
+            Sel::Edge { body, .. } | Sel::Vertex { body, .. } if going.contains(&own_name(body)) => {
+                skip("edges and vertices are deleted with their body or face".into());
+            }
+            Sel::Edge { body, index, point } => {
+                edges_refused += 1;
+                let named = if edges_refused <= MAX_NAMED_EDGES { edge_refusal(s, body, *index, *point) } else { None };
+                skip(
+                    named.unwrap_or_else(|| {
+                        "an edge can't be deleted on its own: select a face beside it, or its body, and delete that instead".into()
+                    }),
+                );
+            }
+            Sel::Vertex { .. } => skip("a vertex can't be deleted on its own: select a face beside it, or its body, and delete that instead".into()),
             Sel::PointCloudPoint { .. } => skip("points belong to their point cloud".into()),
             // In the sketch being edited, a profile stands for the curves around it, but not those it
             // shares with another region (#7107, #29415);
@@ -507,6 +621,19 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     features.dedup();
+    // A body on two placements goes once, and a name that is no body is said, not left out.
+    let mut seen = BTreeSet::new();
+    {
+        let st = s.model.state();
+        let known: BTreeSet<&str> = st.bodies.iter().map(|b| b.name.as_str()).collect();
+        bodies.retain(|name| {
+            if !known.contains(name.as_str()) {
+                skip(format!("no body `{name}`"));
+                return false;
+            }
+            seen.insert(name.clone())
+        });
+    }
     // The placements to delete, each found before anything goes: one that goes with an earlier
     // one's pattern below is then skipped, not taken for an unknown one.
     selected_occurrences.extend(keys(p, "occurrences"));
@@ -519,6 +646,8 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         };
         placements.push((o.id, o.component));
     }
+    // The names the placements show their bodies under, for the display state that goes with them.
+    let placed_before = if placements.is_empty() && bodies.is_empty() { Default::default() } else { s.placed_body_names() };
     let mut done = false;
     if !origins.is_empty() {
         // Check each nested command as for components, then remove the names in one pass.
@@ -536,15 +665,17 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(sk) = sketch_store::active(s).and_then(|id| sketch_store::read(&s.doc, id).ok()) {
         keep_shared_ends(sk, &mut entities);
     }
+    let mut released = Vec::new();
     if !entities.is_empty() {
         if s.active_sketch.is_none() {
             skip("sketch entities are deleted while editing their sketch".into());
         } else {
-            sub(
+            let gone = sub(
                 s,
                 "sketch.delete",
                 json!({ "entities": entities, "preserve_projection_link": p.get("preserve_projection_link").cloned().unwrap_or(json!(false)) }),
             )?;
+            released = released_patterns(&gone);
             done = true;
         }
     }
@@ -559,7 +690,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Faces of a body that is going anyway are left to it; the rest become Delete Face features.
     let mut warnings = Vec::new();
-    for (body, points) in faces.iter().filter(|(b, _)| !bodies.contains(b)) {
+    for (body, points) in faces.iter().filter(|(b, _)| !bodies.contains(&own_name(b))) {
         // Selection points are in the viewport's frame. A nested feature expects local picks.
         let params = json!({ "faces": points, "body": body });
         let params = crate::frames::prepare_world_picks(s, "face.delete", &params)?.unwrap_or(params);
@@ -572,12 +703,15 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if !features.is_empty() {
         sub(s, "timeline.delete", json!({ "features": features }))?;
+        // The sketch itself went, and with it the copies its pattern released.
+        if s.active_sketch.is_none() {
+            released.clear();
+        }
         done = true;
     }
     // Bodies still there (not made by a feature deleted above) get a Remove feature.
     let st = s.model.state();
     bodies.retain(|b| st.body(b).is_some());
-    bodies.dedup();
     // A Remove takes at most 10000 names; a whole-body delete of more is several, in one step.
     for chunk in bodies.chunks(crate::params::MAX_STRING_LIST) {
         sub(s, "solid.remove", json!({ "bodies": chunk }))?;
@@ -622,7 +756,11 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     }
     components.dedup();
     if !components.is_empty() {
+        // The joints on a component go with it, as with an instance deleted alone: the reply names them.
+        let joints_before: Vec<u64> = s.doc.assembly.joints.iter().map(|j| j.id).collect();
         delete_components(s, &components)?;
+        let left: BTreeSet<u64> = s.doc.assembly.joints.iter().map(|j| j.id).collect();
+        joints.extend(joints_before.into_iter().filter(|id| !left.contains(id)));
         done = true;
     }
     for (k, id) in images {
@@ -655,6 +793,14 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|(id, _)| !left.contains(id))
         .map(|(occurrence, name)| DeletedOccurrence { occurrence, name })
         .collect();
+    // A removed body, in every placement of its part, and the bodies of a deleted placement take
+    // their hide, lock and see-through with them, so a body that later has the name starts as any
+    // new one does.
+    let removed: BTreeSet<String> = bodies.iter().cloned().collect();
+    let goes = |source: &String, path: &[u64]| removed.contains(source) || path.iter().any(|o| !left.contains(o));
+    let mut taken: BTreeSet<String> = placed_before.into_iter().filter(|((source, path), _)| goes(source, path)).map(|(_, name)| name).collect();
+    taken.extend(removed);
+    s.forget_removed_bodies(taken);
     // Features after a rolled-back marker count too (#3471), except during a
     // sketch-only edit: Finish Sketch reports those failures (#24256).
     let broken = if sketch_only {
@@ -663,6 +809,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         super::edit::newly_broken_in_history(&before_doc, &before, &s.doc, &s.model)
     };
     let would_fail: Vec<String> = broken.into_iter().map(|(name, _)| name).collect();
+    let would_fail_joints: Vec<String> = super::newly_failing_joints(s, &joints_failing).into_iter().map(|j| j.name).collect();
     // Every named origin that went, as `deleted_joints` has the joints: an occurrence takes the
     // origins on it with it.
     let origins_left: BTreeSet<&str> = s.doc.assembly.origins.iter().map(|o| o.name.as_str()).collect();
@@ -671,11 +818,13 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let reply = SelectionDeleteResult {
         deleted,
         emptied_ink_sketches,
+        released_patterns: released,
         deleted_occurrences,
         deleted_joints: joints,
         deleted_joint_origins,
         bodies,
         would_fail,
+        would_fail_joints,
         skipped,
         views: None,
         dimensions: None,
@@ -689,6 +838,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         placed_symbols: None,
         feature_frames: None,
         datum_features: None,
+        weld_annotations: None,
         sketches: None,
         fills: None,
         images: None,
@@ -973,6 +1123,211 @@ mod tests {
         assert!(s.model.state().sketch(sk).unwrap().sketch.curves.iter().all(|c| c.id != hole));
     }
 
+    /// A body Delete removes, and a placement Delete takes, leave no hide, lock or see-through
+    /// behind: the next body with that name starts shown, unlocked and opaque. Undo gives them
+    /// back with the body.
+    #[test]
+    fn a_new_body_does_not_take_a_removed_bodys_or_a_deleted_placements_display_state() {
+        // A body removed from the Browser.
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "A"}));
+        run(&mut s, "browser.opacity", json!({"percent": 30, "bodies": ["A"]}));
+        run(&mut s, "browser.visibility", json!({"items": ["A"], "visible": false}));
+        s.visibility.locked_bodies.push("A".into());
+        let before = s.visibility.clone();
+        run(&mut s, "selection.delete", json!({"items": [{"type": "body", "name": "A"}]}));
+        run(&mut s, "solid.box", json!({"length": 3, "width": 3, "height": 3, "corner": [20, 0, 0], "body_name": "A"}));
+        assert!(s.body_visible("A") && s.visibility.locked_bodies.is_empty() && s.visibility.opacity.bodies().is_empty(), "{:?}", s.visibility);
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.visibility, before, "undo gives the removed body its state back");
+
+        // The last of three placements of a part.
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "K"}));
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Lid"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        for x in [20, 40] {
+            run(&mut s, "occurrence.copy", json!({"component": "K", "translate": [x, 0, 0]}));
+        }
+        let third = s.doc.occurrences.last().map(|o| o.id).unwrap();
+        run(&mut s, "browser.opacity", json!({"percent": 30, "bodies": ["Lid (K:3)"]}));
+        run(&mut s, "browser.visibility", json!({"items": ["Lid (K:3)"], "visible": false}));
+        s.visibility.locked_bodies.push("Lid (K:3)".into());
+        s.visibility.locked_bodies.push("Lid (K:2)".into());
+        let before = s.visibility.clone();
+        run(&mut s, "selection.delete", json!({"occurrences": [third.to_string()]}));
+        assert!(s.visibility.hidden_bodies.is_empty(), "{:?}", s.visibility);
+        assert!(s.visibility.opacity.bodies().is_empty(), "{:?}", s.visibility);
+        assert_eq!(s.visibility.locked_bodies, ["Lid (K:2)"], "a body still there keeps its lock");
+        run(&mut s, "occurrence.copy", json!({"component": "K", "translate": [60, 0, 0]}));
+        assert!(s.body_visible("Lid (K:3)"), "{:?}", s.visibility);
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.visibility, before, "undo gives the placement its state back");
+    }
+
+    /// A body picked on any placement of its part, solid or mesh, is removed from the part, once
+    /// however many placements it is picked on. A name that is no body is named in `skipped`, and
+    /// a vertex of a body that goes is not said to need its body picked.
+    #[test]
+    fn a_body_picked_on_another_placement_is_removed_from_its_part() {
+        for mesh in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "K"}));
+            if mesh {
+                crate::tests::insert_mesh_box(&mut s, "Lid");
+            } else {
+                run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Lid"}));
+            }
+            run(&mut s, "component.activate", json!({"component": "K"}));
+            run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 40, 0], "body_name": "Base"}));
+            run(&mut s, "component.activate", json!({"component": 0}));
+            run(&mut s, "occurrence.copy", json!({"component": "K", "translate": [20, 0, 0]}));
+            // The name the second placement shows a body under: an imported mesh is in a component
+            // of its own inside K.
+            let world = s.world_state().unwrap();
+            let copy = |own: &str| world.bodies.iter().find(|b| b.definition_name() == own && b.name != own).map(|b| b.name.clone()).unwrap();
+            let (lid, base) = (copy("Lid"), copy("Base"));
+            let body = |name: &str| json!({"type": "body", "name": name});
+            let vertex = json!({"type": "vertex", "body": "Lid", "index": 0, "point": [0, 0, 0]});
+            for (picked, gone, left, skipped) in [
+                (json!([body(&lid)]), json!(["Lid"]), vec!["Base"], json!([])),
+                (json!([body("Base"), body(&lid)]), json!(["Base", "Lid"]), vec![], json!([])),
+                (json!([body("Lid"), body(&base), body(&lid)]), json!(["Lid", "Base"]), vec![], json!([])),
+                (json!([body(&lid), body("Nope")]), json!(["Lid"]), vec!["Base"], json!(["no body `Nope`"])),
+                (json!([body(&lid), vertex]), json!(["Lid"]), vec!["Base"], json!(["edges and vertices are deleted with their body or face"])),
+            ] {
+                let r = run(&mut s, "selection.delete", json!({"items": picked}));
+                let what = format!("mesh {mesh}, {picked}: {r}");
+                assert_eq!((&r["bodies"], &r["skipped"]), (&gone, &skipped), "{what}");
+                let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+                assert_eq!(names, left, "{what}");
+                assert_eq!(s.world_state().unwrap().bodies.len(), 2 * left.len(), "{what}: gone from both placements");
+                run(&mut s, "edit.undo", json!({}));
+                assert_eq!(bodies(&s), 2, "{what}: one undo step");
+            }
+            if mesh {
+                // A click on a mesh picks one of its faces, which stands for the mesh.
+                let face = json!({"type": "face", "body": lid, "index": 0, "point": [20, 0, 0]});
+                assert_eq!(run(&mut s, "selection.delete", json!({"items": [face]}))["bodies"], json!(["Lid"]));
+                run(&mut s, "edit.undo", json!({}));
+            }
+            let e = s.execute("selection.delete", &json!({"items": [body("Nope")]})).unwrap_err().to_string();
+            assert!(e.contains("no body `Nope`"), "{e}");
+            // Deleting every body leaves one that is locked on either placement.
+            for locked in ["Lid", lid.as_str()] {
+                s.visibility.locked_bodies = vec![locked.to_string()];
+                let found = s.locked_on_any_placement(["Lid", lid.as_str(), "Base"]);
+                assert_eq!(found, [String::from("Lid"), lid.clone()].into(), "{locked}");
+                assert_eq!(run(&mut s, "selection.delete", json!({"all_bodies": true}))["bodies"], json!(["Base"]), "{locked} is locked");
+                run(&mut s, "edit.undo", json!({}));
+            }
+        }
+    }
+
+    /// Two placements that show different bodies under one name: the name means neither, so a
+    /// delete of it is refused and takes no body.
+    #[test]
+    fn a_name_two_placements_share_deletes_neither_body() {
+        let mut s = Session::default();
+        for (component, body) in [("A (B", "C"), ("B", "C (A")] {
+            run(&mut s, "component.create", json!({"name": component}));
+            run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": body}));
+            run(&mut s, "component.activate", json!({"component": 0}));
+        }
+        for component in ["A (B", "B"] {
+            run(&mut s, "occurrence.copy", json!({"component": component, "translate": [20, 0, 0]}));
+        }
+        let shown: Vec<String> = s.body_frames().iter().map(|(world, ..)| world.clone()).collect();
+        let shared = shown.iter().find(|name| shown.iter().filter(|other| other == name).count() == 2).unwrap_or_else(|| panic!("{shown:?}"));
+        let e = s.execute("selection.delete", &json!({"items": [{"type": "body", "name": shared}]})).unwrap_err().to_string();
+        assert!(e.contains(&format!("no body `{shared}`")), "{e}");
+        assert_eq!(bodies(&s), 2);
+    }
+
+    /// A body removed from a part placed several times leaves no hide, lock or see-through behind in
+    /// any of the placements, nested ones included, whether Delete runs here or on a copy taken in
+    /// as the window does. The part's other body keeps its own, and Undo gives all of it back.
+    #[test]
+    fn a_new_body_does_not_take_a_removed_bodys_state_in_the_parts_other_placements() {
+        for (nested, on_a_copy) in [(false, false), (false, true), (true, false), (true, true)] {
+            let what = format!("nested={nested} on_a_copy={on_a_copy}");
+            let mut s = Session::default();
+            if nested {
+                run(&mut s, "component.create", json!({"name": "Sub"}));
+                run(&mut s, "component.create", json!({"name": "K", "parent": "Sub"}));
+            } else {
+                run(&mut s, "component.create", json!({"name": "K"}));
+            }
+            run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Lid"}));
+            run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 10, 0], "body_name": "Base"}));
+            run(&mut s, "component.activate", json!({"component": 0}));
+            run(&mut s, "occurrence.copy", json!({"component": "K", "translate": [20, 0, 0]}));
+            if nested {
+                run(&mut s, "occurrence.copy", json!({"component": "Sub", "translate": [0, 0, 40]}));
+            }
+            // Each body's names past the first placement, which shows the body's plain name.
+            let others = |s: &Session, body: &str| -> Vec<String> {
+                let mut names: Vec<String> =
+                    s.placed_body_names().into_iter().filter(|((source, _), name)| source == body && name != body).map(|(_, name)| name).collect();
+                names.sort();
+                names
+            };
+            let (lids, bases) = (others(&s, "Lid"), others(&s, "Base"));
+            assert_eq!(lids.len(), if nested { 3 } else { 1 }, "{what}: {lids:?}");
+            if !nested {
+                assert_eq!(lids, ["Lid (K:2)"]);
+            }
+            let all: Vec<String> = lids.iter().chain(&bases).cloned().collect();
+            run(&mut s, "browser.opacity", json!({"percent": 30, "bodies": all}));
+            run(&mut s, "browser.visibility", json!({"items": all, "visible": false}));
+            s.visibility.locked_bodies = all.clone();
+            let before = s.visibility.clone();
+            let delete = json!({"items": [{"type": "body", "name": "Lid"}]});
+            if on_a_copy {
+                let mut copy = s.scratch();
+                run(&mut copy, "selection.delete", delete);
+                s.accept_computed(copy).unwrap();
+            } else {
+                run(&mut s, "selection.delete", delete);
+            }
+            let only_bases = |s: &Session| {
+                let mut hidden = s.visibility.hidden_bodies.clone();
+                hidden.sort();
+                assert_eq!(hidden, bases, "{what}: hidden");
+                assert_eq!(s.visibility.locked_bodies, bases, "{what}: locked");
+                assert_eq!(s.visibility.opacity.bodies().keys().cloned().collect::<Vec<_>>(), bases, "{what}: see-through");
+            };
+            only_bases(&s);
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(s.visibility, before, "{what}: undo gives every placement its state back");
+            run(&mut s, "edit.redo", json!({}));
+            only_bases(&s);
+            run(&mut s, "component.activate", json!({"component": "K"}));
+            run(&mut s, "solid.box", json!({"length": 3, "width": 3, "height": 3, "corner": [0, 20, 0], "body_name": "Lid"}));
+            assert_eq!(others(&s, "Lid"), lids, "{what}: the new body takes the freed names");
+            assert!(lids.iter().all(|name| s.body_visible(name)), "{what}: {:?}", s.visibility.hidden_bodies);
+        }
+    }
+
+    /// Delete as the window runs it, on a copy of the session taken in with `accept_computed`: the
+    /// removed body's see-through setting goes too, so a body of that name later starts opaque.
+    #[test]
+    fn a_removed_bodys_see_through_setting_is_forgotten_when_the_delete_runs_on_a_copy() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "A"}));
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0], "body_name": "B"}));
+        run(&mut s, "browser.opacity", json!({"percent": 30, "bodies": ["A"]}));
+        run(&mut s, "browser.opacity", json!({"percent": 60, "bodies": ["B"]}));
+        let mut copy = s.scratch();
+        run(&mut copy, "selection.delete", json!({"items": [{"type": "body", "name": "A"}]}));
+        s.accept_computed(copy).unwrap();
+        assert_eq!(s.visibility.opacity.bodies().keys().collect::<Vec<_>>(), ["B"], "{:?}", s.visibility.opacity.bodies());
+        run(&mut s, "solid.box", json!({"length": 3, "width": 3, "height": 3, "corner": [40, 0, 0], "body_name": "A"}));
+        assert!(s.visibility.opacity.bodies().get("A").is_none());
+    }
+
     #[test]
     fn mixed_selection_is_one_undo_step() {
         let (mut s, _) = part();
@@ -1032,6 +1387,71 @@ mod tests {
         run(&mut s, "selection.delete", json!({"items": [{"type": "plane", "name": "Mid"}]}));
         assert!(s.doc.feature(left).is_some(), "Left's `Mid` stays");
         assert!(s.doc.feature(right).is_none(), "the active component's own `Mid` goes");
+    }
+
+    /// The edge of the first body all of whose points satisfy `on`, as a pick.
+    fn edge_pick(s: &Session, on: impl Fn(cad_values::Vec3) -> bool) -> Value {
+        let world = s.world_state().unwrap();
+        let body = &world.bodies[0];
+        let mesh = body.mesh();
+        let index = mesh.edges.iter().position(|e| e.iter().all(|p| on(*p))).expect("edge");
+        let points = &mesh.edges[index];
+        json!({"type": "edge", "body": body.name, "index": index, "point": points[points.len() / 2]})
+    }
+
+    /// An edge has no Delete of its own, so its refusal says which face to pick instead (#36037):
+    /// a hole's wall for its rim, else the faces beside the edge by their kind and the way a flat
+    /// one faces.
+    #[test]
+    fn a_refused_edge_names_the_face_to_delete_instead() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+        run(&mut s, "solid.hole", json!({"position": [20, 15, 10], "diameter": 8}));
+        let why = |s: &mut Session, items: Value| s.execute("selection.delete", &json!({"items": items})).unwrap_err().to_string();
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+        for z in [0.0, 10.0] {
+            let rim = edge_pick(&s, |p| near(p.z, z) && p.x > 15.0 && p.x < 25.0 && p.y > 10.0 && p.y < 20.0);
+            let e = why(&mut s, json!([rim]));
+            assert!(e.contains("select the hole's wall, the cylindrical face inside the hole, and delete that instead"), "{e}");
+        }
+        let side = edge_pick(&s, |p| near(p.x, 40.0) && near(p.z, 10.0));
+        let e = why(&mut s, json!([side]));
+        assert!(e.contains("the flat face facing +X") && e.contains("the flat face facing +Z") && !e.contains("hole"), "{e}");
+
+        // No face is named for a vertex, a pick that is no longer on its edge or an edge that is not there.
+        let mut stale = side.clone();
+        stale["point"] = json!([20, 15, 5]);
+        let mut gone = side.clone();
+        gone["index"] = json!(usize::MAX);
+        let vertex = json!({"type": "vertex", "body": "Block", "point": [40, 30, 10]});
+        for (item, what) in [(stale, "an edge"), (gone, "an edge"), (vertex, "a vertex")] {
+            let e = why(&mut s, json!([item]));
+            assert!(e.contains(&format!("{what} can't be deleted on its own")) && e.contains("or its body") && !e.contains("facing"), "{e}");
+        }
+
+        // With its body picked too, the edge goes with the body: there is nothing else to pick.
+        let dry = run(&mut s, "selection.delete", json!({"items": [side, {"type": "body", "name": "Block"}], "dry_run": true}));
+        assert_eq!(dry["skipped"], json!(["edges and vertices are deleted with their body or face"]), "{dry}");
+
+        // Doing what the rim's refusal says closes the hole: 40 x 30 x 10.
+        let wall = json!({"type": "face", "body": "Block", "index": 0, "point": [24, 15, 5]});
+        run(&mut s, "selection.delete", json!({"items": [wall]}));
+        let state = s.model.state();
+        assert_eq!(state.bodies[0].body.face_count(), 6);
+        let volume = solidcraft_kernel::measure(&state.bodies[0].body).unwrap().volume;
+        assert!((volume - 12000.0).abs() < 1e-6, "{volume}");
+    }
+
+    /// The foot of a round boss is a closed circle on a cylinder too, but the cylinder is the
+    /// boss's outside: it is not called a hole.
+    #[test]
+    fn a_refused_edge_at_a_boss_is_not_called_a_hole() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+        run(&mut s, "solid.cylinder", json!({"base": [20, 15, 10], "radius": 4, "height": 6, "operation": "join"}));
+        let foot = edge_pick(&s, |p| (p.z - 10.0).abs() < 1e-6 && p.x > 15.0 && p.x < 25.0 && p.y > 10.0 && p.y < 20.0);
+        let e = s.execute("selection.delete", &json!({"items": [foot]})).unwrap_err().to_string();
+        assert!(e.contains("the cylindrical face") && e.contains("the flat face facing +Z") && !e.contains("hole"), "{e}");
     }
 
     #[test]
@@ -1806,6 +2226,26 @@ mod tests {
         assert!(s.doc.assembly.joints.is_empty() && s.doc.assembly.links.is_empty());
     }
 
+    /// The last instance of a component takes the component, and the joints on it, with it: the
+    /// reply names them, as it does for an instance deleted alone, and a dry run says the same.
+    #[test]
+    fn deleting_a_components_last_instance_names_the_joints_that_went_with_it() {
+        for by_component in [false, true] {
+            let mut s = joint_assembly();
+            let ids: Vec<u64> = s.doc.assembly.joints.iter().map(|j| j.id).collect();
+            let params = if by_component { json!({"components": ["B"]}) } else { json!({"occurrences": ["B:1"]}) };
+            let mut dry_params = params.clone();
+            dry_params["dry_run"] = json!(true);
+            let dry = run(&mut s, "selection.delete", dry_params);
+            assert_eq!(s.doc.assembly.joints.len(), 2, "a dry run changes nothing");
+            let deleted = run(&mut s, "selection.delete", params);
+            assert_eq!(deleted, dry);
+            let left: Vec<&str> = s.doc.assembly.joints.iter().map(|j| j.name.as_str()).collect();
+            assert_eq!(left, ["Glue"], "the joint on the deleted component goes with it");
+            assert_eq!(deleted["deleted_joints"], json!([ids[0]]), "the reply names it: {deleted}");
+        }
+    }
+
     #[test]
     fn an_unknown_joint_refuses_the_whole_delete_without_losing_features_or_other_joints() {
         let mut s = joint_assembly();
@@ -2163,5 +2603,20 @@ mod tests {
 
     fn curves(s: &Session, sk: u64) -> Vec<String> {
         s.model.state().sketch(sk).unwrap().sketch.curves.iter().map(|c| c.id.clone()).collect()
+    }
+
+    /// #34091: deleting every face of a body says how to delete the body instead.
+    #[test]
+    fn deleting_every_face_of_a_body_says_to_delete_the_body() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 20}));
+        let faces: Vec<Value> = [[50, 50, 20], [50, 100, 10], [0, 50, 10], [50, 0, 10], [100, 50, 10], [50, 50, 0]]
+            .iter()
+            .enumerate()
+            .map(|(i, p)| json!({"type": "face", "body": "Body1", "index": i, "point": p}))
+            .collect();
+        let refused = s.execute("selection.delete", &json!({"items": faces})).unwrap_err().to_string();
+        assert!(refused.contains("select the body itself"), "{refused}");
+        assert_eq!(bodies(&s), 1);
     }
 }

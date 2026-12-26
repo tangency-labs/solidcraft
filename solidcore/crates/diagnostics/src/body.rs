@@ -120,12 +120,15 @@ pub fn edges(body: &Body) -> Result<Vec<EdgeInfo>, String> {
 }
 
 /// The body meshed by `solidcore-tess` at its display tolerance, through the record as an
-/// app meshes it.
-pub fn mesh(body: &mut Body, edges: &[EdgeInfo]) -> Result<Mesh, String> {
+/// app meshes it; `chord` (mm) is a finer or coarser chord tolerance than the display's.
+pub fn mesh(body: &mut Body, edges: &[EdgeInfo], chord: Option<f64>) -> Result<Mesh, String> {
     let size = diagonal(edges.iter().flat_map(|e| e.points.iter().copied()));
     let (record, order) = solidcore_convert::brep::to_record(&mut body.kernel, &mut body.brep)
         .map_err(|e| format!("converting to the record: {e}"))?;
-    let tolerance = solidcore_tess::MeshTolerance::display_of(size);
+    let tolerance = chord.filter(|c| c.is_finite() && *c > 0.0).map_or_else(
+        || solidcore_tess::MeshTolerance::display_of(size),
+        solidcore_tess::MeshTolerance::display,
+    );
     let (plan, _) =
         solidcore_tess::plan(&record, &tolerance, size).map_err(|e| format!("meshing: {e}"))?;
     let (mesh, refused) = plan.evaluate();

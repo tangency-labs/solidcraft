@@ -28,7 +28,7 @@
     "package.button": "Paketieren…",
     "package.done": "Paketiert: {path}",
     "package.done_missing": "Paketiert: {path}; {count} verknüpfte Konstruktion(en) ohne Verlauf übernommen: {first}",
-    "package.history_help": "Eine Konstruktionsdatei mit allem darin: Jede verknüpfte Konstruktion wird ein Bauteil mit eigenem Verlauf, die Verknüpfungen werden getrennt und der Neuaufbau-Cache wird weggelassen. Diese Konstruktion und ihre Dateien bleiben unverändert.",
+    "package.history_help": "Eine Konstruktionsdatei mit allem darin: Jede verknüpfte Konstruktion wird eine Komponente mit eigenem Verlauf, die Verknüpfungen werden getrennt und der Neuaufbau-Cache wird weggelassen. Diese Konstruktion und ihre Dateien bleiben unverändert.",
     "package.keep_history": "Verlauf behalten",
     "package.mesh": "Netz"
   },
@@ -86,5 +86,16 @@
     "package.history_help": "包含全部内容的单个设计文件：每个链接的设计作为带自身历史的组件并入，链接被断开，重建缓存不包含在内。此设计及其文件不会改变。",
     "package.keep_history": "保留历史",
     "package.mesh": "网格"
+  },
+  "uk": {
+    "cmd.file.package": "Запакувати",
+    "package.bodies_help": "Лише тіла, без історії: виберіть точний B-rep або сітку для кожного тіла. Пов'язані проєкти буде включено, а їхні зв'язки розірвано.",
+    "package.brep": "B-rep",
+    "package.button": "Запакувати…",
+    "package.done": "Запаковано {path}",
+    "package.done_missing": "Запаковано {path}; {count} пов'язаних проєктів включено без історії: {first}",
+    "package.history_help": "Один файл проєкту з усім усередині: кожен пов'язаний проєкт додається як компонент зі своєю історією, зв'язки розриваються, а кеш перебудови не включається. Цей проєкт і його файли не змінюються.",
+    "package.keep_history": "Зберегти історію",
+    "package.mesh": "Сітка"
   }
 }

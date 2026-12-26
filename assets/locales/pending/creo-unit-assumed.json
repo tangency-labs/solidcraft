@@ -1,0 +1,47 @@
+{
+  "en": {
+    "import_report.unit_assumed": "The file's length unit wasn't recognized, so its sizes were taken as millimeters. If it was drawn in inches, scale it by 25.4.",
+    "import_report.unit_assumed_parts": "Length unit not recognized in {files}: its sizes were taken as millimeters. If a part was drawn in inches, scale only that part by 25.4.",
+    "import_report.unit_assumed_positions": "Length unit not recognized in {files}: the positions of the parts it places were taken as millimeters."
+  },
+  "en-GB": {
+    "import_report.unit_assumed": "The file's length unit wasn't recognised, so its sizes were taken as millimetres. If it was drawn in inches, scale it by 25.4.",
+    "import_report.unit_assumed_parts": "Length unit not recognised in {files}: its sizes were taken as millimetres. If a part was drawn in inches, scale only that part by 25.4.",
+    "import_report.unit_assumed_positions": "Length unit not recognised in {files}: the positions of the parts it places were taken as millimetres."
+  },
+  "de": {
+    "import_report.unit_assumed": "Die Längeneinheit der Datei wurde nicht erkannt, daher wurden ihre Maße als Millimeter gelesen. Wurde sie in Zoll gezeichnet, skalieren Sie sie mit 25,4.",
+    "import_report.unit_assumed_parts": "Längeneinheit nicht erkannt in {files}: Die Maße wurden als Millimeter gelesen. Wurde ein Teil in Zoll gezeichnet, skalieren Sie nur dieses Teil mit 25,4.",
+    "import_report.unit_assumed_positions": "Längeneinheit nicht erkannt in {files}: Die Positionen der darin platzierten Teile wurden als Millimeter gelesen."
+  },
+  "ar": {
+    "import_report.unit_assumed": "لم يتم التعرف على وحدة الطول في الملف، لذلك اعتُبرت قياساته بالمليمتر. إذا كان مرسومًا بالبوصة، فغيّر مقياسه بمعامل 25.4.",
+    "import_report.unit_assumed_parts": "لم يتم التعرف على وحدة الطول في {files}: اعتُبرت القياسات بالمليمتر. إذا كانت إحدى القطع مرسومة بالبوصة، فغيّر مقياس تلك القطعة فقط بمعامل 25.4.",
+    "import_report.unit_assumed_positions": "لم يتم التعرف على وحدة الطول في {files}: اعتُبرت مواضع القطع بالمليمتر."
+  },
+  "he": {
+    "import_report.unit_assumed": "יחידת האורך של הקובץ לא זוהתה, ולכן המידות שלו נקראו כמילימטרים. אם הוא שורטט באינצ'ים, שנו את קנה המידה פי 25.4.",
+    "import_report.unit_assumed_parts": "יחידת האורך לא זוהתה ב-{files}: המידות נקראו כמילימטרים. אם חלק שורטט באינצ'ים, שנו רק את קנה המידה של אותו חלק פי 25.4.",
+    "import_report.unit_assumed_positions": "יחידת האורך לא זוהתה ב-{files}: מיקומי החלקים נקראו כמילימטרים."
+  },
+  "ja": {
+    "import_report.unit_assumed": "ファイルの長さの単位を認識できなかったため、寸法をミリメートルとして読み込みました。インチで作図されている場合は、25.4 倍に拡大してください。",
+    "import_report.unit_assumed_parts": "{files} の長さの単位を認識できなかったため、寸法をミリメートルとして読み込みました。インチで作図された部品がある場合は、その部品だけを 25.4 倍に拡大してください。",
+    "import_report.unit_assumed_positions": "{files} の長さの単位を認識できなかったため、部品の位置をミリメートルとして読み込みました。"
+  },
+  "ko": {
+    "import_report.unit_assumed": "파일의 길이 단위를 인식하지 못해 치수를 밀리미터로 읽었습니다. 인치로 그린 파일이면 25.4배로 크기를 조정하세요.",
+    "import_report.unit_assumed_parts": "{files}의 길이 단위를 인식하지 못해 치수를 밀리미터로 읽었습니다. 인치로 그린 부품이 있으면 그 부품만 25.4배로 크기를 조정하세요.",
+    "import_report.unit_assumed_positions": "{files}의 길이 단위를 인식하지 못해 부품의 위치를 밀리미터로 읽었습니다."
+  },
+  "vi": {
+    "import_report.unit_assumed": "Không nhận ra đơn vị chiều dài của tệp nên kích thước được đọc theo milimét. Nếu tệp được vẽ bằng inch, hãy phóng to 25,4 lần.",
+    "import_report.unit_assumed_parts": "Không nhận ra đơn vị chiều dài trong {files}: kích thước được đọc theo milimét. Nếu một chi tiết được vẽ bằng inch, chỉ phóng to chi tiết đó 25,4 lần.",
+    "import_report.unit_assumed_positions": "Không nhận ra đơn vị chiều dài trong {files}: vị trí của các chi tiết được đọc theo milimét."
+  },
+  "zh": {
+    "import_report.unit_assumed": "无法识别文件的长度单位，因此其尺寸按毫米读取。如果文件是以英寸绘制的，请放大 25.4 倍。",
+    "import_report.unit_assumed_parts": "无法识别 {files} 的长度单位，因此其尺寸按毫米读取。如果某个零件是以英寸绘制的，请仅将该零件放大 25.4 倍。",
+    "import_report.unit_assumed_positions": "无法识别 {files} 的长度单位，因此零件的位置按毫米读取。"
+  }
+}

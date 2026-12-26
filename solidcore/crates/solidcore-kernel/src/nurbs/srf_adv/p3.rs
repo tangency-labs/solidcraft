@@ -1273,6 +1273,13 @@ pub fn create_trans_sweep_srf(cur_t: &Curve, cur_s: &Curve) -> Result<Surface> {
 
 // ---- N_CreateSkinSrf ----------------------------------------------------------------
 
+fn transpose_grid<T: Copy>(w: &[Vec<T>]) -> Vec<Vec<T>> {
+    let cols = w.first().map_or(0, Vec::len);
+    (0..cols)
+        .map(|j| w.iter().filter_map(|row| row.get(j).copied()).collect())
+        .collect()
+}
+
 /// Skinned surface through the cross-sectional curves `cur[0..=k]` (upstream
 /// `N_CreateSkinSrf`), interpolating corresponding control points with degree `deg`
 /// at chord-length parameters.
@@ -1368,23 +1375,45 @@ pub fn create_skin_srf(
     };
 
     // Get parameters. Upstream computes them on Rw as stored: [k][m] for the u
-    // direction, [n][k] for the v direction (transposed).
-    let transpose = |w: &Net| -> Net {
-        let cols = w.first().map_or(0, Vec::len);
-        (0..cols)
-            .map(|j| w.iter().filter_map(|row| row.get(j).copied()).collect())
-            .collect()
-    };
-    let sk = if udir {
+    // direction, [n][k] for the v direction (transposed). For rational sections,
+    // sample points on the curves so parametrisation is invariant under rigid motions
+    // and uniform weight scaling while distinguishing differing relative weights.
+    let sample_grid = super::p4::skin_sample_grid(cur)?;
+    let sk = if let Some(pts) = &sample_grid {
+        if udir {
+            param_values(pts, ParamMethod::ChordLength)?.0
+        } else {
+            param_values(&transpose_grid(pts), ParamMethod::ChordLength)?.1
+        }
+    } else if udir {
         param_values(&rw, ParamMethod::ChordLength)?.0
     } else {
-        param_values(&transpose(&rw), ParamMethod::ChordLength)?.1
+        param_values(&transpose_grid(&rw), ParamMethod::ChordLength)?.1
     };
     let skc = if closed {
-        if udir {
+        if let Some(pts) = &sample_grid {
+            let nh = ki / 2;
+            let mut spts: Vec<Vec<Vec3>> = Vec::new();
+            for i in 0..=ki {
+                let mut l = (nh + i).checked_rem(ki).ok_or(SolidError::InvalidInput {
+                    operation: OP,
+                    reason: "closed skin of a single curve (upstream divides by zero)",
+                })?;
+                if l == 0 {
+                    l = ki;
+                }
+                let row = pts.get(ux(l, OP)?).ok_or_else(|| oob(OP))?.clone();
+                spts.push(row);
+            }
+            if udir {
+                Some(param_values(&spts, ParamMethod::ChordLength)?.0)
+            } else {
+                Some(param_values(&transpose_grid(&spts), ParamMethod::ChordLength)?.1)
+            }
+        } else if udir {
             Some(param_values(&sw, ParamMethod::ChordLength)?.0)
         } else {
-            Some(param_values(&transpose(&sw), ParamMethod::ChordLength)?.1)
+            Some(param_values(&transpose_grid(&sw), ParamMethod::ChordLength)?.1)
         }
     } else {
         None
@@ -1439,7 +1468,7 @@ pub fn create_skin_srf(
     }
 
     let sur = if udir {
-        Surface::new(transpose(&qs), deg, deg_c, kn_s, knots_c)?
+        Surface::new(transpose_grid(&qs), deg, deg_c, kn_s, knots_c)?
     } else {
         Surface::new(qs, deg_c, deg, knots_c, kn_s)?
     };

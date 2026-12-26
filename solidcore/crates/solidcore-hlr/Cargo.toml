@@ -9,7 +9,7 @@ rust-version.workspace = true
 
 [dependencies]
 solidcore-kernel = { version = "1.0.1", path = "../solidcore-kernel" }
-serde = { version = "1", features = ["derive"] }
+serde = { workspace = true, features = ["derive"] }
 thiserror.workspace = true
 
 [lints]

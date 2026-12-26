@@ -135,6 +135,13 @@ impl JsonSchema for PairList {
     }
 }
 
+/// What `key` says when it is not a number from 0 to `max`, here and in `inspect.clearance`.
+/// `params::num` refuses a size of 1e9 or more, so a `max` at or past it is stated as that
+/// limit, "below 1e9", not as the unreachable `max` itself.
+pub(crate) fn up_to_message(key: &str, max: f64) -> String {
+    if max >= 1e9 { format!("`{key}` must be a number from 0 to below 1e9") } else { format!("`{key}` must be a number from 0 to {max}") }
+}
+
 /// A number from 0 to `max`, read as the handler reads it (`params::num`: finite, under 1e9 in
 /// size), with its message; `null` is the default.
 macro_rules! up_to {
@@ -147,7 +154,7 @@ macro_rules! up_to {
                     .and_then(params::finite)
                     .filter(|x| (0.0..=$max).contains(x))
                     .map(Some)
-                    .ok_or_else(|| D::Error::custom(whole(format!("`{}` must be a number from 0 to {}", $key, $max)))),
+                    .ok_or_else(|| D::Error::custom(whole(up_to_message($key, $max)))),
             }
         }
 
@@ -322,6 +329,40 @@ pub struct ThreadEngagement {
     pub designation: String,
     /// How far the two threads overlap along their common axis (mm).
     pub engagement_length_mm: f64,
+}
+
+/// A threaded part in a plain hole no thread is declared on, read as tapped because the hole is
+/// the tap-drill diameter of the screw's thread: a guess (`thread_from_drill`), not a thread
+/// the design records. Shared with `inspect.interference`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct AssumedThreadEngagement {
+    /// The body with the external thread (the screw).
+    pub a: String,
+    /// The body with the plain hole.
+    pub b: String,
+    /// The thread the hole is taken to be tapped to: the screw's designation (`M6`).
+    pub assumed_thread: String,
+    /// The diameter of the hole as read from its cylindrical face (mm).
+    pub hole_diameter_mm: f64,
+    /// How far the bore and the screw's threaded stretch overlap along the axis (mm).
+    pub engagement_length_mm: f64,
+    /// The volume the two share (mm³): at most the thread's ring over `engagement_length_mm`.
+    pub volume_mm3: f64,
+    /// Says this is an assumption: no thread is declared on `b` here, and gives the hole read and
+    /// the range of diameters the thread's drill allows.
+    pub assumption: String,
+}
+
+/// What `thread_from_drill` says when it is neither true nor false.
+pub(crate) const THREAD_FROM_DRILL_MESSAGE: &str = "`thread_from_drill` must be true or false";
+
+/// `thread_from_drill`: true or false, `null` as left out.
+pub(super) fn thread_from_drill_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::Bool(b) => Ok(Some(b)),
+        _ => Err(D::Error::custom(whole(THREAD_FROM_DRILL_MESSAGE))),
+    }
 }
 
 /// A threaded part on the axis of a tapped hole of its size and pitch but of the other hand,

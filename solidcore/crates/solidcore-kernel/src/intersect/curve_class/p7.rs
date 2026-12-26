@@ -155,6 +155,7 @@ use crate::nurbs::knots::Side;
 use crate::query::face::p1 as qf1;
 use crate::query::face::p2 as qf2;
 use crate::surface::surface::{Surface, SurfaceKind};
+use crate::topology::proto_topology::p2::VD_TOL_FACTOR;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
 
 use super::p1::{
@@ -1391,6 +1392,34 @@ impl<O: ClassObject> CurveClassification<O> {
                 let near_vertex = tgt_end.gap_3d(k, geometry, None)? > scaled_zero() * 100.0;
                 let tight_crv_xsect = tgt_beg.gap_3d(k, geometry, None)? < scaled_zero() * 100.0;
 
+                // Not upstream (tangency-labs/solidcraft#35136): the case-2 heuristic takes a
+                // short run that crosses the edge at one end and ends near a vertex for a
+                // mislabel, and removes its vertex end, which joins the run to its neighbour
+                // past the vertex. A run proved to lie within the intersection tolerance of the
+                // edge over its whole length, by enclosure ([`Curve::proved_near`], as #3339
+                // proves a run along a seam), is no mislabel: it is coincident with the edge, as
+                // a straight run on a straight edge is by certificate (#15718), and the vertex
+                // end is a real event. Joined across it, the run took the neighbour's class:
+                // where a tool's end face cut a face that the tool's corner grazed within the
+                // tolerance, the run along one corner edge was labelled as on the other corner
+                // edge beyond their common vertex, its edge definition found no vertex on that
+                // edge at its start, and the cut was left open there. As for a seam (#3339)
+                // the run must also lie inside the other face (its mate's middle on a face):
+                // a run along an edge of each operand is two edges a hair less than tangent,
+                // which touch at one point (docs/booleans.md §6), and the heuristic still
+                // shortens it towards that point. And the vertex must stay a vertex of its own
+                // (`run_vertex_is_crowded`): where the curve's next point on either side of it
+                // lies within the imprint's combine radius, the heuristic removes the run. And the
+                // curve must go on past the vertex: a run the curve ends with has no neighbour
+                // there to be joined to and take the class of, and the heuristic removes it as
+                // before (a block's bottom plane over the end of a curvature-continuous round of
+                // a slab's top edge: the whole curve is such a run, 5e-4 to 8e-3 long, and with
+                // it kept the union merged a solid into the outside).
+                let ends_at_vertex = if ii < 2 {
+                    index.checked_add(1).is_none_or(|next| next >= self.size())
+                } else {
+                    index == 0
+                };
                 if !rtn
                     && tgt_end.point_class() == PointClassType::Vertex
                     && near_vertex
@@ -1398,6 +1427,28 @@ impl<O: ClassObject> CurveClassification<O> {
                     && (cm_len < edge_len / 10.0
                         || cm_len < total_cc_len / 10.0
                         || cm_len < EFF_ZERO_SQRT)
+                    && (on_surface
+                        || ends_at_vertex
+                        || mate_mid.point_class() != PointClassType::Face
+                        || tgt_class.run_vertex_is_crowded(
+                            k,
+                            geometry,
+                            tgt_curve_3d,
+                            mate_owner,
+                            index,
+                            ii < 2,
+                        )?
+                        || !SeamProofs::proved_near(
+                            proofs.as_deref_mut(),
+                            k,
+                            SeamRun {
+                                curve: tgt_class.curve(),
+                                edge: edge_obj,
+                                tolerance: xsect_tol_3d,
+                            },
+                            (tgt_curve_3d, &tgt_ivl.interval),
+                            (edge_curve, &edge_ivl),
+                        )?)
                 {
                     // remove the non-vertex end of the interval
                     position = end_end;
@@ -1428,6 +1479,72 @@ impl<O: ClassObject> CurveClassification<O> {
 
         // arrive here when no removable coincident-maybe segments were found
         Ok((CoincidentMaybe::No, position))
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#35136): whether the vertex that ends interval
+    /// `index` of this classification of the 3D curve `curve`, a run along an edge (at the
+    /// interval's max when `at_max`, else its min), is crowded: the curve's boundary before
+    /// it (the run's other end) or after it (the far end of the next interval) lies within
+    /// the radius the imprint combines two vertex definitions in, `VD_TOL_FACTOR` times
+    /// their summed tolerances. `mate` is the other classification of the curve.
+    ///
+    /// A run kept there needs a vertex of its own between two points the imprint does not
+    /// hold apart from it. A tool corner 1e-7 above the face its end face cuts, whose wall
+    /// crosses that face 5e-5 from the corner, was made one vertex with the crossing, had to
+    /// cover the whole run and reached the next vertex (`MergedVertexReaches`); one whose
+    /// other wall crosses the face 2.5e-5 past the corner gave a body that was not closed.
+    /// Both cuts build with the run removed. The factor for exactly placed definitions
+    /// (`EXACT_TOL_FACTOR`) is not taken: the second cut's two points are exactly placed.
+    ///
+    /// A run within the intersection tolerance is a speck, one point, and `false` here:
+    /// `CleanupAndValidate`'s degenerate rule collapses it onto its vertex, where removing
+    /// its vertex end would lose the vertex.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for `index` past either classification; those of the
+    /// curve evaluations and of the objects' zone tolerances.
+    fn run_vertex_is_crowded(
+        &self,
+        k: &Kernel,
+        geometry: &impl ClassGeometry<O>,
+        curve: &Curve,
+        mate: &Self,
+        index: usize,
+        at_max: bool,
+    ) -> Result<bool> {
+        let zone = self.src_zone_tol_3d();
+        let speck_tol = xsect_tol_3d_from_zones(k, zone, zone);
+        if curve_is_degenerate(k, Some(curve), &self.at(index)?.interval, speck_tol)? {
+            return Ok(false);
+        }
+        let next = if at_max {
+            index.checked_add(1).filter(|&i| i < self.size())
+        } else {
+            index.checked_sub(1)
+        };
+        for i in [Some(index), next].into_iter().flatten() {
+            let (piece, mate_piece) = (self.at(i)?, mate.at(i)?);
+            let mut summed = 0.0;
+            for end in [
+                [&piece.start, &mate_piece.start],
+                [&piece.end, &mate_piece.end],
+            ] {
+                let mut tolerance: f64 = 0.0;
+                for pc in end {
+                    tolerance = tolerance
+                        .max(pc.src_zone_tol_3d())
+                        .max(pc.obj_zone_tol_3d(k, geometry)?);
+                }
+                summed += tolerance;
+            }
+            let start = curve.evaluate_point(k, piece.interval.min())?;
+            let end = curve.evaluate_point(k, piece.interval.max())?;
+            if start.distance(end) <= VD_TOL_FACTOR * summed {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Classifies interval `index`, known to lie on `face`, against it
@@ -1875,7 +1992,22 @@ fn set_do_filleting_geometry_with<O: ClassObject>(
         let end_end_close = this_end[0].closer_than(xsect_tol_3d, other_end[0]);
 
         // ThisStartPoint drop to OtherEdge->Curve
-        let start_guess = if start_start_close {
+        // At a closed seam the same point has two parameters. Choose the
+        // representative from the direction into this arc, not endpoint order:
+        // reversed traversal starts at the other curve's upper end and ends at
+        // its lower end. Choosing the opposite representative trims the
+        // complementary arc even though both endpoints still agree.
+        // A perpendicular tie (dot exactly zero) tells nothing about direction. It goes to
+        // the end representative because the reversal test below, which also sees such a
+        // tie when both ends sit on the seam, reads `<= 0.0` as reversed: the guess and
+        // the reversal then agree about one and the same arc.
+        let start_guess = if start_start_close && start_end_close {
+            Some(if this_start[1].dot(other_start[1]) <= 0.0 {
+                other_end_guess
+            } else {
+                other_start_guess
+            })
+        } else if start_start_close {
             Some(other_start_guess)
         } else if start_end_close {
             Some(other_end_guess)
@@ -1893,7 +2025,13 @@ fn set_do_filleting_geometry_with<O: ClassObject>(
         );
 
         // ThisEndPoint drop to OtherEdge->Curve
-        let end_guess = if end_end_close {
+        let end_guess = if end_start_close && end_end_close {
+            Some(if this_end[1].dot(other_end[1]) <= 0.0 {
+                other_start_guess
+            } else {
+                other_end_guess
+            })
+        } else if end_end_close {
             Some(other_end_guess)
         } else if end_start_close {
             Some(other_start_guess)
@@ -4299,7 +4437,7 @@ pub(crate) struct SeamRun<O> {
     /// The handle of the classification's curve (`None` only for a classification with no
     /// curve, which `AreCoincidentMaybe` refuses before it asks).
     pub(crate) curve: Option<O>,
-    /// The seam edge.
+    /// The seam edge (#3339), or the edge a case-2 run ends along (#35136).
     pub(crate) edge: O,
     /// The radius the run is proved within.
     pub(crate) tolerance: f64,
@@ -5767,5 +5905,161 @@ mod tests {
         let off_pole = Point3::new(50.0 + 3.74e-6, 1.0e-8, r - 2.8e-12);
         let kept = onto_seam(&k, &ball, pole_v, off_pole).unwrap();
         assert_eq!(kept, ball.vertex(pole_v).unwrap().point);
+    }
+
+    /// Test geometry for a fillet's two edges: one B-rep and edge per handle.
+    struct PairGeo {
+        breps: [Brep; 2],
+        edges: [EdgeId; 2],
+    }
+
+    impl ClassGeometry<H> for PairGeo {
+        fn curve(&self, _o: H) -> Option<&Curve> {
+            None
+        }
+        fn surface(&self, _o: H) -> Option<&Surface> {
+            None
+        }
+        fn volume(&self, _o: H) -> Option<&Volume> {
+            None
+        }
+        fn point(&self, _o: H) -> Option<Point3> {
+            None
+        }
+        fn topology_entity(&self, o: H) -> Option<(&Brep, EntityRef)> {
+            Some((self.breps.get(o.0)?, EntityRef::Edge(*self.edges.get(o.0)?)))
+        }
+    }
+
+    impl ClassGeometryMut<H> for PairGeo {
+        fn curve_mut(&mut self, _o: H) -> Option<&mut Curve> {
+            None
+        }
+        fn topology_entity_mut(&mut self, o: H) -> Option<(&mut Brep, EntityRef)> {
+            let e = *self.edges.get(o.0)?;
+            Some((self.breps.get_mut(o.0)?, EntityRef::Edge(e)))
+        }
+    }
+
+    fn point_at(k: &Kernel, c: &Curve, t: f64) -> Point3 {
+        c.evaluate(k, t, 1, true, true).expect("evaluation")[0]
+    }
+
+    /// The first closed edge of a body (a circle of a cylinder), with its curve and interval.
+    fn closed_edge(k: &Kernel, b: &Brep) -> (EdgeId, Curve, Extent1d) {
+        for &e in b.edge_list() {
+            let (Ok(Some(c)), Ok(ivl)) = (edge::curve(b, e), edge::interval(b, e)) else {
+                continue;
+            };
+            let at = |t: f64| {
+                c.evaluate(k, t, 1, true, true)
+                    .ok()
+                    .and_then(|v| v.first().copied())
+            };
+            if let (Some(p), Some(q)) = (at(ivl.min()), at(ivl.max())) {
+                if ivl.max() > ivl.min() && p.distance(q) < 1e-9 {
+                    return (e, c.copy(k).expect("a copy of the circle"), ivl);
+                }
+            }
+        }
+        panic!("a cylinder has a closed edge");
+    }
+
+    /// Fillet geometry of `this` edge from a closed `other` edge: `other` is a circle of
+    /// radius 10 whose seam is at `seam`; `this` is a quarter of a circle of radius 9
+    /// that is tangent to it at the seam, so it starts (or ends) on the seam but its
+    /// midpoint is 0.27 off `other`. Returns the seam, the centre of `other` and the
+    /// curve `this` gets, sampled at 0, 1/4, 1/2, 3/4 and 1 of its interval.
+    fn quarter_arc_result(reversed: bool, seam_at_end: bool) -> (Point3, Point3, [Point3; 5]) {
+        use crate::primitive::api_primitives::create_cylinder;
+        let mut k = Kernel::default();
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let a = create_cylinder(&mut k, origin, 10.0, 5.0).expect("cylinder");
+        let (a_edge, a_curve, a_ivl) = closed_edge(&k, &a);
+        let seam = point_at(&k, &a_curve, a_ivl.min());
+        let across = point_at(&k, &a_curve, 0.5 * (a_ivl.min() + a_ivl.max()));
+        let centre = (seam + across) * 0.5;
+        // the smaller circle, moved so that its own seam is the larger one's
+        let b0 = create_cylinder(&mut k, origin, 9.0, 5.0).expect("cylinder");
+        let (_, c0, i0) = closed_edge(&k, &b0);
+        let shift = seam - point_at(&k, &c0, i0.min());
+        let mut b = create_cylinder(&mut k, shift, 9.0, 5.0).expect("cylinder");
+        let (b_edge, mut b_curve, b_ivl) = closed_edge(&k, &b);
+        // reversed: `this` runs against `other`'s direction
+        if reversed {
+            b_curve
+                .reverse_parameterization(&k, &b_ivl)
+                .expect("reversed circle");
+        }
+        let quarter = 0.25 * (b_ivl.max() - b_ivl.min());
+        let this_ivl = if seam_at_end {
+            Extent1d::from_min_max(b_ivl.max() - quarter, b_ivl.max())
+        } else {
+            Extent1d::from_min_max(b_ivl.min(), b_ivl.min() + quarter)
+        };
+        b.edge_mut(b_edge).expect("edge").curve = Some(b_curve);
+        edge::set_interval(&mut b, b_edge, &this_ivl).expect("interval");
+
+        let classification = |i: usize, ivl: &Extent1d| {
+            let mut cc = CurveClassification::new(&k);
+            cc.set_fillet_data(Some(H(1 - i, K::Other)), true);
+            cc.set_size(&k, 1).expect("one interval");
+            let slot = cc.at_mut(0).expect("interval 0");
+            slot.set_interval(ivl);
+            slot.mid
+                .set_class_object(PointClassType::Edge, Some(H(i, K::Edge)));
+            cc
+        };
+        let other_cc = classification(0, &a_ivl);
+        let this_cc = classification(1, &this_ivl);
+        let mut geo = PairGeo {
+            breps: [a, b],
+            edges: [a_edge, b_edge],
+        };
+        set_do_filleting_geometry_mut(&k, &mut geo, 0, &this_cc, Some(&other_cc), 4)
+            .expect("fillet geometry");
+        let got = edge::curve(&geo.breps[1], b_edge)
+            .expect("edge")
+            .expect("a curve");
+        let ivl = edge::interval(&geo.breps[1], b_edge).expect("interval");
+        let at = |f: f64| point_at(&k, got, ivl.min() + f * (ivl.max() - ivl.min()));
+        (seam, centre, [0.0, 0.25, 0.5, 0.75, 1.0].map(at))
+    }
+
+    /// The arc a fillet's edge gets from a closed edge's seam is the short one into the
+    /// arc, whichever way it runs. `this` starts (or ends) at the seam, within tolerance
+    /// of both ends of the closed edge, and its midpoint is off the closed edge by more
+    /// than the tolerance, so the midpoint correction (#3683) does not apply and the
+    /// representative is the guess alone. By endpoint order alone (as before) a reversed
+    /// arc that starts at the seam gets the start end (parameter 0) and one that ends at
+    /// the seam gets the end end, which trims the complementary three quarters of the
+    /// circle. The two unreversed cases are unchanged by the direction test.
+    #[test]
+    fn a_closed_seam_takes_the_end_of_the_other_curve_that_the_arc_runs_into() {
+        for (reversed, seam_at_end) in [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let (seam, centre, pts) = quarter_arc_result(reversed, seam_at_end);
+            let case = format!("reversed {reversed}, seam at end {seam_at_end}");
+            // the result is an arc of the closed curve (radius 10 about its centre)
+            for p in pts {
+                assert!(
+                    (p.distance(centre) - 10.0).abs() < 1e-6,
+                    "{case}: {p:?} off the curve"
+                );
+            }
+            // it keeps the seam at its seam end
+            let seam_end = if seam_at_end { pts[4] } else { pts[0] };
+            assert!(
+                seam_end.distance(seam) < 1e-5,
+                "{case}: seam end {seam_end:?}"
+            );
+            // and is the short arc (about 84 degrees; its midpoint is 7.2 from the seam,
+            // the complementary arc's 18.7)
+            let d = pts[2].distance(seam);
+            assert!(
+                d < 10.0,
+                "{case}: the complementary arc, midpoint {d} from the seam"
+            );
+        }
     }
 }

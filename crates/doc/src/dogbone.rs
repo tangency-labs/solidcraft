@@ -114,7 +114,7 @@ pub fn reason_id(why: &db::Why) -> &'static str {
     match why {
         db::Why::Corner(db::Skip::Convex) => "convex",
         db::Why::Smooth => "flat",
-        db::Why::Corner(db::Skip::TooOpen) => "too_open",
+        db::Why::Corner(db::Skip::TooOpen { .. }) => "too_open",
         db::Why::Corner(db::Skip::Unreached) => "gap_too_large",
         db::Why::Corner(db::Skip::Overhang) => "overhang",
         db::Why::Corner(db::Skip::TooLong) => "too_long",
@@ -222,20 +222,17 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
     // The feature warns about the edges it was given that it skipped, and a picked face with no
     // corners; the other edges a picked face reaches (a plate's outside corners) are listed in
     // the command's reply only.
-    let warned: Vec<(Vec3, &'static str)> = plan
-        .skipped
-        .iter()
-        .filter(|s| s.face.is_some() || s.edge.is_some_and(|e| edge_idx.contains(&e)))
-        .map(|s| (skipped_at(s), reason_id(&s.why)))
-        .collect();
+    let warned: Vec<(Vec3, &db::Why)> =
+        plan.skipped.iter().filter(|s| s.face.is_some() || s.edge.is_some_and(|e| edge_idx.contains(&e))).map(|s| (skipped_at(s), &s.why)).collect();
     if !warned.is_empty() {
-        notes.push(skipped_note(&warned));
+        notes.push(skipped_note(&warned, largest));
     }
     if plan.tools.is_empty() {
         // Nothing relieved: say why for every edge looked at.
         let mut all = notes.clone();
         if !report.skipped.is_empty() && warned.len() < report.skipped.len() {
-            all.push(skipped_note(&report.skipped));
+            let every: Vec<(Vec3, &db::Why)> = report.skipped.iter().map(|(p, _)| *p).zip(plan.skipped.iter().map(|s| &s.why)).collect();
+            all.push(skipped_note(&every, largest));
         }
         let why = if all.is_empty() { String::new() } else { format!(" ({})", all.join("; ")) };
         return Err(DocError::Invalid(format!("no inside corner to relieve{why}")));
@@ -253,11 +250,34 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
     crate::eval::apply_traced(doc, st, f, tools, Operation::Cut, std::slice::from_ref(&mb.name))
 }
 
-/// What a feature's warning says about the edges it skipped.
-fn skipped_note(skipped: &[(Vec3, &'static str)]) -> String {
+/// What a feature's warning says about the edges it skipped, `largest` the largest corner angle
+/// relieved (radians).
+fn skipped_note(skipped: &[(Vec3, &db::Why)], largest: f64) -> String {
     let named: Vec<String> =
-        skipped.iter().take(NAMED_SKIPS).map(|(p, why)| format!("[{:.3}, {:.3}, {:.3}] {}", p.x, p.y, p.z, why.replace('_', " "))).collect();
+        skipped.iter().take(NAMED_SKIPS).map(|(p, why)| format!("[{:.3}, {:.3}, {:.3}] {}", p.x, p.y, p.z, reason_text(why, largest))).collect();
     let more = skipped.len().saturating_sub(NAMED_SKIPS);
     let tail = if more > 0 { format!(" and {more} more") } else { String::new() };
     format!("skipped {} edge{}: {}{tail}", skipped.len(), if skipped.len() == 1 { "" } else { "s" }, named.join(", "))
+}
+
+/// A skip reason as a warning says it: the reason id in words, and for a corner too open its
+/// angle and the largest angle relieved (`largest`, radians), so the cause shows.
+fn reason_text(why: &db::Why, largest: f64) -> String {
+    let words = reason_id(why).replace('_', " ");
+    match why {
+        db::Why::Corner(db::Skip::TooOpen { angle }) => format!("{words} (corner angle {}, largest angle {})", degrees(*angle), degrees(largest)),
+        _ => words,
+    }
+}
+
+/// An angle (radians) in degrees to four decimals, trailing zeros dropped (`90.0028°`, `95°`);
+/// one more than 0 but below the last decimal is `<0.0001°`, not `0°`.
+fn degrees(angle: f64) -> String {
+    let d = angle.to_degrees();
+    if d > 0.0 && d < 0.000_05 {
+        return "<0.0001°".into();
+    }
+    let s = format!("{d:.4}");
+    let s = if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.') } else { s.as_str() };
+    format!("{s}°")
 }

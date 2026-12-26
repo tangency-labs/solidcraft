@@ -1,0 +1,638 @@
+{
+  "area": "fillets",
+  "bodies": {
+    "b250": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [
+        "b250"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b287"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b287"
+      ],
+      "op": "blend_dropping",
+      "outputs": [
+        "b288"
+      ],
+      "params": {
+        "edges": {
+          "kind": "edge",
+          "picked": [
+            {
+              "at": [],
+              "index": 1
+            },
+            {
+              "at": [],
+              "index": 6
+            },
+            {
+              "at": [],
+              "index": 8
+            },
+            {
+              "at": [],
+              "index": 13
+            },
+            {
+              "at": [],
+              "index": 375
+            },
+            {
+              "at": [],
+              "index": 377
+            },
+            {
+              "at": [],
+              "index": 380
+            },
+            {
+              "at": [],
+              "index": 383
+            },
+            {
+              "at": [],
+              "index": 401
+            },
+            {
+              "at": [],
+              "index": 407
+            },
+            {
+              "at": [],
+              "index": 408
+            },
+            {
+              "at": [],
+              "index": 409
+            },
+            {
+              "at": [],
+              "index": 410
+            },
+            {
+              "at": [],
+              "index": 411
+            },
+            {
+              "at": [],
+              "index": 412
+            },
+            {
+              "at": [],
+              "index": 413
+            },
+            {
+              "at": [],
+              "index": 414
+            },
+            {
+              "at": [],
+              "index": 415
+            },
+            {
+              "at": [],
+              "index": 416
+            },
+            {
+              "at": [],
+              "index": 417
+            },
+            {
+              "at": [],
+              "index": 418
+            },
+            {
+              "at": [],
+              "index": 419
+            },
+            {
+              "at": [],
+              "index": 420
+            },
+            {
+              "at": [],
+              "index": 421
+            },
+            {
+              "at": [],
+              "index": 422
+            },
+            {
+              "at": [],
+              "index": 423
+            },
+            {
+              "at": [],
+              "index": 424
+            },
+            {
+              "at": [],
+              "index": 425
+            },
+            {
+              "at": [],
+              "index": 426
+            },
+            {
+              "at": [],
+              "index": 427
+            },
+            {
+              "at": [],
+              "index": 428
+            },
+            {
+              "at": [],
+              "index": 429
+            },
+            {
+              "at": [],
+              "index": 430
+            },
+            {
+              "at": [],
+              "index": 431
+            },
+            {
+              "at": [],
+              "index": 432
+            },
+            {
+              "at": [],
+              "index": 433
+            },
+            {
+              "at": [],
+              "index": 434
+            },
+            {
+              "at": [],
+              "index": 435
+            },
+            {
+              "at": [],
+              "index": 436
+            },
+            {
+              "at": [],
+              "index": 437
+            },
+            {
+              "at": [],
+              "index": 438
+            },
+            {
+              "at": [],
+              "index": 439
+            },
+            {
+              "at": [],
+              "index": 440
+            },
+            {
+              "at": [],
+              "index": 441
+            },
+            {
+              "at": [],
+              "index": 442
+            },
+            {
+              "at": [],
+              "index": 443
+            },
+            {
+              "at": [],
+              "index": 444
+            },
+            {
+              "at": [],
+              "index": 445
+            },
+            {
+              "at": [],
+              "index": 446
+            },
+            {
+              "at": [],
+              "index": 447
+            },
+            {
+              "at": [],
+              "index": 448
+            },
+            {
+              "at": [],
+              "index": 449
+            },
+            {
+              "at": [],
+              "index": 450
+            },
+            {
+              "at": [],
+              "index": 451
+            },
+            {
+              "at": [],
+              "index": 452
+            },
+            {
+              "at": [],
+              "index": 453
+            },
+            {
+              "at": [],
+              "index": 454
+            },
+            {
+              "at": [],
+              "index": 455
+            },
+            {
+              "at": [],
+              "index": 456
+            },
+            {
+              "at": [],
+              "index": 457
+            },
+            {
+              "at": [],
+              "index": 458
+            },
+            {
+              "at": [],
+              "index": 459
+            },
+            {
+              "at": [],
+              "index": 460
+            },
+            {
+              "at": [],
+              "index": 461
+            },
+            {
+              "at": [],
+              "index": 462
+            },
+            {
+              "at": [],
+              "index": 463
+            },
+            {
+              "at": [],
+              "index": 464
+            },
+            {
+              "at": [],
+              "index": 465
+            },
+            {
+              "at": [],
+              "index": 466
+            },
+            {
+              "at": [],
+              "index": 467
+            },
+            {
+              "at": [],
+              "index": 468
+            },
+            {
+              "at": [],
+              "index": 469
+            },
+            {
+              "at": [],
+              "index": 470
+            },
+            {
+              "at": [],
+              "index": 471
+            },
+            {
+              "at": [],
+              "index": 472
+            },
+            {
+              "at": [],
+              "index": 473
+            },
+            {
+              "at": [],
+              "index": 474
+            },
+            {
+              "at": [],
+              "index": 475
+            },
+            {
+              "at": [],
+              "index": 476
+            },
+            {
+              "at": [],
+              "index": 477
+            },
+            {
+              "at": [],
+              "index": 478
+            },
+            {
+              "at": [],
+              "index": 479
+            },
+            {
+              "at": [],
+              "index": 480
+            },
+            {
+              "at": [],
+              "index": 481
+            },
+            {
+              "at": [],
+              "index": 482
+            },
+            {
+              "at": [],
+              "index": 483
+            },
+            {
+              "at": [],
+              "index": 484
+            },
+            {
+              "at": [],
+              "index": 485
+            },
+            {
+              "at": [],
+              "index": 486
+            },
+            {
+              "at": [],
+              "index": 487
+            },
+            {
+              "at": [],
+              "index": 488
+            },
+            {
+              "at": [],
+              "index": 489
+            },
+            {
+              "at": [],
+              "index": 490
+            },
+            {
+              "at": [],
+              "index": 491
+            },
+            {
+              "at": [],
+              "index": 492
+            },
+            {
+              "at": [],
+              "index": 493
+            },
+            {
+              "at": [],
+              "index": 494
+            },
+            {
+              "at": [],
+              "index": 495
+            },
+            {
+              "at": [],
+              "index": 496
+            },
+            {
+              "at": [],
+              "index": 497
+            },
+            {
+              "at": [],
+              "index": 498
+            },
+            {
+              "at": [],
+              "index": 499
+            },
+            {
+              "at": [],
+              "index": 500
+            },
+            {
+              "at": [],
+              "index": 501
+            },
+            {
+              "at": [],
+              "index": 502
+            },
+            {
+              "at": [],
+              "index": 503
+            },
+            {
+              "at": [],
+              "index": 504
+            },
+            {
+              "at": [],
+              "index": 505
+            },
+            {
+              "at": [],
+              "index": 506
+            },
+            {
+              "at": [],
+              "index": 507
+            },
+            {
+              "at": [],
+              "index": 508
+            },
+            {
+              "at": [],
+              "index": 509
+            },
+            {
+              "at": [],
+              "index": 510
+            },
+            {
+              "at": [],
+              "index": 511
+            }
+          ]
+        },
+        "kind": "round",
+        "sizes": [
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5
+        ],
+        "turn": "mitre_first"
+      }
+    }
+  ],
+  "case": "3750-fillet-top-face-slot-rims-into-rounded-wall-foot-r0-5",
+  "expected": {
+    "body_count": 1,
+    "method": "no closed form gives the Roll-over's corners; graded on the outcome and the body (one closed, valid solid)",
+    "outcome": "solid",
+    "source": "invariants",
+    "sources": [
+      "tangency-labs/solidcore#3750"
+    ]
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "records": "3750-fillet-top-face-slot-rims-into-rounded-wall-foot-r0-5.bodies.json.gz",
+  "result": [
+    {
+      "body": "plate",
+      "made": "b288"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcore#3750"
+  ],
+  "ungraded": [],
+  "what": "every edge of a plate's top face rounded r 0.5 (the face picked; a public test case from the in-app reporter): two V-slots cut through the plate and the wall standing on the face's upper edge, the wall's slot edges rounded r 0.5. At each slot mouth the slot's rim edge (convex) runs tangentially into the rounded slot edge's foot (concave), so the top face narrows to zero width at four cusps: the blend corner's Roll-over cusp",
+  "why_not": []
+}

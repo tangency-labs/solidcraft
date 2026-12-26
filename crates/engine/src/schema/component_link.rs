@@ -29,7 +29,7 @@ use crate::schema::types::Point3;
 /// The most components `component.update_links` and `component.replace_with_link` read from a
 /// list, as the handlers do.
 const MAX_UPDATE: usize = 10_000;
-const MAX_REPLACE: usize = 1_000;
+pub(crate) const MAX_REPLACE: usize = 1_000;
 
 /// A component by its id (a number) or its name, as `component_key` reads it.
 #[derive(Clone, Debug, PartialEq)]
@@ -801,7 +801,9 @@ pub struct BreakLinkResult {
     /// What stayed behind or came in as it was: joints to the linked design's own bodies, STEP
     /// links that have no history.
     pub notices: Vec<String>,
-    /// What went wrong: a linked file that could not be read, so its history did not come in.
+    /// What went wrong or was lost: a linked file that could not be read, so its history did not
+    /// come in; the joints a flexible occurrence had from its design, which Break Link removes;
+    /// components the link held that can now move on their own.
     pub warnings: Vec<String>,
     /// Those of `warnings` that say a link's history did not come in (File → Package reports
     /// them apart). Not part of the reply.
@@ -1112,7 +1114,7 @@ pub struct ReplaceWithLinkResult {
     pub name: String,
     /// The components that went, by name.
     pub replaced: Vec<String>,
-    /// Joints to check.
+    /// Joints to check, and how many entries of an overlong `components` were ignored.
     pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

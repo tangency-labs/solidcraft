@@ -368,7 +368,9 @@ pub struct PointXY(pub Vec2);
 
 impl<'de> Deserialize<'de> for PointXY {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        params::vec2(&Value::deserialize(d)?).map(PointXY).ok_or_else(|| D::Error::custom("must be a point [x, y]"))
+        params::vec2(&Value::deserialize(d)?)
+            .map(PointXY)
+            .ok_or_else(|| D::Error::custom("must be a point [x, y] of numbers (each below 1e9 in size)"))
     }
 }
 
@@ -659,7 +661,7 @@ impl<'de> Deserialize<'de> for ArcEnd {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         match Value::deserialize(d)? {
             Value::String(id) => Ok(ArcEnd::Point(id)),
-            v => params::vec2(&v).map(ArcEnd::At).ok_or_else(|| D::Error::custom("must be a point [x, y]")),
+            v => params::vec2(&v).map(ArcEnd::At).ok_or_else(|| D::Error::custom("must be a point [x, y] of numbers (each below 1e9 in size)")),
         }
     }
 }
@@ -959,6 +961,16 @@ impl JsonSchema for ArcSlotCenterParams {
     }
 }
 
+/// Why a minor radius is refused: 0 or less is not positive; a positive one is refused only for
+/// lying outside 1e-9 to 1e8 mm.
+pub(crate) fn minor_radius_problem(r: f64) -> &'static str {
+    if r.is_finite() && r > 0.0 {
+        "the minor radius must be between 1e-9 and 1e8 (more than 1e-9, less than 1e8)"
+    } else {
+        "the minor radius must be positive"
+    }
+}
+
 /// The minor radius of an ellipse, as `sketch.ellipse` reads it: a number of mm above 0, or
 /// text that is an expression over the design's parameters. Whether an expression evaluates to
 /// a positive size is the handler's to check. Kept as given.
@@ -976,7 +988,8 @@ impl<'de> Deserialize<'de> for MinorRadius {
         }
         match v.as_f64().and_then(params::finite) {
             Some(r) if r > 1e-9 && r < 1e8 => Ok(MinorRadius(v)),
-            _ => Err(D::Error::custom(whole("the minor radius must be positive"))),
+            Some(r) => Err(D::Error::custom(whole(minor_radius_problem(r)))),
+            None => Err(D::Error::custom(whole("the minor radius must be positive"))),
         }
     }
 }
@@ -1043,12 +1056,13 @@ pub struct EllipseKeys {
     #[schemars(with = "CornerPoint")]
     pub major: Option<CornerPoint>,
     /// The minor radius in mm: a number, or an expression over the design's parameters, which
-    /// makes it a dimension driven by them. Wins over `minor`, which is then not read.
+    /// makes it a dimension driven by them. With `minor` too, both must describe the same ellipse
+    /// (to 1e-4 of the size), else the command is refused.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "MinorRadius")]
     pub minor_radius: Option<MinorRadius>,
-    /// Without `minor_radius`: a point [x, y] in mm the ellipse passes through on its minor side;
-    /// it must lie within the span of the major axis.
+    /// A point [x, y] in mm the ellipse passes through on its minor side; it must lie within the
+    /// span of the major axis.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "MinorPoint")]
     pub minor: Option<MinorPoint>,
@@ -1071,9 +1085,9 @@ fn ellipse_required(schema: &mut Schema) {
     schema.insert("anyOf".into(), json!([{"required": ["minor"]}, {"required": ["minor_radius"]}]));
 }
 
-/// `sketch.ellipse`'s parameters: [`EllipseKeys`], with `minor` left unread when there is a
-/// `minor_radius`, and a `minor_radius` that is neither a number nor text left unread, as the
-/// handler does.
+/// `sketch.ellipse`'s parameters: [`EllipseKeys`]. `minor` isn't checked here when there is a
+/// `minor_radius`: the handler compares the two. A `minor_radius` that is neither a number nor
+/// text is left unread, as the handler does.
 #[derive(Debug)]
 pub struct EllipseParams(pub EllipseKeys);
 
@@ -1334,6 +1348,7 @@ pub struct ControlKnotsSplineParams {
     #[schemars(with = "SplinePoints")]
     pub points: Option<SplinePoints>,
     /// The degree: 1 to 9.
+    #[schemars(range(min = 1, max = 9))]
     pub degree: u8,
     /// The clamped knot vector: points + degree + 1 non-decreasing numbers, the first and last
     /// degree + 1 equal to the domain's ends, no interior knot repeated more than degree times.
@@ -1562,6 +1577,19 @@ fn text_font<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error
     })
 }
 
+/// A text's RGB colour; null restores the theme colour.
+fn text_color<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<[u8; 3]>>, D::Error> {
+    Option::<[u8; 3]>::deserialize(d).map(Some)
+}
+
+fn text_color_schema(generator: &mut SchemaGenerator) -> Schema {
+    let color = generator.subschema_for::<[u8; 3]>();
+    json_schema!({
+        "description": "The text's RGB colour (0–255); null restores the theme colour. When editing, left out keeps the current colour.",
+        "anyOf": [color, {"type": "null"}]
+    })
+}
+
 macro_rules! text_flag {
     ($name:ident, $key:literal) => {
         fn $name<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
@@ -1645,7 +1673,7 @@ fn text_path<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TextKeys {
-    /// The words, at most 4096 characters, `\n` breaking lines; not blank. Not with
+    /// The words, at most 1000 characters, `\n` breaking lines; not blank. Not with
     /// `text_expression`. When editing, kept when left out.
     #[serde(default, deserialize_with = "text_words", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "text_words_schema")]
@@ -1675,11 +1703,17 @@ pub struct TextKeys {
     #[schemars(schema_with = "text_angle_schema")]
     pub angle: Option<Value>,
     /// An installed font's family or full name, or a .ttf or .otf file path (`~` and `%VAR%`
-    /// expand); empty: the built-in Liberation Sans. Default: the built-in font. When editing,
-    /// kept when left out.
+    /// expand). Use `=LabelFont` to follow a text parameter naming an installed family.
+    /// Empty selects the built-in Liberation Sans (the default). Omit to keep the current
+    /// choice when editing. Choosing a literal font removes the parameter reference.
     #[serde(default, deserialize_with = "text_font", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "string_schema")]
     pub font: Option<String>,
+    /// The text's RGB colour (0–255); `null` restores the theme colour.
+    /// When editing, kept when left out.
+    #[serde(default, deserialize_with = "text_color", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "text_color_schema")]
+    pub color: Option<Option<[u8; 3]>>,
     /// An installed family's bold face. Default: false. When editing, kept when left out.
     #[serde(default, deserialize_with = "text_bold", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
@@ -1889,7 +1923,7 @@ impl JsonSchema for EditTextParams {
     }
 }
 
-/// The expressions behind a text's numbers and words.
+/// The expressions behind a text's numbers, words and font family.
 #[derive(Debug, Default, Serialize, JsonSchema)]
 pub struct TextExpressions {
     /// `at`'s x.
@@ -1913,6 +1947,9 @@ pub struct TextExpressions {
     /// The words (`text_expression`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// The name of the text parameter supplying the font family, without the leading `=`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font: Option<String>,
 }
 
 /// One text made or changed.

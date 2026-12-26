@@ -1,0 +1,26 @@
+{
+  "ar": {
+    "help.drawing.parts_list.renumber": "يرقّم صفوف قائمة الأجزاء من جديد بدءًا من 1 بالترتيب الذي تظهر به، فيسد الفجوات التي تركها جزء محذوف. تتبعه كل البالونات وقوائم الأجزاء للعرض نفسه، ويعيد Ctrl+Z الأرقام السابقة."
+  },
+  "de": {
+    "help.drawing.parts_list.renumber": "Nummeriert die Zeilen der Stückliste neu ab 1, in der angezeigten Reihenfolge, und schließt so die Lücken entfernter Teile. Alle Positionsnummern und Stücklisten derselben Ansicht folgen, und Strg+Z stellt die Nummern wieder her."
+  },
+  "en": {
+    "help.drawing.parts_list.renumber": "Numbers the parts list's rows again from 1, in the order the list shows, closing the gaps a removed part left. Every balloon and parts list of the same view follows, and Ctrl+Z puts the numbers back."
+  },
+  "he": {
+    "help.drawing.parts_list.renumber": "ממספר מחדש את שורות רשימת החלקים החל מ-1, בסדר שבו הרשימה מוצגת, וסוגר את הפערים שחלק שהוסר השאיר. כל הבלונים ורשימות החלקים של אותה תצוגה מתעדכנים, ו-Ctrl+Z מחזיר את המספרים."
+  },
+  "ja": {
+    "help.drawing.parts_list.renumber": "部品表の行を、表示されている順に1から番号を振り直し、削除した部品が残した欠番を詰めます。同じビューのバルーンと部品表もすべて追従し、Ctrl+Zで番号が元に戻ります。"
+  },
+  "ko": {
+    "help.drawing.parts_list.renumber": "부품 목록의 행을 표시된 순서대로 1부터 다시 번호를 매겨, 제거된 부품이 남긴 빈 번호를 메웁니다. 같은 보기의 모든 풍선과 부품 목록이 따라가며, Ctrl+Z로 번호를 되돌릴 수 있습니다."
+  },
+  "vi": {
+    "help.drawing.parts_list.renumber": "Đánh số lại các hàng của danh sách chi tiết từ 1 theo thứ tự danh sách hiển thị, lấp các chỗ trống do chi tiết đã xóa để lại. Mọi bóng số và danh sách chi tiết của cùng góc nhìn đều theo, và Ctrl+Z trả lại các số cũ."
+  },
+  "zh": {
+    "help.drawing.parts_list.renumber": "按列表显示的顺序从 1 开始重新编号零件明细表的行，填补删除零件留下的空号。同一视图的所有零件序号和零件明细表都会跟随更新，按 Ctrl+Z 可恢复原来的编号。"
+  }
+}

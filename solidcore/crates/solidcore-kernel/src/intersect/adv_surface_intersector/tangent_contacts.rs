@@ -30,8 +30,11 @@
 //! Deviations: out-params become return values; `std::min`/`std::max` keep their
 //! operand order (`cpp_min`/`cpp_max`); the `SetMinMax` status SMLib ignores is passed
 //! on (WR-658, fork e7ebc8d).
-//! Not reached for higher-order contacts (equal curvature at the point), where the
-//! system is singular.
+//! Not the fork's (#33606): at a contact of higher order (equal curvatures at the point)
+//! the system is singular at the root, and the fork's iteration neither converged nor
+//! accepted it; there it runs on while its steps shrink linearly, and a system that turns
+//! singular after a step has reached the root, which the acceptance's gap and normal tests
+//! then judge (`tp_newton`).
 
 #[path = "contact_identity.rs"]
 mod identity;
@@ -265,6 +268,14 @@ fn tp_solve4(mut a: [[f64; 4]; 4], mut b: [f64; 4]) -> Option<[f64; 4]> {
     (d_min > 1.0e-13 * d_max).then_some(x)
 }
 
+/// Not the fork's (#33606): the most Newton steps [`tp_newton`] takes towards a root it
+/// approaches only linearly (a contact of higher order); 25 otherwise, as the fork.
+const MAX_LINEAR_STEPS: usize = 100;
+/// Not the fork's (#33606): how many steps in a row [`tp_newton`] must see shrink linearly
+/// before it reads a singular system or a stalled step as the root of a contact of higher
+/// order; after fewer it ends as the fork's iteration does.
+const MIN_LINEAR_RUN: usize = 3;
+
 /// The result of [`tp_newton`]: the parameters when the iteration converged, and the
 /// gap `|Sa - Sb|` there.
 struct NewtonResult {
@@ -349,12 +360,35 @@ fn tp_newton(
         }
     }
 
-    for _ in 0..25 {
+    // Not the fork's (#33606): at a contact of higher order (the surfaces' curvatures
+    // equal there, a quartic touching a plane) the system's Jacobian vanishes at the root,
+    // so the steps shrink by a constant ratio (2/3 at a fourth-order contact) instead of
+    // quadratically, and 25 steps do not reach it. The iteration goes on, up to
+    // `MAX_LINEAR_STEPS`, while the steps keep shrinking at such a ratio; where they stop
+    // shrinking after that, or the Jacobian turns singular after a step, it has reached
+    // the root to the system's rounding (a fourth-order contact's stationary condition
+    // is cubic in the distance to it, so that is the cube root of the rounding), and the
+    // acceptance's gap and normal tests judge the point.
+    let mut last_rel: Option<f64> = None;
+    // how many steps in a row have shrunk at such a ratio
+    let mut linear_run = 0_usize;
+    // the ratio the steps of the run shrink at
+    let mut last_ratio = 0.0_f64;
+    for it in 0..MAX_LINEAR_STEPS {
+        if it >= 25 && linear_run == 0 {
+            break;
+        }
         let a = tp_evaluate_kept(k, sa, Point2::new(par[0], par[1]), &mut last_a)?;
         let b = tp_evaluate_kept(k, sb, Point2::new(par[2], par[3]), &mut last_b)?;
         let (f, j) = stationary_system(a, b);
         let rhs = [-f[0], -f[1], -f[2], -f[3]];
         let Some(mut dx) = tp_solve4(j, rhs) else {
+            // singular after a run of linearly shrinking steps: at the root of a contact of
+            // higher order (anywhere else, such as on coincident surfaces, as the fork)
+            if linear_run >= MIN_LINEAR_RUN {
+                converged = true;
+                break;
+            }
             return Ok(None);
         };
 
@@ -364,6 +398,25 @@ fn tp_newton(
             *step = cpp_max(-max, cpp_min(max, *step));
             d_rel = cpp_max(d_rel, step.abs() / cpp_max(size, EFF_ZERO));
         }
+        if let Some(prev) = last_rel {
+            let ratio = d_rel / cpp_max(prev, EFF_ZERO_SQ);
+            // steps that shrank linearly and stop shrinking have met the rounding of the
+            // system at the root: the iteration is there
+            // (only past the fork's 25 steps: within them the iteration ends as the fork's)
+            if it >= 25 && linear_run >= MIN_LINEAR_RUN && ratio >= 0.95 {
+                converged = true;
+                break;
+            }
+            // a contact of order m shrinks its steps by the constant ratio (m - 2) / (m - 1):
+            // the run counts only steps whose ratio holds steady
+            linear_run = if ratio > 0.3 && ratio < 0.95 && (ratio - last_ratio).abs() < 0.02 {
+                linear_run + 1
+            } else {
+                0
+            };
+            last_ratio = ratio;
+        }
+        last_rel = Some(d_rel);
         let new_a = dom_a.clamp_point(Point2::new(par[0] + dx[0], par[1] + dx[1]));
         let new_b = dom_b.clamp_point(Point2::new(par[2] + dx[2], par[3] + dx[3]));
         par = [new_a.x, new_a.y, new_b.x, new_b.y];

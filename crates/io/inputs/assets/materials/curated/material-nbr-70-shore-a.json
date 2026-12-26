@@ -1,0 +1,131 @@
+{
+  "id": "material-nbr-70-shore-a",
+  "look": "appearance-rubber-black",
+  "card": {
+    "schema_version": 2,
+    "designation": "NBR 70 Shore A",
+    "family": "polymer",
+    "description": "Freudenberg compound 70 NBR 150 (nitrile rubber); the sheet also prints an ASTM D 2000 line.\nRubber's stiffness depends on the strain; it is not one number. The card holds no stiffness.\nFreudenberg sheet, columns \"Nominal Range\" and \"Typical Value\"; the Nominal Range column is basis nominal (a nominal range is no guarantee). The values come from a few tests on laboratory-made standard test pieces (2 mm sheets). The two density columns print the same number; the card keeps the typical one.",
+    "designations": [
+      "70 NBR 150"
+    ],
+    "sources": [
+      {
+        "id": "NEW-17",
+        "title": "Freudenberg, material data sheet \"70 NBR 150\", Version 22, 27.06.2016",
+        "kind": "public_reference",
+        "license": "Facts cited from Freudenberg's public page; the page is not copied or redistributed.",
+        "reference": "https://products.fst.com/medialibrary/materialdatasheets/70 NBR 150_en.pdf"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 1170
+        },
+        "source_id": "NEW-17",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Typical Value\" column; DIN EN ISO 1183-1; the \"Nominal Range\" column prints 1.17 ±0.02",
+          "method": "DIN EN ISO 1183-1"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "hardness",
+          "scale": "shore_a",
+          "value": 70
+        },
+        "source_id": "NEW-17",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"70 ±5 (Nominal Range column)\"; DIN ISO 7619-1; unit printed \"Shore\"; Shore A (from the test method)",
+          "method": "DIN ISO 7619-1"
+        },
+        "basis": "nominal"
+      },
+      {
+        "data": {
+          "kind": "hardness",
+          "scale": "shore_a",
+          "value": 72
+        },
+        "source_id": "NEW-17",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Typical Value\" column; DIN ISO 7619-1; Shore A (from the test method)",
+          "method": "DIN ISO 7619-1"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "tensile_strength",
+          "pa": 15000000
+        },
+        "source_id": "NEW-17",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"> 15 (Nominal Range column)\"; DIN 53504, S2",
+          "method": "DIN 53504, S2"
+        },
+        "basis": "nominal"
+      },
+      {
+        "data": {
+          "kind": "tensile_strength",
+          "pa": 18500000
+        },
+        "source_id": "NEW-17",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Typical Value\" column; DIN 53504, S2",
+          "method": "DIN 53504, S2"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 1.8
+        },
+        "source_id": "NEW-17",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"> 180 (Nominal Range column)\"; DIN 53504, S2",
+          "method": "DIN 53504, S2"
+        },
+        "basis": "nominal"
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 2.4
+        },
+        "source_id": "NEW-17",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Typical Value\" column; DIN 53504, S2",
+          "method": "DIN 53504, S2"
+        },
+        "basis": "typical"
+      }
+    ]
+  }
+}

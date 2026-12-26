@@ -7,16 +7,17 @@ use serde_json::{Value, json};
 use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
-use crate::params::{bad, bool_, expr, str_};
+use crate::params::{bad, bool_, expr, expr_problem, str_, string_list};
 use crate::schema::{TypedContract, output_schema_for, section as contract};
 use crate::view::MAX_SECTION_PLANES;
-use crate::{Result, SectionPlane, Session};
+use crate::{Result, SectionPlane, SectionState, Session};
 use solidcraft_doc::saved_sections::{MAX_SAVED_SECTIONS, SavedSection, SavedSectionPlane};
 const SECTION: TypedContract<contract::SectionParams> = TypedContract::new();
 const SAVE: TypedContract<contract::SectionSaveParams> = TypedContract::new();
 const SHOW: TypedContract<contract::SectionShowParams> = TypedContract::new();
 const RENAME: TypedContract<contract::SectionRenameParams> = TypedContract::new();
 const DELETE: TypedContract<contract::SectionNamedParams> = TypedContract::new();
+const MEASURE: TypedContract<contract::SectionMeasureParams> = TypedContract::new();
 const LIST: TypedContract<contract::SectionListParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
@@ -51,6 +52,20 @@ pub static COMMANDS: &[CommandSpec] = &[
              shown: the name of the saved section that is on show exactly as saved (its planes shown and hidden, their slices and its hatch), \
              or null, which it is also while the Analysis folder is hidden",
         ),
+    CommandSpec::new("inspect.section.measure", "Measure Section", crate::checked!("inspect.section.measure", measure))
+        .icon("section")
+        .noundo()
+        .read_only()
+        .contract(&MEASURE)
+        .output(output_schema_for::<contract::SectionMeasured>)
+        .params(
+            "plane: XY|XZ|YZ | construction plane name or id | {origin, normal}; offset?: expr or at?: expr, which move it as in inspect.section; \
+             bodies?: [world body names] (default: the visible bodies the plane cuts; a named body is measured hidden or not, and listed with area 0 when \
+             the plane misses it) → the area of the cut, from the exact faces: area_mm2 (every body's summed), bodies: [{body, area_mm2, perimeter_mm \
+             (outer loops and holes), region_count, regions: [{area_mm2, perimeter_mm, centroid: [x,y,z] in the world, holes}]}], unmeasured: [{body, \
+             reason}] (mesh bodies, open bodies and sections that can't be read exactly: they are left out of area_mm2). A plane within 1e-6 mm of a \
+             flat face, on either side, measures that face. Shows nothing and changes nothing: the section on show stays",
+        ),
     CommandSpec::new("inspect.section", "Section Analysis", crate::checked!("inspect.section", section))
     .contract(&SECTION).output(output_schema_for::<contract::SectionResult>)
     .at("SOLID", "INSPECT").icon("section").params(
@@ -75,6 +90,25 @@ pub static COMMANDS: &[CommandSpec] = &[
          (null when the section is off, or for remove, hide, show and folder), planes: [{id, origin, normal, hidden, slice?}], every plane \
          of the section by id, and folder: null, or while the folder is hidden the ids that come back with it",
     )];
+
+impl Session {
+    /// The section `inspect.section` with `params` leaves when `on_show` is the section on show,
+    /// or `on_show` when it refuses them: an open dialog's cut, worked out at each step of a drag.
+    /// It cuts the model as it is shown. Run as a command it reads a model brought up to date
+    /// first: a whole evaluation of the design, thrown away with the copy it ran on, at each step.
+    pub fn section_preview(&self, on_show: SectionState, params: &Value) -> SectionState {
+        let (copy, made) = self.section_tried(&on_show, params);
+        if made { copy.section_state() } else { on_show }
+    }
+
+    /// The copy [`Session::section_preview`] tries the change on, and whether it was made.
+    pub(crate) fn section_tried(&self, on_show: &SectionState, params: &Value) -> (Session, bool) {
+        let mut copy = self.scratch();
+        copy.set_section_state(on_show.clone());
+        let made = section(&mut copy, params).is_ok();
+        (copy, made)
+    }
+}
 
 fn section(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.section";
@@ -126,7 +160,9 @@ fn set_shown(s: &mut Session, ids: &[u64], shown: bool) {
 /// The change `p` asks for; the plane made, or null.
 fn change(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.section";
-    if bool_(p, "clear").unwrap_or(false) {
+    // Every flag is read before the first return, so a flag that cannot be read is refused whatever else is asked.
+    let (clear, add, flip, hatch) = (flag(p, "clear", cmd)?, flag(p, "add", cmd)?.unwrap_or(false), flag(p, "flip", cmd)?, flag(p, "hatch", cmd)?);
+    if clear.unwrap_or(false) {
         s.section.clear();
         s.section_hidden.clear();
         s.section_slices.clear();
@@ -134,10 +170,6 @@ fn change(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(Value::Null);
     }
     let given = |key: &str| p.get(key).is_some_and(|v| !v.is_null());
-    let add = match p.get("add") {
-        None | Some(Value::Null) => false,
-        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`add` must be true or false"))?,
-    };
     if given("folder") {
         if ["plane", "replace", "remove", "hide", "show"].iter().any(|k| given(k)) || add {
             return Err(bad(cmd, "`folder` is given alone, without `plane`, `add`, `replace`, `remove`, `hide` or `show`"));
@@ -204,32 +236,18 @@ fn change(s: &mut Session, p: &Value) -> Result<Value> {
         s.refresh_display();
         return Ok(Value::Null);
     }
-    let (origin, normal, axis) = plane(s, p, cmd)?;
-    // A bare number is in the design's length unit, as the Section Analysis dialog shows it.
-    let length = |key: &str| -> Result<Option<f64>> {
-        let Some(e) = expr(p, key) else { return Ok(None) };
-        let kind = solidcraft_doc::expr::Kind::Length;
-        let typed: solidcraft_doc::Expr = s.doc.with_design_unit(&e, kind).into();
-        s.doc.eval(&typed, kind).map(Some).map_err(|e| bad(cmd, format!("{key}: {e}")))
-    };
-    let (offset, at) = (length("offset")?, length("at")?);
-    let offset = match (offset, at, axis) {
-        (Some(_), Some(_), _) => return Err(bad(cmd, "give either `offset` (along the normal) or `at` (a world coordinate), not both")),
-        (_, Some(_), None) => return Err(bad(cmd, "`at` needs a named plane (XY, XZ, YZ); move an {origin, normal} plane by its origin")),
-        // The named planes pass through the world origin, and the offset runs against the normal.
-        (_, Some(at), Some(i)) => -at * axis_component(normal, i).signum(),
-        (offset, None, _) => offset.unwrap_or(0.0),
-    };
-    let origin = origin - normal * offset;
-    let normal = if bool_(p, "flip").unwrap_or(false) { -normal } else { normal };
-    let slice = length("slice")?;
+    let (origin, normal, axis) = moved_plane(s, p, cmd)?;
+    let normal = if flip.unwrap_or(false) { -normal } else { normal };
+    // `+ 0.0` turns a negative zero (a flipped axis, a plane's own cross product) into a plain zero in the reply.
+    let normal = Vec3::new(normal.x + 0.0, normal.y + 0.0, normal.z + 0.0);
+    let slice = length(s, p, "slice", cmd)?;
     if slice.is_some_and(|t| !t.is_finite() || t < 0.0) {
         return Err(bad(cmd, "`slice` must be a thickness of 0 or more"));
     }
     if !origin.is_finite() || !normal.is_finite() || (normal.len() - 1.0).abs() > 1e-6 {
         return Err(bad(cmd, "the plane must be finite"));
     }
-    let hatch = match bool_(p, "hatch") {
+    let hatch = match hatch {
         Some(h) => h,
         None if add || replace.is_some() => s.section_hatch,
         None => true,
@@ -245,7 +263,7 @@ fn change(s: &mut Session, p: &Value) -> Result<Value> {
         set_shown(s, &[twin.id], true);
         s.section_hatch = hatch;
         s.refresh_display();
-        let mut made = json!({"id": twin.id, "origin": twin.origin, "normal": twin.normal, "hatch": hatch});
+        let mut made = json!({"id": twin.id, "origin": twin.origin, "normal": arr(twin.normal), "hatch": hatch});
         if let Some(t) = s.section_slices.get(&twin.id) {
             made["slice"] = json!(t);
         }
@@ -319,6 +337,15 @@ fn change(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(made)
 }
 
+/// A true-or-false parameter: left out or null is `None`; anything but a boolean is refused, not
+/// read as left out.
+fn flag(p: &Value, key: &str, cmd: &str) -> Result<Option<bool>> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_bool().map(Some).ok_or_else(|| bad(cmd, format!("`{key}` must be true or false"))),
+    }
+}
+
 /// Forget the slices of planes the section no longer has.
 fn prune_slices(s: &mut Session) {
     let known: Vec<u64> = s.section.iter().chain(&s.section_hidden).map(|c| c.id).collect();
@@ -353,7 +380,7 @@ fn reply(s: &Session, made: Value) -> Value {
     let planes: Vec<Value> = all
         .iter()
         .map(|(c, hidden)| {
-            let mut v = json!({"id": c.id, "origin": c.origin, "normal": c.normal, "hidden": hidden});
+            let mut v = json!({"id": c.id, "origin": c.origin, "normal": arr(c.normal), "hidden": hidden});
             if let Some(t) = s.section_slices.get(&c.id) {
                 v["slice"] = json!(t);
             }
@@ -363,6 +390,11 @@ fn reply(s: &Session, made: Value) -> Value {
     let made = if s.section.is_empty() && s.section_hidden.is_empty() { Value::Null } else { made };
     json!({"section": made, "planes": planes, "folder": s.section_folder})
 }
+
+/// What an `{origin, normal}` plane's `origin` and `normal` may be: three numbers, each below 1e9
+/// in size, as every other place and direction (`params::vec3`).
+const PLANE_ORIGIN: &str = "the plane's `origin` must be a point [x, y, z] of numbers (each below 1e9 in size)";
+const PLANE_NORMAL: &str = "the plane's `normal` must be a direction [x, y, z] of numbers (each below 1e9 in size)";
 
 /// The `plane` parameter: a point on it, its unit normal and, for a named plane, the world axis
 /// along its normal.
@@ -395,17 +427,116 @@ fn plane(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Option<usize>
         Some(o @ Value::Object(_)) => {
             let origin = match o.get("origin") {
                 None => Vec3::ZERO,
-                Some(v) => crate::params::vec3(v).ok_or_else(|| bad(cmd, "the plane's `origin` must be [x, y, z]"))?,
+                Some(v) => crate::params::vec3(v).ok_or_else(|| bad(cmd, PLANE_ORIGIN))?,
             };
-            let n = o
-                .get("normal")
-                .and_then(crate::params::vec3)
-                .and_then(|n| n.normalized())
-                .ok_or_else(|| bad(cmd, "the plane needs a non-zero `normal`"))?;
+            // A normal that is not three numbers within the limit is not called zero.
+            let given = o.get("normal").and_then(crate::params::vec3).ok_or_else(|| bad(cmd, PLANE_NORMAL))?;
+            let n = given.normalized().ok_or_else(|| bad(cmd, "the plane needs a non-zero `normal`"))?;
             (origin, n, None)
         }
         _ => return Err(bad(cmd, "`plane` must be XY, XZ, YZ, a construction plane name or id, or {origin, normal}")),
     })
+}
+
+/// The length `key` gives. A bare number is in the design's length unit, as the Section Analysis
+/// dialog shows it.
+fn length(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<Option<f64>> {
+    // Left out or null is no distance; a value no distance can take is refused, not read as left
+    // out (the plane would be made at the origin).
+    let Some(e) = expr(p, key) else {
+        return match p.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            other => Err(bad(cmd, format!("`{key}` {}", expr_problem(other)))),
+        };
+    };
+    let kind = solidcraft_doc::expr::Kind::Length;
+    let typed: solidcraft_doc::Expr = s.doc.with_design_unit(&e, kind).into();
+    crate::cmd::features::typed_value(&s.doc, &typed, kind).map(Some).map_err(|e| bad(cmd, format!("{key}: {e}")))
+}
+
+/// The `plane` parameter ([`plane`]) moved by `offset` or to `at`.
+fn moved_plane(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Option<usize>)> {
+    let (origin, normal, axis) = plane(s, p, cmd)?;
+    let (offset, at) = (length(s, p, "offset", cmd)?, length(s, p, "at", cmd)?);
+    let offset = match (offset, at, axis) {
+        (Some(_), Some(_), _) => return Err(bad(cmd, "give either `offset` (along the normal) or `at` (a world coordinate), not both")),
+        (_, Some(_), None) => return Err(bad(cmd, "`at` needs a named plane (XY, XZ, YZ); move an {origin, normal} plane by its origin")),
+        // The named planes pass through the world origin, and the offset runs against the normal.
+        (_, Some(at), Some(i)) => -at * axis_component(normal, i).signum(),
+        (offset, None, _) => offset.unwrap_or(0.0),
+    };
+    Ok((origin - normal * offset, normal, axis))
+}
+
+/// How closely a section's curves must meet to close a loop (mm).
+const SECTION_JOIN: f64 = 1e-6;
+
+/// `inspect.section.measure`: the area, perimeter and centroid of each region where a plane cuts
+/// each body, on the exact faces. Reads only: the section on show stays as it is.
+fn measure(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "inspect.section.measure";
+    // A length that can't be read is refused: read as left out, it would measure another plane.
+    for key in ["offset", "at"] {
+        if p.get(key).is_some_and(|v| !v.is_null()) && expr(p, key).is_none() {
+            return Err(bad(cmd, format!("`{key}` must be a length or an expression")));
+        }
+    }
+    let (origin, normal, _) = moved_plane(s, p, cmd)?;
+    let cut = Plane::from_normal(origin, normal)
+        .filter(|c| c.origin.is_finite() && c.x.is_finite() && c.y.is_finite())
+        .ok_or_else(|| bad(cmd, "the plane must be finite"))?;
+    let named = string_list(cmd, p, "bodies")?;
+    let cancelled = || solidcraft_kernel::stop_token().is_some_and(|t| t.is_cancelled()) || solidcraft_kernel::watch::cancelled();
+    let state = s.world_state()?;
+    if let Some(name) = named.iter().find(|n| !state.bodies.iter().any(|b| b.name == **n)) {
+        return Err(bad(cmd, format!("unknown body name `{name}`")));
+    }
+    let (mut bodies, mut unmeasured, mut area) = (Vec::new(), Vec::new(), 0.0);
+    for b in state.bodies.iter().filter(|b| if named.is_empty() { s.body_visible(&b.name) } else { named.contains(&b.name) }) {
+        if cancelled() {
+            return Err(crate::EngineError::Cancelled(cmd.into()));
+        }
+        let left_out = |reason: String| contract::SectionUnmeasured { body: b.name.clone(), reason };
+        if b.body.is_mesh() {
+            unmeasured.push(left_out("mesh body: it has no exact faces to section".into()));
+            continue;
+        }
+        if b.body.is_surface() {
+            unmeasured.push(left_out("open body: its section encloses no area".into()));
+            continue;
+        }
+        match solidcraft_kernel::section_measure(&b.body, &cut, SECTION_JOIN) {
+            // A body the plane misses is listed only when asked for by name.
+            Ok(regions) if regions.is_empty() && named.is_empty() => {}
+            Ok(regions) => {
+                let body = contract::SectionBody {
+                    body: b.name.clone(),
+                    area_mm2: regions.iter().map(|r| r.area).sum(),
+                    perimeter_mm: regions.iter().map(|r| r.perimeter).sum(),
+                    region_count: regions.len(),
+                    regions: regions
+                        .iter()
+                        .map(|r| contract::SectionRegion { area_mm2: r.area, perimeter_mm: r.perimeter, centroid: arr(r.centroid), holes: r.holes })
+                        .collect(),
+                };
+                area += body.area_mm2;
+                bodies.push(body);
+            }
+            // A stop inside the kernel ends the command: the body is not one it can't measure.
+            Err(_) if cancelled() => return Err(crate::EngineError::Cancelled(cmd.into())),
+            Err(e) => unmeasured.push(left_out(e.to_string())),
+        }
+    }
+    // `+ 0.0` turns a negative zero into a plain zero.
+    let reply = contract::SectionMeasured {
+        origin: arr(origin).map(|v| v + 0.0),
+        normal: arr(normal).map(|v| v + 0.0),
+        area_mm2: area,
+        bodies,
+        unmeasured,
+        param_warnings: Vec::new(),
+    };
+    serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 
 fn axis_component(v: Vec3, i: usize) -> f64 {
@@ -416,8 +547,10 @@ fn axis_component(v: Vec3, i: usize) -> f64 {
     }
 }
 
+/// A vector as the replies give it, with plain zeros: `+ 0.0` turns a negative zero (one a plane
+/// of an older version kept) into 0.
 fn arr(v: Vec3) -> [f64; 3] {
-    [v.x, v.y, v.z]
+    [v.x + 0.0, v.y + 0.0, v.z + 0.0]
 }
 
 /// Every plane of the section by id, hidden ones included.
@@ -541,7 +674,7 @@ fn show(s: &mut Session, p: &Value) -> Result<Value> {
     let i = saved_index(s, p, cmd)?;
     let saved = s.doc.saved_sections.get(i).cloned().ok_or_else(|| bad(cmd, "no such saved section"))?;
     let state = state_of(&saved).map_err(|m| bad(cmd, m))?;
-    if bool_(p, "add").unwrap_or(false) {
+    if flag(p, "add", cmd)?.unwrap_or(false) {
         add_planes(s, &state, cmd)?;
         s.section_hatch = saved.hatch;
         s.refresh_display();
