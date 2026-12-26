@@ -951,7 +951,7 @@ fn tangent_beyond(
 fn ball_at(
     k: &Kernel,
     b: &mut Brep,
-    curve: &crate::curve::curve::Curve,
+    curve: &Curve,
     t: f64,
     radius: f64,
     convex: bool,
