@@ -408,6 +408,118 @@ fn a_cone_is_placed_by_its_distances_from_two_edges() {
     assert!(solid_at(&h, Vec3::new(10.0, 12.0, 11.0)) && !solid_at(&h, Vec3::new(picked.x, picked.y, 11.0)), "the edit moved it to (10, 12)");
 }
 
+/// The whole circle about `centre`, as a click on it selects it.
+fn rim_at(h: &Harness, centre: Vec3) -> Sel {
+    let state = h.app.session.model.state();
+    for b in &state.bodies {
+        for index in 0..b.mesh().edges.len() {
+            if crate::dialogs::edge_circle(&h.app.session, &b.name, index).is_some_and(|(c, ..)| c.dist(centre) < 1e-6) {
+                let point = crate::selection::polyline_mid(&b.mesh().edges[index]);
+                return Sel::Edge { body: b.name.clone(), index, point };
+            }
+        }
+    }
+    panic!("no round edge about {centre:?}")
+}
+
+/// Where the open Cylinder or Cone stands, with the way it points.
+fn stands_at(h: &Harness) -> Option<(Vec3, Option<Vec3>)> {
+    match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::Primitive { at, .. }) => *at,
+        other => panic!("a primitive's window is open: {other:?}"),
+    }
+}
+
+/// A round edge selected before the window opens places the Cylinder and the Cone on the face it
+/// bounds, at its centre, and is their Reference 1, as clicking that face and then the edge does.
+/// The body follows the edge.
+#[test]
+fn a_round_edge_selected_first_places_the_cylinder_and_the_cone() {
+    for cmd in ["solid.cylinder", "solid.cone"] {
+        let mut h = plate();
+        // A Ø16 boss 5 mm high on the plate, about (20, 15).
+        h.app.run("solid.cylinder", json!({"base": [20, 15, 10], "axis": [0, 0, 1], "radius": 8, "height": 5, "operation": "join"})).unwrap();
+        let boss = h.app.session.doc.features.last().unwrap().id;
+        h.settle();
+        let rim = screen(&mut h, Vec3::new(28.0, 15.0, 15.0));
+        h.step(&json!({"click": rim})).unwrap();
+        assert!(matches!(h.app.session.selection.as_slice(), [Sel::Edge { .. }]), "{:?}", h.app.session.selection);
+        h.step(&json!({"start": cmd})).unwrap();
+        h.frames(2);
+        let (at, normal) = stands_at(&h).unwrap_or_else(|| panic!("{cmd} takes the round edge selected first"));
+        assert!(at.dist(Vec3::new(20.0, 15.0, 15.0)) < 1e-6, "{cmd} stands at the edge's centre: {at:?}");
+        assert!(normal.is_some_and(|n| n.dist(Vec3::Z) < 1e-9), "{cmd} stands on the boss: {normal:?}");
+        assert!(picked_edge(&h, "Reference 1").is_some());
+        // As after the two clicks in the window: a click on the face leaves it on the centre.
+        let top = screen(&mut h, Vec3::new(23.0, 18.0, 15.0));
+        h.step(&json!({"click": top})).unwrap();
+        h.frames(2);
+        assert!(stands_at(&h).is_some_and(|(p, _)| p.dist(Vec3::new(20.0, 15.0, 15.0)) < 1e-6), "{:?}", stands_at(&h));
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+        let f = h.app.session.doc.features.last().unwrap().clone();
+        let (FeatureKind::Cylinder { references, .. } | FeatureKind::Cone { references, .. }) = &f.kind else { panic!("{}", f.kind.type_name()) };
+        assert!(matches!(references.as_slice(), [r] if r.circle.is_some()), "{references:?}");
+        assert!(solid_at(&h, Vec3::new(20.0, 15.0, 25.0)) && !solid_at(&h, Vec3::new(1.0, 1.0, 15.0)), "{cmd} is on the boss, not at the origin");
+        // The boss moves, and what stands on its edge goes with it.
+        h.app.run("timeline.edit", json!({"feature": boss, "params": {"base": [32, 24, 10]}})).unwrap();
+        assert!(h.app.session.model.result(f.id).is_some_and(|r| r.error.is_none()));
+        assert!(solid_at(&h, Vec3::new(32.0, 24.0, 25.0)) && !solid_at(&h, Vec3::new(20.0, 15.0, 25.0)), "{cmd} followed the edge");
+    }
+}
+
+/// The round edge selected first is of a boss on a side face, of a hole's mouth and of a seam with
+/// no flat face beside it; a straight edge still waits for its face, and an edited cylinder keeps
+/// its own place.
+#[test]
+fn a_round_edge_selected_first_gives_the_side_it_is_on() {
+    let mut h = plate();
+    h.app.run("solid.cylinder", json!({"base": [50, 20, 5], "axis": [1, 0, 0], "radius": 3, "height": 6, "operation": "join"})).unwrap();
+    h.app.run("solid.cylinder", json!({"base": [10, 10, 0], "axis": [0, 0, 1], "radius": 4, "height": 10, "operation": "cut"})).unwrap();
+    h.app.run("solid.cylinder", json!({"base": [100, 0, 0], "axis": [0, 0, 1], "radius": 5, "height": 10, "operation": "new"})).unwrap();
+    h.app
+        .run("solid.cone", json!({"base": [100, 0, 10], "axis": [0, 0, 1], "radius": 5, "top_radius": 2, "height": 6, "operation": "join"}))
+        .unwrap();
+    h.settle();
+    let cases = [
+        (Vec3::new(56.0, 20.0, 5.0), Some(Vec3::X), true),
+        (Vec3::new(10.0, 10.0, 10.0), Some(Vec3::Z), true),
+        (Vec3::new(10.0, 10.0, 0.0), Some(-Vec3::Z), true),
+        (Vec3::new(100.0, 0.0, 10.0), None, false),
+    ];
+    for (centre, out, kept) in cases {
+        h.app.session.selection = vec![rim_at(&h, centre)];
+        h.step(&json!({"start": "solid.cylinder"})).unwrap();
+        h.frames(2);
+        let (at, normal) = stands_at(&h).unwrap_or_else(|| panic!("the edge about {centre:?} is taken"));
+        assert!(at.dist(centre) < 1e-6, "{at:?} for {centre:?}");
+        assert!(normal.zip(out).map_or(normal.is_none() && out.is_none(), |(a, b)| a.dist(b) < 1e-9), "{normal:?} for {centre:?}");
+        assert_eq!(picked_edge(&h, "Reference 1").is_some(), kept, "{centre:?}");
+        let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        assert_eq!(commands[0].1.get("references").is_some(), kept, "{commands:?}");
+        assert!(h.app.session.preview(&commands).is_ok(), "{commands:?}");
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.app.dialog = None;
+    }
+    // A straight edge has no centre: the window waits for the face it is measured on.
+    let front =
+        h.app.session.model.state().bodies[0].mesh().edges.iter().position(|e| e.iter().all(|p| p.y.abs() < 1e-9 && (p.z - 10.0).abs() < 1e-9));
+    let (body, index) = (h.app.session.model.state().bodies[0].name.clone(), front.unwrap());
+    h.app.session.selection = vec![Sel::Edge { body, index, point: Vec3::new(25.0, 0.0, 10.0) }];
+    h.step(&json!({"start": "solid.cylinder"})).unwrap();
+    h.frames(2);
+    assert_eq!(stands_at(&h), None);
+    assert!(picked_edge(&h, "Reference 1").is_some());
+    h.app.dialog = None;
+    // Edit Feature opens on the feature's own place, whatever is selected.
+    let f = h.app.session.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Cylinder { .. })).unwrap().id;
+    h.app.session.selection = vec![rim_at(&h, Vec3::new(10.0, 10.0, 10.0))];
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": f}})).unwrap();
+    h.frames(4);
+    assert!(stands_at(&h).is_none_or(|(p, _)| p.dist(Vec3::new(50.0, 20.0, 5.0)) < 1e-6), "{:?}", stands_at(&h));
+    assert!(picked_edge(&h, "Reference 1").is_none());
+}
+
 /// Clicked into, a pick field keeps the keyboard until a click picks something (#10428): a click
 /// that picks nothing (off the model) leaves it waiting and says what it is for, instead of giving
 /// the keyboard to Diameter; the next click on a face fills it. Each placement field of the
