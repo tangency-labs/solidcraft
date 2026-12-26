@@ -72,11 +72,11 @@ impl NoteLeader {
     }
 
     /// The number a bend added at `point` takes, when that is on one of its pieces, within `band`: on
-    /// the nearest one.
-    pub fn bend_at(&self, point: Vec2, band: f64) -> Option<usize> {
+    /// the nearest one. And how far `point` is from that piece.
+    pub fn bend_at(&self, point: Vec2, band: f64) -> Option<(usize, f64)> {
         let near = self.pieces.iter().filter(|(_, piece)| piece.bounds().inflated(band).contains(point));
         let near = near.map(|(bend, piece)| (*bend, piece.distance_to(point))).filter(|(_, far)| *far <= band);
-        near.min_by(|(_, a), (_, b)| a.total_cmp(b)).map(|(bend, _)| bend)
+        near.min_by(|(_, a), (_, b)| a.total_cmp(b))
     }
 
     /// What it draws when it runs as `run` instead, its tip and its text where they are, as the sheet

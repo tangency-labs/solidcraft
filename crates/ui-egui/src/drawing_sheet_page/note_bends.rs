@@ -81,17 +81,20 @@ impl Notes<'_> {
         Some((note.id, self.leaders(note))).filter(|(_, leaders)| !leaders.is_empty())
     }
 
-    /// The grip of the note selected that `screen` is on, with its note, its leader and where it is.
+    /// The grip of the note selected that `screen` is on, with its note, its leader and where it is. The
+    /// nearest one says which leader it is; on a short piece a bend's grip of that leader lies over the one
+    /// that adds.
     fn grip_at(&self, app: &SolveApp, at: OnScreen, screen: Pos2) -> Option<(u64, &NoteLeader, Grip, Vec2)> {
         let (note, leaders) = self.target(app)?;
         let grips: Vec<_> = leaders.iter().flat_map(|leader| grips(leader).map(move |(grip, on)| (leader, grip, on))).collect();
-        let nearest = |bends: bool| {
-            let of_kind = grips.iter().enumerate().filter(|(_, (_, grip, _))| matches!(grip, Grip::Bend(_)) == bends);
-            crate::selection::nearest_glyph(of_kind.map(|(i, (.., on))| (i, at.screen(*on))), screen, GRAB_PX)
+        let nearest = |of: &dyn Fn(&NoteLeader, Grip) -> bool| {
+            let among = grips.iter().filter(|(leader, grip, _)| of(leader, *grip));
+            crate::selection::nearest_glyph(among.map(|taken| (*taken, at.screen(taken.2))), screen, GRAB_PX).map(|(taken, _)| taken)
         };
-        // On a short piece a bend's grip lies over the one that adds.
-        let (taken, _) = nearest(true).or_else(|| nearest(false))?;
-        grips.get(taken).map(|(leader, grip, on)| (note, *leader, *grip, *on))
+        let first = nearest(&|_, _| true)?;
+        let bend = nearest(&|leader, grip| leader.leader == first.0.leader && matches!(grip, Grip::Bend(_)));
+        let (leader, grip, on) = bend.unwrap_or(first);
+        Some((note, leader, grip, on))
     }
 
     /// The note selected, as what is under `screen` when that is one of its grips: they lie over the
@@ -225,7 +228,7 @@ pub(crate) struct Under {
     on: Vec2,
 }
 
-/// What a right-click at `screen` on the note selected is on: a grip, or a leader between them.
+/// What a right-click at `screen` on the note selected is on: a grip, or the nearest leader between them.
 pub(super) fn under(app: &SolveApp, notes: &Notes<'_>, at: OnScreen, screen: Pos2) -> Option<Under> {
     if let Some((note, leader, grip, on)) = notes.grip_at(app, at, screen) {
         return Some(Under { note, leader: leader.clone(), grip, on });
@@ -233,7 +236,9 @@ pub(super) fn under(app: &SolveApp, notes: &Notes<'_>, at: OnScreen, screen: Pos
     let (note, leaders) = notes.target(app)?;
     let on = at.paper(screen);
     let band = HOVER_BAND / at.scale;
-    leaders.iter().find_map(|leader| Some(Under { note, leader: leader.clone(), grip: Grip::Add(leader.bend_at(on, band)?), on }))
+    let near = leaders.iter().filter_map(|leader| leader.bend_at(on, band).map(|(bend, far)| (leader, bend, far)));
+    let (leader, bend, _) = near.min_by(|(.., a), (.., b)| a.total_cmp(b))?;
+    Some(Under { note, leader: leader.clone(), grip: Grip::Add(bend), on })
 }
 
 /// The rows of the sheet's menu for the leader under the right-click: the bend there taken out, or one

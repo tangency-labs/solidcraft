@@ -308,8 +308,11 @@ fn a_leader_runs_through_its_bends_straight_or_as_a_curve() {
     assert!(middle.dist(Vec2::new(20.0, 37.5)) < 1e-9, "{middle:?}");
     // A bend added on a piece, as near as the band allows, goes between the two its piece runs between.
     let on = &straight.layout.leaders[0];
-    let added = |x: f64, y: f64| on.bend_at(Vec2::new(x, y), 1.0);
+    let added = |x: f64, y: f64| on.bend_at(Vec2::new(x, y), 1.0).map(|(bend, _)| bend);
     assert_eq!([added(-20.0, 0.0), added(20.0, 38.2), added(20.0, 39.0), added(61.0, 10.0)], [Some(0), Some(1), None, None]);
+    // 0.7 mm above the second piece, which falls by 5 mm over 80 mm.
+    let off = 0.7 * 80.0 / (80.0f64 * 80.0 + 5.0 * 5.0).sqrt();
+    assert!(on.bend_at(Vec2::new(20.0, 38.2), 1.0).is_some_and(|(_, far)| (far - off).abs() < 1e-9));
 }
 
 /// A run belongs to its leader's number, not to its place among those found: with the anchor's lost, the

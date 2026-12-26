@@ -11267,6 +11267,70 @@ fn the_menu_on_a_notes_leader_adds_and_removes_bends_and_curves_it() {
     assert!(rows[0] == "Edit Note" && !rows.iter().any(|row| row.contains("Bend") || row == "Curved Leader"), "{rows:?}");
 }
 
+/// [`noted_bar`], its note with a second leader: the first runs to the middle of the bar's top edge, the
+/// second to that edge's left end. And, on paper, where the two meet at the text, and their tips.
+fn noted_bar_with_two_leaders() -> (Harness, u64, Vec2, [Vec2; 2]) {
+    let (mut h, note) = noted_bar();
+    let id = json!(solidcraft_engine::doc::ids::encode(note));
+    h.app.run("drawing.note.edit", json!({"note": id, "set": {"branches": {"add": [{"corner": [-40, -8, 5]}]}}})).unwrap();
+    settle(&mut h);
+    let read = h.app.run("drawing.note.inspect", json!({"note": id})).unwrap();
+    let lines: Vec<Vec<[f64; 2]>> = serde_json::from_value(read["layout"]["leaders"].clone()).unwrap();
+    let ([first, meet, ..], [second, end, ..]) = (&lines[0][..], &lines[1][..]) else { panic!("two leaders: {lines:?}") };
+    assert_eq!(meet, end, "they meet at the text");
+    (h, note, Vec2::from(*meet), [Vec2::from(*first), Vec2::from(*second)])
+}
+
+/// The bends of the two leaders of note `id`.
+fn bends_of_two(h: &Harness, id: u64) -> [Vec<[f64; 2]>; 2] {
+    let note = h.app.session.drawing("drawing.inspect").unwrap().notes.by_id(id).unwrap().clone();
+    [0, 1].map(|leader| note.run(leader).bends)
+}
+
+/// Where two leaders of a note run close together the sheet's menu changes the one nearest the pointer,
+/// not the first in the note (#37703).
+#[test]
+fn the_menu_takes_the_nearest_of_two_near_leaders() {
+    let (mut h, note, meet, tips) = noted_bar_with_two_leaders();
+    let [first, second] = tips.map(|tip| (tip - meet).normalized().unwrap());
+    let scale = h.app.drawing_workspace.page.drawn_at.unwrap().1.scale;
+    for (on, want) in [(second, [0, 1]), (first, [1, 0])] {
+        // On one of them and 3 points on screen from the other, half of how far a leader is taken from.
+        let at = meet + on * (3.0 / scale / first.cross(second).abs());
+        h.step(&json!({"click": on_screen(at.x, at.y), "button": "right"})).unwrap();
+        h.frames(3);
+        crate::context_menu::pick(&mut h.app, "Add Bend").unwrap();
+        settle(&mut h);
+        assert_eq!(bends_of_two(&h, note).map(|bends| bends.len()), want, "the bends of each leader");
+        // Undo leaves nothing selected.
+        h.app.run("edit.undo", json!({})).unwrap();
+        select_drawing_objects(&mut h, &[note]);
+        settle(&mut h);
+    }
+}
+
+/// A drag takes the nearest grip of two near leaders: the middle of the second's line, though a bend of
+/// the first is in reach too, 5 points on screen away (#37703).
+#[test]
+fn a_drag_takes_the_nearest_grip_of_two_near_leaders() {
+    let (mut h, note, ..) = noted_bar_with_two_leaders();
+    let above = grip("note_add_bend_1_0").unwrap() - egui::vec2(0.0, 5.0);
+    let beside = h.app.drawing_workspace.page.drawn_at.unwrap().1.paper(above) - Vec2::new(260.0, 178.5);
+    let set = json!({"leaders": [{"leader": 0, "bends": [[beside.x, beside.y]]}]});
+    h.app.run("drawing.note.edit", json!({"note": solidcraft_engine::doc::ids::encode(note), "set": set})).unwrap();
+    settle(&mut h);
+    let [first, second] = bends_of_two(&h, note);
+    assert_eq!((first.len(), second.len()), (1, 0));
+    let (from, by) = (grip("note_add_bend_1_0").unwrap(), egui::vec2(0.0, 40.0));
+    let apart = grip("note_bend_0_0").unwrap().distance(from);
+    assert!((apart - 5.0).abs() < 0.1, "both grips are in reach: {apart}");
+    drag_in_frames(&mut h, from, by, 6);
+    release(&mut h, from + by);
+    settle(&mut h);
+    let [kept, added] = bends_of_two(&h, note);
+    assert_eq!((kept, added.len()), (first, 1), "the second leader has the new bend");
+}
+
 /// The note's options say how its leaders run: Straight or Curve for a note with leaders, saved by OK in
 /// the edit's one undo step, and no such choice for a note on the sheet, which has none.
 #[test]
