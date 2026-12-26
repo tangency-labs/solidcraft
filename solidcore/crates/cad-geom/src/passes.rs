@@ -180,7 +180,9 @@ fn passes(seg: &Seg2, poly: &[Vec2], params: &[f64], e: Vec2, reach: f64, tol: f
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cad_values::{MAX_BEZIER_CTRL, bezier};
+    use cad_values::MAX_BEZIER_CTRL;
+
+    use crate::profile::bezier;
 
     fn v(x: f64, y: f64) -> Vec2 {
         Vec2::new(x, y)
