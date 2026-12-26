@@ -46,7 +46,8 @@
 //!   reaches the floor of a blind hole is one line.
 //! - A hole in sheet metal reads as failed, not supported yet: the sheet is rebuilt from its own
 //!   record with the hole in it, so no face is named after the hole.
-//! - `count` is the feature's holes, and with them the copies that later Patterns and Mirrors of
+//! - `count` is the feature's holes that cut material (a sketch point off the part, or over a
+//!   hole already there, is no hole), and with them the copies that later Patterns and Mirrors of
 //!   the feature made and that read as this hole does: each copy is read from the faces of its own
 //!   bore (named after the feature, with the copy's mark), once where copies land on one hole,
 //!   not at all where a copy found no material. A copy of another diameter, or through where this
@@ -136,7 +137,7 @@ pub enum Resolution {
 /// A resolved hole callout: what the feature drills there, in millimetres and radians.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct HoleCallout {
-    /// How many holes the callout counts: the feature's own, and the copies later Patterns and
+    /// How many holes the callout counts: the feature's own that cut material, and the copies later Patterns and
     /// Mirrors of the feature make that read as this one does (same diameter, through or blind
     /// to the same depth). A copy that lands on a counted hole, or on no material, is no hole.
     pub count: usize,
@@ -770,7 +771,7 @@ fn measure(
         return Ok(Resolution::Failed { reason: filled.reason().into() });
     }
     let callout = HoleCallout {
-        count: spots.len() + copies.alike,
+        count: cut_holes(&own, f.id, &holes) + copies.alike,
         unlike: copies.unlike,
         diameter,
         thread,
@@ -784,6 +785,29 @@ fn measure(
         direction: direction.into(),
     };
     Ok(Resolution::Resolved { callout })
+}
+
+/// How many of the feature's `holes` cut material in `own`, the model just after the feature: a
+/// hole that cut none (off the part, or where the same hole already is) left no face of its bore,
+/// counterbore or countersink.
+fn cut_holes(own: &ModelState, id: u64, holes: &[crate::eval::HoleSpot]) -> usize {
+    let start = format!("F{id}:");
+    let mut faces = BTreeSet::new();
+    for b in own.bodies.iter().filter(|b| !b.body.is_mesh()) {
+        faces.extend(crate::naming::face_names(b).iter().filter(|n| n.starts_with(&start) && !n.contains('@')).cloned());
+    }
+    holes
+        .iter()
+        .filter(|spot| {
+            let bore = bore_prefix(id, spot.point);
+            let hole = bore.trim_end_matches("bore:");
+            // Over a hole already drilled, only the recess is new.
+            ["bore", "cbore", "csink"].iter().any(|part| {
+                let start = format!("{hole}{part}:");
+                faces.range(start.clone()..).next().is_some_and(|n| n.starts_with(&start))
+            })
+        })
+        .count()
 }
 
 /// The bore of a hole as a model has it.

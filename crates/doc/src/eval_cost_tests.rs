@@ -68,6 +68,8 @@ pub(crate) struct Counts {
     /// Faces measured one by one for a point near them (`faces_near`).
     pub faces_measured: usize,
     pub flats: usize,
+    /// The planar booleans a sheet's flat ran ([`crate::sheet_surface::planar_boolean`]).
+    pub flat_booleans: usize,
     pub joined_apart: usize,
     pub kept_checks: usize,
     pub detached_checks: usize,
@@ -158,6 +160,7 @@ thread_local! {
             surfaces: 0,
             faces_measured: 0,
             flats: 0,
+            flat_booleans: 0,
             joined_apart: 0,
             kept_checks: 0,
             detached_checks: 0,
@@ -312,6 +315,11 @@ pub(crate) fn count_flat() {
     count(|c| c.flats += 1);
 }
 
+/// A planar boolean run on this thread for a sheet's flat.
+pub(crate) fn count_flat_boolean() {
+    count(|c| c.flat_booleans += 1);
+}
+
 /// The searches `f` makes on this thread through all features or all bodies.
 fn searched(f: impl FnOnce()) -> usize {
     let n = counted(f);
@@ -387,6 +395,7 @@ pub(crate) fn add(delta: Counts) {
         surfaces,
         faces_measured,
         flats,
+        flat_booleans,
         joined_apart,
         kept_checks,
         detached_checks,
@@ -446,6 +455,7 @@ pub(crate) fn add(delta: Counts) {
         c.surfaces += surfaces;
         c.faces_measured += faces_measured;
         c.flats += flats;
+        c.flat_booleans += flat_booleans;
         c.joined_apart += joined_apart;
         c.kept_checks += kept_checks;
         c.detached_checks += detached_checks;
@@ -1549,7 +1559,17 @@ fn a_boundary_surface_keeps_its_result_when_another_sketch_changes() {
     let loop_sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: square }, None).unwrap();
     let other = doc.add_feature(line_sketch(PlaneRef::Origin { name: "XZ".into() }, Vec2::new(10.0, 1.0)), None).unwrap();
     let patch = doc
-        .add_feature(FeatureKind::SurfaceBoundary { sketch: loop_sketch.into(), curves, orders: Vec::new(), crown: 0.0, samples: 25 }, None)
+        .add_feature(
+            FeatureKind::SurfaceBoundary {
+                sketch: loop_sketch.into(),
+                curves,
+                orders: Vec::new(),
+                crown: 0.0,
+                samples: 25,
+                omit_construction: false,
+            },
+            None,
+        )
         .unwrap();
     let mut model = Model::new();
     model.evaluate(&doc);
@@ -2129,7 +2149,7 @@ fn deleting_an_early_import_keeps_later_independent_imports() {
     let (_comp_d, feat_d) = add_imported_part(&mut doc, "PartD", "BlockD", 60.0, 10.0);
     let (_comp_e, _feat_e) = add_imported_part(&mut doc, "PartE", "BlockE", 80.0, 10.0);
 
-    doc.feature_mut(feat_c).unwrap().link_faces = vec![vec!["F1:top".into(), "F1:bottom".into()]];
+    doc.feature_mut(feat_c).unwrap().link_faces = vec![vec!["F1:top".into(), "F1:bottom".into()]].into();
     doc.feature_mut(feat_d).unwrap().link_threads = vec![vec![ThreadInfo {
         feature: 0,
         body: String::new(),
@@ -12208,6 +12228,7 @@ fn capture_position_flushes_joints_for_foreign_revolve_axis_in_adopt() {
                 faced: true,
                 stays_surface: true,
                 whole_curves: false,
+                omit_construction: false,
             },
             Some("SurfRevRoot"),
         )
@@ -13754,6 +13775,7 @@ fn planar_surface_sweep_rail_in_moved_component_recomputes_and_matches_fresh() {
                 spline_as_samples: false,
                 stays_surface: true,
                 whole_curves: false,
+                omit_construction: false,
                 edge_path_stays: false,
             },
             None,
@@ -13809,6 +13831,7 @@ fn planar_surface_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
                 keep_between: None,
                 rails_leaning: false,
                 measured_spacing: true,
+                omit_construction: false,
                 measured_ends: true,
             },
             None,
@@ -13854,7 +13877,15 @@ fn planar_surface_network_in_moved_component_recomputes_and_matches_fresh() {
         strength: None,
     };
     let net = doc
-        .add_feature(FeatureKind::SurfaceNetwork { u: vec![nc("u0"), nc("u1")], v: vec![nc("v0"), nc("v1")], operation: Operation::NewBody }, None)
+        .add_feature(
+            FeatureKind::SurfaceNetwork {
+                u: vec![nc("u0"), nc("u1")],
+                v: vec![nc("v0"), nc("v1")],
+                operation: Operation::NewBody,
+                omit_construction: false,
+            },
+            None,
+        )
         .unwrap();
     doc.feature_mut(net).unwrap().component = c1;
     doc.feature_mut(net).unwrap().body_names = vec!["NetPatch".into()];

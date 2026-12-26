@@ -5019,6 +5019,16 @@ pub(crate) fn free_form_contour(id: &str) -> DocError {
     ))
 }
 
+/// What a sheet says of a countersink that reaches a bend: it is a panel's, and a bend has no
+/// place for its cone.
+pub(crate) const COUNTERSINK_IN_BEND: &str = "a countersink reaches into a bend zone: not supported yet";
+
+/// Whether the opening `circle` of a countersink, in the flat, reaches a bend's zone or a tab of
+/// one, of the flat's `pieces`.
+pub(crate) fn reaches_bend(circle: &Loop2, pieces: &[(Piece, Region2)]) -> bool {
+    pieces.iter().any(|(piece, region)| matches!(piece, Piece::Zone(_) | Piece::Tab(..)) && !crate::sheet_surface::loop_clear_of(circle, region))
+}
+
 impl SurfaceSheet {
     /// Read only the sidecar captured with this exact current source region.
     pub(crate) fn panel_origins(&self, i: usize) -> RegionOrigins {
@@ -5870,14 +5880,12 @@ impl SurfaceSheet {
         for cs in &self.countersinks {
             let Some(place) = dev.placements.get(cs.panel).copied().flatten() else { continue };
             let circle = Loop2::circle(place.point(cs.center), cs.outer_radius);
-            for (piece, region) in pieces {
-                if matches!(piece, Piece::Zone(_) | Piece::Tab(..)) && !crate::sheet_surface::loop_clear_of(&circle, region) {
-                    return Err(DocError::Invalid("a countersink reaches into a bend zone: not supported yet".into()));
-                }
+            if reaches_bend(&circle, pieces) {
+                return Err(DocError::Invalid(COUNTERSINK_IN_BEND.into()));
             }
             for tr in dev.trims.iter().filter(|tr| tr.panel == cs.panel) {
                 if !crate::sheet_surface::loop_clear_of(&circle, &tr.region) {
-                    return Err(DocError::Invalid("a countersink reaches into a bend zone: not supported yet".into()));
+                    return Err(DocError::Invalid(COUNTERSINK_IN_BEND.into()));
                 }
             }
         }
