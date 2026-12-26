@@ -9660,7 +9660,7 @@ fn blend_on_body_inner(
         && !has_swept
         && back.is_empty()
         && corners == Corners::Filled
-        && match may_ride_to_a_point(k, b, &pass_edges) {
+        && match may_ride_to_a_point(k, b, &pass_edges, &pass_sizes) {
             Ok(may) => may,
             Err(e) if e.is_cancelled() => return Err(e),
             Err(_) => false,

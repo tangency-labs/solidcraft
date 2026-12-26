@@ -6556,6 +6556,39 @@ fn reported_part() -> Body {
     b
 }
 
+/// Only a round that has a ball to start a ride with is noted as one a ride may build, so that a
+/// caller asks again for no other: the cylinder's foot is one at every size that fits, and a foot
+/// too large for any ball on the arm's edge is none. The upright edge of a block beside a rounded
+/// top edge is none either: the R5 round's end arc runs on from it tangentially just as the arm's
+/// outer edge does from the foot, but the edge is convex, and the arc falls away behind its other
+/// face.
+#[test]
+fn only_a_round_with_a_ball_to_start_a_ride_with_is_noted() {
+    use solidcore::blend::ride_to_point::may_ride_to_a_point;
+    fixes();
+    let b = reported_part();
+    let picks = [0.2_f64, 0.52, -0.2, -0.52]
+        .map(|a| nearest_edge(&b, [22.5 * a.cos(), 22.5 * a.sin(), 7.5]));
+    let (k, brep) = common::kernel_copy(&b);
+    let foot = picks.map(|i| brep.edge_list()[i]);
+    for (r, may) in [(0.5, true), (3.0, true), (200.0, false)] {
+        let noted = may_ride_to_a_point(&k, &brep, &foot, &[r; 4]).unwrap();
+        assert_eq!(noted, may, "R{r}");
+    }
+
+    let b = make_box([0.0, 0.0, 0.0], [60.0, 40.0, 20.0]).unwrap();
+    let top = edge_at(&b, [30.0, 40.0, 20.0]);
+    blend(&b, Blend::Round, &[top], &[5.0], &[], Corners::Filled).unwrap();
+    let (k, brep) = common::kernel_copy(&b);
+    let upright = brep.edge_list()[edge_at(&b, [60.0, 40.0, 8.0])];
+    for r in [1.0, 7.0] {
+        assert!(
+            !may_ride_to_a_point(&k, &brep, &[upright], &[r]).unwrap(),
+            "R{r} on the upright edge"
+        );
+    }
+}
+
 /// How many faces of `b` lie on an exact surface of revolution: a round between a plane and a
 /// cylinder upright on it is one, a quarter circle turned about the cylinder's axis.
 fn turned_rounds(b: &solidcore::Brep) -> usize {

@@ -190,21 +190,59 @@ fn edges_along(
     Ok(out)
 }
 
-/// Whether a round along `edges` may ride an edge up to a point at an end of theirs that no other
-/// of them shares: whether an edge of a face beside the round leaves that end along it. Whether
-/// that edge is sharp and convex, and whether a ball rides it, is [`split_at_rides`]'s to say. Reads
-/// the body only, so a caller may ask it before a blend that must come out as without it.
+/// The point `s` of the way along edge `side` from its end `v`; `None` without a curve.
 ///
 /// # Errors
-/// Those of the topology queries; a cancellation.
-pub fn may_ride_to_a_point(k: &Kernel, b: &Brep, edges: &[EdgeId]) -> Result<bool> {
+/// Those of the topology queries and the evaluation.
+fn station(k: &Kernel, b: &Brep, side: EdgeId, v: VertexId, s: f64) -> Result<Option<Point3>> {
+    let Some(curve) = edge::evaluation_curve(b, side)? else {
+        return Ok(None);
+    };
+    let from_start = edge::start_vertex(b, side)? == Some(v);
+    let t = edge::interval(b, side)?.evaluate(if from_start { s } else { 1.0 - s });
+    Ok(Some(curve.evaluate_point(k, t)?))
+}
+
+/// Whether `side`, an edge of the face beside a round, leaves its end `v` outside `wall`, the
+/// round's other face: so it does where the round's edge is concave, and where that is convex it
+/// lies behind `wall`, and no ball on it ever comes clear of `wall`. Read at the first of the
+/// [`STATIONS`], since at `v` the two touch.
+///
+/// # Errors
+/// Those of the topology queries, the evaluations and the drop.
+fn leaves_outside(k: &Kernel, b: &Brep, wall: FaceId, side: EdgeId, v: VertexId) -> Result<bool> {
+    let Some(on) = station(k, b, side, v, 1.0 / f64::from(STATIONS))? else {
+        return Ok(false);
+    };
+    Ok(foot_on(k, b, wall, on)?.is_some_and(|((foot, _), out)| (on - foot).dot(out) > 0.0))
+}
+
+/// Whether a round along `edges`, at the matching `radii`, may ride an edge up to a point at an
+/// end of theirs that no other of them shares: whether an edge of a face beside the round leaves
+/// that end along it and outside the round's other face, and a ball that rests on the face there
+/// is found clear of that other face further along ([`ride_start`]). Whether that edge is sharp and
+/// convex, and the ride's place on the round's edges, is [`split_at_rides`]'s to say. Reads the body
+/// only, so a caller may ask it before a blend that must come out as without it.
+///
+/// # Errors
+/// Those of the topology queries, the evaluations and the drops; a cancellation.
+pub fn may_ride_to_a_point(k: &Kernel, b: &Brep, edges: &[EdgeId], radii: &[f64]) -> Result<bool> {
     for (&v, at) in &edges_at_ends(b, edges)? {
         k.check_cancelled("blend::ride_to_point::may_ride_to_a_point")?;
         let &[index] = at.as_slice() else {
             continue;
         };
-        if let Some(&e) = edges.get(index) {
-            if !edges_along(k, b, e, v, edges)?.is_empty() {
+        let (Some(&e), Some(&radius)) = (edges.get(index), radii.get(index)) else {
+            continue;
+        };
+        let faces = edge::faces(b, e, None)?;
+        for (face, side) in edges_along(k, b, e, v, edges)? {
+            let Some(&wall) = faces.iter().find(|&&f| f != face) else {
+                continue;
+            };
+            if leaves_outside(k, b, wall, side, v)?
+                && ride_start(k, b, [face, wall], side, v, radius)?.is_some()
+            {
                 return Ok(true);
             }
         }
@@ -266,13 +304,10 @@ fn ride_start(
     v: VertexId,
     radius: f64,
 ) -> Result<Option<Point3>> {
-    let Some(curve) = edge::evaluation_curve(b, side)? else {
-        return Ok(None);
-    };
-    let ivl = edge::interval(b, side)?;
-    let from_start = edge::start_vertex(b, side)? == Some(v);
     let ball = |s: f64| -> Result<Option<(Point3, f64)>> {
-        let on = curve.evaluate_point(k, ivl.evaluate(if from_start { s } else { 1.0 - s }))?;
+        let Some(on) = station(k, b, side, v, s)? else {
+            return Ok(None);
+        };
         let Some((_, up)) = foot_on(k, b, face, on)? else {
             return Ok(None);
         };
