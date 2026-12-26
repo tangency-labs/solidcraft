@@ -90,6 +90,8 @@
 //! |---------------|----------------------------------------------------------------------|
 //! | [`plan`]      | each wall loop a picked edge's blend can run into, as a column       |
 //! | [`turns`]     | the picked edges blended without the walls, and those blended after  |
+//! | [`walls_to_the_end`] | the faces with a wall running to the end of the part, that a chamfer is cut in under |
+//! | [`undersides`] | what stands on such a face, read from the part above its plane      |
 //! | [`WallColumn`] | the loop's pieces and the column's reach either side of the face    |
 //! | [`WallPiece`] | one piece of a loop: a line, a circular arc, or an edge's own NURBS  |
 //! | [`HalfSpace`] | one planar wall of an open run, carried on along its slope           |
@@ -103,6 +105,7 @@ use crate::blend::fillet_overflow::outward_plane;
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::blend::past_opening::join_run_on;
 use crate::error::{Result, SolidError};
+use crate::geom::extent3d::Extent3d;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
 use crate::nurbs::b_spline_surface::p1::BSplineSurface;
@@ -1584,6 +1587,304 @@ pub fn plan(
         }
     }
     Ok(columns)
+}
+
+/// Walls standing on a flat face beside a chamfered edge, some of them running on to the end of
+/// the part ([`walls_to_the_end`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StandingWalls {
+    /// The face's outward normal: from the face towards the walls (unit).
+    pub up: Vec3,
+    /// A rectangle in the face's plane past the whole body, corner to corner.
+    pub outline: [Point3; 4],
+    /// How far along [`Self::up`] from the face reaches past the body.
+    pub height: f64,
+    /// How far the material under the walls is to be carried into the face's: past the chamfer.
+    pub depth: f64,
+    /// The boxes the chamfers lie in of the picked edges that are not on the face and run below
+    /// it.
+    pub others: Vec<Extent3d>,
+}
+
+impl StandingWalls {
+    /// Whether the body `under`, taken from under the walls, comes near the chamfer of an edge
+    /// that is not on the face: given back, it could undo that chamfer.
+    ///
+    /// # Errors
+    /// The kernel's errors reading the body's box.
+    pub fn undoes_another(&self, k: &Kernel, under: &Brep) -> Result<bool> {
+        if self.others.is_empty() {
+            return Ok(false);
+        }
+        let under = brep_bounding_box(k, under, false)?;
+        Ok(self
+            .others
+            .iter()
+            .any(|other| !other.are_disjoint(&under, 0.0)))
+    }
+}
+
+/// How deep in the face's material the walls are carried on ([`StandingWalls::depth`]), in the
+/// chamfer's larger setback: no point of the chamfer lies deeper than that setback, and a little
+/// more keeps the end of what is carried on off the chamfer's own edge.
+const PAST_THE_CHAMFER: f64 = 1.25;
+
+/// (tangency-labs/solidcraft#41106) The flat faces beside the edges `picked` on which a wall
+/// stands within reach of a chamfer (`setback` its larger setback) while a wall on the same face
+/// runs on to the end of the part, so its feet close no loop: the chamfer takes the material such
+/// walls stand on, and leaves them hanging. Empty for a concave edge, whose chamfer adds
+/// material. Two kinds of face are left out, whose chamfer is meant to be cut on as if the face
+/// went on (`docs/generic-blend.md`, section 3.4): one with a wall along the whole of a picked
+/// edge ([`walled_along`]), a low step seen from its side, and one with a wall at the end of a
+/// picked edge ([`ends_at_a_wall`]), a window's ceiling between its sides.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for no edges or a setback not finite and positive; the kernel's
+/// errors reading the faces, edges and surfaces.
+pub fn walls_to_the_end(
+    k: &Kernel,
+    b: &mut Brep,
+    picked: &[EdgeId],
+    setback: f64,
+) -> Result<Vec<StandingWalls>> {
+    if picked.is_empty() || !(setback.is_finite() && setback > 0.0) {
+        return Err(invalid("no edges, or a setback not finite and positive"));
+    }
+    let mut found = Vec::new();
+    let mut seen: Vec<FaceId> = Vec::new();
+    for &e in picked {
+        for f in edge::faces(b, e, None)? {
+            if seen.contains(&f) {
+                continue;
+            }
+            seen.push(f);
+            let Ok((origin, up)) = outward_plane(k, b, f) else {
+                continue;
+            };
+            let mut feet = Vec::new();
+            for g in face4::edges(b, f, None, false, None)? {
+                if picked.contains(&g) || !is_concave_edge(k, b, g)? {
+                    continue;
+                }
+                let mut square = false;
+                for w in edge::faces(b, g, None)? {
+                    square |= w != f && wall_of(k, b, w, up)?.is_some();
+                }
+                if square {
+                    feet.push(g);
+                }
+            }
+            if feet.is_empty() || chains(b, &feet)?.is_some_and(|(_, open)| open.is_empty()) {
+                continue;
+            }
+            if ends_at_a_wall(b, f, picked, &feet)?
+                || !within_reach(k, b, f, picked, &feet, setback)?
+                || walled_along(k, b, f, picked, &feet, setback)?
+            {
+                continue;
+            }
+            let corners = brep_bounding_box(k, b, false)?.corners();
+            let around: Vec<WallPiece> = corners
+                .iter()
+                .map(|&c| WallPiece::Line { a: c, b: c })
+                .collect();
+            let Some(outline) = box_around(&around, origin, up, setback) else {
+                continue;
+            };
+            let height = corners
+                .iter()
+                .map(|c| (*c - origin).dot(up))
+                .fold(0.0_f64, f64::max)
+                + setback;
+            let mut others = Vec::new();
+            let level = vertex::corner::xsect_tol_3d_of_brep(k, b);
+            for &q in picked {
+                if edge::faces(b, q, None)?.contains(&f) {
+                    continue;
+                }
+                // an edge of what stands on the face takes nothing from below it
+                let mut around = edge_bounding_box(k, b, q, false)?;
+                if around
+                    .corners()
+                    .iter()
+                    .all(|c| (*c - origin).dot(up) >= -level)
+                {
+                    continue;
+                }
+                around.expand_absolute(setback);
+                others.push(around);
+            }
+            found.push(StandingWalls {
+                up,
+                outline,
+                height,
+                depth: PAST_THE_CHAMFER * setback,
+                others,
+            });
+        }
+    }
+    if !found.is_empty() {
+        for &e in picked {
+            if is_concave_edge(k, b, e)? {
+                return Ok(Vec::new());
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Whether one of `feet` comes within [`REACH`] of `setback` of an edge of `picked` on face `f`:
+/// a filter only, as in [`plan`].
+fn within_reach(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    picked: &[EdgeId],
+    feet: &[EdgeId],
+    setback: f64,
+) -> Result<bool> {
+    for &q in picked {
+        if !edge::faces(b, q, None)?.contains(&f) {
+            continue;
+        }
+        for &g in feet {
+            for i in 0..=SAMPLES {
+                let p = edge_point(k, b, g, f64::from(i) / f64::from(SAMPLES))?;
+                if edge_closest_point(k, b, q, p)?.closest.distance <= REACH * setback {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether an edge of `picked` on face `f` ends at a wall with its foot among `feet`.
+fn ends_at_a_wall(b: &mut Brep, f: FaceId, picked: &[EdgeId], feet: &[EdgeId]) -> Result<bool> {
+    for &q in picked {
+        if !edge::faces(b, q, None)?.contains(&f) {
+            continue;
+        }
+        let Some(at) = ends(b, q)? else {
+            continue;
+        };
+        for &g in feet {
+            if ends(b, g)?.is_some_and(|foot| foot.iter().any(|v| at.contains(v))) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether walls with their feet among `feet` stand within `setback` of an edge of `picked` on
+/// face `f` along the whole of that edge, so that the face is narrower than its chamfer from end
+/// to end.
+fn walled_along(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    picked: &[EdgeId],
+    feet: &[EdgeId],
+    setback: f64,
+) -> Result<bool> {
+    for &q in picked {
+        if !edge::faces(b, q, None)?.contains(&f) {
+            continue;
+        }
+        // the parts of the edge the feet run along, by its own parameter
+        let mut along: Vec<(f64, f64)> = Vec::new();
+        for &g in feet {
+            let mut part: Option<(f64, f64)> = None;
+            for i in 0..=SAMPLES {
+                let p = edge_point(k, b, g, f64::from(i) / f64::from(SAMPLES))?;
+                let near = edge_closest_point(k, b, q, p)?;
+                if near.closest.distance <= setback {
+                    let t = near.parameter;
+                    part = Some(part.map_or((t, t), |(from, to)| (from.min(t), to.max(t))));
+                }
+            }
+            along.extend(part);
+        }
+        along.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let whole = b.edge(q)?.interval;
+        let (start, end) = (whole.min(), whole.max());
+        let gap = 1e-6 * (end - start);
+        let reached = along.iter().fold(
+            start,
+            |to, &(from, on)| {
+                if from <= to + gap {
+                    to.max(on)
+                } else {
+                    to
+                }
+            },
+        );
+        if reached >= end - gap {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The larger setback of a chamfer `distance` back along one face of each of the edges `picked`
+/// and at `angle` to it, by the angle between the faces at the edge's middle: the sine rule in
+/// the triangle the chamfer takes. `distance` where the triangle does not close (the chamfer is
+/// refused).
+///
+/// # Errors
+/// The kernel's errors reading the faces' normals.
+pub fn larger_setback(
+    k: &Kernel,
+    b: &mut Brep,
+    picked: &[EdgeId],
+    distance: f64,
+    angle: f64,
+) -> Result<f64> {
+    let mut larger = distance;
+    for &e in picked {
+        let mut normals = Vec::new();
+        for f in edge::faces(b, e, None)? {
+            if let Some(outer) = crate::topology::face::p2::outer_faceuse(b, f)? {
+                normals.push(face_normal_at_edge(k, b, e, f, outer)?.normal.value);
+            }
+        }
+        let &[n, m] = normals.as_slice() else {
+            continue;
+        };
+        let wedge = std::f64::consts::PI - crate::math::det::atan2(n.cross(m).length(), n.dot(m));
+        let opposite = crate::math::det::sin(angle + wedge);
+        if opposite > 0.0 && angle + wedge < std::f64::consts::PI {
+            larger = larger.max(distance * crate::math::det::sin(angle) / opposite);
+        }
+    }
+    Ok(larger)
+}
+
+/// Whether what is `under` a wall (a volume) of `all` that a chamfer took is a piece of it, and not
+/// the rounding of the cuts it was read by: more than a billionth.
+#[must_use]
+pub fn is_a_piece(under: f64, all: f64) -> bool {
+    under > 1e-9 * all
+}
+
+/// The faces of `b`, the body on the outer side of the plane of `walls` alone, that lie in that
+/// plane: the undersides of what stands on it.
+///
+/// # Errors
+/// The kernel's errors reading the faces.
+pub fn undersides(k: &Kernel, b: &mut Brep, walls: &StandingWalls) -> Result<Vec<FaceId>> {
+    let [on, ..] = walls.outline;
+    let level = vertex::corner::xsect_tol_3d_of_brep(k, b);
+    let mut under = Vec::new();
+    for f in b.face_list().to_vec() {
+        if let Ok((origin, out)) = outward_plane(k, b, f) {
+            if out.dot(walls.up) <= LEANS - 1.0 && (origin - on).dot(walls.up).abs() <= level {
+                under.push(f);
+            }
+        }
+    }
+    Ok(under)
 }
 
 /// The order the application blends the picked edges in ([`turns`]), each edge by its place in

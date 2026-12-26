@@ -145,6 +145,7 @@ mod round_into_wall;
 mod sized_cut;
 mod taken_whole;
 mod wall_carried_down;
+mod walls_kept;
 pub use band_features::{lost_beside, with_bores_unread, BandFeatureKind};
 pub use bore_cone::chamfer_size_estimate;
 pub use carry_on::{
@@ -4089,12 +4090,24 @@ fn blend_impl(
     };
     // counted from the start of the try that made the blend
     let kept_at = std::cell::Cell::new(0);
-    let made = or_with_trace_ends_closed(|| {
-        kept_at.set(FAR_EDGES_KEPT.with(std::cell::Cell::get));
-        blend_impl_tried(
-            body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
-        )
-    });
+    let blended = |body: &Body, order: Option<&crate::Order>| {
+        or_with_trace_ends_closed(|| {
+            kept_at.set(FAR_EDGES_KEPT.with(std::cell::Cell::get));
+            blend_impl_tried(
+                body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
+            )
+        })
+    };
+    // (#41106) a chamfer that reaches in under a wall stops at its side
+    let made = match sizes.iter().copied().reduce(f64::max) {
+        Some(d) if kind == Blend::Chamfer && setbacks.is_empty() && corners == Corners::Filled => {
+            let size = (d, ChamferSecond::Distance(d));
+            walls_kept::walls_kept(body, order, edges, size, options, blended, |blended| {
+                Some(&mut blended.made)
+            })
+        }
+        _ => blended(body, order),
+    };
     if wider && made.is_ok() && FAR_EDGES_KEPT.with(std::cell::Cell::get) == kept_at.get() {
         CHAMFERS_CUT_PAST.with(|n| n.set(n.get().wrapping_add(1)));
     }
@@ -13200,11 +13213,23 @@ fn chamfer_sides_impl(
     contract: Contract,
     in_turn: InTurn,
 ) -> Result<()> {
-    or_with_trace_ends_closed(|| {
-        chamfer_sides_tried(
-            body, order, edges, along, distance, second, contract, in_turn,
-        )
-    })
+    let chamfered = |body: &Body, order: Option<&crate::Order>| {
+        or_with_trace_ends_closed(|| {
+            chamfer_sides_tried(
+                body, order, edges, along, distance, second, contract, in_turn,
+            )
+        })
+    };
+    if in_turn != InTurn::No {
+        return chamfered(body, order);
+    }
+    // (#41106) as in [`blend_impl`]
+    let options = BlendOptions {
+        contract,
+        ..BlendOptions::default()
+    };
+    let size = (distance, second);
+    walls_kept::walls_kept(body, order, edges, size, options, chamfered, |()| None)
 }
 
 /// [`chamfer_sides_impl`], in the try its traces end by.
