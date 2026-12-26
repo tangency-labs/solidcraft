@@ -2302,18 +2302,22 @@ mod unmeasured_tests {
     #[test]
     fn a_body_with_no_figures_is_reported_with_its_reason() {
         let bodies = vec![failed_body("Housing", "SMLib: the record is refused"), failed_body("Cover", "  ")];
-        let (unmeasured, warnings) = unmeasured_report(&bodies);
+        let (unmeasured, warnings) = unmeasured_report(&bodies, false);
         assert_eq!(unmeasured.len(), 2);
         assert_eq!((unmeasured[0].body.as_str(), unmeasured[0].reason.as_str()), ("Housing", "SMLib: the record is refused"));
         assert_eq!((unmeasured[1].body.as_str(), unmeasured[1].reason.as_str()), ("Cover", "no reason given"));
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("Housing, Cover") && warnings[0].contains("2 of 2"), "{warnings:?}");
+        assert!(warnings[0].contains("unmeasured_bodies"), "{warnings:?}");
+        let (_, summary_warnings) = unmeasured_report(&bodies, true);
+        assert_eq!(summary_warnings.len(), 1);
+        assert!(summary_warnings[0].contains("Housing, Cover") && !summary_warnings[0].contains("unmeasured_bodies"), "{summary_warnings:?}");
     }
 
     /// Nothing to report when every body measured: the reply keeps its old shape.
     #[test]
     fn nothing_is_reported_when_every_body_measured() {
-        let (unmeasured, warnings) = unmeasured_report(&[]);
+        let (unmeasured, warnings) = unmeasured_report(&[], false);
         assert!(unmeasured.is_empty() && warnings.is_empty());
     }
 }
