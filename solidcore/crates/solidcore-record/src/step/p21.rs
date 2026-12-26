@@ -895,14 +895,12 @@ fn long_name(name: String) -> String {
     }
 }
 
-/// Whether `name` is an entity name of ISO's short-names file ([`SHORT_NAMES`]) in its long form,
-/// as [`Record::name`] holds it. A name that is not there comes from an edition or a protocol the
-/// file does not cover, or is the writer's own.
+/// The entity names of ISO's short-names file ([`SHORT_NAMES`]) in their long form, as
+/// [`Record::name`] holds them, for a caller to look the names of a file up in. A name that is not
+/// there comes from an edition or a protocol the file does not cover, or is the writer's own.
 #[must_use]
-pub fn is_listed_name(name: &str) -> bool {
-    static LONG_NAMES: std::sync::LazyLock<std::collections::HashSet<&'static str>> =
-        std::sync::LazyLock::new(|| SHORT_NAMES.iter().map(|(_, long)| *long).collect());
-    LONG_NAMES.contains(name)
+pub fn listed_names() -> std::collections::HashSet<&'static str> {
+    SHORT_NAMES.iter().map(|(_, long)| *long).collect()
 }
 
 /// Decode the Part 21 string escapes (`\X\hh`, `\X2\…\X0\`, `\X4\…\X0\`, `\S\c`, `\\`).
@@ -1801,9 +1799,10 @@ FILE_NAME('a');junk').;ENDSEC;DATA;ENDSEC;END-ISO-10303-21;"
         );
         for (short, long) in SHORT_NAMES {
             assert_eq!(long_name(short.to_string()), long);
-            assert!(is_listed_name(long));
         }
-        assert!(!is_listed_name("SOME_SHRT"));
+        let listed = listed_names();
+        assert_eq!(listed, longs.into_iter().collect());
+        assert!(!listed.contains("SOME_SHRT"));
     }
 
     /// #36579's names: the representation, the units of a complex instance and a cylinder's
