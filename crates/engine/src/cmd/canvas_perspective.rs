@@ -410,7 +410,7 @@ mod tests {
         assert!(s.doc.canvases[0] == after);
 
         // Corrected corners, and a design parameter for the size, which is read once.
-        s.execute("param.set", &json!({"name": "w", "expr": "50 mm"})).unwrap();
+        s.execute("parameters.add", &json!({"name": "w", "expression": "50 mm"})).unwrap();
         let corners = [[101, 339], [519, 311], [450, 110], [140, 90]];
         let r = s.execute(COMMAND, &json!({"canvas": "Canvas1", "corners": corners, "width": "w", "height": "w / 2 - 1 mm"})).unwrap();
         assert_eq!((r["width_mm"].as_f64(), r["height_mm"].as_f64()), (Some(50.0), Some(24.0)), "{r}");

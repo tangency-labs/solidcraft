@@ -6333,10 +6333,11 @@ fn shown_decals(doc: &solidcraft_doc::Document, st: &solidcraft_doc::ModelState,
 }
 
 /// `c`'s picture as an export writes it: its own bytes, or, when its orientation turns or mirrors
-/// it or a photo taken at an angle is laid flat (#39296), the pixels as it shows them, as a PNG. A reader that ignores the EXIF tag would show the
-/// bytes on their side on a quad of the shape SolidCraft shows (#19112). The picture is read under
-/// the limits the view reads it with (`image::load_from_memory`'s defaults), so a picture the view
-/// shows is exported as shown. One that can't be is written as stored, with a warning.
+/// it or a photo taken at an angle is laid flat (#39296), the pixels as it shows them, as a PNG. A
+/// reader that ignores the EXIF tag would show the bytes on their side on a quad of the shape
+/// SolidCraft shows (#19112). The picture is read under the limits the view reads it with
+/// (`image::load_from_memory`'s defaults), so a picture the view shows is exported as shown. One
+/// that can't be is written as stored, with a warning.
 pub(super) fn exported_image(c: &solidcraft_doc::canvas::Canvas, warnings: &mut Vec<String>) -> Vec<u8> {
     let bytes = c.bytes();
     let flat = c.straightened().is_some();

@@ -139,6 +139,8 @@ impl Straightened {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_geom::Vec2Geom;
+
     use super::*;
 
     fn flat(corners: [(f64, f64); 4], width: f64, height: f64, pixels: [u32; 2]) -> Option<Straightened> {
