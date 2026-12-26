@@ -558,11 +558,12 @@ fn paired_points(map: &mut [Option<usize>], cur: &[LCurve], lay: &Layout, identi
 
 impl Sketch {
     /// Whether curve `new` is open curve `old` turned half round, rather than `old` read from its
-    /// other end ([`crate::curves::turned_half_round`]).
+    /// other end ([`cad_geom::sketch::turned_half_round`]).
     fn turned_half_round(&self, old: usize, new: usize) -> bool {
-        let ends = self.curves.get(old).and_then(|c| c.kind.ends()).and_then(|(a, b)| Some([self.point(a)?, self.point(b)?]));
+        let Some((a, b)) = self.curves.get(old).and_then(|c| c.kind.ends()) else { return false };
+        let (Some(a), Some(b)) = (self.point(a), self.point(b)) else { return false };
         let at = |c: usize| move |share: f64| crate::solver::point_along(self, c, share);
-        ends.is_some_and(|ends| crate::curves::turned_half_round(ends, at(old), at(new)))
+        cad_geom::sketch::turned_half_round([a, b], at(old), at(new))
     }
 
     /// Whether the design names a curve or point of this sketch by an id that it would only have

@@ -327,7 +327,7 @@ impl Source {
 
     /// Which way `new` reads this curve. A spline of another sketch keeps its own start and
     /// direction, so it runs the other way only where its ends changed places and it wasn't turned
-    /// half round ([`crate::curves::turned_half_round`]); one that is reversed and moved in one edit
+    /// half round ([`cad_geom::sketch::turned_half_round`]); one that is reversed and moved in one edit
     /// can't be told from one that was reshaped. A model edge and an
     /// ellipse (measured from its major axis, which can change ends when it is tilted) have none of
     /// their own: there the shapes are compared.
@@ -336,7 +336,7 @@ impl Source {
         let ((a, b), (c, d)) = (ends(self)?, ends(new)?);
         if own_direction || self.closed != new.closed {
             let exchanged = !self.closed && !new.closed && a.dist(d) <= AS_NEAR && b.dist(c) <= AS_NEAR;
-            let reversed = exchanged && !crate::curves::turned_half_round([a, b], |s| self.point_at_share(s), |s| new.point_at_share(s));
+            let reversed = exchanged && !cad_geom::sketch::turned_half_round([a, b], |s| self.point_at_share(s), |s| new.point_at_share(s));
             return Some(bspline::Carried { reversed, shift: if reversed { 1.0 } else { 0.0 } });
         }
         bspline::carried(|s| self.point_at_share(s).map(lifted), |s| new.point_at_share(s).map(lifted), self.closed)
