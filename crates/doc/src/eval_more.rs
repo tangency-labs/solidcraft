@@ -145,12 +145,19 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             Ok(())
         }
-        FeatureKind::Rib { .. } => {
+        FeatureKind::Rib { growth, .. } => {
             // The rib is built against the bodies where its sketch is drawn: a body of another,
             // moved component is met where it is shown (#17655), whether it takes part or only
             // stops the wall.
             let shown = targets_as_shown(st, f, &["*".to_string()])?;
-            let tools = rib_tools(vals, &shown, f)?;
+            let tools = rib_tools(doc, vals, &shown, f)?;
+            if growth.is_some() {
+                let mut bounds = Aabb3::EMPTY;
+                for tool in &tools {
+                    bounds = bounds.union(&tool.body.exact_bounds()?);
+                }
+                st.rib_bounds.insert(f.id, bounds);
+            }
             apply_traced(doc, st, f, tools, feature_op(f).0, &[])
         }
         FeatureKind::ReplaceFace { faces, target, body } => {
@@ -410,17 +417,17 @@ fn fitted_rib_tool(st: &ModelState, walls: Vec<Traced>, curves: &[String]) -> Re
 /// Pattern markers, member keys and path bounds rebuild the seed in the model *after*
 /// the feature ran. Its own separate result cannot support or trim that seed. Actual
 /// copies still meet every solid at their new placement.
-pub(super) fn rib_source_tools(vals: &BTreeMap<String, Value>, st: &ModelState, src: &Feature) -> Result<Vec<Traced>> {
+pub(super) fn rib_source_tools(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, src: &Feature) -> Result<Vec<Traced>> {
     let mut shown = targets_as_shown(st, src, &["*".to_string()])?;
     if matches!(src.kind, FeatureKind::Rib { new_body: true, .. }) && shown.bodies.iter().any(|b| b.feature == src.id) {
         shown.to_mut().bodies.retain(|b| b.feature != src.id);
     }
-    rib_tools(vals, &shown, src)
+    rib_tools(doc, vals, &shown, src)
 }
 
 /// The walls of rib `f` where it is drawn ([`rib_walls`]).
-pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Vec<Traced>> {
-    rib_walls(vals, st, f, None, &[])?
+pub(super) fn rib_tools(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Vec<Traced>> {
+    rib_walls(doc, vals, st, f, None, &[], None)?
 }
 
 /// What a copy keeps of one wall of a rib, whichever way the bodies lie at the copy.
@@ -436,8 +443,8 @@ pub(super) enum WallSide {
 
 /// [`WallSide`] of each wall of rib `f`, built against `st` where it is drawn, for a copy to keep
 /// ([`rib_walls`]).
-pub(super) fn rib_sides(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Vec<WallSide>> {
-    Ok(walls_before_fitting(vals, st, f, None, &[])?.into_iter().filter_map(|(_, side)| side).collect())
+pub(super) fn rib_sides(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Vec<WallSide>> {
+    Ok(walls_before_fitting(doc, vals, st, f, None, &[], None)?.into_iter().filter_map(|(_, side)| side).collect())
 }
 
 /// Whether a copy of rib `f` keeps a side of the rib's own ([`rib_sides`]): the taper of a
@@ -456,19 +463,22 @@ pub(super) fn rib_copies_keep_sides(f: &Feature) -> bool {
 /// moves the rib's sketch first: a pattern's or mirror's copy of the rib is built again where
 /// the copy is, against the bodies there (#4593), as a hole is drilled again at each copy.
 /// `own` is what a copy keeps of the rib's own walls ([`rib_sides`]). A separate rib or web is one
-/// fitted tool, with no side of its own.
+/// fitted tool, with no side of its own. `seed_direction` is the direction the rib's own walls grew
+/// in, already resolved, for a copy of a rib along a selected direction ([`rib_direction`]).
 ///
 /// A separate rib or web whose every wall lies entirely inside the part has nothing to make:
 /// `Ok(Err(why))`, so that a copy of it can be left out. A web with only some of its walls
 /// buried is an error, wherever it is.
 pub(super) fn rib_walls(
+    doc: &Document,
     vals: &BTreeMap<String, Value>,
     st: &ModelState,
     f: &Feature,
     at: Option<&crate::Mat>,
     own: &[WallSide],
+    seed_direction: Option<Vec3>,
 ) -> Result<std::result::Result<Vec<Traced>, DocError>> {
-    let walls = walls_before_fitting(vals, st, f, at, own)?;
+    let walls = walls_before_fitting(doc, vals, st, f, at, own, seed_direction)?;
     let walls: Vec<Traced> = walls.into_iter().map(|(wall, _)| wall).collect();
     // Join deliberately runs a wall a little way into its supports. A removable
     // divider must end on those faces without losing any of its walls.
@@ -499,13 +509,16 @@ fn wall_consumed(st: &ModelState, wall: &Traced) -> Result<bool> {
 
 /// The walls of [`rib_walls`] as they run into the bodies, a separate rib's not yet fitted.
 fn walls_before_fitting(
+    doc: &Document,
     vals: &BTreeMap<String, Value>,
     st: &ModelState,
     f: &Feature,
     at: Option<&crate::Mat>,
     own: &[WallSide],
+    seed_direction: Option<Vec3>,
 ) -> Result<Vec<(Traced, Option<WallSide>)>> {
-    let FeatureKind::Rib { sketch, curves, thickness, depth, draft, pull, flip, web, normal, extend, whole_curves, symmetric, .. } = &f.kind else {
+    let FeatureKind::Rib { sketch, curves, growth, thickness, depth, draft, pull, flip, web, normal, extend, whole_curves, symmetric, .. } = &f.kind
+    else {
         return Err(DocError::Invalid(format!("{} is not a rib", f.name)));
     };
     let mut ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?.clone();
@@ -536,6 +549,41 @@ fn walls_before_fitting(
     };
     if curves.is_empty() || curves.len() > 1000 {
         return Err(DocError::Invalid("a rib needs 1…1000 sketch curves".into()));
+    }
+    if let Some(growth) = growth {
+        if *normal || *extend || *symmetric {
+            return Err(DocError::Invalid("a custom rib direction cannot be combined with Normal, Extend ends or Symmetric".into()));
+        }
+        if !*web && curves.len() != 1 {
+            return Err(DocError::Invalid("a custom rib direction needs one straight line. Use Web for several lines".into()));
+        }
+        let direction = match seed_direction {
+            Some(dir) => dir,
+            None => rib_direction(doc, vals, st, f.component, growth)?,
+        };
+        // A pattern or mirror copies the direction as well as the run. Resolve the
+        // original reference once, before applying the placement to that vector.
+        let direction = at.map_or(direction, |m| crate::apply_vector(m, direction));
+        let participants = effective_participants(st, f);
+        let supports: Vec<_> = to_next_bodies(st)
+            .into_iter()
+            .filter_map(|i| st.bodies.get(i))
+            .filter(|b| participants.is_empty() || participants.iter().any(|name| name == "*" || name == &b.name))
+            .collect();
+        return curves
+            .iter()
+            .map(|id| {
+                let ci = ss.sketch.curve_index(id).ok_or_else(|| DocError::Unknown(format!("curve `{id}`")))?;
+                let Some(CurveKind::Line { a, b }) = ss.sketch.curves.get(ci).map(|c| &c.kind) else {
+                    return Err(DocError::Invalid(format!("a custom rib direction needs a straight line, but `{id}` is not straight")));
+                };
+                let point =
+                    |p| ss.sketch.point(p).map(|p| ss.plane.to_world(p)).ok_or_else(|| DocError::Invalid(format!("missing endpoint of `{id}`")));
+                let wall = cad_geom::plane_geom::DirectedWall::new([point(*a)?, point(*b)?], direction, *flip)
+                    .ok_or_else(|| DocError::Invalid(format!("the rib direction must be nonzero and cannot run parallel to `{id}`")))?;
+                directed_rib(st, &supports, &wall, id, t, depth, draft).map(|wall| (wall, None))
+            })
+            .collect();
     }
     // A rib's curves are one chain in whatever order they were picked: listed end to end they
     // are read as listed, else along the chain they make (as a sweep's path is).
@@ -569,6 +617,116 @@ fn walls_before_fitting(
         });
     }
     Ok(tools)
+}
+
+/// A picked direction in the wall's frame. An oriented axis keeps its sense,
+/// while an unoriented edge uses a stable sense independent of the order of its vertices.
+pub(super) fn rib_direction(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    component: u64,
+    growth: &crate::RibGrowth,
+) -> Result<Vec3> {
+    use crate::construct::{GeoRef, straight_direction};
+    let line = match growth {
+        crate::RibGrowth::Vector { dir } => {
+            return crate::unit_direction(dir.0).ok_or_else(|| DocError::Invalid("the rib growth vector must be nonzero".into()));
+        }
+        crate::RibGrowth::Reference { line } => &line.0,
+    };
+    let resolved = match line {
+        GeoRef::Axis { feature } => construction_axis_in(Some(doc), st, *feature, component).map(|(_, d)| d),
+        GeoRef::Datum { .. } => crate::construct::model_axis_in(Some(doc), st, line, component).map(|(_, d)| d),
+        GeoRef::Edge { name: Some(_), .. } => straight_direction(doc, vals, st, line).map(crate::construct::canonical_dir),
+        GeoRef::SketchCurve { .. } => straight_direction(doc, vals, &*construction_state(doc, st, component)?, line),
+        GeoRef::World { .. } => {
+            let axis = straight_direction(doc, vals, st, line)?;
+            kernel::affine::line_in_frame(&doc.component_transform(component), [0.; 3], axis.into())
+                .map(|(_, d)| d.into())
+                .map_err(|_| DocError::Invalid("the rib's component frame is invalid".into()))
+        }
+        _ => return Err(DocError::Invalid("pick a straight edge, sketch line or axis for the rib direction".into())),
+    };
+    resolved.map_err(|e| DocError::Invalid(format!("reselect the rib direction: {e}")))
+}
+
+/// Run a straight wall past the supports and keep the portion from the sketch to
+/// the first face across the entire thickness. A fixed depth measures travel instead.
+fn directed_rib(
+    st: &ModelState,
+    supports: &[&ModelBody],
+    wall: &cad_geom::plane_geom::DirectedWall,
+    id: &str,
+    thickness: f64,
+    depth: Option<f64>,
+    draft: RibDraft,
+) -> Result<Traced> {
+    let Some(travel) = depth else { return directed_rib_to_next(st, supports, wall, id, thickness, draft) };
+    extrude_within_reach([0.0, travel])?;
+    let half = thickness / 2.0;
+    let region = wall.region(travel);
+    let none = || DocError::Invalid("the rib made no solid".into());
+    if draft.angle == 0.0 {
+        return centered_extrude(&wall.plane, &region, -half, half, None, None, CapRoles::ByHeight, None)?.into_iter().next().ok_or_else(none);
+    }
+    let body = kernel::extrude(&wall.plane, std::slice::from_ref(&region), -half, half)?.into_iter().next().ok_or_else(none)?;
+    let profile = crate::lineage::ProfileRoles::swept(None, Some(&region));
+    draft.wall(body, &profile, &wall.plane, wall.draft_section(), false)
+}
+
+/// [`directed_rib`] with no depth: the wall from the sketch to the first face of `supports`.
+fn directed_rib_to_next(
+    st: &ModelState,
+    supports: &[&ModelBody],
+    wall: &cad_geom::plane_geom::DirectedWall,
+    id: &str,
+    thickness: f64,
+    draft: RibDraft,
+) -> Result<Traced> {
+    use cad_geom::plane_geom::WallFace;
+    let missed = || DocError::Invalid(format!("the rib direction does not reach a support across `{id}`. Flip the direction or choose another one"));
+    if supports.is_empty() {
+        return Err(missed());
+    }
+    // Size the wall against the bodies that can stop it. A distant,
+    // excluded body could otherwise push it beyond the extrusion limit.
+    let names: Vec<_> = supports.iter().map(|b| b.name.clone()).collect();
+    let travel = through_all_distance(st, &wall.start, 0.0, &names)?;
+    extrude_within_reach([0.0, travel])?;
+    let turn = (draft.angle != 0.0).then(|| draft.turn(&wall.plane, wall.draft_section(), false)).transpose()?;
+    let lean = turn.as_ref().map(|(neutral, pull)| (neutral, *pull, draft.angle));
+    let bodies: Vec<_> = supports.iter().map(|b| &b.body).collect();
+    let (body, faces, end) = kernel::wall_to_next(&wall.planes(travel, thickness), lean, &bodies)?;
+    // The long sides answer to the names the same wall gives them with a depth.
+    let ([low, high], [also_low, also_high]) = if draft.angle == 0.0 {
+        extrude_cap_names(CapRoles::ByHeight, -thickness / 2.0, thickness / 2.0, None)
+    } else {
+        let swept = crate::lineage::ProfileRoles::swept(None, None);
+        (swept.caps, swept.cap_synonyms)
+    };
+    let roles = faces
+        .iter()
+        .map(|face| match face {
+            WallFace::Below => low.iter().chain(&also_low).cloned().collect(),
+            WallFace::Above => high.iter().chain(&also_high).cloned().collect(),
+            WallFace::Start | WallFace::Far | WallFace::End => Vec::new(),
+        })
+        .collect();
+    let tool = Traced::made(body, Some(roles));
+    match end {
+        kernel::ToNextEnd::Stopped { body, .. } => {
+            let operands: Vec<_> = supports.iter().map(|b| b.traced()).collect();
+            let inputs: Vec<_> = std::iter::once(&tool).chain(&operands).collect();
+            Ok(Traced::step(*body, &inputs))
+        }
+        kernel::ToNextEnd::NoBody | kernel::ToNextEnd::Missed { .. } if !faces.contains(&WallFace::Far) => Err(DocError::Invalid(format!(
+            "the rib direction does not reach a support across `{id}` before the draft closes the rib. Reduce the draft angle, flip the direction or choose another one"
+        ))),
+        kernel::ToNextEnd::NoBody | kernel::ToNextEnd::Missed { .. } | kernel::ToNextEnd::RunsOnPast { .. } => Err(missed()),
+        kernel::ToNextEnd::Unproved { .. } => Err(DocError::Invalid(format!("cannot verify where the rib on `{id}` first meets the support"))),
+        kernel::ToNextEnd::Mixed => Err(DocError::Invalid(format!("the rib on `{id}` starts partly inside a support"))),
+    }
 }
 
 /// Unit outward normal of the planar face through `p`: of the planar faces whose plane runs
@@ -745,6 +903,13 @@ struct RibDraft {
 }
 
 impl RibDraft {
+    /// The neutral plane and the pull the sides of a wall lean about.
+    fn turn(self, plane: &Plane, section: WallSection, both: bool) -> Result<(Plane, Vec3)> {
+        section
+            .draft_plane(plane, self.pull.or(self.both_sides.filter(|_| both)))
+            .ok_or_else(|| DocError::Invalid("the rib draft needs a pull direction".into()))
+    }
+
     fn wall(self, body: Body, profile: &crate::lineage::ProfileRoles<'_>, plane: &Plane, section: WallSection, both: bool) -> Result<Traced> {
         if self.angle == 0.0 {
             return Ok(profile.tool(body, None));
@@ -768,9 +933,7 @@ impl RibDraft {
         if faces.len() < 2 || !wanted.iter().all(|role| found.contains(role)) {
             return Err(unknown());
         }
-        let (neutral, pull) = section
-            .draft_plane(plane, self.pull.or(self.both_sides.filter(|_| both)))
-            .ok_or_else(|| DocError::Invalid("the rib draft needs a pull direction".into()))?;
+        let (neutral, pull) = self.turn(plane, section, both)?;
         let drafted = kernel::draft_faces(&body, &faces, &neutral, pull, self.angle)?;
         Ok(Traced::made(body, Some(roles)).then(drafted))
     }

@@ -11,7 +11,7 @@ Add a thin wall along an open sketch line, filled out to the faces of the part: 
 | Choice in the dialog | Meaning | Example or reason to choose it |
 | --- | --- | --- |
 | Curves | The open sketch line or lines for the rib's edge. | A diagonal line across the inside corner of an L-bracket. |
-| Direction | In plane: the rib fills from the line within the sketch plane, Thickness across the plane. Normal: the rib grows along the sketch's normal instead, Thickness across the line. | In plane for a gusset. |
+| Direction | **In plane** fills within the sketch plane. **Normal** grows along its normal. **Axis or edge** and **Vector** set a custom direction for a straight line. | In plane for a gusset. |
 | Operation | Join adds the walls to the part. New Body trims them to the supporting solids and keeps the result separate. | Use New Body for a removable divider. |
 | Thickness | How thick the rib is. It starts at 2 in the design's unit. | 0.25 in for a gusset on a 0.25 in bracket. |
 | Depth | How far the rib fills from the line. Empty means to the next face of the part. | Leave it empty for a gusset. |
@@ -20,6 +20,12 @@ Add a thin wall along an open sketch line, filled out to the faces of the part: 
 | Flip | Fill toward the other side of the line. | Turn it on if the preview fills away from the corner. |
 | Symmetric | Off: the rib fills to one side of the line (or, with Direction on Normal, one side of the sketch plane). On: it fills to both sides, each to the next face of the part or to Depth, so the line is the rib's middle. A side that meets no part gets no rib. Flip does nothing while it is on. | Turn it on for a web between two walls, with the line drawn midway between them. |
 | Extend ends (In plane only) | Off: the rib ends where the line ends. On: the line's open ends run on to the next face of the part, so the rib can reach the wall even when the line stops short of it. A thin wall can be skipped, so check the preview. It isn't shown when Direction is Normal. | Turn it on for a rib that meets a curved wall, where it's hard to end the line exactly on the face. |
+
+#### Inclined walls
+
+Choose **Axis or edge** and select an axis, a straight edge or a sketch line. The wall follows that reference through edits. Choose **Vector** to enter unitless X, Y and Z components instead. Check the preview and use **Flip** to reverse the direction. Thickness is measured perpendicular to the wall. A fixed Depth measures travel along the chosen direction.
+
+Use one straight line. For example, draw a line along X at Z = 10 mm above a plate whose top is Z = 0. Enter X = 0, Y = 3 and Z = −4 and leave Depth empty. The wall starts at the drawn line and its centre reaches the plate 7.5 mm farther along Y. If any part of the wall misses the plate, adjust the direction or move the line.
 
 #### Try it: put a gusset in an L-bracket
 

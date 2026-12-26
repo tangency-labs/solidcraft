@@ -12442,7 +12442,7 @@ fn a_tube_joined_to_a_flared_loft_shells_open_at_both_ends() {
 /// neutral plane's, and the refusals.
 mod drafts {
     use super::{all_fixes, block, face, order, rel, top, volume, ABC};
-    use crate::offset::{draft, draft_with, mark_moved, moved_faces};
+    use crate::offset::{draft, draft_with, drafted_plane, mark_moved, moved_faces};
     use crate::{make_box, make_cone, make_cylinder, Contract, Error, Order};
     use solidcore::geom::attribute::{ids, Attribute, Behavior};
     use solidcore::math::det;
@@ -13918,6 +13918,39 @@ mod drafts {
                 Z,
                 1.569_796_326_794_896
             ),
+            Err(Error::Argument)
+        );
+    }
+
+    /// The side x = 10 drafted as a plane by 5 degrees about z = 2, pulled up: it turns about the
+    /// line x = 10, z = 2 to lean in going up, its normal (cos 5, 0, sin 5). The block's top, square
+    /// to the pull, and a draft of no angle are refused as [`draft`] refuses them.
+    #[test]
+    fn a_plane_drafts_as_a_side_does() {
+        let side = [[10.0, 4.0, 7.0], [1.0, 0.0, 0.0]];
+        let [at, n] = drafted_plane(side, [[0.0, 0.0, 2.0], Z], Z, FIVE).unwrap();
+        assert!(
+            (at[0] - 10.0).abs() < 1e-12 && (at[2] - 2.0).abs() < 1e-12,
+            "{at:?}"
+        );
+        assert!(
+            (n[0] * n[0] + n[2] * n[2] - 1.0).abs() < 1e-14
+                && n[1].abs() < 1e-14
+                && n[0] > 0.0
+                && (n[2] - n[0] * TAN_FIVE).abs() < 1e-14,
+            "{n:?}"
+        );
+        let top = [[0.0, 0.0, 20.0], Z];
+        assert!(matches!(
+            drafted_plane(top, [[0.0; 3], Z], Z, FIVE),
+            Err(Error::Unsupported(_))
+        ));
+        assert_eq!(
+            drafted_plane(side, [[0.0; 3], Z], Z, 0.0),
+            Err(Error::Argument)
+        );
+        assert_eq!(
+            drafted_plane([side[0], [0.0; 3]], [[0.0; 3], Z], Z, FIVE),
             Err(Error::Argument)
         );
     }

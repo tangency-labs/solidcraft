@@ -13,6 +13,14 @@ const FORMAT: &str = "solidcraft-model-cache/10";
 // with both names both, so a reader that knows only one of them evaluates it again.
 fn model_format(records: &Value) -> &'static str {
     let has = |key: &str| records.get(key).and_then(Value::as_u64) == Some(1);
+    if has("rib_growth_records") {
+        return match (has("rib_draft_records"), has("rib_new_body_records")) {
+            (true, true) => "solidcraft-model-cache/11+rib-draft+rib-new-body",
+            (true, false) => "solidcraft-model-cache/11+rib-draft",
+            (false, true) => "solidcraft-model-cache/11+rib-new-body",
+            (false, false) => "solidcraft-model-cache/11",
+        };
+    }
     match (has("rib_draft_records"), has("rib_new_body_records")) {
         (true, true) => "solidcraft-model-cache/10+rib-draft+rib-new-body",
         (true, false) => "solidcraft-model-cache/10+rib-draft",

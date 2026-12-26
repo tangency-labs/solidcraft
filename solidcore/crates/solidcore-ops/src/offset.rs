@@ -36,6 +36,7 @@ use solidcore::offset::construction::extract_sheet::{
     carry_edge_attributes, construct_offset_sheet,
 };
 use solidcore::offset::construction::mitres::sheet_meets_sharply;
+use solidcore::offset::draft::definition::plane_draft;
 use solidcore::offset::draft::{draft_surfaces, Draft, DraftRefusal};
 use solidcore::offset::offset_executive::by_shell::{
     offset_by_shell, offset_faces_by_shell, shell_by_shell,
@@ -57,6 +58,7 @@ use solidcore::offset::thin_features::shell_brep_with_walls;
 use solidcore::offset::wall_room::{
     face_offset_room_of_proved, shell_wall_room, shell_wall_room_of_proved, WallRoom,
 };
+use solidcore::query::api_queries::unit_direction;
 use solidcore::surface::surface::{Surface, SurfaceKind};
 use solidcore::topology::brep::local_events::{
     classify_planar, Decision, EventKind as LocalKind, EventReport,
@@ -2345,6 +2347,45 @@ fn draft_refused(r: DraftRefusal) -> Error {
     }
 }
 
+/// The kernel's draft for [`draft`]'s arguments.
+///
+/// # Errors
+/// [`Error::Argument`] for those [`draft`] refuses.
+fn kernel_draft(
+    neutral_origin: [f64; 3],
+    neutral_normal: [f64; 3],
+    pull: [f64; 3],
+    angle: f64,
+) -> Result<Draft> {
+    let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+    if angle == 0.0
+        || angle.abs().partial_cmp(&MAX_DRAFT_ANGLE) != Some(std::cmp::Ordering::Less)
+        || !neutral_origin.iter().all(|x| x.abs() <= MAX_NEUTRAL_ORIGIN)
+    {
+        return Err(Error::Argument);
+    }
+    Draft::new(v(neutral_origin), v(neutral_normal), v(pull), angle).map_err(|_| Error::Argument)
+}
+
+/// The flat face [`draft`] makes of one, each a point of it and its normal out of its body (a unit
+/// normal comes back), about a neutral plane given alike. For a solid built from its planes, whose
+/// drafted faces may meet before the faces between them end, where [`draft`] has no body to give.
+///
+/// # Errors
+/// Those of [`draft`] for its neutral plane, pull and angle, and for a plane it cannot turn.
+pub fn drafted_plane(
+    [origin, normal]: [[f64; 3]; 2],
+    [neutral_origin, neutral_normal]: [[f64; 3]; 2],
+    pull: [f64; 3],
+    angle: f64,
+) -> Result<[[f64; 3]; 2]> {
+    let the_draft = kernel_draft(neutral_origin, neutral_normal, pull, angle)?;
+    let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+    let normal = unit_direction(v(normal)).map_err(|_| Error::Argument)?;
+    let d = plane_draft(v(origin), normal, &the_draft).map_err(draft_refused)?;
+    Ok([d.hinge, d.normal].map(|p| [p.x, p.y, p.z]))
+}
+
 /// The faces of the solid `body` with record indices `faces` (through `order`, its record's
 /// [`Order`]) drafted by `angle` radians about the neutral plane through `neutral_origin` with
 /// normal `neutral_normal`, so that they lean in going along `pull` (a negative angle leans
@@ -2415,15 +2456,8 @@ pub fn draft_with(
     angle: f64,
     contract: Contract,
 ) -> Result<()> {
-    let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
-    let Ok(the_draft) = Draft::new(v(neutral_origin), v(neutral_normal), v(pull), angle) else {
-        return Err(Error::Argument);
-    };
-    if faces.is_empty()
-        || angle == 0.0
-        || angle.abs().partial_cmp(&MAX_DRAFT_ANGLE) != Some(std::cmp::Ordering::Less)
-        || !neutral_origin.iter().all(|x| x.abs() <= MAX_NEUTRAL_ORIGIN)
-    {
+    let the_draft = kernel_draft(neutral_origin, neutral_normal, pull, angle)?;
+    if faces.is_empty() {
         return Err(Error::Argument);
     }
     let drafted = with_body_proof("Draft", body, |k, b, proof, kept| {

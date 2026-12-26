@@ -254,6 +254,12 @@ which keeps the cache:
 solidcraft-cli exec --in part.scprt --save part.scprt document.metadata.set '{"values": {"description": "Bracket"}}'
 ```
 
+A model with a custom Rib or Web growth direction uses `solidcraft-model-cache/11` and
+records the direction capability even in a partial cache. Earlier builds skip that
+cache, so opening and saving cannot replace the inclined wall with a fixed import.
+On return, a build that understands the direction rebuilds a model saved without
+that capability from the preserved timeline.
+
 The evaluation source (`SOLIDCRAFT_EVALUATION_SOURCE`, `crates/io/build.rs`) is a
 digest of the committed source a model is computed from: the `doc` crate and every
 workspace crate it is built from (a test checks the list against their manifests),

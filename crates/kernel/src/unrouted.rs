@@ -254,6 +254,20 @@ pub fn extrude_to_next(prism: &Body, bodies: &[&Body], along: Vec3) -> Result<To
     solidcraft_kernel_solidcore::extrude_to_next(prism, bodies, along)
 }
 
+/// [`solidcraft_kernel_solidcore::wall_to_next`], marking the Split operation's family used, and the
+/// Draft operation's where the wall's sides lean.
+pub fn wall_to_next(
+    wall: &cad_geom::plane_geom::WallPlanes,
+    draft: Option<(&Plane, Vec3, f64)>,
+    bodies: &[&Body],
+) -> Result<(Body, Vec<cad_geom::plane_geom::WallFace>, ToNextEnd)> {
+    let _ = which(OpKind::Split);
+    if draft.is_some() {
+        let _ = which(OpKind::Draft);
+    }
+    solidcraft_kernel_solidcore::wall_to_next(wall, draft, bodies)
+}
+
 /// [`solidcraft_kernel_solidcore::face_split_extended`], marking the Split operation's family used.
 #[allow(clippy::too_many_arguments)]
 pub fn face_split_extended(tool: &Body, target: &Body, face: usize, plane: &Plane, start: f64, far: f64) -> Result<Option<Vec<Body>>> {

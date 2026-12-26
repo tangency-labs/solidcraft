@@ -300,7 +300,8 @@ pub struct PlaneDraft {
     pub axis: Vec3,
     /// The turn about the hinge, in radians.
     pub turn: f64,
-    normal: Vec3,
+    /// The drafted plane's outward unit normal.
+    pub normal: Vec3,
 }
 
 /// The plane through `origin` with outward unit normal `n` drafted by `draft`.

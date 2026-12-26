@@ -5734,6 +5734,29 @@ mod tests {
     }
 
     #[test]
+    fn native_cache_marks_inclined_walls_even_for_stale_recovery() {
+        let doc = document();
+        let mut model = native_geometry();
+        for (inclined, expected) in [(false, "solidcraft-model-cache/10"), (true, "solidcraft-model-cache/11")] {
+            if inclined {
+                model.records["rib_growth_records"] = json!(1);
+            }
+            let bytes = write_design_container_with_cache(&doc, DesignCompression::Fast, None, Some(&model)).unwrap();
+            let mut entries = parts(&bytes);
+            let mut manifest: Value = serde_json::from_slice(&entries["cache/model.json"]).unwrap();
+            assert_eq!(manifest["format"], expected);
+            manifest["evaluation"] = json!("a-different-build");
+            entries.insert("cache/model.json".into(), serde_json::to_vec(&manifest).unwrap());
+            assert!(read_design_with_stale_model(&package(&entries)).is_some());
+            if inclined {
+                manifest["format"] = json!("solidcraft-model-cache/10");
+                entries.insert("cache/model.json".into(), serde_json::to_vec(&manifest).unwrap());
+                assert!(read_design_with_stale_model(&package(&entries)).is_none());
+            }
+        }
+    }
+
+    #[test]
     fn native_cache_mismatch_is_only_a_cache_miss() {
         let doc = document();
         let bytes = write_design_container_with_cache(&doc, DesignCompression::Fast, None, Some(&native_geometry())).unwrap();

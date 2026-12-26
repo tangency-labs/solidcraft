@@ -879,6 +879,7 @@ pub use surface_trim::stop_at_bodies;
 pub use surface_trim::trim;
 pub use surface_trim::trim_dropped_keep;
 pub use surface_trim::trim_sheet_keep;
+pub use surface_trim::wall_to_next;
 pub use surface_untrim::UntrimHoles;
 pub use surface_untrim::untrim;
 pub use surfaces::SpaceLoftPoint;

@@ -1266,6 +1266,9 @@ fn linked_component(doc: &Document, body: &ModelBody) -> Option<String> {
 /// rebuild differs from it (see the module notes). Returns what the open says about it: nothing
 /// when every body matches.
 pub(crate) fn keep_saved_model(s: &mut Session, saved: &SavedModel) -> Vec<String> {
+    if !saved.supports_wall_directions(&s.doc) {
+        return vec!["The saved model predates custom Rib and Web directions. The design was rebuilt from its timeline.".into()];
+    }
     if !saved.supports_rib_draft(&s.doc) || !saved.supports_rib_new_body(&s.doc) {
         return Vec::new();
     }

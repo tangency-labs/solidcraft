@@ -884,6 +884,9 @@ impl Writer {
         if !st.member_ends.is_empty() {
             r["member_ends"] = serde_json::to_value(&st.member_ends).ok()?;
         }
+        if !st.rib_bounds.is_empty() {
+            r["rib_bounds"] = serde_json::to_value(&st.rib_bounds).ok()?;
+        }
         // The pieces a join split off, so a rename of one finds the join that names it (#30840).
         if !st.split_off.is_empty() {
             r["split_off"] = serde_json::to_value(&st.split_off).ok()?;
@@ -1155,6 +1158,9 @@ impl Model {
             if has_modelled_tap(doc) {
                 records["tapped_thread_records"] = json!(1);
             }
+            if has_inclined_walls(doc) {
+                records["rib_growth_records"] = json!(1);
+            }
             if has_move_read_by_copier(doc) {
                 records["move_records"] = json!(1);
             }
@@ -1231,7 +1237,17 @@ fn decode<'a, T: serde::Deserialize<'a>>(v: &'a Json) -> serde_json::Result<T> {
     T::deserialize(v)
 }
 
+fn has_inclined_walls(doc: &Document) -> bool {
+    doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { growth: Some(_), .. }))
+}
+
 impl SavedModel {
+    /// An older writer can preserve an inclined wall's direction in the document
+    /// while saving a model evaluated without it. Never freeze that fallback.
+    pub fn supports_wall_directions(&self, doc: &Document) -> bool {
+        self.records.get("rib_growth_records").and_then(Json::as_u64) == Some(1) || !has_inclined_walls(doc)
+    }
+
     /// The model another build saved for `doc`, kept up to the first feature whose result this
     /// build may make otherwise: one whose tag of kernel families and their numbers
     /// (`kernel::result_versions`) is not this build's, or that has no tag, or a sketch whose tag
@@ -1531,6 +1547,9 @@ impl SavedModel {
                 held = held.saturating_add(surface_weight.get(index(Some(i), surface_weight.len())?).copied().unwrap_or(usize::MAX));
             }
             held = held.saturating_add(key_sets.get(index(s.get("sketch_key_set"), key_sets.len())?).map_or(0, BTreeMap::len));
+            if let Some(bounds) = s.get("rib_bounds") {
+                held = held.saturating_add(bounds.as_object().ok_or_else(|| bad("saved model: rib bounds"))?.len());
+            }
             if let Some(layouts) = s.get("pattern_body_layouts") {
                 let invalid = || bad("saved model: pattern layouts");
                 for layout in layouts.as_object().ok_or_else(invalid)?.values() {
@@ -1661,6 +1680,10 @@ impl SavedModel {
                     None => BTreeMap::new(),
                 },
                 named_faces,
+                rib_bounds: match s.get("rib_bounds") {
+                    Some(v) => decode(v).map_err(invalid)?,
+                    None => BTreeMap::new(),
+                },
                 // A join's notice is for the evaluation that made it, not kept with the cache.
                 kept_separate: BTreeMap::new(),
                 // Nor a living hinge's report: its result is read from the evaluation that cut it.
@@ -2128,6 +2151,9 @@ impl SavedModel {
         if let Some(version) = self.records.get("tapped_thread_records") {
             records["tapped_thread_records"] = version.clone();
         }
+        if let Some(version) = self.records.get("rib_growth_records") {
+            records["rib_growth_records"] = version.clone();
+        }
         if let Some(version) = self.records.get("rib_new_body_records") {
             records["rib_new_body_records"] = version.clone();
         }
@@ -2243,6 +2269,9 @@ impl Model {
             && saved.records.get("round_member_records").and_then(Json::as_u64) != Some(1)
         {
             return Err(bad("saved model: member records need reevaluation"));
+        }
+        if !saved.supports_wall_directions(doc) {
+            return Err(bad("saved model: inclined walls need reevaluation"));
         }
         if !saved.supports_rib_new_body(doc) {
             return Err(bad("saved model: separate walls need reevaluation"));

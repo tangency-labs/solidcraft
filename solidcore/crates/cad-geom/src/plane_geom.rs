@@ -7,6 +7,109 @@ use crate::aabb2::Aabb2;
 use crate::rigid::{Rigid2, Rigid3};
 use crate::vec_geom::{Vec2Geom, Vec3Geom};
 
+/// A straight segment translated in a given direction, with thickness measured
+/// perpendicular to the plane swept out by the segment.
+pub struct DirectedWall {
+    /// The plane of the wall, with the original segment on its x axis.
+    pub plane: Plane,
+    /// A plane normal to the travel, through the trailing end of the segment.
+    /// A travel beyond all supports measured from here clears them at both ends.
+    pub start: Plane,
+    end: Vec2,
+    step: Vec2,
+}
+
+impl DirectedWall {
+    /// Reject a missing direction or one parallel to the segment. Near parallel
+    /// travel cannot be distinguished reliably from a side of the resulting prism.
+    pub fn new([a, b]: [Vec3; 2], direction: Vec3, flip: bool) -> Option<Self> {
+        let along = direction.normalized()?;
+        let along = if flip { -along } else { along };
+        let plane = Plane::new(a, b - a, along)?;
+        let step = plane.dir_to_local(along);
+        if !step.y.is_finite() || step.y <= 1e-7 {
+            return None;
+        }
+        let start = Plane::from_normal(if step.x < 0.0 { b } else { a }, along)?;
+        Some(Self {
+            plane,
+            start,
+            end: Vec2::new((b - a).len(), 0.0),
+            step,
+        })
+    }
+
+    /// Draft about the original sketch line, against the specified travel.
+    #[must_use]
+    pub fn draft_section(&self) -> crate::extrude::WallSection {
+        crate::extrude::WallSection::Path {
+            ends: (Vec2::ZERO, self.end),
+            direction: self.step,
+            reverse: true,
+        }
+    }
+
+    /// The wall's mid-section. Travel is measured along the specified direction,
+    /// retaining even its component along the run.
+    pub fn region(&self, travel: f64) -> Region2 {
+        let offset = self.step * travel;
+        Region2 {
+            outer: Loop2::polygon(&[Vec2::ZERO, self.end, self.end + offset, offset]),
+            holes: Vec::new(),
+        }
+    }
+
+    /// The planes around the undrafted wall, `thickness` across and run on by `travel` as
+    /// [`region`](Self::region) is, each with what it bounds.
+    #[must_use]
+    pub fn planes(&self, travel: f64, thickness: f64) -> WallPlanes {
+        let out =
+            |at: Vec2, normal: Vec2| [self.plane.to_world(at), self.plane.dir_to_world(normal)];
+        let across = self.plane.normal();
+        let side = |sense: f64| {
+            let out = across * sense;
+            [self.plane.origin + out * (thickness / 2.0), out]
+        };
+        // Square to the travel in the plane of the wall, out of it at the end of the run.
+        let square = Vec2::new(self.step.y, -self.step.x);
+        WallPlanes {
+            along: self.start.normal(),
+            planes: [
+                (WallFace::Start, out(Vec2::ZERO, Vec2::new(0.0, -1.0))),
+                (WallFace::Far, out(self.step * travel, Vec2::new(0.0, 1.0))),
+                (WallFace::Below, side(-1.0)),
+                (WallFace::Above, side(1.0)),
+                (WallFace::End, out(Vec2::ZERO, square * -1.0)),
+                (WallFace::End, out(self.end, square)),
+            ],
+        }
+    }
+}
+
+/// What a face of a [`DirectedWall`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WallFace {
+    /// Through the drawn segment, where the wall starts.
+    Start,
+    /// Where the travel ends.
+    Far,
+    /// The long side under the plane of the wall.
+    Below,
+    /// The long side over the plane of the wall.
+    Above,
+    /// Through an end of the drawn segment, along the travel.
+    End,
+}
+
+/// The planes a straight wall lies between ([`DirectedWall::planes`]).
+#[derive(Clone, Debug)]
+pub struct WallPlanes {
+    /// The unit direction of the travel.
+    pub along: Vec3,
+    /// What each plane bounds, with a point of it and its unit normal out of the wall.
+    pub planes: [(WallFace, [Vec3; 2]); 6],
+}
+
 /// The geometry of a sketch plane ([`Plane`]): made from directions, and mapping points to and
 /// from it.
 // `new` makes a plane, or none from degenerate axes.
@@ -1286,6 +1389,45 @@ mod tests {
         // turned over, its thickness runs back towards the plane
         assert_eq!(slab_depths(floor, (on, -Vec3::Z), 1.5), Some([2.0, 0.5]));
         assert_eq!(slab_depths(floor, (on, Vec3::X), 1.5), None);
+    }
+
+    /// The planes of a wall run obliquely from its segment pass through the corners of its region:
+    /// the start through the two at the segment, the far one through the two 10 along the travel,
+    /// each end through one of either, and every corner lies halfway between the long sides.
+    #[test]
+    fn the_planes_of_a_directed_wall_bound_its_region() {
+        let segment = [Vec3::new(5.0, 7.0, 3.0), Vec3::new(25.0, 7.0, 3.0)];
+        let wall = DirectedWall::new(segment, Vec3::new(3.0, 4.0, 0.0), false).unwrap();
+        let on = wall.planes(10.0, 2.0);
+        assert!((on.along - Vec3::new(0.6, 0.8, 0.0)).len() < 1e-12);
+        let corners = [(5.0, 7.0), (25.0, 7.0), (31.0, 15.0), (11.0, 15.0)];
+        let above = |face: WallFace| -> Vec<Vec<i64>> {
+            on.planes
+                .iter()
+                .filter(|(f, _)| *f == face)
+                .map(|(_, [at, out])| {
+                    corners
+                        .iter()
+                        .map(|&(x, y)| {
+                            let depth = (*at - Vec3::new(x, y, 3.0)).dot(*out);
+                            (depth * 1e6).round() as i64
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        assert_eq!(above(WallFace::Start), [[0, 0, 8_000_000, 8_000_000]]);
+        assert_eq!(above(WallFace::Far), [[8_000_000, 8_000_000, 0, 0]]);
+        assert_eq!(above(WallFace::Below), [[1_000_000; 4]]);
+        assert_eq!(above(WallFace::Above), [[1_000_000; 4]]);
+        // The ends are 20 * 0.8 = 16 apart, square to the travel.
+        assert_eq!(
+            above(WallFace::End),
+            [
+                [0, 16_000_000, 16_000_000, 0],
+                [16_000_000, 0, 0, 16_000_000]
+            ]
+        );
     }
 }
 
