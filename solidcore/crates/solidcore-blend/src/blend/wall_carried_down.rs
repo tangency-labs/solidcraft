@@ -200,7 +200,7 @@ pub struct WallCarriedDown {
     pub carried_on: Vec<(EdgeId, usize)>,
     /// An estimate of the largest radius whose contact line is on its face at every end where
     /// this one's is off it: the least width of the face there, square to the edge up to the
-    /// wall's trace; 0 where a trace gives none. Not shown to build.
+    /// wall's trace. Not shown to build.
     pub fits: f64,
     /// The middle of the picked edge at the end that estimate is for.
     pub at: Point3,
@@ -427,9 +427,10 @@ struct Contact {
 }
 
 /// Whether the round's contact point at the point `at` of picked edge `e` (on face `top`, its
-/// side face `side`) is off `top`: `at` moved `size` along `top`, square to the edge and away
-/// from the side face. Where it is, the width of `top` there in that direction up to the
-/// trace of `wall` (0 where the trace is not met); else `None`.
+/// side face `side`) is off `top` under `wall`: `at` moved `size` along `top`, square to the edge
+/// and away from the side face, lies off `top` and the segment to it meets `wall`'s trace before
+/// reaching it. Where it does, the width of `top` there in that direction up to `wall`'s trace;
+/// else `None`.
 fn runs_under(
     k: &Kernel,
     b: &mut Brep,
@@ -453,7 +454,17 @@ fn runs_under(
     if point_on_face(k, b, top, at + inward * size, tol)?.is_some() {
         return Ok(None);
     }
-    Ok(Some(wall.across(at, inward, up).unwrap_or(0.0)))
+    // `at + inward * size` may be off `top` for another reason (for instance, `at` itself is a
+    // tangent end against a second wall at the other end of `e`, or a cutout opens beside `at`).
+    // It runs under `wall` only where the segment from `at` to the contact point crosses `wall`'s
+    // trace.
+    let Some(width) = wall.across(at, inward, up) else {
+        return Ok(None);
+    };
+    if width >= size + tol {
+        return Ok(None);
+    }
+    Ok(Some(width))
 }
 
 /// The edge of `b` between the points `ends`, either way round; `None` where there is none.
