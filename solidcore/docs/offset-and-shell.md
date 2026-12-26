@@ -1278,31 +1278,49 @@ past it, clear of the faces the teeth end on, meets no material (`opens`). This 
 and where no material lies inside the flanks' inner end all along the filled lengths (a boolean
 intersection with a slimmer coaxial cylinder is empty): there the bore's inset covers what the
 grooves' insets leave inside, and the filling takes off teeth only, not a core the groove winds
-round. The copy is used only where it is a manifold solid whose remaining screw walls are copies of
-that lower flank; otherwise the shell offsets the body as it is. The shell's outer operand keeps the
-thread. Where the flanks are one face each, as the Thread feature makes them (flush with the bore),
-the lowest turn's lower flank is left one face round a whole turn, and its inset was lost from the
-cavity; it is cut along its own lines into pieces of half a turn at most, each piece's surface
-shrunk to it (`half_turns`), as a sweep made per half turn leaves them. The copy's seams are then
-turned clear of features and its seam splits joined (`shell_seams::Clearance::Features`), as the
-shell's retry would: a notch whose wall the boolean split at its seam is not offset without that,
-and the retry turns the thread's roots each to its own seam, which the filling's hole then meets in
-pieces. The thread's own cylinders, coaxial with it (the filled root and the bore), keep their seams
+round. An end cap's stretch is checked from the cap's plane on, where the filling starts: a floor
+before it, a blind hole's within a pitch of the thread's end, is nearer the bore's room over it than
+anything the filling takes off. And the grooves must be empty all along each stretch
+(`groove_empty`): a screw sweep with the thread's motion of the groove's section, drawn in by a
+hundredth of a pitch from the flanks and the root, reaching in to the slimmer cylinder and cut to
+the stretch's heights less a hundredth of a pitch at each end, meets no material; with an end cap it
+starts a hundredth of a pitch round from the cap. Material in a groove is no tooth: a plate in a
+slot beside the thread, a pin poking into it or a key in the bore, which the core check misses
+outside the flanks' inner end, was taken off with the teeth and the wall left too thick there. The
+teeth are consumed only where the grooves beside them are empty. The copy is used only where it is a
+manifold solid whose remaining screw walls are copies of that lower flank; otherwise the shell
+offsets the body as it is. The shell's outer operand keeps the thread. Where the flanks are one face
+each, as the Thread feature makes them (flush with the bore), the lowest turn's lower flank is left
+one face round a whole turn, and its inset was lost from the cavity; it is cut along its own lines
+into pieces of half a turn at most, each piece's surface shrunk to it (`half_turns`), as a sweep
+made per half turn leaves them. The copy's seams are then turned clear of features and its seam
+splits joined (`shell_seams::Clearance::Features`), as the shell's retry would: a notch whose wall
+the boolean split at its seam is not offset without that, and the retry turns the thread's roots
+each to its own seam, which the filling's hole then meets in pieces. The thread's own cylinders,
+coaxial with it (the filled root and the bore), keep their seams
 (`features_clear_of_loops_keeping`): the filled root's seam lies where its merge leaves it, and
 where it ran through a vertex of the lowest turn's flank the clearance turned it, and the root's
 offset left the corner of the end cap, that flank and the root open (a blind M10 × 1.5 under a wall
-of 2.196 was refused after minutes with a thread 19.06 to 19.5 long, and built at 18.9 and 21). The
-copy makes the cavity only, so its turns are not put back. An 80 × 60 × 30 block tapped M6 × 1
-shells with a wall of 1.2 in about 2 s, with its flanks flush or not and with acid-3's notch at a
-corner; it was refused after minutes (`a_tapped_blocks_closed_shell_fills_the_consumed_teeth`,
-`solidcore-ops/src/offset/tests.rs`; `a_thread_is_filled_only_where_the_bore_is_open_inside_it` and
+of 2.196 was refused after minutes with a thread 19.06 to 19.5 long, and built at 18.9 and 21). With
+an end cap, the bore's seam, where it runs through a vertex of the thread's screw walls, is then
+turned into the middle of the widest gap between those on it (`seam_clear_of`): the Thread feature
+leaves the bore's seam at a fixed angle while the cap's angle goes with the thread's length, and a
+seam through the lowest flank's corner with the bore split it; within a wall of a blind hole's floor
+that corner's offset meets the floor's rim, and its pieces did not meet there (with the thread 19.06
+long, 0.3 over the floor, refused after minutes; 19.5 built). The copy makes the cavity only, so its
+turns are not put back. An 80 × 60 × 30 block tapped M6 × 1 shells with a wall of 1.2 in about 2 s,
+with its flanks flush or not and with acid-3's notch at a corner; it was refused after minutes
+(`a_tapped_blocks_closed_shell_fills_the_consumed_teeth`, `solidcore-ops/src/offset/tests.rs`;
+`a_thread_is_filled_only_where_the_bore_is_open_inside_it` and
 `a_thread_is_filled_only_along_its_length_and_where_its_ends_open_out`, `consumed_thread.rs`; an M8
 × 1.25 bracket with a clearance hole under its tapped arm,
 `a_closed_shell_of_a_tapped_bracket_stops_at_the_clearance_hole`; a thread a slot leaves in two
 stretches with a plate bored narrower than R between them,
 `a_closed_shell_of_a_thread_in_two_stretches_keeps_the_ring_between` and `consumed_thread.rs`'s
-`each_stretch_of_a_thread_is_filled_by_itself`; the blind M10,
-`a_closed_shell_of_a_blind_m10_tap_builds_at_each_thread_length`; with the notch,
+`each_stretch_of_a_thread_is_filled_by_itself`; a plate in a slot beside the thread, a pin and a
+key, `a_thread_with_material_in_its_groove_is_not_filled`; the blind M10,
+`a_closed_shell_of_a_blind_m10_tap_builds_at_each_thread_length`, and ending 0.3 and 1.0 over its
+floor, `a_closed_shell_of_a_blind_m10_tap_ending_near_its_floor_builds`; with the notch,
 `a_closed_shell_of_a_tapped_block_with_a_notch_at_a_corner_builds`, SolidCraft's
 `crates/engine/tests/shell_regressions.rs`).
 

@@ -1031,3 +1031,42 @@ fn a_closed_shell_of_a_thread_in_two_stretches_keeps_the_ring_between() {
     let cavity = before - volume(&s);
     assert!((cavity - 42288.827).abs() < 1e-3, "the cavity {cavity}, want 42288.827");
 }
+
+/// A 40 mm cube with a blind Ø8.376 bore from `floor` up out of the top, tapped M10 × 1.5 for
+/// `length` from the top and closed-shelled 2.196 mm inward: what the shell takes off.
+fn blind_m10_floor_shell(length: f64, floor: f64) -> f64 {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 40, "corner": [0, 0, 0], "body_name": "P"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4.188, "height": 41.0 - floor, "base": [20, 20, floor], "operation": "cut", "targets": ["P"]}));
+    run(&mut s, "solid.thread", json!({"face": [24.188, 20, 37], "designation": "M10x1.5", "modeled": true, "length": length}));
+    let before = volume(&s);
+    run(&mut s, "solid.shell", json!({"faces": [], "thickness": 2.196, "direction": "inside", "body": "P"}));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "length {length}, floor {floor}: {errors:?}");
+    let st = s.model.state();
+    assert_eq!(st.bodies[0].body.shell_count(), 2, "length {length}, floor {floor}: the outside and the cavity");
+    assert!(st.bodies[0].body.validity().is_empty(), "length {length}, floor {floor}: {:?}", st.bodies[0].body.validity());
+    before - volume(&s)
+}
+
+/// solidcore#3361 review: a blind M10 × 1.5 tap whose thread ends within a pitch of the bore's
+/// floor was left to the plain offset (refused after minutes): the check for material inside the
+/// flanks began a pitch before the thread's end, on the floor. It begins at the end cap's plane
+/// now, where the filling does; and the filled copy's bore seam, where it runs through a vertex of
+/// the thread's flanks, is turned clear of them: it split the lowest flank's corner with the bore,
+/// whose offset meets the floor's rim there (19.06 long was refused; 19.5 built). With the floor
+/// `gap` under the thread's end, a thread and a bore both `more` longer are the same part moved
+/// down `more`, but for a slab of plain block under the floor that is now consumed thread: the
+/// shell takes π(R + t)² · `more` less off, R = 5.
+#[test]
+fn a_closed_shell_of_a_blind_m10_tap_ending_near_its_floor_builds() {
+    let per_mm = std::f64::consts::PI * (5.0_f64 + 2.196).powi(2);
+    let (length, more) = (19.06, 0.44);
+    for gap in [0.3, 1.0] {
+        let floor = 40.0 - length - gap;
+        let short = blind_m10_floor_shell(length, floor);
+        let long = blind_m10_floor_shell(length + more, floor - more);
+        let got = (short - long) / more;
+        assert!((got - per_mm).abs() < 1e-5 * per_mm, "floor {gap} under the thread: {got} mm³ less per mm, want {per_mm}");
+    }
+}
