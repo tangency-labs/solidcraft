@@ -717,20 +717,26 @@ pub(crate) fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body
     let (sb, order) = smlib_operand_ordered(b)?;
     let picked = picked_faces(NAME, b, &sb, order.as_ref(), at, true)?;
     let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
+    // (only a body the boolean made of touching solids taken a few at a time is asked for the face meant)
+    let apart = solidcore_ops::boolean::kept_so_far();
+    let one_meant = |moved: &Body| match solidcore_ops::boolean::kept_so_far() == apart {
+        true => Ok(()),
+        false => crate::swept_face::one_meant(NAME, b, &picked.input, at, distance, moved),
+    };
     let (r, extended) = match tagged.offset_faces_by_index(&picked.smlib, distance).map_err(|e| refused(NAME, None, e)) {
         Ok(r) => r,
         Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => return Err(e),
         // (no round is told of here: the kernel extended none)
         Err(e) => {
             let moved = crate::swept_face::instead(NAME, b, &picked.input, distance)?.ok_or(e)?;
-            crate::swept_face::one_meant(NAME, b, &picked.input, at, distance, &moved)?;
+            one_meant(&moved)?;
             return Ok((moved, picked.input));
         }
     };
     let (r, h) = finish_run(NAME, b, &sb, order, r)?;
     let mut moved = moved_faces(r, h, b, &picked.input);
     if let Some(settled) = crate::swept_face::settled(NAME, b, &picked.input, Some(distance), &moved)? {
-        crate::swept_face::one_meant(NAME, b, &picked.input, at, distance, &settled)?;
+        one_meant(&settled)?;
         moved = settled;
     }
     // (on the settled body too: the same faces moved, beside the same rounds)

@@ -611,6 +611,35 @@ fn a_face_moved_over_a_flush_piece_in_a_closed_hollow_builds() {
     r.history().unwrap().check(&r, &[&b]).unwrap();
 }
 
+/// #39345: two boxes in one body, whole faces on each other at x = 8.427. Their sizes and the notch cut into
+/// the taller one are those of part 3387 of a set of random boxes. Where only the taller one's face lies, it moves by
+/// 0.25 and adds what lies beside the lower box. Where both lie, the point does not tell which is meant,
+/// and the two give different bodies: refused. Of two boxes of one size each face goes into the other box,
+/// and either way nothing is added.
+#[test]
+fn a_face_picked_where_two_solids_touch_moves_only_where_it_does_not_matter_which() {
+    let block = |lo: [f64; 3], hi: [f64; 3]| box_solid(lo.into(), hi.into()).unwrap();
+    let beside = |a: &Body, b: &Body| {
+        let both = solidcore_record::brep::part::compound(&[a.record(), b.record()]).unwrap();
+        Body::from_record(both.brep).unwrap()
+    };
+    let (x, y) = (8.427, 3.068);
+    let low = block([0.0; 3], [x, y, 4.927]);
+    let notch = block([x, 0.0, 2.082], [17.986, 1.377, 4.36]);
+    let cut = |b: &Body| boolean(b, &notch, BoolOp::Cut).unwrap().unwrap();
+    let steps = cut(&beside(&block([x, 0.0, 0.0], [17.508, y, 11.507]), &low));
+    let same = cut(&beside(&block([x, 0.0, 0.0], [17.508, y, 4.927]), &low));
+    let moved = |b: &Body, z: f64| crate::offset_faces(b, &[Vec3::new(x, 2.0, z)], 0.25);
+    let grew = |b: &Body, r: &Body| r.measured_volume().unwrap() - b.measured_volume().unwrap();
+    let one = moved(&steps, 9.0).unwrap();
+    // the space of the notch at the face is not filled: the face goes round it
+    assert!((grew(&steps, &one) - 0.25 * y * (11.507 - 4.927)).abs() < 1e-6, "{}", grew(&steps, &one));
+    let two = moved(&steps, 1.0).unwrap_err().to_string();
+    assert!(two.contains("two faces of the body lie on each other at the picked point"), "{two}");
+    let either = moved(&same, 1.0).unwrap();
+    println!("either {}", grew(&same, &either));
+}
+
 /// #37519 with #38507: a round beside a face moved over a separate piece. In the hollow of the test
 /// above, the post has an edge along the move rounded by 1, away from the flush piece: the kernel's
 /// move refuses, the swept space makes the body, and no round is told of. A block with an edge

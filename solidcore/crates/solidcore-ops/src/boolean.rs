@@ -56,6 +56,8 @@ use crate::{Error, Order, PointLocation, Result};
 
 mod touching;
 
+pub use touching::kept_so_far;
+
 /// Which boolean.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BooleanOp {

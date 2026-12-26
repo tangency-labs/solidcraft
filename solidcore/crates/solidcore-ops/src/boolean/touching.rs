@@ -19,6 +19,7 @@
 //! Where the boolean of the bodies as they are builds a valid body that holds as much, it is the one
 //! kept ([`kept`]).
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use solidcore::boolean::apart::{boxes_meet, group_boxes, in_common, same_volume};
@@ -231,6 +232,18 @@ impl Solids {
     }
 }
 
+thread_local! {
+    static KEPT: Cell<u64> = const { Cell::new(0) };
+}
+
+/// How many booleans on this thread so far gave the body made of the solids taken a few at a time,
+/// where the boolean of the bodies as they are was refused or came out wrong. For a caller that asks
+/// more of such a result.
+#[must_use]
+pub fn kept_so_far() -> u64 {
+    KEPT.with(Cell::get)
+}
+
 /// What the operation leaves, the solids taken a few at a time: `None` inside is nothing.
 pub(super) struct Taken(pub(super) Option<Body>);
 
@@ -257,6 +270,7 @@ pub(super) fn kept(
         Ok((false, _)) | Err(_) => {
             crate::session::note_back(note);
             crate::session::failure_back(failed);
+            KEPT.with(|n| n.set(n.get().wrapping_add(1)));
             Ok(taken)
         }
     }
