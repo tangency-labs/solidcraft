@@ -3029,41 +3029,43 @@ impl solidcraft_ui_kit::prefs_navigation_page::PrefsHost for SolveApp {
     fn custom_navigator_needs_body(&self) -> bool {
         self.view_gizmo.shape.is_none()
     }
+    fn wheel_row_label(&self) -> Option<&'static str> {
+        Some(tr!(self, "prefs.browser_scroll_wheel"))
+    }
     fn wheel_rows(&mut self, ui: &mut egui::Ui) {
         navigation_wheel_rows(self, ui, &Tokens::get());
     }
 }
 
-/// The browser's scroll-wheel choice (web only): SolidCraft's own row in the kit page's Wheel and
-/// trackpad section.
+/// The Scroll wheel choice: SolidCraft's own row in the kit page's Wheel and trackpad section.
 fn navigation_wheel_rows(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
-    if !cfg!(target_arch = "wasm32") {
-        return;
-    }
-    let label = tr!(app, "prefs.browser_scroll_wheel");
-    ui_kit::settings_form(ui, ui_kit::ContentWidth::label(ui, label), |ui| {
-        ui_kit::row(ui, label, |ui| {
-            let choice = &mut app.preferences.browser_scroll_wheel;
-            let label_id = |value| match value {
-                BrowserScrollWheel::Automatic => "prefs.browser_scroll_wheel.automatic",
-                BrowserScrollWheel::AlwaysZoom => "prefs.browser_scroll_wheel.always_zoom",
-                BrowserScrollWheel::AlwaysPan => "prefs.browser_scroll_wheel.always_pan",
-            };
-            ui_kit::settings_control_width(ui, t.space_24 * 7.0 + t.space_12, |ui| {
-                let response = ui_kit::dropdown_menu(ui, "pref_browser_scroll_wheel", solidcraft_ui_text::tr_by_id(label_id(*choice)), |ui| {
-                    for (id, value) in [
-                        ("automatic", BrowserScrollWheel::Automatic),
-                        ("always_zoom", BrowserScrollWheel::AlwaysZoom),
-                        ("always_pan", BrowserScrollWheel::AlwaysPan),
-                    ] {
-                        if ui_kit::list_picker(ui, id, solidcraft_ui_text::tr_by_id(label_id(value)), *choice == value).clicked() {
-                            *choice = value;
-                        }
+    ui_kit::row(ui, tr!(app, "prefs.browser_scroll_wheel"), |ui| {
+        let choice = &mut app.preferences.browser_scroll_wheel;
+        let label_id = |value| match value {
+            BrowserScrollWheel::Automatic => "prefs.browser_scroll_wheel.automatic",
+            BrowserScrollWheel::AlwaysZoom => "prefs.browser_scroll_wheel.always_zoom",
+            BrowserScrollWheel::AlwaysPan => "prefs.browser_scroll_wheel.always_pan",
+        };
+        let options: &[(&str, BrowserScrollWheel)] = if cfg!(target_arch = "wasm32") {
+            &[
+                ("automatic", BrowserScrollWheel::Automatic),
+                ("always_zoom", BrowserScrollWheel::AlwaysZoom),
+                ("always_pan", BrowserScrollWheel::AlwaysPan),
+            ]
+        } else {
+            &[("automatic", BrowserScrollWheel::Automatic), ("always_zoom", BrowserScrollWheel::AlwaysZoom)]
+        };
+        let help = if cfg!(target_arch = "wasm32") { tr!("prefs.browser_scroll_wheel.help") } else { tr!("prefs.browser_scroll_wheel.help_desktop") };
+        ui_kit::settings_control_width(ui, t.space_24 * 7.0 + t.space_12, |ui| {
+            let response = ui_kit::dropdown_menu(ui, "pref_browser_scroll_wheel", solidcraft_ui_text::tr_by_id(label_id(*choice)), |ui| {
+                for &(id, value) in options {
+                    if ui_kit::list_picker(ui, id, solidcraft_ui_text::tr_by_id(label_id(value)), *choice == value).clicked() {
+                        *choice = value;
                     }
-                })
-                .backing_on_hover_text(tr!("prefs.browser_scroll_wheel.help"));
-                crate::scenario::publish_target("prefs:browser_scroll_wheel", response.rect);
-            });
+                }
+            })
+            .backing_on_hover_text(help);
+            crate::scenario::publish_target("prefs:browser_scroll_wheel", response.rect);
         });
     });
 }
@@ -13986,6 +13988,25 @@ mod tests {
         }
         h.call("ui.prefs", json!({"button":"apply"}));
         assert!(h.app.preferences.navigation.trackpad_twist_turns, "a hidden option keeps its value");
+    }
+
+    /// The desktop has the Scroll wheel row too (#20825), in line with the rows around it, with the
+    /// two choices that differ there: Always pan is the browser's only.
+    #[test]
+    fn navigation_offers_the_scroll_wheel_choice_on_the_desktop() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":1600,"height":1100}));
+        h.call("ui.prefs", json!({"language":"en","open":"Navigation"}));
+        scroll_to_and_click(&mut h, "prefs:browser_scroll_wheel");
+        assert!(crate::scenario::handle_at("dialog:list:automatic").is_some());
+        assert!(crate::scenario::handle_at("dialog:list:always_pan").is_none());
+        h.step(&json!({"click": {"handle": "dialog:list:always_zoom"}})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.preferences.browser_scroll_wheel, BrowserScrollWheel::AlwaysZoom);
+        let rect = |name| crate::scenario::rect_of(name).unwrap();
+        let (wheel, below) = (rect("prefs:browser_scroll_wheel"), rect("prefs:trackpad_zoom_modifier"));
+        assert!((wheel.left() - below.left()).abs() < 1.0 && wheel.bottom() < below.top(), "{wheel:?} {below:?}");
     }
 
     /// The window buttons' option is drawn only where the app draws its own window buttons

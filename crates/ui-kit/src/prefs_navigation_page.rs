@@ -42,8 +42,12 @@ pub trait PrefsHost {
     fn custom_navigator_needs_body(&self) -> bool {
         false
     }
-    /// Rows the host draws at the end of the Wheel and trackpad section (SolidCraft's browser
-    /// scroll-wheel choice on the web).
+    /// The label of the host's row in [`PrefsHost::wheel_rows`], so that the rows beside it line up.
+    fn wheel_row_label(&self) -> Option<&'static str> {
+        None
+    }
+    /// Rows the host draws below the wheel's zoom speed, in the same form (SolidCraft's Scroll
+    /// wheel choice).
     fn wheel_rows(&mut self, _ui: &mut Ui) {}
 }
 
@@ -581,9 +585,10 @@ fn wheel(s: &mut NavigationSettings, host: &mut impl PrefsHost, ui: &mut Ui, t: 
                 registry::publish_target("prefs:zoom_stop_at_model", response.rect);
             });
         });
-        let label_width = ["ui.wheel_zoom_speed", "prefs.trackpad_zoom_modifier"]
+        let label_width = [text("ui.wheel_zoom_speed"), text("prefs.trackpad_zoom_modifier")]
             .into_iter()
-            .map(|id| crate::ContentWidth::label(ui, text(id)))
+            .chain(host.wheel_row_label())
+            .map(|label| crate::ContentWidth::label(ui, label))
             .fold(0.0, f32::max);
         crate::settings_form(ui, label_width, |ui| {
             crate::row(ui, text("ui.wheel_zoom_speed"), |ui| {
@@ -596,6 +601,7 @@ fn wheel(s: &mut NavigationSettings, host: &mut impl PrefsHost, ui: &mut Ui, t: 
                 registry::publish_rect("prefs:wheel_zoom_speed", response.rect);
                 response
             });
+            host.wheel_rows(ui);
             crate::row(ui, text("prefs.trackpad_zoom_modifier"), |ui| {
                 let mac = is_mac(ui);
                 let choice = &mut s.trackpad_zoom_modifier;
@@ -614,7 +620,6 @@ fn wheel(s: &mut NavigationSettings, host: &mut impl PrefsHost, ui: &mut Ui, t: 
                 });
             });
         });
-        host.wheel_rows(ui);
     });
 }
 

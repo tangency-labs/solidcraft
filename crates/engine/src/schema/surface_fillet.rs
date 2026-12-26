@@ -63,8 +63,19 @@ pub struct SurfaceFilletParams {
     pub a: FilletFace,
     /// The other of the two faces.
     pub b: FilletFace,
-    /// The radius of the rolling ball, a length (> 0).
-    pub radius: LengthExpr,
+    /// The radius of the rolling ball, a length (> 0). Required unless `hold` is given.
+    #[serde(default)]
+    pub radius: Option<LengthExpr>,
+    /// A hold line in place of `radius` (#30367): {"sketch": the sketch, "curves": its curve ids in
+    /// order (a piece in another sketch as {"sketch", "curve"})}, a chain of curves on `a`'s face
+    /// (each point taken to the nearest point of that face) running from one end of the seam to
+    /// the other. The round meets `a` along that line: at each point of it the radius is the
+    /// rolling ball's that touches `a` there and `b` too, so it varies along the seam. The two
+    /// surfaces must meet along one seam between one face of each; a line that touches `b`, crosses
+    /// the seam, turns back along it or stops short of an end of it is refused, saying which. Draw it
+    /// smooth: a slight corner builds, one of more than a degree or so is refused as a corner.
+    #[serde(default)]
+    pub hold: Option<HoldLine>,
     /// What is left of the two surfaces. `both` (the default): each is cut back to the round and
     /// sewn to it, one body under `a`'s name (`b`'s body is gone). `first`: only `a` is cut back
     /// and sewn to the round; `b` is left as it was. `none`: neither changes, and the round alone
@@ -94,6 +105,25 @@ pub struct SurfaceFilletParams {
     pub common: FeatureCommon,
 }
 
+/// Surface Fillet's hold line, as given (not `null`): one guide rail, {sketch, curves}, checked as
+/// `features::guide_rails` checks a rail. Whether the sketch and curves exist is the handler's to
+/// check.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HoldLine(pub Value);
+
+impl<'de> Deserialize<'de> for HoldLine {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        if !v.is_object() {
+            return Err(D::Error::custom(whole("`hold` must be a hold line: {sketch, curves: [ids]}")));
+        }
+        match super::types::guide_rails_problem(&Value::Array(vec![v.clone()]), None, false) {
+            Some(why) => Err(D::Error::custom(why)),
+            None => Ok(HoldLine(v)),
+        }
+    }
+}
+
 /// Surface Fillet's cross-section, as the handler spells it (any case; `g2` is `curvature`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -114,6 +144,22 @@ impl<'de> Deserialize<'de> for SurfaceFilletTypeParam {
             },
             _ => Err(D::Error::custom(whole("`type` must be constant, chord or curvature"))),
         }
+    }
+}
+
+impl JsonSchema for HoldLine {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "HoldLine".into()
+    }
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let sketch = generator.subschema_for::<super::types::SketchRef>();
+        schemars::json_schema!({
+            "description": "A hold line: {\"sketch\": the sketch its curves are in, \"curves\": its curve ids in order, 1 to 1000}; a piece drawn in another sketch is {\"sketch\": <sketch>, \"curve\": <id>}, the pieces meeting end to end.",
+            "type": "object",
+            "properties": {"sketch": sketch, "curves": super::types::rail_curves_schema()},
+            "required": ["sketch", "curves"],
+            "additionalProperties": false
+        })
     }
 }
 

@@ -2662,6 +2662,165 @@ fn dimension_tool_reads_a_torus_outline_as_its_tube_radius() {
     assert_eq!(dims(&h), before);
 }
 
+/// The drawing of the part `make` builds, seen from above in a 1:1 view centred at (140, 180) on A3 and
+/// changed by `then` (turned, broken), with the Dimension tool on; and the view.
+fn top_view_dimensioning(make: &[(&str, Value)], then: Option<(&str, Value)>) -> (Harness, String) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    for (command, params) in make {
+        h.app.run(command, params.clone()).unwrap();
+    }
+    h.app.run("drawing.create", json!({})).unwrap();
+    let view = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [140, 180]})).unwrap();
+    let view = view["view"].as_str().unwrap().to_owned();
+    if let Some((command, mut params)) = then {
+        params["view"] = json!(view);
+        h.app.run(command, params).unwrap();
+    }
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+    h.frames(4);
+    (h, view)
+}
+
+/// A plate `length` along x and `W` (20) wide with its top edge on the +y side filleted 2 mm, so that
+/// side of it seen from above is the fillet's outline with no edge drawn under it, and a 6 mm hole.
+fn filleted_plate(length: f64) -> Vec<(&'static str, Value)> {
+    vec![
+        ("parameters.change", json!({"name": "W", "expression": "20 mm"})),
+        ("solid.box", json!({"length": length, "width": "W", "height": 8, "corner": [0, -10, 0], "body_name": "Plate"})),
+        ("solid.fillet", json!({"edges": [[length / 2.0, 10, 8]], "radius": 2, "tangent_chain": false})),
+        ("solid.hole", json!({"position": [15, 0, 8], "direction": [0, 0, -1], "diameter": 6})),
+    ]
+}
+
+/// The plate's four lines on paper in its top view: the fillet's outline, the edge across from it, the
+/// left end and the hole's rim.
+struct PlateLines {
+    outline: (f32, f32),
+    edge: (f32, f32),
+    end: (f32, f32),
+    hole: (f32, f32),
+}
+
+fn plate_lines(h: &mut Harness) -> PlateLines {
+    let silhouette = |s: &Value| s["kind"] == "silhouette";
+    let edge = |s: &Value| s["kind"] == "edge";
+    PlateLines {
+        // The 40 long plate spans x 120 to 160 and y 170 to 190 on paper, its hole about (135, 180).
+        outline: first_line(h, (150.0, 186.0), (0.0, 0.05), 200, silhouette),
+        edge: first_line(h, (150.0, 174.0), (0.0, -0.05), 200, edge),
+        end: first_line(h, (126.0, 176.0), (-0.05, 0.0), 200, edge),
+        hole: first_line(h, (135.0, 180.0), (0.05, 0.0), 100, edge),
+    }
+}
+
+fn dimension_ids(h: &Harness) -> Vec<u64> {
+    h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect()
+}
+
+/// Clicks `picks`, then `place`, and reads the dimension added.
+fn dimension_of(h: &mut Harness, picks: &[(f32, f32)], place: (f32, f32)) -> Value {
+    let before = dimension_ids(h);
+    for &(x, y) in picks {
+        click_paper(h, x, y);
+    }
+    click_paper(h, place.0, place.1);
+    assert_eq!(dimension_ids(h).len(), before.len() + 1, "no dimension placed: {:?}", status(h));
+    added_dimension(h, &before)
+}
+
+/// #33716: a filleted round end seen along its axis draws the fillet's torus outline and no edge
+/// under it, and the torus shows its radius only side on. The click takes the rim the outline traces,
+/// so the arc reads Ø20, and it pairs with the far end by the rim's centre.
+#[test]
+fn dimension_tool_takes_the_rim_a_torus_outline_traces_seen_from_above() {
+    let tongue = [
+        ("solid.box", json!({"length": 30, "width": 20, "height": 8, "corner": [0, -10, 0], "body_name": "Tongue"})),
+        ("solid.cylinder", json!({"radius": 10, "height": 8, "base": [0, 0, 0], "operation": "join", "targets": ["Tongue"]})),
+        ("solid.fillet", json!({"edges": [[-10, 0, 8], [-10, 0, 0]], "radius": 2})),
+    ];
+    let outline = |h: &mut Harness| first_line(h, (116.0, 180.0), (0.05, 0.0), 200, |s| s["kind"] == "silhouette");
+    let (mut h, _) = top_view_dimensioning(&tongue, None);
+    let arc = outline(&mut h);
+    let read = dimension_of(&mut h, &[arc], (105.0, 200.0));
+    assert!(read["record"]["kind"]["radial"].is_object(), "{read}");
+    assert_eq!(read["text"], "⌀20.00", "{read}");
+    // Then the straight end: the distance from the rim's centre, 30.
+    let (mut h, _) = top_view_dimensioning(&tongue, None);
+    let arc = outline(&mut h);
+    let end = first_line(&mut h, (164.0, 185.0), (-0.05, 0.0), 200, |s| s["kind"] == "edge");
+    let read = dimension_of(&mut h, &[arc, end], (140.0, 210.0));
+    assert!((number(&read["value"]) - 30.0).abs() < 1e-6, "{read}");
+}
+
+/// A fillet's outline picked with an edge or a hole is measured as the edge it traces: the distance to
+/// the parallel edge (20), the angle with the end (90°) and the line to the hole's centre (10), in
+/// either order. A dimension saved on that tangent edge, which no view draws, follows a rebuild.
+#[test]
+fn dimension_tool_pairs_a_fillets_outline_as_the_edge_it_traces() {
+    for first in [true, false] {
+        let pair = |a, b| if first { [a, b] } else { [b, a] };
+        let (mut h, _) = top_view_dimensioning(&filleted_plate(40.0), None);
+        let at = plate_lines(&mut h);
+        let read = dimension_of(&mut h, &pair(at.outline, at.edge), (170.0, 180.0));
+        assert!((number(&read["value"]) - 20.0).abs() < 1e-6, "outline first: {first}: {read}");
+        let (mut h, _) = top_view_dimensioning(&filleted_plate(40.0), None);
+        let at = plate_lines(&mut h);
+        let read = dimension_of(&mut h, &pair(at.outline, at.end), (126.0, 184.0));
+        assert!((number(&read["value"]) - 90.0).abs() < 1e-6, "outline first: {first}: {read}");
+        let (mut h, _) = top_view_dimensioning(&filleted_plate(40.0), None);
+        let at = plate_lines(&mut h);
+        let read = dimension_of(&mut h, &pair(at.outline, at.hole), (110.0, 186.0));
+        assert!((number(&read["value"]) - 10.0).abs() < 1e-6, "outline first: {first}: {read}");
+        // The plate grows to 30 wide about its -y side: the hole's centre is then 20 from the outline.
+        let dimension = solidcraft_engine::doc::ids::encode(*dimension_ids(&h).last().unwrap());
+        h.app.run("parameters.change", json!({"name": "W", "expression": "30 mm"})).unwrap();
+        settle(&mut h);
+        let read = h.app.run("drawing.dimension.inspect", json!({"dimension": dimension})).unwrap();
+        assert_eq!(read["status"], "ok", "{read}");
+        assert!((number(&read["value"]) - 20.0).abs() < 1e-6, "{read}");
+    }
+}
+
+/// Where the view is turned, broken or a detail, the outline still traces its edge.
+#[test]
+fn dimension_tool_finds_the_traced_edge_in_turned_broken_and_detail_views() {
+    use cad_geom::det::DetMath;
+    for turn in [30.0_f64, 90.0] {
+        let (mut h, _) = top_view_dimensioning(&filleted_plate(40.0), Some(("drawing.view.edit", json!({"set": {"rotation": turn}}))));
+        let (sin, cos) = turn.to_radians().det_sin_cos();
+        // A point by its place from the view's centre on the view's own axes.
+        let at = |x: f64, y: f64| ((140.0 + cos * x - sin * y) as f32, (180.0 + sin * x + cos * y) as f32);
+        let read = dimension_of(&mut h, &[at(10.0, 10.0), at(10.0, -10.0)], at(30.0, 0.0));
+        assert!((number(&read["value"]) - 20.0).abs() < 1e-6, "turned {turn}: {read}");
+    }
+    // 200 long, its middle broken out: the outline past the break is the same edge.
+    let bands = json!({"angle_rad": -std::f64::consts::FRAC_PI_2, "breaks": [{"start": 60, "end": 140, "gap_mm": 5}]});
+    let (mut h, _) = top_view_dimensioning(&filleted_plate(200.0), Some(("drawing.view.break", bands)));
+    // The plate is shortened by 75 on paper: x 0 to 200 is drawn from 40 to 165.
+    let silhouette = |s: &Value| s["kind"] == "silhouette";
+    let edge = |s: &Value| s["kind"] == "edge";
+    let outline = first_line(&mut h, (150.0, 186.0), (0.0, 0.05), 200, silhouette);
+    let across = first_line(&mut h, (150.0, 174.0), (0.0, -0.05), 200, edge);
+    let read = dimension_of(&mut h, &[outline, across], (185.0, 180.0));
+    assert!((number(&read["value"]) - 20.0).abs() < 1e-6, "broken: {read}");
+    // A detail of the plate's left end at 3:1.
+    let (mut h, top) = top_view_dimensioning(&filleted_plate(40.0), None);
+    let boundary = json!({"circle": {"centre": [2, 9], "radius": 8}});
+    let detail = h.app.run("drawing.view.detail", json!({"parent": top, "boundary": boundary, "scale": "3:1", "place": {"at": [250, 120]}})).unwrap();
+    settle(&mut h);
+    assert!(detail["view"].is_string(), "{detail}");
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+    h.frames(4);
+    let outline = first_line(&mut h, (255.0, 118.0), (0.0, 0.05), 800, silhouette);
+    let end = first_line(&mut h, (250.0, 118.0), (-0.05, 0.0), 800, edge);
+    let read = dimension_of(&mut h, &[outline, end], (end.0 + 6.0, outline.1 - 6.0));
+    assert!((number(&read["value"]) - 90.0).abs() < 1e-6, "detail: {read}");
+}
+
 /// A cone's outline picked after an edge makes no dimension with it: the second pick is refused
 /// with the reason, and the edge stays picked. A sphere's outline after a straight edge is taken
 /// (#35223): the dimension runs from the flat face beside the edge to the sphere's far side. Part
@@ -3215,6 +3374,28 @@ fn center_mark_tool_marks_a_circle_beside_a_fillets_outline() {
     let mut h = filleted_disc_centre_marking();
     click_paper(&mut h, 150.0, 195.0);
     assert!(h.app.session.drawing("drawing.inspect").unwrap().centre_marks.is_empty(), "paper beside the disc has no circle");
+}
+
+/// The rim a fillet's outline traces is marked in a turned view too: a rounded end seen along its
+/// axis, where no edge is drawn under the outline. (A broken view takes no center marks.)
+#[test]
+fn center_mark_tool_marks_the_traced_rim_in_turned_views() {
+    let tongue = [
+        ("solid.box", json!({"length": 30, "width": 20, "height": 8, "corner": [0, -10, 0], "body_name": "Tongue"})),
+        ("solid.cylinder", json!({"radius": 10, "height": 8, "base": [0, 0, 0], "operation": "join", "targets": ["Tongue"]})),
+        ("solid.fillet", json!({"edges": [[-10, 0, 8], [-10, 0, 0]], "radius": 2})),
+    ];
+    // Where the round end's far point is on paper, to search for it from: 20 left of the view's
+    // centre, turned about it.
+    for (turn, from, step) in [(30.0, (119.21, 168.0), (0.0433, 0.025)), (90.0, (140.0, 156.0), (0.0, 0.05))] {
+        let (mut h, _) = top_view_dimensioning(&tongue, Some(("drawing.view.edit", json!({"set": {"rotation": turn}}))));
+        assert!(crate::drawing_workspace::start(&mut h.app, "drawing.centre_mark"));
+        h.frames(4);
+        let (x, y) = first_line(&mut h, from, step, 200, |s| s["kind"] == "silhouette");
+        click_paper(&mut h, x, y);
+        let marks = h.app.session.drawing("drawing.inspect").unwrap().centre_marks.len();
+        assert_eq!((marks, status(&h)), (1, None), "turned {turn}");
+    }
 }
 
 /// A plate 100 × 80 × 20 mm lying flat, as plates are usually drawn, with five Ø6 through holes
@@ -11148,6 +11329,53 @@ fn balloon_tool_points_at_the_edge_drawn_on_a_section() {
     let balloons = h.app.session.drawing("drawing.inspect").unwrap().balloons.clone();
     assert_eq!(balloons.len(), 1, "{:?}", status(&h));
     assert_eq!(balloons[0].edge, bush_round_edge(&h, part, [0.0, 0.0, 8.0], 30.0), "it points at the flange's rim");
+}
+
+/// #38838: with a slot's round end among its two picks, the Dimension tool's panel offers the slot's
+/// centre. The slot's ends are at x = 20 and 40: from the plate's left edge its near end reads 20, and
+/// with the option on, the slot's centre reads 30. Two edges without a slot don't offer it.
+#[test]
+fn dimension_tool_measures_from_a_slots_centre_when_asked() {
+    use crate::drawing_workspace::dimension::{picked_shapes, set_slot_centres};
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    h.app.run("solid.box", json!({"length": 100, "width": 60, "height": 5, "body_name": "Plate"})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.slot.center_to_center", json!({"p0": [20, 30], "p1": [40, 30], "width": 8})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"distance": 5, "operation": "cut"})).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [200, 180]})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    let values = |h: &mut Harness| -> Vec<f64> {
+        let ids: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+        let read = |id| h.app.run("drawing.dimension.inspect", json!({"dimension": solidcraft_engine::doc::ids::encode(id)})).unwrap();
+        let mut values: Vec<f64> = ids.into_iter().map(read).map(|r| r["value"].as_f64().unwrap()).collect();
+        values.sort_by(f64::total_cmp);
+        values
+    };
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+    h.frames(4);
+    // The view's middle, (50, 30) of the plate, is at (200, 180) on paper.
+    let (left_edge, near_end, bottom_edge, top_edge) = ((150.0, 165.0), (166.0, 180.0), (200.0, 150.0), (200.0, 210.0));
+    for on in [false, true] {
+        for (x, y) in [left_edge, near_end] {
+            click_paper(&mut h, x, y);
+        }
+        assert_eq!(picked_shapes(&h.app).len(), 2, "two picks: {:?}", status(&h));
+        assert!(set_slot_centres(&mut h.app, on), "a slot's end offers its slot's centre");
+        h.frames(2);
+        click_paper(&mut h, 160.0, 120.0);
+        let want: &[f64] = if on { &[20.0, 30.0] } else { &[20.0] };
+        let got = values(&mut h);
+        assert!(got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6), "{got:?}: {:?}", status(&h));
+    }
+    for (x, y) in [bottom_edge, top_edge] {
+        click_paper(&mut h, x, y);
+    }
+    assert!(!set_slot_centres(&mut h.app, true), "no slot is picked");
 }
 
 /// A circle or an arc picked with a straight edge is measured from its centre, or from the far side
