@@ -229,10 +229,8 @@ fn polygon(outline: &[[f64; 2]]) -> Loop2 {
     Loop2::polygon(&points)
 }
 
-/// What a blend is open over above `mouth`, from the height `from` to `to` along its axis, as a
-/// region to be turned about the `y` of its plane: the cone up to where it meets the cylinder, and
-/// the cylinder from there. Under the face, where only what closed the hole is left, it is as wide as
-/// the cylinder.
+/// What a blend is open over above `mouth` ([`ConeMouth::opening`]), as a region to be turned about
+/// the `y` of its plane.
 fn cone_column(mouth: &ConeMouth, from: f64, to: f64) -> (Plane, Region2) {
     let v = |x: f64, y: f64, z: f64| Vec3::new(x, y, z);
     let plane = Plane {
@@ -240,19 +238,7 @@ fn cone_column(mouth: &ConeMouth, from: f64, to: f64) -> (Plane, Region2) {
         x: v(mouth.side.x, mouth.side.y, mouth.side.z),
         y: v(mouth.axis.x, mouth.axis.y, mouth.axis.z),
     };
-    let [under, meets] = mouth.heights;
-    let from = from.min(under - (meets - under));
-    let to = to.max(meets + (meets - under));
-    let (wide, narrow) = (mouth.radius, mouth.narrow);
-    let outer = polygon(&[
-        [0.0, from],
-        [wide, from],
-        [wide, under],
-        [narrow, under],
-        [wide, meets],
-        [wide, to],
-        [0.0, to],
-    ]);
+    let outer = polygon(&mouth.opening(from, to));
     let holes = Vec::new();
     (plane, Region2 { outer, holes })
 }

@@ -1533,6 +1533,28 @@ pub struct ConeMouth {
     pub heights: [f64; 2],
 }
 
+impl ConeMouth {
+    /// What a blend is open over above it, from the height `from` to `to` or a little further, as an
+    /// outline of points (how far from the axis, how high) to be turned about the axis: the cone up to
+    /// where it meets the cylinder, and the cylinder from there. Under the face, where only what closed
+    /// the hole is left, it is as wide as the cylinder.
+    #[must_use]
+    pub fn opening(&self, from: f64, to: f64) -> [[f64; 2]; 7] {
+        let [under, meets] = self.heights;
+        let more = meets - under;
+        let (from, to) = (from.min(under - more), to.max(meets + more));
+        [
+            [0.0, from],
+            [self.radius, from],
+            [self.radius, under],
+            [self.narrow, under],
+            [self.radius, meets],
+            [self.radius, to],
+            [0.0, to],
+        ]
+    }
+}
+
 /// The [`ConeMouth`] of the hole along `axis` with the mouth `rim` in the face of `c`. `None` where
 /// its walls there are not one cylinder and a cone about the same axis that widens to it.
 fn cone_mouth(
