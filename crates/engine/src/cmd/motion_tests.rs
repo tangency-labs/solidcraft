@@ -7424,6 +7424,19 @@ fn a_cable_body_rounds_a_sharp_routes_corners_at_its_corner_radius() {
     // Not a radius, and not for a route whose body is its cable's solved shape.
     let e = s.execute("route.body", &json!({"route": made["route"], "corner_radius": 0})).unwrap_err().to_string();
     assert!(e.contains("corner_radius"), "{e}");
+    // A radius past what a design file holds (1e9) was taken, and the design then saved but did not
+    // open again: "damaged design: the number 10000000000 is out of range".
+    let saved = s.doc.to_json();
+    for (radius, said) in [(json!(1e10), "1e10"), (json!(1e300), "1e300")] {
+        let e = s.execute("route.body", &json!({"route": made["route"], "body_name": "Round", "corner_radius": radius})).unwrap_err().to_string();
+        assert!(e.contains("`corner_radius`") && e.contains(said) && e.contains("1e9"), "{e}");
+        assert_eq!(s.doc.to_json(), saved, "{said}: the refused body changed the design");
+    }
+    // The limit itself is a number a file holds (the corner is rounded at the 30 mm that fits).
+    run(&mut s, "route.body", json!({"route": made["route"], "body_name": "Round", "corner_radius": 1e9}));
+    assert!(solidcraft_doc::Document::from_json(&s.doc.to_json()).is_ok(), "a radius at the limit opens again");
+    let feature = s.doc.features.last().map(|f| f.id.to_string()).unwrap();
+    run(&mut s, "timeline.delete", json!({"feature": feature}));
     run(&mut s, "route.edit", json!({"route": made["route"], "lengths": [31, 31]}));
     let e = s.execute("route.body", &json!({"route": made["route"], "corner_radius": 8})).unwrap_err().to_string();
     assert!(e.contains("lengths"), "{e}");
