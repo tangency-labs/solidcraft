@@ -152,3 +152,50 @@ fn variants_refuse_unknown_names_and_unbounded_or_ambiguous_input() {
     }
     assert_eq!(s.doc.param("span").map(|p| p.expr.as_str()), Some("40 mm"));
 }
+
+#[test]
+fn a_selected_variant_exports_both_mesh_formats_without_editing_the_design() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "span", "expression": "40 mm"}));
+    run(&mut s, "solid.box", json!({"length": "span", "width": 10, "height": 5}));
+    // Removed when the test ends, also when an assertion fails.
+    let dir = tempfile::Builder::new().prefix("solidcraft-variant-export-").tempdir_in(solidcraft_io::vfs::temp_dir()).unwrap();
+    let stl = dir.path().join("wide.stl");
+    let three_mf = dir.path().join("wide.3mf");
+    let unknown = json!({
+        "variants": [{"name": "Wide", "set": {"span": 60}}],
+        "export": {"variant": "Missing", "paths": [&stl, &three_mf]}
+    });
+    assert!(s.execute("inspect.parameter_variants", &unknown).is_err());
+    let r = run(
+        &mut s,
+        "inspect.parameter_variants",
+        json!({
+            "variants": [{"name": "Small", "set": {"span": 20}}, {"name": "Wide", "set": {"span": 60}}],
+            "export": {"variant": "Wide", "paths": [&stl, &three_mf]}
+        }),
+    );
+    assert!(r["results"][0].get("export").is_none(), "{r}");
+    let files = r["results"][1]["export"]["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2, "{r}");
+    for (path, reply) in [stl, three_mf].iter().zip(files) {
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(reply["bytes"].as_u64(), Some(bytes.len() as u64), "{reply}");
+        assert_eq!(solidcraft_io::mesh_import_feature(&bytes, &path.to_string_lossy()).unwrap().body_names.len(), 1);
+    }
+    assert_eq!(s.doc.param("span").map(|p| p.expr.as_str()), Some("40 mm"));
+}
+
+/// Comparing variants only reads; exporting the selected one writes its files, so a `dry_run`
+/// batch refuses it as it refuses `file.export`.
+#[test]
+fn parameter_variants_write_files_only_when_they_export() {
+    use solidcraft_engine::control_pending::{effect, reads_only};
+    let call = |params: Value| json!({"command": "inspect.parameter_variants", "params": params});
+    let variants = json!([{"name": "Wide", "set": {"w": 40}}]);
+    for p in [call(json!({"variants": variants})), call(json!({"variants": variants, "export": null}))] {
+        assert!(reads_only("engine.execute", &p), "{p}");
+    }
+    let p = call(json!({"variants": variants, "export": {"variant": "Wide", "paths": ["/tmp/wide.stl"]}}));
+    assert_eq!(effect("engine.execute", &p), solidcraft_control::Effect::WritesFile, "{p}");
+}
