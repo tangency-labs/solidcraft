@@ -216,7 +216,7 @@ mod smlib {
     /// ([`solidcore_ops::session::settling_tilted_tubes`], #35904). Refused where neither gives a
     /// possible answer: a tube and a ball that are nearly tangent all round can come out as one of
     /// them alone, a valid body, or as nothing. Along the circles an answer that is only a sliver
-    /// ([`SLIVER`]) is refused too: of the two that a ball leaves beside its tube, one can be missing.
+    /// ([`SLIVER`]) is refused too: thinner than the tolerance, those that a ball leaves beside its tube can be missing.
     fn settled_on_tilted_tubes(
         op: BoolOp,
         operands: &[&Body],
@@ -282,8 +282,8 @@ mod smlib {
     }
 
     /// The share of the smaller operand below which what a boolean along the exact circles of a tube
-    /// and a ball leaves is a sliver. Of 1,440 such pairs two lost one of their two slivers, both
-    /// under a fifth of this share; the smallest that came out right measured 1e-10.
+    /// and a ball leaves is a sliver. Of 1,440 such pairs two were cut to nothing where slivers
+    /// thinner than the tolerance are left, less than 2e-8 of the ball.
     const SLIVER: f64 = 1e-6;
 
     /// How much smaller than its largest piece, as a share of it, a union may measure and still

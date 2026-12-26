@@ -198,7 +198,7 @@ fn a_ball_on_a_tilted_tube_on_a_large_block_is_joined_and_cut() {
 }
 
 /// The tube leaves two equal slivers of the ball, together 0.00011 mm³ and 0.00000051 mm³. The exact
-/// circles made one of the two. Both are left, or the cut is refused and the ball stays whole.
+/// circles made one of the two. So little is refused; were it made, both would have to be there.
 #[test]
 fn a_ball_cut_to_two_slivers_by_a_tilted_tube_keeps_both_or_stays_whole() {
     as_the_app(|| {
