@@ -7068,9 +7068,13 @@ struct Corner {
 /// ([`net::Net::row_meets`]), the nearest where they share more rows. Two offsets by one distance
 /// share the row their bases do, moved: each one's own crossing is bounded and the farther counts,
 /// since the new edge is mated from the two moved rows, which lie apart by the angle between the
-/// walls there. `None` for nets that share no row, offsets by two distances, or where no crossing
-/// is proved. Pinned by `the_corner_of_two_tangent_nets_is_on_the_row_they_share` and
-/// `the_corner_of_two_tangent_offsets_is_on_their_moved_row`.
+/// walls there. Only a row that passes `p` counts, before any offset
+/// ([`net::Net::base_row_passes`]): another shared row can cross `x` nearer to `p` and would
+/// bound a corner that is not there. `None` for nets that share no row through `p`, offsets by
+/// two distances, or where no crossing is proved. Pinned by
+/// `the_corner_of_two_tangent_nets_is_on_the_row_they_share`,
+/// `the_corner_of_two_tangent_offsets_is_on_their_moved_row` and
+/// `a_shared_row_that_misses_the_vertex_bounds_no_corner`.
 ///
 /// # Errors
 ///
@@ -7087,6 +7091,9 @@ fn shared_row_corner(
     match (m.offset_distance(), n.offset_distance()) {
         (None, None) => {
             for side in m.shared_rows(n, tolerance) {
+                if !m.base_row_passes(side, p, tolerance)? {
+                    continue;
+                }
                 if let Some(reach) = m.row_meets(side, x.point, x.raw, p)? {
                     take(reach);
                 }
@@ -7094,6 +7101,9 @@ fn shared_row_corner(
         }
         (Some(d), Some(e)) if d == e => {
             for (side, other, _) in m.shared_row_pairs(n) {
+                if !m.base_row_passes(side, p, tolerance)? {
+                    continue;
+                }
                 let (Some(a), Some(b)) = (
                     m.row_meets(side, x.point, x.raw, p)?,
                     n.row_meets(other, x.point, x.raw, p)?,
@@ -10907,6 +10917,50 @@ mod tests {
                 "{found} against {want}"
             );
         }
+    }
+
+    /// (#35649 review) Two walls that share more than one row: the wall `(u + v^2, v, 0)` and
+    /// itself share the parabolas `(v^2, v, 0)`, which passes the origin, and `(v^2 - 1, v, 0)`,
+    /// which stays 0.86 or more from it. A cap through the first at v = 0.9 and the second at
+    /// v = 0.95 meets the first at (0.81, 0.9, 0), `sqrt(1.4661)` = 1.21083 from the origin, and
+    /// the second at (-0.0975, 0.95, 0), only 0.95499 away. The corner is on the row through the
+    /// vertex; the nearer crossing counted before.
+    #[test]
+    fn a_shared_row_that_misses_the_vertex_bounds_no_corner() {
+        let k = Kernel::default();
+        let row = |u: f64| {
+            vec![
+                CPoint::new(u + 1.0, -1.0, 0.0, NOW),
+                CPoint::new(u - 1.0, 0.0, 0.0, NOW),
+                CPoint::new(u + 1.0, 1.0, 0.0, NOW),
+            ]
+        };
+        let patch = crate::nurbs::srf_basic::Surface::new(
+            vec![row(-1.0), row(0.0)],
+            1,
+            2,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let surface =
+            Surface::from(crate::nurbs::b_spline_surface::BSplineSurface::from_gw_nurb(&patch));
+        let wall = net::Net::of(&k, &surface, 0.0).unwrap().unwrap();
+        // the line from (0.81, 0.9) to (-0.0975, 0.95), turned a quarter
+        let across = Vec3::new(0.05, 0.9075, 0.0);
+        let cap = Tangent {
+            point: Vec3::new(0.81, 0.9, 0.0),
+            normal: across * (1.0 / across.length()),
+            raw: across,
+        };
+        let want = sqrt(1.4661);
+        let found = shared_row_corner(&wall, &wall, cap, Vec3::ZERO, 1e-5)
+            .unwrap()
+            .unwrap_or(f64::NAN);
+        assert!(
+            found >= want - 1e-12 && found <= want + 1e-6,
+            "{found} against {want}"
+        );
     }
 
     /// (#35649 review) The same two walls, both moved up by 0.5 and the cap to y = -0.5: along the

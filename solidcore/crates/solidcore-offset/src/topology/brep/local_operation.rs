@@ -2654,7 +2654,7 @@ fn refuse_unsound(k: &mut Kernel, b: &mut Brep, input: &mut InputStanding) -> Re
 /// # Errors
 ///
 /// Those of [`refuse_unsound`], the first where the healing changes nothing or cannot run; a
-/// cancellation of the healing.
+/// cancellation or a kernel defect of the healing.
 fn sound_or_healed(k: &mut Kernel, b: &mut Brep, input: &mut InputStanding) -> Result<()> {
     use crate::geom::assert_array::labels::{BREP_TYPE, B_SPLINE_CURVE_TYPE};
     use crate::heal::bad_gaps::heal_bad_gaps;
@@ -2685,6 +2685,10 @@ fn sound_or_healed(k: &mut Kernel, b: &mut Brep, input: &mut InputStanding) -> R
             }
             _ => return Err(refused),
         };
+        // a defect of the kernel is no refusal of the geometry: it is passed on (#35649 review)
+        if healed.as_ref().is_err_and(SolidError::is_defect) {
+            return healed.map(|_| ());
+        }
         if crate::error::ignored(healed)? != Some(true) {
             return Err(refused);
         }

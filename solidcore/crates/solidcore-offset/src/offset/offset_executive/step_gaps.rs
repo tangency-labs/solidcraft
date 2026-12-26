@@ -2567,7 +2567,13 @@ impl OffsetExecutive {
         tol: f64,
         check_own: bool,
     ) -> Result<bool> {
-        Ok(Self::bridge_crossing(kernel, b, f, e, v, segment, tol, check_own)?.crosses())
+        match Self::bridge_crossing(kernel, b, f, e, v, segment, tol, check_own)? {
+            // a defect of the kernel is no crossing: it is passed on (#35649 review)
+            BridgeCrossing::Unsearched(cause) if cause.is_defect() || cause.is_unported() => {
+                Err(cause)
+            }
+            found => Ok(found.crosses()),
+        }
     }
 
     /// [`Self::bridge_crosses_face`], with the error of a crossing search that failed
@@ -3123,7 +3129,9 @@ impl OffsetExecutive {
                 notifications,
             )? {
                 Held::One(piece) => return Ok(Some(piece)),
-                Held::Two => return Ok(None),
+                // two held sections, as above: refused here, not handed to `iso_bridge`
+                // (#35649 review)
+                Held::Two => return Err(self.loop_gap_uncertified(original, f)),
                 Held::None => {}
             }
         }

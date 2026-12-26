@@ -462,8 +462,9 @@ records the growth on the
 body, and the general intersection curve carries no δ, so the bound is the two tolerances' sum
 (§10).
 
-A shell raises a tolerance at two places after its faces are cut, each with a proof of the
-clearance.
+A shell raises a tolerance at four places after its faces are cut, each with a proof of the
+clearance: the loop close, the trimmed edge end, the bridge over a sharp trim, and the healing
+before the final gate.
 
 The offset's loop close (`close_loop_gap` in `solidcore-offset`) is a measured
 growth of the same kind, listed here so it is not taken for a certified one. Where an offset
@@ -483,6 +484,20 @@ A bridge over a sharp place of a trim (`heal/curve_cusps/bridges.rs`) raises the
 to the gap proved between the trim's image and the edge's curve, and its two vertices' with it,
 where no other vertex or edge of the shell lies within that tube (`raise_is_clear`). Without a
 caller that proves the clearance, a bridge has to keep within the edge's own tolerance.
+
+Where the loop close trims the gap's own edge and moves its end onto the vertex instead of adding
+a bridge, the edge takes the tolerance of that move. It is installed only where a proved bound
+keeps the edited curve within it on every face of the edge, where the curve crosses no other edge
+of those faces, and where the wider tube reaches nothing else (`raise_is_clear`).
+
+The healing before the final gate (`sound_or_healed`) is an exception to invariant 9, listed here
+as one. Where the gate finds an edge or a vertex off its face or its edge, `heal_bad_gaps` grows
+its tolerance to a certified bound of that distance, up to the gap a loop is closed over, with the
+clearance of the grown tube or ball proved, and the gate then judges the whole body again. The
+bound is certified, but it is taken from the finished body, not carried by the construction. On the
+outward shells of a loft from a square with cut corners into a circle it is 0.0001 mm against a
+tolerance of 0.00002; without it they are refused. The edge's curve with its own δ, carried from
+where the two moved faces were intersected, would replace it (§10).
 
 ## 9. Invariants
 

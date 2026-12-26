@@ -6704,7 +6704,8 @@ fn shell_cutting_necks(
 ///
 /// # Errors
 ///
-/// Those of the first offset; a cancellation, or the work budget spent, of a later one.
+/// Those of the first offset; of a later one a cancellation, the work budget spent, a kernel
+/// defect or an unported call.
 fn run_shell_offset(
     kernel: &mut Kernel,
     original: &mut Brep,
@@ -6750,7 +6751,9 @@ fn run_shell_offset(
             &mut false,
         ) {
             Ok(made) if brep_is_manifold_solid(&made)? => return Ok(made),
-            Err(e) if e.is_cancelled() => return Err(e),
+            // only a refusal of the geometry leads to the next run: a stop, a kernel defect and
+            // an unported call are passed on (#35649 review)
+            Err(e) if e.is_cancelled() || e.is_defect() || e.is_unported() => return Err(e),
             _ => {}
         }
     }
