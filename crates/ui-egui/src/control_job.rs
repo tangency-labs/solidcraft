@@ -202,6 +202,13 @@ const READ_ON_A_COPY: &[&str] = &[
     // took the window thread minutes, so the window stopped answering and the app was closed
     // as not responding (#15333).
     "motion.interference",
+    // Sweeps, joint limit searches, motion plots and cable route checks play on a copy too: the
+    // same window-thread freeze as `motion.interference` when run live on a slow assembly.
+    // `joint.sweep` with `apply: true` modifies the design, and runs here ([`copy_read_for`]).
+    "joint.sweep",
+    "joint.find_limits",
+    "motion.plot",
+    "route.check",
     // Physical properties of a component or placement: every body of every placement (#8706).
     "component.properties",
     "occurrence.properties",
@@ -397,6 +404,14 @@ fn colours_faces(id: &str, params: &Value) -> bool {
     id == "inspect.compare" && params.get("color").is_some_and(|c| !matches!(c, Value::Null | Value::Bool(false)))
 }
 
+fn applies_sweep(id: &str, params: &Value) -> bool {
+    id == "joint.sweep" && params.get("apply").and_then(Value::as_bool) == Some(true)
+}
+
+fn changes_copy_read(id: &str, params: &Value) -> bool {
+    colours_faces(id, params) || applies_sweep(id, params)
+}
+
 /// A read-only command that can run on a copy right now for `session` (`drawing.scene` on an
 /// automatic drawing settles the live sheet cache, so deferred drawings stay on the window thread).
 pub(crate) fn copy_read_for(session: &solidcraft_engine::Session, req: &ControlRequest) -> Option<(&'static str, Value)> {
@@ -404,8 +419,9 @@ pub(crate) fn copy_read_for(session: &solidcraft_engine::Session, req: &ControlR
     if id == "drawing.scene" && !session.drawing("drawing.scene").is_ok_and(|d| d.updates == solidcraft_engine::doc::drawing::Updates::Automatic) {
         return None;
     }
-    // Colouring the regions' faces is an undo step: it must land in the window's design.
-    if colours_faces(id, &params) {
+    // Colouring the regions' faces or applying a joint sweep is an undo step: it must land in the
+    // window's design.
+    if changes_copy_read(id, &params) {
         return None;
     }
     Some((id, params))
@@ -1489,7 +1505,7 @@ fn reads_ahead(method: &str, p: &Value) -> Vec<(String, Value)> {
 /// only reads, or one of [`READ_ON_A_COPY`]) or a checkpoint taken.
 fn steady(command: &str, params: &Value) -> bool {
     spec_id(command).is_some_and(|id| {
-        !colours_faces(id, params)
+        !changes_copy_read(id, params)
             && (id == "edit.checkpoint"
                 || READ_ON_A_COPY.contains(&id)
                 || solidcraft_engine::control_pending::command_effect(id, params) == solidcraft_control::Effect::ReadsOnly)
@@ -1501,11 +1517,11 @@ fn steady(command: &str, params: &Value) -> bool {
 /// bodies keep their measure, [`measures_bodies`]), and `document.inspect` reports the design's
 /// history and file, which a copy has not; a drawing's scene and a plugin's inspection keep what
 /// they read on the window's session, and the parts' edges and faces are read where they show
-/// now. A coloured `inspect.compare` writes face appearances (an undo step), so only uncoloured
-/// compares answer ahead.
+/// now. A coloured `inspect.compare` writes face appearances and `joint.sweep` with `apply: true`
+/// moves the joints (an undo step), so only their read-only forms answer ahead.
 fn answered_ahead(id: &str, params: &Value) -> bool {
     READ_ON_A_COPY.contains(&id)
-        && !colours_faces(id, params)
+        && !changes_copy_read(id, params)
         && !matches!(
             id,
             "inspect.measure"
@@ -5464,5 +5480,46 @@ mod tests {
         h.app.run("edit.undo", json!({})).unwrap();
         assert_eq!(h.app.session.doc.links.len(), 1);
         assert!(h.app.session.world_state().unwrap().bodies.iter().any(|b| b.name == "ConcurrentBox"));
+    }
+
+    #[test]
+    fn read_only_joint_sweep_runs_ahead_while_apply_stays_on_window() {
+        let sweep_read = json!({"joint": "Rail", "from": 10, "to": 0, "step": 1});
+        let sweep_false = json!({"joint": "Rail", "from": 10, "to": 0, "step": 1, "apply": false});
+        let sweep_apply = json!({"joint": "Rail", "from": 10, "to": 0, "step": 1, "apply": true});
+        for params in [&sweep_read, &sweep_false] {
+            assert!(steady("joint.sweep", params), "{params}");
+            assert!(answered_ahead("joint.sweep", params), "{params}");
+        }
+        assert!(!steady("joint.sweep", &sweep_apply));
+        assert!(!answered_ahead("joint.sweep", &sweep_apply));
+        for (id, params) in [
+            ("joint.find_limits", json!({"joint": "Rail", "step": 1})),
+            ("motion.plot", json!({"study": "Push"})),
+            (
+                "route.check",
+                json!({"anchors": [{"occurrence": "A:1", "point": [10, 5, 5]}, {"occurrence": "B:1", "point": [20, 5, 5]}], "study": "Push", "samples": 4}),
+            ),
+        ] {
+            assert!(steady(id, &params), "{id}");
+            assert!(answered_ahead(id, &params), "{id}");
+        }
+        let read_batch = json!({"commands": [{"command": "joint.sweep", "params": sweep_read}]});
+        let read_ahead = reads_ahead("engine.batch", &read_batch);
+        assert_eq!(read_ahead.len(), 1, "{read_ahead:?}");
+        assert_eq!(read_ahead[0].0, "joint.sweep");
+        let false_batch = json!({"commands": [{"command": "joint.sweep", "params": sweep_false}]});
+        let false_ahead = reads_ahead("engine.batch", &false_batch);
+        assert_eq!(false_ahead.len(), 1, "{false_ahead:?}");
+        assert_eq!(false_ahead[0].0, "joint.sweep");
+        let applied_first = json!({"commands": [{"command": "joint.sweep", "params": sweep_apply}]});
+        assert!(reads_ahead("engine.batch", &applied_first).is_empty());
+        let applied_after = json!({"commands": [
+            {"command": "motion.plot", "params": {"study": "Push"}},
+            {"command": "joint.sweep", "params": sweep_apply},
+        ]});
+        let before_apply = reads_ahead("engine.batch", &applied_after);
+        assert_eq!(before_apply.len(), 1, "{before_apply:?}");
+        assert_eq!(before_apply[0].0, "motion.plot");
     }
 }

@@ -3670,6 +3670,77 @@ fn an_interference_check_of_a_motion_study_is_read_on_a_copy() {
     assert_eq!((&hits[0]["a"], &hits[0]["first_step"]), (&json!("A:1"), &json!(11.0)), "{r}");
 }
 
+/// Sweeps (unless `apply: true`), joint limit searches, motion plots and cable route checks only
+/// read the design, so they answer on a copy even with `agent_off_thread` off, matching the window
+/// thread and leaving the design and undo stack untouched.
+#[test]
+fn motion_sweeps_limits_plots_and_route_checks_are_read_on_a_copy() {
+    fn untimed(v: &serde_json::Value) -> serde_json::Value {
+        match v {
+            serde_json::Value::Object(o) => {
+                serde_json::Value::Object(o.iter().filter(|(k, _)| *k != "ms" && !k.ends_with("_ms")).map(|(k, v)| (k.clone(), untimed(v))).collect())
+            }
+            serde_json::Value::Array(a) => serde_json::Value::Array(a.iter().map(untimed).collect()),
+            _ => v.clone(),
+        }
+    }
+
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    for (name, x) in [("A", 0), ("B", 20)] {
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("component.create", json!({"name": name})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]})).unwrap();
+    }
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("occurrence.ground", json!({"occurrence": "A:1", "grounded": true})).unwrap();
+    h.app.run("joint.create", json!({"type": "slider", "a": {"face": [10, 5, 5]}, "b": {"face": [20, 5, 5]}, "name": "Rail"})).unwrap();
+    h.app.run("joint.drive", json!({"joint": "Rail", "value": 10})).unwrap();
+    h.app.run("motion.study", json!({"name": "Push", "steps": 15, "keys": [{"joint": "Rail", "points": [[0, 10], [15, -5]]}]})).unwrap();
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = false;
+
+    let readings = [
+        ("joint.sweep", json!({"joint": "Rail", "from": 10, "to": -5, "step": 1})),
+        ("joint.sweep", json!({"joint": "Rail", "from": 10, "to": -5, "step": 1, "apply": false})),
+        ("joint.find_limits", json!({"joint": "Rail", "step": 1})),
+        ("motion.plot", json!({"study": "Push"})),
+        (
+            "route.check",
+            json!({"anchors": [{"occurrence": "A:1", "point": [10, 5, 5]}, {"occurrence": "B:1", "point": [20, 5, 5]}], "study": "Push", "samples": 4}),
+        ),
+    ];
+    for (id, params) in readings {
+        let here = h.app.run(id, params.clone()).unwrap_or_else(|e| panic!("{id}: {e}"));
+        let (doc, history) = (h.app.session.doc.clone(), h.app.session.undo.len());
+        let (req, reply) = crate::ControlRequest::new("engine.execute", json!({"command": id, "params": params}));
+        assert!(crate::control_job::copy_read_for(&h.app.session, &req).is_some(), "{id} is read on a copy");
+        assert!(req.ticket.take());
+        assert!(h.app.offload_control_into(&h.ctx, req, crate::control_job::JobTarget::App).is_none(), "{id} left the window thread");
+        assert_eq!(h.app.control_answering.len(), 1, "{id} computing on a copy off the window thread");
+        let mut beside = None;
+        for _ in 0..3000 {
+            h.app.poll_control_jobs(&h.ctx);
+            beside = reply.try_recv().ok();
+            if beside.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let beside = beside.unwrap_or_else(|| panic!("{id} answered"));
+        assert_eq!(beside["ok"], true, "{id}: {beside}");
+        assert_eq!(untimed(&beside["result"]), untimed(&here), "{id}");
+        assert!(std::sync::Arc::ptr_eq(&doc, &h.app.session.doc), "{id} left the design as it was");
+        assert_eq!(history, h.app.session.undo.len(), "{id}");
+    }
+
+    let (applied, _reply) = crate::ControlRequest::new(
+        "engine.execute",
+        json!({"command": "joint.sweep", "params": {"joint": "Rail", "from": 10, "to": -5, "step": 1, "apply": true}}),
+    );
+    assert!(crate::control_job::copy_read_for(&h.app.session, &applied).is_none(), "applying a joint sweep changes the design: it runs here");
+}
+
 /// #20484: `drawing.view.snapshot`, an automatic drawing's `drawing.scene`, and `drawing.export`
 /// run on a copy off the window thread so large-assembly hidden-line projection does not block the
 /// control channel; `ui.*` answers meanwhile and the replies match running on the window thread.
