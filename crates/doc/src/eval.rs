@@ -275,6 +275,19 @@ fn name_grazing_cut_face<'a>(error: kernel::KernelError, _inputs: impl IntoItera
     error
 }
 
+/// A coil's kernel refusal, naming the revolutions it was given when the screw sweep would need
+/// more spans than it takes. How many turns that is depends on the coil's size, so the kernel's
+/// own text cannot say, and the documented limit is not what stopped it.
+fn coil_sweep_error(error: kernel::KernelError, turns: f64) -> DocError {
+    if error.to_string().contains("too many turns for the tolerance") {
+        return DocError::Invalid(format!(
+            "a coil of {turns} revolutions is more than the sweep can build at this size (it needs more spans than a screw sweep takes); a coil makes at most {} revolutions, and fewer at some sizes: give fewer revolutions",
+            kernel::MAX_HELIX_TURNS
+        ));
+    }
+    error.into()
+}
+
 /// A Delete Face refusal or failure with the faces the pick took on its own (`took`, the rest of a
 /// picked face's surface) named: nobody picked them, so without their names a plane beside the pick
 /// seems to be left out of the heal when it was deleted with it. Errors that are neither (a body
@@ -5249,6 +5262,9 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved ribs predating an end that follows a slanted wall (#31260) rebuild once, so a
         // design that comes out differently says so.
         "rib-end-fill-31260".hash(&mut h);
+        // So do those with an end drawn on a round wall, which touched it along one line
+        // (#29931).
+        "rib-end-on-wall-29931".hash(&mut h);
         if matches!(&f.kind, FeatureKind::Rib { normal: false, depth: None, .. }) {
             // Recompute the wall at its actual tips when it starts on a corner.
             "rib-plate-corner-22902".hash(&mut h);
@@ -11960,8 +11976,12 @@ fn proofs_cannot_change(kind: &FeatureKind, error: &DocError) -> bool {
     let import_decode = matches!(kind, FeatureKind::Import { .. }) && matches!(error, DocError::Invalid(_) | DocError::Kernel(K::CoordinateCeiling));
     let parting_sorted = matches!(kind, FeatureKind::PartingDraft { .. })
         && matches!(error, DocError::RefusedFaces { faces, .. } if crate::parting_draft::proofs_cannot_change_refusal(faces));
+    // A coil's refusal of its own numbers (the revolutions it makes at most, the sweep's spans) is the
+    // same on a certified run: those said `KernelError::Invalid`, which is settled below.
+    let coil_refusal = matches!(kind, FeatureKind::Coil { .. }) && matches!(error, DocError::Invalid(_));
     import_decode
         || parting_sorted
+        || coil_refusal
         || matches!(
             error,
             DocError::Kernel(K::Invalid(_) | K::ProfileCrossesAxis { .. } | K::TooLarge(_) | K::WallFolds { .. })
@@ -20997,15 +21017,23 @@ pub(super) fn axis_state<'a>(doc: &Document, st: &'a ModelState, comp: u64, axis
 }
 
 /// A world line through `origin` along `dir` in the sketch's plane coordinates, or an error when it
-/// does not lie in the sketch plane.
+/// does not lie in the sketch plane. An axis within [`REVOLVE_AXIS_TILT`] of the plane, or an
+/// origin within [`REVOLVE_AXIS_TILT`] mm of it, counts as lying in it and is projected into it:
+/// geometry converted from a mesh or carried through a design carries that much noise (#37140).
 fn line_in_sketch_plane(ss: &SolvedSketch, origin: Vec3, dir: Vec3) -> Result<(Vec2, Vec2)> {
     let pl = &ss.plane;
     let d = dir.normalized().ok_or_else(|| DocError::Invalid("revolve axis has no direction".into()))?;
-    if d.dot(pl.normal()).abs() > 1e-9 || pl.height(origin).abs() > 1e-6 {
+    if d.dot(pl.normal()).abs() > REVOLVE_AXIS_TILT || pl.height(origin).abs() > REVOLVE_AXIS_TILT {
         return Err(DocError::Invalid("the revolve axis does not lie in the sketch plane".into()));
     }
     Ok((pl.to_local(origin), Vec2::new(d.dot(pl.x), d.dot(pl.y))))
 }
+
+/// How far off the sketch plane a revolve axis may still count as lying in it: the tilt in radians
+/// (as a sine) and the origin's height in mm, a modelling tolerance like the rotation noise a
+/// composed frame carries (`ROTATION_TOLERANCE`), far above float noise and far below anything a
+/// user could mean (#37140).
+const REVOLVE_AXIS_TILT: f64 = 1e-5;
 
 /// A construction point `name` of the timeline so far, as evaluated, in the frame `frame` places
 /// in the world: the frame a sketch is evaluated in, its component's placement or the placement
@@ -25801,6 +25829,9 @@ fn feature_tools_with_constructor(
             if sketch.is_none() && !matches!(profiles, ProfileSel::All) {
                 return Err(DocError::Invalid("a coil's `profiles` need a `sketch`".into()));
             }
+            if n > kernel::MAX_HELIX_TURNS {
+                return Err(DocError::Invalid(format!("a coil makes at most {} revolutions (it was given {n})", kernel::MAX_HELIX_TURNS)));
+            }
             if let Some(sk) = sketch {
                 let stored = require_sketch(doc, st, sk.0, "sketch")?;
                 let ss = constructor_profile_in_frame(doc, stored, f)?;
@@ -25820,7 +25851,7 @@ fn feature_tools_with_constructor(
                 // Clockwise changes rotation; negating pitch keeps the chosen propagation direction.
                 let pitch = if *clockwise { -p } else { p };
                 kernel::require_unfolded_screw_section(&ss.plane, region, *base, axis, pitch)?;
-                let body = kernel::sweep_helix(&ss.plane, region, *base, axis, pitch, n)?;
+                let body = kernel::sweep_helix(&ss.plane, region, *base, axis, pitch, n).map_err(|e| coil_sweep_error(e, n))?;
                 if !own_body {
                     return Ok(unnamed(vec![body]));
                 }
@@ -25836,8 +25867,17 @@ fn feature_tools_with_constructor(
             };
             let section_size = section_size.as_ref().ok_or_else(|| DocError::Invalid("a coil needs a `sketch` or a `section_size`".into()))?;
             let s = val(vals, section_size, Kind::Length)?;
-            if !(d > 0.0 && s > 0.0 && n > 0.0) {
-                return Err(DocError::Invalid("the coil diameter, section size and revolutions must be positive".into()));
+            let positive = |v: f64| v > 0.0;
+            if !positive(d) {
+                return Err(DocError::Invalid(format!("the coil diameter must be more than 0 mm (it was given {d} mm)")));
+            }
+            if !positive(s) {
+                return Err(DocError::Invalid(format!("the coil section size must be more than 0 mm (it was given {s} mm)")));
+            }
+            if !positive(n) {
+                return Err(DocError::Invalid(format!(
+                    "the coil's revolutions must be more than 0 (they were {n}); with a `height` and a `pitch` they are the height divided by the pitch"
+                )));
             }
             // How far the section reaches across the diameter: a triangle of side `s` is its
             // height deep, its point toward the axis.
@@ -25885,7 +25925,7 @@ fn feature_tools_with_constructor(
                 }
             };
             let region = Region2 { outer, holes: Vec::new() };
-            let body = kernel::sweep_helix(&plane, &region, *base, axis, pitch, n)?;
+            let body = kernel::sweep_helix(&plane, &region, *base, axis, pitch, n).map_err(|e| coil_sweep_error(e, n))?;
             // Its ends are `start` and `end`, as a sweep's are; its sides, drawn from no sketch,
             // stay named from geometry (#19178).
             let coil = if own_body { crate::lineage::ProfileRoles::swept(None, Some(&region)).tool(body, None) } else { Traced::unnamed(body) };
@@ -42459,18 +42499,33 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
             _ => vec![String::new(); pts.len()],
         };
         let own = ModelState { bodies: st.bodies.iter().filter(|b| doc.model_body_component(b) == comp).cloned().collect(), ..ModelState::default() };
-        let mut names: Vec<String> = on_named
-            .into_iter()
-            .zip(&pts)
-            .enumerate()
-            .map(|(slot, (name, p))| {
-                if !name.is_empty() {
-                    return name;
+        let mut names = on_named;
+        // A point left unnamed is named on its own component's bodies, then on every body: each
+        // in one call for all such points (#28832), as each point is named on its own.
+        for scope in [&own, st] {
+            let open: Vec<(usize, Vec3)> = names
+                .iter()
+                .zip(&pts)
+                .enumerate()
+                .filter(|(slot, (name, _))| name.is_empty() && !kind.thread_face_slot(*slot))
+                .map(|(slot, (_, p))| (slot, *p))
+                .collect();
+            if open.is_empty() {
+                continue;
+            }
+            let at: Vec<Vec3> = open.iter().map(|(_, p)| *p).collect();
+            for ((slot, _), name) in open.into_iter().zip(crate::naming::face_names_at(scope, &at)) {
+                if let Some(slot) = names.get_mut(slot) {
+                    *slot = name;
                 }
-                let name = slot_face_name(kind, slot, &own, *p);
-                if name.is_empty() { slot_face_name(kind, slot, st, *p) } else { name }
-            })
-            .collect();
+            }
+        }
+        for (slot, (name, p)) in names.iter_mut().zip(&pts).enumerate() {
+            if name.is_empty() && kind.thread_face_slot(slot) {
+                let own_name = slot_face_name(kind, slot, &own, *p);
+                *name = if own_name.is_empty() { slot_face_name(kind, slot, st, *p) } else { own_name };
+            }
+        }
         // Offset Faces on every piece of a split face names the face itself, so the list follows
         // it when an edit changes its pieces (#29170).
         if matches!(kind, FeatureKind::OffsetFace { .. }) {

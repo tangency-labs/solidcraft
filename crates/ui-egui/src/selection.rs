@@ -132,8 +132,10 @@ pub const SNAP_POINTS: Accept = 65536;
 pub const OCCURRENCES: Accept = 131072;
 /// Sampled points of a visible point cloud (#8933).
 pub const CLOUD_POINTS: Accept = 262144;
+/// The place on a sketch curve where it is clicked, picked as a point of no body (#37017).
+pub const CURVE_PLACES: Accept = 524288;
 /// Cut faces of the section on show (#6620): no faces of a body, so only what measures takes them.
-pub const CUT_FACES: Accept = 524_288;
+pub const CUT_FACES: Accept = 1_048_576;
 /// What a 3D axis input takes (Revolve, Circular Pattern, Plane at Angle, Move's Rotate): an
 /// origin or construction axis, a straight sketch line, and an edge or face of the model that
 /// has an axis (a straight or circular edge, a cylinder, cone or torus face; the dialog takes
@@ -316,6 +318,7 @@ impl SelInput {
             Hit::SketchCurve { sketch, id, straight: true, .. } if a & AXES != 0 && a & CURVES == 0 => Some(curve_pick(id, *sketch, active)),
             Hit::SketchCurve { sketch, id, .. } if a & SKETCH_LINES != 0 => Some(Sel::ExternalSketchCurve { sketch: *sketch, id: id.clone() }),
             Hit::SketchCurve { sketch, id, .. } if a & CURVES != 0 => Some(curve_pick(id, *sketch, active)),
+            Hit::SketchCurve { point, .. } if a & CURVE_PLACES != 0 => Some(Sel::Vertex { body: String::new(), point: *point }),
             Hit::SketchPoint { sketch, id, .. } if a & EXTERNAL_POINTS != 0 => Some(Sel::ExternalSketchPoint { sketch: *sketch, id: id.clone() }),
             Hit::SketchPoint { id, .. } if a & SKETCH_POINTS != 0 => Some(Sel::SketchPoint { id: id.clone() }),
             Hit::SketchPoint { sketch, id, .. } if a & POINTS != 0 => Some(Sel::SketchPoint { id: format!("{sketch}:{id}") }),
@@ -718,6 +721,8 @@ mod shared_geometry_baseline_tests {
             EXTERNAL_POINTS,
             CONSTRUCTION_POINTS,
             SNAP_POINTS,
+            CURVE_PLACES,
+            CUT_FACES,
         ];
         assert!(bits.iter().all(|b| b.count_ones() == 1));
         assert_eq!(bits.iter().fold(0, |all, b| all | b).count_ones() as usize, bits.len());
