@@ -21463,6 +21463,425 @@ fn two_cross_holes_overlapping_by_twenty_nanometres_cut_at_large_scale() {
     }
 }
 
+/// Minimum Euclidean distance from `p` to the exact intended analytic surfaces of the #37090
+/// chamfered-cube + crossing-rounds geometry: the six box planes `[0, 10]^3`, the chamfer plane
+/// `x + z = c`, and (when `include_fillets` is true) the two radius-`r` fillet cylinders along
+/// `(r, r, z)` and `(x, r, r)`.
+#[allow(clippy::disallowed_methods)] // independent exact surface oracle in test
+fn crossing_rounds_surface_distance(p: [f64; 3], c: f64, r: f64, include_fillets: bool) -> f64 {
+    let [x, y, z] = p;
+    let mut d = x
+        .abs()
+        .min((x - 10.0).abs())
+        .min(y.abs())
+        .min((y - 10.0).abs())
+        .min(z.abs())
+        .min((z - 10.0).abs())
+        .min((x + z - c).abs() * std::f64::consts::FRAC_1_SQRT_2);
+    if include_fillets {
+        let ca = ((x - r).hypot(y - r) - r).abs();
+        let cb = ((y - r).hypot(z - r) - r).abs();
+        d = d.min(ca).min(cb);
+    }
+    d
+}
+
+/// Checks exact Euler topology, exact expected face/edge/vertex counts, face surface kinds, and
+/// independent distances from every vertex of `out` to the intended analytic surfaces of the
+/// #37090 geometry.
+#[allow(clippy::disallowed_methods)] // independent exact surface oracle in test
+fn assert_crossing_rounds_topology_and_surfaces(
+    label: &str,
+    out: &Body,
+    op: BooleanOp,
+    c: f64,
+    r: f64,
+    expected_union_counts: Option<[usize; 3]>,
+) {
+    let [faces, edges, vertices] = out.counts().unwrap();
+    assert_eq!(
+        vertices + faces,
+        edges + 2,
+        "{label}: Euler V-E+F != 2 for counts [F={faces}, E={edges}, V={vertices}]"
+    );
+    let include_fillets = op != BooleanOp::Union || (c - 2.0 * r).abs() >= 1e-12;
+    let (rec, _) = out.to_record().unwrap();
+    assert_eq!(rec.faces.len(), faces, "{label}: record face count");
+    assert_eq!(rec.vertices.len(), vertices, "{label}: record vertex count");
+
+    let planar_faces = rec
+        .faces
+        .iter()
+        .filter(|f| matches!(f.surface, Surface::Plane { .. }))
+        .count();
+    let curved_faces = faces - planar_faces;
+    let delta = 2.0 * r - c;
+    let exact_tangent = delta.abs() < 1e-12;
+    // Across the tested chamfer offsets, delta > 1.1e-4 (c = 3.99985, 3.99988) resolves the two
+    // distinct chamfer endpoints (r, 0, c-r) and (c-r, 0, r), whereas delta <= 1.1e-4 (including
+    // c = 2r) collapses the crossing to the single tangent point (r, 0, r).
+    let resolved_chamfer_pair = delta > 1.1e-4;
+
+    match op {
+        BooleanOp::Union => {
+            assert_eq!(
+                Some([faces, edges, vertices]),
+                expected_union_counts,
+                "{label}: unexpected union topology"
+            );
+            if delta > 1.05e-4 {
+                assert!(
+                    curved_faces <= 1,
+                    "{label}: union corner notch must have at most 1 curved face, got {curved_faces}"
+                );
+            } else {
+                assert_eq!(
+                    curved_faces, 0,
+                    "{label}: union in collapsed-notch regime must have 0 curved faces"
+                );
+            }
+        }
+        BooleanOp::Intersect => {
+            assert_eq!(
+                (planar_faces, curved_faces),
+                (7, 2),
+                "{label}: intersect must have 7 planar and 2 fillet faces"
+            );
+            let want = if resolved_chamfer_pair {
+                [9, 22, 15]
+            } else {
+                [9, 20, 13]
+            };
+            assert_eq!(
+                [faces, edges, vertices],
+                want,
+                "{label}: unexpected intersect topology for delta={delta:.2e}"
+            );
+        }
+        BooleanOp::Subtract => {
+            assert_eq!(
+                (planar_faces, curved_faces),
+                (4, 1),
+                "{label}: subtract must have 4 planar and 1 fillet face"
+            );
+            let want = if resolved_chamfer_pair {
+                [5, 10, 7]
+            } else {
+                [5, 9, 6]
+            };
+            assert_eq!(
+                [faces, edges, vertices],
+                want,
+                "{label}: unexpected subtract topology for delta={delta:.2e}"
+            );
+        }
+    }
+
+    for (vi, v) in rec.vertices.iter().enumerate() {
+        let dist = crossing_rounds_surface_distance(v.point, c, r, include_fillets);
+        assert!(
+            dist <= 1e-8,
+            "{label}: vertex {vi} at {:?} is {dist:.3e} from intended surfaces",
+            v.point
+        );
+    }
+
+    // Verify key multi-surface intersection vertices lie simultaneously on all intended surfaces
+    // (not merely on one infinite plane such as y = 0).
+    let d_chamfer = |p: [f64; 3]| (p[0] + p[2] - c).abs() * std::f64::consts::FRAC_1_SQRT_2;
+    let d_ca = |p: [f64; 3]| ((p[0] - r).hypot(p[1] - r) - r).abs();
+    let d_cb = |p: [f64; 3]| ((p[1] - r).hypot(p[2] - r) - r).abs();
+    let has_vertex_where =
+        |pred: &dyn Fn([f64; 3]) -> bool| -> bool { rec.vertices.iter().any(|v| pred(v.point)) };
+    match op {
+        BooleanOp::Intersect => {
+            assert!(
+                has_vertex_where(&|p| p[1].abs() <= 1e-8
+                    && (p[2] - 10.0).abs() <= 1e-8
+                    && d_ca(p) <= 1e-8),
+                "{label}: missing vertex on y=0 ∩ z=10 ∩ C_A"
+            );
+            assert!(
+                has_vertex_where(&|p| p[1].abs() <= 1e-8
+                    && (p[0] - 10.0).abs() <= 1e-8
+                    && d_cb(p) <= 1e-8),
+                "{label}: missing vertex on y=0 ∩ x=10 ∩ C_B"
+            );
+            assert!(
+                has_vertex_where(&|p| p[0].abs() <= 1e-8
+                    && d_chamfer(p) <= 1e-8
+                    && d_ca(p) <= 1e-8),
+                "{label}: missing vertex on x=0 ∩ chamfer ∩ C_A"
+            );
+            assert!(
+                has_vertex_where(&|p| p[2].abs() <= 1e-8
+                    && d_chamfer(p) <= 1e-8
+                    && d_cb(p) <= 1e-8),
+                "{label}: missing vertex on z=0 ∩ chamfer ∩ C_B"
+            );
+            // Crossing vertex at (r, 0, r) on y=0 ∩ C_A ∩ C_B (and on chamfer at c = 2r).
+            let chamfer_tol = if exact_tangent { 1e-8 } else { delta + 1e-8 };
+            assert!(
+                has_vertex_where(&|p| p[1].abs() <= 1e-8
+                    && d_ca(p) <= 1e-8
+                    && d_cb(p) <= 1e-8
+                    && d_chamfer(p) <= chamfer_tol),
+                "{label}: missing crossing vertex on y=0 ∩ C_A ∩ C_B"
+            );
+        }
+        BooleanOp::Subtract => {
+            assert!(
+                has_vertex_where(&|p| (p[0] - 10.0).abs() <= 1e-8
+                    && p[1].abs() <= 1e-8
+                    && p[2].abs() <= 1e-8),
+                "{label}: missing vertex at (10, 0, 0)"
+            );
+            assert!(
+                has_vertex_where(&|p| (p[0] - 10.0).abs() <= 1e-8
+                    && p[1].abs() <= 1e-8
+                    && d_cb(p) <= 1e-8),
+                "{label}: missing vertex on x=10 ∩ y=0 ∩ C_B"
+            );
+            assert!(
+                has_vertex_where(&|p| (p[0] - 10.0).abs() <= 1e-8
+                    && p[2].abs() <= 1e-8
+                    && d_cb(p) <= 1e-8),
+                "{label}: missing vertex on x=10 ∩ z=0 ∩ C_B"
+            );
+            assert!(
+                has_vertex_where(&|p| p[2].abs() <= 1e-8
+                    && d_chamfer(p) <= 1e-8
+                    && d_cb(p) <= 1e-8),
+                "{label}: missing vertex on z=0 ∩ chamfer ∩ C_B"
+            );
+        }
+        BooleanOp::Union => {
+            assert!(
+                has_vertex_where(&|p| p[0].abs() <= 1e-8
+                    && p[1].abs() <= 1e-8
+                    && d_chamfer(p) <= 1e-8),
+                "{label}: missing chamfer corner on x=0 ∩ y=0 ∩ chamfer"
+            );
+            assert!(
+                has_vertex_where(&|p| p[2].abs() <= 1e-8
+                    && p[1].abs() <= 1e-8
+                    && d_chamfer(p) <= 1e-8),
+                "{label}: missing chamfer corner on z=0 ∩ y=0 ∩ chamfer"
+            );
+        }
+    }
+}
+
+/// #37090: two identical chamfered cubes with crossing R = 2 rounds meeting near the chamfer
+/// plane x + z = c across all four tolerance regimes (2√2 τ < δ <= 4 τ, 2 τ < δ <= 2√2 τ,
+/// √2 τ < δ <= 2 τ, and δ <= √2 τ).
+///
+/// Closed-form volumes on the `[0, 10]³` cube with chamfer `x + z = c` (`c <= 4`) and round `R = 2`:
+/// - Union fills both rounds (each box covers the other's round): `V_U = 1000 - 5 c²`.
+/// - Each round removed from `x + z >= c` has volume
+///   `V_r(c) = ∫₀ʳ (10 + r - c - u)(r - √(r² - u²)) du = (10 + r - c) r² (1 - π/4) - r³ / 6`,
+///   so for `r = 2`: `V_r(c) = (12 - c)(4 - π) - 4/3`.
+/// - For `c <= 2r` the two rounds overlap only on a wedge of volume `O((2r - c)⁴) <= 10⁻¹⁵`, so
+///   `V_I = V_U - 2 V_r(c) = 1000 - 5 c² - 2 (12 - c)(4 - π) + 8/3`,
+///   `V_S = V_A - V_I = V_r(c) = (12 - c)(4 - π) - 4/3`.
+#[test]
+fn crossing_rounds_near_chamfer_boolean_across_tolerance_band() {
+    use solidcore_ops::blend::{blend, Blend, Corners};
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+
+    let make_part = |c: f64, fillet_pt: [f64; 3]| -> Body {
+        let b = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
+        let ce = common::edge_at(&b, [0.0, 5.0, 0.0]);
+        blend(&b, Blend::Chamfer, &[ce], &[c], &[], Corners::Filled).unwrap();
+        let fe = common::edge_at(&b, fillet_pt);
+        blend(&b, Blend::Round, &[fe], &[2.0], &[], Corners::Filled).unwrap();
+        b
+    };
+
+    for (c, union_counts) in [
+        (3.99985, [8, 19, 13]),
+        (3.99988, [8, 19, 13]),
+        (3.99989, [8, 19, 13]),
+        (3.99990, [8, 18, 12]),
+        (3.99991, [7, 15, 10]),
+        (3.99992, [7, 15, 10]),
+        (3.99993, [7, 15, 10]),
+        (3.99994, [7, 15, 10]),
+        (3.99995, [9, 20, 13]),
+        (4.0, [7, 15, 10]),
+    ] {
+        let v_u = 1000.0 - 5.0 * c * c;
+        let v_r = (12.0 - c) * (4.0 - PI) - 4.0 / 3.0;
+        let v_i = v_u - 2.0 * v_r;
+        let v_s = v_r;
+
+        for (name, op, want) in [
+            ("intersect", BooleanOp::Intersect, v_i),
+            ("union", BooleanOp::Union, v_u),
+            ("subtract", BooleanOp::Subtract, v_s),
+        ] {
+            let label = format!("c={c:.5} {name}");
+            let out = boolean(
+                make_part(c, [0.0, 0.0, 6.99995]),
+                make_part(c, [6.99995, 0.0, 0.0]),
+                op,
+            )
+            .unwrap_or_else(|e| panic!("{label} failed: {e:?}"))
+            .unwrap_or_else(|| panic!("{label} returned empty"));
+            assert_eq!(out.solid_count().unwrap(), 1, "{label}: solid count");
+            assert!(
+                out.is_manifold_solid().unwrap(),
+                "{label}: not manifold solid"
+            );
+            let rep = out.check(CheckLevel::All).unwrap();
+            assert!(rep.is_valid(), "{label}: invalid: {}", rep.text);
+            assert_crossing_rounds_topology_and_surfaces(
+                &label,
+                &out,
+                op,
+                c,
+                2.0,
+                (op == BooleanOp::Union).then_some(union_counts),
+            );
+            let got = out.volume(1e-6).unwrap();
+            assert!(
+                (got - want).abs() < 1e-4,
+                "{label}: volume {got:.6} vs closed form {want:.6}"
+            );
+        }
+    }
+}
+
+/// #37090 companion: scaled fillet radii (r = 0.5, 1.0, 3.0) and pure analytic box-minus-cylinder
+/// solids (no blend) across the same tolerance transition band.
+#[test]
+fn crossing_rounds_near_chamfer_scaled_radii_and_analytic_cylinders() {
+    use solidcore_ops::blend::{blend, Blend, Corners};
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+
+    for (r, delta, union_counts) in [
+        (0.5_f64, 1.0e-4_f64, [8, 18, 12]),
+        (0.5, 1.0e-5, [7, 15, 10]),
+        (1.0, 1.0e-4, [8, 18, 12]),
+        (1.0, 1.0e-5, [7, 15, 10]),
+        (3.0, 1.0e-4, [8, 18, 12]),
+        (3.0, 1.0e-5, [7, 15, 10]),
+    ] {
+        let c = 2.0 * r - delta;
+        let make_part = |fillet_pt: [f64; 3]| -> Body {
+            let b = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
+            let ce = common::edge_at(&b, [0.0, 5.0, 0.0]);
+            blend(&b, Blend::Chamfer, &[ce], &[c], &[], Corners::Filled).unwrap();
+            let fe = common::edge_at(&b, fillet_pt);
+            blend(&b, Blend::Round, &[fe], &[r], &[], Corners::Filled).unwrap();
+            b
+        };
+        let v_u = 1000.0 - 5.0 * c * c;
+        let v_r = (10.0 + r - c) * r * r * (1.0 - 0.25 * PI) - r * r * r / 6.0;
+        let v_i = v_u - 2.0 * v_r;
+        let mid = 0.5 * (c + 10.0);
+
+        for (name, op, want) in [
+            ("intersect", BooleanOp::Intersect, v_i),
+            ("union", BooleanOp::Union, v_u),
+        ] {
+            let label = format!("r={r} delta={delta:.1e} {name}");
+            let out = boolean(make_part([0.0, 0.0, mid]), make_part([mid, 0.0, 0.0]), op)
+                .unwrap_or_else(|e| panic!("{label} failed: {e:?}"))
+                .unwrap_or_else(|| panic!("{label} empty"));
+            let rep = out.check(CheckLevel::All).unwrap();
+            assert!(rep.is_valid(), "{label}: invalid: {}", rep.text);
+            assert_crossing_rounds_topology_and_surfaces(
+                &label,
+                &out,
+                op,
+                c,
+                r,
+                (op == BooleanOp::Union).then_some(union_counts),
+            );
+            let got = out.volume(1e-6).unwrap();
+            assert!(
+                (got - want).abs() < 1e-4,
+                "{label}: volume {got:.6} vs {want:.6}"
+            );
+        }
+    }
+
+    // Pure analytic box-minus-cylinder (no blend), covering the τ = 1e-5 transition band.
+    let cyl = |base: [f64; 3], axis: [f64; 3], reference: [f64; 3], r: f64, h: f64| {
+        let circle = Curve::Arc {
+            center: base,
+            axis,
+            reference,
+            radius: r,
+            start: 0.0,
+            end: TAU,
+        };
+        extrude(&[circle], axis, h, 0.0, DraftCorner::default(), true).unwrap()
+    };
+    let make_analytic = |c: f64, is_b: bool| -> Body {
+        let b = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
+        let ce = common::edge_at(&b, [0.0, 5.0, 0.0]);
+        blend(&b, Blend::Chamfer, &[ce], &[c], &[], Corners::Filled).unwrap();
+        let (sbox, cyl_body) = if is_b {
+            (
+                make_box([-1.0, -1.0, -1.0], [12.0, 3.0, 3.0]).unwrap(),
+                cyl(
+                    [-2.0, 2.0, 2.0],
+                    [1.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                    2.0,
+                    14.0,
+                ),
+            )
+        } else {
+            (
+                make_box([-1.0, -1.0, -1.0], [3.0, 3.0, 12.0]).unwrap(),
+                cyl(
+                    [2.0, 2.0, -2.0],
+                    [0.0, 0.0, 1.0],
+                    [1.0, 0.0, 0.0],
+                    2.0,
+                    14.0,
+                ),
+            )
+        };
+        let scoop = boolean(sbox, cyl_body, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        boolean(b, scoop, BooleanOp::Subtract).unwrap().unwrap()
+    };
+
+    for c in [3.99996, 3.99997, 3.999975, 3.999982, 3.99999] {
+        let label = format!("analytic c={c:.6} intersect");
+        let v_u = 1000.0 - 5.0 * c * c;
+        let v_r = (12.0 - c) * (4.0 - PI) - 4.0 / 3.0;
+        let v_i = v_u - 2.0 * v_r;
+        let out = boolean(
+            make_analytic(c, false),
+            make_analytic(c, true),
+            BooleanOp::Intersect,
+        )
+        .unwrap_or_else(|e| panic!("{label} failed: {e:?}"))
+        .unwrap_or_else(|| panic!("{label} empty"));
+        let rep = out.check(CheckLevel::All).unwrap();
+        assert!(rep.is_valid(), "{label}: invalid: {}", rep.text);
+        assert_crossing_rounds_topology_and_surfaces(
+            &label,
+            &out,
+            BooleanOp::Intersect,
+            c,
+            2.0,
+            None,
+        );
+        let got = out.volume(1e-6).unwrap();
+        assert!(
+            (got - v_i).abs() < 1e-4,
+            "{label}: volume {got:.6} vs {v_i:.6}"
+        );
+    }
+}
+
 /// Stacked B-spline extrusions sharing the same generator domain must merge across their seam
 /// even when an end control leg is short enough that the 2% cover-domain pad would push the
 /// polynomial continuation past a fold (`cover_coincident_surface_deferring_trims`).

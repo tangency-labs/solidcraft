@@ -182,7 +182,12 @@ fn last_piece(
         if before == piece || before == end || plane(b, before)?.is_some() {
             continue;
         }
-        if [end, before].iter().any(|f| open.contains(f)) || face_edges(b, before)?.contains(&outer)
+        // (an open face stays where it is, whatever the plane's offset passes: an open zone too)
+        if [Some(end), Some(before), zone]
+            .iter()
+            .flatten()
+            .any(|f| open.contains(f))
+            || face_edges(b, before)?.contains(&outer)
         {
             continue;
         }

@@ -210,13 +210,34 @@ mod smlib {
     /// the bodies' tolerances takes away, far below a face or a piece gone missing.
     const LOST: f64 = 1e-4;
 
+    /// How far (as a share of its volume) a union must stand clear of every piece by the rough
+    /// volumes to hold it without a closer look: ten times what those are measured to.
+    const CLEAR: f64 = 10.0 * crate::body::ROUGH;
+
     /// Whether `body`, the union of `pieces`, holds less than the largest of them, which no union
     /// can: its faces were put together wrongly, however valid each is (#38360). A piece or a
     /// union that cannot be measured says nothing here, nor do sheets, which have no volume.
+    ///
+    /// Most unions stand well clear, and a rough volume shows it: a piece holds at most its box,
+    /// so only the pieces whose box is larger than the union are measured, roughly too. Where
+    /// that leaves a doubt, every volume is measured in full.
     fn lost_a_piece(body: &Body, pieces: &[&Body]) -> bool {
+        if clear_of(body, pieces) {
+            return false;
+        }
         let Ok(volume) = body.measured_volume() else { return false };
         let largest = pieces.iter().filter_map(|p| p.measured_volume().ok()).fold(0.0, f64::max);
         volume < largest * (1.0 - LOST)
+    }
+
+    /// Whether rough volumes already show that `body` holds more than each of `pieces`.
+    fn clear_of(body: &Body, pieces: &[&Body]) -> bool {
+        let Some(volume) = body.rough_volume() else { return false };
+        let reach = volume * (1.0 - CLEAR);
+        pieces.iter().all(|p| {
+            let boxed = p.exact_bounds().ok().map(|b| b.volume());
+            boxed.is_some_and(|v| v < reach) || p.rough_volume().is_some_and(|v| v < reach)
+        })
     }
 
     /// The refusal of a union that [`lost_a_piece`].
@@ -607,9 +628,8 @@ mod smlib {
         let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded("SMLib boolean", body.record())? else {
             return Ok(());
         };
-        // Each operand is checked as a copy: a check edits the body it is given, and an operand may
-        // be its body's own form, shared (`crate::native::smlib_operand_ordered`).
-        let checks: Vec<_> = operands.iter().map(|s| s.try_clone().and_then(|c| c.check_owned(CheckLevel::All))).collect();
+        // Each operand may be its body's own form, shared (`crate::native::smlib_operand_ordered`).
+        let checks: Vec<_> = operands.iter().map(|s| crate::validation::operand_check(crate::validation::Judged::Open(s), &detail)).collect();
         if crate::validation::accepts_inherited(Some(body), &detail, &checks, bodies) {
             return Ok(());
         }
