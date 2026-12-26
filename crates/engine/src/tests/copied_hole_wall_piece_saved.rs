@@ -426,9 +426,11 @@ fn a_pick_on_a_merged_side_of_a_moved_copied_mirrored_or_patterned_plate_stays_o
 
 /// #35622: that plate joined to its mirror image or to a copy 30 further right, and that side then picked at x = 30, where
 /// its right piece and the copy's left piece lie on each other. A corner moves up by 3. When that takes the plate's right
-/// piece away from there, the pick stays on the copy's, with a note to check it: Offset Face by 1 then adds `6 * 90` to
-/// the mirrored plate's `6 * 90 * 68` = 36720. To the patterned one's `6 * 120 * 68 - 6 * 35 * 3 / 2` = 48645 it adds
-/// `6 * (85 + 85 - 35 / 3) / 2`, as the side ends at a sloped one at x = 40. A plane midway to y = 0 stays at y = -22.
+/// piece away from there, the pick stays on the copy's. The mirror image's pieces have the plate's own names, so there it
+/// comes with a note to check it; the pieces of the pattern's copy have names of their own, and nothing is to check.
+/// Offset Face by 1 then adds `6 * 90` to the mirrored plate's `6 * 90 * 68` = 36720. To the patterned one's
+/// `6 * 120 * 68 - 6 * 35 * 3 / 2` = 48645 it adds `6 * (85 + 85 - 35 / 3) / 2`, as the side ends at a sloped one at
+/// x = 40. A plane midway to y = 0 stays at y = -22.
 /// When the left corner moves up, the pick stays on the plate's right piece, 35 long, beside a notch of `6 * 60 / 11`
 /// that the two sloped sides leave. Nothing is to check then.
 #[test]
@@ -450,7 +452,7 @@ fn a_pick_where_two_pieces_of_a_merged_side_lie_on_each_other_stays_on_the_one_t
     for (copy, steps, (corner, to), volume, disc_at, noted) in [
         (&mirror, &offset, right, 37260.0, None, true),
         (&mirror, &offset, left, notched + 6.0 * (35.0 + 50.0 / 3.0) / 2.0, None, false),
-        (&pattern, &offset, right, sloped, None, true),
+        (&pattern, &offset, right, sloped, None, false),
         (&mirror, &disc, right, 36720.0, Some(-21.0), true),
         (&mirror, &disc, left, notched, Some(-21.0), false),
     ] {
