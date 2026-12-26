@@ -431,14 +431,26 @@ mod issue_35136_corner_grazing_the_face_the_cut_ends_in {
     /// The cut at C h above P: its solids, whether manifold, the level-2 check's failures
     /// and the volume, or the refusal.
     fn cut(h: f64, x1: f64, arc: bool) -> Result<(usize, bool, usize, f64), String> {
+        cut_at(Some(TOLERANCE), h, x1, arc)
+    }
+
+    /// [`cut`] with both operands at `tolerance` (`None`: the kernel's default).
+    fn cut_at(
+        tolerance: Option<f64>,
+        h: f64,
+        x1: f64,
+        arc: bool,
+    ) -> Result<(usize, bool, usize, f64), String> {
         let mut k = Kernel {
             fixes: UpstreamFixes::all(),
             ..Default::default()
         };
         let mut a = part(&mut k);
-        set_tolerance(&k, &mut a, TOLERANCE, false, true).unwrap();
         let mut b = tool(&mut k, h, x1, arc);
-        set_tolerance(&k, &mut b, TOLERANCE, false, true).unwrap();
+        if let Some(t) = tolerance {
+            set_tolerance(&k, &mut a, t, false, true).unwrap();
+            set_tolerance(&k, &mut b, t, false, true).unwrap();
+        }
         let mut r = boolean_difference(&mut k, a, b).map_err(|e| format!("{e:?}"))?;
         let solids = p1::regions(&r, None)
             .unwrap()
@@ -486,6 +498,61 @@ mod issue_35136_corner_grazing_the_face_the_cut_ends_in {
         assert_one_solid_of_its_volume("C 2e-6 above P", 2e-6, TOOL_X1, true);
         assert_one_solid_of_its_volume("the tool through the part", 6.64e-6, 20.0, true);
         assert_one_solid_of_its_volume("A a plane", 6.64e-6, TOOL_X1, false);
+    }
+
+    /// The closed-form volume of the cut with C h at or below P: the tool's top lies h
+    /// lower than with C on P all along, so the area it leaves under P grows by -h over the
+    /// part's width.
+    fn expected_volume_below(h: f64) -> f64 {
+        expected_volume(0.0, TOOL_X1, true) - TOOL_X1.min(PART_X) * h * PART_Y
+    }
+
+    /// #35698: C exactly on P, at the reporter's tolerance and at the default. The tool's
+    /// top (A and W, sloping down from C) lies at or below P everywhere, so it touches P
+    /// only along C's line, from P's x = 0 edge to F, inside P. The cut leaves one solid:
+    /// the part beyond F and, over the cut, the two slivers between P and A and between P
+    /// and W, each joined to the part beyond F, which touch each other along that line
+    /// only. There P stays one face, slit along the line, and the line's edge has four
+    /// face uses (P on both sides, A, W) round two wedges of material: one solid, not a
+    /// manifold one. The sector search read W, 1.75e-4 rad off P at the line, coincident
+    /// with P when its step overshot every face, and put it on P's far side: the cut's faces
+    /// closed no region and the cut was refused (`ResultBoundsNoMaterial`).
+    #[test]
+    fn a_cut_whose_corner_edge_lies_in_the_face_it_ends_in_is_one_solid() {
+        let want = expected_volume(0.0, TOOL_X1, true);
+        let b = bound(TOOL_X1);
+        for (what, tolerance) in [
+            ("C on P, the reporter's tolerance", Some(TOLERANCE)),
+            ("C on P, the default tolerance", None),
+        ] {
+            let (solids, manifold, failures, v) = cut_at(tolerance, 0.0, TOOL_X1, true)
+                .unwrap_or_else(|e| panic!("{what}: the cut is refused: {e}"));
+            assert_eq!((solids, manifold, failures), (1, false, 0), "{what}");
+            assert!(
+                (v - want).abs() <= b,
+                "{what}: volume {v}, closed form {want} +- {b}"
+            );
+        }
+    }
+
+    /// C 2e-6 below P, the tool's top below P everywhere: P is whole above it, and the
+    /// cut a manifold solid.
+    #[test]
+    fn a_cut_whose_corner_edge_stays_below_the_face_it_ends_in_still_builds() {
+        let want = expected_volume_below(-2e-6);
+        let b = bound(TOOL_X1);
+        for (what, tolerance) in [
+            ("C 2e-6 below P, the reporter's tolerance", Some(TOLERANCE)),
+            ("C 2e-6 below P, the default tolerance", None),
+        ] {
+            let (solids, manifold, failures, v) = cut_at(tolerance, -2e-6, TOOL_X1, true)
+                .unwrap_or_else(|e| panic!("{what}: the cut is refused: {e}"));
+            assert_eq!((solids, manifold, failures), (1, true, 0), "{what}");
+            assert!(
+                (v - want).abs() <= b,
+                "{what}: volume {v}, closed form {want} +- {b}"
+            );
+        }
     }
 }
 

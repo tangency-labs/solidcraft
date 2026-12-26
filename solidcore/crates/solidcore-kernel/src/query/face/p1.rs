@@ -186,6 +186,37 @@ pub fn faces_on_other_surfaces(
     Ok(a.same_analytic_surface(b, tol, &region) == Some(false))
 }
 
+/// Not upstream (#35698): whether two planar faces are proved to part ([`planes_part`]): a
+/// point of either face lies farther than their band from the other's plane, so the faces
+/// meet in their crossing line only, however small their angle there. `false` for a face
+/// that is not planar: a surface of another kind proves no parting on the faces by its kind
+/// alone (a plane tangent to a cylinder stays within the tolerance of it near their line).
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a face without surface; those of [`planes_part`].
+pub fn planar_faces_part(
+    k: &Kernel,
+    brep: &Brep,
+    face: FaceId,
+    other: &Brep,
+    other_face: FaceId,
+) -> Result<bool> {
+    fn surface(b: &Brep, f: FaceId) -> Result<&Surface> {
+        fp2::surface(b, f)?
+            .ok_or_else(|| SolidError::invalid_input(OP_FACE_BOX, "face without surface"))
+    }
+    match (
+        surface(brep, face)?.kind(),
+        surface(other, other_face)?.kind(),
+    ) {
+        (SurfaceKind::Plane(pa), SurfaceKind::Plane(pb)) => {
+            planes_part(k, brep, face, pb, other, other_face, pa)
+        }
+        _ => Ok(false),
+    }
+}
+
 /// The most halvings of Bézier pieces while one edge's gap to a plane is enclosed
 /// ([`edge_parts`]).
 const PLANE_GAP_HALVINGS: usize = 1024;

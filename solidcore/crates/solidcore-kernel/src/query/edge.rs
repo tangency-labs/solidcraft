@@ -1582,13 +1582,39 @@ fn sector_classify(
             // face's normal, as the coincidence test below reads it. Upstream reads both
             // against the radial partner's normal, which for ang2 is another face at the
             // sector angle: past 90 degrees the coincident pair is taken for opposite sides.
-            if ang2 <= ang3 + EFF_ZERO && ang2 < 0.5 * PI / 180.0 {
+            // (not upstream) Two planar faces proved to part ([`planes_part`]) meet in their
+            // crossing line only, however small their angle there: a coincidence read from
+            // the angle alone, where the steps left the faces before seeing them part, is not
+            // returned for them, and the side read at the last step is the answer (#35698: a
+            // tool wall leaving a corner edge that lies in a part's top face at 1.75e-4 rad,
+            // 2.3e-5 below that face at its far side; the step aimed at their parting, 0.228
+            // from the edge, left every face, and the wall, read coincident with the top face,
+            // was put on its far side, so the cut's faces closed no region and the cut was
+            // refused). Faces of other kinds keep the coincidence: their kinds prove no
+            // parting on the faces (a plane tangent to a cylinder's rim stays within the
+            // tolerance of it there).
+            let sector_brep: &Brep = brep;
+            let classify_brep = other_brep.as_deref().unwrap_or(sector_brep);
+            let classify_face = eu1::face(classify_brep, classify_eu)?
+                .ok_or_else(|| null(OP_RADIAL, "edge use without face"))?;
+            let parted = |eu: EdgeuseId| -> Result<bool> {
+                let face = eu1::face(sector_brep, eu)?
+                    .ok_or_else(|| null(OP_RADIAL, "edge use without face"))?;
+                crate::query::face::p1::planar_faces_part(
+                    k,
+                    sector_brep,
+                    face,
+                    classify_brep,
+                    classify_face,
+                )
+            };
+            if ang2 <= ang3 + EFF_ZERO && ang2 < 0.5 * PI / 180.0 && !parted(sector_eu)? {
                 return Ok(Some(if norm1.dot(norm3) >= 0.0 {
                     RadialSectorClass::CoincidentSector
                 } else {
                     RadialSectorClass::CoincidentSectorMate
                 }));
-            } else if ang3 <= ang2 + EFF_ZERO && ang3 < 0.5 * PI / 180.0 {
+            } else if ang3 <= ang2 + EFF_ZERO && ang3 < 0.5 * PI / 180.0 && !parted(eu_radial)? {
                 return Ok(Some(if norm2.dot(s3.tangent.cross(bin3)) >= 0.0 {
                     RadialSectorClass::CoincidentRadial
                 } else {
