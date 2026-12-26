@@ -9239,6 +9239,41 @@ fn a_joints_marker_moved_earlier_or_later_moves_where_it_holds_from() {
     assert!((x - 20.0).abs() < 1e-6, "rolled forward: {x}");
 }
 
+/// A part jointed to the subassembly it is inside, moved and captured, goes back onto its joint and
+/// the subassembly stays where it is, whichever part the joint names first (#32931). With the inner
+/// part first, the subassembly moved to it at every rebuild, 14 mm further each time, and with a
+/// feature that reads where the inner part is (the pin), the model never was the design's, so no
+/// save kept it.
+#[test]
+fn a_captured_move_of_a_part_jointed_to_its_own_subassembly_leaves_the_subassembly_in_place() {
+    for kind in ["revolute", "slider"] {
+        for (a, b) in [("Inner:1", "Outer:1"), ("Outer:1", "Inner:1")] {
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "Outer", "grounded": false}));
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+            run(&mut s, "component.create", json!({"name": "Inner", "grounded": false}));
+            run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "center": [0, 0, 20], "body_name": "Cube"}));
+            run(&mut s, "component.activate", json!({"component": 0}));
+            run(&mut s, "sketch.create", json!({"plane": {"face": [0, 0, 22]}, "name": "PinSketch"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 1}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "PinSketch", "distance": 5, "operation": "new_body", "name": "Pin"}));
+            run(&mut s, "joint.as_built", json!({"type": kind, "a": a, "b": b}));
+            run(&mut s, "occurrence.move", json!({"occurrence": "Inner:1", "translate": [7, 0, 0], "capture": false}));
+            run(&mut s, "component.capture_position", json!({}));
+            for rebuild in 0..3 {
+                let what = format!("{kind} {a} to {b}, rebuild {rebuild}");
+                for part in ["Outer", "Inner"] {
+                    let world = world_of(&s, part);
+                    assert!(same_world(&world, &solidcraft_doc::IDENTITY), "{what}: {part} at {:?}", world[3]);
+                }
+                assert_eq!(s.model.cache_skip_reason(&s.doc), None, "{what}");
+                run(&mut s, "timeline.compute_all", json!({}));
+            }
+        }
+    }
+}
+
 /// A part a rigid joint ties to a grounded part, dragged and captured, is built where the session
 /// shows it: on its joint, not where it was dragged. Opened from its file, read without a joint
 /// solve after it, and inserted into another design (#29883).
