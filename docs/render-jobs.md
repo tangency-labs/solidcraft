@@ -135,11 +135,13 @@ image-export paths or frame payloads are not persisted in the design. Saved HDR
 input resources use their separate [document contract](render-hdr-resources.md).
 
 The Render panel provides Check Render Request, Start Render, phase progress,
-Cancel Render and Export PNG. Replace existing file is an explicit opt-in. A failed or
+Cancel Render and Export PNG. Export asks where to save in the system save dialog, which
+asks before it answers a file that exists; that answer replaces the file. A script or MCP
+call of `render.export` replaces a file only with `overwrite: true`. A failed or
 cancelled new render leaves the previous successful export available.
 
 Native PNG export in the combined integration uses the document-bound asynchronous
-picker from #1114. The requested job ID and overwrite choice are captured before the
+picker from #1114. The requested job ID and format are captured before the
 dialog opens: cancellation writes nothing, closing the originating document drops
 the answer, and an evicted image fails instead of substituting a newer result. A tab
 switch does not redirect the export to another document.

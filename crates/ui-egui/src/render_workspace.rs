@@ -475,7 +475,6 @@ pub struct ViewState {
     environment_ring: environment::RingView,
 
     cpu: cpu::View,
-    overwrite: bool,
     result: bool,
     /// Diagnostic viewing is bound to one completed result and never saved with a shot.
     denoise_mask_job: Option<solidcraft_engine::render::job::JobId>,
@@ -606,7 +605,6 @@ impl Default for ViewState {
             environment_ring: environment::RingView::default(),
 
             cpu: cpu::View::default(),
-            overwrite: false,
             result: false,
             denoise_mask_job: None,
             result_camera: Camera { yaw: 0.0, pitch: std::f64::consts::FRAC_PI_2, ..Default::default() },
@@ -2146,10 +2144,6 @@ fn job_controls(app: &mut SolveApp, ui: &mut egui::Ui, compact: bool) {
             app.set_status(error, true);
         }
     });
-    if !compact {
-        let label = tr!(app, "render.image_overwrite").to_string();
-        crate::ui_kit::checkbox(ui, &label, &mut app.render_workspace.view.overwrite);
-    }
 }
 
 /// Decode each published sequence once. Provisional textures stay separate from the last
@@ -3152,44 +3146,37 @@ fn preview_error(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, error:
     });
 }
 
-/// Keep the selected image and overwrite consent fixed while the upstream picker holds model input.
-fn export_image(app: &mut SolveApp, job: solidcraft_engine::render::job::JobId, overwrite: bool) {
+/// The kinds of file the Render workspace's Export writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ExportKind {
+    /// The display image, as a PNG.
+    Image,
+    /// The raw linear master, as an EXR.
+    Linear,
+    /// The denoiser's guide mask, as a PNG.
+    DenoiseMask,
+}
+
+/// Ask where the completed image `job` goes, then export it there. The design and the image stay
+/// fixed while the save dialog is open. The save dialog asks before it answers a file that already
+/// exists, so the answer is the consent to replace that file (#34802). Programmatic calls of
+/// `render.export` still replace a file only when they ask to.
+pub(super) fn export_to_picked_file(app: &mut SolveApp, job: solidcraft_engine::render::job::JobId, kind: ExportKind) {
+    let (name, extension, format) = match kind {
+        ExportKind::Image => ("render.png", "png", "png"),
+        ExportKind::Linear => ("render.exr", "exr", "exr"),
+        ExportKind::DenoiseMask => ("render-denoise-mask.png", "png", "denoise_mask"),
+    };
     let origin = app.session.doc.clone();
-    app.pick_save("render.png", &["png"], move |app, path| {
+    app.pick_save(name, &[extension], move |app, path| {
         let Some(path) = path else { return };
         if !Arc::ptr_eq(&origin, &app.session.doc) {
             app.set_status(tr!("render.error_export_document"), true);
             return;
         }
-        let _ = app.run("render.export", json!({"job":job,"path":path,"overwrite":overwrite}));
-    });
-}
-
-/// Captures format and completed identity before the asynchronous picker opens.
-fn export_linear_image(app: &mut SolveApp, job: solidcraft_engine::render::job::JobId, overwrite: bool) {
-    let origin = app.session.doc.clone();
-    app.pick_save("render.exr", &["exr"], move |app, path| {
-        let Some(path) = path else {
-            return;
-        };
-        if !Arc::ptr_eq(&origin, &app.session.doc) {
-            app.set_status(tr!("render.error_export_document"), true);
-            return;
+        if let Err(error) = app.run("render.export", json!({"job":job,"path":path,"overwrite":true,"format":format})) {
+            app.set_status(tr!(app, "render.error_export_write", path = &path, error = &error), true);
         }
-        let _ = app.run("render.export", json!({"job":job,"path":path,"overwrite":overwrite,"format":"exr"}));
-    });
-}
-
-/// The mask format and completed result stay fixed while the picker is open.
-fn export_denoise_mask(app: &mut SolveApp, job: solidcraft_engine::render::job::JobId, overwrite: bool) {
-    let origin = app.session.doc.clone();
-    app.pick_save("render-denoise-mask.png", &["png"], move |app, path| {
-        let Some(path) = path else { return };
-        if !Arc::ptr_eq(&origin, &app.session.doc) {
-            app.set_status(tr!("render.error_export_document"), true);
-            return;
-        }
-        let _ = app.run("render.export", json!({"job":job,"path":path,"overwrite":overwrite,"format":"denoise_mask"}));
     });
 }
 

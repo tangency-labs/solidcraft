@@ -3340,7 +3340,7 @@ fn delayed_image_export_holds_its_document_without_changing_history() {
     let ctx = crate::fonts::test_context();
     let slot: Slot = Default::default();
     save(&mut h.app, &slot);
-    export_image(&mut h.app, job, false);
+    export_to_picked_file(&mut h.app, job, ExportKind::Image);
     crate::file_picker::tick(&mut h.app, &ctx);
     assert!(h.app.file_picker_busy() && !path.exists());
     assert_eq!(h.call("ui.inspect", json!({}))["result"]["file_dialog_open"], true);
@@ -3359,7 +3359,7 @@ fn delayed_image_export_holds_its_document_without_changing_history() {
 }
 
 #[test]
-fn delayed_image_export_cancel_and_overwrite_choice_preserve_existing_files() {
+fn delayed_image_export_keeps_the_file_on_cancel_and_replaces_the_file_the_save_dialog_confirmed() {
     use crate::picker_test_support::{Slot, save};
     let (mut h, job) = async_export_fixture();
     let path = h.dir.join("existing.png");
@@ -3368,19 +3368,30 @@ fn delayed_image_export_cancel_and_overwrite_choice_preserve_existing_files() {
     let ctx = crate::fonts::test_context();
     let slot: Slot = Default::default();
     save(&mut h.app, &slot);
-    export_image(&mut h.app, job, false);
+    export_to_picked_file(&mut h.app, job, ExportKind::Image);
     crate::file_picker::tick(&mut h.app, &ctx);
     *slot.borrow_mut() = Some(None);
     crate::file_picker::tick(&mut h.app, &ctx);
     assert!(!h.app.file_picker_busy());
-    assert_eq!(std::fs::read(&path).unwrap(), b"existing contents");
-    export_image(&mut h.app, job, false);
+    assert_eq!(std::fs::read(&path).unwrap(), b"existing contents", "a cancelled save dialog writes nothing");
+    // The save dialog asks before it answers a file that exists: that answer replaces it (#34802).
+    export_to_picked_file(&mut h.app, job, ExportKind::Image);
     crate::file_picker::tick(&mut h.app, &ctx);
-    h.app.render_workspace.view.overwrite = true;
     *slot.borrow_mut() = Some(Some(path.to_string_lossy().into_owned()));
     crate::file_picker::tick(&mut h.app, &ctx);
-    assert_eq!(std::fs::read(&path).unwrap(), b"existing contents", "a later checkbox change is not overwrite consent for the pending export");
-    assert!(matches!(&h.app.status, Some((_, _, true))));
+    let png = h.app.session.render_job_handle(job).unwrap().frame().unwrap().unwrap().png().to_vec();
+    assert_eq!(std::fs::read(&path).unwrap(), png);
+    assert!(!matches!(&h.app.status, Some((_, _, true))), "{:?}", h.app.status);
+    // A destination that can't be written says so in the app's language, with the path.
+    let missing = h.dir.join("missing-folder").join("render.png");
+    export_to_picked_file(&mut h.app, job, ExportKind::Image);
+    crate::file_picker::tick(&mut h.app, &ctx);
+    *slot.borrow_mut() = Some(Some(missing.to_string_lossy().into_owned()));
+    crate::file_picker::tick(&mut h.app, &ctx);
+    assert!(!missing.exists());
+    let Some((status, _, true)) = &h.app.status else { panic!("an error status, not {:?}", h.app.status) };
+    let path_text = missing.to_string_lossy();
+    assert!(status.starts_with("Could not export the image to ") && status.contains(path_text.as_ref()), "{status}");
     assert!(Arc::ptr_eq(&doc, &h.app.session.doc));
     assert_eq!(h.app.session.execute("render.status", &json!({"job":job})).unwrap()["progress"]["phase"], "completed");
 }
@@ -3394,7 +3405,7 @@ fn delayed_image_export_never_substitutes_a_newer_retained_image() {
     let ctx = crate::fonts::test_context();
     let slot: Slot = Default::default();
     save(&mut h.app, &slot);
-    export_image(&mut h.app, job, false);
+    export_to_picked_file(&mut h.app, job, ExportKind::Image);
     crate::file_picker::tick(&mut h.app, &ctx);
     let newer = completed_preview(&mut h, [20, 30, 40]);
     h.app.render_workspace.view.completed = Some(newer);
@@ -3403,7 +3414,7 @@ fn delayed_image_export_never_substitutes_a_newer_retained_image() {
     assert_eq!(std::fs::read(&path).unwrap(), bytes, "an older retained image remains the exact pending export source");
     assert_eq!(h.app.render_workspace.view.completed, Some(newer));
     let evicted = h.dir.join("evicted.png");
-    export_image(&mut h.app, job, false);
+    export_to_picked_file(&mut h.app, job, ExportKind::Image);
     crate::file_picker::tick(&mut h.app, &ctx);
     for _ in 0..7 {
         completed_preview(&mut h, [50, 60, 70]);
@@ -3425,7 +3436,7 @@ fn delayed_image_export_holds_close_and_new_document_until_cancel() {
     let ctx = crate::fonts::test_context();
     let slot: Slot = Default::default();
     save(&mut h.app, &slot);
-    export_image(&mut h.app, job, false);
+    export_to_picked_file(&mut h.app, job, ExportKind::Image);
     crate::file_picker::tick(&mut h.app, &ctx);
     crate::documents::new_design(&mut h.app);
     crate::documents::close(&mut h.app, 0, true);
@@ -3439,15 +3450,15 @@ fn delayed_image_export_holds_close_and_new_document_until_cancel() {
 }
 
 #[test]
-fn delayed_image_export_refuses_an_internally_replaced_document_even_with_overwrite() {
+fn delayed_image_export_refuses_an_internally_replaced_document() {
     use crate::picker_test_support::{Slot, save};
-    for overwrite in [false, true] {
+    {
         let (mut h, job) = async_export_fixture();
         let path = h.dir.join("keep.png");
         std::fs::write(&path, b"keep this file").unwrap();
         let slot: Slot = Default::default();
         save(&mut h.app, &slot);
-        export_image(&mut h.app, job, overwrite);
+        export_to_picked_file(&mut h.app, job, ExportKind::Image);
         assert!(h.app.run("appearance.assign", json!({"bodies":["Body1"],"color":[1,2,3]})).is_err());
         // Internal host/session changes are outside the input hold; never export them by accident.
         h.app.session.execute("appearance.assign", &json!({"bodies":["Body1"],"color":[1,2,3]})).unwrap();
