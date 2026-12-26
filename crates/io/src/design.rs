@@ -8,6 +8,7 @@ use std::io::Write;
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::sync::Arc;
 
+mod deflate;
 mod drawing;
 mod import_cache;
 mod native_cache;
@@ -274,6 +275,11 @@ fn part_level(name: &str, length: usize) -> i64 {
     }
 }
 
+/// [`part_level`] as the Deflate encoder takes it.
+fn deflate_level(name: &str, length: usize) -> u32 {
+    u32::try_from(part_level(name, length).clamp(0, 9)).unwrap_or(1)
+}
+
 /// A design container being written, within [`LIMITS`].
 struct PackageWriter(Writer);
 
@@ -307,6 +313,14 @@ fn part_limit(name: &str) -> usize {
 impl PackageWriter {
     fn new() -> PackageWriter {
         PackageWriter(Writer::for_save(SAVE_LIMITS, max_expanded))
+    }
+    /// Add a part of the saved model, compressed: a large one on several threads ([`deflate`]).
+    fn model_part(&mut self, name: &str, bytes: &[u8]) -> Result<()> {
+        if deflate::in_pieces(bytes.len()) {
+            Ok(self.0.deflated_part(name, bytes, &deflate::deflated(bytes, deflate_level(name, bytes.len()))?)?)
+        } else {
+            Ok(self.0.part(name, bytes, true)?)
+        }
     }
     fn finish(self) -> Result<Vec<u8>> {
         Ok(self.0.finish()?)
@@ -611,6 +625,7 @@ fn write_container(
             object.insert("drawing_parts".into(), json!(parts));
         }
     }
+    doc.write_identification_slots(&mut metadata).map_err(invalid)?;
     solidcraft_doc::newer_file::restore(doc, &mut metadata);
     doc.plugin_data.write_omissions(&mut metadata);
     let features_text = (!whole && !doc.features.is_empty()).then(|| {
@@ -677,8 +692,8 @@ fn write_container(
         let [manifest_entry, payload_entry] = native_cache::ENTRIES;
         // Deflated whatever the policy: the encoded bodies shrink about fourfold to tenfold, faster
         // than the extra bytes would be written and read.
-        writer.part(manifest_entry, &manifest, true)?;
-        writer.part(payload_entry, &data, true)?;
+        writer.model_part(manifest_entry, &manifest)?;
+        writer.model_part(payload_entry, &data)?;
     }
     if let Some((manifest, data)) = preview.and_then(|p| encode_preview(p, &metadata).ok())
         && writer.room(2, manifest.len().saturating_add(data.len()), budget)
@@ -7772,6 +7787,27 @@ mod tests {
         for level in SAVED_MODEL_LEVELS {
             assert_eq!(saved_model_level(Some(level), None, None), level);
         }
+    }
+
+    /// A saved model large enough to be deflated on several threads is one Deflate entry like any
+    /// other, as long as the budget check counted, and reads back as it was.
+    #[test]
+    fn a_large_saved_model_deflated_in_pieces_reads_back() {
+        let mut model = native_geometry();
+        let name: String = (0..9u32 << 20).map(|i| char::from(b'a' + (i.wrapping_mul(2_654_435_761) >> 28) as u8)).collect();
+        model.records["model_bodies"][0]["name"] = json!(name);
+        let bytes = write_design_container_with_cache(&document(), DesignCompression::Fast, None, Some(&model)).unwrap();
+        let [manifest, _] = native_cache::ENTRIES;
+        let raw = parts(&bytes);
+        assert!(deflate::in_pieces(raw[manifest].len()), "the manifest holds the long name");
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+        let entry = archive.by_name(manifest).unwrap();
+        assert_eq!(entry.compression(), zip::CompressionMethod::Deflated);
+        assert_eq!(entry.compressed_size(), native_cache::deflated_len(&raw[manifest], manifest).unwrap() as u64);
+        drop(entry);
+        let back = DesignContainerReader::new(Cursor::new(&bytes)).unwrap().geometry().unwrap();
+        assert_eq!(back.records["model_bodies"][0]["name"], json!(name));
+        assert_eq!(back.bodies.len(), model.bodies.len());
     }
 
     /// The saved model is deflated at [`SAVED_MODEL_LEVEL`] by a plain save and a compact one

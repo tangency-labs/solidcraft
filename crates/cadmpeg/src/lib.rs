@@ -320,6 +320,10 @@ pub enum ExchangeError {
     /// The file is larger than [`ImportOptions::max_bytes`].
     #[error("{0}")]
     TooLarge(String),
+    /// The decoder exceeded its retained-byte budget. The import size setting scales this
+    /// budget, but cannot help with an allocation failure or a fixed structural limit.
+    #[error("{detail}")]
+    ImportMemory { detail: String, required: u64 },
     /// The contents are not the format asked for, or no format cadmpeg reads.
     #[error("{0}")]
     WrongFormat(String),

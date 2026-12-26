@@ -6461,6 +6461,20 @@ fn offset_instances_into_a_circle_run_out_at_the_centre() {
     assert!(got.iter().zip([13.0, 16.0, 19.0]).all(|(a, b)| close(*a, b)), "{got:?}");
 }
 
+/// #37046: an arc on its own, offset toward its centre by more than its radius, says how to offset
+/// it outward too, and that works.
+#[test]
+fn offset_of_a_small_arc_inward_names_the_way_out() {
+    let mut s = new_sketch();
+    let arc = json!({"center": [0, 0], "start": [1.4, 0], "end": [0, 1.4]});
+    let a = ids(&run(&mut s, "sketch.arc.center_point", arc)["curves"])[0].clone();
+    let error = s.execute("sketch.offset", &json!({"curves": [a.clone()], "distance": 2, "side": [0, 0]})).unwrap_err().to_string();
+    assert!(error.contains("collapses an arc") && error.contains("Change Flip"), "{error}");
+    assert_eq!(sketch(&s).curves.len(), 1);
+    run(&mut s, "sketch.offset", json!({"curves": [a], "distance": 2, "side": [5, 5]}));
+    assert_eq!(sketch(&s).curves.len(), 2);
+}
+
 /// #10093: a Ø4 mm circle offset 4 mm inward made nothing visible and said nothing. Inward by d
 /// the copy's radius is 2 - d, so at d = 4 (and already at d = 2, the radius itself) there is
 /// no circle to draw: the offset is refused with a message that says so, and the sketch keeps
@@ -6473,8 +6487,12 @@ fn offset_of_a_circle_inward_by_its_radius_or_more_is_refused_not_silent() {
     for distance in [4.0, 2.0] {
         let error = s.execute("sketch.offset", &json!({"curves": [c.clone()], "distance": distance, "side": [0, 0]})).unwrap_err().to_string();
         assert!(error.contains("the offset circle would have no size"), "{distance}: {error}");
+        assert!(error.contains("Change Flip"), "{distance}: the way out is named: {error}");
         assert_eq!(s.doc.to_json(), before, "{distance}: a refused offset adds nothing");
     }
+    // Both sides at once have no other direction to turn to.
+    let error = s.execute("sketch.offset", &json!({"curves": [c.clone()], "distance": 4, "symmetric": true})).unwrap_err().to_string();
+    assert!(error.contains("outward only") && !error.contains("Flip"), "{error}");
     assert_eq!(sketch(&s).curves.len(), 1);
     let o = run(&mut s, "sketch.offset", json!({"curves": [c], "distance": 1.9, "side": [0, 0]}));
     let sk = sketch(&s);

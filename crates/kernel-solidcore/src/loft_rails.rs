@@ -253,9 +253,11 @@ struct Rail {
 /// (polylines; see the module notes), in loft order: each entry one section's (or station's)
 /// curves. `closed` says whether the sections close. Without rails the sections' own curves come
 /// back. With rails, the sections' k-th curves are first brought to one form ([`unified`]) so
-/// that their control points correspond.
-pub(crate) fn railed(sections: &[Section], closed: bool, rails: &[Vec<Vec3>], fit: RailFit) -> Result<Vec<Vec<CurveN<4>>>> {
-    railed_ending(sections, closed, rails, fit, false).map(|(rows, _)| rows)
+/// that their control points correspond. `reversed` says that the sections run last given first
+/// (`crate::build::loft_reversed`), so that a rail that misses a section names it by its number as
+/// given (#36713).
+pub(crate) fn railed(sections: &[Section], closed: bool, reversed: bool, rails: &[Vec<Vec3>], fit: RailFit) -> Result<Vec<Vec<CurveN<4>>>> {
+    railed_ending(sections, closed, reversed, rails, fit, false).map(|(rows, _)| rows)
 }
 
 /// The rows of a loft to a point following rails ([`railed_to_point`]): the base and the
@@ -294,7 +296,7 @@ pub(crate) fn railed_sections_to_point(sections: &[Section], apex: Vec3, rails: 
     };
     let mut all = sections.to_vec();
     all.push(tip);
-    let (mut rows, along) = railed_ending(&all, true, rails, fit, true)?;
+    let (mut rows, along) = railed_ending(&all, true, false, rails, fit, true)?;
     rows.pop();
     Ok((rows, along))
 }
@@ -302,7 +304,7 @@ pub(crate) fn railed_sections_to_point(sections: &[Section], apex: Vec3, rails: 
 /// [`railed`]; `to_point` says that the last section is a point (every control point the same):
 /// the rails meet there, and the point each guides is the one it guided at the section before.
 /// With the rows, where each lies along the loft (0 to 1); none without rails.
-fn railed_ending(sections: &[Section], closed: bool, rails: &[Vec<Vec3>], fit: RailFit, to_point: bool) -> Result<ToPoint> {
+fn railed_ending(sections: &[Section], closed: bool, reversed: bool, rails: &[Vec<Vec3>], fit: RailFit, to_point: bool) -> Result<ToPoint> {
     if rails.is_empty() {
         return Ok((sections.iter().map(|s| s.curves.clone()).collect(), Vec::new()));
     }
@@ -430,7 +432,10 @@ fn railed_ending(sections: &[Section], closed: bool, rails: &[Vec<Vec3>], fit: R
         Ok((middle_at(v)?, d))
     };
     let planes = if many { Vec::new() } else { side_planes(sections, rails, size) };
-    let mut rails: Vec<Rail> = rails.iter().map(|r| rail(r, sections, tol)).collect::<Result<_>>()?;
+    // A section's number as given: the loft runs through them last given first when `reversed`.
+    let count = sections.len();
+    let given = |i: usize| if reversed { count - i } else { i + 1 };
+    let mut rails: Vec<Rail> = rails.iter().enumerate().map(|(k, r)| rail(r, sections, tol, k + 1, &given)).collect::<Result<_>>()?;
     if to_point {
         // Every point of the apex is the apex: the rail guides there the point it guided before.
         for r in &mut rails {
@@ -742,11 +747,11 @@ pub(crate) fn section_normals(sections: &[Section], direction: impl Fn(f64) -> O
 /// a point of its curves ([`opened`]), and it meets every section, the last too, at the first
 /// crossing after the section before: the ring is followed the way it runs from there (the other
 /// way when that misses a section, as for any rail).
-fn rail(pts: &[Vec3], sections: &[Section], tol: f64) -> Result<Rail> {
+fn rail(pts: &[Vec3], sections: &[Section], tol: f64, which: usize, given: &dyn Fn(usize) -> usize) -> Result<Rail> {
     let not_reached = |i: usize| {
         KernelError::Invalid(format!(
-            "a guide rail does not reach section {}: a rail has to run from the first section to the last, through every one",
-            i + 1
+            "guide rail {which} does not reach section {}: a rail has to run from the first section to the last, through every one",
+            given(i)
         ))
     };
     let pts = crate::sweep_path::clean(pts).map_err(|_| KernelError::Invalid("a guide rail needs 2…100000 finite points along its length".into()))?;
@@ -783,8 +788,8 @@ fn rail(pts: &[Vec3], sections: &[Section], tol: f64) -> Result<Rail> {
                     let (g, on, d) = nearest_on(&section.curves, hit).ok_or_else(|| KernelError::Failed("loft rails: section".into()))?;
                     if d > tol {
                         return Err(KernelError::Invalid(format!(
-                            "a guide rail crosses section {}'s plane {d:.3} mm from its curves: a guide rail runs along the outside of the loft, through a point of every section's outline (a single curve through the middle of every section is a centerline instead)",
-                            i + 1
+                            "guide rail {which} crosses section {}'s plane {d:.3} mm from its curves: a guide rail runs along the outside of the loft, through a point of every section's outline (a single curve through the middle of every section is a centerline instead)",
+                            given(i)
                         )));
                     }
                     anchors.push(Anchor { g, on, nudge: on - hit, at });
@@ -841,8 +846,9 @@ pub(crate) fn rail_points(sections: &[(Plane, &[Seg2])], rails: &[Vec<Vec3>]) ->
     let planed = section_planes(&secs, &ctrl, tol);
     rails
         .iter()
-        .map(|r| {
-            let found = rail(r, &planed, tol)?;
+        .enumerate()
+        .map(|(k, r)| {
+            let found = rail(r, &planed, tol, k + 1, &|i| i + 1)?;
             found
                 .anchors
                 .iter()
