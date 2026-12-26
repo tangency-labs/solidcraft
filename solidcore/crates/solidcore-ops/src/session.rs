@@ -311,6 +311,9 @@ fn with_readings<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
 /// above. The first answer that stands is returned, and the first of all (not the exact helix's)
 /// where none does, with its failure's words and code for [`take_failure_detail`] and
 /// [`take_failure_code`].
+/// So too where two walls cross at an angle a hair into each other: only the second attempt
+/// reads their patches by a point inside the other wall (tangency-labs/solidcraft#31835), so
+/// whatever builds without that stays as it is.
 ///
 /// Where a curve's solve left a plane's crossing out and it was added ([`AddedCrossings`],
 /// tangency-labs/solidcraft#36862), and no answer stands, all of that is done once more without

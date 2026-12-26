@@ -61,6 +61,157 @@ fn two_overlapping_boxes() {
     assert!(near(volume(&i), 1.0), "{}", volume(&i));
 }
 
+/// tangency-labs/solidcraft#31835: a 60 x 40 x 25 block (times `scale`) with a hole of radius 5
+/// along z and one along y whose walls run `gap` into each other. The walls cross in one small
+/// loop, and each wall's patch inside it lies within `gap` of the other (docs/booleans.md §6);
+/// the second hole was refused past the contact tolerance and up to the intersection tolerance.
+/// The holes take π r² (25 + 40) less what they share. That is inside the box the two walls'
+/// tangent planes at the common perpendicular bound, gap wide, and 2 √(2 r gap) at most along
+/// each axis, so it is at most 8 r gap²: under 4e-5 of 5.5e13 at the largest scale, below the
+/// volume's own tolerance. The result is one solid of eight faces: the block's six and the two walls.
+/// Both attempts must give it: as read at first, and with the walls' patches read by a point inside.
+#[test]
+fn shallow_band_two_crossing_holes_a_hair_into_each_other_open_into_one() {
+    all_fixes();
+    let mut wrong = Vec::new();
+    for (scale, x) in [(1000.0, 0.0), (10.0, 0.0), (1.0, 0.0), (1.0, 100000.0)] {
+        for gap in [1.1e-5, 1.5e-5, 2e-5, 3e-5] {
+            for side in [1.0, -1.0] {
+                let r = 5.0 * scale;
+                let block =
+                    make_box([x, 0.0, 0.0], [60.0 * scale, 40.0 * scale, 25.0 * scale]).unwrap();
+                let first = rod([x + 25.0 * scale, 20.0 * scale, 0.0], r, 25.0 * scale);
+                // the rod along y: its base circle in the plane y = 0
+                let second = rod([0.0; 3], r, 40.0 * scale);
+                second
+                    .transform(&[
+                        [1.0, 0.0, 0.0, 0.0],
+                        [0.0, 0.0, -1.0, 0.0],
+                        [0.0, 1.0, 0.0, 0.0],
+                        [
+                            x + 25.0 * scale + side * (2.0 * r - gap),
+                            0.0,
+                            12.5 * scale,
+                            1.0,
+                        ],
+                    ])
+                    .unwrap();
+                let one = boolean(
+                    round_tripped(&block),
+                    round_tripped(&first),
+                    BooleanOp::Subtract,
+                )
+                .unwrap()
+                .unwrap();
+                let want = (60.0 * 40.0 * 25.0 - PI * 25.0 * 65.0) * scale * scale * scale;
+                for made in shallow_band_attempts(&one, &second, BooleanOp::Subtract) {
+                    shallow_band_judge(
+                        &format!("scale {scale}, x {x}, gap {gap}, side {side}"),
+                        made,
+                        (1, 8),
+                        want,
+                        &mut wrong,
+                    );
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// tangency-labs/solidcraft#31835: a rod of radius 5 along z joined to a tube along y, 5 outside
+/// and 4.999 inside, whose outer wall runs 2e-5 into the rod's. The rod's patch inside the
+/// crossing loop lies in the tube's wall, 0.00098 from its bore, so its class must be read nearer
+/// than a hundred intersection tolerances in: that point is in the bore, and the union would keep
+/// the patch. Both patches go. The volume is π 5² 25 + π (5² − 4.999²) 40 less what the two
+/// share, inside a box 2e-5 by 2 √(2 · 5 · 2e-5) each way: under 1.7e-8 of 1964.75, below the
+/// volume's own tolerance. One solid of seven faces: the rod's three and the tube's four, both
+/// as read at first and with the rod's patch read by a point inside the tube's wall.
+#[test]
+fn shallow_band_a_rod_a_hair_into_a_thin_tube_joins_it() {
+    all_fixes();
+    let (r, bore, gap) = (5.0, 4.999, 2e-5);
+    let post = rod([0.0; 3], r, 25.0);
+    let want = PI * (r * r * 25.0 + (r * r - bore * bore) * 40.0);
+    let mut wrong = Vec::new();
+    for side in [1.0, -1.0] {
+        // the bore's tool runs 1 past the tube at both ends
+        let tube = boolean(
+            round_tripped(&rod([0.0; 3], r, 40.0)),
+            round_tripped(&rod([0.0, 0.0, -1.0], bore, 42.0)),
+            BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        // its axis turned from z to y, across the rod's middle
+        tube.transform(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [side * (2.0 * r - gap), -20.0, 12.5, 1.0],
+        ])
+        .unwrap();
+        for (what, a, b) in [("tube to rod", &post, &tube), ("rod to tube", &tube, &post)] {
+            let attempts = shallow_band_attempts(a, b, BooleanOp::Union);
+            assert!(
+                attempts.len() > 1,
+                "{what}: the walls' patches were not read"
+            );
+            for made in attempts {
+                shallow_band_judge(
+                    &format!("{what}, side {side}"),
+                    made,
+                    (1, 7),
+                    want,
+                    &mut wrong,
+                );
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// `a` op `b` once for each way [`session::settling_contacts`] can read it, no answer taken to
+/// stand: the first as any boolean reads it, the last with crossing walls' patches read too.
+fn shallow_band_attempts(a: &Body, b: &Body, op: BooleanOp) -> Vec<Result<Option<Body>, Error>> {
+    let mut made = Vec::new();
+    session::settling_contacts(
+        || made.push(boolean(round_tripped(a), round_tripped(b), op)),
+        |()| false,
+    );
+    made
+}
+
+/// Adds what is wrong with `made` to `wrong`: a refusal, a body the check fails, other than
+/// `solids` solids and `faces` faces, or a volume off `want` by over 1e-8 of it (the volume's
+/// own tolerance).
+fn shallow_band_judge(
+    what: &str,
+    made: Result<Option<Body>, Error>,
+    (solids, faces): (usize, usize),
+    want: f64,
+    wrong: &mut Vec<String>,
+) {
+    let body = match made {
+        Ok(Some(body)) => body,
+        other => {
+            wrong.push(format!("{what}: {other:?}"));
+            return;
+        }
+    };
+    let report = body.check(CheckLevel::All).unwrap();
+    let found = (body.solid_count().unwrap(), body.counts().unwrap()[0]);
+    let measured = volume(&body);
+    if report.is_valid() && found == (solids, faces) && (measured - want).abs() <= 1e-8 * want {
+        return;
+    }
+    wrong.push(format!(
+        "{what}: {found:?} solids and faces of {measured}, want {:?} of {want}: {}",
+        (solids, faces),
+        report.text
+    ));
+}
+
 /// A pocket cut into a block's top that stops a wall `w` short of the block's side, the two
 /// boxes made as the app makes them (tangency-labs/solidcraft#27209): each a rectangle extruded
 /// up, the pocket from z = 0.17 by 0.25 - 0.17 (a rounding under 0.08), and every tolerance

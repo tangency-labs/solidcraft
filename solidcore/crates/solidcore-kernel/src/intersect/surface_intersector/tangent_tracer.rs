@@ -1262,7 +1262,7 @@ impl<'a> TangentTracer<'a> {
         match contacts.reading() {
             ContactReading::Coincident => Ok(false),
             ContactReading::Touching => Ok(true),
-            ContactReading::Measured | ContactReading::Exact => {
+            ContactReading::Measured | ContactReading::Exact | ContactReading::CrossedStrips => {
                 let touching = self.touches_in_higher_order(k, p, e1, e2, r)?;
                 contacts.note(touching);
                 Ok(touching)

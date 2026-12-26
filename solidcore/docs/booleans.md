@@ -1225,6 +1225,21 @@ What the port does today:
   band (status 1001, or a body the check fails), as it did before #24065; and the strips of
   cones, and of one cylinder inside another, are not merged, except the bands all round of a
   ball centred on a cone's or a cylinder's axis.
+  Two cylinders whose axes run at an angle and pass each other δ nearer than touching cross in
+  one small loop, and each wall's patch inside the loop takes the class of the point a hundred
+  intersection tolerances inside the other wall on the axes' common perpendicular (
+  `crossed_strip_witness`). No point of the wall lies nearer the other axis than r₂ − δ; the
+  distance to an axis is convex, so an edge lies within the farthest of its hull's points, and
+  where those are within r₂ + t the face is too, since the points of the wall that near the other
+  axis form a disc. The patch must hold its point on the common perpendicular, and the other
+  face its own. The point steps no more than half the way to the nearest other face of the other
+  operand (in a tube 0.001 thick a hundred tolerances in is the bore, and a union kept the patch);
+  where that is under the intersection tolerance the patch is classified as any other face.
+  This point is read only in a second attempt (`ContactReading::CrossedStrips`,
+  `session::settling_contacts`): the first classifies the patch as any other face and notes that
+  such walls were met, and only where its answer does not stand does the operation run again.
+  The radial sector builds some of these cuts that the point loses, and which ones turns on the
+  rounding, so no tolerance or angle separates them.
   Such a ball (#29896, `band_witness`) whose radius R is a hair δ more than its centre's
   distance from the wall crosses the wall in two circles about the axis, and the two bands
   between them took no class in the same way; up to 2.5e-5 past touching the cut and the union
