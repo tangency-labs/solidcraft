@@ -87,6 +87,128 @@ pub fn placements(s: &Session, scene: &ProductScene) -> Vec<Option<(std::sync::A
         .collect()
 }
 
+/// The picture a scene is meshed for: its camera, its size in pixels and the most triangles the
+/// whole scene may have in it.
+#[derive(Clone, Copy, Debug)]
+pub struct Picture {
+    pub camera: solidcraft_viewport::Camera,
+    pub width: u32,
+    pub height: u32,
+    pub max_triangles: usize,
+}
+
+/// `scene` with the bodies whose facets would show in `picture` meshed finer (#39249). A body's
+/// own mesh follows its curves to a thousandth of its size, so on a long body a small curved
+/// section comes out as straight pieces; the viewport draws such a body finer as it comes near, and
+/// so does this, to [`display_quality::PICTURE_PX`] where the body is nearest the camera.
+///
+/// The bodies with the largest error go first, each as fine as leaves the scene within
+/// `max_triangles`. A body keeps the mesh it has when `keep` names its index, when it is flat, a
+/// mesh, out of the picture or fine enough, or when it cannot be planned finer. `None`: they all do.
+///
+/// [`display_quality::PICTURE_PX`]: crate::doc::display_quality::PICTURE_PX
+pub fn refined_for_picture(
+    s: &Session,
+    scene: &ProductScene,
+    picture: &Picture,
+    keep: impl Fn(usize) -> bool,
+    cancel: &solidcraft_render::job::CancelToken,
+) -> Result<Option<ProductScene>> {
+    use crate::doc::display_quality::{picture_growth, picture_refinement, picture_step};
+    let world = s.world_state()?;
+    let bodies: std::collections::HashMap<&str, &ModelBody> = world.bodies.iter().map(|b| (b.name.as_str(), b)).collect();
+    let mut coarse = Vec::new();
+    for (index, drawn) in scene.meshes.iter().enumerate() {
+        let Some(&body) = bodies.get(drawn.name.as_str()) else { continue };
+        // Only a body drawn from its own mesh: not a stage panel or a screen of the same name.
+        let own = body.cached_mesh().is_some_and(|mesh| std::sync::Arc::ptr_eq(&mesh, &drawn.mesh));
+        if !own || keep(index) || body.body.is_mesh() {
+            continue;
+        }
+        let size = body.body.size();
+        let px_per_mm = picture_scale(picture, &drawn.mesh.bounds());
+        let step = picture_refinement(size, px_per_mm);
+        if step > 0 && !is_flat(body) {
+            coarse.push((size * px_per_mm, index, body, size, step));
+        }
+    }
+    coarse.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut total: usize = scene.meshes.iter().map(|m| m.mesh.triangle_count()).sum();
+    // The copies of a part share one refinement, made where the part is defined.
+    let mut made = std::collections::HashMap::new();
+    let mut refined: Option<ProductScene> = None;
+    for (_, index, body, size, wanted) in coarse {
+        let Some(own) = scene.meshes.get(index).map(|m| m.mesh.triangle_count()) else { continue };
+        let left = picture.max_triangles.saturating_sub(total.saturating_sub(own));
+        // A step whose triangles could pass the limit is not made.
+        let mut step = wanted;
+        while step > 0 && own as f64 * picture_growth(size, step) > left as f64 {
+            step -= 1;
+        }
+        let definition = std::sync::Arc::as_ptr(&body.refinement_identity()) as *const () as usize;
+        while step > 0 {
+            cancel.check().map_err(crate::render_jobs::job_error)?;
+            let (quality, k) = picture_step(step);
+            let Some(source) = made.entry((definition, step)).or_insert_with(|| body.refined_source(quality, k)) else { break };
+            let count = source.1.triangle_count();
+            if count > left {
+                step -= 1;
+                continue;
+            }
+            // No more triangles than it had: as fine already, and it keeps its shared mesh.
+            if count > own {
+                let mesh = body.refined_mesh_in_place(&source.1);
+                let scene = refined.get_or_insert_with(|| scene.clone());
+                if let Some(drawn) = scene.meshes.get_mut(index) {
+                    scene.bounds = scene.bounds.union(&mesh.bounds());
+                    drawn.mesh = mesh;
+                    total = total - own + count;
+                }
+            }
+            break;
+        }
+    }
+    Ok(refined)
+}
+
+/// Whether a body has no curve to mesh finer: straight edges and flat faces only. Its mesh does not
+/// tell: a shallow arc on the outline of a flat sheet is one chord there.
+fn is_flat(body: &ModelBody) -> bool {
+    let body = &body.body;
+    if !(0..body.face_count()).all(|face| body.planar_face(face).is_some()) {
+        return false;
+    }
+    let query = solidcraft_kernel::query::Query::of(body);
+    (0..body.edge_count()).all(|edge| query.edge_is_line(edge))
+}
+
+/// The pixels a millimetre takes in `picture` where the box `b` comes nearest its camera; 0 when no
+/// part of the box is in the picture.
+fn picture_scale(picture: &Picture, b: &Aabb3) -> f64 {
+    let (w, h) = (f64::from(picture.width), f64::from(picture.height));
+    let corners = [b.min.x, b.max.x]
+        .into_iter()
+        .flat_map(|x| [b.min.y, b.max.y].map(|y| (x, y)))
+        .flat_map(|(x, y)| [b.min.z, b.max.z].map(|z| cad_values::Vec3::new(x, y, z)));
+    let (mut left, mut right, mut top, mut bottom) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+    let (mut ahead, mut behind, mut scale) = (false, false, 0.0_f64);
+    for corner in corners {
+        match picture.camera.to_screen(corner, w, h, 1.0) {
+            Some((px, py, _)) => {
+                ahead = true;
+                (left, right) = (left.min(px), right.max(px));
+                (top, bottom) = (top.min(py), bottom.max(py));
+            }
+            None => behind = true,
+        }
+        scale = scale.max(h / (2.0 * picture.camera.half_height_at(corner)));
+    }
+    // A box with corners behind the eye reaches past the camera, and its place in the picture is
+    // not bounded by the corners in front of it.
+    let shown = ahead && (behind || (left < w && right > 0.0 && top < h && bottom > 0.0));
+    if shown { scale } else { 0.0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,6 +249,85 @@ mod tests {
         let mut other = scene.clone();
         other.meshes[0].mesh = Arc::new((*other.meshes[0].mesh).clone());
         assert!(placements(&s, &other)[0].is_none(), "another mesh under the same name");
+    }
+
+    /// A picture of a box and two copies of a ball: the balls are meshed finer from one refinement,
+    /// the box keeps its very mesh, and the triangle limit, a body to keep and a camera turned away
+    /// each leave the scene as it is.
+    #[test]
+    fn a_picture_refines_the_curved_bodies_it_shows_within_the_triangle_limit() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"corner":[-40,0,0],"body_name":"Block"})).unwrap();
+        s.execute("solid.sphere", &json!({"radius":10,"body_name":"Ball"})).unwrap();
+        s.execute("solid.pattern.rectangular", &json!({"bodies":["Ball"],"dir1":[1,0,0],"count1":2,"spacing1":30})).unwrap();
+        let scene = extract(&s).unwrap();
+        assert_eq!(scene.meshes.len(), 3);
+        // 10000 px over 80 mm, 125 px/mm: a ball's chord, a thousandth of its box's 35 mm diagonal, is
+        // 4.3 px.
+        let camera = Camera { distance: 100.0, fov: 0.0, ..Default::default() };
+        let picture = Picture { camera, width: 10_000, height: 10_000, max_triangles: 1_000_000 };
+        let cancel = solidcraft_render::job::CancelToken::default();
+        let refine = |picture: &Picture, keep: &dyn Fn(usize) -> bool| refined_for_picture(&s, &scene, picture, keep, &cancel).unwrap();
+        let triangles = |scene: &ProductScene| scene.meshes.iter().map(|m| m.mesh.triangle_count()).sum::<usize>();
+        let finer = refine(&picture, &|_| false).expect("the balls are meshed finer");
+        for (before, after) in scene.meshes.iter().zip(&finer.meshes) {
+            assert_eq!(before.name, after.name);
+            if before.name == "Block" {
+                assert!(Arc::ptr_eq(&before.mesh, &after.mesh), "a flat body keeps its mesh");
+            } else {
+                assert!(after.mesh.triangle_count() > before.mesh.triangle_count(), "{}", before.name);
+                assert!(after.mesh.positions.len() == after.mesh.normals.len() && after.mesh.tri_face.len() == after.mesh.triangle_count());
+            }
+        }
+        let limit = triangles(&finer) - 1;
+        let bounded = refine(&Picture { max_triangles: limit, ..picture }, &|_| false);
+        assert!(bounded.is_none_or(|scene| triangles(&scene) <= limit), "never past the limit");
+        assert!(refine(&Picture { max_triangles: triangles(&scene), ..picture }, &|_| false).is_none(), "no triangle to spare");
+        assert!(refine(&picture, &|_| true).is_none(), "every body is to be kept");
+        let away = Camera { target: Vec3::new(0.0, 0.0, 1000.0), ..camera };
+        assert!(refine(&Picture { camera: away, ..picture }, &|_| false).is_none(), "nothing is in the picture");
+    }
+
+    /// A ball that needs step 5 has 20 times its triangles there at most, as its chord is a
+    /// twentieth: a limit of 24 times leaves room for it. Counted as double a step, 32 times, it was
+    /// left at step 4.
+    #[test]
+    fn a_picture_takes_the_step_whose_triangles_fit_the_limit() {
+        let mut s = Session::default();
+        s.execute("solid.sphere", &json!({"radius":10,"body_name":"Ball"})).unwrap();
+        let scene = extract(&s).unwrap();
+        let triangles = |scene: &ProductScene| scene.meshes.iter().map(|m| m.mesh.triangle_count()).sum::<usize>();
+        // 20000 px over 80 mm, 250 px/mm: the ball's chord, a thousandth of its box's 34.6 mm
+        // diagonal, is 8.7 px, 0.54 px at step 4 and 0.43 px at step 5.
+        let camera = Camera { distance: 100.0, fov: 0.0, ..Default::default() };
+        let picture = Picture { camera, width: 20_000, height: 20_000, max_triangles: 10_000_000 };
+        let cancel = solidcraft_render::job::CancelToken::default();
+        let refine = |picture: &Picture| refined_for_picture(&s, &scene, picture, |_| false, &cancel).unwrap().expect("the ball is meshed finer");
+        let wanted = triangles(&refine(&picture));
+        let limit = 24 * triangles(&scene);
+        assert!(wanted <= limit, "{wanted} triangles wanted, {limit} allowed");
+        assert_eq!(triangles(&refine(&Picture { max_triangles: limit, ..picture })), wanted);
+    }
+
+    /// A flat sheet whose top edge is an arc 0.3 mm high over 600 mm: within its mesh's 0.6 mm chord
+    /// the arc is one straight piece, and 3 px off at 10 px/mm.
+    #[test]
+    fn a_picture_refines_a_flat_sheets_shallow_curved_edge() {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane":"XY","name":"Outline"})).unwrap();
+        s.execute("sketch.line", &json!({"points":[[300,0],[300,-20],[-300,-20],[-300,0]]})).unwrap();
+        s.execute("sketch.arc.three_point", &json!({"start":[-300,0],"end":[300,0],"through":[0,0.3]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("surface.patch", &json!({"sketch":"Outline","body_name":"Sheet"})).unwrap();
+        let scene = extract(&s).unwrap();
+        assert_eq!(scene.meshes.len(), 1);
+        let longest = |scene: &ProductScene| scene.meshes[0].mesh.edges.iter().map(Vec::len).max().unwrap();
+        assert_eq!(longest(&scene), 2, "every edge is one straight piece");
+        let camera = Camera { pitch: std::f64::consts::FRAC_PI_2, distance: 125.0, fov: 0.0, ..Default::default() };
+        let picture = Picture { camera, width: 7_000, height: 1_000, max_triangles: 1_000_000 };
+        let cancel = solidcraft_render::job::CancelToken::default();
+        let finer = refined_for_picture(&s, &scene, &picture, |_| false, &cancel).unwrap().expect("the sheet is meshed finer");
+        assert!(longest(&finer) > 2, "the arc is drawn as one");
     }
 
     #[test]

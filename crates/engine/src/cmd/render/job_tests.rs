@@ -1284,6 +1284,80 @@ fn captured_hdr_input_lights_geometry_after_source_removal_and_preserves_history
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A ray tracing request that leaves its options out has the same work budget as one with the
+/// default options: a finer ball that would pass it is left as captured in both (#39249). Kept, its
+/// work could run out in the middle of a picture that was finished before.
+#[cfg(all(feature = "raytrace-cpu", not(target_arch = "wasm32")))]
+#[test]
+fn a_finer_scene_keeps_to_the_default_work_budget_without_raytrace_options() {
+    let mut s = Session::default();
+    s.set_render_job_host(Some(CpuHost::for_platform().unwrap())).unwrap(); // ray tracing needs its workers
+    s.execute("solid.sphere", &json!({"radius":10})).unwrap();
+    let scene = crate::product_scene::extract(&s).unwrap();
+    let captured = scene.meshes.iter().map(|m| m.mesh.triangle_count() as u64).sum::<u64>();
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let source = std::env::temp_dir().join(format!("solidcraft-work-{}-{nonce}.hdr", std::process::id()));
+    let mut bytes = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\nPRIMARIES=0.64 0.33 0.30 0.60 0.15 0.06 0.3127 0.3290\n\n-Y 2 +X 4\n".to_vec();
+    for _ in 0..8 {
+        bytes.extend_from_slice(&[128, 64, 32, 129]);
+    }
+    std::fs::write(&source, bytes).unwrap();
+    let camera = solidcraft_viewport::Camera { distance: 12.0, fov: 0.0, ..Default::default() };
+    let mut triangles = |width: u32, height: u32, options: Option<Value>| {
+        let mut params = json!({
+            "integrator":"raytrace",
+            "settings":{"width":width,"height":height,"camera":camera},
+            "environment":{"path":source.to_str().unwrap(),"samples":64},
+        });
+        if let Some(options) = options {
+            params["raytrace"] = options;
+        }
+        s.execute("render.preflight", &params).unwrap()["admission"]["triangles"].as_u64().unwrap()
+    };
+    // About 700 work units a pixel for the captured ball and 830 to 900 for a finer one, of 1e9.
+    assert!(triangles(650, 500, None) > captured, "within the budget the ball is meshed finer");
+    assert_eq!(triangles(1300, 1000, Some(json!({}))), captured, "with the default options");
+    assert_eq!(triangles(1300, 1000, None), captured, "without options");
+    std::fs::remove_file(source).unwrap();
+}
+
+/// The end of a bar with a waved section, drawn from above at 62.5 px/mm (#39249). Its length does
+/// not change the section, so a 60 mm and a 600 mm bar have one outline there, each drawn within
+/// half a pixel. Meshed to a thousandth of its length, the long bar's wave was a V up to 13 px off.
+#[test]
+fn a_long_bars_small_waved_section_renders_as_smooth_as_a_short_ones() {
+    let outline = |length: f64| -> Vec<u32> {
+        let (mut s, host) = session();
+        for (id, params) in [
+            ("sketch.create", json!({"plane":"XY"})),
+            ("sketch.spline.fit_point", json!({"points":[[-6,0],[-3,3],[0,1.8],[3,3],[6,0]]})),
+            ("sketch.spline.fit_point", json!({"points":[[-6,0],[0,-2],[6,0]]})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"distance":length})),
+        ] {
+            s.execute(id, &params).unwrap();
+        }
+        let camera = solidcraft_viewport::Camera {
+            target: cad_values::Vec3::new(0.0, 2.4, length),
+            yaw: 0.0,
+            pitch: std::f64::consts::FRAC_PI_2,
+            distance: 6.0,
+            fov: 0.0,
+            ..Default::default()
+        };
+        let params = json!({"settings":{"width":400,"height":300,"camera":camera},"transparent_background":true});
+        let job: JobId = serde_json::from_value(s.execute("render.start", &params).unwrap()["job"].clone()).unwrap();
+        finish(&host);
+        let frame = s.render_job_handle(job).unwrap().frame().unwrap().unwrap();
+        let picture = image::load_from_memory(frame.png()).unwrap().into_rgba8();
+        (0..400).map(|x| (0..300).find(|&y| picture.get_pixel(x, y).0[3] > 127).unwrap_or(300)).collect()
+    };
+    let (short, long) = (outline(60.0), outline(600.0));
+    assert!(short.iter().all(|&y| (1..300).contains(&y)), "the wave crosses the whole picture");
+    let off = short.iter().zip(&long).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+    assert!(off <= 3, "the long bar's outline is {off} px off");
+}
+
 // Spatial-AA transport regressions: WRITTEN NOT RUN in this source epoch.
 #[cfg(all(feature = "raytrace-cpu", not(target_arch = "wasm32")))]
 #[test]
@@ -3561,6 +3635,57 @@ mod native_camera_queue_preparation {
         assert!(second_handle.frame().unwrap().is_some());
         assert!(!frame.png().is_empty(), "the earlier image remains valid across the next epoch");
         assert!(!neighbour_frame.png().is_empty());
+    }
+
+    /// A shot queue with room for its first shot as captured and the queue's plan, but not for that
+    /// shot meshed finer and the plan, starts with the captured shot (#39249).
+    #[test]
+    fn native_batch_first_shot_leaves_its_plan_the_room_a_finer_mesh_would_take() {
+        const COOPERATIVE_POOL: u64 = 512 * 1024 * 1024;
+        let (mut s, host) = super::session();
+        s.execute("solid.sphere", &json!({"radius":10})).unwrap();
+        // 62.5 px/mm: the ball's chord, a thousandth of its box's 34.6 mm diagonal, is 2.2 px.
+        let camera = solidcraft_viewport::Camera { distance: 12.0, fov: 0.0, ..Default::default() };
+        for name in ["Shot00", "Shot01"] {
+            let set = json!({"width":400,"height":600,"camera":camera,"job":{"method":"raster"}});
+            s.execute("render.settings.set", &json!({"name":name,"set":set})).unwrap();
+        }
+        s.execute("render.scene", &json!({})).unwrap();
+        // What the finer shot and the plan take together, with the whole pool free.
+        let (prepared, worker) = initial(&mut s, json!({}));
+        let finer = host.admitted_bytes();
+        batch::cancel(&mut s).unwrap();
+        worker.retire(prepared);
+        assert_eq!(host.admitted_bytes(), 0);
+
+        // Leave one byte less than that.
+        let request = solidcraft_render::job::ImageRequest {
+            width: 1,
+            height: 1,
+            integrator: solidcraft_render::job::Integrator::Raster,
+            camera: Default::default(),
+            raytrace: None,
+            studio_weights: None,
+            environment: None,
+            textures: None,
+            background: [255; 3],
+            transparent_background: false,
+        };
+        let empty = solidcraft_render::ProductScene { meshes: Vec::new(), bounds: solidcraft_geom::Aabb3::EMPTY };
+        let other = host.prepare_submission_with_metadata(empty, request, Default::default(), None, CancelToken::default(), None).unwrap();
+        let taken = COOPERATIVE_POOL - host.admitted_bytes() - (finer - 1);
+        let _leases = [taken / 2, taken - taken / 2].map(|bytes| other.reserve_retained_metadata(bytes).unwrap());
+        let held = host.admitted_bytes();
+        assert_eq!(held, COOPERATIVE_POOL - (finer - 1));
+
+        let (mut prepared, worker) = initial(&mut s, json!({}));
+        assert_eq!(batch::finish_retained(&mut s, &mut prepared).unwrap(), json!({"queued":2}));
+        assert!(host.admitted_bytes() - held < finer, "the shot is the captured one");
+        let plan = batch::take_plan(&mut prepared).unwrap().unwrap();
+        worker.retire(prepared);
+        batch::cancel(&mut s).unwrap();
+        retire_plan(plan);
+        complete(&host);
     }
 
     #[test]

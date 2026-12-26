@@ -129,6 +129,43 @@ pub fn refinement_for(err_px: f64, current: u8, max: u8) -> u8 {
     }
 }
 
+/// Largest error (pixels) a rendered picture aims to draw a curve with: under a pixel, so a facet's
+/// sag does not show, and finer than the viewport settles for ([`REFINE_PX`]).
+pub const PICTURE_PX: f64 = 0.5;
+
+/// Finest step of [`picture_step`].
+pub const MAX_PICTURE_STEP: u8 = 2 * MAX_REFINE;
+
+/// The level and refinement a body is meshed at in a rendered picture, `step` steps finer than its
+/// reference mesh (step 0, [`DisplayQuality::Normal`]). The first steps are Normal's refinements,
+/// the rest Ultra's, so the last is the finest the viewport ever draws, whatever display quality is
+/// chosen there: a picture does not depend on that preference.
+pub fn picture_step(step: u8) -> (DisplayQuality, u8) {
+    let step = step.min(MAX_PICTURE_STEP);
+    if step <= MAX_REFINE { (DisplayQuality::Normal, step) } else { (DisplayQuality::Ultra, step - MAX_REFINE) }
+}
+
+/// The first [`picture_step`] that draws a body of `size` within [`PICTURE_PX`] where a millimetre
+/// takes `px_per_mm` pixels, or the finest one. 0 for a body out of the picture (`px_per_mm` 0).
+pub fn picture_refinement(size: f64, px_per_mm: f64) -> u8 {
+    if !(px_per_mm.is_finite() && px_per_mm > 0.0) {
+        return 0;
+    }
+    let within = |step: &u8| {
+        let (q, k) = picture_step(*step);
+        q.refined_chord(size, k) * px_per_mm <= PICTURE_PX
+    };
+    (0..=MAX_PICTURE_STEP).find(within).unwrap_or(MAX_PICTURE_STEP)
+}
+
+/// Most times the triangles of its reference mesh a body of `size` has at `step` of
+/// [`picture_step`]: on a surface curved both ways they grow as the chord tolerance shrinks, and
+/// slower on one curved one way.
+pub fn picture_growth(size: f64, step: u8) -> f64 {
+    let (q, k) = picture_step(step);
+    DisplayQuality::Normal.refined_chord(size, 0) / q.refined_chord(size, k)
+}
+
 static CURRENT: AtomicU8 = AtomicU8::new(1);
 
 /// The level the viewport draws at (process-wide; set from the preferences).
@@ -159,6 +196,34 @@ mod tests {
         for q in DisplayQuality::ALL {
             assert_eq!(DisplayQuality::parse(q.id()), Some(q));
             assert_eq!(DisplayQuality::ALL[q.index()], q);
+        }
+    }
+
+    /// A long body's chord is a share of its length, so a picture close to it needs finer steps
+    /// (#39249). Worked by hand for 600 mm: 0.6 mm chord, halved per step to 0.0375 mm, then Ultra's
+    /// 0.06 mm halved to 0.03, 0.015, 0.0075 and 0.00375 mm.
+    #[test]
+    fn a_picture_takes_the_first_step_within_half_a_pixel() {
+        assert_eq!(picture_refinement(600.0, 0.5), 0, "0.3 px as it is");
+        assert_eq!(picture_refinement(600.0, 1.0), 1, "0.6 px, then 0.3 px");
+        assert_eq!(picture_refinement(600.0, 15.0), 5, "0.56 px at step 4, 0.45 px at step 5");
+        assert_eq!(picture_refinement(600.0, 1e6), MAX_PICTURE_STEP, "never past the finest");
+        assert_eq!(picture_refinement(60.0, 1.0), 0, "a tenth of the length, a tenth of the chord");
+        for none in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(picture_refinement(600.0, none), 0);
+        }
+        let tolerance = |step| {
+            let (q, k) = picture_step(step);
+            (q.refined_chord(600.0, k), q.refined_angle(k))
+        };
+        for step in 0..MAX_PICTURE_STEP {
+            let (now, next) = (tolerance(step), tolerance(step + 1));
+            assert!(next.0 < now.0 && next.1 < now.1, "step {step}: {now:?} then {next:?}");
+        }
+        assert_eq!(picture_step(MAX_PICTURE_STEP), (DisplayQuality::Ultra, MAX_REFINE), "the finest the viewport draws");
+        // The step from Normal's finest to Ultra's first is a fifth of a chord, not half of one.
+        for (step, times) in (0..=MAX_PICTURE_STEP).zip([1.0, 2.0, 4.0, 8.0, 16.0, 20.0, 40.0, 80.0, 160.0]) {
+            assert!((picture_growth(600.0, step) - times).abs() < 1e-9 * times, "step {step}");
         }
     }
 

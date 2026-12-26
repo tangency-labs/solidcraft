@@ -1346,6 +1346,12 @@ impl ModelBody {
         }
     }
 
+    /// The mesh [`ModelBody::refined_in_place`] gives, for a caller that draws no plan: `mesh` is
+    /// that of a [`ModelBody::refined_source`].
+    pub fn refined_mesh_in_place(&self, mesh: &Arc<Mesh>) -> Arc<Mesh> {
+        self.mesh_placement.as_deref().map_or_else(|| mesh.clone(), |placed| Arc::new(placed.moved(mesh)))
+    }
+
     /// What this body's refined display plans are made of and kept by
     /// ([`ModelBody::refined_source`]): for a rigidly placed copy its definition's display cells
     /// (the same for every placement, [`ModelBody::placed_definition`]), else its own
