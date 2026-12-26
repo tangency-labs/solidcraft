@@ -25,7 +25,7 @@ use solidcraft_geom::{PlaneGeom, Vec2Geom};
 use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
 use solidcraft_sketch::{ConstraintKind, CurveKind, DimFrame, Link, LinkKind, LinkSource, Sketch};
 
-use super::annotation::{PlaneNow, link_path, plane_now};
+use super::annotation::{PlaneNow, curve_reference, is_section, link_path, plane_now};
 use super::annotation_check::{from_a_centre, not_a_size, other_component};
 use crate::Session;
 use crate::schema::annotation::{CheckKind, ShapeWord};
@@ -547,11 +547,12 @@ pub(super) fn shown_on<'a>(s: &'a Session, plane: &AnnotationPlane) -> Option<(C
 }
 
 /// The axis, in the design's frame, of the round edge of the model that curve `c` of `plane`'s sketch
-/// shows. `None` where the model gives none: a sphere's outline is a circle and no edge.
+/// shows, or of the wall it is a section of. `None` where the model gives none: a sphere's outline is a
+/// circle and no edge.
 fn round_axis(s: &Session, shown: &Document, plane: &AnnotationPlane, sketch: &Sketch, frame: &Plane, c: usize) -> Option<Vec3> {
     let curve = sketch.curves.get(c)?;
     let link = sketch.link(curve.link.as_deref()?)?;
-    let (LinkSource::Edge { body, .. } | LinkSource::Face { body, .. }) = &link.source else { return None };
+    let body = round_body(link)?;
     // The outline of a flat face is its edges, and a cylinder's or a cone's has only straight sides
     // besides: what is round there is an edge, though the link can have no name for it.
     let an_edge = || match model_face(s, link, body) {
@@ -574,8 +575,9 @@ fn round_axis(s: &Session, shown: &Document, plane: &AnnotationPlane, sketch: &S
     if let Some((_, axis)) = of_edge {
         return Some(axis);
     }
-    // Without a name for the edge, what is round in the outline of a cylinder or a cone is about its axis.
-    match s.doc.reference_shape(&s.model, Reference::Face(&model_face(s, link, body)?))? {
+    // Without a name for the edge, what is round in the outline of a cylinder or a cone is about its
+    // axis, and so is a circle that a section cuts it in. A torus is also cut in circles beside its axis.
+    match s.doc.reference_shape(&s.model, Reference::Face(&curve_face(s, sketch, link, body, c)?))? {
         (_, ReferenceShape::CylinderFace(axis) | ReferenceShape::ConeFace(axis)) if circle => Some(axis),
         _ => None,
     }
@@ -596,12 +598,21 @@ impl Round {
     }
 }
 
+/// The body whose faces and edges `link` has names for: one of them, or a section through it.
+fn round_body(link: &Link) -> Option<&str> {
+    match &link.source {
+        LinkSource::Edge { body, .. } | LinkSource::Face { body, .. } => Some(body),
+        LinkSource::Body { body } if is_section(link) => Some(body),
+        _ => None,
+    }
+}
+
 /// The edge of the model that curve `c` of `sketch` shows, or the face it is in the outline of where the
-/// link has no name for the edge.
+/// link has no name for the edge, or the one it lies on in a section.
 fn round_curve(s: &Session, sketch: &Sketch, c: usize) -> Option<Round> {
     let link = sketch.link(sketch.curves.get(c)?.link.as_deref()?)?;
-    let (LinkSource::Edge { body, .. } | LinkSource::Face { body, .. }) = &link.source else { return None };
-    model_edge(s, sketch, link, body, c).map(Round::Edge).or_else(|| model_face(s, link, body).map(Round::Face))
+    let body = round_body(link)?;
+    model_edge(s, sketch, link, body, c).map(Round::Edge).or_else(|| curve_face(s, sketch, link, body, c).map(Round::Face))
 }
 
 /// The round face or edge that point `p` of `plane`'s sketch is projected from, with its axis in the
@@ -619,7 +630,7 @@ fn about_centre_line(
 ) -> Option<(Round, Vec3)> {
     let (a, b) = super::sketch::line_pts(sketch, l)?;
     let link = sketch.link(sketch.points.get(p)?.link.as_deref()?)?;
-    let (LinkSource::Edge { body, .. } | LinkSource::Face { body, .. }) = &link.source else { return None };
+    let body = round_body(link)?;
     let own = solidcraft_doc::mat_inverse(&placed(s, link, body)?)?;
     let seen = into_plane(s, shown, plane, link, body)?;
     let reach = on_body_tolerance(s.model.state().body(body)?.body.size());
@@ -631,9 +642,12 @@ fn about_centre_line(
         shadow.is_some_and(|way| directions_parallel(way.into(), along, PARALLEL_ANGLE))
             && foot(at, [a, b]).is_some_and(|foot| foot.dist(at) <= reach)
     };
-    let of_edge = |curve: usize| model_edge(s, sketch, link, body, curve).map(Round::Edge);
+    // Where a section's cylinder ends at a cone about the same axis, the diameter is the cylinder's: the
+    // line that runs along the axis comes first.
+    let beside = |curve: &usize| super::sketch::line_pts(sketch, *curve).is_some_and(|(from, to)| parallel([from, to], [a, b]));
+    let (walls, others): (Vec<usize>, Vec<usize>) = ending_at(sketch, link, p).partition(beside);
     let of_face = model_face(s, link, body).map(Round::Face);
-    of_face.into_iter().chain(ending_at(sketch, link, p).filter_map(of_edge)).find_map(|round| {
+    of_face.into_iter().chain(walls.into_iter().chain(others).filter_map(|curve| round_curve(s, sketch, curve))).find_map(|round| {
         let (at, axis) = s.doc.exact_axis(&s.model, round.reference())?;
         drawn(at, axis).then_some((round, axis))
     })
@@ -883,6 +897,17 @@ fn model_face(s: &Session, link: &Link, body: &str) -> Option<ModelFace> {
     let (LinkSource::Face { .. }, Some(name)) = (&link.source, &link.face_name) else { return None };
     let origin_feature = s.model.state().body(body)?.feature;
     Some(ModelFace { body: body.to_owned(), origin_feature, name: name.clone(), path: link_path(link).to_vec() })
+}
+
+/// The face of `body` that curve `curve` of `link` comes from, by the name the link has for it: the one
+/// the link projects, or the one the curve lies on in the section of a whole body.
+fn curve_face(s: &Session, sketch: &Sketch, link: &Link, body: &str, curve: usize) -> Option<ModelFace> {
+    if !is_section(link) {
+        return model_face(s, link, body);
+    }
+    let on = curve_reference(sketch, link, curve)?;
+    let origin_feature = s.model.state().body(body)?.feature;
+    Some(ModelFace { body: on.body, origin_feature, name: on.name, path: on.path })
 }
 
 /// The exact points of the edge of `body` that curve `curve` of `link` was projected from. `None`
