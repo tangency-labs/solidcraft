@@ -280,6 +280,25 @@ fn a_fitted_plane_faces_by_the_order_of_the_points() {
     }
 }
 
+/// A second point straight above the first is on the plane's normal: the direction comes from the
+/// next one.
+#[test]
+fn a_fitted_plane_takes_no_direction_from_a_point_above_the_first() {
+    let points = [
+        ORIGIN,
+        v(0.0, 0.0, 2.0),
+        v(4.0, 0.0, 1.0),
+        v(-4.0, 0.0, 1.0),
+        v(0.0, 4.0, 1.0),
+        v(0.0, -4.0, 1.0),
+    ];
+    let fit = plane_nearest_points(&points, &tol()).expect("a flat cross");
+    assert_close(fit.plane.origin, Z, 1e-12);
+    assert_close(fit.plane.normal, Z, 1e-12);
+    assert_close(fit.plane.x, X, 1e-12);
+    assert!((fit.largest - 1.0).abs() < 1e-12);
+}
+
 /// Points turned and moved together take the whole frame with them, whichever way it then faces.
 #[test]
 fn a_fitted_plane_turns_with_its_points() {

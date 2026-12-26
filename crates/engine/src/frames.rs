@@ -2311,9 +2311,15 @@ fn map_local_with_input(
         kind.transform_geometry(&mat_inverse(&s.active_component_frame())?);
         let solidcraft_doc::FeatureKind::ConstructionPlane { plane } = &kind else { return None };
         let mut out = params.clone();
-        // The one parameter that is a list.
+        // The one parameter that is a list. A scan point given back as saved is in the feature's
+        // frame already, unlike one picked now.
         if let solidcraft_doc::PlaneRef::BestFit { points } = plane {
-            out["points"] = serde_json::to_value(points).ok()?;
+            let given = params.get("points").and_then(Value::as_array)?;
+            let mapped = points.iter().zip(given).map(|(point, given)| {
+                let saved = given.get("type").is_some_and(|t| t == "cloud_point");
+                if saved { Some(given.clone()) } else { serde_json::to_value(point).ok() }
+            });
+            out["points"] = Value::Array(mapped.collect::<Option<_>>()?);
             return Some(out);
         }
         for (key, reference) in crate::cmd::picked_plane_refs(plane)?.1 {

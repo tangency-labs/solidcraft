@@ -19,11 +19,11 @@ pub(crate) fn places(doc: &Document, component: u64, refs: &[&GeoRef]) -> Vec<Op
     let mut out = vec![None; refs.len()];
     let Some(inverse) = crate::mat_inverse(&doc.component_transform(component)) else { return out };
     for cloud in &doc.point_clouds {
-        let (slots, at): (Vec<usize>, Vec<Vec3>) = refs
+        let (slots, at): (Vec<usize>, Vec<(Vec3, f64)>) = refs
             .iter()
             .enumerate()
             .filter_map(|(i, g)| match g {
-                GeoRef::CloudPoint { cloud: id, at, .. } if *id == cloud.id => Some((i, *at)),
+                GeoRef::CloudPoint { cloud: id, at, within, .. } if *id == cloud.id => Some((i, (*at, *within))),
                 _ => None,
             })
             .unzip();
@@ -120,9 +120,9 @@ impl Document {
         Ok(Some(Fit { points: points.len(), rms, largest }))
     }
 
-    /// Save where the scan points of every plane built on `cloud` are now, once the cloud was
-    /// moved: the plane stays there if the cloud loses them or is deleted. A plane that already
-    /// lost one stays where it was, whatever its cloud does.
+    /// Save where the scan points of every plane built on `cloud` are now: the plane stays there if
+    /// the cloud loses them or is deleted. For before a cloud changes, as the component of a plane
+    /// may have moved, and after. A plane that lost one stays where it was, whatever its cloud does.
     pub fn settle_scan_points(&mut self, cloud: ObjectId) {
         let mut features = std::mem::take(&mut self.features);
         for f in &mut features {
@@ -137,6 +137,21 @@ impl Document {
             });
         }
         self.features = features;
+    }
+
+    /// Fix the scan points of `kind`, a copy of a feature of `component` that is to stand
+    /// elsewhere, where they are now: it no longer follows their cloud.
+    pub fn fix_scan_points(&self, component: u64, kind: &mut crate::FeatureKind) {
+        kind.walk_geometry_mut(&mut |g| {
+            if let Geo::Plane(plane) = g {
+                self.settle_plane(component, plane);
+                for g in plane.refs_mut() {
+                    if let GeoRef::CloudPoint { seen, .. } = g {
+                        *g = GeoRef::Point { p: *seen };
+                    }
+                }
+            }
+        });
     }
 
     fn settle_plane(&self, component: u64, plane: &mut PlaneRef) {

@@ -232,8 +232,9 @@ squares), to sketch on a scanned face. It is a command only for now, without a b
   {"cloud": "Scan", "point": [40, 30, 5]}, {"cloud": "Scan", "point": [0, 30, 5]}]}}
 ```
 
-- Each scan point is the shown point of the cloud nearest the place given. Vertices, construction
-  points, sketch points and fixed points do as well. Up to 1000 points.
+- Each scan point is the shown point of the cloud nearest the place given. Up to 1000 points.
+- Fixed points can go with them. A plane on vertices, construction points or sketch points takes no
+  scan points: it follows the model, and one on a scan follows the scan.
 - The reply says how well the plane fits: `points`, how many; `rms`, the root mean square of their
   distances from it; and `largest`, the largest of them (mm).
 - Three points give the plane `construct.plane.three_points` makes: it starts at the first, its X
@@ -245,8 +246,8 @@ squares), to sketch on a scanned face. It is a command only for now, without a b
   their order and whichever others came or went.
 - When the cloud no longer has one of the points (another scan, a point thinned out, the cloud
   deleted), the plane stays where it was, with a warning to pick its points again.
-- A plane copied with its component or into another design keeps its points where they are; the
-  copy does not follow the cloud.
+- A plane copied with its component, into another design or pasted somewhere else keeps its points
+  where they are; the copy does not follow the cloud.
 
 ## Commands
 

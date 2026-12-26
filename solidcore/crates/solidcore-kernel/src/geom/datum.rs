@@ -541,9 +541,16 @@ pub fn plane_nearest_points(points: &[Point3], tol: &Tolerances) -> Result<Fitte
     ) {
         return Err(SolidError::datum(OP, DatumFailure::CollinearPoints));
     }
-    // The first of `of` at least `WELL_AWAY` as long as the longest.
+    let n = fit.normal;
+    // The first of `of` at least `WELL_AWAY` as long as the longest, of the points laid into the
+    // plane: one straight above the first says nothing of the direction.
     let well_away = |of: &dyn Fn(Vec3) -> Vec3| {
-        let sizes = || points.iter().map(|p| of(*p - *first));
+        let sizes = || {
+            points.iter().map(|p| {
+                let v = *p - *first;
+                of(v - n * n.dot(v))
+            })
+        };
         let longest = sizes().fold(0.0_f64, |m, v| m.max(v.length()));
         sizes()
             .find(|v| v.length() >= WELL_AWAY * longest)
@@ -551,7 +558,6 @@ pub fn plane_nearest_points(points: &[Point3], tol: &Tolerances) -> Result<Fitte
     };
     let along = well_away(&|v| v)?;
     let side = well_away(&|v| along.cross(v))?;
-    let n = fit.normal;
     let normal = unit_or_no_direction(if n.dot(side) < 0.0 { n * -1.0 } else { n }, OP)?;
     let x = unit_or_no_direction(along - normal * normal.dot(along), OP)?;
     let (mut sum, mut count, mut largest) = (0.0_f64, 0.0_f64, 0.0_f64);

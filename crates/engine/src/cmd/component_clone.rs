@@ -1473,6 +1473,8 @@ fn build_to(
             Some(body) => picked.on(body),
             None => picked.edges_on(&edge_bodies),
         };
+        // The scan is not copied: the copy's planes stay where theirs are now.
+        origin.doc.fix_scan_points(old.component, &mut f.kind);
         f.remap_clone_with_frozen(&features, &names, &bodies, &parameters, Some(&placements), &frozen_body_imports, picked)
             .map_err(|e| bad(CMD, format!("{}: {e}", old.name)))?;
         // The copy's kept material takes the names the copied features after it use (#29393).

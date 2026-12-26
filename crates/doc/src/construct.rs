@@ -34,6 +34,9 @@ pub enum GeoRef {
         cloud: crate::ids::ObjectId,
         /// Where the point is in the file: its own units and up axis.
         at: Vec3,
+        /// How far off `at` can be, in the same units, by the precision the cloud had the point in.
+        #[serde(default)]
+        within: f64,
         /// Where it was last found, in the feature's frame: it stays there once the cloud has no
         /// such point.
         seen: Vec3,

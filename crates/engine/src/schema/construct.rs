@@ -238,8 +238,8 @@ pub struct PlaneThreePointsParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PlaneBestFitParams {
-    /// The points: points of point clouds, vertices, construction points, sketch points or fixed
-    /// points, not all on one line. A plane on scan points moves with their cloud; once the cloud
+    /// The points, not all on one line: points of point clouds and fixed points, or vertices,
+    /// construction points, sketch points and fixed points. A plane on scan points moves with their cloud; once the cloud
     /// has lost one of them, it stays where it was and says so.
     #[schemars(length(min = 3, max = 1000))]
     pub points: Vec<FitPointParam>,
@@ -247,17 +247,20 @@ pub struct PlaneBestFitParams {
     pub common: PlaneCommon,
 }
 
-/// The new plane, and how well it fits.
+/// The new plane, and how well it fits: left out of a plane that failed and was kept.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct PlaneBestFitResult {
     #[serde(flatten)]
     pub feature: FeatureResult,
     /// How many points the plane was fitted to.
-    pub points: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub points: Option<usize>,
     /// The root mean square of the points' distances from the plane, in mm.
-    pub rms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rms: Option<f64>,
     /// The largest of those distances, in mm.
-    pub largest: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub largest: Option<f64>,
 }
 
 /// Add a construction plane that touches a face at a point.

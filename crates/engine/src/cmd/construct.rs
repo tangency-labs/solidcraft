@@ -737,17 +737,28 @@ fn fit_points(s: &Session, cmd: &str, p: &Value, st: &solidcraft_doc::ModelState
         let at: Vec<Vec3> = picks.iter().map(|(_, at)| *at).collect();
         for ((slot, _), found) in picks.iter().zip(cloud.nearest_shown(&at)) {
             let place = found.and_then(|i| Some((cloud.file_place(i)?, cloud.world_point(i)?)));
-            let (at, seen) = place.ok_or_else(|| bad(cmd, format!("point cloud `{}` shows no points", cloud.name)))?;
+            let ((at, within), seen) = place.ok_or_else(|| bad(cmd, format!("point cloud `{}` shows no points", cloud.name)))?;
             if let Some(out) = out.get_mut(*slot) {
-                *out = Some(GeoRef::CloudPoint { cloud: cloud.id, at, seen });
+                *out = Some(GeoRef::CloudPoint { cloud: cloud.id, at, within, seen });
             }
         }
     }
-    Ok(out.into_iter().flatten().collect())
+    let points: Vec<GeoRef> = out.into_iter().flatten().collect();
+    // Once a scan point is gone the plane stays where it was, which it could not on points that
+    // follow the model.
+    let scan = |g: &GeoRef| matches!(g, GeoRef::CloudPoint { .. });
+    if points.iter().any(scan) && !points.iter().all(|g| scan(g) || matches!(g, GeoRef::Point { .. })) {
+        return Err(bad(cmd, "scan points go together with other scan points and fixed points {point: [x,y,z]}, not with points of the model"));
+    }
+    Ok(points)
 }
 
 fn plane_best_fit(s: &mut Session, p: &Value) -> Result<Value> {
     let mut out = plane_of_picks(s, p, "construct.plane.best_fit")?;
+    // Kept although it failed: its reply says why, and there is no plane to measure from.
+    if out.get("error").is_some_and(|e| !e.is_null()) {
+        return Ok(out);
+    }
     if let Some(feature) = out.get("feature").and_then(Value::as_u64)
         && let Some(fit) = s.doc.plane_fit(&s.model.state(), feature)?
         && let Some(out) = out.as_object_mut()

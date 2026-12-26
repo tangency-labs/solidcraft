@@ -301,6 +301,11 @@ fn yes() -> bool {
     true
 }
 
+/// How far a point so far from the cloud's first can be off by its single precision.
+fn rounding(p: [f64; 3]) -> f64 {
+    f64::from(f32::EPSILON) * p.iter().fold(0.0_f64, |m, v| m.max(v.abs()))
+}
+
 impl PointCloud {
     pub fn len(&self) -> usize {
         self.points.len()
@@ -328,31 +333,32 @@ impl PointCloud {
         let local = self.origin + Vec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]));
         Some(crate::apply_point(&self.transform, local))
     }
-    /// Where the `i`th point is in the cloud's file, in its own units and up axis. Changing the
-    /// cloud's units, up axis or placement leaves it alone.
-    pub fn file_place(&self, i: usize) -> Option<Vec3> {
+    /// Where the `i`th point is in the cloud's file, in its own units and up axis, and how far off
+    /// that can be: the points are single precision from the cloud's first. Changing the cloud's
+    /// units, up axis or placement leaves both alone.
+    pub fn file_place(&self, i: usize) -> Option<(Vec3, f64)> {
         let [x, y, z] = self.points.get(i)?.map(f64::from);
-        let p = (self.origin + Vec3::new(x, y, z)) * (1.0 / unit_scale(&self.units).unwrap_or(1.0));
+        let per_mm = 1.0 / unit_scale(&self.units).unwrap_or(1.0);
+        let p = (self.origin + Vec3::new(x, y, z)) * per_mm;
+        let within = rounding([x, y, z]) * per_mm;
         let [x, y, z] = self.up.lay([p.x, p.y, p.z]);
-        Some(Vec3::new(x, y, z))
+        Some((Vec3::new(x, y, z), within))
     }
     /// The points at `places` of the cloud's file ([`Self::file_place`]), by index: `None` where
-    /// the cloud has no point there now. The points are single precision, so one read again from
-    /// another first point can differ in its last digits, which is allowed for.
-    pub fn points_at(&self, places: &[Vec3]) -> Vec<Option<usize>> {
+    /// the cloud has no point there now. A point read again from another first point can differ by
+    /// what rounding took from it then and now, which is allowed for, and no more.
+    pub fn points_at(&self, places: &[(Vec3, f64)]) -> Vec<Option<usize>> {
         let scale = unit_scale(&self.units).unwrap_or(1.0);
-        let wanted: Vec<[f64; 3]> = places
+        let far = self.origin.x.abs().max(self.origin.y.abs()).max(self.origin.z.abs());
+        let wanted: Vec<([f64; 3], f64)> = places
             .iter()
-            .map(|p| {
+            .map(|(p, within)| {
                 let [x, y, z] = self.up.stand([p.x * scale, p.y * scale, p.z * scale]);
-                [x - self.origin.x, y - self.origin.y, z - self.origin.z]
+                let at = [x - self.origin.x, y - self.origin.y, z - self.origin.z];
+                (at, 2.0 * (rounding(at) + within * scale) + 4.0 * f64::EPSILON * far)
             })
             .collect();
-        let (lo, hi) = self.points.bounds().unwrap_or_default();
-        let reach = lo.iter().chain(&hi).fold(0.0_f64, |m, v| m.max(f64::from(v.abs())));
-        let far = self.origin.x.abs().max(self.origin.y.abs()).max(self.origin.z.abs());
-        let tolerance = 4.0 * (f64::from(f32::EPSILON) * reach + f64::EPSILON * far);
-        cad_geom::near_points::points_at(self.points.iter().map(|p| p.map(f64::from)), &wanted, tolerance)
+        cad_geom::near_points::points_at(self.points.iter().map(|p| p.map(f64::from)), &wanted)
     }
     /// The shown point nearest each of `at` (design positions), by index; `None` when none is
     /// shown.

@@ -580,6 +580,10 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             }
             super::clipboard_foreign::reframe_wires(sketch, doc, &m, &world_shift)?;
         }
+        if moved || scaled.is_some() || plane_translation.is_some() {
+            // Placed elsewhere, a plane on a scan cannot follow the scan where it is.
+            doc.fix_scan_points(f.component, &mut kind);
+        }
         if let Some(by) = plane_translation {
             kind.transform_geometry(frame);
             if let FeatureKind::Sketch { sketch, .. } = &mut kind {
