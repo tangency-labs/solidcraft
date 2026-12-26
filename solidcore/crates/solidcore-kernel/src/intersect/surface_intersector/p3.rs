@@ -5286,16 +5286,18 @@ fn boundary_projection_in<O: Copy + PartialEq>(
     // conics and other trims without a cubic enclosure, on the general lift.
     // A trim measured within the limit needs no proof: not every surface
     // here has one.
+    // A bound that cannot be computed is no bound: the caller may still take the trim.
+    let bound = |found: Result<Option<f64>>| match found {
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(_) => Ok(None),
+        Ok(bound) => Ok(bound.filter(|b| b.is_finite() && *b <= tol)),
+    };
     let gap = if gap <= tol {
         Some(gap)
-    } else if let Some(gap) = trace_gap(k, surface, curve, domain, &uv, tol)? {
+    } else if let Some(gap) = bound(trace_gap(k, surface, curve, domain, &uv, tol))? {
         Some(gap)
     } else {
-        match certified_boundary_lift(k, surface, &uv, curve, tol) {
-            Ok(bound) => (bound.is_finite() && bound <= tol).then_some(bound),
-            Err(e) if e.is_unported_or_cancelled() => return Err(e),
-            Err(_) => None,
-        }
+        bound(certified_boundary_lift(k, surface, &uv, curve, tol).map(Some))?
     };
     Ok(Some((uv, r.max_drop_to_surf, gap)))
 }
