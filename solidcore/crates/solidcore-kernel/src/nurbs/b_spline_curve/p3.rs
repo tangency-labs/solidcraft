@@ -618,7 +618,17 @@ pub(crate) struct EdgeEnds {
     /// uses lies on a plane, excluding edges supported entirely by multiple planes
     /// (whose intersection is a line; coplanar faces use `faces_tangent`).
     pub bounds_plane: bool,
+    /// Not upstream (tangency-labs/solidcraft#32271): the smallest radius of curvature of the
+    /// conic in which a plane and a cone of the edge's faces meet
+    /// ([`crate::surface::cone::Cone::section_radius`]). `None` for an edge between other faces.
+    pub section_radius: Option<f64>,
 }
+
+/// The share of the radius of an edge's exact section ([`EdgeEnds::section_radius`]) that its
+/// curves may turn by: they are fitted to the section, and a fit well within the tolerance may
+/// turn up to four times as tightly at its tip (measured on sections close to a parabola). A
+/// kink the fit left turns far more tightly.
+const SECTION_RADIUS_SHARE: f64 = 0.2;
 
 /// Whether end `end` (0: the start, 1: the end) of `curve` is a zero-speed tangent
 /// end (the fork's `sm_IsZeroSpeedTangentEnd`, WR-668): its two end control points
@@ -3119,6 +3129,15 @@ impl BSplineCurve {
                     let size = curve_box_diagonal(copy_curve, &domain, control);
                     radius_tol = bounded_radius_tol(size, size_t);
                 }
+                // Not upstream (#32271): a conic has no cusp however tightly it turns. A plane
+                // that passes a cone's tip at a small distance cuts it in one whose radius
+                // there is of the size of that distance, true and below any share of the
+                // curve's size.
+                if dim == 3 || has_metric {
+                    if let Some(r) = ovr.edge_ends.and_then(|e| e.section_radius) {
+                        radius_tol = radius_tol.min(SECTION_RADIUS_SHARE * r);
+                    }
+                }
                 radii = radii_ok;
                 rtn &= report(
                     &mut list,
@@ -5205,6 +5224,7 @@ mod tests {
             interval: Extent1d::from_raw(interval.0, interval.1),
             faces_tangent: [Ok(faces_tangent), Ok(faces_tangent)],
             bounds_plane: false,
+            section_radius: None,
         }
     }
 
@@ -5219,6 +5239,32 @@ mod tests {
             .collect();
         assert_eq!(ok, idx.is_empty(), "{idx:?}");
         idx
+    }
+
+    /// #32271: the parabola `y = x² / (2 c)` up to y = 1 turns with the radius `c` at its middle.
+    /// For c = 3e-5 that is below a ten-thousandth of its size, and a kink (test 14) on an edge
+    /// that knows no section or one that turns ten times as wide, but not on the edge of a
+    /// section of that radius.
+    #[test]
+    fn a_conic_edge_may_turn_as_tightly_as_its_section() {
+        let c: f64 = 3e-5;
+        let (x, k) = ((2.0 * c).sqrt(), Kernel::default());
+        let nurb = curve(
+            2,
+            &[[-x, 1.0, 0.0], [0.0, -1.0, 0.0], [x, 1.0, 0.0]],
+            &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        );
+        let of = |section_radius| EdgeEnds {
+            section_radius,
+            ..ends((0.0, 1.0), false)
+        };
+        for (radius, failed) in [
+            (None, vec![14]),
+            (Some(10.0 * c), vec![14]),
+            (Some(c), vec![]),
+        ] {
+            assert_eq!(edge_failed_tests(&k, &nurb, Some(&of(radius))), failed);
+        }
     }
 
     #[test]
@@ -5251,6 +5297,7 @@ mod tests {
                 Ok(true),
             ],
             bounds_plane: false,
+            section_radius: None,
         };
         assert!(c
             .assert_valid_on_edge(&k, None, true, ObjectKey(7), None, Some(&unported))
@@ -5361,6 +5408,7 @@ mod tests {
         // nor on a planar face's boundary
         let planar = EdgeEnds {
             bounds_plane: true,
+            section_radius: None,
             ..ends((0.0, 1.0), false)
         };
         assert!(!is_zero_speed_tangent_end(&c, 0, EFF_ZERO, Some(&planar)).unwrap());
@@ -5463,6 +5511,7 @@ mod tests {
         );
         let planar = EdgeEnds {
             bounds_plane: true,
+            section_radius: None,
             ..ends((0.0, 1.0), false)
         };
         let failures = edge_failed_tests(&Kernel::default(), &c, Some(&planar));
@@ -5492,6 +5541,7 @@ mod tests {
         ]);
         let planar = EdgeEnds {
             bounds_plane: true,
+            section_radius: None,
             ..ends((0.0, 1.0), false)
         };
         let failures = |trim: &BSplineCurve| {
@@ -5522,6 +5572,7 @@ mod tests {
         let k = Kernel::default();
         let planar = EdgeEnds {
             bounds_plane: true,
+            section_radius: None,
             ..ends((0.0, 1.0), false)
         };
         let c = zero_speed_end_curve();
@@ -5530,6 +5581,7 @@ mod tests {
         assert!(edge_failed_tests(&k, &c, Some(&planar)).is_empty());
         let inner = EdgeEnds {
             bounds_plane: true,
+            section_radius: None,
             ..ends((0.25, 1.0), false)
         };
         assert_eq!(edge_failed_tests(&k, &c, Some(&inner)), vec![3, 14]);
@@ -5543,6 +5595,7 @@ mod tests {
             assert!(edge_failed_tests(&k, &c, Some(&planar)).is_empty());
             let longer = EdgeEnds {
                 bounds_plane: true,
+                section_radius: None,
                 ..ends((0.0, 1.25), false)
             };
             assert_eq!(

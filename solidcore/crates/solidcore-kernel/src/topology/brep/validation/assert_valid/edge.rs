@@ -273,7 +273,57 @@ pub(crate) fn edge_ends(k: &Kernel, b: &Brep, e: EdgeId) -> Result<EdgeEnds> {
             faces_tangent_at(k, b, e, interval.max()),
         ],
         bounds_plane: bounds_plane(b, e)?,
+        section_radius: section_radius(k, b, e)?,
     })
+}
+
+/// The smallest radius of curvature of the conic in which a plane and a cone of the edge `e`'s
+/// faces meet ([`crate::surface::cone::Cone::section_radius`]), the largest where there are more
+/// such pairs. `None` without one.
+///
+/// # Errors
+///
+/// The arena lookups'.
+fn section_radius(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<f64>> {
+    let mut faces = Vec::new();
+    for &eu in &b.edge(e)?.edgeuses {
+        if let Some(f) = eu1::face(b, eu)? {
+            faces.extend(b.face(f)?.surface.as_ref().map(Surface::kind));
+        }
+    }
+    let mut radius: Option<f64> = None;
+    for cone in &faces {
+        let SurfaceKind::Cone(cone) = cone else {
+            continue;
+        };
+        for plane in &faces {
+            if let SurfaceKind::Plane(plane) = plane {
+                let at = plane.position();
+                let r = crate::error::ignored(cone.section_radius(k, at.origin(), at.z_axis()))?
+                    .flatten();
+                radius = r.map(|r| radius.map_or(r, |most| most.max(r))).or(radius);
+            }
+        }
+    }
+    Ok(radius)
+}
+
+/// Whether a face of the edge `e` lies on a cone, so that its curve's check may read
+/// [`EdgeEnds::section_radius`].
+///
+/// # Errors
+///
+/// The arena lookups'.
+fn on_cone(b: &Brep, e: EdgeId) -> Result<bool> {
+    for &eu in &b.edge(e)?.edgeuses {
+        let Some(f) = eu1::face(b, eu)? else {
+            continue;
+        };
+        if let Some(SurfaceKind::Cone(_)) = b.face(f)?.surface.as_ref().map(Surface::kind) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether the edge bounds a planar outline, excluding an edge supported entirely
@@ -351,7 +401,7 @@ fn faces_tangent_at(k: &Kernel, b: &Brep, e: EdgeId, edge_end: f64) -> Result<bo
     Ok(faces >= 2)
 }
 
-/// Whether checking curve `c` through [`curve_readonly_in_walk`] can ever read
+/// Whether checking curve `c` through [`curve_readonly_in_walk`] can read the ends in
 /// [`EdgeEnds`] (`is_zero_speed_tangent_end`, WR-668): only `BSpline`, `Parabola`, and
 /// `Hyperbola` checks pass `edge_ends`, and `is_zero_speed_tangent_end` returns `false`
 /// before reading `edge_ends` unless the NURB has `n >= 2` and a start or end control
@@ -398,7 +448,8 @@ fn edge_curve_check(
         .edge(e)?
         .curve
         .as_ref()
-        .is_some_and(curve_may_read_edge_ends);
+        .is_some_and(curve_may_read_edge_ends)
+        || on_cone(b, e)?;
     let ends = if needs_ends {
         if shared_ends.is_none() {
             *shared_ends = Some(edge_ends(k, b, e)?);
@@ -1506,7 +1557,10 @@ fn edgeuse(
             .uv_trim_curve
             .as_ref()
             .is_some_and(curve_may_read_edge_ends);
-        let eu_edge = if needs_ends { eu1::edge(b, eu)? } else { None };
+        let eu_edge = match eu1::edge(b, eu)? {
+            Some(e) if needs_ends || on_cone(b, e)? => Some(e),
+            _ => None,
+        };
         let computed_ends = match eu_edge {
             Some(e) if parent_edge == Some(e) => {
                 if parent_ends.is_none() {

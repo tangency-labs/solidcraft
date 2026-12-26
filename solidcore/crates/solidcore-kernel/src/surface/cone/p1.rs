@@ -1651,6 +1651,27 @@ impl Cone {
         })
     }
 
+    /// Not upstream (tangency-labs/solidcraft#32271): the smallest radius of curvature of the
+    /// conic in which the plane through `point` square to the unit `normal` cuts this cone: the
+    /// conic's semi-latus rectum, `d tan(a)` for a plane `d` from the apex and a semi-angle `a`,
+    /// however the plane leans. It is the radius at an ellipse's ends, a parabola's vertex and a
+    /// hyperbola's. `None` for a cylinder and for a plane through the apex, whose section is no
+    /// conic but lines.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::apex`].
+    pub fn section_radius(&self, k: &Kernel, point: Point3, normal: Vec3) -> Result<Option<f64>> {
+        let apex = self.apex(k)?;
+        if apex.is_cylinder {
+            return Ok(None);
+        }
+        let away = (apex.point - point).dot(normal).abs();
+        // (the difference rounds with the coordinates it is taken from)
+        let rounding = EFF_ZERO * (1.0 + apex.point.length() + point.length());
+        Ok((away > rounding).then(|| away * self.tan_semi_angle().abs()))
+    }
+
     /// The height (`GetHeight`): the STEP domain's height span without NURB, else the
     /// height difference along the axis of the points at the NURB domain's top and
     /// bottom corners (swapped when inside out).
@@ -2706,6 +2727,42 @@ mod tests {
 
     fn close(a: Vec3, b: Vec3) -> bool {
         a.distance(b) < 1e-12
+    }
+
+    /// The smallest radius of a cone's plane sections against each conic's own form, for a cone
+    /// of half angle 45 degrees with its apex at the origin (x² + y² = z²): square to the axis at
+    /// a height `c`, a circle of radius `c`; along the axis, `c` beside it, the hyperbola
+    /// z² = x² + c², of radius `c` at its vertex; along a generator, z = y + c, the parabola
+    /// x² = 2 c y + c², whose own plane stretches y by √2, so of radius c / √2; and leaning by 1
+    /// in 2, z = y / 2 + c, an ellipse of half axes (4 c / 3) √(5) / 2 and 2 c / √3, its square
+    /// over the other 2 c / √5. Through the apex there is no conic.
+    #[test]
+    fn a_plane_section_of_a_cone_turns_no_tighter_than_its_semi_latus_rectum() {
+        let k = k();
+        let cone = Cone::create_canonical(&k, &std_placement(), 1.0, 2.0, 1.0, false, false);
+        let cone = cone.unwrap();
+        assert!((cone.tan_semi_angle().abs() - 1.0).abs() < 1e-15);
+        let apex = cone.apex(&k).unwrap().point;
+        for c in [3e-5, 0.2, 40.0] {
+            let root = |x: f64| x.sqrt();
+            for (point, normal, radius) in [
+                (Vec3::Z * c, Vec3::Z, c),
+                (Vec3::X * c, Vec3::X, c),
+                (Vec3::Z * c, Vec3::new(0.0, -1.0, 1.0), c / root(2.0)),
+                (Vec3::Z * c, Vec3::new(0.0, -0.5, 1.0), 2.0 * c / root(5.0)),
+            ] {
+                let normal = normal / normal.length();
+                let got = cone.section_radius(&k, apex + point, normal).unwrap();
+                let got = got.unwrap();
+                assert!(
+                    (got - radius).abs() < 1e-11 * (1.0 + c),
+                    "{got} for {radius}"
+                );
+            }
+        }
+        for normal in [Vec3::X, Vec3::Z] {
+            assert_eq!(cone.section_radius(&k, apex, normal).unwrap(), None);
+        }
     }
 
     /// Cylinders of radius 3 about the z axis, their form 10 or 1000 high, against written ones
