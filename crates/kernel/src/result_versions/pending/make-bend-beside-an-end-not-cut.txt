@@ -1,1 +1,0 @@
-make: a profile curve that turns sharply just inside its end is no longer cut there, and is refused as in 0.72.0 (#39440)
