@@ -20806,9 +20806,8 @@ fn shell_of_an_l_block_with_a_sharp_inside_upright_under_a_thinner_top_round() {
         .map(|(p, _)| edge_at(&b, [p[0], p[1], 12.5]))
         .collect();
     blend(&b, Blend::Round, &uprights, &[4.0], &[], Corners::Filled).unwrap();
-    // The middle of each straight top edge, and of the arc round each rounded corner:
-    // 4 - 4 / sqrt(2) in from the corner both ways.
-    let arc = 4.0 - 4.0 / 2.0_f64.sqrt();
+    // The middle of each straight top edge, and a point of the arc round each rounded
+    // corner: 1.6 and 0.8 in from the corner, which is 2.4 and 3.2 from the arc's centre.
     let top: Vec<_> = [
         [30.0, 0.0],
         [60.0, 10.0],
@@ -20821,7 +20820,7 @@ fn shell_of_an_l_block_with_a_sharp_inside_upright_under_a_thinner_top_round() {
     .chain(
         outer
             .iter()
-            .map(|(p, into)| [p[0] + arc * into[0], p[1] + arc * into[1]]),
+            .map(|(p, into)| [p[0] + 1.6 * into[0], p[1] + 0.8 * into[1]]),
     )
     .map(|p| edge_at(&b, [p[0], p[1], 25.0]))
     .collect();
