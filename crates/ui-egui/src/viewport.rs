@@ -16563,7 +16563,7 @@ fn origin_hidden_by_body(app: &SolveApp, proj: &Proj, feedback: Option<&egui::Co
     app.viewport.origin_hidden_evals.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let (o, d) = proj.ray(at);
     let t_at = cad_geom::vector::distance_along(Vec3::ZERO.into(), o.into(), d.into());
-    let covered = ray_covered(app, (o, d), t_at, scene_pick_slack(app), None, feedback);
+    let covered = ray_covered(app, (o, d), t_at, scene_pick_slack(app), None, &|_, _| true, feedback);
     if covered.is_none() {
         // Wait to paint the dot until its occlusion is known.
         app.viewport.origin_hidden_postponed.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -16577,6 +16577,10 @@ fn origin_hidden_by_body(app: &SolveApp, proj: &Proj, feedback: Option<&egui::Co
 /// front of all of them and all round `at`: one on a face or an edge at the model's outline is seen,
 /// half over the body and half beside it or all of it over the body. Wireframe draws no faces, so
 /// nothing is hidden. None while a large body's pick index is still being built.
+///
+/// The facets of a curved face lie off it by up to the mesh's tolerance, and what borders on the face, like
+/// the front round a hole, is drawn up to them. That alone is looked for where the view draws `at` on them,
+/// which zoomed in can be farther from `at` than the sign reaches; anything else is where the sign is.
 pub(crate) fn sign_covered(
     app: &SolveApp,
     proj: &Proj,
@@ -16595,14 +16599,14 @@ pub(crate) fn sign_covered(
     // parallel to the screen. In perspective the rays to its other points do not run beside the one to
     // `at`, so the point of such a ray nearest `at` is in front of that plane or behind it.
     let Some(depth) = Plane::from_normal(at, proj.cam.back()) else { return Some(false) };
-    let covered = |point: Pos2| {
+    let covered = |point: Pos2, asked: Asked| {
         let (o, d) = proj.ray(point);
         let Some(there) = depth.intersect_ray(o, d) else { return Some(false) };
         let t_at = cad_geom::vector::distance_along(there.into(), o.into(), d.into());
-        Some(ray_covered(app, (o, d), t_at, slack, on, feedback)? || cut_face_covers(app, (o, d), t_at - slack))
+        Some(ray_covered(app, (o, d), t_at, slack, on, asked, feedback)? || cut_face_covers(app, (o, d), t_at - slack, asked))
     };
     for point in sign {
-        if !covered(*point)? {
+        if !covered(*point, &|_, _| true)? {
             return Some(false);
         }
     }
@@ -16613,21 +16617,46 @@ pub(crate) fn sign_covered(
         Some((on, normal)) => on_facet(app, at, on, normal, feedback)?,
         None => at,
     };
-    let Some(end) = proj.to_screen(drawn) else { return Some(true) };
-    let round = Rect::from_center_size(end, proj.rounding(end) * 2.0);
-    for beside in [round.left_top(), round.right_top(), round.left_bottom(), round.right_bottom()] {
-        if !covered(beside)? {
-            return Some(false);
+    let (Some(end), Some(facet)) = (proj.to_screen(at), proj.to_screen(drawn)) else { return Some(true) };
+    let round = |end: Pos2, asked: Asked| {
+        let round = Rect::from_center_size(end, proj.rounding(end) * 2.0);
+        let mut hidden = [false; 4];
+        for (hidden, beside) in hidden.iter_mut().zip([round.left_top(), round.right_top(), round.left_bottom(), round.right_bottom()]) {
+            *hidden = covered(beside, asked)?;
         }
+        Some(hidden)
+    };
+    let beside = on.map(|on| (on.0, faces_beside(app, on)));
+    let borders =
+        |body: &str, face: Option<u32>| beside.as_ref().is_some_and(|(name, faces)| *name == body && face.is_none_or(|face| faces.contains(&face)));
+    let rest = |body: &str, face: Option<u32>| !borders(body, face);
+    let by_borders = round(facet, &borders)?;
+    // The outline of another part with the same hole goes through the same point of the facet.
+    let mut by_rest = round(facet, &rest)?;
+    let outline = by_rest.contains(&true) && by_rest.contains(&false);
+    if !outline && facet != end {
+        by_rest = round(end, &rest)?;
     }
-    Some(true)
+    Some(by_borders.iter().zip(&by_rest).all(|(border, rest)| *border || *rest))
+}
+
+/// Which of the model is asked whether it covers a point: a face of a body, by the body's name in the scene
+/// and its index there, or a section's cut face through the body (None).
+type Asked<'a> = &'a dyn Fn(&str, Option<u32>) -> bool;
+
+/// The faces of the scene's body `body` that the view draws up to the facets of its face `face`: the ones
+/// that share an edge with it, and the face itself.
+fn faces_beside(app: &SolveApp, (body, face): (&str, usize)) -> std::collections::BTreeSet<u32> {
+    let st = crate::open_meshing::shown_world(app);
+    let Some((b, face)) = st.body(body).zip(u32::try_from(face).ok()) else { return Default::default() };
+    let (m, _) = b.mesh_in_place();
+    m.edge_faces.iter().filter(|faces| faces.contains(&face)).flatten().copied().chain([face]).collect()
 }
 
 /// Where the view draws `at`, a point of face `face` of the scene's body `body` with the unit normal `normal`
-/// there: on the nearest facet of the face along the normal. The facets of a curved face lie off it by up to
-/// the mesh's tolerance, and what borders on the face, like the front round a hole, is drawn up to them. `at`
-/// itself when the face has no facet that near. None while a large body's pick index is still being built,
-/// when `feedback` is given to ask for another frame.
+/// there: on the nearest facet of the face along the normal. `at` itself when the face has no facet within the
+/// mesh's tolerance. None while a large body's pick index is still being built, when `feedback` is given to
+/// ask for another frame.
 fn on_facet(app: &SolveApp, at: Vec3, (body, face): (&str, usize), normal: Vec3, feedback: Option<&egui::Context>) -> Option<Vec3> {
     let st = crate::open_meshing::shown_world(app);
     let Some((i, b)) = st.bodies.iter().enumerate().find(|(_, b)| b.name == body) else { return Some(at) };
@@ -16640,41 +16669,43 @@ fn on_facet(app: &SolveApp, at: Vec3, (body, face): (&str, usize), normal: Vec3,
     let near = pick_slack(body_bounds(app, &st).get(i).map_or(0.0, |(_, bb)| bb.diagonal()));
     let step = 1e-6 * (1.0 + scene_radius(app));
     let own = |_: f64, triangle: usize| m.tri_face.get(triangle).is_some_and(|f| *f as usize == face);
-    // Each way from a step behind the point, so that a facet the point is on is met too.
-    let facets = [normal, -normal].into_iter().filter_map(|way| {
-        let (t, _) = first_kept_mesh_face(&m, index.as_deref(), &place, (at - way * step, way), near, step, own)?;
-        Some((t - step, way))
-    });
-    let nearest = facets.min_by(|(a, _), (b, _)| a.abs().total_cmp(&b.abs()));
-    Some(nearest.map_or(at, |(t, way)| at + way * t))
+    let hit = |from: Vec3, way: Vec3| first_kept_mesh_face(&m, index.as_deref(), &place, (from, way), near, step, own).map(|(t, _)| t);
+    Some(cad_geom::ray_frame::nearest_either_way(at, normal, step, hit).unwrap_or(at))
 }
 
-/// Whether a section's cut face is drawn before `t_at` along the view ray `o + d·t`: the ray comes into
-/// what the section keeps inside a body, as a click on the cut face finds it.
-fn cut_face_covers(app: &SolveApp, (o, d): (Vec3, Vec3), t_at: f64) -> bool {
+/// Whether a section's cut face through a body that is `asked` is drawn before `t_at` along the view ray
+/// `o + d·t`: the ray comes into what the section keeps inside the body, as a click on the cut face finds it.
+fn cut_face_covers(app: &SolveApp, (o, d): (Vec3, Vec3), t_at: f64, asked: Asked) -> bool {
     let section = section_planes(app);
     let Some((t_cut, _)) = crate::view_pick::section_entry(&section, o, d).filter(|(t, _)| *t < t_at) else { return false };
     let st = crate::open_meshing::shown_world(app);
     let bounds = body_bounds(app, &st);
     // A body an Isolate left see-through can be clicked, but neither its faces nor its cut hide anything.
     let on_ray = |i: usize| bounds.get(i).is_none_or(|(_, bb)| ray_box(o, d, bb, bb.diagonal() * 1e-6 + 1e-9).is_some());
-    let see_through: Vec<String> =
-        st.bodies.iter().enumerate().filter(|(i, b)| !app.body_drawn(&b.name) && on_ray(*i)).map(|(_, b)| b.name.clone()).collect();
-    crate::view_pick::body_cut_at(app, &st, &bounds, o, d, t_cut, true, &see_through, &None).is_some()
+    let passed: Vec<String> = st
+        .bodies
+        .iter()
+        .enumerate()
+        .filter(|(i, b)| (!app.body_drawn(&b.name) || !asked(&b.name, None)) && on_ray(*i))
+        .map(|(_, b)| b.name.clone())
+        .collect();
+    crate::view_pick::body_cut_at(app, &st, &bounds, o, d, t_cut, true, &passed, &None).is_some()
 }
 
 /// Whether a body the frame draws covers the point at `t_at` along the view ray `o + d·t`: a nearer kept
 /// face, more than `slack` in front of it. `on` is the face the point lies on, whose facets lie off its
 /// exact surface by up to the mesh's tolerance: of those that near, the nearest to the point is the one it
 /// lies on, and does not cover it. One farther in front does (the near wall of a thin rod, for a point on
-/// its far wall), and so does the same face of another placement of the body. None while a large body's pick
-/// index is still being built, when `feedback` is given to ask for another frame.
+/// its far wall), and so does the same face of another placement of the body. Only the faces `asked` cover
+/// it. None while a large body's pick index is still being built, when `feedback` is given to ask for another
+/// frame.
 fn ray_covered(
     app: &SolveApp,
     (o, d): (Vec3, Vec3),
     t_at: f64,
     slack: f64,
     on: Option<(&str, usize)>,
+    asked: Asked,
     feedback: Option<&egui::Context>,
 ) -> Option<bool> {
     if t_at <= slack {
@@ -16751,7 +16782,7 @@ fn ray_covered(
             if t >= t_at - slack {
                 break;
             }
-            if kept(o + d * t) {
+            if kept(o + d * t) && asked(&b.name, m.tri_face.get(triangle).copied()) {
                 if !itself {
                     return Some(true);
                 }

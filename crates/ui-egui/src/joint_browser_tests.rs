@@ -1842,7 +1842,7 @@ fn an_annotation_on_a_holes_wall_is_dimmed_only_behind_a_smaller_hole() {
         .collect();
     look(&mut h, "front");
     let full = solidcraft_theme::Tokens::get().text;
-    for (opening, expected) in [(7.0, false), (5.9, true), (6.5, false)] {
+    for (opening, expected) in [(7.0, false), (5.9, true), (6.5, false), (6.0, false)] {
         h.app.run("parameters.change", json!({"name": "opening", "expression": format!("{opening} mm")})).unwrap();
         h.frames(3);
         for (at, sign) in &ends {
@@ -1850,6 +1850,60 @@ fn an_annotation_on_a_holes_wall_is_dimmed_only_behind_a_smaller_hole() {
             assert_eq!(signs, [!expected, expected], "the {sign} at {at:?} in full and dimmed, the cover's hole {opening} mm");
         }
     }
+}
+
+/// #39544: what is in front of an annotation's end hides it by where its sign is drawn, however far the facets
+/// of a curved face lie off that face. A frame's dot is 2.5 / 16 of the text in radius, and the text 16 points
+/// high or 2.5% of the view: at most 3.9 points in this window, 1000 high. Zoomed in to 100 points a millimetre
+/// on a cylinder 100 mm wide and 800 long, the middle of a facet, from one corner of the wall to the next `gap`
+/// round it, is drawn `50 (1 - cos(gap / 2)) cos(turn)` mm beside the dot. A sheet 8 points wide over the dot
+/// hides it, also as a part of the cylinder's own body, and one 4 points wide leaves both sides of it to be seen.
+#[test]
+fn an_annotation_behind_a_narrow_sheet_is_dimmed_by_where_its_sign_is() {
+    let mut h = no_timeline();
+    h.app.run("parameters.add", json!({"name": "wide", "expression": "0.08", "unit": "mm"})).unwrap();
+    h.app.run("solid.cylinder", json!({"radius": 50, "height": 800, "body_name": "Rod"})).unwrap();
+    let mesh = crate::open_meshing::shown_world(&h.app).body("Rod").unwrap().mesh();
+    let mut turns: Vec<f64> = mesh.positions.iter().filter(|p| p.y < -1.0).map(|p| cad_geom::det::atan2(-p.y, p.x)).collect();
+    turns.sort_by(f64::total_cmp);
+    let (from, to) = turns.windows(2).map(|w| (w[0], w[1])).find(|(from, to)| to - from > 1e-6 && *to > 42.0_f64.to_radians()).unwrap();
+    let turn = (from + to) / 2.0;
+    let end = Vec3::new(50.0 * cad_geom::det::cos(turn), -50.0 * cad_geom::det::sin(turn), 400.0);
+    let beside = 50.0 * (1.0 - cad_geom::det::cos((to - from) / 2.0)) * cad_geom::det::cos(turn) * 100.0;
+    assert!(beside > 4.1, "the facet is drawn {beside} points beside the dot");
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    let face = json!({"face": [end.x, end.y, end.z]});
+    let frame = json!({"plane": plane, "controls": face, "at": [end.x + 1.0, 401.5], "characteristic": "cylindricity", "tolerance_mm": 0.05});
+    h.app.run("annotation.frame.add", frame).unwrap();
+    let left = format!("{} mm - wide / 2", end.x);
+    let sheet = json!({"length": "wide", "width": 5, "height": 420, "corner": [left, -60, 390], "operation": "new", "body_name": "Sheet"});
+    h.app.run("solid.box", sheet).unwrap();
+    look(&mut h, "front");
+    let across = |h: &Harness| {
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let [a, b] = [end, Vec3::new(end.x + 1.0, end.y, end.z)].map(|p| proj.to_screen(p).unwrap());
+        f64::from(b.x - a.x)
+    };
+    h.app.cam.target = end;
+    h.app.cam.distance *= across(&h) / 100.0;
+    h.frames(3);
+    assert!((across(&h) - 100.0).abs() < 0.01, "{} points a millimetre", across(&h));
+    let full = solidcraft_theme::Tokens::get().text;
+    let dimmed = |h: &mut Harness, wide: f64| {
+        h.app.run("parameters.change", json!({"name": "wide", "expression": format!("{wide} mm")})).unwrap();
+        h.frames(3);
+        let [shown, faint] = [full, full.gamma_multiply(0.45)].map(|ink| leader_sign(h, ink, end) == Some("dot"));
+        assert!(shown != faint, "the sheet {wide} mm wide: full {shown}, dimmed {faint}");
+        faint
+    };
+    assert_eq!([0.08, 0.04].map(|wide| dimmed(&mut h, wide)), [true, false], "a sheet of its own");
+    // Over the top, clear of its rim, for the wall to keep its facets.
+    for (width, y, z, targets) in [(20, -20, 800, json!(["Rod"])), (60, -60, 806, json!(["Rod", "Sheet"]))] {
+        let arm = json!({"length": 4, "width": width, "height": 10, "corner": [end.x - 2.0, y, z], "operation": "join", "targets": targets});
+        h.app.run("solid.box", arm).unwrap();
+    }
+    assert_eq!(crate::open_meshing::shown_world(&h.app).bodies.len(), 1, "the arms join the sheet to the rod");
+    assert_eq!([0.08, 0.04].map(|wide| dimmed(&mut h, wide)), [true, false], "a sheet of the same body");
 }
 
 /// #39544: a datum on a size dimension has its triangle on the dimension line, at the point of it
