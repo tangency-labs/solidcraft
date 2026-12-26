@@ -3353,6 +3353,24 @@ fn undo_depth(b: &mut dyn Backend) -> Option<u64> {
     b.call("document.inspect", json!({})).ok().and_then(|d| d["undo"].as_u64())
 }
 
+/// Go back to checkpoint `id`, also when the client's cancel is what ends the call (#39579). The
+/// app is told to cancel whatever this client has running, on a connection of its own: coming
+/// late, that takes the way back itself, which then changed nothing. One cancel is sent, so it is
+/// asked once more; and waiting for it no longer looks at the call's cancel flag. When it is refused
+/// (the user changed the design meanwhile), nothing goes back to it any more: it is not held on.
+fn restore(b: &mut dyn Backend, id: u64) -> Result<Value, String> {
+    b.set_cancel_flag(None);
+    let params = json!({"checkpoint": id});
+    let back = match exec(b, "edit.restore_checkpoint", params.clone()) {
+        Err(e) if e.contains("(control.cancel)") => exec(b, "edit.restore_checkpoint", params),
+        back => back,
+    };
+    if back.as_ref().is_err_and(|e| !e.contains("no checkpoint")) {
+        forget_checkpoint(b, Some(id));
+    }
+    back
+}
+
 /// Take the checkpoint a tool itself goes back to: a held one, so it takes no place of the 16
 /// checkpoints the caller can keep, pushes out none of any kind, and is pushed out by none of those
 /// taken while the tool runs (#40374). `edit.checkpoint`'s reply. `steps`: those that run before it
@@ -3404,7 +3422,7 @@ impl Undo {
     /// for (#3242).
     pub(crate) fn rollback(self, b: &mut dyn Backend, steps: usize) -> (bool, u64) {
         match self {
-            Undo::Checkpoint(id) => match exec(b, "edit.restore_checkpoint", json!({"checkpoint": id})) {
+            Undo::Checkpoint(id) => match restore(b, id) {
                 Ok(_) => (true, steps as u64),
                 Err(_) => (false, 0),
             },
@@ -3567,7 +3585,7 @@ fn finish_dry_run(
         forget_checkpoint(b, Some(checkpoint_id));
         Ok(Value::Null)
     } else {
-        exec(b, "edit.restore_checkpoint", json!({"checkpoint": checkpoint_id}))
+        restore(b, checkpoint_id)
     };
     match back {
         Ok(_) => {
@@ -4688,8 +4706,7 @@ fn check_parameters(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) 
         return text_result(&json!(e), true, opts);
     };
     let outcome = try_parameters(b, &changes, &reports, &narrow);
-    let restore = exec(b, "edit.restore_checkpoint", json!({"checkpoint": id}));
-    match (outcome, restore) {
+    match (outcome, restore(b, id)) {
         (Ok(mut reply), Ok(_)) => {
             reply["restored"] = json!(true);
             text_result(&reply, false, opts)

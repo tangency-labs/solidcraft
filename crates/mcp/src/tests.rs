@@ -9190,6 +9190,147 @@ fn notifications_cancelled_aborts_local_headless_batch_and_rolls_back() {
     assert_eq!(doc["params"], json!([]), "rolled back parameter `a`: {doc}");
 }
 
+/// #39579: the cancel that ends a call can reach the app late and take the call's way back, which
+/// waits its turn there. It is asked once more; any other refusal is not.
+#[test]
+fn a_way_back_taken_by_the_cancel_is_asked_again() {
+    let cancelled = "cancelled: `engine.execute` was cancelled (control.cancel) before it ran; nothing was applied";
+    let stopped = "stopped: `edit.restore_checkpoint` was cancelled (control.cancel) while it computed; nothing was applied";
+    for (first, asked, back) in [(cancelled, 2, (true, 3)), (stopped, 2, (true, 3)), ("no checkpoint 5", 1, (false, 0))] {
+        let tries = std::sync::atomic::AtomicUsize::new(0);
+        let (addr, seen) = scripted_app(move |req| {
+            if req["method"] == "engine.execute" && tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                json!({"ok": false, "error": first})
+            } else {
+                json!({"ok": true, "result": {"checkpoint": 5, "restored": true}})
+            }
+        });
+        let mut remote = crate::Remote::connect(&addr).unwrap();
+        assert_eq!(crate::tools::Undo::Checkpoint(5).rollback(&mut remote, 3), back, "{first}");
+        assert_eq!(seen.lock().unwrap().1.iter().filter(|m| *m == "engine.execute edit.restore_checkpoint").count(), asked, "{first}");
+    }
+}
+
+/// #39579: `notifications/cancelled` ends a script that would never end, also while it computes
+/// between two commands, and undoes the steps it ran.
+#[test]
+fn notifications_cancelled_ends_an_endless_script_and_rolls_back() {
+    use std::io::{BufRead, Write};
+
+    let (stdin, mut to_server) = std::io::pipe().unwrap();
+    let (from_server, stdout) = std::io::pipe().unwrap();
+    let server_thread = std::thread::spawn(move || {
+        let mut s = Server::new(Box::new(Headless::new(app_session())));
+        s.serve(std::io::BufReader::new(stdin), stdout).unwrap();
+    });
+    let mut replies = std::io::BufReader::new(from_server);
+    let mut answer = |id: u64| loop {
+        let mut line = String::new();
+        assert!(replies.read_line(&mut line).unwrap() > 0, "the server ended without answering {id}");
+        let message: Value = serde_json::from_str(&line).unwrap();
+        if message["method"] == "notifications/progress" || message["id"] == id {
+            return message;
+        }
+    };
+    let source = "solid.box({ length: 10, width: 10, height: 10 });\nwhile (true) {}";
+    let call = json!({"name": "run_script", "arguments": {"source": source}, "_meta": {"progressToken": "p"}});
+    writeln!(to_server, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": call})).unwrap();
+    // The box is in the design once its progress is reported; then the script only loops.
+    assert_eq!(answer(1)["method"], "notifications/progress");
+    writeln!(to_server, "{}", json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}})).unwrap();
+    let mut reply = answer(1);
+    while reply["method"] == "notifications/progress" {
+        reply = answer(1);
+    }
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    let body: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!((&body["ok"], &body["rolled_back"]), (&json!(false), &json!(true)), "{body}");
+
+    let measure = json!({"name": "measure", "arguments": {}});
+    writeln!(to_server, "{}", json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": measure})).unwrap();
+    let measured = answer(2);
+    drop(to_server);
+    server_thread.join().unwrap();
+    let measured: Value = serde_json::from_str(measured["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(measured["body_count"], 0, "the box is undone: {measured}");
+}
+
+/// #40374 with #39579: a way back that is refused leaves nothing held in the app, and is not asked
+/// again; one the app no longer has is not forgotten either.
+#[test]
+fn a_refused_way_back_lets_go_of_its_checkpoint() {
+    for (error, forgotten) in [("the design was changed in the meantime", true), ("no checkpoint 5 (used up by restoring it)", false)] {
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = asked.clone();
+        let (addr, _) = scripted_app(move |req| {
+            if req["params"]["command"] != "edit.restore_checkpoint" {
+                return json!({"ok": true, "result": {}});
+            }
+            let params = req["params"]["params"].clone();
+            let forget = params["forget"] == true;
+            log.lock().unwrap().push(params);
+            if forget { json!({"ok": true, "result": {"checkpoint": 5}}) } else { json!({"ok": false, "error": error}) }
+        });
+        let mut remote = crate::Remote::connect(&addr).unwrap();
+        assert_eq!(crate::tools::Undo::Checkpoint(5).rollback(&mut remote, 3), (false, 0), "{error}");
+        let mut want = vec![json!({"checkpoint": 5})];
+        if forgotten {
+            want.push(json!({"checkpoint": 5, "forget": true}));
+        }
+        assert_eq!(*asked.lock().unwrap(), want, "{error}");
+    }
+}
+
+/// #40374 with #39579: Stop in the middle of a dry run goes back to the checkpoint held at its
+/// start, and holds it no longer.
+#[test]
+fn notifications_cancelled_ends_a_dry_run_and_holds_nothing_on() {
+    use std::io::{BufRead, Write};
+
+    let (stdin, mut to_server) = std::io::pipe().unwrap();
+    let (from_server, stdout) = std::io::pipe().unwrap();
+    let server_thread = std::thread::spawn(move || {
+        let mut s = Server::new(Box::new(Headless::new(app_session())));
+        s.serve(std::io::BufReader::new(stdin), stdout).unwrap();
+    });
+    let mut replies = std::io::BufReader::new(from_server);
+    // The next message about request `id`, progress too.
+    let mut next = |id: u64| loop {
+        let mut line = String::new();
+        assert!(replies.read_line(&mut line).unwrap() > 0, "the server ended without answering {id}");
+        let message: Value = serde_json::from_str(&line).unwrap();
+        if message["method"] == "notifications/progress" || message["id"] == id {
+            return message;
+        }
+    };
+    let source = "solid.box({ length: 10, width: 10, height: 10 });\nwhile (true) {}";
+    let call = json!({"name": "run_script", "arguments": {"source": source, "dry_run": true}, "_meta": {"progressToken": "p"}});
+    writeln!(to_server, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": call})).unwrap();
+    assert_eq!(next(1)["method"], "notifications/progress");
+    writeln!(to_server, "{}", json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}})).unwrap();
+    let mut answer = |id: u64| loop {
+        let message = next(id);
+        if message["id"] == id {
+            return message["result"].clone();
+        }
+    };
+    let reply = answer(1);
+    let body: Value = serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!((&body["ok"], &body["dry_run"]), (&json!(false), &json!(true)), "{body}");
+
+    // The first checkpoint of the session was the dry run's own: used up, not still held.
+    let back = json!({"name": "execute", "arguments": {"command": "edit.restore_checkpoint", "params": {"checkpoint": 1, "keep": true}}});
+    writeln!(to_server, "{}", json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": back})).unwrap();
+    let gone = answer(2);
+    writeln!(to_server, "{}", json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "measure", "arguments": {}}})).unwrap();
+    let measured = answer(3);
+    drop(to_server);
+    server_thread.join().unwrap();
+    assert!(gone["isError"] == true && gone.to_string().contains("no checkpoint 1"), "{gone}");
+    let measured: Value = serde_json::from_str(measured["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(measured["body_count"], 0, "the box is undone: {measured}");
+}
+
 /// `--structured`: every result also carries its reply as data, built from the text every tool
 /// already returns, so a program (the Python client) reads the same tools an agent does, and a
 /// new tool needs no change. Off by default: chat clients get exactly what they got before.
