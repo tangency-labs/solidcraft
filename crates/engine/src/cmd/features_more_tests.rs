@@ -737,6 +737,25 @@ fn rib_draft_keeps_the_sketch_thickness_and_follows_the_pull() {
     }
 }
 
+/// A wall 80 long and 16 high on an 85 long plate, its front sloping down to the plate's top corner. The
+/// run from each end of the chain was found a hair inside the curve and laid off from the end, which
+/// left a step about 0.01 mm high in the wall's outline there, and drafts from about 5.6° (less on a
+/// thicker plate) were refused: "an edge of its offset closes to nothing".
+#[test]
+fn rib_draft_on_a_wall_that_slopes_down_to_a_plate() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 85, "width": 14, "height": 8, "corner": [0, 0, -8]}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 7, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "R"}));
+    run(&mut s, "sketch.line", json!({"points": [[80, 0], [80, 16], [40, 16], [0, 0]], "ids": ["l1", "l2", "l3"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.rib", json!({"sketch": "R", "curves": ["l1", "l2", "l3"], "thickness": 4, "draft": "6 deg"}));
+    // Above the plate: from x = 2.5 z to 80, and 4 - 2 z tan(6°) wide, for z from 0 to 16.
+    let t = 6.0_f64.to_radians().det_tan();
+    let wall = 3840.0 - 20480.0 * t + 20480.0 * t / 3.0;
+    let expected = 85.0 * 14.0 * 8.0 + wall;
+    assert!(rel(volume(&mut s), expected) < 1e-7, "{} for {expected}", volume(&mut s));
+}
+
 #[test]
 fn rib_draft_tapers_both_sides_of_sampled_normal_curves() {
     for (command, curve) in [

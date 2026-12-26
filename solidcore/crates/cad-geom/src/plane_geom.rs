@@ -130,6 +130,13 @@ impl PlaneGeom for Plane {
     }
 }
 
+/// A run of length `run` along the unit direction `across`, found from `inset`, a point just in from
+/// the curve's end `tip`, measured from the end itself; never behind it.
+#[must_use]
+pub fn run_from_tip(run: f64, tip: Vec2, inset: Vec2, across: Vec2) -> f64 {
+    (run + (inset - tip).dot(across)).max(0.0)
+}
+
 /// World points comparing a run across a sketch plane at a curve's tip and just in from it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EdgeRunProbes {
