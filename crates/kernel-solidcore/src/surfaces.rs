@@ -2193,7 +2193,8 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
     if body.is_surface() {
         let meetings = meetings(body)?;
         if let Some(first) = meetings.first() {
-            return thicken_sheet_by_sheet(body, &meetings, first.at, thickness, symmetric);
+            return thicken_sheet_by_sheet(body, &meetings, first.at, thickness, symmetric)
+                .map_err(|refused| with_ways_out(body, symmetric, refused));
         }
     }
     imp::thicken(body, thickness, symmetric).or_else(|refused| {
@@ -2204,8 +2205,27 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
             crate::rigor::worded_by_rigor();
             return Err(refused);
         }
-        flat_walls(body, thickness, symmetric).ok_or(refused)
+        flat_walls(body, thickness, symmetric).ok_or_else(|| with_ways_out(body, symmetric, refused))
     })
+}
+
+/// `refused`, the kernel's failure to thicken the sheet `body`, with what else to try where it has
+/// two faces or more, each flat or a cylinder's. Thickened one by one, half to each side, every
+/// face's wall reaches over its neighbours' at the seams, so Combine joins them into one solid
+/// (#41784); to one side only, two walls can meet in no more than a line. Where one side of the
+/// sheet is refused the other may build. Any other refusal, one that says what to change among
+/// them, is left as it is, and so is one that has these words already, from a sheet of `body`
+/// thickened by itself.
+fn with_ways_out(body: &Body, symmetric: bool, refused: KernelError) -> KernelError {
+    const ONE_BY_ONE: &str = "; Unstitch the surface, thicken its faces one by one, half to each side (Symmetric), and join the walls with Combine";
+    let unsaid = matches!(&refused, KernelError::Wrapper { note, .. } if !note.contains(ONE_BY_ONE));
+    let faces = body.face_count();
+    let plain = |face: usize| body.planar_face(face).is_some() || crate::topo::cylinder_face(body, face).is_some();
+    if !unsaid || !body.is_surface() || faces < 2 || !(0..faces).all(plain) {
+        return refused;
+    }
+    let other_side = if symmetric { "" } else { ", or try the other side" };
+    crate::failure::and_said(refused, &format!("{ONE_BY_ONE}{other_side}"))
 }
 
 /// [`thicken`] of a sheet of flat faces SMLib refuses, built face by face as

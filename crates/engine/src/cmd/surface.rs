@@ -6864,6 +6864,60 @@ mod tests {
         }
     }
 
+    /// Six 50 mm floors with six 20 mm walls on their seams, half of them given facing the other
+    /// way, sewn and thickened by 0.5: the kernel refuses that sheet on either side, and the refusal
+    /// names a way out that builds. Unstitched, each face thickened by a quarter of a millimetre
+    /// both ways, and joined, they are one solid: 6 x 1250 + 6 x 500 mm³ less what the walls share.
+    /// A wall runs 0.25 deep into the floors along its 50 mm, 0.5 wide on the three inner seams and
+    /// 0.25 wide on the three at the rim. At three corners two walls share a 0.25 x 0.25 post,
+    /// 19.75 high above the floors.
+    #[test]
+    fn thicken_refused_on_a_stitched_grid_names_a_way_that_builds() {
+        let sheets: [FlatSheet; 12] = [
+            ("F00", [0, 0, 0], [1, 0, 0], [0, 1, 0], [50, 50]),
+            ("F01", [0, 50, 0], [0, 1, 0], [1, 0, 0], [50, 50]),
+            ("F02", [0, 100, 0], [0, 1, 0], [1, 0, 0], [50, 50]),
+            ("F10", [50, 0, 0], [0, 1, 0], [1, 0, 0], [50, 50]),
+            ("F11", [50, 50, 0], [0, 1, 0], [1, 0, 0], [50, 50]),
+            ("F12", [50, 100, 0], [0, 1, 0], [1, 0, 0], [50, 50]),
+            ("W01", [0, 50, 0], [0, 1, 0], [0, 0, -1], [50, 20]),
+            ("W02", [0, 100, 0], [0, 1, 0], [0, 0, 1], [50, 20]),
+            ("W10", [50, 0, 0], [0, 1, 0], [0, 0, 1], [50, 20]),
+            ("W11", [50, 50, 0], [0, 1, 0], [0, 0, 1], [50, 20]),
+            ("V02", [0, 100, 0], [1, 0, 0], [0, 0, 1], [50, 20]),
+            ("V10", [50, 0, 0], [1, 0, 0], [0, 0, 1], [50, 20]),
+        ];
+        let mut s = Session::default();
+        flat_sheets(&mut s, &sheets);
+        for sheet in ["F00", "F01", "W11", "W10", "V02", "F11"] {
+            run(&mut s, "surface.reverse_normal", json!({"body": sheet}));
+        }
+        let order = ["F00", "F01", "V10", "W02", "W11", "F02", "W10", "F10", "W01", "V02", "F11", "F12"];
+        run(&mut s, "surface.stitch", json!({"bodies": order, "allow_open": true}));
+        let way_out = "Unstitch the surface, thicken its faces one by one, half to each side (Symmetric), and join the walls with Combine";
+        let thicken = |thickness: f64, symmetric: bool| json!({"bodies": ["F00"], "thickness": thickness, "symmetric": symmetric});
+        for (thickness, symmetric) in [(0.5, false), (-0.5, false), (1.0, true)] {
+            let said = s.execute("surface.thicken", &thicken(thickness, symmetric)).unwrap_err().to_string();
+            assert_eq!(said.matches(way_out).count(), 1, "{said}");
+            assert_eq!(said.contains("the other side"), !symmetric, "{said}");
+        }
+
+        run(&mut s, "surface.unstitch", json!({"body": "F00"}));
+        let faces: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.to_string()).collect();
+        assert_eq!(faces.len(), 12);
+        let walls: Vec<String> = (0..faces.len()).map(|i| format!("Wall {i}")).collect();
+        for (face, wall) in faces.iter().zip(&walls) {
+            run(&mut s, "surface.thicken", json!({"bodies": [face], "thickness": 0.5, "symmetric": true, "body_name": wall}));
+        }
+        run(&mut s, "solid.combine", json!({"operation": "join", "target": walls[0], "tools": walls[1..]}));
+        let state = s.world_state().unwrap();
+        let solids: Vec<&str> = state.bodies.iter().filter(|b| !b.is_surface()).map(|b| b.name.as_ref()).collect();
+        assert_eq!(solids, ["Wall 0"], "one piece");
+        let shared = 0.25 * 50.0 * (3.0 * 0.5 + 3.0 * 0.25) + 3.0 * 0.25 * 0.25 * 19.75;
+        let made = volume(&s, &walls[0]);
+        assert!((made - (10_500.0 - shared)).abs() < 1e-6, "{made}");
+    }
+
     /// #38412: `stitched-floors-one-over-0.71.0.sc`, the four sheets of the test above picked A, B,
     /// W1, W2, stitched and the two floors offset by 1, saved by SolidCraft 0.71.0: B faces down,
     /// so `Up` reaches from z = -1 to 1. A Stitch without the marker is sewn as it was, on opening
