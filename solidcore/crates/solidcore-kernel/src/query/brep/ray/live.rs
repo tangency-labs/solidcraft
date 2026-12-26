@@ -22,7 +22,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use super::{cache_handle, face_surface_cache, prepare_surface_cache, FaceBuildMarks};
+use super::{cache_handle, face_surface_cache, prepare_surface_cache, FaceBuildMarks, SpareCaches};
 use crate::curve::curve::Curve;
 use crate::error::query::QueryFailure;
 use crate::error::{EntityRef, Result, SolidError};
@@ -213,11 +213,17 @@ impl KeptFaceCaches {
     /// not, so each answers as the cache a build now would make.
     pub fn retain_faces(&self, mut keep: impl FnMut(FaceId) -> bool) {
         if let Some((key, mut caches)) = self.kept.take() {
-            let FaceCaches { kept, lent, marks } = &mut caches;
+            let FaceCaches {
+                kept,
+                lent,
+                marks,
+                spare,
+            } = &mut caches;
             kept.retain(|&face, _| keep(face));
             lent.retain(|face, _| kept.contains_key(face));
             // (a dropped face's marks go with its cache: the next build marks it afresh)
             marks.retain(|face, _| kept.contains_key(face));
+            *spare = SpareCaches::default();
             self.kept.set(Some((key, caches)));
         }
     }
@@ -740,9 +746,27 @@ pub struct FaceCaches {
     /// What each kept cache was built against (#28544): a cache whose marks no longer
     /// hold is dropped before it is read ([`FaceCaches::drop_if_stale`]).
     marks: BTreeMap<FaceId, FaceBuildMarks>,
+    /// The caches the operations before this one built ([`FaceCaches::for_next_solve`]).
+    spare: SpareCaches,
 }
 
 impl FaceCaches {
+    /// Not upstream (#24801): the caches of the next operation on the same B-rep. No face has
+    /// a kept cache, as in new ones, but a cache these or earlier ones built is not built
+    /// again while the face's trims and tolerances are the ones it was built against. Unlike
+    /// handing the kept caches on, the operation does not see them before it would have
+    /// built its own, so it goes as it would on its own. Between the operations nothing else
+    /// of the B-rep may change.
+    #[must_use]
+    pub fn for_next_solve(self) -> Self {
+        let mut next = Self {
+            spare: self.spare,
+            ..Self::default()
+        };
+        next.spare.add(self.kept, self.marks);
+        next
+    }
+
     /// None made yet.
     #[must_use]
     pub fn new() -> Self {
@@ -772,6 +796,7 @@ impl FaceCaches {
         self.kept.clear();
         self.lent.clear();
         self.marks.clear();
+        self.spare = SpareCaches::default();
     }
 
     /// Drops the face's kept cache, its lent copy and its marks when the face's trims or
@@ -802,6 +827,12 @@ impl FaceCaches {
     fn mark_built(&mut self, b: &Brep, face: FaceId) -> Result<()> {
         self.marks.insert(face, FaceBuildMarks::of(b, face)?);
         Ok(())
+    }
+
+    /// How many caches wait for the operation to ask for them.
+    #[cfg(test)]
+    pub(super) fn spare_len(&self) -> usize {
+        self.spare.0.len()
     }
 
     /// The face's kept cache, to change in a test (its lent copy is dropped).
@@ -900,17 +931,31 @@ impl<'a> BrepFaceServices<'a> {
         {
             return cache.map_handles(map);
         }
-        let cache = prepare_surface_cache(
-            k,
-            self.brep
-                .try_borrow_mut()
-                .map_err(borrow_conflict)?
-                .edit()?,
-            face,
-        )?;
+        let spare = {
+            let brep = self.brep.try_borrow().map_err(borrow_conflict)?;
+            let mut caches = self.caches.try_borrow_mut().map_err(borrow_conflict)?;
+            caches.spare.take(&brep, face)?
+        };
+        let cache = match spare {
+            Some(cache) => cache,
+            None => prepare_surface_cache(
+                k,
+                self.brep
+                    .try_borrow_mut()
+                    .map_err(borrow_conflict)?
+                    .edit()?,
+                face,
+            )?,
+        };
         let result = cache.map_handles(map)?;
         self.keep(face, cache)?;
         Ok(result)
+    }
+
+    /// Asks for the face's cache, as a solve does.
+    #[cfg(test)]
+    pub(super) fn cache_for_test(&self, k: &Kernel, face: FaceId) {
+        self.cache(k, face).unwrap();
     }
 
     /// [`FaceCaches::drop_if_stale`] on this services' B-rep.

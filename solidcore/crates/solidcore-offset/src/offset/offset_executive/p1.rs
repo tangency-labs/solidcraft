@@ -2058,6 +2058,9 @@ impl OffsetExecutive {
         let min_distance = self.offset_distance * 0.95;
         let mut delete_faces = Vec::new();
         let mut original_cache = None;
+        // Not upstream (#24801): the original's face caches are built once for all the
+        // solves on it, not for each.
+        let mut preparation = crate::query::brep::RayPreparation::default();
         // SmBrep::GetEdges (unit topology.brep_p1): the m_pEdgeListHead list order
         for id in crate::topology::brep::p1::edges(result, None)? {
             let primary = present(eu::primary_edgeuse(result, id)?, EDGE_NO_EDGEUSE)?;
@@ -2072,7 +2075,8 @@ impl OffsetExecutive {
                 Some(made) => made,
                 empty => empty.insert(make_original_brep_cache(kernel, original)?),
             };
-            let solutions = solve_original_brep_point(kernel, original, cache, keys, point)?;
+            let solutions =
+                solve_original_brep_point(kernel, original, cache, keys, &mut preparation, point)?;
             original.set_editing_enabled(true);
             collect_excess_faces(
                 result,
@@ -2088,6 +2092,7 @@ impl OffsetExecutive {
             original,
             result,
             &mut original_cache,
+            &mut preparation,
             &mut delete_faces,
         )?;
         // All candidates are gathered in first-seen order, without duplicates.
@@ -2117,6 +2122,7 @@ impl OffsetExecutive {
         original: &mut Brep,
         result: &mut Brep,
         original_cache: &mut Option<(BrepCache, OriginalKeys)>,
+        preparation: &mut crate::query::brep::RayPreparation,
         delete_faces: &mut Vec<FaceId>,
     ) -> Result<()> {
         if !self.inset {
@@ -2163,7 +2169,8 @@ impl OffsetExecutive {
                     Some(made) => made,
                     empty => empty.insert(make_original_brep_cache(kernel, original)?),
                 };
-                let solutions = solve_original_brep_point(kernel, original, cache, keys, side)?;
+                let solutions =
+                    solve_original_brep_point(kernel, original, cache, keys, preparation, side)?;
                 original.set_editing_enabled(true);
                 let nearest = solutions
                     .as_slice()
@@ -5642,18 +5649,20 @@ pub(super) fn make_original_brep_cache(
 /// `pOriginal->BrepPointSolve(..)`. The face surfaces reach their faces' caches
 /// (`smsurf_GetSurfaceCache`, which may create UV trim curves on `original`): the
 /// read-only solve requests each missing cache or trim, which is prepared on
-/// `original` before the solve runs again from its start.
+/// `original` before the solve runs again from its start. `preparation` holds the caches
+/// that earlier solves on the unchanged `original` built, which are not built again.
 pub(super) fn solve_original_brep_point(
     kernel: &Kernel,
     original: &mut Brep,
     cache: &BrepCache,
     keys: &OriginalKeys,
+    preparation: &mut crate::query::brep::RayPreparation,
     point: Vec3,
 ) -> Result<SolutionArray<CacheObject>> {
-    let mut preparation = crate::query::brep::RayPreparation::default();
+    preparation.for_next_solve();
     loop {
         let objects = BrepObjects {
-            preparation: Some(&preparation),
+            preparation: Some(&*preparation),
             brep: original,
             // There is exactly one B-rep in this query adapter's local namespace.
             brep_id: crate::topology::BrepId::from_index(0),
@@ -8335,8 +8344,15 @@ mod tests {
         let mut original = Brep::new();
         let cache = BrepCache::new(crate::geom::a_object::BREP_TYPE).unwrap();
         let keys = OriginalKeys::new(&original).unwrap();
-        let e = solve_original_brep_point(&kernel, &mut original, &cache, &keys, Vec3::ZERO)
-            .unwrap_err();
+        let e = solve_original_brep_point(
+            &kernel,
+            &mut original,
+            &cache,
+            &keys,
+            &mut crate::query::brep::RayPreparation::default(),
+            Vec3::ZERO,
+        )
+        .unwrap_err();
         assert_eq!(
             e.operation(),
             "intersect::topology_solver::p1::TopologyObjects::brep_trees"

@@ -34,7 +34,7 @@ use crate::query::api_queries::{
     closest_to_members, closest_to_points, face_classify_uv, face_normal_at_uv,
     face_parameters_at_point, Probe,
 };
-use crate::query::brep::{evaluate_surface_normal, BrepClassifier};
+use crate::query::brep::{evaluate_surface_normal, BrepClassifier, RayPreparation};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep_cache::BrepCache;
@@ -56,7 +56,14 @@ fn on_body(
     point: Point3,
     hit: f64,
 ) -> Result<bool> {
-    let solutions = solve_original_brep_point(kernel, body, &cache.0, &cache.1, point)?;
+    let solutions = solve_original_brep_point(
+        kernel,
+        body,
+        &cache.0,
+        &cache.1,
+        &mut RayPreparation::default(),
+        point,
+    )?;
     Ok(solutions
         .as_slice()
         .first()

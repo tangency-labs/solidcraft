@@ -311,7 +311,7 @@ use crate::nurbs::b_spline_surface_n_lib::p2::{EvaluateFlags, OrientType};
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::{gamma, NOW, NOZ};
 use crate::nurbs::nurbs_crv::is_clamped;
-use crate::query::brep::BrepFaceServices;
+use crate::query::brep::{BrepFaceServices, FaceCaches};
 use crate::query::distance_bound::bspline_curve_distance_lower_bound;
 use crate::query::edge::ClosestPoint;
 use crate::surface::implicit::{AnalyticSupport, Implicit};
@@ -3985,8 +3985,10 @@ pub fn make_edges_on_analytics_exact(
     let deg20_rad = 20.0 * PI / 180.0;
     let margin = tol + 2.0 * approx_tol3d(k, ssi_tol);
     let mut exact_edges: Vec<ExactEdge> = Vec::new();
+    // Not upstream (#24801): a face's cache is built once for all its edges, not for each.
+    let mut caches = FaceCaches::new();
     for e in bp1::edges(b, None)? {
-        if let Some(x) = exact_edge(k, b, e, tol, ssi_tol, deg20_rad, margin)? {
+        if let Some(x) = exact_edge(k, b, e, tol, ssi_tol, deg20_rad, margin, &mut caches)? {
             exact_edges.push(x);
         }
     }
@@ -4066,6 +4068,9 @@ pub fn make_edges_on_analytics_exact(
 /// `exact_piece`'s [`SolidError::NotConverged`] is its turn-count guard, not a failed
 /// match: the STEP parameters it counts come from the conic's own inversion, within a
 /// turn, so only a broken conic reaches it, and that propagates.
+///
+/// `caches` holds the face caches the earlier edges' intersections built.
+#[allow(clippy::too_many_arguments)]
 fn exact_edge(
     k: &mut Kernel,
     b: &mut Brep,
@@ -4074,6 +4079,7 @@ fn exact_edge(
     ssi_tol: f64,
     deg20_rad: f64,
     margin: f64,
+    caches: &mut FaceCaches,
 ) -> Result<Option<ExactEdge>> {
     let use_surface_edges = [false, false];
     let Some(curve) = topo_edge::curve(b, e)? else {
@@ -4115,20 +4121,24 @@ fn exact_edge(
     let domain1 = s1.natural_uv_domain_with_nurb(k)?;
     let domain2 = s2.natural_uv_domain_with_nurb(k)?;
     // The surfaces' own intersection: none found (tangent surfaces) leaves the edge.
-    let exact = match s1.global_surface_intersect_with_context(
+    let mut services =
+        BrepFaceServices::with_caches(&mut *b, core::mem::take(caches).for_next_solve());
+    let exact = s1.global_surface_intersect_with_context(
         k,
         [
             Some(CacheObject::Surface(f0)),
             Some(CacheObject::Surface(f1)),
         ],
-        &mut BrepFaceServices::new(&mut *b),
+        &mut services,
         &domain1,
         &s2,
         &domain2,
         use_surface_edges,
         Some(ssi_tol),
         Some(deg20_rad),
-    ) {
+    );
+    *caches = services.into_caches();
+    let exact = match exact {
         Ok(exact) => exact,
         Err(
             err @ (SolidError::Unported { .. }

@@ -59,6 +59,44 @@ pub struct RayPreparation {
     attempted: BTreeSet<PreparationRequest>,
     failed_trims: BTreeSet<EdgeuseId>,
     surface_caches: BTreeMap<FaceId, SurfaceCache<CacheObject>>,
+    /// What each of `surface_caches` was built against.
+    marks: BTreeMap<FaceId, FaceBuildMarks>,
+    /// The caches the solves before this one built ([`RayPreparation::for_next_solve`]).
+    spare: SpareCaches,
+}
+
+/// Not upstream (#24801): face caches that earlier solves on a B-rep built, each with what it
+/// was built against. A solve does not see them: one only takes the place of the build the
+/// solve would otherwise make of that face's cache, and only while the face still has the
+/// trims and tolerances of its marks, so every solve goes as it would on its own.
+#[derive(Debug, Default)]
+struct SpareCaches(BTreeMap<FaceId, (SurfaceCache<CacheObject>, FaceBuildMarks)>);
+
+impl SpareCaches {
+    /// Adds the built ones of `caches` that have marks, in place of any older ones.
+    fn add(
+        &mut self,
+        caches: BTreeMap<FaceId, SurfaceCache<CacheObject>>,
+        mut marks: BTreeMap<FaceId, FaceBuildMarks>,
+    ) {
+        for (face, cache) in caches {
+            if let Some(marks) = marks.remove(&face).filter(|_| cache.tree().is_some()) {
+                self.0.insert(face, (cache, marks));
+            }
+        }
+    }
+
+    /// The face's cache, taken, when its marks still hold on `b`.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology reads.
+    fn take(&mut self, b: &Brep, face: FaceId) -> Result<Option<SurfaceCache<CacheObject>>> {
+        match self.0.remove(&face) {
+            Some((cache, marks)) if marks.hold(b, face)? => Ok(Some(cache)),
+            _ => Ok(None),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -71,6 +109,16 @@ pub enum PreparationRequest {
 }
 
 impl RayPreparation {
+    /// Not upstream (#24801): the preparation of the next solve on the same B-rep. It starts
+    /// as empty as a new one, but a cache this one or an earlier one built is not built again
+    /// while the face's trims and tolerances are the ones it was built against. Between the
+    /// solves nothing else of the B-rep may change.
+    pub fn for_next_solve(&mut self) {
+        let last = core::mem::take(self);
+        self.spare = last.spare;
+        self.spare.add(last.surface_caches, last.marks);
+    }
+
     pub(crate) fn request_trim(&self, b: &Brep, edgeuse: EdgeuseId) {
         self.trim_brep.set(core::ptr::from_ref(b) as usize);
         self.pending.set(Some(PreparationRequest::UvTrim(edgeuse)));
@@ -119,8 +167,12 @@ impl RayPreparation {
                 }
             }
             PreparationRequest::SurfaceCache(face) => {
-                self.surface_caches
-                    .insert(face, prepare_surface_cache(k, b, face)?);
+                let cache = match self.spare.take(b, face)? {
+                    Some(cache) => cache,
+                    None => prepare_surface_cache(k, b, face)?,
+                };
+                self.marks.insert(face, FaceBuildMarks::of(b, face)?);
+                self.surface_caches.insert(face, cache);
             }
         }
         Ok(())
@@ -1161,6 +1213,60 @@ mod tests {
             preparation.prepare(&k, &mut b, request),
             Err(SolidError::InvalidInput { .. })
         ));
+    }
+
+    /// #24801: the next solve's preparation asks for a face's cache as a new one does, and
+    /// is then given the cache the last solve built while the face's trims are the same; a
+    /// trim made anew has the cache built again. The same holds of [`FaceCaches`].
+    #[test]
+    fn the_next_solve_takes_a_built_cache_only_while_its_marks_hold() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_cylinder(&mut k, Point3::ZERO, 5.0, 20.0)
+                .unwrap();
+        let face = *b.face_list().first().unwrap();
+        let request = PreparationRequest::SurfaceCache(face);
+        let mut preparation = RayPreparation::default();
+        preparation.prepare(&k, &mut b, request).unwrap();
+        let built = format!("{:?}", preparation.surface_cache(face).unwrap());
+
+        // not seen before it is asked for, as in a new preparation
+        preparation.for_next_solve();
+        assert!(preparation.prepared_cache(face).is_none());
+        assert!(matches!(
+            preparation.surface_cache(face),
+            Err(SolidError::PreparationRequired { .. })
+        ));
+        assert_eq!(preparation.take_request(), Some(request));
+        assert_eq!(preparation.spare.0.len(), 1);
+        preparation.prepare(&k, &mut b, request).unwrap();
+        assert!(preparation.spare.0.is_empty(), "the built cache was taken");
+        let taken = format!("{:?}", preparation.surface_cache(face).unwrap());
+        assert_eq!(taken, built);
+        let fresh = format!("{:?}", prepare_surface_cache(&k, &mut b, face).unwrap());
+        assert_eq!(taken, fresh, "a build now makes the same cache");
+
+        // two solves on, still kept; a trim whose geometry is edited is not the marks' trim
+        preparation.for_next_solve();
+        preparation.for_next_solve();
+        assert_eq!(preparation.spare.0.len(), 1);
+        let lu = crate::topology::face::p4::upward_loopuses(&b, face, false, None).unwrap()[0];
+        let eu = crate::topology::loopuse::edgeuses(&b, lu, None, None).unwrap()[0];
+        let holder = eu1::uv_trim_curve(&b, eu).unwrap().1.unwrap();
+        b.edgeuse_mut(holder).unwrap().uv_trim_curve = None;
+        eu3::get_or_create_uv_trim_curve(&k, &mut b, eu, false, false, true).unwrap();
+        assert!(preparation.spare.take(&b, face).unwrap().is_none());
+
+        // the services' caches
+        let services = BrepFaceServices::new(&mut b);
+        services.cache_for_test(&k, face);
+        let caches = services.into_caches().for_next_solve();
+        assert!(caches.is_empty());
+        assert_eq!(caches.spare_len(), 1);
+        let services = BrepFaceServices::with_caches(&mut b, caches);
+        services.cache_for_test(&k, face);
+        let caches = services.into_caches();
+        assert_eq!((caches.len(), caches.spare_len()), (1, 0));
     }
 
     /// A cache handle decodes to its entity without a map of the B-rep's uses: every
