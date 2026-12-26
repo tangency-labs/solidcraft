@@ -4011,3 +4011,65 @@ fn a_sheet_round_with_three_faces_off_saved_by_0_71_0_is_said_and_refused_when_r
     let total: f64 = rebuilt.iter().sum();
     assert!(rel(total, 1200.0 + 76.0 * PI) < 1e-6, "{total}");
 }
+
+#[test]
+fn a_ball_on_a_plate_distance_angle_chamfer_refusal_names_a_distance_that_builds() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-40, -40, -40], "length": 40, "width": 80, "height": 80, "operation": "new", "body_name": "A"}));
+    run(&mut s, "solid.sphere", json!({"center": [-3, 0, 0], "radius": 5, "operation": "join", "targets": ["A"]}));
+    let before = volume(&mut s);
+    let msg = s.execute("solid.chamfer", &json!({"edges": [[0, 2.4, 3.2]], "distance": 3, "angle": "45 deg"})).unwrap_err().to_string();
+    let named: f64 = msg
+        .split_once("the largest distance that fits is ")
+        .and_then(|(_, rest)| rest.split_once(" mm"))
+        .and_then(|(n, _)| n.parse().ok())
+        .unwrap_or_else(|| panic!("no distance named: {msg}"));
+    assert!(named > 0.3 && named < 0.4, "expected tightened fit around 0.346 mm, got {named} ({msg})");
+    assert!((volume(&mut s) - before).abs() < 1e-9);
+    run(&mut s, "solid.chamfer", json!({"edges": [[0, 2.4, 3.2]], "distance": named, "angle": "45 deg"}));
+    assert!(volume(&mut s) > before);
+}
+
+#[test]
+fn a_bar_sunk_in_a_plate_distance_angle_chamfer_refusal_names_a_distance_that_builds() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-40, -40, -20], "length": 40, "width": 80, "height": 40, "operation": "new", "body_name": "A"}));
+    run(&mut s, "solid.cylinder", json!({"base": [-3, 0, -20], "radius": 5, "height": 40, "axis": "Z", "operation": "join", "targets": ["A"]}));
+    let before = volume(&mut s);
+    let msg = s.execute("solid.chamfer", &json!({"edges": [[0, 4, 0]], "distance": 3, "angle": "30 deg", "flip": true})).unwrap_err().to_string();
+    let named: f64 = msg
+        .split_once("the largest distance that fits is ")
+        .and_then(|(_, rest)| rest.split_once(" mm"))
+        .and_then(|(n, _)| n.parse().ok())
+        .unwrap_or_else(|| panic!("no distance named: {msg}"));
+    assert!(named > 1.7 && named < 1.9, "expected tightened fit around 1.841 mm, got {named} ({msg})");
+    assert!((volume(&mut s) - before).abs() < 1e-9);
+    run(&mut s, "solid.chamfer", json!({"edges": [[0, 4, 0]], "distance": named, "angle": "30 deg", "flip": true}));
+    assert!(volume(&mut s) > before);
+}
+
+#[test]
+fn a_proud_bar_on_a_plate_distance_angle_chamfer_refusal_names_a_distance_that_builds() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-18, -9, 0], "length": 18, "width": 18, "height": 10, "operation": "new", "body_name": "A"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [1.4134405027426902, 0, 0], "axis": [0, 0, 1], "radius": 3, "height": 10, "operation": "new", "body_name": "B"}),
+    );
+    run(&mut s, "solid.combine", json!({"target": "A", "tools": ["B"], "operation": "join"}));
+    let before = volume(&mut s);
+    let msg = s
+        .execute("solid.chamfer", &json!({"edges": [[0, 2.64616438363275, 5]], "distance": 4.528, "angle": "30 deg", "flip": true}))
+        .unwrap_err()
+        .to_string();
+    let named: f64 = msg
+        .split_once("the largest distance that fits is ")
+        .and_then(|(_, rest)| rest.split_once(" mm"))
+        .and_then(|(n, _)| n.parse().ok())
+        .unwrap_or_else(|| panic!("no distance named: {msg}"));
+    assert!(named > 3.8 && named < 4.05, "expected tightened fit around 3.975 mm, got {named} ({msg})");
+    assert!((volume(&mut s) - before).abs() < 1e-9);
+    run(&mut s, "solid.chamfer", json!({"edges": [[0, 2.64616438363275, 5]], "distance": named, "angle": "30 deg", "flip": true}));
+    assert!(volume(&mut s) > before);
+}

@@ -44695,3 +44695,38 @@ fn a_shell_whose_end_wall_holds_the_last_piece_of_a_round_builds() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+#[test]
+fn distance_angle_chamfer_refusal_does_not_name_an_unbuildable_section_limit() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+
+    // A ball of radius 5 joined to a plate, chamfered 3 mm at 45 degrees: the section alone
+    // stops near 0.699 mm, which still fails downstream in the solver. The refusal must not
+    // name that unbuildable distance (size == 0.0 lets the caller search for what builds).
+    let plate = make_box([-40.0, -40.0, -40.0], [40.0, 80.0, 80.0]).unwrap();
+    let ball = solidcore_ops::make_sphere([-3.0, 0.0, 0.0], 5.0).unwrap();
+    let body = boolean(plate, ball, BooleanOp::Union).unwrap().unwrap();
+    let e = edge_at(&body, [0.0, 2.4, 3.2]);
+    let err = chamfer_sides_facing(
+        &body,
+        &[e],
+        3.0,
+        ChamferSecond::Angle(45.0_f64.to_radians()),
+        [0.0, 0.0, 1.0],
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::TooLarge {
+                size,
+                kind: FitKind::Distance,
+                why: Some(solidcore_ops::RoomReason::RailLeavesFace),
+                ..
+            } if size == 0.0
+        ),
+        "expected unsized TooLarge when section limit does not build, got {err:?}"
+    );
+}
