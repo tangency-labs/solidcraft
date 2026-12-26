@@ -22,8 +22,8 @@
 //! not resolved is the error's `operation` text instead of an `smos_ErrorMessage` report.
 //! `SmBrep::MakeFaceFromLoopOnFace` is not ported: a face that comes apart is built with one
 //! `MakeFaceWithCurves` per outer loop (each a sheet of its own, as the fork's
-//! `SplitDisconnectedShells` leaves them), and one that comes apart and keeps holes as well
-//! is not resolved (`SM_ERR_BAD_INTERSECTIONS`). No recursion; every loop is bounded by the
+//! `SplitDisconnectedShells` leaves them), each with the holes that lie in it
+//! (`pieces_with_their_holes`). No recursion; every loop is bounded by the
 //! face's edge uses and crossings. The fork's later a759622 ("an offset whose walls would
 //! meet is refused as such": every contact is examined before any crossing, and loops that
 //! touch without crossing fail with `SM_ERR_OFFSET_WALLS_TOUCH`) is built in, not 6169ea1's
@@ -111,8 +111,8 @@ use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::object::NotifyOperation;
 use crate::geom::point_set::PointContainment;
 use crate::geom::solution_array::SolutionType;
-use crate::geom::tol::ANG_TOL_DEG;
 use crate::geom::tol::{are_same, brep_zone_tol_3d, SmallTopoType};
+use crate::geom::tol::{ANG_TOL_DEG, USE_DEFAULT};
 use crate::geom::vector2d::Point2;
 use crate::intersect::api_intersectors::intersect_faces_read_only;
 use crate::intersect::point_class::{live_owned_surface_global_point_solve, PointClassType};
@@ -131,7 +131,7 @@ use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep::p2::ArenaNotifyState;
-use crate::topology::brep::p3::{delete_face_with_body_identity, DeleteFaceOptions};
+use crate::topology::brep::p3::{delete_face_with_body_identity, new_brep, DeleteFaceOptions};
 use crate::topology::brep::p5::{make_edge_in_face, EdgeInFace};
 use crate::topology::brep::p7::{
     make_face_with_curve_owners, make_face_with_curves, make_face_with_curves_with_kernel_context,
@@ -1841,6 +1841,143 @@ fn holes_outside_islands(
     Ok(())
 }
 
+/// The curves of the loops `chains` close into, each stretch its edge's curve and UV trim curve
+/// trimmed to it, for a face built from them; with the edge use each comes from.
+///
+/// # Errors
+///
+/// Those of the copies and the trims.
+fn loops_input(
+    kernel: &Kernel,
+    b: &Brep,
+    stretches: &[LoopStretch],
+    uvs: &[Curve],
+    chains: &[&Vec<usize>],
+) -> Result<(FaceCurvesInput, Vec<EdgeuseId>)> {
+    let mut input = FaceCurvesInput::default();
+    let mut curves_3d = Vec::new();
+    let mut uv_curves = Vec::new();
+    let mut sources = Vec::new();
+    for chain in chains {
+        input.loops.push(chain.len());
+        for &ss in *chain {
+            let stretch = at(stretches, ss)?;
+            let e = edge_of(b, stretch.edgeuse)?;
+            let mut curve_3d = edge_curve(b, e)?.copy(kernel)?;
+            let mut uv_curve = at(uvs, stretch.uv)?.copy(kernel)?;
+            let interval = common_trim_interval(
+                kernel,
+                &[&curve_3d, &uv_curve],
+                Extent1d::from_min_max(stretch.lo, stretch.hi),
+                OP,
+            )?;
+            trim_unsnapped(kernel, &mut curve_3d, interval, OP)?;
+            trim_unsnapped(kernel, &mut uv_curve, interval, OP)?;
+            curves_3d.push(Some(curve_3d));
+            sources.push(stretch.edgeuse);
+            uv_curves.push(uv_curve);
+            input
+                .orientations
+                .push(eu::orientation(b, stretch.edgeuse)?);
+        }
+    }
+    input.curves_3d = Some(curves_3d);
+    input.uv_curves = Some(uv_curves);
+    Ok((input, sources))
+}
+
+/// How many points of each of a hole's stretches [`pieces_with_their_holes`] places it by.
+const HOLE_SAMPLES: u32 = 8;
+
+/// (solidcraft#38170) The loops of each piece offset face `f` comes apart into: one of
+/// `outer_loops`, then the holes of `hole_loops` that lie in it. A hole near a corner of a face,
+/// grown by the wall, cuts that corner off; its offset is the corner and the rest, and another
+/// hole in the rest is the rest's.
+///
+/// A hole lies in a piece where a point of it is inside the piece's loop
+/// ([`contains_uv_point`], asked of the piece built alone in a B-rep of its own): one that runs
+/// out of the piece is cut there afterwards, as a hole that runs out of a whole face is.
+///
+/// # Errors
+///
+/// [`LoopCrossing::ComesApartAroundHole`] for a hole in no piece or in more than one; those of
+/// the pieces' construction and the point tests.
+#[allow(clippy::too_many_arguments)]
+fn pieces_with_their_holes(
+    kernel: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
+    stretches: &[LoopStretch],
+    uvs: &[Curve],
+    new_loops: &[Vec<usize>],
+    outer_loops: &[usize],
+    hole_loops: &[usize],
+    zone_tol: f64,
+) -> Result<Vec<Vec<usize>>> {
+    let mut pieces: Vec<Vec<usize>> = outer_loops.iter().map(|&ll| vec![ll]).collect();
+    if hole_loops.is_empty() {
+        return Ok(pieces);
+    }
+    // points of each hole
+    let mut points: Vec<(usize, Vec<Point2>)> = Vec::new();
+    for &hole in hole_loops {
+        let mut on_hole = Vec::new();
+        for &ss in at(new_loops, hole)? {
+            let stretch = at(stretches, ss)?;
+            for i in 0..HOLE_SAMPLES {
+                let along = (f64::from(i) + 0.5) / f64::from(HOLE_SAMPLES);
+                let t = stretch.lo + along * (stretch.hi - stretch.lo);
+                let uv = at(uvs, stretch.uv)?.evaluate_point(kernel, t)?;
+                on_hole.push(Point2::new(uv.x, uv.y));
+            }
+        }
+        points.push((hole, on_hole));
+    }
+    let mut lies_in: Vec<Option<usize>> = vec![None; hole_loops.len()];
+    for (at_piece, &outer) in outer_loops.iter().enumerate() {
+        kernel.check_cancelled(OP)?;
+        let mut alone = new_brep(kernel, USE_DEFAULT, USE_DEFAULT)?;
+        alone.set_editing_enabled(true);
+        alone.set_tolerance(b.tolerance());
+        let (input, _) = loops_input(kernel, b, stretches, uvs, &[at(new_loops, outer)?])?;
+        let surface = present(b.face(f)?.surface.as_ref(), FACE_NO_SURFACE)?.copy(kernel)?;
+        let mut state = ArenaNotifyState::new(&alone);
+        let region = alone.infinite_region();
+        let made = make_face_with_curves(
+            kernel,
+            &mut alone,
+            region,
+            input,
+            surface,
+            &b.face(f)?.uv_domain,
+            OrientType::Same,
+            Some(true),
+            &|face| loopuse::notify_ref(EntityRef::Face(face)),
+            &mut state.env(None),
+        )?;
+        let l = face_outer_loop(&alone, present(made.face, NO_NEW_FACE)?)?;
+        for ((_, on_hole), found) in points.iter().zip(&mut lies_in) {
+            for &uv in on_hole {
+                let inside = contains_uv_point(kernel, &mut alone, l, None, uv, zone_tol)?;
+                if inside.containment == PointContainment::Inside {
+                    if found.is_some() {
+                        return Err(unresolved(LoopCrossing::ComesApartAroundHole));
+                    }
+                    *found = Some(at_piece);
+                    break;
+                }
+            }
+        }
+    }
+    for ((hole, _), found) in points.iter().zip(lies_in) {
+        let Some(piece) = found else {
+            return Err(unresolved(LoopCrossing::ComesApartAroundHole));
+        };
+        at_mut(&mut pieces, piece)?.push(*hole);
+    }
+    Ok(pieces)
+}
+
 /// The edge loop of `face` (its `SM_OT_SAME` face use's first), for a face of one loop.
 fn face_outer_loop(b: &Brep, face: FaceId) -> Result<LoopId> {
     let mut fu = present(face::upward_faceuse(b, face)?, FACE_NO_FACEUSE)?;
@@ -3185,14 +3322,15 @@ impl OffsetExecutive {
             .filter(|ll| !islands.contains(ll))
             .collect();
         // (deviation: SmBrep::MakeFaceFromLoopOnFace is not ported, so a face that
-        // comes apart is made one face per outer loop, and only without holes; an island
-        // is made first, a face of its one loop, and the holes go to the face around it
-        // only where none lies inside an island)
+        // comes apart is made one face per outer loop, each with the holes that lie in it
+        // (solidcraft#38170, `pieces_with_their_holes`); an island is made first, a face of
+        // its one loop, and the holes go to the face around it only where none lies inside
+        // an island)
         // (not in the fork, solidcraft#34146) where the loops crossed themselves each hole knows
         // its outer loop, and each outer loop is made a face with its own holes
         if !self_cut
-            && (outer_loops.len() > 1 || alone && outer_loops.is_empty())
             && !hole_loops.is_empty()
+            && (alone && outer_loops.is_empty() || outer_loops.len() > 1 && !islands.is_empty())
         {
             return Err(unresolved(LoopCrossing::ComesApartAroundHole));
         }
@@ -3213,7 +3351,18 @@ impl OffsetExecutive {
                 face_loops.push((order, false));
             }
         } else if outer_loops.len() > 1 {
-            face_loops.extend(outer_loops.iter().map(|&ll| (vec![ll], false)));
+            let pieces = pieces_with_their_holes(
+                kernel,
+                b,
+                f,
+                &stretches,
+                &uvs,
+                &new_loops,
+                &outer_loops,
+                &hole_loops,
+                zone_tol,
+            )?;
+            face_loops.extend(pieces.into_iter().map(|piece| (piece, false)));
         } else if !outer_loops.is_empty() {
             face_loops.push((
                 outer_loops.iter().chain(&hole_loops).copied().collect(),
@@ -3229,7 +3378,6 @@ impl OffsetExecutive {
         let uv_domain = b.face(f)?.uv_domain;
         let mut new_faces: Vec<FaceId> = Vec::new();
         let mut island_faces: Vec<FaceId> = Vec::new();
-        let mut points_given = false;
         let mut edge_sources: BTreeMap<EdgeId, EdgeuseId> = BTreeMap::new();
         for (order, island) in &face_loops {
             if !*island && !island_faces.is_empty() {
@@ -3247,44 +3395,15 @@ impl OffsetExecutive {
                 )?;
                 island_faces.clear();
             }
-            let mut input = FaceCurvesInput {
-                loop_points: if *island || points_given {
-                    Vec::new()
-                } else {
-                    points_given = true;
-                    loop_points.clone()
-                },
-                ..FaceCurvesInput::default()
-            };
-            let mut curves_3d = Vec::new();
-            let mut uv_curves = Vec::new();
-            let mut curve_sources = Vec::new();
-            for &ll in order {
-                let chain = at(&new_loops, ll)?;
-                input.loops.push(chain.len());
-                for &ss in chain {
-                    let stretch = at(&stretches, ss)?;
-                    let e = edge_of(b, stretch.edgeuse)?;
-                    let mut curve_3d = edge_curve(b, e)?.copy(kernel)?;
-                    let mut uv_curve = at(&uvs, stretch.uv)?.copy(kernel)?;
-                    let interval = common_trim_interval(
-                        kernel,
-                        &[&curve_3d, &uv_curve],
-                        Extent1d::from_min_max(stretch.lo, stretch.hi),
-                        OP,
-                    )?;
-                    trim_unsnapped(kernel, &mut curve_3d, interval, OP)?;
-                    trim_unsnapped(kernel, &mut uv_curve, interval, OP)?;
-                    curves_3d.push(Some(curve_3d));
-                    curve_sources.push(stretch.edgeuse);
-                    uv_curves.push(uv_curve);
-                    input
-                        .orientations
-                        .push(eu::orientation(b, stretch.edgeuse)?);
-                }
+            let chains = order
+                .iter()
+                .map(|&ll| at(&new_loops, ll))
+                .collect::<Result<Vec<_>>>()?;
+            let (mut input, curve_sources) = loops_input(kernel, b, &stretches, &uvs, &chains)?;
+            // (the first face takes the points of the vertex loops)
+            if !*island {
+                input.loop_points = std::mem::take(&mut loop_points);
             }
-            input.curves_3d = Some(curves_3d);
-            input.uv_curves = Some(uv_curves);
             let new_surface =
                 present(b.face(f)?.surface.as_ref(), FACE_NO_SURFACE)?.copy(kernel)?;
             let region = b.infinite_region();
@@ -3349,31 +3468,7 @@ impl OffsetExecutive {
         // other way).
         let mut walled: Vec<Vec<usize>> = Vec::new();
         for chain in &floor_loops {
-            let mut input = FaceCurvesInput::default();
-            input.loops.push(chain.len());
-            let mut curves_3d = Vec::new();
-            let mut uv_curves = Vec::new();
-            let mut curve_sources = Vec::new();
-            for &ss in chain {
-                let stretch = at(&stretches, ss)?;
-                let e = edge_of(b, stretch.edgeuse)?;
-                let mut curve_3d = edge_curve(b, e)?.copy(kernel)?;
-                let mut uv_curve = at(&uvs, stretch.uv)?.copy(kernel)?;
-                let interval = common_trim_interval(
-                    kernel,
-                    &[&curve_3d, &uv_curve],
-                    Extent1d::from_min_max(stretch.lo, stretch.hi),
-                    OP,
-                )?;
-                trim_unsnapped(kernel, &mut curve_3d, interval, OP)?;
-                trim_unsnapped(kernel, &mut uv_curve, interval, OP)?;
-                curves_3d.push(Some(curve_3d));
-                curve_sources.push(stretch.edgeuse);
-                uv_curves.push(uv_curve);
-                input
-                    .orientations
-                    .push(eu::orientation(b, stretch.edgeuse)?);
-            }
+            let (input, curve_sources) = loops_input(kernel, b, &stretches, &uvs, &[chain])?;
             // (not in the fork, solidcore#3329) of an offset that opens faces (a shell), only a
             // region under an opening can be the cavity's floor; then a point inside the
             // region, just off it on the side the cavity would lie on. An offset that opens
@@ -3407,8 +3502,6 @@ impl OffsetExecutive {
             if !self.floor_is_cavity(kernel, original, b, f, &stretches, chain)? {
                 continue;
             }
-            input.curves_3d = Some(curves_3d);
-            input.uv_curves = Some(uv_curves);
             let new_surface =
                 present(b.face(f)?.surface.as_ref(), FACE_NO_SURFACE)?.copy(kernel)?;
             let region = b.infinite_region();

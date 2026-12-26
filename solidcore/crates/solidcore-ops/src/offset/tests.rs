@@ -26135,6 +26135,126 @@ fn a_hole_widening_through_a_leaning_side_shells() {
     }
 }
 
+/// solidcraft#38170: a hole near a corner cuts that corner off the hollow, whose top comes apart
+/// into the corner and the rest. With another hole in the rest the shell was refused: a box with one
+/// or two such corners, a block with a cut that leaves 5e-5 of it standing, its other hole beside
+/// the cut or in its floor, and a plate that a wide hole breaks out of the side of.
+///
+/// Each part is a box less its cut and holes. The hollow, open at the bottom, is the box moved in by
+/// the wall, less the cut and the holes grown by it: a grown hole takes its circle less the segments
+/// beyond the walls it runs out over, and over the cut it starts at the cut's floor.
+#[test]
+#[allow(clippy::disallowed_methods)] // the closed form, not ops geometry
+fn a_corner_a_hole_cuts_off_shells_beside_other_holes() {
+    type Hole = [f64; 3]; // x, y, radius
+    type Part = (&'static str, [f64; 3], f64, Option<[f64; 4]>, Vec<Hole>);
+
+    all_fixes();
+    // (box, wall, the cut's x from and to, its y from and its depth, holes)
+    let block = ([36.0, 25.0, 4.0], 0.5, Some([7.0, 15.0, 5.0e-5, 2.0]));
+    let corner = [1.4, 1.4, 0.6];
+    let parts: [Part; 5] = [
+        (
+            "box, one corner",
+            [40.0, 30.0, 8.0],
+            1.0,
+            None,
+            vec![[4.2, 4.2, 3.0], [25.0, 15.0, 4.0]],
+        ),
+        (
+            "box, two corners",
+            [40.0, 30.0, 8.0],
+            1.0,
+            None,
+            vec![[4.2, 4.2, 3.0], [35.8, 4.2, 3.0], [25.0, 15.0, 4.0]],
+        ),
+        (
+            "strip, beside the cut",
+            block.0,
+            block.1,
+            block.2,
+            vec![corner, [31.0, 18.0, 2.4]],
+        ),
+        (
+            "strip, in its floor",
+            block.0,
+            block.1,
+            block.2,
+            vec![corner, [11.0, 18.0, 2.0]],
+        ),
+        (
+            "plate",
+            [82.0, 40.0, 8.0],
+            1.0,
+            None,
+            vec![[33.0, 11.8, 26.0], [6.2, 33.8, 5.0], [70.0, 30.0, 4.0]],
+        ),
+    ];
+    let segment = |r: f64, d: f64| {
+        if d < r {
+            r * r * (d / r).acos() - d * (r * r - d * d).sqrt()
+        } else {
+            0.0
+        }
+    };
+    let mut failures = Vec::new();
+    for (what, [l, w, h], wall, cut, holes) in parts {
+        let mut b = make_box([0.0; 3], [l, w, h]).unwrap();
+        let mut take = |tool| {
+            let from = std::mem::replace(&mut b, make_box([0.0; 3], [1.0; 3]).unwrap());
+            b = crate::boolean::boolean(from, tool, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+        };
+        // the part's volume, or with `g` the wall the hollow's
+        let volume_in = |g: f64| {
+            let mut v = (l - 2.0 * g) * (w - 2.0 * g) * (h - g);
+            if let Some([from, to, off, deep]) = cut {
+                let wide = if g > 0.0 { w - 2.0 * g } else { w - off };
+                v -= (to - from + 2.0 * g) * wide * deep;
+            }
+            for &[x, y, r] in &holes {
+                let over = cut.is_some_and(|[from, to, ..]| (from..to).contains(&x));
+                let deep = h - g - if over { cut.unwrap()[3] } else { 0.0 };
+                let out: f64 = [x, l - x, y, w - y]
+                    .map(|d| segment(r + g, d - g))
+                    .iter()
+                    .sum();
+                v -= (PI * (r + g) * (r + g) - out) * deep;
+            }
+            v
+        };
+        if let Some([from, to, off, deep]) = cut {
+            take(make_box([from, off, h - deep], [to - from, w, h]).unwrap());
+        }
+        for &[x, y, r] in &holes {
+            take(make_cylinder([x, y, -1.0], r, h + 2.0).unwrap());
+        }
+        let solid = volume_in(0.0);
+        assert!(
+            rel(volume(&b), solid) < 1e-9,
+            "{what}: {} {solid}",
+            volume(&b)
+        );
+        let o = order(&b);
+        let open = face(&b, &o, |bx| {
+            bx.min().z.abs() < 1e-8 && bx.max().z.abs() < 1e-8
+        });
+        if let Err(e) = shell(&b, &o, &[open], -wall) {
+            failures.push(format!("{what}: {e}"));
+            continue;
+        }
+        let (got, want) = (volume(&b), solid - volume_in(wall));
+        if rel(got, want) > 1e-8
+            || !b.is_manifold_solid().unwrap()
+            || b.check(crate::CheckLevel::All).unwrap().failures > 0
+        {
+            failures.push(format!("{what}: {got} {want}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// #19551: two slots through a half-cylinder, with the front end open.
 /// Write A(r,z) for the area of the circular segment above z. The original
 /// volume is 76.62 A(40,0) minus the two slot bands times their width 2.82.
