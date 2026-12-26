@@ -1118,7 +1118,7 @@ mod tests {
                 }
             };
             let pair = |k: usize, p: SectionPoint| {
-                space_paired_points(&both, &joins, &[], k, p, 100)
+                space_paired_points(&both, &joins, &[], k, p, 100, false)
                     .unwrap()
                     .unwrap()
             };
@@ -1173,7 +1173,7 @@ mod tests {
     #[test]
     fn a_connector_at_a_loops_end_is_at_its_end() {
         let matched = |both: &[SpaceSection], connectors: &[Vec<SectionPoint>]| {
-            match_open_space_loft_sections(both, &[], connectors, 100)
+            match_open_space_loft_sections(both, &[], connectors, 100, false)
                 .unwrap()
                 .sections
         };
@@ -1208,7 +1208,7 @@ mod tests {
         let drawn = SpaceSection {
             spans: vec![last.reversed(), ring, first.reversed()],
         };
-        let shown = match_open_space_loft_sections(&[beside, drawn], &[], &[], 100)
+        let shown = match_open_space_loft_sections(&[beside, drawn], &[], &[], 100, false)
             .unwrap()
             .shown;
         let on_drawn: Vec<SectionPoint> = shown.iter().map(|c| c.points[1]).collect();
