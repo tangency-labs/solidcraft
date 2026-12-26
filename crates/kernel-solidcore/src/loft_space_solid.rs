@@ -1,0 +1,161 @@
+//! A solid loft through closed loops of 3D sketch curves that need not be flat (#32026), planar
+//! profiles beside them.
+//!
+//! The walls are Surface Loft's through the same sections (`surfaces::lofted_sheet_space`): the
+//! sections' own exact curves, paired by the one matcher closed sections have. Each end is closed
+//! over the walls' own free edges, as Patch closes a loop of a body's edges (`fill`): the exact
+//! plane where the loop is flat, else the smooth surface through it. Walls and caps are sewn along
+//! the edges they share. Nothing here computes geometry: it puts those steps in order, and checks
+//! what they made as a solid before it hands it on.
+
+use cad_geom::space_section::section_frame;
+use solidcore_record::{Plane, Vec3};
+use solidcraft_geom::prelude::*;
+
+use crate::body::Body;
+use crate::surfaces::{SpaceLoftSection, lofted_sheet_space, sheet_of, space_loft_section_closed};
+use crate::{KernelError, Result, record};
+
+/// How far apart (mm) the two ends must stay: ten times the finest tolerance a body has, as far
+/// as faces are sewn across.
+const ENDS_APART: f64 = 1e-5;
+
+/// At how many planes between each two sections, and before the first and past the last as far as
+/// the solid reaches there, it is cut to see that its walls and ends do not cross; fewer where it
+/// has many faces ([`crate::validity::passes_through_itself`]).
+const CUTS: u32 = 24;
+
+/// What to do instead, said after an end that could not be closed: only a flat loop is closed
+/// without a surface fitted through it.
+const INSTEAD: &str = "make that loop flat, or end the loft on a flat section there";
+
+/// The solid lofted through `sections`, all closed: 3D sketch loops that need not be flat, and
+/// planar profiles. `joins[s]` says which pieces of a planar section `s` come from the sketch
+/// curve of the piece before them; the pieces of one curve of a 3D loop are one curve always.
+/// `homogeneous_spacing` as [`crate::LoftShape::homogeneous_spacing`].
+///
+/// Its faces' history: the caps [`crate::history::FaceOrigin::Cap`], the walls the section
+/// segments they are skinned from, numbered section after section. The second value says for each
+/// section what those segments are: a planar section's own segments, a 3D loop's drawn curves by
+/// their place in its path.
+///
+/// # Errors
+/// [`KernelError::Invalid`] for fewer than 2 or more than 50 sections, one that is open, has no
+/// curves or encloses no area, and ends that meet or pass through each other;
+/// [`KernelError::Failed`] where an end cannot be closed (the section is named) or the solid
+/// would pass through itself; else the walls' own refusals ([`crate::loft_sheet_space_with_rails`]).
+pub fn loft_space_solid(sections: &[SpaceLoftSection], joins: &[Vec<bool>], homogeneous_spacing: bool) -> Result<(Body, Vec<Vec<usize>>)> {
+    if let Some(k) = sections.iter().position(|s| !space_loft_section_closed(s)) {
+        return Err(KernelError::Invalid(format!("loft section {} is not closed: a solid loft takes closed loops", k + 1)));
+    }
+    // No rails: the fit says nothing.
+    let (walls, numbers) = lofted_sheet_space(sections, Some(joins), &[], crate::RailFit::Scale, true, homogeneous_spacing)?;
+    let [first, last] = ends_of(&walls, sections)?;
+    let caps = [closed_end(&walls, &first, 1)?, closed_end(&walls, &last, sections.len())?];
+    if meet(&caps)? {
+        return Err(KernelError::Invalid(format!(
+            "the loft's two ends, over sections 1 and {}, meet or pass through each other: move the sections apart",
+            sections.len()
+        )));
+    }
+    let solid = sewn(walls, caps)?;
+    sound(&solid, sections)?;
+    Ok((solid, numbers))
+}
+
+/// The free edges of `walls` at the first section and at the last: the loop nearer the point the
+/// first section starts at, then the other one.
+fn ends_of(walls: &Body, sections: &[SpaceLoftSection]) -> Result<[Vec<usize>; 2]> {
+    let record = crate::native::brep_record(walls)?;
+    let free: Vec<u32> = (0u32..).zip(&record.edges).filter(|(_, e)| e.uses.len() == 1).map(|(k, _)| k).collect();
+    let loops: Vec<Vec<usize>> = crate::repair::loops_of(&record, &free).into_iter().map(|l| l.into_iter().map(|e| e as usize).collect()).collect();
+    let Ok([a, b]) = <[Vec<usize>; 2]>::try_from(loops) else {
+        return Err(KernelError::Invalid("the loft's walls do not end in two separate loops: its first and last sections must not touch".into()));
+    };
+    let start = sections.first().map(start_of).transpose()?.flatten().ok_or_else(|| KernelError::Invalid("a loft section has no curves".into()))?;
+    let near = |edges: &[usize]| -> Result<f64> {
+        let mut least = f64::INFINITY;
+        for e in edges {
+            if let Some(d) = crate::curvature_comb::edge_distance(walls, *e, start)? {
+                least = least.min(d);
+            }
+        }
+        Ok(least)
+    };
+    let (to_a, to_b) = (near(&a)?, near(&b)?);
+    if to_a < to_b {
+        Ok([a, b])
+    } else if to_b < to_a {
+        Ok([b, a])
+    } else {
+        Err(KernelError::Failed("the loft's two ends cannot be told apart".into()))
+    }
+}
+
+/// Where a section's first curve starts, in space.
+fn start_of(section: &SpaceLoftSection) -> Result<Option<Vec3>> {
+    Ok(match section {
+        SpaceLoftSection::Planar { plane, segs } => segs.first().map(|s| plane.to_world(s.start())),
+        SpaceLoftSection::Space(path) => crate::point_path::path_segs_by_piece(path)?.first().map(|(s, _)| s.start()),
+    })
+}
+
+/// The face over the free edges `edges` of `walls`, the end at section `section` (from 1).
+fn closed_end(walls: &Body, edges: &[usize], section: usize) -> Result<Body> {
+    crate::fill::patch_edge_loop(walls, edges).map_err(|e| match e {
+        // work that was stopped, or a fault of the kernel's own, says nothing about the loop
+        e @ (KernelError::Stopped(_) | KernelError::Internal(_)) => e,
+        e => {
+            let why = e.failed_words().unwrap_or_else(|| e.to_string());
+            KernelError::Failed(format!("the loft's end over section {section} could not be closed, whose loop is not flat ({why}): {INSTEAD}"))
+        }
+    })
+}
+
+/// Whether the two caps touch or pass through each other.
+fn meet(caps: &[Body; 2]) -> Result<bool> {
+    let all = |b: &Body| -> Vec<usize> { (0..b.face_count()).collect() };
+    let [a, b] = caps;
+    let apart = crate::distance::faces_closest(a, &all(a), b, &all(b))?.is_some_and(|d| d.distance > ENDS_APART);
+    Ok(!apart)
+}
+
+/// The walls and the two caps sewn along the edges they share, each wall with the history it has
+/// and each cap named an end.
+fn sewn(walls: Body, [first, last]: [Body; 2]) -> Result<Body> {
+    let sides = walls.history().map(|h| h.faces.clone()).ok_or_else(|| KernelError::Failed("the loft's walls can't be told apart".into()))?;
+    let cap = |b: &Body, end: bool| (b.record().clone(), vec![record::cap(end); b.face_count()]);
+    let pieces = vec![(walls.record().clone(), sides), cap(&first, false), cap(&last, true)];
+    sheet_of(pieces, true, &[])
+}
+
+/// Refuses a loft that is no sound solid: not closed, of no volume, or passing through itself.
+fn sound(solid: &Body, sections: &[SpaceLoftSection]) -> Result<()> {
+    let faults = solid.validity();
+    if crate::watch::stopped() {
+        return Err(KernelError::Stopped("loft: cancelled".into()));
+    }
+    if solid.is_surface() || !faults.is_empty() {
+        let why = if faults.is_empty() { "its walls and ends leave a gap".to_string() } else { faults.join("; ") };
+        return Err(KernelError::Failed(format!("the loft does not close into a solid ({why}): make the loops at its two ends flat")));
+    }
+    let planes = sections.iter().map(plane_of).collect::<Result<Vec<Plane>>>()?;
+    if crate::validity::passes_through_itself(solid, &planes, CUTS)? {
+        return Err(KernelError::Failed(
+            "the loft would pass through itself: move its sections apart, or draw them more alike or flatter so that its walls do not cross each other or an end"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The plane a section lies in, or its mean plane.
+fn plane_of(section: &SpaceLoftSection) -> Result<Plane> {
+    match section {
+        SpaceLoftSection::Planar { plane, .. } => Ok(*plane),
+        SpaceLoftSection::Space(path) => {
+            let spans: Vec<crate::PathSeg> = crate::point_path::path_segs_by_piece(path)?.iter().map(|(s, _)| *s).collect();
+            section_frame(&spans).ok_or_else(|| KernelError::Invalid("a loft section encloses no area".into()))
+        }
+    }
+}

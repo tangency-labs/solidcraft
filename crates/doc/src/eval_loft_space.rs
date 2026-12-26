@@ -1,0 +1,242 @@
+//! A solid Loft one of whose sections is a loop of 3D sketch curves that is not flat (#32026):
+//! which sections it goes through, and what it does not take yet. A loft whose loops are all flat
+//! never comes here ([`super::loft_loop_3d`] builds it, in the loops' own planes).
+
+use cad_values::{Loop2, Vec3};
+use solidcraft_kernel as kernel;
+
+use super::{
+    ModelState, SolvedSketch, Traced, curves_in, loft_loop_3d, path_in_frame, path_points_picked, require_sketch, select_profiles,
+    sketch_in_feature_frame,
+};
+use crate::lineage::{SectionCurves, SectionRoles};
+use crate::{DocError, Document, Feature, LoftSection, ProfileSel, Result};
+
+/// Whether any of a loft's `sections` is a 3D sketch loop that is not flat: no planar 3D loop of
+/// its sketch is bounded by its curves.
+pub(super) fn any_bent(doc: &Document, st: &ModelState, sections: &[LoftSection]) -> Result<bool> {
+    for sec in sections.iter().filter(|s| !s.loop_3d.is_empty()) {
+        if bent(require_sketch(doc, st, sec.sketch.0, "sketch")?, sec) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn bent(ss: &SolvedSketch, sec: &LoftSection) -> bool {
+    !sec.loop_3d.is_empty() && !ss.profiles_3d.iter().any(|p| p.outline_ids() == sec.loop_3d)
+}
+
+/// Refuses a section that names both a profile and a 3D loop: one edited to a profile too
+/// (`timeline.edit` sets one field) says which it is not.
+pub(super) fn one_kind(sec: &LoftSection) -> Result<()> {
+    if sec.loop_3d.is_empty() || matches!(&sec.profiles, ProfileSel::Indices { indices } if indices.is_empty()) {
+        return Ok(());
+    }
+    Err(DocError::Invalid("a loft section takes a profile or a 3D loop, not both: set its `profiles` to [] or its `loop_3d` to []".into()))
+}
+
+/// Refuses a loop through a linked curve known only as its points (projected onto a face, an iso
+/// curve): it would be the chords between them, not its curve, unless they lie on one line.
+pub(super) fn exact_curves<'a>(ss: &SolvedSketch, ids: impl IntoIterator<Item = &'a String>) -> Result<()> {
+    for id in ids {
+        let Some(w) = ss.sketch.wire_index(id).and_then(|wi| ss.sketch.wires.get(wi)) else { continue };
+        let points_only = w.arc.is_none() && w.control.is_none() && w.fit.len() < 3 && w.exact.is_empty();
+        if points_only && !cad_geom::space_section::points_on_one_line(&w.pts) {
+            return Err(DocError::Invalid(format!(
+                "not supported yet: a loft section through `{id}` of {}, a curve known only as points (its exact curve is not kept)",
+                ss.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// What names a section's walls.
+enum Named {
+    /// Its sketch, in the loft's frame, and its outline there.
+    Outline(Box<SolvedSketch>, Loop2),
+    /// A flat 3D loop's curve for each segment.
+    Segments(Vec<String>),
+    /// A 3D loop's curves in its path's order: the kernel says which of them each segment is.
+    Path(Vec<String>),
+}
+
+/// The solid lofted through `sections`, one of them at least a 3D sketch loop that is not flat,
+/// each other a profile of its sketch or a flat 3D loop. The kernel makes the walls Surface Loft
+/// makes through the same loops and closes both ends (`loft_space_solid`); the faces are named as
+/// every solid loft's are: `start`, `end`, and each side by the curves it runs between.
+///
+/// # Errors
+/// A section that is not one closed loop, or has a hole; a loop that has lost a curve or no longer
+/// closes; whatever the kernel refuses.
+pub(super) fn through_loops(doc: &Document, st: &ModelState, f: &Feature, sections: &[LoftSection], homogeneous_spacing: bool) -> Result<Traced> {
+    let mut given: Vec<kernel::SpaceLoftSection> = Vec::with_capacity(sections.len());
+    let mut joins: Vec<Vec<bool>> = Vec::with_capacity(sections.len());
+    let mut named: Vec<Named> = Vec::with_capacity(sections.len());
+    for (i, sec) in sections.iter().enumerate() {
+        one_kind(sec)?;
+        let raw = require_sketch(doc, st, sec.sketch.0, "sketch")?;
+        let holed = || {
+            DocError::Invalid(format!(
+                "not supported yet: loft section {} has a hole, and another section is a 3D loop that is not flat: pick a profile without a hole, or make every loop flat",
+                i + 1
+            ))
+        };
+        if sec.loop_3d.is_empty() {
+            let ss = sketch_in_feature_frame(doc, raw, f.component)?;
+            let regions = solidcraft_sketch::merge_regions(&select_profiles(&ss, &sec.profiles)?);
+            let [region] = regions.as_slice() else { return Err(DocError::Invalid("each loft section must be one profile".into())) };
+            if !region.holes.is_empty() {
+                return Err(holed());
+            }
+            let outline = region.outer.clone();
+            joins.push(super::surface::section_joins(&ss, &outline.segs));
+            given.push(kernel::SpaceLoftSection::Planar { plane: ss.plane, segs: outline.segs.clone() });
+            named.push(Named::Outline(Box::new(ss), outline));
+        } else if bent(raw, sec) {
+            let ss = path_in_frame(doc, raw, f.component)?;
+            let (path, ids) = loop_path(&ss, sec)?;
+            given.push(kernel::SpaceLoftSection::Space(path));
+            joins.push(Vec::new());
+            named.push(Named::Path(ids));
+        } else {
+            let (plane, region, runs, ids) = loft_loop_3d(&*path_in_frame(doc, raw, f.component)?, sec)?;
+            if !region.holes.is_empty() {
+                return Err(holed());
+            }
+            given.push(kernel::SpaceLoftSection::Planar { plane, segs: region.outer.segs });
+            joins.push(runs);
+            named.push(Named::Segments(ids));
+        }
+    }
+    let (body, numbers) = kernel::loft_space_solid(&given, &joins, homogeneous_spacing)?;
+    let lost = || DocError::Invalid("the loft's walls name a curve its sections do not have".into());
+    let mut roles = Vec::with_capacity(named.len());
+    for (k, n) in named.iter().enumerate() {
+        roles.push(match n {
+            Named::Outline(ss, outline) => (SectionCurves::Sketch(ss), vec![outline]),
+            Named::Segments(ids) => (SectionCurves::Ids(ids.clone()), Vec::new()),
+            Named::Path(ids) => {
+                let of = numbers.get(k).ok_or_else(lost)?;
+                let ids = of.iter().map(|p| ids.get(*p).cloned()).collect::<Option<Vec<_>>>().ok_or_else(lost)?;
+                (SectionCurves::Ids(ids), Vec::new())
+            }
+        });
+    }
+    Ok(SectionRoles { sections: roles }.tool(body))
+}
+
+/// What a Loft says when a section of it is a 3D loop that is not flat and its sketch has closed
+/// loops inside that one (#32026): they make no holes. A flat loop has its holes, so an edit that
+/// bends its outline drops them; the solid is then another one, and the loft says so. The curves of
+/// the loft's own sections are none of them. `st` is the state before the loft; empty for another
+/// feature.
+pub(super) fn left_out_holes(doc: &Document, st: &ModelState, f: &Feature) -> Vec<String> {
+    let crate::FeatureKind::Loft { sections, .. } = &f.kind else { return Vec::new() };
+    let mut out = Vec::new();
+    for (i, sec) in sections.iter().enumerate() {
+        let Some(raw) = st.sketch(sec.sketch.0).filter(|raw| bent(raw, sec)) else { continue };
+        // The loft was made through this loop, so none of these fails.
+        let Ok(ss) = path_in_frame(doc, raw, f.component) else { continue };
+        let Ok((outline, _)) = loop_path(&ss, sec) else { continue };
+        let used = |id: &str| sections.iter().any(|s| s.sketch == sec.sketch && s.loop_3d.iter().any(|x| x == id));
+        let wires = ss.sketch.wires.iter().filter(|w| w.pts.len() >= 2 && !used(&w.id));
+        let drawn = wires.filter_map(|w| Some((w.id.as_str(), super::wire_piece(w).ok()?)));
+        // Where the sketch has a profile in the loft too, its curves in its own plane are that one's.
+        let profiled = sections.iter().any(|s| s.sketch == sec.sketch && s.loop_3d.is_empty());
+        let planar = ss.sketch.curves.iter().enumerate().filter(|(_, c)| !(profiled || c.construction || c.centerline || c.infinite || used(&c.id)));
+        let planar = planar.map(|(k, c)| {
+            let spans = ss.sketch.segs(k).iter().map(|s| kernel::PathSeg::of_sketch(&ss.plane, s)).collect();
+            (c.id.as_str(), kernel::PointPiece::Spans(spans))
+        });
+        let (ids, points): (Vec<&str>, Vec<Vec<Vec3>>) = drawn.chain(planar).map(|(id, piece)| (id, kernel::piece_points(&piece))).unzip();
+        let inside = cad_geom::space_section::loops_inside(&kernel::point_path_points(&outline), &points, kernel::PATH_JOIN);
+        if inside.is_empty() {
+            continue;
+        }
+        let named: Vec<String> = inside.iter().flatten().filter_map(|k| ids.get(*k)).map(|id| format!("`{id}`")).collect();
+        out.push(format!(
+            "loft section {} is a loop of `{}` that is not flat, so the closed curves inside it ({}) make no hole in the loft: make the loop flat, or cut the hole on its own",
+            i + 1,
+            raw.name,
+            named.join(", ")
+        ));
+    }
+    out
+}
+
+/// The closed path along the curves `sec.loop_3d` of the 3D sketch `ss` (already in the loft's
+/// frame), and the curve each of its pieces is.
+fn loop_path(ss: &SolvedSketch, sec: &LoftSection) -> Result<(kernel::PointPath, Vec<String>)> {
+    let ids = &sec.loop_3d;
+    let broken = |what: &str| {
+        DocError::Invalid(format!(
+            "{} has no closed 3D loop through the curves {} any more ({what}): pick the section's loop again with `profiles_3d` or `curves`",
+            ss.name,
+            ids.join(", ")
+        ))
+    };
+    if let Some(gone) = ids.iter().find(|id| ss.sketch.wire_index(id).is_none() && ss.sketch.curve_index(id).is_none()) {
+        return Err(broken(&format!("`{gone}` is not there")));
+    }
+    exact_curves(ss, ids)?;
+    let nowhere = Vec3::new(f64::NAN, f64::NAN, f64::NAN);
+    let (path, order) = path_points_picked(&curves_in(ss, ids), nowhere)
+        .map_err(|e| match e {
+            DocError::Invalid(why) => broken(&why),
+            e => e,
+        })?
+        .ok_or_else(|| broken("it has no curves"))?;
+    if !kernel::space_loft_section_closed(&kernel::SpaceLoftSection::Space(path.clone())) {
+        return Err(broken("its two ends do not meet"));
+    }
+    let named = order.iter().map(|(k, _)| ids.get(*k).cloned()).collect::<Option<Vec<_>>>();
+    Ok((path, named.ok_or_else(|| broken("it lost a curve"))?))
+}
+
+/// The closed 3D loop the curves `ids` of the solved sketch `ss` make, as a solid loft's section
+/// keeps it (`LoftSection::loop_3d`): the ids, each once, sorted. At least one of them is a 3D
+/// curve; a loop of curves all drawn in the sketch's plane is a profile.
+///
+/// # Errors
+/// An id the sketch does not have, a loop that is all in the sketch's plane, and curves that do
+/// not run end to end once round.
+pub fn space_loop(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<String>> {
+    let mut ids = ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    let s = &ss.sketch;
+    if let Some(gone) = ids.iter().find(|id| s.wire_index(id).is_none() && s.curve_index(id).is_none()) {
+        return Err(DocError::Invalid(format!("no curve `{gone}` in {}", ss.name)));
+    }
+    if !ids.iter().any(|id| s.wire_index(id).is_some()) {
+        return Err(DocError::Invalid(format!("the curves picked are all in the plane of {}: pick the profile they bound with `profiles`", ss.name)));
+    }
+    if !closes(ss, &ids)? {
+        return Err(DocError::Invalid(format!("the curves {} of {} do not make one closed loop, end to end", ids.join(", "), ss.name)));
+    }
+    Ok(ids)
+}
+
+/// The 3D loop a loft section on `ss` takes when it names nothing: every curve of the sketch that
+/// is not construction, where they make one closed loop and one of them at least is a 3D curve.
+/// `None` where they do not.
+pub fn lone_space_loop(ss: &SolvedSketch) -> Option<Vec<String>> {
+    let s = &ss.sketch;
+    let wires = s.wires.iter().filter(|w| w.space == solidcraft_sketch::WireSpace::Component && w.pts.len() >= 2);
+    let mut ids: Vec<String> = wires.map(|w| w.id.clone()).collect();
+    if ids.is_empty() {
+        return None;
+    }
+    ids.extend(s.curves.iter().filter(|c| !(c.construction || c.centerline || c.infinite)).map(|c| c.id.clone()));
+    ids.sort_unstable();
+    closes(ss, &ids).is_ok_and(|closed| closed).then_some(ids)
+}
+
+/// Whether the curves `ids` of `ss` run end to end once round.
+fn closes(ss: &SolvedSketch, ids: &[String]) -> Result<bool> {
+    let nowhere = Vec3::new(f64::NAN, f64::NAN, f64::NAN);
+    let path = path_points_picked(&curves_in(ss, ids), nowhere)?;
+    Ok(path.is_some_and(|(path, _)| kernel::space_loft_section_closed(&kernel::SpaceLoftSection::Space(path))))
+}

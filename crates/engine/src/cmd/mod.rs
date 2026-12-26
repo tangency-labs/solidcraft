@@ -222,6 +222,7 @@ pub(crate) use features::loft_face_form;
 pub(crate) use features::loft_handles;
 pub(crate) use features::loft_handles_of;
 pub(crate) use features::loft_leave_form;
+pub(crate) use features::loft_loop_alone;
 pub(crate) use features::loft_sections_form;
 pub(crate) use features::loft_tip_form;
 pub(crate) use features::mixed_picks as mixed_profile_picks;

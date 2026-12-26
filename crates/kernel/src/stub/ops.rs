@@ -2317,6 +2317,15 @@ pub fn loft_sheet_space_with_rails_legacy_sides(
     refused("loft sheet space with rails legacy sides")
 }
 
+/// The solid lofted through closed loops of 3D sketch curves that need not be flat, planar
+/// profiles beside them, and what each section's segments are.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_space_solid(_sections: &[SpaceLoftSection], _joins: &[Vec<bool>], _homogeneous_spacing: bool) -> Result<(Body, Vec<Vec<usize>>)> {
+    refused("loft space solid")
+}
+
 /// A loft blend's sections read off bodies, as solidcore's adapter's `loft_blend` module names
 /// them.
 pub mod loft_blend {
