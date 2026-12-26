@@ -982,18 +982,22 @@ fn a_round_over_a_hole_that_a_tapered_boss_covers_in_part_is_refused() {
 }
 
 /// #39498: a design saved by 0.73.0 with the round open over the boss too opens with the body it was saved
-/// with and says that it came out differently.
+/// with and says that it came out differently, also where the hole leans by 0.3 degrees.
 #[test]
 fn a_round_0_73_0_left_open_over_a_boss_beside_a_hole_says_so_when_opened() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-open-over-a-boss-beside-a-hole-0.73.0.sc");
-    let (open, right) = (79_957.532, 79_961.907_9);
-    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-    run(&mut s, "doc.open", json!({"path": path}));
-    assert!((volume(&mut s) - open).abs() < 1e-3, "as saved: {}", volume(&mut s));
-    let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently"), "{said}");
-    run(&mut s, "edit.undo", json!({}));
-    assert!((volume(&mut s) - right).abs() < 1e-3, "{}", volume(&mut s));
+    for (saved, open, right) in [
+        ("fillet-open-over-a-boss-beside-a-hole-0.73.0.sc", 79_957.532, 79_961.907_9),
+        ("fillet-open-over-a-boss-beside-a-leaning-hole-0.73.0.sc", 79_957.265_4, 79_960.061_3),
+    ] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(saved);
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        assert!((volume(&mut s) - open).abs() < 1e-3, "{saved} as saved: {}", volume(&mut s));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently"), "{saved}: {said}");
+        run(&mut s, "edit.undo", json!({}));
+        assert!((volume(&mut s) - right).abs() < 1e-3, "{saved}: {}", volume(&mut s));
+    }
 }
 
 /// #39498: a round hole that leans by up to 1.1 degrees, with the foot of a boss over part of it, is open
