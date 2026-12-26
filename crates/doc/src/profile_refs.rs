@@ -344,7 +344,7 @@ pub fn patch_loops(ss: &SolvedSketch, indices: &[usize], saved: &[Loop3d]) -> Ve
 /// Those of `curves` the sketch still has, other than as construction.
 fn curves_left<'a>(ss: &SolvedSketch, curves: &BTreeSet<&'a str>) -> BTreeSet<&'a str> {
     let drawn = ss.sketch.curves.iter().filter(|c| !c.construction).map(|c| c.id.as_str());
-    let drawn: BTreeSet<&str> = drawn.chain(ss.sketch.wires.iter().map(|w| w.id.as_str())).collect();
+    let drawn: BTreeSet<&str> = drawn.chain(ss.sketch.wires.iter().filter(|w| !w.construction).map(|w| w.id.as_str())).collect();
     curves.iter().copied().filter(|id| drawn.contains(id)).collect()
 }
 

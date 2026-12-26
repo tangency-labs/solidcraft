@@ -7588,6 +7588,7 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
                 if let Some(copy) = sk.wires.last_mut() {
                     copy.ink_diameter = wire.ink_diameter;
                     copy.ink_color = wire.ink_color;
+                    copy.construction = wire.construction;
                 }
                 drawn_ids.push(id);
             }

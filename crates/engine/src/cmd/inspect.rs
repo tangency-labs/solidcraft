@@ -748,6 +748,7 @@ fn sketch_json(s: &Session, world: &solidcraft_doc::ModelState, id: u64) -> Opti
             end: w.pts.last().map(|&p| p.into()),
             ink_diameter: w.ink_diameter,
             ink_color: w.ink_color,
+            construction: w.construction,
             link: w.link.clone(),
             arc: w.arc.map(|a| WireArcInfo {
                 center: a.center.into(),

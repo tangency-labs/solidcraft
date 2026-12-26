@@ -3014,7 +3014,7 @@ pub(crate) fn derive_feature_bodies(f: &Feature, before: &ModelState, after: &Mo
 /// no planar curves to split with (construction geometry aside) and has 3D curves. A sketch
 /// with planar curves splits with them, as it always has.
 fn sketch_splits_with_wires(st: &ModelState, id: u64) -> bool {
-    st.sketch(id).is_some_and(|ss| !ss.sketch.wires.is_empty() && ss.sketch.curves.iter().all(|c| c.construction))
+    st.sketch(id).is_some_and(|ss| ss.sketch.wires.iter().any(|w| !w.construction) && ss.sketch.curves.iter().all(|c| c.construction))
 }
 
 /// The 3D sketch curve `w` as its exact segments end to end: a drawn arc as its arc, a drawn
@@ -3052,7 +3052,7 @@ pub(crate) fn wire_path(w: &solidcraft_sketch::Wire) -> Result<Option<Vec<kernel
 /// an iso curve), is refused: its sweep would not be the curve's.
 fn split_wires(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<Vec<kernel::PathSeg>>> {
     let picked: Vec<&solidcraft_sketch::Wire> = if ids.is_empty() {
-        ss.sketch.wires.iter().collect()
+        ss.sketch.wires.iter().filter(|w| !w.construction).collect()
     } else {
         ids.iter()
             .map(|id| {

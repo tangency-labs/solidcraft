@@ -1763,8 +1763,8 @@ fn sketch_chain(st: &ModelState, sketch: u64, curve: &str) -> Result<Option<Vec<
 }
 
 /// The ids of the curves of sketch `sketch` a chain from `curve` may take: the sketch's curves of
-/// `curve`'s line type (drawn or construction), infinite lines and centerlines left out, and
-/// with drawn ones its 3D curves; `curve` itself always. Refused when there is no such sketch.
+/// `curve`'s line type (drawn or construction), 3D curves among them, infinite lines and
+/// centerlines left out; `curve` itself always. Refused when there is no such sketch.
 fn sketch_chain_ids(st: &ModelState, sketch: u64, curve: &str) -> Result<Vec<String>> {
     let ss = st.sketch(sketch).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
     let picked = ss.sketch.curves.iter().find(|c| c.id == curve);
@@ -1772,12 +1772,11 @@ fn sketch_chain_ids(st: &ModelState, sketch: u64, curve: &str) -> Result<Vec<Str
     if picked.is_some_and(|c| c.infinite || c.centerline) {
         return Ok(vec![curve.to_string()]);
     }
-    let construction = picked.is_some_and(|c| c.construction);
+    let construction = picked.map(|c| c.construction).or_else(|| ss.sketch.wires.iter().find(|w| w.id == curve).map(|w| w.construction));
+    let construction = construction.unwrap_or(false);
     let mut ids: Vec<String> =
         ss.sketch.curves.iter().filter(|c| !c.infinite && !c.centerline && c.construction == construction).map(|c| c.id.clone()).collect();
-    if !construction {
-        ids.extend(ss.sketch.wires.iter().map(|w| w.id.clone()));
-    }
+    ids.extend(ss.sketch.wires.iter().filter(|w| w.construction == construction).map(|w| w.id.clone()));
     if !ids.iter().any(|id| id == curve) {
         ids.push(curve.to_string());
     }

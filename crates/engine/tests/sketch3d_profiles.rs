@@ -610,6 +610,34 @@ fn a_patch_whose_3d_loop_is_deleted_asks_for_its_boundary() {
     assert!(said.contains("no longer in sketch `A`") && said.contains("pick its boundary again"), "{said}");
 }
 
+/// A side switched to construction opens its loop as deleting the side does: a patch on another
+/// loop stays on it, one on that loop asks for its boundary, and drawing the side again brings
+/// the patch back (#32690).
+#[test]
+fn a_patch_stays_on_its_3d_loop_when_a_side_becomes_construction() {
+    for (patched_loop, area_after) in [(0, None), (1, Some(100.0))] {
+        let (mut s, wires) = squares(&[40.0, 10.0]);
+        run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [patched_loop], "body_name": "P" }));
+        run(&mut s, "sketch.edit", json!({ "sketch": "A" }));
+        run(&mut s, "sketch.construction", json!({ "curves": [wires[0][0]] }));
+        run(&mut s, "sketch.finish", json!({}));
+        if let Some(want) = area_after {
+            assert_eq!(patch_error(&s), None);
+            let (area, _) = patched(&mut s);
+            assert!((area - want).abs() < 1e-9, "{area}");
+            continue;
+        }
+        let said = patch_error(&s).expect("the patch has lost its loop");
+        assert!(said.contains("pick its boundary again"), "{said}");
+        run(&mut s, "sketch.edit", json!({ "sketch": "A" }));
+        run(&mut s, "sketch.line3d", json!({ "points": [[0, 0, 0], [40, 0, 0]] }));
+        run(&mut s, "sketch.finish", json!({}));
+        assert_eq!(patch_error(&s), None, "the side drawn again");
+        let (area, _) = patched(&mut s);
+        assert!((area - 1600.0).abs() < 1e-9, "{area}");
+    }
+}
+
 /// With the history marker before the sketch its loops can't be read: another loop is refused, and
 /// the same one sent again keeps the curves saved for it (#36913).
 #[test]

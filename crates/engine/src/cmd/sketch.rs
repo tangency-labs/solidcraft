@@ -418,7 +418,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&CONSTRUCTION_CONTRACT)
         .output(output_schema_for::<ConstructionResult>)
-        .params(concat!("curves?: [ids], points?: [point ids], at least one of them (a construction point is left out of a Hole made from the whole sketch; the origin never changes); value?: bool (default: construction unless all of them already are; a control polygon segment stays construction). A centerline made construction stops being one, and a line made normal becomes finite → changed: how many curves and points changed, construction: whether they are construction now", sketch_target_doc!())),
+        .params(concat!("curves?: [ids], points?: [point ids], at least one of them, 3D curves and points too (a construction 3D curve is left out where a feature takes the sketch's 3D curves by itself: a frame, a pipe path, a chain, a closed loop, Split Face; a construction point is left out of a Hole made from the whole sketch; the origin never changes); value?: bool (default: construction unless all of them already are; a control polygon segment stays construction). A centerline made construction stops being one, and a line made normal becomes finite → changed: how many curves and points changed, construction: whether they are construction now", sketch_target_doc!())),
     CommandSpec::new("sketch.delete", "Delete Sketch Entities", crate::checked!("sketch.delete", sketch_delete)).in_sketch_part().icon("delete")
         .enabled(in_sketch)
         .contract(&DELETE_CONTRACT)
@@ -7011,15 +7011,37 @@ fn construction(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let want = bool_(p, "value");
     let (n, info) = edit_solve(s, p, cmd, false, |sk, _| {
-        let cs: Vec<usize> =
-            ids.iter().map(|id| sk.curve_index(id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))).collect::<Result<_>>()?;
-        let ps: Vec<usize> =
-            point_ids.iter().map(|id| sk.point_index(id).ok_or_else(|| bad(cmd, format!("unknown point `{id}`")))).collect::<Result<_>>()?;
+        // 3D curves and points are switched by the same ids. A brush stroke is never a path.
+        let mut ws: Vec<usize> = Vec::new();
+        let mut spatial = |id: &str| -> Result<bool> {
+            let Some(wi) = sk.wire_index(id) else { return Ok(false) };
+            if sk.wires.get(wi).is_some_and(|w| w.ink_diameter.is_some()) {
+                return Err(bad(cmd, format!("`{id}` is a brush stroke, which cannot be construction geometry")));
+            }
+            ws.push(wi);
+            Ok(true)
+        };
+        let (mut cs, mut ps): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
+        for id in &ids {
+            match sk.curve_index(id) {
+                Some(c) => cs.push(c),
+                None if spatial(id)? => {}
+                None => return Err(bad(cmd, format!("unknown curve `{id}`"))),
+            }
+        }
+        for id in &point_ids {
+            match sk.point_index(id) {
+                Some(q) => ps.push(q),
+                None if spatial(id)? => {}
+                None => return Err(bad(cmd, format!("unknown point `{id}`"))),
+            }
+        }
         // The selection switches together (a slot or polygon as a whole): to construction
         // unless all of it already is (the origin never counts: it stays as it is). Projected curves may switch too. A centerline that
         // becomes construction stops being a centerline (one line type at a time).
         let all_construction = cs.iter().all(|c| sk.curves.get(*c).is_some_and(|c| c.construction))
-            && ps.iter().all(|q| *q == 0 || sk.points.get(*q).is_some_and(|q| q.construction));
+            && ps.iter().all(|q| *q == 0 || sk.points.get(*q).is_some_and(|q| q.construction))
+            && ws.iter().all(|w| sk.wires.get(*w).is_some_and(|w| w.construction));
         let to = want.unwrap_or(!all_construction);
         if !to && cs.iter().any(|&curve| sk.is_control_polygon_segment(curve)) {
             return Err(bad(cmd, "control polygon segments stay construction lines"));
@@ -7046,6 +7068,14 @@ fn construction(s: &mut Session, p: &Value) -> Result<Value> {
                 && pt.construction != to
             {
                 pt.construction = to;
+                n += 1;
+            }
+        }
+        for w in ws {
+            if let Some(wire) = sk.wires.get_mut(w)
+                && wire.construction != to
+            {
+                wire.construction = to;
                 n += 1;
             }
         }

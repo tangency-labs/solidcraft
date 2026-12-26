@@ -169,8 +169,12 @@ pub fn wire_tangent_chain(sketch: &solidcraft_sketch::Sketch, start: &str, toler
     let Some(wire) = sketch.wires.iter().find(|w| w.id == start) else { return chain };
     let Some(own) = ends(wire).filter(|[a, b]| a.0.dist(b.0) > MEETS) else { return chain };
     // (a world curve and one that follows its component do not share coordinates)
-    let others: Vec<(&str, [WireEnd; 2])> =
-        sketch.wires.iter().filter(|w| w.id != start && w.space == wire.space).filter_map(|w| Some((w.id.as_str(), ends(w)?))).collect();
+    let others: Vec<(&str, [WireEnd; 2])> = sketch
+        .wires
+        .iter()
+        .filter(|w| w.id != start && w.space == wire.space && w.construction == wire.construction)
+        .filter_map(|w| Some((w.id.as_str(), ends(w)?)))
+        .collect();
     // two unit ways out that run on into each other add to no more than this
     let straight = 2.0 * (tolerance / 2.0).det_sin();
     for mut end in own {

@@ -148,7 +148,7 @@ impl PipeSource {
                 .iter()
                 .filter(|c| !c.construction)
                 .map(|c| c.id.clone())
-                .chain(sketch.sketch.wires.iter().filter(|w| w.pts.len() > 1).map(|w| w.id.clone()))
+                .chain(sketch.sketch.wires.iter().filter(|w| w.pts.len() > 1 && !w.construction).map(|w| w.id.clone()))
                 .collect()
         } else {
             curves.to_vec()

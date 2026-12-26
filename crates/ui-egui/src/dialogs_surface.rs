@@ -1274,7 +1274,9 @@ fn split_curve_gone(app: &SolveApp, sketch: u64, picks: &[Sel]) -> bool {
 fn every_split_wire(app: &SolveApp, sketch: u64) -> Vec<String> {
     let st = crate::open_meshing::session_world(&app.session);
     match st.sketch(sketch) {
-        Some(ss) if ss.sketch.curves.iter().all(|c| c.construction) => ss.sketch.wires.iter().map(|w| w.id.clone()).collect(),
+        Some(ss) if ss.sketch.curves.iter().all(|c| c.construction) => {
+            ss.sketch.wires.iter().filter(|w| !w.construction).map(|w| w.id.clone()).collect()
+        }
         _ => Vec::new(),
     }
 }

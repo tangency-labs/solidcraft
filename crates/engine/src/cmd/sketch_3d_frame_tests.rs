@@ -1138,6 +1138,36 @@ fn a_3d_line_placed_by_expressions_follows_the_parameters() {
 }
 
 #[test]
+fn a_construction_3d_curve_is_left_out_of_loops_and_kept_by_save_and_copy() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d":true}));
+    let sketch = s.active_sketch.unwrap();
+    // A triangle standing off the sketch plane.
+    let r = run(&mut s, "sketch.line3d", json!({"points":[[0,0,10],[30,0,10],[0,0,40],[0,0,10]]}));
+    let side = r["curves"][0].as_str().unwrap().to_string();
+    let loops = |s: &Session| s.model.state().sketch(sketch).unwrap().profiles_3d.len();
+    assert_eq!(loops(&s), 1);
+    let c = run(&mut s, "sketch.construction", json!({"curves": [side]}));
+    assert_eq!((c["changed"].as_u64(), c["construction"].as_bool()), (Some(1), Some(true)), "{c}");
+    assert_eq!(loops(&s), 0, "the loop is open without its construction side");
+    // Its constraints still hold.
+    run(&mut s, "sketch.dimension", json!({"entities": [side], "value": 50}));
+    assert!((fit(&s, &side, 0).dist(fit(&s, &side, 1)) - 50.0).abs() < 1e-6);
+    let copied = run(&mut s, "sketch.move", json!({"entities": [side], "translate": [0, 20], "copy": true}));
+    let marked = |s: &Session| s.doc.sketch(sketch).unwrap().wires.iter().filter(|w| w.construction).count();
+    assert_eq!(marked(&s), 2, "the copy is construction too: {copied}");
+    let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    assert_eq!(reopened.sketch(sketch).unwrap().wires.iter().filter(|w| w.construction).count(), 2);
+    // Back to a normal curve, by the same toggle.
+    let c = run(&mut s, "sketch.construction", json!({"curves": [side]}));
+    assert_eq!(c["construction"], false, "{c}");
+    // A 3D point switches as a point does.
+    let q = run(&mut s, "sketch.point3d", json!({"point": [5, 5, 5]}))["point"].as_str().unwrap().to_string();
+    assert_eq!(run(&mut s, "sketch.construction", json!({"points": [q]}))["changed"], 1);
+}
+
+#[test]
 fn a_3d_arc_is_dimensioned_by_its_diameter_and_its_length() {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane":"XY"}));
