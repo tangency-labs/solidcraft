@@ -1,22 +1,28 @@
-//! Inspection: curvature combs and minimum radius on sketch curves, model edges and faces;
+//! Inspection: curvature combs and minimum radius on sketch curves (flat and 3D), model edges and faces;
 //! centre of mass of bodies.
 
+use cad_geom::chain::even_steps;
+use cad_geom::curve_joins::{CurveEnd, joins, open_ends};
 use cad_values::{Seg2, Vec2, Vec3};
 use serde_json::Value;
-use solidcraft_doc::{ModelBody, ModelState, naming};
+use solidcraft_doc::construct::{NotExact, read_sketch_curve};
+use solidcraft_doc::{ModelBody, ModelState, SolvedSketch, naming};
 use solidcraft_geom::Aabb3;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::PATH_JOIN;
 
 use super::CommandSpec;
 use crate::occurrences::PlacedNames;
 use crate::params::{bad, bool_, num, num_any, string_list, vec3};
 use crate::schema::sketch_inspect::{
-    AnalysisCleared, BodyCenter, CenterOfMassParams, CentersOfMass, Comb, CurvatureCombParams, CurvatureCombReply, CurvatureCombs, IsoFace,
-    IsocurveParams, IsocurveReply, Isocurves, MAX_ISO_FACES, MinimumRadii, MinimumRadiusParams, RadiusItem, SkippedBody,
+    AnalysisCleared, BodyCenter, CenterOfMassParams, CentersOfMass, Comb, CurvatureCombParams, CurvatureCombReply, CurvatureCombs, CurveJoin,
+    IsoFace, IsocurveParams, IsocurveReply, Isocurves, MAX_ISO_FACES, MinimumRadii, MinimumRadiusParams, RadiusItem, SkippedBody,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use std::sync::{Arc, atomic::Ordering};
 
+use crate::kernel::api::record::brep::Curve;
+use crate::kernel::curves::{CurveAt, CurveOrder, CurveRefused, curve_at};
 use crate::{CombBodyPick, CombCache, CombIssue, CombPick, CombReading, CombView, EngineError, Result, Session};
 
 const COMB_CONTRACT: TypedContract<CurvatureCombParams> = TypedContract::new();
@@ -32,7 +38,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&COMB_CONTRACT)
         .output(output_schema_for::<CurvatureCombReply>)
         .params(
-            "curves?: [sketch curve ids] (sketch?: id|name, default active) | edges?: [[x,y,z] points on body edges: the edge whose \
+            "curves?: [sketch curve ids, flat or 3D] (sketch?: id|name, default active) | edges?: [[x,y,z] points on body edges: the edge whose \
              exact curve passes nearest] | faces?: [[x,y,z] points on faces] with count?: isoparametric curves each way (default 4; \
              combs along the face's iso grid); density?: teeth per curve, 2…2000 (default 40; on an edge or an iso curve exactly \
              that many, evenly spaced along its parameter); scale?: comb length per unit curvature (default auto: the longest \
@@ -40,10 +46,12 @@ pub static COMMANDS: &[CommandSpec] = &[
              `scale`); add?: true keeps the combs shown and adds these, every comb again at one scale (with nothing picked it \
              draws those shown again with this call's options, or turns the analysis on with none); clear?: true turns the \
              analysis off. Every comb of a call shares one scale, so tooth lengths compare across curves; the viewport draws \
-             them. The curvature is exact: from each sketch curve, edge curve (line, circle, ellipse, B-spline, NURBS, \
+             them. The curvature is exact: from each sketch curve (3D ones drawn or linked), edge curve (line, circle, ellipse, B-spline, NURBS, \
              intersection curve) or face surface's own derivatives, never from the display mesh; a face's teeth are the \
              surface's normal curvature along each iso curve, along the surface normal. → combs: [{curve, teeth: [[foot, tip]], \
-             envelope: [tip], max_curvature, min_radius}] (those shown, with `add`), scale, missing?: [English messages naming each missing \
+             envelope: [tip], max_curvature, min_radius}] (those shown, with `add`), scale, joins?: [{curves: [a, b], at, angle_deg, \
+             curvature_jump_per_mm}] (where two of the curves and edges meet end to end: 0 degrees is tangent, no jump as well is \
+             curvature-continuous; omitted when none meet), missing?: [English messages naming each missing \
              saved pick and why it could not be drawn] (with `add`, omitted when empty)",
         ),
     CommandSpec::new("inspect.minimum_radius", "Minimum Radius Analysis", crate::checked!("inspect.minimum_radius", minimum_radius))
@@ -52,7 +60,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&RADIUS_CONTRACT)
         .output(output_schema_for::<MinimumRadii>)
-        .params("curves?: [sketch curve ids] (sketch?) | edges?: [[x,y,z]…] | faces?: [[x,y,z]…] (default: every face of every shown body; hidden bodies are left out, and no pick finds them); the smallest radius of curvature of each and where it is; unmeasured: how many faces could not be read and are left out of min_radius"),
+        .params("curves?: [sketch curve ids, flat or 3D] (sketch?) | edges?: [[x,y,z]…] | faces?: [[x,y,z]…] (default: every face of every shown body; hidden bodies are left out, and no pick finds them); the smallest radius of curvature of each and where it is; unmeasured: how many faces could not be read and are left out of min_radius; joins: where two of the curves and edges meet end to end, as inspect.curvature_comb gives them"),
     CommandSpec::new("inspect.isocurve", "Isocurve Analysis", crate::checked!("inspect.isocurve", isocurves))
         .at("SKETCH", "INSPECT")
         .icon("iso_analysis")
@@ -125,15 +133,116 @@ fn nearest_edge(st: &ModelState, at: Vec3) -> Result<Option<(&ModelBody, usize)>
     Ok(best.map(|(_, body, edge)| (body, edge)))
 }
 
-fn edge_teeth(body: &ModelBody, edge: usize, density: usize) -> Result<Vec<Tooth>> {
-    Ok(teeth_exact(&crate::kernel::edge_comb(&body.body, edge, density)?))
+fn edge_teeth(body: &ModelBody, edge: usize, density: usize) -> Result<PickRead> {
+    let teeth = teeth_exact(&crate::kernel::edge_comb(&body.body, edge, density)?);
+    let ends = body.body.edge_exact(edge).map_or_else(Vec::new, |e| curve_ends(&[(e.form.unwrap_or(e.curve), e.interval)]));
+    Ok((teeth, Some(PickedEnds { of: Picked::Edge { body: body.name.clone(), edge }, ends })))
+}
+
+/// The teeth and ends of sketch curve `curve` of `ss`, flat or 3D; `None` when the sketch has no
+/// curve of that id. A 3D curve is read as a body edge is: from the exact curve in space, its teeth
+/// on the same side.
+fn sketch_curve_teeth(ss: &SolvedSketch, curve: &str, density: usize) -> Result<Option<PickRead>> {
+    let picked = |ends| Some(PickedEnds { of: Picked::Curve { sketch: ss.feature, curve: curve.into() }, ends });
+    if let Some(ci) = ss.sketch.curve_index(curve) {
+        let segs = ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci));
+        let teeth = teeth_2d(&segs, density).into_iter().map(|(q, k, n)| (ss.plane.to_world(q), k, ss.plane.dir_to_world(n))).collect();
+        let ends = match read_sketch_curve(ss, curve) {
+            Ok((pieces, None)) => curve_ends(&pieces),
+            _ => Vec::new(),
+        };
+        return Ok(Some((teeth, picked(ends))));
+    }
+    if ss.sketch.wire_index(curve).is_none() {
+        return Ok(None);
+    }
+    let (pieces, why) = read_sketch_curve(ss, curve)?;
+    // Points joined by straight lines would read as straight, whatever the curve they stand for.
+    match why {
+        Some(NotExact::Points) => return Err(EngineError::Other(format!("curve `{curve}` is known only as points, so its curvature can't be read"))),
+        Some(NotExact::Brush) => return Err(EngineError::Other(format!("`{curve}` is a brush stroke, not a curve"))),
+        _ => {}
+    }
+    let mut teeth = Vec::new();
+    // Both ends of each piece: a spline through points can bend differently on the two sides of one.
+    let steps = density.div_ceil(pieces.len().max(1)).saturating_sub(1).max(if pieces.len() > 1 { 2 } else { 1 });
+    for (piece, [t0, t1]) in &pieces {
+        for t in even_steps(*t0, *t1, steps) {
+            if let Some(CurveAt::Jet { point, curvature, .. }) =
+                jet_within(piece, [*t0, *t1], t).map_err(|e| EngineError::Other(format!("curve `{curve}`: {e}")))?
+            {
+                teeth.push(crate::kernel::CombTooth { at: point, curvature });
+            }
+        }
+    }
+    Ok(Some((teeth_exact(&teeth), picked(curve_ends(&pieces)))))
+}
+
+/// `piece` at `t` as its interval has it: at the interval's upper end from below, as a spline cut at
+/// one of its knots can bend differently past it.
+fn jet_within(piece: &Curve, [t0, t1]: [f64; 2], t: f64) -> std::result::Result<Option<CurveAt>, CurveRefused> {
+    curve_at(piece, t, if t >= t0.max(t1) { CurveOrder::JetBelow } else { CurveOrder::Jet })
+}
+
+/// The two ends of a curve given as exact `pieces`, end to end, each with its interval. A closed
+/// curve has none, and an end with no tangent is left out.
+fn curve_ends(pieces: &[(Curve, [f64; 2])]) -> Vec<CurveEnd> {
+    let first = pieces.first().map(|(curve, [t0, t1])| (curve, [*t0, *t1], *t0, t0 > t1));
+    let last = pieces.last().map(|(curve, [t0, t1])| (curve, [*t0, *t1], *t1, t1 > t0));
+    let ends = first
+        .into_iter()
+        .chain(last)
+        .filter_map(|(curve, interval, t, rising)| match jet_within(curve, interval, t) {
+            Ok(Some(CurveAt::Jet { point, tangent, curvature })) => Some(CurveEnd::new(point.into(), tangent.into(), curvature.into(), rising)),
+            _ => None,
+        })
+        .collect();
+    let along = pieces.iter().flat_map(|(curve, [t0, t1])| {
+        even_steps(*t0, *t1, 4).filter_map(move |t| curve_at(curve, t, CurveOrder::Point).ok().flatten().map(|p| p.point().into()))
+    });
+    open_ends(ends, along, PATH_JOIN)
+}
+
+/// Which curve was picked, however it was picked: two points can lie on one edge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Picked {
+    Curve { sketch: u64, curve: String },
+    Edge { body: String, edge: usize },
+}
+
+/// A picked curve's ends, where it can meet others.
+#[derive(Clone, Debug)]
+struct PickedEnds {
+    of: Picked,
+    ends: Vec<CurveEnd>,
+}
+
+/// Where two of the picked `curves` (each its name and ends) meet end to end, as near as a sweep
+/// takes them for one path. At most [`MAX_COMB_PICKS`] joins, so that many lines from one point
+/// stay a short reply. The same curve picked twice does not meet itself.
+fn curve_joins(curves: &[(&str, &PickedEnds)]) -> Vec<CurveJoin> {
+    let pairs = curves.iter().enumerate().flat_map(|(i, a)| curves.iter().skip(i + 1).map(move |b| (a, b)));
+    pairs
+        .filter(|((_, a), (_, b))| a.of != b.of)
+        .flat_map(|((a, x), (b, y))| {
+            joins(&x.ends, &y.ends, PATH_JOIN).into_iter().map(move |join| CurveJoin {
+                curves: [a.to_string(), b.to_string()],
+                at: join.at,
+                angle_deg: join.turn_deg,
+                curvature_jump_per_mm: join.curvature_jump,
+            })
+        })
+        .take(MAX_COMB_PICKS)
+        .collect()
 }
 
 /// Most curves Curvature Comb Analysis shows at once.
 const MAX_COMB_PICKS: usize = 1000;
 
 type Tooth = (Vec3, f64, Vec3);
-type PickCombs = Vec<(String, Vec<Tooth>)>;
+/// A curve's teeth, and its ends unless it is a line across a face.
+type PickRead = (Vec<Tooth>, Option<PickedEnds>);
+type PickCombs = Vec<(String, PickRead)>;
 
 impl CombBodyPick {
     /// What is picked at `at`; `on` is the point of the picked edge or face itself nearest to it.
@@ -222,10 +331,7 @@ fn pick_teeth(world: &ModelState, pick: &CombPick, body: Option<&ModelBody>, den
     match pick {
         CombPick::Curve { sketch, curve } => {
             let Some(ss) = world.sketch(*sketch) else { return Ok(None) };
-            let Some(ci) = ss.sketch.curve_index(curve) else { return Ok(None) };
-            let segs = ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci));
-            let teeth = teeth_2d(&segs, density).into_iter().map(|(q, k, n)| (ss.plane.to_world(q), k, ss.plane.dir_to_world(n))).collect();
-            Ok(Some(vec![(curve.clone(), teeth)]))
+            Ok(sketch_curve_teeth(ss, curve, density)?.map(|read| vec![(curve.clone(), read)]))
         }
         CombPick::Edge { target } => {
             let Some(body) = body.filter(|b| !b.body.is_mesh()) else { return Ok(None) };
@@ -250,7 +356,8 @@ fn pick_teeth(world: &ModelState, pick: &CombPick, body: Option<&ModelBody>, den
             let mut out = Vec::new();
             let point = target.coordinates();
             for (k, line) in body.iso_lines(face, *count, solidcraft_doc::display_quality::current())?.iter().enumerate() {
-                out.push((format!("face@{point}#{k}"), teeth_exact(&crate::kernel::iso_comb(&body.body, face, line, density)?)));
+                let teeth = teeth_exact(&crate::kernel::iso_comb(&body.body, face, line, density)?);
+                out.push((format!("face@{point}#{k}"), (teeth, None)));
             }
             Ok(Some(out))
         }
@@ -442,15 +549,16 @@ fn sample_combs(s: &Session, view: &CombView, world: &Option<Result<Arc<ModelSta
             }
         }
     }
+    let joins = curve_joins(&combs.iter().filter_map(|(id, (_, ends))| Some((id.as_str(), ends.as_ref()?))).collect::<Vec<_>>());
     // One scale for all combs: the longest tooth is a fifth of the largest curve's size.
-    let kmax = combs.iter().flat_map(|c| c.1.iter().map(|t| t.1.abs())).fold(0.0_f64, f64::max);
-    let bounds: Aabb3 = combs.iter().flat_map(|c| c.1.iter().map(|t| t.0)).collect();
+    let kmax = combs.iter().flat_map(|(_, (teeth, _))| teeth.iter().map(|t| t.1.abs())).fold(0.0_f64, f64::max);
+    let bounds: Aabb3 = combs.iter().flat_map(|(_, (teeth, _))| teeth.iter().map(|t| t.0)).collect();
     let diag = bounds.diagonal();
     let auto = if kmax > 1e-12 && !bounds.is_empty() && diag.is_finite() { 0.2 * diag / kmax } else { 1.0 };
     let scale = view.fixed_scale.unwrap_or(auto * view.length);
     let (curves, teeth) = combs
         .into_iter()
-        .map(|(id, teeth)| {
+        .map(|(id, (teeth, _))| {
             let kmax = teeth.iter().map(|t| t.1.abs()).fold(0.0_f64, f64::max);
             let lines = teeth.into_iter().map(|(q, k, n)| [q, q - n * (k * scale)]).collect();
             ((id, kmax), lines)
@@ -459,7 +567,7 @@ fn sample_combs(s: &Session, view: &CombView, world: &Option<Result<Arc<ModelSta
     Ok(CombCache {
         world: world.as_ref().and_then(|w| w.as_ref().ok()).map(Arc::downgrade),
         face_visibility,
-        reading: Arc::new(CombReading { scale, teeth, curves, notice: (!issues.is_empty()).into(), issues }),
+        reading: Arc::new(CombReading { scale, teeth, curves, joins, notice: (!issues.is_empty()).into(), issues }),
     })
 }
 
@@ -480,7 +588,9 @@ fn comb_reply(reading: &CombReading) -> Result<Value> {
         })
         .collect();
     let missing = reading.issues.iter().map(CombIssue::english).collect();
-    reply("inspect.curvature_comb", CurvatureCombReply::Combs(CurvatureCombs { combs, scale: reading.scale, missing, param_warnings: Vec::new() }))
+    let joins = reading.joins.clone();
+    let shown = CurvatureCombs { combs, scale: reading.scale, joins, missing, param_warnings: Vec::new() };
+    reply("inspect.curvature_comb", CurvatureCombReply::Combs(shown))
 }
 
 impl Session {
@@ -593,24 +703,25 @@ fn minimum_radius_with(
     // and faces are neither picked nor listed, as the other analyses leave hidden bodies out.
     let world = s.world_state()?;
     let mut items: Vec<(String, Option<(f64, Vec3)>)> = Vec::new();
+    // The ends of the curves and edges, the first items.
+    let mut ends: Vec<Option<PickedEnds>> = Vec::new();
     let curves = string_list(cmd, p, "curves")?;
     if !curves.is_empty() {
         let id = super::sketch_store::target(s, p, cmd)?;
         let ss = world.sketch(id).ok_or_else(|| EngineError::Other("that sketch is not evaluated".into()))?;
         for c in curves.iter().take(1000) {
-            let ci = ss.sketch.curve_index(c).ok_or_else(|| bad(cmd, format!("unknown curve `{c}`")))?;
-            let segs = ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci));
-            let teeth: Vec<(Vec3, f64, Vec3)> =
-                teeth_2d(&segs, 400).into_iter().map(|(q, k, n)| (ss.plane.to_world(q), k, ss.plane.dir_to_world(n))).collect();
+            let (teeth, at) = sketch_curve_teeth(ss, c, 400)?.ok_or_else(|| bad(cmd, format!("unknown curve `{c}`")))?;
             items.push((c.clone(), min_of(&teeth)));
+            ends.push(at);
         }
     }
     if let Some(edges) = p.get("edges").and_then(Value::as_array) {
         for e in edges.iter().take(1000) {
             let at = vec3(e).ok_or_else(|| bad(cmd, "`edges` must be points [x,y,z]"))?;
             let (body, edge) = nearest_edge(&world, at)?.filter(|(b, _)| s.body_visible(&b.name)).ok_or_else(|| bad(cmd, "no edge there"))?;
-            let teeth = edge_teeth(body, edge, 400)?;
+            let (teeth, edge_ends) = edge_teeth(body, edge, 400)?;
             items.push((format!("edge@{},{},{}", at.x, at.y, at.z), min_of(&teeth)));
+            ends.push(edge_ends);
         }
     }
     let faces: Vec<Vec3> = match p.get("faces").and_then(Value::as_array) {
@@ -674,12 +785,14 @@ fn minimum_radius_with(
     }
     let overall = items.iter().filter_map(|i| i.1).min_by(|a, b| a.0.total_cmp(&b.0));
     let unmeasured = notes.len();
+    let joins = curve_joins(&items.iter().zip(&ends).filter_map(|((id, _), ends)| Some((id.as_str(), ends.as_ref()?))).collect::<Vec<_>>());
     let items = items
         .into_iter()
         .enumerate()
         .map(|(i, (item, x))| RadiusItem { note: notes.remove(&i), item, min_radius: x.map(|x| x.0), at: x.map(|x| x.1.into()) })
         .collect();
-    reply(cmd, MinimumRadii { items, min_radius: overall.map(|o| o.0), at: overall.map(|o| o.1.into()), unmeasured, param_warnings: Vec::new() })
+    let (min_radius, at) = (overall.map(|o| o.0), overall.map(|o| o.1.into()));
+    reply(cmd, MinimumRadii { items, min_radius, at, joins, unmeasured, param_warnings: Vec::new() })
 }
 
 /// Each face's exact smallest radius for the listing, in face order. A face whose exact reading
@@ -1075,6 +1188,256 @@ mod tests {
         assert_eq!(comb.issues[0].message, "inspect.comb_curve_missing");
         s.execute("edit.undo", &json!({})).unwrap();
         assert_comb_radius(&s.comb().unwrap(), 0.0, 6.0, false);
+    }
+
+    /// A 3D sketch to draw in.
+    fn sketch_3d() -> Session {
+        let mut s = Session::default();
+        s.execute("sketch.create3d", &json!({})).unwrap();
+        s
+    }
+
+    /// The id of the one curve `command` draws.
+    fn drawn(s: &mut Session, command: &str, params: Value) -> String {
+        s.execute(command, &params).unwrap()["curves"][0].as_str().unwrap().to_string()
+    }
+
+    /// The one join of a reply: (the curves, angle in degrees, curvature jump in 1/mm).
+    fn only_join(r: &Value) -> (Value, f64, f64) {
+        let joins = r["joins"].as_array().unwrap();
+        assert_eq!(joins.len(), 1, "{r}");
+        (joins[0]["curves"].clone(), joins[0]["angle_deg"].as_f64().unwrap(), joins[0]["curvature_jump_per_mm"].as_f64().unwrap())
+    }
+
+    /// The arc of radius 10 about (5, 7, -3) in the plane of the unit vectors u = (2, -1, 2)/3 and
+    /// v = (2, 2, -1)/3, a quarter turn from u to v.
+    fn tilted(along_u: f64, along_v: f64) -> [f64; 3] {
+        [5.0 + (2.0 * along_u + 2.0 * along_v) / 3.0, 7.0 + (-along_u + 2.0 * along_v) / 3.0, -3.0 + (2.0 * along_u - along_v) / 3.0]
+    }
+
+    fn tilted_arc(s: &mut Session) -> String {
+        let h = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+        drawn(s, "sketch.arc3d", json!({"start": tilted(10.0, 0.0), "through": tilted(h, h), "end": tilted(0.0, 10.0)}))
+    }
+
+    /// A 3D arc of diameter 20 bends 1/10 at every tooth in any position, its teeth standing away
+    /// from its centre; a 3D line is straight. Both commands read them the same.
+    #[test]
+    fn a_3d_arc_reads_its_radius_in_any_position_and_a_3d_line_is_straight() {
+        let mut s = sketch_3d();
+        let arc = tilted_arc(&mut s);
+        let line = drawn(&mut s, "sketch.line3d", json!({"points": [[1, 2, 3], [40, -20, 31]]}));
+        let r = s.execute("inspect.curvature_comb", &json!({"curves": [arc, line], "density": 25})).unwrap();
+        let teeth = tooth_curvatures(&r, 0);
+        assert_eq!(teeth.len(), 25, "{r}");
+        let from_center = |p: [f64; 3]| (p[0] - 5.0).det_hypot(p[1] - 7.0).det_hypot(p[2] + 3.0);
+        for (k, (foot, curvature)) in teeth.iter().enumerate() {
+            assert!((curvature - 0.1).abs() < 1e-9 && (from_center(*foot) - 10.0).abs() < 1e-9, "{curvature} at {foot:?}");
+            let tip = [0, 1, 2].map(|i| r["combs"][0]["envelope"][k][i].as_f64().unwrap());
+            let length = 0.1 * r["scale"].as_f64().unwrap();
+            assert!((from_center(tip) - 10.0 - length).abs() < 1e-9, "away from the centre: {tip:?}");
+        }
+        assert!((r["combs"][0]["min_radius"].as_f64().unwrap() - 10.0).abs() < 1e-9, "{r}");
+        assert!(tooth_curvatures(&r, 1).iter().all(|(_, k)| *k == 0.0) && r["combs"][1]["min_radius"].is_null(), "{r}");
+        assert!(r.get("joins").is_none(), "they don't meet: {r}");
+
+        let r = s.execute("inspect.minimum_radius", &json!({"curves": [arc, line]})).unwrap();
+        assert!((r["items"][0]["min_radius"].as_f64().unwrap() - 10.0).abs() < 1e-9, "{r}");
+        assert!(r["items"][1]["min_radius"].is_null() && r["items"][1].get("at").is_none(), "{r}");
+        assert!((r["min_radius"].as_f64().unwrap() - 10.0).abs() < 1e-9, "{r}");
+    }
+
+    /// A helix of radius r = 10 and pitch 20 bends r/(r² + c²) with c = 20/2π everywhere: 0.09080
+    /// 1/mm, a radius of 11.013 mm. A linked one is a cubic spline through points of it, within
+    /// t = 40e-6 mm (a millionth of its height). Points h radians apart leave such a spline
+    /// r h⁴/384 off the helix, so h² <= √(384 t/r) = 0.0392, and its second derivative off by at
+    /// most h²/12 = 0.33 % of itself. That ripple is the curve's own: it averages out.
+    #[test]
+    fn a_helix_reads_its_curvature_within_the_ripple_of_its_spline() {
+        let mut s = Session::default();
+        s.execute("solid.cylinder", &json!({"radius": 10, "height": 40})).unwrap();
+        s.execute("sketch.create3d", &json!({})).unwrap();
+        let helix = s.execute("sketch.helix", &json!({"face": [10, 0, 20], "input": "pitch", "pitch": 20})).unwrap();
+        assert!((helix["pitch"].as_f64().unwrap() - 20.0).abs() < 1e-9, "{helix}");
+        let c = 20.0 / std::f64::consts::TAU;
+        let radius = (100.0 + c * c) / 10.0;
+        let curves = json!([helix["wires"][0]]);
+        let r = s.execute("inspect.curvature_comb", &json!({"curves": curves, "density": 200})).unwrap();
+        let teeth = tooth_curvatures(&r, 0);
+        assert_eq!(teeth.len(), 200);
+        let ripple = (384.0 * 40e-6 / 10.0_f64).sqrt() / 12.0;
+        for (foot, k) in &teeth {
+            assert!((k * radius - 1.0).abs() < ripple, "{k} vs {} at {foot:?}", 1.0 / radius);
+        }
+        let mean = teeth.iter().map(|t| t.1).sum::<f64>() / 200.0;
+        assert!((mean - 1.0 / radius).abs() < 5e-6, "{mean} vs {}", 1.0 / radius);
+        let r = s.execute("inspect.minimum_radius", &json!({"curves": curves})).unwrap();
+        let least = r["min_radius"].as_f64().unwrap();
+        assert!(least <= radius && least > radius * (1.0 - ripple), "{least} vs {radius}");
+    }
+
+    /// Where two picked curves meet, the reply gives the angle and the curvature jump: a line
+    /// running tangent into the arc of diameter 20 turns 0 degrees and jumps by 1/10, whichever way
+    /// either is drawn, and a line square to it turns 90. In one plane sketch it reads the same.
+    #[test]
+    fn where_two_curves_meet_the_reply_gives_the_angle_and_the_curvature_jump() {
+        let mut s = sketch_3d();
+        let arc = tilted_arc(&mut s);
+        let on = drawn(&mut s, "sketch.line3d", json!({"points": [tilted(10.0, -15.0), tilted(10.0, 0.0)]}));
+        let back = drawn(&mut s, "sketch.line3d", json!({"points": [tilted(0.0, 10.0), tilted(-15.0, 10.0)]}));
+        let square = drawn(&mut s, "sketch.line3d", json!({"points": [tilted(25.0, 0.0), tilted(10.0, 0.0)]}));
+        for (line, angle, end) in [(&on, 0.0, tilted(10.0, 0.0)), (&back, 0.0, tilted(0.0, 10.0)), (&square, 90.0, tilted(10.0, 0.0))] {
+            for command in ["inspect.curvature_comb", "inspect.minimum_radius"] {
+                let r = s.execute(command, &json!({"curves": [line, arc]})).unwrap();
+                let (curves, turned, jump) = only_join(&r);
+                assert_eq!(curves, json!([line, arc]));
+                assert!((turned - angle).abs() < 1e-6 && (jump - 0.1).abs() < 1e-9, "{turned} degrees, {jump} 1/mm: {r}");
+                let at = [0, 1, 2].map(|i| r["joins"][0]["at"][i].as_f64().unwrap());
+                assert!((0..3).all(|i| (at[i] - end[i]).abs() < 1e-9), "{at:?} vs {end:?}");
+            }
+        }
+        // The same curve twice doesn't meet itself, and a closed one has no ends.
+        let r = s.execute("inspect.curvature_comb", &json!({"curves": [arc, arc]})).unwrap();
+        assert!(r.get("joins").is_none(), "{r}");
+        // A line shorter than the reach of a join is open, and starts where the arc does.
+        let short = drawn(&mut s, "sketch.line3d", json!({"points": [tilted(10.0, 0.0), tilted(10.0005, 0.0)]}));
+        let (_, turned, _) = only_join(&s.execute("inspect.curvature_comb", &json!({"curves": [arc, short]})).unwrap());
+        assert!((turned - 90.0).abs() < 1e-6, "{turned} degrees");
+        // Two splines that leave and arrive alike but part in between meet at both ends, whichever
+        // way the second is drawn.
+        let mut points = json!([[0, 50, 0], [5, 55, 0], [10, 60, 0], [20, 60, 9], [30, 60, 0], [35, 55, 0], [40, 50, 0]]);
+        let one = drawn(&mut s, "sketch.spline3d.control_point", json!({"points": points}));
+        points[3] = json!([20, 60, -9]);
+        let two = drawn(&mut s, "sketch.spline3d.control_point", json!({"points": points}));
+        points.as_array_mut().unwrap().reverse();
+        let back = drawn(&mut s, "sketch.spline3d.control_point", json!({"points": points}));
+        for other in [two, back] {
+            let r = s.execute("inspect.curvature_comb", &json!({"curves": [one, other]})).unwrap();
+            assert_eq!(r["joins"].as_array().map(Vec::len), Some(2), "{r}");
+        }
+        // Flat curves: a line along the tangent of an arc of radius 5 at its start, (5, 0).
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        let line = drawn(&mut s, "sketch.line", json!({"points": [[5, -10], [5, 0]]}));
+        let h = 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+        let arc = drawn(&mut s, "sketch.arc.three_point", json!({"start": [5, 0], "through": [h, h], "end": [0, 5]}));
+        let (_, turned, jump) = only_join(&s.execute("inspect.curvature_comb", &json!({"curves": [line, arc]})).unwrap());
+        assert!(turned.abs() < 1e-6 && (jump - 0.2).abs() < 1e-9, "{turned} degrees, {jump} 1/mm");
+        // A body edge: a 3D line that runs on along the top front edge of a block, from its end.
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.box", &json!({"corner": [100, 0, 0], "length": 20, "width": 20, "height": 20})).unwrap();
+        s.execute("sketch.create3d", &json!({})).unwrap();
+        let line = drawn(&mut s, "sketch.line3d", json!({"points": [[120, 0, 20], [130, 0, 20]]}));
+        for command in ["inspect.curvature_comb", "inspect.minimum_radius"] {
+            let r = s.execute(command, &json!({"curves": [line], "edges": [[110, 0, 20]]})).unwrap();
+            let (curves, turned, jump) = only_join(&r);
+            assert_eq!(curves, json!([line, "edge@110,0,20"]));
+            assert!(turned.abs() < 1e-6 && jump == 0.0, "{turned} degrees, {jump} 1/mm");
+        }
+    }
+
+    /// A curvature-continuous 3D blend between a line and an arc of diameter 20 meets both with no
+    /// jump; its own curvature is 0 at the line and 1/10 at the arc.
+    #[test]
+    fn a_curvature_continuous_3d_blend_has_no_jump_at_either_end() {
+        let mut s = sketch_3d();
+        let arc = tilted_arc(&mut s);
+        let line = drawn(&mut s, "sketch.line3d", json!({"points": [tilted(14.0, -40.0), tilted(14.0, -20.0)]}));
+        let ends = json!({"a": format!("{line}.end"), "b": format!("{arc}.start"), "continuity": "g2"});
+        let blend = drawn(&mut s, "sketch.blend_curve3d", ends);
+        let r = s.execute("inspect.curvature_comb", &json!({"curves": [line, blend, arc]})).unwrap();
+        let joins = r["joins"].as_array().unwrap();
+        assert_eq!(joins.iter().map(|j| j["curves"].clone()).collect::<Vec<_>>(), vec![json!([line, blend]), json!([blend, arc])]);
+        for join in joins {
+            assert!(join["angle_deg"].as_f64().unwrap() < 1e-6 && join["curvature_jump_per_mm"].as_f64().unwrap() < 1e-9, "{join}");
+        }
+        let teeth = tooth_curvatures(&r, 1);
+        assert!(teeth[0].1 < 1e-9 && (teeth[teeth.len() - 1].1 - 0.1).abs() < 1e-9, "{teeth:?}");
+    }
+
+    /// A flat circle of radius 5, a 3D arc of radius 10 and a body edge of radius 10 in one call
+    /// share one scale. The 3D arc lies on the edge, and a second is linked to it: their teeth
+    /// stand on the same side as the edge's, away from the axis.
+    #[test]
+    fn flat_curves_3d_curves_and_edges_share_one_scale_and_one_side() {
+        let mut s = Session::default();
+        s.execute("solid.cylinder", &json!({"radius": 10, "height": 20})).unwrap();
+        s.execute("sketch.create3d", &json!({})).unwrap();
+        let circle = drawn(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+        let h = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+        let arc = drawn(&mut s, "sketch.arc3d", json!({"start": [10, 0, 20], "through": [h, h, 20], "end": [0, 10, 20]}));
+        let linked = s.execute("sketch.include_3d", &json!({"refs": [{"edge": [10, 0, 20]}]})).unwrap()["created"]["wires"][0].clone();
+        let r = s.execute("inspect.curvature_comb", &json!({"curves": [circle, arc, linked], "edges": [[10, 0, 20]], "density": 16})).unwrap();
+        assert_eq!(r["combs"].as_array().unwrap().len(), 4, "{r}");
+        for (comb, radius) in [(0, 5.0), (1, 10.0), (2, 10.0), (3, 10.0)] {
+            let length = r["scale"].as_f64().unwrap() / radius;
+            for (k, (foot, curvature)) in tooth_curvatures(&r, comb).into_iter().enumerate() {
+                assert!((curvature - 1.0 / radius).abs() < 1e-9, "comb {comb}: {curvature}");
+                assert!((foot[0].det_hypot(foot[1]) - radius).abs() < 1e-9, "comb {comb}: {foot:?}");
+                let tip = &r["combs"][comb]["envelope"][k];
+                let out = tip[0].as_f64().unwrap().det_hypot(tip[1].as_f64().unwrap());
+                // The flat circle's curvature is a difference quotient, good to about 1e-9.
+                assert!((out - radius - length).abs() < 1e-7, "comb {comb}: a tooth of {length} outward reaches {out}");
+            }
+        }
+    }
+
+    /// The shown comb of a 3D arc follows its middle point: over the chord of 20 a middle 10 high
+    /// is radius 10, and one 5 high is (100 + 25)/10 = 12.5. Deleted, it is reported as gone.
+    #[test]
+    fn a_3d_curve_comb_follows_a_moved_point_and_reports_deletion() {
+        let mut s = sketch_3d();
+        let arc = drawn(&mut s, "sketch.arc3d", json!({"start": [-10, 0, 0], "through": [0, 0, 10], "end": [10, 0, 0]}));
+        s.execute("inspect.curvature_comb", &json!({"curves": [arc], "density": 9})).unwrap();
+        let shows = |s: &Session, radius: f64, height: f64| {
+            let comb = s.comb().unwrap();
+            assert!(comb.issues.is_empty(), "{:?}", comb.issues);
+            assert_eq!(comb.teeth[0].len(), 9);
+            for [foot, tip] in &comb.teeth[0] {
+                assert!(((foot.x).det_hypot(foot.z - (height - radius)) - radius).abs() < 1e-9, "{foot:?}");
+                assert!((foot.dist(*tip) / comb.scale - 1.0 / radius).abs() < 1e-9);
+            }
+        };
+        shows(&s, 10.0, 10.0);
+        s.execute("sketch.move3d", &json!({"wire": arc, "index": 1, "to": [0, 0, 5]})).unwrap();
+        shows(&s, 12.5, 5.0);
+        s.execute("edit.undo", &json!({})).unwrap();
+        shows(&s, 10.0, 10.0);
+        s.execute("sketch.delete", &json!({"entities": [arc]})).unwrap();
+        let comb = s.comb().unwrap();
+        assert!(comb.teeth.is_empty());
+        assert_eq!(comb.issues.iter().map(|i| i.message).collect::<Vec<_>>(), vec!["inspect.comb_curve_missing"]);
+    }
+
+    /// An id the sketch has no curve of is refused by name, beside curves it has too, and so is
+    /// what has no curvature to read: a brush stroke, and a curve known only as its points.
+    #[test]
+    fn an_unknown_curve_id_and_a_curve_without_a_curvature_are_refused_by_name() {
+        let mut s = sketch_3d();
+        let arc = tilted_arc(&mut s);
+        let stroke = s.execute("sketch.brush_3d", &json!({"points": [[0, 0, 0], [5, 1, 0], [9, 0, 3]]})).unwrap()["curves"][0].clone();
+        for command in ["inspect.curvature_comb", "inspect.minimum_radius"] {
+            let refused = |s: &mut Session, id: &Value| s.execute(command, &json!({"curves": [arc, id]})).unwrap_err().to_string();
+            for id in [json!("w99"), json!("c99"), json!("")] {
+                let e = refused(&mut s, &id);
+                assert!(e.contains(id.as_str().unwrap()) && (e.contains("unknown curve") || e.contains("can no longer be found")), "{command}: {e}");
+            }
+            let e = refused(&mut s, &stroke);
+            assert!(e.contains(stroke.as_str().unwrap()) && e.contains("brush stroke"), "{command}: {e}");
+        }
+        let sketch = s.active_sketch.unwrap();
+        let mut doc = (*s.doc).clone();
+        doc.sketch_mut(sketch).unwrap().wires.iter_mut().filter(|w| w.id == arc).for_each(|w| {
+            w.arc = None;
+            w.fit.clear();
+        });
+        s.set_doc(doc);
+        // The next command evaluates it.
+        drawn(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [0, 0, 5]]}));
+        for command in ["inspect.curvature_comb", "inspect.minimum_radius"] {
+            let e = s.execute(command, &json!({"curves": [arc]})).unwrap_err().to_string();
+            assert!(e.contains(&arc) && e.contains("only as points"), "{command}: {e}");
+        }
     }
 
     fn two_cylinder_placements() -> Session {

@@ -43,13 +43,16 @@ pub use pointers::{
     vertex_ball_reaches, PointerCheck,
 };
 pub(crate) use pointers::{validate_pointers_excluding, validate_pointers_traced};
-pub use soundness::{empty_parameters, lost_manifold};
+pub use soundness::{cover_rounding_gaps, empty_parameters, lost_manifold};
 pub use soundness::{soundness, standing, volume_sign, Soundness, Standing};
 pub use wide_vertices::update_tolerances_after_boolean;
 
+use crate::curve::curve::CurveKind;
 use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::assert_array::labels::{EDGEUSE_TYPE, EDGE_TYPE};
 use crate::geom::assert_array::{AssertArray, AssertReport, ObjectKey, ReportSpec};
+use crate::geom::tol::ZONE_TOL_3D;
+use crate::kernel::Kernel;
 use crate::math::UNDEF_DOUBLE;
 use crate::topology::{Brep, BrepId, EdgeId, EdgeuseId, FaceId};
 
@@ -86,6 +89,41 @@ pub fn edge_of_report_key(b: &Brep, key: ObjectKey) -> Option<EdgeId> {
         return b.edgeuse(EdgeuseId::from_index(index)).ok()?.edge;
     }
     None
+}
+
+/// (not upstream, tangency-labs/solidcraft#37500) Whether a UV trim of `b` has a span that
+/// reads as one point by the surface's first derivatives at the middle of the whole trim. The
+/// check's `SmBSplineCurve` test 15 also asks that the span's control points coincide on the
+/// surface itself, so it can pass a trim this still names. For a caller that compares a result
+/// with what it was made from, where the reading at the middle is the wider one.
+///
+/// # Errors
+///
+/// Those of the topology walks and of the pole test (an unclamped trim).
+pub fn has_trim_pole_at_middle(k: &Kernel, b: &Brep) -> Result<bool> {
+    for e in crate::topology::brep::p1::edges(b, None)? {
+        for &use_id in &b.edge(e)?.edgeuses {
+            let Some(face) = crate::topology::edgeuse::p1::face(b, use_id)? else {
+                continue;
+            };
+            let Some(surface) = b.face(face)?.surface.as_ref() else {
+                continue;
+            };
+            let Some(trim) = crate::topology::edgeuse::p1::uv_trim_curve_pointer(b, use_id)? else {
+                continue;
+            };
+            let spline = match trim.kind() {
+                CurveKind::BSpline(spline) => spline,
+                CurveKind::Line(line) => &line.base,
+                CurveKind::Ellipse(ellipse) => ellipse.base(),
+                _ => continue,
+            };
+            if spline.trim_has_internal_pole(k, Some(surface), ZONE_TOL_3D / 10.0)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn invalid(reason: &'static str) -> SolidError {

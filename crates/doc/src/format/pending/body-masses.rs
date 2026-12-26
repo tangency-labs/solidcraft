@@ -5,9 +5,9 @@
 //! The last release warns about the newer format number and opens the design with those bodies
 //! weighed by their material.
 //!
-//! Component links save two values on each entry of `inherited`: `given_mass`, the mass the linked
-//! design gave the body when the link last read it (`kg`, absent when it gave none), and
-//! `mass_set_here`, saved only when true, whether `body.mass` set the body in this design, which
-//! Update Links then keeps. Older designs have neither: their linked bodies weigh what they did
+//! Component links save `given_mass` on each entry of `inherited`: the mass the linked design gave
+//! the body when the link last read it (`kg`, absent when it gave none). `mass_set_here`, which a
+//! link saves for a body left out of the mass (`linked-body-mass-left-out.rs`), covers a mass given
+//! in this design too. Older designs have no `given_mass`: their linked bodies weigh what they did
 //! until Update Links reads the design again, which it does even when the file is the same. The
-//! last release keeps both as unknown fields.
+//! last release keeps it as an unknown field.

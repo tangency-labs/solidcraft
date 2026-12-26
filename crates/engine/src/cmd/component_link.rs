@@ -1682,6 +1682,8 @@ struct SourceProperties {
     /// Names of the browser body groups from the top of the body's component folder down to the
     /// group holding it (empty when ungrouped), carried into the linked component (#26207).
     folder: Vec<String>,
+    /// The design leaves this body out of the mass (`body.mass`), so the link does too (#37781).
+    massless: bool,
     /// The mass the design gives this body with `body.mass` (kg).
     mass: Option<f64>,
 }
@@ -2127,7 +2129,7 @@ fn unchanged_read(
     faces: u64,
     meshes: &[MeshData],
 ) -> Option<(Vec<String>, Vec<SourceProperties>, solidcraft_doc::Metadata, Vec<String>)> {
-    let key = LinkReadKey { file: absolute(file), configuration, step_names: step_names.map(str::to_string), step_mode };
+    let key = LinkReadKey { file: link_target(file), configuration, step_names: step_names.map(str::to_string), step_mode };
     let meshes = meshes_digest(meshes);
     {
         let mut reads = reads_cache().lock().ok()?;
@@ -2165,7 +2167,7 @@ fn read_was_remembered(
     step_mode: StepImportMode,
     bytes: u64,
 ) -> bool {
-    let key = LinkReadKey { file: absolute(file), configuration, step_names: step_names.map(str::to_string), step_mode };
+    let key = LinkReadKey { file: link_target(file), configuration, step_names: step_names.map(str::to_string), step_mode };
     reads_cache().lock().ok().is_some_and(|reads| reads.peek(&key).is_some_and(|r| r.bytes == bytes))
 }
 
@@ -2196,7 +2198,7 @@ fn remember_read_parts(
     meshes: &[MeshData],
 ) {
     let FeatureKind::Import { step, records, .. } = kind else { return };
-    let key = LinkReadKey { file: absolute(file), configuration, step_names: step_names.map(str::to_string), step_mode };
+    let key = LinkReadKey { file: link_target(file), configuration, step_names: step_names.map(str::to_string), step_mode };
     let meshes = meshes_digest(meshes);
     let entry = LinkRead {
         bytes,
@@ -2225,7 +2227,7 @@ fn remember_images(
     bytes: u64,
     images: &LinkedImages,
 ) {
-    let key = LinkReadKey { file: absolute(file), configuration, step_names: step_names.map(str::to_string), step_mode };
+    let key = LinkReadKey { file: link_target(file), configuration, step_names: step_names.map(str::to_string), step_mode };
     let pictures = images.images.iter().map(|image| (image.canvas.id, picture_digest(&image.canvas))).collect();
     let images = std::sync::Arc::new(SourceImages { pictures, unplaced: images.unplaced.clone(), on_faces: images_on_faces(&images.images) });
     let read = reads_cache().lock().ok().and_then(|mut reads| {
@@ -2247,7 +2249,7 @@ fn remembered_images(
     step_mode: StepImportMode,
     bytes: u64,
 ) -> Option<std::sync::Arc<SourceImages>> {
-    let key = LinkReadKey { file: absolute(file), configuration, step_names: step_names.map(str::to_string), step_mode };
+    let key = LinkReadKey { file: link_target(file), configuration, step_names: step_names.map(str::to_string), step_mode };
     let reads = reads_cache().lock().ok()?;
     reads.peek(&key).filter(|read| read.bytes == bytes)?.images.clone()
 }
@@ -3334,6 +3336,7 @@ fn evaluate_parsed_design(
         }
     }
     record_failing_feature_warnings(&part, &shown, &mut load_warnings);
+    record_left_out_welds(&part, &shown, &mut load_warnings);
     // A failing feature of its own, or of a design it links and reads as it opens (saved without
     // that design's bodies): the notes of those reads come up with the design's own. Without
     // `allow_failing_features` a design with either is refused, so a default read skips the notes.
@@ -3380,6 +3383,19 @@ fn record_failing_feature_warnings(part: &Session, shown: &str, warnings: &mut V
         if let Some(err) = r.error.as_deref() {
             warnings.push(format!("{shown}: {FAILING_FEATURE_NOTE} `{}` ({err})", r.name));
         }
+    }
+}
+
+/// A link does not bring the design's welds yet (#36843): say so, or their beads are missing
+/// without a word. A weld converted to a body comes in as that body.
+fn record_left_out_welds(part: &Session, shown: &str, warnings: &mut Vec<String>) {
+    let converted = part.converted_welds();
+    let left_out: Vec<String> = part.doc.welds.iter().filter(|w| !w.suppressed && !converted.contains(&w.id)).map(|w| w.name()).collect();
+    if !left_out.is_empty() {
+        warnings.push(format!(
+            "{shown}: a linked design doesn't bring its welds yet: {} left out (weld.to_bodies in that design makes their beads bodies, which do come in)",
+            left_out.join(", ")
+        ));
     }
 }
 
@@ -3534,6 +3550,51 @@ fn settle_pending_import_checks(part: &mut Session) {
     part.settle_import_checks();
 }
 
+/// What a body kept as records says is wrong with it: what its own import said of it (a repair the
+/// import made aside) and, when that is not already that it needs repair, SMLib's refusal of it, or
+/// with `checked` the check it fails. So a flaw is never hidden behind records taken as they are.
+pub(super) fn record_issues(
+    model: &solidcraft_doc::Model,
+    name: &str,
+    body: &solidcraft_kernel::Body,
+    checked: bool,
+) -> Vec<solidcraft_kernel::ImportIssue> {
+    let mut issues: Vec<solidcraft_kernel::ImportIssue> = solidcraft_doc::import_defects::kernel_body_import_issues(model, body)
+        .into_iter()
+        .filter(|issue| issue.kind != solidcraft_kernel::IssueKind::Repaired)
+        .cloned()
+        .collect();
+    if !issues.iter().any(|issue| issue.kind == solidcraft_kernel::IssueKind::NeedsRepair) {
+        let kind_word = if body.is_surface() { "surface" } else { "solid" };
+        if let Some(refusal) = body.smlib_refusal() {
+            let at = refusal.face.map(|f| format!(" (face {})", f + 1)).unwrap_or_default();
+            issues.push(solidcraft_kernel::ImportIssue {
+                kind: solidcraft_kernel::IssueKind::NeedsRepair,
+                item: None,
+                part: name.to_string(),
+                paths: Vec::new(),
+                faces: usize::from(refusal.face.is_some()),
+                times: 1,
+                detail: format!("{kind_word} '{name}': needs repair before it can be modelled: {}{at}", refusal.why),
+            });
+        } else if checked
+            && !body.is_mesh()
+            && let Ok(solidcraft_kernel::Checked::Failed(check)) = solidcraft_kernel::failing_check(body)
+        {
+            issues.push(solidcraft_kernel::ImportIssue {
+                kind: solidcraft_kernel::IssueKind::NeedsRepair,
+                item: None,
+                part: name.to_string(),
+                paths: Vec::new(),
+                faces: 0,
+                times: 1,
+                detail: format!("{kind_word} '{name}': needs repair before it can be modelled: SMLib's check fails it: {check}"),
+            });
+        }
+    }
+    issues
+}
+
 /// The solid bodies of `part`, the design saved as `shown`, as an Import feature.
 ///
 /// With `structure`, a design that places components also gives its structure
@@ -3641,39 +3702,7 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
     let inputs: Vec<solidcraft_kernel::NativeRecordBody<'_>> = record_bodies
         .iter()
         .map(|(body_name, body)| {
-            let mut issues: Vec<solidcraft_kernel::ImportIssue> = solidcraft_doc::import_defects::kernel_body_import_issues(&part.model, body)
-                .into_iter()
-                .filter(|issue| issue.kind != solidcraft_kernel::IssueKind::Repaired)
-                .cloned()
-                .collect();
-            if !issues.iter().any(|issue| issue.kind == solidcraft_kernel::IssueKind::NeedsRepair) {
-                let kind_word = if body.is_surface() { "surface" } else { "solid" };
-                if let Some(refusal) = body.smlib_refusal() {
-                    let at = refusal.face.map(|f| format!(" (face {})", f + 1)).unwrap_or_default();
-                    issues.push(solidcraft_kernel::ImportIssue {
-                        kind: solidcraft_kernel::IssueKind::NeedsRepair,
-                        item: None,
-                        part: body_name.clone(),
-                        paths: Vec::new(),
-                        faces: usize::from(refusal.face.is_some()),
-                        times: 1,
-                        detail: format!("{kind_word} '{body_name}': needs repair before it can be modelled: {}{at}", refusal.why),
-                    });
-                } else if has_repair
-                    && !body.is_mesh()
-                    && let Ok(solidcraft_kernel::Checked::Failed(check)) = solidcraft_kernel::failing_check(body)
-                {
-                    issues.push(solidcraft_kernel::ImportIssue {
-                        kind: solidcraft_kernel::IssueKind::NeedsRepair,
-                        item: None,
-                        part: body_name.clone(),
-                        paths: Vec::new(),
-                        faces: 0,
-                        times: 1,
-                        detail: format!("{kind_word} '{body_name}': needs repair before it can be modelled: SMLib's check fails it: {check}"),
-                    });
-                }
-            }
+            let issues = record_issues(&part.model, body_name, body, has_repair);
             solidcraft_kernel::NativeRecordBody { name: body_name.clone(), body, issues }
         })
         .collect();
@@ -3785,8 +3814,9 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
                 None => Vec::new(),
             };
             let folder = part.doc.model_body_group_path(source);
+            let massless = !part.doc.adds_mass(key);
             let mass = part.doc.body_mass(key);
-            SourceProperties { material, definition, appearance, faces, threads: Vec::new(), hidden, hidden_at, folder, mass }
+            SourceProperties { material, definition, appearance, faces, threads: Vec::new(), hidden, hidden_at, folder, massless, mass }
         })
         .collect();
     let mut counts = std::collections::HashMap::new();
@@ -4267,15 +4297,12 @@ fn linked_body_slots(s: &Session, feature: u64) -> Vec<(String, usize)> {
     made_body_slots(s, feature).into_iter().filter(|(name, _)| alive.contains(name.as_str())).collect()
 }
 
-/// Records on the links that brought in `bodies` that `body.mass` set them in this design, so
-/// Update Links keeps the choice, also one that is what the linked design says today.
+/// Record that `body.mass` set `bodies` in this design, on the links that brought them in: Update
+/// Links then keeps the choice, also one that is what the linked design says today.
 pub(super) fn keep_mass_set_here(s: &mut Session, bodies: &[String]) {
-    if s.doc.links.is_empty() {
-        return;
-    }
     let chosen: std::collections::HashSet<&str> = bodies.iter().map(String::as_str).collect();
-    let makers: std::collections::HashSet<u64> =
-        s.model.state().bodies.iter().filter(|b| chosen.contains(b.name.as_str())).map(|b| b.feature).collect();
+    let state = s.model.state();
+    let makers: std::collections::HashSet<u64> = state.bodies.iter().filter(|b| chosen.contains(b.name.as_str())).map(|b| b.feature).collect();
     let mut set: Vec<(u64, usize)> = Vec::new();
     for (component, link) in s.doc.links.iter().filter(|(_, link)| makers.contains(&link.feature)) {
         let slots = linked_body_slots(s, link.feature).into_iter().filter(|(name, _)| chosen.contains(name.as_str()));
@@ -4283,9 +4310,9 @@ pub(super) fn keep_mass_set_here(s: &mut Session, bodies: &[String]) {
     }
     for (component, slot) in set {
         let Some(link) = s.doc_mut().links.get_mut(&component) else { continue };
-        // A link saved before links kept what they inherit has no entries yet.
+        // A link saved before it kept what it inherits has no entries yet.
         if link.inherited.len() <= slot {
-            link.inherited.resize(slot.saturating_add(1), LinkedBodyProperties::default());
+            link.inherited.resize(slot + 1, LinkedBodyProperties::default());
         }
         if let Some(body) = link.inherited.get_mut(slot) {
             body.mass_set_here = true;
@@ -4293,24 +4320,29 @@ pub(super) fn keep_mass_set_here(s: &mut Session, bodies: &[String]) {
     }
 }
 
-/// Gives the linked body `name` the mass its source body has, unless `body.mass` set it in this
-/// design, and records in `next` what the source says. Whether its mass changed.
+/// Gives the linked body `name` what its source body says of its mass (left out, or a given mass),
+/// unless `body.mass` set it in this design, and records in `next` what the source says. Whether the
+/// body changed.
 fn inherit_mass(s: &mut Session, name: &str, source: &SourceProperties, next: &mut LinkedBodyProperties) -> bool {
-    let here = s.doc.body_masses.get(name).copied();
-    // One that differs from what the link last took was set here, by a version that kept no record.
-    next.mass_set_here |= here != next.given_mass.and_then(|mass| mass.kg);
+    let left_out_here = !s.doc.adds_mass(name);
+    let given_here = s.doc.body_masses.get(name).copied();
+    // An earlier version kept no record of a choice made here: a body that differs from what the
+    // link last took was set by hand, whatever the source says now.
+    next.mass_set_here |= left_out_here != next.massless.unwrap_or(false) || given_here != next.given_mass.and_then(|mass| mass.kg);
+    next.massless = Some(source.massless);
     next.given_mass = Some(solidcraft_doc::LinkedMass { kg: source.mass });
-    if next.mass_set_here || here == source.mass {
+    if next.mass_set_here || (left_out_here == source.massless && given_here == source.mass) {
         return false;
     }
+    let doc = s.doc_mut();
+    if source.massless {
+        doc.massless_bodies.insert(name.to_string());
+    } else {
+        doc.massless_bodies.remove(name);
+    }
     match source.mass {
-        // Left out of the mass here: it takes none.
-        Some(_) if !s.doc.adds_mass(name) => {
-            next.mass_set_here = true;
-            return false;
-        }
-        Some(kg) => s.doc_mut().body_masses.insert(name.to_string(), kg),
-        None => s.doc_mut().body_masses.remove(name),
+        Some(kg) => doc.body_masses.insert(name.to_string(), kg),
+        None => doc.body_masses.remove(name),
     };
     true
 }
@@ -4618,12 +4650,11 @@ fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourcePr
             *snapshot = next;
         }
     }
-    // A body that a later feature removed is not visited above. Without a record, a link of an
+    // A body a later feature removed is not visited above: without this record, a link of an
     // earlier version would have its design evaluated at every update.
-    if take_mass {
-        for body in inherited.iter_mut().filter(|body| body.faces.is_some()) {
-            body.given_mass.get_or_insert_default();
-        }
+    for left in inherited.iter_mut().filter(|p| take_mass && p.faces.is_some()) {
+        left.massless.get_or_insert(false);
+        left.given_mass.get_or_insert_default();
     }
     if !appearance_changes.is_empty() {
         let refs: Vec<(&str, Option<solidcraft_doc::appearance::Look>)> =
@@ -7965,6 +7996,7 @@ fn remove_stale_body_properties(doc: &mut Document, feature: u64, removed: &[Str
     }
     doc.materials.retain(|name, _| !stale.contains(name.as_str()));
     doc.appearances.bodies.retain(|name, _| !stale.contains(name.as_str()));
+    doc.identification.bodies.retain(|name, _| !stale.contains(name.as_str()));
     doc.appearances.faces.retain(|face| !stale.contains(face.body.as_str()));
     doc.collision_shapes.retain(|name, _| !stale.contains(name.as_str()));
     doc.massless_bodies.retain(|name| !stale.contains(name.as_str()));
@@ -13342,6 +13374,9 @@ mod tests {
             let mut s = Session::default();
             let comp = run(&mut s, "component.insert_design", json!({"path": part}))["component"].as_u64().unwrap();
             assert_eq!(s.doc.links[&comp].source_names, vec!["PartA", "PartB", "PartC", "PartD"]);
+            for body in ["PartA", "PartC"] {
+                run(&mut s, "appearance.identification_color", json!({"body":body,"color":"#ff0000"}));
+            }
 
             if clear_source_names {
                 s.doc_mut().links.get_mut(&comp).unwrap().source_names.clear();
@@ -13383,6 +13418,8 @@ mod tests {
             assert!(!s.doc.materials.contains_key("PartB"));
             assert!(!s.doc.appearances.bodies.contains_key("PartA"));
             assert!(!s.doc.appearances.bodies.contains_key("PartB"));
+            assert!(s.doc.identification_body("PartA").is_none());
+            assert_eq!(s.doc.identification_body("PartC").unwrap().color, [255, 0, 0]);
 
             let parent_props = run(&mut s, "component.properties", json!({"component": comp}));
             assert_close_f64(parent_props["total"]["mass_g"].as_f64().unwrap(), child_props["total"]["mass_g"].as_f64().unwrap(), "total mass_g");
@@ -14487,7 +14524,13 @@ mod tests {
         let mut doc = Document::new("MeshConvertPart");
         let mc_id = doc
             .add_feature(
-                FeatureKind::MeshConvert { body: "Mesh".into(), tolerance: "0.01 mm".into(), method: Default::default(), repair: false },
+                FeatureKind::MeshConvert {
+                    body: "Mesh".into(),
+                    tolerance: "0.01 mm".into(),
+                    method: Default::default(),
+                    repair: false,
+                    parts_apart: false,
+                },
                 None,
             )
             .unwrap();

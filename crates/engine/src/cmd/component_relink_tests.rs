@@ -1113,7 +1113,8 @@ fn truncated_64_char_prefix_does_not_consolidate_unrelated_long_material_names()
 
 /// PR #21663 review: deleting a sub-component whose body belongs to a surviving parent Import
 /// feature removes that deleted body's material assignment and prunes its orphaned `(linked N)`
-/// material while keeping the surviving sibling body's material assignment intact.
+/// material while keeping the surviving sibling body's material assignment intact. The deleted
+/// body's identification colour goes with it too, or a later body of that name would take it.
 #[test]
 fn deleting_subcomponent_of_surviving_import_clears_its_material_and_prunes_linked_copy() {
     let dir = folder("properties-surviving-import-delete");
@@ -1142,6 +1143,9 @@ fn deleting_subcomponent_of_surviving_import_clears_its_material_and_prunes_link
     });
     let parent = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
     assert!(s.doc.user_material("Custom alloy (linked 1)").is_some());
+    for (body, color) in [("First", "#ff0000"), ("Second", "#00ff00")] {
+        run(&mut s, "appearance.identification_color", json!({"body": body, "color": color}));
+    }
 
     // Place `First` under a child component inside `parent` so deleting that child keeps the
     // parent Import feature alive and adds `First`'s slot to `Import.skip`.
@@ -1156,6 +1160,10 @@ fn deleting_subcomponent_of_surviving_import_clears_its_material_and_prunes_link
     assert_eq!(s.doc.materials.get("Second").map(String::as_str), Some("Steel"), "surviving body keeps its material");
     assert!(s.doc.user_material("Custom alloy (linked 1)").is_none(), "orphaned linked material must be pruned");
     assert!(s.doc.user_material("Custom alloy").is_some(), "base user material stays");
+    assert!(s.doc.identification_body("First").is_none(), "deleted imported body colour must be cleared");
+    assert_eq!(s.doc.identification_body("Second").unwrap().color, [0, 255, 0], "surviving body keeps its colour");
+    run(&mut s, "component.delete", json!({"component": parent}));
+    assert!(s.doc.identification.bodies.is_empty(), "with the import gone, no colour is left");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -1666,8 +1674,250 @@ fn linked_design_properties_repair_old_links_without_overwriting_assignments() {
 }
 
 /// What `component` weighs, in grams.
-fn weighs(s: &mut Session, component: u64) -> f64 {
+fn mass_g(s: &mut Session, component: u64) -> f64 {
     run(s, "component.properties", json!({"component": component}))["total"]["mass_g"].as_f64().unwrap()
+}
+
+/// A saved design with two bodies of density 1: a 1 cm³ `Cube` that counts in the mass, and a 2 cm³
+/// `Cable` left out of it.
+fn part_with_a_body_left_out(path: &Path) -> Session {
+    let mut part = properties_part(path, "Unit", Some(1.0), [12, 34, 56]);
+    run(&mut part, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [0, 0, 50], "body_name": "Cable", "operation": "new"}));
+    run(&mut part, "material.assign", json!({"bodies": ["Cable"], "material": "Unit"}));
+    run(&mut part, "body.mass", json!({"body": "Cable", "include": false}));
+    run(&mut part, "file.save", json!({}));
+    part
+}
+
+/// A body the linked design leaves out of the mass (`body.mass`) is left out in the assembly, for
+/// both ways to link and through an assembly that is linked itself; the assembly still draws it.
+#[test]
+fn a_body_left_out_of_the_mass_stays_out_when_its_design_is_linked() {
+    let dir = folder("mass-left-out");
+    let file = dir.join("part.solidcraft");
+    part_with_a_body_left_out(&file);
+    for structure in [false, true] {
+        let mut s = Session::default();
+        // The assembly already has a body of that name, which counts here: 3 cm³ of its own.
+        run(&mut s, "solid.box", json!({"length": 30, "width": 10, "height": 10, "corner": [0, 90, 0], "body_name": "Cable"}));
+        let c = run(&mut s, "component.insert_design", json!({"path": file, "structure": structure}))["component"].as_u64().unwrap();
+        assert!((mass_g(&mut s, c) - 1.0).abs() < 1e-6, "structure {structure}: only the cube weighs");
+        assert!(s.doc.adds_mass("Cable"), "the assembly's own body still counts");
+        assert_eq!(s.model.state().bodies.len(), 3, "the cable is still there");
+
+        let path = dir.join(format!("middle-{structure}.solidcraft"));
+        let mut middle = Session::default();
+        run(&mut middle, "component.insert_design", json!({"path": file, "structure": structure}));
+        run(&mut middle, "file.save", json!({"path": path}));
+
+        let mut top = Session::default();
+        run(&mut top, "component.insert_design", json!({"path": path, "structure": structure}));
+        let r = run(&mut top, "assembly.mass_properties", json!({"every_placement": true}));
+        let kg: f64 = r["occurrences"].as_array().unwrap().iter().filter_map(|o| o["mass"]["mass_kg"].as_f64()).sum();
+        assert!((kg - 0.001).abs() < 1e-9, "structure {structure}: {r}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Update Links follows what the linked design says of a body's mass until `body.mass` sets the
+/// body in the assembly; that choice then stays. A link saved before links took this reads it from
+/// an unchanged file, and keeps a body left out by hand.
+#[test]
+fn update_links_follows_a_body_left_out_of_the_mass_and_keeps_the_assemblys_choice() {
+    let dir = folder("mass-left-out-update");
+    let file = dir.join("part.solidcraft");
+    let mut part = part_with_a_body_left_out(&file);
+    let mut s = Session::default();
+    let c = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+    let weighs = |s: &mut Session, grams: f64, why: &str| {
+        let got = mass_g(s, c);
+        assert!((got - grams).abs() < 1e-6, "{why}: {got} g, not {grams} g");
+    };
+    let include = |part: &mut Session, include: bool| {
+        run(part, "body.mass", json!({"body": "Cable", "include": include}));
+        run(part, "file.save", json!({}));
+    };
+    weighs(&mut s, 1.0, "left out as inserted");
+    include(&mut part, true);
+    assert_eq!(run(&mut s, "component.update_links", json!({}))["updated"].as_array().unwrap().len(), 1);
+    weighs(&mut s, 3.0, "counted again in the part");
+    include(&mut part, false);
+    run(&mut s, "component.update_links", json!({}));
+    weighs(&mut s, 1.0, "left out again in the part");
+    run(&mut s, "edit.undo", json!({}));
+    weighs(&mut s, 3.0, "one undo step");
+    run(&mut s, "edit.redo", json!({}));
+
+    run(&mut s, "body.mass", json!({"body": "Cable", "include": true}));
+    run(&mut s, "component.update_links", json!({}));
+    weighs(&mut s, 3.0, "counted by the assembly's own choice");
+
+    // As an earlier version saved it: the body counts and the link has no record of it.
+    let forget = |s: &mut Session| {
+        for body in &mut s.doc_mut().links.get_mut(&c).unwrap().inherited {
+            (body.massless, body.mass_set_here) = (None, false);
+        }
+    };
+    forget(&mut s);
+    assert_eq!(run(&mut s, "component.update_links", json!({}))["updated"].as_array().unwrap().len(), 1);
+    weighs(&mut s, 1.0, "an older link takes it from the same file");
+
+    include(&mut part, true);
+    forget(&mut s);
+    run(&mut s, "component.update_links", json!({}));
+    weighs(&mut s, 1.0, "left out by hand in an older assembly");
+
+    // Left out by hand there while the part left it out too: still the assembly's own choice.
+    include(&mut part, false);
+    forget(&mut s);
+    run(&mut s, "component.update_links", json!({}));
+    include(&mut part, true);
+    run(&mut s, "component.update_links", json!({}));
+    weighs(&mut s, 1.0, "left out by hand in an older assembly and in the part");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `body.mass` in the assembly is a choice of its own also when it says what the linked design says
+/// at that time: it stays when the design changes, in each way to name the bodies, for a body of
+/// the linked component and of a component inside it, and after the assembly is saved and opened.
+#[test]
+fn update_links_keeps_a_mass_choice_that_was_the_same_as_the_linked_designs() {
+    let dir = folder("mass-same-choice");
+    let file = dir.join("part.solidcraft");
+    part_with_a_body_left_out(&file);
+    let path = dir.join("middle.solidcraft");
+    let mut middle = Session::default();
+    run(&mut middle, "component.insert_design", json!({"path": file}));
+    let mut design_says = |include: bool| {
+        run(&mut middle, "body.mass", json!({"body": "Cable", "include": include}));
+        run(&mut middle, "file.save", json!({"path": path}));
+    };
+    for structure in [false, true] {
+        for include in [false, true] {
+            for form in ["body", "bodies", "component"] {
+                design_says(include);
+                let mut s = Session::default();
+                let c = run(&mut s, "component.insert_design", json!({"path": path, "structure": structure}))["component"].as_u64().unwrap();
+                let holder = s.model.state().bodies.iter().find(|b| b.name == "Cable").map(|b| s.doc.model_body_component(b)).unwrap();
+                assert_eq!(holder != c, structure, "the cable is in a component inside the linked one");
+                let choice = match form {
+                    "body" => json!({"body": "Cable", "include": include}),
+                    "bodies" => json!({"bodies": ["Cable"], "include": include}),
+                    _ => json!({"component": holder, "include": include}),
+                };
+                run(&mut s, "body.mass", choice);
+                let assembly = dir.join(format!("{structure}-{include}-{form}.solidcraft"));
+                run(&mut s, "file.save", json!({"path": assembly}));
+                let mut reopened = Session::default();
+                run(&mut reopened, "doc.open", json!({"path": assembly}));
+                // Twice: what the first update records must not undo the choice at the next one.
+                for says in [!include, include, !include] {
+                    design_says(says);
+                    run(&mut reopened, "component.update_links", json!({}));
+                    assert_eq!(reopened.doc.adds_mass("Cable"), include, "structure {structure}, {form}, the design says {says}");
+                }
+                // The 1 cm³ cube counts unless the whole component was left out; the cable is 2 cm³.
+                let grams = match (include, form) {
+                    (true, _) => 3.0,
+                    (false, "component") => 0.0,
+                    (false, _) => 1.0,
+                };
+                assert!((mass_g(&mut reopened, c) - grams).abs() < 1e-6, "structure {structure}, {form}, include {include}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// An undone `body.mass` is no choice, so the body follows the linked design again; one taken back
+/// with a second `body.mass` is: the body was last told to count, and it does.
+#[test]
+fn update_links_follows_after_an_undone_mass_choice_and_not_after_one_set_back() {
+    let dir = folder("mass-choice-undone");
+    let file = dir.join("part.solidcraft");
+    let mut part = part_with_a_body_left_out(&file);
+    let mut s = Session::default();
+    let c = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+    let inserted = s.doc.clone();
+    run(&mut s, "body.mass", json!({"body": "Cable", "include": false}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.links, inserted.links, "one undo step");
+    run(&mut part, "body.mass", json!({"body": "Cable", "include": true}));
+    run(&mut part, "file.save", json!({}));
+    run(&mut s, "component.update_links", json!({}));
+    assert!((mass_g(&mut s, c) - 3.0).abs() < 1e-6, "follows the design after the undo");
+
+    run(&mut s, "body.mass", json!({"body": "Cable", "include": false}));
+    run(&mut s, "body.mass", json!({"body": "Cable", "include": true}));
+    run(&mut part, "body.mass", json!({"body": "Cable", "include": false}));
+    run(&mut part, "file.save", json!({}));
+    run(&mut s, "component.update_links", json!({}));
+    assert!((mass_g(&mut s, c) - 3.0).abs() < 1e-6, "still counts, as last set here");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Opening an older assembly reads a link that still holds a part's expressions again, with no undo
+/// step: that must not change what the assembly weighs. Update Links takes it, and can be undone.
+#[test]
+fn opening_an_older_assembly_leaves_its_mass_to_update_links() {
+    const EXPRESSION: &str = "part_number_expression";
+    let dir = folder("mass-left-out-open");
+    let file = dir.join("part.solidcraft");
+    part_with_a_body_left_out(&file);
+    let mut s = Session::default();
+    let c = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+    run(&mut s, "parameters.add", json!({"name": "span", "expression": "3000 mm"}));
+    // As an earlier version saved it: both bodies count, with no record of it, and the link holds
+    // the expression of the part number.
+    let doc = s.doc_mut();
+    doc.massless_bodies.clear();
+    let link = doc.links.get_mut(&c).unwrap();
+    link.inherited.iter_mut().for_each(|body| body.massless = None);
+    let expression = json!("'UNIT-' + number(span, 0)");
+    link.inherited_metadata.0.insert(EXPRESSION.into(), expression.clone());
+    doc.components.iter_mut().find(|x| x.id == c).unwrap().metadata.0.insert(EXPRESSION.into(), expression);
+    let assembly = dir.join("assembly.solidcraft");
+    run(&mut s, "file.save", json!({"path": assembly, "linked_bodies": true}));
+
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": assembly}));
+    assert!(opened.doc.links[&c].inherited_metadata.get(EXPRESSION).is_none(), "the link was read again");
+    assert!((mass_g(&mut opened, c) - 3.0).abs() < 1e-6, "weighs what it was saved with");
+    assert!(!opened.is_dirty());
+    let updated = run(&mut opened, "component.update_links", json!({}));
+    assert_eq!(updated["updated"].as_array().unwrap().len(), 1, "{updated}");
+    assert!((mass_g(&mut opened, c) - 1.0).abs() < 1e-6, "Update Links takes it from the same file");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!((mass_g(&mut opened, c) - 3.0).abs() < 1e-6, "one undo step");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A body a later feature of the assembly removed gets its record too, so an older link is read
+/// again once and not at every Update Links; when the body is back, it follows the linked design.
+#[test]
+fn an_older_link_records_the_mass_of_a_body_removed_in_the_assembly() {
+    let dir = folder("mass-left-out-removed");
+    let file = dir.join("part.solidcraft");
+    part_with_a_body_left_out(&file);
+    let mut s = Session::default();
+    let c = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.remove", json!({"bodies": ["Cable"]}));
+    assert_eq!(s.model.state().bodies.len(), 1, "the cable is removed here");
+    // As an earlier version saved it: the body counts and the link has no record of it.
+    let doc = s.doc_mut();
+    doc.massless_bodies.clear();
+    doc.links.get_mut(&c).unwrap().inherited.iter_mut().for_each(|p| p.massless = None);
+    run(&mut s, "component.update_links", json!({}));
+    let inherited = &s.doc.links[&c].inherited;
+    assert_eq!(inherited.len(), 2);
+    assert!(inherited.iter().all(solidcraft_doc::LinkedBodyProperties::is_recorded), "{inherited:?}");
+
+    let remove = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.delete", json!({"feature": remove}));
+    assert_eq!(s.model.state().bodies.len(), 2, "the cable is back");
+    run(&mut s, "component.update_links", json!({}));
+    assert!((mass_g(&mut s, c) - 1.0).abs() < 1e-6, "left out as in the linked design");
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A saved design of a 1 cm³ body of density 1, given 0.25 kg with `body.mass`.
@@ -1693,7 +1943,7 @@ fn a_body_given_a_mass_weighs_it_where_its_design_is_linked() {
         let path = dir.join(format!("middle-{structure}.solidcraft"));
         let mut middle = Session::default();
         let c = run(&mut middle, "component.insert_design", json!({"path": file, "structure": structure}))["component"].as_u64().unwrap();
-        assert!((weighs(&mut middle, c) - 250.0).abs() < 1e-6, "structure {structure}");
+        assert!((mass_g(&mut middle, c) - 250.0).abs() < 1e-6, "structure {structure}");
         run(&mut middle, "file.save", json!({"path": path}));
 
         let mut top = Session::default();
@@ -1718,10 +1968,10 @@ fn update_links_follows_a_given_mass_until_the_assembly_sets_its_own() {
         give_mass(&mut part, mass.clone());
         let r = run(&mut s, "component.update_links", json!({}));
         assert_eq!(r["updated"].as_array().unwrap().len(), 1, "{mass}: {r}");
-        assert!((weighs(&mut s, c) - grams).abs() < 1e-6, "{mass}");
+        assert!((mass_g(&mut s, c) - grams).abs() < 1e-6, "{mass}");
     }
     run(&mut s, "edit.undo", json!({}));
-    assert!((weighs(&mut s, c) - 1.0).abs() < 1e-6, "one undo step");
+    assert!((mass_g(&mut s, c) - 1.0).abs() < 1e-6, "one undo step");
     run(&mut s, "edit.redo", json!({}));
 
     // The first choice says what the design says now; undone, it is no choice.
@@ -1729,7 +1979,7 @@ fn update_links_follows_a_given_mass_until_the_assembly_sets_its_own() {
     run(&mut s, "edit.undo", json!({}));
     give_mass(&mut part, json!(0.5));
     run(&mut s, "component.update_links", json!({}));
-    assert!((weighs(&mut s, c) - 500.0).abs() < 1e-6, "follows the design after the undo");
+    assert!((mass_g(&mut s, c) - 500.0).abs() < 1e-6, "follows the design after the undo");
 
     let linked = dir.join("linked.solidcraft");
     run(&mut s, "file.save", json!({"path": linked}));
@@ -1752,7 +2002,7 @@ fn update_links_follows_a_given_mass_until_the_assembly_sets_its_own() {
         for mass in [json!(0.75), Value::Null, json!(0.5)] {
             give_mass(&mut part, mass.clone());
             run(&mut reopened, "component.update_links", json!({}));
-            assert!((weighs(&mut reopened, c) - grams).abs() < 1e-6, "{choice} stays when the design says {mass}");
+            assert!((mass_g(&mut reopened, c) - grams).abs() < 1e-6, "{choice} stays when the design says {mass}");
         }
     }
     let _ = std::fs::remove_dir_all(dir);
@@ -1778,7 +2028,7 @@ fn an_older_link_takes_a_given_mass_and_keeps_the_assemblys_own() {
         doc.body_masses = here.map(|kg| ("Cube".to_string(), kg)).into_iter().collect();
         for _ in 0..2 {
             run(&mut s, "component.update_links", json!({}));
-            assert!((weighs(&mut s, c) - grams).abs() < 1e-6, "{here:?}");
+            assert!((mass_g(&mut s, c) - grams).abs() < 1e-6, "{here:?}");
             assert!(recorded(&s, c), "{here:?}");
         }
         let last = run(&mut s, "component.update_links", json!({}));
@@ -1819,9 +2069,9 @@ fn opening_an_older_assembly_leaves_a_given_mass_to_update_links() {
     let mut opened = Session::default();
     run(&mut opened, "doc.open", json!({"path": assembly}));
     assert!(opened.doc.links[&c].inherited_metadata.get(EXPRESSION).is_none(), "the link was read again");
-    assert!((weighs(&mut opened, c) - 1.0).abs() < 1e-6, "weighs what it was saved with");
+    assert!((mass_g(&mut opened, c) - 1.0).abs() < 1e-6, "weighs what it was saved with");
     run(&mut opened, "component.update_links", json!({}));
-    assert!((weighs(&mut opened, c) - 250.0).abs() < 1e-6, "Update Links takes it from the same file");
+    assert!((mass_g(&mut opened, c) - 250.0).abs() < 1e-6, "Update Links takes it from the same file");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -7027,5 +7277,38 @@ fn accept_computed_remaps_control_nets_across_cycle_relink() {
     assert_eq!(s.control_nets.iter().map(|k| k.body.as_str()).collect::<Vec<_>>(), ["Alpha"], "accept_computed must remap control_nets");
     assert_eq!(s.control_net_face_count(), 1, "control net must remain active on renamed body");
 
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A linked body follows its design from a given mass to left out of the mass and back; once the
+/// assembly has set either one, it keeps that whichever way the design changes.
+#[test]
+fn update_links_follows_a_body_between_a_given_mass_and_left_out() {
+    let dir = folder("mass-given-or-left-out");
+    let file = dir.join("part.solidcraft");
+    let mut part = part_given_a_mass(&file);
+    let mut s = Session::default();
+    let c = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+    let mut design_says = |choice: Value| {
+        run(&mut part, "body.mass", choice);
+        run(&mut part, "file.save", json!({}));
+    };
+    assert!((mass_g(&mut s, c) - 250.0).abs() < 1e-6, "as inserted");
+    design_says(json!({"body": "Cube", "include": false}));
+    run(&mut s, "component.update_links", json!({}));
+    assert!(mass_g(&mut s, c).abs() < 1e-9, "left out as in the part");
+    assert_eq!(s.doc.body_mass("Cube"), None, "a body left out holds no mass");
+    design_says(json!({"body": "Cube", "mass": 0.5}));
+    run(&mut s, "component.update_links", json!({}));
+    assert!((mass_g(&mut s, c) - 500.0).abs() < 1e-6, "given a mass again in the part");
+
+    run(&mut s, "body.mass", json!({"body": "Cube", "include": false}));
+    design_says(json!({"body": "Cube", "mass": 0.75}));
+    run(&mut s, "component.update_links", json!({}));
+    assert!(mass_g(&mut s, c).abs() < 1e-9, "left out by the assembly's own choice");
+    run(&mut s, "body.mass", json!({"body": "Cube", "mass": 0.1}));
+    design_says(json!({"body": "Cube", "include": false}));
+    run(&mut s, "component.update_links", json!({}));
+    assert!((mass_g(&mut s, c) - 100.0).abs() < 1e-6, "weighs what the assembly gave it");
     let _ = std::fs::remove_dir_all(dir);
 }
