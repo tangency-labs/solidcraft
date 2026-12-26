@@ -108,7 +108,7 @@ use crate::tolerance::{
 };
 use solidcraft_feature_drawing::arc_span::{CircleArc, arcs_span_across};
 use solidcraft_feature_drawing::line_intersection::{self, Line3};
-use solidcraft_kernel::{EdgeCircle, FaceSurface, PointClass, edge_circle, face_surface};
+use solidcraft_kernel::{EdgeCircle, EdgeCurveKind, FaceSurface, FaceSurfaceKind, PointClass, edge_circle, face_surface, face_surface_kind};
 
 use crate::appearance::{face_index_at, pick_tolerance};
 pub use crate::model_ref::{
@@ -1065,10 +1065,70 @@ impl Document {
 
     /// The points of the two vertices of edge `edge` of `b`, placed through `path`; `None` without them.
     fn placed_ends(&self, b: &ModelBody, edge: usize, path: &[u64]) -> Result<Option<[Vec3; 2]>> {
-        let vertex = |v: u32| usize::try_from(v).ok().and_then(|v| b.body.vertex_point(v));
-        let Some([Some(start), Some(end)]) = b.body.topology().edge_vertices(edge).map(|ends| ends.map(vertex)) else { return Ok(None) };
+        let Some(ends) = own_ends(b, edge) else { return Ok(None) };
         let frame = self.body_frame_at(b, path)?;
-        Ok(Some([apply_point(&frame, start), apply_point(&frame, end)]))
+        Ok(Some(ends.map(|p| apply_point(&frame, p))))
+    }
+
+    /// The ends and the middle of the one edge `edge` finds on `model`, found by its name wherever it
+    /// went, exactly and in its body's own place, unplaced, where the kernel reads the body. `None`
+    /// when it isn't found as one edge.
+    pub fn exact_edge_points(&self, model: &Model, edge: &ModelEdge) -> Option<EdgePoints> {
+        let (part, _) = self.reference_shape(model, Reference::Edge(edge))?;
+        let state = model.state();
+        let b = state.bodies.get(part.body)?;
+        Some(EdgePoints { ends: own_ends(b, part.index), middle: solidcraft_kernel::edge_middle(&b.body, part.index).ok().flatten() })
+    }
+
+    /// The axis that the one face or edge `reference` finds on `model` is round about, read off its
+    /// exact surface or curve: a point on it and its direction, in the design's frame. The face of a
+    /// cylinder, a cone or a torus has one, and so has a circle or an arc. `None` for any other, a
+    /// sphere's face among them, which is as round about every line through its centre, and when it
+    /// isn't found as one face or edge.
+    pub fn exact_axis(&self, model: &Model, reference: Reference<'_>) -> Option<(Vec3, Vec3)> {
+        let (part, _) = self.reference_shape(model, reference)?;
+        let state = model.state();
+        let b = state.bodies.get(part.body)?;
+        let (at, axis) = if part.edge {
+            let EdgeCurveKind::Circle { center, axis, .. } = b.body.edge_curve_kind(part.index) else { return None };
+            (center, axis)
+        } else {
+            match face_surface(&b.body, part.index)? {
+                FaceSurface::Cylinder { origin, axis, .. } => (origin, axis),
+                FaceSurface::Cone { apex, axis, .. } => (apex, axis),
+                FaceSurface::Torus { center, axis, .. } => (center, axis),
+                FaceSurface::Plane { .. } | FaceSurface::Sphere { .. } => return None,
+            }
+        };
+        let frame = self.body_frame_at(b, reference.path()).ok()?;
+        Some((apply_point(&frame, at), apply_vector(&frame, axis.vec())))
+    }
+
+    /// What a round size of `radius` measures that is on `reference`, a face or an edge of `model`: the
+    /// same one for either rim of a hole and for its wall. A cylinder's face is it for itself and for a
+    /// round edge that bounds no other cylinder. Any other round edge is it by itself, as a cone has
+    /// another size at each. Read off the exact faces and edges, and never off where they lie: two holes
+    /// on one axis are two. `None` where the model has no such radius, for a face that isn't a
+    /// cylinder's, and when `reference` isn't found as one face or edge.
+    pub fn round_part(&self, model: &Model, reference: Reference<'_>, radius: f64) -> Option<ReferencePart> {
+        let (part, _) = self.reference_shape(model, reference)?;
+        let state = model.state();
+        let b = state.bodies.get(part.body)?;
+        let wall = |face: usize| match face_surface(&b.body, face) {
+            Some(FaceSurface::Cylinder { radius, .. }) => Some(radius),
+            _ => None,
+        };
+        let (edge, index, exact) = if part.edge {
+            let EdgeCurveKind::Circle { radius: exact, .. } = b.body.edge_curve_kind(part.index) else { return None };
+            let walls: Vec<usize> = b.body.topology().edge_faces(part.index).into_iter().filter(|face| wall(*face).is_some()).collect();
+            match *walls.as_slice() {
+                [face] => (false, face, exact),
+                _ => (true, part.index, exact),
+            }
+        } else {
+            (false, part.index, wall(part.index)?)
+        };
+        ((exact - radius).abs() <= surface_tolerance(b)).then_some(ReferencePart { edge, index, ..part })
     }
 
     /// Edges of the picked edge's body that meet uniquely at one of its ends, naming that corner
@@ -1127,6 +1187,27 @@ impl Document {
     pub fn edge_is_round(&self, model: &Model, pick: &EdgePick, path: &[u64]) -> bool {
         let mut picker = Picker::new(self, model, path);
         picker.edge(pick).and_then(|(body, edge)| picker.round(body, edge)).is_ok()
+    }
+
+    /// Whether the edge `pick` names has a centre a `{centre}` pick can name on a view drawn on
+    /// `basis`: it is a circle or an arc in the model ([`Document::edge_is_round`]), or the view
+    /// draws it as one, as [`Document::corner_reference_on`] accepts it (#35510). With no basis,
+    /// only the model's circles and arcs.
+    pub fn edge_has_centre(&self, model: &Model, pick: &EdgePick, path: &[u64], basis: Option<&Plane>) -> bool {
+        let mut picker = Picker::new(self, model, path);
+        let Ok((body, edge)) = picker.edge(pick) else { return false };
+        picker.round(body, edge).is_ok() || basis.is_some_and(|basis| self.round_in_view(model, &picker, body, edge, path, basis))
+    }
+
+    /// Whether edge `edge` of body `body`, found by `picker`, is a circle or an arc as a view on `basis`
+    /// draws it: the test `radial` reads it by ([`Lookup::whole_arc`]), one for the engine and the
+    /// drawing UI alike.
+    fn round_in_view(&self, model: &Model, picker: &Picker<'_>, body: usize, edge: usize, path: &[u64], basis: &Plane) -> bool {
+        let Ok((name, feature, names)) = picker.names(body, &[edge]) else { return false };
+        names.into_iter().next().is_some_and(|name_of_edge| {
+            let edge = ModelEdge { body: name, origin_feature: feature, name: name_of_edge, path: path.to_vec() };
+            Lookup::new(self, model).whole_arc(&edge, basis).is_ok()
+        })
     }
 
     /// The outermost point, on `side` along the unit direction `along` of the design's frame, of the
@@ -1244,6 +1325,69 @@ impl Document {
             .collect();
         let first = *kinds.first()?;
         kinds.iter().all(|k| *k == first).then_some(first)
+    }
+
+    /// The one face or edge `reference` finds on `model`, and what the exact model makes it
+    /// ([`ReferenceShape`]): what decides which tolerances fit it (#36558). Read off the body's
+    /// surfaces and curves, never its mesh. `None` when it isn't found as one face or edge, and for
+    /// a point.
+    pub fn reference_shape(&self, model: &Model, reference: Reference<'_>) -> Option<(ReferencePart, ReferenceShape)> {
+        let mut lookup = Lookup::new(self, model);
+        match reference {
+            Reference::Face(face) => {
+                let (body, frame) = lookup.body(&face.body, face.origin_feature, &face.path).ok()?;
+                let b = lookup.state.bodies.get(body)?;
+                let [index] = *faces_named(b, &face.name).0.as_slice() else { return None };
+                let shape = match face_surface_kind(&b.body, index) {
+                    FaceSurfaceKind::Analytic(FaceSurface::Plane { normal, .. }) => ReferenceShape::FlatFace(apply_vector(&frame, normal.vec())),
+                    FaceSurfaceKind::Analytic(FaceSurface::Cylinder { axis, .. }) => ReferenceShape::CylinderFace(apply_vector(&frame, axis.vec())),
+                    FaceSurfaceKind::Analytic(FaceSurface::Cone { axis, .. }) => ReferenceShape::ConeFace(apply_vector(&frame, axis.vec())),
+                    FaceSurfaceKind::Analytic(FaceSurface::Sphere { .. }) => ReferenceShape::SphereFace,
+                    FaceSurfaceKind::Analytic(FaceSurface::Torus { axis, .. }) => ReferenceShape::TorusFace(apply_vector(&frame, axis.vec())),
+                    // A spline surface may be flat: the kernel says, at the face's own tolerance.
+                    FaceSurfaceKind::Spline => match b.body.planar_face(index) {
+                        Some(plane) => ReferenceShape::FlatFace(apply_vector(&frame, plane.normal())),
+                        None => ReferenceShape::FreeformFace,
+                    },
+                    FaceSurfaceKind::Other => ReferenceShape::Unknown,
+                };
+                Some((ReferencePart { body, path: self.own_path(b, &face.path), edge: false, index }, shape))
+            }
+            Reference::Edge(edge) => {
+                let (body, frame) = lookup.body(&edge.body, edge.origin_feature, &edge.path).ok()?;
+                let index = match lookup.names(body).ok()?.matching(&edge.name)? {
+                    EdgeMatch::Edge(index) => index,
+                    EdgeMatch::Pieces(pieces) => match *pieces.as_slice() {
+                        [index] => index,
+                        _ => return None,
+                    },
+                };
+                let b = lookup.state.bodies.get(body)?;
+                let shape = match b.body.edge_curve_kind(index) {
+                    EdgeCurveKind::Line => b
+                        .body
+                        .edge_line(index)
+                        .map_or(ReferenceShape::Unknown, |line| ReferenceShape::StraightEdge(apply_vector(&frame, line.direction))),
+                    EdgeCurveKind::Circle { axis, .. } => ReferenceShape::RoundEdge(apply_vector(&frame, axis.vec())),
+                    _ => ReferenceShape::Unknown,
+                };
+                Some((ReferencePart { body, path: self.own_path(b, &edge.path), edge: true, index }, shape))
+            }
+            Reference::Point(_) => None,
+        }
+    }
+
+    /// `path`, or empty when it is the placement body `b` has without one (its component's first
+    /// occurrence, through its parents' first ones), so that both ways to name it are one.
+    fn own_path(&self, b: &ModelBody, path: &[u64]) -> Vec<u64> {
+        let mut component = self.model_body_component(b);
+        for id in path.iter().rev() {
+            match self.occurrence_of(component) {
+                Some(first) if first.id == *id => component = first.parent,
+                _ => return path.to_vec(),
+            }
+        }
+        if component == 0 { Vec::new() } else { path.to_vec() }
     }
 
     /// The flat face `pick` names, found as [`Document::face_reference`] finds it: a point of its
@@ -1666,10 +1810,12 @@ impl Document {
     }
 
     /// As [`Document::finds_one_point`], read on `view`: a crossing finds its point only where its
-    /// edge still crosses the view's cut, which its edge alone doesn't say.
+    /// edge still crosses the view's cut, which its edge alone doesn't say, and a centre may be that
+    /// of an edge only the view draws as a circle (#35510).
     pub fn finds_one_point_on(&self, model: &Model, point: &ModelPoint, view: Option<&ResolvedView>) -> bool {
         match point {
             ModelPoint::Crossing(point) => Lookup::new(self, model).crossing(&point.crossing, view.and_then(section_plane).as_ref()).is_ok(),
+            ModelPoint::Body(body) if body.centre => Lookup::new(self, model).point(point, view.map(|v| &v.basis), None, None).is_ok(),
             _ => self.finds_one_point(model, point),
         }
     }
@@ -1802,7 +1948,13 @@ impl Document {
             }
             CornerPick::Centre(pick) => {
                 let (body, edge) = picker.edge(pick)?;
-                picker.round(body, edge)?;
+                if let Err(refused) = picker.round(body, edge) {
+                    // Not a circle in the model, but the view may draw it as one, as `radial` reads
+                    // it: where a cross hole meets a cylinder, seen along the hole (#35510).
+                    if !view.is_some_and(|view| self.round_in_view(model, &picker, body, edge, path, &view.basis)) {
+                        return Err(refused);
+                    }
+                }
                 (body, vec![edge])
             }
             // Its edge is checked below, as the midpoint will be read.
@@ -2144,6 +2296,49 @@ pub enum RoundFace {
     Torus,
     /// Any other surface: a spline, a flat face. No dimension reads a size off its outline.
     Other,
+}
+
+/// What a face or an edge is made of on the exact model ([`Document::reference_shape`]), with the
+/// direction it has in the design's frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ReferenceShape {
+    /// A flat face, with its normal; a spline surface the kernel finds flat is one.
+    FlatFace(Vec3),
+    /// A cylinder's face, whole or part, with its axis.
+    CylinderFace(Vec3),
+    /// A cone's face, with its axis.
+    ConeFace(Vec3),
+    SphereFace,
+    /// A torus's face, with its axis.
+    TorusFace(Vec3),
+    /// A face held as a spline surface that isn't flat. It can still be a cylinder's or a cone's
+    /// exact spline form.
+    FreeformFace,
+    /// A straight edge, with the way it runs.
+    StraightEdge(Vec3),
+    /// A circle, or an arc of one, with its axis.
+    RoundEdge(Vec3),
+    /// Another surface or curve, or one the kernel gives no kind of.
+    Unknown,
+}
+
+/// Which face or edge of which body a reference finds ([`Document::reference_shape`]): two
+/// references that find the same one are equal, whatever names they were saved with.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ReferencePart {
+    body: usize,
+    path: Vec<u64>,
+    edge: bool,
+    index: usize,
+}
+
+/// Points of an edge on its own curve ([`Document::exact_edge_points`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgePoints {
+    /// Its two vertices, one point twice for a closed edge; `None` without them.
+    pub ends: Option<[Vec3; 2]>,
+    /// The point halfway along its parameter; `None` where its curve doesn't evaluate.
+    pub middle: Option<Vec3>,
 }
 
 /// A cylinder as a view shows it ([`Document::seen_cylinder`]), in the design's frame.
@@ -2489,6 +2684,13 @@ fn untied(edge: &EdgeName) -> EdgeName {
     EdgeName { faces: edge.faces.clone(), tie: None }
 }
 
+/// The points of the two vertices of edge `edge` of `b`, in the body's own place; `None` without them.
+fn own_ends(b: &ModelBody, edge: usize) -> Option<[Vec3; 2]> {
+    let vertex = |v: u32| usize::try_from(v).ok().and_then(|v| b.body.vertex_point(v));
+    let [start, end] = b.body.topology().edge_vertices(edge)?.map(vertex);
+    Some([start?, end?])
+}
+
 /// How a reference stands when what it names isn't found, by the features that made it: suppressed
 /// or rolled back, failed, or else lost, and why.
 fn gone(model: &Model, makers: &[FeatureId], lost: String) -> Status {
@@ -2564,7 +2766,7 @@ impl<'a> Lookup<'a> {
                 }
                 if *reading == Reading::True && (!a.in_3d || !b.in_3d) {
                     return Err(Status::Unmeasurable(
-                        "a true length needs 3D points: an intersection of skew lines only meets in this view's projection".into(),
+                        "a true length needs 3D points: an intersection of skew lines, or the centre of an edge only this view reads as a circle, has a place only in this view's projection".into(),
                     ));
                 }
                 let mut measured = measure::linear(basis, a.at, b.at, *direction, *reading).map_err(unmeasurable)?;
@@ -3095,11 +3297,28 @@ impl<'a> Lookup<'a> {
     ) -> std::result::Result<ResolvedPoint, Status> {
         match point {
             ModelPoint::Body(body_point) => {
-                let found = match body_point.extreme {
+                let mut found = match body_point.extreme {
                     Some(side) => self.extreme(body_point, side, along),
                     None => self.corner(body_point),
                 };
-                found.map(|(at, exact)| ResolvedPoint { at, exact, in_3d: true })
+                let mut in_3d = true;
+                // A centre of an edge the view draws as a circle, though the model's curve isn't
+                // one: the centre of the circle the view reads (#35510).
+                if let (Err(Status::Unmeasurable(_)), true, Some(basis), Some(name)) = (&found, body_point.centre, basis, body_point.edges.first()) {
+                    let edge = ModelEdge {
+                        body: body_point.body.clone(),
+                        origin_feature: body_point.origin_feature,
+                        name: name.clone(),
+                        path: body_point.path.clone(),
+                    };
+                    if let Ok((_, [centre, ..], exact)) = self.whole_arc(&edge, basis) {
+                        found = Ok((centre, exact));
+                        // The circle is read in a plane through where the edge starts: its depth
+                        // along the view means nothing, as a skew intersection's.
+                        in_3d = false;
+                    }
+                }
+                found.map(|(at, exact)| ResolvedPoint { at, exact, in_3d })
             }
             ModelPoint::Intersection(int) => self.intersection(&int.intersection, basis),
             ModelPoint::Crossing(crossing) => self.crossing(&crossing.crossing, section).map(|(at, exact)| ResolvedPoint { at, exact, in_3d: true }),

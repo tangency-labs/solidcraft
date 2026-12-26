@@ -182,6 +182,7 @@ use crate::math::{max2, max3, max4, min2, Point2, Point3, Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::{gamma, NOW, NOZ};
+use crate::query::face::p2::FaceClassifyIndex;
 use crate::surface::surface::exact_pieces::{common_trim_interval, trim_unsnapped};
 use crate::surface::surface::p2::SurfaceKind;
 use crate::topology::brep::p5::{make_edge_in_face_in, EdgeInFace};
@@ -304,7 +305,29 @@ pub trait ProtoBrep<O>: ProtoGeometry<O> + ProtoTopology<O> {
         uv: Point2,
         source_tolerance: f64,
     ) -> Result<PointClassType>;
-    /// Optional read-only batch for ambiguous points on the two split faces.
+    /// Not upstream: an index of `face`'s loops for a run of
+    /// [`ProtoBrep::face_point_classify_uv_by`] between which the B-rep stays as it is;
+    /// `None` where none can be kept.
+    fn face_classify_index(&self, _k: &Kernel, _face: O) -> Option<FaceClassifyIndex> {
+        None
+    }
+    /// [`ProtoBrep::face_point_classify_uv`] with the face's index: the same answer.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`ProtoBrep::face_point_classify_uv`].
+    fn face_point_classify_uv_by(
+        &mut self,
+        k: &Kernel,
+        face: O,
+        uv: Point2,
+        source_tolerance: f64,
+        _index: Option<&FaceClassifyIndex>,
+    ) -> Result<PointClassType> {
+        self.face_point_classify_uv(k, face, uv, source_tolerance)
+    }
+    /// Optional read-only batch for ambiguous points on the two split faces, by the faces'
+    /// indices ([`ProtoBrep::face_classify_index`]) where they have one.
     /// Return None to use serial classification with mutable trim preparation.
     fn prepared_split_points(
         &self,
@@ -312,6 +335,7 @@ pub trait ProtoBrep<O>: ProtoGeometry<O> + ProtoTopology<O> {
         _faces: [O; 2],
         _uvs: &[Point2],
         _tolerance: f64,
+        _indices: [Option<&FaceClassifyIndex>; 2],
     ) -> Result<Option<Vec<i32>>> {
         Ok(None)
     }
@@ -973,7 +997,68 @@ pub fn make_edge_in_face_in_context<O>(
     ))
 }
 
-/// `sm_ClassifyParamOnFaces`: first matching face interior, or zero.
+/// Not upstream: the index of one child of a split face, for the classifications of
+/// [`ProtoTopologyManager::update_faces`]. It is made at the second one: a single point is
+/// not worth going over the whole face for.
+#[derive(Default)]
+enum ChildIndex {
+    #[default]
+    NotAsked,
+    AskedOnce,
+    /// `None` for a face that has no index.
+    Made(Option<Box<FaceClassifyIndex>>),
+}
+
+impl ChildIndex {
+    fn classify<O: ClassObject>(
+        &mut self,
+        k: &Kernel,
+        brep: &mut impl ProtoBrep<O>,
+        face: O,
+        uv: Point2,
+        tolerance: f64,
+    ) -> Result<PointClassType> {
+        match self {
+            Self::NotAsked => {
+                *self = Self::AskedOnce;
+                brep.face_point_classify_uv(k, face, uv, tolerance)
+            }
+            Self::AskedOnce => {
+                let index = brep.face_classify_index(k, face).map(Box::new);
+                let class =
+                    brep.face_point_classify_uv_by(k, face, uv, tolerance, index.as_deref());
+                *self = Self::Made(index);
+                class
+            }
+            Self::Made(index) => {
+                brep.face_point_classify_uv_by(k, face, uv, tolerance, index.as_deref())
+            }
+        }
+    }
+
+    /// The index for a batch of points: the one made already, else one for this batch alone,
+    /// kept in `made`. A batch that is given up is classified again point by point, which can
+    /// make a missing trim and so edit the edges the other child shares: that starts from the
+    /// indices as they were, not from one made before the edit.
+    fn for_batch<'a, O: ClassObject>(
+        &'a self,
+        made: &'a mut Option<FaceClassifyIndex>,
+        k: &Kernel,
+        brep: &impl ProtoBrep<O>,
+        face: O,
+    ) -> Option<&'a FaceClassifyIndex> {
+        match self {
+            Self::Made(index) => index.as_deref(),
+            Self::NotAsked | Self::AskedOnce => {
+                *made = brep.face_classify_index(k, face);
+                made.as_ref()
+            }
+        }
+    }
+}
+
+/// `sm_ClassifyParamOnFaces`: first matching face interior, or zero. `indices` are the two
+/// faces' (not upstream): the B-rep stays as it is between the calls that share them.
 fn classify_param_on_faces<O: ClassObject>(
     k: &Kernel,
     brep: &mut impl ProtoBrep<O>,
@@ -983,6 +1068,7 @@ fn classify_param_on_faces<O: ClassObject>(
     domain1: &Extent2d,
     face2: O,
     domain2: &Extent2d,
+    indices: &mut [ChildIndex; 2],
 ) -> Result<i32> {
     let in_face1 = domain1.contains_point(uv, EFF_ZERO);
     let in_face2 = domain2.contains_point(uv, EFF_ZERO);
@@ -998,10 +1084,11 @@ fn classify_param_on_faces<O: ClassObject>(
         zone_tol_for_xsect_result(k, brep, face1, face2)?
     };
     k.work_counters.add_split_face_classification();
-    if brep.face_point_classify_uv(k, face1, uv, tolerance)? == PointClassType::Face {
+    let [index1, index2] = indices;
+    if index1.classify(k, brep, face1, uv, tolerance)? == PointClassType::Face {
         return Ok(1);
     }
-    if brep.face_point_classify_uv(k, face2, uv, tolerance)? == PointClassType::Face {
+    if index2.classify(k, brep, face2, uv, tolerance)? == PointClassType::Face {
         return Ok(2);
     }
     Ok(0)
@@ -4724,6 +4811,12 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             &new_domain,
         )?;
 
+        // Not upstream: the classifications below look only near their points. Every
+        // definition left on a face cut to a detailed outline is classified at each split of
+        // it, so going over the face's loops for each made the cost of one split the number
+        // of definitions times that of the face's edges. Nothing below edits the B-rep.
+        let mut indices = [ChildIndex::default(), ChildIndex::default()];
+
         // move VertexDefinitions between split Child1 (pOldFace) and Child2 (pNewFace)
         let mut moved_any_vd = false;
         for vd in vds {
@@ -4748,6 +4841,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 &old_domain,
                 new_face,
                 &new_domain,
+                &mut indices,
             )?;
             // Not upstream (tangency-labs/solidcore#3700): on no child's interior, the child
             // its imprinted vertex is on (`final_vertices_child`).
@@ -4808,6 +4902,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 &old_domain,
                 new_face,
                 &new_domain,
+                &mut indices,
             )?;
             moved_any_ed |=
                 self.assign_split_edge(brep, which, ed, old_face, new_face, which_face)?;
@@ -4816,7 +4911,18 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         if !ambiguous.is_empty() {
             let tolerance = zone_tol_for_xsect_result(k, brep, old_face, new_face)?;
             let uvs: Vec<_> = ambiguous.iter().map(|&(_, uv)| uv).collect();
-            let sides = brep.prepared_split_points(k, [old_face, new_face], &uvs, tolerance)?;
+            // (a single point is not worth an index: it is classified as in the walk above)
+            let sides = if uvs.len() < 2 {
+                None
+            } else {
+                let [old_index, new_index] = &indices;
+                let (mut made_old, mut made_new) = (None, None);
+                let by = [
+                    old_index.for_batch(&mut made_old, k, &*brep, old_face),
+                    new_index.for_batch(&mut made_new, k, &*brep, new_face),
+                ];
+                brep.prepared_split_points(k, [old_face, new_face], &uvs, tolerance, by)?
+            };
             for (i, (ed, uv)) in ambiguous.into_iter().enumerate() {
                 let side = match sides.as_ref().and_then(|v| v.get(i)) {
                     Some(&side) => side,
@@ -4829,6 +4935,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                         &old_domain,
                         new_face,
                         &new_domain,
+                        &mut indices,
                     )?,
                 };
                 moved_any_ed |=
@@ -5402,6 +5509,8 @@ mod tests {
         split_faces: Vec<(usize, Extent2d, Extent2d)>,
         /// how often [`ProtoBrep::prepared_split_points`] was asked
         batches: core::cell::Cell<usize>,
+        /// how often [`ProtoBrep::face_classify_index`] was asked
+        indices_asked: core::cell::Cell<usize>,
     }
 
     impl Geo {
@@ -5594,12 +5703,17 @@ mod tests {
                 .map(|f| f.1)
                 .ok_or(dangling("test handle has no owning face"))
         }
+        fn face_classify_index(&self, _k: &Kernel, _face: H) -> Option<FaceClassifyIndex> {
+            self.indices_asked.set(self.indices_asked.get() + 1);
+            None
+        }
         fn prepared_split_points(
             &self,
             _k: &Kernel,
             faces: [H; 2],
             uvs: &[Point2],
             _tolerance: f64,
+            _indices: [Option<&FaceClassifyIndex>; 2],
         ) -> Result<Option<Vec<i32>>> {
             self.batches.set(self.batches.get() + 1);
             let on = |face, uv: &Point2| {
@@ -9087,7 +9201,8 @@ mod tests {
     /// A face split twice, its edge definitions' middles in both children's UV domains at the
     /// first split, so that it takes the point classification to part them: the second split
     /// finds each definition on the child the first one gave it to. Worked out in a batch, and
-    /// one after another as where the kernel counts its polls, the definitions end alike.
+    /// one after another as where the kernel counts its polls, the definitions end alike. A
+    /// batch asks for the index of both children, whatever points came before it.
     #[test]
     fn a_face_split_twice_finds_the_definitions_the_first_split_moved() {
         let face = |i| H(i, ClassObjectKind::Face);
@@ -9158,7 +9273,7 @@ mod tests {
             assert_eq!(on(&m, second), [eds[1]]);
             assert_eq!(on(&m, third), [eds[2]]);
             let faces = eds.map(|ed| m.edge_def(ed).unwrap().src_topo(1));
-            (faces, geo.batches.get())
+            (faces, geo.batches.get(), geo.indices_asked.get())
         };
         let beside = Kernel::default();
         let batches = if crate::beside::declines(&beside) {
@@ -9167,10 +9282,12 @@ mod tests {
             2
         };
         let expected = [Some(first), Some(second), Some(third)];
-        assert_eq!(split(&beside), (expected, batches));
+        // (one after another, a child's index is asked for at its second point: three times)
+        let asked = if batches == 0 { 3 } else { 2 * batches };
+        assert_eq!(split(&beside), (expected, batches, asked));
         let mut in_turn = Kernel::default();
         in_turn.set_cancel_token(crate::kernel::CancelToken::after_polls(u64::MAX));
-        assert_eq!(split(&in_turn), (expected, 0));
+        assert_eq!(split(&in_turn), (expected, 0, 3));
     }
 
     #[test]

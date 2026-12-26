@@ -75,7 +75,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("path: .blend destination; surface?: false (editable quad cages with subdivision and creases) or true (evaluated CAD triangle meshes, no subdivision modifier); features?: saved feature ids (cages require Forms); name?: current editor object name; tolerance?, operation?, targets?: active Form fitting/Finish options. Default: current editor and staged Forms, otherwise saved Forms for cages or current bodies for surfaces. Export never finishes the live editor."),
     CommandSpec::new("form.pipe","Form Pipe",crate::checked!("form.pipe",pipe::create)).begins_edit().icon("edit").at("SURFACE","FORMS")
         .noundo().doc_only().contract(&PIPE).output(output_schema_for::<params::Reply>)
-        .params("sketch and optional curves, or body and optional edges: source path; diameter?, section_density?:1..12, path_samples?:1..20. Overrides replace the segment list; zero diameter/samples inherit globals. regenerate?: false, required to replace a sculpted pipe cage."),
+        .params("sketch and optional curves, or body and optional edges: source path; diameter?, section_density?:1..12, path_samples?:1..20. Overrides replace the segment list; zero diameter/samples inherit globals. start?, end?: soft|flat|round|point|open (soft), shape of the free ends; closed loops and junction ends ignore them. Round and Point reach one radius beyond the end of the path with their controls (the surface about 0.44 and 0.85 of a radius at one section segment); Soft and Flat end at it. regenerate?: false, required to replace a sculpted pipe cage."),
     CommandSpec::new("form.extrude","Form Extrude",crate::checked!("form.extrude",extrude::create)).begins_edit().icon("edit").at("SURFACE","FORMS")
         .noundo().doc_only().contract(&EXTRUDE).output(output_schema_for::<params::Reply>)
         .params("sketch and optional curves, or body and optional edges: one closed, flat profile of at most 128 curves that does not cross itself; distance?: mm along the normal of the profile's plane, either way (20); symmetric?: false; segments?: 3..256 around the profile (16); layers?: 1..64 along the distance (2), at most 1875 cage faces in all; corner_angle?: degrees, 1..180 (30), a sharper turn of the profile stays a sharp edge; caps?: true, close both ends. regenerate?: false, required to replace a sculpted cage."),
@@ -759,9 +759,12 @@ fn project(s: &mut Session, p: &Value) -> Result<Value> {
         .into_iter()
         .map(|p| [p.x, p.y, p.z])
         .collect();
+    // Frozen points stay; they only help place the plane or line. Left in, a projection that moves
+    // every point by one map would place the whole Form, frozen points included.
+    let (vertices, positions) = form.without_frozen(&args.vertices, &positions)?;
     edit_with_derived_fit(form, tolerance, |form| match args.points {
-        params::ProjectionPoints::Control => form.set(&args.vertices, &positions, true),
-        params::ProjectionPoints::Surface => form.set_surface(&args.vertices, &positions, true),
+        params::ProjectionPoints::Control => form.set(&vertices, &positions, true),
+        params::ProjectionPoints::Surface => form.set_surface(&vertices, &positions, true),
     })?;
     Ok(form.inspect())
 }
@@ -790,14 +793,16 @@ fn smooth(s: &mut Session, p: &Value) -> Result<Value> {
             moving.extend([(id, shared), (partner, shared)]);
         }
     }
+    // Frozen points stay like the rim of a Form Surface, also between iterations. Left in, a smooth
+    // that moves every point by one map (a box shrinks) would place the whole Form with them.
     let fixed = form.profile.as_ref().map(|profile| profile.boundary()).unwrap_or_default();
-    let moving: Vec<_> = moving.into_iter().filter(|(id, _)| !fixed.contains(id)).collect();
+    let moving: Vec<_> = moving.into_iter().filter(|(id, _)| !fixed.contains(id) && !form.frozen.contains(id)).collect();
     let mode = if args.mode == params::SmoothMode::EvenOut { Smoothing::EvenOut } else { Smoothing::Smooth };
     let moved = smooth_points(&form.cage, form.hierarchy.as_ref(), &points, &moving, mode, args.strength, args.iterations)
         .map_err(|e| EngineError::Other(e.to_string()))?;
     if moved.is_empty() {
         return Err(EngineError::Other(
-            "nothing moves: the points are already in place or are held; the corners of a rim, sharp points, crease ends and the rim of a Form Surface always stay".into(),
+            "nothing moves: the points are already in place or are held; frozen points, the corners of a rim, sharp points, crease ends and the rim of a Form Surface always stay".into(),
         ));
     }
     let (ids, positions): (Vec<_>, Vec<_>) = moved.into_iter().map(|(id, p)| (id, [p.x, p.y, p.z])).unzip();
@@ -8755,7 +8760,7 @@ mod tests {
         let p = s.forms_prototype.as_ref().unwrap().control_positions()[id];
         [p.x, p.y, p.z].map(|v| (v * 1e9).round() / 1e9 + 0.0)
     }
-    const SMOOTH_NOTHING: &str = "nothing moves: the points are already in place or are held; the corners of a rim, sharp points, crease ends and the rim of a Form Surface always stay";
+    const SMOOTH_NOTHING: &str = "nothing moves: the points are already in place or are held; frozen points, the corners of a rim, sharp points, crease ends and the rim of a Form Surface always stay";
     #[test]
     fn smooth_steps_points_toward_their_neighbours_in_one_undo_step() {
         let mut s = smooth_sheet();

@@ -47,8 +47,8 @@ use crate::nurbs::b_spline_curve::p2::BoundingBoxRequest;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::brep::BrepQuery;
 use crate::query::face::p2::{
-    curve_on_classify, curve_on_classify_mut, point_classify, CurveOnClassifyBrep,
-    CurveOnClassifyObjects, FaceBrep, PointClassifyOptions,
+    curve_on_classify, curve_on_classify_mut, point_classify, point_classify_by_index,
+    CurveOnClassifyBrep, CurveOnClassifyObjects, FaceBrep, FaceClassifyIndex, PointClassifyOptions,
 };
 use crate::surface::surface::Surface;
 use crate::surface::volume::Volume;
@@ -916,6 +916,22 @@ impl ProtoBrep<H> for ArenaPair<'_> {
         uv: Point2,
         source_tolerance: f64,
     ) -> crate::Result<PointClassType> {
+        self.face_point_classify_uv_by(k, face, uv, source_tolerance, None)
+    }
+    fn face_classify_index(&self, k: &Kernel, face: H) -> Option<FaceClassifyIndex> {
+        if face.kind != K_FACE {
+            return None;
+        }
+        FaceClassifyIndex::new(k, self.brep_r(face).ok()?, fid(face), false)
+    }
+    fn face_point_classify_uv_by(
+        &mut self,
+        k: &Kernel,
+        face: H,
+        uv: Point2,
+        source_tolerance: f64,
+        index: Option<&FaceClassifyIndex>,
+    ) -> crate::Result<PointClassType> {
         if face.kind != K_FACE {
             return Err(invalid("not a face handle"));
         }
@@ -923,9 +939,9 @@ impl ProtoBrep<H> for ArenaPair<'_> {
         b.face(fid(face))
             .map_err(|_| invalid("unknown face handle"))?;
         let mut output = PointClassification::new(source_tolerance);
-        let result = point_classify(
+        let result = point_classify_by_index(
             k,
-            b,
+            b.into(),
             fid(face),
             uv,
             &mut output,
@@ -935,6 +951,7 @@ impl ProtoBrep<H> for ArenaPair<'_> {
                 use_uv_classification: true,
                 ..PointClassifyOptions::default()
             },
+            index,
         );
         if let Err(error) = result {
             if error.is_unported_or_cancelled() {
@@ -949,53 +966,20 @@ impl ProtoBrep<H> for ArenaPair<'_> {
         faces: [H; 2],
         uvs: &[Point2],
         tolerance: f64,
+        indices: [Option<&FaceClassifyIndex>; 2],
     ) -> crate::Result<Option<Vec<i32>>> {
         let [first, second] = faces;
         if first.b != second.b || first.kind != K_FACE || second.kind != K_FACE {
             return Ok(None);
         }
-        let b = self.brep_r(first)?;
-        let Some(results) =
-            crate::beside::work_beside(k, uvs.len(), |wk, i| -> crate::Result<i32> {
-                let &uv = uvs.get(i).ok_or_else(|| invalid("missing split point"))?;
-                wk.work_counters.add_split_face_classification();
-                for (face, side) in [(first, 1), (second, 2)] {
-                    let mut pc = PointClassification::new(tolerance);
-                    let options = PointClassifyOptions {
-                        src_zone_tol_3d: tolerance,
-                        do_boundary_intersections: true,
-                        use_uv_classification: true,
-                        ..PointClassifyOptions::default()
-                    };
-                    crate::query::face::p2::point_classify_prepared(
-                        wk,
-                        b,
-                        fid(face),
-                        uv,
-                        &mut pc,
-                        options,
-                    )?;
-                    if pc.point_class() == PointClassType::Face {
-                        return Ok(side);
-                    }
-                }
-                Ok(0)
-            })
-        else {
-            return Ok(None);
-        };
-        // If a point needs preparation, replay the whole batch in order. A
-        // repair on the first point can affect how a later one is classified.
-        if results.iter().any(|(result, _)| result.is_err()) {
-            k.check_cancelled("classify split points")?;
-            return Ok(None);
-        }
-        let mut sides = Vec::with_capacity(uvs.len());
-        for (result, counted) in results {
-            k.work_counters.add_counted(&counted);
-            sides.push(result?);
-        }
-        Ok(Some(sides))
+        crate::query::face::p2::points_on_faces_beside(
+            k,
+            self.brep_r(first)?,
+            [fid(first), fid(second)],
+            uvs,
+            tolerance,
+            indices,
+        )
     }
     fn set_face_uv_domain(&mut self, face: H, domain: Extent2d) -> Option<()> {
         fp2::set_uv_domain(self.brep_mut(face)?, fid(face), &domain).ok()

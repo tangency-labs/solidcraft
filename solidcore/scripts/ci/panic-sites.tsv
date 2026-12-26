@@ -981,6 +981,7 @@ crates/solidcore-kernel/src/query/api_queries.rs	edge_piece_points	windows	1	pro
 crates/solidcore-kernel/src/query/curve_surface_gap.rs	-	int-div	1	proven	c * (n - k + i) as u64 / i as u64	i runs over 1..=k, so the divisor is at least 1
 crates/solidcore-kernel/src/query/curve_surface_gap.rs	composed_segment_bound	with_capacity	1	proven	Vec::with_capacity(r + 1)	r + 1 is at most the weight curve's control points, already in memory
 crates/solidcore-kernel/src/query/curve_surface_gap.rs	composed_segment_bound	with_capacity	2	proven	Vec::with_capacity(d + 1)	d + 1 is at most the trim curve's control points, already in memory
+crates/solidcore-kernel/src/query/face/p2.rs	points_on_faces_beside	with_capacity	1	proven	Vec::with_capacity(uvs.len())	uvs is a live &[Point2] (two f64, 16 bytes each); uvs.len() i32 (4 bytes each) is a quarter of an allocation that already exists, never past isize::MAX bytes
 crates/solidcore-kernel/src/query/face/p3.rs	find_and_classify_loop_bisector_cached	int-div	1	proven	sample_cnt / 2	constant non-zero divisor
 crates/solidcore-kernel/src/query/face/p3.rs	find_and_classify_loop_bisector_cached	int-rem	1	proven	in_loop.len() % 2	constant non-zero divisor
 crates/solidcore-kernel/src/query/face/p3.rs	find_and_classify_loop_bisector_cached	int-rem	2	proven	(jj + smp_inc) % sample_cnt	inside for jj in 0..sample_cnt, so sample_cnt > 0
@@ -1353,5 +1354,4 @@ crates/solidcore-step-export/src/map.rs	check_knots	windows	1	proven	windows(2)	
 crates/solidcore-step-export/src/map.rs	implied_knots	int-div	1	proven	(n - 1) / dd	dd == 0 returns Err just above
 crates/solidcore-step-export/src/map.rs	polygon_plane	int-rem	1	proven	(k + 1) % pts.len()	inside iteration over pts, so len() > 0
 crates/solidcore-kernel/src/curve/curve/turning.rs	binom	int-div	1	proven	c.saturating_mul((n - i) as u128) / (i as u128 + 1)	the divisor i + 1 is at least 1
-crates/solidcore-kernel/src/boolean/merge/p4/arena_pair.rs	ArenaPair::prepared_split_points	with_capacity	1	proven	Vec::with_capacity(uvs.len())	uvs is a live &[Point2] (two f64, 16 bytes each); uvs.len() i32 (4 bytes each) is a quarter of an allocation that already exists, never past isize::MAX bytes
 crates/solidcore-kernel/src/eval/agreement.rs	walk	with_capacity	1	proven	Vec::with_capacity(brep.edges.len())	the length of a collection already in memory

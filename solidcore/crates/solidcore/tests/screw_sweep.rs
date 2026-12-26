@@ -2282,6 +2282,71 @@ fn parallel_and_serial_m6_thread_boolean_agree() {
     }
 }
 
+/// A block cut by a prism of many sides, whose every crossing lies on one face of the block
+/// (#38292): where the workers are free the splits work their points out beside each other, and
+/// give the body of a run on one thread with as many classifications and no more edge uses
+/// looked at. (That a batch takes the faces' indices is checked in the kernel, where its answer
+/// is asked for directly: `points_beside_each_other_look_at_the_edge_uses_near_them_only`.)
+#[test]
+fn parallel_and_serial_cut_by_a_many_sided_tool_agree() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::kernel::CancelToken;
+    use solidcore::primitive::api_primitives::create_box;
+    use solidcore::sweep::api_brep::create_linear_sweep;
+
+    let sides = 240;
+    let corners: Vec<Point3> = (0..sides)
+        .map(|i| {
+            let t = TAU * f64::from(i) / f64::from(sides);
+            let r = 40.0 + 3.0 * det::sin(12.0 * t);
+            Point3::new(r * det::cos(t), r * det::sin(t), 0.0)
+        })
+        .collect();
+    let next = |i: usize| corners[(i + 1) % corners.len()];
+    let outline: Vec<Curve> = corners
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| Curve::from(create_line_segment(p, next(i)).unwrap()))
+        .collect();
+    let area: f64 = corners
+        .iter()
+        .enumerate()
+        .map(|(i, p)| 0.5 * (p.x * next(i).y - next(i).x * p.y))
+        .sum();
+    let cut = |k: &mut Kernel| {
+        let block = create_box(k, Point3::new(-50.0, -50.0, 0.0), 100.0, 100.0, 20.0).unwrap();
+        let sides: Vec<Option<&Curve>> = outline.iter().map(Some).collect();
+        let tool = create_linear_sweep(k, &sides, Z, 10.0, true).unwrap();
+        k.work_counters.reset();
+        let mut cut = boolean_difference(k, block, tool).unwrap();
+        let counted = [
+            k.work_counters.split_face_classifications(),
+            k.work_counters.loop_walk_candidates(),
+        ];
+        let volume = volume(k, &mut cut);
+        let expected = 200_000.0 - 10.0 * area;
+        assert!(
+            (volume - expected).abs() < 1e-9 * expected,
+            "{volume} against {expected}"
+        );
+        assert!(check_brep(k, &mut cut, CheckLevel::Level2)
+            .unwrap()
+            .lines()
+            .is_empty());
+        (p1::faces(&cut, None).unwrap().len(), counted)
+    };
+    let mut in_turn = Kernel::default();
+    in_turn.set_cancel_token(CancelToken::after_polls(u64::MAX));
+    let (serial_faces, [serial_points, serial_looked_at]) = cut(&mut in_turn);
+    let (faces, [points, looked_at]) = cut(&mut Kernel::default());
+    assert_eq!((faces, serial_faces), (247, 247));
+    assert_eq!(points, serial_points);
+    assert!(
+        looked_at <= serial_looked_at,
+        "{looked_at} edge uses for {points} points, {serial_looked_at} in turn"
+    );
+}
+
 /// ISO 68-1 external grooves, M3 to M20: the section inside the major radius.
 /// This keeps the geometric oracle in the kernel; command tests check the reply.
 #[test]
