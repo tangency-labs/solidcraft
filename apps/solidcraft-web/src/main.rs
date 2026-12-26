@@ -340,6 +340,11 @@ impl PrefsWriter {
         true
     }
 
+    /// The settings changed without input: the next frame saves.
+    fn changed(&mut self) {
+        self.trailing = true;
+    }
+
     /// The browser's storage refused the settings: write them again at the next chance.
     fn refused(&mut self) {
         *self = Self { written: None, trailing: true };
@@ -663,6 +668,8 @@ mod web {
         pointer_stream: Rc<std::cell::RefCell<solidcraft_ui_egui::input_sources::PointerFrame>>,
         /// The settings this tab wrote or loaded last, and those another tab wrote since (#8644).
         prefs_writer: crate::PrefsWriter,
+        /// The recent designs as `store_prefs` last saw them.
+        recent_seen: Vec<String>,
         prefs_warning: Option<String>,
         other_tab_prefs: PrefsInbox,
         /// The open designs followed for their kept copy, by `Session::uid` (#10220).
@@ -713,6 +720,12 @@ mod web {
         /// changed save ([`crate::PrefsWriter::due`]): a setting recorded a frame late is saved in
         /// that frame. eframe's own save still catches anything else.
         fn store_prefs(&mut self, ctx: &egui::Context) {
+            // A save ends some frames after the click that started it: its Recent entry is stored
+            // then, not with the next input, which may never come before the page closes.
+            if self.recent_seen != self.app.home.recent {
+                self.recent_seen.clone_from(&self.app.home.recent);
+                self.prefs_writer.changed();
+            }
             let motion_only = ctx.input(|i| i.events.iter().all(crate::pointer_motion_only));
             if !self.launch.persists() || !self.prefs_writer.due(motion_only) {
                 return;
@@ -1207,6 +1220,13 @@ mod web {
                     self.app.session.path = path;
                     self.app.session.doc_mut().name = name;
                     self.app.session.mark_unsaved();
+                    self.app.home.recent.retain(|p| p.strip_prefix(files::OPFS) != Some(disk::RECOVERY));
+                    // Opening the backup may have pushed the design's own entry off a full list.
+                    if let Some(own) = self.app.session.path.as_deref()
+                        && (vfs::exists(own) || disk::parse(own).is_some())
+                    {
+                        self.app.home.add_recent(own);
+                    }
                     self.app.home.open = false;
                     *self.files.recovery.borrow_mut() = None;
                     self.autosave_exists = true;
@@ -2045,6 +2065,7 @@ mod web {
                             mouse_buttons,
                             pointer_stream,
                             prefs_writer: crate::PrefsWriter::default(),
+                            recent_seen: Vec::new(),
                             prefs_warning: None,
                             other_tab_prefs,
                             keep_track: Default::default(),
@@ -2369,6 +2390,15 @@ mod tests {
             !autosave_given_up(&meta, b"abc", Some("a1"), None, suppress_recovery_after_leave(&prefs)),
             "turning recovery back on ignores a prior departure"
         );
+    }
+
+    #[test]
+    fn a_change_without_input_is_saved_on_the_next_frame() {
+        let mut writer = PrefsWriter::default();
+        assert!(!writer.due(true), "nothing changed");
+        writer.changed();
+        assert!(writer.due(true));
+        assert!(!writer.due(true), "once is enough");
     }
 
     #[test]
