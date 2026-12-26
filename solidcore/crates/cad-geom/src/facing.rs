@@ -80,6 +80,16 @@ pub fn opposed(a: Vec3, b: Vec3) -> bool {
     a.dot(b) < 0.0
 }
 
+/// Whether two planes, each a point and its outward normal, are parallel and face straight away
+/// from each other, as the two sides of a plate do: `b` lies behind `a`. No ball lies in front of
+/// both and touches both.
+#[must_use]
+pub fn back_to_back(a: (Vec3, Vec3), b: (Vec3, Vec3)) -> bool {
+    let xyz = |v: Vec3| [v.x, v.y, v.z];
+    let parallel = crate::affine::directions_parallel(xyz(a.1), xyz(b.1), crate::affine::PARALLEL_ANGLE);
+    parallel && opposed(a.1, b.1) && (b.0 - a.0).dot(a.1) <= 0.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -93,6 +103,22 @@ mod tests {
         let x = v(1.0, 0.0, 0.0);
         assert!(opposed(x, v(-1.0, 0.0, 0.0)) && opposed(x, v(-0.1, 5.0, 0.0)));
         assert!(!opposed(x, x) && !opposed(x, v(0.0, 1.0, 0.0)) && !opposed(x, v(0.1, 5.0, 0.0)));
+    }
+
+    #[test]
+    fn the_sides_of_a_plate_are_back_to_back_and_the_walls_of_a_gap_are_not() {
+        let (left, right) = (v(-1.0, 0.0, 0.0), v(1.0, 0.0, 0.0));
+        let at = |x: f64| v(x, 3.0, 7.0);
+        // A plate from x = 0 to x = 40: its sides face away from each other.
+        assert!(back_to_back((at(0.0), left), (at(40.0), right)));
+        assert!(back_to_back((at(40.0), right), (at(0.0), left)));
+        // The gap between two plates: the walls at x = 0 and x = 40 face each other.
+        assert!(!back_to_back((at(0.0), right), (at(40.0), left)));
+        // Facing the same way, and at an angle.
+        assert!(!back_to_back((at(0.0), right), (at(40.0), right)));
+        assert!(!back_to_back((at(0.0), left), (at(40.0), v(0.6, 0.8, 0.0))));
+        // Numbers that are not finite are parallel to nothing.
+        assert!(!back_to_back((at(0.0), v(f64::NAN, 0.0, 0.0)), (at(40.0), right)));
     }
 
     #[test]

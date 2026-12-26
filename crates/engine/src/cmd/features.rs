@@ -236,7 +236,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<FilletResult>)
         .params(concat!(
             "edges?: [[x,y,z] point on edge | {body, index}], faces?: [point or face name] (round each face's boundary edges); ",
-            "between_faces?: [point or face name, point or face name] (pick two faces of one solid without faces, edges, edge_radii or tangent_chain: true. Saves shared edges, or replaces one straight chamfer between flat faces with a constant exact round and saves the supports and chamfer); ",
+            "between_faces?: [point or face name, point or face name] (pick two faces of one solid without faces, edges, edge_radii or tangent_chain: true. Saves shared edges, or replaces one straight chamfer between flat faces with a constant exact round and saves the supports and chamfer. Faces that share no edge, such as the walls of two bosses, are saved for one constant exact round that fills the gap, which needs a kernel that makes such rounds and is refused without one); ",
+            "near?: [x,y,z] (with between_faces that share no edge: a point near the one round to make; without it every round that bounds the same filled gap is made, in front and behind); ",
             "radius: expr (required except with type: two_distance or full_round); ",
             "type: full_round takes three flat faces on one solid in order: side, end to round, parallel side. The sides set the radius. Omit edges, between_faces and all size and edge options; ",
             "tangent_chain?: bool (omit for full_round, default false with between_faces, true otherwise: each picked edge's tangent chain is rounded with it; false: exactly the picked edges); ",
@@ -4441,9 +4442,20 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
+/// What `between_faces` gives a fillet to round.
+struct BetweenPicks {
+    /// The edges the two faces share, and the faces' body.
+    edges: EdgePicks,
+    /// Without a shared edge: the faces to save, and how the fillet rounds between them.
+    faces: Vec<Vec3>,
+    style: Option<solidcraft_doc::FilletStyle>,
+}
+
 /// Adjacent faces save their common edges. Across a chamfer, the restored
-/// edge does not yet exist, so save its supports and the bevel to heal.
-fn between_face_picks(s: &Session, p: &Value, cmd: &str) -> Result<(EdgePicks, Vec<Vec3>)> {
+/// edge does not yet exist, so save its supports and the bevel to heal. Faces that share no edge
+/// at all (the walls of two bosses) are saved themselves, with the point near the wanted round.
+fn between_face_picks(s: &Session, p: &Value, cmd: &str) -> Result<BetweenPicks> {
+    use solidcraft_doc::{BetweenFaces, FilletStyle};
     let Some([first, second]) = p.get("between_faces").and_then(Value::as_array).map(Vec::as_slice) else {
         return Err(bad(cmd, "`between_faces` needs two faces on one solid"));
     };
@@ -4484,30 +4496,40 @@ fn between_face_picks(s: &Session, p: &Value, cmd: &str) -> Result<(EdgePicks, V
     if a == c {
         return Err(bad(cmd, "pick two different faces"));
     }
+    let near = match p.get("near") {
+        None | Some(Value::Null) => None,
+        Some(at) => Some(Position(vec3(at).filter(|at| at.is_finite()).ok_or_else(|| bad(cmd, "`near` is [x,y,z], a point near the round"))?)),
+    };
     let mut picks = EdgePicks { points: Vec::new(), body: Some(b.name.clone()), moved: Vec::new() };
-    for edge in b.shared_edges(a, c) {
-        if picks.points.len() >= 1000 {
-            return Err(bad(cmd, "the faces share more than 1000 edges"));
+    let (kept, style) = match b.between_faces(&s.doc, a, c) {
+        BetweenFaces::Edges(edges) => {
+            if edges.len() > 1000 {
+                return Err(bad(cmd, "the faces share more than 1000 edges"));
+            }
+            for edge in edges {
+                let mid = solidcraft_kernel::edge_middle(&b.body, edge)?.ok_or_else(|| bad(cmd, "cannot locate the middle of a shared edge"))?;
+                picks.points.push(mid);
+            }
+            (Vec::new(), None)
         }
-        let mid = solidcraft_kernel::edge_middle(&b.body, edge)?.ok_or_else(|| bad(cmd, "cannot locate the middle of a shared edge"))?;
-        picks.points.push(mid);
+        BetweenFaces::Chamfer(strip) => (vec![a, c, strip], Some(FilletStyle::AcrossChamfer)),
+        BetweenFaces::BackToBack => return Err(bad(cmd, solidcraft_doc::BACK_TO_BACK)),
+        BetweenFaces::Apart => (vec![a, c], Some(FilletStyle::AcrossGap { near })),
+    };
+    if near.is_some() && !matches!(style, Some(FilletStyle::AcrossGap { .. })) {
+        return Err(bad(cmd, "`near` picks one round between two faces that share no edge: omit it for these faces"));
     }
-    if !picks.points.is_empty() {
-        return Ok((picks, Vec::new()));
-    }
-    let strip =
-        b.chamfer_between(&s.doc, a, c).ok_or_else(|| bad(cmd, "the two faces must share an edge or bound one straight chamfer on planar faces"))?;
     let names = solidcraft_doc::naming::face_names(b);
     let mut faces = Vec::new();
-    for index in [a, c, strip] {
-        let name = names.get(index).ok_or_else(|| bad(cmd, "missing face name on the chamfer"))?;
+    for index in kept {
+        let name = names.get(index).ok_or_else(|| bad(cmd, "missing face name"))?;
         let point = solidcraft_doc::naming::named_face_point(&st, Some(&b.name), name).map_err(|why| bad(cmd, why))?;
         if solidcraft_doc::appearance::faces_within(b, point, b.body.tolerance()) != [index] {
-            return Err(bad(cmd, "could not identify the chamfer and both support faces uniquely"));
+            return Err(bad(cmd, "could not identify each face uniquely"));
         }
         faces.push(point);
     }
-    Ok((picks, faces))
+    Ok(BetweenPicks { edges: picks, faces, style })
 }
 
 fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
@@ -4527,10 +4549,15 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     let between = p.get("between_faces").is_some();
     let mut faces = if !between && p.get("faces").is_some() { face_points(s, p, cmd)? } else { Vec::new() };
     let face_picked = (p.get("edges").is_none() && !faces.is_empty()).then(|| faces_body(s, p, &faces));
+    if !between && p.get("near").is_some_and(|near| !near.is_null()) {
+        return Err(bad(cmd, "`near` goes with `between_faces`"));
+    }
+    let mut across = None;
     let picks = if between {
-        let (picks, supports) = between_face_picks(s, p, cmd)?;
-        faces = supports;
-        picks
+        let picked = between_face_picks(s, p, cmd)?;
+        faces = picked.faces;
+        across = picked.style;
+        picked.edges
     } else if let Some(picked) = &face_picked {
         EdgePicks { points: Vec::new(), body: picked.body.clone(), moved: Vec::new() }
     } else {
@@ -4688,11 +4715,15 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, solidcraft_doc::EDGE_RADII_TAKE));
     }
     let picked_edges = picks.points.len();
-    let style = if between && !faces.is_empty() {
+    let style = if let Some(across) = across {
         if !style.is_constant() || !fit.is_exact() || !corner.is_rolling() || !setbacks.is_empty() {
-            return Err(bad(cmd, "replacing a chamfer requires a constant radius, exact fit and no corner options"));
+            let what = match across {
+                solidcraft_doc::FilletStyle::AcrossGap { .. } => "a round between faces that share no edge",
+                _ => "replacing a chamfer",
+            };
+            return Err(bad(cmd, format!("{what} requires a constant radius, exact fit and no corner options")));
         }
-        solidcraft_doc::FilletStyle::AcrossChamfer
+        across
     } else {
         style
     };

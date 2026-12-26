@@ -139,7 +139,7 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
     }
     let operands: Vec<OperandNames> = lineage.operands.iter().map(|op| OperandNames::new(op, o)).collect::<Option<_>>()?;
     let fid = o.feature.id;
-    let mut named: Vec<Option<Named>> = h.faces.iter().map(|f| from_origins(f, &operands, fid)).collect();
+    let mut named: Vec<Option<Named>> = h.faces.iter().map(|f| face_named(f, &operands, o)).collect();
     if named.iter().any(Option::is_none) {
         let geometric = crate::naming::geometric_names(b, o, named.len());
         // A face only a tool without roles made (a thread's groove) is named from geometry, after
@@ -187,7 +187,7 @@ pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Li
     }
     let operands: Vec<OperandNames> = lineage.operands.iter().map(|op| OperandNames::new_no_mesh(op, o)).collect::<Option<_>>()?;
     let fid = o.feature.id;
-    let named: Vec<Named> = h.faces.iter().map(|f| from_origins(f, &operands, fid)).collect::<Option<_>>()?;
+    let named: Vec<Named> = h.faces.iter().map(|f| face_named(f, &operands, o)).collect::<Option<_>>()?;
     let named = pushed_faces(named, o, h, &operands);
     let needed_centres = std::cell::Cell::new(false);
     let centres = || {
@@ -825,6 +825,38 @@ fn pushed_cap<'a>(roles: &[Vec<String>], sketch: &'a solidcraft_sketch::Sketch, 
     let link = link.filter(|id| links.iter().any(|l| l == id))?;
     let link = sketch.links.iter().find(|l| l.id == link).filter(|l| l.auto_face && !l.lost)?;
     start.then_some((far?, link))
+}
+
+/// The name of a face the feature `o` made, from what it came from: a round it made between two
+/// faces ([`round_between`]), or as [`from_origins`] names it.
+fn face_named(face: &FaceProv, operands: &[OperandNames], o: &NamingOrigin) -> Option<Named> {
+    round_between(face, operands, o).or_else(|| from_origins(face, operands, o.feature.id))
+}
+
+/// A round a fillet made between two faces that share no edge ([`crate::FilletStyle::AcrossGap`]):
+/// a new face whose origins are the two faces. It is named as the round of an edge between them
+/// would be (`F5:blend(<face>|<face>)`), so it is a fillet's face and keeps its name while they keep
+/// theirs. Several rounds between the same two (in front and behind) are told apart as pieces are.
+/// `None` for any other face.
+fn round_between(face: &FaceProv, operands: &[OperandNames], o: &NamingOrigin) -> Option<Named> {
+    use solidcraft_kernel::history::Change;
+    if face.change != Change::Generated || !matches!(o.feature.kind, crate::FeatureKind::Fillet { style: crate::FilletStyle::AcrossGap { .. }, .. }) {
+        return None;
+    }
+    let fid = o.feature.id;
+    let mut origins = face.origins.clone();
+    origins.sort_unstable();
+    let sides: Vec<Named> = origins
+        .iter()
+        .map(|origin| match *origin {
+            FaceOrigin::Face { operand, face } => operands.get(operand)?.face(face, fid),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    let [a, b] = sides.as_slice() else { return None };
+    let (first, second) = if a.name <= b.name { (a, b) } else { (b, a) };
+    let name = format!("F{fid}:blend({}|{})", first.name, second.name);
+    Some(Named { name, verified: a.verified && b.verified, origins: Some(origins), ..Named::default() })
 }
 
 /// A face's name from what it came from; `None` when an origin cannot be named exactly.

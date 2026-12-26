@@ -1467,10 +1467,17 @@ pub struct FilletParams {
     pub faces: Option<FaceRefs>,
     /// Round only the edges shared by two faces on one solid, saving those edges. If a
     /// single straight Chamfer separates two planar faces, replace its bevel with a
-    /// constant, exact round instead. This saves both faces and the bevel.
+    /// constant, exact round instead. This saves both faces and the bevel. Two faces that share
+    /// no edge, such as the walls of two bosses, are saved for one constant, exact round that
+    /// fills the gap between them. A build with no kernel that makes such rounds refuses it.
     /// Omit `faces`, `edges` and `edge_radii`. Tangent propagation must be off.
     #[serde(default)]
     pub between_faces: Option<[FaceRef; 2]>,
+    /// With `between_faces` that share no edge: a point near the one round to make. Without it,
+    /// every round that bounds the same filled gap is made (two bosses have one in front and one
+    /// behind).
+    #[serde(default)]
+    pub near: Option<Point3>,
     /// The edges to round: a point on each, or `{body, index}`.
     #[serde(default)]
     pub edges: Option<EdgeRefs>,
@@ -1544,6 +1551,7 @@ pub struct FilletParams {
 pub(crate) const FULL_ROUND_FORBIDDEN: &[&str] = &[
     "edges",
     "between_faces",
+    "near",
     "radius",
     "distance",
     "distance2",

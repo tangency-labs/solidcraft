@@ -47,6 +47,15 @@ pub fn chamfer_vertices(_body: &Body, _vertices: &[Vec3], _distances: [f64; 3]) 
     refused("chamfer vertices")
 }
 
+/// Rounds of `radius` between the faces `side_a` and the faces `side_b` of `body`, which share no
+/// edge: the one near `near`, or every round that bounds the same filled gap.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fillet_between_faces(_body: &Body, _side_a: &[usize], _side_b: &[usize], _radius: f64, _near: Option<Vec3>) -> Result<Body> {
+    refused("fillet between faces")
+}
+
 /// Chord-length fillet: each edge rounded so that the blend is `chord` wide across, from contact
 /// to contact at every station, its radius following the face angle along the edge.
 ///
