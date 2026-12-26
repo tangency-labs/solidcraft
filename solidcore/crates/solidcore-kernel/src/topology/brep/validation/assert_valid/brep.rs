@@ -713,6 +713,39 @@ pub(super) fn try_bound_sampled_edge_face_gap_on_net(
     if bound > limit {
         return Ok(None);
     }
+    let Some(upper) = sampled_gap_from_trim(k, b, surface, e, eu, mate, bound, limit)? else {
+        return Ok(None);
+    };
+    net_gaps
+        .sampled_edge_face
+        .entry(eu)
+        .and_modify(|u| *u = u.min(upper))
+        .or_insert(upper);
+    if let Some(m) = mate {
+        net_gaps
+            .sampled_edge_face
+            .entry(m)
+            .and_modify(|u| *u = u.min(upper))
+            .or_insert(upper);
+    }
+    Ok(Some(upper))
+}
+
+/// The sampled edge/face gap of `eu` (the samples of [`eu1::max_edge_face_gap`]) bounded by
+/// `limit` from the surface's points on the use's trim, or its mate's
+/// ([`crate::heal::gap::GapFunction::sampled_crv_srf_upper_bound_on_net`]); `None` where a
+/// sample is not.
+#[allow(clippy::too_many_arguments)]
+fn sampled_gap_from_trim(
+    k: &Kernel,
+    b: &Brep,
+    surface: &crate::surface::surface::Surface,
+    e: EdgeId,
+    eu: EdgeuseId,
+    mate: Option<EdgeuseId>,
+    bound: f64,
+    limit: f64,
+) -> Result<Option<f64>> {
     let edge = b.edge(e)?;
     let interval = edge.interval;
     if interval.min() == interval.max() {
@@ -730,22 +763,33 @@ pub(super) fn try_bound_sampled_edge_face_gap_on_net(
     };
     let xsect_tol = tol::context_xsect_tol_3d(k, None, tol::SmallTopoType::NormalSize);
     let mut gf = crate::heal::gap::GapFunction::crv_srf(xsect_tol, curve, &interval, surface, 20);
-    let Some(upper) = gf.sampled_crv_srf_upper_bound_on_net(k, uv_trim, bound, limit)? else {
+    gf.sampled_crv_srf_upper_bound_on_net(k, uv_trim, bound, limit)
+}
+
+/// Not upstream (tangency-labs/solidcraft#39697): the sampled edge/face gap of `eu` on a B-spline
+/// face, bounded by `limit` from the face's points on the edge's own trim. For a gap over its
+/// tolerance: the drop it is measured with takes a foot within `EFF_ZERO (1 + |P|)` of the
+/// point `P` as reached, 1e-6 mm at 1 km from the origin, so there it reports that much of a gap
+/// on an edge that lies on the face. Every point of the face is at least as far from `P` as the
+/// nearest one, so a gap bounded this way is within `limit` whatever the drop found. `None` where
+/// a sample is not bounded (the edge is off the face, or its trim is), and for another surface.
+pub(super) fn edge_face_gap_from_trim(
+    k: &Kernel,
+    b: &Brep,
+    f: crate::topology::FaceId,
+    e: EdgeId,
+    eu: EdgeuseId,
+    mate: Option<EdgeuseId>,
+    limit: f64,
+) -> Result<Option<f64>> {
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
         return Ok(None);
     };
-    net_gaps
-        .sampled_edge_face
-        .entry(eu)
-        .and_modify(|u| *u = u.min(upper))
-        .or_insert(upper);
-    if let Some(m) = mate {
-        net_gaps
-            .sampled_edge_face
-            .entry(m)
-            .and_modify(|u| *u = u.min(upper))
-            .or_insert(upper);
+    // (a net that stands for an exact definition is not the face)
+    if !matches!(surface.kind(), SurfaceKind::BSpline(_)) || surface.procedural_sweep().is_some() {
+        return Ok(None);
     }
-    Ok(Some(upper))
+    sampled_gap_from_trim(k, b, surface, e, eu, mate, 0.0, limit)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1061,10 +1105,19 @@ fn validate_and_update_body(
             } else {
                 None
             };
-            let max_gap = match sampled_net_max_gap {
+            let mut max_gap = match sampled_net_max_gap {
                 Some(upper) => upper,
                 None => eu1::max_edge_face_gap(k, b, eu, false)?.map_or(0.0, |g| g.gap_3d),
             };
+            // not upstream (#39697): far from the origin the drop stops short of a foot by more
+            // than the tolerance, so a check refuses a gap only where the edge's trim has it too
+            if validate_only && max_gap > eu_tol_initial {
+                if let Some(upper) =
+                    edge_face_gap_from_trim(k, b, f, e, eu, Some(mate), eu_tol_initial)?
+                {
+                    max_gap = upper;
+                }
+            }
 
             // when edge/surface gaps are bad: remember the violation and, when asked,
             // fix it by increasing the edge tolerance when the gap is small (less than

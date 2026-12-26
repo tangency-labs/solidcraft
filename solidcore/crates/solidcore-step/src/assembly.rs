@@ -703,8 +703,19 @@ impl<'t> Assembly<'t> {
     /// must be distinct, and any supplied vertex loops must lie at those poles.
     ///
     /// Construct the seam in the original parameter frame to preserve the face's normal.
+    ///
+    /// The seam and its poles are taken from the surface as [`Assembly::add_face`] keeps it, its
+    /// ends made one and its poles exact, not from the file's first control line: with a gap
+    /// there, that line is off the face, and which of the two ends is first is only the
+    /// direction the file writes the surface in (#39713).
     pub(crate) fn whole_spline(&mut self, surface: &BSurface, loops: &[Bound]) -> R<Vec<Bound>> {
         let unsupported_here = || unsupported("a face without an edge loop");
+        let closed = crate::topology::closed_within(surface, self.tol);
+        let surface = closed.as_ref().unwrap_or(surface);
+        let given: Vec<Vec3> =
+            loops.iter().filter_map(|l| if let Bound::Vertex(v) = l { self.vertices.get(*v as usize).map(|p| v3(p.point)) } else { None }).collect();
+        let poled = crate::topology::poles_within(surface, self.tol, &given);
+        let surface = poled.as_ref().map_or(surface, |(s, _)| s);
         let (u_knots, v_knots, rows) = match surface {
             BSurface::Spline { u_knots, v_knots, points } => {
                 (u_knots, v_knots, points.iter().map(|row| row.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect()).collect())
@@ -723,14 +734,14 @@ impl<'t> Assembly<'t> {
         let tol = self.tol;
         // Equal rational boundary curves can have weights differing by a common factor.
         let coincident = |a: &[[f64; 4]], b: &[[f64; 4]]| {
-            let (Some(p), Some(q)) = (a.first(), b.first()) else { return false };
-            let ratio = q[3] / p[3];
-            ratio.is_finite()
-                && ratio > 0.0
-                && a.iter().zip(b).all(|(x, y)| {
-                    let r = y[3] / x[3];
-                    r > 0.0 && (r - ratio).abs() <= 1e-9 * ratio && point(x).zip(point(y)).is_some_and(|(p, q)| p.dist(q) <= tol)
-                })
+            // The factor is the middle of the points' own ratios, not the first one's, so the
+            // answer is the same with either line first and from either end of them (#39714).
+            let ratios = || a.iter().zip(b).map(|(x, y)| y[3] / x[3]);
+            let (least, most) = ratios().fold((f64::INFINITY, 0.0_f64), |(lo, hi), r| (lo.min(r), hi.max(r)));
+            ratios().all(|r| r.is_finite() && r > 0.0)
+                // (each term on its own: the sum of two finite ratios can overflow)
+                && most - least <= 1e-9 * most + 1e-9 * least
+                && a.iter().zip(b).all(|(x, y)| point(x).zip(point(y)).is_some_and(|(p, q)| p.dist(q) <= tol))
         };
         let pole = |line: &[[f64; 4]]| {
             let p = point(line.first()?)?;

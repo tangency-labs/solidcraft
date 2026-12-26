@@ -1553,6 +1553,141 @@ fn a_closed_spline_bounded_by_a_vertex_at_its_pole_is_the_whole_surface() {
     let r = read_solids(&solid_weighted(&[south], false, &apart));
     assert!(r.solids.is_empty(), "a surface whose ends' weights are in no common ratio is not closed");
     assert!(r.failures.iter().any(|f| f.message.contains("a face without an edge loop")), "{:?}", r.failures);
+    // Ratios of 1e308 and 1.7e308: each is finite, their sum is not.
+    let far_apart = |i: usize, j: usize| match i {
+        0 => 1e-300,
+        8 => {
+            if j.is_multiple_of(2) {
+                1e8
+            } else {
+                1.7e8
+            }
+        }
+        _ => weight(i) * weight(j),
+    };
+    let r = read_solids(&solid_weighted(&[south], false, &far_apart));
+    assert!(r.solids.is_empty(), "ends' weights 1.7 times out of ratio");
+    assert!(r.failures.iter().any(|f| f.message.contains("a face without an edge loop")), "{:?}", r.failures);
+}
+
+/// An ellipsoid of semiaxes `a`, `a` and `c` centred at `at`, one rational spline face bounded by
+/// a vertex at its south pole. `order`: whether the rows around it, the rows up it, and u against
+/// v are the other way round; the face's sense goes with them, so every order is one solid. The
+/// line that closes it lies `gap` off the first in x, its weights the first's times `factors`,
+/// from the south pole up.
+fn ellipsoid_written([a, c]: [f64; 2], at: V, order: [bool; 3], gap: f64, factors: [f64; 5], uncertainty: f64) -> p21::Exchange {
+    let around = [[1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [-1.0, 1.0], [-1.0, 0.0], [-1.0, -1.0], [0.0, -1.0], [1.0, -1.0], [1.0, 0.0]];
+    let up = [[0.0, -1.0], [1.0, -1.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+    let weight = |k: usize| if k.is_multiple_of(2) { 1.0 } else { std::f64::consts::FRAC_1_SQRT_2 };
+    let [turned, upside_down, swap] = order;
+    let mut w = W::default();
+    let (nu, nv, flags, mult, knots) = if swap {
+        (up.len(), around.len(), ".F.,.T.", "(3,2,3),(3,2,2,2,3)", "(0.,1.,2.),(0.,1.,2.,3.,4.)")
+    } else {
+        (around.len(), up.len(), ".T.,.F.", "(3,2,2,2,3),(3,2,3)", "(0.,1.,2.,3.,4.),(0.,1.,2.)")
+    };
+    let (mut rows, mut weights) = (Vec::new(), Vec::new());
+    for u in 0..nu {
+        let (mut pts, mut ws) = (Vec::new(), Vec::new());
+        for v in 0..nv {
+            let (i, j) = if swap { (v, u) } else { (u, v) };
+            let i = if turned { around.len() - 1 - i } else { i };
+            let j = if upside_down { up.len() - 1 - j } else { j };
+            let ([x, y], [r, z]) = (around[i], up[j]);
+            let (off, factor) = if i == around.len() - 1 { (gap, factors[j]) } else { (0.0, 1.0) };
+            pts.push(w.pt([at[0] + a * x * r + off, at[1] + a * y * r, at[2] + c * z]));
+            ws.push(real(weight(i) * weight(j) * factor));
+        }
+        rows.push(format!("({})", list(&pts)));
+        weights.push(format!("({})", ws.join(",")));
+    }
+    let surface = w.add(format!(
+        "(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,2,({}),.UNSPECIFIED.,{flags},.F.)B_SPLINE_SURFACE_WITH_KNOTS({mult},{knots},.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({}))REPRESENTATION_ITEM('')SURFACE())",
+        rows.join(","),
+        weights.join(",")
+    ));
+    let v = w.vertex([at[0], at[1], at[2] - c]);
+    let l = w.add(format!("VERTEX_LOOP('',#{v})"));
+    let bound = w.add(format!("FACE_BOUND('',#{l},.T.)"));
+    let face = w.face(&[bound], surface, !(turned ^ upside_down ^ swap));
+    let shell = closed_shell(&mut w, &[face]);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('ellipsoid',#{shell})"));
+    w.file_with_uncertainty(&[solid], uncertainty)
+}
+
+const ORDERS: [[bool; 3]; 8] = [
+    [false, false, false],
+    [false, false, true],
+    [false, true, false],
+    [false, true, true],
+    [true, false, false],
+    [true, false, true],
+    [true, true, false],
+    [true, true, true],
+];
+
+/// Asserts that `file` ([`ellipsoid_written`]) reads as one solid, the whole ellipsoid of volume
+/// 4/3 π a² c, that passes the kernel's full check.
+fn whole_ellipsoid(file: &p21::Exchange, [a, c]: [f64; 2], what: &str) {
+    let s = one_solid(file);
+    assert_eq!(counts(&s.brep), [2, 1, 1, 1, 2], "{what}");
+    let (volume, check) = volume_and_check(&s);
+    let expected = 4.0 / 3.0 * PI * a * a * c;
+    assert!((volume - expected).abs() < 1e-6 * expected, "{what}: {volume} against {expected}");
+    assert!(check.is_valid(), "{what}: {check}");
+}
+
+/// #39713: an ellipsoid whose two end lines lie 9.9e-7 mm apart, in a file that is uncertain by
+/// 1e-6 mm, comes in as the same solid from every direction its rows are written in. The volume
+/// moves by less than 1e-6 of it, as no point moves by more than the gap. The seam was the
+/// file's first line while the face was closed on the mean of the two.
+#[test]
+fn an_ellipsoid_that_nearly_closes_comes_in_from_every_direction() {
+    let size = [1.0, 0.8];
+    for order in ORDERS {
+        whole_ellipsoid(&ellipsoid_written(size, [0.0; 3], order, 9.9e-7, [1.0; 5], 1e-6), size, &format!("{order:?}"));
+    }
+}
+
+/// #39714: the weights of an ellipsoid's two end lines are in one ratio to within 8e-10 of it,
+/// from whichever end the ratios are read. Measured from the first of them they differed by
+/// 1.6e-9 with the poles exchanged, over the 1e-9 allowed. Weights 1e-6 out of ratio are still
+/// refused from every direction.
+#[test]
+fn an_ellipsoids_end_weights_are_compared_alike_from_every_direction() {
+    let size = [100.0, 80.0];
+    let d = 8e-10;
+    for order in ORDERS {
+        let near = [1.0, 1.0 - d, 1.0 - d, 1.0 - d, 1.0 + d];
+        whole_ellipsoid(&ellipsoid_written(size, [0.0; 3], order, 0.0, near, 1e-7), size, &format!("{order:?}"));
+        let r = read_solids(&ellipsoid_written(size, [0.0; 3], order, 0.0, [1.0, 1.0, 1.0 + 1e-6, 1.0, 1.0], 1e-7));
+        assert!(r.solids.is_empty(), "{order:?}");
+        assert!(r.failures.iter().any(|f| f.message.contains("a face without an edge loop")), "{order:?}: {:?}", r.failures);
+    }
+}
+
+/// #39697: an ellipsoid 1 km from the origin passes the kernel's check as it does at the origin:
+/// its seam is a control line of its face, exactly on it. The check's drop onto the face stops
+/// within 1e-12 of the coordinates, 1e-6 mm there, and it took that for a gap. A seam that does
+/// lie off the face there, by 1e-4 mm at its middle, still fails.
+#[test]
+fn an_ellipsoid_far_from_the_origin_passes_the_check() {
+    let size = [100.0, 80.0];
+    let far = 1e6;
+    let places = [[far, 0.0, 0.0], [0.0, far, 0.0], [0.0, 0.0, far], [far; 3]];
+    for uncertainty in [1e-7, 1e-6] {
+        for (at, order) in places.into_iter().map(|at| (at, ORDERS[0])).chain(ORDERS.into_iter().map(|order| (places[0], order))) {
+            whole_ellipsoid(&ellipsoid_written(size, at, order, 0.0, [1.0; 5], uncertainty), size, &format!("{at:?} {order:?} {uncertainty}"));
+        }
+    }
+    let mut off = one_solid(&ellipsoid_written(size, places[0], ORDERS[0], 0.0, [1.0; 5], 1e-6));
+    let solidcore_record::brep::Curve::RationalSpline { homogeneous, .. } = &mut off.brep.edges[0].curve else {
+        panic!("the seam is a control line")
+    };
+    let middle = homogeneous.len() / 2;
+    homogeneous[middle][0] += 1e-4 * homogeneous[middle][3];
+    let (_, check) = volume_and_check(&off);
+    assert!(!check.is_valid(), "a seam 1e-4 mm off its face");
 }
 
 #[test]

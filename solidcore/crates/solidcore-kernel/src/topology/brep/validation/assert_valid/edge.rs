@@ -507,7 +507,7 @@ pub(super) fn edge(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, e: EdgeId) -> 
             } else {
                 let (passed, gap) = seams::assert_test_edge13(k, b, e)?;
                 max_gap = gap;
-                passed
+                passed || edge13_passes_on_trims(k, b, e)?
             }
         };
         rtn &= cx
@@ -970,6 +970,41 @@ fn sampled_edge13_passes_on_net(
         )?
         .is_some();
         if !passed {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Not upstream (tangency-labs/solidcraft#39697): Edge test 13 again where
+/// `seams::assert_test_edge13` refused `e`, each gap over its face's tolerance bounded from the
+/// edge's own trim ([`super::brep::edge_face_gap_from_trim`]): far from the origin the drop
+/// behind the gap stops short of its foot by more than the tolerance.
+fn edge13_passes_on_trims(k: &Kernel, b: &Brep, e: EdgeId) -> Result<bool> {
+    use crate::geom::tol;
+    use crate::topology::face::p2 as face2;
+
+    let edge_zone = tol::zone_tol3d(k, tedge::tolerance(b, e)?);
+    for f in tedge::faces(b, e, None)? {
+        let Some(eu) = tedge::edgeuse_of_face(b, e, Some(f))? else {
+            continue;
+        };
+        if !eu1::has_edge_face_gap(b, eu)? {
+            continue;
+        }
+        let face_zone = tol::zone_tol3d(k, face2::tolerance(b, f)?);
+        let limit = tol::xsect_tol_3d_from_zones(k, edge_zone, face_zone);
+        // (the gap test 13 measured and kept on the use)
+        let measured = b.edgeuse(eu)?.max_edge_face_gap;
+        if !measured.is_init() {
+            // its measurement failed: nothing here to hold the refusal against
+            return Ok(false);
+        }
+        if measured.gap_3d <= limit {
+            continue;
+        }
+        let mate = eu1::mate(b, eu)?;
+        if super::brep::edge_face_gap_from_trim(k, b, f, e, eu, mate, limit)?.is_none() {
             return Ok(false);
         }
     }
