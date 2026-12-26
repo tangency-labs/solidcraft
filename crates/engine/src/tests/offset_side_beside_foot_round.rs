@@ -121,3 +121,38 @@ fn a_foot_round_builds_that_only_just_runs_over_a_corner() {
         assert!(rel(got, plate.volume(0.0)) < 1e-7, "{d}: {got}, want {}", plate.volume(0.0));
     }
 }
+
+/// A foot round that runs over a chamfered rim by 0.008 mm builds as before: the block less its
+/// chamfer, the boss and the whole foot round. What the rim cuts off the round is far under the
+/// tolerance: it is `0.008^2 / (2 * 0.607)`, 0.00005 mm, high there.
+#[test]
+fn a_foot_round_builds_that_only_just_runs_over_a_chamfered_rim() {
+    let (l, w, t) = (38.259, 41.272, 5.285);
+    let (b, h, f, y) = (5.65, 7.0, 0.607, 7.249109);
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": l, "width": w, "height": t, "body_name": "P"}));
+    run(&mut s, "solid.chamfer", json!({"body": "P", "edges": [[l / 2.0, 0, t]], "distance": 1}));
+    run(&mut s, "solid.cylinder", json!({"base": [l / 2.0, y, t - 1.0], "radius": b, "height": h + 1.0, "operation": "join", "targets": ["P"]}));
+    run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[l / 2.0 + b, y, t]], "radius": f}));
+    let foot = 2.0 * PI * f * f * ((1.0 - PI / 4.0) * b + (5.0 / 6.0 - PI / 4.0) * f);
+    let want = l * w * t - l / 2.0 + PI * b * b * h + foot;
+    let got = volume(&mut s);
+    assert!(rel(got, want) < 1e-7, "{got}, want {want}");
+}
+
+/// A foot round that runs over the plate's straight side by 0.002 mm, close to where its rounded
+/// corner begins, builds as before: the plate, the boss and the whole foot round.
+#[test]
+fn a_foot_round_builds_that_only_just_runs_over_a_side_by_its_corner() {
+    let (l, w, t, c) = (60.0, 36.0, 7.0, 6.0);
+    let (b, h, f, x, y) = (3.5, 12.0, 1.0, 55.501771, 30.026214);
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": l, "width": w, "height": t, "body_name": "P"}));
+    run(&mut s, "solid.fillet", json!({"body": "P", "radius": c, "edges": [[l, 0, t / 2.0], [l, w, t / 2.0]]}));
+    run(&mut s, "solid.cylinder", json!({"base": [x, y, t - 1.0], "radius": b, "height": h + 1.0, "operation": "join", "targets": ["P"]}));
+    run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[x - b, y, t]], "radius": f}));
+    let foot = 2.0 * PI * f * f * ((1.0 - PI / 4.0) * b + (5.0 / 6.0 - PI / 4.0) * f);
+    let want = (l * w - (2.0 - PI / 2.0) * c * c) * t + PI * b * b * h + foot;
+    let got = volume(&mut s);
+    assert!(rel(got, want) < 1e-7, "{got}, want {want}");
+}
