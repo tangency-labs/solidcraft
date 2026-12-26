@@ -1010,6 +1010,29 @@ fn full_round_radius(sk: &Sketch, curve: &str) -> Option<f64> {
     Some(sk.radius(first)?.max(sk.radius(second)?))
 }
 
+/// Why a value edit that turns the solved sketch `before` over is refused, when a rounded corner
+/// has no room for the radius `asked` gives it (#41698): the corner and the radius it must stay
+/// below. `None` when the edit changes anything but radii, since the lines then move too.
+pub(crate) fn round_too_large(doc: &solidcraft_doc::Document, before: &Sketch, asked: &Sketch) -> Option<String> {
+    let was = before.driving_values();
+    let only_radii = asked
+        .constraints
+        .iter()
+        .filter(|c| !c.driven)
+        .all(|c| matches!(c.kind, ConstraintKind::Radius { .. } | ConstraintKind::Diameter { .. }) || was.get(&c.id).copied() == c.kind.value());
+    if !only_radii {
+        return None;
+    }
+    let round = before.round_without_room(asked)?;
+    let shown = |v: f64| super::sketch_modify::length_shown(doc, v, || format!("{} mm", super::sketch_modify::plain_millimetres(v)));
+    Some(format!(
+        "the radius {} is too large for the rounded corner {}: with the lines beside it as they are, it must be smaller than {}",
+        shown(round.radius),
+        round.arc,
+        shown(round.largest)
+    ))
+}
+
 /// A solve moving some point further than this many times the sketch's size (and its largest
 /// dimension value) has thrown the geometry to a far solution.
 const FLUNG: f64 = 1000.0;

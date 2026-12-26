@@ -18,7 +18,74 @@ const SAME_RADIUS: f64 = 1e-9;
 /// slide far along it, the lines meeting far away.
 const CORNER_REACH: f64 = 4.0;
 
+/// A rounded corner asked for a larger radius than the lines beside it have room for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TightRound {
+    /// The arc of the corner.
+    pub arc: String,
+    /// The radius it is asked for.
+    pub radius: f64,
+    /// The radius at which a line beside it has no length left.
+    pub largest: f64,
+}
+
 impl Sketch {
+    /// The rounded corner that has no room for the radius `asked` gives it, the lines of this solved
+    /// sketch staying where they are. `asked` is the same sketch with new dimension values. `None`
+    /// when every corner has room, or when the corners that change do not all grow to one radius:
+    /// there is no single largest one then.
+    ///
+    /// An arc tangent to two lines scales about the point where they meet, so each end of a line
+    /// moves along it in proportion to the radius: the length left is linear in the radius.
+    pub fn round_without_room(&self, asked: &Sketch) -> Option<TightRound> {
+        // Per line end at a growing arc: the arc and how far the end moves per mm of radius.
+        let mut ends: BTreeMap<usize, (usize, f64, Vec2)> = BTreeMap::new();
+        let mut lines = std::collections::BTreeSet::new();
+        let mut radius: Option<f64> = None;
+        for (arc, wanted) in asked.dimensioned_radii() {
+            let Some(CurveKind::Arc { a, b, .. }) = self.curves.get(arc).map(|x| x.kind.clone()) else { continue };
+            let Some(now) = self.radius(arc).filter(|r| *r > SAME_RADIUS) else { continue };
+            if (wanted - now).abs() <= SAME_RADIUS {
+                continue;
+            }
+            let (Some(first), Some(second)) = (self.tangent_line_at(arc, a), self.tangent_line_at(arc, b)) else { continue };
+            let Some(corner) = self.lines_corner(first, second) else { continue };
+            if wanted < now || radius.is_some_and(|r| (r - wanted).abs() > SAME_RADIUS) {
+                return None;
+            }
+            radius = Some(wanted);
+            for p in [a, b] {
+                let per_mm = (self.point(p)? - corner) * (1.0 / now);
+                ends.insert(p, (arc, now, per_mm));
+            }
+            lines.extend([first, second]);
+        }
+        let radius = radius?;
+        let mut tight: Option<(usize, f64)> = None;
+        for line in lines {
+            let (a, b) = self.line_points(line)?;
+            let (from, to) = (self.point(a)?, self.point(b)?);
+            let Some(along) = (to - from).normalized() else { continue };
+            // The length left at radius r is `left - r * used`.
+            let (mut left, mut used, mut arc) = (from.dist(to), 0.0, None);
+            for (p, outward) in [(a, -1.0), (b, 1.0)] {
+                if let Some(&(at, now, per_mm)) = ends.get(&p) {
+                    let shorter = -outward * per_mm.dot(along);
+                    left += now * shorter;
+                    used += shorter;
+                    arc = arc.or(Some(at));
+                }
+            }
+            let (Some(arc), true) = (arc, used > 0.0) else { continue };
+            let limit = left / used;
+            if limit.is_finite() && limit > 0.0 && limit < radius && tight.is_none_or(|(_, l)| limit < l) {
+                tight = Some((arc, limit));
+            }
+        }
+        let (arc, largest) = tight?;
+        Some(TightRound { arc: self.curves.get(arc)?.id.clone(), radius, largest })
+    }
+
     /// Puts each arc that rounds the corner of two lines, tangent to both at its ends, at the radius
     /// its dimension gives (its own, or through Equal constraints), and the ends of the two lines
     /// with it: the arc is scaled about the point where the lines meet, so the lines only get longer
