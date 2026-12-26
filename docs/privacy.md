@@ -6,6 +6,9 @@ the network by itself, and how to turn each one off.
 | What | When | Off switch |
 |---|---|---|
 | [Update check](book/src/guide/updates.md) | At start and once a day | Preferences › General › Updates, `SOLIDCRAFT_UPDATE_CHECK=0`, policy `CheckForUpdates` |
+| [Update check for plugins](plugins.md) | At start and once a day | GitHub gets one request for each installed plugin that names a repository, 20 at most. Off with the same switches as the update check above |
+| Check of the Assistant's model | When an agent with a model address is selected, also at start when the model was chosen earlier and without opening the chat | That address gets a request for its version and, when it answers with a version, the model name (an Ollama server does). No key, no design data. Off with Settings › AI (AI features) or policy `AiFeatures` |
+| Model list of the Assistant's agent | At start, only when **Connect the last agent at start** (Settings › AI, off by default) is on and the agent is an online model | That address gets a request for its model list, with the agent's stored key if it has one. No design data. Off with that option, or Settings › AI (AI features) or policy `AiFeatures` |
 | Anonymous usage statistics (below) | At most once a day | Preferences › Privacy, `DO_NOT_TRACK=1`, `SOLIDCRAFT_NO_TELEMETRY=1`, policy `UsageStatistics` |
 
 Everything else that reaches the network does so only when you ask: sending a
