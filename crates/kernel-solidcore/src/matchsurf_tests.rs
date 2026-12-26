@@ -375,6 +375,95 @@ fn long_target_edge_matches_narrow_strip_and_quarter_cylinder_sheet() {
     assert!(gap < 0.05 && deg < 0.2, "quarter cyl seam: gap={gap} deg={deg}");
 }
 
+// ---- A target cut at a spline knot (#36839) --------------------------------------------------
+
+/// The spline with the control points `points` in the xy plane, raised [`HEIGHT`] along z.
+fn raised(degree: usize, knots: Vec<f64>, points: &[(f64, f64)]) -> Body {
+    let controls: Vec<Vec3> = [0.0, HEIGHT].iter().flat_map(|z| points.iter().map(|(x, y)| Vec3::new(*x, *y, *z)).collect::<Vec<_>>()).collect();
+    let weights = vec![1.0; controls.len()];
+    let knots = [knots, vec![0.0, 0.0, 1.0, 1.0]];
+    crate::surfaces::tensor_sheet(&solidcraft_geom::bspline::NurbsSurface::new([degree, 1], knots, &controls, &weights).unwrap()).unwrap()
+}
+
+/// The part at `keep` of a degree 2 sheet cut along its knot. Two parabolas meet there, at
+/// (11.5, 1), with r' = (5, 6) on both sides, but r'' = (0, 11) below it and (0, -10) above.
+fn part_cut_at_the_knot(keep: (f64, f64)) -> Body {
+    let whole = raised(2, vec![0.0, 0.0, 0.0, 1.0, 2.0, 2.0, 2.0], &[(6.5, 0.5), (9.0, -2.0), (14.0, 4.0), (16.5, 2.0)]);
+    let plane = Plane { origin: Vec3::new(11.5, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+    crate::trim(&whole, &crate::SplitTool::Plane(plane), Vec3::new(keep.0, keep.1, 15.0)).unwrap()
+}
+
+/// A flat sheet between two points of the xy plane, raised the same way.
+fn flat(near: (f64, f64), far: (f64, f64)) -> Body {
+    raised(1, vec![0.0, 0.0, 1.0, 1.0], &[near, far])
+}
+
+/// A G2 match to the free edge of a sheet cut at a knot takes the curvature of the side the sheet
+/// kept. The curvature vector is N (r' x r'') / |r'|^3 with N = (-6, 5) / |r'| and |r'|^2 = 61:
+/// 55 (-6, 5) / 61^2 below the knot and -50 (-6, 5) / 61^2 above.
+#[test]
+fn a_g2_match_to_a_free_edge_cut_at_a_knot_holds_the_kept_sides_curvature() {
+    let picks = [Vec3::new(11.5, 1.0, 15.0)];
+    // Each flat sheet runs on from the cut along the tangent there, (5, 6), away from the part.
+    let cases = [
+        ("below", (6.5, 0.5), flat((12.0, 1.6), (21.5, 13.0)), Vec3::new(16.5, 7.0, 15.0), 55.0),
+        ("above", (16.5, 2.0), flat((11.0, 0.4), (1.5, -11.0)), Vec3::new(6.5, -5.0, 15.0), -50.0),
+    ];
+    for (name, keep, sheet, pick, turn) in cases {
+        let target = part_cut_at_the_knot(keep);
+        let made = match_surface(&sheet, &[pick], &target, &picks, Continuity::G2).unwrap();
+        let want = Vec3::new(-6.0, 5.0, 0.0) * (turn / (61.0 * 61.0));
+        for t in stations() {
+            let (p, _, bend, _) = seam_at(&made, t);
+            assert!((p - Vec3::new(11.5, 1.0, p.z)).len() < 1e-6, "{name} {t}: {p:?}");
+            assert!(bend.dist(want) < 1e-6, "{name} {t}: curvature {bend:?}, {want:?} expected");
+        }
+    }
+}
+
+/// The two parts sewn again are one surface, though its curvature jumps at the knot. Both faces
+/// must read their shared edge alike, or a G2 match to it is refused as one to a target whose
+/// surfaces part company.
+#[test]
+fn a_g2_match_to_an_edge_two_faces_share_at_a_knot_builds() {
+    let target = stitch(&[&part_cut_at_the_knot((6.5, 0.5)), &part_cut_at_the_knot((16.5, 2.0))], 1e-6).unwrap();
+    let picks = [Vec3::new(11.5, 1.0, 15.0)];
+    let (edge, _) = bridge::chain(&target, &picks).unwrap()[0];
+    assert_eq!((target.face_count(), target.record().edges[edge].uses.len()), (2, 2), "two faces share the edge");
+    let sheet = flat((12.0, 1.6), (21.5, 13.0));
+    let made = match_surface(&sheet, &[Vec3::new(16.5, 7.0, 15.0)], &target, &picks, Continuity::G2).unwrap();
+    let (gap, deg, order) = seam_continuity(&made, &target, &picks).unwrap();
+    assert!(gap < 1e-6 && deg < 0.01, "position {gap:e}, normal {deg}");
+    assert!(order.conditions() >= Continuity::G2.conditions(), "{order:?}");
+}
+
+/// Inspect Continuity reads each face on its own side of such a knot: the sewn parts' curvatures
+/// there, 55 / 61^1.5 and -50 / 61^1.5 (above), differ by 105 / 61^1.5, though they lie on one
+/// surface, and a sheet matched to one part has the curvature of that part.
+#[test]
+fn the_continuity_of_a_seam_at_a_knot_is_that_of_the_faces_beside_it() {
+    let jump = |a: &Body, b: &Body| {
+        let sewn = stitch(&[a, b], 1e-6).unwrap();
+        let report = crate::continuity::seam_diagnostics(&sewn, &[], 9, Default::default()).unwrap();
+        assert_eq!((report.seams.len(), report.unmeasured), (1, 0));
+        let seam = &report.seams[0];
+        assert!(seam.normal_angle_deg.value < 1e-3, "{:?}", seam.normal_angle_deg);
+        seam.curvature_jump_per_mm.value
+    };
+    let (below, above) = (part_cut_at_the_knot((6.5, 0.5)), part_cut_at_the_knot((16.5, 2.0)));
+    let got = jump(&below, &above);
+    assert!((got - 105.0 / (61.0 * 61f64.sqrt())).abs() < 1e-9, "{got}");
+    let cases = [
+        (&below, flat((12.0, 1.6), (21.5, 13.0)), Vec3::new(16.5, 7.0, 15.0)),
+        (&above, flat((11.0, 0.4), (1.5, -11.0)), Vec3::new(6.5, -5.0, 15.0)),
+    ];
+    for (part, sheet, pick) in cases {
+        let made = match_surface(&sheet, &[pick], part, &[Vec3::new(11.5, 1.0, 15.0)], Continuity::G2).unwrap();
+        let got = jump(&made, part);
+        assert!(got < 1e-6, "{pick:?}: {got}");
+    }
+}
+
 // ---- Holes (#34058) -------------------------------------------------------------------------
 
 /// A rectangle in XY from `(x0, y0)` to `(x1, y1)`.

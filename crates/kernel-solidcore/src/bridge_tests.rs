@@ -133,6 +133,108 @@ fn a_double_curvature_panel_corner_keeps_its_g3_frame() {
     assert!((corner.bend_change.z - expected_change).abs() < 1e-11, "{corner:?}");
 }
 
+/// The sheet of #36839: the degree 2 spline with the control points (0, 0), (4, 3), (9, -2),
+/// (14, 4), (19, 0), (25, 3), (30, 0) on even knots, raised 20 along z.
+///
+/// Its spans are parabolas, each with the Bezier points (middle of two neighbours, control point,
+/// middle of the next two). At the knot 0.4, the point (11.5, 1), these two meet:
+///   below: (6.5, 0.5), (9, -2), (11.5, 1):  r' = (5, 6), r'' = (0, 11)
+///   above: (11.5, 1), (14, 4), (16.5, 2):   r' = (5, 6), r'' = (0, -10)
+/// (over a unit parameter: r' twice the end leg, r'' twice the second difference). The curvature
+/// (r' x r'') / |r'|^3 is 55 / 61^1.5 = 0.11544 below the knot and -50 / 61^1.5 = -0.10495 above.
+fn knotted_sheet() -> Body {
+    let control = [(0.0, 0.0), (4.0, 3.0), (9.0, -2.0), (14.0, 4.0), (19.0, 0.0), (25.0, 3.0), (30.0, 0.0)];
+    let points: Vec<Vec3> = [0.0, 20.0].iter().flat_map(|z| control.iter().map(|(x, y)| Vec3::new(*x, *y, *z))).collect();
+    let knots = [vec![0.0, 0.0, 0.0, 0.2, 0.4, 0.6, 0.8, 1.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]];
+    crate::surfaces::tensor_sheet(&NurbsSurface::new([2, 1], knots, &points, &[1.0; 14]).unwrap()).unwrap()
+}
+
+/// [`knotted_sheet`] trimmed by the plane x = `x`, keeping the side `keep` is on.
+fn knotted_sheet_cut(x: f64, keep: Vec3) -> Body {
+    let plane = solidcore_record::Plane { origin: Vec3::new(x, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+    crate::trim(&knotted_sheet(), &crate::SplitTool::Plane(plane), keep).unwrap()
+}
+
+/// The way a plane curve with the derivatives `r1` and `r2` (its third is zero) runs on, its
+/// curvature vector and the arclength derivative of that vector, walked forwards (`way` 1) or
+/// backwards (-1). With the unit tangent T, the normal N to its left and s the arclength:
+/// k = (r1 x r2) / |r1|^3, dk/ds = -3 (r1 x r2)(r1 . r2) / |r1|^6, and the vector k N changes by
+/// (dk/ds) N - k^2 T, turned round when the curve is walked backwards.
+fn plane_curve_shape(r1: [f64; 2], r2: [f64; 2], way: f64) -> [Vec3; 3] {
+    let square = r1[0] * r1[0] + r1[1] * r1[1];
+    let speed = square.sqrt();
+    let turn = r1[0] * r2[1] - r1[1] * r2[0];
+    let k = turn / (square * speed);
+    let change = -3.0 * turn * (r1[0] * r2[0] + r1[1] * r2[1]) / (square * square * square);
+    let t = Vec3::new(r1[0] / speed, r1[1] / speed, 0.0);
+    let n = Vec3::new(-t.y, t.x, 0.0);
+    [t * way, n * k, (n * change - t * (k * k)) * way]
+}
+
+/// A G2 or G3 blend from a sheet cut along a spline knot starts with the curvature of the side
+/// that was kept (#36839), whichever side that is; the shape past the cut takes no part. Between
+/// two knots there is only one span, and nothing changes there.
+#[test]
+fn a_blend_from_a_sheet_cut_at_a_spline_knot_holds_the_kept_sides_curvature() {
+    let below = plane_curve_shape([5.0, 6.0], [0.0, 11.0], 1.0);
+    let above = plane_curve_shape([5.0, 6.0], [0.0, -10.0], -1.0);
+    assert!((below[1].len() - 0.11544).abs() < 1e-5 && (above[1].len() - 0.10495).abs() < 1e-5, "{below:?} {above:?}");
+    // Halfway along the span above the knot, r = (14, 2.75), r' = (16.5, 2) - (11.5, 1) and r''
+    // is the span's own.
+    let between = plane_curve_shape([5.0, 1.0], [0.0, -10.0], 1.0);
+    // The low part leaves its cut towards +x, the high part towards -x.
+    let cases = [
+        ("below", Vec3::new(11.5, 1.0, 10.0), Vec3::new(6.5, 0.5, 10.0), [25.0, 45.0], below),
+        ("above", Vec3::new(11.5, 1.0, 10.0), Vec3::new(16.5, 2.0, 10.0), [-2.0, -20.0], above),
+        ("between", Vec3::new(14.0, 2.75, 10.0), Vec3::new(6.5, 0.5, 10.0), [28.0, 48.0], between),
+    ];
+    for (name, cut, keep, [near, far], [leave, bend, bend_change]) in cases {
+        let sheet = knotted_sheet_cut(cut.x, keep);
+        // A flat strip to blend to, y = 5 from x = `near` to `far`.
+        let corners = [(near, 0.0), (far, 0.0), (near, 20.0), (far, 20.0)].map(|(x, z)| Vec3::new(x, 5.0, z));
+        let knots = [vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]];
+        let strip = crate::surfaces::tensor_sheet(&NurbsSurface::new([1, 1], knots, &corners, &[1.0; 4]).unwrap()).unwrap();
+        for order in [Continuity::G2, Continuity::G3] {
+            let to = [Vec3::new(near, 5.0, 10.0)];
+            let (made, _) = blend_between(&sheet, &[cut], &strip, &to, [order; 2], [0.0, 0.0], None, None, 9, false).unwrap();
+            let (surf, [[u0, u1], [v0, _]]) = the_face(&made).unwrap();
+            for u in [u0, 0.5 * (u0 + u1), u1] {
+                let d = surf.partials(u, v0).unwrap();
+                assert!((d[0][0] - Vec3::new(cut.x, cut.y, d[0][0].z)).len() < 1e-8, "{name} {order:?} {u}: {:?}", d[0][0]);
+                let (t, k, change) = shape(d[0][1], d[0][2], d[0][3]).unwrap();
+                assert!(t.dist(leave) < 1e-8, "{name} {order:?} {u}: {t:?}, {leave:?} expected");
+                assert!(k.dist(bend) < 1e-8, "{name} {order:?} {u}: curvature {k:?}, {bend:?} expected");
+                if order == Continuity::G3 {
+                    assert!(change.dist(bend_change) < 1e-8, "{name} {u}: change of curvature {change:?}, {bend_change:?} expected");
+                }
+            }
+        }
+    }
+}
+
+/// The side of a knot is the face's: on its left as its boundary runs. Where the boundary crosses
+/// the knot the face has both sides, and the shape is read as with no boundary given.
+#[test]
+fn a_boundary_along_a_knot_tells_the_side_its_shape_is_read_on() {
+    let sheet = knotted_sheet();
+    let support = Support::of(sheet.record(), 0, 20.0).unwrap();
+    let below = plane_curve_shape([5.0, 6.0], [0.0, 11.0], 1.0);
+    let above = plane_curve_shape([5.0, 6.0], [0.0, -10.0], 1.0);
+    let along = below[0];
+    let leave = |_: Vec3| Ok(along);
+    let read = |run: Option<Vec3>| support.station(Vec3::new(11.5, 1.0, 10.0), &leave, run, &mut Walk::new(20.0), true).unwrap().0;
+    // The normal is T x z, so left of a boundary running up is -T: the part below the knot.
+    for (run, [_, bend, bend_change]) in [(Vec3::Z, below), (Vec3::Z * -1.0, above)] {
+        let f = read(Some(run));
+        assert!(f.bend.dist(bend) < 1e-9 && f.bend_change.dist(bend_change) < 1e-9, "{run:?}: {f:?}, {bend:?} {bend_change:?} expected");
+    }
+    let free = read(None);
+    for run in [along, along * -1.0, along + Vec3::Z] {
+        let f = read(Some(run));
+        assert_eq!((f.leave, f.bend, f.bend_change), (free.leave, free.bend, free.bend_change), "{run:?}");
+    }
+}
+
 #[test]
 fn frames_read_a_plane_and_a_cylinder_wall() {
     // A 40 x 30 x 20 box: the top face's rim leaves along +x, a plane with no curvature.
@@ -712,14 +814,14 @@ fn support_station_does_not_permanently_shrink_walk_step() {
     // Narrow v-range forces pick(h) to shrink `h` several times for this station.
     support.range[1] = (0.0, 0.01);
     let down = |_n: Vec3| Ok(Vec3::new(0.0, 0.0, -1.0));
-    let (near_corner, _) = support.station(Vec3::new(10.0, 0.0, 0.005), &down, &mut walk, true).unwrap();
+    let (near_corner, _) = support.station(Vec3::new(10.0, 0.0, 0.005), &down, None, &mut walk, true).unwrap();
     assert!(near_corner.bend.is_finite() && near_corner.bend_change.is_finite());
     assert_eq!(walk.step, initial_step, "walk.step must remain local per station");
 
     // Subsequent interior station still uses the initial step and reads exact cylinder curvature.
     support.range = orig_range;
     let around = |_n: Vec3| Ok(Vec3::new(0.0, 1.0, 0.0));
-    let (interior, _) = support.station(Vec3::new(10.0, 0.0, 10.0), &around, &mut walk, true).unwrap();
+    let (interior, _) = support.station(Vec3::new(10.0, 0.0, 10.0), &around, None, &mut walk, true).unwrap();
     assert!((interior.bend - Vec3::new(-0.1, 0.0, 0.0)).len() < 1e-5, "{:?}", interior.bend);
     assert!(interior.bend_change.is_finite() && (interior.bend_change - Vec3::new(0.0, -0.01, 0.0)).len() < 1e-4, "{:?}", interior.bend_change);
     assert_eq!(walk.step, initial_step);

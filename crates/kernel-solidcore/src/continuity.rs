@@ -10,7 +10,8 @@
 //! the edge, from the second fundamental form of each surface (G2); the curvature-change jump and
 //! its rate's jump compare the first and second arc-length derivatives of those normal sections'
 //! curvatures across the edge (G3, G4). All three come from each surface's exact partial
-//! derivatives ([`solidcraft_kernel_services::brep::normal_section`]), never from samples. Each seam's
+//! derivatives ([`solidcraft_kernel_services::brep::normal_section`]), never from samples, and where
+//! the edge runs along a knot of a face's spline, from the side of it that face keeps. Each seam's
 //! [`SeamReport::order`] is the highest order whose test, and every lower one, its worst station
 //! passes. A rolling-ball fillet is
 //! tangent to the faces it joins but is not curvature continuous: where it meets a plane its
@@ -22,7 +23,7 @@
 use cad_geom::det::DetMath;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
-use solidcore_ops::eval_surface::{SectionJet, normal_section};
+use solidcore_ops::eval_surface::{SectionJet, natural_normal, normal_section};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b};
 use solidcraft_geom::prelude::*;
@@ -273,9 +274,9 @@ fn measure(body: &Body, edges: &[usize], samples: usize, tolerances: ContinuityT
             }
         }
     }
-    let face = |i: usize| -> Option<FaceSurface> {
+    let face = |i: usize, edge: usize| -> Option<FaceSurface> {
         let f = record.faces.get(i)?;
-        FaceSurface::new(f.parameters(), outward.get(i).copied().unwrap_or(true))
+        FaceSurface::new(f.parameters(), outward.get(i).copied().unwrap_or(true), crate::bridge::boundary_runs_along(&record, i, edge))
     };
     let mut seams = Vec::new();
     let mut unmeasured = 0usize;
@@ -289,7 +290,7 @@ fn measure(body: &Body, edges: &[usize], samples: usize, tolerances: ContinuityT
             continue;
         }
         budget -= samples;
-        let report = match (face(first), face(second), ExactCurve::read(edge.parameters())) {
+        let report = match (face(first, index), face(second, index), ExactCurve::read(edge.parameters())) {
             (Some(a), Some(b), Ok(curve)) => seam(index, &curve, edge.interval, a, b, samples, tolerances),
             _ => None,
         };
@@ -352,10 +353,8 @@ fn station(at: Vec3, tangent: Vec3, on_a: &mut FaceSurface, on_b: &mut FaceSurfa
     if !at.is_finite() {
         return None;
     }
-    let ((qa, na, uv_a), (qb, nb, uv_b)) = (on_a.project(at)?, on_b.project(at)?);
     let tangent = tangent.normalized()?;
-    let ja = on_a.section(uv_a, na, across(na, tangent))?;
-    let jb = on_b.section(uv_b, nb, across(nb, tangent))?;
+    let ((qa, na, ja), (qb, nb, jb)) = (on_a.read(at, tangent)?, on_b.read(at, tangent)?);
     // The faces' outward normals agree on a smooth seam; where they are opposed (a knife edge)
     // the sections are compared in one frame: face b's normal and its across direction both turn
     // round, so its k-th derivative of curvature reads (−1)^(k+1) times as much in face a's.
@@ -389,12 +388,15 @@ struct FaceSurface {
     surface: ExactSurface,
     /// +1 where the natural normal points out of the material, −1 where it points in.
     side: f64,
+    /// Whether the face's boundary runs along the edge or against it, `None` where the face is on
+    /// both sides of it.
+    forward: Option<bool>,
     hint: Option<[f64; 2]>,
 }
 
 impl FaceSurface {
-    fn new(surface: &b::Surface, outward: bool) -> Option<Self> {
-        Some(Self { surface: ExactSurface::new(surface).ok()?, side: if outward { 1.0 } else { -1.0 }, hint: None })
+    fn new(surface: &b::Surface, outward: bool, forward: Option<bool>) -> Option<Self> {
+        Some(Self { surface: ExactSurface::new(surface).ok()?, side: if outward { 1.0 } else { -1.0 }, forward, hint: None })
     }
 
     /// The nearest point of the surface to `p`, the outward unit normal there and the
@@ -410,12 +412,22 @@ impl FaceSurface {
         Some((q, normal, uv))
     }
 
-    /// The face's normal section at `uv` along `direction` (a unit vector of its tangent plane):
-    /// its curvature `κ = n · r″` and κ's first two arc-length derivatives, from the surface's
-    /// exact partials. A plane reads 0 and a cylinder of radius `R`, across its axis, −1 / R
-    /// (bending towards its axis). `None` at a degenerate parameter point (a cone's apex).
-    fn section(&self, uv: [f64; 2], normal: Vec3, direction: Vec3) -> Option<SectionJet> {
-        normal_section(&self.surface.partials(uv[0], uv[1])?, normal, direction)
+    /// The surface's nearest point to `p` on the edge, the outward unit normal there and the face's
+    /// normal section [`across`] the edge (whose unit tangent is `tangent`): its curvature
+    /// `κ = n · r″` and κ's first two arc-length derivatives, from the surface's exact partials. A
+    /// plane reads 0 and a cylinder of radius `R`, across its axis, −1 / R (bending towards its
+    /// axis). Where the edge runs along a knot of the surface, they are those of the side the face
+    /// keeps: the other side can bend differently and is no part of it (#36839). `None` at a
+    /// degenerate parameter point (a cone's apex).
+    fn read(&mut self, p: Vec3, tangent: Vec3) -> Option<(Vec3, Vec3, SectionJet)> {
+        let (q, normal, uv) = self.project(p)?;
+        let direction = across(normal, tangent);
+        let run = self.forward.map(|forward| if forward { tangent } else { -tangent });
+        if let Some(kept) = run.and_then(|run| self.surface.partials_kept(uv, run, direction)) {
+            let normal = natural_normal(&kept)? * self.side;
+            return Some((q, normal, normal_section(&kept, normal, across(normal, tangent))?));
+        }
+        Some((q, normal, normal_section(&self.surface.partials(uv[0], uv[1])?, normal, direction)?))
     }
 }
 

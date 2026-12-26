@@ -55,8 +55,8 @@ pub use collapse::{Collapse, OntoKnots};
 pub use curve::{CurveEval, CurveJet};
 pub use geometry::{Curve, Curve2, Curve2Eval, Frame, Surface};
 pub use spline::{
-    EvalCurve, EvalSurface, Partials, MAX_EVAL_KNOTS, MAX_EVAL_POINTS, MAX_PARTIAL_ORDER,
-    MAX_SPLINE_DEGREE,
+    line_derivatives, EvalCurve, EvalSurface, Partials, MAX_EVAL_KNOTS, MAX_EVAL_POINTS,
+    MAX_PARTIAL_ORDER, MAX_SPLINE_DEGREE,
 };
 pub use surface::{face_flux, face_flux_resolved, Axes, MatchSide, MatchSideError, SurfaceEval};
 pub use uv::{Domain, Starts};
