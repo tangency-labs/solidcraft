@@ -3278,6 +3278,79 @@ fn flat_face_edge_middle_and_hole_centre_snaps_follow_the_model() {
     assert!(on_plane(&plane(&s, "OffsetPlane"), Vec3::new(20.0, 0.0, 25.0)));
 }
 
+/// The centre of a flat face's area, picked for a point or a plane, stays the centre when the face
+/// changes size, also in a design that was saved and opened. It is the exact centre of what is left
+/// of a holed face, and a curved face has none.
+#[test]
+fn a_flat_faces_centre_follows_the_face() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "l", "expression": "10 mm"}));
+    run(&mut s, "solid.box", json!({"length": "l", "width": 20, "height": 30, "corner": [0, 0, 0], "body_name": "Block"}));
+    let centre = |of: [f64; 3], at: [f64; 3]| json!({"type": "snap", "of": {"type": "face", "at": of}, "kind": "face_centre", "at": at});
+    let top = centre([4.0, 8.0, 30.0], [5.0, 10.0, 30.0]);
+    run(&mut s, "construct.point.vertex", json!({"point": top, "name": "Mid"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "YZ", "through": top, "name": "Half"}));
+    assert!(near(point(&s, "Mid"), Vec3::new(5.0, 10.0, 30.0)), "{:?}", point(&s, "Mid"));
+    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    reopened.refresh();
+    for s in [&mut s, &mut reopened] {
+        run(s, "parameters.change", json!({"name": "l", "expression": "17 mm"}));
+        assert!(near(point(s, "Mid"), Vec3::new(8.5, 10.0, 30.0)), "{:?}", point(s, "Mid"));
+        assert!(on_plane(&plane(s, "Half"), Vec3::new(8.5, 0.0, 0.0)), "{:?}", plane(s, "Half"));
+    }
+
+    // A 40 x 30 plate, then 60 x 30, with a hole of radius 4 at (10, 15): the plate's area at its
+    // middle less the hole's at the hole's, over what is left.
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "l", "expression": "40 mm"}));
+    run(&mut s, "solid.box", json!({"length": "l", "width": 30, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"base": [10, 15, -1], "radius": 4, "height": 7, "operation": "cut"}));
+    run(&mut s, "construct.point.vertex", json!({"point": centre([30.0, 5.0, 5.0], [20.4, 15.0, 5.0]), "name": "Mid"}));
+    let hole = std::f64::consts::PI * 16.0;
+    let middle = |l: f64| Vec3::new((l * 30.0 * l / 2.0 - hole * 10.0) / (l * 30.0 - hole), 15.0, 5.0);
+    assert!(near(point(&s, "Mid"), middle(40.0)), "{:?}, not {:?}", point(&s, "Mid"), middle(40.0));
+    run(&mut s, "parameters.change", json!({"name": "l", "expression": "60 mm"}));
+    assert!(near(point(&s, "Mid"), middle(60.0)), "{:?}, not {:?}", point(&s, "Mid"), middle(60.0));
+    let wall = centre([14.0, 15.0, 2.5], [10.0, 15.0, 2.5]);
+    let error = s.execute("construct.point.vertex", &json!({"point": wall, "name": "Wall"})).unwrap_err().to_string();
+    assert!(error.contains("the face is not flat"), "{error}");
+}
+
+/// The centre of a flat face is that of the part it was picked on: of a part placed away from where
+/// it was made, though another part's face lies at the pick in the unplaced model, and of one half
+/// of a split body, whose cut faces share a name and a centre. It follows both.
+#[test]
+fn a_flat_faces_centre_is_on_the_part_it_was_picked_on() {
+    let centre = |of: [f64; 3], at: [f64; 3]| json!({"type": "snap", "of": {"type": "face", "at": of}, "kind": "face_centre", "at": at});
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "30 mm"}));
+    run(&mut s, "component.create", json!({"name": "Far", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 80, "width": 20, "height": "h", "corner": [0, 0, 0], "body_name": "FarBlock"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Far:1", "translate": [100, 0, 0]}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": "h", "corner": [0, 0, 0], "body_name": "Near", "operation": "new"}));
+    run(&mut s, "construct.point.vertex", json!({"point": centre([18.0, 8.0, 30.0], [20.0, 10.0, 30.0]), "name": "OnNear"}));
+    run(&mut s, "construct.point.vertex", json!({"point": centre([118.0, 8.0, 30.0], [140.0, 10.0, 30.0]), "name": "OnFar"}));
+    for h in [42.0, 50.0] {
+        run(&mut s, "parameters.change", json!({"name": "h", "expression": format!("{h} mm")}));
+        assert!(near(point(&s, "OnNear"), Vec3::new(20.0, 10.0, h)), "{h}: {:?}", point(&s, "OnNear"));
+        assert!(near(point(&s, "OnFar"), Vec3::new(140.0, 10.0, h)), "{h}: {:?}", point(&s, "OnFar"));
+    }
+
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "cut", "expression": "15 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 30, "corner": [0, 0, 0], "body_name": "Block"}));
+    run(&mut s, "solid.split_body", json!({"body": "Block", "plane": {"origin": ["cut", 0, 0], "normal": [1, 0, 0]}}));
+    let mut on_cut = centre([15.0, 8.0, 14.0], [15.0, 10.0, 15.0]);
+    let error = s.execute("construct.point.vertex", &json!({"point": on_cut, "name": "Which"})).unwrap_err().to_string();
+    assert!(error.contains("name one with `body`"), "{error}");
+    on_cut["body"] = json!("Block");
+    run(&mut s, "construct.point.vertex", json!({"point": on_cut, "name": "OnCut"}));
+    assert!(near(point(&s, "OnCut"), Vec3::new(15.0, 10.0, 15.0)), "{:?}", point(&s, "OnCut"));
+    run(&mut s, "parameters.change", json!({"name": "cut", "expression": "22 mm"}));
+    assert!(near(point(&s, "OnCut"), Vec3::new(22.0, 10.0, 15.0)), "{:?}", point(&s, "OnCut"));
+}
+
 /// Snapping SnapAt::Centre on a spherical cap face returns the center of the sphere,
 /// not the center of the circular boundary rim edge.
 #[test]

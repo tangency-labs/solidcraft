@@ -8,7 +8,7 @@
 
 use cad_values::Vec3;
 use serde_json::Value;
-use solidcraft_doc::construct::{AxisDef, DatumItem, GeoRef, PointDef};
+use solidcraft_doc::construct::{AxisDef, DatumItem, GeoRef, PointDef, SnapAt};
 use solidcraft_doc::{FeatureKind, PlaneRef};
 
 use super::CommandSpec;
@@ -420,6 +420,20 @@ fn geo_in(s: &Session, v: Option<&Value>, cmd: &str, what: &str, st: &solidcraft
         }
         Err(GeoFormError::Saved(e)) => return Err(bad(cmd, format!("`{what}`: {e}"))),
         Err(GeoFormError::Unknown) => return Err(bad(cmd, format!("`{what}` must be {REF}"))),
+    };
+    // A flat face's centre is picked where the model shows the face, so the face is named there.
+    // In the unplaced model a moved part's face is elsewhere: it would get no name, or that of
+    // another part's face lying at the pick. Points already in a moved component's own frame
+    // (`frames::mapped`) are named in `st`.
+    let shown;
+    let st = if matches!(g, GeoRef::Snap { kind: SnapAt::FaceCentre, .. })
+        && (cmd.starts_with("construct.") || cmd.starts_with("frame."))
+        && (!crate::frames::mapped() || solidcraft_doc::is_identity(&s.active_component_frame()))
+    {
+        shown = s.world_state()?;
+        &*shown
+    } else {
+        st
     };
     // A face picked on a body is named on that body: the cut faces of a split body share a
     // name, and the body says which half was picked (#31340).

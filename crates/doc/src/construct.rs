@@ -101,6 +101,8 @@ pub enum SnapAt {
     Centre,
     /// The middle of an edge or sketch curve, along its length.
     Middle,
+    /// The centre of a flat face's area, holes left out.
+    FaceCentre,
 }
 
 /// How a construction axis is defined.
@@ -1058,6 +1060,13 @@ fn snap_point_ctx(ctx: &Ctx, of: &GeoRef, kind: SnapAt, at: Vec3) -> Result<Vec3
             }
         }
         (SnapAt::Centre, GeoRef::Edge { .. } | GeoRef::SketchCurve { .. }) => vec![centre(ctx, of)?],
+        (SnapAt::FaceCentre, GeoRef::Face { at: face_at, name, body }) => {
+            let (b, fi, _) = face_of(ctx.st, *face_at, name, body)?;
+            if b.body.planar_face(fi).is_none() {
+                return Err(bad("the face is not flat, so it has no centre of its area to use"));
+            }
+            vec![face_area_centre(b, fi)?]
+        }
         _ => return Err(bad("a snap point is on an edge, a face or a sketch curve")),
     };
     nearest(found, at).map(|(_, p)| p).ok_or_else(|| bad("the snap point is gone"))
@@ -1230,17 +1239,16 @@ fn coil_end_face_on(st: &ModelState, at: Vec3, name: &Option<String>, body: &Opt
         .max_by(|a, b| a.radius.total_cmp(&b.radius));
     let centre = match circle {
         Some(c) => c.center,
-        None => {
-            let tol = (b.body.size() * 2e-3).max(1e-3);
-            let faces = b.body.faces(tol).map_err(|e| bad(format!("the face has no centre: {e}")))?;
-            faces
-                .into_iter()
-                .find(|f| f.index == fi && f.area > 0.0 && f.centroid.is_finite())
-                .map(|f| f.centroid)
-                .ok_or_else(|| bad("the face has no centre"))?
-        }
+        None => face_area_centre(b, fi)?,
     };
     Ok(Some((centre, *normal, circle.map(|c| 2.0 * c.radius))))
+}
+
+/// The centre of face `fi`'s area, exact, holes left out. Only that face is measured, to the same
+/// bits as with the body's other faces (`Body::faces`).
+fn face_area_centre(b: &ModelBody, fi: usize) -> Result<Vec3> {
+    let measured = b.body.face_centroid(fi).map_err(|e| bad(format!("the face has no centre: {e}")))?;
+    measured.filter(|(area, c)| *area > 0.0 && c.is_finite()).map(|(_, c)| c).ok_or_else(|| bad("the face has no centre"))
 }
 
 /// The diameter a Coil's picked edge or face gives it when the coil has no `diameter` of its own:
@@ -2519,6 +2527,7 @@ impl GeoRef {
     pub fn face_bodies(&self, st: &ModelState) -> Vec<String> {
         match self {
             GeoRef::Face { at, name: Some(n), body: None } if crate::name_lookup::locate_face(st, n, *at).is_none() => face_bodies(st, n, *at),
+            GeoRef::Snap { of, kind: SnapAt::FaceCentre, .. } => of.face_bodies(st),
             _ => Vec::new(),
         }
     }
@@ -2596,6 +2605,9 @@ impl GeoRef {
                 *end = face_axis_ends(st, of).and_then(|ends| nearest(ends, *at)).map(|(i, _)| i);
                 of.name_picks(st);
             }
+            // The halves of a split body share their cut face's name and centre: the body picked on
+            // says which is meant.
+            GeoRef::Snap { of, kind: SnapAt::FaceCentre, .. } => of.name_picks_on(st, picked),
             GeoRef::Snap { of, .. } => of.name_picks(st),
             _ => {}
         }
