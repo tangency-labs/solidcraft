@@ -393,6 +393,10 @@ pub struct MenuState {
     ink_sketch: Option<u64>,
     /// The exact point of the model under the right-click: Add Note Here anchors a note there.
     pub(crate) note_at: Option<[f64; 3]>,
+    /// The body that point is on, when the right-click was on one (Move/Copy starts its pivot there).
+    pub(crate) note_body: Option<String>,
+    /// [`Self::note_at`] snapped to the model's points in reach, for Move/Copy's pivot.
+    pub(crate) move_point: Option<[f64; 3]>,
     /// Where the viewport menu opened and the keys held at that click (Select Other adds with
     /// them).
     pub(crate) opened: Option<(Pos2, crate::tool_modifiers::Held)>,
@@ -1583,6 +1587,10 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         } else {
             v.push(cmd(app, "solid.press_pull", "Press Pull"));
         }
+        // A locked body's face is not moved from here, as the body's own Move/Copy is off.
+        let locked = sel.iter().any(|s| matches!(s, Sel::Face { body, .. } if app.session.visibility.locked_bodies.contains(body)));
+        // The row moves the face itself; the ring's Move/Copy moves its body.
+        v.push(cmd(app, "solid.move", "Move/Copy").with(json!({ "face": true })).on(!locked));
         if matches!(sel, [Sel::Face { .. }]) {
             v.push(cmd(app, "solid.transform_face", "Transform Face"));
         }
@@ -1755,6 +1763,12 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
             v.push(act("ui.paste", "Paste", "paste").key(&crate::ui_kit::chord_label("Ctrl+V")));
         }
         v.push(Item::sep());
+        // On empty space only: a plane under the pointer, or a picked plane, axis or point, keeps
+        // its own list.
+        if app.menu.plane.is_none() && app.menu.axis.is_none() && picked.is_none() {
+            v.push(cmd(app, "solid.move", "Move/Copy"));
+            v.push(Item::sep());
+        }
         v.push(act("ui.nav", "Pan", "pan").with(json!({ "mode": "pan" })));
         v.push(act("ui.nav", "Zoom", "zoom").with(json!({ "mode": "zoom" })));
         v.push(act("ui.nav", "Orbit", "orbit").with(json!({ "mode": "orbit" })));
@@ -3439,6 +3453,17 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 app.set_status(error, true);
             }
         }
+        "solid.move" => {
+            // Starting takes the selection, so what the menu was about is read first: a selected
+            // body moves as a body, wherever on it the click was.
+            let on_face = p.get("face").and_then(Value::as_bool) == Some(true)
+                && !app.session.selection.is_empty()
+                && app.session.selection.iter().all(|s| matches!(s, Sel::Face { .. }));
+            app.start("solid.move");
+            if !(on_face && crate::dialogs_move::start_on_face(app)) {
+                crate::dialogs_move::start_at_menu_point(app);
+            }
+        }
         "solid.convert_blend" => {
             let _ = app.run_heavy("solid.convert_blend", p);
         }
@@ -3879,6 +3904,15 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
             ) if app.session.active_sketch.is_none() && point.is_finite() => Some([point.x, point.y, point.z]),
             _ => None,
         };
+    app.menu.move_point = None;
+    app.menu.note_body = match &app.viewport.hover {
+        Some(crate::viewport::Hit::Face { body, .. } | crate::viewport::Hit::Edge { body, .. } | crate::viewport::Hit::Vertex { body, .. })
+            if app.session.active_sketch.is_none() && !body.is_empty() =>
+        {
+            Some(body.clone())
+        }
+        _ => None,
+    };
     app.menu.section_plane = crate::view_pick::section_plane_at(app, at).map(|c| c.id);
     let (hit, under) = app.viewport.hover.as_ref().and_then(|hit| crate::viewport::candidate(app, std::slice::from_ref(hit))).unzip();
     app.menu.face = under.as_ref().filter(|s| matches!(s, Sel::Face { .. })).cloned();

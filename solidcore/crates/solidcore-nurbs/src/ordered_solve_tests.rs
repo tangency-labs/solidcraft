@@ -241,7 +241,7 @@ fn springs(w: f64) -> Normal {
 
 #[test]
 fn a_well_conditioned_refined_solve_is_the_plain_solve_bit_for_bit() {
-    let b: Vec<f64> = (0..40).map(|i| (i as f64 * 0.37).sin()).collect();
+    let b: Vec<f64> = (0..40).map(|i| (i as f64 * 0.37).det_sin()).collect();
     // Banded, dense and in blocks, with the same entries.
     let source = band(40, 3, 7);
     let fill = |mut m: Normal| {
@@ -266,13 +266,13 @@ fn a_well_conditioned_refined_solve_is_the_plain_solve_bit_for_bit() {
         fill(Normal::blocks(owner).unwrap()),
     ] {
         let x = m.clone().solve(b.clone()).unwrap();
-        let (measured, moved) = m.clone().solve_measured(b.clone()).unwrap();
+        let (measured, moved) = m.clone().solve_measured(&b).unwrap();
         assert!(measured == x && moved < 1e-12, "{moved}");
         let left = m.times(&x);
         for (y, b) in left.iter().zip(&b) {
             assert!((y - b).abs() < 1e-12, "{y} for {b}");
         }
-        let refined = m.solve_refined(b.clone()).unwrap();
+        let refined = m.solve_refined(&b).unwrap();
         assert!(x
             .iter()
             .zip(&refined)
@@ -286,15 +286,15 @@ fn a_solution_moved_by_rounding_is_refined_and_an_undecided_one_is_refused() {
     load[0] = 12.0;
     let far = |x: &[f64]| x.iter().fold(0.0f64, |e, x| e.max((x - 1.0).abs()));
     let plain = far(&springs(3e13).solve(load.clone()).unwrap());
-    let refined = far(&springs(3e13).solve_refined(load.clone()).unwrap());
+    let refined = far(&springs(3e13).solve_refined(&load).unwrap());
     assert!(plain > 1e-3, "{plain}");
     assert!(refined < 1e-4, "{refined}");
-    let (_, moved) = springs(3e13).solve_measured(load.clone()).unwrap();
+    let (_, moved) = springs(3e13).solve_measured(&load).unwrap();
     assert!(moved > 1e-3, "{moved}");
     // Stiffer still, the plain solve says nothing and is 3 % off; no correction settles it.
     assert!(far(&springs(1e14).solve(load.clone()).unwrap()) > 0.01);
     assert_eq!(
-        springs(1e14).solve_refined(load),
+        springs(1e14).solve_refined(&load),
         Err(LinearSolveFailure::PatchSingular)
     );
 }

@@ -143,7 +143,8 @@ enum Swept {
 /// The body that `moved` should be, where `moved` is `body` with its flat faces `flat` moved by
 /// `along` their outward normals and one ran through, or onto, faces of `body` it is not
 /// beside. Untold where a face's neighbours do not run square to it (a drafted or a slanted
-/// pocket), or two of the faces sweep one space. `moved` tells that by its volume and where its
+/// pocket) or end on the way at a face that leans ([`a_wall_ends_askew`]), or two of the faces
+/// sweep one space. `moved` tells that by its volume and where its
 /// face lies, or, of separate pieces or with a hollow, `body` by its faces ([`walls_run_along`]):
 /// `moved` can have one of its pieces inside out, and is `None` where the kernel made none.
 ///
@@ -179,7 +180,7 @@ fn trimmed(op: &str, body: &Body, flat: &[(usize, Plane)], along: f64, moved: Op
     } else {
         // only the volume tells whether two faces sweep one space
         let [(face, plane)] = flat else { return Ok(Swept::Untold) };
-        if body.shell_count() < 2 || !walls_run_along(body, *face, plane.normal()) {
+        if body.shell_count() < 2 || !walls_run_along(body, *face, plane.normal()) || a_wall_ends_askew(body, *face, plane, along)? {
             return Ok(Swept::Untold);
         }
     }
@@ -232,20 +233,65 @@ fn less_area(made: &Body, moved: &Body) -> Result<bool> {
     Ok(joined < apart * (1.0 - AREA_SHARE))
 }
 
-/// Whether every face beside `face` runs along `way`: a plane, or a cylinder about an axis that way.
-/// The space `face` sweeps that way is then its own shape carried along.
-fn walls_run_along(body: &Body, face: usize, way: Vec3) -> bool {
-    let along = |f: usize| match body.planar_face(f) {
+/// Whether face `f` runs along `way`: a plane, or a cylinder about an axis that way.
+fn runs_along(body: &Body, f: usize, way: Vec3) -> bool {
+    match body.planar_face(f) {
         Some(plane) => is_square_to(plane.normal(), way, ALONG),
         None => {
             let axis = |s| if let crate::FaceSurface::Cylinder { axis, .. } = s { Some(axis.vec()) } else { None };
             crate::face_surface(body, f).and_then(axis).is_some_and(|axis| directions_parallel(axis.into(), way.into(), ALONG))
         }
-    };
+    }
+}
+
+/// Whether every face beside `face` runs along `way` ([`runs_along`]). The space `face` sweeps that
+/// way is then its own shape carried along.
+fn walls_run_along(body: &Body, face: usize, way: Vec3) -> bool {
     body.record().edges.iter().map(faces_of).filter(|f| f.contains(&face)).all(|sides| {
         let mut others = sides.into_iter().filter(|&f| f != face).peekable();
-        others.peek().is_some() && others.all(along)
+        others.peek().is_some() && others.all(|f| runs_along(body, f, way))
     })
+}
+
+/// Whether a wall beside `face` ends, where `face` passes on its way out by `along`, at a face that
+/// neither runs along the way nor lies square to it: a chamfer or a round that opens a cavity just
+/// above its floor (#39890). The moved face ends on that face from there on, as the kernel makes
+/// it, and the space it sweeps carried straight on would stand out past it.
+///
+/// # Errors
+/// A stop.
+fn a_wall_ends_askew(body: &Body, face: usize, plane: &Plane, along: f64) -> Result<bool> {
+    let (way, tol) = (plane.normal(), body.tolerance());
+    let edges: Vec<Vec<usize>> = body.record().edges.iter().map(faces_of).collect();
+    let walls: BTreeSet<usize> = edges.iter().filter(|f| f.contains(&face)).flatten().copied().collect();
+    let askew = |f: usize| {
+        let square = body.planar_face(f).is_some_and(|p| directions_parallel(p.normal().into(), way.into(), ALONG));
+        !walls.contains(&f) && !square && !runs_along(body, f, way)
+    };
+    let swept = body.face_boxes().and_then(|boxes| boxes.get(face).copied()).map(|mut swept| {
+        let (min, max) = (swept.min + way * along, swept.max + way * along);
+        swept.add(min);
+        swept.add(max);
+        swept
+    });
+    for (e, sides) in edges.iter().enumerate() {
+        if !sides.iter().any(|f| walls.contains(f)) || !sides.iter().any(|&f| askew(f)) {
+            continue;
+        }
+        // The whole edge counts: on a round wall beside a corner of two chamfers it is lowest at
+        // neither end.
+        let Some(points) = body.edge_curve(e).and_then(|c| c.extremes(way)) else { return Ok(true) };
+        let Some(&first) = points.first() else { return Ok(true) };
+        // how far on its way the face is at each point
+        let on = |p: &Vec3| plane.height(*p) * along.signum();
+        let passed = points.iter().any(|p| on(p) > tol) && points.iter().any(|p| on(p) < along.abs() - tol);
+        let mut reach = Aabb3 { min: first, max: first };
+        points.iter().for_each(|&p| reach.add(p));
+        if passed && swept.as_ref().is_none_or(|swept| !apart(swept, &reach, tol)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether `face` came to lie in `moved` where `by` carries it: each corner and each edge's middle

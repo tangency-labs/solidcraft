@@ -176,6 +176,9 @@ pub struct Built {
     /// What the feature says about itself when it builds without failing (a warning of its
     /// reply): the sheet metal hardware dialog shows it.
     pub warning: Option<String>,
+    /// What a previewed blind hole says when it goes right through ([`solidcraft_engine::doc::FeatureResult::hole_past_body_note`]):
+    /// the Hole window shows it.
+    pub hole_past_body: Option<String>,
     /// Extent of what the preview shows (the view's depth range must cover it).
     pub bounds: Aabb3,
     /// The smallest and largest radius a fillet used when it reduced one too large for its edges
@@ -447,6 +450,8 @@ pub struct PreviewState {
     pub refused: Option<Arc<solidcraft_engine::doc::RefusedFaces>>,
     /// What the previewed feature warns of while it builds (see [`Built::warning`]).
     pub warning: Option<String>,
+    /// What the previewed hole says of its depth (see [`Built::hole_past_body`]).
+    pub hole_past_body: Option<String>,
     /// A preview is being computed.
     pub busy: bool,
     /// Extent of the preview scene.
@@ -734,6 +739,7 @@ impl PreviewState {
         self.refused = None;
         self.plugin_view = None;
         self.warning = None;
+        self.hole_past_body = None;
         self.applied = None;
         self.stopped = None;
         self.placed = None;
@@ -875,6 +881,7 @@ impl PreviewState {
                 self.error = b.error;
                 self.refused = b.refused;
                 self.warning = b.warning;
+                self.hole_past_body = b.hole_past_body;
                 self.applied = b.applied;
                 self.stopped = b.stopped;
                 self.placed = b.placed;
@@ -930,6 +937,7 @@ impl PreviewState {
                 self.error = Some(e);
                 self.refused = None;
                 self.warning = None;
+                self.hole_past_body = None;
                 self.applied = None;
                 self.stopped = None;
                 self.placed = None;
@@ -998,6 +1006,7 @@ impl PreviewState {
             }
             self.refused = None;
             self.warning = None;
+            self.hole_past_body = None;
             self.grown = None;
             // A constraint's reply says how free its part is with the inputs it was for: with other
             // picks it would describe the wrong rule, so the dialog falls back to the saved design.
@@ -1896,6 +1905,9 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
     // What the features warn of while they build: the sheet metal hardware dialog says so.
     let warnings: Vec<&str> = p.replies.iter().filter_map(|r| r.get("warning").and_then(Value::as_str)).filter(|w| !w.is_empty()).collect();
     b.warning = (!warnings.is_empty()).then(|| warnings.join(" "));
+    // Read from the result, as a timeline edit's reply carries no warning.
+    let past: Vec<&str> = features().filter_map(|id| p.model.result(id)?.hole_past_body_note()).collect();
+    b.hole_past_body = (!past.is_empty()).then(|| past.join(" "));
     b.tapered = features()
         .find_map(|id| Some((id, result(id)?.tapered(id)?)))
         .map(|(id, tapers)| {
@@ -2205,6 +2217,7 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
         error: None,
         refused: None,
         warning: None,
+        hole_past_body: None,
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
@@ -2308,6 +2321,7 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
         error: None,
         refused: None,
         warning: None,
+        hole_past_body: None,
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
@@ -2828,6 +2842,7 @@ fn build_scene(
         error: None,
         refused: None,
         warning: None,
+        hole_past_body: None,
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
@@ -3562,6 +3577,7 @@ mod tests {
             error: None,
             refused: None,
             warning: None,
+            hole_past_body: None,
             bounds: Aabb3::EMPTY,
             applied: None,
             tapered: Vec::new(),

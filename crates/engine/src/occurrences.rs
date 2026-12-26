@@ -933,7 +933,7 @@ impl Session {
     /// subassemblies have of their parts: a previewed motion's ([`Session::pending_poses`]) in
     /// place of the design's own, in the order lookups search them, whoever listed them. What
     /// [`Self::placed_document`] has, for a lookup that needs no copy of the design.
-    fn shown_poses(&self) -> std::borrow::Cow<'_, [solidcraft_doc::joints::PlacedPose]> {
+    pub(crate) fn shown_poses(&self) -> std::borrow::Cow<'_, [solidcraft_doc::joints::PlacedPose]> {
         match &self.pending_poses {
             Some(poses) => solidcraft_doc::joints::Assembly::poses_in_order(poses),
             None => std::borrow::Cow::Borrowed(self.doc.assembly.poses.as_slice()),

@@ -511,12 +511,12 @@ impl Normal {
     /// [`Normal::solve`]'s solution, and how far rounding moved it, against its greatest entry:
     /// what the solution leaves of `b` is solved for in turn, and that moves it so far (infinite
     /// where that has no solution).
-    pub fn solve_measured(self, b: Vec<f64>) -> Result<(Vec<f64>, f64)> {
+    pub fn solve_measured(self, b: &[f64]) -> Result<(Vec<f64>, f64)> {
         let matrix = self.clone();
         let factor = self.factor()?;
-        let x = factor.substitute(&b)?;
+        let x = factor.substitute(b)?;
         let moved = factor
-            .correction(&matrix, &b, &x)
+            .correction(&matrix, b, &x)
             .map_or(f64::INFINITY, |(_, moved)| moved);
         Ok((x, moved))
     }
@@ -526,13 +526,13 @@ impl Normal {
     /// rounding moved it. Up to [`ACCURATE`] the solution is [`Normal::solve`]'s, bit for bit;
     /// past it the corrections are added until one is that small. Where they don't get within
     /// [`SETTLED`], rounding decides the solution and the equations count as singular.
-    pub fn solve_refined(self, b: Vec<f64>) -> Result<Vec<f64>> {
+    pub fn solve_refined(self, b: &[f64]) -> Result<Vec<f64>> {
         let matrix = self.clone();
         let factor = self.factor()?;
-        let mut x = factor.substitute(&b)?;
+        let mut x = factor.substitute(b)?;
         let mut moved = f64::INFINITY;
         for step in 0..MAX_CORRECTIONS {
-            let (change, next) = factor.correction(&matrix, &b, &x)?;
+            let (change, next) = factor.correction(&matrix, b, &x)?;
             if step == 0 && next <= ACCURATE {
                 return Ok(x);
             }

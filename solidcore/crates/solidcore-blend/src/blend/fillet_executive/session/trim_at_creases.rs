@@ -477,6 +477,24 @@ fn coordinate_scale(p: Point3) -> f64 {
     smos_max(p.x.abs(), smos_max(p.y.abs(), p.z.abs()))
 }
 
+/// Where [`meets_across_at_rail`] reads a target face's normal (not the fork's,
+/// solidcraft#38216).
+///
+/// The rail was found on the face's surface ([`edge_on_surface`]), and the face itself may lie
+/// elsewhere on it. A disc's side is two faces where notches cut it at its seam, and the rail on one
+/// half lies on the other half's cylinder too. Read at the nearest point of that other half, a
+/// round touching the cylinder passes for one that meets it across, and is refused at the seam.
+/// Read on the whole surface at once, some rounds on a spline side with a notch are refused that
+/// the reading at the face builds. So [`FilletSession::trim_at_creases`] reads at the face first,
+/// and on the whole surface only where that trim is refused and a face was read away from the rail.
+#[derive(Default)]
+struct RailReading {
+    /// On the face's whole surface, not at the nearest point of the face.
+    whole_surface: bool,
+    /// A face was read further from the rail than the trim's tolerance.
+    away: bool,
+}
+
 /// An enclosed bound on the distance from every point of `crease` to the line through
 /// `a` and `b` (`None` when it cannot be bounded: see [`hull_points`], or `a` and `b` one
 /// point). A B-spline with positive weights lies in its control points' convex hull, and
@@ -492,6 +510,8 @@ fn coordinate_scale(p: Point3) -> f64 {
 /// edge `e` that `f` holds: at the rail's middle, the two faces' normals are further apart than
 /// the tangency tolerance `tangency_tol` (radians). A chamfer's sheet meets the faces it ends on
 /// across; a round's touches them, and a crease of such a face near the rail is no crossing.
+///
+/// `reading` says where the face's normal is read ([`RailReading`]).
 fn meets_across_at_rail(
     k: &Kernel,
     sheet: &Brep,
@@ -500,18 +520,30 @@ fn meets_across_at_rail(
     target: &Brep,
     f: FaceId,
     tangency_tol: f64,
+    on_tol: f64,
+    reading: &mut RailReading,
 ) -> Result<bool> {
     let curve = edge_curve(k, sheet, e)?;
     let p = curve.evaluate_point(k, edge::interval(sheet, e)?.evaluate(0.5))?;
     let mut normals = [Vec3::default(); 2];
-    for (normal, (b, face)) in normals.iter_mut().zip([(sheet, s), (target, f)]) {
+    for (normal, (b, face, of_target)) in normals
+        .iter_mut()
+        .zip([(sheet, s, false), (target, f, true)])
+    {
         let surface =
             face::p2::surface(b, face)?.ok_or_else(|| input_missing(OverflowInput::FaceSurface))?;
-        let domain = face::p2::uv_domain(b, face)?;
+        let domain = if of_target && reading.whole_surface {
+            surface.natural_uv_domain_with_nurb(k)?
+        } else {
+            face::p2::uv_domain(b, face)?
+        };
         let dropped =
             surface.drop_point::<NoObject>(k, p, &domain, &DropPointOptions::default())?;
         if !dropped.success {
             return Ok(false);
+        }
+        if of_target && dropped.gap > on_tol {
+            reading.away = true;
         }
         *normal = surface.evaluate_normal(k, dropped.result_uv, Side::Left, Side::Left)?;
     }
@@ -3069,8 +3101,14 @@ impl FilletSession<'_> {
 
         // the target is trimmed in place; a failed trim puts it back as it was, from a
         // snapshot that keeps its geometry's owners (#2715: a clone's surfaces have none)
-        let kept = self.objects.target.snapshot()?;
-        let trimmed = self.trim_sheet_into(
+        let mut kept = self.objects.target.snapshot()?;
+        // what a second try starts from: the sheet, and the session's notes and stores
+        let whole_sheet = sheet.snapshot()?;
+        let error = self.executive.error.clone();
+        let records = self.objects.notification_records.clone();
+        let attributes = self.objects.attributes.clone();
+        let mut reading = RailReading::default();
+        let mut trimmed = self.trim_sheet_into(
             k,
             sheet,
             &solvers,
@@ -3080,9 +3118,57 @@ impl FilletSession<'_> {
             &tangency,
             face_tangency,
             &section_ends,
+            &mut reading,
             &mut note,
             &mut site,
         );
+        // Not the fork's (solidcraft#38216): refused with a face read away from the rail, the trim
+        // is tried once more with every face read at the rail ([`RailReading`]). Refused again, the
+        // first refusal is the one given.
+        if reading.away
+            && trimmed
+                .as_ref()
+                .is_err_and(|e| !e.is_unported_or_cancelled())
+        {
+            self.objects.target.restore(kept);
+            kept = self.objects.target.snapshot()?;
+            let first_error = std::mem::replace(&mut self.executive.error, error);
+            let first_records = std::mem::replace(&mut self.objects.notification_records, records);
+            let first_attributes = std::mem::replace(&mut self.objects.attributes, attributes);
+            let mut sheet = Brep::new();
+            sheet.restore(whole_sheet);
+            let mut reading = RailReading {
+                whole_surface: true,
+                away: false,
+            };
+            let (mut second_note, mut second_site) = (None, None);
+            let second = self.trim_sheet_into(
+                k,
+                sheet,
+                &solvers,
+                &faces_of,
+                &blended_edges,
+                &approx,
+                &tangency,
+                face_tangency,
+                &section_ends,
+                &mut reading,
+                &mut second_note,
+                &mut second_site,
+            );
+            match second {
+                Err(e) if !e.is_unported_or_cancelled() => {
+                    self.executive.error = first_error;
+                    self.objects.notification_records = first_records;
+                    self.objects.attributes = first_attributes;
+                }
+                other => {
+                    trimmed = other;
+                    note = second_note;
+                    site = second_site;
+                }
+            }
+        }
         if let Some(refused) = note.take() {
             self.note_refusal(refused);
             if let Some((edge, at)) = site {
@@ -3172,6 +3258,7 @@ impl FilletSession<'_> {
         tangency: &[f64],
         face_tangency: f64,
         section_ends: &[SectionEnd],
+        reading: &mut RailReading,
         note: &mut Option<Refusal>,
         site: &mut Option<(EdgeId, Point3)>,
     ) -> Result<()> {
@@ -3383,6 +3470,8 @@ impl FilletSession<'_> {
                                 self.objects.target,
                                 f,
                                 face_tangency,
+                                on_tol,
+                                reading,
                             )?
                         {
                             held_across.remove(&f);
@@ -3400,6 +3489,8 @@ impl FilletSession<'_> {
                             self.objects.target,
                             f,
                             face_tangency,
+                            on_tol,
+                            reading,
                         )? {
                             held_across.insert(f);
                         }

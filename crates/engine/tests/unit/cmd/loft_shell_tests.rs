@@ -201,6 +201,67 @@ fn a_block_lofted_to_a_cylinder_as_wide_as_itself_shells_thin() {
     assert!((got - want).abs() < 0.01, "{got} mm³, not {want}");
 }
 
+/// #40041: a closed shell of a block lofted to a rod builds at 0.434 and 0.7 mm as at the walls
+/// beside them, as in 0.70.0 to 0.72.0. An end of a crossing curve turned in a way no release has
+/// left a gap in one face's outline, and both walls were refused.
+///
+/// The volumes are those of the cubics through the shells at 0.42, 0.432, 0.436 and 0.44 mm
+/// (2745.0559263, 2821.0562599, 2846.3599086, 2871.6486631) and at 0.65, 0.68, 0.72 and 0.75 mm
+/// (4178.4630665, 4361.8238276, 4605.0166645, 4786.4466557); 0.72.0 gives 2833.7099465 and
+/// 4483.6041336.
+#[test]
+fn a_block_lofted_to_a_rod_shells_at_the_walls_the_releases_build() {
+    for (wall, want) in [(0.434, 2833.709946), (0.7, 4483.604129)] {
+        let got = closed_shell_of_a_block_lofted_to_a_rod([12.58, 59.79, 16.153], 7.194, [19.001, 27.944], wall);
+        assert!((got - want).abs() < 1e-4, "wall {wall}: {got} mm³, not {want}");
+    }
+}
+
+/// #40041: a shell that builds only with the newer way to turn such ends and the rules for a
+/// touching wall, which are tried for what the newer way is refused for and not for what the older
+/// one is. 0.72.0 refuses it at this wall and at 2.3 and 2.45 mm.
+///
+/// The volume is that of the parabola through nothing at no wall and the shells at 2.3 and 2.45 mm
+/// (17118.1767816 and 18079.460214), 18734.80 mm³. The part left out, the walls' third order, is
+/// under 1 mm³ here; a wall 0.001 mm too thick all over would be 6 mm³.
+#[test]
+fn a_block_lofted_to_a_rod_shells_where_only_the_newer_turns_close_it() {
+    let got = closed_shell_of_a_block_lofted_to_a_rod([5.26, 46.892, 28.387], 16.443, [24.65, 15.773], 2.554);
+    assert!((got - 18734.8).abs() < 1.0, "{got} mm³");
+}
+
+/// The volume of the closed shell, its wall `wall`, of a block (length along X, width, height)
+/// lofted from its face at X = 0 to a circle about the block's corner, `lengths[0]` away, and
+/// carried on from there as a rod `lengths[1]` long.
+fn closed_shell_of_a_block_lofted_to_a_rod(block: [f64; 3], radius: f64, lengths: [f64; 2], wall: f64) -> f64 {
+    let ([length, width, height], [loft, rod]) = (block, lengths);
+    let mut s = crate::session();
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [-length, 0, 0], "length": length, "width": width, "height": height, "operation": "new", "body_name": "S"}),
+    );
+    for (x, name) in [(0.0, "R"), (loft, "Q")] {
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [x, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": name}));
+        if name == "R" {
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [width, height]}));
+        } else {
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": radius}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "R"}, {"sketch": "Q"}], "operation": "join", "targets": ["S"]}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [loft, 0, 0], "axis": [1, 0, 0], "radius": radius, "height": rod, "operation": "join", "targets": ["S"]}),
+    );
+    run(&mut s, "solid.shell", json!({"thickness": wall, "faces": [], "body": "S"}));
+    let said = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(said["bodies"][0]["closed"], Value::Bool(true), "{said}");
+    said["bodies"][0]["volume_mm3"].as_f64().unwrap()
+}
+
 /// Two insides that nearly touch cross along two curves with the same ends, one of which is the
 /// wall's edge. Along the other, this 0.3 mm wall is up to 0.363 mm thick and the solid 0.408 mm³
 /// too large, with nothing else to show it: such a wall is refused or right, never that. The

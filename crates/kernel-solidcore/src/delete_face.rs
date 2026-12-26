@@ -1129,6 +1129,17 @@ fn heal_selection_with(body: &Body, faces: &[usize], cone: bool) -> Result<Body>
     }
 }
 
+/// [`heal_selection`] without the last try, the ring of rounds: for a selection that has other
+/// ways to go before it ([`later_round`]).
+fn heal_selection_without_ring(body: &Body, faces: &[usize]) -> Result<Body> {
+    heal_selection_joining(body, faces, true, &crate::body::planar_regularize::merge_edges)
+}
+
+/// [`heal_ring_of_rounds`], where any refusal or failure but a stop means `None`.
+fn ring_of_rounds_off(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
+    guard("delete face", || heal_ring_of_rounds(body, faces)).or_else(|e| if stopped() { Err(e) } else { Ok(None) })
+}
+
 /// The rounds all the way round a pocket's floor or a wall's foot, one of whose neighbours is
 /// curved (#38594). They meet in mitres at the walls' corners, so they are no tangent chain, and
 /// the planes alone do not close the gap: walls and floor extend, each on its own surface, until

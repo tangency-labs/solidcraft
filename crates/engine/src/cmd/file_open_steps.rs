@@ -252,8 +252,8 @@ impl OpenSteps {
         // design was evaluated here, and is compared with it as an open that rebuilt first is.
         // Never one saved while its checks ran ([`solidcraft_doc::SavedModel::is_unchecked`]).
         let compare = self.stale.as_ref().or(self.taken.as_ref().filter(|m| evaluated && !m.is_unchecked()));
-        let reply = opened_design(s, opened, &self.path, self.read_only, self.disk, self.checked, self.linked, compare)?;
-        if let Some(keep) = keep {
+        let (reply, as_saved) = opened_design(s, opened, &self.path, self.read_only, self.disk, self.checked, self.linked, compare)?;
+        if let Some(keep) = keep.filter(|_| as_saved) {
             keep.write(s);
         }
         if rebuild {

@@ -816,9 +816,12 @@ mod convert {
         imported.history.unwrap_or_else(|| Err(format!("{} files carry no feature history to rebuild", imported.format.info().name.to_lowercase())))
     }
 
-    /// The design history of a FreeCAD file (`name`), rebuilt.
+    /// The design history of a FreeCAD file (`name`), rebuilt, with the note about its drawings.
     pub(super) fn design(name: &str, bytes: &[u8]) -> Result<super::NativeDesign, String> {
-        super::design::rebuild(&history(name, bytes)?, name)
+        let history = history(name, bytes)?;
+        let mut design = super::design::rebuild(&history, name)?;
+        design.warnings.extend(history.drawings_note);
+        Ok(design)
     }
 
     /// The sketches of a FreeCAD file (`name`) alone.

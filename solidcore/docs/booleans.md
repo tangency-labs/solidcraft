@@ -120,20 +120,11 @@ stepping off near-tangent ones). When the region found is shared by every mated 
 the wrong void/solid side of the operation, `recheck_wrong_void_region` (`merge/p1.rs`) checks
 clear-angle mated edges and, if all mated edges are near-tangent, an unmated edge midpoint or an
 internal point of the face before switching to a shared region on the kept side — leaving genuine
-void-space partition faces in void. That check is skipped while an intersection loop is open,
-unless the classification settled and no common edge that reads clearly speaks against a face's
-class: a box side a hair inside a bore's wall touches it in a line that ends inside the side, which
-counts as an open loop but parts nothing (#37598). A union and an intersection leave that failure to
+void-space partition faces in void. A union and an intersection leave that failure to
 the radial-sector recovery in `solidcore-ops`; there, `boolean` and each pair of `union_all` not
 proved apart unite with that lookup from the start (`boolean_union_constrained`). The lookup only
 prefers such a region: with none, the face keeps the region read at one edge. The one-by-one
 retry of `union_copies` still starts with the plain union.
-
-A copied face that uses an edge twice (such a line drawn inside it) puts its second use in the part
-of the sector the first use left free (`slit_sector`, `topology/brep/p6.rs`). Where a face of A
-leaves the edge within 10° of the first use, rounding can make the narrow part between them read as
-a whole turn; the second use then goes in the other part, or the solid leaks out through the slit
-(#37598).
 
 Between steps 2 and 3, `mark_common` (`merge/p4.rs`) closes intersection loops that end at a common
 vertex used by one common edge (`close_intersection_loop`) and, with more than one such vertex,

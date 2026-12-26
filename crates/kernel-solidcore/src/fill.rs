@@ -33,7 +33,7 @@ use crate::history::{Change, EdgeOrigin, EdgeProv, FaceProv, History};
 use crate::sew::{PartEdge, PartFace, PartUse, Parts, assemble};
 use crate::surfaces::nearest_record_edge;
 use crate::{KernelError, Result};
-use solidcore_nurbs::loop_dome::{dome_loop, dome_on_fill};
+use solidcore_nurbs::loop_dome::dome_loop;
 pub use solidcraft_kernel_api::op_values::{PatchReport, PatchSpec};
 
 mod rechart;
@@ -271,6 +271,10 @@ fn general_fill(
         beside.push(if order == Continuity::G0 { None } else { Some(Beside::new(record, p.edge, p.forward, order, size)?) });
     }
     let mut across = |k: usize, ts: &[f64]| -> std::result::Result<Vec<Option<Across>>, String> {
+        // The fill asks this again for every finer space it tries, so a cancelled one stops there.
+        if crate::watch::stopped() {
+            return Err("cancelled".into());
+        }
         match beside.get(k) {
             None => Err("no such edge".into()),
             Some(None) => Ok(vec![None; ts.len()]),
@@ -279,7 +283,8 @@ fn general_fill(
     };
     let spec =
         IsoSpec { tol: face_tolerance(body), angle_tol: PATCH_ANGLE_TOL_DEG.to_radians(), crown, corner_turn: CORNER_TURN_DEG.to_radians(), points };
-    let fill = solidcraft_geom::fill_iso::iso_fill(&edges, &mut across, &spec).map_err(spline_error)?;
+    let fill = solidcraft_geom::fill_iso::iso_fill(&edges, &mut across, &spec)
+        .map_err(|e| if crate::watch::stopped() { crate::watch::cancelled_error("patch") } else { spline_error(e) })?;
     let made = quilt_body(body, record, &pieces, &fill, face_tolerance(body))?;
     refuse_flat_corners(&made)?;
     let a = fill.achieved;
@@ -636,8 +641,8 @@ fn normal_curvature(s: &ExactSurface, uv: [f64; 2], n: Vec3, w: Vec3) -> Result<
 }
 
 /// [`crate::patch_edges`] with a crown on the fitted face: positive makes the patch's middle
-/// fuller, negative flatter, by `crown` times the loop's size (its projected box's diagonal), in
-/// one smooth rise of the loop's own shape ([`dome_on_fill`]) that vanishes along the loop, so the face still meets the body's own edges. `crown` 0 is
+/// fuller, negative flatter, by `crown` times the loop's size (its projected box's diagonal), the
+/// bump vanishing along the loop, so the face still meets the body's own edges. `crown` 0 is
 /// exactly [`crate::patch_edges`], and a loop that is certainly planar makes the same exact planar
 /// face whatever the crown. Its history is over `[body]`: the face is new, its edges the body's
 /// own.
@@ -675,7 +680,7 @@ pub(crate) fn patch_loop(body: &Body, at: &[Vec3], crown: f64) -> Result<Body> {
 /// out of -0.9…3, a sheet of more than one face or with a hole. Its history is over `[sheet]`:
 /// the face is new, its edges the sheet's own.
 ///
-/// A loop no dome is found for takes the bump of the fitted face instead.
+/// A loop no dome is found for takes the bump Patch's crown gives it.
 pub fn crown_loop_sheet(sheet: &Body, crown: f64, orders: &[Continuity]) -> Result<Body> {
     sheet.require_brep("crown")?;
     // A range test also throws out NaN.
@@ -716,8 +721,8 @@ struct SheetLoop {
 
 /// The patch on the closed loop `chain` of `record`'s edges (of `body`). A patch's own loop
 /// (`sheet` none) is the loop's plane when it is certainly planar (within
-/// [`planarity_tolerance`]), otherwise the height field over the loop's plane, raised by the
-/// dome over its outline ([`dome_on_fill`], [`patch_loop`]). The outer loop of a sheet's one face (`sheet`) is always a height
+/// [`planarity_tolerance`]), otherwise the height field over the loop's plane crowned by `crown`
+/// ([`patch_loop`]). The outer loop of a sheet's one face (`sheet`) is always a height
 /// field, the dome over the loop ([`dome_loop`]), facing the way the sheet's face did and keeping
 /// its edges' tolerances ([`crown_loop_sheet`]).
 fn fill_chain(body: &Body, record: &b::Brep, chain: &[(usize, bool)], crown: f64, sheet: Option<SheetLoop>) -> Result<Body> {
@@ -732,12 +737,6 @@ fn fill_chain(body: &Body, record: &b::Brep, chain: &[(usize, bool)], crown: f64
             let tol = face_tolerance(body);
             let mut point = |k: usize, t: f64| sides.get_mut(k).and_then(|s| s.point(t));
             let mut dome = sheet.and_then(|s| dome_loop(chain.len(), &mut point, tol, crown, s.contact).ok());
-            // A patch's crown is the dome over its loop's outline, added to the plain fill (#37458).
-            // A loop no dome is found for takes the fill's own bump.
-            if sheet.is_none() && crown != 0.0 {
-                let plain = solidcraft_geom::fill::fill_loop(chain.len(), &mut point, tol, 0.0).ok();
-                dome = plain.and_then(|fill| dome_on_fill(&fill, chain.len(), &mut point, tol, crown, 1).ok());
-            }
             let mut fill = match dome {
                 Some(_) => None,
                 None => Some(solidcraft_geom::fill::fill_loop(chain.len(), &mut point, tol, crown)),
@@ -1915,6 +1914,37 @@ mod tests {
         }
     }
 
+    /// A cancelled patch stops at the next space it tries and says so, not that the loop can't be
+    /// filled.
+    #[test]
+    fn a_cancelled_patch_stops_and_says_so() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct CancelAt {
+            polls: AtomicUsize,
+            limit: usize,
+        }
+        impl crate::watch::Watch for CancelAt {
+            fn cancelled(&self) -> bool {
+                self.polls.fetch_add(1, Ordering::Relaxed) >= self.limit
+            }
+            fn progress(&self, _: &'static str, _: usize, _: usize) {}
+        }
+        let (_, open, rim) = cup(&regular(5, 0.3), Vec2::ZERO);
+        let polled = |limit: usize| {
+            let watch = Arc::new(CancelAt { polls: AtomicUsize::new(0), limit });
+            let made = crate::watch::watching(watch.clone(), || patch_edges(&open, &rim));
+            (made, watch.polls.load(Ordering::Relaxed))
+        };
+        let (made, total) = polled(usize::MAX);
+        made.unwrap();
+        assert!(total >= 5, "asked {total} times, less than once for each edge");
+        for limit in [0, total / 2, total - 1] {
+            let e = polled(limit).0.unwrap_err().to_string();
+            assert!(e.contains("cancelled"), "cancelled at {limit} of {total}: {e}");
+        }
+    }
+
     /// The face beside an edge projects every station from one kept search grid: the conditions
     /// it reads are those of a grid built afresh for each station, bit for bit (the grid is the
     /// surface's alone). The faces are splines (two cups' rims patched, each lid kept as a sheet
@@ -1999,8 +2029,7 @@ mod tests {
             let off = edges_off_surface(&full);
             assert!(off <= super::face_tolerance(&open), "an edge is {off} off the crowned face");
             mesh_is_clean(&full);
-            // The dome rises most over the pentagon's centre, by its fivefold symmetry, and by
-            // crown × the diagonal of the fill's box there.
+            // The middle of the fill's box moved by crown × its diagonal (the bump is 1 there).
             let (ra, rb) = (record(&plain), record(&full));
             let (a, b) = (ExactSurface::new(ra.faces[0].parameters()).unwrap(), ExactSurface::new(rb.faces[0].parameters()).unwrap());
             // The height field's box is its surface's whole domain (the loop's box and 1% more
@@ -2011,43 +2040,12 @@ mod tests {
             };
             let ends = |k: &[f64]| [k[0], k[k.len() - 1]];
             let ([bu0, bu1], [bv0, bv1]) = (ends(u_knots), ends(v_knots));
+            let (uc, vc) = ((bu0 + bu1) / 2.0, (bv0 + bv1) / 2.0);
             let size = (bu1 - bu0).det_hypot(bv1 - bv0);
-            // Both faces are height fields over the loop's plane, each with its own axes in it:
-            // `S = o + u·x + v·y + h·n`, so a second difference of points is along n, and a first
-            // one less its share of n along x or y.
-            let (nu, nv) = {
-                let (b::Surface::Spline { u_knots, v_knots, .. } | b::Surface::RationalSpline { u_knots, v_knots, .. }) = rb.faces[0].parameters()
-                else {
-                    panic!("a height field is a spline")
-                };
-                (ends(u_knots), ends(v_knots))
-            };
-            let mid = [(nu[0] + nu[1]) / 2.0, (nv[0] + nv[1]) / 2.0];
-            let d = 0.1 * size;
-            let near = |du: f64, dv: f64| b.point([mid[0] + du, mid[1] + dv]).unwrap();
-            let n = (near(d, 0.0) + near(-d, 0.0) - near(0.0, 0.0) * 2.0).normalized().unwrap();
-            let axis = |step: Vec3| (step - n * step.dot(n)) * (0.5 / d);
-            let (x, y) = (axis(near(d, 0.0) - near(-d, 0.0)), axis(near(0.0, d) - near(0.0, -d)));
-            let rise = |u: f64, v: f64| {
-                let p = a.point([u, v]).unwrap();
-                let from = p - near(0.0, 0.0);
-                (b.point([mid[0] + from.dot(x), mid[1] + from.dot(y)]).unwrap() - p).dot(n).abs()
-            };
-            let (mut at, mut reach) = ([(bu0 + bu1) / 2.0, (bv0 + bv1) / 2.0], 0.4 * size);
-            let mut bump = rise(at[0], at[1]);
-            while reach > 1e-6 * size {
-                let near = [[reach, 0.0], [-reach, 0.0], [0.0, reach], [0.0, -reach]]
-                    .map(|d| [(at[0] + d[0]).clamp(bu0, bu1), (at[1] + d[1]).clamp(bv0, bv1)]);
-                match near.into_iter().map(|q| (rise(q[0], q[1]), q)).max_by(|x, y| x.0.total_cmp(&y.0)) {
-                    Some((higher, q)) if higher > bump => (bump, at) = (higher, q),
-                    _ => reach *= 0.5,
-                }
-            }
-            let top = a.point(at).unwrap();
-            assert!(top.x.det_hypot(top.y) < 1e-2 * size, "the crown's top is at {top}, not over the centre");
+            let bump = a.point([uc, vc]).unwrap().dist(b.point([uc, vc]).unwrap());
             let want = (crown * size).abs();
-            eprintln!("crown {crown}: the top moved {bump:.6}, wanted {want:.6}");
-            assert!((bump - want).abs() < 1e-6 * size, "top {bump} against {want}");
+            eprintln!("crown {crown}: the middle moved {bump:.6}, wanted {want:.6}");
+            assert!((bump - want).abs() < 1e-6 * size, "middle {bump} against {want}");
         }
         // A planar loop: the exact plane, crowned or not (the crown has no middle to fill).
         let boxed = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();

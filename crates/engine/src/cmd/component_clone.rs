@@ -1981,7 +1981,7 @@ fn build_to(
                 }
             }
         }
-        for id in feature.kind.feature_body_ids() {
+        for id in feature.feature_body_ids() {
             if !features.contains_key(&id.0) {
                 notices.push(format!("{} retains external feature reference {id}", feature.name));
             }

@@ -642,10 +642,12 @@ pub(super) fn text_link<'a>(sk: &'a Sketch, entity: &str) -> Option<&'a str> {
 
 pub(super) enum TextTarget {
     InPlace,
-    /// A new text, with its new path ID when its path is also copied.
+    /// A new text, with its new path ID when its path is also copied, and its new group's frame
+    /// (`(origin, angle)`) when copied as part of a whole group.
     Copy {
         path: Option<String>,
         grouped: bool,
+        frame: Option<(Vec2, f64)>,
     },
 }
 
@@ -675,14 +677,27 @@ pub(super) fn transform_text(
         return Err(bad(cmd, "the selected source is not text"));
     };
     let copy = matches!(target, TextTarget::Copy { .. });
-    if let TextTarget::Copy { path: Some(path), grouped } = target {
-        if grouped && sk.text_path_swaps_ends(&path, rotation) {
-            style.reverse = !style.reverse;
+    let frame = match target {
+        TextTarget::Copy { path: Some(path), grouped, frame } => {
+            if grouped && sk.text_path_swaps_ends(&path, rotation) {
+                style.reverse = !style.reverse;
+            }
+            style.path = Some(path);
+            frame
         }
-        style.path = Some(path);
-    } else if style.path.is_some() {
-        return Err(bad(cmd, "a text on a path follows its curve: move the curve, or take the text off it"));
-    }
+        TextTarget::Copy { path: None, frame, .. } => {
+            if style.path.is_some() {
+                return Err(bad(cmd, "a text on a path follows its curve: move the curve, or take the text off it"));
+            }
+            frame
+        }
+        TextTarget::InPlace => {
+            if style.path.is_some() {
+                return Err(bad(cmd, "a text on a path follows its curve: move the curve, or take the text off it"));
+            }
+            None
+        }
+    };
     let moved = place(at);
     // What the move changes is a number now, not the expression it was; the rest stays.
     if (moved.x - at.x).abs() > 1e-12 {
@@ -704,7 +719,7 @@ pub(super) fn transform_text(
     }
     let (at, height, angle) = (moved, height * factor, angle + rotation);
     let source = LinkSource::Text { text, at, height, angle, font, color, style, exprs };
-    let geom = sk.text_source_geometry(&source)?;
+    let geom = sk.text_source_geometry_in_frame(&source, frame)?;
     let link = if copy {
         sk.add_link(LinkKind::Text, source, &geom)?
     } else {
@@ -810,7 +825,7 @@ fn apply_text_edit(sk: &mut Sketch, doc: &solidcraft_doc::Document, design: Opti
             format!("`{path_id}` is outside group {}, which is open for editing its contents: close the group first", open.label()),
         ));
     }
-    let (geom, missing) = sk.text_source_geometry_with_missing(&src).map_err(|e| bad(cmd, e.to_string()))?;
+    let (geom, missing) = sk.text_source_geometry_with_missing_for(&l, &src).map_err(|e| bad(cmd, e.to_string()))?;
     if geom.is_empty() {
         return Err(bad(cmd, "the text makes no outline"));
     }

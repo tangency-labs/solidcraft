@@ -299,7 +299,10 @@ pub fn capture_patch_loops(ss: &SolvedSketch, indices: &[usize]) -> Vec<Loop3d> 
 /// them and more (a corner was rounded), or only curves among them (the rounding was taken out),
 /// unless such a loop was there beside it from the start (`Loop3d::exact`). Failing that too, the
 /// only one [`drawn_again`] with new sides. Anything less could be a neighbour that shares a side,
-/// so it is never taken.
+/// so it is never taken. Where most or all sides are new, the one loop that fits may still be
+/// another one drawn since: it is taken, as 0.72.0 rebuilt most of these by the index, and
+/// [`patch_loop_mostly_new`] tells, so that the patch says so. It is not taken where it is already
+/// another loop of the same patch.
 pub fn patch_loops(ss: &SolvedSketch, indices: &[usize], saved: &[Loop3d]) -> Vec<Option<usize>> {
     let now = loop_boundaries(ss);
     let only = |test: &dyn Fn(&BTreeSet<&str>) -> bool| {
@@ -326,11 +329,16 @@ pub fn patch_loops(ss: &SolvedSketch, indices: &[usize], saved: &[Loop3d]) -> Ve
             _ => None,
         }
     };
-    let at = |(k, &i): (usize, &usize)| match saved.get(k).filter(|l| l.names(ss.feature, i)) {
+    let named = |k: usize, i: usize| saved.get(k).filter(|l| l.names(ss.feature, i));
+    let at = |(k, &i): (usize, &usize)| match named(k, i) {
         Some(named) => find(named),
         None => (i < now.len()).then_some(i),
     };
-    indices.iter().enumerate().map(at).collect()
+    let found: Vec<Option<usize>> = indices.iter().enumerate().map(at).collect();
+    // One loop drawn since is not two of the patch's.
+    let twice = |k: usize, at: usize| found.iter().enumerate().any(|(other, f)| other != k && *f == Some(at));
+    let unsure = |k: usize, at: usize| indices.get(k).and_then(|&i| named(k, i)).is_some_and(|l| patch_loop_mostly_new(ss, l, at));
+    found.iter().enumerate().map(|(k, f)| f.filter(|&at| !(twice(k, at) && unsure(k, at)))).collect()
 }
 
 /// Those of `curves` the sketch still has, other than as construction.
@@ -341,12 +349,19 @@ fn curves_left<'a>(ss: &SolvedSketch, curves: &BTreeSet<&'a str>) -> BTreeSet<&'
 }
 
 /// Whether `now` is the loop saved as `want` with some of its sides deleted and drawn again: it has
-/// every saved curve the sketch still has (`left`), at least half of all of them (`curves`), and its
-/// other sides were all drawn since. A neighbour from before has a side from before; one drawn since
-/// lacks the saved curves it does not share.
+/// every saved curve (`curves`) the sketch still has (`left`), and its other sides were all drawn
+/// since. A neighbour from before has a side from before; one drawn since lacks the saved curves it
+/// does not share.
 fn drawn_again(want: &Loop3d, curves: &BTreeSet<&str>, left: &BTreeSet<&str>, now: &BTreeSet<&str>) -> bool {
     let mut others = now.difference(curves).peekable();
-    2 * left.len() >= curves.len() && left.is_subset(now) && others.peek().is_some() && others.all(|id| want.is_newer(id))
+    left.is_subset(now) && others.peek().is_some() && others.all(|id| want.is_newer(id))
+}
+
+/// Whether loop `found` of the sketch, which [`patch_loops`] took for the one saved, has new sides and
+/// fewer than half of the saved ones are left: then it may be another loop.
+pub fn patch_loop_mostly_new(ss: &SolvedSketch, saved: &Loop3d, found: usize) -> bool {
+    let curves: BTreeSet<&str> = saved.curves.iter().map(String::as_str).collect();
+    2 * curves_left(ss, &curves).len() < curves.len() && loop_boundaries(ss).get(found).is_some_and(|l| !l.is_subset(&curves))
 }
 
 /// What a feature's profile selection falls back to when evaluated: one note per curve loop that
@@ -859,13 +874,26 @@ fn selection_indices_in(
                         gone.get_or_insert_with(|| crate::curve_pick_error(solidcraft_sketch::CurvePick::Missing, curves, &ss.name));
                         continue;
                     }
+                    // A saved walk can name both pieces at a touch even when its set of
+                    // curves names just one (#40159). Check it before discarding repeats.
+                    let repeated = curves.iter().collect::<BTreeSet<_>>().len() != curves.len();
+                    if repeated
+                        && notes.is_some()
+                        && let Some(pieces) = solidcraft_sketch::split_profile_by_curves(&ss.profiles, curves)
+                        && is_analytic_loop(&ss.sketch, curves)
+                    {
+                        for index in pieces {
+                            if !indices.contains(&index) {
+                                indices.push(index);
+                            }
+                        }
+                        continue;
+                    }
                     // Repeated saved IDs of free curves identify exact graph spans. Their
                     // multiplicity must not silently turn into a whole-source certificate on
                     // resize. Lines, arcs and circles are exempt: how many pieces such a curve is
                     // cut into changes with every line drawn across it (#9368).
-                    if curves.iter().collect::<BTreeSet<_>>().len() != curves.len()
-                        && !is_analytic_loop(&ss.sketch, curves)
-                        && !ss.profiles.iter().any(|profile| same_ids(curves, &profile.outer_curves))
+                    if repeated && !is_analytic_loop(&ss.sketch, curves) && !ss.profiles.iter().any(|profile| same_ids(curves, &profile.outer_curves))
                     {
                         // A spline cut into more or fewer pieces along the region: the same region.
                         // Only while a feature is evaluated: a command's pick stays exact.
@@ -2125,15 +2153,40 @@ mod tests {
         assert_eq!(found(&["ghef", "ijkl"], 1, &own), Some(0), "listed elsewhere, from another curve on");
         assert_eq!(found(&["abcd", "efghr"], 1, &own), Some(1), "a corner rounded");
         assert_eq!(found(&["abcd", "efgh"], 1, &saved(&["abcd", "efghr"], 1)), Some(1), "the rounding taken out");
-        assert_eq!(found(&["abcd", "ijkl"], 1, &own), None, "its curves are gone");
+        assert_eq!(found(&["abcd"], 1, &own), None, "its curves are gone");
+        assert_eq!(found(&["abcd", "ijkl"], 1, &own), Some(1), "all four sides drawn again");
+        assert_eq!(found(&["abcd", "hijk"], 1, &own), Some(1), "three sides drawn again");
+        assert_eq!(found(&["abcd", "ijkl", "mnop"], 1, &own), None, "two loops drawn since");
+        assert_eq!(found(&["abcd", "hijk", "hlmn"], 1, &own), None, "two drawn since on the side left");
+        assert_eq!(found(&["abcd", "aijk"], 1, &own), None, "a cell drawn since on another loop's side");
         let in_a_grid = saved(&["abcd", "efgh", "fghi"], 1);
         assert_eq!(found(&["abcd", "fghi"], 1, &in_a_grid), None, "the next cell of a grid shares three sides");
         assert_eq!(found(&["fghi", "fghj"], 1, &in_a_grid), Some(1), "a side drawn again");
         assert_eq!(found(&["ghjk"], 1, &in_a_grid), Some(0), "two sides drawn again");
-        assert_eq!(found(&["hjkl"], 1, &in_a_grid), None, "a cell drawn since that shares its last side");
+        // This may be another cell, drawn since on the last side left. It is what the loop with
+        // three sides drawn again looks like, so it is taken and `patch_loop_mostly_new` tells.
+        assert_eq!(found(&["hjkl"], 1, &in_a_grid), Some(0), "the only cell on its last side, drawn since");
+        assert!(patch_loop_mostly_new(&with_3d_loops(&["hjkl"]), &in_a_grid[0], 0));
         assert_eq!(found(&["ghjk", "fklm"], 1, &in_a_grid), None, "a cell drawn since while a side is left elsewhere");
         assert_eq!(found(&["efhx", "fghx"], 1, &own), None, "cut in two");
         assert_eq!(found(&["efghr", "efghs"], 1, &own), None, "two could be it");
+        // A patch of two loops: one loop drawn since is not both of them.
+        let both = capture_patch_loops(&with_3d_loops(&["abcd", "efgh"]), &[0, 1]);
+        let two = |loops: &[&str]| patch_loops(&with_3d_loops(loops), &[0, 1], &both);
+        assert_eq!(two(&["efgh", "ijkl"]), [Some(1), Some(0)], "the first drawn again");
+        assert_eq!(two(&["ijkl"]), [None, None], "both gone, one drawn");
+        assert_eq!(two(&["dijk", "hlmn"]), [Some(0), Some(1)], "three sides of each drawn again");
+        // The sketch's only loop: any number of sides drawn again.
+        let alone = saved(&["abcd"], 0);
+        assert_eq!(found(&["defg"], 0, &alone), Some(0), "three sides drawn again");
+        assert_eq!(found(&["efgh"], 0, &alone), Some(0), "all four drawn again");
+        assert_eq!(found(&["defg", "hijk"], 0, &alone), Some(0), "three sides drawn again beside a new loop");
+        assert_eq!(found(&["efgh", "ijkl"], 0, &alone), None, "two new loops");
+        assert_eq!(found(&["efgh"], 0, &saved(&["abcd", "efgh"], 0)), None, "the loop left was there beside it");
+        assert_eq!(found(&["a"], 0, &saved(&["ab", "ab"], 0)), None, "part of it");
+        for (now, mostly_new) in [("efgh", true), ("defg", true), ("cdef", false), ("abcde", false), ("a", false)] {
+            assert_eq!(patch_loop_mostly_new(&with_3d_loops(&[now]), &alone[0], 0), mostly_new, "{now}");
+        }
         // A curve that crosses itself bounds loops only their order tells apart.
         let second = saved(&["abcd", "w", "w"], 2);
         assert_eq!(found(&["w", "w"], 2, &second), Some(1));
