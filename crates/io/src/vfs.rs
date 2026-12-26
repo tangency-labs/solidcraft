@@ -218,9 +218,16 @@ mod imp {
     thread_local! {
         static FILES: RefCell<BTreeMap<String, Rc<Vec<u8>>>> = const { RefCell::new(BTreeMap::new()) };
         static WRITES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        static WRITE_REFUSAL: std::cell::Cell<fn(&str) -> Option<String>> = const { std::cell::Cell::new(|_| None) };
         /// How often a file was put in or removed, and at which of these each file was put in.
         static CHANGES: Cell<u64> = const { Cell::new(0) };
         static ARRIVED: RefCell<BTreeMap<String, u64>> = const { RefCell::new(BTreeMap::new()) };
+    }
+
+    /// Let the host refuse a [`write`] to the files it keeps for itself: `refusal` says why the
+    /// path may not be written, if so. The host's own [`insert`]s are not asked about.
+    pub fn set_write_refusal(refusal: fn(&str) -> Option<String>) {
+        WRITE_REFUSAL.with(|r| r.set(refusal));
     }
 
     /// Goes up whenever a file is put in, replaced or removed.
@@ -259,6 +266,9 @@ mod imp {
         Ok(bytes.as_ref().clone())
     }
     pub fn write(path: &str, bytes: &[u8]) -> Result<()> {
+        if let Some(why) = WRITE_REFUSAL.with(std::cell::Cell::get)(path) {
+            return Err(Error::new(ErrorKind::PermissionDenied, why));
+        }
         insert(path, bytes.to_vec());
         WRITES.with(|w| {
             let mut w = w.borrow_mut();

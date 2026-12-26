@@ -2500,6 +2500,7 @@ mod rings_ends_apart_saved;
 mod arc_and_rim_chamfer_saved;
 mod ball_corner_delete_saved;
 mod ball_post_rim_round_saved;
+mod ball_seam_on_loose_edge;
 mod balls_off_their_seam_saved;
 mod barrel_join;
 mod bent_rod_saved;
@@ -2518,6 +2519,7 @@ mod chamfer_slanted_rim_width_saved;
 mod chamfer_two_distance_saved;
 mod chord_g2_band_features;
 mod coil_touches_rod_saved;
+mod combine_pattern_saved;
 mod component_frames;
 mod cone_past_apex_import_saved;
 mod convert_mesh_crossing_cavity_saved;
@@ -2635,6 +2637,7 @@ mod shell_blind_beside_through_hole_saved;
 mod shell_both_hollow_touching_saved;
 mod shell_corner_slid_saved;
 mod shell_hollow_touching_pocket_saved;
+mod shell_lost_far_corners_saved;
 mod shell_lost_pocket_saved;
 mod shell_lost_top_saved;
 mod shell_post_with_a_side_boss;
@@ -10491,6 +10494,92 @@ fn a_chamfer_wider_than_its_step_keeps_the_foot_only_when_asked() {
         let e = s.execute("solid.chamfer", &json!({"edges": [[0, 0, 5]], "distance": 1, "overflow": "keep"})).expect_err("built").to_string();
         assert!(e.contains("unknown overflow `keep`"), "{e}");
     }
+}
+
+/// #36645: a chamfer asked to keep edges that cuts past one all the same is built as `roll_past`
+/// builds it, and says so. Each chamfer cuts past:
+/// - a rail 8 wide and 1 high, 60 long, on a 60 x 60 x 19 block (68880 in all), chamfered 9, both
+///   faces narrower: the whole rail (8 x 1) and, the plane passing 8 under the floor's level at
+///   the rail's side, a triangle 8 x 8 / 2 of the floor, 40 x 60 = 2400 taken;
+/// - a plate 25 x 20 x 4 chamfered 5, the side face ending on the plate's bottom: the triangle
+///   5 x 5 / 2 less the 1 x 1 / 2 under the bottom, 12 x 20 = 240 of 2000;
+/// - a rail 4 wide and 30 high, 20 long, chamfered 5: 12 x 20 = 240 of 2400;
+/// - two such plates in one chamfer (blended apart): 240 each, and said once;
+/// - a step 25 wide and 1.082 high on a 50 x 30 x 10 block, with a pin of radius 0.806 and height
+///   4 on it at x = 22.584, chamfered 1.837: the chamfer starts at x = 23.163, under the pin. The
+///   whole triangle 1.837^2 / 2 x 30 comes off below the step's top, and the pin stays.
+///
+/// A chamfer that fits its faces says nothing, also one exactly as wide as a face: the plate
+/// chamfered 4 (4 x 4 / 2 x 20 = 160) and the rail's edge chamfered 1 (1 x 1 / 2 x 60 = 30).
+#[test]
+fn a_chamfer_that_cuts_past_an_edge_it_was_to_keep_says_so() {
+    let past = "Couldn't keep the edge here, so the chamfer cuts past it.";
+    let bx = |corner: [f64; 3], size: [f64; 3], op: &str| {
+        ("solid.box", json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "operation": op}))
+    };
+    let rail = vec![bx([0.0; 3], [60.0, 60.0, 19.0], "new"), bx([0.0, 20.0, 19.0], [60.0, 8.0, 1.0], "join")];
+    let plate = vec![bx([0.0; 3], [25.0, 20.0, 4.0], "new")];
+    let plates = vec![bx([0.0; 3], [25.0, 20.0, 4.0], "new"), bx([40.0, 0.0, 0.0], [25.0, 20.0, 4.0], "new")];
+    let tall = vec![bx([0.0; 3], [20.0, 4.0, 30.0], "new")];
+    let pinned = vec![
+        bx([0.0; 3], [50.0, 30.0, 10.0], "new"),
+        bx([0.0, 0.0, 10.0], [25.0, 30.0, 1.082], "join"),
+        ("solid.cylinder", json!({"radius": 0.806, "height": 4, "base": [22.584, 15, 11.082], "operation": "join"})),
+    ];
+    let pin_left = 15_811.5 + PI * 0.806 * 0.806 * 4.0 - 1.837 * 1.837 / 2.0 * 30.0;
+    for (what, part, edges, distance, want, warns) in [
+        ("both faces narrower", &rail, json!([[30, 28, 20]]), 9.0, 66_480.0, true),
+        ("plate", &plate, json!([[25, 10, 4]]), 5.0, 1760.0, true),
+        ("tall rail", &tall, json!([[10, 4, 30]]), 5.0, 2160.0, true),
+        ("two plates", &plates, json!([[25, 10, 4], [65, 10, 4]]), 5.0, 3520.0, true),
+        ("pin across the start", &pinned, json!([[25, 15, 11.082]]), 1.837, pin_left, true),
+        ("plate, as wide as its side", &plate, json!([[25, 10, 4]]), 4.0, 1840.0, false),
+        ("rail, as wide as its side", &rail, json!([[30, 28, 20]]), 1.0, 68_850.0, false),
+    ] {
+        for overflow in ["keep_edges", "roll_past"] {
+            let mut s = Session::default();
+            for (command, params) in part {
+                run(&mut s, command, params.clone());
+            }
+            run(&mut s, "solid.chamfer", json!({"edges": edges, "distance": distance, "tangent_chain": false, "overflow": overflow}));
+            assert!(rel(volume(&mut s), want) < 1e-6, "{what} {overflow}: {}", volume(&mut s));
+            let bevel = s.doc.features.last().unwrap().id;
+            let warning = s.model.result(bevel).and_then(|r| r.warning.clone()).unwrap_or_default();
+            let said = usize::from(warns && overflow == "keep_edges");
+            assert_eq!(warning.matches(past).count(), said, "{what} {overflow}: {warning:?}");
+        }
+    }
+}
+
+/// #36645: the second long edge of a step 20 wide and 1 high on a 60 x 60 x 19 block, after the
+/// first: the first chamfer 10.5 keeps the step's foot (10.5 x 1 / 2 x 60 = 315 of 69600) and
+/// leaves the top 9.5 wide, so the second, of the same size, cuts past and says so. Across the
+/// step (y from the second edge at 20, z up) it is the chord of the ball of radius 10.5 touching
+/// the side y = 20 and the first chamfer's plane z = 20 - (y - 29.5) / 10.5 from below: its centre
+/// is at y = 30.5, z = zc = 20 - 1 / 10.5 - l, `l` = sqrt(10.5^2 + 1), and it touches the plane
+/// at (30.5 + 10.5 / l, zc + 10.5^2 / l). The quadrilateral (20, zc), that contact, (29.5, 20),
+/// (20, 20) comes off.
+#[test]
+fn a_second_chamfer_left_no_face_wide_enough_says_it_cut_past() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 60, "height": 19}));
+    run(&mut s, "solid.box", json!({"corner": [0, 20, 19], "length": 60, "width": 20, "height": 1, "operation": "join"}));
+    let warning = |s: &Session| {
+        let bevel = s.doc.features.last().unwrap().id;
+        s.model.result(bevel).and_then(|r| r.warning.clone()).unwrap_or_default()
+    };
+    let chamfer = |y: u32| json!({"edges": [[30, y, 20]], "distance": 10.5, "tangent_chain": false, "overflow": "keep_edges"});
+    run(&mut s, "solid.chamfer", chamfer(40));
+    assert!(rel(volume(&mut s), 69_285.0) < 1e-6, "{}", volume(&mut s));
+    assert_eq!(warning(&s), "");
+    run(&mut s, "solid.chamfer", chamfer(20));
+    let l = 111.25_f64.sqrt();
+    let zc = 20.0 - 1.0 / 10.5 - l;
+    let section = [[20.0, zc], [30.5 + 10.5 / l, zc + 110.25 / l], [29.5, 20.0], [20.0, 20.0]];
+    let twice: f64 = section.iter().zip(section.iter().cycle().skip(1)).map(|(p, q)| p[0] * q[1] - q[0] * p[1]).sum();
+    let want = 69_285.0 - 0.5 * twice * 60.0;
+    assert!(rel(volume(&mut s), want) < 1e-6, "{} vs {want}", volume(&mut s));
+    assert_eq!(warning(&s), "Couldn't keep the edge here, so the chamfer cuts past it.");
 }
 
 /// #15772: a 70 x 48 x 45 block, its top long edges chamfered 4 mm, the chamfers' edges with the

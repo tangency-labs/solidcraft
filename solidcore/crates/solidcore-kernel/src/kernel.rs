@@ -183,22 +183,67 @@ enum Note {
     Exact = 1 << 2,
     /// An end was drawn straight that [`NodeEnds::Paired`] leaves as traced.
     PairTurned = 1 << 3,
+    /// A run two curves share was kept (#40519).
+    SharedRunKept = 1 << 4,
+    /// A loose end of a curve was dropped (#40519).
+    LooseEndDropped = 1 << 5,
+    /// A loose end of a curve was kept (#40519).
+    LooseEndKept = 1 << 6,
     /// An edge was split at a vertex exactly the tolerance off it
     /// ([`ContactReadings::strict`]).
     SplitAtTolerance = 1 << 7,
     /// The two [`HookTurns`] turned an end differently.
     HookInDoubt = 1 << 8,
+    /// Two walls cross at an angle a hair into each other (#36870).
+    Crossed = 1 << 9,
+    /// A short line leaving an edge was taken as running along it (#39060).
+    ShortLine = 1 << 10,
+    /// Two curves pass a near miss on either side (#39609).
+    PassedBeside = 1 << 11,
+    /// A near miss with a thin gap was taken as a touch (#39609).
+    ThinTouched = 1 << 12,
+    /// An edge was copied onto a face farther off it than the tolerance (#38386).
+    CopiedOff = 1 << 13,
+    /// An edge's offset was taken from another crossing (#37882).
+    CrossingChanged = 1 << 14,
+    /// Two crossings one vertex may stand for were each given one (#37966).
+    Apart = 1 << 15,
+    /// Two corners of a curve were made one (#38325).
+    CornersMerged = 1 << 16,
+    /// A vertex that splits an edge beside a seam was put on it (#39218).
+    PutOnSeam = 1 << 17,
+    /// A curve had a thin dip through a plane (#39024).
+    ThinDip = 1 << 18,
+    /// A step onto a near crossing of two branches was refused (#40934).
+    KeptApart = 1 << 19,
+    /// A step onto a near crossing of two branches was taken (#40934).
+    SteppedThrough = 1 << 20,
 }
 
 impl Note {
     /// Every note, for the check below: a new one is listed here too.
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 21] = [
         Self::Coincident,
         Self::Touching,
         Self::Exact,
         Self::PairTurned,
+        Self::SharedRunKept,
+        Self::LooseEndDropped,
+        Self::LooseEndKept,
         Self::SplitAtTolerance,
         Self::HookInDoubt,
+        Self::Crossed,
+        Self::ShortLine,
+        Self::PassedBeside,
+        Self::ThinTouched,
+        Self::CopiedOff,
+        Self::CrossingChanged,
+        Self::Apart,
+        Self::CornersMerged,
+        Self::PutOnSeam,
+        Self::ThinDip,
+        Self::KeptApart,
+        Self::SteppedThrough,
     ];
 }
 
@@ -262,6 +307,20 @@ pub struct ContactReadings {
     /// ([`Self::strict`]).
     strict: bool,
     crossings: AddedCrossings,
+    loose_edges: LooseEdges,
+}
+
+/// Where a boolean puts the vertex that splits an edge beside a seam of the other body, when the
+/// edge's own tolerance covers the seam's point (not upstream, tangency-labs/solidcraft#36678): an
+/// edge read from a file can lie 0.04 beside its face. The vertex goes to the seam, off the edge;
+/// a boolean may build only so, or only with the vertex on the edge. A clone notes into the same
+/// record.
+#[derive(Clone, Debug, Default)]
+struct LooseEdges {
+    /// The vertex stays on the edge ([`ContactReadings::on_loose_edges`]).
+    kept: bool,
+    /// Whether some vertex was put on the seam that the edge's tolerance would have kept.
+    left: Arc<AtomicBool>,
 }
 
 /// The crossings of a plane that a curve's solve left out and that are read from the curve's
@@ -528,6 +587,34 @@ impl ContactReadings {
     }
 }
 
+impl ContactReadings {
+    /// These readings with the vertex that splits an edge beside a seam of the other body left on
+    /// the edge where the edge's own tolerance covers the seam's point, not moved to the seam.
+    /// They note into the same record.
+    #[must_use]
+    pub fn on_loose_edges(&self) -> Self {
+        let mut readings = self.clone();
+        readings.loose_edges.kept = true;
+        readings
+    }
+
+    /// Whether such a vertex stays on its edge ([`Self::on_loose_edges`]); where it does not, that
+    /// is noted ([`Self::left_a_loose_edge`]).
+    pub(crate) fn keeps_on_loose_edge(&self) -> bool {
+        if !self.loose_edges.kept {
+            self.loose_edges.left.store(true, Ordering::Relaxed);
+        }
+        self.loose_edges.kept
+    }
+
+    /// Whether a vertex was moved to a seam that [`Self::on_loose_edges`] leaves on its edge, so
+    /// an operation that failed with these may succeed with those.
+    #[must_use]
+    pub fn left_a_loose_edge(&self) -> bool {
+        self.loose_edges.left.load(Ordering::Relaxed)
+    }
+}
+
 /// Memoisation caches owned by a [`Kernel`] (upstream `SmCacheMgr*`).
 ///
 /// Clearing must never change results, only speed.
@@ -568,6 +655,11 @@ pub struct Caches {
     /// option, only the import's narrow seam. (tangency-labs/solidcore#3368 makes the proved
     /// raise fast enough for import and removes the sampled path.)
     pub(crate) prove_lazy_trim_raise: bool,
+    /// Not upstream (tangency-labs/solidcraft#37409): whether such a trim of a long edge
+    /// (`topology::edgeuse::p3`'s `SEWN_EDGE_KNOTS`) raises it by its sampled distance, as a
+    /// file's import asks while it sews the faces it read
+    /// ([`Kernel::with_long_trims_sampled`]). Crate-private: not a kernel option.
+    pub(crate) sample_long_trim_raise: bool,
     /// Not upstream (#21105): whether a UV trim built now leaves its edge's tolerance as
     /// it is, as `SetUVTrimCurve` does on a B-rep marked `m_bValidateOnly`. Set only for
     /// the duration of a validate-only tolerance pass ([`Kernel::with_held_trim_raise`]),
@@ -668,6 +760,7 @@ impl Default for Caches {
             face_box_memo: Arc::default(),
             layer_memo: Arc::default(),
             prove_lazy_trim_raise: true,
+            sample_long_trim_raise: false,
             hold_trim_raise: Cell::new(false),
             origin_shift_scale: Cell::new(0.0),
             refit_raising_trims: Cell::new(false),
@@ -692,6 +785,7 @@ impl Caches {
     pub fn clear(&mut self) {
         *self = Self {
             prove_lazy_trim_raise: self.prove_lazy_trim_raise,
+            sample_long_trim_raise: self.sample_long_trim_raise,
             hold_trim_raise: Cell::new(self.hold_trim_raise.get()),
             origin_shift_scale: Cell::new(self.origin_shift_scale.get()),
             refit_raising_trims: Cell::new(self.refit_raising_trims.get()),
@@ -3388,6 +3482,7 @@ impl Kernel {
                 // (shared with the parent, as the fit gaps: a hit is what working it out gives)
                 curve_analysis: Arc::clone(&k.caches.curve_analysis),
                 prove_lazy_trim_raise: k.caches.prove_lazy_trim_raise,
+                sample_long_trim_raise: k.caches.sample_long_trim_raise,
                 // (a boolean's workers build trims as the boolean does)
                 refit_loose_trims: Cell::new(k.caches.refit_loose_trims.get()),
                 // (and trims meet at a vertex as the caller's do)
@@ -3620,6 +3715,25 @@ impl Kernel {
         self.caches.prove_lazy_trim_raise = false;
         let out = f(self);
         self.caches.prove_lazy_trim_raise = proved;
+        out
+    }
+
+    /// Internal to file import, not a kernel option: runs `f` with the UV trims built on long
+    /// edges (more than 256 knots) raised by their sampled distance, as with "Certify
+    /// geometry" off, or by the drop's own distance where that declines, instead of the proved
+    /// one, then restores the proved raise. Every other edge is raised as without it.
+    ///
+    /// Sewing the faces of a file proves each trim again for every place it is asked at, and
+    /// one proof cuts the edge at each of its knots first: a part with a thread's edges of
+    /// 8,192 arcs took most of an hour to open (tangency-labs/solidcraft#37409). For a part that
+    /// `topology::edgeuse::p3::has_very_long_edges` says it of. The result's
+    /// check is the one every stitch has. As with [`Kernel::with_sampled_trim_raise`], a faster
+    /// proof is what removes this path.
+    #[doc(hidden)]
+    pub fn with_long_trims_sampled<T>(&mut self, f: impl FnOnce(&mut Kernel) -> T) -> T {
+        let held = std::mem::replace(&mut self.caches.sample_long_trim_raise, true);
+        let out = f(self);
+        self.caches.sample_long_trim_raise = held;
         out
     }
 
