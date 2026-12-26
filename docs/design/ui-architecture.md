@@ -201,7 +201,8 @@ Supply an explicit inventory only if the schema is absent. A finite top-level
 `mode` enumerates required modes. Check other mode lists during review.
 When migrating a legacy tool, remove its ID from `xtask/viewport-legacy.txt`
 and register the whole command. The exemption list can only shrink. So can
-`xtask/viewport-tools-in-review.txt`, the tools that were in review before
+`xtask/viewport-tools-in-review.txt` and `xtask/viewport-commands-in-review.txt`,
+the tools and the commands without a tool that were in review before
 definitions were required.
 
 ### D8. Vocabulary governance

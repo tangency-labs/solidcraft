@@ -227,6 +227,14 @@ Hangul jamo, so Korean text typed into a design renders as well. It carries no H
 a Korean interface fetches the Korean face alone, so Hanja in a design name is not drawn unless the
 Japanese face is fetched too, and the desktop falls back to the system Hangul font, which covers Hanja.
 
+Persian (`fa`, فارسی) uses طرح اولیه (Sketch), بدنه (Body), مؤلفه (Component),
+عملیات (timeline Feature), قید (Constraint), اندازه (Dimension), اکسترود (Extrude),
+گردکردن (Fillet) and پخ (Chamfer). The Browser panel is درخت مدل (model tree), not a web
+browser. Write logical Unicode Persian with Persian ی and ک; join the plural suffix ها
+with ZWNJ, and keep counted nouns singular after a number. Command IDs, file formats,
+units, shortcuts, placeholders and user-provided names stay unchanged. The interface uses
+the existing Arabic-script font and bidirectional-text path. Native-speaker review remains pending.
+
 ## Right-to-left text
 
 egui 0.36 shapes each run of one font with harfrust, so a run of Hebrew letters is drawn right to

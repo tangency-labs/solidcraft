@@ -42,6 +42,8 @@ static ENGLISH_UK: Catalog =
     Catalog::numbered("en-GB", "English (UK)", json!("en-GB"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/en-GB.tbl.z")));
 static SPANISH: Catalog = Catalog::numbered("es", "Español (España)", json!("es"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/es.tbl.z")));
 static BASQUE: Catalog = Catalog::numbered("eu", "Euskara", json!("eu"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/eu.tbl.z")));
+static PERSIAN: Catalog = Catalog::numbered("fa", "فارسی", json!("fa"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/fa.tbl.z")))
+    .with_reading(include_bytes!(concat!(env!("OUT_DIR"), "/locales/fa.reading.tbl.z")));
 static FINNISH: Catalog = Catalog::numbered("fi", "Suomi", json!("fi"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/fi.tbl.z")));
 static FRENCH: Catalog = Catalog::numbered("fr", "Français", json!("fr"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/fr.tbl.z")));
 static GALICIAN: Catalog = Catalog::numbered("gl", "Galego", json!("gl"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/gl.tbl.z")));
@@ -95,6 +97,7 @@ pub const LOCALES: &[&Catalog] = &[
     &ENGLISH_UK,
     &SPANISH,
     &BASQUE,
+    &PERSIAN,
     &FINNISH,
     &FRENCH,
     &GALICIAN,
@@ -858,7 +861,7 @@ pub fn tr_engine_error(error: &str) -> String {
 pub(crate) fn panel_direction(preference: &str) -> solidcraft_engine::panels::Direction {
     use solidcraft_engine::panels::Direction;
     match solidcraft_ui_text::effective_language(preference) {
-        "ar" | "he" => Direction::Rtl,
+        "ar" | "fa" | "he" => Direction::Rtl,
         _ => Direction::Ltr,
     }
 }
@@ -910,18 +913,21 @@ mod tests {
         assert_eq!(tr(msg!("ui.cancel")), tr!("ui.cancel"));
     }
 
-    /// A release build embeds no JSON for Arabic and Hebrew either: what a design stores is read
+    /// A release build embeds no JSON for Arabic, Persian or Hebrew: what a design stores is read
     /// from their second table. It gives, for every message, what the JSON gives.
     #[test]
     fn a_right_to_left_catalog_without_json_reads_as_its_json_does() {
         static ARABIC_AS_RELEASED: Catalog = Catalog::numbered("ar", "العربية", "", include_bytes!(concat!(env!("OUT_DIR"), "/locales/ar.tbl.z")))
             .with_reading(include_bytes!(concat!(env!("OUT_DIR"), "/locales/ar.reading.tbl.z")));
+        static PERSIAN_AS_RELEASED: Catalog = Catalog::numbered("fa", "فارسی", "", include_bytes!(concat!(env!("OUT_DIR"), "/locales/fa.tbl.z")))
+            .with_reading(include_bytes!(concat!(env!("OUT_DIR"), "/locales/fa.reading.tbl.z")));
         static HEBREW_AS_RELEASED: Catalog = Catalog::numbered("he", "עברית", "", include_bytes!(concat!(env!("OUT_DIR"), "/locales/he.tbl.z")))
             .with_reading(include_bytes!(concat!(env!("OUT_DIR"), "/locales/he.reading.tbl.z")));
         install();
         let english: Messages = serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/locales/en.json"))).unwrap();
         for (catalog, json) in [
             (&ARABIC_AS_RELEASED, include_str!(concat!(env!("OUT_DIR"), "/locales/ar.json"))),
+            (&PERSIAN_AS_RELEASED, include_str!(concat!(env!("OUT_DIR"), "/locales/fa.json"))),
             (&HEBREW_AS_RELEASED, include_str!(concat!(env!("OUT_DIR"), "/locales/he.json"))),
         ] {
             let json: Messages = serde_json::from_str(json).unwrap();
@@ -2998,6 +3004,26 @@ mod tests {
                 "{id}: {text:?}"
             );
         }
+    }
+
+    #[test]
+    fn persian_catalog_matches_system_tags_and_keeps_rtl_with_english_fallback() {
+        use solidcraft_engine::panels::Direction;
+        install();
+        let tags = ["fa-IR".to_owned()];
+        assert_eq!(solidcraft_ui_text::match_system_tags(&tags), "fa");
+        let fa = Locale::for_language("fa");
+        assert!(is_supported("fa"));
+        assert_eq!(fa.name(), "فارسی");
+        assert_eq!(fa.text("ui.new_design"), solidcraft_ui_text::bidi::visual_template("طراحی جدید"));
+        assert_eq!(fa.text("unregistered.caption"), "unregistered.caption");
+        assert_eq!(super::panel_direction("fa"), Direction::Rtl);
+        let saved = tr!(fa, "document.save_changes", name = "Bracket.step");
+        assert!(saved.contains("Bracket.step"), "{saved}");
+        assert!(!saved.contains("{name}"), "{saved}");
+        assert!(saved.contains("ذخیره"), "{saved}");
+        let _scope = scope("fa");
+        assert_eq!(super::panel_direction("system"), Direction::Ltr);
     }
 
     #[test]
