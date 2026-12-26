@@ -619,7 +619,8 @@ impl FilletCorner {
     /// Not upstream (tangency-labs/solidcraft#39736): the side face of a mitre's gap
     /// ([`FilletCorner::bevel_gap_patch`]) continued straight along its end tangents
     /// ([`Continuity::Ruled`](crate::surface::extend::Continuity::Ruled)), and that face, for
-    /// the side cut `cut` that failed on the surface `extended_surfaces` holds.
+    /// the side cut `cut`, where the gap lies on it and not on the surface `extended_surfaces`
+    /// holds.
     ///
     /// The rounds are traced on offsets of the faces, and an offset surface carries a
     /// free-form base on straight ([`crate::surface::offset_surface`]). The mitre's end, where
@@ -629,11 +630,11 @@ impl FilletCorner {
     /// at the foot of a curved, leaning blade the end stood 1.6e-4 off it at a radius of 0.3,
     /// and the cut had no curve through its ends.
     ///
-    /// `None`, and the cut's failure stands, for any other edge or corner, for an end not
-    /// placed yet, for a face that both continue alike (a cylinder, cone, sphere, torus or
-    /// revolved circle, as itself), for one that cannot be continued straight, and unless the
-    /// end is farther than the corner's tolerance from the surface the cut failed on and
-    /// within it of the straight one.
+    /// The rule is where the mitre's end lies: the straight surface is taken when the end is
+    /// farther than the corner's tolerance from the held one and within it of the straight one.
+    /// `None`, and the held surface stays, otherwise, for any other edge or corner, for an end
+    /// not placed yet, for a face that both continue alike (a cylinder, cone, sphere, torus or
+    /// revolved circle, as itself), and for one that cannot be continued straight.
     ///
     /// # Errors
     /// Those of the topology reads, of the drops and of the extension.

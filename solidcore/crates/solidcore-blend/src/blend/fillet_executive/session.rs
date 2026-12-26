@@ -2111,8 +2111,8 @@ struct SessionEdgeLookup<'a> {
     solvers: &'a mut [Option<SolverObject>],
     extended_surfaces: &'a BTreeMap<FaceId, Surface>,
     /// Not upstream (#39736): the side face of a mitre's gap continued straight, taken in
-    /// place of its surface in `extended_surfaces` once a cut by that one failed
-    /// ([`FilletCorner::straight_gap_side`]).
+    /// place of its surface in `extended_surfaces` where [`FilletCorner::straight_gap_side`]
+    /// says so.
     straight_side: Option<(FaceId, Surface)>,
 }
 
@@ -5344,7 +5344,24 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                 // the corner code notes into its own identities, replayed into the
                 // executive's record.
                 let mut note = ErrorInfo::default();
-                let mut result = context
+                // Not upstream (#39736): a mitre's gap is cut, and then patched, on its side face
+                // carried on straight where the mitre's end lies on that and off the surface
+                // held for the face. Under a global merge the side cut is left as it was.
+                if !context.do_global_merge {
+                    match corner.straight_gap_side(
+                        context.k,
+                        context.target,
+                        context.pseudo,
+                        edge,
+                        context.lookup.extended_surfaces,
+                    ) {
+                        Ok(Some(side)) => context.lookup.straight_side = Some(side),
+                        Err(e) if e.is_cancelled() => return Err(e),
+                        // the cut goes on by the held surface, and says itself what is wrong
+                        Ok(None) | Err(_) => {}
+                    }
+                }
+                let result = context
                     .pseudo
                     .calc_corner_edge_geom_with_context_and_error_info(
                         context.k,
@@ -5354,47 +5371,6 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                         context.target,
                         Some(&mut note),
                     );
-                // Not upstream (#39736): a mitre's gap cut by its side face's surface carried
-                // on another way than the rounds were traced on: cut again by the one that
-                // holds the mitre's end. A side cut that fails before a global merge is left to
-                // the merge, as before.
-                if !context.do_global_merge
-                    && result
-                        .as_ref()
-                        .is_err_and(|e| !e.is_unported_or_cancelled())
-                {
-                    let side = corner.straight_gap_side(
-                        context.k,
-                        context.target,
-                        context.pseudo,
-                        edge,
-                        context.lookup.extended_surfaces,
-                    );
-                    let side = match side {
-                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                        // the cut's own failure is the one to report
-                        side => side.ok().flatten(),
-                    };
-                    if let Some(side) = side {
-                        context.lookup.straight_side = Some(side);
-                        let mut again = ErrorInfo::default();
-                        result = context
-                            .pseudo
-                            .calc_corner_edge_geom_with_context_and_error_info(
-                                context.k,
-                                edge,
-                                corners,
-                                &mut context.lookup,
-                                context.target,
-                                Some(&mut again),
-                            );
-                        if result.is_ok() {
-                            note = again;
-                        } else {
-                            context.lookup.straight_side = None;
-                        }
-                    }
-                }
                 replay_corner_error(context.error, &note);
                 result
             },
