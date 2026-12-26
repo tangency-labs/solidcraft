@@ -1985,7 +1985,7 @@ mod smlib {
         assert!((volume(&drafted) - exact).abs() < 1e-6, "{} vs {exact}", volume(&drafted));
 
         // Moved up 0.2: the plate is 1.2 thick.
-        let (moved, faces) = offset_backend::offset_faces(&plate, &[top], 0.2).unwrap_or_else(|e| panic!("{e}"));
+        let (moved, faces) = offset_backend::offset_faces(&plate, &[top], &[], 0.2).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(faces, [face_at(&plate, top)]);
         assert!((volume(&moved) - 1.2 * area).abs() < 1e-6, "{} vs {}", volume(&moved), 1.2 * area);
     }

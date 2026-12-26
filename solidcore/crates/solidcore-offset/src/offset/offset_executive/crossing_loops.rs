@@ -46,7 +46,8 @@
 //! where the face's moved outer edge meets it is on neither side (solidcraft#38858): kept as
 //! a boss is, it would thin to nothing along its rail, so it is refused unless its wall can be
 //! cut (`round_at_crossing`). So is a boss whose sharp sides part from the outer edge's wall but
-//! which has such a round between them, past that edge (solidcraft#39445, `round_over_region`).
+//! which has such a round between them, past that edge (solidcraft#39445, `round_over_region`),
+//! where the caller says a fillet made the round: the same arc drawn in a rib's profile stays.
 //! Where they leave it on one
 //! side (solidcraft#18301: a hole's wall carried up with a moved top, out through the side
 //! that narrows as it goes up), the two walls pass through each other between two
@@ -115,6 +116,7 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
+use crate::offset::offset_faces::{FollowedBlendMark, MARK_FILLET};
 use crate::query::brep::BrepQuery;
 use crate::query::edge::closest_point;
 use crate::query::r#loop::contains_uv_point;
@@ -1697,6 +1699,39 @@ fn wall_rise(
     Ok(wall_binormal(kernel, b, wall, p, tol_3d)?.map(|into| into.dot(normal)))
 }
 
+/// The binormal (into the wall, square to its edge) of the first of the wall edges `walls` whose
+/// wall leaves offset face `f` within the angle tolerance of its surface at the point `p`, which
+/// is `uv` on `f`. `None` where no wall that passes `p` within `tol_3d` does, or `f` has no normal
+/// there.
+///
+/// # Errors
+///
+/// Those of the closest points, binormals and normals.
+fn wall_tangent_at(
+    kernel: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    walls: &[EdgeId],
+    (uv, p): (Point2, Point3),
+    tol_3d: f64,
+) -> Result<Option<Vec3>> {
+    let sine = crate::math::det::sin(ANG_TOL_DEG.to_radians());
+    let Ok(normal) = present(b.face(f)?.surface.as_ref(), FACE_NO_SURFACE)?
+        .evaluate_normal(kernel, uv, Side::Left, Side::Left)?
+        .unitize()
+    else {
+        return Ok(None);
+    };
+    for &wall in walls {
+        if let Some(into) = wall_binormal(kernel, b, wall, p, tol_3d)? {
+            if into.dot(normal).abs() <= sine {
+                return Ok(Some(into));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// The binormal of wall edge `wall`'s first face at `p`: the unit vector into the wall, square
 /// to its edge. `None` where the wall does not pass `p` within `tol_3d`.
 ///
@@ -3007,6 +3042,32 @@ impl OffsetExecutive {
         f: FaceId,
         edgeuse: EdgeuseId,
     ) -> Result<Vec<EdgeId>> {
+        self.walls_across_where(original, b, f, edgeuse, |_| true)
+    }
+
+    /// [`Self::walls_across`] of the walls of faces a fillet made ([`MARK_FILLET`]) alone.
+    fn fillet_walls_across(
+        &self,
+        original: &Brep,
+        b: &Brep,
+        f: FaceId,
+        edgeuse: EdgeuseId,
+    ) -> Result<Vec<EdgeId>> {
+        let filleted = |wall: Option<FaceId>| {
+            FollowedBlendMark::has(original, wall.map(EntityRef::Face), MARK_FILLET)
+        };
+        self.walls_across_where(original, b, f, edgeuse, filleted)
+    }
+
+    /// [`Self::walls_across`] of the walls whose original face `wanted` takes.
+    fn walls_across_where(
+        &self,
+        original: &Brep,
+        b: &Brep,
+        f: FaceId,
+        edgeuse: EdgeuseId,
+        wanted: impl Fn(Option<FaceId>) -> bool,
+    ) -> Result<Vec<EdgeId>> {
         let mut walls = Vec::new();
         for offset_use in [Some(edgeuse), eu::mate(b, edgeuse)?].into_iter().flatten() {
             for source in self.edgeuse_to_edgeuses.firsts(offset_use) {
@@ -3014,6 +3075,9 @@ impl OffsetExecutive {
                     continue;
                 };
                 for across in edge::edgeuses(original, e, None, None)? {
+                    if !wanted(eu::face(original, across)?) {
+                        continue;
+                    }
                     for wall_use in self.edgeuse_to_edgeuses.seconds(across) {
                         let wall = edge_of(b, wall_use)?;
                         if eu::face(b, wall_use)? != Some(f) && !walls.contains(&wall) {
@@ -3234,7 +3298,8 @@ impl OffsetExecutive {
                 _ => continue,
             };
             let place = (crossing.uv, crossing.point);
-            let tangent = self.wall_tangent_at(kernel, original, b, f, inner, place, tol_3d)?;
+            let walls = self.walls_across(original, b, f, inner)?;
+            let tangent = wall_tangent_at(kernel, b, f, &walls, place, tol_3d)?;
             if tangent.is_some() {
                 return Ok(true);
             }
@@ -3247,7 +3312,9 @@ impl OffsetExecutive {
     /// at the stretch's middle, and in over the region. The region lies past the outer loop and
     /// is kept as the underside of what stands on it ([`Self::floor_is_cavity`]): a round tangent
     /// to `f` along that stretch would thin to nothing there, whatever walls the outer loop
-    /// crosses beside it.
+    /// crosses beside it. Only a round the caller says a fillet made
+    /// ([`OffsetFacesExecutive::tell_fillets`](crate::offset::offset_faces::OffsetFacesExecutive::tell_fillets)):
+    /// a rib drawn with the same arc at its foot stays whole.
     /// A tangent wall that leaves the stretch the other way, out over `f` (a boss whose own
     /// bottom edge is rounded, standing on what is left flat of its bottom), carries the
     /// underside on smoothly, and the boss is whole.
@@ -3278,7 +3345,8 @@ impl OffsetExecutive {
             let uv = at(uvs, stretch.uv)?.evaluate_point(kernel, middle)?;
             let place = (Point2::new(uv.x, uv.y), stretch.mid);
             let e = stretch.edgeuse;
-            let Some(into) = self.wall_tangent_at(kernel, original, b, f, e, place, tol_3d)? else {
+            let walls = self.fillet_walls_across(original, b, f, e)?;
+            let Some(into) = wall_tangent_at(kernel, b, f, &walls, place, tol_3d)? else {
                 continue;
             };
             // the inner loop's binormal on `f` points into `f`, away from the region
@@ -3289,42 +3357,6 @@ impl OffsetExecutive {
             }
         }
         Ok(false)
-    }
-
-    /// The binormal (into the wall, square to its edge) of a wall across edge use `edgeuse` of
-    /// offset face `f` that leaves `f` within the angle tolerance of its surface at the point
-    /// `p`, which is `uv` on `f`. `None` where no wall that passes `p` within `tol_3d` does, or
-    /// `f` has no normal there.
-    ///
-    /// # Errors
-    ///
-    /// Those of the closest points, binormals and normals.
-    #[allow(clippy::too_many_arguments)] // the crossing routine's state
-    fn wall_tangent_at(
-        &self,
-        kernel: &Kernel,
-        original: &Brep,
-        b: &mut Brep,
-        f: FaceId,
-        edgeuse: EdgeuseId,
-        (uv, p): (Point2, Point3),
-        tol_3d: f64,
-    ) -> Result<Option<Vec3>> {
-        let sine = crate::math::det::sin(ANG_TOL_DEG.to_radians());
-        let Ok(normal) = present(b.face(f)?.surface.as_ref(), FACE_NO_SURFACE)?
-            .evaluate_normal(kernel, uv, Side::Left, Side::Left)?
-            .unitize()
-        else {
-            return Ok(None);
-        };
-        for wall in self.walls_across(original, b, f, edgeuse)? {
-            if let Some(into) = wall_binormal(kernel, b, wall, p, tol_3d)? {
-                if into.dot(normal).abs() <= sine {
-                    return Ok(Some(into));
-                }
-            }
-        }
-        Ok(None)
     }
 
     /// (not in the fork, solidcraft#25317) Drops `orig_e` (and its edge uses) from the kept

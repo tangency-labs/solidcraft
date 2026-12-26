@@ -617,6 +617,99 @@ fn a_boss_with_a_rounded_bottom_edge_keeps_it_past_the_moved_face() {
     }
 }
 
+/// A block 40.3 x 37 x 20 for the ribs and the filleted boss of #39445.
+fn block_for_rib() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40.3, "width": 37, "height": 20, "operation": "new", "body_name": "P"}));
+    s
+}
+
+/// A rib 10 wide (y 16 to 26) joined to [`block_for_rib`]'s top, its profile drawn: the foot from
+/// x = `from` to `to`, there an arc of radius `r` up to its side at x = `side`, and the top at z = `top`.
+fn drawn_rib(s: &mut Session, [from, to, side, r, top]: [f64; 5]) {
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    let through = [to - r * half, 20.0 + r * (1.0 - half)];
+    run(s, "sketch.create", json!({"plane": "XZ", "name": "Rib"}));
+    run(s, "sketch.line", json!({"points": [[from, 20], [to, 20]]}));
+    run(s, "sketch.arc.three_point", json!({"start": [to, 20], "through": through, "end": [side, 20.0 + r]}));
+    run(s, "sketch.line", json!({"points": [[side, 20.0 + r], [side, top], [from, top], [from, 20]]}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "Rib", "distance": 10, "start_offset": -26, "operation": "join", "targets": ["P"]}));
+}
+
+/// [`block_for_rib`] with a boss 6 x 10 x 12 on it whose foot at x = 34.1 is filleted 4: the body
+/// rib A of [`drawn_rib`] makes.
+fn filleted_boss() -> Session {
+    let mut s = block_for_rib();
+    run(&mut s, "solid.box", json!({"corner": [28.1, 16, 20], "length": 6, "width": 10, "height": 12, "operation": "join"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[34.1, 21, 20]], "radius": 4}));
+    s
+}
+
+/// #39445, found by @bherbruck: a rib whose curved foot is an arc of its profile is whole past the
+/// moved edge, as with the block drawn shorter: 740 a mm of the block, and the rib's
+/// 720 + 160 (1 - pi/4) or 600 + 1440 (1 - pi/4).
+#[test]
+fn a_rib_drawn_with_a_curved_foot_stays_whole_past_the_moved_edge() {
+    let (a, b) = ([28.1, 38.1, 34.1, 4.0, 32.0], [22.8, 38.8, 26.8, 12.0, 35.0]);
+    let bow = 1.0 - PI / 4.0;
+    for (rib, by, adds) in [(a, 4.0, 720.0 + 160.0 * bow), (b, 4.0, 600.0 + 1440.0 * bow), (b, 9.0, 600.0 + 1440.0 * bow)] {
+        let mut s = block_for_rib();
+        drawn_rib(&mut s, rib);
+        run(&mut s, "solid.offset_face", json!({"faces": [[40.3, 3, 3]], "distance": -by}));
+        let (got, want) = (volume(&mut s), 740.0 * (40.3 - by) + adds);
+        assert!((got - want).abs() < 1e-5, "{rib:?} by {by}: {got} against {want}");
+    }
+}
+
+/// #39445: the body of rib A made with a Fillet is the same shape, and only the design's history
+/// tells the two apart. Moved in under the round it is refused; with the rib drawn beside it in the
+/// same design, that one alone is not; and an imported copy, which has no history, builds.
+#[test]
+fn a_filleted_foot_past_the_moved_edge_is_told_by_the_history() {
+    let whole = 740.0 * 40.3 + 720.0 + 160.0 * (1.0 - PI / 4.0);
+    let step = std::env::temp_dir().join(format!("solidcraft-39445-{}.step", std::process::id()));
+    let mut s = filleted_boss();
+    run(&mut s, "file.export", json!({"path": step.to_string_lossy()}));
+    let moved = json!({"faces": [[40.3, 3, 3]], "distance": -4});
+    let e = s.execute("solid.offset_face", &moved).unwrap_err().to_string();
+    assert!(e.contains("a round beside the moved face would run on past its edge"), "{e}");
+    assert!((volume(&mut s) - whole).abs() < 1e-5, "the part stays: {}", volume(&mut s));
+
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": step.to_string_lossy()}));
+    let _ = std::fs::remove_file(&step);
+    run(&mut s, "solid.offset_face", moved.clone());
+    assert!((volume(&mut s) - (whole - 2960.0)).abs() < 1e-5, "imported: {}", volume(&mut s));
+
+    // a Fillet elsewhere in the design (the block's far upright edge) does not make the arc one
+    let mut s = block_for_rib();
+    drawn_rib(&mut s, [28.1, 38.1, 34.1, 4.0, 32.0]);
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 10]], "radius": 3}));
+    run(&mut s, "solid.offset_face", moved);
+    let want = whole - 2960.0 - 180.0 * (1.0 - PI / 4.0);
+    assert!((volume(&mut s) - want).abs() < 1e-5, "drawn beside a Fillet: {} against {want}", volume(&mut s));
+}
+
+/// #39445: a copy of the filleted boss is told as its Fillet is: a pattern of the boss and its
+/// Fillet, the copy's round (radius 2, out to x = 36.1) passed by the side moved in to x = 34.3.
+/// A Chamfer of the same edge is no round, and builds.
+#[test]
+fn a_patterned_fillet_past_the_moved_edge_is_refused_and_a_chamfer_is_not() {
+    for (command, size, adds, refused) in [("solid.fillet", "radius", 40.0 * (1.0 - PI / 4.0), true), ("solid.chamfer", "distance", 20.0, false)] {
+        let mut s = block_for_rib();
+        run(&mut s, "solid.box", json!({"corner": [4, 16, 20], "length": 6, "width": 10, "height": 12, "operation": "join", "name": "Boss"}));
+        run(&mut s, command, json!({"edges": [[10, 21, 20]], size: 2, "name": "Foot"}));
+        run(&mut s, "solid.pattern.rectangular", json!({"features": ["Boss", "Foot"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 24.1}));
+        let bosses = 2.0 * (720.0 + adds);
+        assert!((volume(&mut s) - (740.0 * 40.3 + bosses)).abs() < 1e-5, "{command}: {}", volume(&mut s));
+        let made = s.execute("solid.offset_face", &json!({"faces": [[40.3, 3, 3]], "distance": -6}));
+        assert_eq!(made.is_err(), refused, "{command}: {made:?}");
+        let want = 740.0 * if refused { 40.3 } else { 34.3 } + bosses;
+        assert!((volume(&mut s) - want).abs() < 1e-5, "{command}: {} against {want}", volume(&mut s));
+    }
+}
+
 /// #39445: the same boss with the foot edge that faces the moved edge rounded, and the edge moved in
 /// under the round (the first three: it reaches x = 38.5, z = 18 on the side) or past the whole foot.
 /// The edge crosses only the boss's sharp sides, but the round is tangent to the face the boss stands

@@ -1806,6 +1806,14 @@ pub fn offset_faces(_b: &Body, _at: &[Vec3], _distance: f64) -> Result<Body> {
     refused("offset faces")
 }
 
+/// [`offset_faces`] of a body some of whose faces a Fillet made.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn offset_faces_beside(_b: &Body, _at: &[Vec3], _fillets: &[usize], _distance: f64) -> Result<Body> {
+    refused("offset faces")
+}
+
 /// The body hollowed to `thickness`, open at the faces nearest `open`.
 ///
 /// # Errors

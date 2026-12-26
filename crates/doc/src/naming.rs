@@ -16,7 +16,7 @@
 //! resolve through them say so. Names are worked out lazily, on first request.
 
 use solidcraft_geom::prelude::*;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 
 use cad_values::{Vec2, Vec3};
@@ -489,6 +489,44 @@ pub fn face_names_ready(b: &ModelBody) -> Option<Arc<Vec<String>>> {
 /// upstream edit can fool).
 pub fn face_name_exact(b: &ModelBody, index: usize) -> bool {
     names(b).verified(index)
+}
+
+/// The faces of `b` (by index) that a Fillet of `doc` made: a round or a corner patch, a piece or a
+/// copy of one too. Told from the face's name, `F<feature>:blend(<edge>)`, and only where the name
+/// follows exact history ([`face_name_exact`]). A chamfer's face, an arc drawn in a profile, an
+/// imported body's round and a shell's offset of a round are not among them, nor is a copy whose
+/// name does not say what it copies (a mirrored Fillet's, `F<mirror>:face:<k>`).
+pub(crate) fn fillet_faces(doc: &crate::Document, b: &ModelBody) -> Vec<usize> {
+    // (without a Fillet in the design no name is worked out)
+    if b.body.is_mesh() || !doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Fillet { .. })) {
+        return Vec::new();
+    }
+    let names = names(b);
+    let mut fillets: BTreeMap<u64, bool> = BTreeMap::new();
+    let mut made = |name: &str| {
+        crate::persistent_name::is_blend(name)
+            && crate::persistent_name::made_by(name).is_some_and(|id| *fillets.entry(id).or_insert_with(|| blends_by_fillets(doc, id)))
+    };
+    names.faces.iter().enumerate().filter(|(i, name)| made(name) && names.verified(*i)).map(|(i, _)| i).collect()
+}
+
+/// Whether every blend feature `id` makes is a Fillet's: it is one, or a pattern or mirror that
+/// repeats one and no Chamfer (its copies' faces are named after it, whichever made them).
+fn blends_by_fillets(doc: &crate::Document, id: u64) -> bool {
+    let (mut left, mut seen) = (vec![id], BTreeSet::new());
+    let mut any = false;
+    while let Some(id) = left.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        match doc.feature(id).map(|f| &f.kind) {
+            Some(FeatureKind::Fillet { .. }) => any = true,
+            Some(FeatureKind::Chamfer { .. }) => return false,
+            Some(FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. }) => left.extend(features.iter().map(|f| f.0)),
+            _ => {}
+        }
+    }
+    any
 }
 
 /// What a face a fillet or chamfer made (a round, a chamfer face or a corner patch: named

@@ -271,6 +271,9 @@ const MARK_STANDS: i64 = -4;
 /// ([`OffsetFacesExecutive::picked_rounds`]), while the features standing beside the moved
 /// faces are off.
 const MARK_PICKED: i64 = -5;
+/// Not in the fork (solidcraft#39445): a face the caller says a fillet made
+/// ([`OffsetFacesExecutive::tell_fillets`]). (-6 marks the picked edges of a thread end.)
+pub(crate) const MARK_FILLET: i64 = -7;
 
 /// The mark of a moved face that goes onto the caller's surface `index`.
 const fn onto_code(index: usize) -> i64 {
@@ -846,6 +849,8 @@ pub struct OffsetFacesExecutive {
     /// (not in the fork, tangency-labs/solidcraft#37278) What becomes of the rounds only the trim
     /// tells of.
     trimmed: TrimmedRounds,
+    /// (not in the fork, tangency-labs/solidcraft#39445) [`Self::tell_fillets`].
+    fillets: Vec<FaceId>,
 }
 
 /// Not in the fork (tangency-labs/solidcraft#37278): what a move does with the rounds only the trim
@@ -5678,6 +5683,15 @@ impl OffsetFacesExecutive {
         Ok(())
     }
 
+    /// (not in the fork, solidcraft#39445) Says which faces of the body to be moved a fillet made,
+    /// for the next [`Self::offset_faces`]. The shape does not tell a fillet's round from the same
+    /// arc drawn in a profile: a rib with a curved foot stays whole past the moved edge, while a
+    /// boss's filleted foot is refused there (`LoopCrossing::RoundPastEdge`). A face not named is
+    /// taken as drawn.
+    pub fn tell_fillets(&mut self, faces: Vec<FaceId>) {
+        self.fillets = faces;
+    }
+
     /// `OffsetFaces(crFaces, dDistance)`: moves `faces` of `b` `distance` along their
     /// outward normals (negative: into the body), the tangent blends on them following
     /// (the steps of [`Self::collect`], [`Self::keep_and_mark`], [`Self::take_off`],
@@ -5717,6 +5731,9 @@ impl OffsetFacesExecutive {
                 .filter_map(|f| b.face(f).ok()?.surface.as_ref()),
         );
         let mut r = self.offset_faces_or_leave_rounds(k, b, faces, distance);
+        if r.is_ok() && !self.fillets.is_empty() {
+            r = FollowedBlendMark::remove_from_topology(b);
+        }
         if r.is_ok() {
             r = local_operation::keep_analytic(k, b, &rounds).map(|kept| self.rounds_kept = kept);
         }
@@ -6215,6 +6232,9 @@ impl OffsetFacesExecutive {
         distance: f64,
     ) -> Result<()> {
         let tol = b.tolerance();
+        for &f in &self.fillets {
+            FollowedBlendMark::add(b, Some(EntityRef::Face(f)), MARK_FILLET)?;
+        }
         // A circular thread end can retain its round directly on the two
         // supporting surfaces. Its trimmed faces need not be taken off first.
         let mut picked_round = false;

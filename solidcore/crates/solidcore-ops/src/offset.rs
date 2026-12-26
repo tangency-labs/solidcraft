@@ -956,12 +956,36 @@ pub fn offset_faces_with(
     distance: f64,
     contract: Contract,
 ) -> Result<Vec<RoundAxis>> {
+    offset_faces_beside(body, order, faces, &[], distance, contract)
+}
+
+/// [`offset_faces_with`] of a body whose faces `fillets` (record indices, as `faces`) the caller
+/// knows a fillet made. The shape does not tell a fillet's round from the same arc drawn in a
+/// profile, and the two part where the edge of a moved face passes them (solidcraft#39445): a rib
+/// drawn with a curved foot stays whole, while the filleted foot of a square boss is refused, as it
+/// would hang past the edge and thin to nothing. With none named every round is taken as drawn.
+///
+/// # Errors
+/// Those of [`offset_faces_with`]; [`Error::Argument`] for an index of `fillets` past the faces,
+/// repeated or naming a face the body does not have.
+pub fn offset_faces_beside(
+    body: &Body,
+    order: &Order,
+    faces: &[usize],
+    fillets: &[usize],
+    distance: f64,
+    contract: Contract,
+) -> Result<Vec<RoundAxis>> {
     if !distance_ok(distance) || faces.is_empty() {
         return Err(Error::Argument);
     }
     let mut rounds_kept = Vec::new();
     with_body_proof("OffsetFaces", body, |k, b, proof, kept| {
         let picked = match faces_of(b, order, faces) {
+            Ok(f) => f,
+            Err(e) => return Ok(Err(e)),
+        };
+        let filleted = match faces_of(b, order, fillets) {
             Ok(f) => f,
             Err(e) => return Ok(Err(e)),
         };
@@ -1061,6 +1085,7 @@ pub fn offset_faces_with(
             // start from this copy of the body as it was)
             let before = b.clone_standing_for_self()?;
             let mut exec = OffsetFacesExecutive::new();
+            exec.tell_fillets(filleted);
             if let Err(e) = exec.offset_faces(k, b, &picked, distance) {
                 let cancelled = e.is_cancelled();
                 let refused =

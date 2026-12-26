@@ -671,6 +671,13 @@ pub trait Modelling: Backend {
     fn thicken(&self, sheet: &Self::Form, thickness: f64, symmetric: bool) -> Result<Self::Form, Self::Error>;
     /// The faces nearest `at` moved `distance` along their normals.
     fn offset_faces(&self, body: &Self::Form, at: &[Vec3], distance: f64) -> Result<Self::Form, Self::Error>;
+    /// [`Modelling::offset_faces`] of a body whose faces `fillets` (in the body's face order) a
+    /// Fillet made. A kernel that makes no difference between those and drawn faces moves them all
+    /// alike.
+    fn offset_faces_beside(&self, body: &Self::Form, at: &[Vec3], fillets: &[usize], distance: f64) -> Result<Self::Form, Self::Error> {
+        let _ = fillets;
+        self.offset_faces(body, at, distance)
+    }
     /// Rotate one face's support by `angle` radians about the axis through `origin`, then
     /// translate it (mm). Adjacent faces stay on their own supports.
     fn transform_face(&self, body: &Self::Form, at: Vec3, translate: Vec3, origin: Vec3, axis: Vec3, angle: f64) -> Result<Self::Form, Self::Error>;
