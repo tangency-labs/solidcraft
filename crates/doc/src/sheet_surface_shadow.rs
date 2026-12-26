@@ -26,9 +26,10 @@
 //! whose shapes in the flat overlap.
 
 use cad_geom::det::DetMath;
-use cad_geom::loop_close::{OpenChain, close_chains, orient_open_chain as orient_chain};
+use cad_geom::loop_close::{OpenChain, close_chains, orient_open_chain as orient_chain, unhook_ends};
 use cad_geom::vector::square_or_parallel_to_any;
 use solidcraft_geom::prelude::*;
+use std::cell::OnceCell;
 use std::collections::BTreeSet;
 use std::f64::consts::{PI, TAU};
 
@@ -366,6 +367,12 @@ pub(crate) fn same_surface(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many outline edges [`walls`] has sampled on this thread.
+    static SAMPLED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The faces of `now` a cut made: those not within the faces of `was` on their surface. A cut only
 /// takes material away, so a face it left lies within a face it was part of; a face it made may
 /// lie on a surface `was` has (a slot beside an earlier one, its end on the same plane), but not
@@ -416,10 +423,22 @@ pub(crate) fn walls(was: &Body, now: &Body, tol: f64) -> Vec<usize> {
                 return true;
             }
             let outline: Vec<usize> = under.iter().flat_map(|(_, loops)| edges_of(loops)).collect();
+            // Each outline edge is sampled once, when first measured from, not once per edge of
+            // the face: the points `edge_distance` would take, so the same distances. A body
+            // another kernel holds is asked of that kernel, as `edge_distance` asks it.
+            let sampled: Vec<OnceCell<Vec<(f64, Vec3)>>> = outline.iter().map(|_| OnceCell::new()).collect();
+            let near = |o: usize, points: &OnceCell<Vec<(f64, Vec3)>>, p: Vec3| {
+                let points = points.get_or_init(|| {
+                    #[cfg(test)]
+                    SAMPLED.with(|n| n.set(n.get() + 1));
+                    qa.edge_points(o, sag).unwrap_or_default()
+                });
+                qa.edge_distance_from(o, points, p, sag).is_some_and(|d| d <= sag)
+            };
             edges_of(&qb.face_loops(*f).unwrap_or_default()).into_iter().any(|e| {
                 let Some([t0, t1]) = qb.edge_interval(e) else { return false };
                 let Some((middle, _)) = qb.edge_at(e, 0.5 * (t0 + t1)) else { return false };
-                if outline.iter().any(|o| qa.edge_distance(*o, middle, sag).is_some_and(|d| d <= sag)) {
+                if outline.iter().zip(&sampled).any(|(o, points)| near(*o, points, middle)) {
                     return false;
                 }
                 let points = qb.edge_points(e, sag).unwrap_or_default();
@@ -527,6 +546,11 @@ impl Reader<'_> {
         Some((w.surface.point(uv)?, n * w.sign))
     }
 
+    /// Points this near are one in the outline: within the edges' tolerance.
+    fn join(&self) -> f64 {
+        self.tol.max(self.q.tolerance()) * 10.0
+    }
+
     /// Whether `p`, a step `step` on from a point of wall `f`, is still on it: on it as the
     /// record tells, or else too far from all its edges to have crossed one (a seam, which the
     /// wall has on both sides, it crosses staying on it).
@@ -584,22 +608,36 @@ impl Reader<'_> {
                     found.push(self.corner(&edge.curve, f, (*ta, *a), *tb)?);
                 }
             }
-            // Two corners nearer than the tolerance are a fold touching the edge there, not
-            // crossing it: the wall's leaning dips past edge-on and back within the tolerance.
-            let at = |t: f64| edge.curve.point(t);
-            let mut kept: Vec<f64> = Vec::new();
-            for t in found {
-                match kept.last() {
-                    Some(&last) if matches!((at(last), at(t)), (Some(p), Some(q)) if p.dist(q) <= self.tol * 10.0) => {
-                        kept.pop();
+            edge.corners.extend(found.into_iter().map(|t| (t, f)));
+        }
+        Ok(())
+    }
+
+    /// Takes out, in pairs, the corners of one wall that the outline would join into one point:
+    /// there a fold only touches the wall's edge, its leaning dipping past edge-on and back. The
+    /// two may lie on one edge, at the two ends of a closed edge, or on the two edges that meet at
+    /// a vertex where the fold touches.
+    fn touches(&self, edges: &mut [Edge]) {
+        let mut kept: Vec<(usize, Vec3, usize, f64)> = Vec::new();
+        for (i, edge) in edges.iter_mut().enumerate() {
+            for (t, f) in std::mem::take(&mut edge.corners) {
+                let Some(p) = edge.curve.point(t) else { continue };
+                match kept.iter().rposition(|k| k.0 == f && k.1.dist(p) <= self.join()) {
+                    Some(k) => {
+                        kept.remove(k);
                     }
-                    _ => kept.push(t),
+                    None => kept.push((f, p, i, t)),
                 }
             }
-            edge.corners.extend(kept.into_iter().map(|t| (t, f)));
         }
-        edge.corners.sort_by(|x, y| x.0.total_cmp(&y.0));
-        Ok(())
+        for (f, _, i, t) in kept {
+            if let Some(edge) = edges.get_mut(i) {
+                edge.corners.push((t, f));
+            }
+        }
+        for edge in edges {
+            edge.corners.sort_by(|x, y| x.0.total_cmp(&y.0));
+        }
     }
 
     /// Wall `f`'s surface at `p`: its normal into the hole, and the way along the surface the
@@ -883,6 +921,7 @@ pub(crate) fn shadow(
     for edge in &mut edges {
         r.corners(edge)?;
     }
+    r.touches(&mut edges);
     // Each wall's folds, from the corners where its leaning changes, to the next such corner.
     let mut folds: Vec<Piece> = Vec::new();
     for &f in walls {
@@ -942,13 +981,27 @@ pub(crate) fn shadow(
         for pair in cuts.windows(2) {
             let &[a, b] = pair else { continue };
             let mid = edge.curve.point(0.5 * (a + b)).ok_or_else(unread)?;
-            let wide: Vec<bool> = edge.kind.walls().iter().map(|f| r.widens(*f, mid)).collect::<Result<_, _>>()?;
+            // How a wall leans on the piece is read where it leans most clearly: its middle may
+            // be where a fold only touches it, edge-on. A piece edge-on all along does not widen.
+            let inner: Vec<Vec3> = std::iter::once(mid).chain(samples.iter().filter(|(t, _)| *t > a && *t < b).map(|(_, p)| *p)).collect();
+            let wide: Vec<bool> = edge
+                .kind
+                .walls()
+                .iter()
+                .map(|f| {
+                    let leans = inner.iter().map(|p| r.lean(*f, *p).ok_or_else(unread)).collect::<Result<Vec<_>, _>>()?;
+                    Ok(leans.into_iter().max_by(|x, y| x.abs().total_cmp(&y.abs())).is_some_and(|h| h > 0.0))
+                })
+                .collect::<Result<_, String>>()?;
             if !edge.kind.outline(&wide) {
                 continue;
             }
-            let mut pts = vec![edge.curve.point(a).ok_or_else(unread)?];
-            pts.extend(samples.iter().filter(|(t, _)| *t > a && *t < b).map(|(_, p)| *p));
-            pts.push(edge.curve.point(b).ok_or_else(unread)?);
+            let on = |t: f64| Some((t, edge.curve.point(t)?));
+            let mut along = vec![on(a).ok_or_else(unread)?];
+            along.extend(samples.iter().filter(|(t, _)| *t > a && *t < b));
+            along.push(on(b).ok_or_else(unread)?);
+            spread_ends(&mut along, r.join(), on).ok_or_else(unread)?;
+            let pts: Vec<Vec3> = along.into_iter().map(|(_, p)| p).collect();
             // On flat material the chart takes rigidly, a line or a circle is one exactly: within
             // one piece of it, or across pieces the chart takes alike (laid out flat, a hole across
             // a tangent line).
@@ -1043,7 +1096,7 @@ fn assemble(r: &Reader, pieces: Vec<Piece>, around: f64, sheet_outline: Option<&
     let broken = || format!("the cut's outline on {name} can't be followed round");
     // The pieces' ends, as points one within the edges' tolerance; a piece all within it is a
     // point (an edge's bit between a vertex and a touch beside it).
-    let join = r.tol.max(r.q.tolerance()) * 10.0;
+    let join = r.join();
     let pieces: Vec<Piece> = pieces.into_iter().filter(|Piece(p, ..)| p.first().is_some_and(|p0| p.iter().any(|x| x.dist(*p0) > join))).collect();
     let mut nodes: Vec<Vec3> = Vec::new();
     let mut ends: Vec<[usize; 2]> = Vec::new();
@@ -1150,6 +1203,25 @@ fn walk_chain(
         return Err(broken());
     }
     Ok((cycle, at))
+}
+
+/// Moves the point next to either end of a piece halfway, along the edge, to the point after it,
+/// where it is within `join` of that end: a corner the piece is cut at fell on one of the edge's
+/// samples, and the two are one point of the outline. A point further on stays, for the outline
+/// has to pass through it: a curve that misses it can leave the rim outside the cut. What the
+/// curve does between the end and such a point is [`unhook_ends`]'s. `on` gives the edge's point
+/// at a parameter.
+fn spread_ends(along: &mut [(f64, Vec3)], join: f64, on: impl Fn(f64) -> Option<(f64, Vec3)>) -> Option<()> {
+    for _ in 0..2 {
+        if let [a, b, c, ..] = along
+            && a.1.dist(b.1) <= join
+        {
+            *b = on(0.5 * (a.0 + c.0))?;
+        }
+        // The other end next, and then the points are the way round they came.
+        along.reverse();
+    }
+    Some(())
 }
 
 /// Convert an ordered chain of pieces into 2D segments and junction points.
@@ -1264,7 +1336,11 @@ fn cycle_to_segs(
     let segs: Vec<Seg2> = runs
         .iter()
         .flat_map(|run| match run {
-            Run::Points(v) => curve_through(v),
+            Run::Points(v) => {
+                let mut segs = curve_through(v);
+                unhook_ends(&mut segs);
+                segs
+            }
             Run::Exact(segs) => segs.clone(),
         })
         .collect();
@@ -1484,5 +1560,221 @@ mod tests {
         let groups = components(&q, &all).expect("faces of the record");
         assert_eq!(groups.len(), 1, "a box's faces all meet: {groups:?}");
         assert_eq!(groups.iter().map(Vec::len).sum::<usize>(), all.len());
+    }
+
+    /// The walls a cut leaves, each outline edge sampled once per face, not once per edge of the
+    /// face measured from it (#28830).
+    #[cfg(feature = "solidcore")]
+    mod sampled_once {
+        use super::super::{SAMPLED, walls};
+        use cad_values::Vec3;
+        use solidcraft_feature_sheet_metal::Query;
+        use solidcraft_kernel::api::query::{AxialExtent, OutlineStretch, QueryRefused};
+        use solidcraft_kernel::api::record::brep::{Brep, Surface};
+        use solidcraft_kernel::api::topology::TopoLoop;
+        use solidcraft_kernel::api::{BackendError, BackendId, Exported, HeldBody, HeldQueries, HeldTopology};
+        use solidcraft_kernel::{Body, BoolOp, FaceExact, FaceSurface, boolean, box_solid, cylinder, face_surface};
+
+        /// [`walls`] before #28830, every distance sampling its outline edge again; with how many
+        /// edges it sampled.
+        fn walls_before(was: &Body, now: &Body, tol: f64) -> (Vec<usize>, usize) {
+            let (qa, qb) = (Query::of(was), Query::of(now));
+            let (sag, accept) = ((was.size() * 1e-4).max(1e-4), tol * 10.0);
+            let bounds = |b: &Body| b.exact_bounds().unwrap_or_else(|_| b.outline_bounds());
+            let region = bounds(was).union(&bounds(now));
+            let edges_of = |loops: &[TopoLoop]| -> Vec<usize> {
+                let edges = loops.iter().filter_map(|l| if let TopoLoop::Edges(edges) = l { Some(edges) } else { None });
+                edges.flatten().map(|&(e, _)| e as usize).collect()
+            };
+            let surfaces = |b: &Body| -> Vec<(Option<FaceSurface>, Option<FaceExact>)> {
+                (0..b.face_count())
+                    .map(|f| match face_surface(b, f) {
+                        Some(s) => (Some(s), None),
+                        None => (None, b.face_exact(f)),
+                    })
+                    .collect()
+            };
+            let same = |a: &(Option<FaceSurface>, Option<FaceExact>), b: &(Option<FaceSurface>, Option<FaceExact>)| match (a, b) {
+                ((Some(x), _), (Some(y), _)) => solidcraft_kernel::same_surface(x, y, tol, &region),
+                ((None, Some(x)), (None, Some(y))) => solidcraft_kernel::same_exact_surface(x, y, tol),
+                _ => false,
+            };
+            let old: Vec<_> = surfaces(was).into_iter().enumerate().map(|(f, s)| (s, qa.face_loops(f).unwrap_or_default())).collect();
+            let sampled = std::cell::Cell::new(0);
+            let made = surfaces(now).into_iter().enumerate().filter(|(f, here)| {
+                let under: Vec<usize> = (0..old.len()).filter(|o| same(here, &old[*o].0)).collect();
+                if under.is_empty() {
+                    return true;
+                }
+                let outline: Vec<usize> = under.iter().flat_map(|o| edges_of(&old[*o].1)).collect();
+                edges_of(&qb.face_loops(*f).unwrap_or_default()).into_iter().any(|e| {
+                    let Some([t0, t1]) = qb.edge_interval(e) else { return false };
+                    let Some((middle, _)) = qb.edge_at(e, 0.5 * (t0 + t1)) else { return false };
+                    let near = |o: &usize| {
+                        sampled.set(sampled.get() + 1);
+                        qa.edge_distance(*o, middle, sag).is_some_and(|d| d <= sag)
+                    };
+                    if outline.iter().any(near) {
+                        return false;
+                    }
+                    let points = qb.edge_points(e, sag).unwrap_or_default();
+                    let inner: Vec<Vec3> = match points.get(1..points.len().saturating_sub(1)) {
+                        Some(inner) if !inner.is_empty() => inner.iter().map(|(_, p)| *p).collect(),
+                        _ => vec![middle],
+                    };
+                    !inner.iter().all(|p| under.iter().any(|o| qa.face_contains(*o, *p, accept)))
+                })
+            });
+            (made.map(|(f, _)| f).collect(), sampled.get())
+        }
+
+        /// A body another kernel holds, in the record's own indices, answering each query as the
+        /// record does; with `points` false, it gives no edge points.
+        #[derive(Debug)]
+        struct Held {
+            record: Brep,
+            points: bool,
+        }
+
+        /// `b` held by [`Held`]: the router asks its queries, not its record.
+        fn hold(b: &Body, points: bool) -> Body {
+            Body::held(std::sync::Arc::new(Held { record: b.record().clone(), points }))
+        }
+
+        impl HeldBody for Held {
+            fn backend(&self) -> BackendId {
+                BackendId("held")
+            }
+            fn export(&self) -> Result<Exported, BackendError> {
+                Ok(Exported { record: self.record.clone(), history: None })
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn topology(&self) -> Option<Result<HeldTopology, BackendError>> {
+                Some(Ok(solidcraft_kernel::api::topology::of_record(&self.record)))
+            }
+            fn tolerance(&self) -> Option<f64> {
+                Some(self.record.tolerance)
+            }
+            fn queries(&self) -> Option<Result<Box<dyn HeldQueries + '_>, BackendError>> {
+                Some(Ok(Box::new(Asked(Query::new(&self.record), self.points))))
+            }
+        }
+
+        /// [`Held`]'s queries: the record's.
+        struct Asked<'a>(Query<'a>, bool);
+
+        fn ix(id: u64) -> Option<usize> {
+            usize::try_from(id).ok()
+        }
+
+        fn v(p: [f64; 3]) -> Vec3 {
+            Vec3::new(p[0], p[1], p[2])
+        }
+
+        fn arr(p: Vec3) -> [f64; 3] {
+            [p.x, p.y, p.z]
+        }
+
+        impl HeldQueries for Asked<'_> {
+            fn edge_at(&self, edge: u64, t: f64) -> Option<([f64; 3], [f64; 3])> {
+                self.0.edge_at(ix(edge)?, t).map(|(p, d)| (arr(p), arr(d)))
+            }
+            fn edge_interval(&self, edge: u64) -> Option<[f64; 2]> {
+                self.0.edge_interval(ix(edge)?)
+            }
+            fn edge_faces(&self, edge: u64) -> Vec<u64> {
+                ix(edge).map(|e| self.0.edge_faces(e).into_iter().map(|f| f as u64).collect()).unwrap_or_default()
+            }
+            fn edge_is_line(&self, edge: u64) -> bool {
+                ix(edge).is_some_and(|e| self.0.edge_is_line(e))
+            }
+            fn edge_points(&self, edge: u64, sag: f64) -> Option<Vec<(f64, [f64; 3])>> {
+                let points = self.0.edge_points(ix(edge)?, sag)?;
+                self.1.then(|| points.into_iter().map(|(t, p)| (t, arr(p))).collect())
+            }
+            fn outline_stretches(&self, view: [f64; 3], size: f64) -> Result<Vec<OutlineStretch>, QueryRefused> {
+                self.0.outline_stretches(v(view), size)
+            }
+            fn edge_distance(&self, edge: u64, point: [f64; 3], sag: f64) -> Option<f64> {
+                self.0.edge_distance(ix(edge)?, v(point), sag)
+            }
+            fn face_uv(&self, face: u64, point: [f64; 3], accept: f64) -> Option<[f64; 2]> {
+                self.0.face_uv(ix(face)?, v(point), accept)
+            }
+            fn face_normal(&self, face: u64, uv: [f64; 2]) -> Option<[f64; 3]> {
+                self.0.face_normal(ix(face)?, uv).map(arr)
+            }
+            fn face_contains(&self, face: u64, point: [f64; 3], accept: f64) -> bool {
+                ix(face).is_some_and(|f| self.0.face_contains(f, v(point), accept))
+            }
+            fn faces_at(&self, point: [f64; 3], accept: f64) -> Vec<(f64, u64)> {
+                self.0.faces_at(v(point), accept).into_iter().map(|(d, f)| (d, f as u64)).collect()
+            }
+            fn faces_against(&self, normal: [f64; 3], samples: &[([f64; 3], [f64; 3])], accept: f64) -> Vec<u64> {
+                let samples: Vec<(Vec3, Vec3)> = samples.iter().map(|(p, d)| (v(*p), v(*d))).collect();
+                self.0.faces_against(v(normal), &samples, accept).into_iter().map(|f| f as u64).collect()
+            }
+            fn ray(&self, origin: [f64; 3], direction: [f64; 3], accept: f64, reach: f64) -> Result<Vec<(f64, u64, [f64; 3])>, u64> {
+                let hits = self.0.ray(v(origin), v(direction), accept, reach).map_err(|f| f as u64)?;
+                Ok(hits.into_iter().map(|(t, f, p)| (t, f as u64, arr(p))).collect())
+            }
+            fn ray_known(&self, origin: [f64; 3], direction: [f64; 3], accept: f64, reach: f64) -> (Vec<(f64, u64, [f64; 3])>, Option<u64>) {
+                let (hits, untested) = self.0.ray_known(v(origin), v(direction), accept, reach);
+                (hits.into_iter().map(|(t, f, p)| (t, f as u64, arr(p))).collect(), untested.map(|f| f as u64))
+            }
+            fn cylinder_angle_in_v(&self, face: u64) -> Option<bool> {
+                self.0.cylinder_angle_in_v(ix(face)?)
+            }
+            fn cylinder_axial_extent(&self, face: u64, tolerance: f64) -> Option<AxialExtent> {
+                self.0.cylinder_axial_extent(ix(face)?, tolerance)
+            }
+            fn face_point(&self, face: u64, uv: [f64; 2]) -> Option<[f64; 3]> {
+                self.0.face_point(ix(face)?, uv).map(arr)
+            }
+            fn closest_in_ball_known(&self, center: [f64; 3], radius: f64, accept: f64) -> (Option<(f64, u64, [f64; 3])>, Vec<u64>) {
+                let (closest, untested) = self.0.closest_in_ball_known(v(center), radius, accept);
+                (closest.map(|(d, f, p)| (d, f as u64, arr(p))), untested.into_iter().map(|f| f as u64).collect())
+            }
+            fn sharp_edge_side(&self, edge: u64, min_angle_rad: f64, accept: f64) -> Option<bool> {
+                self.0.sharp_edge_side(ix(edge)?, min_angle_rad, accept)
+            }
+            fn sharp_convex_edges(&self, min_angle_rad: f64, accept: f64) -> Vec<(u64, [f64; 2])> {
+                self.0.sharp_convex_edges(min_angle_rad, accept).into_iter().map(|(e, span)| (e as u64, span)).collect()
+            }
+            fn point_near_edges(&self, edges: &[(u64, [f64; 2])], p: [f64; 3], margin: f64) -> bool {
+                let mapped: Vec<(usize, [f64; 2])> = edges.iter().filter_map(|&(e, span)| Some((ix(e)?, span))).collect();
+                !mapped.is_empty() && self.0.point_near_edges(&mapped, v(p), margin)
+            }
+        }
+
+        /// A 2 mm plate with a row of eight holes, then eight more beside them: the walls found are
+        /// the ones found before, the new holes' and no others, for a fraction of the samplings.
+        /// Bodies another kernel holds give the same walls, asked of that kernel, its edge points
+        /// or none.
+        #[test]
+        fn walls_sample_each_outline_edge_once() {
+            let cut = |a: Body, x: f64, y: f64| {
+                let tool = cylinder(Vec3::new(x, y, -1.0), Vec3::Z, 2.0, 4.0).expect("a hole");
+                boolean(&a, &tool, BoolOp::Cut).expect("the cut").expect("a plate is left")
+            };
+            let xs: Vec<f64> = (1..=8).map(|i| f64::from(i) * 10.0).collect();
+            let plate = box_solid(Vec3::ZERO, Vec3::new(90.0, 20.0, 2.0)).expect("plate");
+            let was = xs.iter().fold(plate, |b, x| cut(b, *x, 6.0));
+            let now = xs.iter().fold(was.clone(), |b, x| cut(b, *x, 14.0));
+            let tol = (was.size() * 1e-7).clamp(1e-7, 1e-3);
+            let (before, sampled_before) = walls_before(&was, &now, tol);
+            SAMPLED.with(|n| n.set(0));
+            let found = walls(&was, &now, tol);
+            let sampled = SAMPLED.with(std::cell::Cell::get);
+            assert_eq!(found, before);
+            let plane = |f: &usize| matches!(now.record().faces[*f].surface, Surface::Plane { .. } | Surface::PlaneThrough { .. });
+            assert!(!found.is_empty() && !found.iter().any(plane), "{found:?}");
+            println!("walls: {sampled} outline edges sampled, {sampled_before} before");
+            assert!(sampled * 3 <= sampled_before, "sampled {sampled}, before {sampled_before}");
+            assert_eq!(walls(&hold(&was, true), &hold(&now, true), tol), found, "held");
+            assert_eq!(walls(&hold(&was, false), &now, tol), found, "held, with no edge points");
+        }
     }
 }

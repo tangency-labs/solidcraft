@@ -1,1 +1,0 @@
-blend: a small chamfer on a steep slanted edge of a round part has its set size wherever the seam of the round wall lies (#37468)
