@@ -42384,6 +42384,83 @@ fn an_equal_chamfer_round_the_end_of_a_slope_between_two_rounds_builds_up_to_the
     }
 }
 
+/// #40839: just below the fold limit `round * tan(22.5 deg)` (1.24264 for R=3, 0.82843 for R=2)
+/// on [`slope_end_part`], an equal chamfer of the five slope-end edges either failed in
+/// `ball_regular` with a clamped-UV offset across the round's closed-turn extension or built a
+/// closed solid whose slope-side rails failed level-2 validation (`Test #15 Bad Repeated CPts`
+/// and `Test #13/#14 Bad CurveCusp`), surfacing as `NotSolid`. Near-fold sizes must build to the
+/// closed-form volume of [`slope_end_chamfer_volume`] and pass `CheckLevel::All`, and sizes right
+/// at the limit must never fail as `NotSolid`.
+#[test]
+fn an_equal_chamfer_round_a_slope_end_just_below_the_fold_limit_builds_or_refuses_cleanly() {
+    all_fixes();
+    for (round, d) in [(3.0, 1.235), (3.0, 1.238), (3.0, 1.24), (2.0, 0.827)] {
+        let case = format!("round {round}, chamfer {d}");
+        let (body, edges) = slope_end_part(round);
+        let part = volume(&body);
+        assert!(
+            rel(part, slope_end_part_volume(round)) < 1e-8,
+            "{case}: {part}"
+        );
+        blend(&body, Blend::Chamfer, &edges, &[d], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{case}: {report:?}");
+        let (_, made) = kernel_copy(&body);
+        assert_eq!(
+            (
+                made.face_list().len(),
+                body.to_record().unwrap().0.shells.len(),
+            ),
+            (14, 1),
+            "{case}"
+        );
+        let (mut planes, mut defined) = (0, 0);
+        for &f in made.face_list() {
+            let surface = made.face(f).unwrap().surface.as_ref().unwrap();
+            planes += usize::from(matches!(surface.kind(), SurfaceKind::Plane(_)));
+            defined += usize::from(matches!(
+                surface.procedural_blend(),
+                Some(BlendRef::Procedural(_))
+            ));
+        }
+        assert_eq!((planes, defined), (10, 2), "{case}");
+        let want = slope_end_part_volume(round) - slope_end_chamfer_volume(round, d);
+        let got = volume(&body);
+        assert!(rel(got, want) < 1e-8, "{case}: {got}, not {want}");
+    }
+    // 0.00064 mm under the fold limit for R=3 (1.24264): must either build cleanly or refuse
+    // without failing as NotSolid, leaving the body unchanged.
+    for (round, d) in [(3.0, 1.242)] {
+        let case = format!("round {round}, chamfer {d}");
+        let (body, edges) = slope_end_part(round);
+        let part = volume(&body);
+        match blend(&body, Blend::Chamfer, &edges, &[d], &[], Corners::Filled) {
+            Ok(_) => {
+                let report = body.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{case}: {report:?}");
+                let want = slope_end_part_volume(round) - slope_end_chamfer_volume(round, d);
+                let got = volume(&body);
+                assert!(rel(got, want) < 1e-8, "{case}: {got}, not {want}");
+            }
+            Err(e) => {
+                assert!(
+                    !matches!(e, Error::NotSolid) && e.not_solid_test().is_none(),
+                    "{case}: returned NotSolid: {e:?}"
+                );
+                assert!(
+                    matches!(
+                        e,
+                        Error::NoRoom | Error::TooLarge { .. } | Error::BlendNotCertified { .. }
+                    ),
+                    "{case}: unexpected error: {e:?}"
+                );
+                assert_eq!(volume(&body).to_bits(), part.to_bits(), "{case}");
+            }
+        }
+    }
+}
+
 /// #36151: as [`an_open_edge_whose_wedge_varies_keeps_its_chamfer_setback_everywhere`] and its
 /// two-distance twin, on a closed rim of one edge: the hole leans through the block's middle,
 /// its rim a whole ellipse whose wedge runs from 60 to 120 degrees and back. A closed chain was
