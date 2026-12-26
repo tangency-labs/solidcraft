@@ -6779,6 +6779,66 @@ fn attached_section_retains_direction_owner_and_position_across_views() {
     assert_eq!(s.section.len(), 2);
 }
 
+/// Two boxes, `A` and `B`, and two planes through both, `Low` at Z = 5 and `High` at Z = 15.
+fn two_boxes_and_two_planes() -> Session {
+    let mut s = Session::default();
+    for (name, x) in [("A", 0), ("B", 30)] {
+        run(&mut s, "solid.box", json!({"body_name":name,"corner":[x,0,0],"length":20,"width":20,"height":20}));
+    }
+    for (name, z) in [("Low", 5), ("High", 15)] {
+        run(&mut s, "construct.plane.offset", json!({"name":name,"base":"XY","offset":z}));
+    }
+    s
+}
+
+/// Four saved sections in one place, which follow the plane or are fixed there and cut one box or
+/// the other: each is found as itself on show, each has a plane of its own beside the others, and
+/// deleting one takes its own plane.
+#[test]
+fn saved_sections_in_one_place_are_told_apart_by_reference_and_bodies() {
+    let mut s = two_boxes_and_two_planes();
+    let all = [("Follows, A", true, "A"), ("Follows, B", true, "B"), ("Fixed, A", false, "A"), ("Fixed, B", false, "B")];
+    for (name, follow, body) in all {
+        run(&mut s, "inspect.section", json!({"plane":"Low","follow":follow,"scope":{"include":[body]},"save":name}));
+    }
+    for (name, ..) in all {
+        run(&mut s, "inspect.section.show", json!({"section":name}));
+        assert_eq!(run(&mut s, "inspect.section.list", json!({}))["shown"], name);
+    }
+    run(&mut s, "inspect.section", json!({"clear":true}));
+    for _ in 0..2 {
+        for (name, ..) in all {
+            run(&mut s, "inspect.section.show", json!({"section":name,"add":true}));
+        }
+        assert_eq!((s.section.len(), s.section_scopes.len(), s.section_sources.len()), (4, 4, 2));
+    }
+    run(&mut s, "inspect.section.delete", json!({"section":"Fixed, A"}));
+    let left: Vec<_> = s.section.iter().map(|c| (s.section_sources.contains_key(&c.id), s.section_scopes[&c.id].cuts("A"))).collect();
+    assert_eq!(left, [(true, true), (true, false), (false, false)]);
+}
+
+/// A plane that follows a reference keeps the bodies it cuts when it is saved as a copy, attached
+/// to another plane, and let go.
+#[test]
+fn a_plane_keeps_its_bodies_as_its_reference_changes() {
+    let mut s = two_boxes_and_two_planes();
+    let only_a = solidcraft_doc::saved_sections::SectionScope::Include(["A".to_string()].into());
+    let kept = |s: &Session, name: &str| {
+        let plane = &s.doc.saved_sections.iter().find(|x| x.name == name).unwrap().planes[0];
+        (plane.origin.z, plane.attachment.is_some(), plane.scope.clone())
+    };
+    run(&mut s, "inspect.section", json!({"plane":"Low","follow":true,"scope":{"include":["A"]},"save":"Inside"}));
+    run(&mut s, "inspect.section.save", json!({"name":"Copy"}));
+    assert_eq!(kept(&s, "Copy"), (5., true, only_a.clone()));
+    for (follow, what) in [(true, "attached to another plane"), (false, "let go")] {
+        run(&mut s, "inspect.section", json!({"plane":"High","follow":follow,"replace":1,"save":"Inside"}));
+        assert_eq!(kept(&s, "Inside"), (15., follow, only_a.clone()), "{what}");
+        assert_eq!((s.section_scopes.get(&1), s.section_sources.contains_key(&1)), (Some(&only_a), follow), "{what}");
+        assert_eq!(run(&mut s, "inspect.section.list", json!({}))["shown"], "Inside", "{what}");
+    }
+    assert_eq!(kept(&s, "Copy"), (5., true, only_a));
+}
+
 #[test]
 fn a_section_that_follows_a_plane_and_cuts_one_body_keeps_both() {
     let mut s = Session::default();

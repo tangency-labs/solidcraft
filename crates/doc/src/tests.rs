@@ -723,10 +723,9 @@ fn boundary_fill_classifies_cells_on_exact_surfaces() {
     assert_eq!(model.state().bodies.len(), 1, "the original tool is kept on failure");
 }
 
-#[test]
-fn saved_section_attachment_survives_an_older_writers_name_based_round_trip() {
+/// The saved section `Bore`: one plane that follows a construction plane and cuts what `scope` says.
+fn section_that_follows_a_plane(scope: crate::saved_sections::SectionScope) -> SavedSection {
     use crate::saved_sections::{SectionAttachment, SectionGeometry, SectionSupport};
-    use serde_json::json;
     let support = SectionSupport { component: 0, path: vec![], feature: 7, output: None, geometry: SectionGeometry::Plane, label: "Datum".into() };
     let attachment = SectionAttachment {
         support,
@@ -737,16 +736,35 @@ fn saved_section_attachment_survives_an_older_writers_name_based_round_trip() {
         last_support: IDENTITY,
         stale: false,
     };
-    let plane = SavedSectionPlane {
-        id: 1,
-        origin: Vec3::ZERO,
-        normal: Vec3::Z,
-        hidden: false,
-        slice: None,
-        scope: Default::default(),
-        attachment: Some(Box::new(attachment)),
-    };
-    let saved = SavedSection { id: 8, name: "Bore".into(), planes: vec![plane], hatch: true };
+    let attachment = Some(Box::new(attachment));
+    let plane = SavedSectionPlane { id: 1, origin: Vec3::ZERO, normal: Vec3::Z, hidden: false, slice: None, scope, attachment };
+    SavedSection { id: 8, name: "Bore".into(), planes: vec![plane], hatch: true }
+}
+
+/// A plane that follows a reference and cuts chosen bodies is written and read with both. The
+/// design groups its list under `sections` as soon as one plane has chosen bodies, and reads the
+/// plain list with both as well.
+#[test]
+fn a_saved_plane_keeps_its_reference_and_its_bodies() {
+    use crate::saved_sections::SectionScope;
+    for scope in [SectionScope::Include(["Housing".to_string()].into()), SectionScope::Exclude(["Shaft".to_string()].into())] {
+        let saved = section_that_follows_a_plane(scope);
+        let mut doc = Document::new("Sections");
+        doc.saved_sections = vec![saved.clone()];
+        let mut raw: serde_json::Value = serde_json::from_str(&doc.to_json()).unwrap();
+        let list = raw["saved_sections"]["sections"].clone();
+        let plane = &list[0]["planes"][0];
+        assert!(plane["attachment"].is_object() && plane["scope"].is_object(), "{raw}");
+        assert_eq!(Document::from_json(&raw.to_string()).unwrap().saved_sections, [saved.clone()], "grouped");
+        raw["saved_sections"] = list;
+        assert_eq!(Document::from_json(&raw.to_string()).unwrap().saved_sections, [saved], "plain");
+    }
+}
+
+#[test]
+fn saved_section_attachment_survives_an_older_writers_name_based_round_trip() {
+    use serde_json::json;
+    let saved = section_that_follows_a_plane(Default::default());
     let file = json!({"saved_sections":[saved]});
     // Before Follow reference, a section had a name and only its planes had ids.
     let mut legacy = json!({"saved_sections":[{"name":"Bore","planes":[{"id":1,"origin":[0.,0.,0.],"normal":[0.,0.,1.]}],"hatch":true}]});
