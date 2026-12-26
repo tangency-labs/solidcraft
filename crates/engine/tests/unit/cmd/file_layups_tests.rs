@@ -3,7 +3,8 @@
 //! the published schemas. Every expected value is one the text states, or a sum of such values.
 
 use serde_json::{Value, json};
-use solidcraft_engine::Session;
+
+use crate::Session;
 
 /// The washer: the part #12 of the formation #11 with the solid #99, millimetres (#1), radians (#2)
 /// and the context #5 of both.

@@ -92,6 +92,13 @@ pub fn mentioned(text: &str) -> bool {
     p21::names_any(text, &names)
 }
 
+/// Whether `e` is a layup's table or layer. What it is made of are plies, not the parts of an
+/// assembly.
+#[must_use]
+pub fn holds_plies(e: &Entity) -> bool {
+    e.records.iter().any(|r| [LAYER, ASSEMBLY_LAYER].contains(&r.name.as_str()) || TABLES.iter().any(|(t, _)| *t == r.name))
+}
+
 /// Every layup `ex` describes.
 #[must_use]
 pub fn read(ex: &Exchange) -> FileLayups {

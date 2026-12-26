@@ -11673,6 +11673,11 @@ fn a_layup_comes_with_its_parts_bodies() {
     assert_eq!(layups_of(&washer, None), vec![(Some(12), 1, vec![(0, false, false)])]);
     let (plain, with) = (step_import(WASHER).unwrap(), step_import(&washer).unwrap());
     assert_eq!((with.bodies.len(), with.warnings, with.report.issues), (plain.bodies.len(), plain.warnings, plain.report.issues));
+    // A ply with a solid of its own is no part of the assembly: that is still said.
+    let solid_ply = "#520=PRODUCT_DEFINITION_SHAPE('','',#506);\n#521=SHAPE_DEFINITION_REPRESENTATION(#520,#522);\n\
+                     #522=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#99),#5);\n";
+    let with = step_import(&stating(&washer, solid_ply)).unwrap();
+    assert!(with.warnings.iter().any(|w| w.contains("(first #506, \"Ply 1\"): their assembly structure is left out")), "{:?}", with.warnings);
 
     let axes = "#5092=DIRECTION('',(0.,0.,1.));\n#5093=DIRECTION('',(-1.,0.,0.));\n";
     let row = mapped_cube_row(&(MAPPED_CUBE_PRODUCT.to_string() + axes + &one_ply(6000, 93, 92)))

@@ -1928,8 +1928,17 @@ impl Reader {
     /// whether some of them are components of one another in a loop (the rest hang off a missing or looping parent).
     fn products_no_root_reaches(&self, roots: &[u64]) -> (Vec<u64>, bool) {
         let child_of = |nauo: &u64| self.ex.get(*nauo).and_then(|e| e.params().get(4)).and_then(Param::as_ref_id);
-        let mut reached: HashSet<u64> = roots.iter().copied().collect();
-        let mut todo: Vec<u64> = roots.to_vec();
+        // A layup's plies hang off its layers, which are no products. [`layups`] lists them, so only one with a solid of
+        // its own has something left out.
+        let has_solid = |pd: &u64| {
+            let reps = self.pd_reps.get(pd).map(|reps| self.rep_closure(reps)).unwrap_or_default();
+            let mut items = reps.iter().filter_map(|r| self.reps.get(r)).flat_map(|(items, _)| items).filter_map(|i| self.ex.get(*i));
+            items.any(|e| solidcore_step::topology::is_solid_item(e.name()) || tessellated::is_item(e))
+        };
+        let layers = self.children.iter().filter(|(parent, _)| self.ex.get(**parent).is_some_and(solidcore_step::layups::holds_plies));
+        let plies = layers.flat_map(|(_, used)| used).filter_map(child_of).filter(|pd| !has_solid(pd));
+        let mut todo: Vec<u64> = roots.iter().copied().chain(plies).collect();
+        let mut reached: HashSet<u64> = todo.iter().copied().collect();
         while let Some(pd) = todo.pop() {
             for child in self.children.get(&pd).into_iter().flatten().filter_map(child_of) {
                 if reached.insert(child) {
