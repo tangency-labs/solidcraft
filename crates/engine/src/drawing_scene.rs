@@ -688,6 +688,19 @@ pub fn has_pickable_lines(s: &Session, view: u64) -> bool {
 
 /// [`line_at`], drawing the sheet's views out of date first when `draw`, else leaving them out.
 fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool, prefer_hidden: bool) -> Result<Option<LineHit>> {
+    Ok(lines_in(s, sheet, point_mm, band_mm, draw, prefer_hidden, true)?.into_iter().next())
+}
+
+/// Every line of the view under `point_mm` within `band_mm`, nearest first (the first is [`line_at`]'s),
+/// drawing the sheet's views out of date first when `draw`. A filleted edge draws strokes almost on top
+/// of each other, so a tool that can use only some of them (Center Mark) takes the nearest it can.
+pub fn lines_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool) -> Result<Vec<LineHit>> {
+    lines_in(s, sheet, point_mm, band_mm, draw, false, false)
+}
+
+/// With `prefer_hidden`, the first is the hidden line there, when there is one. `only_first` leaves out
+/// the others.
+fn lines_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool, prefer_hidden: bool, only_first: bool) -> Result<Vec<LineHit>> {
     let d = s.drawing(CMD)?.clone();
     let answer = if draw {
         extract(s, sheet)?;
@@ -697,17 +710,17 @@ fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool
         extract(s, sheet)?
     };
     let views: Vec<SheetObject> = answer.objects.iter().filter(|o| o.kind == ObjectKind::View).copied().collect();
-    let Some(view) = hit(&views, point_mm, band_mm).map(|h| h.object) else { return Ok(None) };
+    let Some(view) = hit(&views, point_mm, band_mm).map(|h| h.object) else { return Ok(Vec::new()) };
     // Following the pointer, a view out of date has no lines until it is drawn beside the window.
     // A drawing held until it is updated draws nothing meanwhile: there, as for a click, the lines
     // picked are those the view shows, of the model as it was.
     let drawing_soon = !draw && !held(s, &d) && answer.stale.contains(&view);
     if drawing_soon || !answer.views.iter().any(|v| v.view == view && v.status == Status::Drawn) {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let centre = views_on(s, &d, sheet)?.into_iter().find(|(id, ..)| *id == view).map(|(.., centre)| centre);
-    let (Some(centre), Some(entry)) = (centre, s.drawing_scenes.views.get(&view)) else { return Ok(None) };
-    let Drawn { group: Some(group), owners: Some(owners), .. } = &entry.drawn else { return Ok(None) };
+    let (Some(centre), Some(entry)) = (centre, s.drawing_scenes.views.get(&view)) else { return Ok(Vec::new()) };
+    let Drawn { group: Some(group), owners: Some(owners), .. } = &entry.drawn else { return Ok(Vec::new()) };
     // The group is centred on the view, as it was drawn.
     // Break marks and section outlines can touch a genuine model edge. Only strokes with a
     // model source compete for a model pick, even when a decoration is painted over that edge.
@@ -722,26 +735,35 @@ fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool
     } else {
         None
     };
-    let Some((at, distance_mm)) = hidden.or_else(|| owners.nearest(&group.items, point, band_mm)) else { return Ok(None) };
-    let Some((shown, source)) = owners.items.get(at).copied().flatten() else { return Ok(None) };
-    let Some(Item::Stroke { path, .. }) = group.items.get(at) else { return Ok(None) };
-    let (shown, source, distance_mm, path) = if prefer_hidden
-        && hidden.is_none()
-        && let Some((back, edge, seg, distance)) = owners.covered_under(shown, point, band_mm, distance_mm)
-    {
-        (back, edge, distance, shifted(&[seg], centre))
-    } else {
-        (shown, source, distance_mm, shifted(path, centre))
+    let found = match hidden {
+        Some(line) => vec![line],
+        None if only_first => owners.nearest(&group.items, point, band_mm).into_iter().collect(),
+        None => owners.within(&group.items, point, band_mm),
     };
-    let Some(body) = owners.bodies.get(shown).cloned() else { return Ok(None) };
     let turn = crate::drawing_dimension_paper::Turn::of(entry.view.rotation);
-    let under = match source {
-        Source::Silhouette { face } => edge_under_outline(s, entry, &body, face, &shifted(&path, Vec2::ZERO - centre), point, draw),
-        Source::Edge { .. } => None,
-    };
-    // Only a tangent edge is left undrawn under an outline: a drawn edge covers it.
-    let source = under.map_or(source, |edge| Source::Edge { edge, tangent: true });
-    Ok(Some(LineHit { view, body, source, distance_mm, path, turn }))
+    let mut lines = Vec::new();
+    for (at, distance_mm) in found {
+        let Some((shown, source)) = owners.items.get(at).copied().flatten() else { continue };
+        let Some(Item::Stroke { path, .. }) = group.items.get(at) else { continue };
+        // Moved as the sheet draws it ([`moved`]).
+        let (shown, source, distance_mm, path) = if prefer_hidden
+            && hidden.is_none()
+            && let Some((back, edge, seg, distance)) = owners.covered_under(shown, point, band_mm, distance_mm)
+        {
+            (back, edge, distance, shifted(&[seg], centre))
+        } else {
+            (shown, source, distance_mm, shifted(path, centre))
+        };
+        let Some(body) = owners.bodies.get(shown).cloned() else { continue };
+        let under = match source {
+            Source::Silhouette { face } => edge_under_outline(s, entry, &body, face, &shifted(&path, Vec2::ZERO - centre), point, draw),
+            Source::Edge { .. } => None,
+        };
+        // Only a tangent edge is left undrawn under an outline: a drawn edge covers it.
+        let source = under.map_or(source, |edge| Source::Edge { edge, tangent: true });
+        lines.push(LineHit { view, body, source, distance_mm, path, turn });
+    }
+    Ok(lines)
 }
 
 /// How near on paper, in mm, a model edge lies to a torus's outline to run along it.
@@ -1388,9 +1410,10 @@ pub fn as_shown(s: &mut Session, d: &Drawing, sheet: u64) -> Result<SheetScene> 
         record_built(s, d, built.recorded);
         return Ok(built.scene);
     }
-    extract(s, sheet)?;
+    // A file or a reply leaves out no text: here a font to fall back to is waited for.
+    extract_waiting(s, sheet, true)?;
     settle(s, d);
-    let shown = extract(s, sheet)?;
+    let shown = extract_waiting(s, sheet, true)?;
     // A held view's dimensions, notes and balloons are out of date with it: listed after the views,
     // never read again here against its old lines. `stale_dimensions`, `stale_notes` and
     // `stale_balloons` hold those of the views up to date, each list one kind, as do the sheet's
@@ -1637,6 +1660,25 @@ impl Owners {
             }
         });
         best
+    }
+
+    /// Every model stroke within `band` of `point` and how far each is, nearest first: of two as near, the
+    /// one painted later first. The first is [`Owners::nearest`]'s.
+    fn within(&self, items: &[Item], point: Vec2, band: f64) -> Vec<(usize, f64)> {
+        let mut found: Vec<(usize, f64)> = Vec::new();
+        self.pick_runs(items, point, band, |first, count| {
+            let Some(rest) = items.get(first..) else { return };
+            for (i, item) in rest.iter().take(count).enumerate() {
+                let at = first + i;
+                if self.items.get(at).is_some_and(Option::is_some)
+                    && let Some((_, distance)) = nearest_indexed_stroke(std::iter::once((at, item)), point, band)
+                {
+                    found.push((at, distance));
+                }
+            }
+        });
+        found.sort_by(|(a, near_a), (b, near_b)| near_a.total_cmp(near_b).then(b.cmp(a)));
+        found
     }
 
     /// Visit candidate runs by start and length. Keep small views on the scan and bound the
@@ -4895,12 +4937,18 @@ pub fn standing(s: &mut Session, d: &Drawing) -> Standing {
 /// Sheet `sheet` of the drawing open, as the provider last drew it: at once, as nothing is drawn
 /// here. The first call for a sheet gives its border, with every view out of date.
 pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
+    extract_waiting(s, sheet, false)
+}
+
+/// [`extract`]; `wait`: the fonts its texts fall back to are searched for here, as [`build`] does,
+/// for a reader that keeps what it gets ([`as_shown`]).
+fn extract_waiting(s: &mut Session, sheet: u64, wait: bool) -> Result<SheetView> {
     forget_closed(s);
     let d = s.drawing(CMD)?.clone();
     let state = s.world_state()?;
     let lettering = Lettering::of(s, &d);
     let on = views_on(s, &d, sheet)?;
-    let handed_back = set_waiting_dimensions(s, &d, &on, &state, &lettering);
+    let handed_back = set_waiting_dimensions(s, &d, &on, &state, &lettering, wait);
     let revision = s.revision;
     let has_marks = !d.centre_marks.is_empty()
         || !d.centre_lines.is_empty()
@@ -4928,10 +4976,10 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
         Some(last) => (last.cells.clone(), last.text.clone(), last.notes.clone(), last.labels.clone(), last.tables.clone(), false),
         None => {
             let cells = cell_texts(s, &d, sheet);
-            let (text, block_pending) = block_text(record, &lettering, &cells, false)?;
-            let (notes, notes_pending) = sheet_texts(s, &d, sheet, &lettering, false);
-            let (labels, labels_pending) = view_labels(&d, d.views.iter().map(|v| &**v).filter(|v| labels_on(&d, v, sheet)), &lettering, false);
-            let tables = sheet_tables(s, &d, record, &lettering, false);
+            let (text, block_pending) = block_text(record, &lettering, &cells, wait)?;
+            let (notes, notes_pending) = sheet_texts(s, &d, sheet, &lettering, wait);
+            let (labels, labels_pending) = view_labels(&d, d.views.iter().map(|v| &**v).filter(|v| labels_on(&d, v, sheet)), &lettering, wait);
+            let tables = sheet_tables(s, &d, record, &lettering, wait);
             let pending = block_pending || notes_pending || labels_pending || tables.pending;
             (cells, Arc::new(text), Arc::new(notes), Arc::new(labels), Arc::new(tables), pending)
         }
@@ -5390,9 +5438,10 @@ type ShownFor = (Arc<ModelState>, std::result::Result<ShownSet, Unmeasured>);
 pub struct Job(Work);
 
 enum Work {
-    View(ViewJob),
-    Picture(PictureJob),
-    Image(images::ImageJob),
+    // Boxed as in `Worked`: a view's and a picture's job each carry a session, about 16 KB.
+    View(Box<ViewJob>),
+    Picture(Box<PictureJob>),
+    Image(Box<images::ImageJob>),
 }
 
 /// A job's work, for [`finish`].
@@ -5459,7 +5508,7 @@ struct ViewJob {
 }
 
 /// What a job was asked from: its request, the view as it resolved, and the session's world state,
-/// revision and the drawing's lettering then.
+/// revision, model revision and the drawing's lettering then.
 struct Ticket {
     request: u64,
     drawing: u64,
@@ -5467,6 +5516,8 @@ struct Ticket {
     resolved: DrawnView,
     state: Arc<ModelState>,
     revision: u64,
+    /// [`Session::model_revision`]: what a selection, a hide or a section leaves alone.
+    model_revision: u64,
     lettering: Lettering,
 }
 
@@ -5604,10 +5655,10 @@ pub fn begin(s: &mut Session) -> Option<Job> {
     match next(s, &d, &on, &state)? {
         Next::View(id, view) => {
             let near = neighbours(&d, id, &s.drawing_scenes.boxes(&on));
-            Some(Job(Work::View(job_for(s, &d, id, view.clone(), state, near))))
+            Some(Job(Work::View(Box::new(job_for(s, &d, id, view.clone(), state, near)))))
         }
-        Next::Images => images::job(s).map(|job| Job(Work::Image(job))),
-        Next::PictureSetup(waiting) => picture_job(s, waiting, &state).map(|job| Job(Work::Picture(job))),
+        Next::Images => images::job(s).map(|job| Job(Work::Image(Box::new(job)))),
+        Next::PictureSetup(waiting) => picture_job(s, waiting, &state).map(|job| Job(Work::Picture(Box::new(job)))),
         Next::Dimensions(_) | Next::Fills | Next::Sketches | Next::Bands => None,
     }
 }
@@ -5647,13 +5698,16 @@ fn job_for(s: &mut Session, d: &Arc<Drawing>, id: u64, view: DrawnView, state: A
     } else {
         (None, None)
     };
-    let ticket = Ticket { request, drawing: d.id, view: id, resolved: view, state, revision: s.revision, lettering };
+    let ticket =
+        Ticket { request, drawing: d.id, view: id, resolved: view, state, revision: s.revision, model_revision: s.model_revision(), lettering };
     ViewJob { copy, refused, later, placed, base, drawing: d.clone(), ticket, shown, prepared, section_prepared, neighbours }
 }
 
 /// Takes a job's work into the cache when it is for its latest request and nothing it was asked from
-/// has changed since. Otherwise it is dropped and nothing changes, but for the bodies a view's job
-/// prepared, kept for the next view (`Cache::take_back`). Says whether it was taken.
+/// has changed since. A change that only moves what is shown (a selection, a hide, a section) is not
+/// one: the lines are of the model, and a view that follows the design's eyes resolves differently.
+/// Otherwise it is dropped and nothing changes, but for the bodies a view's job prepared, kept for
+/// the next view (`Cache::take_back`). Says whether it was taken.
 pub fn finish(s: &mut Session, done: Done) -> bool {
     forget_closed(s);
     let drawing = match &done.0 {
@@ -5682,7 +5736,8 @@ pub fn finish(s: &mut Session, done: Done) -> bool {
 }
 
 /// [`finish`] for a view's lines: nothing they were asked from has changed, the drawing, the model
-/// and the view as it resolves.
+/// (by [`Session::model_revision`], so a selection or a hide doesn't throw the lines away) and the
+/// view as it resolves.
 fn finish_view(s: &mut Session, done: ViewDone) -> bool {
     let ViewDone { ticket, drawn, shows, dimensions, lines, marks, shown, prepared, section_prepared } = done;
     if s.drawing_scenes.requested != Some(ticket.request) {
@@ -5690,9 +5745,12 @@ fn finish_view(s: &mut Session, done: ViewDone) -> bool {
         return false;
     }
     s.drawing_scenes.requested = None;
-    // Any change to the document since, even one undone, moves the revision: so the drawing, its
-    // dimensions' records and its lettering (units, font, language) are as they were.
-    let holds = s.revision == ticket.revision
+    // Any change to the document since, even one undone, moves the model revision: so the drawing,
+    // its dimensions' records and its lettering (units, font, language) are as they were. What is
+    // only shown differently (selection, hidden items, a section) moves the revision alone: the view
+    // as it resolves says whether the design's eyes matter to it. The dimensions are kept at the
+    // full `ticket.revision`, so a record that reads the document is read again after such a change.
+    let holds = s.model_revision() == ticket.model_revision
         && s.world_state().is_ok_and(|state| Arc::ptr_eq(&state, &ticket.state))
         && s.drawing(CMD).ok().and_then(|d| drawn_view(s, d, ticket.view).ok()).is_some_and(|view| view == ticket.resolved);
     if !holds {
@@ -5843,7 +5901,14 @@ pub(crate) fn finish_new_section(s: &mut Session, staged: StagedSection) {
 /// answered: one read of those alone, kept only when its text is set, so a text still waiting
 /// changes nothing. Says whether it handed any back to its view's job: that text still waits, though
 /// its view, now out of date, no longer counts it.
-fn set_waiting_dimensions(s: &mut Session, d: &Drawing, on: &[(u64, DrawnView, Vec2)], state: &Arc<ModelState>, lettering: &Lettering) -> bool {
+fn set_waiting_dimensions(
+    s: &mut Session,
+    d: &Drawing,
+    on: &[(u64, DrawnView, Vec2)],
+    state: &Arc<ModelState>,
+    lettering: &Lettering,
+    wait: bool,
+) -> bool {
     let revision = s.revision;
     let waiting = s.drawing_scenes.waiting_dimensions(d, on, state, lettering, revision);
     // Those of a view whose copy evaluates the design are read again by its job, with its lines.
@@ -5865,7 +5930,7 @@ fn set_waiting_dimensions(s: &mut Session, d: &Drawing, on: &[(u64, DrawnView, V
         let strokes = centre_strokes.get(&view).map_or(&[][..], Vec::as_slice);
         cache.views.get(&view).map_or_else(ViewShape::default, |e| e.drawn.shape(neighbours, strokes))
     };
-    let lines = draw_dimensions(s, Some(&mut ViewSessions::new(s)), d, &waiting, frame, shape, false);
+    let lines = draw_dimensions(s, Some(&mut ViewSessions::new(s)), d, &waiting, frame, shape, wait);
     let set: Vec<(Annotation, DrawnDimension)> = waiting.into_iter().zip(lines).filter(|(_, drawn)| !drawn.pending).collect();
     let cache = &mut s.drawing_scenes;
     for (record, drawn) in set {
@@ -6053,11 +6118,11 @@ struct PictureJob {
 }
 
 /// What a picture's setup was asked from: its request, its view, what the picture is drawn from,
-/// and the session's world state and revision then.
+/// and the session's world state and model revision then.
 struct PictureTicket {
     request: u64,
     drawing: u64,
-    revision: u64,
+    model_revision: u64,
     state: Arc<ModelState>,
     view: u64,
     picture: Picture,
@@ -6107,12 +6172,13 @@ fn picture_job(s: &mut Session, waiting: (u64, Picture, DrawnFrom), state: &Arc<
     let scene = bodies(s, state).0;
     let request = REQUEST.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     s.drawing_scenes.requested = Some(request);
-    let ticket = PictureTicket { request, drawing: s.open_drawing?, revision: s.revision, state: state.clone(), view, picture, from };
+    let ticket = PictureTicket { request, drawing: s.open_drawing?, model_revision: s.model_revision(), state: state.clone(), view, picture, from };
     Some(PictureJob { copy: designed(s), ticket, resolved, grid, scene, others, max_pixel_tests })
 }
 
-/// [`finish`] for a picture's setup: nothing it was asked from has changed, the design, the model,
-/// and what the picture is drawn from. Then [`step`] draws its bands, or it keeps why it can't be
+/// [`finish`] for a picture's setup: nothing it was asked from has changed, the design, the model
+/// (by [`Session::model_revision`], so a selection or a hide doesn't throw the setup away) and what
+/// the picture is drawn from. Then [`step`] draws its bands, or it keeps why it can't be
 /// drawn.
 fn finish_picture(s: &mut Session, done: PictureDone) -> bool {
     let PictureDone { ticket, started } = done;
@@ -6120,7 +6186,7 @@ fn finish_picture(s: &mut Session, done: PictureDone) -> bool {
         return false;
     }
     s.drawing_scenes.requested = None;
-    let holds = s.revision == ticket.revision
+    let holds = s.model_revision() == ticket.model_revision
         && s.world_state().is_ok_and(|state| Arc::ptr_eq(&state, &ticket.state))
         && (s.drawing_scenes.views.get(&ticket.view).zip(s.drawing_scenes.bodies.as_ref()))
             .is_some_and(|(entry, b)| ticket.from.same(&DrawnFrom::of(entry, &b.looks, dpi_now(s))));
