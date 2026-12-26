@@ -205,6 +205,18 @@ impl Bound {
         n.dot(out) > 0.0
     }
 
+    /// How far the tool's surface faces along `n` where it is level with `p`, if it runs along
+    /// `line` there; `None` where it does not.
+    fn faces_along(&self, p: Point3, n: Vec3, line: Vec3) -> Option<f64> {
+        match *self {
+            Self::Behind { z, .. } => (z.dot(line).abs() <= 1e-12).then(|| z.dot(n)),
+            Self::Round { at, axis, .. } => {
+                (axis.dot(line).abs() >= 1.0 - 1e-12).then(|| (p - at).dot(n))
+            }
+            Self::Ball { .. } => None,
+        }
+    }
+
     /// Whether the box `extent` lies wholly inside the tool (`Some(true)`) or wholly outside
     /// it (`Some(false)`), each by more than `tol`; `None` where it may cross its surface.
     fn side_of(&self, extent: &Extent3d, tol: f64) -> Option<bool> {
@@ -1310,20 +1322,35 @@ fn ends_at_a_level(k: &Kernel, b: &Brep, m: &Moved<'_>, f: FaceId) -> Result<boo
     Ok(level > f64::NEG_INFINITY && top - level <= m.tol)
 }
 
-/// Whether the way up from a foot on the face `g`, from the first of the `sides` of the tools to
-/// the second, can lead out of what is over that foot: from the void into the solid (a hole that
-/// closes), or from the solid into the void (a post that leans away).
+/// A point over the foot of a wall that runs along the way of the move.
+struct Foot {
+    /// The face the wall ends on.
+    on: FaceId,
+    /// The wall's outward normal, if it is flat.
+    wall: Option<Vec3>,
+    /// The point, level with the new plane.
+    at: Point3,
+}
+
+/// Whether the way up from the `foot` of a wall, from the first of the `sides` of the tools to
+/// the second, can lead out of what is over that foot, with the wall back past it: from the void
+/// into the solid (a hole that closes), or from the solid into the void (a post that leans away).
 ///
 /// Each of the two needs a surface that the way crosses with the other of them behind it. Out
 /// past the slanted side of a head there is none for a foot beside the shaft, which is in the void:
 /// that side has the solid before it and the void behind.
+///
+/// Nor does a surface that runs along the wall bring it back, if it comes from the side on which
+/// it leaves the other of what the wall has there below (the slanted side of a head, over an
+/// upright side of the hole along its axis: it comes through the solid beside the hole and leaves
+/// the void). Past it there is the same on both sides of the wall.
 fn turns_over(
     k: &Kernel,
     b: &Brep,
     m: &Moved<'_>,
     supports: &[AnalyticSupport],
     tools: &[(Brep, Bound)],
-    g: FaceId,
+    foot: &Foot,
     sides: [&[bool]; 2],
 ) -> Result<bool> {
     let [old, new] = sides;
@@ -1336,18 +1363,26 @@ fn turns_over(
             continue;
         };
         for (((known, (_, bound)), was), is) in supports.iter().zip(tools).zip(old).zip(new) {
-            if (f != g && was == is) || !same_surface(known, &s, m.tol) {
+            if (f != foot.on && was == is) || !same_surface(known, &s, m.tol) {
                 continue;
             }
             let Some((at, n)) = outward(k, b, f)? else {
                 return Ok(true);
             };
             let inside = bound.fills_behind(at, n);
-            if f == g {
+            if f == foot.on {
                 within = Some(*was == inside);
             }
             if was != is {
-                into.push(*is == inside);
+                let solid = *is == inside;
+                // the side of the wall that the surface comes from is the one it has left behind
+                let from = foot.wall.and_then(|n| {
+                    let out = bound.faces_along(foot.at, n, n.cross(m.n))?;
+                    Some(if *is { -out } else { out })
+                });
+                if from.is_none_or(|x| x.abs() <= m.tol || (x < 0.0) == solid) {
+                    into.push(solid);
+                }
             }
         }
     }
@@ -1406,6 +1441,10 @@ fn passes_a_wall(
             if open && ends_at_a_level(k, b, m, h)? {
                 continue;
             }
+            let out = match wall {
+                AnalyticSupport::Plane { .. } => outward(k, b, h)?.map(|(_, n)| n),
+                _ => None,
+            };
             let curve = edge_curve(k, b, e)?;
             let along = curve.natural_interval();
             // the foot in the plane the moved faces come to
@@ -1447,8 +1486,13 @@ fn passes_a_wall(
                     .iter_mut()
                     .filter(|(_, sides)| old != new && *sides == new)
                 {
+                    let foot = Foot {
+                        on: g,
+                        wall: out,
+                        at: over,
+                    };
                     if holds(k, cell, over, m.tol)?
-                        && turns_over(k, b, m, supports, tools, g, [&old, &new])?
+                        && turns_over(k, b, m, supports, tools, &foot, [&old, &new])?
                     {
                         return Ok(true);
                     }

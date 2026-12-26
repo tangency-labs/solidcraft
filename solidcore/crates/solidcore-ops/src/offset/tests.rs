@@ -23496,31 +23496,42 @@ fn a_flat_on_a_bolt_moves_on_past_the_shaft_and_the_bore_it_leaves() {
 /// flat across their corners at y = -3.5, and with `hole` a hexagonal hole (4.5) along the
 /// axis, which the flat cuts across its corner. Outward the hole's corner closes (1), then
 /// the shaft's (1.5), inside the head, which keeps its flat; inward the flat passes the
-/// upright sides it never touched, and the shaft, to the last of the head. (Inward past the
-/// hole's lower corners, where its upright sides begin, stays refused: the sides beside the
+/// upright sides it never touched, and the shaft, to the last of the head. The same out past the
+/// side of a `round` head (6). (Inward past the hole's lower corners, where its upright sides begin, stays refused: the sides beside the
 /// flat do not bound the hole there.)
 #[test]
 fn a_flat_on_a_hexagonal_bolt_moves_on_past_the_sides_it_leaves() {
     all_fixes();
     let op = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
-    let cases: [(bool, &[f64]); 2] = [
-        (false, &[0.5, 1.2, 2.0, 2.9, -2.0, -3.0, -6.5, -8.6, -9.5]),
-        (true, &[0.5, 1.2, 2.0, 2.9, -1.0]),
+    let cases: [(bool, bool, &[f64]); 3] = [
+        (
+            false,
+            false,
+            &[0.5, 1.2, 2.0, 2.9, -2.0, -3.0, -6.5, -8.6, -9.5],
+        ),
+        (true, false, &[0.5, 1.2, 2.0, 2.9, -1.0]),
+        (true, true, &[0.5, 1.2, 2.0]),
     ];
-    for (hole, moves) in cases {
+    for (hole, round, moves) in cases {
         for &d in moves {
-            let mut b = op(
-                hexagon_bar(5.0, 0.0, 30.0),
-                hexagon_bar(6.5, -10.0, 10.0),
-                crate::BooleanOp::Union,
-            );
+            let head = if round {
+                make_cylinder([0.0, 0.0, -10.0], 6.0, 10.0).unwrap()
+            } else {
+                hexagon_bar(6.5, -10.0, 10.0)
+            };
+            let mut b = op(hexagon_bar(5.0, 0.0, 30.0), head, crate::BooleanOp::Union);
             if hole {
                 b = op(b, hexagon_bar(4.5, -10.0, 40.0), crate::BooleanOp::Subtract);
             }
             let under = make_box([-20.0, -40.0, -20.0], [40.0, 36.5, 60.0]).unwrap();
             let b = op(b, under, crate::BooleanOp::Subtract);
             let h = -3.5 - d;
-            let want = 30.0 * hexagon_beyond(5.0, h) + 10.0 * hexagon_beyond(6.5, h)
+            let head = if round {
+                disc_beyond(6.0, h)
+            } else {
+                hexagon_beyond(6.5, h)
+            };
+            let want = 30.0 * hexagon_beyond(5.0, h) + 10.0 * head
                 - if hole {
                     40.0 * hexagon_beyond(4.5, h)
                 } else {
@@ -23529,7 +23540,7 @@ fn a_flat_on_a_hexagonal_bolt_moves_on_past_the_sides_it_leaves() {
             let got = flat_moved(&b, -3.5, d);
             assert!(
                 got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9),
-                "hole {hole} moved {d}: {got:?}, expected {want}"
+                "hole {hole}, round {round}, moved {d}: {got:?}, expected {want}"
             );
         }
     }
@@ -25337,7 +25348,8 @@ fn a_flat_moved_out_closes_a_side_hole_beside_any_number_of_holes_pockets_and_no
 /// of the chamfer are back (0.0006 too much). And for a side of a six-sided pocket of which the hole
 /// has left only the two ends, on the pocket's floor (its corners ran on over the hole). And for a
 /// notch over whose foot a slot leans, flat-sided: the slot closes with its other side, not with
-/// the one the notch stands on.
+/// the one the notch stands on. And for a rib over whose foot a post leans, the same the other way
+/// round.
 ///
 /// The expected volume is that of the same plate drawn at the new height.
 #[test]
@@ -25425,6 +25437,32 @@ fn a_flat_moved_out_past_a_hole_that_took_a_whole_side_of_its_outline_keeps_that
         match face_at_z_moved(&slotted(20.0), 20.0, (30.0, 15.0), d) {
             Ok(v) if rel(v, want) > 1e-9 => {
                 wrong.push(format!("leaning slot, out {d}: {v}, expected {want}"));
+            }
+            _ => {}
+        }
+    }
+    // the same outside: a rib and a post on the side y = 0
+    let ribbed = |height: f64| {
+        let join = |a: Body, b: Body| {
+            crate::boolean::boolean(a, b, crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap()
+        };
+        let b = make_box([0.0; 3], [40.0, 20.0, 80.0]).unwrap();
+        let b = join(b, make_box([10.0, -2.0, 0.0], [4.0, 3.0, 80.0]).unwrap());
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        let post = make_box([-12.0 * half, -10.0, -60.0], [10.0 * half, 11.0, 120.0]).unwrap();
+        let lean = crate::affine::rotation([0.0; 3], [0.0, 1.0, 0.0], 0.25 * PI).unwrap();
+        post.transform(&lean).unwrap();
+        let above = make_box([-80.0, -40.0, height], [200.0, 100.0, 100.0]).unwrap();
+        let b = cut(join(b, post), above);
+        cut(b, x_cylinder(-5.0, 15.0, 18.6, 1.5, 10.0))
+    };
+    for d in [1.0, 3.0, 5.0, 8.0] {
+        let want = volume(&ribbed(20.0 + d));
+        match face_at_z_moved(&ribbed(20.0), 20.0, (30.0, 15.0), d) {
+            Ok(v) if rel(v, want) > 1e-9 => {
+                wrong.push(format!("leaning post, out {d}: {v}, expected {want}"));
             }
             _ => {}
         }
