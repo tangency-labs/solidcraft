@@ -2257,7 +2257,7 @@ impl Dialog {
             // A sketch line drawn over a body edge is what a click there picks; a command that
             // takes edges and no sketch curves takes it as that edge (#8927).
             let as_edge = (!d.inputs.iter().any(|i| fits(i.accept, sel)) && d.inputs.iter().any(|i| i.accept & EDGES != 0))
-                .then(|| sketch_curve_edge(s, sel))
+                .then(|| sketch_curve_edge(s, sel, None))
                 .flatten();
             let sel = as_edge.as_ref().unwrap_or(sel);
             // A face or edge of a body hidden since it was picked can't be seen: not taken (#38788).
@@ -5193,6 +5193,72 @@ mod face_snap_tests {
         }
     }
 
+    /// #39616: a sketch line lying on an edge of the body joins the path as that edge; one that
+    /// lies on no edge still makes a mix that is refused.
+    #[test]
+    fn a_path_takes_a_line_on_the_bodys_edge_as_that_edge() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 20, "corner": [0, 0, 0], "body_name": "Box"})).unwrap();
+        let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, 0], [60, 0]]})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, 10], [60, 10]]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.frames(2);
+        let edge = Sel::Edge { body: "Box".into(), index: 0, point: Vec3::new(60.0, 20.0, 0.0) };
+        let line = |id: &str| Sel::SketchCurve { id: id.into(), sketch: Some(sketch) };
+        let mut p = json!({});
+        put_path(&h.app, &[edge.clone(), line("l1")], &mut p).unwrap();
+        assert_eq!((p["path_body"].as_str(), p["path_edges"].as_array().map(Vec::len)), (Some("Box"), Some(2)), "{p}");
+        // A second body with that edge too: the line is still taken as the picked body's.
+        h.app
+            .run("solid.box", json!({"length": 60, "width": 10, "height": 20, "corner": [0, -10, 0], "body_name": "Other", "operation": "new"}))
+            .unwrap();
+        h.frames(2);
+        for body in ["Box", "Other"] {
+            let y = if body == "Box" { 20.0 } else { -5.0 };
+            let edge = Sel::Edge { body: body.into(), index: 0, point: Vec3::new(60.0, y, 0.0) };
+            let mut p = json!({});
+            put_path(&h.app, &[edge, line("l1")], &mut p).unwrap();
+            assert_eq!((p["path_body"].as_str(), p["path_edges"].as_array().map(Vec::len)), (Some(body), Some(2)), "{p}");
+        }
+        let refused = put_path(&h.app, &[edge.clone(), line("l2")], &mut json!({})).unwrap_err();
+        assert!(refused.contains("either the curves of a sketch"), "{refused}");
+        // Only close to the edge: 0.2 mm beside it, or meeting it at its ends and middle and
+        // bulging away in between. Either is meant as itself.
+        h.app.run("sketch.edit", json!({"sketch": sketch})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, 0.2], [60, 0.2]]})).unwrap();
+        h.app.run("sketch.spline.fit_point", json!({"points": [[0, 0], [15, 3], [30, 0], [45, -3], [60, 0]]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.frames(2);
+        for id in ["l3", "s1"] {
+            let refused = put_path(&h.app, &[edge.clone(), line(id)], &mut json!({})).unwrap_err();
+            assert!(refused.contains("either the curves of a sketch"), "{id}: {refused}");
+        }
+    }
+
+    /// An arc drawn on a round edge is still taken as that edge (#39616).
+    #[test]
+    fn a_path_takes_an_arc_on_a_round_edge_as_that_edge() {
+        let mut h = crate::scenario::Harness::new();
+        // A half disc of radius 20, and a second sketch with the same arc on its bottom rim.
+        let half = json!({"center": [0, 0], "start": [20, 0], "end": [-20, 0]});
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.arc.center_point", half.clone()).unwrap();
+        h.app.run("sketch.line", json!({"points": [[-20, 0], [20, 0]]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.extrude", json!({"distance": 10, "body_name": "Half"})).unwrap();
+        let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.arc.center_point", half).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.frames(2);
+        // The top rim's straight side, picked, and the arc drawn on the bottom rim.
+        let side = Sel::Edge { body: "Half".into(), index: 0, point: Vec3::new(0.0, 0.0, 10.0) };
+        let arc = Sel::SketchCurve { id: "a1".into(), sketch: Some(sketch) };
+        let mut p = json!({});
+        put_path(&h.app, &[side, arc], &mut p).unwrap();
+        assert_eq!((p["path_body"].as_str(), p["path_edges"].as_array().map(Vec::len)), (Some("Half"), Some(2)), "{p}");
+    }
+
     #[test]
     fn the_distance_to_a_tiny_triangle_is_from_its_plane_over_it() {
         // Legs of 20 nm: the triangle still has a plane, and a point just under a micrometre
@@ -5216,7 +5282,7 @@ fn profiles_used(s: &Session, sketch: u64) -> bool {
 /// The plane of a planar body face: (point on it, unit normal).
 /// The body edge a sketch curve lies on from end to end, if any: a sketch on a face draws its
 /// lines over the face's edges.
-fn sketch_curve_edge(s: &Session, sel: &Sel) -> Option<Sel> {
+fn sketch_curve_edge(s: &Session, sel: &Sel, of: Option<&str>) -> Option<Sel> {
     let (sketch, id) = match sel {
         Sel::SketchCurve { id, sketch } => ((*sketch).or(s.active_sketch)?, id),
         Sel::ExternalSketchCurve { sketch, id } => (*sketch, id),
@@ -5241,7 +5307,8 @@ fn sketch_curve_edge(s: &Session, sel: &Sel) -> Option<Sel> {
             .fold(f64::INFINITY, f64::min)
     };
     let mut best: Option<(f64, Sel)> = None;
-    for body in &st.bodies {
+    // Only the body asked for, when one is: two bodies may share an edge.
+    for body in st.bodies.iter().filter(|b| of.is_none_or(|of| of == b.name)) {
         let (m, place) = body.mesh_in_place();
         for (index, e) in m.edges.iter().enumerate() {
             if !m.edge_pickable(index) {
@@ -5259,6 +5326,47 @@ fn sketch_curve_edge(s: &Session, sel: &Sel) -> Option<Sel> {
         }
     }
     best.map(|(_, e)| e)
+}
+
+/// Whether the whole of a sketch curve runs along one exact edge of `body`, to rounding. A path
+/// may mean a curve that only comes close to an edge, which [`sketch_curve_edge`] allows.
+fn runs_along_edge(s: &Session, sel: &Sel, body: &str) -> bool {
+    let (sketch, id) = match sel {
+        Sel::SketchCurve { id, sketch } => ((*sketch).or(s.active_sketch), id),
+        Sel::ExternalSketchCurve { sketch, id } => (Some(*sketch), id),
+        _ => return false,
+    };
+    let st = crate::open_meshing::session_world(s);
+    let Some((ss, b)) = sketch.and_then(|sketch| st.sketch(sketch)).zip(st.body(body)) else { return false };
+    let Some(curve) = ss.sketch.curve_index(id) else { return false };
+    let segs = ss.sketch.segs(curve);
+    let world = |p| ss.plane.to_world(p);
+    let Some(middle) = segs.get(segs.len() / 2).map(|seg| world(seg.mid())) else { return false };
+    let Ok(Some((_, edge))) = solidcraft_kernel::comb_edge_near(&b.body, middle) else { return false };
+    let slack = 1e-6 * b.body.size().max(1.0);
+    segs.iter()
+        .flat_map(|seg| (0..=8).map(move |i| seg.point_at(f64::from(i) / 8.0)))
+        .all(|p| solidcraft_kernel::edge_distance(&b.body, edge, world(p)).ok().flatten().is_some_and(|d| d <= slack))
+}
+
+/// A path's picks with each sketch curve that lies on an edge of the picked edges' body taken as
+/// that edge: a click on a body edge a shown sketch's line lies on picks the line, and the two
+/// look the same (#39616). Any other pick is kept, as is a path without edges.
+pub(crate) fn path_picks<'a>(s: &Session, picks: &'a [Sel]) -> std::borrow::Cow<'a, [Sel]> {
+    let Some(of) = picks.iter().find_map(|x| if let Sel::Edge { body, .. } = x { Some(body) } else { None }) else {
+        return picks.into();
+    };
+    let mut out: Vec<Sel> = Vec::with_capacity(picks.len());
+    for pick in picks {
+        let edge = sketch_curve_edge(s, pick, Some(of.as_str())).filter(|_| runs_along_edge(s, pick, of));
+        let pick = edge.unwrap_or_else(|| pick.clone());
+        // The edge may be picked itself too: it goes into the path once.
+        let held = |x: &Sel| matches!((x, &pick), (Sel::Edge { body: a, index: i, .. }, Sel::Edge { body: b, index: j, .. }) if a == b && i == j);
+        if !out.iter().any(held) {
+            out.push(pick);
+        }
+    }
+    out.into()
 }
 
 /// The plane of planar face `face` of `body`: a point on it and its normal, out of the material.
@@ -11980,7 +12088,7 @@ fn scale_pick(s: &Session, x: &Sel) -> Option<Value> {
 /// A Pipe's or a Pattern on Path's path into its command's parameters (#16084): a chain of a
 /// body's edges (`path_body`, `path_edges`), or the curves of one sketch (`path_sketch`, `path`).
 fn put_path(app: &SolveApp, picks: &[Sel], p: &mut Value) -> Result<(), String> {
-    if let Some((body, edges)) = crate::dialogs_sweep::edge_path(picks)? {
+    if let Some((body, edges)) = crate::dialogs_sweep::edge_path(&path_picks(&app.session, picks))? {
         p["path_body"] = json!(body);
         p["path_edges"] = json!(edges);
     } else {
@@ -12689,7 +12797,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 None => json!({"sketch": sketch, "profiles": idx, "operation": OPS.get(*operation).copied().unwrap_or("new")}),
             };
             // The path is a chain of a body's edges or the curves of a sketch (#2216).
-            if let Some((body, edges)) = crate::dialogs_sweep::edge_path(sels(d, 1))? {
+            if let Some((body, edges)) = crate::dialogs_sweep::edge_path(&path_picks(&app.session, sels(d, 1)))? {
                 p["path_body"] = json!(body);
                 p["path_edges"] = json!(edges);
             } else {
