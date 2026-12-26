@@ -4325,3 +4325,32 @@ fn a_round_between_a_cylinder_and_a_leaning_flat_builds_beside_the_seam() {
     let got = volume(&mut s);
     assert!((got - 15214.3059).abs() < 0.01, "{got}");
 }
+
+/// #39942 review: a chamfer on the edge between a cylinder and a leaning flat, the cylinder's seam
+/// 1.08 mm past the edge's end on the top rim, under the chamfer. `main` refused it; with the end looked
+/// for across the seam it was built by one offset, 4 mm wide at the foot and 6.8 at the top for 5,
+/// 1598.201 mm³ off instead of 1177.244, with no message. Turned, the seam lies elsewhere: at 20
+/// degrees in the middle of the edge, at 35.13 where the flat crosses y = 0, at 45 past the edge's
+/// foot, at 180 on the far side. The volumes are integrated apart from the kernel: at each height the
+/// ball that touches the wall and the flat from inside, of radius `d tan(a / 2)`, `a` the angle between
+/// them there, and the straight line between the two contacts. The turn changes none of them.
+#[test]
+fn a_chamfer_between_a_cylinder_and_a_leaning_flat_has_one_size_wherever_the_seam_is() {
+    for turn in [0.0, 20.0, 35.13, 45.0, 180.0] {
+        let (sin, cos) = f64::to_radians(turn).det_sin_cos();
+        let turned = |[x, y, z]: [f64; 3]| [x * cos - y * sin, x * sin + y * cos, z];
+        for (size, want) in [(2.0, 230_378.982_884), (3.5, 229_986.169_090), (5.0, 229_397.858_591), (7.0, 228_334.222_745)] {
+            let mut s = Session::default();
+            run(
+                &mut s,
+                "solid.cylinder",
+                json!({"base": [0, 0, 0], "radius": 45, "height": 100, "axis": [0, 0, 1], "operation": "new", "body_name": "P"}),
+            );
+            let flat = json!({"base": turned([0.0, -5.0, 0.0]), "radius": 800, "height": 800, "axis": turned([0.0, -1.0, 0.3]), "operation": "cut", "targets": ["P"]});
+            run(&mut s, "solid.cylinder", flat);
+            run(&mut s, "solid.chamfer", json!({"body": "P", "edges": [turned([44.584638610176036, 6.1, 37.0])], "distance": size}));
+            let got = volume(&mut s);
+            assert!((got - want).abs() < 0.01, "turned {turn}, chamfer {size}: {got} against {want}");
+        }
+    }
+}

@@ -1,1 +1,1 @@
-blend: a round or chamfer that ends at a closed face's seam looks for its end beside that corner, not at another edge of the face, so some that were refused build (#39297)
+blend: a round or chamfer that ends at a closed face's seam looks for its end beside that corner, not at another edge of the face, so some that were refused build, and a chamfer keeps its size where a cylinder's seam lies just past its edge's end (#39297)

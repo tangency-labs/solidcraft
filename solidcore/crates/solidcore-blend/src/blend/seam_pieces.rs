@@ -98,7 +98,10 @@
 //! the hole's seam on the rim of the face past it. How far the end runs there is not asked: past
 //! a slanted face's edge it runs on along the hole's wall until it leaves the face beside, many
 //! times its setback, and the refusal has told already that the chamfer does not hold with the
-//! seam where it is. A chamfer that builds as it stands is not touched.
+//! seam where it is. The same split between two faces is joined there too ([`splits_beside`]): a
+//! cylinder cut by a leaning flat with its split 1.08 past the edge's end on the rim, and the
+//! contact line of a chamfer 5 wide beyond it (solidcraft#39942). A chamfer that builds as it stands
+//! is not touched.
 //!
 //! **A piece that is not picked.** Where a picked edge ends at a seam split's vertex and its
 //! curve runs on into a piece that is not picked ([`across_seam_split`]), the split is joined
@@ -1956,6 +1959,8 @@ fn split_across(k: &Kernel, b: &mut Brep, x: EdgeId) -> Result<Option<SeamSplit>
 ///   on the chain, and a rail that passes S's far end has no edge of the wedge to end on.
 ///   Also a split of the face the round ends on (S's face that is not `e`'s), wherever it
 ///   runs: the rail runs on along that face past S (solidcraft#21939).
+///   With the seams cleared ([`with_seams_cleared`]) every split there: the chamfer was refused
+///   with the split left where it is (solidcraft#39942).
 ///   Any other split there is left: the round ends on, or rolls over, the faces past it
 ///   (solidcraft#17345).
 ///
@@ -2024,8 +2029,8 @@ fn splits_beside(
                     continue;
                 };
                 // at an end of the chain, only a split that runs up to the chain, or one of the
-                // face the round ends on
-                let mut to_chain = corner || ends_on;
+                // face the round ends on, or any for a chamfer refused with it left
+                let mut to_chain = corner || ends_on || seams_cleared();
                 for &v in &split.ends {
                     if to_chain {
                         break;
