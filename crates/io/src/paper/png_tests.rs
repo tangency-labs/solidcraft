@@ -757,7 +757,7 @@ fn a_glyph_is_filled_nonzero_where_the_scene_puts_it() {
 #[test]
 fn real_text_lands_inside_its_outlines_whatever_the_band() {
     let style = solidcraft_sketch::TextStyle::default();
-    for line in ["\u{d8}12 \u{b1}0.1 30\u{b0}", "\u{5e7}\u{5d5} 12"] {
+    for line in ["⌀12 \u{b1}0.1 30\u{b0}", "\u{5e7}\u{5d5} 12"] {
         // 2 mm high, so the line fits the 20 mm sheet and a run moved along it shows.
         let (runs, fonts) = solidcraft_sketch::paper_text(line, None, "", p(2.0, 3.0), 2.0, 0.0, &style).unwrap().unwrap();
         let font = |run: &TextRun| fonts.iter().find(|f| f.id == run.font).unwrap();

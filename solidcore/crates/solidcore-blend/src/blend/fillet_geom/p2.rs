@@ -236,11 +236,13 @@ use crate::nurbs::crv_fit::p1::ParamMethod;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::gamma;
 use crate::query::brep::BrepFaceServices;
+use crate::query::curve_surface_gap::trim_same_parameter_gap_bound_within;
 use crate::surface::normal_cone::{crossing_line_in_ball, CrossingLine};
 use crate::surface::plane::p2::stop_on_warning;
 use crate::surface::plane::Plane;
 use crate::surface::procedural_blend::NetScope;
 use crate::surface::surface::p1::SurfaceSolveContext;
+use crate::surface::surface::p11::extract_iso_curve;
 use crate::surface::surface::p2::SurfaceIntersection;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
@@ -408,6 +410,29 @@ impl RailRailSolvers<'_> {
                 .get(i)
                 .map(|(_, ops)| ops.solver())
                 .ok_or_else(|| SolidError::invalid_input(op, "unresolved fillet solver")),
+        }
+    }
+
+    /// Whether solver `i`'s offset equations are affine over the whole parameter plane
+    /// (`planar_constant_offsets`): the rails' crossing of two such solvers is solved
+    /// without search bounds.
+    fn planar(&self, i: usize, op: &'static str) -> Result<bool> {
+        let unresolved = || SolidError::invalid_input(op, "unresolved fillet solver");
+        let ops: &dyn FilletSolverOps = match self {
+            Self::Indexed(solvers) => solvers.get(i).ok_or_else(unresolved)?,
+            Self::Live(solvers) => &*solvers.get(i).ok_or_else(unresolved)?.1,
+        };
+        crate::blend::fillet_solver::p2::planar_constant_offsets(ops)
+    }
+
+    fn at_mut(&mut self, i: usize, op: &'static str) -> Result<&mut FilletSolver> {
+        let unresolved = || SolidError::invalid_input(op, "unresolved fillet solver");
+        match self {
+            Self::Indexed(solvers) => solvers.get_mut(i).ok_or_else(unresolved),
+            Self::Live(solvers) => solvers
+                .get_mut(i)
+                .map(|(_, ops)| ops.solver_mut())
+                .ok_or_else(unresolved),
         }
     }
 
@@ -1454,19 +1479,73 @@ fn rail_edgeuse_intersect(
     result
 }
 
+/// Side-edge metadata and initial curve-parameter guesses for `rail_edgeuse_intersect`
+/// along `side_eu` starting from its `cp_vertex` end (using `radius`, when present, for
+/// the first radius-based guess).
+fn side_edge_guesses(
+    k: &Kernel,
+    target: &Brep,
+    side_eu: EdgeuseId,
+    cp_vertex: Option<VertexId>,
+    radius: Option<f64>,
+) -> Result<(EdgeId, Extent1d, bool, [f64; 9])> {
+    const OP: &str = OP_RAIL_EU;
+    let side_edge =
+        eu1::edge(target, side_eu)?.ok_or_else(|| edge_use_without_edge(OP, side_eu))?;
+    let ivl = edge::interval(target, side_edge)?;
+    let is_closed = edge::is_closed(target, side_edge)?;
+    let from_start = if is_closed {
+        eu1::orientation(target, side_eu)? == OrientType::Same
+    } else {
+        edge::start_vertex(target, side_edge)? == cp_vertex
+    };
+    let mut guess_param = if from_start {
+        ivl.evaluate(0.01)
+    } else {
+        ivl.evaluate(0.99)
+    };
+    let side_edge_length = edge::curve(target, side_edge)?
+        .ok_or_else(|| edge_without_curve(OP, side_edge))?
+        .approximate_length(k, &ivl, 5, false)?
+        .0;
+    if let Some(rad) = radius {
+        if side_edge_length > rad / 2.0 {
+            let mut frac = rad / side_edge_length;
+            if !from_start {
+                frac = 1.0 - frac;
+            }
+            guess_param = ivl.evaluate(frac);
+        }
+    }
+    let fracs: [f64; 8] = if from_start {
+        [0.05, 0.1, 0.23, 0.5, 0.77, 0.9, 0.95, 0.99]
+    } else {
+        [0.95, 0.9, 0.77, 0.5, 0.23, 0.1, 0.05, 0.01]
+    };
+    let mut guess_edge_parameters = [guess_param; 9];
+    for (slot, f) in guess_edge_parameters.iter_mut().skip(1).zip(fracs) {
+        *slot = ivl.evaluate(f);
+    }
+    Ok((side_edge, ivl, is_closed, guess_edge_parameters))
+}
+
 /// The side edge parameters the search for a rail's end tries, in order. `defaults` are the
 /// radius-based guess and then the fixed fractions of the side edge; `corner_guess` is where the
 /// corner's section touches the side edge ([`corner_section_on_side_edge`]), tried first. At the
-/// corner's own side edge (`at_corner`) it takes the radius-based guess's place. On a side edge
-/// further along a chain every default stays after it, so the radius-based guess, which looked
-/// for the end there before the corner's section did, is still tried.
+/// corner's own side edge (`at_corner`) it takes the radius-based guess's place, where it is the
+/// section in the vertex's own plane ([`CornerContact::in_plane`]). On a side edge further along a
+/// chain every default stays after it, so the radius-based guess, which looked for the end there
+/// before the corner's section did, is still tried; so does it after a section the solve found off
+/// that plane, which can lie anywhere along the edge (#37468: 11 mm from a chamfer of 0.15, and
+/// from no other guess was the end found).
 fn rail_end_guesses(
-    corner_guess: Option<f64>,
+    corner_guess: Option<CornerGuess>,
     at_corner: bool,
     defaults: &[f64],
 ) -> impl Iterator<Item = f64> + '_ {
-    let skip = usize::from(at_corner && corner_guess.is_some());
+    let skip = usize::from(at_corner && corner_guess.is_some_and(|guess| guess.in_plane));
     corner_guess
+        .map(|guess| guess.t)
         .into_iter()
         .chain(defaults.iter().skip(skip).copied())
 }
@@ -1498,6 +1577,26 @@ fn rail_surface_point(
     with_out_of_bounds_enabled_in_place(base, || base.evaluate_point(k, uv))
 }
 
+/// Where a corner's section touches a support ([`corner_section_contact`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CornerContact {
+    /// The contact.
+    pub(crate) point: Point3,
+    /// Whether it lies in the plane through the vertex normal to the edge there, within the
+    /// solver's tolerance. The solve lets that plane move where it finds no section in it
+    /// (`FilletSolver::point_on_plane_solve`), and the section is then another station's.
+    pub(crate) in_plane: bool,
+}
+
+/// Where a corner's section touches a side edge ([`corner_section_on_side_edge`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CornerGuess {
+    /// The side edge's parameter there.
+    t: f64,
+    /// [`CornerContact::in_plane`].
+    in_plane: bool,
+}
+
 /// Where the rolling ball in the normal section at the vertex touches one support.
 /// The end topology also needs this point to size a continuation along a tangent seam.
 pub(crate) fn corner_section_contact(
@@ -1506,7 +1605,7 @@ pub(crate) fn corner_section_contact(
     target: &mut Brep,
     vertex: Option<VertexId>,
     rail_index: usize,
-) -> Result<Option<Point3>> {
+) -> Result<Option<CornerContact>> {
     let (Some(vertex), Some(edgeuse)) = (vertex, ops.solver().edgeuse(0)?) else {
         return Ok(None);
     };
@@ -1548,11 +1647,19 @@ pub(crate) fn corner_section_contact(
     } else {
         SrfIndex::Second
     };
-    let contact = rail
+    let point = rail
         .surface
         .base_surface()
         .evaluate_point(k, section.uv_pos(srf))?;
-    Ok(Some(contact))
+    // (the section's own point and tangent: `edge_section`)
+    let jet = curve.evaluate(k, t, 1, true, false)?;
+    let in_plane = match (jet.first(), jet.get(1)) {
+        (Some(&at), Some(&tangent)) => {
+            (point - at).dot(tangent.unitize()?).abs() <= ops.solver().approx_tol_3d
+        }
+        _ => false,
+    };
+    Ok(Some(CornerContact { point, in_plane }))
 }
 
 /// Where the round of `ops`'s edge touches `side_edge` at the corner `vertex`: the rail
@@ -1573,7 +1680,7 @@ fn corner_section_on_side_edge(
     rail_index: usize,
     side_edge: EdgeId,
     interval: &Extent1d,
-) -> Result<Option<f64>> {
+) -> Result<Option<CornerGuess>> {
     let Some(contact) = corner_section_contact(k, ops, target, vertex, rail_index)? else {
         return Ok(None);
     };
@@ -1584,7 +1691,7 @@ fn corner_section_on_side_edge(
         k,
         interval,
         SolverOperation::Minimize,
-        contact,
+        contact.point,
         ops.solver().approx_tol_3d,
         SolutionRequested::Single,
         &GlobalPointSolveOptions::<ObjectHandle>::default(),
@@ -1592,7 +1699,11 @@ fn corner_section_on_side_edge(
     if sols.len() != 1 {
         return Ok(None);
     }
-    sols.get(0).map(|sol| sol.start.param(0)).transpose()
+    let t = sols.get(0).map(|sol| sol.start.param(0)).transpose()?;
+    Ok(t.map(|t| CornerGuess {
+        t,
+        in_plane: contact.in_plane,
+    }))
 }
 
 // ---- sm_SrfSrfIntersection --------------------------------------------------------------
@@ -1915,6 +2026,103 @@ fn on_closed_seam(
         }
     }
     Ok(false)
+}
+
+/// Not upstream (solidcore-native, #37198): the piece from the first of `ends` to the second of
+/// a side of one surface's domain, where it lies on the other surface: both ends are within
+/// `tol` of it, and its UV curves on the two surfaces are proved to follow it within `tol`
+/// ([`trim_same_parameter_gap_bound_within`]). `None` where no side is.
+///
+/// # Errors
+/// Those of the drops, the evaluations and the curves.
+fn curve_along_a_side(
+    k: &Kernel,
+    surfaces: [(&Surface, &Extent2d); 2],
+    ends: [Point3; 2],
+    tol: f64,
+) -> Result<Option<SrfSrfCurves>> {
+    let [start, end] = ends;
+    let length = start.distance(end);
+    if length <= tol {
+        return Ok(None);
+    }
+    let span = Extent1d::from_min_max(0.0, length);
+    let [first, second] = surfaces;
+    for (own_first, (own, own_domain), (other, other_domain)) in
+        [(true, first, second), (false, second, first)]
+    {
+        let mut uvs = [Point2::new(0.0, 0.0); 2];
+        for (uv, p) in uvs.iter_mut().zip(ends) {
+            let d = own.drop_point::<NoObject>(k, p, own_domain, &DropPointOptions::default())?;
+            if !d.success {
+                return Ok(None);
+            }
+            *uv = d.result_uv;
+        }
+        let (min, max) = (own_domain.min(), own_domain.max());
+        for (along_u, side) in [(true, min.y), (true, max.y), (false, min.x), (false, max.x)] {
+            let [from, to] = uvs.map(|uv| {
+                if along_u {
+                    Point2::new(uv.x, side)
+                } else {
+                    Point2::new(side, uv.y)
+                }
+            });
+            if own.evaluate_point(k, from)?.distance(start) > tol
+                || own.evaluate_point(k, to)?.distance(end) > tol
+            {
+                continue;
+            }
+            let mut on_own = BSplineCurve::create_line_segment(
+                2,
+                Point3::new(from.x, from.y, 0.0),
+                Point3::new(to.x, to.y, 0.0),
+            )?;
+            on_own.scale_knot_vector(span.min(), span.max())?;
+            let on_own = Curve::from(on_own);
+            let Some((curve, _)) = extract_iso_curve(k, own, own_domain, &on_own, &span, tol)?
+            else {
+                continue;
+            };
+            let Some(on_other) = surface_drop_curve(k, other, other_domain, &curve, &span, tol)?
+                .into_iter()
+                .next()
+            else {
+                continue;
+            };
+            let follows = |surface: &Surface, uv: &Curve| -> Result<bool> {
+                Ok(trim_same_parameter_gap_bound_within(
+                    k,
+                    surface,
+                    &curve,
+                    uv,
+                    [span.min(), span.max()],
+                    0.0,
+                    [tol, tol],
+                    None,
+                )?
+                .is_some_and(|gap| gap <= tol))
+            };
+            if !is_b_spline_kind(&curve)
+                || !is_b_spline_kind(&on_other)
+                || !follows(own, &on_own)?
+                || !follows(other, &on_other)?
+            {
+                continue;
+            }
+            let (uv1, uv2) = if own_first {
+                (on_own, on_other)
+            } else {
+                (on_other, on_own)
+            };
+            return Ok(Some(SrfSrfCurves {
+                curve_3d: Some(curve),
+                uv_curve1: Some(uv1),
+                uv_curve2: Some(uv2),
+            }));
+        }
+    }
+    Ok(None)
 }
 
 /// Not upstream (solidcore-native, #21416): the intersection curve `traced` from the start,
@@ -3063,6 +3271,29 @@ pub fn srf_srf_intersection_with_context(
                 BlendFailure::SrfSrfHeadingNotFollowed,
             ));
         }
+        // Not upstream (#37198): surfaces that touch along a side of one of them, as a round and
+        // the face its rail runs on do. A trace from an end where they are tangent has no way to
+        // set out, but the side between the ends is the curve
+        if let (Some(start_pnt), Some(end_pnt)) = (start, end) {
+            // (a failure leaves the search empty, as it was)
+            if let Some(along) = ignore_status(curve_along_a_side(
+                k,
+                [(surf1, &domain1), (surf2, &domain2)],
+                [start_pnt, end_pnt],
+                approx_tol,
+            ))?
+            .flatten()
+            {
+                let headed = match (wanted_heading, along.curve_3d.as_ref()) {
+                    (Some(h), Some(c)) => leaves_along(k, c, h)?,
+                    (Some(_), None) => false,
+                    (None, _) => true,
+                };
+                if headed {
+                    return Ok(along);
+                }
+            }
+        }
         return Err(SolidError::blend(
             OP_SRF_SRF,
             BlendFailure::SrfSrfNoCurveThroughEnds {
@@ -3273,6 +3504,49 @@ fn crossings_ahead(rails: [RailAtVertex; 2]) -> Option<[Option<Point2>; 2]> {
     rail_crossings(rails).map(|crossings| {
         crossings.map(|x| x.and_then(|(x, ahead)| (ahead == [true, true]).then_some(x)))
     })
+}
+
+/// Not upstream (solidcraft#28112): how far from each rail's point at the vertex the two
+/// rails' tangent lines there cross ([`rail_crossings`] of the rails as lines), where they
+/// cross behind the vertex along both. The common face turns back at the vertex there (a notch
+/// between the two rounded edges: the face's corner is reflex), so neither round ends at its
+/// edge's end: each runs on past it, over the continuation of its other face, as far as the
+/// other round's rail, and the mitre starts at that crossing. Two equal chamfers of distance
+/// `d` on the edges of a notch of angle `a` between planes cross `d / tan(a / 2)` behind the
+/// vertex. The lines and not the osculating circles: a face that ends at the vertex (an
+/// extruded arc) is continued past it along its tangent, so its rail behind the vertex is
+/// that line, and the circles of edges that bend apart stop crossing at a size the rails
+/// still cross at (curvatures of 0.2 and 0.39 per mm at 0.14 mm in a notch of 32 degrees).
+/// `None` where the lines do not cross behind along both, and where they cross within each
+/// edge's tolerance of its rail's point at the vertex: rails that run on into each other meet
+/// there, with nothing to run on to. `None` too where the edges leave the vertex along one
+/// line: directions that part by no more than the edges' tolerances over the corner's reach
+/// (twice the larger offset, as [`rail_crossings`] takes a rail for its tangent line). Such
+/// lines are parallel, and the crossing rounding gives them (1e15 mm behind a convex and a
+/// concave edge that leave along one tangent, whose rails cross ahead of it) is no place.
+fn tangent_lines_crossing_behind(rails: [RailAtVertex; 2]) -> Option<[f64; 2]> {
+    let [r0, r1] = rails;
+    let reach = 2.0 * r0.offset.max(r1.offset);
+    let parting = r0.leaving.cross(r1.leaving).length() * reach;
+    if parting <= r0.tolerance + r1.tolerance {
+        return None;
+    }
+    let origin = r0.point;
+    let (eu, ev) = (r0.leaving, r0.binormal);
+    let crossing = rail_crossings(rails.map(|r| RailAtVertex {
+        curvature: 0.0,
+        ..r
+    }))?
+    .into_iter()
+    .flatten()
+    .find(|&(_, ahead)| ahead == [false, false])
+    .map(|(x, _)| origin + eu * x.x + ev * x.y)?;
+    let behind = [r0, r1].map(|r| crossing.distance(r.at_vertex()));
+    let at_vertex = behind
+        .iter()
+        .zip([r0, r1])
+        .all(|(far, r)| *far <= r.tolerance);
+    (!at_vertex).then_some(behind)
 }
 
 /// A crossing of two rails, and whether it lies ahead of the vertex along each.
@@ -3889,6 +4163,36 @@ impl FilletBrep {
         } else {
             None
         };
+        // Not upstream (solidcraft#28112): where the common face turns back at the vertex the rails
+        // cross behind it along both, on the continuations of the rounds' other faces
+        // ([`tangent_lines_crossing_behind`]). Those are searched, and the rounds traced, only as
+        // far past a face's own parameters as the solver's extension reaches: half the face's span
+        // by default, a length that says nothing of where the rails cross (a chamfer of 0.2 in a
+        // notch of 32.5 degrees crosses 0.69 behind the vertex, and found no crossing on a wall
+        // kept as a B-spline whose first edge is 0.75 long). Each round's reach along its edge is
+        // raised to twice the crossing's distance, as its reach across the edge is twice its
+        // rail's. Not between planes: their crossing is solved without bounds, at every size, and
+        // their rounds are not traced.
+        let bounded = !(solvers.planar(s1, OP)? && solvers.planar(s2, OP)?);
+        let behind = if bounded {
+            let common = face_surface(target, face, OP)?;
+            ignore_status(rails_at_vertex(
+                k,
+                target,
+                common,
+                [(fs1, rail_index1), (fs2, rail_index2)],
+                ends,
+                OP,
+            ))?
+            .and_then(tangent_lines_crossing_behind)
+        } else {
+            None
+        };
+        if let Some(behind) = behind {
+            for (i, far) in [s1, s2].into_iter().zip(behind) {
+                solvers.at_mut(i, OP)?.raise_trace_reach_along(2.0 * far);
+            }
+        }
         // two crossings within the filleted edges' tolerance are one
         let mut same_tol = 0.0_f64;
         for (e, _, _) in ends.iter().flatten() {
@@ -4234,48 +4538,11 @@ impl FilletBrep {
         // Set dGuessEdgeParameters to run from one edgeEnd to the other
         let side_eu1 =
             side_eu1.ok_or_else(|| missing_set_up(OP, FilletSetUp::PointClassEdgeUse))?;
-        let side_edge =
-            eu1::edge(target, side_eu1)?.ok_or_else(|| edge_use_without_edge(OP, side_eu1))?;
-        let ivl = edge::interval(target, side_edge)?;
-
-        // side edgeuse was carefully selected based on its orientation
-        let is_closed = edge::is_closed(target, side_edge)?;
-        let from_start = if is_closed {
-            eu1::orientation(target, side_eu1)? == OrientType::Same
-        } else {
-            edge::start_vertex(target, side_edge)? == cp_vertex
-        };
-
-        // Make the first guess a fraction of the length based on radius.
-        let mut guess_param = if from_start {
-            ivl.evaluate(0.01)
-        } else {
-            ivl.evaluate(0.99)
-        };
-        let side_edge_length = edge::curve(target, side_edge)?
-            .ok_or_else(|| edge_without_curve(OP, side_edge))?
-            .approximate_length(k, &ivl, 5, false)?
-            .0;
-        if let Some(off_srf) = solvers.offset_surface(self, first, 0)? {
-            let rad = off_srf.offset_distance().abs();
-            if side_edge_length > rad / 2.0 {
-                let mut frac = rad / side_edge_length;
-                if !from_start {
-                    frac = 1.0 - frac;
-                }
-                guess_param = ivl.evaluate(frac);
-            }
-        }
-
-        let fracs: [f64; 8] = if from_start {
-            [0.05, 0.1, 0.23, 0.5, 0.77, 0.9, 0.95, 0.99]
-        } else {
-            [0.95, 0.9, 0.77, 0.5, 0.23, 0.1, 0.05, 0.01]
-        };
-        let mut guess_edge_parameters = [guess_param; 9];
-        for (slot, f) in guess_edge_parameters.iter_mut().skip(1).zip(fracs) {
-            *slot = ivl.evaluate(f);
-        }
+        let first_rad = solvers
+            .offset_surface(self, first, 0)?
+            .map(|off_srf| off_srf.offset_distance().abs());
+        let (side_edge, ivl, is_closed, guess_edge_parameters) =
+            side_edge_guesses(k, target, side_eu1, cp_vertex, first_rad)?;
 
         // Not upstream (solidcore-native, [`crate::blend::fillet_tangent_rollover`]): at a Join
         // whose mate lies on the face the second blend's rail rolled onto, the whole length
@@ -4343,6 +4610,16 @@ impl FilletBrep {
                 fillet_geom1 = None;
             }
         }
+
+        // Not upstream (#36241): when two distinct blends share this `RailXEdgeuse` vertex,
+        // a seam's vertex splitting the side edge may lie between where the two rails meet
+        // it. Each rail then walks `side_edgeuse_across_seam_vertex` independently from
+        // `orig_side_eu1` / its radial partner and records the piece it landed on in its
+        // own `FilletVertexuse::side_edgeuse`, so neither rail's seam step hides an earlier
+        // piece from the other.
+        let two_distinct = matches!((fillet_geom1, fillet_geom2), (Some(g1), Some(g2)) if g1 != g2);
+        let orig_side_eu1 = side_eu1;
+        let mut g1_found: Option<(EdgeuseId, usize)> = None;
 
         // Not upstream (#29741): where the first geometry's rail met the side edge, as a
         // parameter of that edge's curve (shared by both its uses)
@@ -4426,110 +4703,92 @@ impl FilletBrep {
 
             let vu1 = vu1.ok_or_else(|| missing_set_up(OP, FilletSetUp::RailEndVertexUse))?;
             let mut tsect1 = self.fillet_vertexuse(vu1)?.tsect_pnt().clone();
-            // Not upstream (#13538): the rail's end continues the round from its section at
-            // the corner, so the search starts where that section touches the side edge, not
-            // at a fraction of the edge's length. Where the faces meet the rail end's solve
-            // twice (two cylinders crossing: the round at each of their crossings), the first
-            // guess decides which ball the solve finds. The section is the one at the corner's
-            // vertex also where the rail's end is looked for on a side edge past it (a rail
-            // rolled over a smooth far edge of its face, or one running on across a seam's
-            // vertex), where the side edge's near end `cp_vertex` ends no end of the solver's
-            // edge. On a side edge chain (the side edge's near end is not the corner's vertex)
-            // its guess goes in front of the default ones, which all stay: the radius-based
-            // guess, which looked for the end there before, is still tried next. At the corner's
-            // own side edge it takes the radius-based guess's place.
             let si = RailSolvers::geom_solver(self, g1)?;
+            let orig_g1_ext = solvers.solver(si)?.extension_factor();
             let section_vertex = corners.corner(corner)?.filleted_vertex();
-            let corner_guess = corner_section_on_side_edge(
-                k,
-                solvers.solver_ops_mut(si)?,
-                target,
-                section_vertex,
-                rail_index,
-                side_edge,
-                &ivl,
-            )?;
-            let at_corner = section_vertex == cp_vertex;
+            let g1_rad = solvers
+                .offset_surface(self, g1, 0)?
+                .map(|off_srf| off_srf.offset_distance().abs());
+            let mut curr_eu1 = side_eu1;
+            let mut curr_near1 = cp_vertex;
+            let mut curr_edge1 = side_edge;
+            let mut curr_ivl1 = ivl;
+            let mut curr_closed1 = is_closed;
+            let mut curr_guesses1 = guess_edge_parameters;
+            let mut step1 = 0usize;
             let mut found = false;
             let mut edgeuse_parameter = 0.0;
-            if let Some(t) = joined_rollover_end(
-                self,
-                k,
-                solvers,
-                target,
-                v,
-                joined,
-                g1,
-                rail_index,
-                side_eu1,
-                &mut tsect1,
-            )? {
-                found = true;
-                edgeuse_parameter = t;
-            }
-            for guess in rail_end_guesses(corner_guess, at_corner, &guess_edge_parameters) {
-                if found {
-                    break;
-                }
-                // Temporarily change this to a constant-radius function.
-                let temp_si = if corners.corner(corner)?.is_calc_as_const_rad() {
-                    let si = RailSolvers::geom_solver(self, g1)?;
-                    let _ = solvers.solver(si)?;
-                    Some(si)
-                } else {
-                    None
-                };
 
-                // rTsectPnt1 is the vertex use's own point: written in place also on a
-                // failure
-                let r = rail_edgeuse_intersect(
-                    self,
+            loop {
+                if step1 > 0 {
+                    let (e, i, c, g) = side_edge_guesses(k, target, curr_eu1, curr_near1, g1_rad)?;
+                    curr_edge1 = e;
+                    curr_ivl1 = i;
+                    curr_closed1 = c;
+                    curr_guesses1 = g;
+                }
+                // Not upstream (#13538): the rail's end continues the round from its section at
+                // the corner, so the search starts where that section touches the side edge, not
+                // at a fraction of the edge's length. Where the faces meet the rail end's solve
+                // twice (two cylinders crossing: the round at each of their crossings), the first
+                // guess decides which ball the solve finds. The section is the one at the corner's
+                // vertex also where the rail's end is looked for on a side edge past it (a rail
+                // rolled over a smooth far edge of its face, or one running on across a seam's
+                // vertex), where the side edge's near end `curr_near1` ends no end of the solver's
+                // edge. On a side edge chain (the side edge's near end is not the corner's vertex)
+                // its guess goes in front of the default ones, which all stay: the radius-based
+                // guess, which looked for the end there before, is still tried next. At the corner's
+                // own side edge it takes the radius-based guess's place.
+                let corner_guess = corner_section_on_side_edge(
                     k,
-                    g1,
-                    solvers,
+                    solvers.solver_ops_mut(si)?,
                     target,
-                    temp_si,
+                    section_vertex,
                     rail_index,
-                    side_eu1,
-                    guess,
-                    &mut tsect1,
-                );
-                if r.is_err() {
-                    self.fillet_vertexuse_mut(vu1)?.set_tsect_pnt(&tsect1);
+                    curr_edge1,
+                    &curr_ivl1,
+                )?;
+                let at_corner = section_vertex == curr_near1;
+                if step1 == 0 {
+                    if let Some(t) = joined_rollover_end(
+                        self,
+                        k,
+                        solvers,
+                        target,
+                        v,
+                        joined,
+                        g1,
+                        rail_index,
+                        curr_eu1,
+                        &mut tsect1,
+                    )? {
+                        found = true;
+                        edgeuse_parameter = t;
+                    }
                 }
-                if let Some(p) = r? {
-                    found = true;
-                    edgeuse_parameter = p;
-                    break;
-                }
-            }
+                for guess in rail_end_guesses(corner_guess, at_corner, &curr_guesses1) {
+                    if found {
+                        break;
+                    }
+                    // Temporarily change this to a constant-radius function.
+                    let temp_si = if corners.corner(corner)?.is_calc_as_const_rad() {
+                        let _ = solvers.solver(si)?;
+                        Some(si)
+                    } else {
+                        None
+                    };
 
-            // Try once more with a bigger extension. [B465]
-            if !found {
-                let si = RailSolvers::geom_solver(self, g1)?;
-                let fs = solvers.solver_mut(si)?;
-                let ext_factor = fs.extension_factor();
-                fs.set_extension_factor(2.0 * ext_factor);
-
-                // WR-300 (#1023): upstream's retry holds the radius at a corner not
-                // calculated as constant radius too; this holds it only as the first
-                // search did.
-                let retry_si = if corners.corner(corner)?.is_calc_as_const_rad() {
-                    Some(si)
-                } else {
-                    None
-                };
-                for guess in rail_end_guesses(corner_guess, at_corner, &guess_edge_parameters) {
-                    let _ = solvers.solver(si)?;
+                    // rTsectPnt1 is the vertex use's own point: written in place also on a
+                    // failure
                     let r = rail_edgeuse_intersect(
                         self,
                         k,
                         g1,
                         solvers,
                         target,
-                        retry_si,
+                        temp_si,
                         rail_index,
-                        side_eu1,
+                        curr_eu1,
                         guess,
                         &mut tsect1,
                     );
@@ -4542,155 +4801,219 @@ impl FilletBrep {
                         break;
                     }
                 }
-            }
-            self.fillet_vertexuse_mut(vu1)?.set_tsect_pnt(&tsect1);
 
-            // Not upstream (#10876): in the Roll-over's second pass (its corner at V), a
-            // rail's end found on a straight side edge's line continued past its far end (the
-            // end away from the corner's vertex) is not on the side edge: it is looked for
-            // across the cliff's tangent seam there (below). One found behind the corner's
-            // vertex stays as any pass takes it.
-            // Not upstream (#23834): nor is one found there where the end face runs on
-            // tangentially past that far end into a face H (a rib's side into the fillet at its
-            // foot): it is looked for on the edge between the rail's face and H (below). A
-            // side edge with no line to continue on holds the solve at that far end, which it
-            // takes within its tolerance: a rail that misses the end by more than the corner's
-            // runs past it there too.
-            if found && !is_closed {
-                let slack = EFF_ZERO * (1.0 + ivl.length());
-                let far_is_max = edge::start_vertex(target, side_edge)? == cp_vertex;
-                let (past_far, at_far) = if far_is_max {
-                    (
-                        edgeuse_parameter > ivl.max() + slack,
-                        edgeuse_parameter >= ivl.max() - slack,
-                    )
-                } else {
-                    (
-                        edgeuse_parameter < ivl.min() - slack,
-                        edgeuse_parameter <= ivl.min() + slack,
-                    )
-                };
-                let misses_far = !past_far && at_far && {
-                    let on_rail = rail_surface_point(self, k, solvers, g1, rail_index, &tsect1)?;
-                    let end = edge::curve(target, side_edge)?
-                        .ok_or_else(|| edge_without_curve(OP, side_edge))?
-                        .evaluate_point(k, if far_is_max { ivl.max() } else { ivl.min() })?;
-                    on_rail.distance(end) > corners.corner(corner)?.approx_tol_3d
-                };
-                if past_far || misses_far {
-                    let far = if far_is_max {
-                        edge::end_vertex(target, side_edge)?
+                // Try once more with a bigger extension. [B465]
+                if !found {
+                    let fs = solvers.solver_mut(si)?;
+                    fs.set_extension_factor(2.0 * orig_g1_ext);
+
+                    // WR-300 (#1023): upstream's retry holds the radius at a corner not
+                    // calculated as constant radius too; this holds it only as the first
+                    // search did.
+                    let retry_si = if corners.corner(corner)?.is_calc_as_const_rad() {
+                        Some(si)
                     } else {
-                        edge::start_vertex(target, side_edge)?
+                        None
+                    };
+                    for guess in rail_end_guesses(corner_guess, at_corner, &curr_guesses1) {
+                        let _ = solvers.solver(si)?;
+                        let r = rail_edgeuse_intersect(
+                            self,
+                            k,
+                            g1,
+                            solvers,
+                            target,
+                            retry_si,
+                            rail_index,
+                            curr_eu1,
+                            guess,
+                            &mut tsect1,
+                        );
+                        if r.is_err() {
+                            self.fillet_vertexuse_mut(vu1)?.set_tsect_pnt(&tsect1);
+                        }
+                        if let Some(p) = r? {
+                            found = true;
+                            edgeuse_parameter = p;
+                            break;
+                        }
+                    }
+                }
+                self.fillet_vertexuse_mut(vu1)?.set_tsect_pnt(&tsect1);
+
+                // Not upstream (#10876): in the Roll-over's second pass (its corner at V), a
+                // rail's end found on a straight side edge's line continued past its far end (the
+                // end away from the corner's vertex) is not on the side edge: it is looked for
+                // across the cliff's tangent seam there (below). One found behind the corner's
+                // vertex stays as any pass takes it.
+                // Not upstream (#23834): nor is one found there where the end face runs on
+                // tangentially past that far end into a face H (a rib's side into the fillet at its
+                // foot): it is looked for on the edge between the rail's face and H (below). A
+                // side edge with no line to continue on holds the solve at that far end, which it
+                // takes within its tolerance: a rail that misses the end by more than the corner's
+                // runs past it there too.
+                if found && !curr_closed1 {
+                    let slack = EFF_ZERO * (1.0 + curr_ivl1.length());
+                    let far_is_max = edge::start_vertex(target, curr_edge1)? == curr_near1;
+                    let (past_far, at_far) = if far_is_max {
+                        (
+                            edgeuse_parameter > curr_ivl1.max() + slack,
+                            edgeuse_parameter >= curr_ivl1.max() - slack,
+                        )
+                    } else {
+                        (
+                            edgeuse_parameter < curr_ivl1.min() - slack,
+                            edgeuse_parameter <= curr_ivl1.min() + slack,
+                        )
+                    };
+                    let misses_far = !past_far && at_far && {
+                        let on_rail =
+                            rail_surface_point(self, k, solvers, g1, rail_index, &tsect1)?;
+                        let end = edge::curve(target, curr_edge1)?
+                            .ok_or_else(|| edge_without_curve(OP, curr_edge1))?
+                            .evaluate_point(
+                                k,
+                                if far_is_max {
+                                    curr_ivl1.max()
+                                } else {
+                                    curr_ivl1.min()
+                                },
+                            )?;
+                        on_rail.distance(end) > corners.corner(corner)?.approx_tol_3d
+                    };
+                    if past_far || misses_far {
+                        let far = if far_is_max {
+                            edge::end_vertex(target, curr_edge1)?
+                        } else {
+                            edge::start_vertex(target, curr_edge1)?
+                        };
+                        let tol_deg =
+                            crate::math::rad_to_deg(corners.corner(corner)?.tangency_tol_radians);
+                        let rail_face = self.end_face_run_on_rail_face(
+                            k, target, corners, corner, solvers, g1, rail_index,
+                        )?;
+                        let runs_on = match (far, rail_face) {
+                            (Some(far), Some(rail_face)) => {
+                                crate::blend::blend_corner::end::side_edgeuse_across_end_face_run_on(
+                                    k, target, curr_eu1, far, rail_face, tol_deg,
+                                )?
+                                .is_some()
+                            }
+                            _ => false,
+                        };
+                        if (past_far && corners.corner(corner)?.roll_over) || runs_on {
+                            found = false;
+                        }
+                    }
+                }
+
+                // SolidCraft change (the fork's 63c7962): a side edge
+                // split only by a seam ending on it (a cylinder's seam on its rim) continues
+                // across that vertex: the rail that runs past the edge's far end ends on the next
+                // edge, between the same two faces. Its end is looked for there, from that vertex
+                // on.
+                if !found && !curr_closed1 {
+                    let far = if edge::start_vertex(target, curr_edge1)? == curr_near1 {
+                        edge::end_vertex(target, curr_edge1)?
+                    } else if edge::end_vertex(target, curr_edge1)? == curr_near1 {
+                        edge::start_vertex(target, curr_edge1)?
+                    } else {
+                        None
                     };
                     let tol_deg =
                         crate::math::rad_to_deg(corners.corner(corner)?.tangency_tol_radians);
-                    let rail_face = self.end_face_run_on_rail_face(
-                        k, target, corners, corner, solvers, g1, rail_index,
-                    )?;
-                    let runs_on = match (far, rail_face) {
-                        (Some(far), Some(rail_face)) => {
-                            crate::blend::blend_corner::end::side_edgeuse_across_end_face_run_on(
-                                k, target, side_eu1, far, rail_face, tol_deg,
-                            )?
-                            .is_some()
-                        }
-                        _ => false,
-                    };
-                    if (past_far && corners.corner(corner)?.roll_over) || runs_on {
-                        found = false;
-                    }
-                }
-            }
-
-            // SolidCraft change (the fork's 63c7962): a side edge
-            // split only by a seam ending on it (a cylinder's seam on its rim) continues
-            // across that vertex: the rail that runs past the edge's far end ends on the next
-            // edge, between the same two faces. Its end is looked for there, from that vertex
-            // on.
-            if !found && !is_closed {
-                let far = if edge::start_vertex(target, side_edge)? == cp_vertex {
-                    edge::end_vertex(target, side_edge)?
-                } else if edge::end_vertex(target, side_edge)? == cp_vertex {
-                    edge::start_vertex(target, side_edge)?
-                } else {
-                    None
-                };
-                let tol_deg = crate::math::rad_to_deg(corners.corner(corner)?.tangency_tol_radians);
-                let mut next = match far {
-                    Some(far) => crate::blend::blend_corner::end::side_edgeuse_across_seam_vertex(
-                        k, target, side_eu1, far, tol_deg,
-                    )?,
-                    None => None,
-                };
-                // Not upstream (#10876): the Roll-over's concave chain ends on the cliff,
-                // whose faces run on tangentially across a seam that meets the side edge's
-                // far end; the rail that runs past that end ends on the next edge, between
-                // the face beyond the seam and the same face of the rail (the edge the
-                // rolled-over rail's search takes, `side_edgeuse_across_rolled_edge`), its
-                // use on the face that corresponds to the side edge use's
-                if next.is_none() && corners.corner(corner)?.roll_over {
-                    let tol_rad = corners.corner(corner)?.tangency_tol_radians;
-                    let beyond = match far {
+                    let mut next = match far {
                         Some(far) => {
-                            crate::blend::blend_corner::end::side_edgeuse_across_rolled_edge(
-                                k, target, side_eu1, far, None, tol_rad,
+                            crate::blend::blend_corner::end::side_edgeuse_across_seam_vertex(
+                                k, target, curr_eu1, far, tol_deg,
                             )?
                         }
                         None => None,
                     };
-                    if let Some(b) = beyond {
-                        next = if eu1::face(target, b)? == eu1::face(target, side_eu1)? {
-                            Some(b)
-                        } else {
-                            eu1::radial(target, b)?
-                        };
-                    }
-                }
-                // Not upstream (#23834): where the end face runs on tangentially past the side
-                // edge's far end into a face H (a rib's side into the fillet at its foot), the
-                // rail that runs past that end ends on the edge between the rail's face and H
-                let mut run_on = None;
-                if next.is_none() {
-                    let rail_face = self.end_face_run_on_rail_face(
-                        k, target, corners, corner, solvers, g1, rail_index,
-                    )?;
-                    next = match (far, rail_face) {
-                        (Some(far), Some(rail_face)) => {
-                            crate::blend::blend_corner::end::side_edgeuse_across_end_face_run_on(
-                                k, target, side_eu1, far, rail_face, tol_deg,
-                            )?
+                    if let (true, Some(seam_next), Some(far)) = (two_distinct, next, far) {
+                        if depth + step1 >= crate::blend::blend_corner::end::SIDE_EDGE_CHAIN_STEPS {
+                            return Err(SolidError::blend(
+                                OP,
+                                BlendFailure::SideEdgeChainPastBound {
+                                    steps: crate::blend::blend_corner::end::SIDE_EDGE_CHAIN_STEPS,
+                                },
+                            ));
                         }
-                        _ => None,
-                    };
-                    run_on = next;
-                }
-                if let (Some(next), Some(far)) = (next, far) {
-                    if depth >= crate::blend::blend_corner::end::SIDE_EDGE_CHAIN_STEPS {
-                        return Err(SolidError::blend(
-                            OP,
-                            BlendFailure::SideEdgeChainPastBound {
-                                steps: crate::blend::blend_corner::end::SIDE_EDGE_CHAIN_STEPS,
-                            },
-                        ));
+                        curr_eu1 = seam_next;
+                        curr_near1 = Some(far);
+                        step1 += 1;
+                        continue;
                     }
-                    let record = self.fillet_vertex_mut(v)?;
-                    record.set_point_class(
-                        crate::intersect::point_class::PointClassType::Edgeuse,
-                        Some(EntityRef::Edgeuse(next)),
-                    );
-                    record.set_end_face_run_on(run_on);
-                    return self.calc_rail_int_edgeuse_with_solvers(
-                        k,
-                        v,
-                        opt_fg,
-                        corners,
-                        solvers,
-                        target,
-                        Some(far),
-                        depth + 1,
-                    );
+                    // Not upstream (#10876): the Roll-over's concave chain ends on the cliff,
+                    // whose faces run on tangentially across a seam that meets the side edge's
+                    // far end; the rail that runs past that end ends on the next edge, between
+                    // the face beyond the seam and the same face of the rail (the edge the
+                    // rolled-over rail's search takes, `side_edgeuse_across_rolled_edge`), its
+                    // use on the face that corresponds to the side edge use's
+                    if next.is_none() && corners.corner(corner)?.roll_over {
+                        let tol_rad = corners.corner(corner)?.tangency_tol_radians;
+                        let beyond = match far {
+                            Some(far) => {
+                                crate::blend::blend_corner::end::side_edgeuse_across_rolled_edge(
+                                    k, target, curr_eu1, far, None, tol_rad,
+                                )?
+                            }
+                            None => None,
+                        };
+                        if let Some(b) = beyond {
+                            next = if eu1::face(target, b)? == eu1::face(target, curr_eu1)? {
+                                Some(b)
+                            } else {
+                                eu1::radial(target, b)?
+                            };
+                        }
+                    }
+                    // Not upstream (#23834): where the end face runs on tangentially past the side
+                    // edge's far end into a face H (a rib's side into the fillet at its foot), the
+                    // rail that runs past that end ends on the edge between the rail's face and H
+                    let mut run_on = None;
+                    if next.is_none() {
+                        let rail_face = self.end_face_run_on_rail_face(
+                            k, target, corners, corner, solvers, g1, rail_index,
+                        )?;
+                        next = match (far, rail_face) {
+                            (Some(far), Some(rail_face)) => {
+                                crate::blend::blend_corner::end::side_edgeuse_across_end_face_run_on(
+                                    k, target, curr_eu1, far, rail_face, tol_deg,
+                                )?
+                            }
+                            _ => None,
+                        };
+                        run_on = next;
+                    }
+                    if let (Some(next), Some(far)) = (next, far) {
+                        if depth + step1 >= crate::blend::blend_corner::end::SIDE_EDGE_CHAIN_STEPS {
+                            return Err(SolidError::blend(
+                                OP,
+                                BlendFailure::SideEdgeChainPastBound {
+                                    steps: crate::blend::blend_corner::end::SIDE_EDGE_CHAIN_STEPS,
+                                },
+                            ));
+                        }
+                        let record = self.fillet_vertex_mut(v)?;
+                        record.set_point_class(
+                            crate::intersect::point_class::PointClassType::Edgeuse,
+                            Some(EntityRef::Edgeuse(next)),
+                        );
+                        record.set_end_face_run_on(run_on);
+                        return self.calc_rail_int_edgeuse_with_solvers(
+                            k,
+                            v,
+                            opt_fg,
+                            corners,
+                            solvers,
+                            target,
+                            Some(far),
+                            depth + step1 + 1,
+                        );
+                    }
                 }
+                break;
             }
 
             // when still not found
@@ -4698,13 +5021,12 @@ impl FilletBrep {
                 // Not upstream (#32020): an End at the side edge's far end too, which this one's
                 // blend may meet
                 let own = corners.corner(corner)?.filleted_vertex();
-                let (start, end) = edge::start_end_vertices(target, side_edge)?;
+                let (start, end) = edge::start_end_vertices(target, curr_edge1)?;
                 let facing = [start, end]
                     .into_iter()
                     .flatten()
-                    .find(|&far| !is_closed && Some(far) != own && corners.end_at(far));
+                    .find(|&far| !curr_closed1 && Some(far) != own && corners.end_at(far));
                 if facing.is_some() {
-                    let si = RailSolvers::geom_solver(self, g1)?;
                     solvers.solver_mut(si)?.extend_to_facing_end = true;
                 }
                 let record = self.fillet_vertex_mut(v)?;
@@ -4714,9 +5036,9 @@ impl FilletBrep {
                 if corners.corner(corner)?.is_blending_corner() {
                     return Err(Failure::new(
                         OP,
-                        BlendFailure::RailEndMissesSideEdge { edge: side_edge },
+                        BlendFailure::RailEndMissesSideEdge { edge: curr_edge1 },
                     )
-                    .at(EntityRef::Edge(side_edge))
+                    .at(EntityRef::Edge(curr_edge1))
                     .into_error());
                 }
                 return Ok(());
@@ -4727,7 +5049,7 @@ impl FilletBrep {
 
             // project it onto the side edge's curve
             let side_e =
-                eu1::edge(target, side_eu1)?.ok_or_else(|| edge_use_without_edge(OP, side_eu1))?;
+                eu1::edge(target, curr_eu1)?.ok_or_else(|| edge_use_without_edge(OP, curr_eu1))?;
             let curve =
                 edge::curve(target, side_e)?.ok_or_else(|| edge_without_curve(OP, side_e))?;
             let (_found, solution) = curve.local_point_solve::<()>(
@@ -4745,13 +5067,18 @@ impl FilletBrep {
             set_vertex_point(self.brep_mut(), v, pnt)?;
             self.fillet_vertex_mut(v)?
                 .set_original_t_param(edgeuse_parameter);
+            if two_distinct {
+                self.fillet_vertexuse_mut(vu1)?
+                    .set_side_edgeuse(Some((curr_eu1, depth + step1)));
+                g1_found = Some((curr_eu1, step1));
+            }
 
             if fillet_geom1 == fillet_geom2 {
                 // Seam cases: the uv on the other side may need adjusting
                 let bin = evaluate_binormal(
                     k,
                     target,
-                    side_eu1,
+                    curr_eu1,
                     edgeuse_parameter,
                     false,
                     &BinormalOptions::default(),
@@ -4791,7 +5118,7 @@ impl FilletBrep {
 
         // Process intersection for adjacent solver if presented
         if let Some(g2) = fillet_geom2 {
-            let side_eu2 = eu1::radial(target, side_eu1)?;
+            let side_eu2 = eu1::radial(target, orig_side_eu1)?;
             // its status is ignored upstream; fork 9b7cd48 passes this on (SER)
             // upstream dereferences a NULL side edge use there
             let side_eu2 =
@@ -4802,60 +5129,145 @@ impl FilletBrep {
                 })?;
 
             let (vu2, mut tsect2) = self.rail_end_tsect(v, Some(g2), vu1, OP)?;
+            let g2_si = RailSolvers::geom_solver(self, g2)?;
+            let orig_g2_ext = solvers.solver(g2_si)?.extension_factor();
+            let g2_rad = solvers
+                .offset_surface(self, g2, 0)?
+                .map(|off_srf| off_srf.offset_distance().abs());
+            let mut curr_eu2 = side_eu2;
+            let mut curr_near2 = cp_vertex;
+            let mut curr_edge2 = side_edge;
+            let mut curr_closed2 = is_closed;
+            let mut curr_guesses2 = guess_edge_parameters;
+            let mut step2 = 0usize;
             let mut found = false;
             let mut edgeuse_parameter2 = 0.0;
-            if let Some(t) = joined_rollover_end(
-                self,
-                k,
-                solvers,
-                target,
-                v,
-                joined,
-                g2,
-                other_rail_index,
-                side_eu2,
-                &mut tsect2,
-            )? {
-                found = true;
-                edgeuse_parameter2 = t;
-            }
-            for &guess in &guess_edge_parameters {
-                if found {
+
+            loop {
+                if step2 > 0 {
+                    let (e, _i, c, g) = side_edge_guesses(k, target, curr_eu2, curr_near2, g2_rad)?;
+                    curr_edge2 = e;
+                    curr_closed2 = c;
+                    curr_guesses2 = g;
+                }
+                if step2 == 0 {
+                    if let Some(t) = joined_rollover_end(
+                        self,
+                        k,
+                        solvers,
+                        target,
+                        v,
+                        joined,
+                        g2,
+                        other_rail_index,
+                        curr_eu2,
+                        &mut tsect2,
+                    )? {
+                        found = true;
+                        edgeuse_parameter2 = t;
+                    }
+                }
+                for &guess in &curr_guesses2 {
+                    if found {
+                        break;
+                    }
+                    // Temporarily change this to a constant-radius function.
+                    let si = RailSolvers::geom_solver(self, g2)?;
+                    let _ = solvers.solver(si)?;
+                    // WR-300 (#1023): upstream holds the adjacent round's radius here at every
+                    // corner; this holds it only at a corner calculated as constant radius, as
+                    // the first round's search and retry do. Where the side edge is not square
+                    // to the round's edge, the ball meeting it is not the end's, and the end
+                    // radius put the rail's end off the round.
+                    let temp_si = if corners.corner(corner)?.is_calc_as_const_rad() {
+                        Some(si)
+                    } else {
+                        None
+                    };
+                    let r = rail_edgeuse_intersect(
+                        self,
+                        k,
+                        g2,
+                        solvers,
+                        target,
+                        temp_si,
+                        other_rail_index,
+                        curr_eu2,
+                        guess,
+                        &mut tsect2,
+                    );
+                    if r.is_err() {
+                        self.fillet_vertexuse_mut(vu2)?.set_tsect_pnt(&tsect2);
+                    }
+                    if let Some(p) = r? {
+                        found = true;
+                        edgeuse_parameter2 = p;
+                        break;
+                    }
+                }
+                if !found && step2 > 0 {
+                    let fs = solvers.solver_mut(g2_si)?;
+                    fs.set_extension_factor(2.0 * orig_g2_ext);
+                    let retry_si = corners
+                        .corner(corner)?
+                        .is_calc_as_const_rad()
+                        .then_some(g2_si);
+                    for &guess in &curr_guesses2 {
+                        let _ = solvers.solver(g2_si)?;
+                        let r = rail_edgeuse_intersect(
+                            self,
+                            k,
+                            g2,
+                            solvers,
+                            target,
+                            retry_si,
+                            other_rail_index,
+                            curr_eu2,
+                            guess,
+                            &mut tsect2,
+                        );
+                        if r.is_err() {
+                            self.fillet_vertexuse_mut(vu2)?.set_tsect_pnt(&tsect2);
+                        }
+                        if let Some(p) = r? {
+                            found = true;
+                            edgeuse_parameter2 = p;
+                            break;
+                        }
+                    }
+                }
+                if found || !two_distinct || curr_closed2 {
                     break;
                 }
-                // Temporarily change this to a constant-radius function.
-                let si = RailSolvers::geom_solver(self, g2)?;
-                let _ = solvers.solver(si)?;
-                // WR-300 (#1023): upstream holds the adjacent round's radius here at every
-                // corner; this holds it only at a corner calculated as constant radius, as
-                // the first round's search and retry do. Where the side edge is not square
-                // to the round's edge, the ball meeting it is not the end's, and the end
-                // radius put the rail's end off the round.
-                let temp_si = if corners.corner(corner)?.is_calc_as_const_rad() {
-                    Some(si)
+                let far = if edge::start_vertex(target, curr_edge2)? == curr_near2 {
+                    edge::end_vertex(target, curr_edge2)?
+                } else if edge::end_vertex(target, curr_edge2)? == curr_near2 {
+                    edge::start_vertex(target, curr_edge2)?
                 } else {
                     None
                 };
-                let r = rail_edgeuse_intersect(
-                    self,
-                    k,
-                    g2,
-                    solvers,
-                    target,
-                    temp_si,
-                    other_rail_index,
-                    side_eu2,
-                    guess,
-                    &mut tsect2,
-                );
-                if r.is_err() {
-                    self.fillet_vertexuse_mut(vu2)?.set_tsect_pnt(&tsect2);
+                let tol_deg = crate::math::rad_to_deg(corners.corner(corner)?.tangency_tol_radians);
+                let next = match far {
+                    Some(far) => crate::blend::blend_corner::end::side_edgeuse_across_seam_vertex(
+                        k, target, curr_eu2, far, tol_deg,
+                    )?,
+                    None => None,
+                };
+                if let (Some(next), Some(far)) = (next, far) {
+                    if depth + step2 >= crate::blend::blend_corner::end::SIDE_EDGE_CHAIN_STEPS {
+                        return Err(SolidError::blend(
+                            OP,
+                            BlendFailure::SideEdgeChainPastBound {
+                                steps: crate::blend::blend_corner::end::SIDE_EDGE_CHAIN_STEPS,
+                            },
+                        ));
+                    }
+                    curr_eu2 = next;
+                    curr_near2 = Some(far);
+                    step2 += 1;
+                    continue;
                 }
-                if let Some(p) = r? {
-                    found = true;
-                    edgeuse_parameter2 = p;
-                    break;
-                }
+                break;
             }
             // Not upstream (#29741): both rails end at this one vertex. Where the second
             // rail's end was found away from the first's on the side edge (farther than the
@@ -4865,7 +5277,7 @@ impl FilletBrep {
             // the side edge (where a face cuts a cylinder at a shallow angle, the ball that
             // touches the cylinder's surface past the edge that cut it away), which the solve
             // then finds. Ends that agree are left as found, to the last bit.
-            let side_edge2 = eu1::edge(target, side_eu2)?;
+            let side_edge2 = eu1::edge(target, curr_eu2)?;
             if let Some((e, t1)) = first_end.filter(|&(e, _)| found && Some(e) == side_edge2) {
                 let zone = k.tolerances.zone_tol_3d;
                 let on_edge = |target: &Brep, t: f64| -> Result<Point3> {
@@ -4888,7 +5300,7 @@ impl FilletBrep {
                         target,
                         temp_si,
                         other_rail_index,
-                        side_eu2,
+                        curr_eu2,
                         t1,
                         &mut again,
                     ) {
@@ -4908,12 +5320,35 @@ impl FilletBrep {
                 return Ok(());
             }
 
+            if two_distinct {
+                self.fillet_vertexuse_mut(vu2)?
+                    .set_side_edgeuse(Some((curr_eu2, depth + step2)));
+                if let Some((eu1_found, s1)) = g1_found {
+                    if s1 > 0 && step2 > 0 {
+                        self.fillet_vertex_mut(v)?.set_point_class(
+                            crate::intersect::point_class::PointClassType::Edgeuse,
+                            Some(EntityRef::Edgeuse(eu1_found)),
+                        );
+                    } else if s1 > 0 && step2 == 0 {
+                        // Keep `v`'s classification on the starting piece `E_0` (which `g2`
+                        // landed on) and align `v`'s point and `original_t_param` with `E_0`
+                        // so `point_class` and `original_t_param` stay consistent even if
+                        // `adjust_topology` does not split `v`.
+                        let pnt2 =
+                            rail_surface_point(self, k, solvers, g2, other_rail_index, &tsect2)?;
+                        set_vertex_point(self.brep_mut(), v, pnt2)?;
+                        self.fillet_vertex_mut(v)?
+                            .set_original_t_param(edgeuse_parameter2);
+                    }
+                }
+            }
+
             if fillet_geom1 == fillet_geom2 {
                 // Seam cases
                 let bin = evaluate_binormal(
                     k,
                     target,
-                    side_eu2,
+                    curr_eu2,
                     edgeuse_parameter2,
                     false,
                     &BinormalOptions::default(),
@@ -5320,7 +5755,7 @@ impl FilletBrep {
         for &g in &geoms {
             let fs = solvers.solver(self.geom_solver_id(g, OP)?)?;
             any_rolled |= fs.rolled_faces.iter().any(Option::is_some);
-            stationwise |= fs.station_setbacks().is_some();
+            stationwise |= fs.station_size().is_some();
         }
         let check_cliff = at_cliff && stationwise && !any_rolled && geoms.len() == 2;
         let mut cliff_section = None;
@@ -6546,6 +6981,93 @@ mod tests {
         assert!(ahead[0].is_some(), "{ahead:?}");
     }
 
+    /// solidcraft#28112: a notch of angle a between two straight edges on the face they
+    /// share, which is all round the vertex but for the notch. Edge 0 leaves the vertex (the
+    /// origin) along (24, 7) / 25 with its rail d0 to its left, edge 1 along (24, -7) / 25
+    /// with its rail d1 to its right, so tan(a / 2) = 7 / 24, sin a = 336 / 625 and
+    /// cos a = 527 / 625. The rails are the lines -7 x + 24 y = 25 d0 and
+    /// -7 x - 24 y = 25 d1, which cross at x = -25 (d0 + d1) / 14, y = 25 (d0 - d1) / 48:
+    /// behind the vertex along both. Along rail 0 that is (24 x + 7 y) / 25 =
+    /// (625 d1 + 527 d0) / 336 = (d1 + d0 cos a) / sin a from its point at the vertex, and
+    /// along rail 1 (d0 + d1 cos a) / sin a. Equal rails cross d / tan(a / 2) = 24 d / 7
+    /// behind each.
+    #[test]
+    fn rails_of_a_notch_cross_behind_the_vertex_as_far_as_the_notch_is_narrow() {
+        let bent = |d0: f64, d1: f64, curvature: f64| {
+            let rail = |leaving: Vec3, binormal: Vec3, offset: f64| RailAtVertex {
+                point: Point3::new(0.0, 0.0, 0.0),
+                leaving,
+                binormal,
+                curvature,
+                offset,
+                tolerance: 1e-5,
+            };
+            [
+                rail(Vec3::new(0.96, 0.28, 0.0), Vec3::new(-0.28, 0.96, 0.0), d0),
+                rail(
+                    Vec3::new(0.96, -0.28, 0.0),
+                    Vec3::new(-0.28, -0.96, 0.0),
+                    d1,
+                ),
+            ]
+        };
+        let notch = |d0: f64, d1: f64| bent(d0, d1, 0.0);
+        // edges that bend apart behind the vertex, 0.3 per mm: their rails' circles, of
+        // radius 1 / 0.3 - 0.2, stand 2 * 0.96 / 0.3 = 6.4 apart at their centres and never
+        // meet; the distance is still the lines'
+        let [b0, b1] = tangent_lines_crossing_behind(bent(0.2, 0.2, 0.3)).unwrap();
+        assert!((b0 - 4.8 / 7.0).abs() < 1e-12 && (b1 - 4.8 / 7.0).abs() < 1e-12);
+        for d in [0.2, 1.0] {
+            let [b0, b1] = tangent_lines_crossing_behind(notch(d, d)).unwrap();
+            let want = 24.0 * d / 7.0;
+            assert!(
+                (b0 - want).abs() < 1e-12 && (b1 - want).abs() < 1e-12,
+                "{d}: {b0} {b1}"
+            );
+        }
+        let (cos, sin) = (527.0 / 625.0, 336.0 / 625.0);
+        let [b0, b1] = tangent_lines_crossing_behind(notch(0.3, 0.1)).unwrap();
+        assert!((b0 - (0.1 + 0.3 * cos) / sin).abs() < 1e-12, "{b0}");
+        assert!((b1 - (0.3 + 0.1 * cos) / sin).abs() < 1e-12, "{b1}");
+        // a convex corner's rails cross ahead of the vertex, and rails that run on into each
+        // other meet at their points at the vertex or nowhere: no reach is asked for
+        assert_eq!(
+            tangent_lines_crossing_behind(straight_rails(90.0, 1.0, 2.0)),
+            None
+        );
+        assert_eq!(
+            tangent_lines_crossing_behind(straight_rails(0.0, 1.0, 1.0)),
+            None
+        );
+        assert_eq!(
+            tangent_lines_crossing_behind(straight_rails(0.0, 2.0, 1.0)),
+            None
+        );
+        // a straight edge and an arc of radius 8 bending away from its rail that leave the
+        // vertex along one tangent, to rounding (1.2e-15), rails 2 in on either side of that
+        // tangent: the lines y = 2 and y = -2 + 1.2e-15 x are parallel, not crossing 3e15
+        // behind
+        let tangent = [
+            RailAtVertex {
+                point: Point3::new(0.0, 0.0, 0.0),
+                leaving: Vec3::new(-1.0, 0.0, 0.0),
+                binormal: Vec3::new(0.0, 1.0, 0.0),
+                curvature: 0.0,
+                offset: 2.0,
+                tolerance: 1e-5,
+            },
+            RailAtVertex {
+                point: Point3::new(0.0, 0.0, 0.0),
+                leaving: Vec3::new(-1.0, -1.2e-15, 0.0),
+                binormal: Vec3::new(3.6e-15, -1.0, 0.0),
+                curvature: -0.125,
+                offset: 2.0,
+                tolerance: 1e-5,
+            },
+        ];
+        assert_eq!(tangent_lines_crossing_behind(tangent), None);
+    }
+
     /// Edges that run straight on into each other with rails 2 and 1 in: the lines y = 2
     /// and y = 1 never cross.
     #[test]
@@ -7166,17 +7688,21 @@ mod tests {
     #[test]
     fn a_side_edge_chain_keeps_every_default_guess_after_the_corner_section() {
         let defaults = [0.4, 0.05, 0.1, 0.23, 0.5, 0.77, 0.9, 0.95, 0.99];
+        let corner = |in_plane| Some(CornerGuess { t: 0.7, in_plane });
         // further along a chain: the corner's guess first, then all nine defaults, the
         // radius-based one included
-        let chain: Vec<f64> = rail_end_guesses(Some(0.7), false, &defaults).collect();
+        let chain: Vec<f64> = rail_end_guesses(corner(true), false, &defaults).collect();
         assert_eq!(chain.len(), 10);
         assert_eq!(chain[0], 0.7);
         assert_eq!(chain[1..], defaults);
         // at the corner's own side edge it takes the radius-based guess's place
-        let at_corner: Vec<f64> = rail_end_guesses(Some(0.7), true, &defaults).collect();
+        let at_corner: Vec<f64> = rail_end_guesses(corner(true), true, &defaults).collect();
         assert_eq!(at_corner.len(), 9);
         assert_eq!(at_corner[0], 0.7);
         assert_eq!(at_corner[1..], defaults[1..]);
+        // a section found off the vertex's own plane can lie anywhere: the radius-based guess stays
+        let off_plane: Vec<f64> = rail_end_guesses(corner(false), true, &defaults).collect();
+        assert_eq!(off_plane, chain);
         // without a corner guess the defaults are tried as they are, on either edge
         for edge in [false, true] {
             let none: Vec<f64> = rail_end_guesses(None, edge, &defaults).collect();

@@ -72,8 +72,9 @@ pub trait CarryOnOps {
         b: &Self::Body,
         op: CarryOnBool,
     ) -> Result<Option<Self::Body>, Self::Error>;
-    /// The sheet of the asked body's face `c`, whole over the feet of the pins and bosses that
-    /// stand on it, as a round that covers one fills the space above it, and what stands there
+    /// The sheet of the asked body's face `c` and the faces it runs on into in its own plane
+    /// ([`Raised::faces`]), whole over the feet of the pins and bosses that stand on them, as a
+    /// round that covers one fills the space above it, and what stands there
     /// ([`super::raised_ordered`]).
     ///
     /// # Errors
@@ -113,6 +114,13 @@ pub trait CarryOnOps {
     /// # Errors
     /// The application's.
     fn closed(&self, b: Self::Body) -> Result<Self::Body, Self::Error>;
+    /// Whether `joined` (`body` with its blend) keeps the holes in the bosses beside the edge
+    /// ([`super::lost_beside`]): the round on the carried-on body is not asked, since the slab
+    /// closes holes that are open again in `joined`.
+    ///
+    /// # Errors
+    /// The application's.
+    fn keeps_features(&self, joined: &Self::Body) -> Result<bool, Self::Error>;
     /// Whether `rounded` (the blend of `carried`, the asked body with `face` carried on) rolled
     /// off the edge's other face onto a sharp edge of it.
     ///
@@ -306,18 +314,28 @@ struct FilledBehind<B> {
 /// added in front of its other face. There `before` is the blend itself, whatever it filled behind
 /// that face, so the two differ in the blend: the next face, which is that other one, ends short
 /// of the blend's contact line, where the blend rolls on over what the face turns into, and what
-/// is kept over the face's outline stops there (solidcraft#38511). `true` too where a step fails:
-/// a blend that can't be compared isn't known to be whole.
+/// is kept over the face's outline stops there (solidcraft#38511). Not what `before` filled over
+/// the `open` bores of the next face, each a solid straight over its mouth and a little wider than
+/// it, since what is missing there ends on the bore's own wall (solidcraft#39492): the blend is open
+/// there. `true` too where a step fails: a blend that can't be compared isn't known to be whole.
 fn lacks_blend_of<O: CarryOnOps>(
     ops: &O,
     before: &FilledBehind<O::Body>,
     joined: &O::Body,
+    open: &[O::Body],
 ) -> bool {
-    let missing = match ops.boolean(&before.added, joined, CarryOnBool::Cut) {
+    let mut missing = match ops.boolean(&before.added, joined, CarryOnBool::Cut) {
         Ok(Some(missing)) => missing,
         Ok(None) => return false,
         Err(_) => return true,
     };
+    for bore in open {
+        missing = match ops.boolean(&missing, bore, CarryOnBool::Cut) {
+            Ok(Some(rest)) => rest,
+            Ok(None) => return false,
+            Err(_) => return true,
+        };
+    }
     let Some(front) = before.face.before_other(before.room) else {
         return true;
     };
@@ -347,8 +365,8 @@ fn lacks_blend_of<O: CarryOnOps>(
 /// A face whose blend fails with the face carried on, that rolls off the other face and
 /// loses the carried face, or whose blend adds material behind the other face
 /// ([`fills_behind_other`]), gives way to the next. After that last kind, the next face's blend is
-/// taken only where it has all of the blend that the one before it has in front of its other face
-/// ([`lacks_blend_of`]). `Ok(None)` where no face builds and none failed at a later step.
+/// taken only where it has all of the blend that the one before it has in front of its other face,
+/// but for what stands over the open bores of that face ([`lacks_blend_of`]). `Ok(None)` where no face builds and none failed at a later step.
 ///
 /// # Errors
 /// The first face's failed step, where every face failed and one did so at a later step.
@@ -475,6 +493,12 @@ pub fn carry_on<O: CarryOnOps>(
                 (joined, added, false)
             }
         };
+        if !ops
+            .keeps_features(&joined)
+            .map_err(failed("checking the holes in the bosses beside the edge"))?
+        {
+            return Err(None);
+        }
         if let Some(added) = added.filter(|added| fills_behind_other(ops, c, added, room.room)) {
             filled.borrow_mut().get_or_insert(FilledBehind {
                 face: *c,
@@ -483,12 +507,16 @@ pub fn carry_on<O: CarryOnOps>(
             });
             return Err(None);
         }
-        if filled
-            .borrow()
-            .as_ref()
-            .is_some_and(|before| lacks_blend_of(ops, before, &joined))
-        {
-            return Err(None);
+        if let Some(before) = filled.borrow().as_ref() {
+            let open = if raised.open_wider.is_empty() {
+                Vec::new()
+            } else {
+                ops.extrude(&plane, &raised.open_wider, room.below, room.room)
+                    .map_err(failed("comparing the blends of the two faces"))?
+            };
+            if lacks_blend_of(ops, before, &joined, &open) {
+                return Err(None);
+            }
         }
         let joined = ops
             .closed(joined)

@@ -1,0 +1,53 @@
+{
+  "en": {
+    "forms.scale_snap.enabled": "Snap scale",
+    "forms.scale_snap.help": "Scale in whole steps of the increment from 1, along each scaled axis or uniformly with the center handle. The increment is frozen until release. Ctrl/Cmd bypasses snapping; Alt also bypasses it when enabled in the existing manipulator preference.",
+    "forms.scale_snap.increment": "Scale increment",
+    "forms.scale_snap.invalid": "Enter a finite scale increment between 0.001 and 100."
+  },
+  "en-GB": {
+    "forms.scale_snap.help": "Scale in whole steps of the increment from 1, along each scaled axis or uniformly with the centre handle. The increment is frozen until release. Ctrl/Cmd bypasses snapping; Alt also bypasses it when enabled in the existing manipulator preference."
+  },
+  "ar": {
+    "forms.scale_snap.enabled": "التقاط المقياس",
+    "forms.scale_snap.help": "غيّر المقياس بمضاعفات صحيحة لخطوة المقياس بدءًا من 1، على طول كل محور يتغيّر مقياسه أو بشكل موحّد من المقبض المركزي. تبقى الخطوة ثابتة حتى الإفلات. اضغط Ctrl/Cmd لتجاوز الالتقاط. ويمكن تجاوزه باستخدام Alt أيضًا إذا كان مفعّلًا في إعداد أداة التحكّم الحالي.",
+    "forms.scale_snap.increment": "خطوة المقياس",
+    "forms.scale_snap.invalid": "أدخل خطوة مقياس محدودة بين 0.001 و100."
+  },
+  "de": {
+    "forms.scale_snap.enabled": "Skalierung einrasten",
+    "forms.scale_snap.help": "Skaliert in ganzen Vielfachen des Skalierungsschritts ab 1, entlang jeder skalierten Achse oder gleichmäßig mit dem mittleren Griff. Der Schritt bleibt bis zum Loslassen fest. Strg/Cmd setzt das Einrasten aus; Alt ebenfalls, wenn die vorhandene Manipulator-Einstellung dies erlaubt.",
+    "forms.scale_snap.increment": "Skalierungsschritt",
+    "forms.scale_snap.invalid": "Geben Sie einen endlichen Skalierungsschritt zwischen 0,001 und 100 ein."
+  },
+  "he": {
+    "forms.scale_snap.enabled": "הצמדת קנה מידה",
+    "forms.scale_snap.help": "שינוי קנה המידה בצעדים שלמים של המרווח החל מ־1, לאורך כל ציר שקנה המידה שלו משתנה או באופן אחיד עם הידית המרכזית. המרווח קבוע עד לשחרור. Ctrl או Cmd עוקפים את ההצמדה. Alt עוקף אותה כשהאפשרות המתאימה מופעלת בהגדרות כלי המניפולציה.",
+    "forms.scale_snap.increment": "מרווח קנה מידה",
+    "forms.scale_snap.invalid": "יש להזין מרווח קנה מידה סופי בין 0.001 ל־100."
+  },
+  "ja": {
+    "forms.scale_snap.enabled": "拡大縮小をスナップ",
+    "forms.scale_snap.help": "1を基準に増分の整数倍の段階で、拡大縮小する各軸に沿って、または中央のハンドルで均等に拡大縮小します。増分は離すまで固定されます。Ctrl/Cmdで解除し、既存のマニピュレータ設定が有効ならAltでも解除します。",
+    "forms.scale_snap.increment": "拡大縮小の増分",
+    "forms.scale_snap.invalid": "0.001から100までの有限な拡大縮小の増分を入力してください。"
+  },
+  "ko": {
+    "forms.scale_snap.enabled": "크기 조절 스냅",
+    "forms.scale_snap.help": "1부터 증분의 정수배 단계로, 크기를 조절하는 각 축을 따라 또는 가운데 핸들로 균일하게 크기를 조절합니다. 증분은 놓을 때까지 고정됩니다. Ctrl/Cmd로 스냅을 해제하며 기존 조작기 설정이 켜져 있으면 Alt로도 해제합니다.",
+    "forms.scale_snap.increment": "크기 조절 증분",
+    "forms.scale_snap.invalid": "0.001에서 100 사이의 유한한 크기 조절 증분을 입력하세요."
+  },
+  "vi": {
+    "forms.scale_snap.enabled": "Bắt bước tỷ lệ",
+    "forms.scale_snap.help": "Đổi tỷ lệ theo số nguyên lần bước tính từ 1, dọc theo từng trục được đổi tỷ lệ hoặc đều theo mọi hướng bằng tay nắm ở giữa. Bước được giữ cố định cho đến khi thả. Giữ Ctrl/Cmd để tạm bỏ bắt bước. Alt cũng có tác dụng nếu đã bật tùy chọn tương ứng của bộ điều khiển.",
+    "forms.scale_snap.increment": "Bước tỷ lệ",
+    "forms.scale_snap.invalid": "Nhập bước tỷ lệ hữu hạn trong khoảng từ 0,001 đến 100."
+  },
+  "zh": {
+    "forms.scale_snap.enabled": "缩放吸附",
+    "forms.scale_snap.help": "从 1 开始按增量的整数倍缩放，沿每个缩放轴，或用中心手柄均匀缩放。增量在松开前保持不变。Ctrl/Cmd 暂时关闭吸附；若现有操纵器设置允许，Alt 也可关闭。",
+    "forms.scale_snap.increment": "缩放增量",
+    "forms.scale_snap.invalid": "请输入 0.001 到 100 之间的有限缩放增量。"
+  }
+}
