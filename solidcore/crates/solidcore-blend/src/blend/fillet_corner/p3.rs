@@ -1636,15 +1636,17 @@ impl FilletCorner {
                     // face closes to a point there and the rails cross before the corner. A
                     // post whose foot touches its bar's rim does so twice over: the rim comes
                     // in, touches the foot and leaves again. The corner patch over the four
-                    // sections, set back from the vertex, stood out past the bar's side
+                    // sections, set back from the vertex, stood out past the bar's side. A
+                    // check that fails says nothing: the corner is classified as without it
                     let rails_cross = !is_chamfer_corner
-                        && rails_cross_beside_a_closing_face(
+                        && ignored(rails_cross_beside_a_closing_face(
                             k,
                             b,
                             vertex,
                             solver_eus,
                             tan_tol_deg,
-                        )?;
+                        ))?
+                        .unwrap_or(false);
                     let crossing = || SolidError::Unsupported {
                         operation: OP_CREATE,
                         reason: MIXED_CORNER_RAILS_CROSS,

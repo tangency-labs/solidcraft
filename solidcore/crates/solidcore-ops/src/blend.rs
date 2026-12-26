@@ -7389,7 +7389,9 @@ fn rims_before_feet(
         let Some(picked) = picked else {
             return Ok(Ok::<_, Error>(None));
         };
-        Ok(Ok(touching_rim_plan(k, b, &picked, TURN_OVER_ANGLE)?))
+        // a plan that cannot be read is none: the blend goes on as without it
+        let plan = touching_rim_plan(k, b, &picked, TURN_OVER_ANGLE);
+        Ok(Ok(solidcore::error::ignored(plan)?.flatten()))
     })??;
     let Some(first) = first else {
         return Ok(None);
