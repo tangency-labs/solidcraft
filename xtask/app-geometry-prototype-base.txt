@@ -45,4 +45,6 @@
 # are named in the base moves.
 # c30 (c72e97cac7): the ledger commit after the merge a2af6e16d8; the port's copies of main's cad-geom are named in
 # the base moves, with scx's rulings and rows (plans/scx-port runs/r43-sha/app-geometry.md).
-cb43d17414
+# c31 (d917cbe37f): the gate list commit after the merge 13a3be19e3; the port's copy of main's cad-geom box helper
+# and the revolve's sketch-number map are named in the base moves.
+f0f4e502b1
