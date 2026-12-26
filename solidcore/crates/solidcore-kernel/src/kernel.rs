@@ -183,22 +183,67 @@ enum Note {
     Exact = 1 << 2,
     /// An end was drawn straight that [`NodeEnds::Paired`] leaves as traced.
     PairTurned = 1 << 3,
+    /// A run two curves share was kept (#40519).
+    SharedRunKept = 1 << 4,
+    /// A loose end of a curve was dropped (#40519).
+    LooseEndDropped = 1 << 5,
+    /// A loose end of a curve was kept (#40519).
+    LooseEndKept = 1 << 6,
     /// An edge was split at a vertex exactly the tolerance off it
     /// ([`ContactReadings::strict`]).
     SplitAtTolerance = 1 << 7,
     /// The two [`HookTurns`] turned an end differently.
     HookInDoubt = 1 << 8,
+    /// Two walls cross at an angle a hair into each other (#36870).
+    Crossed = 1 << 9,
+    /// A short line leaving an edge was taken as running along it (#39060).
+    ShortLine = 1 << 10,
+    /// Two curves pass a near miss on either side (#39609).
+    PassedBeside = 1 << 11,
+    /// A near miss with a thin gap was taken as a touch (#39609).
+    ThinTouched = 1 << 12,
+    /// An edge was copied onto a face farther off it than the tolerance (#38386).
+    CopiedOff = 1 << 13,
+    /// An edge's offset was taken from another crossing (#37882).
+    CrossingChanged = 1 << 14,
+    /// Two crossings one vertex may stand for were each given one (#37966).
+    Apart = 1 << 15,
+    /// Two corners of a curve were made one (#38325).
+    CornersMerged = 1 << 16,
+    /// A vertex that splits an edge beside a seam was put on it (#39218).
+    PutOnSeam = 1 << 17,
+    /// A curve had a thin dip through a plane (#39024).
+    ThinDip = 1 << 18,
+    /// A step onto a near crossing of two branches was refused (#40934).
+    KeptApart = 1 << 19,
+    /// A step onto a near crossing of two branches was taken (#40934).
+    SteppedThrough = 1 << 20,
 }
 
 impl Note {
     /// Every note, for the check below: a new one is listed here too.
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 21] = [
         Self::Coincident,
         Self::Touching,
         Self::Exact,
         Self::PairTurned,
+        Self::SharedRunKept,
+        Self::LooseEndDropped,
+        Self::LooseEndKept,
         Self::SplitAtTolerance,
         Self::HookInDoubt,
+        Self::Crossed,
+        Self::ShortLine,
+        Self::PassedBeside,
+        Self::ThinTouched,
+        Self::CopiedOff,
+        Self::CrossingChanged,
+        Self::Apart,
+        Self::CornersMerged,
+        Self::PutOnSeam,
+        Self::ThinDip,
+        Self::KeptApart,
+        Self::SteppedThrough,
     ];
 }
 
@@ -926,6 +971,7 @@ pub struct WorkCounters {
     loops_classified: Cell<u64>,
     wall_body_copies: Cell<u64>,
     keep_feature_creases: Cell<u64>,
+    keep_feature_edge_drops: Cell<u64>,
     proto_edge_intersections: Cell<u64>,
     shell_traversal_faces: Cell<u64>,
     proto_vertex_point_solves: Cell<u64>,
@@ -1077,6 +1123,13 @@ impl WorkCounters {
     #[must_use]
     pub fn keep_feature_creases(&self) -> u64 {
         self.keep_feature_creases.get()
+    }
+
+    /// Points keep features drops on a crease or rim curve to find whether an edge lies along
+    /// it (`edge_along`). Not the fork's.
+    #[must_use]
+    pub fn keep_feature_edge_drops(&self) -> u64 {
+        self.keep_feature_edge_drops.get()
     }
 
     /// Curve intersections a boolean ran to split its proto edges where they cross
@@ -1833,6 +1886,7 @@ impl WorkCounters {
         self.loops_classified.set(0);
         self.wall_body_copies.set(0);
         self.keep_feature_creases.set(0);
+        self.keep_feature_edge_drops.set(0);
         self.proto_edge_intersections.set(0);
         self.shell_traversal_faces.set(0);
         self.proto_vertex_point_solves.set(0);
@@ -2224,6 +2278,12 @@ impl WorkCounters {
             .set(self.keep_feature_creases.get().saturating_add(1));
     }
 
+    /// Counts one point keep features drops on a curve to find whether an edge lies along it.
+    pub fn add_keep_feature_edge_drop(&self) {
+        self.keep_feature_edge_drops
+            .set(self.keep_feature_edge_drops.get().saturating_add(1));
+    }
+
     /// Counts one curve intersection of two proto edges.
     pub(crate) fn add_proto_edge_intersection(&self) {
         self.proto_edge_intersections
@@ -2361,6 +2421,7 @@ impl WorkCounters {
             loops_classified,
             wall_body_copies,
             keep_feature_creases,
+            keep_feature_edge_drops,
             proto_edge_intersections,
             shell_traversal_faces,
             proto_vertex_point_solves,
@@ -2461,6 +2522,7 @@ impl WorkCounters {
             loops_classified,
             wall_body_copies,
             keep_feature_creases,
+            keep_feature_edge_drops,
             proto_edge_intersections,
             shell_traversal_faces,
             proto_vertex_point_solves,

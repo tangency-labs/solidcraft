@@ -154,13 +154,13 @@ pub(in crate::cmd) fn keep_axes_with_profiles(s: &mut Session, turned: &[Turned]
 }
 
 /// What [`Session::clipboard_ups`] keeps of `copied`, in the order of the history: only a Surface
-/// Chamfer by two sizes has an up to turn. Where the history is rolled back before one, its
+/// Chamfer that chooses by its up has one to turn. Where the history is rolled back before one, its
 /// surfaces are read in a copy of the design, built once, to the last of them.
 fn up_frames(s: &Session, copied: &[solidcraft_doc::Feature]) -> std::collections::BTreeMap<u64, (u64, solidcraft_doc::Mat)> {
-    let two_sided = |f: &&solidcraft_doc::Feature| matches!(&f.kind, FeatureKind::SurfaceChamfer { distance2, angle, .. } if distance2.is_some() || angle.is_some());
-    let built = copied.iter().rfind(two_sided).and_then(|f| super::edit::built_to(s, f.id));
+    let by_up = |f: &&solidcraft_doc::Feature| f.kind.chamfers_by_up();
+    let built = copied.iter().rfind(by_up).and_then(|f| super::edit::built_to(s, f.id));
     let s = built.as_ref().unwrap_or(s);
-    copied.iter().filter(two_sided).filter_map(|f| Some((f.id, up_frame(s, f)?))).collect()
+    copied.iter().filter(by_up).filter_map(|f| Some((f.id, up_frame(s, f)?))).collect()
 }
 
 /// What [`Session::clipboard_ups`] keeps of `f`, a Surface Chamfer, in `s`, where what it is made on
