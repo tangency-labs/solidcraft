@@ -289,7 +289,7 @@ impl<'a> Rows<'a> {
     }
 
     /// Star square `q`'s share of each point at `(s, t)`, added to `num`, and its weight to `den`
-    /// (module notes, The fit): the face read at `u = 9 (s − s₀)/d_s`, `v = 9 (t − t₀)/d_t`, as
+    /// (module notes, The fit): the face read at `u = 9 ((s − s₀)/d_s)`, `v = 9 ((t − t₀)/d_t)`, as
     /// its evaluation reads it; its derivatives with them for `n = 1`.
     fn star_row(
         &self,
@@ -303,9 +303,10 @@ impl<'a> Rows<'a> {
         let square = atlas.star.squares.get(q).ok_or_else(lost)?;
         let face = atlas.star.faces.get(q).ok_or_else(lost)?;
         let [[s0, s1], [t0, t1]] = square.rect;
-        let (u, v) = (9.0 * (s - s0) / (s1 - s0), 9.0 * (t - t0) / (t1 - t0));
-        let side = |x: f64, hi: f64| if x >= hi { Limit::Left } else { Limit::Right };
-        let (su, sv) = (side(s, s1), side(t, t1));
+        // the fraction first, and the side read off the face's own place, as its evaluation does
+        let (u, v) = (9.0 * ((s - s0) / (s1 - s0)), 9.0 * ((t - t0) / (t1 - t0)));
+        let side = |x: f64| if x >= 9.0 { Limit::Left } else { Limit::Right };
+        let (su, sv) = (side(u), side(v));
         let [pu, pv] = face.degree;
         let [ku, kv] = &face.knots;
         let nu = ku.len().saturating_sub(pu + 1);

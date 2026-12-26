@@ -64,6 +64,12 @@
 //!    them, the plan seated on them where a column runs across to another loop (its spans
 //!    raised for corners there, smooth kinks' `λ` taken to the column's speed,
 //!    `FillPlan::seated`), and the cage made there.
+//!    **More spans for a flat fill** ([`sheet_of`]). At 2 spans an L's grid has few points free to
+//!    move, and its start can stay folded whatever they do (26 of 60 random L's joined by position; at
+//!    3 spans 2, at 4 one). So a flat fill with at most one hole whose sheet is not sound is made
+//!    again at 3 spans, then 4, and the first sound one kept; Replace does the same. One that is sound
+//!    keeps the spans asked, and so does one with more holes, whose grids take seconds each. A cage
+//!    given back keeps its own spans, so editing such a fill later works on the grid it was made with.
 //!    **The room across** (`slow_to_the_room`). A smooth kink's `λ` is at most the way to the
 //!    opening's middle over its knot units (`FillPlan::seated`), which in a long opening is mostly
 //!    the way along it: a window 150 × 49 gave its kinks 9 where 4 is the mean speed across, and the
@@ -174,6 +180,7 @@ use solidcore::query::rim_turn::{
     along_loop, fold_bisector, hole_corner, loop_area, rim_turn, rim_turn_on_face, speed_across,
     unfolded_turn, FaceCorner, RimTurn, CORNER_BAND_DEG,
 };
+use solidcore::surface::surface::assert_valid::grid_has_non_monotonic_points_to_rounding;
 use solidcore::Vec3;
 use solidcore_nurbs::layout::{
     opening_layout, Class, Family, Lands, Layout, LoopPos, LoopVertex, Seam, MAX_HOLES,
@@ -219,6 +226,8 @@ const KIND: &str = "tspline_fill";
 /// so its shape, and the shapes Tangent fills are measured to give (the curved windows' test) are
 /// this grid's.
 const TANGENT_STAR_SPANS: usize = 4;
+/// The most spans a flat fill is given where fewer leave it folded (module notes, step 4).
+const FLAT_SPANS: usize = 4;
 /// Fill's largest fan: 8 corners round one star point, more cut in two.
 const LARGEST_FAN: usize = 8;
 
@@ -1503,8 +1512,8 @@ fn pass_one(cage: &TSpline, laid: &Laid, open: bool) -> Result<(TSpline, Vec<Rol
         return Ok((start, roles));
     }
     let rim = ExactRim::of(&start, laid)?;
-    let start = without_folds(start, &roles, laid.tolerance, &|at| rim.at(at))?;
-    Ok((start, roles))
+    let opened = without_folds(&start, &roles, laid.tolerance, &|at| rim.at(at))?;
+    Ok((opened.unwrap_or(start), roles))
 }
 
 /// Whether pass 1's start is the fill's own, so a flat one makes a flat fill: every side joined by
@@ -1559,20 +1568,21 @@ impl ExactRim<'_> {
     }
 }
 
-/// `start`, solved under `roles`, or where it lies in a plane and folds there, the start opened
-/// (`TSpline::unfolded`; module notes, step 6). One that cannot be opened is given as it is: the
-/// sheet's notes tell that it turns over. `rim` as `TSpline::unfolded` takes it.
+/// Where `start`, solved under `roles`, lies in a plane and folds there, the start opened
+/// (`TSpline::unfolded`; module notes, step 6). `None` where it does not fold, or cannot be opened:
+/// then it is used as it is, and the sheet's notes tell that it turns over. `rim` as
+/// `TSpline::unfolded` takes it.
 fn without_folds(
-    start: TSpline,
+    start: &TSpline,
     roles: &[Role],
     tolerance: f64,
     rim: &RimAt<'_>,
-) -> Result<TSpline> {
+) -> Result<Option<TSpline>> {
     let opened = start
         .unfolded(roles, tolerance, rim, &crate::cancel::is_cancelled)
         .map_err(|e| cage_err(&e))?;
     cancelled()?;
-    Ok(opened.unwrap_or(start))
+    Ok(opened)
 }
 
 /// The attachment of `cage` to `record` as a fill makes it (module notes, step 7): each of `sides`
@@ -1608,7 +1618,7 @@ fn pass_two(
         .map_err(|e| cage_err(&e))?;
     let cage = first.cage.start_solve(&roles).map_err(|e| cage_err(&e))?;
     let cage = match opening {
-        Some(tolerance) => without_folds(cage, &roles, tolerance, &|_| None)?,
+        Some(tolerance) => without_folds(&cage, &roles, tolerance, &|_| None)?.unwrap_or(cage),
         None => cage,
     };
     cancelled()?;
@@ -1671,8 +1681,20 @@ fn start_pass_two(
         Err(e) if e != Error::Cancelled && folds(start)? => Err(e),
         done => return done.map(|(made, _)| made),
     };
-    let opened = without_folds(start.clone(), held, tolerance, &|_| None)?;
-    match pass_two_from(&opened, record, sides, Some(tolerance)).and_then(finished) {
+    let opened = without_folds(start, held, tolerance, &|_| None)?;
+    // a folded start that nothing opens leads to a sheet that folds, so the asked orders' work on it
+    // is spared
+    if opened.is_none() && folds(start)? {
+        return smooth;
+    }
+    match pass_two_from(
+        opened.as_ref().unwrap_or(start),
+        record,
+        sides,
+        Some(tolerance),
+    )
+    .and_then(finished)
+    {
         Ok((made, true)) => Ok(made),
         Err(Error::Cancelled) => Err(Error::Cancelled),
         Ok(_) | Err(_) => smooth,
@@ -1825,8 +1847,72 @@ pub fn filled_sheet(rim: &FillRim<'_>) -> Result<Filled> {
     sheet_of(&marked.rim(rim))
 }
 
-/// [`filled_sheet`] on a rim whose marks are cut in (no mark left).
+/// [`filled_sheet`] on a rim whose marks are cut in (no mark left): at the spans asked, or where that
+/// sheet is flat and not sound ([`flat_and_unsound`]) at the fewest more, up to [`FLAT_SPANS`], at
+/// which it is (module notes, step 4); at the spans asked where none is.
 fn sheet_of(rim: &FillRim<'_>) -> Result<Filled> {
+    let asked = sheet_at(rim)?;
+    let tolerance = rim.body.tolerance()?;
+    let at = |spans| {
+        sheet_at(&FillRim {
+            spans,
+            ..rim.clone()
+        })
+    };
+    sound_at_more_spans(asked, rim.holes.len(), tolerance, |made| made, at)
+}
+
+/// `asked`, whose fill `of` reads, or where that is flat and not sound the first sound one `at` more
+/// spans (module notes, step 4); `asked` where none is, or the opening has more than one hole.
+fn sound_at_more_spans<T>(
+    asked: T,
+    holes: usize,
+    tolerance: f64,
+    of: impl Fn(&T) -> &Filled,
+    at: impl Fn(usize) -> Result<T>,
+) -> Result<T> {
+    if holes > 1 || !flat_and_unsound(of(&asked), tolerance)? {
+        return Ok(asked);
+    }
+    for spans in of(&asked).start.plan.spans + 1..=FLAT_SPANS {
+        match at(spans) {
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            Ok(made) if !flat_and_unsound(of(&made), tolerance)? => return Ok(made),
+            Ok(_) | Err(_) => {}
+        }
+    }
+    Ok(asked)
+}
+
+/// Whether a fill lies in a plane, and its sheet turns over there or has a face whose control points
+/// step back on themselves, which the body check refuses (the kernel's
+/// `grid_has_non_monotonic_points_to_rounding`).
+fn flat_and_unsound(made: &Filled, tolerance: f64) -> Result<bool> {
+    if !made.cage.is_flat(tolerance).map_err(|e| cage_err(&e))? {
+        return Ok(false);
+    }
+    if made.sheet.turned_over.is_some() {
+        return Ok(true);
+    }
+    for f in &made.sheet.faces {
+        cancelled()?;
+        let points: Option<Vec<Vec3>> = f
+            .surface
+            .homogeneous()
+            .iter()
+            .map(|h| h.project().map(Vec3::from))
+            .collect();
+        let points = points.ok_or(Error::Degenerate)?;
+        let [row, _] = f.surface.count();
+        if grid_has_non_monotonic_points_to_rounding(&points, row, false, false).map_err(status)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The sheet at `rim`'s spans ([`sheet_of`]).
+fn sheet_at(rim: &FillRim<'_>) -> Result<Filled> {
     let start = start_of(rim, None)?;
     let above_g0 = start.sides.iter().any(|s| s.order > 0);
     let (cage, sheet) = if above_g0 {
