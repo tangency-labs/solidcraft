@@ -1714,7 +1714,7 @@ fn a_designs_holes_are_written_as_holes_and_come_back() {
         let body = read.model.state().bodies[0].name.clone();
         let wall = |read: &Session, d: f64| walls(read, &body, d);
         let back = read_back(&mut read);
-        let [fit, sunk, flat, bored] = &back[..] else { panic!("{back:?}") };
+        let [fit, flat, sunk, bored] = &back[..] else { panic!("{back:?}") };
         let mut want = json!({
             "name": "Fit", "kind": "simple", "record": "BASIC_ROUND_HOLE", "center": [15.0, 20.0, 10.0], "axis": down,
             "diameter": 8.0, "diameter_tolerance": {"fit": "H7"}, "through": true, "faces": wall(&read, 8.0),
@@ -1898,7 +1898,7 @@ fn holes_that_cannot_be_written_are_named() {
         ("Tapped", "a tapped hole (M5) is not supported yet"),
         ("Cleared", "a countersink with a head clearance is not supported yet"),
         ("Far", "a hole with a seat on its far side is not supported yet"),
-        ("Widened", "a later feature changed the hole"),
+        ("Widened", "a later feature removed or moved the hole"),
         ("Bored out", "a later feature removed the hole"),
         ("Plugged", "a later feature closed the hole"),
     ] {
