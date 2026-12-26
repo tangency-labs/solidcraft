@@ -1627,7 +1627,7 @@ impl Plane {
             let foot = foot_angle(dx, dy, radius_x, radius_y, start) * (180.0 / PI);
             if within_contact_tol(at(foot).distance(p), contact_tol, size) {
                 let found = interval.contains_periodic_value(foot, 360.0, -1.0);
-                cuts.push(found.periodic_value.clamp(interval.min(), interval.max()));
+                cuts.push(found.periodic_value.max(interval.min()).min(interval.max()));
             }
         }
         if cuts.is_empty() {
