@@ -9089,3 +9089,72 @@ fn a_face_with_touching_holes_is_extruded_and_press_pulled() {
         }
     }
 }
+
+/// #40877: plates of 70 x 44 x 5 with holes that touch, drawn in one sketch: a slot between two
+/// circles round a corner, a rectangle with a circle on its side and one on that, and a circle on
+/// the long side of a slot. The plate, a new body drawn from its top and the top pulled by 3 each
+/// have the plate's area times their height.
+#[test]
+fn a_plate_with_uneven_touching_holes_is_extruded_and_pulled() {
+    use std::f64::consts::PI;
+    let slot = |x: f64, y: f64, to: f64, r: f64| {
+        vec![
+            ("sketch.line", json!({"points": [[x, y - r], [to, y - r]]})),
+            ("sketch.arc.three_point", json!({"start": [to, y - r], "through": [to + r, y], "end": [to, y + r]})),
+            ("sketch.line", json!({"points": [[to, y + r], [x, y + r]]})),
+            ("sketch.arc.three_point", json!({"start": [x, y + r], "through": [x - r, y], "end": [x, y - r]})),
+        ]
+    };
+    let circle = |x: f64, y: f64, r: f64| vec![("sketch.circle.center", json!({"center": [x, y], "radius": r}))];
+    let corners = [[13.911713442741004, 26.097231495004703], [20.299713442741, 30.139231495004704]];
+    let y = 28.866459914355563;
+    let cases = [
+        (
+            [
+                slot(41.70100721075212, y, 46.92800721075212, 1.584),
+                circle(34.66700721075212, y, 5.45),
+                circle(34.66700721075212, 20.22545991435556, 3.191),
+            ]
+            .concat(),
+            PI * (1.584 * 1.584 + 5.45 * 5.45 + 3.191 * 3.191) + 2.0 * 1.584 * 5.227,
+        ),
+        (
+            [
+                vec![("sketch.rectangle.two_point", json!({"p0": corners[0], "p1": corners[1]}))],
+                circle(8.291713442741003, 28.118231495004704, 5.62),
+                circle(8.173730560174375, 38.475559530720346, 4.738),
+            ]
+            .concat(),
+            6.388 * 4.042 + PI * (5.62 * 5.62 + 4.738 * 4.738),
+        ),
+        ([slot(20.0, 20.0, 40.0, 3.0), circle(29.0, 27.0, 4.0)].concat(), PI * 25.0 + 120.0),
+    ];
+    for (i, (holes, area)) in cases.into_iter().enumerate() {
+        let mut plate = crate::session();
+        let run = |s: &mut Session, name: &str, params: &Value| {
+            s.execute(name, params).unwrap_or_else(|e| panic!("{i} {name} {params}: {e}"));
+        };
+        run(&mut plate, "sketch.create", &json!({"plane": "XY", "name": "S"}));
+        run(&mut plate, "sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [70, 44]}));
+        for (command, params) in &holes {
+            run(&mut plate, command, params);
+        }
+        run(&mut plate, "sketch.finish", &json!({}));
+        run(
+            &mut plate,
+            "solid.extrude",
+            &json!({"sketch": "S", "distance": 5, "operation": "new", "body_name": "P", "profiles": [{"point": [69.7, 0.3]}]}),
+        );
+        let left = 3080.0 - area;
+        let check = |s: &Session, what: &str, body: &str, want: f64| {
+            let got = volume(s, body);
+            assert!((got - want).abs() < 1e-6 * want, "{i} {what}: {got}, not {want}");
+        };
+        check(&plate, "plate", "P", 5.0 * left);
+        let mut s = plate.scratch();
+        run(&mut s, "solid.extrude", &json!({"face": [69.7, 0.3, 5], "distance": 3, "operation": "new", "body_name": "N"}));
+        check(&s, "new body", "N", 3.0 * left);
+        run(&mut plate, "solid.press_pull", &json!({"face": [69.7, 0.3, 5], "distance": 3}));
+        check(&plate, "pulled", "P", 8.0 * left);
+    }
+}
