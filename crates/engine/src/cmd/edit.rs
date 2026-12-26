@@ -7,6 +7,7 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use solidcraft_doc::bom;
+use solidcraft_doc::construct::{AxisDef, GeoRef};
 use solidcraft_doc::drawing::{self, Drawing};
 use solidcraft_doc::ids::ObjectId;
 use solidcraft_doc::{Document, Feature, FeatureKind, Operation};
@@ -6657,6 +6658,19 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     ) = (&old.kind, &mut new.kind)
     {
         *after = *before;
+    }
+    // An axis taken from a modelled thread stays the thread's while its pick is the saved one, whose
+    // name can find a straight edge at the thread's flat end by now (#39062).
+    if let (
+        FeatureKind::ConstructionAxis { def: AxisDef::ThroughFace { face: before, thread: true }, .. },
+        FeatureKind::ConstructionAxis { def: AxisDef::ThroughFace { face: after, thread }, .. },
+    ) = (&old.kind, &mut new.kind)
+        && let (GeoRef::Edge { at: was, name: Some(saved) }, GeoRef::Edge { at, name: Some(sent) })
+        | (GeoRef::Face { at: was, name: Some(saved), .. }, GeoRef::Face { at, name: Some(sent), .. }) = (before, &*after)
+        && saved == sent
+        && was.dist(*at) < 1e-6
+    {
+        *thread = true;
     }
     if let (FeatureKind::Hole { points: Some(before), .. }, FeatureKind::Hole { points: Some(after), .. }) = (&old.kind, &mut new.kind) {
         after.legacy_face_roles = before.legacy_face_roles && before.sketch == after.sketch && before.ids == after.ids;

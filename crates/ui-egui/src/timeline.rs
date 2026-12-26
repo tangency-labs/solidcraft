@@ -2688,7 +2688,7 @@ mod tests {
         let reference = || Box::new(point());
         let mut cases = Vec::new();
         for (id, def) in [
-            ("through_cylinder", AxisDef::ThroughFace { face: point() }),
+            ("through_cylinder", AxisDef::ThroughFace { face: point(), thread: false }),
             ("normal_to_face", AxisDef::NormalToFace { face: point(), point: point() }),
             ("two_planes", AxisDef::TwoPlanes { a: point(), b: point() }),
             ("two_points", AxisDef::TwoPoints { a: point(), b: point() }),

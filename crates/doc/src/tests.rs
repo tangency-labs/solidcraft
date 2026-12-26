@@ -7594,6 +7594,7 @@ fn capture_position_invalidates_construction_axis_point_move_rotate_about_and_sk
             FeatureKind::ConstructionAxis {
                 def: crate::construct::AxisDef::ThroughFace {
                     face: crate::construct::GeoRef::Face { at: Vec3::new(15.0, 0.0, 5.0), name: Some(cyl_face_name.clone()), body: None },
+                    thread: false,
                 },
                 reverse: false,
             },

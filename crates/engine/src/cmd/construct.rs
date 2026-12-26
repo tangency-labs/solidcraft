@@ -8,7 +8,7 @@
 
 use cad_values::Vec3;
 use serde_json::Value;
-use solidcraft_doc::construct::{AxisDef, DatumItem, GeoRef, PointDef};
+use solidcraft_doc::construct::{AxisDef, DatumItem, GeoRef, PointDef, takes_thread_axis, thread_axis_pick};
 use solidcraft_doc::{FeatureKind, PlaneRef};
 
 use super::CommandSpec;
@@ -54,7 +54,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("axis_through_cylinder")
         .contract(&AXIS_THROUGH_CYLINDER_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("face: ref (a cylinder, cone or torus face, or a circular edge); reverse?: bool (Reverse direction: the axis points the other way; default false); name?"),
+        .params("face: ref (a cylinder, cone or torus face, a circular edge, or any face or helical edge of a modelled thread); reverse?: bool (Reverse direction: the axis points the other way; default false); name?"),
     CommandSpec::new("construct.axis.normal_to_face", "Axis Perpendicular To Face or Plane", crate::checked!("construct.axis.normal_to_face", axis_normal)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("axis_normal_to_face")
@@ -432,6 +432,10 @@ fn geo_in(s: &Session, v: Option<&Value>, cmd: &str, what: &str, st: &solidcraft
     {
         return Err(bad(cmd, format!("faces of several bodies meet at `{what}` ({}): name one with `body`", g.face_bodies(st).join(", "))));
     }
+    // An axis on a modelled thread is kept as a reference that finds the thread again (#39062).
+    if cmd == "construct.axis.through_cylinder" {
+        g = thread_axis_pick(st, g);
+    }
     // A construction's picks are read where the design places the bodies (`frames::pending_pick_frame`).
     if cmd.starts_with("construct.")
         && let GeoRef::Face { at, .. } | GeoRef::Edge { at, .. } | GeoRef::Vertex { at, .. } = &mut g
@@ -503,8 +507,9 @@ pub(super) fn pick_names(s: &Session) -> Result<std::sync::Arc<solidcraft_doc::M
 }
 
 fn axis_face(s: &mut Session, p: &Value) -> Result<Value> {
-    let face = pick_ref(s, p.get("face"), "construct.axis.through_cylinder", "face")?;
-    axis(s, p, AxisDef::ThroughFace { face })
+    let cmd = "construct.axis.through_cylinder";
+    let made = picked_axis_in(s, cmd, p, &*pick_names(s)?)?.ok_or_else(|| bad(cmd, "not an axis made of picks"))?;
+    axis(s, p, made)
 }
 
 fn axis_normal(s: &mut Session, p: &Value) -> Result<Value> {
@@ -713,7 +718,11 @@ pub fn picked_plane_refs(plane: &PlaneRef) -> Option<(&'static str, Vec<(&'stati
 pub(crate) fn picked_axis_in(s: &Session, cmd: &str, p: &Value, st: &solidcraft_doc::ModelState) -> Result<Option<AxisDef>> {
     let pick = |key: &str| geo_in(s, p.get(key), cmd, key, st);
     Ok(Some(match cmd {
-        "construct.axis.through_cylinder" => AxisDef::ThroughFace { face: pick("face")? },
+        "construct.axis.through_cylinder" => {
+            let face = pick("face")?;
+            let thread = takes_thread_axis(st, &face);
+            AxisDef::ThroughFace { face, thread }
+        }
         "construct.axis.normal_to_face" => AxisDef::NormalToFace { face: pick("face")?, point: pick("point")? },
         "construct.axis.two_planes" => AxisDef::TwoPlanes { a: pick("a")?, b: pick("b")? },
         "construct.axis.two_points" => AxisDef::TwoPoints { a: pick("a")?, b: pick("b")? },
@@ -726,7 +735,7 @@ pub(crate) fn picked_axis_in(s: &Session, cmd: &str, p: &Value, st: &solidcraft_
 /// takes it. Edit Feature fills the command's form from it; every kind of axis is made of picks.
 pub fn picked_axis_refs(def: &AxisDef) -> (&'static str, Vec<(&'static str, &GeoRef)>) {
     match def {
-        AxisDef::ThroughFace { face } => ("construct.axis.through_cylinder", vec![("face", face)]),
+        AxisDef::ThroughFace { face, .. } => ("construct.axis.through_cylinder", vec![("face", face)]),
         AxisDef::NormalToFace { face, point } => ("construct.axis.normal_to_face", vec![("face", face), ("point", point)]),
         AxisDef::TwoPlanes { a, b } => ("construct.axis.two_planes", vec![("a", a), ("b", b)]),
         AxisDef::TwoPoints { a, b } => ("construct.axis.two_points", vec![("a", a), ("b", b)]),

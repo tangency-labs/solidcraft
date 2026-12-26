@@ -43153,6 +43153,13 @@ fn state_in_frame_pinned<'a>(
             *b = moved;
         }
     }
+    // A modelled thread's record says where the groove is on its body, so it goes with the body.
+    for t in out.modelled_threads.values_mut().flatten() {
+        let placed = st.bodies.iter().zip(&body_m).find(|(b, _)| b.name == t.body).filter(|(_, m)| !crate::is_identity(m));
+        if let Some((_, m)) = placed {
+            *t = t.moved(m).ok_or_else(|| DocError::Invalid("a thread's axis cannot be placed".into()))?;
+        }
+    }
     for (s, m) in out.sketches.iter_mut().zip(&sketch_m) {
         // Only a sketch the frame moves is copied.
         let maps_wire = |w: &solidcraft_sketch::Wire| !crate::is_identity(if w.space == solidcraft_sketch::WireSpace::Component { m } else { &inv });

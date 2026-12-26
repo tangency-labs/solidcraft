@@ -20,7 +20,8 @@ use solidcraft_kernel::{self as kernel, FaceSurface};
 
 use crate::eval::{ModelBody, ModelState};
 use crate::expr::{Kind, Value};
-use crate::{DocError, Document, PlaneRef, Result};
+use crate::persistent_name::{Base, EdgeName, FaceName, Role};
+use crate::{DocError, Document, PlaneRef, Result, ThreadInfo};
 
 /// Something picked to build construction geometry from.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -107,8 +108,16 @@ pub enum SnapAt {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AxisDef {
-    /// The axis of a cylinder, cone or torus face (or a circular edge).
-    ThroughFace { face: GeoRef },
+    /// The axis of a cylinder, cone or torus face (or a circular edge), or of the modelled thread
+    /// a face or edge is part of.
+    ThroughFace {
+        face: GeoRef,
+        /// The pick was on a modelled thread's groove and had no axis of its own, so the axis is
+        /// the thread's. Saved, as after an edit the name of the picked edge can be that of a
+        /// straight one at the thread's flat end, which has a line of its own (#39062).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        thread: bool,
+    },
     /// Perpendicular to a face, through a point (projected onto the face).
     NormalToFace { face: GeoRef, point: GeoRef },
     /// Where two planes meet.
@@ -1144,6 +1153,183 @@ fn model_line(st: &ModelState, g: &GeoRef) -> Result<(Vec3, Vec3)> {
     }
 }
 
+/// The feature whose modelled thread cut the face named `name`: the feature its record is kept
+/// under ([`ModelState::modelled_threads`]), a copy's pattern or mirror, else the thread's own.
+/// A groove's faces have no role but the flat ends (`start`, `end`), so they are named by their
+/// index; the faces a Hole drills have roles of their own.
+fn groove_maker(st: &ModelState, name: &FaceName) -> Option<u64> {
+    let Base::Made { feature, role: Role::Index(_) | Role::Start | Role::End } = &name.base else { return None };
+    if !st.modelled_threads.contains_key(&feature.0) {
+        return None;
+    }
+    name.feature().map(|f| f.0)
+}
+
+/// [`groove_maker`] of face `face` of `b`.
+fn groove_maker_of(st: &ModelState, b: &ModelBody, face: usize) -> Option<u64> {
+    let names = crate::naming::names(b);
+    groove_maker(st, &FaceName::parse(names.faces.get(face)?).ok()?)
+}
+
+/// The axis of face `face` of `b` when it is a cylinder.
+fn cylinder_axis(b: &ModelBody, face: usize) -> Option<(Vec3, Vec3)> {
+    let surface = kernel::face_surface(&b.body, face).filter(|s| matches!(s, FaceSurface::Cylinder { .. }))?;
+    kernel::datum::surface_axis(surface).ok()
+}
+
+/// Whether `line` is thread `t`'s axis, either way along it, over `b`'s size.
+fn on_thread_axis(b: &ModelBody, t: &ThreadInfo, line: (Vec3, Vec3)) -> bool {
+    let size = b.body.size();
+    let tol = (size * 1e-6).max(1e-6);
+    let off = |p: Vec3| kernel::distance_to_line(t.axis_point.into(), (*t.axis).into(), p.into());
+    off(line.0) <= tol && off(line.0 + line.1 * size) <= tol
+}
+
+/// The face a thread's groove cut that the pick `g` is on: the face picked, or one beside the edge.
+fn picked_groove<'a>(st: &'a ModelState, g: &GeoRef) -> Option<(&'a ModelBody, usize)> {
+    let (b, faces) = match g {
+        GeoRef::Face { .. } => face_pick(st, g).map(|(b, face)| (b, vec![face])).ok()?,
+        GeoRef::Edge { at, name } => supporting_edge(st, *at, name).map(|(b, edge)| (b, b.body.topology().edge_faces(edge))).ok()?,
+        _ => return None,
+    };
+    faces.into_iter().find(|face| groove_maker_of(st, b, *face).is_some()).map(|face| (b, face))
+}
+
+/// The modelled thread an edge or face of its groove belongs to: its body, and its axis as
+/// the thread's record has it (#39062). `None` for a reference to anything else.
+///
+/// The groove's faces are numbered by their place in the body, which an edit of the thread
+/// changes, so the thread is found by the feature in the name, not by the face. Where that
+/// feature cut several threads, the wall beside a named edge says which one is meant; with no
+/// wall in the name the face must still be there and the pick lie on the same thread, or the
+/// reference has to be picked again.
+fn groove_thread<'a>(st: &'a ModelState, g: &GeoRef) -> Option<Result<(&'a ModelBody, (Vec3, Vec3))>> {
+    let (at, name, on, parts) = match g {
+        GeoRef::Face { at, name: Some(name), body } => (*at, name.clone(), body.as_ref().map(|b| b.0.as_str()), vec![FaceName::parse(name).ok()?]),
+        GeoRef::Edge { at, name: Some(name) } => (*at, name.clone(), None, EdgeName::parse(name).ok()?.faces),
+        // A pick saved with no name is the face at its point.
+        GeoRef::Face { at, name: None, .. } | GeoRef::Edge { at, name: None } => {
+            let (b, face) = picked_groove(st, g)?;
+            let name = crate::naming::names(b).faces.get(face)?.clone();
+            let parts = vec![FaceName::parse(&name).ok()?];
+            (*at, name, Some(b.name.as_str()), parts)
+        }
+        _ => return None,
+    };
+    let maker = parts.iter().find_map(|face| groove_maker(st, face))?;
+    let records = st.modelled_threads.get(&maker)?;
+    let threads: Vec<(&ModelBody, &ThreadInfo)> = bodies(st)
+        .filter(|b| on.is_none_or(|on| on == b.name))
+        .flat_map(|b| records.iter().filter(move |t| t.body == b.name).map(move |t| (b, t)))
+        .collect();
+    let first = *threads.first()?;
+    // A body scaled since has the groove but no record: the other bodies' threads are not its own.
+    if picked_groove(st, g).is_some_and(|(b, face)| !threads.iter().any(|(_, t)| within_reach(b, face, t))) {
+        return None;
+    }
+    let one_axis = threads.iter().all(|(b, t)| on_thread_axis(b, first.1, (t.axis_point, *t.axis)));
+    let from_axis = |t: &ThreadInfo| kernel::distance_to_line(t.axis_point.into(), (*t.axis).into(), at.into());
+    let (b, t) = if one_axis {
+        first
+    } else {
+        let walls: Vec<String> = parts.iter().filter(|face| groove_maker(st, face).is_none()).map(ToString::to_string).collect();
+        let beside_wall = |b: &ModelBody, t: &ThreadInfo| {
+            walls
+                .iter()
+                .flat_map(|wall| crate::name_lookup::faces_with_stem(b, wall))
+                .filter_map(|face| cylinder_axis(b, face))
+                .any(|line| on_thread_axis(b, t, line))
+        };
+        // The same wall on several bodies is a body and its copies: the nearest, as a named edge is.
+        let by_wall = threads.iter().filter(|(b, t)| beside_wall(b, t)).min_by(|(_, a), (_, b)| from_axis(a).total_cmp(&from_axis(b)));
+        let found = by_wall.or_else(|| {
+            let (body, face) = picked_groove(st, g)?;
+            let mut here = threads.iter().filter(|(b, t)| b.name == body.name && holds_pick(b, t, face, at));
+            here.next().filter(|_| here.next().is_none())
+        });
+        match found {
+            Some(found) => *found,
+            None => return Some(Err(DocError::reselect(name))),
+        }
+    };
+    // Its round root faces give the way it points, so an axis picked on any part of the groove
+    // points one way; the body no longer has the groove when it has none of its faces.
+    let groove: Vec<usize> = (0..b.body.face_count()).filter(|face| groove_maker_of(st, b, *face) == Some(maker)).collect();
+    groove.first()?;
+    let root = groove.into_iter().filter_map(|face| cylinder_axis(b, face)).find(|line| on_thread_axis(b, t, *line));
+    Some(Ok((b, (t.axis_point, root.map_or(*t.axis, |(_, along)| along)))))
+}
+
+/// Whether face `face` of `b` lies no farther from thread `t`'s axis than its groove reaches, by the
+/// middles of the face's edges.
+fn within_reach(b: &ModelBody, face: usize, t: &ThreadInfo) -> bool {
+    let reach = t.radius.max(t.major_diameter * 0.5) + t.pitch;
+    kernel::face_edge_indices(&b.body, face)
+        .into_iter()
+        .filter_map(|edge| kernel::edge_middle(&b.body, edge).ok().flatten())
+        .all(|p| kernel::distance_to_line(t.axis_point.into(), (*t.axis).into(), p.into()) <= reach)
+}
+
+/// Whether both face `face` of `b` and the point `at` lie within thread `t`: no farther from its
+/// axis than its groove reaches, and the point within a pitch of its length.
+fn holds_pick(b: &ModelBody, t: &ThreadInfo, face: usize, at: Vec3) -> bool {
+    let reach = (t.major_diameter + t.pitch) * 0.5;
+    let along = cad_geom::helix::axial_extent(t.axis_point.into(), (*t.axis).into(), &[at.into()]);
+    kernel::distance_to_line(t.axis_point.into(), (*t.axis).into(), at.into()) <= reach
+        && along.is_some_and(|[from, to]| from >= t.start - t.pitch && to <= t.end + t.pitch)
+        && kernel::faces_about_axis(&b.body, &[face], t.axis_point, *t.axis).is_ok_and(|spread| spread.far <= reach)
+}
+
+/// The reference an Axis Through Cylinder keeps for the pick `g`: on a modelled thread's groove,
+/// the helical edge between the picked face and the round wall the thread was cut in, whose name
+/// says which wall, and so which of a feature's several threads, whatever number the groove's
+/// faces take later ([`groove_thread`]). Any other pick, one with an axis of its own, and one with
+/// no such edge stay as they are.
+pub fn thread_axis_pick(st: &ModelState, g: GeoRef) -> GeoRef {
+    wall_edge(st, &g).unwrap_or(g)
+}
+
+fn wall_edge(st: &ModelState, g: &GeoRef) -> Option<GeoRef> {
+    if !matches!(g, GeoRef::Face { .. } | GeoRef::Edge { .. }) || model_line(st, g).is_ok() {
+        return None;
+    }
+    let (b, face) = picked_groove(st, g)?;
+    let (_, (axis_point, along)) = groove_thread(st, g)?.ok()?;
+    let t = st.modelled_threads.values().flatten().find(|t| t.body == b.name && on_thread_axis(b, t, (axis_point, along)))?;
+    let topology = b.body.topology();
+    let beside_wall = |edge: usize| {
+        line_of_edge(b, edge).is_err()
+            && topology
+                .edge_faces(edge)
+                .into_iter()
+                .any(|other| groove_maker_of(st, b, other).is_none() && cylinder_axis(b, other).is_some_and(|line| on_thread_axis(b, t, line)))
+    };
+    if let GeoRef::Edge { at, name } = g
+        && supporting_edge(st, *at, name).is_ok_and(|(_, edge)| beside_wall(edge))
+    {
+        return None;
+    }
+    let edge = kernel::face_edge_indices(&b.body, face).into_iter().find(|edge| beside_wall(*edge))?;
+    let name = crate::naming::edge_name_index(b).names.get(edge).filter(|n| !n.is_empty())?.clone();
+    let at = kernel::edge_middle(&b.body, edge).ok()??;
+    Some(GeoRef::Edge { at, name: Some(name) })
+}
+
+/// Whether an Axis Through Cylinder on `g` is the axis of the modelled thread `g` is part of
+/// ([`AxisDef::ThroughFace`]'s `thread`): `g` is on its groove and has no axis or line of its own.
+pub fn takes_thread_axis(st: &ModelState, g: &GeoRef) -> bool {
+    matches!(g, GeoRef::Face { .. } | GeoRef::Edge { .. }) && model_line(st, g).is_err() && groove_thread(st, g).is_some()
+}
+
+/// The axis of an [`AxisDef::ThroughFace`]: with `thread` that of the modelled thread the pick is
+/// part of, else the picked face's or edge's own.
+fn axis_through(ctx: &Ctx, g: &GeoRef, thread: bool) -> Result<(Vec3, Vec3)> {
+    match thread.then(|| groove_thread(ctx.st, g)).flatten() {
+        Some(found) => found.map(|(_, axis)| axis),
+        None => line(ctx, g),
+    }
+}
+
 /// A flat face that meets the straight body edge `g` picks, as its body's name, its index and a
 /// point inside it: what a plane at an angle about the edge is measured from when no reference
 /// plane is given (#20233). A flat face along a straight edge holds the edge's direction, so the
@@ -2126,9 +2312,11 @@ pub(crate) fn source_bodies(ctx: &Ctx, refs: &[&GeoRef]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for g in refs {
         let found: Vec<String> = match g {
-            GeoRef::Face { at, name, body } => {
-                face_of(ctx.st, *at, name, body).map(|(b, ..)| vec![b.definition_name().to_string()]).unwrap_or_default()
-            }
+            GeoRef::Face { at, name, body } => face_of(ctx.st, *at, name, body)
+                .map(|(b, ..)| b)
+                .or_else(|lost| groove_thread(ctx.st, g).map_or(Err(lost), |thread| thread.map(|(body, _)| body)))
+                .map(|b| vec![b.definition_name().to_string()])
+                .unwrap_or_default(),
             GeoRef::Edge { at, name } => edge_pick(ctx.st, *at, name)
                 .map(|(b, ..)| b)
                 .or_else(|_| {
@@ -2136,6 +2324,8 @@ pub(crate) fn source_bodies(ctx: &Ctx, refs: &[&GeoRef]) -> Vec<String> {
                     kernel::datum::edge_circle(&body.body, edge)?;
                     Ok::<_, DocError>(body)
                 })
+                // A thread's edge that an edit numbered anew ([`groove_thread`]).
+                .or_else(|lost| groove_thread(ctx.st, g).map_or(Err(lost), |thread| thread.map(|(body, _)| body)))
                 .map(|b| vec![b.definition_name().to_string()])
                 .unwrap_or_default(),
             GeoRef::Vertex { .. } => {
@@ -2171,7 +2361,7 @@ fn vertex_body(st: &ModelState, p: Vec3) -> Option<&ModelBody> {
 
 pub(crate) fn resolve_axis(ctx: &Ctx, d: &AxisDef) -> Result<(Vec3, Vec3)> {
     match d {
-        AxisDef::ThroughFace { face } => line(ctx, face),
+        AxisDef::ThroughFace { face, thread } => axis_through(ctx, face, *thread),
         AxisDef::Edge { edge } => match edge {
             GeoRef::Edge { at, name } => {
                 let (b, i, _) = edge_pick(ctx.st, *at, name)?;
@@ -2605,7 +2795,7 @@ impl GeoRef {
 impl AxisDef {
     pub fn refs(&self) -> Vec<&GeoRef> {
         match self {
-            AxisDef::ThroughFace { face } => vec![face],
+            AxisDef::ThroughFace { face, .. } => vec![face],
             AxisDef::Edge { edge } => vec![edge],
             AxisDef::NormalToFace { face, point } => vec![face, point],
             AxisDef::TwoPlanes { a, b } | AxisDef::TwoPoints { a, b } => vec![a, b],
@@ -2614,7 +2804,7 @@ impl AxisDef {
 
     pub fn refs_mut(&mut self) -> Vec<&mut GeoRef> {
         match self {
-            AxisDef::ThroughFace { face } => vec![face],
+            AxisDef::ThroughFace { face, .. } => vec![face],
             AxisDef::Edge { edge } => vec![edge],
             AxisDef::NormalToFace { face, point } => vec![face, point],
             AxisDef::TwoPlanes { a, b } | AxisDef::TwoPoints { a, b } => vec![a, b],

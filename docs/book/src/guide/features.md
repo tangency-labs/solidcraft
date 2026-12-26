@@ -910,6 +910,9 @@ Revolve and Extrude's To Object, a surface patch's pass-through points, and Move
 points), a circular edge stands for its centre. A hovered circle shows a small star at its centre.
 A construction point keeps the edge, so it follows the circle's centre as the model changes.
 
+Axis Through Cylinder/Cone/Torus also takes any face or helical edge of a modelled thread and gives
+the thread's axis, which follows the thread when its hole or shaft changes.
+
 `timeline.inspect {feature}` returns a feature's `definition`: the fields `timeline.edit` changes,
 with their current values. `timeline.edit {feature, set}` merges `set` into that definition
 (objects are merged field by field, anything else replaces the value), rebuilds the feature and

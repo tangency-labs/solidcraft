@@ -438,6 +438,189 @@ fn axis_through_cylinder_cone_or_torus() {
     assert!(s.execute("construct.axis.through_cylinder", &json!({"face": {"face": [20, 15, 20]}})).is_err());
 }
 
+/// The faces of body `body` that a thread's groove cut (named by their number, as they have no
+/// role) and that are its flanks: the root strips of these threads are under 5 mm2 each.
+fn flanks(s: &mut Session, body: &str) -> Vec<Vec3> {
+    let rows = run(s, "model.faces", json!({"body": body}));
+    let flank = |f: &&Value| f["name"].as_str().is_some_and(|n| n.contains(":face:")) && f["area"].as_f64().is_some_and(|a| a > 50.0);
+    rows["faces"].as_array().into_iter().flatten().filter(flank).map(|f| row_point(&f["point"])).collect()
+}
+
+fn row_point(v: &Value) -> Vec3 {
+    let at = |k: usize| v[k].as_f64().unwrap_or(f64::NAN);
+    Vec3::new(at(0), at(1), at(2))
+}
+
+fn assert_upright(s: &Session, name: &str, x: f64, y: f64, when: &str) {
+    let (o, d) = axis(s, name);
+    assert!(parallel(d, Vec3::Z) && on_line(o, d, Vec3::new(x, y, 0.0)), "{name} {when}: {o:?} {d:?}, not upright through {x}, {y}");
+}
+
+/// #39062: the helical edges, the flanks and the flat end of a modelled thread give the thread's
+/// axis, the one line its hole was drilled along, on a pattern's copy too; the hole's flat bottom,
+/// which the thread did not cut, still has none.
+#[test]
+fn axis_through_any_part_of_a_modelled_thread() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 15, "body_name": "Block"}));
+    run(&mut s, "solid.hole", json!({"position": [12, 9, 15], "depth": "10 mm", "thread": "M6", "modeled": true}));
+    // The edge of the report.
+    let reported = json!({"edge": [9.988938097430552, 7.585431687813514, 8.40532124465975]});
+    run(&mut s, "construct.axis.through_cylinder", json!({"face": reported, "name": "Reported"}));
+    assert_upright(&s, "Reported", 12.0, 9.0, "as reported");
+
+    let faces = run(&mut s, "model.faces", json!({"body": "Block"}));
+    let edges = run(&mut s, "model.edges", json!({"body": "Block"}));
+    let mut picks: Vec<Value> = Vec::new();
+    for f in faces["faces"].as_array().unwrap() {
+        let name = f["name"].as_str().unwrap();
+        if name.contains(":face:") || name == "F2:start" {
+            picks.push(json!({"face": f["point"]}));
+        }
+    }
+    assert!(picks.len() > 3, "two flanks, a flat end and the root: {faces}");
+    // Its long edges: a helix, or an arc where it leaves through the top. The short straight ones
+    // across it are lines of their own.
+    let long = |e: &&Value| e["name"].as_str().unwrap().contains(":face:") && e["length"].as_f64().unwrap() > 3.0;
+    let mids: Vec<Value> = edges["edges"].as_array().unwrap().iter().filter(long).step_by(4).map(|e| json!({"edge": e["mid"]})).collect();
+    assert!(mids.len() > 3, "{edges}");
+    picks.extend(mids);
+    for (i, pick) in picks.iter().enumerate() {
+        let name = format!("A{i}");
+        run(&mut s, "construct.axis.through_cylinder", json!({"face": pick, "name": name}));
+        assert_upright(&s, &name, 12.0, 9.0, &pick.to_string());
+        assert!(axis(&s, &name).1.dot(axis(&s, "A0").1) > 0.0, "every part of the groove gives one direction: {pick}");
+    }
+    let bottom = s.execute("construct.axis.through_cylinder", &json!({"face": {"face": [12, 9, 5]}})).unwrap_err().to_string();
+    assert!(bottom.contains("not a cylinder, cone or torus"), "{bottom}");
+
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Block"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 50}));
+    let flank = flanks(&mut s, "Block")[0] + Vec3::X * 50.0;
+    run(&mut s, "construct.axis.through_cylinder", json!({"face": {"face": flank}, "name": "Copy"}));
+    assert_upright(&s, "Copy", 62.0, 9.0, "on the copy");
+}
+
+/// #39062: an axis on a thread follows it when the hole moves and gets deeper or shallower, which
+/// numbers the groove's faces anew, and in the saved design. Of two threads of one hole feature it
+/// stays on the one picked.
+#[test]
+fn axis_through_a_modelled_thread_follows_its_parameters() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "d", "expression": "10 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "x", "expression": "20 mm"}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 15, "body_name": "Pair"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Holes"}));
+    run(&mut s, "sketch.point", json!({"point": [8, 9]}));
+    run(&mut s, "sketch.point", json!({"point": ["x", 9]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.hole", json!({"sketch": "Holes", "depth": "d", "thread": "M6", "modeled": true}));
+    run(&mut s, "solid.box", json!({"corner": [0, 40, 0], "length": 30, "width": 20, "height": 15, "body_name": "Single"}));
+    run(&mut s, "solid.hole", json!({"position": ["x", 49, 15], "depth": "d", "thread": "M6", "modeled": true}));
+    let mut on: Vec<(String, bool, f64)> = Vec::new();
+    for (body, y) in [("Pair", 9.0), ("Single", 49.0)] {
+        for (i, pick) in flanks(&mut s, body).into_iter().enumerate() {
+            let name = format!("{body}{i}");
+            run(&mut s, "construct.axis.through_cylinder", json!({"face": {"face": pick}, "name": name}));
+            // Every flank lies within 4 mm of its own axis; the two of the pair are 12 mm apart.
+            on.push((name, pick.x > 14.0, y));
+        }
+    }
+    assert_eq!(on.iter().filter(|(_, moves, _)| !moves).count(), 2, "two flanks on the thread that stays: {on:?}");
+    assert_eq!(on.len(), 6, "two flanks on each of three threads: {on:?}");
+    for (depth, x) in [("10 mm", 20.0), ("7 mm", 20.0), ("13 mm", 24.0), ("10 mm", 22.0)] {
+        run(&mut s, "parameters.change", json!({"name": "d", "expression": depth}));
+        run(&mut s, "parameters.change", json!({"name": "x", "expression": format!("{x} mm")}));
+        let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for (name, moves, y) in &on {
+            let x = if *moves { x } else { 8.0 };
+            assert_upright(&s, name, x, *y, &format!("{depth} deep"));
+            assert_upright(&reopened, name, x, *y, &format!("{depth} deep, reopened"));
+        }
+    }
+}
+
+/// #39062: a shorter thread names the straight edge at its flat end as the longer one named the
+/// helical edge that was picked: the axis stays the thread's, and does not jump to that line on the
+/// shaft's side.
+#[test]
+fn axis_through_a_modelled_thread_does_not_jump_to_its_flat_ends_edge() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "l", "expression": "12 mm"}));
+    run(&mut s, "solid.cylinder", json!({"base": [12, 9, 0], "radius": 4, "height": 20, "body_name": "Shaft"}));
+    let thread = json!({"face": [16, 9, 10], "from": [12, 9, 20], "length": "l", "hand": "left", "ease_out": "3 mm", "modeled": true});
+    run(&mut s, "solid.thread", thread);
+    // Every edge between the groove and the shaft's plain end, with its length.
+    let beside_end = |s: &mut Session| -> Vec<(String, Value, f64)> {
+        let edges = run(s, "model.edges", json!({"body": "Shaft"}));
+        let rows = edges["edges"].as_array().unwrap().iter();
+        rows.map(|e| (e["name"].as_str().unwrap().to_string(), e["mid"].clone(), e["length"].as_f64().unwrap()))
+            .filter(|(name, ..)| name.contains("F1:side#[F1:bottom]") && name.contains(":face:"))
+            .collect()
+    };
+    let picked: Vec<_> = beside_end(&mut s).into_iter().filter(|(.., length)| *length > 3.0).collect();
+    assert!(!picked.is_empty());
+    for (i, (_, mid, _)) in picked.iter().enumerate() {
+        run(&mut s, "construct.axis.through_cylinder", json!({"face": {"edge": mid}, "name": format!("A{i}")}));
+    }
+    run(&mut s, "parameters.change", json!({"name": "l", "expression": "11 mm"}));
+    let now = beside_end(&mut s);
+    let renamed = |(name, ..): &(String, Value, f64)| now.iter().any(|(n, _, length)| n == name && *length < 1.0);
+    assert!(picked.iter().any(renamed), "a picked edge's name is the short straight edge's now: {picked:?} {now:?}");
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for i in 0..picked.len() {
+        assert_upright(&s, &format!("A{i}"), 12.0, 9.0, "shortened");
+        assert_upright(&reopened, &format!("A{i}"), 12.0, 9.0, "shortened, reopened");
+    }
+    // Edit Feature sends the saved pick back.
+    for i in 0..picked.len() {
+        let name = format!("A{i}");
+        let kind = &s.doc.features.iter().find(|f| f.name == name).unwrap().kind;
+        let solidcraft_doc::FeatureKind::ConstructionAxis { def, .. } = kind else { panic!("{name}: not a construction axis") };
+        let params = json!({"face": def.refs()[0], "reverse": true});
+        run(&mut s, "timeline.redefine", json!({"feature": name, "command": "construct.axis.through_cylinder", "params": params}));
+        assert_upright(&s, &name, 12.0, 9.0, "edited");
+    }
+}
+
+/// #39062: a pattern's copy that was scaled is no standard thread any more and has no record: its
+/// groove is refused, and does not give the axis of the copy beside it.
+#[test]
+fn axis_through_a_scaled_copys_groove_is_not_another_copys() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 15, "body_name": "Block"}));
+    run(&mut s, "solid.hole", json!({"position": [8, 9, 15], "depth": "10 mm", "thread": "M6", "modeled": true}));
+    let copies = run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Block"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 50}));
+    let copies: Vec<&str> = copies["created_bodies"].as_array().unwrap().iter().map(|b| b.as_str().unwrap()).collect();
+    let [scaled, kept] = copies[..] else { panic!("{copies:?}") };
+    run(&mut s, "solid.scale", json!({"bodies": [scaled], "factor": 2, "origin": [50, 0, 0]}));
+    let on_scaled = flanks(&mut s, scaled)[0];
+    let refused = s.execute("construct.axis.through_cylinder", &json!({"face": {"face": on_scaled}})).unwrap_err().to_string();
+    assert!(refused.contains("not a cylinder, cone or torus"), "{refused}");
+    let on_kept = flanks(&mut s, kept)[0];
+    run(&mut s, "construct.axis.through_cylinder", json!({"face": {"face": on_kept}, "name": "Kept"}));
+    assert_upright(&s, "Kept", 108.0, 9.0, "beside a scaled copy");
+}
+
+/// #39062: a thread in a moved component is picked where it is shown, from the design and from
+/// another component, whose axis is worked out with the thread's body brought into its own frame.
+#[test]
+fn axis_through_a_modelled_thread_in_a_moved_component() {
+    let mut s = crate::session();
+    let nut = run(&mut s, "component.create", json!({"name": "Nut", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 15, "body_name": "Block"}));
+    run(&mut s, "solid.hole", json!({"position": [12, 9, 15], "depth": "10 mm", "thread": "M6", "modeled": true}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": nut["occurrence"], "translate": [50, 0, 0], "axis": [1, 0, 0], "angle": "0 deg"}));
+    // `model.faces` gives points where the component is placed.
+    let flank = flanks(&mut s, "Block")[0];
+    assert!(flank.x > 50.0, "{flank:?}");
+    run(&mut s, "construct.axis.through_cylinder", json!({"face": {"face": flank}, "name": "Design"}));
+    assert_upright(&s, "Design", 62.0, 9.0, "from the design");
+    run(&mut s, "component.create", json!({"name": "Rig", "grounded": false}));
+    run(&mut s, "construct.axis.through_cylinder", json!({"face": {"face": flank}, "name": "Rig axis"}));
+    assert_upright(&s, "Rig axis", 62.0, 9.0, "from another component");
+}
+
 #[test]
 fn axis_perpendicular_to_a_face_at_a_point() {
     let mut s = part();
@@ -506,7 +689,7 @@ fn every_axis_kind_reports_its_command_and_reference_parameters() {
         let (found, refs) = crate::cmd::picked_axis_refs(def);
         assert_eq!(found, command);
         let (keys, saved): (&[&str], &[&GeoRef]) = match def {
-            AxisDef::ThroughFace { face } => (&["face"], &[face]),
+            AxisDef::ThroughFace { face, .. } => (&["face"], &[face]),
             AxisDef::NormalToFace { face, point } => (&["face", "point"], &[face, point]),
             AxisDef::TwoPlanes { a, b } => (&["a", "b"], &[a, b]),
             AxisDef::TwoPoints { a, b } => (&["a", "b"], &[a, b]),

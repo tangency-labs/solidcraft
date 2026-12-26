@@ -716,7 +716,7 @@ fn collect_geo_prereqs(geo: &GeoRef, prereqs: &mut BTreeSet<u64>, name_to_id: &H
 /// Collects prerequisites from an `AxisDef`.
 fn collect_axis_prereqs(def: &AxisDef, prereqs: &mut BTreeSet<u64>, name_to_id: &HashMap<&str, u64>, body_producers: &HashMap<String, u64>) {
     match def {
-        AxisDef::ThroughFace { face } | AxisDef::Edge { edge: face } => {
+        AxisDef::ThroughFace { face, .. } | AxisDef::Edge { edge: face } => {
             collect_geo_prereqs(face, prereqs, name_to_id, body_producers);
         }
         AxisDef::NormalToFace { face, point } => {
