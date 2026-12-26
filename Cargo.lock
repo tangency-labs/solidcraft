@@ -7304,6 +7304,7 @@ dependencies = [
  "unicode-normalization",
  "unicode-properties",
  "web-time",
+ "winapi-util",
  "zip",
 ]
 
