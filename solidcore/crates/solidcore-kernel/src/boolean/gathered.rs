@@ -16,6 +16,7 @@ use crate::geom::tol::coincidence_reach_3d;
 use crate::kernel::Kernel;
 use crate::math::Point3;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
+use crate::query::face::p1::probe;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p2::widest_tolerance;
 use crate::topology::Brep;
@@ -56,11 +57,18 @@ struct Plane {
 impl Held {
     /// `body`, whose certified box is `held`. Two `clear` boxes apart hold no two places
     /// within the widest reach of the rules: the feature window of the shared tolerance, or a
-    /// tolerance of either body. `None` for a body with a plane that has no direction, or with
-    /// planes and no vertex.
+    /// tolerance of either body. `None` for a body with a plane that has no direction, with
+    /// planes and no vertex, or that can't be measured: the full comparison then decides, as it
+    /// would without this.
+    ///
+    /// # Errors
+    /// A cancellation.
     pub(super) fn of(k: &Kernel, body: &Brep, held: &Extent3d) -> Result<Option<Self>> {
+        let Some(widest) = probe(widest_tolerance(body))? else {
+            return Ok(None);
+        };
         let mut clear = *held;
-        clear.expand_absolute(body.tolerance() / FEATURE_MARGIN + widest_tolerance(body)?);
+        clear.expand_absolute(body.tolerance() / FEATURE_MARGIN + widest);
         let mut corners = Extent3d::new();
         for (_, vertex) in body.vertices().iter() {
             corners.add_point(vertex.point);
@@ -85,7 +93,10 @@ impl Held {
         if !planes.is_empty() && body.vertices().is_empty() {
             return Ok(None);
         }
-        let loose = calculate_bounding_box(k, body, BoundingBoxOptions::default())?;
+        let loose = calculate_bounding_box(k, body, BoundingBoxOptions::default());
+        let Some(loose) = probe(loose)? else {
+            return Ok(None);
+        };
         Ok(Some(Self {
             clear,
             within: held.union(&loose),
@@ -242,6 +253,19 @@ mod tests {
         // so are sides 3 tolerances apart
         let beside = Point3::new(1.0 + 3.0 * ZONE, 0.0, 0.0);
         assert!(!shown_and_true(beside)[0]);
+    }
+
+    /// A body whose loose box can't be worked out (here a face has lost its surface) is left to
+    /// the full comparison. It is no reason to stop the union.
+    #[test]
+    fn a_body_without_a_loose_box_is_left_to_the_rule() {
+        let mut k = Kernel::default();
+        let (mut b, held) = pin(&mut k, Point3::ZERO);
+        assert!(Held::of(&k, &b, &held).unwrap().is_some());
+        let face = b.face_list()[0];
+        b.face_mut(face).unwrap().surface = None;
+        assert!(calculate_bounding_box(&k, &b, BoundingBoxOptions::default()).is_err());
+        assert!(Held::of(&k, &b, &held).unwrap().is_none());
     }
 
     /// A pin that leans by a rounding has its ends as near level as one that doesn't, and one
