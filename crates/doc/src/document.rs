@@ -1103,8 +1103,8 @@ impl DomeShape {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PartingMethod {
-    /// Enlarge at the parting line: both sides grow to one outline there, the taller side's height
-    /// times the tangent of the angle; the taller side's far end keeps its size. Adds material.
+    /// Enlarge at the parting line. Both sides grow by the larger of the two values of
+    /// height × tan(angle), adding material without a step where they meet.
     #[default]
     Enlarge,
     /// Shrink at the far ends: the walls keep their size at the parting line and get smaller away
@@ -2439,6 +2439,10 @@ pub enum FeatureKind {
         plane: PlaneRef,
         #[walk(angle = "Angle")]
         angle: Expr,
+        /// Opposite the recorded normal. Without a second angle both sides follow `angle`.
+        #[walk(angle = "Angle 2")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        angle2: Option<Expr>,
         #[serde(default, skip_serializing_if = "PartingMethod::is_enlarge")]
         method: PartingMethod,
         /// Split the part into two bodies at the parting plane, one for each side, instead of one.
@@ -4947,6 +4951,11 @@ pub enum FeatureKind {
         /// the mesh as it is.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         repair: bool,
+        /// Parts of the mesh that run through each other keep their own faces instead of being
+        /// united: the conversion of designs from before format 101, whose features name those
+        /// faces (`format/pending/mesh-convert-parts-apart.rs`). Never set on a new conversion.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        parts_apart: bool,
     },
     /// Derive a reduced mesh without changing its upstream source.
     MeshReduce {
@@ -6410,6 +6419,9 @@ pub enum PatternKind {
         /// `spacing` is the distance from the first to the last instance.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         extent: bool,
+        /// Space the instances over the remaining path, or a full lap for a closed chain.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        even_spacing: bool,
         /// Run from the path's other end.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         flip: bool,
@@ -7430,6 +7442,20 @@ pub fn part_scope_participants(component: u64) -> Vec<String> {
     vec![format!("{PART_SCOPE}{component}")]
 }
 
+/// A picked sheet of a Midsurface by its walls ([`Feature::sheet_walls`]): the pick, as the name in
+/// `face_names` and its point, and the names of the two walls the sheet lies halfway between. A
+/// pick with another name or point is another pick, and this says nothing of it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SheetWalls {
+    pub face: String,
+    pub at: Vec3,
+    pub walls: [String; 2],
+    /// The walls are of the sheet in use, and another could be the one picked: found as an older
+    /// design opened. The feature says so until its sheet is picked again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsure: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Feature {
     pub id: u64,
@@ -7487,6 +7513,11 @@ pub struct Feature {
     /// component's bodies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub participants: Vec<String>,
+    /// Upstream features whose live created or modified bodies participate in this feature's
+    /// boolean or hole cut (`Hole`, `Box`, `Cylinder`, `Sphere`, `Torus`, `Cone`, `Wedge`),
+    /// resolved dynamically on every rebuild alongside `participants`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub participant_features: Vec<FeatureId>,
     /// The pieces this feature splits a body into take its body names in the kernel's shell order,
     /// as builds before format 14 named them, instead of after their faces (`lineage::order_lumps`).
     /// Set on the features of designs saved before then, whose stored body names mean that order.
@@ -7531,6 +7562,12 @@ pub struct Feature {
     /// feature with face names stored by an older build) keeps the names older builds gave.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub section_face_order: bool,
+    /// The two walls that each picked sheet of a Midsurface lies halfway between (#39192): its number
+    /// can be another sheet's after an edit. Set when the sheet is picked, and for a design saved
+    /// before then, whose picks are found by number, point and the Midsurface's own picks, as it
+    /// opens.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sheet_walls: Vec<SheetWalls>,
     /// A Tab and Slot's plates keep the face history of the cuts that made them (#26957), so a
     /// face it only notches keeps its name. Set on a Tab and Slot when it is made; one without it
     /// (saved before then) names its changed plates' faces from geometry, as older builds did.
@@ -7629,6 +7666,36 @@ fn set_request(requests: &mut Vec<String>, slot: usize, name: &str) {
 }
 
 impl Feature {
+    /// Whether this feature dynamically resolves any body, tool, or target inputs from upstream
+    /// features (via `FeatureKind` feature-body lists or `Feature::participant_features`).
+    pub fn has_feature_body_inputs(&self) -> bool {
+        !self.participant_features.is_empty() || self.kind.has_feature_body_inputs()
+    }
+
+    /// Upstream features whose live bodies are dynamically targeted by this feature's boolean or
+    /// hole operation (`FeatureKind::target_features` plus `Feature::participant_features`).
+    pub fn all_target_features(&self) -> Vec<FeatureId> {
+        let mut ids = self.kind.target_features().to_vec();
+        for &id in &self.participant_features {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
+    /// Every upstream feature id referenced dynamically as a body, tool, or target input
+    /// (`FeatureKind::feature_body_ids` plus `Feature::participant_features`).
+    pub fn feature_body_ids(&self) -> Vec<FeatureId> {
+        let mut ids = self.kind.feature_body_ids();
+        for &id in &self.participant_features {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
     /// The component whose bodies the feature takes part in when its `participants` are a part
     /// scope ([`PART_SCOPE`]); `None` otherwise.
     pub fn part_scope(&self) -> Option<u64> {
@@ -8200,9 +8267,23 @@ pub struct LinkedBodyProperties {
     /// inheritance.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub group_path: Vec<String>,
+    /// Whether the source design left the body out of the mass ([`Document::massless_bodies`])
+    /// when last read. None marks links saved before this was inherited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub massless: Option<bool>,
+    /// Whether the body was set in this design with `body.mass`, also to what the source says:
+    /// Update Links then leaves it as it is here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mass_set_here: bool,
 }
 
 impl LinkedBodyProperties {
+    /// Whether the link recorded all it inherits from the source body. One saved by an earlier
+    /// version lacks a record, so its design has to be read again even when the file is the same.
+    pub fn is_recorded(&self) -> bool {
+        self.faces.is_some() && self.massless.is_some()
+    }
+
     pub fn fingerprint(material: &UserMaterial) -> Result<String> {
         use sha2::{Digest, Sha256};
         let bytes = serde_json::to_vec(material).map_err(|e| DocError::Invalid(e.to_string()))?;
@@ -10798,11 +10879,13 @@ impl Document {
             old_cap_names: Vec::new(),
             require_sheet_faces: matches!(kind, FeatureKind::SheetRecognize { .. }),
             participants: Vec::new(),
+            participant_features: Vec::new(),
             shell_piece_order: false,
             kernel_piece_order: false,
             least_face_piece_order: false,
             name_kept_by: None,
             section_face_order: false,
+            sheet_walls: Vec::new(),
             plate_face_history: false,
             closed_surface_models,
             pattern_names_in_order: false,

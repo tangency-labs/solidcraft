@@ -1461,3 +1461,21 @@ fn clipboard_shortcut_between_two_escapes_does_not_finish_sketch() {
     press(&mut h, 16.1, esc);
     assert!(h.app.session.active_sketch.is_none(), "two consecutive Escapes after Ctrl+V must finish the sketch");
 }
+
+/// #37194: Copy with a face selected copies nothing, and its message names the tool that copies a
+/// face, which the Edit menu reaches too. With nothing selected it still asks for something to
+/// copy, and the menu's Copy stays grey.
+#[test]
+fn copying_a_face_points_to_offset_surface() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+    for (items, offered, message) in [
+        (json!([{"type": "face", "body": "Block", "point": [20, 15, 20]}]), true, tr!("clipboard.copy_face").to_string()),
+        (json!([]), false, tr!("clipboard.select_to_copy").to_string()),
+    ] {
+        h.app.run("select.set", json!({ "items": items })).unwrap();
+        assert_eq!(super::edit_menu(&h.app, &h.ctx).copy, offered, "{items}: the Edit menu");
+        assert!(!super::copy(&mut h.app), "{items}: nothing is copied");
+        assert!(h.app.status.as_ref().is_some_and(|s| s.0.contains(&message)), "{items}: {:?}", h.app.status);
+    }
+}
