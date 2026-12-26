@@ -15,7 +15,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use super::p21::{Entity, Exchange, Param};
+use super::p21::{Entity, Exchange, Param, listed_names};
 use super::{NotUsed, NotUsedKind, pmi};
 
 /// How many record names an entry gives, and how many characters of each: ISO's longest has 85.
@@ -453,9 +453,10 @@ const MEANT: &[&str] = &[
     "VERIFICATION",
 ];
 
-/// Records without a meaning of their own that only earlier editions have, so ISO's list of today
-/// ([`super::p21::is_listed_name`]) does not name them.
-const EARLIER: &[&str] = &[
+/// Records without a meaning of their own that ISO's list of today ([`listed_names`]) does not
+/// name: those only earlier editions have, and a placement with a scale for each axis, which some
+/// writers use and the import reads.
+const UNLISTED: &[&str] = &[
     "APPLICATION_CONTEXT_RELATIONSHIP",
     "APPLIED_EFFECTIVITY_CONTEXT_ASSIGNMENT",
     "APPROXIMATION_TOLERANCE",
@@ -463,6 +464,7 @@ const EARLIER: &[&str] = &[
     "APPROXIMATION_TOLERANCE_PARAMETER",
     "AREA_DEPENDENT_ANNOTATION_REPRESENTATION",
     "BLOCK_SHAPE_REPRESENTATION",
+    "CARTESIAN_TRANSFORMATION_OPERATOR_3D_NON_UNIFORM",
     "CONNECTED_EDGE_WITH_LENGTH_SET_REPRESENTATION",
     "CONNECTED_VOLUME_SET",
     "CONNECTED_VOLUME_SUB_SET",
@@ -523,8 +525,9 @@ impl Class {
     }
 }
 
-/// What a record called `name` is, but for the PMI ([`pmi::is_item`]).
-fn class_of(name: &str) -> Class {
+/// What a record called `name` is, but for the PMI ([`pmi::is_item`]). `listed` are ISO's names
+/// ([`listed_names`]).
+fn class_of(name: &str, listed: &HashSet<&str>) -> Class {
     for written in KINDS {
         if let Some(at) = written.main.iter().position(|names| names.contains(&name)) {
             return Class::Main(written.kind, at);
@@ -543,7 +546,7 @@ fn class_of(name: &str) -> Class {
     if MEANT.contains(&name) {
         return Class::Other;
     }
-    if name.is_empty() || EARLIER.contains(&name) || super::p21::is_listed_name(name) { Class::Quiet } else { Class::Other }
+    if name.is_empty() || UNLISTED.contains(&name) || listed.contains(name) { Class::Quiet } else { Class::Other }
 }
 
 /// How many instances were counted, and under which record names.
@@ -607,6 +610,7 @@ fn counted(ex: &Exchange) -> Vec<Counted<'_>> {
     let mut found: Vec<(Class, &str, u64)> = Vec::new();
     // Products the file calls requirements, once each.
     let mut requirements: BTreeSet<u64> = BTreeSet::new();
+    let listed = listed_names();
     let mut classes: HashMap<&str, Class> = HashMap::new();
     // The plain instances' own: only they can be PMI by one name alone.
     let mut plain: HashMap<&str, Class> = HashMap::new();
@@ -614,7 +618,7 @@ fn counted(ex: &Exchange) -> Vec<Counted<'_>> {
         let (class, name) = if e.is_complex() {
             let classed = e.records.iter().map(|r| {
                 let name = r.name.as_str();
-                (*classes.entry(name).or_insert_with(|| class_of(name)), name)
+                (*classes.entry(name).or_insert_with(|| class_of(name, &listed)), name)
             });
             match classed.min_by_key(|(class, _)| *class) {
                 Some((Class::Main(kind, at), name)) => (Class::Main(kind, at), name),
@@ -623,7 +627,7 @@ fn counted(ex: &Exchange) -> Vec<Counted<'_>> {
                 None => continue,
             }
         } else {
-            let class = || if pmi::is_item(e) { Class::Main(NotUsedKind::Pmi, 0) } else { class_of(e.name()) };
+            let class = || if pmi::is_item(e) { Class::Main(NotUsedKind::Pmi, 0) } else { class_of(e.name(), &listed) };
             (*plain.entry(e.name()).or_insert_with(class), e.name())
         };
         match class {

@@ -11603,6 +11603,7 @@ fn a_mapped_item_placed_by_an_operator_with_skew_axes_is_placed_on_their_orthono
         let placed = &boxes[2];
         assert!(placed.min.dist(Vec3::new(60.0, 0.0, 0.0)) < 1e-6, "{op}: {placed:?}");
         assert!(placed.max.dist(Vec3::new(60.0 + size[0], size[1], size[2])) < 1e-6, "{op}: {placed:?}");
+        assert_eq!(imp.not_used, [], "{op}: it placed the cube");
     }
 }
 
