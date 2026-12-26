@@ -4256,3 +4256,28 @@ fn a_sheet_round_with_three_faces_off_saved_by_0_71_0_is_said_and_refused_when_r
     let total: f64 = rebuilt.iter().sum();
     assert!(rel(total, 1200.0 + 76.0 * PI) < 1e-6, "{total}");
 }
+
+/// #39432: an equal chamfer refused because two bands overlap names the distance that fits, in mm.
+/// A bar 30 long whose top is 6 wide, one side of it square and the other slanted, with a notch
+/// that leaves a strip of the top 2 wide between z = 10 and 20. A chamfer takes its distance off
+/// the top from each edge of that strip, so both edges take at most half the strip, 1 mm. The two
+/// edges have different angles, and the kernel then gives its size as a scale of the distances: it
+/// stood in the message in place of the distance the search had built.
+#[test]
+fn a_chamfer_of_a_strips_two_edges_names_the_distance_that_fits() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [14, 0], [6, 10], [0, 10]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 30, "operation": "new"}));
+    run(&mut s, "solid.box", json!({"corner": [0, -1, 10], "length": 4, "width": 12, "height": 10, "operation": "cut", "targets": ["Body1"]}));
+    let chamfer = |d: f64| json!({"body": "Body1", "edges": [[4, 10, 15], [6, 10, 15]], "distance": d, "tangent_chain": false});
+    let e = s.execute("solid.chamfer", &chamfer(1.5)).unwrap_err().to_string();
+    assert!(e.contains("one blend runs inside the band another takes off a face they share"), "{e}");
+    assert!(!e.contains("times the distances given"), "{e}");
+    let named = e.split_once("the largest distance that fits is ").and_then(|(_, rest)| rest.split_once(" mm")).map(|(d, _)| d);
+    let named: f64 = named.unwrap_or_else(|| panic!("{e}")).parse().unwrap();
+    // The search names the largest size it built, to three digits.
+    assert!((0.99..=1.0 + 1e-6).contains(&named), "{e}");
+    run(&mut s, "solid.chamfer", chamfer(named));
+}
