@@ -14424,6 +14424,7 @@ mod tests {
                     method: Default::default(),
                     repair: false,
                     named_by_inputs: false,
+                    parts_apart: false,
                 },
                 None,
             )
