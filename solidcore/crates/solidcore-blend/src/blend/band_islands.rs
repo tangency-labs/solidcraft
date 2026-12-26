@@ -500,6 +500,8 @@ fn below(
                 continue;
             }
             let on = |along: f64| p + within + out * along;
+            // (a share of the hole's own run: that can be far shorter than the wall's)
+            let short = (run * FOOT_STEP).max(4.0 * zone);
             points.push(RunOn {
                 foot,
                 up,

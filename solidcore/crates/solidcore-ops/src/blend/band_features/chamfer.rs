@@ -345,9 +345,12 @@ fn watch(body: &Body, islands: Vec<BandIsland>) -> Result<Watch> {
                 _ => standing = false,
             }
             let inside = run.inside.as_ref().map_or(&[][..], |points| &points[..]);
+            // where the run's last point before that face is
+            let mut end = None;
             for (points, clear) in [(&run.up[..], &mut above), (inside, &mut runs)] {
                 for &p in points {
-                    if read.next().flatten() == Some(PointClass::Outside) {
+                    end = read.next().flatten();
+                    if end == Some(PointClass::Outside) {
                         clear.push(p);
                     }
                 }
@@ -355,6 +358,8 @@ fn watch(body: &Body, islands: Vec<BandIsland>) -> Result<Watch> {
             if let (Some(past), Some([.., last])) = (run.past, run.inside) {
                 match read.next().flatten() {
                     Some(PointClass::Inside) => {}
+                    // (up along another wall, from the hole's corner: the runs beside it tell)
+                    Some(PointClass::OnBoundary) if end == Some(PointClass::OnBoundary) => {}
                     // (the cut goes on behind that face, and ends there: one hole met by another)
                     Some(PointClass::Outside) if ends => {
                         ends = ends_in(body, &faces, (last, past))?;
