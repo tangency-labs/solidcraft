@@ -18,13 +18,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::blend::fillet_section::station::as_b_spline;
+use crate::boolean::merge::coincident_edges::analytic_surfaces_coincide;
 use crate::error::Result;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::tree::{NodeGeomType, Tree};
 use crate::heal::stitch::p2::edge_box;
 use crate::kernel::Kernel;
 use crate::query::edge as query_edge;
-use crate::query::face::p1::point_inside_face;
+use crate::query::face::p1::{point_inside_face, surface_comparison_extent};
+use crate::surface::bspline_coincide::certify_nurbs_within_tolerance;
+use crate::surface::offset_wall::kept_bound_proved;
 use crate::topology::brep::p1 as bp1;
 use crate::topology::edgeuse::p1::edge_is_lamina;
 use crate::topology::face::p2::interior_line_samples;
@@ -335,7 +339,9 @@ fn same_course(k: &Kernel, b: &Brep, x: &Rim, y: &Rim, tolerance: f64) -> Result
 
 /// The pairs of faces that lie on each other: the same edges all round, none of them sewn yet,
 /// and the inside of the one on the other (a disc and a dome on one circle, or the two halves of
-/// a ball, have the same edges only). `None` where three or more faces lie on each other.
+/// a ball, have the same edges only). `None` where three or more faces lie on each other, and
+/// where two seem to but are not proved one surface ([`one_surface`]): which of a pair goes to
+/// which solid is free only while the two are the same wall.
 fn twins(
     k: &Kernel,
     b: &mut Brep,
@@ -367,6 +373,9 @@ fn twins(
                     && lies_on(k, b, fx, fy, tolerance)?)
                 {
                     continue;
+                }
+                if !one_surface(k, b, fx, fy, tolerance)? {
+                    return Ok(None);
                 }
                 if !paired.insert(x) || !paired.insert(y) {
                     return Ok(None);
@@ -405,6 +414,31 @@ fn lies_on(k: &Kernel, b: &mut Brep, x: FaceId, y: FaceId, tolerance: f64) -> Re
         }
     }
     Ok(true)
+}
+
+/// Whether the surfaces of faces `x` and `y` are proved to lie within `tolerance` of each other,
+/// by their definitions or, of free-form ones, by a bound on their control nets that holds between
+/// any sample points: a bulge that is flat at a few points is not taken for a flat wall.
+fn one_surface(k: &Kernel, b: &Brep, x: FaceId, y: FaceId, tolerance: f64) -> Result<bool> {
+    let (Some(sx), Some(sy)) = (b.face(x)?.surface.as_ref(), b.face(y)?.surface.as_ref()) else {
+        return Ok(false);
+    };
+    let (_, region) = surface_comparison_extent(k, b, x, b, y)?;
+    if analytic_surfaces_coincide(sx, sy, tolerance, &region)? {
+        return Ok(true);
+    }
+    // a net stands for its surface within the bound the surface keeps, where that is proved
+    let left = tolerance - sx.certified_bound() - sy.certified_bound();
+    if !(kept_bound_proved(sx) && kept_bound_proved(sy) && left > 0.0) {
+        return Ok(false);
+    }
+    let (Some(nx), Some(ny)) = (as_b_spline(k, sx)?, as_b_spline(k, sy)?) else {
+        return Ok(false);
+    };
+    let (Some(nx), Some(ny)) = (nx.gw_nurb(), ny.gw_nurb()) else {
+        return Ok(false);
+    };
+    Ok(certify_nurbs_within_tolerance(nx, ny, left, false).is_some())
 }
 
 /// The sets with an odd number of faces in `round`, the faces round one place where free edges
@@ -597,13 +631,18 @@ fn sort_out(sets: &mut Sets, round_edges: &[Vec<usize>], twins: &[[usize; 2]]) -
         if left.len() < before || join_what_is_lacking(sets, round_edges, &undecided) {
             continue;
         }
-        let Some(at) = left
-            .iter()
-            .position(|pair| give(sets, &mut undecided, pair, true))
-        else {
+        // One pair at a time: what it settles may say more of the others.
+        let mut given = false;
+        left.retain(|pair| {
+            if !given && give(sets, &mut undecided, pair, true) {
+                given = true;
+                return false;
+            }
+            true
+        });
+        if !given {
             return false;
-        };
-        left.remove(at);
+        }
     }
 }
 

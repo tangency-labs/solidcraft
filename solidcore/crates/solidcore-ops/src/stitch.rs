@@ -37,18 +37,22 @@
 //! bodies themselves and leave them unchanged. While a failure callback is installed, the body
 //! is written before the call, so a failure reports it as it came in.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use solidcore::error::EntityRef;
 use solidcore::heal::stitch::walls::{box_within, shells_apart};
 use solidcore::kernel::Kernel;
 use solidcore::mass::integrator::properties::region_material;
 use solidcore::query::brep::{calculate_bounding_box, BoundingBoxOptions, BrepQuery};
 use solidcore::topology::brep::p1 as bl;
 use solidcore::topology::brep::p1::SetRegionVoidType;
-use solidcore::topology::brep::p2::{cover_widest_tolerance, is_manifold_solid, ArenaNotifyState};
+use solidcore::topology::brep::p2::{
+    cover_widest_tolerance, is_manifold_solid, shell_vertices, ArenaNotifyState,
+};
 use solidcore::topology::brep::p3::{
-    brep_copy, delete_face, merge_brep, merge_brep_with_context, new_brep, notify_serial,
-    orient_trimmed_surfaces, topology_ref, with_kernel_callbacks, CopySource, DeleteFaceOptions,
+    brep_copy, brep_copy_mapped, delete_face, merge_brep, merge_brep_with_context, new_brep,
+    notify_serial, orient_trimmed_surfaces, topology_ref, with_kernel_callbacks, CopySource,
+    DeleteFaceOptions,
 };
 use solidcore::topology::brep::p4::{stitch_faces, stitch_faces_at_requested_tolerance};
 use solidcore::topology::brep::p5::{
@@ -59,7 +63,8 @@ use solidcore::topology::brep::p7::copy_faces_carrying_checked;
 use solidcore::topology::brep::validation::{validate_and_update_tolerances, CheckLevel};
 use solidcore::topology::edgeuse::p1::edge_is_lamina;
 use solidcore::topology::face::p2::{self as face_p2, face_side_regions};
-use solidcore::topology::topology_traverser::Marks;
+use solidcore::topology::topology_traverser::{face_edges, Marks};
+use solidcore::topology::vertexuse::edge_is_wire;
 use solidcore::topology::{edge, Brep, EdgeId, FaceId, FaceuseId, RegionId, VertexId};
 
 use crate::body::{finish, finish_under, Body, Contract, Expect, Proof};
@@ -181,6 +186,10 @@ fn sew_faces(
 ///
 /// A shell inside another solid's material is that solid's cavity, and is sewn with it, so the
 /// nesting makes it void as it does in any stitch.
+///
+/// Points and wires of `b` that belong to no face stay in the body beside the solids, which then
+/// is not a closed solid, as when `b` is sewn as a whole. So do the solids of a body that came
+/// with a partition, a face with material on both sides: its shells say nothing of cavities.
 fn touching_shells_sewn(
     k: &mut Kernel,
     b: &mut Brep,
@@ -190,12 +199,48 @@ fn touching_shells_sewn(
     let Some(shells) = shells_apart(k, b, tolerance)? else {
         return Ok(None);
     };
+    // a region the kernel is unsure of is for the stitch of the whole
+    let Ok(partitions) = faces_between_material(b) else {
+        return Ok(None);
+    };
+    let (kept, shells): (Vec<_>, Vec<_>) = if partitions.is_empty() {
+        (Vec::new(), shells)
+    } else {
+        let mut sorted = (Vec::new(), Vec::new());
+        for faces in shells {
+            let whole = !any_free_edge(b, &faces)?;
+            if whole { &mut sorted.0 } else { &mut sorted.1 }.push(faces);
+        }
+        sorted
+    };
+    let Ok(beside) = beside_the_faces(k, b, &kept)? else {
+        return Ok(None);
+    };
+    let mut kept_boxes = Vec::new();
+    for faces in &kept {
+        let mut alone = faces_alone(k, b, faces)?;
+        kept_boxes.push(calculate_bounding_box(
+            k,
+            &mut alone,
+            BoundingBoxOptions::default(),
+        )?);
+    }
     let mut solids = Vec::new();
     for faces in shells {
         let Some(solid) = sew_solid(k, b, &faces, tolerance, requested)? else {
             return Ok(None);
         };
         solids.push((faces, solid));
+    }
+    // one in the other: which space is material is then for the stitch of the whole to say
+    for (_, solid) in &mut solids {
+        let own = calculate_bounding_box(k, solid, BoundingBoxOptions::default())?;
+        if kept_boxes
+            .iter()
+            .any(|kept| box_within(&own, kept, tolerance) || box_within(kept, &own, tolerance))
+        {
+            return Ok(None);
+        }
     }
     let Some(Nesting { cavities, depths }) = cavities_of(k, &mut solids, tolerance)? else {
         return Ok(None);
@@ -227,31 +272,72 @@ fn touching_shells_sewn(
         } else {
             all.refresh_cached_topology();
             let at = points_on_faces(k, &mut piece)?;
-            let void = locate_points(k, &all, &at)
-                .into_iter()
-                .find_map(|l| match l {
-                    Ok(Located::InRegion {
-                        region,
-                        material: Some(false),
-                    }) => Some(region),
-                    _ => None,
-                });
-            if void.is_none() {
-                return Ok(None);
+            match one_place(k, &all, &at) {
+                Some((region, false)) if Some(region) != all.infinite_region() => Some(region),
+                _ => return Ok(None),
             }
-            void
         };
-        let serial = notify_serial(&mut k.context, &mut piece)?;
-        let source_key = move |e| topology_ref(serial, e);
-        with_kernel_callbacks(k, &mut all, |k, all, env| {
-            let source = CopySource {
-                key_of: &source_key,
-                context: None,
-            };
-            merge_brep_with_context(k, env, all, &piece, source, None, None, true, outside)
-        })?;
+        put_in(k, &mut all, piece, outside)?;
+    }
+    if let Some(beside) = beside {
+        put_in(k, &mut all, beside, None)?;
     }
     Ok(Some(all))
+}
+
+/// `piece` put in `all`, unsewn, its outer space being the region `outside` of `all` (`None`: the
+/// infinite one).
+fn put_in(
+    k: &mut Kernel,
+    all: &mut Brep,
+    mut piece: Brep,
+    outside: Option<RegionId>,
+) -> solidcore::Result<()> {
+    let serial = notify_serial(&mut k.context, &mut piece)?;
+    let source_key = move |e| topology_ref(serial, e);
+    with_kernel_callbacks(k, all, |k, all, env| {
+        let source = CopySource {
+            key_of: &source_key,
+            context: None,
+        };
+        merge_brep_with_context(k, env, all, &piece, source, None, None, true, outside)
+    })
+}
+
+/// Whether one of `faces` of `b` has an edge that only it uses.
+fn any_free_edge(b: &Brep, faces: &[FaceId]) -> solidcore::Result<bool> {
+    for &f in faces {
+        for e in face_edges(b, f)? {
+            if edge_is_lamina(b, e)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// A copy of `b` with no faces but those of `kept`: its points and wires that belong to no face
+/// stay. `None` where nothing would be left, which costs one look at each edge and vertex.
+fn beside_the_faces(
+    k: &mut Kernel,
+    b: &Brep,
+    kept: &[Vec<FaceId>],
+) -> solidcore::Result<Out<Option<Brep>>> {
+    let mut wire = false;
+    for e in bl::edges(b, None)? {
+        wire = wire || edge_is_wire(b, e)?;
+    }
+    if kept.is_empty() && !wire && shell_vertices(b, None)?.is_empty() {
+        return Ok(Ok(None));
+    }
+    let (mut beside, copies) = brep_copy_mapped(k, b)?;
+    let mut stay = BTreeSet::new();
+    for &f in kept.iter().flatten() {
+        stay.insert(copies.get_at(Some(EntityRef::Face(f)))?);
+    }
+    let mut faces = bl::faces(&beside, None)?;
+    faces.retain(|&f| !stay.contains(&Some(EntityRef::Face(f))));
+    Ok(remove_faces(k, &mut beside, faces).map(|()| Some(beside)))
 }
 
 /// A body of copies of `b`'s `faces` alone, joined where they are joined in `b`.
@@ -288,6 +374,25 @@ fn points_on_faces(k: &mut Kernel, b: &mut Brep) -> solidcore::Result<Vec<[f64; 
         points.extend(samples.into_iter().next().map(|p| [p.x, p.y, p.z]));
     }
     Ok(points)
+}
+
+/// The one region of `b` that `points` lie in, and whether it is material, those on `b`'s own
+/// faces left out. `None` where all are, where two lie in different regions (the shell they are
+/// of crosses `b`), and where one's place is unsure.
+fn one_place(k: &Kernel, b: &Brep, points: &[[f64; 3]]) -> Option<(RegionId, bool)> {
+    let mut place = None;
+    for located in locate_points(k, b, points) {
+        let Ok(located) = located else {
+            return None;
+        };
+        if let Located::InRegion { region, material } = located {
+            let here = (region, material?);
+            if *place.get_or_insert(here) != here {
+                return None;
+            }
+        }
+    }
+    place
 }
 
 /// How several closed shells lie in each other, by their indices.
@@ -337,15 +442,9 @@ fn cavities_of(
             let Some((_, solid)) = solids.get(outer) else {
                 continue;
             };
-            let class = locate_points(k, solid, inside)
-                .into_iter()
-                .find_map(|l| match l {
-                    Ok(Located::InRegion { material, .. }) => material,
-                    _ => None,
-                });
-            match class {
-                Some(true) => held.push(outer),
-                Some(false) => {}
+            match one_place(k, solid, inside) {
+                Some((_, true)) => held.push(outer),
+                Some((_, false)) => {}
                 None => return Ok(None),
             }
         }
@@ -1733,6 +1832,181 @@ mod tests {
         sews_back("end to end", &[low, high]);
         let (short, long) = (tube(3.1, 9.5, 0.0, 4.0), tube(9.5, 13.5, 0.0, 6.0));
         sews_back("a longer one round a tube", &[short, long]);
+    }
+
+    /// A point and a wire in the same body as two boxes that share a wall stay in it, where they
+    /// were, and the body is then no closed solid. Sewing each box alone from its faces dropped
+    /// both and called the result closed.
+    #[test]
+    fn a_point_and_a_wire_beside_touching_boxes_stay() {
+        use crate::body::{make_point, make_wire};
+        use crate::sweep::Curve;
+        use solidcore::topology::vertex;
+        all_fixes();
+        let boxes = [
+            block([0.0; 3], [10.0, 10.0, 5.0]),
+            block([0.0, 0.0, 5.0], [10.0, 10.0, 7.0]),
+        ];
+        let loose = taken_apart(&boxes, false);
+        let point = make_point([50.0, 0.0, 0.0]).unwrap();
+        let (start, end) = ([50.0, 0.0, 10.0], [60.0, 0.0, 10.0]);
+        let wire = make_wire(&[Curve::Line { start, end }]).unwrap();
+        let sewn = |beside: &[&Body]| {
+            let all: Vec<&Body> = std::iter::once(&loose)
+                .chain(beside.iter().copied())
+                .collect();
+            let (s, closed) = stitch(gather(&all).unwrap(), 1e-4).unwrap();
+            assert!((s.volume(1e-9).unwrap() - 1200.0).abs() < 1e-6);
+            let b = s.lock();
+            let mut far = Vec::new();
+            for v in bl::vertices(&b, None).unwrap() {
+                let p = vertex::point(&b, v).unwrap();
+                if p.x > 20.0 {
+                    far.push([p.x, p.y, p.z]);
+                }
+            }
+            far.sort_by(|p, q| p.partial_cmp(q).unwrap());
+            drop(b);
+            (s.counts().unwrap(), far, closed)
+        };
+        let at = [50.0, 0.0, 0.0];
+        assert_eq!(sewn(&[]), ([12, 24, 16], vec![], true));
+        assert_eq!(sewn(&[&point]), ([12, 24, 17], vec![at], false));
+        assert_eq!(sewn(&[&wire]), ([12, 25, 18], vec![start, end], false));
+        let both = ([12, 25, 19], vec![at, start, end], false);
+        assert_eq!(sewn(&[&point, &wire]), both);
+    }
+
+    /// A cube with a cube of a second material in it, whose faces have material on both sides,
+    /// beside two loose boxes that share a wall: the boxes come back whole and the cube stays as it
+    /// was. Taken for a cavity, the inner cube took its 64 mm^3 out of the volume.
+    #[test]
+    fn a_second_material_beside_touching_boxes_stays() {
+        all_fixes();
+        let cube = session::run("two_materials", |k| {
+            let outer = create_box(k, Point3::ZERO, 10.0, 10.0, 10.0)?;
+            let inner = create_box(k, Point3::new(3.0, 3.0, 3.0), 4.0, 4.0, 4.0)?;
+            solidcore::boolean::api_brep::boolean_merge(k, outer, inner)
+        })
+        .map(Body::new)
+        .unwrap();
+        let between = |b: &Body| faces_between_material(&b.lock()).unwrap().len();
+        assert_eq!((cube.counts().unwrap()[0], between(&cube)), (12, 6));
+        let boxes = [
+            block([50.0, 0.0, 0.0], [10.0, 10.0, 5.0]),
+            block([50.0, 0.0, 5.0], [10.0, 10.0, 7.0]),
+        ];
+        let all = gather(&[&cube, &taken_apart(&boxes, false)]).unwrap();
+        let (s, _) = stitch(all, 1e-4).unwrap();
+        assert_eq!((s.counts().unwrap()[0], between(&s)), (24, 6));
+        let volume = s.volume(1e-9).unwrap();
+        assert!((volume - 2200.0).abs() < 1e-6, "{volume}");
+    }
+
+    /// Whether [`touching_shells_sewn`] tells the solids in `loose` apart.
+    fn told_apart(loose: &Body) -> bool {
+        session::run("told_apart", |k| {
+            touching_shells_sewn(k, &mut loose.lock(), 1e-4, false)
+        })
+        .unwrap()
+        .is_some()
+    }
+
+    /// A box that crosses the inner wall of an angle bracket, in whose bounding box it lies: some
+    /// of its faces are in the bracket's material and some are not, so it is neither the bracket's
+    /// cavity nor a solid beside it, and nothing is taken for either. The first face asked decided.
+    #[test]
+    fn a_box_half_in_another_solid_is_no_cavity() {
+        all_fixes();
+        let boxes = [
+            block([50.0, 0.0, 0.0], [10.0, 10.0, 5.0]),
+            block([50.0, 0.0, 5.0], [10.0, 10.0, 7.0]),
+        ];
+        let boxes = taken_apart(&boxes, false);
+        let notch = block([4.0, 4.0, -1.0], [20.0, 20.0, 12.0]);
+        let bracket = boolean(block([0.0; 3], [10.0; 3]), notch, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let clear = block([5.0, 5.0, 3.0], [2.0, 2.0, 2.0]);
+        assert!(told_apart(&gather(&[&bracket, &clear, &boxes]).unwrap()));
+        for x in [3.0, 2.5] {
+            let across = block([x, 5.0, 3.0], [2.0, 2.0, 2.0]);
+            let all = gather(&[&bracket, &across, &boxes]).unwrap();
+            assert!(!told_apart(&all), "at {x}");
+        }
+    }
+
+    /// The wall z = `bulge` f(x / 10) f(y / 10) over [0, 10]^2 with f(t) = t (1 - t) (t - 0.45)^2,
+    /// exact: 0 all round, and 0 along the lines x = 4.5 and y = 4.5.
+    fn bulged(bulge: f64) -> Surface {
+        use solidcore::nurbs::b_spline_curve::KnotType;
+        use solidcore::nurbs::b_spline_surface::{
+            BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData,
+        };
+        let f = [0.0, 0.050_625, -0.0825, 0.075_625, 0.0];
+        let at = [0.0, 2.5, 5.0, 7.5, 10.0];
+        let points: Vec<Point3> = (0..25)
+            .map(|n| (n / 5, n % 5))
+            .map(|(i, j)| Point3::new(at[i], at[j], bulge * f[i] * f[j]))
+            .collect();
+        let wall = BSplineSurface::create_canonical(&CanonicalSurfaceData {
+            u_degree: 4,
+            v_degree: 4,
+            control_points: &points,
+            form: BSplineSurfaceForm::Unspecified,
+            u_multiplicities: &[5, 5],
+            v_multiplicities: &[5, 5],
+            u_knots: &[0.0, 1.0],
+            v_knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            uv_domain: None,
+        });
+        Surface::from(wall.unwrap())
+    }
+
+    /// Two boxes, 5 and 7 high, that meet at z = 0 in free-form walls. Where both have the same
+    /// bulged wall, or two within the tolerance, they are told apart and keep their 1200 mm^3.
+    /// Where one wall is flat and the other bulged by 0.4 mm, the two have the same edges and the
+    /// same points along their middle lines, but giving each box the other's wall would change
+    /// both: nothing is guessed. Three points of one wall on the other had been enough.
+    #[test]
+    fn two_walls_with_the_same_edges_alone_are_not_taken_for_one() {
+        all_fixes();
+        let boxes = |low: f64, high: f64| {
+            let parts = [
+                (block([0.0, 0.0, -5.0], [10.0, 10.0, 5.0]), low),
+                (block([0.0; 3], [10.0, 10.0, 7.0]), high),
+            ];
+            session::run("walls", |k| {
+                let mut loose = new_brep(k, -1.0, -1.0)?;
+                loose.set_tolerance(1e-5);
+                for (part, bulge) in &parts {
+                    let mut b = part.lock();
+                    for f in bl::faces(&b, None)? {
+                        let inside = face_p2::interior_line_samples(k, &mut b, f, 0.45)?;
+                        if inside.iter().any(|p| p.z.abs() > 1e-9) {
+                            copy_faces_carrying_checked(k, &mut b, &[f], &mut loose, |_, e| e)?;
+                        }
+                    }
+                    create_face_from_surface(k, &mut loose, &bulged(*bulge))?;
+                }
+                loose.refresh_cached_topology();
+                Ok(loose)
+            })
+            .map(Body::new)
+            .unwrap()
+        };
+        for (low, high) in [(0.0, 0.0), (1000.0, 1000.0), (1000.0, 1000.01)] {
+            let loose = boxes(low, high);
+            assert_eq!(loose.counts().unwrap()[0], 12);
+            assert!(told_apart(&loose), "{low} and {high}");
+            let (s, closed) = stitch(loose, 1e-4).unwrap();
+            let volume = s.volume(1e-9).unwrap();
+            assert!(closed && (volume - 1200.0).abs() < 1e-3, "{volume}");
+        }
+        assert!(!told_apart(&boxes(0.0, 1000.0)));
+        assert!(!told_apart(&boxes(1000.0, 0.0)));
     }
 
     /// A block with a cavity, a box beside it on a whole wall, and a box lying on the cavity's

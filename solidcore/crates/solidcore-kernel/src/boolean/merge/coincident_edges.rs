@@ -40,6 +40,7 @@ use crate::boolean::topology_intersector::p1::Relations;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::Result;
 use crate::geom::extent1d::Extent1d;
+use crate::geom::extent3d::Extent3d;
 use crate::math::Point3;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::gamma;
@@ -67,6 +68,18 @@ pub(crate) fn same_analytic_faces_coincide(
     };
     let (tol, region) =
         crate::query::face::p1::surface_comparison_extent(k, brep_a, fa, brep_b, fb)?;
+    analytic_surfaces_coincide(sa, sb, tol, &region)
+}
+
+/// Whether two surfaces are proved one within `tol` inside `region` by their definitions: two
+/// planes ([`same_surface`]) or two quadrics of one kind (`same_analytic_surface`). `false` for
+/// any other pair and where the comparison is undecided.
+pub(crate) fn analytic_surfaces_coincide(
+    sa: &Surface,
+    sb: &Surface,
+    tol: f64,
+    region: &Extent3d,
+) -> Result<bool> {
     let reach = region.size().length();
     if !(tol.is_finite() && tol >= 0.0 && reach.is_finite() && reach > 0.0) {
         return Ok(false);
@@ -86,14 +99,14 @@ pub(crate) fn same_analytic_faces_coincide(
                     normal: nq,
                 },
                 tol,
-                &region,
+                region,
             ) {
                 Ok(yes) => Ok(yes),
                 Err(e) if e.is_unported_or_cancelled() => Err(e),
                 Err(_) => Ok(false),
             }
         }
-        _ => Ok(sa.same_analytic_surface(sb, tol, &region) == Some(true)),
+        _ => Ok(sa.same_analytic_surface(sb, tol, region) == Some(true)),
     }
 }
 
