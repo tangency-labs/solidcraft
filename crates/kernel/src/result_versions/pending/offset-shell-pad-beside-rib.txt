@@ -1,0 +1,1 @@
+offset: a pad beside a thin rib as tall as the part is hollowed by a shell instead of left solid (#39186)

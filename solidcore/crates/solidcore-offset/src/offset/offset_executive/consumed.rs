@@ -371,6 +371,7 @@ pub(in crate::offset) fn beyond_shoulder(
     Ok(true)
 }
 
+#[derive(Clone)]
 struct Candidate {
     faces: Vec<FaceId>,
     persistent: FaceId,
@@ -838,6 +839,31 @@ fn faces_on_planes(b: &Brep, planes: &[Plane]) -> Result<Option<Vec<FaceId>>> {
     Ok(Some(out))
 }
 
+/// `found` in the ribs they are of: two are of one rib where they share a face, or where the
+/// wall one runs against is a face of the other (a rib's two sides each find the other).
+fn by_rib(found: &[Candidate]) -> Vec<Vec<Candidate>> {
+    let linked = |a: &Candidate, b: &Candidate| {
+        a.faces.iter().any(|f| b.faces.contains(f))
+            || a.faces.contains(&b.persistent)
+            || b.faces.contains(&a.persistent)
+    };
+    let mut ribs: Vec<Vec<Candidate>> = Vec::new();
+    for one in found {
+        let mut rib = vec![one.clone()];
+        let mut others = Vec::new();
+        for had in ribs {
+            if had.iter().any(|h| linked(h, one)) {
+                rib.extend(had);
+            } else {
+                others.push(had);
+            }
+        }
+        others.push(rib);
+        ribs = others;
+    }
+    ribs
+}
+
 /// Simplify the inner source, retaining the original shell operand and remapping
 /// selected planar openings by their unique supporting plane.
 pub(super) fn regularize(
@@ -904,40 +930,57 @@ pub(super) fn regularize_with(
             break;
         }
         let mut old = source.clone_standing_for_self()?;
-        let shoulder = found.first().map(|candidate| candidate.shoulder);
-        let mut consumed = BTreeSet::new();
-        let mut persistent = BTreeSet::new();
-        for candidate in found {
-            consumed.extend(candidate.faces);
-            persistent.insert(candidate.persistent);
-        }
-        // A curved surviving rib can share only part of the short wall. Whole-face
-        // removal would consume that surviving portion too. Leave such a group to
-        // offset-space regularization of its coincident planar patches.
-        let mut planar_boundary = true;
-        for &f in &consumed {
-            for e in face4::edges(&source, f, None, false, None)? {
-                for next in edge::faces(&source, e, None)? {
-                    // an opening that is the opposing wall itself is cut at the shoulder
-                    // with the protrusion and found again by its plane (SCX catalogue 17)
-                    let other_opening = openings.contains(&next) && !persistent.contains(&next);
-                    if !consumed.contains(&next)
-                        && (other_opening || plane(&source, next)?.is_none())
-                    {
-                        planar_boundary = false;
+        let before = source.face_list().len();
+        // (solidcraft#39186) asked for after a refusal, each rib is cut off on its own, where
+        // the cut at its shoulder would take other parts of the body too
+        let apart = k.ribs_apart.asked();
+        let groups = if apart { by_rib(&found) } else { vec![found] };
+        let mut cut = None;
+        for group in groups {
+            let shoulder = group.first().map(|candidate| candidate.shoulder);
+            let one_shoulder = group
+                .iter()
+                .all(|c| shoulder.is_some_and(|s| same_plane(s, c.shoulder)));
+            let mut consumed = BTreeSet::new();
+            let mut persistent = BTreeSet::new();
+            for candidate in group {
+                consumed.extend(candidate.faces);
+                persistent.insert(candidate.persistent);
+            }
+            // A curved surviving rib can share only part of the short wall. Whole-face
+            // removal would consume that surviving portion too. Leave such a group to
+            // offset-space regularization of its coincident planar patches.
+            let mut planar_boundary = true;
+            for &f in &consumed {
+                for e in face4::edges(&source, f, None, false, None)? {
+                    for next in edge::faces(&source, e, None)? {
+                        // an opening that is the opposing wall itself is cut at the shoulder
+                        // with the protrusion and found again by its plane (SCX catalogue 17)
+                        let other_opening = openings.contains(&next) && !persistent.contains(&next);
+                        if !consumed.contains(&next)
+                            && (other_opening || plane(&source, next)?.is_none())
+                        {
+                            planar_boundary = false;
+                        }
                     }
                 }
             }
+            let Some(shoulder) = shoulder.filter(|_| planar_boundary) else {
+                continue;
+            };
+            let mut clipped = super::clip::clip(k, &source, &consumed, shoulder)?;
+            if clipped.is_none() && apart && one_shoulder {
+                clipped = super::clip::clip_apart(k, &source, &consumed, shoulder, t)?;
+                if clipped.is_some() {
+                    k.ribs_apart.note();
+                }
+            }
+            if let Some(clipped) = clipped {
+                cut = Some((clipped, consumed, persistent));
+                break;
+            }
         }
-        if !planar_boundary {
-            break;
-        }
-        let before = source.face_list().len();
-        let clipped = match shoulder {
-            Some(shoulder) => super::clip::clip(k, &source, &consumed, shoulder)?,
-            None => None,
-        };
-        let Some(clipped) = clipped else {
+        let Some((clipped, consumed, persistent)) = cut else {
             // This certificate does not cover every possible topology change.
             // Leave the source untouched and retain offset-space regularization.
             break;
@@ -995,6 +1038,28 @@ pub(super) fn regularize_with(
         changed = true;
     }
     Ok(changed.then_some((source, openings)))
+}
+
+/// Not upstream (solidcraft#39186): whether [`regularize`] cuts a rib of `b` off on its own
+/// ([`super::clip::clip_apart`]) for an inward shell by `t` with the faces `open` open. A failure
+/// of the cut is no such rib.
+///
+/// # Errors
+///
+/// A cancellation, or an unported step.
+pub(in crate::offset) fn has_a_rib_apart(
+    k: &mut Kernel,
+    b: &Brep,
+    open: &[FaceId],
+    t: f64,
+) -> Result<bool> {
+    k.ribs_apart.ask(true);
+    let made = super::cancel::privately(k, |k| regularize(k, b, open, t));
+    let cut = k.ribs_apart.ask(false);
+    match made {
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        made => Ok(cut && matches!(made, Ok(Some(_)))),
+    }
 }
 
 #[cfg(test)]

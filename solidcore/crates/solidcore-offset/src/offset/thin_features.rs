@@ -59,11 +59,15 @@ use crate::error::offset::OffsetFailure;
 use crate::error::{Reason, Result, SolidError};
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
-use crate::offset::offset_executive::consumed::{beyond_shoulder, plane, within_width};
+use crate::offset::offset_executive::consumed::{
+    beyond_shoulder, has_a_rib_apart, plane, within_width,
+};
 use crate::offset::offset_executive::p2::{
     inset_face_collapses, inset_face_folds, shell_brep_simple, ShellOptions,
 };
-use crate::offset::wall_room::{feature_wall_room, thicker_under_a_cap, WallRoom};
+use crate::offset::wall_room::{
+    feature_wall_room, opening_lost, thicker_under_a_cap, wall_kept, WallRoom,
+};
 use crate::primitive::api_primitives::create_sphere;
 use crate::query::distance_bound::face_distance_lower_bound;
 use crate::surface::surface::SurfaceKind;
@@ -894,6 +898,57 @@ fn taking_off(
     Ok(None)
 }
 
+/// Not upstream (solidcraft#39186): the inward shell of `b` whose plain inset was refused, with
+/// each rib the wall fills cut off the inset's source on its own, where something else of the
+/// body stands on the rib's shoulder beside it ([`has_a_rib_apart`]). The shell's other operand is
+/// `b` as it is, so the rib stays, solid. The features the wall fills in what is left are taken
+/// off as ever ([`shell_taking_off_thin_features`]). `None` where `b` has no such rib, or
+/// that shell is refused, lost the hollow behind an opening or has a wall thinner than asked
+/// ([`opening_lost`], [`wall_kept`]). It comes before the features are taken off: a rib as high as
+/// the body is no feature (its ends lie on the body's faces), so the pad beside it was taken off
+/// instead, though it has room for a hollow of its own, and stayed solid.
+///
+/// # Errors
+///
+/// A cancellation, or an unported step.
+fn shell_with_ribs_apart(
+    k: &mut Kernel,
+    b: &Brep,
+    options: ShellOptions,
+    open: &[FaceId],
+) -> Result<Option<(Brep, Vec<ThickWall>)>> {
+    let wall = -options.offset.distance;
+    let usable = wall.is_finite()
+        && wall > 0.0
+        && options.offset.extend_convex_edges
+        && options.create_offset_solid
+        && is_manifold_solid(b)?;
+    if !usable || !has_a_rib_apart(k, b, open, wall)? {
+        return Ok(None);
+    }
+    k.ribs_apart.ask(true);
+    let made = match shell_brep_simple(k, b, options, open) {
+        Err(e) if refused_for_a_thin_feature(&e) => {
+            shell_taking_off_thin_features(k, b, options, open, Some(&e))
+        }
+        made => made.map(|made| Some((made, Vec::new()))),
+    };
+    k.ribs_apart.ask(false);
+    let kept = made.and_then(|made| {
+        let Some((shell, thick)) = made else {
+            return Ok(None);
+        };
+        let whole =
+            !opening_lost(k, b, &shell, open, wall)? && wall_kept(k, b, &shell, open, wall)?;
+        Ok(whole.then_some((shell, thick)))
+    });
+    match kept {
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(_) => Ok(None),
+        kept => kept,
+    }
+}
+
 /// `SmApiShellBrepFull` ([`shell_brep_simple`]) and, for an inward shell refused for a feature narrower than twice the wall ([`refused_for_a_thin_feature`]),
 /// [`shell_taking_off_thin_features`]: the shell every caller makes, so that each gets the
 /// same hollow. The first refusal stands where the second way builds nothing.
@@ -950,6 +1005,9 @@ pub fn shell_brep_with_walls(
     let inward = options.offset.distance < 0.0;
     let refused = match shell_brep_simple(k, b, options, open) {
         Err(e) if inward && refused_for_a_thin_feature(&e) => {
+            if let Some(made) = shell_with_ribs_apart(k, b, options, open)? {
+                return Ok(made);
+            }
             match shell_taking_off_thin_features(k, b, options, open, Some(&e))? {
                 Some(made) => return Ok(made),
                 None => e,
