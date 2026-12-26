@@ -1929,6 +1929,46 @@ fn combine_offset_of_a_parameter_at_zero_is_kept() {
     }
 }
 
+/// #38634: with Section on Triangle, Triangle tip says which way it points: toward the axis, as
+/// before, until Outward is chosen. A square or round section has no such row, and editing the coil
+/// opens on the way it was made.
+#[test]
+fn coil_triangle_tip_points_the_section_outward() {
+    let mut h = design("mm");
+    h.app.dialog = Some(crate::dialogs::Dialog::for_command(&h.app, "solid.coil").unwrap());
+    h.frames(3);
+    // A row of buttons, or the dropdown it becomes where they don't fit.
+    let pick = |h: &mut Harness, row: &str, option: &str| {
+        let button = format!("dialog:{row}:{option}");
+        if crate::scenario::handle_at(&button).is_none() {
+            choose(h, row, option);
+            return;
+        }
+        h.step(&json!({"click": {"handle": button}})).unwrap();
+        h.frames(2);
+    };
+    let tip_shown = || crate::scenario::rect_of("dialog:row:ui.coil_triangle_tip").is_some();
+    assert!(!tip_shown() && sent(&h).get("section").is_none(), "a circular section has no tip");
+    pick(&mut h, "Section", "Triangle");
+    assert!(tip_shown());
+    assert_eq!(sent(&h)["section"], "triangle", "toward the axis until told otherwise");
+    pick(&mut h, "ui.coil_triangle_tip", "ui.coil_triangle_outward");
+    assert_eq!(sent(&h)["section"], "triangle_outward");
+    pick(&mut h, "ui.coil_triangle_tip", "ui.coil_triangle_toward_axis");
+    assert_eq!(sent(&h)["section"], "triangle");
+    pick(&mut h, "Section", "Square");
+    assert!(!tip_shown());
+    assert_eq!(sent(&h)["section"], "square");
+    pick(&mut h, "Section", "Triangle");
+    pick(&mut h, "ui.coil_triangle_tip", "ui.coil_triangle_outward");
+    ok(&mut h);
+    let id = h.app.session.doc.features.first().map(|f| f.id).unwrap();
+    h.app.edit_feature(id);
+    h.frames(3);
+    assert!(tip_shown(), "the edit shows the tip row");
+    assert_eq!(h.app.dialog.as_ref().unwrap().extra["section"], "triangle_outward");
+}
+
 #[test]
 fn coil_start_angle_steps_by_ten_degrees() {
     let mut h = design("mm");

@@ -6095,6 +6095,9 @@ pub enum CoilSection {
     /// An equilateral triangle of side `section_size`, its point toward the axis: a thread-like
     /// groove when cut, or a thread when joined.
     Triangle,
+    /// The same triangle turned round: its point away from the axis, its flat side toward it, for
+    /// a thread joined on a rod (#38634).
+    TriangleOutward,
 }
 
 /// Where a coil's wire ends: in a plane through the axis, or square to the wire.

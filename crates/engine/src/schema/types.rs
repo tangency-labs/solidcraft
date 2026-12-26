@@ -1006,9 +1006,9 @@ keyword_param!(
     /// `solid.coil`'s `section`.
     CoilSectionParam,
     "section",
-    &["circular", "circle", "square", "triangle", "triangular"],
-    "circular, square or triangle",
-    "The shape swept along the helix: circular (the default; circle is an alias), square, or triangle (triangular is an alias): an equilateral triangle pointing at the axis, for a thread-like groove or thread. Any case."
+    &["circular", "circle", "square", "triangle", "triangular", "triangle_outward"],
+    "circular, square, triangle or triangle_outward",
+    "The shape swept along the helix: circular (the default; circle is an alias), square, triangle (triangular is an alias): an equilateral triangle pointing at the axis, for a thread-like groove, or triangle_outward: the same triangle pointing away from the axis, for a thread joined on a rod. Any case."
 );
 keyword_param!(
     /// `solid.coil`'s `section_position`.

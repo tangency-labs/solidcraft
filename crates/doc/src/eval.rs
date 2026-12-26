@@ -26080,9 +26080,9 @@ fn feature_tools_with_constructor(
                 )));
             }
             // How far the section reaches across the diameter: a triangle of side `s` is its
-            // height deep, its point toward the axis.
+            // height deep, whichever way it points.
             let depth = match section {
-                crate::CoilSection::Triangle => s * 3f64.sqrt() / 2.0,
+                crate::CoilSection::Triangle | crate::CoilSection::TriangleOutward => s * 3f64.sqrt() / 2.0,
                 crate::CoilSection::Circular | crate::CoilSection::Square => s,
             };
             let r = d / 2.0 + f64::from(*position) * depth / 2.0;
@@ -26117,10 +26117,12 @@ fn feature_tools_with_constructor(
                     let h = s / 2.0;
                     Loop2::polygon(&[c + Vec2::new(-h, -h), c + Vec2::new(h, -h), c + Vec2::new(h, h), c + Vec2::new(-h, h)])
                 }
-                crate::CoilSection::Triangle => {
+                crate::CoilSection::Triangle | crate::CoilSection::TriangleOutward => {
                     // Centred on the diameter across its depth: the point toward the axis, the
-                    // side of length `s` along it, outward.
-                    let (h, half) = (depth / 2.0, s / 2.0);
+                    // side of length `s` along it, outward. Pointing outward it is turned half
+                    // round about that centre.
+                    let turn = if matches!(section, crate::CoilSection::TriangleOutward) { -1.0 } else { 1.0 };
+                    let (h, half) = (turn * depth / 2.0, turn * s / 2.0);
                     Loop2::polygon(&[c + Vec2::new(-h, 0.0), c + Vec2::new(h, -half), c + Vec2::new(h, half)])
                 }
             };

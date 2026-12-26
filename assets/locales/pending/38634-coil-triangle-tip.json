@@ -1,0 +1,45 @@
+{
+  "en": {
+    "ui.coil_triangle_outward": "Outward",
+    "ui.coil_triangle_tip": "Triangle tip",
+    "ui.coil_triangle_toward_axis": "Toward axis"
+  },
+  "ar": {
+    "ui.coil_triangle_outward": "للخارج",
+    "ui.coil_triangle_tip": "رأس المثلث",
+    "ui.coil_triangle_toward_axis": "نحو المحور"
+  },
+  "de": {
+    "ui.coil_triangle_outward": "Nach außen",
+    "ui.coil_triangle_tip": "Dreieckspitze",
+    "ui.coil_triangle_toward_axis": "Zur Achse"
+  },
+  "en-GB": {
+    "ui.coil_triangle_toward_axis": "Towards axis"
+  },
+  "he": {
+    "ui.coil_triangle_outward": "החוצה",
+    "ui.coil_triangle_tip": "קודקוד המשולש",
+    "ui.coil_triangle_toward_axis": "אל הציר"
+  },
+  "ja": {
+    "ui.coil_triangle_outward": "外向き",
+    "ui.coil_triangle_tip": "三角形の先端",
+    "ui.coil_triangle_toward_axis": "軸向き"
+  },
+  "ko": {
+    "ui.coil_triangle_outward": "바깥쪽",
+    "ui.coil_triangle_tip": "삼각형 꼭짓점",
+    "ui.coil_triangle_toward_axis": "축 방향"
+  },
+  "vi": {
+    "ui.coil_triangle_outward": "Ra ngoài",
+    "ui.coil_triangle_tip": "Đỉnh tam giác",
+    "ui.coil_triangle_toward_axis": "Về phía trục"
+  },
+  "zh": {
+    "ui.coil_triangle_outward": "向外",
+    "ui.coil_triangle_tip": "三角形尖端",
+    "ui.coil_triangle_toward_axis": "朝向轴"
+  }
+}

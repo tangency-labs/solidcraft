@@ -2014,7 +2014,29 @@ fn coil_rows(
 /// The primitive coil's own section: its shape, where it sits on the diameter and where it starts.
 fn coil_section_rows(host: &mut impl ToolBody, extra: &mut serde_json::Map<String, Value>) -> bool {
     const POSITIONS: [(&str, &str); 3] = [("Inside", "inside"), ("Center", "center"), ("Outside", "outside")];
+    // Which way a triangle points has its own row, shown with a triangle only: Section reads both as
+    // Triangle (#38634).
+    let outward = extra.get("section").and_then(Value::as_str) == Some("triangle_outward");
+    if outward {
+        extra.insert("section".into(), json!("triangle"));
+    }
     extra_segments(host, "Section", extra, "section", &[("Circular", "circular"), ("Square", "square"), ("Triangle", "triangle")]);
+    if extra.get("section").and_then(Value::as_str) == Some("triangle") {
+        let mut tip = usize::from(outward);
+        render(
+            host,
+            [Field::segments(
+                "coil_triangle_tip",
+                "ui.coil_triangle_tip",
+                &mut tip,
+                &["ui.coil_triangle_toward_axis", "ui.coil_triangle_outward"],
+                &[],
+            )],
+        );
+        if tip == 1 {
+            extra.insert("section".into(), json!("triangle_outward"));
+        }
+    }
     let current = extra.get("section_position").and_then(Value::as_str).and_then(|v| POSITIONS.iter().position(|(_, key)| *key == v)).unwrap_or(1);
     let mut selected = current;
     render(host, [Field::segments("section_position", "Section position", &mut selected, &POSITIONS.map(|(label, _)| label), &[])]);

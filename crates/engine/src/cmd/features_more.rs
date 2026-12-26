@@ -41,7 +41,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             feature_common_doc!(),
         )),
     CommandSpec::new("solid.coil", "Coil", crate::checked!("solid.coil", coil)).begins_edit().at("SOLID", "CREATE").icon("coil").contract(&COIL_CONTRACT).output(output_schema_for::<FeatureResult>).params(concat!(
-        "diameter (optional when axis is a circular edge, a cylinder face or a flat end face with a round outline: it then follows that circle); two of revolutions (or turns), height, pitch; height_measure?: center_line|overall (what height measures: the helix's centre line, the default, or end to end; overall with square ends needs pitch); section_size (a circle's diameter, a square's or an equilateral triangle's side); section?: circular|square|triangle (a triangle points at the axis); section_position?: inside|center|outside; \
+        "diameter (optional when axis is a circular edge, a cylinder face or a flat end face with a round outline: it then follows that circle); two of revolutions (or turns), height, pitch; height_measure?: center_line|overall (what height measures: the helix's centre line, the default, or end to end; overall with square ends needs pitch); section_size (a circle's diameter, a square's or an equilateral triangle's side); section?: circular|square|triangle|triangle_outward (triangle points at the axis; triangle_outward points away from it, for a thread joined on a rod); section_position?: inside|center|outside; \
          base?: [x,y,z] (numbers in mm or length expressions; default: the origin); axis?: X|Y|Z|[x,y,z]|revolve axis reference|{face: [x,y,z]} on a flat end face (the coil starts at the face's centre, or its round outline's, and grows along its outward normal; reversed grows into the body) (default Z; use {type: sketch_axis, axis: x|y} for the profile sketch's axis; picked references supply their base and stay linked); start_angle?; clockwise?: bool; reversed?: bool (grow against the axis; the hand set by clockwise is kept); \
          end_cut?: axial|square (the wire's ends in a plane through the axis, the default, or square to the wire); \
          sketch? (a sketch; its plane is the section plane, so its placement sets the radius and start phase), profiles? (default: all; one closed profile without holes); \
@@ -237,7 +237,8 @@ fn coil_body(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some("circular" | "circle") => solidcraft_doc::CoilSection::Circular,
         Some("square") => solidcraft_doc::CoilSection::Square,
         Some("triangle" | "triangular") => solidcraft_doc::CoilSection::Triangle,
-        Some(o) => return Err(bad(cmd, format!("unknown section `{o}` (circular, square or triangle)"))),
+        Some("triangle_outward") => solidcraft_doc::CoilSection::TriangleOutward,
+        Some(o) => return Err(bad(cmd, format!("unknown section `{o}` (circular, square, triangle or triangle_outward)"))),
     };
     let position = match str_(p, "section_position").map(str::to_ascii_lowercase).as_deref() {
         None | Some("center" | "on" | "on_center") => 0,
@@ -1743,8 +1744,8 @@ fn overall_height(s: &Session, p: &Value, cmd: &str, profile_mode: bool, height:
         _ => "0",
     };
     // How far the section reaches across the diameter, as the Coil builds it: a square's or a
-    // circle's size, a triangle's height (its point toward the axis).
-    let triangle = str_(p, "section").is_some_and(|k| k.eq_ignore_ascii_case("triangle") || k.eq_ignore_ascii_case("triangular"));
+    // circle's size, a triangle's height (whichever way it points).
+    let triangle = str_(p, "section").is_some_and(|k| ["triangle", "triangular", "triangle_outward"].iter().any(|t| k.eq_ignore_ascii_case(t)));
     let depth = if triangle { " * sqrt(3) / 2" } else { "" };
     let [h, size, pitch, diameter] = length_operands(s, [(&h, &unit), (&size, &unit), (pitch, &unit), (&diameter, &unit)]);
     // The section's centre runs round a circle of diameter `diameter + position * depth`.
@@ -1767,7 +1768,7 @@ pub fn coil_sizing_holds(s: &Session, kind: &FeatureKind) -> bool {
         "section_size": section_size,
         "diameter": diameter,
         "end_cut": if *end_cut == CoilEndCut::Square { "square" } else { "axial" },
-        "section": if *section == CoilSection::Triangle { "triangle" } else { "circular" },
+        "section": if matches!(section, CoilSection::Triangle | CoilSection::TriangleOutward) { "triangle" } else { "circular" },
         "section_position": match position { -1 => "inside", 1 => "outside", _ => "center" },
     });
     if sketch.is_none()

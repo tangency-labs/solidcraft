@@ -7335,6 +7335,80 @@ fn a_triangle_coil_sweeps_its_area_about_the_axis() {
     }
 }
 
+/// #38634: the same triangle pointing away from the axis. Its flat side is now the near one, so its
+/// centroid lies a sixth of its depth inside its middle, at `R - h / 6`, not outside it. Pappus
+/// again, `n` turns: 2π n (R - h / 6) · √3 / 4 a².
+#[test]
+fn a_triangle_coil_pointing_outward_sweeps_its_area_about_the_axis() {
+    use std::f64::consts::PI;
+    let (a, big_r, n) = (2.0f64, 20.0, 3.0);
+    let h = a * 3f64.sqrt() / 2.0;
+    for (position, centre) in [("center", big_r), ("inside", big_r - h / 2.0), ("outside", big_r + h / 2.0)] {
+        for clockwise in [false, true] {
+            let mut s = Session::default();
+            run(
+                &mut s,
+                "solid.coil",
+                json!({"diameter": 2.0 * big_r, "revolutions": n, "pitch": 8, "section": "triangle_outward", "section_size": a,
+                    "section_position": position, "clockwise": clockwise}),
+            );
+            let expected = n * 2.0 * PI * (centre - h / 6.0) * 3f64.sqrt() / 4.0 * a * a;
+            assert!(rel(volume(&mut s), expected) < 1e-6, "{position}, clockwise {clockwise}: {} vs {expected}", volume(&mut s));
+        }
+    }
+}
+
+/// #38634: a thread on a Ø8 × 40 rod. Placed outside the rod's own diameter, the outward triangle
+/// has its flat side on the rod's wall, so the join adds exactly its own volume: 10 turns of area
+/// √3 / 4 · 2² = √3 with its centroid a third of its depth `h = √3` off the wall. It is one body,
+/// `4 + h` from the axis to the tips, and as high as the rod.
+#[test]
+fn a_triangle_coil_pointing_outward_joins_a_rod_as_a_thread() {
+    use std::f64::consts::PI;
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 40, "body_name": "Rod"}));
+    run(
+        &mut s,
+        "solid.coil",
+        json!({"diameter": 8, "base": [0, 0, 5], "revolutions": 10, "pitch": 3, "section": "triangle_outward", "section_size": 2,
+            "section_position": "outside", "operation": "join", "targets": ["Rod"]}),
+    );
+    let h = 3f64.sqrt();
+    let expected = PI * 16.0 * 40.0 + 10.0 * 2.0 * PI * (4.0 + h / 3.0) * 3f64.sqrt();
+    let m = measure(&mut s);
+    assert_eq!((&m["body_count"], &m["bodies"][0]["closed"]), (&json!(1), &json!(true)), "{m}");
+    assert!(rel(volume(&mut s), expected) < 1e-6, "{} vs {expected}", volume(&mut s));
+    let at = |k: &str, i: usize| m["bodies"][0]["bbox"][k][i].as_f64().unwrap_or(f64::NAN);
+    assert!((at("max", 0) - (4.0 + h)).abs() < 1e-6 && (at("min", 0) + 4.0 + h).abs() < 1e-6, "{m}");
+    assert!(at("min", 2).abs() < 1e-6 && (at("max", 2) - 40.0).abs() < 1e-6, "{m}");
+}
+
+/// #38634: turned round, the triangle is as deep across the diameter as it was, so with square ends
+/// an overall height is still the coil's end to end, and the coil keeps how it was sized when it is
+/// turned the other way.
+#[test]
+fn a_triangle_coil_pointing_outward_keeps_its_overall_height() {
+    for position in ["inside", "outside"] {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.coil",
+            json!({"diameter": 20, "height": 30, "pitch": 9, "section": "triangle_outward", "section_size": 3, "section_position": position,
+                "end_cut": "square", "height_measure": "overall", "body_name": "Coil"}),
+        );
+        let id = s.doc.features.last().unwrap().id;
+        for (turned, section) in [(false, "triangle_outward"), (true, "triangle"), (true, "triangle_outward")] {
+            if turned {
+                run(&mut s, "timeline.edit", json!({"feature": id, "set": {"section": section}}));
+            }
+            let (lo, hi, _) = z_x(&mut s, "Coil");
+            assert!((hi - lo - 30.0).abs() < 1e-6, "{position}, {section}: {}", hi - lo);
+            let saved = serde_json::to_value(&s.doc.feature(id).unwrap().kind).unwrap();
+            assert_eq!((&saved["section"], &saved["sizing"]["height_measure"]), (&json!(section), &json!("overall")), "{position}: {saved}");
+        }
+    }
+}
+
 /// A spring joined on a block's flat top: the face's centre is its base and its outward normal
 /// its axis, so it stands up off the face; a face without a round edge needs the diameter typed.
 #[test]
