@@ -3058,6 +3058,45 @@ fn intersection_curve_of_a_picked_flat_face_or_fillet_is_that_face_alone() {
     }
 }
 
+/// `intersection-curve-bore-near-edge-0.72.0.sc`: a ring, bore radius 100, with an Intersection
+/// Curve of the bore, picked at (60, 80, 10), and the line y = 60. SolidCraft 0.72.0 saved it after
+/// the ring went from 20 to 10.1 thick, with the curve on the ring's top (#40364). The pick is still
+/// on the bore, 60² + 80² = 100², so the curve is the bore's two upright lines at x = ±80, from
+/// z = 0 to the ring's thickness: as the design opens, and at 20 again.
+#[test]
+fn an_intersection_curve_saved_by_0_72_0_on_the_wrong_side_of_an_edge_opens_on_the_picked_bore() {
+    use solidcraft_kernel::api::eval::CurveEval as _;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/intersection-curve-bore-near-edge-0.72.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let on_the_bore = |s: &Session, thickness: f64| {
+        let st = s.model.state();
+        let sk = &st.sketch(s.doc.find_feature("Crossing").unwrap().id).unwrap().sketch;
+        assert!(sk.links.iter().all(|l| !l.lost), "no link lost");
+        assert_eq!(sk.wires.len(), 2, "two lines at {thickness}");
+        let mut sides = Vec::new();
+        for w in &sk.wires {
+            // One straight piece, read from its exact curve as features after the sketch read it.
+            let [piece] = w.exact.as_slice() else { panic!("one piece at {thickness}: {}", w.exact.len()) };
+            let curve = solidcraft_kernel::record_curve(&piece.curve).unwrap();
+            let [t0, t1] = piece.interval;
+            let at: Vec<_> = (0..=8).map(|k| curve.point(t0 + (t1 - t0) * f64::from(k) / 8.).unwrap()).collect();
+            let x = if at[0].x > 0. { 80. } else { -80. };
+            assert!(at.iter().all(|p| (p.x - x).abs() < 1e-6 && (p.y - 60.).abs() < 1e-6), "off the bore at {thickness}: {at:?}");
+            let up = at[0].z < at[8].z;
+            assert!(at.windows(2).all(|p| (p[0].z < p[1].z) == up), "one way along at {thickness}: {at:?}");
+            let (lo, hi) = (at[0].z.min(at[8].z), at[0].z.max(at[8].z));
+            assert!(lo.abs() < 1e-6 && (hi - thickness).abs() < 1e-6, "the bore's whole height at {thickness}: {lo}..{hi}");
+            sides.push(x);
+        }
+        sides.sort_by(f64::total_cmp);
+        assert_eq!(sides, [-80., 80.], "one line on each side");
+    };
+    on_the_bore(&s, 10.1);
+    run(&mut s, "parameters.change", json!({"name": "thickness", "expression": "20 mm"}));
+    on_the_bore(&s, 20.);
+}
+
 #[test]
 fn intersection_curve_of_two_sketch_curves_is_one_curve_at_any_scale() {
     // The pieces are joined within the kernel's own tolerance, so a tiny part still gives one
