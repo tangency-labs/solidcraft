@@ -1962,9 +1962,15 @@ fn offset_faces_noting(doc: &Document, mb: &ModelBody, faces: &[Vec3], d: f64, w
 
 /// The faces of `mb` that a fillet asked to keep edges made (its `overflow`), by their names: a
 /// move that rolls such a round again keeps the edges too (#30685). Names are worked out only in
-/// a design that has such a fillet.
+/// a design that has such a fillet. Only a fillet of one edge keeps edges: the rounds of several,
+/// made together, roll past them, and go on doing so.
 fn rounds_keeping_edges(doc: &Document, mb: &ModelBody) -> Vec<usize> {
-    let keeps = |f: &Feature| matches!(&f.kind, FeatureKind::Fillet { overflow: crate::FilletOverflow::KeepEdges, fit, style, .. } if fit.is_exact() && style.is_constant());
+    let keeps = |f: &Feature| match &f.kind {
+        FeatureKind::Fillet { overflow: crate::FilletOverflow::KeepEdges, fit, style, faces, edges, .. } => {
+            fit.is_exact() && style.is_constant() && faces.is_empty() && edges.len() == 1
+        }
+        _ => false,
+    };
     let fillets: BTreeSet<u64> = doc.features.iter().filter(|f| keeps(f)).map(|f| f.id).collect();
     if fillets.is_empty() {
         return Vec::new();
