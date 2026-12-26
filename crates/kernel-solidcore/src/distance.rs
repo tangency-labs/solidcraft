@@ -13,14 +13,16 @@
 //! Two features a small gap apart and curved apart (a rod beside a rod, or along a plate) hardly
 //! turn the points towards each other in a round, so the rounds run out first. Where both features
 //! are known in closed form, such a pair is also measured from the [`Core`] of one (a cylinder's
-//! axis), where the gap is no longer small. Every pair kept is of two points on the bodies, so a
-//! pair found this way can only bring the answer closer to the minimum.
+//! axis), where the gap is no longer small. Where the features also run side by side along a curve
+//! (a rod along the top of a ring), the rounds from the core slow down as well, and go on in
+//! growing steps ([`stride`]). Every pair kept is of two points on the bodies, so a pair found
+//! this way can only bring the answer closer to the minimum.
 
 use solidcraft_geom::prelude::*;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use cad_geom::facing::{Core, same_way_round};
+use cad_geom::facing::{Core, same_way_round, stride};
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
@@ -343,6 +345,7 @@ fn from_cores_of_b(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Featur
     if flat(a, fa) && flat(b, fb) {
         return Vec::new();
     }
+    let facing = |p: Vec3| Pair::new(p, b.project(fb, p, &mut Hint::default())?);
     let from = |core: Core| {
         let mut hint = Hint::default();
         let mut p = a.project(fa, core.nearest(start)?, &mut hint)?;
@@ -351,12 +354,13 @@ fn from_cores_of_b(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Featur
             let moved = next.dist(p);
             p = next;
             if moved <= 1e-10 * size {
-                break;
+                return Some([facing(p), None]);
             }
         }
-        Pair::new(p, b.project(fb, p, &mut Hint::default())?)
+        let nearest_on = |p: Vec3, mut hint: Hint| a.project(fa, p, &mut hint).map(|q| (q, hint));
+        Some([facing(p), stride(&core, (p, hint), size, CORE_ROUNDS, nearest_on).and_then(facing)])
     };
-    cores_of(b, fb, size).into_iter().flatten().filter_map(from).collect()
+    cores_of(b, fb, size).into_iter().flatten().filter_map(from).flatten().flatten().collect()
 }
 
 /// Where the features cross between the pairs `outside` and `inside`, when the bodies lie the
