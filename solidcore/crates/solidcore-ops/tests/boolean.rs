@@ -5034,6 +5034,295 @@ fn two_solids_touching_along_an_edge_survive_a_round_trip_and_booleans() {
     }
 }
 
+/// #38620: a 10 x 4 x 3 block with a V notch whose tip runs along the middle of its bottom face
+/// and ends inside it, at y = 2, so the block touches itself along the tip with its bottom face
+/// on both sides of the line. The notch is `left` and `right` wide on its sides of the tip per
+/// unit of height, so it takes `4.5 (left + right)` per unit of length off the 30 of the
+/// section. Every boolean below gives its closed form, for the block as the cut leaves it and
+/// after a record round trip, which writes the tip as two edges. They were not glued back
+/// into one, so half of the block could not be cut away ("the result of two solids keeps faces
+/// that bound no material"), and shortened to y < 1 it stayed one solid instead of the two the
+/// notch parts it into; taking one of those away then failed or took the other with it.
+#[test]
+fn a_notch_whose_tip_ends_inside_the_bottom_face_cuts_on_as_a_block_touching_itself() {
+    all_fixes();
+    let sized = |corner: [f64; 3], size: [f64; 3]| make_box(corner, size).unwrap();
+    for (left, right) in [(0.4, 0.4), (0.0, 0.4), (0.1, 0.7)] {
+        let (l, r) = (15.0 - 4.5 * left, 15.0 - 4.5 * right);
+        let corners = [
+            [0.0, -1.0, 0.0],
+            [5.0 * right, -1.0, 5.0],
+            [-5.0 * left, -1.0, 5.0],
+        ];
+        let outline = [(0, 1), (1, 2), (2, 0)].map(|(a, b)| Curve::Line {
+            start: corners[a],
+            end: corners[b],
+        });
+        let vee = extrude(
+            &outline,
+            [0.0, 1.0, 0.0],
+            3.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let block = sized([-5.0, 0.0, 0.0], [10.0, 4.0, 3.0]);
+        let notched = boolean(block, vee, BooleanOp::Subtract).unwrap().unwrap();
+        let grade = |what: &str, b: &Body, solids: usize, want: f64| {
+            let what = format!("notch {left}/{right}, {what}");
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{what}:\n{}", report.text);
+            assert_eq!(b.solid_count().unwrap(), solids, "{what}");
+            assert!(near(volume(b), want), "{what}: {} vs {want}", volume(b));
+        };
+        grade("as cut", &notched, 1, 60.0 + 2.0 * (l + r));
+        let left_half = || sized([-6.0, -1.0, -1.0], [6.0, 6.0, 6.0]);
+        let right_half = || sized([0.0, -1.0, -1.0], [6.0, 6.0, 6.0]);
+        for operand in [notched.copy().unwrap(), round_tripped(&notched)] {
+            let less = |b: &Body, tool: Body| {
+                boolean(b.copy().unwrap(), tool, BooleanOp::Subtract)
+                    .unwrap()
+                    .unwrap()
+            };
+            grade(
+                "left half off",
+                &less(&operand, left_half()),
+                1,
+                30.0 + 2.0 * r,
+            );
+            grade(
+                "right half off",
+                &less(&operand, right_half()),
+                1,
+                30.0 + 2.0 * l,
+            );
+            // y < 1 off: the notch still ends inside the bottom face
+            let rest = less(&operand, sized([-6.0, -5.0, -1.0], [12.0, 6.0, 6.0]));
+            grade("front off", &rest, 1, 60.0 + l + r);
+            let rest = round_tripped(&rest);
+            grade("front, left off", &less(&rest, left_half()), 1, 30.0 + r);
+            grade("front, right off", &less(&rest, right_half()), 1, 30.0 + l);
+            // y > 1 off: the notch runs through and parts the block in two along its tip
+            let two = less(&operand, sized([-6.0, 1.0, -1.0], [12.0, 6.0, 6.0]));
+            grade("shortened", &two, 2, l + r);
+            let two = round_tripped(&two);
+            grade("one of two", &less(&two, left_half()), 1, r);
+            grade("other of two", &less(&two, right_half()), 1, l);
+            // a slab under the tip joins them again
+            let slab = sized([-1.0, 0.0, -1.0], [2.0, 1.0, 1.0]);
+            let joined = boolean(two, slab, BooleanOp::Union).unwrap().unwrap();
+            grade("joined", &joined, 1, l + r + 2.0);
+        }
+    }
+}
+
+/// #38620: material joined to a notched block that touches itself along the notch's tip, where the
+/// join seals a cavity in the block. The merge lists the cavity's shell before the block's outer
+/// one, and put that right only for a body whose every edge has two faces, so the next record of
+/// the block was refused ("a closed shell bounds two regions and encloses one"). In both blocks
+/// one notch's tip runs along the side x = 5 and ends inside it at y = 2.
+///
+/// The volumes are sums over the slabs between the steps' y values of the exact area of the
+/// section there, worked out in rational numbers.
+#[test]
+fn a_join_that_seals_a_cavity_in_a_block_touching_itself_keeps_its_outer_shell_first() {
+    use BooleanOp::{Subtract, Union};
+    all_fixes();
+    let prism = |p: &[[f64; 2]], from: f64, to: f64| {
+        let at = |i: usize| [p[i % p.len()][0], from, p[i % p.len()][1]];
+        let outline: Vec<_> = (0..p.len())
+            .map(|i| Curve::Line {
+                start: at(i),
+                end: at(i + 1),
+            })
+            .collect();
+        let along = [0.0, 1.0, 0.0];
+        extrude(
+            &outline,
+            along,
+            to - from,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap()
+    };
+    let sized = |x: [f64; 2], y: [f64; 2], z: [f64; 2]| {
+        make_box([x[0], y[0], z[0]], [x[1] - x[0], y[1] - y[0], z[1] - z[0]]).unwrap()
+    };
+    let bottom_notch = [[0.0, 0.0], [0.28, 1.912], [-0.28, 1.912]];
+    let side_notch = [[5.0, 1.814], [1.357, 3.414], [0.182, -1.0]];
+    let other_side_notch = [[5.0, 3.266], [2.76, 5.162], [1.85, -1.0]];
+    let cases = vec![
+        (
+            2.414,
+            vec![
+                (prism(&bottom_notch, 0.5, 2.0), Subtract, 95.75696),
+                (prism(&side_notch, -1.0, 2.0), Subtract, 81.78578651812367),
+                (
+                    sized([-6.0, 6.0], [0.356, 4.0], [1.798, 3.414]),
+                    Union,
+                    133.4638582383963,
+                ),
+                (
+                    sized([-6.0, 0.0], [1.0, 5.0], [1.659, 2.666]),
+                    Subtract,
+                    115.79004297689004,
+                ),
+            ],
+        ),
+        (
+            4.162,
+            vec![
+                (
+                    prism(&other_side_notch, -1.0, 2.0),
+                    Subtract,
+                    152.87159122362868,
+                ),
+                (
+                    sized([-6.0, 0.0], [2.0, 5.0], [0.0, 4.162]),
+                    Subtract,
+                    111.2515912236287,
+                ),
+                (
+                    sized([-1.761, 0.0], [1.0, 1.573], [-1.0, 1.84]),
+                    Subtract,
+                    109.3949337036287,
+                ),
+                (
+                    sized([-6.0, 0.0], [-1.0, 5.0], [0.0, 1.485]),
+                    Union,
+                    149.5033774086287,
+                ),
+            ],
+        ),
+    ];
+    for (height, steps) in cases {
+        for tripped in [false, true] {
+            let mut body = sized([-5.0, 5.0], [0.0, 4.0], [0.0, height]);
+            for (tool, op, want) in &steps {
+                let operand = if tripped { round_tripped(&body) } else { body };
+                body = boolean(operand, tool.copy().unwrap(), *op)
+                    .unwrap()
+                    .unwrap();
+                let report = body.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{want}:\n{}", report.text);
+                assert!(near(volume(&body), *want), "{} vs {want}", volume(&body));
+            }
+            let last = volume(&body);
+            assert!(near(volume(&round_tripped(&body)), last), "{last}");
+        }
+    }
+}
+
+/// #38620: a V channel along the bottom of a 10 x 6 x 3 block, its tip in the bottom face from
+/// inside the block (y = 1) to its end (y = 6), then closed by a web over 5 < y < 6: the tip ends
+/// inside the bottom face at both ends. The channel is 0.4 wide per unit of height each way, 3.6
+/// of the section's 30, so closed it leaves 180 - 4 x 3.6 = 165.6. The slice 2 < y < 4 taken off
+/// flush with the block parts it in two: 165.6 - 2 x 26.4 = 112.8. A web joined to a block with
+/// the two copies of the tip glued dropped the tip from the bottom face, and this cut was refused.
+#[test]
+fn a_block_cuts_across_a_channel_that_a_web_closed() {
+    all_fixes();
+    let vee = |from: f64, to: f64, top: f64| {
+        let corners = [
+            [0.0, from, 0.0],
+            [0.4 * top, from, top],
+            [-0.4 * top, from, top],
+        ];
+        let outline = [(0, 1), (1, 2), (2, 0)].map(|(a, b)| Curve::Line {
+            start: corners[a],
+            end: corners[b],
+        });
+        let along = [0.0, 1.0, 0.0];
+        extrude(
+            &outline,
+            along,
+            to - from,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap()
+    };
+    let sized = |corner: [f64; 3], size: [f64; 3]| make_box(corner, size).unwrap();
+    let mut body = sized([-5.0, 0.0, 0.0], [10.0, 6.0, 3.0]);
+    for (tool, op, solids, want) in [
+        (vee(1.0, 7.0, 5.0), BooleanOp::Subtract, 1, 162.0),
+        (vee(5.0, 6.0, 3.0), BooleanOp::Union, 1, 165.6),
+        (
+            sized([-5.0, 2.0, 0.0], [10.0, 2.0, 3.0]),
+            BooleanOp::Subtract,
+            2,
+            112.8,
+        ),
+    ] {
+        body = boolean(round_tripped(&body), tool, op).unwrap().unwrap();
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{want}:\n{}", report.text);
+        assert_eq!(body.solid_count().unwrap(), solids, "{want}");
+        assert!(near(volume(&body), want), "{} vs {want}", volume(&body));
+    }
+}
+
+/// #38620: a block that touches itself along the tip of a notch in its side (x = 5, z = 1.5, for
+/// 0.5 < y < 2), with a V notch in its bottom face, cut back to y < 2 where both notches end. The
+/// V parts it in two, and its end face right of the V has two parts that meet at the end point
+/// of the side notch's tip. The next cut covers them with two faces of its own: every edge
+/// point of the end face lies on the tool, and the merge decided such a face from a point inside
+/// it only for a body whose every edge has two faces, so the result was not closed.
+///
+/// The side notch, triangle (5, 1.5), (1, 4), (1, -1), is 8.4 of the 30 of the section, 4.592 of
+/// it above z = 1.4; the V, 0.8 wide per unit of height each way, 7.2 and 5.632; both together
+/// 1.225 and 1.216. So 120 - 1.5 x 8.4 = 107.4, less 2 x 7.2 - 1.5 x 1.225 is 94.8375, less the
+/// 60 beyond y = 2 is 34.8375, less 16 - 4.592 - 5.632 + 1.216 = 6.992 is 27.8455.
+#[test]
+fn a_cut_over_the_end_of_a_block_touching_itself_decides_the_pinched_end_face() {
+    all_fixes();
+    let prism = |p: [[f64; 2]; 3], from: f64, to: f64| {
+        let at = |i: usize| [p[i][0], from, p[i][1]];
+        let outline = [(0, 1), (1, 2), (2, 0)].map(|(a, b)| Curve::Line {
+            start: at(a),
+            end: at(b),
+        });
+        let along = [0.0, 1.0, 0.0];
+        extrude(
+            &outline,
+            along,
+            to - from,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap()
+    };
+    let sized = |corner: [f64; 3], size: [f64; 3]| make_box(corner, size).unwrap();
+    let mut body = sized([-5.0, 0.0, 0.0], [10.0, 4.0, 3.0]);
+    for (tool, solids, want) in [
+        (
+            prism([[5.0, 1.5], [1.0, 4.0], [1.0, -1.0]], 0.5, 2.0),
+            1,
+            107.4,
+        ),
+        (
+            prism([[0.0, 0.0], [2.4, 3.0], [-2.4, 3.0]], -1.0, 2.0),
+            1,
+            94.8375,
+        ),
+        (sized([-6.0, 2.0, -1.0], [12.0, 2.0, 5.0]), 2, 34.8375),
+        (sized([-6.0, 1.0, 1.4], [12.0, 1.0, 2.6]), 2, 27.8455),
+    ] {
+        body = boolean(round_tripped(&body), tool, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{want}:\n{}", report.text);
+        assert_eq!(body.solid_count().unwrap(), solids, "{want}");
+        assert!(near(volume(&body), want), "{} vs {want}", volume(&body));
+    }
+}
+
 /// #39222: a 10 x 4 x 4 block with a notch along y whose tip runs along the middle of its bottom
 /// face for 1 < y < 3, then the slice of one end of the notch (2 < y < 3, or 1 < y < 2) below
 /// z = `top` cut off. The slice's end wall lies in the plane of the notch's end wall, and the
@@ -21378,6 +21667,90 @@ fn two_cross_holes_overlapping_by_twenty_nanometres_cut_at_large_scale() {
         assert!(report.is_valid(), "{op:?}: invalid body: {}", report.text);
         let [faces, _, _] = out.counts().unwrap();
         assert_eq!(faces, expected_faces, "{op:?}: unexpected face count");
+    }
+}
+
+/// #38047: a plate whose spline side touches a bar's flat and crosses it a little further on.
+///
+/// The side is one cubic from (0, 0.2220571) to (24.7672821, -0.1738611), 7.116226 high, under
+/// a plate that reaches y = 3. The bar's flat y = 0 touches it near x = 12.786 and crosses it
+/// near x = 13.092 at about 1e-5 rad. The plate's volume is 527.331574. Past the crossing the
+/// side lies below the flat: that area, the integral of -y from the crossing to the end, over
+/// the bar's height 1.423245 is 0.734690, so a bar below the flat leaves 526.596884. A bar above
+/// the flat takes the rest of its height there, the plate's area above y = 0 times 1.423245,
+/// and leaves 422.599950. A bar below the flat that ends at x = 12.9 meets the touch alone and
+/// takes nothing. The bodies go through records, as the application's do: a record holds the
+/// spline side as its net, not as an extrusion.
+#[test]
+fn a_bar_cuts_a_plate_past_where_its_spline_side_touches_and_then_crosses_the_flat() {
+    let loop_of = |points: &[[f64; 3]]| -> Vec<Curve> {
+        let ends = points.iter().skip(1).chain(points.first());
+        let sides = points.iter().zip(ends);
+        sides
+            .map(|(&start, &end)| Curve::Line { start, end })
+            .collect()
+    };
+    let through_record = |curves: &[Curve], height: f64, z: f64| {
+        let corner = DraftCorner::default();
+        let body = extrude(curves, [0.0, 0.0, 1.0], height, 0.0, corner, true).unwrap();
+        body.transform(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, z, 1.0],
+        ])
+        .unwrap();
+        let record = body.to_record().unwrap().0;
+        Body::from_record(&record, true).unwrap().0
+    };
+    let plate = || {
+        let far = 24.767_282_132_005_487;
+        let (first, last) = (0.222_057_139_112_311_42, -0.173_861_061_390_861_08);
+        let spline = Curve::Nurbs {
+            degree: 3,
+            points: vec![
+                [0.0, first, 0.0, 1.0],
+                [8.255_760_710_668_495, -0.204_720_421_558_179_3, 0.0, 1.0],
+                [16.511_521_421_336_99, 0.188_686_859_951_301_2, 0.0, 1.0],
+                [far, last, 0.0, 1.0],
+            ],
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        };
+        let corners = [
+            [far, last, 0.0],
+            [far, 3.0, 0.0],
+            [0.0, 3.0, 0.0],
+            [0.0, first, 0.0],
+        ];
+        // the three lines; the spline takes the place of the one that closes the loop
+        let mut sides = vec![spline];
+        sides.extend(loop_of(&corners).into_iter().take(3));
+        through_record(&sides, 7.116_226_004_038_041, 0.0)
+    };
+    let bar = |to: f64, y0: f64, y1: f64| {
+        let corners = [
+            [-1.0, y0, 0.0],
+            [to, y0, 0.0],
+            [to, y1, 0.0],
+            [-1.0, y1, 0.0],
+        ];
+        through_record(
+            &loop_of(&corners),
+            1.423_245_200_807_608_4,
+            0.355_811_300_201_902_1,
+        )
+    };
+    let (to, low) = (25.767_282_132_005_487, -3.264_304_313_813_364_7);
+
+    all_fixes();
+    for (name, bar, want) in [
+        ("below the flat", bar(to, low, 0.0), 526.596_884),
+        ("above the flat", bar(to, 0.0, 5.0), 422.599_950),
+        ("up to the touch only", bar(12.9, low, 0.0), 527.331_574),
+    ] {
+        let cut = boolean(plate(), bar, BooleanOp::Subtract).unwrap().unwrap();
+        let got = volume(&cut);
+        assert!((got - want).abs() < 1e-4, "{name}: {got} vs {want}");
     }
 }
 

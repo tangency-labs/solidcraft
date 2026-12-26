@@ -2995,6 +2995,19 @@ pub fn automatic_joint_name(doc: &Document, kind: JointKind) -> String {
     format!("{prefix}{number}")
 }
 
+/// The number and any copy suffixes in the automatic name for this particular joint or rule.
+/// The Browser can translate the prefix without changing the name scripts and designs use.
+pub fn automatic_joint_suffix(name: &str, kind: JointKind, rule: Option<joints::Constraint>) -> Option<&str> {
+    let rest = match rule {
+        Some(c) => name.strip_prefix(constraint::default_name_prefix(c).as_str())?,
+        None => name.strip_prefix(automatic_name_prefix(kind))?,
+    };
+    let digits = |t: &str| !t.is_empty() && !t.starts_with('0') && t.bytes().all(|b| b.is_ascii_digit());
+    let (number, copies) = rest.split_once(" (").map_or((rest, None), |(number, copies)| (number, Some(copies)));
+    let automatic = digits(number) && copies.is_none_or(|c| c.split('(').all(|copy| copy.strip_suffix(')').is_some_and(digits)));
+    automatic.then_some(rest)
+}
+
 /// The name `joint` takes when its type becomes `kind`: a joint that still has the automatic name
 /// of its own type, or of a copy of such a joint (`Rigid Joint1 (2)`), gets the new type's (#36080).
 /// None when the name stays: the type is the same, or somebody named the joint.
@@ -3002,11 +3015,8 @@ pub fn joint_name_for_kind(doc: &Document, joint: &Joint, kind: JointKind) -> Op
     if joint.kind == kind {
         return None;
     }
-    let digits = |t: &str| !t.is_empty() && !t.starts_with('0') && t.bytes().all(|b| b.is_ascii_digit());
-    let rest = joint.name.strip_prefix(automatic_name_prefix(joint.kind))?;
-    let (number, copies) = rest.split_once(" (").map_or((rest, None), |(number, copies)| (number, Some(copies)));
-    let automatic = digits(number) && copies.is_none_or(|c| c.split('(').all(|copy| copy.strip_suffix(')').is_some_and(digits)));
-    automatic.then(|| automatic_joint_name(doc, kind))
+    automatic_joint_suffix(&joint.name, joint.kind, None)?;
+    Some(automatic_joint_name(doc, kind))
 }
 
 /// Change only a secondary reference; retain the primary face, round end and occurrence.
