@@ -1,1 +1,0 @@
-blend: a crossing through a corner where a ruled patch's two directions are parallel follows the whole curve, not one that starts beside it (#37321)
