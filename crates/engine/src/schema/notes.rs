@@ -28,9 +28,52 @@ pub struct NoteAddParams {
     /// removed with it.
     #[serde(default)]
     pub plane: Option<u64>,
+    /// What the note follows as the model changes (default: nothing, a point in space).
+    #[serde(default)]
+    pub link: Option<NoteLinkParam>,
 }
 
-/// Change a note's text, anchor, or hidden flag.
+/// What a note follows. True: the corner, edge or face its anchor lies on, by persistent name (a
+/// point on none of them stays a point). False: nothing. Or a body or a feature by name or id,
+/// with the note at its anchor, or at an offset in what it is linked to's own frame.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum NoteLinkParam {
+    What(bool),
+    Body(NoteBodyParam),
+    Feature(NoteFeatureParam),
+}
+
+/// A body a note follows.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NoteBodyParam {
+    /// The body, as the design names it.
+    pub body: String,
+    /// The occurrences it is placed through, from the top (default: its first placement).
+    #[serde(default)]
+    pub path: Vec<u64>,
+    /// The note's place in the body's own frame, in place of `anchor`: `[x, y, z]` (mm).
+    #[serde(default)]
+    pub offset: Option<Point3>,
+}
+
+/// A feature a note follows.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NoteFeatureParam {
+    /// The feature's id. A construction plane is followed by its plane.
+    pub feature: u64,
+    /// The occurrences its component is placed through, from the top (default: the first placement).
+    #[serde(default)]
+    pub path: Vec<u64>,
+    /// The note's place in the feature's frame, in place of `anchor`: `[x, y, z]` (mm). A
+    /// construction plane's is its origin, x, y and normal; another feature's is its component's.
+    #[serde(default)]
+    pub offset: Option<Point3>,
+}
+
+/// Change a note's text, anchor, link, or hidden flag.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct NoteUpdateParams {
@@ -39,9 +82,14 @@ pub struct NoteUpdateParams {
     /// The new text (may span lines).
     #[serde(default)]
     pub text: Option<String>,
-    /// The new anchor point: `[x, y, z]` (mm).
+    /// The new anchor point: `[x, y, z]` (mm). A linked note stays linked: to the body or feature it
+    /// follows, or to the corner, edge or face at the new point.
     #[serde(default)]
     pub anchor: Option<Point3>,
+    /// What the note follows from now on, as `note.add` takes it: true links it where it is, and
+    /// false lets its link go.
+    #[serde(default)]
+    pub link: Option<NoteLinkParam>,
     /// Show or hide the note.
     #[serde(default)]
     pub hidden: Option<bool>,
@@ -74,12 +122,36 @@ pub struct NoteDeleted {
     pub deleted: ObjectId,
 }
 
+/// What a note is linked to, as `note.list` returns it.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct NoteLinkItem {
+    /// `face`, `edge`, `corner`, `body`, `plane` or `feature`.
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// The persistent name of a face or an edge; a corner's edges, joined with `+`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The id of a construction plane or another feature.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feature: Option<u64>,
+    /// The occurrences it is placed through, from the top.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub path: Vec<u64>,
+    /// `ok`, `ambiguous` (it was split: the note is on the nearest piece) or `lost` (not found: the
+    /// note stays at its last good place).
+    pub status: String,
+    /// Why it is ambiguous or lost.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
 /// One note as `note.list` returns it.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct NoteItem {
     #[schemars(with = "u64")]
     pub id: ObjectId,
-    /// The anchor point `[x, y, z]` (mm).
+    /// The anchor point `[x, y, z]` (mm), where a linked note is now.
     pub anchor: [f64; 3],
     pub text: String,
     pub hidden: bool,
@@ -88,6 +160,9 @@ pub struct NoteItem {
     /// The annotation plane it lies on, when it has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plane: Option<u64>,
+    /// What it follows, when it is linked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<NoteLinkItem>,
 }
 
 /// The result of `note.list`.

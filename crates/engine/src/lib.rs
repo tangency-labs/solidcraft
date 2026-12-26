@@ -6925,6 +6925,14 @@ impl Session {
                         self.hide_split_pieces();
                         cmd::kept_body::drop_mended_errors(&mut v, &self.doc, &self.model);
                     }
+                    // A linked note's saved place follows what it is linked to, in the same undo
+                    // step: where it stays if its link is lost later (#34414). It moves nothing.
+                    if pin && spec.undoable && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint") {
+                        let noted = self.doc.clone();
+                        if cmd::notes::keep_places(self) {
+                            self.refresh_render(&noted);
+                        }
+                    }
                     if pin {
                         if let Some(was) = unsplit {
                             cmd::piece_names::evaluate_first_splits(self, &was);

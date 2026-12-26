@@ -9467,6 +9467,12 @@ impl Document {
                 f.body = new.to_string();
             }
         }
+        // A note's link follows its body, so the note isn't lost, or put on a body given the old name.
+        for body in self.notes.iter_mut().filter_map(|n| n.link.as_mut()?.body_mut()) {
+            if let Some(&new) = renames.get(body.as_str()) {
+                *body = new.to_string();
+            }
+        }
         // A weld's picks follow their part's new name: by the old one the weld was lost (item 20)
         for pick in self.welds.iter_mut().flat_map(|w| w.settings.picks.values_mut().flatten()) {
             if let Some(&new) = pick.body.as_deref().and_then(|b| renames.get(b)) {

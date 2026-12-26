@@ -4,10 +4,17 @@
 //! note commands (`note.add`, `note.update`, `note.delete`), each one undo step. A script, an
 //! agent or the command line still runs `note.add` with its parameters and never sees this tool.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::{Arc, Weak};
+
 use egui::{Pos2, Rect, Stroke, vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::ids::ObjectId;
+use solidcraft_engine::doc::notes::{LinkState, Note, NotePlace};
+use solidcraft_engine::doc::{Document, ModelState};
 use solidcraft_theme::Tokens;
 
 use crate::SolveApp;
@@ -51,6 +58,32 @@ pub(crate) struct State {
     drawn: Vec<(Rect, ObjectId, Rect)>,
 }
 
+/// Where each linked note was found, for the design and the model it was worked out from (by
+/// identity, held weakly so that no other takes their place in memory).
+type Places = (Weak<Document>, Weak<ModelState>, Rc<HashMap<ObjectId, NotePlace>>);
+
+thread_local! {
+    static PLACES: RefCell<Option<Places>> = const { RefCell::new(None) };
+}
+
+/// Where `note` stands with the model now, and how its link does. Worked out again only when the
+/// design or the model changed: every tile asks each frame.
+pub(crate) fn place(app: &SolveApp, note: &Note) -> NotePlace {
+    let unlinked = NotePlace { anchor: note.anchor, state: LinkState::Ok };
+    if note.link.is_none() {
+        return unlinked;
+    }
+    let (doc, model) = (&app.session.doc, &app.session.model);
+    let key = (Arc::downgrade(doc), Arc::downgrade(&model.state()));
+    let known = PLACES.with(|c| c.borrow().as_ref().filter(|(d, s, _)| d.ptr_eq(&key.0) && s.ptr_eq(&key.1)).map(|(.., places)| places.clone()));
+    let places = known.unwrap_or_else(|| {
+        let places: Rc<HashMap<_, _>> = Rc::new(doc.notes.iter().filter(|n| n.link.is_some()).map(|n| (n.id, doc.note_place(model, n))).collect());
+        PLACES.with(|c| *c.borrow_mut() = Some((key.0, key.1, places.clone())));
+        places
+    });
+    places.get(&note.id).cloned().unwrap_or(unlinked)
+}
+
 /// The Add Note tool: one pick for the point, then the text at the callout.
 pub fn start(_: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     (id == ADD).then(|| (Kind::Note(Draft::default()), vec![SelInput::new("ui.note_point", POINT, false).tip("ui.note_point_tip")]))
@@ -72,7 +105,8 @@ pub(crate) fn start_at(app: &mut SolveApp, at: [f64; 3]) {
 /// Edit a note's text in place, in the box at its callout (a double-click on it, or Edit Note).
 pub(crate) fn edit(app: &mut SolveApp, note: ObjectId) {
     let Some(n) = app.session.doc.notes.iter().find(|n| n.id == note) else { return };
-    let (anchor, text) = ([n.anchor.x, n.anchor.y, n.anchor.z], n.text.clone());
+    let at = place(app, n).anchor;
+    let (anchor, text) = ([at.x, at.y, at.z], n.text.clone());
     select(app, Some(note));
     app.start(ADD);
     if let Some(d) = app.dialog.as_mut().filter(|d| matches!(d.kind, Kind::Note(_))) {
@@ -154,7 +188,8 @@ pub fn commands(app: &SolveApp, k: &Draft, inputs: &[SelInput]) -> Result<Vec<(S
     if text.is_empty() {
         return Err(tr!(app, "ui.note_type_first").into());
     }
-    let mut params = json!({"anchor": at, "text": text});
+    // Linked to the corner, edge or face it lies on, so it follows the model (#34414).
+    let mut params = json!({"anchor": at, "text": text, "link": true});
     // In Annotate mode, the note lies on the mode's plane, and is its component's.
     if let Some(plane) = app.session.annotation_plane_active() {
         params["plane"] = json!(plane);
@@ -342,7 +377,7 @@ mod tests {
         assert!(commands(app, &draft("Check this", None), &inputs).is_err(), "no point picked yet");
         assert!(commands(app, &draft("  \n", Some([1.0, 2.0, 3.0])), &inputs).is_err(), "no text typed yet");
         let ok = commands(app, &draft("Check this\n", Some([1.0, 2.0, 3.0])), &inputs).unwrap_or_default();
-        assert_eq!(ok, vec![(ADD.to_string(), json!({"anchor": [1.0, 2.0, 3.0], "text": "Check this"}))]);
+        assert_eq!(ok, vec![(ADD.to_string(), json!({"anchor": [1.0, 2.0, 3.0], "text": "Check this", "link": true}))]);
         // The point clicked goes with its pick: a cleared Point has no anchor, another pick its own point.
         let face = |x: f64| {
             let mut sel = Sel::Face { body: "Block".into(), index: 0, point: Default::default() };

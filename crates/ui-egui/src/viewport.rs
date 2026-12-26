@@ -8,6 +8,7 @@ use cad_values::{Plane, Vec2, Vec3};
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, pos2, vec2};
 use serde_json::json;
 use solidcraft_engine::doc::Mat;
+use solidcraft_engine::doc::notes::LinkState;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::sketch::CurveKind;
 use solidcraft_engine::view::{
@@ -17613,6 +17614,8 @@ pub(crate) struct DrawnNote {
     /// The text as laid out for the box: wrapped at the callout's width, so the box and the
     /// text drawn in it are measured from the same layout.
     pub galley: std::sync::Arc<egui::Galley>,
+    /// How its link stands: a lost or split one is marked.
+    pub state: LinkState,
 }
 
 /// The widest a note's text runs (screen points) before it wraps onto the next line.
@@ -17632,10 +17635,11 @@ pub(crate) fn note_callouts(app: &SolveApp, painter: &egui::Painter, proj: &Proj
         .iter()
         .filter(|n| !n.hidden && Some(n.id) != editing && crate::model_annotations::note_shown(app, n))
         .filter_map(|n| {
-            let anchor = proj.to_screen(n.anchor)?;
+            let place = crate::model_notes::place(app, n);
+            let anchor = proj.to_screen(place.anchor)?;
             let galley = painter.layout(n.text.clone(), FontId::proportional(t.font_small), t.text, NOTE_WRAP_WIDTH);
             let text_rect = Rect::from_min_size(anchor + vec2(14.0, -14.0) - vec2(0.0, galley.size().y + 8.0), galley.size() + vec2(12.0, 8.0));
-            Some(DrawnNote { id: n.id, anchor, text_rect, text: n.text.clone(), galley })
+            Some(DrawnNote { id: n.id, anchor, text_rect, text: n.text.clone(), galley, state: place.state })
         })
         .collect()
 }
@@ -17663,6 +17667,20 @@ pub(crate) fn draw_notes(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         // The wrapped layout the box was sized from, not a fresh single-line one: a long note
         // wraps inside its box instead of running out of it.
         painter.galley(note.text_rect.min + vec2(6.0, 4.0), note.galley.clone(), t.text);
+        // By the box's top-right corner, as a lost annotation's mark: ✕ when its link is lost, a
+        // triangle when what it is linked to was split.
+        let c = note.text_rect.right_top() + vec2(8.0, -2.0);
+        let mark = Stroke::new(1.8, t.warning);
+        match note.state {
+            LinkState::Ok => {}
+            LinkState::Lost(_) => {
+                painter.line_segment([c + vec2(-4.0, -4.0), c + vec2(4.0, 4.0)], mark);
+                painter.line_segment([c + vec2(-4.0, 4.0), c + vec2(4.0, -4.0)], mark);
+            }
+            LinkState::Split(_) => {
+                painter.add(egui::Shape::closed_line(vec![c + vec2(0.0, -5.0), c + vec2(5.0, 4.0), c + vec2(-5.0, 4.0)], mark));
+            }
+        }
     }
 }
 

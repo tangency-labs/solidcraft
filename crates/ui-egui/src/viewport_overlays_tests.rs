@@ -3696,6 +3696,44 @@ fn add_note_pins_the_typed_text_where_the_face_was_clicked() {
     assert!(listed_notes(&mut h).is_empty());
 }
 
+/// #34414: a note added on a face follows it: the callout is drawn where the face is now. When the
+/// face is gone the note is drawn at its last good place, marked ✕, and its Browser row warns.
+#[test]
+fn a_note_added_on_a_face_follows_it_and_is_marked_when_lost() {
+    fn drawn(h: &Harness) -> (DrawnNote, usize) {
+        let proj = display_proj(&h.app);
+        let mut out = Vec::new();
+        draw(&h.ctx, |ui| out = note_callouts(&h.app, ui.painter(), &proj));
+        let note = out.pop().unwrap();
+        // The mark's strokes stand past the box's right edge, where nothing else of a note does.
+        let output = draw(&h.ctx, |ui| draw_notes(&h.app, ui.painter(), &proj));
+        let right = note.text_rect.right();
+        let marks =
+            output.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::LineSegment { points, .. } if points.iter().all(|p| p.x > right)));
+        let marks = marks.count();
+        (note, marks)
+    }
+    let mut h = notes_block();
+    h.run(&json!([{"start": "note.add"}, {"click": {"world": [15, 10, 10]}}, {"text": "Top"}, {"key": "Enter"}])).unwrap();
+    h.settle();
+    let at = listed_notes(&mut h)[0].1;
+    let feature = h.app.session.doc.features[0].id;
+    h.app.run("timeline.edit", json!({"feature": feature, "set": {"height": "25 mm"}})).unwrap();
+    h.settle();
+    let proj = display_proj(&h.app);
+    let top = proj.to_screen(cad_values::Vec3::new(at[0], at[1], 25.0)).unwrap();
+    let (note, marks) = drawn(&h);
+    assert!(note.anchor.distance(top) < 0.5, "{:?} is not at {top:?}", note.anchor);
+    assert_eq!((note.state, marks), (LinkState::Ok, 0));
+
+    h.app.run("timeline.suppress", json!({"feature": feature, "suppressed": true})).unwrap();
+    let (note, marks) = drawn(&h);
+    let top = display_proj(&h.app).to_screen(cad_values::Vec3::new(at[0], at[1], 25.0)).unwrap();
+    assert!(note.anchor.distance(top) < 0.5, "it stays at its last good place");
+    assert!(matches!(note.state, LinkState::Lost(_)), "{:?}", note.state);
+    assert_eq!(marks, 2, "marked ✕");
+}
+
 /// Esc leaves Add Note and nothing behind, even with text typed.
 #[test]
 fn esc_cancels_add_note_and_leaves_nothing() {
