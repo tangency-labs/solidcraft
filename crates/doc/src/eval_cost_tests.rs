@@ -19834,6 +19834,48 @@ pub(in crate::eval) mod plan_mesh_once_tests {
         }
     }
 
+    /// A part an import placed many times: each copy shows the part's display, moved
+    /// (`Body::display_share`). With its reference mesh made, a copy's Normal plan mesh is that
+    /// mesh, so no copy evaluates its plan and measures its edges' faces again, 40 copies as
+    /// little as one (#2814). It is what evaluating the copy's moved plan gives: the same
+    /// triangles, faces and edge flags, every point within a rounding of its place. The other
+    /// levels evaluate their plan, as before.
+    #[test]
+    fn copies_of_an_imported_part_take_their_moved_mesh_at_normal() {
+        let block = kernel::box_solid(Vec3::ZERO, Vec3::new(30.0, 20.0, 10.0)).unwrap();
+        let part = kernel::fillet(&block, &[Vec3::new(15.0, 0.0, 10.0)], 3.0).unwrap();
+        let share = kernel::DisplayShare::new(part.clone());
+        let copy = |i: usize| {
+            let n = i as f64;
+            let m = crate::rigid(Vec3::new(60.0 * n, 7.0, -3.0 * n), Vec3::ZERO, Vec3::new(0.0, 0.6, 0.8), 0.7 * n);
+            fresh("Copy", &kernel::transform_matrix(&part, m).unwrap().with_display_share(&share, m))
+        };
+        let near = |a: &[Vec3], b: &[Vec3]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (*a - *b).length() < 1e-9);
+        let mut evaluated_at_normal = 0;
+        for i in 0..40 {
+            let mb = copy(i);
+            let reference = mb.mesh();
+            let (new, evaluated) = plan_meshes(|| mb.plan_mesh_at(DisplayQuality::Normal).unwrap());
+            evaluated_at_normal += evaluated;
+            assert!(Arc::ptr_eq(&new, &reference), "copy {i}: one mesh, kept once");
+            let old = old_plan_mesh_at(&copy(i), DisplayQuality::Normal).unwrap();
+            assert!(!new.triangles.is_empty());
+            assert_eq!((&new.triangles, &new.tri_face, &new.edge_faces), (&old.triangles, &old.tri_face, &old.edge_faces), "copy {i}");
+            assert_eq!((&new.seams, &new.smooth_edges, &new.sharp_edges), (&old.seams, &old.smooth_edges, &old.sharp_edges), "copy {i}");
+            assert!(near(&new.positions, &old.positions) && near(&new.normals, &old.normals), "copy {i}");
+            assert_eq!(new.edges.len(), old.edges.len(), "copy {i}");
+            assert!(new.edges.iter().zip(&old.edges).all(|(a, b)| near(a, b)), "copy {i}");
+        }
+        assert_eq!(evaluated_at_normal, 0, "no copy evaluates its plan again");
+        for q in [DisplayQuality::Coarse, DisplayQuality::Fine] {
+            let mb = copy(3);
+            let reference = mb.mesh();
+            let (new, evaluated) = plan_meshes(|| mb.plan_mesh_at(q));
+            assert_eq!(evaluated, 1, "{q:?}");
+            assert!(same(&new, &old_plan_mesh_at(&copy(3), q)) && !Arc::ptr_eq(&new.unwrap(), &reference), "{q:?}");
+        }
+    }
+
     /// A mesh body has no plan, so no plan mesh, at any level, its reference mesh made or not.
     #[test]
     fn a_mesh_body_has_no_plan_mesh_at_any_level() {

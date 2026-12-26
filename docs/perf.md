@@ -500,6 +500,38 @@ AP214 assemblies), `solidcraft-cli bench-open`, release build, shared 16-core Li
 Both import to the same triangle counts (4,404,412 and 4,316,412). Each instance's display plan
 (the GPU viewport draws bodies from plans) is still made per instance; sharing those the same
 way is the next step.
+
+## STEP assemblies: a repeated part's plan mesh is evaluated once (2026-12-25, #2814)
+
+Each copy of an imported part has its display plan and its reference mesh from the part, moved. The
+mesh of the plan, which highlights are drawn from, was still made per copy: the copy's moved plan
+evaluated again, and the faces beside each of its edges measured again for the edge flags. A file
+with 6 parts placed 7,200 times spent most of its opening there, and kept two equal meshes per copy.
+
+At Normal display quality both meshes come from one plan at one tolerance, so `plan_mesh_at` already
+took the reference mesh when it was made, except for such copies. It now takes it for them too. The
+triangles, faces and edge flags are the same; points moved after evaluation instead of before differ
+by rounding. Copies placed as components already show their part's plan mesh moved in this way. The
+other display qualities evaluate their plan per copy, as before.
+`copies_of_an_imported_part_take_their_moved_mesh_at_normal` counts the evaluations (none for 40
+copies) and compares each mesh with the copy's own plan evaluated.
+
+`solidcraft-cli bench-open FILE --display normal` with `SOLIDCRAFT_NO_MODEL_CACHE=1`, main (5b14efd7fd)
+and the change alternating, five runs each, Linux container with 4 threads of an Intel Xeon at
+2.30 GHz, `ci` build, medians (range). Both files are generated: 6 parts placed 1,200 times each, and
+190 parts placed three times each.
+
+| | 7,200 bodies, before | after | 570 bodies, before | after |
+|---|---:|---:|---:|---:|
+| Display phase | 3.20 s (3.10–3.52) | 0.19 s (0.16–0.22) | 0.73 s (0.69–0.79) | 0.50 s (0.48–0.62) |
+| Whole run | 5.68 s (5.44–5.94) | 2.62 s (2.31–3.11) | 8.15 s (8.07–8.94) | 7.81 s (7.65–10.04) |
+| CPU time | 13.2 s | 4.9 s | 28.9 s | 27.9 s |
+| Peak memory | 3.82 GB | 2.96 GB (2.94–2.96) | 663 MB (612–664) | 626 MB (572–628) |
+| Triangles, meshes and plans | 17,246,400 each | the same | 1,400,988 each | the same |
+
+The display phase grew in step with the copies before (0.90 s for 1,800, 3.28 s for 7,200), not faster.
+`solidcraft-cli eval` of four generated files gives the same bodies, measurements and messages with
+both builds.
 ## Designs built by agents: work per command that grew with the design (2026-10-14)
 
 A design an agent builds over MCP is made of many small commands: a cylinder per spoke, a box
