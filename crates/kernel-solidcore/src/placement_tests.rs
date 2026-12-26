@@ -158,6 +158,23 @@ fn a_mirrored_cylinder_keeps_its_circles() {
     assert!(matches!(crate::validity(&read_back).smlib, Some(crate::SmlibCheck::Valid)), "{:?}", crate::validity(&read_back).smlib);
 }
 
+/// #40822 review: a body keeps what a STEP export is to say of it whichever way it is moved: its
+/// record moved when first read, moved at once (a round by a rotation orthonormal only to the
+/// looser bound), mirrored, or scaled along one axis.
+#[test]
+fn a_moved_body_stays_hidden_and_of_its_material() {
+    let steel = crate::PhysicalMaterial { name: "Steel".into(), density: 7.85 };
+    let rounded = rounded_bodies().into_iter().find(|(_, b)| !blend_kinds(b).is_empty()).map(|(_, b)| b).unwrap();
+    let body = rounded.with_hidden(true).with_material(Some(steel.clone()));
+    let along_x = |x: f64| [[x, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [30.0, 0.0, 0.0, 1.0]];
+    for (what, x) in [("later", 1.0), ("at once", 1.0 + 1e-12), ("mirrored", -1.0), ("scaled", 2.0)] {
+        let moved = transform_matrix(&body, along_x(x)).unwrap();
+        assert_eq!(moved.record.pending(), what == "later", "{what}");
+        assert_eq!((moved.hidden(), moved.material()), (true, Some(&steel)), "{what}");
+        assert!(!transform_matrix(&body.clone().with_hidden(false), along_x(x)).unwrap().hidden(), "{what}: a shown body");
+    }
+}
+
 /// A scaling or shear of a box maps its record as a rigid motion does: its faces stay planes, on
 /// the same parameters, and the volume is the determinant's (#14422). A reflection, or a body
 /// with a cylinder, still goes through SMLib and keeps the right volume.

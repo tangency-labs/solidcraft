@@ -617,7 +617,14 @@ fn transformed_by(body: &Body, m: [[f64; 4]; 4]) -> Result<Body> {
             (placed, sources, paint)
         }
     };
-    Ok(placed.with_color(body.color()).with_paint(paint).with_face_sources(sources).with_split_lines(splits).inherit_regularization_protection(body))
+    Ok(placed
+        .with_color(body.color())
+        .with_paint(paint)
+        .with_material(body.material().cloned())
+        .with_hidden(body.hidden())
+        .with_face_sources(sources)
+        .with_split_lines(splits)
+        .inherit_regularization_protection(body))
 }
 
 /// The face of the operand that face `f` of a moved body is, by the move's history.

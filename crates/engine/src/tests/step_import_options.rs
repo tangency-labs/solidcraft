@@ -216,6 +216,32 @@ fn a_component_body_is_exported_hidden_when_every_placement_hides_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #40822 review: a hidden body goes out hidden also where its component shows it mirrored, which
+/// moves the body at once instead of when it is read: the file has it hidden, as the reply counts it.
+#[test]
+fn a_hidden_body_its_component_shows_mirrored_is_exported_hidden() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-step-export-hidden-offset-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mirrored.step").to_string_lossy().to_string();
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Bracket"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30, "body_name": "Left"}));
+    let mut mirror = solidcraft_doc::IDENTITY;
+    mirror[0][0] = -1.0;
+    s.doc_mut().body_offsets.insert("Left".into(), mirror);
+    s.model.evaluate(&s.doc);
+    for visible in [true, false] {
+        run(&mut s, "browser.visibility", json!({"items": ["Left"], "visible": visible}));
+        let reply = run(&mut s, "file.export_step", json!({"path": path}));
+        let read = solidcraft_kernel::step_import(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let hidden: Vec<bool> = read.bodies.iter().map(|b| b.hidden).collect();
+        assert_eq!((reply.get("hidden_in_file"), hidden), ((!visible).then_some(&json!(1)), vec![!visible]), "{reply}");
+        let bounds = read.bodies[0].body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.1)).unwrap().bounds();
+        assert!((bounds.min.x + 10.0).abs() < 1e-9 && bounds.max.x.abs() < 1e-9, "mirrored: {bounds:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn imported_rigid_groups_do_not_reuse_released_ids() {
     let path = frame_file("joint-ids");
