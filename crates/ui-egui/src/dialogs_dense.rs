@@ -1085,7 +1085,10 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let editions = ["step_export.edition_1", "step_export.edition_3", "step_export.edition_4"];
             fields.push(Field::choice("step_edition", tr!(app, "step_export.edition"), edition, &editions).target("dialog:step:edition"));
             fields.push(Field::content("step_edition_help", crate::tool_form::Content::Note(tr!(app, "step_export.edition_help"))));
-            enter |= render(host, fields)
+            enter |= render(host, fields);
+            if *pmi {
+                crate::step_pmi_preview::rows(app, host);
+            }
         }
         Kind::Package(f) => crate::dialogs_package::rows(host, f),
         Kind::ViewDxf { dashed, tolerance, zero_origin, omit_tangent } => {

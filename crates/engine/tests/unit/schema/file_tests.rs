@@ -20,6 +20,7 @@ fn schemas_and_the_key_check_agree() {
         &[
             "ap242_edition",
             "bodies",
+            "dry_run",
             "face_names",
             "instance_suffix",
             "named_selections",
@@ -675,6 +676,32 @@ fn export_replies_match_the_output_schema() {
         });
         assert!(conforms(schema, schema, &reply_with_threads), "{reply_with_threads} doesn't match {schema}");
         assert!(schema.to_string().contains("\"modelled_threads\""), "the export reply declares modelled_threads: {schema}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `file.export_step` answers with the file it wrote, and with `dry_run` without one: each reply is
+/// one the output schema describes, and a dry run's own, without a path, goes through in strict.
+#[test]
+fn step_export_replies_match_the_output_schema_with_and_without_a_file() {
+    let dir = folder("step-replies");
+    let schema = output_schema_for::<super::StepExportResult>();
+    let schema = schema.as_value();
+    let written = json!({"path": dir.join("a.step").to_string_lossy(), "pmi": true, "visible_only": true, "ap242_edition": 4});
+    for level in [ParamCheck::Warn, ParamCheck::Strict] {
+        let mut s = two_cubes();
+        s.param_check = level;
+        run(&mut s, "note.add", json!({"text": "Deburr", "anchor": [0, 0, 0]}));
+        for p in [written.clone(), json!({"dry_run": true, "pmi": true, "visible_only": true, "ap242_edition": 4})] {
+            let reply = run(&mut s, "file.export_step", p.clone());
+            assert!(reply.get("param_warnings").is_none(), "{p}: {reply}");
+            assert!(conforms(schema, schema, &reply), "{p}: {reply} doesn't match {schema}");
+            assert_eq!((reply["dry_run"].as_bool(), reply["ap242_edition"].as_u64()), (p.get("dry_run").map(|_| true), Some(4)), "{reply}");
+            assert_eq!(reply["pmi"]["not_written"].as_array().map(Vec::len), Some(1), "{reply}");
+        }
+    }
+    for key in ["dry_run", "not_written", "bytes"] {
+        assert!(schema.to_string().contains(&format!("\"{key}\"")), "the reply declares {key}: {schema}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

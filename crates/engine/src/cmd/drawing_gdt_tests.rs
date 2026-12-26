@@ -2463,6 +2463,173 @@ fn step_export_with_pmi_lists_the_notes_it_leaves_out() {
     assert_eq!(reply["pmi"]["not_written"], json!(["2 notes: notes are not written to STEP"]), "{reply}");
 }
 
+/// The distance between the edges of `body` at `ends`, on `plane`, with a position frame on it: the
+/// frame has no size a STEP file can hold yet, the dimension is written.
+fn frame_on_a_width(s: &mut Session, plane: &Value, body: &str, ends: [[i32; 3]; 2], datums: Value) {
+    let entities = ends.map(|at| json!({"edge": at, "body": body}));
+    run(s, "sketch.dimension", json!({"sketch": plane, "entities": entities, "text_at": [-10, 20]}));
+    let on = s.doc.annotations.planes.iter().find(|p| Some(p.id) == plane.as_u64()).unwrap();
+    let width = on.sketch.constraints.iter().rfind(|c| c.kind.is_dimension()).unwrap().id.clone();
+    let frame = json!({"plane": plane, "controls": {"dimension": width}, "at": [-10, 30], "characteristic": "position", "tolerance_mm": 0.2, "datums": datums});
+    run(s, "annotation.frame.add", frame);
+}
+
+/// A 60 × 40 × 10 plate with an 8 mm slot down to z 5 and a ⌀12 hole, on whose top plane stand
+/// datum A on the bottom, the hole's ⌀, the slot's width with a position frame, which has no size a
+/// STEP file can hold yet, and a note: the session and the plane.
+fn slotted_plate() -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 8, "height": 5, "corner": [5, 16, 5], "operation": "cut", "targets": ["Plate"]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 6, "height": 12, "base": [48, 20, -1], "operation": "cut", "targets": ["Plate"], "name": "Hole"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "top"}}))["plane"].as_u64().unwrap();
+    run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": [2, 2, 0]}, "at": [0, -10]}));
+    run(
+        &mut s,
+        "sketch.dimension",
+        json!({"sketch": plane, "entities": [{"edge": [54, 20, 10], "body": "Plate"}], "type": "diameter", "text_at": [60, 30]}),
+    );
+    frame_on_a_width(&mut s, &json!(plane), "Plate", [[20, 16, 10], [20, 24, 10]], json!([{"letters": "A"}]));
+    run(&mut s, "note.add", json!({"text": "Deburr", "anchor": [0, 0, 10]}));
+    (s, plane)
+}
+
+/// #36562: `dry_run` says before the file is written what the export's reply says after it, for
+/// every choice that decides what the file holds, and leaves the disk and the design alone.
+#[test]
+fn a_dry_step_export_says_what_the_export_leaves_out_and_writes_nothing() {
+    let (mut s, _) = slotted_plate();
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [100, 0, 0], "body_name": "Pin"}));
+    let dir = std::env::temp_dir().join(format!("solidcraft-pmi-dry-run-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let at = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    run(&mut s, "named_selection.save", json!({"name": "Base", "items": [{"type": "face", "body": "Plate", "index": 0}]}));
+    // The export's reply without the file, and the dry run's, for the same parameters.
+    let compare = |s: &mut Session, params: Value| -> Value {
+        let mut asked = params.clone();
+        asked["pmi"] = json!(true);
+        asked["path"] = json!(at("Plate.step"));
+        std::fs::write(at("Plate.step"), "kept").unwrap();
+        let files = || std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().file_name()).collect::<std::collections::BTreeSet<_>>();
+        let state = |s: &Session| (s.revision, s.undo.len(), s.redo.len(), serde_json::to_string(&*s.doc).unwrap());
+        let (before, there) = (state(s), files());
+        asked["dry_run"] = json!(true);
+        let dry = run(s, "file.export_step", asked.clone());
+        assert_eq!(state(s), before, "the design is as it was: {params}");
+        assert_eq!((files(), std::fs::read_to_string(at("Plate.step")).unwrap().as_str()), (there, "kept"), "{params}");
+        assert_eq!((dry["dry_run"].as_bool(), dry.get("path"), dry.get("bytes")), (Some(true), None, None), "{dry}");
+        asked["dry_run"] = json!(false);
+        let written = run(s, "file.export_step", asked.clone());
+        for key in ["pmi", "skipped", "warnings", "format", "ap242_edition"] {
+            assert_eq!(dry.get(key), written.get(key), "{key} of {params}");
+        }
+        // Without a path the answer is the same.
+        asked["dry_run"] = json!(true);
+        asked.as_object_mut().unwrap().remove("path");
+        assert_eq!(run(s, "file.export_step", asked), dry, "{params}");
+        dry
+    };
+    let every = compare(&mut s, json!({}));
+    assert_eq!(
+        (every["pmi"]["datums"].as_u64(), every["pmi"]["tolerances"].as_u64(), every["pmi"]["dimensions"].as_u64()),
+        (Some(1), Some(0), Some(2))
+    );
+    let left_out = every["pmi"]["not_written"].as_array().unwrap();
+    assert_eq!(left_out.len(), 2, "{every}");
+    let slot = left_out[0].as_str().unwrap();
+    assert!(slot.contains(" on Top: its dimension is not a ") && slot.contains(" or R"), "{every}");
+    assert_eq!(left_out[1], "1 note: notes are not written to STEP");
+    for params in [
+        json!({"bodies": ["Plate"]}),
+        json!({"bodies": ["Pin"]}),
+        json!({"named_selections": true}),
+        json!({"persistent_face_names": true, "stamp": true}),
+        json!({"ap242_edition": 3}),
+    ] {
+        compare(&mut s, params);
+    }
+    run(&mut s, "timeline.delete", json!({"feature": "Hole"}));
+    let lost = compare(&mut s, json!({}));
+    assert!(lost["pmi"]["not_written"].to_string().contains("the model geometry it measures is gone"), "{lost}");
+    // An inserted mesh is a component of its own, so the file is one of the bodies on show.
+    run(&mut s, "file.export_stl", json!({"path": at("pin.stl"), "bodies": ["Pin"]}));
+    run(&mut s, "file.insert_mesh", json!({"path": at("pin.stl")}));
+    let mixed = compare(&mut s, json!({"visible_only": true}));
+    assert_eq!((mixed["skipped"].as_array().map(Vec::len), mixed["pmi"]["datums"].as_u64()), (Some(1), Some(1)), "the mesh body: {mixed}");
+    run(&mut s, "browser.visibility", json!({"items": ["Plate"], "visible": false}));
+    let hidden = compare(&mut s, json!({"visible_only": true}));
+    assert_eq!(hidden["pmi"]["datums"], 0, "its body is hidden: {hidden}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A dry run is refused where the export is, in the same words, and says what it needs itself.
+#[test]
+fn a_dry_step_export_refuses_what_the_export_refuses() {
+    let (mut s, _) = slotted_plate();
+    let path = std::env::temp_dir().join(format!("solidcraft-pmi-refused-{}.step", std::process::id()));
+    for params in [
+        json!({"pmi": true, "bodies": ["Nothing"]}),
+        json!({"pmi": true, "face_names": {"Plate": {"no such face": "Base"}}}),
+        json!({"pmi": true, "structure": "products"}),
+        json!({"pmi": "yes"}),
+    ] {
+        let mut export = params.clone();
+        export["path"] = json!(path.to_string_lossy());
+        let mut dry = params;
+        dry["dry_run"] = json!(true);
+        assert_eq!(refused(&mut s, "file.export_step", dry), refused(&mut s, "file.export_step", export));
+    }
+    assert!(!path.exists());
+    assert!(refused(&mut s, "file.export_step", json!({"dry_run": true})).contains("give `pmi: true` with it"));
+    assert!(refused(&mut s, "file.export_step", json!({"dry_run": "yes", "pmi": true})).contains("`dry_run` must be true or false"));
+    for params in [json!({"pmi": true}), json!({"pmi": true, "dry_run": false}), json!({"pmi": true, "dry_run": null})] {
+        assert!(refused(&mut s, "file.export_step", params).contains("`path` is required"));
+    }
+}
+
+/// #36562: the Top planes of two components read alike in what an export leaves out, so each is
+/// named with its component. Two components of one name are told apart by their ids, a plane of the
+/// design itself has the design's name, and a plane name nothing shares stays as it is.
+#[test]
+fn a_step_export_names_the_component_of_a_plane_whose_name_another_component_has_too() {
+    let mut s = Session::default();
+    let part = |s: &mut Session, name: &str, body: &str, x: i32, view: &str| -> u64 {
+        run(s, "component.create", json!({"name": name}));
+        run(s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [x, 0, 0], "body_name": body}));
+        run(s, "component.activate", json!({"component": "root"}));
+        let component = s.doc.components.iter().map(|c| c.id).max().unwrap();
+        let plane = run(s, "annotation.plane.add", json!({"component": component, "on": {"view": view}}))["plane"].clone();
+        let ends = if view == "top" { [[x + 20, 0, 10], [x + 20, 40, 10]] } else { [[x + 20, 0, 0], [x + 20, 0, 10]] };
+        frame_on_a_width(s, &plane, body, ends, json!([]));
+        component
+    };
+    part(&mut s, "PartA", "BodyA", 0, "top");
+    let left_out = |s: &mut Session| -> Vec<String> {
+        let reply = run(s, "file.export_step", json!({"pmi": true, "visible_only": true, "dry_run": true}));
+        reply["pmi"]["not_written"].as_array().unwrap().iter().map(|line| line.as_str().unwrap().to_owned()).collect()
+    };
+    let on = |lines: &[String], name: &str| lines.iter().filter(|line| line.contains(&format!(" on {name}: "))).count();
+    let lines = left_out(&mut s);
+    assert_eq!((lines.len(), on(&lines, "Top")), (1, 1), "one Top needs no component: {lines:?}");
+    part(&mut s, "PartB", "BodyB", 100, "top");
+    part(&mut s, "PartC", "BodyC", 200, "front");
+    let lines = left_out(&mut s);
+    assert_eq!((lines.len(), on(&lines, "Top (PartA)"), on(&lines, "Top (PartB)"), on(&lines, "Front")), (3, 1, 1, 1), "{lines:?}");
+    let twin = part(&mut s, "PartB", "BodyD", 300, "top");
+    let design = run(&mut s, "annotation.plane.add", json!({"on": {"view": "top"}}));
+    assert_eq!(design["name"], "Top");
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [400, 0, 0], "body_name": "Loose"}));
+    frame_on_a_width(&mut s, &design["plane"], "Loose", [[420, 0, 10], [420, 40, 10]], json!([]));
+    let lines = left_out(&mut s);
+    let own = format!("Top ({})", s.doc.name);
+    assert_eq!(
+        (lines.len(), on(&lines, "Top (PartA)"), on(&lines, &format!("Top (PartB, component {twin})")), on(&lines, &own)),
+        (5, 1, 1, 1),
+        "{lines:?}"
+    );
+    assert!(s.doc.annotations.planes.iter().filter(|plane| plane.name == "Top").count() == 4, "the design's own names stay");
+}
+
 /// RFC 0025 S4: export with PMI, insert the file with `pmi: true`, export again: the datums
 /// (on faces and an edge) and the frames come back on the imported faces and edges, with their
 /// letters, characteristics, zones, modifiers and datums, every reference found; the second
@@ -2953,6 +3120,29 @@ fn step_export_with_pmi_writes_plane_dimensions_on_their_faces_and_edges() {
     assert!(text.contains("LIMITS_AND_FITS('H','hole','7','')"), "{text}");
     assert!(text.contains("DESCRIPTIVE_REPRESENTATION_ITEM('dimensional note','theoretical')"), "{text}");
     assert_eq!((text.matches("PLUS_MINUS_TOLERANCE(").count(), text.matches("TOLERANCE_VALUE(").count()), (1, 0), "{text}");
+}
+
+/// Two corners one above the other are 0 apart sideways. A STEP dimension's length is above 0, and
+/// the writer refuses the whole file for one, so the export and its dry run list the dimension as
+/// left out and the height between the same corners is written.
+#[test]
+fn step_export_with_pmi_leaves_out_a_dimension_of_0() {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    for (axis, text_at) in [("vertical", [-20, 15]), ("horizontal", [10, 40])] {
+        let corners = [[0, 0, 0], [0, 0, 30]].map(|at| json!({"vertex": at, "body": "Box"}));
+        run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": corners, "type": axis, "text_at": text_at}));
+    }
+    let path = std::env::temp_dir().join(format!("solidcraft-pmi-zero-{}.step", std::process::id()));
+    let dry = run(&mut s, "file.export_step", json!({"pmi": true, "dry_run": true}));
+    let reply = run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(dry["pmi"], reply["pmi"]);
+    assert_eq!(reply["pmi"]["dimensions"].as_u64(), Some(1), "{reply}");
+    let left_out = reply["pmi"]["not_written"].as_array().unwrap();
+    assert!(left_out.len() == 1 && left_out[0].as_str().unwrap().contains("its length is 0"), "{reply}");
+    assert_eq!(text.matches("DIMENSIONAL_LOCATION(").count(), 1, "{text}");
 }
 
 /// A distance from the hole's centre (its projected circle's centre point) to the left side edge

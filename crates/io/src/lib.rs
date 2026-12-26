@@ -2164,6 +2164,45 @@ pub fn export_step_with_pmi(
     Ok((bytes, notes, report.unwrap_or_default()))
 }
 
+/// What [`export_step_with_pmi`] says it left out, without writing the file: the same notes and
+/// report, and the same refusal of a name in `names`. The kernel's writer does not run.
+pub fn step_pmi_report(
+    state: &ModelState,
+    bodies: &[String],
+    names: &StepFaceNames,
+    annotations: &solidcraft_doc::annotations::Annotations,
+    units: &str,
+) -> Result<(Vec<String>, PmiReport)> {
+    let (bodies, notes) = exact_bodies(&selected(state, bodies)?, "STEP")?;
+    named_faces(&bodies, names)?;
+    Ok((notes, step_pmi::step_pmi(annotations, units, &bodies).1))
+}
+
+/// The faces of `bodies` that `names` names, by body and face index, each with its name. A body
+/// outside the export, a face it does not have and a name that is empty or ambiguous are refused.
+fn named_faces<'a>(bodies: &[&solidcraft_doc::ModelBody], names: &'a StepFaceNames) -> Result<std::collections::BTreeMap<(usize, usize), &'a str>> {
+    let mut resolved = std::collections::BTreeMap::new();
+    let by_body: std::collections::BTreeMap<_, _> = bodies.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
+    for (body, wanted) in names {
+        let index = *by_body.get(body.as_str()).ok_or_else(|| IoError::Invalid(format!("STEP face names: body {body} is outside the export")))?;
+        let placed = bodies.get(index).ok_or(IoError::Empty)?;
+        let refs = solidcraft_doc::naming::face_names(placed);
+        let mut seen = std::collections::BTreeSet::new();
+        for (face, reference) in refs.iter().enumerate() {
+            if let Some(label) = wanted.get(reference) {
+                if label.trim().is_empty() || label.chars().any(char::is_control) || reference.is_empty() || !seen.insert(reference) {
+                    return Err(IoError::Invalid(format!("STEP face names: invalid name or ambiguous reference on {body}, face {reference}")));
+                }
+                resolved.insert((index, face), label.as_str());
+            }
+        }
+        if let Some(missing) = wanted.keys().find(|key| !seen.contains(key)) {
+            return Err(IoError::Invalid(format!("STEP face names: body {body} has no face {missing}")));
+        }
+    }
+    Ok(resolved)
+}
+
 fn export_step_bodies(
     selected: &[&solidcraft_doc::ModelBody],
     name: &str,
@@ -2185,28 +2224,7 @@ fn export_step_bodies(
         return Ok((solidcraft_kernel::step_export_bodies(&exported, &header)?.into_bytes(), notes, None));
     }
     let persistent = names.is_some_and(|(_, persistent)| persistent);
-    let names = names.map(|(names, _)| names);
-    let mut resolved = std::collections::BTreeMap::new();
-    if let Some(names) = names {
-        let by_body: std::collections::BTreeMap<_, _> = bodies.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
-        for (body, wanted) in names {
-            let index = *by_body.get(body.as_str()).ok_or_else(|| IoError::Invalid(format!("STEP face names: body {body} is outside the export")))?;
-            let placed = bodies.get(index).ok_or(IoError::Empty)?;
-            let refs = solidcraft_doc::naming::face_names(placed);
-            let mut seen = std::collections::BTreeSet::new();
-            for (face, reference) in refs.iter().enumerate() {
-                if let Some(label) = wanted.get(reference) {
-                    if label.trim().is_empty() || label.chars().any(char::is_control) || reference.is_empty() || !seen.insert(reference) {
-                        return Err(IoError::Invalid(format!("STEP face names: invalid name or ambiguous reference on {body}, face {reference}")));
-                    }
-                    resolved.insert((index, face), label.as_str());
-                }
-            }
-            if let Some(missing) = wanted.keys().find(|key| !seen.contains(key)) {
-                return Err(IoError::Invalid(format!("STEP face names: body {body} has no face {missing}")));
-            }
-        }
-    }
+    let resolved = names.map(|(names, _)| named_faces(&bodies, names)).transpose()?.unwrap_or_default();
     let (pmi, report) = match pmi {
         Some((annotations, units)) => {
             let (pmi, report) = step_pmi::step_pmi(annotations, units, &bodies);

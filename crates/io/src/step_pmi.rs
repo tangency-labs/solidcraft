@@ -299,6 +299,10 @@ fn dimension(bodies: &[&ModelBody], plane: &AnnotationPlane, c: &Constraint) -> 
     {
         return Err("both its ends are on one model edge; an edge's own length is not written yet".into());
     }
+    // The writer refuses the whole file for it, so it is left out here. A projection's rounding is 0 too.
+    if !matches!(measured, PmiMeasured::Angle { .. }) && !(value.is_finite() && value > 1e-9) {
+        return Err("its length is 0; a STEP dimension's length is above 0".into());
+    }
     let (deviations, fit) = match &c.tolerance {
         None => (None, None),
         Some(DimensionTolerance::PlusMinus { plus, minus }) => (Some([*plus, -*minus]), None),
