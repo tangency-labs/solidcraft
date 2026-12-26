@@ -688,6 +688,12 @@ pub struct UiState {
     /// Forms: the points picked and dragged are the control cage's own, drawn off the surface,
     /// instead of the points on the surface. A view setting, kept for the session; no Form saves it.
     pub forms_cage: bool,
+    /// Forms, Display → Cage only, an option of `forms_cage`: the cage's faces are drawn, flat, in
+    /// place of the smooth surface, as the triangles the cage editor picks, so what is drawn is what
+    /// is picked (also for what is behind). While an insertion tool, a tool panel or an extrusion
+    /// preview is on, or with Surface chosen, the surface is drawn; the choice stays. A combined
+    /// preview waits while the cage is drawn. Kept for the session; no Form saves it.
+    pub forms_cage_only: bool,
     /// A soft shadow on the ground under the model (seen from above).
     pub ground_shadow: bool,
     /// The world's up axis (Z or Y; #3): the camera, axis view, home view and ground follow it.
@@ -778,6 +784,7 @@ impl Default for UiState {
             last_shaded_style: 0,
             drag_scope: Default::default(),
             forms_cage: false,
+            forms_cage_only: false,
             ground_shadow: true,
             up_axis: Default::default(),
             agent_cursor: Default::default(),
@@ -3410,6 +3417,7 @@ impl SolveApp {
                     timeline::stop_playback(self);
                     self.menu.props = None;
                     sketch_attachment_ui::clear(self);
+                    stand_up::clear_offer(self);
                     // The old document is already replaced: discard its editor without
                     // applying cancellation hooks (such as restoring its timeline marker).
                     self.dialog = None;
@@ -5913,6 +5921,21 @@ impl SolveApp {
         self.open_path_async(path);
     }
 
+    /// Open the files the system hands over (at launch, from a second launch or a macOS open), each
+    /// with whether it opens read-only. An importer's form that already holds a file keeps it: a
+    /// later file of its kind opens without the form, as in File > Open of several files.
+    pub fn open_handed_files(&mut self, files: impl IntoIterator<Item = (String, bool)>) {
+        self.plugin_menu.keeps_form_file = true;
+        for (path, read_only) in files {
+            if read_only {
+                self.open_chosen_file_read_only(&path);
+            } else {
+                self.open_chosen_file(&path);
+            }
+        }
+        self.plugin_menu.keeps_form_file = false;
+    }
+
     /// Open a chosen file read-only (`solidcraft --read-only`): a design's Save then asks for a new
     /// file. A file the format registry imports (STEP, mesh, KiCad, DXF, ...) opens as
     /// [`Self::open_chosen_file`] opens it: it becomes a new, unsaved design, with no file of its own
@@ -6012,9 +6035,12 @@ impl SolveApp {
             return;
         }
         let alone = paths.len() == 1;
+        // Dropped together, a second file for one importer's form would replace the first.
+        self.plugin_menu.keeps_form_file = !alone;
         for path in &paths {
             self.drop_one(path, alone);
         }
+        self.plugin_menu.keeps_form_file = false;
         // The Canvas tool holds one picture: of several, the last stays and the others are named.
         let pictures: Vec<String> = paths
             .iter()

@@ -177,6 +177,140 @@ mod weld_tests {
         s.execute("edit.redo", &json!({})).unwrap();
         assert_eq!(s.doc.welds.len(), 1);
     }
+    /// #24180 W35: a weld whose size, spans and overlap are expressions naming a parameter keeps
+    /// them, and its numbers and its symbol follow when the parameter changes; plain numbers keep
+    /// no expression. A change the weld cannot take (a size of 0) leaves it as it was. The
+    /// expressions survive a save, and undo takes the weld back with the parameter.
+    #[test]
+    fn a_weld_sized_by_a_parameter_follows_it() {
+        let mut s = Session::default();
+        s.execute("parameters.add", &json!({"name": "plate", "expression": "10 mm"})).unwrap();
+        let extra = json!({"size":{"a":"plate * 0.3"},"spans":{"count":3,"length_mm":"plate","pitch_mm":"plate * 3"}});
+        let weld = crate::tests::tee_weld(&mut s, 0, extra);
+        s.execute("weld.create", &weld).unwrap();
+        // an overlap is blended toes' (or a surfacing's), on a weld of its own
+        let blended = json!({"size":{"a":3},"face":"convex","blend_toes":true,"overlap":"plate / 5"});
+        let blended = crate::tests::tee_weld(&mut s, 1, blended);
+        s.execute("weld.create", &blended).unwrap();
+        assert_eq!(s.doc.welds[1].settings.expressions.get("overlap").map(String::as_str), Some("plate / 5"));
+        // a pass height too: kept like the other lengths
+        let passes = crate::cmd::weld::settings_of(&s, &json!({"weld_type":"butt","pass_height":"plate / 5"})).unwrap();
+        assert_eq!((passes.pass_height, passes.expressions.get("pass_height").map(String::as_str)), (Some(2.0), Some("plate / 5")));
+        let settings = |s: &Session| s.doc.welds[0].settings.clone();
+        let throat = |s: &Session| s.doc.welds[0].symbol.as_ref().and_then(|w| w.arrow_side.as_ref()).and_then(|side| side.size);
+        let kept: Vec<_> = settings(&s).expressions.into_iter().collect();
+        let expected = [("size.a", "plate * 0.3"), ("spans.length_mm", "plate"), ("spans.pitch_mm", "plate * 3")];
+        assert_eq!(kept, expected.map(|(f, e)| (f.to_owned(), e.to_owned())));
+        assert_eq!(throat(&s), Some(solidcraft_feature_weld::symbol_drawing::Size::Throat(3.0)));
+        s.execute("parameters.change", &json!({"name": "plate", "expression": "15 mm"})).unwrap();
+        let now = settings(&s);
+        assert!((now.size["a"] - 4.5).abs() < 1e-9, "{:?}", now.size);
+        let spans = now.spans.clone().unwrap();
+        assert_eq!((spans.count, spans.length_mm, spans.pitch_mm), (3, 15.0, 45.0));
+        assert_eq!(s.doc.welds[1].settings.overlap, Some(3.0));
+        assert!(matches!(throat(&s), Some(solidcraft_feature_weld::symbol_drawing::Size::Throat(a)) if (a - 4.5).abs() < 1e-9));
+        s.execute("parameters.change", &json!({"name": "plate", "expression": "0 mm"})).unwrap();
+        assert_eq!(settings(&s), now, "a size of 0 is not taken");
+        // and the weld says so, in weld.status and on its row in the Browser
+        let id = s.doc.welds[0].id;
+        let status = |s: &mut Session| s.execute("weld.status", &json!({"id": id})).unwrap()["welds"][0].clone();
+        let entry = status(&mut s);
+        assert_eq!(entry["status"], "failed", "{entry}");
+        assert!(entry["why"].as_str().is_some_and(|w| w.contains("parameters' values")), "{entry}");
+        assert!(s.weld_problem(id).is_some_and(|w| w.contains("parameters' values")), "{:?}", s.weld_problem(id));
+        let back = solidcraft_doc::format::read(&serde_json::to_string(&s.doc).unwrap()).unwrap();
+        assert_eq!(back.welds, s.doc.welds);
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!((settings(&s).size["a"] - 3.0).abs() < 1e-9, "{:?}", settings(&s).size);
+        assert_eq!((status(&mut s)["status"].clone(), s.weld_problem(id)), (json!("built"), None), "back at values it takes");
+        // the parameter renamed: the weld's expressions name it by its new name and still follow
+        s.execute("parameters.rename", &json!({"name": "plate", "new_name": "thickness"})).unwrap();
+        assert_eq!(settings(&s).expressions["size.a"], "thickness * 0.3");
+        s.execute("parameters.change", &json!({"name": "thickness", "expression": "15 mm"})).unwrap();
+        assert!((settings(&s).size["a"] - 4.5).abs() < 1e-9, "{:?}", settings(&s).size);
+        // and not deleted while a weld is sized by it
+        let deleted = s.execute("parameters.delete", &json!({"name": "thickness"}));
+        assert!(deleted.as_ref().is_err_and(|e| e.to_string().contains("weld W1 (size.a)")), "{deleted:?}");
+        let plain = crate::tests::tee_weld(&mut s, 2, json!({"size":{"a":"1.5 * 2"}}));
+        s.execute("weld.create", &plain).unwrap();
+        assert!(s.doc.welds[2].settings.expressions.is_empty());
+    }
+    /// #24180 W35: a value no symbol can be made from (a throat over its penetration depth) is not
+    /// taken: the weld says so, keeps its symbol, and follows again from a value it can take.
+    #[test]
+    fn a_weld_keeps_its_symbol_when_a_parameters_value_does_not_suit_it() {
+        let mut s = Session::default();
+        s.execute("parameters.add", &json!({"name": "plate", "expression": "10 mm"})).unwrap();
+        let weld = crate::tests::tee_weld(&mut s, 0, json!({"size": {"a": "plate * 0.3", "s": 5}}));
+        s.execute("weld.create", &weld).unwrap();
+        let (id, first) = (s.doc.welds[0].id, s.doc.welds[0].clone());
+        assert!(first.symbol.is_some());
+        s.execute("parameters.change", &json!({"name": "plate", "expression": "20 mm"})).unwrap();
+        assert_eq!(s.doc.welds[0], first, "kept as it was");
+        assert!(s.weld_not_following(id).is_some());
+        for (plate, throat) in [(10.0, 3.0), (15.0, 4.5)] {
+            s.execute("parameters.change", &json!({"name": "plate", "expression": format!("{plate} mm")})).unwrap();
+            let now = &s.doc.welds[0];
+            assert_eq!(s.weld_not_following(id), None);
+            assert!((now.settings.size["a"] - throat).abs() < 1e-9, "{:?}", now.settings.size);
+            assert!(now.symbol.is_some() && now.symbol == now.settings.symbol().ok(), "{plate}: {:?}", now.symbol);
+        }
+    }
+    /// #24180 W35: the other side's own weld follows its expressions too, by its throat in an ISO
+    /// design and by the leg made of it in an AWS one, and a parameter it names is not deleted.
+    #[test]
+    fn the_other_sides_own_weld_follows_its_parameter() {
+        for aws in [false, true] {
+            let mut s = Session::default();
+            s.execute("parameters.add", &json!({"name": "plate", "expression": "10 mm"})).unwrap();
+            if aws {
+                s.execute("weld.standard", &json!({"standard": "aws_a2_4_2020"})).unwrap();
+            }
+            let extra = json!({"size": {"a": 3}, "both_sides": true, "other_side": {"weld_type": "fillet", "size": {"a": "plate * 0.3"}}});
+            let weld = crate::tests::tee_weld(&mut s, 0, extra);
+            s.execute("weld.create", &weld).unwrap();
+            let (key, ratio) = if aws { ("z", std::f64::consts::SQRT_2) } else { ("a", 1.0) };
+            for (plate, throat) in [(10.0, 3.0), (15.0, 4.5)] {
+                s.execute("parameters.change", &json!({"name": "plate", "expression": format!("{plate} mm")})).unwrap();
+                let now = &s.doc.welds[0].settings;
+                let other = &now.other_side.as_ref().unwrap().size;
+                assert!((other[key] - throat * ratio).abs() < 1e-9, "aws {aws}: {other:?}");
+                assert!((now.size[key] - 3.0 * ratio).abs() < 1e-9, "aws {aws}: the arrow side stays: {:?}", now.size);
+                assert_eq!(s.doc.welds[0].symbol, now.symbol().ok(), "aws {aws}: the symbol follows");
+            }
+            let deleted = s.execute("parameters.delete", &json!({"name": "plate"}));
+            assert!(deleted.as_ref().is_err_and(|e| e.to_string().contains("other_side.size.")), "aws {aws}: {deleted:?}");
+        }
+    }
+    /// #24180 W35 with W42: in an AWS design a fillet's throat becomes its leg, and its expression
+    /// the leg's, for a new weld and on a switch: the weld goes on following its parameter.
+    #[test]
+    fn a_throat_expression_becomes_the_legs_under_aws() {
+        let aws = json!({"standard": "aws_a2_4_2020"});
+        for switch in [false, true] {
+            let mut s = Session::default();
+            s.execute("parameters.add", &json!({"name": "plate", "expression": "10 mm"})).unwrap();
+            if !switch {
+                s.execute("weld.standard", &aws).unwrap();
+            }
+            let weld = crate::tests::tee_weld(&mut s, 0, json!({"size": {"a": "plate * 0.3"}}));
+            s.execute("weld.create", &weld).unwrap();
+            if switch {
+                s.execute("weld.standard", &aws).unwrap();
+            }
+            let id = s.doc.welds[0].id;
+            for (plate, throat) in [(10.0, 3.0), (15.0, 4.5)] {
+                s.execute("parameters.change", &json!({"name": "plate", "expression": format!("{plate} mm")})).unwrap();
+                let now = &s.doc.welds[0].settings;
+                assert_eq!(now.expressions.keys().collect::<Vec<_>>(), ["size.z"], "switch {switch}");
+                assert!(!now.size.contains_key("a"), "switch {switch}: {:?}", now.size);
+                assert!((now.size["z"] - throat * std::f64::consts::SQRT_2).abs() < 1e-9, "switch {switch}: {:?}", now.size);
+                assert_eq!(s.doc.welds[0].symbol, now.symbol().ok(), "switch {switch}: its symbol follows");
+                assert_eq!(s.weld_not_following(id), None, "switch {switch}");
+            }
+        }
+    }
     #[test]
     fn weld_create_hostile_params_leave_document_unchanged() {
         let mut s = Session::default();
@@ -2506,12 +2640,14 @@ mod barrel_join;
 mod bent_rod_saved;
 mod bent_tube_loop_reversed_saved;
 mod blend_fit;
+mod blend_past_a_split_wall_saved;
 mod blend_surface_seam_saved;
 mod boss_on_cut_corner_saved;
 mod boundary_crown_saved;
 mod boundary_crown_thicken;
 mod chamfer_beside_a_seam_saved;
 mod chamfer_foot_v_top_saved;
+mod chamfer_hair_past_step_saved;
 mod chamfer_open_rim_saved;
 mod chamfer_round_rim_saved;
 mod chamfer_seam_slid_saved;
@@ -2525,12 +2661,14 @@ mod cone_past_apex_import_saved;
 mod convert_mesh_crossing_cavity_saved;
 mod copied_hole_wall_piece_saved;
 mod countersink_seat_saved;
+mod crowned_patch_walls;
 mod curvature_mitre_saved;
 mod curvature_radius;
 mod curved_seam_round;
 mod cut_round_press_pull_saved;
 mod delete_face_cone_saved;
 mod dogbone_corner_off_square_saved;
+mod drafted_octagon_shell_saved;
 mod drafted_off_xy_saved;
 mod drafted_round_shell_saved;
 mod ellipse_rim_chamfer_saved;

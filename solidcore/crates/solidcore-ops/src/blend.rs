@@ -10791,7 +10791,10 @@ fn carried_face_indices(
 /// face, in the frame of the face's slab ([`CarriedFace::origin`], `along`, `across`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Raised {
-    /// The edges of its feet on the face.
+    /// The face and the faces it runs on into in its own plane, by index, the face first. Empty
+    /// only in the default, where they were not read.
+    pub faces: Vec<usize>,
+    /// The edges of its feet on them.
     pub rims: Vec<usize>,
     /// Its feet's outlines there.
     pub feet: Vec<solidcore_record::Region2>,
@@ -10837,12 +10840,19 @@ pub fn raised_ordered(
             other_turns: None,
         };
         let raised = solidcore::blend::carried_face::raised(k, b, &carried, e)?;
+        let faces: Option<Vec<usize>> = raised
+            .faces
+            .iter()
+            .map(|f| mapped.faces.iter().position(|g| g == f))
+            .collect();
         Ok(raised
             .rims
             .iter()
             .map(|r| mapped.edges.iter().position(|g| g == r))
             .collect::<Option<Vec<_>>>()
-            .map(|rims| Raised {
+            .zip(faces)
+            .map(|(rims, faces)| Raised {
+                faces,
                 rims,
                 feet: raised
                     .feet

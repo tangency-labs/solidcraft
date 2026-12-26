@@ -167,6 +167,58 @@ pub enum NodeEnds {
     Paired,
 }
 
+/// Which points near a pole of a surface a dropped curve takes for the pole (not upstream,
+/// tangency-labs/solidcraft#29854). The singularity test reads a point as singular by the
+/// surface's derivatives, in a band that grows with the surface: 1.5e-4 from the pole of a sphere
+/// of radius 100. On the pole the drop gives the point the parameter of its curve's tangent, which
+/// off the pole moves it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PoleReading {
+    /// Those within reach of the pole: the drop's and the intersection's tolerance.
+    #[default]
+    ByDistance,
+    /// All that the singularity test reads as singular, as upstream. For an operation that is done
+    /// again where its result by [`PoleReading::ByDistance`] is refused.
+    ByDerivatives,
+}
+
+/// The [`PoleReading`] a thread's drops use, and how often [`PoleReading::ByDistance`] took a
+/// point off a pole that [`PoleReading::ByDerivatives`] puts on it. A clone counts into the same
+/// record ([`ContactReadings`]).
+#[derive(Clone, Debug, Default)]
+pub struct PoleReadings {
+    reading: PoleReading,
+    beside: Arc<AtomicU64>,
+}
+
+impl PoleReadings {
+    /// Readings by `reading`, with none counted yet.
+    #[must_use]
+    pub fn by(reading: PoleReading) -> Self {
+        Self {
+            reading,
+            ..Self::default()
+        }
+    }
+
+    /// How points near a pole are read.
+    #[must_use]
+    pub const fn reading(&self) -> PoleReading {
+        self.reading
+    }
+
+    /// Counts a drop that took a point near a pole as off it.
+    pub(crate) fn note_beside(&self) {
+        self.beside.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How many drops took a point near a pole as off it.
+    #[must_use]
+    pub fn beside(&self) -> u64 {
+        self.beside.load(Ordering::Relaxed)
+    }
+}
+
 /// What [`ContactReadings`] can have noted, each by a bit of its own. Two notes with one number do
 /// not compile, nor does a number that is not a single bit ([`Note::ALL`]). Notes last as long as
 /// one operation and are saved nowhere.
@@ -308,16 +360,17 @@ pub enum CornerEnds {
     Corner,
 }
 
-/// The [`ContactReading`], [`NodeEnds`], [`HookTurns`] and [`CornerEnds`] an operation's
-/// intersections use, and what was in doubt: which readings [`ContactReading::Measured`] and
-/// [`CornerEnds::Measured`] gave, whether [`NodeEnds::Straight`] drew an end that
-/// [`NodeEnds::Paired`] leaves as traced, and whether the two [`HookTurns`] differed. A clone
-/// notes into the same record, so what an operation's worker threads read is known to the caller
-/// that made it.
+/// The [`ContactReading`], [`NodeEnds`], [`PoleReadings`], [`HookTurns`] and [`CornerEnds`] an
+/// operation's intersections use, and what was in doubt: which readings
+/// [`ContactReading::Measured`] and [`CornerEnds::Measured`] gave, whether [`NodeEnds::Straight`]
+/// drew an end that [`NodeEnds::Paired`] leaves as traced, and whether the two [`HookTurns`]
+/// differed. A clone notes into the same record, so what an operation's worker threads read is
+/// known to the caller that made it.
 #[derive(Clone, Debug, Default)]
 pub struct ContactReadings {
     reading: ContactReading,
     node_ends: NodeEnds,
+    poles: PoleReadings,
     hook_turns: HookTurns,
     given: Arc<AtomicU32>,
     /// Whether an edge is split only at a vertex strictly within the tolerance of it
@@ -480,6 +533,18 @@ impl ContactReadings {
             node_ends,
             ..Self::default()
         }
+    }
+
+    /// These readings with the points near poles read, and counted, by `poles`.
+    #[must_use]
+    pub fn with_poles(self, poles: PoleReadings) -> Self {
+        Self { poles, ..self }
+    }
+
+    /// How points near poles are read.
+    #[must_use]
+    pub const fn poles(&self) -> &PoleReadings {
+        &self.poles
     }
 
     /// How ends at nodes are drawn.
