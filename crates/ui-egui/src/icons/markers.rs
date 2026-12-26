@@ -7,10 +7,15 @@ use solidcraft_theme::Tokens;
 /// its items with it, and a constraint tool the picks it is holding (#28169).
 pub(crate) fn pick_number(painter: &egui::Painter, t: &Tokens, centre: Pos2, n: &str) -> egui::Rect {
     let galley = painter.layout_no_wrap(n.to_owned(), egui::FontId::proportional(t.font_label), t.text);
-    let rect = egui::Rect::from_center_size(centre, galley.size() + vec2(8.0, 4.0));
+    let rect = egui::Rect::from_center_size(centre, pick_number_size(painter, t, n));
     painter.rect(rect, t.radius_sm.saturating_sub(1), t.overlay, Stroke::new(1.0, t.manipulator), egui::StrokeKind::Inside);
     painter.galley(rect.center() - galley.size() * 0.5, galley, t.text);
     rect
+}
+
+/// How large [`pick_number`] draws the number `n`.
+pub(crate) fn pick_number_size(painter: &egui::Painter, t: &Tokens, n: &str) -> egui::Vec2 {
+    painter.layout_no_wrap(n.to_owned(), egui::FontId::proportional(t.font_label), t.text).size() + vec2(8.0, 4.0)
 }
 
 pub(crate) fn snap(painter: &egui::Painter, c: Pos2, tip: Option<Pos2>, kind: SnapKind, col: Color32, tag: Option<&str>) {
@@ -123,11 +128,14 @@ pub(crate) fn snap_icon(label: &str) -> Option<&'static str> {
         _ => return None,
     })
 }
-/// A dimension arrow with a rim of `rim` around it, so it reads on a bright face (#17575).
-pub(crate) fn dimension_arrow_rimmed(painter: &egui::Painter, t: Pos2, back: Pos2, col: Color32, rim: Color32) {
+/// How long [`dimension_arrow`] is (screen points).
+pub(crate) const DIMENSION_ARROW_PX: f32 = 9.0;
+/// A dimension arrow `length` long with a rim of `rim` around it, so it reads on a bright face (#17575).
+pub(crate) fn dimension_arrow_rimmed(painter: &egui::Painter, t: Pos2, back: Pos2, length: f32, col: Color32, rim: Color32) {
     let d = (t - back).normalized();
     let n = vec2(-d.y, d.x);
-    let tri = [t, t - d * 9.0 + n * 3.0, t - d * 9.0 - n * 3.0];
+    let half = length / 3.0;
+    let tri = [t, t - d * length + n * half, t - d * length - n * half];
     painter.add(egui::Shape::convex_polygon(tri.to_vec(), rim, Stroke::NONE));
     // The rim is the triangle grown by 1.25 px with ROUND corners (#17575): a stroked polygon would
     // join the three corners sharply.
@@ -135,7 +143,7 @@ pub(crate) fn dimension_arrow_rimmed(painter: &egui::Painter, t: Pos2, back: Pos
         painter.add(egui::Shape::line_segment([tri[i], tri[(i + 1) % 3]], Stroke::new(2.5, rim)));
         painter.circle_filled(tri[i], 1.25, rim);
     }
-    dimension_arrow(painter, t, back, col);
+    painter.add(egui::Shape::convex_polygon(tri.to_vec(), col, Stroke::NONE));
 }
 /// A rim of width `width` under the polyline `pts`, with round ends and joins (#17575).
 pub(crate) fn rounded_rim_line(painter: &egui::Painter, pts: &[Pos2], width: f32, rim: Color32) {

@@ -1,0 +1,26 @@
+{
+  "en": {
+    "measure.arrows": "Arrowheads at the ends"
+  },
+  "ar": {
+    "measure.arrows": "رؤوس أسهم عند الطرفين"
+  },
+  "de": {
+    "measure.arrows": "Pfeilspitzen an den Enden"
+  },
+  "he": {
+    "measure.arrows": "ראשי חץ בקצוות"
+  },
+  "ja": {
+    "measure.arrows": "両端を矢印で表示"
+  },
+  "ko": {
+    "measure.arrows": "양 끝을 화살표로 표시"
+  },
+  "vi": {
+    "measure.arrows": "Đầu mũi tên ở hai đầu"
+  },
+  "zh": {
+    "measure.arrows": "两端显示箭头"
+  }
+}
