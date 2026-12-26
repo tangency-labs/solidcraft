@@ -1719,25 +1719,11 @@ impl Sketch {
         })
     }
 
-    /// The ids of link `id`'s curves that something else in the sketch holds: an offset of one, a
-    /// constraint on it or on one of its points, or another curve that ends on it.
-    pub fn link_curves_in_use(&self, id: &str) -> BTreeSet<String> {
-        let mut named: BTreeSet<&str> = self.offsets.iter().flat_map(|o| &o.sources).map(|(source, _)| source.as_str()).collect();
-        named.extend(self.freeform_offsets.iter().map(|o| o.source.as_str()));
-        named.extend(self.freeform_chain_offsets.iter().flat_map(|o| &o.sources).map(|(source, _)| source.as_str()));
-        let (mut points, mut curves): (BTreeSet<usize>, BTreeSet<usize>) = Default::default();
-        for constraint in &self.constraints {
-            let (ps, cs) = constraint.kind.indices();
-            points.extend(ps);
-            curves.extend(cs);
-        }
-        points.extend(self.curves.iter().filter(|c| c.link.as_deref() != Some(id)).flat_map(|c| c.kind.point_ids()));
-        self.link_curves(id)
-            .into_iter()
-            .filter_map(|i| self.curves.get(i).map(|c| (i, c)))
-            .filter(|(i, c)| curves.contains(i) || named.contains(c.id.as_str()) || c.kind.point_ids().iter().any(|p| points.contains(p)))
-            .map(|(_, c)| c.id.clone())
-            .collect()
+    /// The ids of the curves the sketch's offsets are made from.
+    pub fn offset_sources(&self) -> BTreeSet<String> {
+        let analytic = self.offsets.iter().flat_map(|o| &o.sources).map(|(source, _)| source);
+        let chains = self.freeform_chain_offsets.iter().flat_map(|o| &o.sources).map(|(source, _)| source);
+        analytic.chain(chains).chain(self.freeform_offsets.iter().map(|o| &o.source)).cloned().collect()
     }
 
     /// The ids of the curves of link `id` that read differently in `fresh`, the same sketch read

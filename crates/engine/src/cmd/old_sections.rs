@@ -1,8 +1,8 @@
 //! Which sections of a design saved by 0.69.0 to 0.73.0 were made before sections were exact.
 //!
 //! Such a design doesn't say ([`SectionReading::Unsettled`]), but what is built on the section does,
-//! with the body as it was saved: an old link's circle, of a cylinder cut at a slant, is named by an
-//! offset or a profile, and the exact section doesn't have it. An edit of the body or of those steps
+//! with the body as it was saved: an offset or a picked profile needs the circle of an old link, of a
+//! cylinder cut at a slant, and the exact section doesn't have it. An edit of the body or of those steps
 //! can hide that, so the answer is stored in the design before its first edit (#40999).
 
 use solidcraft_sketch::SectionReading;
@@ -33,6 +33,11 @@ pub(crate) fn settle(s: &mut Session) {
             continue;
         }
         let mut read = saved.clone();
+        // A frozen link isn't read, but it is once it follows its source again, and by then an edit
+        // may have hidden the answer.
+        for link in read.links.iter_mut().filter(|link| link.section == SectionReading::Unsettled) {
+            link.frozen = false;
+        }
         sketch_project::refresh(s, &doc, feature.id, &mut read);
         for link in saved.links.iter().filter(|link| link.section == SectionReading::Unsettled) {
             if let Some(now) = read.link(&link.id).filter(|now| now.section != SectionReading::Unsettled) {

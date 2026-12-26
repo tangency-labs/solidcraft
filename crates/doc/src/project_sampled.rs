@@ -52,22 +52,23 @@ pub(crate) fn mark(doc: &mut crate::Document, version: u32) {
 }
 
 /// How `link` of `sk` is read, and its sampled section when that is how. `exact` is its exact
-/// reading; `by_name` says that its face was found by name, and `later` whether a later step names
-/// one of some curves.
+/// reading; `by_name` says that its face was found by name, and `sketch_id` is `sk`'s feature.
 ///
 /// An unsettled link is read exactly, as the release that saved it did, whatever its curves look
 /// like: a circle made since 0.69.0 whose cylinder was tilted after that is still a circle in the
-/// file. It is an old one only where an offset, a constraint or a curve of the sketch, or a later
-/// step, holds one of its curves that the exact section no longer has and the sampled one does. What
-/// was built on that curve has failed since 0.69.0.
+/// file. It is an old one only where the exact reading leaves something unbuilt that the sampled one
+/// builds: an offset of the sketch, or a profile a step picked, needs one of its curves that the exact
+/// section no longer has and the sampled one does. Nothing else tells: a design keeps its shape
+/// without a constraint on the curve, a projection of it, or a face or edge named after it.
 pub(super) fn read(
+    doc: &crate::Document,
+    sketch_id: Option<u64>,
     st: &ModelState,
     plane: &Plane,
     sk: &Sketch,
     link: &Link,
     exact: &Resolved,
     by_name: bool,
-    later: &dyn Fn(&[String]) -> bool,
 ) -> (SectionReading, Option<Resolved>) {
     let sampled = || sampled_section(st, plane, exact, by_name);
     match link.section {
@@ -77,10 +78,10 @@ pub(super) fn read(
             if tally(&exact.geom) == tally(&held_curves(sk, link)) {
                 return (SectionReading::Exact, None);
             }
-            let inside = sk.link_curves_in_use(&link.id);
+            let mut needed = sk.offset_sources();
+            needed.extend(sketch_id.map(|id| picked_curves(doc, id)).unwrap_or_default());
             let kept = kept_curves(sk, link, exact);
-            let gone: Vec<String> = curve_ids(sk, link).into_iter().filter(|id| !kept.contains(id)).collect();
-            let gone: Vec<String> = gone.into_iter().filter(|id| inside.contains(id) || later(std::slice::from_ref(id))).collect();
+            let gone: Vec<String> = curve_ids(sk, link).into_iter().filter(|id| needed.contains(id) && !kept.contains(id)).collect();
             if gone.is_empty() {
                 return (SectionReading::Exact, None);
             }
@@ -90,6 +91,23 @@ pub(super) fn read(
             }
         }
     }
+}
+
+/// The curves of sketch `id` that a profile some step picked must have to be found again.
+fn picked_curves(doc: &crate::Document, id: u64) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    let picks = doc.features.iter().flat_map(|f| f.kind.profile_sels());
+    for (_, pick) in picks.filter(|(sketch, _)| *sketch == id) {
+        match pick {
+            // A hole of a picked profile is only a hint, so it isn't needed.
+            crate::ProfileSel::Curves { loops, .. } => out.extend(loops.iter().flatten().cloned()),
+            crate::ProfileSel::WholeBoundaries { profiles } => {
+                out.extend(profiles.iter().flat_map(|p| p.outer.iter().chain(p.holes.iter().flatten())).cloned())
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 fn curve_ids(sk: &Sketch, link: &Link) -> Vec<String> {

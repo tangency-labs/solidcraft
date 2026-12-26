@@ -216,3 +216,36 @@ fn a_section_0_73_0_read_exactly_stays_exact() {
         plate_is(&mut s, 3.0 * area, 1.5e-3, fixture);
     }
 }
+
+/// An upright rod's circle that a second circle is equal to, or that another sketch projects, the
+/// rod tilted by 5 degrees after that in 0.73.0. The plate of that circle, 20 in radius and 10 thick,
+/// stayed whole there, so neither a constraint nor a projection says that the section is
+/// an old one: nothing comes out differently, and the plate takes an edit.
+#[test]
+fn a_plate_beside_a_section_tilted_in_0_73_0_stays_whole() {
+    for fixture in ["section-equal-circle-tilted-0.73.0.sc", "section-projected-tilted-0.73.0.sc"] {
+        let mut s = opened(fixture);
+        plate_is(&mut s, 4000.0 * std::f64::consts::PI, 1e-6, fixture);
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("differently"), "{fixture}: {said}");
+        run(&mut s, "timeline.compute_all", json!({}));
+        plate_is(&mut s, 4000.0 * std::f64::consts::PI, 1e-6, fixture);
+        let plate = s.doc.features.iter().rfind(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Extrude { .. })).expect("the plate").id;
+        run(&mut s, "timeline.edit", json!({"feature": plate, "set": {"extent": {"distance": "20"}}}));
+        assert_eq!(reading(&s), solidcraft_sketch::SectionReading::Exact, "{fixture}");
+        plate_is(&mut s, 8000.0 * std::f64::consts::PI, 1e-6, fixture);
+    }
+}
+
+/// An upright rod's circle frozen in 0.73.0, the rod tilted here and the circle set to follow it
+/// again: it is the exact ellipse, `400π / cos 5°`, not the circle of a section of 0.68.0.
+#[test]
+fn a_section_frozen_in_0_73_0_follows_exactly_once_resumed() {
+    let (sin, cos) = (5f64.to_radians().det_sin(), 5f64.to_radians().det_cos());
+    let mut s = opened("section-frozen-0.73.0.sc");
+    run(&mut s, "timeline.edit", json!({"feature": 1, "set": {"axis": [sin, 0.0, cos]}}));
+    assert_eq!(reading(&s), solidcraft_sketch::SectionReading::Exact);
+    plate_is(&mut s, 4000.0 * std::f64::consts::PI, 1e-6, "still frozen");
+    run(&mut s, "sketch.resume_link", json!({"sketch": "Sec", "entities": ["c1"]}));
+    plate_is(&mut s, 4000.0 * std::f64::consts::PI / cos, 1e-2, "resumed");
+}
