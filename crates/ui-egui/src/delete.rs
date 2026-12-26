@@ -16,6 +16,9 @@ const MAX_LISTED: usize = 20;
 /// A delete waiting for confirmation: its parameters and the dry run's report.
 #[derive(Clone, Debug)]
 pub struct Pending {
+    /// The design asked about ([`solidcraft_engine::Session::uid`]). Its ids name other things in
+    /// another one, so the card waits, hidden, until this design is shown again.
+    pub session: u64,
     pub params: Value,
     pub report: Value,
     /// What the dry run computed ahead, for the delete to find (#9917).
@@ -205,7 +208,7 @@ pub(crate) fn checked(app: &mut SolveApp, params: Value, report: Result<Value, S
     let fails = report["would_fail"].as_array().is_some_and(|a| !a.is_empty());
     let shared = shared_occurrences(app, &params);
     if extra || fails || shared {
-        app.menu.confirm = Some(Pending { params, report, kept });
+        app.menu.confirm = Some(Pending { session: app.session.uid, params, report, kept });
     } else {
         run(app, &params, kept);
     }
@@ -222,9 +225,15 @@ fn run(app: &mut SolveApp, params: &Value, kept: Option<Arc<KeptResults>>) {
             // What was skipped, and what a Delete Face took beyond the faces picked.
             let skipped = r["skipped"].as_array().and_then(|a| a.first()).and_then(Value::as_str).map(|s| format!("deleted; {s}"));
             let grown = r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string);
-            let lines: Vec<String> = skipped.into_iter().chain(grown).collect();
+            let mut lines: Vec<String> = skipped.into_iter().chain(grown).collect();
             if !lines.is_empty() {
+                // Beside a released sketch pattern, which offers Undo (#39672).
+                let released = r["released_patterns"].as_array().is_some_and(|patterns| !patterns.is_empty());
+                if released {
+                    lines.insert(0, tr!("sketch.delete_pattern_released").into());
+                }
                 app.set_status(lines.join(" "), false);
+                app.status_undo = released;
             }
         }
         Err(e) => app.set_status(e.replace("selection.delete: ", ""), true),
@@ -240,7 +249,7 @@ pub(crate) fn grown_note(app: &SolveApp, reply: &Value) -> Option<String> {
 
 /// Answer the confirmation (also `ui.confirm`): delete, or keep everything.
 pub fn confirm(app: &mut SolveApp, accept: bool) -> bool {
-    let Some(p) = app.menu.confirm.take() else { return false };
+    let Some(p) = app.menu.confirm.take_if(|p| p.session == app.session.uid) else { return false };
     if accept {
         run(app, &p.params, p.kept);
     }
@@ -249,7 +258,7 @@ pub fn confirm(app: &mut SolveApp, accept: bool) -> bool {
 
 /// The confirmation card.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
-    let Some(p) = app.menu.confirm.clone() else { return };
+    let Some(p) = app.menu.confirm.clone().filter(|p| p.session == app.session.uid) else { return };
     let list = |k: &str| -> Vec<String> {
         p.report[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
     };

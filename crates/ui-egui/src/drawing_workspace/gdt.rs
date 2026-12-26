@@ -183,10 +183,10 @@ impl Draft {
 
     /// The frame the fields make, in `standard`: or why they make none yet.
     pub(crate) fn frame(&self, standard: Standard) -> Result<gdt::Frame, String> {
-        let value: f64 = self.tolerance.trim().parse().map_err(|_| tr!("ui.drawing_gdt.tolerance_number").to_owned())?;
+        let value: f64 = crate::ui_kit::parse_number(&self.tolerance).ok_or_else(|| tr!("ui.drawing_gdt.tolerance_number").to_owned())?;
         let projected = match self.projected.trim() {
             "" => None,
-            text => Some(text.parse::<f64>().map_err(|_| tr!("ui.drawing_gdt.projected_number").to_owned())?),
+            text => Some(crate::ui_kit::parse_number(text).ok_or_else(|| tr!("ui.drawing_gdt.projected_number").to_owned())?),
         };
         let datums = self
             .datums
@@ -1088,6 +1088,8 @@ mod tests {
         assert_eq!(draft.frame(standard).unwrap().text().unwrap(), "⏥ | 0.1");
         draft.tolerance = "x".into();
         assert!(draft.frame(standard).is_err());
+        draft.tolerance = "0,2".into();
+        assert_eq!(draft.frame(standard).unwrap().text().unwrap(), "⏥ | 0.2", "a decimal comma");
         draft.tolerance = "0.05".into();
         draft.characteristic = Characteristic::Position;
         assert!(draft.frame(standard).is_err(), "position on a surface");
