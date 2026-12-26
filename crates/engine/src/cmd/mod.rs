@@ -386,6 +386,7 @@ pub mod motion_warm;
 mod named_selection;
 mod net_edits;
 mod notes;
+pub(crate) mod old_sections;
 #[cfg(test)]
 mod open_kept_tests;
 pub(crate) mod open_saved_model;

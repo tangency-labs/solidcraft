@@ -898,6 +898,7 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
         // The new source is a link of its own, not the attachment face's border.
         l.auto_face = new.auto_face;
         l.scan_fit = new.scan_fit;
+        l.section = new.section;
         l.lost = false;
         l.frozen = false;
         // Deleted members were edges of the old source.
