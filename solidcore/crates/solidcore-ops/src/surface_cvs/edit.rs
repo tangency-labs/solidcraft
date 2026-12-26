@@ -64,11 +64,11 @@ use solidcore::nurbs::srf_rebuild::{
 };
 use solidcore::topology::edgeuse::p3::trim_deviation_bound;
 use solidcore::SolidError;
-use solidcore_record::brep::{Brep, Curve2, Loop, MAX_SPLINE_DEGREE};
+use solidcore_record::brep::{Brep, Loop, MAX_SPLINE_DEGREE};
 
 use super::{
-    certified_refit_bound, face_spline, sided_loop, solid_verdict, splice_judged, Edit, NetRefusal,
-    REBUILD_MAX_SAMPLES,
+    certified_refit_bound, face_spline, rises, sided_loop, solid_verdict, splice_judged, Edit,
+    NetRefusal, REBUILD_MAX_SAMPLES,
 };
 use crate::body::Body;
 use crate::continuity::{closed_seam_report, ContinuityTolerances, SeamReport};
@@ -763,26 +763,6 @@ fn meets(body: &Brep, edge: usize, face: usize) -> Result<Meets, EditRefusal> {
         [a, b] if a == b => Ok(Meets::Seam),
         &[a, b] => Ok(Meets::Other(if a == face { b } else { a })),
         _ => Err(EditRefusal::Argument("an edge of more than two faces")),
-    }
-}
-
-/// Whether `pcurve`, on the side `side` of its face's box, runs up that side (towards the
-/// larger parameter); `None` for a pcurve that is no spline or runs nowhere along it.
-fn rises(pcurve: &Curve2, side: Boundary) -> Option<bool> {
-    let Curve2::Spline { points, .. } = pcurve else {
-        return None;
-    };
-    let k = match side {
-        Boundary::Left | Boundary::Right => 1,
-        Boundary::Bottom | Boundary::Top => 0,
-    };
-    let (a, b) = (points.first()?.get(k)?, points.last()?.get(k)?);
-    if a < b {
-        Some(true)
-    } else if a > b {
-        Some(false)
-    } else {
-        None
     }
 }
 

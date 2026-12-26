@@ -328,6 +328,101 @@ fn a_box_corner_raised_takes_its_vertical_edge_along() {
     assert!((v - (24.0 + 1.5)).abs() < 1e-6, "{v}");
 }
 
+/// Every corner of a prism's flat end moved on its own, and all of them together, for a triangle
+/// and a quadrilateral drawn from each of their corners: up as a control-point move, down as an
+/// Edit Face field. A triangle's net has two of its points at the corner its loop starts at, one
+/// side of its box collapsed there; the prism's upright edge at that corner was left behind, and
+/// the body refused as no closed solid.
+///
+/// The end stays the bilinear patch of its corners, so a corner's rise adds the rise times the
+/// integral of its weight over the end. For a triangle that is a third of the area. For a
+/// quadrilateral the patch's Jacobian is the bilinear blend of its corners' cross products `J`,
+/// and the integral is `(4 J + 2 J_next + 2 J_previous + J_opposite) / 36`.
+#[test]
+fn every_corner_of_a_flat_triangle_or_quadrilateral_takes_its_upright_edge_along() {
+    use solidcore::nurbs::offset_field::Locks;
+    use solidcore_ops::surface_cvs::{field_face, field_of_moves};
+    let height = 4.0;
+    let triangle = vec![[0.0, 0.0], [6.0, 0.0], [1.0, 5.0]];
+    let quadrilateral = vec![[0.0, 0.0], [6.0, 0.0], [7.0, 5.0], [1.0, 4.0]];
+    for outline in [triangle, quadrilateral] {
+        let count = outline.len();
+        for first in 0..count {
+            let corners: Vec<[f64; 2]> = (0..count).map(|k| outline[(first + k) % count]).collect();
+            let cross = |i: usize| {
+                let (o, a, b) = (
+                    corners[i % count],
+                    corners[(i + 1) % count],
+                    corners[(i + count - 1) % count],
+                );
+                (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+            };
+            let share = |i: usize| {
+                if count == 3 {
+                    cross(i) / 6.0
+                } else {
+                    (4.0 * cross(i) + 2.0 * cross(i + 1) + 2.0 * cross(i + 3) + cross(i + 2)) / 36.0
+                }
+            };
+            let area: f64 = (0..count).map(share).sum();
+            let sides: Vec<Curve3> = (0..count)
+                .map(|i| {
+                    let (a, b) = (corners[i], corners[(i + 1) % count]);
+                    Curve3::Line {
+                        start: [a[0], a[1], 0.0],
+                        end: [b[0], b[1], 0.0],
+                    }
+                })
+                .collect();
+            let up = [0.0, 0.0, 1.0];
+            let prism = extrude(&sides, up, height, 0.0, DraftCorner::Curvature, true).unwrap();
+            let before = record(&prism);
+            // each corner alone, then all of them
+            let mut picks: Vec<Vec<usize>> = (0..count).map(|i| vec![i]).collect();
+            picks.push((0..count).collect());
+            for z in [0.0, height] {
+                let face = face_at_height(&before, z);
+                let net = face_net(&before, face).unwrap();
+                for pick in &picks {
+                    let points: Vec<((usize, usize), [f64; 3])> = net
+                        .points
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, p)| {
+                            pick.iter()
+                                .any(|&i| near(**p, [corners[i][0], corners[i][1], z], 1e-9))
+                        })
+                        .map(|(n, p)| ((n / net.cols, n % net.cols), *p))
+                        .collect();
+                    for by in [0.5, -0.5] {
+                        let what = format!("{corners:?} at {z}: {pick:?} by {by}");
+                        let after = if by > 0.0 {
+                            let to: Vec<_> = points
+                                .iter()
+                                .map(|&(at, [x, y, z])| (at, [x, y, z + by]))
+                                .collect();
+                            move_face_cvs(&before, face, &to)
+                        } else {
+                            let moves: Vec<_> =
+                                points.iter().map(|&(at, _)| (at, [0.0, 0.0, by])).collect();
+                            let field =
+                                field_of_moves(&before, face, &moves, Locks::default()).unwrap();
+                            field_face(&before, face, &field)
+                        }
+                        .unwrap_or_else(|e| panic!("{what}: {e}"));
+                        lines_reach_their_vertices(&after);
+                        let body = holds_its_record(&before, &after, face);
+                        let rise: f64 = pick.iter().map(|&i| by * share(i)).sum();
+                        let want = area * height + if z > 0.0 { rise } else { -rise };
+                        let v = body.volume(1e-9).unwrap();
+                        assert!((v - want).abs() <= 1e-6 * want, "{what}: {v} {want}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A 2 x 3 x 1 box's top corner CV moved down to z = -3, through the bottom: the top's bilinear
 /// patch crosses the bottom face there, so the body would no longer bound a solid (it measured no
 /// volume and failed the kernel's pointer test before moves were gated). The move is refused

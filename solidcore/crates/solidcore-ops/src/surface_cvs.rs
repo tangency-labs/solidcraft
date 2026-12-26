@@ -6,6 +6,7 @@
 //! and so is which control points are one point and move together (a closed surface's seam, a
 //! pole). Ops checks the record and converts.
 
+use cad_geom::loop_flatten::within;
 use solidcore::eval::pcurve::near_side;
 use solidcore::kernel::Kernel;
 use solidcore::nurbs::b_spline_surface::BSplineSurface;
@@ -716,6 +717,45 @@ fn sheet_sided_loop<'a>(
         .collect())
 }
 
+/// Whether `pcurve`, on the side `side` of its face's box, runs up that side (towards the
+/// larger parameter); `None` for a pcurve that is no spline or runs nowhere along it.
+fn rises(pcurve: &Curve2, side: Boundary) -> Option<bool> {
+    let Curve2::Spline { points, .. } = pcurve else {
+        return None;
+    };
+    let k = match side {
+        Boundary::Left | Boundary::Right => 1,
+        Boundary::Bottom | Boundary::Top => 0,
+    };
+    let (a, b) = (points.first()?.get(k)?, points.last()?.get(k)?);
+    if a < b {
+        Some(true)
+    } else if a > b {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Whether each use of `face`'s loop, in the order [`sheet_sided_loop`] lists them, ends at the
+/// larger parameter of the side it runs along, as the loop runs; `None` where its pcurve does not
+/// say ([`rises`]). Read off the loop the side is read off: the face's own, or its sheet's.
+///
+/// # Errors
+/// As [`sided_loop`].
+fn uses_end_high(face: &Face, sheet: &Face, in_order: bool) -> Result<Vec<Option<bool>>> {
+    let read = if in_order || planar(face) {
+        sheet
+    } else {
+        face
+    };
+    Ok(sided_loop(read)?
+        .into_iter()
+        // a pcurve runs as its edge does, whichever way the loop runs along it
+        .map(|(u, side)| rises(&u.pcurve, side).map(|up| up == u.forward))
+        .collect())
+}
+
 /// Whether control point `(i, j)` of a `rows` by `cols` net lies on the box side `side`'s
 /// boundary row (the row its side's edge is the curve of).
 fn on_side(side: Boundary, (i, j): (usize, usize), rows: usize, cols: usize) -> bool {
@@ -1130,9 +1170,48 @@ impl Edit {
         }
     }
 
-    /// Whether the corner of the face's box where sides `a` and `b` meet moved (its net's corner
-    /// point did); `false` for two sides that do not meet.
-    fn corner_moved(&self, a: Boundary, b: Boundary) -> bool {
+    /// This edit without the corners on a side of the face's net (`net`, as it was) that is one
+    /// point and that `moves` leaves within `tol` of where it was. A moved side names every point
+    /// of its row ([`field_face`]), so the far end of a flat triangle's side is among them when
+    /// only its near end moved; the edges on the still corner have nothing to follow.
+    fn without_still_points(
+        mut self,
+        net: &Net,
+        moves: &BTreeMap<(usize, usize), [f64; 3]>,
+        tol: f64,
+    ) -> Self {
+        let stayed = |p: &(usize, usize)| {
+            let at = p.0.checked_mul(net.cols).and_then(|r| r.checked_add(p.1));
+            let was = at.and_then(|n| net.points.get(n));
+            match (was, moves.get(p)) {
+                (Some(was), Some(to)) => within((*was).into(), (*to).into(), tol),
+                (_, to) => to.is_none(),
+            }
+        };
+        for side in [
+            Boundary::Left,
+            Boundary::Right,
+            Boundary::Bottom,
+            Boundary::Top,
+        ] {
+            let row: Vec<(usize, usize)> = (0..net.rows)
+                .flat_map(|i| (0..net.cols).map(move |j| (i, j)))
+                .filter(|&p| on_side(side, p, net.rows, net.cols))
+                .collect();
+            let one_point = net.ties.iter().any(|g| row.iter().all(|p| g.contains(p)));
+            if one_point && row.iter().all(stayed) {
+                self.corners.retain(|c| !row.contains(c));
+            }
+        }
+        self
+    }
+
+    /// Whether the vertex between a use on side `a` of the face's box and the loop's next, on
+    /// another side `b`, moved: its net's corner point where the two sides meet did. Two opposite
+    /// sides meet across a side collapsed to a point, which has no edge (the third side of a flat
+    /// triangle's net): the corner is then the one `a`'s use ends at, `a_ends_high` saying
+    /// whether that is the larger parameter ([`uses_end_high`]).
+    fn corner_moved(&self, a: Boundary, b: Boundary, a_ends_high: Option<bool>) -> bool {
         let (rows, cols) = self.dims;
         let (last_i, last_j) = (rows.saturating_sub(1), cols.saturating_sub(1));
         let i = |s: Boundary| match s {
@@ -1145,7 +1224,10 @@ impl Edit {
             Boundary::Top => Some(last_j),
             Boundary::Left | Boundary::Right => None,
         };
-        let corner = i(a).or_else(|| i(b)).zip(j(a).or_else(|| j(b)));
+        let end = |last: usize| a_ends_high.map(|high| if high { last } else { 0 });
+        let row = i(a).or_else(|| i(b)).or_else(|| end(last_i));
+        let column = j(a).or_else(|| j(b)).or_else(|| end(last_j));
+        let corner = row.zip(column);
         corner.is_some_and(|c| self.corners.contains(&c))
     }
 }
@@ -1198,20 +1280,29 @@ fn follow_and_splice(
         move_cvs(&moved, &more)?
     };
     let points: Vec<(usize, usize)> = mine.keys().copied().collect();
-    edits.push(Edit::moving(face, moved, &points, (after.rows, after.cols)));
+    edits.push(
+        Edit::moving(face, moved, &points, (after.rows, after.cols)).without_still_points(
+            &control_net(sheet)?,
+            &mine,
+            body.tolerance,
+        ),
+    );
     for (g, points) in moves {
-        let Some(dims) = faces.get(&g).map(NetFace::dims) else {
+        let Some(neighbour) = faces.get(&g) else {
             continue;
         };
+        let before = net_of(&neighbour.surface, body.tolerance)?;
         let list: Vec<((usize, usize), [f64; 3])> =
             points.iter().map(|(&p, &to)| (p, to)).collect();
-        let points: Vec<(usize, usize)> = points.into_keys().collect();
-        edits.push(Edit::moving(
-            g,
-            move_cvs(&face_sheet(body, g)?, &list)?,
-            &points,
-            dims,
-        ));
+        let named: Vec<(usize, usize)> = points.keys().copied().collect();
+        let moved = move_cvs(&face_sheet(body, g)?, &list)?;
+        edits.push(
+            Edit::moving(g, moved, &named, neighbour.dims()).without_still_points(
+                &before,
+                &points,
+                body.tolerance,
+            ),
+        );
     }
     splice(body, &edits, false)
 }
@@ -1373,9 +1464,9 @@ fn splice_judged(
     }
     let edited: Vec<usize> = edits.iter().map(|e| e.face).collect();
     let mut moved_set: Vec<usize> = moved_edges.iter().map(|&(e, _, _)| e).collect();
-    // the vertices that moved: each where two sides of an edited face's box meet at a corner
-    // point of its net that moved (decided from the net, not from the vertices' coordinates,
-    // which the moved sheets give again to rounding)
+    // the vertices that moved: each where two sides of an edited face's box meet, at a corner or
+    // across a side collapsed to a point, at a corner point of its net that moved (decided from
+    // the net, not from the vertices' coordinates, which the moved sheets give again to rounding)
     let mut shifted: Vec<u32> = Vec::new();
     for edit in edits {
         let [new_face] = edit.moved.faces.as_slice() else {
@@ -1383,8 +1474,10 @@ fn splice_judged(
         };
         let old_face = body.faces.get(edit.face).ok_or(Error::Argument)?;
         let old_loop = sheet_sided_loop(old_face, new_face, edit.in_order)?;
-        for ((u, a), (_, b)) in old_loop.iter().zip(old_loop.iter().cycle().skip(1)) {
-            if a == b || !edit.corner_moved(*a, *b) {
+        let ends_high = uses_end_high(old_face, new_face, edit.in_order)?;
+        let next = old_loop.iter().cycle().skip(1);
+        for (((u, a), (_, b)), high) in old_loop.iter().zip(next).zip(ends_high) {
+            if a == b || !edit.corner_moved(*a, *b, high) {
                 continue;
             }
             let e = usize::try_from(u.edge)
