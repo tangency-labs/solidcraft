@@ -7457,7 +7457,7 @@ fn measuring_mesh_edges(app: &SolveApp) -> bool {
 fn dialog_accepts_3d_curve_points(app: &SolveApp) -> bool {
     app.dialog.as_ref().is_none_or(|d| {
         matches!(d.kind, crate::dialogs::Kind::OffsetPlane { .. } | crate::dialogs::Kind::Construct { .. })
-            || d.active_input().is_some_and(|input| input.accept == crate::dialogs_move::PLACEMENT_POINTS)
+            || d.active_input().is_some_and(|input| crate::dialogs_move::placement_input(input.accept))
     })
 }
 
@@ -8076,7 +8076,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // while idle or projecting, and while 3D drawing snaps to points on other visible sketches).
     let accept = app.dialog.as_ref().and_then(|d| d.active_input()).map_or(0, |i| i.accept);
     let wants_points = accept & crate::selection::POINTS != 0;
-    let move_points = accept == crate::dialogs_move::PLACEMENT_POINTS;
+    let move_points = crate::dialogs_move::placement_input(accept);
     let wire_nodes = picking_3d_curve_points(app);
     // An input that takes only points of other sketches (Project, #13246) is offered those and
     // not the active sketch's own, which it can't take.
@@ -17349,7 +17349,7 @@ pub(crate) fn standalone_points(app: &SolveApp) -> Vec<Vec3> {
 pub(crate) fn standalone_sketch_points(app: &SolveApp) -> Vec<(u64, Vec3)> {
     let st = crate::open_meshing::shown_world(app);
     let own: std::collections::HashSet<u64> = visible_sketches(app).into_iter().collect();
-    let move_points = app.dialog.as_ref().is_some_and(|d| d.inputs.iter().any(|input| input.accept == crate::dialogs_move::PLACEMENT_POINTS));
+    let move_points = app.dialog.as_ref().is_some_and(|d| d.inputs.iter().any(|input| crate::dialogs_move::placement_input(input.accept)));
     let mut out = Vec::new();
     for ss in &st.sketches {
         let sid = ss.feature;

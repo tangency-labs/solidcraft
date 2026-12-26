@@ -5267,3 +5267,87 @@ fn clearing_a_following_turns_pivot_follows_the_centre() {
     let b = st.bodies.iter().find(|b| b.name != "Body1").expect("the copy").mesh().bounds();
     assert!((b.min.x - 180.0).abs() < 1e-6 && (b.max.x - 220.0).abs() < 1e-6, "{b:?}");
 }
+
+#[test]
+fn point_to_point_projects_a_point_but_intersects_a_face_and_holds_the_last_preview() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length":20,"width":30,"height":5})).unwrap();
+    h.app.run("construct.axis.two_points", json!({"a":{"point":[0,0,0]},"b":{"point":[2,1,0]},"name":"Travel"})).unwrap();
+    h.app.start("solid.move");
+    let mut d = h.app.dialog.take().unwrap();
+    switch_type(&h.app, &mut d, POINT_TO_POINT);
+    d.inputs[0].items = vec![body("Body1")];
+    d.inputs[1].items = vec![Sel::Vertex { body: String::new(), point: Vec3::ZERO }];
+    set_travel(&mut d, PICK_DIRECTION);
+    d.pick(&h.app.session, Sel::Axis { name: "Travel".into(), feature: None });
+    assert_eq!(d.active, 3);
+    d.inputs[3].items = vec![Sel::Vertex { body: String::new(), point: Vec3::new(20.0, 0.0, 5.0) }];
+    let (target, distance) = travel_results(&h.app, &d).unwrap()[0];
+    near(target, Vec3::new(16.0, 8.0, 0.0));
+    assert!((distance - 17.888544).abs() < 1e-6);
+    assert_shown_where_ok_puts_it(&mut h.app, &d);
+
+    d.inputs[3].items = vec![crate::dialogs::face_sel(&h.app.session, Vec3::new(20.0, 3.0, 2.0)).unwrap()];
+    let (target, distance) = travel_results(&h.app, &d).unwrap()[0];
+    near(target, Vec3::new(20.0, 10.0, 0.0));
+    assert!((distance - 22.360680).abs() < 1e-6);
+    let valid = crate::dialogs::preview_commands(&h.app, &d).unwrap();
+    let count = h.app.session.doc.features.len();
+    h.app.dialog = Some(d);
+    h.frames(3);
+    assert!(crate::scenario::rect_of("dialog:travel_result").is_some());
+    let top = crate::dialogs::face_sel(&h.app.session, Vec3::new(4.0, 4.0, 5.0)).unwrap();
+    h.app.dialog.as_mut().unwrap().inputs[3].items = vec![top];
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(travel_results(&h.app, d).unwrap_err(), "move.along_parallel");
+    assert_eq!(crate::dialogs::preview_commands(&h.app, d).unwrap(), valid);
+    assert!(crate::dialogs::apply_commands(&h.app, d).is_err());
+    assert_eq!(crate::scenario::count_of("dialog:ok:enabled"), Some(0.0));
+    crate::dialogs::confirm(&mut h.app);
+    h.settle();
+    assert!(h.app.dialog.is_some());
+    assert_eq!(h.app.session.doc.features.len(), count);
+}
+
+#[test]
+fn point_to_point_keeps_signed_travel_and_multiple_destinations() {
+    let mut h = translated_box();
+    let mut d = h.app.dialog.take().unwrap();
+    switch_type(&h.app, &mut d, POINT_TO_POINT);
+    let at = |x, y| Sel::Vertex { body: String::new(), point: Vec3::new(x, y, 0.0) };
+    d.inputs[1].items = vec![at(10.0, 0.0)];
+    d.inputs[2].items = vec![at(3.0, 4.0), at(12.0, 5.0)];
+    let free = commands(&h.app, &d).unwrap();
+    set_travel(&mut d, 1);
+    let results = travel_results(&h.app, &d).unwrap();
+    assert_eq!((results[0].1, results[1].1), (-7.0, 2.0));
+    let copies = commands(&h.app, &d).unwrap();
+    assert_eq!(copies.len(), 2);
+    for ((id, p), x) in copies.iter().zip([3.0, 12.0]) {
+        assert_eq!(id, "solid.move");
+        assert_eq!(p["copy"], true);
+        near(apply_point(&transform(&h.app, p).unwrap(), Vec3::ZERO), Vec3::new(x, 0.0, 0.0));
+    }
+    set_travel(&mut d, PICK_DIRECTION);
+    assert!(commands(&h.app, &d).is_err(), "no direction must not commit the earlier translation");
+    d.inputs[2].items = vec![crate::dialogs::edge_sel(&h.app.session, Vec3::new(10.0, 0.0, 10.0)).unwrap()];
+    assert_eq!(commands(&h.app, &d).unwrap(), copies);
+    set_travel(&mut d, 0);
+    assert_eq!(commands(&h.app, &d).unwrap(), free);
+}
+
+#[test]
+fn directional_move_rejects_a_round_edge_and_a_curved_target() {
+    let mut h = holed_plate_picking_from();
+    let mut d = h.app.dialog.take().unwrap();
+    set_travel(&mut d, PICK_DIRECTION);
+    d.inputs[1].items = vec![Sel::Vertex { body: String::new(), point: Vec3::ZERO }];
+    d.inputs[2].items = vec![crate::dialogs::edge_sel(&h.app.session, Vec3::new(49.0, 20.0, 10.0)).unwrap()];
+    d.inputs[3].items = vec![crate::dialogs::face_sel(&h.app.session, Vec3::new(49.0, 20.0, 5.0)).unwrap()];
+    assert_eq!(travel_results(&h.app, &d).unwrap_err(), "move.along_axis");
+    assert!(commands(&h.app, &d).is_err());
+    set_travel(&mut d, 2);
+    assert_eq!(travel_results(&h.app, &d).unwrap_err(), "move.along_face");
+    assert!(commands(&h.app, &d).is_err());
+}
