@@ -19143,8 +19143,9 @@ pub struct EdgeRef {
     /// Whether this sharp edge on an imported face turned outward when picked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_convex: Option<bool>,
-    /// Original direction in the STEP file, kept only while the source edge runs
-    /// another way. Unlike `dir`, this excludes later features in this design.
+    /// Original edge shape in the STEP file (`Vec3::ZERO` if curved, unit line direction if
+    /// straight), kept only while the source edge changed direction or between straight and curved.
+    /// Unlike `dir`, this excludes later features in this design.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_original_dir: Option<Vec3>,
 }
@@ -19205,7 +19206,7 @@ impl Document {
 
     /// Compare the same face pair immediately after Import on both revisions.
     /// A Draft or Move between Import and the blend can change the picked direction
-    /// independently. Restoring the original source direction clears the warning.
+    /// independently. Restoring the original source shape/direction clears the warning.
     pub(crate) fn rebind_step_directions(&mut self, links: &[(u64, &ModelState, &ModelState)]) {
         let steps: std::collections::HashSet<_> = self.links.values().filter(|link| link.step_names.is_some()).map(|link| link.feature).collect();
         let sources: BTreeMap<_, _> = links.iter().filter(|l| steps.contains(&l.0)).map(|&(id, before, after)| (id, (before, after))).collect();
@@ -19218,19 +19219,25 @@ impl Document {
                 _ => continue,
             };
             for ((r, name), p) in f.edge_refs.iter_mut().zip(&f.edge_names).zip(edges) {
-                if r.step_convex.is_none() || r.dir == Vec3::ZERO || !in_ref_box(r, p.0) {
+                if r.step_convex.is_none() || !in_ref_box(r, p.0) {
                     continue;
                 }
                 let Some(&(before, after)) = edge_maker_ids(name).iter().find_map(|id| sources.get(id)) else { continue };
-                let direction = |state: &ModelState| {
+                let shape = |state: &ModelState| {
                     let (b, edge) = step_blend_edge(state, body, name, p.0)?;
-                    kernel::datum::edge_line(&b.body, edge).ok().map(|(_, along)| along)
+                    Some(kernel::datum::edge_line(&b.body, edge).ok().map_or(Vec3::ZERO, |(_, along)| along))
                 };
-                if let Some(original) = r.step_original_dir.or_else(|| direction(before))
-                    && let Some(now) = direction(after)
+                if let Some(original) = r.step_original_dir.or_else(|| shape(before))
+                    && let Some(now) = shape(after)
                 {
-                    let parallel = cad_geom::affine::directions_parallel(original.into(), now.into(), cad_geom::affine::PARALLEL_ANGLE);
-                    r.step_original_dir = (!parallel).then_some(original);
+                    let same = if original == Vec3::ZERO && now == Vec3::ZERO {
+                        true
+                    } else if original != Vec3::ZERO && now != Vec3::ZERO {
+                        cad_geom::affine::directions_parallel(original.into(), now.into(), cad_geom::affine::PARALLEL_ANGLE)
+                    } else {
+                        false
+                    };
+                    r.step_original_dir = (!same).then_some(original);
                 }
             }
         }
@@ -20131,7 +20138,7 @@ pub(crate) fn blend_edges_on(
         };
         if f.edge_refs.get(i).is_some_and(|r| r.step_original_dir.is_some()) {
             let edge = crate::name_lookup::quoted(stored);
-            notes.push(format!("`{edge}` The edge changed direction in the updated STEP file. Check the selected edge."));
+            notes.push(format!("`{edge}` The edge changed in the updated STEP file. Check the selected edge."));
         }
         if let Some(note) = hit.note(stored) {
             notes.push(note);

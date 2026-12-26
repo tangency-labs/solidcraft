@@ -1888,18 +1888,17 @@ pub(crate) fn corner_convex(b: &ModelBody, edge: usize) -> Option<bool> {
 }
 
 /// STEP face numbers can be reused even for a different pair of faces that meet.
-/// A surviving corner can lean or rotate. Only its turn and whether it is straight
-/// distinguish it from a different corner here.
+/// A surviving corner can lean, rotate, or change between curved and straight. Only its
+/// turn distinguishes it from a different corner here.
 pub(crate) fn same_step_corner_with<'a>(
     query: &std::cell::OnceCell<solidcraft_kernel::query::Query<'a>>,
     b: &'a ModelBody,
     edge: usize,
     reference: &crate::EdgeRef,
 ) -> bool {
-    reference.step_convex.is_none_or(|convex| {
-        solidcraft_kernel::datum::edge_line(&b.body, edge).is_ok() == (reference.dir != Vec3::ZERO)
-            && corner_convex_with(query.get_or_init(|| solidcraft_kernel::query::Query::of(&b.body)), b, edge) == Some(convex)
-    })
+    reference
+        .step_convex
+        .is_none_or(|convex| corner_convex_with(query.get_or_init(|| solidcraft_kernel::query::Query::of(&b.body)), b, edge) == Some(convex))
 }
 
 /// Single-edge convenience wrapper around [`same_step_corner_with`].
@@ -5014,12 +5013,14 @@ mod tests {
     }
 
     #[test]
-    fn a_curved_step_pick_rejects_a_straight_edge_of_the_same_turn() {
+    fn a_curved_step_pick_accepts_a_straight_edge_of_the_same_turn() {
         let body = open_chain();
         let edge = recover_split_edge(&body, "F1:top|F2:side", Vec3::new(10., 3., 4.)).unwrap()[0].edge;
         let rim = crate::EdgeRef { dir: Vec3::ZERO, min: Vec3::ZERO, max: Vec3::new(10., 6., 4.), step_convex: Some(true), step_original_dir: None };
         assert_eq!(corner_convex(&body, edge), Some(true));
-        assert!(!same_step_corner(&body, edge, &rim));
+        assert!(same_step_corner(&body, edge, &rim));
+        let opposite = crate::EdgeRef { step_convex: Some(false), ..rim };
+        assert!(!same_step_corner(&body, edge, &opposite));
     }
 
     #[test]

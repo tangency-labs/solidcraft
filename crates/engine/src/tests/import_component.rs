@@ -1897,7 +1897,7 @@ fn check_step_blend(s: &Session, id: u64, expected: f64, turned: bool) {
     assert!(solidcraft_doc::lost_blend_picks(&s.doc, &s.model.state_before(id), s.doc.feature(id).unwrap()).unwrap().is_empty());
     if turned {
         let warning = result.warning.as_deref().unwrap_or_default();
-        assert!(warning.contains("STEP") && warning.contains("direction") && warning.contains("Check"), "{warning:?}");
+        assert!(warning.contains("changed in the updated STEP file") && warning.contains("Check"), "{warning:?}");
     } else {
         assert!(result.warning.is_none(), "{:?}", result.warning);
     }
@@ -2000,6 +2000,64 @@ fn step_link_rotated_box_warns_and_keeps_both_blends() {
             run(&mut blend_box(), "file.export_step", json!({"path": path}));
             run(&mut s, "component.update_links", json!({}));
             check_step_blend(&s, id, expected, false);
+        }
+    }
+}
+
+#[test]
+fn step_link_bowed_and_flat_end_wall_follow_both_blends() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("end_wall.step");
+    let make_part = |bowed: bool| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 80, "width": 40, "height": 20, "body_name": "A"}));
+        if bowed {
+            run(
+                &mut s,
+                "solid.cylinder",
+                json!({"base": [-40, 20, -5], "axis": [0, 0, 1], "radius": 100, "height": 30, "operation": "intersect", "targets": ["A"]}),
+            );
+        } else {
+            run(
+                &mut s,
+                "solid.box",
+                json!({"corner": [-150, -150, -5], "length": 210, "width": 400, "height": 30, "operation": "intersect", "targets": ["A"]}),
+            );
+        }
+        write_step_with_first_faces(&path, &s, [Vec3::new(30., 20., 20.), Vec3::new(60., 20., 10.)]);
+        s
+    };
+    for command in ["solid.chamfer", "solid.fillet"] {
+        let mut direct_flat = make_part(false);
+        blend_at(&mut direct_flat, command, [60., 20., 20.]);
+        let flat_vol = blend_volume(&direct_flat);
+
+        let mut direct_bowed = make_part(true);
+        blend_at(&mut direct_bowed, command, [60., 20., 20.]);
+        let bowed_vol = blend_volume(&direct_bowed);
+
+        if command == "solid.chamfer" {
+            assert!((flat_vol - 47955.0).abs() < 1e-3, "{flat_vol}");
+            assert!((bowed_vol - 47418.1114).abs() < 1e-3, "{bowed_vol}");
+        }
+
+        for start_bowed in [true, false] {
+            let (first_vol, second_vol) = if start_bowed { (bowed_vol, flat_vol) } else { (flat_vol, bowed_vol) };
+            make_part(start_bowed);
+            let mut s = Session::default();
+            run(&mut s, "file.insert_step", json!({"path": path}));
+            let id = blend_at(&mut s, command, [60., 20., 20.]);
+            check_step_blend(&s, id, first_vol, false);
+
+            // Switch between bowed and flat: keep the blend with a warning.
+            make_part(!start_bowed);
+            run(&mut s, "component.update_links", json!({}));
+            check_step_blend(&s, id, second_vol, true);
+
+            // Restoring the original shape clears the warning.
+            make_part(start_bowed);
+            run(&mut s, "component.update_links", json!({}));
+            check_step_blend(&s, id, first_vol, false);
         }
     }
 }

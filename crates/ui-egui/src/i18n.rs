@@ -1572,7 +1572,7 @@ mod tests {
     #[test]
     fn step_link_direction_warning_keeps_the_edge_name_and_other_notes() {
         install();
-        let note = "The edge changed direction in the updated STEP file. Check the selected edge.";
+        let note = "The edge changed in the updated STEP file. Check the selected edge.";
         let message = format!("`F1:face:0|F1:face:1` {note}; `F1:face:2|F1:face:3` {note}; another warning");
         assert_eq!(Locale::for_language("en").diagnostic(&message), message);
         for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
