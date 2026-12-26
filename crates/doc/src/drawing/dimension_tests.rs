@@ -1611,6 +1611,14 @@ fn a_midpoint_saves_and_a_newer_point_is_set_aside_and_kept() {
     assert!(check_point(&middle(body_corner(&["a", "b"]))).is_err(), "a midpoint is of one edge");
     assert!(check_point(&middle(BodyPoint { centre: true, ..body_corner(&["a"]) })).is_err(), "a centre isn't a midpoint");
 
+    let slot = |point: BodyPoint| ModelPoint::Body(BodyPoint { end_of_first: Some(EdgeEnd::SlotCentre), ..point });
+    let ends = slot(body_corner(&["F1:a|F1:top", "F1:b|F1:top"]));
+    let saved = serde_json::to_value(&ends).unwrap();
+    assert_eq!(saved["end_of_first"], "slot_centre", "{saved}");
+    assert_eq!(serde_json::from_value::<ModelPoint>(saved).unwrap(), ends);
+    check_point(&ends).unwrap();
+    assert!(check_point(&slot(body_corner(&["a"]))).is_err(), "a slot's centre is of its two round ends");
+
     let (mut d, [linear, length, angle]) = measured();
     let i = d.dimension_index(linear).unwrap();
     if let DimensionKind::Linear { b, .. } = &mut Arc::make_mut(&mut d.dimensions[i]).kind {

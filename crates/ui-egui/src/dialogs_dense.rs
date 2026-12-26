@@ -58,7 +58,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::Mirror => Some("solid.mirror"),
         Kind::Loft { .. } => Some("solid.loft"),
         Kind::Sweep { .. } => Some("solid.sweep"),
-        Kind::Midplane => Some("construct.plane.midplane"),
+        Kind::Midplane { .. } => Some("construct.plane.midplane"),
         Kind::MeshConvert { .. } => Some("mesh.convert"),
         Kind::MeshReduce { .. } => Some("mesh.reduce"),
         Kind::MeshSectionStack { .. } => Some("mesh.section_stack"),
@@ -1771,7 +1771,7 @@ fn names_construction(d: &Dialog) -> bool {
             | Kind::AnglePlane { .. }
             | Kind::TangentPlane { .. }
             | Kind::PathPlane { .. }
-            | Kind::Midplane
+            | Kind::Midplane { .. }
             | Kind::Construct { .. }
     )
 }
@@ -2191,6 +2191,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         && let Kind::Construct { other_side: Some(other_side), .. } = &mut d.kind
     {
         return render(host, [Field::toggle("other_side", "Other side", other_side)]);
+    }
+    if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::Patch { .. } | crate::dialogs_surface::Surf::Boundary { .. })) {
+        d.mode_drafts.kept_shape = crate::dialogs_surface::KeptShape::of(&d.extra, selection::items(&d.inputs, 0).len());
     }
     let scale_was_per_axis = matches!(d.kind, Kind::Scale { per_axis: true, .. });
     if let Some(fields) = super::tool_definitions::fields(d) {
@@ -2767,7 +2770,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Gusset(k) => enter |= crate::dialogs_gusset::rows(app, host, k),
         Kind::FramePlate(k) => enter |= crate::dialogs_frame_plate::rows(app, host, k),
         Kind::Assembly(k) => enter |= crate::dialogs_assembly::rows(app, host, k, &mut d.inputs, &mut d.active),
-        Kind::Measure { result, of, show, dual_units, spacing, labels, .. } => {
+        Kind::Measure { result, of, show, dual_units, spacing, enclosed, labels, .. } => {
             let mut quick = app.preferences.quick_measure;
             render(
                 host,
@@ -2779,7 +2782,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 let _ = app.run("view.quick_measure", json!({"on":quick}));
             }
             let drawn = labels.hovered_axis;
-            let kept = measure_rows(app, host, result.as_ref(), of, show, dual_units, spacing, &mut labels.hovered_axis);
+            let kept = measure_rows(app, host, result.as_ref(), of, show, dual_units, (spacing, enclosed), &mut labels.hovered_axis);
             // The view was painted before these rows: paint it again for the new hover.
             if labels.hovered_axis != drawn {
                 host.request_repaint();
@@ -2790,9 +2793,6 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             crate::kept_measurements::rows(app, d, host);
         }
         Kind::Section { .. } => {
-            if matches!(selection::items(&d.inputs, 0).first(), Some(Sel::Plane { name, .. }) if !matches!(name.as_str(), "XY" | "XZ" | "YZ")) {
-                render(host, [Field::hint("section_plane_copy", tr!("section.plane_copy_hint"))]);
-            }
             enter |= section::rows(app, d, host);
             let Kind::Section { flip, hatch, add, edit, slice, thickness, .. } = &mut d.kind else { return enter };
             // A slice has its own thickness (0: the cut).
@@ -3098,8 +3098,9 @@ fn area_moment_rows(app: &SolveApp, host: &mut impl ToolBody, moments: &Value, d
 
 /// The measurement in the dialog: each item's size, then the distance (a pair of round items
 /// offers centre to centre, closest and farthest), its ΔX/Y/Z and the angle between two items;
-/// for three or more round items, their spacing ([`measure_spacing_rows`]). `picks`: what `r`
-/// measured. `measurement.add`'s parameters for a Keep button pressed.
+/// for three or more round items, their spacing ([`measure_spacing_rows`]); for the edges of a
+/// closed flat loop, the area inside and the perimeter. `picks`: what `r` measured.
+/// `measurement.add`'s parameters for a Keep button pressed.
 fn measure_rows(
     app: &SolveApp,
     host: &mut impl ToolBody,
@@ -3107,19 +3108,30 @@ fn measure_rows(
     picks: &[Sel],
     show: &mut Option<Shown>,
     dual: &mut bool,
-    spacing: &mut bool,
+    (spacing, enclosed): (&mut bool, &mut bool),
     hovered_axis: &mut Option<usize>,
 ) -> Option<Value> {
     *hovered_axis = None;
+    let before = (*spacing, *enclosed);
     render(
         host,
         [
             Field::toggle("dual_units", tr!("measure.dual_units"), dual).target("measure:dual_units"),
             Field::toggle("spacing", tr!("measure.spacing_option"), spacing).target("measure:spacing"),
+            Field::toggle("enclosed", tr!("measure.enclosed_option"), enclosed).target("measure:enclosed"),
         ],
     );
+    // The one just turned on turns the other off.
+    if *spacing && *enclosed {
+        *spacing = !before.0;
+        *enclosed = !before.1;
+    }
     let Some(r) = r else {
-        let hint = if *spacing { tr!("measure.spacing_hint") } else { tr("pick one or two vertices, edges or faces") };
+        let hint = match (*spacing, *enclosed) {
+            (true, _) => tr!("measure.spacing_hint"),
+            (_, true) => tr!("measure.enclosed_hint"),
+            _ => tr!("pick one or two vertices, edges or faces"),
+        };
         render(host, [crate::tool_form::Field::hint("measure", hint)]);
         return None;
     };
@@ -3129,7 +3141,7 @@ fn measure_rows(
     }
     let items = r["items"].as_array().map(Vec::as_slice).unwrap_or_default();
     let keep = Keep::new(app, picks, items.len());
-    if let Some(sp) = r.get("spacing").filter(|sp| sp.is_object()) {
+    if let Some(sp) = r.get("spacing").filter(|sp| sp.is_object() && !*enclosed) {
         let kept = measured_item_rows(app, host, &keep, items, *dual, true);
         measure_spacing_rows(app, host, sp, *dual);
         return kept;
@@ -3138,7 +3150,9 @@ fn measure_rows(
     let secondary_mm = |value: &Value| (*dual).then(|| value.as_f64().map(|value| crate::prefs::show_measure_secondary(app, value, 1))).flatten();
     let copy_mm = |value: &Value| value.as_f64().map(|value| crate::prefs::show_measure(app, value, 1, *dual)).unwrap_or_default();
     let mut rows = Vec::new();
-    let kept = measured_item_rows(app, host, &keep, items, *dual, false);
+    // The area inside a loop is what was asked for: it comes before the length of every edge.
+    let items_last = r["enclosed"].is_object();
+    let mut kept = if items_last { None } else { measured_item_rows(app, host, &keep, items, *dual, false) };
     area_moment_rows(app, host, &r["area_moments"], *dual);
     let distance = shown_distance(r, *show);
     let current = distance.as_ref().map(|(now, ..)| *now);
@@ -3180,10 +3194,23 @@ fn measure_rows(
         let formatted = format!("{angle:.3}°");
         rows.push(("angle".to_owned(), solidcraft_ui_text::tr_label("Angle").to_owned(), formatted.clone(), None, formatted, None, true));
     }
+    for (key, name, power) in [("area_mm2", tr!("measure.enclosed_area"), 2), ("perimeter_mm", tr!("measure.perimeter"), 1)] {
+        if let Some(value) = r["enclosed"][key].as_f64() {
+            rows.push((
+                format!("enclosed_{key}"),
+                name.to_owned(),
+                crate::prefs::show_mm(app, value, power),
+                (*dual).then(|| crate::prefs::show_measure_secondary(app, value, power)),
+                crate::prefs::show_measure(app, value, power, *dual),
+                None,
+                true,
+            ));
+        }
+    }
     if rows.is_empty() {
         return kept;
     }
-    // The offsets are no value a design keeps.
+    // The offsets, and the area inside and the perimeter of several edges, are no values a design keeps.
     let kept_as = |key: &str| match key {
         "distance" | "distance_mm" => Some("distance"),
         "center_distance" => Some("center_distance"),
@@ -3228,6 +3255,9 @@ fn measure_rows(
     if let Some((_, _, _, _, _, Some(selection), _)) = chosen.and_then(|i| rows.get(i)) {
         *show = Some(*selection);
     }
+    if items_last {
+        kept = measured_item_rows(app, host, &keep, items, *dual, false);
+    }
     *hovered_axis = hovered.and_then(|i| rows.get(i)).and_then(|row| offset_axis(&row.0));
     kept.or_else(|| keep.params(kept_as(&acted.and_then(|i| rows.get(i))?.0)?, None))
 }
@@ -3265,7 +3295,7 @@ mod tests {
         let session = solidcraft_engine::Session::default();
         let mut d = Dialog::new(
             Kind::PatternCirc { count: "11".into(), angle: "75 deg".into() },
-            vec![SelInput::new("Objects", BODIES, true), SelInput::new("Axis", AXIS_PICKS, false)],
+            vec![SelInput::new("Objects", BODIES, true), SelInput::axis("Axis")],
         );
         d.extra.insert("alignment".into(), json!("center"));
         switch_pattern_type(&mut d, &session, 1, 0);
@@ -3315,7 +3345,9 @@ mod tests {
                             ..Default::default()
                         },
                         |ui| {
-                            crate::ui_kit::scope(ui, |ui| measure_rows(&h.app, ui, Some(&r), &[], &mut None, &mut true, &mut false, &mut None));
+                            crate::ui_kit::scope(ui, |ui| {
+                                measure_rows(&h.app, ui, Some(&r), &[], &mut None, &mut true, (&mut false, &mut false), &mut None)
+                            });
                         },
                     );
                     // Nothing is painted: drop the frame's texture changes.
@@ -3382,7 +3414,9 @@ mod tests {
                     },
                     |ui| {
                         ui.set_width(520.0);
-                        crate::ui_kit::scope(ui, |ui| measure_rows(app, ui, Some(result), &[], shown, &mut dual, &mut false, &mut None));
+                        crate::ui_kit::scope(ui, |ui| {
+                            measure_rows(app, ui, Some(result), &[], shown, &mut dual, (&mut false, &mut false), &mut None)
+                        });
                     },
                 )
             };
@@ -3651,6 +3685,58 @@ mod tests {
         cancel(&mut h.app);
         assert_eq!(serde_json::to_value(h.app.session.doc.feature(id).unwrap()).unwrap(), before);
         assert_eq!(h.app.session.doc.marker, None);
+    }
+
+    #[test]
+    fn feature_body_selection_action_dialogs() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"A","operation":"new"})).unwrap();
+        let pat = h.app.run("solid.pattern.rectangular", json!({"bodies":["A"],"dir1":[1,0,0],"count1":3,"spacing1":20})).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        let pat_bodies: Vec<String> = h.app.session.model.state().feature_body_names(pat).into_iter().map(str::to_string).collect();
+        assert_eq!(pat_bodies.len(), 2);
+
+        for (cmd_id, expected_cmd, check_key) in [
+            ("component.from_bodies", "component.from_bodies", "bodies"),
+            ("component.create", "component.create", ""),
+            ("plastic.assign_rule", "plastic.assign_rule", "bodies"),
+            ("file.save_mesh", "file.save_mesh", "bodies"),
+        ] {
+            h.app.session.selection.clear();
+            h.app.start(cmd_id);
+            let mut dialog = h.app.dialog.take().unwrap();
+            assert_eq!(dialog.inputs[0].accept, crate::selection::BODY_OR_FEATURE, "{cmd_id}");
+            dialog.inputs[0].items = vec![Sel::Feature { id: pat }];
+            let cmds = apply_commands(&h.app, &dialog).unwrap();
+            assert_eq!(cmds[0].0, expected_cmd, "{cmd_id}");
+            if !check_key.is_empty() {
+                assert_eq!(cmds[0].1[check_key], json!(pat_bodies), "{cmd_id}");
+            } else {
+                // component.create appends a move command covering all resolved bodies.
+                assert_eq!(cmds.len(), 2, "{cmd_id}");
+                assert_eq!(cmds[1].1["bodies"], json!(pat_bodies), "{cmd_id}");
+            }
+        }
+
+        // Material dialog resolves upstream feature picks to live body names.
+        h.app.session.selection.clear();
+        h.app.start("material.assign");
+        let mut mat = h.app.dialog.take().unwrap();
+        assert_eq!(mat.inputs[0].accept, crate::selection::BODY_OR_FEATURE);
+        mat.inputs[0].items = vec![Sel::Feature { id: pat }];
+        if let Kind::Material { index, .. } = &mut mat.kind {
+            *index = 0;
+        }
+        let cmds = apply_commands(&h.app, &mat).unwrap();
+        assert_eq!(cmds[0].0, "material.assign");
+        assert_eq!(cmds[0].1["bodies"], json!(pat_bodies));
+
+        // Interference dialog accepts BODY_OR_FEATURE.
+        h.app.session.selection.clear();
+        h.app.start("inspect.interference");
+        let intf = h.app.dialog.take().unwrap();
+        assert_eq!(intf.inputs[0].accept, crate::selection::BODY_OR_FEATURE);
     }
 
     #[test]
@@ -4009,6 +4095,21 @@ mod tests {
         h.app.run("solid.fillet", shared).unwrap();
         let f = h.app.session.doc.features.last().unwrap();
         assert!(matches!(&f.kind, FeatureKind::Fillet { edges, faces, .. } if edges.len() == 1 && faces.is_empty()));
+    }
+
+    #[test]
+    fn between_faces_edit_shows_only_the_two_support_faces_of_a_chamfer() {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width":1280,"height":720}));
+        sample(&mut h);
+        h.app.run("solid.chamfer", json!({"edges":[[5,0,5]],"distance":1})).unwrap();
+        h.app.run("solid.fillet", json!({"between_faces":[[5,5,5],[5,0,2]],"radius":2})).unwrap();
+        let id = h.app.session.doc.features.last().unwrap().id;
+        h.app.edit_feature(id);
+        let params = redefined(&h);
+        assert_eq!(params["between_faces"].as_array().unwrap().len(), 2);
+        assert!(params.get("faces").is_none());
+        assert!(params.get("edges").is_none());
     }
 
     /// #10863: a round's joins are smooth and Fillet refuses them, so picking the top face of a

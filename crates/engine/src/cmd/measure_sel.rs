@@ -14,7 +14,8 @@ use solidcraft_geom::{Mesh, UnitVec3};
 use super::measure_shape::{Shape, Slot, add_round, centre};
 use crate::params::bad;
 use crate::schema::inspect::{
-    MEASURE_ITEM_COUNT, MEASURE_MAX_ITEMS, MEASURE_TOO_MANY, MeasureKind, MeasureResult, Measured, MeasuredItems, Spacing, SpacingPattern,
+    EnclosedArea, MEASURE_ITEM_COUNT, MEASURE_MAX_ITEMS, MEASURE_TOO_MANY, MeasureKind, MeasureResult, Measured, MeasuredItems, Spacing,
+    SpacingPattern,
 };
 use crate::{Result, Sel, Session};
 use solidcraft_kernel::api::record::brep::{Curve, Frame};
@@ -1219,8 +1220,8 @@ fn spacing(cmd: &str, items: &[Item]) -> Result<Spacing> {
     })
 }
 
-/// `inspect.measure` with `items`: one or two selections, or three or more round ones for
-/// their spacing.
+/// `inspect.measure` with `items`: one or two selections, three or more round ones for their
+/// spacing, or the edges of a closed flat loop for the area inside.
 pub(crate) fn measure_selections(s: &Session, items: &Value) -> Result<Value> {
     let st = s.world_state()?;
     let (out, _) = measure_items(s, &st, items, true)?;
@@ -1255,8 +1256,8 @@ pub(super) fn measure_items(s: &Session, st: &solidcraft_doc::ModelState, items:
             sels.push(sel);
         }
     }
-    // Three or more measure only as round items: one that cannot be round (a body, a vertex, a
-    // plane) is refused before anything is measured, as the third item always was.
+    // Three or more measure only as round items or as a loop of edges: one that can be neither (a
+    // body, a vertex, a plane) is refused before anything is measured, as the third item always was.
     if sels.len() > 2
         && !sels.iter().all(|x| {
             matches!(x, Sel::Edge { .. } | Sel::Face { .. } | Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. } | Sel::Profile { .. })
@@ -1295,8 +1296,23 @@ pub(super) fn measure_items(s: &Session, st: &solidcraft_doc::ModelState, items:
     }
     let mut out =
         MeasuredItems { items: described.iter().map(|d| d.json.as_object().cloned().unwrap_or_default()).collect(), ..MeasuredItems::default() };
-    if described.len() > 2 {
-        out.spacing = Some(spacing(cmd, &described)?);
+    if described.len() > 1 {
+        match super::measure_loop::area(st, &sels) {
+            Some(Ok(area_mm2)) => {
+                let length = |item: &Item| ["length_mm", "circumference", "arc_length"].iter().find_map(|key| item.json[*key].as_f64());
+                out.enclosed = Some(EnclosedArea { area_mm2, perimeter_mm: described.iter().filter_map(length).sum() });
+                // Arcs that close a loop can be holes in a row too: their spacing stays.
+                if described.len() > 2 && described.iter().all(|item| matches!(item.shape, Shape::Round { .. })) {
+                    out.spacing = spacing(cmd, &described).ok();
+                }
+            }
+            // Round edges that make no loop are holes in a row or round a bolt circle.
+            Some(Err(why)) if described.len() > 2 && !described.iter().all(|item| matches!(item.shape, Shape::Round { .. })) => {
+                return Err(bad(cmd, why));
+            }
+            _ if described.len() > 2 => out.spacing = Some(spacing(cmd, &described)?),
+            _ => {}
+        }
     }
     let mut on_mesh = OnMesh::default();
     let moments = |face: &Item, along: Option<Vec3>| match (&face.exact, face.shape) {
