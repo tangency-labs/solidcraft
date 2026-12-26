@@ -6,6 +6,21 @@
 
 use crate::vector::{add, cross, dot, length, length_and_unit, length_squared, scaled, sub};
 
+/// A parameter immediately inside an interval at the selected end. This avoids
+/// taking the next piece's derivative at a kink on a trimmed curve.
+pub fn inside_end([a, b]: [f64; 2], end: bool) -> Option<f64> {
+    let (at, toward) = if end { (b, a) } else { (a, b) };
+    if !at.is_finite() || !toward.is_finite() || at == toward {
+        return None;
+    }
+    let t = if toward > at {
+        at.next_up()
+    } else {
+        at.next_down()
+    };
+    ((t > a.min(b)) && (t < a.max(b))).then_some(t)
+}
+
 /// A direction whose length is not above this has no direction for [`frame`].
 pub const DIRECTION_EPS: f64 = 1e-9;
 
@@ -112,6 +127,81 @@ pub fn transport(u: [f64; 3], a: [f64; 3], b: [f64; 3]) -> Result<[f64; 3], Tran
     unit(sub(rotated, scaled(b, dot(rotated, b)))).ok_or(TransportRefused::LostPerpendicular)
 }
 
+/// The x axis of a frame on a planar face at `mid` of one of its edges: along the edge, with the
+/// frame's y square to it on the side `centroid` (the face's) lies. That side is where the
+/// material is on a convex face, but not on every edge of a face with a cutout or a concave
+/// corner. A centroid on the edge's own line gives the side `normal` x `along`.
+pub fn planar_edge_x(
+    along: cad_values::Vec3,
+    normal: cad_values::Vec3,
+    mid: cad_values::Vec3,
+    centroid: cad_values::Vec3,
+) -> Option<cad_values::Vec3> {
+    use crate::vec_geom::Vec3Geom;
+    let y = normal.cross(along);
+    let y = if y.dot(centroid - mid) < 0.0 { -y } else { y };
+    y.cross(normal).normalized()
+}
+
+/// [`planar_edge_x`] as joints saved before exact tangents worked it out, to the last bit: y is
+/// the part of the way to `centroid` square to `normal` and to `along`, and x = y x `normal`,
+/// not made unit (the frame it goes into does that).
+pub fn flattened_edge_x(
+    along: cad_values::Vec3,
+    normal: cad_values::Vec3,
+    mid: cad_values::Vec3,
+    centroid: cad_values::Vec3,
+) -> cad_values::Vec3 {
+    use crate::vec_geom::Vec3Geom;
+    let to_c = centroid - mid;
+    let across = to_c - along * to_c.dot(along);
+    let y = (across - normal * across.dot(normal))
+        .normalized()
+        .unwrap_or_else(|| normal.cross(along));
+    y.cross(normal)
+}
+
+/// Right-handed x axis at the intersection of two planar edge tangents.
+pub fn planar_corner_x(
+    normal: cad_values::Vec3,
+    a: cad_values::Vec3,
+    b: cad_values::Vec3,
+) -> Option<cad_values::Vec3> {
+    use crate::vec_geom::Vec3Geom;
+    let flat = |v: cad_values::Vec3| (v - normal * v.dot(normal)).normalized();
+    let (a, b) = (flat(a)?, flat(b)?);
+    Some(if normal.dot(a.cross(b)) >= 0.0 { a } else { b })
+}
+
+/// Unit direction oriented towards a reference direction.
+pub fn oriented_direction(
+    run: cad_values::Vec3,
+    want: cad_values::Vec3,
+) -> Option<cad_values::Vec3> {
+    use crate::vec_geom::Vec3Geom;
+    let run = run.normalized()?;
+    Some(if run.dot(want) < 0.0 { -run } else { run })
+}
+
+/// Closest shared endpoint of two sets of curve ends, within `tolerance`.
+pub fn meeting_ends(
+    e: &[cad_values::Vec3],
+    f: &[cad_values::Vec3],
+    tolerance: f64,
+) -> Option<cad_values::Vec3> {
+    use crate::vec_geom::Vec3Geom;
+    e.iter()
+        .flat_map(|a| f.iter().map(move |b| (*a, a.dist(*b))))
+        .filter(|(_, d)| *d <= tolerance)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(a, _)| a)
+}
+
+/// Halfway between a line's endpoints.
+pub fn line_middle(a: cad_values::Vec3, b: cad_values::Vec3) -> cad_values::Vec3 {
+    a * 0.5 + b * 0.5
+}
+
 /// Why [`z_frame`] has no frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ZFrameRefused {
@@ -212,6 +302,20 @@ pub fn tilt_turns([x, y, z]: [[f64; 3]; 3], against: bool, tilt: f64) -> Option<
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// The edge x = 360 of a cutout, run either way, on a face whose centroid is at x = 193:
+    /// y points to -X, the centroid's side, so x = y x z is +Y.
+    #[test]
+    fn an_edge_frame_takes_the_side_of_the_centroid_whichever_way_the_edge_runs() {
+        use cad_values::Vec3;
+        let (mid, centroid) = (Vec3::new(360.0, 150.0, 2.0), Vec3::new(193.0, 150.0, 2.0));
+        for along in [Vec3::Y, -Vec3::Y] {
+            assert_eq!(
+                planar_edge_x(along, Vec3::Z, mid, centroid).unwrap(),
+                Vec3::Y
+            );
+        }
+    }
 
     type Axes = [[f64; 3]; 3];
 

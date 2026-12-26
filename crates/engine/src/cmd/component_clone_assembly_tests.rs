@@ -571,6 +571,7 @@ fn an_edge_origin_is_copied_onto_the_copys_edges() {
                 face: edge("F1:top"),
                 corner: edge("F1:top|F10:end"),
                 axis: None,
+                exact_tangent: true,
             },
         ),
         export_frame: false,

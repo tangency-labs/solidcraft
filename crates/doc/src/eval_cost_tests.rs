@@ -618,7 +618,7 @@ fn origin_resolver_matches_resolve_origin_without_searching_the_timeline_per_ori
         let y = 100.0 * part as f64;
         for pick in [Vec3::new(5.0, y + 5.0, 4.0), Vec3::new(25.0, y + 5.0, 0.0), Vec3::new(1e6, y, 0.0), Vec3::new(f64::NAN, y, 0.0)] {
             origins.push(JointOrigin::new(occ, Snap::FaceCenter { pick, face: None, x: None }));
-            origins.push(JointOrigin::new(occ, Snap::Edge { pick, edge: None, face: None, corner: None, axis: None }));
+            origins.push(JointOrigin::new(occ, Snap::Edge { pick, edge: None, face: None, corner: None, axis: None, exact_tangent: true }));
         }
         origins.push(JointOrigin::new(occ, Snap::Point { point: Vec3::new(1.0, y, 2.0), z: None, x: None }));
         origins.push(JointOrigin::new(occ, Snap::FaceCenter { pick: Vec3::new(5.0, y + 5.0, 4.0), face: Some("gone".into()), x: None }));
@@ -668,7 +668,7 @@ fn an_edge_origin_measures_its_faces_once() {
     let mut state = ModelState::default();
     state.bodies.push(ModelBody::new("Block".into(), kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap(), 0));
     let pick = Vec3::new(5.0, 0.0, 10.0);
-    let origin = JointOrigin::new(0, Snap::Edge { pick, edge: None, face: None, corner: None, axis: None });
+    let origin = JointOrigin::new(0, Snap::Edge { pick, edge: None, face: None, corner: None, axis: None, exact_tangent: true });
     let work = counted(|| {
         for _ in 0..8 {
             let frame = joints::resolve_origin(&doc, &state.clone(), &origin).unwrap();

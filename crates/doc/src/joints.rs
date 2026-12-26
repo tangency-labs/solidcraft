@@ -160,6 +160,11 @@ pub enum Snap {
         /// not on a face): the point still follows the edge, found by name.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         axis: Option<EdgeAxis>,
+        /// A curved edge's middle and directions come from its exact curve. New and re-picked
+        /// origins save it; one saved without it keeps the display chords' direction, so its part
+        /// stays where it was saved (`joints_edge.rs`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        exact_tangent: bool,
     },
     /// A point, z along `z` (default +Z) and x toward `x` laid square to z (default: one chosen
     /// from z alone).
@@ -5987,6 +5992,41 @@ mod tests {
         // Level and not flipped: only the open gap, nothing more to say; other kinds have no pin.
         assert!(unclosable_hint(JointKind::Revolute, &want, &want).is_none());
         assert!(unclosable_hint(JointKind::Slider, &want, &apart).is_none());
+    }
+
+    #[test]
+    fn edge_joints_measure_the_circle_instead_of_display_chords() {
+        let doc = Document::default();
+        let body = crate::kernel::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
+        let b = crate::ModelBody::new("Round".into(), body, 0);
+        // (6, 8) is exactly on r=10 since 6²+8²=100. Display chords between
+        // circle samples lie strictly inside it, so changing tessellation changes
+        // the old distance. The exact curve distance is zero at either quality.
+        let pick = Vec3::new(6.0, 8.0, 0.0);
+        let (i, distance) = edge::nearest_edge(&b, pick).unwrap().unwrap();
+        assert!(distance.abs() < 1e-10, "{distance}");
+        let mut st = ModelState::default();
+        st.bodies.push(b);
+        let snap = edge_snap(&doc, &st, 0, pick, Some(Vec3::ZERO), None).unwrap();
+        let m = edge::edge_frame(&doc, &st, 0, &snap).unwrap();
+        let curve = st.bodies[0].body.edge_curve(i).unwrap();
+        let start = curve.point(curve.interval()[0]).unwrap();
+        // Half a full circle's arc length is pi*r: the midpoint is the
+        // diametrically opposite endpoint, at z=0. A polyline's half-length
+        // point generally lies on an interior chord instead.
+        assert!((m[3][0] + start.x).abs() < 1e-9);
+        assert!((m[3][1] + start.y).abs() < 1e-9);
+        assert!(m[3][2].abs() < 1e-9);
+        assert!((m[2][2] + 1.0).abs() < 1e-9); // bottom cap points out along -z
+
+        // At the box's bottom corner, the outgoing tangents are +x and +y,
+        // and z=-z. Right-handedness therefore chooses frame x=+y, y=+x.
+        let body = crate::kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 20.0)).unwrap();
+        let mut st = ModelState::default();
+        st.bodies.push(crate::ModelBody::new("Box".into(), body, 0));
+        let snap = edge_snap(&doc, &st, 0, Vec3::new(5.0, 0.0, 0.0), Some(Vec3::new(5.0, 5.0, 0.0)), Some(Vec3::ZERO)).unwrap();
+        let m = edge::edge_frame(&doc, &st, 0, &snap).unwrap();
+        assert_eq!(m, [[0.0, 1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
     }
 
     #[test]

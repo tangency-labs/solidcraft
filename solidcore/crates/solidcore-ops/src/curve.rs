@@ -1567,6 +1567,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn edge_half_length_search_on_a_full_ellipse() {
+        let ellipse = Curve::Ellipse {
+            frame: solidcore_record::brep::Frame {
+                origin: [1.0, 2.0, 3.0],
+                x_axis: [1.0, 0.0, 0.0],
+                y_axis: [0.0, 1.0, 0.0],
+            },
+            radii: [7.0, 3.0],
+        };
+        let (_, samples) =
+            samples_at_fractions(&ellipse, Some([0.0, std::f64::consts::TAU]), &[0.5]).unwrap();
+        let point = samples[0].point;
+        // Central symmetry halves the perimeter at the point opposite (8, 2, 3).
+        for (got, want) in point.into_iter().zip([-6.0, 2.0, 3.0]) {
+            assert!((got - want).abs() < 1e-5, "{point:?}");
+        }
+    }
+
+    #[test]
     fn iges_closed_direction_ignores_knot_spacing() {
         let points = vec![
             [1., 0., 0.],

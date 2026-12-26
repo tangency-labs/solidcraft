@@ -314,6 +314,18 @@ pub(crate) fn face_points(body: &Body) -> Result<Vec<[f64; 3]>> {
     points_inside(body, &body.own_order())
 }
 
+/// A point inside face `face` (SMLib's face order) alone: `SmFace::CalculateAnInternalPoint` on
+/// that one face, as [`face_points`] gives it, without solving every other face.
+pub(crate) fn face_point(body: &Body, face: usize) -> Result<[f64; 3]> {
+    finished(body)?;
+    let mut order = body.own_order();
+    let Some(&id) = order.faces.get(face) else {
+        return Err(Error::Argument);
+    };
+    order.faces = vec![id];
+    points_inside(body, &order)?.into_iter().next().ok_or(Error::Argument)
+}
+
 fn finished(body: &Body) -> Result<()> {
     if body.kernel_left_unfinished() {
         return Err(Error::Internal("smlib_brep_face_points: the body was left unfinished by an earlier panic".to_owned()));

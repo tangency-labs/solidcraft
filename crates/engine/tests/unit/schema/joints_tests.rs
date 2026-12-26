@@ -1,4 +1,5 @@
 use cad_geom::det::DetMath;
+use cad_geom::vec_geom::Vec3Geom;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -2044,4 +2045,162 @@ fn joint_edit_keep_in_place_schema_and_contract() {
         assert!(!conforms(&schema, &schema, &invalid), "{invalid}");
         assert!(serde_json::from_value::<EditJointParams>(invalid).is_err());
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn edge_frame_of_a_loopback_held_body_stays_on_its_edge() {
+    use solidcraft_doc::joints::{Joint, JointOrigin, Snap, edge_snap, resolve_origin, solve};
+    use solidcraft_doc::{Document, ModelBody, ModelState};
+    use solidcraft_kernel as kernel;
+
+    // Kernel choice is process-wide; keep it out of the other joint tests.
+    const CHILD: &str = "SOLIDCRAFT_EDGE_FRAME_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["edge_frame_of_a_loopback_held_body_stays_on_its_edge", "--nocapture"])
+            .env(CHILD, "1")
+            .env("SOLIDCRAFT_KERNEL", "loopback")
+            .status()
+            .unwrap();
+        assert!(status.success(), "held-body joint test failed: {status}");
+        return;
+    }
+    let mut doc = Document::default();
+    let body = kernel::box_solid(Vec3::ZERO, Vec3::new(20.0, 30.0, 40.0)).unwrap();
+    assert!(body.held_body().is_some());
+    let points: Vec<_> = kernel::query::Query::of(&body).edge_points(0, 0.001).unwrap().into_iter().map(|(_, p)| p).collect();
+    let pick = cad_geom::polyline::polyline_point_at(&points, 0.5).unwrap();
+    let mut st = ModelState::default();
+    st.bodies.push(ModelBody::new("Held".into(), body, 0));
+    let snap = edge_snap(&doc, &st, 0, pick, None, None).unwrap();
+    let component = doc.add_component(Some("Follower"), 0).unwrap();
+    let occurrence = doc.occurrence_of(component).unwrap().id;
+    // As a design saves it, so a field it does not name has its default.
+    let joint: Joint = serde_json::from_value(json!({
+        "id": 1,
+        "name": "J1",
+        "kind": "revolute",
+        "a": JointOrigin::new(0, snap.clone()),
+        "b": JointOrigin::new(occurrence, Snap::Point { point: Vec3::ZERO, z: None, x: None }),
+        "values": [0.0],
+        "limits": [null],
+    }))
+    .unwrap();
+    doc.assembly.joints.push(joint);
+    let solution = solve(&doc, &st);
+    assert!(solution.errors.is_empty(), "{:?}", solution.errors);
+    let m = resolve_origin(&doc, &st, &JointOrigin::new(0, snap)).unwrap();
+    let origin = Vec3::new(m[3][0], m[3][1], m[3][2]);
+    assert!(points.windows(2).any(|w| origin.dist_to_segment(w[0], w[1]) < 1e-9));
+}
+
+/// `fixture`, saved by the 0.69.0 release CLI: a grounded panel and `part` fixed at the middle of
+/// one of its edges. `want` is the part's placement: where its own x, y and z point, and its
+/// origin. It must stay there on opening and through a solve.
+fn a_part_on_an_edge_stays_where_0_69_0_saved_it(fixture: &str, part: &str, want: [[f64; 3]; 4]) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(fixture);
+    let mut s = Session::default();
+    s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+    let check = |s: &Session, when: &str| {
+        let placed = s.doc.occurrences.iter().find(|o| o.name == part).expect("the joined part");
+        for (got, want) in placed.transform.iter().zip(&want) {
+            for (got, want) in got.iter().zip(want) {
+                assert!((got - want).abs() < 1e-9, "{fixture} {when}: {:?}", placed.transform);
+            }
+        }
+    };
+    check(&s, "opened");
+    let solved = s.execute("joint.solve", &json!({})).unwrap();
+    assert_eq!(solved["errors"], json!([]), "{fixture}: {solved}");
+    check(&s, "solved");
+}
+
+/// The right edge (x = 360, y 100 to 200) of a 60 x 100 cutout in a 400 x 300 x 2 panel. The top's
+/// centroid is at x = (200 * 120000 - 330 * 6000) / 114000 = 193.2, across the cutout from the
+/// material beside that edge. The edge frame's y is the centroid's side, -X, so its x is +Y; the
+/// peg faces it, so its own x is -X and its y is +Y.
+#[test]
+fn a_joint_on_a_cutout_edge_saved_by_0_69_0_keeps_its_part_in_place() {
+    a_part_on_an_edge_stays_where_0_69_0_saved_it(
+        "joint-cutout-edge-0.69.0.sc",
+        "Peg:1",
+        [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0], [360.0, 150.0, 2.0]],
+    );
+}
+
+/// The inner edge (y = 50, x 50 to 400) of an L: 400 x 50 along X and 50 x 250 above it. The top's
+/// centroid is at y = (25 * 20000 + 175 * 12500) / 32500 = 82.7, off the material beside that
+/// edge. The edge frame's y is +Y, so its x is +X; the peg's own x is +Y and its y is +X.
+#[test]
+fn a_joint_on_an_inner_corner_edge_saved_by_0_69_0_keeps_its_part_in_place() {
+    a_part_on_an_edge_stays_where_0_69_0_saved_it(
+        "joint-inner-corner-edge-0.69.0.sc",
+        "Peg:1",
+        [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [225.0, 50.0, 2.0]],
+    );
+}
+
+/// The inner edge (y = 10, x 20 to 80) of a U: a 100 x 100 x 10 plate with 60 x 90 cut from its
+/// middle. The top's centroid is at y = (50 * 10000 - 55 * 5400) / 4600 = 44.1, across the opening
+/// from the material beside that edge. A 20 x 10 x 6 bracket, made with its corner at y = 500,
+/// stands on that edge by the middle (10, 505, 0) of its bottom: turned a quarter, its x runs along
+/// +Y and its y along -X, so its origin is at (50 + 505, 10 - 10, 10).
+#[test]
+fn a_joint_on_the_inner_edge_of_a_u_saved_by_0_69_0_keeps_its_part_in_place() {
+    a_part_on_an_edge_stays_where_0_69_0_saved_it(
+        "joint-u-inner-edge-0.69.0.sc",
+        "Bracket:1",
+        [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [555.0, 0.0, 10.0]],
+    );
+}
+
+/// A 200 x 10 x 6 bracket whose bottom is joined at (100, 505, 0) to the middle of the top rim of
+/// a radius 12 cylinder, saved by 0.69.0. The rim starts at r (c, s), so its middle is -r (c, s),
+/// where the tangent with its left towards the centre is (s, -c). The bracket's own -y goes along
+/// that x, so its x goes to (c, s) and its y to (-s, c), and its origin is the middle less its turned
+/// (100, 505, 0). 0.69.0 took the tangent from a display chord ending there, half a chord away.
+#[test]
+fn a_joint_on_a_rim_saved_by_0_69_0_keeps_its_chord_direction_until_picked_again() {
+    const FIXTURE: &str = "joint-cylinder-rim-edge-0.69.0.sc";
+    let saved = [
+        [0.7911631301906545, 0.6116051842708051, 0.0],
+        [-0.6116051842708051, 0.7911631301906545, 0.0],
+        [0.0, 0.0, 1.0],
+        [219.92988671979543, -467.6027665204831, 10.0],
+    ];
+    a_part_on_an_edge_stays_where_0_69_0_saved_it(FIXTURE, "Bracket:1", saved);
+
+    let (c, s) = (9.814418317895727 / 12.0, 6.904867347122086 / 12.0);
+    let exact = [[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0], [-112.0 * c + 505.0 * s, -112.0 * s - 505.0 * c, 10.0]];
+    let open = || {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(FIXTURE);
+        let mut session = Session::default();
+        session.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+        session
+    };
+    let check = |session: &Session, want: &[[f64; 3]; 4], when: &str| {
+        let placed = session.doc.occurrences.iter().find(|o| o.name == "Bracket:1").expect("the joined part");
+        for (got, want) in placed.transform.iter().zip(want) {
+            for (got, want) in got.iter().zip(want) {
+                assert!((got - want).abs() < 1e-9, "{when}: {:?}", placed.transform);
+            }
+        }
+    };
+    let rim = json!({"occurrence": "Panel", "edge": [12, 0, 10]});
+
+    let mut session = open();
+    session.execute("joint.edit", &json!({"joint": "J", "name": "Rim", "offset": 0})).unwrap();
+    session.execute("joint.solve", &json!({})).unwrap();
+    check(&session, &saved, "edited, the edge left as it was");
+    session.execute("joint.edit", &json!({"joint": "Rim", "a": rim})).unwrap();
+    check(&session, &exact, "picked again");
+
+    let mut session = open();
+    session.execute("joint.delete", &json!({"joint": "J"})).unwrap();
+    // Picks are in the world: the bracket's (100, 505, 0) is where 0.69.0 put it, at the rim's middle.
+    let bottom = json!({"occurrence": "Bracket", "face": [-9.814418317895727, -6.904867347122085, 10.0]});
+    session.execute("joint.create", &json!({"type": "rigid", "a": rim, "b": bottom})).unwrap();
+    session.execute("joint.solve", &json!({})).unwrap();
+    check(&session, &exact, "made new");
 }

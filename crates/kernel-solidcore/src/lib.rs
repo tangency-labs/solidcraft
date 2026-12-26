@@ -444,6 +444,7 @@ pub use curvature_comb::comb_edge_near;
 pub use curvature_comb::edge_closest_point;
 pub use curvature_comb::edge_comb;
 pub use curvature_comb::edge_distance;
+pub use curvature_comb::edge_half_length;
 pub use curvature_comb::edge_middle;
 pub use curvature_comb::edge_middle_offset;
 pub use curvature_comb::face_min_radius;

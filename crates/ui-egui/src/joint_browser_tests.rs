@@ -901,7 +901,8 @@ fn a_hovered_joint_lights_the_edges_it_was_picked_on() {
     let doc = std::sync::Arc::make_mut(&mut h.app.session.doc);
     let joint = doc.assembly.joints.iter_mut().find(|j| j.id == hinge).unwrap();
     for (side, edge) in [(&mut joint.a, edge_a), (&mut joint.b, edge_b)] {
-        side.snap = Snap::Edge { pick: cad_values::Vec3::new(0.0, 0.0, 0.0), edge: Some(edge), face: None, corner: None, axis: None };
+        side.snap =
+            Snap::Edge { pick: cad_values::Vec3::new(0.0, 0.0, 0.0), edge: Some(edge), face: None, corner: None, axis: None, exact_tangent: true };
     }
     let lit = crate::joint_references::references(&h.app, hinge);
     assert!(lit.len() == 2 && lit.iter().all(|x| matches!(x, solidcraft_engine::Sel::Edge { .. })), "one edge for each side: {lit:?}");

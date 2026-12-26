@@ -39,6 +39,10 @@ pub fn segment_side(p: Vec2, a: Vec2, b: Vec2) -> f64 {
 /// for a line of no length.
 #[must_use]
 pub fn polyline_point_at(line: &[Vec3], t: f64) -> Option<Vec3> {
+    point_and_tangent_at(line, t).map(|(p, _)| p)
+}
+
+fn point_and_tangent_at(line: &[Vec3], t: f64) -> Option<(Vec3, Vec3)> {
     let total: f64 = pieces(line).map(|(a, b)| a.dist(b)).sum();
     if !(total > 0.0 && t.is_finite()) {
         return None;
@@ -48,11 +52,11 @@ pub fn polyline_point_at(line: &[Vec3], t: f64) -> Option<Vec3> {
     for (a, b) in pieces(line) {
         let l = a.dist(b);
         if l > 0.0 && acc + l >= goal {
-            return Some(a + (b - a) * ((goal - acc) / l));
+            return Some((a + (b - a) * ((goal - acc) / l), (b - a) / l));
         }
         acc += l;
     }
-    line.last().copied()
+    None
 }
 
 /// Where a point `end` stops along a sampled path (`line`, with its direction `tangents` at each
@@ -114,6 +118,23 @@ pub fn polyline_fraction_at(line: &[Vec3], at: Vec3) -> Option<f64> {
         acc += l;
     }
     best.map(|(_, f)| f.clamp(0.0, 1.0))
+}
+
+/// Half-length point and the direction of its segment.
+pub fn polyline_middle_frame(line: &[Vec3]) -> Option<(Vec3, Vec3)> {
+    point_and_tangent_at(line, 0.5)
+}
+
+/// Direction away from the end at `p`, ignoring repeated samples at that end.
+pub fn polyline_leaving(line: &[Vec3], p: Vec3, tolerance: f64) -> Option<Vec3> {
+    let (first, last) = (*line.first()?, *line.last()?);
+    if first.dist(p) <= tolerance {
+        (*line.iter().find(|q| q.dist(first) > tolerance * 0.5)? - first).normalized()
+    } else if last.dist(p) <= tolerance {
+        (*line.iter().rev().find(|q| q.dist(last) > tolerance * 0.5)? - last).normalized()
+    } else {
+        None
+    }
 }
 
 /// Whether a rail that ends at `last` can level off to the end of a path after leaving it at `p`

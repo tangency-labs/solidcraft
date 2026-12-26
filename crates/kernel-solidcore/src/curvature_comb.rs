@@ -574,6 +574,35 @@ pub fn face_min_radius(body: &Body, face: usize) -> Result<Option<(f64, Vec3)>> 
     })
 }
 
+/// Point and tangent at half the exact arc length.
+pub fn edge_half_length(body: &Body, edge: usize) -> Result<Option<(Vec3, Vec3)>> {
+    body.require_brep("an edge's half length")?;
+    let Some(curve) = body.edge_curve(edge) else { return Ok(None) };
+    half_length_on(&curve)
+}
+
+pub(crate) fn half_length_on(curve: &crate::EdgeCurve) -> Result<Option<(Vec3, Vec3)>> {
+    let [a, b] = curve.interval();
+    match curve.kind() {
+        crate::EdgeCurveKind::Line => {
+            let Some(along) = curve.tangent(0.5 * (a + b)) else { return Ok(None) };
+            return Ok(curve.point(a).zip(curve.point(b)).map(|(p, q)| (cad_geom::frame::line_middle(p, q), along)));
+        }
+        crate::EdgeCurveKind::Circle { center, axis, span, .. } => {
+            return Ok(curve.point(a).zip(curve.tangent(a)).map(|(start, tangent)| {
+                let mid = cad_geom::path::rotate_about(start, center, axis.vec(), span * 0.5);
+                let along = cad_geom::path::rotate_about(tangent, Vec3::ZERO, axis.vec(), span * 0.5);
+                (mid, along)
+            }));
+        }
+        _ => {}
+    }
+    let Some(exact) = curve.exact() else { return Ok(None) };
+    let (_, samples) = solidcore_ops::curve::samples_at_fractions(exact.parameters(), Some(exact.interval), &[0.5])
+        .map_err(|e| KernelError::Failed(format!("edge half length: {e}")))?;
+    Ok(samples.first().and_then(|s| s.tangent.map(|t| (Vec3::new(s.point[0], s.point[1], s.point[2]), Vec3::new(t[0], t[1], t[2])))))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

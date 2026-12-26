@@ -121,8 +121,8 @@ pub(crate) fn face_point(body: &Body, face: usize) -> Result<Vec3> {
         Some(order) if !order.faces.is_empty() => order.faces.iter().position(|&f| f == face).unwrap_or(face),
         _ => face,
     };
-    let pts = sb.face_points().map_err(|e| failed("face_points", e))?;
-    let p = pts.get(smlib_face).copied().ok_or_else(|| KernelError::Failed(format!("untrim: face {face} has no internal point")))?;
+    // Only this face's point: the whole body's points cost one solve per face (#33070).
+    let p = sb.face_point(smlib_face).map_err(|e| failed("face_point", e))?;
     Ok(Vec3::new(p[0], p[1], p[2]))
 }
 
@@ -181,6 +181,16 @@ mod tests {
     /// The plate's top with every hole taken away is the whole 40 × 20 rectangle, one face with
     /// no inner loops; one hole taken away leaves two (area 800 − 2 · 4π); the face's own loops
     /// are kept by identity. Nothing to take away is refused.
+    #[test]
+    fn one_face_point_is_the_point_the_whole_body_gives_for_it() {
+        let b = plate();
+        let all = face_points(&b).unwrap();
+        assert_eq!(all.len(), b.face_count());
+        for (face, p) in all.iter().enumerate() {
+            assert_eq!(face_point(&b, face).unwrap(), *p, "face {face}");
+        }
+    }
+
     #[test]
     fn plate_with_three_holes_untrimmed_to_its_rectangle() {
         let b = plate();

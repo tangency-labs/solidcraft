@@ -7455,3 +7455,56 @@ mod section_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod joint_frame_tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct Reparameterised;
+
+    impl solidcraft_kernel_api::HeldCurve for Reparameterised {
+        fn interval(&self) -> [f64; 2] {
+            [10.0, 20.0]
+        }
+        fn point(&self, t: f64) -> Option<[f64; 3]> {
+            Some([(t - 10.0) * 0.4, 0.0, 0.0])
+        }
+        fn tangent(&self, t: f64) -> Option<[f64; 3]> {
+            assert_eq!(t, 15.0); // Asked for in the held parameter.
+            Some([1.0, 0.0, 0.0])
+        }
+        fn kind(&self) -> solidcraft_kernel_api::HeldCurveKind {
+            solidcraft_kernel_api::HeldCurveKind::Other
+        }
+        fn exact(&self) -> Option<solidcraft_kernel_api::EdgeExact> {
+            Some(solidcraft_kernel_api::EdgeExact {
+                curve: Curve::Polyline { points: vec![[0.0, 0.0, 0.0], [4.0, 0.0, 0.0]] },
+                form: None,
+                interval: [0.0, 1.0],
+            })
+        }
+    }
+
+    #[test]
+    fn edge_half_length_uses_the_exact_interval() {
+        let curve = EdgeCurve(EdgeCurveForm::Held(Box::new(Reparameterised)));
+        let (point, tangent) = crate::curvature_comb::half_length_on(&curve).unwrap().unwrap();
+        // A straight four-unit polyline has its half-length point at x=2.
+        assert!(point.dist(Vec3::new(2.0, 0.0, 0.0)) < 1e-9);
+        assert_eq!(tangent, Vec3::X);
+    }
+
+    #[test]
+    fn joint_corner_frame_follows_the_trimmed_piece_at_both_kinks() {
+        use solidcore_ops::eval_curve::ExactCurve;
+        // The retained middle piece runs +X; the continuation at either end runs +Y.
+        let curve = ExactCurve::new(&Curve::Polyline { points: vec![[0.0, -1.0, 0.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]] }).unwrap();
+        for (interval, end, sign) in [([1.0, 2.0], false, 1.0), ([1.0, 2.0], true, -1.0), ([2.0, 1.0], false, -1.0), ([2.0, 1.0], true, 1.0)] {
+            let t = cad_geom::frame::inside_end(interval, end).unwrap();
+            let leaving = curve.jet(t).unwrap().tangent * sign;
+            let x = cad_geom::frame::planar_corner_x(Vec3::Z, leaving, Vec3::Y * sign).unwrap();
+            assert!(x.dist(leaving) < 1e-12, "{interval:?}, end={end}: {x:?}");
+        }
+    }
+}
