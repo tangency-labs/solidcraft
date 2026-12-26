@@ -1544,6 +1544,7 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `navigator_arrows` (default true: the custom view navigator has orbit and roll arrows around its body; also `view.navigator {arrows}`)
 - `navigator_fit` (default false: a view chosen on a view navigator also looks at the middle of the model from the one distance that fits its bounding sphere in the free part of the view, at `home_fit_size`; Home and an opened design use the same zoom and centre while it is on, so views chosen after them only turn; #10091)
 - `navigator_home` (default true: the custom view navigator has a Home button beside it; also `view.navigator {home}`)
+- `navigator_size` (`small`, `normal` (default), `large`, `extra_large`: how large the view navigator is drawn, also in its right-click menu; a size the view has no room for is drawn one or two steps smaller, down to `normal`, and a value this version doesn't know loads as `normal`; #38988)
 - `navigator_style` (`axes` (default), `custom`: the body chosen with `view.navigator`, the signed axes until one is chosen; a value this version doesn't know loads as `axes`)
 - `navigator_turn_around` (default true: show the axes navigator's Turn Around button; false restores the previous layout)
 - `navigator_texture` (`themed` (default): the custom view navigator in the theme's navigator colours; `modeled`: in its body's own appearance and edge colour)

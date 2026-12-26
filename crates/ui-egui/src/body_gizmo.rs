@@ -346,7 +346,8 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, shown: cra
     let ppp = ui.ctx().pixels_per_point();
     let px = ((2.0 * radius * ppp).ceil().max(1.0) as usize).min(MAX_PIXELS);
     let side = px * SS;
-    let image = Rect::from_center_size(c, vec2(px as f32, px as f32) / ppp);
+    // Past the largest raster the picture is stretched, so the body keeps filling its disc.
+    let image = Rect::from_center_size(c, egui::Vec2::splat((px as f32 / ppp).max(2.0 * radius)));
     let step = image.width() / side as f32;
     let hover = (!dragging)
         .then(|| ui.input(|i| i.pointer.hover_pos()))

@@ -344,7 +344,10 @@ fn a_bar_on_the_top_edge_sits_under_the_top_and_keeps_the_corner_controls_below_
                 let layout =
                     crate::viewport_layout::Layout::with_content(canvas, canvas, &[], 1.0, crate::prefs::NavigatorStyle::Custom, corner, bar.rect);
                 // The axis view keeps its full size: on top, it moves down past the bar instead.
-                assert_eq!(layout.axis_view.width(), crate::viewport::axis_view_size(crate::prefs::NavigatorStyle::Custom));
+                assert_eq!(
+                    layout.axis_view.width(),
+                    crate::viewport::axis_view_size(crate::prefs::NavigatorStyle::Custom, crate::prefs::NavigatorSize::Normal)
+                );
                 assert!(!layout.axis_view.intersect(bar.rect).is_positive(), "{position:?} {edge:?}");
                 assert!(!layout.confirm.intersect(bar.rect).is_positive(), "{position:?} {edge:?}");
                 assert!(!layout.confirm.intersect(layout.axis_view).is_positive(), "{position:?} {edge:?}");

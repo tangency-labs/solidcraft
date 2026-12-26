@@ -4806,6 +4806,7 @@ mod tests {
             "ui.setHome",
             "ui.navigatorStyle",
             "ui.navigatorPosition",
+            "ui.navigatorSize",
             "ui.navPreset",
             "ui.findJoint",
             "ui.newView",

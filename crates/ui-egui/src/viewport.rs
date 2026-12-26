@@ -9856,11 +9856,33 @@ pub(crate) fn section_clip(
 }
 
 /// Space kept free at the top right of the viewport for the axis view (docked dialogs start below).
-pub(crate) fn axis_view_size(style: crate::prefs::NavigatorStyle) -> f32 {
-    match style {
+pub(crate) fn axis_view_size(style: crate::prefs::NavigatorStyle, size: crate::prefs::NavigatorSize) -> f32 {
+    let normal = match style {
         crate::prefs::NavigatorStyle::Axes => 116.0,
         crate::prefs::NavigatorStyle::Custom => navigator_controls::SIZE,
+    };
+    normal * size.scale()
+}
+
+/// The navigator for `view`, in the corner and size its menu sets. Where a larger one would take
+/// more than half of the view's shorter side, or the share a small window leaves it
+/// ([`crate::small_window::navigator_shown`]), the next smaller size stands in, down to Normal: a
+/// navigator hidden for its size would take the menu that sets the size with it.
+pub(crate) fn navigator(app: &SolveApp, ctx: &egui::Context, view: Rect) -> crate::viewport_layout::Navigator {
+    let (window, room) = (ctx.content_rect().size(), crate::shell::panel_bounds(app, view).size());
+    let mut navigator = crate::viewport_layout::Navigator {
+        style: crate::view_gizmo::style(app),
+        position: app.preferences.navigator_position,
+        size: app.preferences.navigator_size,
+    };
+    while let Some(smaller) = navigator.size.smaller() {
+        let extent = navigator.extent();
+        if extent <= room.min_elem() / 2.0 && crate::small_window::navigator_shown(window, room, extent) {
+            break;
+        }
+        navigator.size = smaller;
     }
+    navigator
 }
 // Keep command panels anchored independently of the navigator's display size.
 pub const AXIS_VIEW_CLEARANCE: f32 = 168.0;
@@ -17814,24 +17836,23 @@ pub(crate) fn refresh_layout(app: &mut SolveApp, ctx: &egui::Context) {
                 return;
             };
             let navigation = if app.ui.show_navigation_bar { crate::navigation_bar_view::measured(app, ctx, rect).rect } else { Rect::NOTHING };
-            let style = crate::view_gizmo::style(app);
+            let navigator = navigator(app, ctx, rect);
             // A small window's view shows the navigator only while it takes a third of its shorter side.
             let fits =
-                crate::small_window::navigator_shown(ctx.content_rect().size(), crate::shell::panel_bounds(app, rect).size(), axis_view_size(style));
+                crate::small_window::navigator_shown(ctx.content_rect().size(), crate::shell::panel_bounds(app, rect).size(), navigator.extent());
             let axis = crate::navigation_bar_view::canvas_caps(app).orbit && fits;
-            let position = app.preferences.navigator_position;
             let (usable, full) = usable;
             let layout = if app.viewport.card {
-                crate::viewport_layout::Layout::host_with_axis_at(rect, &usable, style, position, egui::Vec2::ZERO, navigation, axis)
+                crate::viewport_layout::Layout::host_with_axis_at(rect, &usable, navigator, egui::Vec2::ZERO, navigation, axis)
             } else if let Some(confirm) = app.viewport.host_confirm {
-                crate::viewport_layout::Layout::host_with_retained_confirm_at(rect, &usable, style, position, confirm, navigation, axis)
+                crate::viewport_layout::Layout::host_with_retained_confirm_at(rect, &usable, navigator, confirm, navigation, axis)
             } else {
-                crate::viewport_layout::Layout::host_with_axis_at(rect, &usable, style, position, crate::view_confirm::size(app), navigation, axis)
+                crate::viewport_layout::Layout::host_with_axis_at(rect, &usable, navigator, crate::view_confirm::size(app), navigation, axis)
             };
-            let layout = if position == crate::prefs::NavigatorPosition::TopRight {
+            let layout = if navigator.position == crate::prefs::NavigatorPosition::TopRight {
                 let beside = crate::shell::navigator_clears(app)
                     .into_iter()
-                    .chain(crate::shell::collapsed_in_corner(app, rect, axis_view_size(style)))
+                    .chain(crate::shell::collapsed_in_corner(app, rect, navigator.extent()))
                     .reduce(|a, b| if b.left() < a.left() { b } else { a });
                 layout.axis_left_of(beside)
             } else {
@@ -17849,8 +17870,7 @@ pub(crate) fn refresh_layout(app: &mut SolveApp, ctx: &egui::Context) {
             rect,
             &[],
             ctx.pixels_per_point(),
-            app.preferences.navigation.navigator_style,
-            app.preferences.navigator_position,
+            navigator(app, ctx, rect),
             crate::view_confirm::size(app),
             navigation,
         ));
@@ -17868,8 +17888,7 @@ pub(crate) fn axis_home(
 ) -> Option<(solidcraft_engine::panels::LogicalRect, solidcraft_engine::panels::LogicalRect)> {
     // The render workspace keeps its approved fixed layout: the stage's inspector
     // stays level with its browser.
-    let position = app.preferences.navigator_position;
-    if !position.is_top()
+    if !app.preferences.navigator_position.is_top()
         || !compass_enabled(app)
         || !crate::navigation_bar_view::canvas_caps(app).orbit
         || crate::view_tiles::shown(app)
@@ -17879,12 +17898,12 @@ pub(crate) fn axis_home(
     }
     let usable = crate::panel_runtime::resolve_usable_region(crate::panel_runtime::logical_rect(domain), chrome).ok()?;
     let navigation = if app.ui.show_navigation_bar { crate::navigation_bar_view::measured(app, ctx, domain).rect } else { Rect::NOTHING };
-    let style = crate::view_gizmo::style(app);
+    let navigator = navigator(app, ctx, domain);
     let corners = [Some(egui::Vec2::ZERO), app.preferences.view_confirm_corner.then(crate::view_confirm::shown_size)];
     let places: Vec<_> = corners
         .into_iter()
         .flatten()
-        .map(|corner| crate::viewport_layout::Layout::host_at(domain, &usable, style, position, corner, navigation).axis_view)
+        .map(|corner| crate::viewport_layout::Layout::host_at(domain, &usable, navigator, corner, navigation).axis_view)
         .filter(|place| place.is_positive() && place.is_finite())
         .collect();
     let alone = *places.first()?;
@@ -17984,19 +18003,25 @@ pub(crate) fn show_card_controls(app: &mut SolveApp, ui: &mut egui::Ui, rect: Re
 
 /// Orientation controls share the layout reservation used by model fitting.
 fn axis_center(app: &SolveApp, rect: Rect) -> Pos2 {
-    let c = axis_rect(app, rect).center();
+    let axis = axis_rect(app, rect);
+    let c = axis.center();
     // The compass sits a little closer to the outer vertical edge in its reserved box;
     // the box itself is unchanged.
     if crate::view_gizmo::style(app) == crate::prefs::NavigatorStyle::Axes {
-        let lift = if app.preferences.navigator_position.is_top() { -AXIS_CENTER_LIFT } else { AXIS_CENTER_LIFT };
-        c + vec2(0.0, lift)
+        let lift = AXIS_CENTER_LIFT * compass_scale(axis);
+        c + vec2(0.0, if app.preferences.navigator_position.is_top() { -lift } else { lift })
     } else {
         c
     }
 }
 
-/// How far the signed-axis compass is lifted inside its reserved box.
+/// How far the signed-axis compass is lifted inside its reserved box, at Normal size.
 pub(crate) const AXIS_CENTER_LIFT: f32 = 4.0;
+
+/// How large the signed-axis compass is drawn in its reserved box `axis` (1: Normal size).
+fn compass_scale(axis: Rect) -> f32 {
+    axis.width() / axis_view_size(crate::prefs::NavigatorStyle::Axes, crate::prefs::NavigatorSize::Normal)
+}
 
 fn compass_enabled(app: &SolveApp) -> bool {
     let views = &app.docs.views;
@@ -18014,7 +18039,7 @@ pub(crate) fn axis_rect(app: &SolveApp, rect: Rect) -> Rect {
         .filter(|layout| layout.viewport == rect || layout.viewport == crate::render_workspace::camera_rect(app, rect))
         .map(|layout| app.viewport.axis_glide.unwrap_or(layout.axis_view))
         .unwrap_or_else(|| {
-            let size = axis_view_size(crate::view_gizmo::style(app));
+            let size = axis_view_size(crate::view_gizmo::style(app), app.preferences.navigator_size);
             let pos = app.preferences.navigator_position;
             let x = if pos.is_left() { rect.left() } else { rect.right() - size };
             let y = if pos.is_top() { rect.top() } else { rect.bottom() - size };
@@ -18023,7 +18048,7 @@ pub(crate) fn axis_rect(app: &SolveApp, rect: Rect) -> Rect {
     // The edge bar leaves the native caption controls visible over the canvas.
     app.shell.top_bar_overlays[2].filter(|caption| caption.intersects(axis)).map_or(axis, |caption| {
         let available = (rect.bottom() - axis.bottom()).max(0.0);
-        let offset = (caption.bottom() - axis.top() + AXIS_CENTER_LIFT).clamp(0.0, available);
+        let offset = (caption.bottom() - axis.top() + AXIS_CENTER_LIFT * compass_scale(axis)).clamp(0.0, available);
         axis.translate(vec2(0.0, offset))
     })
 }
@@ -18037,12 +18062,12 @@ fn view_axes(cam: &Camera) -> crate::view_compass::ViewAxes {
 /// Six signed world axes, sorted back to front so overlapping tips have one owner (for checks).
 #[cfg(test)]
 fn axis_tips(cam: &Camera, c: Pos2) -> Vec<crate::view_compass::Tip> {
-    crate::view_compass::tips(&view_axes(cam), c)
+    crate::view_compass::tips(&view_axes(cam), c, 1.0)
 }
 
 #[cfg(test)]
 fn axis_hit(tips: &[crate::view_compass::Tip], p: Pos2) -> Option<usize> {
-    crate::view_compass::hit(tips, p)
+    crate::view_compass::hit(tips, p, 1.0)
 }
 
 /// Dragging anywhere on the view navigator orbits about the selected origin or the camera target
@@ -18132,17 +18157,19 @@ pub(crate) fn axis_view(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, focus
 }
 
 fn signed_axis_view(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, focused_view: bool) {
-    if !axis_rect(app, rect).is_positive() || !axis_rect(app, rect).is_finite() {
+    let axis = axis_rect(app, rect);
+    if !axis.is_positive() || !axis.is_finite() {
         app.viewport.axis_drag = None;
         crate::scenario::publish_count("axis_view_highlights", 0.0);
         return;
     }
-    crate::scenario::publish_rect("axis_view:outer", axis_rect(app, rect));
+    crate::scenario::publish_rect("axis_view:outer", axis);
     let orbiting = axis_view_orbit(app, ui, rect, false);
     let dragging = ui.ctx().dragged_id().is_some() || ui.ctx().drag_stopped_id().is_some();
     let compass = crate::view_compass::Compass {
         clip: rect,
         centre: axis_center(app, rect),
+        scale: compass_scale(axis),
         axes: view_axes(&app.cam),
         hover: (!dragging)
             .then(|| ui.input(|i| i.pointer.hover_pos()))

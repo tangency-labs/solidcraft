@@ -375,6 +375,50 @@ impl NavigatorPosition {
     }
 }
 
+/// How large the view navigator is drawn (#38988).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NavigatorSize {
+    Small,
+    /// The size it always had. Also what a value this version doesn't know reads as (`lenient`).
+    #[default]
+    Normal,
+    Large,
+    ExtraLarge,
+}
+
+impl NavigatorSize {
+    pub const ALL: [Self; 4] = [Self::Small, Self::Normal, Self::Large, Self::ExtraLarge];
+
+    /// Times the Normal size.
+    pub fn scale(self) -> f32 {
+        match self {
+            Self::Small => 0.8,
+            Self::Normal => 1.0,
+            Self::Large => 1.5,
+            Self::ExtraLarge => 2.0,
+        }
+    }
+
+    /// The size to try where this one has no room: the next smaller one, down to Normal.
+    pub fn smaller(self) -> Option<Self> {
+        match self {
+            Self::ExtraLarge => Some(Self::Large),
+            Self::Large => Some(Self::Normal),
+            Self::Normal | Self::Small => None,
+        }
+    }
+
+    pub fn label_id(self) -> &'static str {
+        match self {
+            Self::Small => "view_gizmo.size_small",
+            Self::Normal => "view_gizmo.size_normal",
+            Self::Large => "view_gizmo.size_large",
+            Self::ExtraLarge => "view_gizmo.size_extra_large",
+        }
+    }
+}
+
 /// How the History at the left lists sketches (Preferences: "Sketches", #6489). The timeline
 /// along the bottom always keeps the creation order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -5821,6 +5865,36 @@ mod tests {
         app.preferences.navigator_position = NavigatorPosition::BottomLeft;
         defaults(&mut app, PAGE_NAVIGATION);
         assert_eq!(app.preferences.navigator_position, NavigatorPosition::TopRight);
+    }
+
+    /// #38988: the navigator's size is Normal until its menu sets another one, is kept, and a
+    /// value this version doesn't know reads as Normal.
+    #[test]
+    fn navigator_size_defaults_persists_validates_and_resets() {
+        assert_eq!(Prefs::default().navigator_size, NavigatorSize::Normal);
+        assert_eq!(serde_json::from_value::<Prefs>(json!({})).unwrap().navigator_size, NavigatorSize::Normal);
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        for (id, value) in [
+            ("small", NavigatorSize::Small),
+            ("large", NavigatorSize::Large),
+            ("extra_large", NavigatorSize::ExtraLarge),
+            ("normal", NavigatorSize::Normal),
+        ] {
+            let reply = control(&mut app, &json!({"navigator_size": id})).unwrap();
+            assert_eq!(reply["navigator_size"], id);
+            assert_eq!(app.preferences.navigator_size, value);
+            let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+            restored.load_prefs(&app.prefs());
+            assert_eq!(restored.preferences.navigator_size, value);
+        }
+        for invalid in [json!("huge"), json!(1.5), json!(true)] {
+            assert!(control(&mut app, &json!({"navigator_size": invalid})).is_err());
+            assert_eq!(app.preferences.navigator_size, NavigatorSize::Normal);
+            assert_eq!(lenient(&json!({"navigator_size": invalid, "length_decimals": 4})).navigator_size, NavigatorSize::Normal);
+        }
+        app.preferences.navigator_size = NavigatorSize::Large;
+        defaults(&mut app, PAGE_NAVIGATION);
+        assert_eq!(app.preferences.navigator_size, NavigatorSize::Normal);
     }
 
     #[test]
