@@ -242,7 +242,7 @@ pub(super) fn heights(
 
 /// Whether the faces at edge `e` meet at less than a half turn inside the body, at the middle
 /// of the edge.
-fn convex(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<bool> {
+pub(super) fn convex(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<bool> {
     // (as the void side sees it: there the faces' normals point out)
     for eu in edge::edgeuses(b, e, None, None)? {
         let region = eu1::faceuse(b, eu)?.map(|fu| eu1::faceuse_region(b, fu));

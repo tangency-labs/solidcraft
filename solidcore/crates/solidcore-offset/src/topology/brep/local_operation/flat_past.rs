@@ -27,7 +27,9 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::primitive::api_primitives::{create_box, create_cylinder_on, create_sphere};
-use crate::query::api_queries::{edge_closest_point, edge_inward};
+use crate::query::api_queries::{
+    edge_closest_point, edge_inward, edge_plane_crossings, PlaneCrossing,
+};
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::query::face::p1::point_on_face;
 use crate::surface::cylinder_circle::Cylinder;
@@ -43,6 +45,7 @@ use crate::topology::vertex;
 use crate::topology::{Brep, EdgeId, FaceId, LoopId, RegionId, VertexId};
 
 mod event;
+use event::convex;
 pub use event::{flat_event, FlatEvent};
 
 /// What [`offset_flat_past_neighbours`] did.
@@ -198,26 +201,32 @@ impl Bound {
         }
     }
 
-    /// Whether a face on the tool's surface with the outward normal `n` at its point `p` has its
-    /// solid on the inside of the tool.
-    fn fills_behind(&self, p: Point3, n: Vec3) -> bool {
-        let out = match *self {
+    /// The tool whose surface is `s`; `None` for one that is no plane, cylinder or ball.
+    fn of(s: &AnalyticSupport) -> Option<Self> {
+        match *s {
+            AnalyticSupport::Plane { placement, .. } => Some(Self::Behind {
+                at: placement.origin(),
+                z: placement.z_axis(),
+            }),
+            AnalyticSupport::Cylinder { placement, radius } => Some(Self::Round {
+                at: placement.origin(),
+                axis: placement.z_axis(),
+                radius,
+            }),
+            AnalyticSupport::Sphere { placement, radius } => Some(Self::Ball {
+                at: placement.origin(),
+                radius,
+            }),
+            _ => None,
+        }
+    }
+
+    /// The way out of the tool at the point `p` of its surface, not of unit length.
+    fn out_at(&self, p: Point3) -> Vec3 {
+        match *self {
             Self::Behind { z, .. } => z,
             Self::Round { at, axis, .. } => (p - at) - axis * (p - at).dot(axis),
             Self::Ball { at, .. } => p - at,
-        };
-        n.dot(out) > 0.0
-    }
-
-    /// How far the tool's surface faces along `n` where it is level with `p`, if it runs along
-    /// `line` there; `None` where it does not.
-    fn faces_along(&self, p: Point3, n: Vec3, line: Vec3) -> Option<f64> {
-        match *self {
-            Self::Behind { z, .. } => (z.dot(line).abs() <= 1e-12).then(|| z.dot(n)),
-            Self::Round { at, axis, .. } => {
-                (axis.dot(line).abs() >= 1.0 - 1e-12).then(|| (p - at).dot(n))
-            }
-            Self::Ball { .. } => None,
         }
     }
 
@@ -1338,298 +1347,444 @@ fn up_the_wall(m: &Moved<'_>, on: Option<&AnalyticSupport>, p: Point3, to: f64) 
     }
 }
 
-/// A point over the upper end of a wall that no moved face has an edge on.
-struct Foot {
-    /// The face the wall ends on.
-    on: FaceId,
-    /// The wall's outward normal, if it is flat and runs along the way of the move.
-    wall: Option<Vec3>,
-    /// The point, level with the new plane.
-    at: Point3,
-    /// Whether the way there starts in the solid: the wall comes to the old plane in a moved face.
-    under: bool,
-    /// Whether a tool covers the wall: from where it ends to the old plane it goes past one.
-    covered: bool,
+/// What stands over a wall in the old plane, by its faces: a hole or a pocket, or a post that
+/// leans out over the wall.
+struct Deck {
+    /// Whether it is a post, and not a hole.
+    solid: bool,
+    faces: Vec<FaceId>,
+    /// Their surfaces, each with whether the solid is on its inside.
+    bounds: Vec<(Bound, bool)>,
+    /// Whether every face of it has one there.
+    whole: bool,
+    /// The surfaces of those beside the moved faces: over the old plane it goes on between these.
+    above: Vec<Bound>,
+    /// The edges of the moved faces, each with whether it is one of the deck's.
+    rim: Vec<(EdgeId, bool)>,
 }
 
-/// Whether the way up from the `foot` of a wall, from the first of the `sides` of the tools to
-/// the second, can lead out of what is over that foot, with the wall back past it: from the void
-/// into the solid (a hole that closes), or from the solid into the void (a post that leans away).
-///
-/// Each of the two needs a surface that the way crosses with the other of them behind it. Out
-/// past the slanted side of a head there is none for a foot beside the shaft, which is in the void:
-/// that side has the solid before it and the void behind.
-///
-/// Nor does a surface that leaves the void bring a wall back that nothing beside the moved faces
-/// has covered, if it runs along the wall and comes from its solid side (the slanted side of a
-/// head, over an upright side of the hole along its axis): past it there is the void on both sides
-/// of the wall.
-fn turns_over(
-    k: &Kernel,
-    b: &Brep,
-    m: &Moved<'_>,
-    supports: &[AnalyticSupport],
-    tools: &[(Brep, Bound)],
-    foot: &Foot,
-    sides: [&[bool]; 2],
-) -> Result<bool> {
-    let [old, new] = sides;
-    // for each face on a surface that the way crosses, whether it leads into the solid there
-    let mut into = Vec::new();
-    // whether the foot is in the solid; where no tool stands for the face the wall ends on (a
-    // chamfer between it and the hole), as the wall comes to the old plane
-    let mut within = None;
-    for f in bp1::faces(b, None)? {
-        let Some(s) = face_ops::surface(b, f)?.and_then(AnalyticSupport::of) else {
-            continue;
-        };
-        for (((known, (_, bound)), was), is) in supports.iter().zip(tools).zip(old).zip(new) {
-            if (f != foot.on && was == is) || !same_surface(known, &s, m.tol) {
-                continue;
+impl Deck {
+    /// The deck of the face `side`: a hole goes on over hollow edges, a post over sharp ones, and
+    /// both over smooth ones, but not to a round that bends the other way (between a hole and a
+    /// wall it has cut).
+    fn of(k: &Kernel, b: &mut Brep, m: &Moved<'_>, side: FaceId, solid: bool) -> Result<Self> {
+        let (mut faces, mut next) = (vec![side], vec![side]);
+        let (mut bounds, mut whole, mut above) = (Vec::new(), true, Vec::new());
+        while let Some(g) = next.pop() {
+            match filled(k, b, g)? {
+                Some(known) => {
+                    bounds.push(known);
+                    above.extend(m.beside.contains(&g).then_some(known.0));
+                }
+                None => whole = false,
             }
-            let Some((at, n)) = outward(k, b, f)? else {
-                return Ok(true);
-            };
-            let inside = bound.fills_behind(at, n);
-            if f == foot.on {
-                within = Some(*was == inside);
-            }
-            if was != is {
-                let solid = *is == inside;
-                // the side of the wall that the surface comes from is the one it has left behind
-                let from = foot.wall.and_then(|n| {
-                    let out = bound.faces_along(foot.at, n, n.cross(m.n))?;
-                    Some(if *is { -out } else { out })
-                });
-                if solid || foot.covered || from.is_none_or(|x| x >= -m.tol) {
-                    into.push(solid);
+            for e in face4::edges(b, g, None, false, None)? {
+                for h in edge::faces(b, e, None)? {
+                    if faces.contains(&h) || m.picked.contains(&h) {
+                        continue;
+                    }
+                    let turn = edge_inward(k, b, e, g)? + edge_inward(k, b, e, h)?;
+                    let goes_on = if turn.length() > 1e-9 {
+                        convex(k, b, e)? == solid
+                    } else {
+                        filled(k, b, h)?.is_some_and(|(bound, fills)| {
+                            fills == solid || matches!(bound, Bound::Behind { .. })
+                        })
+                    };
+                    if goes_on {
+                        faces.push(h);
+                        next.push(h);
+                    }
                 }
             }
         }
+        let mut rim = Vec::new();
+        for &f in m.picked {
+            for e in face4::edges(b, f, None, false, None)? {
+                for g in edge::faces(b, e, None)? {
+                    if !m.picked.contains(&g) {
+                        rim.push((e, faces.contains(&g)));
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            solid,
+            faces,
+            bounds,
+            whole,
+            above,
+            rim,
+        })
     }
-    let solid = within.unwrap_or(foot.under);
-    Ok(into.iter().any(|&x| x != solid))
+
+    /// For each of its surfaces that go on over the old plane, whether `p` is inside it.
+    fn above(&self, p: Point3, tol: f64) -> Vec<Option<bool>> {
+        let at = Extent3d::from_points(p, p);
+        self.above.iter().map(|b| b.side_of(&at, tol)).collect()
+    }
+
+    /// For each of its surfaces, whether `p` is on the side of the solid; `None` on the surface.
+    fn sides(&self, p: Point3, tol: f64) -> Vec<Option<bool>> {
+        let at = Extent3d::from_points(p, p);
+        let side = |(bound, fills): &(Bound, bool)| Some(bound.side_of(&at, tol)? == *fills);
+        self.bounds.iter().map(side).collect()
+    }
+
+    /// Whether the way up from the end `p` of a wall to `q` in the old plane goes in under it.
+    fn covers(&self, p: Point3, q: Point3, tol: f64) -> bool {
+        let mut ways = self.sides(p, tol).into_iter().zip(self.sides(q, tol));
+        !self.whole || ways.any(|(p, q)| q == Some(self.solid) && p != q)
+    }
+
+    /// Whether that way goes in under it and comes out just at `q`: a hole through the very edge of
+    /// the wall and the old plane.
+    fn touches(&self, p: Point3, q: Point3, tol: f64) -> bool {
+        let half = self.sides(p + (q - p) * 0.5, tol).into_iter();
+        let mut ways = half.zip(self.sides(q, tol));
+        ways.any(|(half, q)| q.is_none() && half == Some(self.solid))
+    }
 }
 
-/// A wall that no moved face has an edge on, and that ends on the side of a hole beside them, or on
-/// what is left between the two (a chamfer, a ledge, the other sides of the hole).
+/// The surface of the face `f`, and whether the solid is on its inside.
+fn filled(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<(Bound, bool)>> {
+    let on = face_ops::surface(b, f)?.and_then(AnalyticSupport::of);
+    let (Some(bound), Some((at, n))) = (on.as_ref().and_then(Bound::of), outward(k, b, f)?) else {
+        return Ok(None);
+    };
+    Ok(Some((bound, bound.out_at(at).dot(n) > 0.0)))
+}
+
+/// A wall that ends on the way up at a deck, or on what is between the two (a chamfer, a ledge).
 struct Hidden {
-    wall: FaceId,
+    face: FaceId,
     on: Option<AnalyticSupport>,
-    /// The edges it ends at on the way up, each with the face across.
-    ends: Vec<(EdgeId, FaceId)>,
+    bound: Option<(Bound, bool)>,
+    /// Its outward normal at its middle.
+    n: Vec3,
+    /// Whether a moved face has an edge on it elsewhere: it is known to go up to the old plane.
+    beside: bool,
+    /// Whether it is a wall of the hole itself, cut short by another: a pocket's, where a hole
+    /// along it ends flush with the pocket.
+    within: bool,
+    /// The edges it ends at, each with whether the face across has the solid over it.
+    ends: Vec<(EdgeId, bool)>,
 }
 
-/// The walls hidden by the hole whose `side` is beside the moved faces, and all of the hole's side:
-/// its seam may part it in two faces, and only one of them be beside the moved ones.
+impl Hidden {
+    /// The way out of it at its point `p`.
+    fn outward(&self, p: Point3) -> Vec3 {
+        match &self.bound {
+            Some((bound, true)) => bound.out_at(p),
+            Some((bound, false)) => bound.out_at(p) * -1.0,
+            None => self.n,
+        }
+    }
+}
+
+/// The walls that end at the `deck` on the way up, or on what is between the two.
 ///
-/// From face to face, but not past a face beside the moved ones, which the cells know, nor past a
-/// flat that faces against the move: over that the body is solid, whatever ends on it.
-fn hidden_by(
-    k: &Kernel,
-    b: &mut Brep,
-    m: &Moved<'_>,
-    side: FaceId,
-    s: &AnalyticSupport,
-) -> Result<(Vec<Hidden>, Vec<FaceId>)> {
+/// From face to face, but not past a face beside the moved ones, which the cells know.
+fn hidden_by(k: &Kernel, b: &mut Brep, m: &Moved<'_>, deck: &Deck) -> Result<Vec<Hidden>> {
     let mut hidden: Vec<Hidden> = Vec::new();
-    let mut hole = vec![side];
-    let mut seen = vec![side];
-    let mut next = vec![side];
+    let (mut seen, mut next) = (deck.faces.clone(), deck.faces.clone());
     while let Some(g) = next.pop() {
+        let roof =
+            !deck.faces.contains(&g) && outward(k, b, g)?.is_some_and(|(_, n)| n.dot(m.n) < -1e-9);
         for e in face4::edges(b, g, None, false, None)? {
             for h in edge::faces(b, e, None)? {
                 if h == g || m.picked.contains(&h) {
                     continue;
                 }
-                let on = face_ops::surface(b, h)?.and_then(AnalyticSupport::of);
-                let ours = on.is_some_and(|on| same_surface(&on, s, m.tol));
-                if m.beside.contains(&h) && !ours {
+                let Some((_, n)) = outward(k, b, h)? else {
                     continue;
-                }
-                let flat = match on {
-                    Some(AnalyticSupport::Plane { placement, .. })
-                        if placement.z_axis().dot(m.n).abs() >= 1.0 - 1e-9 =>
-                    {
-                        Some(outward(k, b, h)?.is_some_and(|(_, n)| n.dot(m.n) > 0.0))
-                    }
-                    _ => None,
                 };
-                if flat == Some(false) {
-                    continue;
-                }
-                if !seen.contains(&h) {
+                let beside = m.beside.contains(&h);
+                if !seen.contains(&h) && !beside {
                     seen.push(h);
                     next.push(h);
-                    if ours {
-                        hole.push(h);
-                    }
                 }
-                if ours || flat.is_some() || edge_inward(k, b, e, h)?.dot(m.n) >= -1e-9 {
+                let on = face_ops::surface(b, h)?.and_then(AnalyticSupport::of);
+                let flat = matches!(on, Some(AnalyticSupport::Plane { .. }))
+                    && n.dot(m.n).abs() >= 1.0 - 1e-9;
+                // (the floor of a pocket is no wall that the pocket hides)
+                let within = deck.faces.contains(&h) && !deck.solid;
+                let own = if within {
+                    beside || !convex(k, b, e)?
+                } else {
+                    beside && deck.faces.contains(&h)
+                };
+                if flat || own || edge_inward(k, b, e, h)?.dot(m.n) >= -1e-9 {
                     continue;
                 }
-                match hidden.iter_mut().find(|w| w.wall == h) {
-                    Some(w) if w.ends.contains(&(e, g)) => {}
-                    Some(w) => w.ends.push((e, g)),
+                match hidden.iter_mut().find(|wall| wall.face == h) {
+                    Some(wall) if wall.ends.contains(&(e, roof)) => {}
+                    Some(wall) => wall.ends.push((e, roof)),
                     None => hidden.push(Hidden {
-                        wall: h,
+                        face: h,
                         on,
-                        ends: vec![(e, g)],
+                        bound: filled(k, b, h)?,
+                        n,
+                        beside,
+                        within,
+                        ends: vec![(e, roof)],
                     }),
                 }
             }
         }
     }
-    Ok((hidden, hole))
+    Ok(hidden)
+}
+
+/// Whether on the side `way` of `from`, a point of the old plane under the `deck`, there can be
+/// the void, and whether there can be the solid, were the deck not there.
+///
+/// Up to the first edge of the moved faces that way it is as at `from` if that edge is not one of
+/// the deck's, and the opposite if it is. From there back, each of the `walls` under the deck has
+/// the void before it and the solid behind: for certain one that is beside the moved faces
+/// elsewhere and ends no lower than the wall asked about, at `height` over the old plane (one that
+/// ends lower may have ended at a step before that wall); any other may, or may have ended under
+/// the deck.
+fn can_be(
+    k: &Kernel,
+    b: &Brep,
+    m: &Moved<'_>,
+    deck: &Deck,
+    walls: &[Hidden],
+    (from, way, height): (Point3, Vec3, f64),
+) -> Result<[bool; 2]> {
+    let line = way.cross(m.n);
+    let (mut far, mut ours) = (f64::INFINITY, false);
+    for &(e, own) in &deck.rim {
+        for hit in edge_plane_crossings(k, b, e, from, line)? {
+            let ends = match hit {
+                PlaneCrossing::Point(p) => [p.point; 2],
+                PlaneCrossing::Along { start, end } => [start.point, end.point],
+            };
+            for t in ends.map(|p| (p - from).dot(way)) {
+                if t > m.tol && t < far {
+                    (far, ours) = (t, own);
+                }
+            }
+        }
+    }
+    let mut solid = deck.solid != ours;
+    let mut void = !solid;
+    // where the walls under the deck cross that way: how far, whether they face along it, and
+    // whether they are there for certain
+    let mut turns: Vec<(f64, bool, bool)> = Vec::new();
+    for wall in walls {
+        for &(e, _) in wall.ends.iter().filter(|(_, roof)| !roof) {
+            let curve = edge_curve(k, b, e)?;
+            let along = curve.natural_interval();
+            let at = |s: f64| -> Result<Option<(Point3, Point3)>> {
+                let p = curve.evaluate_point(k, along.evaluate(s))?;
+                Ok(up_the_wall(m, wall.on.as_ref(), p, 0.0).map(|q| (p, q)))
+            };
+            let past = |s: f64| -> Result<Option<bool>> {
+                Ok(at(s)?.map(|(_, q)| (q - from).dot(line) > 0.0))
+            };
+            for i in 0..STRETCHES {
+                let mut low = f64::from(i) / f64::from(STRETCHES);
+                let mut high = f64::from(i + 1) / f64::from(STRETCHES);
+                let (Some(first), Some(last)) = (past(low)?, past(high)?) else {
+                    continue;
+                };
+                if first == last {
+                    continue;
+                }
+                // (to the last bit of a parameter in 0..1)
+                for _ in 0..52 {
+                    let half = 0.5 * (low + high);
+                    if past(half)? == Some(first) {
+                        low = half;
+                    } else {
+                        high = half;
+                    }
+                }
+                if let Some((p, q)) = at(low)? {
+                    let t = (q - from).dot(way);
+                    if t > m.tol && t < far - m.tol && deck.covers(p, q, m.tol) {
+                        let certain = wall.beside && (p - from).dot(m.n) >= height - m.tol;
+                        turns.push((t, wall.outward(p).dot(way) > 0.0, certain));
+                    }
+                }
+            }
+        }
+    }
+    turns.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (_, along, certain) in turns {
+        let (before, behind) = if along {
+            (&mut void, &mut solid)
+        } else {
+            (&mut solid, &mut void)
+        };
+        if *before {
+            *behind = true;
+            *before = !certain;
+        }
+    }
+    Ok([void, solid])
 }
 
 /// Whether, on the way out, a hole beside the moved faces closes over a wall that none of them has
 /// an edge on: at the old plane the hole has taken all of that wall (the side of a tooth, drilled
 /// into at its corner, or a chamfer narrower than the hole through it). The wall would go on over
 /// the closed hole, and the cells, cut by the surfaces beside the moved faces alone, do not know
-/// it: the one there stands on both its sides, or on neither.
+/// it: the one there stands on both its sides, or on neither. A post that leans over a wall, and
+/// leans on until the wall is free of it, does the same.
 ///
-/// The hole gives such a wall free from an end, or between two holes, and by as little as the move
-/// goes past that place. So the line it comes to in the new plane is told whole, not at some points
-/// of it: in stretches, each halved until it lies to one side of every tool.
-///
-/// In the old plane there is no such wall: where its line passes there, the body is the same on
-/// both its sides. So it is where the line comes, on the way up, to a cell that it passes in the
-/// old plane too: a hole that is still open there, or the room over a step that the wall ends at
-/// beside the hole. Any other cell may have the wall in it, unless what the way there passes has
-/// nothing to do with it (the slanted side of a head, for a foot beside its shaft): [`turns_over`].
+/// Such a hole or post is a [`Deck`]. The faces told of here are those of a deck and those that
+/// end under it.
 fn passes_a_wall(
     k: &Kernel,
     b: &mut Brep,
     m: &Moved<'_>,
-    supports: &[AnalyticSupport],
     tools: &[(Brep, Bound)],
     cells: &mut [(Brep, Vec<bool>)],
     depth: f64,
 ) -> Result<bool> {
-    // the side of each tool that `p` is on; `None` for one whose surface it lies on
-    let sides = |p: Point3| -> Vec<Option<bool>> {
-        let at = Extent3d::from_points(p, p);
-        tools
-            .iter()
-            .map(|(_, bound)| bound.side_of(&at, m.tol))
-            .collect()
-    };
-    let mut told: Vec<FaceId> = Vec::new();
-    for &side in &m.beside {
-        let Some(s) = face_ops::surface(b, side)?
-            .and_then(AnalyticSupport::of)
-            .filter(|s| !runs_along(s, m.n))
-        else {
-            continue;
-        };
-        if told.contains(&side) {
-            continue;
-        }
-        let (walls, hole) = hidden_by(k, b, m, side, &s)?;
-        told.extend(hole);
-        for Hidden { wall, on, ends } in walls {
-            let out = match on {
-                Some(on @ AnalyticSupport::Plane { .. }) if runs_along(&on, m.n) => {
-                    outward(k, b, wall)?.map(|(_, n)| n)
-                }
-                _ => None,
-            };
-            // the cells its line passes in the old plane
-            let mut known: Vec<Vec<Option<bool>>> = Vec::new();
-            for e in face4::edges(b, wall, None, false, None)? {
-                let curve = edge_curve(k, b, e)?;
-                for i in 0..=STRETCHES {
-                    let s = f64::from(i) / f64::from(STRETCHES);
-                    let p = curve.evaluate_point(k, curve.natural_interval().evaluate(s))?;
-                    if let Some(p) = up_the_wall(m, on.as_ref(), p, 0.0) {
-                        let at = sides(p);
-                        if !at.contains(&None) && !known.contains(&at) {
-                            known.push(at);
-                        }
-                    }
+    for solid in [false, true] {
+        let mut told: Vec<FaceId> = Vec::new();
+        for &side in &m.beside {
+            if told.contains(&side) {
+                continue;
+            }
+            let deck = Deck::of(k, b, m, side, solid)?;
+            told.extend(&deck.faces);
+            let walls = hidden_by(k, b, m, &deck)?;
+            for wall in walls.iter().filter(|wall| !wall.beside) {
+                if comes_back(k, b, m, (&deck, &walls), wall, tools, cells, depth)? {
+                    return Ok(true);
                 }
             }
-            for (e, across) in ends {
-                let curve = edge_curve(k, b, e)?;
-                let along = curve.natural_interval();
-                let at = |s: f64, to: f64| -> Result<Option<Point3>> {
-                    let p = curve.evaluate_point(k, along.evaluate(s))?;
-                    Ok(up_the_wall(m, on.as_ref(), p, to))
-                };
-                let step = 1.0 / f64::from(STRETCHES);
-                let mut rest: Vec<[f64; 2]> = (0..STRETCHES)
-                    .map(|i| [f64::from(i) * step, f64::from(i + 1) * step])
-                    .collect();
-                while let Some([from, to]) = rest.pop() {
-                    let half = 0.5 * (from + to);
-                    let (Some(a), Some(over), Some(z)) =
-                        (at(from, depth)?, at(half, depth)?, at(to, depth)?)
-                    else {
-                        // it ends before the new plane, all along or up to a place in between
-                        if to - from > 1e-3 * step {
-                            rest.extend([[from, half], [half, to]]);
-                        }
-                        continue;
-                    };
-                    let way = z - a;
-                    let long = way.dot(way);
-                    let near = if long > 0.0 {
-                        a + way * ((over - a).dot(way) / long).clamp(0.0, 1.0)
-                    } else {
-                        a
-                    };
-                    let bow = (over - near).length();
-                    let spare = m.tol + bow;
-                    let mut new = Vec::new();
-                    let (mut crossed, mut held) = (false, false);
-                    for (_, bound) in tools {
-                        let [low, high] = bound.reach_of(a, z);
-                        held = held || (bow <= m.tol && low >= -m.tol && high <= m.tol);
-                        crossed = crossed || (low <= spare && high >= -spare);
-                        new.push(high < 0.0);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the `wall` can come out from under the `deck` before the new plane.
+///
+/// The deck gives a wall free from an end, or between two holes, and by as little as the move
+/// goes past that place. So the line it comes to in the new plane is told whole, not at some points
+/// of it: in stretches, each halved until it lies to one side of every tool and of every surface of
+/// the deck.
+///
+/// It does not come back where that line is in a cell that it passes in the old plane too, or
+/// between the same surfaces of the deck as a place under it there. Anywhere else it does if the
+/// body without the deck has the solid behind the wall and the void before it at the old plane
+/// ([`can_be`]): a wall that ends at a flat below that plane (a step, drilled along its corner) has
+/// the void on both sides there, and the floor of a leaning pocket the solid. A wall of the deck
+/// itself has both, and so has one that comes out just at the old plane.
+fn comes_back(
+    k: &Kernel,
+    b: &mut Brep,
+    m: &Moved<'_>,
+    (deck, walls): (&Deck, &[Hidden]),
+    wall: &Hidden,
+    tools: &[(Brep, Bound)],
+    cells: &mut [(Brep, Vec<bool>)],
+    depth: f64,
+) -> Result<bool> {
+    // the cells that its line passes in the old plane, and how that lies to the deck under it
+    let mut known: Vec<Vec<Option<bool>>> = Vec::new();
+    let mut under: Vec<Vec<Option<bool>>> = Vec::new();
+    for e in face4::edges(b, wall.face, None, false, None)? {
+        let curve = edge_curve(k, b, e)?;
+        for i in 0..=STRETCHES {
+            let s = f64::from(i) / f64::from(STRETCHES);
+            let p = curve.evaluate_point(k, curve.natural_interval().evaluate(s))?;
+            let Some(q) = up_the_wall(m, wall.on.as_ref(), p, 0.0) else {
+                continue;
+            };
+            let at = Extent3d::from_points(q, q);
+            let cell = tools.iter().map(|(_, bound)| bound.side_of(&at, m.tol));
+            known.push(cell.collect());
+            if deck.covers(p, q, m.tol) {
+                under.push(deck.above(q, m.tol));
+            }
+        }
+    }
+    for &(e, _) in &wall.ends {
+        let curve = edge_curve(k, b, e)?;
+        let along = curve.natural_interval();
+        let at = |s: f64, to: f64| -> Result<Option<Point3>> {
+            let p = curve.evaluate_point(k, along.evaluate(s))?;
+            Ok(up_the_wall(m, wall.on.as_ref(), p, to))
+        };
+        let step = 1.0 / f64::from(STRETCHES);
+        let mut rest: Vec<[f64; 2]> = (0..STRETCHES)
+            .map(|i| [f64::from(i) * step, f64::from(i + 1) * step])
+            .collect();
+        while let Some([from, to]) = rest.pop() {
+            let half = 0.5 * (from + to);
+            let (Some(a), Some(over), Some(z)) =
+                (at(from, depth)?, at(half, depth)?, at(to, depth)?)
+            else {
+                // it ends before the new plane, all along or up to a place in between
+                if to - from > 1e-3 * step {
+                    rest.extend([[from, half], [half, to]]);
+                }
+                continue;
+            };
+            let way = z - a;
+            let long = way.dot(way);
+            let near = if long > 0.0 {
+                a + way * ((over - a).dot(way) / long).clamp(0.0, 1.0)
+            } else {
+                a
+            };
+            let bow = (over - near).length();
+            let spare = m.tol + bow;
+            // whether the stretch lies on the surface, and whether it may cross it
+            let lies = |[low, high]: [f64; 2]| bow <= m.tol && low >= -m.tol && high <= m.tol;
+            let meets = |[low, high]: [f64; 2]| low <= spare && high >= -spare;
+            let to_tools: Vec<_> = tools.iter().map(|(_, t)| t.reach_of(a, z)).collect();
+            if to_tools.iter().any(|&reach| lies(reach)) {
+                continue;
+            }
+            let mut to_deck = deck.above.iter().map(|t| t.reach_of(a, z));
+            if to_tools.iter().any(|&reach| meets(reach))
+                || to_deck.any(|reach| meets(reach) && !lies(reach))
+            {
+                if way.length() + bow > m.tol {
+                    rest.extend([[from, half], [half, to]]);
+                }
+                continue;
+            }
+            let new: Vec<bool> = to_tools.iter().map(|[_, high]| *high < 0.0).collect();
+            let is: Vec<_> = new.iter().map(|&x| Some(x)).collect();
+            if known.contains(&is) {
+                continue;
+            }
+            let Some(start) = at(half, 0.0)? else {
+                continue;
+            };
+            let mut solid = false;
+            for &f in m.picked {
+                solid = solid || point_on_face(k, b, f, start, m.tol)?.is_some();
+            }
+            let end = curve.evaluate_point(k, along.evaluate(half))?;
+            let now = deck.above(over, m.tol);
+            let touches = deck.touches(end, start, m.tol);
+            let covered = solid == deck.solid && deck.covers(end, start, m.tol);
+            if !(touches || covered) || now == deck.above(start, m.tol) || under.contains(&now) {
+                continue;
+            }
+            let out = wall.outward(end);
+            let Ok(out) = (out - m.n * out.dot(m.n)).unitize() else {
+                continue;
+            };
+            let height = (end - start).dot(m.n);
+            for (cell, _) in cells.iter_mut().filter(|(_, sides)| *sides == new) {
+                if holds(k, cell, over, m.tol)? {
+                    if touches || wall.within {
+                        return Ok(true);
                     }
-                    if held {
-                        continue;
-                    }
-                    if crossed {
-                        if way.length() + bow > m.tol {
-                            rest.extend([[from, half], [half, to]]);
-                        }
-                        continue;
-                    }
-                    let is: Vec<_> = new.iter().map(|&x| Some(x)).collect();
-                    if known.contains(&is) {
-                        continue;
-                    }
-                    let Some(start) = at(half, 0.0)? else {
-                        continue;
-                    };
-                    // a surface that the way starts on counts as one that it crosses
-                    let old: Vec<bool> = sides(start)
-                        .into_iter()
-                        .zip(&new)
-                        .map(|(was, is)| was.unwrap_or(!is))
-                        .collect();
-                    let end = sides(curve.evaluate_point(k, along.evaluate(half))?);
-                    let covered = end.into_iter().zip(&old).any(|(is, was)| is != Some(*was));
-                    let mut under = false;
-                    for &f in m.picked {
-                        under = under || point_on_face(k, b, f, start, m.tol)?.is_some();
-                    }
-                    let foot = Foot {
-                        on: across,
-                        wall: out,
-                        at: over,
-                        under,
-                        covered,
-                    };
-                    for (cell, _) in cells.iter_mut().filter(|(_, sides)| *sides == new) {
-                        if holds(k, cell, over, m.tol)?
-                            && turns_over(k, b, m, supports, tools, &foot, [&old, &new])?
-                        {
-                            return Ok(true);
-                        }
+                    let [_, behind] = can_be(k, b, m, deck, walls, (start, out * -1.0, height))?;
+                    let [before, _] = can_be(k, b, m, deck, walls, (start, out, height))?;
+                    if behind && before {
+                        return Ok(true);
                     }
                 }
             }
@@ -1700,7 +1855,7 @@ fn cells_on(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: Brep, depth: f64
     }
     // told by whole cells: the pieces taken out of them below can hold the strip between a hole
     // that closes and a pocket's side that comes back beside it
-    if m.adds && passes_a_wall(k, b, m, &supports, &tools, &mut cells, depth)? {
+    if m.adds && passes_a_wall(k, b, m, &tools, &mut cells, depth)? {
         return Ok(Found::Answer(None));
     }
     // where each cell stands on the old plane: on a moved face, off them, or not at all

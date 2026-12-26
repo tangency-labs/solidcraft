@@ -25505,7 +25505,16 @@ fn a_flat_moved_out_closes_a_side_hole_beside_any_number_of_holes_pockets_and_no
 ///
 /// The expected volume is that of the same plate drawn at the new height.
 #[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and placements, not ops geometry
 fn a_flat_moved_out_past_a_hole_that_took_a_whole_side_of_its_outline_keeps_that_side() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Side {
+        Plain,
+        Chamfer,
+        Ledge,
+        Square,
+        Leaning,
+    }
     all_fixes();
     let cut = |a: Body, b: Body| {
         crate::boolean::boolean(a, b, crate::BooleanOp::Subtract)
@@ -25631,14 +25640,6 @@ fn a_flat_moved_out_past_a_hole_that_took_a_whole_side_of_its_outline_keeps_that
     // side x = 30: 0.2 below the top, so that it closes 0.8 above it; its seam as above. Then the
     // same where that side does not end on the hole: with a chamfer or a ledge between the two, on
     // the lower sides of a square hole on its corner, and leaning by 3 degrees
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    enum Side {
-        Plain,
-        Chamfer,
-        Ledge,
-        Square,
-        Leaning,
-    }
     // a bar along y, its middle at `x`, `z`
     let bar = |[x, z]: [f64; 2], [w, h]: [f64; 2], turn: f64, [from, to]: [f64; 2]| {
         let b = make_box([-0.5 * w, from, -0.5 * h], [w, to - from, h]).unwrap();
@@ -25746,6 +25747,178 @@ fn a_flat_moved_out_past_a_hole_that_took_a_whole_side_of_its_outline_keeps_that
                     "chamfered, {depth} deep, out {d}: {v}, expected {want}"
                 )),
                 _ => {}
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A hole along a wall, closing on the way out, over what is between the two: the floor of a
+/// ledge right across the wall, or a wall that leans back under the hole. Nothing comes out from
+/// under the hole there, so the body is built. A slim rib or groove on the wall, a step cut into
+/// its end, the wall of a tilted pocket that comes out on the far side of the hole, or a wall whose
+/// very edge the hole goes through, does come out: built right, or refused.
+#[test]
+#[allow(clippy::disallowed_methods)] // the bodies' placement, not ops geometry
+fn a_flat_moved_out_past_a_hole_over_a_ledge_builds_and_never_loses_a_rib() {
+    type Shape<'a> = &'a dyn Fn(f64) -> Body;
+    all_fixes();
+    let cut = |a: Body, b: Body| {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let join = |a: Body, b: Body| {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap()
+    };
+    // a box turned by `turn` degrees about the line along y through `at`
+    let leaning = |corner: [f64; 3], size: [f64; 3], at: [f64; 2], turn: f64| {
+        let b = make_box(corner, size).unwrap();
+        let [x, z] = at;
+        let turn = crate::affine::rotation([x, 0.0, z], [0.0, 1.0, 0.0], turn.to_radians());
+        b.transform(&turn.unwrap()).unwrap();
+        b
+    };
+    // the cylinder of radius `r` along y from -5 to `end`
+    let y_cylinder = |[x, z]: [f64; 2], r: f64, end: f64| {
+        let b = x_cylinder(-5.0, 0.0, z, r, end + 5.0);
+        let swing = crate::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], 0.5 * PI).unwrap();
+        b.transform(&swing).unwrap();
+        b.transform(&crate::affine::translation([x, 0.0, 0.0]).unwrap())
+            .unwrap();
+        b
+    };
+    let block = |size: [f64; 3]| make_box([0.0; 3], size).unwrap();
+    let ledge = |h: f64| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([10.0, 5.0, 4.0], [10.0, 10.0, 60.0]).unwrap());
+        let b = cut(b, make_box([7.2, 5.0, 8.8], [3.0, 10.0, 60.0]).unwrap());
+        let b = cut(b, y_cylinder([11.08, 9.87], 1.58, 25.0));
+        cut(b, x_cylinder(-5.0, 17.5, 9.5, 1.0, 12.0))
+    };
+    let back = |h: f64| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([13.5, 5.0, 4.0], [6.5, 10.0, 60.0]).unwrap());
+        let wedge = leaning([10.0, 5.0, 4.0], [6.0, 10.0, 60.0], [10.0, 10.0], -20.0);
+        let b = cut(cut(b, wedge), y_cylinder([9.2, 9.7], 1.46, 25.0));
+        let b = cut(b, y_cylinder([9.2, 8.7], 1.46, 25.0));
+        let b = cut(b, make_box([7.74, -5.0, 8.7], [2.92, 30.0, 1.0]).unwrap());
+        cut(b, y_cylinder([4.0, 9.45], 1.0, 3.0))
+    };
+    // a pocket through the end of a hole along x
+    let tilted = |h: f64, turn: f64, end: f64| {
+        let b = cut(
+            block([23.25, 23.5, h]),
+            x_cylinder(-60.0, 13.3, 9.0, 2.86, 60.0 + end),
+        );
+        let pocket = [2.93, 3.03, 60.0];
+        cut(b, leaning([10.7, 11.15, 8.5], pocket, [12.16, 10.0], turn))
+    };
+    // a rib or a groove at x = 10, its foot at z = 6.2 and 8.06, and a hole that takes all of it
+    // there but not at its far side
+    let ribbed = |h: f64| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([10.0, 5.0, 4.0], [10.0, 10.0, 60.0]).unwrap());
+        let b = join(b, make_box([9.6, 5.0, 6.2], [0.97, 10.0, h - 6.2]).unwrap());
+        let b = cut(
+            b,
+            leaning([8.49, -5.0, 7.26], [2.95, 30.0, 2.95], [9.965, 8.735], 45.0),
+        );
+        cut(b, y_cylinder([4.0, 9.2], 1.0, 3.0))
+    };
+    // a wall at x = 10 with a step cut into its end, 1 deep and its floor at `floor`, and a hole
+    // along both that ends in the wall
+    let stepped = |h: f64, floor: f64| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([10.0, -1.0, 4.0], [10.0, 22.0, 60.0]).unwrap());
+        let b = cut(b, make_box([9.0, -1.0, floor], [4.0, 4.0, 60.0]).unwrap());
+        let b = cut(b, y_cylinder([10.11, 9.56], 1.557, 13.0));
+        cut(b, y_cylinder([4.0, 9.6], 1.0, 3.0))
+    };
+    // a hole of radius 1.5 along a wall at x = 10, its axis 0.9 below the top and at `x`, up to `end`:
+    // past the wall's end at y = 8, or flush with it. At x = 11.2 it is through the wall's very edge
+    let along = |h: f64, x: f64, end: f64| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([10.0, -1.0, 5.0], [10.0, 9.0, 60.0]).unwrap());
+        let b = cut(b, y_cylinder([x, 9.1], 1.5, end));
+        cut(b, y_cylinder([4.0, 9.3], 1.0, 3.0))
+    };
+    // the edge between the hole and the wall below it rounded
+    let rounded = |h: f64| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([10.0, 5.0, 4.0], [10.0, 10.0, 60.0]).unwrap());
+        let b = cut(b, y_cylinder([9.66, 8.71], 1.81, 25.0));
+        let foot = 8.71 - (1.81_f64 * 1.81 - 0.34 * 0.34).sqrt();
+        let edge = edge_at(&b, [10.0, 10.0, foot]);
+        blend(&b, Blend::Round, &[edge], &[0.27], &[], Corners::Filled).unwrap();
+        cut(b, x_cylinder(-5.0, 17.5, 9.23, 1.0, 9.0))
+    };
+    let grooved = |h: f64| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([10.0, 5.0, 4.0], [10.0, 10.0, 60.0]).unwrap());
+        let b = cut(b, make_box([9.74, 5.0, 6.2], [0.26, 10.0, 60.0]).unwrap());
+        let b = cut(b, y_cylinder([10.84, 9.38], 2.18, 25.0));
+        cut(b, x_cylinder(-5.0, 17.5, 9.6, 1.0, 9.0))
+    };
+    let moved = |b: &Body, d: f64| {
+        let o = order(b);
+        let top: Vec<usize> = {
+            let k = Kernel::default();
+            let brep = b.lock();
+            (0..o.faces.len())
+                .filter(|&i| {
+                    let extent = face_bounding_box(&k, &brep, o.faces[i], true).unwrap();
+                    extent.min().z > 9.99
+                })
+                .collect()
+        };
+        offset_faces_with(b, &o, &top, d, Contract::Proved).map(|_| volume(b))
+    };
+    let mut wrong = Vec::new();
+    let shapes: [(&str, Shape<'_>, &[f64], bool); 14] = [
+        ("ledge", &ledge, &[0.3, 1.0, 1.14, 1.4], true),
+        ("leaning back", &back, &[0.5, 0.997, 1.05], true),
+        ("tilted", &|h| tilted(h, 31.5, 5.7), &[3.3], true),
+        (
+            "tilted the other way",
+            &|h| tilted(h, -26.0, 5.7),
+            &[4.2],
+            false,
+        ),
+        ("rib", &ribbed, &[0.3, 0.8], false),
+        (
+            "rounded, still under the hole",
+            &rounded,
+            &[0.3, 0.45],
+            true,
+        ),
+        ("rounded", &rounded, &[0.51, 0.6], false),
+        ("groove", &grooved, &[0.5, 1.49], false),
+        ("step, low", &|h| stepped(h, 8.0), &[0.9, 1.56], false),
+        ("step", &|h| stepped(h, 8.3), &[0.9, 1.56], false),
+        ("flush", &|h| along(h, 11.1, 8.0), &[0.3, 0.5], false),
+        (
+            "flush, the edge",
+            &|h| along(h, 11.2, 8.0),
+            &[0.3, 0.5],
+            false,
+        ),
+        ("the edge", &|h| along(h, 11.2, 25.0), &[0.3, 0.5], false),
+        (
+            "tilted, a short way",
+            &|h| tilted(h, 31.5, 5.7),
+            &[0.5, 2.1],
+            false,
+        ),
+    ];
+    for (name, shape, moves, built) in shapes {
+        for &d in moves {
+            let want = volume(&shape(10.0 + d));
+            let got = moved(&shape(10.0), d);
+            if got.as_ref().map_or(built, |v| rel(*v, want) > 1e-9) {
+                wrong.push(format!("{name}, out {d}: {got:?}, expected {want}"));
             }
         }
     }
