@@ -207,7 +207,7 @@ fn a_side_moved_in_under_two_foot_chamfers_cuts_them() {
     Boss { y: w - boss.y, ..boss }.on_plate(&mut s, t);
     run(&mut s, "solid.offset_face", json!({"body": "P", "faces": [[l, w / 2.0, t / 2.0]], "distance": -0.7912}));
     let got = volume(&mut s);
-    assert!((got - 26_002.4928).abs() < 1e-3, "{got}");
+    assert!((got - 26_002.492_8).abs() < 1e-3, "{got}");
 }
 
 /// #41009: a foot round at one corner and a bore with a chamfered edge that cuts the other. Neither
