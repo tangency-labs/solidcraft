@@ -38,6 +38,26 @@ pub fn with_rigor<R>(rigor: Rigor, f: impl FnOnce() -> R) -> R {
     )
 }
 
+/// Runs `f` with this thread's kernel work a second try of work whose result the body check refused,
+/// where `on` ([`Runtime::set_thread_second_try`]), the thread's own setting back afterwards, also
+/// when `f` panics.
+pub fn second_try<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            crate::backend::Solidcore.set_thread_second_try(self.0);
+        }
+    }
+    let _restore = Restore(crate::backend::Solidcore.set_thread_second_try(on));
+    f()
+}
+
+/// Whether this thread's kernel work is a second try ([`second_try`]), for the work it hands to
+/// other threads.
+pub(crate) fn is_second_try() -> bool {
+    solidcore_ops::session::second_try()
+}
+
 /// What proving a body's unchecked faces gave ([`crate::Body::prove`]): kernel-api's value, so a
 /// build with no kernel names it too.
 pub use solidcraft_kernel_api::rigor::Proved;

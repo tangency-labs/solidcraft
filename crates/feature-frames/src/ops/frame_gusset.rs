@@ -127,17 +127,88 @@ pub fn support(frames: &SupportFrames, faces: &[Vec<Vec<Seg2>>]) -> Result<Suppo
 /// Invalid dimensions, unsupported support placement, incomplete contact, or the
 /// underlying planar Boolean's error. No document state is modified.
 pub fn prepare(supports: [&Support; 2], dimensions: Dimensions, placement: Placement) -> Result<Prepared> {
-    let [a, b] = supports;
-    let plan = geometry::plan([&a.0, &b.0], dimensions, placement)?;
-    for (support, contact) in [a, b].into_iter().zip(&plan.contacts) {
-        let strip = std::slice::from_ref(&contact.region);
-        let left = planar_regions_boolean(strip, &support.0.regions, BoolOp::Cut, support.0.frames.tolerance).map_err(GussetFailure::Kernel)?;
-        let uncovered = geometry::regions_area(&left)?;
-        if !uncovered.is_finite() || uncovered > contact.maximum_uncovered {
-            return Err(refused("gusset contact must fit entirely on both selected faces; reduce the legs/thickness or change the joint offset"));
+    let plan = geometry::plan(supports.map(|s| &s.0), dimensions, placement)?;
+    for (support, contact) in supports.into_iter().zip(&plan.contacts) {
+        if !covered(support, contact)? {
+            let fits =
+                largest_fit(supports, dimensions, placement).unwrap_or_else(|| "reduce the legs/thickness or change the joint offset".to_string());
+            return Err(GussetFailure::Refused(format!("gusset contact must fit entirely on both selected faces; {fits}")));
         }
     }
     Ok(Prepared { plane: plan.plane, profile: plan.profile, start: plan.start, end: plan.end })
+}
+
+/// Whether the support's material covers the whole contact strip.
+fn covered(support: &Support, contact: &geometry::Contact) -> Result<bool> {
+    let strip = std::slice::from_ref(&contact.region);
+    let left = planar_regions_boolean(strip, &support.0.regions, BoolOp::Cut, support.0.frames.tolerance).map_err(GussetFailure::Kernel)?;
+    let uncovered = geometry::regions_area(&left)?;
+    Ok(uncovered.is_finite() && uncovered <= contact.maximum_uncovered)
+}
+
+/// The most boundary pieces of both supports that [`largest_fit`] searches: it repeats the contact
+/// check about a hundred times.
+const FIT_PIECES: usize = 256;
+/// The smallest leg and thickness, and the step the suggested sizes are given in, mm.
+const FIT_STEP: f64 = 0.01;
+
+/// The sizes that are too large for the supports, each with the largest that fits: "First Leg
+/// 25 mm". `None` when smaller legs and a thinner plate don't help, as where the faces don't reach the joint or the offset is past their end.
+fn largest_fit(supports: [&Support; 2], wanted: Dimensions, placement: Placement) -> Option<String> {
+    let pieces: usize = supports.iter().flat_map(|s| &s.0.regions).flat_map(Region2::loops).map(|l| l.segs.len()).sum();
+    if pieces > FIT_PIECES {
+        return None;
+    }
+    let shortest = wanted.relief + wanted.clip + FIT_STEP;
+    let fits = |side: usize, d: Dimensions| {
+        geometry::plan(supports.map(|s| &s.0), d, placement)
+            .ok()
+            .and_then(|plan| Some(covered(supports.get(side)?, plan.contacts.get(side)?).unwrap_or(false)))
+            .unwrap_or(false)
+    };
+    let with_leg = |side: usize, d: Dimensions, leg: f64| if side == 0 { Dimensions { leg1: leg, ..d } } else { Dimensions { leg2: leg, ..d } };
+    // The thickness first, at the shortest legs: a plate thicker than the face fits with no leg.
+    let mut best = wanted;
+    for side in [0, 1] {
+        best.thickness = largest(FIT_STEP, best.thickness, |t| fits(side, with_leg(side, Dimensions { thickness: t, ..wanted }, shortest)))?;
+    }
+    let legs = Dimensions { thickness: best.thickness, ..wanted };
+    best.leg1 = largest(shortest, wanted.leg1, |leg| fits(0, with_leg(0, legs, leg)))?;
+    best.leg2 = largest(shortest, wanted.leg2, |leg| fits(1, with_leg(1, legs, leg)))?;
+    // Only what builds together is suggested.
+    if ![0, 1].into_iter().all(|side| fits(side, best)) {
+        return None;
+    }
+    let sizes: Vec<String> =
+        [("First Leg", wanted.leg1, best.leg1), ("Second Leg", wanted.leg2, best.leg2), ("Thickness", wanted.thickness, best.thickness)]
+            .into_iter()
+            .filter(|(_, wanted, best)| best < wanted)
+            .map(|(name, _, best)| format!("{name} {best} mm"))
+            .collect();
+    (!sizes.is_empty()).then(|| format!("the largest that fits here: {}", sizes.join(", ")))
+}
+
+/// The largest size from `least` to `wanted` that `fits`, where every smaller one fits too: `wanted`
+/// itself, or one in whole [`FIT_STEP`]s. `None` when not even `least` fits.
+fn largest(least: f64, wanted: f64, fits: impl Fn(f64) -> bool) -> Option<f64> {
+    if fits(wanted) {
+        return Some(wanted);
+    }
+    if !fits(least) {
+        return None;
+    }
+    let (mut good, mut bad) = (least, wanted);
+    // A size is at most 1e6 mm, so 32 halvings end well within a step.
+    for _ in 0..32 {
+        if bad - good < FIT_STEP * 0.1 {
+            break;
+        }
+        let middle = (good + bad) * 0.5;
+        if fits(middle) { good = middle } else { bad = middle }
+    }
+    let nearest = (good / FIT_STEP).round() / FIT_STEP.recip();
+    let below = (good / FIT_STEP).floor() / FIT_STEP.recip();
+    [nearest, below, good].into_iter().find(|size| *size < wanted && fits(*size))
 }
 
 /// Return a saved support pick on the current exact plane, for an edit dialog.
