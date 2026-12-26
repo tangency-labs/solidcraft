@@ -315,13 +315,21 @@ fn account(used: u64, limit: u64) {
     }
 }
 
+/// [`with_cx`] with at most `most` units of work: for a query that a caller can do without.
+pub fn with_cx_within<T>(most: u64, f: impl FnOnce(&mut scx_brep::op::Cx<'_>) -> T) -> T {
+    with_cx_limit(work_budget().min(most), f)
+}
+
 /// `f` run with a context for one scx call: a fresh document, [`work_budget`], and the stop of
 /// the SolidCraft work over this thread ([`call_stop`]). Running out of the token's work limit
 /// stops the token.
 pub fn with_cx<T>(f: impl FnOnce(&mut scx_brep::op::Cx<'_>) -> T) -> T {
+    with_cx_limit(work_budget(), f)
+}
+
+fn with_cx_limit<T>(limit: u64, f: impl FnOnce(&mut scx_brep::op::Cx<'_>) -> T) -> T {
     let doc = Document::default();
     let stop = call_stop();
-    let limit = work_budget();
     let settings = scx_brep::op::Settings::new().with_budget(limit).with_proofs(proofs());
     let mut scratch = scx_brep::op::Scratch::new();
     let out = f(&mut scx_brep::op::Cx::new(&doc, &settings, &mut scratch, &stop, &scx_brep::op::NoTrace));
