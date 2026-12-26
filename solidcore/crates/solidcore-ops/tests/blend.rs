@@ -45119,3 +45119,76 @@ fn a_shell_whose_end_wall_holds_the_last_piece_of_a_round_builds() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// A round of radius `r` at the foot of a wall whose top edge stands at (`x`, `h`) from it, too
+/// low for the round to touch: the ball rolls on the floor and the top edge, and adds the area
+/// between the foot, the floor's contact, the arc and the wall, on a body `length` long.
+fn round_onto_a_low_wall_adds(x: f64, h: f64, r: f64, length: f64) -> f64 {
+    // the ball's centre is r above the floor and r from the top edge
+    let centre = x + (r * r - (h - r) * (h - r)).sqrt();
+    // the foot, the floor's contact, the centre and the top edge, less the arc's sector
+    let polygon = 0.5 * (centre * r + centre * h - x * r);
+    let sector = 0.5 * r * r * (1.5 * PI - (h - r).atan2(x - centre).rem_euclid(2.0 * PI));
+    (polygon - sector) * length
+}
+
+/// solidcraft#40901: a round at the foot of a wall that leans over the floor, too low for the
+/// round and higher than its radius, was refused by the kernel, and the application then built
+/// it 29.6 mm³ too large with a ledge along the wall's top. At the wall's top edge the trim
+/// took the face beyond for one the round covers, and with it the whole body. It did so for
+/// any low wall whose top falls away steeply too, however high (the last four). The round
+/// rolls on the top edge; its volume is the closed form's ([`round_onto_a_low_wall_adds`]).
+#[test]
+fn a_round_rolls_onto_the_top_edge_of_a_leaning_or_peaked_low_wall() {
+    all_fixes();
+    // the wall's top edge, the floor's depth, the radius, and how far the top falls away, in
+    // degrees, from that edge back to x = -15
+    let cases = [
+        (1.7119, 7.2969, 16.77, 6.879, 0.0_f64), // the issue's part
+        (1.7119, 6.5, 16.77, 6.879, 0.0),        // lower than the radius: built before too
+        (3.0, 8.0, 20.0, 6.0, 0.0),
+        (5.0, 7.5, 30.0, 5.0, 0.0),
+        (1.7119, 7.2969, 16.77, 6.879, 30.0),
+        (0.0, 5.0, 20.0, 6.0, 50.0),
+        (1.0, 5.0, 20.0, 6.0, 45.0),
+        (-1.0, 4.0, 20.0, 6.0, 50.0),
+    ];
+    let length = 40.0;
+    for (x, h, floor, r, fall) in cases {
+        let back = h - (x + 15.0) * det::tan(fall.to_radians());
+        let outline = [
+            [-15.0, 0.0, -30.0],
+            [floor, 0.0, -30.0],
+            [floor, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [x, 0.0, h],
+            [-15.0, 0.0, back],
+        ];
+        let profile: Vec<Curve> = outline
+            .iter()
+            .zip(outline.iter().cycle().skip(1))
+            .map(|(&start, &end)| Curve::Line { start, end })
+            .collect();
+        let b = extrude(
+            &profile,
+            [0.0, 1.0, 0.0],
+            length,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let before = volume(&b);
+        let foot = edge_at(&b, [0.0, 17.0, 0.0]);
+        blend(&b, Blend::Round, &[foot], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("top edge {x}, {h}, falling {fall}, radius {r}: {e}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{x}, {h}, {fall}: {}", report.text);
+        let want = round_onto_a_low_wall_adds(x, h, r, length);
+        let added = volume(&b) - before;
+        assert!(
+            (added - want).abs() < 1e-6 * want,
+            "top edge {x}, {h}, falling {fall}, radius {r}: {added}, want {want}"
+        );
+    }
+}
