@@ -2125,8 +2125,8 @@ fn rename_param_in_sketch_with(sketch: &mut solidcraft_sketch::Sketch, plan: &Pa
             n += 1;
         }
     }
-    // An equation curve's variable hides a parameter of its name: such a parameter is not what
-    // its formulas refer to.
+    // An equation curve's variable hides a parameter of its name from its x, y and z: such a
+    // parameter is not what those formulas refer to.
     for (variable, e) in sketch.equation_exprs_mut() {
         if variable == old {
             continue;
@@ -2481,9 +2481,12 @@ impl Document {
                         out.push(ParamUser::Feature { feature: f.id, name: f.name.clone(), input: format!("{} Quantity", pattern.id) });
                     }
                 }
+                let formulas = sketch.equations.iter().flat_map(|q| q.list().into_iter().filter(move |(what, _)| !q.hides(what, name)));
                 for (what, e) in sketch
                     .text_exprs()
                     .into_iter()
+                    .filter(|(what, _)| !what.starts_with("Curve "))
+                    .chain(formulas)
                     .chain(sketch.patterns.iter().flat_map(|p| p.expressions.iter().map(|(k, e)| (k.as_str(), e)).chain(p.kind.row_inputs())))
                 {
                     if expr::references(e).iter().any(|r| r == name) {

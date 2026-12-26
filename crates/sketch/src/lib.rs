@@ -172,6 +172,7 @@ pub use link::LinkUpdate;
 pub use link::MAX_LINK_ENTITIES;
 pub use link::MAX_LINK_OMIT;
 pub use link::MAX_PLACEMENT_PATH;
+pub use link::NameNow;
 pub use link::PickedSide;
 pub use link::SKETCH_AXIS_HALF;
 pub use link::SketchPlacement;
