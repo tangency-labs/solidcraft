@@ -626,6 +626,15 @@ pub(crate) fn changes_the_design(method: &str) -> bool {
     )
 }
 
+/// Whether `req` is a standalone `edit.restore_checkpoint` that restores state (not `forget: true`),
+/// which can change a tab's document links or `document_id`.
+fn is_restore_checkpoint_restore(req: &ControlRequest) -> bool {
+    matches!(req.method.as_str(), "engine.execute" | "command")
+        && executed(&req.params).is_some_and(|(command, params)| {
+            spec_id(command) == Some("edit.restore_checkpoint") && params.get("forget").and_then(Value::as_bool) != Some(true)
+        })
+}
+
 /// Whether `doc` is the design `session` shows, as it is or edited since (an undo step away).
 fn shows_design(session: &solidcraft_engine::Session, doc: &Arc<solidcraft_engine::doc::Document>) -> bool {
     Arc::ptr_eq(&session.doc, doc) || session.undo.iter().chain(&session.redo).any(|snap| Arc::ptr_eq(&snap.doc, doc))
@@ -2918,10 +2927,10 @@ impl SolveApp {
         if !self.docs.background_mut().any(|slot| !slot.jobs.chat_jobs.held.is_empty()) {
             return;
         }
-        // Snapshot which background tabs are held by `file_load` or linked-hierarchy reservations
-        // before mutably borrowing `self.docs`.
+        // Snapshot which background tabs are held by `file_load` and which queued mutating
+        // requests are blocked by linked-hierarchy reservations before mutably borrowing `self.docs`.
         let mut held_tabs: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
-        let mut reserved_reasons: std::collections::BTreeMap<u64, String> = std::collections::BTreeMap::new();
+        let mut reserved_reasons: std::collections::BTreeMap<(u64, u64), String> = std::collections::BTreeMap::new();
         for idx in 0..self.docs.count() {
             if idx == self.docs.active {
                 continue;
@@ -2934,11 +2943,14 @@ impl SolveApp {
             }
             if self.file_load.holds_tab(slot.tab, slot.session.path.as_deref()) {
                 held_tabs.insert(slot.tab);
-            } else if let Some(front) = slot.jobs.chat_jobs.held.front()
-                && !is_read_only_request(front)
-                && let Some(reason) = crate::documents::linked_hierarchy_reserved(self, slot.tab, front.chat_turn.as_ref())
-            {
-                reserved_reasons.insert(slot.tab, reason);
+            } else {
+                for req in &slot.jobs.chat_jobs.held {
+                    if crate::SolveApp::is_mutating_existing_tab(req)
+                        && let Some(reason) = crate::documents::linked_hierarchy_reserved(self, slot.tab, req.chat_turn.as_ref())
+                    {
+                        reserved_reasons.insert((slot.tab, req.serial), reason);
+                    }
+                }
             }
         }
         let (open_documents, shown_document_id, open_paths) = self.snapshot_background_docs();
@@ -2981,7 +2993,7 @@ impl SolveApp {
                 revoked_plugins: Vec::new(),
                 read_answers: None,
             };
-            for slot in docs.background_mut() {
+            'slots: for slot in docs.background_mut() {
                 if held_tabs.contains(&slot.tab) {
                     continue;
                 }
@@ -3005,8 +3017,8 @@ impl SolveApp {
                         break;
                     }
                     if let Some(front) = slot.jobs.chat_jobs.held.front()
-                        && !is_read_only_request(front)
-                        && let Some(reason) = reserved_reasons.get(&slot.tab)
+                        && crate::SolveApp::is_mutating_existing_tab(front)
+                        && let Some(reason) = reserved_reasons.get(&(slot.tab, front.serial))
                     {
                         if let Some(req) = slot.jobs.chat_jobs.held.pop_front() {
                             let _ = req.reply.send(json!({"ok": false, "error": reason}));
@@ -3046,6 +3058,7 @@ impl SolveApp {
                     need_repaint = true;
                     // A frame stuck in it names it (#29140), until the end of this request's turn.
                     let _named = crate::frame_watch::background_request(frame_watch, &req);
+                    let is_restore = is_restore_checkpoint_restore(&req);
                     let req_shared = shared_chat.as_deref_mut().filter(|_| req.chat_turn.is_some());
                     let Some(req) = offload_background_chat_control(
                         slot,
@@ -3057,11 +3070,19 @@ impl SolveApp {
                         #[cfg(test)]
                         &apply_gate,
                     ) else {
+                        if is_restore {
+                            // A restore can change links/`document_id`; recompute `reserved_reasons` next frame.
+                            break 'slots;
+                        }
                         continue;
                     };
                     let req_shared = shared_chat.as_deref_mut().filter(|_| req.chat_turn.is_some());
                     let reply = crate::control::handle_background_slot(slot, &mut bg, req_shared, &req);
                     let _ = req.reply.send(reply);
+                    if is_restore {
+                        // A restore can change links/`document_id`; recompute `reserved_reasons` next frame.
+                        break 'slots;
+                    }
                 }
             }
             (bg.saved_events, bg.saved_recent_paths, bg.revoked_plugins)

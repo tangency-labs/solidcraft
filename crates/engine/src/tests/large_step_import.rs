@@ -202,14 +202,14 @@ fn raised_file_limits_let_larger_step_and_design_files_be_read() {
     assert_eq!(limits::effective(), FileLimits::DEFAULT);
     for path in [&step, &design, &glb, &igs] {
         let error = s.execute("doc.open", &json!({"path": path})).unwrap_err().to_string();
-        assert!(error.contains("too large") && error.contains("Largest file to open") && error.contains("--max-file-size"), "{error}");
+        assert!(error.contains("too large") && error.contains("File size limits") && error.contains("--max-file-size"), "{error}");
     }
     // The mesh file and the point cloud file are refused the same way: before they are read, and
     // with the message that says how to raise the limit.
     let error = s.execute("file.insert_mesh", &json!({"path": stl})).unwrap_err().to_string();
-    assert!(error.contains("too large") && error.contains("Largest file to open") && error.contains("--max-file-size"), "{error}");
+    assert!(error.contains("too large") && error.contains("File size limits") && error.contains("--max-file-size"), "{error}");
     let error = s.execute("pointcloud.insert", &json!({"path": cloud})).unwrap_err().to_string();
-    assert!(error.contains("too large") && error.contains("Largest file to open") && error.contains("--max-file-size"), "{error}");
+    assert!(error.contains("too large") && error.contains("File size limits") && error.contains("--max-file-size"), "{error}");
     // The preference raises both limits; the design is now read (and refused only for not being one).
     limits::set_preferred(FileLimits { step: GB, design: GB }).unwrap();
     assert_eq!((limits::max_step_bytes(), limits::max_design_bytes()), (1 << 30, 1 << 30));
@@ -268,7 +268,7 @@ fn a_drawing_over_its_limit_is_refused_with_its_size_and_the_limit() {
                 error.contains("file too large (65 MB;") && error.contains("the limit for DXF and SVG drawings is 64 MB"),
                 "{cmd} {name}: {error}"
             );
-            assert!(error.contains("Largest file to open and --max-file-size don't change it"), "{cmd} {name}: {error}");
+            assert!(error.contains("File size limits and --max-file-size don't change it"), "{cmd} {name}: {error}");
         }
     }
     let _ = std::fs::remove_dir_all(&dir);

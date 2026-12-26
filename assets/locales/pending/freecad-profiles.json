@@ -8,7 +8,7 @@
     "nav.preset.freecad": "FreeCAD (تحريك بالزر الأوسط، تدوير بالزر الأوسط مع زر آخر)"
   },
   "de": {
-    "nav.freecad.help": "Ziehen mit der mittleren Maustaste verschiebt, Ziehen mit mittlerer + linker oder rechter Maustaste dreht; Ziehen mit der rechten Maustaste lässt die Kamera",
+    "nav.freecad.help": "Ziehen mit der mittleren Maustaste verschiebt, Ziehen mit mittlerer + linker oder rechter Maustaste dreht; Ziehen mit der rechten Maustaste lässt die Kamera unverändert",
     "nav.preset.freecad": "FreeCAD (Mitte verschieben, Mitte + Taste drehen)"
   },
   "he": {

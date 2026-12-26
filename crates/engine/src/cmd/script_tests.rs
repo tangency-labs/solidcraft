@@ -537,6 +537,7 @@ fn what_no_step_makes_is_listed_as_left_out_for_parts_and_joints() {
     );
     assert_eq!(run(&mut s, "timeline.export_script", json!({}))["omitted"], json!([]));
     for (command, params, what) in [
+        ("appearance.identification_color", json!({"body": "Block", "color": "#ff0000"}), "identification colours"),
         ("body.mass", json!({"body": "Block", "include": false}), "bodies excluded from mass"),
         ("component.physical_override", json!({"component": "Arm", "mass": 2.5}), "component mass overrides"),
         ("joint.dynamics", json!({"joint": "Pivot", "index": 1, "damping": 0.5}), "joint dynamics"),
