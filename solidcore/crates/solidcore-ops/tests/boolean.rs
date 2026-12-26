@@ -1487,12 +1487,16 @@ fn a_cylinder_sunk_a_hair_into_a_flat_face_joins_it() {
 /// it, off the bar, spoke for the whole circle. So Intersect gave the bar back whole, 500, and
 /// Subtract and Union failed. With the axis at z = c above the top, the shared section is the
 /// strip |x| <= 5 between the circle's lower half and the top: 10·(5 - c) + 5·√(r² - 25) +
-/// r²·asin(5/r).
+/// r²·asin(5/r), times the bar's 10 in the table.
 #[test]
 fn a_bar_and_a_cylinder_a_hair_wider_share_its_round_bottom() {
     all_fixes();
     let (length, bar) = (30.0, 500.0);
-    for (over, up) in [(1e-7, 1e-4), (1e-6, 1e-3), (1e-7, 3e-4)] {
+    for (over, up, shared) in [
+        (1e-7, 1e-4, 392.689097),
+        (1e-6, 1e-3, 392.599239),
+        (1e-7, 3e-4, 392.669097),
+    ] {
         let (r, c) = (5.0 + over, 5.0 + up);
         let bodies = || {
             let b = make_box([-5.0, -5.0, 0.0], [10.0, 10.0, 5.0]).unwrap();
@@ -1507,8 +1511,6 @@ fn a_bar_and_a_cylinder_a_hair_wider_share_its_round_bottom() {
             .unwrap();
             (b, t)
         };
-        let half = 5.0 * (r * r - 25.0).sqrt() + r * r * det::asin(5.0 / r);
-        let shared = 10.0 * (10.0 * (5.0 - c) + half);
         let whole = PI * r * r * length;
         for (op, want) in [
             (BooleanOp::Intersect, shared),
