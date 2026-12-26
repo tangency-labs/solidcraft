@@ -1631,17 +1631,25 @@ fn torn(sheet: &Sheet, bend: &Bend, frame: &JointFrame, (normal, offset): (Vec3,
         let [sheet, deep] = need(phi);
         if normal.x > 0.0 { deep > sheet } else { deep < sheet }
     };
-    let at = |phi: f64| -> Vec2 {
+    let at_depth = |phi: f64, use_deep: bool| -> Vec2 {
         let [sheet, deep] = need(phi);
-        let along = if normal.x > 0.0 { sheet.max(deep) } else { sheet.min(deep) };
+        let along = if use_deep { deep } else { sheet };
         frame.at(along, phi * neutral - bend.setback(t))
     };
+    let at = |phi: f64| -> Vec2 { at_depth(phi, deep(phi)) };
     // The curve is smooth but where the face that keeps the metal off changes: there it turns a
-    // corner. Each smooth run is a cubic spline through it.
+    // corner. Check the end intervals [0, mid(0)] and [mid(last), theta] too so a flip within half
+    // a sample of either tangent line is split cleanly. When a split would leave a stub shorter than
+    // TEAR_TOL, omit that split and keep the endpoint on the neighbouring branch so the spline
+    // stays smooth and exact on the tangent line without creating a degenerate edge.
     let mut breaks = vec![0.0];
-    let mid = |k: usize| theta * (k as f64 + 0.5) / TEAR_SAMPLES as f64;
-    for k in 1..TEAR_SAMPLES {
-        let (mut lo, mut hi) = (mid(k - 1), mid(k));
+    let (mut start_branch, mut end_branch) = (None, None);
+    let mut samples = Vec::with_capacity(TEAR_SAMPLES + 2);
+    samples.push(0.0);
+    samples.extend((0..TEAR_SAMPLES).map(|k| theta * (k as f64 + 0.5) / TEAR_SAMPLES as f64));
+    samples.push(theta);
+    for w in samples.windows(2) {
+        let [mut lo, mut hi] = *w else { continue };
         if deep(lo) != deep(hi) {
             let side = deep(lo);
             for _ in 0..60 {
@@ -1652,14 +1660,53 @@ fn torn(sheet: &Sheet, bend: &Bend, frame: &JointFrame, (normal, offset): (Vec3,
                     hi = m;
                 }
             }
-            breaks.push((lo + hi) / 2.0);
+            let split = (lo + hi) / 2.0;
+            if split * neutral <= TEAR_TOL {
+                start_branch = Some((split, !side));
+            } else if (theta - split) * neutral <= TEAR_TOL {
+                end_branch = Some((split, side));
+            } else {
+                breaks.push(split);
+            }
         }
     }
     breaks.push(theta);
+    let at_smooth = |phi: f64| -> Vec2 {
+        if let Some((split, branch)) = start_branch
+            && phi <= split
+        {
+            at_depth(phi, branch)
+        } else if let Some((split, branch)) = end_branch
+            && phi >= split
+        {
+            at_depth(phi, branch)
+        } else {
+            at(phi)
+        }
+    };
     let mut out = Vec::new();
     for w in breaks.windows(2) {
         if let [p0, p1] = w {
-            out.extend(spline(&at, *p0, *p1)?);
+            out.extend(spline(&at_smooth, *p0, *p1)?);
+        }
+    }
+    // Keep the outer loop endpoints exactly on `at(0)` and `at(theta)` so the zone closes to the bit.
+    if start_branch.is_some()
+        && let Some(first) = out.first_mut()
+    {
+        match first {
+            Seg2::Line { a, .. } => *a = at(0.0),
+            Seg2::Cubic { p0, .. } => *p0 = at(0.0),
+            _ => {}
+        }
+    }
+    if end_branch.is_some()
+        && let Some(last) = out.last_mut()
+    {
+        match last {
+            Seg2::Line { b, .. } => *b = at(theta),
+            Seg2::Cubic { p3, .. } => *p3 = at(theta),
+            _ => {}
         }
     }
     Some(out)

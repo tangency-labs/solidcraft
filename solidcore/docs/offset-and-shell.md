@@ -503,6 +503,16 @@ are (`a_shell_whose_end_wall_holds_the_last_piece_of_a_round_builds`). A corner 
 itself leaves a sliver of the zone and is still refused
 (`a_shell_with_a_dip_on_the_hollows_end_wall_is_not_left_solid`), as is a piece whose corners
 touch a further face.
+The piece before must run smoothly into the same two walls (`smooth_at`). The rounded side of a tube
+that ends flat just outside another tube leaves a strip with all the other marks, and a frame of
+lofted tubes was refused for it (`a_frame_of_lofted_tubes_is_hollowed_open_at_its_head`).
+
+A face that runs through the point where a dip's ball touches the face beside the round, a pocket's
+wall cut down there, is not tangent to the ball and can cross its zone once both have moved. Most
+such shells build with the two taken as only touching, as the tangent faces there are, and are made
+so. One that is refused is made again with the pair cut (`ZoneCrossings`), and kept where no hollow
+is lost and the wall is nowhere thinner than asked
+(`a_pocket_through_the_point_a_dips_ball_touches_is_cut_in_its_shell`).
 
 ### 5.2 Mitres and the reach, as they run today
 
@@ -698,8 +708,11 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   when that face's plane holds it and the closing stretch runs from an end vertex of that edge to
   a point inside it (with both ends inside the edge, the polygon gets its own face). At a corner of a
   thickened sheet's rim the segments are closed through the corner, where the two side walls end on
-  the straight lines to their offset edges' ends. A face's segments are oriented by the input's face use, so
-  faces whose surfaces face opposite ways chain into one polygon.
+  the straight lines to their offset edges' ends. Where one of the two faces' offsets ends short of
+  the other along their crease there, its edge was trimmed back and it has no segment: the stretch
+  cut off, which the other face's edge still runs along, bounds the same triangle
+  (`flat_walls_that_lean_differently_at_a_corner_thicken`, `solidcore-ops/src/offset/tests.rs`).
+  A face's segments are oriented by the input's face use, so faces whose surfaces face opposite ways chain into one polygon.
   In a local operation a flat face at most the tolerance wide, to rounding, closes to nothing here
   (`closes_to_nothing`): its short sides are squeezed out and the face is deleted. Where its two long
   sides are straight and do not coincide, the faces next to it are made to meet on its middle line

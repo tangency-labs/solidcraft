@@ -882,6 +882,113 @@ fn searchable_dropdown_empty_match_keeps_enter_and_escape_in_the_popup() {
 }
 
 #[test]
+fn searchable_dropdown_with_painter_visits_only_visible_and_overscan_rows_and_falls_back_on_false() {
+    struct CountingPainter {
+        painted: Vec<String>,
+        prefetched: Vec<String>,
+        accept_even: bool,
+    }
+    impl SearchRowPainter for CountingPainter {
+        fn paint_row(&mut self, _ui: &mut Ui, _rect: egui::Rect, option: &SearchOption<'_>, _ink: egui::Color32) -> SearchRowPaint {
+            self.painted.push(option.value.to_owned());
+            if self.accept_even && option.value.ends_with('0') { SearchRowPaint::Painted } else { SearchRowPaint::Fallback }
+        }
+        fn prefetch(&mut self, option: &SearchOption<'_>) {
+            self.prefetched.push(option.value.to_owned());
+        }
+    }
+
+    let ctx = crate::test_support::context();
+    let names: Vec<String> = (0..200).map(|i| format!("Family {i:03}")).collect();
+    let options: Vec<_> = names.iter().map(|name| SearchOption { value: name, label: name, handle: None }).collect();
+    let mut filter = String::new();
+    let widget = std::cell::Cell::new(egui::Id::NULL);
+    let painter = std::cell::RefCell::new(CountingPainter { painted: Vec::new(), prefetched: Vec::new(), accept_even: true });
+    let mut draw = |ui: &mut Ui| {
+        ui.set_width(300.0);
+        row(ui, "Font", |ui| {
+            widget.set(ui.make_persistent_id(egui::IdSalt::new("lazy_fonts")));
+            let mut p = painter.borrow_mut();
+            searchable_dropdown_with_painter(ui, "lazy_fonts", "Family 000", &mut filter, &options, None, None, &mut *p);
+        });
+    };
+    frame(&ctx, vec![], &mut draw);
+    assert!(painter.borrow().painted.is_empty(), "closed popup must never invoke the row painter");
+
+    let at = registry::handle_at("dialog:Font").unwrap();
+    frame(&ctx, pointer(at, true), &mut draw);
+    frame(&ctx, pointer(at, false), &mut draw);
+    painter.borrow_mut().painted.clear();
+    painter.borrow_mut().prefetched.clear();
+    let mut output = egui::FullOutput::default();
+    for _ in 0..3 {
+        painter.borrow_mut().painted.clear();
+        painter.borrow_mut().prefetched.clear();
+        output = raw_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0))),
+                focused: true,
+                ..Default::default()
+            },
+            |ui| scope(ui, &mut draw),
+        );
+    }
+    let painter = painter.borrow();
+    assert!(
+        !painter.painted.is_empty() && painter.painted.len() < 25,
+        "only visible rows should be painted out of 200 options, got {}",
+        painter.painted.len()
+    );
+    assert!(painter.prefetched.len() <= 8, "overscan prefetch should be bounded, got {}", painter.prefetched.len());
+    let mut fallback_texts = Vec::new();
+    for clipped in &output.shapes {
+        each_shape(&clipped.shape, &mut |shape| {
+            if let egui::Shape::Text(text) = shape {
+                fallback_texts.push(text.galley.job.text.clone());
+            }
+        });
+    }
+    assert!(fallback_texts.iter().any(|t| t == "Family 001"), "rows where paint_row returns false must fall back to UI text");
+    assert!(!fallback_texts.iter().any(|t| t == "Family 010"), "rows where paint_row returns true must not double-paint UI text");
+    // A painted dropdown widens its popup to `form_card_width` even inside a narrow control column.
+    let popup = ctx.read_response(widget.get().with("popup")).expect("font dropdown popup rect").rect;
+    assert!(
+        popup.width() >= solidcraft_theme::Tokens::get().form_card_width - 1.0,
+        "font dropdown popup should widen to readable width: {}",
+        popup.width()
+    );
+}
+
+#[test]
+fn plain_searchable_dropdown_widens_popup_for_long_option_labels() {
+    let ctx = crate::test_support::context();
+    let mut filter = String::new();
+    let options = [
+        SearchOption { value: "short", label: "Short", handle: Some("plain:short") },
+        SearchOption { value: "long", label: "A much wider command label than the narrow combo control", handle: Some("plain:long") },
+    ];
+    let mut draw = |ui: &mut Ui| {
+        ui.set_width(180.0);
+        row(ui, "Action", |ui| {
+            searchable_dropdown(ui, "plain_wide_options", "Short", &mut filter, &options, None, None);
+        });
+    };
+    frame(&ctx, vec![], &mut draw);
+    let combo = registry::handle_at("dialog:Action").unwrap();
+    frame(&ctx, pointer(combo, true), &mut draw);
+    frame(&ctx, pointer(combo, false), &mut draw);
+    frame(&ctx, vec![], &mut draw);
+    let item = registry::handle_at("plain:short").unwrap();
+    assert!(
+        (item.x - combo.x).abs() > 1.0,
+        "plain searchable_dropdown should expand to fit wider option labels instead of pinning rows to the combo centre (item x={}, combo x={})",
+        item.x,
+        combo.x
+    );
+}
+
+#[test]
 fn search_picker_filters_focuses_picks_and_takes_custom_values() {
     let ctx = crate::test_support::context();
     let picked = std::cell::RefCell::new(Vec::new());

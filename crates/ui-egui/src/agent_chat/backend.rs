@@ -221,6 +221,16 @@ pub trait ChatBackend {
     fn pid(&self) -> Option<u32> {
         None
     }
+    /// The tool call it is on, or was on last, counted from 1: only a backend that sends the calls
+    /// itself, one at a time, knows it.
+    fn tool_call(&self) -> Option<u64> {
+        None
+    }
+    /// It gave up on this one of those calls without an answer: its tools may still be in it, and
+    /// undo its steps long after the message ended.
+    fn call_left_behind(&self, _call: u64) -> bool {
+        false
+    }
     /// It is Claude Code's adapter, as its command said when it started (its read tools are on
     /// only then, [`super::acp::CLAUDE_ASK_TOOLS`]).
     fn claude_code(&self) -> bool {

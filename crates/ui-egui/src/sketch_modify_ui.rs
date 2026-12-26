@@ -200,6 +200,7 @@ impl Mod {
             self,
             Self::Mirror
                 | Self::Move { .. }
+                | Self::Scale { .. }
                 | Self::PatternRect { .. }
                 | Self::PatternCirc { .. }
                 | Self::Offset { .. }
