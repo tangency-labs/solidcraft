@@ -1,1 +1,0 @@
-make: a Midsurface whose plate loses the slit under a short rib keeps its sheets in the order they had with it. Designs with a Midsurface of a plate with ribs open with their saved shape and a notice; choose Use Rebuilt Body to let them follow edits again (#39192)
