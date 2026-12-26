@@ -2950,6 +2950,28 @@ fn a_cut_that_lands_on_a_6_mm_wall_keeps_that_wall() {
     assert!((max_z - 6.0).abs() < 1e-6 && (max_y - 50.0).abs() < 1e-6, "the wall still stands: y {max_y} z {max_z}");
 }
 
+/// #40909: a box that takes a stretch of a bend beside older cuts, with a wall of its own on the
+/// flange only, left the bend standing. The stretch lies at the sheet's side, beside one cut, or
+/// between two, and the box ends where the bend does or 4 mm above it. The strip of the flange
+/// over it stays. 2 mm sheet, inside radius 3: a quarter ring of 12.566 mm³ for each mm.
+#[test]
+fn a_box_over_a_bend_beside_older_cuts_takes_the_bend() {
+    let each_mm = PI / 4.0 * (5.0_f64.det_powi(2) - 3.0_f64.det_powi(2));
+    for top in [5.0, 9.0] {
+        for older in [vec![[2.0, 12.0]], vec![[38.0, 48.0], [50.0, 60.0]]] {
+            let mut s = bend_of(2.0, 0.44, 3.0);
+            let whole = exact_volume(&s);
+            let last = if older.len() == 1 { [0.0, 6.0] } else { [44.0, 54.0] };
+            for ([from, to], z) in older.iter().map(|b| (*b, 30.0)).chain([(last, top)]) {
+                run(&mut s, "solid.box", json!({"corner": [from, -5, -10], "length": to - from, "width": 10, "height": z + 10.0, "operation": "cut"}));
+            }
+            let cut = 10.0 * older.len() as f64;
+            let want = whole - (cut + 2.0) * each_mm - cut * 25.0 * 2.0 - 2.0 * (top - 5.0) * 2.0;
+            assert!((exact_volume(&s) - want).abs() < 1e-3, "{older:?} to {top}: {} vs {want}", exact_volume(&s));
+        }
+    }
+}
+
 /// #40909: a box that joins two older cuts along a bend, each of its walls in one plane with
 /// theirs, took the plate and the flange between them and left the bend standing. The three
 /// leave what one box over their whole length does, whichever of the two is cut first: the sheet

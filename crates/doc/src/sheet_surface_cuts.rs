@@ -3030,19 +3030,17 @@ fn onto_panels(
     }
     out.recesses = recesses;
     out.countersinks = countersinks;
-    // Folded, a stretch of a bend beside which the cut took both panels' material, with no wall
-    // of its own (the cut went through it whole), would come back with the sheet. A stretch that
-    // a wall of the cut reaches was read with its walls (above). Whether a panel still holds one
-    // that no wall reaches is read by region (see [`held`]); where neither does, whether the body
-    // still has it is read at one point of it; where it has not, the stretch is a cut of the
-    // sheet's.
+    // Folded, a stretch of a bend that the cut took with no wall of its own there (it went through
+    // it whole, from one older cut to the next or to the sheet's side) would come back with the
+    // sheet. A stretch that a wall of the cut reaches was read with its walls (above). Whether the
+    // body has one that no wall reaches is read at one point of it. Where it had it before the cut
+    // and has it no longer, the stretch is a cut of the sheet's, also beside a panel the cut left
+    // as it was (#40909). Where the body didn't have it before, it is one if neither of its panels
+    // holds it any longer, read by region (see [`held`]).
     if let Some((fold, pieces)) = &whole {
         for (k, (piece, region)) in pieces.iter().enumerate() {
             let (Piece::Zone(z), false, false) = (*piece, region.outer.segs.is_empty(), touched.contains(&k)) else { continue };
             let Some(zone) = dev.zones.get(z) else { continue };
-            if held(&dev, zone, region, pieces, &gone_from, 0, tol)? || held(&dev, zone, region, pieces, &gone_from, 1, tol)? {
-                continue;
-            }
             let Some(bent) = fold.bends.get(zone.joint).copied().flatten() else { continue };
             // One point answers for the whole stretch, exactly: no wall of the cut reaches it, so
             // no face of the body runs through its material, which the cut took all of or none of.
@@ -3050,9 +3048,15 @@ fn onto_panels(
             // thickness, at the region's inner point (its centroid, or the middle of a span across
             // it), so no face of the body lies at it.
             let middle = bent.point(region.interior_point(), t / 2.0);
-            if now.classify_point(middle).map_err(|e| e.to_string())? != solidcraft_kernel::PointClass::Outside {
+            let left = now.classify_point(middle);
+            if left.as_ref().is_ok_and(|c| *c != solidcraft_kernel::PointClass::Outside) {
                 continue;
             }
+            let taken_now = left.is_ok() && was.classify_point(middle).is_ok_and(|c| c == solidcraft_kernel::PointClass::Inside);
+            if !taken_now && (held(&dev, zone, region, pieces, &gone_from, 0, tol)? || held(&dev, zone, region, pieces, &gone_from, 1, tol)?) {
+                continue;
+            }
+            left.map_err(|e| e.to_string())?;
             let anchor = holder(pieces, region).ok_or("leaves no panel of the sheet any material: not supported yet")?;
             let back = dev.placements.get(anchor).copied().flatten().ok_or("a panel of the sheet has no place in the flat")?.inverse();
             out.sheet.cuts.push(Cut { panel: anchor, region: back.region(region) });
