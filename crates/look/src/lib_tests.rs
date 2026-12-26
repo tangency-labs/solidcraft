@@ -147,3 +147,78 @@ fn app_bar_edit_palette_reads_on_onyx() {
     assert!(a >= 1.25 && b >= 1.25, "Onyx: separate levels {a}/{b}");
     assert!(foreground >= 4.5, "Onyx: hovered text remains legible {foreground}");
 }
+
+/// The themes in which a line is below 3:1 against what it is drawn on, by line (#39159). This list
+/// only gets shorter: a colour that is raised leaves it, and a new theme or colour isn't added.
+const FAINT_LINES: &[(&str, &[&str])] = &[
+    (
+        "control_border on dialog_body",
+        &[
+            "akari",
+            "amber-phosphor",
+            "blueprint",
+            "catppuccin-mocha",
+            "clay",
+            "clay-dark",
+            "cupertino",
+            "dark",
+            "graphite",
+            "green-phosphor",
+            "gruvbox-light",
+            "light",
+            "nord",
+            "nosferatu",
+            "okibi",
+            "one-dark",
+            "onyx",
+            "solarized-dark",
+            "solarized-light",
+            "solidcraft-95",
+            "tokyo-night",
+        ],
+    ),
+    ("sketch_projected on the view", &["dark", "solidcraft-95"]),
+    ("sketch_lost on the view", &["dark", "solidcraft-95"]),
+    ("sketch_construction on the view", &["cupertino", "light", "platinum-9", "solarized-light", "solidcraft-95"]),
+    ("construction_geom on the view", &["dark", "solidcraft-95"]),
+    ("axis_x on the view", &["cupertino", "dark", "light", "solidcraft-95"]),
+    ("axis_y on the view", &["cupertino", "gruvbox-light", "light", "platinum-9", "solarized-light"]),
+    ("axis_z on the view", &["cupertino", "dark", "solarized-dark", "solidcraft-95"]),
+];
+
+/// Outlines of fields and the thin colours on the 3D view reach the 3:1 that WCAG 2.2 asks of what
+/// is needed to recognise a control or a graphic, in Dark, Light and every built-in theme, except
+/// where [`FAINT_LINES`] says so (#39159). On the view the weaker end of its gradient counts.
+#[test]
+fn outlines_and_view_lines_reach_three_to_one_except_the_known_faint_ones() {
+    install_tables();
+    let read = theme_files::read_builtin(themes::BUILTIN).unwrap_or_else(|e| panic!("the built-in themes read: {e}"));
+    let mut themes = vec![("dark".to_string(), solidcraft_theme::Tokens::dark()), ("light".to_string(), solidcraft_theme::Tokens::light())];
+    themes.extend(read.iter().map(|t| (t.id.clone(), theme_files::resolve(t))));
+    // Translucent colours count as they show over the ground.
+    let ratio = |ink, ground| solidcraft_theme::contrast_ratio(solidcraft_theme::composite(ink, ground), ground);
+    let mut faint = std::collections::BTreeMap::new();
+    for (id, t) in &themes {
+        let on_view = |ink| ratio(ink, t.viewport_top).min(ratio(ink, t.viewport_bottom));
+        for (line, contrast) in [
+            ("control_border on dialog_body", ratio(t.control_border, t.dialog_body)),
+            ("sketch_projected on the view", on_view(t.sketch_projected)),
+            ("sketch_lost on the view", on_view(t.sketch_lost)),
+            ("sketch_construction on the view", on_view(t.sketch_construction)),
+            ("construction_geom on the view", on_view(t.construction_geom)),
+            ("axis_x on the view", on_view(t.axis_x)),
+            ("axis_y on the view", on_view(t.axis_y)),
+            ("axis_z on the view", on_view(t.axis_z)),
+        ] {
+            if contrast < 3.0 {
+                faint.insert((line, id.as_str()), contrast);
+            }
+        }
+    }
+    let known: std::collections::BTreeSet<_> = FAINT_LINES.iter().flat_map(|(line, ids)| ids.iter().map(move |id| (*line, *id))).collect();
+    let new: Vec<String> =
+        faint.iter().filter(|(at, _)| !known.contains(*at)).map(|((line, id), ratio)| format!("{id}: {line} {ratio:.2}:1")).collect();
+    assert!(new.is_empty(), "below 3:1:\n{}", new.join("\n"));
+    let passing: Vec<_> = known.iter().filter(|at| !faint.contains_key(*at)).collect();
+    assert!(passing.is_empty(), "these reach 3:1 now, or are gone: take them off FAINT_LINES: {passing:?}");
+}
