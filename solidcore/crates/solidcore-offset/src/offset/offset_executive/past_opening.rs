@@ -304,7 +304,7 @@ fn passes_opening(k: &Kernel, b: &Brep, open: &[FaceId], wall: f64) -> Result<Op
 /// Runs `f` and hands the kernel's `doing_boolean` back as it came: a Boolean leaves it set
 /// on its error exits (`OffsetExecutive::shell_brep` in `p2.rs` hands it back for that), and a
 /// declined construction must leave the ordinary offset the kernel it would have had.
-fn as_it_came<T>(k: &mut Kernel, f: impl FnOnce(&mut Kernel) -> Result<T>) -> Result<T> {
+pub(super) fn as_it_came<T>(k: &mut Kernel, f: impl FnOnce(&mut Kernel) -> Result<T>) -> Result<T> {
     let doing_boolean = k.context.doing_boolean();
     let result = f(k);
     k.context.set_doing_boolean(doing_boolean);
@@ -363,7 +363,7 @@ fn sides(k: &mut Kernel, b: &Brep, p: Plane) -> Result<Option<[Side; 2]>> {
 
 /// `r` where it is made, `None` where its step is refused for a reason of its own: the
 /// construction declines then. A cancellation, or an unported step, stays an error.
-fn declined(r: Result<Brep>) -> Result<Option<Brep>> {
+pub(super) fn declined(r: Result<Brep>) -> Result<Option<Brep>> {
     match r {
         Ok(made) => Ok(Some(made)),
         Err(e) if e.is_unported_or_cancelled() => Err(e),
