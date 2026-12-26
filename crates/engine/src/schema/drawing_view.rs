@@ -690,6 +690,10 @@ pub struct ViewSet {
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "CuttingLineParam")]
     pub line: Option<CuttingLineParam>,
+    /// Hatch thin faces in this section view instead of painting them solid. Not available for offset sections.
+    #[serde(deserialize_with = "super::present")]
+    #[schemars(with = "bool")]
+    pub hatch_thin_faces: Option<bool>,
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "PlaceParam")]
     pub place: Option<PlaceParam>,
@@ -959,6 +963,9 @@ pub struct InspectResult {
     /// Whether a detail view draws its region's outline round itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub border: Option<bool>,
+    /// Whether thin faces are hatched, for section views that offer the choice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hatch_thin_faces: Option<bool>,
     /// Which way it looks, as resolved through its parents.
     pub direction: ViewResult,
     pub place: PlaceParam,
@@ -1612,7 +1619,8 @@ pub struct CreateResult {
     /// It, when its boundary leaves the sheet's drawing space; it isn't moved back in.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outside: Vec<OutsideResult>,
-    /// A projected view lined up on the other side of its parent than the one asked for.
+    /// A projected view lined up on the other side of its parent than the one asked for, or a flat pattern
+    /// view whose perforations have more holes than a sheet draws.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

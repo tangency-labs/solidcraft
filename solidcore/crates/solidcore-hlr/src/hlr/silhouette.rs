@@ -38,6 +38,9 @@ pub(crate) struct Sil {
     pub acc: CurveAccuracy,
     /// Parameter ranges of `curve` that lie inside the face.
     pub ranges: Vec<[f64; 2]>,
+    /// Parameters of `curve` where it passes from in front to behind on its own surface (see
+    /// [`S3::rev_silhouette`]): its visibility can change there with no crossing to cut it at.
+    pub turns: Vec<f64>,
 }
 
 /// A strip of a plane where a straight silhouette is suppressed, for example where a cut
@@ -193,7 +196,7 @@ pub(crate) fn silhouettes(
     let Some(&(s, trim)) = parts.first() else {
         return;
     };
-    let mut push = |curve: C3, acc: CurveAccuracy| {
+    let mut push = |curve: C3, acc: CurveAccuracy, turns: Vec<f64>| {
         // A traced curve's chords stand up to their deviation off the surface.
         let slack = match acc {
             CurveAccuracy::Sampled {
@@ -222,6 +225,7 @@ pub(crate) fn silhouettes(
                 curve,
                 acc,
                 ranges: merged,
+                turns,
             });
         }
     };
@@ -243,6 +247,7 @@ pub(crate) fn silhouettes(
                         b: base + a * t1,
                     },
                     CurveAccuracy::Analytic,
+                    Vec::new(),
                 );
             }
         }
@@ -274,6 +279,7 @@ pub(crate) fn silhouettes(
                         b: apex + g * t1,
                     },
                     CurveAccuracy::Analytic,
+                    Vec::new(),
                 );
             }
         }
@@ -289,13 +295,15 @@ pub(crate) fn silhouettes(
                     range: [0., TAU],
                 },
                 CurveAccuracy::Analytic,
+                Vec::new(),
             );
         }
         Analytic::Torus { .. } | Analytic::Other => {
             // Several faces of one torus may each hold part of its silhouette: trace it on the
-            // whole torus then. One face keeps its own chart (finer along a narrow strip).
+            // whole torus then, both its sheets where the tube crosses the axis (each face's own
+            // chart keeps what lies on it). One face keeps its own chart (finer along a narrow strip).
             let whole = if parts.len() > 1 {
-                S3::from_analytic(&an, [0., 0.], Vec3::ZERO)
+                S3::from_analytic(&an, [0., TAU], Vec3::ZERO)
             } else {
                 None
             };
@@ -304,8 +312,11 @@ pub(crate) fn silhouettes(
                 s.rev_silhouette(d)
             } else {
                 contour(s, trim, d)
+                    .into_iter()
+                    .map(|(curve, dev)| (curve, dev, Vec::new()))
+                    .collect()
             };
-            for (curve, dev) in traced {
+            for (curve, dev, turns) in traced {
                 // An exact curve: a circle, or a revolution's profile turned onto its outline.
                 let acc = if dev == 0.
                     && matches!(curve, C3::Arc { .. } | C3::Line { .. } | C3::Spline { .. })
@@ -316,7 +327,7 @@ pub(crate) fn silhouettes(
                         max_sample_deviation_mm: dev,
                     }
                 };
-                push(curve, acc);
+                push(curve, acc, turns);
             }
         }
     }

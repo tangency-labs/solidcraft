@@ -244,7 +244,8 @@ fn profile_spec(cmd: &str, p: &Value) -> Result<ProfileSpec> {
 fn resolve(s: &Session, cmd: &str, spec: &ProfileSpec) -> Result<Profile> {
     let doc = &s.doc;
     spec.resolve(|name, e, kind| {
-        doc.eval(&doc.with_design_unit(e, kind), kind).map_err(|err| solidcraft_doc::DocError::Invalid(format!("profile `{name}`: {err}")))
+        super::features::typed_value(doc, &doc.with_design_unit(e, kind), kind)
+            .map_err(|err| solidcraft_doc::DocError::Invalid(format!("profile `{name}`: {err}")))
     })
     .map_err(|e| bad(cmd, e.to_string()))
 }

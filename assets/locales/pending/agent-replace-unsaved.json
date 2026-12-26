@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.agent_chat_replace_unsaved": "{command}: replace the design and throw away its unsaved changes"
+  },
+  "ar": {
+    "ui.agent_chat_replace_unsaved": "{command}: استبدال التصميم وتجاهل تغييراته غير المحفوظة"
+  },
+  "de": {
+    "ui.agent_chat_replace_unsaved": "{command}: Konstruktion ersetzen und nicht gespeicherte Änderungen verwerfen"
+  },
+  "he": {
+    "ui.agent_chat_replace_unsaved": "{command}: החלפת העיצוב וביטול השינויים שלא נשמרו"
+  },
+  "ja": {
+    "ui.agent_chat_replace_unsaved": "{command}: デザインを置き換え、未保存の変更を破棄する"
+  },
+  "ko": {
+    "ui.agent_chat_replace_unsaved": "{command}: 설계를 바꾸고 저장하지 않은 변경 사항 버리기"
+  },
+  "vi": {
+    "ui.agent_chat_replace_unsaved": "{command}: thay thế bản thiết kế và bỏ các thay đổi chưa lưu"
+  },
+  "zh": {
+    "ui.agent_chat_replace_unsaved": "{command}：替换设计并放弃未保存的更改"
+  }
+}

@@ -185,6 +185,18 @@ fn runs_change_agrees_with_upgrade() {
     assert!(!FAMILY.runs_change(0, None, "a"), "format 0 runs nothing");
 }
 
+/// A file from before a change is told by its format or the changes it lists, though the change
+/// (`b`, of format 4) has no step to run.
+#[test]
+fn a_change_without_a_step_is_missing_from_older_files() {
+    let b = ["b".to_string()];
+    let without = |version, applied| FAMILY.predates_change(version, applied, "b");
+    assert!(without(1, None) && without(3, None), "older formats");
+    assert!(without(4, Some(&[])) && !without(4, Some(&b)), "saved while the changes of format 4 were pending");
+    assert!(!without(4, None) && !without(5, None) && !without(6, Some(&[])), "saved with it");
+    assert!(!FAMILY.runs_change(3, None, "b"), "it has no step");
+}
+
 /// A step that takes a file's text runs at its place among the others, for a file held whole too, and doesn't
 /// need one held whole.
 #[test]

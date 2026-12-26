@@ -33,7 +33,13 @@ pub(crate) fn fillet(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn)
 /// [`fillet`], with the picks whose edges a larger, overflowing round removed whole.
 pub(crate) fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
     let (b, dropped) = imp::blend_dropping(body, "fillet", Kind::Round(turn), edges, &vec![radius; edges.len()], false)?;
-    Ok((b, edges.iter().zip(dropped).filter(|(_, d)| *d).map(|(p, _)| *p).collect()))
+    Ok((b, gone(edges, dropped)))
+}
+
+/// The picks a blend's `dropped` flags mark: those whose edges a larger, overflowing round
+/// removed whole.
+fn gone(edges: &[Vec3], dropped: Vec<bool>) -> Vec<Vec3> {
+    edges.iter().zip(dropped).filter(|(_, d)| *d).map(|(p, _)| *p).collect()
 }
 
 /// [`fillet_removing`] as the caller's last try (solidcore#3466): a round refused as running into
@@ -41,7 +47,7 @@ pub(crate) fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: Fi
 /// those walls carried on.
 pub(crate) fn fillet_removing_into_square_walls(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
     let (b, dropped) = imp::blend_dropping(body, "fillet", Kind::Round(turn), edges, &vec![radius; edges.len()], true)?;
-    Ok((b, edges.iter().zip(dropped).filter(|(_, d)| *d).map(|(p, _)| *p).collect()))
+    Ok((b, gone(edges, dropped)))
 }
 
 /// [`chamfer`] as the caller's last try, as [`fillet_removing_into_square_walls`].
@@ -91,12 +97,24 @@ pub(crate) fn fillet_setback_open(body: &Body, edges: &[Vec3], radius: f64, setb
 
 /// Curvature-continuous rounds with the setback of a round of `radius` ([`crate::fillet_g2`]).
 pub(crate) fn fillet_g2(body: &Body, edges: &[Vec3], radius: f64) -> Result<Body> {
-    imp::blend(body, "G2 fillet", Kind::Curvature, edges, &vec![radius; edges.len()])
+    fillet_g2_removing(body, edges, radius).map(|(b, _)| b)
+}
+
+/// [`fillet_g2`], with the picks whose edges a larger, overflowing round removed whole.
+pub(crate) fn fillet_g2_removing(body: &Body, edges: &[Vec3], radius: f64) -> Result<(Body, Vec<Vec3>)> {
+    let (b, dropped) = imp::blend_dropping(body, "G2 fillet", Kind::Curvature, edges, &vec![radius; edges.len()], false)?;
+    Ok((b, gone(edges, dropped)))
 }
 
 /// Rounds `chord` wide from contact to contact ([`crate::fillet_chord`]).
 pub(crate) fn fillet_chord(body: &Body, edges: &[Vec3], chord: f64) -> Result<Body> {
-    imp::blend(body, "chord fillet", Kind::Chord, edges, &vec![chord; edges.len()])
+    fillet_chord_removing(body, edges, chord).map(|(b, _)| b)
+}
+
+/// [`fillet_chord`], with the picks whose edges a larger, overflowing round removed whole.
+pub(crate) fn fillet_chord_removing(body: &Body, edges: &[Vec3], chord: f64) -> Result<(Body, Vec<Vec3>)> {
+    let (b, dropped) = imp::blend_dropping(body, "chord fillet", Kind::Chord, edges, &vec![chord; edges.len()], false)?;
+    Ok((b, gone(edges, dropped)))
 }
 
 /// An equal-distance chamfer ([`crate::chamfer`]).
@@ -159,6 +177,20 @@ pub(crate) fn picked_edges(body: &Body, picks: &[Vec3]) -> Result<(Vec<usize>, V
     Ok((picked.edges, picked.hidden))
 }
 
+/// The edges within a pick's reach of a point ([`edges_near`]).
+#[derive(Default)]
+pub(crate) struct EdgesNear {
+    /// Those a blend can take.
+    pub sharp: Vec<usize>,
+    /// The seams and smooth joins.
+    pub hidden: Vec<usize>,
+}
+
+/// The edges that lie within a pick's reach of each of `points`, measured on their curves.
+pub(crate) fn edges_near(body: &Body, points: &[Vec3]) -> Result<Vec<EdgesNear>> {
+    imp::edges_near(body, points)
+}
+
 /// The edges `picks` select, as [`picked_edges`], and the point halfway along each, on its curve:
 /// the point a blend picks it by.
 pub(crate) fn picked_middles(body: &Body, picks: &[Vec3]) -> Result<(Vec<usize>, Vec<Vec3>)> {
@@ -188,7 +220,7 @@ mod imp {
     use std::collections::BTreeSet;
 
     use solidcore_record::Vec3;
-    use solidcraft_smlib::{Blend, Brep, ChamferSecond, CheckLevel, Error as SmError, Turn};
+    use solidcraft_smlib::{Blend, Brep, ChamferSecond, Error as SmError, Turn};
 
     use super::Kind;
     use crate::blend_variable::RadiusSpline;
@@ -270,6 +302,22 @@ mod imp {
         }
         out.hidden = hidden;
         Ok(out)
+    }
+
+    /// [`super::edges_near`].
+    pub(super) fn edges_near(body: &Body, points: &[Vec3]) -> Result<Vec<super::EdgesNear>> {
+        let hidden = resolve(body, &[])?.hidden;
+        let reach = pick_tolerance(body);
+        let near = |p: &Vec3| {
+            let mut found = super::EdgesNear::default();
+            for (i, &hidden) in hidden.iter().enumerate() {
+                if exact_distance(body, i, *p).is_some_and(|d| d <= reach) {
+                    if hidden { found.hidden.push(i) } else { found.sharp.push(i) }
+                }
+            }
+            found
+        };
+        Ok(points.iter().map(near).collect())
     }
 
     /// How far `p` is from edge `i` itself, sampled along its curve; `None` for an edge with no
@@ -902,6 +950,7 @@ mod imp {
                     turn.to_degrees(),
                     (smallest * 1e3).ceil() / 1e3
                 )),
+                SmError::Refused(e @ (solidcore_ops::Error::StripEdgeLeftSharp { .. } | solidcore_ops::Error::ChamferUnderBoss { .. })) => KernelError::Invalid(e.to_string()),
                 SmError::CornerRefused { corner } => match corners.get(corner) {
                     // The same words as `super::unsupported`, the reason after them.
                     Some(p) => KernelError::Invalid(format!(
@@ -1018,8 +1067,8 @@ mod imp {
             if step == crate::validation::Step::Check
                 && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {what}"), out.record())?
             {
-                // on a copy, as the boolean checks its operands: `sb` may be the body's kept form, which later operations share
-                let input = [sb.try_clone().and_then(|c| c.check(CheckLevel::All))];
+                // as the boolean checks its operands: `sb` may be the body's kept form, which later operations share
+                let input = [crate::validation::operand_check(crate::validation::Judged::Open(&sb), &detail)];
                 if !crate::validation::accepts_inherited(Some(&out), &detail, &input, &[body]) {
                     return Err(failed(what, &crate::validation::refuses(input.into_iter()), detail));
                 }

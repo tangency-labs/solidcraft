@@ -596,7 +596,10 @@ impl FilletLaw {
             edge_arc_length: self.edge_arc_length,
             extended: self.extended.clone(),
             section: self.section,
+            run_on: self.run_on,
             keeps_parameter: false,
+            short_proof: self.short_proof,
+            proof_work: self.proof_work.clone(),
         }))
     }
 }

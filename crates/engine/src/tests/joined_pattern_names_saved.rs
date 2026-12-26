@@ -583,3 +583,41 @@ fn moves_stay_with_their_copies_whichever_command_changes_the_pattern() {
         assert_eq!((up(&mut s), lost(&s)), (apart, vec![]), "{command}: apart again");
     }
 }
+
+/// A move whose piece is gone says so, names the pattern and asks for the piece again: with a
+/// default name, and with a name given to the piece. A piece that a step in between used up, and a
+/// name no pattern gives, have the plain message.
+#[test]
+fn a_move_whose_piece_is_gone_says_why() {
+    let row =
+        |skip: &[u32]| json!({"features": ["PlateBox"], "dir1": [1, 0, 0], "count1": 4, "spacing1": 100, "join": true, "skip": skip, "name": "Row"});
+    let start = |moved: &str| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0], "name": "PlateBox", "body_name": "Plate"}));
+        run(&mut s, "solid.pattern.rectangular", row(&[]));
+        if moved == "End" {
+            run(&mut s, "body.rename", json!({"body": "Plate (4)", "name": "End"}));
+        }
+        run(&mut s, "solid.move", json!({"bodies": [moved], "translate": [0, 0, 10], "name": "Lift"}));
+        s
+    };
+    let error = |s: &Session| {
+        let lift = s.doc.features.iter().find(|f| f.name == "Lift").unwrap().id;
+        s.model.result(lift).unwrap().error.as_ref().map(|e| e.to_string())
+    };
+    for name in ["Plate (4)", "End"] {
+        let mut s = start(name);
+        assert_eq!(error(&s), None);
+        run(&mut s, "timeline.redefine", json!({"feature": "Row", "command": "solid.pattern.rectangular", "params": row(&[4])}));
+        let said = error(&s).unwrap();
+        assert!(said.contains(&format!("unknown body `{name}`: none of the pieces of Row has this name now; pick the piece again")), "{said}");
+        run(&mut s, "timeline.redefine", json!({"feature": "Row", "command": "solid.pattern.rectangular", "params": row(&[])}));
+        assert_eq!(error(&s), None, "{name} is back");
+    }
+    let mut s = start("Plate (4)");
+    run(&mut s, "solid.remove", json!({"bodies": ["Plate (3)"]}));
+    for name in ["Plate (3)", "Nope"] {
+        let said = s.execute("solid.move", &json!({"bodies": [name], "translate": [0, 0, 1]})).unwrap_err().to_string();
+        assert!(!said.contains("pieces of"), "{name}: {said}");
+    }
+}

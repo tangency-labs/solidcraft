@@ -1,0 +1,42 @@
+{
+  "en": {
+    "forms.prototype.cage_only": "Cage only",
+    "forms.prototype.cage_only_help": "Draw the faces of the control cage, flat, in place of the smooth surface, as they are picked.",
+    "forms.prototype.cage_only_needs_cage": "Needs Edit set to Cage."
+  },
+  "ar": {
+    "forms.prototype.cage_only": "القفص فقط",
+    "forms.prototype.cage_only_help": "يرسم أوجه قفص التحكم مسطّحة بدل السطح الأملس، كما تُختار.",
+    "forms.prototype.cage_only_needs_cage": "يتطلب ضبط التحرير على القفص."
+  },
+  "he": {
+    "forms.prototype.cage_only": "כלוב בלבד",
+    "forms.prototype.cage_only_help": "הצגת הפאות של כלוב הבקרה, שטוחות, במקום המשטח החלק, כפי שהן נבחרות.",
+    "forms.prototype.cage_only_needs_cage": "דורש שהעריכה תהיה על כלוב."
+  },
+  "ja": {
+    "forms.prototype.cage_only": "ケージのみ",
+    "forms.prototype.cage_only_help": "滑らかなサーフェスの代わりに、制御ケージの面を選択されるとおりに平らに描きます。",
+    "forms.prototype.cage_only_needs_cage": "編集対象をケージにする必要があります。"
+  },
+  "vi": {
+    "forms.prototype.cage_only": "Chỉ lưới",
+    "forms.prototype.cage_only_help": "Vẽ các mặt của lưới điều khiển, phẳng, thay cho bề mặt trơn, đúng như khi chọn chúng.",
+    "forms.prototype.cage_only_needs_cage": "Cần đặt Chỉnh sửa thành Lưới."
+  },
+  "zh": {
+    "forms.prototype.cage_only": "仅控制笼",
+    "forms.prototype.cage_only_help": "以平面方式绘制控制笼的面，代替光滑曲面，与拾取时的面一致。",
+    "forms.prototype.cage_only_needs_cage": "需要将“编辑”设为“控制笼”。"
+  },
+  "de": {
+    "forms.prototype.cage_only": "Nur Käfig",
+    "forms.prototype.cage_only_help": "Zeichnet die Flächen des Kontrollkäfigs flach anstelle der glatten Oberfläche, so wie sie ausgewählt werden.",
+    "forms.prototype.cage_only_needs_cage": "Erfordert Bearbeiten auf Käfig."
+  },
+  "ko": {
+    "forms.prototype.cage_only": "케이지만",
+    "forms.prototype.cage_only_help": "매끄러운 표면 대신 제어 케이지의 면을 선택되는 그대로 평평하게 그립니다.",
+    "forms.prototype.cage_only_needs_cage": "편집 대상을 케이지로 설정해야 합니다."
+  }
+}

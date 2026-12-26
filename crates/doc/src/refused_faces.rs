@@ -42,8 +42,17 @@ pub(crate) fn of_kernel(doc: &Document, mb: &ModelBody, e: KernelError, head: Re
         _ => RefusedWhy::Other,
     };
     let message = e.to_string();
-    let faces =
-        RefusedFaces { body: mb.name.clone(), head, groups: vec![RefusedGroup { why, faces: vec![RefusedFace { face, name, feature, kind }] }] };
+    let faces = RefusedFaces {
+        body: mb.name.clone(),
+        head,
+        groups: vec![RefusedGroup {
+            why,
+            faces: vec![RefusedFace { face, name, feature, kind }],
+            move_before: Vec::new(),
+            draw_square: Vec::new(),
+            cannot_follow: None,
+        }],
+    };
     DocError::RefusedFaces { message, faces: Box::new(faces), code }
 }
 
@@ -90,7 +99,7 @@ fn made_by(doc: &Document, name: &str) -> Option<String> {
 /// The word a refused face is listed by, from the kernel's facts about it (`facts`) and its name
 /// in the design (a round's name marks the edge it rounds, in either form `naming` reads). The kernel says which side a cylinder's material
 /// is on only across the pull, so a cylinder or cone along it is a "round wall" (hole or boss).
-fn kind_of(facts: Option<&FaceFacts>, name: &str) -> RefusedKind {
+pub(crate) fn kind_of(facts: Option<&FaceFacts>, name: &str) -> RefusedKind {
     let blend = crate::naming::blend_sides(name).is_some();
     let Some(f) = facts else {
         return if blend { RefusedKind::Round } else { RefusedKind::Face };

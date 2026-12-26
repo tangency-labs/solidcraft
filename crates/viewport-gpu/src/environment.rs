@@ -173,6 +173,58 @@ fn irradiance(source: &Equirect, width: usize) -> Equirect {
     Equirect { width, rgb }
 }
 
+/// Which studio lights the view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Light {
+    /// The soft grey room with its softboxes.
+    Studio = 1,
+    /// The dark room of the classic look ([`classic_radiance`]).
+    Classic = 2,
+}
+
+impl Light {
+    /// The light the switches of the shader's sky (`FrameCallback::sky`'s last number) ask for;
+    /// `None` where no face is lit by a studio.
+    pub fn of(switches: f32) -> Option<Light> {
+        let bits = switches as u32;
+        (bits & 2 != 0).then_some(if bits & 8 != 0 { Light::Classic } else { Light::Studio })
+    }
+}
+
+/// The classic studio: dark walls (above the horizon) and a grey floor, lit by hard-edged panels.
+const CLASSIC_WALL: f32 = 0.05;
+const CLASSIC_FLOOR: f32 = 0.3;
+/// Its softbox over the part, on the ceiling plane y = 1 (x right, z toward the eye): the ranges of
+/// x and z, and its radiance.
+const CLASSIC_SOFTBOX: ([f32; 2], [f32; 2], f32) = ([-0.8, 0.8], [-0.6, 0.9], 1.58);
+/// Its upright panels: azimuth centre and half width (degrees from the eye's direction, + to the
+/// right), elevation range (degrees) and radiance.
+const CLASSIC_PANELS: [(f32, f32, [f32; 2], f32); 3] =
+    [(-71.0, 9.0, [-5.0, 55.0], 2.1), (180.0, 70.0, [8.0, 60.0], 0.5), (-55.0, 30.0, [-60.0, -12.0], 0.3)];
+/// Their edges fade over this much (in the panel's own measure) so the mirror map has no stair steps.
+const CLASSIC_SOFT: f32 = 0.03;
+
+/// The radiance the classic studio shows along the unit direction `d`.
+fn classic_radiance(d: [f32; 3]) -> [f32; 3] {
+    let inside = |t: f32, [lo, hi]: [f32; 2], soft: f32| {
+        let ramp = |e: f32| (e / soft + 0.5).clamp(0.0, 1.0);
+        ramp(t - lo) * ramp(hi - t)
+    };
+    let mut l = if d[1] < 0.0 { CLASSIC_FLOOR } else { CLASSIC_WALL };
+    if d[1] > 1e-3 {
+        let (x, z) = (d[0] / d[1], d[2] / d[1]);
+        l += CLASSIC_SOFTBOX.2 * inside(x, CLASSIC_SOFTBOX.0, CLASSIC_SOFT * 4.0) * inside(z, CLASSIC_SOFTBOX.1, CLASSIC_SOFT * 4.0);
+    }
+    // The map runs once round from behind the part, so the angles follow from the place in it.
+    let (u, v) = uv(d);
+    let (azimuth, elevation) = (360.0 - 360.0 * u, 90.0 - 180.0 * v);
+    for (centre, half, el, glow) in CLASSIC_PANELS {
+        let off = (azimuth - centre + 540.0).rem_euclid(360.0) - 180.0;
+        l += glow * inside(off, [-half, half], CLASSIC_SOFT * 60.0) * inside(elevation, el, CLASSIC_SOFT * 60.0);
+    }
+    [l; 3]
+}
+
 /// The room around the part: grey at the ceiling, brighter toward the horizon, a light floor that
 /// darkens straight below. Walls and ceiling are a little cool, the floor a little warm.
 const CEILING: f32 = 0.16;
@@ -243,12 +295,16 @@ fn studio_radiance(d: [f32; 3]) -> [f32; 3] {
 }
 
 /// The studio as an equirectangular map in the view's frame, each texel the mean of 2 × 2 samples.
-fn studio() -> Equirect {
+fn studio(light: Light) -> Equirect {
+    let radiance = match light {
+        Light::Studio => studio_radiance,
+        Light::Classic => classic_radiance,
+    };
     let fine = 2 * STUDIO_WIDTH;
     let mut rgb = Vec::with_capacity(STUDIO_WIDTH * STUDIO_WIDTH / 2);
     for y in 0..STUDIO_WIDTH / 2 {
         for x in 0..STUDIO_WIDTH {
-            let seen = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(i, j)| studio_radiance(direction(2 * x + i, 2 * y + j, fine)));
+            let seen = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(i, j)| radiance(direction(2 * x + i, 2 * y + j, fine)));
             rgb.push(std::array::from_fn(|c| seen.iter().map(|l| l[c]).sum::<f32>() / 4.0));
         }
     }
@@ -341,6 +397,7 @@ fn half_bytes(rgb: &[[f32; 3]]) -> Vec<u8> {
 
 /// What the studio's textures hold: the specular mips, the irradiance map and the BRDF table.
 pub(crate) struct Tables {
+    light: Light,
     levels: Vec<Equirect>,
     diffuse: Equirect,
     dfg: Vec<[f32; 3]>,
@@ -349,13 +406,23 @@ pub(crate) struct Tables {
 /// Draw and prefilter the studio and build the environment-BRDF table: about 0.23 s of CPU (M-series,
 /// release), so the renderer builds them beside its pipelines ([`Environment::set`]).
 pub(crate) fn tables() -> Tables {
-    let (levels, diffuse) = prefilter(studio());
-    Tables { levels, diffuse, dfg: dfg() }
+    let light = if CLASSIC_FIRST.load(std::sync::atomic::Ordering::Relaxed) { Light::Classic } else { Light::Studio };
+    let (levels, diffuse) = prefilter(studio(light));
+    Tables { light, levels, diffuse, dfg: dfg() }
+}
+
+/// Whether [`tables`] builds the classic light ([`expect_classic`]).
+static CLASSIC_FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The look the next renderer is expected to draw first, so its light is built beside its pipelines
+/// and not in its first frame. Only a hint: a frame in the other look builds that light itself.
+pub fn expect_classic(classic: bool) {
+    CLASSIC_FIRST.store(classic, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The prefiltered studio and the environment-BRDF table on the GPU, with the sampler that
-/// reads them. The textures are made with the viewport (zero until written) and filled once,
-/// the first time a queue is at hand ([`Environment::upload`]).
+/// reads them. The textures are made with the viewport (zero until written) and filled the first
+/// time a queue is at hand and when the light changes ([`Environment::upload`]).
 #[derive(Clone)]
 pub(crate) struct Environment {
     specular_t: wgpu::Texture,
@@ -365,7 +432,8 @@ pub(crate) struct Environment {
     pub diffuse: wgpu::TextureView,
     pub dfg: wgpu::TextureView,
     pub sampler: wgpu::Sampler,
-    uploaded: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The [`Light`] in the maps, 0 before the first upload.
+    lit: std::sync::Arc<std::sync::atomic::AtomicU8>,
     ready: std::sync::Arc<std::sync::Mutex<Option<Tables>>>,
 }
 
@@ -403,7 +471,7 @@ impl Environment {
             diffuse_t,
             dfg_t,
             sampler,
-            uploaded: Default::default(),
+            lit: Default::default(),
             ready: Default::default(),
         }
     }
@@ -415,13 +483,18 @@ impl Environment {
         }
     }
 
-    /// Write the tables, once (later calls return at once): those [`Environment::set`] handed
-    /// over, else built now.
-    pub fn upload(&self, queue: &wgpu::Queue) {
-        if self.uploaded.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    /// Write the maps of `light`, once (calls with the light they hold return at once): the tables
+    /// [`Environment::set`] handed over, else built now, as when the look is changed.
+    pub fn upload(&self, queue: &wgpu::Queue, light: Light) {
+        let before = self.lit.swap(light as u8, std::sync::atomic::Ordering::Relaxed);
+        if before == light as u8 {
             return;
         }
-        let Tables { levels, diffuse, dfg } = self.ready.lock().ok().and_then(|mut r| r.take()).unwrap_or_else(tables);
+        let (maps, table) = match self.ready.lock().ok().and_then(|mut r| r.take()) {
+            Some(t) => ((light == t.light).then_some((t.levels, t.diffuse)), Some(t.dfg)),
+            None => (None, None),
+        };
+        let (levels, diffuse) = maps.unwrap_or_else(|| prefilter(studio(light)));
         let write = |t: &wgpu::Texture, mip: u32, width: usize, height: usize, rgb: &[[f32; 3]]| {
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo { texture: t, mip_level: mip, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
@@ -434,7 +507,10 @@ impl Environment {
             write(&self.specular_t, k as u32, level.width, level.height(), &level.rgb);
         }
         write(&self.diffuse_t, 0, diffuse.width, diffuse.height(), &diffuse.rgb);
-        write(&self.dfg_t, 0, DFG_SIZE, DFG_SIZE, &dfg);
+        // The table is the same in every light.
+        if before == 0 {
+            write(&self.dfg_t, 0, DFG_SIZE, DFG_SIZE, &table.unwrap_or_else(dfg));
+        }
     }
 
     /// The group-0 layout entries for the studio (bindings 3 to 6).
@@ -508,6 +584,25 @@ mod tests {
     }
 
     #[test]
+    fn the_switches_name_the_light() {
+        assert_eq!([0.0, 1.0, 8.0, 9.0].map(Light::of), [None; 4], "no face is lit by a studio");
+        assert_eq!([2.0, 3.0, 6.0].map(Light::of), [Some(Light::Studio); 3]);
+        assert_eq!([10.0, 11.0].map(Light::of), [Some(Light::Classic); 2]);
+    }
+
+    /// The light this studio had when it was the only one: the values its test pinned.
+    #[test]
+    fn the_classic_studio_keeps_its_light() {
+        let (_, diffuse) = prefilter(studio(Light::Classic));
+        let at = |d: [f32; 3]| diffuse.sample(normalized(d))[0];
+        let up = at([0.0, 1.0, 0.0]);
+        let sides = [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]].map(at);
+        assert!((0.9..1.1).contains(&up), "{up}");
+        assert!(sides.iter().all(|s| (0.25..0.6).contains(s)), "{sides:?}");
+        assert!(at([0.0, -1.0, 0.0]) < 0.4);
+    }
+
+    #[test]
     fn half_floats_round_trip_typical_radiance() {
         for (f, bits) in [(0.0f32, 0u16), (1.0, 0x3c00), (0.5, 0x3800), (2.0, 0x4000), (1e9, 0x7bff)] {
             assert_eq!(half(f), bits, "{f}");
@@ -531,7 +626,7 @@ mod tests {
         // upright faces get at least a fifth less, the bottom least (#19994: the first room lit
         // every side alike, 0.92 to 0.98, and parts looked flat and self-lit). The key light is on
         // the left, so a box's two visible sides differ too: the left gets half as much again.
-        let (_, diffuse) = prefilter(studio());
+        let (_, diffuse) = prefilter(studio(Light::Studio));
         let at = |d: [f32; 3]| diffuse.sample(normalized(d))[0];
         let up = at([0.0, 1.0, 0.0]);
         let sides = [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]].map(at);
@@ -549,7 +644,7 @@ mod tests {
         // Metals look like metal when what they reflect has contrast: panels many times the walls.
         // An upright mirror in the iso view looks about 35° below the horizon, at the floor, which
         // stays above black so its edges still read.
-        let (levels, _) = prefilter(studio());
+        let (levels, _) = prefilter(studio(Light::Studio));
         let mirror = &levels[0].rgb;
         let (lo, hi) = mirror.iter().fold((f32::MAX, 0.0f32), |(lo, hi), p| (lo.min(p[0]), hi.max(p[0])));
         let e = (-35f32).to_radians();
@@ -590,7 +685,7 @@ mod tests {
 
     #[test]
     fn the_studio_prefilters_to_finite_levels() {
-        let (levels, diffuse) = prefilter(studio());
+        let (levels, diffuse) = prefilter(studio(Light::Studio));
         assert_eq!(levels.first().map(|l| l.width), Some(SPECULAR_WIDTH));
         assert!(levels.iter().chain([&diffuse]).all(|l| l.rgb.iter().flatten().all(|c| c.is_finite() && *c >= 0.0)));
     }

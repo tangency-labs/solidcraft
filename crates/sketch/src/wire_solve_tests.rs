@@ -579,6 +579,45 @@ fn a_radius_dimension_resizes_an_arc_through_fixed_ends() {
 }
 
 #[test]
+fn a_diameter_and_an_arc_length_resize_an_arc_through_fixed_ends() {
+    // Half a turn of radius 5 between fixed ends 10 apart, so 5π long.
+    let half = || {
+        let mut sk = Sketch::new();
+        let arc = sk.add_drawn_arc_in(&[v(-5.0, 0.0, 0.0), v(0.0, 5.0, 0.0), v(5.0, 0.0, 0.0)], WireSpace::Component).unwrap();
+        fix_all(&mut sk, &format!("{arc}.start"));
+        fix_all(&mut sk, &format!("{arc}.end"));
+        (sk, arc)
+    };
+    let shape = |sk: &Sketch, arc: &str| sk.wires[sk.wire_index(arc).unwrap()].arc.unwrap();
+    let (mut sk, arc) = half();
+    let length = sk.measure_wire_dimension(&WireConstraintKind::ArcLength { arc: arc.clone(), value: 0.0 }).unwrap();
+    assert!((length - 5.0 * std::f64::consts::PI).abs() < 1e-9, "{length}");
+    sk.add_wire_dimension(WireConstraintKind::Diameter { arc: arc.clone(), value: 16.0 }, None, false).unwrap();
+    assert!(sk.solve_wires(None).ok);
+    assert!((shape(&sk, &arc).radius - 8.0).abs() < 1e-7, "{:?}", shape(&sk, &arc));
+    // A radius would only repeat or contradict the diameter.
+    assert!(sk.add_wire_dimension(WireConstraintKind::Radius { arc, value: 8.0 }, None, false).is_err());
+    // Shorter than half a turn, and longer.
+    for want in [12.0, 25.0] {
+        let (mut sk, arc) = half();
+        sk.add_wire_dimension(WireConstraintKind::ArcLength { arc: arc.clone(), value: want }, None, false).unwrap();
+        let rep = sk.solve_wires(None);
+        assert!(rep.ok, "{want}: {rep:?}");
+        let made = shape(&sk, &arc);
+        let length = made.radius * crate::arc_sweep(&made);
+        assert!((length - want).abs() < 1e-6, "{want}: {length}");
+    }
+    let (mut sk, arc) = half();
+    assert!(sk.add_wire_dimension(WireConstraintKind::ArcLength { arc: arc.clone(), value: 0.0 }, None, false).is_err());
+    // The whole arc's length would not fit its pieces.
+    sk.add_wire_dimension(WireConstraintKind::ArcLength { arc: arc.clone(), value: 12.0 }, None, false).unwrap();
+    assert!(sk.solve_wires(None).ok);
+    let middle = at(&sk, &format!("{arc}.through"));
+    let e = sk.break_drawn_wire(&arc, &[middle]).unwrap_err().to_string();
+    assert!(e.contains("sets the length"), "{e}");
+}
+
+#[test]
 fn a_driven_dimension_measures_without_constraining_and_a_second_one_is_refused() {
     let mut sk = Sketch::new();
     let l = line(&mut sk, v(0.0, 0.0, 0.0), v(3.0, 4.0, 12.0));
@@ -1042,6 +1081,39 @@ fn a_drawn_point_is_held_to_the_sketchs_own_2d_point_line_and_circle() {
     sk.frame = crate::model::SketchFrame(None);
     let rep = sk.solve_wires(None);
     assert!(!rep.ok && rep.failing.len() == 3, "{rep:?}");
+}
+
+#[test]
+fn equal_takes_included_model_edges_and_2d_curves() {
+    use cad_values::Vec2;
+    use solidcraft_kernel::api::record::brep::{Curve, Frame};
+    let mut sk = Sketch::new();
+    sk.frame = crate::model::SketchFrame(cad_values::Plane::new(v(0.0, 0.0, 10.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)));
+    let l2 = sk.add_line(Vec2::new(0.0, 20.0), Vec2::new(12.0, 20.0), None, None, None).unwrap();
+    let l2 = sk.curves[l2].id.clone();
+    let c2 = sk.add_circle(Vec2::new(40.0, 0.0), 8.0, None, None).unwrap();
+    let c2 = sk.curves[c2].id.clone();
+    let edge = included(&mut sk, &[v(0.0, 0.0, 10.0), v(50.0, 0.0, 10.0)], Some(Curve::Line { start: [0.0, 0.0, 10.0], end: [50.0, 0.0, 10.0] }));
+    let circle = Curve::Circle { frame: Frame { origin: [0.0, 0.0, 30.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 20.0 };
+    let rim = included(&mut sk, &[v(20.0, 0.0, 30.0), v(0.0, 20.0, 30.0), v(-20.0, 0.0, 30.0), v(20.0, 0.0, 30.0)], Some(circle));
+    let arc = |sk: &mut Sketch, x: f64| {
+        sk.add_drawn_arc_in(&[v(x, 0.0, 0.0), v(x + 10.0, 10.0, 3.0), v(x + 20.0, 0.0, 6.0)], WireSpace::Component).unwrap()
+    };
+    let (a, b) = (line(&mut sk, v(1.0, 2.0, 12.0), v(30.0, 5.0, 15.0)), line(&mut sk, v(1.0, 9.0, 12.0), v(30.0, 9.0, 19.0)));
+    let (c, d) = (arc(&mut sk, 0.0), arc(&mut sk, 100.0));
+    // Either order.
+    for (x, y) in [(&a, &l2), (&edge, &b), (&c, &c2), (&rim, &d)] {
+        let k = sk.equal_kind(x, y).unwrap();
+        sk.add_wire_constraint(k).unwrap();
+    }
+    let rep = sk.solve_wires(None);
+    assert!(rep.ok, "{rep:?}");
+    let length = |sk: &Sketch, id: &str| at(sk, &format!("{id}.start")).dist(at(sk, &format!("{id}.end")));
+    assert!((length(&sk, &a) - 12.0).abs() < 1e-7 && (length(&sk, &b) - 50.0).abs() < 1e-7);
+    let radius = |sk: &Sketch, id: &str| sk.measure_wire_dimension(&WireConstraintKind::Radius { arc: id.into(), value: 1.0 }).unwrap();
+    assert!((radius(&sk, &c) - 8.0).abs() < 1e-6 && (radius(&sk, &d) - 20.0).abs() < 1e-6, "{} {}", radius(&sk, &c), radius(&sk, &d));
+    // A line is not equal to a circle, and two fixed curves hold nothing.
+    assert!(sk.equal_kind(&a, &c2).is_none() && sk.equal_kind(&edge, &l2).is_none() && sk.equal_kind(&rim, &c2).is_none());
 }
 
 #[test]

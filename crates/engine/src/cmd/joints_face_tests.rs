@@ -883,6 +883,78 @@ fn a_round_origin_saved_without_an_end_takes_the_end_it_took_before() {
     }
 }
 
+/// 0.30 and older built a hole's wall in pieces (`F2:bore:side:1`, `F2:bore:side:0#2`); it is one
+/// face now. A joint saved on a piece keeps its place in the hole (#4407), and one under an
+/// old index whose pick lies off the wall, or whose hole is gone, still asks for the face to be
+/// picked again.
+#[test]
+fn a_joint_saved_on_a_piece_of_a_hole_wall_is_found_on_the_whole_wall() {
+    // A plate from x = 0 to 8 with a counterbored 6.4 mm hole along -x at y = 15, z = 28.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 8, "width": 30, "height": 58, "corner": [0, 0, 0]}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [8, 15, 28], "direction": [-1, 0, 0], "diameter": 6.4, "depth": 12,
+            "type": "counterbore", "cb_diameter": 11, "cb_depth": 6}),
+    );
+    let wall = solidcraft_doc::joints::face_name_at(&s.doc, &s.model.state(), 0, Vec3::new(1.0, 15.0, 31.2), true).unwrap_or_default();
+    assert_eq!(wall, "F2:bore:side:0");
+    let resolve = |s: &Session, face: &str, pick: [f64; 3]| {
+        let snap: Snap = serde_json::from_value(json!({"type": "circle_center", "pick": pick, "face": face})).unwrap_or_else(|e| panic!("{e}"));
+        solidcraft_doc::joints::resolve_origin(&s.doc, &s.model.state(), &solidcraft_doc::joints::JointOrigin::new(0, snap))
+            .map_err(|e| e.to_string())
+    };
+    let on = [1.0, 15.0, 31.2];
+    let whole = resolve(&s, &wall, on).unwrap_or_else(|e| panic!("{e}"));
+    // The rim nearer the pick: the plate's back at x = 0, looking out of it.
+    assert!(near(solidcraft_doc::apply_point(&whole, Vec3::ZERO), Vec3::new(0.0, 15.0, 28.0)), "{whole:?}");
+    assert!(near(solidcraft_doc::apply_vector(&whole, Vec3::Z), -Vec3::X), "{whole:?}");
+    for piece in ["F2:bore:side:1", "F2:bore:side:0#2"] {
+        assert_eq!(resolve(&s, piece, on), Ok(whole), "{piece}");
+    }
+    // Off the wall: a piece numbered `#2` still names its wall, as the wall's own name does; one
+    // under an old index is known by its place alone.
+    let off = [1.0, 15.0, 45.0];
+    assert_eq!(resolve(&s, "F2:bore:side:0#2", off), resolve(&s, &wall, off));
+    let lost = resolve(&s, "F2:bore:side:1", off).err().unwrap_or_default();
+    assert!(lost.contains("no longer exists"), "{lost}");
+    // With the end it was saved with gone, neither end stands for it on a piece's wall.
+    let snap: Snap = serde_json::from_value(json!({"type": "circle_center", "pick": on, "face": "F2:bore:side:1", "end": "F9:+x"})).unwrap();
+    let origin = solidcraft_doc::joints::JointOrigin::new(0, snap);
+    let ended = solidcraft_doc::joints::resolve_origin(&s.doc, &s.model.state(), &origin).unwrap_err().to_string();
+    assert!(ended.contains("`F9:+x` no longer exists"), "{ended}");
+    run(&mut s, "timeline.delete", json!({"feature": 2}));
+    let gone = resolve(&s, "F2:bore:side:1", on).err().unwrap_or_default();
+    assert!(gone.contains("no longer exists"), "{gone}");
+}
+
+/// `countersunk-joint-0.30.1.sc`, saved by the 0.30.1 release: a plate `T` = 14.03 mm thick with a
+/// countersunk 6.5 mm through hole at (32.36, 25.55), 12.5 mm at 90 degrees, and a screw jointed to
+/// each half of its wall at z = 8.4: `J0` saved as `F4:bore:side:1` ending at `F4:csink:side:1`, `J1`
+/// as `side:0` of both. The countersink is (12.5 - 6.5) / 2 = 3 mm deep, so both screws sit at
+/// z = T - 3 looking up. In a plate 25.43 mm thick the saved point is nearer the other side of the
+/// plate, and the joint went there (#39106 review).
+#[test]
+fn a_joint_saved_by_0_30_1_under_a_countersink_stays_there_in_a_thicker_plate() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/countersunk-joint-0.30.1.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let seats = |s: &mut Session, thickness: f64| {
+        let joints = run(s, "joint.inspect", json!({}))["joints"].clone();
+        for joint in ["J0", "J1"] {
+            let a = &joints.as_array().unwrap().iter().find(|j| j["name"] == joint).unwrap()["a"];
+            let at =
+                |key: &str| Vec3::from(serde_json::from_value::<[f64; 3]>(a["frame"][key].clone()).unwrap_or_else(|e| panic!("{joint}: {e}: {a}")));
+            assert!(near(at("origin"), Vec3::new(32.36, 25.55, thickness - 3.0)), "{joint}, {thickness} thick: {a}");
+            assert!(near(at("z"), Vec3::Z), "{joint}, {thickness} thick: {a}");
+        }
+    };
+    seats(&mut s, 14.03);
+    run(&mut s, "parameters.change", json!({"name": "T", "expression": "25.43 mm"}));
+    seats(&mut s, 25.43);
+}
+
 #[test]
 fn origins_on_a_body_placed_by_an_offset_agree_named_or_not() {
     // A plate made at the origin, then placed by an offset (turned a quarter about x, moved):
@@ -2039,4 +2111,380 @@ fn a_delete_that_breaks_no_mate_names_none() {
     run(&mut s, "edit.undo", json!({}));
     let r = run(&mut s, "selection.delete", json!({"items": [{"type": "feature", "id": spare}]}));
     assert!(r.get("would_fail_joints").is_none(), "{r}");
+}
+
+/// Where the joint's part stands, as its body's size.
+fn size_of(s: &mut Session, component: &str) -> Vec3 {
+    let at = occ(s, component);
+    let m = solidcraft_doc::joints::occurrence_world(&s.doc, at);
+    let body = s.model.state().bodies.iter().find(|b| b.name == component).map(|b| b.body.exact_bounds().unwrap()).unwrap();
+    let corners = [body.min, body.max].map(|p| solidcraft_doc::apply_point(&m, p));
+    let d = corners[1] - corners[0];
+    Vec3::new(d.x.abs(), d.y.abs(), d.z.abs())
+}
+
+/// A base plate and a lid above it, each in its own component.
+fn base_and_lid() -> Session {
+    let mut s = Session::default();
+    for (name, size, corner) in [("Base", [80, 40, 5], [0, 0, 0]), ("Lid", [60, 20, 4], [0, 0, 60])] {
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.box", json!({"length": size[0], "width": size[1], "height": size[2], "corner": corner, "body_name": name}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+    }
+    s
+}
+
+/// A `face` point on a face's border is on its neighbour too, so it does not say which is meant: the
+/// joint is made on one of them, and the reply names the face taken and the others there. A point
+/// inside a face, or a face by its name, gives no warning (#18255).
+#[test]
+fn a_face_point_on_a_border_says_which_face_was_taken() {
+    let bottom = face_name(&mut base_and_lid(), "Lid", Vec3::new(30.0, 10.0, 60.0));
+    let join = |b: Value| {
+        let mut s = base_and_lid();
+        let made = run(&mut s, "joint.create", json!({"type": "rigid", "a": {"face": [20, 20, 5]}, "b": b}));
+        let Snap::FaceCenter { face: Some(face), .. } = s.doc.assembly.joints[0].b.snap.clone() else { panic!("{made}") };
+        (made, face, size_of(&mut s, "Lid"))
+    };
+    for inside in [json!({"face": [30, 10, 60]}), json!({"face": [0.001, 10, 60]}), json!({"face": bottom.clone()})] {
+        let (made, face, size) = join(inside);
+        assert!(made.get("warnings").is_none(), "{made}");
+        assert_eq!(face, bottom);
+        assert!(near(size, Vec3::new(60.0, 20.0, 4.0)), "{size:?}");
+    }
+    // An edge has two faces, a corner three: every one of them is named once.
+    for (at, faces) in [([0, 10, 60], 2), ([60, 10, 60], 2), ([0, 0, 60], 3), ([60, 20, 60], 3)] {
+        let (made, face, _) = join(json!({"face": at}));
+        let said = made["warnings"].as_array().cloned().unwrap_or_default();
+        assert_eq!(said.len(), 1, "{made}");
+        let said = said[0].as_str().unwrap();
+        assert!(said.starts_with("b: ") && said.contains(&format!("`{face}` was taken")) && said.contains(&format!("`{bottom}`")), "{said}");
+        assert_eq!(said.matches('`').count(), 2 * faces, "{said}");
+    }
+}
+
+/// The other commands that take a `face` point for a joint origin say it too, and an edited side.
+#[test]
+fn a_named_origin_a_mate_and_an_edited_joint_say_it_too() {
+    let mut s = base_and_lid();
+    let said = |r: &Value| r["warnings"].as_array().map_or(0, Vec::len);
+    let edge = json!({"face": [0, 10, 60]});
+    assert_eq!(said(&run(&mut s, "joint.origin", json!({"name": "In", "face": [30, 10, 60]}))), 0);
+    assert_eq!(said(&run(&mut s, "joint.origin", json!({"name": "On", "face": [0, 10, 60]}))), 1);
+    let mate = run(&mut s, "assembly.constraint.create", json!({"type": "mate", "a": {"face": [20, 20, 5]}, "b": edge.clone()}));
+    assert_eq!(said(&mate), 1, "{mate}");
+
+    let mut s = base_and_lid();
+    let made = run(&mut s, "joint.create", json!({"type": "rigid", "a": {"face": [20, 20, 5]}, "b": {"face": [30, 10, 60]}}));
+    let joint = made["joint"].clone();
+    let edited = run(&mut s, "joint.edit", json!({"joint": joint.clone(), "a": {"face": [0, 20, 5]}}));
+    assert_eq!(said(&edited), 1, "{edited}");
+    assert!(edited["warnings"][0].as_str().unwrap().starts_with("a: "), "{edited}");
+    assert_eq!(said(&run(&mut s, "joint.edit", json!({"joint": joint, "a": {"face": [20, 20, 5]}}))), 0);
+}
+
+/// A point on a hole's rim is on its wall and on the flat face around it: the wall's round end is
+/// the hole's centre, the flat face's origin its own, so the reply says it. On a disc's rim both
+/// give the disc's centre facing out, so there is nothing to say.
+#[test]
+fn a_rim_whose_faces_give_the_same_origin_says_nothing() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Disc"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 20, "height": 5, "center": [0, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let made = run(&mut s, "joint.origin", json!({"name": "Rim", "face": [10, 0, 5]}));
+    assert!(made.get("warnings").is_none(), "{made}");
+
+    run(&mut s, "component.create", json!({"name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 5, "corner": [100, 0, 0]}));
+    run(&mut s, "solid.hole", json!({"position": [115, 15, 5], "diameter": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let made = run(&mut s, "joint.origin", json!({"name": "Hole rim", "face": [120, 15, 5]}));
+    assert_eq!(made["warnings"].as_array().map_or(0, Vec::len), 1, "{made}");
+}
+
+/// `keep_in_place` leaves the parts where they are and still says which face was taken.
+#[test]
+fn an_edit_that_keeps_the_parts_in_place_says_a_border_pick_too() {
+    let mut s = base_and_lid();
+    let made = run(&mut s, "joint.create", json!({"type": "rigid", "a": {"face": [20, 20, 5]}, "b": {"face": [30, 10, 60]}}));
+    let lid = occ(&s, "Lid");
+    let stood = solidcraft_doc::joints::occurrence_world(&s.doc, lid);
+    let mut edit = |face: Value| run(&mut s, "joint.edit", json!({"joint": made["joint"], "a": {"face": face}, "keep_in_place": true}));
+
+    let edge = edit(json!([0, 20, 5]));
+    let said = edge["warnings"].as_array().cloned().unwrap_or_default();
+    assert_eq!(said.len(), 1, "{edge}");
+    assert!(said[0].as_str().unwrap().starts_with("a: the point [0, 20, 5] is on the border"), "{edge}");
+    let inside = edit(json!([20, 20, 5]));
+    assert!(inside.get("warnings").is_none(), "{inside}");
+
+    let stands = solidcraft_doc::joints::occurrence_world(&s.doc, lid);
+    assert!(solidcraft_doc::joints::transform_mismatch(&stood, &stands).0 < 1e-6, "the lid stays where it was");
+}
+
+/// A part in the second placement of a sub-assembly is picked through that placement: its faces are
+/// the part's there as well, so a border pick says the same as on the first.
+#[test]
+fn a_border_pick_on_a_part_in_a_copied_sub_assembly_says_it_too() {
+    let nested = || {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Base", "parent": "root"}));
+        run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 5, "corner": [0, 0, 0], "body_name": "Base"}));
+        run(&mut s, "component.create", json!({"name": "Sub", "parent": "root", "grounded": false}));
+        run(&mut s, "component.create", json!({"name": "Lid", "parent": "Sub"}));
+        run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 4, "corner": [0, 0, 60], "body_name": "Lid"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let sub = occ(&s, "Sub");
+        run(&mut s, "occurrence.copy", json!({"occurrence": sub, "translate": [200, 0, 0]}));
+        s
+    };
+    for (x, copied) in [(0, false), (200, true)] {
+        for (dx, warnings) in [(0, 1), (30, 0)] {
+            let mut s = nested();
+            let made = run(&mut s, "joint.create", json!({"type": "rigid", "a": {"face": [20, 20, 5]}, "b": {"face": [x + dx, 10, 60]}}));
+            if copied {
+                assert!(!s.doc.assembly.joints[0].b.inside.is_empty(), "picked through the copy: {made}");
+            }
+            assert_eq!(made["warnings"].as_array().map_or(0, Vec::len), warnings, "x {x} + {dx}: {made}");
+        }
+    }
+}
+
+#[test]
+fn torus_face_gives_centre_and_axis_as_joint_origin() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Ring"}));
+    run(&mut s, "solid.torus", json!({"major": 10, "minor": 2, "body_name": "T"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Pin"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 8, "height": 4, "body_name": "C", "operation": "new"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let ring = occ(&s, "Ring");
+    let pin = occ(&s, "Pin");
+    run(&mut s, "occurrence.ground", json!({"occurrence": ring, "grounded": false}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": pin, "grounded": true}));
+    let r = run(
+        &mut s,
+        "joint.create",
+        json!({
+            "type": "revolute",
+            "a": {"face": [12, 0, 0], "body": "T"},
+            "b": {"circle": [4, 0, 4], "body": "C"},
+        }),
+    );
+    assert_eq!(r["errors"], json!([]), "{r}");
+    assert_eq!(r["conflicts"], json!([]), "{r}");
+    let placed = place(&s, "Ring", Vec3::ZERO);
+    assert!(near(placed, Vec3::new(0.0, 0.0, 4.0)), "placed={placed:?}, r={r}");
+    assert!(matches!(s.doc.assembly.joints[0].a.snap, Snap::CircleCenter { face: Some(_), end: None, .. }));
+    let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    let mut s2 = Session::new(reopened);
+    s2.refresh();
+    let m = solidcraft_doc::joints::resolve_origin(&s2.doc, &s2.model.state(), &s2.doc.assembly.joints[0].a).unwrap();
+    assert!(near(Vec3::new(m[3][0], m[3][1], m[3][2]), Vec3::ZERO));
+    assert!(near(Vec3::new(m[2][0], m[2][1], m[2][2]), Vec3::Z));
+}
+
+#[test]
+fn torus_joint_origin_tilted_partial_offset_and_redefine() {
+    let mut s = Session::default();
+    let torus_feat =
+        run(&mut s, "solid.torus", json!({"center": [25, -10, 5], "major": 10, "minor": 2, "body_name": "T"}))["feature"].as_u64().unwrap();
+    let pick = Vec3::new(37.0, -10.0, 5.0);
+    let face_name = solidcraft_doc::joints::face_name_at(&s.doc, &s.model.state(), 0, pick, true).unwrap();
+
+    for (name, origin) in [
+        ("ByFace", json!({"occurrence": 0, "face": [37, -10, 5], "name": "ByFace"})),
+        ("ByCircle", json!({"occurrence": 0, "circle": [37, -10, 5], "name": "ByCircle"})),
+        ("ByName", json!({"occurrence": 0, "face": face_name, "name": "ByName"})),
+    ] {
+        run(&mut s, "joint.origin", origin);
+        let o = &s.doc.assembly.origins.iter().find(|o| o.name == name).unwrap().origin;
+        let m = solidcraft_doc::joints::resolve_origin(&s.doc, &s.model.state(), o).unwrap();
+        assert!(near(Vec3::new(m[3][0], m[3][1], m[3][2]), Vec3::new(25.0, -10.0, 5.0)), "{name}: {m:?}");
+        assert!(near(Vec3::new(m[2][0], m[2][1], m[2][2]), Vec3::Z), "{name}: {m:?}");
+    }
+
+    // Legacy `Snap::FaceCenter` naming a torus face also resolves to its centre and axis.
+    let legacy = solidcraft_doc::joints::JointOrigin::new(0, Snap::FaceCenter { pick, face: Some(face_name), x: None });
+    let m = solidcraft_doc::joints::resolve_origin(&s.doc, &s.model.state(), &legacy).unwrap();
+    assert!(near(Vec3::new(m[3][0], m[3][1], m[3][2]), Vec3::new(25.0, -10.0, 5.0)));
+    assert!(near(Vec3::new(m[2][0], m[2][1], m[2][2]), Vec3::Z));
+
+    // Cut the torus in half to form a partial torus (groove/eye) and verify it still resolves
+    // and follows parametric redefine.
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, -30, 5], "operation": "cut"}));
+    run(&mut s, "joint.origin", json!({"occurrence": 0, "face": [35, -10, 3], "name": "Partial"}));
+    let check_partial = |s: &Session, expected_centre: Vec3| {
+        let o = &s.doc.assembly.origins.iter().find(|o| o.name == "Partial").unwrap().origin;
+        let m = solidcraft_doc::joints::resolve_origin(&s.doc, &s.model.state(), o).unwrap();
+        assert!(near(Vec3::new(m[3][0], m[3][1], m[3][2]), expected_centre), "got {m:?}");
+        assert!(near(Vec3::new(m[2][0], m[2][1], m[2][2]), Vec3::Z), "got {m:?}");
+    };
+    check_partial(&s, Vec3::new(25.0, -10.0, 5.0));
+
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": torus_feat, "command": "solid.torus", "params": {"center": [28, -10, 5], "major": 12, "minor": 2, "body_name": "T"}}),
+    );
+    check_partial(&s, Vec3::new(28.0, -10.0, 5.0));
+
+    // Body offset shifts the resolved torus origin.
+    let shift = solidcraft_doc::rigid(Vec3::new(10.0, 20.0, 30.0), Vec3::ZERO, Vec3::Z, 0.0);
+    s.doc_mut().body_offsets.insert("T".into(), shift);
+    s.refresh();
+    check_partial(&s, Vec3::new(38.0, 10.0, 35.0));
+
+    // Revolved torus with a non-Z axis (+Y).
+    let mut s_y = Session::default();
+    run(&mut s_y, "sketch.create", json!({"plane": "XY", "name": "RingSk"}));
+    run(&mut s_y, "sketch.circle.center", json!({"center": [10, 0], "radius": 2}));
+    run(&mut s_y, "solid.revolve", json!({"sketch": "RingSk", "axis": "Y", "angle": "360 deg"}));
+    run(&mut s_y, "joint.origin", json!({"occurrence": 0, "face": [12, 0, 0], "name": "YAxis"}));
+    let o = &s_y.doc.assembly.origins.iter().find(|o| o.name == "YAxis").unwrap().origin;
+    let m = solidcraft_doc::joints::resolve_origin(&s_y.doc, &s_y.model.state(), o).unwrap();
+    assert!(near(Vec3::new(m[3][0], m[3][1], m[3][2]), Vec3::ZERO), "got {m:?}");
+    assert!(Vec3::new(m[2][0], m[2][1], m[2][2]).dot(Vec3::Y).abs() > 1.0 - 1e-6, "got {m:?}");
+}
+
+#[test]
+fn torus_constraints_and_refusals() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Pin"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 8, "height": 10, "body_name": "C"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Ring"}));
+    run(&mut s, "solid.torus", json!({"center": [30, 0, 0], "major": 10, "minor": 2, "body_name": "T"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let pin = occ(&s, "Pin");
+    let ring = occ(&s, "Ring");
+    run(&mut s, "occurrence.ground", json!({"occurrence": pin, "grounded": true}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": ring, "grounded": false}));
+
+    // Concentric constraint between cylinder and torus face succeeds with 2 DOF.
+    let r = run(
+        &mut s,
+        "assembly.constraint.create",
+        json!({
+            "type": "concentric",
+            "a": {"occurrence": pin, "circle": [4, 0, 10]},
+            "b": {"occurrence": ring, "face": [42, 0, 0]},
+        }),
+    );
+    assert_eq!(r["errors"], json!([]), "{r}");
+    let dof = r["dof"].as_array().unwrap().iter().find(|d| d["occurrence"] == json!(ring));
+    assert_eq!(dof.unwrap()["dof"], json!(2), "{r}");
+
+    // Tangent constraint requires a single cylinder radius and refuses a torus face cleanly.
+    run(&mut s, "component.create", json!({"name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 4, "body_name": "P"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let err = s
+        .execute(
+            "assembly.constraint.create",
+            &json!({
+                "type": "tangent",
+                "a": {"occurrence": "Plate", "face": [10, 10, 4]},
+                "b": {"occurrence": ring, "face": [12, 0, 0]},
+            }),
+        )
+        .expect_err("tangent on torus must be refused")
+        .to_string();
+    assert!(err.contains("no single cylinder radius"), "{err}");
+
+    // Passing `end` on a torus face refuses cleanly without an empty ends list.
+    let end_err = s
+        .execute("joint.origin", &json!({"occurrence": ring, "circle": [12, 0, 0], "end": "Top", "name": "BadEnd"}))
+        .expect_err("torus has no circular end face")
+        .to_string();
+    assert!(end_err.contains("no circular end face"), "{end_err}");
+}
+
+#[test]
+fn torus_rounding_rim_picks_give_rim_centre_not_torus_centre() {
+    let origin_at = |s: &mut Session, name: &str, params: Value| {
+        let mut p = params;
+        p["occurrence"] = json!(0);
+        p["name"] = json!(name);
+        run(s, "joint.origin", p);
+        let o = &s.doc.assembly.origins.iter().find(|o| o.name == name).unwrap().origin;
+        let m = solidcraft_doc::joints::resolve_origin(&s.doc, &s.model.state(), o).unwrap();
+        (Vec3::new(m[3][0], m[3][1], m[3][2]), Vec3::new(m[2][0], m[2][1], m[2][2]))
+    };
+
+    // Pin: diameter 20, height 10, top edge rounded by 1.
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"diameter": 20, "height": 10, "body_name": "Pin"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[10, 0, 10]], "radius": 1, "body": "Pin"}));
+    let (at, _) = origin_at(&mut s, "PinRim", json!({"circle": [9, 0, 10]}));
+    assert!(near(at, Vec3::new(0.0, 0.0, 10.0)), "pin rim without z: {at:?}");
+    let (at, z) = origin_at(&mut s, "PinRimZ", json!({"circle": [9, 0, 10], "z": [0, 0, 1]}));
+    assert!(near(at, Vec3::new(0.0, 0.0, 10.0)) && near(z, Vec3::Z), "pin rim with z: {at:?} {z:?}");
+    let (at, _) = origin_at(&mut s, "PinCentre", json!({"circle": [0, 0, 10]}));
+    assert!(near(at, Vec3::new(0.0, 0.0, 10.0)), "pin centre: {at:?}");
+    let mid = 9.0 + std::f64::consts::FRAC_1_SQRT_2;
+    let (at, _) = origin_at(&mut s, "PinRoundMid", json!({"circle": [mid, 0, mid]}));
+    assert!(near(at, Vec3::new(0.0, 0.0, 9.0)), "pin rounding middle: {at:?}");
+
+    // Hole: diameter 10 in a 10 mm plate, mouth rounded by 2.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [-20, -20, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, -1], "diameter": 10, "height": 12, "operation": "cut", "body_name": "Plate"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[5, 0, 10]], "radius": 2, "body": "Plate"}));
+    let (at, _) = origin_at(&mut s, "HoleRim", json!({"circle": [7, 0, 10]}));
+    assert!(near(at, Vec3::new(0.0, 0.0, 10.0)), "hole rim without z: {at:?}");
+    let (at, z) = origin_at(&mut s, "HoleRimZ", json!({"circle": [7, 0, 10], "z": [0, 0, 1]}));
+    assert!(near(at, Vec3::new(0.0, 0.0, 10.0)) && near(z, Vec3::Z), "hole rim with z: {at:?} {z:?}");
+
+    // Boss: diameter 10, foot rounded by 2.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [-20, -20, -5], "body_name": "Boss"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "diameter": 10, "height": 10, "operation": "join", "body_name": "Boss"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[5, 0, 0]], "radius": 2, "body": "Boss"}));
+    let (at, _) = origin_at(&mut s, "BossRim", json!({"circle": [7, 0, 0]}));
+    assert!(near(at, Vec3::ZERO), "boss rim: {at:?}");
+}
+
+#[test]
+fn torus_on_large_part_does_not_steal_off_surface_circle_picks() {
+    let origin_at = |s: &mut Session, name: &str, params: Value| {
+        let mut p = params;
+        p["occurrence"] = json!(0);
+        p["name"] = json!(name);
+        run(s, "joint.origin", p);
+        let o = &s.doc.assembly.origins.iter().find(|o| o.name == name).unwrap().origin;
+        let m = solidcraft_doc::joints::resolve_origin(&s.doc, &s.model.state(), o).unwrap();
+        (Vec3::new(m[3][0], m[3][1], m[3][2]), Vec3::new(m[2][0], m[2][1], m[2][2]))
+    };
+
+    // Rod of 3 mm diameter with two half-circle bends of radius 75 in a row.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S1"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 1.5}));
+    run(&mut s, "solid.revolve", json!({"sketch": "S1", "axis": {"origin": [75, 0, 0], "dir": [0, 0, 1]}, "angle": "180 deg", "body_name": "Rod"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S2"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [150, 0], "radius": 1.5}));
+    run(
+        &mut s,
+        "solid.revolve",
+        json!({"sketch": "S2", "axis": {"origin": [225, 0, 0], "dir": [0, 0, -1]}, "angle": "180 deg", "operation": "join", "body_name": "Rod"}),
+    );
+    let (at, z) = origin_at(&mut s, "BetweenBends", json!({"circle": [150, 0, 0], "z": [0, 1, 0]}));
+    assert!(near(at, Vec3::new(150.0, 0.0, 0.0)) && near(z, Vec3::Y), "between bends: {at:?} {z:?}");
+    let (at, _) = origin_at(&mut s, "OnBend", json!({"circle": [75, 76.5, 0]}));
+    assert!(near(at, Vec3::new(75.0, 0.0, 0.0)), "on first bend: {at:?}");
+
+    // Plate 600 x 600 x 8.7 with a hole of 3 mm diameter, its mouth rounded by 3.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 600, "width": 600, "height": 8.7, "corner": [0, 0, 0], "body_name": "BigPlate"}));
+    run(&mut s, "solid.cylinder", json!({"base": [300, 300, -1], "diameter": 3, "height": 11, "operation": "cut", "body_name": "BigPlate"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[301.5, 300, 8.7]], "radius": 3, "body": "BigPlate"}));
+    let (at, _) = origin_at(&mut s, "MouthCentre", json!({"circle": [300, 300, 8.7]}));
+    assert!(near(at, Vec3::new(300.0, 300.0, 8.7)), "mouth centre without z: {at:?}");
+    let (at, z) = origin_at(&mut s, "MouthCentreZ", json!({"circle": [300, 300, 8.7], "z": [0, 0, 1]}));
+    assert!(near(at, Vec3::new(300.0, 300.0, 8.7)) && near(z, Vec3::Z), "mouth centre with z: {at:?} {z:?}");
+    let (at, _) = origin_at(&mut s, "MouthRim", json!({"circle": [304.5, 300, 8.7]}));
+    assert!(near(at, Vec3::new(300.0, 300.0, 8.7)), "mouth rim: {at:?}");
 }
