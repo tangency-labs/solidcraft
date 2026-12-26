@@ -5,6 +5,9 @@
 //! allocating) and around a decode of the same B-reps straight from the entry; what the warm read
 //! allocates beyond that decode is the record's parse and the import's own parts, and no longer a
 //! second copy of the B-reps.
+//!
+//! The list of what a STEP file draws is counted the same way: it keeps no copy of the drawings'
+//! points.
 
 extern crate solidcraft_kernel_solidcore as solidcraft_kernel;
 
@@ -57,6 +60,7 @@ impl ImportStore for OneEntry {
 
 /// `n` separate blocks, each with a round hole of its own size.
 fn blocks_with_holes(n: u32) -> String {
+    let _one = lock(&PROFILING);
     let bodies: Vec<Body> = (0..n)
         .map(|i| {
             let x = 40.0 * f64::from(i);
@@ -185,6 +189,45 @@ fn a_kept_import_is_decoded_where_its_bytes_are() {
         r.brep_bytes,
         r.record_bytes
     );
+}
+
+/// A STEP file with `n` annotations, each drawn with a line, a row of triangles and a polyline
+/// through 1,000 points: 3,000 points each.
+fn drawn_annotations(n: usize) -> String {
+    let points: Vec<String> = (0..1000).map(|i| format!("({i}.,{}.,0.)", i % 2)).collect();
+    let row: Vec<String> = (1..=1000).map(|i| i.to_string()).collect();
+    let ids: Vec<String> = (0..1000).map(|i| format!("#{}", 5000 + i)).collect();
+    let (list, row, ids) = (points.join(","), row.join(","), ids.join(","));
+    let mut data = format!(
+        "#1=COORDINATES_LIST('',1000,({list}));\n#2=TESSELLATED_CURVE_SET('',#1,(({row})));\n\
+         #3=COMPLEX_TRIANGULATED_SURFACE_SET('',#1,1000,(),(),(({row})),());\n#4=POLYLINE('',({ids}));\n\
+         #5=TESSELLATED_GEOMETRIC_SET('',(#2,#3,#4));\n#6=TESSELLATED_ANNOTATION_OCCURRENCE('',(),#5);\n"
+    );
+    data.extend(points.iter().zip(5000..).map(|(p, id)| format!("#{id}=CARTESIAN_POINT('',{p});\n")));
+    data.extend((0..n).map(|i| format!("#{}=DRAUGHTING_CALLOUT('Note.{i}',(#6));\n", 100 + i)));
+    format!("ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n{data}ENDSEC;\nEND-ISO-10303-21;\n")
+}
+
+/// Listing what a file draws allocates less than a quarter of the drawings' points: it goes through
+/// them for the counts and the boxes and builds no lines and no triangles, which nobody may show.
+#[test]
+fn the_list_of_drawings_is_read_without_their_lines() {
+    let _one = lock(&PROFILING);
+    let ex = solidcore_step::p21::parse(&drawn_annotations(40)).unwrap();
+    let (heap, read) = {
+        let _profiler = dhat::Profiler::builder().testing().build();
+        let read = solidcore_step::drawing::read(&ex);
+        (dhat::HeapStats::get(), read)
+    };
+    assert_eq!(read.not_read, [""; 0]);
+    let drawn: Vec<_> = read.drawings.iter().filter_map(|d| d.drawn.as_ref()).collect();
+    assert_eq!(drawn.len(), 40);
+    for d in &drawn {
+        assert_eq!((d.points, d.lines, d.circles, d.triangles), (3000, 2, 0, 998));
+        assert_eq!((d.min, d.max), ([0.0; 3], [999.0, 1.0, 0.0]));
+    }
+    let points = 40 * 3000 * size_of::<Vec3>() as u64;
+    assert!(heap.total_bytes < points / 4, "the list allocated {} bytes for drawings with {points} bytes of points", heap.total_bytes);
 }
 
 /// Manual measurement: what reading back a kept import of 48 blocks allocates.

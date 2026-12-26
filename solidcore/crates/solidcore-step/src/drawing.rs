@@ -19,7 +19,8 @@ use solidcore_record::step::model::Frame;
 use crate::geom::{Curve, P3, Placement, add, dot, scale, sub};
 use crate::p21::{self, Entity, Exchange, Param};
 use crate::read::{R, Reader, Units};
-use crate::{tessellated, units};
+use crate::tessellated::{self, Mark};
+use crate::units;
 
 mod parts;
 
@@ -128,20 +129,20 @@ pub fn may_draw(text: &str) -> bool {
     })
 }
 
-/// The annotations `ex` draws.
+/// The annotations `ex` draws. Their points, lines and triangles are gone through, not kept.
 pub fn read(ex: &Exchange) -> Drawings {
-    read_with(ex, |_| {})
+    read_with(ex, None)
 }
 
 /// The annotations `ex` draws, as [`read`] has them, and the lines and triangles of each.
 pub fn read_lines(ex: &Exchange) -> (Drawings, Vec<DrawnLines>) {
     let mut all = Vec::new();
-    let drawings = read_with(ex, |lines| all.push(lines));
+    let drawings = read_with(ex, Some(&mut all));
     (drawings, all)
 }
 
-/// [`read`], with the lines of each drawing it reads handed to `keep`.
-fn read_with(ex: &Exchange, mut keep: impl FnMut(DrawnLines)) -> Drawings {
+/// [`read`], with the lines of each drawing put into `keep` where there is one.
+fn read_with(ex: &Exchange, mut keep: Option<&mut Vec<DrawnLines>>) -> Drawings {
     let mut file = File::new(ex);
     let mut drawings = Vec::new();
     let annotations = std::mem::take(&mut file.annotations);
@@ -149,10 +150,12 @@ fn read_with(ex: &Exchange, mut keep: impl FnMut(DrawnLines)) -> Drawings {
         file.say(format!("the file draws {} annotations: only the first {MAX_DRAWINGS} are read", annotations.len()));
     }
     for (at, (id, held)) in annotations.iter().take(MAX_DRAWINGS).enumerate() {
-        match file.drawing(*id, held) {
+        match file.drawing(*id, held, keep.is_some()) {
             Ok((drawing, lines)) => {
                 drawings.push(drawing);
-                keep(lines);
+                if let Some(keep) = &mut keep {
+                    keep.extend(lines);
+                }
             }
             Err(why) => {
                 let left = annotations.len().min(MAX_DRAWINGS) - at;
@@ -206,6 +209,8 @@ struct File<'a> {
     fallback: Option<u64>,
     left: Room,
     steps: usize,
+    /// Which points of a tessellated set were gone through, kept so that each set need not start one.
+    places: tessellated::Places,
     not_read: Vec<String>,
     /// Lines over [`MAX_LINES`].
     unsaid: usize,
@@ -228,6 +233,7 @@ impl<'a> File<'a> {
             fallback: None,
             left: Room { points: MAX_POINTS, pieces: MAX_PIECES, triangles: MAX_TRIANGLES },
             steps: MAX_STEPS,
+            places: tessellated::Places::default(),
             not_read: Vec::new(),
             unsaid: 0,
         };
@@ -482,7 +488,8 @@ impl<'a> File<'a> {
         *self.units.entry(context).or_insert_with(|| units::context(self.ex, context).units)
     }
 
-    fn drawing(&mut self, id: u64, held: &[u64]) -> R<(Drawing, DrawnLines)> {
+    /// Annotation `id`, and its lines where they are asked for (`keep`).
+    fn drawing(&mut self, id: u64, held: &[u64], keep: bool) -> R<(Drawing, Option<DrawnLines>)> {
         let ex = self.ex;
         let plane = std::iter::once(&id).chain(held).find_map(|i| self.planes.get(i)).copied();
         let context = self.context_of(id, held, plane);
@@ -500,10 +507,9 @@ impl<'a> File<'a> {
             file: self,
             path: Vec::new(),
             placed: Vec::new(),
-            extent: Extent::new(frame),
+            look: Look { extent: Extent::new(frame), shape: keep.then(DrawnLines::default) },
             lines: 0,
             circles: 0,
-            shape: DrawnLines::default(),
         };
         let (mut name, mut kind, mut place) = (ex.get(id).map(name_of).unwrap_or(""), "", None);
         let mut has_drawing = false;
@@ -548,7 +554,7 @@ impl<'a> File<'a> {
                 break;
             }
         }
-        let Walk { extent, lines, circles, shape, .. } = walk;
+        let Walk { look: Look { extent, shape }, lines, circles, .. } = walk;
         if let Err(why) = read {
             // What a drawing left out used is free again; the work it took is not.
             self.left = before;
@@ -561,8 +567,8 @@ impl<'a> File<'a> {
                 return Err("it has no lines and no triangles".into());
             }
             (true, Some((min, max, size))) => {
-                let points = before.points - self.left.points;
-                Some(Drawn { points, lines, circles, triangles: shape.triangles.len(), min, max, size })
+                let (points, triangles) = (before.points - self.left.points, before.triangles - self.left.triangles);
+                Some(Drawn { points, lines, circles, triangles, min, max, size })
             }
         };
         let what = format!("drawing #{id}");
@@ -714,6 +720,34 @@ impl Extent {
     }
 }
 
+/// What a drawing looks like, in the part's axes: how far it reaches, and its points, lines and
+/// triangles only where they are asked for. The list and the import's line do without them.
+struct Look {
+    extent: Extent,
+    shape: Option<DrawnLines>,
+}
+
+impl Look {
+    /// The place the next point gets among those kept. The limits keep it in range.
+    fn next(&self) -> u32 {
+        self.shape.as_ref().map_or(0, |shape| u32::try_from(shape.points.len()).unwrap_or(u32::MAX))
+    }
+
+    /// Takes `mark` of an item in the sets `placed`, whose points get the places from `first` on.
+    fn take(&mut self, placed: &[Placement], first: u32, mark: Mark) {
+        let shape = self.shape.as_mut();
+        match mark {
+            Mark::Point(p) => {
+                let p = place(placed, p);
+                self.extent.add(p, [0.0; 3], [0.0; 3]);
+                shape.map(|s| s.points.push(p))
+            }
+            Mark::Line(ends) => shape.map(|s| s.lines.push(ends.map(|i| first.saturating_add(i)))),
+            Mark::Triangle(corners) => shape.map(|s| s.triangles.push(corners.map(|i| first.saturating_add(i)))),
+        };
+    }
+}
+
 /// Walks the geometry of one annotation.
 struct Walk<'a, 'f> {
     reader: Reader<'a>,
@@ -722,12 +756,10 @@ struct Walk<'a, 'f> {
     path: Vec<u64>,
     /// The placements of the sets being read, the outermost first.
     placed: Vec<Placement>,
-    extent: Extent,
+    look: Look,
     /// Lines and circles so far, as the file gives them.
     lines: usize,
     circles: usize,
-    /// What the drawing looks like, in the part's axes.
-    shape: DrawnLines,
 }
 
 impl Walk<'_, '_> {
@@ -761,9 +793,11 @@ impl Walk<'_, '_> {
             let lines = p.get(1).and_then(Param::as_list).unwrap_or(&[]);
             let pieces = lines.iter().filter_map(Param::as_list).map(|line| line.len().saturating_sub(1)).fold(0, usize::saturating_add);
             self.count(0, pieces, 0)?;
-            let (points, pieces) = tessellated::drawn_lines(ex, p, len).map_err(|why| format!("#{id}: {why}"))?;
-            self.count(points.len(), 0, 0)?;
-            self.draw(points.into_iter().map(|p| [p.x, p.y, p.z]), pieces, []);
+            let Walk { file, placed, look, .. } = self;
+            let first = look.next();
+            let each = |mark| look.take(placed, first, mark);
+            let points = tessellated::drawn_lines((ex, len), p, &mut file.places, each).map_err(|why| format!("#{id}: {why}"))?;
+            self.count(points, 0, 0)?;
             self.lines += lines.len();
             return Ok(());
         }
@@ -773,9 +807,12 @@ impl Walk<'_, '_> {
             for p in of_set {
                 self.entries(Some(p))?;
             }
-            let read = tessellated::drawn_triangles(ex, common, of_set, runs, len).map_err(|why| format!("#{id}: {why}"))?;
-            self.count(read.positions.len(), 0, read.triangles.len())?;
-            self.draw(read.positions.into_iter().map(|p| [p.x, p.y, p.z]), [], read.triangles);
+            let Walk { file, placed, look, .. } = self;
+            let first = look.next();
+            let each = |mark| look.take(placed, first, mark);
+            let read = tessellated::drawn_triangles((ex, len), (common, of_set), runs, &mut file.places, each);
+            let (points, triangles) = read.map_err(|why| format!("#{id}: {why}"))?;
+            self.count(points, 0, triangles)?;
             return Ok(());
         }
         let members = [("TESSELLATED_GEOMETRIC_SET", 1), ("GEOMETRIC_SET", 1), ("GEOMETRIC_CURVE_SET", 1), ("ANNOTATION_FILL_AREA", 1)]
@@ -793,16 +830,20 @@ impl Walk<'_, '_> {
             "CARTESIAN_POINT" => {
                 let p = self.reader.point(id)?;
                 self.count(1, 0, 0)?;
-                self.draw([p], [], []);
+                self.look.take(&self.placed, 0, Mark::Point(p));
             }
-            "POLYLINE" => {
+            "POLYLINE" if !e.is_complex() => {
                 self.entries(e.params().get(1))?;
-                let curve = self.reader.curve(id)?;
-                let Curve::Polyline(points) = curve.as_ref() else { return Err(format!("#{id} is no line")) };
-                self.count(points.len(), points.len().saturating_sub(1), 0)?;
-                // As many as the limit on points lets by.
-                let ends = 1..u32::try_from(points.len()).unwrap_or(0);
-                self.draw(points.iter().copied(), ends.map(|to| [to - 1, to]), []);
+                let points = self.reader.polyline(e)?;
+                let count = points.len();
+                let first = self.look.next();
+                for (p, i) in points.zip(0..) {
+                    self.look.take(&self.placed, first, Mark::Point(p?));
+                    if i > 0 {
+                        self.look.take(&self.placed, first, Mark::Line([i - 1, i]));
+                    }
+                }
+                self.count(count, count.saturating_sub(1), 0)?;
                 self.lines += 1;
             }
             "CIRCLE" | "ELLIPSE" => {
@@ -812,17 +853,19 @@ impl Walk<'_, '_> {
                     Curve::Ellipse { position, semi_axis_1, semi_axis_2 } => (position, *semi_axis_1, *semi_axis_2),
                     _ => return Err(format!("#{id} is no circle")),
                 };
-                let middle = self.place(at.origin);
-                let half = |p: P3| sub(self.place(p), middle);
+                let middle = place(&self.placed, at.origin);
+                let half = |p: P3| sub(place(&self.placed, p), middle);
                 let (a, b) = (half(at.at(a, 0.0, 0.0)), half(at.at(0.0, b, 0.0)));
                 self.count(0, CIRCLE_PIECES as usize, 0)?;
-                self.extent.add(middle, a, b);
-                let first = self.next();
-                self.shape.points.extend((0..CIRCLE_PIECES).map(|i| {
-                    let (sin, cos) = det::sin_cos(std::f64::consts::TAU * f64::from(i) / f64::from(CIRCLE_PIECES));
-                    add(middle, add(scale(a, cos), scale(b, sin)))
-                }));
-                self.shape.lines.extend((0..CIRCLE_PIECES).map(|i| [first + i, first + (i + 1) % CIRCLE_PIECES]));
+                self.look.extent.add(middle, a, b);
+                let first = self.look.next();
+                if let Some(shape) = &mut self.look.shape {
+                    shape.points.extend((0..CIRCLE_PIECES).map(|i| {
+                        let (sin, cos) = det::sin_cos(std::f64::consts::TAU * f64::from(i) / f64::from(CIRCLE_PIECES));
+                        add(middle, add(scale(a, cos), scale(b, sin)))
+                    }));
+                    shape.lines.extend((0..CIRCLE_PIECES).map(|i| [first + i, first + (i + 1) % CIRCLE_PIECES]));
+                }
                 self.circles += 1;
             }
             // Where a set lies, not what it draws.
@@ -854,33 +897,11 @@ impl Walk<'_, '_> {
         }
         Ok(())
     }
+}
 
-    /// `p` of the item being read, in the part's axes.
-    fn place(&self, p: P3) -> P3 {
-        self.placed.iter().rev().fold(p, |[x, y, z], at| at.at(x, y, z))
-    }
-
-    /// The place the next point of the drawing gets. The limits keep it in range.
-    fn next(&self) -> u32 {
-        u32::try_from(self.shape.points.len()).unwrap_or(u32::MAX)
-    }
-
-    /// Draws `lines` and `triangles` over `points` of the item being read, by their places there.
-    fn draw(
-        &mut self,
-        points: impl IntoIterator<Item = P3>,
-        lines: impl IntoIterator<Item = [u32; 2]>,
-        triangles: impl IntoIterator<Item = [u32; 3]>,
-    ) {
-        let first = self.next();
-        for p in points {
-            let p = self.place(p);
-            self.extent.add(p, [0.0; 3], [0.0; 3]);
-            self.shape.points.push(p);
-        }
-        self.shape.lines.extend(lines.into_iter().map(|line| line.map(|i| first.saturating_add(i))));
-        self.shape.triangles.extend(triangles.into_iter().map(|t| t.map(|i| first.saturating_add(i))));
-    }
+/// `p` of an item in the sets `placed`, the outermost first, in the part's axes.
+fn place(placed: &[Placement], p: P3) -> P3 {
+    placed.iter().rev().fold(p, |[x, y, z], at| at.at(x, y, z))
 }
 
 #[cfg(test)]

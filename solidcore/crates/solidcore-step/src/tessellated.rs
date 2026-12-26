@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet};
 
 use solidcore_record::Vec3;
 
+use crate::geom::P3;
 use crate::p21::{Entity, Exchange, Param};
 use crate::read::R;
 use crate::topology;
@@ -103,32 +104,39 @@ pub fn shown_exactly(ex: &Exchange, tessellated: &[u64], listed: impl Iterator<I
 /// in [`Tessellation::left_out`]; an item with nothing left to show is an error.
 pub fn read(ex: &Exchange, id: u64, len: f64) -> R<Tessellation> {
     let e = ex.get(id).ok_or("missing tessellated item")?;
-    let mut reader = Reader { ex, len, out: Tessellation::default(), points: Vec::new(), index: HashMap::new(), full: false };
+    let mut reader = Reader { ex, len, to: Mesh::default(), full: false };
     match e.name() {
         _ if e.is_complex() => return Err(unsupported(e)),
         "TRIANGULATED_SURFACE_SET" => reader.facets(after(e, 1), after(e, 4), false)?,
         _ if is_faced(e) => reader.faces(e)?,
         _ => return Err(unsupported(e)),
     }
-    Ok(reader.out)
+    Ok(reader.to.out)
 }
 
-/// The triangles of a drawing's surface set, as [`read`] has them. `common` is what every surface
-/// set has and `own` what its type adds; `runs`: strips and fans.
-pub(crate) fn drawn_triangles(ex: &Exchange, common: &[Param], own: &[Param], runs: bool, len: f64) -> R<Tessellation> {
-    let mut reader = Reader { ex, len, out: Tessellation::default(), points: Vec::new(), index: HashMap::new(), full: false };
+/// Goes through a drawing's surface set as [`read`] does and keeps none of it: `each` gets every
+/// point its triangles use, in millimetres and once, and the triangles. `common` is what every
+/// surface set has and `own` what its type adds; `runs`: strips and fans. Returns how many points
+/// and triangles it has.
+pub(crate) fn drawn_triangles(
+    (ex, len): (&Exchange, f64),
+    (common, own): (&[Param], &[Param]),
+    runs: bool,
+    places: &mut Places,
+    each: impl FnMut(Mark),
+) -> R<(usize, usize)> {
+    let mut reader = Reader { ex, len, to: Passing::new(places, each), full: false };
     reader.facets(common, own, runs)?;
-    Ok(reader.out)
+    Ok((reader.to.points(), reader.to.triangles))
 }
 
-/// The points the lines of a drawing's `TESSELLATED_CURVE_SET` run through, in millimetres, each of
-/// the file's once, and the lines' straight pieces between them. `p` is its coordinates and its
-/// lines, each a list of indices.
-pub(crate) fn drawn_lines(ex: &Exchange, p: &[Param], len: f64) -> R<(Vec<Vec3>, Vec<[u32; 2]>)> {
-    let mut reader = Reader { ex, len, out: Tessellation::default(), points: Vec::new(), index: HashMap::new(), full: false };
+/// Goes through a drawing's `TESSELLATED_CURVE_SET` and keeps none of it: `each` gets every point
+/// its lines run through, in millimetres and once, and the lines' straight pieces between them. `p`
+/// is its coordinates and its lines, each a list of indices. Returns how many points it has.
+pub(crate) fn drawn_lines((ex, len): (&Exchange, f64), p: &[Param], places: &mut Places, each: impl FnMut(Mark)) -> R<usize> {
+    let mut reader = Reader { ex, len, to: Passing::new(places, each), full: false };
     let (id, points) = reader.coordinates(p.first())?;
     let corners = Corners { list: id, points, pnindex: &[], pnmax: points.len() };
-    let mut pieces = Vec::new();
     for line in list(p.get(1))? {
         let [first, rest @ ..] = list(Some(line))? else { return Err("tessellated line must have at least two indices".into()) };
         if rest.is_empty() {
@@ -137,11 +145,11 @@ pub(crate) fn drawn_lines(ex: &Exchange, p: &[Param], len: f64) -> R<(Vec<Vec3>,
         let mut from = reader.vertex(&corners, first)?;
         for corner in rest {
             let to = reader.vertex(&corners, corner)?;
-            pieces.push([from, to]);
+            (reader.to.each)(Mark::Line([from, to]));
             from = to;
         }
     }
-    Ok((reader.out.positions, pieces))
+    Ok(reader.to.points())
 }
 
 /// The parameters of simple instance `e` from place `at` on.
@@ -181,32 +189,138 @@ struct Corners<'a> {
     pnmax: usize,
 }
 
-struct Reader<'a> {
-    ex: &'a Exchange,
-    len: f64,
+/// What a [`Reader`] hands the points and triangles it comes to.
+trait Taker {
+    /// The place of point `at` of `list` (entity id) among the points used so far.
+    fn place(&self, list: u64, at: usize) -> Option<u32>;
+    /// Takes point `at` of `list`, not used so far, at place `i`: the next one.
+    fn point(&mut self, list: u64, at: usize, i: u32, p: Vec3);
+    fn triangle(&mut self, corners: [u32; 3]);
+    /// The points and the triangles taken so far.
+    fn points(&self) -> usize;
+    fn triangles(&self) -> usize;
+}
+
+/// Keeps them all.
+#[derive(Default)]
+struct Mesh {
     out: Tessellation,
     /// The file's point (its list and place in it) behind each of `out.positions`.
     points: Vec<(u64, usize)>,
     /// The place in `out.positions` of each file point used so far.
     index: HashMap<(u64, usize), u32>,
+}
+
+impl Taker for Mesh {
+    fn place(&self, list: u64, at: usize) -> Option<u32> {
+        self.index.get(&(list, at)).copied()
+    }
+    fn point(&mut self, list: u64, at: usize, i: u32, p: Vec3) {
+        self.out.positions.push(p);
+        self.points.push((list, at));
+        self.index.insert((list, at), i);
+    }
+    fn triangle(&mut self, corners: [u32; 3]) {
+        self.out.triangles.push(corners);
+    }
+    fn points(&self) -> usize {
+        self.out.positions.len()
+    }
+    fn triangles(&self) -> usize {
+        self.out.triangles.len()
+    }
+}
+
+/// The places of the points a drawing's set uses, by their place in its one list. One serves all
+/// the sets of a file: what a set costs is what it uses, however long the list it picks from.
+#[derive(Default)]
+pub(crate) struct Places {
+    /// The place of each point of the list and one more, 0 for a point not used.
+    of: Vec<u32>,
+    /// The points used, in the order of their places.
+    used: Vec<usize>,
+}
+
+impl Places {
+    fn clear(&mut self) {
+        for at in self.used.drain(..) {
+            if let Some(place) = self.of.get_mut(at) {
+                *place = 0;
+            }
+        }
+    }
+}
+
+/// What a drawing's set is made of. A line and a triangle name the set's points by their places,
+/// in the order the points came.
+pub(crate) enum Mark {
+    Point(P3),
+    Line([u32; 2]),
+    Triangle([u32; 3]),
+}
+
+/// Passes on what a drawing's set is made of, and counts it.
+struct Passing<'p, F> {
+    places: &'p mut Places,
+    triangles: usize,
+    each: F,
+}
+
+impl<'p, F: FnMut(Mark)> Passing<'p, F> {
+    fn new(places: &'p mut Places, each: F) -> Self {
+        places.clear();
+        Passing { places, triangles: 0, each }
+    }
+}
+
+impl<F: FnMut(Mark)> Taker for Passing<'_, F> {
+    fn place(&self, _: u64, at: usize) -> Option<u32> {
+        self.places.of.get(at).and_then(|place| place.checked_sub(1))
+    }
+    fn point(&mut self, _: u64, at: usize, i: u32, p: Vec3) {
+        if self.places.of.len() <= at {
+            self.places.of.resize(at + 1, 0);
+        }
+        if let Some(place) = self.places.of.get_mut(at) {
+            *place = i + 1;
+        }
+        self.places.used.push(at);
+        (self.each)(Mark::Point([p.x, p.y, p.z]));
+    }
+    fn triangle(&mut self, corners: [u32; 3]) {
+        self.triangles += 1;
+        (self.each)(Mark::Triangle(corners));
+    }
+    fn points(&self) -> usize {
+        self.places.used.len()
+    }
+    fn triangles(&self) -> usize {
+        self.triangles
+    }
+}
+
+struct Reader<'a, T> {
+    ex: &'a Exchange,
+    len: f64,
+    to: T,
     /// The item is over a limit: leaving one face out would not help.
     full: bool,
 }
 
-impl<'a> Reader<'a> {
+impl<'a> Reader<'a, Mesh> {
     /// The faces of tessellated solid or shell `e`. Its edges and vertices only draw lines and
     /// points on the same faces.
     fn faces(&mut self, e: &'a Entity) -> R<()> {
         let mut seen = HashSet::new();
         for item in list(e.params().get(1))? {
             let Some(id) = item.as_ref_id() else {
-                self.out.left_out.push("an item that is no entity of the file".into());
+                self.to.out.left_out.push("an item that is no entity of the file".into());
                 continue;
             };
             if !seen.insert(id) {
                 continue;
             }
-            let (points, triangles) = (self.points.len(), self.out.triangles.len());
+            let (points, triangles) = (self.to.points.len(), self.to.out.triangles.len());
             let read = match self.ex.get(id) {
                 None => Err("it is not in the file".to_string()),
                 Some(f) if f.name().ends_with("_EDGE") || f.name().ends_with("_VERTEX") => continue,
@@ -220,25 +334,29 @@ impl<'a> Reader<'a> {
                 return Err(why);
             }
             // Nothing of a face left out stays behind.
-            self.out.triangles.truncate(triangles);
-            self.out.positions.truncate(points);
-            while self.points.len() > points
-                && let Some(point) = self.points.pop()
+            let Mesh { out, points: used, index } = &mut self.to;
+            out.triangles.truncate(triangles);
+            out.positions.truncate(points);
+            while used.len() > points
+                && let Some(point) = used.pop()
             {
-                self.index.remove(&point);
+                index.remove(&point);
             }
-            self.out.left_out.push(format!("face #{id}: {why}"));
+            out.left_out.push(format!("face #{id}: {why}"));
         }
-        if !self.out.triangles.is_empty() {
+        let out = &self.to.out;
+        if !out.triangles.is_empty() {
             return Ok(());
         }
-        Err(match (self.out.left_out.first(), self.out.left_out.len()) {
+        Err(match (out.left_out.first(), out.left_out.len()) {
             (None, _) => "it has no faces".to_string(),
             (Some(why), 1) => why.clone(),
             (Some(why), n) => format!("none of its {n} faces can be read, the first: {why}"),
         })
     }
+}
 
+impl<'a, T: Taker> Reader<'a, T> {
     /// The `COORDINATES_LIST` `p` names and its points.
     fn coordinates(&self, p: Option<&Param>) -> R<(u64, &'a [Param])> {
         let id = p.and_then(Param::as_ref_id).ok_or("missing tessellated coordinates")?;
@@ -275,7 +393,7 @@ impl<'a> Reader<'a> {
             for facet in first {
                 let [a, b, c] = list(Some(facet))? else { return Err("tessellated triangle must have three indices".into()) };
                 let triangle = [self.vertex(&corners, a)?, self.vertex(&corners, b)?, self.vertex(&corners, c)?];
-                self.out.triangles.push(triangle);
+                self.to.triangle(triangle);
             }
             return Ok(());
         }
@@ -303,7 +421,7 @@ impl<'a> Reader<'a> {
         let mut turned = false;
         for c in rest {
             let c = self.vertex(corners, c)?;
-            self.out.triangles.push(if turned { [b, a, c] } else { [a, b, c] });
+            self.to.triangle(if turned { [b, a, c] } else { [a, b, c] });
             if !fan {
                 a = b;
                 turned = !turned;
@@ -315,21 +433,21 @@ impl<'a> Reader<'a> {
 
     /// Checks that `n` more triangles (at least one) keep the item within [`MAX_TRIANGLES`].
     fn room_for(&mut self, n: usize) -> R<()> {
-        self.full = self.out.triangles.len().saturating_add(n) > MAX_TRIANGLES;
+        self.full = self.to.triangles().saturating_add(n) > MAX_TRIANGLES;
         if n == 0 || self.full {
             return Err(format!("tessellated triangle count outside 1..={MAX_TRIANGLES}"));
         }
         Ok(())
     }
 
-    /// The place in `out.positions` of the point corner `p` names.
+    /// The place, among the points used so far, of the one corner `p` names.
     fn vertex(&mut self, corners: &Corners, p: &Param) -> R<u32> {
         let mut at = index(p, corners.pnmax)?;
         if !corners.pnindex.is_empty() {
             at = index(corners.pnindex.get(at).ok_or("missing tessellated coordinate mapping")?, corners.points.len())?;
         }
-        if let Some(i) = self.index.get(&(corners.list, at)) {
-            return Ok(*i);
+        if let Some(i) = self.to.place(corners.list, at) {
+            return Ok(i);
         }
         let [x, y, z] = list(corners.points.get(at))? else { return Err("tessellated coordinate must have three numbers".into()) };
         let number = |p: &Param| p.as_f64().map(|n| n * self.len).ok_or_else(|| "invalid tessellated coordinate".to_string());
@@ -337,14 +455,12 @@ impl<'a> Reader<'a> {
         if !v.is_finite() || v.x.abs().max(v.y.abs()).max(v.z.abs()) >= 1e9 {
             return Err("non-finite or huge tessellated coordinate".into());
         }
-        if self.out.positions.len() >= MAX_VERTICES {
+        if self.to.points() >= MAX_VERTICES {
             self.full = true;
             return Err(format!("more than {MAX_VERTICES} tessellated vertices"));
         }
-        let i = u32::try_from(self.out.positions.len()).map_err(|_| "too many tessellated vertices")?;
-        self.out.positions.push(v);
-        self.points.push((corners.list, at));
-        self.index.insert((corners.list, at), i);
+        let i = u32::try_from(self.to.points()).map_err(|_| "too many tessellated vertices")?;
+        self.to.point(corners.list, at, i, v);
         Ok(i)
     }
 }
