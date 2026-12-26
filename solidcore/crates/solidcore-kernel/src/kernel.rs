@@ -324,7 +324,8 @@ impl AddedCrossings {
     }
 
     /// Whether the dips of every curve are noted ([`AddedCrossings::noting_every_dip`]).
-    pub(crate) const fn notes_every_dip(&self) -> bool {
+    #[must_use]
+    pub const fn notes_every_dip(&self) -> bool {
         self.every_dip
     }
 
@@ -336,6 +337,16 @@ impl AddedCrossings {
             walls_left_out: self.walls_left_out,
             every_dip: self.every_dip,
             ..Self::default()
+        }
+    }
+
+    /// [`Self::watched`], with the crossings of a wall and a plane left out
+    /// ([`Self::walls_left_out`]).
+    #[must_use]
+    pub fn watched_without_walls(&self) -> Self {
+        Self {
+            walls_left_out: true,
+            ..self.watched()
         }
     }
 

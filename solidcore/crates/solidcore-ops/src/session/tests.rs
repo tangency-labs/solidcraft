@@ -1471,7 +1471,34 @@ fn an_answer_without_a_walls_added_crossing_comes_first() {
     assert_eq!(run(5000.0, &[], &[]), 1);
     assert_eq!(run(500.0, &[1], &[]), 2);
     assert_eq!(run(500.0, &[1, 2], &[]), 102);
+    // where the one without a wall's crossing still has a curve's, and is wrong at a dip of a curve no
+    // crossing was added to, the one without any is taken, as where there is no wall's crossing
+    let mut ran = 0_u8;
+    let bare = settling_contacts_held(
+        || {
+            ran += 1;
+            CONTACTS.with(|c| {
+                let c = c.borrow();
+                match ran {
+                    1 => c.crossings().note_wall(),
+                    2 => c.crossings().note(),
+                    _ => {}
+                }
+                if c.crossings().notes_every_dip() {
+                    c.crossings().note_dips(&[Dip {
+                        at: [0.0; 3],
+                        middle: [0.0; 3],
+                        tolerances: 500.0,
+                    }]);
+                }
+            });
+            ran
+        },
+        |_| true,
+        |r, dips| (!dips.is_empty() && *r < 3).then_some(100 + r),
+    );
     set_thread_second_try(own);
+    assert_eq!(bare, 3);
     let mut ran = 0_u8;
     let plain = settling_contacts(
         || {

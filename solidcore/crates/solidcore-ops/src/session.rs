@@ -349,7 +349,8 @@ fn settling_crossed<T>(
     // (its failure's words and code are not the next answer's)
     let _ = (take_failure_detail(), take_failure_code());
     let without = if crossings.of_a_wall() {
-        let curves = AddedCrossings::walls_left_out();
+        // (in a second try held against the dips of every curve too)
+        let curves = crossings.watched_without_walls();
         let (answer, right) = held_to_dips(&curves, &mut attempt, &stands, &refuted);
         if right || !curves.any() {
             answer

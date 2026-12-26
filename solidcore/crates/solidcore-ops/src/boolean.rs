@@ -267,7 +267,8 @@ pub fn refuting_point(
 
 /// The first of `points` that shows `result` is not the union of `bodies`, as [`refuting_point`] finds
 /// it for two: where a point lies on the boundary of one body alone, the union is material if
-/// another holds the point, and has its boundary there if it is clear of every other.
+/// another holds the point, and has its boundary there if it is clear of every other. Where a point
+/// is clear of every boundary, the union is material if any body is.
 ///
 /// # Errors
 /// Those of [`Body::locate_points`].
@@ -294,13 +295,13 @@ pub fn refuting_point_of_union(
                 Some(Ok(PointLocation::Unsure { .. }) | Err(_)) | None => unsure = true,
             }
         }
-        if on != 1 || unsure {
+        if on > 1 || unsure {
             continue;
         }
-        let known = if inside {
-            PointLocation::Inside
-        } else {
-            PointLocation::OnBoundary
+        let known = match (inside, on) {
+            (true, _) => PointLocation::Inside,
+            (false, 0) => PointLocation::Outside,
+            (false, _) => PointLocation::OnBoundary,
         };
         match found {
             Ok(PointLocation::Unsure { .. }) | Err(_) => {}
@@ -1903,6 +1904,10 @@ mod tests {
         let shared = [0.8, 0.0, 0.5];
         assert_eq!(refuted(&cubes[2], &[shared, [3.0; 3]]), None);
         assert_eq!(refuted(&no_first, &[]), None);
+        // clear of every boundary: in the first cube alone, and outside all three
+        let (within, outside) = ([0.3, 0.5, 0.5], [3.0; 3]);
+        assert_eq!(refuted(&whole, &[within, outside]), None);
+        assert_eq!(refuted(&no_first, &[outside, within]), Some(within));
     }
 
     /// A 50 x 50 x 10 plate and 25 pegs (radius 2, height 12 from z = 8) on a 10 mm grid: each
