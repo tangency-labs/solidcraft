@@ -2017,6 +2017,9 @@ impl Body {
             return own.smlib();
         }
         self.require_brep("an SMLib operation")?;
+        // (also where the form is kept, made on another thread or for an earlier operation: what
+        // this thread makes of it has the same unproved faces, and would be refused unmarked)
+        crate::rigor::carries(&self.placing.fast);
         let refused = |r: &Refusal| {
             if r.internal { KernelError::Internal(format!("SMLib: {}", r.why)) } else { KernelError::Failed(format!("SMLib: {}", r.why)) }
         };
