@@ -1204,6 +1204,8 @@ pub(crate) fn export_command(app: &mut SolveApp, path: &str, command: &'static s
 fn say_export(app: &mut SolveApp, request: &Request, r: &Result<Value, String>) {
     let Kind::Export { status_error, .. } = request.kind else { return };
     match r {
+        // Waiting for the rebuild: the status line keeps saying so, and the export is said when it runs.
+        Ok(result) if waits_for_rebuild(result) => {}
         Ok(result) => {
             let visible_only = request.options.get("visible_only").and_then(Value::as_bool).unwrap_or(false);
             crate::toolbar::exported(app, &request.path, result, visible_only)
@@ -2530,6 +2532,48 @@ pub(crate) fn wait_for_rebuild(app: &mut SolveApp, id: &str, params: Value) -> R
     Ok(json!({"waiting_for_rebuild": true}))
 }
 
+/// Whether `result` is the answer of [`wait_for_rebuild`]: the command has not run yet.
+pub(crate) fn waits_for_rebuild(result: &Value) -> bool {
+    result.get("waiting_for_rebuild").and_then(Value::as_bool) == Some(true)
+}
+
+/// A command that writes a file for the person, and says where it went once it has.
+fn writes_a_file(id: &str) -> bool {
+    matches!(id, "file.export" | "file.export_step" | "file.package" | "file.send_to_slicer" | "sheet.export_dxf" | "sheet.export_bend_table")
+}
+
+/// What the person is told once a command that waited for the rebuild has run and written its
+/// file, as when it runs at once: the same line, with the warnings and what was left out.
+fn say_after_rebuild(app: &mut SolveApp, id: &str, params: &Value, result: &Value) {
+    let path = params.get("path").and_then(Value::as_str).unwrap_or_default();
+    match id {
+        "file.export_step" => {
+            let visible_only = params.get("visible_only").and_then(Value::as_bool).unwrap_or(false);
+            crate::toolbar::exported(app, path, result, visible_only);
+        }
+        "file.export" => match params.get("format").and_then(Value::as_str) {
+            Some("urdf") => crate::dialogs_urdf::report(app, path, result),
+            Some("sdf") => crate::dialogs_sdf::report(app, path, result),
+            _ => {
+                let visible_only = params.get("visible_only").and_then(Value::as_bool).unwrap_or(false);
+                crate::toolbar::exported(app, path, result, visible_only);
+            }
+        },
+        "file.package" => crate::dialogs_package::report(app, path, result),
+        "file.send_to_slicer" => crate::dialogs_save_mesh::after_send(app, params.clone(), result),
+        "sheet.export_dxf" | "sheet.export_bend_table" => crate::dialogs_sheet::report_flat(app, path, result),
+        _ => {}
+    }
+}
+
+/// Say in Messages that a file asked for during the rebuild was not written, as its tab closed.
+fn say_dropped(app: &mut SolveApp, params: &Value) {
+    let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
+    let path = params.get("path").and_then(Value::as_str).unwrap_or_default();
+    let text = tr!(language, "file_load.export_dropped", path = &crate::display_user_path(path));
+    app.set_localized_status(text, true);
+}
+
 /// Run the commands waiting for the active tab's rebuild once its rebuilt design is in, in the
 /// order they were asked for; one that fails says so as any command does. Those of a tab closed
 /// meanwhile are dropped.
@@ -2538,7 +2582,12 @@ pub(crate) fn run_after_rebuild(app: &mut SolveApp) {
         return;
     }
     let closed: Vec<u64> = app.rebuild_queue.iter().map(|(tab, _, _)| *tab).filter(|tab| !app.docs.tab_open(*tab)).collect();
+    let dropped: Vec<Value> =
+        app.rebuild_queue.iter().filter(|(tab, id, _)| closed.contains(tab) && writes_a_file(id)).map(|(_, _, params)| params.clone()).collect();
     app.rebuild_queue.retain(|(tab, _, _)| !closed.contains(tab));
+    for params in &dropped {
+        say_dropped(app, params);
+    }
     let tab = app.docs.current_tab();
     if app.session.provisional || app.file_load_holds() || !app.rebuild_queue.iter().any(|(t, _, _)| *t == tab) {
         return;
@@ -2546,8 +2595,10 @@ pub(crate) fn run_after_rebuild(app: &mut SolveApp) {
     let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut app.rebuild_queue).into_iter().partition(|(t, _, _)| *t == tab);
     app.rebuild_queue = rest;
     for (_, id, params) in mine {
-        if let Err(e) = app.run(&id, params) {
-            app.set_status(crate::friendly_error(&id, &e), true);
+        match app.run(&id, params.clone()) {
+            Ok(result) if writes_a_file(&id) && !waits_for_rebuild(&result) => say_after_rebuild(app, &id, &params, &result),
+            Ok(_) => {}
+            Err(e) => app.set_status(crate::friendly_error(&id, &e), true),
         }
     }
 }
@@ -5934,6 +5985,48 @@ M30
         assert!(app.status.as_ref().is_some_and(|s| s.2 && s.0.contains("junk.sc")), "{:?}", app.status);
         assert!(Arc::ptr_eq(&before, &app.session.doc));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #39400: an export asked for while the tab shows its saved model waits for the rebuild; the
+    /// status keeps saying so until the file is written, then says it, and a tab closed first
+    /// reports that nothing was written.
+    #[test]
+    fn an_export_during_the_rebuild_is_said_when_written_and_a_dropped_one_is_reported() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"})).unwrap();
+        let path = h.dir.join("waits.step").to_string_lossy().into_owned();
+        h.app.session.provisional = true;
+        export(&mut h.app, &path, json!({"path": path}), true);
+        let status = h.app.status.clone().unwrap_or_default().0;
+        assert!(!status.starts_with("Exported"), "{status}");
+        assert!(status.contains("rebuilding"), "{status}");
+        assert!(!std::path::Path::new(&path).exists());
+        assert_eq!(h.app.rebuild_queue.len(), 1);
+        h.app.session.provisional = false;
+        run_after_rebuild(&mut h.app);
+        assert!(std::path::Path::new(&path).is_file());
+        let (line, error) = h.app.status.clone().map(|s| (s.0, s.2)).unwrap_or_default();
+        assert!(line.starts_with("Exported ") && !error, "{line}");
+
+        // The toolbar's STEP export with options goes through `file.export_step`.
+        let step = h.dir.join("named.step").to_string_lossy().into_owned();
+        h.app.session.provisional = true;
+        export_command(&mut h.app, &step, "file.export_step", json!({}), true);
+        assert!(h.app.status.clone().unwrap_or_default().0.contains("rebuilding"));
+        assert!(!std::path::Path::new(&step).exists());
+        h.app.session.provisional = false;
+        run_after_rebuild(&mut h.app);
+        assert!(std::path::Path::new(&step).is_file(), "{:?}", h.app.status);
+        let line = h.app.status.clone().unwrap_or_default().0;
+        assert!(line.starts_with("Exported ") && line.contains("named.step"), "{line}");
+
+        // The tab closed before the rebuild ended: nothing is written, and Messages says so.
+        let lost = h.dir.join("lost.step").to_string_lossy().into_owned();
+        h.app.rebuild_queue.push((u64::MAX, "file.export".into(), json!({"path": lost})));
+        run_after_rebuild(&mut h.app);
+        assert!(h.app.rebuild_queue.is_empty());
+        assert!(!std::path::Path::new(&lost).exists());
+        assert!(h.app.messages.iter().any(|m| m.error && m.count == 1 && m.text.contains("Not exported") && m.text.contains("lost.step")));
     }
 
     #[test]

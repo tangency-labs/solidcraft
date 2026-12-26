@@ -340,9 +340,12 @@ fingerprints the features the same way, otherwise only the model's final state
 saved). The status line says it is rebuilding and shows the saved model. That
 design is `provisional`: view only. Only the view's commands, what the document
 says of itself and the commands that open another design run; everything else
-(edits, saves, exports, picks, measurements, plugins) is refused
-(`PROVISIONAL_REFUSAL`), so nothing acts on, saves or exports a body another
-build computed. The moment the evaluation is done the evaluated design takes the
+(edits, saves, exports, picks, measurements, plugins) waits for the rebuild and
+runs once it is done, in the order asked (`wait_for_rebuild`), so nothing acts
+on, saves or exports a body another build computed. The status line keeps
+saying that it waits; an export says "Exported" with its warnings only when
+its file is written, and one whose tab closed first is reported in Messages as
+not written. Past 1000 waiting commands, one is refused (`PROVISIONAL_REFUSAL`). The moment the evaluation is done the evaluated design takes the
 same tab, keeping the view, also while another tab is shown; a cancelled or
 failed open closes it and says why. A signed file shows nothing, as it adopts no
 cache.

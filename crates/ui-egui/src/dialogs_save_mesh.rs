@@ -381,10 +381,19 @@ fn send_to_slicer(app: &mut SolveApp, params: Value) {
         params["name"] = json!(name);
     }
     let Ok(result) = app.run("file.send_to_slicer", params.clone()) else { return };
-    if result.get("starting").is_none() {
-        return report(app, &result);
+    // Waiting for the rebuild: the status line says so, and the file is sent when it runs.
+    if crate::file_load::waits_for_rebuild(&result) {
+        return;
     }
-    begin_wait(app, params, &result);
+    after_send(app, params, &result);
+}
+
+/// What follows `file.send_to_slicer` once it has run, at once or after the rebuild it waited for.
+pub(crate) fn after_send(app: &mut SolveApp, params: Value, result: &Value) {
+    if result.get("starting").is_none() {
+        return report(app, result);
+    }
+    begin_wait(app, params, result);
 }
 
 /// The command started the slicer on its own (`result.starting`): wait for it in the background.
