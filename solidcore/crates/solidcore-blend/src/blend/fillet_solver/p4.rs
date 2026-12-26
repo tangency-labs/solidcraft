@@ -22,6 +22,10 @@
 //!   on a pass's outcome). Upstream only notes it in the solver's
 //!   sticky status and returns success, leaving the geometry without curves (or with an
 //!   earlier pass's).
+//! - **A trace that goes round (not upstream, tangency-labs/solidcraft#41317).** The trace loop
+//!   makes at most ten passes. A pass that leaves what the one before it left, bit for bit
+//!   (`PassLeft`), would be repeated until the tenth, each time with its surface built and
+//!   proved again: the loop ends there with the cap's own refusal.
 //! - **Object model.** The solver's virtuals are the [`FilletSolverOps`] trait object
 //!   passed in (`this`); `SmContext` arguments are the [`Kernel`]. The filleted edge,
 //!   its edge uses and their UV trim curves belong to the *target* [`Brep`]; rails,
@@ -2998,6 +3002,9 @@ fn c4_trace(
     // not upstream (#16686): a pass whose flush could not make its geometry
     // (`fi` is this solve's own: no flush has set its flags yet)
     let mut unmade = UnmadeGeometry::default();
+    // not upstream (tangency-labs/solidcraft#41317): what the pass before left, where a cusp
+    // recovery followed it
+    let mut left_before: Option<PassLeft> = None;
 
     // while (!bFoundAllPoints): the flag starts FALSE, and the only assignment that
     // can leave it TRUE is followed by the `break` at :2278.
@@ -3082,16 +3089,99 @@ fn c4_trace(
 
             // no need to trace next start point in both directions
             st.trace.extend_before = false;
+            left_before = None;
         } else {
             // The newly created fillet did not trace to surface end - probably a
             // surface cusp: step past where the solver stopped, insert a new TsectPnt
             // and re-trace.
             unmade.before_cusp_recovery()?;
+            // Not upstream (tangency-labs/solidcraft#41317): the recovery steps on from what
+            // this pass left alone, and the next pass traces from what the recovery gives it.
+            // So a pass that left what the one before it did, bit for bit, is followed by the
+            // same one again until the cap: the loop is ended as if it had come there, without
+            // building and proving the same surface up to eight times more. The recovery runs
+            // first, as before every pass, so the error recorded names the same points.
+            let left = PassLeft::of(ops, cx.fillets, &points, args)?;
+            let repeats = left.is_some() && left == left_before;
+            left_before = left;
             c4_cusp_recovery(ops, cx, st, fi)?;
+            if repeats {
+                loop_count = max_loop_count;
+            }
         }
     }
 
     unmade.finish()
+}
+
+/// A point's type, its place against the two domains and whether it ends a corner's span
+/// ([`PassLeft`]).
+type PointKind = (
+    crate::intersect::surface_intersector::p1::IntersectionPointType,
+    [[crate::geom::extent1d::ExtentPointType; 2]; 2],
+    bool,
+);
+
+/// Not upstream (tangency-labs/solidcraft#41317): what a pass of the trace loop was asked and
+/// what it left for the cusp recovery after it, every number by its bits: the pass's direction,
+/// extensions and tolerances, its points as the trace left them, and the centre line it made.
+#[derive(Debug, PartialEq, Eq)]
+struct PassLeft {
+    /// Whether the pass extends before its start and after its end.
+    extends: [bool; 2],
+    /// Each point's type and its place against the two domains.
+    kinds: Vec<PointKind>,
+    /// The numbers of the arguments and the points, then of the centre line's control points and
+    /// knots.
+    bits: Vec<u64>,
+}
+
+impl PassLeft {
+    /// What the pass asked `args` left: `points`, and the centre line of the solver's last fillet
+    /// geometry. `None` where that has none, or one with no B-spline form to compare.
+    ///
+    /// # Errors
+    ///
+    /// Those of the solver's last geometry, which the cusp recovery reads next.
+    fn of(
+        ops: &dyn FilletSolverOps,
+        fillets: &FilletBrep,
+        points: &[TsectPnt],
+        args: PointIntersectionArgs,
+    ) -> Result<Option<Self>> {
+        let last = ops.solver().last_fillet_geom()?;
+        let Some(line) = fillets
+            .geom(last)?
+            .center_line_geometry()
+            .and_then(bspline_curve_cast)
+        else {
+            return Ok(None);
+        };
+        let mut numbers = vec![args.approx_tol_3d, args.ang_tol_rad];
+        numbers.extend(args.start_dir.iter().flat_map(|d| [d.x, d.y, d.z]));
+        let mut kinds = Vec::with_capacity(points.len());
+        for p in points {
+            kinds.push((p.point_type, p.uv_param_type, p.corner));
+            numbers.extend(p.uv_curve_pv.iter().flatten().flat_map(|v| [v.x, v.y]));
+            let vectors = p.surface_pv.iter().flatten().flatten().chain(&p.curve_pv);
+            numbers.extend(vectors.flat_map(|v| [v.x, v.y, v.z]));
+            numbers.extend([p.curve_parameter, p.tangent_plane_angle_rad, p.deviation]);
+            numbers.extend(p.user_doubles);
+        }
+        let (Ok(controls), Ok((knots, multiplicities))) = (line.control_points(), line.knots(None))
+        else {
+            return Ok(None);
+        };
+        numbers.extend(controls.iter().flat_map(|c| [c.x, c.y, c.z, c.w]));
+        numbers.extend(knots);
+        let mut bits: Vec<u64> = numbers.into_iter().map(f64::to_bits).collect();
+        bits.extend(multiplicities.into_iter().map(|m| m as u64));
+        Ok(Some(Self {
+            extends: [args.extend_before, args.extend_after],
+            kinds,
+            bits,
+        }))
+    }
 }
 
 /// Not upstream (tangency-labs/solidcraft#16686): the trace's account of a flush that
