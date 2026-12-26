@@ -9,8 +9,8 @@
 //! representation's own.
 //!
 //! Alternative *parts* (the practice's section 6: a sheet metal part folded and flat) are product
-//! definitions of their own, each with one shape: they are not views of one shape, and [`read`]
-//! leaves them alone. An attribute that names nothing usable is not read. Nothing here fails.
+//! definitions of their own, not views of one shape: [`crate::state`] reads them. An attribute that
+//! names nothing usable is not read. Nothing here fails.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -22,7 +22,7 @@ use crate::{tessellated, topology};
 const NAME: &str = "alternative shape representation";
 
 /// Most shapes of one part. A part with more is read as if the file named no alternatives of it.
-const MAX_SHAPES: usize = 64;
+pub(crate) const MAX_SHAPES: usize = 64;
 /// Most representations followed for one shape, through links and mapped items.
 const MAX_REPRESENTATIONS: usize = 1024;
 /// Most representations and items looked at in all. A file that needs more (its parts share shapes
@@ -58,28 +58,40 @@ pub struct Part {
     pub left_out: Vec<u64>,
 }
 
-/// The parts the file gives alternative shapes of, in id order.
-pub fn read(ex: &Exchange) -> Vec<Part> {
-    let named: HashSet<u64> = ex
-        .entities
+/// Each part's representations (by its product definition), and whether the file names each only as
+/// an alternative: one that is the main shape too is the main shape.
+pub(crate) type Given = BTreeMap<u64, BTreeMap<u64, bool>>;
+
+/// The `SHAPE_DEFINITION_REPRESENTATION`s the file names as alternatives.
+pub(crate) fn named(ex: &Exchange) -> HashSet<u64> {
+    ex.entities
         .values()
         .filter_map(|e| e.record("NAME_ATTRIBUTE"))
         .filter(|p| p.first().and_then(Param::as_str).is_some_and(|n| n.trim().eq_ignore_ascii_case(NAME)))
         .filter_map(|p| p.get(1)?.as_ref_id())
-        .collect();
-    if named.is_empty() {
-        return Vec::new();
-    }
-    // Each part's representations, and whether the file names each only as an alternative (one
-    // that is the main shape too is the main shape).
-    let mut given: BTreeMap<u64, BTreeMap<u64, bool>> = BTreeMap::new();
+        .collect()
+}
+
+/// The shapes the file gives its parts, `named` being those it names as alternatives.
+pub(crate) fn given(ex: &Exchange, named: &HashSet<u64>) -> Given {
+    let mut given = Given::new();
     for (id, e) in &ex.entities {
         let Some(link) = e.record("SHAPE_DEFINITION_REPRESENTATION") else { continue };
         let refer = |i: usize| link.get(i).and_then(Param::as_ref_id);
         let (Some(definition), Some(rep)) = (refer(0).and_then(|shape| part(ex, shape)), refer(1)) else { continue };
         *given.entry(definition).or_default().entry(rep).or_insert(true) &= named.contains(id);
     }
-    let walk = Walk::new(ex, given.values().flat_map(|shapes| shapes.keys().copied()).collect());
+    given
+}
+
+/// The parts the file gives alternative shapes of, in id order.
+pub fn read(ex: &Exchange) -> Vec<Part> {
+    let named = named(ex);
+    if named.is_empty() {
+        return Vec::new();
+    }
+    let given = given(ex, &named);
+    let walk = Walk::new(ex, &given);
     let (mut parts, mut others) = (Vec::new(), Vec::new());
     for (definition, given) in given {
         let mut shapes = Vec::new();
@@ -96,7 +108,7 @@ pub fn read(ex: &Exchange) -> Vec<Part> {
     // What the design holds all the same: the used shapes, and every shape of the other parts.
     let mut kept: HashSet<u64> = parts.iter().flat_map(|p| &p.shapes).filter(|s| s.used).flat_map(|s| s.items.iter().copied()).collect();
     kept.extend(walk.items(walk.linked(&others, usize::MAX), usize::MAX));
-    if walk.work.get() > MAX_WORK {
+    if !walk.goes_on(0) {
         return Vec::new();
     }
     for part in &mut parts {
@@ -109,7 +121,7 @@ pub fn read(ex: &Exchange) -> Vec<Part> {
 
 /// Mark the shapes to read, and sort them best first: exact geometry stands before a mesh, and
 /// the main shapes (a part may have several, which belong together) before the alternatives.
-fn choose(shapes: &mut [Shape]) {
+pub(crate) fn choose(shapes: &mut [Shape]) {
     let exact_main = shapes.iter().any(|s| !s.alternative && !s.tessellated);
     let exact = shapes.iter().any(|s| !s.tessellated);
     if exact_main || (!exact && shapes.iter().any(|s| !s.alternative)) {
@@ -129,7 +141,7 @@ fn part(ex: &Exchange, id: u64) -> Option<u64> {
 }
 
 /// The file's representations, as a shape is followed through them.
-struct Walk<'a> {
+pub(crate) struct Walk<'a> {
     ex: &'a Exchange,
     /// Plain relationships between representations, both ways.
     links: HashMap<u64, Vec<u64>>,
@@ -141,7 +153,8 @@ struct Walk<'a> {
 }
 
 impl<'a> Walk<'a> {
-    fn new(ex: &'a Exchange, given: HashSet<u64>) -> Self {
+    pub(crate) fn new(ex: &'a Exchange, given: &Given) -> Self {
+        let given = given.values().flat_map(|shapes| shapes.keys().copied()).collect();
         let mut links: HashMap<u64, Vec<u64>> = HashMap::new();
         for e in ex.entities.values().filter(|e| matches!(e.name(), "SHAPE_REPRESENTATION_RELATIONSHIP" | "REPRESENTATION_RELATIONSHIP")) {
             let refer = |i: usize| e.params().get(i).and_then(Param::as_ref_id);
@@ -154,7 +167,7 @@ impl<'a> Walk<'a> {
     }
 
     /// Count `n` more representations or items; whether there is work left.
-    fn goes_on(&self, n: usize) -> bool {
+    pub(crate) fn goes_on(&self, n: usize) -> bool {
         self.work.set(self.work.get().saturating_add(n));
         self.work.get() <= MAX_WORK
     }
@@ -204,7 +217,7 @@ impl<'a> Walk<'a> {
         out
     }
 
-    fn shape(&self, rep: u64, alternative: bool) -> Shape {
+    pub(crate) fn shape(&self, rep: u64, alternative: bool) -> Shape {
         let e = self.ex.get(rep);
         // A complex representation keeps its name in the REPRESENTATION record.
         let name = e.and_then(|e| e.record("REPRESENTATION").unwrap_or(e.params()).first()).and_then(Param::as_str);
