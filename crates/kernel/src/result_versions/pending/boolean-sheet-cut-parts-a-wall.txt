@@ -1,0 +1,1 @@
+boolean: a cut that parts a sheet metal wall no longer brings back what an earlier cut took of it, and each half stays on its stretch of the bend (#40451)
