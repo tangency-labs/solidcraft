@@ -9589,3 +9589,64 @@ fn a_plate_with_uneven_touching_holes_is_extruded_and_pulled() {
         check(&plate, "pulled", "P", 8.0 * left);
     }
 }
+
+/// A plate with two holes whose walls are each cut where they touch, at (-8, 6): the wall of one
+/// was joined to the other's there, and its Shell was refused with "the walls would meet along a
+/// line". The points are written out in full, as their last digits decided it. The floor of the
+/// hollow plate is as thick as its wall, and its walls stand on that between the outline moved in
+/// and the holes grown by the wall.
+#[test]
+#[allow(clippy::excessive_precision, clippy::unreadable_literal)]
+fn a_plate_with_touching_holes_cut_at_the_same_line_is_shelled() {
+    use cad_geom::det::DetMath;
+    use std::f64::consts::PI;
+    let holes: [[f64; 3]; 5] = [[0.0, 0.0, 2.0], [-8.0, 0.0, 6.0], [-19.0, 0.0, 5.0], [-8.0, 8.5, 2.5], [-12.5, 8.5, 2.0]];
+    let arcs: [[[f64; 2]; 3]; 18] = [
+        [[2.0, 0.0], [1.0000000000000002, 1.7320508075688772], [-0.9999999999999996, 1.7320508075688774]],
+        [[-0.9999999999999996, 1.7320508075688774], [-2.0, 2.4492935982947064e-16], [-1.0000000000000009, -1.7320508075688767]],
+        [[-1.0000000000000009, -1.7320508075688767], [0.9999999999999987, -1.732050807568878], [2.0, 0.0]],
+        [[-8.0, 6.000000000000001], [-13.196152422706632, 3.0000000000000027], [-13.196152422706632, -2.9999999999999973]],
+        [[-13.196152422706632, -2.9999999999999973], [-8.000000000000002, -5.999999999999999], [-2.8038475772933698, -3.0000000000000018]],
+        [[-2.8038475772933698, -3.0000000000000018], [-2.803847577293366, 2.9999999999999964], [-8.0, 6.000000000000001]],
+        [[-17.771585913601506, 4.846751368941653], [-21.55855082910637, 4.295790690301279], [-23.84675136894165, 1.228414086398497]],
+        [[-23.84675136894165, 1.228414086398497], [-23.295790690301274, -2.558550829106367], [-20.228414086398494, -4.846751368941646]],
+        [[-20.228414086398494, -4.846751368941646], [-16.44144917089363, -4.295790690301273], [-14.15324863105835, -1.2284140863984931]],
+        [[-14.15324863105835, -1.2284140863984931], [-14.704209309698724, 2.558550829106371], [-17.771585913601506, 4.846751368941653]],
+        [[-6.220063447790279, 10.255512993431772], [-7.982729935967403, 10.999940348265998], [-9.755512993431768, 10.279936552209723]],
+        [[-9.755512993431768, 10.279936552209723], [-10.499940348265994, 8.517270064032598], [-9.779936552209719, 6.744487006568232]],
+        [[-9.779936552209719, 6.744487006568232], [-8.017270064032596, 6.000059651734006], [-6.24448700656823, 6.720063447790281]],
+        [[-6.24448700656823, 6.720063447790281], [-5.500059651734003, 8.482729935967404], [-6.220063447790279, 10.255512993431772]],
+        [[-10.5, 8.500000000000002], [-11.085786437626904, 9.914213562373096], [-12.5, 10.500000000000002]],
+        [[-12.5, 10.500000000000002], [-13.914213562373096, 9.914213562373098], [-14.5, 8.500000000000002]],
+        [[-14.5, 8.500000000000002], [-13.914213562373096, 7.085786437626907], [-12.5, 6.500000000000002]],
+        [[-12.5, 6.500000000000002], [-11.085786437626906, 7.085786437626906], [-10.5, 8.500000000000002]],
+    ];
+    let touching = [(0, 1), (1, 2), (1, 3), (3, 4)];
+    let mut s = crate::session();
+    s.execute("sketch.create", &json!({"plane": "XY", "name": "S"})).unwrap();
+    s.execute("sketch.line", &json!({"points": [[-27, -9], [5, -9], [5, 14], [-27, 14], [-27, -9]], "infer": false})).unwrap();
+    for [start, through, end] in arcs {
+        s.execute("sketch.arc.three_point", &json!({"start": start, "through": through, "end": end})).unwrap();
+    }
+    s.execute("sketch.finish", &json!({})).unwrap();
+    s.execute("solid.extrude", &json!({"sketch": "S", "distance": 5, "operation": "new", "body_name": "P"})).unwrap();
+    let round = |grown: f64| holes.iter().map(|h| PI * (h[2] + grown) * (h[2] + grown)).sum::<f64>();
+    let area = 32.0 * 23.0 - round(0.0);
+    assert!((volume(&s, "P") - 5.0 * area).abs() < 1e-6 * area);
+    let wall = 0.5;
+    s.execute("solid.shell", &json!({"faces": [[-26.3, -8.3, 5]], "thickness": wall})).unwrap();
+    // what two grown holes share
+    let shared: f64 = touching
+        .iter()
+        .map(|&(i, j)| {
+            let ([x, y, r], [u, v, q]) = (holes[i], holes[j]);
+            let (r, q, d) = (r + wall, q + wall, (u - x).det_hypot(v - y));
+            let (a, b) = ((d * d + r * r - q * q) / (2.0 * d), (d * d + q * q - r * r) / (2.0 * d));
+            r * r * (a / r).det_acos() + q * q * (b / q).det_acos() - d * (r * r - a * a).sqrt()
+        })
+        .sum();
+    let room = (32.0 - 2.0 * wall) * (23.0 - 2.0 * wall) - round(wall) + shared;
+    let want = 5.0 * area - (5.0 - wall) * room;
+    let got = volume(&s, "P");
+    assert!((got - want).abs() < 1e-6 * want, "{got}, not {want}");
+}

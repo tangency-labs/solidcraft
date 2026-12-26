@@ -156,6 +156,9 @@ fn at<T: Copy>(list: &[T], i: usize) -> Result<T> {
 /// joining two faces across the line. Where any face there meets it twice, the radial
 /// order says nothing about the pairing, and the gluing is upstream's. Faces tangent at the
 /// line are put in order where they have parted ([`Self::parted_ways`]).
+///
+/// Of the pairs that do not cross, two faces tangent at the line that leave it the same way are
+/// not glued where each can run straight on into another face ([`Self::folds_back`]).
 struct RadialGlue {
     /// The point of the first edge where the pair was compared (its mid point).
     point: crate::math::Point3,
@@ -168,9 +171,12 @@ struct RadialGlue {
     fast: bool,
 }
 
+/// The sine up to which [`RadialGlue`] takes two faces as tangent at the line.
+const TANGENT: f64 = 1e-3;
+
 impl RadialGlue {
-    /// Whether gluing `first` to `second` (each with its curve parameter at
-    /// [`Self::point`]) leaves one of the `others` lamina edges on the same curve
+    /// Whether gluing `first` to `second` folds back ([`Self::folds_back`]) or (each edge with its
+    /// curve parameter at [`Self::point`]) leaves one of the `others` lamina edges on the same curve
     /// between their faces on each side round the curve. Edges in `others` that are not
     /// coincident with `first` ([`Self::coincident`]) are not on it and are left out;
     /// with none left the pair is the only one there and does not cross. Nor does it
@@ -211,6 +217,9 @@ impl RadialGlue {
         for &at in &edges {
             ways.push(Self::into_face(k, b, at)?.project_to_plane(axis));
         }
+        if Self::folds_back(&ways) {
+            return Ok(true);
+        }
         if let Some(parted) = self.parted_ways(k, b, axis, &edges, &ways)? {
             ways = parted;
         }
@@ -236,6 +245,24 @@ impl RadialGlue {
         Ok(inside && outside)
     }
 
+    /// Whether the pair's two faces (the first two of `ways`, the directions from the edges into
+    /// their faces) leave the line in one direction, while each could run straight on into another
+    /// of the faces there.
+    ///
+    /// The walls of two round holes that touch meet so, each cut at the line: gluing one hole's
+    /// wall to the other's there bounds the material between them, a wedge of no angle, as well as
+    /// gluing each wall to its own other half does. But then neither hole has a wall of its own,
+    /// and a shell cannot offset the wedge.
+    fn folds_back(ways: &[Vec3]) -> bool {
+        let [first, second, others @ ..] = ways else {
+            return false;
+        };
+        let in_line =
+            |a: &Vec3, c: &Vec3| a.cross(*c).length() <= TANGENT * a.length() * c.length();
+        let goes_on = |w: &Vec3| others.iter().any(|o| w.dot(*o) < 0.0 && in_line(w, o));
+        first.dot(*second) > 0.0 && in_line(first, second) && goes_on(first) && goes_on(second)
+    }
+
     /// The directions from the edges into their faces, read where faces tangent at the edges have
     /// parted; `None` where none of `ways`, the directions at the edges, are tangent, or no step
     /// shows the tangent ones apart.
@@ -253,7 +280,6 @@ impl RadialGlue {
         edges: &[(EdgeId, f64)],
         ways: &[Vec3],
     ) -> Result<Option<Vec<Vec3>>> {
-        const TANGENT: f64 = 1e-3;
         const ROUNDS: u32 = 40;
         let mut tangent = Vec::new();
         for (i, a) in ways.iter().enumerate() {
