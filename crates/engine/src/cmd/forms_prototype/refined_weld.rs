@@ -87,6 +87,7 @@ pub(super) fn author(s: &mut Session, p: &Value) -> Result<Value> {
             allow_open: false,
             stays_surface: false,
             form_seam: Some(Box::new(seam)),
+            faces_one_way: false,
         },
     )?;
     check_downstream(s, &before_doc, &before_model)?;

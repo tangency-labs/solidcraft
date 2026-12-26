@@ -127,6 +127,11 @@ pub struct StitchParams {
     /// without it makes it a solid. Default: false, a result that closes is a solid.
     #[serde(default)]
     pub stays_surface: Option<bool>,
+    /// Default true: two sheets that run on into each other across a seam a third ends on are joined
+    /// there, so they face the same way whatever the order they come in. False: sewn in that order,
+    /// as features saved before it keep.
+    #[serde(default)]
+    pub faces_one_way: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }

@@ -1,0 +1,1 @@
+make: a new Stitch or Midsurface leaves no sheet facing the opposite way to the one it runs on into across a seam that a wall stands on; one saved before sews as it did (#38412)

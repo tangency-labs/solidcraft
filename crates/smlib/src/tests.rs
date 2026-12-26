@@ -250,7 +250,9 @@ const ANSWERING: &[&str] = &[
     "trim_by_dropped_curves",
     "trim_faces_by_curves",
     "stitch",
+    "stitch_sheets",
     "stitch_at_requested_tolerance",
+    "stitch_sheets_at_requested_tolerance",
     "stitch_uncovered",
     "sheet_from_net",
     "offset_sheet",
@@ -461,7 +463,9 @@ fn every_entry_point_answers() {
     says("trim_by_dropped_curves", sheet.trim_by_dropped_curves(std::slice::from_ref(&lines), &[p(5.0, 5.0, 5.0)], 1e-6));
     says("trim_faces_by_curves", sheet.trim_faces_by_curves(&[(0, lines.clone())], &[p(5.0, 5.0, 5.0)], 1e-6));
     says("stitch", sheet.stitch(0.1));
+    says("stitch_sheets", sheet.stitch_sheets(0.1));
     says("stitch_at_requested_tolerance", sheet.stitch_at_requested_tolerance(0.1));
+    says("stitch_sheets_at_requested_tolerance", sheet.stitch_sheets_at_requested_tolerance(0.1));
     says("stitch_uncovered", sheet.stitch_uncovered(0.1));
     says("sheet_from_net", Brep::sheet_from_net([1, 1], None, &[vec![[0.0; 3], [1.0, 0.0, 0.0]], vec![[0.0, 1.0, 0.0], [1.0, 1.0, 0.0]]], None));
     says("sheet_from_net", Brep::sheet_from_net([3, 3], None, &[vec![[f64::NAN; 3]]], None));

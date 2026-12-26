@@ -46,7 +46,7 @@ use solidcraft_kernel::midsurface::{
 };
 use solidcraft_kernel::{
     Body, BoolOp, ExtendLimit, ExtendMode, ExtendOptions, FaceSurface, KernelError, extend_surface, face_surface, offset_surface, patch_region,
-    planar_regions_boolean, smooth_picks, split_sheet_where_it_cuts, stitch, stitch_order, stitch_ranked,
+    planar_regions_boolean, smooth_picks, split_sheet_where_it_cuts, stitch, stitch_order, stitch_ranked, stitch_sheets,
 };
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -3515,15 +3515,18 @@ fn sheets_carried(body: &Body, pairs: &[Pair], build: &Build, carry: Carry) -> R
 /// why none could be. Sheets cut at a step ([`split_at_steps`]) that cannot be made bodies (the
 /// kernel refuses to sew them) are built uncut, and those are sewn: the cut never fails a build
 /// that does without it. Where that fails too, the first answer stands. Work that was stopped is
-/// not tried again.
+/// not tried again. With `one_way`, the sheets sewn face one way ([`surface_body_facing_one_way`]).
 ///
 /// # Errors
 /// Those of [`sheets_with`].
-pub fn sheets_and_bodies(body: &Body, pairs: &[Pair], build: &Build, sew: bool) -> Result<(Vec<Sheet>, Result<Vec<Body>>)> {
+pub fn sheets_and_bodies(body: &Body, pairs: &[Pair], build: &Build, sew: bool, one_way: bool) -> Result<(Vec<Sheet>, Result<Vec<Body>>)> {
     let made = |cut: bool| -> Result<(Vec<Sheet>, bool, Result<Vec<Body>>)> {
         let (built, joining) = make_sheets(body, pairs, build, Run::Build(carry_ends), cut)?;
         let sheets: Vec<Sheet> = built.into_iter().map(|(_, s)| s).collect();
-        let bodies = surface_bodies(&sheets, sew);
+        let bodies = match (sew, one_way) {
+            (true, true) => surface_body_facing_one_way(&sheets).map(|b| vec![b]),
+            _ => surface_bodies(&sheets, sew),
+        };
         Ok((sheets, joining.cut, bodies))
     };
     let (sheets, cut, bodies) = made(true)?;
@@ -5546,7 +5549,17 @@ pub fn something_built(sheets: &[Sheet], notes: &[String]) -> Result<()> {
 /// share an edge. Sheets that meet nowhere stay separate faces of the one body; edges that more
 /// than two sheets meet along are left open (a T junction), which an FEA pre-processor merges.
 pub fn surface_body(sheets: &[Sheet]) -> Result<Body> {
-    let mut bodies = surface_bodies(sheets, true)?;
+    only_body(surface_bodies(sheets, true)?)
+}
+
+/// [`surface_body`] with no sheet facing the opposite way to the one it runs on into across a seam
+/// a wall's sheet stands on ([`stitch_sheets`]).
+pub fn surface_body_facing_one_way(sheets: &[Sheet]) -> Result<Body> {
+    only_body(sewn_bodies(sheets, Some(Sew::OneWay))?)
+}
+
+/// The one body the sheets were sewn into.
+fn only_body(mut bodies: Vec<Body>) -> Result<Body> {
     match (bodies.pop(), bodies.is_empty()) {
         (Some(b), true) => Ok(b),
         _ => Err(DocError::Invalid("midsurface: the sheets did not make one body".into())),
@@ -5606,6 +5619,20 @@ fn sewn_places(patches: &[(usize, Body)], sheets: usize) -> Option<Vec<usize>> {
 /// sheet, joined to none. Sheets that close up when sewn (a sealed hollow box's six walls) give a
 /// solid, as every sewing does (`surface.stitch`): the same faces, with the side they bound.
 pub fn surface_bodies(sheets: &[Sheet], sew: bool) -> Result<Vec<Body>> {
+    sewn_bodies(sheets, sew.then_some(Sew::InOrder))
+}
+
+/// How sheets are sewn.
+#[derive(Clone, Copy)]
+enum Sew {
+    /// In the order they come ([`stitch`]).
+    InOrder,
+    /// None facing the opposite way to the one it runs on into ([`stitch_sheets`]).
+    OneWay,
+}
+
+/// [`surface_bodies`], sewn with `sew`; a body per sheet without.
+fn sewn_bodies(sheets: &[Sheet], sew: Option<Sew>) -> Result<Vec<Body>> {
     let bad = |m: String| DocError::Invalid(format!("midsurface: {m}"));
     let mut patches: Vec<(usize, Body)> = Vec::with_capacity(sheets.len());
     // The patches with every slit left in, `None` where they do not build.
@@ -5635,22 +5662,26 @@ pub fn surface_bodies(sheets: &[Sheet], sew: bool) -> Result<Vec<Body>> {
         any_slit |= whole.is_some();
         patches.extend(made.into_iter().map(|b| (k, b)));
     }
-    match patches.as_slice() {
-        [] => Err(bad("no sheets to make a body of".into())),
-        [_] => Ok(patches.into_iter().map(|(_, b)| b).collect()),
-        _ if !sew => Ok(patches.into_iter().map(|(_, b)| b).collect()),
-        many => {
+    match (patches.as_slice(), sew) {
+        ([], _) => Err(bad("no sheets to make a body of".into())),
+        ([_], _) | (_, None) => Ok(patches.into_iter().map(|(_, b)| b).collect()),
+        (many, Some(sew)) => {
             let refs: Vec<&Body> = many.iter().map(|(_, b)| b).collect();
             // Up to 0.71.0 a slit stayed in the sheet, sewn to its wall, and the faces came in the
             // order that gave. A saved design picks a sheet by its number, so where the sheets
-            // sewed that way they keep those numbers (#39192).
-            let places = if any_slit { slit.and_then(|slit| sewn_places(&slit, sheets.len())) } else { None };
-            let sewn = match places {
-                Some(places) => {
+            // sewed that way they keep those numbers (#39192). No design of then has its sheets
+            // facing one way.
+            let places = match sew {
+                Sew::InOrder if any_slit => slit.and_then(|slit| sewn_places(&slit, sheets.len())),
+                _ => None,
+            };
+            let sewn = match (places, sew) {
+                (Some(places), _) => {
                     let rank: Vec<usize> = many.iter().map(|(k, _)| places.get(*k).copied().unwrap_or(usize::MAX)).collect();
                     stitch_ranked(&refs, 0.0, &rank)
                 }
-                None => stitch(&refs, 0.0),
+                (None, Sew::InOrder) => stitch(&refs, 0.0),
+                (None, Sew::OneWay) => stitch_sheets(&refs, 0.0),
             };
             Ok(vec![sewn.map_err(|e| stop_or(e, |e| bad(format!("sewing the sheets: {e}"))))?])
         }

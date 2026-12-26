@@ -112,6 +112,7 @@ use crate::geom::object::{NotifyOperation, ObjectRef};
 use crate::geom::tol::{xsect_tol_3d_from_zones, zone_tol_3d, SmallTopoType};
 use crate::heal::stitch::p1::{DefaultStitchCallback, Stitch, StitchCallback};
 use crate::heal::stitch::p2::{ClosedGap, MinGapRequest};
+use crate::heal::stitch::parted::JoinFirst;
 use crate::kernel::Kernel;
 use crate::math::{Point2, Vec3, EFF_ZERO, EFF_ZERO_PARAM};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
@@ -2111,6 +2112,38 @@ pub fn stitch_faces_at_requested_tolerance(
         None,
         false,
         true,
+        &[],
+    )
+}
+
+/// [`stitch_faces`], or [`stitch_faces_at_requested_tolerance`] with `strict_tolerance`, joining
+/// the pairs `join_first` before any other at their seams ([`Stitch::join_first`]). Not upstream:
+/// for a caller that sews its sheets again where the stored order joined others there
+/// ([`crate::heal::stitch::parted`]).
+///
+/// # Errors
+/// Those of [`stitch_faces`].
+pub fn stitch_faces_joining_first(
+    k: &mut Kernel,
+    b: &mut Brep,
+    tolerance: f64,
+    strict_tolerance: bool,
+    join_first: &[JoinFirst],
+) -> Result<StitchOutcome> {
+    let mut callback = DefaultStitchCallback::new();
+    stitch_faces_configured(
+        k,
+        b,
+        tolerance,
+        None,
+        false,
+        None,
+        None,
+        &mut callback,
+        None,
+        false,
+        strict_tolerance,
+        join_first,
     )
 }
 
@@ -2138,6 +2171,7 @@ pub(crate) fn stitch_one_solid_with_identity(
         Some(outside),
         false,
         false,
+        &[],
     )
 }
 
@@ -2191,6 +2225,7 @@ pub fn stitch_faces_splitting_candidates_with_context<'a>(
         None,
         true,
         false,
+        &[],
     )
 }
 
@@ -2225,6 +2260,7 @@ pub fn stitch_faces_with_callback<'a, C: StitchCallback>(
         None,
         false,
         false,
+        &[],
     )
 }
 
@@ -2243,6 +2279,7 @@ fn stitch_faces_configured<'a, C: StitchCallback>(
     outside: Option<FaceuseId>,
     per_entity_candidate_split: bool,
     strict_tolerance: bool,
+    join_first: &[JoinFirst],
 ) -> Result<StitchOutcome> {
     // lock brep bounding box, until goes out of scope
     let mut lockit = LockBrepBox::new(k, b)?;
@@ -2262,6 +2299,7 @@ fn stitch_faces_configured<'a, C: StitchCallback>(
     stitch.remove_laminar_slivers = true;
     stitch.per_entity_candidate_split = per_entity_candidate_split;
     stitch.strict_tolerance = strict_tolerance;
+    stitch.join_first = join_first.to_vec();
 
     let mut lists = None;
     if let Some(faces) = faces {

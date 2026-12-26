@@ -93,6 +93,11 @@ pub struct MidsurfaceParams {
     /// cut in pieces across a carried hole. Default: true.
     #[serde(default)]
     pub stitch: Option<bool>,
+    /// Default true: two sheets that run on into each other across a seam a third ends on are joined
+    /// there, so they face the same way whatever the order they come in. False: sewn in that order,
+    /// as features saved before it keep.
+    #[serde(default)]
+    pub faces_one_way: Option<bool>,
     /// How far the sheet of a freeform wall may lie from the wall's true mid-surface (the centres
     /// of the balls that touch both faces). A freeform wall is two faces, at least one neither a
     /// plane nor a cylinder (a sphere, cone, torus or spline), one the other's offset: its sheet is

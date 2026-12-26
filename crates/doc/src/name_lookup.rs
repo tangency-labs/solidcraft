@@ -4761,6 +4761,7 @@ mod tests {
             carry_holes: true,
             suppress_holes_below: None,
             stitch: true,
+            faces_one_way: false,
             remove_original: false,
             tolerance: None,
         };
