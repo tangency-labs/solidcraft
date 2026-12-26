@@ -5,10 +5,133 @@
 # crates have it at `main` (a hand-port of solidcore's cad-geom into crates/math is the port's,
 # not main's). Each baseline move rewrites this file: set the three commits, run
 # `cargo xtask app-geometry --print-moves`, and give each site its reason. Sorted.
-base f0f4e502b1
-previous cb43d17414
-main d917cbe37f
-crates/geom/src/mesh.rs:Aabb3::scaled_corner_lengths c31 main #36075, the port's copy of cad-geom's box helper on our box type: a sum of two lengths in Paste New's allowance (scx not asked)
-crates/kernel/src/body.rs:Body::classify_in_mesh c31 main #36075: classify_point's own mesh-body lines in a function of their own, for a batch of points on one mesh
-crates/kernel/src/scx/ops/profile/convert.rs:Map2::point c31 the port's, PF9532: a revolve's profile point within rounding of the axis stands on it
-crates/ui-egui/src/tspline_edit.rs:flip_arrow c31 main #38621's merge: main's cad-geom vec_geom point_toward written on screen pixels (egui's own normalized), no model geometry
+base 6ba14fc7be
+previous f0f4e502b1
+main e5dbdcde30
+crates/doc/src/sheet_surface_shadow.rs:fill_turns c33 the port's own (52125b43b5): the samples' sag is sized by the whole part, too few round a small hole: adds points where an edge turns too far between two samples; scx has no sampling by turn
+crates/feature-mesh-fit/src/mesh_reconstruction/mod.rs:close_strips c33 main's solidcore-meshfit mesh_reconstruction/mod.rs, same maths: splits the sides a strip of zero-area triangles leaves open, in Convert Mesh; scx has none yet, debt PF10007
+crates/feature-mesh-fit/src/mesh_reconstruction/mod.rs:reconstruct_with c33 main's solidcore-meshfit mesh_reconstruction/mod.rs, rewritten: checks and welds a mesh for the kernel to make solid; the solid itself is scx's
+crates/feature-route/src/lean_wall.rs:GuideProfile::is_valid c33 main's cad-geom lean_geom.rs, same text: whether a cable guide's profile is well formed; app-only as the file's other rows (scx ruling 2026-12-26)
+crates/feature-route/src/lean_wall.rs:GuideProfile::over_edge c33 main's cad-geom lean_geom.rs, same maths: the profile of a cable guide over an edge, from the pick; app-only as the file's other rows (scx ruling 2026-12-26)
+crates/feature-route/src/lean_wall.rs:GuideProfile::pieces c33 main's cad-geom lean_geom.rs, same text: cuts a cable segment where it passes between pieces of a guide; app-only as the file's other rows (scx ruling 2026-12-26)
+crates/feature-route/src/lean_wall.rs:LeanWall::path_at_turn c33 main's cad-geom lean_geom.rs, same text: shortest path round a cylinder for a given turn, and its slope; app-only as the file's other rows (scx ruling 2026-12-26)
+crates/feature-route/src/lean_wall.rs:LeanWall::touch_interval c33 main's cad-geom lean_geom.rs, same text: where a straight cable segment touches its wall; app-only as the file's other rows (scx ruling 2026-12-26)
+crates/geom/src/simple_shape.rs:at c33 main's cad-geom simple_shape.rs, same text: a point from its coordinates along three axes; scx has none yet, debt PF10007
+crates/geom/src/simple_shape.rs:ball_on c33 main's cad-geom simple_shape.rs, same text: the ball on two points as a diameter; call scx_algo Ball::enclosing instead
+crates/geom/src/simple_shape.rs:ball_through3 c33 main's cad-geom simple_shape.rs, same text: the smallest ball through three points; call scx_algo Ball::enclosing instead
+crates/geom/src/simple_shape.rs:ball_through4 c33 main's cad-geom simple_shape.rs, same text: the ball through four points; call scx_algo Ball::enclosing instead
+crates/geom/src/simple_shape.rs:best_fit c33 main's cad-geom simple_shape.rs, same text: the least box, cylinder or ball round a mesh, for SDF export; scx has none yet, debt PF10007
+crates/geom/src/simple_shape.rs:circle_on c33 main's cad-geom simple_shape.rs, same text: the circle on two points as a diameter; scx has none yet, debt PF10007
+crates/geom/src/simple_shape.rs:circle_through c33 main's cad-geom simple_shape.rs, same text: the circle through three points in the plane; scx has none yet, debt PF10007
+crates/geom/src/simple_shape.rs:distance_squared2 c33 main's cad-geom simple_shape.rs, same text: squared distance of two points in the plane; call scx_num Point2::distance_squared instead
+crates/geom/src/simple_shape.rs:enclosing_ball c33 main's cad-geom simple_shape.rs, same text: the smallest ball round points (Welzl); call scx_algo Ball::enclosing instead
+crates/geom/src/simple_shape.rs:enclosing_circle c33 main's cad-geom simple_shape.rs, same text: the smallest circle round points in the plane (Welzl); scx has none yet, debt PF10007
+crates/geom/src/simple_shape.rs:holds c33 main's cad-geom simple_shape.rs, same text: whether a ball holds a point, with a billionth of slack; call scx_algo Ball::enclosing instead
+crates/geom/src/simple_shape.rs:in_frame c33 main's cad-geom simple_shape.rs, same text: the box and three cylinders round points along given axes; scx has none yet, debt PF10007
+crates/geom/src/simple_shape.rs:span c33 main's cad-geom simple_shape.rs, same text: least and greatest of points along a direction; scx has none yet, debt PF10007
+crates/kernel/services/src/form_cage.rs:on_one_line c33 main's solidcore-forms form_cage.rs, rewritten: whether the corners of a Form face lie on one line; scx has none
+crates/kernel/src/blend/along.rs:at_the_end c33 main's kernel-solidcore blend.rs, same steps, `.abs()` added as solidcore's takes it itself: whether an edge lies out at the end of the copied edge; scx gives edge_beside, not this choice
+crates/kernel/src/blend/along.rs:left_by_a_chamfer c33 main's kernel-solidcore blend.rs, same steps: whether an edge is the side of a chamfer that took the sought edge; scx gives edge_beside, not this choice
+crates/kernel/src/blend/along.rs:turned_about_a_face c33 main's kernel-solidcore blend.rs, same steps, with crates/math's directions_aligned: whether an edge shares a face direction with the copied edge; scx gives edge_beside, not this choice
+crates/kernel/src/blend/along.rs:within c33 main's kernel-solidcore blend.rs, same steps, with crates/math's directions_aligned: whether an edge runs the way sought within an angle; scx gives edge_beside, not this choice
+crates/kernel/src/flat_region.rs:farthest_off c33 main's cad-geom space_section.rs, rewritten, coarser: how far a 3D sketch curve lies off a plane, by its control points; scx has no single call
+crates/kernel/src/flat_region.rs:in_plane c33 main's cad-geom space_section.rs, rewritten on the port's PathSeg: a 3D sketch curve as a segment in its loop's plane; scx has none for the app's segments
+crates/kernel/src/flat_region.rs:plane_of c33 main's cad-geom space_section.rs, rewritten: the plane of a closed 3D sketch loop, by its enclosed area; scx_curve::plane_of is near
+crates/kernel/src/lib.rs:form_maths::component_along c33 main's solidcore-forms form_curves.rs, same text: a vector's part along a direction; call scx_forms::curves::component_along instead
+crates/kernel/src/loft_shape.rs:rail_off_section c33 main's kernel-solidcore loft_rails.rs, rewritten: how far a guide rail passes a loft section it misses, for the message; scx's refusal gives no distance
+crates/kernel/src/meshbody.rs:Body::mesh_facet_distance c33 main's kernel-solidcore meshbody.rs, same maths, the helper written in: distance of a point to one facet group of a mesh body; scx_algo triangle::distance is near
+crates/kernel/src/meshbody.rs:facet_triangles c33 main's cad-geom mesh_facet.rs, same but for its name: the triangles of one facet group of a mesh; a filter of the app's mesh record
+crates/kernel/src/point_path.rs:across c33 main's solidcore-sweep sweep/past_face.rs, rewritten on scx's derivative: how much of a curve's speed runs across a direction; the derivative is scx's
+crates/kernel/src/point_path.rs:fitted_folds c33 main's solidcore-sweep sweep/past_face.rs, rewritten: where a curve fitted to a projection turns back; scx should return the turns
+crates/kernel/src/point_path.rs:folds_within c33 main's kernel-solidcore point_path.rs, rewritten: the zeros of a curve's speed across a direction; the zeros are scx's property_zeros
+crates/kernel/src/point_path.rs:pieces_on_face c33 the port's own (fc97a78382): split off its `project_onto_face` so a miss is no error: projects sketch curves onto a face; calls scx_paths::project_onto_face
+crates/kernel/src/point_path.rs:project_past_face c33 main's kernel-solidcore smlib_sweeps.rs, rewritten: continues a projected curve past the edge of a flat face; scx has none, PF9937
+crates/kernel/src/point_path.rs:whole_on_face c33 the port's own (52125b43b5), until scx continues a projection past an edge: takes a curved face's projection as whole where it passes no edge; debt PF9937
+crates/kernel/src/repair.rs:in_one_plane c33 main's solidcore-ops record_check.rs, rewritten: whether faces are all flat and in one plane; scx has no call for a body's faces
+crates/kernel/src/route/curves.rs:curve_at c33 main's kernel-solidcore backend/curves.rs, rewritten on scx's derivatives: point, speed, tangent and curvature vector of a curve at a parameter; the derivatives are scx's jet
+crates/kernel/src/scx/queries.rs:keep_folds c33 the port's own (52125b43b5): without the mark a Boolean takes the moved sweep as sound: moves a self-folding sweep's marked bends with its body; scx has no call for it
+crates/kernel/src/services.rs:constraint::arc_length c33 main's cad-geom constraint.rs, same text: length of a sketch arc through three points, with derivatives; scx_sketch::wire::num has only circumradius
+crates/kernel/src/splitface.rs:Span::passed_by c33 main's kernel-solidcore splitface.rs, same maths, the helper written in: whether a point is above or below a split curve's sheet; scx curve_sweep has none
+crates/kernel/src/splitface.rs:carries_on c33 main's kernel-solidcore splitface.rs, same maths, the helper written in: whether two spline pieces run on as one smooth curve; scx has none
+crates/kernel/src/splitface.rs:span_on_faces c33 main's kernel-solidcore splitface.rs, same rule, the helper written in: how high a closed split curve's sheet may reach before meeting the faces again; scx curve_sweep has none
+crates/kernel/src/splitface.rs:spanned_patches c33 main's kernel-solidcore splitface.rs, rewritten: ends the strips of a swept split curve at given heights; scx's sweep takes no heights
+crates/kernel/src/surfaces.rs:space_loft_sides c33 the port's own (52125b43b5): keeps the side saved designs have: which way walls of a loft through 3D sketch curves face; a rule of saved designs
+crates/math/src/aabb2.rs:Aabb2::distance2_to c33 main's cad-geom aabb2.rs, same text: squared distance of a point from a box in the plane; call scx_num Extent2d::clamp_point and distance_squared
+crates/math/src/affine.rs:bounds_reach c33 main's cad-geom affine.rs, same text: a bound on how far a box reaches from a point; call scx_num Extent3d::radius_upper instead
+crates/math/src/affine.rs:cone_meridian c33 main's cad-geom affine.rs, same text: a cone's side line in a given direction, and the normal of its plane; scx has none yet, debt PF10006
+crates/math/src/affine.rs:distance_along c33 main's cad-geom affine.rs, same text: how far a point lies along a direction; call scx_num Point3::distance_along instead
+crates/math/src/affine.rs:lines_sine_cosine c33 main's cad-geom affine.rs, same text: sine and cosine between two lines; scx has none yet, debt PF10006
+crates/math/src/affine.rs:match_frames c33 main's cad-geom affine.rs, same text: the placement between two frames with some moves and turns locked; scx has none yet, debt PF10006
+crates/math/src/analytic.rs:Analytic::signed_distance c33 main's cad-geom analytic.rs, same text: signed distance of a point from a plane, cylinder, cone, ball or ring; scx has none yet, debt PF10006
+crates/math/src/analytic.rs:Analytic::unit_normal c33 main's cad-geom analytic.rs, same text: unit normal of a plane, cylinder, cone, ball or ring nearest a point; scx has none yet, debt PF10006
+crates/math/src/analytic.rs:perp_of c33 main's cad-geom analytic.rs, same text: a direction square to a given one; scx has none yet, debt PF10006
+crates/math/src/analytic.rs:radial c33 main's cad-geom analytic.rs, same text: the way out from a line to a point; call scx_num Vec3::project_to_plane instead
+crates/math/src/analytic.rs:tube_centre c33 main's cad-geom analytic.rs, same text: the point of a ring's centre circle nearest a point; scx has none yet, debt PF10006
+crates/math/src/analytic.rs:unit c33 main's cad-geom analytic.rs, same text: a vector made unit, z where it has no length; scx has none yet, debt PF10006
+crates/math/src/arc_bands.rs:ArcBand::of c33 main's cad-geom arc_bands.rs, same text: a Bezier piece held between two arcs; scx has none yet, debt PF10008
+crates/math/src/arc_bands.rs:WallCurve::held c33 main's cad-geom arc_bands.rs, same text: the stretch of a wall curve a section segment traces, held between arcs; scx has none yet, debt PF10008
+crates/math/src/arc_bands.rs:WallCurve::nearest c33 main's cad-geom arc_bands.rs, same text: the nearest point of a plane spline in a range, by sampling and Newton; scx has none yet, debt PF10008
+crates/math/src/arc_bands.rs:WallCurve::of_net c33 main's cad-geom arc_bands.rs, same text: the plane curve a swept spline wall comes from; scx has none yet, debt PF10008
+crates/math/src/arc_bands.rs:lies_within_angle c33 main's cad-geom arc_bands.rs, same text: whether a direction lies in the angle between two others; scx has none yet, debt PF10008
+crates/math/src/arc_bands.rs:sweep_through c33 main's cad-geom arc_bands.rs, same text: the sweep of the arc through three points; scx has none yet, debt PF10008
+crates/math/src/bands.rs:half_step c33 main's cad-geom bands.rs, same text: half the coarsest step of mesh facets round an axis; scx has none yet, debt PF10007
+crates/math/src/bands.rs:meridian c33 main's cad-geom bands.rs, same text: height and radius of a point about an axis; scx has none yet, debt PF10007
+crates/math/src/bands.rs:middle_off c33 main's cad-geom bands.rs, same text: how far the middles of facet sides stand off a surface; scx has none yet, debt PF10007
+crates/math/src/chain.rs:outline_a_fan_leaves c33 main's cad-geom ring.rs, same text: the outline of a mesh polygon that a fan of triangles would not fill; app-only (scx ruling 2026-12-26, #37681)
+crates/math/src/circle_points.rs:on_line c33 main's cad-geom circle_points.rs, same text: whether points lie on the line through two others; app-only (scx ruling 2026-12-26, #35017)
+crates/math/src/curve_joins.rs:CurveEnd::new c33 main's cad-geom curve_joins.rs, same text: a curve's end: place, outward direction and curvature; scx has none yet, debt PF10006
+crates/math/src/curve_joins.rs:apart c33 main's cad-geom curve_joins.rs, same text: distance between two curve ends; scx has none yet, debt PF10006
+crates/math/src/curve_joins.rs:joins c33 main's cad-geom curve_joins.rs, same text: where two curves' ends meet, with their turn and curvature jump; scx has none yet, debt PF10006
+crates/math/src/curve_joins.rs:open_ends c33 main's cad-geom curve_joins.rs, same text: the ends of a curve, none where it closes; scx has none yet, debt PF10006
+crates/math/src/cylinder.rs:circles_coincide c33 main's cad-geom cylinder.rs, same text: whether two circles are one, either way round; scx_curve same_circle is near, PF10006
+crates/math/src/facet_side.rs:facet_gap c33 main's cad-geom facet_side.rs, same text: a bound on the volume between a facet and the surface it stands for; scx has none yet, debt PF10007
+crates/math/src/facet_side.rs:facet_gap_on c33 main's cad-geom facet_side.rs, same text: the same bound for a facet whose corners were moved to a surface; scx has none yet, debt PF10007
+crates/math/src/facet_side.rs:rim_axis c33 main's cad-geom facet_side.rs, same text: an axis through a ball face's rim that tells which side the face is; scx has none yet, debt PF10007
+crates/math/src/facet_side.rs:solid_angle c33 main's cad-geom facet_side.rs, same text: the solid angle of facets seen from a point; scx has none yet, debt PF10007
+crates/math/src/facing.rs:Core::nearest c33 main's cad-geom facing.rs, same text: the nearest point of a wall's axis, centre, ring or plane; app-only (scx ruling 2026-12-26, #37393)
+crates/math/src/facing.rs:normals_agree c33 main's cad-geom facing.rs, same text: whether two unit normals agree within an angle; app-only (scx ruling 2026-12-26, #37393)
+crates/math/src/facing.rs:opposed c33 main's cad-geom facing.rs, same text: whether two directions point against each other; app-only (scx ruling 2026-12-26, #37393)
+crates/math/src/facing.rs:same_way_round c33 main's cad-geom facing.rs, same text: whether a step goes the way a gap does; app-only (scx ruling 2026-12-26, #37393)
+crates/math/src/loop_close.rs:unhooked c33 main's cad-geom loop_close.rs, same text: a curve redrawn without the hook at its start; app-only (scx ruling 2026-12-26, #36867)
+crates/math/src/plane_geom.rs:cut_station c33 main's cad-geom plane_geom.rs, same text: where a line meets a plane, along the line; app-only (scx ruling 2026-12-26, #33859)
+crates/math/src/plane_geom.rs:normals_aligned c33 main's cad-geom plane_geom.rs, same text: whether two unit normals agree within a cosine; app-only (scx ruling 2026-12-26, #33027)
+crates/math/src/plane_geom.rs:slab_depths c33 main's cad-geom plane_geom.rs, same text: how deep a flat slab's two faces lie from a plane; app-only (scx ruling 2026-12-26, #37377)
+crates/math/src/polyline.rs:point_segment_distance c33 main's cad-geom polyline.rs, same text: distance of a point from a segment in the plane; scx has none yet, debt PF10006
+crates/math/src/polyline.rs:segment_side c33 main's cad-geom polyline.rs, same text: which side of a segment a point is on; scx has none yet, debt PF10006
+crates/math/src/rigid_match.rs:Reference::checked c33 main's cad-geom rigid_match.rs, same text: a picked point, line or plane with its direction made unit; scx has none yet, debt PF10006
+crates/math/src/rigid_match.rs:Reference::reversed c33 main's cad-geom rigid_match.rs, same text: a pick with its direction turned round; scx has none yet, debt PF10006
+crates/math/src/rigid_match.rs:Reference::separation c33 main's cad-geom rigid_match.rs, same text: the part of the way between two picks that they fix; scx has none yet, debt PF10006
+crates/math/src/rigid_match.rs:Turn::add c33 main's cad-geom rigid_match.rs, same text: takes a pair of directions into the turn being built; scx has none yet, debt PF10006
+crates/math/src/rigid_match.rs:Turn::matrix c33 main's cad-geom rigid_match.rs, same text: the turn that the directions taken so far fix; scx has none yet, debt PF10006
+crates/math/src/rigid_match.rs:ask c33 main's cad-geom rigid_match.rs, same text: which slides each matched pair fixes, in pick order; scx has none yet, debt PF10006
+crates/math/src/rigid_match.rs:fit c33 main's cad-geom rigid_match.rs, same text: the placement that brings picked points, lines and planes together; scx has none yet, debt PF10006
+crates/math/src/rigid_match.rs:reject c33 main's cad-geom rigid_match.rs, same text: a vector less its part along a unit direction; call scx_num Vec3::project_to_plane instead
+crates/math/src/round_step.rs:finest_circles c33 main's cad-geom round_step.rs, same text: the finest steps of the circles that mesh facets make round an axis; scx has none yet, debt PF10007
+crates/math/src/round_step.rs:place c33 main's cad-geom round_step.rs, same text: height of a point along an axis and the way out to it; scx has none yet, debt PF10007
+crates/math/src/round_step.rs:round c33 main's cad-geom round_step.rs, same text: the angle between two ways out from an axis, and its chord; scx has none yet, debt PF10007
+crates/math/src/sheet_crossing.rs:bend_end_overruns c33 main's cad-geom sheet_crossing.rs, same maths: how far a hem runs past a neighbouring bend; app-only (scx ruling 2026-12-26, #36749)
+crates/math/src/sheet_tear.rs:bend_end_alongside c33 main's cad-geom sheet_tear.rs, same text: whether a rip runs along a bend's end; app-only (scx ruling 2026-12-26, #37042)
+crates/math/src/sheet_tear.rs:plane_along_at c33 main's cad-geom sheet_tear.rs, same text: where a plane crosses a line along the bend; app-only (scx ruling 2026-12-26, #37042)
+crates/math/src/sheet_tear.rs:rip_tangent_at c33 main's cad-geom sheet_tear.rs, same text: where a bend's tangent line crosses a rip; app-only (scx ruling 2026-12-26, #37042)
+crates/math/src/simplify.rs:closest_on_triangle c33 main's cad-geom simplify/nearest.rs, same text: the point of a triangle nearest a point, safe on thin triangles; scx has only the distance, debt PF10006
+crates/math/src/sketch.rs:line_touches_circle c33 main's cad-geom sketch.rs, same text: where a line only touches a circle; scx has none yet, debt PF10006
+crates/math/src/sketch.rs:points_over c33 main's cad-geom sketch.rs, same text: test points spread over a box; app-only (scx ruling 2026-12-26, #38815)
+crates/math/src/space_section.rs:points_on_one_line c33 main's cad-geom space_section.rs, same text: whether a curve known as points is straight; app-only (scx ruling 2026-12-26, #33026)
+crates/math/src/stepped_lines.rs:ahead c33 main's cad-geom stepped_lines.rs, same text: the point one direction on from another; app-only (scx ruling 2026-12-26, #38654)
+crates/math/src/stepped_lines.rs:cut_strips c33 main's cad-geom stepped_lines.rs, same text: strips of a plane between cuts; app-only (scx ruling 2026-12-26, #38654)
+crates/math/src/stepped_lines.rs:line_changes c33 main's cad-geom stepped_lines.rs, same text: where one wall line gives way to the next; app-only (scx ruling 2026-12-26, #38654)
+crates/math/src/stepped_lines.rs:nearest_on_line c33 main's cad-geom stepped_lines.rs, same text: the point of a line nearest a point; app-only (scx ruling 2026-12-26, #38654)
+crates/math/src/stepped_lines.rs:offset_from_line c33 main's cad-geom stepped_lines.rs, same text: how far, and which way, a point stands off a line; call scx_num Vec3::project_to_plane instead
+crates/math/src/stepped_lines.rs:same_direction c33 main's cad-geom stepped_lines.rs, same text: whether two unit directions lie on one line; app-only (scx ruling 2026-12-26, #38654)
+crates/math/src/stepped_lines.rs:span_on_line c33 main's cad-geom stepped_lines.rs, same text: the stretch points cover along a line; app-only (scx ruling 2026-12-26, #38654)
+crates/math/src/stepped_lines.rs:spans_overlap c33 main's cad-geom stepped_lines.rs, same text: whether two stretches overlap by more than a tolerance; app-only (scx ruling 2026-12-26, #38654)
+crates/math/src/tangent_draft.rs:contacts c33 main's cad-geom tangent_draft.rs, same text: the two places a drafted wall can touch a round; scx has none yet, debt PF10008
+crates/math/src/tangent_draft.rs:cross_section c33 main's cad-geom tangent_draft.rs, same text: the section plane across a cylinder for a tangent draft; scx has none yet, debt PF10008
+crates/math/src/tangent_draft.rs:direction c33 main's cad-geom tangent_draft.rs, same text: the pull direction, checked against the neutral plane; scx has none yet, debt PF10008
+crates/math/src/tangent_draft.rs:flank c33 main's cad-geom tangent_draft.rs, same text: the outline with the way down from a contact replaced by a draft wall; scx has none yet, debt PF10008
+crates/math/src/tangent_draft.rs:line_crossings c33 main's cad-geom plate_layout.rs, same text: where a line or arc crosses a line, as parameters; scx_planar carrier_crossings is near
+crates/math/src/tangent_draft.rs:meridian c33 main's cad-geom tangent_draft.rs, same text: the section of a ball or ring for a tangent draft; scx has none yet, debt PF10008
+crates/math/src/tangent_draft.rs:seg_length c33 main's cad-geom plate_layout.rs, same text: length of a line or arc; scx_planar Segment::length is near
+crates/math/src/text_corner.rs:text_box_diagonal2 c33 main's cad-geom profile.rs, same maths: squared diagonal of the box round a letter's points, turned in space; scx has none yet, debt PF10008
+crates/math/src/text_corner.rs:text_cleanup_corners c33 main's cad-geom profile.rs, same text: cuts a letter's too tight curve to a corner within a proved distance; scx has none yet, debt PF7808
+crates/math/src/vec.rs:parallel_inside c33 main's cad-geom vec_geom.rs, same text: how far a bend line lies inside a panel's edge; app-only (scx ruling 2026-12-26, #33302)
