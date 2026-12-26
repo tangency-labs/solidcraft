@@ -976,7 +976,8 @@ fn pick(h: &mut Harness, sel: Sel) {
     let mut d = h.app.dialog.take().unwrap();
     d.pick(&h.app.session, sel);
     h.app.dialog = Some(d);
-    h.frames(2);
+    // The form rolls to its buttons.
+    h.frames(30);
 }
 
 /// Pick the face of `body` that `at` is on.
