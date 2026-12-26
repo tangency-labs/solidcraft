@@ -1462,7 +1462,7 @@ pub(super) mod tests {
         let middle = |x: f64| {
             let off = x - BULGE;
             let part = if off.abs() < 3.0 {
-                crate::math::det::cos(std::f64::consts::PI * off / 6.0)
+                det::cos(std::f64::consts::PI * off / 6.0)
             } else {
                 0.0
             };
