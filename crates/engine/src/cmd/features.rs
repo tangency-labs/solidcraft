@@ -375,7 +375,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&MIRROR_CONTRACT)
         .output(output_schema_for::<MirrorResult>)
         .params(concat!(
-            "features: [names] | bodies: [names] (combine?: join with the original; placements?: [[occurrence ids]] one per body to pick exact placements); ",
+            "features: [names] | bodies: [names] (combine?: join with the original; placements?: [[occurrence ids]] one per body to pick exact placements) | ",
+            "faces: [[x,y,z] | face names] (body?: the faces of a pocket, hole or boss, which is mirrored and cut from or joined to their body); ",
             "plane: XY|XZ|YZ|construction plane name or id|{face, body?, index?, path?, fixed?}|{origin, normal}|{origin, x_dir, y_dir} (follows a picked face, a construction plane or length expressions in an explicit origin) | ",
             "components: [component or occurrence names] places whole components again as their mirror image (as?: instance|opposite_hand; symmetry?: auto|X|Y|Z; follow?: bool; see component.mirror)",
             feature_common_doc!(),
@@ -6562,7 +6563,7 @@ fn picks_faces(p: &Value) -> bool {
     p.get("faces").is_some_and(|v| !v.is_null())
 }
 
-/// The body the picked `faces` of a pattern are on, saved with them: `body` when given, else the
+/// The body the picked `faces` of a pattern or mirror are on, saved with them: `body` when given, else the
 /// one body every pick lies on (`None` for a pick on several touching bodies or on none:
 /// evaluation then takes the nearest). A pick by face name is on the body that name finds, as
 /// [`super::face::face_ref`] finds its point; picks seen at one point in the frames of different
@@ -6586,7 +6587,8 @@ fn pattern_faces_body(s: &Session, p: &Value, faces: &[Vec3], cmd: &str) -> Resu
         let Some(name) = owner else { continue };
         match &found {
             Some(first) if *first != name => {
-                let why = format!("the picked faces are on {first} and {name}: pick faces of one body, or make one pattern per body");
+                let made = if cmd == "solid.mirror" { "mirror" } else { "pattern" };
+                let why = format!("the picked faces are on {first} and {name}: pick faces of one body, or make one {made} per body");
                 return Err(bad(cmd, why));
             }
             _ => found = Some(name),
@@ -7320,7 +7322,7 @@ fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.mirror";
     let given = |key: &&str| p.get(*key).is_some_and(|v| !v.is_null());
     if !string_list(cmd, p, "components")?.is_empty() {
-        let other = ["features", "bodies", "placements", "combine", "touching", "name", "body_name", "body_names", "participants"];
+        let other = ["features", "bodies", "faces", "body", "placements", "combine", "touching", "name", "body_name", "body_names", "participants"];
         if let Some(key) = other.into_iter().find(given) {
             return Err(bad(cmd, format!("`{key}` does not go with `components`")));
         }
@@ -7329,6 +7331,9 @@ fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(key) = ["as", "symmetry", "follow"].into_iter().find(given) {
         return Err(bad(cmd, format!("`{key}` needs `components`")));
+    }
+    if picks_faces(p) {
+        return mirror_faces(s, p, cmd);
     }
     let bodies = string_list(cmd, p, "bodies")?;
     let explicit_placements = body_placements(p, cmd)?;
@@ -7348,7 +7353,15 @@ fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
         super::sketch::face::capture_positions(s, &plane)?;
     }
     let sources = features.clone();
-    let kind = FeatureKind::Mirror { features, plane, bodies: bodies.iter().cloned().map(BodyName).collect(), combine, placements };
+    let kind = FeatureKind::Mirror {
+        features,
+        plane,
+        faces: Vec::new(),
+        faces_body: None,
+        bodies: bodies.iter().cloned().map(BodyName).collect(),
+        combine,
+        placements,
+    };
     let mut reply = add_copy_of_features(s, p, kind, &sources, cmd, picked_face.is_some())?;
     if !combine {
         super::print_face::copies_keep_print_faces(s, &reply, &bodies);
@@ -7360,6 +7373,42 @@ fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
         append_reply_warning(&mut reply, &note);
     }
     Ok(reply)
+}
+
+/// A Mirror of the picked `faces`: what they close in is reflected and cut from, or joined to,
+/// their body.
+fn mirror_faces(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
+    if !string_list(cmd, p, "features")?.is_empty() || !string_list(cmd, p, "bodies")?.is_empty() {
+        return Err(bad(cmd, "give `faces`, or `features` or `bodies`, not both: make one mirror for each"));
+    }
+    for key in ["combine", "placements", "body_name", "body_names"] {
+        if p.get(key).is_some_and(|v| !v.is_null() && v.as_bool() != Some(false)) {
+            return Err(bad(cmd, format!("`{key}` is for copied bodies: a mirror of faces changes one body and makes none")));
+        }
+    }
+    let picked_plane = p.get("plane").is_some_and(|plane| plane.get("face").is_some());
+    let plane = mirror_plane(s, p, cmd)?;
+    // The picks are in the frame of the body they are on, the plane in the active component's
+    // (`frames`): nothing moves either again.
+    let points = face_points(s, p, cmd)?;
+    let body = pattern_faces_body(s, p, &points, cmd)?;
+    let picked = faces_body(s, p, &points);
+    if picked_plane {
+        super::sketch::face::capture_positions(s, &plane)?;
+    }
+    let kind = FeatureKind::Mirror {
+        features: Vec::new(),
+        plane,
+        faces: points.into_iter().map(solidcraft_doc::FacePick).collect(),
+        faces_body: body.map(BodyName),
+        bodies: Vec::new(),
+        combine: false,
+        placements: Vec::new(),
+    };
+    match add_copy_of_features(s, p, kind, &[], cmd, picked_plane) {
+        Ok(out) => Ok(picked.warn(out)),
+        Err(e) => Err(picked.explain(s, e)),
+    }
 }
 
 /// Copies are made of what the bodies they were made from are: each takes its source's body and

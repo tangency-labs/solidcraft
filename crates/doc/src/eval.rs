@@ -10284,7 +10284,9 @@ fn reads_none_of(f: &Feature, st: &ModelState, moved: &[(u64, Vec<ModelBody>)], 
         FeatureKind::Sketch { plane, sketch } if sketch.links.is_empty() && sketch.wires.is_empty() && placement_reuse::local_plane(plane, 0) => {
             Vec::new()
         }
-        FeatureKind::Mirror { features, bodies, plane, .. } if features.is_empty() && placement_reuse::local_plane(plane, 0) => {
+        FeatureKind::Mirror { features, faces, bodies, plane, .. }
+            if features.is_empty() && faces.is_empty() && placement_reuse::local_plane(plane, 0) =>
+        {
             bodies.iter().map(|b| b.0.clone()).collect()
         }
         FeatureKind::Extrude { extent, .. } if extent.to.is_some() || extent.from.is_some() || extent.to2.is_some() || extent.to_next => {
@@ -11243,11 +11245,12 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 reads.body(doc, st, body);
             }
         }
-        // A pattern of picked faces moves its copies into the frame of the body the faces are on
-        // (`eval_pattern_faces::evaluate`): moving that body's component, or the pattern's own,
+        // A pattern or mirror of picked faces moves its copies into the frame of the body the faces are on
+        // (`eval_pattern_faces::evaluate`): moving that body's component, or the feature's own,
         // relative to the other builds it again. With no body named it takes the one nearest the
         // faces, so every body's placement is read.
-        FeatureKind::Pattern { faces, faces_body, .. } if !faces.is_empty() => match (st, faces_body) {
+        FeatureKind::Pattern { faces, faces_body, .. } | FeatureKind::Mirror { faces, faces_body, .. } if !faces.is_empty() => match (st, faces_body)
+        {
             (_, Some(name)) => reads.placed_body(st, name),
             (Some(st), None) => reads.bodies.extend(st.bodies.iter().map(|b| b.name.clone())),
             (None, None) => reads.all = true,
@@ -16376,7 +16379,7 @@ fn takes_material(doc: &Document, f: &Feature, depth: usize) -> bool {
         | FeatureKind::Thicken { operation, .. }
         | FeatureKind::SurfaceNetwork { operation, .. }
         | FeatureKind::Combine { operation, .. } => matches!(operation, Operation::Cut | Operation::Intersect),
-        FeatureKind::Pattern { faces, .. } if !faces.is_empty() => true,
+        FeatureKind::Pattern { faces, .. } | FeatureKind::Mirror { faces, .. } if !faces.is_empty() => true,
         FeatureKind::Pattern { features, bodies, .. } | FeatureKind::Mirror { features, bodies, .. } if bodies.is_empty() => {
             depth < MAX_NESTING && features.iter().filter_map(|id| doc.feature(id.0)).any(|g| !g.suppressed && takes_material(doc, g, depth + 1))
         }
@@ -31816,11 +31819,13 @@ fn copy_plan<'a>(
                 continue;
             }
             let src = source_feature(doc, *id)?;
-            if matches!(&src.kind, FeatureKind::Pattern { faces, .. } if !faces.is_empty()) {
-                return Err(DocError::Invalid(format!(
-                    "{} is a pattern of faces, which cannot be copied again yet: pattern the same faces with the second layout",
-                    src.name
-                )));
+            let of_faces = match &src.kind {
+                FeatureKind::Pattern { faces, .. } if !faces.is_empty() => Some(("pattern", "pattern the same faces with the second layout")),
+                FeatureKind::Mirror { faces, .. } if !faces.is_empty() => Some(("mirror", "pick the faces it made and copy those")),
+                _ => None,
+            };
+            if let Some((made, instead)) = of_faces {
+                return Err(DocError::Invalid(format!("{} is a {made} of faces, which cannot be copied again yet: {instead}", src.name)));
             }
             // The Moves made on its bodies after `src` and before the pattern or mirror that
             // copies it (`within`): a copy is first carried the way they carried `src`'s result.
@@ -40400,8 +40405,11 @@ fn eval_feature_kind(
             pattern_bodies(doc, f, st, &slots, &excluded, bodies, placements, warning)?;
             if *join { join_pattern_copies(doc, st, f, features, bodies, before) } else { Ok(()) }
         }
-        FeatureKind::Mirror { features, plane, bodies, combine, placements } => {
+        FeatureKind::Mirror { features, plane, faces, faces_body, bodies, combine, placements } => {
             let m = mirror_copy(doc, vals, st, f, plane)?;
+            if !faces.is_empty() {
+                return pattern_faces::evaluate(doc, f, st, faces, faces_body, &[m], warning);
+            }
             if bodies.is_empty() {
                 replay(doc, vals, f, st, features, &[m], None, history, warning, sources)?;
                 warn_unlisted_pattern_sources(doc, f, features, warning);
@@ -46028,7 +46036,15 @@ mod migrated_placement_digest_tests {
         let plane = PlaneRef::Origin { name: "XY".into() };
         let producer = doc
             .add_feature(
-                FeatureKind::Mirror { features: Vec::new(), plane: plane.clone(), bodies: Vec::new(), combine: false, placements: Vec::new() },
+                FeatureKind::Mirror {
+                    features: Vec::new(),
+                    plane: plane.clone(),
+                    bodies: Vec::new(),
+                    combine: false,
+                    placements: Vec::new(),
+                    faces: Vec::new(),
+                    faces_body: None,
+                },
                 Some("CopySource"),
             )
             .unwrap();
@@ -46041,6 +46057,8 @@ mod migrated_placement_digest_tests {
                     bodies: vec![copy_name.clone()],
                     combine: false,
                     placements: vec![Vec::new()],
+                    faces: Vec::new(),
+                    faces_body: None,
                 },
                 Some("MirrorConsumer"),
             )
@@ -46598,6 +46616,8 @@ mod cache_retention_tests {
                 bodies: vec!["Block".into()],
                 combine: false,
                 placements: vec![vec![occurrence]],
+                faces: Vec::new(),
+                faces_body: None,
             },
             None,
         )

@@ -1434,6 +1434,8 @@ solid.living_hinge .slot_length LengthExpr
 solid.living_hinge .slot_width LengthExpr
 solid.loft .sections[].face Point3
 solid.loft .sections[].profiles<Profiles>[].point Point2
+solid.mirror .faces<FaceRefs>[]<FaceRef> Point3
+solid.mirror .faces<FaceRefs>[]<FaceRef>.point Point3
 solid.mirror .plane<PlaneOrFace>.face Point3
 solid.mirror .plane<PlaneOrFace><Plane>.origin PointExpr3
 solid.mirror .plane<PlaneOrFace><Plane>.origin<PointExpr3>.x LengthExpr

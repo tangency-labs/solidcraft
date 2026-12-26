@@ -104,7 +104,8 @@ pub(super) fn copies_only_shown(doc: &Document, f: &Feature) -> bool {
     for g in &doc.features {
         components.entry(g.id).or_insert(g.component);
     }
-    let copies = |g: &Feature| matches!(&g.kind, FeatureKind::Mirror { features, combine: false, .. } if features.is_empty());
+    let copies =
+        |g: &Feature| matches!(&g.kind, FeatureKind::Mirror { features, faces, combine: false, .. } if features.is_empty() && faces.is_empty());
     later.all(|g| copies(g) || local_geometry(g, &components))
 }
 
@@ -914,8 +915,9 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                 local_replayed_features(doc, components, f, before, after, features)
             }
         }
-        FeatureKind::Mirror { features, plane, bodies, combine: _, placements } => {
-            if !no_attachments(f) || !placements.is_empty() || !local_plane(plane, 0) {
+        FeatureKind::Mirror { features, plane, faces, faces_body: _, bodies, combine: _, placements } => {
+            // Nor is a mirror of picked faces.
+            if !faces.is_empty() || !no_attachments(f) || !placements.is_empty() || !local_plane(plane, 0) {
                 return false;
             }
             if !bodies.is_empty() {

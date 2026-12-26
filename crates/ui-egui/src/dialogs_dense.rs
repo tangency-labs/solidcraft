@@ -2278,7 +2278,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             extra_options(host, "shell_options", &mut d.extra, &[("Tangent Chain", "tangent_chain")]);
         }
         Kind::Mirror => {
-            // Feature replay retains the source operation; Join is for body copies.
+            // Feature replay retains the source operation, and picked faces are cut or joined as they
+            // are on their body; Join is for body copies.
             if d.inputs.first().is_some_and(|i| i.accept == selection::OCCURRENCES) {
                 let current = usize::from(d.extra.get("as").and_then(Value::as_str) == Some("opposite_hand"));
                 let mut selected = current;
@@ -2304,7 +2305,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 if follow != before {
                     d.extra.insert("follow".into(), json!(follow));
                 }
-            } else if !d.inputs.first().is_some_and(|i| i.accept == selection::FEATURES) {
+            } else if !d.pattern_uses_faces() && !d.inputs.first().is_some_and(|i| i.accept == selection::FEATURES) {
                 let mut selected = usize::from(d.extra.get("combine").and_then(Value::as_bool).unwrap_or(false));
                 let mut picked = false;
                 render(host, [Field::segments_picked("mirror_operation", "Operation", &mut selected, &["New Body", "Join"], &mut picked)]);

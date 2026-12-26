@@ -273,8 +273,9 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // edges go there, and what it runs up to is read from there (`K::UpTo`).
         "surface.extend" => &[("edges", Picks), ("body", Body), ("up_to", UpTo)],
         // A mirror keeps the placement its bodies were picked at (`cmd::features::placed_bodies`);
-        // its plane is in the active component, where the copies go.
-        "solid.mirror" => &[("plane", HerePlane)],
+        // its plane is in the active component, where the copies go. The plane is first: a face pick
+        // before it would turn the plane's directions into the frame of the body picked.
+        "solid.mirror" => &[("plane", HerePlane), ("faces", Picks), ("body", Body)],
         // Split Body's other surface bodies keep the names of further placements, as a combine's
         // tools do (#20040).
         "solid.split_body" => &[
@@ -2276,8 +2277,13 @@ fn map_local_with_input(
     }
     // Exact face capture retains the original world pick and occurrence identity; an explicit
     // plane with `frame: "component"` is already in the component's own coordinates (#6000).
+    // The faces a mirror copies still go into their body's frame.
     if id == "solid.mirror" && params.get("plane").and_then(|plane| plane.get("face")).is_some() {
-        return None;
+        let mut others = params.clone();
+        let plane = others.as_object_mut()?.remove("plane")?;
+        let mut out = map_local_with_input(s, world, id, &others, input, saved_copies)?;
+        out["plane"] = plane;
+        return Some(out);
     }
     if matches!(id, "sketch.create" | "sketch.redefine" | "mesh.section_stack")
         && (params.get("plane").and_then(|plane| plane.get("face")).is_some() || params.get("frame").and_then(Value::as_str) == Some("component"))

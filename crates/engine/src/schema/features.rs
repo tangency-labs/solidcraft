@@ -1393,10 +1393,11 @@ pub struct PlaneAtAngleParams {
 }
 
 /// Copy features or bodies across a plane: the features replayed mirrored, or the bodies copied
-/// mirrored, each copy a body of its own unless `combine` joins it to its original. Or place
+/// mirrored, each copy a body of its own unless `combine` joins it to its original. Or mirror a
+/// pocket, hole or boss by its picked `faces`, cut from or joined to their body. Or place
 /// whole components again as their mirror image (`components`, as `component.mirror` does). Give
-/// `features`, `bodies` or `components`: a call with none is the handler's to refuse, with its
-/// message.
+/// `features`, `bodies`, `faces` or `components`: a call with none is the handler's to refuse, with
+/// its message.
 /// Whether each name exists is the handler's to check.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -1413,6 +1414,15 @@ pub struct MirrorParams {
     /// Omit to resolve placements from `bodies` names.
     #[serde(default)]
     pub placements: Option<Vec<Vec<u64>>>,
+    /// The faces of a pocket, hole or boss of one body, by a point on each or their names: what
+    /// they close in is mirrored, and the copy cut from or joined to that body. Where the picked
+    /// faces alone do not close, the rest of the pocket or boss is taken too and the reply warns.
+    /// Not with `features`, `bodies`, `components` or `combine`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub faces: Option<FaceRefs>,
+    /// The body `faces` are on. Default: the one body the points lie on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
     /// Whole components to mirror: occurrence or component names or ids, each as text (an id as
     /// `"17"`). Not with `features`, `bodies` or what only those take. The plane is then read in the active component's frame.
     #[serde(default)]
@@ -3000,7 +3010,7 @@ pub struct ThreadFeatureResult {
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(untagged)]
 pub enum MirrorResult {
-    /// With `features` or `bodies`: the Mirror feature.
+    /// With `features`, `bodies` or `faces`: the Mirror feature.
     Feature(Box<FeatureResult>),
     /// With `components`: the mirrored occurrences.
     Components(MirrorComponentsResult),

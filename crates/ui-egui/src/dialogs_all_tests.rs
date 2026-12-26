@@ -1497,6 +1497,46 @@ fn a_rectangular_pattern_takes_picked_faces_and_edits_them() {
     assert_eq!(d.inputs[0].label, "Objects", "a path pattern copies no faces");
 }
 
+/// #38664: Object Type Faces in Mirror sends the picked faces and their body, with no Operation,
+/// and Edit Feature shows the picks and the plane again.
+#[test]
+fn a_mirror_takes_picked_faces_and_edits_them() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 120, "width": 120, "height": 10, "center": [0, 0, 5], "body_name": "Plate"})).unwrap();
+    h.app.run("solid.cylinder", json!({"base": [40, 0, 6], "radius": 3, "height": 4, "operation": "cut"})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.app.start("solid.mirror");
+    h.frames(4);
+    mirror_object_type(&mut h, "Faces");
+    let wall = crate::dialogs::face_sel(&h.app.session, Vec3::new(43.0, 0.0, 8.0)).unwrap();
+    let d = h.app.dialog.as_mut().unwrap();
+    assert_eq!(d.inputs[0].label, "Faces");
+    d.inputs[0].items = vec![wall];
+    d.inputs[1].items = vec![Sel::Plane { name: "YZ".into(), feature: None }];
+    // Join, as the last mirror of bodies may have left it, is not for faces.
+    d.extra.insert("combine".into(), json!(true));
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].0, "solid.mirror");
+    assert_eq!(commands[0].1["body"], json!("Plate"), "{commands:?}");
+    assert_eq!(commands[0].1["faces"].as_array().map(Vec::len), Some(1), "{commands:?}");
+    assert!(commands[0].1.get("bodies").is_none() && commands[0].1.get("combine").is_none(), "{commands:?}");
+    for (command, params) in commands {
+        h.app.run(&command, params).unwrap();
+    }
+    let id = h.app.session.doc.features.last().unwrap().id;
+    h.app.dialog = None;
+    h.app.edit_feature(id);
+    h.frames(4);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(d.pattern_uses_faces());
+    assert_eq!(d.inputs[0].items.len(), 1, "{:?}", d.inputs[0].items);
+    let commands = apply_commands(&h.app, d).unwrap();
+    assert_eq!(commands.last().and_then(|(_, p)| p["params"]["faces"].as_array()).map(Vec::len), Some(1), "{commands:?}");
+    for (command, params) in commands {
+        h.app.run(&command, params).unwrap();
+    }
+}
+
 /// #13170: with the History in the Browser, a click on one of its feature rows goes to the open
 /// Pattern or Mirror dialog like a click in the bottom or left History.
 #[test]

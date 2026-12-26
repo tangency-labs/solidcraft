@@ -2960,8 +2960,8 @@ impl Dialog {
         self.inputs.iter().position(|input| input.label == label)
     }
 
-    /// A pattern copying picked faces: what they close in (a pocket, hole or boss). It has no
-    /// To Object, skipped copies or Join.
+    /// A pattern or Mirror copying picked faces: what they close in (a pocket, hole or boss). It has
+    /// no To Object, skipped copies or Join.
     pub(crate) fn pattern_uses_faces(&self) -> bool {
         is_pattern(&self.kind) && self.inputs.first().is_some_and(|i| i.accept == FACES)
     }
@@ -5695,7 +5695,7 @@ fn is_pattern(k: &Kind) -> bool {
 }
 
 /// The Object Type row of a pattern: bodies (picked in the view), features (picked in the
-/// timeline, e.g. a hole), or, for a pattern (not a mirror), components (placed again).
+/// timeline, e.g. a hole), components (placed again), or, but along a path, faces.
 fn object_type_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, s: &Session) {
     let mirror = matches!(d.kind, Kind::Mirror);
     // A body or feature pattern can be redefined into one of components (#22942). A mirror of
@@ -5708,8 +5708,8 @@ fn object_type_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, s: &Sess
         FACES => 3,
         _ => 0,
     };
-    // Faces are copied by Rectangular and Circular Pattern only.
-    let faces = matches!(d.kind, Kind::PatternRect { .. } | Kind::PatternCirc { .. });
+    // A pattern along a path copies no faces.
+    let faces = !matches!(d.kind, Kind::PathPattern { .. });
     let offered: Vec<(usize, &str)> = [(0, "Bodies", true), (1, "Features", true), (2, "Components", components), (3, "Faces", faces)]
         .into_iter()
         .filter_map(|(ty, label, offered)| offered.then_some((ty, label)))
@@ -5726,7 +5726,8 @@ fn object_type_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, s: &Sess
         d.set_pattern_object_type(s, ty);
     }
     if ty == 3 {
-        host.show([crate::tool_form::Field::hint("pattern_faces_note", tr!("ui.pattern_faces_tip"))]);
+        let tip = if mirror { tr!("ui.mirror_faces_tip") } else { tr!("ui.pattern_faces_tip") };
+        host.show([crate::tool_form::Field::hint("pattern_faces_note", tip)]);
     }
     if d.editing.is_none() && !mirror && ty == 0 {
         crate::pattern_components::offer_row(d, host, s);
@@ -13808,6 +13809,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             {
                 continue;
             }
+            // Nor do picked faces make a body to join.
+            if matches!(d.kind, Kind::Mirror) && k == "combine" && d.pattern_uses_faces() {
+                continue;
+            }
             // A body pattern redefined into one of components leaves its body copies' options behind.
             // Nor do picked faces make body copies.
             if matches!(k.as_str(), "join" | "body_name_template" | "body_name_start")
@@ -16752,7 +16757,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::Mirror { features, plane, bodies, placements, combine } => {
+        FeatureKind::Mirror { features, plane, faces, faces_body, bodies, placements, combine } => {
             let mut d = start("solid.mirror")?;
             let ids: Vec<u64> = features.iter().map(|f| f.0).collect();
             // Replay references stay features, including features that created a body.
@@ -16775,6 +16780,11 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     inp.accept = selection::FEATURES;
                     inp.label = objects_label(inp.accept);
                     inp.items = ids.iter().map(|id| Sel::Feature { id: *id }).collect();
+                } else if !faces.is_empty() {
+                    inp.accept = FACES;
+                    inp.label = objects_label(inp.accept);
+                    // In the frame of the body they were picked on, which places them.
+                    inp.items = body_face_sels(s, faces_body.as_ref().map(|b| b.0.as_str()), faces);
                 } else {
                     inp.items = st.bodies.iter().filter(|b| ids.contains(&b.feature)).map(|b| Sel::Body { name: b.name.clone() }).collect();
                 }

@@ -208,6 +208,9 @@ pub struct FaceSetTool {
     pub joins: bool,
     /// The faces taken beyond the pick to close the gap ([`delete_faces_grown`]).
     pub added: Vec<usize>,
+    /// The body with the faces deleted and healed. `tool` is the body less this for a boss, and this
+    /// less the body for a pocket or hole, so its history is over those two in that order.
+    pub healed: Body,
 }
 
 /// Why a set of faces stands for no solid ([`face_set_tool`]).

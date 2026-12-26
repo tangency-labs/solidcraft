@@ -15773,6 +15773,180 @@ fn a_pattern_cannot_copy_a_pattern_of_faces() {
     }
 }
 
+/// #38664: the block and boss of the report, 80 x 40 x 10 and a round boss of radius 5, 6 high:
+/// the mirror gives the boss on both sides, 32000 + 2 x 150π mm³.
+#[test]
+fn a_mirror_of_a_boss_faces_joins_its_image() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 10, "corner": [-40, -20, 0]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 6, "base": [20, 0, 10], "operation": "join"}));
+    let r = run(&mut s, "solid.mirror", json!({"faces": [[25, 0, 13], [20, 0, 16]], "plane": "YZ"}));
+    assert!(r["warning"].is_null(), "{r}");
+    assert_eq!(r["created_bodies"], json!([]), "{r}");
+    assert_solid(&mut s, None, 32000.0 + 2.0 * 150.0 * PI);
+}
+
+#[test]
+fn a_mirror_of_a_pockets_faces_cuts_its_image() {
+    let mut s = a_plate_with_a_pocket();
+    let r = run(&mut s, "solid.mirror", json!({"faces": pocket_faces(), "plane": "YZ"}));
+    assert!(r["warning"].is_null(), "{r}");
+    assert_solid(&mut s, Some(16), 144000.0 - 2.0 * 800.0);
+    // It follows the pocket, and a saved design opens the same.
+    run(&mut s, "timeline.edit", json!({"feature": "Pocket", "set": {"extent.distance": 6}}));
+    assert_solid(&mut s, Some(16), 144000.0 - 2.0 * 1200.0);
+    let saved = s.doc.to_json();
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    assert_eq!(reopened.doc.to_json(), saved);
+    assert_solid(&mut reopened, Some(16), 144000.0 - 2.0 * 1200.0);
+}
+
+/// A plane through the shape: the pocket from x = 30 to 50 and its image across x = 32, from 14
+/// to 34, are one pocket 36 long (36 x 10 x 4 = 1440); the boss from 35 to 45 and its image across
+/// x = 37, from 29 to 39, one boss 16 long (16 x 10 x 5 = 800).
+#[test]
+fn a_mirror_of_faces_across_a_plane_through_them_makes_one_longer_shape() {
+    let across = |x: i32| json!({"origin": [x, 0, 0], "normal": [1, 0, 0]});
+    let mut s = a_plate_with_a_pocket();
+    run(&mut s, "solid.mirror", json!({"faces": pocket_faces(), "plane": across(32)}));
+    assert_solid(&mut s, None, 144000.0 - 1440.0);
+    let mut s = a_plate_with_a_boss();
+    run(&mut s, "solid.mirror", json!({"faces": boss_faces(), "plane": across(37)}));
+    assert_solid(&mut s, None, 144000.0 + 800.0);
+}
+
+/// Across the shape's own middle, x = 40, the image is the shape itself: nothing changes, and the
+/// reply says so, for a pocket and for a boss.
+#[test]
+fn a_mirror_of_faces_that_are_their_own_image_warns() {
+    let plane = json!({"origin": [40, 0, 0], "normal": [1, 0, 0]});
+    for (mut s, faces, says, volume) in [
+        (a_plate_with_a_pocket(), pocket_faces(), "takes nothing more from Plate", 144000.0 - 800.0),
+        (a_plate_with_a_boss(), boss_faces(), "adds nothing to Plate", 144000.0 + 500.0),
+    ] {
+        let r = run(&mut s, "solid.mirror", json!({"faces": faces, "plane": plane}));
+        assert!(r["warning"].as_str().unwrap_or_default().contains(says), "{r}");
+        assert_solid(&mut s, Some(11), volume);
+    }
+}
+
+/// An L-shaped boss, 10 x 10 with a 5 x 5 foot at its low-y corner, 5 high (625 mm³), keeps its
+/// foot at low y in its image, as a half turn about Z would not: the first moment of the plate and
+/// the two bosses is 0 along x, and 2 x 125 x -2.5 = -625 mm⁴ along y.
+#[test]
+fn a_mirror_of_faces_gives_the_image_not_a_turned_copy() {
+    let mut s = a_plate_with_a_boss();
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [45, -5, 10], "operation": "join"}));
+    let faces = json!([
+        [40, 0, 15],
+        [47.5, -2.5, 15],
+        [35, 0, 12.5],
+        [40, 5, 12.5],
+        [40, -5, 12.5],
+        [47.5, -5, 12.5],
+        [50, -2.5, 12.5],
+        [47.5, 0, 12.5],
+        [45, 2.5, 12.5]
+    ]);
+    run(&mut s, "solid.mirror", json!({"faces": faces, "plane": "YZ"}));
+    let expected = 144000.0 + 2.0 * 625.0;
+    assert_solid(&mut s, None, expected);
+    let m = run(&mut s, "inspect.measure", json!({}));
+    let moment = |k: usize| m["bodies"][0]["center_of_mass"][k].as_f64().unwrap() * expected;
+    assert!(moment(0).abs() < 1e-3, "{m}");
+    assert!((moment(1) + 625.0).abs() < 1e-3, "{m}");
+}
+
+/// The copy's faces are named after the faces they mirror, as a mirrored feature's are, and keep
+/// those names when the boss changes.
+#[test]
+fn a_mirror_of_faces_names_the_new_faces_after_their_sources() {
+    let names = |s: &mut Session| -> std::collections::BTreeSet<String> {
+        let listed = run(s, "model.faces", json!({"body": "Plate"}));
+        listed["faces"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().to_string()).collect()
+    };
+    let mut s = a_plate_with_a_boss();
+    let boss = s.doc.find_feature("Boss").unwrap().id;
+    let before = names(&mut s);
+    let r = run(&mut s, "solid.mirror", json!({"faces": boss_faces(), "plane": "YZ"}));
+    let mirror = r["feature"].as_u64().unwrap();
+    let sources: Vec<&String> = before.iter().filter(|n| n.starts_with(&format!("F{boss}:"))).collect();
+    assert_eq!(sources.len(), 5, "{before:?}");
+    let mut expected = before.clone();
+    expected.extend(sources.iter().map(|n| format!("{n}@F{mirror}.1")));
+    assert_eq!(names(&mut s), expected);
+    run(&mut s, "timeline.edit", json!({"feature": "Boss", "set": {"height": "7"}}));
+    assert_solid(&mut s, Some(16), 144000.0 + 2.0 * 700.0);
+    assert_eq!(names(&mut s), expected);
+}
+
+/// Across x = 65, past the plate's end at 60, the image lies off the plate (from x = 80 or 85 on):
+/// refused, a pocket as well as a boss.
+#[test]
+fn a_mirror_of_faces_that_misses_the_body_is_refused() {
+    let plane = json!({"origin": [65, 0, 0], "normal": [1, 0, 0]});
+    for (mut s, faces) in [(a_plate_with_a_pocket(), pocket_faces()), (a_plate_with_a_boss(), boss_faces())] {
+        let before = s.doc.to_json();
+        let error = s.execute("solid.mirror", &json!({"faces": faces, "plane": plane})).unwrap_err().to_string();
+        assert!(error.contains("the mirrored copy of the picked shape does not touch Plate: choose a mirror plane"), "{error}");
+        assert_eq!(s.doc.to_json(), before);
+    }
+}
+
+#[test]
+fn a_mirror_of_faces_refuses_what_it_cannot_copy_atomically() {
+    let mut s = a_plate_with_a_pocket();
+    run(&mut s, "solid.mirror", json!({"faces": pocket_faces(), "plane": "YZ", "name": "Twin"}));
+    for (command, p, expected) in [
+        (
+            "solid.mirror",
+            json!({"faces": pocket_faces(), "plane": "XZ", "features": ["Pocket"]}),
+            "give `faces`, or `features` or `bodies`, not both",
+        ),
+        ("solid.mirror", json!({"faces": pocket_faces(), "plane": "XZ", "combine": true}), "`combine` is for copied bodies"),
+        ("solid.mirror", json!({"faces": [[0, 30, 10]], "plane": "XZ"}), "the picked faces do not close into a pocket or a boss ("),
+        ("solid.mirror", json!({"features": ["Twin"], "plane": "XZ"}), "Twin is a mirror of faces, which cannot be copied again yet"),
+        (
+            "solid.pattern.rectangular",
+            json!({"features": ["Twin"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 20}),
+            "Twin is a mirror of faces, which cannot be copied again yet",
+        ),
+    ] {
+        let before = s.doc.to_json();
+        let error = s.execute(command, &p).unwrap_err().to_string();
+        assert!(error.contains(expected), "{command} {p}: {error}");
+        assert_eq!(s.doc.to_json(), before, "{command} {p}");
+    }
+}
+
+/// The body's component moved and turned a quarter, the mirror made in the root: the plate's
+/// pocket is shown at (200, 40), 10 along x and 20 along y, and its image across the world's y = 0
+/// at (200, -40), whether the plane is given or picked as a flat face of another body. Read in the
+/// plate's own frame the plane would halve the pocket and cut nothing more.
+#[test]
+fn a_mirror_of_faces_of_a_turned_component_is_across_the_plane_as_shown() {
+    for plane in [json!({"origin": [200, 0, 0], "normal": [0, 1, 0]}), json!({"face": [405, 0, 5]})] {
+        let mut s = Session::default();
+        a_part_with_a_pocket(&mut s, "Part", "Plate", "Pocket");
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 10, "width": 10, "height": 10, "corner": [400, 0, 0], "operation": "new_body", "body_name": "Post"}),
+        );
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [200, 0, 0]}));
+        run(
+            &mut s,
+            "occurrence.move",
+            json!({"occurrence": "Part:1", "space": "world", "axis": [0, 0, 1], "angle": "90 deg", "origin": [200, 0, 0]}),
+        );
+        let faces = json!([[200, 40, 6], [200, 30, 8], [200, 50, 8], [195, 40, 8], [205, 40, 8]]);
+        let r = run(&mut s, "solid.mirror", json!({"faces": faces, "plane": plane}));
+        assert!(r["warning"].is_null(), "{plane}: {r}");
+        let plate = body_volume(&mut s, "Plate");
+        assert!(rel(plate, 144000.0 - 2.0 * 800.0) < 1e-9, "{plane}: {plate}");
+    }
+}
+
 /// Faces picked on a body of a moved component, with that component or the root active.
 #[test]
 fn a_face_pattern_copies_faces_of_a_body_in_a_moved_component() {

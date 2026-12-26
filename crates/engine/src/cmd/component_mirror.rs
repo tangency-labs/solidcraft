@@ -226,7 +226,15 @@ fn opposite_hand(
         name = format!("{part} (mirror {k})");
     }
     let id = s.doc_mut().add_component(Some(&name), parent)?;
-    let kind = FeatureKind::Mirror { features: Vec::new(), plane: PlaneRef::Custom { plane: mid }, bodies, combine: false, placements: Vec::new() };
+    let kind = FeatureKind::Mirror {
+        features: Vec::new(),
+        plane: PlaneRef::Custom { plane: mid },
+        bodies,
+        combine: false,
+        placements: Vec::new(),
+        faces: Vec::new(),
+        faces_body: None,
+    };
     let doc = s.doc_mut();
     let feature = doc.add_feature(kind, None)?;
     if let Some(f) = doc.feature_mut(feature) {

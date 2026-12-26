@@ -2038,6 +2038,13 @@ pub enum FeatureKind {
     Mirror {
         features: Vec<FeatureId>,
         plane: PlaneRef,
+        /// Mirror what these picked faces of `faces_body` close in (a pocket, hole or boss),
+        /// cutting or joining the copy into that body, instead of replaying features.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        faces: Vec<FacePick>,
+        /// The body `faces` are on; `None`: the one nearest the first pick.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        faces_body: Option<BodyName>,
         /// Mirror these bodies instead of replaying features.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         bodies: Vec<BodyName>,
