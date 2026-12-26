@@ -1,4 +1,5 @@
 use super::*;
+use serde_json::json;
 
 #[test]
 fn piece_names_parse_into_stem_and_bounding_faces() {
@@ -1134,4 +1135,39 @@ mod one_pass_lineage {
         assert_eq!(same(&meeting, &[&nothing]), None);
         assert_eq!(same(&history(1, vec![prov(vec![face(0, 3)], Change::Kept)], Vec::new()), &[&identity]), None);
     }
+}
+
+/// The names kept without meshing (a cache entry's, and what a saved design holds of its model) are
+/// the ones naming gives: a Stitch's round wall answers to its place in the result there too
+/// (#20633), the name a design saved before the Stitch kept its history may use.
+#[test]
+fn a_stitched_wall_answers_to_its_place_in_kept_names_too() {
+    let circle = json!({
+        "points": [{"id": "origin", "pos": [0.0, 0.0], "fixed": true}, {"id": "c1.center", "pos": [0.0, 0.0], "fixed": false}],
+        "curves": [{"id": "c1", "type": "circle", "c": 1, "r": 10.0, "construction": false}],
+        "constraints": [{"id": "k1", "type": "coincident", "p": 0, "q": 1}],
+        "counters": {"c": 1, "k": 1},
+    });
+    let xy = json!({"type": "origin", "name": "XY"});
+    let doc = json!({"format": "solidcraft/102", "units": "mm", "name": "tube", "next_id": 7, "params": [], "features": [
+        {"id": 1, "name": "Low", "type": "sketch", "plane": xy, "sketch": circle},
+        {"id": 2, "name": "High", "type": "sketch", "plane": {"type": "offset", "base": xy, "distance": "10"}, "sketch": circle},
+        {"id": 3, "name": "Walls", "type": "surface_extrude", "sketch": 1, "profiles": {"type": "all"}, "body_names": ["Walls"],
+         "extent": {"convention": "total_distance", "direction": "positive", "distance": "10"}},
+        {"id": 4, "name": "Floor", "type": "patch", "sketch": 1, "profiles": {"type": "all"}, "body_names": ["Floor"]},
+        {"id": 5, "name": "Roof", "type": "patch", "sketch": 2, "profiles": {"type": "all"}, "body_names": ["Roof"]},
+        {"id": 6, "name": "Sewn", "type": "stitch", "bodies": ["Walls", "Floor", "Roof"], "tolerance": "0"},
+    ]});
+    let mut model = crate::Model::new();
+    model.evaluate(&crate::Document::from_json(&doc.to_string()).unwrap());
+    let state = model.state();
+    let body = state.body("Walls").unwrap();
+    let (o, lineage) = (body.names.origin.as_ref().unwrap(), body.names.lineage().unwrap());
+    let (named, kept) = (derive(body, o, lineage).unwrap(), derive_exact_no_mesh(body, o, lineage).unwrap());
+    let wall = (0..body.body.face_count()).find(|f| body.body.planar_face(*f).is_none()).unwrap();
+    for names in [&named, &kept] {
+        assert!(names.info[wall].verified);
+        assert_eq!(names.info[wall].synonyms, [format!("F6:face:{wall}")]);
+    }
+    assert_eq!(named.faces, kept.faces);
 }

@@ -1284,6 +1284,140 @@ fn a_flat_face_of_a_surface_body_holds_a_sketch_that_follows_it() {
     }
 }
 
+/// #20633: the faces of a stitched body keep the names they had on the surfaces it was sewn from,
+/// so its flat top (z = `h`) holds a sketch. A tube of 20 x 30 walls and its two ends are sewn, as a
+/// solid and kept a surface; an extrude of a circle of radius 4 from the top is a cylinder of
+/// 16π × 6 mm³ standing on it, and both follow when `h` goes from 5 to 12, after a reopen too.
+#[test]
+fn a_flat_face_of_a_stitched_body_holds_a_sketch_that_follows_it() {
+    for stays_surface in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "h", "expression": "5 mm"}));
+        run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "h", "name": "P"}));
+        for (plane, name) in [("XY", "Low"), ("P", "High")] {
+            run(&mut s, "sketch.create", json!({"plane": plane, "name": name}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 30]}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        run(&mut s, "surface.extrude", json!({"sketch": "Low", "distance": "h", "body_name": "Walls"}));
+        run(&mut s, "surface.patch", json!({"sketch": "Low", "body_name": "Floor"}));
+        run(&mut s, "surface.patch", json!({"sketch": "High", "body_name": "Roof"}));
+        run(&mut s, "surface.stitch", json!({"bodies": ["Walls", "Floor", "Roof"], "stays_surface": stays_surface}));
+        let faces = run(&mut s, "model.faces", json!({"body": "Walls"}));
+        let faces = faces.as_array().or_else(|| faces["faces"].as_array()).unwrap().clone();
+        assert_eq!(faces.len(), 6, "{faces:?}");
+        assert!(faces.iter().all(|f| f["exact"] == json!(true)), "stays_surface {stays_surface}: {faces:?}");
+        let made = run(&mut s, "sketch.create", json!({"plane": {"face": [10, 15, 5]}, "name": "OnTop", "project_edges": false}));
+        assert_eq!(made["attachment"], json!("exact_face"), "stays_surface {stays_surface}: {made}");
+        let id = made["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.circle.center", json!({"center": [10, 10], "radius": 4}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": id, "distance": 6, "operation": "new", "body_name": "Boss"}));
+        let check = |s: &Session, at: f64, when: &str| {
+            let when = format!("stays_surface {stays_surface}, {when}");
+            assert_eq!(s.model.result(id).unwrap().error, None, "{when}");
+            let plane = s.model.state().sketch(id).unwrap().plane;
+            assert!((plane.origin.z - at).abs() < 1e-6 && plane.normal().z.abs() > 1.0 - 1e-9, "{when}: {plane:?}");
+            let want = 16.0 * std::f64::consts::PI * 6.0;
+            assert!((exact_volume(s, "Boss") - want).abs() < 1e-6 * want, "{when}: {}", exact_volume(s, "Boss"));
+            let bounds = s.world_state().unwrap().body("Boss").unwrap().mesh().bounds();
+            assert!((bounds.min.z - at).abs() < 1e-6 || (bounds.max.z - at).abs() < 1e-6, "{when}: {bounds:?}");
+        };
+        check(&s, 5.0, "h = 5");
+        run(&mut s, "parameters.change", json!({"name": "h", "expression": "12 mm"}));
+        check(&s, 12.0, "h = 12");
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        check(&reopened, 12.0, "reopened");
+    }
+}
+
+/// #20633: before a Stitch kept its history, a curved face it could not trace by geometry was named
+/// by its place in the result (`F<stitch>:face:<k>`). A design saved with such names builds as it
+/// did: a tube of radius 10 and height 10 sewn to its two ends, its wall moved out by 2 (radius
+/// 12: 1440π mm³), or hollowed to a wall of 1 with the top open (1000π - 81 · 9π = 271π) and its
+/// inner and outer bottom edges chamfered, both named after the round wall.
+#[test]
+fn a_stitched_face_is_still_found_by_the_name_an_older_design_saved() {
+    let pi = std::f64::consts::PI;
+    let offset = [("solid.offset_face", json!({"faces": [[10, 0, 5]], "distance": 2, "body": "Walls"}))].to_vec();
+    let edges = [
+        ("solid.shell", json!({"faces": [[0, 0, 10]], "thickness": 1, "body": "Walls"})),
+        ("solid.chamfer", json!({"edges": [[9, 0, 1]], "distance": 0.5, "body": "Walls"})),
+        ("solid.chamfer", json!({"edges": [[10, 0, 0]], "distance": 0.5, "body": "Walls"})),
+    ]
+    .to_vec();
+    // A ring of a right triangle with legs d = 0.5 has its centroid d / 3 inside the edge's radius r:
+    // 2π (r - d / 3) · d² / 2. The inner one is added, the outer one taken away.
+    let ring = |r: f64| 2.0 * pi * (r - 0.5 / 3.0) * 0.125;
+    for (steps, want) in [(offset, 1440.0 * pi), (edges, 271.0 * pi + ring(9.0) - ring(10.0))] {
+        let mut s = Session::default();
+        for (z, name) in [(0, "Low"), (10, "High")] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        run(&mut s, "surface.extrude", json!({"sketch": "Low", "distance": 10, "body_name": "Walls"}));
+        run(&mut s, "surface.patch", json!({"sketch": "Low", "body_name": "Floor"}));
+        run(&mut s, "surface.patch", json!({"sketch": "High", "body_name": "Roof"}));
+        let stitch = run(&mut s, "surface.stitch", json!({"bodies": ["Walls", "Floor", "Roof"]}))["feature"].as_u64().unwrap();
+        let faces = run(&mut s, "model.faces", json!({"body": "Walls"}));
+        let faces = faces.as_array().or_else(|| faces["faces"].as_array()).unwrap().clone();
+        let wall = faces.iter().position(|f| f["surface_type"] == json!("cylinder")).unwrap();
+        let name = faces[wall]["name"].as_str().unwrap().to_string();
+        for (command, params) in steps {
+            run(&mut s, command, params);
+        }
+        let volume = exact_volume(&s, "Walls");
+        assert!((volume - want).abs() < 1e-6 * want, "{volume} vs {want}");
+        let saved = s.doc.to_json();
+        assert!(saved.contains(&name), "a feature holds the face's name {name}");
+        let old = saved.replace(&name, &format!("F{stitch}:face:{wall}"));
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&old).unwrap());
+        assert!(timeline_errors(&reopened).is_empty(), "as saved by an older build: {:?}", timeline_errors(&reopened));
+        let volume = exact_volume(&reopened, "Walls");
+        assert!((volume - want).abs() < 1e-6 * want, "as saved by an older build: {volume} vs {want}");
+    }
+}
+
+/// #20633: the same where the top end is kept in a component placed 10 up: the builds before named
+/// even its flat face by its place. The sewn 20 x 30 x 10 box takes a sketch on that face, and an
+/// Offset Face of it by 2 saved with the old name still makes 20 · 30 · 12 = 7200 mm³.
+#[test]
+fn a_face_stitched_from_a_placed_component_keeps_its_name_and_answers_to_the_old_one() {
+    let mut s = Session::default();
+    let rectangle = |s: &mut Session, name: &str| {
+        run(s, "sketch.create", json!({"plane": "XY", "name": name}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 30]}));
+        run(s, "sketch.finish", json!({}));
+    };
+    rectangle(&mut s, "Low");
+    run(&mut s, "surface.extrude", json!({"sketch": "Low", "distance": 10, "body_name": "Walls"}));
+    run(&mut s, "surface.patch", json!({"sketch": "Low", "body_name": "Floor"}));
+    run(&mut s, "component.create", json!({"name": "Lid"}));
+    rectangle(&mut s, "High");
+    run(&mut s, "surface.patch", json!({"sketch": "High", "body_name": "Roof"}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Lid:1", "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Lid:1", "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 10]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let stitch = run(&mut s, "surface.stitch", json!({"bodies": ["Walls", "Floor", "Roof"]}))["feature"].as_u64().unwrap();
+    let faces = run(&mut s, "model.faces", json!({"body": "Walls"}));
+    let faces = faces.as_array().or_else(|| faces["faces"].as_array()).unwrap().clone();
+    assert!(faces.iter().all(|f| f["exact"] == json!(true)), "{faces:?}");
+    let top = faces.iter().position(|f| f["point"][2].as_f64().is_some_and(|z| (z - 10.0).abs() < 1e-6)).unwrap();
+    let name = faces[top]["name"].as_str().unwrap().to_string();
+    let made = run(&mut s, "sketch.create", json!({"plane": {"face": [10, 15, 10]}, "project_edges": false}));
+    assert_eq!(made["attachment"], json!("exact_face"), "{made}");
+    run(&mut s, "sketch.cancel", json!({}));
+    run(&mut s, "solid.offset_face", json!({"faces": [[10, 15, 10]], "distance": 2, "body": "Walls"}));
+    let saved = s.doc.to_json();
+    assert!(saved.contains(&name), "the feature holds the face's name {name}");
+    let old = saved.replace(&name, &format!("F{stitch}:face:{top}"));
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&old).unwrap());
+    assert!(timeline_errors(&reopened).is_empty(), "{:?}", timeline_errors(&reopened));
+    let volume = exact_volume(&reopened, "Walls");
+    assert!((volume - 7200.0).abs() < 1e-6 * 7200.0, "{volume}");
+}
+
 /// The volume of a body from its exact faces.
 fn exact_volume(s: &Session, body: &str) -> f64 {
     solidcraft_kernel::measure(&s.model.state().body(body).unwrap_or_else(|| panic!("no body {body}")).body).unwrap().volume
