@@ -12,7 +12,7 @@ use super::{
     Result, SolverObject,
 };
 use crate::blend::fillet_executive::topology_changes::TopologyChangesAccess;
-use crate::blend::fillet_geom::p1::{FaceDomains, SplitHints};
+use crate::blend::fillet_geom::p1::{FaceDomains, FaceMembers, SplitHints};
 use crate::boolean::topology_intersector::p1::TopologyIntersector;
 use crate::geom::attribute::ObjectKey;
 use crate::geom::extent3d::Extent3d;
@@ -278,6 +278,11 @@ pub struct TargetTopologyChanges<'a> {
     split_box_scratch: Option<Brep>,
     /// The split's faces' UV domains, worked out once for all its classifications (#6478).
     domains: FaceDomains,
+    /// The split face and what lay on it at its first change: a split only takes from it, so
+    /// a geometry or corner with none of that has nothing to update. A plate's walls are
+    /// split one by one, each with the rails of one round on it, and every geometry of the
+    /// fillet was updated for each.
+    members: Option<(FaceId, FaceMembers)>,
 }
 /// The split's kept face domains for its classifications. `None` when the kernel runs every
 /// result-invariant shortcut in full (`memoize_curve_caches` off), so each one is worked out
@@ -351,7 +356,46 @@ impl<'a> TargetTopologyChanges<'a> {
             split_matches: None,
             split_box_scratch: None,
             domains: FaceDomains::default(),
+            members: None,
         })
+    }
+    /// What lies on the split face `old` ([`Self::members`]).
+    fn members_on(&mut self, old: FaceId) -> &FaceMembers {
+        let found = match self.members.take() {
+            Some(found) if found.0 == old => found,
+            _ => (old, self.pseudo.members_on(old)),
+        };
+        &self.members.insert(found).1
+    }
+    /// Whether a split of `old` can move an edge of `geometry`: one of its rails or side
+    /// edges lies there. Also where it lacks a rail, which its update refuses.
+    fn geometry_may_move(
+        &mut self,
+        geometry: crate::blend::fillet_geom::p1::FilletGeomId,
+        old: FaceId,
+    ) -> Result<bool> {
+        self.members_on(old);
+        let Some((_, members)) = &self.members else {
+            return Ok(true);
+        };
+        let geom = self.pseudo.geom(geometry)?;
+        let (Some(first), Some(second)) = (geom.rail(0), geom.rail(1)) else {
+            return Ok(true);
+        };
+        if members.has_edge(first)
+            || members.has_edge(second)
+            || geom.other_rails1.iter().any(|&e| members.has_edge(e))
+            || geom.other_rails2.iter().any(|&e| members.has_edge(e))
+        {
+            return Ok(true);
+        }
+        for &side in &geom.side_eus {
+            let edge = self.pseudo.brep().edgeuse(side)?.edge;
+            if edge.is_some_and(|e| members.has_edge(e)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
     /// A proved box holding every point of `face` within its face, edge and vertex
     /// tolerances, and the tolerances a classification's later trims can raise, computed
@@ -514,6 +558,9 @@ impl TopologyChangesAccess<FilletObject> for TargetTopologyChanges<'_> {
         };
         let old = self.target_face(old)?;
         let new = self.target_face(new)?;
+        if !self.geometry_may_move(geometry, old)? {
+            return Ok(());
+        }
         // The other base B-rep's rails are not on the split face: withhold their
         // original faces from the update.
         let foreign = self.foreign_rails(geometry)?;
@@ -561,6 +608,12 @@ impl TopologyChangesAccess<FilletObject> for TargetTopologyChanges<'_> {
             .corners
             .get(id.0 as usize)
             .ok_or_else(|| invalid("split-face corner is not live"))?;
+        let members = self.members_on(old);
+        if !corner.vertices.iter().any(|&v| members.has_vertex(v))
+            && !corner.edges.iter().any(|&e| members.has_edge(e))
+        {
+            return Ok(());
+        }
         let new_face_box = if self.corner_references_face(corner, old) {
             self.new_face_box_for_match(k, new)?
         } else {

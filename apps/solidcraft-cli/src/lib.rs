@@ -544,10 +544,7 @@ fn run_command(args: &[String]) -> Result<(), String> {
         Some("gpu") => cmd_gpu(&args[1..]),
         Some("commands") => cmd_commands(&args[1..]),
         Some("skill") => cmd_skill(&args[1..]),
-        Some("recipe") => args.get(1).ok_or_else(usage).and_then(|p| {
-            let v = read_json(p)?;
-            recipe::to_script(&v).and_then(|s| print_line(&pretty(&s)))
-        }),
+        Some("recipe") => cmd_recipe(&args[1..]),
         #[cfg(feature = "solidcore")]
         Some("oracle") => oracle::run(&args[1..]),
         #[cfg(feature = "solidcore")]
@@ -1835,7 +1832,9 @@ fn known_args(cmd: &str, args: &[String], valued: &[&str], switches: &[&str], po
         } else if switches.contains(&a.as_str()) {
             i += 1;
         } else if a.starts_with("--") || !positionals {
-            return Err(format!("{cmd} doesn't take {a} (it takes {})", [valued, switches].concat().join(", ")));
+            let taken = [valued, switches].concat().join(", ");
+            let takes = if taken.is_empty() { String::new() } else { format!(" (it takes {taken})") };
+            return Err(format!("{cmd} doesn't take {a}{takes}"));
         } else {
             i += 1;
         }
@@ -2114,6 +2113,14 @@ fn eval_problems(s: &Session, m: &Value) -> Vec<String> {
     .into_iter()
     .filter_map(Result::err)
     .collect()
+}
+
+/// `recipe`: a recipe written out as the command script it stands for.
+fn cmd_recipe(args: &[String]) -> Result<(), String> {
+    known_args("recipe", args, &[], &[], true)?;
+    let path = one_positional("recipe", "one recipe", "", args)?.ok_or_else(usage)?;
+    let script = recipe::to_script(&read_json(path)?)?;
+    print_line(&pretty(&script))
 }
 
 /// A design's history as a command script (`timeline.export_script`): printed, or written to
@@ -2420,6 +2427,7 @@ const ICON_MAX_SIZE: usize = 2048;
 /// The app icon: the SolidCraft logo, drawn in code on a transparent background
 /// (so packages need no committed image). `.ico` holds the Windows sizes as PNGs.
 fn cmd_icon(args: &[String]) -> Result<(), String> {
+    known_args("icon", args, &["--out", "--size"], &[], false)?;
     let out = flag(args, "--out").ok_or("icon needs --out FILE.png or FILE.ico")?;
     let size: usize = match flag(args, "--size") {
         Some(raw) => raw
@@ -2784,6 +2792,16 @@ fn serve_mcp(
     options: solidcraft_mcp::Options,
     step_log: Option<solidcraft_mcp::StepLog>,
 ) -> Result<(), String> {
+    // The design is loaded: from here this process serves its AI app, which starts it again when
+    // it needs it. It says whether it is answering a call or holds work, and stops when asked only
+    // if it does neither, so the app, quitting or updating, frees the installation without
+    // losing anything (solidcraft_io::at_work). A server on --http is someone's service, not an
+    // AI app's: it says nothing, so it counts as at work and is only ended when the user says so.
+    let _at_work = solidcraft_engine::io::at_work::report(solidcraft_engine::io::at_work::Server {
+        calls: solidcraft_mcp::requests_in_progress,
+        holds_work: || solidcraft_mcp::servers_holding_work() > 0,
+        stop_when_idle: solidcraft_mcp::stop_when_idle,
+    });
     // Not the locked handles: the server reads stdin on a thread of its own (#14007).
     let stdin = std::io::BufReader::new(std::io::stdin());
     let stdout = std::io::stdout();
