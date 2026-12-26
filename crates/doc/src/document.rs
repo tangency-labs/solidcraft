@@ -4297,6 +4297,10 @@ pub enum FeatureKind {
         /// from this feature's component. Features saved before pick it where it is modelled.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         shown_pick: bool,
+        /// With `shown_pick`: the picks are kept in the source body's own frame, so they stay on it
+        /// when its part moves (#41126). Features saved before keep them in this feature's component.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        picks_on_bodies: bool,
     },
     /// A surface body turned about an axis from open curve chains and the boundaries of
     /// profiles: walls only, no caps; a full turn that closes them is a closed surface body
@@ -4520,6 +4524,10 @@ pub enum FeatureKind {
         /// from this feature's component. Features saved before pick it where it is modelled.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         shown_pick: bool,
+        /// With `shown_pick`: the picks are kept in the source body's own frame, so they stay on it
+        /// when its part moves (#41126). Features saved before keep them in this feature's component.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        picks_on_bodies: bool,
     },
     /// The mid-surfaces of `body`'s thin walls: for each pair of faces that face each other
     /// across material (`faces`, two points a pair, in order: the pairs chosen when the feature
@@ -4592,6 +4600,10 @@ pub enum FeatureKind {
         /// from this feature's component. Features saved before pick it where it is modelled.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         shown_pick: bool,
+        /// With `shown_pick`: the picks are kept in the source body's own frame, so they stay on it
+        /// when its part moves (#41126). Features saved before keep them in this feature's component.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        picks_on_bodies: bool,
     },
     /// A surface body's boundary edges through `edges` extended outward: by `distance`, or up
     /// to `up_to`; the surface continued (`mode` natural) or a run-off face along each edge

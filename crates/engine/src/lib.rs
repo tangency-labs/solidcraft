@@ -2151,6 +2151,9 @@ pub struct Session {
     /// For each Surface Chamfer in [`Self::clipboard`], the feature that made the surface whose frame
     /// its `up` is in, and the way from that frame to the one the surface was made in (#38421).
     pub(crate) clipboard_ups: std::collections::BTreeMap<u64, (u64, solidcraft_doc::Mat)>,
+    /// For each feature in [`Self::clipboard`] that keeps its picks on the bodies they lie on, those
+    /// bodies: the feature that made each, and the way back to the frame it was made in (#41126).
+    pub(crate) clipboard_picks: std::collections::BTreeMap<u64, std::collections::BTreeMap<String, cmd::MadeIn>>,
     /// The design [`Self::clipboard`] was copied from, as it was then: what its bodies have been
     /// renamed to since is read from the two designs (#39383).
     pub(crate) clipboard_doc: Option<Arc<Document>>,
@@ -3292,6 +3295,7 @@ impl Session {
             clipboard: Vec::new(),
             copied_profiles: Default::default(),
             clipboard_ups: Default::default(),
+            clipboard_picks: Default::default(),
             clipboard_doc: None,
             sketch_clipboard: None,
             appearance_clipboard: None,
@@ -7609,6 +7613,7 @@ impl Session {
             clipboard: self.clipboard.clone(),
             copied_profiles: self.copied_profiles.clone(),
             clipboard_ups: self.clipboard_ups.clone(),
+            clipboard_picks: self.clipboard_picks.clone(),
             clipboard_doc: self.clipboard_doc.clone(),
             sketch_clipboard: self.sketch_clipboard.clone(),
             appearance_clipboard: self.appearance_clipboard.clone(),
@@ -7906,6 +7911,7 @@ impl Session {
             clipboard: Vec::new(),
             copied_profiles: Default::default(),
             clipboard_ups: Default::default(),
+            clipboard_picks: Default::default(),
             clipboard_doc: None,
             sketch_clipboard: None,
             appearance_clipboard: None,
