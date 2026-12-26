@@ -258,6 +258,31 @@ fn centre_marks_and_lines_use_split_arc_centres_but_radial_dimensions_stay_face_
     }
 }
 
+/// The outline of a round face traces the face's rim only where the view draws that rim as a circle.
+/// The plate's split hole, Ø12 along Y, has open rims: in the front view a point 6 mm right of their
+/// centre is on them. In the isometric view they are ellipses, so the point 6 mm right of the centre
+/// is on no rim, though a center mark can still be put on such an arc.
+#[test]
+fn an_outline_traces_a_rim_only_where_the_view_draws_a_circle() {
+    let (mut s, [left, _], ..) = split_arc_plate();
+    let mut view = |name: &str| {
+        let reply = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": name, "scale": "1:1"}));
+        ids::decode(reply["view"].as_str().unwrap()).unwrap()
+    };
+    let (front, iso) = (view("front"), view("iso"));
+    let bounds = |face: usize| s.doc.face_round_edges(&s.model, &EdgePick::Index { body: "Plate".into(), index: face }, &[]);
+    let faces = s.model.state().body("Plate").unwrap().body.face_count();
+    let face = (0..faces).find(|&face| bounds(face).contains(&left)).expect("the split hole's wall");
+    let rim = |id: u64| {
+        let drawing = s.drawing("test").unwrap();
+        let on = crate::drawing_view::view_on_sheet(&s, drawing, id, true, ADD).unwrap();
+        let beside = on.centre + on.frame.to_paper(Vec3::new(30.0, 0.0, 20.0)) + Vec2::new(6.0, 0.0);
+        outline_rim(&s, id, "Plate", face, &[], beside, 0.1)
+    };
+    assert!(rim(front).is_some_and(|edge| bounds(face).contains(&edge)));
+    assert_eq!(rim(iso), None);
+}
+
 #[test]
 fn refuses_straight_edge_and_invalid_overshoot_without_mutation() {
     let (mut s, view, edge) = fixture();

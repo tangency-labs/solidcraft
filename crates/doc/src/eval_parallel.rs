@@ -625,7 +625,7 @@ fn eval_component_chain(
                 note_cut_cavity(doc, &state, &next, f, &mut warning);
             }
             r.and_then(|()| {
-                absorb_sheet_cuts(doc, &state, &mut next, f, validation, &mut warning).map_err(|e| kernel::KernelError::Failed(e.to_string()))
+                absorb_sheet_cuts(doc, vals, &state, &mut next, f, validation, &mut warning).map_err(|e| kernel::KernelError::Failed(e.to_string()))
             })
             // Only once the cut is kept: a refused sheet cut leaves the bodies in the model.
             .map(|()| note_cut_removed(doc, &state, &next, f, &mut warning))
@@ -640,7 +640,7 @@ fn eval_component_chain(
         if r.is_err() || kernel::watch::cancelled() || crate::progress::cancelled() {
             break;
         }
-        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let ms = super::ms_since(t0);
         let Some(change) = next.change_from(&state, f, read) else {
             break;
         };
@@ -813,7 +813,7 @@ mod tests {
             f.component = comp;
             f.body_names = vec![if k < 2 { "SharedBlock".into() } else { format!("ImpBody{k}") }];
             if k == 2 {
-                f.link_faces = vec![vec!["F1:top".into(), "F1:bottom".into()]];
+                f.link_faces = vec![vec!["F1:top".into(), "F1:bottom".into()]].into();
                 f.link_threads = vec![vec![ThreadInfo {
                     feature: 0,
                     body: String::new(),

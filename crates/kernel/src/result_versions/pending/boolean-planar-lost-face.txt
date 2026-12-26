@@ -1,0 +1,1 @@
+boolean: a planar boolean whose result has an area it cannot have, a whole region lost or kept, is refused instead of returned: a slanted hole through a sheet metal bend is refused where it took the bend away (#31849)

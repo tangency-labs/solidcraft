@@ -15,6 +15,7 @@ use solidcraft_doc::kernel::{StepImport, StepMetadata, StepNode};
 use solidcraft_doc::{Document, FeatureKind, IDENTITY, Mat};
 use solidcraft_kernel::api::record::Vec3;
 
+use crate::cmd::materials::{NAME_BYTES, cut_name};
 use crate::{EngineError, Result, Session};
 
 /// Most components one import makes below its own (the rest of the file stays in the parent).
@@ -136,7 +137,7 @@ pub(crate) fn add_step_in_component(s: &mut Session, component: u64, file: &str,
         body_index: None,
     };
     let mut body_names = Vec::new();
-    avoid_stale_body_names(s, &kind, Some(&imp), &mut body_names);
+    avoid_stale_body_names(s, &kind, Some(&imp), &[], &Default::default(), &mut body_names);
     let id = s.doc_mut().add_feature(kind, Some(feature_name))?;
     if let Some(f) = s.doc_mut().feature_mut(id) {
         f.component = component;
@@ -460,7 +461,7 @@ pub(crate) fn realign_import(f: &mut solidcraft_doc::Feature, imp: &StepImport) 
     let links = (!f.link_faces.is_empty()).then(|| by_new_index(&slots, &f.link_faces));
     let threads = (!f.link_threads.is_empty()).then(|| by_new_index(&slots, &f.link_threads));
     let unchanged = names == f.body_names
-        && links.as_ref().is_none_or(|l| *l == f.link_faces)
+        && links.as_ref().is_none_or(|l| *l == *f.link_faces)
         && threads.as_ref().is_none_or(|t| *t == f.link_threads)
         && matches!(&f.kind, FeatureKind::Import { components, skip: stored, .. } if *components == tree && *stored == skip);
     if unchanged {
@@ -468,7 +469,7 @@ pub(crate) fn realign_import(f: &mut solidcraft_doc::Feature, imp: &StepImport) 
     }
     f.body_names = names;
     if let Some(links) = links {
-        f.link_faces = links;
+        f.link_faces = links.into();
     }
     if let Some(threads) = threads {
         f.link_threads = threads;
@@ -757,7 +758,7 @@ pub(crate) fn add_into_component(
         skip.sort_unstable();
         skip.dedup();
     }
-    avoid_stale_body_names(s, &kind, imp, &mut body_names);
+    avoid_stale_body_names(s, &kind, imp, &[], &Default::default(), &mut body_names);
     // The bodies' names, as the feature will give them (checked once it is built).
     let names = match (&kind, imp) {
         (FeatureKind::Import { skip, .. }, Some(imp)) => solidcraft_doc::import_body_names(&s.model.state(), &body_names, imp, skip),
@@ -869,11 +870,13 @@ fn assign_materials(s: &mut Session, feature: u64, stated: &[(&str, &solidcraft_
 /// - with a name alone: the built-in or design material of that name, if there is one;
 /// - with a density alone, or a density no material may have: none (nothing names it).
 ///
-/// Names are compared without regard to ASCII case; a name is cut to 128 characters, and trimmed
-/// again after the cut, as the design trims a name it looks up ([`solidcraft_doc::Document::user_material`]).
+/// Names are compared without regard to ASCII case. A name is made one a material library can
+/// carry: a control character reads as a space, and it is cut to [`NAME_BYTES`] bytes (the stem of
+/// an ` (imported N)` copy to what leaves room for the suffix) and trimmed again after the cut, as
+/// the design trims a name it looks up ([`solidcraft_doc::Document::user_material`]).
 fn file_material(doc: &mut solidcraft_doc::Document, m: &solidcraft_kernel::FileMaterial) -> Option<String> {
-    let cut: String = m.name.as_deref()?.trim().chars().take(128).collect();
-    let name = cut.trim_end().to_string();
+    let clean: String = m.name.as_deref()?.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let name = cut_name(clean.trim(), NAME_BYTES).to_string();
     if name.is_empty() {
         return None;
     }
@@ -881,15 +884,14 @@ fn file_material(doc: &mut solidcraft_doc::Document, m: &solidcraft_kernel::File
     if !solidcraft_doc::valid_density(density) {
         return None;
     }
-    // A copy keeps the whole name, so a copy made for one name is never taken for another that
+    // A copy keeps as much of the name as fits before its suffix: all of it, unless the name is
+    // within a suffix of the limit. So a copy made for one name is not taken for another that only
     // begins the same way.
     let copy = |n: &str| {
-        n.get(..name.len())
-            .filter(|head| head.eq_ignore_ascii_case(&name))
-            .and_then(|_| n.get(name.len()..))
-            .and_then(|rest| rest.strip_prefix(" (imported "))
-            .and_then(|rest| rest.strip_suffix(')'))
-            .is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
+        n.rsplit_once(" (imported ").is_some_and(|(head, rest)| {
+            rest.strip_suffix(')').is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
+                && head.eq_ignore_ascii_case(cut_name(&name, NAME_BYTES.saturating_sub(n.len() - head.len())))
+        })
     };
     if solidcraft_doc::material_density(&name) == Some(density) {
         return doc.material_name(&name);
@@ -903,7 +905,12 @@ fn file_material(doc: &mut solidcraft_doc::Document, m: &solidcraft_kernel::File
     let new = if doc.material_name(&name).is_none() {
         name
     } else {
-        (1..=solidcraft_doc::MAX_USER_MATERIALS + 1).map(|k| format!("{name} (imported {k})")).find(|n| doc.material_name(n).is_none())?
+        (1..=solidcraft_doc::MAX_USER_MATERIALS + 1)
+            .map(|k| {
+                let suffix = format!(" (imported {k})");
+                format!("{}{suffix}", cut_name(&name, NAME_BYTES.saturating_sub(suffix.len())))
+            })
+            .find(|n| doc.material_name(n).is_none())?
     };
     doc.user_materials.push(solidcraft_doc::UserMaterial { name: new.clone(), density, appearance: None, physical_card: None, origin: None });
     Some(new)
@@ -1169,9 +1176,19 @@ fn slot_base_name<'a>(body_names: &'a [String], index: usize, fallback: &'a str)
 /// `body_components` or `body_offsets`. Those maps are design-wide and keyed by name, so removing
 /// or overwriting an entry would change the ownership or frame of an earlier body of that name at
 /// earlier points in the timeline. Naming the new body past those entries keeps earlier timeline
-/// states unchanged and puts the new body in this import's component and frame.
-fn avoid_stale_body_names(s: &Session, kind: &FeatureKind, imp: Option<&StepImport>, body_names: &mut Vec<String>) {
-    if s.doc.body_components.is_empty() && s.doc.body_offsets.is_empty() {
+/// states unchanged and puts the new body in this import's component and frame. `also_taken`
+/// are names of bodies added before these that the model does not have yet. `also_held` are
+/// names to number past like those with an entry: a caller that is about to write entries passes
+/// the names older bodies have without one.
+pub(crate) fn avoid_stale_body_names(
+    s: &Session,
+    kind: &FeatureKind,
+    imp: Option<&StepImport>,
+    also_taken: &[String],
+    also_held: &std::collections::HashSet<String>,
+    body_names: &mut Vec<String>,
+) {
+    if s.doc.body_components.is_empty() && s.doc.body_offsets.is_empty() && also_held.is_empty() {
         return;
     }
     let slots: Vec<(usize, String)> = match (kind, imp) {
@@ -1196,13 +1213,14 @@ fn avoid_stale_body_names(s: &Session, kind: &FeatureKind, imp: Option<&StepImpo
     // Names the evaluator sees as taken before this import (live bodies plus trailing kept names),
     // updated as each slot claims a name so later slots see the same numbering as `BodyNames`.
     let mut eval_taken: std::collections::HashSet<String> = state.bodies.iter().map(|b| b.name.clone()).collect();
+    eval_taken.extend(also_taken.iter().cloned());
     if let Some(imp) = imp {
         for kept in body_names.iter().skip(imp.bodies.len()).map(|n| n.trim()).filter(|n| !n.is_empty()) {
             eval_taken.insert(kept.to_string());
         }
     }
     let mut next: HashMap<String, u64> = HashMap::new();
-    let has_owner = |name: &str| s.doc.body_components.contains_key(name) || s.doc.body_offsets.contains_key(name);
+    let has_owner = |name: &str| s.doc.body_components.contains_key(name) || s.doc.body_offsets.contains_key(name) || also_held.contains(name);
     for (k, base) in slots {
         let (natural, next_i) = if !eval_taken.contains(&base) {
             (base.clone(), None)
@@ -1314,4 +1332,484 @@ impl Session {
 /// Repeated STEP assembly placements omitted by the Import feature.
 pub(crate) fn step_skip(import: &StepImport) -> Vec<u64> {
     Plan::of(import, false).skip
+}
+
+/// What a linked STEP import built from the file it last read, for [`sync_step_structure`].
+pub(crate) struct OldStep {
+    /// The file's products and placements, as the feature kept them.
+    pub(crate) tree: Vec<StepNode>,
+    /// The feature's body names, by body index.
+    pub(crate) names: Vec<String>,
+    /// The bodies not built: later instances.
+    pub(crate) skip: Vec<u64>,
+}
+
+/// A placement the file last read gave: the component it was in, the product's name, where and
+/// the file's name for it.
+struct FilePlace {
+    parent: u64,
+    product: String,
+    at: Mat,
+    name: Option<String>,
+}
+
+/// The components below `top` that a linked STEP import made, and what its file said of them.
+#[derive(Default)]
+struct Made {
+    /// Component → its product's name in the file.
+    products: BTreeMap<u64, String>,
+    /// Component → the names of the bodies it held.
+    bodies: BTreeMap<u64, BTreeSet<String>>,
+    places: Vec<FilePlace>,
+}
+
+impl Made {
+    /// Was `o` where the file last read put it? (`false` for a copy of the user's, or a
+    /// placement moved since.)
+    fn as_filed(&self, o: &solidcraft_doc::Occurrence) -> bool {
+        self.products
+            .get(&o.component)
+            .is_some_and(|product| self.places.iter().any(|p| p.parent == o.parent && p.product == *product && same_placement(&p.at, &o.transform)))
+    }
+
+    /// The file's placements that none of `occurrences` stands for any more, by name or by
+    /// place: the design deleted them. `grouped` are those the import's rigid group still holds,
+    /// which have not moved by themselves: one stands for a placement even where the design an
+    /// earlier release updated has it elsewhere.
+    fn lost(&self, occurrences: &[solidcraft_doc::Occurrence], grouped: &BTreeSet<u64>) -> Vec<&FilePlace> {
+        let mut used: BTreeSet<u64> = BTreeSet::new();
+        let mut left: Vec<&FilePlace> = self.places.iter().collect();
+        for pass in 0..4 {
+            left.retain(|p| {
+                let found = occurrences.iter().find(|o| {
+                    let named = p.name.as_deref().is_some_and(|n| n.trim() == o.name);
+                    let there = same_placement(&p.at, &o.transform);
+                    o.parent == p.parent
+                        && !used.contains(&o.id)
+                        && self.products.get(&o.component) == Some(&p.product)
+                        && match pass {
+                            0 => named && there,
+                            1 => named,
+                            2 => there,
+                            _ => grouped.contains(&o.id),
+                        }
+                });
+                found.is_none_or(|o| !used.insert(o.id))
+            });
+        }
+        left
+    }
+
+    /// The places of `plan` that are placements the design deleted (`lost`), which are not made
+    /// again. `comps` are the plan's components and `at` the places that made theirs. A place is
+    /// known by the file's name for it, else by where it is, unless that name is another
+    /// placement's.
+    fn deleted(&self, mut lost: Vec<&FilePlace>, plan: &Plan, top: u64, comps: &[u64], at: &[Option<u64>]) -> BTreeSet<usize> {
+        let new: Vec<Option<(u64, &String)>> = plan
+            .places
+            .iter()
+            .map(|p| {
+                let parent = p.parent.and_then(|q| comps.get(q).copied()).unwrap_or(top);
+                comps.get(p.slot).and_then(|c| self.products.get(c)).map(|product| (parent, product))
+            })
+            .collect();
+        // How many placements of a product in a component each name has, before and now.
+        let mut was: BTreeMap<(u64, &String, Option<&String>), usize> = BTreeMap::new();
+        for p in &self.places {
+            *was.entry((p.parent, &p.product, p.name.as_ref())).or_default() += 1;
+        }
+        let mut now: BTreeMap<(u64, &String, Option<&String>), usize> = BTreeMap::new();
+        for (p, key) in plan.places.iter().zip(&new) {
+            if let Some((parent, product)) = *key {
+                *now.entry((parent, product, p.name.as_ref())).or_default() += 1;
+            }
+        }
+        let mut deleted: BTreeSet<usize> = BTreeSet::new();
+        for pass in 0..3 {
+            lost.retain(|d| {
+                let name = (d.parent, &d.product, d.name.as_ref());
+                let named_once = d.name.is_some() && was.get(&name) == Some(&1) && now.get(&name) == Some(&1);
+                let found = plan.places.iter().zip(&new).zip(at).enumerate().find(|(k, ((p, key), a))| {
+                    let there = same_placement(&d.at, &p.transform);
+                    a.is_none()
+                        && !deleted.contains(k)
+                        && **key == Some((d.parent, &d.product))
+                        && match pass {
+                            0 => p.name == d.name && there,
+                            1 => named_once && p.name == d.name,
+                            _ => there && (p.name.is_none() || !was.contains_key(&(d.parent, &d.product, p.name.as_ref()))),
+                        }
+                });
+                found.is_none_or(|(k, _)| !deleted.insert(k))
+            });
+        }
+        deleted
+    }
+
+    /// The component `node`'s product became: the one holding its bodies or, for a product with
+    /// none of its own, the one its parts' components sit in.
+    fn component(doc: &Document, top: u64, old: &OldStep, node: &StepNode, depth: usize) -> Option<u64> {
+        let below = |c: u64| c != top && doc.component_within(c, top);
+        let own = node
+            .bodies
+            .iter()
+            .filter(|b| !old.skip.contains(&(**b as u64)))
+            .filter_map(|b| old.names.get(*b))
+            .find_map(|name| doc.body_components.get(name).copied().filter(|c| below(*c)));
+        if own.is_some() || !node.bodies.is_empty() || depth >= MAX_DEPTH {
+            return own;
+        }
+        node.children.iter().find_map(|child| {
+            let inner = Self::component(doc, top, old, child, depth + 1)?;
+            doc.components.iter().find(|c| c.id == inner).map(|c| c.parent).filter(|c| below(*c))
+        })
+    }
+
+    fn walk(&mut self, doc: &Document, top: u64, old: &OldStep, node: &StepNode, parent: u64, depth: usize) {
+        if !has_bodies(node, 0) {
+            return;
+        }
+        let product = node.name.trim().to_string();
+        self.places.push(FilePlace { parent, product: product.clone(), at: node.transform, name: node.occurrence.clone() });
+        let Some(component) = Self::component(doc, top, old, node, depth) else { return };
+        let names = node.bodies.iter().filter(|b| !old.skip.contains(&(**b as u64))).filter_map(|b| old.names.get(*b));
+        self.bodies.entry(component).or_default().extend(names.cloned());
+        self.products.entry(component).or_insert(product);
+        if depth < MAX_DEPTH {
+            for child in &node.children {
+                self.walk(doc, top, old, child, component, depth + 1);
+            }
+        }
+    }
+}
+
+/// The body of a selected import's kept tree, which is pruned to it, and how many products deep
+/// its own product is (the root: 1).
+fn selected_body(node: &StepNode, depth: usize) -> Option<(usize, usize)> {
+    if let Some(body) = node.bodies.first() {
+        return Some((*body, depth));
+    }
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    node.children.iter().find_map(|child| selected_body(child, depth + 1))
+}
+
+/// Was `root` the import's own component when a selected import last read its file, that is, had
+/// the file one root? The kept tree is pruned to the body's path, so the body says: it sits as
+/// many components below `top` as its product is deep in a file of several roots, and one fewer
+/// under a single root. `None` when the body says nothing (deleted, or moved out of the import).
+fn selected_root_was_top(doc: &Document, top: u64, old: &OldStep, root: &StepNode) -> Option<bool> {
+    let (body, depth) = selected_body(root, 1)?;
+    if old.skip.contains(&(body as u64)) {
+        return None;
+    }
+    let mut component = doc.body_components.get(old.names.get(body)?).copied().unwrap_or(top);
+    let mut levels = 0;
+    while component != top {
+        component = doc.components.iter().find(|c| c.id == component)?.parent;
+        levels += 1;
+        if levels > MAX_DEPTH {
+            return None;
+        }
+    }
+    Some(levels < depth)
+}
+
+/// Does `plan` put slot `inner` somewhere below slot `outer`?
+fn planned_below(plan: &Plan, outer: usize, inner: usize) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut todo = vec![inner];
+    while let Some(slot) = todo.pop() {
+        for parent in plan.places.iter().filter(|p| p.slot == slot).filter_map(|p| p.parent) {
+            if parent == outer {
+                return true;
+            }
+            if seen.insert(parent) {
+                todo.push(parent);
+            }
+        }
+    }
+    false
+}
+
+fn same_placement(a: &Mat, b: &Mat) -> bool {
+    a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-6)
+}
+
+/// Make the components and placements a linked STEP import made under `top` those a new insert
+/// of the file read now (`imp`) would make, `built` being the feature's bodies now, by body
+/// index. A part the file still has keeps its component and placements (and so its joints and
+/// what the design says of it). A placement the design deleted, of a part that still has its
+/// component, is not made again. Placements and parts the file no longer has are removed; a part
+/// where the design has features, components or placements of its own stays, placed. Returns
+/// what was removed or left, for warnings. A flattened import has no components and is left as
+/// it is.
+pub(crate) fn sync_step_structure(
+    doc: &mut Document,
+    top: u64,
+    old: &OldStep,
+    imp: &StepImport,
+    selected: bool,
+    built: &BTreeMap<usize, String>,
+) -> Result<Vec<String>> {
+    let mut made = Made::default();
+    let roots: Vec<&StepNode> = old.tree.iter().filter(|n| has_bodies(n, 0)).collect();
+    let nodes: Vec<&StepNode> = match roots.as_slice() {
+        [root] if !selected || selected_root_was_top(doc, top, old, root).unwrap_or(imp.report.single_root) => root.children.iter().collect(),
+        roots => roots.to_vec(),
+    };
+    for node in &nodes {
+        made.walk(doc, top, old, node, top, 0);
+    }
+    if made.products.is_empty() {
+        // No component holds a part: either the import made none, and is left as it is, or the
+        // design deleted every one (which skips their bodies), and the file's parts come back.
+        let mut below = Vec::new();
+        for node in &nodes {
+            collect_bodies(node, &mut below, 0);
+        }
+        if below.is_empty() || !below.iter().all(|b| old.skip.contains(b)) {
+            return Ok(Vec::new());
+        }
+    }
+    let plan = Plan::of(imp, selected);
+    let grouped: BTreeSet<u64> = doc.rigid_group_of(top).map(|g| g.members.iter().copied().collect()).unwrap_or_default();
+    let before: Vec<solidcraft_doc::Occurrence> = doc.occurrences.clone();
+    let mut names = PlacementNames::new(&doc.occurrences);
+    let mut comps: Vec<u64> = Vec::with_capacity(plan.slots.len());
+    let mut taken: BTreeSet<u64> = BTreeSet::new();
+    let mut claimed: BTreeSet<u64> = BTreeSet::new();
+    let mut at: Vec<Option<u64>> = vec![None; plan.places.len()];
+    // The components: the one the same product had, else a new one, placed by its first place.
+    for (k, place) in plan.places.iter().enumerate() {
+        if place.slot != comps.len() {
+            continue;
+        }
+        let parent = place.parent.and_then(|p| comps.get(p).copied()).unwrap_or(top);
+        let slot = plan.slots.get(place.slot).ok_or_else(|| EngineError::Other("import: component plan".into()))?;
+        let product = slot.name.trim();
+        let wanted: BTreeSet<&String> = plan.bodies.iter().filter(|(_, s, _)| *s == place.slot).filter_map(|(b, ..)| built.get(b)).collect();
+        let shares = |c: u64| made.bodies.get(&c).is_some_and(|held| held.iter().any(|n| wanted.contains(n)));
+        let sits_in = |c: u64| doc.components.iter().any(|x| x.id == c && x.parent == parent);
+        let found = made
+            .products
+            .iter()
+            .filter(|(c, was)| {
+                // A translator's made-up name may be numbered anew: then the bodies say.
+                !taken.contains(*c)
+                    && (was.as_str() == product || (solidcraft_io::translator_name(product) && solidcraft_io::translator_name(was) && shares(**c)))
+            })
+            .map(|(c, _)| *c)
+            .max_by_key(|c| (sits_in(*c), shares(*c), std::cmp::Reverse(*c)));
+        let component = match found {
+            Some(c) => {
+                if let Some(x) = doc.components.iter_mut().find(|x| x.id == c) {
+                    x.parent = parent;
+                }
+                c
+            }
+            None => {
+                let holder =
+                    solidcraft_io::translator_name(product).then(|| doc.components.iter().find(|c| c.id == parent).map(|c| c.name.clone())).flatten();
+                let label = holder.as_deref().or(Some(product).filter(|n| !n.is_empty()));
+                let c = doc.add_component(label, parent)?;
+                seed_component_metadata(doc, c, &slot.metadata);
+                let first = doc.occurrence_of(c).map(|o| o.id).ok_or_else(|| EngineError::Other("import: occurrence".into()))?;
+                if let Some(o) = doc.occurrences.iter_mut().find(|o| o.id == first) {
+                    o.transform = place.transform;
+                    names.note(&o.name);
+                    if let Some(name) = place.name.as_deref().and_then(|wanted| names.take(&o.name, wanted)) {
+                        o.name = name;
+                    }
+                }
+                if let Some(a) = at.get_mut(k) {
+                    *a = Some(first);
+                }
+                claimed.insert(first);
+                c
+            }
+        };
+        taken.insert(component);
+        comps.push(component);
+    }
+    // What the design deleted stays deleted: no occurrence is matched with it or made for it.
+    let deleted = made.deleted(made.lost(&before, &grouped), &plan, top, &comps, &at);
+    // The placements each place keeps: first those that are just where and what it says, then by
+    // place alone, by name, and last any other the file had made.
+    for pass in 0..4 {
+        for (k, (place, a)) in plan.places.iter().zip(at.iter_mut()).enumerate() {
+            if a.is_some() || deleted.contains(&k) {
+                continue;
+            }
+            let parent = place.parent.and_then(|p| comps.get(p).copied()).unwrap_or(top);
+            let Some(&component) = comps.get(place.slot) else { continue };
+            let found = before.iter().find(|o| {
+                let named = place.name.as_deref().is_some_and(|n| n.trim() == o.name);
+                let there = same_placement(&place.transform, &o.transform);
+                o.component == component
+                    && !claimed.contains(&o.id)
+                    // A part that moved into another sub-assembly is placed anew.
+                    && o.parent == parent
+                    && match pass {
+                        0 => there && (named || place.name.is_none()),
+                        // By place alone, never one the user moved there.
+                        1 => there && made.as_filed(o),
+                        2 => named,
+                        _ => grouped.contains(&o.id) || made.as_filed(o),
+                    }
+            });
+            if let Some(o) = found {
+                claimed.insert(o.id);
+                *a = Some(o.id);
+            }
+        }
+    }
+    let mut warnings = Vec::new();
+    // Placements the file no longer has go before new ones are added: where the file now nests two
+    // parts the other way round, the old placement would make the new one a component in itself.
+    let ours = |c: u64| c == top || made.products.contains_key(&c);
+    let slot_of = |c: u64| comps.iter().position(|x| *x == c);
+    let reversed = |o: &solidcraft_doc::Occurrence| {
+        slot_of(o.component).zip(slot_of(o.parent)).is_some_and(|(child, parent)| planned_below(&plan, child, parent))
+    };
+    let mut stale: BTreeSet<u64> = before
+        .iter()
+        .filter(|o| made.products.contains_key(&o.component) && ours(o.parent) && !claimed.contains(&o.id))
+        .filter(|o| grouped.contains(&o.id) || made.as_filed(o) || reversed(o))
+        .map(|o| o.id)
+        .collect();
+    // A part the file no longer has keeps a placement while it holds something of the design's
+    // own, or nothing would show it.
+    let dropped: BTreeSet<u64> = made.products.keys().copied().filter(|c| !taken.contains(c)).collect();
+    let mut holding: BTreeSet<u64> = BTreeSet::new();
+    loop {
+        let more: Vec<u64> = dropped
+            .iter()
+            .copied()
+            .filter(|c| !holding.contains(c))
+            .filter(|c| {
+                doc.features.iter().any(|f| f.component == *c)
+                    || doc.components.iter().any(|x| x.parent == *c && (!dropped.contains(&x.id) || holding.contains(&x.id)))
+                    || doc.occurrences.iter().any(|o| o.parent == *c && (!stale.contains(&o.id) || holding.contains(&o.component)))
+            })
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        holding.extend(more);
+    }
+    for c in &holding {
+        if before.iter().any(|o| o.component == *c && !stale.contains(&o.id)) {
+            continue;
+        }
+        if let Some(o) = before.iter().find(|o| o.component == *c) {
+            stale.remove(&o.id);
+        }
+    }
+    let joints: Vec<(u64, String)> = doc.assembly.joints.iter().map(|j| (j.id, j.name.clone())).collect();
+    if !stale.is_empty() {
+        let gone: Vec<&str> = before.iter().filter(|o| stale.contains(&o.id)).map(|o| o.name.as_str()).collect();
+        warnings.push(format!("the linked file no longer has these placements, so they were removed: {}", gone.join(", ")));
+        doc.remove_pattern_seeds(&stale)?;
+        doc.remove_occurrences(&stale);
+        names = PlacementNames::new(&doc.occurrences);
+    }
+
+    let mut new_members: Vec<u64> = Vec::new();
+    for (k, (place, a)) in plan.places.iter().zip(&at).enumerate() {
+        if deleted.contains(&k) {
+            continue;
+        }
+        let parent = place.parent.and_then(|p| comps.get(p).copied()).unwrap_or(top);
+        let Some(&component) = comps.get(place.slot) else { continue };
+        match a {
+            Some(id) if before.iter().any(|o| o.id == *id) => {
+                // A placement the user moved stays where the user put it.
+                let filed = before.iter().any(|o| o.id == *id && made.as_filed(o));
+                if filed && let Some(o) = doc.occurrences.iter_mut().find(|o| o.id == *id) {
+                    o.transform = place.transform;
+                }
+            }
+            Some(id) => new_members.push(*id),
+            None => {
+                let id = doc.add_occurrence(component, parent, place.transform)?;
+                if let Some(o) = doc.occurrences.iter_mut().find(|o| o.id == id) {
+                    names.note(&o.name);
+                    if let Some(name) = place.name.as_deref().and_then(|wanted| names.take(&o.name, wanted)) {
+                        o.name = name;
+                    }
+                }
+                new_members.push(id);
+            }
+        }
+    }
+    if let Some(group) = doc.assembly.rigid_groups.iter_mut().find(|g| g.component == top) {
+        group.members.extend(new_members);
+    }
+
+    // Each body to its part's component, in that component's frame.
+    let ownable = |doc: &Document, name: &str| doc.body_components.get(name).is_none_or(|c| ours(*c) || comps.contains(c));
+    for (b, name) in built {
+        if !ownable(&*doc, name) {
+            continue;
+        }
+        match plan.bodies.iter().find(|(body, ..)| body == b).and_then(|(_, slot, offset)| Some((*comps.get(*slot)?, *offset))) {
+            Some((component, offset)) => {
+                doc.body_components.insert(name.clone(), component);
+                if solidcraft_doc::is_identity(&offset) {
+                    doc.body_offsets.remove(name);
+                } else {
+                    doc.body_offsets.insert(name.clone(), offset);
+                }
+            }
+            None => {
+                doc.body_components.remove(name);
+                doc.body_offsets.remove(name);
+            }
+        }
+    }
+    let kept_names: BTreeSet<&String> = built.values().chain(doc.features.iter().flat_map(|f| f.body_names.iter())).collect();
+    let gone: BTreeSet<String> = old.names.iter().filter(|n| !n.is_empty() && !kept_names.contains(n) && ownable(&*doc, n)).cloned().collect();
+    doc.body_components.retain(|name, _| !gone.contains(name));
+    doc.forget_bodies(&gone);
+
+    // Parts the file no longer has, parts inside before what holds them.
+    let mut dropped: Vec<u64> = dropped.into_iter().collect();
+    let depth = |doc: &Document, mut c: u64| {
+        let mut n = 0;
+        while n <= MAX_DEPTH {
+            let Some(x) = doc.components.iter().find(|x| x.id == c) else { break };
+            c = x.parent;
+            n += 1;
+        }
+        n
+    };
+    dropped.sort_by_key(|c| std::cmp::Reverse(depth(&*doc, *c)));
+    let (mut removed, mut left) = (Vec::new(), Vec::new());
+    for c in dropped {
+        let Some(name) = doc.components.iter().find(|x| x.id == c).map(|x| x.name.clone()) else { continue };
+        let used = doc.features.iter().any(|f| f.component == c)
+            || doc.components.iter().any(|x| x.parent == c)
+            || doc.occurrences.iter().any(|o| o.component == c || o.parent == c);
+        if !used && doc.remove_component_tree(c).is_ok() {
+            removed.push(name);
+        } else {
+            left.push(name);
+        }
+    }
+    if !removed.is_empty() {
+        warnings.push(format!("the linked file no longer has these parts, so their components were removed: {}", removed.join(", ")));
+    }
+    if !left.is_empty() {
+        warnings.push(format!(
+            "the linked file no longer has these parts; their components stay, without the linked bodies, because the design has features or placements of its own there: {}",
+            left.join(", ")
+        ));
+    }
+    let lost: Vec<&str> = joints.iter().filter(|(id, _)| !doc.assembly.joints.iter().any(|j| j.id == *id)).map(|(_, name)| name.as_str()).collect();
+    if !lost.is_empty() {
+        warnings.push(format!("joints on removed placements were removed: {}", lost.join(", ")));
+    }
+    Ok(warnings)
 }

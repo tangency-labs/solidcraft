@@ -1,0 +1,82 @@
+{
+  "en": {
+    "sdf_export.mesh_paths": "Mesh paths",
+    "sdf_export.mesh_paths_both": "model:// and file://",
+    "sdf_export.mesh_paths_file": "file:// (RViz)",
+    "sdf_export.mesh_paths_help": "How model.sdf names its meshes and images. Gazebo finds model:// through its resource path. RViz reads file://, the full path of the model folder. The last choice writes both: model.sdf with model:// and model_file_uris.sdf with file://.",
+    "sdf_export.mesh_paths_model": "model:// (Gazebo)",
+    "sdf_export.mesh_paths_relative": "Relative to model.sdf",
+    "sdf_export.simple_collisions": "Simple collision shapes",
+    "sdf_export.simple_collisions_help": "Off by default. Each body whose Collision Shape is Automatic collides as the box, cylinder or sphere that fits it best. A simulator computes these much faster than a mesh."
+  },
+  "ar": {
+    "sdf_export.mesh_paths": "مسارات الشبكات",
+    "sdf_export.mesh_paths_both": "model:// و file://",
+    "sdf_export.mesh_paths_file": "file:// (RViz)",
+    "sdf_export.mesh_paths_help": "كيف يسمّي model.sdf شبكاته وصوره. يجد Gazebo مسارات model:// عبر مسار موارده. يقرأ RViz مسارات file://، أي المسار الكامل لمجلد النموذج. الخيار الأخير يكتب الاثنين: model.sdf بمسارات model:// وmodel_file_uris.sdf بمسارات file://.",
+    "sdf_export.mesh_paths_model": "model:// (Gazebo)",
+    "sdf_export.mesh_paths_relative": "نسبةً إلى model.sdf",
+    "sdf_export.simple_collisions": "أشكال تصادم بسيطة",
+    "sdf_export.simple_collisions_help": "معطّل افتراضيًا. كل جسم شكل التصادم له «تلقائي» يتصادم كصندوق أو أسطوانة أو كرة تلائمه أفضل ملاءمة. يحسب المحاكي هذه الأشكال أسرع بكثير من الشبكة."
+  },
+  "de": {
+    "sdf_export.mesh_paths": "Netzpfade",
+    "sdf_export.mesh_paths_both": "model:// und file://",
+    "sdf_export.mesh_paths_file": "file:// (RViz)",
+    "sdf_export.mesh_paths_help": "Wie model.sdf seine Netze und Bilder benennt. Gazebo findet model:// über seinen Ressourcenpfad. RViz liest file://, den vollständigen Pfad des Modellordners. Die letzte Wahl schreibt beides: model.sdf mit model:// und model_file_uris.sdf mit file://.",
+    "sdf_export.mesh_paths_model": "model:// (Gazebo)",
+    "sdf_export.mesh_paths_relative": "Relativ zu model.sdf",
+    "sdf_export.simple_collisions": "Einfache Kollisionsformen",
+    "sdf_export.simple_collisions_help": "Standardmäßig aus. Jeder Körper, dessen Kollisionsform Automatisch ist, kollidiert als der Quader, Zylinder oder die Kugel, die am besten passt. Ein Simulator berechnet diese viel schneller als ein Netz."
+  },
+  "he": {
+    "sdf_export.mesh_paths": "נתיבי רשתות",
+    "sdf_export.mesh_paths_both": "model:// ו-file://",
+    "sdf_export.mesh_paths_file": "file:// (RViz)",
+    "sdf_export.mesh_paths_help": "האופן שבו model.sdf מציין את הרשתות והתמונות שלו. Gazebo מוצא את model:// דרך נתיב המשאבים שלו. RViz קורא file://, הנתיב המלא של תיקיית המודל. הבחירה האחרונה כותבת את שניהם: model.sdf עם model:// ו-model_file_uris.sdf עם file://.",
+    "sdf_export.mesh_paths_model": "model:// (Gazebo)",
+    "sdf_export.mesh_paths_relative": "יחסית ל-model.sdf",
+    "sdf_export.simple_collisions": "צורות התנגשות פשוטות",
+    "sdf_export.simple_collisions_help": "כבוי כברירת מחדל. כל גוף שצורת ההתנגשות שלו היא אוטומטי מתנגש כתיבה, גליל או כדור שמתאימים לו ביותר. סימולטור מחשב אותם מהר הרבה יותר מרשת."
+  },
+  "ja": {
+    "sdf_export.mesh_paths": "メッシュのパス",
+    "sdf_export.mesh_paths_both": "model:// と file://",
+    "sdf_export.mesh_paths_file": "file:// (RViz)",
+    "sdf_export.mesh_paths_help": "model.sdf がメッシュと画像をどう指すかです。Gazebo は model:// をリソースパスから探します。RViz は file://（モデルフォルダーのフルパス）を読みます。最後の選択肢は両方を書き出します。model:// の model.sdf と file:// の model_file_uris.sdf です。",
+    "sdf_export.mesh_paths_model": "model:// (Gazebo)",
+    "sdf_export.mesh_paths_relative": "model.sdf からの相対パス",
+    "sdf_export.simple_collisions": "単純な衝突形状",
+    "sdf_export.simple_collisions_help": "既定ではオフです。衝突形状が自動のボディは、最もよく合う直方体、円柱、球として衝突します。シミュレーターはメッシュよりずっと速く計算できます。"
+  },
+  "ko": {
+    "sdf_export.mesh_paths": "메시 경로",
+    "sdf_export.mesh_paths_both": "model:// 및 file://",
+    "sdf_export.mesh_paths_file": "file:// (RViz)",
+    "sdf_export.mesh_paths_help": "model.sdf가 메시와 이미지를 가리키는 방식입니다. Gazebo는 리소스 경로를 통해 model://을 찾습니다. RViz는 모델 폴더의 전체 경로인 file://을 읽습니다. 마지막 선택은 둘 다 씁니다. model://을 쓴 model.sdf와 file://을 쓴 model_file_uris.sdf입니다.",
+    "sdf_export.mesh_paths_model": "model:// (Gazebo)",
+    "sdf_export.mesh_paths_relative": "model.sdf 기준 상대 경로",
+    "sdf_export.simple_collisions": "단순 충돌 형상",
+    "sdf_export.simple_collisions_help": "기본적으로 꺼져 있습니다. 충돌 형상이 자동인 각 바디는 가장 잘 맞는 상자, 원기둥 또는 구로 충돌합니다. 시뮬레이터는 이를 메시보다 훨씬 빠르게 계산합니다."
+  },
+  "vi": {
+    "sdf_export.mesh_paths": "Đường dẫn lưới",
+    "sdf_export.mesh_paths_both": "model:// và file://",
+    "sdf_export.mesh_paths_file": "file:// (RViz)",
+    "sdf_export.mesh_paths_help": "Cách model.sdf gọi tên lưới và hình ảnh của nó. Gazebo tìm model:// qua đường dẫn tài nguyên của nó. RViz đọc file://, đường dẫn đầy đủ của thư mục mô hình. Lựa chọn cuối ghi cả hai: model.sdf với model:// và model_file_uris.sdf với file://.",
+    "sdf_export.mesh_paths_model": "model:// (Gazebo)",
+    "sdf_export.mesh_paths_relative": "Tương đối với model.sdf",
+    "sdf_export.simple_collisions": "Hình dạng va chạm đơn giản",
+    "sdf_export.simple_collisions_help": "Tắt theo mặc định. Mỗi khối có Hình dạng va chạm là Tự động sẽ va chạm như hộp, hình trụ hoặc hình cầu khớp với nó nhất. Trình mô phỏng tính các hình này nhanh hơn nhiều so với lưới."
+  },
+  "zh": {
+    "sdf_export.mesh_paths": "网格路径",
+    "sdf_export.mesh_paths_both": "model:// 和 file://",
+    "sdf_export.mesh_paths_file": "file:// (RViz)",
+    "sdf_export.mesh_paths_help": "model.sdf 如何指向其网格和图像。Gazebo 通过其资源路径查找 model://。RViz 读取 file://，即模型文件夹的完整路径。最后一个选项两者都写：使用 model:// 的 model.sdf 和使用 file:// 的 model_file_uris.sdf。",
+    "sdf_export.mesh_paths_model": "model:// (Gazebo)",
+    "sdf_export.mesh_paths_relative": "相对于 model.sdf",
+    "sdf_export.simple_collisions": "简单碰撞形状",
+    "sdf_export.simple_collisions_help": "默认关闭。碰撞形状为自动的每个实体，按最贴合它的长方体、圆柱或球体进行碰撞。仿真器计算这些形状比网格快得多。"
+  }
+}

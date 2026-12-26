@@ -445,7 +445,9 @@ pub fn round_reported(v: f64) -> f64 {
     }
     // `:.11e` keeps 12 significant digits; parsing back gives the f64 nearest that decimal,
     // which serializes as the shortest form that reads back to it.
-    format!("{v:.11e}").parse().unwrap_or(v)
+    // `+ 0.0` turns a negative zero (`-0`, `0 * -3`, the negative of a zero parameter) into a plain zero, which a
+    // reply would otherwise print as `-0.0`.
+    format!("{v:.11e}").parse().unwrap_or(v) + 0.0
 }
 
 fn unit(name: &str) -> Option<Value> {
@@ -741,6 +743,40 @@ fn lex(s: &str) -> Result<Vec<Tok>, DocError> {
     Ok(lex_spans(s)?.into_iter().map(|(t, _, _)| t).collect())
 }
 
+/// Why `s`, as someone typed it, looks like a number with a thousands separator, naming what it
+/// would be read as: a space inside the digits is a product, as `2 3` is 6 (`1 000` is 0, `2 500`
+/// is 1000), and a second decimal mark starts a number to multiply by (`1,000.5` is 0.5).
+///
+/// Evaluating reads all of these as before, so that a saved design builds as it did. A command
+/// refuses them where the value is given.
+pub fn thousands_separator(s: &str) -> Option<String> {
+    let toks = lex_spans(s).ok()?;
+    let read = |a: usize, b: usize| -> String { s.get(a..b).unwrap_or_default().chars().map(ascii_form).collect() };
+    toks.windows(2).find_map(|pair| {
+        let [(Tok::Num(before), ps, pe), (Tok::Num(_), st, en)] = pair else { return None };
+        let second = read(*st, *en);
+        if pe == st && second.starts_with('.') {
+            let run: String = s.get(*ps..)?.chars().take_while(|c| matches!(ascii_form(*c), '0'..='9' | '.' | ',')).collect();
+            return Some(format!("bad number `{run}`: a number has one decimal mark, and no thousands separator"));
+        }
+        if !s.get(*pe..*st).is_some_and(|gap| !gap.is_empty() && gap.chars().all(char::is_whitespace)) {
+            return None;
+        }
+        let digits = |t: &str| t.chars().take_while(char::is_ascii_digit).count();
+        let first = read(*ps, *pe);
+        let group = second.split(char::is_whitespace).next().unwrap_or_default();
+        if !(1..=3).contains(&first.len()) || digits(&first) != first.len() || digits(group) != 3 {
+            return None;
+        }
+        let prev = s.get(*ps..*pe)?;
+        let by: f64 = group.replace(',', ".").parse().ok()?;
+        Some(format!(
+            "`{prev} {group}` multiplies {prev} by {group} ({}); for {prev}{group} write the digits without a space, and use `*` to multiply",
+            before * by
+        ))
+    })
+}
+
 /// Is the identifier token at `i` a function's name, called (followed by `(`)?
 fn is_call(toks: &[Tok], i: usize) -> bool {
     matches!(toks.get(i + 1), Some(Tok::Op('(')))
@@ -955,6 +991,25 @@ pub fn is_literal(s: &str) -> bool {
     }
 }
 
+/// `e`'s value when it means the same whatever unit the design is in, `None` when a number in it
+/// is read as a length, an area or a volume without a unit of its own (`max(w, 1)`, `n + 1 mm`
+/// with `n` a count). This is so for every value of the parameters: both branches of an `if`
+/// count, and so does a number that makes no difference now. A result without a unit is the
+/// caller's to read.
+pub fn eval_with_units_given(e: &str, lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> Option<Value> {
+    let unknown = Defaults { len: f64::NAN, area: f64::NAN, vol: f64::NAN, ..Defaults::default() };
+    // A count that is 0 now, and so 0 in every unit, can be another number later: the first of
+    // these that `e` works out with (`w / (n - 1)` has no value at 1, whatever its units).
+    for count in [1.0, 0.5, 2.0] {
+        let counted = |name: &str| lookup(name).map(|v| if v.unitless() && v.v == 0.0 { Value::num(count) } else { v });
+        if eval_with(e, &counted).is_ok() {
+            eval_with_defaults(e, &counted, unknown).ok()?;
+            break;
+        }
+    }
+    eval_with_defaults(e, lookup, unknown).ok()
+}
+
 /// Is the expression a bare number without a unit, like `20`, `-1.5` or `2,5`? A leading `=` only marks
 /// a formula (#4681), so `=20` is the same bare number.
 /// Whether `e` reads a bare number as a length (`w - 0.15`, not `0.5 * Thickness`): its value
@@ -975,6 +1030,14 @@ pub fn is_bare_number(s: &str) -> bool {
 
 /// The millimetres a bare length is in each unit a design can be in (`document.units`).
 const DESIGN_UNIT_SCALES: [f64; 5] = [1.0, 10.0, 1000.0, INCH_MM, FOOT_MM];
+
+/// Whether the value of `e` depends on which of the units a design can be in reads its bare
+/// numbers (`w / max(h, 1)` with lengths `w` and `h`), or has no value in one of them.
+pub fn differs_between_design_units(e: &str, lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> bool {
+    let at = |len: f64| eval_with_defaults(e, lookup, Defaults { len, ..Defaults::default() }).ok().map(|v| v.v);
+    let first = at(1.0);
+    first.is_none() || DESIGN_UNIT_SCALES.iter().any(|len| at(*len) != first)
+}
 
 /// `s` with `unit` written after each bare number that is added to or taken from something
 /// (`w + 1` as `w + 1 mm`), so that it keeps the length it has when a design's units read a bare
@@ -1340,11 +1403,15 @@ impl Parser<'_> {
     }
 }
 
-/// A unit-less number next to a value with these powers, in that value's default unit.
-fn scale_bare(x: Value, dims: Dims, d: Defaults) -> f64 {
+/// A unit-less number next to a value with these powers, in that value's default unit. 0 is 0 in
+/// every unit. A default that is NaN refuses the number ([`eval_with_units_given`]).
+fn scale_bare(x: Value, dims: Dims, d: Defaults) -> Result<f64, DocError> {
     match Kind::of_dims(dims) {
-        Some(k) if x.unitless() => x.v * d.scale(k),
-        _ => x.v,
+        Some(k) if x.unitless() && x.v != 0.0 => {
+            let scale = d.scale(k);
+            if scale.is_nan() { Err(DocError::Expr("a number needs a unit".into())) } else { Ok(x.v * scale) }
+        }
+        _ => Ok(x.v),
     }
 }
 
@@ -1356,7 +1423,7 @@ fn add(a: Value, b: Value, sub: bool, d: Defaults) -> Result<Value, DocError> {
     } else {
         return Err(DocError::Expr(format!("cannot {} {} and {}", if sub { "subtract" } else { "add" }, a.describe(), b.describe())));
     };
-    let (x, y) = (scale_bare(a, dims, d), scale_bare(b, dims, d));
+    let (x, y) = (scale_bare(a, dims, d)?, scale_bare(b, dims, d)?);
     Ok(Value::with_dims(if sub { x - y } else { x + y }, dims))
 }
 
@@ -1383,7 +1450,7 @@ fn modulo(a: Value, b: Value, d: Defaults) -> Result<Value, DocError> {
     if !(a.unitless() || b.unitless() || a.same_dims(&b)) {
         return Err(DocError::Expr(format!("cannot take {} modulo {}", a.describe(), b.describe())));
     }
-    let (x, y) = (scale_bare(a, dims, d), scale_bare(b, dims, d));
+    let (x, y) = (scale_bare(a, dims, d)?, scale_bare(b, dims, d)?);
     if y == 0.0 {
         return Err(DocError::Expr("modulo by zero".into()));
     }
@@ -1512,7 +1579,7 @@ fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
         "floor" | "ceil" | "round" | "trunc" => {
             let a = one()?;
             // Round in the value's own default unit (round(2.4 in) = 2 in for an inch parameter).
-            let scale = scale_bare(Value::num(1.0), a.dims(), d);
+            let scale = scale_bare(Value::num(1.0), a.dims(), d)?;
             let x = if scale != 0.0 { a.v / scale } else { a.v };
             // Unit conversions leave a rounding error of an ulp or two (`3 in / 1 in` is
             // 2.9999999999999996): a value that close to a whole number is that number, so `floor`
@@ -1944,7 +2011,8 @@ fn circular(names: &[&str]) -> DocError {
     } else {
         names.iter().copied().chain([first]).collect::<Vec<_>>().join(" → ")
     };
-    DocError::Expr(format!("circular reference: {path}"))
+    let itself = if names.len() == 1 { " (a parameter can't use itself)" } else { "" };
+    DocError::Expr(format!("circular reference: {path}{itself}"))
 }
 
 /// One parameter's value: its expression in its unit, with the values of the parameters it
@@ -2013,6 +2081,40 @@ mod tests {
         ParamDef { name: n.into(), expr: e.into(), unit: u.into() }
     }
 
+    /// What an expression means without the design's unit, whatever the values are: a number that
+    /// makes no difference now (`max(w, 1)`, the branch not taken, two lengths compared first)
+    /// still needs its unit, and a count, a factor and a 0 don't.
+    #[test]
+    fn units_are_given_or_not_whatever_the_values_are() {
+        let look = |name: &str| match name {
+            "w" => Ok(Value::length(10.0)),
+            "v" => Ok(Value::length(5.0)),
+            "n" => Ok(Value::num(0.0)),
+            _ => Err(DocError::Expr(format!("unknown parameter `{name}`"))),
+        };
+        for (e, want) in [("w + 1 mm", 11.0), ("2 * w", 20.0), ("max(w, 0)", 10.0), ("if(gt(w, 0), w, 0)", 10.0), ("pow(w / 1 mm, 2) * 1 mm", 100.0)]
+        {
+            assert_eq!(eval_with_units_given(e, &look), Some(Value::length(want)), "{e}");
+        }
+        assert_eq!(eval_with_units_given("n + 1", &look), Some(Value::num(1.0)));
+        // No value where the count is 1: that says nothing of the units (#39398).
+        assert_eq!(eval_with_units_given("w / (n - 1)^2", &look), Some(Value::length(10.0)));
+        for e in [
+            "w / (n - 1)^2 + 1",
+            "w + 1",
+            "max(w, 1)",
+            "if(gt(w, 3), w, 0)",
+            "if(gt(w, v), w, if(gt(v, 3), 0, w))",
+            "if(1, w, 7)",
+            "w + n",
+            "sqrt(w * w + 1)",
+            "w % 3",
+            "round(w)",
+        ] {
+            assert_eq!(eval_with_units_given(e, &look), None, "{e}");
+        }
+    }
+
     /// `Kind::ALL` lists every kind once: a new kind fails to build in this match, which counts
     /// them, so it can't be left out of `ALL` (where `of_dims` would never find it).
     #[test]
@@ -2061,6 +2163,59 @@ mod tests {
         for (bad, refusal) in [("1 $ 2", "unexpected `$`"), ("2 = 3", "unexpected `=`")] {
             let e = ev(bad, Kind::Unitless).unwrap_err().to_string();
             assert!(e.ends_with(refusal), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_thousands_separator_is_refused_not_read_as_another_number() {
+        // A space inside the digits is a product (`2 3` is 6), which reads 0 for `1 000` and 1000
+        // for `2 500`; a point after a decimal comma multiplies by a fraction (`1,000.5` is 0.5).
+        // Full-width digits are the digits they look like, in either group: `２ 500` was read as a
+        // product (1000), `2 ５００` was refused.
+        for typed in [
+            "1 000",
+            "2 500",
+            "12 345",
+            "1 000 mm",
+            "1\u{a0}000",
+            "1\u{3000}000",
+            "width + 1 000",
+            "max(1 000, 5)",
+            "\u{ff12} 500",
+            "2 \u{ff15}\u{ff10}\u{ff10}",
+            "\u{ff11}\u{ff12} 345",
+        ] {
+            let why = thousands_separator(typed).unwrap_or_default();
+            assert!(why.contains("multiplies") && why.contains("write the digits without a space"), "{typed}: {why}");
+        }
+        let why = thousands_separator("1 000").unwrap_or_default();
+        assert!(why.contains("`1 000` multiplies 1 by 000 (0)"), "{why}");
+        let why = thousands_separator("2 500").unwrap_or_default();
+        assert!(why.contains("`2 500` multiplies 2 by 500 (1000)"), "{why}");
+        for typed in ["1,000.5", "1,234.5", "1e3.5", "2,5.5 mm"] {
+            let why = thousands_separator(typed).unwrap_or_default();
+            assert!(why.contains("one decimal mark"), "{typed}: {why}");
+        }
+        // A saved design holds some of these: they evaluate as they always did.
+        for (saved, value) in [("1 000", 0.0), ("2 500", 1000.0), ("3 125", 375.0), ("1,000.5", 0.5)] {
+            assert_eq!(ev(saved, Kind::Unitless).ok(), Some(value), "{saved}");
+        }
+        let why = thousands_separator("2 500.5 mm").unwrap_or_default();
+        assert!(why.contains("for 2500.5"), "{why}");
+        // What was a product on purpose stays one.
+        for (typed, value) in [
+            ("2 3", 6.0),
+            ("10 5", 50.0),
+            ("1 1000", 1000.0),
+            ("1000 000", 0.0),
+            ("2 * 500", 1000.0),
+            ("1 / 000.5", 2.0),
+            ("2 007/8", 2.875),
+            ("1,000", 1.0),
+            ("1.000", 1.0),
+        ] {
+            assert_eq!(ev(typed, Kind::Unitless).ok(), Some(value), "{typed}");
+            assert_eq!(thousands_separator(typed), None, "{typed}");
         }
     }
 
@@ -3018,6 +3173,8 @@ mod tests {
         assert_eq!(round_reported(1.0000000000001), 1.0);
         // Zero and non-finite values pass through.
         assert_eq!(round_reported(0.0), 0.0);
+        // A negative zero is reported as a plain zero.
+        assert!(round_reported(-0.0).is_sign_positive());
         assert!(round_reported(f64::INFINITY).is_infinite());
         assert!(round_reported(f64::NAN).is_nan());
     }

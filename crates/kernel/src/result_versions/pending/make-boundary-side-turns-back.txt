@@ -1,0 +1,1 @@
+make: a boundary surface with G1 or G2 whose control net doubled back on itself beside a side is built with a shorter tangent there (#37172)
