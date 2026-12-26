@@ -312,6 +312,7 @@ fn every_selection_kind_is_taken() {
         json!({"type": "construction_point", "name": "P"}),
         json!({"type": "axis", "name": "X"}),
         json!({"type": "vertex", "body": "A", "point": [0, 0, 0]}),
+        json!({"type": "cut_face", "body": "A", "plane": 1, "point": [1, 2, 3]}),
     ];
     let schema = input_schema_for::<SelectSetParams>();
     let schema = schema.as_value();
