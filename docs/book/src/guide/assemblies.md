@@ -363,7 +363,9 @@ The same works from commands, scripts and agents:
 `set` decides on a pair: `accepted`, `to_fix` or `open`. Contacts marked as intended before are
 accepted ones. Each side is a body or an occurrence, which means every body in it; a decision for
 the two bodies counts over one for an occurrence they are in. `save_check` checks the whole design
-and saves what it finds. With `review: true` the check says of each pair what became of it since:
+and saves what it finds, with the settings it ran with. `inspect.clearance` with `review: true` then
+says of each pair what became of it since. Settings you leave out, or give as `null`, are the saved
+check's, so that both look for the same; only `skip_within: null` means that no pair is skipped.
 
 | State | Meaning |
 |---|---|
