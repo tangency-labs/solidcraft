@@ -3853,6 +3853,60 @@ fn sloped_edges_with_narrow_ends() -> (Body, [[f64; 3]; 4]) {
     (body, picks)
 }
 
+/// Each chamfer plane contains the two setback points in a perpendicular section and
+/// extends along the original ridge. At the right front ridge, `dx/dy = 1/4` and
+/// `dz/dy = 3/8`. Reflections supply the directions for the other three ridges.
+fn check_sloped_chamfer_planes(
+    record: &solidcore_record::brep::Brep,
+    picks: &[[f64; 3]],
+    distance: f64,
+) {
+    use solidcore::math::Vec3;
+    use solidcore_record::brep::Surface;
+
+    let along = Vec3::new(0.25, 1.0, 0.375);
+    let into_wall = along.cross(Vec3::new(1.0, -0.25, 0.0)).unitize().unwrap();
+    let into_top = Vec3::new(0.0, -0.375, 1.0).cross(along).unitize().unwrap();
+    for &[x, y, z] in picks {
+        let reflect = |v: Vec3| {
+            Vec3::new(
+                if x < 2.5 { -v.x } else { v.x },
+                if y > 5.0 { -v.y } else { v.y },
+                v.z,
+            )
+        };
+        let pick = Point3::new(x, y, z);
+        let wall = pick + reflect(into_wall) * distance;
+        let top = pick + reflect(into_top) * distance;
+        let face_count = record
+            .faces
+            .iter()
+            .filter(|f| {
+                let Surface::Plane {
+                    origin,
+                    u_axis,
+                    v_axis,
+                } = f.surface
+                else {
+                    return false;
+                };
+                let origin = Point3::from_array(origin);
+                let normal = Vec3::from_array(u_axis)
+                    .cross(Vec3::from_array(v_axis))
+                    .unitize()
+                    .unwrap();
+                [wall, top, wall + reflect(along)]
+                    .iter()
+                    .all(|p| (*p - origin).dot(normal).abs() < 1e-8)
+            })
+            .count();
+        assert_eq!(
+            face_count, 1,
+            "chamfer plane at {pick:?}, distance {distance}"
+        );
+    }
+}
+
 /// At fixed `y`, the original section has width `2 x_right(y) - 5` and height `h(y)`.
 /// For the right front ridge, the cut plane `n·p = c` lies at the asked setback on both supports.
 /// It removes a triangle of area `max(0, n·(x_right, y, h) - c)^2 / (2 n_x n_z)`.
@@ -3887,6 +3941,7 @@ fn separate_chamfers_run_past_narrow_end_faces_together() {
                 .faces
                 .iter()
                 .all(|f| matches!(f.surface, solidcore_record::brep::Surface::Plane { .. })));
+            check_sloped_chamfer_planes(&record, &picks[..count], distance);
             let measured = body.volume(1e-12).unwrap();
             assert!((measured - volume).abs() < 1e-8, "{measured} vs {volume}");
         }
