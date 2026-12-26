@@ -408,7 +408,7 @@ pub(super) fn unbuilt_body<'a>(s: &'a Session, name: &str) -> Option<(&'a str, &
     let definitions = s.model.state();
     let placements = s.doc.placements();
     let names = |f: &solidcraft_doc::Feature| {
-        f.body_names.iter().any(|own| {
+        f.body_names.iter().chain(&f.kept_names).chain(&f.split_names).any(|own| {
             own == name || placements.iter().any(|(c, path, _)| *c == f.component && s.doc.world_body_name(&definitions, own, *c, path) == name)
         })
     };
