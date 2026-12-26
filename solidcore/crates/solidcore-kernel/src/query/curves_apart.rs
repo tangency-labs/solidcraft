@@ -67,6 +67,10 @@ const FOLLOWED: usize = 256;
 /// How much the distances round a step differ at least, mm, for a peak to be looked for in it: less
 /// is what is left of two curves as far apart all along.
 const FLAT: f64 = 1e-9;
+/// How much the way the distance changes at both ends of a step may add to the mean of the two, as a
+/// part of it: with more, the distance bends too much in the step for that to tell, or it is so
+/// small that rounding turns the way across.
+const SURE_BULGE: f64 = 0.125;
 /// What a golden-section step keeps of its bracket.
 const GOLDEN: f64 = 0.618_033_988_749_894_9;
 
@@ -567,7 +571,9 @@ impl Walk<'_> {
 ///
 /// The largest distance is the largest at a station, or at a peak between two of them, wherever
 /// one may be larger (`follow_the_largest`). The mean takes the distance from one station to the
-/// next as it is at both and as fast as it changes there.
+/// next as it is at both and as fast as it changes there, or as it is in the middle too where that
+/// tells too little: where the distance turns sharply, and where the two curves meet or lie on each
+/// other.
 ///
 /// # Errors
 ///
@@ -641,21 +647,36 @@ pub fn curves_apart(
     for (from, to) in stations.iter().zip(stations.iter().skip(1)) {
         if from.at.piece == to.at.piece && from.at.compared && to.at.compared {
             let step = to.at.step;
-            let slopes = match of(from.at.piece) {
-                Some(walk) => walk.slope(from, true)?.zip(walk.slope(to, false)?),
-                None => None,
-            };
-            // What a cubic with these ends and slopes has more than the straight line between them.
-            let bulge = slopes.map_or(0.0, |(first, last)| step * (first - last) / 12.0);
-            let mean = 0.5 * (from.at.distance + to.at.distance) + bulge;
+            let ends = 0.5 * (from.at.distance + to.at.distance);
+            let mut mean = ends;
+            if let Some(walk) = of(from.at.piece) {
+                let slopes = walk.slope(from, true)?.zip(walk.slope(to, false)?);
+                // What a cubic with these ends and slopes has more than the straight line between
+                // them.
+                let bulge = slopes.map(|(first, last)| step * (first - last) / 12.0);
+                match bulge.filter(|more| more.abs() <= SURE_BULGE * ends) {
+                    Some(more) => mean += more,
+                    None => {
+                        let middle = walk.on(from, 0.5 * step)?.at;
+                        if middle.compared {
+                            mean = (ends + 2.0 * middle.distance) / 3.0;
+                        }
+                    }
+                }
+            }
             compared += step;
-            sum += step * mean.max(0.0);
+            sum += step * mean;
         }
     }
     let stations: Vec<ApartStation> = stations.into_iter().map(|s| s.at).collect();
+    let top = largest(stations.iter());
+    let most = top
+        .and_then(|top| stations.get(top))
+        .map_or(f64::INFINITY, |s| s.distance);
     Ok(CurvesApart {
-        largest: largest(stations.iter()),
-        mean: (compared > 0.0).then(|| sum / compared),
+        largest: top,
+        // No mean is over the largest, whatever rounding makes of two curves as far apart all along.
+        mean: (compared > 0.0).then(|| (sum / compared).min(most)),
         stations,
         length,
         compared,
@@ -916,6 +937,86 @@ mod tests {
         for s in &g.stations {
             near(s.distance, 20.5 - (400.25 - s.point.x).sqrt(), 1e-9);
         }
+    }
+
+    /// Two curves on each other are nowhere apart, in the mean as at the farthest place: what
+    /// rounding leaves between them points anywhere, also along them. Each is measured against
+    /// itself run the other way or from another start, and a line against one that runs on past it.
+    #[test]
+    fn curves_on_each_other_have_no_mean_distance() {
+        let on = |s: f64| [12.7 + 187.3 * s, -45.1 + 91.9 * s, 291.839 - 33.7 * s];
+        let slanted = Frame {
+            origin: [160.162, -128.983, 291.839],
+            x_axis: [0.36, 0.48, -0.8],
+            y_axis: [-0.8, 0.6, 0.0],
+        };
+        let circle = |range: [f64; 2]| {
+            let (frame, radius) = (slanted.clone(), 37.3);
+            (Record::Circle { frame, radius }, range)
+        };
+        let mut points = vec![
+            [12.7, -45.1, 291.839],
+            [71.3, 60.2, 250.4],
+            [140.9, -80.6, 233.1],
+            [200.0, 46.8, 258.139],
+        ];
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let spline = |points: &[[f64; 3]]| {
+            let (knots, points) = (knots.clone(), points.to_vec());
+            (Record::Spline { knots, points }, [0.0, 1.0])
+        };
+        let there = spline(&points);
+        points.reverse();
+        for (a, b) in [
+            (line(on(0.0), on(1.0)), line(on(0.0), on(1.0))),
+            (line(on(0.0), on(1.0)), line(on(1.0), on(0.0))),
+            (line(on(0.0), on(1.0)), line(on(-0.37), on(1.21))),
+            (circle([0.0, 2.0 * PI]), circle([0.0, 2.0 * PI])),
+            (circle([0.0, 2.0 * PI]), circle([1.1, 1.1 + 2.0 * PI])),
+            (circle([0.3, 2.9]), circle([0.1, 3.7])),
+            (there.clone(), there.clone()),
+            (there, spline(&points)),
+        ] {
+            let g = apart(&[a], &[b], None);
+            let (mean, largest) = (g.mean.unwrap(), top(&g).distance);
+            near(largest, 0.0, 1e-6);
+            assert!(mean <= largest, "{mean} over {largest}");
+            near(g.compared, g.length, 1e-9);
+        }
+    }
+
+    /// However little two lines are apart, the mean is that distance, to what rounding leaves.
+    #[test]
+    fn lines_a_little_apart_are_so_in_the_mean() {
+        // (-0.8, 0.6, 0) is square to the way of both.
+        let on = |s: f64, off: f64| {
+            [
+                12.7 + 72.0 * s - 0.8 * off,
+                -45.1 + 96.0 * s + 0.6 * off,
+                291.839 - 160.0 * s,
+            ]
+        };
+        for off in [1e-10, 1e-8, 1e-7, 1e-6, 1e-5, 1e-3, 0.3] {
+            let a = [line(on(0.0, 0.0), on(1.0, 0.0))];
+            let g = apart(&a, &[line(on(-0.2, off), on(1.3, off))], None);
+            near(top(&g).distance, off, 1e-12);
+            near(g.mean.unwrap(), off, 1e-12 + (0.02 * off).min(2e-9));
+        }
+    }
+
+    /// A curve that crosses another or touches it counts as it lies there too: a line from 0.1 on
+    /// one side of a flat one to 0.1 on the other is 0.05 away in the mean, and an arc of radius 5
+    /// that touches a line is 5 (1 - cos t) from it at the angle t, over 0.4 rad to either side
+    /// 5 (1 - sin 0.4 / 0.4) in the mean.
+    #[test]
+    fn a_curve_that_meets_another_counts_as_it_lies() {
+        let flat = [line([-41.0, 0.0, 0.0], [41.0, 0.0, 0.0])];
+        let over = [line([-20.0, 0.0, -0.1], [20.0, 0.0, 0.1])];
+        near(apart(&over, &flat, None).mean.unwrap(), 0.05, 5e-6);
+        let level = [line([5.0, -20.0, 0.0], [5.0, 20.0, 0.0])];
+        let g = apart(&[arc(0.0, 5.0, [-0.4, 0.4])], &level, None);
+        let mean = 5.0 * (1.0 - crate::math::det::sin(0.4) / 0.4);
+        near(g.mean.unwrap(), mean, 1e-6);
     }
 
     /// Past the end of a shorter curve nothing is compared: 30 of 50, and the 0.01 past the end
