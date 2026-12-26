@@ -320,15 +320,25 @@ fn step_import_nested(doc: &Document, comp: u64, link: &DesignLink) -> bool {
 /// Whether the linked STEP import of `link` skips no placement, as a flattened import
 /// (`flatten: true`) never does: it builds every body where the file places it, with no
 /// components below it to show a later placement of a part. The stored skip list says so, and
-/// a save without linked bodies keeps it (only the STEP text is left out). A nested import whose
+/// a save without linked bodies keeps it (only the STEP text is left out). It may still hold the
+/// file's templates, each a whole root product. A nested import whose
 /// file placed no part twice skips nothing either; [`step_import_nested`] tells it apart.
 fn step_import_flat(doc: &Document, link: &DesignLink) -> bool {
-    doc.feature(link.feature).is_some_and(|f| matches!(&f.kind, FeatureKind::Import { skip, .. } if skip.is_empty()))
+    doc.feature(link.feature).is_some_and(|f| match &f.kind {
+        FeatureKind::Import { skip, .. } if skip.is_empty() => true,
+        FeatureKind::Import { skip, components, .. } => {
+            let (built, templates): (Vec<_>, Vec<_>) = components.iter().partition(|root| root.builds_any(skip));
+            !built.is_empty()
+                && templates.iter().all(|root| root.children.is_empty())
+                && skip.len() == templates.iter().map(|root| root.bodies.len()).sum::<usize>()
+        }
+        _ => false,
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 struct StepImportMode {
-    /// Keep every placement unskipped (`skip.is_empty()`).
+    /// Keep every placement unskipped ([`step_import_flat`]).
     flat_skip: bool,
     /// Use [`solidcraft_io::flat_body_names`] (`flatten: true`: no child components under the link).
     flat_names: bool,
@@ -336,6 +346,10 @@ struct StepImportMode {
     body_index: Option<usize>,
     /// Read by cadmpeg (`reader: cadmpeg`): the only reader whose STEP import holds records.
     cadmpeg: bool,
+    /// Build the file's templates too ([`solidcraft_kernel::StepImport::template_bodies`]), as
+    /// releases that did not know them did: the import holds bodies of every one of its several root
+    /// products. The design may use those bodies, and its components sit below one of those roots.
+    templates: bool,
 }
 
 fn step_import_mode(doc: &Document, comp: u64, link: &DesignLink) -> StepImportMode {
@@ -346,11 +360,14 @@ fn step_import_mode(doc: &Document, comp: u64, link: &DesignLink) -> StepImportM
     // show a later placement of a part (#37184).
     let flat_skip = step_import_flat(doc, link) && !step_import_nested(doc, comp, link);
     let flat_names = flat_skip && !doc.components.iter().any(|c| c.parent == comp);
-    let (body_index, cadmpeg) = match doc.feature(link.feature).map(|f| &f.kind) {
-        Some(FeatureKind::Import { body_index, records, .. }) => (*body_index, records.is_some()),
-        _ => (None, false),
+    let (body_index, cadmpeg, templates) = match doc.feature(link.feature).map(|f| &f.kind) {
+        Some(FeatureKind::Import { body_index, records, components, skip, .. }) => {
+            let every_root = components.len() > 1 && components.iter().all(|root| root.builds_any(skip) || !root.builds_any(&[]));
+            (*body_index, records.is_some(), every_root)
+        }
+        _ => (None, false, false),
     };
-    StepImportMode { flat_skip, flat_names, body_index, cadmpeg }
+    StepImportMode { flat_skip, flat_names, body_index, cadmpeg, templates }
 }
 
 /// `design`, the copy of `doc` a save writes, without the bodies of its linked designs and
@@ -2853,11 +2870,18 @@ fn source_bodies(
     let reader = if mode.cadmpeg { solidcraft_io::StepReader::Cadmpeg } else { solidcraft_io::StepReader::SolidCraft };
     let mut feature = solidcraft_io::step_import_feature_selection(bytes, &shown, parsed_names, reader, mode.body_index)
         .map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
+    if mode.templates && !feature.import.template_bodies.is_empty() {
+        // A copy, so the shared import other reads of the same file find is not changed.
+        let mut import = (*feature.import).clone();
+        import.template_bodies.clear();
+        feature.import = std::sync::Arc::new(import);
+    }
     // Assembly body slots and offsets are retained by the Import feature, like body names.
     // Repeated placements must remain skipped rather than being imported a second time, where
     // components below the link's show them; a flattened import has none, and builds them all.
     if let FeatureKind::Import { skip, .. } = &mut feature.kind {
-        *skip = if mode.flat_skip { Vec::new() } else { super::file::import::step_skip(&feature.import) };
+        let import = &feature.import;
+        *skip = if mode.flat_skip { super::file::import::template_skip(import) } else { super::file::import::step_skip(import) };
     }
     if mode.flat_names {
         feature.body_names = solidcraft_io::flat_body_names(&feature.import, &feature.body_names);

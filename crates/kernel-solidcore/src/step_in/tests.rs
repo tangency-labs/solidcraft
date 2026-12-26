@@ -14,6 +14,7 @@ fn recent_step_lookups_survive_more_than_four_live_imports() {
         Arc::new(StepImport {
             bodies: Vec::new(),
             tree: Vec::new(),
+            template_bodies: Vec::new(),
             warnings: Vec::new(),
             report: ImportReport::default(),
             schema: String::new(),
@@ -12040,6 +12041,62 @@ fn mapped_template_product_adds_no_standalone_cube() {
     assert_eq!(imp.tree.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["row"]);
 }
 
+/// [`mapped_cube_row`] with "row" placed in the assembly "machine".
+fn assembled_cube_row(extra: &str) -> String {
+    mapped_cube_row(&format!(
+        "{extra}\
+         #9001=PRODUCT('machine','machine','',(#80));\n\
+         #9002=PRODUCT_DEFINITION_FORMATION('','',#9001);\n\
+         #9003=PRODUCT_DEFINITION('design','',#9002,#82);\n\
+         #9004=PRODUCT_DEFINITION_SHAPE('','',#9003);\n\
+         #9005=SHAPE_REPRESENTATION('machine',(#4000),$);\n\
+         #9006=SHAPE_DEFINITION_REPRESENTATION(#9004,#9005);\n\
+         #9007=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','row:1','',#9003,#85,$);\n"
+    ))
+}
+
+/// An assembly file's template is read, since saved designs count its body, but reported: its
+/// standalone cube, on the first of the row's three, is the one a new import leaves out.
+#[test]
+fn mapped_template_product_of_an_assembly_is_reported() {
+    let text = assembled_cube_row(MAPPED_CUBE_PRODUCT);
+    let imp = step_import(&text).unwrap();
+    assert_eq!(imp.bodies.len(), 4, "{:?}", imp.warnings);
+    let [template] = imp.template_bodies[..] else { panic!("one template body: {:?}", imp.template_bodies) };
+    assert_eq!(imp.bodies[template].path, ["cube"]);
+    let mut xs: Vec<f64> = imp.bodies.iter().enumerate().filter(|(k, _)| *k != template).map(|(_, b)| measure(&b.body).unwrap().bbox.min.x).collect();
+    xs.sort_by(f64::total_cmp);
+    assert_eq!(xs.len(), 3);
+    for (x, want) in xs.iter().zip([0.0, 30.0, 60.0]) {
+        assert!((x - want).abs() < 1e-6, "{xs:?}");
+    }
+    assert_eq!(imp.tree.len(), 2);
+    assert_eq!(imp.placed_roots().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["machine"]);
+    let kept = super::store::decode(&super::store::encode(&imp).unwrap()).unwrap();
+    assert_eq!(kept.template_bodies, imp.template_bodies);
+    // The one body someone asks for is never left out.
+    let selected = step_import_selection_shared(&text, Some(template)).unwrap();
+    assert_eq!((selected.bodies.len(), selected.template_bodies.len()), (1, 0));
+}
+
+/// Beside an assembly, a product with a shape nothing maps is no template, and neither is one that
+/// no other product uses at all: both stay, or their parts would be lost.
+#[test]
+fn a_product_an_assembly_does_not_place_is_no_template() {
+    let spare = format!(
+        "{MAPPED_CUBE_PRODUCT}#102=MANIFOLD_SOLID_BREP('Spare',#100);\n\
+         #62=SHAPE_REPRESENTATION('spare',(#102),$);\n\
+         #96=SHAPE_DEFINITION_REPRESENTATION(#94,#62);\n"
+    );
+    let unused = assembled_cube_row(MAPPED_CUBE_PRODUCT).replace("(#5003,#5013,#5023,#5033,#4000)", "(#101,#4000)");
+    for (text, bodies) in [(assembled_cube_row(&spare), 5), (unused, 2)] {
+        let imp = step_import(&text).unwrap();
+        assert_eq!(imp.bodies.len(), bodies, "{:?}", imp.warnings);
+        assert!(imp.template_bodies.is_empty(), "{:?}", imp.template_bodies);
+        assert_eq!(imp.placed_roots().count(), 2);
+    }
+}
+
 #[test]
 fn repeated_mapped_placements_count_toward_the_discovery_limit() {
     let text = mapped_cube_row(MAPPED_CUBE_PRODUCT);
@@ -14173,7 +14230,7 @@ fn a_kept_import_reuses_exact_mass_properties_bounds_and_step_reading_across_val
     {
         let mut entries = store.entries.lock().unwrap();
         for bytes in entries.values_mut() {
-            *bytes = b"SCSTEPI4corrupt".to_vec();
+            *bytes = b"SCSTEPI5corrupt".to_vec();
         }
     }
     let recovered = super::with_import_store(store.clone(), || step_import_shared(&text)).unwrap();

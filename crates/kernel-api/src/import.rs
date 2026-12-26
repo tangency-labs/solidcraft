@@ -43,6 +43,14 @@ pub struct StepNode {
     pub children: Vec<StepNode>,
 }
 
+impl StepNode {
+    /// Does an import that leaves out the bodies `skip` build one of this product's, or of a
+    /// product below it?
+    pub fn builds_any(&self, skip: &[u64]) -> bool {
+        self.bodies.iter().any(|b| !skip.contains(&(*b as u64))) || self.children.iter().any(|c| c.builds_any(skip))
+    }
+}
+
 /// A solid of a product that was not imported: its place among the product's solids in file
 /// order (the imported ones are `bodies`, in that order, around it), and its STEP item.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -250,6 +258,11 @@ pub struct StepImport<B, C> {
     pub bodies: Vec<ImportedBody<B>>,
     /// Root products (an assembly tree; a plain part is a single root).
     pub tree: Vec<StepNode>,
+    /// The bodies, in order, of an assembly file's root products that are only templates: other
+    /// products place their shape with mapped items, and the file places the product nowhere. They
+    /// stay in `bodies` and `tree`, so the body indices a saved design keeps stay true; a new import
+    /// does not build them. Empty when one body was selected, or when nothing else came in.
+    pub template_bodies: Vec<usize>,
     /// What could not be read (unsupported entities, faces left out…).
     pub warnings: Vec<String>,
     /// The same, by kind and part, with what came in of the file's parts: for a summary in words.
@@ -276,6 +289,15 @@ pub struct StepImport<B, C> {
     pub time_stamp: String,
     /// FILE_NAME authorization.
     pub authorization: String,
+}
+
+impl<B, C> StepImport<B, C> {
+    /// The root products of the file but those that are only templates ([`Self::template_bodies`]).
+    pub fn placed_roots(&self) -> impl Iterator<Item = &StepNode> {
+        self.tree.iter().filter(|root| {
+            root.bodies.is_empty() || !root.children.is_empty() || !root.bodies.iter().all(|b| self.template_bodies.binary_search(b).is_ok())
+        })
+    }
 }
 
 /// A body read from a STEP file. `B` is the kernel's body.

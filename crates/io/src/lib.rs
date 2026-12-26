@@ -875,13 +875,18 @@ pub(crate) fn restated_import_feature(
         })
         .collect();
     // A FreeCAD body's hidden intermediate shapes are not built (unless nothing else is).
+    // Nor is a product an assembly file only keeps as the template of parts it places elsewhere.
     let hidden = native_cad::hidden_items(file, bytes, &text);
-    let skip: Vec<u64> = imp.bodies.iter().zip(0u64..).filter(|(b, _)| hidden.contains(&b.source_item)).map(|(_, i)| i).collect();
+    let left_out = |(k, b): (usize, &solidcraft_kernel::ImportedBody)| {
+        (hidden.contains(&b.source_item) || imp.template_bodies.binary_search(&k).is_ok()).then_some(k as u64)
+    };
+    let skip: Vec<u64> = imp.bodies.iter().enumerate().filter_map(left_out).collect();
     let skip = if skip.len() == imp.bodies.len() { Vec::new() } else { skip };
     // A body the STEP file itself marks invisible is still built, and starts hidden.
     let invisible: Vec<bool> = imp.bodies.iter().map(|b| b.hidden).collect();
     // The root product's name; else the only body's name; else the file name.
-    let name = match (imp.tree.as_slice(), body_names.as_slice()) {
+    let roots: Vec<_> = imp.placed_roots().collect();
+    let name = match (roots.as_slice(), body_names.as_slice()) {
         _ if body_index.is_some() && !imp.report.single_root => stem,
         ([root], _) if !generic_name(&root.name) => root.name.clone(),
         (_, [only]) if !generic_name(only) => only.clone(),

@@ -901,6 +901,123 @@ fn a_flattened_step_assembly_is_one_component_of_bodies_where_the_file_places_th
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `machine.step`: the assembly "machine" places "row" once, and "row" shows a 10 mm cube at each
+/// `x`, all mapped items of the product "cube", which the file places nowhere.
+fn templated_file(dir: &std::path::Path, xs: &[u32]) -> String {
+    let cube = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let products = [ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
+        name: "cube".into(),
+        bodies: vec![ExportBody { name: "cube".into(), body: &cube, color: None }],
+        children: Vec::new(),
+    }];
+    let text = step_export_products(&products, 0, &StepHeader::default()).unwrap();
+    // The entity of `kind` in the exported text, `#n`.
+    let id = |kind: &str| text.lines().find(|l| l.contains(&format!("={kind}("))).and_then(|l| l.split('=').next()).unwrap().to_string();
+    let (shape, context, definition) = (id("ADVANCED_BREP_SHAPE_REPRESENTATION"), id("PRODUCT_CONTEXT"), id("PRODUCT_DEFINITION_CONTEXT"));
+    let mut more = String::from("#9000=CARTESIAN_POINT('',(0.,0.,0.));\n#9001=AXIS2_PLACEMENT_3D('',#9000,$,$);\n");
+    more += &format!("#9002=REPRESENTATION_MAP(#9001,{shape});\n");
+    let mut items = String::new();
+    for (k, x) in xs.iter().enumerate() {
+        let n = 9100 + 3 * k;
+        more += &format!("#{n}=CARTESIAN_POINT('',({x}.,20.,0.));\n#{}=AXIS2_PLACEMENT_3D('',#{n},$,$);\n", n + 1);
+        more += &format!("#{}=MAPPED_ITEM('',#9002,#{});\n", n + 2, n + 1);
+        items += &format!("#{},", n + 2);
+    }
+    for (n, name, items) in [(9010, "row", items.as_str()), (9020, "machine", "")] {
+        more += &format!("#{n}=PRODUCT('{name}','{name}','',({context}));\n#{}=PRODUCT_DEFINITION_FORMATION('','',#{n});\n", n + 1);
+        more += &format!("#{}=PRODUCT_DEFINITION('design','',#{},{definition});\n", n + 2, n + 1);
+        more += &format!("#{}=PRODUCT_DEFINITION_SHAPE('','',#{});\n#{}=SHAPE_REPRESENTATION('{name}',({items}#9001),$);\n", n + 3, n + 2, n + 4);
+        more += &format!("#{}=SHAPE_DEFINITION_REPRESENTATION(#{},#{});\n", n + 5, n + 3, n + 4);
+    }
+    more += "#9030=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','row:1','',#9022,#9012,$);\nENDSEC;\nEND-ISO";
+    let path = dir.join("machine.step").to_string_lossy().to_string();
+    std::fs::write(&path, text.replace("ENDSEC;\nEND-ISO", &more)).unwrap();
+    path
+}
+
+/// The boxes of the 10 mm cubes [`templated_file`] places at `xs`, `y` along Y, sorted.
+fn cubes_at(places: &[(i64, i64)]) -> Vec<[i64; 6]> {
+    let mut out: Vec<_> = places.iter().map(|(x, y)| [x * 1000, y * 1000, 0, (x + 10) * 1000, (y + 10) * 1000, 10_000]).collect();
+    out.sort();
+    out
+}
+
+/// A product that an assembly file only keeps as the template of parts it places elsewhere is no
+/// body of its own, nested or flattened, and the file's one placed root is still the import's own
+/// component. Update Links reads the changed file the same way.
+#[test]
+fn a_step_assemblys_template_is_not_a_body() {
+    for flatten in [false, true] {
+        let dir = temp_dir(if flatten { "template-flat" } else { "template" });
+        let path = templated_file(&dir, &[0, 30, 60]);
+        let mut s = Session::default();
+        let r = run(&mut s, "file.insert_step", json!({"path": path, "flatten": flatten}));
+        assert_eq!(shown_boxes(&s), cubes_at(&[(0, 20), (30, 20), (60, 20)]), "flatten {flatten}: {r}");
+        let names = |s: &Session| s.doc.components.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+        let expected: &[&str] = if flatten { &["machine"] } else { &["machine", "row"] };
+        assert_eq!(names(&s), expected);
+
+        let design = dir.join("host.sc").to_string_lossy().to_string();
+        run(&mut s, "file.save_as", json!({"path": design}));
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": design}));
+        assert_eq!(shown_boxes(&opened), shown_boxes(&s), "flatten {flatten}: opened");
+
+        let placed: Vec<u64> = s.doc.occurrences.iter().map(|o| o.id).collect();
+        templated_file(&dir, &[0, 30, 90]);
+        let r = run(&mut s, "component.update_links", json!({}));
+        assert_eq!(shown_boxes(&s), cubes_at(&[(0, 20), (30, 20), (90, 20)]), "flatten {flatten}: {r}");
+        assert_eq!(names(&s), expected);
+        assert_eq!(s.doc.occurrences.iter().map(|o| o.id).collect::<Vec<_>>(), placed, "flatten {flatten}: the placements stay");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A design saved when templates came in as bodies keeps the body, and its components, when it is
+/// opened, and when Update Links reads the changed file.
+#[test]
+fn a_design_saved_with_a_step_template_keeps_its_body() {
+    let dir = temp_dir("template-saved");
+    let path = templated_file(&dir, &[0, 30, 60]);
+    // The design as 0.73.0 makes it from the same file: "cube" and "machine" below the import's own
+    // component, "row" in "machine", and nothing skipped.
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path}));
+    let top = s.doc.links.keys().next().copied().unwrap();
+    let row = s.doc.components.iter().find(|c| c.name == "row").unwrap().id;
+    let mut older = (*s.doc).clone();
+    let machine = older.add_component(Some("machine (2)"), top).unwrap();
+    let cube = older.add_component(Some("cube"), top).unwrap();
+    older.components.iter_mut().find(|c| c.id == row).unwrap().parent = machine;
+    older.occurrences.iter_mut().find(|o| o.component == row).unwrap().parent = machine;
+    let f = older.features.iter_mut().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Import { .. })).unwrap();
+    let solidcraft_doc::FeatureKind::Import { skip, .. } = &mut f.kind else { panic!("no Import") };
+    let [template] = skip[..] else { panic!("the template alone is skipped: {skip:?}") };
+    skip.clear();
+    let name = "cube (template)".to_string();
+    f.body_names[template as usize] = name.clone();
+    older.body_components.insert(name, cube);
+
+    let with_template = cubes_at(&[(0, 0), (0, 20), (30, 20), (60, 20)]);
+    let design = dir.join("older.sc").to_string_lossy().to_string();
+    let mut s = Session::opened(older, None);
+    assert_eq!(shown_boxes(&s), with_template);
+    run(&mut s, "file.save_as", json!({"path": design}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": design}));
+    assert_eq!(shown_boxes(&opened), with_template, "opened");
+    let components = opened.doc.components.clone();
+    let occurrences = opened.doc.occurrences.clone();
+
+    templated_file(&dir, &[0, 30, 90]);
+    let r = run(&mut opened, "component.update_links", json!({}));
+    assert_eq!(shown_boxes(&opened), cubes_at(&[(0, 0), (0, 20), (30, 20), (90, 20)]), "{r}");
+    assert_eq!((&opened.doc.components, &opened.doc.occurrences), (&components, &occurrences), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A file inserted again, flattened, after the bodies of its earlier nested import were removed:
 /// bodies whose names still carry `body_components` / `body_offsets` entries from the earlier
 /// import take fresh names (`Base (2)`, `Pin (2)`), so all 6 go in the new import's own component

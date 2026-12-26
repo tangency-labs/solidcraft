@@ -73,7 +73,8 @@ pub(super) fn find(text: &str, body_index: Option<usize>, heal: bool, closed_sur
 /// The bytes' format: a reader of another one finds nothing.
 /// 3: bodies keep their exact mass properties and tight bounding box.
 /// 4: bodies keep the material the file states, so an import kept before that is read again.
-const MAGIC: &[u8; 8] = b"SCSTEPI4";
+/// 5: the import says which bodies are only templates, so an import kept before that is read again.
+const MAGIC: &[u8; 8] = b"SCSTEPI5";
 
 fn key(identity: &str, text: &str, body_index: Option<usize>, heal: bool, closed_surface_models: bool, rigor: &str) -> String {
     let text = Sha256::digest(text.as_bytes());
@@ -179,6 +180,7 @@ struct Kept {
     /// length of its encoded B-rep, which follows the healed parts' in the bytes.
     shares: Vec<u64>,
     tree: Vec<StepNode>,
+    template_bodies: Vec<usize>,
     /// The read's own warnings and report: what the check found is in `check`.
     warnings: Vec<String>,
     report: ImportReport,
@@ -494,6 +496,7 @@ fn encode_with(read: &StepImport, check: Option<(&[ImportIssue], &[HealedBody])>
         bodies,
         shares: share_lengths,
         tree: read.tree.clone(),
+        template_bodies: read.template_bodies.clone(),
         warnings: read.warnings.clone(),
         report: read.report.clone(),
         check,
@@ -621,6 +624,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<StepImport> {
     Ok(StepImport {
         bodies,
         tree: kept.tree,
+        template_bodies: kept.template_bodies,
         warnings: kept.warnings,
         report: ImportReport { checks, ..kept.report },
         schema: kept.schema,
@@ -749,6 +753,7 @@ pub(super) fn decode_serial(bytes: &[u8]) -> Result<StepImport> {
     Ok(StepImport {
         bodies,
         tree: kept.tree,
+        template_bodies: kept.template_bodies,
         warnings: kept.warnings,
         report: ImportReport { checks, ..kept.report },
         schema: kept.schema,

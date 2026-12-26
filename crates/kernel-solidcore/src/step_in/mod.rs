@@ -1139,29 +1139,47 @@ impl Reader {
         Some(mapped)
     }
 
-    /// A flat file can define its parts as mapped shapes. Omit a template when all of
-    /// its shapes are reached from a root that will be kept. A cycle alone cannot
-    /// hide all its products.
+    /// The shapes of `pd` and of every component placed below it, once for each placement, as the
+    /// import walk visits them. `None` past `limit`, or nested deeper than that walk goes.
+    fn placed_shapes(&self, pd: u64, work: &mut usize, limit: usize) -> Option<Vec<u64>> {
+        let mut shapes = Vec::new();
+        let mut todo = vec![(pd, 0)];
+        while let Some((pd, depth)) = todo.pop() {
+            let own = self.rep_closure(self.pd_reps.get(&pd).map(Vec::as_slice).unwrap_or_default());
+            let usages = self.children.get(&pd).map(Vec::as_slice).unwrap_or_default();
+            *work += own.len() + usages.len();
+            if *work > limit || depth > MAX_ASSEMBLY_DEPTH {
+                return None;
+            }
+            shapes.extend(own);
+            let components = usages.iter().filter_map(|usage| self.ex.get(*usage)?.params().get(4)?.as_ref_id());
+            todo.extend(components.map(|component| (component, depth + 1)));
+        }
+        Some(shapes)
+    }
+
+    /// A file can define its parts as mapped shapes. A product without components is a
+    /// template when all of its shapes are reached from a root that will be kept, or from
+    /// a component below one. A cycle alone cannot hide all its products.
     fn mapped_template_products(&mut self, roots: &[u64]) -> HashSet<u64> {
         let limit = MAX_CLOSURE_WORK.min(MAX_VISITS);
-        if !(2..=limit).contains(&roots.len()) || !self.children.is_empty() {
+        let is_part = |children: &HashMap<u64, Vec<u64>>, pd: &u64| children.get(pd).is_none_or(Vec::is_empty);
+        if !(2..=limit).contains(&roots.len()) || !roots.iter().any(|pd| is_part(&self.children, pd) && self.pd_reps.contains_key(pd)) {
             return HashSet::new();
         }
         let mut products = Vec::new();
         let mut work = roots.len();
         for &pd in roots {
-            let Some(reps) = self.pd_reps.get(&pd).filter(|reps| !reps.is_empty()) else { continue };
-            let shapes = self.rep_closure(reps);
-            work += shapes.len();
-            if work > limit {
-                return HashSet::new();
+            let Some(shapes) = self.placed_shapes(pd, &mut work, limit) else { return HashSet::new() };
+            if !shapes.is_empty() {
+                products.push((pd, shapes));
             }
-            products.push((pd, shapes));
         }
         let Some(sources) = self.mapped_shapes(products.iter().flat_map(|(_, shapes)| shapes.iter().copied()), &mut work) else {
             return HashSet::new();
         };
-        let (templates, kept): (Vec<_>, Vec<_>) = products.into_iter().partition(|(_, shapes)| shapes.iter().all(|rep| sources.contains(rep)));
+        let (templates, kept): (Vec<_>, Vec<_>) =
+            products.into_iter().partition(|(pd, shapes)| is_part(&self.children, pd) && shapes.iter().all(|rep| sources.contains(rep)));
         if templates.is_empty() || kept.is_empty() {
             return HashSet::new();
         }
@@ -2517,6 +2535,8 @@ enum ReadingState {
 struct LiveReading {
     rd: Reader,
     tree: Vec<StepNode>,
+    /// The roots of `tree` that are only templates ([`StepImport::template_bodies`]).
+    template_roots: Vec<usize>,
     /// Whether the file had one root product before a body was selected.
     source_single_root: bool,
     /// The one body occurrence this reading converts, when a selection was asked for.
@@ -2676,9 +2696,16 @@ impl LiveReading {
             ));
         }
         let templates = rd.mapped_template_products(&roots);
+        // A flat file's templates are not read. An assembly file's are, and the import says which
+        // they are: designs saved with them keep their bodies by index.
+        let flat = rd.children.is_empty();
         let identity = IDENTITY;
         let mut tree = Vec::new();
-        for pd in roots.into_iter().filter(|pd| !templates.contains(pd)) {
+        let mut template_roots = Vec::new();
+        for pd in roots.into_iter().filter(|pd| !flat || !templates.contains(pd)) {
+            if body_index.is_none() && templates.contains(&pd) {
+                template_roots.push(tree.len());
+            }
             tree.push(rd.node(pd, identity, identity, &[], None, 0, &mut Vec::new()));
         }
         // Solids outside any product structure (bare geometry files).
@@ -2757,6 +2784,7 @@ impl LiveReading {
         Ok(LiveReading {
             rd,
             tree,
+            template_roots,
             source_single_root,
             body_index,
             key,
@@ -2836,6 +2864,12 @@ impl LiveReading {
         for n in &mut tree {
             rd.remap_node(n);
         }
+        let mut template_bodies: Vec<usize> =
+            self.template_roots.iter().filter_map(|root| tree.get(*root)).flat_map(|root| root.bodies.iter().copied()).collect();
+        template_bodies.sort_unstable();
+        if template_bodies.len() >= rd.bodies.len() {
+            template_bodies.clear();
+        }
         rd.check_stated();
         // A product whose only solid failed stays, so the tree still says where that solid was.
         tree.retain(|n| !n.bodies.is_empty() || !n.left_out.is_empty() || !n.children.is_empty());
@@ -2909,6 +2943,7 @@ impl LiveReading {
         Ok(StepImport {
             bodies,
             tree,
+            template_bodies,
             warnings,
             report,
             schema: ex.schemas.join(", "),

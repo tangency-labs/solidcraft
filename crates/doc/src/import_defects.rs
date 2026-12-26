@@ -15,7 +15,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use crate::{Document, FeatureKind, FeatureResult, Model, ModelBody, kernel};
+use crate::{Document, Feature, FeatureKind, FeatureResult, Model, ModelBody, kernel};
 use kernel::{FaceSource, ImportIssue, IssueKind};
 
 /// The import notes about the parts a body was made from (none for a body that no import made).
@@ -52,13 +52,25 @@ pub fn component_import_issues<'a>(doc: &Document, model: &'a Model) -> BTreeMap
     for result in &model.results {
         let Some(report) = result.import_report.as_deref() else { continue };
         let Some(feature) = doc.feature(result.id) else { continue };
+        let single_root = report.single_root || one_root_built(doc, feature);
         for issue in report.issues.iter().filter(|i| lost_kind(i.kind)) {
-            for at in holders(doc, feature.component, issue, report.single_root) {
+            for at in holders(doc, feature.component, issue, single_root) {
                 out.entry(at).or_default().push(issue);
             }
         }
     }
     out
+}
+
+/// Did the import `feature` build one root product of its file's several, as its own component? The
+/// others then built nothing: templates of parts placed elsewhere, or parts that all failed. One
+/// left because the design deleted the others has a component below the import's own.
+fn one_root_built(doc: &Document, feature: &Feature) -> bool {
+    let FeatureKind::Import { components, skip, .. } = &feature.kind else { return false };
+    let mut built = components.iter().filter(|root| root.builds_any(skip));
+    let (Some(root), None) = (built.next(), built.next()) else { return false };
+    let top = feature.component;
+    !doc.components.iter().any(|c| c.parent == top && c.id != top && c.name == root.name.trim())
 }
 
 /// A note about a part that came in as a body (what was read is there, with this flaw).
