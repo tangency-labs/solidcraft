@@ -2103,14 +2103,17 @@ struct Meeting {
     at: Vec3,
     /// A face the edge bounds.
     face: usize,
-    /// The other faces the edge bounds or lies on.
+    /// The other faces the edge bounds or lies on; none where two sheets' shared edges lie along
+    /// each other, which are two sheets by construction.
     others: Vec<usize>,
 }
 
 /// Where more than two sheets of `body` meet: an edge three or more faces share, or a free edge
 /// lying along an edge two other faces share or across the inside of another face. Stitch leaves
 /// the third sheet of such a meeting unsewn, and the web of a T unsewn to the face under it
-/// (#37023). Two free edges lying along each other are two sheets, and are not listed.
+/// (#37023). Of four sheets on an edge it may sew two pairs: an edge two faces share lying along
+/// an edge two faces of another sheet ([`sheets_of`]) share is listed too. Two free edges lying
+/// along each other are two sheets, and are not listed.
 fn meetings(body: &Body) -> Result<Vec<Meeting>> {
     let r = body.record();
     let tol = r.edges.iter().map(|e| e.tolerance).fold(r.tolerance.max(1e-6), f64::max);
@@ -2134,6 +2137,37 @@ fn meetings(body: &Body) -> Result<Vec<Meeting>> {
         })
     };
     let mut found = Vec::new();
+    // Sheets sewn in pairs on one edge leave no edge free and none with three faces. An edge of
+    // one sheet that comes back along its own is not listed: a fold that touches itself.
+    let sheet = sheets_of(r);
+    if sheet.iter().any(|s| Some(s) != sheet.first()) {
+        let shared: Vec<(usize, usize)> = r
+            .edges
+            .iter()
+            .enumerate()
+            .filter_map(|(e, edge)| if let [u, _] = edge.uses.as_slice() { Some((e, u.face as usize)) } else { None })
+            .collect();
+        for &(e, face) in &shared {
+            let Some(edge) = r.edges.get(e) else { continue };
+            let points = crate::heal::curve_points(edge.parameters(), edge.interval);
+            let (Some(&start), Some(&at)) = (points.first(), points.get(2)) else { continue };
+            if points.iter().all(|p| p.dist(start) <= tol) {
+                continue;
+            }
+            let mut lies = 0;
+            for &p in points.iter().skip(1).take(3) {
+                let along: Vec<usize> =
+                    shared.iter().filter(|&&(_, o)| sheet.get(o) != sheet.get(face) && near(o, p)).map(|&(other, _)| other).collect();
+                if !along.is_empty() && body.closest_to_point(&[], &along, a3(p))?.is_some_and(|c| c.distance <= tol) {
+                    lies += 1;
+                }
+            }
+            // (two of the three points, as below; every face found there is another sheet's)
+            if lies >= 2 {
+                found.push(Meeting { at, face, others: Vec::new() });
+            }
+        }
+    }
     // Three points inside each free edge, each paired with every other face near it.
     let mut pairs: Vec<(usize, [f64; 3])> = Vec::new();
     let mut asked: Vec<(usize, usize, usize)> = Vec::new();
@@ -2186,6 +2220,18 @@ fn meetings(body: &Body) -> Result<Vec<Meeting>> {
     Ok(found)
 }
 
+/// The sheet each face of `r` belongs to, as the least face of it: faces joined across edges that
+/// two faces share are one sheet.
+fn sheets_of(r: &Brep) -> Vec<usize> {
+    let mut parent: Vec<usize> = (0..r.faces.len()).collect();
+    for edge in &r.edges {
+        if let [x, y] = edge.uses.as_slice() {
+            join(&mut parent, x.face as usize, y.face as usize);
+        }
+    }
+    (0..r.faces.len()).map(|f| root(&mut parent, f)).collect()
+}
+
 /// The refusal of [`thicken`] where more than two sheets meet, at the edge through `at`.
 fn refused_where_sheets_meet(at: Vec3, why: &str) -> KernelError {
     let mm = crate::blend::trimmed_mm;
@@ -2198,26 +2244,18 @@ fn refused_where_sheets_meet(at: Vec3, why: &str) -> KernelError {
 }
 
 /// [`thicken`] of a body with [`meetings`]: SMLib's thicken of the whole body can leave a wall out
-/// there, or turn one inside out, and say nothing (#37023), so each sheet (the faces joined across
-/// edges two faces share) is thickened on its own and the walls are united. Refused, naming the
-/// edge, where a sheet itself comes back to meet it.
+/// there, or turn one inside out, and say nothing (#37023), so each sheet ([`sheets_of`]) is
+/// thickened on its own and the walls are united. Refused, naming the edge, where a sheet itself
+/// comes back to meet it.
 fn thicken_sheet_by_sheet(body: &Body, meetings: &[Meeting], at: Vec3, thickness: f64, symmetric: bool) -> Result<Body> {
     let r = body.record();
-    let mut parent: Vec<usize> = (0..r.faces.len()).collect();
-    for edge in &r.edges {
-        if let [x, y] = edge.uses.as_slice() {
-            let (a, z) = (root(&mut parent, x.face as usize), root(&mut parent, y.face as usize));
-            if let Some(slot) = parent.get_mut(a) {
-                *slot = z;
-            }
-        }
-    }
-    if let Some(m) = meetings.iter().find(|m| m.others.iter().any(|&o| root(&mut parent, o) == root(&mut parent, m.face))) {
+    let sheet = sheets_of(r);
+    if let Some(m) = meetings.iter().find(|m| m.others.iter().any(|&o| sheet.get(o) == sheet.get(m.face))) {
         return Err(refused_where_sheets_meet(m.at, "a sheet that comes back to the place"));
     }
     let mut sheets: std::collections::BTreeMap<usize, Vec<(usize, bool)>> = std::collections::BTreeMap::new();
-    for f in 0..r.faces.len() {
-        sheets.entry(root(&mut parent, f)).or_default().push((f, false));
+    for (f, &of) in sheet.iter().enumerate() {
+        sheets.entry(of).or_default().push((f, false));
     }
     let mut made: Option<Body> = None;
     for picked in sheets.values() {
@@ -3474,6 +3512,64 @@ pub fn loft_sheet_square_ends(
     let [a, b] = ends;
     let (r, sources) = imp::lofted_with_ends(&lofted, if reversed { [b, a] } else { [a, b] }, homogeneous_spacing)?;
     named_sheet(r, sources, &matched, all_closed, faced)
+}
+
+/// The lofted sheet `body` kept between two of the sections it runs through: `sections` are all of
+/// them as the loft was given them, in its order (which tells them apart where the loft passes
+/// one place twice), `keep` the indices of the two, and each wall's surface is
+/// cut back, exactly, to the lines of it those sections lie along (solidcore's
+/// `loft_relimit::relimit_between_sections`). Each wall stays the face it was (its history over
+/// `[body]` modified, carried back to what `body` was made from), so it keeps its name; the
+/// walls are sewn again where they met.
+///
+/// # Errors
+/// A wall that is neither one untrimmed spline face nor a flat one of three or four edges (a
+/// blended or a trimmed loft), a section that does not run across a wall along one line of its surface, both on one line, or sections whose
+/// order does not tell which of several lines is theirs: all refused as invalid input, naming the
+/// reason. Stopped work is [`KernelError::Stopped`].
+pub fn loft_sheet_relimited(body: &Body, sections: &[SpaceLoftSection], keep: [usize; 2]) -> Result<Body> {
+    let curves = sections.iter().map(section_curves).collect::<Result<Vec<_>>>()?;
+    // A section's curves by `steps` steps along each.
+    let sample = |section: usize, steps: usize| {
+        curves
+            .get(section)
+            .into_iter()
+            .flatten()
+            .flat_map(|c| (0..=steps).filter_map(move |k| crate::loft_rails::point_at(c, k as f64 / steps.max(1) as f64)))
+            .map(|p| [p.x, p.y, p.z])
+            .collect()
+    };
+    let walls = solidcore_ops::loft_relimit::relimit_between_sections(body.record(), sections.len(), keep, &sample).map_err(relimit_failure)?;
+    // One wall has nothing to be sewn to: sewn all the same, a part that ends where it starts (the
+    // loft runs out and back through one place) would be sewn to itself there, which is refused.
+    let sew = walls.len() > 1;
+    let pieces = walls.into_iter().enumerate().map(|(i, wall)| (wall, vec![record::from_face(0, i, Change::Modified)])).collect();
+    let step = sheet_of(pieces, sew, &[body])?;
+    // A loft through sketch sections is made from no operand bodies: its history names profile
+    // segments, which the composed history keeps.
+    Ok(record::after(step, body, &[]))
+}
+
+/// solidcore's error at [`loft_sheet_relimited`]: a loft that cannot stop at the sections is
+/// invalid input, in solidcore's words; the rest as [`crate::body::ops_failure`], so stopped work
+/// stays a stop.
+fn relimit_failure(e: solidcore_ops::Error) -> KernelError {
+    match e {
+        solidcore_ops::Error::Unsupported(why) => KernelError::Invalid(format!("the loft cannot stop at those sections: {why}")),
+        solidcore_ops::Error::Argument => KernelError::Invalid(format!("the loft cannot stop at those sections: {e}")),
+        e => crate::body::ops_failure("stopping the loft at its sections", e),
+    }
+}
+
+/// A loft section's pieces as exact curves.
+fn section_curves(sec: &SpaceLoftSection) -> Result<Vec<solidcraft_geom::bspline::CurveN<4>>> {
+    match sec {
+        SpaceLoftSection::Planar { plane, segs } => {
+            checked_planar_space_section(plane, segs)?;
+            segs.iter().map(|s| crate::loft_rails::nurbs(&crate::freeform::segment(plane, s)?.0)).collect()
+        }
+        SpaceLoftSection::Space(path) => crate::point_path::path_segs(path)?.iter().map(crate::loft_rails::path_seg_nurbs).collect(),
+    }
 }
 
 pub use solidcraft_kernel_api::op_values::{SpaceLoftPoint, SpaceLoftSection};
@@ -6051,6 +6147,15 @@ mod tests {
     use solidcore_ops::eval_surface::ExactSurface;
     use solidcore_record::Loop2;
 
+    /// A cancel, or work that ran out of its allowance, while a loft is cut at its sections is a
+    /// stop, passed on by the caller, not a refusal of the loft; what the cut refuses is invalid.
+    #[test]
+    fn a_cancelled_cut_at_a_lofts_sections_is_a_stop() {
+        assert!(matches!(relimit_failure(solidcore_ops::Error::Cancelled), KernelError::Stopped(_)));
+        assert!(matches!(relimit_failure(solidcore_ops::Error::Unsupported("why")), KernelError::Invalid(_)));
+        assert!(matches!(relimit_failure(solidcore_ops::Error::Argument), KernelError::Invalid(_)));
+    }
+
     /// A curve drawn 0.0009 mm past the end of the one before it is lofted from that end. A point on
     /// it is still named by its place on the curve as drawn: at the fraction given for it, the drawn
     /// curve is at the point shown. Both ways: the middle of the drawn curve is (15.00045, 0, 0).
@@ -8098,6 +8203,40 @@ mod tests {
             let v = measure(&t).unwrap().volume;
             assert!(!t.is_surface() && rel(v, 2500.0) < 1e-9, "{up}: {v}");
         }
+    }
+
+    /// Sheets 41.3, 23.6, 34.9 and 17.2 long and 50 tall on the Z axis along +X, +Y, −X and −Y
+    /// (#37023). Stitch sews the first two and the last two, each pair on its own edge along the
+    /// axis, so no edge is free and none has three faces. Each pair is a mitred angle of 90°: to
+    /// one side by 1 its section is the two lengths less the square corner counted twice (inside
+    /// the angle) or plus the corner left open (outside). Inside both angles the walls only touch
+    /// along the axis: (41.3 + 23.6 − 1 + 34.9 + 17.2 − 1) · 50 = 115 · 50 = 5750. Outside both,
+    /// the pairs' sections are 65.9 and 53.1, and each runs 1 past the axis across a wall of the
+    /// other: the walls along +X and −Y share a unit square, those along +Y and −X another, so
+    /// (65.9 + 53.1 − 2) · 50 = 5850. Half each way the sections are 64.9 and 52.1, sharing the
+    /// unit square on the axis: 116 · 50 = 5800.
+    #[test]
+    fn thicken_four_sheets_sewn_in_pairs_on_one_edge_keeps_every_wall() {
+        let sheet = |x: Vec3, length: f64| {
+            let r = Region2 {
+                outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(length, 0.0), Vec2::new(length, 50.0), Vec2::new(0.0, 50.0)]),
+                holes: vec![],
+            };
+            patch_region(&Plane { origin: Vec3::ZERO, x, y: Vec3::Z }, &r).unwrap()
+        };
+        let (a, b) = (sheet(Vec3::X, 41.3), sheet(Vec3::Y, 23.6));
+        let (c, d) = (sheet(-Vec3::X, 34.9), sheet(-Vec3::Y, 17.2));
+        let s = stitch(&[&a, &b, &c, &d], 1e-3).unwrap();
+        let t = thicken(&s, 1.0, true).unwrap();
+        let v = measure(&t).unwrap().volume;
+        assert!(!t.is_surface() && rel(v, 5800.0) < 1e-9 && t.validity().is_empty(), "{v}");
+        let mut sides = [1.0, -1.0].map(|one_side| {
+            let t = thicken(&s, one_side, false).unwrap();
+            assert!(!t.is_surface());
+            measure(&t).unwrap().volume
+        });
+        sides.sort_by(f64::total_cmp);
+        assert!(sides.iter().zip([5750.0, 5850.0]).all(|(&v, w)| rel(v, w) < 1e-9), "{sides:?}");
     }
 
     /// A 100 × 80 floor and a 100 × 50 web standing on its middle, thickened by 3 half each way
