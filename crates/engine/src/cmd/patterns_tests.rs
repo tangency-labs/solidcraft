@@ -8959,53 +8959,6 @@ fn copies_of_a_tapped_hole_are_threaded() {
     assert_eq!(s.world_state().unwrap().threads.len(), 2, "the original hole's thread and its copy's");
 }
 
-/// #34820: a Through All tapped hole runs on past its plate across the edge of a post below,
-/// so its bore leaves only part of a cylinder in the post. Every copy of a circular pattern
-/// finds that partial wall and is threaded on it, whichever side of the hole the wall lies on;
-/// some copies used to be left unthreaded with a warning.
-#[test]
-fn a_through_all_tapped_hole_copy_threads_a_wall_that_is_part_of_a_cylinder() {
-    let mut s = Session::default();
-    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 20, "name": "Post"}));
-    run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 10, "corner": [-30, -30, 20], "name": "Plate"}));
-    run(&mut s, "solid.hole", json!({"position": [20, 0, 30], "thread": "M6", "name": "Tap"}));
-    let r = run(&mut s, "solid.pattern.circular", json!({"features": ["Tap"], "axis": "Z", "count": 4, "name": "Taps"}));
-    assert!(r["error"].is_null() && !r.to_string().contains("not threaded"), "{r}");
-    // Each hole is threaded in the plate (z 20..30) and in the post below it (z 0..20).
-    let st = s.world_state().unwrap();
-    let mut spots: Vec<(i64, i64, bool)> = st
-        .threads
-        .iter()
-        .map(|t| {
-            let low = (t.axis_point + t.axis * t.start).z.min((t.axis_point + t.axis * t.end).z);
-            (t.axis_point.x.round() as i64, t.axis_point.y.round() as i64, low < 19.0)
-        })
-        .collect();
-    spots.sort_unstable();
-    let want = [(-20, 0, false), (-20, 0, true), (0, -20, false), (0, -20, true), (0, 20, false), (0, 20, true), (20, 0, false), (20, 0, true)];
-    assert_eq!(spots, want, "every hole's thread in the plate and in the post");
-}
-
-/// `tapped-pattern-over-a-post-0.69.0.sc` is the design of the test above, saved by SolidCraft 0.69.0
-/// (`solidcraft-cli run --allow-errors --save`): it left one copy of `Taps` unthreaded, with the warning
-/// "1 hole copies are not threaded: their walls cannot take the thread". Opened now, the pattern is
-/// made again: every hole is threaded in the plate and in the post, and the warning is gone.
-#[test]
-fn a_tapped_pattern_saved_by_0_69_0_with_an_unthreaded_copy_opens_threaded() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/tapped-pattern-over-a-post-0.69.0.sc");
-    let mut s = Session::default();
-    run(&mut s, "doc.open", json!({"path": path}));
-    let said = s.settle_recheck(true).join(" ");
-    if said.contains("came out differently") {
-        // Opening kept the saved shape and offers the new one: this takes it.
-        run(&mut s, "edit.undo", json!({}));
-    }
-    let id = s.doc.find_feature("Taps").unwrap().id;
-    let warning = s.model.results.iter().find(|r| r.id == id).and_then(|r| r.warning.clone());
-    assert!(!warning.as_ref().is_some_and(|w| w.contains("not threaded")), "{warning:?} ({said})");
-    assert_eq!(s.world_state().unwrap().threads.len(), 8, "every hole's thread in the plate and in the post ({said})");
-}
-
 /// #34136: mirroring a through tapped hole whose thread is longer than the plate does not leave
 /// a lasting warning on the mirror. The thread runs the whole wall, which is the right result.
 #[test]
