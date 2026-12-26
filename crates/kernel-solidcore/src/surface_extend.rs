@@ -3956,7 +3956,7 @@ mod tests {
     fn an_extension_of_a_tall_trimmed_tube_stops_at_the_first_crossing() {
         let circle = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: 2.0 * PI }];
         for height in [20.0, 400.0, 1000.0, 5000.0] {
-            let tube = crate::extrude_sheet(&Plane::XY, &[circle.clone()], 0.0, height).unwrap();
+            let tube = crate::extrude_sheet(&Plane::XY, std::slice::from_ref(&circle), 0.0, height).unwrap();
             let cut = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, 0.0), Vec3::X).unwrap());
             let half = crate::trim_keep(&tube, &cut, TrimKeep::Side(Vec3::new(10.0, 0.0, 0.5 * height))).unwrap();
             let what = format!("{height} high, a half of {} faces", half.face_count());
