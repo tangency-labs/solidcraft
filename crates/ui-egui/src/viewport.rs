@@ -6852,7 +6852,7 @@ pub(crate) fn round_pick_feedback(app: &SolveApp) -> (Vec<(Vec3, Vec3)>, Vec<Vec
         Some(c) => (solidcraft_engine::doc::apply_point(&c, p), solidcraft_engine::doc::apply_vector(&c, dir)),
         None => (p, dir),
     };
-    if inp.accept == crate::selection::AXIS_PICKS {
+    if inp.is_axis() {
         let bb = view_bounds(app);
         for sel in hovered.iter().chain(inp.items.iter()) {
             let body = match sel {
