@@ -2,7 +2,6 @@
 
 use cad_geom::det::DetMath;
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
-use solidcraft_geom::Mesh;
 use solidcraft_geom::prelude::*;
 
 use crate::body::Body;
@@ -17,11 +16,6 @@ const _: () = assert!(MAX_HELIX_TURNS.to_bits() == solidcore_ops::sweep::SCREW_M
 pub const MIN_HELIX_TURNS: f64 = 1e-3;
 /// The size a helical sweep's pitch must exceed: the screw sweep's lower bound.
 pub const MIN_HELIX_PITCH: f64 = 1e-6;
-
-/// Rotate `v` about the unit axis `k` by `ang` (Rodrigues).
-fn rot(v: Vec3, k: Vec3, ang: f64) -> Vec3 {
-    v * ang.det_cos() + k.cross(v) * ang.det_sin() + k * (k.dot(v) * (1.0 - ang.det_cos()))
-}
 
 /// Whether a screw motion sweeps `region` on `plane` without folding over itself: about `axis`
 /// through `axis_origin`, rising `pitch` per turn. Per radian of turn a point `r` from the axis
@@ -182,46 +176,6 @@ fn check_turns_clear(plane: &Plane, lp: &Loop2, axis_origin: Vec3, k: Vec3, pitc
         )));
     }
     Ok(())
-}
-
-/// A screw sweep of a convex polygon (in `plane`'s coordinates) as a closed triangle mesh,
-/// wound outward: `stations` sections per turn, flat end caps. Watertight by construction, for
-/// faceted booleans (modelled threads).
-pub fn sweep_helix_mesh(plane: &Plane, polygon: &[Vec2], axis_origin: Vec3, axis: Vec3, pitch: f64, turns: f64, stations: usize) -> Result<Mesh> {
-    let _span = solidcraft_profile::span("kernel", "sweep_helix_mesh");
-    let k = axis.normalized().ok_or_else(|| KernelError::Invalid("helix axis".into()))?;
-    let m = polygon.len();
-    if !(pitch.is_finite() && turns.is_finite() && turns > 0.0 && turns <= 200.0 && (3..=64).contains(&m) && (8..=720).contains(&stations)) {
-        return Err(KernelError::Invalid("helix mesh: turns in (0, 200], 3…64 corners, 8…720 stations".into()));
-    }
-    let n = (turns * stations as f64).ceil() as usize;
-    let total = std::f64::consts::TAU * turns;
-    let mut mesh = Mesh::default();
-    for i in 0..=n {
-        let a = total * i as f64 / n as f64;
-        for q in polygon {
-            let w = plane.to_world(*q);
-            mesh.positions.push(axis_origin + rot(w - axis_origin, k, a) + k * (pitch * a / std::f64::consts::TAU));
-        }
-    }
-    let id = |i: usize, j: usize| u32::try_from(i * m + j % m).unwrap_or(0);
-    for i in 0..n {
-        for j in 0..m {
-            mesh.triangles.push([id(i, j), id(i + 1, j), id(i + 1, j + 1)]);
-            mesh.triangles.push([id(i, j), id(i + 1, j + 1), id(i, j + 1)]);
-        }
-    }
-    for j in 1..m - 1 {
-        mesh.triangles.push([id(0, 0), id(0, j), id(0, j + 1)]);
-        mesh.triangles.push([id(n, 0), id(n, j + 1), id(n, j)]);
-    }
-    mesh.tri_face = vec![0; mesh.triangles.len()];
-    if mesh.measure().volume < 0.0 {
-        for t in &mut mesh.triangles {
-            t.swap(1, 2);
-        }
-    }
-    Ok(mesh)
 }
 
 /// Which side of the section's `plane` a loft to a point's `apex` lies on, `true` along its
@@ -396,6 +350,23 @@ mod tests {
         let tilted = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::new(0.0, s, s) };
         let err = require_unfolded_screw_section(&tilted, &circle(0.0), Vec3::ZERO, Vec3::Z, 8.0).unwrap_err().to_string();
         assert!(err.contains("would sweep over itself"), "{err}");
+    }
+
+    #[test]
+    fn exact_coil_topology_does_not_follow_reference_mesh_stations() {
+        let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        let section = [Vec2::new(18.0, -2.0), Vec2::new(22.0, -2.0), Vec2::new(22.0, 2.0), Vec2::new(18.0, 2.0)];
+        // A closed four-corner reference has 2 * 4 * (3 * stations) side triangles
+        // and 2 * (4 - 2) cap triangles: changing stations changes 196 to 388.
+        // The exact circular section instead sweeps to one smooth wall and two
+        // caps, exactly three faces, irrespective of that reference tessellation.
+        for (stations, triangles) in [(8, 196), (16, 388)] {
+            let reference = cad_geom::helix_mesh::sweep_helix_mesh(&plane, &section, Vec3::ZERO, Vec3::Z, 8.0, 3.0, stations).unwrap();
+            assert_eq!(reference.triangles.len(), triangles);
+            let region = Region2 { outer: Loop2::circle(Vec2::new(20.0, 0.0), 2.0), holes: vec![] };
+            let exact = sweep_helix(&plane, &region, Vec3::ZERO, Vec3::Z, 8.0, 3.0).unwrap();
+            assert_eq!(exact.face_count(), 3);
+        }
     }
 
     #[test]

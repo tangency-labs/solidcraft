@@ -195,6 +195,12 @@ pub struct BodyPoint {
     /// (horizontal, vertical or along one) has such a point.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extreme: Option<Extreme>,
+    /// The unit direction in the design `extreme` was picked along (#36404): its view may be
+    /// reversed later, and the dimension then measures the other way, but the point stays on the
+    /// side of the circle it was picked on. A record saved before it has none, and reads `extreme`
+    /// along the dimension's direction as it is now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extreme_along: Option<[f64; 3]>,
     /// As [`ModelEdge::path`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub path: Vec<u64>,

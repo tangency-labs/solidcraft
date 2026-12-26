@@ -63,6 +63,7 @@ use crate::curve::curve::p3::PointSolveOptions;
 use crate::curve::curve::Curve;
 use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
+use crate::geom::extent3d::Extent3d;
 use crate::geom::geom_utility::p1::line_point_distance;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::point_set::PointContainment;
@@ -71,11 +72,13 @@ use crate::geom::tol::zone_reach_3d;
 use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::nurbs::math::gamma;
 use crate::surface::surface::p1::map_to_2d;
 use crate::surface::surface::Surface;
+use crate::topology::brep::validation::spatial::SpatialIndex;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::loopuse::{uv_corner_boundaries_with_topology, QueryTopology};
-use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, LoopId};
+use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, FaceTopologyStamps, LoopId, LoopuseId};
 
 /// Upper bound of the steps along one edge use and of the re-evaluations of one step
 /// (upstream's infinite-loop guards).
@@ -900,6 +903,12 @@ impl WindingHull {
         (lo.x <= hi.x && lo.y <= hi.y).then_some(Self { lo, hi, face: f })
     }
 
+    /// The UV hull's lower and upper corners `(lo, hi)`.
+    #[must_use]
+    pub(crate) const fn bounds(&self) -> (Point2, Point2) {
+        (self.lo, self.hi)
+    }
+
     /// Whether `uv` lies outside the hull in `u` or `v` by more than an evaluation's
     /// rounding (`1e-6` of the hull's size and of the coordinates), so that the walk of
     /// [`contains_uv_point`] from it cannot answer [`PointContainment::Inside`], given
@@ -908,6 +917,25 @@ impl WindingHull {
     /// first test; such a point is never excluded).
     pub(crate) fn excludes(&self, uv: Point2, on_domain_side: bool) -> bool {
         !on_domain_side && self.excludes_by(uv, 0.0)
+    }
+
+    /// The hull as a rectangle of `domain`, or `None` where it reaches out of it by more than
+    /// an evaluation's rounding, or has no size in `u` or `v`.
+    pub(crate) fn within(
+        &self,
+        domain: &crate::geom::extent2d::Extent2d,
+    ) -> Option<crate::geom::extent2d::Extent2d> {
+        let clamped = |lo: f64, hi: f64, min: f64, max: f64| {
+            let pad = 1e-6 * (max - min);
+            (lo >= min - pad && hi <= max + pad && hi - lo > 2.0 * pad)
+                .then(|| (lo.max(min), hi.min(max)))
+        };
+        let (u0, u1) = clamped(self.lo.x, self.hi.x, domain.u_min(), domain.u_max())?;
+        let (v0, v1) = clamped(self.lo.y, self.hi.y, domain.v_min(), domain.v_max())?;
+        Some(crate::geom::extent2d::Extent2d::from_points(
+            Point2::new(u0, v0),
+            Point2::new(u1, v1),
+        ))
     }
 
     /// Whether `uv` lies outside the hull in `u` or `v` by more than `margin` and an
@@ -1413,18 +1441,27 @@ impl WalkExclusion {
     ///   parameters ([`drop_cannot_reach`]) and from the undefined point. Edge curves of
     ///   other kinds (whose drops may answer from an analytic replacement) keep the walk.
     pub(crate) fn excludes(&self, k: &Kernel, b: &Brep, l: LoopId) -> bool {
-        let Some(hull) = WindingHull::of(k, b, l) else {
-            return false;
-        };
-        if hull.face != self.face || !hull.excludes_by(self.uv, self.tol_uv) {
-            return false;
-        }
         let Some(lu) = b.loop_(l).ok().and_then(|lp| lp.loopuse) else {
             return false;
         };
+        let Some(fu) = b.loopuse(lu).ok().and_then(|lu| lu.faceuse) else {
+            return false;
+        };
+        let Some(f) = b.faceuse(fu).ok().and_then(|fu| fu.face) else {
+            return false;
+        };
+        if f != self.face || b.face(f).ok().and_then(|r| r.surface.as_ref()).is_none() {
+            return false;
+        }
         let Ok(eus) = eu1::loopuse_edgeuses(b, lu) else {
             return false;
         };
+        let Some(hull) = winding_hull_of_edgeuses(k, b, f, &eus) else {
+            return false;
+        };
+        if !hull.excludes_by(self.uv, self.tol_uv) {
+            return false;
+        }
         eus.iter().all(|&eu| {
             edge_of(b, eu)
                 .and_then(|e| b.edge(e))
@@ -1433,88 +1470,537 @@ impl WalkExclusion {
     }
 }
 
+/// Computes a [`WindingHull`] from an already-listed slice of edge uses of `f` (avoiding a
+/// second `loopuse_edgeuses` allocation when the caller also inspects the edges in 3D).
+fn winding_hull_of_edgeuses(
+    k: &Kernel,
+    b: &Brep,
+    face: FaceId,
+    eus: &[EdgeuseId],
+) -> Option<WindingHull> {
+    let mut lo = Point2::new(f64::INFINITY, f64::INFINITY);
+    let mut hi = Point2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for &eu in eus {
+        let (a, z) = edge_use_hull(k, b, eu)?;
+        lo = Point2::new(lo.x.min(a.x), lo.y.min(a.y));
+        hi = Point2::new(hi.x.max(z.x), hi.y.max(z.y));
+    }
+    (lo.x <= hi.x && lo.y <= hi.y).then_some(WindingHull { lo, hi, face })
+}
+
+/// Certified 3D segment box `[lo, hi]` for a well-conditioned `Line` over `interval`:
+/// direction length in `[1e-6, 1e6]`, scale magnitude in `[1e-9, 1e9]`, and finite
+/// non-degenerate NURB/analytic domain lengths `> 1e-6`. Under these conditions
+/// `Line::convert_t_from_nurbs_to_step` and `convert_t_from_step_to_nurbs` are exact linear
+/// inverses, so `Line::drop_point_fast` clamps into `interval` and `contains_uv_point`'s
+/// `curve_box_reaches` skips the drop outside `[lo, hi]` grown by `zone_reach_3d`.
+/// Degenerate/extreme lines return `None` and fall back to infinite-line bounds.
+fn line_segment_drop_box(
+    line: &crate::curve::line::Line,
+    interval: &Extent1d,
+) -> Option<(Point3, Point3)> {
+    let c = line.canonical_unit();
+    let v_len = c.vector.length();
+    let nurb_len = line.natural_interval().length();
+    let dom_ok = !line.is_bounded()
+        || (c.domain.min().is_finite() && c.domain.max().is_finite() && c.domain.length() > 1e-6);
+    if !(v_len.is_finite()
+        && (1e-6..=1e6).contains(&v_len)
+        && c.scale.is_finite()
+        && (1e-9..=1e9).contains(&c.scale.abs())
+        && nurb_len.is_finite()
+        && nurb_len > 1e-6
+        && dom_ok
+        && interval.min().is_finite()
+        && interval.max().is_finite()
+        && interval.min() <= interval.max())
+    {
+        return None;
+    }
+    let p0 = line.evaluate_point(interval.min());
+    let p1 = line.evaluate_point(interval.max());
+    let coords = [p0.x, p0.y, p0.z, p1.x, p1.y, p1.z];
+    if !coords.iter().all(|x| x.is_finite()) {
+        return None;
+    }
+    let lo = Point3::new(p0.x.min(p1.x), p0.y.min(p1.y), p0.z.min(p1.z));
+    let hi = Point3::new(p0.x.max(p1.x), p0.y.max(p1.y), p0.z.max(p1.z));
+    Some((lo, hi))
+}
+
+/// Certified 3D control-point box `[lo, hi]` for an `Ellipse` edge whose NURB has positive
+/// finite weights, out-of-bounds disabled, and `edge.interval` inside `[U[p], U[n]]`
+/// (`in_hull_domain`).
+fn ellipse_drop_box(edge: &crate::topology::Edge) -> Option<(Point3, Point3)> {
+    use crate::curve::curve::CurveKind;
+    use crate::nurbs::math::NOW;
+    let CurveKind::Ellipse(e) = edge.curve.as_ref()?.kind() else {
+        return None;
+    };
+    let base = e.base();
+    let nurb = base.nurb.as_ref()?;
+    let positive = nurb
+        .cpts()
+        .iter()
+        .all(|c| c.w == NOW || (c.w > 0.0 && c.w.is_finite()));
+    if !positive || base.is_out_of_bounds_enabled() || !in_hull_domain(nurb, &edge.interval) {
+        return None;
+    }
+    let mut lo = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+    let mut hi = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for c in nurb.cpts() {
+        let p = c.to_euclid();
+        lo = Vec3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+        hi = Vec3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+    }
+    let coords = [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z];
+    if !(coords.iter().all(|x| x.is_finite()) && lo.x <= hi.x && lo.y <= hi.y && lo.z <= hi.z) {
+        return None;
+    }
+    Some((lo, hi))
+}
+
+/// Certified 3D box `(lo, hi, tol)` bounding every point a drop onto `edge` can accept, or
+/// `None` when no finite certified box exists (non-finite/negative tolerance, degenerate
+/// line, unclamped/decreasing-knot ellipse, or non-Line/Ellipse curve kind).
+fn edge_drop_box(edge: &crate::topology::Edge) -> Option<(Point3, Point3, f64)> {
+    use crate::curve::curve::CurveKind;
+    if !(edge.tolerance.is_finite() && edge.tolerance >= 0.0) {
+        return None;
+    }
+    let curve = edge.curve.as_ref()?;
+    let (lo, hi) = match curve.kind() {
+        CurveKind::Line(line) => line_segment_drop_box(line, &edge.interval)?,
+        CurveKind::Ellipse(_) => ellipse_drop_box(edge)?,
+        _ => return None,
+    };
+    Some((lo, hi, edge.tolerance))
+}
+
+/// Whether `point` lies provably outside `[lo, hi]` grown by `zone_reach_3d(tol, |point|)`
+/// plus evaluation-rounding slack, and farther than that reach from `Vec3::UNDEF`.
+fn drop_box_cannot_reach(lo: Point3, hi: Point3, tol: f64, point: Point3) -> bool {
+    let coords = [
+        lo.x, lo.y, lo.z, hi.x, hi.y, hi.z, point.x, point.y, point.z,
+    ];
+    if !(coords.iter().all(|c| c.is_finite()) && tol.is_finite() && tol >= 0.0) {
+        return false;
+    }
+    let size = coords.iter().fold(0.0_f64, |m, c| m.max(c.abs()));
+    let reach =
+        zone_reach_3d(tol, point.max_dimension()) + 1e-6 * (1.0 + (hi - lo).length() + size);
+    if !reach.is_finite() {
+        return false;
+    }
+    let out = |lo: f64, hi: f64, x: f64| x < lo - reach || x > hi + reach;
+    let off_box = out(lo.x, hi.x, point.x) || out(lo.y, hi.y, point.y) || out(lo.z, hi.z, point.z);
+    off_box && point.distance(Vec3::UNDEF) > reach
+}
+
 /// Not upstream: whether the walk's drop of `point` on `edge`'s curve (`DropPoint`,
 /// [`SolverOperation::Intersect`] at the edge's tolerance) cannot succeed, decided from
 /// the curve's own data (not `CalculateBoundingBox`, whose Bézier refinement of a single
 /// span assumes a clamped curve):
-/// - a line: no box. Its drop (`DropPointFast`) measures the distance to its infinite
-///   line, and keeps it when the foot's parameter, converted from STEP to NURB, lies in
-///   the interval: a conversion that need not invert the evaluation's (found in review: a
-///   line whose NURB domain is within `SM_EFF_ZERO` maps NURB parameters to themselves
-///   but STEP parameters back with its scale, so a point far past the segment dropped at
-///   distance 0). No geometric bound is taken (reviews found a direction shorter than
-///   `SM_EFF_ZERO`, which `line_point_distance` takes for a point, and directions whose
-///   norm underflows or overflows): the drop's distance is one of three values, its
-///   `line_point_distance` or the distance to its point at either end of the interval,
-///   and each is computed here with the same functions on the same inputs, bit for bit,
-///   so the drop fails exactly when all three are at least the tolerance;
-/// - an ellipse: it evaluates and solves through one NURB, which clamps a parameter into
-///   its knot range; with positive weights and every parameter the drop can evaluate in
-///   `[U[p], U[n]]` ([`in_hull_domain`]), its points lie in the box of all its control
-///   points (the convex hull property), so `point` must lie farther than the tolerance
-///   (and an evaluation's rounding) from that box, and from [`Vec3::UNDEF`] (where a
-///   failed evaluation leaves it).
+/// - a well-conditioned line (`line_segment_drop_box`): outside its finite segment box grown
+///   by `zone_reach_3d` and rounding slack (matching `contains_uv_point`'s `curve_box_reaches`),
+///   or farther than `edge.tolerance` from its infinite line and both ends;
+/// - any other line (tiny/extreme direction, scale, or NURB domain): infinite-line distance
+///   and both endpoint distances all at least `edge.tolerance`;
+/// - an ellipse: control-point convex hull box when weights are positive, out-of-bounds is
+///   off, and `edge.interval` lies in `[U[p], U[n]]` ([`in_hull_domain`]).
 ///
 /// Other curves give `false`.
 fn drop_cannot_reach(edge: &crate::topology::Edge, point: Point3) -> bool {
     use crate::curve::curve::CurveKind;
-    use crate::nurbs::math::NOW;
     let Some(curve) = edge.curve.as_ref() else {
         return false;
     };
-    let mut lo = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
-    let mut hi = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-    let mut add = |p: Vec3| {
-        lo = Vec3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
-        hi = Vec3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
-    };
     match curve.kind() {
         CurveKind::Line(line) => {
-            // the line's drop is `Line::drop_point_fast` alone (an intersect never
-            // errors there, so the global solve returns its answer), and its distance is
-            // one of three values, computed here as it computes them: its
-            // `line_point_distance` from the line's point and vector when the foot's
-            // parameter is not clamped, else the distance to its point at the interval's
-            // start or end (`clamp_value` gives an end exactly). The drop succeeds only
-            // with that distance below the edge's tolerance.
+            if edge.tolerance.is_finite() && edge.tolerance >= 0.0 {
+                if let Some((lo, hi)) = line_segment_drop_box(line, &edge.interval) {
+                    if drop_box_cannot_reach(lo, hi, edge.tolerance, point) {
+                        return true;
+                    }
+                }
+            }
             let c = line.canonical_unit();
             let (unclamped, _) = line_point_distance(c.point, c.vector, point);
             let ends = [edge.interval.min(), edge.interval.max()];
-            return [unclamped]
+            [unclamped]
                 .into_iter()
                 .chain(ends.map(|t| line.evaluate_point(t).distance(point)))
-                .all(|d| d >= edge.tolerance);
+                .all(|d| d >= edge.tolerance)
         }
-        CurveKind::Ellipse(e) => {
-            let base = e.base();
-            let Some(nurb) = base.nurb.as_ref() else {
+        CurveKind::Ellipse(_) => ellipse_drop_box(edge)
+            .is_some_and(|(lo, hi)| drop_box_cannot_reach(lo, hi, edge.tolerance, point)),
+        _ => false,
+    }
+}
+
+/// Cached UV winding hull and 3D edge-drop exclusion boxes for one inner loop of a face.
+struct IndexedInnerLoop {
+    loop_id: LoopId,
+    loopuse_id: LoopuseId,
+    uv_hull: Option<WindingHull>,
+    /// Union of per-edge certified 3D drop boxes plus max edge tolerance when every edge has
+    /// one (`None` routes the loop into the 3D spatial index's `unbounded` bucket).
+    edge_box_3d: Option<(Point3, Point3, f64)>,
+    /// Per-edge certified 3D drop boxes for exact candidate checks without re-walking `Brep`.
+    edge_boxes: Vec<(Point3, Point3, f64)>,
+    /// Whether every edge use of this loop already carries a UV trim curve.
+    has_all_trims: bool,
+}
+
+impl IndexedInnerLoop {
+    fn build(k: &Kernel, b: &Brep, face: FaceId, loop_id: LoopId, loopuse_id: LoopuseId) -> Self {
+        let Ok(eus) = eu1::loopuse_edgeuses(b, loopuse_id) else {
+            return Self {
+                loop_id,
+                loopuse_id,
+                uv_hull: None,
+                edge_box_3d: None,
+                edge_boxes: Vec::new(),
+                has_all_trims: false,
+            };
+        };
+        let has_all_trims = eus
+            .iter()
+            .all(|&eu| eu1::uv_trim_curve(b, eu).is_ok_and(|(trim, _)| trim.is_some()));
+        let uv_hull = winding_hull_of_edgeuses(k, b, face, &eus);
+        let mut edge_boxes = Vec::new();
+        let mut all_boxed = !eus.is_empty();
+        let mut lo = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+        let mut hi = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        let mut max_tol = 0.0_f64;
+        for &eu in &eus {
+            let boxed = edge_of(b, eu)
+                .and_then(|e| b.edge(e))
+                .ok()
+                .and_then(edge_drop_box);
+            if let Some((e_lo, e_hi, e_tol)) = boxed {
+                lo = Point3::new(lo.x.min(e_lo.x), lo.y.min(e_lo.y), lo.z.min(e_lo.z));
+                hi = Point3::new(hi.x.max(e_hi.x), hi.y.max(e_hi.y), hi.z.max(e_hi.z));
+                max_tol = max_tol.max(e_tol);
+                edge_boxes.push((e_lo, e_hi, e_tol));
+            } else {
+                all_boxed = false;
+                edge_boxes.clear();
+                break;
+            }
+        }
+        let edge_box_3d = if all_boxed
+            && [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z, max_tol]
+                .iter()
+                .all(|x| x.is_finite())
+            && lo.x <= hi.x
+            && lo.y <= hi.y
+            && lo.z <= hi.z
+        {
+            Some((lo, hi, max_tol))
+        } else {
+            None
+        };
+        Self {
+            loop_id,
+            loopuse_id,
+            uv_hull,
+            edge_box_3d,
+            edge_boxes,
+            has_all_trims,
+        }
+    }
+
+    /// Pre-padded 2D UV hull box (`z = 0..=0`) for [`SpatialIndex`], or `None` (`unbounded`).
+    fn padded_uv_box(&self) -> Option<Extent3d> {
+        let hull = self.uv_hull?;
+        let (lo, hi) = (hull.lo, hull.hi);
+        if ![lo.x, lo.y, hi.x, hi.y].iter().all(|x| x.is_finite()) || lo.x > hi.x || lo.y > hi.y {
+            return None;
+        }
+        let pad_u = 1.01e-6 * (1.0 + (hi.x - lo.x) + lo.x.abs().max(hi.x.abs())) + 1e-12;
+        let pad_v = 1.01e-6 * (1.0 + (hi.y - lo.y) + lo.y.abs().max(hi.y.abs())) + 1e-12;
+        let (min_u, max_u) = (lo.x - pad_u, hi.x + pad_u);
+        let (min_v, max_v) = (lo.y - pad_v, hi.y + pad_v);
+        if ![min_u, max_u, min_v, max_v].iter().all(|x| x.is_finite()) {
+            return None;
+        }
+        Some(Extent3d::from_points(
+            Point3::new(min_u, min_v, 0.0),
+            Point3::new(max_u, max_v, 0.0),
+        ))
+    }
+
+    /// Pre-padded 3D edge-drop box for [`SpatialIndex`] and its padding margin, or `None`.
+    fn padded_edge_box_3d(&self) -> Option<(Extent3d, f64)> {
+        let (lo, hi, max_tol) = self.edge_box_3d?;
+        let box_scale =
+            lo.x.abs()
+                .max(lo.y.abs())
+                .max(lo.z.abs())
+                .max(hi.x.abs())
+                .max(hi.y.abs())
+                .max(hi.z.abs());
+        let pad = max_tol + 1.01e-6 * (1.0 + (hi - lo).length() + box_scale) + 1e-12;
+        let p_lo = Point3::new(lo.x - pad, lo.y - pad, lo.z - pad);
+        let p_hi = Point3::new(hi.x + pad, hi.y + pad, hi.z + pad);
+        if ![p_lo.x, p_lo.y, p_lo.z, p_hi.x, p_hi.y, p_hi.z, pad]
+            .iter()
+            .all(|x| x.is_finite())
+        {
+            return None;
+        }
+        Some((Extent3d::from_points(p_lo, p_hi), pad))
+    }
+
+    /// Exact exclusion test on a candidate loop (using cached UV hull and cached 3D boxes
+    /// without re-walking `Brep` whenever `edge_box_3d` is available).
+    fn is_excluded(&self, b: &Brep, excl: &WalkExclusion) -> bool {
+        let Some(hull) = self.uv_hull else {
+            return false;
+        };
+        if hull.face != excl.face || !hull.excludes_by(excl.uv, excl.tol_uv) {
+            return false;
+        }
+        if self.edge_box_3d.is_some() {
+            self.edge_boxes
+                .iter()
+                .all(|&(lo, hi, tol)| drop_box_cannot_reach(lo, hi, tol, excl.point))
+        } else {
+            let Ok(eus) = eu1::loopuse_edgeuses(b, self.loopuse_id) else {
                 return false;
             };
-            let positive = nurb
-                .cpts()
-                .iter()
-                .all(|c| c.w == NOW || (c.w > 0.0 && c.w.is_finite()));
-            if !positive || base.is_out_of_bounds_enabled() || !in_hull_domain(nurb, &edge.interval)
-            {
-                return false;
-            }
-            for c in nurb.cpts() {
-                add(c.to_euclid());
+            eus.iter().all(|&eu| {
+                edge_of(b, eu)
+                    .and_then(|e| b.edge(e))
+                    .is_ok_and(|edge| drop_cannot_reach(edge, excl.point))
+            })
+        }
+    }
+}
+
+/// One immutable spatial bucket of inner loops in ascending `face::p2::loops` order.
+struct LoopBucket {
+    entries: Vec<IndexedInnerLoop>,
+    uv_index: SpatialIndex,
+    edge3d_index: SpatialIndex,
+    max_pad_3d: f64,
+}
+
+impl LoopBucket {
+    fn new(entries: Vec<IndexedInnerLoop>) -> Self {
+        let mut uv_boxes = Vec::new();
+        let mut edge_boxes = Vec::new();
+        let mut max_pad_3d = 0.0_f64;
+        for entry in &entries {
+            uv_boxes.push(entry.padded_uv_box());
+            if let Some((bbox, pad)) = entry.padded_edge_box_3d() {
+                edge_boxes.push(Some(bbox));
+                max_pad_3d = max_pad_3d.max(pad);
+            } else {
+                edge_boxes.push(None);
             }
         }
-        _ => return false,
+        Self {
+            entries,
+            uv_index: SpatialIndex::new(uv_boxes),
+            edge3d_index: SpatialIndex::new(edge_boxes),
+            max_pad_3d,
+        }
     }
-    let coords = [
-        lo.x, lo.y, lo.z, hi.x, hi.y, hi.z, point.x, point.y, point.z,
-    ];
-    if !(coords.iter().all(|c| c.is_finite()) && edge.tolerance.is_finite()) {
-        return false;
+}
+
+/// Dual 2D UV + 3D edge-drop spatial index over a face's inner loops (not upstream).
+///
+/// By De Morgan's law, an inner loop is excluded iff BOTH its 2D UV [`WindingHull`] AND
+/// every one of its 3D edges' drop boxes exclude the test point. Querying the sorted union
+/// of `uv_index` and `edge3d_index` guarantees zero false exclusions on periodic, seamed,
+/// folded, or tolerant surfaces while visiting O(log M) inner loops on perforated plates.
+/// Incremental appends are held in logarithmic Bentley-Saxe buckets so `N` appends take
+/// `O(N log N)` total work while preserving exact ascending `face::p2::loops` order.
+pub(crate) struct FaceLoopIndex {
+    face: FaceId,
+    outer_loop: Option<LoopId>,
+    outer_is_first: bool,
+    loopuses: Vec<LoopuseId>,
+    buckets: Vec<LoopBucket>,
+    tail: Vec<IndexedInnerLoop>,
+    all_have_trims: bool,
+    stamps: FaceTopologyStamps,
+}
+
+impl FaceLoopIndex {
+    /// Flush threshold for the linear append tail before merging into logarithmic buckets.
+    const TAIL_FLUSH_LEN: usize = 32;
+
+    /// Builds an index over all inner loops of `face`; `None` if the face lacks a surface
+    /// or upward face use or its loops cannot be listed.
+    pub(crate) fn new(k: &Kernel, b: &Brep, face: FaceId) -> Option<Self> {
+        b.face(face).ok()?.surface.as_ref()?;
+        let up_fu = crate::topology::face::p2::upward_faceuse(b, face).ok()??;
+        let outer_loop = crate::topology::face::p2::outer_loops(b, face)
+            .ok()?
+            .first()
+            .copied();
+        let loopuses = b.faceuse(up_fu).ok()?.loopuses.clone();
+        let mut outer_pos = None;
+        let mut all_have_trims = true;
+        let mut indexed = Vec::new();
+        for (idx, &lu) in loopuses.iter().enumerate() {
+            let l = b.loopuse(lu).ok()?.loop_?;
+            if Some(l) == outer_loop {
+                outer_pos = Some(idx);
+                if lacks_uv_trim(b, l) {
+                    all_have_trims = false;
+                }
+            } else {
+                let entry = IndexedInnerLoop::build(k, b, face, l, lu);
+                all_have_trims &= entry.has_all_trims;
+                indexed.push(entry);
+            }
+        }
+        let outer_is_first = outer_loop.is_some() && outer_pos == Some(0);
+        let mut buckets = Vec::new();
+        if !indexed.is_empty() {
+            buckets.push(LoopBucket::new(indexed));
+        }
+        Some(Self {
+            face,
+            outer_loop,
+            outer_is_first,
+            loopuses,
+            buckets,
+            tail: Vec::new(),
+            all_have_trims,
+            stamps: b.face_topology_stamps(),
+        })
     }
-    let size = coords.iter().fold(0.0_f64, |m, c| m.max(c.abs()));
-    let reach = edge.tolerance + 1e-6 * (1.0 + (hi - lo).length() + size);
-    let out = |lo: f64, hi: f64, x: f64| x < lo - reach || x > hi + reach;
-    let off_box = out(lo.x, hi.x, point.x) || out(lo.y, hi.y, point.y) || out(lo.z, hi.z, point.z);
-    off_box && point.distance(Vec3::UNDEF) > reach
+
+    #[must_use]
+    pub(crate) const fn face(&self) -> FaceId {
+        self.face
+    }
+
+    #[must_use]
+    pub(crate) const fn outer_loop(&self) -> Option<LoopId> {
+        self.outer_loop
+    }
+
+    #[must_use]
+    pub(crate) const fn outer_is_first(&self) -> bool {
+        self.outer_is_first
+    }
+
+    #[must_use]
+    pub(crate) fn loopuses(&self) -> &[LoopuseId] {
+        &self.loopuses
+    }
+
+    #[must_use]
+    pub(crate) const fn all_have_trims(&self) -> bool {
+        self.all_have_trims
+    }
+
+    #[must_use]
+    pub(crate) fn is_fresh(&self, b: &Brep) -> bool {
+        self.stamps.matches_all(b)
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn bucket_count(&self) -> usize {
+        self.buckets.len()
+    }
+
+    /// Advances the cached write stamps after caller-verified edits that left this face's
+    /// loops, edges, vertices, trims, and tolerances untouched.
+    pub(crate) fn advance_stamps(&mut self, b: &Brep) {
+        self.stamps = b.face_topology_stamps();
+    }
+
+    /// Incrementally appends one newly added inner loop use (after caller verified existing
+    /// loop uses, trims, and tolerances are unchanged), flushing the linear tail into
+    /// binary-merged logarithmic buckets so `N` appends take `O(N log N)` total work.
+    pub(crate) fn append_inner_loopuse(
+        &mut self,
+        k: &Kernel,
+        b: &Brep,
+        lu: LoopuseId,
+    ) -> Option<()> {
+        let l = b.loopuse(lu).ok()?.loop_?;
+        if Some(l) == self.outer_loop {
+            return None;
+        }
+        let entry = IndexedInnerLoop::build(k, b, self.face, l, lu);
+        self.all_have_trims &= entry.has_all_trims;
+        self.loopuses.push(lu);
+        self.tail.push(entry);
+        if self.tail.len() >= Self::TAIL_FLUSH_LEN {
+            let batch = core::mem::take(&mut self.tail);
+            self.buckets.push(LoopBucket::new(batch));
+            while self.buckets.len() >= 2 {
+                let should_merge = match (
+                    self.buckets
+                        .len()
+                        .checked_sub(2)
+                        .and_then(|i| self.buckets.get(i)),
+                    self.buckets.last(),
+                ) {
+                    (Some(prev), Some(last)) => {
+                        prev.entries.len() < last.entries.len().saturating_mul(2)
+                    }
+                    _ => false,
+                };
+                if !should_merge {
+                    break;
+                }
+                if let (Some(mut last), Some(mut prev)) = (self.buckets.pop(), self.buckets.pop()) {
+                    prev.entries.append(&mut last.entries);
+                    self.buckets.push(LoopBucket::new(prev.entries));
+                }
+            }
+        }
+        self.stamps = b.face_topology_stamps();
+        Some(())
+    }
+
+    /// Returns inner loops of this face that `excl` does NOT provably exclude, in exact
+    /// ascending `face::p2::loops` order.
+    pub(crate) fn candidate_inner_loops(&self, b: &Brep, excl: &WalkExclusion) -> Vec<LoopId> {
+        let q_uv_pad = excl.tol_uv + 1.01e-6 * excl.uv.x.abs().max(excl.uv.y.abs()) + 1e-12;
+        let q_uv_pt = Point3::new(excl.uv.x, excl.uv.y, 0.0);
+        let q_3d_pad = (gamma(32) + 1.01e-6) * excl.point.max_dimension() + 1e-12;
+        let dist_undef = excl.point.distance(Vec3::UNDEF);
+
+        let mut out = Vec::new();
+        for bucket in &self.buckets {
+            let q_3d_tol = if q_3d_pad.is_finite()
+                && bucket.max_pad_3d.is_finite()
+                && dist_undef > bucket.max_pad_3d + q_3d_pad
+            {
+                q_3d_pad
+            } else {
+                f64::NAN
+            };
+            let mut ordinals = bucket.uv_index.near_point(q_uv_pt, q_uv_pad);
+            ordinals.extend(bucket.edge3d_index.near_point(excl.point, q_3d_tol));
+            ordinals.sort_unstable();
+            ordinals.dedup();
+            for ord in ordinals {
+                if let Some(entry) = bucket.entries.get(ord) {
+                    if !entry.is_excluded(b, excl) {
+                        out.push(entry.loop_id);
+                    }
+                }
+            }
+        }
+        for entry in &self.tail {
+            if !entry.is_excluded(b, excl) {
+                out.push(entry.loop_id);
+            }
+        }
+        out
+    }
 }
 
 /// Not upstream: whether some edge use of loop `l` has no UV trim curve (or the loop's

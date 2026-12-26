@@ -319,6 +319,8 @@ struct State<H> {
 struct ImportState {
     /// The folder of the file being imported, opened by the app's authority.
     dir: Dir,
+    /// Where `dir` is, for the host's check of hidden names.
+    folder: PathBuf,
     /// Prefix snapshot and full size during a read-only dialog hook.
     dialog: Option<(Vec<u8>, u64)>,
     name: String,
@@ -775,15 +777,21 @@ impl<H: PluginHost> State<H> {
         let plain = path.len() <= 4096
             && !relative.as_os_str().is_empty()
             && relative.components().count() <= MAX_PATH_COMPONENTS
-            && relative.components().all(|c| matches!(c, PathComponent::Normal(name) if !name.to_string_lossy().starts_with('.')));
+            && relative.components().all(|c| matches!(c, PathComponent::Normal(_)));
+        let not_plain = || HostError::PermissionDenied { permission: format!("input_folder: {path} is not a plain path inside the folder") };
         if !plain {
-            return Err(self.fail(HostError::PermissionDenied { permission: format!("input_folder: {path} is not a plain path inside the folder") }));
+            return Err(self.fail(not_plain()));
         }
         let Some(import) = self.import.as_ref() else {
             return Err(self.fail(HostError::Cancelled));
         };
         if let Err(error) = refuse_links(&import.dir, &relative) {
             return Err(self.fail(HostError::PermissionDenied { permission: format!("input_folder: {error}") }));
+        }
+        // Only now: the host may resolve the path, which follows links, and a link can lead to a
+        // network share.
+        if self.host.hidden_beside_import(&import.folder, &relative) {
+            return Err(self.fail(not_plain()));
         }
         Ok(relative)
     }
@@ -1153,7 +1161,11 @@ pub(super) fn dialog_fields<H: PluginHost + 'static>(
     if !runtime.entries.iter().any(|e| e.name == entry && e.dialog_hook) {
         return (host, Err(component_error("entry has no dialog hook")));
     }
-    runtime.limits.fuel = runtime.limits.fuel.min(ceilings.max_fuel).min(10_000_000);
+    // The hook's fuel is the entry's request within the ceiling, as #26024 says for every hook,
+    // so Max plugin fuel and an approved request both reach it; a fixed 10,000,000 cap here made
+    // the fuel-stop message's advice untrue for a dialog hook (#31381). What keeps a hook short
+    // is its 250 ms deadline below, and the host-call and memory ceilings still apply.
+    runtime.limits.fuel = runtime.limits.fuel.min(ceilings.max_fuel);
     runtime.limits.memory_mib = runtime.limits.memory_mib.min(ceilings.max_memory_mib).min(16);
     runtime.limits.deadline_ms = runtime.limits.deadline_ms.min(250);
     runtime.limits.stack_kib = runtime.limits.stack_kib.map(|kib| kib.min(512));
@@ -1308,8 +1320,12 @@ fn execute<H: PluginHost + 'static>(
     // deadline counts guest (Wasm) running time like every other entry's, so one mechanism covers
     // both. The manifest's host-call budget, already held under the user's ceiling, still applies
     // and a job never has fewer calls than its progress reports need.
-    let (deadline_ms, max_calls) =
-        if entry.job { (options.job_deadline_ms, limits.host_calls.max(MAX_JOB_CALLS as u64)) } else { (limits.deadline_ms, limits.host_calls) };
+    // A dialog hook keeps the dialog deadline and call budget even when its entry is also a job.
+    let (deadline_ms, max_calls) = if entry.job && !dialog {
+        (options.job_deadline_ms, limits.host_calls.max(MAX_JOB_CALLS as u64))
+    } else {
+        (limits.deadline_ms, limits.host_calls)
+    };
     let stopped_at = stopped_clock(&host);
     let state = State {
         host,
@@ -2222,6 +2238,7 @@ fn run_import_or_dialog<H: PluginHost + 'static>(
         // operation and guest execution share one deadline, including open/stat on a slow mount.
         let dialog_deadline = dialog.then(|| Instant::now() + Duration::from_millis(runtime.limits.deadline_ms));
         let filename = name.clone();
+        let source_folder = folder.clone();
         let open = move || {
             let dir = Dir::open_ambient_dir(&folder, cap_std::ambient_authority())
                 .map_err(|e| HostError::PermissionDenied { permission: format!("source: {}: {e}", folder.display()) })?;
@@ -2256,6 +2273,7 @@ fn run_import_or_dialog<H: PluginHost + 'static>(
         let import = ImportState {
             dialog: prefix,
             dir,
+            folder: source_folder,
             name: name.clone(),
             input_folder: !dialog && request.input_folder && runtime.permissions.input_folder,
             read_bytes: 0,

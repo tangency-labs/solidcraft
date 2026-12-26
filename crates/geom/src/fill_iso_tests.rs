@@ -335,6 +335,143 @@ fn a_tube_end_capped_g1_holds_the_wall_and_does_not_fold() {
     assert!(top(&crowned) > top(&fill) + 0.5, "{} {}", top(&crowned), top(&fill));
 }
 
+/// The circle of radius `r` about z at height `z` in `n` equal arcs, each with `breaks` more
+/// knots of its own (at places no other arc has them), on its NURBS form.
+fn circle_arcs(z: f64, r: f64, n: usize, breaks: usize) -> Vec<IsoEdge> {
+    let f = frame(Vec3::Z * z, Vec3::X, Vec3::Y);
+    let step = std::f64::consts::TAU / n as f64;
+    (0..n)
+        .map(|k| {
+            let e = arc(f.clone(), r, [k as f64 * step, (k + 1) as f64 * step], false);
+            let from = Space::new(e.degree, e.knots.clone()).unwrap();
+            let [a, b] = from.domain();
+            let extra: Vec<f64> = (0..breaks).map(|i| a + (b - a) * (i as f64 + 0.3 + 0.1 * k as f64) / (breaks as f64 + 1.0)).collect();
+            let to = from.refined(&extra).unwrap();
+            let h = carried(&from, &e.homogeneous(), &to).unwrap();
+            IsoEdge {
+                degree: e.degree,
+                knots: to.knots().to_vec(),
+                points: h.iter().map(|q| q.project().unwrap()).collect(),
+                weights: Some(h.iter().map(|q| q.w).collect()),
+            }
+        })
+        .collect()
+}
+
+/// A loop with no corner is the ring whatever its edges: a whole circle, two, three, five or six
+/// equal arcs of one, or four of 60°, 60°, 120° and 120° (in three orders). Its four sides are cut at
+/// quarters of the loop's length, so the ring's patches are of one size: on the four uneven
+/// arcs as sides, the fit refined until its equations were too ill-conditioned to solve. Each
+/// patch has proper corners, and the wall is held. Before, a loop of four edges only was
+/// filled, and these four not (#27981).
+#[test]
+fn a_loop_with_no_corner_of_any_count_of_edges_is_filled_as_a_ring() {
+    let radial = |p: Vec3| (Vec3::new(p.x, p.y, 0.0).normalized().unwrap(), Vec3::Z);
+    let s = IsoSpec { tol: 2e-5, ..spec() };
+    let f = frame(Vec3::Z * 30.0, Vec3::X, Vec3::Y);
+    let degree = std::f64::consts::PI / 180.0;
+    let uneven = |cuts: [f64; 5]| -> Vec<IsoEdge> { (0..4).map(|k| arc(f.clone(), 10.0, [cuts[k] * degree, cuts[k + 1] * degree], false)).collect() };
+    let loops = [
+        ("a whole circle", circle_arcs(30.0, 10.0, 1, 0)),
+        ("2 arcs", circle_arcs(30.0, 10.0, 2, 0)),
+        ("3 arcs", circle_arcs(30.0, 10.0, 3, 0)),
+        ("5 arcs", circle_arcs(30.0, 10.0, 5, 0)),
+        ("6 arcs", circle_arcs(30.0, 10.0, 6, 0)),
+        ("60, 60, 120, 120", uneven([0.0, 60.0, 120.0, 240.0, 360.0])),
+        ("120, 60, 60, 120", uneven([0.0, 120.0, 180.0, 240.0, 360.0])),
+        ("60, 60, 120, 120 from 30", uneven([30.0, 90.0, 150.0, 270.0, 390.0])),
+    ];
+    for (name, edges) in &loops {
+        let fill = iso_fill(edges, &mut beside_by(edges, radial), &s).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(fill.patches.len(), 5, "{name}: the ring and the inner patch");
+        assert!(fill.achieved.normal_excess <= s.angle_tol, "{name}: {:?}", fill.achieved);
+        assert!(!any_fold(&fill), "{name}: the cap folds");
+        for (k, p) in fill.patches.iter().enumerate() {
+            for c in [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]] {
+                let (angle, ..) = corner_angle(p, c);
+                assert!(angle > 0.5 && angle < 179.5, "{name}, patch {k}: a flat corner at {c:?}: {angle}°");
+            }
+        }
+    }
+}
+
+/// Each side's knots stay in its own ring patch: the inner patch holds only the refinement's
+/// breaks, so edges of many knots each (as intersection curves are) give a fill of a few
+/// thousand free points. A whole circle of many knots is cut on its own knots: cut at quarters
+/// of its parameter, slivers of a span beside a knot made the equations singular. In one space round the ring, the inner patch held every side's knots
+/// and their mirror images both ways: 4 × 2 × 40 breaks, the square of that, refused as too
+/// large (#27981).
+#[test]
+fn a_ring_on_edges_of_many_knots_keeps_each_side_s_knots_to_its_own_patch() {
+    let radial = |p: Vec3| (Vec3::new(p.x, p.y, 0.0).normalized().unwrap(), Vec3::Z);
+    let s = IsoSpec { tol: 2e-5, ..spec() };
+    for (name, edges) in [("4 arcs", circle_arcs(30.0, 10.0, 4, 40)), ("a whole circle", circle_arcs(30.0, 10.0, 1, 40))] {
+        let fill = iso_fill(&edges, &mut beside_by(&edges, radial), &s).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(fill.patches.len(), 5, "{name}");
+        let inner = &fill.patches[4].surface;
+        assert!(inner.count()[0] < 40 && inner.count()[1] < 40, "{name}: the inner patch holds no side's knots: {:?}", inner.count());
+        assert!(fill.achieved.normal_excess <= s.angle_tol, "{name}: {:?}", fill.achieved);
+        assert!(!any_fold(&fill), "{name}: the cap folds");
+    }
+}
+
+/// The circle x² + y² = 20² lifted onto the cylinder x² + (z − R)² = R², as one closed cubic of
+/// Hermite spans (ends and end derivatives the curve's own), its knots tripled: forty even spans,
+/// four of them cut again 0.005 of a span from their start, as a fitted intersection curve's
+/// knots are uneven.
+fn hole_on_a_cylinder(radius: f64) -> IsoEdge {
+    let at = |a: f64| {
+        let (x, y) = (20.0 * a.det_cos(), 20.0 * a.det_sin());
+        let root = (radius * radius - x * x).sqrt();
+        (Vec3::new(x, y, radius - root), Vec3::new(-y, x, -x * y / root))
+    };
+    let h = std::f64::consts::TAU / 40.0;
+    let mut breaks: Vec<f64> = (0..=40).map(|i| f64::from(i) * h).chain((0..4).map(|q| (f64::from(q) * 10.0 + 5.005) * h)).collect();
+    breaks.sort_by(f64::total_cmp);
+    let mut points = vec![at(0.0).0];
+    let mut knots = vec![0.0; 4];
+    for w in breaks.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let ((p, dp), (q, dq)) = (at(a), at(b));
+        points.extend([p + dp * ((b - a) / 3.0), q - dq * ((b - a) / 3.0), q]);
+        knots.extend([b; 3]);
+    }
+    // The end knot once more, on the last break to the bit.
+    knots.extend(breaks.last().copied());
+    IsoEdge { degree: 3, knots, points, weights: None }
+}
+
+/// A round hole in a cylindrical sheet, filled G1 to the sheet, on an edge of many uneven knots:
+/// the control points only the fairing holds made the equations singular to rounding, and the
+/// patch was refused (#37152). R = (50² + 8²) / 16 = 160.25, a 100 wide arc rising 8. The hole's
+/// sag is R − √(R² − 20²) = 1.253: a flat cap would leave the cylinder by all of it, and the fill,
+/// tangent to the wall all round, stays within a tenth of it.
+#[test]
+fn a_g1_cap_of_a_hole_in_a_cylinder_on_many_knots_follows_the_wall() {
+    let radius = 160.25;
+    let edges = [hole_on_a_cylinder(radius)];
+    let wall = |p: Vec3| {
+        let normal = Vec3::new(p.x, 0.0, p.z - radius).normalized().unwrap();
+        let inward = Vec3::new(-p.x, -p.y, 0.0);
+        (normal, (inward - normal * inward.dot(normal)).normalized().unwrap())
+    };
+    let s = spec();
+    let fill = iso_fill(&edges, &mut beside_by(&edges, wall), &s).unwrap();
+    assert_eq!(fill.patches.len(), 5, "the ring and the inner patch");
+    assert!(fill.achieved.normal_excess <= s.angle_tol, "{:?}", fill.achieved);
+    assert!(!any_fold(&fill), "the cap folds");
+    let sag = radius - (radius * radius - 400.0).sqrt();
+    for (k, p) in fill.patches.iter().enumerate() {
+        for i in 0..=20 {
+            for j in 0..=20 {
+                let q = p.surface.eval(f64::from(i) / 20.0, f64::from(j) / 20.0).unwrap();
+                let off = (q.x.det_powi(2) + (q.z - radius).det_powi(2)).sqrt() - radius;
+                assert!(off.abs() < sag / 10.0, "patch {k} at ({i}, {j}): {off} off the cylinder");
+            }
+        }
+    }
+}
+
 /// The angle (degrees) between a patch's two derivatives at a corner of its square, and their
 /// lengths.
 fn corner_angle(p: &IsoPatch, uv: [f64; 2]) -> (f64, f64, f64) {
@@ -476,7 +613,7 @@ fn a_zero_unknown_g0_patch_measures_guides_before_accepting_the_initial_surface(
     let quilt = Quilt::new(&edges, &sides, false, &[Vec::new(), Vec::new()], 1).unwrap();
     assert_eq!(quilt.unknowns, 0);
     let points = [Vec3::new(5.0, 5.0, 3.0)];
-    let (quilt, report, _) = solve(quilt, &[], &IsoSpec { points: &points, ..spec() }).unwrap();
+    let (quilt, report, _) = solve(quilt, &[], &IsoSpec { points: &points, ..spec() }, 1.0).unwrap();
     assert!((report.point_deviation - 1.0).abs() < 1e-10, "an unsolved guide cannot be reported as zero error");
     assert!((quilt.patches[0].eval(0.5, 0.5, 0, 0).unwrap().z - 2.0).abs() < 1e-10);
     let fill = iso_fill(&edges, &mut |_, ts| Ok(vec![None; ts.len()]), &IsoSpec { points: &points, ..spec() }).unwrap();
@@ -549,6 +686,13 @@ fn a_square_g1_cap_leaves_incompatible_corner_conditions_out_and_stays_regular()
     let transition = Asked::near(1, [(Some(0), 1.5 * CLASH_SHARE), (None, 1.0)]);
     assert_eq!(transition.order(), 1);
     assert!(transition.fade > 0.0 && transition.fade < 1.0 && transition.held);
+    // Just at CLASH_SHARE the station is held again while the fade is still 0: it is asked G1,
+    // since it is checked against the angle tolerance there.
+    let edge = Asked::near(1, [(Some(0), CLASH_SHARE), (None, 1.0)]);
+    assert!(edge.held && edge.fade == 0.0);
+    assert_eq!(edge.order(), 1);
+    // A G2 station there is asked G1, not G2: orders of two and up still fade in.
+    assert_eq!(Asked::near(2, [(Some(0), CLASH_SHARE), (None, 1.0)]).order(), 1);
 }
 
 /// A fill is the same wherever the loop is: the tube end G1 (rational arcs) and a square through
@@ -598,5 +742,113 @@ fn a_fill_far_from_the_origin_is_the_fill_near_it_moved() {
             eprintln!("guided {guided}, {d} mm away: the fill is {worst:e} from the near one moved");
             assert!(worst < 1e-4, "guided {guided}, {d} mm away: {worst}");
         }
+    }
+}
+
+/// A cap G1 to the walls of a hole of three arcs meeting in one corner (a half circle and two
+/// arcs twice its radius), the walls standing square to the loop's plane. At the corner no
+/// surface is tangent to both walls, so G1 is left out within [`CLASH_SHARE`] of it; past that
+/// it is held, and asked at its full weight. Faded there with the orders above it, the cap
+/// missed the walls by 0.125° just past the corner, and was refused (#27981).
+#[test]
+fn a_cap_g1_on_three_arcs_meeting_in_one_corner_holds_the_walls_past_the_corner() {
+    use std::f64::consts::PI;
+    let s = IsoSpec { tol: 2e-5, ..spec() };
+    let at = |c: Vec3| frame(c + Vec3::Z * 30.0, Vec3::X, Vec3::Y);
+    let centres = [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(-10.0, 0.0, 0.0)];
+    let edges = vec![
+        arc(at(centres[0]), 10.0, [0.0, PI], false),
+        arc(at(centres[1]), 20.0, [PI, 4.0 * PI / 3.0], false),
+        arc(at(centres[2]), 20.0, [-PI / 3.0, 0.0], false),
+    ];
+    // Each wall's normal points away from its arc's centre; the wall goes on upwards.
+    let walls = edges.clone();
+    let mut beside = move |k: usize, ts: &[f64]| -> Result<Vec<Option<Across>>, String> {
+        ts.iter()
+            .map(|t| {
+                let p = eval_edge_h(&walls[k], *t).map_err(|e| e.to_string())?.project().ok_or("a point at infinity")?;
+                let c = centres[k];
+                let normal = Vec3::new(p.x - c.x, p.y - c.y, 0.0).normalized().ok_or("the arc's centre")?;
+                Ok(Some(Across { leave: Vec3::Z, normal, bend: None, jet: None }))
+            })
+            .collect()
+    };
+    let fill = iso_fill(&edges, &mut beside, &s).unwrap();
+    eprintln!("three arcs g1: {} patches, {:?}", fill.patches.len(), fill.achieved);
+    assert_eq!(fill.patches.len(), 5, "the ring and the inner patch");
+    assert!(fill.achieved.normal_excess <= s.angle_tol, "{:?}", fill.achieved);
+    assert!(!any_fold(&fill), "the cap folds");
+}
+
+/// The fairing energy is every pair of control points' whose energy is not zero, in the order of
+/// a walk over all pairs: looking only at functions that overlap leaves none out.
+#[test]
+fn the_fairing_energy_looks_at_every_pair_that_overlaps() {
+    let spaces = [Space::with_breaks(3, &[0.0, 0.1, 0.3, 0.35, 0.6, 1.0]).unwrap(), Space::with_breaks(2, &[0.0, 0.4, 0.5, 1.0]).unwrap()];
+    let side =
+        |s: &Space, at: fn(f64) -> Vec3| (0..s.count()).map(|i| HPoint::weighted(at(i as f64 / (s.count() - 1) as f64), 1.0)).collect::<Vec<_>>();
+    let [u, v] = &spaces;
+    let (c0, c1) = (side(u, |t| Vec3::new(t, 0.0, 0.0)), side(u, |t| Vec3::new(t, 1.0, 0.0)));
+    let (d0, d1) = (side(v, |t| Vec3::new(0.0, t, 0.0)), side(v, |t| Vec3::new(1.0, t, 0.0)));
+    let patch = coons(spaces.clone(), &c0, &c1, &d0, &d1, false).unwrap();
+    let [cu, cv] = patch.counts();
+    for (m, binom) in [(2, &[1.0, 2.0, 1.0][..]), (3, &[1.0, 3.0, 3.0, 1.0][..])] {
+        let (gu, gv) = (gram(&spaces[0], m).unwrap(), gram(&spaces[1], m).unwrap());
+        let mut want = Vec::new();
+        for (j, l) in (0..cv).flat_map(|j| (0..cv).map(move |l| (j, l))) {
+            for (i, k) in (0..cu).flat_map(|i| (0..cu).map(move |k| (i, k))) {
+                let e: f64 = binom.iter().enumerate().map(|(r, b)| b * gu[r][i][k] * gv[m - r][j][l]).sum();
+                if e != 0.0 {
+                    want.push((i + cu * j, k + cu * l, e.to_bits()));
+                }
+            }
+        }
+        let got: Vec<_> = energy_of(&patch, m).unwrap().into_iter().map(|(a, b, e)| (a, b, e.to_bits())).collect();
+        assert_eq!(got, want, "order {m}");
+        assert!(got.len() < (cu * cv).pow(2) && got.iter().any(|(a, b, _)| a != b));
+    }
+}
+
+/// Opposite sides of one patch with breaks 2·10⁻⁵ apart (#37171): the side's break moves onto the
+/// other's with the same control points, so each of its pieces keeps its shape, and the map says
+/// where it went. A simple knot, whose move would bend the curve, and a break farther than
+/// [`NEAR_BREAK`] stay.
+#[test]
+fn a_near_break_of_the_opposite_side_moves_onto_it_without_changing_the_points() {
+    // A quadratic of two pieces broken at `x`, the break `m` times over.
+    let curve = |x: f64, m: usize| {
+        let mut knots = vec![0.0; 3];
+        knots.extend(std::iter::repeat_n(x, m));
+        knots.extend([1.0; 3]);
+        let points = (0..3 + m).map(|i| HPoint::weighted(Vec3::new(i as f64, 0.0, 0.0), 1.0)).collect();
+        super::Curve { space: Space::new(2, knots).unwrap(), points }
+    };
+    let (moved, map) = aligned(&curve(0.5, 2), &curve(0.50002, 2)).unwrap();
+    assert_eq!(moved.space.knots(), &[0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0]);
+    assert_eq!(map, [[0.50002, 0.5]]);
+    let xs: Vec<f64> = moved.points.iter().map(|h| h.x).collect();
+    assert_eq!(xs, [0.0, 1.0, 2.0, 3.0, 4.0]);
+    // Half way along the first piece is half way along it still.
+    assert!((mapped(&map, 0.50002 / 2.0) - 0.25).abs() < 1e-15);
+    assert_eq!(mapped(&map, 1.0), 1.0);
+    // With a simple knot in each piece as well (0.25 and 0.8), those go along in proportion, and
+    // the curve is the same one all along: at every parameter the point it had before the move.
+    let knots = vec![0.0, 0.0, 0.0, 0.25, 0.5009, 0.5009, 0.8, 1.0, 1.0, 1.0];
+    let points = (0..7).map(|i| HPoint::weighted(Vec3::new(10.0 * f64::from(i), f64::from(i * i % 5), 0.0), 1.0)).collect();
+    let whole = super::Curve { space: Space::new(2, knots).unwrap(), points };
+    let (moved, map) = aligned(&curve(0.5, 2), &whole).unwrap();
+    assert_eq!(map.len(), 3);
+    assert!((moved.space.knots()[3] - 0.25 * 0.5 / 0.5009).abs() < 1e-15 && moved.space.knots()[4] == 0.5);
+    assert!((moved.space.knots()[6] - (0.5 + 0.5 * (0.8 - 0.5009) / 0.4991)).abs() < 1e-15);
+    for i in 0..=200 {
+        let t = f64::from(i) / 200.0;
+        let at = |c: &super::Curve, t: f64| c.space.eval(&c.points, t, 0).unwrap();
+        let (a, b) = (at(&whole, t), at(&moved, mapped(&map, t)));
+        assert!((a.x - b.x).abs() < 1e-12 && (a.y - b.y).abs() < 1e-12, "at {t}: {a:?} against {b:?}");
+    }
+    for (other, own) in [(curve(0.5, 2), curve(0.50002, 1)), (curve(0.5, 2), curve(0.502, 2))] {
+        let (kept, map) = aligned(&other, &own).unwrap();
+        assert_eq!(kept.space.knots(), own.space.knots());
+        assert!(map.is_empty());
     }
 }

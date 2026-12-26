@@ -408,13 +408,10 @@ impl Surface {
             }
             let bound = grown.bound();
             let out = grown.surface(side)?;
-            if !knot_fixup_preserves(out.u_knots()) || !knot_fixup_preserves(out.v_knots()) {
+            let Some(made) = extension_surface(net, &out) else {
                 return Ok(Some((None, f64::INFINITY)));
-            }
-            Ok(Some((
-                Some(Surface::from(BSplineSurface::from_gw_nurb(&out))),
-                bound,
-            )))
+            };
+            Ok(Some((Some(Surface::from(made)), bound)))
         };
         // a length past the measure's leaf budget is no measurement, as a leaf not converged
         let across = |m: &Option<Surface>| match m
@@ -468,7 +465,7 @@ impl Surface {
         // length across at the turn; where that is not proved, the ask goes on as before. A
         // distance below the side's resolution is no extension, as on every path.
         if how == Continuity::Natural {
-            let named = match turn_across(k, &source, at, side)? {
+            let named = match turn_across(k, net, &source, at, side)? {
                 Some(Turn::Closed) => Some(None),
                 Some(Turn::Across(lower, upper)) if distance > upper => Some(Some(lower)),
                 _ => None,
@@ -606,7 +603,10 @@ impl Surface {
         let SurfaceKind::BSpline(b) = self.kind() else {
             return Ok(None);
         };
-        let Some(Ok(source)) = b.gw_nurb().map(|net| Local::of(net, side)) else {
+        let Some(net) = b.gw_nurb() else {
+            return Ok(None);
+        };
+        let Ok(source) = Local::of(net, side) else {
             return Ok(None);
         };
         let end = if side.is_high() {
@@ -617,7 +617,7 @@ impl Surface {
         if side.at(dom) != end {
             return Ok(None);
         }
-        turn_across(k, &source, at, side)
+        turn_across(k, net, &source, at, side)
     }
 }
 
@@ -627,7 +627,13 @@ impl Surface {
 /// the extension there is not made or its length not measured to a converged enclosure. The
 /// probe's own failures are that too (it decides nothing the ask did not), but for a
 /// cancellation or an unported path.
-fn turn_across(k: &Kernel, source: &Local, at: &Extent2d, side: BoxSide) -> Result<Option<Turn>> {
+fn turn_across(
+    k: &Kernel,
+    net: &Net,
+    source: &Local,
+    at: &Extent2d,
+    side: BoxSide,
+) -> Result<Option<Turn>> {
     let probe = || -> Result<Option<Turn>> {
         let Some(e) = source.natural_turn()? else {
             return Ok(None);
@@ -642,11 +648,10 @@ fn turn_across(k: &Kernel, source: &Local, at: &Extent2d, side: BoxSide) -> Resu
             return Ok(None);
         }
         let out = grown.surface(side)?;
-        if !knot_fixup_preserves(out.u_knots()) || !knot_fixup_preserves(out.v_knots()) {
+        let Some(made) = extension_surface(net, &out) else {
             return Ok(None);
-        }
-        let a = Surface::from(BSplineSurface::from_gw_nurb(&out))
-            .length_across_side(k, at, side, REL)?;
+        };
+        let a = Surface::from(made).length_across_side(k, at, side, REL)?;
         let (lower, upper) = (a.enclosure.lower, a.enclosure.upper);
         Ok((a.converged && lower > 0.0 && upper.is_finite()).then_some(Turn::Across(lower, upper)))
     };
@@ -2407,6 +2412,50 @@ fn merge_scale(a: f64, end: f64) -> f64 {
     EFF_ZERO_PARAM.max(scaled_zero2(&a, &end))
 }
 
+/// The surface of `out`, an extension of `net`: `None` where one of its spans is one the knot
+/// fixup would merge or spread, unless `net` already carries so short a span of its own. A
+/// spline keeps such breaks as it was built with them, and its extension keeps them too, on
+/// its own knots (moving a knot without the control points makes another surface).
+fn extension_surface(net: &Net, out: &Net) -> Option<BSplineSurface> {
+    if knot_fixup_preserves(out.u_knots()) && knot_fixup_preserves(out.v_knots()) {
+        return Some(BSplineSurface::from_gw_nurb(out));
+    }
+    (knots_carried(net.u_knots(), out.u_knots()) && knots_carried(net.v_knots(), out.v_knots()))
+        .then(|| BSplineSurface::keeping_knots(out))
+}
+
+/// Whether the knots `out` of an extension can stand as they are: the fixup leaves them
+/// ([`knot_fixup_preserves`]), or `source` has a distinct span shorter than the fixup's scale
+/// and none of `out`'s is shorter than the shortest of those (a span of the source, or its
+/// mirror image, each within the rounding of its two ends).
+fn knots_carried(source: &[f64], out: &[f64]) -> bool {
+    if knot_fixup_preserves(out) {
+        return true;
+    }
+    let (Some((&a, &b)), Some((&first, &last))) = (
+        source.first().zip(source.last()),
+        out.first().zip(out.last()),
+    ) else {
+        return false;
+    };
+    let own = source
+        .windows(2)
+        .filter_map(|pair| match pair {
+            [x, y] if y > x => Some(y - x),
+            _ => None,
+        })
+        .fold(f64::INFINITY, f64::min);
+    if own >= merge_scale(a, b) {
+        return false;
+    }
+    let floor = own - 4.0 * f64::EPSILON * first.abs().max(last.abs());
+    out.iter().all(|knot| knot.is_finite())
+        && out.windows(2).all(|pair| match pair {
+            [x, y] => x.to_bits() == y.to_bits() || (y > x && y - x >= floor),
+            _ => false,
+        })
+}
+
 /// Every distinct span must survive both knot fixup passes at the scale of the final ends.
 /// The two tests use the same floating-point subtraction and scale as the fixup. Check the
 /// actual result knots, including any interior spans made by the extension.
@@ -2691,8 +2740,10 @@ pub mod local_iso;
 mod measure;
 mod sides;
 mod uniform;
+mod zone;
+pub use analytic::TorusForm;
 pub use sides::round_the_axis;
-pub use sides::{ExtendedSides, SideExtension};
+pub use sides::{AxisRun, ExtendedSides, SideExtension};
 
 #[cfg(any(test, feature = "test-support"))]
 #[allow(
