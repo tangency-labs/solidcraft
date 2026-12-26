@@ -3135,6 +3135,206 @@ fn flat_face_edge_middle_and_hole_centre_snaps_follow_the_model() {
     assert!(on_plane(&plane(&s, "OffsetPlane"), Vec3::new(20.0, 0.0, 25.0)));
 }
 
+/// The centre of a flat face's area, picked for a point or a plane, stays the centre when the face
+/// changes size, also in a design that was saved and opened. It is the exact centre of what is left
+/// of a holed face, and a curved face has none.
+#[test]
+fn a_flat_faces_centre_follows_the_face() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "l", "expression": "10 mm"}));
+    run(&mut s, "solid.box", json!({"length": "l", "width": 20, "height": 30, "corner": [0, 0, 0], "body_name": "Block"}));
+    let centre = |of: [f64; 3], at: [f64; 3]| json!({"type": "snap", "of": {"type": "face", "at": of}, "kind": "face_centre", "at": at});
+    let top = centre([4.0, 8.0, 30.0], [5.0, 10.0, 30.0]);
+    run(&mut s, "construct.point.vertex", json!({"point": top, "name": "Mid"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "YZ", "through": top, "name": "Half"}));
+    assert!(near(point(&s, "Mid"), Vec3::new(5.0, 10.0, 30.0)), "{:?}", point(&s, "Mid"));
+    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    reopened.refresh();
+    for s in [&mut s, &mut reopened] {
+        run(s, "parameters.change", json!({"name": "l", "expression": "17 mm"}));
+        assert!(near(point(s, "Mid"), Vec3::new(8.5, 10.0, 30.0)), "{:?}", point(s, "Mid"));
+        assert!(on_plane(&plane(s, "Half"), Vec3::new(8.5, 0.0, 0.0)), "{:?}", plane(s, "Half"));
+    }
+
+    // A 40 x 30 plate, then 60 x 30, with a hole of radius 4 at (10, 15): the plate's area at its
+    // middle less the hole's at the hole's, over what is left.
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "l", "expression": "40 mm"}));
+    run(&mut s, "solid.box", json!({"length": "l", "width": 30, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"base": [10, 15, -1], "radius": 4, "height": 7, "operation": "cut"}));
+    run(&mut s, "construct.point.vertex", json!({"point": centre([30.0, 5.0, 5.0], [20.4, 15.0, 5.0]), "name": "Mid"}));
+    let hole = std::f64::consts::PI * 16.0;
+    let middle = |l: f64| Vec3::new((l * 30.0 * l / 2.0 - hole * 10.0) / (l * 30.0 - hole), 15.0, 5.0);
+    assert!(near(point(&s, "Mid"), middle(40.0)), "{:?}, not {:?}", point(&s, "Mid"), middle(40.0));
+    run(&mut s, "parameters.change", json!({"name": "l", "expression": "60 mm"}));
+    assert!(near(point(&s, "Mid"), middle(60.0)), "{:?}, not {:?}", point(&s, "Mid"), middle(60.0));
+    let wall = centre([14.0, 15.0, 2.5], [10.0, 15.0, 2.5]);
+    let error = s.execute("construct.point.vertex", &json!({"point": wall, "name": "Wall"})).unwrap_err().to_string();
+    assert!(error.contains("the face is not flat"), "{error}");
+}
+
+/// The centre of a flat face is that of the part it was picked on: of a part placed away from where
+/// it was made, though another part's face lies at the pick in the unplaced model, and of one half
+/// of a split body, whose cut faces share a name and a centre. It follows both.
+#[test]
+fn a_flat_faces_centre_is_on_the_part_it_was_picked_on() {
+    let centre = |of: [f64; 3], at: [f64; 3]| json!({"type": "snap", "of": {"type": "face", "at": of}, "kind": "face_centre", "at": at});
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "30 mm"}));
+    run(&mut s, "component.create", json!({"name": "Far", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 80, "width": 20, "height": "h", "corner": [0, 0, 0], "body_name": "FarBlock"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Far:1", "translate": [100, 0, 0]}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": "h", "corner": [0, 0, 0], "body_name": "Near", "operation": "new"}));
+    run(&mut s, "construct.point.vertex", json!({"point": centre([18.0, 8.0, 30.0], [20.0, 10.0, 30.0]), "name": "OnNear"}));
+    run(&mut s, "construct.point.vertex", json!({"point": centre([118.0, 8.0, 30.0], [140.0, 10.0, 30.0]), "name": "OnFar"}));
+    for h in [42.0, 50.0] {
+        run(&mut s, "parameters.change", json!({"name": "h", "expression": format!("{h} mm")}));
+        assert!(near(point(&s, "OnNear"), Vec3::new(20.0, 10.0, h)), "{h}: {:?}", point(&s, "OnNear"));
+        assert!(near(point(&s, "OnFar"), Vec3::new(140.0, 10.0, h)), "{h}: {:?}", point(&s, "OnFar"));
+    }
+
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "cut", "expression": "15 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 30, "corner": [0, 0, 0], "body_name": "Block"}));
+    run(&mut s, "solid.split_body", json!({"body": "Block", "plane": {"origin": ["cut", 0, 0], "normal": [1, 0, 0]}}));
+    let mut on_cut = centre([15.0, 8.0, 14.0], [15.0, 10.0, 15.0]);
+    let error = s.execute("construct.point.vertex", &json!({"point": on_cut, "name": "Which"})).unwrap_err().to_string();
+    assert!(error.contains("name one with `body`"), "{error}");
+    on_cut["body"] = json!("Block");
+    run(&mut s, "construct.point.vertex", json!({"point": on_cut, "name": "OnCut"}));
+    assert!(near(point(&s, "OnCut"), Vec3::new(15.0, 10.0, 15.0)), "{:?}", point(&s, "OnCut"));
+    run(&mut s, "parameters.change", json!({"name": "cut", "expression": "22 mm"}));
+    assert!(near(point(&s, "OnCut"), Vec3::new(22.0, 10.0, 15.0)), "{:?}", point(&s, "OnCut"));
+}
+
+/// With the design active, a pick is named on the part it lies on: not on another part that would
+/// be there where it was made, and a pick on a part placed elsewhere follows that part too.
+#[test]
+fn picks_with_the_design_active_are_named_on_the_part_they_lie_on() {
+    let snap = |of: &str, on: [f64; 3], at: [f64; 3]| json!({"type": "snap", "of": {"type": of, "at": on}, "kind": "middle", "at": at});
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "30 mm"}));
+    run(&mut s, "component.create", json!({"name": "Far", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 80, "width": 20, "height": "h", "corner": [0, 0, 0], "body_name": "FarBlock"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Far:1", "translate": [100, 0, 0]}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": "h", "corner": [0, 0, 0], "body_name": "Near", "operation": "new"}));
+    // Each part from its low to its high x, and the middle between them.
+    for (part, [low, middle, high]) in [("Near", [0.0, 20.0, 40.0]), ("Far", [100.0, 140.0, 180.0])] {
+        let on = low + 18.0;
+        run(&mut s, "construct.point.vertex", json!({"point": snap("face", [on, 8.0, 30.0], [middle, 0.0, 30.0]), "name": format!("{part}Face")}));
+        run(&mut s, "construct.point.vertex", json!({"point": snap("edge", [on, 0.0, 30.0], [middle, 0.0, 30.0]), "name": format!("{part}Edge")}));
+        run(&mut s, "construct.point.vertex", json!({"point": {"vertex": [high, 0.0, 30.0]}, "name": format!("{part}Corner")}));
+        let sides = json!({"a": {"face": [low, 8.0, 14.0]}, "b": {"face": [high, 8.0, 14.0]}, "name": format!("{part}Half")});
+        run(&mut s, "construct.plane.midplane", sides);
+    }
+    run(
+        &mut s,
+        "frame.member",
+        json!({
+            "pairs": [{"a": snap("edge", [18.0, 0.0, 30.0], [20.0, 0.0, 30.0]), "b": snap("edge", [18.0, 20.0, 30.0], [20.0, 20.0, 30.0])}],
+            "profile": {"kind": "bar", "width": 4, "height": 4}, "body_name": "Rail"
+        }),
+    );
+    for h in [30.0, 50.0] {
+        if h > 30.0 {
+            run(&mut s, "parameters.change", json!({"name": "h", "expression": format!("{h} mm")}));
+        }
+        for (part, middle, high) in [("Near", 20.0, 40.0), ("Far", 140.0, 180.0)] {
+            for (pick, x) in [("Face", middle), ("Edge", middle), ("Corner", high)] {
+                let p = point(&s, &format!("{part}{pick}"));
+                assert!(near(p, Vec3::new(x, 0.0, h)), "{part}{pick}, h = {h}: {p:?}");
+            }
+            let half = plane(&s, &format!("{part}Half"));
+            assert!(parallel(half.normal(), Vec3::X) && on_plane(&half, Vec3::new(middle, 0.0, 0.0)), "{part}, h = {h}: {half:?}");
+        }
+        let rail = s.model.state().body("Rail").unwrap().body.exact_bounds().unwrap();
+        assert!(near(rail.min, Vec3::new(18.0, 0.0, h - 2.0)) && near(rail.max, Vec3::new(22.0, 20.0, h + 2.0)), "h = {h}: {rail:?}");
+    }
+}
+
+/// Two placements of a component share the names of their faces and edges: a pick on the second
+/// stays on it. One where the same face of two placements lies goes by its place, and stays right
+/// when either of them moves away.
+#[test]
+fn picks_on_a_second_placement_stay_on_it() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "30 mm"}));
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": "h", "corner": [0, 0, 0], "body_name": "Block"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [100, 0, 0]}));
+    let middle = json!({"type": "snap", "of": {"type": "face", "at": [118, 8, 30]}, "kind": "middle", "at": [120, 0, 30]});
+    run(&mut s, "construct.point.vertex", json!({"point": middle, "name": "Middle"}));
+    run(&mut s, "construct.point.vertex", json!({"point": {"vertex": [140, 0, 30]}, "name": "Corner"}));
+    run(&mut s, "construct.plane.midplane", json!({"a": {"face": [100, 8, 14]}, "b": {"face": [140, 8, 14]}, "name": "Half"}));
+    for h in [30.0, 50.0] {
+        if h > 30.0 {
+            run(&mut s, "parameters.change", json!({"name": "h", "expression": format!("{h} mm")}));
+        }
+        assert!(near(point(&s, "Middle"), Vec3::new(120.0, 0.0, h)), "h = {h}: {:?}", point(&s, "Middle"));
+        assert!(near(point(&s, "Corner"), Vec3::new(140.0, 0.0, h)), "h = {h}: {:?}", point(&s, "Corner"));
+        assert!(on_plane(&plane(&s, "Half"), Vec3::new(120.0, 0.0, 0.0)), "h = {h}: {:?}", plane(&s, "Half"));
+    }
+    run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [100, 0, 0]}));
+    run(&mut s, "construct.plane.midplane", json!({"a": {"face": [100, 8, 14]}, "b": {"face": [140, 8, 14]}, "name": "Shared"}));
+    assert!(on_plane(&plane(&s, "Shared"), Vec3::new(120.0, 0.0, 0.0)), "{:?}", plane(&s, "Shared"));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:2", "translate": [500, 0, 0]}));
+    assert!(on_plane(&plane(&s, "Shared"), Vec3::new(120.0, 0.0, 0.0)), "{:?}", plane(&s, "Shared"));
+    assert!(on_plane(&plane(&s, "Half"), Vec3::new(620.0, 0.0, 0.0)), "{:?}", plane(&s, "Half"));
+}
+
+/// An edge picked on the second placement of a component is that edge or none: neither moving the
+/// placement away nor picking it from inside a component takes the first placement's edge, which
+/// has the same name.
+#[test]
+fn an_edge_picked_on_a_second_placement_is_never_the_first_ones() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Other", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 200, 0], "body_name": "Peg"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Other:1", "translate": [0, 300, 0]}));
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 30, "corner": [0, 0, 0], "body_name": "Block"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [100, 0, 0]}));
+    let edge = |at: [f64; 3], middle: [f64; 3]| json!({"type": "snap", "of": {"type": "edge", "at": at}, "kind": "middle", "at": middle});
+    let second = edge([118.0, 0.0, 30.0], [120.0, 0.0, 30.0]);
+    // A component's features see each other component at its first placement alone.
+    for component in ["Part", "Other"] {
+        run(&mut s, "component.activate", json!({"component": component}));
+        let error = s.execute("construct.point.vertex", &json!({"point": second, "name": "Inside"})).unwrap_err().to_string();
+        assert!(error.contains("no edge at"), "{component}: {error}");
+    }
+    run(&mut s, "construct.point.vertex", json!({"point": edge([18.0, 0.0, 30.0], [20.0, 0.0, 30.0]), "name": "First"}));
+    assert!(near(point(&s, "First"), Vec3::new(20.0, 0.0, 30.0)), "{:?}", point(&s, "First"));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "construct.point.vertex", json!({"point": second, "name": "Second"}));
+    assert!(near(point(&s, "Second"), Vec3::new(120.0, 0.0, 30.0)), "{:?}", point(&s, "Second"));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:2", "translate": [500, 0, 0]}));
+    let left = construction_points(&s).into_iter().find(|p| p.1 == "Second").map(|p| p.2);
+    assert!(left.is_none(), "{left:?}");
+}
+
+/// Two placements that touch with the same face look opposite ways there: which one is meant is
+/// asked for, as for the halves of a split body.
+#[test]
+fn a_face_two_placements_touch_with_is_asked_for_by_body() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 30, "corner": [0, 0, 0], "body_name": "Block"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Part"}));
+    // Half a turn about Z, from x = 40 to 80: its end at x = 40 is the face the first one ends with.
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:2", "to_matrix": [[-1, 0, 0, 80], [0, -1, 0, 20], [0, 0, 1, 0]]}));
+    let between = |a: Value| json!({"a": a, "b": {"face": [80, 8, 14]}, "name": "Half"});
+    let error = s.execute("construct.plane.midplane", &between(json!({"face": [40, 8, 14]}))).unwrap_err().to_string();
+    assert!(error.contains("name one with `body`"), "{error}");
+    run(&mut s, "construct.plane.midplane", between(json!({"face": [40, 8, 14], "body": "Block (Part:2)"})));
+    assert!(on_plane(&plane(&s, "Half"), Vec3::new(60.0, 0.0, 0.0)), "{:?}", plane(&s, "Half"));
+}
+
 /// Snapping SnapAt::Centre on a spherical cap face returns the center of the sphere,
 /// not the center of the circular boundary rim edge.
 #[test]
@@ -3552,4 +3752,161 @@ fn reverse_must_be_true_or_false() {
         assert!(s.execute(command, &params).is_err(), "{command} {params}");
         assert_eq!(*s.doc, before);
     }
+}
+
+/// A 4 mm box named `body`, made by the feature `Make<body>`.
+fn cube(s: &mut Session, body: &str, corner: [i32; 3]) {
+    let name = format!("Make{body}");
+    let params = json!({"length": 4, "width": 4, "height": 4, "corner": corner, "operation": "new_body", "name": name, "body_name": body});
+    run(s, "solid.box", params);
+}
+
+/// The error of the feature `name`, or nothing.
+fn error_of(s: &Session, name: &str) -> String {
+    let id = s.doc.find_feature(name).unwrap().id;
+    s.model.result(id).unwrap().error.clone().unwrap_or_default()
+}
+
+/// The low corner of body `name`.
+fn low(s: &Session, name: &str) -> Vec3 {
+    s.model.state().body(name).unwrap().body.exact_bounds().unwrap().min
+}
+
+/// #40473: what is placed by a corner of a body goes to no other body's corner when the feature of
+/// its body is suppressed or deleted, or its copy is gone from the pattern. It was put on the
+/// nearest corner of any body, however far away, and nothing said so. It asks for a new pick, as an
+/// edge or a face does, and is where it was once the body is back.
+#[test]
+fn a_corner_of_a_body_that_is_gone_is_not_the_nearest_one_of_another() {
+    let on = json!({"vertex": [4, 4, 4]});
+    for (command, params) in [
+        ("construct.point.vertex", json!({"point": on})),
+        ("construct.point.average", json!({"points": [on, {"vertex": [4, 0, 4]}]})),
+        ("construct.axis.two_points", json!({"a": {"vertex": [4, 4, 0]}, "b": on})),
+        ("construct.axis.normal_to_face", json!({"face": {"plane": "XY"}, "point": on})),
+        ("construct.plane.square_to_line", json!({"line": {"axis": "Z"}, "point": on})),
+        ("construct.plane.axis_point", json!({"axis": {"axis": "X"}, "point": on})),
+        ("construct.plane.three_points", json!({"a": {"vertex": [0, 0, 4]}, "b": {"vertex": [4, 0, 4]}, "c": {"vertex": [0, 4, 4]}})),
+        ("solid.scale", json!({"bodies": ["K"], "factor": 2, "about": on})),
+    ] {
+        for gone in ["timeline.suppress", "timeline.delete"] {
+            let mut s = crate::session();
+            cube(&mut s, "A", [0, 0, 0]);
+            cube(&mut s, "B", [20, 0, 10]);
+            cube(&mut s, "K", [200, 200, 200]);
+            let mut asked = params.clone();
+            asked["name"] = json!("X");
+            run(&mut s, command, asked);
+            assert_eq!(error_of(&s, "X"), "", "{command} {params}");
+            let made = low(&s, "K");
+            run(&mut s, gone, json!({"feature": "MakeA"}));
+            let said = error_of(&s, "X");
+            assert!(said.contains("X: the reference `F1:") && said.contains("reselect it"), "{command} {params}, {gone}: {said}");
+            assert!(near(low(&s, "K"), Vec3::new(200.0, 200.0, 200.0)), "{command}: nothing is scaled");
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(error_of(&s, "X"), "", "{command} {params}, back");
+            assert!(near(low(&s, "K"), made), "{command}, back");
+        }
+    }
+    // A boss joined to the body: its top corner is made by the boss alone, so with the boss gone the
+    // corner of the body below is not it.
+    let mut s = crate::session();
+    cube(&mut s, "A", [0, 0, 0]);
+    let boss = json!({"length": 2, "width": 2, "height": 2, "corner": [1, 1, 4], "operation": "join", "name": "Boss"});
+    run(&mut s, "solid.box", boss);
+    run(&mut s, "construct.point.vertex", json!({"point": {"vertex": [3, 3, 6]}, "name": "X"}));
+    run(&mut s, "timeline.suppress", json!({"feature": "Boss", "suppressed": true}));
+    assert!(error_of(&s, "X").contains("reselect it"), "{}", error_of(&s, "X"));
+    // Beside a large body: a corner 0.5 mm from the one that is gone does not stand where it was.
+    let mut s = crate::session();
+    cube(&mut s, "A", [0, 0, 0]);
+    let large = json!({"length": 900, "width": 900, "height": 4, "corner": [4.5, 4, 0], "operation": "new_body"});
+    run(&mut s, "solid.box", large);
+    run(&mut s, "construct.point.vertex", json!({"point": {"vertex": [4, 4, 4]}, "name": "X"}));
+    run(&mut s, "timeline.suppress", json!({"feature": "MakeA", "suppressed": true}));
+    assert!(error_of(&s, "X").contains("reselect it"), "{}", error_of(&s, "X"));
+    // The third copy of a pattern of two: neither the body copied nor the other copy is it.
+    let mut s = crate::session();
+    cube(&mut s, "A", [0, 0, 0]);
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["A"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 30, "name": "Row"}));
+    run(&mut s, "construct.point.vertex", json!({"point": {"vertex": [4, 64, 4]}, "name": "X"}));
+    run(&mut s, "timeline.edit", json!({"feature": "Row", "set": {"pattern": {"spacing1": "40"}}}));
+    assert!(near(point(&s, "X"), Vec3::new(4.0, 84.0, 4.0)), "it follows its copy: {:?}", point(&s, "X"));
+    run(&mut s, "timeline.edit", json!({"feature": "Row", "set": {"pattern": {"count1": "2"}}}));
+    assert!(error_of(&s, "X").contains("reselect it"), "{}", error_of(&s, "X"));
+}
+
+/// #40473: a corner of a chamfer goes to the block's own corner beside it when the chamfer is
+/// suppressed, as in 0.72.0 (each place below is what 0.72.0 gives), whatever became of the block
+/// in between: it is the same body under another name, in another body, in pieces, in another
+/// component, moved, copied, hollow or read from a file. A corner of another body that stands
+/// exactly where the picked one was is taken too: the place is the same.
+#[test]
+fn a_corner_stays_on_its_body_however_the_body_was_changed() {
+    let component = [
+        ("component.create", json!({"name": "Part", "grounded": false})),
+        ("component.activate", json!({"component": 0})),
+        ("component.move_bodies", json!({"bodies": ["A"], "component": "Part"})),
+    ];
+    let steps: [(&str, Vec<(&str, Value)>, [i32; 3], [f64; 3]); 10] = [
+        ("as made", vec![], [3, 0, 4], [4.0, 0.0, 4.0]),
+        ("renamed", vec![("body.rename", json!({"body": "A", "name": "New"}))], [3, 0, 4], [4.0, 0.0, 4.0]),
+        (
+            "joined into another body",
+            vec![
+                ("solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [0, 4, 0], "operation": "new_body", "body_name": "B"})),
+                ("solid.combine", json!({"target": "B", "tools": ["A"], "operation": "join"})),
+            ],
+            [3, 0, 4],
+            [4.0, 0.0, 4.0],
+        ),
+        ("split", vec![("solid.split_body", json!({"body": "A", "plane": {"origin": [0, 2, 0], "normal": [0, 1, 0]}}))], [3, 0, 4], [4.0, 0.0, 4.0]),
+        ("in a component", component.to_vec(), [3, 0, 4], [4.0, 0.0, 4.0]),
+        (
+            "a pattern's copy",
+            vec![("solid.pattern.rectangular", json!({"bodies": ["A"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 30}))],
+            [3, 30, 4],
+            [4.0, 30.0, 4.0],
+        ),
+        ("a mirror's copy", vec![("solid.mirror", json!({"bodies": ["A"], "plane": "XZ"}))], [3, -4, 4], [4.0, -4.0, 4.0]),
+        ("moved", vec![("solid.move", json!({"bodies": ["A"], "translate": [0, 0, 7]}))], [3, 0, 11], [4.0, 0.0, 11.0]),
+        ("a Move's copy", vec![("solid.move", json!({"bodies": ["A"], "translate": [0, 0, 7], "copy": true}))], [3, 0, 11], [4.0, 0.0, 11.0]),
+        ("hollow", vec![("solid.shell", json!({"faces": [[2, 2, 0]], "thickness": 0.5}))], [3, 0, 4], [3.5, 0.5, 3.5]),
+    ];
+    for (what, changes, at, then) in steps {
+        let mut s = crate::session();
+        cube(&mut s, "A", [0, 0, 0]);
+        cube(&mut s, "Far", [60, 0, 0]);
+        run(&mut s, "solid.chamfer", json!({"edges": [[4, 2, 4]], "distance": 1, "name": "Ch"}));
+        for (command, params) in changes {
+            run(&mut s, command, params);
+        }
+        run(&mut s, "construct.point.vertex", json!({"point": {"vertex": at}, "name": "X"}));
+        assert!(near(point(&s, "X"), Vec3::new(at[0].into(), at[1].into(), at[2].into())), "{what}: {:?}", point(&s, "X"));
+        run(&mut s, "timeline.suppress", json!({"feature": "Ch", "suppressed": true}));
+        assert_eq!(error_of(&s, "X"), "", "{what}");
+        assert!(near(point(&s, "X"), Vec3::new(then[0], then[1], then[2])), "{what}, chamfer off: {:?}", point(&s, "X"));
+    }
+    // The block read from a STEP file.
+    let path = std::env::temp_dir().join(format!("solidcraft-corner-40473-{}.step", std::process::id()));
+    let mut s = crate::session();
+    cube(&mut s, "A", [0, 0, 0]);
+    run(&mut s, "file.export", json!({"path": path.to_string_lossy()}));
+    let mut s = crate::session();
+    run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+    std::fs::remove_file(&path).unwrap();
+    cube(&mut s, "Far", [60, 0, 0]);
+    run(&mut s, "solid.chamfer", json!({"edges": [[4, 2, 4]], "distance": 1, "name": "Ch"}));
+    run(&mut s, "construct.point.vertex", json!({"point": {"vertex": [3, 0, 4]}, "name": "X"}));
+    run(&mut s, "timeline.suppress", json!({"feature": "Ch", "suppressed": true}));
+    assert_eq!(error_of(&s, "X"), "", "read from a file");
+    assert!(near(point(&s, "X"), Vec3::new(4.0, 0.0, 4.0)), "read from a file: {:?}", point(&s, "X"));
+    // Another body with a corner where this one was: the place is the same, so it stays.
+    let mut s = crate::session();
+    cube(&mut s, "A", [0, 0, 0]);
+    cube(&mut s, "Beside", [4, 0, 0]);
+    run(&mut s, "construct.point.vertex", json!({"point": {"vertex": [4, 4, 4]}, "name": "X"}));
+    run(&mut s, "timeline.suppress", json!({"feature": "MakeA", "suppressed": true}));
+    assert_eq!(error_of(&s, "X"), "");
+    assert!(near(point(&s, "X"), Vec3::new(4.0, 4.0, 4.0)));
 }

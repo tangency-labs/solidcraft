@@ -2448,6 +2448,43 @@ fn construct_point_saves_a_snapped_centre_as_a_reference() {
     assert!(at.dist(Vec3::new(45.0, 20.0, 10.0)) < 1e-6, "{at:?}");
 }
 
+/// Offset Plane's Through point takes the centre of a flat face as a reference on the face, so the
+/// plane stays in the middle when the box grows. A face that is not flat has no such reference: the
+/// place picked is sent.
+#[test]
+fn offset_plane_through_a_faces_centre_follows_the_face() {
+    use solidcraft_engine::snap::{SnapKind, SnapPoint};
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("parameters.add", json!({"name": "l", "expression": "10 mm"})).unwrap();
+    h.app.run("solid.box", json!({"length": "l", "width": 20, "height": 30, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+    h.app.run("solid.cylinder", json!({"radius": 4, "height": 10, "base": [60, 0, 0], "body_name": "Pin", "operation": "new"})).unwrap();
+    h.settle();
+    h.app.start("construct.plane.offset");
+    h.frames(1);
+    let centre = Vec3::new(5.0, 10.0, 30.0);
+    let pick = |h: &mut crate::scenario::Harness, on: Vec3| {
+        let face = crate::dialogs::face_sel(&h.app.session, on).expect("a face");
+        h.app.viewport.snapped = vec![(face, SnapPoint { at: centre, kind: SnapKind::FaceCentre, body: "Block".into() })];
+    };
+    let through = Sel::Vertex { body: "Block".into(), point: centre };
+    pick(&mut h, Vec3::new(62.4, 3.2, 5.0));
+    let sent = crate::dialogs::construct_ref(&h.app, &through).unwrap();
+    assert_eq!(sent, json!({"point": [5.0, 10.0, 30.0]}), "a round face: the place");
+    pick(&mut h, Vec3::new(4.0, 8.0, 30.0));
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![Sel::Plane { name: "YZ".into(), feature: None }];
+    d.inputs[1].items = vec![through];
+    let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].1["through"]["kind"], "face_centre", "{commands:?}");
+    assert_eq!(commands[0].1["through"]["body"], "Block", "{commands:?}");
+    h.step(&json!({ "key": "Enter" })).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    h.app.run("parameters.change", json!({"name": "l", "expression": "17 mm"})).unwrap();
+    h.settle();
+    let (_, _, pl) = solidcraft_engine::view::construction_planes(&h.app.session).into_iter().next().expect("the plane");
+    assert!((pl.origin.x - 8.5).abs() < 1e-4, "half of 17: {pl:?}");
+}
+
 /// Offset Plane's Through point takes an edge's middle (#11228); reopened, OK keeps the saved
 /// reference, and with the point removed the plane goes back to its distance.
 #[test]

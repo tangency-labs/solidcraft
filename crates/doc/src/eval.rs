@@ -5745,6 +5745,12 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     if vals.get(DESIGN_LEN).is_some_and(|v| v.v != 1.0) && cached.as_ref().is_some_and(|entry| plane_length_in_design_unit(&entry.1)) {
         "plane-length-in-design-unit-31221".hash(&mut h);
     }
+    // A corner whose edges are gone was the nearest corner of any body before #40473, and now asks
+    // for a new pick where that is another part's. No kernel family numbers it: a saved feature
+    // that names a corner rebuilds once, so an older design says what came out differently.
+    if cached.as_ref().is_some_and(|entry| names_a_corner(&entry.1)) {
+        "corner-of-another-body-40473".hash(&mut h);
+    }
     // A stud's or standoff's length like `1 - w` reads its bare number in the design's unit,
     // where it read millimetres before #30852: in a design in other units, a saved hole for such
     // hardware rebuilds once, so the length its sheet keeps is read again and the open says so.
@@ -5842,6 +5848,23 @@ pub(crate) fn plane_length_in_design_unit(json: &str) -> bool {
     // Most features hold no such plane: only those that name one are read.
     let named = ["\"type\":\"placed\"", "\"type\":\"offset\"", "\"type\":\"at_angle\""].iter().any(|tag| json.contains(tag));
     named && serde_json::from_str::<Json>(json).is_ok_and(|v| holds(&v))
+}
+
+/// Whether the feature written as `json` ([`feature_json`]) refers to a corner of a body by the
+/// names of its edges ([`crate::construct::GeoRef::Vertex`]), at any depth.
+fn names_a_corner(json: &str) -> bool {
+    use serde_json::Value as Json;
+    fn holds(v: &Json) -> bool {
+        match v {
+            Json::Array(items) => items.iter().any(holds),
+            Json::Object(o) => {
+                (o.get("type").and_then(Json::as_str) == Some("vertex") && o.get("edges").is_some_and(Json::is_array)) || o.values().any(holds)
+            }
+            _ => false,
+        }
+    }
+    // Most features name none: only those that may are read.
+    json.contains("\"vertex\"") && json.contains("\"edges\"") && serde_json::from_str::<Json>(json).is_ok_and(|v| holds(&v))
 }
 
 /// The reads of a model's imports whose SMLib check of their parts runs on after the import
