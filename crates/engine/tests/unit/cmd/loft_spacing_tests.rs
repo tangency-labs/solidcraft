@@ -1,6 +1,7 @@
 //! How a loft's sections are spaced (#33625): a loft saved by 0.69.0 through arcs, ellipses or
 //! conics keeps the spacing it was made with, so it rebuilds as it was and follows edits, and a new
-//! loft (`measured_spacing`) has the same shape wherever it lies.
+//! loft (`measured_spacing`) has the same shape wherever it lies. How its ends above g0 leave circles
+//! (`measured_ends`, #38055) is kept and marked the same way.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -72,6 +73,14 @@ fn measured(s: &Session, loft: &str) -> bool {
     }
 }
 
+/// Whether the loft's ends above g0 leave circles at speeds measured on them (#38055).
+fn round_ends(s: &Session, loft: &str) -> bool {
+    match s.doc.find_feature(loft).unwrap().kind {
+        FeatureKind::Loft { measured_ends, .. } | FeatureKind::SurfaceLoft { measured_ends, .. } => measured_ends,
+        _ => panic!("{loft} is a loft"),
+    }
+}
+
 fn close(got: f64, want: f64, what: &str) {
     assert!((got - want).abs() < 1e-9 * want, "{what}: {got}, 0.69.0 made {want}");
 }
@@ -89,6 +98,7 @@ fn lofts_saved_by_0_69_0_rebuild_as_they_were_and_follow_edits() {
     let features = s.doc.features.len();
     for (body, saved, _) in SAVED {
         assert!(!measured(&s, &format!("{body} loft")), "{body}");
+        assert!(!round_ends(&s, &format!("{body} loft")), "{body}");
         close(size(&mut s, body), saved, body);
     }
     let reply = run(&mut s, "parameters.change", json!({"name": "mid", "expression": "33 mm"}));
@@ -170,7 +180,7 @@ fn a_loft_saved_by_0_69_0_keeps_its_spacing_through_every_edit() {
         let mut params = json!({"sections": sections, "body_name": body, "name": loft});
         params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         let reply = run(&mut s, "timeline.redefine", json!({"feature": loft, "command": command, "params": params}));
-        assert!(!measured(&s, &loft) && reply.get("note").is_none(), "{reply}");
+        assert!(!measured(&s, &loft) && !round_ends(&s, &loft) && reply.get("note").is_none(), "{reply}");
         // Two sections alone have no spacing: that step is only passed through.
         if want.is_finite() {
             close(size(&mut s, body), want, &format!("{body} through {} sections", sections.len()));
@@ -287,4 +297,329 @@ fn a_connector_between_3d_sketch_arcs_keeps_the_loft_s_spacing() {
     let mut old = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
     let (near, far) = (size(&mut old, "Near"), size(&mut old, "Far"));
     assert!((near - far).abs() > 1e-5 * near, "{near} near, {far} far");
+}
+
+/// Circles of radius 2 (z = 0) and 4.5 (z = 3) about one axis, lofted with ends above g0 (#38055):
+/// a new loft is round. Every point leaves at the speed c = √(2.5² + 3²) = √15.25, and with S(t)
+/// the Hermite interpolant from 0 to 1 with no slope at an end above g0, the wall is
+/// r = 2 + 2.5 S, z = c (t − S) + 3 S turned about the axis. Its volume is
+///
+/// π ∫ r² dz = π ((3 − c) ∫ r² dS + c ∫ r² dt), ∫ r² dS = (4.5³ − 2³) / 7.5 = 133/12:
+///
+/// - g1 at both ends, S = 3t² − 2t³ and ∫ r² dt = 4 + 5 + 6.25 · 13/35: π (133/4 + 5c/21) =
+///   107.378982 mm³;
+/// - g1 at the first alone, S = t² and ∫ r² dt = 4 + 10/3 + 6.25/5: π (133/4 − 5c/2);
+/// - g1 at the last alone, S = 2t − t² and ∫ r² dt = 4 + 20/3 + 6.25 · 8/15: π (133/4 + 35c/12);
+/// - g2 at both, S the cubic spline with its knots at 1/3 and 2/3 and ∫ S = 1/2,
+///   ∫ S² = 1021/2520: π (133/4 + 905c/2016).
+///
+/// The sheet with g1 at both ends has the area 2π ∫ r √(r'² + z'²) dt = 83.113701 mm², by
+/// Simpson's rule on 20000 steps.
+///
+/// A loft saved without `measured_ends`, as 0.69.0 and 0.70.0 save it, keeps the shape they gave
+/// it, 107.528526 mm³ with a crease at each quarter, saved and opened again and through an edit
+/// of its ends and back; one made again from the same sections is round.
+#[test]
+fn a_new_loft_between_coaxial_circles_is_round_and_a_saved_one_stays_as_it_was() {
+    use std::f64::consts::PI;
+    let mut s = crate::session();
+    for (name, z, r) in [("Low", 0, 2.0), ("High", 3, 4.5)] {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": r}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let params = |body: &str, ends: [&str; 2]| json!({"sections": [{"sketch": "Low"}, {"sketch": "High"}], "continuity": ends, "body_name": body, "name": format!("{body} loft")});
+    // (the bodies lie in one place, so none joins another)
+    let solid = |body: &str, ends: [&str; 2]| {
+        let mut p = params(body, ends);
+        p["operation"] = json!("new");
+        p
+    };
+    let near = |got: f64, want: f64, what: &str| assert!((got - want).abs() < 1e-6 * want, "{what}: {got} for {want}");
+    let c = 15.25_f64.sqrt();
+    for (body, ends, share) in [
+        ("Both", ["g1", "g1"], 5.0 / 21.0),
+        ("First", ["g1", "g0"], -2.5),
+        ("Last", ["g0", "g1"], 35.0 / 12.0),
+        ("Bent", ["g2", "g2"], 905.0 / 2016.0),
+    ] {
+        run(&mut s, "solid.loft", solid(body, ends));
+        assert!(round_ends(&s, &format!("{body} loft")), "{body}");
+        near(size(&mut s, body), PI * (33.25 + c * share), body);
+    }
+    run(&mut s, "surface.loft", params("Sheet", ["g1", "g1"]));
+    assert!(round_ends(&s, "Sheet loft"));
+    let sheet = size(&mut s, "Sheet");
+    assert!((sheet - 83.113_701).abs() < 1e-3, "the sheet: {sheet}");
+
+    // As the releases saved it: the field taken out.
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let unmarked = saved["features"].as_array_mut().unwrap().iter_mut().filter_map(Value::as_object_mut).filter_map(|f| f.remove("measured_ends"));
+    assert_eq!(unmarked.count(), 5);
+    let mut old = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    let was = |s: &mut Session, what: &str| {
+        assert!(!round_ends(s, "Both loft"), "{what}");
+        let got = size(s, "Both");
+        assert!((got - 107.528_526).abs() < 1e-4, "{what}: {got}");
+    };
+    was(&mut old, "opened");
+    // (its creased wall has about 0.28 mm² more, by quadrature)
+    let sheet = size(&mut old, "Sheet");
+    assert!(sheet - 83.113_701 > 0.1, "the sheet keeps its shape too: {sheet}");
+    let mut again = Session::new(solidcraft_doc::Document::from_json(&old.doc.to_json()).unwrap());
+    was(&mut again, "saved again");
+    for ends in [["g2", "g1"], ["g1", "g1"]] {
+        run(&mut again, "timeline.redefine", json!({"feature": "Both loft", "command": "solid.loft", "params": solid("Both", ends)}));
+    }
+    was(&mut again, "edited and back");
+    run(&mut again, "solid.loft", solid("Anew", ["g1", "g1"]));
+    near(size(&mut again, "Anew"), PI * (33.25 + c * 5.0 / 21.0), "made again");
+}
+
+/// Lofts 0.69.0 builds, whose sections spaced by points on them give no valid body: the walls of
+/// the solids `Gaping` and `Sharp` gape at their edges, `Kinked` has a kink, `Inside out` has no
+/// volume (which no check said), and the skin of `Sheet` gets a weight that is not positive. Each
+/// is then made with the spacing of before #33625, so it is what 0.69.0 made: its volume (mm3; the
+/// sheet's area, mm2) is that release's own, as the walls have no closed form. A section of three
+/// points is an arc through them at its height, closed by its chord in the solids; of two, a
+/// line. `Kinked` and `Inside out` go through circles. The walls of `Sharp` meet at a shallow
+/// angle, and beside their edges cross by 0.0003 mm: it is still not taken for a solid that passes
+/// through itself.
+#[test]
+fn a_loft_the_new_spacing_cannot_make_is_made_with_the_old_one() {
+    type Section = (f64, &'static [[f64; 2]]);
+    let lofts: [(&str, &[Section], f64); 3] = [
+        (
+            "Gaping",
+            &[
+                (0.0, &[[23.95, -37.81], [32.28, -8.06], [23.95, 21.69]]),
+                (0.32, &[[28.89, -11.91], [34.7, -4.67], [28.89, 2.57]]),
+                (0.99, &[[17.14, -2.69], [19.54, 5.3], [17.14, 13.29]]),
+                (2.61, &[[37.88, -21.44], [54.15, -3.28], [37.88, 14.88]]),
+            ],
+            290.15148666096314,
+        ),
+        (
+            "Sharp",
+            &[
+                (0.0, &[[482.4, -6.7], [512.0, -0.9], [482.4, 5.0]]),
+                (10.0, &[[514.8, -5.6], [515.3, -1.6], [514.8, 2.4]]),
+                (20.0, &[[495.8, -3.7], [510.7, -0.5], [495.8, 2.7]]),
+            ],
+            2057.489316998236,
+        ),
+        (
+            "Sheet",
+            &[
+                (0.0, &[[499.0, -7.0], [499.0, 5.0]]),
+                (10.0, &[[501.0, 0.0], [501.0, 2.0]]),
+                (15.0, &[[497.0, -10.0], [497.0, 17.0]]),
+                (16.0, &[[488.0, -6.0], [518.0, -1.0], [488.0, 4.0]]),
+                (20.0, &[[444.0, -84.0], [599.0, -1.0], [444.0, 81.0]]),
+            ],
+            59092.05252133777,
+        ),
+    ];
+    let mut s = crate::session();
+    for (body, sections, _) in &lofts {
+        let solid = *body != "Sheet";
+        let mut picked = vec![];
+        for (i, (z, points)) in sections.iter().enumerate() {
+            let name = format!("{body} {i}");
+            run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+            match points {
+                [start, through, end] => {
+                    run(&mut s, "sketch.arc.three_point", json!({"start": start, "through": through, "end": end, "id": "wall"}));
+                    if solid {
+                        run(&mut s, "sketch.line", json!({"points": [end, start]}));
+                    }
+                }
+                line => drop(run(&mut s, "sketch.line", json!({"points": line, "ids": ["wall"]}))),
+            }
+            run(&mut s, "sketch.finish", json!({}));
+            picked.push(if solid { json!({"sketch": name}) } else { json!({"sketch": name, "curves": ["wall"]}) });
+        }
+        let command = if solid { "solid.loft" } else { "surface.loft" };
+        run(&mut s, command, json!({"sections": picked, "body_name": body, "name": format!("{body} loft")}));
+    }
+    type Circle = (f64, [f64; 2], f64);
+    let rounds: [(&str, [Circle; 4], f64); 2] = [
+        ("Kinked", [(0.0, [0.0, 0.0], 18.0), (12.5, [0.0, 0.0], 7.4), (22.4, [0.0, 0.0], 4.3), (23.5, [0.0, 0.0], 12.7)], 7346.008483689958),
+        (
+            "Inside out",
+            [(0.0, [-3.07, 1.73], 34.61), (1.47, [-3.61, -6.35], 13.88), (11.22, [3.49, 5.44], 1.36), (35.17, [1.92, -5.57], 44.84)],
+            36743.49052508235,
+        ),
+    ];
+    for (body, sections, _) in &rounds {
+        let mut picked = vec![];
+        for (i, (z, center, radius)) in sections.iter().enumerate() {
+            let name = format!("{body} {i}");
+            run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+            run(&mut s, "sketch.circle.center", json!({"center": center, "radius": radius}));
+            run(&mut s, "sketch.finish", json!({}));
+            picked.push(json!({"sketch": name}));
+        }
+        run(&mut s, "solid.loft", json!({"sections": picked, "body_name": body, "name": format!("{body} loft")}));
+    }
+    let made: Vec<(&str, f64)> =
+        lofts.iter().map(|(body, _, made)| (*body, *made)).chain(rounds.iter().map(|(body, _, made)| (*body, *made))).collect();
+    let mut again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for s in [&mut s, &mut again] {
+        for &(body, made) in &made {
+            assert!(measured(s, &format!("{body} loft")), "{body} is a new loft");
+            close(size(s, body), made, body);
+            let check = solidcraft_kernel::validity(&s.world_state().unwrap().body(body).unwrap().body);
+            assert!(check.ok(), "{body}: {check:?}");
+        }
+    }
+
+    // One that an older version saved can be edited: the edit first makes it as a new loft.
+    let mut old = serde_json::from_str::<Value>(&s.doc.to_json()).unwrap();
+    old_spacing(&mut old);
+    let mut old = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+    let params = json!({"sections": (0..4).map(|i| json!({"sketch": format!("Kinked {i}")})).collect::<Vec<_>>(), "body_name": "Kinked"});
+    assert!(!measured(&old, "Kinked loft"));
+    run(&mut old, "timeline.redefine", json!({"feature": "Kinked loft", "command": "solid.loft", "params": params}));
+    assert!(!measured(&old, "Kinked loft"));
+    close(size(&mut old, "Kinked"), 7346.008483689958, "Kinked, edited");
+}
+
+/// The old spacing is taken only for a solid that has its sections. Through these circles and
+/// ellipses (radii and heights in mm) neither gives one. The new one's has no volume, which its
+/// measure says, and it stays: walls straight between the sections hold 29917 mm3, while what
+/// 0.69.0 made measured 5615 mm3 and had the middle of no inner section inside it.
+#[test]
+fn a_solid_that_misses_its_sections_is_not_taken_instead() {
+    let mut s = crate::session();
+    let mut picked = vec![];
+    let rounds = [(0.0, 5.8238812922744305, None), (9.04573768537426, 22.81042753129842, Some(11.193383637604589))].into_iter().chain([
+        (20.640178521514237, 16.123903320988983, Some(7.468688451204455)),
+        (24.689454516540565, 49.91066677196755, None),
+        (26.618747174817408, 9.75027445186738, None),
+    ]);
+    for (i, (z, major, minor)) in rounds.enumerate() {
+        let name = format!("Round{i}");
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        match minor {
+            None => run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": major})),
+            Some(minor) => run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [major, 0], "minor_radius": minor})),
+        };
+        run(&mut s, "sketch.finish", json!({}));
+        picked.push(json!({"sketch": name}));
+    }
+    run(&mut s, "solid.loft", json!({"sections": picked, "body_name": "Pinched"}));
+    let measured = solidcraft_kernel::measure(&s.world_state().unwrap().body("Pinched").unwrap().body).map(|m| m.volume);
+    assert!(measured.is_err(), "{measured:?}");
+}
+
+/// Nor is a solid taken whose walls pass through each other: between these three arcs closed by
+/// their chords (heights in mm) 0.69.0 made one of 660.78 mm3 whose halves, cut at its middle
+/// height, did not add up to it. The new spacing refuses it because its walls cross.
+#[test]
+fn a_solid_that_passes_through_itself_is_not_taken_instead() {
+    let mut s = crate::session();
+    let mut picked = vec![];
+    let arcs = [
+        (0.0, [[3.69, -0.57], [3.96, 1.7], [3.69, 3.97]]),
+        (10.63, [[15.2, -7.37], [16.24, -3.6], [15.2, 0.17]]),
+        (14.25, [[2.88, -45.92], [17.13, 2.1], [2.88, 50.12]]),
+    ];
+    for (i, (z, [start, through, end])) in arcs.into_iter().enumerate() {
+        let name = format!("Arc{i}");
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": start, "through": through, "end": end}));
+        run(&mut s, "sketch.line", json!({"points": [end, start]}));
+        run(&mut s, "sketch.finish", json!({}));
+        picked.push(json!({"sketch": name}));
+    }
+    let made = s.execute("solid.loft", &json!({"sections": picked, "body_name": "Crossed"}));
+    assert!(made.as_ref().is_err_and(|e| e.to_string().contains("loft walls cross")), "{made:?}");
+}
+
+/// Nor where the wall that passes through the others is nearly flat: through these five circles on
+/// one axis (height and radius in mm), 0.69.0 made a wall whose profile crosses itself at radius 5.730,
+/// height 16.344. It climbs by only about 0.025 mm in 1 mm there, so a level cut runs almost along
+/// it. The kernel's check refuses the new spacing's.
+#[test]
+fn a_solid_that_passes_through_itself_in_a_nearly_flat_wall_is_not_taken_instead() {
+    let mut s = crate::session();
+    let mut picked = vec![];
+    let rounds = [
+        (0.0, 16.679454973799757),
+        (0.8103700541571519, 20.10225646666727),
+        (13.601828178352466, 12.850492807803498),
+        (16.43892965753542, 4.9479790303660645),
+        (16.988303056577603, 27.920669402267638),
+    ];
+    for (i, (z, radius)) in rounds.into_iter().enumerate() {
+        let name = format!("Round{i}");
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": radius}));
+        run(&mut s, "sketch.finish", json!({}));
+        picked.push(json!({"sketch": name}));
+    }
+    let made = s.execute("solid.loft", &json!({"sections": picked, "body_name": "Flat"}));
+    assert!(made.as_ref().is_err_and(|e| e.to_string().contains("check refuses")), "{made:?}");
+}
+
+/// However little they do: between these slots (height, middle, half the length of the straight
+/// sides and the radius of the ends, mm), 0.69.0 made walls that turn back by 0.026 mm between the
+/// second and the third, 1 mm apart, and an edge runs through a wall there. The kernel's check
+/// refuses the new spacing's.
+#[test]
+fn a_solid_whose_walls_turn_back_a_little_is_not_taken_instead() {
+    let mut s = crate::session();
+    let mut picked = vec![];
+    let slots = [
+        (1000.0, [-0.1, -24.3], 12.6, 25.3),
+        (1020.0, [-1.2, -1.7], 4.1, 2.6),
+        (1021.0, [-40.0, 2.6], 4.6, 2.5),
+        (1031.0, [1.8, 0.2], 5.0, 7.5),
+        (1041.0, [-7.4, 0.1], 8.1, 5.0),
+    ];
+    for (i, (z, [x, y], half, radius)) in slots.into_iter().enumerate() {
+        let name = format!("Slot{i}");
+        let (left, right, below, above) = (x - half, x + half, y - radius, y + radius);
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [300, -200, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.line", json!({"points": [[left, below], [right, below]]}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [right, below], "through": [right + radius, y], "end": [right, above]}));
+        run(&mut s, "sketch.line", json!({"points": [[right, above], [left, above]]}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [left, above], "through": [left - radius, y], "end": [left, below]}));
+        run(&mut s, "sketch.finish", json!({}));
+        picked.push(json!({"sketch": name}));
+    }
+    let made = s.execute("solid.loft", &json!({"sections": picked, "body_name": "Folded"}));
+    assert!(made.as_ref().is_err_and(|e| e.to_string().contains("check refuses")), "{made:?}");
+}
+
+/// The old spacing is only for what the new one cannot make: this funnel through circles of 58, 3
+/// and 23 mm keeps the new one, though a ray alone calls it inside out where its wall folds at the
+/// narrow circle. 16204.82 mm3 is what 0.70.0 makes of it (no closed form); 0.69.0 made 14889.29.
+#[test]
+fn a_loft_the_new_spacing_can_make_keeps_it() {
+    let mut s = crate::session();
+    let mut picked = vec![];
+    for (i, (z, center, radius)) in [(0, [3, 0], 58), (5, [3, 2], 3), (33, [2, -1], 23)].into_iter().enumerate() {
+        let name = format!("Round{i}");
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.circle.center", json!({"center": center, "radius": radius}));
+        run(&mut s, "sketch.finish", json!({}));
+        picked.push(json!({"sketch": name}));
+    }
+    run(&mut s, "solid.loft", json!({"sections": picked, "body_name": "Funnel"}));
+    let volume = size(&mut s, "Funnel");
+    assert!((volume - 16204.823683348312).abs() < 1e-6 * volume, "{volume}");
+}
+
+/// Makes every loft of a saved design one of before `measured_spacing`.
+fn old_spacing(design: &mut Value) {
+    match design {
+        Value::Object(fields) => {
+            fields.remove("measured_spacing");
+            fields.values_mut().for_each(old_spacing);
+        }
+        Value::Array(items) => items.iter_mut().for_each(old_spacing),
+        _ => {}
+    }
 }

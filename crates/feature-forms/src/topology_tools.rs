@@ -1,5 +1,6 @@
 //! Bounded quad topology tools independent of document and viewport state.
 use super::{Cage, Result, bad, key, symmetry::Symmetry};
+use cad_geom::{loop_flatten::newell_plane, plane_geom::farthest_from_plane, ring::Ring};
 use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -98,6 +99,36 @@ pub(super) fn bridge_strands(first: usize, second: usize) -> Result<Vec<[usize; 
         .collect()
 }
 
+/// How many points a [`BridgeOptions::offset`] turns a boundary of `count` points on: a whole
+/// turn is no turn.
+pub(super) fn bridge_turn(count: usize, offset: i64) -> Result<usize> {
+    let whole = i64::try_from(count).map_err(|_| bad("bridge boundary budget exceeded"))?;
+    let turn = offset.checked_rem_euclid(whole).ok_or_else(|| bad("empty bridge boundary"))?;
+    usize::try_from(turn).map_err(|_| bad("invalid bridge offset"))
+}
+
+/// The faces of a bridge of `segments` rows from ring `a` to ring `b`, both running the same way
+/// round, and the strands its rings lie along, as the two points each strand joins. The rows of
+/// points are the two rings and between them `segments - 1` rings of new points, which have as
+/// many points as the ring with fewer: ring `r` is the points `first_new + r * strands + s`, one
+/// on each strand `s`, counted from `a`. One row of faces has no strands.
+pub(super) fn bridge_rows(a: &[usize], b: &[usize], segments: usize, first_new: usize) -> Result<(Vec<[usize; 2]>, Vec<Vec<usize>>)> {
+    let mut strands = Vec::new();
+    let mut rows = vec![a.to_vec()];
+    if segments > 1 {
+        strands = bridge_strands(a.len(), b.len())?.into_iter().map(|[i, j]| [a[i], b[j]]).collect();
+        for ring in 0..segments - 1 {
+            rows.push((0..strands.len()).map(|strand| first_new + ring * strands.len() + strand).collect());
+        }
+    }
+    rows.push(b.to_vec());
+    let mut faces = Vec::new();
+    for (near, far) in rows.iter().zip(rows.iter().skip(1)) {
+        bridge_row(near, far, &mut faces);
+    }
+    Ok((strands, faces))
+}
+
 impl Cage {
     /// Split a closed base cage along a separating seam, with independent
     /// compact controls on each new free boundary.
@@ -166,6 +197,67 @@ impl Cage {
         let first = parts.pop().ok_or_else(|| bad("missing first seam region"))?;
         Ok([first, second])
     }
+    /// `ring` (points of `other`) turned to start where its points lie nearest to those of `a`, and
+    /// the sum of the squared distances there.
+    fn nearest_pairing(&self, a: &[usize], other: &Self, ring: &[usize]) -> Result<(Vec<usize>, f64)> {
+        let mut best = (0, f64::INFINITY);
+        for offset in 0..ring.len() {
+            let mut score = 0.0;
+            for (&v, &w) in a.iter().zip(ring.iter().cycle().skip(offset)) {
+                score += (self.point(v)? - other.point(w)?).len2();
+            }
+            if score < best.1 {
+                best = (offset, score);
+            }
+        }
+        let mut ring = ring.to_vec();
+        ring.rotate_left(best.0);
+        Ok((ring, best.1))
+    }
+    /// Whether the seam halfway between the paired rings `a` and `b` encloses next to nothing beside
+    /// the openings. Between two openings that meet at an angle it encloses the sine of half that
+    /// angle, so 5 % is an angle of about 6 degrees.
+    fn seam_folds_flat(&self, a: &[usize], other: &Self, b: &[usize]) -> Result<bool> {
+        let first = a.iter().map(|&v| self.point(v)).collect::<Result<Vec<_>>>()?;
+        let second = b.iter().map(|&v| other.point(v)).collect::<Result<Vec<_>>>()?;
+        let seam: Vec<_> = first.iter().zip(&second).map(|(&p, &q)| (p + q) * 0.5).collect();
+        let area = |ring: Vec<Vec3>| Ring::new(ring).area_vector().len();
+        Ok(area(seam) < 0.05 * area(first).min(area(second)))
+    }
+    /// Whether the faces joined to the free `edge` all lie in the plane of its opening `ring`: a flat
+    /// sheet has no inside, so turning it over changes nothing but its winding.
+    fn is_flat_beside(&self, ring: &[usize], edge: [usize; 2]) -> Result<bool> {
+        let ring = ring.iter().map(|&v| self.point(v)).collect::<Result<Vec<_>>>()?;
+        let Some((centre, normal)) = newell_plane(&ring) else { return Ok(false) };
+        let size = ring.iter().map(|&p| (p - centre).len()).fold(0.0, f64::max);
+        let mut sheet = Vec::new();
+        for id in self.faces_joined_to(edge)? {
+            for &v in self.faces.get(id).ok_or_else(|| bad("missing Weld face"))? {
+                sheet.push(self.point(v)?);
+            }
+        }
+        Ok(farthest_from_plane(centre, normal, sheet).is_some_and(|(distance, ..)| distance <= 1e-6 * size))
+    }
+    /// The faces that reach `edge` across shared edges.
+    fn faces_joined_to(&self, edge: [usize; 2]) -> Result<BTreeSet<usize>> {
+        let topology = self.topology()?;
+        let mut neighbours: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for e in &topology.edges {
+            if let [f, g] = *e.faces.as_slice() {
+                neighbours.entry(f).or_default().push(g);
+                neighbours.entry(g).or_default().push(f);
+            }
+        }
+        let seed = topology.lookup.get(&key(edge[0], edge[1])).and_then(|&id| topology.edges.get(id));
+        let mut pending = seed.ok_or_else(|| bad("select a free boundary edge on each Form"))?.faces.clone();
+        let mut joined = BTreeSet::new();
+        while let Some(face) = pending.pop() {
+            if joined.insert(face) {
+                pending.extend(neighbours.get(&face).into_iter().flatten());
+            }
+        }
+        Ok(joined)
+    }
     /// Join equal free openings by identifying their controls; no extra faces
     /// are introduced. Both cages must already use the same coordinate frame.
     pub fn weld_openings(&self, other: &Self, first_edge: [usize; 2], second_edge: [usize; 2]) -> Result<Self> {
@@ -185,18 +277,19 @@ impl Cage {
         if a.len() != b.len() || a.len() > 256 {
             return Err(bad("Weld requires equal openings within256 controls"));
         }
-        b.reverse();
-        let mut best = (0, f64::INFINITY);
-        for offset in 0..b.len() {
-            let mut score = 0.0;
-            for (i, &v) in a.iter().enumerate() {
-                score += (self.point(v)? - other.point(b[(i + offset) % b.len()])?).len2();
-            }
-            if score < best.1 {
-                best = (offset, score);
-            }
-        }
-        b.rotate_left(best.0);
+        // Matching outward windings run opposite ways around their openings, so `other`'s opening is
+        // reversed. Two openings wound the same way round (an open Form Face under a bottomless Box)
+        // pair unreversed instead, and the part of `other` that borders `b` is turned over so the
+        // welded cage keeps one winding (#40506).
+        let reversed: Vec<_> = b.iter().rev().copied().collect();
+        let (crossed, crossed_score) = self.nearest_pairing(&a, other, &reversed)?;
+        let (same_way, same_way_score) = self.nearest_pairing(&a, other, &b)?;
+        // How near the corners are doesn't settle it alone: two Forms that meet at a sharp angle
+        // are nearer unreversed too, but both already face outwards.
+        let flip = same_way_score < crossed_score
+            && (self.seam_folds_flat(&a, other, &crossed)? || self.is_flat_beside(&a, first_edge)? || other.is_flat_beside(&b, second_edge)?);
+        b = if flip { same_way } else { crossed };
+        let flipped_faces = if flip { other.faces_joined_to(second_edge)? } else { BTreeSet::new() };
         let mut out = self.clone();
         let mut remap: BTreeMap<_, _> = b.iter().copied().zip(a.iter().copied()).collect();
         for (&source, &target) in &remap {
@@ -209,8 +302,11 @@ impl Cage {
             }
         }
         let mut existing: BTreeSet<_> = self.faces.iter().map(|f| f.iter().copied().collect::<BTreeSet<_>>()).collect();
-        for face in &other.faces {
-            let face: Vec<_> = face.iter().map(|id| remap.get(id).copied().ok_or_else(|| bad("missing Weld remap"))).collect::<Result<_>>()?;
+        for (face_id, face) in other.faces.iter().enumerate() {
+            let mut face: Vec<_> = face.iter().map(|id| remap.get(id).copied().ok_or_else(|| bad("missing Weld remap"))).collect::<Result<_>>()?;
+            if flipped_faces.contains(&face_id) {
+                face.reverse();
+            }
             if !existing.insert(face.iter().copied().collect()) {
                 return Err(bad("Weld would create faces with identical controls"));
             }
@@ -459,10 +555,18 @@ impl Cage {
     /// then has four sides (see [`bridge_cells`]). The points of both openings keep their places and
     /// numbers; the rings of [`BridgeOptions::segments`] are new points after them.
     pub fn bridge_with(&self, vertices: [usize; 2], options: BridgeOptions) -> Result<Self> {
+        let (a, mut b) = self.bridge_loops(vertices, options)?;
+        self.bridge_paired(&a, &mut b, options.offset)?;
+        let (strands, faces) = bridge_rows(&a, &b, options.segments, self.points.len())?;
+        self.with_bridge(self.bridge_rings(&strands, options)?, faces)
+    }
+    /// The two boundaries a bridge joins, the second one against its winding. Refuses what
+    /// `options` cannot be.
+    pub(super) fn bridge_loops(&self, vertices: [usize; 2], options: BridgeOptions) -> Result<(Vec<usize>, Vec<usize>)> {
         let loops = self.boundary_loops()?;
         let first = loops.iter().position(|l| l.contains(&vertices[0])).ok_or_else(|| bad("pick the first boundary"))?;
         let second = loops.iter().position(|l| l.contains(&vertices[1])).ok_or_else(|| bad("pick the second boundary"))?;
-        let a = loops.get(first).ok_or_else(|| bad("missing first boundary"))?;
+        let a = loops.get(first).ok_or_else(|| bad("missing first boundary"))?.clone();
         let mut b = loops.get(second).ok_or_else(|| bad("missing second boundary"))?.clone();
         if first == second || a.len() > 256 || b.len() > 256 {
             return Err(bad("bridge requires separate compatible boundaries within256 controls"));
@@ -481,6 +585,11 @@ impl Cage {
             return Err(bad(&format!("Bridge takes a blend from 0 to 1, not {}", options.blend)));
         }
         b.reverse();
+        Ok((a, b))
+    }
+    /// Turns `b` to its nearest pairing with `a`, of equally near ones the least turn, and on by
+    /// `offset` points.
+    pub(super) fn bridge_paired(&self, a: &[usize], b: &mut [usize], offset: i64) -> Result<()> {
         let mut best = None;
         for shift in 0..b.len() {
             let mut score = 0.0;
@@ -493,31 +602,121 @@ impl Cage {
         }
         let nearest = best.ok_or_else(|| bad("empty bridge boundary"))?.0;
         // The nearest pairing, turned by the offset: a whole turn is no turn.
-        let count = i64::try_from(b.len()).map_err(|_| bad("bridge boundary budget exceeded"))?;
-        let turn = usize::try_from(options.offset.rem_euclid(count)).map_err(|_| bad("invalid bridge offset"))?;
-        let turned = (nearest + turn) % b.len();
+        let turned = (nearest + bridge_turn(b.len(), offset)?) % b.len();
         b.rotate_left(turned);
+        Ok(())
+    }
+    /// Where the points of a bridge's rings lie, ring by ring and in each ring strand by strand
+    /// (the kernel's `form_cage::bridge`). One row of faces has no strands and no rings.
+    pub(super) fn bridge_rings(&self, strands: &[[usize; 2]], options: BridgeOptions) -> Result<Vec<Vec3>> {
+        if strands.is_empty() {
+            return Ok(Vec::new());
+        }
+        solidcraft_kernel::form_services::form_cage::bridge_rings(&self.points, &self.faces, strands, options.segments, options.blend)
+            .map_err(|error| bad(&error.to_string()))
+    }
+    /// This cage with more points after its own, and more faces.
+    pub(super) fn with_bridge(&self, points: Vec<Vec3>, faces: Vec<Vec<usize>>) -> Result<Self> {
         let mut out = self.clone();
-        // The rows of points from the first opening to the second: the openings, and between them
-        // the rings, which have as many points as the opening with fewer.
-        let mut rows = vec![a.clone()];
-        if options.segments > 1 {
-            let strands: Vec<[usize; 2]> = bridge_strands(a.len(), b.len())?.into_iter().map(|[i, j]| [a[i], b[j]]).collect();
-            let rings =
-                solidcraft_kernel::form_services::form_cage::bridge_rings(&self.points, &self.faces, &strands, options.segments, options.blend)
-                    .map_err(|error| bad(&error.to_string()))?;
-            let first_new = out.points.len();
-            out.points.extend(rings);
-            for ring in 0..options.segments - 1 {
-                rows.push((0..strands.len()).map(|strand| first_new + ring * strands.len() + strand).collect());
-            }
-        }
-        rows.push(b);
-        for (near, far) in rows.iter().zip(rows.iter().skip(1)) {
-            bridge_row(near, far, &mut out.faces);
-        }
+        out.points.extend(points);
+        out.faces.extend(faces);
         out.edit_budget()?;
         out.finish_edit()
+    }
+
+    /// Add one face on `points`: 3 or 4 existing points, in order around the face. Its winding follows
+    /// the faces it shares an edge with, whichever way round the points were picked, and every point
+    /// keeps its number. Refused, in words, where the points lie on one line, the face would lie on
+    /// or fold back over another one, give an edge a third face, touch the Form only at points, or
+    /// run against one of its neighbours (points not picked in order around it, or neighbours that
+    /// face opposite ways).
+    pub fn add_face(&self, points: &[usize]) -> Result<Self> {
+        if !(3..=4).contains(&points.len()) {
+            return Err(bad(&format!("a new face takes 3 or 4 points, not {}", points.len())));
+        }
+        let corners: BTreeSet<_> = points.iter().copied().collect();
+        if corners.len() != points.len() || points.iter().any(|&v| v >= self.points.len()) {
+            return Err(bad("pick distinct existing points of the cage"));
+        }
+        let topology = self.topology()?;
+        if let Some((id, face)) = self.faces.iter().enumerate().find(|(_, face)| corners.iter().all(|v| face.contains(v))) {
+            let names = super::edit::named(points);
+            return Err(bad(&if face.len() == points.len() {
+                format!("{names} are already the corners of face {id}")
+            } else {
+                format!("{names} are corners of face {id}, so the new face would lie on it")
+            }));
+        }
+        let at: Vec<Vec3> = points.iter().map(|&v| self.point(v)).collect::<Result<_>>()?;
+        if solidcraft_kernel::form_services::form_cage::on_one_line(&at).map_err(|error| bad(&error.to_string()))? {
+            return Err(bad(&format!("{} lie on one line, so the new face would have no area", super::edit::named(points))));
+        }
+        let sides: Vec<(usize, usize)> = points.iter().copied().zip(points.iter().copied().cycle().skip(1)).take(points.len()).collect();
+        // Whether the points run the same way as the first neighbour along their shared edge, and that edge.
+        let mut first: Option<(bool, (usize, usize))> = None;
+        let mut neighbours = BTreeSet::new();
+        for &(a, b) in &sides {
+            let Some(edge) = topology.lookup.get(&key(a, b)).and_then(|&id| topology.edges.get(id)) else { continue };
+            let [neighbour] = edge.faces.as_slice() else {
+                return Err(bad(&format!("edge {a}-{b} already has a face on both sides; a third face there would make the Form non-manifold")));
+            };
+            if !neighbours.insert(*neighbour) {
+                return Err(bad(&format!("the new face would fold back over face {neighbour}: it shares two of its edges")));
+            }
+            let face = self.faces.get(*neighbour).ok_or_else(|| bad("invalid neighbouring face"))?;
+            let along = face.iter().copied().zip(face.iter().copied().cycle().skip(1)).take(face.len()).any(|side| side == (a, b));
+            match first {
+                None => first = Some((along, (a, b))),
+                Some((given, (c, d))) if given != along => {
+                    return Err(bad(&format!(
+                        "the new face cannot run along both edges {c}-{d} and {a}-{b}: either its points are not picked in order around it, or the faces beside those edges face opposite ways"
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
+        let Some((along, _)) = first else {
+            return Err(bad(
+                "the new face shares no edge with the Form, so it would touch it only at points; pick neighbouring points along an open edge",
+            ));
+        };
+        // Every point already has faces, so each corner must share a side with them, or it would get a second fan.
+        let shared = |(a, b): (usize, usize)| topology.lookup.contains_key(&key(a, b));
+        for (&before, &after) in sides.iter().cycle().skip(sides.len() - 1).zip(&sides) {
+            let v = after.0;
+            if !shared(before) && !shared(after) {
+                return Err(bad(&format!(
+                    "the new face would touch the Form at point {v} without sharing an edge there, which would leave that point non-manifold"
+                )));
+            }
+        }
+        let mut face = points.to_vec();
+        if along {
+            // A shared edge runs the other way in each of its two faces.
+            face.reverse();
+        }
+        let mut out = self.clone();
+        out.faces.push(face);
+        out.edit_budget()?;
+        out.validate()?;
+        Ok(out)
+    }
+
+    /// [`Cage::add_face`] on a symmetric cage: the face's mirror image, or its copies around the axis,
+    /// are added too, unless the face is its own image. A copy that cannot be added refuses the whole edit.
+    pub fn add_mirrored_face(&self, points: &[usize], symmetry: &Symmetry) -> Result<Self> {
+        let mut out = self.add_face(points)?;
+        let what = if symmetry.circular.is_some() { "a copy of the new face around the axis" } else { "the mirror image of the new face" };
+        let mut added = BTreeSet::from([points.iter().copied().collect::<BTreeSet<_>>()]);
+        let mut image = points.to_vec();
+        for _ in 1..symmetry.order() {
+            image = image.iter().map(|&v| symmetry.image(v)).collect::<Result<_>>()?;
+            if added.insert(image.iter().copied().collect()) {
+                out = out.add_face(&image).map_err(|e| bad(&format!("{what}: {}", e.0)))?;
+            }
+        }
+        symmetry.validate_reflection(&out)?;
+        Ok(out)
     }
 
     fn edit_budget(&self) -> Result<()> {
