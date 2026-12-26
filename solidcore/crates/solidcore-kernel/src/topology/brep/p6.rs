@@ -1358,15 +1358,6 @@ fn find_sector(
         OrientType::Same,
         None,
     );
-    let found = match found {
-        Ok(mut sector) => {
-            if let Some(eu) = sector.radial_edgeuse {
-                sector.radial_edgeuse = Some(slit_sector(k, brep, edge, face, tmp, eu)?);
-            }
-            Ok(sector)
-        }
-        failed => failed,
-    };
 
     // Reset the temporary field changes
     let face_ref = (env.key_of)(EntityRef::Face(face));
@@ -1385,90 +1376,6 @@ fn find_sector(
         Err(e) if e.upstream_status().is_some() => Ok(SectorFound::Failed(e)),
         Err(error) => Err(error),
     }
-}
-
-/// Not upstream (#37598): the sector for `second`, the second use `face` makes of an edge drawn
-/// inside it (a slit), where
-/// [`find_radial_sector`](crate::topology::edge::find_radial_sector) gave `found`.
-///
-/// The first use parts the sector it was put in. Where another face leaves the edge along it (the
-/// round of a tube that a box's top touches), rounding decides which of the two comes first, so
-/// the part between them can read as a whole turn that holds the second use. The two parts
-/// together are at most one turn. So where the first use makes an angle of less than
-/// [`SECTOR_CLEAR_ANGLE`](crate::query::edge::SECTOR_CLEAR_ANGLE) with the face on one side, and
-/// neither the face on the other side nor the second use is that near it, the first part is that
-/// narrow and the second use is not in it: it goes in the other part.
-///
-/// # Errors
-///
-/// Those of the edge walks; unported dependencies and cancellations of the binormals (any other
-/// failure of theirs keeps `found`).
-fn slit_sector(
-    k: &Kernel,
-    brep: &mut Brep,
-    edge: EdgeId,
-    face: FaceId,
-    second: EdgeuseId,
-    found: EdgeuseId,
-) -> Result<EdgeuseId> {
-    let cos_clear = crate::math::det::cos(crate::query::edge::SECTOR_CLEAR_ANGLE);
-    let mut halves = Vec::new();
-    for eu in crate::topology::edge::edgeuses(brep, edge, None, None)? {
-        if eu::face(brep, eu)? == Some(face) {
-            halves.push(eu);
-        }
-    }
-    let [first, mate] = halves[..] else {
-        return Ok(found);
-    };
-    let (beside_first, beside_mate) = (
-        deref(eu::radial(brep, first)?)?,
-        deref(eu::radial(brep, mate)?)?,
-    );
-    let (near, far) = if found == first || found == beside_first {
-        ((first, beside_first), (mate, beside_mate))
-    } else if found == mate || found == beside_mate {
-        ((mate, beside_mate), (first, beside_first))
-    } else {
-        return Ok(found);
-    };
-    let interval = brep.edge(edge)?.interval;
-    let middle = interval.evaluate(0.5);
-    let mut narrow = |a: EdgeuseId, b: EdgeuseId| -> Result<Option<bool>> {
-        let mut directions = [None; 2];
-        for (eu, direction) in [a, b].into_iter().zip(&mut directions) {
-            match eu3::evaluate_binormal(
-                k,
-                brep,
-                eu,
-                middle,
-                true,
-                &eu3::BinormalOptions::default(),
-            ) {
-                Ok(eval) => *direction = Some(eval.binormal),
-                Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                Err(_) => return Ok(None),
-            }
-        }
-        let [Some(a), Some(b)] = directions else {
-            return Ok(None);
-        };
-        Ok(Some(a.dot(b) > cos_clear))
-    };
-    if narrow(near.0, near.1)? != Some(true)
-        || narrow(far.0, far.1)? != Some(false)
-        || narrow(near.0, second)? != Some(false)
-    {
-        return Ok(found);
-    }
-    // the use of the other part that runs along the edge as `found` does
-    let wanted = eu::orientation(brep, found)?;
-    for eu in [far.0, far.1] {
-        if eu::orientation(brep, eu)? == wanted {
-            return Ok(eu);
-        }
-    }
-    Ok(found)
 }
 
 /// What [`find_sector`] found.

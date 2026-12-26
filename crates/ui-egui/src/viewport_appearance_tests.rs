@@ -492,6 +492,46 @@ fn an_appearance_edit_resolves_only_the_bodies_it_changes() {
     assert_eq!(after.saturating_sub(before), 1, "only the body whose look changed is resolved again");
 }
 
+/// Component Colors can mark the bore separately from the stock. Editing a mark or hiding
+/// it with one body colour must update the cached palette even when the geometry is unchanged.
+#[test]
+fn feature_colours_follow_the_cut_in_the_view_and_on_hover() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("solid.box", json!({"length":20,"width":20,"height":10,"body_name":"Plate"})).unwrap();
+    app.run("appearance.assign", json!({"bodies":["Plate"],"color":"#335577"})).unwrap();
+    let cut = app.run("solid.cylinder", json!({"base":[10,10,-1],"radius":3,"height":12,"operation":"cut"})).unwrap()["feature"].clone();
+    app.run("select.clear", json!({})).unwrap();
+    let state = app.session.world_state().unwrap();
+    let plate = state.body("Plate").unwrap();
+    let wall = doc::appearance::one_face_at(plate, Vec3::new(10.0, 13.0, 5.0)).unwrap();
+    let top = doc::appearance::one_face_at(plate, Vec3::new(3.0, 3.0, 10.0)).unwrap();
+    let colours = |app: &SolveApp| {
+        let scene = build_scene(app);
+        let slots = app.viewport.palette.lock().unwrap().slots("Plate").unwrap();
+        [wall, top].map(|face| scene.palette.get(slots.face(face)).unwrap())
+    };
+    let grey = [120, 120, 120, 255];
+    app.run("appearance.identification_color", json!({"body":"Plate","color":[120,120,120]})).unwrap();
+    assert_eq!(colours(&app), [grey, grey]);
+    app.run("appearance.identification_color", json!({"feature":cut,"color":[200,20,20]})).unwrap();
+    assert_eq!(colours(&app), [[200, 20, 20, 255], grey]);
+    app.run("appearance.identification_color", json!({"feature":cut,"color":[240,80,40]})).unwrap();
+    let orange = [240, 80, 40, 255];
+    assert_eq!(colours(&app), [orange, grey]);
+    app.viewport.hover = Some(super::Hit::Face { body: "Plate".into(), index: wall, point: Vec3::new(10.0, 13.0, 5.0) });
+    let highlight = super::build_highlight(&app);
+    let slot = app.viewport.palette.lock().unwrap().slots("Plate").unwrap().face(wall);
+    assert!(!highlight.hover_faces.is_empty());
+    assert_eq!(highlight.palette.get(slot), Some(orange));
+    app.viewport.hover = None;
+    for (uniform, expected) in [(true, grey), (false, orange)] {
+        app.run("appearance.identification_color", json!({"body":"Plate","color":[120,120,120],"uniform":uniform})).unwrap();
+        assert_eq!(colours(&app), [expected, grey]);
+    }
+    app.run("inspect.colored_components", json!({"enabled":false})).unwrap();
+    assert_eq!(colours(&app), [[51, 85, 119, 255]; 2]);
+}
+
 #[test]
 fn hovering_and_clearing_selection_reuses_the_cached_face_appearances() {
     let mut app = SolveApp::new(Session::default(), Services::default());
