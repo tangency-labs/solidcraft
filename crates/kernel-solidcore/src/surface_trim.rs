@@ -1214,7 +1214,7 @@ fn said(e: &KernelError) -> String {
 struct OtherSides<'a> {
     /// The surface's boundary and record, and the gap to the target.
     rim: Boundary,
-    record: solidcore_record::brep::Brep,
+    record: std::sync::Arc<solidcore_record::brep::Brep>,
     gap: Gap<'a>,
     /// The middles of the edges to grow at, the first side's first.
     at: Vec<Vec3>,
