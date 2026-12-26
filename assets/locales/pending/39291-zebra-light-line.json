@@ -6,7 +6,7 @@
   },
   "de": {
     "ui.details_zebra_light_line": "Lichtlinie",
-    "ui.details_zebra_light_line_caption": "Die Linie zeigt, wo die Fläche genau auf eine gerade Lichtquelle neben dem Modell zeigt. Sie bleibt beim Drehen der Ansicht an ihrer Stelle.",
+    "ui.details_zebra_light_line_caption": "Die Linie liegt dort, wo die Fläche genau auf eine gerade Lichtquelle neben dem Modell zeigt. Beim Drehen der Ansicht bleibt sie an ihrer Stelle.",
     "ui.viewport_status_light_line": "Lichtlinie · {direction}"
   },
   "ar": {
