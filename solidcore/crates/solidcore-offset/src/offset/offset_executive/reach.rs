@@ -7854,12 +7854,12 @@ mod tests {
             raw: Vec3::new(0.0, 0.0, 2.0),
         };
         let origin = Vec3::new(0.0, 0.0, 0.0);
-        // straight up: cut at z = 1.5, a quarter along, sqrt(2.5^2 + 1.5^2) away
+        // straight up: cut at z = 1.2, a fifth along, sqrt(2^2 + 1.2^2) away
         let straight = pieces(0.0, 3.0, 6.0, 0.0);
-        let cut = cut_end(&straight, origin, plane(1.5), 1e-6).unwrap();
+        let cut = cut_end(&straight, origin, plane(1.2), 1e-6).unwrap();
         assert!(cut.at_start);
-        assert!((cut.reach - 8.5_f64.sqrt()).abs() < 1e-9, "{}", cut.reach);
-        assert!((cut.place[0] - 0.25).abs() < 1e-9 && (cut.place[1] - 0.25).abs() < 1e-9);
+        assert!((cut.reach - 5.44_f64.sqrt()).abs() < 1e-9, "{}", cut.reach);
+        assert!((cut.place[0] - 0.2).abs() < 1e-9 && (cut.place[1] - 0.2).abs() < 1e-9);
         // the plane behind the end, on it, or past the other end
         for z in [-1.5, 0.0, 7.0] {
             assert!(cut_end(&straight, origin, plane(z), 1e-6).is_none(), "{z}");
@@ -7876,14 +7876,14 @@ mod tests {
         let mut wave = pieces(0.0, 9.0, 1.0, 0.0);
         wave.extend(pieces(1.0, 0.5, 6.0, 0.0));
         assert!(cut_end(&wave, origin, plane(2.0), 1e-6).is_none());
-        // both ends moved: from the bottom to 1.5, from the top to 4.5, 1.5 or 1
+        // both ends moved: from the bottom to 1.2, from the top to 4.6, 1.2 or 1
         let top = Vec3::new(10.0, 0.0, 6.0);
         let mut from_top = straight.clone();
         for c in &mut from_top[0].cp {
             c[0] -= 10.0;
             c[2] -= 6.0;
         }
-        for (z, left) in [(4.5, true), (1.5, false), (1.0, false)] {
+        for (z, left) in [(4.6, true), (1.2, false), (1.0, false)] {
             let other = cut_end(&from_top, top, plane(z), 1e-6).unwrap();
             assert!(!other.at_start);
             assert_eq!(cuts_in_order(&[cut, other]), left, "{z}");

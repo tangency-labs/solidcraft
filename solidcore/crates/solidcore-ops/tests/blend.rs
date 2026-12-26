@@ -45676,6 +45676,30 @@ fn a_shell_whose_end_wall_holds_the_last_piece_of_a_round_builds() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// A ruled loft from a square at z = 0, its corners `corner` out along the axes, to a circle of
+/// `radius` at z = `height`.
+fn square_to_circle(corner: f64, radius: f64, height: f64) -> Body {
+    let turn = |i: usize| PI / 2.0 * i as f64;
+    let foot = |i: usize| [corner * det::cos(turn(i)), corner * det::sin(turn(i)), 0.0];
+    let square: Vec<Curve> = (0..4)
+        .map(|i| Curve::Line {
+            start: foot(i),
+            end: foot((i + 1) % 4),
+        })
+        .collect();
+    let circle: Vec<Curve> = (0..4)
+        .map(|i| Curve::Arc {
+            center: [0.0, 0.0, height],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius,
+            start: turn(i),
+            end: turn(i + 1),
+        })
+        .collect();
+    solidcore_ops::sweep::loft(&[square, circle], 1, true).unwrap()
+}
+
 /// solidcore#3750: a ruled loft from a square (corner radius 20) at z = 0 to a circle of radius 8
 /// at z = 25, whose corner edges fade to tangent at the circle. A round of 22 of one of them is too
 /// large, and the size its refusal names was built to know that it builds. That build is thrown
@@ -45686,25 +45710,7 @@ fn a_size_named_for_a_round_to_a_point_is_tried_without_refining_its_skin() {
     use solidcore::blend::fillet_standard_solver::p2::noting_refined_point_skins;
 
     all_fixes();
-    let turn = |i: usize| PI / 2.0 * i as f64;
-    let foot = |i: usize| [20.0 * det::cos(turn(i)), 20.0 * det::sin(turn(i)), 0.0];
-    let square: Vec<Curve> = (0..4)
-        .map(|i| Curve::Line {
-            start: foot(i),
-            end: foot((i + 1) % 4),
-        })
-        .collect();
-    let circle: Vec<Curve> = (0..4)
-        .map(|i| Curve::Arc {
-            center: [0.0, 0.0, 25.0],
-            axis: [0.0, 0.0, 1.0],
-            reference: [1.0, 0.0, 0.0],
-            radius: 8.0,
-            start: turn(i),
-            end: turn(i + 1),
-        })
-        .collect();
-    let b = solidcore_ops::sweep::loft(&[square, circle], 1, true).unwrap();
+    let b = square_to_circle(20.0, 8.0, 25.0);
     let before = volume(&b);
     // the middle of the corner edge from (20, 0, 0) to (8, 0, 25)
     let e = edge_at(&b, [14.0, 0.0, 12.5]);
@@ -45732,4 +45738,53 @@ fn a_size_named_for_a_round_to_a_point_is_tried_without_refining_its_skin() {
     made.unwrap();
     assert!(refined);
     assert!(volume(&b) < before);
+}
+
+/// solidcore#3750: a stop while the bottom beside such a round moves in leaves the body as it was.
+/// This move is refused twice: once past a reach found on the edge the round and its wall keep,
+/// then, tried again without it, for that reach. The second refusal comes in the last polls, so
+/// the stops are half way and at the end. (What one run worked out saves the next ones some polls,
+/// so the end is taken again from a run that ends before its stop.)
+#[test]
+fn a_stop_while_the_bottom_beside_a_round_to_a_point_moves_leaves_it_unchanged() {
+    use solidcore_ops::cancel::{self, CancelToken};
+    all_fixes();
+    let b = square_to_circle(20.0, 14.0, 20.0);
+    let e = edge_at(&b, [17.0, 0.0, 10.0]);
+    blend(&b, Blend::Round, &[e], &[0.2], &[], Corners::Filled).unwrap();
+    let state = || (b.volume(1e-12).unwrap().to_bits(), b.counts().unwrap());
+    let before = state();
+    let order = b.to_record().unwrap().1;
+    let bottom = b.face_at(&order, [0.0; 3], 1e-6).unwrap().unwrap();
+    // stopped at poll `at`: `None`; refused before it: the polls made
+    let ended_before = |at: u64| {
+        let token = CancelToken::after_polls(at);
+        let made = cancel::within(&token, || {
+            solidcore_ops::offset::offset_faces(&b, &order, &[bottom], -1.0)
+        });
+        assert_eq!(state(), before, "poll {at}: changed");
+        match made {
+            Err(Error::Cancelled) => None,
+            Err(e) => {
+                let why = e.to_string();
+                assert!(why.contains("has no certified bound"), "{why}");
+                Some(token.polls().unwrap())
+            }
+            Ok(()) => panic!("built: take another case that is refused"),
+        }
+    };
+    let mut at = ended_before(u64::MAX).unwrap();
+    assert!(
+        at > 1000,
+        "{at} polls: refused before the first try got past its reach"
+    );
+    assert_eq!(ended_before(at / 2), None);
+    let mut stops = 0;
+    while stops < 3 {
+        // each turn's `at` is no higher than the one before
+        (at, stops) = match ended_before(at) {
+            Some(polls) => (polls.min(at - 1), 0),
+            None => (at - 5, stops + 1),
+        };
+    }
 }
