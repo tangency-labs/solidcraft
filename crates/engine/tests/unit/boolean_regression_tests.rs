@@ -3221,6 +3221,44 @@ fn a_combine_or_primitive_cut_that_misses_the_body_says_it_removes_no_material()
     Ok(())
 }
 
+/// A Combine cut or intersect with several tools, some of them clear of the target, builds from the
+/// others and names the clear ones, which are consumed with the rest unless kept. With every tool
+/// clear the cut says it removes no material, as with one tool, and with none clear nothing is said.
+/// `Base` is a 10 mm cube at the origin; a tool at x 5 overlaps half of it, one at x 30 or 50 none.
+#[test]
+fn a_combine_with_a_tool_clear_of_the_target_names_that_tool() -> crate::Result<()> {
+    for (operation, gives) in [("cut", "cuts nothing from"), ("intersect", "keeps nothing of")] {
+        for keep_tools in [false, true] {
+            for (at, clear) in [([5.0, 30.0], Some("`B`")), ([30.0, 5.0], Some("`A`")), ([5.0, 5.0], None)] {
+                let mut s = crate::session();
+                s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"body_name":"Base"}))?;
+                for (name, x) in ["A", "B"].into_iter().zip(at) {
+                    s.execute("solid.box", &json!({"corner":[x,0,0],"length":10,"width":10,"height":10,"body_name":name,"operation":"new"}))?;
+                }
+                let result = s.execute("solid.combine", &json!({"target":"Base","tools":["A","B"],"operation":operation,"keep_tools":keep_tools}))?;
+                let said = result.get("warning").and_then(Value::as_str).unwrap_or_default().to_string();
+                assert!((volume(&s, "Base") - 500.0).abs() < 1e-6, "{operation} {at:?}: {}", volume(&s, "Base"));
+                match clear {
+                    Some(name) => {
+                        let note = format!("1 of the 2 tools lies clear of `Base` and {gives} it: {name}");
+                        assert!(said.contains(&note), "{operation} {keep_tools} {at:?}: {said:?}");
+                    }
+                    None => assert!(!said.contains("clear of"), "{operation} {at:?}: {said:?}"),
+                }
+            }
+        }
+    }
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"body_name":"Base"}))?;
+    for (name, x) in [("A", 30.0), ("B", 50.0)] {
+        s.execute("solid.box", &json!({"corner":[x,0,0],"length":10,"width":10,"height":10,"body_name":name,"operation":"new"}))?;
+    }
+    let result = s.execute("solid.combine", &json!({"target":"Base","tools":["A","B"],"operation":"cut"}))?;
+    let said = result.get("warning").and_then(Value::as_str).unwrap_or_default().to_string();
+    assert!(said.contains("the cut removes no material") && !said.contains("clear of"), "{said:?}");
+    Ok(())
+}
+
 /// A join whose material lies wholly inside the body adds nothing and says so, naming the body, as
 /// a cut that takes nothing does (#9969): a profile drawn inside the body, or an extrude run down
 /// into it, is the usual cause. Reaching out of the body adds material and warns of nothing.
