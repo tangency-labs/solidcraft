@@ -4526,10 +4526,15 @@ mod tests {
         assert!(whole.is_empty(), "give these an EACH_FEATURE (src/format/pending/README.md): {whole:?}");
         assert!(DESIGN.each_feature_steps(last, None).is_some());
         // A step that takes the design's text could build the whole of it unseen: only these do, and each has a test
-        // that opens a design too large for that (`a_large_design_with_a_patch_saved_by_0_69_0_opens`).
+        // that opens a design too large for that (`a_large_design_with_a_patch_saved_by_0_69_0_opens`,
+        // `a_large_design_with_a_patterned_combine_saved_by_0_69_0_opens`).
         let on_text: Vec<&str> =
             FOLDED.iter().flat_map(|(_, parts)| *parts).chain(PENDING).filter(|p| p.text_step.is_some()).map(|p| p.name).collect();
-        assert_eq!(on_text, ["patch-3d-loop-arc-names"], "rewrite features one by one instead, or open a large design in a test and name it here");
+        assert_eq!(
+            on_text,
+            ["patch-3d-loop-arc-names", "pattern-combine-names"],
+            "rewrite features one by one instead, or open a large design in a test and name it here"
+        );
     }
 
     /// A design 0.69.0 saved with a large field this build doesn't know opens without building it;

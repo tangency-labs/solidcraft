@@ -119,6 +119,9 @@ pub(crate) struct Counts {
     /// Bodies whose edges a blend's pick was measured against ([`super::edge_within_reach`],
     /// [`super::edge_through`]).
     pub edge_searches: usize,
+    /// Bodies whose edges a pass over a blend's edge picks sampled to find the edge nearest each
+    /// pick ([`super::PickLines`]).
+    pub pick_samplings: usize,
     /// Pairs of face surfaces compared to tell whether a cut left a body unchanged
     /// ([`super::has_a_new_surface`]).
     pub surface_compares: usize,
@@ -184,6 +187,7 @@ thread_local! {
             literal_reads: 0,
             refingerprint_values: 0,
             edge_searches: 0,
+            pick_samplings: 0,
             surface_compares: 0,
             pick_edge_measures: 0,
         })
@@ -412,6 +416,7 @@ pub(crate) fn add(delta: Counts) {
         literal_reads,
         refingerprint_values,
         edge_searches,
+        pick_samplings,
         surface_compares,
         pick_edge_measures,
     } = delta;
@@ -470,6 +475,7 @@ pub(crate) fn add(delta: Counts) {
         c.literal_reads += literal_reads;
         c.refingerprint_values += refingerprint_values;
         c.edge_searches += edge_searches;
+        c.pick_samplings += pick_samplings;
         c.surface_compares += surface_compares;
         c.pick_edge_measures += pick_edge_measures;
     });
@@ -1543,7 +1549,17 @@ fn a_boundary_surface_keeps_its_result_when_another_sketch_changes() {
     let loop_sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: square }, None).unwrap();
     let other = doc.add_feature(line_sketch(PlaneRef::Origin { name: "XZ".into() }, Vec2::new(10.0, 1.0)), None).unwrap();
     let patch = doc
-        .add_feature(FeatureKind::SurfaceBoundary { sketch: loop_sketch.into(), curves, orders: Vec::new(), crown: 0.0, samples: 25 }, None)
+        .add_feature(
+            FeatureKind::SurfaceBoundary {
+                sketch: loop_sketch.into(),
+                curves,
+                orders: Vec::new(),
+                crown: 0.0,
+                samples: 25,
+                omit_construction: false,
+            },
+            None,
+        )
         .unwrap();
     let mut model = Model::new();
     model.evaluate(&doc);
@@ -2123,7 +2139,7 @@ fn deleting_an_early_import_keeps_later_independent_imports() {
     let (_comp_d, feat_d) = add_imported_part(&mut doc, "PartD", "BlockD", 60.0, 10.0);
     let (_comp_e, _feat_e) = add_imported_part(&mut doc, "PartE", "BlockE", 80.0, 10.0);
 
-    doc.feature_mut(feat_c).unwrap().link_faces = vec![vec!["F1:top".into(), "F1:bottom".into()]];
+    doc.feature_mut(feat_c).unwrap().link_faces = vec![vec!["F1:top".into(), "F1:bottom".into()]].into();
     doc.feature_mut(feat_d).unwrap().link_threads = vec![vec![ThreadInfo {
         feature: 0,
         body: String::new(),
@@ -6686,6 +6702,62 @@ fn plate_with_hole_grid(hole: serde_json::Value) -> (f64, f64, Counts) {
     let work = counted(|| model.evaluate(&doc));
     assert!(model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", model.results);
     (disc_volume(&model), std::f64::consts::PI * 1.5 * 1.5 * 2.0, work)
+}
+
+/// #28834: a 40 x 40 x 10 plate and a box beside it, the plate's four top edges rounded by a
+/// fillet with no body named, picked at `per_edge` points along each: the plate and the work.
+fn plate_rounded_by_picks(per_edge: usize) -> (Model, Counts) {
+    let mut doc = Document::new("picked round");
+    for (corner, size) in [([0, 0, 0], "40"), ([60, 0, 0], "10")] {
+        let block = serde_json::json!({"type": "box", "corner": corner, "length": size, "width": size, "height": "10", "operation": "new_body"});
+        doc.add_feature(serde_json::from_value(block).unwrap(), None).unwrap();
+    }
+    let along = |k: usize| 40.0 * (k as f64 + 0.5) / per_edge as f64;
+    let edges: Vec<[f64; 3]> =
+        (0..per_edge).flat_map(|k| [[along(k), 0.0, 10.0], [along(k), 40.0, 10.0], [0.0, along(k), 10.0], [40.0, along(k), 10.0]]).collect();
+    let round = serde_json::json!({"type": "fillet", "edges": edges, "radius": "2"});
+    doc.add_feature(serde_json::from_value(round).unwrap(), None).unwrap();
+    let mut model = Model::new();
+    let work = counted(|| model.evaluate(&doc));
+    assert!(model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", model.results);
+    (model, work)
+}
+
+/// #28834: the bodies a fillet's picks are found on sample their edges once per pass over the
+/// picks, not once per pick: 4 and 32 picks sample as many bodies. The edge and distance each
+/// pick reads from them are `Body::nearest_edge`'s to the bit, at random points (fixed seed) and
+/// at the limits (a corner, a repeated point, NaN, infinite, 1e300), at several chords in turn.
+#[test]
+fn blend_picks_sample_each_body_once_and_find_the_edges_nearest_edge_finds() {
+    let (_, few) = plate_rounded_by_picks(1);
+    let (model, many) = plate_rounded_by_picks(8);
+    assert!(few.pick_samplings > 0 && few.pick_samplings == many.pick_samplings, "{few:?} {many:?}");
+    assert!(many.pick_samplings < 32, "{many:?}");
+
+    let st = model.state();
+    let mut seed = 28834u64;
+    let mut next = move || {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 40) as f64 / f64::from(1u32 << 24)
+    };
+    let mut points: Vec<Vec3> = (0..30).map(|_| Vec3::new(next() * 90.0 - 10.0, next() * 60.0 - 10.0, next() * 20.0 - 5.0)).collect();
+    points.extend([
+        points[0],
+        Vec3::new(40.0, 40.0, 0.0),
+        Vec3::new(f64::NAN, 0.0, 0.0),
+        Vec3::new(f64::INFINITY, 1.0, 0.0),
+        Vec3::new(1e300, 1e300, 1e300),
+    ]);
+    let mut lines = super::PickLines::default();
+    for tol in [0.05, 1e-3, 2.0, f64::NAN, 0.05] {
+        for (i, b) in st.bodies.iter().enumerate() {
+            for &p in &points {
+                let kept = lines.nearest(i, &b.body, p, tol).map(|(e, d)| (e, d.to_bits()));
+                let each = b.body.nearest_edge(p, tol).ok().flatten().map(|(e, d)| (e, d.to_bits()));
+                assert_eq!(kept, each, "body {i}, {p:?} at {tol}");
+            }
+        }
+    }
 }
 
 /// A hole as deep as its plate, after `others` boxes 300 mm and more away and, with `under`, a
@@ -12071,6 +12143,7 @@ fn capture_position_flushes_joints_for_foreign_revolve_axis_in_adopt() {
                 faced: true,
                 stays_surface: true,
                 whole_curves: false,
+                omit_construction: false,
             },
             Some("SurfRevRoot"),
         )
@@ -13617,6 +13690,7 @@ fn planar_surface_sweep_rail_in_moved_component_recomputes_and_matches_fresh() {
                 spline_as_samples: false,
                 stays_surface: true,
                 whole_curves: false,
+                omit_construction: false,
                 edge_path_stays: false,
             },
             None,
@@ -13672,6 +13746,7 @@ fn planar_surface_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
                 keep_between: None,
                 rails_leaning: false,
                 measured_spacing: true,
+                omit_construction: false,
                 measured_ends: true,
             },
             None,
@@ -13717,7 +13792,15 @@ fn planar_surface_network_in_moved_component_recomputes_and_matches_fresh() {
         strength: None,
     };
     let net = doc
-        .add_feature(FeatureKind::SurfaceNetwork { u: vec![nc("u0"), nc("u1")], v: vec![nc("v0"), nc("v1")], operation: Operation::NewBody }, None)
+        .add_feature(
+            FeatureKind::SurfaceNetwork {
+                u: vec![nc("u0"), nc("u1")],
+                v: vec![nc("v0"), nc("v1")],
+                operation: Operation::NewBody,
+                omit_construction: false,
+            },
+            None,
+        )
         .unwrap();
     doc.feature_mut(net).unwrap().component = c1;
     doc.feature_mut(net).unwrap().body_names = vec!["NetPatch".into()];

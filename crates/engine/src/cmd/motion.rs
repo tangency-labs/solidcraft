@@ -158,7 +158,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_CONTRACT)
         .output(output_schema_for::<StudyExported>)
-        .params("study; samples? (default steps + 1); path? (.json or .csv) → occurrence positions per step, a part placed again with its sub-assembly named by its path, as `Sub:2/Part:1` (the design is not changed)"),
+        .params("study; samples? (default steps + 1); path? (.json or .csv) → occurrence positions per step, a part placed again with its sub-assembly named by its path, as `Sub:2/Part:1` (the design is not changed), warnings?: [string] (samples a contact or a closed loop holds short of the keys, and samples that ask for a value beyond a joint's limits: a CSV file does not say)"),
     CommandSpec::new("motion.export_animation", "Export Motion Animation", crate::checked!("motion.export_animation", animation::export))
         .icon("export")
         .noundo()
@@ -173,7 +173,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          (ui.camera's reply; fields left out keep the default view: view.apply's camera, or the home view framing the model, for a \
          view both assembled and exploded); fps? (1…50, default 20); grid?, axes? (default true: the ground grid and the origin's \
          axes) - draws the study as it plays, the joint as it is driven or the view as it explodes, with the headless renderer → \
-         path, format, frames, width, height, fps (GIF), bytes, renderer, stopped_at, stopped_by_loop, stopped_by_contact (the \
+         path, format, frames, width, height, fps (GIF), bytes, renderer, unmoved?: [{joint, name, reason}] (driven joints that can move nothing, so the frames stand still), stopped_at, stopped_by_loop, stopped_by_contact (the \
          design is not changed, nor its placements)",
         ),
     CommandSpec::new("motion.trace", "Motion Trace", crate::checked!("motion.trace", trace))
@@ -2082,6 +2082,14 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let mut rows = Vec::new();
     let mut unmoved = Vec::new();
     let mut left_out = false;
+    // The first sample a contact or a closed loop held short of the keys, with why, and how many
+    // were: a CSV file has no column that says it.
+    let mut held: Option<(f64, String)> = None;
+    let mut held_samples = 0;
+    // The samples that ask a keyed value for more than its limits allow, per (joint, index): how
+    // many, and the first. Judged sample by sample, since a configuration or a parameter key
+    // changes the keys and the limits partway.
+    let mut limited: BTreeMap<(u64, usize), (usize, String)> = BTreeMap::new();
     for k in 0..samples {
         let step = f64::from(raw.steps) * k as f64 / (samples - 1) as f64;
         let rebuilt = applier.apply(&mut t, &raw, step, cmd)?;
@@ -2089,6 +2097,14 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
             m = resolve_study(&t, &raw, cmd)?;
         }
         let want = values_at(&t, &m, step, cmd)?;
+        for (id, index) in keyed(&m) {
+            let Some(joint) = t.doc.assembly.joints.iter().find(|j| j.id == id && !j.suppressed) else { continue };
+            let Some(value) = want.iter().find(|(j, _)| *j == id).and_then(|(_, q)| q.get(index)) else { continue };
+            let Some(past) = super::limit_warnings::beyond(joint, index, *value) else { continue };
+            let said =
+                || format!("joint `{}` ({}), the first at step {}: {}", joint.name, past.name, (step * 1000.0).round() / 1000.0, past.phrase());
+            limited.entry((id, index)).or_insert_with(|| (0, said())).0 += 1;
+        }
         let (r, sol) = drive_with_contact(&mut t, &want, &keyed(&m))?;
         // The keyed joints that can move nothing (a picked face gone, a suppressed joint), as
         // `motion.play` names them: their samples stand still, and the reply says why.
@@ -2096,6 +2112,15 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
             unmoved = unmoved_joints(&t, &sol, &keyed(&m));
         }
         let r = drive_report(cmd, r)?;
+        let why = match (&r.stopped_by_contact, &r.stopped_by_loop) {
+            (Some(c), _) => Some(format!("`{}` and `{}` touch", c.a, c.b)),
+            (None, Some(l)) => Some(format!("the closed loop of joint `{}` cannot close further", l.joint)),
+            (None, None) => None,
+        };
+        if let Some(why) = why {
+            held_samples += 1;
+            held.get_or_insert((step, why));
+        }
         rows.push(StudySample {
             step,
             stopped_by_contact: r.stopped_by_contact,
@@ -2107,10 +2132,21 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
             },
         });
     }
-    let warnings: Vec<String> = left_out
+    let mut warnings: Vec<String> = left_out
         .then(|| "the assembly has too many placements to list: further placements of its repeated parts have no row".to_string())
         .into_iter()
         .collect();
+    if let Some((step, why)) = held {
+        warnings.push(format!(
+            "{held_samples} of {samples} samples stop short of the study's keys, the first at step {}: {why}",
+            (step * 1000.0).round() / 1000.0
+        ));
+    }
+    warnings.extend(
+        limited
+            .into_values()
+            .map(|(n, said)| format!("{n} of {samples} samples ask for a value beyond the limits of {said}; it is held at the limit")),
+    );
     if let Some(path) = str_(p, "path").filter(|x| !x.trim().is_empty() && x.len() < 4096) {
         let count = rows.len();
         let text = if path.to_ascii_lowercase().ends_with(".csv") {

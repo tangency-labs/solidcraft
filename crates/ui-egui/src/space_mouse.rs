@@ -442,7 +442,7 @@ pub fn buttons_hook(app: &mut SolveApp, ctx: &egui::Context, seen: Buttons, raw:
             if !is_modifier_job(job) && (down.contains(number) || active.contains(number)) {
                 non_modifier_active = true;
             }
-            if active.contains(number) {
+            if active.contains(number) && !behind_card(ctx, job) {
                 run_button_job(app, job, keyboard, raw);
             }
         }
@@ -479,6 +479,13 @@ pub fn buttons_hook(app: &mut SolveApp, ctx: &egui::Context, seen: Buttons, raw:
         add(&mut modifiers);
         raw.events.insert(0, egui::Event::ModifiersChanged(modifiers));
     }
+}
+
+/// Whether a card or modal window holds `job` back, as it holds back the keyboard's shortcuts
+/// (`toolbar::shortcuts`): a command or Settings would act behind it. A key still reaches the card,
+/// and a view only turns the camera.
+pub(crate) fn behind_card(ctx: &egui::Context, job: &ButtonJob) -> bool {
+    matches!(job, ButtonJob::Command(_) | ButtonJob::Settings) && crate::ui_kit::Container::modal_input_blocked(ctx)
 }
 
 // `modifiers` are the keyboard's own; the Esc event pushed here still gets the modifiers other buttons hold

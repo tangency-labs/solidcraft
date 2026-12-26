@@ -30,12 +30,18 @@ use crate::Session;
 /// today after that ([`super::round_names`]).
 pub(crate) fn settle(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String> {
     super::cap_names::settle(s);
-    let said = settle_pieces(s, saved);
+    settle_pieces(s, saved)
+}
+
+/// [`settle`] after the names of the caps have already been settled.
+pub(super) fn settle_pieces(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String> {
+    let said = name_pieces(s, saved);
     super::round_names::settle(s, saved);
     said
 }
 
-fn settle_pieces(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String> {
+/// The pieces' part of [`settle_pieces`].
+fn name_pieces(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String> {
     if !s.doc.pieces_named_before {
         return Vec::new();
     }
