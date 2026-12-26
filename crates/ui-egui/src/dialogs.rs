@@ -269,9 +269,10 @@ const PROJECT_GEOMETRY: Accept = EDGES
     | selection::EXTERNAL_POINTS
     | selection::ORIGIN
     | selection::CONSTRUCTION_POINTS;
-/// What Intersect cuts with the sketch plane, picked one by one: faces, model edges and the
-/// curves of other sketches (#10484); an edge or a sketch line gives the points where it crosses.
-const INTERSECT_GEOMETRY: Accept = EDGES | FACES | selection::SKETCH_LINES;
+/// What Intersect cuts with the sketch plane, picked one by one: faces, model edges, the curves
+/// of other sketches (#10484), and planes and axes (#40752); an edge, a sketch line or an axis
+/// gives the points where it crosses, a plane the line where it does.
+const INTERSECT_GEOMETRY: Accept = EDGES | FACES | selection::SKETCH_LINES | PLANES | AXES;
 /// What Align's From and To pick: model geometry, planes and the origin, and sketch points and
 /// circles (a frame the bodies follow, #6257).
 const ALIGN_PICKS: Accept = FACES | EDGES | selection::VERTICES | PLANES | selection::ORIGIN | selection::POINTS | CURVES;
@@ -13771,7 +13772,13 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     Sel::Body { name } => Ok(json!({"body": name})),
                     Sel::Face { body, point, .. } => Ok(json!({"face": [point.x, point.y, point.z], "body": body})),
                     Sel::Edge { body, point, .. } => Ok(json!({"edge": [point.x, point.y, point.z], "body": body})),
-                    Sel::ExternalSketchCurve { sketch, id } => Ok(json!({"sketch": sketch, "curve": id})),
+                    // With axes in the filter, a straight line of another sketch is picked as
+                    // Project picks it: the curve with its sketch.
+                    Sel::ExternalSketchCurve { sketch, id } | Sel::SketchCurve { id, sketch: Some(sketch) } => {
+                        Ok(json!({"sketch": sketch, "curve": id}))
+                    }
+                    Sel::Plane { name, feature } => Ok(json!({"plane": Sel::pick_key(name, *feature)})),
+                    Sel::Axis { name, feature } => Ok(json!({"axis": Sel::pick_key(name, *feature)})),
                     _ => Err("select geometry or bodies".to_string()),
                 })
                 .collect::<Result<Vec<_>, _>>()?;
