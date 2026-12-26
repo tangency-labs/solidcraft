@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.annotation.compare": "Compare Annotations"
+  },
+  "ar": {
+    "cmd.annotation.compare": "مقارنة التعليقات"
+  },
+  "de": {
+    "cmd.annotation.compare": "Anmerkungen vergleichen"
+  },
+  "he": {
+    "cmd.annotation.compare": "השוואת הערות"
+  },
+  "ja": {
+    "cmd.annotation.compare": "注記の比較"
+  },
+  "ko": {
+    "cmd.annotation.compare": "주석 비교"
+  },
+  "vi": {
+    "cmd.annotation.compare": "So sánh chú thích"
+  },
+  "zh": {
+    "cmd.annotation.compare": "比较标注"
+  }
+}

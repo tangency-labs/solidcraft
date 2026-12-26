@@ -555,3 +555,242 @@ pub struct CheckResult {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unchecked: Vec<UncheckedResult>,
 }
+
+/// The most requirements one reply of `annotation.compare` lists.
+pub const MAX_COMPARED_ROWS: usize = 1_000;
+/// How many it lists when `limit` is left out.
+pub const DEFAULT_COMPARED_ROWS: usize = 200;
+
+/// What `annotation.compare` takes.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct CompareParams {
+    /// The saved design to compare with, the version before (default: this design's own file, so
+    /// what changed since the last save). A relative path is read from the app's working folder.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 4095))]
+    pub path: Option<String>,
+    /// Only this component's requirements (default: every component's).
+    #[serde(default)]
+    pub component: Option<u64>,
+    /// How many requirements to list, 1 to 1000 (default 200).
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 1000))]
+    pub limit: Option<usize>,
+    /// How many to leave out first: `next_offset` of the page before.
+    #[serde(default)]
+    pub offset: Option<usize>,
+}
+
+/// What became of a requirement, or of one part of it. The order is the reply's: what a person
+/// has to decide first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CompareChange {
+    /// It isn't known: no certain counterpart, or a reference that isn't found. Never read as equal.
+    Unresolved,
+    /// It is on other faces or edges now.
+    MovedToOtherFaces,
+    /// Something changed that can't be called tighter or looser.
+    Changed,
+    /// Every part the new limits accept, the old ones accepted, and not the other way round.
+    Tighter,
+    /// Every part the old limits accepted, the new ones accept, and not the other way round.
+    Looser,
+    /// Only in the open design.
+    Added,
+    /// Only in the saved design.
+    Removed,
+    /// Only how it is shown changed: its place, its leader or how its limits are written.
+    PresentationOnly,
+    Unchanged,
+}
+
+impl CompareChange {
+    pub const ALL: [CompareChange; 9] = [
+        CompareChange::Unresolved,
+        CompareChange::MovedToOtherFaces,
+        CompareChange::Changed,
+        CompareChange::Tighter,
+        CompareChange::Looser,
+        CompareChange::Added,
+        CompareChange::Removed,
+        CompareChange::PresentationOnly,
+        CompareChange::Unchanged,
+    ];
+}
+
+/// How a requirement's two versions were found to be the same one. Only `id` is certain; the
+/// others are proposals for a person to confirm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MatchedBy {
+    /// Its id, on the same component.
+    Id,
+    /// A datum feature with the same letters on the same faces.
+    LettersAndFaces,
+    /// A datum feature with the same letters.
+    Letters,
+    /// A datum feature on the same faces.
+    Faces,
+    /// A dimension or a frame of the same type on the same faces.
+    TypeAndFaces,
+}
+
+/// What a row of `annotation.compare` is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ComparedKind {
+    /// The standard chosen for a component.
+    Standard,
+    Datum,
+    Dimension,
+    Frame,
+}
+
+/// The part of a requirement a cause is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ComparedPart {
+    /// What it is on isn't found, or not as one thing.
+    Reference,
+    /// The name of a face or edge may stand for another one now.
+    Identity,
+    /// The faces and edges it is on.
+    Faces,
+    /// The shape, size or place of those faces and edges.
+    Scope,
+    /// What kind of thing it is on: a surface, an edge or a size.
+    Controls,
+    /// The annotation plane it is read on.
+    Plane,
+    /// The number of a dimension, or of the size a frame or datum is on, as measured on the model.
+    Nominal,
+    /// A dimension's limits, or a frame's tolerance.
+    Tolerance,
+    /// How the same limits are written.
+    ToleranceForm,
+    /// What a dimension measures: its type, which side, corner or end of what it is on, which of two
+    /// circles to its far edge, or the direction in the model it measures along.
+    Measures,
+    /// Normal, auxiliary or exact.
+    Role,
+    /// How many features a dimension counts.
+    Count,
+    Characteristic,
+    ZoneShape,
+    /// The maximum or least material condition of a frame's tolerance, or the limits of the size it
+    /// is on, which decide with that condition how much room its zone gives.
+    Material,
+    ProjectedHeight,
+    /// A frame's datum letters, their order and their modifiers.
+    Datums,
+    /// The datum feature behind a letter a frame names: it is another one, moved, or isn't certain.
+    DatumFeature,
+    /// A datum feature's own letters.
+    Letters,
+    /// The standard its component reads in.
+    Standard,
+    /// Where it is shown.
+    Place,
+    /// Where its leader ends.
+    Leader,
+}
+
+/// One reason a requirement isn't unchanged. A row lists every one it has.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CompareCause {
+    pub what: ComparedPart,
+    pub change: CompareChange,
+    /// The old value: a number in `unit`, a word, or a point or direction by its coordinates. A
+    /// dimension's limits: `{text, upper, lower}` (the deviations) with `max` and `min` (the size they
+    /// allow).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before: Option<Value>,
+    /// The new value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after: Option<Value>,
+    /// After minus before: of a number, or of the width between a dimension's limits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delta: Option<f64>,
+    /// `mm`, `deg` or `mm2`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    /// For `scope`: the area only the old face covers, in mm² (flat faces).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lost_mm2: Option<f64>,
+    /// For `scope`: the area only the new face covers, in mm² (flat faces).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub added_mm2: Option<f64>,
+    /// What changed, in a sentence.
+    pub why: String,
+}
+
+/// A requirement as one version has it.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ComparedRecord {
+    /// Its id; a dimension's constraint id, on its plane; a standard's component.
+    pub id: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plane: Option<u64>,
+    /// As `annotation.list` shows it, both versions in the open design's unit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// The faces, edges and corners it is on, by persistent name.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<ReferenceResult>,
+    /// `ok`, `ambiguous`, `suppressed`, `failed`, `lost` or `unmeasurable`, on its own model.
+    pub status: String,
+}
+
+/// One requirement in the two versions.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CompareRow {
+    pub kind: ComparedKind,
+    pub component: u64,
+    /// The gravest of its causes; tighter and looser together read `changed`.
+    pub change: CompareChange,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matched_by: Option<MatchedBy>,
+    /// As the saved design has it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before: Option<ComparedRecord>,
+    /// As the open design has it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after: Option<ComparedRecord>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub causes: Vec<CompareCause>,
+    /// Why it has no counterpart, when it has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// The other version's requirements it could be, when that isn't certain (at most 20).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<ComparedRecord>,
+}
+
+/// How many requirements became what.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CompareCount {
+    pub change: CompareChange,
+    pub count: usize,
+}
+
+/// What `annotation.compare` returns: a page of requirements, the open ones first.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CompareResult {
+    /// The saved design compared with.
+    pub path: String,
+    /// What to know about the two designs: features of either that don't rebuild, another unit, a
+    /// file that isn't a version of this design.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// Over all pages.
+    pub counts: Vec<CompareCount>,
+    /// How many requirements there are, on all pages together.
+    pub total: usize,
+    pub offset: usize,
+    /// The `offset` of the next page; `null` on the last page.
+    pub next_offset: Option<usize>,
+    pub rows: Vec<CompareRow>,
+}

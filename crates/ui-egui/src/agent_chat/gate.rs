@@ -229,6 +229,7 @@ const FILE_EXTENSIONS: &[&str] = &[
 
 /// Commands that read or write the file their `path` names although their id has no file verb.
 const FILE_PATH_COMMANDS: &[&str] = &[
+    "annotation.compare",
     "assembly.bom",
     "assembly.propagate",
     "inspect.where_used",
@@ -265,6 +266,7 @@ fn reads_only(id: &str) -> bool {
                 | "library.entry.status"
                 | "library.entry.picks"
                 | "motion.load_case"
+                | "annotation.compare"
         )
 }
 
@@ -1825,6 +1827,9 @@ mod tests {
         assert!(
             matches!(exec("inspect.where_used", json!({"path": "part.sc", "root": "/abs/designs"})), Verdict::Ask(a) if a.contains("/abs/designs"))
         );
+        // Comparing with a saved design names it; with this design's own file there is none to name.
+        assert!(matches!(exec("annotation.compare", json!({"path": "/abs/before"})), Verdict::Ask(a) if a.contains("/abs/before")));
+        assert_eq!(exec("annotation.compare", json!({"limit": 5})), Verdict::Run { change: false });
         // A `.sc` path names a file in a command whose `path` is ambiguous.
         assert!(matches!(exec("solid.box", json!({"path": "part.sc"})), Verdict::Ask(a) if a.contains("part.sc")));
         // A weld's `root` is a keyword, not a folder.
