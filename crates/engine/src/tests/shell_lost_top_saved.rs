@@ -103,3 +103,82 @@ fn a_shell_that_loses_the_corner_beside_a_hole_under_its_opening_is_refused() {
         assert!((got - 1569.890).abs() < 0.02, "hollow {got}");
     }
 }
+
+/// `block` (length, width, height) about the z axis with the given upright edges rounded, less
+/// turned slots as (length, width, angle, place): body `A`.
+fn slotted(block: [f64; 3], (corners, radius): (&[[f64; 2]], f64), slots: &[(f64, f64, f64, [f64; 3])]) -> Session {
+    let [l, w, h] = block;
+    let edges: Vec<[f64; 3]> = corners.iter().map(|&[x, y]| [x * l / 2.0, y * w / 2.0, h / 2.0]).collect();
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[-l / 2.0,-w / 2.0,0],"length":l,"width":w,"height":h,"operation":"new","body_name":"A"}));
+    run(&mut s, "solid.fillet", json!({"edges":edges,"radius":radius}));
+    for (i, &(length, width, angle, at)) in slots.iter().enumerate() {
+        let name = format!("T{i}");
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner":[-length / 2.0,-width / 2.0,0],"length":length,"width":width,"height":h + 3.0,"operation":"new","body_name":name}),
+        );
+        run(&mut s, "solid.move", json!({"bodies":[name],"origin":[0,0,0],"axis":[0,0,1],"angle":angle,"translate":at}));
+        run(&mut s, "solid.combine", json!({"target":"A","tools":[name],"operation":"cut"}));
+    }
+    s
+}
+
+/// A 42.814 x 25.786 x 16.599 block with its upright edges rounded 9.269 and three turned slots, one
+/// of them blind, shelled 2.51 with a round and the top open. A bit of 13.254 mm3 too many was cut
+/// out off a corner of the blind slot, and left 2.344 there without a word: right or refused.
+/// The volume is that of the block's inset less each slot grown by the wall, layer by layer.
+#[test]
+fn a_shell_does_not_come_nearer_than_its_wall_to_a_blind_slot() {
+    let slots = [
+        (5.564, 5.136, 43.103, [6.293658, -6.162854, -1.0]),
+        (20.245, 7.06, 116.32, [-13.101084, -7.787372, -1.0]),
+        (5.451, 3.381, 122.679, [1.92663, -2.655958, 4.874]),
+    ];
+    let corners = [[1.0, 1.0], [1.0, -1.0], [-1.0, 1.0], [-1.0, -1.0]];
+    let mut s = slotted([42.814, 25.786, 16.599], (&corners, 9.269), &slots);
+    let faces = json!([[18.69217275481811, -10.17817275481811, 8.2995], [15.845600000000001, -7.331600000000001, 16.599]]);
+    if s.execute("solid.shell", &json!({"body":"A","faces":faces,"thickness":2.51})).is_ok() {
+        let got = volume(&mut s);
+        assert!((got - 8010.653).abs() < 0.01, "{got}");
+    }
+}
+
+/// Two blocks with slots, shelled with a flat side open that upright rounds run into. The wall
+/// round such a round thins out to nothing at the open side, and that is no hollow inside the wall.
+/// The first was refused, the second built with part of its hollow solid. The volumes are the
+/// block's inset less each slot grown by the wall, layer by layer.
+#[test]
+fn a_shell_open_at_a_side_that_a_round_runs_into_is_built() {
+    let corners = [[1.0, 1.0], [1.0, -1.0], [-1.0, 1.0], [-1.0, -1.0]];
+    let slots = [(11.785, 4.579, 135.791, [4.954399, -2.07042, 7.546]), (23.433, 5.275, 131.101, [-10.241308, 1.91357, -1.0])];
+    let mut s = slotted([33.251, 31.37, 11.276], (&corners, 5.104), &slots);
+    run(&mut s, "solid.shell", json!({"body":"A","faces":[[16.6255, 4.0145, 5.638]],"thickness":1.0}));
+    let got = volume(&mut s);
+    assert!((got - 3205.974).abs() < 0.01, "{got}");
+
+    let slots = [(6.305, 4.942, 136.958, [-8.883735, 8.524032, -1.0]), (13.505, 3.33, 144.661, [-2.306654, -3.729264, -1.0])];
+    let mut s = slotted([31.171, 22.198, 13.533], (&[[1.0, -1.0]], 4.062), &slots);
+    run(&mut s, "solid.shell", json!({"body":"A","faces":[[15.5855, 4.534, 6.7665]],"thickness":2.0}));
+    let got = volume(&mut s);
+    assert!((got - 4909.677).abs() < 0.01, "{got}");
+}
+
+/// A 20 x 22 x 19 block with three slots, one inner edge chamfered 0.5, shelled 2 with the end wall of
+/// a slot open. Past that wall the hollow opens square beside the slot's roof and side: refused as
+/// nearer than the wall, and 7799.125 with the hollow solid before that. Without the chamfer 4175 is
+/// left by hand, from boxes alone. The chamfer leaves 0.125 more material, and its inset takes a
+/// corner of legs 0.6716 more out over a length of 1: 4175 + 0.125 - 0.2255.
+#[test]
+fn a_shell_open_at_the_end_of_a_slot_is_built() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":20,"width":22,"height":19,"operation":"new","body_name":"A"}));
+    run(&mut s, "solid.box", json!({"corner":[4,9,-3],"length":15,"width":3,"height":5,"operation":"cut","targets":["A"]}));
+    run(&mut s, "solid.box", json!({"corner":[-2,3,0],"length":3,"width":13,"height":13,"operation":"cut","targets":["A"]}));
+    run(&mut s, "solid.box", json!({"corner":[7,-3,-2],"length":10,"width":11,"height":5,"operation":"cut","targets":["A"]}));
+    run(&mut s, "solid.chamfer", json!({"edges":[[0.5,3.0,13.0]],"distance":0.5}));
+    run(&mut s, "solid.shell", json!({"body":"A","faces":[[17.0,4.0,1.5]],"thickness":2}));
+    let got = volume(&mut s);
+    assert!((got - 4174.8995).abs() < 0.01, "{got}");
+}

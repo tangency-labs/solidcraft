@@ -3,7 +3,7 @@
 //!
 //! Faces are sorted from the kernel's facts about each face against the pull
 //! ([`kernel::pull_side_facts`]: how its surface lies, its normals' proved angles, what keeps it
-//! from pulling free, what it is tangent to), by the rules here ([`sort_side`]):
+//! from pulling free, what it is tangent to), by the rules here ([`sort_side_with`]):
 //! - walls, drafted: planes along the normal, and cylinders and cones whose axis runs along it;
 //! - left alone: planes across the normal (tops, bottoms), and cylinders, cones, rings and
 //!   spheres cut through their axis or center by the parting plane (natural draft: at φ round
@@ -13,10 +13,16 @@
 //!   proved range of the face's normals; a wall cone that already has the angle keeps its taper;
 //!   a round across the pull tangent to two planes that already have the angle (a full-round
 //!   end that followed an earlier draft, or a round added after one) is left alone with them;
-//! - refused, grouped by why and by the feature that made them: faces that lean back toward the
-//!   parting plane by more than 0.01° (undercuts; less is taken as a drawing artefact), holes and inside rounds across the pull or at a slant to it, planes and wall cones
+//! - refused, grouped by why and by the feature that made them: faces with negative draft, leaning
+//!   back toward the parting plane by more than 0.01° (undercuts; less is taken as a drawing
+//!   artefact), holes and inside rounds across the pull or at a slant to it, planes and wall cones
 //!   that lean away by less than the angle (drafted before at a smaller angle), and faces with
 //!   less than the angle that can't follow a drafted wall yet, such as a round along a top edge.
+//! - a freeform face (a loft's, a sweep's or a Form's side) whose proved range of normals can't
+//!   settle it is asked of the kernel point by point ([`kernel::normals_past`], #35612): an
+//!   undercut only where a point of it is proved to lean back past 0.01°; left as it is where
+//!   no point has less than the angle; else refused as a freeform face with too little draft
+//!   (Parting Draft can't tilt one), or as one that can't be checked where neither is proved.
 //!
 //! The body is cut at the plane, each side's walls are drafted away from it, and the sides are
 //! joined again (or kept apart with `split`). Drafting the sides separately is what works:
@@ -26,10 +32,9 @@
 //!
 //! Methods:
 //! - Shrink: each side's walls keep their size at the parting line (neutral plane there).
-//! - Enlarge: both sides grow to one outline at the parting line, the taller side's height `H`
-//!   times tan(angle). Each side's neutral plane is `H` from the parting plane on its side: the
-//!   taller side's far end, and for the shorter side a plane beyond its end. The taller side's
-//!   far end keeps its size; the shorter side's end comes out oversize. There is never a step.
+//! - Enlarge: both sides grow to one outline at the parting line. The larger value of
+//!   height × tan(angle) sets the growth for both sides. With equal angles the taller side
+//!   sets it. Otherwise a steeper angle on the shorter side can set it.
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
@@ -37,7 +42,7 @@ use serde::Serialize;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::{Plane, Vec3};
 use solidcraft_kernel::history::{FaceOrigin, History};
-use solidcraft_kernel::pull_side::{Catch, FaceFacts, Lie, Pull, Shape};
+use solidcraft_kernel::pull_side::{Catch, FaceFacts, Lie, NormalsPast, Pull, Shape};
 use solidcraft_kernel::{self as kernel};
 
 use crate::expr::{Kind, Value};
@@ -76,7 +81,7 @@ const LEANS_AWAY: f64 = 1e-6;
 /// Why a face is refused, the worst first.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum Why {
-    /// Part of it leans back toward the parting plane.
+    /// Part of it has negative draft: it leans back toward the parting plane (an undercut).
     Undercut,
     /// Kept undrafted, but tangent to a wall that is drafted: it can't stay as drawn.
     KeptTangent,
@@ -88,6 +93,10 @@ enum Why {
     /// A plane within the undercut threshold of square to the pull but not exactly: a draft
     /// takes only walls exactly along the pull.
     NearlySquare,
+    /// A freeform face (a spline: a loft's, a sweep's or a Form's side) with less than the
+    /// draft angle somewhere, proved at a point of it: Parting Draft tilts only planes,
+    /// cylinders and cones.
+    Freeform,
     /// It has less than the draft angle somewhere and can't follow the drafted walls.
     TooLittle,
     /// Its draft can't be proved (a surface the kernel can't bound).
@@ -159,6 +168,68 @@ fn rides_drafted_planes(facts: &[FaceFacts], i: usize, angle: f64, hi: Option<f6
     planes.len() >= 2
 }
 
+/// What the kernel proves (`kernel::normals_past`) about the freeform faces of one side `body`
+/// (`facts`, its faces' facts against `pull`) whose proved range of normals can't settle their
+/// draft at `angle`: not kept (`kept`), a spline caught by nothing, with a range that doesn't
+/// show the angle everywhere or no range at all (a long swept net past the range's own work
+/// bound: the tube of #35612's QA). Those whose range reaches past the undercut threshold, or
+/// that have none, are asked whether a point of them leans back past it; the rest of them,
+/// whether a point has less than the angle. By face; `None` for a face not asked about (and an
+/// empty list when none is).
+///
+/// # Errors
+/// The kernel's, as [`kernel::normals_past`] gives them (a cancel among them).
+fn freeform_proofs(body: &kernel::Body, facts: &[FaceFacts], pull: &Pull, angle: f64, kept: &BTreeSet<usize>) -> Result<Vec<Option<Proved>>> {
+    use std::f64::consts::FRAC_PI_2;
+    let hi = |i: usize| facts.get(i).and_then(|f| f.normals).map(|[_, hi]| hi);
+    let asked: Vec<usize> = facts
+        .iter()
+        .enumerate()
+        .filter(|&(i, f)| {
+            !kept.contains(&i)
+                && matches!(f.lie, Lie::RoundAcross | Lie::Other)
+                && f.shape == Shape::Other
+                && f.catch == Catch::Free
+                // no range at all is asked too: the range has its own work bound, which a long
+                // swept net passes (a tube along a curve), where the kernel's answer has its own
+                && hi(i).is_none_or(|hi| !has_angle(hi, angle))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if asked.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut proved: Vec<Option<Proved>> = vec![None; facts.len()];
+    let back: Vec<usize> = asked.iter().copied().filter(|&i| hi(i).is_none_or(|hi| hi > FRAC_PI_2 + UNDERCUT_SLACK)).collect();
+    let mut leaning = BTreeSet::new();
+    if !back.is_empty() {
+        let found = kernel::normals_past(body, &back, pull, FRAC_PI_2 + UNDERCUT_SLACK)?;
+        for (j, &i) in back.iter().enumerate() {
+            // (an answer missing is one not proved)
+            if matches!(found.get(j), Some(NormalsPast::Somewhere { .. })) {
+                leaning.insert(i);
+                if let Some(slot) = proved.get_mut(i) {
+                    *slot = Some(Proved { leans_back: true, short: NormalsPast::Unknown });
+                }
+            }
+        }
+    }
+    let rest: Vec<usize> = asked.into_iter().filter(|i| !leaning.contains(i)).collect();
+    if !rest.is_empty() {
+        // past the quarter turn less the angle is less than the angle; the slack as `has_angle`
+        // has it, and never a quarter turn itself (an upright face never has the angle)
+        let short_of = (FRAC_PI_2 - angle + DRAFT_SLACK).min(FRAC_PI_2 - 2.0 * DRAFT_SLACK);
+        let found = kernel::normals_past(body, &rest, pull, short_of)?;
+        for (j, &i) in rest.iter().enumerate() {
+            let short = found.get(j).copied().unwrap_or(NormalsPast::Unknown);
+            if let Some(slot) = proved.get_mut(i) {
+                *slot = Some(Proved { leans_back: false, short });
+            }
+        }
+    }
+    Ok(proved)
+}
+
 /// How the draft treats each face of one side of the body (`facts`, its faces' facts against
 /// the pull on that side), drafted at `angle` (radians), `kept` its faces kept exactly as drawn.
 ///
@@ -167,7 +238,33 @@ fn rides_drafted_planes(facts: &[FaceFacts], i: usize, angle: f64, hi: Option<f6
 /// plane across the pull that hangs over material; and any face that is neither a wall, left
 /// alone nor cut through its axis, unless it already has the angle's draft everywhere (a
 /// tapered plane, a cone, a dome) or is a round riding drafted planes.
+// (the unit tests' entry: no freeform face proved)
+#[cfg(test)]
 fn sort_side(facts: &[FaceFacts], angle: f64, kept: &BTreeSet<usize>) -> Sorted {
+    sort_side_with(facts, angle, kept, &[])
+}
+
+/// What the kernel proves about a freeform face whose proved range of normals can't settle its
+/// draft ([`freeform_proofs`]): whether a point of it leans back past the undercut threshold
+/// (0.01°), and, if not, whether a point of it has less than the draft angle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Proved {
+    /// A point of it leans back toward the parting plane by more than [`UNDERCUT_SLACK`].
+    leans_back: bool,
+    /// Whether its normals turn past the draft angle's quarter turn less the angle anywhere (a
+    /// point with less than the angle): `Nowhere` is a face that has the angle everywhere.
+    short: NormalsPast,
+}
+
+/// How the draft treats each face of one side (as `sort_side` did before #35612), with what the
+/// kernel proves about some freeform faces (`proved`, by face, `None`
+/// for a face not asked about): an undercut only where a point of the face leans back past
+/// 0.01° (#35612: the range of a freeform face's normals is a bound, which reaches past the
+/// quarter turn by up to about a degree where the face is square to the pull, a 0° wall, so it
+/// can't prove one); else refused as a freeform face with too little draft where a point has
+/// less than the angle, not refused where none has, and "can't be checked" where neither is
+/// proved.
+fn sort_side_with(facts: &[FaceFacts], angle: f64, kept: &BTreeSet<usize>, proved: &[Option<Proved>]) -> Sorted {
     use std::f64::consts::FRAC_PI_2;
     let lie = |i: usize| facts.get(i).map_or(Lie::Other, |f| f.lie);
     let wall = |i: usize| lie(i) == Lie::Along && !kept.contains(&i);
@@ -195,6 +292,10 @@ fn sort_side(facts: &[FaceFacts], angle: f64, kept: &BTreeSet<usize>) -> Sorted 
             // while that plane tilts, and can't follow it: a boss's top round parted through its
             // axis.
             Lie::CutThroughAxis => {
+                // A hole or inside round (the material outside it) cut through its axis is left
+                // as drawn too, as it always was: a core pulled along its axis frees it. The
+                // report names it as one that may need a core (`PartingDraftReport::may_need_core`),
+                // where a hole off the plane is refused (bherbruck's review of #32671, 12-23).
                 // only a wall it meets along an edge: one tangent to its surface elsewhere on the
                 // body tilts without breaking anything of it
                 let beside_a_wall = f.shape == Shape::Torus
@@ -210,6 +311,16 @@ fn sort_side(facts: &[FaceFacts], angle: f64, kept: &BTreeSet<usize>) -> Sorted 
                 }
             }
             Lie::RoundAcross | Lie::Other => {
+                if let Some(p) = proved.get(i).copied().flatten() {
+                    match (p.leans_back, p.short) {
+                        (true, _) => refused.push((i, Why::Undercut)),
+                        // it has the angle everywhere: kept as it is, as a tapered plane is
+                        (false, NormalsPast::Nowhere) => {}
+                        (false, NormalsPast::Somewhere { .. }) => refused.push((i, Why::Freeform)),
+                        (false, NormalsPast::Unknown) => refused.push((i, Why::Unproved)),
+                    }
+                    continue;
+                }
                 let why = if hi.is_some_and(|hi| has_angle(hi, angle)) || rides_drafted_planes(facts, i, angle, hi) {
                     continue;
                 } else if rides_drafted_planes(facts, i, LEANS_AWAY, hi) {
@@ -398,14 +509,31 @@ fn advice(doc: &Document, mb: &ModelBody, why: Why, faces: &[(String, bool)], an
     let names: Vec<String> = faces.iter().map(|(n, _)| n.clone()).collect();
     let rounds = names.iter().all(|n| crate::naming::blend_sides(n).is_some());
     match why {
-        Why::Undercut => "keep them undrafted, or check the parting plane".into(),
+        Why::Undercut => "keep undrafted if cored, or if the mold won't lock the pattern; otherwise check the parting plane".into(),
         Why::KeptTangent => {
             let listed = if faces.len() == 1 { "the listed face" } else { "the listed faces" };
             format!("remove {listed} from Keep undrafted, or add the walls next to {listed} to Keep undrafted")
         }
-        Why::HoleAcross => "keep them undrafted".into(),
+        Why::HoleAcross => "keep undrafted".into(),
         Why::DraftedLess => format!("give them at least {} where they're made: their sketch or an earlier draft", degrees(angle)),
         Why::NearlySquare => "make them exactly along the pull where they're made".into(),
+        // the feature to build draft into, named where one feature made every face listed
+        Why::Freeform => {
+            let mut made: Vec<String> = Vec::new();
+            let mut unnamed = false;
+            for name in &names {
+                match made_by(doc, mb, name) {
+                    Some((_, feature, _)) if !made.contains(&feature) => made.push(feature),
+                    Some(_) => {}
+                    None => unnamed = true,
+                }
+            }
+            let into = match made.as_slice() {
+                [one] if !unnamed => one.clone(),
+                _ => "the features that made them".to_string(),
+            };
+            format!("Parting Draft can't tilt freeform faces: keep undrafted if they draw from the mold, otherwise build draft into {into}")
+        }
         Why::TooLittle => rounds_words(&rounds_advice(doc, mb, faces)),
         // Faces of later rounds (a Fillet's) that can't be checked get the advice the rounds'
         // other faces get.
@@ -418,6 +546,186 @@ fn advice(doc: &Document, mb: &ModelBody, why: Why, faces: &[(String, bool)], an
     }
 }
 
+/// The reasons a face is refused, in the order a refusal lists them.
+const WHYS: [Why; 8] =
+    [Why::Undercut, Why::KeptTangent, Why::HoleAcross, Why::DraftedLess, Why::NearlySquare, Why::Freeform, Why::TooLittle, Why::Unproved];
+
+/// `refused` (faces by index, `names` the body's face names) with every round (a Fillet's or a
+/// Chamfer's face, by its name) refused as a freeform face with too little draft refused instead
+/// as a round that can't follow: it gets the rounds' advice (move the draft before it), not that
+/// of a freeform face to shape with draft where it's made, which a Fillet can't do.
+fn rounds_as_rounds(names: &[String], refused: &[(usize, Why)]) -> Vec<(usize, Why)> {
+    refused
+        .iter()
+        .map(|&(k, why)| match why {
+            Why::Freeform if names.get(k).is_some_and(|n| crate::naming::blend_sides(n).is_some()) => (k, Why::TooLittle),
+            _ => (k, why),
+        })
+        .collect()
+}
+
+/// The refusal of faces `refused` of `mb` (faces of the body before the feature): its words are
+/// [`refusal_message`]'s, and it carries the faces, grouped by why, for the dialog to list and
+/// light. In each group the rows follow the History (the feature that made each face), then the
+/// body's face order. Rounds that can't follow carry what [`rounds_advice`] says of them, and
+/// faces of a later Fillet's rounds that can't be checked name the Fillet to move before, as the
+/// words do ([`advice`]); no other group names a feature.
+fn refusal_details(
+    doc: &Document,
+    mb: &ModelBody,
+    refused: &[(usize, Why)],
+    angle: f64,
+    mb_facts: &[FaceFacts],
+) -> (String, Vec<crate::RefusedGroup>) {
+    let names = crate::naming::face_names(mb);
+    let refused = rounds_as_rounds(&names, refused);
+    let refused = refused.as_slice();
+    let mut groups = Vec::new();
+    for why in WHYS {
+        let mut rows: Vec<(usize, usize, crate::RefusedFace)> = Vec::new();
+        let mut group_names = Vec::new();
+        let mut flagged = Vec::new();
+        for &(k, _) in refused.iter().filter(|(_, w)| *w == why) {
+            let name = names.get(k).cloned().unwrap_or_else(|| format!("face {k}"));
+            let made = made_by(doc, mb, &name);
+            let mut kind = crate::refused_faces::kind_of(mb_facts.get(k), &name);
+            // An inside round drawn as an arc in a profile is a round, not a hole: a hole is a
+            // whole circle there, or a cut's, a hole's or a tube's bore.
+            if kind == crate::RefusedKind::HoleWall
+                && made.as_ref().and_then(|(at, ..)| doc.features.get(*at)).is_some_and(|f| side_of_an_arc(doc, f, &name))
+            {
+                kind = crate::RefusedKind::Round;
+            }
+            let at = made.as_ref().map_or(0, |(at, ..)| *at);
+            group_names.push(name.clone());
+            flagged.push((name.clone(), mb_facts.get(k).is_some_and(|f| f.full_round)));
+            rows.push((at, k, crate::RefusedFace { face: k, feature: made.map(|(_, f, _)| f), kind, name }));
+        }
+        if rows.is_empty() {
+            continue;
+        }
+        rows.sort_by_key(|(at, k, _)| (*at, *k));
+        let mut group =
+            crate::RefusedGroup { why: refused_why(why), faces: Vec::new(), move_before: Vec::new(), draw_square: Vec::new(), cannot_follow: None };
+        match why {
+            Why::TooLittle => {
+                let r = rounds_advice(doc, mb, &flagged);
+                group.move_before = r.later;
+                group.draw_square = r.square;
+                group.cannot_follow = (!r.full.is_empty() || r.unnamed).then_some(r.full);
+            }
+            Why::Unproved => {
+                let (later, others) = some_later(doc, mb, &group_names);
+                let rounds = group_names.iter().all(|n| crate::naming::blend_sides(n).is_some());
+                if rounds && !others {
+                    group.move_before = later;
+                }
+            }
+            _ => {}
+        }
+        group.faces = rows.into_iter().map(|(.., f)| f).collect();
+        groups.push(group);
+    }
+    let message = refusal_message(doc, mb, refused, angle, mb_facts);
+    (message, groups)
+}
+
+fn refusal_error(mb: &ModelBody, message: String, head: crate::RefusedHead, groups: Vec<crate::RefusedGroup>) -> DocError {
+    let faces = crate::RefusedFaces { body: mb.name.clone(), head, groups };
+    DocError::RefusedFaces { message, faces: Box::new(faces), code: None }
+}
+
+/// Enlarge's walls running into each other ([`refusal`]'s `message`), listed under the error,
+/// reason and advice every refusal of faces has. Where the kernel names a face of `mb` (`face`: the
+/// face whose moved outline crossed), it is listed; the kernel doesn't say which feature grows
+/// into which, so the face is one involved, not the cause: the list says at least one feature
+/// grows into another there. Where it names none, or the face isn't one of `mb`'s, the group lists
+/// no face and its advice doesn't point at one.
+fn grows_into(doc: &Document, mb: &ModelBody, face: Option<usize>, angle: f64, message: String, mb_facts: &[FaceFacts]) -> DocError {
+    let listed = face.map(|face| {
+        let names = crate::naming::face_names(mb);
+        let name = names.get(face).cloned().unwrap_or_else(|| format!("face {face}"));
+        let feature = made_by(doc, mb, &name).map(|(_, f, _)| f);
+        let kind = crate::refused_faces::kind_of(mb_facts.get(face), &name);
+        crate::RefusedFace { face, feature, kind, name }
+    });
+    let group = crate::RefusedGroup {
+        why: grows_into_why(face.map(|face| mb_facts.get(face))),
+        faces: listed.into_iter().collect(),
+        move_before: Vec::new(),
+        draw_square: Vec::new(),
+        cannot_follow: None,
+    };
+    let faces = crate::RefusedFaces { body: mb.name.clone(), head: crate::RefusedHead::Enlarge { degrees: angle.to_degrees() }, groups: vec![group] };
+    DocError::RefusedFaces { message, faces: Box::new(faces), code: None }
+}
+
+/// What the dialog's head says the refused faces were asked to do: kept undrafted when every
+/// group is of faces picked in Keep undrafted that can't stay as drawn ("Can't keep 2 faces
+/// undrafted."), else drafted at `angle`, which a list that also has faces to draft is about.
+fn refused_head(groups: &[crate::RefusedGroup], angle: f64) -> crate::RefusedHead {
+    if !groups.is_empty() && groups.iter().all(|g| g.why == crate::RefusedWhy::KeptTangent) {
+        crate::RefusedHead::Keep
+    } else {
+        crate::RefusedHead::Draft { degrees: angle.to_degrees() }
+    }
+}
+
+/// Why Enlarge's walls running into each other are listed: at a floor the face `listed` (its
+/// facts) is, at another face, or with no face listed (`None`).
+fn grows_into_why(listed: Option<Option<&FaceFacts>>) -> crate::RefusedWhy {
+    match listed {
+        None => crate::RefusedWhy::GrowsIntoUnlisted,
+        Some(facts) if a_floor(facts) => crate::RefusedWhy::GrowsIntoOnFloor,
+        Some(_) => crate::RefusedWhy::GrowsInto,
+    }
+}
+
+/// Whether a face (its `facts`) is a floor features stand on: a plane square to the pull, a top
+/// or a bottom, which the walls growing into each other rise from.
+fn a_floor(facts: Option<&FaceFacts>) -> bool {
+    facts.is_some_and(|f| f.lie == Lie::Across && f.shape == Shape::Plane)
+}
+
+/// Whether the face named `name` is a side of feature `f`'s profile drawn by an arc of its sketch
+/// (`F<n>:side:<arc>`, an extrude's or a revolve's): an inside round drawn in the profile, where a
+/// hole would be a whole circle or another feature's cut. Its name is compared whole with each
+/// arc's side name (pieces and a copy's suffix set aside), so any curve id reads right.
+fn side_of_an_arc(doc: &Document, f: &Feature, name: &str) -> bool {
+    let sketch = match &f.kind {
+        crate::FeatureKind::Extrude { sketch, .. } | crate::FeatureKind::Revolve { sketch, .. } => *sketch,
+        _ => return false,
+    };
+    let stem = crate::naming::strip_piece(name);
+    let stem = stem.split_once("@F").map_or(stem, |(s, _)| s);
+    doc.sketch(sketch.0).is_ok_and(|s| {
+        s.curves.iter().any(|c| matches!(c.kind, solidcraft_sketch::CurveKind::Arc { .. }) && stem == format!("F{}:side:{}", f.id, c.id))
+    })
+}
+
+/// Whether Parting Draft's refusal of `faces` is one a certified run gives again: every face is
+/// kept but tangent to a drafted wall ([`Why::KeptTangent`]: how the surfaces lie and touch) or a
+/// plane nearly square to the pull ([`Why::NearlySquare`]: a plane's normal, exact), facts no
+/// proof reads. The other reasons read a curved face's proved normals ([`FaceFacts::normals`]),
+/// which the proofs may tighten, lose or fail on (C30), so their refusals are run again certified.
+pub(crate) fn proofs_cannot_change_refusal(faces: &crate::RefusedFaces) -> bool {
+    !faces.groups.is_empty() && faces.groups.iter().all(|g| matches!(g.why, crate::RefusedWhy::KeptTangent | crate::RefusedWhy::NearlySquare))
+}
+
+/// Why a face is refused, as the refusal's list says it.
+fn refused_why(why: Why) -> crate::RefusedWhy {
+    match why {
+        Why::Undercut => crate::RefusedWhy::Undercut,
+        Why::KeptTangent => crate::RefusedWhy::KeptTangent,
+        Why::HoleAcross => crate::RefusedWhy::HoleAcross,
+        Why::DraftedLess => crate::RefusedWhy::DraftedLess,
+        Why::NearlySquare => crate::RefusedWhy::NearlySquare,
+        Why::Freeform => crate::RefusedWhy::FreeformLess,
+        Why::TooLittle => crate::RefusedWhy::TooLittle,
+        Why::Unproved => crate::RefusedWhy::Unproved,
+    }
+}
+
 /// The refusal for faces `refused` of `mb` (faces of the body before the feature), grouped by
 /// why and by the feature that made them, with a few short names and what to do: the same
 /// advice as the refusal's list ([`advice`]).
@@ -425,7 +733,7 @@ fn refusal_message(doc: &Document, mb: &ModelBody, refused: &[(usize, Why)], ang
     let names = crate::naming::face_names(mb);
     let deg = degrees(angle);
     let mut parts = Vec::new();
-    for why in [Why::Undercut, Why::KeptTangent, Why::HoleAcross, Why::DraftedLess, Why::NearlySquare, Why::TooLittle, Why::Unproved] {
+    for why in WHYS {
         let faces: Vec<String> =
             refused.iter().filter(|(_, w)| *w == why).map(|&(k, _)| names.get(k).cloned().unwrap_or_else(|| format!("face {k}"))).collect();
         if faces.is_empty() {
@@ -447,16 +755,16 @@ fn refusal_message(doc: &Document, mb: &ModelBody, refused: &[(usize, Why)], ang
         let what = match why {
             Why::Undercut => {
                 if one {
-                    "leans back toward the parting plane (an undercut)"
+                    "has negative draft (an undercut)"
                 } else {
-                    "lean back toward the parting plane (undercuts)"
+                    "have negative draft (undercuts)"
                 }
             }
             Why::HoleAcross => {
                 if one {
-                    "is a hole or inside round not square to the parting plane"
+                    "is a hole or inside round that may need a core"
                 } else {
-                    "are holes or inside rounds not square to the parting plane"
+                    "are holes or inside rounds that may need a core"
                 }
             }
             Why::DraftedLess => {
@@ -464,6 +772,13 @@ fn refusal_message(doc: &Document, mb: &ModelBody, refused: &[(usize, Why)], ang
                     "already leans away, but by less than the angle"
                 } else {
                     "already lean away, but by less than the angle"
+                }
+            }
+            Why::Freeform => {
+                if one {
+                    "is a freeform face with less than the draft angle"
+                } else {
+                    "are freeform faces with less than the draft angle"
                 }
             }
             Why::TooLittle => {
@@ -475,9 +790,9 @@ fn refusal_message(doc: &Document, mb: &ModelBody, refused: &[(usize, Why)], ang
             }
             Why::KeptTangent => {
                 if one {
-                    "is tangent to a drafted wall and cannot be kept undrafted"
+                    "is tangent to a drafted wall and can't be kept undrafted"
                 } else {
-                    "are tangent to a drafted wall and cannot be kept undrafted"
+                    "are tangent to a drafted wall and can't be kept undrafted"
                 }
             }
             Why::NearlySquare => {
@@ -561,10 +876,27 @@ pub struct PartingDraftReport {
     /// Faces that already had the angle's draft, kept as they were: tapered planes, cones
     /// drafted before, domes, and rounds riding drafted planes.
     pub kept_taper: Vec<String>,
-    /// Rounds cut through their axis by the parting plane, which have natural draft.
+    /// Rounds cut through their axis by the parting plane, which have natural draft, and holes
+    /// and inside rounds cut through their axis, left as drawn.
     pub natural_draft: Vec<String>,
     /// Planes across the pull (tops, bottoms, faces in the parting plane), left as they were.
     pub left_alone: Vec<String>,
+    /// The features, in History order, that made the holes and inside rounds the parting plane
+    /// cuts through their axis (a bore, a groove inside one, a ball socket): left as drawn, among
+    /// `natural_draft`, they may need a core ([`core_note`]).
+    pub may_need_core: Vec<String>,
+}
+
+/// What the reply and the feature's History row say of the holes and inside rounds Parting Draft
+/// left as drawn through their axis ([`PartingDraftReport::may_need_core`]): "Bore may need a
+/// core: …". `None` when there are none.
+pub fn core_note(r: &PartingDraftReport) -> Option<String> {
+    (!r.may_need_core.is_empty()).then(|| {
+        format!(
+            "{} may need a core: holes and inside rounds the parting plane cuts through their axis are left as drawn.",
+            and_list(&r.may_need_core)
+        )
+    })
 }
 
 /// The faces kept with their taper in `done` (faces of `mb`), for naming in a refusal: a few
@@ -592,12 +924,23 @@ fn kept_names(doc: &Document, mb: &ModelBody, done: &BTreeMap<usize, Done>) -> S
     }
 }
 
-/// The report for faces `done` of `mb` (faces of the body before the feature).
-fn report(mb: &ModelBody, done: &BTreeMap<usize, Done>) -> PartingDraftReport {
+/// The report for faces `done` of `mb` (faces of the body before the feature, `facts` their
+/// facts against the pull) in `doc`.
+fn report(doc: &Document, mb: &ModelBody, done: &BTreeMap<usize, Done>, facts: &[FaceFacts]) -> PartingDraftReport {
     let names = crate::naming::face_names(mb);
     let mut r = PartingDraftReport::default();
+    let mut cored: BTreeSet<usize> = BTreeSet::new();
     for (&k, &d) in done {
         let name = names.get(k).cloned().unwrap_or_else(|| format!("face {k}"));
+        // a hole or inside round left as drawn through its axis: by the feature that made it,
+        // in History order
+        let hole = facts.get(k).is_some_and(|f| f.lie == Lie::CutThroughAxis && f.catch == Catch::Hole);
+        if d == Done::NaturalDraft
+            && hole
+            && let Some(at) = feature_id(&name).and_then(|id| doc.features.iter().position(|f| f.id == id))
+        {
+            cored.insert(at);
+        }
         match d {
             Done::Kept => r.kept.push(name),
             Done::Drafted => r.drafted.push(name),
@@ -606,6 +949,7 @@ fn report(mb: &ModelBody, done: &BTreeMap<usize, Done>) -> PartingDraftReport {
             Done::LeftAlone => r.left_alone.push(name),
         }
     }
+    r.may_need_core = cored.into_iter().filter_map(|at| doc.features.get(at)).map(|f| f.name.clone()).collect();
     r
 }
 
@@ -620,11 +964,22 @@ fn heights(b: &kernel::Body, plane: &Plane) -> Result<(f64, f64)> {
 /// Whether `plane` only touches `b`, on one side of it (a flat-back pattern): it neither crosses
 /// the body nor misses it.
 pub fn lies_on_a_face(b: &kernel::Body, plane: &Plane) -> bool {
-    let on_plane = (b.size() * 1e-9).max(1e-9);
+    let on_plane = stands_within(b);
     let Ok((lo, hi)) = heights(b, plane) else { return false };
     let reaches = lo <= on_plane && hi >= -on_plane;
     let crosses = lo < -on_plane && hi > on_plane;
     reaches && !crosses
+}
+
+/// How far (mm) a body may reach past the parting plane and still stand on it (a flat back): the
+/// plane's own tolerance (1e-9 of the body's size), or twice the body's tolerance where that is
+/// more. A sliver thinner than that (a plane a few hundredths of a micrometre into a flat face, a
+/// part tilted by a rounding) is no side of its own: the kernel's cut leaves nothing of it
+/// (#35612 QA).
+fn stands_within(b: &kernel::Body) -> f64 {
+    let t = b.tolerance();
+    let own = (b.size() * 1e-9).max(1e-9);
+    if t.is_finite() { own.max(2.0 * t) } else { own }
 }
 
 /// `plane` turned to face `side` (+1 its own way, −1 the other).
@@ -787,7 +1142,7 @@ fn refusal(e: kernel::KernelError, method: PartingMethod, which: &str, kept: &st
             "can't draft {which} with Enlarge: the kernel can't close the drafted walls around the faces kept beside them. Try Shrink"
         )),
         // The kernel says only that a moved face's loops cross. With Enlarge that is most often
-        // a short feature's walls, grown by the whole body's height × tan(angle), meeting a taller
+        // a short feature's walls, grown by the larger of the two height × tan(angle) values, meeting a taller
         // wall beside it (a gearbox cover: a 5 mm boss 0.7 mm from the housing); it is also a
         // round meeting a gusset at a steeper angle. "Would run into each other" fits both, and a
         // smaller angle is offered as it builds the gusset.
@@ -808,16 +1163,23 @@ pub(crate) fn evaluate(
     f: &Feature,
     plane: &PlaneRef,
     angle: &str,
+    angle2: Option<&str>,
     method: PartingMethod,
     split: bool,
     normal: Vec3,
     body: &Option<BodyName>,
     exclude: &[Vec3],
 ) -> Result<()> {
-    let a = crate::eval::val(vals, angle, Kind::Angle)?;
-    if !(a > 0.0 && a < 45f64.to_radians()) {
-        return Err(DocError::Invalid("the draft angle must be more than 0 deg and less than 45 deg".into()));
-    }
+    let read_angle = |expr: &str, name: &str| {
+        let a = crate::eval::val(vals, expr, Kind::Angle)?;
+        if !(a > 0.0 && a < std::f64::consts::FRAC_PI_4) {
+            return Err(DocError::Invalid(format!("the {name} must be more than 0 deg and less than 45 deg")));
+        }
+        Ok(a)
+    };
+    let pos_angle = read_angle(angle, "draft angle")?;
+    let neg_angle = angle2.map(|expr| read_angle(expr, "opposite draft angle")).transpose()?.unwrap_or(pos_angle);
+    let angle_on = |side: f64| if side > 0.0 { pos_angle } else { neg_angle };
     // A construction plane of another (moved) component is where that component shows it, as
     // Split takes it.
     let framed = crate::eval::construction_planes_in_frame(doc, st, f.component, plane)?;
@@ -858,7 +1220,19 @@ pub(crate) fn evaluate(
     // and for naming its faces in a refusal.
     let pull = |side: f64| Pull { origin: pl.origin, direction: n * side, on_plane };
     let mb_facts = kernel::pull_side_facts(&mb.body, &pull(1.0))?;
-    if !mb_facts.iter().any(|f| f.lie == Lie::Along) {
+    // A freeform face (a loft's, a sweep's or a Form's side) is judged with the others, side by
+    // side, even with no wall to draft beside it (#35612): it may have the angle already, have
+    // too little, or lean back, and the refusal below would say none of that.
+    // Only a face the user would draft: one picked in Keep undrafted stays as drawn, and a
+    // Fillet's or Chamfer's face (a blend, by its name) is a round, not a freeform side.
+    let names = crate::naming::face_names(&mb);
+    let freeform = mb_facts.iter().enumerate().any(|(k, f)| {
+        f.shape == Shape::Other
+            && matches!(f.lie, Lie::Other | Lie::RoundAcross)
+            && !kept_input.contains(&k)
+            && !names.get(k).is_some_and(|n| crate::naming::blend_sides(n).is_some())
+    });
+    if !mb_facts.iter().any(|f| f.lie == Lie::Along) && !freeform {
         // A body drafted before has no planes left along the normal: say so rather than that
         // it has nothing that could be drafted.
         let leaning = mb_facts.iter().any(|f| matches!(f.lie, Lie::Other | Lie::RoundAcross));
@@ -870,47 +1244,101 @@ pub(crate) fn evaluate(
     }
 
     let (lo, hi) = heights(&mb.body, &pl)?;
-    if lo > on_plane || hi < -on_plane {
+    // a body a sliver off the plane stands on it too (`stands_within`)
+    if lo > stands_within(&mb.body) || hi < -stands_within(&mb.body) {
         return Err(DocError::Invalid("the parting plane doesn't reach the body: pick a plane through it, or on one of its faces".into()));
     }
-    let taller = hi.max(-lo);
+    let [pos_distance, neg_distance] = match method {
+        PartingMethod::Shrink => [0.0; 2],
+        PartingMethod::Enlarge => cad_geom::extrude::draft_neutral_distances([hi.max(0.0), (-lo).max(0.0)], [pos_angle, neg_angle])
+            .ok_or_else(|| DocError::Invalid("cannot place the neutral planes for these draft angles with Enlarge".into()))?,
+    };
     // Each side's neutral plane, facing away from the parting plane on that side.
     let neutral = |side: f64| {
-        let d = match method {
-            PartingMethod::Shrink => 0.0,
-            PartingMethod::Enlarge => taller,
-        };
+        let d = if side > 0.0 { pos_distance } else { neg_distance };
         facing(&Plane { origin: pl.origin + n * (side * d), ..pl }, side)
     };
     // How solidcore's sorting treats each face of one side `body` (pulled along `side` × `n`),
     // `kept` its faces kept as drawn.
     let side_of = |body: &kernel::Body, side: f64, kept: &BTreeSet<usize>| -> Result<Sorted> {
-        Ok(sort_side(&kernel::pull_side_facts(body, &pull(side))?, a, kept))
+        let a = angle_on(side);
+        let facts = kernel::pull_side_facts(body, &pull(side))?;
+        let proved = freeform_proofs(body, &facts, &pull(side), a, kept)?;
+        Ok(sort_side_with(&facts, a, kept, &proved))
     };
     // The walls of `cut` that `done` (its faces' treatment) drafts: not kept as drawn (Keep
     // undrafted), and not a cone that already leans away by the angle (it keeps its taper).
-    let draft_side = |cut: Traced, side: f64, which: &str, kept: &str, done: &[Done]| -> Result<Side> {
+    // `whole`: `cut` is the body itself, not cut (a flat back), so its faces are already the body's.
+    let draft_side = |cut: Traced, whole: bool, side: f64, which: &str, kept: &str, done: &[Done]| -> Result<Side> {
         let walls: Vec<usize> = done.iter().enumerate().filter(|(_, d)| **d == Done::Drafted).map(|(k, _)| k).collect();
         if walls.is_empty() {
             return Ok(Side { drafted: cut.clone(), cut, did_draft: false });
         }
-        let drafted = kernel::draft_faces(&cut.body, &walls, &neutral(side), n * side, a).map_err(|e| refusal(e, method, which, kept, a))?;
+        let a = angle_on(side);
+        let drafted = kernel::draft_faces(&cut.body, &walls, &neutral(side), n * side, a).map_err(|e| {
+            // Enlarge's walls running into each other: listed, with the face whose moved
+            // outline crossed where the kernel names one (of `cut`: the body's own face for a
+            // whole body, traced back to it for a cut piece), and with none where it doesn't.
+            let crossed = match &e {
+                kernel::KernelError::Wrapper { error, .. } if error.offset == Some(kernel::OffsetCause::LoopsCross) => {
+                    Some(error.face.and_then(|f| usize::try_from(f).ok()))
+                }
+                _ => None,
+            };
+            let crossed = crossed.filter(|_| method == PartingMethod::Enlarge);
+            match (crossed, refusal(e, method, which, kept, a)) {
+                (Some(face), DocError::Invalid(message)) => {
+                    let face =
+                        if whole { face.filter(|&k| k < mb.body.face_count()) } else { face.and_then(|k| from_face(cut.body.history(), k, 0)) };
+                    grows_into(doc, &mb, face, a, message, &mb_facts)
+                }
+                (_, refused) => refused,
+            }
+        })?;
         Ok(Side { drafted: Traced::step(drafted, &[&cut]), cut, did_draft: true })
     };
     let input = mb.traced();
 
     // A flat-back pattern: the plane lies on a face; the whole body is drafted away from it.
-    if lo >= -on_plane || hi <= on_plane {
-        let side = if hi > on_plane { 1.0 } else { -1.0 };
+    let stands = stands_within(&mb.body);
+    let mut flat = (lo >= -stands || hi <= stands).then(|| if hi > stands { 1.0 } else { -1.0 });
+    let mut halves = None;
+    if flat.is_none() {
+        let cut = |positive: bool| -> Result<Option<Traced>> { half(&input, &pl, positive) };
+        // The two cuts are independent too: made at the same time.
+        let mut cuts = kernel::map_on_threads(&[true, false], 2, |positive| carried(|| cut(*positive))).into_iter();
+        // a cut that panicked is the kernel's fault, not a refusal of the design
+        let mut next_cut = || {
+            cuts.next()
+                .flatten()
+                .map_or_else(|| Err(DocError::Kernel(kernel::KernelError::Internal("cutting the body at the parting plane panicked".into()))), landed)
+        };
+
+        // A side the cut leaves nothing of, though the body reaches past the plane there: a
+        // sliver the kernel's cut takes as nothing, a little past `stands`, stands on the plane
+        // too; anything deeper is the cut failing, refused as before (#35612 QA)
+        let sliver = |depth: f64| depth <= 10.0 * stands;
+        flat = match (next_cut()?, next_cut()?) {
+            (Some(pos), Some(neg)) => {
+                halves = Some((pos, neg));
+                None
+            }
+            (Some(_), None) if sliver(-lo) => Some(1.0),
+            (None, Some(_)) if sliver(hi) => Some(-1.0),
+            _ => return Err(DocError::Invalid("the parting plane left nothing on one side".into())),
+        };
+    }
+    if let Some(side) = flat {
         let sorted = side_of(&input.body, side, &kept_input)?;
         if !sorted.refused.is_empty() {
-            return Err(DocError::Invalid(refusal_message(doc, &mb, &sorted.refused, a, &mb_facts)));
+            let (message, groups) = refusal_details(doc, &mb, &sorted.refused, angle_on(side), &mb_facts);
+            return Err(refusal_error(&mb, message, refused_head(&groups, angle_on(side)), groups));
         }
         let done: BTreeMap<usize, Done> = sorted.done.iter().copied().enumerate().collect();
-        let faces = report(&mb, &done);
+        let faces = report(doc, &mb, &done, &mb_facts);
         // Nothing is cut, so every wall keeps its name.
         let kept = kept_names(doc, &mb, &done);
-        let made = draft_side(input, side, "the walls", &kept, &sorted.done)?;
+        let made = draft_side(input, true, side, "the walls", &kept, &sorted.done)?;
         st.parting_drafts.insert(f.id, faces);
         if let Some(slot) = st.bodies.get_mut(i) {
             *slot = mb.remade(made.drafted);
@@ -918,32 +1346,48 @@ pub(crate) fn evaluate(
         return Ok(());
     }
 
-    let cut = |positive: bool| -> Result<Traced> {
-        half(&input, &pl, positive)?.ok_or_else(|| DocError::Invalid("the parting plane left nothing on one side".into()))
+    let Some((pos_cut, neg_cut)) = halves else {
+        return Err(DocError::Kernel(kernel::KernelError::Internal("Parting Draft: no halves and no flat back".into())));
     };
-    // The two cuts are independent too: made at the same time.
-    let mut cuts = kernel::map_on_threads(&[true, false], 2, |positive| carried(|| cut(*positive))).into_iter();
-    // a cut that panicked is the kernel's fault, not a refusal of the design
-    let mut next_cut = || {
-        cuts.next()
-            .flatten()
-            .map_or_else(|| Err(DocError::Kernel(kernel::KernelError::Internal("cutting the body at the parting plane panicked".into()))), landed)
-    };
-    let (pos_cut, neg_cut) = (next_cut()?, next_cut()?);
     // Each side's refusals, as faces of the body before the feature (a face the plane cuts is
     // named once, the worse of its two sides).
     let (pos_sorted, neg_sorted) = (side_of(&pos_cut.body, 1.0, &kept_on(&pos_cut))?, side_of(&neg_cut.body, -1.0, &kept_on(&neg_cut))?);
-    let mut refused: BTreeMap<usize, Why> = BTreeMap::new();
-    for (piece, sorted) in [(&pos_cut, &pos_sorted), (&neg_cut, &neg_sorted)] {
+    // Keep the worse refusal for each original face. For the same reason on both halves,
+    // the larger angle is the requirement the face must meet.
+    let mut refused = BTreeMap::<usize, (Why, f64)>::new();
+    for (piece, sorted, angle) in [(&pos_cut, &pos_sorted, pos_angle), (&neg_cut, &neg_sorted, neg_angle)] {
         for &(k, why) in &sorted.refused {
             let face = from_face(piece.body.history(), k, 0).unwrap_or(k);
-            let worst = refused.get(&face).map_or(why, |&w| w.min(why));
-            refused.insert(face, worst);
+            let current = refused.entry(face).or_insert((why, angle));
+            if why < current.0 || (why == current.0 && angle > current.1) {
+                *current = (why, angle);
+            }
         }
     }
     if !refused.is_empty() {
-        let refused: Vec<(usize, Why)> = refused.into_iter().collect();
-        return Err(DocError::Invalid(refusal_message(doc, &mb, &refused, a, &mb_facts)));
+        let mut messages = Vec::new();
+        let mut groups = Vec::new();
+        let mut positive_groups = 0;
+        for (angle, side) in [(pos_angle, "pos"), (neg_angle, "neg")] {
+            let faces: Vec<_> = refused.iter().filter_map(|(&face, &(why, a))| (a == angle).then_some((face, why))).collect();
+            if faces.is_empty() {
+                continue;
+            }
+            let (message, side_groups) = refusal_details(doc, &mb, &faces, angle, &mb_facts);
+            if pos_angle == neg_angle {
+                return Err(refusal_error(&mb, message, refused_head(&side_groups, angle), side_groups));
+            }
+            messages.push(format!("{side} side: {message}"));
+            if angle == pos_angle {
+                positive_groups = side_groups.len();
+            }
+            groups.extend(side_groups);
+        }
+        let mut head = refused_head(&groups, if positive_groups == 0 { neg_angle } else { pos_angle });
+        if positive_groups > 0 && positive_groups < groups.len() && head != crate::RefusedHead::Keep {
+            head = crate::RefusedHead::Parting { positive_groups, positive: pos_angle.to_degrees(), negative: neg_angle.to_degrees() };
+        }
+        return Err(refusal_error(&mb, messages.join("; "), head, groups));
     }
     // What is done with each face, as faces of the body before the feature (the faces the cut
     // made, in the parting plane, are left out: they are no face of that body).
@@ -956,13 +1400,14 @@ pub(crate) fn evaluate(
             }
         }
     }
-    st.parting_drafts.insert(f.id, report(&mb, &done));
+    st.parting_drafts.insert(f.id, report(doc, &mb, &done, &mb_facts));
     let kept = kept_names(doc, &mb, &done);
     // The two sides are independent: drafted at the same time (one after the other in the
     // browser build), as the kernel's draft is most of the feature's time.
     let jobs = [(pos_cut, 1.0, "the walls on the normal side", pos_sorted.done), (neg_cut, -1.0, "the walls on the other side", neg_sorted.done)];
     let mut sides =
-        kernel::map_on_threads(&jobs, 2, |(cut, side, which, done)| carried(|| draft_side(cut.clone(), *side, which, &kept, done))).into_iter();
+        kernel::map_on_threads(&jobs, 2, |(cut, side, which, done)| carried(|| draft_side(cut.clone(), false, *side, which, &kept, done)))
+            .into_iter();
     let mut next_side = || {
         sides
             .next()
@@ -1047,19 +1492,13 @@ pub(crate) fn evaluate(
             .filter(|(_, d)| **d == Done::NaturalDraft)
             .map(|(&k, _)| short_name(&names.get(k).cloned().unwrap_or_else(|| format!("face {k}"))))
             .collect();
-        let at = if still.is_empty() {
-            String::new()
-        } else {
-            format!(", where {} (left alone: axis in the parting plane) meets a wall drafted on the other side", still.join(", "))
-        };
-        // With Shrink there's nothing to try: the message names the cause and stops there.
-        let try_this = match method {
-            PartingMethod::Enlarge => ". Try Shrink, which keeps the walls' size at the parting line, or check the parting plane",
-            PartingMethod::Shrink => "",
-        };
-        return Err(DocError::Invalid(format!(
-            "the two sides don't meet on the same outline at the parting line: the draft would leave a step{at}{try_this}"
-        )));
+        let beside = if still.is_empty() { String::new() } else { format!(" beside {}", and_list(&still)) };
+        // Shrink keeps every wall's size at the parting line, so it clears a step Enlarge's growth
+        // leaves there; with Shrink itself there's nothing to try: the message names the cause.
+        return Err(DocError::Invalid(match method {
+            PartingMethod::Enlarge => format!("Enlarge leaves a step at the parting line{beside}. Try Shrink."),
+            PartingMethod::Shrink => format!("Leaves a step at the parting line{beside}."),
+        }));
     }
     if let Some(slot) = st.bodies.get_mut(i) {
         *slot = mb.remade(joined);
@@ -1074,6 +1513,47 @@ mod tests {
 
     fn facts(lie: Lie, shape: Shape, normals: [f64; 2], tangent: Vec<Tangent>, plane: Option<usize>) -> FaceFacts {
         FaceFacts { lie, shape, normals: Some(normals), catch: Catch::Free, tangent, plane, full_round: false }
+    }
+
+    /// A list of only kept faces that can't stay as drawn is headed as faces kept undrafted; a
+    /// list that also has faces to draft, or none, is headed as a draft at the angle.
+    #[test]
+    fn only_a_list_of_kept_faces_is_headed_as_kept_undrafted() {
+        let group = |why| crate::RefusedGroup { why, faces: Vec::new(), move_before: Vec::new(), draw_square: Vec::new(), cannot_follow: None };
+        let angle = 3.0_f64.to_radians();
+        let draft = crate::RefusedHead::Draft { degrees: angle.to_degrees() };
+        let kept = [group(crate::RefusedWhy::KeptTangent), group(crate::RefusedWhy::KeptTangent)];
+        assert_eq!(super::refused_head(&kept, angle), crate::RefusedHead::Keep);
+        let mixed = [group(crate::RefusedWhy::KeptTangent), group(crate::RefusedWhy::Undercut)];
+        assert_eq!(super::refused_head(&mixed, angle), draft);
+        assert_eq!(super::refused_head(&[group(crate::RefusedWhy::HoleAcross)], angle), draft);
+        assert_eq!(super::refused_head(&[], angle), draft);
+    }
+
+    /// Only a plane square to the pull (a top or a bottom) is a floor features stand on; a wall,
+    /// a round or a slanted face named by the kernel isn't.
+    #[test]
+    fn only_a_plane_across_the_pull_is_a_floor() {
+        let q = std::f64::consts::FRAC_PI_2;
+        assert!(a_floor(Some(&facts(Lie::Across, Shape::Plane, [0.0, 0.0], Vec::new(), Some(0)))));
+        assert!(!a_floor(Some(&facts(Lie::Along, Shape::Plane, [q, q], Vec::new(), Some(0)))));
+        assert!(!a_floor(Some(&facts(Lie::Along, Shape::Cylinder, [q, q], Vec::new(), None))));
+        assert!(!a_floor(Some(&facts(Lie::Other, Shape::Plane, [0.3, 0.3], Vec::new(), Some(0)))));
+        assert!(!a_floor(None));
+    }
+
+    /// Walls running into each other are listed under the floor's advice at a floor the kernel
+    /// names, the general advice at another face, and the advice that points at no face where it
+    /// names none, so the refusal always has its error, reason and advice.
+    #[test]
+    fn walls_that_run_into_each_other_are_listed_with_or_without_a_face() {
+        let q = std::f64::consts::FRAC_PI_2;
+        let floor = facts(Lie::Across, Shape::Plane, [0.0, 0.0], Vec::new(), Some(0));
+        let wall = facts(Lie::Along, Shape::Plane, [q, q], Vec::new(), Some(0));
+        assert_eq!(grows_into_why(Some(Some(&floor))), crate::RefusedWhy::GrowsIntoOnFloor);
+        assert_eq!(grows_into_why(Some(Some(&wall))), crate::RefusedWhy::GrowsInto);
+        assert_eq!(grows_into_why(Some(None)), crate::RefusedWhy::GrowsInto);
+        assert_eq!(grows_into_why(None), crate::RefusedWhy::GrowsIntoUnlisted);
     }
 
     /// A round across the pull rides two drafted planes only where it meets them along edges:
@@ -1173,7 +1653,7 @@ mod tests {
         use kernel::OffsetCause as Cause;
         let refused = |cause: Option<Cause>| kernel::KernelError::Wrapper {
             call: "SMLib draft: operation".into(),
-            error: kernel::api::CallError { words: "refused".into(), status: None, offset: cause, face: None },
+            error: kernel::api::CallError { words: "refused".into(), operation_failed: false, offset: cause, face: None },
             note: String::new(),
         };
         let says = |cause, method, kept: &str| match refusal(refused(Some(cause)), method, "Part", kept, 3f64.to_radians()) {
@@ -1205,5 +1685,37 @@ mod tests {
         }
         let plain = kernel::KernelError::Failed("draft: refused".into());
         assert!(matches!(refusal(plain.clone(), PartingMethod::Shrink, "Part", "", 3f64.to_radians()), DocError::Kernel(e) if e == plain));
+    }
+
+    /// #35612: a round (a Fillet's face, by its name) with too little draft on a freeform body
+    /// keeps the rounds' reason and advice (move Parting Draft before the Fillet); a freeform
+    /// face that isn't a round keeps its own, and other reasons are left as they are.
+    #[test]
+    fn a_freeform_round_with_too_little_draft_is_a_round_that_can_t_follow() {
+        let names: Vec<String> = ["F4:side:e1", "F5:blend(F4:side:e1|F4:end)", "F1:+x"].iter().map(|n| n.to_string()).collect();
+        let refused = [(0, Why::Freeform), (1, Why::Freeform), (2, Why::Undercut), (7, Why::Freeform)];
+        assert_eq!(rounds_as_rounds(&names, &refused), vec![(0, Why::Freeform), (1, Why::TooLittle), (2, Why::Undercut), (7, Why::Freeform)]);
+    }
+
+    /// #35612: what the kernel proves about a freeform face decides it, whatever its range of
+    /// normals: a point leaning back is an undercut; no point short of the angle keeps it as it
+    /// is (its taper); a point short of it is a freeform face with too little draft; neither
+    /// proved is a face that can't be checked. A face not asked about is sorted as before.
+    #[test]
+    fn what_the_kernel_proves_about_a_freeform_face_decides_it() {
+        use std::f64::consts::FRAC_PI_2;
+        let angle = 2f64.to_radians();
+        // reaching a degree past square to the pull: an undercut by its range alone
+        let wide = facts(Lie::Other, Shape::Other, [FRAC_PI_2 - 0.5, FRAC_PI_2 + 0.02], Vec::new(), None);
+        let side = |proved: Option<Proved>| sort_side_with(std::slice::from_ref(&wide), angle, &BTreeSet::new(), &[proved]);
+        let point = NormalsPast::Somewhere { point: Vec3::new(1.0, 2.0, 3.0) };
+        let by = |leans_back, short| Some(Proved { leans_back, short });
+        assert_eq!(side(by(true, NormalsPast::Unknown)).refused, vec![(0, Why::Undercut)]);
+        assert_eq!(side(by(false, point)).refused, vec![(0, Why::Freeform)]);
+        assert_eq!(side(by(false, NormalsPast::Unknown)).refused, vec![(0, Why::Unproved)]);
+        let kept = side(by(false, NormalsPast::Nowhere));
+        assert!(kept.refused.is_empty(), "{kept:?}");
+        assert_eq!(kept.done, vec![Done::KeptTaper]);
+        assert_eq!(side(None).refused, vec![(0, Why::Undercut)]);
     }
 }

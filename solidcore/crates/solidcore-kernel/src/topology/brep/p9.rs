@@ -15,7 +15,10 @@
 //! identities are caller-owned. Kernel-context entrypoints bind those stores to
 //! the actual kernel context at notification sites; legacy environments retain
 //! their external context, including null. Editing state is part 1's `Brep::editing_enabled`.
-//! Ordinary split failures retain the nearby vertex alongside their status. All six
+//! Ordinary split failures retain the nearby vertex alongside their status. Not upstream:
+//! the split's near-end test is its own function, which the split calls and [`split_lands`]
+//! answers as a query (no edit, no notification), so a caller asking where a cut falls and
+//! the split always agree. All six
 //! owned bodies are present; individual dependency calls defer to their owners.
 //! `FindInfiniteRegion` retries a failed `SmShell::RayFire` as upstream, but propagates
 //! errors that have no upstream status (unported, stale id, pending preparation, any
@@ -1096,6 +1099,7 @@ struct SplitUvInput {
     scaled_zero: f64,
     orientation: OrientType,
     for_tessellation: bool,
+    moved_ends: [f64; 2],
 }
 
 /// `sm_MakeVertexSplitUVTrimCurve` for one original edge use and its new piece.
@@ -1117,6 +1121,7 @@ fn split_uv_trim(k: &Kernel, b: &mut Brep, input: SplitUvInput) -> Result<()> {
         scaled_zero,
         orientation,
         for_tessellation,
+        moved_ends,
     } = input;
     let split = crate::topology::brep::p1::make_vertex_split_uv_trim_curve(
         k,
@@ -1128,6 +1133,7 @@ fn split_uv_trim(k: &Kernel, b: &mut Brep, input: SplitUvInput) -> Result<()> {
         scaled_zero,
         orientation,
         for_tessellation,
+        moved_ends,
     );
     // `error::ignored`, not `native_failure`, on purpose: the edge split must
     // complete even when a trim split fails.
@@ -1276,6 +1282,146 @@ pub fn make_vertex_split_edge_with_kernel_curve_identity(
     )
 }
 
+/// Where [`make_vertex_split_edge`] puts a split of an edge at a parameter, by its own
+/// near-end test ([`split_lands`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitLands {
+    /// Strictly inside the edge: the split makes a new vertex there.
+    Inside,
+    /// Onto the edge's start vertex: the split is refused and returns that vertex.
+    AtStart(VertexId),
+    /// Onto the edge's end vertex (the start wins where both ends are near).
+    AtEnd(VertexId),
+}
+
+/// The split's near-end test at a parameter inside the edge's interval: whether it falls on
+/// the start, on the end, and the end vertices it reached by arc length and not by parameter
+/// (start, end), which the split marks inexact.
+#[derive(Debug, Clone, Copy)]
+struct NearEnds {
+    start: bool,
+    end: bool,
+    by_length: [Option<VertexId>; 2],
+}
+
+/// The near-end test of [`make_vertex_split_edge`] of `edge_id` at `parameter`, a parameter of
+/// `interval` (the edge's, widened by `scaled_zero`), with no edit: the scaled parameter gap,
+/// then the 2-sample and 10-sample arc lengths to each end against that end vertex's tolerance.
+/// It reads `b` and evaluates the edge's curve, which reads no Boolean state of the kernel's
+/// context, so the split (under that state) and [`split_lands`] (outside it) agree.
+fn near_ends(
+    k: &Kernel,
+    b: &Brep,
+    edge_id: EdgeId,
+    parameter: f64,
+    interval: Extent1d,
+    scaled_zero: f64,
+) -> Result<NearEnds> {
+    // A split strictly inside the interval (beyond the curve's trim knot-snap floor)
+    // may lie within `EFF_ZERO_PARAM` (1e-8) of an end while sitting many tolerances
+    // away in 3D on a large edge parameterised on `[0, 1]` (e.g. a 2e-5 split on an
+    // R = 38_000 torus seam is at `t = 8.4e-11`). Check 3D arc length against the end
+    // vertex's tolerance before collapsing onto the end vertex; keep the parameter-zero
+    // snap when the end vertex carries no positive tolerance. Curves whose trim
+    // delegates to a 2D curve (such as `CrvOnSurf`) still use the 2D `100 * scaled_zero`
+    // snap band, so gate them at that band so both split pieces meet at the new vertex.
+    let has_3d_trim_floor = matches!(
+        b.edge(edge_id)?.curve.as_ref().map(Curve::kind),
+        Some(
+            crate::curve::curve::CurveKind::BSpline(_)
+                | crate::curve::curve::CurveKind::Ellipse(_)
+                | crate::curve::curve::CurveKind::Hyperbola(_)
+                | crate::curve::curve::CurveKind::Parabola(_)
+                | crate::curve::curve::CurveKind::Line(_)
+        )
+    );
+    let min_param_gap = if has_3d_trim_floor {
+        crate::geom::tol::scaled_zero2(&interval.min(), &interval.max())
+            .max(crate::math::EFF_ZERO * (1.0 + parameter.abs()))
+    } else {
+        100.0 * crate::math::EFF_ZERO * (1.0 + parameter.abs())
+    };
+    let mut near_start = parameter < interval.min() + min_param_gap;
+    let mut near_end = parameter > interval.max() - min_param_gap;
+    let mut by_length = [None, None];
+    if !near_start && !near_end {
+        let start_ivl = Extent1d::from_min_max(interval.min(), parameter);
+        let end_ivl = Extent1d::from_min_max(parameter, interval.max());
+        let curve = required(b.edge(edge_id)?.curve.as_ref(), "split edge has no curve")?;
+        let dist_to_start = curve.approximate_length(k, &start_ivl, 2, false)?.0;
+        let dist_to_end = curve.approximate_length(k, &end_ivl, 2, false)?.0;
+        let start = required(
+            edge::start_vertex(b, edge_id)?,
+            "split edge has no start vertex",
+        )?;
+        let end = required(
+            edge::other_vertex(b, edge_id, Some(start))?,
+            "split edge has no end vertex",
+        )?;
+        let start_tol = b.vertex(start)?.tolerance;
+        let end_tol = b.vertex(end)?.tolerance;
+        let param_near_start = parameter < interval.min() + scaled_zero;
+        let param_near_end = parameter > interval.max() - scaled_zero;
+        if (start_tol <= crate::math::EFF_ZERO && param_near_start)
+            || (dist_to_start < start_tol
+                && curve.approximate_length(k, &start_ivl, 10, false)?.0 < start_tol)
+        {
+            near_start = true;
+        }
+        if (end_tol <= crate::math::EFF_ZERO && param_near_end)
+            || (dist_to_end < end_tol
+                && curve.approximate_length(k, &end_ivl, 10, false)?.0 < end_tol)
+        {
+            near_end = true;
+        }
+        if near_start && !param_near_start {
+            by_length[0] = Some(start);
+        }
+        if near_end && !param_near_end {
+            by_length[1] = Some(end);
+        }
+    }
+    Ok(NearEnds {
+        start: near_start,
+        end: near_end,
+        by_length,
+    })
+}
+
+/// Where a split of `edge_id` at `parameter` falls, by [`make_vertex_split_edge`]'s own
+/// near-end test, without splitting: a query that edits and notifies nothing, so it does not
+/// mark an end it reaches by arc length inexact, as the split does.
+///
+/// Not upstream: SMLib has the test only inside `MakeVertexSplitEdge`.
+///
+/// # Errors
+/// [`SolidError::invalid_input`] for a parameter outside the edge's interval (by the split's
+/// scaled zero; the split returns no vertex there); an invalid graph; evaluator errors.
+pub fn split_lands(k: &Kernel, b: &Brep, edge_id: EdgeId, parameter: f64) -> Result<SplitLands> {
+    let scaled_zero = EFF_ZERO_PARAM * (1.0 + parameter.abs());
+    let interval = b.edge(edge_id)?.interval;
+    if !interval.contains_value(parameter, scaled_zero) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "split parameter outside the edge's interval",
+        ));
+    }
+    let near = near_ends(k, b, edge_id, parameter, interval, scaled_zero)?;
+    if near.start {
+        return Ok(SplitLands::AtStart(required(
+            edge::start_vertex(b, edge_id)?,
+            "split edge has no start vertex",
+        )?));
+    }
+    if near.end {
+        return Ok(SplitLands::AtEnd(required(
+            edge::end_vertex(b, edge_id)?,
+            "split edge has no end vertex",
+        )?));
+    }
+    Ok(SplitLands::Inside)
+}
+
 pub(crate) fn make_vertex_split_edge_with_curve_identity_state(
     k: &mut Kernel,
     b: &mut Brep,
@@ -1294,76 +1440,18 @@ pub(crate) fn make_vertex_split_edge_with_curve_identity_state(
         if !interval.contains_value(parameter, scaled_zero) {
             return Ok(out);
         }
-        // A split strictly inside the interval (beyond the curve's trim knot-snap floor)
-        // may lie within `EFF_ZERO_PARAM` (1e-8) of an end while sitting many tolerances
-        // away in 3D on a large edge parameterised on `[0, 1]` (e.g. a 2e-5 split on an
-        // R = 38_000 torus seam is at `t = 8.4e-11`). Check 3D arc length against the end
-        // vertex's tolerance before collapsing onto the end vertex; keep the parameter-zero
-        // snap when the end vertex carries no positive tolerance. Curves whose trim
-        // delegates to a 2D curve (such as `CrvOnSurf`) still use the 2D `100 * scaled_zero`
-        // snap band, so gate them at that band so both split pieces meet at the new vertex.
-        let has_3d_trim_floor = matches!(
-            b.edge(edge_id)?.curve.as_ref().map(Curve::kind),
-            Some(
-                crate::curve::curve::CurveKind::BSpline(_)
-                    | crate::curve::curve::CurveKind::Ellipse(_)
-                    | crate::curve::curve::CurveKind::Hyperbola(_)
-                    | crate::curve::curve::CurveKind::Parabola(_)
-                    | crate::curve::curve::CurveKind::Line(_)
-            )
-        );
-        let min_param_gap = if has_3d_trim_floor {
-            crate::geom::tol::scaled_zero2(&interval.min(), &interval.max())
-                .max(crate::math::EFF_ZERO * (1.0 + parameter.abs()))
-        } else {
-            100.0 * crate::math::EFF_ZERO * (1.0 + parameter.abs())
-        };
-        let mut near_start = parameter < interval.min() + min_param_gap;
-        let mut near_end = parameter > interval.max() - min_param_gap;
-        if !near_start && !near_end {
-            let start_ivl = Extent1d::from_min_max(interval.min(), parameter);
-            let end_ivl = Extent1d::from_min_max(parameter, interval.max());
-            let curve = required(b.edge(edge_id)?.curve.as_ref(), "split edge has no curve")?;
-            let dist_to_start = curve.approximate_length(k, &start_ivl, 2, false)?.0;
-            let dist_to_end = curve.approximate_length(k, &end_ivl, 2, false)?.0;
-            let start = required(
-                edge::start_vertex(b, edge_id)?,
-                "split edge has no start vertex",
-            )?;
-            let end = required(
-                edge::other_vertex(b, edge_id, Some(start))?,
-                "split edge has no end vertex",
-            )?;
-            let start_tol = b.vertex(start)?.tolerance;
-            let end_tol = b.vertex(end)?.tolerance;
-            let param_near_start = parameter < interval.min() + scaled_zero;
-            let param_near_end = parameter > interval.max() - scaled_zero;
-            if (start_tol <= crate::math::EFF_ZERO && param_near_start)
-                || (dist_to_start < start_tol
-                    && curve.approximate_length(k, &start_ivl, 10, false)?.0 < start_tol)
-            {
-                near_start = true;
-            }
-            if (end_tol <= crate::math::EFF_ZERO && param_near_end)
-                || (dist_to_end < end_tol
-                    && curve.approximate_length(k, &end_ivl, 10, false)?.0 < end_tol)
-            {
-                near_end = true;
-            }
-            if near_start && !param_near_start {
-                vertex::set_exact(b, start, false)?;
-            }
-            if near_end && !param_near_end {
-                vertex::set_exact(b, end, false)?;
-            }
+        let near = near_ends(k, b, edge_id, parameter, interval, scaled_zero)?;
+        // an end reached by arc length and not by parameter is no longer exact (start first)
+        for v in near.by_length.into_iter().flatten() {
+            vertex::set_exact(b, v, false)?;
         }
-        if near_start {
+        if near.start {
             return Ok(SplitEdgeOutput {
                 vertex: edge::start_vertex(b, edge_id)?,
                 ..out
             });
         }
-        if near_end {
+        if near.end {
             return Ok(SplitEdgeOutput {
                 vertex: edge::end_vertex(b, edge_id)?,
                 ..out
@@ -1649,6 +1737,8 @@ pub(crate) fn make_vertex_split_edge_with_curve_identity_state(
             .attributes
             .find_attribute(b.key(), crate::geom::attribute::ids::TESSELLATING)
             .is_some();
+        // (the trims above end at a knot within a pole of the edge's own ends)
+        let moved_ends = [ivl1.min() - interval.min(), ivl2.max() - interval.max()];
         for (old_pair, new_pair) in original_uses.chunks_exact(2).zip(new_uses.chunks_exact(2)) {
             let old1 = *required(old_pair.first(), "missing original pair")?;
             let orientation = b.edgeuse(old1)?.orientation;
@@ -1664,6 +1754,7 @@ pub(crate) fn make_vertex_split_edge_with_curve_identity_state(
                         scaled_zero: 100.0 * crate::math::EFF_ZERO * (1.0 + split_parameter.abs()),
                         orientation,
                         for_tessellation,
+                        moved_ends,
                     },
                 )?;
             }
@@ -5278,6 +5369,86 @@ mod tests {
                     touches_split,
                     "UV trim curve on {e:?} missed split point {split_pt:?}: ends {p_lo:?}, {p_hi:?}"
                 );
+            }
+        }
+    }
+
+    /// [`split_lands`] answers where [`make_vertex_split_edge`] puts a cut, by the split's own
+    /// near-end test: a box's line from (0, 0, 0) to (10, 0, 0) whose end vertices carry a
+    /// tolerance of 1e-3 (far above the edge's and the body's), cut inside and at multiples of
+    /// that tolerance from each end. The line's 2- and 10-sample lengths are its length, so a
+    /// cut less than the tolerance along it from an end falls on that end (by arc length: the
+    /// parameter gap is at least 2.5e-5, far outside the parameter band), and one at 1.01
+    /// tolerances or more splits; the query, on the body as it is, and the split, each on a
+    /// fresh body, always agree.
+    #[test]
+    fn split_lands_answers_where_the_split_puts_a_cut() {
+        let tol = 1e-3;
+        let fresh = |k: &mut Kernel| -> (Brep, EdgeId, VertexId, VertexId) {
+            let mut b =
+                crate::primitive::api_primitives::create_box(k, Point3::ZERO, 10.0, 10.0, 10.0)
+                    .unwrap();
+            b.set_editing_enabled(true);
+            let e = b
+                .edges()
+                .ids()
+                .find(|&e| {
+                    let sv = edge::start_vertex(&b, e).unwrap().unwrap();
+                    let ev = edge::other_vertex(&b, e, Some(sv)).unwrap().unwrap();
+                    let sp = b.vertex(sv).unwrap().point;
+                    let ep = b.vertex(ev).unwrap().point;
+                    sp.distance(Point3::new(0.0, 0.0, 0.0)) < 1e-9
+                        && ep.distance(Point3::new(10.0, 0.0, 0.0)) < 1e-9
+                })
+                .unwrap();
+            let s = edge::start_vertex(&b, e).unwrap().unwrap();
+            let z = edge::other_vertex(&b, e, Some(s)).unwrap().unwrap();
+            for v in [s, z] {
+                b.vertex_mut(v).unwrap().tolerance = tol;
+            }
+            (b, e, s, z)
+        };
+        let curve_ref = |e: EdgeId, kind: i64| crate::geom::object::ObjectRef {
+            type_code: kind,
+            key: crate::geom::attribute::ObjectKey(u64::from(e.index())),
+        };
+        let mut k = Kernel::default();
+        let (b, e, s, z) = fresh(&mut k);
+        let ivl = b.edge(e).unwrap().interval;
+        // the line is straight: its parameter per unit of length
+        let per = (ivl.max() - ivl.min()) / 10.0;
+        let mut cuts = vec![(ivl.min() + 5.0 * per, SplitLands::Inside)];
+        for (f, near) in [
+            (0.25, true),
+            (0.5, true),
+            (0.99, true),
+            (1.01, false),
+            (2.0, false),
+        ] {
+            let d = f * tol * per;
+            let (start, end) = if near {
+                (SplitLands::AtStart(s), SplitLands::AtEnd(z))
+            } else {
+                (SplitLands::Inside, SplitLands::Inside)
+            };
+            cuts.extend([(ivl.min() + d, start), (ivl.max() - d, end)]);
+        }
+        for (t, want) in cuts {
+            assert_eq!(split_lands(&k, &b, e, t).unwrap(), want, "{t}");
+            let (mut c, ce, cs, cz) = fresh(&mut k);
+            let mut records = crate::topology::topology::NotifyRecords::new();
+            let mut attributes = crate::geom::attribute::AttributeStore::default();
+            let mut env = edge::NotifyEnv {
+                records: &mut records,
+                attributes: &mut attributes,
+                context: None,
+                key_of: &crate::topology::loopuse::notify_ref,
+            };
+            let out = make_vertex_split_edge(&mut k, &mut c, ce, t, &mut env, &curve_ref).unwrap();
+            match want {
+                SplitLands::Inside => assert!(out.split, "{t}"),
+                SplitLands::AtStart(_) => assert_eq!((out.split, out.vertex), (false, Some(cs))),
+                SplitLands::AtEnd(_) => assert_eq!((out.split, out.vertex), (false, Some(cz))),
             }
         }
     }

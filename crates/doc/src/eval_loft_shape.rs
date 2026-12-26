@@ -208,25 +208,71 @@ fn resolved_connector(c: usize, connector: &LoftConnector, sections: &[ShapeSect
             sections.len()
         )));
     }
-    connector.points.iter().zip(sections).enumerate().map(|(s, (point, sec))| resolved(c, s, point, sec)).collect()
+    connector.points.iter().zip(sections).enumerate().map(|(s, (point, sec))| resolved(c, s, point, sec, connector.nearest)).collect()
 }
 
 /// Connector `c`'s point `point` on section `s`, `sec`, as the kernel takes it: the segment the
 /// curve's point lies on, and the fraction of that segment's own parameter there (solidcore's
-/// [`kernel::loft_section_point`]).
-pub(super) fn resolved(c: usize, s: usize, point: &LoftConnectorPoint, sec: &ShapeSection) -> Result<kernel::LoftPoint> {
+/// [`kernel::loft_section_point`]). Where a section crosses itself at the point, the segment is one
+/// of the named curve's (#36244), unless `nearest` asks for the first of them, as before.
+pub(super) fn resolved(c: usize, s: usize, point: &LoftConnectorPoint, sec: &ShapeSection, nearest: bool) -> Result<kernel::LoftPoint> {
     let id = &point.curve;
     if !(point.at.is_finite() && (0.0..=1.0).contains(&point.at)) {
         return Err(DocError::Invalid(format!("loft connector {}'s point on section {} must be at a fraction from 0 to 1", c + 1, s + 1)));
     }
     let lost = || DocError::LoftConnectorLost { connector: c, section: s, what: format!("curve `{id}`") };
     let ci = sec.ss.sketch.curve_index(id).ok_or_else(lost)?;
-    let p = on_curve(&curve_pieces(sec.ss, ci), point.at).ok_or_else(lost)?;
+    let pieces = curve_pieces(sec.ss, ci);
+    let p = on_curve(&pieces, point.at).ok_or_else(lost)?;
     let (found, distance) = kernel::loft_section_point(&sec.ss.plane, sec.segs, sec.ss.plane.to_world(p))?.ok_or_else(lost)?;
     if !(distance <= on_section_tolerance(sec.segs)) {
         return Err(lost());
     }
-    Ok(found)
+    if nearest {
+        return Ok(found);
+    }
+    Ok(own_place(sec, &pieces, p, point.at)?.unwrap_or(found))
+}
+
+/// The place of `p`, a point of the sketch curve drawn as `pieces`, on a segment of `sec` that is
+/// part of that curve (its start, its middle and its end lie on it), where more than one segment
+/// passes through `p`: a section can cross itself there, or `p` is where two curves meet. A curve
+/// that crosses itself passes `p` twice: of its segments, the one whose stretch of the curve is
+/// nearest the fraction `at`. `None` where one segment alone does, or none of them is the curve's.
+fn own_place(sec: &ShapeSection, pieces: &[Seg2], p: Vec2, at: f64) -> Result<Option<kernel::LoftPoint>> {
+    let tolerance = on_section_tolerance(sec.segs);
+    let q = sec.ss.plane.to_world(p);
+    let mut through = Vec::new();
+    for (i, seg) in sec.segs.iter().enumerate() {
+        if let Some((place, distance)) = kernel::loft_section_point(&sec.ss.plane, std::slice::from_ref(seg), q)?
+            && distance <= tolerance
+        {
+            through.push((kernel::LoftPoint { piece: i, fraction: place.fraction }, seg));
+        }
+    }
+    if through.len() < 2 {
+        return Ok(None);
+    }
+    // The fraction of the curve at `t` of a segment that is part of it.
+    let along = |seg: &Seg2, t: f64| {
+        let q = on_curve(std::slice::from_ref(seg), t)?;
+        curve_fraction(pieces, q, None).filter(|(_, distance)| *distance <= tolerance).map(|(fraction, _)| fraction)
+    };
+    // How far `at` is from the segment's stretch of the curve. Its ends may be where the curve
+    // crosses itself, at either fraction, so the stretch is read inside it: as long either side of
+    // its middle as its quarter points are apart.
+    let off = |seg: &Seg2| {
+        let (middle, a, b) = (along(seg, 0.5)?, along(seg, 0.25)?, along(seg, 0.75)?);
+        (along(seg, 0.0).is_some() && along(seg, 1.0).is_some()).then(|| ((at - middle).abs() - (b - a).abs()).max(0.0))
+    };
+    let mut best: Option<(kernel::LoftPoint, f64)> = None;
+    for (place, seg) in through {
+        // (a rounding's difference is none: the first of two segments that meet there)
+        if let Some(off) = off(seg).filter(|off| best.as_ref().is_none_or(|(_, b)| *off < b - 1e-6)) {
+            best = Some((place, off));
+        }
+    }
+    Ok(best.map(|(place, _)| place))
 }
 
 /// A point of a loft section, for the app: where it is (in the frame the loft is built in), the
@@ -570,7 +616,7 @@ fn proposed(
     let k = at.section;
     let sec = sections.get(k).ok_or_else(|| format!("the loft has no section {}", k + 1))?;
     let point = LoftConnectorPoint { curve: at.curve.clone(), at: at.fraction };
-    let q = resolved(0, k, &point, sec).map_err(|_| format!("curve `{}` at {} is not on section {}", at.curve, at.fraction, k + 1))?;
+    let q = resolved(0, k, &point, sec, false).map_err(|_| format!("curve `{}` at {} is not on section {}", at.curve, at.fraction, k + 1))?;
     kernel::loft_paired_points(secs, joins, rails, shape, k, q)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("the loft's pairing cannot be read at that point of section {}", k + 1))
@@ -679,6 +725,9 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
             }
             if centerline.is_some() {
                 return Err(DocError::Invalid("not supported yet: connectors and end arrows on a loft along a centerline".into()));
+            }
+            if sections.iter().any(|s| !s.loop_3d.is_empty()) {
+                return Err(DocError::Invalid("not supported yet: connectors and end arrows on a loft through a 3D sketch loop".into()));
             }
             let mut found = Vec::with_capacity(sections.len());
             let mut holes = false;

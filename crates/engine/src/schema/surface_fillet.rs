@@ -146,7 +146,9 @@ impl<'de> Deserialize<'de> for FilletTrimParam {
 /// and the seam is bevelled `distance` back along each surface, or `distance` along the
 /// reference surface and `distance2` along the other, or `distance` along the reference surface
 /// at `angle` to it. The reference surface is not `a` by default: it is whichever of the two
-/// faces has its normal, at the middle of the seam on the sewn body, pointing most upward (+Z);
+/// faces has its normal, at the middle of the seam on the sewn body, pointing most upward (along
+/// the design's +Z when the chamfer is made: a part tilted afterwards keeps it as it is, and so
+/// does an edit that leaves both surfaces picked where they were);
 /// `flip` takes the one pointing most downward (-Z) instead. A surface may have several faces, as
 /// for `surface.fillet`: the seam is bevelled across them, the bevels meeting in a mitre at a
 /// sharp edge of one surface. With a solid (`a` or `b`, not both) the solid is left as it was, as for `surface.fillet`: only the
@@ -170,7 +172,7 @@ pub struct SurfaceChamferParams {
     pub b: FilletFace,
     /// A length (> 0). Alone: how far back along each of the two surfaces the bevel reaches.
     /// With `distance2` or `angle`: how far back along the reference surface (the one facing most
-    /// upward, +Z; most downward with `flip`).
+    /// upward, along the design's +Z when the chamfer is made; most downward with `flip`).
     pub distance: LengthExpr,
     /// A length (> 0): how far back along the other surface (not the reference surface) the
     /// bevel reaches. Not with `angle`.
@@ -182,11 +184,15 @@ pub struct SurfaceChamferParams {
     #[serde(default)]
     pub angle: Option<AngleExpr>,
     /// Default false: the reference surface (for `distance` with `distance2` or `angle`) is the
-    /// face whose normal at the middle of the seam points most upward (+Z); where there are
+    /// face whose normal at the middle of the seam points most upward, along the design's +Z when
+    /// the chamfer is made (a part tilted afterwards keeps it); where there are
     /// several seams, chosen at each seam on its own, so it may be `a` at one and `b` at
     /// another; a seam across several faces whose edges would not all choose the same surface is
     /// refused. Which way a surface's normal points is the way it was made or sewn. True: the face
-    /// pointing most downward (-Z). Where both lean alike, either way takes the same face. No
+    /// pointing most downward (-Z). Where both lean alike in a tilted part, `a` is the reference, so
+    /// there the order of the two decides (with a solid the surface is, in either order; on a seam
+    /// across several faces, the one its other edges have); in a part that is not tilted, the seam's
+    /// first face is. True always swaps the two. No
     /// effect on an equal bevel (`distance` alone). It does not change what `a`, `b` or `trim`
     /// first mean.
     #[serde(default)]

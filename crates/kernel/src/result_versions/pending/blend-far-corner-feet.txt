@@ -1,1 +1,0 @@
-blend: two cubes overlapping by a hair along an edge far from the origin keep their shared corners apart, where the join was refused (#32209)

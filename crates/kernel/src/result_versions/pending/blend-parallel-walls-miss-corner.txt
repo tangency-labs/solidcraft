@@ -1,1 +1,0 @@
-blend: a gap a fillet fills by moving faces, as in Offset Face: past a vertex where two parallel walls stop just short of each other it builds when their stored axes differ by a rounding, where it was refused (#29697)

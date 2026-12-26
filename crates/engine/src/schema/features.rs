@@ -68,6 +68,10 @@ pub struct BoxParams {
     /// `participants` lists bodies.
     #[serde(default)]
     pub targets: Option<StringList>,
+    /// Upstream features whose live created or modified bodies are dynamically targeted by this
+    /// join, cut, or intersect alongside `targets`.
+    #[serde(default)]
+    pub target_features: Option<super::types::FeatureRefList>,
     /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
     /// the model rebuilds, hidden or not, without a default of its own: the window's All.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -506,6 +510,10 @@ pub struct CylinderParams {
     /// Ignored when `participants` lists bodies.
     #[serde(default)]
     pub targets: Option<StringList>,
+    /// Upstream features whose live created or modified bodies are dynamically targeted by this
+    /// join, cut, or intersect alongside `targets`.
+    #[serde(default)]
+    pub target_features: Option<super::types::FeatureRefList>,
     /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
     /// the model rebuilds, hidden or not, without a default of its own: the window's All.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -548,6 +556,10 @@ pub struct SphereParams {
     /// Ignored when `participants` lists bodies.
     #[serde(default)]
     pub targets: Option<StringList>,
+    /// Upstream features whose live created or modified bodies are dynamically targeted by this
+    /// join, cut, or intersect alongside `targets`.
+    #[serde(default)]
+    pub target_features: Option<super::types::FeatureRefList>,
     /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
     /// the model rebuilds, hidden or not, without a default of its own: the window's All.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -606,6 +618,10 @@ pub struct WedgeParams {
     /// Ignored when `participants` lists bodies.
     #[serde(default)]
     pub targets: Option<StringList>,
+    /// Upstream features whose live created or modified bodies are dynamically targeted by this
+    /// join, cut, or intersect alongside `targets`.
+    #[serde(default)]
+    pub target_features: Option<super::types::FeatureRefList>,
     /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
     /// the model rebuilds, hidden or not, without a default of its own: the window's All.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -646,6 +662,10 @@ pub struct TorusParams {
     /// Ignored when `participants` lists bodies.
     #[serde(default)]
     pub targets: Option<StringList>,
+    /// Upstream features whose live created or modified bodies are dynamically targeted by this
+    /// join, cut, or intersect alongside `targets`.
+    #[serde(default)]
+    pub target_features: Option<super::types::FeatureRefList>,
     /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
     /// the model rebuilds, hidden or not, without a default of its own: the window's All.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -716,6 +736,10 @@ pub struct ConeParams {
     /// Ignored when `participants` lists bodies.
     #[serde(default)]
     pub targets: Option<StringList>,
+    /// Upstream features whose live created or modified bodies are dynamically targeted by this
+    /// join, cut, or intersect alongside `targets`.
+    #[serde(default)]
+    pub target_features: Option<super::types::FeatureRefList>,
     /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
     /// the model rebuilds, hidden or not, without a default of its own: the window's All.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -1855,6 +1879,12 @@ pub struct MoveParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "GeoRefParam")]
     pub about: Option<GeoRefParam>,
+    /// With `origin` and `angle`: `origin` belongs to the bodies, so the turn keeps its place
+    /// relative to the centre of their bounding box when an earlier step moves them. Default
+    /// false: `origin` stays where it is.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub follow_bodies: Option<bool>,
     /// Angle expression; default zero.
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "AngleExpr")]
@@ -2339,6 +2369,9 @@ pub struct PatternPathParams {
     pub count: Option<NumberExpr>,
     // The handler takes `spacing` when it can read it, else `distance`, and refuses the call
     // when it can read neither; the contract refuses either given in the wrong form.
+    /// Fit the count to the path instead of specifying spacing or distance.
+    #[serde(default)]
+    pub even_spacing: bool,
     /// The step along the path between neighbours. Used before `distance`.
     #[serde(default)]
     pub spacing: Option<LengthExpr>,
@@ -2475,8 +2508,8 @@ fn neutral_plane<'de, D: Deserializer<'de>>(d: D) -> Result<Option<PlaneParam>, 
     }
 }
 
-/// Tilt faces by an angle about where they meet a neutral plane, so the part comes out of its
-/// mould along the pull direction. One undo step.
+/// Draft faces so the part comes out of its mould along the pull direction. By default,
+/// faces tilt about their intersection with the neutral plane. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = faces_and_neutral_required)]
 pub struct DraftParams {
@@ -2484,15 +2517,23 @@ pub struct DraftParams {
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "FaceRefs")]
     pub faces: Option<FaceRefs>,
-    /// The draft angle.
+    /// The draft angle. Added to the wall's own slope. Tangent draft measures it from the pull
+    /// direction instead, from 0° (the silhouette) up to but excluding 90°.
     pub angle: AngleExpr,
-    /// The neutral plane: the faces keep their size where they cross it.
+    /// The plane where tilted faces keep their size, or where a tangent draft ends.
     #[serde(default, deserialize_with = "neutral_plane")]
     #[schemars(with = "PlaneParam")]
     pub neutral: Option<PlaneParam>,
-    /// The pull direction, [x, y, z]. Default: the neutral plane's normal.
+    /// The pull direction, [x, y, z]. Defaults to the neutral plane's normal.
+    /// Tangent draft allows either direction perpendicular to that plane.
     #[serde(default)]
     pub pull: Option<Direction3>,
+    /// Fill undercuts to the neutral plane with walls tangent to a sphere, an axial ring
+    /// torus or a transverse cylindrical face on a convex extrusion. Changing the angle moves the
+    /// reflect lines where these walls start. Defaults to false.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub tangent: Option<bool>,
     /// The body the faces are on, by name. Default: the body at each face.
     #[serde(default)]
     pub body: Option<String>,
@@ -2989,7 +3030,8 @@ pub struct FeatureResult {
     /// split a body into pieces (each with its volume; the first keeps the body's name, #29302).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-    /// How long the feature took to evaluate, in milliseconds.
+    /// How long the feature took to evaluate, in milliseconds; `null` when that is not known (its
+    /// result was taken from a design file that keeps no times, and not evaluated since).
     pub ms: Option<f64>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2999,6 +3041,10 @@ pub struct FeatureResult {
     /// (at least 0.001 mm) is also named in `warning`. Left out by every other feature.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub picks: Vec<PickedEdge>,
+    /// Why the feature fails to build, when it was kept in its failed state
+    /// (`Session::set_keep_failed_features`, #34504). Left out otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Where one edge pick of a fillet or chamfer landed.

@@ -66,7 +66,7 @@ solidcraft-bookmarks = { workspace = true }
 # forward to the engine), so a `--no-default-features` build of the app leaves them out too.
 solidcraft-cli = { path = "../solidcraft-cli", default-features = false }
 solidcraft-viewport-gpu = { workspace = true }
-# Our own window runner, when asked for (`own_runner`).
+# Our own window runner (`own_runner`).
 solidcraft-window-gpu = { workspace = true }
 solidcraft-viewport = { workspace = true }
 # plugins: the app loads plugins (the workspace dependency leaves them off, #34335).
@@ -106,7 +106,7 @@ interprocess = { workspace = true }
 
 [target.'cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))'.dependencies]
 quick-xml = { workspace = true }
-# The window events eframe asks the app about before painting (`App::repaint_on_window_event`);
+# The window events the runner asks the app about before painting (`App::window_event_repaints`);
 # already in the tree through eframe.
 winit = { workspace = true, default-features = false }
 
@@ -194,9 +194,10 @@ zbus = { workspace = true, default-features = false, features = ["async-io", "bl
 smed-client = { workspace = true }
 
 [dev-dependencies]
-# Every command family installed when a test binary loads (engine-app's `test-support`), so no
-# test has to call solidcraft_engine_app::install() itself.
-solidcraft-engine-app = { workspace = true, features = ["test-support"] }
+# Not engine-app's `test-support` (as other crates have here): with it, a build of the app after its tests
+# compiles engine-app, the CLI and the interface a second time. A test that looks a command up calls
+# solidcraft_engine_app::install() first.
+
 # Protocol-to-UI regression coverage belongs in the app, above both layer-five crates.
 solidcraft-mcp = { workspace = true }
 solidcraft-ui-kit = { workspace = true, features = ["test-support"] }

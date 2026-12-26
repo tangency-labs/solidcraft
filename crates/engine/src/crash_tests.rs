@@ -175,6 +175,33 @@ fn child() {
             assert_eq!(replay.doc.sketch(id).ok(), s.doc.sketch(id).ok(), "the replay drags the sketch to the same place");
             println!("SKETCH_DRAG_JOURNAL_OK");
         }
+        // A drag's frames run on a copy of the design and folded into one step: each frame says
+        // where to go from where the one before left the part, so the journal keeps them all.
+        "reach_frames" => {
+            s.execute("component.create", &json!({"name": "Slide"})).unwrap();
+            s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0]})).unwrap();
+            s.execute("component.activate", &json!({"component": 0})).unwrap();
+            let slide = s.doc.occurrence_of(s.doc.find_component("Slide").unwrap()).unwrap().id;
+            s.execute("occurrence.ground", &json!({"occurrence": slide, "grounded": false})).unwrap();
+            let at = json!({"occurrence": 0, "point": [0, 0, 0], "z": [1, 0, 0]});
+            s.execute("joint.as_built", &json!({"type": "slider", "a": 0, "b": "Slide", "at": at, "name": "Rail"})).unwrap();
+            let mut frames = s.scratch().compute_commands(&[], None).unwrap();
+            for (from, to) in [(25.0, 35.0), (35.0, 36.0)] {
+                let params = json!({"occurrence": slide, "at": [from, 5, 5], "point": [to, 5, 5], "quiet": true, "continuous": true});
+                frames.execute_step("joint.reach", &params).unwrap();
+            }
+            s.accept_commands(frames).unwrap();
+            let journal = read_live_journal(STATE.get().unwrap());
+            assert_eq!(journal.base, json!("new"), "the frames continue the replay");
+            let mut replay = Session::default();
+            for command in &journal.replay {
+                replay.execute(command["command"].as_str().unwrap(), &command["params"]).unwrap();
+            }
+            let x = |s: &Session| solidcraft_doc::joints::occurrence_world(&s.doc, slide)[3][0];
+            assert!((x(&s) - 11.0).abs() < 1e-6, "the drag moved the part 11: {}", x(&s));
+            assert!((x(&replay) - x(&s)).abs() < 1e-6, "the replay moves the part {}, the drag {}", x(&replay), x(&s));
+            println!("REACH_FRAMES_JOURNAL_OK");
+        }
         "form_replay" => {
             s.execute("form.prototype.create", &json!({"primitive":"face","segments":[2,2,1],"levels":0})).unwrap();
             let commands = [
@@ -356,6 +383,14 @@ fn child() {
             end_session();
             println!("CLEAN_READ_ONLY_OK");
         }
+        // A caught failure the caller expects, then another panic inside such a call.
+        "expected" => {
+            let known = |m: &str| m == "no panel 7";
+            assert!(std::panic::catch_unwind(|| expected::<()>(known, || panic!("no panel 7"))).is_err());
+            assert!(list(&dir).is_empty(), "the expected panic is not a crash");
+            assert!(std::panic::catch_unwind(|| expected::<()>(known, || panic!("another failure 9"))).is_err());
+            println!("EXPECTED_OK");
+        }
         // A second install in the same process: the journal it opens is an orphan.
         "install_twice" => {
             install(dir.clone(), build());
@@ -404,6 +439,14 @@ fn live_sketch_drag_frames_keep_the_replay() {
     let directory = fresh_dir("sketch-drag");
     let (output, ok) = run_child(&directory, "sketch_drag");
     assert!(ok && output.contains("SKETCH_DRAG_JOURNAL_OK"), "{output}");
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn drag_frames_folded_into_one_step_replay_each_from_where_the_last_left_the_part() {
+    let directory = fresh_dir("reach-frames");
+    let (output, ok) = run_child(&directory, "reach_frames");
+    assert!(ok && output.contains("REACH_FRAMES_JOURNAL_OK"), "{output}");
     let _ = fs::remove_dir_all(directory);
 }
 
@@ -572,6 +615,17 @@ fn a_panic_outside_commands_is_reported() {
     // What the journal knew: a new design and the box.
     assert_eq!(v["base"], "new");
     assert_eq!(v["recent_commands"][0]["command"], "solid.box");
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// #37497: a panic the caller catches and reports itself is not offered as a crash.
+#[test]
+fn an_expected_panic_writes_no_report() {
+    let d = fresh_dir("expected");
+    let (out, ok) = run_child(&d, "expected");
+    assert!(ok && out.contains("EXPECTED_OK"), "{out}");
+    let (_, v) = only_report(&d);
+    assert_eq!(v["message"], "another failure 9");
     let _ = fs::remove_dir_all(&d);
 }
 
@@ -997,6 +1051,32 @@ fn graphics_failures_are_told_apart_from_other_crashes() {
     assert!(!graphics_failure(&json!({"kind": "unclean_exit", "native": {"module": "C:\\Program Files\\SolidCraft\\solidcraft.exe"}})));
     assert!(!graphics_failure(&json!({"kind": "unclean_exit"})));
     assert!(!graphics_failure(&json!({"kind": "command_panic", "startup_phase": {"step": "device creation"}})));
+}
+
+/// A run that died in the "window" step (eframe making the window, its surface and the device)
+/// died in the graphics coming up, as the finer steps inside it do; "app setup", after, did not.
+#[test]
+fn a_death_while_making_the_window_is_a_graphics_failure() {
+    assert!(GRAPHICS_STEPS.contains(&"window"));
+    assert!(graphics_failure(&json!({"kind": "unclean_exit", "startup_phase": {"step": "window"}})));
+    assert!(!graphics_failure(&json!({"kind": "unclean_exit", "startup_phase": {"step": "app setup"}})));
+}
+
+/// The same for the journal a restart reads ([`dead_session`]): a death in "window" is graphics.
+#[test]
+fn a_dead_session_in_the_window_step_is_a_graphics_death() {
+    let d = fresh_dir("dead-session-window");
+    fs::create_dir_all(d.join("sessions")).unwrap();
+    let header = r#"{"start":"2026-11-28T16:01:58Z","version":"9.9.9"}"#;
+    for (pid, step) in [(5151, "window"), (5252, "app setup")] {
+        let lines = format!("{header}\n{{\"base\":\"new\"}}\n{{\"phase\":\"{step}\",\"ms\":400}}\n");
+        fs::write(d.join("sessions").join(format!("20261128-160158-{pid}-0.jsonl")), lines).unwrap();
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let run = crate::recovery::Run { pid: 5151, from: now - 86_400, to: now };
+    assert!(dead_session(&d, &run).unwrap().graphics);
+    assert!(!dead_session(&d, &crate::recovery::Run { pid: 5252, ..run }).unwrap().graphics);
+    let _ = fs::remove_dir_all(&d);
 }
 
 /// The renderer line reads back as the API, adapter, device type and driver, in the form the

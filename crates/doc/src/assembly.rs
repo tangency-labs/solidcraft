@@ -266,13 +266,19 @@ fn inverse3(a: &[[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
 }
 
 const TURN_MESSAGE: &str =
-    "a box's `turn` must be a rotation: a 4 x 4 matrix of numbers with orthonormal axes, determinant +1, no scale, mirror, shear or translation";
+    "a feature's `turn` must be a rotation: a 4 x 4 matrix of numbers with orthonormal axes, determinant +1, no scale, mirror, shear or translation";
 
-/// Takes a box's `turn` where a feature enters the document: a rotation within the tolerance is
-/// replaced by the nearest exact one; anything else (a scale, a mirror, a shear, NaN, a
-/// translation) is refused in words that name `turn`.
+/// Takes the `turn` of a box, a wedge or a scale where a feature enters the document: a rotation
+/// within the tolerance is replaced by the nearest exact one; anything else (a scale, a mirror, a
+/// shear, NaN, a translation) is refused in words that name `turn`.
 pub fn normalise_box_turn(kind: &mut FeatureKind) -> Result<()> {
-    let (FeatureKind::Box { turn: Some(t), .. } | FeatureKind::Wedge { turn: Some(t), .. }) = kind else { return Ok(()) };
+    // A uniform scale has no directions to keep.
+    if let FeatureKind::Scale { factors: None, turn, .. } = kind {
+        *turn = None;
+    }
+    let (FeatureKind::Box { turn: Some(t), .. } | FeatureKind::Wedge { turn: Some(t), .. } | FeatureKind::Scale { turn: Some(t), .. }) = kind else {
+        return Ok(());
+    };
     if !is_turn(t) {
         return Err(DocError::Invalid(TURN_MESSAGE.into()));
     }
@@ -283,6 +289,33 @@ pub fn normalise_box_turn(kind: &mut FeatureKind) -> Result<()> {
 /// Refuses a box whose `turn` is not a rotation, without changing it (see [`normalise_box_turn`]).
 pub fn check_box_turn(kind: &FeatureKind) -> Result<()> {
     normalise_box_turn(&mut kind.clone())
+}
+
+/// The `turn` of a scale by `factors`, turned by `turn`, after its bodies move by `m`: its three
+/// directions turned with them. Unchanged when the bodies don't turn. Otherwise `None` when they
+/// are the component's own axes, and for the same factor on every axis, which has no directions.
+/// A direction scales the same both ways along it, so a half turn about an axis needs no `turn`,
+/// and a reflection is stored as the rotation with one direction reversed.
+fn moved_scale_turn(factors: Option<&[crate::Expr; 3]>, turn: Option<Mat>, m: &Mat) -> Option<Mat> {
+    let [x, y, z] = factors?;
+    // Nothing turns, so what is saved stays.
+    if m[..3] == IDENTITY[..3] {
+        return turn;
+    }
+    if x.trim() == y.trim() && y.trim() == z.trim() {
+        return None;
+    }
+    let mut rotation = *m;
+    rotation[3] = IDENTITY[3];
+    let product = mat_mul(&rotation, &turn.unwrap_or(IDENTITY));
+    let mut turned = nearest_rotation(&product).unwrap_or(product);
+    if linear_determinant(&turned) < 0.0 {
+        for v in turned[0].iter_mut() {
+            *v = -*v;
+        }
+    }
+    let along_the_axes = turned.iter().enumerate().take(3).all(|(i, row)| row.iter().enumerate().all(|(j, v)| i == j || v.abs() < 1e-12));
+    (!along_the_axes).then_some(turned)
 }
 
 /// Capture a sketch's foreign construction plane in its author's frame. A new choice replaces
@@ -758,7 +791,34 @@ pub fn map_dir_expr(m: &Mat, d: &mut crate::DirExpr) {
     map_exprs(&rotation, d, "");
 }
 
+/// The "up" of a Surface Chamfer (`None`: +Z) turned by `m`, as it is saved: `None` where none was
+/// and it comes out as +Z to rounding, so a part that is only moved or turned about Z saves nothing.
+/// One that was saved stays, also as +Z: only along a saved one are faces that lean alike but for
+/// rounding taken as alike, so without it rounding would choose the chamfer's sides again.
+pub(crate) fn turned_up(up: Option<[f64; 3]>, m: &Mat) -> Option<[f64; 3]> {
+    let [x, y, z] = up.unwrap_or([0.0, 0.0, 1.0]);
+    let v = apply_vector(m, Vec3::new(x, y, z));
+    let level = v.x.abs().max(v.y.abs()) < 1e-9 && v.z > 0.0;
+    (up.is_some() || !level).then_some([v.x, v.y, v.z])
+}
+
+/// Whether `v`, read from a design, is a direction: finite, with a length.
+pub fn is_direction(v: [f64; 3]) -> bool {
+    v.iter().all(|x| x.is_finite()) && v.iter().any(|x| *x != 0.0)
+}
+
 impl FeatureKind {
+    /// Turns the "up" of a Surface Chamfer by two sizes, +Z where none is saved, by `m`, as the
+    /// surface whose frame it is in ([`crate::ModelState::seam_frame_body`]) goes into another: its
+    /// distances stay on their surfaces. Any other feature is left as it is.
+    pub fn turn_chamfer_up(&mut self, m: &Mat) {
+        if let FeatureKind::SurfaceChamfer { distance2, angle, up, .. } = self
+            && (distance2.is_some() || angle.is_some())
+        {
+            *up = turned_up(*up, m);
+        }
+    }
+
     /// The feature moved into another component by `m`, as [`Self::transform_geometry`] moves it,
     /// except where its points are kept on the bodies they lie on (a Surface Extend saved since
     /// #32918): each of those moves only with its body, by `moved(body)` for a body that moves
@@ -801,6 +861,23 @@ impl FeatureKind {
         }
     }
 
+    /// As [`Self::transform_geometry`], for a feature that moves by `m` while the bodies it works
+    /// on move by `bodies`. A Scale's saved point and its directions are in its bodies' frame,
+    /// whichever component the Scale itself is in, so they go where the bodies go.
+    pub fn transform_geometry_on_bodies(&mut self, m: &Mat, bodies: &Mat) {
+        let kept = match self {
+            FeatureKind::Scale { origin, turn, .. } => Some((origin.0, *turn)),
+            _ => None,
+        };
+        if !is_identity(m) {
+            self.transform_geometry(m);
+        }
+        if let (Some((point, saved)), FeatureKind::Scale { origin, factors, turn, .. }) = (kept, self) {
+            origin.0 = apply_point(bodies, point);
+            *turn = moved_scale_turn(factors.as_ref(), saved, bodies);
+        }
+    }
+
     /// Map the feature's world geometry (points, directions, explicit planes) by `m`.
     pub fn transform_geometry(&mut self, m: &Mat) {
         if matches!(self, FeatureKind::CapturePosition { .. }) {
@@ -830,7 +907,13 @@ impl FeatureKind {
         }
         // An Edit Face's displacements are vectors in its body's frame: they turn with the
         // frame, as its face pick moves with it, and never shift.
-        if let FeatureKind::EditFace { field, .. } = self {
+        if let FeatureKind::EditFace { field, driven, .. } = self {
+            // Not rewritten by a frame that only shifts: the expressions stay as they were typed.
+            if m[..3] != IDENTITY[..3] {
+                for d in driven {
+                    map_vector_expr(m, &mut d.by);
+                }
+            }
             for v in &mut field.vectors {
                 let turned = apply_vector(m, Vec3::new(v[0], v[1], v[2]));
                 *v = [turned.x, turned.y, turned.z];
@@ -911,6 +994,10 @@ impl FeatureKind {
                 *turn = if is_identity(&flipped) { None } else { Some(flipped) };
             }
         }
+        // A scale by different factors turns its three directions with the frame.
+        if let FeatureKind::Scale { factors, turn, .. } = self {
+            *turn = moved_scale_turn(factors.as_ref(), *turn, m);
+        }
         // A transform copied or transferred with its body carries its displacement as a
         // vector, not a position. Reflecting its rotation reverses the sense of its axis.
         if let FeatureKind::TransformFace { translate, rotate_axis, .. } = self
@@ -923,10 +1010,13 @@ impl FeatureKind {
         }
         // So does a Move of bodies: its `translate` is how far the bodies go, in the frame it is
         // in, not a point.
-        if let FeatureKind::Move { translate, rotate_axis, .. } = self
+        if let FeatureKind::Move { translate, rotate_axis, follows_bodies, .. } = self
             && m[..3] != IDENTITY[..3]
         {
             map_vector_expr(m, translate);
+            if let Some(off) = follows_bodies {
+                *off = apply_vector(m, Vec3::from(*off)).into();
+            }
             if linear_determinant(m) < 0.0
                 && let Some(axis) = rotate_axis
             {
@@ -1068,6 +1158,19 @@ impl Document {
                 inactive.insert(*id);
             }
         }
+        self.with_unreached(inactive)
+    }
+
+    /// [`Self::inactive_pattern_occurrences`] with what only those placements hold, also while no
+    /// configuration suppresses one. The two differ only once the placement a pattern copies is
+    /// deleted: the parts inside are then placed by its copies alone, and by nothing while the
+    /// pattern is suppressed or rolled back, or once it is deleted too (#38976).
+    pub fn unplaced_occurrences(&self) -> std::collections::BTreeSet<u64> {
+        self.with_unreached(self.inactive_pattern_occurrences())
+    }
+
+    /// `inactive` and the occurrences that no other placement reaches from the design.
+    fn with_unreached(&self, mut inactive: std::collections::BTreeSet<u64>) -> std::collections::BTreeSet<u64> {
         // What a suppressed placement holds is placed only if another placement still reaches
         // it. Each component is walked once, however often it is placed.
         if self.occurrences.iter().any(|o| o.parent != 0) {
