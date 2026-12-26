@@ -22092,13 +22092,26 @@ fn parallel_tapped_wall(st: &ModelState, among: &TapBodies, entry: Vec3, inward:
             let mid = (lo + hi) * 0.5;
             if hi > lo + 1e-9
                 && lo < reach - 1e-6
-                && !taken.iter().any(|(l, h)| if place < among.own { (*l..=*h).contains(&mid) } else { lo < h - tol && hi > l + tol })
+                && !taken.iter().any(
+                    |(l, h)| {
+                        if place < among.cut { (*l..=*h).contains(&mid) } else { place >= among.own && lo < h - tol && hi > l + tol }
+                    },
+                )
             {
                 found.push((lo, hi, face));
             }
         }
-        taken.extend(found.iter().map(|w| (w.0, w.1)));
-        for (lo, hi, faces) in joined_walls(found, tol, across) {
+        let faces: Vec<(f64, f64)> = found.iter().map(|w| (w.0, w.1)).collect();
+        let mut pieces = joined_walls(found, tol, across);
+        if place >= among.cut {
+            // a bore that was there already is threaded whole or not at all: one with a thread in it
+            // is many short faces
+            pieces.retain(|(lo, hi, _)| !taken.iter().any(|(l, h)| (*l..=*h).contains(&((lo + hi) * 0.5))));
+            taken.extend(pieces.iter().map(|w| (w.0, w.1)));
+        } else {
+            taken.extend(faces);
+        }
+        for (lo, hi, faces) in pieces {
             let mid = (lo + hi) * 0.5;
             let guess = entry + inward * mid + inward.any_perp() * radius;
             let held = faces.iter().any(|&face| matches!(body.body.point_lies_on_face(face, guess, tol), Ok(Some(_))));
@@ -22116,6 +22129,8 @@ fn parallel_tapped_wall(st: &ModelState, among: &TapBodies, entry: Vec3, inward:
 /// ([`parallel_tapped_wall`]).
 struct TapBodies {
     order: Vec<usize>,
+    /// How many of them, from the first, the hole took material from.
+    cut: usize,
     /// How many of them, from the first, the hole cuts or may cut.
     own: usize,
 }
@@ -22131,10 +22146,11 @@ fn tapped_bodies(st: &ModelState, before: &[Body], targets: &[String]) -> TapBod
         |i: usize, b: &ModelBody| before.iter().any(|old| old.same(&b.body)) || before.get(i).is_some_and(|old| cut_left_body_unchanged(old, b));
     let (kept, mut order): (Vec<usize>, Vec<usize>) = (0..st.bodies.len()).partition(|&i| st.bodies.get(i).is_some_and(|b| kept(i, b)));
     let (named, rest): (Vec<usize>, Vec<usize>) = kept.into_iter().partition(|&i| st.bodies.get(i).is_some_and(|b| targets.contains(&b.name)));
+    let cut = order.len();
     order.extend(named);
     let own = order.len();
     order.extend(rest);
-    TapBodies { order, own }
+    TapBodies { order, cut, own }
 }
 
 /// The pieces of a hole's wall, nearest its entry first, from its `faces`, each (its start and end

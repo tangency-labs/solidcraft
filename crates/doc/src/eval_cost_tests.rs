@@ -18581,7 +18581,7 @@ fn tapped_wall_before(st: &ModelState, entry: Vec3, inward: Vec3, radius: f64, r
 
 /// The walls the hole finds now, with no gap reached across, without their bodies.
 fn tapped_wall_now(st: &ModelState, entry: Vec3, inward: Vec3, radius: f64, reach: f64) -> Vec<(f64, f64, Vec3)> {
-    let all = super::TapBodies { order: (0..st.bodies.len()).collect(), own: st.bodies.len() };
+    let all = super::TapBodies { order: (0..st.bodies.len()).collect(), cut: st.bodies.len(), own: st.bodies.len() };
     super::parallel_tapped_wall(st, &all, entry, inward, radius, reach, 0.0).into_iter().map(|(lo, hi, p, _)| (lo, hi, p)).collect()
 }
 

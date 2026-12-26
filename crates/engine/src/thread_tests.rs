@@ -8328,3 +8328,30 @@ fn a_tapped_hole_threads_the_body_it_is_drilled_in_not_a_bored_one_that_overlaps
         }
     }
 }
+
+/// #40892: the same where the other body's bore already has a modelled thread, which 0.72.0 refused:
+/// the hole threads its own body and leaves that thread as it is, or, where most of that bore runs on
+/// past the drilled body, goes along it once more in the same turns. Either way both come out as when
+/// each is tapped alone.
+#[test]
+fn a_tapped_hole_beside_a_body_threaded_already_leaves_that_thread_as_it_was() {
+    let block = |z: f64, length: f64, height: f64, name: &str| json!({"corner": [0, 0, z], "length": length, "width": 20, "height": height, "operation": "new", "body_name": name});
+    let tap = |z: f64| json!({"position": [10, 10, z], "direction": [0, 0, -1], "thread": "M8x1.25", "modeled": true});
+    let volume = |s: &Session, body: &str| s.model.state().body(body).unwrap().body.volume_at(0.0).unwrap();
+    for low in [-3.0, -6.0] {
+        let alone = |z: f64, length: f64, height: f64| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", block(z, length, height, "One"));
+            run(&mut s, "solid.hole", tap(z + height));
+            volume(&s, "One")
+        };
+        let want = (alone(0.0, 20.0, 12.0), alone(low, 30.0, 10.0));
+        let mut s = Session::default();
+        run(&mut s, "solid.box", block(low, 30.0, 10.0, "B"));
+        run(&mut s, "solid.hole", tap(low + 10.0));
+        run(&mut s, "solid.box", block(0.0, 20.0, 12.0, "A"));
+        run(&mut s, "solid.hole", tap(12.0));
+        let made = (volume(&s, "A"), volume(&s, "B"));
+        assert!((made.0 - want.0).abs() < 1e-3 && (made.1 - want.1).abs() < 1e-3, "{low}: {made:?} against {want:?}");
+    }
+}
