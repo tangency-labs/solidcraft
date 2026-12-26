@@ -876,6 +876,12 @@ pub struct Caches {
     /// every release up to 0.70.0 did, and not at the end of one of them where that raises
     /// nothing (`topology::face::p2::meet_at_an_end`). Set by [`Kernel::set_trims_meet_at_vertex`].
     pub(crate) trims_meet_at_vertex: bool,
+    /// Not upstream (#34865): whether a UV curve lifted onto a plane is mapped there exactly,
+    /// control point by control point, and an offset face's trim may pass its extended surface
+    /// by the rounding of a domain of that size. Set only while
+    /// [`Kernel::with_exact_plane_lift`] runs an operation again that was refused; elsewhere
+    /// the lift is fitted, as before. A [`Cell`] as [`Self::refit_raising_trims`].
+    pub(crate) exact_plane_lift: Cell<bool>,
     /// Not upstream (#23441): whether two faces on one cone, torus or surface of revolution
     /// with a planar generator cover each other past their own sweeps
     /// (`surface::surface::p3::sweep_turn_window`): a face of the same surface beyond the
@@ -950,6 +956,7 @@ impl Default for Caches {
             refit_raising_trims: Cell::new(false),
             refit_loose_trims: Cell::new(false),
             trims_meet_at_vertex: false,
+            exact_plane_lift: Cell::new(false),
             cover_across_sweeps: Cell::new(false),
             cover_spline_by_analytic: Cell::new(false),
             close_trim_proofs_at_largest_gap: Cell::new(false),
@@ -975,6 +982,7 @@ impl Caches {
             refit_raising_trims: Cell::new(self.refit_raising_trims.get()),
             refit_loose_trims: Cell::new(self.refit_loose_trims.get()),
             trims_meet_at_vertex: self.trims_meet_at_vertex,
+            exact_plane_lift: Cell::new(self.exact_plane_lift.get()),
             cover_across_sweeps: Cell::new(self.cover_across_sweeps.get()),
             cover_spline_by_analytic: Cell::new(self.cover_spline_by_analytic.get()),
             close_trim_proofs_at_largest_gap: Cell::new(
@@ -3783,6 +3791,7 @@ impl Kernel {
                 refit_loose_trims: Cell::new(k.caches.refit_loose_trims.get()),
                 // (and trims meet at a vertex as the caller's do)
                 trims_meet_at_vertex: k.caches.trims_meet_at_vertex,
+                exact_plane_lift: Cell::new(k.caches.exact_plane_lift.get()),
                 close_trim_proofs_at_largest_gap: Cell::new(
                     k.caches.close_trim_proofs_at_largest_gap.get(),
                 ),
@@ -4044,6 +4053,25 @@ impl Kernel {
         let out = f(self);
         self.caches.refit_loose_trims.set(held);
         out
+    }
+
+    /// Runs `f` with UV curves lifted onto planes exactly, then restores the previous mode,
+    /// whether `f` returns a value or an error (tangency-labs/solidcraft#34865). A fitted lift is
+    /// off by up to its tolerance, which on a sheet tens of metres wide can leave a gap the
+    /// checks refuse. An exact one gives other faces (a round wall in one piece, not two), so a
+    /// caller asks for it only where the operation was refused without it: what builds with the
+    /// fitted lift keeps its faces, and the designs that refer to them.
+    pub fn with_exact_plane_lift<T>(&mut self, f: impl FnOnce(&mut Kernel) -> T) -> T {
+        let held = self.caches.exact_plane_lift.replace(true);
+        let out = f(self);
+        self.caches.exact_plane_lift.set(held);
+        out
+    }
+
+    /// Whether [`Self::with_exact_plane_lift`] is running.
+    #[must_use]
+    pub fn lifts_exactly_onto_planes(&self) -> bool {
+        self.caches.exact_plane_lift.get()
     }
 
     /// Runs `f` with a curve meeting a loose vertex only within half its tolerance of its

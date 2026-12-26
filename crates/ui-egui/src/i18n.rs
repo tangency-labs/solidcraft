@@ -665,12 +665,19 @@ impl LocaleNames for Locale {
             let described = solidcraft_engine::doc::reselect_lost(text)
                 .and_then(solidcraft_engine::doc::lost_edge::LostEdge::read)
                 .and_then(|edge| lost_edge(self, &edge));
-            return tr!(
+            let message = tr!(
                 self,
                 "diagnostic.reselect_reference",
                 feature = &self.given_name(feature),
                 reference = described.as_deref().unwrap_or(reference)
             );
+            use solidcraft_engine::doc::tspline_surface::LostTip;
+            return match LostTip::of(reference) {
+                None => message,
+                Some(LostTip::Side) => tr!(self, "diagnostic.tspline_lost_side", message = &message),
+                Some(LostTip::Fill) => tr!(self, "diagnostic.tspline_lost_fill", message = &message),
+                Some(LostTip::Replace) => tr!(self, "diagnostic.tspline_lost_face", message = &message),
+            };
         }
         if let Some(lost) = solidcraft_engine::doc::lost_projection_parts(text) {
             let feature = self.given_name(lost.feature);
@@ -927,6 +934,12 @@ pub fn tr_engine_error(error: &str) -> String {
     }
     if text == "a closed curve needs two crossings to trim" {
         return tr!("sketch.error.closed_curve_two_crossings").to_string();
+    }
+    if let Some(id) = text
+        .strip_prefix("point `")
+        .and_then(|rest| rest.strip_suffix("` is projected and follows its source: change the source, or use Break Link on it first"))
+    {
+        return tr!("sketch.error.point_is_projected_follows_source", id = id);
     }
     if let Some(id) = point_error_id(text, "projected") {
         return tr!("sketch.error.point_is_projected", id = id);
@@ -1249,6 +1262,13 @@ mod tests {
         assert_eq!(
             super::tr_engine_error("invalid parameters for `sketch.move`: point `p8` is projected and cannot move"),
             "Der Punkt `p8` ist projiziert und kann nicht verschoben werden"
+        );
+        // #35219: the refusal names the way out, and so does its translation.
+        assert_eq!(
+            super::tr_engine_error(
+                "invalid parameters for `sketch.scale`: point `p2` is projected and follows its source: change the source, or use Break Link on it first"
+            ),
+            "Der Punkt `p2` ist projiziert und folgt seiner Quelle: Ändern Sie die Quelle oder wenden Sie zuerst Verknüpfung trennen auf ihn an"
         );
         assert_eq!(super::tr_engine_error("point `origin` is fixed and cannot move"), "Der Punkt `origin` ist fest und kann nicht verschoben werden");
         assert_eq!(super::tr_engine_error("another error"), "another error");
@@ -1677,6 +1697,23 @@ mod tests {
             assert_ne!(translated, message, "{language}");
             // Right-to-left text comes back in display order, so only what it holds is checked.
             assert!(translated.contains("Fillet {2}") && translated.contains("`F4:side:c1#1|F4:top`"), "{language}: {translated}");
+        }
+        // A T-spline's says how to pick again, in each language.
+        for reference in ["side t0's edge F1:+y|F1:+z", "the fill's rim's edge F1:+y|F1:+z", "the replaced face F1:+z"] {
+            let message = solidcraft_engine::doc::DocError::reselect(reference).in_feature("Sheet").to_string();
+            assert!(message.contains(". Tip: "), "{message}");
+            assert_eq!(Locale::for_language("en").diagnostic(&message), message);
+            // Saved before there was a tip, it is read as the same message; with other words after it, not.
+            let saved = message.split_once(". Tip: ").map(|(saved, _)| saved).unwrap_or_default();
+            assert_eq!(solidcraft_engine::doc::reselect_parts(saved), Some(("Sheet", reference)));
+            assert_eq!(solidcraft_engine::doc::reselect_parts(&format!("{saved} later")), None);
+            for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
+                let locale = Locale::for_language(language);
+                assert_eq!(locale.diagnostic(saved), locale.diagnostic(&message), "{language}");
+                let plain = tr!(locale, "diagnostic.reselect_reference", feature = "Sheet", reference = reference);
+                let translated = locale.diagnostic(&message);
+                assert!(translated.contains(reference) && translated.chars().count() > plain.chars().count() + 10, "{language}: {translated}");
+            }
         }
     }
 

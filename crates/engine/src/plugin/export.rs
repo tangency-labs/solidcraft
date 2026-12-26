@@ -166,10 +166,14 @@ fn write_archive(path: &str, bytes: &[u8], overwrite: bool) -> Result<Vec<String
     // files fit what the computer could give, and what they unpack to is compared with the free
     // memory; writing them is checked by the disk.
     const LIMITS: safe_zip::Limits = safe_zip::Limits { max_entries: usize::MAX, max_entry_bytes: u64::MAX, max_total_bytes: u64::MAX };
-    let files = safe_zip::read(bytes, LIMITS).map_err(|error| match error {
+    let refused = |error: Error| match error {
         Error::TooManyEntries(_) | Error::EntryTooLarge { .. } | Error::TooLarge { .. } => HostError::LimitExceeded { limit: error.to_string() },
         _ => HostError::InvalidInput { field: "output".into(), reason: error.to_string() },
-    })?;
+    };
+    let archive = safe_zip::Archive::open(std::io::Cursor::new(bytes)).map_err(refused)?;
+    let size = archive.entries().iter().fold(0u64, |sum, entry| sum.saturating_add(entry.size));
+    safe_zip::check_memory("the exported .zip", size).map_err(refused)?;
+    let files = safe_zip::read(bytes, LIMITS).map_err(refused)?;
     let path = Path::new(path);
     // A folder that already exists is a folder, whatever its name ends with.
     let folder = std::fs::metadata(path).is_ok_and(|m| m.is_dir());
