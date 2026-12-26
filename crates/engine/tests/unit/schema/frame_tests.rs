@@ -61,6 +61,7 @@ fn schemas_and_the_key_check_agree() {
             "name",
             "names",
             "next_pair",
+            "offset",
             "pairs",
             "participants",
             "profile",

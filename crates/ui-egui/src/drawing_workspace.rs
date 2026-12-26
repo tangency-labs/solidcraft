@@ -265,6 +265,11 @@ pub(crate) fn swap_selection(app: &mut SolveApp) {
     select_receiver(app, active(app));
 }
 
+/// Whether the selection is the sheet's, not the model's.
+pub(crate) fn selection_is_drawings(app: &SolveApp) -> bool {
+    app.drawing_workspace.selection_is_drawings
+}
+
 pub(crate) fn select_receiver(app: &mut SolveApp, drawings: bool) {
     if app.drawing_workspace.selection_is_drawings == drawings {
         focus_sheet_selection(app);
