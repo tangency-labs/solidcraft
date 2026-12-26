@@ -2448,7 +2448,13 @@ impl GnSectionFsg {
         // its bound sampled, not proved ("Certify geometry" off): marked so a reader proves it.
         // A chamfer held at every station is proved either way (T-7073): its stations are
         // solved from the feet's normals, which sampling the rails does not check
-        if k.uncertified() && chamfer.and_then(ChamferDefinition::station_size).is_none() {
+        // (a size only tried is sampled: [`Kernel::trying_size`])
+        let sampled = match chamfer.and_then(ChamferDefinition::station_size) {
+            None => k.uncertified(),
+            Some(StationSize::Angle(_)) => k.trying_size,
+            Some(StationSize::Setbacks(_)) => false,
+        };
+        if sampled {
             blend.mark_uncertified();
         }
         Ok(Some((Surface::from(blend), new_center)))
@@ -2481,8 +2487,13 @@ impl GnSectionFsg {
         // "Certify geometry" off: each span is decided by its sampled error, not proved
         // "Certify geometry" off does not skip the proof of a chamfer held at every station
         // (T-7073): sampled, its section can stand off its feet's setbacks unseen
-        let uncertified =
-            k.uncertified() && !matches!(law, Some(GnLaw::EqualSetback(_) | GnLaw::HeldAngle(_)));
+        // An angle's is sampled where the size is only tried ([`Kernel::trying_size`]): near the
+        // largest that fits one setback grows without bound, and the proof takes seconds a strip.
+        let uncertified = match law {
+            Some(GnLaw::EqualSetback(_)) => false,
+            Some(GnLaw::HeldAngle(_)) => k.trying_size,
+            _ => k.uncertified(),
+        };
         let sampled_sys = StationSystem {
             faces,
             leader: center,
