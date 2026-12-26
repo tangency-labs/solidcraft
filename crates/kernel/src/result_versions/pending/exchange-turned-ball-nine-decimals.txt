@@ -1,0 +1,1 @@
+exchange: STEP import reads a ball written as a turned half circle as a sphere when nine-decimal rounding moves its ends within half the file's tolerance of the axis (#39493)
