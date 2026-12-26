@@ -288,7 +288,7 @@ pub struct ExportedFile {
     pub format: String,
     /// That exporter plugin's name.
     pub plugin: String,
-    /// The slot asks for the design's plugin data, which no export passes yet: a note saying so.
+    /// Notes on the export; empty (and left out of the reply) when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// `file.export` with `model_threads`: how many thread features were modelled in the copy the
