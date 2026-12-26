@@ -38023,6 +38023,34 @@ mod round_into_wall {
         }
     }
 
+    /// #4055: a bar 100 x 20 x 15 on a pin 30 tall, its bottom edge 10 from the pin's axis
+    /// chamfered in over the pin. The bar keeps what lies on the pin, so nothing is taken inside
+    /// the pin's circle: with the leg's end `a` from the axis, that is the integral of
+    /// `2 sqrt(r^2 - y^2) (y - a)` from `a` to `r`. The part has nine faces: the bar's six with the
+    /// bottom shortened, the chamfer, and the pin's side and bottom.
+    #[test]
+    fn a_bar_chamfered_in_over_its_pin_keeps_what_lies_on_the_pin() {
+        all_fixes();
+        for (r, d) in [(8.0_f64, 2.5), (8.0, 3.0), (6.0, 5.0)] {
+            let pin = make_cylinder([0.0; 3], r, 30.0).unwrap();
+            let bar = make_box([-50.0, -10.0, 30.0], [100.0, 20.0, 15.0]).unwrap();
+            let b = boolean(pin, bar, BooleanOp::Union).unwrap().unwrap();
+            let edge = edge_at(&b, [-30.0, -10.0, 30.0]);
+            blend(&b, Blend::Chamfer, &[edge], &[d], &[], Corners::Filled).unwrap();
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{r} {d}");
+            assert_eq!(b.solid_count().unwrap(), 1, "{r} {d}");
+            assert_eq!(b.to_record().unwrap().0.faces.len(), 9, "{r} {d}");
+            let a = 10.0 - d;
+            let half = (r * r - a * a).sqrt();
+            let segment = r * r * (a / r).acos() - a * half;
+            let kept = 2.0 / 3.0 * half * half * half - a * segment;
+            let want = PI * r * r * 30.0 + 30_000.0 - 50.0 * d * d + kept;
+            let got = volume(&b);
+            println!("pin {r}, chamfer {d}: {got} for {want}");
+            assert!((got - want).abs() < 1e-5, "{r} {d}: {got} for {want}");
+        }
+    }
+
     /// The same on a plate 2 thick with both rims chamfered at once: the upper chamfer stops at
     /// the post, the lower one, under the post too, is a whole ring.
     #[test]
