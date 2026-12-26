@@ -126,6 +126,28 @@ fn a_chamfer_0_70_0_filled_a_bore_with_says_so_when_opened() {
     assert!((rebuilt - before).abs() < 1e-5, "{rebuilt} against {before}");
 }
 
+/// #38286: a G2 fillet of 1.656 along the foot of a leaning wall, beside a plain hole of radius
+/// 0.441 right through the floor and a larger one. It was refused while the fallback of a dropped
+/// curve had to stay inside its surface's domain. The volume is 0.70.0's, which is also what the
+/// fillet made first and the holes after it give.
+#[test]
+fn a_g2_fillet_beside_a_plain_hole_is_built() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[-30, 0], [0, 0], [0, 22], [-8.95013603768891, 22], [-10, 10], [-30, 10]], "closed": true}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 40, "body_name": "B"}));
+    run(&mut s, "solid.cylinder", json!({"base": [30, -20, -5], "axis": [0, 0, 1], "radius": 2.657649590442057, "height": 47, "operation": "cut"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [15.72719781723696, -10.574786306446178, -5], "axis": [0, 0, 1], "radius": 0.4410502256943252, "height": 17.505735867791564, "operation": "cut"}),
+    );
+    run(&mut s, "solid.fillet", json!({"edges": [[3, -10, 10]], "radius": 1.6556407605483192, "type": "curvature"}));
+    let v = volume(&mut s);
+    assert!((v - 16_338.962_711).abs() < 1e-4, "{v}");
+    assert_eq!(run(&mut s, "inspect.measure", json!({}))["bodies"][0]["faces"], 11);
+}
+
 /// The step's wall is `h` high and stands `w` back from the block's front, and both its long edges
 /// are rounded by `r` at once, 2 `r` being more than `h`: the top edge's round takes the wall's
 /// upper part away, and the round at its foot rolls onto that round, behind the wall's plane. The
@@ -321,4 +343,136 @@ fn a_low_step_0_69_0_filled_a_hole_in_says_so_when_opened() {
     let errors: Vec<&String> = s.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
     assert_eq!(errors.len(), 1, "the fillet is refused: {errors:?}");
     assert!((volume(&mut s) - drilled_low_step()).abs() < 1e-5, "{}", volume(&mut s));
+}
+
+/// The foot of a wall that leans over the floor by 130 degrees, rounded over a bore square to the
+/// wall with its axis `d` up the wall from the foot. The floor carried on fills the bore behind the
+/// wall, so the wall is carried on instead: the round is whole but for the bore, which was taken
+/// for a round cut short, and the fillet was refused.
+///
+/// By hand, in the section with u up the wall from the foot and the round's circle touching the wall
+/// at its reach `r / tan(65 degrees)`: the round adds 30 (reach r - r^2 (pi - 130 degrees) / 2), less
+/// the bore's column through it, the integral over the bore's circle of
+/// `r - sqrt(r^2 - (reach - u)^2)`, zero past the reach, by the midpoint rule.
+#[test]
+fn a_leaning_wall_s_foot_is_rounded_over_a_bore_through_the_wall() {
+    let turn = 130.0_f64.to_radians();
+    let (cos, sin) = (turn.det_cos(), turn.det_sin());
+    for (r, bore, d) in [(6.0_f64, 0.5_f64, 1.5_f64), (6.0, 0.5, 2.0), (6.0, 1.0, 1.5), (10.0, 0.5, 1.5), (10.0, 0.5, 2.0), (10.0, 1.0, 1.5)] {
+        let top = [-22.0 * cos, 22.0 * sin];
+        let far = top[0] + 12.0;
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "S"}));
+        let outline = [[-40.0, -12.0], [far, -12.0], [far, top[1]], top, [0.0, 0.0], [-40.0, 0.0]];
+        run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 30, "body_name": "B"}));
+        // from 3 behind the wall out along its normal
+        let base = [8.0, -d * cos + 3.0 * sin, d * sin + 3.0 * cos];
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"radius": bore, "height": 48, "base": base, "axis": [0, -sin, -cos], "operation": "cut", "targets": ["B"]}),
+        );
+        let before = volume(&mut s);
+        run(&mut s, "solid.fillet", json!({"edges": [[3, 0, 0]], "radius": r}));
+        let reach = r / (turn / 2.0).det_tan();
+        let steps = 20_000_u32;
+        let column: f64 = (0..steps)
+            .map(|i| {
+                let a = PI * (f64::from(i) + 0.5) / f64::from(steps);
+                let short = (reach - (d - bore * a.det_cos())).max(0.0);
+                (r - (r * r - short * short).sqrt()) * 2.0 * (bore * a.det_sin()).det_powi(2) * PI / f64::from(steps)
+            })
+            .sum();
+        let expected = before + 30.0 * (reach * r - r * r * (PI - turn) / 2.0) - column;
+        let built = volume(&mut s);
+        assert!((built - expected).abs() < 1e-5, "{r} {bore} {d}: {built} against {expected}");
+    }
+}
+
+/// `fillet-leaning-wall-bore-0.71.0.sc`, saved by SolidCraft 0.71.0 (`solidcraft-cli run --save`): the
+/// part of the test above with a round of 6 over a bore of radius 0.5, 2 up the wall. Opened, it is
+/// shown as saved, and the rebuild makes the same part, where the fillet could not be rebuilt.
+#[test]
+fn a_leaning_wall_s_round_over_a_bore_saved_by_0_71_0_is_rebuilt_the_same() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-leaning-wall-bore-0.71.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    // by the sums of the test above, with the sketch's top corners at the 6 decimals they are saved with
+    let saved = 33_482.773_019;
+    assert!((volume(&mut s) - saved).abs() < 1e-4, "shown as 0.71.0 saved it: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently") && !said.contains("can't be rebuilt"), "{said}");
+    // made again from its sketch on
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert!((volume(&mut s) - saved).abs() < 1e-4, "the rebuild: {}", volume(&mut s));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}
+
+/// Both long edges of a low step, rounded in one Fillet with a hole or slot beside the wall. The two
+/// rounds meet on the wall, and the part is the plain step's section all along it, less the hole's
+/// column up to that section. Rounding one side first gave another volume here, with no message.
+///
+/// By hand, with the wall at `w` and `h` high over the floor, and the radius `r`: the top round's
+/// axis is `r` behind the wall and `r` under the top. The foot's round touches the floor and the top
+/// round, so its axis is `sqrt((2 r)^2 - (2 r - h)^2)` in front of the other one and `r` over the
+/// floor, and the two arcs meet halfway. The section and the hole's column are summed over y by the
+/// midpoint rule.
+#[test]
+fn both_rounds_of_a_low_step_in_one_fillet_keep_their_volume_beside_a_hole() {
+    // h, r, w, then the hole: half its width, its length along x (none: it is round), its middle in
+    // y, and its lower end
+    let steps = [
+        (5.402_f64, 4.767_f64, 6.141_f64, 0.321_f64, None, 10.59_f64, -20.0_f64),
+        (5.319, 3.44, 4.026, 0.266, None, 7.242, 9.347),
+        (2.431, 1.975, 2.464, 0.379, None, 4.163, 9.577),
+        (2.805, 1.848, 1.569, 0.663, Some(1.857_f64), 3.036, 9.645),
+        (5.139, 4.405, 6.007, 0.561, Some(0.958), 10.288, 9.51),
+    ];
+    for (h, r, w, half, length, middle, low) in steps {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 20, "height": 10, "body_name": "A"}));
+        run(&mut s, "solid.box", json!({"corner": [0, w, 10], "length": 30, "width": 20.0 - w, "height": h, "operation": "join", "targets": ["A"]}));
+        match length {
+            None => run(
+                &mut s,
+                "solid.cylinder",
+                json!({"radius": half, "height": 60, "base": [17, middle, low], "axis": [0, 0, 1], "operation": "cut", "targets": ["A"]}),
+            ),
+            Some(length) => run(
+                &mut s,
+                "solid.box",
+                json!({"corner": [10, middle - half, low], "length": length, "width": 2.0 * half, "height": 60, "operation": "cut", "targets": ["A"]}),
+            ),
+        };
+        run(&mut s, "solid.fillet", json!({"edges": [[5, w, 10], [5, w, 10.0 + h]], "radius": r}));
+
+        let top = w + r;
+        let foot = top - (4.0 * r * r - (2.0 * r - h) * (2.0 * r - h)).sqrt();
+        let arc = |y: f64| (r * r - y * y).max(0.0).sqrt();
+        let over_floor = |y: f64| {
+            if y >= top {
+                h
+            } else if y >= f64::midpoint(foot, top) {
+                h - r + arc(top - y)
+            } else if y > foot {
+                r - arc(y - foot)
+            } else {
+                0.0
+            }
+        };
+        let sum = |from: f64, to: f64, of: &dyn Fn(f64) -> f64| -> f64 {
+            let steps = 20_000_u32;
+            let step = (to - from) / f64::from(steps);
+            (0..steps).map(|i| of(from + (f64::from(i) + 0.5) * step) * step).sum()
+        };
+        let section = 200.0 + sum(0.0, top, &over_floor) + (20.0 - top) * h;
+        let column = sum(middle - half, middle + half, &|y| {
+            let across = length.unwrap_or_else(|| 2.0 * (half * half - (y - middle) * (y - middle)).max(0.0).sqrt());
+            across * (10.0 + over_floor(y) - low.max(0.0))
+        });
+        let (built, expected) = (volume(&mut s), 30.0 * section - column);
+        assert!((built - expected).abs() < 1e-3, "{h} {r} {w}: {built} against {expected}");
+    }
 }

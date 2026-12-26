@@ -37,7 +37,8 @@
 //! by at most `2 e` and so the spline by at most `2 e` (every point of `R` is a convex
 //! combination of its control points). The bound is `(certified + 2 e + δ p D) (1 + γ₈)`.
 //!
-//! Non-rational 3D curves of degree 1 to [`MAX_DEGREE`], the boundary clamped, only.
+//! Non-rational 3D curves of degree 1 to [`MAX_DEGREE`], the boundary clamped, only: a rational
+//! edge's or boundary's map is [`super::boundary_mobius`]'s.
 
 use super::vec::VecExt;
 use crate::geom::tol::scaled_zero2;
@@ -429,23 +430,35 @@ impl Spans {
 
     /// Points of the boundary by parameter, in the order of travel, for first guesses.
     fn samples(&self, iso: &NlCurve, reversed: bool) -> Option<Vec<(f64, Vec3)>> {
-        let mut out = Vec::new();
-        for ([a, b], _) in &self.pieces {
-            for i in 0..PER_SPAN {
-                let s = a + (b - a) * (i as f64 / PER_SPAN as f64);
-                out.push((s, point(iso, s)?));
-            }
-        }
-        let (last, _) = self.pieces.last()?;
-        out.push((last[1], point(iso, last[1])?));
-        if reversed {
-            out.reverse();
-        }
-        Some(out)
+        samples_over(iso, self.pieces.iter().map(|(r, _)| *r), reversed)
     }
 }
 
-fn point(c: &NlCurve, u: f64) -> Option<Vec3> {
+/// Points of a curve by parameter over its spans' `ranges`, in order, or from its end where
+/// `reversed`: the first guesses [`nearest`] starts from.
+pub(super) fn samples_over(
+    c: &NlCurve,
+    ranges: impl Iterator<Item = [f64; 2]>,
+    reversed: bool,
+) -> Option<Vec<(f64, Vec3)>> {
+    let mut out = Vec::new();
+    let mut end = None;
+    for [a, b] in ranges {
+        for i in 0..PER_SPAN {
+            let s = a + (b - a) * (i as f64 / PER_SPAN as f64);
+            out.push((s, point(c, s)?));
+        }
+        end = Some(b);
+    }
+    let last = end?;
+    out.push((last, point(c, last)?));
+    if reversed {
+        out.reverse();
+    }
+    Some(out)
+}
+
+pub(super) fn point(c: &NlCurve, u: f64) -> Option<Vec3> {
     c.derivs(u, Side::Left, 0).ok()?.first().copied()
 }
 
@@ -465,7 +478,7 @@ fn minus(a: Vec3, b: Vec3) -> Vec3 {
 
 /// The boundary's parameter nearest to `target` among the samples of `window` (the map is
 /// monotone), refined by Newton's method inside the neighbouring samples, and the sample reached.
-fn nearest(
+pub(super) fn nearest(
     iso: &NlCurve,
     samples: &[(f64, Vec3)],
     window: std::ops::Range<usize>,

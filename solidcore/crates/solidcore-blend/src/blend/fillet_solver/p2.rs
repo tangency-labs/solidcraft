@@ -152,7 +152,7 @@ use crate::surface::surface::Surface;
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::edgeuse::p3::get_or_create_uv_trim_curve;
 use crate::topology::face::p2 as face_p2;
-use crate::topology::{edge, vertexuse, Brep, EdgeId, EdgeuseId, FaceId, VertexId};
+use crate::topology::{edge, vertexuse, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId, VertexId};
 use crate::topology::{vertex, Vertexuse};
 use crate::EntityRef;
 
@@ -270,6 +270,21 @@ pub struct RolloverSideEdge {
     pub rollover_corner_eu: Option<EdgeuseId>,
     /// `rpRolloverCornerV`.
     pub rollover_corner_v: Option<VertexId>,
+    /// Not upstream (#38009), read only: on a sheet, the use of the rail's original face on the
+    /// side where the fillet's own convexity is judged, so the side edges are judged there too.
+    /// `None` on a solid.
+    pub sheet_side: Option<FaceuseId>,
+}
+
+impl RolloverSideEdge {
+    /// Whether `side_edge` is convex, judged on [`Self::sheet_side`] where there is one.
+    fn is_side_edge_convex(&self, k: &Kernel, b: &mut Brep, side_edge: EdgeId) -> Result<bool> {
+        let tangential = self.is_tangential_side_edge;
+        match self.sheet_side {
+            Some(side) => super::p1::sheet_side_edge_convexity(k, b, side_edge, side, tangential),
+            None => test_side_edge_convexity(k, b, side_edge, tangential),
+        }
+    }
 }
 
 // ---- function-object adapters ---------------------------------------------------------
@@ -1457,7 +1472,15 @@ impl FilletSolver {
         let offsets = signed.map(f64::abs);
         let chamfer = match ops.solver().chamfer {
             Some(c) if c.holds(offsets) => c,
-            _ => ChamferDefinition::of_offsets(offsets, wedge)?,
+            // (the offset of the face an angle is measured from is 0 or negative where the wall
+            // leans as far as the angle or further, so its side is the wedge's, not the centre's)
+            _ => {
+                let mut directed = [0.0; 2];
+                for ((d, n), foot) in directed.iter_mut().zip(inward).zip(feet) {
+                    *d = (c0 - foot).dot(n);
+                }
+                ChamferDefinition::of_offsets(directed, wedge)?
+            }
         };
         let mut leader = BSplineCurve::create_line_segment(3, c0, c1)?;
         leader.set_out_of_bounds_enabled(true);
@@ -2102,7 +2125,20 @@ impl FilletSolver {
         // the origin, and the turn and the axis's sense were taken from that point. On the
         // axis is within the solver's tolerance (`center_tol`), as WR-592 snaps a rail point
         // above, not within an absolute 1e-8, which rounding far from the origin exceeds
-        let mut vec = p0 - origin;
+        // Not upstream (#32353): where rail 0's point is so near the axis that its rounding would
+        // show, the turn is read at rail 1 in both sections. Rounding `d` in a point `r` off the
+        // axis turns its direction by `d / r`, which the section carries out to rail 1, `R` off
+        // the axis, as a gap `d R / r` there: past the solver's tolerance where a round runs
+        // round one hardly wider than itself (`d` 2e-8, `r` 2e-5, `R` 4000). Rails on opposite
+        // sides of the axis turn opposite ways: rail 0's is kept.
+        let off_axis = |p: Point3| {
+            let v = p - axis_pnt;
+            v - unit_axis * v.dot(unit_axis)
+        };
+        let (off0, off1) = (off_axis(p0), off_axis(p1));
+        let carried = EFF_ZERO * (1.0 + p0.max_dimension()) * off1.length();
+        let turn_at_1 = carried > center_tol * off0.length() && off0.dot(off1) > 0.0;
+        let mut vec = if turn_at_1 { p1 } else { p0 } - origin;
         if axis_of_revolution.cross(vec).length() < center_tol {
             vec = p1 - origin;
         }
@@ -2157,7 +2193,8 @@ impl FilletSolver {
             (_, end_p0, end_p1) = class_section(class, end_centre)?;
         }
 
-        let mut end_vec = end_p0 - origin;
+        // (#32353: at the start section's rail)
+        let mut end_vec = if turn_at_1 { end_p1 } else { end_p0 } - origin;
 
         // If sEndVec is zero or parallel to sAxisOfRev, use sEndP1.
         // (#17594: on the axis within the solver's tolerance, as the start section's)
@@ -2323,12 +2360,17 @@ impl FilletSolver {
         }
 
         // create surface of revolution
-        let mut torus = SurfOfRevolution::create_canonical(
+        // Not upstream (#31451): with the tolerance a rail point was put on the axis within
+        // above. Such a point is on the axis only to rounding (1e-11 at 5e4 from the origin),
+        // and a frame facing it took its direction from that rounding: its axis leaned by up to
+        // 4e-6, and the pole of a corner between equal rounds became a circle 2e-5 across.
+        let mut torus = SurfOfRevolution::create_canonical_off_axis(
             k,
             Curve::from(arc),
             origin,
             axis_of_revolution,
             false,
+            center_tol,
         )?;
 
         // extend the torus uvDomain as needed
@@ -2900,7 +2942,7 @@ impl FilletSolver {
                     .ok_or_else(|| invalid("more solution values than user doubles"))?;
                 *slot = sol_at(x, i)?;
             }
-            ops.solver_mut().stamp_station_ratio(k, tsect)?;
+            ops.solver_mut().stamp_station_weights(k, tsect)?;
         }
         Ok(sol.found)
     }
@@ -3161,7 +3203,7 @@ impl FilletSolver {
                 *slot = sol_at(x, i)?;
             }
         }
-        ops.solver_mut().stamp_station_ratio(k, tsect)?;
+        ops.solver_mut().stamp_station_weights(k, tsect)?;
         Ok(Some(edgeuse_parameter))
     }
 
@@ -4047,8 +4089,7 @@ pub fn find_rollover_side_edge<O: ClassObject>(
             )?;
             io.is_tangential_side_edge = tangent;
             io.opposite_normals = opposite;
-            let convex_side_edge =
-                test_side_edge_convexity(k, b, side_edge, io.is_tangential_side_edge)?;
+            let convex_side_edge = io.is_side_edge_convex(k, b, side_edge)?;
 
             // Same convexity: the fillet crashes into the adjoining face (trim it);
             // otherwise it hangs over a cliff.
@@ -4205,8 +4246,7 @@ pub fn find_rollover_side_edge<O: ClassObject>(
         )?;
         io.is_tangential_side_edge = tangent;
         io.opposite_normals = opposite;
-        let convex_side_edge =
-            test_side_edge_convexity(k, b, side_edge, io.is_tangential_side_edge)?;
+        let convex_side_edge = io.is_side_edge_convex(k, b, side_edge)?;
 
         // Cliff or crash (comment above).
         if convex_fillet == convex_side_edge && !rolls_over_tangent_edge(io) {
