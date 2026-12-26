@@ -2,7 +2,7 @@
 //! edge's ends that face cannot always be carried on as the round it is (#40953).
 //!
 //! The volumes are those of SolidCraft 0.72.0, which built each round in strips and hollowed the
-//! part. The last two are of parts that need none of this, as 0.73.0 made them.
+//! part. The last two are of parts that need none of this, and their volumes are worked out.
 
 use super::*;
 
@@ -66,6 +66,10 @@ fn a_wall_whose_trace_ends_in_a_step_shorter_than_the_tolerance_is_hollowed() {
 
 /// A box with a round of 3.102, 3.113 and 3.119 mm and a closed wall. The hair of the round's offset
 /// left past its edge is as thin all along, not a point: carried on, it left no hollow.
+///
+/// Of a box L x W x H the round takes (1 - pi / 4) times the integral of r(y)^2 over W, and of the
+/// hollow, 0.729 smaller on each side, that of (r(y) - 0.729)^2 over W - 1.458: 24114.0124 less
+/// 20224.1456 is 3889.8668.
 #[test]
 fn a_round_with_a_hair_thin_all_along_past_its_edge_is_hollowed() {
     hollowed(
@@ -74,11 +78,38 @@ fn a_round_with_a_hair_thin_all_along_past_its_edge_is_hollowed() {
     );
 }
 
-/// A post with a boss on its side, all its rounds of one radius each, open at the boss.
+/// A post of radius 10 with a boss of 5 on its side, rounded by 4 where they meet and by 1.5 at the
+/// post's ends, in a wall of 1 open at the boss. The hollow is the same part made 1 smaller: 9 and 4,
+/// rounded by 5 and 0.5, out to the boss's end.
 #[test]
 fn a_rounded_post_with_a_boss_is_hollowed() {
-    hollowed(
-        r#"[["solid.cylinder", {"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 10, "height": 20, "body_name": "A"}], ["solid.cylinder", {"base": [0, 0, 10], "axis": [0, -1, 0], "radius": 5, "height": 20, "body_name": "A", "operation": "join", "targets": ["A"]}], ["solid.fillet", {"edges": [[0, -10, 15]], "radius": 4}], ["solid.fillet", {"edges": [[-8, 6, 20], [-8, 6, 0]], "radius": 1.5}], ["solid.shell", {"faces": [[0, -20, 10]], "thickness": 1}]]"#,
-        1877.22662,
-    );
+    let post = |wall: f64| {
+        format!(
+            r#"["solid.cylinder", {{"base": [0, 0, {wall}], "axis": [0, 0, 1], "radius": {}, "height": {}, "body_name": "A"}}],
+            ["solid.cylinder", {{"base": [0, 0, 10], "axis": [0, -1, 0], "radius": {}, "height": 20, "operation": "join", "targets": ["A"]}}],
+            ["solid.fillet", {{"edges": [[0, {}, {}]], "radius": {}}}],
+            ["solid.fillet", {{"edges": [[{x}, {y}, {}], [{x}, {y}, {wall}]], "radius": {}}}]"#,
+            10.0 - wall,
+            20.0 - 2.0 * wall,
+            5.0 - wall,
+            wall - 10.0,
+            15.0 - wall,
+            4.0 + wall,
+            20.0 - wall,
+            1.5 - wall,
+            x = -0.8 * (10.0 - wall),
+            y = 0.6 * (10.0 - wall),
+        )
+    };
+    let made = |commands: &str| {
+        let mut s = Session::default();
+        for (name, params) in serde_json::from_str::<Vec<(String, Value)>>(&format!("[{commands}]")).unwrap() {
+            s.execute(&name, &params).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        }
+        volume(&mut s)
+    };
+    let want = made(&post(0.0)) - made(&post(1.0));
+    assert!((want - 1877.2266).abs() < 0.01, "{want}");
+    let shell = r#"["solid.shell", {"faces": [[0, -20, 10]], "thickness": 1}]"#;
+    hollowed(&format!("[{}, {shell}]", post(0.0)), want);
 }
