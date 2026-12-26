@@ -590,6 +590,8 @@ pub struct Slanted {
     /// Its mouth on the face, or the foot it runs through, in the frame of the face's slab. A blend
     /// that adds nothing over this leaves the hole as it is.
     pub mouth: Region2,
+    /// The most volume over the mouth with which a blend only grazes it: [`GRAZED`].
+    pub grazed: f64,
     /// The hole carried on along its own way; `None` where its walls do not all run one way (a
     /// countersink, a wall of no plain form).
     pub bore: Option<Bore>,
@@ -620,6 +622,22 @@ pub struct Bore {
 pub fn bore_span(steep: f64, width: f64, room: f64) -> [f64; 2] {
     let far = (room + width) / steep;
     [-far, far]
+}
+
+/// How thin what a blend adds over a hole's mouth is where it only grazes the hole, on average as a
+/// share of the mouth's width (the root of its area). A hole at an angle moves aside by less than
+/// that over so little height, and the opening straight over its mouth is as good as its own.
+const GRAZED: f64 = 0.01;
+
+/// A [`Slanted`] hole of outline `mouth` on the face, or in the foot `mouth`.
+fn slanted(mouth: Loop2, bore: Option<Bore>) -> Result<Slanted> {
+    let mouth = outer_region(mouth)?;
+    let area = mouth.outer.signed_area()?.value.abs();
+    Ok(Slanted {
+        mouth,
+        grazed: GRAZED * area * crate::math::det::sqrt(area),
+        bore,
+    })
 }
 
 /// The least cosine between a hole's way and the face's normal it is carried on at (84 degrees):
@@ -887,7 +905,7 @@ fn round_bore(
     let points: Vec<Vec3> = hole
         .segs
         .iter()
-        .flat_map(|s| [s.point_at(0.0), s.point_at(0.5)])
+        .flat_map(|s| [0.0, 0.25, 0.5, 0.75].map(|t| s.point_at(t)))
         .map(|p| c.origin - up * depth + c.along * p.x + c.across * p.y)
         .collect();
     for face in faces_of(b, None)? {
@@ -1073,10 +1091,7 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
                     if bore.is_some() {
                         out.rims.extend(rim.into_iter().map(|(e, _)| e));
                     }
-                    out.slanted.push(Slanted {
-                        mouth: outer_region(mouth)?,
-                        bore,
-                    });
+                    out.slanted.push(slanted(mouth, bore)?);
                 }
                 _ => mouths.push(mouth),
             }
@@ -1142,10 +1157,8 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
             };
             if is_slanted {
                 // (it comes out of what stands there somewhere else than it goes in)
-                out.slanted.push(Slanted {
-                    mouth: outer_region(foot.clone())?,
-                    bore: way.and_then(|(_, bore)| bore),
-                });
+                let bore = way.and_then(|(_, bore)| bore);
+                out.slanted.push(slanted(foot.clone(), bore)?);
             } else {
                 out.bores.push(Region2 {
                     outer: hole.reversed(),
@@ -1169,10 +1182,7 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
                 holes: Vec::new(),
             });
         } else if moves_whole(&hole) {
-            out.slanted.push(Slanted {
-                mouth: outer_region(hole)?,
-                bore: None,
-            });
+            out.slanted.push(slanted(hole, None)?);
         }
     }
     for foot in feet {

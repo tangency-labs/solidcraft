@@ -10815,6 +10815,8 @@ pub struct Raised {
 pub struct Slanted {
     /// Its mouth on the face, or the foot it runs through, in the frame of the face's slab.
     pub mouth: solidcore_record::Region2,
+    /// The most volume over the mouth with which a blend only grazes it.
+    pub grazed: f64,
     /// The hole carried on along its own way; `None` where its walls do not all run one way.
     pub bore: Option<Bore>,
 }
@@ -10850,6 +10852,7 @@ fn slanted_record(hole: &solidcore::blend::carried_face::Slanted) -> Slanted {
     let region = solidcore_convert::record_region2;
     Slanted {
         mouth: region(&hole.mouth),
+        grazed: hole.grazed,
         bore: hole.bore.as_ref().map(|bore| Bore {
             plane: solidcore_record::Plane {
                 origin: v(bore.origin),

@@ -265,41 +265,60 @@ fn without_plugs<O: CarryOnOps>(
     Ok(whole)
 }
 
-/// `prism` (what is kept over the face of `plane`) without the holes of `raised` that run at an
-/// angle to the face, each cut along its own way: the prism of the face's sheet, whole over them.
-/// Only those whose mouth, or the foot they run through, `fill` lies over: the blend leaves the
-/// others as they are. `room` as [`CarriedFace`]'s prism has it.
+/// Whether `fill`, what the blend adds, lies over the mouth of `hole` (`over`: the columns over it).
+/// Where the hole's way is not known, only more than grazes it ([`super::Slanted::grazed`]) counts,
+/// and a step that fails does not: the hole stays open straight over its mouth. Where it is known, a
+/// step that fails counts: the blend only grazes the mouth there, and cutting the hole out along its
+/// way takes nothing where it does not reach it.
+fn lies_over<O: CarryOnOps>(
+    ops: &O,
+    fill: &O::Body,
+    hole: &super::Slanted,
+    over: &[O::Body],
+) -> bool {
+    let known = hole.bore.is_some();
+    let mut volume = 0.0;
+    for column in over {
+        match ops.boolean(fill, column, CarryOnBool::Intersect) {
+            Ok(None) => {}
+            Ok(Some(_)) | Err(_) if known => return true,
+            Ok(Some(both)) => volume += ops.volume(&both).unwrap_or(0.0),
+            Err(_) => {}
+        }
+    }
+    volume > hole.grazed
+}
+
+/// `keep` (what is kept of the added material: over the face of `plane`, and past the edge's line)
+/// without the holes of `raised` that run at an angle to the face, each cut along its own way. Past
+/// the edge's line too: there a hole through a leaning wall runs on over the other face. Only those
+/// whose mouth, or the foot they run through, `fill` lies over: the blend leaves the others as they
+/// are. `room` as [`CarriedFace`]'s prism has it.
 ///
 /// # Errors
 /// The application's, at the step; [`StepCause::Nothing`] where the way of a hole that `fill` lies
 /// over is not known, since what the blend adds beside it can't be told from what the hole takes.
 fn without_slanted<O: CarryOnOps>(
     ops: &O,
-    prism: O::Body,
+    keep: O::Body,
     fill: &O::Body,
     raised: &Raised,
     plane: &Plane,
     room: &solidcore::blend::carried_face::KeepRoom,
 ) -> Result<O::Body, StepFailure<O::Error>> {
     let what = "keeping the holes that run at an angle to the face open";
-    let mut kept = prism;
+    let far = room.thickness.max(room.room).max(-room.below);
+    let mut kept = keep;
     for hole in &raised.slanted {
         let over = std::slice::from_ref(&hole.mouth);
         let over = ops
             .extrude(plane, over, room.below, room.room)
             .map_err(failed(what))?;
-        let mut reached = false;
-        for column in &over {
-            // (one that fails is taken as reached: the blend only grazes the mouth there, and the
-            // cut below takes nothing where it does not reach the hole)
-            reached =
-                reached || !matches!(ops.boolean(fill, column, CarryOnBool::Intersect), Ok(None));
-        }
-        if !reached {
+        if !lies_over(ops, fill, hole, &over) {
             continue;
         }
         let bore = hole.bore.as_ref().ok_or_else(nothing(what))?;
-        for solid in slanted_bore(ops, bore, &bore.outline, room.thickness).map_err(failed(what))? {
+        for solid in slanted_bore(ops, bore, &bore.outline, far).map_err(failed(what))? {
             kept = ops
                 .boolean(&kept, &solid, CarryOnBool::Cut)
                 .map_err(failed(what))?
@@ -498,7 +517,6 @@ pub fn carry_on<O: CarryOnOps>(
                 .map_err(failed(what))?
                 .ok_or_else(nothing(what))
         })?;
-        let prism = without_slanted(ops, prism, &fill, &raised, &plane, &room)?;
         // Past the edge's line the fill stands over the other face, not over the flat face's
         // outline, and is kept whole: between the slab's two ends, as far as the slab reaches.
         let what = "building the box past the edge's line";
@@ -523,6 +541,7 @@ pub fn carry_on<O: CarryOnOps>(
             .boolean(&prism, &beyond, CarryOnBool::Union)
             .map_err(failed(what))?
             .ok_or_else(nothing(what))?;
+        let keep = without_slanted(ops, keep, &fill, &raised, &plane, &room)?;
         let joined_direct = ops
             .boolean(&fill, &keep, CarryOnBool::Intersect)
             .map_err(failed(
