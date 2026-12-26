@@ -354,7 +354,8 @@ fn lacks_blend_of<O: CarryOnOps>(
 /// What became of a blend made with the holes in its faces closed ([`blend_over_holes`]).
 #[derive(Debug)]
 pub enum OverHoles<B> {
-    /// It does not apply, or the blend fails without the holes too.
+    /// It does not apply, the blend fails without the holes too, or it fills a hole in a boss beside
+    /// the edge ([`CarryOnOps::keeps_features`]).
     No,
     /// The blend builds without the holes, but they can't be cut out of it here: whatever else
     /// builds on the body with its holes is not that blend.
@@ -483,6 +484,13 @@ fn over_holes<O: CarryOnOps>(
     let joined = ops
         .closed(joined)
         .map_err(failed("checking that the result is closed"))?;
+    // a hole in a boss beside the edge that the blend filled: as where the holes can't be closed
+    if !ops
+        .keeps_features(&joined)
+        .map_err(failed("checking the holes in the bosses beside the edge"))?
+    {
+        return Ok(OverHoles::No);
+    }
     let what = "measuring the result";
     if ops.volume(&joined).map_err(failed(what))? > ops.volume(body).map_err(failed(what))? {
         Ok(OverHoles::Built(Carried {
