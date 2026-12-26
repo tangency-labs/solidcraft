@@ -537,7 +537,8 @@ fn extend_sheet_with_splits(
 /// - [`Error::Unsupported`] (with what): a sheet of no face or of several faces, and the
 ///   kernel's refusals of the face ([`shrink_trim`]: a seam, an edge curve it cannot offset, a
 ///   picked edge with a corner within it, an edge that runs on smoothly into one not picked that
-///   the moved one never meets);
+///   the moved one never meets, a closed one that turns at the seam of its surface, one that ends
+///   on the seam with the face going on beside it);
 /// - [`Error::TooFar`], with the kernel's reason and the longest distance that builds where one
 ///   does: a moved edge reaching the face's far side (it passes a neighbour's far end, the
 ///   neighbours meet before it, or it crosses the face's other edges, a hole's included), or a

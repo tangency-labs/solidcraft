@@ -366,6 +366,43 @@ mod tests {
         );
     }
 
+    /// A pick at a corner is equally near two edges: the trace names the one that moved, the first in
+    /// the face's loop order, not the first in the body's list. Here that list runs against the loop.
+    /// The square's edge moves off both its corners, so neither end recorded for it is left.
+    #[test]
+    fn a_pull_back_picked_at_a_corner_names_the_edge_moved() {
+        let square = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]];
+        let lines: Vec<Curve> = (0..4).map(|i| Curve::Line { start: square[i], end: square[(i + 1) % 4] }).collect();
+        let mut record = Brep::planar_faces(&lines).unwrap().to_native().unwrap();
+        record.edges.reverse();
+        for l in &mut record.faces[0].loops {
+            if let b::Loop::Edges { edges } = l {
+                for e in edges {
+                    e.edge = 3 - e.edge;
+                }
+            }
+        }
+        let sheet = Brep::from_record(&record, true).unwrap();
+        for corner in square {
+            let run = Run::new();
+            let out = run.within(|| sheet.shrink_sheet(&[corner], 1e-3, 1.0)).unwrap();
+            let left = out.to_native().unwrap().vertices;
+            let events = run.take();
+            let params = events
+                .iter()
+                .find_map(|e| match e {
+                    Event::Call { op: "shrink_sheet", params, .. } => Some(params),
+                    _ => None,
+                })
+                .unwrap();
+            let ends: Vec<[f64; 3]> = serde_json::from_value(params["edges"]["picked"][0]["at"].clone()).unwrap();
+            assert_eq!(ends.len(), 2, "{params}");
+            for end in ends {
+                assert!(!left.iter().any(|v| v.point.iter().zip(end).all(|(a, b)| (a - b).abs() < 1e-6)), "{corner:?}: {params}");
+            }
+        }
+    }
+
     /// Two runs traced side by side on two threads keep their own events: each has its own
     /// fillet, never the other's, and a thread with no run over it traces nothing.
     #[test]

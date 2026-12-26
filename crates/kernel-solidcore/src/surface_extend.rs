@@ -1871,10 +1871,13 @@ fn moved_within(body: &Body, record: &brep::Brep, picks: &[Pick], distance: f64,
                 solidcraft_smlib::Error::Unported(_) if one.is_none() => {
                     let alone: Vec<Vec3> =
                         edges.iter().zip(&middles).filter(|(e, _)| !next_to_another(record, **e, &edges)).map(|(_, m)| *m).collect();
-                    first_refused(&alone, |p| match trim(&[[p.x, p.y, p.z]]) {
-                        Err(solidcraft_smlib::Error::Unported(_)) => Ok(true),
-                        Err(e) if crate::smlib_stopped(&e) => Err(failed("extend", e)),
-                        _ => Ok(false),
+                    // untraced: a trace's failed call is the one that was asked for
+                    solidcraft_smlib::trace::scoped(None, || {
+                        first_refused(&alone, |p| match trim(&[[p.x, p.y, p.z]]) {
+                            Err(solidcraft_smlib::Error::Unported(_)) => Ok(true),
+                            Err(e) if crate::smlib_stopped(&e) => Err(failed("extend", e)),
+                            _ => Ok(false),
+                        })
                     })?
                 }
                 _ => one,
@@ -4682,6 +4685,35 @@ mod tests {
         assert_eq!(first_refused(&points, |_| Ok(false)).unwrap(), None);
         let e = first_refused(&points, |p| if p.x < 1.5 { Ok(false) } else { Err(KernelError::Stopped("extend".into())) }).unwrap_err();
         assert!(matches!(e, KernelError::Stopped(_)), "{e:?}");
+    }
+
+    /// An L with its inner corner rounded (radius 3), pulled back at two edges apart, the second
+    /// running on smoothly into the round, which bends away from the move: refused, naming that
+    /// one, and a trace holds the one call that was asked for, not the tries alone that found
+    /// which edge it was.
+    #[test]
+    fn the_search_for_the_refused_edge_is_not_traced() {
+        let v = Vec2::new;
+        let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+        let round = Seg2::Arc { center: v(13.0, 13.0), radius: 3.0, start: -FRAC_PI_2, sweep: -FRAC_PI_2 };
+        let outer = Loop2 {
+            segs: vec![
+                line(v(0.0, 0.0), v(20.0, 0.0)),
+                line(v(20.0, 0.0), v(20.0, 10.0)),
+                line(v(20.0, 10.0), v(13.0, 10.0)),
+                round,
+                line(v(10.0, 13.0), v(10.0, 20.0)),
+                line(v(10.0, 20.0), v(0.0, 20.0)),
+                line(v(0.0, 20.0), v(0.0, 0.0)),
+            ],
+        };
+        let l = patch_region(&Plane::XY, &Region2 { outer, holes: vec![] }).unwrap();
+        let run = solidcraft_smlib::trace::Run::new();
+        let at = [Vec3::new(0.0, 10.0, 0.0), Vec3::new(16.5, 10.0, 0.0)];
+        let e = run.within(|| extend_surface(&l, &at, &with(ExtendMode::Natural, ExtendLimit::Distance(-2.0), true))).unwrap_err().to_string();
+        assert!(e.contains("[16.5, 10, 0]") && e.contains("runs on smoothly"), "{e}");
+        let calls = run.take().into_iter().filter(|e| matches!(e, solidcraft_smlib::trace::Event::Call { op: "shrink_sheet", .. })).count();
+        assert_eq!(calls, 1);
     }
 
     /// The floor of #30988, 0…20 × 0…20 in z = 0.

@@ -11,6 +11,8 @@ use crate::topology::brep::side_extend::on_edge;
 use crate::topology::brep::trim_extend::curved::extend_trim_on_surface;
 use crate::topology::brep::trim_extend::extend_trim;
 
+mod seam;
+
 const TOL: f64 = 1e-6;
 const PI: f64 = std::f64::consts::PI;
 /// How many of the body's tolerances short of the far side the longest pull-back that builds may
