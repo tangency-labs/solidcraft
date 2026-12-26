@@ -141,6 +141,19 @@ fn a_text_id_that_was_not_read_goes_back_by_name_or_place() {
     assert_eq!(saved, file);
 }
 
+/// A sketch's equation record goes by its curve then: editing the curve moves the record to the end.
+#[test]
+fn an_equation_record_with_a_text_id_that_was_not_read_goes_back_by_its_curve() {
+    let file = json!({"equations": [{"id": "a", "curve": "w1", "x": 1}, {"id": "b", "curve": "w2", "x": 2}]});
+    let mut said = NewerFile::new("App", &newer());
+    said.compare(&file, &json!({"equations": [{"curve": "w1"}, {"curve": "w2"}]}), "placeholder", &[]);
+    let mut saved = json!({"equations": [{"curve": "w2"}, {"curve": "w1"}]});
+    assert!(said.restore_into(&mut saved).is_empty());
+    let mut want = file["equations"].as_array().cloned().unwrap();
+    want.reverse();
+    assert_eq!(saved, json!({ "equations": want }));
+}
+
 /// A section that can't be read is left out, kept, and goes back while it is unchanged here.
 #[test]
 fn unreadable_sections_are_left_out_and_kept() {
