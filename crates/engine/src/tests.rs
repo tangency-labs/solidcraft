@@ -14565,6 +14565,40 @@ fn combine_placement_round_trips_as_saved() {
     assert_eq!(now["placement"], saved["placement"]);
 }
 
+/// A placement sent back as saved carries a point (the `pick` and `x` of its snap) that is not read
+/// as the picks are, so one past what a design file holds (1e9) was taken, saved with the feature,
+/// and the design then did not open again: "damaged design: the number 10000000000 is out of
+/// range". It is refused, naming the reference and the number.
+#[test]
+fn combine_placement_refuses_a_saved_reference_with_a_number_the_file_cannot_hold() {
+    let mut s = plate_and_far_pin();
+    let p = json!({"target": "Plate", "tools": ["Pin"], "operation": "cut", "keep_tools": true, "placement": pin_into_pilot()});
+    run(&mut s, "solid.combine", p);
+    let saved = serde_json::to_value(&s.doc.features.last().unwrap().kind).unwrap()["placement"].clone();
+    run(&mut s, "edit.undo", json!({}));
+    let before = s.doc.to_json();
+    let combine = |placement: &Value| json!({"target": "Plate", "tools": ["Pin"], "operation": "cut", "keep_tools": true, "placement": placement});
+    assert!(
+        saved[0]["target"]["snap"]["pick"].is_array() && saved[0]["tool"]["snap"]["pick"].is_array(),
+        "the first rule's snaps have a pick: {saved}"
+    );
+    for (key, number, said) in [("target", json!(1e10), "1e10"), ("tool", json!(-1e300), "-1e300")] {
+        let mut far = saved.clone();
+        far[0][key]["snap"]["pick"][0] = number;
+        let e = s.execute("solid.combine", &combine(&far)).unwrap_err().to_string();
+        assert!(
+            e.contains("placement 1") && e.contains(&format!("`{key}`")) && e.contains("snap.pick[0]") && e.contains(said) && e.contains("1e9"),
+            "{e}"
+        );
+        assert_eq!(s.doc.to_json(), before, "{key}: the refused combine changed the design");
+    }
+    // What the walk leaves: the limit itself, and whole numbers (ids, paths) of any size.
+    let held = json!({"occurrence": 18446744073709551615_u64, "snap": {"pick": [1e9, -1e9, 0.5]}});
+    assert_eq!(crate::params::real_beyond_the_file(&held), None);
+    let far = json!({"snap": {"x": {"dir": [0, 1.000_000_001e9, 0]}}});
+    assert!(crate::params::real_beyond_the_file(&far).is_some_and(|why| why.contains("`snap.x.dir[1]` is 1.000000001e9")));
+}
+
 /// A placement reference on a face must be on the body it is given for: the target's on the
 /// target, the tool's on the tool. One picked on a third body is refused, naming it, rather than
 /// placing the tool against that body (#23542).

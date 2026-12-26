@@ -365,7 +365,7 @@ fn tolerance_names(read: &ReadPmi) -> Vec<&str> {
 }
 
 const FLATNESS: &str = "#225=FLATNESS_TOLERANCE('F1','',#224,#222);";
-const RUNOUT: &str = "#246=CIRCULAR_RUNOUT_TOLERANCE('F4','',#243,#241,(#245),$);";
+const RUNOUT: &str = "#246=CIRCULAR_RUNOUT_TOLERANCE('F4','',#243,#241,(#245));";
 const ZONE_FORM: &str = "#239=TOLERANCE_ZONE_FORM('cylindrical or circular');";
 const END: &str = "ENDSEC;\nEND-ISO-10303-21;";
 
@@ -408,7 +408,7 @@ fn a_tolerance_with_a_condition_solidcraft_cannot_keep_is_listed_and_not_read_wi
         ),
         (FLATNESS, with("A_NEWER_KIND_OF_TOLERANCE(#228)"), "F1", &format!("{one}its A_NEWER_KIND_OF_TOLERANCE record")),
         (FLATNESS, "#225=GEOMETRIC_TOLERANCE('F1','',#224,#222);".into(), "F1", "its characteristic is not one this reader knows"),
-        (RUNOUT, RUNOUT.replace('$', "#300"), "F4", &format!("{one}an angle it is measured at")),
+        (RUNOUT, RUNOUT.replace("));", "),#300);"), "F4", &format!("{one}an angle it is measured at")),
         (END, after("#300=PROJECTED_ZONE_DEFINITION(#240,(),#98,#228);"), "F3", &format!("{one}a projected zone")),
         (END, after("#300=NON_UNIFORM_ZONE_DEFINITION(#240,());"), "F3", &format!("{one}a zone of changing width")),
         (END, after("#300=TOLERANCE_ZONE_DEFINITION(#240,(#222));"), "F3", &format!("{one}a zone with its own boundaries")),
