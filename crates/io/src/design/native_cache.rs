@@ -274,7 +274,16 @@ pub(super) fn encode_model_with_budget(model: &SavedModel, document: &[u8], file
         why =
             Some(format!("unpacked bodies are {} MB, over the {} MB unpacked room in the file", total >> 20, expanded_space.min(max_payload) >> 20));
     }
-    // Fewer states. The bodies are encoded already: a state costs the slices it adds.
+    // Fewer states. The bodies are encoded already: a state costs the slices it adds. They have the
+    // payload's limit and the records the manifest's, so a choice within both fits at the first try
+    // (#41291). Where the file has room for nearly all of it unpacked, the choice stays within that:
+    // no part is packed only to learn its size.
+    let unpacked = (file_space.saturating_sub(64) / 1001).saturating_mul(1000);
+    // The bodies' table and the slices' places are not counted by the choice.
+    let unpacked = unpacked.saturating_sub(model.bodies.len().saturating_mul(64).saturating_add(4096));
+    if unpacked >= max_payload / 8 * 7 {
+        budget = budget.min(unpacked);
+    }
     let size = |s: &usize| encoded.slices.get(*s).map_or(0, Vec::len);
     let pieces: Vec<Vec<(usize, usize)>> = encoded
         .bodies
@@ -282,7 +291,7 @@ pub(super) fn encode_model_with_budget(model: &SavedModel, document: &[u8], file
         .map(|(s, placed)| std::iter::once(s).chain(placed.as_ref().and_then(|(part, _)| encoded.parts.get(*part))).map(|s| (*s, size(s))).collect())
         .collect();
     for _ in 0..16 {
-        let Some((thin, kept, counted)) = model.thinned_without(&pieces, budget, &encoded.unusable) else { break };
+        let Some((thin, kept, counted)) = model.thinned_within(&pieces, max_payload, budget, &encoded.unusable) else { break };
         // Only the final state, which is kept whatever it costs: nothing smaller is left to try.
         // Break early only when its unpacked bytes already exceed the unpacked budget; a final
         // state larger than `file_space` uncompressed may still fit once Deflate-compressed.
