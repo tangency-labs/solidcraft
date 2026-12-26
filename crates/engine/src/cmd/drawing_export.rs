@@ -303,8 +303,11 @@ fn export_reply(s: &mut Session, p: &Value, bytes_out: Option<&mut Vec<u8>>, act
         }
     }
     let mut pictures = Vec::with_capacity(sheets.len());
-    for &sheet in &sheets {
-        pictures.push(SheetPictures::new(s, &d, sheet).map_err(|e| bad(CMD, e))?);
+    // DXF counts the pictures it omits. It needs neither their models nor their pixels.
+    if request.format != ExportFormat::Dxf {
+        for (&sheet, built) in sheets.iter().zip(&drawn) {
+            pictures.push(SheetPictures::for_scene(s, &d, sheet, built).map_err(|e| bad(CMD, e))?);
+        }
     }
     let mut scenes: Vec<Prepared> = Vec::with_capacity(drawn.len());
     for built in &drawn {

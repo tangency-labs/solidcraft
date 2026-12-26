@@ -5619,8 +5619,8 @@ fn a_cylinders_drag_placement_works_on_a_full_section_view() {
 
 /// Refusal cases for cylinder drag placement on section views (#509): dragging `line_through_mm`
 /// between a cylinder's ends on a full section view is refused with advice to place it past an end. Drag
-/// placement on an undrawn section view (a `"shaded"` full section view) is still refused
-/// with `"its view isn't drawn"`, leaving drawing and undo unchanged; an `"aligned"` section can't be made.
+/// placement on a shaded full section still works. A saved aligned section, which cannot be
+/// drawn, refuses both placements without changing the drawing or its undo history.
 #[test]
 fn a_cylinders_drag_on_undrawn_or_invalid_section_is_refused() {
     let (mut s, top, _, section, on_boss, on_bore) = sectioned_cylinder_views();
@@ -5654,14 +5654,33 @@ fn a_cylinders_drag_on_undrawn_or_invalid_section_is_refused() {
     assert!(e.contains("not supported yet: an aligned section"), "{e}");
     assert_eq!((s.drawing("test").unwrap().to_json().unwrap(), s.undo.len()), (before, steps));
 
-    // A "shaded" full section view is not drawn yet either.
+    // Shading changes no dimension. The boss has radius 5, so both drag previews read diameter 10.
     run(&mut s, "drawing.view.edit", json!({"view": sec, "set": {"visual_style": "shaded"}}));
     let (before, steps) = (s.drawing("test").unwrap().to_json().unwrap(), s.undo.len());
-    for p in [
+    let drags = [
         json!({"view": sec, "kind": {"cylinder": {"face": on_boss}}, "text_to_mm": [345.0, 163.0]}),
         json!({"view": sec, "kind": {"cylinder": {"face": on_boss}}, "line_through_mm": [345.0, 145.0]}),
-    ] {
-        let e = refused_alike(&mut s, &p);
+    ];
+    for p in &drags {
+        let dry = previewed(&mut s, p);
+        reads(&dry, 10.0, "⌀10.00");
+    }
+    assert_eq!((s.drawing("test").unwrap().to_json().unwrap(), s.undo.len()), (before, steps));
+
+    // A saved aligned cut can still be opened. Keep the same first leg and arrow side
+    // as the full section so the X-axis boss stays side-on for these dimension drags.
+    s.edit_drawing(EDIT, |d| {
+        use solidcraft_doc::drawing::cutting_line::{ArrowSide, CuttingLine, SectionKind};
+        let points = vec![Vec2::new(-10.0, 20.0), Vec2::new(50.0, 20.0), Vec2::new(50.0, 45.0)];
+        let v = d.views.iter_mut().find(|v| v.id == section).unwrap();
+        let ViewKind::Section { line, .. } = &mut std::sync::Arc::make_mut(v).kind else { panic!("expected a section") };
+        *line = CuttingLine::new(SectionKind::Aligned, points, ArrowSide::Left).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    let (before, steps) = (s.drawing("test").unwrap().to_json().unwrap(), s.undo.len());
+    for p in &drags {
+        let e = refused_alike(&mut s, p);
         assert!(e.contains("its view isn't drawn"), "{p}: {e}");
     }
     assert_eq!((s.drawing("test").unwrap().to_json().unwrap(), s.undo.len()), (before, steps));
