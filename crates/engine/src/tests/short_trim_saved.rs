@@ -190,3 +190,20 @@ fn a_hollowed_loft_saved_by_0_70_0_opens_as_saved_and_takes_a_thicker_wall() {
     let grown = volume(&mut s) - 1387.8504458750201;
     assert!(rel(grown, 0.005 * cavity) < 5e-3, "{grown} against {}", 0.005 * cavity);
 }
+
+/// `turned-cone-cut-0.72.0.sc`, saved by SolidCraft 0.72.0: a cone turned round an axis beside it, and a slab
+/// cut out of what it sweeps. It opens and rebuilds as saved, with nothing said, and takes a hole: main's
+/// trims of the swept walls are sound, so they are kept.
+#[test]
+fn a_turned_cone_cut_and_saved_by_0_72_0_opens_as_saved_and_takes_a_hole() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/turned-cone-cut-0.72.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    as_in_0_70_0(&mut s, "as saved", 1192.5377902890527, 19);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.is_empty(), "{said}");
+    as_in_0_70_0(&mut s, "rebuilt", 1192.5377902890527, 19);
+    run(&mut s, "solid.cylinder", json!({"base": [10.5655, 0.3, -40], "radius": 0.35, "height": 80, "operation": "cut", "targets": ["S", "S (1)"]}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!(volume(&mut s) < 1192.5);
+}
