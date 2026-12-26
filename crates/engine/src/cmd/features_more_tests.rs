@@ -2462,6 +2462,68 @@ fn emboss_names_the_text_that_lies_off_the_face() {
     assert!(e.contains(r#"off it: text "CD" at (27, 8))"#), "{e}");
 }
 
+/// A sketch `Marks` on `plane` with the closed `outlines`, and the refusal of an emboss at `face` of
+/// the profiles at the points `picks`, moved by `offset_x`.
+fn refused_marks(s: &mut Session, plane: Value, outlines: &[Vec<[i32; 2]>], picks: &[[f64; 2]], face: [i32; 3], offset_x: f64) -> String {
+    run(s, "sketch.create", json!({"plane": plane, "name": "Marks"}));
+    for outline in outlines {
+        let closed: Vec<[i32; 2]> = outline.iter().chain(outline.first()).copied().collect();
+        run(s, "sketch.line", json!({ "points": closed }));
+    }
+    run(s, "sketch.finish", json!({}));
+    let picks: Vec<Value> = picks.iter().map(|p| json!({ "point": p })).collect();
+    let ask = json!({"sketch": "Marks", "profiles": picks, "depth": 0.5, "face": face, "offset_x": offset_x});
+    s.execute("solid.emboss", &ask).unwrap_err().to_string()
+}
+
+fn corners([x0, y0, x1, y1]: [i32; 4]) -> Vec<[i32; 2]> {
+    vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+}
+
+/// #38830 review: where profiles that share an edge are joined and lie off the face, the refusal
+/// names those two and not a third that fits, though it lies in the box round them. On a 7 x 7 plate
+/// with a square at (5.5, 5.5) that fits: two bars that make an L round the plate; a ring round it
+/// and an L, whose centres lie outside themselves, each with a bar at its side.
+#[test]
+fn emboss_names_only_the_joined_profiles_that_lie_off_the_face() {
+    let fits = corners([5, 5, 6, 6]);
+    let l = vec![[-3, -3], [10, -3], [10, -1], [-1, -1], [-1, 10], [-3, 10]];
+    // The L is two bars of areas 26 and 22 with their middles at (3.5, -2) and (-2, 4.5).
+    let l_at = format!("({:.6}, {:.6})", (26.0 * 3.5 - 22.0 * 2.0) / 48.0, (22.0 * 4.5 - 26.0 * 2.0) / 48.0);
+    let ring = [corners([-5, -5, 12, 12]), corners([-2, -2, 9, 9])];
+    for (outlines, picks, named) in [
+        (vec![corners([-3, -3, 10, -1]), corners([-3, -1, -1, 10])], [[0.0, -2.0], [-2.0, 5.0]], ["(3.5, -2)", "(-2, 4.5)"]),
+        ([&ring[..], &[corners([12, 0, 15, 3])]].concat(), [[-4.0, 0.0], [13.5, 1.5]], ["(3.5, 3.5)", "(13.5, 1.5)"]),
+        (vec![l, corners([-6, -3, -3, 0])], [[0.0, -2.0], [-4.5, -1.5]], [l_at.as_str(), "(-4.5, -1.5)"]),
+    ] {
+        for offset_x in [0.0, 0.5] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 7, "width": 7, "height": 2, "body_name": "Plate"}));
+            let outlines = [outlines.clone(), vec![fits.clone()]].concat();
+            let top = json!({"origin": [0, 0, 2], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+            let e = refused_marks(&mut s, top, &outlines, &[picks[0], picks[1], [5.5, 5.5]], [1, 1, 2], offset_x);
+            assert!(e.contains("(profile 1 of 2 lies off it: "), "{e}");
+            for at in named {
+                assert!(e.contains(&format!("a profile at {at}")), "{at}, moved {offset_x}: {e}");
+            }
+            assert_eq!(e.matches("a profile at").count(), 2, "moved {offset_x}: {e}");
+        }
+    }
+}
+
+/// #38830 review: on a cylinder's wall too every profile off it is named, and one between them that
+/// fits is not. A rod of radius 20, 40 high, and squares 10 off its side above, on and below it.
+#[test]
+fn emboss_on_a_cylinder_names_every_profile_off_its_wall() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "diameter": 40, "height": 40, "body_name": "Rod"}));
+    let side = json!({"origin": [0, -30, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+    let marks = [corners([-3, 50, 3, 55]), corners([-3, 10, 3, 15]), corners([-3, -20, 3, -15])];
+    let e = refused_marks(&mut s, side, &marks, &[[0.0, 52.0], [0.0, 12.0], [0.0, -17.0]], [0, -20, 20], 0.0);
+    assert!(e.contains(" of 3 lie off it: ") && e.contains("a profile at (0, 52.5)") && e.contains("a profile at (0, -17.5)"), "{e}");
+    assert_eq!(e.matches("a profile at").count(), 2, "{e}");
+}
+
 /// The point an Emboss feature saved for its face.
 fn saved_emboss_face(s: &Session, name: &str) -> cad_values::Vec3 {
     match s.doc.find_feature(name).map(|f| &f.kind) {
