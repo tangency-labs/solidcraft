@@ -323,14 +323,15 @@ jobs:
           # the app's Windows-only window procedure answers from), their scripts, the control
           # server (its refusals, #10967), the code that sizes, moves and pops out windows, a changed
           # line of app or crate code that names Windows (`cfg(windows)`, its APIs; not in tests), or
-          # a lockfile change that moves the graphics stack (wgpu, naga, egui, winit, windows). Pull
+          # a lockfile change that moves the graphics stack (wgpu, naga, egui, winit, windows), or a
+          # change of this workflow that concerns these jobs (scripts/ci/windows_ci_change.py). Pull
           # requests and merge groups share it.
           windows_paths() {
             while IFS= read -r -d '' path; do
               case "$path" in
                 crates/gpu/*|crates/window-gpu/*|crates/viewport-gpu/*|crates/viewport-egui/*|crates/*.wgsl|crates/ui-kit/src/window_chrome*|crates/ui-egui/src/titlebar.rs|vendor/winit/*|apps/solidcraft/*|crates/ui-egui/src/gpu.rs|vendor/egui/*|crates/control/src/server.rs) windows=true ;;
                 crates/ui-kit/src/window_*|crates/control-egui/src/window.rs|crates/ui-egui/src/view_window*|crates/ui-egui/src/new_window.rs|crates/ui-egui/src/small_window.rs) windows=true ;;
-                tools/windows-*.ps1|.github/workflows/ci.yml|rust-toolchain*|.cargo/*) windows=true ;;
+                tools/windows-*.ps1|rust-toolchain*|.cargo/*) windows=true ;;
               esac
             done < "$1"
             if [ "$windows" = false ] && grep -qxz 'Cargo.lock' "$1" \
@@ -341,6 +342,12 @@ jobs:
             # Read to the end (no -q): under pipefail, a grep that stops early fails a large diff.
             if [ "$windows" = false ] && git diff "$2" -- 'apps/*.rs' 'crates/*.rs' ':!*tests*' \
               | grep -E '^[+-].*(cfg.*windows|windows_sys|windows::)' > /dev/null; then
+              windows=true
+            fi
+            # This workflow: only a change that concerns the Windows jobs, or the actions and scripts they
+            # use. Anything but a clear `false` runs them.
+            if [ "$windows" = false ] \
+              && [ "$(python3 -I scripts/ci/windows_ci_change.py --base "${2%...*}" --head "${2#*...}")" != false ]; then
               windows=true
             fi
           }
@@ -966,6 +973,8 @@ jobs:
         run: python3 -I scripts/ci/test_affected.py
       - name: Windows shader job selection self-test
         run: python3 -I scripts/ci/test_windows_shaders.py
+      - name: Windows jobs in ci.yml self-test
+        run: python3 -I scripts/ci/test_windows_ci_change.py
       - name: Build disk file times self-test
         run: python3 -I scripts/ci/test_warm_target.py
       - name: Merge onto main self-test
