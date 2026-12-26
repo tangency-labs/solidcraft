@@ -7,6 +7,7 @@
 //! | Function | What it gives |
 //! |---|---|
 //! | [`close_chains`] | the closed loops of some open chains, and where their ends landed on the boundary |
+//! | [`without_runs_along`] | a chain less what its two ends run along the boundary |
 //! | [`orient_open_chain`] | a chain turned to have the cut's hole on its left, and a point of the hole beside it |
 //! | [`unhook_ends`] | a fitted chain whose first and last pieces don't start or end by running backwards |
 //!
@@ -322,6 +323,55 @@ pub fn close_chains(
         loops: closed_loops,
         ends,
     })
+}
+
+/// `segs`, an open chain, less what its two ends run along lines of the boundary of `outline`,
+/// both within `tol` of one line: there the chain follows an edge the region already had (a cut's
+/// wall that lies in one plane with an older cut's beside it is one face with it), and closed along
+/// the boundary it would run out and back over it. A chain that runs along the boundary all the
+/// way is left as it is.
+#[must_use]
+pub fn without_runs_along(segs: Vec<Seg2>, outline: &[Region2], tol: f64) -> Vec<Seg2> {
+    let edges: Vec<[Vec2; 2]> = boundary_loops(outline)
+        .into_iter()
+        .flatten()
+        .filter_map(|s| match s {
+            Seg2::Line { a, b } => Some([a, b]),
+            _ => None,
+        })
+        .collect();
+    let from_start = |mut segs: Vec<Seg2>| {
+        while let Some(&Seg2::Line { a, b }) = segs.first() {
+            let length = a.dist(b);
+            // How far along the chain's line, in mm, an edge that holds its start runs.
+            let run = |[c, d]: &[Vec2; 2]| {
+                let way = (b - a) * (1.0 / length);
+                let ([c, d], off) = (
+                    [*c - a, *d - a].map(|v| v.dot(way)),
+                    [c, d].map(|p| way.cross(*p - a).abs()),
+                );
+                (off.iter().all(|o| *o <= tol) && c.min(d) <= tol).then_some(c.max(d))
+            };
+            let along = edges.iter().filter_map(run).fold(0.0, f64::max);
+            if along <= tol {
+                break;
+            }
+            if along < length - tol {
+                if let Some(first) = segs.first_mut() {
+                    *first = Seg2::Line {
+                        a: a + (b - a) * (along / length),
+                        b,
+                    };
+                }
+            } else {
+                segs.remove(0);
+            }
+        }
+        segs
+    };
+    let turned = |segs: Vec<Seg2>| -> Vec<Seg2> { segs.iter().rev().map(Seg2::reversed).collect() };
+    let left = turned(from_start(turned(from_start(segs.clone()))));
+    if left.is_empty() { segs } else { left }
 }
 
 /// Why [`orient_open_chain`] refuses.
@@ -640,6 +690,28 @@ mod tests {
             close_chains(&[across], &sheet(true), 1e-3),
             Err(ChainsRefused::EndsUnpaired)
         );
+    }
+
+    /// A chain round a cut from (3, 4) to (6, 6) beside a hole from (4, 4) to (6, 6) runs along the
+    /// hole's edges to x = 6 at both ends: those runs come off, and what is left closes into the
+    /// 1 x 2 beside the hole. A chain clear of the edges, and one along them all the way, stay.
+    #[test]
+    fn runs_along_the_boundary_come_off_a_chains_ends() {
+        let beside = lines(&[(6.0, 6.0), (3.0, 6.0), (3.0, 4.0), (6.0, 4.0)]);
+        let left = without_runs_along(beside, &sheet(true), 1e-6);
+        assert_eq!(
+            left,
+            lines(&[(4.0, 6.0), (3.0, 6.0), (3.0, 4.0), (4.0, 4.0)])
+        );
+        let open = OpenChain {
+            segs: left,
+            probe: pt(3.5, 5.0),
+        };
+        let closed = close_chains(&[open], &sheet(true), 1e-2).unwrap();
+        assert!((area(&closed.loops[0]) - 2.0).abs() < 1e-12);
+        for kept in [notch().segs, lines(&[(2.0, 0.0), (5.0, 0.0)])] {
+            assert_eq!(without_runs_along(kept.clone(), &sheet(false), 1e-6), kept);
+        }
     }
 
     /// A probe outside the loop it closes refuses it: a point in the sheet away from the notch,
