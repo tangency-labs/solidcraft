@@ -368,7 +368,14 @@ pub(crate) fn add_parts(doc: &Document, state: &mut crate::ModelState) -> Vec<(u
                     return Err(crate::DocError::Invalid("the mounting hole is smaller than the shank: no hardware part".into()));
                 }
                 let body = kernel::place_matrix(&part.body, placement)?;
-                let name = format!("{} hardware {}:{}", sheet.body, mounting.feature, mounting.copy);
+                // the sheet, what it is, and its hole's number, with the copy's own after the first
+                let mut name = format!("{} {} {}", sheet.body, mounting.kind.label(), mounting.feature);
+                if mounting.copy > 0 {
+                    name.push_str(&format!(" ({})", mounting.copy.saturating_add(1)));
+                }
+                while state.bodies.iter().any(|b| b.name == name) {
+                    name.push('\'');
+                }
                 let mut made = ModelBody::new(name.clone(), body, mounting.feature);
                 made.hardware = Some(HardwareBody { sheet: sheet.body.clone(), feature: mounting.feature, copy: mounting.copy });
                 made.component = parent.component;

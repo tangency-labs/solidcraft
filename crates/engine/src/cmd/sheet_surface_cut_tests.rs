@@ -2449,6 +2449,8 @@ fn press_in_parts_have_exact_volumes_and_places_on_either_sheet_face() {
             let parts = press_in_bodies(&s);
             assert_eq!(parts.len(), 1, "{kind}, flip={flip}");
             let part = &parts[0];
+            let from = part.hardware.as_ref().unwrap();
+            assert_eq!(part.name, format!("{} {} {}", from.sheet, kind.replace('_', " "), from.feature), "named after what it is");
             assert!(part.is_purchased(&s.doc));
             let measured = solidcraft_kernel::measure_mass(&part.body).unwrap().volume;
             assert!((measured - volume).abs() < 1e-7 * volume, "{kind}, flip={flip}: {measured} vs {volume}");
