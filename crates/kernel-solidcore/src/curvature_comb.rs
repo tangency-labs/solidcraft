@@ -149,6 +149,21 @@ pub fn edge_middle(body: &Body, edge: usize) -> Result<Option<Vec3>> {
     })
 }
 
+/// The points of edge `edge` of `body` a quarter, a half and three quarters along its parameter
+/// interval: three points of its own, also on a closed edge. `None` for an edge that is not there or
+/// whose curve does not evaluate.
+pub(crate) fn edge_quarters(body: &Body, edge: usize) -> Result<Option<[Vec3; 3]>> {
+    body.brep_query("points along an edge", || {
+        crate::guard("points along an edge", || {
+            let Some(curve) = body.edge_curve(edge) else { return Ok(None) };
+            let [t0, t1] = curve.interval();
+            let at = |part: f64| curve.point(t0 + part * (t1 - t0)).filter(|p| p.is_finite());
+            let (Some(a), Some(b), Some(c)) = (at(0.25), at(0.5), at(0.75)) else { return Ok(None) };
+            Ok(Some([a, b, c]))
+        })
+    })
+}
+
 /// How far the middle of edge `edge` of `body` lies from `other`: the exact distance to `other`'s
 /// nearest face however far it lies, as solidcore-ops measures it
 /// ([`solidcore_ops::Body::edge_middle_nearest_distance`]). `None` for an edge that is not there,

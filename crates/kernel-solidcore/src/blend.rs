@@ -2230,9 +2230,9 @@ const ALONG: f64 = 0.984_807_753_012_208;
 /// left out: the round end of a short slot, near its straight side, is not another edge to choose.
 ///
 /// Of edges along one line it is the nearer, and it is blended at its middle. `None` where there is
-/// no such edge, where two are equally near, and where the nearest one is what a chamfer left of
-/// the edge sought ([`left_by_a_chamfer`]). Picks near no edge at all are refused, as
-/// [`blend_edges`] refuses them.
+/// no such edge, where two are equally near (unless one runs on smoothly into the other), and where
+/// the nearest one is what a chamfer left of the edge sought ([`left_by_a_chamfer`]). Picks near no
+/// edge at all are refused, as [`blend_edges`] refuses them.
 pub fn blend_edges_along(body: &Body, sought: &[EdgeSought]) -> Result<Vec<Option<(usize, Vec3)>>> {
     let at: Vec<Vec3> = sought.iter().map(|s| s.at).collect();
     let mut found = Vec::with_capacity(sought.len());
@@ -2298,6 +2298,18 @@ fn left_by_a_chamfer(body: &Body, among: &[usize], e: usize, s: &EdgeSought) -> 
     Ok(false)
 }
 
+/// Whether edge `e` lies on the line or circle of edge `of`, continued past its ends: three points
+/// of `e` do, within `tie`. One could be where the two cross.
+fn on_the_curve_of(body: &Body, of: usize, e: usize, tie: f64) -> Result<bool> {
+    let Some(points) = crate::curvature_comb::edge_quarters(body, e)? else { return Ok(false) };
+    for p in points {
+        if crate::curvature_comb::edge_beside(body, of, p)?.is_none_or(|b| b.across > tie) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Of the edges `among`, the one [`blend_edges_along`] takes for `s`, with its middle.
 fn nearest_across(body: &Body, among: &[usize], s: &EdgeSought) -> Result<Option<(usize, Vec3)>> {
     let tie = (body.size() * 1e-6).max(1e-6);
@@ -2322,18 +2334,20 @@ fn nearest_across(body: &Body, among: &[usize], s: &EdgeSought) -> Result<Option
         fit.retain(|(e, b)| b.past <= tie || !next.contains(e));
     }
     let Some(&(nearest, near)) = fit.iter().min_by(|a, b| a.1.across.total_cmp(&b.1.across)) else { return Ok(None) };
-    let (mut taken, mut past) = (nearest, near.past);
+    // the pieces of the nearest edge's own line or circle, and how far past each the point lies
+    let mut pieces = vec![(nearest, near.past)];
     for &(e, b) in fit.iter().filter(|(e, _)| *e != nearest) {
-        // another piece of the nearest edge's own line or circle, else an edge of its own
-        let on_its_line = match crate::curvature_comb::edge_middle(body, e)? {
-            Some(middle) => crate::curvature_comb::edge_beside(body, nearest, middle)?.is_some_and(|m| m.across <= tie),
-            None => false,
-        };
-        if on_its_line {
-            if b.past < past {
-                (taken, past) = (e, b.past);
-            }
+        if on_the_curve_of(body, nearest, e, tie)? {
+            pieces.push((e, b.past));
         } else if b.across <= near.across + tie {
+            return Ok(None);
+        }
+    }
+    let Some(&(taken, past)) = pieces.iter().min_by(|a, b| a.1.total_cmp(&b.1)) else { return Ok(None) };
+    if pieces.iter().any(|(e, p)| *e != taken && *p <= past + tie) {
+        // as near to two pieces: one blend takes both where they join smoothly, else it is a guess
+        let chain = chain_of(body, &[taken], &[])?;
+        if pieces.iter().any(|(e, p)| *p <= past + tie && !chain.contains(e)) {
             return Ok(None);
         }
     }
