@@ -5,6 +5,12 @@
     "measure.area_x_axis": "X axis",
     "measure.area_y_axis": "Y axis"
   },
+  "af": {
+    "measure.area_centroid": "Swaartepunt",
+    "measure.area_moments": "Tweede momente van oppervlakte",
+    "measure.area_x_axis": "X-as",
+    "measure.area_y_axis": "Y-as"
+  },
   "de": {
     "measure.area_centroid": "Schwerpunkt",
     "measure.area_moments": "Flächenträgheitsmomente",

@@ -3,6 +3,10 @@
     "prefs.hover_feature_outline": "Outline the feature under the pointer",
     "prefs.hover_feature_outline_help": "With no command running, the faces of the feature that made the face under the pointer get a thin outline in a separate highlight color, the same for every feature. When off, only the face under the pointer lights up, as before."
   },
+  "af": {
+    "prefs.hover_feature_outline": "Omlyn die bewerking onder die wyser",
+    "prefs.hover_feature_outline_help": "Met geen opdrag aan die gang nie, kry die vlakke van die bewerking wat die vlak onder die wyser gemaak het 'n dun buitelyn in 'n aparte verligtingskleur, dieselfde vir elke bewerking. Wanneer af, lig slegs die vlak onder die wyser op, soos voorheen."
+  },
   "en-GB": {
     "prefs.hover_feature_outline_help": "With no command running, the faces of the feature that made the face under the pointer get a thin outline in a separate highlight colour, the same for every feature. When off, only the face under the pointer lights up, as before."
   },

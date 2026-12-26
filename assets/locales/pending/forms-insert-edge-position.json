@@ -10,6 +10,17 @@
     "forms.insert.position_middle": "Middle",
     "forms.insert.unrefined_moves": "On an unrefined Form the new loop moves the surface, so it lands where the preview shows, not exactly at the distance. To place it exactly, first refine all faces along the loop equally. The surface then moves only slightly, but an edge across the mirror plane takes a loop only in its middle."
   },
+  "af": {
+    "forms.insert.cursor_help": "Klik 'n rand om die lus daaroor by daardie punt in te voeg. Afstand, soos 25% of 12 mm, stel die posisie vanaf die ent naaste aan die wyser.",
+    "forms.insert.distance": "Afstand",
+    "forms.insert.distance_invalid": "Voer 'n afstand in soos 25% of 12 mm.",
+    "forms.insert.distance_range": "Kies 'n afstand tussen 1% en 99% van die rand.",
+    "forms.insert.lands_at": "{aim}, land by {place}",
+    "forms.insert.position": "Posisie",
+    "forms.insert.position_cursor": "By wyser",
+    "forms.insert.position_middle": "Middel",
+    "forms.insert.unrefined_moves": "Op 'n onverfynde Vorm skuif die nuwe lus die oppervlak, so dit land waar die voorskou wys, nie presies by die afstand nie. Om dit presies te plaas, verfyn eers alle vlakke langs die lus eweredig. Die oppervlak skuif dan slegs effens, maar 'n rand oor die spieëlvlak neem 'n lus slegs in sy middel."
+  },
   "de": {
     "forms.insert.cursor_help": "Klicken Sie auf eine Kante, um dort eine Kantenschleife quer zur Kante einzufügen. Abstand, etwa 25% oder 12 mm, legt die Position ab dem Ende fest, das dem Mauszeiger am nächsten ist.",
     "forms.insert.distance": "Abstand",

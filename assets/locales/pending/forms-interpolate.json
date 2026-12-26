@@ -8,6 +8,15 @@
     "forms.interpolate.moved": "Control points moved: {moved}, the farthest by {distance} mm. Before, the surface was up to {before} mm off.",
     "forms.interpolate.result": "Points the surface now passes through: {points}"
   },
+  "af": {
+    "cmd.form.prototype.interpolate": "Interpoleer Vorm",
+    "forms.interpolate.deviation": "Grootste oorblywende afwyking: {deviation} mm",
+    "forms.interpolate.held": "Gevriesde punte uitgelaat: {count}. Hulle bly waar hulle is.",
+    "forms.interpolate.help": "Interpoleer skuif die kontrolepunte totdat die oppervlak deur die plekke gaan waar hulle nou is: die oppervlak kom uit tot by sy beheerkou. Kontrolepunte wat nie gekies is nie, bly waar hulle is. Gevriesde punte bly ook, en met simmetrie aan skuif die maats van die gekose punte eenders.",
+    "forms.interpolate.interpolate": "Interpoleer",
+    "forms.interpolate.moved": "Kontrolepunte geskuif: {moved}, die verste met {distance} mm. Voorheen was die oppervlak tot {before} mm af.",
+    "forms.interpolate.result": "Punte waardeur die oppervlak nou gaan: {points}"
+  },
   "ar": {
     "cmd.form.prototype.interpolate": "استيفاء الشكل الحر",
     "forms.interpolate.deviation": "أكبر انحراف متبقٍّ: {deviation} mm",

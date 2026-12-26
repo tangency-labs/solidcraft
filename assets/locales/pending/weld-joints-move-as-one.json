@@ -2,6 +2,9 @@
   "en": {
     "dialog.move_welded": "Also moves the parts welded to them, as one: {parts}."
   },
+  "af": {
+    "dialog.move_welded": "Skuif ook die onderdele wat daaraan gesweis is, as een: {parts}."
+  },
   "ar": {
     "dialog.move_welded": "يحرّك أيضًا الأجزاء الملحومة بها، ككتلة واحدة: {parts}."
   },

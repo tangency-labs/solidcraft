@@ -4,6 +4,11 @@
     "ui.print_face_set_not_saved": "{body}: print face set for this session. Saves leave it out while Keep print faces (Preferences > General) is off.",
     "ui.print_faces_not_saved": "Saved without the print faces of {bodies}: Keep print faces (Preferences > General) is off."
   },
+  "af": {
+    "file_load.print_faces_left_out": "Oopgemaak sonder die drukvlakke van {bodies}: Hou drukvlakke (Voorkeure > Algemeen) is af.",
+    "ui.print_face_set_not_saved": "{body}: drukvlakstel vir hierdie sessie. Stoor laat dit uit terwyl Hou drukvlakke (Voorkeure > Algemeen) af is.",
+    "ui.print_faces_not_saved": "Gestoor sonder die drukvlakke van {bodies}: Hou drukvlakke (Voorkeure > Algemeen) is af."
+  },
   "ar": {
     "file_load.print_faces_left_out": "فُتح التصميم دون أوجه الطباعة لـ {bodies}: خيار الاحتفاظ بأوجه الطباعة (التفضيلات > عام) معطّل.",
     "ui.print_face_set_not_saved": "{body}: تم تعيين وجه الطباعة لهذه الجلسة. لا يُحفظ مع التصميم ما دام خيار الاحتفاظ بأوجه الطباعة (التفضيلات > عام) معطّلًا.",

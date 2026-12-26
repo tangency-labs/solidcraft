@@ -1,4 +1,17 @@
 {
+  "af": {
+    "ui.split_face_curve_gone": "'n Gekose kromme is nie meer in sy skets nie: kies die verdeelgereedskap weer",
+    "ui.split_face_direction_needs_curves": "'n Rigting geld net vir sketskrommes: maak dit skoon om langs 'n werkvlak of vlak te verdeel",
+    "ui.split_face_direction_pick": "Kies 'n as, 'n reguit sketslyn of 'n rand vir die rigting",
+    "ui.split_face_direction_tip": "Opsioneel: die rigting waarin die skets se krommes ge-Sweep word om die vlakke te sny. Leeg: die skets se normaal vir plat krommes, die vlakke se normaal by elke 3D-kromme",
+    "ui.split_face_keep_direction": "Hou die gestoorde rigting",
+    "ui.split_face_keep_direction_tip": "Gemerk: die gestoorde rigting word gebruik terwyl geen rigting gekies is nie. 'n Gekose rigting word eerder gebruik, gemerk of nie, en laat hierdie merk soos dit is",
+    "ui.split_face_mixed_curves": "Kies óf 3D-krommes óf 'n kromme van 'n plat skets as die verdeelgereedskap, nie albei nie",
+    "ui.split_face_one_tool": "Kies een werkvlak of vlak as die verdeelgereedskap, of krommes van een skets",
+    "ui.split_face_remove_curve": "Verwyder hierdie kromme uit die verdeelgereedskap",
+    "ui.split_face_saved_direction": "Gestoorde rigting",
+    "ui.split_face_tool_tip": "'n Werkvlak, 'n vlak (sy oppervlak verleng), 'n kromme van 'n plat skets (al sy krommes verdeel) of 3D-krommes van een skets (elkeen wat gekies is, verdeel)"
+  },
   "ar": {
     "ui.split_face_curve_gone": "لم يعد منحنى مختار في رسمه: اختر أداة التقسيم مرة أخرى",
     "ui.split_face_direction_needs_curves": "الاتجاه يخص منحنيات الرسم فقط: امسحه للتقسيم على مستوى أو وجه",

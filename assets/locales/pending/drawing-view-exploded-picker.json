@@ -5,6 +5,12 @@
     "ui.drawing_panel.exploded_missing": "Missing exploded view",
     "ui.drawing_panel.same_as_parent": "Same as parent"
   },
+  "af": {
+    "ui.drawing_panel.assembled": "Gemonteer",
+    "ui.drawing_panel.exploded": "Ontplofte aansig",
+    "ui.drawing_panel.exploded_missing": "Ontbrekende ontplofte aansig",
+    "ui.drawing_panel.same_as_parent": "Dieselfde as ouer"
+  },
   "ar": {
     "ui.drawing_panel.assembled": "مُجمَّع",
     "ui.drawing_panel.exploded": "عرض مفكك",

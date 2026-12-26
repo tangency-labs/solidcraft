@@ -4,6 +4,11 @@
     "cmd.weld.symbol.delete": "Delete Weld Symbol",
     "ui.weld.add_symbol": "Add Symbol"
   },
+  "af": {
+    "cmd.weld.suppress": "Onderdruk Sweis",
+    "cmd.weld.symbol.delete": "Vee Sweislassimbool uit",
+    "ui.weld.add_symbol": "Voeg Simbool By"
+  },
   "ar": {
     "cmd.weld.suppress": "تعطيل اللحام",
     "cmd.weld.symbol.delete": "حذف رمز اللحام",

@@ -3,6 +3,10 @@
     "ui.insert_keep_z": "Keep Z (3D sketch)",
     "ui.insert_keep_z_tip": "Imports the DXF file in three dimensions: lines, points, and polylines retain their Z-coordinates. Lines and polylines are imported as 3D line segments; points are imported as individual points. If no sketch is currently being edited, a separate 3D sketch is created for each layer. If a sketch is already being edited, all layers are imported into it and the sketch is converted to 3D. Arcs, circles, splines, and text are not imported. If this option is disabled, the drawing is projected onto the sketch plane."
   },
+  "af": {
+    "ui.insert_keep_z": "Hou Z (3D-skets)",
+    "ui.insert_keep_z_tip": "Voer die DXF-lêer in drie dimensies in: lyne, punte en polilyne hou hul Z-koördinate. Lyne en polilyne word as 3D-lynsegmente ingevoer; punte word as individuele punte ingevoer. As geen skets tans gewysig word nie, word 'n aparte 3D-skets vir elke laag geskep. As 'n skets reeds gewysig word, word alle lae daarin ingevoer en die skets word na 3D omgeskakel. Boë, sirkels, splines en teks word nie ingevoer nie. As hierdie opsie gedeaktiveer is, word die tekening op die sketswerkvlak geprojekteer."
+  },
   "ar": {
     "ui.insert_keep_z": "الاحتفاظ بالإحداثي Z (رسم ثلاثي الأبعاد)",
     "ui.insert_keep_z_tip": "يستورد ملف DXF بالأبعاد الثلاثة: تحتفظ الخطوط والنقاط والخطوط المتعددة بإحداثيات Z. تُستورد الخطوط والخطوط المتعددة كقطع مستقيمة ثلاثية الأبعاد، وتُستورد النقاط كنقاط منفردة. إن لم يكن هناك رسم قيد التحرير، يُنشأ رسم ثلاثي الأبعاد منفصل لكل طبقة. وإن كان هناك رسم قيد التحرير، تُستورد كل الطبقات إليه ويُحوَّل الرسم إلى ثلاثي الأبعاد. لا تُستورد الأقواس والدوائر والمنحنيات الشريحية والنصوص. إذا عُطّل هذا الخيار، يُسقَط الرسم على مستوى الرسم."

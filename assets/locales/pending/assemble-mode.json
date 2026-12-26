@@ -9,6 +9,16 @@
     "help.assemble.cancel": "Leaves Assemble mode without keeping what changed in it: every part goes back to where it was when the mode began. Undo brings the work back.",
     "FINISH ASSEMBLE": "FINISH ASSEMBLE"
   },
+  "af": {
+    "ASSEMBLE MODE": "SAMESTELLINGSMODUS",
+    "FINISH ASSEMBLE": "VOLTOOI SAMESTELLING",
+    "cmd.assemble.begin": "Samestellingsmodus",
+    "cmd.assemble.cancel": "Kanselleer Samestelling",
+    "cmd.assemble.finish": "Voltooi Samestelling",
+    "help.assemble.begin": "Gaan Stel-saam-modus binne, om onderdele met die hand aanmekaar te sit: sleep 'n onderdeel om dit te skuif, en Alt-drag 'n vry onderdeel om dit te draai. Opdragte wat meetkunde maak of verander, wag tot jy klaarmaak.",
+    "help.assemble.cancel": "Verlaat Stel-saam-modus sonder om te hou wat daarin verander het: elke onderdeel gaan terug na waar dit was toe die modus begin het. Ontdoen bring die werk terug.",
+    "help.assemble.finish": "Verlaat Stel-saam-modus en hou wat jy daarin gedoen het as een ontdoenstap. Die onderdele bly waar jy hulle gesleep het."
+  },
   "ar": {
     "ASSEMBLE MODE": "وضع التجميع",
     "cmd.assemble.begin": "وضع التجميع",

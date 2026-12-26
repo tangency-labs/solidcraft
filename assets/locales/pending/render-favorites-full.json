@@ -2,6 +2,9 @@
   "en": {
     "render.library_favorites_full": "The Render library keeps at most {limit} favorites. Remove one first."
   },
+  "af": {
+    "render.library_favorites_full": "Die Render-biblioteek hou hoogstens {limit} gunstelinge. Verwyder eers een."
+  },
   "en-GB": {
     "render.library_favorites_full": "The Render library keeps at most {limit} favourites. Remove one first."
   },

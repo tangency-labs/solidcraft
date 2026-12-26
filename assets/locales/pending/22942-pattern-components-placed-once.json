@@ -2,6 +2,9 @@
   "en": {
     "pattern.components_placed_once": "These placements are placed once and are not kept in the timeline. Only placements outside any subassembly, or all inside the first placement of one subassembly, none made by another pattern, give a pattern you can edit later. While a moved or turned component is active, picked placements other than a component's first are always placed once."
   },
+  "af": {
+    "pattern.components_placed_once": "Hierdie plasings word een keer geplaas en word nie in die tydlyn gehou nie. Slegs plasings buite enige subsamestelling, of almal binne die eerste plasing van een subsamestelling, geeneen deur 'n ander patroon gemaak nie, gee 'n patroon wat jy later kan wysig. Terwyl 'n geskuifde of gedraaide komponent aktief is, word gekose plasings anders as 'n komponent se eerste altyd een keer geplaas."
+  },
   "de": {
     "pattern.components_placed_once": "Diese Platzierungen werden einmal gesetzt und nicht im Verlauf behalten. Nur Platzierungen außerhalb jeder Unterbaugruppe oder alle in der ersten Platzierung einer Unterbaugruppe, die kein anderes Muster erzeugt hat, ergeben ein Muster, das Sie später bearbeiten können. Solange eine verschobene oder gedrehte Komponente aktiv ist, werden andere gewählte Platzierungen als die erste einer Komponente immer einmal gesetzt."
   },

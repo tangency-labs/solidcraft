@@ -5,6 +5,12 @@
     "Pivot Z": "Pivot Z",
     "dialog.move_kept_direction": "Turns about the saved direction, through the Pivot, until you pick another axis."
   },
+  "af": {
+    "Pivot X": "Spilpunt X",
+    "Pivot Y": "Spilpunt Y",
+    "Pivot Z": "Spilpunt Z",
+    "dialog.move_kept_direction": "Draai om die gestoorde rigting, deur die Spilpunt, totdat jy 'n ander as kies."
+  },
   "ar": {
     "Pivot X": "نقطة الارتكاز X",
     "Pivot Y": "نقطة الارتكاز Y",

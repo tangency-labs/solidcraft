@@ -4,6 +4,11 @@
     "feature_name.Cable": "Cable{number}",
     "cmd.route_body": "Cable Body"
   },
+  "af": {
+    "cmd.route_body": "Kabelliggaam",
+    "feature_name.Cable": "Kabel{number}",
+    "ui.cable_body": "Kabel"
+  },
   "ar": {
     "ui.cable_body": "كابل",
     "feature_name.Cable": "كابل {number}",

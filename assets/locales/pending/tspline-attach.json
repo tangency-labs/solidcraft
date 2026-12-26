@@ -4,6 +4,11 @@
     "cmd.surface.tspline.continue": "Choose T-spline Continued Face",
     "cmd.surface.tspline.detach": "Detach T-spline Side"
   },
+  "af": {
+    "cmd.surface.tspline.attach": "Heg T-spline-Kant aan",
+    "cmd.surface.tspline.continue": "Kies Voortgesette T-spline-Vlak",
+    "cmd.surface.tspline.detach": "Maak T-spline-Kant los"
+  },
   "ja": {
     "cmd.surface.tspline.attach": "Tスプラインの辺を接続",
     "cmd.surface.tspline.continue": "Tスプラインが続く面を選択",

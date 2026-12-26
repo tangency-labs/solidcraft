@@ -8,6 +8,15 @@
     "ui.wedge_top_z_min": "Top Z min",
     "ui.wedge_top_z_max": "Top Z max"
   },
+  "af": {
+    "help.solid.wedge": "Skep 'n wig uit 'n blokgrootte en die X- en Z-spanne van sy vlak langs Y, vanaf 'n hoekpunt. Gebruik dit vir opritte, tapse blokke en driehoekige prismas sonder om eers 'n skets te teken.",
+    "ui.wedge_title": "WIG",
+    "ui.wedge_top_face": "Boonste vlak",
+    "ui.wedge_top_x_max": "Bo X maks",
+    "ui.wedge_top_x_min": "Bo X min",
+    "ui.wedge_top_z_max": "Bo Z maks",
+    "ui.wedge_top_z_min": "Bo Z min"
+  },
   "ar": {
     "help.solid.wedge": "ينشئ إسفينًا من أبعاد صندوق وامتدادَي X وZ لوجهه على طول Y، بدءًا من نقطة زاوية. استخدمه للمنحدرات والكتل المستدقة والمواشير المثلثة دون إنشاء رسم أولًا.",
     "ui.wedge_title": "إسفين",

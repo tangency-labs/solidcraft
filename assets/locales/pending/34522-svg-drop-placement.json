@@ -2,6 +2,9 @@
   "en": {
     "ui.drop_finish_svg_placement": "Finish placing {placing} before you drop more files."
   },
+  "af": {
+    "ui.drop_finish_svg_placement": "Voltooi die plasing van {placing} voordat jy meer lêers laat val."
+  },
   "ar": {
     "ui.drop_finish_svg_placement": "أكمل وضع {placing} قبل أن تُفلت ملفات أخرى."
   },

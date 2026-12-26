@@ -1,4 +1,11 @@
 {
+  "af": {
+    "ui.ai_visible_models_add_hint": "Voeg model-ID by…",
+    "ui.ai_visible_models_all": "Alle modelle",
+    "ui.ai_visible_models_count": "{count} modelle",
+    "ui.ai_visible_models_empty": "Koppel een keer of voeg 'n model-ID hieronder by",
+    "ui.ai_visible_models_tip": "Kies watter modelle van hierdie agent in die modelkieser verskyn"
+  },
   "ar": {
     "ui.ai_visible_models_add_hint": "إضافة معرف نموذج…",
     "ui.ai_visible_models_all": "جميع النماذج",

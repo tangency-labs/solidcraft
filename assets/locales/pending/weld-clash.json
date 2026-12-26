@@ -1,4 +1,7 @@
 {
+  "af": {
+    "ui.weld.notice.clash_part": "Die lasrups loop in {part} in, 'n onderdeel wat hierdie sweislas nie verbind nie."
+  },
   "ar": {
     "ui.weld.notice.clash_part": "يمتد خط اللحام داخل {part}، وهو جزء لا يربطه هذا اللحام."
   },

@@ -1,5 +1,6 @@
 {
   "en": { "cmd.weld.edit": "Edit Welds" },
+  "af": { "cmd.weld.edit": "Wysig Sweislasse" },
   "ar": { "cmd.weld.edit": "تحرير اللحامات" },
   "de": { "cmd.weld.edit": "Schweißnähte bearbeiten" },
   "he": { "cmd.weld.edit": "עריכת ריתוכים" },

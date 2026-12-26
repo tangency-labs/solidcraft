@@ -1,4 +1,8 @@
 {
+  "af": {
+    "sketch_panel.change_plane_confirm": "Voltooi skets om 'n ander werkvlak te kies?",
+    "sketch_panel.change_plane_tip": "{plane} · Klik om 'n ander sketsvlak te kies"
+  },
   "ar": {
     "sketch_panel.change_plane_confirm": "هل تريد إنهاء الرسم لاختيار مستوى آخر؟",
     "sketch_panel.change_plane_tip": "{plane} · انقر لاختيار مستوى آخر للرسم"

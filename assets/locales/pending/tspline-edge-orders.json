@@ -4,6 +4,11 @@
     "ui.tspline.edge_continuity": "Edge Continuity",
     "ui.tspline.edge_tip": "This edge: {order}. Right-click to set its continuity."
   },
+  "af": {
+    "cmd.surface.tspline.edge_order": "Stel T-spline-Randkontinuïteit",
+    "ui.tspline.edge_continuity": "Randkontinuïteit",
+    "ui.tspline.edge_tip": "Hierdie rand: {order}. Regsklik om sy kontinuïteit te stel."
+  },
   "ja": {
     "cmd.surface.tspline.edge_order": "Tスプラインのエッジ連続性を設定",
     "ui.tspline.edge_continuity": "エッジの連続性",

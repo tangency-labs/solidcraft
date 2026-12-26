@@ -3,6 +3,10 @@
     "prefs.pencil_navigation_tip": "Use fingers to move the view. Double-tap a flat face with a finger to start a sketch. A single touch while the pen is down is ignored as a palm; two fingers still pan and zoom. Buttons and panels take finger taps as usual. Pen selection works with this setting on or off.",
     "ui.pen_navigation_offer": "Using a pen? Turn on Pencil mode for finger navigation and palm rejection."
   },
+  "af": {
+    "prefs.pencil_navigation_tip": "Gebruik vingers om die aansig te skuif. Dubbeltik 'n plat vlak met 'n vinger om 'n skets te begin. 'n Enkele aanraking terwyl die pen af is, word as 'n palm geïgnoreer; twee vingers skuif en zoem steeds. Knoppies en panele neem vingertikke soos gewoonlik. Penseleksie werk met hierdie instelling aan of af.",
+    "ui.pen_navigation_offer": "Gebruik jy 'n pen? Skakel Potloodmodus aan vir vingernavigasie en palmverwerping."
+  },
   "ar": {
     "prefs.pencil_navigation_tip": "استخدم الأصابع لتحريك المنظور. انقر مرتين بإصبع على وجه مسطح لبدء رسم تخطيطي. تُتجاهل لمسة واحدة أثناء ملامسة القلم بوصفها راحة يد؛ ويظل إصبعان يحرّكان المنظور ويكبّرانه. تقبل الأزرار واللوحات نقرات الأصابع كالمعتاد. يعمل التحديد بالقلم سواء كان هذا الإعداد مفعّلًا أم لا.",
     "ui.pen_navigation_offer": "هل تستخدم قلمًا؟ فعّل وضع القلم للتنقل بالأصابع وتجاهل لمس راحة اليد."

@@ -1,4 +1,8 @@
 {
+  "af": {
+    "ui.trim_face_normal": "Projekteer langs die oppervlak se normaal",
+    "ui.trim_face_normal_tip": "Gemerk: die sketskrommes word op die oppervlak geprojekteer langs sy normaal by elke punt. Ongemerk: langs die skets se normaal"
+  },
   "ar": {
     "ui.trim_face_normal": "الإسقاط على امتداد عمودي السطح",
     "ui.trim_face_normal_tip": "عند التحديد: تُسقَط منحنيات الرسم على السطح على امتداد عموديه عند كل نقطة. دون تحديد: تُسقَط على امتداد عمودي الرسم"

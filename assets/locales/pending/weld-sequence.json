@@ -1,5 +1,6 @@
 {
   "en": { "cmd.weld.sequence": "Weld Sequence" },
+  "af": { "cmd.weld.sequence": "Sweisvolgorde" },
   "ar": { "cmd.weld.sequence": "تسلسل اللحام" },
   "de": { "cmd.weld.sequence": "Schweißfolge" },
   "he": { "cmd.weld.sequence": "סדר ריתוך" },

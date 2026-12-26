@@ -3,6 +3,10 @@
     "cmd.browser_show_all": "Show All",
     "cmd.browser_swap_visibility": "Swap Shown and Hidden"
   },
+  "af": {
+    "cmd.browser_show_all": "Wys Alles",
+    "cmd.browser_swap_visibility": "Ruil Gewysde en Versteekte om"
+  },
   "ar": {
     "cmd.browser_show_all": "إظهار الكل",
     "cmd.browser_swap_visibility": "تبديل المعروض والمخفي"

@@ -1,4 +1,8 @@
 {
+  "af": {
+    "ui.save_mesh.select_all_bodies": "Kies alle liggame",
+    "ui.save_mesh.select_visible_bodies": "Kies sigbare liggame"
+  },
   "ar": {
     "ui.save_mesh.select_all_bodies": "تحديد جميع الأجسام",
     "ui.save_mesh.select_visible_bodies": "تحديد الأجسام الظاهرة"

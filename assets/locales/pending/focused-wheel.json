@@ -4,6 +4,11 @@
     "prefs.wheel_focused_only_tip": "The wheel changes a number only when the field has keyboard focus and the pointer is over it.",
     "prefs.wheel_on_hover": "On hover"
   },
+  "af": {
+    "prefs.wheel_focused_only": "Slegs gefokus",
+    "prefs.wheel_focused_only_tip": "Die wiel verander 'n getal slegs wanneer die veld sleutelbordfokus het en die wyser daaroor is.",
+    "prefs.wheel_on_hover": "By sweef"
+  },
   "ar": {
     "prefs.wheel_focused_only": "عند التركيز فقط",
     "prefs.wheel_focused_only_tip": "تغيّر العجلة الرقم فقط عندما يكون تركيز لوحة المفاتيح على الحقل ويكون المؤشر فوقه.",

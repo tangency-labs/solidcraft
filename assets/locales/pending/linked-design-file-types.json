@@ -21,6 +21,28 @@
     "ui.new_drawing_file": "New Drawing File",
     "ui.new_part": "New Part"
   },
+  "af": {
+    "cmd.drawing_open_file": "Open Tekeninglêer",
+    "cmd.drawing_save_file": "Stoor Tekening na Lêer",
+    "drawing.file_saved": "Tekening gestoor na {name}",
+    "home.kind_assembly": "Samestelling",
+    "home.kind_drawing": "Tekening",
+    "home.kind_part": "Onderdeel",
+    "home.new_assembly": "Nuwe samestelling",
+    "home.new_assembly_hint": "Gekoppelde ontwerp · 'n .scasm-lêer wat onderdele koppel",
+    "home.new_drawing_file": "Nuwe tekening",
+    "home.new_drawing_file_hint": "Gekoppelde ontwerp · 'n .scdwg van 'n onderdeel- of samestellingslêer",
+    "home.new_part": "Nuwe onderdeel",
+    "home.new_part_hint": "Gekoppelde ontwerp · 'n .scprt-lêer",
+    "home.new_unified_hint": "Verenigde ontwerp · millimeter",
+    "home.new_unified_inches_hint": "Verenigde ontwerp · duim",
+    "new_linked.existing_message": "{drawing} is reeds langs {design}. Open dit, of maak 'n nuwe tekening?",
+    "new_linked.existing_title": "Sy tekening is reeds daar",
+    "new_linked.open_drawing": "Open tekening",
+    "ui.new_assembly": "Nuwe Samestelling",
+    "ui.new_drawing_file": "Nuwe Tekeninglêer",
+    "ui.new_part": "Nuwe Onderdeel"
+  },
   "en-GB": {
     "home.new_unified_hint": "Unified design · millimetres"
   },

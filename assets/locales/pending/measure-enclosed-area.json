@@ -4,6 +4,11 @@
     "measure.enclosed_hint": "pick every edge of a closed loop",
     "measure.enclosed_option": "Area inside several edges"
   },
+  "af": {
+    "measure.enclosed_area": "Omslote oppervlakte",
+    "measure.enclosed_hint": "kies elke rand van 'n geslote lus",
+    "measure.enclosed_option": "Oppervlakte binne verskeie rande"
+  },
   "ar": {
     "measure.enclosed_area": "المساحة المحصورة",
     "measure.enclosed_hint": "اختر كل حواف حلقة مغلقة",

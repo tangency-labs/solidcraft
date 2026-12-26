@@ -3,6 +3,10 @@
     "ui.palette_picks_inside_sketch": "Pick only in this sketch",
     "ui.palette_picks_inside_sketch_tip": "Clicks, snaps and Select Other find only this sketch's own curves, points and axes, not the model or other sketches. Project, Intersect and Include 3D Geometry still pick in the model."
   },
+  "af": {
+    "ui.palette_picks_inside_sketch": "Kies net in hierdie skets",
+    "ui.palette_picks_inside_sketch_tip": "Klikke, vangpunte en Kies Ander vind net hierdie skets se eie krommes, punte en asse, nie die model of ander sketse nie. Projekteer, Snyding en Sluit 3D-geometrie in kies steeds in die model."
+  },
   "ar": {
     "ui.palette_picks_inside_sketch": "التحديد داخل هذا الرسم فقط",
     "ui.palette_picks_inside_sketch_tip": "النقرات والالتقاط و«تحديد آخر» تجد منحنيات هذا الرسم ونقاطه ومحاوره فقط، لا النموذج ولا الرسومات الأخرى. لا تزال أدوات «إسقاط» و«تقاطع» و«تضمين هندسة ثلاثية الأبعاد» تحدد في النموذج."

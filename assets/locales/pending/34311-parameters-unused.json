@@ -3,6 +3,10 @@
     "parameters.redesign.delete_unused": "Delete {count} unused",
     "parameters.redesign.only_unused": "Only unused parameters"
   },
+  "af": {
+    "parameters.redesign.delete_unused": "Vee {count} ongebruiktes uit",
+    "parameters.redesign.only_unused": "Slegs ongebruikte parameters"
+  },
   "ar": {
     "parameters.redesign.delete_unused": "حذف {count} غير مستخدم",
     "parameters.redesign.only_unused": "المعلمات غير المستخدمة فقط"

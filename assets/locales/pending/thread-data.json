@@ -1,4 +1,18 @@
 {
+  "af": {
+    "thread.data": "Skroefdraaddata",
+    "thread.data.angle": "Hoek",
+    "thread.data.effective_length": "Effektiewe skroefdraadlengte (L2)",
+    "thread.data.lead": "Spoed",
+    "thread.data.major": "Groot deursnee",
+    "thread.data.minor": "Klein deursnee",
+    "thread.data.pitch": "Steek",
+    "thread.data.pitch_diameter": "Steekdeursnee",
+    "thread.data.profile_depth": "Profieldiepte",
+    "thread.data.tap_drill": "Tapboor",
+    "thread.data.taper": "Tapsheid",
+    "thread.data.tpi": "Skroefdrade per duim"
+  },
   "ar": {
     "thread.data": "بيانات السن",
     "thread.data.angle": "زاوية السن",

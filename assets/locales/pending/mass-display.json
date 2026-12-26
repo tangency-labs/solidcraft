@@ -1,5 +1,6 @@
 {
   "en": { "ui.mass_unit": "Mass unit", "ui.mass_decimals": "Mass decimals" },
+  "af": { "ui.mass_decimals": "Massadesimale", "ui.mass_unit": "Massa-eenheid" },
   "ar": { "ui.mass_unit": "وحدة الكتلة", "ui.mass_decimals": "المنازل العشرية للكتلة" },
   "de": { "ui.mass_unit": "Masseneinheit", "ui.mass_decimals": "Massen-Dezimalstellen" },
   "he": { "ui.mass_unit": "יחידת מסה", "ui.mass_decimals": "ספרות עשרוניות במסה" },

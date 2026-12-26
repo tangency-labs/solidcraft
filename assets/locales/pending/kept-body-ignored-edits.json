@@ -7,6 +7,14 @@
     "kept_body.saved_tip": "{body} as it was saved. This version of SolidCraft rebuilt it differently, so the saved body is kept here. Edits of earlier features do not change it. To see them, right-click and choose Use Rebuilt Body.",
     "kept_body.use_rebuilt_tip": "Delete the two features that keep the saved body, and show the body as the history builds it now. Undo brings the saved body back."
   },
+  "af": {
+    "cmd.timeline.use_rebuilt": "Gebruik Herboude Liggaam",
+    "kept_body.edit_ignored_one": "{body} het nie verander nie: dit word gehou soos dit gestoor is. Gebruik die herboude liggaam om jou wysigings van vroeëre bewerkings te sien.",
+    "kept_body.edit_ignored_other": "{bodies} het nie verander nie: hulle word gehou soos hulle gestoor is. Gebruik die herboude liggame om jou wysigings van vroeëre bewerkings te sien.",
+    "kept_body.remove_tip": "Haal {body} weg soos hierdie weergawe van SolidCraft dit herbou het, sodat die gestoorde liggaam in sy plek gehou kan word.",
+    "kept_body.saved_tip": "{body} soos dit gestoor is. Hierdie weergawe van SolidCraft het dit anders herbou, so die gestoorde liggaam word hier gehou. Wysigings van vroeëre bewerkings verander dit nie. Om hulle te sien, regsklik en kies Gebruik Herboude Liggaam.",
+    "kept_body.use_rebuilt_tip": "Vee die twee bewerkings uit wat die gestoorde liggaam hou, en wys die liggaam soos die tydlyn dit nou bou. Ontdoen bring die gestoorde liggaam terug."
+  },
   "de": {
     "cmd.timeline.use_rebuilt": "Neu berechneten Körper verwenden",
     "kept_body.edit_ignored_one": "{body} hat sich nicht geändert: Der Körper wird so behalten, wie er gespeichert wurde. Verwenden Sie den neu berechneten Körper, um Ihre Änderungen an früheren Features zu sehen.",

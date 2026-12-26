@@ -2,6 +2,9 @@
   "en": {
     "ui.weld.notice.concavity_past_standard": "The concave face takes the throat to {throat} mm, under the {size} mm throat its legs give. A throat short along the whole weld is a long imperfection, not permitted by {source}."
   },
+  "af": {
+    "ui.weld.notice.concavity_past_standard": "Die hol vlak neem die keel na {throat} mm, onder die {size} mm-keel wat sy bene gee. 'n Keel wat langs die hele sweislas kort is, is 'n lang onvolmaaktheid, nie toegelaat deur {source} nie."
+  },
   "ar": {
     "ui.weld.notice.concavity_past_standard": "يُنقص الوجه المقعّر سُمك الحلق إلى {throat} مم، أقل من سُمك الحلق {size} مم الذي تعطيه ساقا الدرزة. نقص سُمك الحلق على طول الدرزة كلها عيب طويل لا يسمح به {source}."
   },

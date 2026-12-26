@@ -4,6 +4,11 @@
     "ui.fillet_missing_edge": "Missing edge at ({point})",
     "ui.fillet_missing_edges": "Saved edges that no longer exist: {count}. They are in red at the top of Edges. Remove them there, or drop them all and apply."
   },
+  "af": {
+    "ui.fillet_drop_missing_edges": "Laat ontbrekende rande val en pas toe",
+    "ui.fillet_missing_edge": "Ontbrekende rand by ({point})",
+    "ui.fillet_missing_edges": "Gestoorde rande wat nie meer bestaan nie: {count}. Hulle is in rooi bo-aan Rande. Verwyder hulle daar, of laat hulle almal val en pas toe."
+  },
   "ar": {
     "ui.fillet_drop_missing_edges": "إسقاط الحواف المفقودة والتطبيق",
     "ui.fillet_missing_edge": "حافة مفقودة عند ({point})",

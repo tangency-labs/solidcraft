@@ -2,6 +2,9 @@
   "en": {
     "cmd.inspect.machinability": "Check Machinability"
   },
+  "af": {
+    "cmd.inspect.machinability": "Kontroleer Masjineerbaarheid"
+  },
   "ar": {
     "cmd.inspect.machinability": "فحص قابلية التشغيل"
   },

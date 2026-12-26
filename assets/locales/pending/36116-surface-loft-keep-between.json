@@ -5,6 +5,12 @@
     "ui.surface_loft_keep_from": "From section",
     "ui.surface_loft_keep_to": "To section"
   },
+  "af": {
+    "ui.surface_loft_keep_between": "Hou deel tussen snitte",
+    "ui.surface_loft_keep_between_tip": "Die Loft gaan steeds deur elke snit, maar net die deel tussen die twee snitte hieronder word gehou.",
+    "ui.surface_loft_keep_from": "Van snit",
+    "ui.surface_loft_keep_to": "Na snit"
+  },
   "ar": {
     "ui.surface_loft_keep_between": "الاحتفاظ بالجزء بين مقطعين",
     "ui.surface_loft_keep_between_tip": "يظل التشكيل الانتقالي يمر عبر كل المقاطع، لكن لا يُحتفظ إلا بالجزء الواقع بين المقطعين أدناه.",

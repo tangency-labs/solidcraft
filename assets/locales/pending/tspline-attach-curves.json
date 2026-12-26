@@ -5,6 +5,12 @@
     "ui.tspline.not_before_sketch": "{sketch} isn't in the model before {feature} in the timeline, so its curves can't be attached. Tip: move {feature} after {sketch}, then attach to its curves.",
     "ui.tspline.pick_edges_or_curves": "Pick the edges or curves to attach this side to, then press Enter. Esc goes back."
   },
+  "af": {
+    "ui.tspline.curves_touch_only": "'n Kromme het geen vlakke langsaan nie: Raak en Kromming benodig 'n liggaam se rande.",
+    "ui.tspline.later_sketch": "{sketch} is ná {feature} in die Tydlyn, so sy krommes kan nie aangeheg word nie. Wenk: skuif {feature} ná {sketch} in die Tydlyn, en heg dan aan sy krommes.",
+    "ui.tspline.not_before_sketch": "{sketch} is nie in die model voor {feature} in die Tydlyn nie, so sy krommes kan nie aangeheg word nie. Wenk: skuif {feature} ná {sketch}, en heg dan aan sy krommes.",
+    "ui.tspline.pick_edges_or_curves": "Kies die rande of krommes om hierdie kant aan te heg, en druk dan Enter. Esc gaan terug."
+  },
   "ja": {
     "ui.tspline.curves_touch_only": "カーブの横には面がありません。接線と曲率にはボディのエッジが必要です。",
     "ui.tspline.later_sketch": "{sketch} はタイムラインで {feature} より後にあるため、そのカーブには接続できません。ヒント: タイムラインで {feature} を {sketch} の後に移動してから、そのカーブに接続してください。",

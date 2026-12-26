@@ -3,6 +3,10 @@
     "ui.split_body.tool_body_itself": "The body to split cannot be its own splitting tool.",
     "ui.split_body.tool_body_no_face": "No face of {body} was found. Pick one of its faces as the splitting tool."
   },
+  "af": {
+    "ui.split_body.tool_body_itself": "Die liggaam om te verdeel kan nie sy eie verdeelgereedskap wees nie.",
+    "ui.split_body.tool_body_no_face": "Geen vlak van {body} is gevind nie. Kies een van sy vlakke as die verdeelgereedskap."
+  },
   "ar": {
     "ui.split_body.tool_body_itself": "لا يمكن أن يكون الجسم المراد تقسيمه أداة التقسيم الخاصة به.",
     "ui.split_body.tool_body_no_face": "لم يُعثر على أي وجه في {body}. اختر أحد وجوهه كأداة للتقسيم."

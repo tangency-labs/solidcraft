@@ -8,6 +8,15 @@
     "sketch_panel.flip_on_face": "A face already faces outward, so a sketch on it is not flipped.",
     "sketch_panel.flip_vertical": "Vertical"
   },
+  "af": {
+    "sketch_panel.flip": "Keer om",
+    "sketch_panel.flip_auto": "Outo",
+    "sketch_panel.flip_hint": "Vertikaal draai die skets onderstebo op die nuwe werkvlak. Horisontaal draai dit links na regs. Outo draai dit slegs wanneer die nuwe werkvlak die ander kant toe kyk.",
+    "sketch_panel.flip_horizontal": "Horisontaal",
+    "sketch_panel.flip_off": "Geen",
+    "sketch_panel.flip_on_face": "'n Vlak kyk reeds na buite, so 'n skets daarop word nie omgekeer nie.",
+    "sketch_panel.flip_vertical": "Vertikaal"
+  },
   "ar": {
     "sketch_panel.flip": "قلب",
     "sketch_panel.flip_auto": "تلقائي",

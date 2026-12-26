@@ -4,6 +4,11 @@
     "ui.assemble_drag_held": "This part can't be dragged: {why}",
     "ui.assemble_drag_plain_body": "{name} is a body, not a component. Make it a component (From Bodies) to drag it."
   },
+  "af": {
+    "ui.assemble_drag_grounded": "{name} is vasgepen, so dit bly waar dit is. Lospen dit om dit te sleep.",
+    "ui.assemble_drag_held": "Hierdie onderdeel kan nie gesleep word nie: {why}",
+    "ui.assemble_drag_plain_body": "{name} is 'n liggaam, nie 'n komponent nie. Maak dit 'n komponent (Van Liggame) om dit te sleep."
+  },
   "ar": {
     "ui.assemble_drag_grounded": "{name} مثبّت، لذا يبقى في مكانه. ألغِ تثبيته لسحبه.",
     "ui.assemble_drag_held": "لا يمكن سحب هذا الجزء: {why}",

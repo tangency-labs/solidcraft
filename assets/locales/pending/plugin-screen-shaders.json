@@ -4,6 +4,11 @@
     "ui.screen_shader_failed": "{title}: its effect can't be drawn ({error}); it shows as it is",
     "ui.screen_shader_no_gpu": "Screens drawn by a shader need the graphics card the window draws with"
   },
+  "af": {
+    "prefs.screen_shader": "Skermeffek",
+    "ui.screen_shader_failed": "{title}: sy effek kan nie geteken word nie ({error}); dit wys soos dit is",
+    "ui.screen_shader_no_gpu": "Skerms wat deur 'n shader geteken word, benodig die grafiese kaart waarmee die venster teken"
+  },
   "ar": {
     "prefs.screen_shader": "تأثير الشاشة",
     "ui.screen_shader_failed": "{title}: لا يمكن رسم تأثيره ({error})؛ يُعرض كما هو",

@@ -1,4 +1,5 @@
 {
+  "af": { "cmd.inspect.distance_to_body": "Afstand tot Liggaam" },
   "ar": { "cmd.inspect.distance_to_body": "المسافة إلى الجسم" },
   "de": { "cmd.inspect.distance_to_body": "Abstand zum Körper" },
   "en": { "cmd.inspect.distance_to_body": "Distance to Body" },

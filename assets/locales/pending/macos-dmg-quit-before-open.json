@@ -7,6 +7,14 @@
     "update.dmg_step_copy": "2. In Finder, drag SolidCraft to Applications, replacing the previous version.",
     "update.dmg_step_reopen": "3. Open SolidCraft again from Applications."
   },
+  "af": {
+    "update.dmg_ready": "Die skyfbeeld is geverifieer en gereed. Finder sal dit oopmaak nadat SolidCraft ophou.",
+    "update.dmg_step_copy": "2. Sleep SolidCraft in Finder na Applications, en vervang die vorige weergawe.",
+    "update.dmg_step_quit": "1. Kies Verlaat en dateer op, en stoor dan enige ongestoorde ontwerpe wanneer gevra.",
+    "update.dmg_step_reopen": "3. Open SolidCraft weer vanaf Applications.",
+    "update.prepare_dmg": "Laai af en verifieer",
+    "update.quit_and_update": "Verlaat en dateer op"
+  },
   "ar": {
     "update.prepare_dmg": "تنزيل والتحقق",
     "update.quit_and_update": "إنهاء وتحديث",

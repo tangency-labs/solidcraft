@@ -4,6 +4,11 @@
     "ui.drawing_panel.reading_projected": "Projected",
     "ui.drawing_panel.reading_true": "True model"
   },
+  "af": {
+    "ui.drawing_panel.reading": "Waarde",
+    "ui.drawing_panel.reading_projected": "Geprojekteer",
+    "ui.drawing_panel.reading_true": "Ware model"
+  },
   "es": {
     "ui.drawing_panel.reading": "Valor",
     "ui.drawing_panel.reading_projected": "Proyectado",

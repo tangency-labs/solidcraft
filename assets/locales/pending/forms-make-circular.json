@@ -13,6 +13,20 @@
     "forms.circular.point_required": "Select a point off the axis before opening Make circular.",
     "forms.circular.sectors": "Sectors"
   },
+  "af": {
+    "cmd.form.prototype.make_circular": "Maak Vorm Sirkelvormig",
+    "forms.circular.axis_required": "Voeg 'n konstruksie-as by, of kies een van die Vorm se asse.",
+    "forms.circular.current": "Sirkelvormig ({sectors})",
+    "forms.circular.help": "Punte paar volgens die kou-uitleg, van een sektor na die volgende. Elke sektor word 'n gedraaide kopie van die gehoue een, punte op die as skuif daarop, en sirkelsimmetrie bly aan: as jy 'n punt skuif, skuif sy kopieë, en 'n punt op die as skuif slegs langs dit.",
+    "forms.circular.invalid_sectors": "Sektore moet 'n heelgetal van 2 tot 64 wees.",
+    "forms.circular.keep_average": "Gemiddelde van alle sektore",
+    "forms.circular.keep_sector": "Sektor van die gekose punt",
+    "forms.circular.make_circular": "Maak sirkelvormig",
+    "forms.circular.make_circular_button": "Maak sirkelvormig…",
+    "forms.circular.point_picked": "Gehou: die sektor om punt {point}",
+    "forms.circular.point_required": "Kies 'n punt van die as af voordat jy Maak sirkelvormig open.",
+    "forms.circular.sectors": "Sektore"
+  },
   "de": {
     "cmd.form.prototype.make_circular": "Form kreissymmetrisch machen",
     "forms.circular.axis_required": "Lege eine Konstruktionsachse an oder wähle eine Achse der Form.",

@@ -5,6 +5,12 @@
     "ui.drawing_settings.filing_margin": "Use 20 mm on the left for filing (ISO)",
     "ui.drawing_settings.invalid_margin": "Enter a value between 0 and 5000 mm."
   },
+  "af": {
+    "ui.drawing_settings.border_margins_mm": "Randkantlyne (mm)",
+    "ui.drawing_settings.edit_margins": "Wysig randkantlyne",
+    "ui.drawing_settings.filing_margin": "Gebruik 20 mm links vir liassering (ISO)",
+    "ui.drawing_settings.invalid_margin": "Voer 'n waarde tussen 0 en 5000 mm in."
+  },
   "ar": {
     "ui.drawing_settings.border_margins_mm": "هوامش الإطار (مم)",
     "ui.drawing_settings.edit_margins": "تعديل هوامش الإطار",

@@ -4,6 +4,11 @@
     "prefs.pen.right_click_opens": "Pen right-click opens",
     "prefs.pen.right_click_wheel": "Pen wheel"
   },
+  "af": {
+    "prefs.pen.right_click_menu": "Kieslys",
+    "prefs.pen.right_click_opens": "Pen-regsklik maak oop",
+    "prefs.pen.right_click_wheel": "Penwiel"
+  },
   "ar": {
     "prefs.pen.right_click_menu": "القائمة",
     "prefs.pen.right_click_opens": "النقر الأيمن بالقلم يفتح",

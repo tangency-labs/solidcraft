@@ -9,6 +9,16 @@
     "revision.description": "Description",
     "revision.drawn": "Drawn"
   },
+  "af": {
+    "cmd.drawing_revision": "Voeg Tekeninghersiening by",
+    "cmd.drawing_revision_table": "Hersieningstabel",
+    "help.drawing.revision": "Voeg 'n hersieningsry by die tekening, gedateer vandag, met Geteken die naam wat jy laas gegee het. Gebruik dit elke keer wanneer die tekening verander en weer uitgereik word.",
+    "help.drawing.revision_table": "Sit die tekening se hersieningstabel op hierdie blad. Gebruik dit om die tekening se hersieningsgeskiedenis te wys.",
+    "revision.checked": "Nagegaan",
+    "revision.date": "Datum",
+    "revision.description": "Beskrywing",
+    "revision.drawn": "Geteken"
+  },
   "ar": {
     "cmd.drawing_revision": "إضافة مراجعة للرسم",
     "cmd.drawing_revision_table": "جدول المراجعات",

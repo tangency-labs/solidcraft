@@ -8,6 +8,15 @@
     "forms.edit_face.row": "Row",
     "forms.edit_face.row_help": "Pick every point on the net rows of the picked points."
   },
+  "af": {
+    "forms.edit_face.column": "Kolom",
+    "forms.edit_face.column_help": "Kies elke punt op die netkolomme van die gekose punte.",
+    "forms.edit_face.grow": "Groei tot",
+    "forms.edit_face.region": "Streek",
+    "forms.edit_face.region_help": "Kies elke netpunt tussen die gekose punte.",
+    "forms.edit_face.row": "Ry",
+    "forms.edit_face.row_help": "Kies elke punt op die netrye van die gekose punte."
+  },
   "ar": {
     "forms.edit_face.column": "عمود",
     "forms.edit_face.column_help": "تحديد كل النقاط على أعمدة الشبكة التي تقع عليها النقاط المحددة.",

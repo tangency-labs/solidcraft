@@ -8,6 +8,15 @@
     "ui.select_other.cat_vertices": "Vertices",
     "ui.select_other.filter_all": "All"
   },
+  "af": {
+    "ui.select_other.cat_bodies": "Liggame",
+    "ui.select_other.cat_construction": "Konstruksie",
+    "ui.select_other.cat_edges": "Rande",
+    "ui.select_other.cat_faces": "Vlakke",
+    "ui.select_other.cat_sketch": "Skets",
+    "ui.select_other.cat_vertices": "Hoekpunte",
+    "ui.select_other.filter_all": "Alles"
+  },
   "ar": {
     "ui.select_other.cat_bodies": "أجسام",
     "ui.select_other.cat_construction": "إنشاء",

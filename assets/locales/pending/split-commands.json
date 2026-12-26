@@ -9,6 +9,16 @@
     "ui.split_part_files_save_first": "Save the design first: the part files go beside it.",
     "ui.split_part_files_none": "No component at the top of the design can go to a part file."
   },
+  "af": {
+    "cmd.component_save_part": "Stoor as Onderdeellêer",
+    "cmd.component_split_all": "Verdeel in Onderdeellêers",
+    "ui.save_part_file": "Stoor as Onderdeellêer…",
+    "ui.save_part_file_done": "As 'n onderdeellêer gestoor en gekoppel.",
+    "ui.split_part_files": "Verdeel in Onderdeellêers",
+    "ui.split_part_files_done": "Elke komponent is nou in sy eie onderdeellêer, hier gekoppel.",
+    "ui.split_part_files_none": "Geen komponent bo-aan die ontwerp kan na 'n onderdeellêer gaan nie.",
+    "ui.split_part_files_save_first": "Stoor eers die ontwerp: die onderdeellêers kom langsaan."
+  },
   "de": {
     "cmd.component_save_part": "Als Teiledatei speichern",
     "cmd.component_split_all": "In Teiledateien aufteilen",

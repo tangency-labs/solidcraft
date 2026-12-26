@@ -12,6 +12,19 @@
     "ui.split_body.trim.planes_required": "Select one or more trimming planes.",
     "ui.split_body.trim.result": "Result"
   },
+  "af": {
+    "ui.split_body.trim.body_required": "Kies die liggaam om te snoei.",
+    "ui.split_body.trim.fixed_plane": "Vaste werkvlak {number}",
+    "ui.split_body.trim.keep_all": "Hou Alle Stukke",
+    "ui.split_body.trim.keep_one": "Hou Een Stuk",
+    "ui.split_body.trim.pick_piece": "Kies 'n stuk",
+    "ui.split_body.trim.piece": "Stuk om te Hou",
+    "ui.split_body.trim.piece_help": "Klik 'n stuk in die voorskou of kies dit hier. Die ander stukke sal verwyder word.",
+    "ui.split_body.trim.piece_required": "Kies die stuk om te hou.",
+    "ui.split_body.trim.planes": "Snoeiwerkvlakke",
+    "ui.split_body.trim.planes_required": "Kies een of meer snoeiwerkvlakke.",
+    "ui.split_body.trim.result": "Resultaat"
+  },
   "ar": {
     "ui.split_body.trim.body_required": "حدد الجسم المراد قصه.",
     "ui.split_body.trim.fixed_plane": "مستوى ثابت {number}",

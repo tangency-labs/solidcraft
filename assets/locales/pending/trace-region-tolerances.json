@@ -4,6 +4,11 @@
     "browser.trace_remove": "Remove",
     "browser.trace_tolerance_rows_hint": "Tolerance applies to all selected regions."
   },
+  "af": {
+    "browser.trace_region": "Streek {number}",
+    "browser.trace_remove": "Verwyder",
+    "browser.trace_tolerance_rows_hint": "Toleransie geld vir alle gekose streke."
+  },
   "ar": {
     "browser.trace_region": "المنطقة {number}",
     "browser.trace_remove": "إزالة",

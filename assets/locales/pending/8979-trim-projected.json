@@ -2,6 +2,9 @@
   "en": {
     "sketch.hint.trim-follows": "This piece follows the projected edge and moves with the model"
   },
+  "af": {
+    "sketch.hint.trim-follows": "Hierdie stuk volg die geprojekteerde rand en skuif saam met die model"
+  },
   "ar": {
     "sketch.hint.trim-follows": "تتبع هذه القطعة الحافة المسقطة وتتحرك مع النموذج"
   },

@@ -2,6 +2,9 @@
   "en": {
     "dialog.angle_plane_base_tip": "Pick a plane or planar face, or leave empty to pass through the axis. At 0°: origin or construction axes use XY aligned to the axis (XZ only if the sine of the angle to vertical is ≤ 10⁻⁶); straight edges require an adjacent flat face along the edge; 2D sketch lines use a plane perpendicular to the sketch."
   },
+  "af": {
+    "dialog.angle_plane_base_tip": "Kies 'n werkvlak of plat vlak, of laat leeg om deur die as te gaan. By 0°: oorsprong- of konstruksie-asse gebruik XY belyn met die as (XZ slegs as die sinus van die hoek tot vertikaal ≤ 10⁻⁶ is); reguit rande vereis 'n aangrensende plat vlak langs die rand; 2D-sketslyne gebruik 'n werkvlak loodreg op die skets."
+  },
   "de": {
     "dialog.angle_plane_base_tip": "Ebene oder ebene Fläche wählen, oder leer lassen, damit die Ebene durch die Achse verläuft. Bei 0°: Ursprungs- oder Konstruktionsachsen verwenden die an der Achse ausgerichtete XY-Ebene (XZ nur, wenn der Sinus des Winkels zur Vertikalen ≤ 10⁻⁶ ist); gerade Kanten benötigen eine angrenzende ebene Fläche entlang der Kante; 2D-Skizzenlinien verwenden eine Ebene senkrecht zur Skizze."
   },

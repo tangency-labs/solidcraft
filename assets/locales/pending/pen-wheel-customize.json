@@ -6,6 +6,13 @@
     "prefs.pen.wheel_slot": "Slot {number}",
     "prefs.pen.wheel_up": "Move up"
   },
+  "af": {
+    "prefs.pen.wheel_down": "Skuif af",
+    "prefs.pen.wheel_hint": "Sewe gleuwe, kloksgewys vanaf die bokant. Pasgemaakte wiele hou Meer vir die volle kieslys. Herstel herstel die seleksiegebaseerde wiel.",
+    "prefs.pen.wheel_selection": "Uit die seleksie",
+    "prefs.pen.wheel_slot": "Gleuf {number}",
+    "prefs.pen.wheel_up": "Skuif op"
+  },
   "ar": {
     "prefs.pen.wheel_down": "نقل لأسفل",
     "prefs.pen.wheel_hint": "سبع خانات باتجاه عقارب الساعة من الأعلى. تحتفظ العجلة المخصصة بخيار المزيد لفتح القائمة الكاملة. تعيد إعادة الضبط العجلة حسب التحديد.",

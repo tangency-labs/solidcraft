@@ -13,6 +13,20 @@
     "ui.loft_sections": "Sections",
     "ui.loft_sections_reverse": "Reverse Order"
   },
+  "af": {
+    "ui.loft_section_curves_one": "{source}, {count} kromme",
+    "ui.loft_section_curves_other": "{source}, {count} krommes",
+    "ui.loft_section_edges_one": "{source}, {count} rand",
+    "ui.loft_section_edges_other": "{source}, {count} rande",
+    "ui.loft_section_face": "{body}, vlak",
+    "ui.loft_section_move_up": "Skuif Op",
+    "ui.loft_section_move_up_joins": "As dit opgeskuif word, is hierdie snit en een langsaan in een skets langs mekaar, en word een snit",
+    "ui.loft_section_point": "{sketch}, punt",
+    "ui.loft_section_profiles_one": "{source}, {count} profiel",
+    "ui.loft_section_profiles_other": "{source}, {count} profiele",
+    "ui.loft_sections": "Snitte",
+    "ui.loft_sections_reverse": "Keer Volgorde Om"
+  },
   "ar": {
     "ui.loft_section_curves_one": "{source}، {count} منحنى",
     "ui.loft_section_curves_other": "{source}، {count} منحنيات",

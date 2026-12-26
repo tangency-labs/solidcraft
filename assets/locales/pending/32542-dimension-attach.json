@@ -2,6 +2,9 @@
   "en": {
     "cmd.drawing.dimension.attach": "Attach Drawing Dimension"
   },
+  "af": {
+    "cmd.drawing.dimension.attach": "Heg Tekeningafmeting aan"
+  },
   "ar": {
     "cmd.drawing.dimension.attach": "ربط بُعد اللوحة"
   },

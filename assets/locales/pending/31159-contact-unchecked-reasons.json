@@ -7,6 +7,14 @@
     "ui.contact_unchecked_placement": "Not checked: the placement of {body} in {occurrence} could not be applied.",
     "ui.contact_unchecked_tessellation": "Not checked: {body} in {occurrence} could not be tessellated."
   },
+  "af": {
+    "ui.contact_unchecked_mesh": "Nie nagegaan nie: {body} in {occurrence} is 'n maasliggaam, wat Kontroleer Kontak nie nagaan nie.",
+    "ui.contact_unchecked_not_in_component": "Nie nagegaan nie: {body} is in geen komponent nie. Aktiveer Alle Kontak gaan die liggame van komponente na.",
+    "ui.contact_unchecked_other": "Nie nagegaan nie: {body} in {occurrence}.",
+    "ui.contact_unchecked_partly": "Gedeeltelik nagegaan: {body} in {occurrence} het meer punte as wat Kontroleer Kontak teen 'n ander liggaam toets, en geeneen van dié wat getoets is, bots nie.",
+    "ui.contact_unchecked_placement": "Nie nagegaan nie: die plasing van {body} in {occurrence} kon nie toegepas word nie.",
+    "ui.contact_unchecked_tessellation": "Nie nagegaan nie: {body} in {occurrence} kon nie getesselleer word nie."
+  },
   "de": {
     "ui.contact_unchecked_mesh": "Nicht geprüft: {body} in {occurrence} ist ein Netzkörper, den „Kontakt prüfen“ nicht prüft.",
     "ui.contact_unchecked_not_in_component": "Nicht geprüft: {body} liegt in keiner Komponente. „Alle Kontakte aktivieren“ prüft die Körper von Komponenten.",

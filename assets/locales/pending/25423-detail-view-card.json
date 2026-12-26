@@ -3,6 +3,10 @@
     "ui.drawing_detail.edit_title": "Edit Detail View",
     "ui.drawing_detail.view_settings": "View settings…"
   },
+  "af": {
+    "ui.drawing_detail.edit_title": "Wysig Detailaansig",
+    "ui.drawing_detail.view_settings": "Aansiginstellinge…"
+  },
   "ar": {
     "ui.drawing_detail.edit_title": "تحرير المسقط التفصيلي",
     "ui.drawing_detail.view_settings": "إعدادات المسقط…"

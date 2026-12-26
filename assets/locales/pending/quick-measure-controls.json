@@ -4,6 +4,11 @@
     "help.view.quick_measure": "Show measurements for the selection in the bottom right corner of the view when Measure is closed.",
     "measure.quick_on_selection": "Quick measurement on selection"
   },
+  "af": {
+    "cmd.view.quick_measure": "Vinnige Meting",
+    "help.view.quick_measure": "Wys metings vir die seleksie in die onderste regterhoek van die aansig wanneer Meet toe is.",
+    "measure.quick_on_selection": "Vinnige meting op seleksie"
+  },
   "ar": {
     "cmd.view.quick_measure": "قياس سريع",
     "help.view.quick_measure": "اعرض قياسات التحديد في الزاوية السفلية اليمنى من العرض عندما تكون أداة القياس مغلقة.",

@@ -3,6 +3,10 @@
     "Align points": "Align points",
     "ui.surface_blend_align_tip": "Optional: a point each end leaves toward, first for the From edges, then for the To edges. Give them when the faces at the edges do not say which way the blend leaves."
   },
+  "af": {
+    "Align points": "Belyn punte",
+    "ui.surface_blend_align_tip": "Opsioneel: 'n punt waarheen elke ent vertrek, eers vir die Van-rande, dan vir die Na-rande. Gee hulle wanneer die vlakke by die rande nie sê watter kant die mengsel vertrek nie."
+  },
   "ar": {
     "Align points": "نقاط المحاذاة",
     "ui.surface_blend_align_tip": "اختياري: نقطة يتجه نحوها كل طرف، أولًا لحواف البداية ثم لحواف النهاية. حدّدها عندما لا تبيّن الأوجه عند الحواف الاتجاه الذي يخرج فيه المزج."

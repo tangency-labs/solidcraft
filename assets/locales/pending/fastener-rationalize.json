@@ -2,6 +2,9 @@
   "en": {
     "cmd.inspect.fastener_rationalize": "Rationalize Fasteners"
   },
+  "af": {
+    "cmd.inspect.fastener_rationalize": "Maak Bevestigers Rasioneel"
+  },
   "ar": {
     "cmd.inspect.fastener_rationalize": "ترشيد المثبتات"
   },

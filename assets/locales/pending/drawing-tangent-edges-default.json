@@ -3,6 +3,10 @@
     "ui.drawing_panel.views_section": "Views",
     "ui.drawing_settings.tangent_edges_help": "Whether views draw the lines where faces meet smoothly, such as sheet metal bends and the corners of rounded tube. A view can choose its own. Saved in a template, it applies to every drawing made from it."
   },
+  "af": {
+    "ui.drawing_panel.views_section": "Aansigte",
+    "ui.drawing_settings.tangent_edges_help": "Of aansigte die lyne teken waar vlakke glad ontmoet, soos plaatmetaalbuigings en die hoeke van afgeronde buis. 'n Aansig kan sy eie kies. In 'n sjabloon gestoor, geld dit vir elke tekening wat daaruit gemaak word."
+  },
   "ar": {
     "ui.drawing_panel.views_section": "المساقط",
     "ui.drawing_settings.tangent_edges_help": "هل ترسم المساقط الخطوط التي تلتقي عندها الأوجه بسلاسة، مثل ثنيات الصفائح المعدنية وزوايا الأنابيب المستديرة الحواف. يمكن لكل مسقط أن يختار لنفسه. وعند حفظه في قالب، ينطبق على كل رسم يُنشأ منه."

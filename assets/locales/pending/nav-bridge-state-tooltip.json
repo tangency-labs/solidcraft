@@ -2,6 +2,9 @@
   "en": {
     "ui.nav_bridge_tip_state": "If the program asks, SolidCraft also tells it which tab is open and which of the commands on its keys can't start now. This too stays on this computer."
   },
+  "af": {
+    "ui.nav_bridge_tip_state": "As die program vra, sê SolidCraft ook vir dit watter oortjie oop is en watter van die bevele op sy sleutels nou nie kan begin nie. Dit bly ook op hierdie rekenaar."
+  },
   "ar": {
     "ui.nav_bridge_tip_state": "إذا طلب البرنامج ذلك، يخبره SolidCraft أيضًا بعلامة التبويب المفتوحة وبالأوامر الموجودة على مفاتيحه التي لا يمكن بدؤها الآن. وهذا أيضًا يبقى على هذا الحاسوب."
   },

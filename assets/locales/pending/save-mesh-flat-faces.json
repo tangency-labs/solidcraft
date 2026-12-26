@@ -5,6 +5,12 @@
     "ui.save_mesh.flat_faces_shaped": "Shaped",
     "ui.save_mesh.flat_faces_tip": "Shaped meshes every flat face into evenly shaped triangles. Compact meshes it from its outline alone: the same shape in far fewer triangles, so a solid converted from a mesh keeps about the size of the original file."
   },
+  "af": {
+    "ui.save_mesh.flat_faces": "Plat vlakke",
+    "ui.save_mesh.flat_faces_compact": "Kompak",
+    "ui.save_mesh.flat_faces_shaped": "Gevorm",
+    "ui.save_mesh.flat_faces_tip": "Gevorm maak elke plat vlak tot eweredig gevormde driehoeke. Kompak maak dit net van sy buitelyn: dieselfde vorm in baie minder driehoeke, so 'n vastestof wat van 'n maas omgeskakel is, hou ongeveer die grootte van die oorspronklike lêer."
+  },
   "de": {
     "ui.save_mesh.flat_faces": "Flache Flächen",
     "ui.save_mesh.flat_faces_compact": "Kompakt",

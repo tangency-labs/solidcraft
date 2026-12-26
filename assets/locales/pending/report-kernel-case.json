@@ -7,6 +7,14 @@
     "report.kernel_case_none": "This failure is not the geometry kernel's (or the operation builds now), so there is no kernel case to include.",
     "report.kernel_case_note": "Only the shapes the failing operation took, not your whole design. We keep it privately as a test case, with your model if you include it, so we can make sure this never breaks again. Only the SolidCraft team sees it, and you can ask us to remove it any time."
   },
+  "af": {
+    "report.kernel_case": "Sluit die mislukte bewerking se meetkunde in (kerngeval)",
+    "report.kernel_case_building": "Bou die kerngeval tans…",
+    "report.kernel_case_cancel": "Kanselleer",
+    "report.kernel_case_elsewhere": "Skakel terug na {name} om sy kerngeval in te sluit.",
+    "report.kernel_case_none": "Hierdie mislukking is nie dié van die meetkundekern nie (of die bewerking bou nou), so daar is geen kerngeval om in te sluit nie.",
+    "report.kernel_case_note": "Slegs die vorms wat die mislukte bewerking geneem het, nie u hele ontwerp nie. Ons hou dit privaat as 'n toetsgeval, met u model as u dit insluit, sodat ons kan seker maak dit breek nooit weer nie. Slegs die SolidCraft-span sien dit, en u kan ons enige tyd vra om dit te verwyder."
+  },
   "ar": {
     "report.kernel_case": "تضمين الشكل الهندسي للعملية الفاشلة (حالة النواة)",
     "report.kernel_case_building": "جارٍ إنشاء حالة النواة…",

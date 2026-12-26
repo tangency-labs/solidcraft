@@ -5,6 +5,12 @@
     "report.image_refused": "{name} was not attached: only PNG or JPEG images of at most {size} can be attached.",
     "report.image_remove": "Remove"
   },
+  "af": {
+    "report.attach_image": "Heg beeld aan…",
+    "report.image_note": "Voeg prente van u eie by, soos 'n geannoteerde skermskoot (PNG of JPEG). Hulle word saam met die verslag gestuur.",
+    "report.image_refused": "{name} is nie aangeheg nie: slegs PNG- of JPEG-beelde van hoogstens {size} kan aangeheg word.",
+    "report.image_remove": "Verwyder"
+  },
   "de": {
     "report.attach_image": "Bild anhängen…",
     "report.image_note": "Eigene Bilder hinzufügen, etwa einen beschrifteten Screenshot (PNG oder JPEG). Sie werden mit dem Bericht gesendet.",

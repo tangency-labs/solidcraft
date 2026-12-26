@@ -3,6 +3,10 @@
     "ui.sketch_tap_size": "Edit this item’s size",
     "ui.sketch_tap_size_fixed": "Other sketch constraints fix this size. Edit or remove those constraints to change it."
   },
+  "af": {
+    "ui.sketch_tap_size": "Redigeer hierdie item se grootte",
+    "ui.sketch_tap_size_fixed": "Ander sketsbeperkings maak hierdie grootte vas. Redigeer of verwyder daardie beperkings om dit te verander."
+  },
   "ar": {
     "ui.sketch_tap_size": "تعديل حجم هذا العنصر",
     "ui.sketch_tap_size_fixed": "تحدد قيود أخرى في الرسم هذا الحجم. عدّل تلك القيود أو أزلها لتغييره."

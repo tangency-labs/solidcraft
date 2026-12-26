@@ -14,6 +14,21 @@
     "cmd.plugin.screens": "List Plugin Screens",
     "cmd.plugin.screen_run": "Run Plugin Screen"
   },
+  "af": {
+    "cmd.plugin.screen": "Inpropskerm",
+    "cmd.plugin.screen_run": "Voer Inpropskerm uit",
+    "cmd.plugin.screens": "Lys Inpropskerms",
+    "ui.screen_desktop_only": "Inpropskerms benodig die lessenaartoepassing",
+    "ui.screen_failed": "{title} het gestop: {error}",
+    "ui.screen_keys": "{title}: sleutels gaan daarna · Esc gee hulle terug",
+    "ui.screen_lost": "{title}: sy vlak is weg ({problem}); kies 'n vlak en kies {title} op Vlak",
+    "ui.screen_on_face": "{title} op Vlak",
+    "ui.screen_pick_face": "Kies 'n vlak om {title} op te wys",
+    "ui.screen_stop": "Stop {title}",
+    "ui.screen_stopped": "{title} gestop",
+    "ui.screen_unplaced": "{title}: die skerm kan nie op hierdie vlak uitgelê word nie; kies 'n gladder vlak",
+    "ui.screen_with_file": "{title} op Vlak met {file}…"
+  },
   "ar": {
     "ui.screen_on_face": "{title} على الوجه",
     "ui.screen_with_file": "{title} على الوجه مع {file}…",

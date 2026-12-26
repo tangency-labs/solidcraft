@@ -1,4 +1,11 @@
 {
+  "af": {
+    "sheet.flange.edge_angle": "Hoekoorskrywing",
+    "sheet.flange.edge_height": "Hoogteoorskrywing",
+    "sheet.flange.reference_edge": "{body} · rand {edge}",
+    "sheet.flange.segment": "Segment {number}",
+    "sheet.flange.segment_range": "Van / Na"
+  },
   "ar": {
     "sheet.flange.edge_angle": "تجاوز الزاوية",
     "sheet.flange.edge_height": "تجاوز الارتفاع",

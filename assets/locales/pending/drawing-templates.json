@@ -1,4 +1,13 @@
 {
+  "af": {
+    "ui.drawing_template.built_in": "Ingeboude sjablone",
+    "ui.drawing_template.changes": "{sheet} verander om by die sjabloon te pas.",
+    "ui.drawing_template.file": "Sjabloonlêer…",
+    "ui.drawing_template.lost": "Getikte teks word weggelaat uit: {cells}",
+    "ui.drawing_template.saved": "Sjabloon {path} gestoor",
+    "ui.drawing_template.stay": "Aansigte bly waar hulle is.",
+    "ui.drawing_template.unchanged": "Hierdie tekening gebruik reeds hierdie sjabloon."
+  },
   "ar": {
     "ui.drawing_template.built_in": "القوالب المدمجة",
     "ui.drawing_template.changes": "ستتغير {sheet} لتطابق القالب.",

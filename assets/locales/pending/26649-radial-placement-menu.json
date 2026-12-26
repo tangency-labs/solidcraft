@@ -3,6 +3,10 @@
     "ui.dimension_placement.switch_to_diameter": "Switch to Diameter",
     "ui.dimension_placement.switch_to_radius": "Switch to Radius"
   },
+  "af": {
+    "ui.dimension_placement.switch_to_diameter": "Skakel Oor na Deursnee",
+    "ui.dimension_placement.switch_to_radius": "Skakel Oor na Radius"
+  },
   "ar": {
     "ui.dimension_placement.switch_to_diameter": "التبديل إلى القطر",
     "ui.dimension_placement.switch_to_radius": "التبديل إلى نصف القطر"

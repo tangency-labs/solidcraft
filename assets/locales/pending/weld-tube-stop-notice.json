@@ -3,6 +3,10 @@
     "ui.weld.notice.stops_past_fillet_angle": "The bead stops where the tubes' faces open past {degrees}°: beyond it a groove weld is needed ({source}).",
     "ui.weld.notice.stops_where_leg_leaves_face": "The bead stops where a leg runs off its face, the faces meeting at {degrees}°."
   },
+  "af": {
+    "ui.weld.notice.stops_past_fillet_angle": "Die lasrups stop waar die buise se vlakke verby {degrees}° oopgaan: daarna is 'n groeflas nodig ({source}).",
+    "ui.weld.notice.stops_where_leg_leaves_face": "Die lasrups stop waar 'n been van sy vlak afloop, die vlakke ontmoet teen {degrees}°."
+  },
   "de": {
     "ui.weld.notice.stops_past_fillet_angle": "Die Raupe endet, wo sich die Flächen der Rohre über {degrees}° öffnen: darüber hinaus ist eine Fugennaht nötig ({source}).",
     "ui.weld.notice.stops_where_leg_leaves_face": "Die Raupe endet, wo ein Schenkel über seine Fläche hinausläuft; die Flächen treffen sich dort unter {degrees}°."

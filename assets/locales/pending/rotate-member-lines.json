@@ -5,6 +5,12 @@
     "ui.rotate_member.move_across": "Move Across",
     "ui.rotate_member.move_up": "Move Up"
   },
+  "af": {
+    "ui.rotate_member.line_1": "Lyn 1",
+    "ui.rotate_member.line_2": "Lyn 2",
+    "ui.rotate_member.move_across": "Skuif Dwars",
+    "ui.rotate_member.move_up": "Skuif Op"
+  },
   "ar": {
     "ui.rotate_member.line_1": "الخط 1",
     "ui.rotate_member.line_2": "الخط 2",

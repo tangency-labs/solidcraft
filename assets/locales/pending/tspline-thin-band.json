@@ -9,6 +9,16 @@
     "ui.tspline.band_thin_quarter": "Thin, a Quarter Cell",
     "ui.tspline.band_thin_tenth": "Thin, a Tenth of a Cell"
   },
+  "af": {
+    "cmd.surface.tspline.band": "Stel T-spline-Kontinuïteitsband",
+    "ui.tspline.band": "Kontinuïteitsband",
+    "ui.tspline.band_report": "Band: {width}, styfste buiging {radius}",
+    "ui.tspline.band_report_flat": "Band: {width}, plat",
+    "ui.tspline.band_spread": "Sprei",
+    "ui.tspline.band_thin_half": "Dun, 'n Halwe Sel",
+    "ui.tspline.band_thin_quarter": "Dun, 'n Kwart Sel",
+    "ui.tspline.band_thin_tenth": "Dun, 'n Tiende van 'n Sel"
+  },
   "ja": {
     "cmd.surface.tspline.band": "Tスプラインの連続性バンドを設定",
     "ui.tspline.band": "連続性バンド",

@@ -3,6 +3,10 @@
     "sketch.edit_in_place": "Edit Sketch in Place",
     "sketch.error.geometry_later_in_timeline": "This geometry comes after the sketch in the timeline. Choose earlier geometry or use a later sketch."
   },
+  "af": {
+    "sketch.edit_in_place": "Wysig Skets Ter Plaatse",
+    "sketch.error.geometry_later_in_timeline": "Hierdie meetkunde kom ná die skets in die tydlyn. Kies vroeëre meetkunde of gebruik 'n latere skets."
+  },
   "ar": {
     "sketch.edit_in_place": "تعديل الرسم في مكانه",
     "sketch.error.geometry_later_in_timeline": "تأتي هذه الهندسة بعد الرسم في المخطط الزمني. اختر هندسة سابقة أو استخدم رسمًا لاحقًا."

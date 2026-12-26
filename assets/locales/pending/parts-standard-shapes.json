@@ -1,4 +1,13 @@
 {
+  "af": {
+    "parts.dimension.boundary": "Landwydte",
+    "parts.dimension.dog_diameter": "Tappenpuntdeursnee",
+    "parts.dimension.dog_length": "Tappenpuntlengte",
+    "parts.dimension.id_chamfer": "Boringafskuinsing",
+    "parts.dimension.max_round_length": "Entafronding",
+    "parts.dimension.od_chamfer": "Buite-afskuinsing",
+    "parts.dimension.point_flat_diameter": "Puntplat"
+  },
   "ar": {
     "parts.dimension.boundary": "عرض الحلقة",
     "parts.dimension.dog_diameter": "قطر العمود",

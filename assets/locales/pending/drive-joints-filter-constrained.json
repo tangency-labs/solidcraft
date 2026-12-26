@@ -4,6 +4,11 @@
     "drive.fully_constrained": "{joint} is fully constrained (0 DOF): its parts cannot move relative to each other, so it has nothing to drive.",
     "drive.suppressed": "{joint} is suppressed, so it has nothing to drive. Unsuppress it to let it move."
   },
+  "af": {
+    "drive.all_constrained": "Alle lasse is volledig beperk, so daar is niks om aan te dryf nie.",
+    "drive.fully_constrained": "{joint} is volledig beperk (0 DOF): sy onderdele kan nie relatief tot mekaar beweeg nie, so dit het niks om aan te dryf nie.",
+    "drive.suppressed": "{joint} is onderdruk, so dit het niks om aan te dryf nie. Hef die onderdrukking op om dit te laat beweeg."
+  },
   "ar": {
     "drive.all_constrained": "جميع المفاصل مقيّدة بالكامل، لذا لا يوجد ما يمكن تحريكه.",
     "drive.fully_constrained": "{joint} مقيّد بالكامل (0 درجة حرية): لا يمكن لأجزائه التحرك بالنسبة إلى بعضها، لذا لا يوجد ما يمكن تحريكه.",

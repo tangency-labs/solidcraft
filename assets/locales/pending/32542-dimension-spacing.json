@@ -2,6 +2,9 @@
   "en": {
     "cmd.drawing.dimension_spacing.set": "Set Dimension Spacing"
   },
+  "af": {
+    "cmd.drawing.dimension_spacing.set": "Stel Afmetingspasering"
+  },
   "ar": {
     "cmd.drawing.dimension_spacing.set": "ضبط تباعد الأبعاد"
   },

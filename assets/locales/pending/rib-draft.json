@@ -1,4 +1,8 @@
 {
+  "af": {
+    "ui.rib.auto_pull": "Outomaties, X, Y, Z, [x, y, z]",
+    "ui.rib.draft_angle": "Skuinshoek"
+  },
   "ar": {
     "ui.rib.auto_pull": "تلقائي، X، Y، Z، [x, y, z]",
     "ui.rib.draft_angle": "زاوية السحب"

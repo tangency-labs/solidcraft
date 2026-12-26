@@ -2,6 +2,9 @@
   "en": {
     "status.menus_unavailable": "Shown only while the status bar is on screen"
   },
+  "af": {
+    "status.menus_unavailable": "Slegs gewys terwyl die statusbalk op die skerm is"
+  },
   "ar": {
     "status.menus_unavailable": "يظهر فقط عندما يكون شريط الحالة معروضًا"
   },

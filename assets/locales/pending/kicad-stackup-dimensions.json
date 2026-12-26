@@ -4,6 +4,11 @@
     "ui.general_thickness": "General thickness",
     "ui.stackup_dimensions": "Stackup dimensions"
   },
+  "af": {
+    "ui.exact_stackup": "Presiese stapeling",
+    "ui.general_thickness": "Algemene dikte",
+    "ui.stackup_dimensions": "Stapelafmetings"
+  },
   "ar": {
     "ui.exact_stackup": "تراص الطبقات الدقيق",
     "ui.general_thickness": "السماكة العامة",

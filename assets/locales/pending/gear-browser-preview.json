@@ -3,6 +3,10 @@
     "gear.preview_too_large": "This design or preview is too large for the browser. You can still apply the gear settings.",
     "gear.preview_unavailable": "The browser cannot preview this gear. You can still apply the gear settings."
   },
+  "af": {
+    "gear.preview_too_large": "Hierdie ontwerp of voorskou is te groot vir die blaaier. Jy kan die ratinstellinge steeds toepas.",
+    "gear.preview_unavailable": "Die blaaier kan hierdie rat nie voorskou nie. Jy kan die ratinstellinge steeds toepas."
+  },
   "ar": {
     "gear.preview_too_large": "هذا التصميم أو هذه المعاينة أكبر مما يستطيع المتصفح عرضه. لا يزال بإمكانك تطبيق إعدادات الترس.",
     "gear.preview_unavailable": "لا يستطيع المتصفح عرض معاينة لهذا الترس. لا يزال بإمكانك تطبيق إعدادات الترس."

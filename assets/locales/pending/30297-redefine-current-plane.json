@@ -4,6 +4,11 @@
     "sketch_panel.plane_face": "A face of {body}",
     "sketch_panel.plane_face_in": "A face of {body} in {path}"
   },
+  "af": {
+    "sketch_panel.offset_from_new": "Die Offset vanaf die nuwe werkvlak, nie vanaf waar die skets nou is nie.",
+    "sketch_panel.plane_face": "'n Vlak van {body}",
+    "sketch_panel.plane_face_in": "'n Vlak van {body} in {path}"
+  },
   "ar": {
     "sketch_panel.offset_from_new": "الإزاحة من المستوى الجديد، لا من موضع الرسم الحالي.",
     "sketch_panel.plane_face": "وجه من {body}",

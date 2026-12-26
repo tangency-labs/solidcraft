@@ -11,6 +11,18 @@
     "ui.drawing_section.step_turn": "Click where the cutting line turns. Shift keeps it horizontal or vertical.",
     "ui.drawing_section.title": "Section View"
   },
+  "af": {
+    "ui.drawing_section.full": "Vol",
+    "ui.drawing_section.half": "Half",
+    "ui.drawing_section.kind": "Soort",
+    "ui.drawing_section.pick_view": "Begin die snylyn op of langs 'n aansig",
+    "ui.drawing_section.step_end": "Klik waar dit eindig. Shift hou dit horisontaal of vertikaal.",
+    "ui.drawing_section.step_half_end": "Klik waar dit eindig. Die lyn draai weg van die rigting waarin die deursnit kyk.",
+    "ui.drawing_section.step_side": "Klik aan die kant van die lyn waar die deursnit gaan.",
+    "ui.drawing_section.step_start": "Klik op of langs 'n aansig om 'n sny te begin, of Shift-klik 'n bestaande reguit lyn om albei ente te gebruik.",
+    "ui.drawing_section.step_turn": "Klik waar die snylyn draai. Shift hou dit horisontaal of vertikaal.",
+    "ui.drawing_section.title": "Deursnitaansig"
+  },
   "ar": {
     "ui.drawing_section.full": "كامل",
     "ui.drawing_section.half": "نصفي",

@@ -1,4 +1,8 @@
 {
+  "af": {
+    "ui.step_export_instance_suffix": "STEP-uitvoer sluit instansie-indeksagtervoegsel in (:1, :2)",
+    "ui.step_export_instance_suffix_help": "Hou die :1, :2-instansie-indeksagtervoegsel op uitgevoerde STEP-samestellinginstansiename. Af: laat die agterste :n-agtervoegsel weg om skoon basisname vir stroomaf CAE- en simulasiegereedskap te behou."
+  },
   "ar": {
     "ui.step_export_instance_suffix": "تصدير STEP يضيف لاحقة المثيل (:1، :2) لأسماء التجميع",
     "ui.step_export_instance_suffix_help": "يحتفظ باللاحقة الرقمية مثل :1 و :2 على أسماء مثيلات المكوّنات عند تصدير تجميع STEP. عند الإيقاف: تُحذف لاحقة :n للاحتفاظ بالأسماء الأساسية النظيفة لأدوات المحاكاة والتحليل."

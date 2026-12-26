@@ -2,6 +2,9 @@
   "en": {
     "diagnostic.blend_open_rim": "This open rim belongs to only one face. Pick an edge shared by two faces, or thicken the surface first."
   },
+  "af": {
+    "diagnostic.blend_open_rim": "Hierdie oop rand behoort aan slegs een vlak. Kies 'n rand wat twee vlakke deel, of verdik eers die oppervlak."
+  },
   "ar": {
     "diagnostic.blend_open_rim": "تنتمي هذه الحافة المفتوحة إلى وجه واحد فقط. اختر حافة مشتركة بين وجهين، أو زِد سماكة السطح أولًا."
   },

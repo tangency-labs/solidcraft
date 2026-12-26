@@ -3,6 +3,10 @@
     "ui.tspline.later_body": "{body} is made after {feature} in the timeline (by {maker}), so its edges can't be attached. Tip: move {feature} after {maker} in the timeline, then pick its edges.",
     "ui.tspline.not_before_body": "{body} isn't in the model before {feature} in the timeline, so its edges can't be attached. Tip: move {feature} after the feature that makes {body}, then pick its edges."
   },
+  "af": {
+    "ui.tspline.later_body": "{body} word ná {feature} in die Tydlyn gemaak (deur {maker}), so sy rande kan nie aangeheg word nie. Wenk: skuif {feature} ná {maker} in die Tydlyn, en kies dan sy rande.",
+    "ui.tspline.not_before_body": "{body} is nie in die model voor {feature} in die Tydlyn nie, so sy rande kan nie aangeheg word nie. Wenk: skuif {feature} ná die bewerking wat {body} maak, en kies dan sy rande."
+  },
   "ja": {
     "ui.tspline.later_body": "{body} はタイムラインで {feature} より後に（{maker} によって）作られるため、そのエッジには接続できません。ヒント: タイムラインで {feature} を {maker} の後に移動してから、エッジを選択してください。",
     "ui.tspline.not_before_body": "{body} はタイムラインで {feature} より前のモデルにないため、そのエッジには接続できません。ヒント: {feature} を {body} を作るフィーチャーの後に移動してから、エッジを選択してください。"

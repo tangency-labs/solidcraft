@@ -16,6 +16,23 @@
     "ui.model_gdt.place_first": "Click in the view to place it first.",
     "ui.model_gdt.plane": "Plane"
   },
+  "af": {
+    "ANNOTATE": "ANNOTEER",
+    "help.annotation.datum.add": "Merk 'n vlak of 'n rand van die model as 'n datumkenmerk, geletter op 'n annotasiewerkvlak. Rame noem sy letter om te sê waarvan hulle gemeet word.",
+    "help.annotation.frame.add": "Sit 'n kenmerkbeheerraam op 'n vlak of 'n rand van die model, op 'n annotasiewerkvlak. Dit sê hoe ver daardie kenmerk van sy ware vorm of plek mag afwyk.",
+    "ui.model_gdt.feature": "Kenmerk",
+    "ui.model_gdt.feature_datum_tip": "Die vlak of rand wat die datumkenmerk is.",
+    "ui.model_gdt.feature_frame_tip": "Die vlak of rand wat die raam beheer.",
+    "ui.model_gdt.letter_taken": "Reeds op die model",
+    "ui.model_gdt.new_plane": "{name} (nuwe werkvlak)",
+    "ui.model_gdt.no_datums": "Nog geen datumkenmerke op die model nie: voeg een by met Datumkenmerk.",
+    "ui.model_gdt.pick_datum": "Kies die vlak of rand waarop die datum is.",
+    "ui.model_gdt.pick_first": "Kies eers 'n vlak of 'n rand.",
+    "ui.model_gdt.pick_frame": "Kies die vlak of rand wat die raam beheer.",
+    "ui.model_gdt.place": "Klik in die aansig om dit op sy werkvlak te plaas.",
+    "ui.model_gdt.place_first": "Klik eers in die aansig om dit te plaas.",
+    "ui.model_gdt.plane": "Werkvlak"
+  },
   "ar": {
     "ANNOTATE": "تعليقات توضيحية",
     "help.annotation.datum.add": "يحدد وجهًا أو حافة من النموذج كمعلم مرجعي، بحرف على مستوى تعليقات توضيحية. تذكر الإطارات حرفه لتبيّن مما تُقاس.",

@@ -3,6 +3,10 @@
     "ui.drawing_centre_line_tool.long_line": "{count} holes in line: a center mark on each and a center line through them.",
     "ui.drawing_centre_line_tool.on_neither": "This hole is on neither the center line nor the pitch circle. Finish this one to start another."
   },
+  "af": {
+    "ui.drawing_centre_line_tool.long_line": "{count} gate in lyn: 'n middelmerk op elk en 'n middellyn deur hulle.",
+    "ui.drawing_centre_line_tool.on_neither": "Hierdie gat is op nóg die middellyn nóg die steeksirkel. Voltooi hierdie een om 'n ander te begin."
+  },
   "ar": {
     "ui.drawing_centre_line_tool.long_line": "{count} ثقوب على خط واحد: علامة مركز على كل منها وخط مركز يمر بها.",
     "ui.drawing_centre_line_tool.on_neither": "هذا الثقب ليس على خط المركز ولا على دائرة الخطوة. أنهِ هذا لتبدأ آخر."

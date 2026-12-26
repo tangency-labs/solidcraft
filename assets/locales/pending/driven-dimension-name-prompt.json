@@ -5,6 +5,12 @@
     "dialog.dimension_name_driven_note": "The driven dimension keeps this name, and the name goes into {param}'s value.",
     "dialog.dimension_name_driven_taken": "`{name}` is the name of the dimension being made"
   },
+  "af": {
+    "dialog.dimension_name_driven": "Noem die gedrewe afmeting",
+    "dialog.dimension_name_driven_empty": "Voer 'n naam vir die afmeting in",
+    "dialog.dimension_name_driven_note": "Die gedrewe afmeting hou hierdie naam, en die naam gaan in {param} se waarde.",
+    "dialog.dimension_name_driven_taken": "`{name}` is die naam van die afmeting wat gemaak word"
+  },
   "ar": {
     "dialog.dimension_name_driven": "سمِّ البُعد المُشتق",
     "dialog.dimension_name_driven_empty": "أدخل اسمًا للبُعد",

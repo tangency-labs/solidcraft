@@ -2,6 +2,9 @@
   "en": {
     "ui.3d_mouse_display_paused": "{name} · paused"
   },
+  "af": {
+    "ui.3d_mouse_display_paused": "{name} · gepouseer"
+  },
   "ar": {
     "ui.3d_mouse_display_paused": "{name} · متوقف مؤقتًا"
   },

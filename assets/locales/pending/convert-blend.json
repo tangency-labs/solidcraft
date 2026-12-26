@@ -4,6 +4,11 @@
     "timeline.convert_to_chamfer": "Convert to Chamfer",
     "timeline.convert_to_fillet": "Convert to Fillet"
   },
+  "af": {
+    "cmd.solid.convert_blend": "Skakel Afronding / Afskuinsing om",
+    "timeline.convert_to_chamfer": "Skakel Om na Afskuinsing",
+    "timeline.convert_to_fillet": "Skakel Om na Afronding"
+  },
   "ar": {
     "cmd.solid.convert_blend": "تحويل الاستدارة / الشطف",
     "timeline.convert_to_chamfer": "تحويل إلى شطف",

@@ -9,6 +9,16 @@
     "scan_align.flip_normal_tip": "Turn the primary plane's normal the other way, when the scan would land upside down.",
     "scan_align.flip_direction_tip": "Turn the direction the other way, when the scan would land facing backwards along X."
   },
+  "af": {
+    "scan_align.direction_tip": "Die rigting op die skandering wat die teikenraam se X-as word, nadat dit in die primêre werkvlak geprojekteer is. Kies 'n as of 'n reguit rand, of 2 punte (van die eerste na die tweede).",
+    "scan_align.flip_direction_tip": "Draai die rigting die ander kant toe, wanneer die skandering agteruit langs X sou land.",
+    "scan_align.flip_normal_tip": "Draai die primêre werkvlak se normaal die ander kant toe, wanneer die skandering onderstebo sou land.",
+    "scan_align.mesh_occurrences_tip": "Die geskandeerde onderdele om te skuif: klik een of meer maasonderdele in die aansig of die Modelboom. Hulle skuif saam, as een starre stuk.",
+    "scan_align.origin_tip": "Die punt van die skandering wat op die teikenraam se oorsprong land. Kies een punt, of verskeie om hul gemiddelde posisie te gebruik; punte eweredig versprei om 'n gat of 'n ring gee sy middel. Dit word eers op die primêre werkvlak geprojekteer.",
+    "scan_align.primary_plane_tip": "Die plat verwysing van die skandering, wat op die teikenraam se XY-vlak land; sy normaal word Z. Kies 'n werkvlak of 'n plat vlak, of minstens 3 punte wat nie op een lyn is nie (meer punte pas 'n werkvlak deur hulle).",
+    "scan_align.target_frame_tip": "Waar die skandering gaan: die raam waarop die primêre werkvlak, rigting en oorsprong geskuif word. Wêreldoorsprong is die ontwerp se XY-vlak by die oorsprong; XZ, YZ of 'n konstruksiewerkvlak sit die primêre werkvlak op daardie werkvlak.",
+    "scan_align.target_tip": "Wat om in lyn te bring: 'n puntwolk van die ontwerp, of maasonderdele wat jy kies."
+  },
   "de": {
     "scan_align.mesh_occurrences_tip": "Die gescannten Teile, die bewegt werden: ein oder mehrere Netzteile in der Ansicht oder im Browser anklicken. Sie bewegen sich gemeinsam als ein starres Stück.",
     "scan_align.primary_plane_tip": "Die ebene Bezugsfläche des Scans, die auf der XY-Ebene des Zielsystems landet; ihre Normale wird Z. Eine Ebene oder ebene Fläche wählen oder mindestens 3 Punkte, die nicht auf einer Linie liegen (durch mehr Punkte wird eine Ebene eingepasst).",

@@ -3,6 +3,10 @@
     "ui.tspline.all_sides_continuity": "All Sides Continuity",
     "ui.tspline.points_refitted": "Points you had moved that now follow the edges: {count}"
   },
+  "af": {
+    "ui.tspline.all_sides_continuity": "Kontinuïteit van Alle Kante",
+    "ui.tspline.points_refitted": "Punte wat jy geskuif het wat nou die rande volg: {count}"
+  },
   "ja": {
     "ui.tspline.all_sides_continuity": "すべての辺の連続性",
     "ui.tspline.points_refitted": "移動済みの点のうち、エッジに従うようになった点: {count}"

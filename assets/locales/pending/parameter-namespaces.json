@@ -1,4 +1,14 @@
 {
+  "af": {
+    "parameters.hierarchy.child": "Nuwe subgroep",
+    "parameters.hierarchy.choose_group": "Die konsep se groep is verwyder. Kies Voeg parameter by in 'n ander groep om voort te gaan.",
+    "parameters.hierarchy.finish_draft": "Voltooi of gooi eers die huidige parameterkonsep weg.",
+    "parameters.hierarchy.move": "Skuif groep na",
+    "parameters.hierarchy.namespace": "Gebruik groepnaam in uitdrukkings",
+    "parameters.hierarchy.namespace_kind": "Naamruimte",
+    "parameters.hierarchy.root": "Boonste vlak",
+    "parameters.hierarchy.to_named": "Genoem → {name}"
+  },
   "ar": {
     "parameters.hierarchy.child": "مجموعة فرعية جديدة",
     "parameters.hierarchy.choose_group": "أُزيلت مجموعة المسودة. اختر إضافة معامل في مجموعة أخرى للمتابعة.",

@@ -5,6 +5,12 @@
     "ui.pen_button_right_click": "Right-click",
     "ui.pen_buttons_hint": "Press a button on your pen to find it here, then pick what it does."
   },
+  "af": {
+    "ui.pen_button_as_reported": "Soos die stelsel dit rapporteer",
+    "ui.pen_button_orbit": "Wentel terwyl gehou",
+    "ui.pen_button_right_click": "Regsklik",
+    "ui.pen_buttons_hint": "Druk 'n knoppie op jou pen om dit hier te vind, en kies dan wat dit doen."
+  },
   "ar": {
     "ui.pen_button_as_reported": "كما يبلغ عنه النظام",
     "ui.pen_button_orbit": "تدوير العرض أثناء الضغط",

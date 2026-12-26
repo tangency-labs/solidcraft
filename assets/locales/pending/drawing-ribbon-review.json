@@ -4,6 +4,11 @@
     "ui.drawing_ribbon.check_found": "Check Drawing found {count} things to fix. Run drawing.check for the list.",
     "ui.drawing_ribbon.open_drawing_first": "Open a drawing first."
   },
+  "af": {
+    "ui.drawing_ribbon.check_clean": "Kontroleer Tekening het niks gevind om reg te maak nie.",
+    "ui.drawing_ribbon.check_found": "Kontroleer Tekening het {count} dinge gevind om reg te maak. Voer drawing.check uit vir die lys.",
+    "ui.drawing_ribbon.open_drawing_first": "Maak eers 'n tekening oop."
+  },
   "ar": {
     "ui.drawing_ribbon.check_clean": "لم يجد فحص اللوحة شيئًا يحتاج إلى إصلاح.",
     "ui.drawing_ribbon.check_found": "وجد فحص اللوحة {count} من الأمور التي تحتاج إلى إصلاح. شغّل drawing.check للحصول على القائمة.",

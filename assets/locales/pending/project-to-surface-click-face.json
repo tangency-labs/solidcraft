@@ -5,6 +5,12 @@
     "sketch.hint.project_to_surface.face": "Project to Surface: {count} curves picked. Click the face to project them onto, or more curves (click a picked curve to drop it)",
     "sketch.hint.project_to_surface.left_out": "Projected {landed} curves; {count} miss the face and were left out: {curves}"
   },
+  "af": {
+    "sketch.hint.project_to_surface": "Projekteer na Oppervlak: klik krommes van ander sketse, dan die vlak waarop hulle geprojekteer moet word",
+    "sketch.hint.project_to_surface.curves_first": "Projekteer na Oppervlak: klik eers krommes van ander sketse, dan die vlak",
+    "sketch.hint.project_to_surface.face": "Projekteer na Oppervlak: {count} krommes gekies. Klik die vlak waarop hulle geprojekteer moet word, of meer krommes (klik 'n gekose kromme om dit te laat val)",
+    "sketch.hint.project_to_surface.left_out": "{landed} krommes geprojekteer; {count} mis die vlak en is uitgelaat: {curves}"
+  },
   "ar": {
     "sketch.hint.project_to_surface": "إسقاط على سطح: انقر منحنيات من رسومات أخرى، ثم الوجه الذي تُسقط عليه",
     "sketch.hint.project_to_surface.curves_first": "إسقاط على سطح: انقر أولًا منحنيات من رسومات أخرى، ثم الوجه",

@@ -5,6 +5,12 @@
     "ui.pattern_skip_list": "Skipped",
     "ui.pattern_skip_restore": "Restore {number}"
   },
+  "af": {
+    "ui.pattern_skip": "Instansies om oor te slaan",
+    "ui.pattern_skip_clear": "Maak oorgeslane instansies skoon",
+    "ui.pattern_skip_list": "Oorgeslaan",
+    "ui.pattern_skip_restore": "Herstel {number}"
+  },
   "ar": {
     "ui.pattern_skip": "النسخ المراد تخطيها",
     "ui.pattern_skip_clear": "مسح قائمة النسخ المتخطاة",

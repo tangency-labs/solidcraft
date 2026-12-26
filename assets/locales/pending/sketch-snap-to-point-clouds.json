@@ -1,4 +1,9 @@
 {
+  "af": {
+    "sketch.cloud_snap_badge": "Skandering",
+    "sketch.cloud_snap_off_plane": "{distance} van die sketsvlak af",
+    "ui.palette_snap_to_point_clouds": "Vang aan puntwolke"
+  },
   "ar": {
     "sketch.cloud_snap_badge": "مسح",
     "sketch.cloud_snap_off_plane": "{distance} خارج مستوى الرسم",

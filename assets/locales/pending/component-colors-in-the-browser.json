@@ -3,6 +3,10 @@
     "cmd.component.set_color": "Component Color",
     "ui.component_automatic_color": "Automatic Component Color"
   },
+  "af": {
+    "cmd.component.set_color": "Komponentkleur",
+    "ui.component_automatic_color": "Outomatiese Komponentkleur"
+  },
   "en-GB": {
     "cmd.component.set_color": "Component Colour",
     "ui.component_automatic_color": "Automatic Component Colour"

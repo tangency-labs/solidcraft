@@ -7,6 +7,14 @@
     "ui.surface_loft_sections_tip": "Two or more sections, in the order the surface runs through them: sketch profiles, chains of sketch curves, or chains of a body's edges. They must be all open or all closed.",
     "ui.sweep_rail_tip": "Optional: a guide rail beside the path, its curves picked in order. The profile turns and changes size to follow it. With a rail, Twist and End Scale have no effect."
   },
+  "af": {
+    "ui.loft_rail_tip": "Opsioneel: 'n gidsreling, sy krommes in volgorde gekies van die eerste profiel tot die laaste. Dit moet elke profiel raak, en sy krommes kan in verskeie sketse wees. Wanneer Relingtipe Middellyn is, is dit die een pad wat die Loft eerder volg, en dit hoef nie die profiele te raak nie.",
+    "ui.rail_fit_tip": "Hoe die vorm van grootte verander om die relings te volg. Skaal: eweredig in elke rigting. Rek: net na die reling, of tussen die twee relings. Met drie of meer relings het dit geen uitwerking nie.",
+    "ui.surface_loft_continuity_tip": "Wanneer elke snit van 'n plat skets kom en geeneen 'n enkele reguit lyn is nie, vertrek G1 tot G3 die ent haaks op sy skets se werkvlak. By 'n liggaam se rande sit hulle die liggaam se vlak daar voort. Enige ander ent vertrek na die snit langsaan. Met gidsrelings of 'n middellyn moet albei ente by Posisie (G0) bly.",
+    "ui.surface_loft_rail_tip": "Opsioneel: 'n gidsreling, sy krommes in volgorde gekies van die eerste snit tot die laaste. Dit moet elke snit raak, en sy krommes kan in verskeie sketse wees. Met relings moet elke snit van 'n skets kom en albei ente by Posisie (G0) bly. Wanneer Relingtipe Middellyn is, is dit die een pad wat die oppervlak eerder volg: dit hoef nie die snitte te raak nie, wat toe moet wees en van plat sketse moet kom.",
+    "ui.surface_loft_sections_tip": "Twee of meer snitte, in die volgorde waarin die oppervlak deur hulle loop: sketsprofiele, kettings sketskrommes, of kettings van 'n liggaam se rande. Hulle moet almal oop of almal toe wees.",
+    "ui.sweep_rail_tip": "Opsioneel: 'n gidsreling langs die pad, sy krommes in volgorde gekies. Die profiel draai en verander van grootte om dit te volg. Met 'n reling het Wring en Eindskaal geen uitwerking nie."
+  },
   "de": {
     "ui.loft_rail_tip": "Optional: eine Leitkurve, deren Kurven der Reihe nach vom ersten bis zum letzten Profil ausgewählt werden. Sie muss jedes Profil berühren, und ihre Kurven können in mehreren Skizzen liegen. Ist als Leitkurventyp die Mittellinie gewählt, ist dies stattdessen der eine Pfad, dem die Erhebung folgt; er muss die Profile nicht berühren.",
     "ui.rail_fit_tip": "Wie die Form ihre Größe ändert, um den Leitkurven zu folgen. Skalieren: gleichmäßig in alle Richtungen. Strecken: nur zur Leitkurve hin oder zwischen den beiden Leitkurven. Bei drei oder mehr Leitkurven ohne Wirkung.",

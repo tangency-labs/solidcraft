@@ -1,5 +1,6 @@
 {
   "en": { "measure.quick_copy_xyz": "Click to copy the measurement and show or hide its X, Y and Z distances" },
+  "af": { "measure.quick_copy_xyz": "Klik om die meting te kopieer en sy X-, Y- en Z-afstande te wys of te versteek" },
   "ar": { "measure.quick_copy_xyz": "انقر لنسخ القياس وإظهار مسافات X وY وZ الخاصة به أو إخفائها" },
   "de": { "measure.quick_copy_xyz": "Klicken, um die Messung zu kopieren und ihre X-, Y- und Z-Abstände ein- oder auszublenden" },
   "he": { "measure.quick_copy_xyz": "לחץ כדי להעתיק את המדידה ולהציג או להסתיר את מרחקי X,‏ Y ו-Z שלה" },

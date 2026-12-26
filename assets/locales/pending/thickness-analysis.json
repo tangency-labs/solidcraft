@@ -7,6 +7,14 @@
     "ui.details_thickness_caption": "Faces are colored by the thickness of material behind them.",
     "ui.details_thinnest": "Thinnest"
   },
+  "af": {
+    "cmd.inspect.thickness": "Dikte-Analise",
+    "help.inspect.thickness": "Kleur elke vastestofliggaam volgens hoe dik sy materiaal agter elke punt is, rooi waar dit dunner as die minimum is. Gebruik dit om wande te vind wat 'n afronding, gat of sak te dun gemaak het om te druk, te giet of te masjineer.",
+    "ui.details_thickest": "Dikste",
+    "ui.details_thickest_limit": "Beperk dikste",
+    "ui.details_thickness_caption": "Vlakke word gekleur volgens die dikte van materiaal agter hulle.",
+    "ui.details_thinnest": "Dunste"
+  },
   "en-GB": {
     "help.inspect.thickness": "Colours each solid body by how thick its material is behind each point, red where it is thinner than the minimum. Use it to find walls that a fillet, hole or pocket has made too thin to print, mould or machine.",
     "ui.details_thickness_caption": "Faces are coloured by the thickness of material behind them."

@@ -1,4 +1,7 @@
 {
+  "af": {
+    "ui.drawing_browser.delete_confirm": "Vee {name} en al sy velle uit?"
+  },
   "ar": {
     "ui.drawing_browser.delete_confirm": "حذف {name} وجميع أوراقها؟"
   },

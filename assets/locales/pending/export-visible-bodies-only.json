@@ -3,6 +3,10 @@
     "file_menu.visible_bodies_only": "Visible bodies only",
     "ui.exported_visible_only": " (visible bodies only)"
   },
+  "af": {
+    "file_menu.visible_bodies_only": "Slegs sigbare liggame",
+    "ui.exported_visible_only": " (slegs sigbare liggame)"
+  },
   "ar": {
     "file_menu.visible_bodies_only": "الأجسام الظاهرة فقط",
     "ui.exported_visible_only": " (الأجسام الظاهرة فقط)"

@@ -10,6 +10,17 @@
     "forms.diagnostics.seams_regular": "Regular seams",
     "forms.diagnostics.seams_unmeasured": "Not measured: {count}"
   },
+  "af": {
+    "forms.diagnostics.seam_crease_line": "{kind}: {count} · G1 tot {angle}° (skerp volgens ontwerp)",
+    "forms.diagnostics.seam_line": "{kind}: {count} · G1 tot {angle}° · G2 tot {jump} 1/mm",
+    "forms.diagnostics.seams": "Naatkontinuïteit",
+    "forms.diagnostics.seams_beside_star": "Nate langs 'n sterpunt",
+    "forms.diagnostics.seams_crease": "Vounate",
+    "forms.diagnostics.seams_ending_at_star": "Nate wat by 'n sterpunt eindig",
+    "forms.diagnostics.seams_flagged": "Verby {angle}° normaalhoek of {jump} 1/mm krommingsprong: {count}",
+    "forms.diagnostics.seams_regular": "Gewone nate",
+    "forms.diagnostics.seams_unmeasured": "Nie gemeet nie: {count}"
+  },
   "de": {
     "forms.diagnostics.seam_crease_line": "{kind}: {count} · G1 bis {angle}° (gewollt scharf)",
     "forms.diagnostics.seam_line": "{kind}: {count} · G1 bis {angle}° · G2 bis {jump} 1/mm",

@@ -8,6 +8,15 @@
     "thread.series_tip": "The standard the thread belongs to, such as ISO metric or UNC. The series decides which sizes the Size list offers.",
     "thread.size_tip": "The nominal size of the thread in the chosen series, for example M8 for a metric thread. Its pitch and tap drill follow from it."
   },
+  "af": {
+    "thread.automatic_tip": "Hou die grootte in pas met die vlak: 'n benaming wat hierdie dialoog maak, volg sy deursnee. Skakel dit af om die benaming te hou wat jy getik het.",
+    "thread.class_tip": "Die toleransieklas van die skroefdraad, soos 6H vir 'n interne metriese skroefdraad of 6g vir 'n eksterne een. Geen laat dit ongespesifiseer.",
+    "thread.designation_tip": "Die skroefdraad se naam soos op 'n tekening geskryf, soos M8, M8x1 of 1/4-20 UNC. Tik dit hier of kies 'n grootte hierbo; die reeks, grootte en steek volg dit.",
+    "thread.extent_tip": "Hoe ver langs die vlak die skroefdraad loop: 'n gegewe lengte, sy hele lengte, of tot by 'n gekose vlak.",
+    "thread.modeled_tip": "Sny die skroefdraad se heliks in die liggaam. Af: die skroefdraad word slegs op die vlak aangeteken, wat baie vinniger herbou.",
+    "thread.series_tip": "Die standaard waartoe die skroefdraad behoort, soos ISO metries of UNC. Die reeks besluit watter groottes die Grootte-lys bied.",
+    "thread.size_tip": "Die nominale grootte van die skroefdraad in die gekose reeks, byvoorbeeld M8 vir 'n metriese skroefdraad. Sy steek en tapboor volg daaruit."
+  },
   "ar": {
     "thread.automatic_tip": "يُبقي المقاس متوافقًا مع الوجه: التسمية التي ينشئها هذا الحوار تتبع قطره. أوقفه للاحتفاظ بالتسمية التي كتبتها.",
     "thread.class_tip": "فئة تفاوت السن، مثل 6H للسن المترية الداخلية أو 6g للخارجية. «بلا» يتركها غير محددة.",

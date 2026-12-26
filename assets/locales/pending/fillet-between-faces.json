@@ -5,6 +5,12 @@
     "ui.fillet_between_faces_tip": "Round the edges the faces share, or replace a straight chamfer between two flat faces with a constant radius.",
     "ui.fillet_between_faces_variable": "For a variable or spline radius, turn off Between faces, then select an edge to set the start point."
   },
+  "af": {
+    "ui.fillet_between_faces": "Tussen vlakke",
+    "ui.fillet_between_faces_pair": "Kies twee vlakke op een vastestof.",
+    "ui.fillet_between_faces_tip": "Rond die rande af wat die vlakke deel, of vervang 'n reguit afskuinsing tussen twee plat vlakke met 'n konstante radius.",
+    "ui.fillet_between_faces_variable": "Vir 'n veranderlike of Spline-radius, skakel Tussen vlakke af, kies dan 'n rand om die beginpunt te stel."
+  },
   "ar": {
     "ui.fillet_between_faces": "بين الوجهين",
     "ui.fillet_between_faces_pair": "حدّد وجهين على جسم صلب واحد.",

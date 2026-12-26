@@ -1,4 +1,16 @@
 {
+  "af": {
+    "drawing_export.batch_cancelled": "Uitvoer gekanselleer. {done} van {total} lêers is geskryf.",
+    "drawing_export.batch_changed": "Die tekening of sy gekose blaaie het verander. Open Voer Tekening uit weer.",
+    "drawing_export.batch_exists": "Die bestemming bestaan reeds. Kies 'n ander gids of skuif die bestaande lêer.",
+    "drawing_export.batch_failed": "{done} van {total} lêers is geskryf. Kon nie {path} skryf nie. {reason}",
+    "drawing_export.batch_outside": "{status} Voorwerpe buite die blad: {count}.",
+    "drawing_export.batch_preparing": "Berei bladuitvoer voor",
+    "drawing_export.batch_progress": "Voer blad {sheet} van {total} uit",
+    "drawing_export.batch_requires_folder": "Om gekose blaaie uit te voer, is 'n bestemmingsgids nodig.",
+    "ui.drawing_export.selected_note": "Elke gekose vel word as 'n aparte lêer in die teikengids geskryf.",
+    "ui.drawing_export.selected_sheets": "Gekose velle"
+  },
   "ar": {
     "drawing_export.batch_cancelled": "أُلغي التصدير. كُتب {done} من أصل {total} ملفًا.",
     "drawing_export.batch_changed": "تغيّر الرسم أو تغيّرت الأوراق المحدّدة فيه. افتح تصدير الرسم مرة أخرى.",

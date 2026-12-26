@@ -3,6 +3,10 @@
     "sdf_export.gravity": "Gravity on the links",
     "sdf_export.gravity_help": "On by default, as in SDFormat: the parts fall and settle under gravity. Untick it so Gazebo leaves each link where its joints hold it."
   },
+  "af": {
+    "sdf_export.gravity": "Swaartekrag op die skakels",
+    "sdf_export.gravity_help": "By verstek aan, soos in SDFormat: die onderdele val en sak onder swaartekrag. Merk dit af sodat Gazebo elke skakel laat waar sy lasse dit hou."
+  },
   "ar": {
     "sdf_export.gravity": "الجاذبية على الوصلات",
     "sdf_export.gravity_help": "مفعّلة افتراضيًا كما في SDFormat: تسقط الأجزاء وتستقر تحت تأثير الجاذبية. ألغِ تحديدها ليترك Gazebo كل وصلة حيث تثبّتها مفاصلها."

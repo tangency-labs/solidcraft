@@ -3,6 +3,10 @@
     "ui.drawing_gdt.controls_axis": "Controls the axis of the hole or boss.",
     "ui.drawing_gdt.controls_axis_lost": "Controls the axis of a hole or boss that is no longer whole: pick it again."
   },
+  "af": {
+    "ui.drawing_gdt.controls_axis": "Beheer die as van die gat of uitsteeksel.",
+    "ui.drawing_gdt.controls_axis_lost": "Beheer die as van 'n gat of uitsteeksel wat nie meer heel is nie: kies dit weer."
+  },
   "ar": {
     "ui.drawing_gdt.controls_axis": "يتحكم في محور الثقب أو البروز.",
     "ui.drawing_gdt.controls_axis_lost": "يتحكم في محور ثقب أو بروز لم يعد كاملًا: اختره مرة أخرى."

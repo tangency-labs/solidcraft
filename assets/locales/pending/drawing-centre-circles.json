@@ -6,6 +6,13 @@
     "cmd.drawing.center_circle.remove": "Remove Center Circle",
     "cmd.drawing.center_marks.from_holes": "Add Center Marks from Holes"
   },
+  "af": {
+    "cmd.drawing.center_circle.add": "Voeg Middelsirkel by",
+    "cmd.drawing.center_circle.edit": "Wysig Middelsirkel",
+    "cmd.drawing.center_circle.inspect": "Inspekteer Middelsirkel",
+    "cmd.drawing.center_circle.remove": "Verwyder Middelsirkel",
+    "cmd.drawing.center_marks.from_holes": "Voeg Middelmerke uit Gate by"
+  },
   "ar": {
     "cmd.drawing.center_circle.add": "إضافة دائرة المركز",
     "cmd.drawing.center_circle.edit": "تعديل دائرة المركز",

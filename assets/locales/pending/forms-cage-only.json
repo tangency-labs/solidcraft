@@ -4,6 +4,11 @@
     "forms.prototype.cage_only_help": "Draw the faces of the control cage, flat, in place of the smooth surface, as they are picked.",
     "forms.prototype.cage_only_needs_cage": "Needs Edit set to Cage."
   },
+  "af": {
+    "forms.prototype.cage_only": "Slegs kou",
+    "forms.prototype.cage_only_help": "Teken die vlakke van die beheerkou, plat, in die plek van die gladde oppervlak, soos hulle gekies word.",
+    "forms.prototype.cage_only_needs_cage": "Benodig Wysig gestel op Beheerkou."
+  },
   "ar": {
     "forms.prototype.cage_only": "القفص فقط",
     "forms.prototype.cage_only_help": "يرسم أوجه قفص التحكم مسطّحة بدل السطح الأملس، كما تُختار.",

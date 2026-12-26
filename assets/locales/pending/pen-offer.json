@@ -3,6 +3,10 @@
     "ui.pen_offer": "Using a pen? Pencil mode lets the pen select and draw while your fingers move the view.",
     "ui.pen_offer_turn_on": "Turn on Pencil mode"
   },
+  "af": {
+    "ui.pen_offer": "Gebruik jy 'n pen? Potloodmodus laat die pen kies en teken terwyl jou vingers die aansig skuif.",
+    "ui.pen_offer_turn_on": "Skakel Potloodmodus aan"
+  },
   "ar": {
     "ui.pen_offer": "هل تستخدم قلمًا؟ يتيح وضع القلم للقلم التحديد والرسم بينما تحرّك أصابعك العرض.",
     "ui.pen_offer_turn_on": "تشغيل وضع القلم"

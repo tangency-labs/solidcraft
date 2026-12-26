@@ -10,6 +10,17 @@
     "update.running_quick_look": "{count} Quick Look extensions",
     "update.running_quick_look_one": "1 Quick Look extension"
   },
+  "af": {
+    "update.others_at_work": "Programme wat aan die werk is, word ook beëindig, wat stop wat hulle doen.",
+    "update.quit_at_work": "Steeds aan die werk vanaf hierdie installasie: {what}. 'n Opdatering vir SolidCraft wag, en dit kan SolidCraft nie vervang terwyl hulle loop nie. As hulle beëindig word, stop dit wat hulle doen; KI-toepassings begin hul MCP-bedieners weer wanneer hulle dit volgende nodig het.",
+    "update.quit_at_work_title": "SolidCraft-programme is steeds aan die werk",
+    "update.quit_end_them": "Beëindig hulle en verlaat",
+    "update.quit_leave_them": "Laat hulle loop",
+    "update.running_busy": "{count} SolidCraft-programme aan die werk",
+    "update.running_busy_one": "1 SolidCraft-program aan die werk",
+    "update.running_quick_look": "{count} Quick Look-uitbreidings",
+    "update.running_quick_look_one": "1 Quick Look-uitbreiding"
+  },
   "ar": {
     "update.others_at_work": "تُنهى البرامج قيد العمل أيضًا، فيتوقف ما تقوم به.",
     "update.quit_at_work": "لا يزال قيد العمل من هذا التثبيت: {what}. هناك تحديث لـ SolidCraft بانتظار التثبيت، ولا يمكنه استبدال SolidCraft أثناء تشغيلها. إنهاؤها يوقف ما تقوم به؛ وتشغّل تطبيقات الذكاء الاصطناعي خوادم MCP الخاصة بها مجددًا عندما تحتاج إليها.",

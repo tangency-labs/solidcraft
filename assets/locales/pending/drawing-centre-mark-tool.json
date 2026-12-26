@@ -4,6 +4,11 @@
     "ui.drawing_centre_mark_tool.pick": "Click a circle or arc in a drawing view to mark its center.",
     "ui.drawing_centre_mark_tool.not_round": "Pick a circle or arc."
   },
+  "af": {
+    "ui.drawing_centre_mark_tool.not_round": "Kies 'n sirkel of boog.",
+    "ui.drawing_centre_mark_tool.pick": "Klik 'n sirkel of boog in 'n tekeningaansig om sy middelpunt te merk.",
+    "ui.drawing_panel.center_mark": "Middelmerk"
+  },
   "ar": {
     "ui.drawing_panel.center_mark": "علامة المركز",
     "ui.drawing_centre_mark_tool.pick": "انقر على دائرة أو قوس في مسقط لوضع علامة على مركزه.",

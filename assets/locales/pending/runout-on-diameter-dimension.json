@@ -1,4 +1,7 @@
 {
+  "af": {
+    "ui.drawing_gdt.why_runout_needs_surface": "Uitloop beheer 'n oppervlak: kies sy vlak, sy rand of, op 'n tekening, sy deursnee-afmeting."
+  },
   "ar": {
     "ui.drawing_gdt.why_runout_needs_surface": "يتحكم الانحراف في سطح: اختر وجهه أو حافته أو، في اللوحة، بُعد قطره."
   },

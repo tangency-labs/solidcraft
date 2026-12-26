@@ -2,6 +2,9 @@
   "en": {
     "joint.pick_side_again": "{joint} is in error. Pick {side} again: {reason}"
   },
+  "af": {
+    "joint.pick_side_again": "{joint} is in fout. Kies {side} weer: {reason}"
+  },
   "ar": {
     "joint.pick_side_again": "يوجد خطأ في {joint}. حدد {side} مجددًا: {reason}"
   },

@@ -1,4 +1,7 @@
 {
+  "af": {
+    "error.emboss_plane_orientation": "die sketswerkvlak moet na die gekose wand kyk: parallel met die as en buite dit"
+  },
   "ar": {
     "error.emboss_plane_orientation": "يجب أن يواجه مستوى الرسم الجدار المحدد: موازيًا للمحور وخارجه"
   },

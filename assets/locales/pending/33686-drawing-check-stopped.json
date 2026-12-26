@@ -2,6 +2,9 @@
   "en": {
     "ui.drawing_check.stopped": "The drawing could not be checked"
   },
+  "af": {
+    "ui.drawing_check.stopped": "Die tekening kon nie nagegaan word nie"
+  },
   "ar": {
     "ui.drawing_check.stopped": "تعذّر فحص اللوحة"
   },

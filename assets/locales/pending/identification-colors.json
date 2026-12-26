@@ -5,6 +5,12 @@
     "ui.identification_color.uniform": "Show one color",
     "ui.identification_color.uniform_hint": "Temporarily hide individual colors. Uncheck to show them again."
   },
+  "af": {
+    "cmd.appearance.identification_color": "Identifikasiekleur",
+    "ui.identification_color.hint": "Wys hierdie kleur slegs in Komponentkleure. Fisiese Materiaal en Voorkoms bly onveranderd.",
+    "ui.identification_color.uniform": "Wys een kleur",
+    "ui.identification_color.uniform_hint": "Versteek individuele kleure tydelik. Haal die merk af om hulle weer te wys."
+  },
   "en-GB": {
     "cmd.appearance.identification_color": "Identification Colour",
     "ui.identification_color.hint": "Show this colour in Component Colours only. Physical Material and Appearance stay unchanged.",

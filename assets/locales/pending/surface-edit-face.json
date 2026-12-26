@@ -2,6 +2,9 @@
   "en": {
     "cmd.surface_edit_face": "Edit Face"
   },
+  "af": {
+    "cmd.surface_edit_face": "Wysig Vlak"
+  },
   "ar": {
     "cmd.surface_edit_face": "تحرير الوجه"
   },

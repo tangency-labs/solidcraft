@@ -2,6 +2,9 @@
   "en": {
     "ui.draft_tangent_tip": "Fill undercuts to the neutral plane with tangent walls. Pull perpendicular to the plane, across a cylinder, along a ring’s axis or in any direction on a sphere. Use 0° for the silhouette or a taper below 90°."
   },
+  "af": {
+    "ui.draft_tangent_tip": "Vul ondersnydings tot by die neutrale werkvlak met raakwande. Trek loodreg op die werkvlak, oor 'n silinder, langs 'n ring se as of in enige rigting op 'n sfeer. Gebruik 0° vir die silhoeët of 'n taps onder 90°."
+  },
   "ar": {
     "ui.draft_tangent_tip": "املأ التجاويف السفلية حتى المستوى المحايد بجدران مماسية. اسحب عموديًا على المستوى، عرضيًا للأسطوانة أو على طول محور الحلقة أو في أي اتجاه للكرة. استخدم 0° للمحيط الظاهر أو زاوية ميل أقل من 90°."
   },

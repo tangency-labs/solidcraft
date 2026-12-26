@@ -1,4 +1,9 @@
 {
+  "af": {
+    "browser.group_contents_hide": "Versteek Groepinhoud",
+    "browser.group_contents_show": "Wys Groepinhoud",
+    "browser.group_contents_tip": "Alt-klik die groep se oog (Option-klik op macOS) om dieselfde te doen."
+  },
   "ar": {
     "browser.group_contents_hide": "إخفاء محتويات المجموعة",
     "browser.group_contents_show": "إظهار محتويات المجموعة",

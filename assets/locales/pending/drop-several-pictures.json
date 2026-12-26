@@ -1,5 +1,6 @@
 {
   "en": {"ui.drop_one_picture": "Pictures are placed one at a time. Ready to place: {placing}. Not added: {left}"},
+  "af": { "ui.drop_one_picture": "Prente word een-een geplaas. Gereed om te plaas: {placing}. Nie bygevoeg nie: {left}" },
   "de": {"ui.drop_one_picture": "Bilder werden einzeln platziert. Bereit zum Platzieren: {placing}. Nicht hinzugefügt: {left}"},
   "ar": {"ui.drop_one_picture": "تُوضع الصور واحدة تلو الأخرى. جاهزة للوضع: {placing}. لم تُضف: {left}"},
   "he": {"ui.drop_one_picture": "תמונות ממוקמות אחת בכל פעם. מוכנה למיקום: {placing}. לא נוספו: {left}"},

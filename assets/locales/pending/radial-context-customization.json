@@ -14,6 +14,21 @@
     "radial.empty": "No tools selected",
     "radial.limit": "Up to eight tools. Model and sketch menus are saved separately."
   },
+  "af": {
+    "radial.add": "Voeg 'n gereedskap by",
+    "radial.context": "Kieslys",
+    "radial.down": "Skuif af",
+    "radial.empty": "Geen gereedskap gekies nie",
+    "radial.filter": "Filter gereedskap",
+    "radial.limit": "Tot agt gereedskap. Model- en sketskieslyste word apart gestoor.",
+    "radial.model": "Model",
+    "radial.remove": "Verwyder",
+    "radial.restore": "Herstel verstekgereedskap",
+    "radial.sketch": "Skets",
+    "radial.title": "Pas radiale kontekskieslys aan",
+    "radial.tools": "Gereedskap, kloksgewys vanaf die bokant",
+    "radial.up": "Skuif op"
+  },
   "en-GB": {
     "radial.title": "Customise radial context menu"
   },

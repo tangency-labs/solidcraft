@@ -4,6 +4,11 @@
     "ui.occurrence_disable": "Disable",
     "ui.occurrence_enable": "Enable"
   },
+  "af": {
+    "cmd.occurrence_enable": "Aktiveer/Deaktiveer",
+    "ui.occurrence_disable": "Deaktiveer",
+    "ui.occurrence_enable": "Aktiveer"
+  },
   "ar": {
     "cmd.occurrence_enable": "تمكين/تعطيل",
     "ui.occurrence_disable": "تعطيل",

@@ -1,4 +1,9 @@
 {
+  "af": {
+    "browser.sketches_all_tip": "Alt-klik die gids se oog (Option-klik op macOS) om dieselfde te doen.",
+    "browser.sketches_hide_all": "Versteek Alle Sketse",
+    "browser.sketches_show_all": "Wys Alle Sketse"
+  },
   "ar": {
     "browser.sketches_all_tip": "انقر مع Alt على عين المجلد (أو مع Option على macOS) للقيام بالأمر نفسه.",
     "browser.sketches_hide_all": "إخفاء كل الرسومات",

@@ -5,6 +5,12 @@
     "file_load.mesh_preview": "Displaying coarse geometry",
     "web.mesh_download": "Downloading {name} · {mb} MB"
   },
+  "af": {
+    "file_load.mesh_cache": "Laai mase uit kas · {done}/{total}",
+    "file_load.mesh_generate": "Genereer verwysingsmase · {done}/{total}",
+    "file_load.mesh_preview": "Wys growwe meetkunde",
+    "web.mesh_download": "Laai tans {name} af · {mb} MB"
+  },
   "de": {
     "file_load.mesh_cache": "Lade Netze aus dem Cache · {done}/{total}",
     "file_load.mesh_generate": "Erzeuge Referenznetze · {done}/{total}",

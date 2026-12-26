@@ -4,6 +4,11 @@
     "ui.hide_triangle_edges": "Hide Triangle Edges",
     "ui.show_triangle_edges": "Show Triangle Edges"
   },
+  "af": {
+    "cmd.body_triangle_edges": "Driehoekrande",
+    "ui.hide_triangle_edges": "Versteek Driehoekrande",
+    "ui.show_triangle_edges": "Wys Driehoekrande"
+  },
   "ar": {
     "cmd.body_triangle_edges": "حواف المثلثات",
     "ui.hide_triangle_edges": "إخفاء حواف المثلثات",

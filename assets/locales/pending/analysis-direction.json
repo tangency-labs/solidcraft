@@ -3,6 +3,10 @@
     "ui.details_use_selection": "Use selection",
     "ui.details_use_selection_none": "Select one face, edge, sketch line, axis or plane that gives a direction, then use the selection."
   },
+  "af": {
+    "ui.details_use_selection": "Gebruik seleksie",
+    "ui.details_use_selection_none": "Kies een vlak, rand, sketslyn, as of werkvlak wat 'n rigting gee, en gebruik dan die seleksie."
+  },
   "ar": {
     "ui.details_use_selection": "استخدام التحديد",
     "ui.details_use_selection_none": "حدّد وجهًا أو حافة أو خط رسم أو محورًا أو مستوى واحدًا يعطي اتجاهًا، ثم استخدم التحديد."

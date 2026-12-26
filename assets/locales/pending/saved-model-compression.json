@@ -1,4 +1,14 @@
 {
+  "af": {
+    "prefs.saved_model_compression": "Gestoorde modelkompressie",
+    "prefs.saved_model_compression.balanced": "Gebalanseerd",
+    "prefs.saved_model_compression.fastest": "Vinnigste",
+    "prefs.saved_model_compression.smallest": "Kleinste",
+    "prefs.saved_model_compression_tip": "Hoe hard 'n stoor die deel van 'n ontwerplêer saampers wat dit laat oopmaak sonder herbou. Vinnigste stoor die vinnigste en maak die grootste lêer; Kleinste maak die kleinste lêer en stoor die stadigste. Die ontwerp maak in albei gevalle dieselfde oop.",
+    "ui.design_properties.compression_default": "Verstek ({choice})",
+    "ui.design_properties.compression_level": "Vlak {level}",
+    "ui.design_properties.compression_tip": "Hoe hard elke stoor van hierdie ontwerp die deel van die lêer saampers wat dit sonder herbou laat oopmaak. Verstek volg Voorkeure. Die ontwerp maak in albei gevalle dieselfde oop."
+  },
   "ar": {
     "prefs.saved_model_compression": "ضغط النموذج المحفوظ",
     "prefs.saved_model_compression.balanced": "متوازن",

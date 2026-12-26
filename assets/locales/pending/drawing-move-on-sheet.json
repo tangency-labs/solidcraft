@@ -2,6 +2,9 @@
   "en": {
     "cmd.drawing.object.move": "Move on Sheet"
   },
+  "af": {
+    "cmd.drawing.object.move": "Skuif op Blad"
+  },
   "ar": {
     "cmd.drawing.object.move": "نقل على الورقة"
   },

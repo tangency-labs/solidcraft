@@ -1,4 +1,7 @@
 {
+  "af": {
+    "ui.weld.notice.stack_differs": "Punt {spot} gaan deur {sheets} ({count}T), punt {first_spot} deur {first} ({first_count}T)."
+  },
   "ar": {
     "ui.weld.notice.stack_differs": "النقطة {spot} تمر عبر {sheets} ({count}T)، والنقطة {first_spot} عبر {first} ({first_count}T)."
   },

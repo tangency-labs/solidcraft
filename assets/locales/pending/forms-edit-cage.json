@@ -6,6 +6,13 @@
     "forms.cage.none_on_surface_grid": "The points of a Form Surface already lie on its face, so there is no cage beside it.",
     "forms.cage.surface": "Surface"
   },
+  "af": {
+    "forms.cage.cage": "Beheerkou",
+    "forms.cage.edit": "Wysig",
+    "forms.cage.none_on_fitted_faces": "Hierdie Vorm het 'n dop, 'n ineengestorte rand of 'n geëkstrudeerde snywand wat uit sy gepaste oppervlak gemaak is. Geen kontrolepunt hou daardie nie, so wysig dit op die oppervlak.",
+    "forms.cage.none_on_surface_grid": "Die punte van 'n Vormoppervlak lê reeds op sy vlak, so daar is geen kou langsaan nie.",
+    "forms.cage.surface": "Oppervlak"
+  },
   "ar": {
     "forms.cage.cage": "القفص",
     "forms.cage.edit": "تحرير",

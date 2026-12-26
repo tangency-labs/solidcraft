@@ -20,6 +20,27 @@
     "forms.symmetry.picking_face": "Stop picking",
     "forms.symmetry.unrefined_required": "This tool works on an unrefined Form; use it before refining."
   },
+  "af": {
+    "cmd.form.prototype.make_symmetric": "Maak Vorm Simmetries",
+    "forms.symmetry.current": "Huidig",
+    "forms.symmetry.detach_match": "Maak Pas los voordat jy hierdie gereedskap gebruik.",
+    "forms.symmetry.face_picked": "Vlak {face} van {body}",
+    "forms.symmetry.face_required": "Kies 'n plat vlak in die aansig.",
+    "forms.symmetry.help": "Punte paar volgens die kou-uitleg. Die gehoue kant word op die ander gespieël, punte wat met hulself gepaar is skuif op die werkvlak, en simmetrie bly aan vir latere wysigings. Positief is die kant waarheen die werkvlak se normaal wys: +X, +Y of +Z vir die Vorm se eie werkvlakke.",
+    "forms.symmetry.keep": "Hou",
+    "forms.symmetry.keep_average": "Gemiddelde van albei",
+    "forms.symmetry.keep_negative": "Negatiewe kant",
+    "forms.symmetry.keep_positive": "Positiewe kant",
+    "forms.symmetry.make_symmetric": "Maak simmetries",
+    "forms.symmetry.make_symmetric_button": "Maak simmetries…",
+    "forms.symmetry.mirror_plane": "Spieëlvlak",
+    "forms.symmetry.named_plane": "Genoemde werkvlak",
+    "forms.symmetry.other_plane": "Ander werkvlak",
+    "forms.symmetry.pick_face": "Kies vlak",
+    "forms.symmetry.picked_face": "Plat vlak",
+    "forms.symmetry.picking_face": "Hou op kies",
+    "forms.symmetry.unrefined_required": "Hierdie gereedskap werk op 'n onverfynde Vorm; gebruik dit voor verfyning."
+  },
   "de": {
     "cmd.form.prototype.make_symmetric": "Form symmetrisch machen",
     "forms.symmetry.current": "Aktuelle",

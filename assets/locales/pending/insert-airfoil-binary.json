@@ -2,6 +2,9 @@
   "en": {
     "diagnostic.airfoil_binary_file": "Insert Airfoil needs a Selig or Lednicer .dat coordinate file. This file contains binary data."
   },
+  "af": {
+    "diagnostic.airfoil_binary_file": "Voeg Vlerkprofiel in benodig 'n Selig- of Lednicer-.dat-koördinaatlêer. Hierdie lêer bevat binêre data."
+  },
   "en-GB": {
     "diagnostic.airfoil_binary_file": "Insert Aerofoil needs a Selig or Lednicer .dat coordinate file. This file contains binary data."
   },

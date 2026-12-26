@@ -1,4 +1,8 @@
 {
+  "af": {
+    "file.picker_recovery_failed": "Die herwinningskopie kon nie gestoor word nie. Jou ontwerp is steeds oop.",
+    "file.picker_recovery_saved": "'n Herwinningskopie is in {path} gestoor. Jou ontwerp is steeds oop."
+  },
   "ar": {
     "file.picker_recovery_failed": "تعذّر حفظ نسخة الاسترداد. لا يزال تصميمك مفتوحًا.",
     "file.picker_recovery_saved": "حُفظت نسخة استرداد في {path}. لا يزال تصميمك مفتوحًا."

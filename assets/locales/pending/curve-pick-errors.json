@@ -3,6 +3,10 @@
     "diagnostic.curve_pick_missing": "no profile of {sketch} is bounded by exactly the curves {curves} (a curve was deleted, or another curve now cuts the region)",
     "diagnostic.curve_pick_ambiguous": "{count} profiles of {sketch} are bounded by exactly the curves {curves}; add a curve that tells them apart, or pick by index or point"
   },
+  "af": {
+    "diagnostic.curve_pick_ambiguous": "{count} profiele van {sketch} word presies deur die krommes {curves} begrens; voeg 'n kromme by wat hulle onderskei, of kies volgens indeks of punt",
+    "diagnostic.curve_pick_missing": "geen profiel van {sketch} word presies deur die krommes {curves} begrens nie ('n kromme is uitgevee, of 'n ander kromme sny nou die streek)"
+  },
   "zh": {
     "diagnostic.curve_pick_missing": "{sketch} 中不再有恰好由 {curves} 这些曲线围成的轮廓（曲线已被删除，或另一条曲线现在将区域切断）",
     "diagnostic.curve_pick_ambiguous": "{sketch} 中有 {count} 个轮廓恰好由 {curves} 这些曲线围成；请添加一条曲线来区分它们，或按索引或点选取"

@@ -2,6 +2,9 @@
   "en": {
     "forms.symmetry.turned_off": "Symmetry is off: the result can't keep it."
   },
+  "af": {
+    "forms.symmetry.turned_off": "Simmetrie is af: die resultaat kan dit nie hou nie."
+  },
   "de": {
     "forms.symmetry.turned_off": "Die Symmetrie ist ausgeschaltet: Das Ergebnis kann sie nicht behalten."
   },

@@ -5,6 +5,12 @@
     "ui.exported_with_warnings": "Exported {path} with {count} warning(s): {warning}",
     "ui.exported_skipped": " (skipped {items})"
   },
+  "af": {
+    "ui.exported_skipped": " ({items} oorgeslaan)",
+    "ui.exported_with_warnings": "{path} uitgevoer met {count} waarskuwing(s): {warning}",
+    "ui.import_warning_status": "ingevoer met {count} waarskuwing(s): {warning}",
+    "ui.saved_sketch_plane_attachment_lost": "Gestoorde sketswerkvlak — aanhegting verlore"
+  },
   "zh": {
     "ui.saved_sketch_plane_attachment_lost": "已保存的草图平面 — 附着已丢失",
     "ui.import_warning_status": "导入完成，有 {count} 条警告：{warning}",

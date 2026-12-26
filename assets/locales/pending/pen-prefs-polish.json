@@ -3,6 +3,10 @@
     "prefs.pen.buttons_empty": "No pen buttons reported yet.",
     "prefs.pen.input_readings": "Input readings"
   },
+  "af": {
+    "prefs.pen.buttons_empty": "Nog geen penknoppies gerapporteer nie.",
+    "prefs.pen.input_readings": "Invoerlesings"
+  },
   "ar": {
     "prefs.pen.buttons_empty": "لم يتم الإبلاغ عن أي أزرار للقلم بعد.",
     "prefs.pen.input_readings": "قراءات الإدخال"

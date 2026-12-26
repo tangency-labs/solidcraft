@@ -3,6 +3,10 @@
     "browser.trace_empty_hint": "Click a shape to select the first region. {modifier}+click adds or removes regions.",
     "browser.trace_regions_hint": "{modifier}+click adds or removes a region. {shift} follows the selection settings."
   },
+  "af": {
+    "browser.trace_empty_hint": "Klik 'n vorm om die eerste streek te kies. {modifier}+klik voeg streke by of verwyder hulle.",
+    "browser.trace_regions_hint": "{modifier}+klik voeg 'n streek by of verwyder dit. {shift} volg die seleksie-instellinge."
+  },
   "ar": {
     "browser.trace_empty_hint": "انقر شكلًا لتحديد المنطقة الأولى. يضيف {modifier}+النقر مناطق أو يزيلها.",
     "browser.trace_regions_hint": "يضيف {modifier}+النقر منطقة أو يزيلها. يتبع {shift} إعدادات التحديد."

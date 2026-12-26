@@ -3,6 +3,10 @@
     "config.not_rebuilt": "Not rebuilt since the last change",
     "config.rows_not_rebuilt": "Rows not rebuilt since the last change"
   },
+  "af": {
+    "config.not_rebuilt": "Nie herbou sedert die laaste verandering nie",
+    "config.rows_not_rebuilt": "Rye nie herbou sedert die laaste verandering nie"
+  },
   "ar": {
     "config.not_rebuilt": "لم يُعَد البناء منذ آخر تغيير",
     "config.rows_not_rebuilt": "صفوف لم يُعَد بناؤها منذ آخر تغيير"

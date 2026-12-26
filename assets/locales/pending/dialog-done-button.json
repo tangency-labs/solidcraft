@@ -1,4 +1,5 @@
 {
+  "af": { "ui.dialog_done": "Klaar" },
   "ar": { "ui.dialog_done": "تم" },
   "de": { "ui.dialog_done": "Fertig" },
   "en": { "ui.dialog_done": "Done" },

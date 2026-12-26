@@ -8,6 +8,15 @@
     "prefs.grid_unit_hint": "Spacing at grid level 0 in this unit (one unit per minor line at level 0). Zooming in subdivides by the grid step; zooming out multiplies.",
     "prefs.grid_subdivisions_hint": "Uniform factor between grid levels in both directions (10 gives 1 mm minor lines and 10 mm majors at level 0 when the unit is mm)."
   },
+  "af": {
+    "prefs.grid": "Rooster",
+    "prefs.grid_match_design_unit": "Pas ontwerpeenheid",
+    "prefs.grid_match_design_unit_hint": "Vlak 0 is een eenheid van die oop ontwerp se lengtemaat; skakel af om 'n eenheid onafhanklik te kies.",
+    "prefs.grid_step": "Roosterstap",
+    "prefs.grid_subdivisions_hint": "Eenvormige faktor tussen roostervlakke in albei rigtings (10 gee 1 mm-kleinlyne en 10 mm-hooflyne by vlak 0 wanneer die eenheid mm is).",
+    "prefs.grid_unit": "Roosterbasiseenheid",
+    "prefs.grid_unit_hint": "Spasiëring by roostervlak 0 in hierdie eenheid (een eenheid per kleinlyn by vlak 0). Inzoem onderverdeel volgens die roosterstap; uitzoem vermenigvuldig."
+  },
   "de": {
     "prefs.grid": "Raster",
     "prefs.grid_match_design_unit": "Entwurfseinheit übernehmen",

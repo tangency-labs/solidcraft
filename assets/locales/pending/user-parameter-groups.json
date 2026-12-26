@@ -1,4 +1,12 @@
 {
+  "af": {
+    "cmd.parameters.group.assign": "Ken Parameter aan Groep toe",
+    "cmd.parameters.group.create": "Nuwe Parametergroep",
+    "cmd.parameters.group.delete": "Vee Parametergroep uit",
+    "cmd.parameters.group.rename": "Hernoem Parametergroep",
+    "parameters.groups.name": "Groepnaam",
+    "parameters.groups.unassign": "Verwyder uit groep"
+  },
   "ar": {
     "cmd.parameters.group.assign": "إسناد معامل إلى مجموعة",
     "cmd.parameters.group.create": "مجموعة معاملات جديدة",

@@ -1,4 +1,20 @@
 {
+  "af": {
+    "cmd.file.save_all": "Stoor Alles",
+    "ui.save_all_failed": "Stoor Alles: {failed} het misluk ({error})",
+    "ui.save_all_none_saved": "Geen ontwerpe gestoor nie; {skipped} oorgeslaan ({reasons})",
+    "ui.save_all_nothing": "Alle oop ontwerpe is reeds gestoor",
+    "ui.save_all_reason_active_form": "aktiewe vorm",
+    "ui.save_all_reason_busy": "stoor aan die gang",
+    "ui.save_all_reason_changed_on_disk": "verander op skyf",
+    "ui.save_all_reason_outside_scope": "buite toegelate gidse",
+    "ui.save_all_reason_read_only": "leesalleen",
+    "ui.save_all_reason_refreshing": "verfris tans skakels",
+    "ui.save_all_reason_uncaptured": "ongevangde posisie",
+    "ui.save_all_reason_untitled": "sonder titel",
+    "ui.save_all_saved": "{count} ontwerpe gestoor",
+    "ui.save_all_saved_skipped": "{saved} gestoor, {skipped} oorgeslaan ({reasons})"
+  },
   "ar": {
     "cmd.file.save_all": "حفظ الكل",
     "ui.save_all_failed": "حفظ الكل: فشل {failed} ({error})",

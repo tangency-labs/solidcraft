@@ -14,6 +14,21 @@
     "help.connect_state_custom": "Own entry, left as is",
     "help.connect_state_unreadable": "Settings file cannot be read"
   },
+  "af": {
+    "help.connect_action": "Koppel",
+    "help.connect_assistant": "Assistent",
+    "help.connect_done": "{name} is gekoppel. Herbegin dit om die SolidCraft-bediener te laai.",
+    "help.connect_found_note": "Die KI-assistente wat op hierdie rekenaar gevind is. Koppel voeg die SolidCraft-bediener by 'n assistent se instellinge en hou die ou lêer as .bak. Herbegin die assistent daarna om dit te laai.",
+    "help.connect_none": "Geen ondersteunde assistent is op hierdie rekenaar gevind nie.",
+    "help.connect_other": "Ander assistente",
+    "help.connect_other_note": "Vir 'n assistent wat nie gelys is nie, voeg hierdie bediener by sy MCP-instellinge. Die meeste assistente lees hierdie mcpServers-vorm; kyk in die assistent se dokumentasie waar sy instellingelêer is.",
+    "help.connect_state": "Toestand",
+    "help.connect_state_connected": "Gekoppel",
+    "help.connect_state_custom": "Eie inskrywing, so gelaat",
+    "help.connect_state_not_connected": "Nie gekoppel nie",
+    "help.connect_state_outdated": "Ou pad na SolidCraft",
+    "help.connect_state_unreadable": "Instellingelêer kan nie gelees word nie"
+  },
   "de": {
     "help.connect_found_note": "Die auf diesem Computer gefundenen KI-Assistenten. Verbinden fügt den SolidCraft-Server zu den Einstellungen eines Assistenten hinzu und behält die alte Datei als .bak. Starten Sie den Assistenten danach neu, damit er ihn lädt.",
     "help.connect_assistant": "Assistent",

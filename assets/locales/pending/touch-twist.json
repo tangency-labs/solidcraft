@@ -9,6 +9,16 @@
     "prefs.touch_twist_turns": "Two-finger twist turns the view",
     "prefs.touch_twist_turns_tip": "Turn with two fingers while touchscreen navigation or Pencil mode is on. Twist snap sets the step in flat views."
   },
+  "af": {
+    "prefs.touch_twist_snap": "Draaiknipvas",
+    "prefs.touch_twist_snap_15": "15°",
+    "prefs.touch_twist_snap_45": "45°",
+    "prefs.touch_twist_snap_90": "90°",
+    "prefs.touch_twist_snap_off": "Af",
+    "prefs.touch_twist_snap_tip": "Die aansig volg jou vingers, en knip dan vas na die naaste stap wanneer jy oplig. Af en 3D-aansigte bly vry.",
+    "prefs.touch_twist_turns": "Twee-vinger-draai draai die aansig",
+    "prefs.touch_twist_turns_tip": "Draai met twee vingers terwyl raakskermnavigasie of Potloodmodus aan is. Draaiknipvas stel die stap in plat aansigte."
+  },
   "ar": {
     "prefs.touch_twist_snap": "محاذاة الالتواء",
     "prefs.touch_twist_snap_15": "15°",

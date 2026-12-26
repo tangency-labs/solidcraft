@@ -5,6 +5,12 @@
     "ui.cell_grid.irregularity": "Irregularity",
     "ui.cell_grid.corner_radius": "Corner radius"
   },
+  "af": {
+    "ui.cell_grid.corner_radius": "Hoekradius",
+    "ui.cell_grid.irregularity": "Onreëlmatigheid",
+    "ui.cell_grid.seed": "Saad",
+    "ui.cell_grid.voronoi": "Voronoi"
+  },
   "ar": {
     "ui.cell_grid.voronoi": "فورونوي",
     "ui.cell_grid.seed": "البذرة",

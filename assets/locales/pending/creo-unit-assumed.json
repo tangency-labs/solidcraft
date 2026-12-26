@@ -4,6 +4,11 @@
     "import_report.unit_assumed_parts": "Length unit not recognized in {files}: its sizes were taken as millimeters. If a part was drawn in inches, scale only that part by 25.4.",
     "import_report.unit_assumed_positions": "Length unit not recognized in {files}: the positions of the parts it places were taken as millimeters."
   },
+  "af": {
+    "import_report.unit_assumed": "Die lêer se lengte-eenheid is nie herken nie, so sy groottes is as millimeter geneem. As dit in duim geteken is, skaal dit met 25.4.",
+    "import_report.unit_assumed_parts": "Lengte-eenheid nie herken in {files} nie: sy groottes is as millimeter geneem. As 'n onderdeel in duim geteken is, skaal slegs daardie onderdeel met 25.4.",
+    "import_report.unit_assumed_positions": "Lengte-eenheid nie herken in {files} nie: die posisies van die onderdele wat dit plaas, is as millimeter geneem."
+  },
   "en-GB": {
     "import_report.unit_assumed": "The file's length unit wasn't recognised, so its sizes were taken as millimetres. If it was drawn in inches, scale it by 25.4.",
     "import_report.unit_assumed_parts": "Length unit not recognised in {files}: its sizes were taken as millimetres. If a part was drawn in inches, scale only that part by 25.4.",

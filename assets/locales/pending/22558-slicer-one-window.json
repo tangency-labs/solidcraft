@@ -2,6 +2,9 @@
   "en": {
     "ui.slicer_one_window_off": "{slicer}'s own setting “{setting}” is off, so each send opens a new {slicer} window. Turn it on in {slicer}'s Preferences to add parts to the window that is open"
   },
+  "af": {
+    "ui.slicer_one_window_off": "{slicer} se eie instelling “{setting}” is af, so elke stuur maak 'n nuwe {slicer}-venster oop. Skakel dit aan in {slicer} se Voorkeure om onderdele by die venster te voeg wat oop is"
+  },
   "pl": {
     "ui.slicer_one_window_off": "Ustawienie „{setting}” programu {slicer} jest wyłączone, więc każde wysłanie otwiera nowe okno {slicer}. Włącz je w Preferencjach programu {slicer}, aby dodawać części do otwartego okna"
   },

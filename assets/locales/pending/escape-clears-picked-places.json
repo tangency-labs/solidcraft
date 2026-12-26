@@ -2,6 +2,9 @@
   "en": {
     "dialog.places_cleared": "Escape emptied what you had picked. Press Escape again to close this."
   },
+  "af": {
+    "dialog.places_cleared": "Escape het leeggemaak wat jy gekies het. Druk weer Escape om dit toe te maak."
+  },
   "ar": {
     "dialog.places_cleared": "أفرغ مفتاح الهروب ما كنت قد اخترته. اضغط مفتاح الهروب مرة أخرى للإغلاق."
   },

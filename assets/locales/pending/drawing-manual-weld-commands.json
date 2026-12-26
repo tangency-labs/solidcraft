@@ -5,6 +5,12 @@
     "cmd.drawing.manual_weld.inspect": "Inspect Manual Weld Symbol",
     "cmd.drawing.manual_weld.remove": "Remove Manual Weld Symbol"
   },
+  "af": {
+    "cmd.drawing.manual_weld.add": "Voeg Handmatige Sweislassimbool by",
+    "cmd.drawing.manual_weld.edit": "Wysig Handmatige Sweislassimbool",
+    "cmd.drawing.manual_weld.inspect": "Inspekteer Handmatige Sweislassimbool",
+    "cmd.drawing.manual_weld.remove": "Verwyder Handmatige Sweislassimbool"
+  },
   "ar": {
     "cmd.drawing.manual_weld.add": "إضافة رمز اللحام اليدوي",
     "cmd.drawing.manual_weld.edit": "تحرير رمز اللحام اليدوي",

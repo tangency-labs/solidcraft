@@ -2,6 +2,9 @@
   "en": {
     "plugin_install.file_only": "Install plugins from a file in this version."
   },
+  "af": {
+    "plugin_install.file_only": "Installeer inproppe uit 'n lêer in hierdie weergawe."
+  },
   "ar": {
     "plugin_install.file_only": "ثبّت المكونات الإضافية من ملف في هذا الإصدار."
   },

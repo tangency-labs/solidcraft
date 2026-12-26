@@ -3,6 +3,10 @@
     "cmd.sketch_snap_next": "Next Snap",
     "cmd.sketch_snap_previous": "Previous Snap"
   },
+  "af": {
+    "cmd.sketch_snap_next": "Volgende Vasvang",
+    "cmd.sketch_snap_previous": "Vorige Vasvang"
+  },
   "ar": {
     "cmd.sketch_snap_next": "الالتقاط التالي",
     "cmd.sketch_snap_previous": "الالتقاط السابق"

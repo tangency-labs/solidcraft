@@ -5,6 +5,12 @@
     "ui.drawing_hole_pick.shaded": "This view is shaded with no edges, so it has no hole edges to pick. Give it a style that shows its edges.",
     "ui.drawing_tool_card.covers_sheet": "That click was on the tool's card. Drag the card by its title to reach the sheet under it."
   },
+  "af": {
+    "ui.drawing_hole_pick.no_hole": "Geen gatrand hier nie. Klik op die rand van 'n gat in 'n tekeningaansig.",
+    "ui.drawing_hole_pick.no_lines": "Hierdie aansig het nog geen lyne om te kies nie. Wag totdat dit geteken is, of kies in 'n ander aansig.",
+    "ui.drawing_hole_pick.shaded": "Hierdie aansig is geskakeer sonder rande, so dit het geen gatrande om te kies nie. Gee dit 'n styl wat sy rande wys.",
+    "ui.drawing_tool_card.covers_sheet": "Daardie klik was op die gereedskap se kaart. Sleep die kaart aan sy titel om die vel daaronder te bereik."
+  },
   "ar": {
     "ui.drawing_hole_pick.no_hole": "لا توجد حافة ثقب هنا. انقر على حافة ثقب في عرض رسم.",
     "ui.drawing_hole_pick.no_lines": "لا توجد في هذا العرض خطوط للاختيار بعد. انتظر حتى يُرسم، أو اختر في عرض آخر.",

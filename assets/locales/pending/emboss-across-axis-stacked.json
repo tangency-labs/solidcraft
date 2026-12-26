@@ -2,6 +2,9 @@
   "en": {
     "diagnostic.emboss_across_axis": "this sketch plane is square to the cylinder's axis, so the profiles would all land at one height; draw them on a plane along the axis"
   },
+  "af": {
+    "diagnostic.emboss_across_axis": "hierdie sketswerkvlak is vierkantig op die silinder se as, so die profiele sou almal op een hoogte land; teken hulle op 'n werkvlak langs die as"
+  },
   "ar": {
     "diagnostic.emboss_across_axis": "مستوى المخطط هذا متعامد مع محور الأسطوانة، لذا ستقع كل المقاطع على ارتفاع واحد؛ ارسمها على مستوى موازٍ للمحور"
   },

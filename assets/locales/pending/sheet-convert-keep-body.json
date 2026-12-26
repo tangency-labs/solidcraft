@@ -1,4 +1,8 @@
 {
+  "af": {
+    "sheet.convert.keep_body": "Hou Oorspronklike Liggaam",
+    "sheet.convert.keep_body_hint": "Die liggaam bly soos dit is en die plaatmetaal is 'n nuwe liggaam. Gebruik een liggaam as die sjabloon vir verskeie plaatmetaalonderdele."
+  },
   "ar": {
     "sheet.convert.keep_body": "الإبقاء على الجسم الأصلي",
     "sheet.convert.keep_body_hint": "يبقى الجسم كما هو، وتصبح الصفائح المعدنية جسمًا جديدًا. استخدم جسمًا واحدًا قالبًا لعدة أجزاء من الصفائح المعدنية."

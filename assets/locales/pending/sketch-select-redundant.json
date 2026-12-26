@@ -1,4 +1,8 @@
 {
+  "af": {
+    "sketch.select_redundant": "Kies oorbodige beperkings ({count})",
+    "sketch.select_redundant_tip": "Kies beperkings wat reeds deur ander geïmpliseer word. Hersien die seleksie, gebruik dan Vee uit om dit te verwyder."
+  },
   "ar": {
     "sketch.select_redundant": "تحديد القيود الزائدة ({count})",
     "sketch.select_redundant_tip": "حدّد القيود التي تفرضها قيود أخرى. راجع التحديد ثم استخدم الحذف لإزالتها."

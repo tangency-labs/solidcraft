@@ -4,6 +4,11 @@
     "ui.extend_perpendicular": "Perpendicular",
     "ui.extend_type_tip": "Continue: the surface goes on past the edges as the Continuity row sets it (Natural: the surface itself; Tangent (G1): flat, straight along the surface's tangent at the edges; Curvature (G2): bending on as the surface bends). Perpendicular: a strip from the picked edges (trimmed edges too) standing square to the surface, on the side the face's normal points to (Flip: the other side). Angle: a strip from the picked edges that leaves them at the Angle you set: 0° is tangent to the surface, a positive angle turns toward the side the face's normal points to, and the angle stays between −90° and 90°."
   },
+  "af": {
+    "ui.extend_continue": "Gaan voort",
+    "ui.extend_perpendicular": "Loodreg",
+    "ui.extend_type_tip": "Gaan voort: die oppervlak gaan verby die rande soos die Kontinuïteit-ry dit stel (Natuurlik: die oppervlak self; Raak (G1): plat, reguit langs die oppervlak se raaklyn by die rande; Kromming (G2): buig voort soos die oppervlak buig). Loodreg: 'n strook vanaf die gekose rande (ook gesnyde rande) wat haaks op die oppervlak staan, aan die kant waarheen die vlak se normaal wys (Keer om: die ander kant). Hoek: 'n strook vanaf die gekose rande wat hulle teen die Hoek wat jy stel verlaat: 0° is raak aan die oppervlak, 'n positiewe hoek draai na die kant waarheen die vlak se normaal wys, en die hoek bly tussen −90° en 90°."
+  },
   "ar": {
     "ui.extend_continue": "استمرار",
     "ui.extend_perpendicular": "عمودي",

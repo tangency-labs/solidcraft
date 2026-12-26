@@ -5,6 +5,12 @@
     "ui.parting_draft.other_side_tip": "The first angle applies on the side the plane normal points to. Enter an angle greater than 0° and less than 45° for the opposite side. Leave blank to use the first angle on both sides.",
     "ui.parting_draft.same_angle": "Same angle"
   },
+  "af": {
+    "ui.parting_draft.enlarge_angles_tip": "Voeg materiaal by. Vermenigvuldig vir elke kant sy hoogte met die tangens van sy hoek. Albei kante groei met die groter bedrag by die skeidingslyn.",
+    "ui.parting_draft.other_side": "Ander kant",
+    "ui.parting_draft.other_side_tip": "Die eerste hoek geld aan die kant waarheen die werkvlaknormaal wys. Voer 'n hoek groter as 0° en kleiner as 45° in vir die teenoorgestelde kant. Laat leeg om die eerste hoek aan albei kante te gebruik.",
+    "ui.parting_draft.same_angle": "Selfde hoek"
+  },
   "ar": {
     "ui.parting_draft.enlarge_angles_tip": "يضيف مادة. اضرب ارتفاع كل جانب في ظل زاويته. يزداد حجم الجانبين بالمقدار الأكبر عند خط الفصل.",
     "ui.parting_draft.other_side": "الجانب الآخر",

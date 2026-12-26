@@ -2,6 +2,9 @@
   "en": {
     "ui.sketch_dimension_parameter_tip": "Parameter {name} = {expr}"
   },
+  "af": {
+    "ui.sketch_dimension_parameter_tip": "Parameter {name} = {expr}"
+  },
   "de": {
     "ui.sketch_dimension_parameter_tip": "Parameter {name} = {expr}"
   },

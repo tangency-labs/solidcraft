@@ -6,6 +6,13 @@
     "ui.model_gdt.pick_dimension": "Pick one or two edges or vertices to measure.",
     "ui.model_gdt.place_dimension": "Click in the view to place the text on its plane, or pick a second edge or vertex."
   },
+  "af": {
+    "ui.model_gdt.dimension_title": "Afmeting",
+    "ui.model_gdt.measure": "Meet",
+    "ui.model_gdt.measure_tip": "Een of twee rande of hoekpunte wat die afmeting meet.",
+    "ui.model_gdt.pick_dimension": "Kies een of twee rande of hoekpunte om te meet.",
+    "ui.model_gdt.place_dimension": "Klik in die aansig om die teks op sy werkvlak te plaas, of kies 'n tweede rand of hoekpunt."
+  },
   "ar": {
     "ui.model_gdt.dimension_title": "بُعد",
     "ui.model_gdt.measure": "القياس",

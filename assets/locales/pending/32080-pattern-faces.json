@@ -2,6 +2,9 @@
   "en": {
     "ui.pattern_faces_tip": "Pick the faces of a pocket, hole or boss: each copy is cut from or joined to their body."
   },
+  "af": {
+    "ui.pattern_faces_tip": "Kies die vlakke van 'n sak, gat of uitsteeksel: elke kopie word uit hul liggaam gesny of daaraan gevoeg."
+  },
   "ar": {
     "ui.pattern_faces_tip": "اختر أوجه جيب أو ثقب أو نتوء: تُقطَع كل نسخة من جسمها أو تُضَم إليه."
   },

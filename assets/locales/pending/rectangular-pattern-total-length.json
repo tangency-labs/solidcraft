@@ -3,6 +3,10 @@
     "ui.pattern_count_total": "Quantity and Total Length",
     "ui.pattern_total_length": "Total Length"
   },
+  "af": {
+    "ui.pattern_count_total": "Aantal en Totale Lengte",
+    "ui.pattern_total_length": "Totale Lengte"
+  },
   "de": {
     "ui.pattern_count_total": "Anzahl und belegte Länge",
     "ui.pattern_total_length": "Belegte Länge"

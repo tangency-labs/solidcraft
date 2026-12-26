@@ -3,6 +3,10 @@
     "diagnostic.sheet_recognize_saved_face": "Material is missing from the recognised sheet at face `{face}` at {point}. The face is not accounted for by a panel, bend, roll or sheet edge. This saved recognition keeps its previous result.",
     "diagnostic.sheet_recognize_saved_fold": "Material is missing from the recognised sheet at face `{face}` at {point}. This torus face curves in two directions and cannot be unfolded. This saved recognition keeps its previous result."
   },
+  "af": {
+    "diagnostic.sheet_recognize_saved_face": "Materiaal ontbreek by die herkende plaat by vlak `{face}` by {point}. Die vlak word nie deur 'n paneel, buiging, rol of plaatrand verantwoord nie. Hierdie gestoorde herkenning hou sy vorige resultaat.",
+    "diagnostic.sheet_recognize_saved_fold": "Materiaal ontbreek by die herkende plaat by vlak `{face}` by {point}. Hierdie torusvlak krom in twee rigtings en kan nie ontvou word nie. Hierdie gestoorde herkenning hou sy vorige resultaat."
+  },
   "ar": {
     "diagnostic.sheet_recognize_saved_face": "توجد مادة ناقصة في الصفيحة المتعرَّف عليها عند الوجه `{face}` في {point}. لا ينتمي الوجه إلى لوح أو ثنية أو لفّة أو حافة صفيحة. يحتفظ هذا التعرّف المحفوظ بنتيجته السابقة.",
     "diagnostic.sheet_recognize_saved_fold": "توجد مادة ناقصة في الصفيحة المتعرَّف عليها عند الوجه `{face}` في {point}. هذا الوجه الحلقي منحنٍ في اتجاهين ولا يمكن فرده. يحتفظ هذا التعرّف المحفوظ بنتيجته السابقة."

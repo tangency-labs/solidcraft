@@ -1,4 +1,5 @@
 {
+  "af": { "cmd.assembly_stability": "Stabiliteit" },
   "ar": { "cmd.assembly_stability": "الثبات" },
   "de": { "cmd.assembly_stability": "Standsicherheit" },
   "en": { "cmd.assembly_stability": "Stability" },

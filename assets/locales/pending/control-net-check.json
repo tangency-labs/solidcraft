@@ -2,6 +2,9 @@
   "en": {
     "cmd.inspect_control_net_check": "Check Control Net"
   },
+  "af": {
+    "cmd.inspect_control_net_check": "Kontroleer Beheernet"
+  },
   "ar": {
     "cmd.inspect_control_net_check": "فحص شبكة التحكم"
   },

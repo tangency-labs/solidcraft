@@ -14,6 +14,21 @@
     "dialog.intended_unmark": "Unmark",
     "dialog.intended_unmark_scope": "Unmark removes the saved contact {contact}, with every pair of bodies under its occurrence"
   },
+  "af": {
+    "cmd.assembly_intended_contact_add": "Merk Kontak as Bedoeld",
+    "cmd.assembly_intended_contact_list": "Lys Bedoelde Kontakte",
+    "cmd.assembly_intended_contact_remove": "Verwyder Bedoelde Kontak",
+    "dialog.intended_heading": "Bedoeld",
+    "dialog.intended_mark": "Merk as bedoeld",
+    "dialog.intended_marked": "Gestoor as bedoeld: {pair}",
+    "dialog.intended_pair": "Paar",
+    "dialog.intended_reason": "Waarom dit bedoel is",
+    "dialog.intended_reason_hint": "gesoldeer aan sy soldeerpunt",
+    "dialog.intended_session": "Slegs vir hierdie sessie as bedoeld verklaar (inspect.interference exclude_pairs); nie in die ontwerp gestoor nie",
+    "dialog.intended_session_too": "Ook vir hierdie sessie as bedoeld verklaar (inspect.interference exclude_pairs): ná Ontmerk bly dit bedoeld tot die sessie eindig",
+    "dialog.intended_unmark": "Ontmerk",
+    "dialog.intended_unmark_scope": "Ontmerk verwyder die gestoorde kontak {contact}, met elke paar liggame onder sy voorkoms"
+  },
   "ar": {
     "cmd.assembly_intended_contact_add": "تحديد التلامس كمقصود",
     "cmd.assembly_intended_contact_list": "سرد التلامسات المقصودة",

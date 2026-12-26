@@ -1,4 +1,15 @@
 {
+  "af": {
+    "ui.edit_offset_curve": "Wysig Offset-kromme",
+    "ui.offset_curve_done": "Offset-kromme: grootste afwyking van die ware Offset {deviation} mm",
+    "ui.offset_curve_done_clipped": "Offset-kromme: grootste afwyking van die ware Offset {deviation} mm; kortgeknip by die vlak se rand waar dit die vlak sou verlaat",
+    "ui.offset_curve_from": "Rand of kromme",
+    "ui.offset_curve_from_tip": "Die rand van die vlak, of 'n kromme van 'n ander skets wat op die vlak lê, waarvan die kromme sy afstand hou",
+    "ui.offset_curve_other_sketch": "Kies 'n kromme van 'n ander skets: 'n kromme van die skets wat geredigeer word, kan nie daarin ge-Offset word nie",
+    "ui.offset_curve_pick_face": "Kies die vlak waarop die kromme lê",
+    "ui.offset_curve_pick_from": "Kies 'n rand van die vlak, of 'n kromme van 'n ander skets wat daarop lê",
+    "ui.offset_curve_tolerance_hint": "0.01 mm (verstek)"
+  },
   "ar": {
     "ui.edit_offset_curve": "تعديل منحنى الإزاحة",
     "ui.offset_curve_done": "منحنى الإزاحة: أكبر انحراف عن الإزاحة الحقيقية {deviation} مم",

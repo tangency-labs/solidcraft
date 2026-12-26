@@ -1,4 +1,10 @@
 {
+  "af": {
+    "insert_design.flexible": "Buigsaam",
+    "insert_design.flexible_help": "Benodig Hou sy komponente: een komponent bring geen lasse nie.",
+    "ui.link_make_flexible": "Maak Buigsaam",
+    "ui.link_make_rigid": "Maak Styf"
+  },
   "ar": {
     "insert_design.flexible": "مرن",
     "insert_design.flexible_help": "يتطلب «الإبقاء على مكوّناته»: المكوّن الواحد لا يجلب مفاصل.",

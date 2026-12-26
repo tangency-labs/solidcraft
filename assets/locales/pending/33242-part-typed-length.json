@@ -4,6 +4,11 @@
     "parts.length_typed": "Custom length",
     "parts.length_unread": "Type a length from 0 to 2000 mm, for example 150 mm or 6 in."
   },
+  "af": {
+    "parts.length_other": "Ander…",
+    "parts.length_typed": "Pasgemaakte lengte",
+    "parts.length_unread": "Tik 'n lengte van 0 tot 2000 mm, byvoorbeeld 150 mm of 6 in."
+  },
   "ar": {
     "parts.length_other": "أخرى…",
     "parts.length_typed": "طول مخصص",

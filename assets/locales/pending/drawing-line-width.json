@@ -1,4 +1,14 @@
 {
+  "af": {
+    "navbar.description.line_width": "Wissel tekeninglyne tussen papierbreedte en 'n breedte wat by ware grootte bly terwyl jy zoem.",
+    "navbar.line_width": "Lynbreedte",
+    "navbar.line_width.ideal": "Ideale breedte",
+    "navbar.line_width.paper": "Werklike breedte",
+    "navbar.line_width.scale": "Breedte teenoor papier",
+    "navbar.line_width.scale_help": "Ideale breedte is hierdie aandeel van elke lyn se papierbreedte by 100%. Zoem verander dit nie.",
+    "navbar.line_width.to_ideal": "Gebruik ideale breedte, gehou by ware grootte terwyl jy zoem.",
+    "navbar.line_width.to_paper": "Gebruik werklike breedte, die papierbreedte by hierdie zoem."
+  },
   "ar": {
     "navbar.description.line_width": "يبدّل خطوط الرسم بين عرض الورق وعرض يبقى بالحجم الحقيقي عند التكبير.",
     "navbar.line_width": "عرض الخط",

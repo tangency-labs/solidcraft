@@ -4,6 +4,11 @@
     "ui.project_surface_past_edge_tip": "A curve that runs past the face's edge goes on along the face's surface continued (the cylinder, cone, sphere, plane or spline surface it lies on) until the curve ends, instead of stopping at the edge.",
     "ui.project_surface_cut_at_edge": "Some curves stop short of their end: the face's surface can't be continued that far."
   },
+  "af": {
+    "ui.project_surface_cut_at_edge": "Sommige krommes stop voor hul ent: die vlak se oppervlak kan nie so ver voortgesit word nie.",
+    "ui.project_surface_past_edge": "Gaan voort verby die vlak se rand",
+    "ui.project_surface_past_edge_tip": "'n Kromme wat verby die vlak se rand loop, gaan voort langs die vlak se oppervlak wat voortgesit is (die silinder-, keël-, sfeer-, platvlak- of Spline-oppervlak waarop dit lê) tot die kromme eindig, in plaas daarvan om by die rand te stop."
+  },
   "ar": {
     "ui.project_surface_past_edge": "المتابعة بعد حافة الوجه",
     "ui.project_surface_past_edge_tip": "المنحنى الذي يتجاوز حافة الوجه يستمر على سطح الوجه الممتد (الأسطوانة أو المخروط أو الكرة أو المستوى أو سطح الشريحة الذي يقع عليه) حتى نهاية المنحنى، بدلًا من التوقف عند الحافة.",

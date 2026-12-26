@@ -1,5 +1,6 @@
 {
   "en": { "cmd.weld.standard": "Weld Standard" },
+  "af": { "cmd.weld.standard": "Sweisstandaard" },
   "ar": { "cmd.weld.standard": "معيار اللحام" },
   "de": { "cmd.weld.standard": "Schweißnorm" },
   "he": { "cmd.weld.standard": "תקן ריתוך" },

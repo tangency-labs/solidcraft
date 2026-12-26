@@ -6,6 +6,13 @@
     "prefs.legacy_max_file_size_step": "Largest file to open: STEP and import",
     "prefs.open_import_settings": "Open import settings"
   },
+  "af": {
+    "prefs.import_memory_limit": "SolidCraft het die invoergeheuelimiet bereik. Om die STEP- en invoerlimiet te verhoog, kan help.",
+    "prefs.legacy_max_file_size": "Grootste lêer om oop te maak",
+    "prefs.legacy_max_file_size_design": "Grootste lêer om oop te maak: Ontwerp",
+    "prefs.legacy_max_file_size_step": "Grootste lêer om oop te maak: STEP en invoer",
+    "prefs.open_import_settings": "Open invoerinstellinge"
+  },
   "de": {
     "prefs.import_memory_limit": "Das Speicherlimit für den Import ist erreicht. Ein höherer Wert für „STEP und Import“ kann helfen.",
     "prefs.legacy_max_file_size": "Maximale Dateigröße zum Öffnen",

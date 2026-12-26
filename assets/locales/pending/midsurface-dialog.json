@@ -1,4 +1,28 @@
 {
+  "af": {
+    "ui.midsurface.build": "Bou hierdie paar",
+    "ui.midsurface.carry_holes": "Hou gate",
+    "ui.midsurface.find_pairs": "Vind Pare",
+    "ui.midsurface.find_pairs_again": "Maksimum dikte het verander: druk weer Vind Pare",
+    "ui.midsurface.found_up_to": "Pare gevind tot",
+    "ui.midsurface.keep_original": "Hou die vastestof",
+    "ui.midsurface.max_thickness": "Maksimum dikte",
+    "ui.midsurface.no_pairs": "Geen pare vlakke binne hierdie dikte gevind nie.",
+    "ui.midsurface.pair": "Vlakke {a}, {b}: {thickness}",
+    "ui.midsurface.pairs": "Muurpare",
+    "ui.midsurface.pairs_hint": "Een kaart per paar vlakke oor 'n muur. 'n Paar word gebou wanneer sy blokkie gemerk is. Pare wat 'n besluit nodig het, begin ongemerk: lees hul notas.",
+    "ui.midsurface.pick_solid": "Kies eers 'n vastestof",
+    "ui.midsurface.stitch": "Naai die velle aanmekaar",
+    "ui.midsurface.stored_pair": "Gestoorde paar {number}",
+    "ui.midsurface.suggested": "Voorgestel",
+    "ui.midsurface.suppress_holes_below": "Vul gate tot",
+    "ui.midsurface.tick_a_pair": "Merk minstens een paar om te bou",
+    "ui.midsurface.uncovered": "As die pare waarvan ons seker is gebou word, bly {uncovered} van {faces} vlakke onbedek:",
+    "ui.midsurface.uncovered_faces": "Onbedekte vlakke",
+    "ui.midsurface.wall": "Muur",
+    "ui.midsurface.wall_flat": "Plat",
+    "ui.midsurface.wall_round": "Rond"
+  },
   "ar": {
     "ui.midsurface.build": "بناء هذا الزوج",
     "ui.midsurface.carry_holes": "الإبقاء على الثقوب",

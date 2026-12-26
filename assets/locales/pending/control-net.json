@@ -6,6 +6,13 @@
     "inspect.hint.control_net": "Control net: click faces",
     "ui.viewport_status_faces": "{count} faces"
   },
+  "af": {
+    "cmd.inspect_control_net": "Beheernet-Analise",
+    "cmd.model_control_net": "Lees Beheernet",
+    "help.inspect.control_net": "Teken die beheernet van B-Spline-vlakke: die beheerpunte wat die oppervlak vorm en die lyne wat hulle verbind. Gebruik dit om te sien hoe 'n oppervlak gebou is en waar sy beheerpunte saambondel.",
+    "inspect.hint.control_net": "Beheernet: klik vlakke",
+    "ui.viewport_status_faces": "{count} vlakke"
+  },
   "ar": {
     "cmd.inspect_control_net": "تحليل شبكة التحكم",
     "cmd.model_control_net": "قراءة شبكة التحكم",

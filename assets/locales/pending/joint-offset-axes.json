@@ -2,6 +2,9 @@
   "en": {
     "ui.joint_offset_axes_hint": "X and Y: where Component 1's origin sits from Component 2's, along world X and Y laid onto the joint's plane, with world Z instead of the axis the plane faces (the arrows show them). Z: along the joint's axis."
   },
+  "af": {
+    "ui.joint_offset_axes_hint": "X en Y: waar Komponent 1 se oorsprong sit vanaf Komponent 2 s'n, langs wêreld-X en -Y op die las se werkvlak gelê, met wêreld-Z in plaas van die as waarheen die werkvlak wys (die pyle wys hulle). Z: langs die las se as."
+  },
   "de": {
     "ui.joint_offset_axes_hint": "X und Y: wo der Ursprung von Komponente 1 vom Ursprung von Komponente 2 aus liegt, entlang Welt-X und -Y in der Ebene des Gelenks, mit Welt-Z anstelle der Achse, in die die Ebene zeigt (die Pfeile zeigen sie). Z: entlang der Gelenkachse."
   },

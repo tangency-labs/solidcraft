@@ -2,6 +2,9 @@
   "en": {
     "dialog.dimension_name_driven_value": "`{value}` is a value, not a name. A driven dimension only measures. To give it a value, first use {command} in its right-click menu."
   },
+  "af": {
+    "dialog.dimension_name_driven_value": "`{value}` is 'n waarde, nie 'n naam nie. 'n Gedrewe afmeting meet slegs. Om dit 'n waarde te gee, gebruik eers {command} in sy regs-klik-kieslys."
+  },
   "ar": {
     "dialog.dimension_name_driven_value": "`{value}` قيمة وليست اسمًا. البُعد المُشتق يقيس فقط. لإعطائه قيمة، استخدم أولًا «{command}» من قائمة النقر بالزر الأيمن الخاصة به."
   },

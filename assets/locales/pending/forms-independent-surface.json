@@ -1,4 +1,11 @@
 {
+  "af": {
+    "cmd.form.prototype.detach_surface": "Maak Onafhanklike Vorm",
+    "cmd.form.prototype.isolate": "Wys Slegs Hierdie Vorm",
+    "forms.prototype.detach_surface": "Maak onafhanklike vorm",
+    "forms.prototype.detach_surface_help": "Gebruik hierdie rooster vir onderverdeling- en topologiegereedskap. Die rand kan skuif en die vorm mag verander. Die bronvastestof bly heel.",
+    "forms.prototype.isolate": "Wys slegs hierdie vorm"
+  },
   "ar": {
     "cmd.form.prototype.detach_surface": "إنشاء شكل مستقل",
     "cmd.form.prototype.isolate": "إظهار هذا الشكل فقط",

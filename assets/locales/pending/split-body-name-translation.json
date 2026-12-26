@@ -2,6 +2,9 @@
   "en": {
     "browser.split_piece": "{name} ({number})"
   },
+  "af": {
+    "browser.split_piece": "{name} ({number})"
+  },
   "ar": {
     "browser.split_piece": "{name} ({number})"
   },

@@ -6,6 +6,13 @@
     "ui.material_review.compressive_yield_strength": "Compressive yield strength",
     "ui.material_review.shear_modulus": "Shear modulus"
   },
+  "af": {
+    "ui.material_review.bearing_ultimate_strength": "Uiterste draagsterkte",
+    "ui.material_review.bearing_yield_strength": "Swigdraagsterkte",
+    "ui.material_review.compression_modulus": "Drukmodulus",
+    "ui.material_review.compressive_yield_strength": "Drukswigsterkte",
+    "ui.material_review.shear_modulus": "Skuifmodulus"
+  },
   "ar": {
     "ui.material_review.bearing_ultimate_strength": "مقاومة الارتكاز القصوى",
     "ui.material_review.bearing_yield_strength": "مقاومة الخضوع في الارتكاز",

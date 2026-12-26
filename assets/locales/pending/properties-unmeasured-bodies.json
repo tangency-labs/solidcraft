@@ -3,6 +3,10 @@
     "ui.properties.inertia_omitted": "Bodies whose mesh does not close: {bodies}",
     "ui.properties.unmeasured": "Left out of the totals, could not be measured: {bodies}"
   },
+  "af": {
+    "ui.properties.inertia_omitted": "Liggame waarvan die maas nie toemaak nie: {bodies}",
+    "ui.properties.unmeasured": "Uit die totale gelaat, kon nie gemeet word nie: {bodies}"
+  },
   "ar": {
     "ui.properties.inertia_omitted": "أجسام شبكتها غير مغلقة: {bodies}",
     "ui.properties.unmeasured": "مستبعدة من المجاميع، تعذّر قياسها: {bodies}"

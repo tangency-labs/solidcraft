@@ -8,6 +8,15 @@
     "ui.pen_discovery_hint": "Buttons appear when the pen reports them, including while hovering. Browsers cannot list unpressed buttons through pointer events. Some eraser buttons report only while touching.",
     "ui.pen_proximity": "Proximity reporting"
   },
+  "af": {
+    "ui.pen_detect": "Bespeur my pen",
+    "ui.pen_detect_cancelled": "Geen toestel gekies nie. Jy kan steeds knoppies ontdek deur hulle te druk.",
+    "ui.pen_detect_found": "Vermoëns gelees uit die digitiseerderbeskrywer. Dit kan verskeie penne dek; die laaste penmonster wys steeds net wat jou pen rapporteer.",
+    "ui.pen_detect_unavailable": "Die webblaaier kon nie 'n penbeskrywer lees nie. Probeer elke penknoppie druk terwyl jy oor die aansig sweef of dit raak.",
+    "ui.pen_detected": "Bespeur",
+    "ui.pen_discovery_hint": "Knoppies verskyn wanneer die pen hulle rapporteer, ook terwyl dit sweef. Webblaaiers kan ongedrukte knoppies nie deur wysergebeure lys nie. Sommige uitveërknoppies rapporteer net terwyl hulle raak.",
+    "ui.pen_proximity": "Nabyheidsrapportering"
+  },
   "en-GB": {
     "ui.pen_detect_found": "Capabilities read from the digitiser descriptor. These may cover several pens; the last pen sample still shows only what your pen reports."
   },

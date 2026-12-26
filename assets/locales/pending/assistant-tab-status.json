@@ -9,6 +9,16 @@
     "ui.assistant_tab_waiting": "{count} approvals waiting",
     "ui.assistant_tab_working": "Working…"
   },
+  "af": {
+    "ui.assistant_overview_busy": "{count} Assistente werk",
+    "ui.assistant_overview_title": "Assistente",
+    "ui.assistant_tab_done": "Klaar",
+    "ui.assistant_tab_error": "Gestop met 'n fout",
+    "ui.assistant_tab_needs_auth": "Aanmelding nodig",
+    "ui.assistant_tab_tip": "Assistent: {status}",
+    "ui.assistant_tab_waiting": "{count} goedkeurings wag",
+    "ui.assistant_tab_working": "Werk tans…"
+  },
   "ar": {
     "ui.assistant_overview_busy": "{count} مساعدين يعملون",
     "ui.assistant_overview_title": "المساعدون",

@@ -4,6 +4,11 @@
     "help.solid.vertex_chamfer": "Cuts off the corner where three straight edges meet with one flat face, at the distance you set along each edge. Use it to take a sharp outside corner off a block or a plate. The corners are kept as points: when a change of size moves a corner, edit the feature and pick it again.",
     "ui.vertex_chamfer_needs_vertices": "Select one or more corner vertices, then click Vertex Chamfer."
   },
+  "af": {
+    "cmd.solid_vertex_chamfer": "Hoekpunt-Afskuinsing",
+    "help.solid.vertex_chamfer": "Sny die hoek af waar drie reguit rande ontmoet met een plat vlak, teen die afstand wat jy langs elke rand stel. Gebruik dit om 'n skerp buitehoek van 'n blok of 'n plaat af te haal. Die hoeke word as punte gehou: wanneer 'n grootteverandering 'n hoek skuif, wysig die bewerking en kies dit weer.",
+    "ui.vertex_chamfer_needs_vertices": "Kies een of meer hoekpunte, en klik dan Hoekpunt-afskuinsing."
+  },
   "ar": {
     "cmd.solid_vertex_chamfer": "شطف الرأس",
     "help.solid.vertex_chamfer": "يقطع الزاوية التي تلتقي فيها ثلاث حواف مستقيمة بوجه مستوٍ واحد، على المسافة التي تحددها على طول كل حافة. استخدمه لإزالة زاوية خارجية حادة من كتلة أو لوح. تُحفَظ الزوايا كنقاط: عندما يؤدي تغيير في الأبعاد إلى تحريك زاوية، عدّل الميزة وحدّد الزاوية من جديد.",

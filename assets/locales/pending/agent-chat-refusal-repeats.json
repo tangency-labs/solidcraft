@@ -2,6 +2,9 @@
   "en": {
     "ui.agent_chat_refused_repeat": "{message} ×{count}"
   },
+  "af": {
+    "ui.agent_chat_refused_repeat": "{message} ×{count}"
+  },
   "ar": {
     "ui.agent_chat_refused_repeat": "{message} ×{count}"
   },

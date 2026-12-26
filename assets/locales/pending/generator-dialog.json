@@ -21,6 +21,28 @@
     "ui.generator.type_a_code": "Type an ordering code to see what it makes.",
     "ui.generator.written_as": "Written as"
   },
+  "af": {
+    "Ordering Code": "Bestelkode",
+    "help.generator.insert": "Maak 'n onderdeel uit 'n vervaardiger se bestelkode, met 'n generatorpakket wat jy geïnstalleer het. Tik die kode, kyk wat SolidCraft daaruit gelees het, en voeg die onderdeel as sy eie komponent in. Gebruik dit eerder as om die groottes na te slaan en die onderdeel self te modelleer.",
+    "ui.generator.code": "Bestelkode",
+    "ui.generator.code_hint": "byvoorbeeld TN20-M4",
+    "ui.generator.configuration": "Konfigurasie",
+    "ui.generator.generator": "Generator",
+    "ui.generator.makes": "Maak",
+    "ui.generator.none": "Geen generators is geïnstalleer nie. Sit 'n generatorgids (met 'n generator.toml) in {folder} en maak dit weer oop.",
+    "ui.generator.not_modelled": "Nog nie gemodelleer nie:",
+    "ui.generator.parameters": "Parameters",
+    "ui.generator.pick": "Kies eers 'n generator.",
+    "ui.generator.refused": "Nie aanvaar nie:",
+    "ui.generator.source": "Bron",
+    "ui.generator.status.needs_review": "Hersiening nodig",
+    "ui.generator.status.not_modelled": "Nie gemodelleer nie",
+    "ui.generator.status.verified": "Geverifieer",
+    "ui.generator.template": "Sjabloon",
+    "ui.generator.title": "VOEG IN VANAF BESTELKODE",
+    "ui.generator.type_a_code": "Tik 'n bestelkode om te sien wat dit maak.",
+    "ui.generator.written_as": "Geskryf as"
+  },
   "de": {
     "Ordering Code": "Bestellcode",
     "help.generator.insert": "Erzeugt ein Teil aus dem Bestellcode eines Herstellers, mit einem installierten Generatorpaket. Geben Sie den Code ein, prüfen Sie, was SolidCraft daraus gelesen hat, und fügen Sie das Teil als eigene Komponente ein. Nutzen Sie es, statt Maße nachzuschlagen und das Teil selbst zu modellieren.",

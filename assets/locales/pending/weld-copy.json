@@ -1,5 +1,6 @@
 {
   "en": { "cmd.weld.copy": "Copy Weld" },
+  "af": { "cmd.weld.copy": "Kopieer Sweis" },
   "ar": { "cmd.weld.copy": "نسخ اللحام" },
   "de": { "cmd.weld.copy": "Schweißnaht kopieren" },
   "he": { "cmd.weld.copy": "העתקת ריתוך" },

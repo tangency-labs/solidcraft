@@ -12,6 +12,19 @@
     "ui.weld.passes_layout.invalid": "Passes per layer: whole numbers above zero, e.g. 1, 2, 3",
     "ui.weld.path.one_sketch": "A floating weld runs along the curves of one sketch: pick them all in one sketch."
   },
+  "af": {
+    "ui.weld.builds_as.fusion": "Bou as 'n smeltsweis (kroon en smeltsone)",
+    "ui.weld.builds_as.fusion_seam": "Bou as 'n smeltnaat; oor 'n webplaat bou dit as 'n penlas",
+    "ui.weld.builds_as.none": "Hierdie proses bou nog nie 'n lasrups nie",
+    "ui.weld.builds_as.projection": "Bou as 'n projeksielas ('n duik op die gekose plaat)",
+    "ui.weld.builds_as.resistance": "Bou as 'n weerstandslas",
+    "ui.weld.face.standard": "Standaard",
+    "ui.weld.passes_layout": "Deurgange per laag",
+    "ui.weld.passes_layout.hint": "Wortel eerste, bv. 1, 2, 3",
+    "ui.weld.passes_layout.invalid": "Deurgange per laag: heelgetalle bo nul, bv. 1, 2, 3",
+    "ui.weld.path.one_sketch": "'n Swewende sweislas loop langs die krommes van een skets: kies hulle almal in een skets.",
+    "ui.weld.process.23": "23 · Projeksiesweis"
+  },
   "ar": {
     "ui.weld.face.standard": "قياسي",
     "ui.weld.process.23": "23 · لحام بالنتوءات",

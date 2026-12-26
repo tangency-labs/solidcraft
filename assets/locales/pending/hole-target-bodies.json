@@ -2,6 +2,9 @@
   "en": {
     "ui.hole_targets_tip": "The bodies the hole cuts. With none picked, SolidCraft chooses the bodies automatically."
   },
+  "af": {
+    "ui.hole_targets_tip": "Die liggame wat die gat sny. Met geeneen gekies nie, kies SolidCraft die liggame outomaties."
+  },
   "ar": {
     "ui.hole_targets_tip": "الأجسام التي يقطعها الثقب. إذا لم يُختر أي جسم، يختار SolidCraft الأجسام تلقائيًا."
   },

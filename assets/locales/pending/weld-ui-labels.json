@@ -6,6 +6,13 @@
     "ui.weld.section_next": "Next",
     "ui.weld.section_previous": "Previous"
   },
+  "af": {
+    "Size up to": "Grootte tot",
+    "Weld picks": "Sweiskeuses",
+    "ui.weld.section_next": "Volgende",
+    "ui.weld.section_previous": "Vorige",
+    "ui.weld.skip_instance": "Slaan instansie {number} oor"
+  },
   "ar": {
     "Size up to": "المقاس حتى",
     "Weld picks": "اختيارات اللحام",

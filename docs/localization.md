@@ -1,6 +1,6 @@
 # UI localization
 
-SolidCraft embeds its translations and works offline. English, Arabic, Bosnian, Czech, Danish, German, Greek, English (UK), Spanish, Basque, Finnish, French, Galician, Hebrew, Hindi, Croatian, Italian,
+SolidCraft embeds its translations and works offline. English, Afrikaans, Arabic, Bosnian, Czech, Danish, German, Greek, English (UK), Spanish, Basque, Finnish, French, Galician, Hebrew, Hindi, Croatian, Italian,
 Japanese, Georgian, Korean, Latvian, Malay, Norwegian Bokmål, Dutch, Polish, Brazilian Portuguese, European Portuguese, Russian, Slovak, Serbian (Cyrillic and Latin script), Turkish, Ukrainian and Chinese are currently registered in `crates/ui-egui/src/i18n.rs`. Adding a language requires an
 embedded catalog and one registration there; the preferences selector and validation use the same
 registry.
@@ -92,7 +92,7 @@ that looks untranslated. Two guards catch that in the build:
 
 - `every_complete_catalog_carries_every_english_message` — adding a key to `en.json`
   without giving it to a complete catalog fails the tests. English is the source catalog,
-  Arabic, Hebrew, Japanese and Chinese are delivered complete; Bosnian, Croatian, Serbian, Georgian, Greek, Latvian and Slovak carry
+  Arabic, Hebrew, Japanese and Chinese are delivered complete; Afrikaans, Bosnian, Croatian, Serbian, Georgian, Greek, Latvian and Slovak carry
   every English message today but are not held to it, so a new label may follow later in them; Danish, German, Spanish, Basque, Finnish, Galician, Italian, Korean, Malay, Norwegian Bokmål, Polish, Brazilian Portuguese, European Portuguese, Russian, French, Ukrainian and
   Turkish are partial — their gaps fall back to English and are reported by `cargo xtask i18n` without
   failing the build. A new label needs en, ar, he, ja, zh, de and ko; Russian, French, Ukrainian and Malay may
@@ -120,6 +120,17 @@ to do. One key per distinct label: two commands that share a label (`Trim`, `Ext
 claim it, or the English-text lookup would silently pick one.
 
 ## Rendering and coverage
+
+The Afrikaans catalog (`af`, shown as Afrikaans) uses original South African Afrikaans
+translations of SolidCraft's English messages. Its core terminology is Skets (Sketch),
+Liggaam (Body), Komponent (Component), Vlak (Face), Werkvlak (Plane), Rand (Edge),
+Hoekpunt (Vertex), Punt (Point), Bewerking (timeline Feature), Beperking (Constraint),
+Afmeting (Dimension), Ekstrudeer (Extrude), Roteer (Revolve), Afronding (Fillet),
+Afskuinsing (Chamfer), Patroon (Pattern), Dop (Shell), Las (Joint) and Samestelling
+(Assembly). The Browser panel is Modelboom so it is never confused with a web browser;
+the feature History panel is Tydlyn, apart from undo/redo (Ontdoen/Herdoen). Established
+technical terms such as Loft, Sweep, Spline and Offset remain unchanged. Command IDs,
+shortcuts, file formats, units and user-provided names are not translated.
 
 The Italian catalog uses original translations of SolidCraft's English messages, not text
 extracted from commercial CAD software. Its core terminology is Schizzo (Sketch),

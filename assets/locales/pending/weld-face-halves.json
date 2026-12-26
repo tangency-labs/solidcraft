@@ -1,5 +1,6 @@
 {
   "en": { "ui.weld.face_second": "Second half", "ui.weld.h1": "First half's height", "ui.weld.h2": "Second half's height" },
+  "af": { "ui.weld.face_second": "Tweede helfte", "ui.weld.h1": "Eerste helfte se hoogte", "ui.weld.h2": "Tweede helfte se hoogte" },
   "ar": { "ui.weld.face_second": "النصف الثاني", "ui.weld.h1": "ارتفاع النصف الأول", "ui.weld.h2": "ارتفاع النصف الثاني" },
   "de": { "ui.weld.face_second": "Zweite Hälfte", "ui.weld.h1": "Höhe der ersten Hälfte", "ui.weld.h2": "Höhe der zweiten Hälfte" },
   "fr": { "ui.weld.face_second": "Seconde moitié", "ui.weld.h1": "Hauteur de la première moitié", "ui.weld.h2": "Hauteur de la seconde moitié" },

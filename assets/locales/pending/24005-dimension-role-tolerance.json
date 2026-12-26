@@ -15,6 +15,22 @@
     "ui.drawing_panel.tolerance_upper": "Upper limit",
     "ui.drawing_panel.tolerance_with_role": "A reference or basic dimension shows no tolerance."
   },
+  "af": {
+    "ui.drawing_panel.role": "Rol",
+    "ui.drawing_panel.role_and_tolerance": "Rol en toleransie",
+    "ui.drawing_panel.role_auxiliary": "Verwysing",
+    "ui.drawing_panel.role_exact": "Basies",
+    "ui.drawing_panel.role_normal": "Normaal",
+    "ui.drawing_panel.tolerance": "Toleransie",
+    "ui.drawing_panel.tolerance_deviations": "Afwykings",
+    "ui.drawing_panel.tolerance_fit": "Passing",
+    "ui.drawing_panel.tolerance_limits": "Limiete",
+    "ui.drawing_panel.tolerance_lower": "Onderste limiet",
+    "ui.drawing_panel.tolerance_minus": "Minus",
+    "ui.drawing_panel.tolerance_plus": "Plus",
+    "ui.drawing_panel.tolerance_upper": "Boonste limiet",
+    "ui.drawing_panel.tolerance_with_role": "'n Verwysings- of basiese afmeting wys geen toleransie nie."
+  },
   "ar": {
     "ui.drawing_panel.role": "الدور",
     "ui.drawing_panel.role_and_tolerance": "الدور والتفاوت",

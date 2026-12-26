@@ -4,6 +4,11 @@
     "ui.fullness_boundary_tip": "How far the middle of the surface moves: 0 is the plain surface, more pushes it one way, less the other. Between two curves it changes how the open sides bow.",
     "ui.fullness_patch_tip": "How far the middle of the patch rises: 0 is the plain patch, more is fuller, less is flatter. A flat opening at Position (G0) stays flat."
   },
+  "af": {
+    "ui.fullness": "Volheid",
+    "ui.fullness_boundary_tip": "Hoe ver die middel van die oppervlak beweeg: 0 is die gewone oppervlak, meer stoot dit een kant toe, minder die ander. Tussen twee krommes verander dit hoe die oop sye buig.",
+    "ui.fullness_patch_tip": "Hoe ver die middel van die lap styg: 0 is die gewone lap, meer is voller, minder is platter. 'n Plat opening by Posisie (G0) bly plat."
+  },
   "ar": {
     "ui.fullness": "الامتلاء",
     "ui.fullness_boundary_tip": "مدى تحرك وسط السطح: 0 هو السطح العادي، والقيمة الأكبر تدفعه في اتجاه، والأصغر في الاتجاه الآخر. بين منحنيين تغيّر مقدار تقوّس الجانبين المفتوحين.",

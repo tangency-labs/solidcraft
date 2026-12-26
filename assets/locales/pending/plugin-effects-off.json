@@ -1,5 +1,6 @@
 {
   "en": { "prefs.plugin_effect": "{kind}: {name} ({plugin})" },
+  "af": { "prefs.plugin_effect": "{kind}: {name} ({plugin})" },
   "en-GB": { "prefs.plugin_effect": "{kind}: {name} ({plugin})" },
   "de": { "prefs.plugin_effect": "{kind}: {name} ({plugin})" },
   "ar": { "prefs.plugin_effect": "{kind}: {name} ({plugin})" },

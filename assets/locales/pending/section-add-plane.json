@@ -4,6 +4,11 @@
     "section.hatch_lines": "Hatch lines",
     "This side": "This side"
   },
+  "af": {
+    "This side": "Hierdie kant",
+    "section.hatch_lines": "Arseerlyne",
+    "section.plane_row": "Deursnit {n}"
+  },
   "ar": {
     "section.plane_row": "مقطع {n}",
     "section.hatch_lines": "خطوط التهشير",

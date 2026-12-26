@@ -2,6 +2,9 @@
   "en": {
     "ui.loft_drop_refused": "Moved back to where it was: {reason}"
   },
+  "af": {
+    "ui.loft_drop_refused": "Teruggeskuif na waar dit was: {reason}"
+  },
   "ar": {
     "ui.loft_drop_refused": "أُعيد إلى موضعه السابق: {reason}"
   },

@@ -2,6 +2,9 @@
   "en": {
     "browser.hidden_by_folder": "Hidden by the folder {folder}. Show the folder to see it."
   },
+  "af": {
+    "browser.hidden_by_folder": "Versteek deur die gids {folder}. Wys die gids om dit te sien."
+  },
   "ar": {
     "browser.hidden_by_folder": "مخفي بواسطة المجلد {folder}. أظهر المجلد لرؤيته."
   },

@@ -1,4 +1,7 @@
 {
+  "af": {
+    "ui.generator.parts_library": "Installeer 'n biblioteek met onderdeelgenerators uit die Onderdeelbiblioteek, of voeg generatorpakkette by {folder}."
+  },
   "ar": {
     "ui.generator.parts_library": "ثبّت مكتبة تحتوي على مولّدات أجزاء من مكتبة الأجزاء، أو أضف حزم المولّدات إلى {folder}."
   },

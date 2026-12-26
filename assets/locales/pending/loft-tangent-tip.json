@@ -4,6 +4,11 @@
     "ui.loft_tip_pointed": "Pointed",
     "ui.loft_tip_tangent": "Tangent"
   },
+  "af": {
+    "ui.loft_tip": "Punt",
+    "ui.loft_tip_pointed": "Gepunt",
+    "ui.loft_tip_tangent": "Raak"
+  },
   "ar": {
     "ui.loft_tip": "الطرف",
     "ui.loft_tip_pointed": "مدبب",

@@ -2,6 +2,9 @@
   "en": {
     "hole.points_from_sketches": "These points come from {count} sketches ({sketches}). Each sketch gets its own Hole feature, and they may drill from different sides."
   },
+  "af": {
+    "hole.points_from_sketches": "Hierdie punte kom uit {count} sketse ({sketches}). Elke skets kry sy eie Gat-bewerking, en hulle mag van verskillende kante boor."
+  },
   "ar": {
     "hole.points_from_sketches": "تأتي هذه النقاط من {count} رسوم ({sketches}). يحصل كل رسم على ميزة ثقب خاصة به، وقد تُثقب من جوانب مختلفة."
   },

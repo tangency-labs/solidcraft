@@ -1,4 +1,12 @@
 {
+  "af": {
+    "sketch.dimension_orientation": "Afmeting",
+    "sketch.dimension_orientation_aligned": "Belyn",
+    "sketch.dimension_orientation_auto": "Outo",
+    "sketch.dimension_orientation_horizontal": "Horisontaal",
+    "sketch.dimension_orientation_tip": "Afmetingsoriëntasie voor plasing: Outo volg die wyser, of sluit Belyn, Horisontaal of Vertikaal vas",
+    "sketch.dimension_orientation_vertical": "Vertikaal"
+  },
   "ar": {
     "sketch.dimension_orientation": "البُعد",
     "sketch.dimension_orientation_aligned": "محاذي",

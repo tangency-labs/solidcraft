@@ -3,6 +3,10 @@
     "ui.surface_chamfer_reference": "Reference surface",
     "ui.surface_chamfer_reference_up": "Most upward"
   },
+  "af": {
+    "ui.surface_chamfer_reference": "Verwysingsoppervlak",
+    "ui.surface_chamfer_reference_up": "Mees opwaarts"
+  },
   "ar": {
     "ui.surface_chamfer_reference": "السطح المرجعي",
     "ui.surface_chamfer_reference_up": "الأكثر اتجاهًا إلى الأعلى"

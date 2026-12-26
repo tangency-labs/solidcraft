@@ -2,6 +2,9 @@
   "en": {
     "diagnostic.thread_flat_face": "Thread needs the round wall of a hole or shaft; for a threaded hole in this face, use Hole with a thread."
   },
+  "af": {
+    "diagnostic.thread_flat_face": "Draad benodig die ronde wand van 'n gat of as; vir 'n gedraaide gat in hierdie vlak, gebruik Gat met 'n draad."
+  },
   "ar": {
     "diagnostic.thread_flat_face": "يحتاج «سن لولبي» إلى الجدار الدائري لثقب أو عمود؛ لعمل ثقب ملولب في هذا الوجه، استخدم «ثقب» مع سن لولبي."
   },

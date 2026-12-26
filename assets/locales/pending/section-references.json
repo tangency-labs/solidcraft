@@ -18,6 +18,25 @@
     "section.refs_through": "Through axis",
     "section.refs_tip": "Pick a plane, face, axis, edge or point. Hold to see other picks."
   },
+  "af": {
+    "section.refs_add": "Voeg verwysing by",
+    "section.refs_at": "Punt op rand",
+    "section.refs_axis": "As",
+    "section.refs_centre": "Middelpunt",
+    "section.refs_direction": "Kies 'n rigting langs die werkvlak.",
+    "section.refs_limit": "Verwyder 'n verwysing voordat 'n ander kombinasie gekies word.",
+    "section.refs_line": "Kies 'n tweede lyn of 'n punt van die as af.",
+    "section.refs_middle": "Middel",
+    "section.refs_move": "Skuif werkvlak deur punt",
+    "section.refs_normal": "Normaal tot as",
+    "section.refs_pick": "Volgende keuse",
+    "section.refs_pivot": "Skuif spilpunt",
+    "section.refs_points": "Kies drie punte, of voeg 'n as of 'n werkvlak by.",
+    "section.refs_rim": "Rand-as",
+    "section.refs_snap": "Kies 'n punt op die model.",
+    "section.refs_through": "Deur as",
+    "section.refs_tip": "Kies 'n werkvlak, vlak, as, rand of punt. Hou om ander keuses te sien."
+  },
   "ar": {
     "section.refs_add": "إضافة مرجع",
     "section.refs_at": "نقطة على الحافة",

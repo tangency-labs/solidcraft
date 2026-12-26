@@ -1,4 +1,17 @@
 {
+  "af": {
+    "render.quick_environment_dark": "Donker ateljee",
+    "render.quick_environment_help": "Kies 'n omgewing om sy beligting en grond na te gaan. Jou raamwerk bly soos dit is.",
+    "render.quick_environment_overcast": "Bewolk",
+    "render.quick_environment_studio": "Ateljee",
+    "render.quick_environment_workbench": "Werkbank",
+    "render.quick_quality_final": "Finaal",
+    "render.quick_quality_help": "Kies 'n monsternemingvoorafstelling. Uitvoergrootte en toneel bly dieselfde.",
+    "render.quick_quality_quick": "Vinnig",
+    "render.quick_quality_standard": "Standaard",
+    "render.quick_resolution": "Resolusie",
+    "render.quick_setup": "Vinnige opstelling"
+  },
   "ar": {
     "render.quick_environment_dark": "استوديو مظلم",
     "render.quick_environment_help": "اختر بيئة لمراجعة إضاءتها وأرضيتها. لن يتغير تأطير اللقطة.",

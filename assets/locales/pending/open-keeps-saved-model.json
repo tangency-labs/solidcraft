@@ -3,6 +3,10 @@
     "file_load.provisional_waits": "Rebuilding {name}… Showing the saved model. What you do meanwhile runs once this version of SolidCraft has rebuilt it.",
     "file_load.waits_for_rebuild": "Waiting for {name} to finish rebuilding: this runs then."
   },
+  "af": {
+    "file_load.provisional_waits": "Herbou {name}… Wys die gestoorde model. Wat jy intussen doen, loop sodra hierdie weergawe van SolidCraft dit herbou het.",
+    "file_load.waits_for_rebuild": "Wag dat {name} klaar herbou: dit loop dan."
+  },
   "ar": {
     "file_load.provisional_waits": "جارٍ إعادة بناء {name}… يُعرض النموذج المحفوظ. ما تفعله في هذه الأثناء يُنفَّذ بعد أن يُكمل هذا الإصدار من SolidCraft إعادة بنائه.",
     "file_load.waits_for_rebuild": "بانتظار انتهاء إعادة بناء {name}: يُنفَّذ هذا عندها."

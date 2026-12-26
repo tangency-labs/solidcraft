@@ -1,4 +1,12 @@
 {
+  "af": {
+    "ui.drawing_panel.revision_table": "Hersieningstabel",
+    "ui.drawing_revision_table.add_row": "Voeg ry by",
+    "ui.drawing_revision_table.empty": "Nog geen hersienings nie.",
+    "ui.drawing_revision_table.remove": "Verwyder",
+    "ui.drawing_revision_table.shown": "Gewys",
+    "ui.drawing_table_window.gone": "Die tabel is nie meer op die vel nie."
+  },
   "ar": {
     "ui.drawing_panel.revision_table": "جدول المراجعات",
     "ui.drawing_revision_table.add_row": "إضافة صف",

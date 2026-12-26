@@ -5,6 +5,12 @@
     "ui.weld.to_bodies": "Convert to Bodies",
     "ui.weld.to_body": "Convert to Body"
   },
+  "af": {
+    "cmd.weld.to_bodies": "Skakel Sweislasse om na Liggame",
+    "ui.weld.not_converted": "Nie omgeskakel nie: {welds}",
+    "ui.weld.to_bodies": "Skakel Om na Liggame",
+    "ui.weld.to_body": "Skakel Om na Liggaam"
+  },
   "ar": {
     "cmd.weld.to_bodies": "تحويل اللحامات إلى أجسام",
     "ui.weld.not_converted": "لم يُحوَّل: {welds}",

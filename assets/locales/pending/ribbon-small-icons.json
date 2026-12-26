@@ -9,6 +9,16 @@
     "prefs.tooltip_descriptions": "Show tool descriptions",
     "prefs.tooltips": "Tooltips"
   },
+  "af": {
+    "Show Large": "Wys Groot",
+    "Show Small": "Wys Klein",
+    "Small": "Klein",
+    "prefs.ribbon": "Lint",
+    "prefs.ribbon_small_icons": "Klein ikone",
+    "prefs.ribbon_standard": "Standaard",
+    "prefs.tooltip_descriptions": "Wys gereedskapbeskrywings",
+    "prefs.tooltips": "Nutswenke"
+  },
   "de": {
     "Show Large": "Groß anzeigen",
     "Show Small": "Klein anzeigen",

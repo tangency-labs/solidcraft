@@ -12,6 +12,19 @@
     "ui.drawing_panel.line_ends": "Line ends",
     "ui.drawing_panel.second_end": "Second end"
   },
+  "af": {
+    "ui.drawing_panel.annotation": "Aantekening",
+    "ui.drawing_panel.as_sheet": "Soos die vel",
+    "ui.drawing_panel.end_closed_arrow": "Geslote pyl",
+    "ui.drawing_panel.end_dot": "Kol",
+    "ui.drawing_panel.end_filled_arrow": "Gevulde pyl",
+    "ui.drawing_panel.end_oblique": "Skuins streep",
+    "ui.drawing_panel.end_open_arrow": "Oop pyl",
+    "ui.drawing_panel.end_open_circle": "Oop sirkel",
+    "ui.drawing_panel.first_end": "Eerste ent",
+    "ui.drawing_panel.line_ends": "Lynente",
+    "ui.drawing_panel.second_end": "Tweede ent"
+  },
   "en-GB": {
     "ui.drawing_panel.annotation": "Annotation",
     "ui.drawing_panel.as_sheet": "As the sheet",

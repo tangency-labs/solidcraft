@@ -1,4 +1,5 @@
 {
+  "af": { "cmd.parameters.name_driven": "Noem Gedrewe Afmeting", "parameters.redesign.unnamed_driven": "(naamloos)" },
   "ar": { "cmd.parameters.name_driven": "تسمية البُعد المُقاد", "parameters.redesign.unnamed_driven": "(بلا اسم)" },
   "de": { "cmd.parameters.name_driven": "Gesteuerte Bemaßung benennen", "parameters.redesign.unnamed_driven": "(unbenannt)" },
   "en": { "cmd.parameters.name_driven": "Name Driven Dimension", "parameters.redesign.unnamed_driven": "(unnamed)" },

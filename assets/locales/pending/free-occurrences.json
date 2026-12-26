@@ -2,6 +2,9 @@
   "en": {
     "cmd.inspect.free_occurrences": "Free Occurrences"
   },
+  "af": {
+    "cmd.inspect.free_occurrences": "Vrye Voorkomste"
+  },
   "ar": {
     "cmd.inspect.free_occurrences": "المثيلات الحرة"
   },

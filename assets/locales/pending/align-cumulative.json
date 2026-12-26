@@ -1,4 +1,27 @@
 {
+  "af": {
+    "align.axis_pair": "As",
+    "align.changed": "Die model het verander. Maak die passings skoon en kies weer.",
+    "align.choose_moving": "Kies die liggame om te skuif onder Opsies.",
+    "align.clear": "Maak passings skoon",
+    "align.conflict": "Hierdie paar bots met passing {number}. Kies 'n ander teiken of ontdoen 'n passing.",
+    "align.cumulative": "Kumulatiewe vasvang",
+    "align.frame_hint": "Kies twee punte, asse of werkvlakke. Vir 'n raam, kies 'n komponent- of lasoorsprong in die Modelboom.",
+    "align.free": "Vrye translasies {slides} · Vrye rotasies {turns}",
+    "align.free_part": "Kies komponente wat onafhanklik kan beweeg.",
+    "align.keep": "Hou passing",
+    "align.kept": "Gehoue passings",
+    "align.like_pair": "Pas punte by punte, asse by asse of werkvlakke by werkvlakke.",
+    "align.locked": "Volledig geposisioneer",
+    "align.pick_pair": "Kies twee punte, twee asse of twee werkvlakke. Hou 'n passing om nog een by te voeg.",
+    "align.plane_pair": "Werkvlak",
+    "align.point_pair": "Punt",
+    "align.redundant": "Vroeëre passings hou hierdie paar reeds vas.",
+    "align.reverse": "Keer passing {number} om",
+    "align.tip": "Hou tydelike passings vir een skuif. Maak hulle skoon om terug te keer na 'n enkele belyning.",
+    "align.undo": "Ontdoen laaste passing",
+    "align.wrong_side": "Kies Van op die bewegende onderdeel en Na op 'n vaste teiken."
+  },
   "ar": {
     "align.axis_pair": "محور",
     "align.changed": "تغيّر النموذج. امسح المطابقات واختر مجددًا.",

@@ -19,6 +19,26 @@
     "forms.extrude.summary": "Profile: {source}",
     "help.form.extrude": "Create an editable Form by extruding a closed sketch profile or a closed loop of CAD edges. Use it to start a freeform shape from a drawn outline."
   },
+  "af": {
+    "cmd.form.extrude": "Vorm-Ekstrusie",
+    "forms.extrude.caps": "Maak ente toe",
+    "forms.extrude.corner_angle": "Hoek van die hoek",
+    "forms.extrude.create": "Ekstrudeer 'n profiel…",
+    "forms.extrude.edit_title": "Wysig Vorm-Ekstrusie",
+    "forms.extrude.help": "Die profiel is een geslote lus van krommes in een werkvlak, geëkstrudeer vierkantig op daardie werkvlak. Met toe ente word dit 'n vastestof. Hoeke wat meer as die hoek van die hoek in grade draai, bly skerp.",
+    "forms.extrude.layers": "Langs",
+    "forms.extrude.loop": "Lus",
+    "forms.extrude.loop_index": "Lus {index}",
+    "forms.extrude.loop_required": "Hierdie skets het meer as een geslote lus: kies die lus om te ekstrudeer.",
+    "forms.extrude.parametric": "Volg die bronprofiel.",
+    "forms.extrude.regenerate": "Genereer weer uit profiel",
+    "forms.extrude.sculpted": "Gewysigde kou behou. Gebruik Ekstrusie-instellinge om weer uit die bron te genereer.",
+    "forms.extrude.sculpted_help": "Om weer te genereer, vervang beeldhouwysigings met 'n vars ekstrusie van die profiel.",
+    "forms.extrude.segments": "Rondom",
+    "forms.extrude.settings": "Ekstrusie-instellinge…",
+    "forms.extrude.summary": "Profiel: {source}",
+    "help.form.extrude": "Skep 'n wysigbare Vorm deur 'n geslote sketsprofiel of 'n geslote lus CAD-rande te ekstrudeer. Gebruik dit om 'n vryvorm vanaf 'n getekende buitelyn te begin."
+  },
   "de": {
     "cmd.form.extrude": "Formextrusion",
     "forms.extrude.caps": "Enden schließen",

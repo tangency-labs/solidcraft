@@ -2,6 +2,9 @@
   "en": {
     "config.suppress_weld": "Suppress Weld: {name}"
   },
+  "af": {
+    "config.suppress_weld": "Onderdruk Sweis: {name}"
+  },
   "ar": {
     "config.suppress_weld": "تعطيل اللحام: {name}"
   },

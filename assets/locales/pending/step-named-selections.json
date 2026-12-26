@@ -4,6 +4,11 @@
     "step_export.named_selections": "Export named selections as STEP face names",
     "step_export.named_selections_help": "Uses face-only selections and writes all placed bodies in a flat STEP file with SolidCraft’s writer. Each face can have only one name."
   },
+  "af": {
+    "file_menu.step_options": "STEP-opsies…",
+    "step_export.named_selections": "Voer genoemde seleksies uit as STEP-vlakname",
+    "step_export.named_selections_help": "Gebruik slegs-vlak-seleksies en skryf alle geplaasde liggame in 'n plat STEP-lêer met SolidCraft se skrywer. Elke vlak kan slegs een naam hê."
+  },
   "de": {
     "file_menu.step_options": "STEP-Optionen…",
     "step_export.named_selections": "Benannte Auswahlen als STEP-Flächennamen exportieren",

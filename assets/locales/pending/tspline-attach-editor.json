@@ -6,6 +6,13 @@
     "ui.tspline.flip_automatic": "Automatic",
     "ui.tspline.pick_edges": "Pick the edges to attach this side to, then press Enter. Esc goes back."
   },
+  "af": {
+    "ui.tspline.attach_side": "Heg Kant Aan",
+    "ui.tspline.continuity": "Kontinuïteit",
+    "ui.tspline.detach_side": "Maak Kant Los",
+    "ui.tspline.flip_automatic": "Outomaties",
+    "ui.tspline.pick_edges": "Kies die rande om hierdie kant aan te heg, en druk dan Enter. Esc gaan terug."
+  },
   "ja": {
     "ui.tspline.attach_side": "辺を接続",
     "ui.tspline.continuity": "連続性",

@@ -5,6 +5,12 @@
     "cmd.drawing_symbol_placed_edit": "Edit Placed Symbol",
     "cmd.drawing_symbol_placed_inspect": "Inspect Placed Symbol"
   },
+  "af": {
+    "cmd.drawing_symbol_place": "Plaas Simbool",
+    "cmd.drawing_symbol_placed_delete": "Vee Geplaasde Simbool uit",
+    "cmd.drawing_symbol_placed_edit": "Wysig Geplaasde Simbool",
+    "cmd.drawing_symbol_placed_inspect": "Inspekteer Geplaasde Simbool"
+  },
   "ar": {
     "cmd.drawing_symbol_place": "وضع رمز",
     "cmd.drawing_symbol_placed_delete": "حذف الرمز الموضوع",

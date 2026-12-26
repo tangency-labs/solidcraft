@@ -2,6 +2,9 @@
   "en": {
     "ui.offset_plane_use_fixed_plane_explained": "Use fixed plane offsets the new plane from this face's plane as it is now. It won't follow later changes to the face."
   },
+  "af": {
+    "ui.offset_plane_use_fixed_plane_explained": "Gebruik vaste werkvlak Offset die nuwe werkvlak vanaf hierdie vlak se werkvlak soos dit nou is. Dit volg nie latere veranderings aan die vlak nie."
+  },
   "ar": {
     "ui.offset_plane_use_fixed_plane_explained": "يُزيح «استخدام مستوى ثابت» المستوى الجديد عن المستوى الحالي لهذا الوجه. ولن يتبع التعديلات اللاحقة على الوجه."
   },

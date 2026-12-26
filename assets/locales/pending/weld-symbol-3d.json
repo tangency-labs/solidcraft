@@ -2,6 +2,9 @@
   "en": {
     "cmd.weld.symbol.place": "Move Weld Symbol"
   },
+  "af": {
+    "cmd.weld.symbol.place": "Skuif Sweislassimbool"
+  },
   "ar": {
     "cmd.weld.symbol.place": "نقل رمز اللحام"
   },

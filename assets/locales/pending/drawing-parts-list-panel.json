@@ -1,4 +1,9 @@
 {
+  "af": {
+    "ui.drawing_parts_list.number": "Tik 'n getal millimeter.",
+    "ui.drawing_parts_list.place": "Klik die vel om die onderdelelys te plaas. Naby 'n hoek van die rand, vang dit vas by daardie hoek.",
+    "ui.drawing_parts_list.renumber": "Nommer die lys se items weer vanaf 1, sonder gapings; die ballonne volg."
+  },
   "ar": {
     "ui.drawing_parts_list.number": "اكتب عددًا من المليمترات.",
     "ui.drawing_parts_list.place": "انقر على الورقة لوضع قائمة الأجزاء. بالقرب من زاوية الإطار تلتصق بتلك الزاوية.",

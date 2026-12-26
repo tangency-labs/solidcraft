@@ -2,6 +2,9 @@
   "en": {
     "keymap.move_key": "Move {key} from {from} to {to}"
   },
+  "af": {
+    "keymap.move_key": "Skuif {key} van {from} na {to}"
+  },
   "en-GB": {
     "keymap.move_key": "Move {key} from {from} to {to}"
   },

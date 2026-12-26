@@ -3,6 +3,10 @@
     "browser.trace_preview_failed": "The region preview could not be prepared. Trace still checks the image.",
     "browser.trace_preview_loading": "Updating region preview…"
   },
+  "af": {
+    "browser.trace_preview_failed": "Die streekvoorskou kon nie voorberei word nie. Nasporing gaan die beeld steeds na.",
+    "browser.trace_preview_loading": "Dateer streekvoorskou op…"
+  },
   "ar": {
     "browser.trace_preview_failed": "تعذّر إعداد معاينة المنطقة. لا يزال التتبع يتحقق من الصورة.",
     "browser.trace_preview_loading": "جارٍ تحديث معاينة المنطقة…"

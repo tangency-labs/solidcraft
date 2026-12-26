@@ -5,6 +5,12 @@
     "forms.prototype.result_surface": "Surface",
     "forms.prototype.result_needs_closed": "A solid needs a closed Form: fill its openings, or choose Surface."
   },
+  "af": {
+    "forms.prototype.result": "Resultaat",
+    "forms.prototype.result_needs_closed": "'n Vastestof benodig 'n geslote Vorm: vul sy openings, of kies Oppervlak.",
+    "forms.prototype.result_solid": "Vastestof",
+    "forms.prototype.result_surface": "Oppervlak"
+  },
   "ar": {
     "forms.prototype.result": "النتيجة",
     "forms.prototype.result_solid": "صلب",

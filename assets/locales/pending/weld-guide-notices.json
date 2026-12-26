@@ -6,6 +6,13 @@
     "ui.weld.notice.convex_built_flat": "A convex face is not built on the inside of a curved face yet: this bead is built flat.",
     "ui.weld.notice.row_past_joint": "{built} of the {saved} lengths fit on the joint ({length} mm long): the others would start past its end."
   },
+  "af": {
+    "ui.weld.notice.angle_outside_preparation": "Die vlakke ontmoet teen {degrees}°, buite die {least}° tot {most}° wat aanbeveel word vir 'n T-las wat van een kant gesweis word ({source}). Die lasrups word op die vlakke gebou soos hulle is.",
+    "ui.weld.notice.angle_outside_standard": "Die vlakke ontmoet teen {degrees}°, buite die {least}° tot {most}° waarvoor 'n hoeklas gemaak word ({source}). Die lasrups word op die vlakke gebou soos hulle is; verby die band pas 'n groeflas die las beter.",
+    "ui.weld.notice.around_ends_flush": "Rondom: die voet se ente is gelyk met die onderdeel waarop dit staan, so niks word om hulle gesweis nie. 'n Lasrups lê langs elke kant.",
+    "ui.weld.notice.convex_built_flat": "'n Bol vlak word nog nie aan die binnekant van 'n geboë vlak gebou nie: hierdie lasrups word plat gebou.",
+    "ui.weld.notice.row_past_joint": "{built} van die {saved} lengtes pas op die las ({length} mm lank): die ander sou verby sy ent begin."
+  },
   "ar": {
     "ui.weld.notice.angle_outside_preparation": "تلتقي الأوجه بزاوية {degrees}°، خارج المدى من {least}° إلى {most}° الموصى به لوصلة T ملحومة من جهة واحدة ({source}). تُبنى الدرزة على الأوجه كما هي.",
     "ui.weld.notice.angle_outside_standard": "تلتقي الأوجه بزاوية {degrees}°، خارج المدى من {least}° إلى {most}° الذي يُصنع له لحام الزاوية ({source}). تُبنى الدرزة على الأوجه كما هي؛ وبعد هذا المدى يناسب لحام الأخدود الوصلة أكثر.",

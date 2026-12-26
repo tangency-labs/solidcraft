@@ -2,6 +2,9 @@
   "en": {
     "document.opened_read_only_on_disk": "Opened read-only because the file is read-only on disk: Save asks for a new file"
   },
+  "af": {
+    "document.opened_read_only_on_disk": "Leesalleen oopgemaak omdat die lêer op skyf leesalleen is: Stoor vra vir 'n nuwe lêer"
+  },
   "ar": {
     "document.opened_read_only_on_disk": "فُتح للقراءة فقط لأن الملف للقراءة فقط على القرص: الحفظ يطلب ملفًا جديدًا"
   },

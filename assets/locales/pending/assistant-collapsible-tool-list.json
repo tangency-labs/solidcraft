@@ -7,6 +7,14 @@
     "ui.agent_chat_tools_hide": "Hide commands",
     "ui.agent_chat_tools_show": "Show commands"
   },
+  "af": {
+    "ui.agent_chat_tools_count_one": "{count} opdrag",
+    "ui.agent_chat_tools_count_other": "{count} opdragte",
+    "ui.agent_chat_tools_failed_one": "{count} het misluk",
+    "ui.agent_chat_tools_failed_other": "{count} het misluk",
+    "ui.agent_chat_tools_hide": "Versteek opdragte",
+    "ui.agent_chat_tools_show": "Wys opdragte"
+  },
   "fr": {
     "ui.agent_chat_tools_count_one": "{count} commande",
     "ui.agent_chat_tools_count_other": "{count} commandes",

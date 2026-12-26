@@ -1,4 +1,8 @@
 {
+  "af": {
+    "ui.frame_member.add_path_group": "Voeg padgroep by",
+    "ui.frame_member.path_group": "Padgroep"
+  },
   "ar": {
     "ui.frame_member.add_path_group": "إضافة مجموعة مسار",
     "ui.frame_member.path_group": "مجموعة المسار"

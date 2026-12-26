@@ -2,6 +2,9 @@
   "en": {
     "ui.material_saved_design_only": "Saved in this design only: your personal library is full ({limit} materials)."
   },
+  "af": {
+    "ui.material_saved_design_only": "Net in hierdie ontwerp gestoor: jou persoonlike biblioteek is vol ({limit} materiale)."
+  },
   "ar": {
     "ui.material_saved_design_only": "حُفظت في هذا التصميم فقط: مكتبتك الشخصية ممتلئة ({limit} مادة)."
   },

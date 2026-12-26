@@ -5,6 +5,12 @@
     "ui.chamfer_corner_mitre": "Mitre",
     "ui.chamfer_corner_tip": "Where three or more chamfered edges meet at a corner, such as the three edges of a box corner.\nMitre: the chamfers run on until they meet in a point.\nChamfer: the corner itself is cut off by a flat face through the ends of the chamfers."
   },
+  "af": {
+    "ui.chamfer_corner_chamfer": "Afskuinsing",
+    "ui.chamfer_corner_equal_only": "'n Afgeskuinste hoek word slegs vir gelyke-afstand-afskuinsings gemaak. Afskuinsings met twee afstande of 'n hoek ontmoet in 'n verstek.",
+    "ui.chamfer_corner_mitre": "Verstek",
+    "ui.chamfer_corner_tip": "Waar drie of meer afgeskuinste rande by 'n hoek ontmoet, soos die drie rande van 'n bokshoek.\nVerstek: die afskuinsings loop aan tot hulle in 'n punt ontmoet.\nAfskuinsing: die hoek self word afgesny deur 'n plat vlak deur die ente van die afskuinsings."
+  },
   "ar": {
     "ui.chamfer_corner_chamfer": "شطف",
     "ui.chamfer_corner_equal_only": "الركن المشطوف متاح للشطفات متساوية المسافة فقط. الشطفات ذات المسافتين أو ذات الزاوية تلتقي بوصلة مائلة.",

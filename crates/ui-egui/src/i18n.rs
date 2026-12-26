@@ -28,6 +28,7 @@ static ENGLISH: Catalog = Catalog::numbered(
     include_str!(concat!(env!("OUT_DIR"), "/locales/en.json")),
     include_bytes!(concat!(env!("OUT_DIR"), "/locales/en.tbl.z")),
 );
+static AFRIKAANS: Catalog = Catalog::numbered("af", "Afrikaans", json!("af"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/af.tbl.z")));
 static ARABIC: Catalog = Catalog::numbered("ar", "العربية", json!("ar"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/ar.tbl.z")))
     .with_reading(include_bytes!(concat!(env!("OUT_DIR"), "/locales/ar.reading.tbl.z")));
 static BULGARIAN: Catalog = Catalog::numbered("bg", "Български", json!("bg"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/bg.tbl.z")));
@@ -86,6 +87,7 @@ static CHINESE_TRADITIONAL: Catalog =
 #[rustfmt::skip]
 pub const LOCALES: &[&Catalog] = &[
     &ENGLISH,
+    &AFRIKAANS,
     &ARABIC,
     &BULGARIAN,
     &BOSNIAN,

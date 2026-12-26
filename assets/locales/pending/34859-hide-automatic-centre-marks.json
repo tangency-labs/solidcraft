@@ -4,6 +4,11 @@
     "ui.drawing_auto_mark.hide_line": "Hide Center Line",
     "ui.drawing_auto_mark.show_hidden": "Show Hidden Center Marks"
   },
+  "af": {
+    "ui.drawing_auto_mark.hide_line": "Versteek Middellyn",
+    "ui.drawing_auto_mark.hide_mark": "Versteek Middelmerk",
+    "ui.drawing_auto_mark.show_hidden": "Wys Versteekte Middelmerke"
+  },
   "en-GB": {
     "ui.drawing_auto_mark.hide_mark": "Hide Centre Mark",
     "ui.drawing_auto_mark.hide_line": "Hide Centre Line",

@@ -3,6 +3,10 @@
     "ui.drawing_panel.scale_other": "Other…",
     "ui.drawing_panel.scale_typed": "Scale to use"
   },
+  "af": {
+    "ui.drawing_panel.scale_other": "Ander…",
+    "ui.drawing_panel.scale_typed": "Skaal om te gebruik"
+  },
   "ar": {
     "ui.drawing_panel.scale_other": "أخرى…",
     "ui.drawing_panel.scale_typed": "المقياس المطلوب"

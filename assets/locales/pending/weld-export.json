@@ -1,5 +1,6 @@
 {
   "en": { "cmd.weld.export": "Export Welds" },
+  "af": { "cmd.weld.export": "Voer Sweislasse uit" },
   "ar": { "cmd.weld.export": "تصدير اللحامات" },
   "he": { "cmd.weld.export": "ייצוא ריתוכים" },
   "ja": { "cmd.weld.export": "溶接のエクスポート" },

@@ -5,6 +5,12 @@
     "ui.agent_chat_stopped_kept_changed": "Stopped. You changed the design in the meantime, so the steps already done stay in it.",
     "ui.agent_chat_stopped_kept": "Stopped. The steps already done couldn't be undone and stay in the design."
   },
+  "af": {
+    "ui.agent_chat_stopped_kept": "Gestop. Die stappe wat reeds gedoen is, kon nie ontdoen word nie en bly in die ontwerp.",
+    "ui.agent_chat_stopped_kept_changed": "Gestop. Jy het die ontwerp intussen verander, so die stappe wat reeds gedoen is, bly daarin.",
+    "ui.agent_chat_stopped_undone": "Gestop, {n} stappe ontdoen",
+    "ui.agent_chat_stopped_undone_one": "Gestop, 1 stap ontdoen"
+  },
   "de": {
     "ui.agent_chat_stopped_undone_one": "Gestoppt, 1 Schritt rückgängig gemacht",
     "ui.agent_chat_stopped_undone": "Gestoppt, {n} Schritte rückgängig gemacht",

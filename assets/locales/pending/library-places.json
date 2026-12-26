@@ -12,6 +12,19 @@
     "cmd.library_places_remove": "Remove Library Place",
     "cmd.library_places_set": "Change Library Place"
   },
+  "af": {
+    "cmd.library_create": "Nuwe Biblioteek",
+    "cmd.library_entry_add": "Voeg Biblioteekinskrywing by",
+    "cmd.library_entry_copy": "Kopieer Biblioteekinskrywing",
+    "cmd.library_entry_edit": "Verander Biblioteekinskrywing",
+    "cmd.library_entry_list": "Lys Biblioteekinskrywings",
+    "cmd.library_entry_remove": "Verwyder Biblioteekinskrywing",
+    "cmd.library_places_add": "Voeg Biblioteekplek by",
+    "cmd.library_places_list": "Lys Biblioteekplekke",
+    "cmd.library_places_refresh": "Herskandeer Biblioteekplekke",
+    "cmd.library_places_remove": "Verwyder Biblioteekplek",
+    "cmd.library_places_set": "Verander Biblioteekplek"
+  },
   "ar": {
     "cmd.library_create": "مكتبة جديدة",
     "cmd.library_entry_add": "إضافة عنصر مكتبة",

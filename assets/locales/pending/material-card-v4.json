@@ -5,6 +5,12 @@
     "ui.material_review.secondary_compression_modulus": "Secondary compression modulus",
     "ui.material_review.secondary_modulus": "Secondary modulus"
   },
+  "af": {
+    "ui.material_review.poisson_ratio": "Poisson-verhouding",
+    "ui.material_review.reduction_of_area": "Oppervlaktevermindering",
+    "ui.material_review.secondary_compression_modulus": "Sekondêre drukmodulus",
+    "ui.material_review.secondary_modulus": "Sekondêre modulus"
+  },
   "ar": {
     "ui.material_review.poisson_ratio": "نسبة بواسون",
     "ui.material_review.reduction_of_area": "انخفاض مساحة المقطع",

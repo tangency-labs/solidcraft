@@ -2,6 +2,9 @@
   "en": {
     "ui.drawing_dimension_tool.second": "Pick a second line to dimension the distance to it."
   },
+  "af": {
+    "ui.drawing_dimension_tool.second": "Kies 'n tweede lyn om die afstand daarheen af te meet."
+  },
   "ar": {
     "ui.drawing_dimension_tool.second": "اختر خطًا ثانيًا لتحديد بُعد المسافة إليه."
   },

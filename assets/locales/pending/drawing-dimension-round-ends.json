@@ -6,6 +6,13 @@
     "ui.drawing_dimension_tool.round_end.near": "Near side",
     "ui.drawing_dimension_tool.side_missing": "The arc doesn't reach that side."
   },
+  "af": {
+    "ui.drawing_dimension_tool.round_end": "Ronde randent",
+    "ui.drawing_dimension_tool.round_end.centre": "Middelpunt",
+    "ui.drawing_dimension_tool.round_end.far": "Ver kant",
+    "ui.drawing_dimension_tool.round_end.near": "Naby kant",
+    "ui.drawing_dimension_tool.side_missing": "Die boog bereik nie daardie kant nie."
+  },
   "en-GB": {
     "ui.drawing_dimension_tool.round_end.centre": "Centre"
   },

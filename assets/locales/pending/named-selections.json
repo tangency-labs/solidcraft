@@ -10,6 +10,17 @@
     "ui.named_selection_update": "Update with Selection",
     "ui.named_selections": "Named Selections"
   },
+  "af": {
+    "cmd.named_selection_apply": "Kies Benoemde Seleksie",
+    "cmd.named_selection_delete": "Vee Benoemde Seleksie uit",
+    "cmd.named_selection_list": "Lys Benoemde Seleksies",
+    "cmd.named_selection_rename": "Hernoem Benoemde Seleksie",
+    "cmd.named_selection_save": "Stoor Benoemde Seleksie",
+    "cmd.named_selection_update": "Dateer Benoemde Seleksie op",
+    "ui.named_selection_select": "Kies",
+    "ui.named_selection_update": "Dateer Op met Seleksie",
+    "ui.named_selections": "Benoemde Seleksies"
+  },
   "ar": {
     "cmd.named_selection_apply": "تحديد التحديد المسمّى",
     "cmd.named_selection_delete": "حذف التحديد المسمّى",

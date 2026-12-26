@@ -14,6 +14,21 @@
     "ui.pen_tap_unmatched": "The tap did not identify one pen. Choose a pen below, or try again.",
     "ui.pen_tap_wait": "Tap the screen with your pen. Lift the tip to finish."
   },
+  "af": {
+    "ui.pen_tap_find": "Tik om my pen te vind",
+    "ui.pen_tap_label_0": "Pen (syknoppies nie gerapporteer nie)",
+    "ui.pen_tap_label_0_eraser": "Pen met 'n uitveër (syknoppies nie gerapporteer nie)",
+    "ui.pen_tap_label_1": "Pen met 1 syknoppie",
+    "ui.pen_tap_label_1_eraser": "Pen met 1 syknoppie en 'n uitveër",
+    "ui.pen_tap_label_2": "Pen met 2 syknoppies",
+    "ui.pen_tap_label_2_eraser": "Pen met 2 syknoppies en 'n uitveër",
+    "ui.pen_tap_matched": "Jou pen by sy invoerverslae gepas.",
+    "ui.pen_tap_page_fallback": "Hierdie webblaaier het die penfilter geweier. Probeer weer om digitiseertoestelle te wys.",
+    "ui.pen_tap_refused": "Die webblaaier of bedryfstelsel het penverslae geblokkeer. Kies 'n pen hieronder.",
+    "ui.pen_tap_restored": "Jou pen herstel uit hierdie webblaaier se toesteltoestemmings.",
+    "ui.pen_tap_unmatched": "Die tik het nie een pen geïdentifiseer nie. Kies 'n pen hieronder, of probeer weer.",
+    "ui.pen_tap_wait": "Tik die skerm met jou pen. Lig die punt om te voltooi."
+  },
   "de": {
     "ui.pen_tap_find": "Tippen, um meinen Stift zu finden",
     "ui.pen_tap_label_0": "Stift (Seitentasten nicht gemeldet)",

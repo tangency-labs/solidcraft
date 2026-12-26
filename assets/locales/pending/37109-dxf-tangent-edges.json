@@ -3,6 +3,10 @@
     "dxf.tangent_keep": "Export tangent edges",
     "dxf.tangent_omit": "Do not export tangent edges"
   },
+  "af": {
+    "dxf.tangent_keep": "Voer raaklynrande uit",
+    "dxf.tangent_omit": "Moenie raaklynrande uitvoer nie"
+  },
   "de": {
     "dxf.tangent_keep": "Tangentialkanten exportieren",
     "dxf.tangent_omit": "Tangentialkanten nicht exportieren"

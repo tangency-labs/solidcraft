@@ -5,6 +5,12 @@
     "diagnostic.drawing_dimension_reads_zero_along": "a dimension along this direction would read 0: the points line up square to it in this view. Use an aligned dimension instead",
     "diagnostic.drawing_dimension_reads_zero_end_on": "the dimension would read 0: one point is behind the other in this view. Pick points that are apart in this view, or measure in another view"
   },
+  "af": {
+    "diagnostic.drawing_dimension_reads_zero_along": "'n afmeting langs hierdie rigting sou 0 lees: die punte lê in hierdie aansig vierkantig daarteen. Gebruik eerder 'n belynde afmeting",
+    "diagnostic.drawing_dimension_reads_zero_end_on": "die afmeting sou 0 lees: een punt is agter die ander in hierdie aansig. Kies punte wat in hierdie aansig uitmekaar is, of meet in 'n ander aansig",
+    "diagnostic.drawing_dimension_reads_zero_horizontal": "'n horisontale afmeting hier sou 0 lees: die punte is in hierdie aansig bo mekaar. Gebruik eerder 'n vertikale of belynde afmeting",
+    "diagnostic.drawing_dimension_reads_zero_vertical": "'n vertikale afmeting hier sou 0 lees: die punte is in hierdie aansig langs mekaar. Gebruik eerder 'n horisontale of belynde afmeting"
+  },
   "ar": {
     "diagnostic.drawing_dimension_reads_zero_horizontal": "البُعد الأفقي هنا سيقرأ 0: النقطتان إحداهما فوق الأخرى في هذا المنظر. استخدم بُعدًا رأسيًا أو محاذيًا بدلًا منه",
     "diagnostic.drawing_dimension_reads_zero_vertical": "البُعد الرأسي هنا سيقرأ 0: النقطتان متجاورتان جنبًا إلى جنب في هذا المنظر. استخدم بُعدًا أفقيًا أو محاذيًا بدلًا منه",

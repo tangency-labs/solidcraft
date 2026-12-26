@@ -5,6 +5,12 @@
     "ui.agent_tool.assistant_send": "Send a prompt to an Assistant",
     "ui.agent_tool.assistant_stop": "Stop an Assistant's turn"
   },
+  "af": {
+    "ui.agent_tool.assistant_list": "Lys die Assistent-oortjies",
+    "ui.agent_tool.assistant_read": "Lees 'n Assistent se gesprek",
+    "ui.agent_tool.assistant_send": "Stuur 'n opdrag aan 'n Assistent",
+    "ui.agent_tool.assistant_stop": "Stop 'n Assistent se beurt"
+  },
   "ar": {
     "ui.agent_tool.assistant_list": "عرض تبويبات المساعد",
     "ui.agent_tool.assistant_read": "قراءة محادثة المساعد",

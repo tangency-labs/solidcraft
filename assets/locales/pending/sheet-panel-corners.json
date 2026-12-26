@@ -3,6 +3,10 @@
     "ui.sheet_panel_corners": "Sheet corners",
     "ui.sheet_panel_corners_tip": "Pick a flat sheet metal face to select its free outer corners instead of its boundary edges."
   },
+  "af": {
+    "ui.sheet_panel_corners": "Plaathoeke",
+    "ui.sheet_panel_corners_tip": "Kies 'n plat plaatmetaalvlak om sy vrye buitenste hoeke te kies in plaas van sy grensrande."
+  },
   "ar": {
     "ui.sheet_panel_corners": "زوايا الصفيحة",
     "ui.sheet_panel_corners_tip": "اختر وجهًا مستويًا من الصفيحة المعدنية لتحديد زواياه الخارجية الحرة بدلًا من حواف حدوده."

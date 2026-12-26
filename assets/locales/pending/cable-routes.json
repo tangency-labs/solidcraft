@@ -6,6 +6,13 @@
     "cmd.route_edit": "Edit Cable Route",
     "cmd.route_list": "List Cable Routes"
   },
+  "af": {
+    "cmd.route_accept": "Aanvaar Kabelinstallasie",
+    "cmd.route_create": "Nuwe Kabelroete",
+    "cmd.route_delete": "Vee Kabelroete uit",
+    "cmd.route_edit": "Wysig Kabelroete",
+    "cmd.route_list": "Lys Kabelroetes"
+  },
   "ar": {
     "cmd.route_accept": "قبول تثبيت الكابل",
     "cmd.route_create": "مسار كابل جديد",

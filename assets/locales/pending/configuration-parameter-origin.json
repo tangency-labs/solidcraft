@@ -1,4 +1,7 @@
 {
+  "af": {
+    "config.parameter_origin": "{parameter} ({feature}, {input})"
+  },
   "ar": {
     "config.parameter_origin": "{parameter} ({feature}، {input})"
   },
