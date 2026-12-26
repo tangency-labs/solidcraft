@@ -50,8 +50,8 @@ fn a_round_past_the_moved_edge_is_refused_where_it_is_named_a_fillet() {
     };
     let round = 720.0 + 160.0 * (1.0 - PI / 4.0);
     // the round's middle, at 45 degrees round its axis (38.1, 24)
-    let (dx, dz) = (4.0 * det::cos(PI / 4.0), 4.0 * det::sin(PI / 4.0));
-    let on_round = [38.1 - dx, 21.0, 24.0 - dz];
+    let off = 4.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let on_round = [38.1 - off, 21.0, 24.0 - off];
     for (named, by, refused) in [
         (false, 4.0, false),
         (true, 4.0, true),

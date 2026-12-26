@@ -745,7 +745,7 @@ fn call_with_copy(
             let d = p["distance"].as_f64().ok_or_else(|| bad("distance"))?;
             // (solidcraft#39445: the faces the application said a fillet made, where it named any)
             let fillets = match &p["fillets"] {
-                serde_json::Value::Null => Vec::new(),
+                Value::Null => Vec::new(),
                 named => faces(&mut s, named)?.0,
             };
             let proved = solidcore_ops::Contract::Proved;
