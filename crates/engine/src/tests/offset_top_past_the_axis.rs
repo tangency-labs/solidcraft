@@ -80,8 +80,9 @@ fn a_top_whose_circle_reaches_the_axis_moves_twice_as_if_drawn() {
 }
 
 /// A barrel, 30 high with a hole of 5: its wall an arc of radius `r` through (20, 0) and (20, 30),
-/// its centre 14.4 from the axis, 6.8, and past it. Moved in once, the wall of the last was already
-/// carried on straight.
+/// its centre 14.4 from the axis, 6.8, and past it. Up to 0.73.0 the wall of the last was carried on
+/// straight by a single move in; #38003 carries that one round, and the second move needs the first
+/// to be exact.
 #[test]
 fn a_barrel_wall_moves_as_if_drawn_wherever_its_arcs_centre_is() {
     for r in [16.0_f64, 20.0, 24.0, 40.0, 60.0] {
@@ -110,6 +111,53 @@ fn a_barrel_wall_moves_as_if_drawn_wherever_its_arcs_centre_is() {
                 let want = PI * (square - 750.0);
                 assert!(rel(volume(&mut s), want) < 1e-8, "{r} {steps:?} at {now}: {} not {want}", volume(&mut s));
             }
+        }
+    }
+}
+
+/// Two barrels whose arc's centre is past the axis, their walls moved out and then in by more: the
+/// first ends as wide as (26.863665, 0) and the second as (9.129255, 0). With the first move
+/// fitted, the first barrel was refused by 0.73.0 ("its surface opens across its seam") and is
+/// 0.00048 mm and 4e-7 of its volume off with #38003; the second is 0.00024 mm and 1.4e-7 off in
+/// both, without a message. The volumes are the closed form of a turned arc.
+#[test]
+fn a_wide_barrel_moved_out_and_in_ends_as_if_drawn() {
+    struct Barrel {
+        /// The wall's radius at its ends and at mid-height.
+        wall: [f64; 2],
+        bore: f64,
+        high: f64,
+        /// Each move, with the volume after it.
+        moves: [(f64, f64); 2],
+    }
+    let barrels = [
+        Barrel {
+            wall: [27.928_533_806_716_647, 28.280_007_902_358_033],
+            bore: 3.684_637_382_219_515_5,
+            high: 10.926_263_863_936_555,
+            moves: [(0.501_361_180_300_448_3, 27_740.815_528_65), (-1.557_227_748_205_771_7, 24_751.430_177_52)],
+        },
+        Barrel {
+            wall: [10.791_355_981_342_207, 11.600_300_640_429_367],
+            bore: 1.132_705_945_021_796_7,
+            high: 25.153_796_921_293_8,
+            moves: [(0.272_277_894_228_259_76, 10_544.072_965_74), (-1.920_448_236_999_463_8, 7_305.416_955_85)],
+        },
+    ];
+    for Barrel { wall: [end, middle], bore, high, moves } in barrels {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Q"}));
+        run(&mut s, "sketch.line", json!({"points": [[end, high], [bore, high], [bore, 0], [end, 0]]}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [end, 0], "through": [middle, high / 2.0], "end": [end, high]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"sketch": "Q", "axis": "Z", "angle": "360 deg", "body_name": "Barrel"}));
+        let mut now = middle;
+        for (d, want) in moves {
+            run(&mut s, "solid.offset_face", json!({"body": "Barrel", "faces": [at(now, high / 2.0)], "distance": d}));
+            now += d;
+            let what = format!("{middle} moved by {d}");
+            built(&s, &what);
+            assert!(rel(volume(&mut s), want) < 1e-8, "{what}: {} not {want}", volume(&mut s));
         }
     }
 }
