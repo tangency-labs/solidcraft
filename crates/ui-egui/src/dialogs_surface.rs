@@ -691,10 +691,11 @@ fn taper_leans(taper: &str) -> bool {
 }
 
 /// Whether a taper's text leans the walls with the design's parameters as they are now, as the
-/// command reads it: one written with a parameter that is zero does not. A text that is no angle
+/// command reads it (only exactly 0 is no taper): one written with a parameter that is zero does
+/// not. A text that is no angle
 /// counts as leaning, so the command gets it and says what is wrong.
 pub(crate) fn taper_leans_now(s: &solidcraft_engine::Session, taper: &str) -> bool {
-    s.doc.eval(taper, ValueKind::Angle).map_or(!taper.trim().is_empty(), |angle| angle.abs() > 1e-12)
+    s.doc.eval(taper, ValueKind::Angle).map_or(!taper.trim().is_empty(), |angle| angle != 0.0)
 }
 
 /// The ways a ruled surface leaves its edges (labels, and the `mode` parameter).

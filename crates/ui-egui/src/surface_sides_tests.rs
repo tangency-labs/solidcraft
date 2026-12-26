@@ -486,10 +486,11 @@ fn surface_extrude_saved_zero_taper_stays_when_the_direction_changes() {
 }
 
 /// A taper written with a parameter that is zero is a zero one too: it stays, as it was written,
-/// when Two Sides or Symmetric is chosen. With a parameter that leans the walls it goes.
+/// when Two Sides or Symmetric is chosen. With a parameter that leans the walls it goes,
+/// however little: the command takes no taper there but exactly 0.
 #[test]
 fn surface_extrude_saved_taper_of_a_zero_parameter_stays_when_the_direction_changes() {
-    for (angle, stays) in [("0 deg", true), ("5 deg", false)] {
+    for (angle, stays) in [("0 deg", true), ("5 deg", false), ("0.00000000000001 deg", false)] {
         for side in ["Two Sides", "Symmetric"] {
             let mut h = Harness::new();
             h.app.run("parameters.add", json!({"name":"Lean","expression":angle})).unwrap();
