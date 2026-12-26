@@ -4167,8 +4167,8 @@ fn requires_foreground_in_shared_session(req: &ControlRequest) -> bool {
     };
     let id = solidcraft_engine::find_command(cmd).map_or(cmd, |spec| spec.id);
     match id {
-        "document.activate" | "view.next_tab" | "view.previous_tab" | "doc.open" | "file.import" => true,
-        "file.new" => req.params.get("params").and_then(|p| p.get("new_tab")).and_then(Value::as_bool) == Some(true),
+        // A new design never takes the place of a background tab's: it opens in a tab of its own.
+        "document.activate" | "view.next_tab" | "view.previous_tab" | "doc.open" | "file.import" | "file.new" | "doc.recover" => true,
         _ => false,
     }
 }

@@ -362,7 +362,20 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
     // let the existing placement diagnostic explain the unavailable world.
     let was_empty = fit_command && !shows_only && history_may_fit && app.session.world_state().is_ok_and(|world| world.bodies.is_empty());
     app.docs.camera_recalled = false;
-    let r = app.run(id, params);
+    let mut params = params;
+    let opened_beside = REPLACES_DESIGN.contains(&fit_id) && crate::documents::assistant_leaves_shown_design(app);
+    if opened_beside {
+        if params.is_null() {
+            params = json!({});
+        }
+        if let Some(p) = params.as_object_mut() {
+            p.insert("new_tab".into(), json!(true));
+        }
+    }
+    let mut r = app.run(id, params);
+    if opened_beside && let Ok(Value::Object(reply)) = &mut r {
+        reply.insert("note".into(), json!(OPENED_BESIDE));
+    }
     // Update Links in a part edited in place reads the assembly around it too, as its button does.
     if r.is_ok() && is_command(Some(id), "component.update_links") && app.edit_in_place.active.is_some() {
         crate::edit_in_place::refresh(app);
@@ -422,7 +435,44 @@ const SWITCHES_DESIGN: [&str; 6] =
     ["component.edit_in_place", "component.finish_edit", "view.next_tab", "view.previous_tab", "document.activate", "document.close"];
 
 /// Commands that open a design in a tab of its own, and show it, when `new_tab` is true.
-const OPENS_A_TAB: [&str; 2] = ["file.new", "doc.open"];
+const OPENS_A_TAB: [&str; 3] = ["file.new", "doc.open", "doc.recover"];
+
+/// Commands that put another design in the shown one's place, in the same tab.
+const REPLACES_DESIGN: [&str; 2] = ["file.new", "doc.recover"];
+
+/// The `note` of a [`REPLACES_DESIGN`] command the Assistant sent that opened a tab instead.
+const OPENED_BESIDE: &str = "The design that was open stays open in its own tab, with its unsaved changes. This one opened in a new tab, and your \
+     next commands act on it.";
+
+/// Why a batch the Assistant sent is refused before any step runs: a step would put another design
+/// in the place of one with unsaved changes, the shown design's (`unsaved`) or those an earlier
+/// step made. Sent by itself, that step opens a tab of its own.
+fn batch_replaces_unsaved(steps: &[Value], unsaved: bool) -> Option<String> {
+    // A step that only reads leaves nothing unsaved.
+    let reads = |step: &Value| {
+        command(step).and_then(solidcraft_engine::find_command).is_some_and(|spec| spec.effect == solidcraft_engine::plugin::Effect::Read)
+    };
+    let changed = if unsaved { 0 } else { steps.iter().position(|step| !reads(step))? + 1 };
+    let (i, c) = steps
+        .iter()
+        .enumerate()
+        .skip(changed)
+        .filter(|(_, step)| switches_design(step).is_none())
+        .find_map(|(i, step)| REPLACES_DESIGN.into_iter().find(|id| is_command(command(step), id)).map(|c| (i, c)))?;
+    // The call to make next, whole: the command with its own parameters.
+    let params = steps[i].get("params").filter(|p| !p.is_null()).cloned().unwrap_or_else(|| json!({}));
+    let next = json!({"command": c, "params": params});
+    let (before, after) = if i == 0 {
+        ("Nothing ran. Next, call".to_string(), format!("steps 1 to {}", steps.len().saturating_sub(1)))
+    } else {
+        (format!("Nothing ran. Next, send steps 0 to {} as a batch if you still want them, then call", i - 1), format!("the steps after {i}"))
+    };
+    let after = if i + 1 == steps.len() { String::new() } else { format!(" Then send {after} as a batch.") };
+    Some(format!(
+        "engine.batch unavailable: step {i} would replace a design with unsaved changes. {before} `execute` with {next}: it opens a tab of its own, \
+         and your next commands act there.{after} Not allowed inside a batch, since it switches to another design"
+    ))
+}
 
 /// `command` names the command `id`, in any of the spellings the engine takes.
 fn is_command(command: Option<&str>, id: &str) -> bool {
@@ -486,6 +536,13 @@ fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
     }
     if app.services.persist_design.is_some() && steps.iter().any(|step| save_command(step).is_some()) {
         return err("send file.save or file.save_as as a standalone command to wait for browser storage");
+    }
+    // Before the panel steps, which can run one by one: the steps after a new tab would run in the
+    // design that is shown, not in the new one.
+    if crate::agent_chat::dispatching_turn(app).is_some()
+        && let Some(why) = batch_replaces_unsaved(steps, crate::documents::assistant_leaves_shown_design(app))
+    {
+        return err(why);
     }
     let panels = steps.iter().filter(|step| command(step).is_some_and(solidcraft_engine::panels::commands::is_command)).count();
     if panels > 0 {

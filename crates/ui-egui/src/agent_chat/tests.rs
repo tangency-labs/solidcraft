@@ -3164,6 +3164,8 @@ fn an_agents_new_design_keeps_its_conversation_and_continues() {
         app.agent_chat.tools_rx = Some(rx);
         app.preferences.ai_permissions = agents::Mode::All;
         app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+        // Nothing to lose, so the new design takes this one's place.
+        app.session.mark_saved();
         send(&mut app, &ctx, "create another design".into());
         let active = app.agent_chat.turn.as_ref().unwrap().active.clone();
         app.ui.agent_cursor.show = animate;
@@ -3727,6 +3729,119 @@ fn shared_session_allows_edit_in_place_and_finish_edit_mid_turn() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An agent's New Design never takes the place of unsaved changes (#37034): the design stays in its
+/// tab, the new one opens in a tab of its own, brought to the front or not, and the agent goes on
+/// there, as often as it starts another. Nothing is asked of an agent program.
+#[test]
+fn an_agents_new_design_leaves_unsaved_changes_in_their_own_tab() {
+    for follow in [true, false] {
+        for params in [json!({}), json!({"name": "Other", "new_tab": false}), Value::Null] {
+            let (mut app, script, ctx) = app_with_script();
+            let (tx, rx) = channel();
+            app.agent_chat.tools_rx = Some(rx);
+            app.preferences.agent_follow_opened_tabs = follow;
+            app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+            let (mine, before) = (app.session.document_id.clone(), app.session.doc.clone());
+            send(&mut app, &ctx, "start another design".into());
+            app.agent_chat.running_kind = Some(agents::Kind::Acp);
+            for made in 1..=2 {
+                let reply = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "FILE.NEW", "params": params.clone()}));
+                assert_eq!(reply["ok"], true, "follow {follow} {params}: {reply}");
+                assert!(reply["result"]["note"].as_str().is_some_and(|n| n.contains("unsaved changes")), "{reply}");
+                assert_eq!(app.docs.count(), 1 + made, "follow {follow} {params}");
+                let reply = chat_tool(&mut app, &tx, &ctx, "engine.execute", boxed(30.0));
+                assert_eq!(reply["ok"], true, "the agent goes on in the new design: {reply}");
+            }
+            assert!(app.agent_chat.held.is_empty(), "nothing was asked");
+            assert_eq!(app.docs.active == 0, !follow, "the person keeps the tab they are on unless they follow the agent");
+            ended(&script, "");
+            poll(&mut app, &ctx);
+            let designs = crate::documents::open_sessions(&app);
+            let kept = designs.iter().find(|s| s.document_id == mine).expect("the design is still open");
+            assert!(Arc::ptr_eq(&kept.doc, &before) && kept.is_dirty(), "with its unsaved changes");
+            assert_eq!(designs.iter().map(|s| s.doc.features.len()).collect::<Vec<_>>(), [1, 1, 1], "follow {follow}");
+        }
+    }
+}
+
+/// A batch cannot go on in another tab, so one that would replace unsaved changes is refused
+/// before any step runs, and says what to send instead.
+#[test]
+fn an_agents_batch_never_replaces_unsaved_changes() {
+    let new_design = json!({"command": "file.new", "params": {"name": "Other"}});
+    let panel = json!({"command": "layout.get"});
+    // With a panel step and no rollback the steps would run one by one, those after the new tab in
+    // the design that is shown.
+    for (dirty, rollback, steps) in [
+        (true, true, json!([new_design, boxed(0.0)])),
+        (false, true, json!([boxed(0.0), new_design])),
+        (true, false, json!([panel, new_design, boxed(0.0)])),
+    ] {
+        let (mut app, _script, ctx) = app_with_script();
+        app.preferences.agent_follow_opened_tabs = rollback;
+        let (tx, rx) = channel();
+        app.agent_chat.tools_rx = Some(rx);
+        app.preferences.ai_permissions = agents::Mode::All;
+        app.run("solid.box", boxed(60.0)["params"].clone()).unwrap();
+        if !dirty {
+            app.session.mark_saved();
+        }
+        let before = app.session.doc.clone();
+        send(&mut app, &ctx, "start another design".into());
+        let reply = chat_tool(&mut app, &tx, &ctx, "engine.batch", json!({"commands": steps, "rollback": rollback}));
+        assert_eq!(reply["ok"], false, "{reply}");
+        let error = reply["error"].as_str().unwrap();
+        // The exact next call, and the end the MCP server knows a change of design by.
+        assert!(error.contains(r#"`execute` with {"command":"file.new","params":{"name":"Other"}}"#), "{error}");
+        assert!(error.starts_with("engine.batch unavailable:") && error.ends_with("switches to another design"), "{error}");
+        assert!(Arc::ptr_eq(&app.session.doc, &before) && app.docs.count() == 1);
+    }
+    // A step that only reads leaves a saved design saved: the batch runs in its tab.
+    let (mut app, _script, ctx) = app_with_script();
+    let (tx, rx) = channel();
+    app.agent_chat.tools_rx = Some(rx);
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.run("solid.box", boxed(60.0)["params"].clone()).unwrap();
+    app.session.mark_saved();
+    send(&mut app, &ctx, "start another design".into());
+    let steps = json!([{"command": "inspect.measure"}, new_design, boxed(0.0)]);
+    let reply = chat_tool(&mut app, &tx, &ctx, "engine.batch", json!({"commands": steps}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!((app.docs.count(), app.session.doc.features.len()), (1, 1));
+}
+
+/// Recovering an autosaved design opens it beside unsaved changes too.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_agents_recovered_design_opens_beside_unsaved_changes() {
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-chat-recover-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut crashed = solidcraft_engine_app::session();
+    for x in [0.0, 20.0] {
+        crashed.execute("solid.box", &boxed(x)["params"]).unwrap();
+    }
+    let mut autosave = solidcraft_engine::recovery::Autosaver::new(&dir, std::time::Duration::ZERO).unwrap();
+    autosave.save(&crashed).unwrap();
+    drop(autosave);
+    let id = solidcraft_engine::recovery::orphans(&dir).first().expect("an autosaved design").id.clone();
+
+    let (mut app, _script, ctx) = app_with_script();
+    let (tx, rx) = channel();
+    app.agent_chat.tools_rx = Some(rx);
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+    let before = app.session.doc.clone();
+    send(&mut app, &ctx, "recover my design".into());
+    let reply =
+        chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "doc.recover", "params": {"dir": dir, "id": id}, "allow_paths": [&dir]}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    let designs = crate::documents::open_sessions(&app);
+    assert_eq!(designs.iter().map(|s| s.doc.features.len()).collect::<Vec<_>>(), [1, 2]);
+    assert!(Arc::ptr_eq(&designs[0].doc, &before) && designs[0].is_dirty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn an_agents_failed_new_design_batch_restores_its_undo_boundary() {
     let (mut app, script, ctx) = app_with_script();
@@ -3736,6 +3851,7 @@ fn an_agents_failed_new_design_batch_restores_its_undo_boundary() {
     app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
     send(&mut app, &ctx, "try another design".into());
     assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", boxed(20.0))["ok"], true);
+    app.session.mark_saved();
     let before = app.session.doc.clone();
     let response = chat_tool(
         &mut app,
@@ -14751,8 +14867,8 @@ fn format_usage_reflects_claude_auto_compact_window_and_keeps_model_window_in_to
     assert!(tip.contains("Context window: 200000"), "{tip}");
 }
 
-/// An agent program's New Design waits for the user while the design has unsaved changes, and a
-/// denied one leaves the design as it was; without changes it runs at once (#37034).
+/// An agent program's Revert to Saved waits for the user while the design has unsaved changes, and
+/// a denied one leaves the design as it was (#37034).
 #[test]
 fn an_agent_program_asks_before_replacing_unsaved_changes() {
     let (mut app, _script, ctx) = app_with_script();
@@ -14760,13 +14876,9 @@ fn an_agent_program_asks_before_replacing_unsaved_changes() {
     app.agent_chat.running_kind = Some(agents::Kind::Acp);
     let (tx, rx) = channel();
     app.agent_chat.tools_rx = Some(rx);
-    send(&mut app, &ctx, "start a new design".into());
-    let new_design = json!({"command": "file.new"});
-    // An empty design has nothing to lose.
-    assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", new_design.clone())["ok"], true);
-    assert!(app.agent_chat.held.is_empty());
+    send(&mut app, &ctx, "go back to the saved file".into());
     assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", boxed(0.0))["ok"], true);
-    let reply = ask(&tx, "engine.execute", new_design);
+    let reply = ask(&tx, "engine.execute", json!({"command": "file.revert_saved"}));
     pump_tools(&mut app);
     app.drain_control(&ctx);
     assert_eq!(app.agent_chat.held.len(), 1, "one question");
