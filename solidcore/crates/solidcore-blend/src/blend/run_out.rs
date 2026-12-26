@@ -49,7 +49,7 @@ use crate::blend::carried_face::{face_normal_at, plane_normal};
 use crate::blend::chamfer_section;
 use crate::blend::chamfer_side::outward;
 use crate::blend::fill_past_rim::exact_implicit_of;
-use crate::blend::fillet_executive::session::edge_section;
+use crate::blend::fillet_executive::session::{edge_section, lean};
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::blend::straight_wedge::{
     flat_wedge, straight_along, straight_wedge, StraightWedge, CORNER,
@@ -57,11 +57,11 @@ use crate::blend::straight_wedge::{
 use crate::error::SolidError;
 use crate::eval::Frame;
 use crate::geom::extent3d::Extent3d;
-use crate::geom::tol::{brep_approx_tol_3d, brep_zone_tol_3d, SmallTopoType};
+use crate::geom::tol::{brep_approx_tol_3d, brep_zone_tol_3d, leans_within, SmallTopoType};
 use crate::math::det;
 use crate::math::Vec2;
 use crate::math::EFF_ZERO;
-use crate::prism::profile::{halves, height, point_of, Loop2, Region2, Seg2, H2};
+use crate::prism::profile::{axes, halves, height, point_of, Loop2, Region2, Seg2, H2};
 use crate::prism::sheet::planar_face_regions;
 use crate::query::api_queries::{edge_bounding_box, face_bounding_box};
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
@@ -432,6 +432,8 @@ pub struct BandFace {
     pub across: [f64; 2],
     /// How far in from the edge the band runs.
     pub width: f64,
+    /// Whether the blend takes the face whole: the narrow one a round runs past.
+    pub taken: bool,
 }
 
 impl RunOut {
@@ -489,29 +491,27 @@ impl RunOut {
         };
         let deep = 4.0 * self.reach;
         let past = self.side.map(|s| s.width);
-        [
-            (self.bands[0].or(past), i0, i1),
-            (self.bands[1].or(past), i1, i0),
-        ]
-        .into_iter()
-        .filter_map(|(band, i, other)| {
-            Some(BandFace {
-                frame: Frame {
-                    origin: [self.origin.x, self.origin.y, self.origin.z],
-                    x_axis: [along.x, along.y, along.z],
-                    y_axis: [i.x, i.y, i.z],
-                },
-                // the material of a convex edge lies on the other face's side of this one
-                outside: if along.cross(i).dot(other) < 0.0 {
-                    [0.0, deep]
-                } else {
-                    [-deep, 0.0]
-                },
-                across: [-deep, deep],
-                width: band?,
+        [(self.bands[0], i0, i1), (self.bands[1], i1, i0)]
+            .into_iter()
+            .filter_map(|(band, i, other)| {
+                Some(BandFace {
+                    frame: Frame {
+                        origin: [self.origin.x, self.origin.y, self.origin.z],
+                        x_axis: [along.x, along.y, along.z],
+                        y_axis: [i.x, i.y, i.z],
+                    },
+                    // the material of a convex edge lies on the other face's side of this one
+                    outside: if along.cross(i).dot(other) < 0.0 {
+                        [0.0, deep]
+                    } else {
+                        [-deep, 0.0]
+                    },
+                    across: [-deep, deep],
+                    width: band.or(past)?,
+                    taken: band.is_none(),
+                })
             })
-        })
-        .collect()
+            .collect()
     }
 }
 
@@ -579,6 +579,62 @@ pub fn regions_in_plane(
     frame: &Frame,
     tolerance: f64,
 ) -> Result<Vec<Region2>> {
+    let there = faces_in_plane(k, b, frame, tolerance)?;
+    Ok(planar_face_regions(k, b, frame, tolerance, |f, _| Ok(there.contains(&f)))?.regions)
+}
+
+/// Whether what `b` has standing on `frame`'s plane rises square to it: the walls beside its faces
+/// in the plane, carried on `depth` along the plane's normal, stay within the body's tolerance of
+/// their own way. A boss that leans does not: its walls carried straight on would have a kink.
+///
+/// # Errors
+/// The kernel's errors from the topology walk and the walls' normals.
+pub fn stands_square(
+    k: &Kernel,
+    b: &mut Brep,
+    frame: &Frame,
+    depth: f64,
+    tolerance: f64,
+) -> Result<bool> {
+    let (_, _, _, up) = axes(frame);
+    let within = brep_approx_tol_3d(k, b, SmallTopoType::NormalSize);
+    let there = faces_in_plane(k, b, frame, tolerance)?;
+    for &f in &there {
+        for e in face_edges(b, f)? {
+            for wall in edge::faces(b, e, None)? {
+                if !there.contains(&wall) && !leans_within(lean(k, b, wall, up)?, depth, within) {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// The holes of `footprint`, a boss's region in its face's plane, that are bores running on into the
+/// part, told from a ring's by `face`, the regions of the part's own faces in that plane: inside a
+/// ring the face goes on, its outer loop through the ring's corners.
+#[must_use]
+pub fn bores_in(footprint: &Region2, face: &[Region2], tolerance: f64) -> Vec<Loop2> {
+    let corners =
+        |l: &Loop2| -> Vec<crate::math::Point2> { l.segs.iter().map(Seg2::start).collect() };
+    let goes_on = |hole: &Loop2| {
+        let rim = corners(hole);
+        face.iter().any(|r| {
+            corners(&r.outer)
+                .iter()
+                .any(|p| rim.iter().any(|q| (*p - *q).length() <= tolerance))
+        })
+    };
+    let bores = footprint.holes.iter().filter(|&h| !goes_on(h));
+    bores.cloned().collect()
+}
+
+/// The flat faces of `b` that lie in `frame`'s plane within `tolerance`.
+///
+/// # Errors
+/// The kernel's errors from the topology walk.
+fn faces_in_plane(k: &Kernel, b: &mut Brep, frame: &Frame, tolerance: f64) -> Result<Vec<FaceId>> {
     let mut there = Vec::new();
     for f in b.face_list().to_vec() {
         let mut level = true;
@@ -592,7 +648,7 @@ pub fn regions_in_plane(
             there.push(f);
         }
     }
-    Ok(planar_face_regions(k, b, frame, tolerance, |f, _| Ok(there.contains(&f)))?.regions)
+    Ok(there)
 }
 
 /// A slab of the part behind one of a concave edge's faces, square to that face's outward

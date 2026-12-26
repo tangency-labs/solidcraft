@@ -11600,7 +11600,10 @@ fn blend_running_out(
         {
             match leaving_what_stands(out, &blended, &pieces, p, whole.is_some()) {
                 Ok(Some(standing)) => blended = standing,
-                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+                Err(
+                    e
+                    @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::BandFeatureLost { .. }),
+                ) => return Err(e),
                 Err(_) if whole.is_some() => return Ok(None),
                 Ok(None) | Err(_) => {}
             }
@@ -12545,7 +12548,8 @@ fn pieces_between_ends(
 /// bridge's other foot holds it).
 ///
 /// # Errors
-/// The kernel's errors from the counts, the prisms, the booleans and the classification.
+/// [`Error::BandFeatureLost`] for a boss that leans on the wall of a low step the round takes whole;
+/// the kernel's errors from the counts, the prisms, the booleans and the classification.
 fn leaving_what_stands(
     out: &Body,
     cut: &Body,
@@ -12553,6 +12557,7 @@ fn leaving_what_stands(
     p: &solidcore::blend::run_out::RunOut,
     keep_all: bool,
 ) -> Result<Option<Body>> {
+    use solidcore::blend::run_out::{bores_in, regions_in_plane, stands_square};
     use solidcore::prism::profile::{Loop2, Region2, Seg2};
     use solidcore::Point2 as P;
     let loose = cut.solid_count()?;
@@ -12589,10 +12594,29 @@ fn leaving_what_stands(
         let Some(standing) = standing else {
             continue;
         };
-        let footprints = with_body("leaving_what_stands", &standing, |k, b| {
-            solidcore::blend::run_out::regions_in_plane(k, b, &f.frame, p.tolerance)
-                .map(Ok::<_, Error>)
+        let (mut footprints, square) = with_body("leaving_what_stands", &standing, |k, b| {
+            let there = regions_in_plane(k, b, &f.frame, p.tolerance)?;
+            let square = !f.taken || stands_square(k, b, &f.frame, p.reach, p.tolerance)?;
+            Ok(Ok::<_, Error>((there, square)))
         })??;
+        if let (false, Some(s)) = (square, footprints.iter().find_map(|r| r.outer.segs.first())) {
+            // (its walls are not carried on along their own lean yet)
+            let at = solidcore::prism::profile::to_world(&f.frame, s.start(), 0.0);
+            return Err(Error::BandFeatureLost {
+                kind: BandFeatureKind::Boss,
+                at: [at.x, at.y, at.z],
+            });
+        }
+        if f.taken && footprints.iter().any(|r| !r.holes.is_empty()) {
+            // a bore in the boss ends in the part where it did, not at the round
+            let face = with_body("leaving_what_stands", &out.copy()?, |k, b| {
+                regions_in_plane(k, b, &f.frame, p.tolerance).map(Ok::<_, Error>)
+            })??;
+            for footprint in &mut footprints {
+                let bores = bores_in(footprint, &face, p.tolerance);
+                footprint.holes.retain(|h| !bores.contains(h));
+            }
+        }
         // the layer first, so no side of what stands is left for its column's sides to meet
         if !footprints.is_empty() {
             kept.push(past(f.across)?);
