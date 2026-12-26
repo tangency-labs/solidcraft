@@ -17346,6 +17346,39 @@ fn app_header(h: &crate::scenario::Harness, instance: &str) -> egui::Pos2 {
 }
 
 #[test]
+fn open_extrude_stays_clear_of_the_parts_library_when_switching_to_arabic() {
+    use crate::dialogs::Kind;
+    use serde_json::json;
+
+    let mut h = production_content_harness(false, false);
+    h.app.preferences.language = "en".into();
+    h.call("ui.resize", json!({"width":1280,"height":720}));
+    h.app.run("view.parts_library", json!({"visible":true})).unwrap();
+    h.frames(4);
+    h.app.start("solid.extrude");
+    h.frames(4);
+    let dialog = h.app.viewport.dialog_rect.unwrap();
+    for id in ["parts-library", "browser"] {
+        assert!(egui_rect(app_card(&h, id).outer).right() <= dialog.left());
+    }
+    let tool = h.app.dialog.as_mut().unwrap();
+    let opened = tool.opened;
+    let Kind::Extrude { distance, .. } = &mut tool.kind else { panic!("expected Extrude") };
+    *distance = "17 mm".into();
+
+    h.app.preferences.language = "ar".into();
+    h.frames(4);
+    let dialog = h.app.viewport.dialog_rect.unwrap();
+    for id in ["parts-library", "browser"] {
+        let panel = egui_rect(app_card(&h, id).outer);
+        assert!(dialog.right() <= panel.left(), "Extrude {dialog:?} must stay left of {id} {panel:?}");
+    }
+    let tool = h.app.dialog.as_ref().unwrap();
+    assert_eq!(tool.opened, opened);
+    assert!(matches!(&tool.kind, Kind::Extrude { distance, .. } if distance == "17 mm"));
+}
+
+#[test]
 fn browser_history_and_parts_library_float_where_let_go_dock_again_resize_and_restore() {
     for scale in [1.0, 1.5] {
         let mut h = production_content_harness(false, false);

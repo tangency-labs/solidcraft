@@ -275,13 +275,32 @@ pub(crate) fn tool_drag_rect(app: &SolveApp, placement: Rect) -> Rect {
     bounds
 }
 
-/// Keep a newly opened editor beside the visible Sketch Options panel.
+/// Keep editors clear of Sketch Options and the dock containing the Parts library.
 pub(crate) fn editor_space(app: &SolveApp, mut viewport: Rect) -> Rect {
+    use solidcraft_engine::panels::PhysicalEdge;
+
+    let gap = Container::for_layout(app.ui.layout, Surface::Feature).gap();
+    // Changing language can move the library and Browser together while a tool is open.
+    if let Some(frame) = app.universal_panel_frame()
+        && let Some(library) = frame
+            .layout
+            .sections
+            .iter()
+            .find(|s| s.tabs.iter().any(|tab| tab.instance.0 == "parts-library") || s.hidden_tabs.iter().any(|id| id.0 == "parts-library"))
+        && frame.layout.direction.edge(library.zone).ok() == Some(PhysicalEdge::Right)
+    {
+        for section in frame.layout.sections.iter().filter(|s| s.zone == library.zone) {
+            let bounds = crate::panel_runtime::egui_rect(section.outer);
+            let right = bounds.left() - gap;
+            if bounds.intersects(viewport) && right >= viewport.left() + crate::frame::DIALOG_MIN_W {
+                viewport.max.x = right;
+            }
+        }
+    }
     if let Some(palette) = app.viewport.palette_rect
         && palette.intersects(viewport)
         && palette.center().x >= viewport.center().x
     {
-        let gap = Container::for_layout(app.ui.layout, Surface::Feature).gap();
         let right = palette.left() - gap;
         if right > viewport.center().x {
             viewport.max.x = viewport.right().min(right);
