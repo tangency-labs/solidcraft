@@ -9,7 +9,8 @@
 //!
 //! The caller gives each face's analytic surface ([`Analytic`], `None` for any other) with
 //! the plane and the pull ([`Pull`]). [`faces_on_side`] reads the body too, [`faces_on_plane`]
-//! its box; [`lie`] and [`full_round`] read the surfaces alone.
+//! its box; [`lie`] and [`full_round`] read the surfaces alone. [`normals_past`] asks, face by
+//! face, whether a face's normals truly turn past an angle from the pull somewhere on it.
 //!
 //! Upstream: none (not in SMLib).
 //!
@@ -17,6 +18,7 @@
 //! |------|----------|
 //! | [`faces_on_side`], [`FaceFacts`], [`Catch`], [`Tangent`], [`Pull`], [`Face`] | (none) |
 //! | [`lie`], [`Lie`], [`Shape`], [`faces_on_plane`], [`faces_in_plane`], [`InPlane`], [`full_round`] | (none) |
+//! | [`normals_past`] | (none) |
 //!
 //! Deviations: no upstream counterpart.
 
@@ -27,7 +29,9 @@ use crate::query::api_queries::{
     brep_bounding_box, closest_to_members, face_normal_at_uv, face_parameters_at_point, Probe,
 };
 use crate::query::brep::{face_hits, Ray};
-use crate::query::face_normal_angle::normal_angle_interval_on_arc;
+use crate::query::face_normal_angle::{
+    normal_angle_interval_on_arc, normal_angle_past, NormalPast,
+};
 use crate::query::same_surface::{same_surface, Analytic};
 use crate::topology::face::p2::outer_faceuse;
 use crate::topology::topology_traverser::face_edges;
@@ -92,8 +96,11 @@ pub enum Lie {
     Along,
     /// A plane square to the pull.
     Across,
-    /// A cylinder, cone or torus whose axis lies in the plane, or a sphere centred on it: the
-    /// plane cuts it through its axis or centre, so its two halves pull apart freely.
+    /// A cylinder, cone or torus whose axis lies in the plane, a torus about an axis along the
+    /// pull centred on the plane (cut along its tube's core circle) with its material inside its
+    /// tube, or a sphere centred on it: the plane cuts it through its axis or centre, so its two
+    /// halves pull apart freely. ([`lie`] reads the surface alone, so it gives this for such a
+    /// torus whatever side its material is on; [`faces_on_side`] reads the material too.)
     CutThroughAxis,
     /// A cylinder whose axis is square to the pull, off the plane.
     RoundAcross,
@@ -132,7 +139,10 @@ pub enum Catch {
     /// material can be missed.
     Overhang,
     /// A cylinder whose axis is square to the pull or at a slant to it, with the material
-    /// outside it: a hole or an inside round not square to the parting plane.
+    /// outside it: a hole or an inside round not square to the parting plane; or a cone, torus or
+    /// sphere the plane cuts through its axis or centre with the material outside it (a torus
+    /// about an axis in the plane: one about the pull with its material outside its tube is
+    /// [`Lie::Other`] and caught by nothing, as [`faces_on_side`] reads it).
     Hole,
     /// An outside cylinder whose axis is square to the pull (a boss, a lug) with part of it
     /// facing straight back at the plane: the point of its surface whose normal is against the
@@ -241,6 +251,13 @@ pub fn lie(surface: Option<&Analytic>, pull: &Pull) -> Lie {
         Some(&Analytic::Torus { centre, axis, .. }) if across(axis, n) && pull.on(centre) => {
             Lie::CutThroughAxis
         }
+        // a torus about an axis along the pull, centred on the plane: the plane cuts its tube
+        // along its core circle (a revolved bend parted through its middle), so each half's
+        // normals turn from square to the pull at the cut to along it, as a cylinder's do cut
+        // through its axis
+        Some(&Analytic::Torus { centre, axis, .. }) if along(axis, n) && pull.on(centre) => {
+            Lie::CutThroughAxis
+        }
         Some(&Analytic::Sphere { centre, .. }) if pull.on(centre) => Lie::CutThroughAxis,
         _ => Lie::Other,
     }
@@ -297,6 +314,44 @@ impl InPlane {
     pub const fn count(&self) -> usize {
         self.along + self.against + self.unread
     }
+}
+
+/// Whether each face of `faces` has an outward normal that turns more than `angle` (radians,
+/// within `0..=pi`) from `direction` anywhere on it, with a point where it does, in order
+/// ([`normal_angle_past`]): for telling a face that truly leans back past a threshold (a point
+/// of it does, proved) from one whose proved interval only reaches past it. `None` for a face
+/// where neither is proved or whose outer use is unknown. A cancel stops it between faces.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a direction with no length, an angle outside `0..=pi` or
+/// a number that is not finite; a cancel, and those of [`normal_angle_past`].
+pub fn normals_past(
+    k: &mut Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    direction: Vec3,
+    angle: f64,
+) -> Result<Vec<Option<NormalPast>>> {
+    // any length, however small: only its sense counts ([`normal_angle_past`] scales it)
+    let finite = direction.x.is_finite() && direction.y.is_finite() && direction.z.is_finite();
+    let some = direction.x != 0.0 || direction.y != 0.0 || direction.z != 0.0;
+    if !(finite && some && angle.is_finite() && (0.0..=core::f64::consts::PI).contains(&angle)) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a direction with no length, an angle outside a half turn, or a number not finite",
+        ));
+    }
+    let mut out = Vec::new();
+    for &f in faces {
+        k.check_cancelled(OP)?;
+        let Some(fu) = answer(outer_faceuse(b, f))?.flatten() else {
+            out.push(None);
+            continue;
+        };
+        out.push(normal_angle_past(k, b, f, fu, direction, angle)?);
+    }
+    Ok(out)
 }
 
 /// The faces of `faces` (a body's, with their surfaces) in the plane `pull` starts from, as
@@ -564,7 +619,7 @@ fn no_answer(e: &SolidError) -> bool {
 /// The outward unit normal of face `f` of `b` at `p`, a point of it (within the body's zone
 /// tolerance and the face's own): exact, from the face's surface. `None` for a point off the
 /// face, and where the kernel gives none (a pole, a face with material on both sides).
-fn normal_at(k: &Kernel, b: &mut Brep, f: FaceId, p: Point3) -> Result<Option<Vec3>> {
+pub fn normal_at(k: &Kernel, b: &mut Brep, f: FaceId, p: Point3) -> Result<Option<Vec3>> {
     let tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
     let Ok(face) = b.face(f) else { return Ok(None) };
     let face_tol = zone_tol3d(k, face.tolerance);
@@ -709,7 +764,8 @@ fn across_the_pull(
 
 /// For face `f` on the cylinder (`origin`, `axis`) whose axis runs at a slant to the pull (neither
 /// along nor square to it): a hole or an inside round ([`Catch::Hole`], the material outside it),
-/// else nothing found.
+/// else nothing found. Also read for a cone about its apex whose axis the parting plane holds: the
+/// outward normal at a point of the face pointing toward the axis.
 fn slanted_hole(
     k: &mut Kernel,
     b: &mut Brep,
@@ -725,6 +781,96 @@ fn slanted_hole(
     let off = at - origin;
     let out = off - axis * off.dot(axis);
     Ok(if normal.dot(out) < 0.0 {
+        Catch::Hole
+    } else {
+        Catch::Free
+    })
+}
+
+/// For face `f` on the torus (`centre`, `axis` along the pull, `major` its ring's radius): an inside round
+/// ([`Catch::Hole`], the material outside its tube: a groove, a round on an inside edge), from the
+/// outward normal at a point of it against the direction from the tube's core circle to it; else
+/// nothing found.
+fn inside_torus(
+    k: &mut Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    (centre, axis, major): (Point3, Vec3, f64),
+) -> Result<Catch> {
+    let Some(axis) = unit(axis) else {
+        return Ok(Catch::Free);
+    };
+    let Some((at, normal)) = normal_near(k, b, f, centre)? else {
+        return Ok(Catch::Free);
+    };
+    let off = at - centre;
+    let Some(round) = unit(off - axis * off.dot(axis)) else {
+        return Ok(Catch::Free);
+    };
+    let core = centre + round * major;
+    Ok(if normal.dot(at - core) < 0.0 {
+        Catch::Hole
+    } else {
+        Catch::Free
+    })
+}
+
+/// For face `f` on the torus (`centre`, `axis` in the parting plane, `major` and `minor` its
+/// radii): a hole ([`Catch::Hole`]) where its outward normal turns toward the axis, more than
+/// square to it by [`SQUARE`], at the face's point nearest the axis or at its point farthest from
+/// it (toward the first); else nothing found. Each half draws where the normal points away from
+/// the axis, as a cylinder's does, whatever side of the tube the material is on (a groove on a
+/// shaft draws; a round inside a bore doesn't). Two points, as a round's tangent edge, where the
+/// normal is square to the axis, can be either one: a round on a shaft's end edge is nearest the
+/// axis there and farthest from it on the shaft's side.
+fn torus_about_an_axis_in_the_plane(
+    k: &mut Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    (centre, axis, major, minor): (Point3, Vec3, f64, f64),
+) -> Result<Catch> {
+    let Some(axis) = unit(axis) else {
+        return Ok(Catch::Free);
+    };
+    // the direction out from the axis at `at`, and whether `normal` there leans toward the axis
+    let out = |at: Point3| {
+        let off = at - centre;
+        unit(off - axis * off.dot(axis))
+    };
+    let leans_in = |at: Point3, normal: Vec3| out(at).is_some_and(|o| normal.dot(o) < -SQUARE);
+    let Some((at, normal)) = normal_near(k, b, f, centre)? else {
+        return Ok(Catch::Free);
+    };
+    if leans_in(at, normal) {
+        return Ok(Catch::Hole);
+    }
+    let Some(way) = out(at) else {
+        return Ok(Catch::Free);
+    };
+    // well outside the ring, along the axis where `at` is and out the way it lies
+    let reach = 4.0 * (major.abs() + minor.abs());
+    if !reach.is_finite() {
+        return Ok(Catch::Free);
+    }
+    let far = centre + axis * (at - centre).dot(axis) + way * reach;
+    let Some((at, normal)) = normal_near(k, b, f, far)? else {
+        return Ok(Catch::Free);
+    };
+    Ok(if leans_in(at, normal) {
+        Catch::Hole
+    } else {
+        Catch::Free
+    })
+}
+
+/// For face `f` on the sphere about `centre`: a hollow ([`Catch::Hole`], the material outside
+/// it), from the outward normal at a point of it against the direction from the centre to it;
+/// else nothing found.
+fn inside_sphere(k: &mut Kernel, b: &mut Brep, f: FaceId, centre: Point3) -> Result<Catch> {
+    let Some((at, normal)) = normal_near(k, b, f, centre)? else {
+        return Ok(Catch::Free);
+    };
+    Ok(if normal.dot(at - centre) < 0.0 {
         Catch::Hole
     } else {
         Catch::Free
@@ -787,7 +933,48 @@ pub fn faces_on_side(
             Some(&Analytic::Cylinder { origin, axis, .. }) if !along(axis, p) => {
                 slanted_hole(k, b, face.face, (origin, axis))?
             }
+            // a cone, torus or sphere the plane cuts through its axis or centre: a hole or an
+            // inside round (the material outside it) leans back at the plane on each side, so it
+            // has no natural draft (#35612 QA)
+            Some(&Analytic::Cone { apex, axis, .. }) if lie == Lie::CutThroughAxis => {
+                slanted_hole(k, b, face.face, (apex, axis))?
+            }
+            // A torus about an axis along the pull (a ring lying in the plane) leans back where
+            // its material is outside its tube; one about an axis in the plane (a groove on a
+            // shaft parted through its axis, a shoulder's round) leans back where its normal
+            // points toward that axis, as a cylinder's does, whatever side of its tube the
+            // material is on: a groove on a shaft draws, a round inside a bore doesn't.
+            Some(&Analytic::Torus {
+                centre,
+                axis,
+                major,
+                minor,
+            }) if lie == Lie::CutThroughAxis => {
+                if along(axis, p) {
+                    inside_torus(k, b, face.face, (centre, axis, major))?
+                } else {
+                    torus_about_an_axis_in_the_plane(k, b, face.face, (centre, axis, major, minor))?
+                }
+            }
+            Some(&Analytic::Sphere { centre, .. }) if lie == Lie::CutThroughAxis => {
+                inside_sphere(k, b, face.face, centre)?
+            }
             _ => Catch::Free,
+        };
+        // A torus about an axis along the pull, centred on the plane, with its material outside
+        // its tube (a groove round a post, the inside of a ring), leans back at the plane on each
+        // side, and no core along an axis frees it: its halves don't pull apart, so it isn't cut
+        // through its axis in that sense. It is read as it was before a ring lying in the plane
+        // (material inside its tube) was cut through its axis: [`Lie::Other`], with nothing
+        // found to catch it, so Parting Draft refuses it as the releases do (a round that can't
+        // follow the drafted walls).
+        let (lie, catch) = match surface {
+            Some(&Analytic::Torus { axis, .. })
+                if lie == Lie::CutThroughAxis && catch == Catch::Hole && along(axis, p) =>
+            {
+                (Lie::Other, Catch::Free)
+            }
+            _ => (lie, catch),
         };
         let mut tangents = Vec::new();
         if let Some(a) = surface {
@@ -953,6 +1140,32 @@ mod tests {
         });
         assert_eq!(lie(ball), Lie::CutThroughAxis);
         assert_eq!(lie(None), Lie::Other);
+    }
+
+    /// #35612 (QA, 12-21): a torus about an axis along the pull, centred on the plane (a bend
+    /// revolved about z, parted on XY through its middle), is cut along its tube's core circle,
+    /// so it lies cut through its axis; centred off the plane, or about an axis at a slant, it
+    /// is another face.
+    #[test]
+    fn a_torus_about_the_pull_centred_on_the_plane_is_cut_through_its_axis() {
+        let pull = xy();
+        let torus = |centre: [f64; 3], axis: [f64; 3]| Analytic::Torus {
+            centre: Vec3::new(centre[0], centre[1], centre[2]),
+            axis: Vec3::new(axis[0], axis[1], axis[2]),
+            major: 40.0,
+            minor: 12.0,
+        };
+        let lie = |s: Analytic| lie(Some(&s), &pull);
+        assert_eq!(
+            lie(torus([0.0, 0.0, 0.0], [0.0, 0.0, 1.0])),
+            Lie::CutThroughAxis
+        );
+        assert_eq!(
+            lie(torus([0.0, 0.0, 0.0], [0.0, 0.0, -1.0])),
+            Lie::CutThroughAxis
+        );
+        assert_eq!(lie(torus([0.0, 0.0, 5.0], [0.0, 0.0, 1.0])), Lie::Other);
+        assert_eq!(lie(torus([0.0, 0.0, 0.0], [0.0, 1.0, 1.0])), Lie::Other);
     }
 
     /// A cylinder tangent to two parallel planes on opposite sides of its axis is a full-round

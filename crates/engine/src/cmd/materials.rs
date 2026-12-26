@@ -32,7 +32,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CREATE_CONTRACT)
         .output(output_schema_for::<MaterialReply>)
         .params(
-        "name (not a built-in material's); density_g_cm3: (0, 1000]; appearance?: library name (appearance.library) | color?: \"#rrggbb\" or [r, g, b] (0–255), opacity? (0–1), pbr?: {metallic:0..1, roughness:0.045..1, dielectric_ior:1..3} (opaque only, needs color/appearance): the default look. A named appearance keeps its preset response when pbr is omitted; pbr: null selects scalar shading. Optical edits do not change density. physical_card?: validated SI candidate record (null/omitted means unknown); card density never changes assigned density. Assign it with material.assign",
+        "name (not a built-in material's); density_g_cm3: (0, 1000]; appearance?: library name (appearance.library) | color?: \"#rrggbb\" or [r, g, b] (0–255), opacity? (0–1), pbr?: {metallic:0..1, roughness:0.045..1, dielectric_ior:1..3} (all three required; opaque only, needs color/appearance): the default look. A named appearance keeps its preset response when pbr is omitted; pbr: null selects scalar shading. Optical edits do not change density. physical_card?: validated SI candidate record (null/omitted means unknown); card density never changes assigned density. Assign it with material.assign",
     ),
     CommandSpec::new("material.edit", "Edit Physical Material", crate::checked!("material.edit", edit))
         .icon("material")
@@ -65,12 +65,21 @@ fn has_user_materials(s: &Session) -> std::result::Result<(), String> {
     if s.doc.user_materials.is_empty() { Err("the design defines no physical materials (material.create)".into()) } else { Ok(()) }
 }
 
+/// The most bytes a material name has: what a material library carries (`library.export`,
+/// `library.apply`).
+pub(super) const NAME_BYTES: usize = 128;
+
+/// `name` cut at a character to at most `max` bytes, without the space the cut may leave at its end.
+pub(super) fn cut_name(name: &str, max: usize) -> &str {
+    name.get(..name.floor_char_boundary(max)).unwrap_or(name).trim_end()
+}
+
 /// A new material name: 1–128 bytes, no control characters, not a built-in material's or another design
 /// material's (`except`: the one being renamed).
 pub(super) fn new_name(s: &Session, cmd: &str, name: &str, except: Option<&str>) -> Result<String> {
     let name = name.trim();
-    // What `library.export` and `library.apply` carry: no control characters, 128 bytes.
-    if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
+    // What `library.export` and `library.apply` carry: no control characters, `NAME_BYTES` bytes.
+    if name.is_empty() || name.len() > NAME_BYTES || name.chars().any(char::is_control) {
         return Err(bad(cmd, "`name` must have 1–128 bytes and no control characters"));
     }
     if MATERIALS.iter().any(|(n, ..)| n.eq_ignore_ascii_case(name)) {

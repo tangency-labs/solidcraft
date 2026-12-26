@@ -68,9 +68,11 @@ mesh (`.mesh`) may expand to the STEP and import file limit, 512 MiB by default,
 every other part to the design file limit. All declared expanded parts together, and all
 resolved payloads with repeated references counted, are each capped at the two limits
 added, 768 MiB by default. These limits guard opening a file. A save is written in full
-whatever its size. There are at most 10,000 entries. Duplicate/ambiguous entry names,
-path traversal, ZIP64 and multi-disk packages are refused. Entries are read in memory;
-no archive paths are extracted to the filesystem. Exact part lengths and ZIP CRCs are
+whatever its size. There are at most 65,534 entries, one for each
+different embedded mesh among them; 0.70 and earlier read at most 10,000. A
+[signed](formats/cose-provenance.md) save holds at most 10,000 signed parts.
+Duplicate/ambiguous entry names, path traversal, ZIP64 and multi-disk packages are
+refused. Entries are read in memory; no archive paths are extracted to the filesystem. Exact part lengths and ZIP CRCs are
 checked, along with blob hashes. Hashes detect correspondence and corruption, not trust.
 
 Saving retains the existing temporary-file/flush/rename protocol and `.bak` backup.
@@ -170,6 +172,20 @@ A component moved and not captured yet stops the save instead, naming it: captur
 over its budgets keeps fewer states (below) and is left out only when not even
 the final state fits.
 
+A cache that keeps every state is written with zero in each feature's `ms` field, so
+how long a feature happened to take does not change the file: the design saves to
+the same bytes however fast it was evaluated (#33202). A design opened from such a
+file has no time for the features it took from it until they are evaluated again:
+the history tooltip and the `ms` of replies give none. A cache over its budgets is
+the exception. The states it keeps are chosen by those times (below), so two saves
+of such a design can keep different states and differ, and it is written with the
+times: a design opened from it and saved again then chooses the same states, where
+without them the features evaluated while opening would outrank the slow ones the
+file kept. Readers accept and show the times of such a cache and of older builds.
+Where a time decides what to keep (the evaluation cache in memory, the states of a
+cache over its budgets), a result without one counts as 100 ms: it outlasts results
+known to be quick and gives way to slow ones. That figure is never shown or saved.
+
 The model is the whole evaluation: every feature's result (warning, boolean
 diagnostics, whether it was skipped, its fingerprint) and the state after it
 (bodies, solved sketches, construction geometry, sheet metal bodies, threads,
@@ -179,7 +195,9 @@ under (`each_step`, `each_feature` or `off`): a design opened under another mode
 evaluated again. A body made by constant-radius rounds is recorded with the edges they
 rounded and their radii, and the body they were made on (stored like any other body,
 once, though no state holds it): a later round at a corner where those rounds meet
-blends them again with it, in a design opened from the file as in one evaluated anew
+blends them again with it, in a design opened from the file as in one evaluated anew.
+A moved or mirrored copy of such a body is recorded with the body it was moved from
+and the move's matrix, and its rounds are moved again as it is read
 (a thinned cache keeps those bodies with the bodies made from them). States share what they share: a body that
 later features pass through unchanged, its face names and a solved sketch are each
 recorded once. Face names are kept as worked out (saving works out any not asked
@@ -226,6 +244,15 @@ body's slice and display share, and the model's records. A cache is read back on
 when the format, the producer, the evaluation source, the platform, the kernel and both
 digests match: the same source compiled for the same platform computes the same
 numbers on the same kernel; a design opened on the other kernel is evaluated on it. The application version and the commit are recorded, not compared.
+
+Because the whole of `document.json` is hashed, a tool that edits it in place, even only its
+`metadata` (a PDM or ERP updating a description or a part number), leaves the cache unused: the
+next open evaluates the design again. Where SolidCraft can run, change the properties with it,
+which keeps the cache:
+
+```sh
+solidcraft-cli exec --in part.scprt --save part.scprt document.metadata.set '{"values": {"description": "Bracket"}}'
+```
 
 The evaluation source (`SOLIDCRAFT_EVALUATION_SOURCE`, `crates/io/build.rs`) is a
 digest of the committed source a model is computed from: the `doc` crate and every
@@ -423,6 +450,10 @@ the container format, the PNG header and size and every mesh blob, but not the c
 build: a stale picture or mesh there only shows an older look. Core Graphics scales the PNG, and
 Metal draws the meshes only when the view changes; nothing evaluates or tessellates the model.
 A design with neither cache keeps the generic icon and card.
+
+`solidcraft-cli thumbnail part.sc --out part.png` writes this picture to a file through the same
+`crates/design-preview` reader, with the same checks. An older design may hold the 240 x 150 picture
+of `solidcraft-thumbnail/1`; the command writes it as it is, and its reply gives the picture's real size.
 
 Desktop thumbnail reads seek within the file. The browser VFS supplies a bounded
 in-memory buffer instead; it avoids geometry reconstruction but does not provide

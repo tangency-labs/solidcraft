@@ -1,0 +1,416 @@
+{
+  "area": "booleans",
+  "bodies": {
+    "b11": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b2": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b4": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b6": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 50.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                94.5,
+                0.0,
+                0.0
+              ],
+              "start": [
+                0.0,
+                0.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                94.5,
+                20.0,
+                0.0
+              ],
+              "start": [
+                94.5,
+                0.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                57.25,
+                21.0,
+                0.0
+              ],
+              "start": [
+                94.5,
+                20.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                37.25,
+                21.0,
+                0.0
+              ],
+              "start": [
+                57.25,
+                21.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                0.0,
+                20.0,
+                0.0
+              ],
+              "start": [
+                37.25,
+                21.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "start": [
+                0.0,
+                20.0,
+                0.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [],
+      "op": "loft",
+      "outputs": [
+        "b3"
+      ],
+      "params": {
+        "cap": true,
+        "degree": 1,
+        "sections": [
+          [
+            {
+              "line": {
+                "end": [
+                  70.75,
+                  0.0,
+                  50.0
+                ],
+                "start": [
+                  23.75,
+                  0.0,
+                  50.0
+                ]
+              }
+            },
+            {
+              "line": {
+                "end": [
+                  70.75,
+                  21.0,
+                  50.0
+                ],
+                "start": [
+                  70.75,
+                  0.0,
+                  50.0
+                ]
+              }
+            },
+            {
+              "line": {
+                "end": [
+                  23.75,
+                  21.0,
+                  50.0
+                ],
+                "start": [
+                  70.75,
+                  21.0,
+                  50.0
+                ]
+              }
+            },
+            {
+              "line": {
+                "end": [
+                  23.75,
+                  0.0,
+                  50.0
+                ],
+                "start": [
+                  23.75,
+                  21.0,
+                  50.0
+                ]
+              }
+            }
+          ],
+          [
+            {
+              "line": {
+                "end": [
+                  69.74544010630163,
+                  -2.008204284540456,
+                  80.0
+                ],
+                "start": [
+                  22.924289295990892,
+                  2.0881156246143835,
+                  80.0
+                ]
+              }
+            },
+            {
+              "line": {
+                "end": [
+                  71.57571070400911,
+                  18.91188437538562,
+                  80.0
+                ],
+                "start": [
+                  69.74544010630163,
+                  -2.008204284540456,
+                  80.0
+                ]
+              }
+            },
+            {
+              "line": {
+                "end": [
+                  24.754559893698374,
+                  23.008204284540454,
+                  80.0
+                ],
+                "start": [
+                  71.57571070400911,
+                  18.91188437538562,
+                  80.0
+                ]
+              }
+            },
+            {
+              "line": {
+                "end": [
+                  22.924289295990892,
+                  2.0881156246143835,
+                  80.0
+                ],
+                "start": [
+                  24.754559893698374,
+                  23.008204284540454,
+                  80.0
+                ]
+              }
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b2",
+        "b4"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b5"
+      ],
+      "params": {
+        "op": "union"
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b8"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 35.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                57.25,
+                21.0,
+                0.0
+              ],
+              "start": [
+                37.25,
+                21.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                57.25,
+                30.0,
+                0.0
+              ],
+              "start": [
+                57.25,
+                21.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                37.25,
+                30.0,
+                0.0
+              ],
+              "start": [
+                57.25,
+                30.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                37.25,
+                21.0,
+                0.0
+              ],
+              "start": [
+                37.25,
+                30.0,
+                0.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b6",
+        "b11"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b12"
+      ],
+      "params": {
+        "op": "subtract"
+      }
+    }
+  ],
+  "case": "36752-cut-along-body-edge-below-twisted-face",
+  "expected": {
+    "body_count": 1,
+    "method": "V = V(block) + V(leg) - V(removed) = 97362.5 + 29572.441670 - 67.584454 = 126867.357217. V(block) = 1947.25*50: the hexagon (0,0),(94.5,0),(94.5,20),(57.25,21),(37.25,21),(0,20) extruded 50. V(leg) = 47*21*30*(2 + cos 5deg)/3: a ruled loft of a 47 x 21 rectangle to itself turned 5 deg over 30 mm, whose section at s is the rectangle scaled by |1 - s + s e^(-i 5deg)|. V(removed) = 30 * integral over s in [0,1] of A(s), A(s) = s sin a k (u* - uL)^2 / 2 with a = 5 deg, k = 1 - s + s cos a, u* = -10.5 tan(a/2), uL = (-10 - 10.5 s sin a)/k: the part of the leg's section behind y = 21 from x = 37.25 on, bounded by the back face y - 21 = s sin a (u* - u) with dx = k du; Simpson's rule, 64 and 1024 intervals agree to 4e-11 (tolerance 1e-5: the removed part is 5.3e-4 of the volume)",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#36752"
+    ],
+    "tolerance": {
+      "rel": 0.00001
+    },
+    "volume_mm3": 126867.357217,
+    "what": "a box cut behind a block whose lower front edge lies end for end on the edge between the block's back face and the twisted back face of a ruled leg above it, the leg's face crossing the cut's front plane along a ruling that ends inside that edge"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "outcome": {
+    "ran": true,
+    "raw_counts": {
+      "edges": 42,
+      "faces": 18,
+      "vertices": 26
+    }
+  },
+  "records": "36752-cut-along-body-edge-below-twisted-face.bodies.json.gz",
+  "result": [
+    {
+      "body": "Part",
+      "made": "b12"
+    }
+  ],
+  "rig": {
+    "error": null,
+    "known_failing": null,
+    "measured": {
+      "area_mm2": 19443.510655516533,
+      "body_count": 1,
+      "edges": 41,
+      "faces": 18,
+      "vertices": 25,
+      "volume_mm3": 126867.35721658557
+    },
+    "refused_with": null,
+    "status": "pass"
+  },
+  "sources": [
+    "tangency-labs/solidcraft#36752"
+  ],
+  "traced_ops": [
+    "extrude",
+    "loft",
+    "boolean_tagged",
+    "extrude",
+    "boolean_tagged"
+  ],
+  "ungraded": [],
+  "what": "a box cut behind a block whose lower front edge lies end for end on the edge between the block's back face and the twisted back face of a ruled leg above it, the leg's face crossing the cut's front plane along a ruling that ends inside that edge",
+  "why_not": []
+}

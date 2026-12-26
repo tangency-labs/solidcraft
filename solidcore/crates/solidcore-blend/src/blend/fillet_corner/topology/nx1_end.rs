@@ -24,6 +24,7 @@
 //! plane at the vertex holds the other side edge's direction there, that plane's face (WR-783);
 //! otherwise, as upstream, the first side's, whatever its surface. There is no recursion.
 
+mod chord_end;
 mod foot;
 pub(crate) mod reach;
 
@@ -42,7 +43,7 @@ use crate::blend::fillet_geom::p1::{
 use crate::blend::fillet_solver::edge_section::edge_section;
 use crate::blend::fillet_solver::p1::{FilletSolver, FilletSolverOps};
 use crate::blend::fillet_standard_solver::p1::VariableRadiusFs;
-use crate::blend::fillet_tangent_rollover::planar_section;
+use crate::blend::fillet_tangent_rollover::{contact_beside_rolled_rail, planar_section};
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::{BlendFailure, CornerInput, CornerShape, CornerStep};
 use crate::error::{EntityRef, Result, SolidError, SM_ERR_NULL_POINTER};
@@ -51,11 +52,13 @@ use crate::intersect::surface_intersector::p1::SrfIndex;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::nurbs::crv_basic::Curve as NurbCurve;
 use crate::query::brep::{BrepFaceServices, FaceCaches};
 use crate::surface::implicit::{lies_on, Implicit};
 use crate::surface::procedural_blend::exact::revolved_circle_torus;
 use crate::surface::side::BoxSide;
 use crate::surface::surface::{Surface, SurfaceKind};
+use crate::topology::brep::p7::LOOP_GAP_ZONES;
 use crate::topology::brep_cache::CacheObject;
 use crate::topology::edge;
 use crate::topology::edgeuse::{p1 as eu1, p3 as eu3};
@@ -488,6 +491,19 @@ pub struct TurnedBack {
     pub face: FaceId,
 }
 
+/// A rail's end past its side edge's far end ([`rail_passes_side_edge_end`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PastEnd {
+    /// The side edge E (as its own turned-back edge), its far vertex W and the rail's face S.
+    pub turned: TurnedBack,
+    /// How far past W along E the rail meets the end face's surface.
+    pub past: f64,
+    /// Where the end face stops at W and the round meets the face beyond S's next edge from
+    /// there on ([`short_top_end`]): the point of the round's end nearest W, and the rail's end.
+    /// `None` where the cap runs on to the rail's end along E's continuation.
+    pub short: Option<[Point3; 2]>,
+}
+
 /// [`TurnedBack`] for the rail rolled onto `rolled` whose corner side edge use is `side` at the
 /// corner's vertex `vertex`: `None` unless E's far vertex holds a smooth edge (within
 /// `tangency_tol_rad`) between E's other face and `rolled`, and an edge between `rolled` and
@@ -598,16 +614,26 @@ pub(crate) fn rolled_rail_turns_back(
 /// - the blend is a constant round or chamfer (`constant`, circular or linear section) between
 ///   two planes along a straight edge, and E is a line: the rail is then the line along the edge
 ///   through the section's contact on S, in closed form ([`planar_section`]), and it crosses E's
-///   line at R;
+///   line at R. Where the other rail rolled onto the face beyond its own, a plane or a cylinder
+///   along the edge, the contact is that of the ball on S and that face
+///   ([`contact_beside_rolled_rail`]): the ball between the two planes is not the round's;
 /// - R lies past W along E, by more than the body's tolerance;
 /// - at W, an open edge N with a tangent there, between P and a face other than S, leaves W,
 ///   and every such N leaves it more than 45 degrees from running on along E's arriving
 ///   tangent (turned back, square to it or between, [`leaves_off_e`]): P's boundary stops at
 ///   W, so P does not reach R (a foot round's contact circle turning back on P, or a boss's
 ///   bottom edge square to E);
-/// - R lies inside S (classified in S's interior, not on its boundary, within the body's
-///   tolerance), and no boundary edge of S crosses the open segment from W to R, the cap
-///   edge's place on S's plane ([`edge_clear_of_segment`]).
+/// - R lies inside S, and no boundary edge of S crosses the open segment from W to R, the cap
+///   edge's place on S's plane ([`edge_clear_of_segment`]). R is classified in S's interior,
+///   or on the edge of S that runs on from W, where that edge only passes R within its
+///   tolerance and is proved to run beyond the segment as the rail comes to it
+///   ([`runs_beyond_segment`], #33644: a foot round's edge leaves W along E's line, so it
+///   stays within its tolerance of R well past W). The second only for a round, whose end face
+///   can stop at W instead ([`short_top_end`]): a chamfer's would keep an edge from W to R that
+///   lies on that edge, and its corner at W builds. And only where W is farther from R
+///   than a loop's gap closes ([`LOOP_GAP_ZONES`] of the body's tolerance, and the rounding of
+///   the distance itself): nearer, the corner's end at W is closed and the blend builds without
+///   the cap edge.
 /// - P is a plane, or a cylinder that holds E's line from W to R (every point of the segment
 ///   within the body's tolerance of it, [`Cylinder::holds_segment`], so the segment is one of
 ///   its rulings to that tolerance), so R, on E's line, lies on P's surface: of the rail's
@@ -616,13 +642,16 @@ pub(crate) fn rolled_rail_turns_back(
 /// The cap's edge then runs from the rail's end along E's continuation on S to W, then along
 /// E: [`TurnedBack`] with E as its edge (whose continuation past W leaves W against E's own
 /// tangent leaving W) and S as its face, together with how far past W along E the rail meets
-/// P's surface (`past > tol`, so the end face can be extended to cover R). `None` otherwise
-/// (the corner is as before).
+/// P's surface (`past > tol`, so the end face can be extended to cover R). Where that cap edge
+/// and the round's own end would lie on each other, the cap stops at W instead
+/// ([`short_top_end`], `fit` the tolerance the round's end is made to). `None` otherwise (the
+/// corner is as before).
 ///
 /// # Errors
 /// Those of the topology walks, the closed form's evaluations and drops, the curve's
 /// recogniser and the classification.
-#[allow(clippy::too_many_lines)] // one decision, its conditions in order
+// one decision, its conditions in order
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) fn rail_passes_side_edge_end(
     k: &Kernel,
     target: &mut Brep,
@@ -631,12 +660,15 @@ pub(crate) fn rail_passes_side_edge_end(
     rail: usize,
     side: EdgeuseId,
     vertex: VertexId,
-) -> Result<Option<(TurnedBack, f64)>> {
+    fit: f64,
+) -> Result<Option<PastEnd>> {
     use crate::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
+    let generator = solver.fsg.as_ref().map(
+        crate::blend::fillet_solver::p1::FilletSurfaceGenerator::fillet_surface_generator_type,
+    );
+    let round = matches!(generator, Some(FilletSurfaceGeneratorType::Circular));
     let constant_section = matches!(
-        solver.fsg.as_ref().map(
-            crate::blend::fillet_solver::p1::FilletSurfaceGenerator::fillet_surface_generator_type,
-        ),
+        generator,
         Some(FilletSurfaceGeneratorType::Circular | FilletSurfaceGeneratorType::Linear)
     );
     if !constant || !constant_section || rail > 1 {
@@ -703,7 +735,24 @@ pub(crate) fn rail_passes_side_edge_end(
     let Some(section) = planar_section(k, target, filleted, faces, offsets)? else {
         return Ok(None);
     };
-    let Some(contact) = section.contact(rail, offset) else {
+    let other = 1 - rail;
+    let rolled_onto = match solver.rolled_edges.get(other) {
+        // a rail on the sharp edge itself touches no face there
+        Some(Some(_)) => None,
+        _ => solver.rolled_faces.get(other).copied().flatten(),
+    };
+    let beside_rolled = match (rolled_onto, faces.get(other), offsets.get(other)) {
+        (Some(onto), Some(&from), Some(&rolled_offset)) => contact_beside_rolled_rail(
+            k,
+            target,
+            &section,
+            (s_face, offset),
+            ([from, onto], rolled_offset),
+            solver.tangency_tolerance,
+        )?,
+        _ => None,
+    };
+    let Some(contact) = beside_rolled.or_else(|| section.contact(rail, offset)) else {
         return Ok(None);
     };
     let Some(e_curve) = edge::curve(target, e)?.cloned() else {
@@ -737,7 +786,7 @@ pub(crate) fn rail_passes_side_edge_end(
         return Ok(None);
     }
     // a cylindrical P holds E's line from W to R: every point of the segment on it
-    if let Some(cylinder) = p_cylinder {
+    if let Some(cylinder) = &p_cylinder {
         if !cylinder.holds_segment(w, r, tol) {
             return Ok(None);
         }
@@ -793,9 +842,22 @@ pub(crate) fn rail_passes_side_edge_end(
             ..crate::query::face::p2::PointClassifyOptions::default()
         },
     )?;
-    if class.point_class() != PointClassType::Face {
-        return Ok(None);
-    }
+    // the longest gap a loop closes, with the rounding of `past` (differences and products of
+    // the points' coordinates): a rail that far past W to rounding takes the corner's end at W
+    let size = [origin, w, r]
+        .iter()
+        .flat_map(|p| [p.x.abs(), p.y.abs(), p.z.abs()])
+        .fold(0.0_f64, f64::max);
+    let closes = LOOP_GAP_ZONES * tol + crate::nurbs::math::gamma(16) * size;
+    // the edge of S that R is on within its tolerance, if any: which side of it R is on is
+    // decided below, not by the tolerance
+    let passing = match (class.point_class(), class.object()) {
+        (PointClassType::Face, _) => None,
+        (PointClassType::Edge, Some(EntityRef::Edge(n))) if round && n != e && past > closes => {
+            Some(n)
+        }
+        _ => return Ok(None),
+    };
     // the cap edge from R to W on S: no boundary edge of S crosses it
     let normal = surface.evaluate_normal(
         k,
@@ -814,18 +876,199 @@ pub(crate) fn rail_passes_side_edge_end(
         tol,
     };
     for edge_id in crate::topology::face::p4::edges(target, s_face, None, false, None)? {
-        if !edge_clear_of_segment(k, target, edge_id, far, &frame)? {
+        if !edge_clear_of_segment(k, target, edge_id, far, &frame, round)? {
             return Ok(None);
         }
     }
-    Ok(Some((
-        TurnedBack {
+    if let Some(n) = passing {
+        if !runs_beyond_segment(target, n, far, &frame, contact)? {
+            return Ok(None);
+        }
+    }
+    // the round's own end from R back to W, where P is a plane square to the blend
+    let other = offsets
+        .get(1 - rail)
+        .and_then(|&across| section.contact(1 - rail, across));
+    let short = match other {
+        Some(other) if round && p_cylinder.is_none() && past > closes => {
+            let centre = section.m + section.x * section.centre.0 + section.y * section.centre.1;
+            let arc = EndArc {
+                centre: centre + d * s,
+                axis: d,
+                from: r,
+                to: other + d * s,
+            };
+            // (a failure in this decision leaves the cap as it was)
+            crate::error::ignored(short_top_end(
+                k,
+                target,
+                [s_face, p_face],
+                e,
+                far,
+                &frame,
+                contact,
+                &arc,
+                fit,
+            ))?
+            .flatten()
+            .map(|at| [at, r])
+        }
+        _ => None,
+    };
+    Ok(Some(PastEnd {
+        turned: TurnedBack {
             far,
             edge: e,
             face: s_face,
         },
         past,
-    )))
+        short,
+    }))
+}
+
+/// The round's end on a plane square to its edge: the arc about `centre`, square to `axis`,
+/// from the rail's end `from` to the other rail's end `to`.
+struct EndArc {
+    centre: Point3,
+    axis: Vec3,
+    from: Point3,
+    to: Point3,
+}
+
+/// Not upstream (#33644): where the end face P has to stop at W instead of running on beside S
+/// to the rail's end R: the point W' of the round's end `arc` nearest W, or `None` where P runs
+/// on to R.
+///
+/// The arc leaves R along S, so along E's line, and passes W at only about `d² / 2r` (d from W
+/// to R, r the round's radius). The cap's edge from R to W along E's line and the arc then bound
+/// a spike of P between them. Where the edge N of S that runs on from W passes R within the
+/// tolerances of the two (`fit` for the edges the blend makes), the cap's edge is joined to N
+/// and takes the tolerance that covers N at R, twice their distance. Where the whole spike is
+/// within that tolerance, the arc from W' to R lies on the cap's edge: P has two edges on each
+/// other there, which no valid face has. P then ends at W, where the arc passes it at W', and
+/// from there to R the round meets the face across N directly: the arc from R to W' and N from W
+/// to R are one edge of the result, used once by each of the two faces.
+///
+/// N is the only other edge of S at W, and proved to run beyond the segment from W to R
+/// ([`runs_beyond_segment`]). The arc is in P's plane, so the blend's edge has to be square to
+/// it: `axis` within the body's tolerance of P's normal over the radius. The arc's distance from
+/// N is taken at its quarters; a wrong answer there cannot make a wrong body, as the stitch
+/// measures the two edges before it joins them.
+///
+/// # Errors
+/// Those of the topology walks, the drop, and the closest points.
+#[allow(clippy::too_many_arguments)] // the end, as `rail_passes_side_edge_end` finds it
+fn short_top_end(
+    k: &Kernel,
+    target: &Brep,
+    [s_face, p_face]: [FaceId; 2],
+    e: EdgeId,
+    far: VertexId,
+    frame: &SegmentFrame,
+    contact: Point3,
+    arc: &EndArc,
+    fit: f64,
+) -> Result<Option<Point3>> {
+    // N: the one other edge of S at W
+    let mut next = None;
+    for n in crate::topology::vertex::edges(target, far, None)? {
+        if n == e || !edge::faces(target, n, None)?.contains(&s_face) {
+            continue;
+        }
+        if next.is_some() {
+            return Ok(None);
+        }
+        next = Some(n);
+    }
+    let Some(n) = next else {
+        return Ok(None);
+    };
+    if !runs_beyond_segment(target, n, far, frame, contact)? {
+        return Ok(None);
+    }
+    if !arc_in_plane(k, target, p_face, frame, arc)? {
+        return Ok(None);
+    }
+    let radius = arc.from.distance(arc.centre);
+    let on_arc = |towards: Vec3| -> Option<Point3> {
+        towards.unitize().ok().map(|t| arc.centre + t * radius)
+    };
+    // W', on the arc before its other end
+    let Some(at) = on_arc(frame.w - arc.centre) else {
+        return Ok(None);
+    };
+    let (back, whole) = (arc.from.distance(at), arc.from.distance(arc.to));
+    if back.is_nan() || whole.is_nan() || back >= whole {
+        return Ok(None);
+    }
+    // the cap's edge is joined to N, and covers N at R
+    let distance = |p: Point3| -> Result<f64> {
+        Ok(
+            crate::query::api_queries::edge_closest_point(k, target, n, p)?
+                .closest
+                .distance,
+        )
+    };
+    let own = edge::tolerance(target, n)?;
+    let near = distance(arc.from)?;
+    if near.is_nan() || near > fit + own {
+        return Ok(None);
+    }
+    let covers = (2.0 * near).max(fit).max(own);
+    let gap = at.distance(frame.w);
+    if gap.is_nan() || gap > covers {
+        return Ok(None);
+    }
+    let (first, last) = (arc.from - arc.centre, at - arc.centre);
+    for part in [0.25, 0.5, 0.75] {
+        let Some(p) = on_arc(first + (last - first) * part) else {
+            return Ok(None);
+        };
+        let gap = distance(p)?;
+        if gap.is_nan() || gap > covers {
+            return Ok(None);
+        }
+    }
+    Ok(Some(at))
+}
+
+/// Whether the plane P (`p_face`, through `frame`'s W) holds `arc`: the arc's axis is within the
+/// body's tolerance of P's normal over the arc's radius. NaN is not: the comparison fails.
+///
+/// # Errors
+/// Those of the drop and the evaluation; a face without surface.
+fn arc_in_plane(
+    k: &Kernel,
+    target: &Brep,
+    p_face: FaceId,
+    frame: &SegmentFrame,
+    arc: &EndArc,
+) -> Result<bool> {
+    let surface = need(
+        target.face(p_face)?.surface.as_ref(),
+        "end face without surface",
+    )?
+    .clone_for_evaluation()?;
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let dropped = surface.drop_point::<crate::surface::surface::p4::NoObject>(
+        k,
+        frame.w,
+        &domain,
+        &crate::surface::surface::p5::DropPointOptions::default(),
+    )?;
+    if !dropped.success {
+        return Ok(false);
+    }
+    let normal = surface.evaluate_normal(
+        k,
+        dropped.result_uv,
+        crate::nurbs::knots::Side::Left,
+        crate::nurbs::knots::Side::Left,
+    )?;
+    let Ok(normal) = normal.unitize() else {
+        return Ok(false);
+    };
+    Ok(normal.cross(arc.axis).length() * arc.from.distance(arc.centre) <= frame.tol)
 }
 
 /// The open segment from W to R on S's plane, in its own frame: `along` from W towards R,
@@ -846,6 +1089,157 @@ impl SegmentFrame {
     }
 }
 
+/// Whether the boundary edge `n` of S leaves W (the vertex `far`) on the other side of
+/// `frame`'s segment from the rail, whose point `contact` lies on S before the segment. For an
+/// edge proved to keep to one closed side of the segment's line ([`edge_clear_of_segment`]),
+/// its other end tells which side that is. S lies along the rail, and `n` bounds it there only
+/// beyond the segment, so the segment and its end R are in S, however near `n` passes them.
+/// `false` where `n` does not leave W, or where its other end or `contact` is not off the
+/// segment's line by more than the tolerance. NaN is not: the comparisons fail.
+///
+/// # Errors
+/// Those of the topology queries.
+fn runs_beyond_segment(
+    target: &Brep,
+    n: EdgeId,
+    far: VertexId,
+    frame: &SegmentFrame,
+    contact: Point3,
+) -> Result<bool> {
+    let other = match (edge::start_vertex(target, n)?, edge::end_vertex(target, n)?) {
+        (Some(start), Some(end)) if start == far && end != far => end,
+        (Some(start), Some(end)) if end == far && start != far => start,
+        _ => return Ok(false),
+    };
+    let (_, edge_side) = frame.coords(crate::topology::vertex::point(target, other)?);
+    let (_, rail_side) = frame.coords(contact);
+    Ok((edge_side > frame.tol && rail_side < -frame.tol)
+        || (edge_side < -frame.tol && rail_side > frame.tol))
+}
+
+/// Points whose hull holds a piece of a curve ([`hull_over`]).
+struct Hull {
+    points: Vec<Point3>,
+    /// The error of the piece's extraction on its homogeneous coefficients.
+    extract_err: f64,
+    /// Its smallest weight.
+    w_min: f64,
+}
+
+impl Hull {
+    /// The rounding of the points' coordinates in `frame`, as [`edge_clear_of_segment`] counts
+    /// it: the extraction's error carried through the quotient by a weight (as
+    /// `RailPiece::ball` widens it), then the frame's own. `None` where it is not finite.
+    fn rounding(&self, frame: &SegmentFrame) -> Option<f64> {
+        let size = self
+            .points
+            .iter()
+            .chain(std::iter::once(&frame.w))
+            .flat_map(|p| [p.x.abs(), p.y.abs(), p.z.abs()])
+            .fold(frame.length.abs(), f64::max);
+        let carried = if self.extract_err > 0.0 {
+            self.extract_err * (1.0 + size) / (self.w_min - self.extract_err)
+        } else {
+            0.0
+        };
+        let err = crate::nurbs::math::gamma(16) * size + carried;
+        (size.is_finite() && err.is_finite()).then_some(err)
+    }
+}
+
+/// The Euclidean control points of `nurb` over `[lo, hi]`, a part of its knot range, which hold
+/// its curve there in their hull; `None` for a 2D or non-finite net, or a weight not proved
+/// positive.
+///
+/// # Errors
+/// Those of the extraction.
+fn hull_over(nurb: &NurbCurve, lo: f64, hi: f64) -> Result<Option<Hull>> {
+    use crate::nurbs::math::{gamma, NOW, NOZ};
+    let (Some(&first), Some(&last)) = (nurb.knots().first(), nurb.knots().last()) else {
+        return Ok(None);
+    };
+    let mut extract_err = 0.0_f64;
+    let segment = if first < lo || hi < last {
+        let largest = nurb
+            .cpts()
+            .iter()
+            .flat_map(|c| {
+                let wt = if c.w == NOW { 1.0 } else { c.w };
+                [c.x.abs(), c.y.abs(), c.z.abs(), wt.abs()]
+            })
+            .fold(0.0_f64, f64::max);
+        extract_err = gamma(16 * (nurb.degree() + 1)) * largest;
+        nurb.extract_seg(lo, hi)?
+    } else {
+        nurb.clone()
+    };
+    let mut w_min = f64::INFINITY;
+    let mut points = Vec::new();
+    for c in segment.cpts() {
+        if c.z == NOZ {
+            return Ok(None);
+        }
+        let wt = if c.w == NOW { 1.0 } else { c.w };
+        // weights proved positive keep the curve in the hull
+        let finite = c.x.is_finite() && c.y.is_finite() && c.z.is_finite();
+        if !(finite && crate::geom::certified::above(wt - extract_err, 0.0)) {
+            return Ok(None);
+        }
+        w_min = w_min.min(wt);
+        points.push(Point3::new(c.x / wt, c.y / wt, c.z / wt));
+    }
+    Ok(Some(Hull {
+        points,
+        extract_err,
+        w_min,
+    }))
+}
+
+/// How often [`keeps_to_side`] halves a piece. The control points of a piece lie off its curve by
+/// a share that falls with the square of its length, so ten halvings take the worst net to about
+/// a millionth of what it was.
+const SIDE_HALVINGS: u32 = 10;
+
+/// Whether `nurb` over `[lo, hi]` is proved to pass the line of `frame`'s segment nowhere by more
+/// than the tolerance, seen from the side `side` (1 for `h >= 0`, -1 for `h <= 0`): the control
+/// points of each piece are on that side within the tolerance less their rounding, and a piece
+/// whose are not is halved.
+///
+/// # Errors
+/// Those of the extraction.
+fn keeps_to_side(
+    nurb: &NurbCurve,
+    lo: f64,
+    hi: f64,
+    frame: &SegmentFrame,
+    side: f64,
+) -> Result<bool> {
+    let mut pieces = vec![(lo, hi, 0)];
+    while let Some((lo, hi, halvings)) = pieces.pop() {
+        let Some(hull) = hull_over(nurb, lo, hi)? else {
+            return Ok(false);
+        };
+        let Some(err) = hull.rounding(frame) else {
+            return Ok(false);
+        };
+        let least = err - frame.tol;
+        if hull
+            .points
+            .iter()
+            .all(|&p| side * frame.coords(p).1 >= least)
+        {
+            continue;
+        }
+        let middle = lo + 0.5 * (hi - lo);
+        if halvings == SIDE_HALVINGS || !(lo < middle && middle < hi) {
+            return Ok(false);
+        }
+        pieces.push((middle, hi, halvings + 1));
+        pieces.push((lo, middle, halvings + 1));
+    }
+    Ok(true)
+}
+
 /// Whether the boundary edge `edge_id` of S is proved not to cross the open segment of
 /// `frame` (from W, the vertex `far`, to R), with the points in `frame`'s coordinates (a
 /// along, h across) and `err` the rounding of each coordinate: `gamma(16)` of the largest
@@ -862,11 +1256,15 @@ impl SegmentFrame {
 ///   within `err` (every point's `h >= -err`, or every point's `h <= err`): it then never
 ///   reaches the other side by more than `err`, so it does not cross the segment. It may
 ///   touch the line h = 0 (within `err`) anywhere along the segment, not only at W; touching
-///   is not crossing, and that is all this proves. A line from W running along the segment's
+///   is not crossing, and that is all this proves. A fitted B-spline tangent to the line at W
+///   can pass it there by a part of its fit: it is held to the side within the tolerance instead,
+///   piece by piece ([`keeps_to_side`]), where it does not keep to both, and for a `round` only: a
+///   chamfer ended past W there can leave a later face move no way to close. A line from W running along the segment's
 ///   line toward R (its far end within the tolerance of the line, ahead of W) lies on the
 ///   segment and is not clear.
 ///
-/// A curve of another kind, a 2D or non-finite net, or a weight not proved positive is not
+/// A circle or another conic is checked on its exact spline form, over the same parameters. A
+/// curve of another kind, a 2D or non-finite net, or a weight not proved positive is not
 /// proved.
 ///
 /// # Errors
@@ -877,27 +1275,27 @@ fn edge_clear_of_segment(
     edge_id: EdgeId,
     far: VertexId,
     frame: &SegmentFrame,
+    round: bool,
 ) -> Result<bool> {
-    use crate::nurbs::math::{gamma, NOW, NOZ};
     let Some(curve) = edge::curve(target, edge_id)?.cloned() else {
         return Ok(false);
     };
     let ivl = edge::interval(target, edge_id)?;
     let at_w = edge::start_vertex(target, edge_id)? == Some(far)
         || edge::end_vertex(target, edge_id)? == Some(far);
-    // the extraction's error on the homogeneous coefficients, and the smallest weight
-    let mut extract_err = 0.0_f64;
-    let mut w_min = f64::INFINITY;
-    let points: Vec<Point3> = if curve.is_line(k, 3, CURVE_TOL)?.is_some() {
-        vec![
-            curve.evaluate_point(k, ivl.min())?,
-            curve.evaluate_point(k, ivl.max())?,
-        ]
+    let mut spline = None;
+    let hull = if curve.is_line(k, 3, CURVE_TOL)?.is_some() {
+        Hull {
+            points: vec![
+                curve.evaluate_point(k, ivl.min())?,
+                curve.evaluate_point(k, ivl.max())?,
+            ],
+            extract_err: 0.0,
+            w_min: 1.0,
+        }
     } else {
-        let CurveKind::BSpline(base) = curve.kind() else {
-            return Ok(false);
-        };
-        let Some(nurb) = base.nurb.as_ref() else {
+        // a circle or another conic is checked on its exact spline form, over the same parameters
+        let Some(nurb) = curve.b_spline_base().and_then(|base| base.nurb.as_ref()) else {
             return Ok(false);
         };
         let (Some(&first), Some(&last)) = (nurb.knots().first(), nurb.knots().last()) else {
@@ -907,58 +1305,19 @@ fn edge_clear_of_segment(
         if !(first <= lo && lo < hi && hi <= last) {
             return Ok(false);
         }
-        let segment = if first < lo || hi < last {
-            let largest = nurb
-                .cpts()
-                .iter()
-                .flat_map(|c| {
-                    let wt = if c.w == NOW { 1.0 } else { c.w };
-                    [c.x.abs(), c.y.abs(), c.z.abs(), wt.abs()]
-                })
-                .fold(0.0_f64, f64::max);
-            extract_err = gamma(16 * (nurb.degree() + 1)) * largest;
-            nurb.extract_seg(lo, hi)?
-        } else {
-            nurb.clone()
+        let Some(hull) = hull_over(nurb, lo, hi)? else {
+            return Ok(false);
         };
-        let mut out = Vec::new();
-        for c in segment.cpts() {
-            if c.z == NOZ {
-                return Ok(false);
-            }
-            let wt = if c.w == NOW { 1.0 } else { c.w };
-            // weights proved positive keep the curve in the hull
-            let finite = c.x.is_finite() && c.y.is_finite() && c.z.is_finite();
-            if !(finite && crate::geom::certified::above(wt - extract_err, 0.0)) {
-                return Ok(false);
-            }
-            w_min = w_min.min(wt);
-            out.push(Point3::new(c.x / wt, c.y / wt, c.z / wt));
-        }
-        out
+        spline = Some((nurb, lo, hi));
+        hull
     };
+    let Some(err) = hull.rounding(frame) else {
+        return Ok(false);
+    };
+    let points = hull.points;
     let Some(&last_point) = points.last() else {
         return Ok(false);
     };
-    let size = points
-        .iter()
-        .chain(std::iter::once(&frame.w))
-        .flat_map(|p| [p.x.abs(), p.y.abs(), p.z.abs()])
-        .fold(frame.length.abs(), f64::max);
-    if !size.is_finite() {
-        return Ok(false);
-    }
-    // the extraction's error carried through the quotient by a weight (as
-    // `RailPiece::ball` widens it), then the frame's own rounding
-    let carried = if extract_err > 0.0 {
-        extract_err * (1.0 + size) / (w_min - extract_err)
-    } else {
-        0.0
-    };
-    let err = gamma(16) * size + carried;
-    if !err.is_finite() {
-        return Ok(false);
-    }
     let coords: Vec<(f64, f64)> = points.iter().map(|&p| frame.coords(p)).collect();
     let clear = frame.tol + err;
     if at_w {
@@ -982,7 +1341,24 @@ fn edge_clear_of_segment(
         }
         let above = coords.iter().all(|&(_, h)| h >= -err);
         let below = coords.iter().all(|&(_, h)| h <= err);
-        return Ok(above || below);
+        if above || below {
+            return Ok(true);
+        }
+        // a chamfer keeps its end at W there
+        if !round {
+            return Ok(false);
+        }
+        // N tangent to E at W, its curve fitted: the control points beside W can lie past the
+        // line by more than the curve does
+        let Some((nurb, lo, hi)) = spline else {
+            return Ok(false);
+        };
+        // (on both sides within the tolerance, it runs along the line: not proved)
+        let (up, down) = (
+            keeps_to_side(nurb, lo, hi, frame, 1.0)?,
+            keeps_to_side(nurb, lo, hi, frame, -1.0)?,
+        );
+        return Ok(up != down);
     }
     let all = |f: &dyn Fn(f64, f64) -> bool| coords.iter().all(|&(a, h)| f(a, h));
     Ok(all(&|a, _| a < -clear)
@@ -1138,6 +1514,26 @@ fn turned_back_vertex(
     let record = pseudo.fillet_vertex_mut(fv)?;
     record.set_point_class(PointClassType::Vertex, Some(EntityRef::Vertex(tb.far)));
     record.set_fillet_vertex_type(FilletVertexType::OnVertex);
+    Ok(fv)
+}
+
+/// A fillet vertex at the known point `at` (`SM_FV_PRECOMPUTED`, processed), whose class the
+/// caller sets.
+fn precomputed_vertex(
+    k: &Kernel,
+    pseudo: &mut FilletBrep,
+    corner: FilletCornerId,
+    at: Point3,
+) -> Result<VertexId> {
+    let fv = pseudo.brep_mut().add_unlinked_vertex_record(Vertex {
+        point: at,
+        tolerance: 0.0,
+        ..Vertex::default()
+    })?;
+    pseudo.insert_fillet_vertex(fv, FilletVertex::new(k, Some(corner)));
+    let record = pseudo.fillet_vertex_mut(fv)?;
+    record.set_fillet_vertex_type(FilletVertexType::Precomputed);
+    record.set_status(FilStatus::Processed);
     Ok(fv)
 }
 
@@ -1538,6 +1934,9 @@ pub(crate) struct Nx1End<'a> {
     /// Not upstream: each rail rolled onto a face whose foot edge turns back at the rolled-over
     /// edge's vertex ([`TurnedBack`]); `None` for every other rail.
     pub turned_back: [Option<TurnedBack>; 2],
+    /// Where the end face stops at that rail's side edge's far vertex, the point of the round's
+    /// end there and the rail's end ([`PastEnd::short`]); `None` for every other rail.
+    pub short_end: [Option<[Point3; 2]>; 2],
     /// Largest distance past its side edge's far vertex reached by a [`TurnedBack`] rail from
     /// [`rail_passes_side_edge_end`] (`0.0` when none).
     pub turned_back_past: f64,
@@ -2004,6 +2403,7 @@ impl FilletCorner {
             mut end_face,
             mut extend_edge,
             turned_back,
+            short_end,
             turned_back_past,
         } = env;
 
@@ -2109,6 +2509,22 @@ impl FilletCorner {
         // the rib, or its two pieces through S (the piece at the tangent end on the end face,
         // the other on the wall)
         let mut split_vertex = None;
+        // Not upstream (#33644): the rib of an end whose end face stops at a side edge's far
+        // vertex W is split where it passes W: from the rail's end to there the round meets the
+        // face beyond, not the cap, so that piece is no edge of the cap (`foot_ribs`)
+        self.foot_ribs.clear();
+        self.foot_ends.clear();
+        let mut short_vertices = [None, None];
+        if seam.is_none() {
+            for ((slot, short), turned) in short_vertices.iter_mut().zip(short_end).zip(turned_back)
+            {
+                if let (Some([at, rail_end]), Some(turned)) = (short, turned) {
+                    *slot = Some(precomputed_vertex(k, pseudo, corner, at)?);
+                    self.foot_ends.push((turned.far, rail_end));
+                }
+            }
+        }
+        let [short0, short1] = short_vertices;
         let pieces = match seam {
             Some(se) => {
                 let fs = pseudo.brep_mut().add_unlinked_vertex_record(Vertex {
@@ -2130,9 +2546,26 @@ impl FilletCorner {
                 };
                 vec![(start, Some(fs), first_face), (Some(fs), end, second_face)]
             }
-            None => vec![(start, end, None)],
+            None => vec![(short0.or(start), short1.or(end), None)],
         };
         let mut ribs = Vec::new();
+        // the rib's pieces past W, from the rails' ends
+        for (from, to) in [(short0.and(start), short0), (short1, short1.and(end))] {
+            if from.is_none() || to.is_none() {
+                continue;
+            }
+            let rib = pseudo.make_fillet_edge(from, to, Some(corner))?;
+            pseudo
+                .fillet_edge_mut(rib)?
+                .set_fillet_edge_type(FilletEdgeType::FilletXSideFace);
+            let primary = need(
+                eu1::primary_edgeuse(pseudo.brep(), rib)?,
+                "end rib without primary edge use",
+            )?;
+            pseudo.set_edgeuse_fillet_geom(primary, Some(geometry))?;
+            self.foot_ribs.push(rib);
+            ribs.push((rib, None));
+        }
         for (from, to, face) in pieces {
             let rib = pseudo.make_fillet_edge(from, to, Some(corner))?;
             pseudo
@@ -2284,6 +2717,11 @@ impl FilletCorner {
                 .fillet_edge_mut(piece)?
                 .set_original_face(face.or(end_face));
         }
+        for fs in short_vertices.into_iter().flatten() {
+            pseudo
+                .fillet_vertex_mut(fs)?
+                .set_point_class(PointClassType::Face, end_face.map(EntityRef::Face));
+        }
         if square_end.is_some() {
             // its rib and cap are on that plane, not on the end face's surface continued: the
             // rib has no face of the target to be inserted on
@@ -2373,10 +2811,53 @@ impl FilletCorner {
                 _ => None,
             };
             self.continued_foot = None;
+            // Not upstream (#38632): on a chamfer's face that the band ends on within that
+            // face's own length, only the sides across it are continued. Another corner's
+            // continuation of the face is not to be lost for it: one must hold the other.
+            let along_chords = if matches!(solver, SolverObject::ConstantRadius(_))
+                && mixed
+                && total == 3
+                && !tangent_end
+                && !has_turned_back
+                && !self.roll_over
+                && seam.is_none()
+                && square_end.is_none()
+            {
+                chord_end::band_ends_along_chords(
+                    k,
+                    target,
+                    solver.base(),
+                    need(
+                        target.face(face)?.surface.as_ref(),
+                        "end face without surface",
+                    )?,
+                    extension,
+                    ext_dist,
+                    vertex,
+                    self.this_approx_tol_3d(),
+                )?
+                .filter(|held| {
+                    extended_surfaces.get(&face).is_none_or(|other| {
+                        let new = held.surface.natural_uv_domain_if_built();
+                        let old = other.natural_uv_domain_if_built();
+                        new.is_contained_by(&old, EFF_ZERO) || old.is_contained_by(&new, EFF_ZERO)
+                    })
+                })
+            } else {
+                None
+            };
             let new_surface = if let (Some((edge, eu)), Some(foot)) = (tangent_seam, continued) {
                 solver.base_mut().foot_trims.insert(eu, foot.trim);
                 self.continued_foot = Some(Box::new((edge, foot.curve)));
                 foot.surface
+            } else if let Some(held) = along_chords {
+                self.end_extension = Some(reach::EndExtension {
+                    face,
+                    sides: held.sides,
+                    how: extension,
+                    distance: ext_dist,
+                });
+                held.surface
             } else {
                 let angle = crate::math::rad_to_deg(self.tangency_tol_radians);
                 // The other rail can also end inside a circular section
@@ -2493,13 +2974,16 @@ impl FilletCorner {
             } else if let Some(tb) = turned_back[1] {
                 let f = turned_back_vertex(k, pseudo, corner, tb)?;
                 self.vertices.push(f);
-                let arc = pseudo.make_fillet_edge(Some(v1), Some(f), Some(corner))?;
-                let fe = pseudo.fillet_edge_mut(arc)?;
-                fe.set_fillet_edge_type(FilletEdgeType::OnExtendEdge);
-                fe.set_original_edge(Some(tb.edge));
-                fe.set_original_face(Some(tb.face));
-                self.edges.push(arc);
-                *need(self.turned_back_arcs.get_mut(1), "rail index")? = Some(arc);
+                // (an end face that stops at W has no edge from there to the rail's end)
+                if short1.is_none() {
+                    let arc = pseudo.make_fillet_edge(Some(v1), Some(f), Some(corner))?;
+                    let fe = pseudo.fillet_edge_mut(arc)?;
+                    fe.set_fillet_edge_type(FilletEdgeType::OnExtendEdge);
+                    fe.set_original_edge(Some(tb.edge));
+                    fe.set_original_face(Some(tb.face));
+                    self.edges.push(arc);
+                    *need(self.turned_back_arcs.get_mut(1), "rail index")? = Some(arc);
+                }
                 let line = pseudo.make_fillet_edge(Some(f), Some(v2), Some(corner))?;
                 pseudo
                     .fillet_edge_mut(line)?
@@ -2561,13 +3045,15 @@ impl FilletCorner {
                 let face0 = eu1::face(target, sides[0])?;
                 pseudo.fillet_edge_mut(line)?.set_original_face(face0);
                 self.edges.push(line);
-                let arc = pseudo.make_fillet_edge(Some(f), Some(v0), Some(corner))?;
-                let fe = pseudo.fillet_edge_mut(arc)?;
-                fe.set_fillet_edge_type(FilletEdgeType::OnExtendEdge);
-                fe.set_original_edge(Some(tb.edge));
-                fe.set_original_face(Some(tb.face));
-                self.edges.push(arc);
-                *need(self.turned_back_arcs.get_mut(0), "rail index")? = Some(arc);
+                if short0.is_none() {
+                    let arc = pseudo.make_fillet_edge(Some(f), Some(v0), Some(corner))?;
+                    let fe = pseudo.fillet_edge_mut(arc)?;
+                    fe.set_fillet_edge_type(FilletEdgeType::OnExtendEdge);
+                    fe.set_original_edge(Some(tb.edge));
+                    fe.set_original_face(Some(tb.face));
+                    self.edges.push(arc);
+                    *need(self.turned_back_arcs.get_mut(0), "rail index")? = Some(arc);
+                }
                 line
             } else {
                 // Add 2nd fillet edge from origVertex to other expected rail1/sideEdge intersection
@@ -2596,8 +3082,10 @@ impl FilletCorner {
             };
             // The cap's face is oriented at the corner's vertex from the edges before and after
             // it (`MakeFaceBrep` reads the second and third edges): with a turned-back rail 2,
-            // the loop starts after the end rib.
-            if turned_back[1].is_some() || cap_splits[1].is_some() {
+            // the loop starts after the end rib. (Where the end face stops at rail 2's side
+            // edge's far vertex, the second edge runs from there to the corner's vertex, as the
+            // plain cap's does.)
+            if (turned_back[1].is_some() && short1.is_none()) || cap_splits[1].is_some() {
                 // the edges from the end rib on, the rib moved to their end
                 let rotated: Vec<EdgeId> = self
                     .edges
@@ -2647,6 +3135,9 @@ impl FilletCorner {
                     });
                 }
             }
+
+            // the rib's split points, after the vertices the cap is made of
+            self.vertices.extend(short_vertices.into_iter().flatten());
 
             // When endFace connects to more than the filletSurface and 1 other Face,
             // check for gaps
@@ -2965,6 +3456,43 @@ mod tests {
     /// inside it, do. A chord with its ends and midpoint within the tolerance but farther off
     /// between them does not (the unit cylinder along z: W on it, R and the midpoint 0.01 off,
     /// more than 0.0104 off at five-twelfths), nor a ruling just past the tolerance, nor NaN.
+    /// A fitted edge tangent to the segment's line at W. The control points of the span at W are
+    /// `(0, 0)`, `(0.473, -8.7e-5)`, `(1.231, 0.039)`, `(2.328, 0.25)` along and across: the second
+    /// lies 8.7e-5 past the line, and the curve itself, `h = -2.61e-4 t + 0.1175 t^2 + ...`, at most
+    /// `(2.61e-4)^2 / (4 * 0.1175) = 1.45e-7`. So it keeps to the side it rises on within 1e-5 and
+    /// not within 1e-8, and never to the other. A net 1e-6 off the line keeps to both.
+    #[test]
+    fn a_fitted_edge_tangent_at_w_keeps_to_the_side_its_curve_is_on() {
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::CPoint;
+
+        let edge = |h: [f64; 4]| {
+            let points = [0.0, 0.473, 1.231, 2.328]
+                .iter()
+                .zip(h)
+                .map(|(&a, h)| CPoint::new(a, h, 0.0, 1.0))
+                .collect();
+            let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+            NurbCurve::new(points, 3, knots).expect("curve")
+        };
+        let keeps = |curve: &NurbCurve, tol: f64, side: f64| {
+            let frame = super::SegmentFrame {
+                w: Point3::new(0.0, 0.0, 0.0),
+                along: Vec3::new(1.0, 0.0, 0.0),
+                across: Vec3::new(0.0, 1.0, 0.0),
+                length: 0.01,
+                tol,
+            };
+            super::keeps_to_side(curve, 0.0, 1.0, &frame, side).expect("proof")
+        };
+        let rising = edge([0.0, -8.7e-5, 0.039, 0.25]);
+        assert!(keeps(&rising, 1e-5, 1.0));
+        assert!(!keeps(&rising, 1e-8, 1.0));
+        assert!(!keeps(&rising, 1e-5, -1.0));
+        let along = edge([0.0, 1e-6, -1e-6, 0.0]);
+        assert!(keeps(&along, 1e-5, 1.0) && keeps(&along, 1e-5, -1.0));
+    }
+
     #[test]
     fn a_cylinder_holds_a_segment_only_within_the_tolerance_all_along_it() {
         let cylinder = Cylinder {

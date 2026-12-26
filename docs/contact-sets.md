@@ -36,6 +36,12 @@ along sampled face directions. This handles tilted thin plates while keeping cur
 practical to drive. It is not exact continuous collision detection: locally thin walls in
 a larger body, unsampled face directions and very small geometric details remain limitations.
 
+Every pair of the set is checked where a drive starts. At the positions after that, a pair that
+stands as it stood at the start, one body against the other, is not checked again: parts fixed to
+each other, or carried together by one moving part, cost those positions nothing. What counts is
+where the bodies are, not how they are joined, so a pair that a motion link or a closed loop moves
+after all is checked.
+
 A drive does not check every position of that even spacing. It goes from one checked position to the
 next as far as the pairs of the set allow: of each pair, how far one body moves against the other
 (the corners of its box, in the other's frame) may be the gap between their boxes at the start of
@@ -74,6 +80,15 @@ way up, a direction no hole crosses first. A countersink along the direction, or
 of the plane, leaves the pair to its solids. A contact less than 0.00002 mm deep counts as touching.
 Flat parts come to rest just short of contact: within two millionths of the largest part's size, and
 never more than 0.002 mm.
+
+A wall swept straight from a spline (a polynomial B-spline, which is what a sketch's spline gives)
+leaves the part flat as well. Its curve is held between two outlines of lines and arcs: one that
+holds the part and one that lies in it, at most a millionth of the part's size apart. Two such parts
+are clear when the outlines that hold them are clear, and overlap when the ones that lie in them
+overlap; between the two the pair is left to its solids, as for a hole across. A rational spline, a
+spline face that is revolved or lofted, and a spline wall on a part that also has a hole across
+leave the part to its solids. So does a part whose spline walls take more than 4096 arcs in all to
+hold that closely: a gear of many spline teeth, for one.
 
 When a motion or assembly exceeds the sampling, geometry or collision-work budget, the command
 returns an error and restores the document. Use smaller drive increments or a smaller contact set.
