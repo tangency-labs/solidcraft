@@ -6284,9 +6284,9 @@ pub(super) fn extension_of(
     }
 }
 
-/// Whether the blend that `s` is an offset of has a net the check refuses for a row drawn into a
-/// point inside it (`SmBSplineSurface` test #2). Near where a varying radius runs down to nothing
-/// a blend's definition is carried on in ever shorter spans, until their rows all but coincide
+/// Whether `s` is an offset of a blend with a net the check refuses for a row drawn into a point
+/// inside it (`SmBSplineSurface` test #2). Near where a varying radius runs down to nothing a
+/// blend's definition is carried on in ever shorter spans, until their rows all but coincide
 /// (solidcraft#40953). `false` for any other surface.
 ///
 /// # Errors
@@ -6298,9 +6298,7 @@ fn blend_has_internal_pole(kernel: &Kernel, s: &Surface) -> Result<bool> {
         at = o.base_surface();
     }
     match at.kind() {
-        SurfaceKind::ProceduralBlend(pb) => {
-            fails_internal_pole_test(kernel, &Surface::from(pb.net.clone()))
-        }
+        SurfaceKind::ProceduralBlend(_) => fails_internal_pole_test(kernel, s),
         _ => Ok(false),
     }
 }
