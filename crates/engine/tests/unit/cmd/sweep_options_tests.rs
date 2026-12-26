@@ -1324,7 +1324,8 @@ fn a_profile_at_a_corner_wider_than_the_paths_rounds_is_refused() {
     assert!(got.is_err(), "{got:?}");
 }
 
-/// A profile narrower than the rounds still sweeps from the corner, into the body the one drawn
+/// A profile narrower than the rounds still sweeps from the corner, the path's only one, and is
+/// mitred there, into the body the one drawn
 /// across the front side gives. `s` inside the outline the path is `P - s (3 pi / 2 + 2)` long:
 /// each round loses a quarter turn's, the sharp corner 2 s. The profile is 1 high to s = 2, rises to
 /// 4 at 3 and ends at 6: area 16.5, first moment 2 + 6.5 + 54 = 62.5.

@@ -1206,8 +1206,9 @@ mod imp {
         if !translate
             && along
             && let Some(path) = from_where_it_leaves_the_plane(plane, pieces, path)?
+            && let Some((plane, path)) = begun_beside_its_corner(plane, path)?
         {
-            return sweep_naming_folds(plane, pieces, &path, false);
+            return sweep_naming_folds(&plane, pieces, &path, false);
         }
         sweep_naming_folds(&carried, pieces, path, translate)
     }
@@ -1282,6 +1283,21 @@ mod imp {
             )));
         }
         Ok(Some(path))
+    }
+
+    /// The closed `path` begun at a corner, where the profile on `plane` stands, and the profile
+    /// there. A path with no other corner is one smooth run, whose ends would meet at the corner
+    /// unmitred: it is begun a segment later instead, with the profile carried along that segment,
+    /// so the corner lies between two runs and [`cornered`] mitres it. None where that segment is
+    /// neither a line nor an arc, whose motion [`carried_along`] doesn't give.
+    fn begun_beside_its_corner(plane: &Plane, path: Vec<crate::PathSeg>) -> Result<Option<(Plane, Vec<crate::PathSeg>)>> {
+        if smooth_runs(&path)?.len() > 1 {
+            return Ok(Some((*plane, path)));
+        }
+        let Some((first, rest)) = path.split_first() else { return Ok(None) };
+        let Some(along) = carried_along(std::slice::from_ref(first), seg_len(first)) else { return Ok(None) };
+        let later = rest.iter().chain(std::iter::once(first)).copied().collect();
+        Ok(Some((placed(plane, &along), later)))
     }
 
     /// [`sweep`] of a profile already where the sweep starts.
