@@ -2336,6 +2336,8 @@ struct ComponentRows<'a> {
     groups: Vec<(ObjectId, &'a str)>,
     sketches: Vec<u64>,
     features: bool,
+    /// STEP files brought in here draw annotations.
+    drawings: bool,
 }
 
 fn component_rows(s: &Session) -> BTreeMap<u64, ComponentRows<'_>> {
@@ -2363,6 +2365,9 @@ fn component_rows(s: &Session) -> BTreeMap<u64, ComponentRows<'_>> {
         if f.kind.is_construction() {
             row.folders.insert("construction");
         }
+    }
+    for (component, _) in s.drawn_imports() {
+        rows.entry(component).or_default().drawings = true;
     }
     rows
 }
@@ -2489,14 +2494,15 @@ fn collect_group_keys(
     Ok(())
 }
 
-fn collect_annotation_keys(s: &Session, component: u64, mode: FoldMode, keys: &mut FoldKeys<'_>) -> Result<()> {
+fn collect_annotation_keys(s: &Session, component: u64, has_drawings: bool, mode: FoldMode, keys: &mut FoldKeys<'_>) -> Result<()> {
     let planes: Vec<_> = s.doc.annotations.planes.iter().filter(|p| p.component == component).collect();
     let has_unattached_notes =
         s.doc.notes.iter().any(|n| {
             n.component == component && n.plane.filter(|id| s.doc.annotations.plane(*id).is_some_and(|p| p.component == component)).is_none()
         });
     let has_welds = component == 0 && s.doc.welds.iter().any(|r| r.symbol.is_some() || r.settings.symbol().is_ok());
-    if planes.is_empty() && !has_unattached_notes && !has_welds {
+    // The rows of STEP files below it stay folded: opening one has the file read.
+    if planes.is_empty() && !has_unattached_notes && !has_welds && !has_drawings {
         return Ok(());
     }
     let visible_only = mode == FoldMode::ExpandVisible;
@@ -2544,8 +2550,12 @@ fn collect_component_keys(
         } else {
             keys.add_closed(key)?;
         }
+        if rows.is_some_and(|r| r.drawings) {
+            let open = !visible_only || !s.folder_hidden(&format!("c{component}/annotations"));
+            keys.add_open_or_close(format!("{prefix}/annotations"), open)?;
+        }
     } else {
-        collect_annotation_keys(s, component, mode, keys)?;
+        collect_annotation_keys(s, component, rows.is_some_and(|r| r.drawings), mode, keys)?;
     }
     if let Some(rows) = rows {
         for folder in &rows.folders {

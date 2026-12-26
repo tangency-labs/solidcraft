@@ -2721,3 +2721,106 @@ fn delete_after_picking_a_joint_leaves_the_note_that_was_selected() {
     crate::model_notes::select(&mut h.app, Some(note));
     assert!(h.app.tree.picked_timeline_groups.is_empty());
 }
+
+/// #36564: the annotations a STEP file draws are rows of the Annotations folder, by file and by
+/// the views of the file. They start hidden, the eyes show them on the model, a click on a row
+/// lights the faces it points to without selecting them, and none of it changes the design.
+#[test]
+fn drawings_of_a_step_file_are_rows_whose_eyes_show_them_on_the_model() {
+    use crate::drawn_annotations::{lit_faces, settle};
+    use solidcraft_engine::Sel;
+    let sample = include_str!("../../../docs/formats/samples/pmi-block.step");
+    let end = "ENDSEC;\nEND-ISO-10303-21;";
+    let entities = "#9000=COORDINATES_LIST('',3,((0.,0.,20.),(8.,0.,20.),(8.,0.,240.)));\n\
+         #9010=TESSELLATED_ANNOTATION_OCCURRENCE('Drawn F1',(),#9011);\n#9011=TESSELLATED_GEOMETRIC_SET('flatness',(#9012));\n\
+         #9012=TESSELLATED_CURVE_SET('',#9000,((1,2),(2,3)));\n\
+         #9020=TESSELLATED_ANNOTATION_OCCURRENCE('',(),#9021);\n#9021=TESSELLATED_GEOMETRIC_SET('note',(#9022));\n\
+         #9022=TESSELLATED_CURVE_SET('',#9000,((1,2)));\n\
+         #9040=ANNOTATION_PLACEHOLDER_OCCURRENCE('Placed',(),#9041,.ANNOTATION_TEXT.,1.);\n#9041=GEOMETRIC_SET('flatness',(#13));\n\
+         #9050=DRAUGHTING_MODEL_ITEM_ASSOCIATION('','',#225,#9060,#9010);\n\
+         #9060=(CHARACTERIZED_OBJECT('','')CHARACTERIZED_REPRESENTATION()DRAUGHTING_MODEL()REPRESENTATION('Top',(#9061,#9010,#9040),#9));\n\
+         #9061=CAMERA_MODEL_D3('Top',#13,$);\n#9070=ANNOTATION_PLANE('',(),#9071,(#9020));\n#9071=PLANE('',#9072);\n\
+         #9072=AXIS2_PLACEMENT_3D('',#9073,#9074,#9075);\n#9073=CARTESIAN_POINT('',(0.,0.,0.));\n#9074=DIRECTION('',(0.,-1.,0.));\n\
+         #9075=DIRECTION('',(1.,0.,0.));\n";
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-drawn-step-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("drawn.step");
+    std::fs::write(&path, sample.replace(end, &format!("{entities}{end}"))).unwrap();
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    h.app.run("file.insert_step", json!({"path": path, "link": false})).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    settle(&mut h);
+    let import = h.app.session.drawn_imports()[0].1;
+    let on = |h: &Harness| [9010, 9020].map(|item| h.app.session.drawn_shown(import, item));
+    // Lines in the colour of a finished sketch; the sample has no sketch.
+    let lines = |h: &Harness| {
+        let sc = crate::viewport::build_scene(&h.app);
+        let ink = crate::viewport::c4(solidcraft_theme::Tokens::view().sketch_fixed);
+        let colour = |r: &[u8; 32]| sc.palette.get(crate::gpu::PaletteIndex(u32::from_le_bytes(r.get(24..28)?.try_into().ok()?)));
+        sc.lines.as_chunks::<32>().0.iter().filter(|r| colour(r) == Some(ink)).count()
+    };
+    let plain = crate::viewport::scene_bounds(&h.app).max.z;
+    let (doc, dirty) = (h.app.session.doc.clone(), h.app.session.is_dirty());
+
+    // Nothing of the drawings is read, and none is shown, until its row is opened.
+    let seen = |handle: &str| crate::scenario::handle_at(handle).is_some();
+    // The rows of the file's component down to its Annotations folder, and how many such folders show.
+    let (component, _) = h.app.session.drawn_imports()[0];
+    let folders = |h: &mut Harness| {
+        let doc = h.app.session.doc.clone();
+        for placed in doc.occurrences.iter().filter(|o| o.component == component) {
+            for key in [format!("o:{}", placed.id), format!("o:{}/annotations", placed.id)] {
+                crate::browser::set_open(&mut h.app, &key, true, true);
+            }
+        }
+        h.frames(3);
+        crate::browser::drawn_rows().iter().filter(|row| row.0 == "Annotations").count()
+    };
+    assert_eq!(folders(&mut h), 1, "{:?}", crate::browser::drawn_rows());
+    assert!(seen("row:From drawn.step") && !seen("row:Top"), "{:?}", crate::browser::drawn_rows());
+    assert!(matches!(h.app.session.drawn_known(import), solidcraft_engine::drawn_annotations::DrawnList::Unread));
+    assert_eq!((on(&h), lines(&h)), ([false, false], 0));
+    click(&mut h, "row:From drawn.step");
+    settle(&mut h);
+    assert!(seen("row:Top") && seen("row:Not in a view"), "{:?}", crate::browser::drawn_rows());
+    click(&mut h, "row:Not in a view");
+    click(&mut h, "row:Top");
+    assert!(seen("eye:Drawn F1") && seen("eye:note"), "one without a name has its kind's: {:?}", crate::browser::drawn_rows());
+    assert!(seen("row:Placed") && !seen("eye:Placed"), "one the file gives no drawing for cannot be shown");
+
+    click(&mut h, "eye:Drawn F1");
+    settle(&mut h);
+    assert_eq!((on(&h), lines(&h)), ([true, false], 2));
+    assert!(plain < 200.0 && crate::viewport::scene_bounds(&h.app).max.z > 239.0, "the depth range holds it");
+    click(&mut h, "eye:Top");
+    assert_eq!((on(&h), lines(&h)), ([false, false], 0));
+    click(&mut h, "eye:From drawn.step");
+    assert_eq!((on(&h), lines(&h)), ([true, true], 3));
+
+    // Picked: its face is lit, nothing is selected, and Delete leaves the design alone.
+    click(&mut h, "row:Drawn F1");
+    let lit = lit_faces(&h.app).to_vec();
+    let [Sel::Face { body, index, .. }] = lit.as_slice() else { panic!("{lit:?}") };
+    assert_eq!(h.app.session.drawn_faces(import, 9010), [(body.clone(), *index)]);
+    assert!(h.app.highlighted().contains(&lit[0]) && !h.app.session.has_selection());
+    let edge = crate::viewport::c4(solidcraft_theme::Tokens::get().sel_edge);
+    assert!(crate::viewport::build_highlight(&h.app).palette.entries().contains(&edge));
+    h.step(&json!({"key": "Delete"})).unwrap();
+    h.frames(3);
+    assert!(std::sync::Arc::ptr_eq(&h.app.session.doc, &doc) && h.app.session.is_dirty() == dirty, "{:?}", h.app.status);
+    // Another pick lets it go.
+    h.app.run("select.set", json!({"items": [{"type": "body", "name": body}]})).unwrap();
+    h.frames(3);
+    assert!(lit_faces(&h.app).is_empty());
+
+    // Placed again, the part has its folder at both places and its drawings stand on both.
+    h.app.run("occurrence.copy", json!({"component": component, "translate": [0, 0, -300]})).unwrap();
+    assert_eq!((folders(&mut h), lines(&h)), (2, 6), "{:?}", crate::browser::drawn_rows());
+
+    // The folder's eye hides them with everything else in it.
+    click(&mut h, "eye:Annotations");
+    assert_eq!(lines(&h), 0);
+    assert_eq!(on(&h), [true, true], "each keeps its own eye");
+}

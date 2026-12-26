@@ -781,6 +781,8 @@ pub use step_in::step_import_shared_with_workers;
 pub use step_in::step_import_shared_with_workers_mode;
 pub use step_in::step_import_unchecked;
 pub use step_in::step_orientation_errors;
+pub use step_in::step_read_drawings;
+pub use step_in::step_read_drawn_lines;
 pub use step_in::step_read_pmi;
 pub use step_in::step_validate;
 pub use step_in::wait_for_kept_imports;

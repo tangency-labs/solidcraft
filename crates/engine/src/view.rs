@@ -382,6 +382,7 @@ fn bounds_by(s: &Session, warm: bool, of: impl Fn(&solidcraft_doc::ModelBody) ->
                 b.add(p);
             }
         }
+        b = b.union(&s.drawn_view().bounds());
     }
     Ok(b)
 }
@@ -1716,6 +1717,20 @@ fn build_scene(
     for line in s.isocurve_lines(solidcraft_doc::display_quality::current()).iter().flat_map(|lines| lines.iter()) {
         tracked_ok = false;
         sc.lines.push(SceneLine { points: line.points.clone(), color: p.isocurve, alpha: 1.0, width: 1.4, on_top: false, motion_slot: 0 });
+    }
+    // The annotations STEP files draw; out of the way while a sketch is edited, as the design's own.
+    if s.drawings_shown() && s.active_sketch.is_none() {
+        tracked_ok = false;
+        let mut filled = solidcraft_geom::Mesh::default();
+        for piece in &s.drawn_view().pieces {
+            for [a, b] in piece.segments() {
+                sc.lines.push(SceneLine { points: vec![a, b], color: p.sketch_fixed, alpha: 1.0, width: 1.4, on_top: false, motion_slot: 0 });
+            }
+            piece.add_triangles(&mut filled);
+        }
+        if filled.triangle_count() > 0 {
+            sc.meshes.push(SceneMesh { closed: false, ..SceneMesh::solid(Arc::new(filled), p.sketch_fixed) });
+        }
     }
     for ss in &st.sketches {
         let active = s.active_sketch == Some(ss.feature);

@@ -577,6 +577,7 @@ pub(crate) fn let_go_of_picks(app: &mut SolveApp) {
     t.picked_canvases.clear();
     t.picked_joints.clear();
     t.picked_links.clear();
+    crate::drawn_annotations::let_go(app);
 }
 
 /// Puts back the picks parked with the design now shown; picks parked with another session (the
@@ -1455,6 +1456,7 @@ pub(crate) mod class {
     pub(crate) const VIEW: u32 = 10;
     pub(crate) const RENDER: u32 = 11;
     pub(crate) const WELD: u32 = 12;
+    pub(crate) const DRAWING: u32 = 13;
 }
 
 /// What a Browser row is beyond its look: its tree key, whether it is an item of the selection
@@ -1837,7 +1839,7 @@ pub(crate) fn fold_open(app: &SolveApp, key: &str, default: bool) -> bool {
 
 /// Open or close a row in the tree's own folds, whichever way it starts; whether that changed it.
 /// Opening it also lifts a close made during a search, so a revealed row shows either way.
-fn set_open(app: &mut SolveApp, key: &str, default: bool, open: bool) -> bool {
+pub(crate) fn set_open(app: &mut SolveApp, key: &str, default: bool, open: bool) -> bool {
     let was = fold_open(app, key, default);
     if open {
         app.tree.search.open(key);
@@ -3097,7 +3099,7 @@ fn component_level(
     }
 }
 
-fn occurrence_key(path: &[u64]) -> String {
+pub(crate) fn occurrence_key(path: &[u64]) -> String {
     use std::fmt::Write;
     let mut key = String::from("o:");
     for (i, id) in path.iter().enumerate() {
@@ -3539,6 +3541,9 @@ fn occurrence_rows_inner(
     }
     if !render {
         features::rows(app, rows, placement.component, path, depth + 1, acts);
+        if let Some(menu) = crate::drawn_annotations::placed_rows(app, rows, placement.component, path, depth + 1, !visible) {
+            acts.menu = Some(menu);
+        }
     }
     if path.len() < 64 {
         let child_faded = !visible;

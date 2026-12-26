@@ -1027,7 +1027,7 @@ pub(crate) fn scene_bounds(app: &SolveApp) -> solidcraft_engine::geom::Aabb3 {
     // The routes the frame draws share the scene's depth range, so the projection's clip
     // planes do not cut a route that reaches past the bodies. Product views draw none.
     b = b.union(&route_bounds(app));
-    b
+    b.union(&crate::drawn_annotations::bounds(app))
 }
 
 /// The scene without the route lines: the box picking tolerances and the zoom floor come
@@ -1597,6 +1597,8 @@ fn base_scene_key_with_names(
         [pick.at.x, pick.at.y, pick.at.z].map(f64::to_bits).hash(&mut h);
         (pick.points, pick.polygon).hash(&mut h);
     }
+    // And the drawings of STEP files (they follow the bodies too).
+    crate::drawn_annotations::scene_key(app).hash(&mut h);
     h.finish()
 }
 
@@ -4517,6 +4519,7 @@ fn build_scene_published(app: &SolveApp) -> (GpuScene, PublishedBlocks) {
     continuity_seams(&mut sc, app);
     isocurves(&mut sc, app);
     control_nets(&mut sc, app);
+    crate::drawn_annotations::draw(&mut sc, app);
     crate::edit_in_place::draw_context(app, &mut sc);
     let mut block_of = std::collections::HashMap::with_capacity(sc.blocks.len() * 8);
     for (i, block) in draws.iter().enumerate() {
@@ -11128,6 +11131,7 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     app.viewport.hover_feature.hash(&mut h);
     app.viewport.hover_bodies.hash(&mut h);
     crate::browser::selected_weld(app).hash(&mut h);
+    crate::drawn_annotations::picked_key(app).hash(&mut h);
     crate::select_other::hovered_body(app).hash(&mut h);
     crate::select_other::hovered_occurrence(app).hash(&mut h);
     crate::select_other::hovered_face(app).hash(&mut h);
@@ -13067,6 +13071,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         sc.planned = planned;
     }
 
+    crate::drawn_annotations::draw_picked(&mut sc, app);
     if solidcraft_engine::geom::env::var_os("PROFILE_FRAMES").is_some() {
         let in_blocks = |f: fn(&crate::gpu::SceneBlock) -> usize| sc.blocks.iter().map(f).sum::<usize>();
         let tris = sc.tris.len() + in_blocks(|b| b.bytes.vertices.len());
