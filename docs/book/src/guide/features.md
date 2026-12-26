@@ -252,7 +252,7 @@ the face stops off; the arrow then moves in round steps only, as before. The dis
 While the window of a **Box**, **Cylinder** or **Sphere** is open, for a new shape or in Edit
 Feature, an arrow stands on each wall a size moves: Length, Width and Height of a box, Diameter (or
 Radius) and Height of a cylinder, Diameter of a sphere. Pull it and the wall follows the pointer in
-the same round steps; Alt or Ctrl pulls freely. The box's corner (or its center, when that places
+the same round steps; Ctrl (Cmd on a Mac) or Alt pulls freely. The box's corner (or its center, when that places
 it), the cylinder's axis and bottom and the sphere's center stay where they are. The value shows
 beside the arrow, where you can type it too, and Esc during a pull puts it back. A size that holds
 a parameter's name or a formula has no arrow, so a pull never replaces it.
