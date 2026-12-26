@@ -7115,7 +7115,6 @@ const CANDIDATE_INDEX: &str = "the best index is that of a candidate pushed";
 mod tests {
     use super::*;
     use crate::geom::axis2_placement::Axis2Placement;
-    use crate::nurbs::b_spline_curve::p2::ControlPointForm;
     use crate::nurbs::b_spline_curve::BSplineCurve;
     use crate::surface::cone::Cone;
 
