@@ -27,6 +27,10 @@ pub use solidcraft_kernel_api::Penetration;
 /// Work for one scx query.
 const WORK: u64 = 1 << 28;
 
+/// Work for a certified search a measurement asks for ([`body_distance_measured`],
+/// [`interiors_disjoint_measured`]): about 2.5 s. Past it the sampled arm answers the measurement, not marked exact.
+const CERTIFY_WORK: u64 = 1 << 18;
+
 fn p3(v: Vec3) -> Point3 {
     crate::scx::point([v.x, v.y, v.z])
 }
@@ -129,7 +133,21 @@ impl<'a> DistanceShape<'a> {
 /// `f64::INFINITY` for any): `None` when the meshes show it is not. Overlapping bodies are not
 /// told apart from touching ones here (both give 0 or the distance between their surfaces):
 /// an intersection says whether they share volume.
+///
+/// Certified, the search has the whole of a query's work: for a contact sweep, which steps by the
+/// distance and must not be given one too long. A measurement asks [`body_distance_measured`].
 pub fn body_distance(a: &DistanceShape, b: &DistanceShape, limit: f64) -> Result<Option<BodyDistance>> {
+    body_distance_on(a, b, limit, WORK)
+}
+
+/// [`body_distance`] for a measurement (Clearance): certified, the search has [`CERTIFY_WORK`], and
+/// where that runs out the distance is sampled, as [`crate::rigor::Rigor::Fast`] does, and not
+/// marked exact.
+pub fn body_distance_measured(a: &DistanceShape, b: &DistanceShape, limit: f64) -> Result<Option<BodyDistance>> {
+    body_distance_on(a, b, limit, CERTIFY_WORK)
+}
+
+fn body_distance_on(a: &DistanceShape, b: &DistanceShape, limit: f64, certify_work: u64) -> Result<Option<BodyDistance>> {
     let slack = 2.0 * (a.chord + b.chord);
     let Some(m) = a.mesh_closest(b, if limit.is_finite() { limit + slack } else { f64::INFINITY }) else { return Ok(None) };
     let mesh = BodyDistance { distance: m.distance, from: m.a, to: m.b, exact: false };
@@ -150,7 +168,6 @@ pub fn body_distance(a: &DistanceShape, b: &DistanceShape, limit: f64) -> Result
     });
     let seeds = scx_bodyq::Seeds { pairs: &seeds, chord: [a.chord, b.chord] };
     let stop = crate::scx::call_stop();
-    let mut budget = Budget::new(WORK);
     // Bracketed to a 64th of the bodies' resolution (scx's zone, 1e-5 mm by default), as scx
     // brackets its own searches: fine enough for a contact sweep that stops a part to 1e-6 mm,
     // and coarse enough that a gap along a continuum of equal distances (two coaxial cylinders'
@@ -160,18 +177,38 @@ pub fn body_distance(a: &DistanceShape, b: &DistanceShape, limit: f64) -> Result
     // Under the call's rigor (scx PF4730, DST3): Certified is scx's certified contact search;
     // Fast settles from the mesh seeds by projections, as the pin's adapter does.
     let proofs = crate::scx::call_proofs();
+    let certified = proofs == scx_brep::op::Proofs::Prove;
+    // Certified, a measurement's search gets a budget it can afford (CERTIFY_WORK). Where the
+    // nearest points form a continuum (a pin in its bore, coplanar faces a hair apart, linked
+    // rings) the bracket closes only once its cells shrink to the gap, which took the whole
+    // 240 s budget; there the answer is the sampled arm's, the pin's own walk, not marked exact.
+    let mut budget = Budget::new(if certified { certify_work } else { WORK });
     let found =
         guard("body distance", || Ok(scx_bodyq::faces_nearest(ra, fa, rb, fb, &seeds, scx_surface::Aim::Width(width), proofs, &mut budget, &stop)))?;
+    let found = match found {
+        Err(scx_bodyq::ContactError::Short { why, .. }) if certified && certify_work < WORK && why != scx_surface::Short::Stopped => {
+            let mut budget = Budget::new(WORK);
+            let sampled = scx_brep::op::Proofs::Sample;
+            match guard("body distance", || {
+                Ok(scx_bodyq::faces_nearest(ra, fa, rb, fb, &seeds, scx_surface::Aim::Width(width), sampled, &mut budget, &stop))
+            })? {
+                Ok(d) => Err(d.settle_with(|mark| log::debug!("body distance taken on a sample: {:?}", mark.site()))),
+                Err(e) => Ok(Err(e)),
+            }
+        }
+        other => Ok(other),
+    };
     // A search cut short gives the points it reached, measured on the exact faces but not
-    // certified to the aim: not exact.
+    // certified to the aim: not exact. So does the sampled fallback (`Err` above).
     let (gap, exact, sampled) = match found {
-        Ok(d) => {
+        Err(gap) => (gap, false, true),
+        Ok(Ok(d)) => {
             let sampled = d.is_sampled();
             let gap = d.settle_with(|mark| log::debug!("body distance taken on a sample: {:?}", mark.site()));
             (gap, true, sampled)
         }
-        Err(scx_bodyq::ContactError::Short { reached, .. }) => (reached, false, proofs != scx_brep::op::Proofs::Prove),
-        Err(scx_bodyq::ContactError::Query(e)) => return Err(failed(&e)),
+        Ok(Err(scx_bodyq::ContactError::Short { reached, .. })) => (reached, false, !certified),
+        Ok(Err(scx_bodyq::ContactError::Query(e))) => return Err(failed(&e)),
     };
     let Some(w) = gap.witness else { return Ok(Some(mesh)) };
     let (from, to) = (v3(w.a.point), v3(w.b.point));
@@ -784,19 +821,39 @@ pub fn segment_closest(start: Vec3, end: Vec3, body: &Body, to: Members) -> Resu
 }
 
 /// Certified non-boolean test for whether two solid B-rep bodies share no interior volume
-/// (pure contact or disjoint, never penetrating).
+/// (pure contact or disjoint, never penetrating), on the whole of a query's work: for modelling,
+/// where an undecided pair can change the result. A measurement asks
+/// [`interiors_disjoint_measured`].
 ///
 /// Returns `Some(true)` when certified disjoint or flush contact with no interior overlap,
 /// `Some(false)` when real interior overlap is proved, and `None` for mesh bodies, bodies the
 /// kernel can't take, or undecided geometry.
 pub fn interiors_disjoint(a: &Body, b: &Body) -> Option<bool> {
+    interiors_disjoint_on(a, b, false)
+}
+
+/// [`interiors_disjoint`] for a measurement (Clearance, Interference), which has other tests for a
+/// pair it leaves undecided: on [`CERTIFY_WORK`] for each of scx's two queries, and the contact
+/// query aimed at the bodies' zone, the only width the interiors' answer reads. On the whole of
+/// the work, scx's interference spent 240 s on some far poses of a pin in a plate before giving up,
+/// and the contact query as long on two linked rings.
+pub fn interiors_disjoint_measured(a: &Body, b: &Body) -> Option<bool> {
+    interiors_disjoint_on(a, b, true)
+}
+
+fn interiors_disjoint_on(a: &Body, b: &Body, measured: bool) -> Option<bool> {
     let (Some(ra), Some(rb)) = (exact_body(a).ok()?, exact_body(b).ok()?) else {
         return None;
     };
     // scx's interference answers this very question for two solids (PF2681): apart, touching
     // within the coincidence (a pin a hair off its hole), or overlapping. Where it can't say
     // (a sheet, a gap at the coincidence itself), the contact query below decides.
-    match crate::scx::with_cx(|cx| scx_boolean::interference(ra, rb, cx)) {
+    let told = if measured {
+        crate::scx::with_cx_within(CERTIFY_WORK, |cx| scx_boolean::interference(ra, rb, cx))
+    } else {
+        crate::scx::with_cx(|cx| scx_boolean::interference(ra, rb, cx))
+    };
+    match told {
         Ok(scx_boolean::Interference::Apart { .. } | scx_boolean::Interference::Touch { .. }) => return Some(true),
         Ok(scx_boolean::Interference::Overlap { .. }) => return Some(false),
         // PF6864: what they share is not proved thinner than the resolution, and scx's own contact
@@ -806,8 +863,13 @@ pub fn interiors_disjoint(a: &Body, b: &Body) -> Option<bool> {
         Err(_) => {}
     }
     let stop = crate::scx::call_stop();
-    let mut budget = Budget::new(WORK);
-    let contact = scx_bodyq::contact(ra, rb, aim(a.size().max(b.size())), &mut budget, &stop).ok()?;
+    let (mut budget, asked) = if measured {
+        let width = ra.resolution().zone().mm().max(rb.resolution().zone().mm());
+        (Budget::new(CERTIFY_WORK), scx_surface::Aim::Width(width))
+    } else {
+        (Budget::new(WORK), aim(a.size().max(b.size())))
+    };
+    let contact = scx_bodyq::contact(ra, rb, asked, &mut budget, &stop).ok()?;
     match contact.interiors {
         scx_bodyq::Interiors::Disjoint => Some(true),
         scx_bodyq::Interiors::Overlap => Some(false),

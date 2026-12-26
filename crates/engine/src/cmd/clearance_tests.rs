@@ -385,6 +385,46 @@ fn a_hinge_gap_is_measured_on_the_trimmed_faces_at_every_angle() {
     }
 }
 
+/// Two linked rings, of radii 30 and 8, each through the other's hole with its centre on the other's
+/// spine: every point of one spine is 30 from the other, so they stand 30 - 8 - 8 = 14 apart all
+/// round a circle. Proving that takes minutes. A design that doesn't certify its geometry samples it
+/// instead, as its features are.
+#[test]
+fn linked_rings_of_a_design_that_does_not_certify_are_measured_on_a_sample() {
+    solidcraft_kernel::rigor::following_designs(|| {
+        let mut s = Session::default();
+        assert!(!s.doc.certify_geometry);
+        for name in ["A", "B"] {
+            run(&mut s, "solid.torus", json!({"major": 30, "minor": 8, "center": [0, 0, 0], "operation": "new", "body_name": name}));
+        }
+        run(&mut s, "solid.move", json!({"bodies": ["B"], "matrix": [[1, 0, 0, 30], [0, 0, -1, 0], [0, 1, 0, 0]]}));
+        let v = run(&mut s, "inspect.clearance", json!({"pairs": [["A", "B"]], "clearance": 100}));
+        assert_eq!((v["pairs_checked"].as_u64(), v["unchecked_count"].as_u64()), (Some(1), Some(0)), "{v}");
+        assert!((f(&v["near"][0]["distance_mm"]) - 14.0).abs() < 1e-6, "{v}");
+        assert_eq!(v["overlaps"].as_array().map(Vec::len), Some(0), "{v}");
+        let v = run(&mut s, "inspect.interference", json!({}));
+        assert_eq!(v["count"].as_u64(), Some(0), "{v}");
+    });
+}
+
+/// A pair measured with "Certify geometry" off is measured again once it is on: a sampled distance
+/// is never given for a proved one. Two cubes of 10 stand 3 apart.
+#[test]
+fn a_distance_taken_on_a_sample_is_not_reused_for_a_certified_design() {
+    solidcraft_kernel::rigor::following_designs(|| {
+        let mut s = Session::default();
+        cube(&mut s, "A", 10.0, [0.0, 0.0, 0.0]);
+        cube(&mut s, "B", 10.0, [13.0, 0.0, 0.0]);
+        let ask = json!({"clearance": 5});
+        for (certify, reused) in [(false, 0), (false, 1), (true, 0), (true, 1), (false, 1)] {
+            run(&mut s, "document.certify_geometry", json!({"on": certify}));
+            let v = run(&mut s, "inspect.clearance", ask.clone());
+            assert_eq!(v["pairs_reused"].as_u64(), Some(reused), "certify {certify}: {v}");
+            assert!((f(&v["near"][0]["distance_mm"]) - 3.0).abs() < 1e-6, "{v}");
+        }
+    });
+}
+
 /// A second call measures only the pairs with a body that changed or moved since the first.
 #[test]
 fn pairs_whose_bodies_did_not_change_or_move_are_not_measured_again() {

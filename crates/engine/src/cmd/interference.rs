@@ -197,8 +197,9 @@ const MAX_CACHED: usize = 2 * MAX_INTERFERENCE_PAIRS;
 
 /// A pair in [`PairCache`]: the two bodies' geometry where they stand
 /// ([`solidcraft_doc::ModelBody::geometry_key`]), in the pair's order, and the rest a pair's answer
-/// is made of: whether one of the two is an envelope, and whether each is an open body.
-type PairKey = (u64, u64, [bool; 3]);
+/// is made of: whether one of the two is an envelope, whether each is an open body, and whether the
+/// check was certified ([`solidcraft_kernel::rigor::Rigor`]).
+type PairKey = (u64, u64, [bool; 4]);
 
 /// Pairs answered before, as `inspect.clearance` keeps its own ([`super::clearance::PairCache`]).
 /// A pair's answer comes from its two bodies alone, and the key holds everything it is made of,
@@ -286,7 +287,15 @@ enum Answered {
     Before(Intersection, Took),
 }
 
+/// `inspect.interference`, at the rigor of the design ("Certify geometry"), as its features are
+/// built (behaviour decision 193). Whether two bodies meet is proved either way; the setting
+/// decides how the part they share is built to be measured.
 pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
+    let rigor = solidcraft_kernel::rigor::for_design(s.doc.certify_geometry);
+    solidcraft_kernel::with_rigor(rigor, || interference_at_rigor(s, p))
+}
+
+fn interference_at_rigor(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.interference";
     let started = web_time::Instant::now();
     let budget_s = match p.get("budget_s") {
@@ -390,10 +399,11 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
 
     // A pair answered by an earlier call is answered as it was ([`PairCache`]), under the names
     // its bodies have now: its key holds everything its answer is made of.
+    let certified = solidcraft_kernel::rigor::rigor() == solidcraft_kernel::rigor::Rigor::Certified;
     let key_of = |&(i, j): &(usize, usize)| -> Option<PairKey> {
         let (a, b) = (bodies.get(i)?, bodies.get(j)?);
         let envelope = envelopes.is_envelope(&a.name) || envelopes.is_envelope(&b.name);
-        Some((a.geometry_key()?, b.geometry_key()?, [envelope, a.is_surface(), b.is_surface()]))
+        Some((a.geometry_key()?, b.geometry_key()?, [envelope, a.is_surface(), b.is_surface(), certified]))
     };
     let mut keys: Vec<Option<PairKey>> = pairs.iter().map(key_of).collect();
     let known: Vec<Option<Answer>> = {
@@ -827,7 +837,7 @@ pub(crate) fn measure_overlap(
     // Interiors proved apart (scx's interference: apart or touching) share no volume, so no
     // intersection is built. A pin within the coincidence of its hole touches; the intersection
     // would refuse its sub-resolution crescent, and every retry after it would too (PF2681).
-    if check_disjoint && !is_cancelled() && solidcraft_kernel::interiors_disjoint(a, b) == Some(true) {
+    if check_disjoint && !is_cancelled() && solidcraft_kernel::interiors_disjoint_measured(a, b) == Some(true) {
         return OverlapOutcome::Empty;
     }
     resolve_overlap_with_reframed(
@@ -838,7 +848,7 @@ pub(crate) fn measure_overlap(
             check_checked_bounds,
             check_unchecked_bounds: |m: &solidcraft_kernel::MassMeasure| unchecked_overlap_invalid(m, a, b),
             accept_unchecked_volume,
-            is_disjoint: || check_disjoint && solidcraft_kernel::interiors_disjoint(a, b) == Some(true),
+            is_disjoint: || check_disjoint && solidcraft_kernel::interiors_disjoint_measured(a, b) == Some(true),
             is_cancelled: &is_cancelled,
         },
         || super::clearance::retry_reframed_intersect(a, b, at, &is_cancelled),
@@ -1310,6 +1320,8 @@ fn run_ordered(jobs: Vec<Job>, masses: Arc<[MassSlot]>, budget: std::time::Durat
     let (tx, rx) = mpsc::channel::<(usize, Done)>();
     let want = std::thread::available_parallelism().map(usize::from).unwrap_or(1).min(n).max(1);
     let mut threads = 0;
+    // The workers check at the caller's rigor.
+    let rigor = solidcraft_kernel::rigor::rigor();
     for _ in 0..want {
         let (jobs, masses, next, stop, tx) = (jobs.clone(), masses.clone(), next.clone(), stop.clone(), tx.clone());
         let spawned = solidcraft_kernel::kernel_thread("solidcraft-interference").spawn(move || {
@@ -1317,7 +1329,10 @@ fn run_ordered(jobs: Vec<Job>, masses: Arc<[MassSlot]>, budget: std::time::Durat
             while !should_stop() {
                 let k = next.fetch_add(1, Ordering::Relaxed);
                 let Some(job) = jobs.get(k) else { break };
-                let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(job, &masses, should_stop))).unwrap_or_else(|_| Done {
+                let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    solidcraft_kernel::with_rigor(rigor, || check(job, &masses, should_stop))
+                }))
+                .unwrap_or_else(|_| Done {
                     outcome: Outcome::Unchecked("internal error while checking this pair".into()),
                     ms: 0.0,
                     kernel: KernelTimes::default(),
