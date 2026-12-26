@@ -59,7 +59,8 @@
 //! the model as it is now instead (`drawing.auto_center_mark.inspect`'s `reason`).
 //!
 //! [`hit`] says which of a scene's objects is under a point of the sheet, the one rule for picking
-//! there: the sheet page's hover and `drawing.scene.hit`.
+//! there: the sheet page's hover and `drawing.scene.hit`. The page's hover and click also pick the
+//! automatic centre marks, which are no objects ([`hit_with_auto_marks`]).
 //!
 //! The provider's work comes in one order (`Next`): a view out of date, then dimensions, then the
 //! sheet's fills and sketches, then a picture's setup, then its bands. The long kinds can also be
@@ -307,6 +308,11 @@ pub struct AutoMarkState {
 /// `band_mm`, by its index: of two as near, the one drawn later. A point that isn't a finite number
 /// is near nothing.
 pub fn auto_mark_hit(marks: &[AutoMarkState], point_mm: Vec2, band_mm: f64) -> Option<usize> {
+    nearest_auto_mark(marks, point_mm, band_mm).map(|(at, _)| at)
+}
+
+/// [`auto_mark_hit`], with how far the mark's stroke is from the point.
+fn nearest_auto_mark(marks: &[AutoMarkState], point_mm: Vec2, band_mm: f64) -> Option<(usize, f64)> {
     if !point_mm.is_finite() || !band_mm.is_finite() || band_mm < 0.0 {
         return None;
     }
@@ -318,7 +324,54 @@ pub fn auto_mark_hit(marks: &[AutoMarkState], point_mm: Vec2, band_mm: f64) -> O
             found = Some((at, distance));
         }
     }
-    found.map(|(at, _)| at)
+    found
+}
+
+/// How much nearer than a dimension an automatic mark is before it is picked over it, in millimetres
+/// on paper: where the two lie on one line the dimension, painted over the mark, keeps the point.
+const MARK_NEARER_MM: f64 = 1e-6;
+
+/// What is under `point_mm` on a sheet that shows automatic marks: the object as [`hit`] finds it, and
+/// the mark of `marks` picked there, by its index. A mark is picked inside its view or off every
+/// object, not under what is placed on the sheet. A dimension's box also holds the paper between its
+/// lines, so there the nearer is picked: with the mark nearer than what any dimension of `scene`
+/// draws, the object is what lies under the dimensions (#36943).
+pub fn hit_with_auto_marks(
+    scene: &Scene,
+    objects: &[SheetObject],
+    marks: &[AutoMarkState],
+    point_mm: Vec2,
+    band_mm: f64,
+) -> (Option<Hit>, Option<usize>) {
+    let bare = |found: Option<Hit>| found.is_none_or(|hit| hit.kind == ObjectKind::View);
+    let found = hit(objects, point_mm, band_mm);
+    if bare(found) {
+        return (found, auto_mark_hit(marks, point_mm, band_mm));
+    }
+    if found.is_none_or(|hit| hit.kind != ObjectKind::Dimension) {
+        return (found, None);
+    }
+    let Some((mark, distance)) = nearest_auto_mark(marks, point_mm, band_mm) else { return (found, None) };
+    // Only a dimension whose box reaches the point can be as near: on a big sheet the others' texts aren't outlined each hover.
+    let reaches = |object: &&SheetObject| object.kind == ObjectKind::Dimension && object.bounds_mm.inflated(band_mm).contains(point_mm);
+    let near: Vec<u64> = objects.iter().filter(reaches).map(|object| object.object).collect();
+    let drawn = scene.groups.iter().filter(|group| group.kind == ObjectKind::Dimension && near.contains(&group.object));
+    let mut dimensions = drawn.flat_map(|group| &group.items);
+    if dimensions.any(|item| item_distance(item, &scene.fonts, point_mm, band_mm) <= distance + MARK_NEARER_MM) {
+        return (found, None);
+    }
+    let others: Vec<SheetObject> = objects.iter().filter(|object| object.kind != ObjectKind::Dimension).copied().collect();
+    let under = hit(&others, point_mm, band_mm);
+    if bare(under) { (under, Some(mark)) } else { (found, None) }
+}
+
+/// How far `item` is from `point_mm`: a line along its path, +∞ past `band_mm`; an arrowhead, a text or
+/// a picture by its box, which holds the point at 0.
+fn item_distance(item: &Item, fonts: &[Font], point_mm: Vec2, band_mm: f64) -> f64 {
+    match item {
+        Item::Stroke { .. } => nearest_stroke(std::slice::from_ref(item), point_mm, band_mm).map_or(f64::INFINITY, |(_, distance)| distance),
+        Item::Fill { .. } | Item::Text(_) | Item::Picture(_) => item_bounds(item, fonts).distance_to(point_mm),
+    }
 }
 
 /// One table on the sheet: drawn, or why not.

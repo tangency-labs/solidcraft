@@ -7156,6 +7156,46 @@ fn an_automatic_line_picked_on_the_sheet_hides_alone_and_all_come_back() {
     assert!(lines(&mut s).is_empty(), "undo hides both again");
 }
 
+/// A dimension whose box reaches over an automatic mark leaves the mark to be picked where the mark is
+/// the nearer (#36943). At 1:1 the hole's centre is (200, 150) and its mark's arms reach 8 mm; the
+/// dimension from it to the plate's left side runs along y = 145 from x = 150 to 200, its arrowhead at
+/// the hole's end 3 long, its text in the middle.
+#[test]
+fn an_automatic_mark_nearer_than_a_dimension_is_picked_over_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 80, "height": 60, "body_name": "Plate"}));
+    let cut = json!({"radius": 6, "height": 100, "base": [50, -10, 30], "axis": "Y", "operation": "cut", "targets": ["Plate"], "name": "Hole"});
+    run(&mut s, "solid.cylinder", cut);
+    run(&mut s, "drawing.create", json!({}));
+    let made = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [200, 150]}));
+    let view = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let sheet = s.drawing("test").unwrap().view(view).unwrap().sheet;
+    run(&mut s, "drawing.auto_center_mark.set", json!({"view": made["view"], "enabled": true}));
+    let kind = json!({"linear": {"a": {"centre": [56, 0, 30]}, "b": [0, 0, 60], "direction": "horizontal"}});
+    let added = run(&mut s, "drawing.dimension.add", json!({"view": made["view"], "kind": kind, "offset_mm": -20}));
+    let dimension = ids::decode(added["dimension"].as_str().unwrap()).unwrap();
+    let drawn = settled(&mut s, sheet);
+    assert_eq!(drawn.auto_marks.len(), 1, "the hole's mark: {:?}", drawn.auto_marks);
+    let under = |x: f64, y: f64| {
+        let (hit, mark) = hit_with_auto_marks(&drawn.scene, &drawn.objects, &drawn.auto_marks, Vec2::new(x, y), 3.0);
+        (hit.map(|hit| hit.object), mark)
+    };
+    // On an arm, or half a millimetre off it with the arrowhead 1.5 away: the mark, on its view.
+    for (x, y) in [(200.0, 147.5), (196.0, 150.0), (199.5, 147.0)] {
+        let hit = hit(&drawn.objects, Vec2::new(x, y), 3.0).unwrap();
+        assert_eq!(hit.object, dimension, "the dimension's box is over the mark at ({x}, {y})");
+        assert_eq!(under(x, y), (Some(view), Some(0)), "({x}, {y})");
+    }
+    // On the dimension's line, its arrowhead and its text, and half a millimetre off the arrowhead with
+    // the arm 1 away: the dimension.
+    for (x, y) in [(196.0, 145.0), (199.0, 145.0), (175.0, 147.5), (199.0, 146.0)] {
+        assert_eq!(under(x, y), (Some(dimension), None), "({x}, {y})");
+    }
+    // Clear of the dimension nothing changes: the mark's far arm, then the plate.
+    assert_eq!(under(200.0, 156.0), (Some(view), Some(0)));
+    assert_eq!(under(230.0, 165.0), (Some(view), None));
+}
+
 /// A turned view turns the centre line with its shaft: it stays on the axis as the view draws it.
 #[test]
 fn a_turned_view_keeps_its_centre_line_on_the_axis() {

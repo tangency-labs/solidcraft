@@ -9849,6 +9849,58 @@ fn an_automatic_centre_line_is_picked_hidden_and_shown_again() {
     assert_eq!(h.app.session.selection.len(), 1, "the view: {:?}", h.app.session.selection);
 }
 
+/// A click on an automatic centre mark's arm inside a dimension's box picks the mark, so Delete hides
+/// it and the dimension stays; its right-click menu is the mark's; a click on the dimension's line
+/// picks the dimension (#36943). At 1:1 the hole's centre is (200, 150), its mark's arms reach 8 mm and
+/// the dimension's line runs along y = 145 from the plate's left side at x = 150 to the hole.
+#[test]
+fn an_automatic_centre_mark_under_a_dimensions_box_is_picked_where_it_is_nearer() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    h.app.run("solid.box", json!({"length": 100, "width": 80, "height": 60, "body_name": "Plate"})).unwrap();
+    let cut = json!({"radius": 6, "height": 100, "base": [50, -10, 30], "axis": "Y", "operation": "cut", "targets": ["Plate"], "name": "Hole"});
+    h.app.run("solid.cylinder", cut).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    let made = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [200, 150]})).unwrap();
+    let view = made["view"].as_str().unwrap().to_owned();
+    h.app.run("drawing.auto_center_mark.set", json!({"view": view, "enabled": true})).unwrap();
+    let kind = json!({"linear": {"a": {"centre": [56, 0, 30]}, "b": [0, 0, 60], "direction": "horizontal"}});
+    let added = h.app.run("drawing.dimension.add", json!({"view": view, "kind": kind, "offset_mm": -20})).unwrap();
+    let dimension = solidcraft_engine::doc::ids::decode(added["dimension"].as_str().unwrap()).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    assert_eq!(auto_marks_drawn(&mut h).len(), 1, "the hole's mark");
+    let dimensions = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().dimensions.len();
+
+    // The dimension's own line is the dimension's.
+    h.step(&json!({"click": on_screen(160.0, 145.0)})).unwrap();
+    h.frames(2);
+    assert!(auto_marks::picked(&h.app).is_none());
+    let selected = &h.app.session.selection;
+    assert!(matches!(selected.as_slice(), [Sel::Drawing { object, .. }] if *object == dimension), "the dimension: {selected:?}");
+
+    // The arm that points at the line: right-clicked, then clicked and deleted.
+    let on_arm = on_screen(200.0, 147.5);
+    h.step(&json!({"move": on_arm})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click": on_arm, "button": "right"})).unwrap();
+    h.frames(3);
+    let rows = menu_labels(&h);
+    assert_eq!(rows.first().map(String::as_str), Some("Hide Center Mark"), "{rows:?}");
+    h.call("ui.menu", json!({"close": true}));
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click": on_arm})).unwrap();
+    h.frames(2);
+    assert!(auto_marks::picked(&h.app).is_some_and(|mark| !mark.line), "the mark is picked");
+    assert!(h.app.session.selection.is_empty(), "{:?}", h.app.session.selection);
+    h.step(&json!({"key": "Delete"})).unwrap();
+    settle(&mut h);
+    assert!(auto_marks_drawn(&mut h).is_empty(), "Delete hides the mark");
+    assert_eq!(dimensions(&h), 1, "and the dimension stays");
+}
+
 /// A sheet with one side view of a shaft along X, its automatic centre line on, the view drawn to
 /// the shaft's own extents: the view and the line's ends on the paper, left then right.
 fn shaft_with_centre_line() -> (Harness, String, [Vec2; 2]) {
