@@ -83,16 +83,18 @@ impl Projection {
 pub(super) struct Resources {
     #[cfg(test)]
     generation: u64,
+    _textures: [crate::GpuTex; 3],
     mask: wgpu::TextureView,
     horizontal: wgpu::TextureView,
     output: wgpu::TextureView,
     mask_bind: wgpu::BindGroup,
     horizontal_bind: wgpu::BindGroup,
     pub bind: wgpu::BindGroup,
-    mask_uniform: wgpu::Buffer,
+    mask_uniform: crate::GpuBuf,
     mask_uniform_bind: wgpu::BindGroup,
-    moving_uniform: wgpu::Buffer,
+    moving_uniform: crate::GpuBuf,
     moving_uniform_bind: wgpu::BindGroup,
+    _direction_uniforms: [crate::GpuBuf; 2],
     directions: [wgpu::BindGroup; 2],
     mask_pipeline: wgpu::RenderPipeline,
     planned_pipeline: wgpu::RenderPipeline,
@@ -111,7 +113,7 @@ pub(super) struct Resources {
 /// whatever order the slots are kept (#32530).
 #[derive(Default)]
 pub(super) struct Kept {
-    buffers: Vec<Option<wgpu::Buffer>>,
+    buffers: Vec<Option<crate::GpuBuf>>,
     /// Buffers made, for the tests.
     #[cfg(test)]
     pub(super) made: u64,
@@ -135,7 +137,9 @@ impl Resources {
         // A buffer the device refuses (out of memory, lost device) leaves the view without a
         // ground shadow rather than panicking.
         let uniform = |bytes: &[u8]| {
-            let buffer = crate::buffer_init(device, "sc_shadow_uniform", bytes, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST).ok()?;
+            let buffer = crate::GpuBuf::new(
+                crate::buffer_init(device, "sc_shadow_uniform", bytes, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST).ok()?,
+            );
             let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("sc_shadow_uniform"),
                 layout: &uniform_layout,
@@ -145,12 +149,13 @@ impl Resources {
         };
         let (mask_uniform, mask_uniform_bind) = uniform(&[0; 112 + 16 * super::MAX_SECTION_PLANES])?;
         let (moving_uniform, moving_uniform_bind) = uniform(&[0; 112 + 16 * super::MAX_SECTION_PLANES])?;
-        let [Some(across), Some(down)] = [[1.0f32 / SIZE as f32, 0.0, 0.0, 0.0], [0.0, 1.0 / SIZE as f32, 0.0, 0.0]]
-            .map(|direction| uniform(&direction.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>()).map(|(_, bind)| bind))
+        let [Some((across_u, across)), Some((down_u, down))] = [[1.0f32 / SIZE as f32, 0.0, 0.0, 0.0], [0.0, 1.0 / SIZE as f32, 0.0, 0.0]]
+            .map(|direction| uniform(&direction.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>()))
         else {
             return None;
         };
         let directions = [across, down];
+        let _direction_uniforms = [across_u, down_u];
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("sc_shadow_linear"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -158,7 +163,7 @@ impl Resources {
             ..Default::default()
         });
         let image = || {
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
+            let texture = crate::GpuTex::new(device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("sc_shadow_mask"),
                 size: wgpu::Extent3d { width: SIZE, height: SIZE, depth_or_array_layers: 1 },
                 mip_level_count: 1,
@@ -169,7 +174,7 @@ impl Resources {
                     | wgpu::TextureUsages::TEXTURE_BINDING
                     | if cfg!(test) { wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::empty() },
                 view_formats: &[],
-            });
+            }));
             let view = texture.create_view(&Default::default());
             let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("sc_shadow_image"),
@@ -179,11 +184,11 @@ impl Resources {
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
                 ],
             });
-            (view, bind)
+            (texture, view, bind)
         };
-        let (mask, mask_bind) = image();
-        let (horizontal, horizontal_bind) = image();
-        let (output, bind) = image();
+        let (mask_t, mask, mask_bind) = image();
+        let (horizontal_t, horizontal, horizontal_bind) = image();
+        let (output_t, output, bind) = image();
         let mask_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sc_shadow_mask"),
             source: wgpu::ShaderSource::Wgsl(MASK_SHADER.replace("CLIP_PLANES", &super::MAX_SECTION_PLANES.to_string()).into()),
@@ -241,6 +246,7 @@ impl Resources {
         Some(Self {
             #[cfg(test)]
             generation: 0,
+            _textures: [mask_t, horizontal_t, output_t],
             mask,
             horizontal,
             output,
@@ -251,6 +257,7 @@ impl Resources {
             mask_uniform_bind,
             moving_uniform,
             moving_uniform_bind,
+            _direction_uniforms,
             directions,
             mask_pipeline,
             planned_pipeline,
@@ -386,7 +393,7 @@ impl Resources {
 impl Kept {
     /// `bytes` in kept buffer `i`: written into the one there when it is large enough, else a
     /// buffer made for it (not mapped, so writable later) in its place.
-    fn keep(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, i: usize, label: &str, bytes: &[u8]) -> Option<wgpu::Buffer> {
+    fn keep(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, i: usize, label: &str, bytes: &[u8]) -> Option<crate::GpuBuf> {
         if bytes.is_empty() {
             return None;
         }
@@ -415,7 +422,7 @@ impl Kept {
     #[cfg(test)]
     pub(super) fn first_is_shared(&self) -> bool {
         let Some(Some(first)) = self.buffers.first() else { return false };
-        self.buffers.iter().skip(1).flatten().any(|b| b == first)
+        self.buffers.iter().skip(1).flatten().any(|b| **b == **first)
     }
 }
 

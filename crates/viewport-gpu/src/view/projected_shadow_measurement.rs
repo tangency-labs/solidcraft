@@ -92,7 +92,7 @@ fn measure_projected_shadow_large_mesh() -> Result<(), Box<dyn std::error::Error
                     gpu.push(gpu_ms);
                 }
                 assert_eq!(renderer.pic.shadow.is_some(), projected, "large input silently lost its projection");
-                let bytes: u64 = renderer.pic.model.blocks.values().filter_map(|b| b.vertices.as_ref()).map(wgpu::Buffer::size).sum();
+                let bytes: u64 = renderer.pic.model.blocks.values().filter_map(|b| b.vertices.as_ref()).map(|b| b.size()).sum();
                 assert_eq!(bytes, body_bytes as u64, "same existing model buffer size for both modes");
             }
             rows.push(json!({"copies":copies,"triangles":triangle_count*copies,"body_buffer_bytes":body_bytes,

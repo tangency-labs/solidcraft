@@ -182,10 +182,11 @@ pub(super) struct Hiz {
     level0: [u32; 2],
     /// Every level, for the cull to read.
     pub(super) view: wgpu::TextureView,
+    _texture: crate::GpuTex,
     first: wgpu::BindGroup,
     /// The depth view it reads.
     depth: wgpu::TextureView,
-    params: wgpu::Buffer,
+    params: crate::GpuBuf,
     downs: Vec<(wgpu::BindGroup, [u32; 2])>,
     /// The view-projection of the frame it holds the depth of (`None` until built).
     pub(super) vp: Option<[[f32; 4]; 4]>,
@@ -200,7 +201,7 @@ impl Hiz {
     pub(super) fn new(device: &wgpu::Device, kernel: &Kernel, depth: &wgpu::TextureView, frame: [u32; 2], generation: u64) -> Hiz {
         let level0 = level0_size(frame);
         let levels = 32 - level0[0].max(level0[1]).leading_zeros();
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = crate::GpuTex::new(device.create_texture(&wgpu::TextureDescriptor {
             label: Some("sc_hiz"),
             size: wgpu::Extent3d { width: level0[0], height: level0[1], depth_or_array_layers: 1 },
             mip_level_count: levels,
@@ -209,14 +210,14 @@ impl Hiz {
             format: wgpu::TextureFormat::R32Float,
             usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
-        });
+        }));
         let level = |k: u32| texture.create_view(&wgpu::TextureViewDescriptor { base_mip_level: k, mip_level_count: Some(1), ..Default::default() });
-        let params = device.create_buffer(&wgpu::BufferDescriptor {
+        let params = crate::GpuBuf::new(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sc_hiz_params"),
             size: 16,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
+        }));
         let first = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("sc_hiz_first"),
             layout: &kernel.first_layout,
@@ -241,7 +242,7 @@ impl Hiz {
             })
             .collect();
         let view = texture.create_view(&Default::default());
-        Hiz { frame, levels, level0, view, first, depth: depth.clone(), params, downs, vp: None, generation, built_in: 0 }
+        Hiz { frame, levels, level0, view, _texture: texture, first, depth: depth.clone(), params, downs, vp: None, generation, built_in: 0 }
     }
 
     /// Whether it reads `depth` (a frame made again at the same size has a new depth texture).

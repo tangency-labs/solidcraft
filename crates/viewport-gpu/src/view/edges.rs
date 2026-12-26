@@ -121,7 +121,7 @@ pub(super) fn bind_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
 /// edges again), and it is made anew only when they do not fit or it would hold more edges no
 /// longer drawn than drawn.
 struct Arena {
-    buffer: wgpu::Buffer,
+    buffer: crate::GpuBuf,
     bind: wgpu::BindGroup,
     /// Bytes the buffer has room for.
     room: u64,
@@ -189,12 +189,12 @@ impl Arena {
         // A buffer or bind group the device refuses fails the scene's upload, which keeps the
         // previous picture and tries the scene again ([`super::refused`]).
         let scopes = crate::error_scopes(device);
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        let buffer = crate::GpuBuf::new(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sc_edge_segments"),
             size: room,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
+        }));
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("sc_edge_segments"),
             layout,
@@ -285,8 +285,8 @@ struct Entry {
 pub(super) struct Edges {
     arena: Arc<Arena>,
     entries: Vec<Entry>,
-    args: Option<wgpu::Buffer>,
-    instances: Option<(wgpu::Buffer, u64)>,
+    args: Option<crate::GpuBuf>,
+    instances: Option<(crate::GpuBuf, u64)>,
     /// Segments the entries draw now (the draw statistics).
     segments: u64,
     /// Where the arguments and the placements start in their buffers (bytes; a GPU cull's
@@ -370,7 +370,7 @@ impl Edges {
 
     /// Draw from the arguments (from `args_at`) and placements (from `instances_at`) a GPU cull
     /// fills ([`super::gpu_cull`]).
-    pub(super) fn cull_on_gpu(&mut self, args: wgpu::Buffer, args_at: u64, instances: wgpu::Buffer, instances_at: u64) {
+    pub(super) fn cull_on_gpu(&mut self, args: crate::GpuBuf, args_at: u64, instances: crate::GpuBuf, instances_at: u64) {
         self.args = Some(args);
         self.args_at = args_at;
         self.instances = Some((instances, 0));
@@ -392,7 +392,7 @@ impl Edges {
     /// The buffer the edge draw arguments are drawn from (for tests).
     #[cfg(test)]
     pub(super) fn args(&self) -> Option<wgpu::Buffer> {
-        self.args.clone()
+        self.args.as_ref().map(|b| (**b).clone())
     }
 
     /// Drop the argument buffer to simulate a refused allocation (for tests).
@@ -417,7 +417,7 @@ impl Edges {
         if was_on_gpu || self.args.is_none() {
             // Leaving a GPU cull (or retrying after a refused allocation): allocate a private
             // argument buffer instead of clobbering `Indirect`'s shared buffer at offset 0.
-            self.args = crate::buffer_init(device, "sc_edge_args", &args, Self::args_usage()).ok();
+            self.args = crate::buffer_init(device, "sc_edge_args", &args, Self::args_usage()).ok().map(crate::GpuBuf::new);
         } else if let Some(buffer) = &self.args {
             queue.write_buffer(buffer, 0, &args);
         }
@@ -430,12 +430,12 @@ impl Edges {
         let need = instances.len() as u64;
         if was_on_gpu || self.instances.as_ref().is_none_or(|(_, size)| *size < need) {
             let size = need.saturating_mul(3) / 2;
-            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            let buffer = crate::GpuBuf::new(device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("sc_edge_instances"),
                 size,
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
-            });
+            }));
             self.instances = Some((buffer, size));
         }
         if let Some((buffer, _)) = &self.instances {
