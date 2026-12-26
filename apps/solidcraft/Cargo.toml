@@ -11,7 +11,7 @@ default-run = "solidcraft"
 default = ["raytrace-cpu", "bundled-render-library", "profile", "usage-stats", "mesh-convert", "cadir", "solidcore"]
 # solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
 # (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
-solidcore = ["solidcraft-cli/solidcore", "solidcraft-engine/solidcore", "solidcraft-engine-app/solidcore"]
+solidcore = ["solidcraft-cli/solidcore", "solidcraft-engine/solidcore", "solidcraft-engine-app/solidcore", "solidcraft-ui-egui/solidcore"]
 # Anonymous usage statistics (docs/privacy.md). A build without it (`--no-default-features`, or
 # leaving it out) has no counting, no notice, no network code for them and no endpoint.
 usage-stats = ["solidcraft-ui-egui/usage-stats"]
@@ -28,10 +28,10 @@ kernel-probe = ["solidcraft-cli/kernel-probe"]
 profile = ["solidcraft-engine/profile"]
 # Convert Mesh's Standard method and its Repair option, which still need solidcore (#25258's
 # mesh-fit port is not done); left out of the kernel stub build.
-mesh-convert = ["solidcraft-engine/mesh-convert", "solidcraft-cli/mesh-convert"]
+mesh-convert = ["solidcraft-engine/mesh-convert", "solidcraft-cli/mesh-convert", "solidcraft-ui-egui/mesh-convert"]
 # FreeCAD, Rhino, OpenUSD and IGES bodies as exact shapes, which need solidcore-cadir (RFC 0021);
 # left out of the kernel stub build.
-cadir = ["solidcraft-engine/cadir", "solidcraft-cli/cadir"]
+cadir = ["solidcraft-engine/cadir", "solidcraft-cli/cadir", "solidcraft-ui-egui/cadir"]
 # The build `cargo xtask kernel-stub` reads (docs/design/kernel-layer.md §3, the acceptance
 # test): `--no-default-features --features kernel-stub`, so without what still needs solidcore
 # outside the kernel router (`mesh-convert`, `cadir`). The stub kernel itself comes with step 10d.

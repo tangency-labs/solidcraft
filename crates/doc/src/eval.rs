@@ -275,6 +275,19 @@ fn name_grazing_cut_face<'a>(error: kernel::KernelError, _inputs: impl IntoItera
     error
 }
 
+/// A coil's kernel refusal, naming the revolutions it was given when the screw sweep would need
+/// more spans than it takes. How many turns that is depends on the coil's size, so the kernel's
+/// own text cannot say, and the documented limit is not what stopped it.
+fn coil_sweep_error(error: kernel::KernelError, turns: f64) -> DocError {
+    if error.to_string().contains("too many turns for the tolerance") {
+        return DocError::Invalid(format!(
+            "a coil of {turns} revolutions is more than the sweep can build at this size (it needs more spans than a screw sweep takes); a coil makes at most {} revolutions, and fewer at some sizes: give fewer revolutions",
+            kernel::MAX_HELIX_TURNS
+        ));
+    }
+    error.into()
+}
+
 /// A Delete Face refusal or failure with the faces the pick took on its own (`took`, the rest of a
 /// picked face's surface) named: nobody picked them, so without their names a plane beside the pick
 /// seems to be left out of the heal when it was deleted with it. Errors that are neither (a body
@@ -11963,8 +11976,12 @@ fn proofs_cannot_change(kind: &FeatureKind, error: &DocError) -> bool {
     let import_decode = matches!(kind, FeatureKind::Import { .. }) && matches!(error, DocError::Invalid(_) | DocError::Kernel(K::CoordinateCeiling));
     let parting_sorted = matches!(kind, FeatureKind::PartingDraft { .. })
         && matches!(error, DocError::RefusedFaces { faces, .. } if crate::parting_draft::proofs_cannot_change_refusal(faces));
+    // A coil's refusal of its own numbers (the revolutions it makes at most, the sweep's spans) is the
+    // same on a certified run: those said `KernelError::Invalid`, which is settled below.
+    let coil_refusal = matches!(kind, FeatureKind::Coil { .. }) && matches!(error, DocError::Invalid(_));
     import_decode
         || parting_sorted
+        || coil_refusal
         || matches!(
             error,
             DocError::Kernel(K::Invalid(_) | K::ProfileCrossesAxis { .. } | K::TooLarge(_) | K::WallFolds { .. })
@@ -25812,6 +25829,9 @@ fn feature_tools_with_constructor(
             if sketch.is_none() && !matches!(profiles, ProfileSel::All) {
                 return Err(DocError::Invalid("a coil's `profiles` need a `sketch`".into()));
             }
+            if n > kernel::MAX_HELIX_TURNS {
+                return Err(DocError::Invalid(format!("a coil makes at most {} revolutions (it was given {n})", kernel::MAX_HELIX_TURNS)));
+            }
             if let Some(sk) = sketch {
                 let stored = require_sketch(doc, st, sk.0, "sketch")?;
                 let ss = constructor_profile_in_frame(doc, stored, f)?;
@@ -25831,7 +25851,7 @@ fn feature_tools_with_constructor(
                 // Clockwise changes rotation; negating pitch keeps the chosen propagation direction.
                 let pitch = if *clockwise { -p } else { p };
                 kernel::require_unfolded_screw_section(&ss.plane, region, *base, axis, pitch)?;
-                let body = kernel::sweep_helix(&ss.plane, region, *base, axis, pitch, n)?;
+                let body = kernel::sweep_helix(&ss.plane, region, *base, axis, pitch, n).map_err(|e| coil_sweep_error(e, n))?;
                 if !own_body {
                     return Ok(unnamed(vec![body]));
                 }
@@ -25847,8 +25867,17 @@ fn feature_tools_with_constructor(
             };
             let section_size = section_size.as_ref().ok_or_else(|| DocError::Invalid("a coil needs a `sketch` or a `section_size`".into()))?;
             let s = val(vals, section_size, Kind::Length)?;
-            if !(d > 0.0 && s > 0.0 && n > 0.0) {
-                return Err(DocError::Invalid("the coil diameter, section size and revolutions must be positive".into()));
+            let positive = |v: f64| v > 0.0;
+            if !positive(d) {
+                return Err(DocError::Invalid(format!("the coil diameter must be more than 0 mm (it was given {d} mm)")));
+            }
+            if !positive(s) {
+                return Err(DocError::Invalid(format!("the coil section size must be more than 0 mm (it was given {s} mm)")));
+            }
+            if !positive(n) {
+                return Err(DocError::Invalid(format!(
+                    "the coil's revolutions must be more than 0 (they were {n}); with a `height` and a `pitch` they are the height divided by the pitch"
+                )));
             }
             // How far the section reaches across the diameter: a triangle of side `s` is its
             // height deep, its point toward the axis.
@@ -25896,7 +25925,7 @@ fn feature_tools_with_constructor(
                 }
             };
             let region = Region2 { outer, holes: Vec::new() };
-            let body = kernel::sweep_helix(&plane, &region, *base, axis, pitch, n)?;
+            let body = kernel::sweep_helix(&plane, &region, *base, axis, pitch, n).map_err(|e| coil_sweep_error(e, n))?;
             // Its ends are `start` and `end`, as a sweep's are; its sides, drawn from no sketch,
             // stay named from geometry (#19178).
             let coil = if own_body { crate::lineage::ProfileRoles::swept(None, Some(&region)).tool(body, None) } else { Traced::unnamed(body) };
