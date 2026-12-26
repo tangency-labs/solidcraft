@@ -26,7 +26,9 @@ use solidcore::error::boolean::BooleanFailure;
 use solidcore::error::topology::TopologyFailure;
 use solidcore::error::Reason;
 use solidcore::geom::a_object::BooleanOperation;
-use solidcore::geom::tol::{brep_zone_tol_3d, skin_reach_3d, zone_tol3d, SmallTopoType};
+use solidcore::geom::tol::{
+    brep_zone_tol_3d, skin_reach_3d, zone_tol3d, SmallTopoType, ZONE_TOL_3D,
+};
 use solidcore::heal::curve_cusps::heal_curve_cusps as kernel_heal_curve_cusps;
 use solidcore::kernel::Kernel;
 use solidcore::math::Point3;
@@ -848,6 +850,9 @@ fn finish_or_refute_empty(
             if let Some(at) = witnesses.tool_missed(k, &b, primary_orig_slots) {
                 return Ok(Done::Refused(Error::ToolMissed { at }));
             }
+            if let Some(at) = witnesses.first_kept(k, &b, primary_orig_slots)? {
+                return Ok(Done::Refused(Error::FirstBodyKept { at }));
+            }
             Ok(match witnesses.piece_lost(k, &b)? {
                 Some(at) => Done::Refused(Error::PieceLost { at }),
                 None => Done::Body(Box::new(b), outward),
@@ -943,6 +948,10 @@ struct WitnessCheck {
 /// answer that is the first operand whole.
 struct Witnesses(Vec<WitnessCheck>, Vec<([f64; 3], f64)>);
 
+/// The most vertices of an intersection that are asked whether the second operand holds them
+/// whatever faces it has ([`Witnesses::first_kept`]): a box's, few enough to cost nothing.
+const FEW_VERTICES: usize = 8;
+
 impl Witnesses {
     fn of(k: &Kernel, a: &Brep, b: &Brep, op: BooleanOp, expect: Expect) -> KernelResult<Self> {
         if !expect.solid() {
@@ -998,6 +1007,55 @@ impl Witnesses {
                 )
             })
             .map(|(&(at, _), _)| at)
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#31836): a vertex of `result`, a difference or an
+    /// intersection that holds no face but the first operand's own (as in
+    /// [`Witnesses::tool_missed`]), that lies past twice a skin ([`skin_reach_3d`]) of its
+    /// tolerance on the side of the second operand the operation takes away. All of the result is
+    /// on the other side or on the second operand's boundary, so such a vertex shows the operands
+    /// met and the merge took none of it: a ball that touched a ring all round its hole, both its
+    /// poles clear of the ring, was their intersection whole. An intersection of at most
+    /// [`FEW_VERTICES`] is asked whatever its faces are: the merge can make that ball's face anew.
+    /// A result that is wrong only by a thin band between two walls, at most twice the intersection
+    /// tolerance deep, keeps vertices nearer than that and is let through as before. That depth is
+    /// the default tolerance's also where the operands' own was lowered to tell two walls apart:
+    /// a corner of a thin band is then a hair from the second operand's wall by several times its
+    /// tolerance, and a corner that near proves nothing.
+    ///
+    /// # Errors
+    /// Those of [`vertices`].
+    fn first_kept(
+        &self,
+        k: &Kernel,
+        result: &Brep,
+        primary_orig_slots: u32,
+    ) -> KernelResult<Option<[f64; 3]>> {
+        // the first check of either operation holds the second operand
+        let Some(check) = self.0.first() else {
+            return Ok(None);
+        };
+        let few = check.material && result.vertex_list().len() <= FEW_VERTICES;
+        if !few
+            && result
+                .faces()
+                .ids()
+                .any(|f| f.index() >= primary_orig_slots)
+        {
+            return Ok(None);
+        }
+        let points: Vec<_> = vertices(k, result)?
+            .into_iter()
+            .map(|(p, tol)| (p, skin_reach_3d(skin_reach_3d(tol.max(ZONE_TOL_3D)))))
+            .collect();
+        let located = locate_points_with_tolerances(k, &check.against, &points);
+        Ok(points
+            .iter()
+            .zip(located)
+            .find(|(_, l)| {
+                matches!(l, Ok(Located::InRegion { material: Some(m), .. }) if *m != check.material)
+            })
+            .map(|(&(at, _), _)| at))
     }
 
     /// Not upstream (tangency-labs/solidcraft#39048): a vertex of an operand that shows that
@@ -2435,6 +2493,44 @@ mod tests {
             );
         }
         assert_eq!(missed(3.0, BooleanOp::Union, None), None);
+    }
+
+    /// solidcraft#31836: a first operand that comes back whole is refused where its corners stand
+    /// clear of the second, not where they stand a hair outside it, up to twice a skin at the
+    /// default tolerance (4e-5). A finer tolerance of its own, as a boolean gives operands whose
+    /// walls lie a hair apart, doesn't bring that nearer.
+    #[test]
+    fn a_whole_first_operand_a_hair_past_the_second_is_let_through_at_any_tolerance() {
+        all_fixes();
+        let kept = |past: f64, tolerance: f64, op: BooleanOp| {
+            let block = make_box([0.0; 3], [4.0; 3]).unwrap();
+            // the second operand holds all of the block but its top `past`, or that alone
+            let tool = match op {
+                BooleanOp::Subtract => make_box([-1.0, -1.0, 4.0 - past], [6.0, 6.0, 2.0]),
+                _ => make_box([-1.0, -1.0, -1.0], [6.0, 6.0, 5.0 - past]),
+            }
+            .unwrap();
+            session::run("first_kept", |k| {
+                let (mut a, b) = (block.lock(), tool.lock());
+                a.set_tolerance(tolerance);
+                for id in a.vertex_list().to_vec() {
+                    a.vertex_mut(id)?.tolerance = tolerance;
+                }
+                let own = a.faces().ids().map(|f| f.index() + 1).max().unwrap();
+                let w = Witnesses::of(k, &a, &b, op, Expect::SOLID)?;
+                Ok(Some(w.first_kept(k, &a, own)?.is_some()))
+            })
+            .unwrap()
+            .unwrap()
+        };
+        for op in [BooleanOp::Subtract, BooleanOp::Intersect] {
+            for tolerance in [1e-5, 1.4e-6] {
+                for (past, refused) in [(1.2e-5, false), (3e-5, false), (1e-4, true), (1.0, true)] {
+                    let found = kept(past, tolerance, op);
+                    assert_eq!(found, refused, "{op:?} {past:e} past at {tolerance:e}");
+                }
+            }
+        }
     }
 
     /// solidcraft#28340: an empty-result witness vertex carries its own 3D zone tolerance.

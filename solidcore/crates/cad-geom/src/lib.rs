@@ -24,6 +24,7 @@ pub mod arc_bands;
 pub mod arc_fit;
 pub mod arc_plane;
 pub mod axis_geom;
+pub mod ball_touch;
 pub mod bands;
 pub mod bend_side;
 pub mod bezier;

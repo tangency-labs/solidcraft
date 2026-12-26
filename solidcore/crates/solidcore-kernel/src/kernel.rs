@@ -223,7 +223,7 @@ impl PoleReadings {
 /// not compile, nor does a number that is not a single bit ([`Note::ALL`]). Notes last as long as
 /// one operation and are saved nowhere.
 ///
-/// Changes under way have taken numbers up to `1 << 20`: a new note takes `1 << 21` or above.
+/// Changes under way have taken numbers up to `1 << 21`: a new note takes `1 << 22` or above.
 #[derive(Clone, Copy, Debug)]
 #[repr(u32)]
 enum Note {
@@ -270,11 +270,13 @@ enum Note {
     KeptApart = 1 << 19,
     /// A step onto a near crossing of two branches was taken (#40934).
     SteppedThrough = 1 << 20,
+    /// A piece of a thin band was read by its proof ([`ContactReadings::by_sectors`]).
+    BandPiece = 1 << 21,
 }
 
 impl Note {
     /// Every note, for the check below: a new one is listed here too.
-    const ALL: [Self; 21] = [
+    const ALL: [Self; 22] = [
         Self::Coincident,
         Self::Touching,
         Self::Exact,
@@ -296,6 +298,7 @@ impl Note {
         Self::ThinDip,
         Self::KeptApart,
         Self::SteppedThrough,
+        Self::BandPiece,
     ];
 }
 
@@ -386,6 +389,8 @@ pub struct ContactReadings {
     kept_short: KeptShort,
     /// Where a vertex beside a seam goes ([`Self::on_loose_edges`]).
     loose_edges: LooseEdges,
+    /// Whether the pieces of a thin band are left to the radial sectors ([`Self::by_sectors`]).
+    by_sectors: bool,
 }
 
 /// Whether an operation kept a face on a sphere short of a pole, where a sphere that takes its poles
@@ -630,6 +635,36 @@ impl ContactReadings {
     /// Notes that an end was drawn straight that [`NodeEnds::Paired`] leaves as traced.
     pub(crate) fn note_pair_turned(&self) {
         self.keep(Note::PairTurned);
+    }
+
+    /// These readings, with the pieces of a thin band between two walls left to the radial sectors
+    /// at their edges (not upstream, tangency-labs/solidcraft#31836), and none given yet. Without
+    /// this they are read by their proof (`boolean::band_pieces`), which can meet other faces that
+    /// the sectors read another way.
+    #[must_use]
+    pub fn by_sectors(self) -> Self {
+        Self {
+            by_sectors: true,
+            given: Arc::default(),
+            ..self
+        }
+    }
+
+    /// Whether the pieces of a thin band are left to the radial sectors ([`Self::by_sectors`]).
+    pub(crate) const fn reads_by_sectors(&self) -> bool {
+        self.by_sectors
+    }
+
+    /// Notes that a piece of a thin band was read by its proof.
+    pub(crate) fn note_band_piece(&self) {
+        self.keep(Note::BandPiece);
+    }
+
+    /// Whether some piece of a thin band was read by its proof, so an operation that failed with
+    /// these may succeed with [`Self::by_sectors`].
+    #[must_use]
+    pub fn proved_a_band_piece(&self) -> bool {
+        self.has(Note::BandPiece)
     }
 
     /// Keeps `note`.

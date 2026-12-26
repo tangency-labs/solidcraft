@@ -329,13 +329,18 @@ fn with_readings<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
 /// where none does, with its failure's words and code for [`take_failure_detail`] and
 /// [`take_failure_code`].
 ///
+/// Where a piece of a thin band between two walls was read by its proof and no answer above stands,
+/// all of that is done once more with every such piece left to the radial sectors
+/// ([`ContactReadings::by_sectors`], tangency-labs/solidcraft#31836), and what it answers then is
+/// returned, a refusal too: the answer there was before the pieces were read by their proof.
+///
 /// Where a curve's solve left a plane's crossing out and it was added ([`AddedCrossings`],
 /// tangency-labs/solidcraft#36862), and no answer stands, all of that is done once more without
 /// such crossings, and what it answers then is returned, a refusal too: the answer there was before
 /// crossings were added, which a caller may act on.
 ///
-/// `stands` is asked of an answer only where a contact was in doubt or a crossing was added. It is
-/// to be `true` for stopped work, which is then passed on and not tried again.
+/// `stands` is asked of an answer only where a contact was in doubt, a crossing was added or such a
+/// piece was read. It is to be `true` for stopped work, which is then passed on and not tried again.
 ///
 /// In a second try ([`set_thread_second_try`]) nothing is done without them: the first answer is
 /// returned.
@@ -426,26 +431,50 @@ fn settling_crossed<T>(
 }
 
 /// [`settling_contacts`] with the crossings a curve's solve left out taken as `crossings` says: the
-/// answer, and whether it stands where that was asked.
+/// answer, and whether it stands where that was asked. Where a piece of a thin band was read by its
+/// proof and no answer stands, the answer is the one with the pieces left to the radial sectors.
 fn settled<T>(
     crossings: &AddedCrossings,
     attempt: &mut impl FnMut() -> T,
     stands: &impl Fn(&T) -> bool,
 ) -> (T, Option<bool>) {
     let by = |reading| ContactReadings::by(reading).with_crossings(crossings);
+    let (first, stood, proved) = settled_by(by, attempt, stands);
+    if !proved {
+        return (first, stood);
+    }
+    if stood.unwrap_or_else(|| stands(&first)) {
+        return (first, Some(true));
+    }
+    // (its failure's words and code are not the next answer's)
+    let _ = (take_failure_detail(), take_failure_code());
+    let (sectors, stood, _) = settled_by(|reading| by(reading).by_sectors(), attempt, stands);
+    (sectors, stood)
+}
+
+/// [`settled`] with the readings `by` makes, and whether a piece of a thin band was read by its
+/// proof with them.
+fn settled_by<T>(
+    by: impl Fn(ContactReading) -> ContactReadings,
+    attempt: &mut impl FnMut() -> T,
+    stands: &impl Fn(&T) -> bool,
+) -> (T, Option<bool>, bool) {
     let mut readings = by(ContactReading::Exact);
     let mut first = reading_contacts(readings.clone(), &mut *attempt);
+    let mut proved = readings.proved_a_band_piece();
     if readings.gave_exact() {
         if stands(&first) {
-            return (first, Some(true));
+            return (first, Some(true), proved);
         }
         // (its failure's words and code are not the next answer's)
         let _ = (take_failure_detail(), take_failure_code());
         readings = by(ContactReading::default());
         first = reading_contacts(readings.clone(), &mut *attempt);
+        proved |= readings.proved_a_band_piece();
     }
-    let others = readings.others().map(by).collect();
-    settling(first, others, attempt, stands)
+    let others = readings.others().map(&by).collect();
+    let (answer, stood) = settling(first, others, attempt, stands);
+    (answer, stood, proved)
 }
 
 /// Runs `attempt`, and again where its answer does not stand (`stands`) and an intersection drew

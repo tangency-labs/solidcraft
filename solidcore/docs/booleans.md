@@ -1267,9 +1267,44 @@ What the port does today:
   of its own short arc. The face takes the class of the point off its own middle. The same torus
   inside a cylinder of radius 37999.99998 was refused: the proof passed over its two half bands,
   the radial sector read them as coincident with the cylinder's wall, and the seam was imprinted
-  on the wall. Not yet: a cone's or a cylinder's band split by a circle; a seam within the
-  intersection tolerance of the wall (the same torus 1.2e-5 past touching), which is taken as
-  lying on the wall before the bands are read; and the cut of a torus 2e-5 deep out of a ball.
+  on the wall. Left to the pieces below: a cone's or a cylinder's band split by a circle; a seam
+  within the intersection tolerance of the wall (the same torus 1.2e-5 past touching), which is
+  taken as lying on the wall before the bands are read; and the cut of a torus 2e-5 deep out of a
+  ball.
+  A band can also come in more pieces (`piece_region`, `boolean/band_pieces.rs`). A torus's
+  seam circle runs along its outer equator, where a coaxial cylinder comes nearest it, so there
+  the seam splits the thin band in two; and the seam of each wall is imprinted in the other
+  wall's band where the two seams lie apart, which splits it again. No piece has the two whole
+  circles for edges, every edge of every piece lies within the tolerance of the other wall, and
+  the radial sector read either side: an intersection kept the bands of both walls (the join of
+  their vertices then drew the two circles into one edge half the band's height wide), a cut
+  dropped both and came out empty. A face is read as such a piece where the other operand has a
+  face on a coaxial wall, one of the two meridians is a circle (a ball's or a torus's) and the
+  other a line or a circle, they part between their two crossings by more than the contact
+  tolerance and at most twice the intersection tolerance over a half chord c of at most half
+  the smaller radius, and every edge of the face, a circle about the axis or a line or arc from
+  one such circle to another, lies between the crossings on its own wall's short arc. A point of
+  the band midway between the face's outermost circles must classify into the face, and its foot
+  on the other wall into a face of that wall. The piece lies in the region that
+  face bounds on the piece's side, read from the face's own two sides: a ray cast from a point a
+  hair off the wall can pass the band's edges within their tolerance and meet nothing, and took a
+  point outside a cone for one inside it.
+  The proof gives a class only where every face of either wall that lies in the band beside the
+  other wall is proved: one piece read by it beside another read by the radial sector can leave
+  the sliver between them open. An edge both operands share across the band, such as the end of a
+  ring cut in two, must be shared from one crossing to the other. And both operands must be
+  solids: a split slices with an open wall, and wants the pieces on both sides of it.
+  Faces outside the band can still be read by the sectors in a way that does not go with it (a
+  torus whose seam circle runs beside the band's middle, cut by a ring of rectangular section, was
+  an open shell). Where the answer does not stand, `settling_contacts` does the operation once
+  more with every piece left to the radial sector (`ContactReadings::by_sectors`), as before.
+  Not yet: a ball against a torus whose crossing circles the intersection does not find.
+  Two walls whose axes part by more than a hundredth of the contact tolerance over their own size
+  do not cross in circles and are left to the radial sector, and so is a ball whose poles are off
+  the axis (its seam runs at a slant past the other wall's).
+  Open: a cylinder and a torus with their seams at one angle, less than the intersection
+  tolerance past touching at the outer equator, share a stretch of the seam line, and the merge
+  refuses them.
   Two planes crossing at a small angle θ leave the same kind of strip where one stops a hair
   inside the other (#32349, `plane_strip_witness`): a block's side drafted until its top edge
   stops g inside a box's wall crosses the wall g / sin θ below that edge, and between the

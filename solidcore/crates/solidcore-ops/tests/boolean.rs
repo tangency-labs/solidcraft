@@ -7921,6 +7921,253 @@ fn a_torus_a_hair_past_a_coaxial_cylinder_keeps_its_band() {
     );
 }
 
+/// tangency-labs/solidcraft#31836: a torus about Z and a cylinder about Z (an extruded circle,
+/// its seam 0.6131 rad round from the torus's, as SolidCraft draws it) whose wall lies `g`
+/// inside the torus's outer equator or `g` past its inner one. Between the two circles they
+/// cross in, each wall lies within `g` of the other along a band all round, which the torus's
+/// own seam circle, its outer equator, splits in two and both walls' seams split again: the
+/// intersection kept the band of both walls and the check refused it, the cut of the outer
+/// cylinder from the torus was empty, and so was the inner intersection. At the issue's sizes
+/// (centre circle 30000, tube 8000, `g` 2e-5), a thousandth of them, and those of its follow-up
+/// (8.0005, 8, 1.5e-5), where they stand and turned and moved.
+///
+/// The part of the tube's circle (radius r) past the cylinder is a segment of depth `g`: with
+/// half chord h = √(g (2 r − g)) and half angle a, sin a = h / r, its area is
+/// S = r² (a − sin a cos a), and by Pappus it sweeps 2π (R S + 2 h³ / 3) round the axis at the
+/// outer equator and 2π (R S − 2 h³ / 3) at the inner. The torus is 2π² R r².
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands and closed form, not ops geometry
+fn a_cylinder_a_hair_past_touching_a_coaxial_torus_keeps_the_thin_band() {
+    all_fixes();
+    let mut wrong = Vec::new();
+    for (ring, tube, gap, moved) in [
+        (30000.0, 8000.0, 2e-5, false),
+        (30000.0, 8000.0, 2e-5, true),
+        (30.0, 8.0, 1.5e-5, false),
+        (8.0005, 8.0, 1.5e-5, false),
+        (0.3, 0.08, 1.99e-5, true),
+    ] {
+        for outer in [true, false] {
+            // the tube of the follow-up's torus all but fills its hole
+            if !outer && ring - tube < 0.01 {
+                continue;
+            }
+            let wall: f64 = if outer {
+                ring + tube - gap
+            } else {
+                ring - tube + gap
+            };
+            let depth: f64 = if outer {
+                ring + tube - wall
+            } else {
+                wall - (ring - tube)
+            };
+            let h = (depth * (2.0 * tube - depth)).sqrt();
+            let a = (h / tube).asin();
+            // a − sin a cos a = x³ / 6 (1 − x² / 20 (1 − x² / 42)) / 2, x = 2 a, without the
+            // cancellation at a small angle
+            let x = 2.0 * a;
+            let segment =
+                tube * tube * x * x * x / 12.0 * (1.0 - x * x / 20.0 * (1.0 - x * x / 42.0));
+            let side = if outer { 1.0 } else { -1.0 };
+            let thin = TAU * (ring * segment + side * 2.0 / 3.0 * h * h * h);
+            let whole = 2.0 * PI * PI * ring * tube * tube;
+            let height = 4.0 * tube;
+            let cylinder = PI * wall * wall * height;
+            let place = |b: &Body| {
+                if moved {
+                    let turn =
+                        solidcore_ops::affine::rotation([0.0; 3], [1.0, 2.0, 3.0], 0.7).unwrap();
+                    let shift = solidcore_ops::affine::translation([4.0 * ring, -2.5 * ring, ring])
+                        .unwrap();
+                    b.transform(&turn).unwrap();
+                    b.transform(&shift).unwrap();
+                }
+            };
+            let operands = || {
+                let torus = solidcore_ops::make_torus([0.0; 3], ring, tube).unwrap();
+                let circle = [Curve::Arc {
+                    center: [0.0, 0.0, -0.5 * height],
+                    axis: [0.0, 0.0, 1.0],
+                    reference: [1.0, 0.0, 0.0],
+                    radius: wall,
+                    start: 0.6131,
+                    end: 0.6131 + TAU,
+                }];
+                let up = [0.0, 0.0, 1.0];
+                let tool = extrude(&circle, up, height, 0.0, DraftCorner::Curvature, true).unwrap();
+                place(&torus);
+                place(&tool);
+                (torus, tool)
+            };
+            let (common, cut) = if outer {
+                (whole - thin, thin)
+            } else {
+                (thin, whole - thin)
+            };
+            for (what, op, want) in [
+                ("intersection", BooleanOp::Intersect, common),
+                ("cut", BooleanOp::Subtract, cut),
+                ("union", BooleanOp::Union, cylinder + cut),
+            ] {
+                let name = format!("{ring} {tube} {gap} moved {moved} outer {outer} {what}");
+                let (torus, tool) = operands();
+                let got = match boolean(torus, tool, op) {
+                    Ok(Some(got)) => got,
+                    other => {
+                        wrong.push(format!("{name}: {other:?}"));
+                        continue;
+                    }
+                };
+                let report = got.check(CheckLevel::All).unwrap();
+                let (n, v) = (got.solid_count().unwrap(), volume(&got));
+                // the thin ring's own volume, far from the origin, is measured from coordinates
+                // rounded by ten millionths of its depth
+                let near = if want == thin { 1e-4 } else { 1e-10 };
+                if !report.is_valid() || n != 1 || (v - want).abs() > near * want {
+                    wrong.push(format!(
+                        "{name}: {n} solids of {v}, closed form {want}: {}",
+                        report.text
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// tangency-labs/solidcraft#31836: half and three quarters of a ring, cut at several angles to its
+/// seam, with a coaxial cylinder that stops `g` short of the ring's outer equator. The ends of the
+/// cut ring cross the thin band, so its pieces there are bounded by an edge the two bodies share.
+/// The answers are the whole ring's share of the closed form in
+/// [`a_cylinder_a_hair_past_touching_a_coaxial_torus_keeps_the_thin_band`]. The half cut at 90
+/// degrees was refused; the others lost the band's 0.0002 mm³.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands and closed form, not ops geometry
+fn a_cylinder_a_hair_past_touching_part_of_a_coaxial_torus_keeps_the_thin_band() {
+    all_fixes();
+    let (ring, tube, gap) = (20.0_f64, 5.0_f64, 1.5e-5_f64);
+    let wall = ring + tube - gap;
+    let depth = ring + tube - wall;
+    let h = (depth * (2.0 * tube - depth)).sqrt();
+    let x = 2.0 * (h / tube).asin();
+    let segment = tube * tube * x * x * x / 12.0 * (1.0 - x * x / 20.0 * (1.0 - x * x / 42.0));
+    let (height, size) = (4.0 * tube, 3.0 * (ring + tube));
+    let cylinder = PI * wall * wall * height;
+    let mut wrong = Vec::new();
+    for (part, corner, width) in [
+        (0.5, [-size, 0.0, -size], 2.0 * size),
+        (0.75, [0.0, 0.0, -size], size),
+    ] {
+        let thin = part * TAU * (ring * segment + 2.0 / 3.0 * h * h * h);
+        let kept = part * 2.0 * PI * PI * ring * tube * tube;
+        for angle in [0.0_f64, 20.0, 90.0, 180.0] {
+            let operands = || {
+                let torus = solidcore_ops::make_torus([0.0; 3], ring, tube).unwrap();
+                let away = make_box(corner, [width, size, 2.0 * size]).unwrap();
+                let turn =
+                    solidcore_ops::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], angle.to_radians());
+                away.transform(&turn.unwrap()).unwrap();
+                let torus = boolean(torus, away, BooleanOp::Subtract).unwrap().unwrap();
+                let circle = [Curve::Arc {
+                    center: [0.0, 0.0, -0.5 * height],
+                    axis: [0.0, 0.0, 1.0],
+                    reference: [1.0, 0.0, 0.0],
+                    radius: wall,
+                    start: 0.6131,
+                    end: 0.6131 + TAU,
+                }];
+                let up = [0.0, 0.0, 1.0];
+                let tool = extrude(&circle, up, height, 0.0, DraftCorner::Curvature, true).unwrap();
+                (torus, tool)
+            };
+            for (what, op, want) in [
+                ("intersection", BooleanOp::Intersect, kept - thin),
+                ("cut", BooleanOp::Subtract, thin),
+                ("union", BooleanOp::Union, cylinder + thin),
+            ] {
+                let name = format!("{part} cut at {angle}, {what}");
+                let (torus, tool) = operands();
+                let got = match boolean(torus, tool, op) {
+                    Ok(Some(got)) => got,
+                    other => {
+                        wrong.push(format!("{name}: {other:?}"));
+                        continue;
+                    }
+                };
+                let report = got.check(CheckLevel::All).unwrap();
+                let (n, v) = (got.solid_count().unwrap(), volume(&got));
+                // a hundredth of the band, whichever body it is measured in
+                if !report.is_valid() || n != 1 || (v - want).abs() > 0.01 * thin {
+                    wrong.push(format!(
+                        "{name}: {n} solids of {v}, closed form {want}: {}",
+                        report.text
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// tangency-labs/solidcraft#31836: the other coaxial walls that come nearest a torus along its
+/// own seam circle, its outer equator, `g` past touching: a ball centred on its centre and a
+/// cone of a thousandth of a radian, which the torus reaches out of, and a torus of a wider
+/// centre circle and a thinner tube, which reaches out of the first.
+///
+/// Near the equator the two meridians part by `g − t² / 2b`, `1 / b` the difference of their
+/// curvatures: `1/8 − 1/38` for the ball, `1/8` for the cone and `1/6 − 1/8` for the torus. The
+/// ring one body has outside the other is what lies between them for `|t| < h = √(2 b g)`, of
+/// section `4 g h / 3`, swept round the equator's `2π (R + r)`.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands and closed form, not ops geometry
+fn a_ball_a_cone_and_a_torus_a_hair_past_touching_a_torus_keep_the_thin_band() {
+    all_fixes();
+    let (ring, tube, gap) = (30.0_f64, 8.0_f64, 1.5e-5_f64);
+    let torus = || solidcore_ops::make_torus([0.0; 3], ring, tube).unwrap();
+    let slope = 0.001_f64;
+    let middle = ring + (tube - gap) / slope.cos();
+    let rise = 16.0 * slope.tan();
+    let ball = make_sphere([0.0; 3], ring + tube - gap).unwrap();
+    let cone = make_cone([0.0, 0.0, -16.0], middle + rise, middle - rise, 32.0).unwrap();
+    // the two seams at different angles: at one angle the intersection pairs half of the band's
+    // seam only, and the rule leaves the faces alone
+    let turn = solidcore_ops::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], 0.6131).unwrap();
+    cone.transform(&turn).unwrap();
+    let wider = solidcore_ops::make_torus([0.0; 3], ring + 2.0, tube - 2.0 + gap).unwrap();
+    let mut wrong = Vec::new();
+    for (what, bend, whole, tool) in [
+        ("ball", 304.0 / 30.0, torus(), ball),
+        ("cone", 8.0, torus(), cone),
+        ("torus", 24.0, wider, torus()),
+    ] {
+        let h = (2.0 * bend * gap).sqrt();
+        let want = 4.0 / 3.0 * gap * h * TAU * (ring + tube);
+        let all = volume(&whole);
+        let common = boolean(
+            round_tripped(&whole),
+            round_tripped(&tool),
+            BooleanOp::Intersect,
+        );
+        let cut = boolean(whole, tool, BooleanOp::Subtract);
+        let (Ok(Some(common)), Ok(Some(cut))) = (&common, &cut) else {
+            wrong.push(format!("{what}: {common:?} {cut:?}"));
+            continue;
+        };
+        let (kept, thin) = (volume(common), volume(cut));
+        let valid = [common, cut].map(|b| b.check(CheckLevel::All).unwrap().is_valid());
+        if valid != [true, true]
+            || (kept + thin - all).abs() > 1e-10 * all
+            || (thin - want).abs() > 1e-3 * want
+        {
+            wrong.push(format!(
+                "{what}: valid {valid:?}, {kept} + {thin} of {all}, the ring {want}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// tangency-labs/solidcraft#34750 (#31836): a 30/8 torus, k times as large, and a coaxial cylinder
 /// or cone whose wall passes g inside the tube's outer side, square to a direction leaning by
 /// `lean` from the radius. The torus's own seam circle, its outer equator, lies between the two
