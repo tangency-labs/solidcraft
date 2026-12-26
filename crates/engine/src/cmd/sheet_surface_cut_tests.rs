@@ -627,6 +627,93 @@ fn small_holes_at_a_slant_through_a_flanged_sheet_are_cut_as_their_shadows() {
     }
 }
 
+/// #40692: two boxes along a bend, one over the end of the other, whose walls lie in one plane: the
+/// second took its strip of the flat panel and left the bend standing, without a message, or was
+/// refused the other way round. Together they take their whole width of the bend, a quarter ring
+/// 1.5 mm thick at an inside radius of 5, and of the 1 mm of the panel beside it.
+/// `sheet-cut-beside-a-cut-0.72.0.sc` is the part saved by the 0.72.0 release with that bend still
+/// standing: it opens as saved, says that it came out differently, and Undo shows it cut.
+#[test]
+fn a_box_beside_another_along_a_bend_takes_its_share_of_the_bend() {
+    let (left, right) = ([70.297, 77.366], [75.811, 93.291]);
+    let whole = exact_volume(&bend_of(1.5, 0.44, 5.0));
+    let each_mm = PI / 4.0 * (6.5_f64.det_powi(2) - 5.0_f64.det_powi(2)) + 1.5;
+    for order in [[left, right], [right, left]] {
+        let mut s = bend_of(1.5, 0.44, 5.0);
+        for [from, to] in order {
+            run(&mut s, "solid.box", json!({"corner": [from, -5, -10], "length": to - from, "width": 12.5, "height": 16.5, "operation": "cut"}));
+        }
+        let want = whole - (right[1] - left[0]) * each_mm;
+        assert!((exact_volume(&s) - want).abs() < 1e-3, "{order:?}: {} vs {want}", exact_volume(&s));
+        assert!(s.model.state().bodies[0].body.validity().is_empty(), "{order:?}");
+    }
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-cut-beside-a-cut-0.72.0.sc");
+    let mut old = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut old, "doc.open", json!({"path": path}));
+    let saved = 12774.5492;
+    assert!((exact_volume(&old) - saved).abs() < 1e-3, "opened as saved: {}", exact_volume(&old));
+    let said = old.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    assert!((exact_volume(&old) - saved).abs() < 1e-3, "kept as saved: {}", exact_volume(&old));
+    run(&mut old, "edit.undo", json!({}));
+    assert!((exact_volume(&old) - 12558.7954).abs() < 1e-3, "rebuilt: {}", exact_volume(&old));
+}
+
+/// The second of two boxes along a bend can leave a strip of the flange beside the first, loose at
+/// the sheet's side. It stays, also where it is narrower than the sheet is thick, as a bore's band
+/// past a panel's face is. 2 mm sheet, inside radius 3, the flange's flat from z 5 to 30.
+#[test]
+fn a_narrow_strip_of_the_flange_beside_two_cuts_stays() {
+    let each_mm = PI / 4.0 * (5.0_f64.det_powi(2) - 3.0_f64.det_powi(2));
+    for (strip, low) in [(0.3, 5.0), (0.3, 10.0), (2.0, 5.0), (2.0, 10.0), (5.0, 5.0)] {
+        let mut s = bend_of(2.0, 0.44, 3.0);
+        let whole = exact_volume(&s);
+        for [from, to, top] in [[0.0, strip + 18.0, low], [strip, strip + 30.0, 30.0]] {
+            run(&mut s, "solid.box", json!({"corner": [from, -5, -10], "length": to - from, "width": 10, "height": top + 10.0, "operation": "cut"}));
+        }
+        let want = whole - (strip + 30.0) * each_mm - 30.0 * 25.0 * 2.0 - strip * (low - 5.0) * 2.0;
+        assert!((exact_volume(&s) - want).abs() < 1e-3, "{strip} wide from {low}: {} vs {want}", exact_volume(&s));
+    }
+    // A round hole first, down through the bend and the flange, and then the box: the strip 1 mm
+    // wide between the hole and the sheet's side stays. The volume is worked out apart from the
+    // kernel; 0.73.0 left the strip's 42 mm³ less.
+    let mut s = bend_of(2.0, 0.44, 3.0);
+    run(&mut s, "solid.cylinder", json!({"radius": 2.586, "height": 70, "base": [3.586, 1.321, -10], "axis": "Z", "operation": "cut"}));
+    run(&mut s, "solid.box", json!({"corner": [0, -5, -10], "length": 5, "width": 10, "height": 19, "operation": "cut"}));
+    assert!((exact_volume(&s) - 16916.6848).abs() < 1e-3, "beside a hole: {}", exact_volume(&s));
+}
+
+/// Two box cuts side by side along a bend and then a hole through it that ends at their edge,
+/// saved by 0.72.0 (`sheet-hole-after-two-boxes-*.sc`). They open as saved and every step builds.
+/// The first is built again as it was saved; it has a wall parted from the plate by its cuts, two
+/// pieces in one body. An edge of the second moves, so it says so and keeps the saved body; Undo
+/// shows the rebuilt one, of the same volume. A later hole is cut in either.
+#[test]
+fn a_hole_after_two_boxes_saved_by_0_72_0_opens_as_saved() {
+    for (part, t, saved, differs) in [(189, 0.8, 8581.99922, false), (509, 1.5, 15612.80374, true)] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/sheet-hole-after-two-boxes-{part}-0.72.0.sc"));
+        let mut old = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut old, "doc.open", json!({"path": path}));
+        assert!((exact_volume(&old) - saved).abs() < 1e-3, "{part} opened as saved: {}", exact_volume(&old));
+        // As it was saved it can be kept whole, the first too, whose two pieces are one body.
+        let kept = crate::cmd::remove_history::freeze_as_saved(&old, old.model.state().body("Plate").unwrap());
+        assert!(kept.is_ok_and(|k| matches!(k.payload, crate::cmd::remove_history::FrozenPayload::Records(_))), "{part} can't be kept");
+        let said = old.settle_recheck(true).join(" ");
+        assert!(!said.contains("can't be rebuilt"), "{part}: {said:?}");
+        assert_eq!(said.contains("Plate came out differently") && said.contains("Undo shows the rebuilt one"), differs, "{part}: {said:?}");
+        run(&mut old, "timeline.compute_all", json!({}));
+        assert!((exact_volume(&old) - saved).abs() < 0.02, "{part} after Compute All: {}", exact_volume(&old));
+        run(&mut old, "solid.cylinder", json!({"radius": 1, "height": 20, "base": [4, 45, -10], "axis": "Z", "operation": "cut"}));
+        assert!((exact_volume(&old) - (saved - PI * t)).abs() < 0.02, "{part} with a later hole: {}", exact_volume(&old));
+        if differs {
+            run(&mut old, "edit.undo", json!({}));
+            run(&mut old, "edit.undo", json!({}));
+            assert!((exact_volume(&old) - saved).abs() < 0.05, "{part} rebuilt: {}", exact_volume(&old));
+        }
+    }
+}
+
 /// `sheet-small-slanted-hole-0.71.0.sc` was saved by the released SolidCraft 0.71.0
 /// (`solidcraft-cli run --save`): a hole 0.31 mm wide, half a degree off square, in the web of a
 /// flanged 1 mm sheet. That release took 3.2 % too little for it, 0.075091 mm³; its shadow is
@@ -3508,6 +3595,54 @@ fn a_small_hole_through_a_bend_takes_no_more_than_itself() {
         );
         assert!((exact_volume(&s) - want).abs() < 0.01, "{} vs {want}", exact_volume(&s));
     }
+}
+
+/// #39336: a second hole beside another through a bend, sharing its edge in the flat, was left out
+/// without a message, depending on their order. Both are cut in both orders, at the volumes worked
+/// out apart from the kernel; the second part is refused in the other order.
+#[test]
+fn a_second_hole_beside_another_through_a_bend_is_cut_too() {
+    let hole = |[x, y, r]: [f64; 3]| json!({"radius": r, "height": 70, "base": [x, y, -10], "axis": "Z", "operation": "cut"});
+    let parts = [
+        ([1.0, 0.5, 2.0], [[8.677, 0.657, 1.446], [13.785, 0.429, 5.67]], 8394.1189, true),
+        ([2.0, 0.44, 3.0], [[22.367, 1.593, 0.709], [24.361, 1.897, 2.592]], 16934.9565, false),
+        ([0.8, 0.44, 5.0], [[38.315, -0.139, 3.556], [44.362, 0.688, 5.485]], 6572.5128, true),
+    ];
+    for ([t, k, radius], holes, want, either) in parts {
+        for order in [holes, [holes[1], holes[0]]].into_iter().take(if either { 2 } else { 1 }) {
+            let mut s = bend_of(t, k, radius);
+            for h in order {
+                run(&mut s, "solid.cylinder", hole(h));
+            }
+            assert!((exact_volume(&s) - want).abs() < 0.01, "{order:?}: {} vs {want}", exact_volume(&s));
+        }
+    }
+}
+
+/// #41033: a hole through a bend that ends at the edge of an older cut there. The cut before it
+/// parts the hole's wall in two, or leaves it one of the sheet's faces only. The last part is two
+/// holes, the larger one first (#41201). Volumes worked out apart from the kernel.
+#[test]
+fn a_hole_through_a_bend_at_the_edge_of_an_older_cut_is_cut() {
+    let cut =
+        |[x0, x1, y0, y1, z]: [f64; 5]| json!({"corner": [x0, y0, -10], "length": x1 - x0, "width": y1 - y0, "height": z + 10.0, "operation": "cut"});
+    let hole = |[x, y, r]: [f64; 3]| json!({"radius": r, "height": 70, "base": [x, y, -10], "axis": "Z", "operation": "cut"});
+    let parts: [([f64; 3], Vec<[f64; 5]>, Vec<[f64; 3]>, f64); 4] = [
+        ([0.8, 0.33, 2.0], vec![[51.147, 69.907, 0.0, 3.8, 35.0], [38.38, 52.859, 0.0, 3.8, 3.8]], vec![[38.38, 0.537, 2.623]], 6395.24),
+        ([1.5, 0.33, 5.0], vec![[33.77, 44.532, -5.0, 12.5, 7.5], [19.723, 34.603, -5.0, 12.5, 7.5]], vec![[19.723, 0.172, 3.148]], 12065.83),
+        ([3.0, 0.44, 3.0], vec![[43.93, 54.695, -5.0, 8.0, 30.0], [35.475, 46.3, -5.0, 8.0, 5.687]], vec![[40.8875, 2.572, 2.119]], 23920.44),
+        ([2.0, 0.44, 3.0], vec![], vec![[24.361, 1.897, 2.592], [22.367, 1.593, 0.709]], 16934.9565),
+    ];
+    let mut off = Vec::new();
+    for (i, ([t, k, radius], boxes, holes, want)) in parts.into_iter().enumerate() {
+        let mut s = bend_of(t, k, radius);
+        let steps = boxes.into_iter().map(|b| ("solid.box", cut(b))).chain(holes.into_iter().map(|h| ("solid.cylinder", hole(h))));
+        let said: Vec<String> = steps.filter_map(|(id, p)| s.execute(id, &p).err().map(|e| e.to_string())).collect();
+        if !said.is_empty() || (exact_volume(&s) - want).abs() > 0.05 {
+            off.push(format!("part {i}: {} vs {want} {said:?}", exact_volume(&s)));
+        }
+    }
+    assert!(off.is_empty(), "{}", off.join("\n"));
 }
 
 /// #38758: two holes inside a bend of radius 10, whose outlines are right but which lost the whole
