@@ -33,14 +33,14 @@ use crate::{tessellated, topology};
 /// How the name of every validation property ends (`geometric validation property`, …).
 const FAMILY: &str = "validation property";
 
-/// The most items [`read`] looks at, and the most figures it keeps one by one: an item can be
-/// listed by any number of properties, so a small file can state billions of values. What comes
-/// after them is counted, as not checked ([`Reason::TooMany`]).
-const MAX_ITEMS: usize = 2_000_000;
-const MAX_FIGURES: usize = 50_000;
+/// The most values [`read`] reads, and the most figures, and rows of values without one, it keeps:
+/// an item can be listed by any number of properties, so a small file can state billions of
+/// values. What comes after them is counted, as not checked ([`Reason::TooMany`]).
+const LIMITS: Limits = Limits { values: 2_000_000, rows: 50_000 };
 
-/// The most characters kept of a name the file gives a value.
+/// The most characters kept of a name the file gives a value, and the most looked at for them.
 const MAX_NAME: usize = 60;
+const MAX_NAME_READ: usize = 1000;
 
 /// The items a file lists as solids; every other body item (a surface model, a shell of one, a
 /// tessellated shell) is a sheet, whose figures are the independent surface's.
@@ -228,85 +228,144 @@ pub struct Stated {
     pub quantity: Quantity,
 }
 
+/// How much [`read`] reads and keeps ([`LIMITS`]).
+#[derive(Clone, Copy)]
+struct Limits {
+    values: usize,
+    rows: usize,
+}
+
+/// What a validation property's values are, by its name.
+#[derive(Clone, Copy, PartialEq)]
+enum Family {
+    Geometric,
+    Assembly,
+    /// Of drawn annotations, attributes, meshes…: none of its values is the product's.
+    Other,
+}
+
+/// A validation property.
+struct Property {
+    /// Its name ([`cut`]).
+    name: String,
+    family: Family,
+    /// What its values are stated for ([`Subject::Unknown`] for [`Family::Other`]).
+    subject: Subject,
+    /// A representation of its values was found.
+    answered: bool,
+}
+
+/// Values without a figure, counted by subject, kind and reason, and how many came after the limits.
+struct Others {
+    counts: BTreeMap<(Subject, Kind, Reason), usize>,
+    most: usize,
+    too_many: usize,
+}
+
+impl Others {
+    fn add(&mut self, subject: Subject, kind: Kind, reason: Reason, times: usize) {
+        let key = (subject, kind, reason);
+        let full = self.counts.len() >= self.most;
+        let n = match self.counts.get_mut(&key) {
+            Some(n) => n,
+            None if full => &mut self.too_many,
+            None => self.counts.entry(key).or_insert(0),
+        };
+        *n = n.saturating_add(times);
+    }
+}
+
 /// Every value the file's validation properties state. The figures of its parts come in the order
 /// of their `PROPERTY_DEFINITION_REPRESENTATION`s and, within one, of the representation's items;
-/// an item a part's properties list again is read once.
+/// an item a part's geometric properties, or its assembly properties, list again is read once.
 pub fn read(ex: &Exchange) -> Values {
-    let mut links: Vec<(u64, Option<u64>)> = Vec::new();
-    // The validation properties no representation was read of yet.
-    let mut unanswered: BTreeSet<u64> = BTreeSet::new();
-    for (&id, e) in &ex.entities {
-        if let Some(link) = e.record("PROPERTY_DEFINITION_REPRESENTATION") {
-            if let Some(property) = link.first().and_then(Param::as_ref_id) {
-                links.push((property, link.get(1).and_then(Param::as_ref_id)));
-            }
-        } else if validation_property(e).is_some() {
-            unanswered.insert(id);
-        }
-    }
+    read_within(ex, LIMITS)
+}
+
+fn read_within(ex: &Exchange, limits: Limits) -> Values {
     let mut out = Values::default();
-    let mut seen: BTreeSet<(Subject, u64)> = BTreeSet::new();
-    let mut others: BTreeMap<(Subject, Kind, Reason), usize> = BTreeMap::new();
-    let mut representations: BTreeMap<u64, (Vec<u64>, Option<u64>)> = BTreeMap::new();
-    let mut lengths: BTreeMap<u64, Option<f64>> = BTreeMap::new();
-    let (mut looked_at, mut too_many) = (0usize, 0usize);
-    let mut other = |subject, kind, reason, times: usize| {
-        let n = others.entry((subject, kind, reason)).or_insert(0);
-        *n = n.saturating_add(times);
-    };
-    for (property, representation) in links {
-        let Some((name, target)) = ex.get(property).and_then(validation_property) else { continue };
-        let Some(rep) = representation else { continue };
-        if !representations.contains_key(&rep) {
-            let Some(found) = ex.get(rep).and_then(topology::representation).filter(|(items, _)| !items.is_empty()) else { continue };
-            representations.insert(rep, found);
+    let mut links: Vec<(u64, u64)> = Vec::new();
+    let mut properties: BTreeMap<u64, Property> = BTreeMap::new();
+    for (&id, e) in &ex.entities {
+        if let Some(link) = e.record("PROPERTY_DEFINITION_REPRESENTATION")
+            && let (Some(property), Some(rep)) = (link.first().and_then(Param::as_ref_id), link.get(1).and_then(Param::as_ref_id))
+        {
+            links.push((property, rep));
         }
-        let Some((items, context)) = representations.get(&rep) else { continue };
-        unanswered.remove(&property);
-        let assembly = name.eq_ignore_ascii_case("assembly validation property");
-        if !assembly && !name.eq_ignore_ascii_case("geometric validation property") {
-            // Values of drawn annotations, attributes, meshes…: one row for each such property name.
-            other(Subject::Unknown, Kind::Other(cut(name)), Reason::Kind, items.len());
-            continue;
-        }
-        let subject = subject(ex, target);
+        let Some((name, target)) = validation_property(e) else { continue };
+        let family = if name.eq_ignore_ascii_case("geometric validation property") {
+            Family::Geometric
+        } else if name.eq_ignore_ascii_case("assembly validation property") {
+            Family::Assembly
+        } else {
+            Family::Other
+        };
+        let subject = if family == Family::Other { Subject::Unknown } else { subject(ex, target) };
         if let Subject::Product(product) | Subject::Geometry(product) = subject {
             out.products.insert(product);
         }
+        properties.insert(id, Property { name: cut(name), family, subject, answered: false });
+    }
+    // The items of each representation and its context; `None` for one that lists no item.
+    let mut representations: BTreeMap<u64, Option<(Vec<u64>, Option<u64>)>> = BTreeMap::new();
+    let mut lengths: BTreeMap<u64, Option<f64>> = BTreeMap::new();
+    // A `centre point` is another value in an assembly property than in a geometric one, so what was
+    // read of a subject is kept apart by family.
+    let mut lists: BTreeSet<(Subject, bool, u64)> = BTreeSet::new();
+    let mut seen: BTreeSet<(Subject, bool, u64)> = BTreeSet::new();
+    let mut others = Others { counts: BTreeMap::new(), most: limits.rows, too_many: 0 };
+    let mut looked_at = 0usize;
+    for (id, rep) in links {
+        let Some(property) = properties.get_mut(&id) else { continue };
+        let found =
+            representations.entry(rep).or_insert_with(|| ex.get(rep).and_then(topology::representation).filter(|(items, _)| !items.is_empty()));
+        let Some((items, context)) = found else { continue };
+        property.answered = true;
+        if property.family == Family::Other {
+            others.add(Subject::Unknown, Kind::Other(property.name.clone()), Reason::Kind, items.len());
+            continue;
+        }
+        let (subject, assembly) = (property.subject, property.family == Family::Assembly);
+        if !lists.insert((subject, assembly, rep)) {
+            continue;
+        }
         let length = context.and_then(|c| *lengths.entry(c).or_insert_with(|| units::context_length_mm(ex, c)));
         for (k, item) in items.iter().enumerate() {
-            if looked_at >= MAX_ITEMS {
-                too_many = too_many.saturating_add(items.len() - k);
+            // Values read before are listed again without end only in a file made to be slow: past
+            // as many of them as there are values to read, what follows is no longer told apart.
+            if looked_at >= limits.values.saturating_mul(2) {
+                others.too_many = others.too_many.saturating_add(items.len() - k);
                 break;
             }
             looked_at += 1;
-            if !seen.insert((subject, *item)) {
+            let value_of = (subject, assembly, *item);
+            if seen.contains(&value_of) {
                 continue;
             }
+            if seen.len() >= limits.values {
+                others.too_many = others.too_many.saturating_add(1);
+                continue;
+            }
+            seen.insert(value_of);
             let (kind, figure) = value(ex, *item, assembly, length);
             match (figure, subject) {
-                (Ok(_), _) if out.stated.len() + out.unchecked.len() >= MAX_FIGURES => too_many = too_many.saturating_add(1),
-                (Ok(quantity), Subject::Product(definition)) => out.stated.push(Stated { property, definition, quantity }),
+                (Ok(_), _) if out.stated.len() + out.unchecked.len() >= limits.rows => others.too_many = others.too_many.saturating_add(1),
+                (Ok(quantity), Subject::Product(definition)) => out.stated.push(Stated { property: id, definition, quantity }),
                 (Ok(quantity), _) => {
                     let reason = if subject == Subject::Unknown { Reason::NoPart } else { Reason::Subject };
                     out.unchecked.push(Row { subject, kind, stated: Some(quantity), outcome: Outcome::NotChecked(reason), count: 1 });
                 }
-                (Err(reason), _) => other(subject, kind, reason, 1),
+                (Err(reason), _) => others.add(subject, kind, reason, 1),
             }
         }
     }
-    for property in unanswered {
-        let Some((name, target)) = ex.get(property).and_then(validation_property) else { continue };
-        let subject = subject(ex, target);
-        if let Subject::Product(product) | Subject::Geometry(product) = subject {
-            out.products.insert(product);
-        }
-        other(subject, Kind::Other(cut(name)), Reason::Value, 1);
+    for property in properties.into_values().filter(|p| !p.answered) {
+        others.add(property.subject, Kind::Other(property.name), Reason::Value, 1);
     }
-    if too_many > 0 {
-        other(Subject::Unknown, Kind::Other(String::new()), Reason::TooMany, too_many);
+    if others.too_many > 0 {
+        others.counts.insert((Subject::Unknown, Kind::Other(String::new()), Reason::TooMany), others.too_many);
     }
-    out.unchecked.extend(others.into_iter().map(|((subject, kind, reason), count)| Row {
+    out.unchecked.extend(others.counts.into_iter().map(|((subject, kind, reason), count)| Row {
         subject,
         kind,
         stated: None,
@@ -326,7 +385,14 @@ fn validation_property(e: &Entity) -> Option<(&str, Option<u64>)> {
 
 /// The first characters of a name the file gives, without control characters.
 fn cut(name: &str) -> String {
-    name.trim().chars().filter(|c| !c.is_control()).take(MAX_NAME).collect()
+    short(name).chars().filter(|c| !c.is_control()).take(MAX_NAME).collect()
+}
+
+/// `name` without the white space round it, of a very long one only its start: many values can share
+/// one name, which is then looked at for each.
+fn short(name: &str) -> &str {
+    let end = name.char_indices().nth(MAX_NAME_READ).map_or(name.len(), |(i, _)| i);
+    name.get(..end).unwrap_or(name).trim()
 }
 
 /// What a property defined on `target` is a property of.
@@ -358,7 +424,7 @@ fn value(ex: &Exchange, id: u64, assembly: bool, length: Option<f64>) -> (Kind, 
     let Some(e) = ex.get(id) else { return (Kind::Other(String::new()), Err(Reason::Value)) };
     // A simple item carries its name first; a complex one in its REPRESENTATION_ITEM record.
     let name = if e.is_complex() { e.record("REPRESENTATION_ITEM").and_then(<[Param]>::first) } else { e.params().first() };
-    let name = name.and_then(Param::as_str).unwrap_or("").trim();
+    let name = short(name.and_then(Param::as_str).unwrap_or(""));
     let kinds: &[(&str, Kind)] = if assembly {
         &[("number of children", Kind::Children), ("centre point", Kind::NotionalCentre)]
     } else {

@@ -21,10 +21,19 @@ use crate::body::Body;
 /// warning lists: a file can leave thousands unreadable the same way. The report has every row.
 const MAX_NAMED: usize = 100;
 const MAX_KINDS: usize = 6;
-/// The most bytes of product names the rows of a report hold as paths (each row has its own copy).
+/// The most bytes the rows of a report hold as paths (each row has its own copy).
 const MAX_PATHS: usize = 1 << 25;
 /// The most characters of a part's name a warning gives.
 const MAX_NAME: usize = 200;
+
+/// The room left for paths ([`MAX_PATHS`]), and what the path to each product and its own name take:
+/// a file can state thousands of values for a part with a very long path, and one that does not fit
+/// is never put together.
+struct Paths {
+    room: usize,
+    to: HashMap<u64, usize>,
+    own: HashMap<u64, usize>,
+}
 
 impl Reader {
     /// The values the file states checked against the bodies read, for the import's report, each
@@ -58,8 +67,8 @@ impl Reader {
         self.note_stated(&values.unchecked);
         rows.extend(values.unchecked);
         let parts = self.stated_parts(&rows);
-        let mut room = MAX_PATHS;
-        Some(StatedChecks { rows: rows.iter().map(|r| self.stated_check(r, &mut room)).collect(), not_stated, limit: RELATIVE, parts })
+        let mut paths = Paths { room: MAX_PATHS, to: HashMap::new(), own: HashMap::new() };
+        Some(StatedChecks { rows: rows.iter().map(|r| self.stated_check(r, &mut paths)).collect(), not_stated, limit: RELATIVE, parts })
     }
 
     /// The parts the walk read and how many of them have a value of each kind among `rows`. A value
@@ -157,12 +166,14 @@ impl Reader {
     /// yet, whatever the file, share one warning.
     fn note_stated(&mut self, rows: &[Row]) {
         let (mut unsupported, mut kinds) = (0usize, BTreeSet::new());
+        let mut labels: BTreeMap<Subject, String> = BTreeMap::new();
         let (mut named, mut more) = (0usize, 0usize);
         for row in rows {
             match row.outcome {
                 Outcome::Matches(_) => {}
                 Outcome::Differs(compared) => {
-                    if let Some(text) = row.stated.map(|stated| differs(&self.stated_label(row.subject), stated, compared)) {
+                    let label = labels.entry(row.subject).or_insert_with(|| self.stated_label(row.subject));
+                    if let Some(text) = row.stated.map(|stated| differs(label, stated, compared)) {
                         self.note(IssueKind::StatedDiffers, None, 0, text);
                     }
                 }
@@ -248,23 +259,50 @@ impl Reader {
         names
     }
 
-    /// The report's entry for `row`; its path is left out when it does not fit in `room` bytes.
-    fn stated_check(&self, row: &Row, room: &mut usize) -> StatedCheck {
+    /// The bytes the name of product `pd` takes in a path.
+    fn name_size(&self, pd: u64, paths: &mut Paths) -> usize {
+        *paths.own.entry(pd).or_insert_with(|| self.product_name(pd).len().saturating_add(size_of::<String>()))
+    }
+
+    /// The bytes [`Self::path_to`] `pd` takes.
+    fn path_size(&self, pd: u64, paths: &mut Paths) -> usize {
+        // Up to a product whose path is known, or to the root, and down again.
+        let mut above = vec![pd];
+        let mut size = 0usize;
+        while let Some(at) = above.last() {
+            if let Some(known) = paths.to.get(at) {
+                size = *known;
+                above.pop();
+                break;
+            }
+            let Some(parent) = self.places.get(at).copied().flatten() else { break };
+            above.push(parent);
+        }
+        for at in above.into_iter().rev() {
+            size = size.saturating_add(self.name_size(at, paths));
+            paths.to.insert(at, size);
+        }
+        size
+    }
+
+    /// The report's entry for `row`; its path is left out when there is no room for it in `paths`.
+    fn stated_check(&self, row: &Row, paths: &mut Paths) -> StatedCheck {
         let of = |pd: u64| if self.places_parts(pd) { StatedScope::Assembly } else { StatedScope::Part };
-        let (scope, mut path) = match row.subject {
-            Subject::Product(pd) => (of(pd), self.path_to(pd)),
-            Subject::Geometry(pd) => (StatedScope::Geometry, self.path_to(pd)),
+        let (scope, to, child) = match row.subject {
+            Subject::Product(pd) => (of(pd), Some(pd), None),
+            Subject::Geometry(pd) => (StatedScope::Geometry, Some(pd), None),
             Subject::Placement(nauo) => {
                 let (parent, child) = self.placed(nauo);
-                let mut path = parent.map(|pd| self.path_to(pd)).unwrap_or_default();
-                path.extend(child.map(|pd| self.product_name(pd)));
-                (StatedScope::Placement, path)
+                (StatedScope::Placement, parent, child)
             }
-            Subject::Unknown => (StatedScope::Unknown, Vec::new()),
+            Subject::Unknown => (StatedScope::Unknown, None, None),
         };
-        match room.checked_sub(path.iter().map(String::len).sum()) {
-            Some(left) => *room = left,
-            None => path.clear(),
+        let size = to.map_or(0, |pd| self.path_size(pd, paths)).saturating_add(child.map_or(0, |pd| self.name_size(pd, paths)));
+        let mut path = Vec::new();
+        if let Some(left) = paths.room.checked_sub(size) {
+            paths.room = left;
+            path = to.map(|pd| self.path_to(pd)).unwrap_or_default();
+            path.extend(child.map(|pd| self.product_name(pd)));
         }
         let (status, compared, reason) = match row.outcome {
             Outcome::Matches(c) => (StatedStatus::Matches, Some(c), None),

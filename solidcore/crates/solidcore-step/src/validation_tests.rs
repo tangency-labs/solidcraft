@@ -4,7 +4,9 @@
 
 use std::collections::BTreeMap;
 
-use super::{Compared, Kind, MAX_FIGURES, Measured, Outcome, Part, PartItem, Quantity, Reason, Row, Stated, Subject, check, covered, read};
+use super::{
+    Compared, Kind, LIMITS, Limits, Measured, Outcome, Part, PartItem, Quantity, Reason, Row, Stated, Subject, check, covered, read, read_within,
+};
 use crate::p21::{self, Exchange};
 use solidcore::math::det;
 
@@ -202,9 +204,100 @@ fn figures_past_the_limit_are_counted_not_dropped() {
         .collect();
     let values = read(&part(MM, &format!("{points}{properties}#900=REPRESENTATION('',({}),#5);\n", items.join(","))));
     // 60 parts with 1000 centres each.
-    assert_eq!(values.stated.len(), MAX_FIGURES);
-    assert_eq!(values.unchecked, [unchecked(Subject::Unknown, Kind::Other(String::new()), Reason::TooMany, 60_000 - MAX_FIGURES)]);
+    assert_eq!(values.stated.len(), LIMITS.rows);
+    assert_eq!(values.unchecked, [unchecked(Subject::Unknown, Kind::Other(String::new()), Reason::TooMany, 60_000 - LIMITS.rows)]);
     assert_eq!(values.products.len(), 60, "the parts past the limit count as having values");
+}
+
+/// One point can be a part's centre and the notional centre of the assembly it is: both are read,
+/// whichever property comes first in the file.
+#[test]
+fn a_point_shared_by_a_geometric_and_an_assembly_property_is_a_value_of_each() {
+    let both = |geometric: u64, assembly: u64| {
+        let property = |id: u64, family: &str| {
+            format!(
+                "#{id}=PROPERTY_DEFINITION('{family} validation property','',#13);\n#{}=PROPERTY_DEFINITION_REPRESENTATION(#{id},#101);\n",
+                id + 1
+            )
+        };
+        let shared = "#101=REPRESENTATION('',(#102),#5);\n#102=CARTESIAN_POINT('centre point',(1.,2.,3.));\n";
+        read(&part(MM, &format!("{shared}{}{}", property(geometric, "geometric"), property(assembly, "assembly"))))
+    };
+    for (geometric, assembly) in [(200, 300), (300, 200)] {
+        let values = both(geometric, assembly);
+        let centre = Stated { property: geometric, definition: 12, quantity: Quantity::Centre([1.0, 2.0, 3.0]) };
+        assert_eq!(values.stated, [centre], "the geometric property is #{geometric}");
+        assert_eq!(values.unchecked, [unchecked(Subject::Product(12), Kind::NotionalCentre, Reason::Kind, 1)]);
+    }
+}
+
+/// `count` links from geometric validation properties of the part (#1000 on) to representation
+/// #900.
+fn linked(count: u64) -> String {
+    let link = |k: u64| {
+        let (property, link) = (1000 + 2 * k, 1001 + 2 * k);
+        format!(
+            "#{property}=PROPERTY_DEFINITION('geometric validation property','',#13);\n#{link}=PROPERTY_DEFINITION_REPRESENTATION(#{property},#900);\n"
+        )
+    };
+    (0..count).map(link).collect()
+}
+
+/// A value that was read is none of those past the limit, however often the part's properties list
+/// it again: only the values that were not read are counted there.
+#[test]
+fn a_value_listed_again_past_the_limit_is_not_counted_again() {
+    let points: String = (0..4).map(|k| format!("#{}=CARTESIAN_POINT('centre point',({k}.,2.,3.));\n", 800 + k)).collect();
+    let limits = Limits { values: 3, rows: 10 };
+    let values = |second: &str, links: u64| {
+        let lists = format!("#900=REPRESENTATION('',(#800,#801,#802),#5);\n#901=REPRESENTATION('',({second}),#5);\n");
+        let again = "#950=PROPERTY_DEFINITION('geometric validation property','',#13);\n#99999=PROPERTY_DEFINITION_REPRESENTATION(#950,#901);\n";
+        read_within(&part(MM, &format!("{points}{lists}{}{again}", linked(links))), limits)
+    };
+    let past = |count| vec![unchecked(Subject::Unknown, Kind::Other(String::new()), Reason::TooMany, count)];
+    // The same list a hundred times, then its values in a list of their own.
+    let repeated = values("#802,#801,#800", 100);
+    assert_eq!((repeated.stated.len(), repeated.unchecked), (3, vec![]));
+    let one_more = values("#802,#803,#801", 100);
+    assert_eq!((one_more.stated.len(), one_more.unchecked), (3, past(1)));
+    // As many values again are looked at as are read (three of each here); what follows is counted
+    // without a look, so that the work has an end.
+    let endless = values("#800,#800,#800,#800,#800", 1);
+    assert_eq!((endless.stated.len(), endless.unchecked), (3, past(2)));
+}
+
+/// Values without a figure have a row for each of their names, up to the limit: those of further
+/// names are counted together.
+#[test]
+fn rows_of_other_kinds_past_the_limit_are_counted_together() {
+    let named: String = (0..5).map(|k| format!("#{}=CARTESIAN_POINT('name {}',(1.,2.,3.));\n", 800 + k, k % 4)).collect();
+    let list = "#900=REPRESENTATION('',(#800,#801,#802,#803,#804),#5);\n";
+    let values = read_within(&part(MM, &format!("{named}{list}{}", linked(1))), Limits { values: 100, rows: 2 });
+    let row = |k: usize, count| unchecked(Subject::Product(12), Kind::Other(format!("name {k}")), Reason::Kind, count);
+    // #804 is a second `name 0`, which has a row.
+    let past = unchecked(Subject::Unknown, Kind::Other(String::new()), Reason::TooMany, 2);
+    assert_eq!(values.unchecked, [row(0, 2), row(1, 1), past]);
+}
+
+/// A property of a drawn annotation, an attribute or a mesh without a value that can be read states
+/// nothing for the part either: the part still counts as one without values.
+#[test]
+fn an_unanswered_property_of_an_annotation_is_not_the_parts() {
+    let unanswered = |family: &str| read(&part(MM, &format!("#100=PROPERTY_DEFINITION('{family} validation property','',#13);\n")));
+    let row = |subject, family: &str| [unchecked(subject, Kind::Other(format!("{family} validation property")), Reason::Value, 1)];
+    let pmi = unanswered("pmi");
+    assert_eq!((&pmi.unchecked[..], pmi.products.len()), (&row(Subject::Unknown, "pmi")[..], 0));
+    let geometric = unanswered("geometric");
+    assert_eq!((&geometric.unchecked[..], geometric.products.len()), (&row(Subject::Product(12), "geometric")[..], 1));
+}
+
+/// A representation is looked through once, also when it lists no item: thirty thousand properties
+/// that share a list of thirty thousand empty entries are read at once, not after 900 million looks.
+#[test]
+fn a_representation_without_items_is_looked_through_once() {
+    let empty = format!("#900=REPRESENTATION('',({}$),#5);\n", "$,".repeat(29_999));
+    let values = read(&part(MM, &format!("{empty}{}", linked(30_000))));
+    assert_eq!(values.unchecked, [unchecked(Subject::Product(12), Kind::Other("geometric validation property".into()), Reason::Value, 30_000)]);
 }
 
 /// Only a part's own shape carries figures that are compared: a figure on a shape aspect (some of
