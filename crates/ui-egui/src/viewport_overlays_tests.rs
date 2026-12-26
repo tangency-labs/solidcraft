@@ -473,6 +473,30 @@ fn details_preference_and_analysis_hud_policies_are_independent() {
     }
 }
 
+/// #39158: the Thickness card shows its whole colour key as it opens, the row of the thickest walls
+/// too, in a window with room for it. In a low window it scrolls. It never covers the navigation bar.
+#[test]
+fn the_thickness_card_shows_its_whole_key_where_there_is_room() {
+    for (height, whole) in [(900, true), (420, false)] {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width": 1440, "height": height}));
+        h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 10})).unwrap();
+        h.app.run("inspect.thickness", json!({})).unwrap();
+        h.frames(3);
+        let effect = h.app.session.status_items().remove(0);
+        let item = crate::viewport_status::presentation(&h.app, &effect).unwrap();
+        h.step(&json!({"click": {"handle": format!("viewport_status:{}:key", item.id)}})).unwrap();
+        h.frames(4);
+        let rows = crate::viewport_details::description(&h.app, &effect).key.len();
+        let last = crate::scenario::rect_of(&format!("details:key:{}", rows - 1)).unwrap();
+        let body = crate::scenario::rect_of("details:body").unwrap();
+        let card = crate::scenario::rect_of("viewport_status:card").unwrap();
+        let bar = h.app.viewport.layout.as_ref().unwrap().navigation;
+        assert_eq!(last.bottom() <= body.bottom() + 1.0, whole, "{height}: the last of {rows} rows {last:?} in {body:?}");
+        assert!(bar.is_positive() && card.bottom() <= bar.top(), "{height}: {card:?} over {bar:?}");
+    }
+}
+
 #[test]
 fn details_findings_and_readout_scroll_inside_with_fixed_caption_and_actions() {
     for theme in ["light", "dark"] {
@@ -947,6 +971,44 @@ fn compass_negative_ends_are_hollow_and_positive_ends_are_chunkier() {
             }
             assert!(painted.distance(c) + end.radius < 49.5 - 3.0);
         }
+    }
+}
+
+#[test]
+fn import_limit_actions_reveal_the_field_from_home_and_the_view_without_changing_it() {
+    use solidcraft_engine::io::limits;
+    for (home, handle) in [(true, "home:error_action"), (false, "toast:import_settings")] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.language = "en".into();
+        crate::prefs::open_at(&mut h.app, crate::prefs::PAGE_GENERAL);
+        h.frames(5);
+        crate::prefs::reveal_preference(&mut h, "dialog:section:FILES");
+        h.step(&json!({"click": {"handle": "dialog:section:FILES"}})).unwrap();
+        h.frames(3);
+        assert!(crate::scenario::rect_of("prefs:max_step_file_mb").is_none());
+        h.step(&json!({"click": {"handle": "prefs:cancel"}})).unwrap();
+        h.frames(3);
+        assert!(!h.app.prefs_window.shell.open);
+        h.app.home.open = home;
+        let old = h.app.preferences.max_step_file_mb;
+        let error = format!("part.step: {}", limits::too_large(limits::Kind::Step, 600 * limits::MB));
+        h.app.set_status(error.clone(), true);
+        h.frames(3);
+        assert!(crate::scenario::handle_at(handle).is_some(), "{handle}");
+        h.app.prefs_window.shell.filter = "unrelated search".into();
+        h.step(&json!({"click": {"handle": handle}})).unwrap();
+        h.frames(5);
+        let window = &h.app.prefs_window.shell;
+        assert!(window.open && window.filter.is_empty());
+        assert_eq!(window.section, crate::prefs::PAGE_GENERAL);
+        let outlined = crate::scenario::handle_at("prefs:revealed").unwrap();
+        let row = crate::scenario::rect_of("prefs:max_step_file_mb").unwrap();
+        assert!(crate::scenario::rect_of("prefs:page_body").unwrap().contains(row.center()));
+        let group = crate::scenario::rect_of("dialog:row:File size limits: STEP and import").unwrap();
+        assert!(group.center().distance(outlined) < 1.0);
+        assert_eq!(h.app.preferences.max_step_file_mb, old);
+        assert!(h.app.messages.iter().any(|message| message.text == error));
     }
 }
 
@@ -1683,6 +1745,38 @@ fn combs_shown_together_share_one_scale() {
     set_comb_options(&mut h.app, CombOptions { length: 3.0, teeth: 12 });
     assert!((ratio(&h) - 2.0).abs() < 1e-9, "{}", ratio(&h));
     assert_eq!(shown_combs(&h.app)[1].len(), 12);
+}
+
+/// The tool takes a 3D sketch curve with the click that takes a flat one, in an open sketch: a comb
+/// on each, at one scale, so the teeth of a 3D arc of radius 5 are twice those of a circle of
+/// radius 10. The comb of the arc shows its new shape after a point moves.
+#[test]
+fn a_click_on_a_3d_sketch_curve_combs_it() {
+    use crate::sketch_tools::shown_combs;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create3d", json!({})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 10})).unwrap();
+    // Radius 5 about (30, 0, 8), its middle point on top.
+    let arc = json!({"start": [25, 0, 8], "through": [30, 0, 13], "end": [35, 0, 8]});
+    let arc = h.app.run("sketch.arc3d", arc).unwrap()["curves"][0].as_str().unwrap().to_string();
+    h.call("ui.view", json!({"view": "home"}));
+    h.settle();
+    h.step(&json!({"start": "inspect.curvature_comb"})).unwrap();
+    h.frame();
+    let half = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+    h.step(&json!({"click": {"world": [half, half, 0]}})).unwrap();
+    h.step(&json!({"click": {"world": [30, 0, 13]}})).unwrap();
+    let combs = shown_combs(&h.app);
+    assert_eq!(combs.len(), 2, "{:?}", h.app.status);
+    let tooth = |c: &[[Vec3; 2]]| c[0][0].dist(c[0][1]);
+    // A flat curve's curvature is a difference quotient, good to about 1e-9.
+    assert!((tooth(&combs[1]) / tooth(&combs[0]) - 2.0).abs() < 1e-7, "{} and {}", tooth(&combs[0]), tooth(&combs[1]));
+    // The middle point 2 mm up on a chord of 10: (25 + 4)/4 = 7.25 mm.
+    h.app.run("sketch.move3d", json!({"wire": arc, "index": 1, "to": [30, 0, 10]})).unwrap();
+    h.settle();
+    let combs = shown_combs(&h.app);
+    assert!((tooth(&combs[1]) / tooth(&combs[0]) - 10.0 / 7.25).abs() < 1e-7, "{} and {}", tooth(&combs[0]), tooth(&combs[1]));
 }
 
 /// The view analysis buttons are one toggle group, reflecting the session's one analysis on:
@@ -3993,5 +4087,84 @@ fn corner_toasts_stay_in_the_corner_under_a_window_that_ends_above_it() {
             assert!(window.is_positive(), "{edge:?} {mode:?}: the tool's window");
             assert!(toast.is_positive() && !toast.intersects(window) && toast.right() <= window.left(), "{edge:?} {mode:?}: {toast:?} {window:?}");
         }
+    }
+}
+
+/// #38920: the direction of the three analyses is taken from the selected face, edge, axis or
+/// plane, and turned round, with the analysis's other settings kept.
+#[test]
+fn an_analysis_takes_its_direction_from_the_selection_and_reverses_it() {
+    use solidcraft_engine::status_items::StatusSetting as S;
+    fn direction(h: &Harness) -> [f64; 3] {
+        match h.app.session.status_items().remove(0).setting {
+            S::Draft { pull, angle_deg } => {
+                assert_eq!(angle_deg, 3.5);
+                pull
+            }
+            S::Accessibility { direction } => direction,
+            S::Overhang { direction, angle_deg, angle_tolerance_deg } => {
+                assert_eq!((angle_deg, angle_tolerance_deg), (40.0, 0.05));
+                direction
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    let near = |got: [f64; 3], want: [f64; 3]| assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9), "{got:?} is not {want:?}");
+    for (command, params) in [
+        ("inspect.draft", json!({"angle":3.5})),
+        ("inspect.accessibility", json!({})),
+        ("inspect.overhang", json!({"angle":40,"angle_tolerance_deg":0.05})),
+    ] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.cylinder", json!({"base":[0,0,0],"axis":[1,2,2],"diameter":10,"height":30,"body_name":"Pin"})).unwrap();
+        h.app.run("construct.plane.offset", json!({"base":"YZ","offset":5,"name":"Bed"})).unwrap();
+        h.app.run(command, params).unwrap();
+        let key = crate::viewport_status::identity(&h.app.session.status_items()[0]);
+        let press = |h: &mut Harness, id: &str| {
+            let ctx = h.ctx.clone();
+            crate::viewport_details::dispatch(&mut h.app, &ctx, &key, crate::ui_kit::DetailEvent::Action(id.into()));
+        };
+        let effect = h.app.session.status_items().remove(0);
+        let actions: Vec<_> = crate::viewport_details::description(&h.app, &effect).actions.into_iter().map(|(id, _)| id).collect();
+        assert_eq!(actions, ["direction_selection", "direction_reverse"], "{command}");
+        let start = direction(&h);
+
+        // Nothing selected: the direction stays, and a message says what to select.
+        h.app.session.selection.clear();
+        press(&mut h, "direction_selection");
+        assert_eq!(direction(&h), start, "{command}");
+
+        // The round face gives the pin's axis, and Reverse the opposite.
+        let state = h.app.session.world_state().unwrap();
+        let faces = state.body("Pin").unwrap().body.face_count();
+        let round = (0..faces).find(|&index| crate::dialogs::planar_face(&h.app.session, "Pin", index).is_none()).unwrap();
+        h.app.session.selection = vec![Sel::Face { body: "Pin".into(), index: round, point: Vec3::ZERO }];
+        press(&mut h, "direction_selection");
+        near(direction(&h), [1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0]);
+        press(&mut h, "direction_reverse");
+        near(direction(&h), [-1.0 / 3.0, -2.0 / 3.0, -2.0 / 3.0]);
+
+        // Each flat end gives its own normal, out of the material.
+        let ends: Vec<_> = (0..faces).filter_map(|index| Some((index, crate::dialogs::planar_face(&h.app.session, "Pin", index)?.1))).collect();
+        assert_eq!(ends.len(), 2);
+        for (index, normal) in ends {
+            h.app.session.selection = vec![Sel::Face { body: "Pin".into(), index, point: Vec3::ZERO }];
+            press(&mut h, "direction_selection");
+            near(direction(&h), [normal.x, normal.y, normal.z]);
+        }
+
+        // An origin axis and a construction plane; two picks leave the direction as it is.
+        let axis = Sel::Axis { name: "Y".into(), feature: None };
+        h.app.session.selection = vec![axis.clone()];
+        press(&mut h, "direction_selection");
+        near(direction(&h), [0.0, 1.0, 0.0]);
+        let plane = Sel::Plane { name: "Bed".into(), feature: None };
+        h.app.session.selection = vec![plane.clone()];
+        press(&mut h, "direction_selection");
+        near(direction(&h), [1.0, 0.0, 0.0]);
+        h.app.session.selection = vec![axis, plane];
+        press(&mut h, "direction_selection");
+        near(direction(&h), [1.0, 0.0, 0.0]);
     }
 }

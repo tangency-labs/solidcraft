@@ -312,7 +312,7 @@ impl eframe::App for App {
         // Before the starting page returns, so a signal during the setup closes the app too.
         #[cfg(unix)]
         if system_quit::requested() {
-            self.solve.quit_requested = true;
+            self.solve.force_close();
             // Nor about the background programs still at work (update::at_quit).
             solidcraft_ui_egui::update::at_quit::system_quit(&mut self.solve);
         }
@@ -382,18 +382,12 @@ impl eframe::App for App {
         self.pointers.attach_x11(window, move || wake.request_repaint());
         self.solve.desktop_pen_reader = self.pointers.reads_pens();
         #[cfg(target_os = "macos")]
-        for f in if self.solve.file_picker_busy() { Vec::new() } else { open_documents::take() } {
-            self.solve.open_chosen_file(&f);
+        if !self.solve.file_picker_busy() {
+            self.solve.open_handed_files(open_documents::take().into_iter().map(|f| (f, false)));
         }
         // Files other launches handed over (single_instance.rs).
         if !self.solve.file_picker_busy() {
-            for (f, read_only) in single_instance::take() {
-                if read_only {
-                    self.solve.open_chosen_file_read_only(&f);
-                } else {
-                    self.solve.open_chosen_file(&f);
-                }
-            }
+            self.solve.open_handed_files(single_instance::take());
             // Workshop links: from this launch's command line, another launch or macOS.
             for link in single_instance::take_links() {
                 solidcraft_ui_egui::workshop::open_link(&mut self.solve, ctx, &link);
@@ -449,7 +443,7 @@ impl eframe::App for App {
         #[cfg(target_os = "windows")]
         {
             let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
-            if let Some(delay) = self.wheel_gestures.update(raw, now, solidcraft_ui_egui::prefs::BrowserScrollWheel::Automatic) {
+            if let Some(delay) = self.wheel_gestures.update(raw, now, self.solve.preferences.browser_scroll_wheel) {
                 ctx.request_repaint_after(delay);
             }
         }
@@ -897,7 +891,7 @@ impl App {
         solidcraft_engine::crash::phase(&format!("graphics device lost: {reason}"));
         gpu.lost_at = Some(device_lost::now_secs());
         gpu.reason = reason;
-        self.solve.quit_requested = true;
+        self.solve.force_close();
         // A full-graphics launch that lost its device to a driver reset failed, even after it
         // proved itself. An out-of-memory loss is not a driver failure: clear the trial flag
         // instead of forcing the next launch onto software rendering (#23651).
@@ -1183,6 +1177,21 @@ fn dialog_patterns(ext: &str) -> Vec<String> {
     if cfg!(target_os = "macos") { io::dialog_last_extensions(ext) } else { io::dialog_patterns(ext) }
 }
 
+/// The filters a file dialog is given. macOS's panel (`one_list`) allows the extensions of all of
+/// them together, and takes a folder ending in one (`spring_1.17x0.47`) for a file, which cannot
+/// be browsed. So where they hold a bare number, a Creo file's version, it is given none: every
+/// file can be picked, and opening one says what it is not.
+fn dialog_filters(filters: Vec<(String, Vec<String>)>, one_list: bool) -> Vec<(String, Vec<String>)> {
+    let version = |ext: &String| !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_digit());
+    if one_list && filters.iter().any(|(_, exts)| exts.iter().any(version)) { Vec::new() } else { filters }
+}
+
+/// The dialog with [`dialog_filters`] for this system.
+fn add_dialog_filters(dialog: rfd::AsyncFileDialog, filters: Vec<(String, Vec<String>)>) -> rfd::AsyncFileDialog {
+    let filters = dialog_filters(filters, cfg!(target_os = "macos"));
+    filters.into_iter().fold(dialog, |dialog, (label, exts)| dialog.add_filter(label, &exts))
+}
+
 /// Extensions as given and in lower and upper case, each once (Linux dialogs match case).
 fn any_case(exts: &[&str]) -> Vec<String> {
     let mut all: Vec<String> = Vec::new();
@@ -1215,7 +1224,8 @@ fn case_variants(exts: &[&str]) -> Vec<String> {
 }
 
 /// The open dialog's filters: the command's groups first, then everything the app opens.
-fn with_open_filters(mut dialog: rfd::AsyncFileDialog, filters: &[solidcraft_ui_egui::OpenFilter]) -> rfd::AsyncFileDialog {
+fn with_open_filters(dialog: rfd::AsyncFileDialog, filters: &[solidcraft_ui_egui::OpenFilter]) -> rfd::AsyncFileDialog {
+    let mut offered: Vec<(String, Vec<String>)> = Vec::new();
     for filter in filters {
         let extensions: Vec<&str> = filter.extensions.iter().map(String::as_str).collect();
         let label = if filter.label.is_empty() {
@@ -1223,7 +1233,7 @@ fn with_open_filters(mut dialog: rfd::AsyncFileDialog, filters: &[solidcraft_ui_
         } else {
             filter.label.clone()
         };
-        dialog = dialog.add_filter(label, &case_variants(&extensions));
+        offered.push((label, case_variants(&extensions)));
     }
     // The groups come from the format registry, so a new format joins this dialog by itself.
     // Installed importer plugins read more kinds of file: they join "everything" and add
@@ -1233,15 +1243,16 @@ fn with_open_filters(mut dialog: rfd::AsyncFileDialog, filters: &[solidcraft_ui_
     for (_, exts) in &plugins {
         everything.extend(exts.iter().map(String::as_str).filter(|e| !io::formats::open_extensions(true).contains(e)));
     }
-    dialog = dialog.add_filter(solidcraft_ui_egui::tr!("file.open.drawing_filter"), &case_variants(&everything));
+    offered.push((solidcraft_ui_egui::tr!("file.open.drawing_filter").to_string(), case_variants(&everything)));
     for (label, exts) in io::formats::import_filters(true) {
-        dialog = dialog.add_filter(label, &case_variants(&exts));
+        offered.push((label.to_string(), case_variants(&exts)));
     }
     for (label, exts) in &plugins {
         let exts: Vec<&str> = exts.iter().map(String::as_str).collect();
-        dialog = dialog.add_filter(label.as_str(), &case_variants(&exts));
+        offered.push((label.clone(), case_variants(&exts)));
     }
-    dialog.add_filter("All files", &["*"])
+    offered.push(("All files".to_string(), vec!["*".to_string()]));
+    add_dialog_filters(dialog, offered)
 }
 
 /// egui's root Ui spans the whole viewport, including native safe areas. Lay out the app
@@ -1340,12 +1351,12 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
             Box::pin(async move { folder.answer_all(future.await) })
         })),
         // One kind of file (the agent chat's attachments): only the types it names, as given and in
-        // lower and upper case (Linux dialogs match case; macOS allows just the listed types).
+        // lower and upper case (Linux dialogs match case; macOS allows just the listed types, unless
+        // they hold Creo versions: see `dialog_filters`).
         pick_file: Some(Box::new(move |label: &str, exts: &[&str]| {
-            let all = any_case(exts);
-            let all: Vec<&str> = all.iter().map(String::as_str).collect();
             // Any other file attaches by reference, so the list is not the only choice.
-            let future = file_folder.start(DialogKind::Open, file_parent.clone()).add_filter(label, &all).add_filter("All files", &["*"]).pick_file();
+            let filters = vec![(label.to_string(), any_case(exts)), ("All files".to_string(), vec!["*".to_string()])];
+            let future = add_dialog_filters(file_folder.start(DialogKind::Open, file_parent.clone()), filters).pick_file();
             let folder = file_folder.clone();
             Box::pin(async move { folder.answer(DialogKind::Open, future.await) })
         })),
@@ -1355,9 +1366,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
         pick_files: Some(Box::new(move |label: &str, exts: &[&str]| {
             let mut dialog = files_folder.start(DialogKind::Open, files_parent.clone());
             if !exts.is_empty() {
-                let all = any_case(exts);
-                let all: Vec<&str> = all.iter().map(String::as_str).collect();
-                dialog = dialog.add_filter(label, &all);
+                dialog = add_dialog_filters(dialog, vec![(label.to_string(), any_case(exts))]);
             }
             let future = dialog.pick_files();
             let folder = files_folder.clone();
@@ -1462,28 +1471,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
         #[cfg(feature = "usage-stats")]
         usage_http: Some(std::sync::Arc::new(usage_http)),
         ticket_secrets: Some(std::sync::Arc::new(Keychain("SolidCraft tickets"))),
-        show_in_folder: Some(Box::new(|path| {
-            let folder = std::path::Path::new(path).parent().unwrap_or_else(|| std::path::Path::new("."));
-            let mut command = std::process::Command::new(if cfg!(target_os = "windows") {
-                "explorer"
-            } else if cfg!(target_os = "macos") {
-                "open"
-            } else {
-                "xdg-open"
-            });
-            command.arg(folder);
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::process::CommandExt;
-                command.creation_flags(0x08000000);
-            }
-            if let Ok(mut child) = command.spawn() {
-                // The folder is open either way; a reaper thread the system refuses must not crash the app.
-                let _ = std::thread::Builder::new().name("show in folder reaper".into()).spawn(move || {
-                    let _ = child.wait();
-                });
-            }
-        })),
+        show_in_folder: Some(Box::new(open_with::show_in_folder)),
         open_path: Some(Box::new(open_with::open_with_default_app)),
         open_bytes: None,
         workshop_get: Some(std::sync::Arc::new(workshop_get)),
@@ -2759,14 +2747,8 @@ pub fn run() -> eframe::Result {
                 // Lock files next to open designs: a design open on another computer says so (#5467),
                 // the files given at launch included.
                 solidcraft_ui_egui::open_elsewhere::start(app);
-                for (i, f) in files.iter().enumerate() {
-                    // After a crash, the files the first start opened read-only open read-only again.
-                    if i < read_only_count || launch_read_only.contains(f) {
-                        app.open_chosen_file_read_only(f);
-                    } else {
-                        app.open_chosen_file(f);
-                    }
-                }
+                // After a crash, the files the first start opened read-only open read-only again.
+                app.open_handed_files(files.iter().enumerate().map(|(i, f)| (f.clone(), i < read_only_count || launch_read_only.contains(f))));
                 // No file and no sample: the empty design takes Units of new designs (#1205).
                 // An opened file and the sample part keep the units they were saved or built with.
                 if files.is_empty() && !sample {
@@ -3836,6 +3818,19 @@ mod dialog_folder_tests {
         assert_eq!(creo.first().map(String::as_str), Some("prt"), "the plain extension comes first");
         assert_eq!(super::case_variants(&["step"]), ["step", "STEP"]);
         assert!(super::any_case(&["prt"]).contains(&"prt.1*".to_string()), "the assistant's file picker too");
+    }
+
+    /// #37777: macOS's panel took a folder such as `spring_1.17x0.47` for a file, `47` being one
+    /// of Creo's version numbers among the allowed extensions. It is given no list then.
+    #[test]
+    fn the_macos_dialog_gets_no_list_that_would_close_numbered_folders() {
+        let filters = |ext: &str| vec![("Parts".to_string(), vec!["step".to_string()]), ("Creo".to_string(), vec![ext.to_string()])];
+        assert!(super::dialog_filters(filters("47"), true).is_empty(), "one number anywhere closes folders");
+        assert_eq!(super::dialog_filters(filters("47"), false), filters("47"), "other systems keep their list");
+        // A digit among letters is no version number.
+        for ext in ["3mf", "*", "prt.1*", ""] {
+            assert_eq!(super::dialog_filters(filters(ext), true), filters(ext), "{ext:?}");
+        }
     }
 
     /// #7756: a file dialog opens where the last one left off, not in the home folder.
