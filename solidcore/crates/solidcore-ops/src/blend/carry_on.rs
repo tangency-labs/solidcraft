@@ -427,6 +427,9 @@ pub fn blend_over_holes<O: CarryOnOps>(
         .collect();
     match over_holes(ops, body, &faces, size, &blend) {
         out @ Ok(OverHoles::No | OverHoles::Built(_)) => out,
+        // over a hole that leans, past what covers it in part: made with the hole open, the blend is
+        // open over all of the hole
+        Err(e) if faces.iter().any(|(_, r)| !r.aside_feet.is_empty()) => Err(e),
         _ if whole.len() == faces.len() => Ok(OverHoles::No),
         out => match carry_on(ops, body, &whole, size, &blend) {
             Ok(Some(built)) => Ok(OverHoles::Built(built)),
@@ -474,8 +477,7 @@ fn over_holes<O: CarryOnOps>(
     let closed = closed.map_err(failed(what))?.ok_or_else(nothing(what))?;
     let rounded = match blend(&closed) {
         Ok(rounded) => rounded,
-        // over a hole that leans, past what covers it in part, the blend made with the hole open is
-        // open over all of the hole
+        // final in `blend_over_holes`
         Err(e) if faces.iter().any(|(_, r)| !r.aside_feet.is_empty()) => {
             return Err(failed("blending the body with its holes closed")(e));
         }

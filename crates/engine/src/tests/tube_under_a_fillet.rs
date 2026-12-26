@@ -1025,7 +1025,7 @@ fn a_round_over_a_leaning_hole_that_a_boss_covers_in_part_is_open_along_its_axis
         };
         let mut stands = vec![upright([31.2, -3.4, -1.0], 0.9, 1.5, "join")];
         stands.extend(bore.map(|r| upright([31.3, -3.4, -9.0], r, 80.0, "cut")));
-        let made = [&bare[..], &[hole("cut")], &stands, &[round.clone()]].concat();
+        let made = [&bare[..], &[hole("cut")], &stands, std::slice::from_ref(&round)].concat();
         let covered = json!({"base": [31.2, -3.4, -1], "axis": [0, 0, 1], "radius": 0.9, "height": 80, "operation": "cut", "targets": ["T"]});
         let less =
             [round.clone(), hole("new"), ("solid.cylinder", covered), ("solid.combine", json!({"target": "B", "tools": ["T"], "operation": "cut"}))];
