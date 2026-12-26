@@ -24,6 +24,7 @@ pub mod crash;
 pub mod crash_share;
 #[cfg(not(target_arch = "wasm32"))]
 mod crash_symbols;
+pub mod cut_face;
 pub mod drawing_balloon_paper;
 pub mod drawing_dimension_paper;
 pub mod drawing_hardware_callout;
@@ -495,6 +496,13 @@ pub enum Sel {
         index: usize,
         point: Vec3,
     },
+    /// The cut face of a body that a Section Analysis shows at `point`, in the section's plane of
+    /// that id (#6620): no face of the body, and gone with its cut ([`cut_face`]).
+    CutFace {
+        body: String,
+        plane: u64,
+        point: Vec3,
+    },
 }
 
 impl Sel {
@@ -522,6 +530,7 @@ impl Sel {
         match self {
             Sel::Body { name } => Some(name),
             Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } if !body.is_empty() => Some(body),
+            Sel::CutFace { body, .. } => Some(body),
             _ => None,
         }
     }
@@ -2118,6 +2127,8 @@ pub struct Session {
     /// Pairs `inspect.clearance` measured, by the bodies' geometry where they stood (shared with
     /// scratch copies): a body that did not change or move is not measured again.
     clearance_cache: std::sync::Arc<std::sync::Mutex<cmd::clearance::PairCache>>,
+    /// The section's exact cut faces found last (shared with scratch copies): [`cut_face`].
+    cut_faces: cut_face::Cache,
     /// Pairs `inspect.interference` answered, by the bodies' geometry where they stood (shared
     /// with scratch copies): a pair whose bodies did not change or move is not checked again.
     interference_cache: std::sync::Arc<std::sync::Mutex<cmd::interference::PairCache>>,
@@ -3010,9 +3021,18 @@ impl Session {
     /// when the model cannot be taken (other features, another check mode or heal preference,
     /// faces it has by other numbers, or `SOLIDCRAFT_NO_MODEL_CACHE`).
     pub(crate) fn opened_from_another_build(
+        doc: Document,
+        saved: &solidcraft_doc::SavedModel,
+        validation: solidcraft_kernel::Validation,
+    ) -> std::result::Result<Self, Box<Document>> {
+        Self::from_other_build_cache(doc, saved, validation, solidcraft_doc::Model::adopt_from_another_build)
+    }
+
+    fn from_other_build_cache(
         mut doc: Document,
         saved: &solidcraft_doc::SavedModel,
         validation: solidcraft_kernel::Validation,
+        adopt: fn(&Document, &solidcraft_doc::SavedModel) -> solidcraft_doc::Result<solidcraft_doc::Model>,
     ) -> std::result::Result<Self, Box<Document>> {
         if solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_some() || doc.faces_renumbered {
             return Err(Box::new(doc));
@@ -3021,7 +3041,7 @@ impl Session {
         let visibility = doc.take_visibility();
         let linked_bodies = !std::mem::take(&mut doc.linked_bodies_left_out);
         let doc = Arc::new(doc);
-        let model = solidcraft_doc::Model::adopt_from_another_build(&doc, saved)
+        let model = adopt(&doc, saved)
             .map_err(|e| log::info!("another build's model is not taken: {e}"))
             .ok()
             .filter(|model| model.validation() == validation && model.heals() == solidcraft_kernel::heals_tolerance_defects());
@@ -3262,6 +3282,7 @@ impl Session {
             placement_index_cache: Default::default(),
             dirty_cache: Default::default(),
             clearance_cache: Default::default(),
+            cut_faces: Default::default(),
             interference_cache: Default::default(),
             body_renames: Vec::new(),
             body_name_change: None,
@@ -6831,6 +6852,10 @@ impl Session {
         // A command that closed the drawing, or opened another, ends its sheet scenes.
         drawing_scene::forget_closed(self);
         self.prune_drawing_selection();
+        // A refused command puts the section back, and leaves what is picked of it.
+        if r.is_ok() {
+            self.drop_moved_cut_faces(&section_before);
+        }
         let crash_outcome = if outermost && crash::enabled() {
             let failed = r.as_ref().err().map(ToString::to_string);
             // Commands that only read leave no trace (the journal keeps what a replay needs).
@@ -7574,6 +7599,7 @@ impl Session {
             placement_index_cache: Default::default(),
             dirty_cache: Default::default(),
             clearance_cache: self.clearance_cache.clone(),
+            cut_faces: self.cut_faces.clone(),
             interference_cache: self.interference_cache.clone(),
             body_renames: self.body_renames.clone(),
             body_name_change: self.body_name_change.clone(),
@@ -7870,6 +7896,7 @@ impl Session {
             placement_index_cache: Default::default(),
             dirty_cache: Default::default(),
             clearance_cache: Default::default(),
+            cut_faces: Default::default(),
             interference_cache: Default::default(),
             body_renames: Vec::new(),
             body_name_change: None,
