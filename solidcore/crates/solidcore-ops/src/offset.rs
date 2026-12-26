@@ -53,6 +53,7 @@ use solidcore::offset::offset_executive::tube_pinch::offset_with_pinched_rims;
 use solidcore::offset::offset_faces::{
     outward_move, FollowedBlendMark, OffsetFacesExecutive, OffsetFacesRefusal, MARK_KEEP_EDGES,
 };
+use solidcore::offset::offset_geometry_creation::faces_touch_at_edge_end;
 use solidcore::offset::thin_features::shell_brep_with_walls;
 use solidcore::offset::wall_room::{
     face_offset_room_of_proved, shell_wall_room, shell_wall_room_of_proved, WallRoom,
@@ -148,6 +149,18 @@ impl Body {
     pub fn curved_wall_at_four_face_corner(&self) -> Result<bool> {
         read_body("curved_wall_at_four_face_corner", self, |_, b| {
             curved_wall_at_four_face_corner(b)
+        })
+    }
+
+    /// Whether two faces of this body touch at an end of an edge they meet sharply along, as two
+    /// walls of a loft from corners to a round rim do at the rim: where they do,
+    /// [`ShellRules::TouchingWalls`] can thicken a sheet otherwise than [`ShellRules::Usual`].
+    ///
+    /// # Errors
+    /// The kernel's error; [`Error::Internal`] for a body a panic left unfinished.
+    pub fn faces_touch_at_edge_end(&self) -> Result<bool> {
+        read_body("faces_touch_at_edge_end", self, |k, b| {
+            faces_touch_at_edge_end(k, b)
         })
     }
 }
@@ -1744,7 +1757,7 @@ fn faces_move_refused(exec: &OffsetFacesExecutive) -> Option<Error> {
 /// manifold solid; [`Error::NotSolid`] for a symmetric wall on a sheet with a cone's tip on its
 /// rim, or that half the thickness back folds onto one; the kernel's refusals; those of [`finish_closed`].
 pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<()> {
-    thicken_sheet(body, thickness, symmetric, false)
+    thicken_with(body, thickness, symmetric, false, ShellRules::Usual)
 }
 
 /// [`thicken`] with the sheet's rim edges first cut at their joints ([`has_rim_joints`]), so each
@@ -1756,7 +1769,7 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<()> {
 /// # Errors
 /// Those of [`thicken`]; [`Error::NoEffect`] where no rim edge has a joint to cut at.
 pub fn thicken_by_joints(body: &Body, thickness: f64, symmetric: bool) -> Result<()> {
-    thicken_sheet(body, thickness, symmetric, true)
+    thicken_with(body, thickness, symmetric, true, ShellRules::Usual)
 }
 
 /// Whether a rim edge (one face only) of `body` is a B-spline of degree two or more with a
@@ -1799,84 +1812,116 @@ fn rim_joints(k: &Kernel, b: &Brep) -> solidcore::Result<Vec<(EdgeId, solidcore:
     Ok(joints)
 }
 
-/// [`thicken`], or (`by_joints`) [`thicken_by_joints`].
-fn thicken_sheet(body: &Body, thickness: f64, symmetric: bool, by_joints: bool) -> Result<()> {
+/// [`thicken`], or (`by_joints`) [`thicken_by_joints`], its offsets made by `rules`.
+/// [`ShellRules::TouchingWalls`] is for a sheet the usual rules gave no wall that stands: where
+/// two faces touch at an end of the edge between them, their offsets' crossing runs straight
+/// through that point instead of turning there onto another branch
+/// (tangency-labs/solidcraft#41241).
+///
+/// # Errors
+/// Those of [`thicken`] and [`thicken_by_joints`]; [`Error::Unsupported`] by
+/// [`ShellRules::TouchingWalls`] for a sheet they thicken as the usual rules do
+/// ([`Body::faces_touch_at_edge_end`]).
+pub fn thicken_with(
+    body: &Body,
+    thickness: f64,
+    symmetric: bool,
+    by_joints: bool,
+    rules: ShellRules,
+) -> Result<()> {
     if !distance_ok(thickness) {
         return Err(Error::Argument);
     }
-    with_body("SmApiShellBrepFull", body, |k, b| {
-        if is_manifold_solid(b)? {
-            return Ok(Err(Error::Argument));
+    with_body("SmApiShellBrepFull", body, |k, b| match rules {
+        ShellRules::Usual => thicken_brep(k, b, thickness, symmetric, by_joints),
+        ShellRules::TouchingWalls if faces_touch_at_edge_end(k, b)? => {
+            k.with_touching_wall_rules(|k| thicken_brep(k, b, thickness, symmetric, by_joints))
         }
-        if by_joints {
-            let joints: Vec<_> = rim_joints(k, b)?
-                .into_iter()
-                .map(|(e, p)| (e, KernelCutAt::Point(p)))
-                .collect();
-            if !cut_edges(k, b, &joints)?.made {
-                return Ok(Err(Error::NoEffect));
-            }
-        }
-        // a thickened sheet must be a closed solid, whatever the sheet
-        let expect = Expect::SOLID;
-        #[allow(
-            clippy::float_arithmetic,
-            reason = "half the asked thickness back for a symmetric thicken: a choice of parameter"
-        )]
-        let back = -0.5 * thickness;
-        if symmetric {
-            // (solidcraft#36969) half of the wall lies on the side where the offset folds at a
-            // cone's tip, so a sheet with such a tip on its rim is refused before it is moved
-            for f in b.face_list().to_vec() {
-                if cone_tip_on_rim(k, b, f)?.is_some() {
-                    return Ok(Err(Error::NotSolid));
-                }
-            }
-            match offset_brep_simple(k, b, offset_options(back)) {
-                Ok(moved) => *b = moved,
-                Err(e) => return Ok(Err(status(e, &in_list(b)))),
-            }
-            // the move can also fold a sheet cut short of a tip onto one
-            for f in b.face_list().to_vec() {
-                if cone_tip_on_rim(k, b, f)?.is_some() {
-                    return Ok(Err(Error::NotSolid));
-                }
-            }
-        }
-        match shell_brep_full(k, b, thickness, &[]) {
-            Ok(made) => match replace_wall(k, b, made, expect)? {
-                Err(refused) if !symmetric => {
-                    if thicken_back_from_moved(k, b, thickness, expect)? {
-                        Ok(Ok(()))
-                    } else {
-                        Ok(Err(refused))
-                    }
-                }
-                other => Ok(other),
-            },
-            Err(e) if !symmetric && thickness > 0.0 && extended_face_collapses(&e) => {
-                // (solidcraft#13704) a face whose offset collapses (a bend thickened to its axis
-                // or past it, a half sphere to its centre) is mated across only by an inward
-                // move: the same solid is the sheet turned over and thickened against its new
-                // normals, which is tried once; the sheet is turned back when that fails too
-                turn_over_sheet(k, b)?;
-                #[allow(
-                    clippy::float_arithmetic,
-                    reason = "the same thickness against the turned sheet's normals: a sign"
-                )]
-                let against = -thickness;
-                match shell_brep_full(k, b, against, &[]) {
-                    Ok(made) => replace_wall(k, b, made, expect),
-                    Err(again) if again.is_cancelled() => Err(again),
-                    Err(_) => {
-                        turn_over_sheet(k, b)?;
-                        Ok(Err(status(e, &in_list(b))))
-                    }
-                }
-            }
-            Err(e) => Ok(Err(status(e, &in_list(b)))),
-        }
+        ShellRules::TouchingWalls => Ok(Err(Error::Unsupported(
+            "the rules for touching walls, on a sheet with no faces that touch at an edge's end",
+        ))),
     })?
+}
+
+/// [`thicken_with`] on the kernel, by the rules it has.
+fn thicken_brep(
+    k: &mut Kernel,
+    b: &mut Brep,
+    thickness: f64,
+    symmetric: bool,
+    by_joints: bool,
+) -> solidcore::Result<Result<()>> {
+    if is_manifold_solid(b)? {
+        return Ok(Err(Error::Argument));
+    }
+    if by_joints {
+        let joints: Vec<_> = rim_joints(k, b)?
+            .into_iter()
+            .map(|(e, p)| (e, KernelCutAt::Point(p)))
+            .collect();
+        if !cut_edges(k, b, &joints)?.made {
+            return Ok(Err(Error::NoEffect));
+        }
+    }
+    // a thickened sheet must be a closed solid, whatever the sheet
+    let expect = Expect::SOLID;
+    #[allow(
+        clippy::float_arithmetic,
+        reason = "half the asked thickness back for a symmetric thicken: a choice of parameter"
+    )]
+    let back = -0.5 * thickness;
+    if symmetric {
+        // (solidcraft#36969) half of the wall lies on the side where the offset folds at a
+        // cone's tip, so a sheet with such a tip on its rim is refused before it is moved
+        for f in b.face_list().to_vec() {
+            if cone_tip_on_rim(k, b, f)?.is_some() {
+                return Ok(Err(Error::NotSolid));
+            }
+        }
+        match offset_brep_simple(k, b, offset_options(back)) {
+            Ok(moved) => *b = moved,
+            Err(e) => return Ok(Err(status(e, &in_list(b)))),
+        }
+        // the move can also fold a sheet cut short of a tip onto one
+        for f in b.face_list().to_vec() {
+            if cone_tip_on_rim(k, b, f)?.is_some() {
+                return Ok(Err(Error::NotSolid));
+            }
+        }
+    }
+    match shell_brep_full(k, b, thickness, &[]) {
+        Ok(made) => match replace_wall(k, b, made, expect)? {
+            Err(refused) if !symmetric => {
+                if thicken_back_from_moved(k, b, thickness, expect)? {
+                    Ok(Ok(()))
+                } else {
+                    Ok(Err(refused))
+                }
+            }
+            other => Ok(other),
+        },
+        Err(e) if !symmetric && thickness > 0.0 && extended_face_collapses(&e) => {
+            // (solidcraft#13704) a face whose offset collapses (a bend thickened to its axis
+            // or past it, a half sphere to its centre) is mated across only by an inward
+            // move: the same solid is the sheet turned over and thickened against its new
+            // normals, which is tried once; the sheet is turned back when that fails too
+            turn_over_sheet(k, b)?;
+            #[allow(
+                clippy::float_arithmetic,
+                reason = "the same thickness against the turned sheet's normals: a sign"
+            )]
+            let against = -thickness;
+            match shell_brep_full(k, b, against, &[]) {
+                Ok(made) => replace_wall(k, b, made, expect),
+                Err(again) if again.is_cancelled() => Err(again),
+                Err(_) => {
+                    turn_over_sheet(k, b)?;
+                    Ok(Err(status(e, &in_list(b))))
+                }
+            }
+        }
+        Err(e) => Ok(Err(status(e, &in_list(b)))),
+    }
 }
 
 /// A sheet whose one-sided thicken leaves no closed solid, built from the other side: its faces

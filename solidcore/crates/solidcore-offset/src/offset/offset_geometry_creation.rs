@@ -267,6 +267,7 @@ mod contact_branches;
 mod net_cells;
 mod thread_cap_rail;
 mod thread_corner;
+pub use contact_branches::faces_touch_at_edge_end;
 use thread_corner::ThreadCornerEnd;
 mod thread_separator;
 

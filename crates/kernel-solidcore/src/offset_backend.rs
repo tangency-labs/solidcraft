@@ -281,45 +281,78 @@ fn check_result(name: &str, b: &Body, sb: &Brep, body: &Body, history: &Option<H
     Err(failed(name, what, detail))
 }
 
-/// `first`, the one-sided or symmetric thicken of the open sheet `b`, or where the check refuses
+/// The one-sided or symmetric thicken of the open sheet `b` by `rules`, or where the check refuses
 /// it and a rim edge of the sheet runs over several spans, the thicken with those edges cut at
-/// their joints (a side wall per span), if that one passes; else `first` as it was. Tried once.
-fn wall_per_span(b: &Body, thickness: f64, symmetric: bool, first: Result<(Body, Option<History>)>) -> Result<(Body, Option<History>)> {
-    use crate::validation::Step;
-    // A check left to the end of the feature is run here for a sheet that has the other way
-    // to be built.
-    let deferred = crate::validation::step() == Step::Defer;
+/// their joints (a side wall per span), if that one passes; else the first as it was. Tried once.
+fn wall_per_span(b: &Body, thickness: f64, symmetric: bool, rules: ShellRules) -> Result<(Body, Option<History>)> {
+    let made = |by_joints: bool| run("thicken", b, Some(thickness.abs()), |s| s.thicken_with(thickness, symmetric, by_joints, rules));
+    let first = made(false);
     let refused = match &first {
         Err(e) => crate::validation::is_result_only_check_refusal(e),
-        Ok((body, history)) if deferred => {
-            let (sb, _) = smlib_operand_ordered(b)?;
-            let jointed = sb.try_clone().and_then(|c| c.has_rim_joints()).map_err(|e| failed("thicken", "rim joints", e))?;
-            jointed
-                && match check_result("thicken", b, &sb, body, history) {
-                    Ok(()) => false,
-                    Err(e) if crate::validation::is_result_only_check_refusal(&e) => true,
-                    Err(e) => return Err(e),
-                }
-        }
-        Ok(_) => false,
+        Ok(done) => deferred_check_refuses(b, done, "rim joints", |s| s.has_rim_joints())?,
     };
     if !refused {
         return first;
     }
-    match run("thicken", b, Some(thickness.abs()), |s| s.thicken_by_joints(thickness, symmetric)) {
-        Ok((body, history)) => {
-            if deferred {
-                let (sb, _) = smlib_operand_ordered(b)?;
-                match check_result("thicken", b, &sb, &body, &history) {
-                    Ok(()) => {}
-                    Err(e) if crate::validation::is_result_only_check_refusal(&e) => return first,
-                    Err(e) => return Err(e),
-                }
-            }
-            Ok((body, history))
-        }
+    match made(true) {
+        Ok(done) if !deferred_check_refuses(b, &done, "rim joints", |_| Ok(true))? => Ok(done),
         Err(stopped @ KernelError::Stopped(_)) => Err(stopped),
-        Err(_) => first,
+        _ => first,
+    }
+}
+
+/// Whether a check left to the end of the feature, run here, refuses `done`, the thicken of the
+/// sheet `b`: only asked for a sheet that has another way to be built (`other_way`, named by
+/// `asking` where it fails), and `false` where the check is not left to the end.
+fn deferred_check_refuses(
+    b: &Body,
+    (body, history): &(Body, Option<History>),
+    asking: &str,
+    other_way: impl FnOnce(&Brep) -> std::result::Result<bool, SmError>,
+) -> Result<bool> {
+    if crate::validation::step() != crate::validation::Step::Defer {
+        return Ok(false);
+    }
+    let (sb, _) = smlib_operand_ordered(b)?;
+    if !sb.try_clone().and_then(|c| other_way(&c)).map_err(|e| failed("thicken", asking, e))? {
+        return Ok(false);
+    }
+    match check_result("thicken", b, &sb, body, history) {
+        Ok(()) => Ok(false),
+        Err(e) if crate::validation::is_result_only_check_refusal(&e) => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
+/// `first`, the thicken of the open sheet `b` by the usual rules, or where it is refused and two
+/// faces of the sheet touch at an end of a sharp edge (a loft's walls at its round rim), `again`,
+/// the same by the rules for such faces ([`ShellRules::TouchingWalls`], #41241), if that one
+/// stands; else `first` as it was, with its own failure code.
+///
+/// As a shell does, a fast run leaves this to the certified run, which may build the wall without
+/// those rules, and says so: what builds without them keeps its body.
+fn touching_walls(
+    b: &Body,
+    first: Result<(Body, Option<History>)>,
+    again: impl FnOnce() -> Result<(Body, Option<History>)>,
+) -> Result<(Body, Option<History>)> {
+    let refused = match &first {
+        Err(e) if crate::smlib_boolean::stopped(e) => false,
+        Err(_) => smlib_operand_ordered(b)?.0.faces_touch_at_edge_end().unwrap_or(false),
+        Ok(done) => deferred_check_refuses(b, done, "touching faces", |s| Ok(s.faces_touch_at_edge_end().unwrap_or(false)))?,
+    };
+    if !refused {
+        return first;
+    }
+    if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
+        crate::rigor::worded_by_rigor();
+        return first;
+    }
+    let code = first.as_ref().err().and_then(crate::failure::code_for);
+    match again() {
+        Ok(done) if !deferred_check_refuses(b, &done, "touching faces", |_| Ok(true))? => Ok(done),
+        Err(e) if crate::smlib_boolean::stopped(&e) => Err(e),
+        _ => first.map_err(|e| crate::failure::remember(e, code)),
     }
 }
 
@@ -817,9 +850,12 @@ pub(crate) fn thicken(b: &Body, thickness: f64, symmetric: bool) -> Result<Body>
         return Err(KernelError::Invalid("thickness must be non-zero".into()));
     }
     let closed = !b.is_surface();
-    let first =
-        run("thicken", b, Some(thickness.abs()), |s| if closed { s.thicken_closed(thickness, symmetric) } else { s.thicken(thickness, symmetric) });
-    let (r, h) = if closed { first } else { wall_per_span(b, thickness, symmetric, first) }?;
+    let (r, h) = if closed {
+        run("thicken", b, Some(thickness.abs()), |s| s.thicken_closed(thickness, symmetric))
+    } else {
+        let first = wall_per_span(b, thickness, symmetric, ShellRules::Usual);
+        touching_walls(b, first, || wall_per_span(b, thickness, symmetric, ShellRules::TouchingWalls))
+    }?;
     let step = if symmetric { thickness.abs() / 2.0 } else { thickness.abs() };
     // The walls first, while the sheet's edges still carry their tags on both copies.
     let h = h.map(with_edge_walls).and_then(|h| with_offsets(&r, b, h, step));
