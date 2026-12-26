@@ -2859,6 +2859,7 @@ mod patterned_cut_saved;
 mod pin_tilted_past_side_join_refused_saved;
 mod pleat_join;
 mod pocket_corners_saved;
+mod pocket_mitre_seam_copy_saved;
 mod pointed_pin_saved;
 mod primitive_points;
 mod reduced_rim_round_saved;

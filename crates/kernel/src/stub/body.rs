@@ -2616,6 +2616,20 @@ impl Body {
         Ok(self)
     }
 
+    /// The body a move carried this one's rounds from: none known, in the stub build.
+    #[must_use]
+    pub fn rounds_moved_from(&self) -> Option<(&Body, [[f64; 4]; 4])> {
+        None
+    }
+
+    /// The same body: the stub knows no rounds to carry with a move.
+    ///
+    /// # Errors
+    /// None in the stub build.
+    pub fn with_rounds_moved_from(self, _from: &Body, _matrix: [[f64; 4]; 4]) -> Result<Body> {
+        Ok(self)
+    }
+
     /// The same body: the stub keeps no import certificate.
     ///
     /// # Errors
