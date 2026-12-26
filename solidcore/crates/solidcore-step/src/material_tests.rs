@@ -2,7 +2,7 @@
 //! from small files written here, in the form of the CAx-IF recommended practices for material
 //! identification and density. Expected values follow from the numbers in the files.
 
-use super::{Stated, Target, read};
+use super::{Stated, Target, density_of, material_name, read};
 use crate::p21::{self, Exchange};
 
 /// A file of one part (`PRODUCT_DEFINITION` #12, its shape #13) with two solids (#20 and #22),
@@ -188,4 +188,26 @@ fn a_density_per_a_length_of_unknown_size_is_not_read() {
         let ex = part(&(material(100, "#12", "Steel", "Steel", "1.", "#60") + &units));
         assert_eq!(read(&ex), vec![Stated { target: Target::Definition(12), name: Some("Steel".into()), density: None }], "{units}");
     }
+}
+
+/// Thousands of values can share one long name, or one unit of 100,000 elements (#36637 review): a
+/// name is not copied for each, and a unit with more elements than a density needs is not gone
+/// through, and gives none.
+#[test]
+fn a_long_name_or_unit_is_not_gone_through_for_each_value_that_has_it() {
+    let unit = |pairs: usize| {
+        format!(
+            "#60=DERIVED_UNIT((#61,#62{}));\n#61=DERIVED_UNIT_ELEMENT(#2,1.);\n#62=DERIVED_UNIT_ELEMENT(#65,-3.);\n\
+             #63=DERIVED_UNIT_ELEMENT(#65,1.);\n#64=DERIVED_UNIT_ELEMENT(#65,-1.);\n#65=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.CENTI.,.METRE.) );\n",
+            ",#63,#64".repeat(pairs)
+        )
+    };
+    let name = "x".repeat(4 << 20);
+    let few = part(&(material(100, "#12", "", "Steel", "2.", "#60") + &unit(2)));
+    let many = part(&(material(100, "#12", "", &name, "2.", "#60") + &unit(50_000)));
+    assert_eq!(density_of(&few, 105), Some(2000.0));
+    let started = std::time::Instant::now();
+    assert!((0..20_000).all(|_| material_name(&many, 101).is_some_and(|n| n.len() == name.len())));
+    assert!((0..20_000).all(|_| density_of(&many, 105).is_none()));
+    assert!(started.elapsed().as_secs_f64() < 3.0, "{:?}", started.elapsed());
 }
