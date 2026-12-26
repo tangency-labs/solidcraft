@@ -242,6 +242,45 @@ fn a_hidden_body_its_component_shows_mirrored_is_exported_hidden() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #40822 review: two parts of one name share a body without a colour of its own, the first part red
+/// and the second blue. Each is a component of its own, in its colour, not two places of the first.
+#[test]
+fn parts_of_one_name_that_share_a_body_keep_their_own_colours() {
+    let body = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+    let text = solidcraft_kernel::step_export(&[&body], "Part").unwrap();
+    let id = |record: &str| text.lines().find_map(|l| l.split_once(record).map(|(id, _)| id.to_string())).unwrap();
+    let (first, solid) = (id("=SHAPE_REPRESENTATION("), id("=ADVANCED_BREP_SHAPE_REPRESENTATION("));
+    let shape = text.lines().find(|l| l.starts_with(&format!("{first}="))).unwrap();
+    let product = text.lines().find_map(|l| l.split_once("=PRODUCT(")).map(|(_, name)| name).unwrap();
+    let context = id("=PRODUCT_DEFINITION_CONTEXT(");
+    let style = |id: u64, item: &str, rgb: &str| {
+        let [a, b, c, d, e, f, g] = [1, 2, 3, 4, 5, 6, 7].map(|i| id + i);
+        format!(
+            "#{id}=STYLED_ITEM('',(#{a}),{item});\n#{a}=PRESENTATION_STYLE_ASSIGNMENT((#{b}));\n#{b}=SURFACE_STYLE_USAGE(.BOTH.,#{c});\n\
+             #{c}=SURFACE_SIDE_STYLE('',(#{d}));\n#{d}=SURFACE_STYLE_FILL_AREA(#{e});\n#{e}=FILL_AREA_STYLE('',(#{f}));\n\
+             #{f}=FILL_AREA_STYLE_COLOUR('',#{g});\n#{g}=COLOUR_RGB('',{rgb});\n"
+        )
+    };
+    let second = format!(
+        "#9000=PRODUCT({product}\n#9001=PRODUCT_DEFINITION_FORMATION('','',#9000);\n#9002=PRODUCT_DEFINITION('design','',#9001,{context});\n\
+         #9003=PRODUCT_DEFINITION_SHAPE('','',#9002);\n{}\n#9005=SHAPE_DEFINITION_REPRESENTATION(#9003,#9004);\n\
+         #9006=SHAPE_REPRESENTATION_RELATIONSHIP('','',#9004,{solid});\n",
+        shape.replacen(&first, "#9004", 1)
+    );
+    let end = text.rfind("ENDSEC;").unwrap();
+    let file = format!("{}{second}{}{}{}", &text[..end], style(9100, &first, "1.,0.,0."), style(9200, "#9004", "0.,0.,1."), &text[end..]);
+    let path = std::env::temp_dir().join(format!("solidcraft-step-shared-body-{}.step", std::process::id()));
+    std::fs::write(&path, file).unwrap();
+    for command in ["file.insert_step", "doc.open"] {
+        let mut s = Session::default();
+        run(&mut s, command, json!({"path": path.to_string_lossy()}));
+        let world = s.world_state().unwrap();
+        let colours: Vec<_> = world.bodies.iter().map(|b| b.body.color()).collect();
+        assert_eq!(colours, [Some([1.0, 0.0, 0.0]), Some([0.0, 0.0, 1.0])], "{command}");
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
 #[test]
 fn imported_rigid_groups_do_not_reuse_released_ids() {
     let path = frame_file("joint-ids");

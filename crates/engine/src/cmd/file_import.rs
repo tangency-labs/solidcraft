@@ -265,14 +265,17 @@ fn collect_bodies(node: &StepNode, out: &mut Vec<u64>, depth: usize) {
 }
 
 /// What makes two placements the same part: the product's name, the file items its bodies come
-/// from and, below it, the same parts placed the same way under the same names (the component's
-/// occurrences carry those names). A placement's own name is not part of it: the same part placed
-/// as `R1` and `R2` is one component.
+/// from, their colours (parts that share a body can each have it in a colour of their own) and,
+/// below it, the same parts placed the same way under the same names (the component's occurrences
+/// carry those names). A placement's own name is not part of it: the same part placed as `R1` and
+/// `R2` is one component.
 fn node_key(imp: &StepImport, node: &StepNode, depth: usize) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     node.name.hash(&mut h);
     for b in &node.bodies {
-        imp.bodies.get(*b).map(|b| b.source_item).hash(&mut h);
+        let part =
+            |b: &solidcraft_kernel::ImportedBody| (b.source_item, b.color.map(|c| c.map(f32::to_bits)), b.body.paint().map(|p| p.opacity.to_bits()));
+        imp.bodies.get(*b).map(part).hash(&mut h);
     }
     if depth < 64 {
         for c in &node.children {
