@@ -109,7 +109,7 @@ fn a_prism_with_large_rounds_offset_by_0_69_0_takes_another_height() {
 /// #37821: `shell-beside-opening-0.70.0.sc`, saved by SolidCraft 0.70.0, holds a plate 21.3253
 /// high and 2 x 10.1466 wide that narrows from x = 60 to 2 x 6.0341 wide at x = 63.5278 and runs
 /// on to x = 65.317, shelled 3.7484 with one slanted side open. The flat past the opening can
-/// be built past only at walls under 0.964 or from 1.789 to 2.862; 0.70.0 cut the cavity into the end
+/// be built past only at walls under 2.862; 0.70.0 cut the cavity into the end
 /// wall past it (19 faces).
 ///
 /// The plate's section is `120 x 10.1466 + (10.1466 + 6.0341) 3.5278 + 2 x 6.0341 x 1.7892`,

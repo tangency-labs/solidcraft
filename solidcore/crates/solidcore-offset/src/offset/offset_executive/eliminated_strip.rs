@@ -896,7 +896,7 @@ fn across(b: &Brep, f: FaceId, from: FaceId) -> Result<Option<(EdgeuseId, Edgeus
 /// `n2` the planes of `f1` and `f2`, and `rail` a point of the edge between `p` and `f2`.
 ///
 /// The inset of `f1` starts at `z`, where it meets the open plane, and runs towards `q`. None
-/// of it is left where `z` is within the wall of `q` and, where `q` turns a reflex corner into
+/// of it is left where `q` turns a convex corner, `z` is within the wall of `q` and, where `q` turns a reflex corner into
 /// the face `r` beyond it, within the wall of `r` too: past such a corner the cavity is what is
 /// deep enough for either. A round between `f1` and a flat `q`, out of the material, only takes
 /// from the cavity, so the flat speaks for it. The opening must remain: the inset of `q` or of
@@ -914,7 +914,7 @@ fn stops_before(
     let Some(z) = meet_on_open(rail, n1, n2, d) else {
         return Ok(false);
     };
-    let Some((_, _, mut q)) = across(b, f1, p)? else {
+    let Some((start, _, mut q)) = across(b, f1, p)? else {
         return Ok(false);
     };
     let mut from = f1;
@@ -934,6 +934,13 @@ fn stops_before(
     let Some(side) = plane(b, q)? else {
         return Ok(false);
     };
+    // at a reflex corner the wall of `q` takes nothing from the inset of `f1`
+    let Some(start) = end_point(b, start)? else {
+        return Ok(false);
+    };
+    if side.normal.dot(start - side.origin) > tolerance {
+        return Ok(false);
+    }
     let inset = |g| if unmoved.contains(&g) { 0.0 } else { d };
     let within = |s: Plane, g, x: Point3| s.normal.dot(x - s.origin) >= -inset(g) - tolerance;
     if !within(side, q, z) {
@@ -967,10 +974,12 @@ fn stops_before(
 }
 
 /// Whether the line where the inset of `n1` by `d` meets the plane `n2` of the open face `open`
-/// is on that face. `rail` is a point of the edge between `open` and the strip `p`. The line
-/// is on the face's side of that edge where `d` reaches the edge's distance from `n1`, and
-/// short of the face's other side where [`inside_sides`] says so. `false` where that cannot be
-/// told.
+/// is on that face, or on it carried on behind the strip `p`: `rail` is a point of the edge
+/// between the two, a reflex one, and where `d` is less than its distance from `n1` the line
+/// lies past it, inside the material, short of where the inset of `p` meets the plane. The
+/// opening then reaches in under the strip as it does at an inset at which the strip keeps a
+/// width. The line must be short of the face's other side ([`inside_sides`]). `false` where
+/// that cannot be told.
 fn meets_open_face(
     b: &Brep,
     p: FaceId,
@@ -980,16 +989,17 @@ fn meets_open_face(
     d: f64,
     unmoved: &[FaceId],
 ) -> Result<bool> {
-    let reached = d + n1.normal.dot(rail - n1.origin) >= -b.tolerance();
-    let Some(x) = meet_on_open(rail, n1, n2, d).filter(|_| reached) else {
+    let Some(x) = meet_on_open(rail, n1, n2, d) else {
         return Ok(false);
     };
     inside_sides(b, p, open, x, n1.normal.cross(n2.normal), d, unmoved)
 }
 
 /// Whether `x`, on the open face `open` carried past the strip `p`, lies farther than `d`
-/// inside each inset face beside `open` that runs along `along`. `false` where that cannot be
-/// told.
+/// inside each inset face beside `open` that runs along `along`. A wall that rises from the
+/// open face at a reflex edge moves away from the opening, so `x` need only be in front of it,
+/// and the inset of the wall must reach the open plane ([`rising_inset_reaches`]). `false`
+/// where that cannot be told.
 fn inside_sides(
     b: &Brep,
     p: FaceId,
@@ -1006,8 +1016,21 @@ fn inside_sides(
     let [lu] = b.faceuse(fu)?.loopuses.as_slice() else {
         return Ok(false);
     };
+    let Some(top) = plane(b, open)? else {
+        return Ok(false);
+    };
+    let uses = eu::loopuse_edgeuses(b, *lu)?;
+    let mut p_rail = None;
+    for &u in &uses {
+        if neighbour(b, open, u)?.is_some_and(|(_, g)| g == p) {
+            p_rail = Some(u);
+        }
+    }
+    let Some(p_rail) = p_rail else {
+        return Ok(false);
+    };
     let mut bounded = false;
-    for u in eu::loopuse_edgeuses(b, *lu)? {
+    for u in uses {
         let Some((_, g)) = neighbour(b, open, u)? else {
             return Ok(false);
         };
@@ -1021,12 +1044,93 @@ fn inside_sides(
         if side.normal.dot(along).abs() > gamma(64) {
             continue;
         }
-        if unmoved.contains(&g) || side.normal.dot(x - side.origin) >= -d - tolerance {
+        let ahead = side.normal.dot(x - side.origin);
+        let rises = match end_point(b, p_rail)? {
+            Some(at) => side.normal.dot(at - side.origin) > tolerance,
+            None => return Ok(false),
+        };
+        let clear = if rises {
+            let Some(foot) = end_point(b, u)? else {
+                return Ok(false);
+            };
+            ahead > tolerance && rising_inset_reaches(b, g, side, [open, p], top, foot, d, unmoved)?
+        } else {
+            ahead < -d - tolerance
+        };
+        if unmoved.contains(&g) || !clear {
             return Ok(false);
         }
         bounded = true;
     }
     Ok(bounded)
+}
+
+/// Whether the inset of the wall `g` (plane `side`), which rises from the open face at `foot`,
+/// still bounds the cavity where it meets the open plane `top`. Where `g` leans back over a
+/// thin wall, the inset of a face behind it can cross that of `g` above the open plane, and the
+/// cavity ends at the crossing. So the meeting line must be inside the insets of the first face
+/// on from `g` that has the opening behind it, however many short ones lie between, and of the
+/// face across that one, which `g`'s inset meets where the face between has none left. Of a wall that does not lean back this needs no
+/// answer from faces that cannot be told, as the insets then part towards the opening. `false`
+/// where it cannot be told.
+#[allow(clippy::too_many_arguments)]
+fn rising_inset_reaches(
+    b: &Brep,
+    g: FaceId,
+    side: Plane,
+    skip: [FaceId; 2],
+    top: Plane,
+    foot: Point3,
+    d: f64,
+    unmoved: &[FaceId],
+) -> Result<bool> {
+    let tolerance = b.tolerance();
+    let along = side.normal.cross(top.normal);
+    let leans = side.normal.dot(top.normal) > gamma(64);
+    let (Some(meets), Some(fu)) = (
+        meet_on_open(foot, side, top, d),
+        face2::outer_faceuse(b, g)?,
+    ) else {
+        return Ok(false);
+    };
+    for &lu in &b.faceuse(fu)?.loopuses {
+        for u in eu::loopuse_edgeuses(b, lu)? {
+            let Some((_, next)) = neighbour(b, g, u)? else {
+                return Ok(false);
+            };
+            let an_end = |r: Plane| r.normal.dot(along).abs() > gamma(64);
+            if skip.contains(&next) || plane(b, next)?.is_some_and(an_end) {
+                continue;
+            }
+            let (mut from, mut r) = (g, next);
+            let mut last = false;
+            // a step goes on to another face of the section, so there are no more than faces
+            for _ in 0..b.faces().len() {
+                // the face across a round speaks for the round, and of a face the opening is
+                // in front of (over a window) the wall is on the other side
+                let behind = plane(b, r)?.filter(|behind| {
+                    !an_end(*behind) && behind.normal.dot(foot - behind.origin) < -tolerance
+                });
+                if let Some(behind) = behind {
+                    let inset = if unmoved.contains(&r) { 0.0 } else { d };
+                    if behind.normal.dot(meets - behind.origin) >= -inset - tolerance {
+                        return Ok(false);
+                    }
+                }
+                if last {
+                    break;
+                }
+                last = behind.is_some();
+                match across(b, r, from)? {
+                    Some((_, _, beyond)) if beyond == g || skip.contains(&beyond) => break,
+                    Some((_, _, beyond)) => (from, r) = (r, beyond),
+                    None if leans => return Ok(false),
+                    None => break,
+                }
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Encloses a stored coordinate by `f64::EPSILON * |x|` so decisions at large absolute
