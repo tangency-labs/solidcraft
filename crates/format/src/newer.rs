@@ -419,9 +419,9 @@ fn vanished(raw: &Value, known: &Value, path: &Path<'_>, walk: &mut Compare<'_>)
                 let mut anchor = anchor_of(element).or_else(curve).unwrap_or_else(index);
                 let mut partner = walk.lists.find(&mut partners, known, &anchor).and_then(|place| known.get(place));
                 if partner.is_none() && matches!(anchor, Anchor::Text(_)) {
-                    // Typed reading may have dropped the id itself: then the name or the place still
-                    // tells the element. One that kept a text id is another element.
-                    anchor = name_of(element).unwrap_or_else(index);
+                    // Typed reading may have dropped the id itself: then the name, the curve or the
+                    // place still tells the element. One that kept a text id is another element.
+                    anchor = name_of(element).or_else(curve).unwrap_or_else(index);
                     partner = walk.lists.find(&mut partners, known, &anchor).and_then(|place| known.get(place)).filter(|p| text_id(p).is_none());
                 }
                 let Some(partner) = partner else { continue };
