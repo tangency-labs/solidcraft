@@ -125,7 +125,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         "component?: id or name (default: every linked component); components?: a list of ids or names, which goes on past a design it \
          cannot read (that one keeps its bodies, is named in failed and gets a warning); linked_bodies?: all|folder (a linked design that \
          was itself saved without the bodies of its linked designs: which of those files are read for them; default all; folder: only \
-         files in this design's folder or the linked design's own, and a linked design reaching further is not read); allow_failing_features?: \
+         files in this design's folder or the linked design's own, and a linked design reaching further is not read); keep_units?: \
+         bool (default false: a STEP part saved by a version that read an inch as 1 mm gets its real size; true: it keeps the size it was \
+         saved with, also where its file changed); allow_failing_features?: \
          bool (default false: refuses a linked design with a failing feature; true: updates from surviving solid bodies and records failing \
          features in warnings) — reads the linked design or STEP files again and replaces \
          their bodies where they changed, and their part properties (part number, revision…) where the design changed them and this \
@@ -336,6 +338,19 @@ struct StepImportMode {
     body_index: Option<usize>,
     /// Read by cadmpeg (`reader: cadmpeg`): the only reader whose STEP import holds records.
     cadmpeg: bool,
+    /// Units are read as the import was saved with before #33773
+    /// ([`solidcraft_doc::Feature::complex_unit_factors`]): opening the design keeps the part's size.
+    #[serde(default)]
+    first_record_units: bool,
+}
+
+/// Whether Update Links gives the STEP import of `link` another size or shape though its file is the
+/// one it read (`step`, its text): the import keeps an older version's reading of the units
+/// (#33773), and the text has some that reading can get wrong.
+fn reads_units_anew(doc: &Document, link: &DesignLink, step: &str) -> bool {
+    link.step_names.is_some()
+        && doc.feature(link.feature).is_some_and(|f| matches!(f.kind, FeatureKind::Import { records: None, .. }) && !f.complex_unit_factors)
+        && solidcraft_geom::step_text::complex_measures(step)
 }
 
 fn step_import_mode(doc: &Document, comp: u64, link: &DesignLink) -> StepImportMode {
@@ -350,7 +365,8 @@ fn step_import_mode(doc: &Document, comp: u64, link: &DesignLink) -> StepImportM
         Some(FeatureKind::Import { body_index, records, .. }) => (*body_index, records.is_some()),
         _ => (None, false),
     };
-    StepImportMode { flat_skip, flat_names, body_index, cadmpeg }
+    let first_record_units = !cadmpeg && doc.feature(link.feature).is_some_and(|f| !f.complex_unit_factors);
+    StepImportMode { flat_skip, flat_names, body_index, cadmpeg, first_record_units }
 }
 
 /// `design`, the copy of `doc` a save writes, without the bodies of its linked designs and
@@ -1422,6 +1438,11 @@ pub(super) fn read_left_out_bodies_with_repairs(
                         realigned = Some((out.inherited, out.removed));
                     }
                     f.kind = kind;
+                    // A changed STEP file was read with the units the import had: only Update Links
+                    // reads them anew. A design's bodies are this build's own text.
+                    if !step_file {
+                        f.complex_unit_factors = matches!(f.kind, FeatureKind::Import { records: None, .. });
+                    }
                     f.link_faces = faces.into();
                     update_source_names = true;
                 }
@@ -2848,10 +2869,14 @@ fn source_bodies(
     };
     #[cfg(test)]
     STEP_READS.with(|n| n.set(n.get() + 1));
+    // Only some files read otherwise: the rest share one kept read.
+    let first_record_units = mode.first_record_units && solidcraft_geom::step_text::complex_measures(&String::from_utf8_lossy(bytes));
+    let mode = StepImportMode { first_record_units, ..mode };
+    let read_mode = solidcraft_kernel::StepReadMode { complex_unit_factors: !first_record_units, ..Default::default() };
     let parsed_names = solidcraft_io::StepNames::parse(names).ok_or_else(|| EngineError::Other("invalid linked STEP naming policy".into()))?;
     let shown = file.to_string_lossy();
     let reader = if mode.cadmpeg { solidcraft_io::StepReader::Cadmpeg } else { solidcraft_io::StepReader::SolidCraft };
-    let mut feature = solidcraft_io::step_import_feature_selection(bytes, &shown, parsed_names, reader, mode.body_index)
+    let mut feature = solidcraft_io::step_import_feature_selection(bytes, &shown, parsed_names, reader, mode.body_index, read_mode)
         .map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
     // Assembly body slots and offsets are retained by the Import feature, like body names.
     // Repeated placements must remain skipped rather than being imported a second time, where
@@ -5877,6 +5902,9 @@ struct ApplyContext<'a> {
     read_components: &'a mut Vec<u64>,
     needs_first_refresh: &'a mut bool,
     step_queue: &'a mut Vec<StepSync>,
+    /// STEP parts keep the reading of units they were saved with: what the user did not ask for
+    /// (a design opening, the refresh of changed links) resizes nothing.
+    keep_units: bool,
     /// Links whose bodies changed and whose design's components are kept: their placements are
     /// synced once the refresh has the new bodies.
     tree_queue: &'a mut Vec<(usize, u64, u64, tree::SourceTree, tree::Keep, Option<std::sync::Arc<solidcraft_doc::ModelState>>)>,
@@ -5964,7 +5992,13 @@ fn apply_evaluated_link(
         *ctx.needs_first_refresh = true;
     }
     let took = mesh_changed || threads_changed || took;
-    let same = matches!(&eval.kind, FeatureKind::Import { step, records, .. } if *step == old.0 && *records == old.1);
+    let units_anew = !ctx.keep_units && reads_units_anew(&ctx.s.doc, link, &old.0);
+    if units_anew {
+        ctx.link_warnings[slot].push(format!(
+            "{cname}: its file's units are read as the file states them now, where an older version could read an inch as 1 mm: check its size, and take out a scale made to correct it"
+        ));
+    }
+    let same = !units_anew && matches!(&eval.kind, FeatureKind::Import { step, records, .. } if *step == old.0 && *records == old.1);
     let kept = ctx.s.doc.feature(link.feature).map(|f| &*f.link_faces);
     if same && kept == Some(&eval.faces) {
         if ctx.s.doc.links.get(&comp).is_some_and(|kept| kept.source_names != eval.body_names)
@@ -6083,6 +6117,9 @@ fn apply_evaluated_link(
                 realigned = Some((out.inherited, out.removed));
             }
             f.kind = eval.kind;
+            if !ctx.keep_units {
+                f.complex_unit_factors = matches!(f.kind, FeatureKind::Import { records: None, .. });
+            }
         }
         // A link made before the design's face names were kept gets them here.
         f.link_faces = eval.faces.into();
@@ -6161,6 +6198,12 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
         Some(Value::Bool(on)) => *on,
         Some(_) => return Err(bad(cmd, "`allow_failing_features` must be true or false")),
     };
+    let keep_units = only_if_unchanged
+        || match p.get("keep_units") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(on)) => *on,
+            Some(_) => return Err(bad(cmd, "`keep_units` must be true or false")),
+        };
     let failing_before: std::collections::BTreeMap<u64, String> = s.model.results.iter().filter_map(|r| Some((r.id, r.error.clone()?))).collect();
     // Linked designs saved without bodies of their own follow the caller's rule as they open.
     let _reading = Opening::enter_inner(s.path.as_deref(), LinkedRead::read(p, cmd)?, allow_failing_features, only_if_unchanged);
@@ -6227,7 +6270,9 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
         } else {
             // Safe: `link_refused` already authorized this path before touching disk.
             let canonical = real_file(&file).unwrap_or_else(|| absolute(&file));
-            let step_mode = step_import_mode(&s.doc, comp, &link);
+            // Opening a design keeps the size of its parts; the command reads their units anew.
+            let mut step_mode = step_import_mode(&s.doc, comp, &link);
+            step_mode.first_record_units &= keep_units;
             targets.push(TargetLink::Native { comp, cname, link, old, file, canonical, step_mode, before });
         }
     }
@@ -6320,7 +6365,9 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
             settled_skip[slot] = true;
             continue;
         }
-        let cacheable = link.step_names.is_some() || (!link.inherited.is_empty() && link.inherited.iter().all(LinkedBodyProperties::is_recorded));
+        let units_anew = !keep_units && reads_units_anew(&s.doc, link, &old.0);
+        let cacheable = !units_anew
+            && (link.step_names.is_some() || (!link.inherited.is_empty() && link.inherited.iter().all(LinkedBodyProperties::is_recorded)));
         // An older link may have the same bodies without a record of the source's suppressions.
         let reuse_tree = link.tree.as_ref().is_none_or(|tree| same_bytes && !tree.missing_suppressions());
         let kept_faces = s
@@ -6610,6 +6657,7 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
                     needs_first_refresh: &mut needs_first_refresh,
                     step_queue: &mut step_queue,
                     tree_queue: &mut tree_queue,
+                    keep_units,
                 };
                 let keep = tree::Keep::of(link.tree.as_ref());
                 apply_evaluated_link(
@@ -6786,6 +6834,7 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
                     needs_first_refresh: &mut needs_first_refresh,
                     step_queue: &mut step_queue,
                     tree_queue: &mut tree_queue,
+                    keep_units,
                 };
                 apply_evaluated_link(&mut ctx, slot, comp, cname, &link, &old, &file, before, eval, tree::Keep::of(link.tree.as_ref()))?;
             }
@@ -8418,7 +8467,7 @@ fn linked_body_entries(s: &Session, feature_id: u64) -> Vec<(String, String)> {
         FeatureKind::Import { step, records, .. } => {
             let imp = match records {
                 Some(r) => solidcraft_kernel::records_import_shared(r).ok(),
-                None if !step.is_empty() => solidcraft_kernel::step_import_selection_shared_mode(step, None, f.closed_surface_models).ok(),
+                None if !step.is_empty() => solidcraft_kernel::step_import_selection_shared_mode(step, None, f.step_read_mode()).ok(),
                 None => None,
             };
             imp.map(|imp| imp.bodies.iter().map(|b| b.name.clone()).collect()).unwrap_or_default()
@@ -9114,6 +9163,7 @@ fn take_design(
             f.body_names = old_names;
         }
         f.kind = sf.kind;
+        f.complex_unit_factors = matches!(f.kind, FeatureKind::Import { records: None, .. });
         f.link_faces = faces.into();
     }
     warnings.extend(lost_body_overrides(&s.doc, link.feature, &removed, &other_bodies, &names_before, &link.inherited));

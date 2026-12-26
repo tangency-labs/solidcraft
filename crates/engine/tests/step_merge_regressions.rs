@@ -217,6 +217,91 @@ fn flawed_imports_package_without_history_as_they_are() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The volume of `Block`, and whether its import reads units as a new one does.
+fn block(s: &mut Session) -> (f64, bool) {
+    for r in &s.model.results {
+        assert!(r.error.is_none(), "feature {}: {:?}", r.id, r.error);
+    }
+    let m = s.execute("inspect.measure", &json!({"bodies": ["Block"]})).unwrap();
+    let import = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::Import { .. })).expect("an Import");
+    (m["bodies"][0]["volume_mm3"].as_f64().unwrap(), import.complex_unit_factors)
+}
+
+/// #33773: `step-complex-inch-scaled-0.73.0.sc`, saved by SolidCraft 0.73.0 (`file.insert_step`,
+/// linked, then `solid.scale` by 25.4), holds a 2 x 3 x 4 inch block whose file writes the inch's
+/// conversion factor as a complex instance. 0.73.0 read the inch as 1 mm, so the block came in as
+/// 24 mm³ and was scaled by hand to its real 24 x 25.4³ = 393289.536 mm³. It opens, rebuilds and
+/// takes a changed file by itself at that size. Reading the file again on request gives the
+/// block's real size before the scale, so 25.4³ times more after it, and says so.
+#[test]
+fn a_0_73_0_design_with_an_inch_part_scaled_by_hand_keeps_its_size() {
+    let inch3 = 25.4f64.det_powi(3);
+    let (real, twice) = (24.0 * inch3, 24.0 * inch3 * inch3);
+    let near = |got: f64, want: f64| (got - want).abs() < 1e-9 * want;
+    let dir = std::env::temp_dir().join(format!("solidcraft-33773-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (path, step_path) = (dir.join("scaled.sc"), dir.join("inch-block.step"));
+    std::fs::copy(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/step-complex-inch-scaled-0.73.0.sc"), &path).unwrap();
+    let open = || {
+        solidcraft_kernel::forget_recent_step_imports();
+        let mut s = crate::session();
+        s.execute("doc.open", &json!({"path": path})).unwrap();
+        s
+    };
+
+    let mut s = open();
+    let (volume, anew) = block(&mut s);
+    assert!(near(volume, real) && !anew, "as opened: {volume}");
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty() && !s.is_dirty(), "it opens unchanged: {said:?}");
+    s.execute("timeline.compute_all", &json!({})).unwrap();
+    let (volume, anew) = block(&mut s);
+    assert!(near(volume, real) && !anew, "rebuilt: {volume}");
+
+    let text = s
+        .doc
+        .features
+        .iter()
+        .find_map(|f| match &f.kind {
+            solidcraft_engine::doc::FeatureKind::Import { step, .. } => Some(step.to_string()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(text.contains("(LENGTH_MEASURE_WITH_UNIT()MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4)"), "{text}");
+
+    // The file as it was: Update Links reads its units anew, one step to undo.
+    std::fs::write(&step_path, &text).unwrap();
+    let mut s = open();
+    let kept = s.execute("component.update_links", &json!({"keep_units": true})).unwrap();
+    assert_eq!(kept["updated"], json!([]), "{kept}");
+    assert!(near(block(&mut s).0, real));
+    let updated = s.execute("component.update_links", &json!({})).unwrap();
+    assert_eq!(updated["updated"].as_array().map(Vec::len), Some(1), "{updated}");
+    assert!(updated["warnings"].to_string().contains("take out a scale"), "{updated}");
+    let (volume, anew) = block(&mut s);
+    assert!(near(volume, twice) && anew, "read again: {volume}");
+    let again = s.execute("component.update_links", &json!({})).unwrap();
+    assert_eq!(again["updated"], json!([]), "{again}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    let (volume, anew) = block(&mut s);
+    assert!(near(volume, real) && !anew, "undone: {volume}");
+
+    // The file changed: the refresh nobody asked for takes it and keeps the size.
+    std::fs::write(&step_path, text.replacen("DATA;", "DATA;\n#9100=DIRECTION('',(1.,0.,0.));", 1)).unwrap();
+    let mut s = open();
+    let kept = s.execute("component.update_links", &json!({"keep_units": true})).unwrap();
+    assert_eq!(kept["updated"].as_array().map(Vec::len), Some(1), "{kept}");
+    let (volume, anew) = block(&mut s);
+    assert!(near(volume, real) && !anew, "changed file: {volume}");
+
+    // Inserted anew, the part has its real size.
+    let mut fresh = crate::session();
+    fresh.execute("file.insert_step", &json!({"path": step_path})).unwrap();
+    let (volume, anew) = block(&mut fresh);
+    assert!(near(volume, real) && anew, "inserted anew: {volume}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `loose-step-part-0.69.0.sc`, saved by SolidCraft 0.69.0 (`file.insert_step`), and
 /// `loose-step-part-0.70.0.sc`, the same design opened and saved again by 0.70.0: a 9 x 7.2 x
 /// 3.6 mm box with a hole of radius 1.5 through it, two of its corners 0.7 mm off their edges.

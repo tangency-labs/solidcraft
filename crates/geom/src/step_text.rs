@@ -187,6 +187,18 @@ fn skip_ws_comments(bytes: &[u8], mut i: usize) -> usize {
     }
 }
 
+/// Whether STEP text can hold a `..._MEASURE_WITH_UNIT` as a record of a complex instance
+/// (`#6=(LENGTH_MEASURE_WITH_UNIT()MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#5));`), the form of a
+/// unit's conversion factor that imports read by its first record before #33773. Never misses one;
+/// one inside a string or beside a comment can count too. Text without any reads the same either way.
+pub fn complex_measures(text: &str) -> bool {
+    text.match_indices("MEASURE_WITH_UNIT").any(|(at, _)| {
+        let before = text.get(..at).unwrap_or_default();
+        let before = before.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+        !before.trim_end().ends_with('=')
+    })
+}
+
 /// The FILE_NAME `time_stamp` string of a STEP file, if it has one. Doubled quotes are
 /// unescaped. Reads only the header; anything it cannot parse answers `None`.
 ///
@@ -582,6 +594,20 @@ mod endsec_comment_tests {
             // Header is pinned, the DATA date is untouched.
             assert!(text.contains("FILE_NAME('p.step','1980-01-01T00:00:00'"), "{terminator:?}\n{text}");
             assert!(text.contains("#1=PRODUCT('2026-01-02','x')"), "{terminator:?}\n{text}");
+        }
+    }
+
+    #[test]
+    fn a_measure_in_a_complex_instance_is_found() {
+        for simple in ["", "#6=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#5);", "#6 = \n LENGTH_MEASURE_WITH_UNIT ( LENGTH_MEASURE(25.4),#5);"] {
+            assert!(!complex_measures(simple), "{simple}");
+        }
+        for complex in [
+            "#6=(LENGTH_MEASURE_WITH_UNIT()MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#5));",
+            "#6 = ( LENGTH_MEASURE_WITH_UNIT ( )\n MEASURE_WITH_UNIT ( LENGTH_MEASURE(25.4), #5 ) );",
+            "#6=(A()MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#5));",
+        ] {
+            assert!(complex_measures(complex), "{complex}");
         }
     }
 }

@@ -65,7 +65,7 @@ fn declared_open(ex: &Exchange, item: u64) -> bool {
 /// An import's limits: the deepest assembly nesting followed, the most body instances, and the
 /// most product occurrences and mapped representations visited (kernel-api's, which every reader
 /// of an assembly applies alike, the stub build's too).
-pub use solidcraft_kernel_api::import_records::{MAX_ASSEMBLY_DEPTH, MAX_BODIES, MAX_VISITS};
+pub use solidcraft_kernel_api::import_records::{MAX_ASSEMBLY_DEPTH, MAX_BODIES, MAX_VISITS, StepReadMode};
 /// Most planned solids converted in one go (bounds the geometry held at once).
 const MAX_WINDOW: usize = 64;
 /// Work limit for the extra representation walks used to find template products and
@@ -2263,28 +2263,26 @@ pub fn step_import_shared(text: &str) -> Result<std::sync::Arc<StepImport>> {
 /// slot, and each placement of a repeated part has its own. The file is parsed and walked once and
 /// only the selected occurrence is converted. A selected read is cached apart from a whole one.
 pub fn step_import_selection_shared(text: &str, body_index: Option<usize>) -> Result<std::sync::Arc<StepImport>> {
-    step_import_selection_shared_mode(text, body_index, true)
+    step_import_selection_shared_mode(text, body_index, StepReadMode::default())
 }
 
-/// [`step_import_selection_shared`] choosing whether closed-shell `SHELL_BASED_SURFACE_MODEL`
-/// entities stay closed surface bodies (`closed_surface_models == true`) or keep the legacy solid
-/// reading (`false`, for designs saved before #35269).
-pub fn step_import_selection_shared_mode(text: &str, body_index: Option<usize>, closed_surface_models: bool) -> Result<std::sync::Arc<StepImport>> {
-    step_import_selection_with_workers(text, parallel::workers(), body_index, closed_surface_models)
+/// [`step_import_selection_shared`] reading the text as `mode` says: a new
+/// import's way, or that of a design saved before it.
+pub fn step_import_selection_shared_mode(text: &str, body_index: Option<usize>, mode: StepReadMode) -> Result<std::sync::Arc<StepImport>> {
+    step_import_selection_with_workers(text, parallel::workers(), body_index, mode)
 }
 
 /// [`step_import_shared`] with at most `workers` inner worker threads for solid conversion and
 /// background checks, used when a caller decodes multiple independent imports in parallel so
 /// nested parallelism stays bounded while preserving background check semantics on native targets.
 pub fn step_import_shared_with_workers(text: &str, workers: usize) -> Result<std::sync::Arc<StepImport>> {
-    step_import_shared_with_workers_mode(text, workers, true)
+    step_import_shared_with_workers_mode(text, workers, StepReadMode::default())
 }
 
-/// [`step_import_shared_with_workers`] choosing whether closed-shell `SHELL_BASED_SURFACE_MODEL`
-/// entities stay closed surface bodies (`closed_surface_models == true`) or keep the legacy solid
-/// reading (`false`, for designs saved before #35269).
-pub fn step_import_shared_with_workers_mode(text: &str, workers: usize, closed_surface_models: bool) -> Result<std::sync::Arc<StepImport>> {
-    step_import_selection_with_workers(text, workers, None, closed_surface_models)
+/// [`step_import_shared_with_workers`] reading the text as `mode` says: a new
+/// import's way, or that of a design saved before it.
+pub fn step_import_shared_with_workers_mode(text: &str, workers: usize, mode: StepReadMode) -> Result<std::sync::Arc<StepImport>> {
+    step_import_selection_with_workers(text, workers, None, mode)
 }
 
 /// A cache-hit import refreshed to the time stamp of the file being read now: the geometry is
@@ -2328,17 +2326,20 @@ fn step_import_selection_with_workers(
     text: &str,
     workers: usize,
     body_index: Option<usize>,
-    closed_surface_models: bool,
+    mode: StepReadMode,
 ) -> Result<std::sync::Arc<StepImport>> {
+    // Text with no such factor reads the same either way: one read serves old and new imports.
+    let complex_unit_factors = mode.complex_unit_factors || !solidcraft_geom::step_text::complex_measures(text);
+    let mode = StepReadMode { complex_unit_factors, ..mode };
     let pinned = pinned_text(text);
-    let (key, heal) = (text_key_mode(pinned.as_ref(), body_index, closed_surface_models), crate::heals_tolerance_defects());
+    let (key, heal) = (text_key_mode(pinned.as_ref(), body_index, mode), crate::heals_tolerance_defects());
     if let Some(imp) = recent(key, heal) {
         return Ok(with_file_time_stamp(imp, text));
     }
     let _span = solidcraft_profile::span("import", "step.import");
     // The same bytes read under the same settings by this build before, checked: taken as kept
     // ([`store`]), not read again.
-    let stored = store::find(pinned.as_ref(), body_index, heal, closed_surface_models);
+    let stored = store::find(pinned.as_ref(), body_index, heal, mode);
     // The pinned copy is for the keys alone: let go of it before the file is read.
     drop(pinned);
     if let Some((store, stored_key)) = &stored
@@ -2348,16 +2349,7 @@ fn step_import_selection_with_workers(
         remember(key, heal, &imp, text.len() <= KEEP_SMALL_BYTES);
         return Ok(imp);
     }
-    LiveReading::with_selection_mode_options(
-        text,
-        workers.max(1),
-        cfg!(target_arch = "wasm32"),
-        body_index,
-        Some(key),
-        stored,
-        closed_surface_models,
-    )?
-    .finish_shared()
+    LiveReading::with_selection_mode_options(text, workers.max(1), cfg!(target_arch = "wasm32"), body_index, Some(key), stored, mode)?.finish_shared()
 }
 
 /// The import the recent imports still hold for `key`, read healing its parts or not (`heal`).
@@ -2367,17 +2359,20 @@ fn recent(key: ImportKey, heal: bool) -> Option<Arc<StepImport>> {
 
 /// The cache key of a STEP text and selection: a whole read and a selected one are apart.
 fn text_key(text: &str, body_index: Option<usize>) -> ImportKey {
-    text_key_mode(text, body_index, true)
+    text_key_mode(text, body_index, StepReadMode::default())
 }
 
-/// The cache key of a STEP text, selection, and closed-surface-model mode: a whole read, a
-/// selected one, and a legacy solid read are kept apart.
-fn text_key_mode(text: &str, body_index: Option<usize>, closed_surface_models: bool) -> ImportKey {
+/// The cache key of a STEP text, selection and reading: a whole read, a selected one, and an older
+/// design's reading are kept apart.
+fn text_key_mode(text: &str, body_index: Option<usize>, mode: StepReadMode) -> ImportKey {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut h);
-    if !closed_surface_models {
+    if !mode.closed_surface_models {
         "legacy-closed-surface-solid".hash(&mut h);
+    }
+    if !mode.complex_unit_factors {
+        "first-record-unit-factors".hash(&mut h);
     }
     (h.finish(), text.len(), body_index)
 }
@@ -2478,7 +2473,7 @@ pub fn step_import(text: &str) -> Result<StepImport> {
 fn step_import_with_workers(text: &str, workers: usize) -> Result<StepImport> {
     let _span = solidcraft_profile::span("import", "step.import");
     let heal = crate::heals_tolerance_defects();
-    let stored = store::find(text, None, heal, true);
+    let stored = store::find(text, None, heal, StepReadMode::default());
     if let Some((store, stored_key)) = &stored
         && let Some(imp) = store::load(store.as_ref(), stored_key)
     {
@@ -2558,7 +2553,7 @@ impl StepReading {
         if let Some(imp) = recent(key, heal) {
             return Ok(StepReading { state: ReadingState::Cached(with_file_time_stamp(imp, text)) });
         }
-        let stored = store::find(pinned.as_ref(), body_index, heal, true);
+        let stored = store::find(pinned.as_ref(), body_index, heal, StepReadMode::default());
         // The pinned copy is for the keys alone: let go of it before the file is read.
         drop(pinned);
         if let Some((store, stored_key)) = &stored
@@ -2627,7 +2622,7 @@ impl LiveReading {
         key: Option<ImportKey>,
         stored: Option<(Arc<dyn ImportStore>, String)>,
     ) -> Result<LiveReading> {
-        Self::with_selection_mode_options(text, workers, single, body_index, key, stored, true)
+        Self::with_selection_mode_options(text, workers, single, body_index, key, stored, StepReadMode::default())
     }
 
     fn with_selection_mode_options(
@@ -2637,19 +2632,19 @@ impl LiveReading {
         body_index: Option<usize>,
         key: Option<ImportKey>,
         stored: Option<(Arc<dyn ImportStore>, String)>,
-        closed_surface_models: bool,
+        mode: StepReadMode,
     ) -> Result<LiveReading> {
         let _span = solidcraft_profile::span("import", "step.read_structure");
         let watch = crate::watch::current();
         let cancelled = || watch.as_ref().is_some_and(|w| w.cancelled());
         let parsed = solidcraft_profile::scope("import", "step.parse", || p21::parse(text));
         let ex = match parsed {
-            Ok(ex) => Arc::new(ex),
+            Ok(ex) => Arc::new(Exchange { first_record_factors: !mode.complex_unit_factors, ..ex }),
             Err(_) if cancelled() => return Err(crate::watch::cancelled_error("STEP import")),
             Err(e) => return Err(KernelError::Invalid(e)),
         };
         let mut rd = Reader::new(ex.clone(), workers);
-        rd.closed_surface_models = closed_surface_models;
+        rd.closed_surface_models = mode.closed_surface_models;
         rd.watch = watch.clone();
         solidcraft_profile::scope("import", "step.index", || rd.index());
         // The figures the file states for its parts are about whole parts: a read of one body

@@ -359,7 +359,7 @@ use cad_values::Vec3;
 use solidcraft_doc::{Document, Metadata, ModelState};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{MassProperties, Mesh, weld_distance};
-use solidcraft_kernel::Ap242Edition;
+use solidcraft_kernel::{Ap242Edition, StepReadMode};
 
 static SOURCE_COMMIT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
@@ -813,18 +813,20 @@ pub fn step_import_feature_named(bytes: &[u8], file: &str, names: StepNames) -> 
 
 /// [`step_import_feature_named`], a STEP, IGES, FreeCAD or Rhino file read by `reader`.
 pub fn step_import_feature_read(bytes: &[u8], file: &str, names: StepNames, reader: StepReader) -> Result<StepFeature> {
-    step_import_feature_selection(bytes, file, names, reader, None)
+    step_import_feature_selection(bytes, file, names, reader, None, StepReadMode::default())
 }
 
 /// [`step_import_feature_read`] reading only the body occurrence `body_index` names, when one is
 /// given (see [`solidcraft_kernel::step_import_selection_shared`]). Only a STEP file read by
-/// SolidCraft's own reader can be selected from.
+/// SolidCraft's own reader can be selected from. `mode`: how STEP text is read, as a new import or as
+/// one an older design holds.
 pub fn step_import_feature_selection(
     bytes: &[u8],
     file: &str,
     names: StepNames,
     reader: StepReader,
     body_index: Option<usize>,
+    mode: StepReadMode,
 ) -> Result<StepFeature> {
     if body_index.is_some() && !reader.supports_body_selection(file) {
         return Err(IoError::Invalid("`body_index` requires a STEP file and the SolidCraft reader".into()));
@@ -833,16 +835,22 @@ pub fn step_import_feature_selection(
     // A name of no CAD format holds STEP text (a link keeps the name of the file it came from).
     if !is_step_path(file) {
         limits::check(limits::Kind::Step, bytes.len() as u64).map_err(IoError::Invalid)?;
-        return step_text_import_feature(bytes, file, names, body_index);
+        return step_text_import_feature(bytes, file, names, body_index, mode);
     }
-    let options = formats::ReadOptions { names, reader, body_index, ..Default::default() };
+    let options = formats::ReadOptions { names, reader, body_index, step_mode: mode, ..Default::default() };
     formats::read_brep(bytes, file, &options).map(|read| read.feature)
 }
 
 /// STEP bytes read by SolidCraft's own reader. STEP is 7-bit text with escapes; stray 8-bit bytes
 /// are tolerated.
-pub(crate) fn step_text_import_feature(bytes: &[u8], file: &str, names: StepNames, body_index: Option<usize>) -> Result<StepFeature> {
-    restated_import_feature(step_text(bytes), Vec::new(), bytes, file, names, body_index)
+pub(crate) fn step_text_import_feature(
+    bytes: &[u8],
+    file: &str,
+    names: StepNames,
+    body_index: Option<usize>,
+    mode: StepReadMode,
+) -> Result<StepFeature> {
+    restated_import_feature(step_text(bytes), Vec::new(), bytes, file, names, body_index, mode)
 }
 
 /// An Import feature that keeps `text`: a STEP file's own, or the STEP that `file` (`bytes`) was
@@ -854,12 +862,13 @@ pub(crate) fn restated_import_feature(
     file: &str,
     names: StepNames,
     body_index: Option<usize>,
+    mode: StepReadMode,
 ) -> Result<StepFeature> {
     // The limit of a file being imported is the limit of its format, not the design file's
     // (#2721): the restated text is checked against the import limit, and the design file
     // limit applies to the design that is saved, which refuses it there.
     design::check_step_importable(&text)?;
-    let imp = solidcraft_kernel::step_import_selection_shared(&text, body_index)?;
+    let imp = solidcraft_kernel::step_import_selection_shared_mode(&text, body_index, mode)?;
     let stem = std::path::Path::new(file)
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())

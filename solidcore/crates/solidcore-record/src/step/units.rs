@@ -98,11 +98,14 @@ pub fn unit_factor(ex: &Exchange, id: u64) -> Option<(UnitKind, f64)> {
 /// complex factor lists first. ISO 10303-21 lists a complex instance's records in alphabetical
 /// order, so an inch can be written with an empty `LENGTH_MEASURE_WITH_UNIT()` before the
 /// `MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#mm)` that holds its size (#33773). A factor with no
-/// such record gives its first record's parameters.
-fn measure_params(m: &Entity) -> &[Param] {
+/// such record gives its first record's parameters, and so does every factor of a file read with
+/// [`Exchange::first_record_factors`].
+fn measure_params<'a>(ex: &Exchange, m: &'a Entity) -> &'a [Param] {
     m.records
         .iter()
-        .find(|r| r.name.ends_with("MEASURE_WITH_UNIT") && r.params.len() >= 2)
+        .find(|r| {
+            !ex.first_record_factors && r.name.ends_with("MEASURE_WITH_UNIT") && r.params.len() >= 2
+        })
         .map_or_else(|| m.params(), |r| &r.params[..])
 }
 
@@ -128,7 +131,7 @@ fn factor(ex: &Exchange, id: u64, depth: usize) -> Option<(UnitKind, f64)> {
     }
     if let Some(cb) = e.record("CONVERSION_BASED_UNIT") {
         let m = ex.get(cb.get(1)?.as_ref_id()?)?;
-        let mp = measure_params(m);
+        let mp = measure_params(ex, m);
         let v = mp.first()?.as_f64()?;
         let (_, f) = factor(ex, mp.get(1)?.as_ref_id()?, depth + 1)?;
         let x = v * f;

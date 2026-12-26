@@ -4117,7 +4117,8 @@ fn hand_written_part_in_inches_with_colour() {
 /// 16387.064 mm³. It once came in as a 1 mm cube, the inch read as 1 mm, with no warning.
 #[test]
 fn an_inch_written_as_a_complex_instance_reads_as_an_inch() {
-    let cube = |factor: &str| {
+    let old = StepReadMode { complex_unit_factors: false, ..Default::default() };
+    let cube = |factor: &str, mode: StepReadMode| {
         let mut t = String::from(HEAD);
         t += "#8=PRODUCT_DEFINITION_CONTEXT('part definition',#9,'design');\n#9=APPLICATION_CONTEXT('');\n";
         t += &cube_entities();
@@ -4130,18 +4131,23 @@ fn an_inch_written_as_a_complex_instance_reads_as_an_inch() {
         t += &product(50, "Widget");
         t += "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#62);\n#62=SHAPE_REPRESENTATION('',(),#20);\n#63=SHAPE_REPRESENTATION_RELATIONSHIP('','',#62,#60);\n";
         t += TAIL;
-        let imp = step_import(&t).unwrap();
+        let imp = step_import_selection_shared_mode(&t, None, mode).unwrap();
         assert!(imp.warnings.is_empty(), "{factor}: {:?}", imp.warnings);
         assert_eq!(imp.bodies.len(), 1, "{factor}");
         measure(&imp.bodies[0].body).unwrap()
     };
     let inch = 25.4f64;
     for factor in ["LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#31)", "(LENGTH_MEASURE_WITH_UNIT()MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#31))"] {
-        let m = cube(factor);
+        let m = cube(factor, StepReadMode::default());
         assert_eq!(m.faces, 6, "{factor}");
         assert!(rel(m.volume, inch.det_powi(3)) < 1e-9, "{factor}: volume {}", m.volume);
         assert!(rel(m.area, 6.0 * inch * inch) < 1e-9, "{factor}: area {}", m.area);
         assert!(m.bbox.max.dist(Vec3::new(inch, inch, inch)) < 1e-9, "{factor}: {:?}", m.bbox);
+        // An import of a design saved before #33773 keeps the size it had, in the same session: the
+        // inch it could not read was 1 mm.
+        let side = if factor.starts_with('(') { 1.0 } else { inch };
+        let kept = cube(factor, old);
+        assert!(rel(kept.volume, side.det_powi(3)) < 1e-9, "{factor}: kept volume {}", kept.volume);
     }
 }
 
@@ -15069,7 +15075,8 @@ fn a_loose_part_reads_the_same_with_certify_geometry_off() {
     let text = include_str!("../../tests/fixtures/loose_step_part.step");
     let read = |rigor, closed_surface_models| {
         forget_recent_step_imports();
-        with_rigor(rigor, || step_import_selection_shared_mode(text, None, closed_surface_models)).unwrap()
+        let mode = StepReadMode { closed_surface_models, ..Default::default() };
+        with_rigor(rigor, || step_import_selection_shared_mode(text, None, mode)).unwrap()
     };
     let want = read(Rigor::Certified, true);
     let [part] = want.bodies.as_slice() else { panic!("{:?}", want.warnings) };

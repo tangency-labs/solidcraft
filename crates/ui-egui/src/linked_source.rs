@@ -465,6 +465,9 @@ fn begin_read(app: &mut SolveApp, components: Vec<u64>, scope: Option<solidcraft
     // A linked design saved without the bodies of its own links reads them no further than this
     // design's folder and its own: the user allowed those two, not what the design names.
     request.options.insert("linked_bodies".into(), json!("folder"));
+    // Nobody asked for this read: a part an older version read at the wrong size, which may be
+    // scaled to correct it since, is resized by Update Links alone (#33773).
+    request.options.insert("keep_units".into(), json!(true));
     request.design.clone_from(&app.session.path);
     let _ = crate::file_load::begin_request(app, request);
 }

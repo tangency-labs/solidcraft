@@ -95,9 +95,9 @@ pub fn length_mm(ex: &Exchange, id: u64) -> Option<f64> {
 /// complex factor lists first. ISO 10303-21 lists a complex instance's records in alphabetical
 /// order, so an inch can be written with an empty `LENGTH_MEASURE_WITH_UNIT()` before the
 /// `MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#mm)` that holds its size (#33773). A factor with no
-/// such record gives its first record's parameters.
-fn measure_params(m: &Entity) -> &[Param] {
-    m.records.iter().find(|r| r.name.ends_with("MEASURE_WITH_UNIT") && r.params.len() >= 2).map_or_else(|| m.params(), |r| &r.params[..])
+/// such record gives its first record's parameters, and so does every factor where `first`.
+fn measure_params(m: &Entity, first: bool) -> &[Param] {
+    m.records.iter().find(|r| !first && r.name.ends_with("MEASURE_WITH_UNIT") && r.params.len() >= 2).map_or_else(|| m.params(), |r| &r.params[..])
 }
 
 /// [`unit_factor`]; `strict`: `None`, rather than 1, for a unit whose size is not stated, for an
@@ -130,8 +130,9 @@ fn factor(ex: &Exchange, id: u64, depth: usize, strict: bool) -> Option<(UnitKin
     }
     if let Some(cb) = e.record("CONVERSION_BASED_UNIT") {
         // The factor's value and unit are its measure record's, for geometry and for a density
-        // alike, whichever record a complex factor lists first.
-        let mp = measure_params(ex.get(cb.get(1)?.as_ref_id()?)?);
+        // alike, whichever record a complex factor lists first. Only the geometry of a file read
+        // as before #33773 takes the first record.
+        let mp = measure_params(ex.get(cb.get(1)?.as_ref_id()?)?, ex.first_record_factors && !strict);
         let v = mp.first()?.as_f64()?;
         let (of, f) = factor(ex, mp.get(1)?.as_ref_id()?, depth + 1, strict)?;
         if strict && of != kind {
@@ -241,7 +242,7 @@ fn angle_stated(ex: &Exchange, id: u64, depth: usize) -> bool {
         .and_then(|cb| cb.get(1))
         .and_then(Param::as_ref_id)
         .and_then(|m| ex.get(m))
-        .and_then(|m| measure_params(m).get(1))
+        .and_then(|m| measure_params(m, ex.first_record_factors).get(1))
         .and_then(Param::as_ref_id);
     unit_factor(ex, id).is_some() && base.is_some_and(|b| angle_stated(ex, b, depth + 1))
 }
