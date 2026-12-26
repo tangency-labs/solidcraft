@@ -22652,6 +22652,102 @@ fn stacked_bspline_extrusions_with_short_end_leg_merge_without_spurious_continua
     }
 }
 
+/// Solids side by side in one body, in the order given, read back from their record as a design
+/// holds them.
+fn side_by_side(solids: &[Body]) -> Body {
+    let mut k = solidcore::Kernel::default();
+    let breps = solids
+        .iter()
+        .map(|b| solidcore::topology::brep::p3::brep_copy(&mut k, &b.kernel()).unwrap())
+        .collect();
+    let all = solidcore::boolean::api_brep::combine_disjoint_breps(&mut k, breps).unwrap();
+    let record = Body::from_kernel(all).to_record().unwrap().0;
+    Body::from_record(&record, true).unwrap().0
+}
+
+/// `got` is `solids` solids of volume `want` in all, and the same, and valid, read back from its
+/// record. The body itself may list the faces round an edge two solids share out of order (`SmEdge`
+/// test 9); the record puts that right.
+#[track_caller]
+fn holds_solids(got: Result<Option<Body>, Error>, solids: usize, want: f64, case: &str) {
+    let got = got.map_err(|e| format!("{case}: {e:?}")).unwrap().unwrap();
+    assert!(
+        near(volume(&got), want),
+        "{case}: {} for {want}",
+        volume(&got)
+    );
+    assert_eq!(got.solid_count().unwrap(), solids, "{case}");
+    let kept = Body::from_record(&got.to_record().unwrap().0, true)
+        .unwrap()
+        .0;
+    assert!(
+        near(volume(&kept), want),
+        "{case}: read back {}",
+        volume(&kept)
+    );
+    assert!(kept.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+}
+
+/// Three stacked boxes with whole faces on one another, one body (#39345). What a cylinder
+/// through all three gave depended on the order they were listed in: refused, open, or a body
+/// without a box. The cut leaves three solids with the hole, what is in both is three discs, and
+/// the union, the cylinder reaching out at both ends, is one solid.
+#[test]
+fn a_cylinder_and_stacked_boxes_in_any_order() {
+    all_fixes();
+    let (r, area) = (1.5, 144.0);
+    let disc = PI * r * r;
+    for order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        let stack = || {
+            let boxes = [(0.0, 5.0), (5.0, 3.0), (8.0, 4.0)];
+            side_by_side(&order.map(|i| {
+                let (z, h) = boxes[i];
+                make_box([-6.0, -6.0, z], [12.0, 12.0, h]).unwrap()
+            }))
+        };
+        let rod = || solidcore_ops::make_cylinder([0.5, 0.25, -3.0], r, 18.0).unwrap();
+        let case = |what: &str| format!("{order:?} {what}");
+        let cut = boolean(stack(), rod(), BooleanOp::Subtract);
+        holds_solids(cut, 3, 12.0 * (area - disc), &case("cut"));
+        let common = boolean(stack(), rod(), BooleanOp::Intersect);
+        holds_solids(common, 3, 12.0 * disc, &case("common"));
+        let common = boolean(rod(), stack(), BooleanOp::Intersect);
+        holds_solids(common, 3, 12.0 * disc, &case("common, the other way"));
+        let union = boolean(stack(), rod(), BooleanOp::Union);
+        holds_solids(union, 1, 12.0 * area + 6.0 * disc, &case("union"));
+        let union = union_copies(&stack(), &rod());
+        holds_solids(union, 1, 12.0 * area + 6.0 * disc, &case("union of copies"));
+        let rest = boolean(rod(), stack(), BooleanOp::Subtract);
+        holds_solids(rest, 2, 6.0 * disc, &case("the cylinder less the boxes"));
+    }
+}
+
+/// The same with 27 cubes of 4 in a block, each with a face on up to six others (#39345): a rod
+/// along the line four of the columns meet in cuts all twelve of their cubes and leaves the
+/// other fifteen. Joined to the block it makes one solid of the twelve, and the other fifteen
+/// stay solids of their own, though they touch it.
+#[test]
+fn a_rod_where_four_columns_of_a_block_of_cubes_meet() {
+    all_fixes();
+    let at = |i: u32| 4.0 * f64::from(i);
+    let cubes: Vec<Body> = (0..27)
+        .map(|n| make_box([at(n % 3), at(n / 3 % 3), at(n / 9)], [4.0; 3]).unwrap())
+        .collect();
+    let rod = || solidcore_ops::make_cylinder([4.0, 4.0, -1.0], 1.0, 14.0).unwrap();
+    let block = 27.0 * 64.0;
+    let cut = boolean(side_by_side(&cubes), rod(), BooleanOp::Subtract);
+    holds_solids(cut, 27, block - 12.0 * PI, "cut");
+    let union = boolean(side_by_side(&cubes), rod(), BooleanOp::Union);
+    holds_solids(union, 16, block + 2.0 * PI, "union");
+}
+
 /// A quarter of a rod whose two arcs lie on the first two quadrants of their circles, knots at
 /// 0, 1 and 2, and run to `end`: 1 is the quarter exactly. A STEP file writes such an edge where
 /// an arc's vertex is a rounding off the quadrant point: the edge's interval is the vertex's

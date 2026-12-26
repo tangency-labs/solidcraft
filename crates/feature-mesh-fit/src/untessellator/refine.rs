@@ -10,7 +10,7 @@
 
 use super::fit::fit_region_as;
 use super::geom::*;
-use super::mesh::Mesh;
+use super::mesh::{Mesh, exact_key};
 use super::paint::Group;
 use super::par::par_map;
 use super::supergroup::{faces_along_coarse, fit_on, holds, worst_distance};
@@ -18,7 +18,7 @@ use super::surface::{Kind, Surface};
 use super::watch::Watch;
 use cad_geom::bands::{self, RunKind, chord, half_step, half_turn, rise, turn_rising_alike, two_circles};
 use cad_geom::det::DetMath;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 /// How many facets deep a group gives back from its boundary.
 const LAYERS: usize = 2;
@@ -424,9 +424,9 @@ const UNEVEN_RING: f64 = 1.05;
 /// it was.
 pub(crate) const ALSO_ROUND: &str = "uneven bands, also on one sphere or torus: two cylinders or cones";
 
-/// How part_uneven_bands types a torus it leaves whole though its two rows may as well be two bands: it stands off
+/// How part_uneven_bands types a sphere or torus it leaves whole though its two rows may as well be two bands: it stands off
 /// the middles of the facets' sides, which the conversion has to say.
-pub(crate) const ALSO_BANDS: &str = "a torus in two rows, which may be two cylinders or cones";
+pub(crate) const ALSO_BANDS: &str = "a sphere or torus in two rows, which may be two cylinders or cones";
 
 /// How part_uneven_bands and round_beside_bands type a sphere or torus they leave as facets.
 const UNDECIDED: &str = "undecided: a round goes on past a band read with it";
@@ -740,6 +740,30 @@ fn parted_at_sharpest(tris: &[usize], mesh: &Mesh) -> Vec<Vec<usize>> {
     parts
 }
 
+/// The line through the middle of one of the rims of `tris`, square to it. None where a rim meets itself, or runs round
+/// nothing.
+fn rim_line(tris: &[usize], mesh: &Mesh) -> Option<(V3, V3)> {
+    let sides = || tris.iter().flat_map(|&t| [0, 1, 2].map(|k| (mesh.corner(t, k), mesh.corner(t, (k + 1) % 3))));
+    let inside: BTreeSet<_> = sides().map(|(p, q)| (exact_key(q), exact_key(p))).collect();
+    let mut from: BTreeMap<[u64; 3], (V3, V3)> = BTreeMap::new();
+    for (p, q) in sides().filter(|&(p, q)| !inside.contains(&(exact_key(p), exact_key(q)))) {
+        if from.insert(exact_key(p), (p, q)).is_some() {
+            return None;
+        }
+    }
+    let (_, (start, mut next)) = from.pop_first()?;
+    let mut rim = vec![start];
+    while exact_key(next) != exact_key(start) {
+        rim.push(next);
+        next = from.remove(&exact_key(next))?.1;
+    }
+    let middle = scale(rim.iter().fold([0.0; 3], |sum, &p| add(sum, p)), 1.0 / rim.len() as f64);
+    let on = rim.iter().skip(1).chain([&start]);
+    let square = rim.iter().zip(on).fold([0.0; 3], |sum, (&p, &q)| add(sum, cross(sub(p, middle), sub(q, middle))));
+    let length = norm(square);
+    (length > 0.0).then(|| (middle, scale(square, 1.0 / length)))
+}
+
 /// A band of facets between two circles round one axis, and the cylinder or cone it lies along.
 type Band = (Vec<usize>, Surface);
 
@@ -796,6 +820,13 @@ impl Rows {
         self.turns.iter().all(|turn| turn.max(self.step) <= AS_FAR * turn.min(self.step))
     }
 
+    /// On a sphere, the longer row turns just as far as the mesh's steps do round the axis: a ball meshed by one angle
+    /// both ways, whose other row a plane cuts short.
+    fn a_step_and_a_rest(&self) -> bool {
+        let long = self.turns[0];
+        !self.ring && long.max(self.step) <= UNEVEN_RING * long.min(self.step)
+    }
+
     /// They are not the arc through their three circles, but two bands, or a round and what it runs into (goes_on).
     fn off_round(&self, tol: f64) -> bool {
         self.uneven(tol) && !self.cut_short(tol)
@@ -817,9 +848,10 @@ fn rows_on_round(tris: &[usize], mesh: &Mesh, round: &Surface) -> Option<Rows> {
         return None;
     }
     // on a mesh with few steps round, the steps bend more than the rim between the rows, so the sharpest edges are not
-    // the rim's: there the circles round the torus's axis tell the rows
+    // the rim's: there the circles round the torus's axis tell the rows, and on a sphere those round its rim's
     let at_sharpest = <[Vec<usize>; 2]>::try_from(parted_at_sharpest(tris, mesh)).ok();
     let by_circles = ring
+        .or_else(|| at_sharpest.is_none().then(|| rim_line(tris, mesh)).flatten())
         .and_then(|(center, axis)| bands::two_rows(facets(tris, mesh), center, axis, tol))
         .map(|rows| rows.map(|row| row.into_iter().filter_map(|i| tris.get(i).copied()).collect::<Vec<usize>>()));
     [at_sharpest, by_circles].into_iter().flatten().find_map(|[a, b]| {
@@ -866,18 +898,23 @@ pub fn leave_as_facets(g: &mut Group) {
     (g.kind, g.fit, g.max_deviation, g.freeform, g.typed_by) = (None, None, f64::NAN, None, UNDECIDED);
 }
 
-/// Whether group `gi`, on the torus `round`, may as well be two bands, though nothing says that they are
+/// Whether group `gi`, on the sphere or torus `round`, may as well be two bands, though nothing says that they are
 /// (Rows::off_round): any three circles round one axis are on some torus, so two rows that turn alike may be two equally
-/// long bands. They are taken for a round without a word where they turn as far as the mesh's steps round the axis do
-/// (Rows::as_the_steps), or where a face beside them runs on smoothly from it (runs_smoothly_into), as a shaft does from
-/// the round at its end. A sphere is left out, three circles being on one only by a rare chance, and so is a torus that
-/// goes on as a round.
+/// long bands, and now and then the three are on a sphere too, within the tolerance. They are taken for a round without
+/// a word where they turn as far as the mesh's steps round the axis do (Rows::as_the_steps), or where a face beside them
+/// runs on smoothly from it (runs_smoothly_into), as a shaft does from the round at its end. A sphere with a row up to
+/// its pole is left out, bands meeting there square to the axis only by chance, and so are one whose longer row is a
+/// step of the mesh (Rows::a_step_and_a_rest) and a round that goes on.
 fn may_be_bands(gi: usize, mesh: &Mesh, groups: &[Group], owner: &[i64], round: &Surface) -> bool {
     let tris = &groups[gi].tris;
     let Some(at) = tris.first().map(|&t| mesh.centroids[t]) else { return false };
     rows_on_round(tris, mesh, round).is_some_and(|rows| {
         let told = rows.uneven(mesh.exact()) || implausible(round, at, mesh.diagonal);
-        rows.ring && !rows.goes_on && (told || !rows.as_the_steps() && !runs_smoothly_into(gi, mesh, groups, owner, round))
+        let to_pole = !rows.ring && rows.circles.iter().flatten().any(|&(_, r)| r <= mesh.exact());
+        !to_pole
+            && !rows.goes_on
+            && !rows.a_step_and_a_rest()
+            && (told || !rows.as_the_steps() && !runs_smoothly_into(gi, mesh, groups, owner, round))
     })
 }
 
@@ -1169,6 +1206,137 @@ pub fn round_beside_bands(mesh: &Mesh, groups: &mut Vec<Group>, owner: &mut [i64
         read += 1;
     }
     read
+}
+
+/// The line a flat face is square to at the middle of its corners, where they are all on one circle round it: the end
+/// of a turned part, or of a boss on it.
+fn round_end(g: &Group, mesh: &Mesh) -> Option<(V3, V3)> {
+    let Surface::Plane { normal, .. } = g.fit?.surface else { return None };
+    let same = same_circle(mesh);
+    let mut seen = HashSet::new();
+    let mut corners: Vec<V3> = facets(&g.tris, mesh).flatten().filter(|&p| seen.insert(exact_key(p))).collect();
+    let middle_of = |of: &[V3]| scale(of.iter().fold([0.0; 3], |sum, &p| add(sum, p)), 1.0 / of.len() as f64);
+    let middle = middle_of(&corners);
+    // the centre it may be cut into triangles from is not on the circle
+    corners.retain(|&p| norm(sub(p, middle)) > same);
+    if corners.len() < ROUND_CORNERS {
+        return None;
+    }
+    let middle = middle_of(&corners);
+    let radius = norm(sub(corners[0], middle));
+    corners.iter().all(|&p| (norm(sub(p, middle)) - radius).abs() <= same).then_some((middle, normal))
+}
+
+/// A flat face of fewer corners than this is no round end.
+const ROUND_CORNERS: usize = 8;
+/// Facets are square to an axis when their normals are nearer to it than this (a cosine): 0.08 degrees.
+const SQUARE: f64 = 1.0 - 1e-6;
+
+/// ONE ROW, ONE FACE. Where the steps round are coarse, a few facets of a cone lie on cones and cylinders about other
+/// axes within the tolerance, and painting may leave one row of facets as several of them side by side, each bulging its
+/// own way. The flat end of the part says which axis its rows are round: the facets from that end on, up to the next
+/// face square to the axis, are rows between circles round it (cad_geom::bands::stack) or are left alone. A row that is
+/// parted among groups, most of it on curved ones (a prism's flat sides are its faces), is read again whole, with the
+/// other rows of those groups: rows that turn alike about one centre as a sphere or torus, the others as a cylinder,
+/// cone or plane each, all holding their corners within the tolerance, or nothing changes. Groups given away are left
+/// empty, and those read again leave their supergroup. Returns how many ends' rows were read again. `owner` follows.
+pub fn parted_rows(mesh: &Mesh, groups: &mut Vec<Group>, owner: &mut [i64]) -> usize {
+    let ends: Vec<(usize, (V3, V3))> = groups.iter().enumerate().filter_map(|(gi, g)| Some((gi, round_end(g, mesh)?))).collect();
+    let round: BTreeSet<usize> = ends.iter().map(|&(gi, _)| gi).collect();
+    let mut read = 0;
+    for (end, line) in ends {
+        let Some((members, faces)) = whole_rows(mesh, groups, owner, &round, end, line) else { continue };
+        for &h in &members {
+            groups[h].tris.clear();
+            groups[h].supergroup = None;
+        }
+        for (k, band) in faces.into_iter().enumerate() {
+            let id = members.get(k).copied().unwrap_or(groups.len());
+            put_face(mesh, groups, owner, id, band, None, "rows round the part's axis, each whole");
+        }
+        read += 1;
+    }
+    read
+}
+
+/// The groups that rows from the flat face `end` on, round `line`, are parted among, and the faces those rows are. Rows
+/// lead from one end to one other: facets that lead on to more of the round ends `round` (pins on a domed plate) are none,
+/// and are followed no further, or every pin would be followed over the whole plate.
+fn whole_rows(mesh: &Mesh, groups: &[Group], owner: &[i64], round: &BTreeSet<usize>, end: usize, line: (V3, V3)) -> Option<(Vec<usize>, Vec<Band>)> {
+    let (origin, axis) = line;
+    let (tol, same) = (mesh.exact(), same_circle(mesh));
+    let square = |t: usize| dot(mesh.normals[t], axis).abs() >= SQUARE;
+    let mut seen: HashSet<usize> = groups[end].tris.iter().copied().collect();
+    let mut tris: Vec<usize> = Vec::new();
+    let mut to_visit: VecDeque<usize> = groups[end].tris.iter().copied().collect();
+    let mut other_end = None;
+    while let Some(t) = to_visit.pop_front() {
+        for e in &mesh.adjacency[t] {
+            if square(e.neighbor) {
+                let led_to = usize::try_from(owner[e.neighbor]).ok().filter(|h| *h != end && round.contains(h));
+                if led_to.is_some_and(|h| *other_end.get_or_insert(h) != h) {
+                    return None;
+                }
+            } else if seen.insert(e.neighbor) {
+                tris.push(e.neighbor);
+                to_visit.push_back(e.neighbor);
+            }
+        }
+    }
+    tris.sort_unstable();
+    let stack = bands::stack(facets(&tris, mesh), origin, axis, same)?;
+    let rows = stack.circles.len() - 1;
+    let owners = |row: usize| -> BTreeSet<i64> { tris.iter().zip(&stack.row_of).filter(|&(_, &r)| r == row).map(|(&t, _)| owner[t]).collect() };
+    let curved = |o: i64| usize::try_from(o).ok().and_then(|g| groups.get(g)?.kind).is_some_and(Kind::curved);
+    let mostly_curved = |row: usize| {
+        let of_row: Vec<bool> = tris.iter().zip(&stack.row_of).filter(|&(_, &r)| r == row).map(|(&t, _)| curved(owner[t])).collect();
+        2 * of_row.iter().filter(|&&c| c).count() > of_row.len()
+    };
+    let owners_of: Vec<BTreeSet<i64>> = (0..rows).map(owners).collect();
+    let mut again: Vec<bool> = (0..rows).map(|row| owners_of[row].len() > 1 && mostly_curved(row)).collect();
+    if !again.contains(&true) {
+        return None;
+    }
+    // whole groups only: the other rows of a group a parted row is in are read again too
+    let mut members: BTreeSet<i64> = BTreeSet::new();
+    loop {
+        let before = members.len();
+        for (row, of_row) in owners_of.iter().enumerate() {
+            if again[row] || !of_row.is_disjoint(&members) {
+                again[row] = true;
+                members.extend(of_row);
+            }
+        }
+        if members.len() == before {
+            break;
+        }
+    }
+    let members: Vec<usize> = members.into_iter().filter_map(|o| usize::try_from(o).ok()).collect();
+    // a group that goes on past these rows (over a shoulder, onto another part) is none of theirs
+    let within: BTreeSet<usize> = tris.iter().copied().collect();
+    if members.iter().any(|&g| groups[g].tris.iter().any(|t| !within.contains(t))) {
+        return None;
+    }
+    let mut faces = Vec::new();
+    for run in bands::runs(&stack.circles, same)? {
+        // a round that some of its rows were read as whole is read again whole or not at all
+        if !run.rows.clone().any(|row| again[row]) {
+            continue;
+        }
+        if !run.rows.clone().all(|row| again[row]) {
+            return None;
+        }
+        let of_run: Vec<usize> = tris.iter().zip(&stack.row_of).filter(|&(_, row)| run.rows.contains(row)).map(|(&t, _)| t).collect();
+        let circles = run.circles(&stack.circles);
+        let surfaces = if run.kind == RunKind::Round {
+            bands::round_surfaces(circles, origin, axis, tol)
+        } else {
+            [Some(bands::straight_surface([*circles.first()?, *circles.last()?], origin, axis, tol)), None]
+        };
+        let s = surfaces.into_iter().flatten().map(Surface::of).find(|s| worst_distance(&of_run, mesh, s, tol) <= tol)?;
+        faces.push((of_run, s));
+    }
+    Some((members, faces))
 }
 
 /// The simplest analytic surface holding all of `tris` but a few facets exactly (fitted to all, then again without
@@ -3437,6 +3605,65 @@ mod tests {
         put_face(&shaft, &mut groups, &mut owner, 0, (on_ring, ring), None, "");
         put_face(&shaft, &mut groups, &mut owner, 1, (on_shaft, cylinder), None, "");
         assert_eq!(read(&shaft, &mut groups, &mut owner), Some(Kind::Torus));
+    }
+
+    /// Two rows of 25° on a ball, 24 round (15° a step), may as well be two equally long cones, so the ball is marked for
+    /// the conversion to say. One in rows of 30°, 12 round, has nothing to say, nor has one whose second row ends at its
+    /// pole, nor one in a row of 15° and the 5.4° left of the next, 24 round. Where the
+    /// steps round bend more than the rim between the rows, as 12 round, the rows are told by the ball's rims.
+    #[test]
+    fn a_ball_that_may_be_two_bands_is_marked() {
+        let told = |mesh: &Mesh, ball: Surface| {
+            let mut groups = one_group(mesh, Some(ball));
+            assert_eq!(part_uneven_bands(mesh, &mut groups, &mut vec![0i64; mesh.count]), 0);
+            assert_eq!((groups.len(), groups[0].kind), (1, Some(Kind::Sphere)));
+            groups[0].typed_by == ALSO_BANDS
+        };
+        let ball = Surface::Sphere { center: [0.0; 3], radius: 14.71 };
+        assert!(told(&rows_on(0.0, 14.71, 24, [10.0, 35.0, 60.0]), ball));
+        assert!(!told(&rows_on(0.0, 14.71, 12, [0.0, 30.0, 60.0]), ball));
+        assert!(!told(&rows_on(0.0, 14.71, 24, [40.0, 65.0, 90.0]), ball));
+        assert!(!told(&rows_on(0.0, 14.71, 24, [45.0, 60.0, 65.4]), ball));
+        assert!(told(&rows_on(0.0, 14.71, 12, [11.5, 28.6, 64.0]), ball));
+    }
+
+    /// A row between circles of radius 4.7586 and 3.3832, one on from there and the flat end past it, 64 round (128 facets
+    /// a row): the first row painted as two cones side by side is one cone, and the second is left as it is. A row
+    /// painted as flat faces is a prism's, and stays so.
+    #[test]
+    fn a_row_parted_among_cones_is_one() {
+        let mesh = turned_64(&[(0.0, 4.7586), (4.5257, 3.3832), (11.664, 2.9059)], true);
+        let cone = |from: (f64, f64), to: (f64, f64)| Surface::of(bands::straight_surface([from, to], [0.0; 3], [0.0, 0.0, 1.0], 1e-6));
+        let second = cone((4.5257, 3.3832), (11.664, 2.9059));
+        let end = Surface::Plane { origin: [0.0, 0.0, 11.664], normal: [0.0, 0.0, 1.0] };
+        let flat = fit_region_as(Kind::Plane, &[0, 1], &mesh).unwrap().surface;
+        for (side, kind, read) in [(second, Kind::Cone, 1), (flat, Kind::Plane, 0)] {
+            let (mut groups, mut owner) = painted_on(&mesh, vec![(0..60, side), (60..128, side), (128..256, second), (256..320, end)]);
+            assert_eq!(parted_rows(&mesh, &mut groups, &mut owner), read);
+            assert_eq!(groups[0].kind, Some(kind));
+            assert_eq!(groups.iter().map(|g| g.tris.len()).collect::<Vec<_>>(), if read == 1 { [128, 0, 128, 64] } else { [60, 68, 128, 64] });
+            assert!(owned(&groups, &owner));
+            assert_eq!(groups[2].typed_by, "test");
+            assert!(read == 0 || worst_distance(&groups[0].tris, &mesh, &groups[0].fit.unwrap().surface, 1.0) < 1e-6);
+        }
+    }
+
+    /// Facets that lead from one round end to one other are a turned part's rows, and those that lead to two others are
+    /// not: here the other end is one group, then two that both count as round ends.
+    #[test]
+    fn rows_that_lead_to_two_other_ends_are_left() {
+        let mesh = turned_64(&[(0.0, 1.0), (0.0, 4.7586), (4.5257, 3.3832), (11.664, 2.9059)], true);
+        let cone = |from: (f64, f64), to: (f64, f64)| Surface::of(bands::straight_surface([from, to], [0.0; 3], [0.0, 0.0, 1.0], 1e-6));
+        let (first, second) = (cone((0.0, 4.7586), (4.5257, 3.3832)), cone((4.5257, 3.3832), (11.664, 2.9059)));
+        let flat = |z: f64| Surface::Plane { origin: [0.0, 0.0, z], normal: [0.0, 0.0, 1.0] };
+        let sides = [(128..188, first), (188..256, first), (256..384, second), (384..448, flat(11.664))];
+        for (other_end, read) in [(vec![(0..128, flat(0.0))], true), (vec![(0..64, flat(0.0)), (64..128, flat(0.0))], false)] {
+            let (others, end) = (other_end.len(), other_end.len() + 3);
+            let (groups, owner) = painted_on(&mesh, other_end.into_iter().chain(sides.clone()).collect());
+            let line = round_end(&groups[end], &mesh).unwrap();
+            let round: BTreeSet<usize> = (0..others).chain([end]).collect();
+            assert_eq!(whole_rows(&mesh, &groups, &owner, &round, end, line).is_some(), read);
+        }
     }
 
     /// Directions are counted round the circle: two 0.1° apart across ±180° are one, however the axis' frame
