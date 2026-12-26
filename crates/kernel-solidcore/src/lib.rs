@@ -51,7 +51,7 @@ pub use build::{
 /// registered kernel first.
 pub use build::{
     loft, loft_end_frames, loft_regions, loft_regions_joined, loft_regions_shaped, loft_with_rails, loft_with_rails_joined, loft_with_rails_shaped,
-    sweep, sweep_whole_sides, sweep_with,
+    rigid_sweep_rails, sweep, sweep_whole_sides, sweep_with,
 };
 pub use carried_section::{PathEnd, sweep_smooth};
 pub use helix::{loft_sections_to_point, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, sweep_helix, sweep_helix_radial};

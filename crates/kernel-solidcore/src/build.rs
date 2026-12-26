@@ -2070,3 +2070,20 @@ pub fn plane_raised(sketch: &Plane, plane: &Plane, by: f64) -> Result<Plane> {
 pub fn slab_sides(travel: Vec3, from: &Plane, to: &Plane) -> Result<(bool, bool)> {
     solidcore_ops::prism::slab_sides(travel, from, to).map_err(|e| KernelError::Invalid(e.to_string()))
 }
+
+/// Whether analytic guide rails impose the path's rigid motion at every section.
+#[must_use]
+pub fn rigid_sweep_rails(path: &[PathSeg], rails: &[Vec<PathSeg>]) -> bool {
+    use solidcore_ops::sweep::controlled::Piece;
+    let convert = |s: &PathSeg| match *s {
+        PathSeg::Line { a, b } => Some(Piece::Line { a: [a.x, a.y, a.z], b: [b.x, b.y, b.z] }),
+        PathSeg::Arc { a, center, axis, angle } => {
+            let axis = if angle < 0.0 { -axis } else { axis };
+            Some(Piece::Arc { centre: [center.x, center.y, center.z], axis: [axis.x, axis.y, axis.z], start: [a.x, a.y, a.z], angle: angle.abs() })
+        }
+        _ => None,
+    };
+    let Some(path) = path.iter().map(convert).collect::<Option<Vec<_>>>() else { return false };
+    let Some(rails) = rails.iter().map(|r| r.iter().map(convert).collect::<Option<Vec<_>>>()).collect::<Option<Vec<_>>>() else { return false };
+    solidcore_ops::sweep::controlled::rigid_rails(&path, &rails)
+}

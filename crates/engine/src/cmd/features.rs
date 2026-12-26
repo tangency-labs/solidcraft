@@ -9963,6 +9963,7 @@ fn sweep_body(s: &mut Session, p: &Value) -> Result<Value> {
         targets,
         target_features,
         whole_curves,
+        rails_sampled: false,
     };
     // The path's points on a body's edges and the direction the profile follows are given in the
     // world: they go into the active component's frame, as `frames` maps the face pick.

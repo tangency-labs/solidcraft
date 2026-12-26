@@ -717,6 +717,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             targets,
             target_features,
             whole_curves: _,
+            rails_sampled: _,
         } => {
             let path_ok = match path_body {
                 Some(body) => body_owned_by(doc, components, before, &body.0, f.component),

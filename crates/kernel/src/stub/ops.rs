@@ -460,6 +460,12 @@ pub fn swept_volume_along(_b: &Body, _path: &[PathSeg]) -> Result<Body> {
     refused("swept volume")
 }
 
+/// Whether analytic rails impose the path's own motion: never proved in the stub build.
+#[must_use]
+pub fn rigid_sweep_rails(_path: &[PathSeg], _rails: &[Vec<PathSeg>]) -> bool {
+    false
+}
+
 /// How a smooth sweep's ends finish, cad-geom's, as the solidcore build names it.
 pub use cad_geom::carried::PathEnd;
 

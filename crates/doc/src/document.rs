@@ -2410,6 +2410,12 @@ pub enum FeatureKind {
         /// their stored face names resolve.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         whole_curves: bool,
+        /// The walls of a sweep with guide rails are fitted between sampled stations, as designs
+        /// saved before rails parallel to the path kept its exact walls built them, so what was
+        /// picked on them is still found (`format/pending/sweep-rails-sampled.rs`). Off for a new
+        /// sweep, and after a redefine that changes what its shape is made from.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        rails_sampled: bool,
     },
     /// Hollow a body leaving walls of `thickness`, removing the faces at the given points.
     Shell {

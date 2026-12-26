@@ -26181,6 +26181,7 @@ fn feature_tools_with_constructor(
             rails,
             rail_fit,
             whole_curves,
+            rails_sampled,
             ..
         } => {
             let ss = require_sketch(doc, st, sketch.0, "sketch")?;
@@ -26226,8 +26227,21 @@ fn feature_tools_with_constructor(
                 .and_then(|p| kernel::point_path_points(p).first().copied())
                 .or_else(|| segs.first().map(kernel::PathSeg::start))
                 .unwrap_or(start);
+            let rigid = if !*rails_sampled && points.is_none() {
+                analytic_sweep_rails(doc, st, rails, f.component, path_start)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|paths| kernel::rigid_sweep_rails(&segs, &paths))
+            } else {
+                false
+            };
             let rails = rail_polylines(doc, st, rails, f.component, path_start)?;
-            let ctl = sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
+            let mut ctl = sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
+            // The kernel proved the rails follow the ordinary sweep for the entire path.
+            // Keep that exact construction instead of interpolating its stations.
+            if rigid && ctl.orientation == kernel::SweepOrientation::Perpendicular && ctl.twist == 0.0 && ctl.scale == 1.0 {
+                ctl.rails.clear();
+            }
             // A path through 3D sketch curves: its drawn splines exactly, the rest as points.
             if let Some(path) = points {
                 return regions.iter().map(|r| Ok(tool(r, kernel::sweep_point_path_with(&ss.plane, r, &path, &ctl)?))).collect();
@@ -26423,6 +26437,43 @@ pub(crate) fn rail_polylines(doc: &Document, st: &ModelState, rails: &[crate::Sw
             }
         })
         .collect()
+}
+
+/// Keep analytic rail pieces for the kernel's rigid-motion proof.
+fn analytic_sweep_rails(
+    doc: &Document,
+    st: &ModelState,
+    rails: &[crate::SweepRail],
+    consumer: u64,
+    start: Vec3,
+) -> Result<Option<Vec<Vec<kernel::PathSeg>>>> {
+    if rails.len() > kernel::MAX_LOFT_RAILS {
+        return Err(DocError::Invalid(format!("a loft takes 1…{} guide rails (a sweep one or two)", kernel::MAX_LOFT_RAILS)));
+    }
+    rails
+        .iter()
+        .map(|rail| {
+            if rail.curves.is_empty() {
+                return Err(DocError::Invalid("a guide rail needs its curves".into()));
+            }
+            let mut mapped: Vec<(crate::SketchId, std::rc::Rc<SolvedSketch>)> = Vec::new();
+            for sketch in rail.sketches() {
+                let rs = require_sketch(doc, st, sketch.0, "rail sketch")?;
+                mapped.push((sketch, std::rc::Rc::new(path_in_frame(doc, rs, consumer)?.into_owned())));
+            }
+            let mut curves: Vec<PathCurve> = Vec::with_capacity(rail.curves.len());
+            for entry in &rail.curves {
+                let (sketch, id) = entry.split(rail.sketch);
+                let (_, ss) = mapped.iter().find(|(s, _)| *s == sketch).ok_or_else(|| DocError::Unknown(format!("rail sketch {sketch}")))?;
+                curves.push(PathCurve { ss: ss.clone(), id: id.to_string() });
+            }
+            match path_points(&curves, start)? {
+                Some(_) => Ok(None),
+                None => Ok(Some(path_segments_at(&curves, start, None)?)),
+            }
+        })
+        .collect::<Result<Vec<_>>>()
+        .map(|paths| paths.into_iter().collect())
 }
 
 /// A loft's centerline as path segments in the feature's frame: the chain of its sketch's

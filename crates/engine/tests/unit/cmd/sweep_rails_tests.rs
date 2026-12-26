@@ -277,3 +277,119 @@ fn a_rail_of_curves_from_two_sketches_sweeps_the_same_frustum() {
     let m = measure(&s, "Frustum");
     assert!((m.volume - volume).abs() < 2e-3 * volume, "volume {} vs {volume}", m.volume);
 }
+
+/// Parallel rails must preserve the exact sweep: area 60 times path length
+/// 20 + 40*pi/6 + 20. Joining identical solids preserves that volume too.
+#[test]
+fn parallel_rails_on_a_curved_path_preserve_sweep_and_union_volume() {
+    for fit in ["stretch", "scale"] {
+        let mut s = crate::session();
+        for (name, offset) in [("Path", 0), ("RailR", 10), ("RailL", -10)] {
+            run(&mut s, "sketch.create", json!({"plane": "YZ", "name": name, "offset": offset}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 20]]}));
+            run(
+                &mut s,
+                "sketch.arc.center_point",
+                json!({
+                    "center": [-40, 20], "start": "l1.end",
+                    "end": ["-40 mm + 40 mm * cos(30 deg)", "40 mm"]
+                }),
+            );
+            run(
+                &mut s,
+                "sketch.line",
+                json!({"points": ["a1.end", [
+                    "-40 mm + 40 mm * cos(30 deg) - 20 mm * sin(30 deg)",
+                    "40 mm + 20 mm * cos(30 deg)"
+                ]]}),
+            );
+            run(&mut s, "sketch.solve", json!({}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        for name in ["ProfA", "ProfB"] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": name}));
+            run(
+                &mut s,
+                "sketch.line",
+                json!({"points": [
+                    [-10, -1.5], [10, -1.5], [10, 1.5], [-10, 1.5], [-10, -1.5]
+                ]}),
+            );
+            run(&mut s, "sketch.solve", json!({}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        let expected = 60.0 * (40.0 + 40.0 * PI / 6.0);
+        for (profile, body) in [("ProfA", "SweepA"), ("ProfB", "SweepB")] {
+            let mut params = json!({"sketch": profile, "path_sketch": "Path",
+                "path": ["l1", "a1", "l2"], "operation": "new_body", "body_name": body});
+            if body == "SweepB" {
+                params["rails"] = json!([
+                    {"sketch": "RailR", "curves": ["l1", "a1", "l2"]},
+                    {"sketch": "RailL", "curves": ["l1", "a1", "l2"]}
+                ]);
+                params["rail_fit"] = json!(fit);
+            }
+            run(&mut s, "solid.sweep", params);
+            let m = measure(&s, body);
+            assert!((m.volume - expected).abs() < 1e-3, "{fit} {body}: {} vs {expected}", m.volume);
+        }
+        run(&mut s, "solid.combine", json!({"target": "SweepA", "tools": ["SweepB"]}));
+        let m = measure(&s, "SweepA");
+        assert!((m.volume - expected).abs() < 1e-3, "{fit} union: {} vs {expected}", m.volume);
+    }
+}
+
+/// `sweep-rails-later-steps-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: four
+/// sweeps of a 20 x 3 profile along lines and R40 arcs of 30°, each with rails 10 to both sides,
+/// and a later step picking a wall or an edge of each. 0.69.0 fitted one wall along the whole
+/// path, and opened now the sweeps are marked `rails_sampled` and keep it.
+///
+/// Offset is 1 out on the outer curved wall (radius 41.5) of the path line 20, arc, line 20. By
+/// hand: the sweep's 60 (40 + 40 pi/6), 20 x 40 more over the straight runs, and
+/// 20 (pi/12) (42.5² - 41.5²) over the arc, 4896.46; 0.69.0's sampled wall gives 4896.16. Shell
+/// opens that wall 0.5 thick, Fillet rounds one of its long edges 1 without its tangent chain,
+/// and Flat offsets a flat side 1 on a path of three lines of 10 and two arcs.
+#[test]
+fn later_steps_on_a_railed_sweep_saved_by_0_69_0_keep_their_walls() {
+    let saved =
+        [("Offset", 4896.163926738103, 6), ("Shell", 803.0361911283097, 11), ("Fillet", 3643.1919242724857, 7), ("Flat", 4528.519223352009, 6)];
+    let by_hand = 60.0 * (40.0 + 40.0 * PI / 6.0) + 800.0 + 20.0 * PI / 12.0 * (42.5 * 42.5 - 41.5 * 41.5);
+    assert!((saved[0].1 - by_hand).abs() < 0.5, "{by_hand}");
+    let check = |s: &mut Session| {
+        for (body, volume, faces) in saved {
+            let m = measure(s, body);
+            assert!((m.volume - volume).abs() < 1e-6 * volume, "{body}: {} vs {volume}", m.volume);
+            assert_eq!(face_names(s, body).len(), faces, "{body}");
+        }
+    };
+    let marks = |s: &Session| {
+        s.doc
+            .features
+            .iter()
+            .filter_map(|f| match f.kind {
+                solidcraft_doc::FeatureKind::Sweep { rails_sampled, .. } => Some(rails_sampled),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sweep-rails-later-steps-0.69.0.sc");
+    let mut s = crate::session();
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert_eq!(marks(&s), [true; 4]);
+    check(&mut s);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("differently"), "{said}");
+    // Rebuilt from the design alone, as this build saves it.
+    let mut s2 = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(marks(&s2), [true; 4], "the mark is saved");
+    check(&mut s2);
+    // Rails set as they were keep the mark; another rail fit makes the sweep anew, and says so.
+    let id = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Sweep { .. })).unwrap().id;
+    let rails = run(&mut s, "timeline.inspect", json!({"feature": id}))["definition"]["rails"].clone();
+    let same = run(&mut s, "timeline.edit", json!({"feature": id, "set": {"rails": rails}}));
+    assert!(marks(&s)[0] && same.get("note").is_none(), "{same}");
+    check(&mut s);
+    let moved = run(&mut s, "timeline.edit", json!({"feature": id, "set": {"rail_fit": "stretch"}}));
+    assert_eq!(marks(&s), [false, true, true, true]);
+    assert!(moved["note"].as_str().is_some_and(|n| n.contains("guide rails")), "{moved}");
+}
