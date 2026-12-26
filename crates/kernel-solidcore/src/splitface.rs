@@ -23,6 +23,7 @@ use std::f64::consts::TAU;
 
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
+use solidcore_ops::eval_surface::Form;
 use solidcore_ops::eval_surface::Starts;
 use solidcore_record::brep::{self, Frame, Surface};
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
@@ -946,8 +947,11 @@ impl Measured {
     }
 
     /// The nearest point of the patch to `p` (its parameters kept in the patch's box, a
-    /// periodic one taken round to it), and `p`'s offset along the patch's side there.
-    fn near(&self, p: Vec3) -> Option<(f64, f64)> {
+    /// periodic one taken round to it), and `p`'s offset along the patch's side there. Past a
+    /// cone's tip the nearest point is on the ruling run on through the tip, where the surface's
+    /// own normal is turned round: the side is the cone's own (`ends_at_tip`), or as the
+    /// surface runs on.
+    fn near(&self, p: Vec3, ends_at_tip: bool) -> Option<(f64, f64)> {
         let uv = self.eval.project_with(&self.starts, p, None, f64::INFINITY)?;
         let period = self.eval.domain().period;
         let mut q = [0.0; 2];
@@ -963,9 +967,26 @@ impl Measured {
             }
             q[k] = x.clamp(lo.min(hi), hi.max(lo));
         }
-        let (at, su, sv) = self.eval.derivs(q[0], q[1])?;
+        let (at, mut su, mut sv) = self.eval.derivs(q[0], q[1])?;
+        if let Some(height) = self.short_of_tip(q[1]).filter(|_| ends_at_tip) {
+            (_, su, sv) = self.eval.derivs(q[0], height)?;
+        }
         let n = su.cross(sv).normalized()?;
         Some(((p - at).len(), (p - at).dot(n) * self.sign))
+    }
+
+    /// Where height `v` of a cone is at its tip or past it: a height on the cone itself (its
+    /// radius there is 1 mm), to read the normal at, which is one all along a ruling. `None`
+    /// elsewhere, and on any other surface.
+    fn short_of_tip(&self, v: f64) -> Option<f64> {
+        // A radius no longer than this gives no normal (`normalized` refuses it).
+        const AT_TIP: f64 = 1e-9;
+        match self.eval.form() {
+            Form::Cone { radius_at_origin, slope, .. } if slope != 0.0 && radius_at_origin + v * slope <= AT_TIP => {
+                Some((1.0 - radius_at_origin) / slope)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -994,9 +1015,22 @@ impl ToolSide {
     }
 
     /// The side of `p`: its sign says which, zero on the tool (NaN where it can't be told): the
-    /// offset from the nearest patch along its side.
+    /// offset from the nearest patch along its side. A cone ends at its tip, as it cuts
+    /// ([`smlib_tools`]), so a point past the tip is outside it (#38589).
     pub(crate) fn at(&self, p: Vec3) -> f64 {
-        self.0.iter().filter_map(|m| m.near(p)).min_by(|a, b| a.0.total_cmp(&b.0)).map_or(f64::NAN, |(_, side)| side)
+        self.nearest(p, true)
+    }
+
+    /// [`ToolSide::at`] as the names of a split face's pieces have it ([`split_piece_sides`]): a
+    /// point past a cone's tip is on the side of the cone run on through it. Designs hold those
+    /// names in their picks, and one saved on the piece outside would find the piece inside if
+    /// the side it was named by changed.
+    fn named_at(&self, p: Vec3) -> f64 {
+        self.nearest(p, false)
+    }
+
+    fn nearest(&self, p: Vec3, ends_at_tip: bool) -> f64 {
+        self.0.iter().filter_map(|m| m.near(p, ends_at_tip)).min_by(|a, b| a.0.total_cmp(&b.0)).map_or(f64::NAN, |(_, side)| side)
     }
 }
 
@@ -1034,7 +1068,9 @@ impl Span {
 /// with [`split_faces`]) lies on: the tool's field at a point inside the face, on its surface and
 /// inside its trims (SMLib's `CalculateAnInternalPoint`). Each piece of a split face lies wholly
 /// on one side of every field, so one point says which; a face that lies on a field says nothing,
-/// and nor does any piece about a closed 3D curve that turns no one way about its sweep.
+/// and nor does any piece about a closed 3D curve that turns no one way about its sweep. The
+/// answers name the pieces in saved designs, so past a cone's tip they stay as they were
+/// ([`ToolSide::named_at`]).
 pub fn split_piece_sides(split: &Body, faces: &[usize], tool: &SplitTool) -> Result<PieceSides> {
     let fields: Vec<ToolSide> = cutters(tool, &reach_of(split), Against::Faces { body: split, faces, solid: false })?
         .iter()
@@ -1101,7 +1137,7 @@ pub fn split_piece_sides(split: &Body, faces: &[usize], tool: &SplitTool) -> Res
                     if spans.get(k).is_some_and(|s| s.as_ref().zip(p).is_some_and(|(s, p)| s.passed_by(p))) {
                         return Some(false);
                     }
-                    let side = field.at(p?);
+                    let side = field.named_at(p?);
                     (side.is_finite() && side.abs() > tol).then_some((side > 0.0) == ahead)
                 })
                 .collect()
