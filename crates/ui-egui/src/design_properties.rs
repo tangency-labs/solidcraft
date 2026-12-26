@@ -539,6 +539,30 @@ fn tensor_text(t: &[[f64; 3]; 3]) -> String {
     t.iter().map(|r| r.map(|x| x.to_string()).join("\t")).collect::<Vec<_>>().join("\n")
 }
 
+/// What Copy properties puts on the clipboard (#34347): every row the window shows, one
+/// `label: value` line each in display order, the figures as they read on screen. The inertia
+/// tensor's cells sit on their row's line, tab-separated as Copy matrix separates its rows'.
+fn properties_text(
+    rows: &[(&str, String)],
+    first: Option<(&str, &String)>,
+    together: &[(String, String)],
+    inertia: &[(String, Vec<String>)],
+) -> String {
+    let mut lines: Vec<String> = rows
+        .iter()
+        .map(|(label, value)| {
+            // An empty label is a note the window shows as its own text, not a property.
+            if label.is_empty() { value.clone() } else { format!("{}: {value}", solidcraft_ui_text::tr_label(label)) }
+        })
+        .collect();
+    if let Some((label, value)) = first {
+        lines.push(format!("{label}: {value}"));
+    }
+    lines.extend(together.iter().map(|(name, value)| format!("{name}: {value}")));
+    lines.extend(inertia.iter().map(|(label, cells)| format!("{label}: {}", cells.join("\t"))));
+    lines.join("\n")
+}
+
 /// What an inertia cell reads as: its entry's name from the row's label ("Ixx, Ixy, Ixz") and its
 /// value, or the row's label and the cell's place when the label does not name each cell (the
 /// principal moments).
@@ -786,10 +810,14 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
     let copy = shown_tensor(app, total).map(|t| tensor_text(&t));
     let copy_label = tr!(app, "ui.properties.copy_matrix").to_string();
     let copy_hint = tr!(app, "ui.properties.copy_value").to_string();
+    // Copy properties (#34347): every row at once, in the footer beside Close.
+    let properties = properties_text(&rows, first.as_ref().map(|f| (first_label.as_str(), f)), &together, &inertia);
+    let copy_all_label = tr!(app, "ui.properties.copy_all").to_string();
     let mut copied = false;
     let heading = window_title(&title, &v);
-    let (closed, action) =
-        ui_kit::Window::new(egui::Id::unique("sc_props"), "settings", &heading).actions("", "ui.close", None).show(ctx, true, |ui| {
+    let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_props"), "settings", &heading)
+        .actions("", "ui.close", Some(&copy_all_label))
+        .show(ctx, true, |ui| {
             // Each value copies itself as shown, unit and all, when clicked (#12218).
             for (label, value) in &rows {
                 let label = solidcraft_ui_text::tr_label(label);
@@ -854,6 +882,10 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
         });
     if copied {
         app.set_status(tr!("ui.properties.value_copied"), false);
+    }
+    if action == ui_kit::Action::Apply {
+        ctx.copy_text(properties);
+        app.set_status(tr!("ui.properties.properties_copied"), false);
     }
     if closed || action == ui_kit::Action::Cancel {
         close_object(app);
@@ -1174,6 +1206,54 @@ mod tests {
         for (axis, want) in axes.iter().zip([Vec3::Z, Vec3::X, Vec3::Y]) {
             assert!((*axis - want).len() < 1e-9, "a round pin's axes are the world axes: {axes:?}");
         }
+    }
+
+    #[test]
+    fn copy_properties_lists_every_row_as_label_value_lines_in_display_order() {
+        let rows = [("Mass", "1.000 g".to_string()), ("", "Open surface — no volume".to_string()), ("Area", "600.00 mm²".to_string())];
+        let first = ("First moments".to_string(), "(0, 0, 0) g·mm".to_string());
+        let together = vec![("Motor ×2".to_string(), "1.000 g · 100.000 mm³".to_string())];
+        let inertia = vec![("Ixx, Ixy, Ixz".to_string(), vec!["1.0".to_string(), "0.0".to_string(), "0.0".to_string()])];
+        let text = super::properties_text(&rows, Some((&first.0, &first.1)), &together, &inertia);
+        assert_eq!(
+            text,
+            "Mass: 1.000 g\nOpen surface — no volume\nArea: 600.00 mm²\nFirst moments: (0, 0, 0) g·mm\nMotor ×2: 1.000 g · 100.000 mm³\nIxx, Ixy, Ixz: 1.0\t0.0\t0.0",
+            "one property per line, the unnamed note on its own"
+        );
+    }
+
+    #[test]
+    fn copy_properties_puts_every_shown_row_on_the_clipboard() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 10, "width": 20, "height": 30})).unwrap();
+        h.step(&json!({"start": "component.properties"})).unwrap();
+        // The card settles its size over a few frames: step on the footer button by name.
+        h.frames(3);
+        h.step(&json!({"widget": "Copy properties"})).unwrap();
+        let mut copied = Vec::new();
+        for _ in 0..12 {
+            h.frame();
+            copied.extend(h.output.commands.iter().filter_map(|c| match c {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            }));
+            if !copied.is_empty() {
+                break;
+            }
+        }
+        assert!(
+            !copied.is_empty(),
+            "Copy properties puts the rows on the clipboard: status={:?}, commands={}",
+            h.app.status.as_ref().map(|(text, ..)| text.as_str()),
+            h.output.commands.len(),
+        );
+        let text = copied.last().expect("a copied text");
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines.iter().any(|l| l.starts_with("Area: ")), "{text}");
+        assert!(lines.iter().any(|l| l.starts_with("Moment of inertia: ")), "{text}");
+        assert!(lines.len() >= 5, "every property is on its own line: {text}");
+        assert_eq!(h.app.status.as_ref().map(|(text, ..)| text.as_str()), Some("Properties copied"));
+        assert!(h.app.menu.props.is_some(), "copying leaves the window open");
     }
 
     /// The open card follows the design: a parameter edited (or undo, a script, an agent) under it
