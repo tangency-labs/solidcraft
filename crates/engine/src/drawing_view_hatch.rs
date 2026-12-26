@@ -362,8 +362,9 @@ fn offset_hatch_origin(polygons: &[Region2], angle: f64, spacing_mm: f64) -> Vec
     Vec2::new(x, y)
 }
 
-/// `region` with each loop followed to within [`FLATTEN_MM`] by straight sides, each starting exactly
-/// where the last one ends; a point repeated in a row once.
+/// `region` with each non-circular loop followed to within [`FLATTEN_MM`] by straight sides,
+/// while preserving exact full-circle holes in their canonical single-turn encoding so the
+/// kernel clips them analytically without polygonalization.
 pub(crate) fn polygonal(region: &Region2) -> Region2 {
     let ring = |l: &Loop2| {
         let mut points: Vec<Vec2> = l.polyline(FLATTEN_MM).into_vec();
@@ -373,7 +374,10 @@ pub(crate) fn polygonal(region: &Region2) -> Region2 {
         }
         Loop2::polygon(&points)
     };
-    Region2 { outer: ring(&region.outer), holes: region.holes.iter().map(ring).collect() }
+    let hole = |l: &Loop2| {
+        if let Some((center, radius)) = full_circle(l) { Loop2::circle(center, radius).reversed() } else { ring(l) }
+    };
+    Region2 { outer: ring(&region.outer), holes: region.holes.iter().map(hole).collect() }
 }
 
 /// Whether `region` is narrower than `spacing` everywhere: it would get one hatch line at most.

@@ -9,7 +9,8 @@
 
 use std::cmp::Ordering;
 
-use super::{in_box, intersect, orient, push, Budget, Invalid, Result, Vec2, UNCERTAIN};
+use super::circle::{self, Circle};
+use super::{in_box, intersect, orient, push, Bound, Budget, Invalid, Result, Vec2, UNCERTAIN};
 
 /// Upper bound on AVL tree walk depth. An AVL tree of up to `MAX_INPUT_PIECES`
 /// (8,192) edges has height at most 18; 64 guards against corrupted invariants
@@ -584,13 +585,19 @@ fn compare_at_start(
     }
 }
 
-/// Validates that all loops are simple, mutually disjoint, and that every hole
-/// lies strictly inside `loops[0]` without nesting inside any other hole.
-pub(super) fn validate_loops(loops: &[Vec<Vec2>], budget: &mut Budget) -> Result<()> {
+/// Validates that all polygon loops and circular holes are simple, mutually
+/// disjoint, and that every hole lies strictly inside `loops[0]` without nesting
+/// inside any other hole.
+pub(super) fn validate_loops(
+    loops: &[Vec<Vec2>],
+    circles: &[Circle],
+    budget: &mut Budget,
+) -> Result<()> {
     let mut loop_ccw = Vec::new();
     let mut edges = Vec::new();
     let mut events = Vec::new();
     let mut hole_queries = Vec::new();
+    let mut poly_hole_mins = Vec::new();
 
     for (loop_idx, points) in loops.iter().enumerate() {
         let len = points.len();
@@ -697,7 +704,19 @@ pub(super) fn validate_loops(loops: &[Vec<Vec2>], budget: &mut Budget) -> Result
                     loop_idx,
                 },
             )?;
+            push(&mut poly_hole_mins, min_pt)?;
         }
+    }
+    for (ci, circle) in circles.iter().enumerate() {
+        budget.work(1)?;
+        let hole_id = loops.len().checked_add(ci).ok_or(UNCERTAIN)?;
+        push(
+            &mut hole_queries,
+            HoleQuery {
+                point: circle.center,
+                loop_idx: hole_id,
+            },
+        )?;
     }
 
     // Sort events by (x, kind: Start < Vertical < End, y, edge_id).
@@ -744,6 +763,16 @@ pub(super) fn validate_loops(loops: &[Vec<Vec2>], budget: &mut Budget) -> Result
     while ev_idx < events.len() {
         let sweep_x = events.get(ev_idx).ok_or(UNCERTAIN)?.x;
         let mut prev_vertical: Option<SweepEdge> = None;
+
+        // Resolve any hole queries (such as circle centers) strictly between the
+        // previous sweep x and `sweep_x`, where `tree` holds the exact active set.
+        while let Some(&query) = hole_queries.get(hq_idx) {
+            if query.point.x >= sweep_x {
+                break;
+            }
+            hq_idx += 1;
+            check_hole_query(&tree, &edges, &loop_ccw, query, budget)?;
+        }
 
         // Process all Start, Vertical, then End events at `sweep_x`.
         while let Some(&ev) = events.get(ev_idx) {
@@ -812,33 +841,225 @@ pub(super) fn validate_loops(loops: &[Vec<Vec2>], budget: &mut Budget) -> Result
 
         // At this point all edges ending at `sweep_x` are removed and all edges
         // starting at `sweep_x` are active: the tree holds the exact active set
-        // at `sweep_x + eps`. Resolve every hole whose leftmost vertex is at `sweep_x`.
+        // at `sweep_x + eps`. Resolve every hole whose query point is at `sweep_x`.
         while let Some(&query) = hole_queries.get(hq_idx) {
             if query.point.x != sweep_x {
                 break;
             }
             hq_idx += 1;
-            budget.work(1)?;
-            let Some(pred_id) = tree.strict_predecessor_at(query.point, &edges, budget)? else {
-                return Err(Invalid("hole is not strictly inside outer boundary"));
-            };
-            let pred = *edges.get(pred_id).ok_or(UNCERTAIN)?;
-            let pred_ccw = *loop_ccw.get(pred.loop_idx).ok_or(UNCERTAIN)?;
-            // For a CCW loop, interior lies to the left of directed edge `a -> b`,
-            // which is above a non-vertical edge iff `a.x < b.x`.
-            let interior_above = (pred.a.x < pred.b.x) == pred_ccw;
-            if pred.loop_idx == 0 {
-                if !interior_above {
-                    return Err(Invalid("hole is not strictly inside outer boundary"));
-                }
-            } else if interior_above {
-                return Err(Invalid("holes must not overlap or nest"));
-            }
+            check_hole_query(&tree, &edges, &loop_ccw, query, budget)?;
         }
     }
 
     if hq_idx != hole_queries.len() {
         return Err(Invalid("hole is not strictly inside outer boundary"));
+    }
+
+    if !circles.is_empty() {
+        validate_circles(&edges, &poly_hole_mins, circles, budget)?;
+    }
+    Ok(())
+}
+
+/// Verifies that `query.point` lies strictly inside `outer` and strictly outside
+/// every polygonal hole using the immediate lower active edge in `tree`.
+fn check_hole_query(
+    tree: &ActiveTree,
+    edges: &[SweepEdge],
+    loop_ccw: &[bool],
+    query: HoleQuery,
+    budget: &mut Budget,
+) -> Result<()> {
+    budget.work(1)?;
+    let Some(pred_id) = tree.strict_predecessor_at(query.point, edges, budget)? else {
+        return Err(Invalid("hole is not strictly inside outer boundary"));
+    };
+    let pred = *edges.get(pred_id).ok_or(UNCERTAIN)?;
+    let pred_ccw = *loop_ccw.get(pred.loop_idx).ok_or(UNCERTAIN)?;
+    // For a CCW loop, interior lies to the left of directed edge `a -> b`,
+    // which is above a non-vertical edge iff `a.x < b.x`.
+    let interior_above = (pred.a.x < pred.b.x) == pred_ccw;
+    if pred.loop_idx == 0 {
+        if !interior_above {
+            return Err(Invalid("hole is not strictly inside outer boundary"));
+        }
+    } else if interior_above {
+        return Err(Invalid("holes must not overlap or nest"));
+    }
+    Ok(())
+}
+
+/// Conservative bounding box of one circular hole, computed with certified `Bound`
+/// arithmetic so no near-touching pair is ever pruned.
+#[derive(Clone, Copy)]
+struct CircleBox {
+    idx: usize,
+    x_lo: f64,
+    x_hi: f64,
+    y_lo: f64,
+    y_hi: f64,
+}
+
+/// Validates pairwise circle-circle disjointness, circle-polygon edge disjointness,
+/// and non-nesting of polygonal holes inside circular holes via sweep-and-prune.
+fn validate_circles(
+    edges: &[SweepEdge],
+    poly_hole_mins: &[Vec2],
+    circles: &[Circle],
+    budget: &mut Budget,
+) -> Result<()> {
+    let mut boxes = Vec::new();
+    let mut min_cx = f64::INFINITY;
+    let mut max_cx = f64::NEG_INFINITY;
+    let mut min_cy = f64::INFINITY;
+    let mut max_cy = f64::NEG_INFINITY;
+    for (idx, &c) in circles.iter().enumerate() {
+        budget.work(1)?;
+        let cx = Bound::point(c.center.x)?;
+        let cy = Bound::point(c.center.y)?;
+        let r = Bound::point(c.radius)?;
+        min_cx = min_cx.min(c.center.x);
+        max_cx = max_cx.max(c.center.x);
+        min_cy = min_cy.min(c.center.y);
+        max_cy = max_cy.max(c.center.y);
+        push(
+            &mut boxes,
+            CircleBox {
+                idx,
+                x_lo: cx.sub(r)?.lo,
+                x_hi: cx.add(r)?.hi,
+                y_lo: cy.sub(r)?.lo,
+                y_hi: cy.add(r)?.hi,
+            },
+        )?;
+    }
+
+    // 1. Pairwise circle-circle disjointness along the wider spread axis.
+    let sweep_y = (max_cy - min_cy) > (max_cx - min_cx);
+    merge_sort(&mut boxes, budget, |a, b| {
+        let (a_lo, b_lo) = if sweep_y {
+            (a.y_lo, b.y_lo)
+        } else {
+            (a.x_lo, b.x_lo)
+        };
+        let ord = a_lo.partial_cmp(&b_lo).ok_or(UNCERTAIN)?;
+        Ok(ord.then_with(|| a.idx.cmp(&b.idx)).is_lt())
+    })?;
+    for i in 0..boxes.len() {
+        let bi = *boxes.get(i).ok_or(UNCERTAIN)?;
+        let ci = *circles.get(bi.idx).ok_or(UNCERTAIN)?;
+        let i_hi = if sweep_y { bi.y_hi } else { bi.x_hi };
+        for j in (i + 1)..boxes.len() {
+            let bj = *boxes.get(j).ok_or(UNCERTAIN)?;
+            let j_lo = if sweep_y { bj.y_lo } else { bj.x_lo };
+            if j_lo > i_hi {
+                break;
+            }
+            budget.work(1)?;
+            let ortho_overlap = if sweep_y {
+                bj.x_lo <= bi.x_hi && bj.x_hi >= bi.x_lo
+            } else {
+                bj.y_lo <= bi.y_hi && bj.y_hi >= bi.y_lo
+            };
+            if ortho_overlap {
+                let cj = *circles.get(bj.idx).ok_or(UNCERTAIN)?;
+                circle::disjoint_circles(ci, cj, budget)?;
+            }
+        }
+    }
+
+    // 2. Circle vs. polygon edge disjointness via X-interval sweep.
+    if sweep_y {
+        merge_sort(&mut boxes, budget, |a, b| {
+            let ord = a.x_lo.partial_cmp(&b.x_lo).ok_or(UNCERTAIN)?;
+            Ok(ord.then_with(|| a.idx.cmp(&b.idx)).is_lt())
+        })?;
+    }
+    let mut edge_boxes = Vec::new();
+    for (idx, e) in edges.iter().enumerate() {
+        budget.work(1)?;
+        push(
+            &mut edge_boxes,
+            (
+                idx,
+                e.a.x.min(e.b.x),
+                e.a.x.max(e.b.x),
+                e.a.y.min(e.b.y),
+                e.a.y.max(e.b.y),
+            ),
+        )?;
+    }
+    merge_sort(&mut edge_boxes, budget, |a, b| {
+        let ord = a.1.partial_cmp(&b.1).ok_or(UNCERTAIN)?;
+        Ok(ord.then_with(|| a.0.cmp(&b.0)).is_lt())
+    })?;
+    let mut active_edges: Vec<usize> = Vec::new();
+    let mut next_edge = 0usize;
+    for cb in &boxes {
+        while let Some(&eb) = edge_boxes.get(next_edge) {
+            if eb.1 > cb.x_hi {
+                break;
+            }
+            budget.work(1)?;
+            push(&mut active_edges, next_edge)?;
+            next_edge = next_edge.checked_add(1).ok_or(UNCERTAIN)?;
+        }
+        let c = *circles.get(cb.idx).ok_or(UNCERTAIN)?;
+        let mut write = 0usize;
+        for read in 0..active_edges.len() {
+            budget.work(1)?;
+            let eb_idx = *active_edges.get(read).ok_or(UNCERTAIN)?;
+            let eb = *edge_boxes.get(eb_idx).ok_or(UNCERTAIN)?;
+            if eb.2 < cb.x_lo {
+                continue;
+            }
+            *active_edges.get_mut(write).ok_or(UNCERTAIN)? = eb_idx;
+            write += 1;
+            if eb.3 <= cb.y_hi && eb.4 >= cb.y_lo {
+                let e = *edges.get(eb.0).ok_or(UNCERTAIN)?;
+                circle::disjoint_circle_segment(c, e.a, e.b, budget)?;
+            }
+        }
+        active_edges.truncate(write);
+    }
+
+    // 3. Ensure no polygonal hole is nested inside any circular hole.
+    if !poly_hole_mins.is_empty() {
+        let mut pts = Vec::new();
+        for &p in poly_hole_mins {
+            push(&mut pts, p)?;
+        }
+        merge_sort(&mut pts, budget, lex_less)?;
+        let mut active_circles: Vec<usize> = Vec::new();
+        let mut next_circle = 0usize;
+        for p in pts {
+            while let Some(&cb) = boxes.get(next_circle) {
+                if cb.x_lo > p.x {
+                    break;
+                }
+                budget.work(1)?;
+                push(&mut active_circles, next_circle)?;
+                next_circle = next_circle.checked_add(1).ok_or(UNCERTAIN)?;
+            }
+            let mut write = 0usize;
+            for read in 0..active_circles.len() {
+                budget.work(1)?;
+                let cb_idx = *active_circles.get(read).ok_or(UNCERTAIN)?;
+                let cb = *boxes.get(cb_idx).ok_or(UNCERTAIN)?;
+                if cb.x_hi < p.x {
+                    continue;
+                }
+                *active_circles.get_mut(write).ok_or(UNCERTAIN)? = cb_idx;
+                write += 1;
+                if p.y >= cb.y_lo && p.y <= cb.y_hi {
+                    let c = *circles.get(cb.idx).ok_or(UNCERTAIN)?;
+                    if !circle::point_strictly_outside(p, c, budget)? {
+                        return Err(Invalid("holes must not overlap or nest"));
+                    }
+                }
+            }
+            active_circles.truncate(write);
+        }
     }
     Ok(())
 }

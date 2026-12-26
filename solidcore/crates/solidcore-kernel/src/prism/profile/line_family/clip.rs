@@ -325,7 +325,10 @@ pub(super) struct PreparedRegion {
 
 #[derive(Debug)]
 enum PreparedShape {
-    Polygon(Vec<Vec<Vec2>>),
+    Polygonal {
+        loops: Vec<Vec<Vec2>>,
+        circles: Vec<circle::Circle>,
+    },
     Circular(circle::CircularRegion),
 }
 
@@ -336,14 +339,22 @@ impl PreparedRegion {
                 shape: PreparedShape::Circular(circle::CircularRegion::new(region, budget)?),
             });
         }
-        if region.holes.len() > Limits::default().input_pieces / 3 {
+        // A canonical full-turn circular hole is a single piece, so bound hole count
+        // by `input_pieces` rather than `input_pieces / 3`; total pieces are enforced below.
+        if region.holes.len() > Limits::default().input_pieces {
             return Err(Invalid("too many region holes"));
         }
         let mut loops = Vec::new();
-        for boundary in region.loops() {
+        let mut circles = Vec::new();
+        for (loop_index, boundary) in region.loops().enumerate() {
             let n = boundary.segs.len();
             budget.input_pieces(n)?;
             budget.work(n)?;
+            if loop_index > 0 && matches!(boundary.segs.first(), Some(Seg2::Arc { .. })) {
+                let circle = circle::Circle::new(boundary, budget)?;
+                push(&mut circles, circle)?;
+                continue;
+            }
             if n < 3 {
                 return Err(Invalid("a polygon loop needs at least three edges"));
             }
@@ -370,9 +381,9 @@ impl PreparedRegion {
         if loops.is_empty() {
             return Err(Invalid("missing outer boundary"));
         }
-        sweep::validate_loops(&loops, budget)?;
+        sweep::validate_loops(&loops, &circles, budget)?;
         Ok(Self {
-            shape: PreparedShape::Polygon(loops),
+            shape: PreparedShape::Polygonal { loops, circles },
         })
     }
 
@@ -391,8 +402,8 @@ impl PreparedRegion {
     /// Encloses the complete boundary's normal range, including extremal candidates.
     #[cfg(test)]
     pub fn normal_bounds(&self, frame: &Frame, budget: &mut Budget) -> Result<(f64, f64)> {
-        let loops = match &self.shape {
-            PreparedShape::Polygon(loops) => loops,
+        let (loops, circles) = match &self.shape {
+            PreparedShape::Polygonal { loops, circles } => (loops, circles),
             PreparedShape::Circular(region) => return region.normal_bounds(frame, budget),
         };
         let mut lo = f64::INFINITY;
@@ -404,6 +415,11 @@ impl PreparedRegion {
                 lo = lo.min(h.lo);
                 hi = hi.max(h.hi);
             }
+        }
+        for &c in circles {
+            let (c_lo, c_hi) = c.normal_bounds(frame, budget)?;
+            lo = lo.min(c_lo);
+            hi = hi.max(c_hi);
         }
         let bounds = Bound::new(lo, hi)?;
         Ok((bounds.lo, bounds.hi))
@@ -430,8 +446,8 @@ impl PreparedRegion {
 
     #[cfg(test)]
     fn clip_line(&self, line: &Line<'_>, budget: &mut Budget) -> Result<ClippedLine> {
-        let loops = match &self.shape {
-            PreparedShape::Polygon(loops) => loops,
+        let (loops, circles) = match &self.shape {
+            PreparedShape::Polygonal { loops, circles } => (loops, circles),
             PreparedShape::Circular(region) => return region.clip(line, budget),
         };
         let mut events = Vec::new();
@@ -542,8 +558,21 @@ impl PreparedRegion {
             }
             base = base.checked_add(points.len()).ok_or(UNCERTAIN)?;
         }
+        for (i, &c) in circles.iter().enumerate() {
+            c.events_with_site(line, i, Site::Enclosed, Site::Enclosed, &mut events, budget)?;
+        }
         sweep(events, line.frame.tangent, budget)
     }
+}
+
+/// One circular hole pre-projected into a `LineFamily`'s `Frame`, with certified
+/// conservative normal bounds `[h_lo, h_hi]` for monotone scanline filtering.
+#[derive(Clone, Copy)]
+struct ProjectedCircle {
+    circle: circle::Circle,
+    boundary: usize,
+    h_lo: f64,
+    h_hi: f64,
 }
 
 /// One polygon edge pre-projected into a `LineFamily`'s `Frame`, with certified
@@ -571,10 +600,13 @@ pub(super) struct PreparedFamily<'a> {
 }
 
 enum PreparedFamilyState<'a> {
-    Polygon {
+    Polygonal {
         edges: Vec<ProjectedEdge>,
         active: Vec<usize>,
         next_edge: usize,
+        circles: Vec<ProjectedCircle>,
+        active_circles: Vec<usize>,
+        next_circle: usize,
         ascending: bool,
     },
     Circular(&'a circle::CircularRegion),
@@ -598,7 +630,7 @@ impl<'a> PreparedFamily<'a> {
                     state: PreparedFamilyState::Circular(circular),
                 })
             }
-            PreparedShape::Polygon(loops) => {
+            PreparedShape::Polygonal { loops, circles } => {
                 let mut edges = Vec::new();
                 let mut lo = f64::INFINITY;
                 let mut hi = f64::NEG_INFINITY;
@@ -637,29 +669,63 @@ impl<'a> PreparedFamily<'a> {
                     }
                     base = base.checked_add(len).ok_or(UNCERTAIN)?;
                 }
+                let mut proj_circles = Vec::new();
+                for (boundary, &c) in circles.iter().enumerate() {
+                    let (h_lo, h_hi) = c.normal_bounds(&frame, budget)?;
+                    lo = lo.min(h_lo);
+                    hi = hi.max(h_hi);
+                    push(
+                        &mut proj_circles,
+                        ProjectedCircle {
+                            circle: c,
+                            boundary,
+                            h_lo,
+                            h_hi,
+                        },
+                    )?;
+                }
                 let bounds = Bound::new(lo, hi)?;
                 if ascending {
                     sweep::merge_sort(&mut edges, budget, |a, b| {
                         Ok(a.h_lo
-                            .total_cmp(&b.h_lo)
+                            .partial_cmp(&b.h_lo)
+                            .ok_or(UNCERTAIN)?
                             .then_with(|| a.a_key.cmp(&b.a_key))
+                            .is_lt())
+                    })?;
+                    sweep::merge_sort(&mut proj_circles, budget, |a, b| {
+                        Ok(a.h_lo
+                            .partial_cmp(&b.h_lo)
+                            .ok_or(UNCERTAIN)?
+                            .then_with(|| a.boundary.cmp(&b.boundary))
                             .is_lt())
                     })?;
                 } else {
                     sweep::merge_sort(&mut edges, budget, |a, b| {
                         Ok(b.h_hi
-                            .total_cmp(&a.h_hi)
+                            .partial_cmp(&a.h_hi)
+                            .ok_or(UNCERTAIN)?
                             .then_with(|| a.a_key.cmp(&b.a_key))
+                            .is_lt())
+                    })?;
+                    sweep::merge_sort(&mut proj_circles, budget, |a, b| {
+                        Ok(b.h_hi
+                            .partial_cmp(&a.h_hi)
+                            .ok_or(UNCERTAIN)?
+                            .then_with(|| a.boundary.cmp(&b.boundary))
                             .is_lt())
                     })?;
                 }
                 Ok(Self {
                     frame,
                     normal_bounds: (bounds.lo, bounds.hi),
-                    state: PreparedFamilyState::Polygon {
+                    state: PreparedFamilyState::Polygonal {
                         edges,
                         active: Vec::new(),
                         next_edge: 0,
+                        circles: proj_circles,
+                        active_circles: Vec::new(),
+                        next_circle: 0,
                         ascending,
                     },
                 })
@@ -672,18 +738,21 @@ impl<'a> PreparedFamily<'a> {
         self.normal_bounds
     }
 
-    /// Clips the next monotone normal offset against only the active edges whose
-    /// certified `[h_lo, h_hi]` interval overlaps `offset`.
+    /// Clips the next monotone normal offset against only the active edges and
+    /// circular holes whose certified `[h_lo, h_hi]` interval overlaps `offset`.
     pub fn clip_parameter(&mut self, offset: Param, budget: &mut Budget) -> Result<ClippedLine> {
         budget.work(1)?;
         let line = Line::new(&self.frame, Exact::parameter(offset)?)?;
         let offset = line.offset;
         match &mut self.state {
             PreparedFamilyState::Circular(circular) => circular.clip(&line, budget),
-            PreparedFamilyState::Polygon {
+            PreparedFamilyState::Polygonal {
                 edges,
                 active,
                 next_edge,
+                circles,
+                active_circles,
+                next_circle,
                 ascending,
             } => {
                 // Admit all edges whose leading bound has reached `offset`.
@@ -826,6 +895,47 @@ impl<'a> PreparedFamily<'a> {
                     }
                 }
                 active.truncate(write);
+
+                // Admit and clip active circular holes whose `[h_lo, h_hi]` straddles `offset`.
+                while let Some(pc) = circles.get(*next_circle) {
+                    let entered = if *ascending {
+                        pc.h_lo <= offset.hi
+                    } else {
+                        pc.h_hi >= offset.lo
+                    };
+                    if !entered {
+                        break;
+                    }
+                    budget.work(1)?;
+                    push(active_circles, *next_circle)?;
+                    *next_circle = next_circle.checked_add(1).ok_or(UNCERTAIN)?;
+                }
+                let mut cwrite = 0usize;
+                for read in 0..active_circles.len() {
+                    budget.work(1)?;
+                    let idx = *active_circles.get(read).ok_or(UNCERTAIN)?;
+                    let pc = *circles.get(idx).ok_or(UNCERTAIN)?;
+                    let still_active = if *ascending {
+                        pc.h_hi >= offset.lo
+                    } else {
+                        pc.h_lo <= offset.hi
+                    };
+                    if !still_active {
+                        continue;
+                    }
+                    *active_circles.get_mut(cwrite).ok_or(UNCERTAIN)? = idx;
+                    cwrite += 1;
+                    pc.circle.events_with_site(
+                        &line,
+                        pc.boundary,
+                        Site::Enclosed,
+                        Site::Enclosed,
+                        &mut events,
+                        budget,
+                    )?;
+                }
+                active_circles.truncate(cwrite);
+
                 sweep(events, line.frame.tangent, budget)
             }
         }
@@ -1128,6 +1238,9 @@ enum Site {
     /// A contact with one of a region's concentric circles, by its place among
     /// them along the line: a wider circle is met before and after a narrower one.
     Circle(i8),
+    /// A contact with a non-concentric circular hole, ordered by its enclosure
+    /// (and left-before-right root identity within the same circle).
+    Enclosed,
 }
 
 const UNORDERED: Invalid = Invalid("unresolved boundary contact ordering");
@@ -1148,7 +1261,7 @@ fn side_of(site: Site, below: Vec2, above: Vec2) -> Result<Option<i8>> {
     let (p, q) = match site {
         Site::Point(p) => (p, p),
         Site::Crossing { below: p, above: q } => (p, q),
-        Site::Circle(_) => return Err(UNORDERED),
+        Site::Circle(_) | Site::Enclosed => return Err(UNORDERED),
     };
     let (sp, sq) = (orient(below, above, p)?, orient(below, above, q)?);
     Ok((sp * sq >= 0 && sp + sq != 0).then(|| (sp + sq).signum()))
@@ -1160,6 +1273,11 @@ fn side_of(site: Site, below: Vec2, above: Vec2) -> Result<Option<i8>> {
 /// before that crossing. Two edges that do not cross have one that keeps to a
 /// side of the other's line, and prepared regions have no other edges.
 fn exactly_before(a: Event, b: Event, tangent: Vec2) -> Result<bool> {
+    if let (Key::Circle(ba, ra), Key::Circle(bb, rb)) = (a.key, b.key) {
+        if ba == bb {
+            return Ok(ra < rb);
+        }
+    }
     match (a.site, b.site) {
         (Site::Point(p), Site::Point(q)) => return Ok(before_on_line(p, q, tangent)),
         (Site::Circle(a), Site::Circle(b)) => return Ok(a < b),

@@ -7,14 +7,14 @@ use crate::prism::profile::line_family::support::HatchSeg;
 use crate::prism::profile::Loop2;
 
 use super::{
-    event, product, sweep, Bound, Budget, ClippedLine, Event, Exact, Frame, Invalid, Key, Line,
-    Region2, Result, Seg2, Site, Vec2, MAX_LENGTH_MM, UNCERTAIN,
+    difference, event, product, sum, sweep, Bound, Budget, ClippedLine, Event, Exact, Frame,
+    Invalid, Key, Line, Region2, Result, Seg2, Site, Vec2, MAX_LENGTH_MM, UNCERTAIN,
 };
 
 #[derive(Clone, Copy, Debug)]
-struct Circle {
-    center: Vec2,
-    radius: f64,
+pub(super) struct Circle {
+    pub(super) center: Vec2,
+    pub(super) radius: f64,
 }
 
 #[derive(Debug)]
@@ -76,7 +76,7 @@ impl CircularRegion {
 }
 
 impl Circle {
-    fn new(boundary: &Loop2, budget: &mut Budget) -> Result<Self> {
+    pub(super) fn new(boundary: &Loop2, budget: &mut Budget) -> Result<Self> {
         budget.work(1)?;
         let (center, radius) = match boundary.segs.as_slice() {
             [one @ Seg2::Arc {
@@ -142,19 +142,50 @@ impl Circle {
         Ok(Self { center, radius })
     }
 
-    fn scaled_radius_squared(self, frame: &Frame) -> Result<Bound> {
+    pub(super) fn scaled_radius_squared(self, frame: &Frame) -> Result<Bound> {
         // The represented u and u.perp are orthogonal but need not have unit
         // length. In this frame (t-tc)^2 + (h-hc)^2 = radius^2 / (u dot u).
         product(self.radius, self.radius)?.div(frame.norm_squared)
     }
 
+    /// Certified normal interval `[h_lo, h_hi]` of this circle in `frame`.
+    pub(super) fn normal_bounds(self, frame: &Frame, budget: &mut Budget) -> Result<(f64, f64)> {
+        budget.work(1)?;
+        let (_, height) = frame.project(self.center)?;
+        budget.work(1)?;
+        let radius = square_root(self.scaled_radius_squared(frame)?, budget)?;
+        budget.work(1)?;
+        Ok((height.sub(radius)?.lo, height.add(radius)?.hi))
+    }
+
     /// The contacts of `line` with this circle, the region's `boundary`. `place` orders them
-    /// among the region's circles ([`Site::Circle`]): larger for a wider circle.
-    fn events(
+    /// among concentric circles (`Site::Circle`); pass `None` for non-concentric circular holes
+    /// (`Site::Enclosed`).
+    pub(super) fn events(
         self,
         line: &Line<'_>,
         boundary: usize,
         place: i8,
+        events: &mut Vec<Event>,
+        budget: &mut Budget,
+    ) -> Result<()> {
+        self.events_with_site(
+            line,
+            boundary,
+            Site::Circle(-place),
+            Site::Circle(place),
+            events,
+            budget,
+        )
+    }
+
+    /// Emits contact events for `self` against `line` using explicit left/right `Site` tags.
+    pub(super) fn events_with_site(
+        self,
+        line: &Line<'_>,
+        boundary: usize,
+        left_site: Site,
+        right_site: Site,
         events: &mut Vec<Event>,
         budget: &mut Budget,
     ) -> Result<()> {
@@ -185,7 +216,7 @@ impl Circle {
                     key: Key::Circle(boundary, 0),
                     toggle: false,
                     boundary: 0,
-                    site: Site::Circle(-place),
+                    site: left_site,
                 },
                 budget,
             ),
@@ -203,7 +234,7 @@ impl Circle {
                         key: Key::Circle(boundary, 0),
                         toggle: true,
                         boundary: 0,
-                        site: Site::Circle(-place),
+                        site: left_site,
                     },
                     budget,
                 )?;
@@ -214,13 +245,153 @@ impl Circle {
                         key: Key::Circle(boundary, 1),
                         toggle: true,
                         boundary: 0,
-                        site: Site::Circle(place),
+                        site: right_site,
                     },
                     budget,
                 )
             }
             _ => Err(UNCERTAIN),
         }
+    }
+}
+
+/// Evaluates the exact sign of `(a.x - b.x)^2 + (a.y - b.y)^2 - r_sum_or_diff^2`.
+/// Uses fast `Bound` interval arithmetic first and falls back to `Exact` expansion
+/// arithmetic only when the interval straddles zero.
+fn dist_sq_minus_sq_sign(p: Vec2, q: Vec2, r1: f64, r2: f64, budget: &mut Budget) -> Result<i8> {
+    budget.work(1)?;
+    let dx = difference(p.x, q.x)?;
+    let dy = difference(p.y, q.y)?;
+    let r = sum(r1, r2)?;
+    let fast = dx.mul(dx)?.add(dy.mul(dy)?)?.sub(r.mul(r)?)?;
+    if let Ok(sign) = fast.sign() {
+        return Ok(sign);
+    }
+    budget.work(1)?;
+    let ex = Exact::sum(&[p.x, -q.x])?;
+    let ey = Exact::sum(&[p.y, -q.y])?;
+    let er = Exact::sum(&[r1, r2])?;
+    Exact::product(&ex, &ex)?
+        .plus_product(&ey, &ey)?
+        .plus_product(&er.clone().neg(), &er)?
+        .bound()?
+        .sign()
+}
+
+/// Certifies that two circular holes `a` and `b` are strictly exterior to each
+/// other (`||c1 - c2||^2 > (r1 + r2)^2`), distinguishing nesting from boundary touch.
+pub(super) fn disjoint_circles(a: Circle, b: Circle, budget: &mut Budget) -> Result<()> {
+    if dist_sq_minus_sq_sign(a.center, b.center, a.radius, b.radius, budget)? > 0 {
+        return Ok(());
+    }
+    if dist_sq_minus_sq_sign(a.center, b.center, a.radius, -b.radius, budget)? < 0 {
+        return Err(Invalid("holes must not overlap or nest"));
+    }
+    Err(Invalid("region boundaries touch or intersect"))
+}
+
+/// Returns `true` iff `p` lies strictly outside circle `c` (`||p - c||^2 > r^2`).
+pub(super) fn point_strictly_outside(p: Vec2, c: Circle, budget: &mut Budget) -> Result<bool> {
+    Ok(dist_sq_minus_sq_sign(p, c.center, c.radius, 0.0, budget)? > 0)
+}
+
+/// Certifies that circle `c` is strictly disjoint from closed line segment `a -> b`
+/// using exact polynomial inequalities (no division or square root).
+pub(super) fn disjoint_circle_segment(
+    c: Circle,
+    a: Vec2,
+    b: Vec2,
+    budget: &mut Budget,
+) -> Result<()> {
+    budget.work(1)?;
+    // Conservative bounding-box rejection before exact polynomial evaluation.
+    let cx = Bound::point(c.center.x)?;
+    let cy = Bound::point(c.center.y)?;
+    let r = Bound::point(c.radius)?;
+    let c_x_lo = cx.sub(r)?.lo;
+    let c_x_hi = cx.add(r)?.hi;
+    let c_y_lo = cy.sub(r)?.lo;
+    let c_y_hi = cy.add(r)?.hi;
+    if a.x.max(b.x) < c_x_lo
+        || a.x.min(b.x) > c_x_hi
+        || a.y.max(b.y) < c_y_lo
+        || a.y.min(b.y) > c_y_hi
+    {
+        return Ok(());
+    }
+
+    let vx = difference(b.x, a.x)?;
+    let vy = difference(b.y, a.y)?;
+    let wx = difference(c.center.x, a.x)?;
+    let wy = difference(c.center.y, a.y)?;
+    let t_num_sign = if let Ok(s) = vx.mul(wx)?.add(vy.mul(wy)?)?.sign() {
+        s
+    } else {
+        budget.work(1)?;
+        let evx = Exact::sum(&[b.x, -a.x])?;
+        let evy = Exact::sum(&[b.y, -a.y])?;
+        let ewx = Exact::sum(&[c.center.x, -a.x])?;
+        let ewy = Exact::sum(&[c.center.y, -a.y])?;
+        Exact::product(&evx, &ewx)?
+            .plus_product(&evy, &ewy)?
+            .bound()?
+            .sign()?
+    };
+    if t_num_sign <= 0 {
+        if point_strictly_outside(a, c, budget)? {
+            return Ok(());
+        }
+        return Err(Invalid("region boundaries touch or intersect"));
+    }
+
+    // Check `t_num >= v_sq` equivalently via `(c - b) · (b - a) >= 0`.
+    let wbx = difference(c.center.x, b.x)?;
+    let wby = difference(c.center.y, b.y)?;
+    let end_sign = if let Ok(s) = vx.mul(wbx)?.add(vy.mul(wby)?)?.sign() {
+        s
+    } else {
+        budget.work(1)?;
+        let evx = Exact::sum(&[b.x, -a.x])?;
+        let evy = Exact::sum(&[b.y, -a.y])?;
+        let ewbx = Exact::sum(&[c.center.x, -b.x])?;
+        let ewby = Exact::sum(&[c.center.y, -b.y])?;
+        Exact::product(&evx, &ewbx)?
+            .plus_product(&evy, &ewby)?
+            .bound()?
+            .sign()?
+    };
+    if end_sign >= 0 {
+        if point_strictly_outside(b, c, budget)? {
+            return Ok(());
+        }
+        return Err(Invalid("region boundaries touch or intersect"));
+    }
+
+    // Closest point lies strictly inside `a -> b`: test `(v x w)^2 > r^2 * (v · v)`.
+    let cross = vx.mul(wy)?.sub(vy.mul(wx)?)?;
+    let v_sq = vx.mul(vx)?.add(vy.mul(vy)?)?;
+    let r_sq = product(c.radius, c.radius)?;
+    let sep_sign = if let Ok(s) = cross.mul(cross)?.sub(r_sq.mul(v_sq)?)?.sign() {
+        s
+    } else {
+        budget.work(1)?;
+        let evx = Exact::sum(&[b.x, -a.x])?;
+        let evy = Exact::sum(&[b.y, -a.y])?;
+        let ewx = Exact::sum(&[c.center.x, -a.x])?;
+        let ewy = Exact::sum(&[c.center.y, -a.y])?;
+        let ecross = Exact::product(&evx, &ewy)?.plus_product(&evy.clone().neg(), &ewx)?;
+        let ev_sq = Exact::product(&evx, &evx)?.plus_product(&evy, &evy)?;
+        let er = Exact::sum(&[c.radius])?;
+        let er_sq = Exact::product(&er, &er)?;
+        Exact::product(&ecross, &ecross)?
+            .plus_product(&er_sq.neg(), &ev_sq)?
+            .bound()?
+            .sign()?
+    };
+    if sep_sign > 0 {
+        Ok(())
+    } else {
+        Err(Invalid("region boundaries touch or intersect"))
     }
 }
 
