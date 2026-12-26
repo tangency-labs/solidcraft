@@ -512,6 +512,29 @@ fn a_freecad_file_with_a_drawing_of_its_body_opens() {
     assert_eq!(notes(&native_cad_design(BRACKET_FCSTD, "bracket.FCStd").unwrap()), 0);
 }
 
+/// The window names only an import's first warning, so the note about the drawings comes before
+/// the others: beside loose edges that were left out, and beside a sketch's constraint that was.
+#[test]
+fn the_note_about_freecad_drawings_comes_first() {
+    let first = |warnings: &[String], other: &str| {
+        assert!(warnings.iter().any(|w| w.contains(other)), "no other warning to come before: {warnings:?}");
+        assert!(warnings[0].contains("drawings are not imported"), "{warnings:?}");
+    };
+    let loose = crate::with_drawing_views(LOOSE_BLOCK_FCSTD, "LooseBlock");
+    first(&native_cad_to_step(&loose, "loose.FCStd").unwrap().1, "2 loose edges and points");
+    for reader in READERS {
+        first(&read(&loose, "loose.FCStd", reader).warnings, "2 loose edges and points");
+    }
+    // The profile's first vertical line called horizontal: the others hold the outline as it is, so
+    // that constraint is left out.
+    let odd = crate::with_document_xml(&crate::bracket_with_drawing_views(), |xml| {
+        assert!(xml.contains(r#"MetaData="" Type="3""#));
+        xml.replacen(r#"MetaData="" Type="3""#, r#"MetaData="" Type="2""#, 1)
+    });
+    let design = native_cad_design(&odd, "bracket.FCStd").unwrap();
+    first(&design.warnings, "5 of its 6 constraints came over");
+}
+
 /// A PartDesign file's solids are its bodies' own shapes: FreeCAD keeps each pad's, pocket's and
 /// tool's shape hidden in the file, and those are not imported (they were before).
 #[test]
