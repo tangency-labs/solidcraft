@@ -2172,7 +2172,7 @@ impl ArenaPair<'_> {
     /// Runs the edit `f` of `brep`'s B-rep with the adapter's records and attributes,
     /// notifying through that B-rep's context under its notification keys (as
     /// `brep_glue_edges_general`).
-    fn with_edit_env<R>(
+    pub(super) fn with_edit_env<R>(
         &mut self,
         brep: H,
         f: impl FnOnce(&mut Brep, &mut ed::NotifyEnv<'_>) -> crate::Result<R>,

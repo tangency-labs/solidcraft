@@ -451,6 +451,21 @@ pub trait ManifoldIntersector {
         from: (EdgeId, EdgeId),
         to: (EdgeId, EdgeId),
     ) -> Result<()>;
+    /// Not upstream (solidcraft#39657): closes the tips thinner than the tolerance that the faces
+    /// of the B-rep, or of the other one (`in_other`), have at its common vertex `vertex`
+    /// ([`crate::boolean::merge::sliver_tips`]), and splits those whose loop runs through it round
+    /// two areas; whether there was one. The edges of `common`
+    /// stay.
+    fn close_sliver_tips_at(
+        &mut self,
+        kernels: &mut BooleanKernels<'_>,
+        primary: &mut Brep,
+        other: &mut Brep,
+        attributes: &mut AttributeStore,
+        in_other: bool,
+        vertex: VertexId,
+        common: &BTreeSet<EdgeId>,
+    ) -> Result<bool>;
     /// Reset `m_bTopologyDeleted` before attempting to close a single vertex.
     fn clear_topology_deleted(&mut self);
     /// Current `m_bTopologyDeleted`, including changes during a failed close.
@@ -1658,6 +1673,32 @@ fn mark_edges_beside_common(
             state
                 .other_marks
                 .mark(kernels.other(), Entity::Edge(beside), other_mark);
+        }
+    }
+    Ok(())
+}
+
+/// Not upstream (solidcraft#39657): closes the tips thinner than the tolerance that the faces of
+/// either operand have at a common vertex, which the floods would go over, and splits the faces a
+/// tip left whole
+/// ([`crate::boolean::merge::sliver_tips`]).
+fn close_sliver_tips(
+    kernels: &mut BooleanKernels<'_>,
+    primary: &mut Brep,
+    other: &mut Brep,
+    state: &ManifoldState,
+    intersector: &mut impl ManifoldIntersector,
+    attributes: &mut AttributeStore,
+) -> Result<()> {
+    // the edges of the B-rep the intersection made stay too: post-processing goes over them
+    let common = state.edges.iter().chain(&state.intersection_edges);
+    let common: BTreeSet<EdgeId> = common.copied().collect();
+    let other_common: BTreeSet<EdgeId> = state.other_edges.iter().copied().collect();
+    for (&v, &ov) in state.vertices.iter().zip(&state.other_vertices) {
+        kernels.primary.check_cancelled(OP)?;
+        for (in_other, at, edges) in [(false, v, &common), (true, ov, &other_common)] {
+            intersector
+                .close_sliver_tips_at(kernels, primary, other, attributes, in_other, at, edges)?;
         }
     }
     Ok(())
@@ -4776,6 +4817,7 @@ fn editing_stages(
             operation,
             BooleanOperation::Union | BooleanOperation::Difference | BooleanOperation::Intersection
         ) {
+            close_sliver_tips(kernels, primary, other, state, intersector, attributes)?;
             mark_edges_beside_common(kernels, primary, other, state, marks)?;
         }
         let mut done = true;

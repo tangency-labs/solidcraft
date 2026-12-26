@@ -1,0 +1,1 @@
+boolean: a cut across a wedge of a face thinner than the tolerance no longer loses the piece beyond it (#39657)

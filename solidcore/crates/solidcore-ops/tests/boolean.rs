@@ -21980,3 +21980,98 @@ fn a_split_arc_ending_a_hair_off_a_knot_keeps_its_trims_on_its_interval() {
         cut.to_record().unwrap();
     }
 }
+
+/// The prism of the polygon `corners` over `height` from `z`.
+fn upright_prism(corners: &[[f64; 2]], z: f64, height: f64) -> Body {
+    let sides: Vec<Curve> = (0..corners.len())
+        .map(|i| {
+            let [a, b] = [corners[i], corners[(i + 1) % corners.len()]];
+            Curve::Line {
+                start: [a[0], a[1], z],
+                end: [b[0], b[1], z],
+            }
+        })
+        .collect();
+    extrude(
+        &sides,
+        [0.0, 0.0, 1.0],
+        height,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap()
+}
+
+/// #39636: a block 12 x 8 x 6 with a box 8 x 12 x 4 united on top, one unit into it, the box's
+/// near side a hair off level with the block's, and a bar from y = 3 to y = 4 through both. The
+/// ledge between the two near sides is `at_3` wide at one side of the bar and `at_4` at the other
+/// (negative where the box stands out). Where it is under the tolerance at a side, its two edges
+/// meet the bar in one vertex and no edge crosses it there: as one face on both sides of the
+/// bar, it carried the class of the part inside the bar to the half beside it, and the cut lost
+/// that half. Each cut leaves both halves, 448 and 352, the common part is 96 and the
+/// union 896 + 168 - 96; the hair is under 1e-2 of each.
+#[test]
+fn a_bar_across_a_ledge_thinner_than_the_tolerance_at_its_side_keeps_both_halves() {
+    all_fixes();
+    let rect = |x0: f64, y0: f64, x1: f64, y1: f64| [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    let mut wrong = Vec::new();
+    for (at_3, at_4) in [
+        (2e-6, 2.5e-5),
+        (5e-6, 2.5e-5),
+        (9e-6, 4e-5),
+        (2.5e-5, 5e-6),
+        (4e-5, 1e-6),
+        (0.0, 7e-6),
+        (-5e-6, 1.1e-5),
+        (1.5e-5, -3e-6),
+        (-2.5e-5, -5e-6),
+        (-2e-6, -4e-5),
+        (2e-6, 7e-6),
+        (-7e-6, 3e-6),
+        // the bar's sides cross the ledge clear of the tolerance, or it is level
+        (2.5e-5, 4e-5),
+        (-1.5e-5, 1.5e-5),
+        (0.0, 0.0),
+    ] {
+        let slope = at_4 - at_3;
+        let part = || {
+            boolean(
+                upright_prism(&rect(0.0, 0.0, 12.0, 8.0), 0.0, 6.0),
+                upright_prism(
+                    &[
+                        [at_3 - 5.0 * slope, -2.0],
+                        [8.0, -2.0],
+                        [8.0, 10.0],
+                        [at_3 + 7.0 * slope, 10.0],
+                    ],
+                    5.0,
+                    4.0,
+                ),
+                BooleanOp::Union,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        for (op, solids, want) in [
+            (BooleanOp::Subtract, 2, 800.0),
+            (BooleanOp::Intersect, 1, 96.0),
+            (BooleanOp::Union, 1, 968.0),
+        ] {
+            let bar = upright_prism(&rect(-1.0, 3.0, 13.0, 4.0), -1.0, 12.0);
+            let what = format!("{op:?}, {at_3:e} and {at_4:e} wide");
+            match boolean(part(), bar, op) {
+                Ok(Some(made)) => {
+                    let report = made.check(CheckLevel::All).unwrap();
+                    let (v, n) = (volume(&made), made.solid_count().unwrap());
+                    if !report.is_valid() || n != solids || (v - want).abs() > 1e-2 {
+                        wrong.push(format!("{what}: {n} solids of {v}, {}", report.text));
+                    }
+                }
+                Ok(None) => wrong.push(format!("{what}: empty")),
+                Err(e) => wrong.push(format!("{what}: {e}")),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

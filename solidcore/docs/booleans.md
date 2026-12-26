@@ -166,6 +166,16 @@ class. That is sound because a connected set of faces that meets no common edge 
 boundary. A face set that touches no common edge at all (a face of A far from B, or a body wholly
 inside the other) is classified once, by one point.
 
+A face narrower than the tolerance where the other operand cuts across it has no common edge there,
+since it would have no length: two walls that cross at a hair's angle leave a long thin tip on the
+face they stand on, and the tool's wall meets both its sides at one common vertex. The flood would
+go over the tip from the walls inside the tool to the face beyond it. The two sides of such a tip
+are proved to be one edge within the tolerance and are made one before the flood. The tool's wall
+has the same gap: the common edges round its part in the body end at the two sides of the tip, in
+one vertex, and no edge closes them, so the wall is still one face. A face whose loop runs through
+such a vertex twice, or two of whose loops share two vertices, is split there where the certified
+signs of the UV areas say that the pieces bound two areas (`merge/sliver_tips.rs`, solidcraft#39657).
+
 ### 4.2 At a common edge: radial sectors
 
 `classify_edge_faces` (`merge/p4.rs`) walks each common edge and its mate in both directions. For a

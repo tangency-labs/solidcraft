@@ -1,0 +1,1 @@
+blend: a fillet or chamfer whose solid boolean crosses a ledge narrower than the tolerance no longer loses the piece beyond it (#39636)

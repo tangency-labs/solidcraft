@@ -9423,6 +9423,141 @@ fn a_tool_flush_with_a_turned_blocks_far_side_across_a_slot_builds() {
     }
 }
 
+/// #39636: a block with a box joined on top, the box's near side a hair off level with the
+/// block's, leaves a ledge about 1e-4 wide. Where one side of a bar crosses it at less than the
+/// tolerance, the ledge was one face inside the bar and beside it, and a cut right across lost
+/// half of the part without a word. The issue's script: 400 and 352 mm³ stay. The bar takes
+/// 144 mm³ of the part's 896, and joined adds the rest of its own 252.
+#[test]
+fn a_bar_across_a_very_thin_ledge_leaves_both_halves() {
+    let rect = |x0: f64, y0: f64, x1: f64, y1: f64| [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    for (operation, want) in [("cut", vec![400.0, 352.0]), ("intersect", vec![144.0]), ("join", vec![896.0 + 252.0 - 144.0])] {
+        let mut s = crate::session();
+        for (name, z, height, points) in [
+            ("Block", 0.0, 6.0, rect(0.0, 0.0, 12.0, 8.0)),
+            ("Box", 5.0, 4.0, [[-1e-4, -2.0], [8.0, -2.0], [8.0, 10.0], [1e-4, 10.0]]),
+            ("Bar", -1.0, 12.0, rect(-1.0, 3.5, 13.0, 5.0)),
+        ] {
+            let sketch = format!("S{name}");
+            s.execute("sketch.create", &json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": sketch})).unwrap();
+            s.execute("sketch.line", &json!({"points": points, "closed": true})).unwrap();
+            s.execute("sketch.finish", &json!({})).unwrap();
+            s.execute("solid.extrude", &json!({"sketch": sketch, "distance": height, "operation": "new", "body_name": name})).unwrap();
+        }
+        s.execute("solid.combine", &json!({"target": "Block", "tools": ["Box"], "operation": "join"})).unwrap();
+        s.execute("solid.combine", &json!({"target": "Block", "tools": ["Bar"], "operation": operation}))
+            .unwrap_or_else(|e| panic!("{operation}: {e}"));
+        let state = s.model.state();
+        let mut made: Vec<f64> = state.bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect();
+        made.sort_by(|a, b| b.total_cmp(a));
+        assert!(made.len() == want.len() && made.iter().zip(&want).all(|(m, w)| (m - w).abs() < 1e-2), "{operation}: {made:?} mm³ for {want:?}");
+        assert!(state.bodies.iter().all(|b| b.body.is_manifold_solid().unwrap_or(false)), "{operation}: closed solids");
+    }
+}
+
+/// The volumes of the bodies `drawn` leaves, largest first, all closed solids; or why its last step
+/// was refused.
+fn pieces_of(drawn: &[(&str, Value)]) -> std::result::Result<Vec<f64>, String> {
+    let mut s = crate::session();
+    let (last, first) = drawn.split_last().unwrap();
+    for (command, params) in first {
+        s.execute(command, params).unwrap_or_else(|e| panic!("{command}: {e}"));
+    }
+    s.execute(last.0, &last.1).map_err(|e| e.to_string())?;
+    let state = s.model.state();
+    assert!(state.bodies.iter().all(|b| b.body.is_manifold_solid().unwrap_or(false)), "closed solids");
+    let mut made: Vec<f64> = state.bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect();
+    made.sort_by(|a, b| b.total_cmp(a));
+    Ok(made)
+}
+
+/// The prism `name` of the closed polygon `points` over `height` from `z`.
+fn drawn_prism(name: &str, points: &[[f64; 2]], z: f64, height: f64) -> Vec<(&'static str, Value)> {
+    let sketch = format!("S{name}");
+    vec![
+        ("sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": sketch})),
+        ("sketch.line", json!({"points": points, "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": sketch, "distance": height, "operation": "new", "body_name": name})),
+    ]
+}
+
+/// A block `width` x 8 x 6 with the box `box_` (z 5 to 9) joined on.
+fn block_with_box(width: f64, box_: &[[f64; 2]]) -> Vec<(&'static str, Value)> {
+    let mut drawn = drawn_prism("Block", &[[0.0, 0.0], [width, 0.0], [width, 8.0], [0.0, 8.0]], 0.0, 6.0);
+    drawn.extend(drawn_prism("Box", box_, 5.0, 4.0));
+    drawn.push(("solid.combine", json!({"target": "Block", "tools": ["Box"], "operation": "join"})));
+    drawn
+}
+
+/// The bar right across from y = `from` to `to`, and `target` cut by `tool`.
+fn cut_by_a_bar(from: f64, to: f64, target: &str, tool: &str) -> Vec<(&'static str, Value)> {
+    let mut drawn = drawn_prism("Bar", &[[-20.0, from], [20.0, from], [20.0, to], [-20.0, to]], -1.0, 12.0);
+    drawn.push(("solid.combine", json!({"target": target, "tools": [tool], "operation": "cut"})));
+    drawn
+}
+
+/// Two discs of radius 8, 10 high together, the upper one's axis 1e-4 off the lower one's so that
+/// their rims cross at the angle `crossing` and opposite it.
+fn stacked_discs(crossing: f64) -> Vec<(&'static str, Value)> {
+    let (x, y) = (1e-4 * crossing.det_sin(), -1e-4 * crossing.det_cos());
+    vec![
+        ("solid.cylinder", json!({"base": [0, 0, 0], "radius": 8, "height": 6, "operation": "new", "body_name": "Block"})),
+        ("solid.cylinder", json!({"base": [x, y, 5], "radius": 8, "height": 5, "operation": "new", "body_name": "Box"})),
+        ("solid.combine", json!({"target": "Block", "tools": ["Box"], "operation": "join"})),
+    ]
+}
+
+/// The volume of a disc of radius 8 and height 10 below y = `y`.
+fn disc_below(y: f64) -> f64 {
+    10.0 * (y * (64.0 - y * y).sqrt() + 64.0 * (y / 8.0).det_asin() + 32.0 * std::f64::consts::PI)
+}
+
+fn same_pieces(made: &[f64], want: &[f64]) -> bool {
+    made.len() == want.len() && made.iter().zip(want).all(|(m, w)| (m - w).abs() < 5e-2)
+}
+
+/// #39636: the thin ledge where it isn't on one straight side of the part being cut: on both sides,
+/// on the tool, on two stacked discs a hair off each other's axis, and under a plane that splits
+/// the body.
+#[test]
+fn a_very_thin_ledge_on_both_sides_on_the_tool_and_on_discs_keeps_every_piece() {
+    let hair = [[-1e-4, -2.0], [8.0, -2.0], [8.0, 10.0], [1e-4, 10.0]];
+    let both = [[-1e-4, -2.0], [8.0001, -2.0], [7.9999, 10.0], [1e-4, 10.0]];
+    let plane = json!({"body": "Block", "plane": {"origin": [0, 3.5, 0], "normal": [0, 1, 0]}});
+    let discs = [disc_below(1.0), 640.0 * std::f64::consts::PI - disc_below(2.2)];
+    for (what, part, then, want) in [
+        ("both sides", block_with_box(8.0, &both), cut_by_a_bar(3.5, 5.0, "Block", "Bar"), vec![316.0, 280.0]),
+        ("the tool", block_with_box(12.0, &hair), cut_by_a_bar(3.5, 5.0, "Bar", "Block"), vec![40.0 * 1.5 * 12.0 - 144.0]),
+        ("split", block_with_box(12.0, &hair), vec![("solid.split_body", plane)], vec![496.0, 400.0]),
+        ("discs", stacked_discs(0.3), cut_by_a_bar(1.0, 2.2, "Block", "Bar"), discs.to_vec()),
+    ] {
+        let made = pieces_of(&[part, then].concat()).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(same_pieces(&made, &want), "{what}: {made:?} mm³ for {want:?}");
+    }
+}
+
+/// #39636: a tip of the ledge with a corner on its way: one of the box's side, or the seam of two
+/// stacked discs. Its sides are more than two edges, so it is not closed as one. No half may go
+/// missing without a word: both are there, or the cut is refused.
+#[test]
+fn a_very_thin_ledge_with_a_corner_in_its_tip_loses_no_piece_without_a_word() {
+    let corner = [[-1e-4, -2.0], [8.0, -2.0], [8.0, 10.0], [1e-4, 10.0], [-2e-6, 3.8]];
+    let discs = [640.0 * std::f64::consts::PI - disc_below(-0.3), disc_below(-2.0)];
+    for (what, part, then, want) in [
+        ("a corner", block_with_box(12.0, &corner), cut_by_a_bar(2.0, 3.7, "Block", "Bar"), [476.8, 256.0]),
+        ("a seam", stacked_discs(0.02), cut_by_a_bar(-2.0, -0.3, "Block", "Bar"), discs),
+    ] {
+        match pieces_of(&[part, then].concat()) {
+            Ok(made) => {
+                println!("{what}: builds");
+                assert!(same_pieces(&made, &want), "{what}: {made:?} mm³ for {want:?}");
+            }
+            Err(e) => println!("{what}: refused, {e}"),
+        }
+    }
+}
+
 /// A Draft that 0.72.0 builds and that #39690 refused until #40736 took it out. Two L-shaped floors,
 /// the upper one over all but the quarter x, y > 0 and the lower one over all but the quarter
 /// x, y < 0, have a stepped channel along y between them. The channel's floor z = 0 over x < 0,
