@@ -3423,6 +3423,7 @@ fn part_jobs(body: &Body, placements: &[M4]) -> (Vec<checks::Job>, checks::Heals
         instances: placements.iter().map(|m| (7, *m)).collect(),
         paints: checks::Paints::default(),
         uses: [(7, placements.len())].into_iter().collect(),
+        looks: HashMap::new(),
     };
     (jobs, heals)
 }
@@ -10063,6 +10064,21 @@ fn a_part_checked_once_heals_every_instance() {
     assert_eq!(issues[0].kind, IssueKind::Repaired);
 }
 
+/// #40822 review: a healed part is dressed at each of its places as the body read there: in the
+/// colour of the part that place is of, not all of them in the first one's.
+#[test]
+fn a_healed_part_keeps_the_colour_of_each_part_that_shares_it() {
+    let (red, blue) = ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let at = [IDENTITY, translation([20.0, 0.0, 0.0]), translation([40.0, 0.0, 0.0])];
+    let (jobs, mut heals) = part_jobs(&hair_step_body(3e-4, 1e-3), &at);
+    heals.paints.colors = [(60, red), (80, blue)].into();
+    heals.looks = [(0, 60), (1, 80)].into();
+    let checks = ImportChecks::start(jobs, heals, 2, None);
+    checks.wait().expect("ended");
+    let healed = checks.heals().expect("healed");
+    assert_eq!(healed.bodies().iter().map(|b| b.body.color()).collect::<Vec<_>>(), [Some(red), Some(blue), None]);
+}
+
 /// #17689: the heal in the import's checks is the same whatever the number of threads: the same
 /// bodies healed, the same digest, and the same notes and warnings in the same order.
 #[test]
@@ -14612,6 +14628,86 @@ fn a_face_colour_wins_over_the_body_and_a_body_colour_over_the_part() {
         let paint = glass.body.paint().unwrap();
         assert_eq!((glass.color, paint.opacity, paint.name.as_deref()), (Some(blue), 0.5, Some(BLUE)), "the part's colour on #{part}");
     }
+}
+
+/// The bodies of the cube (`#101`) with the products, shapes and styles of `records`, each with its
+/// part, its colour and that colour's name and opacity.
+fn part_looks(records: &str) -> Vec<(String, Option<String>, f32)> {
+    let units = context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    let imp = step_import(&format!("{HEAD}{}{units}{MATERIAL_UNITS}{records}{TAIL}", cube_entities())).unwrap();
+    let look = |b: &crate::ImportedBody| {
+        let paint = b.body.paint();
+        let name = paint.and_then(|p| p.name.clone());
+        assert_eq!((b.color, name.is_some()), (b.body.color(), b.color.is_some()), "{:?}", b.path);
+        (b.path.last().cloned().unwrap_or_default(), name, paint.map_or(1.0, |p| p.opacity))
+    };
+    imp.bodies.iter().map(look).collect()
+}
+
+/// #40822 review: two parts whose shapes share one body each show it in their own part's colour,
+/// with its name and transparency, and a third part without a colour shows it in none. So it is
+/// where each part's representation lists the body and where a relationship links it to the body's
+/// one. A colour of the body itself, or of the representation that lists it, is every part's.
+#[test]
+fn parts_sharing_a_body_each_give_it_their_own_colour() {
+    let parts = product(50, "Red") + &product(70, "Blue") + &product(90, "Plain");
+    let listed = "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n#80=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n\
+        #99=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n";
+    let linked = "#60=SHAPE_REPRESENTATION('',(),#20);\n#80=SHAPE_REPRESENTATION('',(),#20);\n#99=SHAPE_REPRESENTATION('',(),#20);\n\
+        #700=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n#701=SHAPE_REPRESENTATION_RELATIONSHIP('','',#60,#700);\n\
+        #702=SHAPE_REPRESENTATION_RELATIONSHIP('','',#80,#700);\n#703=SHAPE_REPRESENTATION_RELATIONSHIP('','',#700,#99);\n";
+    let owned = "#61=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n#81=SHAPE_DEFINITION_REPRESENTATION(#74,#80);\n#98=SHAPE_DEFINITION_REPRESENTATION(#94,#99);\n\
+        #790=SURFACE_STYLE_TRANSPARENT(0.5);\n";
+    let styles = surface_style(600, 60, None, RED, "") + &surface_style(620, 80, None, BLUE, ",#790");
+    let look = |part: &str, name: Option<&str>, opacity: f32| (part.to_string(), name.map(str::to_string), opacity);
+    for (what, shapes) in [("listed", listed), ("linked", linked)] {
+        let file = format!("{parts}{shapes}{owned}{styles}");
+        assert_eq!(part_looks(&file), [look("Red", Some(RED), 1.0), look("Blue", Some(BLUE), 0.5), look("Plain", None, 1.0)], "{what}");
+        let own = part_looks(&(file + &surface_style(640, 101, None, GREEN, "")));
+        assert_eq!(own, ["Red", "Blue", "Plain"].map(|part| look(part, Some(GREEN), 1.0)), "{what}: the body's own colour");
+    }
+    let nearer = part_looks(&format!("{parts}{linked}{owned}{styles}{}", surface_style(640, 700, None, GREEN, "")));
+    assert_eq!(nearer, ["Red", "Blue", "Plain"].map(|part| look(part, Some(GREEN), 1.0)), "the colour of the representation that lists it");
+}
+
+/// #40822 review: a part's colour reaches a body its shape places by a mapped item (the shape #60
+/// maps #63, which lists the cube), and two parts that map one body each give it their own colour.
+/// The colour nearer to the body wins: the mapped representation's over the mapped item's, and that
+/// over the part's.
+#[test]
+fn a_parts_colour_reaches_a_body_it_maps() {
+    let shape = |rep: u64, pds: u64| {
+        let (item, sdr) = (rep + 1, rep + 2);
+        format!(
+            "#{rep}=SHAPE_REPRESENTATION('',(#{item},#65),#20);\n#{item}=MAPPED_ITEM('',#64,#65);\n#{sdr}=SHAPE_DEFINITION_REPRESENTATION(#{pds},#{rep});\n"
+        )
+    };
+    let mapped = "#63=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101,#65),#20);\n#64=REPRESENTATION_MAP(#65,#63);\n\
+        #65=AXIS2_PLACEMENT_3D('',#66,$,$);\n#66=CARTESIAN_POINT('',(0.,0.,0.));\n#790=SURFACE_STYLE_TRANSPARENT(0.5);\n";
+    let look = |part: &str, name: &str, opacity: f32| (part.to_string(), Some(name.to_string()), opacity);
+    let one = format!("{}{}{mapped}{}", product(50, "Plate"), shape(60, 54), surface_style(600, 60, None, RED, ",#790"));
+    assert_eq!(part_looks(&one), [look("Plate", RED, 0.5)]);
+    let placed = one + &surface_style(620, 61, None, BLUE, "");
+    assert_eq!(part_looks(&placed), [look("Plate", BLUE, 1.0)], "the mapped item's colour");
+    assert_eq!(part_looks(&(placed + &surface_style(640, 63, None, GREEN, ""))), [look("Plate", GREEN, 1.0)], "the mapped shape's colour");
+    let two = format!(
+        "{}{}{}{}{mapped}{}{}",
+        product(50, "Red"),
+        product(70, "Blue"),
+        shape(60, 54),
+        shape(80, 74),
+        surface_style(600, 60, None, RED, ""),
+        surface_style(620, 80, None, BLUE, "")
+    );
+    assert_eq!(part_looks(&two), [look("Red", RED, 1.0), look("Blue", BLUE, 1.0)]);
+    // A frame that maps the shape of another part, the bolt: that part's colour, on its own
+    // representation #80 linked to the shape, is nearer than the frame's.
+    let frame = format!("{}{}{}{mapped}{}", product(50, "Frame"), product(70, "Bolt"), shape(60, 54), surface_style(600, 60, None, RED, ""));
+    let bolt = "#80=SHAPE_REPRESENTATION('',(#65),#20);\n#81=SHAPE_DEFINITION_REPRESENTATION(#74,#80);\n#82=SHAPE_REPRESENTATION_RELATIONSHIP('','',#80,#63);\n";
+    let bolts = |file: String| part_looks(&file).into_iter().map(|(_, name, _)| name).collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(bolts(format!("{frame}{bolt}")), [Some(RED.to_string())].into(), "the frame's colour");
+    let own = format!("{frame}{bolt}{}", surface_style(620, 80, None, BLUE, ""));
+    assert_eq!(bolts(own), [Some(BLUE.to_string())].into(), "the bolt's own colour");
 }
 
 /// #40822: `INVISIBILITY` on a style ends with a style that over-rides it on the same item, unless

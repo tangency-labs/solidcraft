@@ -146,6 +146,9 @@ struct Batch {
     /// The product definition whose shape the walk was reading ([`Reader::walk_owner`]): the
     /// part whose material its bodies get.
     owner: Option<u64>,
+    /// The representation or mapped item whose colour its bodies without their own take
+    /// ([`Reader::walk_look`]).
+    look: Option<u64>,
 }
 
 /// The units of a representation context (GLOBAL_UNIT_ASSIGNED_CONTEXT) and its distance
@@ -283,17 +286,19 @@ fn frame_matrix(p: &solidcore_step::geom::Placement) -> M4 {
     [[x[0], x[1], x[2], 0.0], [y[0], y[1], y[2], 0.0], [z[0], z[1], z[2], 0.0], [o[0], o[1], o[2], 1.0]]
 }
 
-/// A part's body as the import shows it: in the colours the file gives the item and its faces
-/// (with their opacities and names), each face knowing the file face it is.
+/// A part's body as the import shows it: in the colours the file gives `look` (the item, or what a
+/// body without a colour of its own takes it from) and its faces, with their opacities and names,
+/// each face knowing the file face it is.
 fn dress_with(
     colors: &HashMap<u64, [f32; 3]>,
     color_names: &HashMap<u64, String>,
     opacity: &HashMap<u64, f32>,
     body: Body,
     item: u64,
+    look: u64,
     face_origin: &[u64],
 ) -> Body {
-    let color = colors.get(&item).copied();
+    let color = colors.get(&look).copied();
     // See-through bodies and faces with colours of their own, and the names the file gives
     // those colours.
     let faces = face_origin
@@ -305,9 +310,9 @@ fn dress_with(
         })
         .collect();
     let paint = crate::Paint {
-        opacity: opacity.get(&item).copied().unwrap_or(1.0),
+        opacity: opacity.get(&look).copied().unwrap_or(1.0),
         faces,
-        name: color.and_then(|_| color_names.get(&item).cloned()),
+        name: color.and_then(|_| color_names.get(&look).cloned()),
         layer: None,
     };
     let body = body.with_color(color).with_paint(Some(paint));
@@ -317,8 +322,8 @@ fn dress_with(
 }
 
 /// [`dress_with`] the file's colours `paints`.
-fn dress(paints: &checks::Paints, body: Body, item: u64, face_origin: &[u64]) -> Body {
-    dress_with(&paints.colors, &paints.color_names, &paints.opacity, body, item, face_origin)
+fn dress(paints: &checks::Paints, body: Body, item: u64, look: u64, face_origin: &[u64]) -> Body {
+    dress_with(&paints.colors, &paints.color_names, &paints.opacity, body, item, look, face_origin)
 }
 
 struct MappedItem {
@@ -384,6 +389,11 @@ struct Reader {
     color_names: HashMap<u64, String>,
     /// Opacity of styled items with a transparency (1 = opaque).
     opacity: HashMap<u64, f32>,
+    /// Whether the file colours a representation: a part's colour, for its bodies without their own.
+    parts_coloured: bool,
+    /// Representation → the product definitions that name it as their shape; filled only when
+    /// [`Reader::parts_coloured`].
+    shape_of: HashMap<u64, Vec<u64>>,
     /// Styled item → the item it styles.
     styled_items: HashMap<u64, u64>,
     /// Items, styled items and representations an `INVISIBILITY` record lists.
@@ -404,12 +414,15 @@ struct Reader {
     aspect_materials: HashMap<(u64, u64), FileMaterial>,
     /// Representation → the product definitions whose own shape it is (one of their shape
     /// representations, or one linked to them), in id order; filled only when the file states a
-    /// material.
+    /// material or a part's colour.
     rep_owner: HashMap<u64, Vec<u64>>,
     /// The product definition whose shape the walk is reading: set by [`Reader::node`], and by a
     /// mapped item whose representation is another part's own shape (a mapped-item assembly)
     /// while that is read; `None` outside every product.
     walk_owner: Option<u64>,
+    /// The representation or mapped item whose colour the bodies of the representation the walk is
+    /// reading take, when they have none of their own ([`Reader::rep_looks`]).
+    walk_look: Option<u64>,
     /// Items that gave no part: reported once when the file could not be read, else (the
     /// body could not be made) at every instance, as the message says.
     unreadable: HashMap<u64, Option<String>>,
@@ -459,6 +472,9 @@ struct Reader {
     bodies: Vec<ImportedBody>,
     /// Each of `bodies`: its item and placement (where a healed part goes: [`checks::Heals`]).
     instances: Vec<(u64, M4)>,
+    /// Body (by its index) → the representation or mapped item it has its colour from, when that
+    /// is not its item ([`checks::Heals`]).
+    looks: HashMap<usize, u64>,
     /// Solids the walk found, in file order, to be converted into bodies afterwards (so the
     /// conversion, the long part, can be done a piece at a time: [`StepReading`]).
     plan: Vec<Planned>,
@@ -505,6 +521,8 @@ impl Reader {
             colors: HashMap::new(),
             color_names: HashMap::new(),
             opacity: HashMap::new(),
+            parts_coloured: false,
+            shape_of: HashMap::new(),
             styled_items: HashMap::new(),
             invisible_targets: HashSet::new(),
             invisible: HashSet::new(),
@@ -514,6 +532,7 @@ impl Reader {
             aspect_materials: HashMap::new(),
             rep_owner: HashMap::new(),
             walk_owner: None,
+            walk_look: None,
             unreadable: HashMap::new(),
             shown_exactly: HashMap::new(),
             again: HashMap::new(),
@@ -534,6 +553,7 @@ impl Reader {
             check_outcomes: Vec::new(),
             bodies: Vec::new(),
             instances: Vec::new(),
+            looks: HashMap::new(),
             plan: Vec::new(),
             batches: Vec::new(),
             converted: 0,
@@ -865,11 +885,11 @@ impl Reader {
     /// The colour, its name and the opacity of each styled item, from the file's surface styles in
     /// id order: the ones an over-riding style replaces are left out, and of several left on one
     /// item the first counts. A style without a surface colour (a line's, a null style) replaces
-    /// no colour. A part's colour, on its representation, is that of its bodies without their own.
+    /// no colour. A part's colour is its representation's, which the walk gives the part's bodies
+    /// without their own ([`Reader::rep_looks`]).
     fn read_colours(&mut self, styles: Vec<SurfaceLook>, over_riding: &BTreeMap<u64, u64>) {
         let replaced = self.replaced_styles(over_riding, styles.iter().map(|s| s.id));
         let mut outside_coloured: HashSet<u64> = HashSet::new(); // items with an outside colour
-        let mut parts: VecDeque<(u64, u64)> = VecDeque::new(); // representation, and the one whose colour it takes
         for SurfaceLook { id, item, color, name, side, opacity } in styles {
             if replaced.contains(&id) {
                 continue;
@@ -881,9 +901,7 @@ impl Reader {
                 if side == Side::Outside {
                     outside_coloured.insert(item);
                 }
-                if self.reps.contains_key(&item) {
-                    parts.push_back((item, item));
-                }
+                self.parts_coloured |= self.reps.contains_key(&item);
             }
             self.colors.entry(item).or_insert(color);
             // An outside colour is not made see-through by another style's inside.
@@ -892,27 +910,6 @@ impl Reader {
             {
                 self.opacity.entry(item).or_insert(opacity);
             }
-        }
-        // Each coloured representation's own items first, then those of the ones linked to it.
-        let mut seen = HashSet::new();
-        while let Some((rep, part)) = parts.pop_front() {
-            if !seen.insert(rep) {
-                continue;
-            }
-            let Some(color) = self.colors.get(&part).copied() else { continue };
-            for item in self.reps.get(&rep).map(|r| r.0.as_slice()).unwrap_or_default() {
-                if self.colors.contains_key(item) {
-                    continue;
-                }
-                self.colors.insert(*item, color);
-                if let Some(name) = self.color_names.get(&part).cloned() {
-                    self.color_names.insert(*item, name);
-                }
-                if let Some(opacity) = self.opacity.get(&part).copied() {
-                    self.opacity.insert(*item, opacity);
-                }
-            }
-            parts.extend(self.rep_links.get(&rep).into_iter().flatten().map(|linked| (*linked, part)));
         }
     }
 
@@ -1088,11 +1085,7 @@ impl Reader {
     /// it.
     fn read_materials(&mut self) {
         use solidcore_step::material::{Target, read};
-        let stated = read(&self.ex);
-        if stated.is_empty() {
-            return;
-        }
-        for s in stated {
+        for s in read(&self.ex) {
             let material = FileMaterial { name: s.name, density: s.density };
             match s.target {
                 Target::Definition(pd) => {
@@ -1106,9 +1099,20 @@ impl Reader {
                 Target::Items { definition: None, .. } => {}
             }
         }
+    }
+
+    /// Whose shape each representation is ([`Reader::rep_owner`], [`Reader::shape_of`]), where the
+    /// walk needs it: a part's material and its colour are its own bodies' only.
+    fn read_owners(&mut self) {
+        if !self.parts_coloured && self.part_materials.is_empty() && self.aspect_materials.is_empty() {
+            return;
+        }
         let mut owned: Vec<(u64, Vec<u64>)> = self.pd_reps.iter().map(|(pd, reps)| (*pd, reps.clone())).collect();
         owned.sort();
         for (pd, reps) in owned {
+            for r in reps.iter().filter(|_| self.parts_coloured) {
+                self.shape_of.entry(*r).or_default().push(pd);
+            }
             for r in self.rep_closure(&reps) {
                 let owners = self.rep_owner.entry(r).or_default();
                 if !owners.contains(&pd) {
@@ -1139,6 +1143,44 @@ impl Reader {
             }
         }
         seen
+    }
+
+    /// Whose colour the bodies of each of a part's representations ([`Self::rep_closure`] of
+    /// `roots`) take when they have none of their own, by the representation's id: its own, else
+    /// that of the one it is reached by from `roots`, else that of the nearest one linked to it that
+    /// is not another part's shape. A representation two parts share so has each part's colour in
+    /// that part (#40822 review).
+    fn rep_looks(&self, roots: &[u64]) -> HashMap<u64, u64> {
+        let mut looks = HashMap::new();
+        if !self.parts_coloured {
+            return looks;
+        }
+        let links = |rep: u64| self.rep_links.get(&rep).into_iter().flatten().copied();
+        let mut coloured = VecDeque::new();
+        let mut seen = HashSet::new();
+        let mut queue: VecDeque<(u64, Option<u64>)> = roots.iter().map(|root| (*root, None)).collect();
+        while let Some((rep, above)) = queue.pop_front() {
+            if seen.len() > 1024 || !seen.insert(rep) {
+                continue;
+            }
+            let look = if self.colors.contains_key(&rep) { Some(rep) } else { above };
+            if let Some(look) = look {
+                looks.insert(rep, look);
+                if self.shape_of.get(&look).is_none_or(|parts| self.walk_owner.is_some_and(|pd| parts.contains(&pd))) {
+                    coloured.push_back((rep, look));
+                }
+            }
+            queue.extend(links(rep).map(|linked| (linked, look)));
+        }
+        while let Some((rep, look)) = coloured.pop_front() {
+            for linked in links(rep) {
+                if seen.contains(&linked) && !looks.contains_key(&linked) {
+                    looks.insert(linked, look);
+                    coloured.push_back((linked, look));
+                }
+            }
+        }
+        looks
     }
 
     fn mapped_item(&self, item: u64) -> Option<MappedItem> {
@@ -1309,6 +1351,7 @@ impl Reader {
                         product: product.to_string(),
                         instance: instance.map(str::to_string),
                         owner: self.walk_owner,
+                        look: self.walk_look,
                     });
                     for item in batch {
                         self.used_items.insert(item);
@@ -1369,10 +1412,16 @@ impl Reader {
                             {
                                 self.walk_owner = owners.first().copied();
                             }
+                            // The mapped representation's colour, else the mapped item's, else the
+                            // one of the representation that maps it.
+                            let outer_look = self.walk_look;
+                            let own_look = if self.colors.contains_key(&item) { Some(item) } else { outer_look };
+                            let looks = self.rep_looks(&[map.rep]);
                             for r in self.rep_closure(&[map.rep]) {
+                                self.walk_look = looks.get(&r).copied().or(own_look);
                                 self.rep_bodies(r, &mm, path, product, instance, out, depth + 1);
                             }
-                            self.walk_owner = outer;
+                            (self.walk_owner, self.walk_look) = (outer, outer_look);
                         }
                         Err(e) => self.warn(format!("mapped item #{item}: {e}")),
                     }
@@ -1502,6 +1551,8 @@ impl Reader {
             let Some(batch) = self.batches.get(at) else { continue };
             let (m, path, product, instance) = (batch.m, batch.path.clone(), batch.product.clone(), batch.instance.clone());
             let material = self.material_of(item, batch);
+            // What the body has its colour from: itself, or its part.
+            let look = batch.look.filter(|_| !self.colors.contains_key(&item)).unwrap_or(item);
             match made {
                 Ok(parallel::Made { body, missing, part, read }) => {
                     // What the read of the item found, reported once.
@@ -1548,8 +1599,8 @@ impl Reader {
                     if let Some(slot) = self.made.get_mut(self.again.get(&i).copied().unwrap_or(i)) {
                         *slot = Some(self.bodies.len());
                     }
-                    let color = self.colors.get(&item).copied();
-                    let body = dress_with(&self.colors, &self.color_names, &self.opacity, body, item, &face_origin);
+                    let color = self.colors.get(&look).copied();
+                    let body = dress_with(&self.colors, &self.color_names, &self.opacity, body, item, look, &face_origin);
                     // Every instance of a part placed more than once shows its first instance's
                     // mesh, placed (the first one too: meshing its own would mesh the part twice).
                     let body = match self.shown.get(&item) {
@@ -1600,6 +1651,9 @@ impl Reader {
                                 source: part.clone(),
                             });
                         }
+                    }
+                    if look != item {
+                        self.looks.insert(self.instances.len(), look);
                     }
                     self.instances.push((item, m));
                     self.bodies.push(ImportedBody {
@@ -2080,10 +2134,12 @@ impl Reader {
         self.node_items.clear();
         self.node_placed.clear();
         self.walk_owner = Some(pd);
+        let looks = self.rep_looks(&own);
         for r in &reps {
+            self.walk_look = looks.get(r).copied();
             self.rep_bodies(*r, &world, &path, &name, instance, &mut bodies, 0);
         }
-        self.walk_owner = None;
+        (self.walk_owner, self.walk_look) = (None, None);
         let children = self.children.get(&pd).cloned().unwrap_or_default();
         if !self.stated.is_empty() {
             self.read_parts.push((pd, !children.is_empty(), world, bodies.clone()));
@@ -2743,6 +2799,7 @@ impl LiveReading {
             rd.stated = solidcore_step::validation::read(&ex);
         }
         rd.read_materials();
+        rd.read_owners();
         // Roots: product definitions that are nobody's component.
         let child_pds: HashSet<u64> =
             rd.children.values().flatten().filter_map(|n| ex.get(*n).and_then(|e| e.params().get(4)).and_then(Param::as_ref_id)).collect();
@@ -2783,8 +2840,10 @@ impl LiveReading {
             rd.visits = 0;
             rd.walk_owner = None;
             for r in loose {
+                rd.walk_look = rd.rep_looks(&[r]).get(&r).copied();
                 rd.rep_bodies(r, &identity, &[], "Import", None, &mut bodies, 0);
             }
+            rd.walk_look = None;
             tree.push(StepNode {
                 name: "Import".into(),
                 occurrence: None,
@@ -2951,6 +3010,7 @@ impl LiveReading {
             checks::Heals {
                 as_read: false,
                 instances: std::mem::take(&mut rd.instances),
+                looks: std::mem::take(&mut rd.looks),
                 paints: checks::Paints { colors: rd.colors.clone(), color_names: rd.color_names.clone(), opacity: rd.opacity.clone() },
                 uses: rd.uses.clone(),
             }
