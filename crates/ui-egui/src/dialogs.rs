@@ -5723,7 +5723,7 @@ fn placement_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, app: &Solv
     if matches!(d.kind, Kind::Align { .. }) {
         return;
     }
-    if matches!(d.kind, Kind::Move { .. }) {
+    if matches!(d.kind, Kind::Move { .. }) || crate::dialogs_move::moving_faces(d) {
         crate::dialogs_move::object_row(app, d, host);
         return;
     }
@@ -13157,9 +13157,11 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             // Save keeps it as a saved section of the design: the one opened, else the next
             // "Section N". It joins the planes on show, or moves the one opened.
             let name = d.extra.get("saved").and_then(Value::as_str).map_or_else(|| next_section_name(s), str::to_string);
-            let mut p = json!({"plane": plane, "offset": offset, "flip": flip, "hatch": hatch, "save": name});
+            // An emptied field is zero; the command refuses an empty text.
+            let length = |text: &str| crate::length_input::or_zero(&s.doc, text, ValueKind::Length);
+            let mut p = json!({"plane": plane, "offset": length(offset), "flip": flip, "hatch": hatch, "save": name});
             if *slice {
-                p["slice"] = json!(thickness);
+                p["slice"] = json!(length(thickness));
                 p["flip"] = json!(false);
             }
             match edit {
@@ -13660,6 +13662,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             // The coil's size choice and height are put in the parameters by the command's own rows.
             if k == "size_by" || k == "coil_height" || k == "height_measure" {
+                continue;
+            }
+            if k == crate::dialogs_move::FROM_MOVE {
                 continue;
             }
             // Edit state of a Revolve's face To Object, sent as `to` above.
