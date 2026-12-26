@@ -276,18 +276,33 @@ fn chord_at(a: &Support, b: &Support, d: f64) -> Option<f64> {
 ///
 /// `InvalidInput` for a wedge outside `(0, pi)` or a size that is not finite and positive.
 pub(crate) fn offsets(wedge: f64, kappa: [f64; 2], size: ChamferSize) -> Result<Section> {
+    offsets_with_feet(wedge, kappa, size).map(|(section, _)| section)
+}
+
+/// As [`offsets`], and when [`Section::Fits`] is returned, also returns each support's
+/// foot displacement `[along_binormal, along_inward_normal]` in the normal section
+/// (`[point_along(kappa[0], fa), point_along(kappa[1], fb)]`), so the solver can seed
+/// section solves on the intended intersection branch (#40986).
+pub(crate) fn offsets_with_feet(
+    wedge: f64,
+    kappa: [f64; 2],
+    size: ChamferSize,
+) -> Result<(Section, Option<[[f64; 2]; 2]>)> {
     if !(wedge.is_finite() && wedge > 0.0 && wedge < crate::math::PI) {
         return Err(invalid("the wedge is between 0 and pi"));
     }
     let [a, b] = supports(wedge, kappa);
     let (fa, fb) = match feet(&a, &b, wedge, size) {
         Ok(feet) => feet,
-        Err(why) => return Ok(Section::NoChamfer(why)),
+        Err(why) => return Ok((Section::NoChamfer(why), None)),
     };
     if !(fa.is_finite() && fb.is_finite() && fa > 0.0 && fb > 0.0) {
         return Err(invalid("the chamfer's setbacks are positive"));
     }
-    Ok(offsets_at(&a, &b, fa, fb, det::sin_cos(wedge)))
+    let section = offsets_at(&a, &b, fa, fb, det::sin_cos(wedge));
+    let foot_coords = matches!(section, Section::Fits(_))
+        .then(|| [point_along(kappa[0], fa), point_along(kappa[1], fb)]);
+    Ok((section, foot_coords))
 }
 
 /// The arc lengths along `a` and `b`, a wedge `wedge` apart, to the feet of a chamfer of `size`,

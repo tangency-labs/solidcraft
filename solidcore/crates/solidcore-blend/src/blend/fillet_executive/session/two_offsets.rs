@@ -152,9 +152,16 @@ fn refused_size(id: EdgeId, size: ChamferSize, wedge: f64) -> SolidError {
 /// size, second ([`crate::blend::chamfer_section`]); and, where it is solved at every station,
 /// the chamfer that holds its size there.
 #[derive(Clone, Copy)]
+struct CurvedPrepared {
+    chamfer: ChamferDefinition,
+    along_first: [f64; 2],
+    feet: Option<[[f64; 2]; 2]>,
+}
+
+#[derive(Clone, Copy)]
 struct Prepared {
     straight: ChamferDefinition,
-    curved: Option<(ChamferDefinition, [f64; 2])>,
+    curved: Option<CurvedPrepared>,
     held: Option<ChamferDefinition>,
 }
 
@@ -1343,9 +1350,10 @@ impl FilletSession<'_> {
         second: &[f64],
         generators: &[FilletSurfaceGenerator],
     ) -> Result<()> {
-        self.prepare_two_offsets(k, edges, first, second, generators, &[], &[])
+        self.prepare_two_offsets(k, edges, first, second, generators, &[], &[], &[])
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_two_offsets(
         &mut self,
         k: &Kernel,
@@ -1355,6 +1363,7 @@ impl FilletSession<'_> {
         generators: &[FilletSurfaceGenerator],
         chamfers: &[Option<ChamferDefinition>],
         on_curves: &[bool],
+        curved_feet: &[Option<[[f64; 2]; 2]>],
     ) -> Result<()> {
         check_lists(
             OP,
@@ -1454,6 +1463,7 @@ impl FilletSession<'_> {
                 retained.base_mut().chamfer_keeps_own_offset = keeps_own_offset;
                 retained.base_mut().chamfer_on_curves =
                     on_curves.get(index).copied().unwrap_or(false);
+                retained.base_mut().curved_section_feet = curved_feet.get(index).copied().flatten();
                 self.prepare_closed_chamfer_supports(k, id, solver)?;
             }
             self.load_solver(k, solver)?;
@@ -2580,7 +2590,11 @@ impl FilletSession<'_> {
                                 let along_first = if on_second { [r[1], r[0]] } else { r };
                                 // offsets that no chamfer at this wedge holds: the straight section's
                                 let c = ChamferDefinition::of_offsets(r, wedge).ok()?;
-                                Some((c, along_first))
+                                Some(CurvedPrepared {
+                                    chamfer: c,
+                                    along_first,
+                                    feet: None,
+                                })
                             },
                         )
                     }
@@ -2606,22 +2620,28 @@ impl FilletSession<'_> {
                         // where a face is in the way of the one asked
                         // (`chamfer_section::blocked_by`) and the one built would land on that
                         // face all the same, at another size than the one asked.
-                        match chamfer_section::offsets(wedge, bends, size)? {
-                            chamfer_section::Section::Fits(along_first) => {
+                        match chamfer_section::offsets_with_feet(wedge, bends, size)? {
+                            (chamfer_section::Section::Fits(along_first), feet_first) => {
                                 let r = if on_second {
                                     [along_first[1], along_first[0]]
                                 } else {
                                     along_first
                                 };
+                                let feet =
+                                    feet_first.map(|f| if on_second { [f[1], f[0]] } else { f });
                                 let c = ChamferDefinition::of_offsets(r, wedge).map_err(|_| {
                                     defect(
                                         OP_ALONG,
                                         "the section's offsets were checked to give positive setbacks at this wedge",
                                     )
                                 })?;
-                                Some((c, along_first))
+                                Some(CurvedPrepared {
+                                    chamfer: c,
+                                    along_first,
+                                    feet,
+                                })
                             }
-                            chamfer_section::Section::NoChamfer(_) if conic => {
+                            (chamfer_section::Section::NoChamfer(_), _) if conic => {
                                 // a two-distance round's conic stands on the same section: with
                                 // no chamfer of these sizes there, the straight section's would
                                 // be another round, built without a word (3 on a bored ball and
@@ -2629,7 +2649,7 @@ impl FilletSession<'_> {
                                 // Refused.
                                 return Err(size_invalid(id));
                             }
-                            chamfer_section::Section::NoChamfer(_) => {
+                            (chamfer_section::Section::NoChamfer(_), _) => {
                                 let landing = chamfer_section::blocked_by(wedge, bends, size)
                                     .zip(asked.offsets().ok())
                                     .and_then(|(on, r)| {
@@ -2689,10 +2709,11 @@ impl FilletSession<'_> {
                 .copied()
                 .flatten()
                 .and_then(|p| p.curved)
-                .map(|(_, r)| r)
+                .map(|c| c.along_first)
         };
         let mut chamfers = Vec::new();
         let mut on_curves = Vec::new();
+        let mut curved_feet = Vec::new();
         let mut first = Vec::new();
         let mut second = Vec::new();
         for (index, &id) in edges.iter().enumerate() {
@@ -2715,6 +2736,7 @@ impl FilletSession<'_> {
                 second.push(r2);
                 chamfers.push(None);
                 on_curves.push(false);
+                curved_feet.push(None);
                 continue;
             };
             let whole_chain = chain_takes_curved(
@@ -2723,11 +2745,12 @@ impl FilletSession<'_> {
                     .map(curved_offsets),
                 chain_tol,
             );
-            let (chamfer, on_curve) = match curved {
-                Some((c, _)) if whole_chain && held.is_none() => (c, true),
-                _ => (straight, false),
+            let (chamfer, on_curve, feet) = match curved {
+                Some(c) if whole_chain && held.is_none() => (c.chamfer, true, c.feet),
+                _ => (straight, false, None),
             };
             on_curves.push(on_curve);
+            curved_feet.push(feet);
             let [r1, r2] = chamfer.offsets().map_err(|_| size_invalid(id))?;
             // A negative offset (an acute wedge with unequal setbacks, #31223) puts the
             // offsets' meeting point past one face; the conic takes it (`tangent_conic`
@@ -2752,6 +2775,7 @@ impl FilletSession<'_> {
             &[generator],
             &chamfers,
             &on_curves,
+            &curved_feet,
         )?;
         self.objects.knife_chamfers.extend(knives);
         Ok(offsets)

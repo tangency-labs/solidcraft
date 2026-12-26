@@ -2129,4 +2129,56 @@ mod tests {
             assert!(!text.contains("selection point"), "spatial midpoint re-pick refusal: {text}");
         }
     }
+
+    /// Issue #40986: large distance-and-angle chamfers beside curved faces where two offset
+    /// circles/lines intersect on two branches must hit the intended branch (at the asked
+    /// distance and angle), not the closer spurious branch.
+    #[test]
+    fn large_distance_angle_chamfer_beside_round_face_hits_intended_branch() {
+        use solidcore_record::{Loop2, Plane, Region2, Vec2};
+        let cyl = |cx: f64, r: f64, h: f64| {
+            crate::extrude(&Plane::XY, &[Region2 { outer: Loop2::circle(Vec2::new(cx, 0.0), r), holes: vec![] }], 0.0, h).unwrap().remove(0)
+        };
+        let check = |name: &str, part: &crate::Body, edge: Vec3, d: f64, deg: f64, flip: bool, exact: [f64; 2]| {
+            let before = volume(part);
+            let out = imp::sides(part, &[edge], d, crate::ChamferSide::Angle(deg.to_radians()), flip)
+                .unwrap_or_else(|e| panic!("part {name} failed: {e:?}"));
+            let removed = before - volume(&out);
+            let err = exact.iter().map(|&want| (removed - want).abs() / want).fold(f64::INFINITY, f64::min);
+            assert!(err < 1e-3, "part {name}: removed={removed:.4}, expected one of {exact:?}");
+        };
+
+        // Part A: lens R1=28.376, R2=12.5
+        let a = crate::boolean(&cyl(0.0, 28.37623093170475, 10.0), &cyl(35.04683865388658, 12.5, 10.0), crate::BoolOp::Intersect).unwrap().unwrap();
+        check("A", &a, Vec3::new(26.781893226663627, 9.3776690645931, 5.0), 15.539, 75.0, false, [643.955, 602.807]);
+
+        // Part B: lens R1=5.764, R2=2.681
+        let b = crate::boolean(&cyl(0.0, 5.764066853217712, 10.0), &cyl(7.233145444166524, 2.6809663491092444, 10.0), crate::BoolOp::Intersect)
+            .unwrap()
+            .unwrap();
+        check("B", &b, Vec3::new(5.4164042286033975, 1.9715557107853616, 5.0), 3.6468696636128892, 75.0, true, [31.394, 30.614]);
+
+        // Part C: lens R1=5.389, R2=1.459
+        let c = crate::boolean(&cyl(0.0, 5.388833625239078, 10.0), &cyl(6.107803335658453, 1.459252324775385, 10.0), crate::BoolOp::Intersect)
+            .unwrap()
+            .unwrap();
+        check("C", &c, Vec3::new(5.2568303652906305, 1.1854376200651482, 5.0), 2.0315161407427698, 75.0, true, [10.935, 10.080]);
+
+        // Part D: lens R1=1.804, R2=4.550
+        let d = crate::boolean(&cyl(0.0, 1.8037728590522364, 10.0), &cyl(5.9496151104725605, 4.549511090573979, 10.0), crate::BoolOp::Intersect)
+            .unwrap()
+            .unwrap();
+        check("D", &d, Vec3::new(1.5087921649721028, 0.9885053009328144, 5.0), 1.7156043764250664, 75.0, true, [4.940, 5.022]);
+
+        // Part E: bar R1=1.218 with round bite R2=1.729
+        let e = crate::boolean(&cyl(0.0, 1.2184939022240473, 10.0), &cyl(0.8137146777249417, 1.7292495232508178, 10.0), crate::BoolOp::Cut)
+            .unwrap()
+            .unwrap();
+        check("E", &e, Vec3::new(-0.5182682396237276, 1.102780767675293, 5.0), 1.9669882757078785, 75.0, false, [4.622, 4.867]);
+
+        // Part F: bar R=78.854 with flat at x=0
+        let f_box = box_solid(Vec3::new(0.0, -200.0, -1.0), Vec3::new(200.0, 200.0, 11.0)).unwrap();
+        let f = crate::boolean(&cyl(60.5733290146057, 78.85391010305342, 10.0), &f_box, crate::BoolOp::Cut).unwrap().unwrap();
+        check("F", &f, Vec3::new(0.0, 50.485749975896745, 5.0), 97.95567527607803, 60.0, false, [12557.0, 12516.4]);
+    }
 }

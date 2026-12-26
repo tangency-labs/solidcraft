@@ -695,6 +695,31 @@ fn binormal_guess_point(
         .edgeuse(0)?
         .ok_or_else(|| invalid("no edge use 0"))?;
     let b = evaluate_binormal(cx.k, cx.target, eu0, t)?;
+    if let Some([f0, _]) = ops.solver().curved_section_feet {
+        if let Some(eu1) = ops.solver().edgeuse(1)? {
+            if let Ok(b1_eval) = evaluate_binormal(cx.k, cx.target, eu1, t) {
+                if let (Ok(b0), Ok(b1)) = (b.binormal.unitize(), b1_eval.binormal.unitize()) {
+                    if let Ok(m0) = (b1 - b0 * b0.dot(b1)).unitize() {
+                        let foot0 = b.point + b0 * f0[0] + m0 * f0[1];
+                        let domain = match within {
+                            Some(domain) => *domain,
+                            None => base0.natural_uv_domain_with_nurb(cx.k)?,
+                        };
+                        let dropped = base0.drop_point::<NoObject>(
+                            cx.k,
+                            foot0,
+                            &domain,
+                            &DropPointOptions::default(),
+                        )?;
+                        if dropped.success {
+                            let pnt = offset_evaluate_point(cx.k, ops, 0, dropped.result_uv)?;
+                            return Ok((pnt, b.tangent));
+                        }
+                    }
+                }
+            }
+        }
+    }
     let offset = offset_surface(ops, 1)?.offset_distance().abs();
     let mut bin_vec = b.binormal * offset;
     if half {

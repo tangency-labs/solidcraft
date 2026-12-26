@@ -743,6 +743,11 @@ pub struct FilletSolver {
     /// ([`crate::blend::chamfer_section::offsets`]), not the straight section's. A two-distance
     /// round's exact conic between faces that bend in the section is built only from those.
     pub chamfer_on_curves: bool,
+    /// Not upstream (#40986): expected foot displacements `[along_binormal, along_inward_normal]`
+    /// in the normal section for `[rail 0, rail 1]`, when [`FilletSolver::chamfer_on_curves`] is
+    /// true. Seeds section solves on the intended offset-surface intersection branch rather than
+    /// at the filleted edge.
+    pub curved_section_feet: Option<[[f64; 2]; 2]>,
     /// Not upstream (#36730): whether the chamfer keeps its edge's own offset beside a curved face
     /// where its chain's edges between planes have another. Where that face is flat under the
     /// chamfer it is then built on the flat's plane, as between two planes: the chain's next
@@ -985,6 +990,7 @@ impl FilletSolver {
             end_plans: [None, None],
             chamfer: None,
             chamfer_on_curves: false,
+            curved_section_feet: None,
             chamfer_keeps_own_offset: false,
             station_weights: [1.0, 1.0],
             station_rates: None,

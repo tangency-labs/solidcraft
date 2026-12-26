@@ -66,6 +66,18 @@ pub(crate) fn edge_section(
         let base = slot.surface.base_surface().clone();
         ops.setup_offset_extension(k, &base, domain)?;
     }
+    // For a chamfer solved on curved faces (`chamfer_section`), two offset surfaces can
+    // intersect on two branches; seeding at the edge can converge to the closer spurious
+    // branch (#40986). Try seeding at the exact curved-section feet first.
+    if let Some(feet) = ops.solver().curved_section_feet {
+        if !seeds[0].rolled && !seeds[1].rolled {
+            if let Some(section) =
+                curved_feet_section(ops, k, brep, point, normal, t, &domains, feet)?
+            {
+                return Ok(Some(section));
+            }
+        }
+    }
     let mut guess = [Point2::UNDEF; 2];
     for (((rail, domain), g), seed) in domains.iter().enumerate().zip(guess.iter_mut()).zip(seeds) {
         let Some(slot) = ops.solver().surface(rail)? else {
@@ -79,6 +91,73 @@ pub(crate) fn edge_section(
                 tgt_seam_side: seed.seam_side,
                 ..DropPointOptions::default()
             },
+        )?;
+        if !drop.success {
+            return Ok(None);
+        }
+        *g = drop.result_uv;
+    }
+    let [g0, g1] = guess;
+    let mut section = TsectPnt::new();
+    let found = ops.point_on_plane_solve(
+        k,
+        Some(brep),
+        point,
+        normal,
+        &domains[0],
+        &domains[1],
+        g0,
+        g1,
+        &mut section,
+    )?;
+    Ok(found.then_some(section))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn curved_feet_section(
+    ops: &mut dyn FilletSolverOps,
+    k: &Kernel,
+    brep: &mut Brep,
+    point: crate::geom::vector3d::Point3,
+    normal: crate::geom::vector3d::Vec3,
+    t: f64,
+    domains: &[Extent2d; 2],
+    feet: [[f64; 2]; 2],
+) -> Result<Option<TsectPnt>> {
+    use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
+    let (Some(eu0), Some(eu1)) = (ops.solver().edgeuse(0)?, ops.solver().edgeuse(1)?) else {
+        return Ok(None);
+    };
+    let o = BinormalOptions::default();
+    let e0 = evaluate_binormal(k, brep, eu0, t, false, &o)?;
+    let e1 = evaluate_binormal(k, brep, eu1, t, false, &o)?;
+    let (Ok(b0), Ok(b1)) = (e0.binormal.unitize(), e1.binormal.unitize()) else {
+        return Ok(None);
+    };
+    let (Ok(m0), Ok(m1)) = (
+        (b1 - b0 * b0.dot(b1)).unitize(),
+        (b0 - b1 * b1.dot(b0)).unitize(),
+    ) else {
+        return Ok(None);
+    };
+    let foot_pts = [
+        point + b0 * feet[0][0] + m0 * feet[0][1],
+        point + b1 * feet[1][0] + m1 * feet[1][1],
+    ];
+    let mut guess = [Point2::UNDEF; 2];
+    for ((rail, domain), (g, foot_pt)) in domains
+        .iter()
+        .enumerate()
+        .zip(guess.iter_mut().zip(foot_pts))
+    {
+        let Some(slot) = ops.solver().surface(rail)? else {
+            return Ok(None);
+        };
+        let drop = slot.surface.base_surface().drop_point::<NoObject>(
+            k,
+            foot_pt,
+            domain,
+            &DropPointOptions::default(),
         )?;
         if !drop.success {
             return Ok(None);
