@@ -52,6 +52,10 @@ const FITS: [f64; 2] = [1.0, 1.0 / 16.0];
 const SHORT: f64 = 100.0;
 /// How far the loops may be from the boundary of what the polygon sweeps, in fits' tolerances.
 const NEAR: f64 = 20.0;
+/// How far from the loops [`closed_slits`] lets the region swept's boundary lie inside them
+/// without saying so, in the tolerance's: the finest joining, so loops put together at it are
+/// not reported for their joins.
+const REPORTED: f64 = 0.5 * NEAR;
 /// The work ([`Flat::spend`]) between two asks whether to stop, some hundredths of a second, and
 /// the most done before the region is refused.
 const POLL: u32 = 20;
@@ -431,6 +435,61 @@ pub fn region_loops_of(
         }
     }
     Err(flat.halt.get().unwrap_or(Refusal::Region))
+}
+
+/// A place where the loops of [`region_loops_of`] may have closed a slit of the region swept.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClosedSlit {
+    /// A point of the plane, inside the loops, where the swept region's boundary may run; `None`
+    /// where the look for such places gave up, and one may be anywhere along the loops.
+    pub at: Option<[f64; 2]>,
+    /// How far the loops may be off there: 20 of the tolerances asked for. A slit deeper than this
+    /// is at most twice this wide; a shallower one can be of any width.
+    pub off: f64,
+}
+
+/// Where `loops`, built by [`region_loops_of`] from the same arguments, may have closed a slit of
+/// the region swept. Its check lets the loops pass over a slit narrower than 40 tolerances and no
+/// deeper than about 80, and over one of any width that is no deeper than 20. Here
+/// every point the region's boundary can run through is looked at again: it lies within 10 tolerances of the loops, or outside them, or is shown to be inside
+/// the region swept, or it is reported. So an empty answer says nothing was closed further in
+/// than 10 tolerances, but for specks no larger than the model's tolerance.
+///
+/// # Errors
+/// As [`region_loops_of`] for the section and the motion, and [`Refusal::Cancelled`] once `stop`
+/// says to.
+pub fn closed_slits(
+    moves: &dyn Rigid,
+    plane: Plane,
+    polygon: &[[f64; 2]],
+    tolerance: f64,
+    loops: &[Vec<Seg>],
+    stop: &dyn Fn() -> bool,
+) -> Result<Vec<ClosedSlit>, Refusal> {
+    checked_section(plane, polygon, tolerance)?;
+    if !moves.keeps_plane(cross(plane.x, plane.y)) {
+        return Err(Refusal::OutOfPlane);
+    }
+    let flat = Flat::until(moves, plane, stop);
+    let grid = moves.intervals().ok_or(Refusal::TurnsTooMuch)?;
+    let mut cover = super::certify::Cover::of(&flat, polygon, &grid);
+    let limits = super::certify::Limits {
+        near: REPORTED * tolerance,
+        speck: tolerance.min(MODEL_TOL),
+    };
+    let (at, all) = super::certify::left_inside(&mut cover, polygon, loops, &grid, limits);
+    if flat.halt.get() == Some(Refusal::Cancelled) {
+        return Err(Refusal::Cancelled);
+    }
+    let off = NEAR * tolerance;
+    let mut found: Vec<ClosedSlit> = at
+        .into_iter()
+        .map(|p| ClosedSlit { at: Some(p), off })
+        .collect();
+    if !all {
+        found.push(ClosedSlit { at: None, off });
+    }
+    Ok(found)
 }
 
 /// The curves the boundary of what `polygon` sweeps can run along, fitted to `tolerance` over
@@ -994,6 +1053,77 @@ mod tests {
                     assert!(d < 1e-2, "{c:?} {d} refused");
                 }
             }
+        }
+    }
+
+    /// A block `[-1, 1] × [0, 3]` with a slot `2g` wide from `y = 1` up, slid 1 along it, sweeps
+    /// `[-1, 1] × [0, 4]` less a slit from `y = 2` to 4. With a tolerance of 5e-7 the loops may be
+    /// `20 · 5e-7 = 1e-5` off and a slit of 2e-5 can be closed; `g` 1.5e-4 makes this one 3e-4
+    /// wide, so it is built open, `8 - 4g` in area, and nothing is reported. Slid as a square,
+    /// with no slot at all, nothing is either.
+    #[test]
+    fn an_open_slit_and_a_plain_slide_report_nothing() {
+        let tolerance = 5e-7;
+        let g = 1.5e-4;
+        let (_, plane, square) = square_turned();
+        let block = [
+            [-1.0, 0.0],
+            [1.0, 0.0],
+            [1.0, 3.0],
+            [g, 3.0],
+            [g, 1.0],
+            [-g, 1.0],
+            [-g, 3.0],
+            [-1.0, 3.0],
+        ];
+        let moves = Moves {
+            steps: vec![Motion::Slide {
+                by: [0.0, 1.0, 0.0],
+            }],
+        };
+        let rigid = moves.rigid().unwrap();
+        for polygon in [&block[..], &square[..]] {
+            let (loops, _) = region_loops(&moves, plane, polygon, tolerance).unwrap();
+            let found = closed_slits(&rigid, plane, polygon, tolerance, &loops, &|| false);
+            assert_eq!(found.unwrap(), Vec::new());
+        }
+    }
+
+    /// A block `[-1, 1] × [0, 3]` with a step 0.5 wide and 7e-6 deep in its top, slid 1 up, sweeps
+    /// `[-1, 1] × [0, 4]` less that step. With a tolerance of 5e-7 the loops may be `20 · 5e-7 =
+    /// 1e-5` off, more than the step is deep, so they can pass over it however wide it is; this
+    /// one is 25000 times as wide as the 2e-5 of the widest slit that can close. It is deeper than
+    /// the 5e-6 left unsaid, so it is reported, in the step, and with the 1e-5 the loops may be
+    /// off, which says nothing of its width. (Its floor is gone over in pieces of 5e-7, too many
+    /// to finish, so the look also gives up: one more entry, with no point.)
+    #[test]
+    fn a_wide_shallow_step_is_reported_by_how_far_the_loops_may_be_off() {
+        let (tolerance, g, deep) = (5e-7, 0.25, 7e-6);
+        let (_, plane, _) = square_turned();
+        let block = [
+            [-1.0, 0.0],
+            [1.0, 0.0],
+            [1.0, 3.0],
+            [g, 3.0],
+            [g, 3.0 - deep],
+            [-g, 3.0 - deep],
+            [-g, 3.0],
+            [-1.0, 3.0],
+        ];
+        let moves = Moves {
+            steps: vec![Motion::Slide {
+                by: [0.0, 1.0, 0.0],
+            }],
+        };
+        let rigid = moves.rigid().unwrap();
+        let (loops, _) = region_loops(&moves, plane, &block, tolerance).unwrap();
+        let found = closed_slits(&rigid, plane, &block, tolerance, &loops, &|| false).unwrap();
+        assert!(found.iter().any(|slit| slit.at.is_some()));
+        for slit in found {
+            assert!((slit.off - 1e-5).abs() < 1e-15, "{slit:?}");
+            let Some(p) = slit.at else { continue };
+            assert!(p[0].abs() <= g + slit.off, "{p:?}");
+            assert!(p[1] >= 4.0 - deep - slit.off && p[1] <= 4.0, "{p:?}");
         }
     }
 

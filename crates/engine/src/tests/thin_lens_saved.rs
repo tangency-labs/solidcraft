@@ -113,3 +113,27 @@ fn cylinders_overlapping_a_hair_far_out_refused_by_0_69_0_intersect_on_open() {
     let rebuilt = volumes(&mut opened);
     assert!(rebuilt.len() == 1 && rel(rebuilt[0], lens) < 2e-5, "{rebuilt:?} against {lens}");
 }
+
+/// #34987: `leaning-cone-tip-join-refused-0.71.0.sc`, saved by the 0.71.0 release CLI: a cone of
+/// base radius 15 whose axis leans 5 degrees (`Cone1`), its height `Tall`, and a 60 x 40 x 25 block
+/// (`Block`) joined to it. `Tall` was changed from 21 to 20, which puts the apex at (30, 20, 20),
+/// 2e-5 inside the block's underside. 0.71.0 refused the join there ("UVEdge/UVEdge Gap") and saved
+/// the design with `Block` failing and `Cone` the cone alone. This build refuses it too: the design
+/// opens as it was saved, `Block` still says why, and the cone is untouched.
+#[test]
+fn a_leaning_cone_tip_in_a_block_refused_by_0_71_0_opens_as_saved() {
+    let cone = 1500.0 * PI;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/leaning-cone-tip-join-refused-0.71.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({ "path": path }));
+    for when in ["opened", "checked again", "computed again"] {
+        match when {
+            "checked again" => drop(opened.settle_recheck(true)),
+            "computed again" => drop(run(&mut opened, "timeline.compute_all", json!({}))),
+            _ => {}
+        }
+        assert!(rel(volume(&mut opened), cone) < 1e-9, "{when}: {}", volume(&mut opened));
+        let refused = opened.model.results.iter().find(|r| r.name == "Block").unwrap();
+        assert!(refused.error.is_some(), "{when}: the join is refused");
+    }
+}
