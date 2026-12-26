@@ -2972,6 +2972,21 @@ fn a_blend_of_an_inside_corner_keeps_its_end_faces_tolerance() {
                 volume(&b)
             );
             let (k, brep) = kernel_copy(&b);
+            // a round's faces are cylinders, a chamfer's planes
+            let cylinders = brep
+                .face_list()
+                .iter()
+                .filter(|&&f| {
+                    let face = brep.face(f).unwrap();
+                    match face.surface.as_ref().unwrap().kind() {
+                        SurfaceKind::Cone(c) => c.is_cylinder(),
+                        SurfaceKind::Plane(_) => false,
+                        _ => panic!("{what}: a face neither plane nor cylinder"),
+                    }
+                })
+                .count();
+            let round = matches!(kind, Blend::Round);
+            assert_eq!(cylinders, if round { n } else { 0 }, "{what}");
             let ends: Vec<f64> = brep
                 .face_list()
                 .iter()

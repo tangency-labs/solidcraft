@@ -134,12 +134,10 @@ pub use crate::blend::fillet_law::{
 pub use crate::blend::fillet_standard_solver::p1::{FilletLaw, FilletLawKind};
 #[cfg(test)]
 use crate::blend::round_room::RoundRefusal;
-use crate::boolean::merge::p1::continued_face_tolerance;
 use crate::boolean::topology_intersector::p1::TopologyIntersector;
 use crate::error::blend::BlendFailure;
 use crate::error::EntityRef;
 use crate::error::{Result, SolidError};
-use crate::geom::attribute::ids;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::solution_array::SolutionObject;
 use crate::intersect::point_class::ClassObject;
@@ -149,7 +147,7 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::surface::surface::Surface;
 use crate::topology::brep::{p4 as brep_p4, p5 as brep_p5};
 use crate::topology::edge as topo_edge;
-use crate::topology::face::{p1 as face_p1, p2 as face_p2, p3 as face_p3};
+use crate::topology::face::{p1 as face_p1, p2 as face_p2};
 use crate::topology::{loopuse, vertex, Brep, EdgeId};
 
 const OP_NOTE: &str = "blend::fillet_executive::p1::FilletExecutive::note_fillet_error";
@@ -1517,31 +1515,12 @@ pub(crate) fn remove_topo_edges_with_notifications(
             }
         }
 
-        // Not upstream (tangency-labs/solidcore#3771): the cap of an inside corner carries an end
-        // face on, which keeps its own tolerance, not the cap's
-        let continued = match (&faces[..], notifications.as_deref()) {
-            (&[f0, f1], Some(env)) => continued_face_tolerance(b, [f0, f1], |f| {
-                let key = (env.key_of)(EntityRef::Face(f)).key;
-                env.attributes
-                    .find_attribute(key, ids::FILLET_TARGET_FACE)
-                    .is_some()
-            })?,
-            _ => None,
-        };
-
         // Now delete the edge
         match notifications.as_deref_mut() {
             Some(env) => {
                 brep_p4::delete_edge(k, b, &mut brep_p4::DeleteEnv::from_notify(env), edge, None)?;
             }
             None => brep_p4::with_local_env(|d| brep_p4::delete_edge(k, b, d, edge, None))?,
-        }
-
-        if let Some(tolerance) = continued {
-            let mut left = faces.iter().copied().filter(|&f| b.face(f).is_ok());
-            if let (Some(merged), None) = (left.next(), left.next()) {
-                face_p3::set_tolerance(b, merged, tolerance, false, false)?;
-            }
         }
 
         // Delete topological vertex and combine two adjacent edges
