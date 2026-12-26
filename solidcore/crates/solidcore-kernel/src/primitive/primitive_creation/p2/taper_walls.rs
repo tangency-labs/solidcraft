@@ -78,7 +78,8 @@
 //! A rounded reflex corner that reaches a wall across the section splits it the same way, where
 //! it touches the wall, and so do two reflex corners that meet; a draft leaning out splits where
 //! the space about the section does (a slot narrower at its mouth). Walls that close face to face
-//! with nothing between them used up, and a far end that would run through itself, are refused.
+//! with nothing between them used up (a web between two slots) split it past either end of what
+//! they share (solidcraft#41027), and a far end that would run through itself is refused.
 //! The fork, and the split of #33619 at sharp corners, ran the walls through each other there
 //! (solidcraft#38852).
 
@@ -1127,6 +1128,9 @@ type Walls = core::result::Result<Vec<Curve>, CornerRefusal>;
 
 /// The inputs of [`curvature_keeping_walls`].
 pub(super) struct WallsInput<'a> {
+    /// (not in the fork, solidcraft#41027) Refuse a corner that opens a gap: its rule closes it
+    /// with a round, which these walls don't make.
+    pub(super) no_gaps: bool,
     /// `bTangent`: gaps closed by the walls' tangent planes.
     pub tangent: bool,
     /// The profile, one closed chain.
@@ -1568,6 +1572,9 @@ struct Sections<'a> {
     outs: Vec<usize>,
     /// Each stretch of an arc: about where its angles start, and their extent.
     spans: Vec<(f64, f64)>,
+    /// The walls that closed face to face over a part of their length
+    /// ([`Sections::face_to_face`]): the ridge between them may take either end of what is left.
+    parted: Vec<usize>,
     n: Vec3,
     h: Vec3,
 }
@@ -1824,6 +1831,154 @@ impl Sections<'_> {
         set(next, wa, s2)?;
         set(prev, after, s2)?;
         Ok(())
+    }
+
+    /// (not in the fork, solidcraft#41027) The section where two of its lines have come `facing`
+    /// each other, with nothing between them that closes there: a web between two slots that
+    /// overlap. It closes along what the two share, a ridge, and falls into two loops, one past
+    /// either end of it. A line that ends there goes on into a round, which touches the other line
+    /// there and crosses it from there up, or turns away at a reflex corner. A round touches but
+    /// for rounding, and the split is taken where every one has. The fraction of the height it is
+    /// taken at; `None`, nothing changed, where a line ends in any other way.
+    #[allow(clippy::too_many_arguments)] // the walk's state
+    fn face_to_face(
+        &mut self,
+        live: &mut Vec<bool>,
+        prev: &mut Vec<usize>,
+        next: &mut Vec<usize>,
+        facing: &Facing,
+        moves: f64,
+        tol: f64,
+    ) -> Result<Option<f64>> {
+        let n = self.n;
+        let [a, b] = facing.lines;
+        let [[a_low, b_low], [a_high, b_high]] = facing.ends;
+        let (pa, na, pb, nb) = (at(prev, a)?, at(next, a)?, at(prev, b)?, at(next, b)?);
+        let mut f = facing.f;
+        let mut touching = Vec::new();
+        // (`joint`: the stretch that starts where the line ends)
+        for (ends, q, joint, on, line) in [
+            (a_low, facing.low, a, pa, b),
+            (b_low, facing.low, nb, nb, a),
+            (a_high, facing.high, na, na, b),
+            (b_high, facing.high, b, pb, a),
+        ] {
+            if !ends {
+                continue;
+            }
+            if at_ref(&self.pieces, at(&self.ins, joint)?)?.kind != PieceKind::Ruling {
+                if !reflex(self, prev, moves, joint, q)? {
+                    return Ok(None);
+                }
+                continue;
+            }
+            if !self.grows(on)? {
+                return Ok(None);
+            }
+            touching.push([on, line]);
+        }
+        // (two rounds that end one stretch each at one point touch each other too)
+        for (both, x, y) in [(a_low && b_low, pa, nb), (a_high && b_high, na, pb)] {
+            if both && self.grows(x)? && self.grows(y)? {
+                touching.push([x, y]);
+            }
+        }
+        for [round, other] in touching {
+            let (round, other) = (self.wall(round)?, self.wall(other)?);
+            let left = |f: f64| round_contact(round, other, moves, f, n).map(|(gap, _)| gap);
+            let (Some(apart), Some(ahead)) = (left(facing.f), left(1.0)) else {
+                return Ok(None);
+            };
+            if apart > 0.0 {
+                let touch = facing.f + (1.0 - facing.f) * (apart / (apart - ahead));
+                if !(ahead <= 0.0 && (touch - facing.f) * self.h.length() <= tol) {
+                    return Ok(None);
+                }
+                f = max2(f, touch);
+            }
+        }
+        if (a_low && b_low && pa == nb) || (a_high && b_high && pb == na) {
+            return Ok(None);
+        }
+        for (ends, piece, q) in [
+            (a_low, at(&self.ins, a)?, facing.low),
+            (b_low, at(&self.outs, b)?, facing.low),
+            (a_high, at(&self.outs, a)?, facing.high),
+            (b_high, at(&self.ins, b)?, facing.high),
+        ] {
+            if ends {
+                self.end(piece, f, q)?;
+            }
+        }
+        // what is left of either line: the stretch itself before the ridge, and past it a new one,
+        // or the stretch itself where nothing is left before
+        let mut past = [a, b];
+        for (slot, (closed_before, closed_past)) in
+            past.iter_mut().zip([(a_low, a_high), (b_high, b_low)])
+        {
+            let w = *slot;
+            if closed_before && closed_past {
+                *live.get_mut(w).ok_or_else(|| defect(WALL_INDEX))? = false;
+            } else if !closed_before && !closed_past {
+                let (part, after) = (self.wall_of.len(), at(next, w)?);
+                self.wall_of.push(at(&self.wall_of, w)?);
+                self.ins.push(0);
+                self.outs.push(at(&self.outs, w)?);
+                self.spans.push(at(&self.spans, w)?);
+                live.push(true);
+                prev.push(w);
+                next.push(after);
+                *prev.get_mut(after).ok_or_else(|| defect(WALL_INDEX))? = part;
+                *slot = part;
+            }
+        }
+        let [a_past, b_past] = past;
+        for w in [a, b] {
+            self.parted.push(at(&self.wall_of, w)?);
+        }
+        self.pieces.push(Piece {
+            a: at(&self.wall_of, a)?,
+            b: at(&self.wall_of, b)?,
+            kind: PieceKind::Ridge,
+            seam: Seam {
+                p: facing.high + f * self.h,
+                f0: f,
+                ..Seam::default()
+            },
+            none: false,
+            toward: None,
+        });
+        self.end(self.pieces.len() - 1, f, facing.low)?;
+        let low = (if a_low { pa } else { a }, if b_low { nb } else { b_past });
+        let high = (
+            if b_high { pb } else { b },
+            if a_high { na } else { a_past },
+        );
+        for ((x, y), q) in [(low, facing.low), (high, facing.high)] {
+            let (kind, toward) = self.kind(x, y, q, n)?;
+            self.pieces.push(Piece {
+                a: at(&self.wall_of, x)?,
+                b: at(&self.wall_of, y)?,
+                kind,
+                seam: Seam {
+                    p: q + f * self.h,
+                    f0: f,
+                    ..Seam::default()
+                },
+                none: false,
+                toward,
+            });
+            let piece = self.pieces.len() - 1;
+            for (list, i, to) in [
+                (&mut *next, x, y),
+                (&mut *prev, y, x),
+                (&mut self.outs, x, piece),
+                (&mut self.ins, y, piece),
+            ] {
+                *list.get_mut(i).ok_or_else(|| defect(WALL_INDEX))? = to;
+            }
+        }
+        Ok(Some(f))
     }
 
     /// How stretch `y` goes on from stretch `x` at the point `q` of both: a corner or smoothly, and
@@ -2294,6 +2449,21 @@ struct Split {
     meets: bool,
 }
 
+/// Two lines of one loop face to face ([`facing_event`]).
+#[derive(Debug, Clone, Copy)]
+struct Facing {
+    /// The fraction of the height.
+    f: f64,
+    /// The two stretches; the second runs against the first.
+    lines: [usize; 2],
+    /// The start of what they share there, along the first, in the profile's plane.
+    low: Point3,
+    /// Its end.
+    high: Point3,
+    /// At `low` and at `high`: whether the first line ends there, and whether the second does.
+    ends: [[bool; 2]; 2],
+}
+
 /// Where on a stretch another touches it ([`Sections::touched`]).
 #[derive(Debug, Clone, Copy)]
 enum Touched {
@@ -2483,9 +2653,9 @@ fn round_event(
 }
 
 /// (not in the fork, solidcraft#38852) The lowest fraction of the height in `[from, below]` at
-/// which two lines of one loop come face to face, over more than `tol` of their lengths, and the
-/// middle of what they share there. The section closes along all of it at once: a web between two
-/// slots, or a slot between two legs.
+/// which two lines of one loop come face to face, over more than `tol` of their lengths. The
+/// section closes along all of what they share there at once: a web between two slots, or a slot
+/// between two legs ([`Sections::face_to_face`]).
 fn facing_event(
     sections: &Sections<'_>,
     live: &[bool],
@@ -2494,9 +2664,9 @@ fn facing_event(
     from: f64,
     below: f64,
     tol: f64,
-) -> Result<Option<(f64, Point3)>> {
+) -> Result<Option<Facing>> {
     let n = sections.n;
-    let mut best: Option<(f64, Point3)> = None;
+    let mut best: Option<Facing> = None;
     for a in 0..sections.wall_of.len() {
         if !at(live, a)? {
             continue;
@@ -2525,7 +2695,7 @@ fn facing_event(
             } else {
                 continue;
             };
-            if best.is_some_and(|(least, _)| f >= least) {
+            if best.is_some_and(|least| f >= least.f) {
                 continue;
             }
             if in_loop.is_none() {
@@ -2549,7 +2719,16 @@ fn facing_event(
             };
             let (lo, hi) = (max2(a0, b0), min2(a1, b1));
             if hi - lo > tol {
-                best = Some((f, p + 0.5 * (lo + hi) * wa.dir));
+                best = Some(Facing {
+                    f,
+                    lines: [a, b],
+                    low: p + lo * wa.dir,
+                    high: p + hi * wa.dir,
+                    ends: [
+                        [a0 >= b0 - tol, b0 >= a0 - tol],
+                        [a1 <= b1 + tol, b1 <= a1 + tol],
+                    ],
+                });
             }
         }
     }
@@ -2818,6 +2997,7 @@ fn walls_closing_at_apexes(
                 }
             })
             .collect(),
+        parted: Vec::new(),
         n,
         h,
     };
@@ -2968,14 +3148,25 @@ fn walls_closing_at_apexes(
         let within = |lower: f64, upper: f64| (upper - lower) * input.height.abs() <= tol;
         let split = split_event(&sections, &live, &prev, &next, moves, f_cur, below, tol)?;
         let facing = facing_event(&sections, &live, &next, moves, f_cur, min2(below, 1.0), tol)?;
-        let facing = facing.filter(|(f, _)| split.is_none_or(|s| within(s.f, *f) || *f < s.f));
-        if let Some((f, q)) = facing {
-            // two walls come face to face. Where a wall between them closes there, that event
-            // tells what is left (a slot's end); with none, the section would pinch along them
-            if !within(f, f_event) {
-                return Ok(refuse(TaperCornerRefusal::WallCloses, q + f * h));
-            }
-        } else if let Some(split) = split {
+        let facing = facing.filter(|w| split.is_none_or(|s| within(s.f, w.f) || w.f < s.f));
+        // two walls come face to face. Where a wall between them closes there, that event tells
+        // what is left (a slot's end); with none, the section closes along what they share and
+        // splits there
+        if let Some(facing) = facing.filter(|w| !within(w.f, f_event)) {
+            // (on the far end itself its cap would pinch along them)
+            let split = if within(facing.f, 1.0) {
+                None
+            } else {
+                sections.face_to_face(&mut live, &mut prev, &mut next, &facing, moves, tol)?
+            };
+            let Some(f) = split else {
+                let q = 0.5 * (facing.low + facing.high);
+                return Ok(refuse(TaperCornerRefusal::WallCloses, q + facing.f * h));
+            };
+            f_cur = f;
+            continue;
+        }
+        if let Some(split) = split.filter(|_| facing.is_none()) {
             // Corners that all come to one point where the whole section closes, a star's, reach
             // each other there by rounding only: no split, but that closure. All walls then pass
             // through that point, so the section only shrinks toward it, and nothing splits it
@@ -3254,6 +3445,7 @@ fn walls_closing_at_apexes(
         wall_of,
         ins,
         outs,
+        parted,
         ..
     } = sections;
     for piece in &mut pieces {
@@ -3488,7 +3680,7 @@ fn walls_closing_at_apexes(
                 .collect();
             if at(&ran_out, i)? {
                 edges.apex_sides([&s0, &e0], [u0, u1], [v0, domain.v_max()])?;
-            } else if stretches.len() < 2 {
+            } else if stretches.len() < 2 && !parted.contains(&i) {
                 for seam in w_ends {
                     if let Some(corner) = edges.seam(w, seam, &frame, OrientType::Same)? {
                         return Ok(refuse(TaperCornerRefusal::NotExact, corner));
@@ -3510,7 +3702,9 @@ fn walls_closing_at_apexes(
                 // of the corner's seams, which come down to the split's point between them.
                 // Its loop is the edges' walk from the bottom, each edge on from where the
                 // one before ends: the end seams up, a far edge back, the seams down to the
-                // split and up again, the other far edge, the start seams down.
+                // split and up again, the other far edge, the start seams down. (So too for a
+                // wall that met another along a ridge, which is run from its end to its start:
+                // the walls beyond the ridge may come up to it from either)
                 let mut steps: Vec<(WallStep, Point3, Point3)> = Vec::new();
                 for (j, seam) in w_ends.iter().enumerate() {
                     steps.push((WallStep::End(j), seam.p, seam.x));
@@ -3650,6 +3844,15 @@ pub(super) fn curvature_keeping_walls(
     };
     let d = n;
     let n = profile_plane(&walls, d, tol)?;
+    if input.no_gaps {
+        for (i, b) in walls.iter().enumerate() {
+            let a = at_ref(&walls, (i + walls.len() - 1) % walls.len())?;
+            let turn = n.ccw_angle_between(tangent_at(a, b.start)?, tangent_at(b, b.start)?)?;
+            if turn.abs() > EFF_ZERO_SQRT && side * turn < 0.0 {
+                return Ok(refuse(TaperCornerRefusal::NotExact, b.start));
+            }
+        }
+    }
     if input.tangent {
         walls = with_tangent_planes(&walls, n, d, input.offset, side)?;
     }

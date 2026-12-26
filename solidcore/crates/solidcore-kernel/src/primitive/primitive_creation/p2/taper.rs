@@ -445,6 +445,8 @@ fn taper(
     }
 
     let mut empty_offsets = false;
+    // the walls follow their section up the height, where it may have split
+    let mut walls_followed = keep_curvature || tangent_planes;
     let mut trim_curves: Vec<Curve> = Vec::new();
 
     if (keep_curvature || tangent_planes) && (!height.is_finite() || height.abs() <= brep_tol) {
@@ -462,6 +464,7 @@ fn taper(
         brep,
         scratch,
         &WallsInput {
+            no_gaps: false,
             tangent: false,
             composite: &composite,
             inputs: &input,
@@ -483,6 +486,7 @@ fn taper(
             brep,
             scratch,
             &WallsInput {
+                no_gaps: false,
                 tangent: tangent_planes,
                 composite: &composite,
                 inputs: &input,
@@ -501,6 +505,17 @@ fn taper(
         let faces = a.faces(scratch)?;
         a.copy_faces_into(scratch, &faces, brep)?;
     } else {
+        let gapless = WallsInput {
+            no_gaps: true,
+            tangent: false,
+            composite: &composite,
+            inputs: &input,
+            normal: *normal,
+            height,
+            offset,
+            side: direction,
+            tol: brep_tol,
+        };
         // offset the composite curve - extend convex joints and intersect concave ones
         let params = OffsetParams {
             xsect_tol_3d: 2.0 * zone_tol,
@@ -523,7 +538,12 @@ fn taper(
 
         // walls that meet across the profile before the far end (#18452): refused at the
         // lowest height where they meet
-        if let Some(at) = offset_junction(a.kernel(brep)?, &trimmed, 2.0 * zone_tol)? {
+        let junction = offset_junction(a.kernel(brep)?, &trimmed, 2.0 * zone_tol)?;
+        let mut followed = None;
+        if junction.is_some() || trimmed.is_empty() {
+            followed = followed_walls(a, brep, &gapless)?;
+        }
+        if let Some(at) = junction.filter(|_| followed.is_none()) {
             let (corner, share) = walls_meet(
                 a.kernel(brep)?,
                 &composite,
@@ -540,7 +560,9 @@ fn taper(
             }));
         }
 
-        if trimmed.is_empty() {
+        if followed.is_some() {
+            // (built already)
+        } else if trimmed.is_empty() {
             state.missing_faces = true;
             empty_offsets = true;
         } else {
@@ -619,7 +641,14 @@ fn taper(
             }
         }
 
-        if state.missing_faces {
+        if state.missing_faces && followed.is_none() && !empty_offsets {
+            followed = followed_walls(a, brep, &gapless)?;
+        }
+        if let Some(far_curves) = followed {
+            walls_followed = true;
+            empty_offsets = false;
+            trim_curves = far_curves;
+        } else if state.missing_faces {
             // redo with the surface intersection method
             let surfaces = a.new_brep(brep)?;
             let intersections = a.new_brep(brep)?;
@@ -672,7 +701,7 @@ fn taper(
             crvs_cleanup(a.kernel(brep)?, &mut chain, brep_tol)?;
             faces.push(chain);
         }
-        if keep_curvature || tangent_planes {
+        if walls_followed {
             // (not in the fork, solidcraft#38852) walls whose section split: one loop can lie in
             // another (a slot leaning out that closes at its mouth), a hole in its cap. The cap
             // of all of them together sorts them out
@@ -692,6 +721,42 @@ fn taper(
     a.shrink_geometry(brep)?;
     a.stitch_and_orient(brep)?;
     Ok(None)
+}
+
+/// (not in the fork, solidcraft#41027) The side faces of a draft whose far end has lost a curve of
+/// the profile: its section closed a wall, or split, on the way up. For a profile of lines and arcs
+/// whose corners open no gap, every corner rule gives the same walls, and they follow that exactly
+/// ([`curvature_keeping_walls`]). Built into `brep`; the far end's curves, or `None`, nothing
+/// built, for any other profile and where they cannot be closed.
+fn followed_walls(
+    a: &mut impl PrimitiveCreationAccess,
+    brep: BrepId,
+    input: &WallsInput<'_>,
+) -> Result<Option<Vec<Curve>>> {
+    if !lines_and_arcs(a.kernel(brep)?, input.composite, input.inputs, input.tol)? {
+        return Ok(None);
+    }
+    let walls = a.new_brep(brep)?;
+    let mut build = || {
+        a.set_editing(walls, true)?;
+        a.set_brep_tolerance(walls, input.tol)?;
+        let made = curvature_keeping_walls(a, brep, walls, input)?;
+        let Ok(far_curves) = made else {
+            return Ok(None);
+        };
+        a.stitch_faces(walls, input.tol)?;
+        Ok(Some((far_curves, a.faces(walls)?)))
+    };
+    let built: Result<_> = build();
+    let copied = match built {
+        Ok(Some((far_curves, faces))) => a
+            .copy_faces_into(walls, &faces, brep)
+            .map(|()| Some(far_curves)),
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Ok(None) | Err(_) => Ok(None),
+    };
+    a.delete_brep(walls);
+    copied
 }
 
 /// Where three or more of the trimmed offset pieces `pieces` end at one point (within
