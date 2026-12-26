@@ -724,3 +724,26 @@ fn a_flat_moved_past_the_round_of_a_leg_beside_it_is_refused() {
         assert!((got - want).abs() < 1e-4, "rounded {rounded} by {d}: {got} against {want}");
     }
 }
+
+/// `plate-side-off-its-disc-0.73.0.sc`, saved by SolidCraft 0.73.0 (`solidcraft-cli run --save`): the
+/// 32 x 32 x 6 plate of #39040 with a disc of radius 9 about its corner, in one outline, and its side
+/// y = 32 moved in by 9. The plate would touch the disc along a line only; 0.73.0 left the disc out,
+/// 32 x 23 x 6 without a word. This build refuses the move. Opened, the plate is shown as saved, the
+/// move is said not to build, and the plate is kept; Undo shows it with its disc, not moved.
+#[test]
+fn a_side_moved_off_its_disc_by_0_73_0_is_said_and_kept() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/plate-side-off-its-disc-0.73.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = 32.0 * 23.0 * 6.0;
+    let got = volume(&mut s);
+    assert!(rel(got, saved) < 1e-9, "as saved: {got}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("OffsetFace1 can't be rebuilt in this version") && said.contains("The body as it was saved is kept"), "{said}");
+    let got = volume(&mut s);
+    assert!(rel(got, saved) < 1e-9, "kept: {got}");
+    run(&mut s, "edit.undo", json!({}));
+    let whole = (32.0 * 32.0 + 0.75 * std::f64::consts::PI * 81.0) * 6.0;
+    let got = volume(&mut s);
+    assert!(rel(got, whole) < 1e-9, "not moved: {got}, by hand {whole}");
+}
