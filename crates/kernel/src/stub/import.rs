@@ -183,6 +183,21 @@ impl ImportChecks {
         ImportCheckWait::Finished(self.wait().unwrap_or_default())
     }
 
+    /// Make this thread's import checks wait to be run: the stub starts none, so nothing waits.
+    pub fn defer_on_this_thread(_defer: bool) -> bool {
+        false
+    }
+
+    /// Run the checks that wait on this thread: the stub has none, so none are left.
+    pub fn run_deferred(_more: impl FnMut() -> bool) -> bool {
+        false
+    }
+
+    /// Keep the checks that wait on this thread waiting: the stub has none, so none are left.
+    pub fn hold_deferred() -> bool {
+        false
+    }
+
     fn wait_on(run: &Run) -> Ended {
         let mut g = run.ended.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
@@ -316,6 +331,12 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
 /// Always: no kernel.
 pub fn records_noted(records: ImportRecords, imp: &StepImport, notes: Vec<String>) -> Result<(ImportRecords, Arc<StepImport>)> {
     unread("records import")
+}
+
+/// The records with their gaps as tolerances: none, no kernel measures them.
+#[must_use]
+pub fn records_stating_their_gaps(_records: &ImportRecords, _most: f64) -> Option<SharedRecords> {
+    None
 }
 
 /// A note about a body or the file for the records' warnings: its detail alone, since the stub
