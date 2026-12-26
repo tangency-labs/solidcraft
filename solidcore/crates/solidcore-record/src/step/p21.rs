@@ -302,6 +302,19 @@ pub struct Header {
     pub authorization: String,
 }
 
+/// How many of the optional sections of Part 21 edition 3 a file has. The parser passes over them:
+/// it reads none of their entries, resolves no anchor or reference and checks no signature.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SkippedSections {
+    /// `ANCHOR` sections, whose names stand for records of this file.
+    pub anchors: usize,
+    /// `REFERENCE` sections, whose names stand for records of other files.
+    pub references: usize,
+    /// `SIGNATURE` sections, before or after `END-ISO-10303-21;`. A section after it that never
+    /// ends is not counted.
+    pub signatures: usize,
+}
+
 /// A parsed exchange file.
 #[derive(Clone, Debug, Default)]
 pub struct Exchange {
@@ -319,6 +332,8 @@ pub struct Exchange {
     pub entities: BTreeMap<u64, Entity>,
     /// Ids defined more than once (the first definition is kept).
     pub duplicates: Vec<u64>,
+    /// The sections passed over.
+    pub skipped: SkippedSections,
     /// Length of the text this exchange was parsed from, in bytes, counted before a leading
     /// byte order mark is stripped. Zero from [`Default`].
     pub source_bytes: usize,
@@ -559,6 +574,16 @@ impl Lexer<'_> {
                 _ => self.i += 1,
             }
         }
+    }
+
+    /// The `SIGNATURE` sections after `END-ISO-10303-21;`, where edition 3 puts them. The exchange
+    /// structure is over, so nothing here is an error: whatever else follows ends the count.
+    fn signatures_after_the_end(&mut self) -> usize {
+        let mut count = 0;
+        while self.keyword().as_deref() == Ok("SIGNATURE") && self.skip_section().is_ok() {
+            count += 1;
+        }
+        count
     }
 
     fn keyword(&mut self) -> Result<String, Error> {
@@ -1358,6 +1383,7 @@ fn read_exchange(
                 if unreadable_total > instances / 100 {
                     return lx.fail("more than one percent of DATA instances are unreadable");
                 }
+                ex.skipped.signatures += lx.signatures_after_the_end();
                 return Ok((
                     ex,
                     Recovery {
@@ -1367,7 +1393,14 @@ fn read_exchange(
                 ));
             }
             // Optional Part 21 edition 3 metadata is skipped, not resolved.
-            "ANCHOR" | "REFERENCE" | "SIGNATURE" => lx.skip_section()?,
+            "ANCHOR" | "REFERENCE" | "SIGNATURE" => {
+                lx.skip_section()?;
+                match kw.as_str() {
+                    "ANCHOR" => ex.skipped.anchors += 1,
+                    "REFERENCE" => ex.skipped.references += 1,
+                    _ => ex.skipped.signatures += 1,
+                }
+            }
             _ => return lx.fail(&format!("unexpected `{kw}`")),
         }
     }
@@ -1685,6 +1718,50 @@ ENDSEC;END-ISO-10303-21;",
         let ex = parse(text).unwrap();
         assert_eq!(ex.entities.len(), 1);
         assert_eq!(ex.get(1).unwrap().name(), "A");
+    }
+
+    /// #40825: the sections passed over are counted, the signatures after the end of the exchange
+    /// structure too, whatever their Base64 text holds. What else follows the end is no error.
+    #[test]
+    fn sections_passed_over_are_counted() {
+        let skipped = |anchors, references, signatures| SkippedSections {
+            anchors,
+            references,
+            signatures,
+        };
+        let file = |before: &str, after: &str| {
+            let text = format!("ISO-10303-21;{before}DATA;#1=A();ENDSEC;END-ISO-10303-21;{after}");
+            let ex = parse(&text).unwrap();
+            assert_eq!(ex.entities.len(), 1, "{text}");
+            ex.skipped
+        };
+        let signature = "SIGNATURE;\nMIIB//ENDSECab+/ENDSEC==\nENDSEC;\n";
+        assert_eq!(file("", ""), skipped(0, 0, 0));
+        assert_eq!(
+            file("ANCHOR;<part>=#1;ENDSEC;REFERENCE;#2=<a.stp#x>;ENDSEC;", ""),
+            skipped(1, 1, 0)
+        );
+        assert_eq!(file(signature, ""), skipped(0, 0, 1));
+        assert_eq!(file("", &format!("\n{signature}")), skipped(0, 0, 1));
+        assert_eq!(
+            file(
+                "ANCHOR;ENDSEC;",
+                &format!("/* two */{signature}signature MIIB endsec ;")
+            ),
+            skipped(1, 0, 2)
+        );
+        for (after, signatures) in [
+            ("\0\0\0", 0),
+            ("SIGNATURE;MIIB", 0),
+            ("SIGNATURE", 0),
+            ("SIGNATURES;MIIB ENDSEC;", 0),
+            ("/* never closed", 0),
+            ("SIGNATURE;'ENDSEC;", 0),
+            ("SIGNATURE;MIIB ENDSEC; and more SIGNATURE;MIIB ENDSEC;", 1),
+            ("ISO-10303-21;SIGNATURE;MIIB ENDSEC;", 0),
+        ] {
+            assert_eq!(file("", after), skipped(0, 0, signatures), "{after:?}");
+        }
     }
 
     #[test]

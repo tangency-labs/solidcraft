@@ -9,6 +9,7 @@
 
 mod checks;
 mod free_curves;
+mod handling;
 pub mod p21;
 mod parallel;
 mod pmi;
@@ -31,7 +32,7 @@ pub use pmi::{ReadPmi, step_read_pmi};
 /// What an import brought in and its warnings, as values: kernel-api's, so a build without
 /// solidcore names them too.
 pub use solidcraft_kernel_api::import::{
-    ImportCheckProgress, ImportCheckStage, ImportCheckWait, ImportIssue, IssueKind, LeftOut, StepMetadata, StepNode,
+    Handling, ImportCheckProgress, ImportCheckStage, ImportCheckWait, ImportIssue, IssueKind, LeftOut, StepMetadata, StepNode,
 };
 pub use store::{ImportStore, finish_kept_imports, set_import_store, wait_for_kept_imports, with_import_store};
 
@@ -1611,7 +1612,7 @@ impl Reader {
     }
 
     fn product_name(&self, pd: u64) -> String {
-        self.given_product_name(pd).unwrap_or_else(|| "Import".into())
+        self.given_product_name(pd).unwrap_or("Import").to_string()
     }
 
     /// The name (else the id) the file gives the product of definition `pd`; `None` when it
@@ -1619,7 +1620,7 @@ impl Reader {
     /// name of the product's shape representation, where the file names it: Onshape writes each
     /// part's and sub-assembly's own name there. Any other name, a placeholder such as
     /// `(unnamed)` included, is the product's as the file gives it.
-    fn given_product_name(&self, pd: u64) -> Option<String> {
+    fn given_product_name(&self, pd: u64) -> Option<&str> {
         let pdf = self.ex.get(self.ex.get(pd)?.params().get(2)?.as_ref_id()?)?;
         let prod = self.ex.get(pdf.params().get(2)?.as_ref_id()?)?;
         let p = prod.params();
@@ -1631,16 +1632,16 @@ impl Reader {
             .map(str::trim)
             .filter(|n| !n.is_empty());
         match given {
-            Some(n) if bare_number(n) => self.shape_name(pd).or_else(|| Some(n.to_string())),
-            given => given.map(str::to_string),
+            Some(n) if bare_number(n) => self.shape_name(pd).or(given),
+            given => given,
         }
     }
 
     /// The name of the first of `pd`'s shape representations that has a usable one.
-    fn shape_name(&self, pd: u64) -> Option<String> {
+    fn shape_name(&self, pd: u64) -> Option<&str> {
         self.pd_reps.get(&pd)?.iter().find_map(|rep| {
             let name = representation_params(self.ex.get(*rep)?)?.first()?.as_str()?.trim();
-            usable_identifier(name).then(|| name.to_string())
+            usable_identifier(name).then_some(name)
         })
     }
 
@@ -1815,7 +1816,7 @@ impl Reader {
                     .map(|(b, item)| PartItem { item, body: Some(*b) });
                 let left_out = left_out.iter().filter(|l| !self.shown_exactly.contains_key(&l.item));
                 let items = shown.chain(left_out.map(|l| PartItem { item: l.item, body: None })).collect();
-                Part { definition: *pd, name: self.given_product_name(*pd).unwrap_or_default(), assembly: *assembly, items }
+                Part { definition: *pd, name: self.given_product_name(*pd).unwrap_or_default().to_string(), assembly: *assembly, items }
             })
             .collect();
         // Each covered body in its part's coordinates (its part's first place is the one checked).
@@ -2845,6 +2846,7 @@ impl LiveReading {
         if let Some(note) = &note {
             rd.warn(note.clone());
         }
+        let handling = rd.handling();
         let warnings: Vec<String> = rd.warnings.iter().map(|(m, n)| if n.times > 1 { format!("{m} (×{})", n.times) } else { m.clone() }).collect();
         let single_root = if self.body_index.is_some() { self.source_single_root } else { tree.len() == 1 };
         let mut report = rd.report(&warnings, single_root);
@@ -2904,6 +2906,7 @@ impl LiveReading {
             tree,
             warnings,
             report,
+            handling,
             schema: ex.schemas.join(", "),
             system: ex.originating_system.clone(),
             preprocessor: ex.preprocessor.clone(),

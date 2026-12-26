@@ -928,6 +928,10 @@ fn read_input(
         s.set_answers_import_checks(false);
         let opened = s.execute("doc.open", &json!({"path": path})).map_err(|e| e.to_string())?;
         let warned = print_file_warnings(path, &opened);
+        // What the file states about its handling, no warning: `--fail-on-import-warnings` goes on.
+        for rule in handling(&opened) {
+            solidcraft_engine::note!("{path}: note: the file states {rule}");
+        }
         if warned && fail_on_import_warnings {
             return Err(import_warnings_stop(path));
         }
@@ -1000,6 +1004,14 @@ fn print_file_warnings(path: &str, reply: &Value) -> bool {
         warned = true;
     }
     warned
+}
+
+/// What a STEP file states about how it or its parts may be handled, from `doc.open`'s reply: a line
+/// for each rule. A security class without a name and a purpose, which many older files give every
+/// part, is only in the reply.
+fn handling(reply: &Value) -> impl Iterator<Item = &str> {
+    let rules = reply.get("handling").and_then(Value::as_array).into_iter().flatten();
+    rules.filter(|rule| rule["bare"] != true).filter_map(|rule| rule["text"].as_str())
 }
 
 /// What the imports' checks found once they ended, on stderr as the reader's own warnings are

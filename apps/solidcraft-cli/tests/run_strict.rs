@@ -797,3 +797,35 @@ fn grazing_cut_names_the_original_selectable_face() {
     }
     assert!(missing_hints.is_empty(), "missing or incorrect grazing-cut face hints:\n{}", missing_hints.join("\n"));
 }
+
+/// What a STEP file states about its handling is a note on stderr for each rule and no warning, so
+/// `--fail-on-import-warnings` goes on; a class that says nothing is no note (#40825).
+#[test]
+fn what_a_step_file_states_about_its_handling_is_a_note_and_no_warning() {
+    let dir = Scratch::new();
+    let part = dir.0.join("part.step");
+    let mut session = solidcraft_engine::Session::default();
+    session.execute("solid.box", &json!({"length": 40, "width": 30, "height": 10})).unwrap();
+    session.execute("file.export", &json!({"path": part})).unwrap();
+    let text = std::fs::read_to_string(&part).unwrap();
+    let (head, tail) = text.rsplit_once("ENDSEC;").unwrap();
+    let class = |k: usize, name: &str, purpose: &str| format!("#{}=SECURITY_CLASSIFICATION('{name}','{purpose}',#90001);\n", 90_002 + k);
+    let eval = |classes: &str, after: &str| {
+        let level = "#90001=SECURITY_CLASSIFICATION_LEVEL('confidential');\n";
+        std::fs::write(&part, format!("{head}{level}{classes}ENDSEC;{tail}{after}")).unwrap();
+        let output = cli().args(["eval", "--fail-on-import-warnings"]).arg(&part).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{stderr}");
+        stderr
+    };
+    assert!(!eval(&class(0, "", ""), "").contains("states"), "a class that says nothing");
+    let stderr = eval(&class(0, "", "export controlled"), "SIGNATURE;\nAAAA\nENDSEC;\n");
+    for rule in ["security class \"confidential\", purpose \"export controlled\", for no part the file names", "1 signature, not checked"] {
+        assert_eq!(stderr.matches(&format!("part.step: note: the file states {rule}\n")).count(), 1, "{stderr}");
+    }
+    // More classes than are listed are no warning either.
+    let many: String = (0..101).map(|k| class(k, &format!("Rule {k}"), "")).collect();
+    let stderr = eval(&many, "");
+    assert_eq!(stderr.matches("part.step: note: the file states security class ").count(), 100, "{stderr}");
+    assert!(stderr.contains("part.step: note: the file states 1 more security class, not listed\n"), "{stderr}");
+}

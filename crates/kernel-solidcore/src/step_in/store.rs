@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::checks::{Ended, HealedBody, ImportChecks};
-use super::{FileMaterial, ImportIssue, ImportReport, ImportedBody, StepImport, StepNode};
+use super::{FileMaterial, Handling, ImportIssue, ImportReport, ImportedBody, StepImport, StepNode};
 use crate::{KernelError, Result};
 
 /// Where converted imports are kept, and who computed them: kernel-api's trait, so a build with
@@ -73,7 +73,8 @@ pub(super) fn find(text: &str, body_index: Option<usize>, heal: bool, closed_sur
 /// The bytes' format: a reader of another one finds nothing.
 /// 3: bodies keep their exact mass properties and tight bounding box.
 /// 4: bodies keep the material the file states, so an import kept before that is read again.
-const MAGIC: &[u8; 8] = b"SCSTEPI4";
+/// 5: what the file states about its handling is kept.
+const MAGIC: &[u8; 8] = b"SCSTEPI5";
 
 fn key(identity: &str, text: &str, body_index: Option<usize>, heal: bool, closed_surface_models: bool, rigor: &str) -> String {
     let text = Sha256::digest(text.as_bytes());
@@ -182,6 +183,7 @@ struct Kept {
     /// The read's own warnings and report: what the check found is in `check`.
     warnings: Vec<String>,
     report: ImportReport,
+    handling: Handling,
     /// How the SMLib check of the parts ended, when the read ran one.
     check: Option<KeptCheck>,
     schema: String,
@@ -496,6 +498,7 @@ fn encode_with(read: &StepImport, check: Option<(&[ImportIssue], &[HealedBody])>
         tree: read.tree.clone(),
         warnings: read.warnings.clone(),
         report: read.report.clone(),
+        handling: read.handling.clone(),
         check,
         schema: read.schema.clone(),
         system: read.system.clone(),
@@ -623,6 +626,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<StepImport> {
         tree: kept.tree,
         warnings: kept.warnings,
         report: ImportReport { checks, ..kept.report },
+        handling: kept.handling,
         schema: kept.schema,
         system: kept.system,
         preprocessor: kept.preprocessor,
@@ -751,6 +755,7 @@ pub(super) fn decode_serial(bytes: &[u8]) -> Result<StepImport> {
         tree: kept.tree,
         warnings: kept.warnings,
         report: ImportReport { checks, ..kept.report },
+        handling: kept.handling,
         schema: kept.schema,
         system: kept.system,
         preprocessor: kept.preprocessor,

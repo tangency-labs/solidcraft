@@ -253,6 +253,7 @@ pub(crate) use file::GEOMETRY_MESSAGE;
 pub(crate) use file::NAMES_MESSAGE;
 pub(crate) use file::READER_MESSAGE;
 pub(crate) use file::UP_MESSAGE;
+pub use file::handling;
 pub(crate) use file::import::realign_imports;
 pub(crate) use file::mesh_crease_angle;
 pub(crate) use file::names_form;

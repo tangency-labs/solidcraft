@@ -2083,6 +2083,14 @@ pub struct OpenedFile {
     /// A STEP file opened with `pmi: true`: what of its semantic PMI came in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pmi: Option<super::insert_step::PmiRead>,
+    /// STEP only: what the file states about how it or its parts may be handled, as
+    /// `file.insert_step` lists it. Only when it states something.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handling: Vec<super::insert_step::HandlingRule>,
+    /// STEP only: the optional sections of the file that were passed over, as `file.insert_step`
+    /// gives them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_sections: Option<super::insert_step::SkippedSections>,
     /// A FreeCAD file only: `"features"` when its sketches and features were rebuilt;
     /// `"sketches"` when its sketches came in beside its solids, or alone when it has none;
     /// absent when its solids came in alone as one Import feature.

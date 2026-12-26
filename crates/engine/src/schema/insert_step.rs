@@ -473,6 +473,80 @@ pub struct StepInserted {
     /// With `pmi: true`: what of the file's semantic PMI came in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pmi: Option<PmiRead>,
+    /// What a STEP file states about how it or its parts may be handled, and that it is signed. Only
+    /// when it states something, and only from SolidCraft's own reader; with `body_index` it is still
+    /// the whole file's. SolidCraft quotes it and acts on none of it, and a part that is not listed is
+    /// not free to use.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handling: Vec<HandlingRule>,
+    /// The optional sections of a STEP file that were passed over, other than signatures. Only when
+    /// the file has some.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_sections: Option<SkippedSections>,
+}
+
+/// One thing a STEP file states about how it or its parts may be handled.
+#[derive(Debug, Default, PartialEq, Serialize, serde::Deserialize, JsonSchema)]
+pub struct HandlingRule {
+    /// `security_class`; `more_security_classes` for those past the first 100, which are not listed;
+    /// or `signature` for all of the file's digital signatures together.
+    pub kind: String,
+    /// The rule in one line, with long texts and lists shortened.
+    pub text: String,
+    /// A security class's level, as the file writes it; `name` and `purpose` are its own. Each only
+    /// when the file gives it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    /// True for a security class with neither a name nor a purpose. Many older files give every part
+    /// such a record because their protocol asks for one, so the window lists it only in Messages.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bare: bool,
+    /// What the security class is given to, each thing once; the first 100.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<HandlingTarget>,
+    /// How many `targets` leaves out, when it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub more_targets: Option<usize>,
+    /// True when a text of the security class or of its `targets` is only the start of the file's: it
+    /// ends in `…`. The texts of a file are kept whole up to 1 MiB for all of them together, and past
+    /// that the first 100 characters of each.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shortened: bool,
+    /// How many signatures the file has, none of which SolidCraft checks, or how many security
+    /// classes are not listed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<usize>,
+}
+
+/// Something a STEP file gives a security class to.
+#[derive(Debug, PartialEq, Serialize, serde::Deserialize, JsonSchema)]
+pub struct HandlingTarget {
+    /// `part` (or an assembly), `placement` (placements of a part, not the part itself), `document`
+    /// or `record` (any other STEP record).
+    pub kind: String,
+    /// The part's or document's name, or the record's entity name and number.
+    pub name: String,
+    /// The part's version, when the file gives one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    /// How many times the file places the part, or for `placement` how many of its placements have
+    /// the class. An assembly inside itself is not placed again. Absent when no top-level product
+    /// leads to it, and when assemblies that contain one another have too many placements to count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placements: Option<usize>,
+}
+
+/// How many optional sections of a STEP file were passed over, by kind.
+#[derive(Debug, PartialEq, Serialize, serde::Deserialize, JsonSchema)]
+pub struct SkippedSections {
+    /// `ANCHOR` sections: names for records of the file.
+    pub anchor: usize,
+    /// `REFERENCE` sections: names for records of other files, which are not read.
+    pub reference: usize,
 }
 
 /// What `file.insert_step` with `pmi: true` brought in of the file's semantic PMI.

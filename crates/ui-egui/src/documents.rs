@@ -3071,6 +3071,7 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
                 } else {
                     crate::agent_chat::rebind_turn_to_background_tab(app, tab_id);
                 }
+                crate::step_handling::say(app, &reply, false);
                 Ok(reply)
             }
             Err(e) => {

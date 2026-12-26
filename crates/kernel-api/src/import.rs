@@ -243,6 +243,90 @@ impl<C: ImportCheckRun> ImportReport<C> {
     }
 }
 
+/// What a STEP file states about how it or its parts may be handled, in the file's own words, and
+/// the sections of the file that were passed over. The import acts on none of it: a mark forbids
+/// nothing here, no signature is checked, and a part without a mark is not free to use.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Handling {
+    /// The security classes, each once with everything it is given to. Those with a name or a
+    /// purpose come first, then the ones without, each in file order.
+    pub security: Vec<SecurityClass>,
+    /// How many security classes `security` leaves out.
+    pub more_security: usize,
+    /// How many digital signatures the file has.
+    pub signatures: usize,
+    /// How many `ANCHOR` sections it has: names for records of this file.
+    pub anchors: usize,
+    /// How many `REFERENCE` sections it has: names for records of other files.
+    pub references: usize,
+}
+
+/// A security class as a STEP file states it. A text is empty where the file gives none.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecurityClass {
+    /// Its level, such as `confidential`.
+    pub level: String,
+    pub name: String,
+    pub purpose: String,
+    /// What it is given to, each thing once: the first of them, in the file's order.
+    pub items: Vec<MarkedItem>,
+    /// How many things `items` leaves out.
+    pub more_items: usize,
+    /// Whether a text of the class or of its items is only the start of the file's, and ends in `…`:
+    /// the texts of a file are kept whole up to a limit for all of them together.
+    pub shortened: bool,
+}
+
+impl SecurityClass {
+    /// Whether the file gives neither a name nor a purpose: the record many writers add to every
+    /// part because AP203 asks for one.
+    pub fn is_bare(&self) -> bool {
+        self.name.is_empty() && self.purpose.is_empty()
+    }
+}
+
+/// Something a STEP file gives a mark to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkedItem {
+    pub kind: MarkedKind,
+    /// The product's name, the document's, or for another record its entity name and number.
+    pub name: String,
+    /// The product's version; empty when the file gives none.
+    pub revision: String,
+    /// How many times the file places the part, 1 for a top-level product; for
+    /// [`MarkedKind::Placement`], how many of its placements have the mark. An assembly inside
+    /// itself is not placed again, as the import leaves it out. 0 when no top-level product leads
+    /// to it, for what is not placed, and when assemblies that contain one another have too many
+    /// placements to count.
+    pub placements: usize,
+}
+
+/// What kind of thing a [`MarkedItem`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkedKind {
+    /// A part or an assembly, wherever it is placed.
+    Part,
+    /// Placements of a part in an assembly, not the part itself.
+    Placement,
+    /// A document the file names.
+    Document,
+    /// Any other record.
+    Record,
+}
+
+impl MarkedKind {
+    /// The kind's id, as replies write it.
+    pub fn id(self) -> &'static str {
+        match self {
+            MarkedKind::Part => "part",
+            MarkedKind::Placement => "placement",
+            MarkedKind::Document => "document",
+            MarkedKind::Record => "record",
+        }
+    }
+}
+
 /// What a STEP import read: its bodies, product tree, warnings and the file's header. `B` is the
 /// kernel's body and `C` its check of the parts ([`ImportCheckRun`]).
 #[derive(Clone, Debug)]
@@ -254,6 +338,9 @@ pub struct StepImport<B, C> {
     pub warnings: Vec<String>,
     /// The same, by kind and part, with what came in of the file's parts: for a summary in words.
     pub report: ImportReport<C>,
+    /// What the file states about how it or its parts may be handled. A read of one of its bodies
+    /// has the whole file's. Empty for a file that is not STEP.
+    pub handling: Handling,
     /// FILE_SCHEMA (e.g. `AUTOMOTIVE_DESIGN`, `CONFIG_CONTROL_DESIGN`, `AP242_…`).
     pub schema: String,
     /// FILE_NAME originating system.
