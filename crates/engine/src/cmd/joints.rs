@@ -2570,12 +2570,34 @@ fn limit_exprs(p: &Value) -> Vec<[Option<String>; 2]> {
     out
 }
 
+/// `values` as given: a `null` says the same as leaving it out.
+fn given_values(p: &Value) -> Option<&Value> {
+    p.get("values").filter(|v| !v.is_null())
+}
+
 fn values_param(s: &Session, p: &Value, kind: JointKind, cmd: &str) -> Result<Vec<f64>> {
     let n = kind.dofs().len();
-    let list: Vec<Value> = match (p.get("values"), p.get("value")) {
-        (Some(Value::Array(a)), _) => a.clone(),
-        (_, Some(v)) => vec![v.clone()],
-        _ => Vec::new(),
+    // `values` is a list, or a lone number or text read as a list of one; `null` is left out. A
+    // `value` beside a `values` that is no list (and no single value) wins, as it always did. What
+    // cannot be read as a value (`""`, a boolean, an object) is refused when there is no `value`.
+    let list: Vec<Value> = match given_values(p) {
+        Some(Value::Array(a)) => a.clone(),
+        // A `value` beside a `values` that is no list wins, as it always did: both a lone number
+        // and `""`, a boolean or an object go to the value.
+        Some(_) if p.get("value").is_some() => vec![p.get("value").cloned().unwrap_or(Value::Null)],
+        // A lone number or non-blank text is read as a list of one.
+        Some(v @ (Value::Number(_) | Value::String(_))) if !filled_text(v) => vec![v.clone()],
+        // What cannot be read as a value, with no `value` to fall back on.
+        Some(v) => {
+            return Err(bad(
+                cmd,
+                format!("`values` must be a list, a number or text; a single value can go in `value` ({})", crate::params::expr_problem(Some(v))),
+            ));
+        }
+        None => match p.get("value") {
+            Some(v) => vec![v.clone()],
+            None => Vec::new(),
+        },
     };
     if list.len() > n {
         return Err(bad(cmd, format!("a {kind:?} joint has {n} values ({})", kind.dofs().join(", "))));
@@ -2587,6 +2609,12 @@ fn values_param(s: &Session, p: &Value, kind: JointKind, cmd: &str) -> Result<Ve
         }
     }
     Ok(out)
+}
+
+/// Whether `v` is blank text (`""`), which is not a value: `values: ""` alone is refused, while a
+/// `value` beside it wins (as any `values` that is not a list does).
+fn filled_text(v: &Value) -> bool {
+    matches!(v, Value::String(t) if t.trim().is_empty())
 }
 
 fn limit_pair(s: &Session, lo: &Value, hi: &Value, angle: bool, cmd: &str) -> Result<(f64, f64)> {
@@ -2739,7 +2767,7 @@ fn add_joint(s: &mut Session, mut j: Joint, p: &Value, picked: Vec<String>, cmd:
     // A joint on a plane or axis side anchors its part to that geometry: it starts where its
     // parts are too, so the part keeps its place on the plane (or along the axis) instead of
     // jumping to the geometry's origin.
-    if p.get("values").is_none()
+    if given_values(p).is_none()
         && p.get("value").is_none()
         && (j.starts_where_it_is() || closes_loop(s, &j) || datum_sided(&j))
         && let Some(q) = joints::relation_values(&s.doc, &s.model.state(), &j)
@@ -3460,7 +3488,7 @@ fn solve_drive(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         values_param(s, p, kind, cmd)?
     };
-    if p.get("values").is_none() && p.get("value").is_none() {
+    if given_values(p).is_none() && p.get("value").is_none() {
         return Err(bad(cmd, "give `value` or `values`"));
     }
     // Values not given (after `value`'s first, or past the end of `values`) keep theirs.

@@ -552,14 +552,19 @@ fn the_types_read_each_key_as_the_handlers_do() {
         assert_eq!(issues("joint.create", json!({"type": t, "a": "A", "b": "B"})), none(), "{t}");
     }
     assert_eq!(issues("joint.create", json!({"type": "hinge", "a": "A", "b": "B"})).len(), 1);
-    // `value` is read only when `values` is not a list; `values` and `limits` only as lists.
+    // `value` is read only when `values` is not a list; `values` and `limits` only as lists, or a
+    // lone number or text as a list of one.
     assert_eq!(create(json!({"values": [1, "w / 2"], "value": true})), none());
     assert_eq!(create(json!({"value": true})), ["a joint value must be a number or an expression"]);
     assert_eq!(create(json!({"value": "5 mm"})), none());
     assert_eq!(create(json!({"values": null, "value": 4})), none());
     assert_eq!(create(json!({"values": [true]})), ["a joint value must be a number or an expression"]);
     assert_eq!(create(json!({"values": [1e12]})), ["a joint value must be a number between -1e9 and 1e9"]);
-    assert_eq!(create(json!({"values": 5})), ["`values` must be a list of joint values"]);
+    // A lone number or non-blank text is a list of one; a blank text or a boolean is not a value.
+    assert_eq!(create(json!({"values": 5})), none());
+    assert_eq!(create(json!({"values": "5 mm"})), none());
+    assert_eq!(create(json!({"values": ""})), ["`values` must be a list of joint values"]);
+    assert_eq!(create(json!({"values": true})), ["a joint value must be a number or an expression"]);
     for limits in [json!([[0, 90]]), json!([null, ["-1 mm", "w"]]), json!([[1]]), json!([[]]), json!([[0, 1, true]]), json!(null), json!([])] {
         assert_eq!(create(json!({"limits": limits})), none(), "{limits}");
     }

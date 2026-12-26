@@ -472,6 +472,9 @@ impl JointValues {
     fn read(v: &Value) -> Result<Self, String> {
         match v {
             Value::Array(items) => items.iter().try_for_each(JointValue::check).map(|()| JointValues(items.clone())),
+            // A lone number or non-blank text is read as a list of one, as the runtime takes it;
+            // a lone blank text (`""`) is not a value, as a `value` beside it would be needed.
+            value if !matches!(value, Value::String(t) if t.trim().is_empty()) => JointValue::check(value).map(|()| JointValues(vec![value.clone()])),
             _ => Err("`values` must be a list of joint values".into()),
         }
     }
