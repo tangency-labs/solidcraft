@@ -131,3 +131,59 @@ fn a_tag_takes_a_seat() {
     let missing = refused(&mut s, json!({"remove": "Pocket", "seat": {"sketch": "Seat", "point": "nowhere"}}));
     assert!(missing.contains("nowhere"), "{missing}");
 }
+
+/// Editing uses the same role and seat checks as creating a tag, before it changes the
+/// timeline. A valid role edit leaves the box volumes 20*20*6 and 10*10*12 unchanged.
+#[test]
+fn a_tag_edit_checks_roles_and_seat_before_it_changes_the_timeline() {
+    let mut s = tool();
+    let id = run(&mut s, "solid.amalgam_tag", json!({"remove": "Pocket"}))["feature"].as_u64().unwrap();
+    for (set, reason) in [
+        (json!({"remove": []}), "tags no body"),
+        (json!({"add": ["Pocket"]}), "both Remove and Add"),
+        (json!({"remove": ["Ghost"]}), "Ghost"),
+        (json!({"seat": {"type": "sketch_point", "sketch": 999999, "point": "missing"}}), "seat"),
+    ] {
+        let before = s.doc.to_json();
+        let error = s.execute("timeline.edit", &json!({"feature": id, "set": set})).unwrap_err().to_string();
+        assert!(error.contains(reason), "{error}");
+        assert_eq!(s.doc.to_json(), before, "a refused edit changes nothing");
+    }
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"remove": [], "add": ["Boss"]}}));
+    assert_eq!(tag_of(&s, id), (Vec::new(), names(&["Boss"]), Vec::new()));
+    assert!(s.model.result(id).unwrap().error.is_none());
+    assert!((volume(&s, "Pocket") - 2400.0).abs() < 1e-6);
+    assert!((volume(&s, "Boss") - 1200.0).abs() < 1e-6);
+}
+
+/// A file whose tagged body has gone still loads, and its tag names the missing body when
+/// rebuilt. Loading a broken reference never silently tags another body.
+#[test]
+fn a_tag_reports_a_body_missing_from_a_saved_design() {
+    let mut s = tool();
+    let id = run(&mut s, "solid.amalgam_tag", json!({"remove": "Pocket"}))["feature"].as_u64().unwrap();
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let tag = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["id"] == id).unwrap();
+    tag["remove"] = json!(["Lost pocket"]);
+    *s.doc_mut() = solidcraft_doc::Document::from_json(&serde_json::to_string(&saved).unwrap()).unwrap();
+    s.refresh();
+    let error = s.model.result(id).unwrap().error.as_ref().unwrap().to_string();
+    assert!(error.contains("Lost pocket"), "{error}");
+}
+
+/// The additive tag format does not change an existing design's feature definitions. The
+/// independent 7*11*3 mm box still encloses 231 mm³ after writing and opening it.
+#[test]
+fn a_design_without_a_tag_keeps_its_features_when_saved_and_opened() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 7, "width": 11, "height": 3, "body_name": "Plate"}));
+    let before: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let bytes = solidcraft_io::write_design(&s.doc).unwrap();
+    let doc = solidcraft_io::read_design(&bytes).unwrap();
+    let after: Value = serde_json::from_str(&doc.to_json()).unwrap();
+    assert_eq!(before["features"], after["features"]);
+    assert!(!doc.features.iter().any(|f| matches!(f.kind, FeatureKind::AmalgamTag { .. })));
+    *s.doc_mut() = doc;
+    s.refresh();
+    assert!((volume(&s, "Plate") - 231.0).abs() < 1e-6);
+}

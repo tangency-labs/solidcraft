@@ -20,6 +20,119 @@ pub(crate) enum Ref<S, F, N, B> {
     Body(B),
 }
 
+/// References inside the joint-origin frames used by the new tool features. Align keeps its
+/// existing walk; a tool's sketch-point snap is an input sketch even though JointOrigin's
+/// general walk only carries expressions.
+fn amalgam_frame_dependencies(frame: &crate::AlignFrame) -> (Vec<u64>, Vec<u64>) {
+    fn walk(value: &impl Walk, sketches: &mut Vec<u64>, features: &mut Vec<u64>) {
+        value.walk_refs(&mut |reference| match reference {
+            Ref::Sketch(id) => {
+                sketches.push(id.0);
+                features.push(id.0);
+            }
+            Ref::Feature(id) => features.push(id.0),
+            _ => {}
+        });
+    }
+    let (mut sketches, mut features) = (Vec::new(), Vec::new());
+    let crate::AlignFrame::Origin { origin } = frame else { return (sketches, features) };
+    for name in origin.snap.face_names() {
+        features.extend(crate::persistent_name::made_by(name));
+    }
+    let mut snap = &origin.snap;
+    loop {
+        use crate::joints::{AlignmentRef, AxisRef, AxisTarget, Snap, XRef};
+        let x = match snap {
+            Snap::FaceCenter { x, .. }
+            | Snap::CircleCenter { x, .. }
+            | Snap::SketchPoint { x, .. }
+            | Snap::Plane { x, .. }
+            | Snap::Axis { x, .. } => x.as_ref(),
+            _ => None,
+        };
+        if let Some(XRef::Reference { reference, .. }) = x {
+            match reference {
+                AlignmentRef::SketchLine { sketch, .. } => {
+                    sketches.push(*sketch);
+                    features.push(*sketch);
+                }
+                AlignmentRef::Construction { feature } | AlignmentRef::ConstructionPlane { feature } => features.push(*feature),
+                _ => {}
+            }
+        }
+        match snap {
+            Snap::SketchPoint { sketch, .. } => {
+                sketches.push(*sketch);
+                features.push(*sketch);
+            }
+            Snap::Plane { plane, .. } => walk(plane.as_ref(), &mut sketches, &mut features),
+            Snap::Axis { axis, .. } => match axis.as_ref() {
+                AxisRef::Target(AxisTarget::Construction { feature }) => features.push(feature.0),
+                AxisRef::Target(AxisTarget::Geo { geo }) => walk(geo, &mut sketches, &mut features),
+                _ => {}
+            },
+            Snap::BetweenFaces { snap: Some(inner), .. } => {
+                snap = inner;
+                continue;
+            }
+            _ => {}
+        }
+        break;
+    }
+    (sketches, features)
+}
+
+fn remap_amalgam_frame(frame: &mut crate::AlignFrame, ids: &BTreeMap<u64, u64>) {
+    fn walk(value: &mut impl Walk, ids: &BTreeMap<u64, u64>) {
+        value.walk_refs_mut(&mut |reference| match reference {
+            Ref::Sketch(id) => {
+                if let Some(mapped) = ids.get(&id.0) {
+                    id.0 = *mapped;
+                }
+            }
+            Ref::Feature(id) => {
+                if let Some(mapped) = ids.get(&id.0) {
+                    id.0 = *mapped;
+                }
+            }
+            _ => {}
+        });
+    }
+    let crate::AlignFrame::Origin { origin } = frame else { return };
+    if let Some(sketch) = origin.snap.sketch_feature_mut()
+        && let Some(mapped) = ids.get(sketch)
+    {
+        *sketch = *mapped;
+    }
+    if let Some(feature) = origin.snap.secondary_axis_feature_mut()
+        && let Some(mapped) = ids.get(feature)
+    {
+        *feature = *mapped;
+    }
+    let mut snap = &mut origin.snap;
+    loop {
+        use crate::joints::{AxisRef, AxisTarget, Snap};
+        match snap {
+            Snap::Plane { plane, .. } => walk(plane.as_mut(), ids),
+            Snap::Axis { axis, .. } => match axis.as_mut() {
+                AxisRef::Target(AxisTarget::Construction { feature }) => {
+                    if let Some(mapped) = ids.get(&feature.0) {
+                        feature.0 = *mapped;
+                    }
+                }
+                AxisRef::Target(AxisTarget::Geo { geo }) => walk(geo, ids),
+                _ => {}
+            },
+            Snap::BetweenFaces { snap: Some(inner), .. } => {
+                snap = inner;
+                continue;
+            }
+            _ => {}
+        }
+        break;
+    }
+}
+
 impl Document {
     /// A Break or Trim cut curve `curve` of sketch `sketch` into `pieces`: every feature that
     /// lists the curve now lists all of them.
@@ -42,6 +155,11 @@ impl Document {
 }
 
 impl FeatureKind {
+    /// The frames an Amalgam Tag reads: its seat.
+    fn amalgam_frames(&self) -> Vec<&crate::AlignFrame> {
+        if let FeatureKind::AmalgamTag { seat, .. } = self { seat.iter().collect() } else { Vec::new() }
+    }
+
     /// A Break or Trim cut curve `curve` of sketch `sketch` into `pieces` (in order along it):
     /// every list of curves that names it names all the pieces instead, so a path, a wall or a
     /// sheet drawn along it keeps its whole run.
@@ -172,6 +290,13 @@ impl FeatureKind {
                 v.push(id.0);
             }
         });
+        for frame in self.amalgam_frames() {
+            for sketch in amalgam_frame_dependencies(frame).0 {
+                if !v.contains(&sketch) {
+                    v.push(sketch);
+                }
+            }
+        }
         v
     }
 
@@ -218,6 +343,13 @@ impl FeatureKind {
             Ref::Feature(id) => v.push(id.0),
             _ => {}
         });
+        for frame in self.amalgam_frames() {
+            for feature in amalgam_frame_dependencies(frame).1 {
+                if !v.contains(&feature) {
+                    v.push(feature);
+                }
+            }
+        }
         v
     }
 
@@ -253,6 +385,9 @@ impl FeatureKind {
             }
             Ref::Body(_) => {}
         });
+        if let FeatureKind::AmalgamTag { seat: Some(frame), .. } = self {
+            remap_amalgam_frame(frame, ids);
+        }
         // The axis a revolve or coil turns about can be a line of another sketch. The feature is not
         // built from that sketch (`input_sketches`), so the walk does not list it.
         if let FeatureKind::Revolve { axis, .. } | FeatureKind::SurfaceRevolve { axis, .. } | FeatureKind::Coil { axis_ref: Some(axis), .. } = self {

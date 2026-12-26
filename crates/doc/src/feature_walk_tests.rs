@@ -448,3 +448,29 @@ fn a_morphs_projection_direction_turns_with_its_frame() {
     let got = turned(mirror);
     assert!(near(&got, [-1.0, 0.0, 0.0]), "mirror: {got:?}, want (-1, 0, 0)");
 }
+
+/// A joint-origin seat carries its sketch dependency, including deletion with that sketch.
+#[test]
+fn a_tag_origin_seat_reports_and_follows_its_input_sketch() {
+    use crate::joints::{JointOrigin, Snap};
+    let mut doc = crate::Document::default();
+    let sketch = doc
+        .add_feature(
+            FeatureKind::Sketch { plane: crate::PlaneRef::Origin { name: "XY".into() }, sketch: solidcraft_sketch::Sketch::new() },
+            Some("Seat sketch"),
+        )
+        .unwrap();
+    let kind = FeatureKind::AmalgamTag {
+        remove: vec![crate::BodyName("Cutter".into())],
+        add: Vec::new(),
+        new: Vec::new(),
+        seat: Some(crate::AlignFrame::Origin { origin: Box::new(JointOrigin::new(0, Snap::SketchPoint { sketch, point: "p1".into(), x: None })) }),
+    };
+    assert_eq!(kind.input_sketches(), vec![sketch]);
+    assert_eq!(kind.referenced_features(), vec![sketch]);
+    let mut copied = kind.clone();
+    copied.remap_refs(&BTreeMap::from([(sketch, 41), (41, 42)]), &BTreeMap::new());
+    assert_eq!(copied.input_sketches(), vec![41], "the sketch identity is remapped once");
+    let tag = doc.add_feature(kind, Some("Tool tag")).unwrap();
+    assert_eq!(doc.delete_feature(sketch).unwrap(), vec![sketch, tag]);
+}

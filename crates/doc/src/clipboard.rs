@@ -667,6 +667,28 @@ impl crate::AxisRef {
     }
 }
 
+/// Frames stored by Align and Amalgam Tag keep the same named geometry when copied.
+fn remap_frame_refs(
+    frame: &mut crate::AlignFrame,
+    ids: &BTreeMap<u64, u64>,
+    bodies: &BTreeMap<String, String>,
+    frozen_faces: FrozenFaces<'_>,
+    map_sketch: bool,
+) -> crate::Result<()> {
+    if let crate::AlignFrame::Origin { origin } = frame {
+        if map_sketch
+            && let Some(sk) = origin.snap.sketch_feature_mut()
+            && let Some(&mapped) = ids.get(sk)
+        {
+            *sk = mapped;
+        }
+        for name in origin.snap.face_names_mut() {
+            *name = remap_frozen_faces(name, ids, bodies, frozen_faces)?;
+        }
+    }
+    Ok(())
+}
+
 impl crate::Feature {
     /// Clone identities through typed reference fields. Sketch-local entity IDs stay local.
     pub fn remap_clone(
@@ -1004,18 +1026,10 @@ impl crate::Feature {
             // own face names are found.
             K::Align { from_frame, to_frame, .. } => {
                 for fr in [from_frame, to_frame].into_iter().flatten() {
-                    if let crate::AlignFrame::Origin { origin } = fr {
-                        if let Some(sk) = origin.snap.sketch_feature_mut()
-                            && let Some(&mapped) = ids.get(sk)
-                        {
-                            *sk = mapped;
-                        }
-                        for n in origin.snap.face_names_mut() {
-                            *n = remap_frozen_faces(n, ids, bodies, frozen_faces)?;
-                        }
-                    }
+                    remap_frame_refs(fr, ids, bodies, frozen_faces, true)?;
                 }
             }
+            K::AmalgamTag { seat: Some(seat), .. } => remap_frame_refs(seat, ids, bodies, frozen_faces, false)?,
             K::CapturePosition { moves, .. } => {
                 if let PlacementRemap::Clone(Some(clone)) = placements {
                     // A move's inputs are named in the order of the moves: the names of a move

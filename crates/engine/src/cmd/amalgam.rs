@@ -41,6 +41,7 @@ fn amalgam_tag(s: &mut Session, p: &Value) -> Result<Value> {
             Some(frame)
         }
     };
+    solidcraft_doc::amalgam::check_tag(&s.doc, &s.model.state(), &remove, &add, &new, seat.as_ref()).map_err(|e| bad(cmd, e.to_string()))?;
     super::features::add_feature(s, p, FeatureKind::AmalgamTag { remove, add, new, seat })
 }
 

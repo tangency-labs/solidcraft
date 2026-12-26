@@ -218,3 +218,12 @@ solidcraft-cli commands --id solid.extrude                      # one command's 
 | `<Sketch> is a sketch, which a mirror or pattern cannot copy` | Pick the features built from the sketch (its extrude), or mirror or pattern the curves inside the sketch with `sketch.mirror` or `sketch.pattern.*`. |
 | `an edge is a point [x,y,z], {point} or {body, index}` | An edge pick contained an expression. Use plain numbers. |
 | `boolean Cut: the operation failed ... planar faces only` | See "Primitive booleans" above. |
+
+## Reusable tool designs
+
+`solid.amalgam_tag {remove?, add?, new?, seat?, name?}` labels at least one body of
+this design, with one role per body. Remove and Add require closed solids; mesh bodies
+are refused. The optional seat is an Align frame (`{sketch, point|curve}` or a joint
+origin); otherwise the design origin is used. A tag changes no geometry. Several named
+tags can describe different tools in one design. Placement always cuts Remove before
+joining Add. Tag edits are validated like creation.
