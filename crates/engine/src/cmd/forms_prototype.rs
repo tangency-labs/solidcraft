@@ -1338,7 +1338,16 @@ fn topology(s: &mut Session, p: &Value) -> Result<Value> {
         "erase_and_fill" => c.erase_and_fill_with_map(&args.faces).map(renumbered),
         "weld" => c.weld_with_map(&args.vertices).map(renumbered),
         "unweld" => c.unweld_with_map(&args.faces).map(renumbered),
-        "thicken" => c.thicken(args.distance, args.sharp).map(unchanged),
+        // The copy is solved for: back on its partners' images, so that symmetry is found again.
+        "thicken" => c
+            .thicken(args.distance, args.sharp)
+            .and_then(|mut thick| {
+                if let Some(symmetry) = &form.symmetry {
+                    symmetry.align_copy(&mut thick, c.points.len())?;
+                }
+                Ok(thick)
+            })
+            .map(unchanged),
         "subdivide" => c.refined(1).map(unchanged),
         "crease" => c.with_creases(&args.edges, &args.vertices, args.distance).map(unchanged),
         "uncrease" => c.with_creases(&args.edges, &args.vertices, 0.0).map(unchanged),
@@ -5318,6 +5327,34 @@ mod tests {
         s.execute("form.prototype.undo", &json!({})).unwrap();
         assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), original);
         assert!(s.doc.features.is_empty());
+    }
+    /// A mirrored sheet symmetric only to rounding, 6 x 4 faces 2 mm wide with each coordinate up
+    /// to 5e-7 mm off: Thicken solves for the copy, which can land farther from its partner's
+    /// image than symmetry tolerates; the Form takes it with its symmetry kept.
+    #[test]
+    fn thickening_a_sheet_symmetric_to_rounding_keeps_its_symmetry() {
+        let mut seed = 7_u64;
+        let mut jitter = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            ((seed >> 11) as f64 / (1_u64 << 53) as f64 - 0.5) * 1e-6
+        };
+        for case in 0..40 {
+            let mut s = Session::default();
+            s.execute("form.prototype.create", &json!({"primitive":"face","dimensions":[12,8,1],"segments":[6,4,1],"levels":1})).unwrap();
+            s.execute("form.prototype.symmetry", &json!({"axis":0})).unwrap();
+            let form = s.forms_prototype.as_mut().unwrap();
+            let mut cage = form.cage.clone();
+            for p in &mut cage.points {
+                let z = if case % 2 == 0 { 0.02 * (p.x * p.x + p.y * p.y) } else { 0.8 * (1.5 * p.x).det_cos() * (1.25 * p.y).det_cos() };
+                *p = solidcraft_kernel::api::Vec3::new(p.x + jitter(), p.y + jitter(), z + jitter());
+            }
+            form.replace_cage(cage, None).unwrap();
+            s.execute("form.prototype.topology", &json!({"tool":"thicken","distance":2.0,"sharp":true}))
+                .unwrap_or_else(|error| panic!("case {case}: {error}"));
+            let f = s.forms_prototype.as_ref().unwrap();
+            assert_eq!(f.cage.points.len(), 70);
+            f.symmetry.as_ref().unwrap().validate_reflection(&f.cage).unwrap();
+        }
     }
     #[test]
     fn computed_form_actions_adopt_the_edit_and_cannot_overwrite_a_newer_form() {

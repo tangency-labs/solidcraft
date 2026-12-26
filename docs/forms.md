@@ -276,12 +276,39 @@ retain one uncut neighbor. Subsequent edits must preserve the exact planar
 trim. The original endpoint handles and ordinal face aliases are retired.
 
 In the Form editor, **Thicken** duplicates an open base cage and joins the two
-skins at their rims. **Thickness** sets how far each copied control point moves
-along its cage normal. With **Sharp rims** off, existing rim creases keep their
-sharpness on both skins. Subdivision rounds uncreased rim edges, so the
-finished wall can be thinner than the cage offset. Turn **Sharp rims** on to
-give every rim edge full sharpness on both skins. Use **Reverse** to move the
-copy to the other side.
+skins at their rims. **Thickness** is the wall measured on the subdivision
+surface: at every control point off the rims the copy lies that far from the
+sheet, also where it is curved. In between it is within about 1 % on an evenly
+divided cylinder or sphere, and farther off on a coarse cage.
+
+On a fully sharp crease, also where it meets the rim, the copy lies that far
+from both sides, so a flat side stays flat. The wall is not exact:
+
+- where the two sides of a sharp crease fold by more than 120°: the copy's
+  crease stays at twice the thickness, so the wall is thinner there;
+- on the inside of a sharp fold whose faces are narrow: the copy's crease steps
+  at most three quarters of their width along them, but never moves by less
+  than the thickness, so the wall is thinner there. From a thickness of about
+  the width of the faces beside the crease at a fold of 90°, and four fifths of
+  it at 120°, the wall there is farther off the thickness than with each control
+  moved along its cage normal, and a little beyond that the copy folds over
+  itself;
+- where sharp edges part the faces round a point into three or more sides, as
+  at a corner of three: the point moves along the mean normal of its faces;
+- across a tight semi-sharp crease: it is rounded, and the copy follows its
+  normal;
+- where the surface folds beside a point, as beside a rim corner or the end
+  of a sharp crease dragged far in: the point moves as it would on the cage,
+  along the normal of its faces there or, on a sharp crease, along the mitre of
+  the cage's two sides;
+- anywhere in a Form that also holds a closed box of one face a side: no copy of
+  that box holds the thickness at every corner, so Thicken keeps the controls
+  that come closest, and the rest of the Form is close, not exact.
+
+With **Sharp rims** off, existing rim creases keep their sharpness on both
+skins and the wall is thinner at the rim; on, every rim edge is fully sharp on
+both skins and the wall holds there too. Use **Reverse** to move the copy to
+the other side.
 
 To offset the fitted CAD surface by a specified distance, finish the open Form
 and apply **Surface Thicken** to the fitted sheet. A negative thickness reverses the offset. The

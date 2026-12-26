@@ -193,20 +193,53 @@ pub fn radial_box(size: f64, spans: usize) -> solidcore::Result<CageGeometry> {
     kernel::radial_box(size, spans).map(record_cage)
 }
 
-/// Offset existing cage controls along their incident face normals.
-pub fn offset_controls(
+/// Where Thicken aims the limit point of each of the first `count` points of a subdivided
+/// cage's limit points (`solidcore::form_cage::offset_aims`): along the normal, or the mitre of
+/// two sides that the fully sharp edges `sharp` part.
+pub fn offset_aims(
     points: &[Vec3],
     faces: &[Vec<usize>],
+    sharp: &[[usize; 2]],
+    count: usize,
     distance: f64,
 ) -> solidcore::Result<Vec<Vec3>> {
-    if points.len() > MAX_POINTS || faces.len() > MAX_FACES {
+    if points.len() > solidcore::form_subdivision::MAX_STEP_POINTS {
         return Err(solidcore::SolidError::InvalidInput {
             operation: "form cage",
             reason: "control normal budget exceeded",
         });
     }
     let points = points.iter().copied().map(vec3).collect::<Vec<_>>();
-    kernel::offset_controls(&points, faces, distance)
+    kernel::offset_aims(&points, faces, sharp, count, distance)
+        .map(|result| result.into_iter().map(record_vec3).collect())
+}
+
+/// The aims of a sheet's controls kept within what its cage allows
+/// (`solidcore::form_cage::bound_aims`).
+pub fn bound_aims(
+    points: &[Vec3],
+    faces: &[Vec<usize>],
+    sharp: &[[usize; 2]],
+    aims: &[Vec3],
+    distance: f64,
+) -> solidcore::Result<Vec<Vec3>> {
+    let points = checked_controls(points)?;
+    let aims = aims.iter().copied().map(vec3).collect::<Vec<_>>();
+    kernel::bound_aims(&points, faces, sharp, &aims, distance)
+        .map(|result| result.into_iter().map(record_vec3).collect())
+}
+
+/// A sheet's controls moved so that its limit points move by `aims`
+/// (`solidcore::form_cage::offset_limit`); `rows` is its limit-point map.
+pub fn offset_limit(
+    points: &[Vec3],
+    rows: &[Vec<(usize, f64)>],
+    aims: &[Vec3],
+    distance: f64,
+) -> solidcore::Result<Vec<Vec3>> {
+    let points = checked_controls(points)?;
+    let aims = aims.iter().copied().map(vec3).collect::<Vec<_>>();
+    kernel::offset_limit(&points, rows, &aims, distance)
         .map(|result| result.into_iter().map(record_vec3).collect())
 }
 

@@ -269,6 +269,27 @@ impl Symmetry {
         }
         Ok(())
     }
+    /// Puts the copy Thicken made of a symmetric sheet on its partners' images: the first `sheet`
+    /// points of `cage` are the sheet this symmetry belongs to, the next `sheet` their copies.
+    /// The copy is solved for, so a sheet symmetric only to rounding can come out farther apart
+    /// than the partner tolerance; each pair then goes to their mean, as [`Self::constrain`]
+    /// does. A copy found symmetric as it is keeps its coordinates.
+    pub fn align_copy(&self, cage: &mut Cage, sheet: usize) -> Result<()> {
+        if self.partners.len() != sheet || cage.points.len() != sheet.saturating_mul(2) {
+            return Err(bad("the copy does not match the symmetric sheet"));
+        }
+        if self.rederive(cage).and_then(|found| found.validate_reflection(cage)).is_ok() {
+            return Ok(());
+        }
+        let mut paired = self.clone();
+        paired.partners.extend(self.partners.iter().map(|&p| p + sheet));
+        let mut targets = (sheet..2 * sheet).map(|i| Ok((i, cage.point(i)?))).collect::<Result<BTreeMap<_, _>>>()?;
+        paired.constrain(cage, &mut targets)?;
+        for (i, p) in targets {
+            *cage.points.get_mut(i).ok_or_else(|| bad("invalid copied control"))? = p;
+        }
+        Ok(())
+    }
 }
 
 fn canonical_cycle(mut face: Vec<usize>) -> Result<Vec<usize>> {
@@ -280,6 +301,49 @@ fn canonical_cycle(mut face: Vec<usize>) -> Result<Vec<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_thickened_sheet_symmetric_to_rounding_keeps_its_symmetry() {
+        use cad_geom::det::DetMath;
+        // 6 x 4 faces 2 mm wide, mirrored in x = 0, each coordinate off by up to 5e-7 mm: the
+        // solved copy lands up to about 3e-6 from its partner's image, past the 2e-6 tolerance;
+        // aligned, it is found symmetric again.
+        let mut seed = 7_u64;
+        let mut jitter = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            ((seed >> 11) as f64 / (1_u64 << 53) as f64 - 0.5) * 1e-6
+        };
+        for case in 0..80 {
+            let mut points = Vec::new();
+            for j in 0..5 {
+                for i in 0..7 {
+                    let (x, y) = (2.0 * (i as f64 - 3.0), 2.0 * (j as f64 - 2.0));
+                    let z = if case % 2 == 0 { 0.02 * (x * x + y * y) } else { 0.8 * (1.5 * x).det_cos() * (1.25 * y).det_cos() };
+                    points.push(Vec3::new(x + jitter(), y + jitter(), z + jitter()));
+                }
+            }
+            let faces = (0..4).flat_map(|j| (0..6).map(move |i| vec![j * 7 + i, j * 7 + i + 1, (j + 1) * 7 + i + 1, (j + 1) * 7 + i])).collect();
+            let sheet = Cage { points, faces, ..Default::default() };
+            let symmetry = Symmetry::new(&sheet, 0).unwrap();
+            let mut thick = sheet.thicken(2.0, true).unwrap();
+            symmetry.align_copy(&mut thick, sheet.points.len()).unwrap();
+            let found = symmetry.rederive(&thick).unwrap_or_else(|error| panic!("case {case}: {error}"));
+            found.validate_reflection(&thick).unwrap();
+        }
+    }
+    #[test]
+    fn a_flat_sheet_symmetric_within_the_tolerance_keeps_its_copy_as_thickened() {
+        // Columns at x = -1, 0 and 1.0000005: mirrored within the partner tolerance. The flat
+        // copy is found symmetric as it is, so it stays the sheet moved by the thickness, to the
+        // bit, rather than going to the partners' mean of 1.00000025.
+        let points = [0.0, 1.0].iter().flat_map(|&y| [-1.0, 0.0, 1.000_000_5].map(|x| Vec3::new(x, y, 0.0))).collect();
+        let sheet = Cage { points, faces: vec![vec![0, 1, 4, 3], vec![1, 2, 5, 4]], ..Default::default() };
+        let symmetry = Symmetry::new(&sheet, 0).unwrap();
+        let mut thick = sheet.thicken(2.0, true).unwrap();
+        symmetry.align_copy(&mut thick, sheet.points.len()).unwrap();
+        for (copy, source) in thick.points[6..].iter().zip(&sheet.points) {
+            assert_eq!(*copy, *source + Vec3::Z * 2.0);
+        }
+    }
     #[test]
     fn partners_are_stable_and_center_vertices_stay_on_plane() {
         let c = super::super::primitives::Parameters::default().build().unwrap();
