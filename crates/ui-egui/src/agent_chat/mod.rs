@@ -4731,7 +4731,19 @@ fn pump_tools_for(
         let verdict = match verdict {
             gate::Verdict::Run { change: true } | gate::Verdict::Ask(_) if own_call.is_some() && (chat.stopped || chat.steering) => {
                 let call = turn.call.as_mut().filter(|c| Some(c.call) == own_call && Some(c.checkpoint) == to);
+                // With a conversation for each tab, what the call began with in another tab's design
+                // is not known here: its steps stay there, which nothing else would say.
+                let elsewhere = call.is_none()
+                    && to.is_some()
+                    && req.params["params"]["forget"] != true
+                    && req.params.get("document").is_some_and(|named| !named.is_null() && *named != json!(session.document_id));
                 if !call.is_some_and(|c| c.go_back(session, &mut req.params, preferences.agent_shared_session)) {
+                    if elsewhere {
+                        let text = tr!("ui.agent_chat_stopped_other_tab").to_string();
+                        if !matches!(chat.items.last(), Some(Item::Notice { text: last, .. }) if *last == text) {
+                            chat.notice(text, false);
+                        }
+                    }
                     refuse(req, format!("{} the user stopped the message", solidcraft_control::NOT_RUN));
                     continue;
                 }
