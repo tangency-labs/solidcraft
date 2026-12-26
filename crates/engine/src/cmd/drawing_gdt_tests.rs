@@ -1707,6 +1707,35 @@ fn annotation_compare_carries_a_datum_that_is_open_or_moved_to_the_frames_that_n
     assert!(row["causes"][0]["why"].as_str().unwrap().starts_with("datum C: "), "{row}");
 }
 
+/// A datum that only one of the two frames names is open as well when it isn't found: what that frame
+/// asks for isn't known then. Found, it is one more datum.
+#[test]
+fn annotation_compare_opens_a_frame_with_a_datum_of_its_own_that_is_not_found() {
+    let (mut s, _, _, [_, profile, _]) = annotated_plate();
+    let saved = SavedVersion::of(&s, "one_datum");
+    let row = |s: &mut Session, saved: &SavedVersion| compared(&run(s, "annotation.compare", json!({"path": saved.path})), "frame", profile);
+    let name = |s: &mut Session, letters: &[&str]| {
+        let datums: Vec<Value> = letters.iter().map(|l| json!({"letters": l})).collect();
+        run(s, "annotation.frame.edit", json!({"frame": profile, "set": {"datums": datums}}));
+    };
+    name(&mut s, &["A", "B"]);
+    let other = reason("datums", "changed");
+    let found = row(&mut s, &saved);
+    assert_eq!((found["change"].as_str(), reasons(&found)), (Some("changed"), vec![other.clone()]), "{found}");
+
+    let left = s.doc.annotations.planes[0].datums[1].id;
+    run(&mut s, "annotation.datum.delete", json!({"datum": left}));
+    let gone = SavedVersion::of(&s, "datum_gone");
+    let causes = vec![other, reason("datum_feature", "unresolved")];
+    let added = row(&mut s, &saved);
+    assert_eq!((added["change"].as_str(), reasons(&added)), (Some("unresolved"), causes.clone()), "{added}");
+    assert_eq!(added["causes"][1]["why"], "in the open design: no datum feature B", "{added}");
+    name(&mut s, &["A"]);
+    let dropped = row(&mut s, &gone);
+    assert_eq!((dropped["change"].as_str(), reasons(&dropped)), (Some("unresolved"), causes), "{dropped}");
+    assert_eq!(dropped["causes"][1]["why"], "in the saved design: no datum feature B", "{dropped}");
+}
+
 /// One face, but another side of it, and corners that moved together: the size and the names stay.
 #[test]
 fn annotation_compare_sees_another_side_of_a_face_and_corners_that_moved() {

@@ -1490,19 +1490,24 @@ fn datum_text(d: &DatumReference) -> String {
     d.material.map_or_else(|| d.identifier.clone(), |m| format!("{} {}", d.identifier, word(m)))
 }
 
-/// The datum features behind the letters both frames name: whether they are the same ones, where they
-/// were. A flat one that only covers another area gives the same plane; its own row says so.
-/// With a material condition the limits of the size a datum is on count too.
+/// The datum features behind the letters the frames name: whether they are the same ones, where they
+/// were. One that only one of the two names has nothing to be held against, but is open too when it
+/// isn't found: what the frame asks for isn't known then. A flat one that only covers another area
+/// gives the same plane; its own row says so. With a material condition the limits of the size a datum
+/// is on count too.
 fn datum_features(old: Framed, new: Framed, scopes: &mut Scopes) -> Vec<CompareCause> {
     use CompareChange::{Changed, MovedToOtherFaces, Unresolved};
     let mut out = Vec::new();
     let ((v, a, x), (w, b, y)) = (old, new);
     let modified = |f: &ModelFrame, letters: &str| f.datums.iter().any(|d| d.identifier == letters && d.material.is_some());
-    let both: BTreeSet<&str> = y.datums.iter().map(|d| d.identifier.as_str()).filter(|l| x.datums.iter().any(|d| d.identifier == *l)).collect();
-    for letters in both {
+    let named: BTreeSet<&str> = x.datums.iter().chain(&y.datums).map(|d| d.identifier.as_str()).collect();
+    for letters in named {
         let open = |why: String| cause(ComparedPart::DatumFeature, Unresolved, why);
-        match (v.datum(a.component(), letters), w.datum(b.component(), letters)) {
-            (Ok(p), Ok(q)) => {
+        let names = |f: &ModelFrame| f.datums.iter().any(|d| d.identifier == letters);
+        let was = names(x).then(|| v.datum(a.component(), letters)).transpose();
+        let is = names(y).then(|| w.datum(b.component(), letters)).transpose();
+        match (was, is) {
+            (Ok(Some(p)), Ok(Some(q))) => {
                 let (still, before) = (on_plane(v, p, w, q).is_none(), out.len());
                 let gravest = what_it_is_on(p, q, still, scopes).into_iter().filter(|c| c.lost_mm2.is_none()).min_by_key(|c| c.change);
                 out.extend(gravest.map(|c| {
@@ -1520,6 +1525,8 @@ fn datum_features(old: Framed, new: Framed, scopes: &mut Scopes) -> Vec<CompareC
             }
             (Err(why), _) => out.push(open(format!("in the saved design: {why}"))),
             (_, Err(why)) => out.push(open(format!("in the open design: {why}"))),
+            // That it names other datums is said of the frame.
+            _ => {}
         }
     }
     out
