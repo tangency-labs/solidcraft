@@ -1999,7 +1999,7 @@ fn a_box_corner_the_tolerance_off_a_balls_axis_meets_the_ball() {
 /// cap's flat middle section.
 #[test]
 fn a_box_side_a_hair_beside_a_balls_axis_builds() {
-    for (r, a, op) in [(100.0_f64, 20.0_f64, BoolOp::Intersect), (300.0, 60.0, BoolOp::Cut)] {
+    for (r, a, op) in [(100.0_f64, 20.0_f64, BoolOp::Intersect), (300.0, 60.0, BoolOp::Cut), (196.73, 39.346, BoolOp::Intersect)] {
         let off = 2e-5;
         let cap = PI * (r - a) * (r - a) * (2.0 * r + a) / 3.0;
         let section = r * r * (a / r).det_acos() - a * (r * r - a * a).sqrt();
