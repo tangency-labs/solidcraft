@@ -2388,6 +2388,58 @@ fn move_coordinates_follow_part_ring_turns_about_the_rotated_u_axis() {
     assert!((super::triad(&h.app, &d).unwrap().frame[2] - Vec3::X).len() < 1e-8);
 }
 
+/// A ring that follows the part turns along with it. The turn is still the pointer's whole way since
+/// the press, by the chosen steps.
+#[test]
+fn move_coordinates_follow_part_ring_turns_as_far_as_the_pointer() {
+    use coordinates::*;
+    for (steps, turned) in [(1, 23.), (2, 22.5)] {
+        let (mut h, _) = turning_box();
+        follow_part(&mut h, WORLD, steps);
+        turn_ring(&mut h, 2, 23.);
+        let shown = ang(&h.app, &shown_angles(&h)[2]).unwrap().to_degrees();
+        assert!((shown - turned).abs() < 0.01, "steps {steps}: {shown}");
+    }
+}
+
+/// The steps of a drag run along the arrow, also where the part's turn has taken it off the axes the
+/// fields are in.
+#[test]
+fn move_coordinates_follow_part_arrow_keeps_its_steps_along_the_turned_axis() {
+    use coordinates::*;
+    let (mut h, _) = turning_box();
+    follow_part(&mut h, WORLD, 2);
+    let Kind::Move { rz, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!() };
+    *rz = "30 deg".into();
+    h.frames(3);
+    let u = triad(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().frame[0];
+    let by = u * 8.;
+    let start = h.at(&json!({"gizmo": "x"})).unwrap();
+    let end = h.at(&json!({"gizmo": "x", "by": [by.x, by.y, by.z]})).unwrap();
+    h.frame_with(vec![pointer_at(start)]);
+    h.frame_with(vec![pointer_button(start, true)]);
+    h.frame_with(vec![pointer_at(end)]);
+    h.frame_with(vec![pointer_button(end, false)]);
+    let Kind::Move { x, y, z, .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!() };
+    let at = Vec3::from([x, y, z].map(|v| len(&h.app, v).unwrap()));
+    let turned = Vec3::new(30f64.to_radians().det_cos(), 30f64.to_radians().det_sin(), 0.);
+    assert!((at - turned * 7.5).len() < 1e-6, "{at:?}");
+}
+
+/// Free Move in the frame `mode` with handles that follow the part, and its drag steps: 1 is
+/// continuous, 2 is 2.5 mm and 7.5 degrees.
+fn follow_part(h: &mut crate::scenario::Harness, mode: usize, steps: usize) {
+    let mut d = h.app.dialog.take().unwrap();
+    coordinates::set(&mut h.app, &mut d, mode, coordinates::ORIGIN_PIVOT);
+    for (key, value) in
+        [("move_handles", json!(3)), ("move_steps", json!(steps)), ("move_step_distance", json!("2.5 mm")), ("move_step_angle", json!("7.5 deg"))]
+    {
+        d.extra.insert(key.into(), value);
+    }
+    h.app.dialog = Some(d);
+    h.frames(3);
+}
+
 #[test]
 fn move_coordinates_repeated_ring_drags_start_at_the_unrounded_pose() {
     use coordinates::*;
