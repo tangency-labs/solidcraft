@@ -15,7 +15,8 @@ use solidcore::math::det;
 use solidcore::nurbs::b_spline_surface::BSplineSurface;
 use solidcore::nurbs::math::CPoint;
 use solidcore::surface::implicit::Implicit;
-use solidcore::surface::recognise::analytic_of_form;
+use solidcore::surface::recognise::{analytic_of_form, revolved_arc_of};
+use solidcore::surface::surface::{Surface, SurfaceKind};
 
 /// A frame tilted off every world axis: its axis along (1, 2, 3), its x square to it.
 fn tilted() -> (Vec3, Vec3, Vec3) {
@@ -164,6 +165,64 @@ fn a_torus_form_is_its_torus() {
     };
     assert!(axis_along(axis) && (c - centre).length() <= 1e-8, "{r:?}");
     assert!(close(major, 10.0, 10.0) && close(minor, 2.0, 10.0), "{r:?}");
+}
+
+#[test]
+fn a_nearly_straight_arc_is_read_where_it_carries_on() {
+    // tangency-labs/solidcraft#41154: a barrel's wall whose meridian is an arc 0.00002 mm off its
+    // chord from (rho, h) = (18.760948, 0) to (18.36179, 6.097183), a circle of radius some 223 m
+    // whose centre is past the axis. The polygon (p0, p1, p2) with p1 at `t` from the chord's
+    // middle, square to the chord and away from the axis, and the middle weight
+    // a / sqrt(a^2 + t^2), a the half chord, is the arc of the circle centred a^2 / t from the
+    // middle on the other side, of radius (a / t) sqrt(a^2 + t^2): it passes p0 and p2 square to
+    // the polygon's legs there, and its sagitta is about t / 2.
+    let k = Kernel::default();
+    let ((r0, h0), (r2, h2)) = ((18.760_948_f64, 0.0_f64), (18.361_79_f64, 6.097_183_f64));
+    let t = 4.2e-5_f64;
+    let (dr, dh) = (r2 - r0, h2 - h0);
+    let a = 0.5 * (dr * dr + dh * dh).sqrt();
+    let (along, out) = (
+        (dr / (2.0 * a), dh / (2.0 * a)),
+        (dh / (2.0 * a), -dr / (2.0 * a)),
+    );
+    let middle = (0.5 * (r0 + r2), 0.5 * (h0 + h2));
+    let p1 = (middle.0 + out.0 * t, middle.1 + out.1 * t);
+    let weight = a / (a * a + t * t).sqrt();
+    let origin = Vec3::new(5.0, -5.0, 100.0);
+    let form = revolve(
+        origin,
+        &[(r0, h0, 1.0), (p1.0, p1.1, weight), (r2, h2, 1.0)],
+        2,
+    );
+    let read = revolved_arc_of(&k, &Surface::new(SurfaceKind::BSpline(form)), 0.0).unwrap();
+    let Some(arc @ Implicit::Torus { major, .. }) = read else {
+        panic!("not read as an arc: {read:?}");
+    };
+    assert!(major < 0.0, "{arc:?}");
+    // The circle's points on the wall and carried on 1.4 and 2.8 mm past each end, on both
+    // sides of the quarter turn: the read arc holds them to a tenth of the 1e-7 mm an arc carried
+    // on is held to (the offset's `stays_on`). Read about the axis, it missed them by more.
+    let (x, y, z) = tilted();
+    let (off, radius) = (a * a / t, (a / t) * (a * a + t * t).sqrt());
+    let centre = (middle.0 - out.0 * off, middle.1 - out.1 * off);
+    let half = det::atan2(a, off);
+    for turn in [
+        -half - 2.8 / radius,
+        -half - 1.4 / radius,
+        -half,
+        0.0,
+        half,
+        half + 1.4 / radius,
+        half + 2.8 / radius,
+    ] {
+        let (s, c) = det::sin_cos(turn);
+        let rho = centre.0 + radius * (out.0 * c + along.0 * s);
+        let h = centre.1 + radius * (out.1 * c + along.1 * s);
+        for p in [origin + x * rho + z * h, origin + y * rho + z * h] {
+            let missed = arc.distance(p).abs();
+            assert!(missed <= 1e-8, "{missed} at {turn}: {arc:?}");
+        }
+    }
 }
 
 #[test]

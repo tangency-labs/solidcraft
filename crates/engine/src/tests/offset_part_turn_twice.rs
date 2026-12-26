@@ -317,3 +317,57 @@ fn an_end_beside_a_spline_wall_moved_in_and_part_way_back_is_one_move() {
     let (two, one) = (made(&[-0.230_427, 0.022_052]), made(&[-0.208_375]));
     assert!((two - one).abs() < 1e-9 * one, "{two} against {one}");
 }
+
+/// The full turn of tangency-labs/solidcraft#41154: its wall is an arc only 0.00002 mm off straight
+/// over its 6.1 mm, the arc of a circle of some 223 m whose centre lies past the axis.
+const NEARLY_STRAIGHT: [f64; 4] = [18.760_948, 18.561_389_973_154_988, 18.361_79, 6.097_183];
+
+/// Its volume with the end at the arc's start moved out by `down` and the other by `up`: the integral
+/// of the radius squared from `down` before the arc's start to `up` past its end, the last stretch that
+/// of the same arc read from its end ([`below`] of the arc turned round).
+fn nearly_straight_moved_out(down: f64, up: f64) -> f64 {
+    let [r0, rm, r1, h] = NEARLY_STRAIGHT;
+    let turned_round = [r1, rm, r0, h];
+    below(NEARLY_STRAIGHT, 360.0, -down) + below(turned_round, 360.0, -up) - below(turned_round, 360.0, 0.0)
+}
+
+/// tangency-labs/solidcraft#41154: both ends of the nearly straight wall move out, by 1.396138 and
+/// 0.007336, with both commands, and the wall carries on round its arc (8158.673070 mm³; run on
+/// straight, 0.00024 mm³ more). Read off the wall about the axis, the arc missed the wall's own ends
+/// by 4e-8 mm and its circle 1.4 mm past them by 1.2e-7 mm, more than the 1e-7 mm a wall carried on is
+/// held to: the wall was carried on only 0.7 mm, short of the moved end, and the move was refused.
+#[test]
+fn a_nearly_straight_walls_ends_move_out_round_its_arc() {
+    let (down, up) = (1.396_138, 0.007_336);
+    let want = nearly_straight_moved_out(down, up);
+    for command in ["solid.offset_face", "solid.transform_face"] {
+        let mut s = revolved(NEARLY_STRAIGHT, 360.0);
+        for (z, d) in [(0.0, -down), (NEARLY_STRAIGHT[3], up)] {
+            let at = json!([9.0, 0, z]);
+            let params = if command == "solid.offset_face" {
+                json!({"faces": [at], "distance": d.abs()})
+            } else {
+                json!({"face": at, "translate": [0, 0, d]})
+            };
+            run(&mut s, command, params);
+        }
+        let volume = volume(&mut s);
+        assert!((volume - want).abs() < 1e-9 * want, "{command}: {volume} against {want}");
+    }
+}
+
+/// `transform-face-nearly-straight-wall-0.73.0.sc`, saved by SolidCraft 0.73.0 (`solidcraft-cli run
+/// --save`): [`a_nearly_straight_walls_ends_move_out_round_its_arc`] with Transform Face, its wall run
+/// on straight (0.00024 mm³ more). Opened, it is shown as saved; rebuilt, the first move is not refused
+/// and the wall carries on round its arc.
+#[test]
+fn a_nearly_straight_wall_0_73_0_moved_out_rebuilds_round_its_arc() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/transform-face-nearly-straight-wall-0.73.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(rel(volume(&mut s), 8_158.673_312_603) < 1e-9, "shown as 0.73.0 saved it: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{said}: {:?}", s.model.results);
+    let want = nearly_straight_moved_out(1.396_138, 0.007_336);
+    assert!(rel(volume(&mut s), want) < 1e-9, "{said}: the rebuild: {} against {want}", volume(&mut s));
+}
