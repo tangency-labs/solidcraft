@@ -389,6 +389,31 @@ fn a_saved_file_loads_back_and_a_stale_save_is_refused() {
     assert!(s.data.join("Parts").is_dir(), "folders stay");
 }
 
+/// A save answers with the version it wrote, also when another program replaces the file at once.
+#[test]
+fn a_save_never_answers_with_another_writers_version() {
+    let s = start("receipt", &[]);
+    let (file, other) = (s.data.join("a.sc"), s.data.join("other.tmp"));
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                std::fs::write(&other, b"another writer's longer design").unwrap();
+                // Windows may refuse while the server has the file open.
+                let _ = std::fs::rename(&other, &file);
+            }
+        });
+        let sizes: Vec<_> = (0..300).map(|_| authed(&s.addr, "PUT", "/api/v1/files/a.sc", &[], b"mine")).collect();
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        for r in sizes.iter().filter(|r| r.status == 200) {
+            assert_eq!(r.json()["size"], 4, "{}", r.json());
+        }
+        assert!(sizes.iter().any(|r| r.status == 200));
+    });
+    let r = authed(&s.addr, "PUT", "/api/v1/files/a.sc", &[], b"mine");
+    assert_eq!(r.header("ETag"), authed(&s.addr, "GET", "/api/v1/files/a.sc", &[], b"").header("ETag"), "it is the version a read gives");
+}
+
 #[test]
 fn the_browser_app_is_served_with_its_caching_rules() {
     let web = TempDir::new("web");

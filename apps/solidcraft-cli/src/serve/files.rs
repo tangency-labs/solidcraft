@@ -176,6 +176,8 @@ impl Store {
             head.copy_body(body, max, &mut file)?;
             file.sync_all().map_err(|e| HttpError::new(500, format!("{rel}: could not save: {e}")))?;
             drop(file);
+            // Read before the rename: afterwards another writer's file may be at `path`.
+            let saved = std::fs::metadata(&tmp).map_err(|e| HttpError::new(500, format!("{rel}: could not save: {e}")))?;
             let _held = REPLACE.lock().map_err(|_| HttpError::new(500, "the save lock is broken"))?;
             let current = std::fs::metadata(&path).ok().filter(std::fs::Metadata::is_file);
             precondition(head, current.as_ref())?;
@@ -185,14 +187,16 @@ impl Store {
                 // A share without them (SMB) may refuse; the save still goes on.
                 let _ = std::fs::set_permissions(&tmp, meta.permissions());
             }
-            std::fs::rename(&tmp, &path).map_err(|e| write_error(rel, "save", &e))
+            std::fs::rename(&tmp, &path).map_err(|e| write_error(rel, "save", &e))?;
+            Ok(saved)
         })();
-        if let Err(e) = written {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
+        match written {
+            Ok(saved) => Ok(Response::json(200, &describe(rel, &saved)).with("ETag", etag(&saved))),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(e)
+            }
         }
-        let meta = std::fs::metadata(&path).map_err(|e| HttpError::new(500, format!("{rel}: saved, but {e}")))?;
-        Ok(Response::json(200, &describe(rel, &meta)).with("ETag", etag(&meta)))
     }
 
     /// `DELETE /api/v1/files/{rel}`: files only, never folders.
