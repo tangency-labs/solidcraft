@@ -129,43 +129,30 @@ fn read_tool(s: &Session, p: &Value, given: &str, tag: Option<&str>, cmd: &str) 
         None => solidcraft_doc::IDENTITY,
     };
     let into_seat = solidcraft_doc::mat_inverse(&seat_frame).ok_or_else(|| bad(cmd, format!("{shown}: the tag's seat is not a frame")))?;
-    let (mut bodies, mut roles, mut faces) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut moved, mut roles, mut carried) = (Vec::new(), Vec::new(), Vec::new());
     for (name, role) in solidcraft_doc::amalgam::roles(remove, add, new) {
         let b = st.body(name).ok_or_else(|| bad(cmd, format!("{shown}: the tagged body `{name}` is not there at the end of the tool design")))?;
         if part.doc.model_body_component(b) != 0 {
             return Err(bad(cmd, format!("not supported yet: `{name}` is in a component of the tool design")));
         }
-        let moved = solidcraft_kernel::transform_matrix(&b.body, into_seat).map_err(|e| bad(cmd, format!("{shown}: `{name}`: {e}")))?;
-        let brep = solidcraft_kernel::brep_record(&moved).map_err(|e| bad(cmd, format!("{shown}: `{name}`: {e}")))?;
-        let count = brep.faces.len();
-        let mut carried: Vec<String> = solidcraft_doc::naming::face_names(b).iter().cloned().collect();
-        carried.resize(count, String::new());
-        faces.push(carried);
+        // The tool's shape only: its copies take the look of the bodies they cut and join.
+        let body = solidcraft_kernel::transform_matrix(&b.body, into_seat).map_err(|e| bad(cmd, format!("{shown}: `{name}`: {e}")))?;
+        moved.push((name.to_string(), body.with_color(None).with_paint(None)));
+        carried.push(solidcraft_doc::naming::face_names(b).iter().cloned().collect::<Vec<String>>());
         roles.push(role);
-        bodies.push(solidcraft_kernel::RecordBody {
-            name: name.to_string(),
-            path: Vec::new(),
-            instance: None,
-            color: None,
-            paint: None,
-            hidden: false,
-            placement: None,
-            face_origin: (0..count as u64).collect(),
-            brep: Some(brep),
-            sheet: false,
-            copy_of: None,
-            mesh: None,
-        });
     }
-    let tree = vec![solidcraft_kernel::StepNode {
-        name: feature.name.clone(),
-        transform: solidcraft_doc::IDENTITY,
-        bodies: (0..bodies.len()).collect(),
-        items: Vec::new(),
-        left_out: Vec::new(),
-        children: Vec::new(),
-    }];
-    let records = solidcraft_kernel::ImportRecords { bodies, tree, warnings: Vec::new(), system: "SolidCraft".into() };
+    // Packed as the kernel packs a linked design's bodies: exact, with their face order kept.
+    let inputs: Vec<solidcraft_kernel::NativeRecordBody<'_>> =
+        moved.iter().map(|(name, body)| solidcraft_kernel::NativeRecordBody { name: name.clone(), body, issues: Vec::new() }).collect();
+    let (records, _) = solidcraft_kernel::records_from_bodies(&feature.name, &inputs).map_err(|e| bad(cmd, format!("{shown}: {e}")))?;
+    let faces: Vec<Vec<String>> = carried
+        .into_iter()
+        .zip(&records.bodies)
+        .map(|(mut names, body)| {
+            names.resize(body.face_origin.len(), String::new());
+            names
+        })
+        .collect();
     Ok(AmalgamTool {
         source: AmalgamSource {
             path: stored(s.path.as_deref(), file),
@@ -174,7 +161,7 @@ fn read_tool(s: &Session, p: &Value, given: &str, tag: Option<&str>, cmd: &str) 
             file_sha256: Some(DesignLink::file_digest(bytes)),
         },
         tag: feature.name.clone(),
-        records: records.into(),
+        records,
         roles,
         faces,
     })

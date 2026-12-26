@@ -15688,7 +15688,7 @@ fn separate_touching(
 
 /// The `n` pieces (material regions) of a body in groups: pieces sharing a face are one solid,
 /// one group, listed in the order of their least piece. Also each piece's group.
-fn face_groups(n: usize, contacts: &[solidcore_record::brep::part::RegionContact]) -> (Vec<Vec<usize>>, Vec<usize>) {
+fn face_groups(n: usize, contacts: &[solidcraft_kernel::api::record::brep::part::RegionContact]) -> (Vec<Vec<usize>>, Vec<usize>) {
     let mut root: Vec<usize> = (0..n).collect();
     let find = |root: &[usize], mut k: usize| {
         while let Some(&r) = root.get(k).filter(|&&r| r != k) {
@@ -15726,7 +15726,7 @@ fn face_groups(n: usize, contacts: &[solidcore_record::brep::part::RegionContact
 fn split_off_apart(state: &mut ModelState, name: &str) -> Result<()> {
     let Some(i) = state.bodies.iter().position(|b| b.name == name) else { return Ok(()) };
     let Some(mb) = state.bodies.get(i).filter(|b| !b.body.is_mesh()) else { return Ok(()) };
-    let n = mb.body.record().material_regions().len();
+    let n = mb.body.material_region_count();
     if n < 2 {
         return Ok(());
     }
@@ -15737,7 +15737,7 @@ fn split_off_apart(state: &mut ModelState, name: &str) -> Result<()> {
     let parts: Vec<Vec<usize>> = std::iter::once(kept).chain(groups.into_iter().zip(&own).filter(|(_, o)| !**o).map(|(g, _)| g)).collect();
     let pieces = mb.body.parts(&parts)?;
     let mut taken: std::collections::BTreeSet<String> = state.bodies.iter().map(|b| b.name.clone()).collect();
-    let named = named_pieces(mb, pieces, &mut taken);
+    let named = named_pieces_of(mb, pieces, &mut taken, mb.feature, &[], &mut 0);
     state.bodies.splice(i..=i, named);
     Ok(())
 }
