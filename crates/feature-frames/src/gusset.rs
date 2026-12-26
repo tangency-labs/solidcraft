@@ -381,8 +381,22 @@ fn contact(face: &Face, origin: Vec3, leg: Vec3, direction: Vec3, along: [f64; 2
     })
 }
 
-/// Construct the profile and exact contact strips; ops checks each strip's remaining area.
-pub fn plan([a, b]: [&Face; 2], d: Dimensions, placement: Placement) -> Result<Plan> {
+/// Where a gusset stands on its two faces: the joint's origin and direction, each leg's direction,
+/// the plate's sides along the joint, and the exact contact strips.
+struct Stand {
+    origin: Vec3,
+    direction: Vec3,
+    legs: [Vec3; 2],
+    sides: [f64; 2],
+    contacts: [Contact; 2],
+}
+
+/// The exact contact strips alone, also for sizes whose outline [`plan`] refuses.
+pub fn contacts(faces: [&Face; 2], d: Dimensions, placement: Placement) -> Result<[Contact; 2]> {
+    stand(faces, d, placement).map(|s| s.contacts)
+}
+
+fn stand([a, b]: [&Face; 2], d: Dimensions, placement: Placement) -> Result<Stand> {
     let Dimensions { leg1: l1, leg2: l2, thickness: t, relief: r, clip: c, offset } = d;
     for (value, positive) in [(l1, true), (l2, true), (t, true), (r, false), (c, false), (offset, false)] {
         if !value.is_finite() || value.abs() > 1e6 || (positive && value < 0.01) {
@@ -419,6 +433,13 @@ pub fn plan([a, b]: [&Face; 2], d: Dimensions, placement: Placement) -> Result<P
         Placement::Negative => (-t, 0.0),
     };
     let contacts = [contact(a, origin, u, direction, [r, l1 - c], [start, end])?, contact(b, origin, v, direction, [r, l2 - c], [start, end])?];
+    Ok(Stand { origin, direction, legs: [u, v], sides: [start, end], contacts })
+}
+
+/// Construct the profile and exact contact strips; ops checks each strip's remaining area.
+pub fn plan(faces: [&Face; 2], d: Dimensions, placement: Placement) -> Result<Plan> {
+    let Dimensions { leg1: l1, leg2: l2, relief: r, clip: c, .. } = d;
+    let Stand { origin, direction, legs: [u, v], sides: [start, end], contacts } = stand(faces, d, placement)?;
     let x = u.normalized().ok_or_else(|| invalid("gusset plane is degenerate"))?;
     let n = x.cross(direction.cross(u)).normalized().ok_or_else(|| invalid("gusset plane is degenerate"))?;
     let y = n.cross(x).normalized().ok_or_else(|| invalid("gusset plane is degenerate"))?;
